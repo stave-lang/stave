@@ -1,0 +1,359 @@
+// Host-channel process, environment, time, entropy, device memory info, and panic-sink RPCs
+// (opcodes 20..24 and 42).
+import driver;
+import mem as chmem;
+import report;
+import std.env;
+import std.io;
+import std.mem as smem;
+import std.sync;
+import std.vec;
+
+const NS_PER_SEC_U64: u64 = 1_000_000_000;
+
+pub struct ProcTables {
+    pub args_loaded: bool,
+    pub args_bytes: vec.Vec<u8>,
+    pub env_loaded: bool,
+    pub env_bytes: vec.Vec<u8>,
+}
+
+impl ProcTables {
+    pub fn new() -> ProcTables {
+        return ProcTables.{
+            args_loaded: false,
+            args_bytes: vec.Vec::<u8>.new(),
+            env_loaded: false,
+            env_bytes: vec.Vec::<u8>.new(),
+        };
+    }
+}
+
+fn load_host_args() -> vec.Vec<u8> {
+    match io.read_file("/proc/self/cmdline") {
+        Result.Ok(v) => {
+            if v.len() > 0 {
+                return v;
+            }
+        }
+        Result.Err(_) => {}
+    }
+    let mut out = vec.Vec::<u8>.new();
+    let n = env.count();
+    for i in 0..n {
+        match env.arg(i) {
+            Option.Some(s) => {
+                out.extend_from_slice(s.as_bytes());
+                out.push(0);
+            }
+            Option.None => {}
+        }
+    }
+    return out;
+}
+
+fn load_host_env() -> vec.Vec<u8> {
+    let ep = driver.environ_ptr();
+    if ep != 0 {
+        let mut out = vec.Vec::<u8>.new();
+        let mut i: usize = 0;
+        loop {
+            let s_ptr = unsafe("ep points to NULL-terminated environ array") *((ep + i * 8) as *const usize);
+            if s_ptr == 0 { break; }
+            let mut j: usize = 0;
+            loop {
+                let b = unsafe("s_ptr points to NUL-terminated environment string") *((s_ptr + j) as *const u8);
+                out.push(b);
+                if b == 0 { break; }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+    return match io.read_file("/proc/self/environ") {
+        Result.Ok(v) => v,
+        Result.Err(_) => vec.Vec::<u8>.new(),
+    };
+}
+
+// Encodes NUL-separated string slices into a single wire byte buffer.
+pub fn encode_nul_strings(entries: &[&str]) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    for i in 0..entries.len() {
+        out.extend_from_slice(smem.str_bytes(entries[i]));
+        out.push(0);
+    }
+    return out;
+}
+
+// Computes `(res[0], res[1], bytes_to_copy)` for OP_ARGS / OP_ENV matching `device/start.stv`.
+pub fn plan_table_reply(total_bytes: usize, cap: usize) -> (u64, u64, usize) {
+    if total_bytes == 0 {
+        return (0, 0, 0);
+    }
+    if cap < total_bytes {
+        return (total_bytes as u64, chmem.ENOSPC_I64 as% u64, 0);
+    }
+    return (total_bytes as u64, 0, total_bytes);
+}
+
+fn handle_table_read(
+    api: &driver.DriverApi,
+    htod_pair: &mut chmem.StagingPair,
+    slot_addr: usize,
+    mask: u32,
+    stage: usize,
+    tables_lock: &sync.Mutex<ProcTables, 3>,
+    is_env: bool,
+) {
+    let mut data = vec.Vec::<u8>.new();
+    {
+        let mut g = tables_lock.lock();
+        let tab = g.get_mut();
+        if is_env {
+            if !tab.env_loaded {
+                tab.env_bytes = load_host_env();
+                tab.env_loaded = true;
+            }
+            data.extend_from_slice(tab.env_bytes.as_slice());
+        } else {
+            if !tab.args_loaded {
+                tab.args_bytes = load_host_args();
+                tab.args_loaded = true;
+            }
+            data.extend_from_slice(tab.args_bytes.as_slice());
+        }
+    }
+
+    let total = data.len();
+    let args_ptr = (slot_addr + 16) as *const [[u64; 8]; 32];
+    for lane in 0..32usize {
+        if (mask & (1u32 << (lane as% u32))) == 0 { continue; }
+        let a = unsafe("lane < 32 in ReqSlot.args") (*args_ptr)[lane];
+        let dev_ptr = a[0];
+        let cap = a[1] as usize;
+        let (rval, rerr, copy_len) = plan_table_reply(total, cap);
+        if rerr != 0 {
+            unsafe("stage is writable") { chmem.set_reply_lane(stage, lane, rval, rerr); }
+            continue;
+        }
+        if copy_len > 0 {
+            match chmem.copy_host_slice_to_dev_pair(api, htod_pair, dev_ptr, data.as_slice()) {
+                Result.Ok(()) => {}
+                Result.Err(eno) => {
+                    unsafe("stage is writable") { chmem.set_reply_err(stage, lane, eno); }
+                    continue;
+                }
+            }
+        }
+        unsafe("stage is writable") { chmem.set_reply_lane(stage, lane, rval, 0); }
+    }
+}
+
+fn handle_clock(slot_addr: usize, mask: u32, stage: usize) {
+    let args_ptr = (slot_addr + 16) as *const [[u64; 8]; 32];
+    let mut ts: [i64; 2] = [0; 2];
+    let ts_ptr = &mut ts[0] as *mut i64 as usize;
+
+    for lane in 0..32usize {
+        if (mask & (1u32 << (lane as% u32))) == 0 { continue; }
+        let a = unsafe("lane < 32 in ReqSlot.args") (*args_ptr)[lane];
+        let clock_id = a[0] as% i32;
+        let r = unsafe("ts_ptr points to 16 writable bytes for struct timespec") driver.sys_clock_gettime(clock_id, ts_ptr);
+        if r < 0 {
+            unsafe("stage is writable") { chmem.set_reply_err(stage, lane, -(r as i64)); }
+        } else {
+            let ns = (ts[0] as% u64) *% NS_PER_SEC_U64 +% (ts[1] as% u64);
+            unsafe("stage is writable") { chmem.set_reply_lane(stage, lane, ns, 0); }
+        }
+    }
+}
+
+fn fill_random_lane(
+    api: &driver.DriverApi,
+    pair: &mut chmem.StagingPair,
+    dev_ptr: u64,
+    len: usize,
+) -> Result<usize, i64> {
+    if len == 0 { return Result.Ok(0); }
+    if dev_ptr == 0 { return Result.Err(chmem.EFAULT_I64); }
+    let mut done: usize = 0;
+    while done < len {
+        let rem = len - done;
+        let chunk = if rem > chmem.STAGING_CHUNK_SIZE then chmem.STAGING_CHUNK_SIZE else rem;
+        let off_u64 = done as u64;
+        if dev_ptr > 0xFFFF_FFFF_FFFF_FFFFu64 - off_u64 {
+            return if done > 0 then Result.Ok(done) else Result.Err(chmem.EFAULT_I64);
+        }
+        let Result.Ok(idx) = pair.next_ready_idx(api) else {
+            return if done > 0 then Result.Ok(done) else Result.Err(chmem.EIO_I64);
+        };
+        let host_buf = pair.chunks[idx].host_ptr;
+        let mut r: isize = 0;
+        loop {
+            r = unsafe("host_buf..+chunk is writable pinned memory") driver.sys_getrandom(host_buf, chunk, 0);
+            if (r as i64) != -chmem.EINTR_I64 { break; }
+        }
+        if r < 0 {
+            return if done > 0 then Result.Ok(done) else Result.Err(-(r as i64));
+        }
+        if r == 0 { break; }
+        let n = r as% usize;
+        if pair.chunks[idx].copy_htod_async(api, dev_ptr + off_u64, n).is_err() {
+            return if done > 0 then Result.Ok(done) else Result.Err(chmem.EIO_I64);
+        }
+        done = done + n;
+        if n < chunk { break; }
+    }
+    return Result.Ok(done);
+}
+
+fn handle_getrandom(
+    api: &driver.DriverApi,
+    pair: &mut chmem.StagingPair,
+    slot_addr: usize,
+    mask: u32,
+    stage: usize,
+) {
+    let args_ptr = (slot_addr + 16) as *const [[u64; 8]; 32];
+    for lane in 0..32usize {
+        if (mask & (1u32 << (lane as% u32))) == 0 { continue; }
+        let a = unsafe("lane < 32 in ReqSlot.args") (*args_ptr)[lane];
+        let dev_ptr = a[0];
+        let len = a[1] as usize;
+        match fill_random_lane(api, pair, dev_ptr, len) {
+            Result.Ok(n) => {
+                unsafe("stage is writable") { chmem.set_reply_lane(stage, lane, n as u64, 0); }
+            }
+            Result.Err(eno) => {
+                unsafe("stage is writable") { chmem.set_reply_err(stage, lane, eno); }
+            }
+        }
+    }
+}
+
+fn handle_mem_info(
+    api: &driver.DriverApi,
+    pair: &mut chmem.StagingPair,
+    slot_addr: usize,
+    mask: u32,
+    stage: usize,
+) {
+    let args_ptr = (slot_addr + 16) as *const [[u64; 8]; 32];
+    for lane in 0..32usize {
+        if (mask & (1u32 << (lane as% u32))) == 0 { continue; }
+        let a = unsafe("lane < 32 in ReqSlot.args") (*args_ptr)[lane];
+        let dev_ptr = a[0];
+        if dev_ptr == 0 {
+            unsafe("stage is writable") { chmem.set_reply_err(stage, lane, chmem.EFAULT_I64); }
+            continue;
+        }
+        let mut free_b: u64 = 0;
+        let mut total_b: u64 = 0;
+        let r = api.mem_get_info(&mut free_b, &mut total_b);
+        if r != driver.CUDA_SUCCESS {
+            let eno = if r == driver.CUDA_ERROR_OUT_OF_MEMORY then chmem.ENOMEM_I64 else chmem.EIO_I64;
+            unsafe("stage is writable") { chmem.set_reply_err(stage, lane, eno); }
+            continue;
+        }
+        let words: [u64; 2] = [free_b, total_b];
+        let w_anchor = words;
+        let w_slice = unsafe("[u64; 2] is 16 bytes") smem.slice(&w_anchor, &w_anchor as *const [u64; 2] as *const u8, 16);
+        match chmem.copy_host_slice_to_dev_pair(api, pair, dev_ptr, w_slice) {
+            Result.Ok(()) => {
+                unsafe("stage is writable") { chmem.set_reply_lane(stage, lane, 0, 0); }
+            }
+            Result.Err(eno) => {
+                unsafe("stage is writable") { chmem.set_reply_err(stage, lane, eno); }
+            }
+        }
+    }
+}
+
+fn handle_panic_sink(
+    slot_addr: usize,
+    mask: u32,
+    stage: usize,
+    sink_lock: &sync.Mutex<report.PanicSink, 2>,
+) {
+    let args_ptr = (slot_addr + 16) as *const [[u64; 8]; 32];
+    let inline_ptr = slot_addr + 2064;
+    let inline_limit = chmem.inline_stride(mask);
+    let mut inline_cursor: usize = 0;
+    let mut pbuf = [0u8; report.MAX_PANIC_SINK_PREFIX];
+
+    for lane in 0..32usize {
+        if (mask & (1u32 << (lane as% u32))) == 0 { continue; }
+        let a = unsafe("lane < 32 in ReqSlot.args") (*args_ptr)[lane];
+        let handle = a[0] as% u32 as% i32;
+        let plen = a[1] as usize;
+        if handle < 0 {
+            unsafe("stage is writable") { chmem.set_reply_err(stage, lane, chmem.EBADF_I64); }
+            continue;
+        }
+        if handle == 0 {
+            let mut g = sink_lock.lock();
+            g.get_mut().clear();
+            smem.drop(g);
+            unsafe("stage is writable") { chmem.set_reply_lane(stage, lane, 0, 0); }
+            continue;
+        }
+        if plen > report.MAX_PANIC_SINK_PREFIX || plen > inline_limit || inline_cursor > chmem.INLINE_CAP || plen > chmem.INLINE_CAP - inline_cursor {
+            unsafe("stage is writable") { chmem.set_reply_err(stage, lane, chmem.EINVAL_I64); }
+            continue;
+        }
+        for i in 0..plen {
+            pbuf[i] = unsafe("inline_cursor + i < INLINE_CAP within ReqSlot.inline_out") *((inline_ptr + inline_cursor + i) as *const u8);
+        }
+        inline_cursor = inline_cursor + plen;
+        let mut g = sink_lock.lock();
+        let res = g.get_mut().set(handle, &pbuf[0..plen]);
+        smem.drop(g);
+        match res {
+            Result.Ok(()) => {
+                unsafe("stage is writable") { chmem.set_reply_lane(stage, lane, 0, 0); }
+            }
+            Result.Err(eno) => {
+                unsafe("stage is writable") { chmem.set_reply_err(stage, lane, eno); }
+            }
+        }
+    }
+}
+
+pub fn dispatch_proc(
+    api: &driver.DriverApi,
+    htod_pair: &mut chmem.StagingPair,
+    slot_addr: usize,
+    opcode: u16,
+    mask: u32,
+    stage: usize,
+    tables_lock: &sync.Mutex<ProcTables, 3>,
+    sink_lock: &sync.Mutex<report.PanicSink, 2>,
+) -> bool {
+    if opcode == chmem.OP_ARGS {
+        handle_table_read(api, htod_pair, slot_addr, mask, stage, tables_lock, false);
+        return true;
+    }
+    if opcode == chmem.OP_ENV {
+        handle_table_read(api, htod_pair, slot_addr, mask, stage, tables_lock, true);
+        return true;
+    }
+    if opcode == chmem.OP_CLOCK {
+        handle_clock(slot_addr, mask, stage);
+        return true;
+    }
+    if opcode == chmem.OP_GETRANDOM {
+        handle_getrandom(api, htod_pair, slot_addr, mask, stage);
+        return true;
+    }
+    if opcode == chmem.OP_MEM_INFO {
+        handle_mem_info(api, htod_pair, slot_addr, mask, stage);
+        return true;
+    }
+    if opcode == chmem.OP_PANIC_SINK {
+        handle_panic_sink(slot_addr, mask, stage, sink_lock);
+        return true;
+    }
+    return false;
+}

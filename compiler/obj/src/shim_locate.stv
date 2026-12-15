@@ -1,0 +1,159 @@
+// Locates the prebuilt dynamic-ELF host shim `gpu-shim-<build_id>` from `STAVE_SHIM_DIR` or
+// `<stave install>/lib/stave/gpu-shim-<build_id>`.
+import std.env;
+import std.io;
+import std.mem;
+import std.string;
+import std.vec;
+
+pub const ENV_SHIM_DIR: &str = "STAVE_SHIM_DIR";
+pub const SHIM_PREFIX: &str = "gpu-shim-";
+
+pub fn shim_filename(build_id: &str) -> string.String {
+    return f"{SHIM_PREFIX}{build_id}";
+}
+
+fn string_from_utf8_prefix(b: &[u8], end: usize) -> string.String {
+    let mut v = vec.Vec::<u8>.with_capacity(end);
+    v.extend_from_slice(&b[0..end]);
+    return match string.String.from_utf8(v) {
+        Result.Ok(s) => s,
+        Result.Err(_) => string.String.new(),
+    };
+}
+
+pub fn join_path(dir: &str, name: &str) -> string.String {
+    let db = mem.str_bytes(dir);
+    let mut end = db.len();
+    while end > 1 && db[end - 1] == 47 {
+        end = end - 1;
+    }
+    let mut out = string_from_utf8_prefix(db, end);
+    if end > 0 && db[end - 1] != 47 {
+        out.push_str("/");
+    }
+    out.push_str(name);
+    return out;
+}
+
+// Parent slice end inside `b`: returns `Option.Some(len)` where `0` denotes the current directory
+// when stripping a bare single-component path, and `Option.None` for `""` or `"/"`.
+fn parent_end(b: &[u8]) -> Option<usize> {
+    if b.len() == 0 { return Option.None; }
+    let mut end = b.len();
+    while end > 1 && b[end - 1] == 47 {
+        end = end - 1;
+    }
+    if end == 1 && b[0] == 47 {
+        return Option.None;
+    }
+    while end > 0 && b[end - 1] != 47 {
+        end = end - 1;
+    }
+    if end == 0 {
+        return Option.Some(0usize);
+    }
+    while end > 1 && b[end - 1] == 47 {
+        end = end - 1;
+    }
+    return Option.Some(end);
+}
+
+fn prefix_from_exe(exe_path: &str) -> Option<string.String> {
+    let b = mem.str_bytes(exe_path);
+    let mut bin_end: usize = 0;
+    match parent_end(b) {
+        Option.Some(v) => { bin_end = v; }
+        Option.None => { return Option.None; }
+    }
+    if bin_end == 0 {
+        return Option.None;
+    }
+    let mut inst_end: usize = 0;
+    match parent_end(&b[0..bin_end]) {
+        Option.Some(v) => { inst_end = v; }
+        Option.None => { return Option.None; }
+    }
+    if inst_end == 0 {
+        return Option.Some(string.String.from_str("."));
+    }
+    return Option.Some(string_from_utf8_prefix(b, inst_end));
+}
+
+fn missing_err(path: &str) -> string.String {
+    return f"missing GPU host shim: {path}";
+}
+
+pub fn file_exists(path: &str) -> bool {
+    return match io.kind(path) {
+        Result.Ok(k) => k.is_file(),
+        Result.Err(_) => false,
+    };
+}
+
+// Pure path selection + verification entry point (testable without process env or filesystem).
+pub fn locate_with(
+    env_dir: Option<&str>,
+    exe_path: Option<&str>,
+    build_id: &str,
+    path_exists: fn(&str) -> bool,
+) -> Result<string.String, string.String> {
+    let fname = shim_filename(build_id);
+    match env_dir {
+        Option.Some(dir) => {
+            if mem.str_bytes(dir).len() > 0 {
+                let candidate = join_path(dir, fname.as_str());
+                if path_exists(candidate.as_str()) {
+                    return Result.Ok(candidate);
+                }
+                return Result.Err(missing_err(candidate.as_str()));
+            }
+        }
+        Option.None => {}
+    }
+
+    let mut exe = "";
+    match exe_path {
+        Option.Some(p) => { exe = p; }
+        Option.None => {
+            return Result.Err(string.String.from_str("missing GPU host shim: cannot determine executable path"));
+        }
+    }
+    let mut install = string.String.new();
+    match prefix_from_exe(exe) {
+        Option.Some(p) => { install = p; }
+        Option.None => {
+            return Result.Err(f"missing GPU host shim: cannot derive install prefix from {exe}");
+        }
+    }
+    let lib_dir = join_path(install.as_str(), "lib/stave");
+    let candidate = join_path(lib_dir.as_str(), fname.as_str());
+    if path_exists(candidate.as_str()) {
+        return Result.Ok(candidate);
+    }
+    return Result.Err(missing_err(candidate.as_str()));
+}
+
+fn current_exe_path() -> Option<string.String> {
+    match io.read_link("/proc/self/exe") {
+        Result.Ok(v) => {
+            if v.is_some() { return v; }
+        }
+        Result.Err(_) => {}
+    }
+    return env.arg(0);
+}
+
+pub fn locate(build_id: &str) -> Result<string.String, string.String> {
+    let env_opt = env.var(ENV_SHIM_DIR);
+    let exe_opt = current_exe_path();
+    let env_ref = match &env_opt {
+        Option.Some(s) => Option.Some(s.as_str()),
+        Option.None => Option.None,
+    };
+    let exe_ref = match &exe_opt {
+        Option.Some(s) => Option.Some(s.as_str()),
+        Option.None => Option.None,
+    };
+    return locate_with(env_ref, exe_ref, build_id, file_exists);
+}

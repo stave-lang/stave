@@ -1,0 +1,267 @@
+// Unit tests for `.stave.gpu` serialization, `gpu-shim` discovery, and non-alloc ELF section
+// embedding on both static and dynamic ELF64 executables.
+import elf;
+import gpu_program_image;
+import image;
+import reloc;
+import shim_embed;
+import shim_locate;
+import std.debug;
+import std.mem;
+import std.vec;
+
+fn str_eq(a: &str, b: &str) -> bool {
+    return mem.str_bytes(a).eq(mem.str_bytes(b));
+}
+
+fn str_contains(hay: &str, needle: &str) -> bool {
+    let hb = mem.str_bytes(hay);
+    let nb = mem.str_bytes(needle);
+    if nb.len() == 0 { return true; }
+    if nb.len() > hb.len() { return false; }
+    let limit = hb.len() - nb.len() + 1;
+    for i in 0..limit {
+        if hb[i..i + nb.len()].eq(nb) { return true; }
+    }
+    return false;
+}
+
+fn build_static_test_elf() -> vec.Vec<u8> {
+    let mut img = image.Image.new(image.M_X86_64, image.Options.release(image.M_X86_64));
+    let st = img.declare(mem.str_bytes("_start"));
+    let start_code = [0x31u8, 0xff, 0xb8, 0xe7, 0, 0, 0, 0x0f, 0x05];
+    debug.assert(img.define_func(st, &start_code) == image.DEF_OK, "define static _start");
+    debug.assert(img.set_entry(st), "set static entry");
+    return elf.link(&img).unwrap();
+}
+
+fn build_dynamic_test_elf() -> vec.Vec<u8> {
+    let mut img = image.Image.new(image.M_X86_64, image.Options.debug(image.M_X86_64));
+    debug.assert(img.add_needed(mem.str_bytes("libc.so.6")), "needed libc.so.6");
+    let f = img.declare(mem.str_bytes("app.main"));
+    let s_open = img.declare(mem.str_bytes("dlopen"));
+    let s_sym = img.declare(mem.str_bytes("dlsym"));
+    let s_err = img.declare(mem.str_bytes("dlerror"));
+    let st = img.declare(mem.str_bytes("_start"));
+    let code = [0xffu8, 0x15, 0, 0, 0, 0, 0xff, 0x15, 0, 0, 0, 0, 0xff, 0x15, 0, 0, 0, 0, 0xc3];
+    debug.assert(img.define_func(f, &code) == image.DEF_OK, "define app.main");
+    debug.assert(img.add_reloc(2, image.R_X86_PC32, s_open, -4), "reloc dlopen");
+    debug.assert(img.add_reloc(8, image.R_X86_PC32, s_sym, -4), "reloc dlsym");
+    debug.assert(img.add_reloc(14, image.R_X86_PC32, s_err, -4), "reloc dlerror");
+    debug.assert(img.define_import(s_open) == image.DEF_OK, "import dlopen");
+    debug.assert(img.define_import(s_sym) == image.DEF_OK, "import dlsym");
+    debug.assert(img.define_import(s_err) == image.DEF_OK, "import dlerror");
+    let start_code = [0x31u8, 0xff, 0xb8, 0xe7, 0, 0, 0, 0x0f, 0x05];
+    debug.assert(img.define_func(st, &start_code) == image.DEF_OK, "define dynamic _start");
+    debug.assert(img.set_entry(st), "set dynamic entry");
+    return elf.link(&img).unwrap();
+}
+
+fn make_sample_image() -> gpu_program_image.GpuProgramImage {
+    let mut cfg = gpu_program_image.RuntimeConfig.default();
+    cfg.timings = true;
+    cfg.alloc_check = true;
+    cfg.heap_release_enabled = false;
+    cfg.poll_busy = true;
+    cfg.block_r = 128;
+    cfg.maxnreg = 96;
+    cfg.hw_stack_bytes = 8192;
+    cfg.kernel_shared_bytes = 16384;
+    cfg.frame_stack_limit = 16 * 1024 * 1024;
+    cfg.heap_initial = 128 * 1024 * 1024;
+    cfg.heap_max = gpu_program_image.HeapMax.Bytes(4 * 1024 * 1024 * 1024);
+
+    let mut img = gpu_program_image.GpuProgramImage.new(cfg);
+    img.ptx.extend_from_slice(mem.str_bytes(".version 7.3\n.target sm_86\n.address_size 64\n"));
+    img.cubin.extend_from_slice(&[0x7fu8, 69, 76, 70, 2, 1, 1, 0]);
+    let f0 = img.add_file("src/main.stv");
+    let f1 = img.add_file("src/worker.stv");
+    let fn0 = img.add_fn_name("app.main");
+    let fn1 = img.add_fn_name("app.worker.step");
+    let _s0 = img.add_site(f0, 12, 5, fn0);
+    let _s1 = img.add_site(f1, 47, 19, fn1);
+    let _s2 = img.add_site(f0, 99, 1, gpu_program_image.NONE_U32);
+    return img;
+}
+
+test fn gpu_program_image_round_trip_and_defaults() {
+    let def_cfg = gpu_program_image.RuntimeConfig.default();
+    debug.assert(!def_cfg.timings && !def_cfg.alloc_check && !def_cfg.heap_release_enabled && !def_cfg.poll_busy, "default flags clear");
+    debug.assert(def_cfg.block_r == 256 && def_cfg.maxnreg == 64 && def_cfg.hw_stack_bytes == 4096, "default limits");
+    debug.assert(def_cfg.kernel_shared_bytes == 0 && def_cfg.frame_stack_limit == 8 * 1024 * 1024, "default stack");
+    debug.assert(def_cfg.heap_initial == 256 * 1024 * 1024, "default heap initial");
+    match def_cfg.heap_max {
+        gpu_program_image.HeapMax.PercentFree(p) => { debug.assert(p == 90, "default 90 percent free"); }
+        _ => { debug.assert(false, "expected PercentFree"); }
+    }
+
+    let empty_img = gpu_program_image.GpuProgramImage.new(def_cfg);
+    let empty_enc = empty_img.encode().unwrap();
+    let eb = empty_enc.as_slice();
+    debug.assert(eb.len() >= gpu_program_image.HEADER_SIZE, "header present");
+    debug.assert(gpu_program_image.rd64(eb, 64) == 0 && gpu_program_image.rd64(eb, 72) == 0, "empty ptx off/len");
+    debug.assert(gpu_program_image.rd64(eb, 80) == 0 && gpu_program_image.rd64(eb, 88) == 0, "empty cubin off/len");
+    let empty_dec = gpu_program_image.GpuProgramImage.decode(eb).unwrap();
+    debug.assert(empty_dec.ptx.len() == 0 && empty_dec.cubin.len() == 0, "empty decode");
+    debug.assert(empty_dec.sites.len() == 0 && empty_dec.fn_names.len() == 0, "empty tables");
+
+    let img = make_sample_image();
+    let enc = img.encode().unwrap();
+    let raw = enc.as_slice();
+    debug.assert(raw[0..8].eq(&gpu_program_image.MAGIC), "magic STAVEGPU");
+    debug.assert(reloc.rd32(raw, 8) == 1, "abi version 1");
+    debug.assert(reloc.rd32(raw, 12) == (gpu_program_image.FLAG_TIMINGS | gpu_program_image.FLAG_ALLOC_CHECK | gpu_program_image.FLAG_POLL_BUSY), "flags");
+    let ptx_off = gpu_program_image.rd64(raw, 64) as usize;
+    let ptx_len = gpu_program_image.rd64(raw, 72) as usize;
+    debug.assert(ptx_len == img.ptx.len() + 1 && raw[ptx_off + ptx_len - 1] == 0, "ptx NUL terminated in wire payload");
+
+    let dec = gpu_program_image.GpuProgramImage.decode(raw).unwrap();
+    debug.assert(dec.shim_abi_version == 1, "decoded abi version");
+    debug.assert(dec.config.timings && dec.config.alloc_check && !dec.config.heap_release_enabled && dec.config.poll_busy, "decoded flags");
+    debug.assert(dec.config.block_r == 128 && dec.config.maxnreg == 96, "decoded launch dims");
+    debug.assert(dec.config.hw_stack_bytes == 8192 && dec.config.kernel_shared_bytes == 16384, "decoded stack/shared");
+    debug.assert(dec.config.frame_stack_limit == 16 * 1024 * 1024 && dec.config.heap_initial == 128 * 1024 * 1024, "decoded mem sizes");
+    match dec.config.heap_max {
+        gpu_program_image.HeapMax.Bytes(v) => { debug.assert(v == 4 * 1024 * 1024 * 1024, "decoded heap_max Bytes"); }
+        _ => { debug.assert(false, "expected Bytes"); }
+    }
+    debug.assert(dec.ptx.as_slice().eq(img.ptx.as_slice()), "ptx round-trip strips NUL cleanly");
+    debug.assert(dec.cubin.as_slice().eq(img.cubin.as_slice()), "cubin round-trip");
+    debug.assert(dec.files.len() == 2 && str_eq(dec.files.get_ref(1).as_str(), "src/worker.stv"), "files round-trip");
+    debug.assert(dec.fn_names.len() == 2 && str_eq(dec.fn_names.get_ref(0).as_str(), "app.main"), "fn_names round-trip");
+    debug.assert(dec.sites.len() == 3, "sites count");
+    let s1 = dec.sites.as_slice()[1];
+    debug.assert(s1.file_id == 1 && s1.line == 47 && s1.col == 19 && s1.fn_id == 1, "site 1 fields");
+    let s2 = dec.sites.as_slice()[2];
+    debug.assert(s2.file_id == 0 && s2.line == 99 && s2.col == 1 && s2.fn_id == gpu_program_image.NONE_U32, "site 2 none fn");
+}
+
+test fn gpu_program_image_rejects_bad_and_truncated_bytes() {
+    let short = [83u8, 84, 65, 86, 69];
+    debug.assert(gpu_program_image.GpuProgramImage.decode(&short).is_err(), "rejects short buffer");
+
+    let img = make_sample_image();
+    let mut enc = img.encode().unwrap();
+    enc.as_mut_slice()[0] = 0;
+    debug.assert(gpu_program_image.GpuProgramImage.decode(enc.as_slice()).is_err(), "rejects bad magic");
+
+    let good = img.encode().unwrap();
+    let mut bad_kind = vec.Vec::<u8>.new();
+    bad_kind.extend_from_slice(good.as_slice());
+    bad_kind.as_mut_slice()[48] = 7;
+    debug.assert(gpu_program_image.GpuProgramImage.decode(bad_kind.as_slice()).is_err(), "rejects unknown heap_max kind");
+
+    let trunc = &good.as_slice()[0..good.len() - 4];
+    debug.assert(gpu_program_image.GpuProgramImage.decode(trunc).is_err(), "rejects truncated payload");
+
+    let mut bad_cfg = gpu_program_image.RuntimeConfig.default();
+    bad_cfg.kernel_shared_bytes = gpu_program_image.MAX_KERNEL_SHARED_BYTES + 1;
+    let bad_img = gpu_program_image.GpuProgramImage.new(bad_cfg);
+    debug.assert(bad_img.encode().is_err(), "rejects oversized kernel_shared_bytes");
+}
+
+fn exists_only_env(p: &str) -> bool {
+    return str_eq(p, "/custom/shims/gpu-shim-0.1.0");
+}
+
+fn exists_only_install(p: &str) -> bool {
+    return str_eq(p, "/opt/stave/lib/stave/gpu-shim-0.1.0");
+}
+
+fn exists_none(_p: &str) -> bool {
+    return false;
+}
+
+test fn shim_locate_checks_env_without_fallback_and_install_prefix() {
+    let ok_env = shim_locate.locate_with(
+        Option.Some("/custom/shims/"),
+        Option.Some("/opt/stave/bin/stave"),
+        "0.1.0",
+        exists_only_env,
+    );
+    debug.assert(ok_env.is_ok() && str_eq(ok_env.unwrap().as_str(), "/custom/shims/gpu-shim-0.1.0"), "STAVE_SHIM_DIR match");
+
+    // Must not fall back to install dir when STAVE_SHIM_DIR is explicitly set and missing.
+    let miss_env = shim_locate.locate_with(
+        Option.Some("/missing/shims"),
+        Option.Some("/opt/stave/bin/stave"),
+        "0.1.0",
+        exists_only_install,
+    );
+    match miss_env {
+        Result.Ok(_) => { debug.assert(false, "must not fall back past STAVE_SHIM_DIR"); }
+        Result.Err(msg) => {
+            debug.assert(str_contains(msg.as_str(), "/missing/shims/gpu-shim-0.1.0"), "error names missing STAVE_SHIM_DIR path");
+        }
+    }
+
+    let ok_inst = shim_locate.locate_with(
+        Option.None,
+        Option.Some("/opt/stave/bin/stave"),
+        "0.1.0",
+        exists_only_install,
+    );
+    debug.assert(ok_inst.is_ok() && str_eq(ok_inst.unwrap().as_str(), "/opt/stave/lib/stave/gpu-shim-0.1.0"), "install layout match");
+
+    let empty_env = shim_locate.locate_with(
+        Option.Some(""),
+        Option.Some("/opt/stave/bin/stave"),
+        "0.1.0",
+        exists_only_install,
+    );
+    debug.assert(empty_env.is_ok() && str_eq(empty_env.unwrap().as_str(), "/opt/stave/lib/stave/gpu-shim-0.1.0"), "empty env uses install layout");
+
+    let miss_inst = shim_locate.locate_with(
+        Option.None,
+        Option.Some("/opt/stave/bin/stave"),
+        "0.1.0",
+        exists_none,
+    );
+    match miss_inst {
+        Result.Ok(_) => { debug.assert(false, "missing install shim fails"); }
+        Result.Err(msg) => {
+            debug.assert(str_contains(msg.as_str(), "/opt/stave/lib/stave/gpu-shim-0.1.0"), "error names missing install path");
+        }
+    }
+}
+
+fn verify_embed_on_elf(elf_bytes: &[u8], sec_bytes: &[u8]) {
+    let orig_shnum = shim_embed.section_count(elf_bytes).unwrap();
+    let orig_shstrndx = shim_embed.rd16(elf_bytes, 62);
+    let out1 = shim_embed.embed_bytes(elf_bytes, sec_bytes).unwrap();
+    let out2 = shim_embed.embed_bytes(elf_bytes, sec_bytes).unwrap();
+    debug.assert(out1.as_slice().eq(out2.as_slice()), "embed_bytes is byte-identical");
+
+    let b = out1.as_slice();
+    debug.assert(shim_embed.section_count(b).unwrap() == orig_shnum + 1, "added one section");
+    debug.assert(shim_embed.rd16(b, 62) == orig_shstrndx, "shstrndx preserved");
+    // Program headers and loaded bytes at the start of the ELF stay identical.
+    let phoff = gpu_program_image.rd64(elf_bytes, 32) as usize;
+    let phent = shim_embed.rd16(elf_bytes, 54) as usize;
+    let phnum = shim_embed.rd16(elf_bytes, 56) as usize;
+    let ph_end = phoff + phent * phnum;
+    debug.assert(b[phoff..ph_end].eq(&elf_bytes[phoff..ph_end]), "program headers untouched");
+
+    // Inspect `.stave.gpu` section header (always the last section header).
+    let new_shoff = gpu_program_image.rd64(b, 40) as usize;
+    let gpu_sh = new_shoff + (orig_shnum as usize) * 64;
+    debug.assert(reloc.rd32(b, gpu_sh + 4) == 1, "SHT_PROGBITS");
+    debug.assert(gpu_program_image.rd64(b, gpu_sh + 8) == 0, "non-SHF_ALLOC (sh_flags == 0)");
+    debug.assert(gpu_program_image.rd64(b, gpu_sh + 16) == 0, "sh_addr == 0");
+    debug.assert(gpu_program_image.rd64(b, gpu_sh + 48) == 8, "sh_addralign == 8");
+
+    let (r_lo, r_hi) = shim_embed.find_section_range(b, gpu_program_image.SECTION_NAME).unwrap();
+    debug.assert((r_lo & 7) == 0 && (r_hi - r_lo) == sec_bytes.len(), "aligned .stave.gpu section range");
+    debug.assert(b[r_lo..r_hi].eq(sec_bytes), ".stave.gpu bytes match input");
+    debug.assert(gpu_program_image.GpuProgramImage.decode(&b[r_lo..r_hi]).is_ok(), "embedded .stave.gpu decodes cleanly");
+    debug.assert(shim_embed.embed_bytes(b, sec_bytes).is_err(), "refuses duplicate .stave.gpu");
+}
+
+test fn shim_embed_static_and_dynamic_elf_deterministic_and_non_alloc() {
+    let img = make_sample_image();
+    let sec = img.encode().unwrap();
+    let stat = build_static_test_elf();
+    verify_embed_on_elf(stat.as_slice(), sec.as_slice());
+    let dyn_elf = build_dynamic_test_elf();
+    verify_embed_on_elf(dyn_elf.as_slice(), sec.as_slice());
+}

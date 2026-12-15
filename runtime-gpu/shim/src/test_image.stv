@@ -1,0 +1,380 @@
+// Unit tests for shim `.stave.gpu` extraction, ABI version errors, `STAVE_GPU_HEAP_MAX`
+// validation, panic/cannot-start formatting, and runtime timings formatting.
+import env;
+import heap;
+import image;
+import mem as chmem;
+import report;
+import std.debug;
+import std.mem as smem;
+import std.vec;
+import timings;
+
+fn str_eq(a: &str, b: &str) -> bool {
+    return smem.str_bytes(a).eq(smem.str_bytes(b));
+}
+
+fn str_contains(hay: &str, needle: &str) -> bool {
+    let hb = smem.str_bytes(hay);
+    let nb = smem.str_bytes(needle);
+    if nb.len() == 0 { return true; }
+    if nb.len() > hb.len() { return false; }
+    let limit = hb.len() - nb.len() + 1;
+    for i in 0..limit {
+        if hb[i..i + nb.len()].eq(nb) { return true; }
+    }
+    return false;
+}
+
+fn push16(out: &mut vec.Vec<u8>, v: u16) {
+    out.push(v as% u8);
+    out.push((v >> 8) as% u8);
+}
+
+fn push32(out: &mut vec.Vec<u8>, v: u32) {
+    for i in 0..4u32 { out.push((v >> (8 * i)) as% u8); }
+}
+
+fn push64(out: &mut vec.Vec<u8>, v: u64) {
+    for i in 0..8u64 { out.push((v >> (8 * i)) as% u8); }
+}
+
+fn wr32(buf: &mut [u8], at: usize, v: u32) {
+    for i in 0..4usize { buf[at + i] = (v >> ((8 * i) as% u32)) as% u8; }
+}
+
+fn wr64(buf: &mut [u8], at: usize, v: u64) {
+    for i in 0..8usize { buf[at + i] = (v >> ((8 * i) as u64)) as% u8; }
+}
+
+fn build_wire_image(abi_ver: u32, flags: u32, ptx: &str) -> vec.Vec<u8> {
+    let mut st = vec.Vec::<u8>.new();
+    let f_str = smem.str_bytes("src/demo.stv");
+    let fn_str = smem.str_bytes("demo.main");
+    let dir_off: usize = 8;
+    let site_off = dir_off + 8;
+    let pool_off = site_off + 16;
+    push32(&mut st, 1);
+    push32(&mut st, 1);
+    push32(&mut st, pool_off as% u32);
+    push32(&mut st, f_str.len() as% u32);
+    push32(&mut st, 0);
+    push32(&mut st, 14);
+    push32(&mut st, 9);
+    push32(&mut st, 0);
+    st.extend_from_slice(f_str);
+    st.push(0);
+
+    let mut ft = vec.Vec::<u8>.new();
+    push32(&mut ft, 1);
+    push32(&mut ft, 12);
+    push32(&mut ft, fn_str.len() as% u32);
+    ft.extend_from_slice(fn_str);
+    ft.push(0);
+
+    let mut out = vec.Vec::<u8>.new();
+    for i in 0..image.HEADER_SIZE { out.push(0); }
+    let ptx_b = smem.str_bytes(ptx);
+    let mut ptx_off: u64 = 0;
+    let mut ptx_len: u64 = 0;
+    if ptx_b.len() > 0 {
+        ptx_off = out.len() as u64;
+        out.extend_from_slice(ptx_b);
+        out.push(0);
+        ptx_len = (ptx_b.len() as u64) + 1;
+    }
+    while (out.len() & 7) != 0 { out.push(0); }
+    let st_off = out.len() as u64;
+    let st_len = st.len() as u64;
+    out.extend_from_slice(st.as_slice());
+
+    while (out.len() & 7) != 0 { out.push(0); }
+    let ft_off = out.len() as u64;
+    let ft_len = ft.len() as u64;
+    out.extend_from_slice(ft.as_slice());
+
+    let b = out.as_mut_slice();
+    for i in 0..8usize { b[i] = image.MAGIC[i]; }
+    wr32(b, 8, abi_ver);
+    wr32(b, 12, flags);
+    wr32(b, 16, 256);
+    wr32(b, 20, 64);
+    wr32(b, 24, 4096);
+    wr32(b, 28, 0);
+    wr64(b, 32, 8 * 1024 * 1024);
+    wr64(b, 40, 256 * 1024 * 1024);
+    b[48] = image.HEAP_MAX_PERCENT_FREE;
+    wr64(b, 56, 90);
+    wr64(b, 64, ptx_off);
+    wr64(b, 72, ptx_len);
+    wr64(b, 80, 0);
+    wr64(b, 88, 0);
+    wr64(b, 96, st_off);
+    wr64(b, 104, st_len);
+    wr64(b, 112, ft_off);
+    wr64(b, 120, ft_len);
+    return out;
+}
+
+fn build_minimal_elf(with_gpu_sec: bool, sec_bytes: &[u8]) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    let ident = [0x7fu8, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    out.extend_from_slice(&ident);
+    push16(&mut out, 2);
+    push16(&mut out, 62);
+    push32(&mut out, 1);
+    push64(&mut out, 0x401000);
+    push64(&mut out, 0);
+    let shoff_idx: usize = 40;
+    push64(&mut out, 0);
+    push32(&mut out, 0);
+    push16(&mut out, 64);
+    push16(&mut out, 56);
+    push16(&mut out, 0);
+    push16(&mut out, 64);
+    let shnum: u16 = if with_gpu_sec then 3u16 else 2u16;
+    push16(&mut out, shnum);
+    push16(&mut out, 1);
+
+    let mut shstr = vec.Vec::<u8>.new();
+    shstr.push(0);
+    let shstr_nm = shstr.len() as% u32;
+    shstr.extend_from_slice(smem.str_bytes(".shstrtab"));
+    shstr.push(0);
+    let gpu_nm = shstr.len() as% u32;
+    if with_gpu_sec {
+        shstr.extend_from_slice(smem.str_bytes(".stave.gpu"));
+        shstr.push(0);
+    }
+
+    let shstr_off = out.len() as u64;
+    let shstr_len = shstr.len() as u64;
+    out.extend_from_slice(shstr.as_slice());
+
+    let mut gpu_off: u64 = 0;
+    if with_gpu_sec {
+        while (out.len() & 7) != 0 { out.push(0); }
+        gpu_off = out.len() as u64;
+        out.extend_from_slice(sec_bytes);
+    }
+
+    while (out.len() & 7) != 0 { out.push(0); }
+    let shoff = out.len() as u64;
+    wr64(out.as_mut_slice(), shoff_idx, shoff);
+
+    // Section 0: SHT_NULL
+    for i in 0..64usize { out.push(0); }
+
+    // Section 1: .shstrtab
+    push32(&mut out, shstr_nm);
+    push32(&mut out, 3);
+    push64(&mut out, 0);
+    push64(&mut out, 0);
+    push64(&mut out, shstr_off);
+    push64(&mut out, shstr_len);
+    push32(&mut out, 0);
+    push32(&mut out, 0);
+    push64(&mut out, 1);
+    push64(&mut out, 0);
+
+    if with_gpu_sec {
+        push32(&mut out, gpu_nm);
+        push32(&mut out, 1);
+        push64(&mut out, 0);
+        push64(&mut out, 0);
+        push64(&mut out, gpu_off);
+        push64(&mut out, sec_bytes.len() as u64);
+        push32(&mut out, 0);
+        push32(&mut out, 0);
+        push64(&mut out, 8);
+        push64(&mut out, 0);
+    }
+    return out;
+}
+
+test fn image_elf_extract_abi_version_and_truncation_errors() {
+    let wire = build_wire_image(1, image.FLAG_TIMINGS | image.FLAG_POLL_BUSY, ".version 7.3\n");
+    let elf_ok = build_minimal_elf(true, wire.as_slice());
+    let img = image.load_from_elf_bytes(elf_ok.as_slice()).unwrap();
+    debug.assert(img.shim_abi_version == 1 && img.config.timings && img.config.poll_busy, "decoded config");
+    debug.assert(!img.config.alloc_check && img.config.block_r == 256, "remaining fields");
+    let pz = img.ptx_z();
+    debug.assert(pz.len() > 0 && pz.as_slice()[pz.len() - 1] == 0, "ptx_z NUL terminated");
+    debug.assert(str_eq(img.format_site(0).as_str(), "src/demo.stv:14:9 in demo.main"), "site format");
+    debug.assert(str_eq(img.format_site(99).as_str(), "<unknown>:0:0 in <unknown>"), "missing site fallback");
+
+    let empty: [u8; 0] = [];
+    let elf_missing = build_minimal_elf(false, &empty);
+    match image.load_from_elf_bytes(elf_missing.as_slice()) {
+        Result.Ok(_) => { debug.assert(false, "missing section must error"); }
+        Result.Err(msg) => {
+            debug.assert(str_eq(msg.as_str(), "missing or truncated .stave.gpu image"), "missing section msg");
+        }
+    }
+
+    let wire_v9 = build_wire_image(9, 0, ".version 7.3\n");
+    let elf_v9 = build_minimal_elf(true, wire_v9.as_slice());
+    match image.load_from_elf_bytes(elf_v9.as_slice()) {
+        Result.Ok(_) => { debug.assert(false, "abi mismatch must error"); }
+        Result.Err(msg) => {
+            debug.assert(str_eq(msg.as_str(), "image ABI version 9, shim expects 1"), "exact ABI mismatch msg");
+        }
+    }
+
+    let trunc = &wire.as_slice()[0..64];
+    match image.parse_section_bytes(trunc) {
+        Result.Ok(_) => { debug.assert(false, "truncated header must error"); }
+        Result.Err(msg) => {
+            debug.assert(str_eq(msg.as_str(), "missing or truncated .stave.gpu image"), "truncated error msg");
+        }
+    }
+
+    let mut bad_blk = vec.Vec::<u8>.new();
+    bad_blk.extend_from_slice(wire.as_slice());
+    wr32(bad_blk.as_mut_slice(), 16, 0);
+    debug.assert(image.parse_section_bytes(bad_blk.as_slice()).is_err(), "rejects block_r == 0");
+    wr32(bad_blk.as_mut_slice(), 16, 33);
+    debug.assert(image.parse_section_bytes(bad_blk.as_slice()).is_err(), "rejects non-warp block_r");
+    wr32(bad_blk.as_mut_slice(), 16, 2048);
+    debug.assert(image.parse_section_bytes(bad_blk.as_slice()).is_err(), "rejects block_r > 1024");
+
+    let mut bad_pct = vec.Vec::<u8>.new();
+    bad_pct.extend_from_slice(wire.as_slice());
+    wr64(bad_pct.as_mut_slice(), 56, 0);
+    debug.assert(image.parse_section_bytes(bad_pct.as_slice()).is_err(), "rejects 0% heap_max in image");
+    wr64(bad_pct.as_mut_slice(), 56, 101);
+    debug.assert(image.parse_section_bytes(bad_pct.as_slice()).is_err(), "rejects 101% heap_max in image");
+}
+
+test fn env_heap_max_parsing_and_min_resolution() {
+    match env.parse_heap_max("40GiB").unwrap() {
+        image.HeapMax.Bytes(b) => { debug.assert(b == 40u64 * 1024 * 1024 * 1024, "40GiB"); }
+        _ => { debug.assert(false, "expected Bytes"); }
+    }
+    match env.parse_heap_max("50%").unwrap() {
+        image.HeapMax.PercentFree(p) => { debug.assert(p == 50, "50%"); }
+        _ => { debug.assert(false, "expected PercentFree"); }
+    }
+
+    let bad_inputs = ["", "0%", "101%", "0GiB", "08GiB", "40GB", "1.5GiB", "-1GiB", "50 GiB", "99999999TiB"];
+    for i in 0..bad_inputs.len() {
+        let inp = bad_inputs[i];
+        match env.parse_heap_max(inp) {
+            Result.Ok(_) => { debug.assert(false, "invalid heap_max must fail"); }
+            Result.Err(msg) => {
+                debug.assert(str_contains(msg.as_str(), "invalid STAVE_GPU_HEAP_MAX \""), "exact invalid prefix");
+                debug.assert(str_contains(msg.as_str(), "expected a size like \"40GiB\" or a percentage like \"50%\""), "exact expected hint");
+            }
+        }
+    }
+
+    let too_small_b = env.parse_heap_max("32MiB").unwrap();
+    match env.resolve_heap_max(too_small_b, 8u64 * 1024 * 1024 * 1024, env.VMM_ALIGN_BYTES) {
+        Result.Ok(_) => { debug.assert(false, "32MiB < 64 MiB must fail"); }
+        Result.Err(msg) => {
+            debug.assert(str_eq(msg.as_str(), "heap_max resolves to 32 MiB, below the 64 MiB minimum"), "32 MiB error");
+        }
+    }
+
+    let small_pct = env.parse_heap_max("10%").unwrap();
+    match env.resolve_heap_max(small_pct, 500u64 * 1024 * 1024, env.VMM_ALIGN_BYTES) {
+        Result.Ok(_) => { debug.assert(false, "10% of 500MiB < 64 MiB must fail"); }
+        Result.Err(msg) => {
+            debug.assert(str_eq(msg.as_str(), "heap_max resolves to 50 MiB, below the 64 MiB minimum"), "50 MiB pct error");
+        }
+    }
+
+    let ok_cap = env.resolve_heap_max(small_pct, 1024u64 * 1024 * 1024, env.VMM_ALIGN_BYTES).unwrap();
+    debug.assert(ok_cap == 102u64 * 1024 * 1024, "10% of 1 GiB aligns down to 102 MiB");
+}
+
+test fn report_and_timings_formatting() {
+    debug.assert(
+        str_eq(
+            report.format_cannot_start("missing or truncated .stave.gpu image").as_str(),
+            "stave: cannot start GPU program: missing or truncated .stave.gpu image\n",
+        ),
+        "cannot start line",
+    );
+    debug.assert(
+        str_eq(
+            report.format_device_fault("CUDA_ERROR_ILLEGAL_ADDRESS").as_str(),
+            "device fault: CUDA_ERROR_ILLEGAL_ADDRESS (unsafe code or compiler bug)\n",
+        ),
+        "device fault line",
+    );
+
+    let wire = build_wire_image(1, image.FLAG_TIMINGS, ".version 7.3\n");
+    let img = image.parse_section_bytes(wire.as_slice()).unwrap();
+
+    let mut err = chmem.ErrorRecord.zero();
+    err.status = 1;
+    err.site_id = 0;
+    err.kind = report.KIND_BOUNDS;
+    err.block = [2, 0, 0];
+    err.thread = [5, 0, 0];
+    debug.assert(
+        str_eq(
+            report.format_gpu_panic(&img, &err).as_str(),
+            "panic: Bounds at src/demo.stv:14:9 in demo.main (thread block (2,0,0) thread (5,0,0))\n",
+        ),
+        "gpu panic bounds line",
+    );
+
+    err.kind = report.KIND_ALLOC_CHECK;
+    err.operands = [report.ALLOC_CHECK_REDZONE, 64, 0, 0];
+    debug.assert(
+        str_eq(
+            report.format_gpu_panic(&img, &err).as_str(),
+            "panic: AllocCheck(red zone overwritten (block of 64 B allocated at src/demo.stv:14:9)) at src/demo.stv:14:9 in demo.main (thread block (2,0,0) thread (5,0,0))\n",
+        ),
+        "alloc check redzone line",
+    );
+
+    let mut t = timings.RunTimings.zero();
+    t.driver_init_ns = 118_400_000;
+    t.start_window_t0_ns = 1_000_000_000;
+    t.stack_limit_ns = 2_200_000;
+    t.heap_ns = 410_000;
+    t.module_ns = 1_180_000;
+    t.slots_ns = 310_000;
+    t.staging_ns = 220_000;
+    t.launch_t0_ns = 1_004_540_000;
+    t.main_t0_dev_ns = 500_000;
+    t.clock_offset_ns = 1_004_110_000;
+    t.grid_blocks = 336;
+    t.block_r = 256;
+    t.maxnreg = 64;
+    t.n_slots = 2688;
+    t.heap_mapped = 256u64 * 1024 * 1024;
+    t.heap_max = 432u64 * 1024 * 1024 * 1024 / 10;
+    t.frame_high_water = 12 * 1024;
+    t.stop_req_host_ns = 1_010_000_000;
+    t.grid_exit_host_ns = 1_010_021_000;
+
+    let formatted = timings.format_all(&t, &img.config);
+    debug.assert(str_contains(formatted.as_str(), "gpu run: driver init 118.4 ms (not gated)\n"), "driver init line");
+    debug.assert(str_contains(formatted.as_str(), "start\u{2192}main 4.61 ms (stack limit 2.20, heap 0.41, module 1.18, slots 0.31, staging 0.22, launch\u{2192}main 0.07)"), "start->main line");
+    debug.assert(str_contains(formatted.as_str(), "gpu run: grid 336x256 (R=256, regs 64), slots 2688, shared 0 B/block\n"), "grid line");
+    debug.assert(str_contains(formatted.as_str(), "gpu run: heap mapped 256 MiB, max 43.2 GiB, grow steps 0; frame stack high water 12 KiB/thread\n"), "heap line");
+    debug.assert(str_contains(formatted.as_str(), "stop\u{2192}grid exit 21 \u{00B5}s\n"), "exit timing line");
+
+    // Verify large u64 values do not overflow during GiB/KiB formatting.
+    t.heap_max = 0xFFFF_FFFF_FFFF_F000u64;
+    t.frame_high_water = 0xFFFF_FFFF_FFFF_FFFFu64;
+    let huge = timings.format_all(&t, &img.config);
+    debug.assert(str_contains(huge.as_str(), "GiB"), "large heap_max formats without overflow");
+
+    debug.assert(heap.min_initial_bytes(2688, env.VMM_ALIGN_BYTES) == 46u64 * 1024 * 1024, "2688 warps need 46 MiB min heap_mapped");
+    debug.assert(heap.min_initial_bytes(4032, env.VMM_ALIGN_BYTES) == 54u64 * 1024 * 1024, "4032 warps need 54 MiB min heap_mapped");
+
+    let mut lr = chmem.LeakReport.zero();
+    lr.errors = 0;
+    lr.leak_count = 1;
+    lr.leak_bytes = 128;
+    lr.shown = 1;
+    lr.entries[0] = chmem.LeakEntry.{ size: 128, site_id: 0, pad: 0 };
+    let lmsg = report.format_leak_report(&img, &lr);
+    debug.assert(str_contains(lmsg.as_str(), "alloc-check: 0 errors, 1 leaks (128 B)\n"), "leak summary line");
+    debug.assert(str_contains(lmsg.as_str(), "alloc-check: leak 128 B allocated at src/demo.stv:14:9 in demo.main\n"), "leak entry line");
+}

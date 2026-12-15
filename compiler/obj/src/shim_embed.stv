@@ -1,0 +1,233 @@
+// Appends the `.stave.gpu` (`SHT_PROGBITS`, non-`SHF_ALLOC`) section to a prebuilt host shim ELF
+// and rewrites its section header table deterministically with output mode 0755.
+import dwarf;
+import gpu_program_image;
+import reloc;
+import stub;
+import std.io;
+import std.mem;
+import std.string;
+import std.vec;
+
+const EHDR_SIZE: usize = 64;
+const SHDR_SIZE: usize = 64;
+const SHT_PROGBITS: u32 = 1;
+const SHT_STRTAB: u32 = 3;
+const MODE_EXEC_0755: u32 = 0x1ED;
+const SHN_LORESERVE: u16 = 0xFF00;
+
+pub fn rd16(b: &[u8], at: usize) -> u16 {
+    let mut v: u16 = 0;
+    for i in 0..2usize {
+        v = v | ((b[at + i] as u16) << ((8 * i) as% u16));
+    }
+    return v;
+}
+
+fn wr16(b: &mut [u8], at: usize, v: u16) {
+    b[at] = v as% u8;
+    b[at + 1] = (v >> 8) as% u8;
+}
+
+fn align_up_usize(n: usize, a: usize) -> usize {
+    let rem = n % a;
+    return if rem == 0 then n else n + (a - rem);
+}
+
+fn cstr_eq(strtab: &[u8], off: usize, target: &[u8]) -> bool {
+    if off >= strtab.len() { return false; }
+    let mut i: usize = 0;
+    while i < target.len() {
+        if off + i >= strtab.len() || strtab[off + i] != target[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return off + i < strtab.len() && strtab[off + i] == 0;
+}
+
+struct ElfShMeta {
+    shoff: usize,
+    shnum: u16,
+    shstrndx: u16,
+    shstr_off: usize,
+    shstr_size: usize,
+}
+
+fn parse_elf64_shdrs(b: &[u8]) -> Result<ElfShMeta, string.String> {
+    if b.len() < EHDR_SIZE {
+        return Result.Err(string.String.from_str("shim ELF is smaller than ELF64 header"));
+    }
+    if b[0] != 0x7F || b[1] != 69 || b[2] != 76 || b[3] != 70 {
+        return Result.Err(string.String.from_str("shim file is not an ELF binary"));
+    }
+    if b[4] != 2 || b[5] != 1 {
+        return Result.Err(string.String.from_str("shim ELF must be ELF64 little-endian"));
+    }
+    let shentsize = rd16(b, 58);
+    if shentsize != (SHDR_SIZE as% u16) {
+        return Result.Err(string.String.from_str("shim ELF has unexpected e_shentsize"));
+    }
+    let shoff_u64 = gpu_program_image.rd64(b, 40);
+    let shnum = rd16(b, 60);
+    let shstrndx = rd16(b, 62);
+    if shoff_u64 == 0 || shnum == 0 || shstrndx >= shnum {
+        return Result.Err(string.String.from_str("shim ELF missing section header table or .shstrtab"));
+    }
+    let total_sh = (shnum as u64) * (SHDR_SIZE as u64);
+    let len_u64 = b.len() as u64;
+    if shoff_u64 > len_u64 || total_sh > len_u64 - shoff_u64 {
+        return Result.Err(string.String.from_str("shim ELF section header table extends past EOF"));
+    }
+    let shoff = shoff_u64 as usize;
+    let strhdr = shoff + (shstrndx as usize) * SHDR_SIZE;
+    let shstr_type = reloc.rd32(b, strhdr + 4);
+    if shstr_type != SHT_STRTAB {
+        return Result.Err(string.String.from_str("shim ELF .shstrtab header is not SHT_STRTAB"));
+    }
+    let ss_off_u64 = gpu_program_image.rd64(b, strhdr + 24);
+    let ss_size_u64 = gpu_program_image.rd64(b, strhdr + 32);
+    if ss_off_u64 > len_u64 || ss_size_u64 > len_u64 - ss_off_u64 {
+        return Result.Err(string.String.from_str("shim ELF .shstrtab extends past EOF"));
+    }
+    return Result.Ok(ElfShMeta.{
+        shoff: shoff,
+        shnum: shnum,
+        shstrndx: shstrndx,
+        shstr_off: ss_off_u64 as usize,
+        shstr_size: ss_size_u64 as usize,
+    });
+}
+
+pub fn find_section_range(elf_bytes: &[u8], name: &str) -> Result<(usize, usize), string.String> {
+    let m = parse_elf64_shdrs(elf_bytes)?;
+    let strtab = &elf_bytes[m.shstr_off..m.shstr_off + m.shstr_size];
+    let target = mem.str_bytes(name);
+    for idx in 0..(m.shnum as usize) {
+        let h = m.shoff + idx * SHDR_SIZE;
+        let nm_off = reloc.rd32(elf_bytes, h) as usize;
+        if cstr_eq(strtab, nm_off, target) {
+            let off_u64 = gpu_program_image.rd64(elf_bytes, h + 24);
+            let sz_u64 = gpu_program_image.rd64(elf_bytes, h + 32);
+            let tot = elf_bytes.len() as u64;
+            if off_u64 > tot || sz_u64 > tot - off_u64 {
+                return Result.Err(string.String.from_str("ELF section extends past EOF"));
+            }
+            return Result.Ok((off_u64 as usize, (off_u64 + sz_u64) as usize));
+        }
+    }
+    return Result.Err(f"missing ELF section {name}");
+}
+
+pub fn section_count(elf_bytes: &[u8]) -> Result<u16, string.String> {
+    let m = parse_elf64_shdrs(elf_bytes)?;
+    return Result.Ok(m.shnum);
+}
+
+// Appends `.stave.gpu` with `section_bytes` to `shim_bytes`, rewriting the section header table
+// cleanly and deterministically. Refuses if `.stave.gpu` already exists.
+pub fn embed_bytes(shim_bytes: &[u8], section_bytes: &[u8]) -> Result<vec.Vec<u8>, string.String> {
+    let m = parse_elf64_shdrs(shim_bytes)?;
+    if m.shnum >= SHN_LORESERVE - 1 {
+        return Result.Err(string.String.from_str("shim ELF has too many section headers"));
+    }
+
+    let strtab = &shim_bytes[m.shstr_off..m.shstr_off + m.shstr_size];
+    let sec_name = mem.str_bytes(gpu_program_image.SECTION_NAME);
+    for idx in 0..(m.shnum as usize) {
+        let h = m.shoff + idx * SHDR_SIZE;
+        let nm_off = reloc.rd32(shim_bytes, h) as usize;
+        if cstr_eq(strtab, nm_off, sec_name) {
+            return Result.Err(string.String.from_str("ELF already contains a .stave.gpu section"));
+        }
+    }
+
+    let sh_end = m.shoff + (m.shnum as usize) * SHDR_SIZE;
+    let shdrs_at_eof = sh_end == shim_bytes.len();
+    let strtab_before_sh = shdrs_at_eof && align_up_usize(m.shstr_off + m.shstr_size, 8) == m.shoff;
+    if m.shstr_size > 0xFFFF_FFFE - sec_name.len() - 2 {
+        return Result.Err(string.String.from_str(".shstrtab exceeds 32-bit offsets"));
+    }
+
+    let prefix_end = if strtab_before_sh then (m.shstr_off + m.shstr_size) else if shdrs_at_eof then m.shoff else shim_bytes.len();
+    let extra_cap = sec_name.len() + 1 + section_bytes.len() + ((m.shnum as usize) + 1) * SHDR_SIZE + 32;
+    let mut out = vec.Vec::<u8>.with_capacity(prefix_end + extra_cap);
+    out.extend_from_slice(&shim_bytes[0..prefix_end]);
+
+    let new_shstr_off: u64 = m.shstr_off as u64;
+    let mut new_shstr_name_off: u32 = m.shstr_size as% u32;
+    let mut final_shstr_off: u64 = new_shstr_off;
+
+    if strtab_before_sh {
+        if m.shstr_size == 0 || strtab[m.shstr_size - 1] != 0 {
+            out.push(0);
+            new_shstr_name_off = (m.shstr_size + 1) as% u32;
+        }
+        out.extend_from_slice(sec_name);
+        out.push(0);
+    } else {
+        final_shstr_off = out.len() as u64;
+        out.extend_from_slice(strtab);
+        if m.shstr_size == 0 || strtab[m.shstr_size - 1] != 0 {
+            out.push(0);
+            new_shstr_name_off = (m.shstr_size + 1) as% u32;
+        }
+        out.extend_from_slice(sec_name);
+        out.push(0);
+    }
+
+    let actual_shstr_size = (new_shstr_name_off as u64) + (sec_name.len() as u64) + 1;
+
+    gpu_program_image.pad8(&mut out);
+    let sec_off = out.len() as u64;
+    out.extend_from_slice(section_bytes);
+
+    gpu_program_image.pad8(&mut out);
+    let new_shoff = out.len() as u64;
+
+    // Copy original section headers, updating `.shstrtab` offset/size.
+    out.extend_from_slice(&shim_bytes[m.shoff..sh_end]);
+    let shstr_row_at = (new_shoff as usize) + (m.shstrndx as usize) * SHDR_SIZE;
+    {
+        let b = out.as_mut_slice();
+        reloc.wr64(b, shstr_row_at + 24, final_shstr_off);
+        reloc.wr64(b, shstr_row_at + 32, actual_shstr_size);
+    }
+
+    // Append `.stave.gpu` section header: SHT_PROGBITS, flags = 0 (non-alloc), addr = 0, align = 8.
+    dwarf.push32(&mut out, new_shstr_name_off);
+    dwarf.push32(&mut out, SHT_PROGBITS);
+    stub.push64(&mut out, 0);
+    stub.push64(&mut out, 0);
+    stub.push64(&mut out, sec_off);
+    stub.push64(&mut out, section_bytes.len() as u64);
+    dwarf.push32(&mut out, 0);
+    dwarf.push32(&mut out, 0);
+    stub.push64(&mut out, 8);
+    stub.push64(&mut out, 0);
+
+    let new_shnum = m.shnum + 1;
+    {
+        let b = out.as_mut_slice();
+        reloc.wr64(b, 40, new_shoff);
+        wr16(b, 60, new_shnum);
+    }
+    return Result.Ok(out);
+}
+
+pub fn embed_file(
+    shim_path: &str,
+    out_path: &str,
+    section_bytes: &[u8],
+) -> Result<(), string.String> {
+    let mut shim = vec.Vec::<u8>.new();
+    match io.read_file(shim_path) {
+        Result.Ok(v) => { shim = v; }
+        Result.Err(e) => { return Result.Err(f"cannot read shim {shim_path}: {e}"); }
+    }
+    let embedded = embed_bytes(shim.as_slice(), section_bytes)?;
+    match io.write_file_atomic(out_path, embedded.as_slice(), MODE_EXEC_0755) {
+        Result.Ok(()) => { return Result.Ok(()); }
+        Result.Err(e) => { return Result.Err(f"cannot write GPU executable {out_path}: {e}"); }
+    }
+}

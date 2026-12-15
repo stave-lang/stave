@@ -1,0 +1,582 @@
+// Host-service channel poller and bounded worker pool: dispatches all device RPC opcodes
+// using non-blocking streams, pinned staging buffers, and adaptive/busy backoff.
+import driver;
+import heap;
+import image;
+import mem as chmem;
+import ops_fs;
+import ops_heap;
+import ops_jit;
+import ops_proc;
+import ops_sock;
+import report;
+import std.atomic;
+import std.core;
+import std.mem as smem;
+import std.sync;
+import std.time;
+import std.vec;
+
+pub struct WaiterState {
+    pub done: atomic.Bool,
+    pub fault_code: atomic.U32,
+    pub exit_host_ns: atomic.U64,
+}
+
+impl WaiterState {
+    pub fn new() -> WaiterState {
+        return WaiterState.{
+            done: atomic.Bool.new(false),
+            fault_code: atomic.U32.new(0),
+            exit_host_ns: atomic.U64.new(0),
+        };
+    }
+}
+
+pub enum StopReason {
+    Exit(i32),
+    Panic(chmem.ErrorRecord),
+    Fault(i32),
+    ControlStopped(chmem.ControlBlock),
+    StreamEnded,
+}
+
+impl core.Copy for StopReason {}
+
+pub struct PollOutcome {
+    pub reason: StopReason,
+    pub stop_req_host_ns: u64,
+    pub idle_enter: u32,
+    pub idle_leave: u32,
+    pub panic_msg: vec.Vec<u8>,
+    pub panic_has_trace: bool,
+    pub panic_trace_origin: u32,
+    pub panic_trace_count: u32,
+    pub panic_trace_ring: [u32; 32],
+}
+
+// Mutex rank order (must acquire strictly in ascending rank if ever nested):
+// rank 1: heap_lock, rank 2: sink_lock, rank 3: tables_lock, rank 4: WorkerPool q_lock.
+pub struct ShimServices {
+    pub heap_lock: sync.Mutex<heap.DeviceHeap, 1>,
+    pub sink_lock: sync.Mutex<report.PanicSink, 2>,
+    pub tables_lock: sync.Mutex<ops_proc.ProcTables, 3>,
+    pub release_enabled: bool,
+}
+
+impl ShimServices {
+    pub fn new(dev_heap: heap.DeviceHeap, release_enabled: bool) -> ShimServices {
+        return ShimServices.{
+            heap_lock: sync.Mutex::<heap.DeviceHeap, 1>.new(dev_heap),
+            sink_lock: sync.Mutex::<report.PanicSink, 2>.new(report.PanicSink.new()),
+            tables_lock: sync.Mutex::<ops_proc.ProcTables, 3>.new(ops_proc.ProcTables.new()),
+            release_enabled: release_enabled,
+        };
+    }
+}
+
+pub struct WorkItem {
+    pub slot: u32,
+    pub opcode: u16,
+    pub flags: u16,
+    pub mask: u32,
+    pub seq: u64,
+}
+
+impl core.Copy for WorkItem {}
+
+struct WorkQueueState {
+    pub items: vec.Vec<WorkItem>,
+    pub head: usize,
+    pub stop: bool,
+}
+
+pub struct WorkerPool {
+    q_lock: sync.Mutex<WorkQueueState, 4>,
+    notify_seq: atomic.U32,
+    in_flight: atomic.U32,
+}
+
+impl WorkerPool {
+    pub fn new() -> WorkerPool {
+        let init_q = WorkQueueState.{
+            items: vec.Vec::<WorkItem>.new(),
+            head: 0,
+            stop: false,
+        };
+        return WorkerPool.{
+            q_lock: sync.Mutex::<WorkQueueState, 4>.new(init_q),
+            notify_seq: atomic.U32.new(0),
+            in_flight: atomic.U32.new(0),
+        };
+    }
+
+    pub fn has_in_flight(&self) -> bool {
+        return self.in_flight.load() != 0;
+    }
+
+    pub fn enqueue(&self, item: WorkItem) {
+        let _ = self.in_flight.fetch_add(1);
+        let mut g = self.q_lock.lock();
+        g.get_mut().items.push(item);
+        smem.drop(g);
+        let _ = self.notify_seq.fetch_add(1);
+        let _ = unsafe("notify_seq has 4-byte aligned u32 layout") driver.sys_futex_wake_private(
+            &self.notify_seq as *const atomic.U32 as usize,
+            1,
+        );
+    }
+
+    pub fn shutdown(&self) {
+        let mut g = self.q_lock.lock();
+        g.get_mut().stop = true;
+        smem.drop(g);
+        let _ = self.notify_seq.fetch_add(1);
+        let _ = unsafe("notify_seq has 4-byte aligned u32 layout") driver.sys_futex_wake_private(
+            &self.notify_seq as *const atomic.U32 as usize,
+            64,
+        );
+    }
+
+    pub fn dequeue(&self) -> Option<WorkItem> {
+        loop {
+            let seq_before = self.notify_seq.load();
+            let mut g = self.q_lock.lock();
+            let st = g.get_mut();
+            if st.head < st.items.len() {
+                let item = st.items.as_slice()[st.head];
+                st.head = st.head + 1;
+                if st.head == st.items.len() {
+                    st.items.clear();
+                    st.head = 0;
+                }
+                return Option.Some(item);
+            }
+            let stopping = st.stop;
+            smem.drop(g);
+            if stopping {
+                return Option.None;
+            }
+            let _ = unsafe("notify_seq has 4-byte aligned u32 layout") driver.sys_futex_wait_private(
+                &self.notify_seq as *const atomic.U32 as usize,
+                seq_before,
+            );
+        }
+    }
+
+    pub fn finish_one(&self) {
+        let _ = self.in_flight.fetch_add(0u32 -% 1);
+    }
+}
+
+const IDLE_ENTER_NS: u64 = 10_000_000;
+const IDLE_DEEP_NS: u64 = 1_000_000_000;
+const SLEEP_SHORT_NS: u64 = 50_000;
+const SLEEP_DEEP_NS: u64 = 1_000_000;
+const CTL_POLL_INTERVAL_NS: u64 = 50_000;
+
+fn make_outcome(
+    reason: StopReason,
+    stop_ns: u64,
+    idle_enter: u32,
+    idle_leave: u32,
+) -> PollOutcome {
+    return PollOutcome.{
+        reason: reason,
+        stop_req_host_ns: stop_ns,
+        idle_enter: idle_enter,
+        idle_leave: idle_leave,
+        panic_msg: vec.Vec::<u8>.new(),
+        panic_has_trace: false,
+        panic_trace_origin: image.NONE_U32,
+        panic_trace_count: 0,
+        panic_trace_ring: [0u32; 32],
+    };
+}
+
+fn clear_reply_stage(stage: usize) {
+    for l in 0..32usize {
+        unsafe("stage is writable ReplySlot mirror") {
+            chmem.set_reply_lane(stage, l, 0, 0);
+        }
+    }
+}
+
+fn op_needs_worker(opcode: u16, req_addr: usize, mask: u32) -> bool {
+    if ops_fs.is_blocking_fs_op(opcode, req_addr, mask) {
+        return true;
+    }
+    return opcode == chmem.OP_ACCEPT
+        || opcode == chmem.OP_RECV
+        || opcode == chmem.OP_SEND
+        || opcode == chmem.OP_POLL
+        || opcode == chmem.OP_PTX_COMPILE;
+}
+
+fn op_needs_htod_pair(opcode: u16) -> bool {
+    return opcode == chmem.OP_ARGS
+        || opcode == chmem.OP_ENV
+        || opcode == chmem.OP_GETRANDOM
+        || opcode == chmem.OP_MEM_INFO
+        || opcode == chmem.OP_HEAP_GROW
+        || opcode == chmem.OP_HEAP_RELEASE
+        || opcode == chmem.OP_FSTAT
+        || opcode == chmem.OP_GETDENTS;
+}
+
+fn extract_panic_details(req_addr: usize, req_flags: u16, mask: u32, out: &mut PollOutcome) {
+    let inline_base = req_addr + 2064;
+    let mut off: usize = chmem.ERROR_RECORD_SIZE;
+    if (req_flags & chmem.REQ_FLAG_PANIC_TRACE) != 0 && off + chmem.ERR_TRACE_BYTES <= chmem.INLINE_CAP {
+        out.panic_has_trace = true;
+        unsafe("inline_base + off..+136 lies within ReqSlot.inline_out") {
+            out.panic_trace_origin = *((inline_base + off) as *const u32);
+            out.panic_trace_count = *((inline_base + off + 4) as *const u32);
+            for i in 0..chmem.ERR_NRING {
+                out.panic_trace_ring[i] = *((inline_base + off + 8 + i * 4) as *const u32);
+            }
+        }
+        off = off + chmem.ERR_TRACE_BYTES;
+    }
+    if (req_flags & chmem.REQ_FLAG_PANIC_MSG) != 0 && off < chmem.INLINE_CAP {
+        let first = chmem.first_active_lane(mask);
+        let args_ptr = (req_addr + 16) as *const [[u64; 8]; 32];
+        let req_len = (unsafe("first < 32 in ReqSlot.args") (*args_ptr)[first][0]) as usize;
+        let avail = chmem.INLINE_CAP - off;
+        let ncopy = if req_len < avail then req_len else avail;
+        out.panic_msg.reserve(ncopy);
+        for i in 0..ncopy {
+            let b = unsafe("inline_base + off + i lies within ReqSlot.inline_out") *((inline_base + off + i) as *const u8);
+            out.panic_msg.push(b);
+        }
+    }
+}
+
+fn wait_briefly_for_stream(api: &driver.DriverApi, waiter: &WaiterState, max_ns: u64) -> Option<i32> {
+    let start = time.now_ns();
+    loop {
+        if waiter.done.load() {
+            return Option.Some(waiter.fault_code.load() as% i32);
+        }
+        let now = time.now_ns();
+        let elapsed = if now >= start then (now - start) else 0u64;
+        if elapsed >= max_ns {
+            return Option.None;
+        }
+        api.sleep_ns(10_000);
+    }
+}
+
+fn ensure_worker_staging(
+    api: &driver.DriverApi,
+    copy_stream: &mut usize,
+    dtoh_stg: &mut chmem.StagingBuffer,
+    htod_pair: &mut chmem.StagingPair,
+) -> bool {
+    if *copy_stream == 0 {
+        let mut s: usize = 0;
+        if api.stream_create(&mut s, driver.CU_STREAM_NON_BLOCKING) != driver.CUDA_SUCCESS || s == 0 {
+            return false;
+        }
+        *copy_stream = s;
+    }
+    if dtoh_stg.ensure_alloc(api, chmem.STAGING_CHUNK_SIZE, *copy_stream).is_err() {
+        return false;
+    }
+    if htod_pair.ensure_init(api, *copy_stream).is_err() {
+        return false;
+    }
+    return true;
+}
+
+pub fn worker_loop(
+    api: &driver.DriverApi,
+    ch: &chmem.ChannelMem,
+    cuda_ctx: usize,
+    pool: &WorkerPool,
+    svc: &ShimServices,
+) {
+    let _ = api.ctx_set_current(cuda_ctx);
+    let mut copy_stream: usize = 0;
+    let mut dtoh_stg = chmem.StagingBuffer.empty();
+    let mut htod_pair = chmem.StagingPair.empty();
+
+    loop {
+        let Option.Some(item) = pool.dequeue() else {
+            break;
+        };
+        let req_addr = chmem.req_slot_addr(ch, item.slot);
+        let stage = chmem.reply_stage_addr(ch, item.slot);
+        clear_reply_stage(stage);
+
+        if !ensure_worker_staging(api, &mut copy_stream, &mut dtoh_stg, &mut htod_pair) {
+            unsafe("stage is writable") { chmem.set_err_all_lanes(stage, item.mask, chmem.EIO_I64); }
+            let err_stream = if copy_stream != 0 then copy_stream else ch.reply_stream;
+            chmem.send_reply_on_stream(api, ch, err_stream, item.slot, item.seq);
+            pool.finish_one();
+            continue;
+        }
+
+        let mut handled = ops_fs.dispatch_fs_worker(
+            api,
+            &mut dtoh_stg,
+            &mut htod_pair,
+            req_addr,
+            item.opcode,
+            item.flags,
+            item.mask,
+            stage,
+            &svc.sink_lock,
+        );
+        if !handled {
+            handled = ops_sock.dispatch_sock(
+                api,
+                &mut dtoh_stg,
+                &mut htod_pair,
+                req_addr,
+                item.opcode,
+                item.mask,
+                stage,
+            );
+        }
+        if !handled {
+            handled = ops_jit.dispatch_jit(
+                api,
+                &mut dtoh_stg,
+                &mut htod_pair,
+                req_addr,
+                item.opcode,
+                item.mask,
+                stage,
+            );
+        }
+        if !handled {
+            unsafe("stage is writable") { chmem.set_err_all_lanes(stage, item.mask, chmem.ENOSYS_I64); }
+        }
+
+        chmem.send_reply_on_stream(api, ch, copy_stream, item.slot, item.seq);
+        pool.finish_one();
+    }
+}
+
+fn dispatch_fast_op(
+    api: &driver.DriverApi,
+    ch: &chmem.ChannelMem,
+    poller_dtoh: &mut chmem.StagingBuffer,
+    poller_htod: &mut chmem.StagingPair,
+    req_addr: usize,
+    opcode: u16,
+    req_flags: u16,
+    mask: u32,
+    stage: usize,
+    svc: &ShimServices,
+) {
+    if op_needs_htod_pair(opcode) {
+        if poller_htod.ensure_init(api, ch.reply_stream).is_err() {
+            unsafe("stage is writable") { chmem.set_err_all_lanes(stage, mask, chmem.EIO_I64); }
+            return;
+        }
+    }
+
+    if ops_fs.dispatch_fs_worker(
+        api,
+        poller_dtoh,
+        poller_htod,
+        req_addr,
+        opcode,
+        req_flags,
+        mask,
+        stage,
+        &svc.sink_lock,
+    ) {
+        return;
+    }
+    if ops_proc.dispatch_proc(
+        api,
+        poller_htod,
+        req_addr,
+        opcode,
+        mask,
+        stage,
+        &svc.tables_lock,
+        &svc.sink_lock,
+    ) {
+        return;
+    }
+    if opcode == chmem.OP_HEAP_GROW || opcode == chmem.OP_HEAP_RELEASE {
+        let Result.Ok(idx) = poller_htod.next_ready_idx(api) else {
+            unsafe("stage is writable") { chmem.set_err_all_lanes(stage, mask, chmem.EIO_I64); }
+            return;
+        };
+        let _ = ops_heap.dispatch_heap(
+            api,
+            ch,
+            &mut poller_htod.chunks[idx],
+            req_addr,
+            opcode,
+            mask,
+            stage,
+            &svc.heap_lock,
+            svc.release_enabled,
+        );
+        return;
+    }
+    if ops_sock.dispatch_sock(
+        api,
+        poller_dtoh,
+        poller_htod,
+        req_addr,
+        opcode,
+        mask,
+        stage,
+    ) {
+        return;
+    }
+    unsafe("stage is writable") { chmem.set_err_all_lanes(stage, mask, chmem.ENOSYS_I64); }
+}
+
+pub fn run_poller(
+    api: &driver.DriverApi,
+    ch: &chmem.ChannelMem,
+    cuda_ctx: usize,
+    cfg: &image.RuntimeConfig,
+    waiter: &WaiterState,
+    pool: &WorkerPool,
+    svc: &ShimServices,
+) -> PollOutcome {
+    let _ = api.ctx_set_current(cuda_ctx);
+    if !cfg.poll_busy {
+        api.set_timer_slack_ns(1000);
+    }
+
+    let mut seen_seq = vec.Vec::<u64>.with_capacity(ch.n_slots as usize);
+    for _i in 0..(ch.n_slots as usize) {
+        seen_seq.push(0);
+    }
+    let seen = seen_seq.as_mut_slice();
+
+    let mut poller_dtoh = chmem.StagingBuffer.{
+        host_ptr: ch.dtoh_stage_host,
+        size: chmem.STAGING_CHUNK_SIZE,
+        copy_stream: ch.read_stream,
+        event: ch.read_event,
+        pending: false,
+    };
+    let mut poller_htod = chmem.StagingPair.empty();
+
+    let mut idle_enter: u32 = 0;
+    let mut idle_leave: u32 = 0;
+    let mut idle_tier: u8 = 0;
+    let mut last_activity_ns = time.now_ns();
+    let mut last_ctl_poll_ns = last_activity_ns;
+
+    loop {
+        let mut saw_work = false;
+        let stream_finished = waiter.done.load();
+
+        for slot_i in 0..(ch.n_slots as usize) {
+            let slot = slot_i as% u32;
+            let req_addr = chmem.req_slot_addr(ch, slot);
+            let seq = unsafe("req_addr points to aligned ReqSlot.req_seq") (*(req_addr as *const atomic.U64)).load();
+            if seq == seen[slot_i] {
+                continue;
+            }
+            saw_work = true;
+            if idle_tier > 0 {
+                idle_tier = 0;
+                idle_leave = idle_leave + 1;
+            }
+            last_activity_ns = time.now_ns();
+            seen[slot_i] = seq;
+
+            let opcode = unsafe("req_seq synchronized slot header writes") *((req_addr + 8) as *const u16);
+            let req_flags = unsafe("req_seq synchronized slot header writes") *((req_addr + 10) as *const u16);
+            let raw_mask = unsafe("req_seq synchronized slot header writes") *((req_addr + 12) as *const u32);
+            let mask = if raw_mask == 0 then 1u32 else raw_mask;
+            let stage = chmem.reply_stage_addr(ch, slot);
+
+            if opcode == chmem.OP_EXIT {
+                clear_reply_stage(stage);
+                let first = chmem.first_active_lane(mask);
+                let args_ptr = (req_addr + 16) as *const [[u64; 8]; 32];
+                let code = (unsafe("first < 32") (*args_ptr)[first][0]) as% i32;
+                let stop_ns = time.now_ns();
+                chmem.send_reply_on_stream(api, ch, ch.reply_stream, slot, seq);
+                let _ = api.stream_synchronize(ch.reply_stream);
+                let _ = wait_briefly_for_stream(api, waiter, 50_000_000);
+                return make_outcome(StopReason.Exit(code), stop_ns, idle_enter, idle_leave);
+            }
+            if opcode == chmem.OP_PANIC_REPORT {
+                let stop_ns = time.now_ns();
+                let err_rec = unsafe("ReqSlot.inline_out at +2064 holds 8-aligned 128-byte ErrorRecord") *((req_addr + 2064) as *const chmem.ErrorRecord);
+                let mut outcome = make_outcome(StopReason.Panic(err_rec), stop_ns, idle_enter, idle_leave);
+                extract_panic_details(req_addr, req_flags, mask, &mut outcome);
+                clear_reply_stage(stage);
+                chmem.send_reply_on_stream(api, ch, ch.reply_stream, slot, seq);
+                let _ = api.stream_synchronize(ch.reply_stream);
+                let _ = wait_briefly_for_stream(api, waiter, 5_000_000);
+                return outcome;
+            }
+            if op_needs_worker(opcode, req_addr, mask) {
+                pool.enqueue(WorkItem.{
+                    slot: slot,
+                    opcode: opcode,
+                    flags: req_flags,
+                    mask: mask,
+                    seq: seq,
+                });
+                continue;
+            }
+
+            clear_reply_stage(stage);
+            dispatch_fast_op(
+                api,
+                ch,
+                &mut poller_dtoh,
+                &mut poller_htod,
+                req_addr,
+                opcode,
+                req_flags,
+                mask,
+                stage,
+                svc,
+            );
+            chmem.send_reply_on_stream(api, ch, ch.reply_stream, slot, seq);
+        }
+
+        if !saw_work {
+            if stream_finished {
+                let fc = waiter.fault_code.load() as% i32;
+                let reason = if fc != driver.CUDA_SUCCESS then StopReason.Fault(fc) else StopReason.StreamEnded;
+                return make_outcome(reason, 0, idle_enter, idle_leave);
+            }
+            let now = time.now_ns();
+            let ctl_elapsed = if now >= last_ctl_poll_ns then (now - last_ctl_poll_ns) else 0u64;
+            if ctl_elapsed >= CTL_POLL_INTERVAL_NS {
+                last_ctl_poll_ns = now;
+                match chmem.snapshot_ctl(api, ch) {
+                    Result.Ok(ctl_snap) => {
+                        if ctl_snap.stop != 0 {
+                            let stop_ns = time.now_ns();
+                            let _ = wait_briefly_for_stream(api, waiter, 5_000_000);
+                            return make_outcome(StopReason.ControlStopped(ctl_snap), stop_ns, idle_enter, idle_leave);
+                        }
+                    }
+                    Result.Err(_) => {}
+                }
+            }
+            if !cfg.poll_busy {
+                let idle = if now >= last_activity_ns then (now - last_activity_ns) else 0u64;
+                if idle >= IDLE_DEEP_NS {
+                    if idle_tier == 0 { idle_enter = idle_enter + 1; }
+                    idle_tier = 2;
+                    api.sleep_ns(SLEEP_DEEP_NS);
+                } else if idle >= IDLE_ENTER_NS {
+                    if idle_tier == 0 { idle_enter = idle_enter + 1; }
+                    idle_tier = 1;
+                    api.sleep_ns(SLEEP_SHORT_NS);
+                }
+            }
+        }
+    }
+}

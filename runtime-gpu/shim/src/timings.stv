@@ -1,0 +1,186 @@
+// Collects start-to-exit monotonic intervals and formats `gpu run:` stderr timing lines.
+import image;
+import mem as chmem;
+import std.core;
+import std.string;
+
+pub struct RunTimings {
+    pub driver_init_ns: u64,
+    pub start_window_t0_ns: u64,
+    pub stack_limit_ns: u64,
+    pub heap_ns: u64,
+    pub module_ns: u64,
+    pub slots_ns: u64,
+    pub staging_ns: u64,
+    pub launch_t0_ns: u64,
+    pub grid_blocks: u32,
+    pub block_r: u32,
+    pub maxnreg: u32,
+    pub n_slots: u32,
+    pub kernel_shared_bytes: u32,
+    pub heap_mapped: u64,
+    pub heap_max: u64,
+    pub grow_steps: u32,
+    pub frame_high_water: u64,
+    pub regions: u64,
+    pub vgrids: u64,
+    pub idle_enter: u32,
+    pub idle_leave: u32,
+    pub main_t0_dev_ns: u64,
+    pub clock_offset_ns: i64,
+    pub stop_req_host_ns: u64,
+    pub stop_t_dev_ns: u64,
+    pub grid_exit_host_ns: u64,
+}
+
+impl core.Copy for RunTimings {}
+
+impl RunTimings {
+    pub fn zero() -> RunTimings {
+        return RunTimings.{
+            driver_init_ns: 0,
+            start_window_t0_ns: 0,
+            stack_limit_ns: 0,
+            heap_ns: 0,
+            module_ns: 0,
+            slots_ns: 0,
+            staging_ns: 0,
+            launch_t0_ns: 0,
+            grid_blocks: 0,
+            block_r: 0,
+            maxnreg: 0,
+            n_slots: 0,
+            kernel_shared_bytes: 0,
+            heap_mapped: 0,
+            heap_max: 0,
+            grow_steps: 0,
+            frame_high_water: 0,
+            regions: 0,
+            vgrids: 0,
+            idle_enter: 0,
+            idle_leave: 0,
+            main_t0_dev_ns: 0,
+            clock_offset_ns: 0,
+            stop_req_host_ns: 0,
+            stop_t_dev_ns: 0,
+            grid_exit_host_ns: 0,
+        };
+    }
+
+    pub fn apply_ctl(&mut self, ctl: &chmem.ControlBlock, host_idle_enter: u32, host_idle_leave: u32) {
+        self.heap_mapped = ctl.heap_mapped;
+        self.main_t0_dev_ns = ctl.main_t0;
+        self.clock_offset_ns = ctl.clock_offset;
+        self.stop_t_dev_ns = ctl.timing.stop_t;
+        self.frame_high_water = ctl.timing.frame_high_water;
+        self.grow_steps = ctl.timing.heap_grow_steps;
+        self.regions = ctl.timing.regions;
+        self.vgrids = ctl.timing.vgrids;
+        if ctl.timing.idle_enter > host_idle_enter {
+            self.idle_enter = ctl.timing.idle_enter;
+        } else {
+            self.idle_enter = host_idle_enter;
+        }
+        if ctl.timing.idle_leave > host_idle_leave {
+            self.idle_leave = ctl.timing.idle_leave;
+        } else {
+            self.idle_leave = host_idle_leave;
+        }
+    }
+}
+
+fn fmt_tenths_ms(ns: u64) -> string.String {
+    let tenths = ns / 100_000;
+    let whole = tenths / 10;
+    let frac = tenths % 10;
+    return f"{whole}.{frac}";
+}
+
+fn fmt_hundredths_ms(ns: u64) -> string.String {
+    let h = ns / 10_000;
+    let whole = h / 100;
+    let frac = h % 100;
+    if frac < 10 {
+        return f"{whole}.0{frac}";
+    }
+    return f"{whole}.{frac}";
+}
+
+fn fmt_heap_max(bytes: u64) -> string.String {
+    let gib = 1024u64 * 1024 * 1024;
+    if bytes >= gib {
+        let tenths = (bytes / gib) * 10 + ((bytes % gib) * 10) / gib;
+        let whole = tenths / 10;
+        let frac = tenths % 10;
+        return f"{whole}.{frac} GiB";
+    }
+    let mib = bytes / (1024 * 1024);
+    return f"{mib} MiB";
+}
+
+const ARROW: &str = "\u{2192}";
+const MICRO: &str = "\u{00B5}";
+
+fn convert_dev_ns_to_host(dev_ns: u64, offset: i64) -> u64 {
+    let signed = (dev_ns as% i64) +% offset;
+    return if signed <= 0 then 0u64 else (signed as% u64);
+}
+
+pub fn format_all(t: &RunTimings, _cfg: &image.RuntimeConfig) -> string.String {
+    let mut main_host_ns: u64 = t.launch_t0_ns;
+    if t.main_t0_dev_ns != 0 && t.clock_offset_ns != 0 {
+        let converted = convert_dev_ns_to_host(t.main_t0_dev_ns, t.clock_offset_ns);
+        if converted >= t.launch_t0_ns {
+            main_host_ns = converted;
+        }
+    }
+    let start_to_main_ns = if main_host_ns >= t.start_window_t0_ns then (main_host_ns - t.start_window_t0_ns) else 0u64;
+    let launch_to_main_ns = if main_host_ns >= t.launch_t0_ns then (main_host_ns - t.launch_t0_ns) else 0u64;
+
+    let mut stop_host_ns = t.stop_req_host_ns;
+    if t.stop_t_dev_ns != 0 && t.clock_offset_ns != 0 {
+        stop_host_ns = convert_dev_ns_to_host(t.stop_t_dev_ns, t.clock_offset_ns);
+    }
+    let mut stop_to_exit_us: u64 = 0;
+    if stop_host_ns != 0 && t.grid_exit_host_ns >= stop_host_ns {
+        stop_to_exit_us = (t.grid_exit_host_ns - stop_host_ns) / 1000;
+    }
+
+    let drv_s = fmt_tenths_ms(t.driver_init_ns);
+    let stm_s = fmt_hundredths_ms(start_to_main_ns);
+    let stk_s = fmt_hundredths_ms(t.stack_limit_ns);
+    let hp_s = fmt_hundredths_ms(t.heap_ns);
+    let mod_s = fmt_hundredths_ms(t.module_ns);
+    let sl_s = fmt_hundredths_ms(t.slots_ns);
+    let stg_s = fmt_hundredths_ms(t.staging_ns);
+    let ltm_s = fmt_hundredths_ms(launch_to_main_ns);
+
+    let gb = t.grid_blocks;
+    let br = t.block_r;
+    let nr = t.maxnreg;
+    let ns = t.n_slots;
+    let sh = t.kernel_shared_bytes;
+
+    let mapped_mib = t.heap_mapped / (1024 * 1024);
+    let max_s = fmt_heap_max(t.heap_max);
+    let gsteps = t.grow_steps;
+    let hw_kib = (t.frame_high_water / 1024) + (if (t.frame_high_water % 1024) != 0 then 1u64 else 0u64);
+
+    let regs = t.regions;
+    let vgs = t.vgrids;
+    let ie = t.idle_enter;
+    let il = t.idle_leave;
+
+    let mut out = string.String.new();
+    let l0 = f"gpu run: driver init {drv_s} ms (not gated)\n";
+    let l1 = f"gpu run: start{ARROW}main {stm_s} ms (stack limit {stk_s}, heap {hp_s}, module {mod_s}, slots {sl_s}, staging {stg_s}, launch{ARROW}main {ltm_s})\n";
+    let l2 = f"gpu run: grid {gb}x{br} (R={br}, regs {nr}), slots {ns}, shared {sh} B/block\n";
+    let l3 = f"gpu run: heap mapped {mapped_mib} MiB, max {max_s}, grow steps {gsteps}; frame stack high water {hw_kib} KiB/thread\n";
+    let l4 = f"gpu run: regions {regs}, virtual grids {vgs}, idle enter/leave {ie}/{il}, stop{ARROW}grid exit {stop_to_exit_us} {MICRO}s\n";
+    out.push_str(l0.as_str());
+    out.push_str(l1.as_str());
+    out.push_str(l2.as_str());
+    out.push_str(l3.as_str());
+    out.push_str(l4.as_str());
+    return out;
+}

@@ -1,0 +1,106 @@
+// Launches `__stave_rt(ctl)` via `cuLaunchCooperativeKernel` and coordinates the host poller
+// alongside the stream waiter thread until exit, panic, or device fault.
+import ctx;
+import driver;
+import exit;
+import heap;
+import image;
+import mem as chmem;
+import poller;
+import std.string;
+import std.thread;
+import std.time;
+import timings;
+
+pub fn launch_and_run(
+    api: &driver.DriverApi,
+    cuda_ctx: usize,
+    img: &image.GpuProgramImage,
+    loaded: &ctx.LoadedModule,
+    ch: &chmem.ChannelMem,
+    dev_heap: heap.DeviceHeap,
+    t: &mut timings.RunTimings,
+) -> Result<(), string.String> {
+    let mut arg0: u64 = ch.ctl_dev_ptr;
+    let mut kernel_params: [usize; 1] = [&mut arg0 as *mut u64 as usize];
+
+    t.launch_t0_ns = time.now_ns();
+    let r_launch = api.launch_cooperative_kernel(
+        loaded.entry_func,
+        loaded.grid_blocks,
+        1,
+        1,
+        img.config.block_r,
+        1,
+        1,
+        img.config.kernel_shared_bytes,
+        loaded.launch_stream,
+        &mut kernel_params[0] as *mut usize as usize,
+    );
+    if r_launch != driver.CUDA_SUCCESS {
+        return Result.Err(api.format_driver_error("cuLaunchCooperativeKernel", r_launch));
+    }
+
+    let waiter = poller.WaiterState.new();
+    let svc = poller.ShimServices.new(dev_heap, img.config.heap_release_enabled);
+    let api_c = *api;
+    let ch_c = *ch;
+    let cfg_c = img.config;
+    let stream_h = loaded.launch_stream;
+    let t_init = *t;
+
+    let res_pair = thread.join::<poller.PollOutcome, ()>(
+        fn() -> poller.PollOutcome {
+            let pool = poller.WorkerPool.new();
+            let mut outcome_opt: Option<poller.PollOutcome> = Option.None;
+            scope {
+                for _w in 0..chmem.WORKER_COUNT {
+                    spawn {
+                        poller.worker_loop(&api_c, &ch_c, cuda_ctx, &pool, &svc);
+                    }
+                }
+                let o = poller.run_poller(&api_c, &ch_c, cuda_ctx, &cfg_c, &waiter, &pool, &svc);
+                pool.shutdown();
+                if needs_immediate_exit(&o.reason, &waiter, &pool) {
+                    // Parked warps or blocked workers may stay live: exit before blocking in join().
+                    let mut t_copy = t_init;
+                    exit.finish_and_exit(&api_c, img, &ch_c, o, &waiter, &svc, &mut t_copy);
+                }
+                outcome_opt = Option.Some(o);
+            }
+            match outcome_opt {
+                Option.Some(o) => { return o; }
+                Option.None => { api_c.exit_immediate(101); }
+            }
+        },
+        fn() -> () {
+            let _ = api_c.ctx_set_current(cuda_ctx);
+            let sr = api_c.stream_synchronize(stream_h);
+            waiter.exit_host_ns.store(time.now_ns());
+            if sr != driver.CUDA_SUCCESS {
+                waiter.fault_code.store(sr as% u32);
+            }
+            waiter.done.store(true);
+        },
+    );
+
+    let (outcome, _) = res_pair;
+    exit.finish_and_exit(api, img, ch, outcome, &waiter, &svc, t);
+}
+
+fn needs_immediate_exit(
+    reason: &poller.StopReason,
+    waiter: &poller.WaiterState,
+    pool: &poller.WorkerPool,
+) -> bool {
+    if pool.has_in_flight() {
+        return true;
+    }
+    return match reason {
+        poller.StopReason.StreamEnded => false,
+        poller.StopReason.Fault(_) => false,
+        poller.StopReason.Exit(_) => !waiter.done.load(),
+        poller.StopReason.Panic(_) => !waiter.done.load(),
+        poller.StopReason.ControlStopped(_) => !waiter.done.load(),
+    };
+}

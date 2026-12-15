@@ -1,0 +1,190 @@
+// Dynamic-ELF host shim entry point for `--target gpu-sm86` executables.
+import ctx;
+import driver;
+import env;
+import heap;
+import image;
+import launch;
+import mem as chmem;
+import probe;
+import report;
+import std.time;
+import timings;
+
+const EXIT_CANNOT_START: i32 = 125;
+
+pub fn main() -> i32 {
+    let t_proc_start = time.now_ns();
+
+    let mut img = image.GpuProgramImage.empty();
+
+    match image.load_from_self() {
+        Result.Ok(loaded) => { img = loaded; }
+        Result.Err(msg) => {
+            report.print_cannot_start(msg.as_str());
+            return EXIT_CANNOT_START;
+        }
+    }
+
+    match env.apply_env_overrides(&mut img.config) {
+        Result.Ok(()) => {}
+        Result.Err(msg) => {
+            report.print_cannot_start(msg.as_str());
+            return EXIT_CANNOT_START;
+        }
+    }
+
+    match img.config.heap_max {
+        image.HeapMax.Bytes(b) => {
+            if b < env.MIN_HEAP_MAX_BYTES {
+                match env.resolve_heap_max(img.config.heap_max, 0, env.VMM_ALIGN_BYTES) {
+                    Result.Ok(_) => {}
+                    Result.Err(msg) => {
+                        report.print_cannot_start(msg.as_str());
+                        return EXIT_CANNOT_START;
+                    }
+                }
+            }
+        }
+        image.HeapMax.PercentFree(_) => {}
+    }
+
+    let mut probed = probe.ProbeInfo.{
+        api: driver.DriverApi.empty(),
+        driver_version: 0,
+        dev_ordinal: 0,
+        dev_handle: 0,
+        cc_major: 0,
+        cc_minor: 0,
+    };
+    match probe.probe_device() {
+        Result.Ok(p) => { probed = p; }
+        Result.Err(msg) => {
+            report.print_cannot_start(msg.as_str());
+            return EXIT_CANNOT_START;
+        }
+    }
+
+    let t_probe_done = time.now_ns();
+    let mut t = timings.RunTimings.zero();
+    t.driver_init_ns = if t_probe_done >= t_proc_start then (t_probe_done - t_proc_start) else 0u64;
+
+    let mut cuda_ctx: usize = 0;
+    match ctx.retain_and_activate(&probed.api, probed.dev_handle) {
+        Result.Ok(c) => { cuda_ctx = c; }
+        Result.Err(msg) => {
+            report.print_cannot_start(msg.as_str());
+            return EXIT_CANNOT_START;
+        }
+    }
+
+    // Start latency window opens immediately once `cuCtxSetCurrent` returns.
+    let t_ctx_ready = time.now_ns();
+    t.start_window_t0_ns = t_ctx_ready;
+
+    let mut eff_hw_stack = img.config.hw_stack_bytes;
+    match env.test_hw_stack_override() {
+        Option.Some(v) => { eff_hw_stack = v; }
+        Option.None => {}
+    }
+
+    match ctx.set_stack_limit(&probed.api, eff_hw_stack) {
+        Result.Ok(()) => {}
+        Result.Err(msg) => {
+            report.print_cannot_start(msg.as_str());
+            return EXIT_CANNOT_START;
+        }
+    }
+    let t_stack1 = time.now_ns();
+    t.stack_limit_ns = if t_stack1 >= t_ctx_ready then (t_stack1 - t_ctx_ready) else 0u64;
+
+    let mut dev_heap = heap.DeviceHeap.empty(probed.dev_handle);
+    match heap.reserve_heap(&probed.api, probed.dev_handle, &img.config) {
+        Result.Ok(h) => { dev_heap = h; }
+        Result.Err(msg) => {
+            report.print_cannot_start(msg.as_str());
+            return EXIT_CANNOT_START;
+        }
+    }
+    let t_heap_res1 = time.now_ns();
+    let heap_res_ns = if t_heap_res1 >= t_stack1 then (t_heap_res1 - t_stack1) else 0u64;
+
+    let mut loaded_mod = ctx.LoadedModule.{
+        module: 0,
+        entry_func: 0,
+        launch_stream: 0,
+        grid_blocks: 0,
+    };
+    match ctx.load_module_and_resolve(&probed.api, probed.dev_handle, probed.driver_version, &img) {
+        Result.Ok(m) => { loaded_mod = m; }
+        Result.Err(msg) => {
+            report.print_cannot_start(msg.as_str());
+            return EXIT_CANNOT_START;
+        }
+    }
+    let t_mod1 = time.now_ns();
+    t.module_ns = if t_mod1 >= t_heap_res1 then (t_mod1 - t_heap_res1) else 0u64;
+    t.grid_blocks = loaded_mod.grid_blocks;
+    t.block_r = img.config.block_r;
+    t.maxnreg = img.config.maxnreg;
+    t.kernel_shared_bytes = img.config.kernel_shared_bytes;
+
+    let total_warps = ((loaded_mod.grid_blocks as u64) * (img.config.block_r as u64)) / 32;
+    if total_warps == 0 || total_warps > 0xFFFF_FFFFu64 {
+        report.print_cannot_start("invalid GPU channel slot count");
+        return EXIT_CANNOT_START;
+    }
+    let n_slots = total_warps as% u32;
+    t.n_slots = n_slots;
+
+    match heap.map_initial_heap(&probed.api, &mut dev_heap, &img.config, n_slots) {
+        Result.Ok(()) => {}
+        Result.Err(msg) => {
+            report.print_cannot_start(msg.as_str());
+            return EXIT_CANNOT_START;
+        }
+    }
+    let t_heap_map1 = time.now_ns();
+    let heap_map_ns = if t_heap_map1 >= t_mod1 then (t_heap_map1 - t_mod1) else 0u64;
+    t.heap_ns = heap_res_ns + heap_map_ns;
+    t.heap_mapped = dev_heap.mapped_size;
+    t.heap_max = dev_heap.reserved_size;
+
+    let mut ch = chmem.ChannelMem.empty();
+    match chmem.alloc_slots(
+        &probed.api,
+        n_slots,
+        dev_heap.base,
+        dev_heap.mapped_size,
+        dev_heap.reserved_size,
+        eff_hw_stack,
+        &img.config,
+    ) {
+        Result.Ok(c) => { ch = c; }
+        Result.Err(msg) => {
+            report.print_cannot_start(msg.as_str());
+            return EXIT_CANNOT_START;
+        }
+    }
+    let t_slots1 = time.now_ns();
+    t.slots_ns = if t_slots1 >= t_heap_map1 then (t_slots1 - t_heap_map1) else 0u64;
+
+    match chmem.init_staging(&probed.api, &mut ch) {
+        Result.Ok(()) => {}
+        Result.Err(msg) => {
+            report.print_cannot_start(msg.as_str());
+            return EXIT_CANNOT_START;
+        }
+    }
+    let t_stg1 = time.now_ns();
+    t.staging_ns = if t_stg1 >= t_slots1 then (t_stg1 - t_slots1) else 0u64;
+
+    dev_heap.primary_ctx = cuda_ctx;
+    match launch.launch_and_run(&probed.api, cuda_ctx, &img, &loaded_mod, &ch, dev_heap, &mut t) {
+        Result.Ok(_) => { return 0; }
+        Result.Err(msg) => {
+            report.print_cannot_start(msg.as_str());
+            return EXIT_CANNOT_START;
+        }
+    }
+}

@@ -1,0 +1,604 @@
+// Host-channel PTX JIT compilation handler (opcode 60) via CUDA driver linker (`cuLink*`)
+// and optional `/usr/local/cuda/bin/ptxas -c` for relocatable object output.
+import driver;
+import mem as chmem;
+import std.atomic;
+import std.core;
+import std.mem as smem;
+import std.vec;
+
+const INFO_LOG_CAP: usize = 4096;
+const ERROR_LOG_CAP: usize = 16384;
+const O_CLOEXEC: u32 = 524288;
+
+static PTXAS_SEQ: atomic.U64 = atomic.U64.new(0);
+
+pub struct JitOptions {
+    pub target_arch: u32,
+    pub has_maxreg: bool,
+    pub maxreg: u32,
+    pub debug_info: bool,
+    pub line_info: bool,
+    pub has_opt_level: bool,
+    pub opt_level: u32,
+    pub compile_only: bool,
+}
+
+impl core.Copy for JitOptions {}
+
+impl JitOptions {
+    pub fn defaults() -> JitOptions {
+        return JitOptions.{
+            target_arch: 86,
+            has_maxreg: false,
+            maxreg: 0,
+            debug_info: false,
+            line_info: false,
+            has_opt_level: false,
+            opt_level: 0,
+            compile_only: false,
+        };
+    }
+}
+
+fn slice_eq_str(b: &[u8], s: &str) -> bool {
+    return b.eq(smem.str_bytes(s));
+}
+
+fn starts_with_str(b: &[u8], prefix: &str) -> bool {
+    let pb = smem.str_bytes(prefix);
+    if b.len() < pb.len() { return false; }
+    return b[0..pb.len()].eq(pb);
+}
+
+fn parse_u32_dec(b: &[u8]) -> Option<u32> {
+    if b.len() == 0 { return Option.None; }
+    let mut acc: u64 = 0;
+    for i in 0..b.len() {
+        let c = b[i];
+        if c < 48 || c > 57 { return Option.None; }
+        acc = acc * 10 + ((c - 48) as u64);
+        if acc > 0xFFFF_FFFFu64 { return Option.None; }
+    }
+    return Option.Some(acc as% u32);
+}
+
+fn parse_arch_value(val: &[u8]) -> Option<u32> {
+    if starts_with_str(val, "sm_") {
+        return parse_u32_dec(&val[3..val.len()]);
+    }
+    if starts_with_str(val, "compute_") {
+        return parse_u32_dec(&val[8..val.len()]);
+    }
+    return parse_u32_dec(val);
+}
+
+// Parses NUL-separated PTX compiler option tokens into CUDA JIT options.
+pub fn parse_jit_options(opts: &[u8]) -> JitOptions {
+    let mut out = JitOptions.defaults();
+    let mut i: usize = 0;
+    let mut expect_maxreg = false;
+    let mut expect_arch = false;
+    while i < opts.len() {
+        while i < opts.len() && opts[i] == 0 {
+            i = i + 1;
+        }
+        if i >= opts.len() { break; }
+        let start = i;
+        while i < opts.len() && opts[i] != 0 {
+            i = i + 1;
+        }
+        let tok = &opts[start..i];
+        if expect_maxreg {
+            expect_maxreg = false;
+            match parse_u32_dec(tok) {
+                Option.Some(v) => {
+                    out.has_maxreg = true;
+                    out.maxreg = v;
+                }
+                Option.None => {}
+            }
+            continue;
+        }
+        if expect_arch {
+            expect_arch = false;
+            match parse_arch_value(tok) {
+                Option.Some(v) => { out.target_arch = v; }
+                Option.None => {}
+            }
+            continue;
+        }
+        if slice_eq_str(tok, "-c") || slice_eq_str(tok, "--compile-only") {
+            out.compile_only = true;
+        } else if slice_eq_str(tok, "-g") || slice_eq_str(tok, "--device-debug") {
+            out.debug_info = true;
+        } else if slice_eq_str(tok, "-lineinfo") || slice_eq_str(tok, "--generate-line-info") {
+            out.line_info = true;
+        } else if slice_eq_str(tok, "--maxrregcount") || slice_eq_str(tok, "-maxrregcount") {
+            expect_maxreg = true;
+        } else if slice_eq_str(tok, "--gpu-name") || slice_eq_str(tok, "-arch") {
+            expect_arch = true;
+        } else if starts_with_str(tok, "--maxrregcount=") {
+            match parse_u32_dec(&tok[15..tok.len()]) {
+                Option.Some(v) => {
+                    out.has_maxreg = true;
+                    out.maxreg = v;
+                }
+                Option.None => {}
+            }
+        } else if starts_with_str(tok, "-maxrregcount=") {
+            match parse_u32_dec(&tok[14..tok.len()]) {
+                Option.Some(v) => {
+                    out.has_maxreg = true;
+                    out.maxreg = v;
+                }
+                Option.None => {}
+            }
+        } else if starts_with_str(tok, "--gpu-name=") {
+            match parse_arch_value(&tok[11..tok.len()]) {
+                Option.Some(v) => { out.target_arch = v; }
+                Option.None => {}
+            }
+        } else if starts_with_str(tok, "-arch=") {
+            match parse_arch_value(&tok[6..tok.len()]) {
+                Option.Some(v) => { out.target_arch = v; }
+                Option.None => {}
+            }
+        } else if tok.len() == 3 && tok[0] == 45 && tok[1] == 79 && tok[2] >= 48 && tok[2] <= 52 {
+            out.has_opt_level = true;
+            out.opt_level = (tok[2] - 48) as u32;
+        }
+    }
+    return out;
+}
+
+fn cstr_slice(buf: &[u8]) -> &[u8] from buf {
+    let mut n: usize = 0;
+    while n < buf.len() && buf[n] != 0 {
+        n = n + 1;
+    }
+    return &buf[0..n];
+}
+
+fn write_log_htod(
+    api: &driver.DriverApi,
+    htod_pair: &mut chmem.StagingPair,
+    log_ptr: u64,
+    log_cap: usize,
+    msg: &[u8],
+) -> usize {
+    if log_ptr == 0 || log_cap == 0 || msg.len() == 0 {
+        return 0;
+    }
+    let n = if msg.len() < log_cap then msg.len() else log_cap;
+    match chmem.copy_host_slice_to_dev_pair(api, htod_pair, log_ptr, &msg[0..n]) {
+        Result.Ok(()) => { return n; }
+        Result.Err(_) => { return 0; }
+    }
+}
+
+fn is_ptx_compile_error(cu_code: i32, has_jit_log: bool) -> bool {
+    if cu_code == driver.CUDA_ERROR_INVALID_PTX
+        || cu_code == driver.CUDA_ERROR_NO_BINARY_FOR_GPU
+        || cu_code == driver.CUDA_ERROR_INVALID_IMAGE
+        || cu_code == driver.CUDA_ERROR_UNSUPPORTED_PTX_VERSION
+        || cu_code == driver.CUDA_ERROR_INVALID_VALUE {
+        return true;
+    }
+    return has_jit_log;
+}
+
+fn read_all_fd_vec(fd: i32) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    let mut buf = [0u8; 4096];
+    let bptr = &mut buf[0] as *mut u8 as usize;
+    loop {
+        let r = unsafe("bptr..+4096 is writable") driver.sys_read(fd, bptr, 4096);
+        if (r as i64) == -chmem.EINTR_I64 { continue; }
+        if r <= 0 { break; }
+        let n = r as% usize;
+        out.extend_from_slice(&buf[0..n]);
+    }
+    return out;
+}
+
+fn write_all_fd_bytes(fd: i32, data: &[u8]) -> bool {
+    let base = smem.slice_ptr(data) as usize;
+    let mut done: usize = 0;
+    while done < data.len() {
+        let r = unsafe("data[done..] is readable") driver.sys_write(fd, base + done, data.len() - done);
+        if (r as i64) == -chmem.EINTR_I64 { continue; }
+        if r <= 0 { return false; }
+        done = done + (r as% usize);
+    }
+    return true;
+}
+
+fn split_nul_tokens(opts: &[u8]) -> vec.Vec<vec.Vec<u8>> {
+    let mut toks = vec.Vec::<vec.Vec<u8>>.new();
+    let mut i: usize = 0;
+    while i < opts.len() {
+        while i < opts.len() && opts[i] == 0 {
+            i = i + 1;
+        }
+        if i >= opts.len() { break; }
+        let start = i;
+        while i < opts.len() && opts[i] != 0 {
+            i = i + 1;
+        }
+        let mut z = vec.Vec::<u8>.with_capacity(i - start + 1);
+        z.extend_from_slice(&opts[start..i]);
+        z.push(0);
+        toks.push(z);
+    }
+    return toks;
+}
+
+// Invokes `/usr/local/cuda/bin/ptxas -c` for relocatable device object output when requested.
+fn compile_via_ptxas_c(ptx: &[u8], opts: &[u8]) -> (Result<vec.Vec<u8>, i64>, vec.Vec<u8>) {
+    let mut log_out = vec.Vec::<u8>.new();
+    let seq = PTXAS_SEQ.fetch_add(1);
+    let in_name = f"stave_ptx_{seq}.ptx\0";
+    let out_name = f"stave_obj_{seq}.o\0";
+    let in_fd_r = unsafe("in_name is NUL-terminated") driver.sys_memfd_create(smem.str_ptr(in_name.as_str()) as usize, 0);
+    if in_fd_r < 0 {
+        log_out.extend_from_slice(smem.str_bytes("memfd_create failed for ptxas input"));
+        return (Result.Err(chmem.EIO_I64), log_out);
+    }
+    let in_fd = in_fd_r as% i32;
+    let out_fd_r = unsafe("out_name is NUL-terminated") driver.sys_memfd_create(smem.str_ptr(out_name.as_str()) as usize, 0);
+    if out_fd_r < 0 {
+        let _ = driver.sys_close(in_fd);
+        log_out.extend_from_slice(smem.str_bytes("memfd_create failed for ptxas output"));
+        return (Result.Err(chmem.EIO_I64), log_out);
+    }
+    let out_fd = out_fd_r as% i32;
+
+    if !write_all_fd_bytes(in_fd, ptx) {
+        let _ = driver.sys_close(in_fd);
+        let _ = driver.sys_close(out_fd);
+        log_out.extend_from_slice(smem.str_bytes("failed writing PTX input to memfd"));
+        return (Result.Err(chmem.EIO_I64), log_out);
+    }
+    let _ = driver.sys_lseek(in_fd, 0, 0);
+
+    let mut err_pipe: [i32; 2] = [0i32; 2];
+    if unsafe("err_pipe holds 2 writable i32s") driver.sys_pipe2(&mut err_pipe[0] as *mut i32 as usize, O_CLOEXEC) < 0 {
+        let _ = driver.sys_close(in_fd);
+        let _ = driver.sys_close(out_fd);
+        log_out.extend_from_slice(smem.str_bytes("pipe2 failed for ptxas"));
+        return (Result.Err(chmem.EIO_I64), log_out);
+    }
+
+    let ptxas_path = "/usr/local/cuda/bin/ptxas\0";
+    let in_arg = f"/proc/self/fd/{in_fd}\0";
+    let out_arg = f"/proc/self/fd/{out_fd}\0";
+    let out_flag = "-o\0";
+    let opt_toks = split_nul_tokens(opts);
+    let mut argv = vec.Vec::<usize>.new();
+    argv.push(smem.str_ptr(ptxas_path) as usize);
+    for k in 0..opt_toks.len() {
+        argv.push(smem.slice_ptr(opt_toks.get_ref(k).as_slice()) as usize);
+    }
+    argv.push(smem.str_ptr(out_flag) as usize);
+    argv.push(smem.str_ptr(out_arg.as_str()) as usize);
+    argv.push(smem.str_ptr(in_arg.as_str()) as usize);
+    argv.push(0);
+
+    let ep = driver.environ_ptr();
+    let mut empty_env: [usize; 1] = [0usize];
+    let envp = if ep != 0 then ep else (&empty_env[0] as *const usize as usize);
+
+    let pid_r = unsafe("child calls only async-signal-safe syscalls before execve") driver.sys_fork();
+    if pid_r < 0 {
+        let _ = driver.sys_close(err_pipe[0]);
+        let _ = driver.sys_close(err_pipe[1]);
+        let _ = driver.sys_close(in_fd);
+        let _ = driver.sys_close(out_fd);
+        log_out.extend_from_slice(smem.str_bytes("fork failed for ptxas"));
+        return (Result.Err(chmem.EIO_I64), log_out);
+    }
+    if pid_r == 0 {
+        let _ = driver.sys_close(err_pipe[0]);
+        if err_pipe[1] != 2 {
+            let _ = driver.sys_dup3(err_pipe[1], 2, 0);
+        }
+        if err_pipe[1] != 1 {
+            let _ = driver.sys_dup3(err_pipe[1], 1, 0);
+        }
+        if err_pipe[1] > 2 {
+            let _ = driver.sys_close(err_pipe[1]);
+        }
+        let _ = unsafe("ptxas_path, argv, and envp are valid NUL/NULL-terminated") driver.sys_execve(
+            smem.str_ptr(ptxas_path) as usize,
+            smem.slice_ptr(argv.as_slice()) as usize,
+            envp,
+        );
+        let msg = "execve /usr/local/cuda/bin/ptxas failed\n";
+        let _ = unsafe("msg is static") driver.sys_write(2, smem.str_ptr(msg) as usize, smem.str_bytes(msg).len());
+        driver.sys_exit_group_raw(127);
+    }
+
+    let pid = pid_r as% i32;
+    let _ = driver.sys_close(err_pipe[1]);
+    log_out = read_all_fd_vec(err_pipe[0]);
+    let _ = driver.sys_close(err_pipe[0]);
+
+    let mut status: i32 = 0;
+    loop {
+        let wr = unsafe("status is writable i32") driver.sys_wait4(pid, &mut status as *mut i32 as usize, 0);
+        if (wr as i64) != -chmem.EINTR_I64 { break; }
+    }
+
+    let _ = driver.sys_close(in_fd);
+    let sig = status & 0x7F;
+    let exit_code = if sig == 0 then ((status >> 8) & 0xFF) else (128 + sig);
+    if exit_code == 0 {
+        let _ = driver.sys_lseek(out_fd, 0, 0);
+        let obj = read_all_fd_vec(out_fd);
+        let _ = driver.sys_close(out_fd);
+        return (Result.Ok(obj), log_out);
+    }
+    let _ = driver.sys_close(out_fd);
+    let eno = if exit_code == 127 then chmem.EIO_I64 else chmem.EINVAL_I64;
+    return (Result.Err(eno), log_out);
+}
+
+fn emit_link_err_log(
+    api: &driver.DriverApi,
+    htod_pair: &mut chmem.StagingPair,
+    log_ptr: u64,
+    log_cap: usize,
+    err_log: &[u8],
+    call_name: &str,
+    cu_code: i32,
+) -> (usize, bool) {
+    let log_s = cstr_slice(err_log);
+    if log_s.len() > 0 {
+        let ln = write_log_htod(api, htod_pair, log_ptr, log_cap, log_s);
+        return (ln, true);
+    }
+    let msg = api.format_driver_error(call_name, cu_code);
+    let ln = write_log_htod(api, htod_pair, log_ptr, log_cap, msg.as_bytes());
+    return (ln, false);
+}
+
+fn compile_one_lane(
+    api: &driver.DriverApi,
+    dtoh_stg: &mut chmem.StagingBuffer,
+    htod_pair: &mut chmem.StagingPair,
+    src_ptr: u64,
+    src_len: usize,
+    out_ptr: u64,
+    out_cap: usize,
+    log_ptr: u64,
+    log_cap: usize,
+    opts_slice: &[u8],
+) -> (u64, u64) {
+    if src_ptr == 0 || src_len == 0 {
+        let n = write_log_htod(api, htod_pair, log_ptr, log_cap, smem.str_bytes("empty PTX source"));
+        return (n as u64, chmem.EINVAL_I64 as% u64);
+    }
+    let mut ptx: vec.Vec<u8>;
+    match chmem.copy_dev_to_vec(api, dtoh_stg, src_ptr, src_len) {
+        Result.Ok(v) => { ptx = v; }
+        Result.Err(eno) => {
+            let n = write_log_htod(api, htod_pair, log_ptr, log_cap, smem.str_bytes("failed reading PTX source from device"));
+            return (n as u64, eno as% u64);
+        }
+    }
+    let parsed = parse_jit_options(opts_slice);
+    if parsed.compile_only {
+        let (res, log_bytes) = compile_via_ptxas_c(ptx.as_slice(), opts_slice);
+        match res {
+            Result.Ok(obj) => {
+                if obj.len() > out_cap || (obj.len() > 0 && out_ptr == 0) {
+                    return (obj.len() as u64, chmem.ENOSPC_I64 as% u64);
+                }
+                match chmem.copy_host_slice_to_dev_pair(api, htod_pair, out_ptr, obj.as_slice()) {
+                    Result.Ok(()) => { return (obj.len() as u64, 0); }
+                    Result.Err(eno) => {
+                        let ln = write_log_htod(api, htod_pair, log_ptr, log_cap, smem.str_bytes("failed copying compiled object to device"));
+                        return (ln as u64, eno as% u64);
+                    }
+                }
+            }
+            Result.Err(eno) => {
+                let ln = write_log_htod(api, htod_pair, log_ptr, log_cap, log_bytes.as_slice());
+                return (ln as u64, eno as% u64);
+            }
+        }
+    }
+
+    if ptx.as_slice()[ptx.len() - 1] != 0 {
+        ptx.push(0);
+    }
+    if api.cu_link_create_v2 == 0 || api.cu_link_add_data_v2 == 0 || api.cu_link_complete == 0 || api.cu_link_destroy == 0 {
+        let n = write_log_htod(api, htod_pair, log_ptr, log_cap, smem.str_bytes("CUDA JIT linker symbols unavailable"));
+        return (n as u64, chmem.EIO_I64 as% u64);
+    }
+
+    let mut info_log = vec.Vec::<u8>.with_capacity(INFO_LOG_CAP);
+    for _i in 0..INFO_LOG_CAP { info_log.push(0u8); }
+    let mut err_log = vec.Vec::<u8>.with_capacity(ERROR_LOG_CAP);
+    for _i in 0..ERROR_LOG_CAP { err_log.push(0u8); }
+
+    let mut j_opts = [0u32; 10];
+    let mut j_vals = [0usize; 10];
+    let mut n_opts: u32 = 0;
+
+    j_opts[n_opts as usize] = driver.CU_JIT_INFO_LOG_BUFFER;
+    j_vals[n_opts as usize] = smem.slice_ptr_mut(info_log.as_mut_slice()) as usize;
+    n_opts = n_opts + 1;
+    j_opts[n_opts as usize] = driver.CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES;
+    j_vals[n_opts as usize] = INFO_LOG_CAP;
+    n_opts = n_opts + 1;
+
+    j_opts[n_opts as usize] = driver.CU_JIT_ERROR_LOG_BUFFER;
+    j_vals[n_opts as usize] = smem.slice_ptr_mut(err_log.as_mut_slice()) as usize;
+    n_opts = n_opts + 1;
+    j_opts[n_opts as usize] = driver.CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES;
+    j_vals[n_opts as usize] = ERROR_LOG_CAP;
+    n_opts = n_opts + 1;
+
+    j_opts[n_opts as usize] = driver.CU_JIT_TARGET;
+    j_vals[n_opts as usize] = parsed.target_arch as usize;
+    n_opts = n_opts + 1;
+
+    if parsed.has_maxreg {
+        j_opts[n_opts as usize] = driver.CU_JIT_MAX_REGISTERS;
+        j_vals[n_opts as usize] = parsed.maxreg as usize;
+        n_opts = n_opts + 1;
+    }
+    if parsed.debug_info {
+        j_opts[n_opts as usize] = driver.CU_JIT_GENERATE_DEBUG_INFO;
+        j_vals[n_opts as usize] = 1;
+        n_opts = n_opts + 1;
+    }
+    if parsed.line_info {
+        j_opts[n_opts as usize] = driver.CU_JIT_GENERATE_LINE_INFO;
+        j_vals[n_opts as usize] = 1;
+        n_opts = n_opts + 1;
+    }
+    if parsed.has_opt_level {
+        j_opts[n_opts as usize] = driver.CU_JIT_OPTIMIZATION_LEVEL;
+        j_vals[n_opts as usize] = parsed.opt_level as usize;
+        n_opts = n_opts + 1;
+    }
+
+    let mut link_state: usize = 0;
+    let rc_cre = api.link_create(
+        n_opts,
+        &mut j_opts[0] as *mut u32 as usize,
+        &mut j_vals[0] as *mut usize as usize,
+        &mut link_state,
+    );
+    if rc_cre != driver.CUDA_SUCCESS {
+        let (ln, _) = emit_link_err_log(api, htod_pair, log_ptr, log_cap, err_log.as_slice(), "cuLinkCreate_v2", rc_cre);
+        let eno = if rc_cre == driver.CUDA_ERROR_INVALID_VALUE then chmem.EINVAL_I64 else chmem.EIO_I64;
+        return (ln as u64, eno as% u64);
+    }
+
+    let rc_add = api.link_add_data(
+        link_state,
+        driver.CU_JIT_INPUT_PTX,
+        smem.slice_ptr(ptx.as_slice()) as usize,
+        ptx.len(),
+        "stave.ptx\0",
+        0,
+        0,
+        0,
+    );
+    if rc_add != driver.CUDA_SUCCESS {
+        let _ = api.link_destroy(link_state);
+        let (ln, has_log) = emit_link_err_log(api, htod_pair, log_ptr, log_cap, err_log.as_slice(), "cuLinkAddData_v2", rc_add);
+        let eno = if is_ptx_compile_error(rc_add, has_log) then chmem.EINVAL_I64 else chmem.EIO_I64;
+        return (ln as u64, eno as% u64);
+    }
+
+    let mut cubin_ptr: usize = 0;
+    let mut cubin_size: usize = 0;
+    let rc_comp = api.link_complete(link_state, &mut cubin_ptr, &mut cubin_size);
+    if rc_comp != driver.CUDA_SUCCESS {
+        let _ = api.link_destroy(link_state);
+        let (ln, has_log) = emit_link_err_log(api, htod_pair, log_ptr, log_cap, err_log.as_slice(), "cuLinkComplete", rc_comp);
+        let eno = if is_ptx_compile_error(rc_comp, has_log) then chmem.EINVAL_I64 else chmem.EIO_I64;
+        return (ln as u64, eno as% u64);
+    }
+
+    if cubin_size > out_cap || (cubin_size > 0 && out_ptr == 0) {
+        let _ = api.link_destroy(link_state);
+        return (cubin_size as u64, chmem.ENOSPC_I64 as% u64);
+    }
+
+    if cubin_size > 0 {
+        if cubin_ptr == 0 {
+            let _ = api.link_destroy(link_state);
+            let ln = write_log_htod(api, htod_pair, log_ptr, log_cap, smem.str_bytes("cuLinkComplete returned null cubin"));
+            return (ln as u64, chmem.EIO_I64 as% u64);
+        }
+        let cubin_anchor = cubin_ptr;
+        let cubin_slice = unsafe("cubin_ptr..+cubin_size is valid while link_state is alive") smem.slice(
+            &cubin_anchor,
+            cubin_anchor as *const u8,
+            cubin_size,
+        );
+        match chmem.copy_host_slice_to_dev_pair(api, htod_pair, out_ptr, cubin_slice) {
+            Result.Ok(()) => {}
+            Result.Err(eno) => {
+                let _ = api.link_destroy(link_state);
+                let ln = write_log_htod(api, htod_pair, log_ptr, log_cap, smem.str_bytes("failed copying cubin to device"));
+                return (ln as u64, eno as% u64);
+            }
+        }
+    }
+
+    let _ = api.link_destroy(link_state);
+    return (cubin_size as u64, 0);
+}
+
+pub fn dispatch_jit(
+    api: &driver.DriverApi,
+    dtoh_stg: &mut chmem.StagingBuffer,
+    htod_pair: &mut chmem.StagingPair,
+    slot_addr: usize,
+    opcode: u16,
+    mask: u32,
+    stage: usize,
+) -> bool {
+    if opcode != chmem.OP_PTX_COMPILE {
+        return false;
+    }
+    let args_ptr = (slot_addr + 16) as *const [[u64; 8]; 32];
+    let inline_ptr = slot_addr + 2064;
+    let inline_limit = chmem.inline_stride(mask);
+    let mut inline_cursor: usize = 0;
+
+    for lane in 0..32usize {
+        if (mask & (1u32 << (lane as% u32))) == 0 { continue; }
+        let a = unsafe("lane < 32 in ReqSlot.args") (*args_ptr)[lane];
+        let src_ptr = a[0];
+        let src_len = a[1] as usize;
+        let out_ptr = a[2];
+        let out_cap = a[3] as usize;
+        let log_ptr = a[4];
+        let log_cap = a[5] as usize;
+        let opts_len = a[6] as usize;
+
+        if opts_len > inline_limit || inline_cursor > chmem.INLINE_CAP || opts_len > chmem.INLINE_CAP - inline_cursor {
+            unsafe("stage is writable") {
+                chmem.set_reply_lane(stage, lane, 0, chmem.EINVAL_I64 as% u64);
+            }
+            continue;
+        }
+        let mut opts_buf = vec.Vec::<u8>.with_capacity(opts_len);
+        for i in 0..opts_len {
+            let b = unsafe("inline_cursor + i < INLINE_CAP within ReqSlot.inline_out") *((inline_ptr + inline_cursor + i) as *const u8);
+            opts_buf.push(b);
+        }
+        // Device `host.stv` always sends `out_nul = true`, appending 1 trailing NUL byte after `opts_len`.
+        let mut advance = opts_len;
+        if inline_cursor + opts_len < chmem.INLINE_CAP {
+            let next_b = unsafe("inline_cursor + opts_len < INLINE_CAP") *((inline_ptr + inline_cursor + opts_len) as *const u8);
+            if next_b == 0 {
+                advance = opts_len + 1;
+            }
+        }
+        inline_cursor = inline_cursor + advance;
+
+        let (rval, rerr) = compile_one_lane(
+            api,
+            dtoh_stg,
+            htod_pair,
+            src_ptr,
+            src_len,
+            out_ptr,
+            out_cap,
+            log_ptr,
+            log_cap,
+            opts_buf.as_slice(),
+        );
+        unsafe("stage is writable") { chmem.set_reply_lane(stage, lane, rval, rerr); }
+    }
+    return true;
+}

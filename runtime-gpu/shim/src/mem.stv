@@ -1,0 +1,906 @@
+// Exact ControlBlock, ReqSlot, ReplySlot, and StatWire layouts plus host/device channel buffer
+// allocation, pinned StagingBuffers, and non-blocking stream copy helpers.
+import driver;
+import image;
+import std.core;
+import std.mem as smem;
+import std.string;
+import std.vec;
+
+pub const CTL_SIZE: usize = 384;
+pub const TIMING_BLOCK_SIZE: usize = 128;
+pub const ERROR_RECORD_SIZE: usize = 128;
+pub const REQ_SLOT_SIZE: usize = 4096;
+pub const REPLY_SLOT_SIZE: usize = 2560;
+pub const STAT_WIRE_SIZE: usize = 88;
+pub const LEAK_ENTRY_SIZE: usize = 16;
+pub const LEAK_REPORT_SIZE: usize = 352;
+pub const MAX_LEAK_ENTRIES: usize = 20;
+pub const INLINE_CAP: usize = 2032;
+pub const STAGING_CHUNK_SIZE: usize = 1024 * 1024;
+pub const WORKER_COUNT: usize = 8;
+pub const STAGING_CHUNKS_PER_WORKER: usize = 2;
+
+pub const REQ_FLAG_OPEN_DIRFD: u16 = 1;
+pub const REQ_FLAG_PANIC_TRACE: u16 = 1;
+pub const REQ_FLAG_PANIC_MSG: u16 = 2;
+pub const ERR_NRING: usize = 32;
+pub const ERR_TRACE_BYTES: usize = 136;
+
+pub const EPERM_I64: i64 = 1;
+pub const ENOENT_I64: i64 = 2;
+pub const EINTR_I64: i64 = 4;
+pub const EIO_I64: i64 = 5;
+pub const EBADF_I64: i64 = 9;
+pub const EAGAIN_I64: i64 = 11;
+pub const ENOMEM_I64: i64 = 12;
+pub const EACCES_I64: i64 = 13;
+pub const EFAULT_I64: i64 = 14;
+pub const EEXIST_I64: i64 = 17;
+pub const ENOTDIR_I64: i64 = 20;
+pub const EISDIR_I64: i64 = 21;
+pub const EINVAL_I64: i64 = 22;
+pub const ENOSPC_I64: i64 = 28;
+pub const EPIPE_I64: i64 = 32;
+pub const ENAMETOOLONG_I64: i64 = 36;
+pub const ENOSYS_I64: i64 = 38;
+pub const EADDRINUSE_I64: i64 = 98;
+
+pub const OP_WRITE: u16 = 1;
+pub const OP_READ: u16 = 2;
+pub const OP_PREAD: u16 = 3;
+pub const OP_PWRITE: u16 = 4;
+pub const OP_OPEN: u16 = 5;
+pub const OP_CLOSE: u16 = 6;
+pub const OP_FSTAT: u16 = 7;
+pub const OP_LSEEK: u16 = 8;
+pub const OP_GETDENTS: u16 = 9;
+pub const OP_UNLINK: u16 = 10;
+pub const OP_MKDIR: u16 = 11;
+pub const OP_RENAME: u16 = 12;
+pub const OP_FSYNC: u16 = 13;
+pub const OP_FDATASYNC: u16 = 14;
+pub const OP_FTRUNCATE: u16 = 15;
+pub const OP_LOCK: u16 = 16;
+
+pub const OP_ARGS: u16 = 20;
+pub const OP_ENV: u16 = 21;
+pub const OP_CLOCK: u16 = 22;
+pub const OP_GETRANDOM: u16 = 23;
+pub const OP_MEM_INFO: u16 = 24;
+
+pub const OP_HEAP_GROW: u16 = 30;
+pub const OP_HEAP_RELEASE: u16 = 31;
+
+pub const OP_EXIT: u16 = 40;
+pub const OP_PANIC_REPORT: u16 = 41;
+pub const OP_PANIC_SINK: u16 = 42;
+
+pub const OP_LISTEN_UNIX: u16 = 50;
+pub const OP_ACCEPT: u16 = 51;
+pub const OP_RECV: u16 = 52;
+pub const OP_SEND: u16 = 53;
+pub const OP_PEER_UID: u16 = 54;
+pub const OP_POLL: u16 = 55;
+
+pub const OP_PTX_COMPILE: u16 = 60;
+
+pub struct TimingBlock {
+    pub stop_t: u64,
+    pub frame_high_water: u64,
+    pub heap_grow_steps: u32,
+    pub idle_enter: u32,
+    pub idle_leave: u32,
+    pub pad: u32,
+    pub regions: u64,
+    pub vgrids: u64,
+    pub reserved: [u64; 10],
+}
+
+impl core.Copy for TimingBlock {}
+
+pub struct ErrorRecord {
+    pub status: u32,
+    pub site_id: u32,
+    pub kind: u32,
+    pub msg_len: u32,
+    pub block: [u32; 3],
+    pub thread: [u32; 3],
+    pub operands: [u64; 4],
+    pub extra: [u8; 56],
+}
+
+impl core.Copy for ErrorRecord {}
+
+pub struct ControlBlock {
+    pub stop: u32,
+    pub exit_code: i32,
+    pub timings: u32,
+    pub n_slots: u32,
+    pub req_slots: u64,
+    pub reply_slots: u64,
+    pub heap_base: u64,
+    pub heap_mapped: u64,
+    pub heap_max: u64,
+    pub main_t0: u64,
+    pub clock_offset: i64,
+    pub hw_stack_bytes: u32,
+    pub flags: u32,
+    pub frame_stack_limit: u64,
+    pub block_r: u32,
+    pub kernel_shared_bytes: u32,
+    pub leak_report_ptr: u64,
+    pub reserved: [u64; 3],
+    pub timing: TimingBlock,
+    pub error: ErrorRecord,
+}
+
+impl core.Copy for ControlBlock {}
+
+pub struct ReqSlot {
+    pub req_seq: u64,
+    pub opcode: u16,
+    pub flags: u16,
+    pub lane_mask: u32,
+    pub args: [[u64; 8]; 32],
+    pub inline_out: [u8; INLINE_CAP],
+}
+
+impl core.Copy for ReqSlot {}
+
+pub struct ReplySlot {
+    pub reply_seq: u64,
+    pub pad: u64,
+    pub results: [[u64; 2]; 32],
+    pub inline_in: [u8; INLINE_CAP],
+}
+
+impl core.Copy for ReplySlot {}
+
+pub struct StatWire {
+    pub dev: u64,
+    pub ino: u64,
+    pub mode: u32,
+    pub nlink: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub rdev: u64,
+    pub size: i64,
+    pub blksize: u64,
+    pub blocks: u64,
+    pub atime_ns: i64,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
+}
+
+impl core.Copy for StatWire {}
+
+pub struct LeakEntry {
+    pub size: u64,
+    pub site_id: u32,
+    pub pad: u32,
+}
+
+impl core.Copy for LeakEntry {}
+
+pub struct LeakReport {
+    pub errors: u64,
+    pub leak_count: u64,
+    pub leak_bytes: u64,
+    pub shown: u32,
+    pub pad: u32,
+    pub entries: [LeakEntry; MAX_LEAK_ENTRIES],
+}
+
+impl core.Copy for LeakReport {}
+
+pub struct ChannelMem {
+    pub n_slots: u32,
+    pub req_host_ptr: usize,
+    pub req_dev_ptr: u64,
+    pub reply_dev_ptr: u64,
+    pub reply_stage_host: usize,
+    pub dtoh_stage_host: usize,
+    pub ctl_dev_ptr: u64,
+    pub ctl_stage_host: usize,
+    pub reply_stream: usize,
+    pub read_stream: usize,
+    pub read_event: usize,
+}
+
+impl core.Copy for ChannelMem {}
+
+pub struct StagingBuffer {
+    pub host_ptr: usize,
+    pub size: usize,
+    pub copy_stream: usize,
+    pub event: usize,
+    pub pending: bool,
+}
+
+impl core.Copy for StagingBuffer {}
+
+pub struct StagingPair {
+    pub chunks: [StagingBuffer; 2],
+    pub cur: usize,
+}
+
+impl core.Copy for StagingPair {}
+
+impl TimingBlock {
+    pub fn zero() -> TimingBlock {
+        return TimingBlock.{
+            stop_t: 0,
+            frame_high_water: 0,
+            heap_grow_steps: 0,
+            idle_enter: 0,
+            idle_leave: 0,
+            pad: 0,
+            regions: 0,
+            vgrids: 0,
+            reserved: [0u64; 10],
+        };
+    }
+}
+
+impl ErrorRecord {
+    pub fn zero() -> ErrorRecord {
+        return ErrorRecord.{
+            status: 0,
+            site_id: image.NONE_U32,
+            kind: 0,
+            msg_len: 0,
+            block: [0u32; 3],
+            thread: [0u32; 3],
+            operands: [0u64; 4],
+            extra: [0u8; 56],
+        };
+    }
+}
+
+impl LeakReport {
+    pub fn zero() -> LeakReport {
+        return LeakReport.{
+            errors: 0,
+            leak_count: 0,
+            leak_bytes: 0,
+            shown: 0,
+            pad: 0,
+            entries: [LeakEntry.{ size: 0, site_id: image.NONE_U32, pad: 0 }; MAX_LEAK_ENTRIES],
+        };
+    }
+}
+
+impl ControlBlock {
+    pub fn zero() -> ControlBlock {
+        return ControlBlock.{
+            stop: 0,
+            exit_code: 0,
+            timings: 0,
+            n_slots: 0,
+            req_slots: 0,
+            reply_slots: 0,
+            heap_base: 0,
+            heap_mapped: 0,
+            heap_max: 0,
+            main_t0: 0,
+            clock_offset: 0,
+            hw_stack_bytes: 0,
+            flags: 0,
+            frame_stack_limit: 0,
+            block_r: 0,
+            kernel_shared_bytes: 0,
+            leak_report_ptr: 0,
+            reserved: [0u64; 3],
+            timing: TimingBlock.zero(),
+            error: ErrorRecord.zero(),
+        };
+    }
+}
+
+impl ChannelMem {
+    pub fn empty() -> ChannelMem {
+        return ChannelMem.{
+            n_slots: 0,
+            req_host_ptr: 0,
+            req_dev_ptr: 0,
+            reply_dev_ptr: 0,
+            reply_stage_host: 0,
+            dtoh_stage_host: 0,
+            ctl_dev_ptr: 0,
+            ctl_stage_host: 0,
+            reply_stream: 0,
+            read_stream: 0,
+            read_event: 0,
+        };
+    }
+}
+
+impl StagingBuffer {
+    pub fn empty() -> StagingBuffer {
+        return StagingBuffer.{
+            host_ptr: 0,
+            size: 0,
+            copy_stream: 0,
+            event: 0,
+            pending: false,
+        };
+    }
+
+    pub fn alloc(api: &driver.DriverApi, size: usize, stream: usize) -> Result<StagingBuffer, i32> {
+        let mut host_ptr: usize = 0;
+        let r1 = api.mem_host_alloc(&mut host_ptr, size, driver.CU_MEMHOSTALLOC_PORTABLE);
+        if r1 != driver.CUDA_SUCCESS {
+            return Result.Err(r1);
+        }
+        unsafe("host_ptr..+size was freshly allocated") { zero_host(host_ptr, size); }
+        let mut ev: usize = 0;
+        let r2 = api.event_create(&mut ev, driver.CU_EVENT_DISABLE_TIMING);
+        if r2 != driver.CUDA_SUCCESS && r2 != driver.CUDA_ERROR_NOT_FOUND {
+            return Result.Err(r2);
+        }
+        if r2 != driver.CUDA_SUCCESS {
+            ev = 0;
+        }
+        return Result.Ok(StagingBuffer.{
+            host_ptr: host_ptr,
+            size: size,
+            copy_stream: stream,
+            event: ev,
+            pending: false,
+        });
+    }
+
+    pub fn ensure_alloc(&mut self, api: &driver.DriverApi, size: usize, stream: usize) -> Result<(), i32> {
+        if self.host_ptr != 0 && self.size >= size && self.copy_stream == stream {
+            return Result.Ok(());
+        }
+        let fresh = StagingBuffer.alloc(api, size, stream)?;
+        *self = fresh;
+        return Result.Ok(());
+    }
+
+    pub fn wait_ready(&mut self, api: &driver.DriverApi) -> Result<(), i32> {
+        if !self.pending { return Result.Ok(()); }
+        let r = if self.event != 0 then api.event_synchronize(self.event) else api.stream_synchronize(self.copy_stream);
+        if r != driver.CUDA_SUCCESS {
+            return Result.Err(r);
+        }
+        self.pending = false;
+        return Result.Ok(());
+    }
+
+    pub fn mark_busy(&mut self, api: &driver.DriverApi) -> Result<(), i32> {
+        if self.event != 0 {
+            let r = api.event_record(self.event, self.copy_stream);
+            if r != driver.CUDA_SUCCESS {
+                return Result.Err(r);
+            }
+            self.pending = true;
+            return Result.Ok(());
+        }
+        let r = api.stream_synchronize(self.copy_stream);
+        if r != driver.CUDA_SUCCESS {
+            return Result.Err(r);
+        }
+        self.pending = false;
+        return Result.Ok(());
+    }
+
+    pub fn copy_dtoh_sync(&mut self, api: &driver.DriverApi, dev_ptr: u64, len: usize) -> Result<(), i32> {
+        if len == 0 { return Result.Ok(()); }
+        if self.host_ptr == 0 || len > self.size {
+            return Result.Err(driver.CUDA_ERROR_OUT_OF_MEMORY);
+        }
+        self.wait_ready(api)?;
+        let r1 = api.memcpy_dtoh_async(self.host_ptr, dev_ptr, len, self.copy_stream);
+        if r1 != driver.CUDA_SUCCESS {
+            return Result.Err(r1);
+        }
+        let r2 = api.stream_synchronize(self.copy_stream);
+        if r2 != driver.CUDA_SUCCESS {
+            return Result.Err(r2);
+        }
+        return Result.Ok(());
+    }
+
+    pub fn copy_htod_async(&mut self, api: &driver.DriverApi, dev_ptr: u64, len: usize) -> Result<(), i32> {
+        if len == 0 { return Result.Ok(()); }
+        if self.host_ptr == 0 || len > self.size {
+            return Result.Err(driver.CUDA_ERROR_OUT_OF_MEMORY);
+        }
+        let r1 = api.memcpy_htod_async(dev_ptr, self.host_ptr, len, self.copy_stream);
+        if r1 != driver.CUDA_SUCCESS {
+            return Result.Err(r1);
+        }
+        return self.mark_busy(api);
+    }
+}
+
+impl StagingPair {
+    pub fn empty() -> StagingPair {
+        return StagingPair.{
+            chunks: [StagingBuffer.empty(), StagingBuffer.empty()],
+            cur: 0,
+        };
+    }
+
+    pub fn ensure_init(&mut self, api: &driver.DriverApi, stream: usize) -> Result<(), i32> {
+        self.chunks[0].ensure_alloc(api, STAGING_CHUNK_SIZE, stream)?;
+        self.chunks[1].ensure_alloc(api, STAGING_CHUNK_SIZE, stream)?;
+        return Result.Ok(());
+    }
+
+    pub fn next_ready_idx(&mut self, api: &driver.DriverApi) -> Result<usize, i32> {
+        let idx = self.cur;
+        self.cur = idx ^ 1;
+        self.chunks[idx].wait_ready(api)?;
+        return Result.Ok(idx);
+    }
+}
+
+unsafe("ptr..ptr+bytes is writable CPU memory")
+fn zero_host(ptr: usize, bytes: usize) {
+    for i in 0..bytes {
+        unsafe("within host allocation bounds") { *((ptr + i) as *mut u8) = 0; }
+    }
+}
+
+pub fn alloc_slots(
+    api: &driver.DriverApi,
+    n_slots: u32,
+    heap_base: u64,
+    heap_mapped: u64,
+    heap_max: u64,
+    hw_stack_bytes: u32,
+    cfg: &image.RuntimeConfig,
+) -> Result<ChannelMem, string.String> {
+    if n_slots == 0 {
+        return Result.Err(string.String.from_str("invalid GPU slot count 0"));
+    }
+    let req_bytes = (n_slots as usize) * REQ_SLOT_SIZE;
+    let mut req_host: usize = 0;
+    let r1 = api.mem_host_alloc(
+        &mut req_host,
+        req_bytes,
+        driver.CU_MEMHOSTALLOC_PORTABLE | driver.CU_MEMHOSTALLOC_DEVICEMAP,
+    );
+    if r1 != driver.CUDA_SUCCESS {
+        return Result.Err(api.format_driver_error("cuMemHostAlloc", r1));
+    }
+    unsafe("req_host..+req_bytes was freshly allocated") { zero_host(req_host, req_bytes); }
+
+    let mut req_dev: u64 = 0;
+    let r2 = api.mem_host_get_device_pointer(&mut req_dev, req_host, 0);
+    if r2 != driver.CUDA_SUCCESS {
+        return Result.Err(api.format_driver_error("cuMemHostGetDevicePointer_v2", r2));
+    }
+
+    let reply_bytes = (n_slots as usize) * REPLY_SLOT_SIZE;
+    let mut reply_dev: u64 = 0;
+    let r3 = api.mem_alloc(&mut reply_dev, reply_bytes);
+    if r3 != driver.CUDA_SUCCESS {
+        return Result.Err(api.format_driver_error("cuMemAlloc_v2", r3));
+    }
+    let r4 = api.memset_d8(reply_dev, 0, reply_bytes);
+    if r4 != driver.CUDA_SUCCESS {
+        return Result.Err(api.format_driver_error("cuMemsetD8_v2", r4));
+    }
+
+    let mut ctl_dev: u64 = 0;
+    let r5 = api.mem_alloc(&mut ctl_dev, CTL_SIZE);
+    if r5 != driver.CUDA_SUCCESS {
+        return Result.Err(api.format_driver_error("cuMemAlloc_v2", r5));
+    }
+    let mut ctl = ControlBlock.zero();
+    ctl.timings = if cfg.timings then 1u32 else 0u32;
+    ctl.n_slots = n_slots;
+    ctl.req_slots = req_dev;
+    ctl.reply_slots = reply_dev;
+    ctl.heap_base = heap_base;
+    ctl.heap_mapped = heap_mapped;
+    ctl.heap_max = heap_max;
+    ctl.hw_stack_bytes = hw_stack_bytes;
+    ctl.flags = cfg.flags() & (image.FLAG_TIMINGS | image.FLAG_ALLOC_CHECK | image.FLAG_HEAP_RELEASE_ENABLED);
+    ctl.frame_stack_limit = cfg.frame_stack_limit;
+    ctl.block_r = cfg.block_r;
+    ctl.kernel_shared_bytes = cfg.kernel_shared_bytes;
+    ctl.leak_report_ptr = 0;
+    let r6 = api.memcpy_htod(ctl_dev, &ctl as *const ControlBlock as usize, CTL_SIZE);
+    if r6 != driver.CUDA_SUCCESS {
+        return Result.Err(api.format_driver_error("cuMemcpyHtoD_v2", r6));
+    }
+
+    return Result.Ok(ChannelMem.{
+        n_slots: n_slots,
+        req_host_ptr: req_host,
+        req_dev_ptr: req_dev,
+        reply_dev_ptr: reply_dev,
+        reply_stage_host: 0,
+        dtoh_stage_host: 0,
+        ctl_dev_ptr: ctl_dev,
+        ctl_stage_host: 0,
+        reply_stream: 0,
+        read_stream: 0,
+        read_event: 0,
+    });
+}
+
+pub fn init_staging(api: &driver.DriverApi, ch: &mut ChannelMem) -> Result<(), string.String> {
+    // Full 2560-byte reply mirror per slot covers results[32] + inline_in[2032] without races.
+    let stage_bytes = (ch.n_slots as usize) * REPLY_SLOT_SIZE;
+    let mut stage_host: usize = 0;
+    let r1 = api.mem_host_alloc(&mut stage_host, stage_bytes, driver.CU_MEMHOSTALLOC_PORTABLE);
+    if r1 != driver.CUDA_SUCCESS {
+        return Result.Err(api.format_driver_error("cuMemHostAlloc", r1));
+    }
+    unsafe("stage_host..+stage_bytes was freshly allocated") { zero_host(stage_host, stage_bytes); }
+
+    let mut dtoh_host: usize = 0;
+    let r_dtoh = api.mem_host_alloc(&mut dtoh_host, STAGING_CHUNK_SIZE, driver.CU_MEMHOSTALLOC_PORTABLE);
+    if r_dtoh != driver.CUDA_SUCCESS {
+        return Result.Err(api.format_driver_error("cuMemHostAlloc", r_dtoh));
+    }
+    unsafe("dtoh_host..+STAGING_CHUNK_SIZE was freshly allocated") { zero_host(dtoh_host, STAGING_CHUNK_SIZE); }
+
+    let mut ctl_host: usize = 0;
+    let r2 = api.mem_host_alloc(&mut ctl_host, CTL_SIZE, driver.CU_MEMHOSTALLOC_PORTABLE);
+    if r2 != driver.CUDA_SUCCESS {
+        return Result.Err(api.format_driver_error("cuMemHostAlloc", r2));
+    }
+    unsafe("ctl_host..+CTL_SIZE was freshly allocated") { zero_host(ctl_host, CTL_SIZE); }
+
+    let mut s_reply: usize = 0;
+    let r3 = api.stream_create(&mut s_reply, driver.CU_STREAM_NON_BLOCKING);
+    if r3 != driver.CUDA_SUCCESS {
+        return Result.Err(api.format_driver_error("cuStreamCreate", r3));
+    }
+    let mut s_read: usize = 0;
+    let r4 = api.stream_create(&mut s_read, driver.CU_STREAM_NON_BLOCKING);
+    if r4 != driver.CUDA_SUCCESS {
+        return Result.Err(api.format_driver_error("cuStreamCreate", r4));
+    }
+    let mut ev_read: usize = 0;
+    let r5 = api.event_create(&mut ev_read, driver.CU_EVENT_DISABLE_TIMING);
+    if r5 != driver.CUDA_SUCCESS && r5 != driver.CUDA_ERROR_NOT_FOUND {
+        return Result.Err(api.format_driver_error("cuEventCreate", r5));
+    }
+    if r5 != driver.CUDA_SUCCESS {
+        ev_read = 0;
+    }
+
+    ch.reply_stage_host = stage_host;
+    ch.dtoh_stage_host = dtoh_host;
+    ch.ctl_stage_host = ctl_host;
+    ch.reply_stream = s_reply;
+    ch.read_stream = s_read;
+    ch.read_event = ev_read;
+    return Result.Ok(());
+}
+
+pub fn req_slot_addr(ch: &ChannelMem, slot: u32) -> usize {
+    return ch.req_host_ptr + (slot as usize) * REQ_SLOT_SIZE;
+}
+
+pub fn reply_slot_dev_addr(ch: &ChannelMem, slot: u32) -> u64 {
+    return ch.reply_dev_ptr + ((slot as u64) * (REPLY_SLOT_SIZE as u64));
+}
+
+pub fn reply_stage_addr(ch: &ChannelMem, slot: u32) -> usize {
+    return ch.reply_stage_host + (slot as usize) * REPLY_SLOT_SIZE;
+}
+
+// Snapshots `ControlBlock` over the non-blocking helper stream so reads never stall behind parked
+// GPU warps.
+pub fn snapshot_ctl(api: &driver.DriverApi, ch: &ChannelMem) -> Result<ControlBlock, i32> {
+    let r1 = api.memcpy_dtoh_async(ch.ctl_stage_host, ch.ctl_dev_ptr, CTL_SIZE, ch.read_stream);
+    if r1 != driver.CUDA_SUCCESS {
+        return Result.Err(r1);
+    }
+    let r2 = api.stream_synchronize(ch.read_stream);
+    if r2 != driver.CUDA_SUCCESS {
+        return Result.Err(r2);
+    }
+    let p = ch.ctl_stage_host as *const ControlBlock;
+    let copied = unsafe("ctl_stage_host holds a synchronized 384-byte ControlBlock snapshot") p.read();
+    return Result.Ok(copied);
+}
+
+// Copies up to STAGING_CHUNK_SIZE bytes from device memory into the preallocated pinned staging
+// buffer and synchronizes `ch.read_stream`.
+pub fn copy_dev_into_staging(
+    api: &driver.DriverApi,
+    ch: &ChannelMem,
+    dev_ptr: u64,
+    len: usize,
+) -> Result<(), i32> {
+    if len == 0 { return Result.Ok(()); }
+    if len > STAGING_CHUNK_SIZE || ch.dtoh_stage_host == 0 {
+        return Result.Err(driver.CUDA_ERROR_OUT_OF_MEMORY);
+    }
+    let r1 = api.memcpy_dtoh_async(ch.dtoh_stage_host, dev_ptr, len, ch.read_stream);
+    if r1 != driver.CUDA_SUCCESS {
+        return Result.Err(r1);
+    }
+    let r2 = api.stream_synchronize(ch.read_stream);
+    if r2 != driver.CUDA_SUCCESS {
+        return Result.Err(r2);
+    }
+    return Result.Ok(());
+}
+
+pub fn snapshot_leak_report(
+    api: &driver.DriverApi,
+    ch: &ChannelMem,
+    dev_ptr: u64,
+) -> Result<LeakReport, i32> {
+    if dev_ptr == 0 {
+        return Result.Err(driver.CUDA_ERROR_NO_DEVICE);
+    }
+    copy_dev_into_staging(api, ch, dev_ptr, LEAK_REPORT_SIZE)?;
+    let p = ch.dtoh_stage_host as *const LeakReport;
+    let copied = unsafe("dtoh_stage_host holds a synchronized 352-byte LeakReport snapshot") p.read();
+    return Result.Ok(copied);
+}
+
+pub fn first_active_lane(mask: u32) -> usize {
+    for i in 0..32usize {
+        if (mask & (1u32 << (i as% u32))) != 0 {
+            return i;
+        }
+    }
+    return 0;
+}
+
+pub fn count_active_lanes(mask: u32) -> usize {
+    let n = mask.popcount() as usize;
+    return if n == 0 then 1usize else n;
+}
+
+pub fn slot_index_for_lane(mask: u32, lane: usize) -> usize {
+    if lane >= 32 { return 0; }
+    let below = (1u32 << (lane as% u32)) -% 1u32;
+    return (mask & below).popcount() as usize;
+}
+
+pub fn inline_stride(mask: u32) -> usize {
+    return INLINE_CAP / count_active_lanes(mask);
+}
+
+pub fn reply_inline_offset(mask: u32, lane: usize) -> usize {
+    return slot_index_for_lane(mask, lane) * inline_stride(mask);
+}
+
+pub unsafe("stage_addr points to writable 2560-byte ReplySlot mirror")
+fn set_reply_lane(stage_addr: usize, lane: usize, value: u64, err_no: u64) {
+    let p = (stage_addr + 16 + lane * 16) as *mut [u64; 2];
+    unsafe("within ReplySlot.results") {
+        (*p)[0] = value;
+        (*p)[1] = err_no;
+    }
+}
+
+pub unsafe("stage_addr points to writable 2560-byte ReplySlot mirror")
+fn set_reply_err(stage_addr: usize, lane: usize, eno: i64) {
+    unsafe("stage_addr is writable ReplySlot mirror (caller)") {
+        set_reply_lane(stage_addr, lane, 0, eno as% u64);
+    }
+}
+
+pub unsafe("stage_addr points to writable 2560-byte ReplySlot mirror")
+fn set_err_all_lanes(stage_addr: usize, mask: u32, eno: i64) {
+    for l in 0..32usize {
+        if (mask & (1u32 << (l as% u32))) != 0 {
+            unsafe("stage_addr is writable ReplySlot mirror (caller)") {
+                set_reply_err(stage_addr, l, eno);
+            }
+        }
+    }
+}
+
+pub unsafe("dst..+len is writable and src..+len is readable; ranges do not overlap")
+fn copy_raw(dst: usize, src: usize, len: usize) {
+    if len == 0 { return; }
+    let mut dst_anchor = dst;
+    let src_anchor = src;
+    let d = unsafe("dst..+len is writable (caller)") smem.slice_mut(&mut dst_anchor, dst as *mut u8, len);
+    let s = unsafe("src..+len is readable (caller)") smem.slice(&src_anchor, src as *const u8, len);
+    d.copy_from(s);
+}
+
+pub unsafe("stage_addr points to writable 2560-byte ReplySlot mirror; src..+len is readable")
+fn copy_into_reply_inline(stage_addr: usize, offset: usize, src_ptr: usize, len: usize) -> bool {
+    if offset > INLINE_CAP || len > INLINE_CAP - offset {
+        return false;
+    }
+    unsafe("ReplySlot.inline_in..+len is writable and src_ptr..+len is readable (caller)") {
+        copy_raw(stage_addr + 528 + offset, src_ptr, len);
+    }
+    return true;
+}
+
+pub fn send_reply_on_stream(
+    api: &driver.DriverApi,
+    ch: &ChannelMem,
+    stream: usize,
+    slot: u32,
+    seq: u64,
+) {
+    let stage = reply_stage_addr(ch, slot);
+    let dev_slot = reply_slot_dev_addr(ch, slot);
+    let _ = api.memcpy_htod_async(
+        dev_slot + 16,
+        stage + 16,
+        REPLY_SLOT_SIZE - 16,
+        stream,
+    );
+    let _ = api.stream_write_value64(
+        stream,
+        dev_slot,
+        seq,
+        driver.CU_STREAM_WRITE_VALUE_DEFAULT,
+    );
+}
+
+pub fn send_reply(
+    api: &driver.DriverApi,
+    ch: &ChannelMem,
+    slot: u32,
+    seq: u64,
+) {
+    send_reply_on_stream(api, ch, ch.reply_stream, slot, seq);
+}
+
+fn stage_chunk_and_send_htod(
+    api: &driver.DriverApi,
+    stg: &mut StagingBuffer,
+    dev_ptr: u64,
+    chunk_data: &[u8],
+) -> Result<(), i64> {
+    let n = chunk_data.len();
+    if n == 0 { return Result.Ok(()); }
+    if stg.wait_ready(api).is_err() {
+        return Result.Err(EIO_I64);
+    }
+    if stg.host_ptr == 0 || n > stg.size {
+        return Result.Err(EIO_I64);
+    }
+    unsafe("stg.host_ptr..+n is pinned writable memory; chunk_data is valid readable slice") {
+        copy_raw(stg.host_ptr, smem.slice_ptr(chunk_data) as usize, n);
+    }
+    if stg.copy_htod_async(api, dev_ptr, n).is_err() {
+        return Result.Err(EIO_I64);
+    }
+    return Result.Ok(());
+}
+
+// Copies CPU bytes into a pinned staging buffer and schedules an async HtoD copy on `stg.copy_stream`.
+pub fn copy_host_slice_to_dev_buf(
+    api: &driver.DriverApi,
+    stg: &mut StagingBuffer,
+    dev_ptr: u64,
+    data: &[u8],
+) -> Result<(), i64> {
+    let len = data.len();
+    if len == 0 { return Result.Ok(()); }
+    if dev_ptr == 0 { return Result.Err(EFAULT_I64); }
+    let mut done: usize = 0;
+    while done < len {
+        let rem = len - done;
+        let chunk = if rem > STAGING_CHUNK_SIZE then STAGING_CHUNK_SIZE else rem;
+        let off_u64 = done as u64;
+        if dev_ptr > 0xFFFF_FFFF_FFFF_FFFFu64 - off_u64 {
+            return Result.Err(EFAULT_I64);
+        }
+        stage_chunk_and_send_htod(api, stg, dev_ptr + off_u64, &data[done..done + chunk])?;
+        done = done + chunk;
+    }
+    return Result.Ok(());
+}
+
+// Double-buffered HtoD transfer using a worker's `StagingPair`.
+pub fn copy_host_slice_to_dev_pair(
+    api: &driver.DriverApi,
+    pair: &mut StagingPair,
+    dev_ptr: u64,
+    data: &[u8],
+) -> Result<(), i64> {
+    let len = data.len();
+    if len == 0 { return Result.Ok(()); }
+    if dev_ptr == 0 { return Result.Err(EFAULT_I64); }
+    let mut done: usize = 0;
+    while done < len {
+        let rem = len - done;
+        let chunk = if rem > STAGING_CHUNK_SIZE then STAGING_CHUNK_SIZE else rem;
+        let off_u64 = done as u64;
+        if dev_ptr > 0xFFFF_FFFF_FFFF_FFFFu64 - off_u64 {
+            return Result.Err(EFAULT_I64);
+        }
+        let Result.Ok(idx) = pair.next_ready_idx(api) else {
+            return Result.Err(EIO_I64);
+        };
+        stage_chunk_and_send_htod(api, &mut pair.chunks[idx], dev_ptr + off_u64, &data[done..done + chunk])?;
+        done = done + chunk;
+    }
+    return Result.Ok(());
+}
+
+// Copies device bytes `[dev_ptr, dev_ptr + len)` into a host `Vec<u8>` via `stg`.
+pub fn copy_dev_to_vec(
+    api: &driver.DriverApi,
+    stg: &mut StagingBuffer,
+    dev_ptr: u64,
+    len: usize,
+) -> Result<vec.Vec<u8>, i64> {
+    let mut out = vec.Vec::<u8>.with_capacity(len);
+    if len == 0 { return Result.Ok(out); }
+    if dev_ptr == 0 { return Result.Err(EFAULT_I64); }
+    let mut done: usize = 0;
+    while done < len {
+        let rem = len - done;
+        let chunk = if rem > STAGING_CHUNK_SIZE then STAGING_CHUNK_SIZE else rem;
+        let off_u64 = done as u64;
+        if dev_ptr > 0xFFFF_FFFF_FFFF_FFFFu64 - off_u64 {
+            return Result.Err(EFAULT_I64);
+        }
+        if stg.copy_dtoh_sync(api, dev_ptr + off_u64, chunk).is_err() {
+            return Result.Err(EIO_I64);
+        }
+        let anchor = stg.host_ptr;
+        let src_slice = unsafe("stg.host_ptr holds chunk synchronized bytes") smem.slice(
+            &anchor,
+            anchor as *const u8,
+            chunk,
+        );
+        out.extend_from_slice(src_slice);
+        done = done + chunk;
+    }
+    return Result.Ok(out);
+}
+
+// Copies `ControlBlock.heap_mapped` (+40) onto device asynchronously on `stg.copy_stream`.
+pub fn update_ctl_heap_mapped(
+    api: &driver.DriverApi,
+    ch: &ChannelMem,
+    stg: &mut StagingBuffer,
+    new_mapped: u64,
+) -> Result<(), i64> {
+    if stg.wait_ready(api).is_err() {
+        return Result.Err(EIO_I64);
+    }
+    unsafe("stg.host_ptr holds at least 8 writable pinned bytes") {
+        *(stg.host_ptr as *mut u64) = new_mapped;
+    }
+    if stg.copy_htod_async(api, ch.ctl_dev_ptr + 40, 8).is_err() {
+        return Result.Err(EIO_I64);
+    }
+    return Result.Ok(());
+}
+
+// Reads a NUL-terminated byte string of length `len` from `ReqSlot.inline_out` at `cursor`.
+pub unsafe("inline_ptr points to 2032 readable bytes of ReqSlot.inline_out")
+fn read_inline_cstr(
+    inline_ptr: usize,
+    cursor: usize,
+    len: usize,
+    out_buf: &mut vec.Vec<u8>,
+) -> Result<(), i64> {
+    if len == 0 || cursor > INLINE_CAP || len > INLINE_CAP - cursor {
+        return Result.Err(EINVAL_I64);
+    }
+    out_buf.clear();
+    out_buf.reserve(len + 1);
+    let mut saw_nul = false;
+    for i in 0..len {
+        let b = unsafe("cursor + i < INLINE_CAP within ReqSlot.inline_out") *((inline_ptr + cursor + i) as *const u8);
+        out_buf.push(b);
+        if b == 0 {
+            saw_nul = true;
+            break;
+        }
+    }
+    if !saw_nul {
+        out_buf.push(0);
+    }
+    return Result.Ok(());
+}
