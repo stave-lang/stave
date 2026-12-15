@@ -1,0 +1,121 @@
+// Tests for ControlBlock, TimingBlock, ErrorRecord, ReqSlot, ReplySlot, and StatWire sizes & offsets.
+
+import core.wire;
+import std.debug;
+
+test fn wire_struct_sizes() {
+    debug.assert(size_of::<wire.ControlBlock>() == wire.CONTROL_BLOCK_SIZE, "ControlBlock must be 384 B");
+    debug.assert(size_of::<wire.TimingBlock>() == wire.TIMING_BLOCK_SIZE, "TimingBlock must be 128 B");
+    debug.assert(size_of::<wire.ErrorRecord>() == wire.ERROR_RECORD_SIZE, "ErrorRecord must be 128 B");
+    debug.assert(size_of::<wire.ReqSlot>() == wire.REQ_SLOT_SIZE, "ReqSlot must be 4096 B");
+    debug.assert(size_of::<wire.ReplySlot>() == wire.REPLY_SLOT_SIZE, "ReplySlot must be 2560 B");
+    debug.assert(size_of::<wire.StatWire>() == wire.STAT_WIRE_SIZE, "StatWire must be 88 B");
+}
+
+test fn control_block_field_offsets() {
+    let mut ctl = wire.ControlBlock.{
+        stop: 0,
+        exit_code: 0,
+        timings: 0,
+        n_slots: 0,
+        req_slots: 0,
+        reply_slots: 0,
+        heap_base: 0,
+        heap_mapped: 0,
+        heap_max: 0,
+        main_t0: 0,
+        clock_offset: 0,
+        reserved: [0u64; 7],
+        timing: wire.zero_timing(),
+        error: wire.zero_error(),
+    };
+    let base = &ctl as *const wire.ControlBlock as usize;
+    debug.assert((&ctl.stop as *const u32 as usize) - base == wire.CTL_OFF_STOP, "ctl.stop +0");
+    debug.assert((&ctl.exit_code as *const i32 as usize) - base == wire.CTL_OFF_EXIT_CODE, "ctl.exit_code +4");
+    debug.assert((&ctl.timings as *const u32 as usize) - base == wire.CTL_OFF_TIMINGS, "ctl.timings +8");
+    debug.assert((&ctl.n_slots as *const u32 as usize) - base == wire.CTL_OFF_N_SLOTS, "ctl.n_slots +12");
+    debug.assert((&ctl.req_slots as *const u64 as usize) - base == wire.CTL_OFF_REQ_SLOTS, "ctl.req_slots +16");
+    debug.assert((&ctl.reply_slots as *const u64 as usize) - base == wire.CTL_OFF_REPLY_SLOTS, "ctl.reply_slots +24");
+    debug.assert((&ctl.heap_base as *const u64 as usize) - base == wire.CTL_OFF_HEAP_BASE, "ctl.heap_base +32");
+    debug.assert((&ctl.heap_mapped as *const u64 as usize) - base == wire.CTL_OFF_HEAP_MAPPED, "ctl.heap_mapped +40");
+    debug.assert((&ctl.heap_max as *const u64 as usize) - base == wire.CTL_OFF_HEAP_MAX, "ctl.heap_max +48");
+    debug.assert((&ctl.main_t0 as *const u64 as usize) - base == wire.CTL_OFF_MAIN_T0, "ctl.main_t0 +56");
+    debug.assert((&ctl.clock_offset as *const i64 as usize) - base == wire.CTL_OFF_CLOCK_OFFSET, "ctl.clock_offset +64");
+    debug.assert((&ctl.timing as *const wire.TimingBlock as usize) - base == wire.CTL_OFF_TIMING, "ctl.timing +128");
+    debug.assert((&ctl.error as *const wire.ErrorRecord as usize) - base == wire.CTL_OFF_ERROR, "ctl.error +256");
+    ctl.stop = 1;
+    debug.assert(ctl.stop == 1, "ctl stop writable");
+}
+
+test fn req_and_reply_slot_offsets() {
+    let req = wire.ReqSlot.{
+        req_seq: 0,
+        opcode: 0,
+        flags: 0,
+        lane_mask: 0,
+        args: [[0u64; 8]; 32],
+        inline_out: [0u8; wire.INLINE_CAP],
+    };
+    let rb = &req as *const wire.ReqSlot as usize;
+    debug.assert((&req.req_seq as *const u64 as usize) - rb == wire.REQ_OFF_SEQ, "req_seq +0");
+    debug.assert((&req.opcode as *const u16 as usize) - rb == wire.REQ_OFF_OPCODE, "opcode +8");
+    debug.assert((&req.flags as *const u16 as usize) - rb == wire.REQ_OFF_FLAGS, "flags +10");
+    debug.assert((&req.lane_mask as *const u32 as usize) - rb == wire.REQ_OFF_LANE_MASK, "lane_mask +12");
+    debug.assert((&req.args as *const [[u64; 8]; 32] as usize) - rb == wire.REQ_OFF_ARGS, "args +16");
+    debug.assert((&req.inline_out as *const [u8; wire.INLINE_CAP] as usize) - rb == wire.REQ_OFF_INLINE_OUT, "inline_out +2064");
+
+    let rep = wire.ReplySlot.{
+        reply_seq: 0,
+        pad: 0,
+        results: [[0u64; 2]; 32],
+        inline_in: [0u8; wire.INLINE_CAP],
+    };
+    let pb = &rep as *const wire.ReplySlot as usize;
+    debug.assert((&rep.reply_seq as *const u64 as usize) - pb == wire.REP_OFF_SEQ, "reply_seq +0");
+    debug.assert((&rep.results as *const [[u64; 2]; 32] as usize) - pb == wire.REP_OFF_RESULTS, "results +16");
+    debug.assert((&rep.inline_in as *const [u8; wire.INLINE_CAP] as usize) - pb == wire.REP_OFF_INLINE_IN, "inline_in +528");
+}
+
+test fn error_record_and_stat_wire_offsets() {
+    let err_rec = wire.zero_error();
+    let eb = &err_rec as *const wire.ErrorRecord as usize;
+    debug.assert((&err_rec.status as *const u32 as usize) - eb == 0, "err.status +0");
+    debug.assert((&err_rec.site_id as *const u32 as usize) - eb == 4, "err.site_id +4");
+    debug.assert((&err_rec.kind as *const u32 as usize) - eb == 8, "err.kind +8");
+    debug.assert((&err_rec.thread_id as *const u64 as usize) - eb == 16, "err.thread_id +16");
+    debug.assert((&err_rec.block as *const [u32; 3] as usize) - eb == 24, "err.block +24");
+    debug.assert((&err_rec.thread as *const [u32; 3] as usize) - eb == 36, "err.thread +36");
+    debug.assert((&err_rec.operands as *const [u64; 4] as usize) - eb == 48, "err.operands +48");
+    debug.assert((&err_rec.msg_len as *const u32 as usize) - eb == 80, "err.msg_len +80");
+    debug.assert((&err_rec.msg as *const [u8; wire.ERR_MSG_CAP] as usize) - eb == 88, "err.msg +88");
+
+    let sw = wire.StatWire.{
+        dev: 0,
+        ino: 0,
+        mode: 0,
+        nlink: 0,
+        uid: 0,
+        gid: 0,
+        rdev: 0,
+        size: 0,
+        blksize: 0,
+        blocks: 0,
+        atime_ns: 0,
+        mtime_ns: 0,
+        ctime_ns: 0,
+    };
+    let sb = &sw as *const wire.StatWire as usize;
+    debug.assert((&sw.dev as *const u64 as usize) - sb == wire.STAT_OFF_DEV, "stat.dev +0");
+    debug.assert((&sw.ino as *const u64 as usize) - sb == wire.STAT_OFF_INO, "stat.ino +8");
+    debug.assert((&sw.mode as *const u32 as usize) - sb == wire.STAT_OFF_MODE, "stat.mode +16");
+    debug.assert((&sw.nlink as *const u32 as usize) - sb == wire.STAT_OFF_NLINK, "stat.nlink +20");
+    debug.assert((&sw.uid as *const u32 as usize) - sb == wire.STAT_OFF_UID, "stat.uid +24");
+    debug.assert((&sw.gid as *const u32 as usize) - sb == wire.STAT_OFF_GID, "stat.gid +28");
+    debug.assert((&sw.rdev as *const u64 as usize) - sb == wire.STAT_OFF_RDEV, "stat.rdev +32");
+    debug.assert((&sw.size as *const i64 as usize) - sb == wire.STAT_OFF_SIZE, "stat.size +40");
+    debug.assert((&sw.blksize as *const u64 as usize) - sb == wire.STAT_OFF_BLKSIZE, "stat.blksize +48");
+    debug.assert((&sw.blocks as *const u64 as usize) - sb == wire.STAT_OFF_BLOCKS, "stat.blocks +56");
+    debug.assert((&sw.atime_ns as *const i64 as usize) - sb == wire.STAT_OFF_ATIME_NS, "stat.atime_ns +64");
+    debug.assert((&sw.mtime_ns as *const i64 as usize) - sb == wire.STAT_OFF_MTIME_NS, "stat.mtime_ns +72");
+    debug.assert((&sw.ctime_ns as *const i64 as usize) - sb == wire.STAT_OFF_CTIME_NS, "stat.ctime_ns +80");
+}

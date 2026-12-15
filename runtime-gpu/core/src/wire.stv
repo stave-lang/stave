@@ -1,0 +1,353 @@
+// Wire layouts, opcodes, and encoding helpers for the GPU host-service channel (ABI v1).
+
+pub const SHIM_ABI_VERSION: u32 = 1;
+
+pub const CONTROL_BLOCK_SIZE: usize = 384;
+pub const TIMING_BLOCK_SIZE: usize = 128;
+pub const ERROR_RECORD_SIZE: usize = 128;
+pub const REQ_SLOT_SIZE: usize = 4096;
+pub const REPLY_SLOT_SIZE: usize = 2560;
+pub const STAT_WIRE_SIZE: usize = 88;
+pub const INLINE_CAP: usize = 2032;
+pub const WARP_LANES: usize = 32;
+pub const ERR_MSG_CAP: usize = 40;
+
+// ControlBlock field offsets (contracts/host-channel.md).
+pub const CTL_OFF_STOP: usize = 0;
+pub const CTL_OFF_EXIT_CODE: usize = 4;
+pub const CTL_OFF_TIMINGS: usize = 8;
+pub const CTL_OFF_N_SLOTS: usize = 12;
+pub const CTL_OFF_REQ_SLOTS: usize = 16;
+pub const CTL_OFF_REPLY_SLOTS: usize = 24;
+pub const CTL_OFF_HEAP_BASE: usize = 32;
+pub const CTL_OFF_HEAP_MAPPED: usize = 40;
+pub const CTL_OFF_HEAP_MAX: usize = 48;
+pub const CTL_OFF_MAIN_T0: usize = 56;
+pub const CTL_OFF_CLOCK_OFFSET: usize = 64;
+pub const CTL_OFF_TIMING: usize = 128;
+pub const CTL_OFF_ERROR: usize = 256;
+
+// ReqSlot field offsets.
+pub const REQ_OFF_SEQ: usize = 0;
+pub const REQ_OFF_OPCODE: usize = 8;
+pub const REQ_OFF_FLAGS: usize = 10;
+pub const REQ_OFF_LANE_MASK: usize = 12;
+pub const REQ_OFF_ARGS: usize = 16;
+pub const REQ_OFF_INLINE_OUT: usize = 2064;
+
+// ReplySlot field offsets.
+pub const REP_OFF_SEQ: usize = 0;
+pub const REP_OFF_RESULTS: usize = 16;
+pub const REP_OFF_INLINE_IN: usize = 528;
+
+// StatWire field offsets.
+pub const STAT_OFF_DEV: usize = 0;
+pub const STAT_OFF_INO: usize = 8;
+pub const STAT_OFF_MODE: usize = 16;
+pub const STAT_OFF_NLINK: usize = 20;
+pub const STAT_OFF_UID: usize = 24;
+pub const STAT_OFF_GID: usize = 28;
+pub const STAT_OFF_RDEV: usize = 32;
+pub const STAT_OFF_SIZE: usize = 40;
+pub const STAT_OFF_BLKSIZE: usize = 48;
+pub const STAT_OFF_BLOCKS: usize = 56;
+pub const STAT_OFF_ATIME_NS: usize = 64;
+pub const STAT_OFF_MTIME_NS: usize = 72;
+pub const STAT_OFF_CTIME_NS: usize = 80;
+
+// Service opcodes (contracts/host-channel.md).
+pub const OP_WRITE: u16 = 1;
+pub const OP_READ: u16 = 2;
+pub const OP_PREAD: u16 = 3;
+pub const OP_PWRITE: u16 = 4;
+pub const OP_OPEN: u16 = 5;
+pub const OP_CLOSE: u16 = 6;
+pub const OP_FSTAT: u16 = 7;
+pub const OP_LSEEK: u16 = 8;
+pub const OP_GETDENTS: u16 = 9;
+pub const OP_UNLINK: u16 = 10;
+pub const OP_MKDIR: u16 = 11;
+pub const OP_RENAME: u16 = 12;
+pub const OP_FSYNC: u16 = 13;
+pub const OP_FDATASYNC: u16 = 14;
+pub const OP_FTRUNCATE: u16 = 15;
+pub const OP_LOCK: u16 = 16;
+pub const OP_ARGS: u16 = 20;
+pub const OP_ENV: u16 = 21;
+pub const OP_CLOCK: u16 = 22;
+pub const OP_GETRANDOM: u16 = 23;
+pub const OP_MEM_INFO: u16 = 24;
+pub const OP_HEAP_GROW: u16 = 30;
+pub const OP_HEAP_RELEASE: u16 = 31;
+pub const OP_EXIT: u16 = 40;
+pub const OP_PANIC_REPORT: u16 = 41;
+pub const OP_PANIC_SINK: u16 = 42;
+pub const OP_LISTEN_UNIX: u16 = 50;
+pub const OP_ACCEPT: u16 = 51;
+pub const OP_RECV: u16 = 52;
+pub const OP_SEND: u16 = 53;
+pub const OP_PEER_UID: u16 = 54;
+pub const OP_POLL: u16 = 55;
+pub const OP_PTX_COMPILE: u16 = 60;
+
+// Panic kinds matching runtime.panic.
+pub const KIND_BOUNDS: u32 = 0;
+pub const KIND_OVERFLOW: u32 = 1;
+pub const KIND_DIV_BY_ZERO: u32 = 2;
+pub const KIND_ASSERT: u32 = 3;
+pub const KIND_OUT_OF_MEMORY: u32 = 4;
+pub const KIND_STACK_OVERFLOW: u32 = 5;
+pub const KIND_UNWRAP: u32 = 6;
+pub const KIND_UNSUPPORTED_CPU: u32 = 7;
+pub const KIND_DEADLOCK: u32 = 8;
+pub const KIND_CONTRACT: u32 = 9;
+pub const NKIND: u32 = 10;
+
+pub const SITE_NONE: u32 = 0xFFFF_FFFF;
+
+// Flags on ReqSlot.flags.
+pub const REQ_FLAG_INLINE: u16 = 1;
+
+// 128-byte runtime timing counters inside ControlBlock (+128).
+pub struct TimingBlock {
+    pub regions: u64,
+    pub virtual_grids: u64,
+    pub idle_enter: u64,
+    pub idle_leave: u64,
+    pub heap_grow_steps: u64,
+    pub frame_stack_hw: u64,
+    pub reserved: [u64; 10],
+}
+
+// 128-byte program error record inside ControlBlock (+256) and op 41 inline payload.
+pub struct ErrorRecord {
+    pub status: u32,
+    pub site_id: u32,
+    pub kind: u32,
+    pub pad0: u32,
+    pub thread_id: u64,
+    pub block: [u32; 3],
+    pub thread: [u32; 3],
+    pub operands: [u64; 4],
+    pub msg_len: u32,
+    pub pad1: u32,
+    pub msg: [u8; ERR_MSG_CAP],
+}
+
+// 384-byte control block in device memory, aligned to 128 bytes.
+pub struct ControlBlock {
+    pub stop: u32,
+    pub exit_code: i32,
+    pub timings: u32,
+    pub n_slots: u32,
+    pub req_slots: u64,
+    pub reply_slots: u64,
+    pub heap_base: u64,
+    pub heap_mapped: u64,
+    pub heap_max: u64,
+    pub main_t0: u64,
+    pub clock_offset: i64,
+    pub reserved: [u64; 7],
+    pub timing: TimingBlock,
+    pub error: ErrorRecord,
+}
+
+// 4096-byte request slot in mapped host memory, aligned to 128 bytes.
+pub struct ReqSlot {
+    pub req_seq: u64,
+    pub opcode: u16,
+    pub flags: u16,
+    pub lane_mask: u32,
+    pub args: [[u64; 8]; 32],
+    pub inline_out: [u8; INLINE_CAP],
+}
+
+// 2560-byte reply slot in device memory, aligned to 128 bytes.
+pub struct ReplySlot {
+    pub reply_seq: u64,
+    pub pad: u64,
+    pub results: [[u64; 2]; 32],
+    pub inline_in: [u8; INLINE_CAP],
+}
+
+// 88-byte Stat wire layout for op 7 (fstat).
+pub struct StatWire {
+    pub dev: u64,
+    pub ino: u64,
+    pub mode: u32,
+    pub nlink: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub rdev: u64,
+    pub size: i64,
+    pub blksize: u64,
+    pub blocks: u64,
+    pub atime_ns: i64,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
+}
+
+pub fn zero_timing() -> TimingBlock {
+    return TimingBlock.{
+        regions: 0,
+        virtual_grids: 0,
+        idle_enter: 0,
+        idle_leave: 0,
+        heap_grow_steps: 0,
+        frame_stack_hw: 0,
+        reserved: [0u64; 10],
+    };
+}
+
+pub fn zero_error() -> ErrorRecord {
+    return ErrorRecord.{
+        status: 0,
+        site_id: SITE_NONE,
+        kind: 0,
+        pad0: 0,
+        thread_id: 0,
+        block: [0u32; 3],
+        thread: [0u32; 3],
+        operands: [0u64; 4],
+        msg_len: 0,
+        pad1: 0,
+        msg: [0u8; ERR_MSG_CAP],
+    };
+}
+
+pub fn fill_error_record(
+    err_rec: &mut ErrorRecord,
+    site_id: u32,
+    kind: u32,
+    thread_id: u64,
+    bx: u32,
+    by: u32,
+    bz: u32,
+    tx: u32,
+    ty: u32,
+    tz: u32,
+    msg: &[u8],
+) {
+    err_rec.status = 1;
+    err_rec.site_id = site_id;
+    err_rec.kind = kind;
+    err_rec.pad0 = 0;
+    err_rec.thread_id = thread_id;
+    err_rec.block = [bx, by, bz];
+    err_rec.thread = [tx, ty, tz];
+    err_rec.operands = [0u64; 4];
+    let n = if msg.len() > ERR_MSG_CAP then ERR_MSG_CAP else msg.len();
+    err_rec.msg_len = msg.len() as% u32;
+    err_rec.pad1 = 0;
+    for i in 0..ERR_MSG_CAP {
+        err_rec.msg[i] = if i < n then msg[i] else 0u8;
+    }
+}
+
+pub fn encode_req_header(req: &mut ReqSlot, opcode: u16, flags: u16, lane_mask: u32) {
+    req.opcode = opcode;
+    req.flags = flags;
+    req.lane_mask = lane_mask;
+}
+
+pub fn encode_lane_args(
+    req: &mut ReqSlot,
+    lane: usize,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+    a7: u64,
+) {
+    if lane >= WARP_LANES {
+        return;
+    }
+    req.args[lane][0] = a0;
+    req.args[lane][1] = a1;
+    req.args[lane][2] = a2;
+    req.args[lane][3] = a3;
+    req.args[lane][4] = a4;
+    req.args[lane][5] = a5;
+    req.args[lane][6] = a6;
+    req.args[lane][7] = a7;
+}
+
+pub fn write_inline_bytes(req: &mut ReqSlot, off: usize, src: &[u8]) -> usize {
+    if off >= INLINE_CAP {
+        return 0;
+    }
+    let avail = INLINE_CAP - off;
+    let n = if src.len() > avail then avail else src.len();
+    for i in 0..n {
+        req.inline_out[off + i] = src[i];
+    }
+    return n;
+}
+
+pub unsafe("src..src+n is readable")
+fn write_inline_raw(req: &mut ReqSlot, off: usize, src: *const u8, n: usize) -> usize {
+    if off >= INLINE_CAP || (src as usize) == 0 {
+        return 0;
+    }
+    let avail = INLINE_CAP - off;
+    let cnt = if n > avail then avail else n;
+    let base = src as usize;
+    for i in 0..cnt {
+        req.inline_out[off + i] = unsafe("i < cnt <= n: inside readable src (caller)") *((base + i) as *const u8);
+    }
+    return cnt;
+}
+
+// Copies a NUL-terminated string from `cstr` into `req.inline_out[off..]`, including trailing NUL.
+// Returns total bytes written (including NUL), or 0 if it does not fit in the remaining capacity.
+pub unsafe("cstr points to a NUL-terminated string")
+fn write_inline_cstr(req: &mut ReqSlot, off: usize, cstr: *const u8) -> usize {
+    if off >= INLINE_CAP || (cstr as usize) == 0 {
+        return 0;
+    }
+    let avail = INLINE_CAP - off;
+    let base = cstr as usize;
+    let mut i: usize = 0;
+    while i < avail {
+        let ch = unsafe("bytes before NUL are readable inside cstr (caller)") *((base + i) as *const u8);
+        req.inline_out[off + i] = ch;
+        i = i + 1;
+        if ch == 0 {
+            return i;
+        }
+    }
+    return 0;
+}
+
+pub fn decode_lane_result(rep: &ReplySlot, lane: usize) -> (u64, i64) {
+    if lane >= WARP_LANES {
+        return (0u64, -22i64);
+    }
+    let val = rep.results[lane][0];
+    let err = rep.results[lane][1] as% i64;
+    return (val, err);
+}
+
+pub fn read_inline_bytes(rep: &ReplySlot, off: usize, dst: &mut [u8]) -> usize {
+    if off >= INLINE_CAP {
+        return 0;
+    }
+    let avail = INLINE_CAP - off;
+    let n = if dst.len() > avail then avail else dst.len();
+    for i in 0..n {
+        dst[i] = rep.inline_in[off + i];
+    }
+    return n;
+}
+
+// Converts (value, errno) from ReplySlot into POSIX-style isize (>= 0 on success, -errno on error).
+pub fn posix_result(val: u64, err: i64) -> isize {
+    if err != 0 {
+        let e = if err < 0 then err else -err;
+        return e as% isize;
+    }
+    return val as% isize;
+}

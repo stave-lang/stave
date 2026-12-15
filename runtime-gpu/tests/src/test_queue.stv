@@ -1,0 +1,110 @@
+// Tests for core.queue_core: Vyukov bounded MPMC ring push/pop, full fallback, task claim/done,
+// and help-own-region scope execution.
+
+import core.queue_core;
+import std.atomic;
+import std.debug;
+import std.vec;
+
+static RAN_SUM: atomic.U64 = atomic.U64.new(0);
+
+fn cpu_load64(addr: usize) -> u64 {
+    return unsafe("addr is an aligned u64 slot") *(addr as *const u64);
+}
+
+fn cpu_store64(addr: usize, v: u64) {
+    unsafe("addr is an aligned u64 slot") { *(addr as *mut u64) = v; }
+}
+
+fn cpu_cas64(addr: usize, expected: u64, new: u64) -> u64 {
+    let cur = cpu_load64(addr);
+    if cur == expected {
+        cpu_store64(addr, new);
+    }
+    return cur;
+}
+
+fn cpu_cas32(addr: usize, expected: u32, new: u32) -> u32 {
+    let cur = unsafe("addr is an aligned u32") *(addr as *const u32);
+    if cur == expected {
+        unsafe("addr is an aligned u32") { *(addr as *mut u32) = new; }
+    }
+    return cur;
+}
+
+fn cpu_store32(addr: usize, v: u32) {
+    unsafe("addr is an aligned u32") { *(addr as *mut u32) = v; }
+}
+
+fn test_task_body() {
+    let _ = RAN_SUM.fetch_add(1);
+}
+
+fn run_test_task(t: *mut queue_core.TaskRecord) {
+    let w: [usize; 2] = unsafe("t is a live TaskRecord") [(*t).code, (*t).env];
+    let f = unsafe("w holds fn value words") *(&w as *const [usize; 2] as *const fn());
+    f();
+}
+
+test fn queue_push_pop_wrap_and_full() {
+    let mut slots: [u64; 32] = [0u64; 32];
+    let mut q = queue_core.QueueCore.empty();
+    let buf = &mut slots as *mut [u64; 32] as usize;
+    unsafe("buf holds 16 QueueSlot structs (32 u64 words)") { q.init(buf, 16); }
+
+    unsafe("q is initialized") {
+        debug.assert(queue_core.try_pop(&mut q, cpu_load64, cpu_store64, cpu_cas64) == 0, "empty queue pops 0");
+        for i in 1usize..=16usize {
+            debug.assert(queue_core.try_push(&mut q, i * 100, cpu_load64, cpu_store64, cpu_cas64), "push within cap succeeds");
+        }
+        debug.assert(!queue_core.try_push(&mut q, 9999, cpu_load64, cpu_store64, cpu_cas64), "push when full returns false");
+
+        for i in 1usize..=16usize {
+            let v = queue_core.try_pop(&mut q, cpu_load64, cpu_store64, cpu_cas64);
+            debug.assert(v == i * 100, "pop preserves FIFO order");
+        }
+        debug.assert(queue_core.try_pop(&mut q, cpu_load64, cpu_store64, cpu_cas64) == 0, "drained queue returns 0");
+
+        // Wrap around multiple full ring cycles.
+        for round in 0usize..5usize {
+            for j in 1usize..=10usize {
+                let val = round * 100 + j;
+                debug.assert(queue_core.try_push(&mut q, val, cpu_load64, cpu_store64, cpu_cas64), "wrap push");
+            }
+            for j in 1usize..=10usize {
+                let got = queue_core.try_pop(&mut q, cpu_load64, cpu_store64, cpu_cas64);
+                debug.assert(got == round * 100 + j, "wrap pop matches");
+            }
+        }
+    }
+}
+
+test fn task_claim_and_help_scope() {
+    let f: fn() = test_task_body;
+    let w = unsafe("fn value is (code, env)") *(&f as *const fn() as *const [usize; 2]);
+    let mut tasks = vec.Vec::<queue_core.TaskRecord>.with_capacity(4);
+    for i in 0..4usize {
+        tasks.push(queue_core.TaskRecord.{
+            state: if i == 1 then queue_core.TASK_CLAIMED else if i == 2 then queue_core.TASK_LOCAL else queue_core.TASK_QUEUED,
+            site: 0,
+            code: w[0],
+            env: w[1],
+            next: 0,
+        });
+    }
+    for i in 0..3usize {
+        let nxt = &mut tasks[i + 1] as *mut queue_core.TaskRecord as usize;
+        tasks[i].next = nxt;
+    }
+    let head = &mut tasks[0] as *mut queue_core.TaskRecord as usize;
+    RAN_SUM.store(0);
+    unsafe("head is a chain of 4 live TaskRecords") {
+        queue_core.help_scope_list(head, cpu_cas32, cpu_store32, run_test_task);
+    }
+    // Tasks 0, 2, 3 were unclaimed (QUEUED or LOCAL) -> run once each; task 1 was already CLAIMED.
+    debug.assert(RAN_SUM.load() == 3, "help_scope_list runs all unclaimed tasks once");
+    debug.assert(tasks[0].state == queue_core.TASK_DONE, "task 0 marked DONE");
+    debug.assert(tasks[1].state == queue_core.TASK_CLAIMED, "already-claimed task 1 untouched");
+    debug.assert(tasks[2].state == queue_core.TASK_DONE, "local task 2 marked DONE");
+    debug.assert(tasks[3].state == queue_core.TASK_DONE, "task 3 marked DONE");
+}

@@ -1,0 +1,354 @@
+// runtime.alloc: concurrent GPU slab + large-block device heap allocator.
+//
+// Uses `core.src.alloc_core` over `ControlBlock.heap_base .. heap_mapped .. heap_max`, calling
+// host op 30 (`heap_grow`) on mapped exhaustion. Small allocations hit the calling thread's
+// TLS cache in `runtime.state.Block` first, falling back to `ALLOC_LOCK`-guarded `AllocCore`.
+
+import core.src.alloc_core;
+import runtime.atomic;
+import runtime.gpu.channel;
+import runtime.panic;
+import runtime.state;
+
+pub const NCLASS: usize = alloc_core.NCLASS;
+pub const MAX_SMALL: usize = alloc_core.MAX_SMALL;
+
+static mut HEAP_CORE: alloc_core.AllocCore = alloc_core.AllocCore.{
+    ready: 0,
+    free: [0usize; alloc_core.NCLASS],
+    arena_cur: 0,
+    arena_end: 0,
+    small_mapped: 0,
+    large_mapped: 0,
+    base: 0,
+    cur: 0,
+    mapped_end: 0,
+    limit_end: 0,
+    last_blk: 0,
+    bitmap: 0,
+    bins: [0usize; 64],
+};
+static mut ALLOC_LOCK: u32 = 0;
+
+pub fn init(heap_base: usize, heap_mapped: usize, heap_max: usize) {
+    let w = alloc_lock();
+    unsafe("w is static ALLOC_LOCK") { atomic.lock(w); }
+    unsafe("ALLOC_LOCK is held") {
+        HEAP_CORE.init(heap_base, heap_mapped, heap_max);
+    }
+    unsafe("this thread holds ALLOC_LOCK") { atomic.unlock(w); }
+}
+
+fn alloc_lock() -> *mut u32 {
+    return unsafe("ALLOC_LOCK is static global storage") &mut ALLOC_LOCK as *mut u32;
+}
+
+fn gpu_heap_grow(cur_mapped_end: usize, ask_bytes: usize) -> usize {
+    let r = channel.heap_grow(ask_bytes as u64);
+    if r.1 != 0 {
+        return cur_mapped_end;
+    }
+    let ctl = channel.control_block();
+    if (ctl as usize) != 0 {
+        unsafe("ctl points to ControlBlock; ALLOC_LOCK serializes TimingBlock.heap_grow_steps") {
+            if (*ctl).timings != 0 {
+                (*ctl).timing.heap_grow_steps = (*ctl).timing.heap_grow_steps +% 1;
+            }
+        }
+    }
+    return r.0 as usize;
+}
+
+fn ensure_init() {
+    let ready = unsafe("HEAP_CORE is guarded by ALLOC_LOCK") HEAP_CORE.ready;
+    if ready != 0 {
+        return;
+    }
+    let ctl = channel.control_block();
+    if (ctl as usize) == 0 {
+        return;
+    }
+    let hb = unsafe("ctl points to initialized ControlBlock") (*ctl).heap_base as usize;
+    let hm = unsafe("ctl points to initialized ControlBlock") (*ctl).heap_mapped as usize;
+    let hx = unsafe("ctl points to initialized ControlBlock") (*ctl).heap_max as usize;
+    let w = alloc_lock();
+    unsafe("w is static ALLOC_LOCK") { atomic.lock(w); }
+    unsafe("ALLOC_LOCK is held") {
+        if HEAP_CORE.ready == 0 {
+            HEAP_CORE.init(hb, hm, hx);
+        }
+    }
+    unsafe("this thread holds ALLOC_LOCK") { atomic.unlock(w); }
+}
+
+pub fn alloc(size: usize, alignment: usize) -> *mut u8 {
+    let p = try_alloc(size, alignment);
+    if (p as usize) == 0 {
+        oom();
+    }
+    return p;
+}
+
+pub fn try_alloc(size: usize, alignment: usize) -> *mut u8 {
+    check_align(alignment);
+    if size == 0 {
+        return alignment as *mut u8;
+    }
+    ensure_init();
+    let c = alloc_core.class_of(size, alignment);
+    if c < NCLASS {
+        return small_alloc(c);
+    }
+    let w = alloc_lock();
+    unsafe("w is static ALLOC_LOCK") { atomic.lock(w); }
+    let p = unsafe("ALLOC_LOCK is held and HEAP_CORE is initialized") alloc_core.large_alloc_locked(&mut HEAP_CORE, size, alignment, gpu_heap_grow);
+    unsafe("this thread holds ALLOC_LOCK") { atomic.unlock(w); }
+    return p;
+}
+
+pub unsafe("p came from alloc/realloc with this size and alignment and is not used afterwards")
+fn free(p: *mut u8, size: usize, alignment: usize) {
+    if size == 0 || (p as usize) == 0 {
+        return;
+    }
+    let c = alloc_core.class_of(size, alignment);
+    if c < NCLASS {
+        unsafe("p is a dead block of class c (caller)") { small_free(p, c); }
+        return;
+    }
+    let w = alloc_lock();
+    unsafe("w is static ALLOC_LOCK") { atomic.lock(w); }
+    unsafe("ALLOC_LOCK is held; p came from large_alloc_locked (caller)") {
+        alloc_core.free_core(&mut HEAP_CORE, p, size, alignment);
+    }
+    unsafe("this thread holds ALLOC_LOCK") { atomic.unlock(w); }
+}
+
+pub unsafe("p came from alloc/realloc with old_size and alignment; on return only the result is used")
+fn realloc(p: *mut u8, old_size: usize, alignment: usize, new_size: usize) -> *mut u8 {
+    let q = unsafe("p, old_size, alignment describe caller's block") try_realloc(p, old_size, alignment, new_size);
+    if (q as usize) == 0 {
+        oom();
+    }
+    return q;
+}
+
+pub unsafe("p came from alloc/realloc with old_size and alignment; on non-null return only the result is used")
+fn try_realloc(p: *mut u8, old_size: usize, alignment: usize, new_size: usize) -> *mut u8 {
+    check_align(alignment);
+    if old_size == 0 {
+        return try_alloc(new_size, alignment);
+    }
+    if new_size == 0 {
+        unsafe("p came from allocator with old_size and alignment (caller)") { free(p, old_size, alignment); }
+        return alignment as *mut u8;
+    }
+    let co = alloc_core.class_of(old_size, alignment);
+    let cn = alloc_core.class_of(new_size, alignment);
+    if co < NCLASS && co == cn {
+        return p;
+    }
+    ensure_init();
+    if co >= NCLASS && cn >= NCLASS {
+        let w = alloc_lock();
+        unsafe("w is static ALLOC_LOCK") { atomic.lock(w); }
+        let q = unsafe("ALLOC_LOCK is held; p came from large_alloc (caller)") alloc_core.try_realloc_core(&mut HEAP_CORE, p, old_size, alignment, new_size, gpu_heap_grow);
+        unsafe("this thread holds ALLOC_LOCK") { atomic.unlock(w); }
+        return q;
+    }
+    let q = try_alloc(new_size, alignment);
+    if (q as usize) == 0 {
+        return q;
+    }
+    let n = if old_size < new_size then old_size else new_size;
+    unsafe("p and q are distinct live blocks of at least n bytes") {
+        copy_bytes(q, p as *const u8, n);
+        free(p, old_size, alignment);
+    }
+    return q;
+}
+
+pub fn mapped() -> (usize, usize) {
+    let w = alloc_lock();
+    unsafe("w is static ALLOC_LOCK") { atomic.lock(w); }
+    let s = unsafe("ALLOC_LOCK is held") HEAP_CORE.small_mapped;
+    let l = unsafe("ALLOC_LOCK is held") HEAP_CORE.large_mapped;
+    unsafe("this thread holds ALLOC_LOCK") { atomic.unlock(w); }
+    return (s, l);
+}
+
+fn check_align(alignment: usize) {
+    if !alloc_core.align_valid(alignment) {
+        panic.abort(panic.str_bytes("runtime.alloc: alignment is not a power of two"));
+    }
+}
+
+fn oom() -> never {
+    panic.trap(panic.KIND_OUT_OF_MEMORY, panic.user_site());
+}
+
+fn null() -> *mut u8 {
+    return 0usize as *mut u8;
+}
+
+fn tls_batch(c: usize) -> u8 {
+    if c <= 16 { return 8; }
+    if c <= 18 { return 4; }
+    if c <= 20 { return 2; }
+    return 1;
+}
+
+fn tls_max(c: usize) -> u8 {
+    return tls_batch(c) * 2;
+}
+
+unsafe("b is this thread's block; only this thread uses it")
+fn tls_pop(b: *mut state.Block, c: usize) -> *mut u8 {
+    let head = unsafe("b is this thread's block; only this thread uses it") (*b).tls_bins[c];
+    if head == 0 {
+        return null();
+    }
+    let next = unsafe("head is a free block of class c in this thread's cache") *(head as *const usize);
+    unsafe("b is this thread's block; only this thread uses it") {
+        (*b).tls_bins[c] = next;
+        (*b).tls_counts[c] = (*b).tls_counts[c] -| 1;
+    }
+    return head as *mut u8;
+}
+
+fn small_alloc(c: usize) -> *mut u8 {
+    let b = state.this_thread();
+    if (b as usize) != 0 {
+        let p = unsafe("b is this thread's block; only this thread uses it") tls_pop(b, c);
+        if (p as usize) != 0 {
+            return p;
+        }
+    }
+    let w = alloc_lock();
+    unsafe("w is static ALLOC_LOCK") { atomic.lock(w); }
+    let p = unsafe("ALLOC_LOCK is held") alloc_core.small_alloc_locked(&mut HEAP_CORE, c, gpu_heap_grow);
+    if (p as usize) != 0 && (b as usize) != 0 {
+        let batch = tls_batch(c);
+        if batch > 1 {
+            unsafe("ALLOC_LOCK is held; b is this thread's block") {
+                refill_tls_locked(b, c, batch - 1);
+            }
+        }
+    }
+    unsafe("this thread holds ALLOC_LOCK") { atomic.unlock(w); }
+    return p;
+}
+
+unsafe("p is a block of class c that nothing else uses")
+fn small_free(p: *mut u8, c: usize) {
+    let b = state.this_thread();
+    if (b as usize) != 0 {
+        let addr = p as usize;
+        let mut cnt: u8 = 0;
+        unsafe("b is this thread's block; p is a dead block of class c (caller)") {
+            *(p as *mut usize) = (*b).tls_bins[c];
+            (*b).tls_bins[c] = addr;
+            cnt = (*b).tls_counts[c] +| 1;
+            (*b).tls_counts[c] = cnt;
+        }
+        let max = tls_max(c);
+        if cnt < max {
+            return;
+        }
+        let keep = tls_batch(c);
+        let w = alloc_lock();
+        unsafe("w is static ALLOC_LOCK") { atomic.lock(w); }
+        unsafe("ALLOC_LOCK is held; b is this thread's block") {
+            flush_tls_bin_locked(b, c, keep);
+        }
+        unsafe("this thread holds ALLOC_LOCK") { atomic.unlock(w); }
+        return;
+    }
+    let w = alloc_lock();
+    unsafe("w is static ALLOC_LOCK") { atomic.lock(w); }
+    unsafe("ALLOC_LOCK is held; p is a dead block of class c (caller)") {
+        alloc_core.small_free_locked(&mut HEAP_CORE, p, c);
+    }
+    unsafe("this thread holds ALLOC_LOCK") { atomic.unlock(w); }
+}
+
+pub fn flush_thread_cache() {
+    let b = state.tls_block();
+    if (b as usize) == 0 {
+        return;
+    }
+    unsafe("b is this thread's block; only this thread uses it") { (*b).use_tls_cache = 0; }
+    let mut any = false;
+    for c in 0..NCLASS {
+        let non_empty = unsafe("b is this thread's block; only this thread uses it") ((*b).tls_bins[c] != 0 || (*b).tls_counts[c] != 0);
+        if non_empty {
+            any = true;
+            break;
+        }
+    }
+    if !any {
+        return;
+    }
+    let w = alloc_lock();
+    unsafe("w is static ALLOC_LOCK") { atomic.lock(w); }
+    for c in 0..NCLASS {
+        unsafe("ALLOC_LOCK is held; b is this thread's block") {
+            flush_tls_bin_locked(b, c, 0);
+        }
+    }
+    unsafe("this thread holds ALLOC_LOCK") { atomic.unlock(w); }
+}
+
+unsafe("ALLOC_LOCK is held; b is this thread's block")
+fn refill_tls_locked(b: *mut state.Block, c: usize, want: u8) {
+    let max = tls_max(c);
+    let mut i: u8 = 0;
+    while i < want {
+        let cnt = unsafe("b is this thread's block") (*b).tls_counts[c];
+        if cnt >= max {
+            break;
+        }
+        let head = unsafe("ALLOC_LOCK is held") HEAP_CORE.free[c];
+        if head == 0 {
+            break;
+        }
+        let next = unsafe("head is a free block of class c") *(head as *const usize);
+        unsafe("ALLOC_LOCK is held; b is this thread's block") {
+            HEAP_CORE.free[c] = next;
+            *(head as *mut usize) = (*b).tls_bins[c];
+            (*b).tls_bins[c] = head;
+            (*b).tls_counts[c] = cnt + 1;
+        }
+        i = i + 1;
+    }
+}
+
+unsafe("ALLOC_LOCK is held; b is this thread's block")
+fn flush_tls_bin_locked(b: *mut state.Block, c: usize, keep: u8) {
+    loop {
+        let cnt = unsafe("b is this thread's block") (*b).tls_counts[c];
+        let head = unsafe("b is this thread's block") (*b).tls_bins[c];
+        if cnt <= keep && (keep > 0 || head == 0) {
+            break;
+        }
+        if head == 0 {
+            unsafe("b is this thread's block") { (*b).tls_counts[c] = 0; }
+            break;
+        }
+        let next = unsafe("head is a free block of class c in this thread's cache") *(head as *const usize);
+        unsafe("b is this thread's block") {
+            (*b).tls_bins[c] = next;
+            (*b).tls_counts[c] = cnt -| 1;
+        }
+        unsafe("ALLOC_LOCK is held; head is a dead block of class c") {
+            alloc_core.small_free_locked(&mut HEAP_CORE, head as *mut u8, c);
+        }
+    }
+}
+
+pub unsafe("dst..dst+n is writable, src..src+n readable, and they do not overlap")
+fn copy_bytes(dst: *mut u8, src: *const u8, n: usize) {
+    unsafe("dst..dst+n and src..src+n are valid non-overlapping ranges (caller)") {
+        alloc_core.copy_bytes(dst, src, n);
+    }
+}

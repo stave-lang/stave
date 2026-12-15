@@ -1,0 +1,281 @@
+// runtime.start: GPU program bootstrap (`entry(ctl: u64)`), worker dispatch, and cached argv/env.
+//
+// Thread 0 initializes the control block channel, per-thread/warp state blocks, device heap
+// allocator, region queue, and CPU feature word (`CUDA`), records `main_t0`, invokes `main`,
+// writes `exit_code`, fences, and sets `stop = 1`. Lanes 1-31 of warp 0 exit at startup; all
+// other resident warps wait for initialization and run `runtime.thread.worker_loop` polling `stop`.
+
+import core.src.wire;
+import runtime.alloc;
+import runtime.atomic;
+import runtime.cpu;
+import runtime.gpu.channel;
+import runtime.state;
+import runtime.thread;
+
+extern "stave-intrinsic" {
+    fn laneid() -> u32;
+    fn thread_exit();
+    fn main_addr() -> usize;
+    fn ld_acquire_gpu_u32(p: usize) -> u32;
+    fn st_release_gpu_u32(p: usize, v: u32);
+    fn fence_sc_gpu();
+}
+
+static mut INIT_DONE: u32 = 0;
+
+struct CstrTable {
+    lock: u32,
+    done: u32,
+    buf: usize,
+    ptrs: usize,
+    count: usize,
+}
+
+static mut ARGS_TAB: CstrTable = CstrTable.{ lock: 0, done: 0, buf: 0, ptrs: 0, count: 0 };
+static mut ENV_TAB: CstrTable = CstrTable.{ lock: 0, done: 0, buf: 0, ptrs: 0, count: 0 };
+
+fn align_up_16(x: usize) -> usize {
+    return (x + 15) & (~15usize);
+}
+
+unsafe("ctl points to the 384-byte ControlBlock in device memory")
+fn init_runtime(ctl: u64) {
+    unsafe("ctl points to the 384-byte ControlBlock (caller)") { channel.init(ctl); }
+    let cp = ctl as usize as *mut channel.ControlBlock;
+    let st = state.get();
+
+    let mb = unsafe("st is STATE; thread 0 owns main_block") &mut (*st).main_block as *mut state.Block;
+    unsafe("no other thread uses main_block yet") {
+        (*mb).this = mb as usize;
+        (*mb).thread_id = 0;
+        (*mb).user_site = state.NO_SITE;
+        (*mb).origin = state.NO_SITE;
+        (*mb).use_tls_cache = 1;
+    }
+
+    let hb_raw = unsafe("cp points to live ControlBlock") (*cp).heap_base as usize;
+    let hm_raw = unsafe("cp points to live ControlBlock") (*cp).heap_mapped as usize;
+    let hx_raw = unsafe("cp points to live ControlBlock") (*cp).heap_max as usize;
+    let n_slots = unsafe("cp points to live ControlBlock") (*cp).n_slots as usize;
+
+    let hb = align_up_16(hb_raw);
+    let drop_head = hb - hb_raw;
+    let hm = if hm_raw > drop_head then hm_raw - drop_head else 0;
+    let hx = if hx_raw > drop_head then hx_raw - drop_head else 0;
+
+    let n_threads = state.grid_thread_count();
+    let blk_sz = size_of::<state.Block>();
+    let per_thread_bytes = n_threads * blk_sz;
+    let mut use_per_thread = per_thread_bytes > 0 && per_thread_bytes <= hm / 4;
+    let blk_count = if use_per_thread then n_threads else if n_slots > 0 then n_slots else 1;
+    let blk_bytes = align_up_16(blk_count * blk_sz);
+
+    let mut alloc_base = hb;
+    let mut alloc_mapped = hm;
+    let mut alloc_max = hx;
+
+    if blk_bytes > 0 && blk_bytes < hm {
+        for i in 0..blk_bytes {
+            unsafe("hb..hb+blk_bytes lies inside mapped device heap") {
+                *((hb + i) as *mut u8) = 0u8;
+            }
+        }
+        unsafe("hb..hb+blk_bytes is zero-initialized global memory") {
+            state.init_blocks(hb, blk_count, use_per_thread);
+        }
+        alloc_base = hb + blk_bytes;
+        alloc_mapped = hm - blk_bytes;
+        alloc_max = if hx > blk_bytes then hx - blk_bytes else 0;
+    }
+
+    alloc.init(alloc_base, alloc_mapped, alloc_max);
+    thread.init_queue();
+
+    unsafe("st is STATE; single-threaded init before workers run") {
+        (*st).ncpu = if n_slots > 1 then n_slots as u64 else 1u64;
+        (*st).tls_ready = 1;
+    }
+    unsafe("called once before main and before workers run") {
+        cpu.init();
+    }
+
+    unsafe("INIT_DONE is released after all runtime state is initialized") {
+        fence_sc_gpu();
+        st_release_gpu_u32(&mut INIT_DONE as *mut u32 as usize, 1);
+    }
+}
+
+fn wait_init() {
+    let mut ns: u32 = 64;
+    loop {
+        if unsafe("INIT_DONE is release-stored by thread 0") ld_acquire_gpu_u32(&INIT_DONE as *const u32 as usize) != 0 {
+            return;
+        }
+        channel.sleep_ns(ns);
+        if ns < 4096 {
+            ns = ns * 2;
+        }
+    }
+}
+
+pub unsafe("ctl is the ControlBlock device address passed by __stave_rt")
+fn entry(ctl: u64) {
+    let tid = state.flat_thread_id();
+    let lane = unsafe("PTX laneid") laneid();
+    if tid < 32 && lane != 0 {
+        // Lanes 1-31 of warp 0 exit so thread 0 runs main without warp interference.
+        unsafe("startup exit for lanes 1-31 of main's warp") { thread_exit(); }
+        return;
+    }
+    if tid == 0 {
+        unsafe("ctl points to the host-initialized ControlBlock") { init_runtime(ctl); }
+        let cp = ctl as usize as *mut channel.ControlBlock;
+        unsafe("cp points to live ControlBlock") {
+            (*cp).main_t0 = channel.now_globaltimer();
+        }
+        let f_addr = unsafe("intrinsic: address of __stave_main stub") main_addr();
+        let mut exit_code: i32 = 0;
+        if f_addr != 0 {
+            let w: [usize; 2] = [f_addr, 0];
+            let main_fn = unsafe("w holds (__stave_main, 0)") *(&w as *const [usize; 2] as *const fn(usize) -> usize);
+            exit_code = main_fn(0) as% i32;
+        }
+        alloc.flush_thread_cache();
+        unsafe("ctl is initialized") { channel.write_exit_and_stop(exit_code); }
+        return;
+    }
+    wait_init();
+    thread.worker_loop();
+}
+
+unsafe("tab points to a static CstrTable")
+fn ensure_cstr_table(tab: *mut CstrTable, opcode: u16) {
+    let done = unsafe("tab is a static CstrTable") atomic.load_u32(&(*tab).done as *const u32);
+    if done != 0 {
+        return;
+    }
+    let lockp = unsafe("tab is a static CstrTable") &mut (*tab).lock as *mut u32;
+    unsafe("lockp is tab.lock") { atomic.lock(lockp); }
+    if unsafe("tab.lock is held") (*tab).done == 0 {
+        let mut cap: usize = 4096;
+        let mut buf = alloc.try_alloc(cap, 16);
+        let mut total: usize = 0;
+        let mut ok = false;
+        if (buf as usize) != 0 {
+            let r = unsafe("buf..buf+cap is writable global heap") channel.call(
+                opcode,
+                0,
+                (buf as usize) as u64,
+                cap as u64,
+                0,
+                0,
+                0,
+                0,
+                0usize as *const u8,
+                0,
+                0usize as *mut u8,
+                0,
+            );
+            if r.1 == 0 {
+                total = r.0 as usize;
+                if total > cap {
+                    unsafe("buf was allocated with cap and 16") { alloc.free(buf, cap, 16); }
+                    cap = total;
+                    buf = alloc.try_alloc(cap, 16);
+                    if (buf as usize) != 0 {
+                        let r2 = unsafe("buf..buf+cap is writable global heap") channel.call(
+                            opcode,
+                            0,
+                            (buf as usize) as u64,
+                            cap as u64,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0usize as *const u8,
+                            0,
+                            0usize as *mut u8,
+                            0,
+                        );
+                        if r2.1 == 0 {
+                            total = r2.0 as usize;
+                            ok = true;
+                        }
+                    }
+                } else {
+                    ok = true;
+                }
+            }
+        }
+        if ok && total > 0 && (buf as usize) != 0 {
+            let used = if total > cap then cap else total;
+            let base = buf as usize;
+            let mut cnt: usize = 0;
+            for i in 0..used {
+                if unsafe("i < used: inside buf") *((base + i) as *const u8) == 0 {
+                    cnt = cnt + 1;
+                }
+            }
+            if cnt > 0 {
+                let ptrs = alloc.try_alloc(cnt * 8, 8) as usize;
+                if ptrs != 0 {
+                    let mut idx: usize = 0;
+                    let mut start: usize = 0;
+                    for i in 0..used {
+                        if unsafe("i < used: inside buf") *((base + i) as *const u8) == 0 {
+                            if idx < cnt {
+                                unsafe("idx < cnt: inside ptrs") { *((ptrs + idx * 8) as *mut usize) = base + start; }
+                                idx = idx + 1;
+                            }
+                            start = i + 1;
+                        }
+                    }
+                    unsafe("tab.lock is held") {
+                        (*tab).buf = base;
+                        (*tab).ptrs = ptrs;
+                        (*tab).count = idx;
+                    }
+                }
+            }
+        } else if (buf as usize) != 0 {
+            unsafe("buf was allocated with cap and 16") { alloc.free(buf, cap, 16); }
+        }
+        unsafe("tab.lock is held") {
+            let _ = atomic.swap_u32(&mut (*tab).done as *mut u32, 1);
+        }
+    }
+    unsafe("this thread holds tab.lock") { atomic.unlock(lockp); }
+}
+
+pub fn argc() -> usize {
+    let tab = unsafe("ARGS_TAB is static storage") &mut ARGS_TAB as *mut CstrTable;
+    unsafe("tab is ARGS_TAB") { ensure_cstr_table(tab, wire.OP_ARGS); }
+    return unsafe("ARGS_TAB is initialized once") (*tab).count;
+}
+
+pub fn arg(i: usize) -> usize {
+    let tab = unsafe("ARGS_TAB is static storage") &mut ARGS_TAB as *mut CstrTable;
+    unsafe("tab is ARGS_TAB") { ensure_cstr_table(tab, wire.OP_ARGS); }
+    let cnt = unsafe("ARGS_TAB is initialized once") (*tab).count;
+    if i >= cnt {
+        return 0;
+    }
+    let ptrs = unsafe("ARGS_TAB is initialized once") (*tab).ptrs;
+    return unsafe("i < cnt: inside ARGS_TAB.ptrs") *((ptrs + i * 8) as *const usize);
+}
+
+pub fn env_at(i: usize) -> usize {
+    let tab = unsafe("ENV_TAB is static storage") &mut ENV_TAB as *mut CstrTable;
+    unsafe("tab is ENV_TAB") { ensure_cstr_table(tab, wire.OP_ENV); }
+    let cnt = unsafe("ENV_TAB is initialized once") (*tab).count;
+    if i >= cnt {
+        return 0;
+    }
+    let ptrs = unsafe("ENV_TAB is initialized once") (*tab).ptrs;
+    return unsafe("i < cnt: inside ENV_TAB.ptrs") *((ptrs + i * 8) as *const usize);
+}
+
+pub fn hwcap() -> (u64, u64) {
+    return (0, 0);
+}

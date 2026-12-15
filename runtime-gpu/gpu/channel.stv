@@ -1,0 +1,403 @@
+// runtime.gpu.channel: host-service channel protocol over mapped request slots and device reply
+// slots (contracts/host-channel.md, internal ABI v1).
+//
+// Single-writer per word: device writes ReqSlot fields and release-stores `req_seq`; host writes
+// ReplySlot mirror, copies to device, and stream-writes `reply_seq`. Device polls `reply_seq` in
+// device memory only (never mapped host memory) with `nanosleep` backoff capped at 20 us.
+
+import core.src.wire;
+
+extern "stave-intrinsic" {
+    fn ld_acquire_sys_u32(p: usize) -> u32;
+    fn ld_acquire_sys_u64(p: usize) -> u64;
+    fn st_release_sys_u32(p: usize, v: u32);
+    fn st_release_sys_u64(p: usize, v: u64);
+    fn ld_acquire_gpu_u64(p: usize) -> u64;
+    fn st_release_gpu_u64(p: usize, v: u64);
+    fn fence_sc_sys();
+    fn nanosleep(ns: u32);
+    fn globaltimer() -> u64;
+    fn tid_x() -> u32;
+    fn tid_y() -> u32;
+    fn tid_z() -> u32;
+    fn ntid_x() -> u32;
+    fn ntid_y() -> u32;
+    fn ntid_z() -> u32;
+    fn ctaid_x() -> u32;
+    fn ctaid_y() -> u32;
+    fn ctaid_z() -> u32;
+    fn nctaid_x() -> u32;
+    fn nctaid_y() -> u32;
+    fn laneid() -> u32;
+    fn activemask() -> u32;
+    fn match_any_u32(mask: u32, v: u32) -> u32;
+    fn shfl_idx_u32(mask: u32, v: u32, lane: u32) -> u32;
+    fn bar_warp_sync(mask: u32);
+}
+
+pub type ControlBlock = wire.ControlBlock;
+pub type TimingBlock = wire.TimingBlock;
+pub type ErrorRecord = wire.ErrorRecord;
+pub type ReqSlot = wire.ReqSlot;
+pub type ReplySlot = wire.ReplySlot;
+pub type StatWire = wire.StatWire;
+
+pub const CONTROL_BLOCK_SIZE: usize = wire.CONTROL_BLOCK_SIZE;
+pub const TIMING_BLOCK_SIZE: usize = wire.TIMING_BLOCK_SIZE;
+pub const ERROR_RECORD_SIZE: usize = wire.ERROR_RECORD_SIZE;
+pub const REQ_SLOT_SIZE: usize = wire.REQ_SLOT_SIZE;
+pub const REPLY_SLOT_SIZE: usize = wire.REPLY_SLOT_SIZE;
+pub const STAT_WIRE_SIZE: usize = wire.STAT_WIRE_SIZE;
+pub const INLINE_CAP: usize = wire.INLINE_CAP;
+
+pub const OP_WRITE: u16 = wire.OP_WRITE;
+pub const OP_READ: u16 = wire.OP_READ;
+pub const OP_PREAD: u16 = wire.OP_PREAD;
+pub const OP_PWRITE: u16 = wire.OP_PWRITE;
+pub const OP_OPEN: u16 = wire.OP_OPEN;
+pub const OP_CLOSE: u16 = wire.OP_CLOSE;
+pub const OP_FSTAT: u16 = wire.OP_FSTAT;
+pub const OP_LSEEK: u16 = wire.OP_LSEEK;
+pub const OP_GETDENTS: u16 = wire.OP_GETDENTS;
+pub const OP_UNLINK: u16 = wire.OP_UNLINK;
+pub const OP_MKDIR: u16 = wire.OP_MKDIR;
+pub const OP_RENAME: u16 = wire.OP_RENAME;
+pub const OP_FSYNC: u16 = wire.OP_FSYNC;
+pub const OP_FDATASYNC: u16 = wire.OP_FDATASYNC;
+pub const OP_FTRUNCATE: u16 = wire.OP_FTRUNCATE;
+pub const OP_LOCK: u16 = wire.OP_LOCK;
+pub const OP_ARGS: u16 = wire.OP_ARGS;
+pub const OP_ENV: u16 = wire.OP_ENV;
+pub const OP_CLOCK: u16 = wire.OP_CLOCK;
+pub const OP_GETRANDOM: u16 = wire.OP_GETRANDOM;
+pub const OP_MEM_INFO: u16 = wire.OP_MEM_INFO;
+pub const OP_HEAP_GROW: u16 = wire.OP_HEAP_GROW;
+pub const OP_HEAP_RELEASE: u16 = wire.OP_HEAP_RELEASE;
+pub const OP_EXIT: u16 = wire.OP_EXIT;
+pub const OP_PANIC_REPORT: u16 = wire.OP_PANIC_REPORT;
+pub const OP_PANIC_SINK: u16 = wire.OP_PANIC_SINK;
+
+const MAX_BACKOFF_NS: u32 = 20000;
+const ENOSYS_I64: i64 = -38;
+
+static mut CTL_ADDR: u64 = 0;
+
+pub unsafe("ctl is the address of the initialized 384-byte ControlBlock in device memory")
+fn init(ctl: u64) {
+    unsafe("CTL_ADDR is written once at startup before workers run") {
+        st_release_gpu_u64(&mut CTL_ADDR as *mut u64 as usize, ctl);
+    }
+}
+
+pub fn control_block() -> *mut ControlBlock {
+    let addr = unsafe("CTL_ADDR holds 0 or the ControlBlock address") ld_acquire_gpu_u64(&CTL_ADDR as *const u64 as usize);
+    return (addr as usize) as *mut ControlBlock;
+}
+
+pub fn now_globaltimer() -> u64 {
+    return unsafe("PTX %globaltimer has no precondition") globaltimer();
+}
+
+pub fn sleep_ns(ns: u32) {
+    unsafe("nanosleep yields the warp slot") { nanosleep(ns); }
+}
+
+pub fn resident_block_size() -> u32 {
+    unsafe("PTX special-register reads have no memory precondition") {
+        return ntid_x() * ntid_y() * ntid_z();
+    }
+}
+
+pub fn is_heap_ptr(addr: usize) -> bool {
+    let ctl = control_block();
+    if (ctl as usize) == 0 {
+        return false;
+    }
+    let base = unsafe("ctl points to live ControlBlock") (*ctl).heap_base as usize;
+    let max_bytes = unsafe("ctl points to live ControlBlock") (*ctl).heap_max as usize;
+    if addr < base {
+        return false;
+    }
+    return addr - base < max_bytes;
+}
+
+pub fn should_stop() -> bool {
+    let ctl = control_block();
+    if (ctl as usize) == 0 {
+        return false;
+    }
+    let stop_addr = (ctl as usize) + wire.CTL_OFF_STOP;
+    return unsafe("stop_addr is ctl.stop in device memory") ld_acquire_sys_u32(stop_addr) != 0;
+}
+
+pub unsafe("ctl is initialized")
+fn write_exit_and_stop(code: i32) {
+    let ctl = control_block();
+    if (ctl as usize) == 0 {
+        return;
+    }
+    unsafe("ctl points to live ControlBlock in device memory") {
+        (*ctl).exit_code = code;
+        fence_sc_sys();
+        st_release_sys_u32((ctl as usize) + wire.CTL_OFF_STOP, 1);
+    }
+}
+
+pub fn warp_slot() -> usize {
+    unsafe("PTX special-register reads have no memory precondition") {
+        let bx = ctaid_x() as usize;
+        let by = ctaid_y() as usize;
+        let bz = ctaid_z() as usize;
+        let gx = nctaid_x() as usize;
+        let gy = nctaid_y() as usize;
+        let b_id = bx + by * gx + bz * gx * gy;
+
+        let tx = tid_x() as usize;
+        let ty = tid_y() as usize;
+        let tz = tid_z() as usize;
+        let dx = ntid_x() as usize;
+        let dy = ntid_y() as usize;
+        let dz = ntid_z() as usize;
+        let bsz = dx * dy * dz;
+        let t_in_b = tx + ty * dx + tz * dx * dy;
+        return (b_id * bsz + t_in_b) / 32;
+    }
+}
+
+fn ctz32(x: u32) -> u32 {
+    let mut n: u32 = 0;
+    let mut v = x;
+    while (v & 1u32) == 0 {
+        v = v >> 1;
+        n = n + 1;
+    }
+    return n;
+}
+
+unsafe("req_ptr is mapped ReqSlot, rep_ptr is device ReplySlot")
+fn submit_and_wait(req_ptr: usize, rep_ptr: usize, opcode: u16, flags: u16, lane_mask: u32) {
+    let req = req_ptr as *mut ReqSlot;
+    let last_rep = unsafe("rep_ptr is ReplySlot in device memory") ld_acquire_sys_u64(rep_ptr + wire.REP_OFF_SEQ);
+    let seq = last_rep +% 1;
+    unsafe("req is ReqSlot in mapped host memory; only this warp's leader writes it") {
+        wire.encode_req_header(&mut *req, opcode, flags, lane_mask);
+        st_release_sys_u64(req_ptr + wire.REQ_OFF_SEQ, seq);
+    }
+    let mut ns: u32 = 64;
+    loop {
+        let got = unsafe("rep_ptr is ReplySlot in device memory") ld_acquire_sys_u64(rep_ptr + wire.REP_OFF_SEQ);
+        if got == seq {
+            return;
+        }
+        unsafe("nanosleep backs off while polling device reply_seq") { nanosleep(ns); }
+        if ns < MAX_BACKOFF_NS {
+            ns = ns * 2;
+        }
+    }
+}
+
+// Executes a warp-batched host-service call when inline payloads do not collide across active
+// lanes, or serializes lane-by-lane within the warp when variable-length inline payloads collide.
+pub unsafe("inline_src..+inline_len readable if non-null; inline_dst..+inline_dst_cap writable if non-null")
+fn call(
+    opcode: u16,
+    flags: u16,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    inline_src: *const u8,
+    inline_len: usize,
+    inline_dst: *mut u8,
+    inline_dst_cap: usize,
+) -> (u64, i64) {
+    let ctl = control_block();
+    if (ctl as usize) == 0 {
+        return (0u64, ENOSYS_I64);
+    }
+    let n_slots = unsafe("ctl points to live ControlBlock") (*ctl).n_slots as usize;
+    let slot = warp_slot();
+    if slot >= n_slots {
+        return (0u64, ENOSYS_I64);
+    }
+    let req_base = unsafe("ctl points to live ControlBlock") (*ctl).req_slots as usize;
+    let rep_base = unsafe("ctl points to live ControlBlock") (*ctl).reply_slots as usize;
+    if req_base == 0 || rep_base == 0 {
+        return (0u64, ENOSYS_I64);
+    }
+    let req_ptr = req_base + slot * wire.REQ_SLOT_SIZE;
+    let rep_ptr = rep_base + slot * wire.REPLY_SLOT_SIZE;
+    let req = req_ptr as *mut ReqSlot;
+    let rep = rep_ptr as *const ReplySlot;
+
+    let active = unsafe("PTX activemask") activemask();
+    let lane = unsafe("PTX laneid") laneid();
+    let batch = unsafe("PTX match_any") match_any_u32(active, opcode as u32);
+    let leader = ctz32(batch);
+
+    // Compute per-lane inline_out offsets and total inline payload size across the batch.
+    let my_inline_u32 = if (inline_src as usize) != 0 && inline_len <= wire.INLINE_CAP then inline_len as% u32 else 0u32;
+    let mut my_off: usize = 0;
+    let mut total_inline: usize = 0;
+    let mut rem_scan = batch;
+    while rem_scan != 0 {
+        let cur = ctz32(rem_scan);
+        rem_scan = rem_scan & (rem_scan - 1);
+        let cur_len = unsafe("all lanes in batch participate in shfl_idx") shfl_idx_u32(batch, my_inline_u32, cur) as usize;
+        if cur < lane {
+            my_off = my_off + cur_len;
+        }
+        total_inline = total_inline + cur_len;
+    }
+
+    let one_lane = (batch & (batch - 1)) == 0;
+    let can_batch = total_inline == 0 || (opcode == OP_WRITE && total_inline <= wire.INLINE_CAP && (inline_dst as usize) == 0);
+
+    if one_lane || can_batch {
+        let lane_usize = lane as usize;
+        unsafe("each active lane writes only its disjoint ReqSlot.args[lane] and inline_out slice") {
+            wire.encode_lane_args(&mut *req, lane_usize, a0, a1, a2, a3, a4, a5, 0, 0);
+            if my_inline_u32 > 0 {
+                let _ = wire.write_inline_raw(&mut *req, my_off, inline_src, my_inline_u32 as usize);
+            }
+            bar_warp_sync(batch);
+            if lane == leader {
+                let f = if total_inline > 0 then (flags | wire.REQ_FLAG_INLINE) else flags;
+                submit_and_wait(req_ptr, rep_ptr, opcode, f, batch);
+            }
+            bar_warp_sync(batch);
+            let res = wire.decode_lane_result(&*rep, lane_usize);
+            if (inline_dst as usize) != 0 && inline_dst_cap > 0 && res.1 == 0 {
+                let n = if inline_dst_cap > wire.INLINE_CAP then wire.INLINE_CAP else inline_dst_cap;
+                for i in 0..n {
+                    *((inline_dst as usize + i) as *mut u8) = (*rep).inline_in[i];
+                }
+            }
+            return res;
+        }
+    }
+
+    // Serialized lane-by-lane submission when multiple lanes in `batch` carry colliding inline buffers.
+    let mut out_val: u64 = 0;
+    let mut out_err: i64 = ENOSYS_I64;
+    let mut rem = batch;
+    while rem != 0 {
+        let cur = ctz32(rem);
+        rem = rem & (rem - 1);
+        if lane == cur {
+            let cur_usize = cur as usize;
+            unsafe("only lane cur accesses ReqSlot and ReplySlot during its serialized turn") {
+                wire.encode_lane_args(&mut *req, cur_usize, a0, a1, a2, a3, a4, a5, 0, 0);
+                let mut f = flags;
+                if (inline_src as usize) != 0 && inline_len > 0 {
+                    let _ = wire.write_inline_raw(&mut *req, 0, inline_src, inline_len);
+                    f = f | wire.REQ_FLAG_INLINE;
+                }
+                submit_and_wait(req_ptr, rep_ptr, opcode, f, 1u32 << cur);
+                let res = wire.decode_lane_result(&*rep, cur_usize);
+                out_val = res.0;
+                out_err = res.1;
+                if (inline_dst as usize) != 0 && inline_dst_cap > 0 && out_err == 0 {
+                    let n = if inline_dst_cap > wire.INLINE_CAP then wire.INLINE_CAP else inline_dst_cap;
+                    for i in 0..n {
+                        *((inline_dst as usize + i) as *mut u8) = (*rep).inline_in[i];
+                    }
+                }
+            }
+        }
+        unsafe("all lanes in batch reconverge after each serialized turn") { bar_warp_sync(batch); }
+    }
+    return (out_val, out_err);
+}
+
+pub unsafe("inline_src..+inline_len is readable if non-null")
+fn call_posix(
+    opcode: u16,
+    flags: u16,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    inline_src: *const u8,
+    inline_len: usize,
+) -> isize {
+    let r = unsafe("inline_src is valid for inline_len bytes if non-null (caller)") call(
+        opcode,
+        flags,
+        a0,
+        a1,
+        a2,
+        a3,
+        a4,
+        a5,
+        inline_src,
+        inline_len,
+        0usize as *mut u8,
+        0,
+    );
+    return wire.posix_result(r.0, r.1);
+}
+
+pub fn heap_grow(bytes: u64) -> (u64, i64) {
+    return unsafe("no inline buffers") call(
+        OP_HEAP_GROW,
+        0,
+        bytes,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0usize as *const u8,
+        0,
+        0usize as *mut u8,
+        0,
+    );
+}
+
+pub fn send_exit(code: i32) -> never {
+    let _ = unsafe("no inline buffers") call(
+        OP_EXIT,
+        0,
+        code as% u64,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0usize as *const u8,
+        0,
+        0usize as *mut u8,
+        0,
+    );
+    loop {
+        sleep_ns(MAX_BACKOFF_NS);
+    }
+}
+
+pub unsafe("err_rec points to the 128-byte ErrorRecord")
+fn send_panic_report(err_rec: *const ErrorRecord) -> never {
+    unsafe("err_rec is a valid 128-byte ErrorRecord") {
+        let _ = call(
+            OP_PANIC_REPORT,
+            wire.REQ_FLAG_INLINE,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            err_rec as *const u8,
+            wire.ERROR_RECORD_SIZE,
+            0usize as *mut u8,
+            0,
+        );
+    }
+    loop {
+        sleep_ns(MAX_BACKOFF_NS);
+    }
+}

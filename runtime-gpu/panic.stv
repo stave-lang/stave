@@ -1,0 +1,212 @@
+// runtime.panic: GPU panic reporting via ControlBlock ErrorRecord and host op 41.
+//
+// Writes the 128-byte ErrorRecord into ControlBlock (+256), fences, sets stop = 1, sends
+// op 41 (`panic_report`) with the ErrorRecord in `inline_out`, and halts in a sleep loop until
+// the host shim exits 101 (never executing PTX `trap`, which would poison the CUDA context).
+
+import core.src.wire;
+import runtime.atomic;
+import runtime.config;
+import runtime.errtrace;
+import runtime.gpu.channel;
+import runtime.state;
+
+extern "stave-intrinsic" {
+    fn tid_x() -> u32;
+    fn tid_y() -> u32;
+    fn tid_z() -> u32;
+    fn ctaid_x() -> u32;
+    fn ctaid_y() -> u32;
+    fn ctaid_z() -> u32;
+    fn site_table() -> usize;
+    fn pc_table() -> usize;
+}
+
+pub const KIND_BOUNDS: u32 = wire.KIND_BOUNDS;
+pub const KIND_OVERFLOW: u32 = wire.KIND_OVERFLOW;
+pub const KIND_DIV_BY_ZERO: u32 = wire.KIND_DIV_BY_ZERO;
+pub const KIND_ASSERT: u32 = wire.KIND_ASSERT;
+pub const KIND_OUT_OF_MEMORY: u32 = wire.KIND_OUT_OF_MEMORY;
+pub const KIND_STACK_OVERFLOW: u32 = wire.KIND_STACK_OVERFLOW;
+pub const KIND_UNWRAP: u32 = wire.KIND_UNWRAP;
+pub const KIND_UNSUPPORTED_CPU: u32 = wire.KIND_UNSUPPORTED_CPU;
+pub const KIND_DEADLOCK: u32 = wire.KIND_DEADLOCK;
+pub const KIND_CONTRACT: u32 = wire.KIND_CONTRACT;
+pub const NKIND: u32 = wire.NKIND;
+
+pub const SITE_NONE: u32 = wire.SITE_NONE;
+pub const EXIT_PANIC: i32 = 101;
+
+const SITE_ROW: usize = 32;
+const PC_ROW: usize = 16;
+
+pub fn set_user_site(site: u32) {
+    let b = state.block();
+    unsafe("b is this thread's block; only this thread uses it") { (*b).user_site = site; }
+}
+
+pub fn user_site() -> u32 {
+    let b = state.block();
+    return unsafe("b is this thread's block; only this thread uses it") (*b).user_site;
+}
+
+pub fn thread_id() -> u64 {
+    let b = state.block();
+    return unsafe("b is this thread's block; only this thread uses it") (*b).thread_id;
+}
+
+pub fn str_bytes(s: &str) -> &[u8] from s {
+    return unsafe("&str and &[u8] are both (data pointer, byte length); str holds UTF-8 bytes") *(&s as *const &str as *const &[u8]);
+}
+
+unsafe("a is 4-byte aligned and readable")
+fn ld32(a: usize) -> u32 {
+    return unsafe("a is 4-byte aligned and readable (caller)") *(a as *const u32);
+}
+
+unsafe("a is 8-byte aligned and readable")
+fn ld64(a: usize) -> u64 {
+    return unsafe("a is 8-byte aligned and readable (caller)") *(a as *const u64);
+}
+
+pub fn site_row(site: u32) -> usize {
+    let t = unsafe("intrinsic: address of the compiler-emitted site table") site_table();
+    if t == 0 {
+        return 0;
+    }
+    let count = unsafe("the site table is compiler-emitted read-only data, 8-byte aligned") ld64(t);
+    if site == SITE_NONE || (site as u64) >= count {
+        return 0;
+    }
+    return t + 8 + (site as usize) * SITE_ROW;
+}
+
+fn begin() {
+    let st = state.get();
+    let me = thread_id() +% 1;
+    let w = unsafe("st is STATE; only the field address is taken") &mut (*st).panicking as *mut u64;
+    let prev = unsafe("w is the 8-byte aligned panicking word") atomic.cas_u64(w, 0, me);
+    if prev == 0 {
+        return;
+    }
+    loop {
+        channel.sleep_ns(20000);
+    }
+}
+
+fn emit_report(kind: u32, site: u32, msg: &[u8]) -> never {
+    begin();
+    let tid = thread_id();
+    let (bx, by, bz) = unsafe("PTX ctaid special registers") (ctaid_x(), ctaid_y(), ctaid_z());
+    let (tx, ty, tz) = unsafe("PTX tid special registers") (tid_x(), tid_y(), tid_z());
+    let ctl = channel.control_block();
+    if (ctl as usize) != 0 {
+        unsafe("ctl points to live ControlBlock; begin() serialized panic reporting") {
+            wire.fill_error_record(&mut (*ctl).error, site, kind, tid, bx, by, bz, tx, ty, tz, msg);
+            channel.write_exit_and_stop(EXIT_PANIC);
+            channel.send_panic_report(&(*ctl).error as *const wire.ErrorRecord);
+        }
+    }
+    let mut local_rec = wire.zero_error();
+    wire.fill_error_record(&mut local_rec, site, kind, tid, bx, by, bz, tx, ty, tz, msg);
+    unsafe("local_rec is a valid 128-byte ErrorRecord") {
+        channel.send_panic_report(&local_rec as *const wire.ErrorRecord);
+    }
+}
+
+pub fn trap(kind: u32, site: u32) -> never {
+    let empty: [u8; 0] = [];
+    emit_report(kind, site, &empty);
+}
+
+pub fn trap_msg(kind: u32, site: u32, msg: &[u8]) -> never {
+    emit_report(kind, site, msg);
+}
+
+pub fn trap_err(kind: u32, site: u32) -> never {
+    let _ = errtrace.save();
+    let empty: [u8; 0] = [];
+    emit_report(kind, site, &empty);
+}
+
+pub fn requires_failed(clause: &str) -> never {
+    trap_msg(KIND_CONTRACT, user_site(), str_bytes(clause));
+}
+
+pub fn ensures_failed(site: u32, clause: &str) -> never {
+    trap_msg(KIND_CONTRACT, site, str_bytes(clause));
+}
+
+pub fn test_input() {}
+
+pub fn test_skip() {}
+
+pub fn abort(msg: &[u8]) -> never {
+    trap_msg(KIND_ASSERT, user_site(), msg);
+}
+
+pub fn site_for_pc(pc: usize) -> u32 {
+    let t = unsafe("intrinsic: address of the compiler-emitted PC table") pc_table();
+    if t == 0 {
+        return SITE_NONE;
+    }
+    let count = unsafe("the PC table is compiler-emitted read-only data, 8-byte aligned") ld64(t) as usize;
+    let mut lo: usize = 0;
+    let mut hi: usize = count;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let start = unsafe("mid < count: inside the PC table") ld64(t + 8 + mid * PC_ROW) as usize;
+        if start <= pc {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo == 0 {
+        return SITE_NONE;
+    }
+    return unsafe("lo - 1 < count: inside the PC table") ld32(t + 8 + (lo - 1) * PC_ROW + 8);
+}
+
+pub fn alt_len(page: usize) -> usize {
+    return page + round_up(config.REPORT_STACK, page) + page + round_up(config.ALTSTACK, page);
+}
+
+pub fn report_top(base: usize, page: usize) -> usize {
+    return base + page + round_up(config.REPORT_STACK, page);
+}
+
+pub fn signal_base(base: usize, page: usize) -> usize {
+    return report_top(base, page) + page;
+}
+
+pub unsafe("base..base+alt_len(page) is a fresh region")
+fn alt_guards(base: usize, page: usize) -> bool {
+    let _ = base;
+    let _ = page;
+    return true;
+}
+
+pub unsafe("called before main")
+fn install() -> bool {
+    return true;
+}
+
+pub unsafe("base..base+size is a signal stack")
+fn set_altstack(base: usize, size: usize) -> bool {
+    let _ = base;
+    let _ = size;
+    return true;
+}
+
+fn round_up(x: usize, page: usize) -> usize {
+    return (x + page - 1) / page * page;
+}
+
+pub unsafe("sig, info, uctx are signal handler arguments")
+fn on_signal(sig: usize, info: usize, uctx: usize) -> never {
+    let _ = sig;
+    let _ = info;
+    let _ = uctx;
+    trap(KIND_STACK_OVERFLOW, SITE_NONE);
+}
