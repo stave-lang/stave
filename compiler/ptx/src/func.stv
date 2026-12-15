@@ -13,6 +13,7 @@
 import checks;
 import cx;
 import isel;
+import profile;
 import regs;
 import be.blocks;
 import be.layout;
@@ -28,6 +29,16 @@ fn push_param(m: &model.Module, f: usize, k: usize, out: &mut vec.Vec<u8>) {
     bytes.push_u64(out, k as u64);
 }
 
+fn push_ret_param(m: &model.Module, f: usize, out: &mut vec.Vec<u8>) {
+    cx.push_name(m, f, out);
+    bytes.push_str(out, "_ret_0");
+}
+
+fn push_thunk_name(m: &model.Module, f: usize, out: &mut vec.Vec<u8>) {
+    bytes.push_str(out, "__stave_thunk_");
+    cx.push_name(m, f, out);
+}
+
 fn label(s: &mut cx.Cx, b: u32) {
     bytes.push_str(&mut s.out, "$L__BB");
     bytes.push_u32(&mut s.out, b);
@@ -40,18 +51,40 @@ fn edge_label(s: &mut cx.Cx, b: u32, t: usize) {
     bytes.push_u64(&mut s.out, t as u64);
 }
 
-// Emits fn f as an entry into `out`; on a refusal returns its reason and `out` is unchanged.
-pub fn emit(m: &model.Module, l: &layout.Layouts, f: usize, fail_mode: u8, out: &mut vec.Vec<u8>) -> Result<(), vec.Vec<u8>> {
-    let mut why = vec.Vec::<u8>.new();
+fn check_sig(m: &model.Module, l: &layout.Layouts, f: usize, is_program: bool, why: &mut vec.Vec<u8>) -> bool {
     if !m.has_body(f) {
-        bytes.push_str(&mut why, "no body");
-        return Result.Err(why);
+        bytes.push_str(why, "no body");
+        return false;
     }
     let rt = m.fn_ret.as_slice()[f];
-    if rt != blocks.NONE && !vtypes.is_unit(m, rt) {
-        bytes.push_str(&mut why, "a kernel returns unit");
-        return Result.Err(why);
+    if !is_program {
+        if rt != blocks.NONE && !vtypes.is_unit(m, rt) {
+            bytes.push_str(why, "a kernel returns unit");
+            return false;
+        }
+    } else if cx.has_ret_val(m, l, rt) {
+        let rc = regs.class_of(m, rt);
+        if (rc == regs.NONE && !regs.is_agg_type(m, l, rt)) || l.err(rt) != layout.E_OK {
+            bytes.push_str(why, "return type has no PTX param layout");
+            return false;
+        }
     }
+    let ps = m.fn_params.row(f);
+    for k in 0..ps.len() {
+        let pt = ps[k];
+        let pc = regs.class_of(m, pt);
+        if (pc == regs.NONE && !regs.is_agg_type(m, l, pt)) || (!is_program && vtypes.classify(m, pt).k == vtypes.K_FN) || l.err(pt) != layout.E_OK {
+            bytes.push_str(why, "param ");
+            bytes.push_u64(why, k as u64);
+            bytes.push_str(why, ": its type has no PTX param layout");
+            return false;
+        }
+    }
+    return true;
+}
+
+fn emit_body(m: &model.Module, l: &layout.Layouts, f: usize, is_program: bool, fail_mode: u8, trap_fn: u32, need_thunk: &[bool], su: &mut vec.Vec<bool>, rt_smem_used: &mut bool, body_decls: &mut vec.Vec<u8>, body_text: &mut vec.Vec<u8>) -> Result<(), vec.Vec<u8>> {
+    let mut why = vec.Vec::<u8>.new();
     let (r, bad) = regs.Regs.assign_with_layout(m, l, f);
     if bad < m.fn_val_n.as_slice()[f] as usize {
         bytes.push_str(&mut why, "value %");
@@ -59,21 +92,8 @@ pub fn emit(m: &model.Module, l: &layout.Layouts, f: usize, fail_mode: u8, out: 
         bytes.push_str(&mut why, ": its type has no PTX register");
         return Result.Err(why);
     }
-    let ps = m.fn_params.row(f);
-    for k in 0..ps.len() {
-        let pt = ps[k];
-        let pc = regs.class_of(m, pt);
-        if (pc == regs.NONE && !regs.is_agg_type(m, l, pt)) || vtypes.classify(m, pt).k == vtypes.K_FN || l.err(pt) != layout.E_OK {
-            bytes.push_str(&mut why, "param ");
-            bytes.push_u64(&mut why, k as u64);
-            bytes.push_str(&mut why, ": its type has no PTX param layout");
-            return Result.Err(why);
-        }
-    }
-    let mut su = vec.Vec::<bool>.with_capacity(m.strs.rows());
-    for _ in 0..m.strs.rows() {
-        su.push(false);
-    }
+    let mut su_local = vec.Vec::<bool>.new();
+    mem.swap(&mut su_local, su);
     let mut s = cx.Cx.{
         m: m,
         l: l,
@@ -84,14 +104,21 @@ pub fn emit(m: &model.Module, l: &layout.Layouts, f: usize, fail_mode: u8, out: 
         out: vec.Vec::<u8>.new(),
         err: vec.Vec::<u8>.new(),
         fail_mode: fail_mode,
+        is_program: is_program,
+        trap_fn: trap_fn,
+        need_thunk: need_thunk,
+        call_seq: 0,
+        rt_smem_used: *rt_smem_used,
         err_rec: cx.NONE,
         seq_reg: cx.NONE,
+        kind_reg: cx.NONE,
         site_reg: cx.NONE,
         fail_sites: vec.Vec::<u32>.new(),
+        fail_kinds: vec.Vec::<u32>.new(),
         val_sp: vec.Vec::<u8>.new(),
         ins_slot: vec.Vec::<u32>.new(),
         has_mixed: false,
-        str_used: su,
+        str_used: su_local,
     };
     let bd = blocks.body(m, f);
     s.analyze_spaces();
@@ -122,10 +149,36 @@ pub fn emit(m: &model.Module, l: &layout.Layouts, f: usize, fail_mode: u8, out: 
             checks.emit_cold(&mut s);
         }
     }
+    *rt_smem_used = s.rt_smem_used;
+    mem.swap(&mut s.str_used, su);
     if s.failed() {
         mem.swap(&mut why, &mut s.err);
         return Result.Err(why);
     }
+    s.r.decls(body_decls);
+    checks.decls(&s, body_decls);
+    if !is_program {
+        let no_refs = vec.Vec::<bool>.new();
+        emit_str_decls(m, su.as_slice(), no_refs.as_slice(), body_decls);
+    }
+    mem.swap(body_text, &mut s.out);
+    return Result.Ok(());
+}
+
+// Emits fn f as an entry into `out`; on a refusal returns its reason and `out` is unchanged.
+pub fn emit(m: &model.Module, l: &layout.Layouts, f: usize, fail_mode: u8, out: &mut vec.Vec<u8>) -> Result<(), vec.Vec<u8>> {
+    let mut why = vec.Vec::<u8>.new();
+    if !check_sig(m, l, f, false, &mut why) { return Result.Err(why); }
+    let mut su = vec.Vec::<bool>.with_capacity(m.strs.rows());
+    for _ in 0..m.strs.rows() {
+        su.push(false);
+    }
+    let no_thunks: [bool; 0] = [];
+    let mut rt_smem_used = false;
+    let mut body_decls = vec.Vec::<u8>.new();
+    let mut body_text = vec.Vec::<u8>.new();
+    emit_body(m, l, f, false, fail_mode, cx.NONE, &no_thunks, &mut su, &mut rt_smem_used, &mut body_decls, &mut body_text)?;
+    let ps = m.fn_params.row(f);
     bytes.push_str(out, ".visible .entry ");
     cx.push_name(m, f, out);
     out.push(40);
@@ -135,20 +188,240 @@ pub fn emit(m: &model.Module, l: &layout.Layouts, f: usize, fail_mode: u8, out: 
     }
     checks.push_hidden_params(m, f, ps.len() > 0, out);
     bytes.push_str(out, "\n)\n{\n");
-    s.r.decls(out);
-    checks.decls(&s, out);
-    emit_str_decls(&s, out);
+    out.extend_from_slice(body_decls.as_slice());
     out.push(10);
-    out.extend_from_slice(s.out.as_slice());
+    out.extend_from_slice(body_text.as_slice());
     bytes.push_str(out, "}\n");
     return Result.Ok(());
 }
 
-fn emit_str_decls(s: &cx.Cx, out: &mut vec.Vec<u8>) {
-    for sid in 0..s.str_used.len() {
-        if !s.str_used.as_slice()[sid] { continue; }
-        let row = s.m.strs.row(sid);
-        if row.len() == 0 { continue; }
+fn push_func_sig(m: &model.Module, l: &layout.Layouts, f: usize, is_thunk: bool, out: &mut vec.Vec<u8>) {
+    bytes.push_str(out, ".func ");
+    let rt = m.fn_ret.as_slice()[f];
+    if cx.has_ret_val(m, l, rt) {
+        bytes.push_str(out, "(.param ");
+        cx.push_param_prefix(m, l, rt, out);
+        out.push(32);
+        if is_thunk {
+            push_thunk_name(m, f, out);
+            bytes.push_str(out, "_ret_0");
+        } else {
+            push_ret_param(m, f, out);
+        }
+        cx.push_param_suffix(m, l, rt, out);
+        bytes.push_str(out, ") ");
+    }
+    if is_thunk {
+        push_thunk_name(m, f, out);
+    } else {
+        cx.push_name(m, f, out);
+    }
+    out.push(40);
+    let ps = m.fn_params.row(f);
+    for k in 0..ps.len() {
+        if k > 0 { bytes.push_str(out, ", "); }
+        bytes.push_str(out, ".param ");
+        cx.push_param_prefix(m, l, ps[k], out);
+        out.push(32);
+        if is_thunk {
+            push_thunk_name(m, f, out);
+            bytes.push_str(out, "_param_");
+            bytes.push_u64(out, k as u64);
+        } else {
+            push_param(m, f, k, out);
+        }
+        cx.push_param_suffix(m, l, ps[k], out);
+    }
+    if is_thunk {
+        if ps.len() > 0 { bytes.push_str(out, ", "); }
+        bytes.push_str(out, ".param .u64 ");
+        push_thunk_name(m, f, out);
+        bytes.push_str(out, "_env");
+    }
+    out.push(41);
+}
+
+// Emits fn f as a `.func` forward declaration (`decl_out`) and definition (`def_out`) in program mode.
+pub fn emit_program_func(m: &model.Module, l: &layout.Layouts, f: usize, trap_fn: u32, need_thunk: &[bool], su: &mut vec.Vec<bool>, rt_smem_used: &mut bool, decl_out: &mut vec.Vec<u8>, def_out: &mut vec.Vec<u8>) -> Result<(), vec.Vec<u8>> {
+    let mut why = vec.Vec::<u8>.new();
+    if !check_sig(m, l, f, true, &mut why) { return Result.Err(why); }
+    let mut body_decls = vec.Vec::<u8>.new();
+    let mut body_text = vec.Vec::<u8>.new();
+    emit_body(m, l, f, true, profile.FAIL_PANIC, trap_fn, need_thunk, su, rt_smem_used, &mut body_decls, &mut body_text)?;
+    push_func_sig(m, l, f, false, decl_out);
+    bytes.push_str(decl_out, ";\n");
+    push_func_sig(m, l, f, false, def_out);
+    bytes.push_str(def_out, "\n{\n");
+    def_out.extend_from_slice(body_decls.as_slice());
+    if body_decls.len() > 0 { def_out.push(10); }
+    def_out.extend_from_slice(body_text.as_slice());
+    bytes.push_str(def_out, "}\n");
+    return Result.Ok(());
+}
+
+fn copy_param_to_param(r: &mut regs.Regs, sz: u64, al: u64, dst_name: &[u8], src_name: &[u8], out: &mut vec.Vec<u8>) {
+    let mut off: u64 = 0;
+    while off < sz {
+        let w = cx.copy_step(sz - off, off, al);
+        let wrc = cx.width_reg(w);
+        let tmp = r.fresh(wrc);
+        out.push(9);
+        bytes.push_str(out, "ld.param");
+        cx.push_uwidth(out, w);
+        out.push(32);
+        regs.push_reg(out, wrc, tmp);
+        bytes.push_str(out, ", [");
+        out.extend_from_slice(src_name);
+        if off > 0 {
+            out.push(43);
+            bytes.push_u64(out, off);
+        }
+        bytes.push_str(out, "];\n\tst.param");
+        cx.push_uwidth(out, w);
+        bytes.push_str(out, " [");
+        out.extend_from_slice(dst_name);
+        if off > 0 {
+            out.push(43);
+            bytes.push_u64(out, off);
+        }
+        bytes.push_str(out, "], ");
+        regs.push_reg(out, wrc, tmp);
+        bytes.push_str(out, ";\n");
+        off = off + w;
+    }
+}
+
+fn forward_param(m: &model.Module, l: &layout.Layouts, r: &mut regs.Regs, t: u32, dst_name: &[u8], src_name: &[u8], out: &mut vec.Vec<u8>) {
+    let rc = regs.class_of(m, t);
+    if regs.is_reg(rc) {
+        let c = vtypes.classify(m, t);
+        let wrc = if rc == regs.PRED then regs.B16 else rc;
+        let tmp = r.fresh(wrc);
+        out.push(9);
+        bytes.push_str(out, "ld.param");
+        cx.push_mem(out, c);
+        out.push(32);
+        regs.push_reg(out, wrc, tmp);
+        bytes.push_str(out, ", [");
+        out.extend_from_slice(src_name);
+        bytes.push_str(out, "];\n\tst.param");
+        cx.push_mem(out, c);
+        bytes.push_str(out, " [");
+        out.extend_from_slice(dst_name);
+        bytes.push_str(out, "], ");
+        regs.push_reg(out, wrc, tmp);
+        bytes.push_str(out, ";\n");
+        return;
+    }
+    let sz = l.size(t);
+    if sz == 0 { return; }
+    copy_param_to_param(r, sz, l.alignment(t), dst_name, src_name, out);
+}
+
+// Emits an adapter thunk `__stave_thunk_<name>(..., .param .u64 env)` forwarding to `<name>`.
+pub fn emit_thunk(m: &model.Module, l: &layout.Layouts, f: usize, decl_out: &mut vec.Vec<u8>, def_out: &mut vec.Vec<u8>) -> Result<(), vec.Vec<u8>> {
+    let mut why = vec.Vec::<u8>.new();
+    if !check_sig(m, l, f, true, &mut why) { return Result.Err(why); }
+    push_func_sig(m, l, f, true, decl_out);
+    bytes.push_str(decl_out, ";\n");
+    push_func_sig(m, l, f, true, def_out);
+    bytes.push_str(def_out, "\n{\n");
+    let mut r = regs.Regs.empty();
+    let ps = m.fn_params.row(f);
+    let rt = m.fn_ret.as_slice()[f];
+    let has_ret = cx.has_ret_val(m, l, rt);
+    let mut body = vec.Vec::<u8>.new();
+    bytes.push_str(&mut body, "\t{\n");
+    for k in 0..ps.len() {
+        bytes.push_str(&mut body, "\t\t.param ");
+        cx.push_param_prefix(m, l, ps[k], &mut body);
+        bytes.push_str(&mut body, " __ta");
+        bytes.push_u64(&mut body, k as u64);
+        cx.push_param_suffix(m, l, ps[k], &mut body);
+        bytes.push_str(&mut body, ";\n");
+    }
+    if has_ret {
+        bytes.push_str(&mut body, "\t\t.param ");
+        cx.push_param_prefix(m, l, rt, &mut body);
+        bytes.push_str(&mut body, " __tr");
+        cx.push_param_suffix(m, l, rt, &mut body);
+        bytes.push_str(&mut body, ";\n");
+    }
+    let mut src_n = vec.Vec::<u8>.new();
+    let mut dst_n = vec.Vec::<u8>.new();
+    for k in 0..ps.len() {
+        src_n.clear();
+        push_thunk_name(m, f, &mut src_n);
+        bytes.push_str(&mut src_n, "_param_");
+        bytes.push_u64(&mut src_n, k as u64);
+        dst_n.clear();
+        bytes.push_str(&mut dst_n, "__ta");
+        bytes.push_u64(&mut dst_n, k as u64);
+        forward_param(m, l, &mut r, ps[k], dst_n.as_slice(), src_n.as_slice(), &mut body);
+    }
+    bytes.push_str(&mut body, "\t\tcall ");
+    if has_ret { bytes.push_str(&mut body, "(__tr), "); }
+    cx.push_name(m, f, &mut body);
+    bytes.push_str(&mut body, ", (");
+    for k in 0..ps.len() {
+        if k > 0 { bytes.push_str(&mut body, ", "); }
+        bytes.push_str(&mut body, "__ta");
+        bytes.push_u64(&mut body, k as u64);
+    }
+    bytes.push_str(&mut body, ");\n");
+    if has_ret {
+        dst_n.clear();
+        push_thunk_name(m, f, &mut dst_n);
+        bytes.push_str(&mut dst_n, "_ret_0");
+        forward_param(m, l, &mut r, rt, dst_n.as_slice(), mem.str_bytes("__tr"), &mut body);
+    }
+    bytes.push_str(&mut body, "\t}\n\tret;\n}\n");
+    r.decls(def_out);
+    def_out.extend_from_slice(body.as_slice());
+    return Result.Ok(());
+}
+
+// Emits the program entry kernel `.visible .entry __stave_rt(.param .u64 ctl)`.
+pub fn emit_rt_entry(m: &model.Module, l: &layout.Layouts, rt_entry_fn: u32, out: &mut vec.Vec<u8>) {
+    bytes.push_str(out, ".visible .entry __stave_rt(\n\t.param .u64 __stave_rt_param_ctl\n)\n{\n");
+    if rt_entry_fn != cx.NONE {
+        bytes.push_str(out, "\t.reg .b64 %rd<1>;\n\tld.param.u64 %rd0, [__stave_rt_param_ctl];\n\t{\n\t\t.param .u64 __rt_a0;\n\t\tst.param.u64 [__rt_a0], %rd0;\n\t\tcall ");
+        cx.push_name(m, rt_entry_fn as usize, out);
+        bytes.push_str(out, ", (__rt_a0);\n\t}\n\tret;\n}\n");
+        return;
+    }
+    if m.main != model.NONE && (m.main as usize) < m.fns() && m.has_body(m.main as usize) && m.fn_params.row(m.main as usize).len() == 0 {
+        let mf = m.main as usize;
+        let rt = m.fn_ret.as_slice()[mf];
+        let has_ret = cx.has_ret_val(m, l, rt);
+        bytes.push_str(out, "\t{\n");
+        if has_ret {
+            bytes.push_str(out, "\t\t.param ");
+            cx.push_param_prefix(m, l, rt, out);
+            bytes.push_str(out, " __rt_r");
+            cx.push_param_suffix(m, l, rt, out);
+            bytes.push_str(out, ";\n\t\tcall (__rt_r), ");
+        } else {
+            bytes.push_str(out, "\t\tcall ");
+        }
+        cx.push_name(m, mf, out);
+        bytes.push_str(out, ", ();\n\t}\n");
+    }
+    bytes.push_str(out, "\tret;\n}\n");
+}
+
+pub fn emit_str_decls(m: &model.Module, str_used: &[bool], str_ref_used: &[bool], out: &mut vec.Vec<u8>) {
+    for sid in 0..str_used.len() {
+        if !str_used[sid] { continue; }
+        let row = m.strs.row(sid);
+        if row.len() == 0 {
+            if str_ref_used[sid] {
+                bytes.push_str(out, "\t.const .align 1 .b8 __stave_str_");
+                bytes.push_u64(out, sid as u64);
+                bytes.push_str(out, "[1] = {0};\n");
+            }
+            continue;
+        }
         bytes.push_str(out, "\t.const .align 1 .b8 __stave_str_");
         bytes.push_u64(out, sid as u64);
         out.push(91);
@@ -165,99 +438,22 @@ fn emit_str_decls(s: &cx.Cx, out: &mut vec.Vec<u8>) {
 // One `.param` declaration for parameter k of type t: scalar memory type, or `.align A .b8
 // <name>[N]` for aggregate, fat, and vector types (`[1]` for zero-sized types, as PTX rejects [0]).
 fn push_param_decl(m: &model.Module, l: &layout.Layouts, f: usize, k: usize, t: u32, out: &mut vec.Vec<u8>) {
-    let rc = regs.class_of(m, t);
-    if regs.is_reg(rc) {
-        let c = vtypes.classify(m, t);
-        if c.k == vtypes.K_BOOL {
-            bytes.push_str(out, ".u8");
-        } else {
-            cx.push_mem(out, c);
-        }
-        out.push(32);
-        push_param(m, f, k, out);
-        return;
-    }
-    let al = l.alignment(t);
-    let sz = l.size(t);
-    bytes.push_str(out, ".align ");
-    bytes.push_u64(out, if al == 0 then 1u64 else al);
-    bytes.push_str(out, " .b8 ");
+    cx.push_param_prefix(m, l, t, out);
+    out.push(32);
     push_param(m, f, k, out);
-    out.push(91);
-    bytes.push_u64(out, if sz == 0 then 1u64 else sz);
-    out.push(93);
+    cx.push_param_suffix(m, l, t, out);
 }
 
 // `ld.param` of every fn param into block 0's param register or `.local` aggregate buffer.
 fn load_params(s: &mut cx.Cx, bd: &blocks.Body) {
     let (vl, n) = bd.params(s.m, 0);
+    let mut pname = vec.Vec::<u8>.new();
     for k in 0..n as usize {
         let v = vl + k as% u32;
         let t = s.vty(v);
-        let rc = s.r.cls.as_slice()[v as usize];
-        if rc == regs.MEM { continue; }
-        if rc == regs.AGG {
-            let loc = s.agg_local(v);
-            if loc == cx.NONE { continue; }
-            let sz = s.l.size(t);
-            let al = s.l.alignment(t);
-            let mut off: u64 = 0;
-            while off < sz {
-                let w = cx.copy_step(sz - off, off, al);
-                let rc = cx.width_reg(w);
-                let tmp = s.r.fresh(rc);
-                s.op("ld.param");
-                cx.push_uwidth(&mut s.out, w);
-                s.out.push(32);
-                s.emit_reg(rc, tmp);
-                bytes.push_str(&mut s.out, ", [");
-                push_param(s.m, s.f, k, &mut s.out);
-                if off > 0 {
-                    s.out.push(43);
-                    bytes.push_u64(&mut s.out, off);
-                }
-                s.out.push(93);
-                s.end();
-                s.op("st.local");
-                cx.push_uwidth(&mut s.out, w);
-                bytes.push_str(&mut s.out, " [");
-                regs.push_local(&mut s.out, loc);
-                if off > 0 {
-                    s.out.push(43);
-                    bytes.push_u64(&mut s.out, off);
-                }
-                bytes.push_str(&mut s.out, "], ");
-                s.emit_reg(rc, tmp);
-                s.end();
-                off = off + w;
-            }
-            continue;
-        }
-        let c = vtypes.classify(s.m, t);
-        if rc == regs.PRED {
-            let tmp = s.r.fresh(regs.B16);
-            s.op("ld.param.u8 ");
-            s.emit_reg(regs.B16, tmp);
-            bytes.push_str(&mut s.out, ", [");
-            push_param(s.m, s.f, k, &mut s.out);
-            bytes.push_str(&mut s.out, "]");
-            s.end();
-            s.op("setp.ne.u16 ");
-            s.emit_val(v);
-            s.sep();
-            s.emit_reg(regs.B16, tmp);
-            bytes.push_str(&mut s.out, ", 0");
-            s.end();
-        } else {
-            s.op("ld.param");
-            cx.push_mem(&mut s.out, c);
-            s.out.push(32);
-            s.emit_val(v);
-            bytes.push_str(&mut s.out, ", [");
-            push_param(s.m, s.f, k, &mut s.out);
-            bytes.push_str(&mut s.out, "]");
-            s.end();
-        }
+        pname.clear();
+        push_param(s.m, s.f, k, &mut pname);
+        s.load_from_param(v, t, pname.as_slice());
     }
 }
 
@@ -409,9 +605,24 @@ fn terminator(s: &mut cx.Cx, bd: &blocks.Body, k: usize, next: u32) {
     let (tl, th) = bd.targets(m, k);
     let top = m.blk_topnd.as_slice()[bd.blo + k];
     if kind == model.TM_RET {
-        if top != blocks.NONE {
-            s.fail("ret: a kernel returns no value");
+        if !s.is_program {
+            if top != blocks.NONE {
+                s.fail("ret: a kernel returns no value");
+                return;
+            }
+            s.op("ret");
+            s.end();
             return;
+        }
+        let rt = m.fn_ret.as_slice()[s.f];
+        if cx.has_ret_val(m, s.l, rt) {
+            if top == blocks.NONE {
+                s.fail("ret: missing return value");
+                return;
+            }
+            let mut rname = vec.Vec::<u8>.new();
+            push_ret_param(m, s.f, &mut rname);
+            s.store_to_param(top as usize, rt, rname.as_slice());
         }
         s.op("ret");
         s.end();
@@ -446,7 +657,48 @@ fn terminator(s: &mut cx.Cx, bd: &blocks.Body, k: usize, next: u32) {
             return;
         }
         let st = s.oty(top as usize);
+        if st == cx.NONE {
+            if !s.is_program {
+                s.fail("switch: an int scrutinee");
+                return;
+            }
+            let (ck, chi, clo) = s.konst_i128(top as usize);
+            if ck != model.C_INT {
+                s.fail("switch: an int scrutinee");
+                return;
+            }
+            let mut hit = th - 1;
+            for t in tl..th - 1 {
+                let w = m.tgt_case.as_slice()[t] as usize;
+                if m.wide.hi.as_slice()[w] == chi && m.wide.lo.as_slice()[w] == clo {
+                    hit = t;
+                    break;
+                }
+            }
+            jump(s, bd, hit, next);
+            return;
+        }
         let c = vtypes.classify(m, st);
+        if c.k == vtypes.K_BOOL && s.is_program {
+            let p_top = s.pred_of(top as usize);
+            for t in tl..th - 1 {
+                let w = m.tgt_case.as_slice()[t];
+                let lo = m.wide.lo.as_slice()[w as usize];
+                if lo != 0 {
+                    jump_if(s, k, t, tl, p_top);
+                } else {
+                    let p_not = s.r.fresh(regs.PRED);
+                    s.op("not.pred ");
+                    s.emit_reg(regs.PRED, p_not);
+                    s.sep();
+                    s.emit_reg(regs.PRED, p_top);
+                    s.end();
+                    jump_if(s, k, t, tl, p_not);
+                }
+            }
+            default_and_edges(s, bd, k, tl, th - 1, next);
+            return;
+        }
         if c.k != vtypes.K_INT && c.k != vtypes.K_CHAR {
             s.fail("switch: an int scrutinee");
             return;

@@ -81,6 +81,21 @@ pub struct Regs {
 }
 
 impl Regs {
+    // Empty register/local state with zero counters.
+    pub fn empty() -> Regs {
+        let mut r = Regs.{
+            cls: vec.Vec::<u8>.new(),
+            num: vec.Vec::<u32>.new(),
+            next: vec.Vec::<u32>.new(),
+            local_sz: vec.Vec::<u64>.new(),
+            local_al: vec.Vec::<u64>.new(),
+        };
+        for _ in 0..N_CLASSES {
+            r.next.push(0);
+        }
+        return r;
+    }
+
     // Registers and `.local` slots for the nv values of fn f; `bad` is the first value whose
     // type cannot live in a PTX register, `MEM` param, or laid-out `.local` buffer, or nv when all fit.
     pub fn assign_with_layout(m: &model.Module, l: &layout.Layouts, f: usize) -> (Regs, usize) {

@@ -30,12 +30,19 @@ pub view struct Cx {
     // The first refusal, empty while there is none.
     pub err: vec.Vec<u8>,
     pub fail_mode: u8,
-    // Virtual registers for the error-record pointer, 32-bit launch sequence, and winning site id.
+    pub is_program: bool,
+    pub trap_fn: u32,
+    pub need_thunk: &[bool],
+    pub call_seq: u32,
+    pub rt_smem_used: bool,
+    // Virtual registers for the error-record pointer, 32-bit launch sequence, panic kind, and winning site id.
     pub err_rec: u32,
     pub seq_reg: u32,
+    pub kind_reg: u32,
     pub site_reg: u32,
-    // Deduplicated packed `(site_id << 2) | check_kind` values for cold failure stubs.
+    // Deduplicated packed `(site_id << 2) | check_kind` values (or `(site_id, panic_kind)` in program mode) for cold failure stubs.
     pub fail_sites: vec.Vec<u32>,
+    pub fail_kinds: vec.Vec<u32>,
     // Pointer address-space provenance per value (`SP_*` bitmask) and slot local ids.
     pub val_sp: vec.Vec<u8>,
     pub ins_slot: vec.Vec<u32>,
@@ -321,6 +328,37 @@ impl Cx {
             self.end();
             return;
         }
+        if okind == model.O_FUNC && self.is_program {
+            let g = self.m.opnd_id.as_slice()[o];
+            let c_reg = self.r.fresh(regs.B64);
+            let e_reg = self.r.fresh(regs.B64);
+            self.op("mov.u64 ");
+            self.emit_reg(regs.B64, c_reg);
+            self.sep();
+            push_fn_val_name(self.m, self.need_thunk, g, &mut self.out);
+            self.end();
+            self.op("mov.u64 ");
+            self.emit_reg(regs.B64, e_reg);
+            bytes.push_str(&mut self.out, ", 0");
+            self.end();
+            self.op("st.local.u64 [");
+            regs.push_local(&mut self.out, dst_id);
+            if off > 0 {
+                self.out.push(43);
+                bytes.push_u64(&mut self.out, off);
+            }
+            bytes.push_str(&mut self.out, "], ");
+            self.emit_reg(regs.B64, c_reg);
+            self.end();
+            self.op("st.local.u64 [");
+            regs.push_local(&mut self.out, dst_id);
+            self.out.push(43);
+            bytes.push_u64(&mut self.out, off + 8);
+            bytes.push_str(&mut self.out, "], ");
+            self.emit_reg(regs.B64, e_reg);
+            self.end();
+            return;
+        }
         let c = vtypes.classify(self.m, t);
         let rc = regs.class_of(self.m, t);
         if !regs.is_reg(rc) {
@@ -414,6 +452,228 @@ impl Cx {
         self.end();
     }
 
+    // Loads IR type `t` from `.param` symbol `pname` into IR value `res`.
+    pub fn load_from_param(&mut self, res: u32, t: u32, pname: &[u8]) {
+        let rc = self.r.cls.as_slice()[res as usize];
+        if rc == regs.MEM { return; }
+        if rc == regs.AGG {
+            let loc = self.agg_local(res);
+            if loc == NONE { return; }
+            let sz = self.l.size(t);
+            let al = self.l.alignment(t);
+            let mut off: u64 = 0;
+            while off < sz {
+                let w = copy_step(sz - off, off, al);
+                let wrc = width_reg(w);
+                let tmp = self.r.fresh(wrc);
+                self.op("ld.param");
+                push_uwidth(&mut self.out, w);
+                self.out.push(32);
+                self.emit_reg(wrc, tmp);
+                bytes.push_str(&mut self.out, ", [");
+                self.out.extend_from_slice(pname);
+                if off > 0 {
+                    self.out.push(43);
+                    bytes.push_u64(&mut self.out, off);
+                }
+                self.out.push(93);
+                self.end();
+                self.op("st.local");
+                push_uwidth(&mut self.out, w);
+                bytes.push_str(&mut self.out, " [");
+                regs.push_local(&mut self.out, loc);
+                if off > 0 {
+                    self.out.push(43);
+                    bytes.push_u64(&mut self.out, off);
+                }
+                bytes.push_str(&mut self.out, "], ");
+                self.emit_reg(wrc, tmp);
+                self.end();
+                off = off + w;
+            }
+            return;
+        }
+        let c = vtypes.classify(self.m, t);
+        if rc == regs.PRED {
+            let tmp = self.r.fresh(regs.B16);
+            self.op("ld.param.u8 ");
+            self.emit_reg(regs.B16, tmp);
+            bytes.push_str(&mut self.out, ", [");
+            self.out.extend_from_slice(pname);
+            self.out.push(93);
+            self.end();
+            self.op("setp.ne.u16 ");
+            self.emit_val(res);
+            self.sep();
+            self.emit_reg(regs.B16, tmp);
+            bytes.push_str(&mut self.out, ", 0");
+            self.end();
+            return;
+        }
+        self.op("ld.param");
+        push_mem(&mut self.out, c);
+        self.out.push(32);
+        self.emit_val(res);
+        bytes.push_str(&mut self.out, ", [");
+        self.out.extend_from_slice(pname);
+        self.out.push(93);
+        self.end();
+    }
+
+    // Stores IR operand `o` of IR type `t` into `.param` symbol `pname`.
+    pub fn store_to_param(&mut self, o: usize, t: u32, pname: &[u8]) {
+        let rc = regs.class_of(self.m, t);
+        if regs.is_reg(rc) {
+            let c = vtypes.classify(self.m, t);
+            if rc == regs.PRED {
+                let p = self.pred_of(o);
+                let tmp = self.r.fresh(regs.B16);
+                self.op("selp.b16 ");
+                self.emit_reg(regs.B16, tmp);
+                bytes.push_str(&mut self.out, ", 1, 0, ");
+                self.emit_reg(regs.PRED, p);
+                self.end();
+                self.op("st.param.u8 [");
+                self.out.extend_from_slice(pname);
+                bytes.push_str(&mut self.out, "], ");
+                self.emit_reg(regs.B16, tmp);
+                self.end();
+                return;
+            }
+            let vr = self.reg_of(o, c, rc);
+            self.op("st.param");
+            push_mem(&mut self.out, c);
+            bytes.push_str(&mut self.out, " [");
+            self.out.extend_from_slice(pname);
+            bytes.push_str(&mut self.out, "], ");
+            self.emit_reg(rc, vr);
+            self.end();
+            return;
+        }
+        if !regs.is_agg_type(self.m, self.l, t) {
+            self.fail("store_to_param: unsupported type");
+            return;
+        }
+        let sz = self.l.size(t);
+        if sz == 0 { return; }
+        let al = self.l.alignment(t);
+        let okind = self.m.opnd_kind.as_slice()[o];
+        if okind == model.O_STR {
+            let (p_reg, len) = self.str_ptr_len(self.m.opnd_id.as_slice()[o]);
+            if self.failed() { return; }
+            let len_reg = self.r.fresh(regs.B64);
+            self.op("mov.u64 ");
+            self.emit_reg(regs.B64, len_reg);
+            self.sep();
+            bytes.push_u64(&mut self.out, len);
+            self.end();
+            self.op("st.param.u64 [");
+            self.out.extend_from_slice(pname);
+            bytes.push_str(&mut self.out, "], ");
+            self.emit_reg(regs.B64, p_reg);
+            self.end();
+            self.op("st.param.u64 [");
+            self.out.extend_from_slice(pname);
+            bytes.push_str(&mut self.out, "+8], ");
+            self.emit_reg(regs.B64, len_reg);
+            self.end();
+            return;
+        }
+        if okind == model.O_FUNC {
+            let g = self.m.opnd_id.as_slice()[o];
+            let c_reg = self.r.fresh(regs.B64);
+            let e_reg = self.r.fresh(regs.B64);
+            self.op("mov.u64 ");
+            self.emit_reg(regs.B64, c_reg);
+            self.sep();
+            push_fn_val_name(self.m, self.need_thunk, g, &mut self.out);
+            self.end();
+            self.op("mov.u64 ");
+            self.emit_reg(regs.B64, e_reg);
+            bytes.push_str(&mut self.out, ", 0");
+            self.end();
+            self.op("st.param.u64 [");
+            self.out.extend_from_slice(pname);
+            bytes.push_str(&mut self.out, "], ");
+            self.emit_reg(regs.B64, c_reg);
+            self.end();
+            self.op("st.param.u64 [");
+            self.out.extend_from_slice(pname);
+            bytes.push_str(&mut self.out, "+8], ");
+            self.emit_reg(regs.B64, e_reg);
+            self.end();
+            return;
+        }
+        if okind == model.O_CONST {
+            let (ck, chi, clo) = self.konst_i128(o);
+            if ck == model.C_INT && chi == 0 && clo == 0 {
+                let mut off: u64 = 0;
+                while off < sz {
+                    let w = copy_step(sz - off, off, al);
+                    let wrc = width_reg(w);
+                    let z = self.r.fresh(wrc);
+                    self.op("mov");
+                    bytes.push_str(&mut self.out, regs.reg_type(wrc));
+                    self.out.push(32);
+                    self.emit_reg(wrc, z);
+                    bytes.push_str(&mut self.out, ", 0");
+                    self.end();
+                    self.op("st.param");
+                    push_uwidth(&mut self.out, w);
+                    bytes.push_str(&mut self.out, " [");
+                    self.out.extend_from_slice(pname);
+                    if off > 0 {
+                        self.out.push(43);
+                        bytes.push_u64(&mut self.out, off);
+                    }
+                    bytes.push_str(&mut self.out, "], ");
+                    self.emit_reg(wrc, z);
+                    self.end();
+                    off = off + w;
+                }
+                return;
+            }
+            self.fail("store_to_param: unsupported aggregate constant");
+            return;
+        }
+        if okind != model.O_VALUE {
+            self.fail("store_to_param: aggregate operand must be a value");
+            return;
+        }
+        let src_id = self.agg_local(self.m.opnd_id.as_slice()[o]);
+        if src_id == NONE { return; }
+        let mut off: u64 = 0;
+        while off < sz {
+            let w = copy_step(sz - off, off, al);
+            let wrc = width_reg(w);
+            let tmp = self.r.fresh(wrc);
+            self.op("ld.local");
+            push_uwidth(&mut self.out, w);
+            self.out.push(32);
+            self.emit_reg(wrc, tmp);
+            bytes.push_str(&mut self.out, ", [");
+            regs.push_local(&mut self.out, src_id);
+            if off > 0 {
+                self.out.push(43);
+                bytes.push_u64(&mut self.out, off);
+            }
+            self.out.push(93);
+            self.end();
+            self.op("st.param");
+            push_uwidth(&mut self.out, w);
+            bytes.push_str(&mut self.out, " [");
+            self.out.extend_from_slice(pname);
+            if off > 0 {
+                self.out.push(43);
+                bytes.push_u64(&mut self.out, off);
+            }
+            bytes.push_str(&mut self.out, "], ");
+            self.emit_reg(wrc, tmp);
+            self.end();
+            off = off + w;
+        }
+    }
+
     // Runs pointer space provenance dataflow and allocates `.local` slots for `slot` instructions.
     pub fn analyze_spaces(&mut self) {
         let m = self.m;
@@ -454,18 +714,19 @@ impl Cx {
                 }
             }
         }
-        // Entry block params default pointers and pointer fields inside aggregates to SP_GLOBAL.
+        // Entry block params: global in kernel mode, any generic space in program mode.
         if nb > 0 {
             let p0 = m.blk_val_lo.as_slice()[blo] as usize;
             let pn0 = m.blk_param_n.as_slice()[blo] as usize;
+            let entry_sp = if self.is_program then SP_ALL else SP_GLOBAL;
             for k in 0..pn0 {
                 let v = p0 + k;
                 let t = m.val_ty.as_slice()[self.vlo + v];
                 let c = vtypes.classify(m, t);
                 if c.k == vtypes.K_PTR {
-                    self.val_sp.as_mut_slice()[v] = SP_GLOBAL;
+                    self.val_sp.as_mut_slice()[v] = entry_sp;
                 } else if !self.is_reg(v as% u32) {
-                    agg_sp.as_mut_slice()[v] = SP_GLOBAL;
+                    agg_sp.as_mut_slice()[v] = entry_sp;
                 }
             }
         }
@@ -511,7 +772,7 @@ impl Cx {
                     }
                     if res == NONE { continue; }
                     let r = res as usize;
-                    if op == ir_text_terminals.IR_T_ADDR_DOT_FIELD || op == ir_text_terminals.IR_T_ADDR_DOT_ELEM || op == ir_text_terminals.IR_T_KW_CAST || op == ir_text_terminals.IR_T_CAST_DOT_WRAP {
+                    if op == ir_text_terminals.IR_T_ADDR_DOT_FIELD || op == ir_text_terminals.IR_T_ADDR_DOT_ENUM_FIELD || op == ir_text_terminals.IR_T_ADDR_DOT_ELEM || op == ir_text_terminals.IR_T_KW_CAST || op == ir_text_terminals.IR_T_CAST_DOT_WRAP {
                         if on >= 1 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
                             let s = m.opnd_id.as_slice()[ol] as usize;
                             let u = vs[s] | ags[s];
@@ -568,7 +829,7 @@ impl Cx {
                                 }
                             }
                         }
-                    } else if op == ir_text_terminals.IR_T_KW_MAKE || op == ir_text_terminals.IR_T_KW_SET || op == ir_text_terminals.IR_T_ENUM_DOT_MAKE {
+                    } else if op == ir_text_terminals.IR_T_KW_MAKE || op == ir_text_terminals.IR_T_KW_SET || op == ir_text_terminals.IR_T_ENUM_DOT_MAKE || op == ir_text_terminals.IR_T_FN_DOT_MAKE {
                         for k in 0..on {
                             if m.opnd_kind.as_slice()[ol + k] == model.O_STR {
                                 if (ags[r] | SP_CONST) != ags[r] {
@@ -633,6 +894,9 @@ impl Cx {
                             }
                         }
                         if loaded_sp == SP_NONE { loaded_sp = SP_GLOBAL; }
+                        if self.is_program && (loaded_sp & (SP_GLOBAL | SP_CONST | SP_SHARED)) != 0 {
+                            loaded_sp = SP_ALL;
+                        }
                         if regs.is_reg(regs.class_of(m, m.ins_ty.as_slice()[i])) {
                             let rc = vtypes.classify(m, m.ins_ty.as_slice()[i]).k;
                             if (rc == vtypes.K_PTR || rc == vtypes.K_INT) && (vs[r] | loaded_sp) != vs[r] {
@@ -643,11 +907,28 @@ impl Cx {
                             ags[r] = ags[r] | loaded_sp;
                             ch = true;
                         }
+                    } else if op == ir_text_terminals.IR_T_KW_CALL || op == ir_text_terminals.IR_T_CALL_DOT_IND {
+                        if self.is_program {
+                            if regs.is_reg(regs.class_of(m, m.ins_ty.as_slice()[i])) {
+                                if vs[r] != SP_ALL {
+                                    vs[r] = SP_ALL;
+                                    ch = true;
+                                }
+                            } else if ags[r] != SP_ALL {
+                                ags[r] = SP_ALL;
+                                ch = true;
+                            }
+                        }
                     } else if op == ir_text_terminals.IR_T_INTR {
                         let nm = m.intr.row(m.ins_intr.as_slice()[i] as usize);
                         if nm.len() >= 9 && (&nm[0..9]).eq(mem.str_bytes("ld_shared")) {
                             if (vs[r] | SP_SHARED) != vs[r] {
                                 vs[r] = vs[r] | SP_SHARED;
+                                ch = true;
+                            }
+                        } else if nm.eq(mem.str_bytes("static_addr")) {
+                            if (vs[r] | SP_GLOBAL) != vs[r] {
+                                vs[r] = vs[r] | SP_GLOBAL;
                                 ch = true;
                             }
                         }
@@ -701,6 +982,10 @@ impl Cx {
             return;
         }
         // Detect if any `load` or `store` sees mixed address spaces.
+        if self.is_program {
+            self.has_mixed = true;
+            return;
+        }
         self.has_mixed = false;
         for b in blo..blo + nb {
             let il = m.blk_ins_lo.as_slice()[b] as usize;
@@ -755,6 +1040,47 @@ pub fn push_name(m: &model.Module, f: usize, out: &mut vec.Vec<u8>) {
             bytes.push_hex(out, b as u64, 2);
         }
     }
+}
+
+// The PTX function symbol name for fn `g` used as a fn value (thunk if an adapter is needed).
+pub fn push_fn_val_name(m: &model.Module, need_thunk: &[bool], g: u32, out: &mut vec.Vec<u8>) {
+    if (g as usize) < need_thunk.len() && need_thunk[g as usize] {
+        bytes.push_str(out, "__stave_thunk_");
+    }
+    push_name(m, g as usize, out);
+}
+
+// Whether type `rt` produces a non-empty return value at a `.func` call boundary.
+pub fn has_ret_val(m: &model.Module, l: &layout.Layouts, rt: u32) -> bool {
+    return rt != model.NONE && !vtypes.is_unit(m, rt) && l.size(rt) > 0;
+}
+
+// Emits the `.param` type prefix (before the param name or `_`) for IR type `t`.
+pub fn push_param_prefix(m: &model.Module, l: &layout.Layouts, t: u32, out: &mut vec.Vec<u8>) {
+    let rc = regs.class_of(m, t);
+    if regs.is_reg(rc) {
+        let c = vtypes.classify(m, t);
+        if c.k == vtypes.K_BOOL {
+            bytes.push_str(out, ".u8");
+        } else {
+            push_mem(out, c);
+        }
+        return;
+    }
+    let al = l.alignment(t);
+    bytes.push_str(out, ".align ");
+    bytes.push_u64(out, if al == 0 then 1u64 else al);
+    bytes.push_str(out, " .b8");
+}
+
+// Emits the `[size]` suffix for non-scalar `.param` declarations of IR type `t`.
+pub fn push_param_suffix(m: &model.Module, l: &layout.Layouts, t: u32, out: &mut vec.Vec<u8>) {
+    let rc = regs.class_of(m, t);
+    if regs.is_reg(rc) { return; }
+    let sz = l.size(t);
+    out.push(91);
+    bytes.push_u64(out, if sz == 0 then 1u64 else sz);
+    out.push(93);
 }
 
 // Int immediate bits b for an op on class c: signed types in decimal with their sign, unsigned
