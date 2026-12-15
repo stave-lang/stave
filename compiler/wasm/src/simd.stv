@@ -285,8 +285,8 @@ fn is_native_v128_no_scratch(m: &model.Module, l: &layout.Layouts, i: usize, vlo
     if op == tk.IR_T_VEC_DOT_LOAD || op == tk.IR_T_VEC_DOT_LOAD_ALIGNED || op == tk.IR_T_VEC_DOT_STORE || op == tk.IR_T_VEC_DOT_STORE_ALIGNED || op == tk.IR_T_VEC_DOT_STORE_STREAM || op == tk.IR_T_VEC_DOT_SPLAT {
         return true;
     }
-    // Per-lane `v128.load*_lane` forms.
-    if op == tk.IR_T_VEC_DOT_LOAD_MASKED || op == tk.IR_T_VEC_DOT_GATHER {
+    // Per-lane `v128.load*_lane` / `v128.store*_lane` forms.
+    if op == tk.IR_T_VEC_DOT_LOAD_MASKED || op == tk.IR_T_VEC_DOT_GATHER || op == tk.IR_T_VEC_DOT_STORE_MASKED || op == tk.IR_T_VEC_DOT_SCATTER {
         return true;
     }
     if op == tk.IR_T_VEC_DOT_ADD || op == tk.IR_T_VEC_DOT_SUB || op == tk.IR_T_VEC_DOT_MUL || op == tk.IR_T_VEC_DOT_DIV || op == tk.IR_T_VEC_DOT_COPYSIGN || op == tk.IR_T_VEC_DOT_MIN || op == tk.IR_T_VEC_DOT_MAX || op == tk.IR_T_VEC_DOT_MIN_NUM || op == tk.IR_T_VEC_DOT_MAX_NUM || op == tk.IR_T_VEC_DOT_MIN_X86 || op == tk.IR_T_VEC_DOT_MAX_X86 {
@@ -3653,6 +3653,23 @@ fn emit_vec_store(cx: &mut isel.Cx, op: u16, ol: usize) {
         check_masked_bounds(cx, mkind, len_loc, arr_len, idx64, bits, is_i64);
         let base_disp: u32 = if mkind == VM_ARRAY then len_or_disp else 0u32;
         let dst32 = push_mem_addr32(cx, mkind == VM_SLICE_VAL || mkind == VM_SLICE_SCR, base_or_fat, base_disp, idx64, sh.w);
+        if v128_ok(cx, sh) {
+            let val_v = cx.scratch_v128();
+            push_vec_v128(cx, ol + 2, vt, sh);
+            cx.local_set(val_v);
+            push_mask_nonzero(cx, bits, is_i64);
+            cx.begin_block(isel.OP_IF);
+            for j in 0..sh.k {
+                push_mask_lane_test(cx, bits, is_i64, j);
+                cx.begin_block(isel.OP_IF);
+                cx.local_get(dst32);
+                cx.local_get(val_v);
+                emit_lane_store(cx, sh.w, mem_align_log2(sh.w), j * sh.w, j as% u8);
+                cx.end_block();
+            }
+            cx.end_block();
+            return;
+        }
         let val32 = vec_addr32(cx, ol + 2, vt, 64);
         push_mask_nonzero(cx, bits, is_i64);
         cx.begin_block(isel.OP_IF);
@@ -3672,6 +3689,13 @@ fn emit_vec_store(cx: &mut isel.Cx, op: u16, ol: usize) {
         push_v128(cx, ol + 2, vt);
         let aligned = op == tk.IR_T_VEC_DOT_STORE_ALIGNED || op == tk.IR_T_VEC_DOT_STORE_STREAM;
         cx.v128_memarg(FD_V128_STORE, if aligned then 4u32 else 0u32, disp);
+        return;
+    }
+    if is_narrow_v128(cx, sh) {
+        let disp = push_vec_mem_addr_stack(cx, mkind, base_or_fat, len_or_disp, arr_len, ol + 1, sh.w, sh.k, true);
+        push_vec_v128(cx, ol + 2, vt, sh);
+        let aligned = op == tk.IR_T_VEC_DOT_STORE_ALIGNED || op == tk.IR_T_VEC_DOT_STORE_STREAM;
+        emit_lane_store(cx, sh.size, if aligned then 4u32 else 0u32, disp, 0);
         return;
     }
     let dst32 = cx.scratch_i32();
@@ -3741,6 +3765,27 @@ fn emit_vec_scatter(cx: &mut isel.Cx, ol: usize) {
     let len_loc = if mkind == VM_SLICE_VAL then (base_or_fat + 1) else len_or_disp;
     let base_is_64 = mkind == VM_SLICE_VAL || mkind == VM_SLICE_SCR;
     let base_disp: u32 = if mkind == VM_ARRAY then len_or_disp else 0u32;
+    if v128_ok(cx, sh) && v128_ok(cx, is_sh) {
+        let idx_v = cx.scratch_v128();
+        push_vec_v128(cx, ol + 1, it, is_sh);
+        cx.local_set(idx_v);
+        let val_v = cx.scratch_v128();
+        push_vec_v128(cx, ol + 2, vt, sh);
+        cx.local_set(val_v);
+        let iv = cx.scratch_i64();
+        for j in 0..sh.k {
+            push_index_lane_i64(cx, idx_v, is_sh.w, j);
+            cx.local_tee(iv);
+            if mkind == VM_ARRAY { cx.i64_const(arr_len as% i64); } else { cx.local_get(len_loc); }
+            cx.op(isel.OP_I64_GE_U);
+            cx.trap_if_nz(isel.PK_BOUNDS);
+            let elem32 = push_mem_addr32(cx, base_is_64, base_or_fat, base_disp, iv, sh.w);
+            cx.local_get(elem32);
+            cx.local_get(val_v);
+            emit_lane_store(cx, sh.w, mem_align_log2(sh.w), 0, j as% u8);
+        }
+        return;
+    }
     let idx32 = vec_addr32(cx, ol + 1, it, 0);
     let val32 = vec_addr32(cx, ol + 2, vt, 64);
     for j in 0..sh.k {
