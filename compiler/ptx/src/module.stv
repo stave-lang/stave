@@ -51,6 +51,8 @@ fn scan_program_fn_uses(
     m: &model.Module,
     fs: &[usize],
     need_thunk: &mut [bool],
+    main_addr_used: &mut bool,
+    site_table_used: &mut bool,
 ) -> Result<(), vec.Vec<u8>> {
     for k in 0..fs.len() {
         let f = fs[k];
@@ -61,6 +63,14 @@ fn scan_program_fn_uses(
             let ih = il + m.blk_ins_n.as_slice()[b] as usize;
             for i in il..ih {
                 let op = m.ins_op.as_slice()[i];
+                if op == ir_text_terminals.IR_T_INTR {
+                    let intr_id = m.ins_intr.as_slice()[i] as usize;
+                    if intr_id < m.intr.rows() {
+                        let nm = m.intr.row(intr_id);
+                        if nm.eq(mem.str_bytes("main_addr")) { *main_addr_used = true; }
+                        if nm.eq(mem.str_bytes("site_table")) { *site_table_used = true; }
+                    }
+                }
                 let ol = m.ins_opnd_lo.as_slice()[i] as usize;
                 let on = m.ins_opnd_n.as_slice()[i] as usize;
                 for j in 0..on {
@@ -350,6 +360,95 @@ fn emit_statics(
     return Result.Ok(());
 }
 
+fn emit_const_bytes_sym(prefix: &str, id: usize, data: &[u8], out: &mut vec.Vec<u8>) {
+    bytes.push_str(out, "\t.const .align 1 .b8 ");
+    bytes.push_str(out, prefix);
+    bytes.push_u64(out, id as u64);
+    out.push(91);
+    bytes.push_u64(out, data.len() as u64);
+    bytes.push_str(out, "] = {");
+    for k in 0..data.len() {
+        if k > 0 { bytes.push_str(out, ", "); }
+        bytes.push_u64(out, data[k] as u64);
+    }
+    bytes.push_str(out, "};\n");
+}
+
+fn emit_site_table(m: &model.Module, out: &mut vec.Vec<u8>) {
+    let n = m.site_line.len();
+    if n == 0 { return; }
+    let mut ids = vec.Vec::<u32>.with_capacity(n);
+    for r in 0..n {
+        ids.push(r as% u32);
+    }
+    let first_file = link.first_equal(&m.site_file, ids.as_slice());
+    let first_fn = link.first_equal(&m.site_fn, ids.as_slice());
+    let mut file_sym = col.filled(n, idx.NONE);
+    let mut fn_sym = col.filled(n, idx.NONE);
+    let mut next_file: usize = 0;
+    let mut next_fn: usize = 0;
+    for r in 0..n {
+        let fb = m.site_file.row(r);
+        if fb.len() > 0 {
+            let j = first_file.as_slice()[r] as usize;
+            if j == r {
+                file_sym.as_mut_slice()[r] = next_file as% u32;
+                emit_const_bytes_sym("__stave_sfile_", next_file, fb, out);
+                next_file = next_file + 1;
+            } else {
+                let prev = file_sym.as_slice()[j];
+                file_sym.as_mut_slice()[r] = prev;
+            }
+        }
+        let nb = m.site_fn.row(r);
+        if nb.len() > 0 {
+            let j = first_fn.as_slice()[r] as usize;
+            if j == r {
+                fn_sym.as_mut_slice()[r] = next_fn as% u32;
+                emit_const_bytes_sym("__stave_sfn_", next_fn, nb, out);
+                next_fn = next_fn + 1;
+            } else {
+                let prev = fn_sym.as_slice()[j];
+                fn_sym.as_mut_slice()[r] = prev;
+            }
+        }
+    }
+    let words = 1 + 4 * n;
+    bytes.push_str(out, "\t.global .align 8 .u64 __stave_site_table[");
+    bytes.push_u64(out, words as u64);
+    bytes.push_str(out, "] = {");
+    bytes.push_u64(out, n as u64);
+    for r in 0..n {
+        bytes.push_str(out, ", ");
+        let fs = file_sym.as_slice()[r];
+        if fs == idx.NONE {
+            out.push(48);
+        } else {
+            bytes.push_str(out, "generic(__stave_sfile_");
+            bytes.push_u64(out, fs as u64);
+            out.push(41);
+        }
+        bytes.push_str(out, ", ");
+        let flen = m.site_file.row(r).len() as u64;
+        let line = m.site_line.as_slice()[r] as u64;
+        bytes.push_u64(out, (line << 32) | flen);
+        bytes.push_str(out, ", ");
+        let ns = fn_sym.as_slice()[r];
+        if ns == idx.NONE {
+            out.push(48);
+        } else {
+            bytes.push_str(out, "generic(__stave_sfn_");
+            bytes.push_u64(out, ns as u64);
+            out.push(41);
+        }
+        bytes.push_str(out, ", ");
+        let nlen = m.site_fn.row(r).len() as u64;
+        let col_v = m.site_col.as_slice()[r] as u64;
+        bytes.push_u64(out, (col_v << 32) | nlen);
+    }
+    bytes.push_str(out, "};\n");
+}
+
 fn emit_program(
     m: &model.Module,
     l: &layout.Layouts,
@@ -363,9 +462,14 @@ fn emit_program(
         if names.row(k).eq(mem.str_bytes("__stave_rt")) {
             return Result.Err(fn_err(m, fs[k], "PTX entry name `__stave_rt` is reserved"));
         }
+        if names.row(k).eq(mem.str_bytes("__stave_main")) {
+            return Result.Err(fn_err(m, fs[k], "PTX symbol name `__stave_main` is reserved"));
+        }
     }
     let mut need_thunk = col.filled(m.fns(), false);
-    scan_program_fn_uses(m, fs, need_thunk.as_mut_slice())?;
+    let mut main_addr_used = false;
+    let mut site_table_used = false;
+    scan_program_fn_uses(m, fs, need_thunk.as_mut_slice(), &mut main_addr_used, &mut site_table_used)?;
     let (rt_entry_fn, trap_fn) = find_special_fns(m, l)?;
 
     let mut str_used = col.filled(m.strs.rows(), false);
@@ -412,13 +516,20 @@ fn emit_program(
             }
         }
     }
+    if main_addr_used {
+        func.emit_main_stub(m, l, &mut decl_buf, &mut def_buf)?;
+    }
 
     let mut static_buf = vec.Vec::<u8>.new();
     emit_statics(m, l, str_used.as_mut_slice(), str_ref_used.as_mut_slice(), &mut static_buf)?;
+    let mut site_buf = vec.Vec::<u8>.new();
+    if site_table_used {
+        emit_site_table(m, &mut site_buf);
+    }
 
     let mut text = vec.Vec::<u8>.new();
     profile.header(p, &mut text);
-    if rt_smem_used || str_used.len() > 0 || static_buf.len() > 0 {
+    if rt_smem_used || str_used.len() > 0 || static_buf.len() > 0 || site_buf.len() > 0 {
         text.push(10);
     }
     if rt_smem_used {
@@ -426,6 +537,7 @@ fn emit_program(
     }
     func.emit_str_decls(m, str_used.as_slice(), str_ref_used.as_slice(), &mut text);
     text.extend_from_slice(static_buf.as_slice());
+    text.extend_from_slice(site_buf.as_slice());
     if decl_buf.len() > 0 {
         text.push(10);
         text.extend_from_slice(decl_buf.as_slice());

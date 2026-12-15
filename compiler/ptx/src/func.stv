@@ -381,6 +381,77 @@ pub fn emit_thunk(m: &model.Module, l: &layout.Layouts, f: usize, decl_out: &mut
     return Result.Ok(());
 }
 
+// Emits `__stave_main(.param .u64 arg, .param .u64 env) -> .param .u64 ret` forwarding to `m.main`.
+pub fn emit_main_stub(m: &model.Module, l: &layout.Layouts, decl_out: &mut vec.Vec<u8>, def_out: &mut vec.Vec<u8>) -> Result<(), vec.Vec<u8>> {
+    if m.main == model.NONE || (m.main as usize) >= m.fns() || !m.has_body(m.main as usize) {
+        return Result.Ok(());
+    }
+    let mf = m.main as usize;
+    let mut why = vec.Vec::<u8>.new();
+    if m.fn_params.row(mf).len() != 0 {
+        bytes.push_str(&mut why, "main must take no parameters");
+        return Result.Err(why);
+    }
+    let rt = m.fn_ret.as_slice()[mf];
+    let has_ret = cx.has_ret_val(m, l, rt);
+    let mut c = vtypes.cls_of(vtypes.K_OTHER);
+    if has_ret {
+        c = vtypes.classify(m, rt);
+        if c.k != vtypes.K_INT || (c.bits != 8 && c.bits != 16 && c.bits != 32 && c.bits != 64) {
+            bytes.push_str(&mut why, "main must return unit or an integer");
+            return Result.Err(why);
+        }
+    }
+    let sig = ".func (.param .u64 __stave_main_ret_0) __stave_main(.param .u64 __stave_main_param_0, .param .u64 __stave_main_env)";
+    bytes.push_str(decl_out, sig);
+    bytes.push_str(decl_out, ";\n");
+    bytes.push_str(def_out, "\n");
+    bytes.push_str(def_out, sig);
+    bytes.push_str(def_out, "\n{\n\t.reg .b64 %rd<1>;\n");
+    if has_ret && c.bits == 32 {
+        bytes.push_str(def_out, "\t.reg .b32 %r<1>;\n");
+    } else if has_ret && (c.bits == 8 || c.bits == 16) {
+        bytes.push_str(def_out, "\t.reg .b16 %rs<1>;\n");
+    }
+    bytes.push_str(def_out, "\t{\n");
+    if has_ret {
+        bytes.push_str(def_out, "\t\t.param ");
+        cx.push_param_prefix(m, l, rt, true, def_out);
+        bytes.push_str(def_out, " __rt_r");
+        cx.push_param_suffix(m, l, rt, true, def_out);
+        bytes.push_str(def_out, ";\n\t\tcall (__rt_r), ");
+    } else {
+        bytes.push_str(def_out, "\t\tcall ");
+    }
+    cx.push_name(m, mf, def_out);
+    bytes.push_str(def_out, ", ();\n");
+    if !has_ret {
+        bytes.push_str(def_out, "\t}\n\tmov.u64 %rd0, 0;\n");
+    } else if c.bits == 64 {
+        bytes.push_str(def_out, "\t\tld.param.");
+        bytes.push_str(def_out, if c.signed then "s64" else "u64");
+        bytes.push_str(def_out, " %rd0, [__rt_r];\n\t}\n");
+    } else if c.bits == 32 {
+        bytes.push_str(def_out, "\t\tld.param.");
+        bytes.push_str(def_out, if c.signed then "s32" else "u32");
+        bytes.push_str(def_out, " %r0, [__rt_r];\n\t}\n\tcvt.");
+        bytes.push_str(def_out, if c.signed then "s64.s32" else "u64.u32");
+        bytes.push_str(def_out, " %rd0, %r0;\n");
+    } else {
+        bytes.push_str(def_out, "\t\tld.param.");
+        if c.bits == 8 {
+            bytes.push_str(def_out, if c.signed then "s8" else "u8");
+        } else {
+            bytes.push_str(def_out, if c.signed then "s16" else "u16");
+        }
+        bytes.push_str(def_out, " %rs0, [__rt_r];\n\t}\n\tcvt.");
+        bytes.push_str(def_out, if c.signed then "s64.s16" else "u64.u16");
+        bytes.push_str(def_out, " %rd0, %rs0;\n");
+    }
+    bytes.push_str(def_out, "\tst.param.u64 [__stave_main_ret_0], %rd0;\n\tret;\n}\n");
+    return Result.Ok(());
+}
+
 // Emits the program entry kernel `.visible .entry __stave_rt(.param .u64 ctl)`.
 pub fn emit_rt_entry(m: &model.Module, l: &layout.Layouts, rt_entry_fn: u32, out: &mut vec.Vec<u8>) {
     bytes.push_str(out, ".visible .entry __stave_rt(\n\t.param .u64 __stave_rt_param_ctl\n)\n{\n");

@@ -1299,3 +1299,53 @@ test fn program_escaped_local_slot_provenance() {
     debug.assert(has(s2, "isspacep.local ") && has(s2, "$L__LDL_") && has(s2, "ld.global.u32 "), "call.ind, aggregate, store-value, and fn.make-escaped .local slots dispatch across spaces");
     debug.assert(find(s2, "isspacep.local ") < find(s2, "ld.local.u32 "), "isspacep.local guard precedes ld.local.u32 for all escaped .local slot dereferences");
 }
+
+test fn program_intrinsics_and_duplicate_paths() {
+    let t = ptx(&[
+        "type t0 int u size",
+        "type t1 int s 32",
+        "type t2 int u 32",
+        "site 0 \"a.stv\" 10 3 main.main",
+        "main @0",
+        "fn @0 main.main() -> t1 {",
+        "b0():",
+        "  %0 = intrinsic.pc_table t0",
+        "  %1 = intrinsic.main_addr t0",
+        "  %2 = intrinsic.site_table t0",
+        "  %3 = call t2 @1 1",
+        "  %4 = call t2 @2 2",
+        "  %5 = add.wrap t2 %3 %4",
+        "  %6 = cast.wrap t1 %5",
+        "  ret %6",
+        "}",
+        "fn @1 main.dup(t2) -> t2 {",
+        "b0(%0: t2):",
+        "  ret %0",
+        "}",
+        "fn @2 main.dup(t2) -> t2 {",
+        "b0(%0: t2):",
+        "  %1 = add.wrap t2 %0 1",
+        "  ret %1",
+        "}",
+    ]);
+    let s = t.as_slice();
+    debug.assert(has(s, ", 0;\n"), "pc_table lowers to 0");
+    debug.assert(has(s, ", __stave_main;\n"), "main_addr lowers to __stave_main");
+    debug.assert(has(s, "cvta.global.u64 ") && has(s, ", __stave_site_table;\n"), "site_table lowers to __stave_site_table");
+    debug.assert(has(s, ".const .align 1 .b8 __stave_sfile_0[5] = {97, 46, 115, 116, 118};"), "site table emits file constant");
+    debug.assert(has(s, ".global .align 8 .u64 __stave_site_table[5] = {1, generic(__stave_sfile_0), "), "site table references constant symbols");
+    debug.assert(has(s, "\t\tcall (__rt_r), main$2emain, ();\n\t\tld.param.s32 %r0, [__rt_r];\n\t}\n\tcvt.s64.s32 %rd0, %r0;"), "__stave_main loads __rt_r inside call block");
+    debug.assert(has(s, "main$2edup$$1(") && has(s, "main$2edup$$2("), "program mode disambiguates colliding fn paths");
+
+    let sub8 = ptx(&[
+        "type t0 int s 8",
+        "type t1 int u size",
+        "main @0",
+        "fn @0 main.main() -> t0 {",
+        "b0():",
+        "  %0 = intrinsic.main_addr t1",
+        "  ret -5",
+        "}",
+    ]);
+    debug.assert(has(sub8.as_slice(), "\t\tcall (__rt_r), main$2emain, ();\n\t\tld.param.s8 %rs0, [__rt_r];\n\t}\n\tcvt.s64.s16 %rd0, %rs0;"), "__stave_main handles i8 return inside call block");
+}

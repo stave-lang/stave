@@ -28,6 +28,7 @@ import modules;
 import paths;
 import sigs;
 import text;
+import ir.bytes;
 import ir.model;
 import ir.types;
 import ir.generated.intrinsic_table;
@@ -434,7 +435,7 @@ impl lw.Lower {
         }
         self.decl = NONE;
         self.has_body = false;
-        m.main = if x.target == 6 then model.NONE else main_fn(x, &*m);
+        m.main = if self.kernel_only then model.NONE else main_fn(x, &*m);
     }
 
     // Job j's path, features, and generic arguments (their keys made), and, when it was not
@@ -823,7 +824,8 @@ impl lw.Lower {
             sym.extend_from_slice(x.nm.tab.text(x.ds.name.as_slice()[d] as usize));
         }
         if sf & sigs.SF_VARIADIC != 0 { flags = flags | model.F_VARIADIC; }
-        let kn = x.kn.row_of(d as% u32);
+        let kn0 = x.kn.row_of(d as% u32);
+        let kn = if kn0 != NONE && bytes.is_gpu_target(x.target) && x.kn.kt.path(kn0 as usize).eq(mem.str_bytes("runtime.start.entry")) then NONE else kn0;
         if kn != NONE {
             flags = flags | model.F_KNOWN;
             if x.kn.kt.report.as_slice()[kn as usize] { flags = flags | model.F_ALTSTACK; }

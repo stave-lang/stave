@@ -482,7 +482,7 @@ impl lw.Lower {
     }
 
     fn trace_save(&mut self, x: &lw.In) -> (bool, u64, u32) {
-        if x.target == 6 { return (true, lw.NO, NONE); }
+        if self.kernel_only { return (true, lw.NO, NONE); }
         let save = x.kn.errtrace_save;
         let restore = x.kn.errtrace_restore;
         if save == NONE || restore == NONE || !self.open() { return (true, lw.NO, NONE); }
@@ -503,7 +503,7 @@ impl lw.Lower {
     }
 
     fn trace_restore(&mut self, x: &lw.In, p: u64, trace: u32) {
-        if x.target == 6 { return; }
+        if self.kernel_only { return; }
         let restore = x.kn.errtrace_restore;
         if restore == NONE || !self.open() { return; }
         let empty = vec.Vec::<u32>.new();
@@ -519,7 +519,7 @@ impl lw.Lower {
     }
 
     fn contract_fail(&mut self, x: &lw.In, cl: u32, e: u32, at: u32) {
-        if x.target == 6 {
+        if self.kernel_only {
             let first = x.tree.tok.as_slice()[e as usize];
             let here = self.site(x, first);
             let saved = self.f.b.site;

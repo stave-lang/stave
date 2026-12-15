@@ -3387,6 +3387,60 @@ fn emit_shared_addr_op(s: &mut cx.Cx, op: &str, res: u32, ol: usize, on: usize) 
 
 fn ptx_program_intrinsic(s: &mut cx.Cx, i: usize, res: u32, ty: u32, ol: usize, on: usize, nm: &[u8]) -> bool {
     let _ = (i, ty);
+    if nm.eq(mem.str_bytes("cpu_baseline")) {
+        if on != 0 || res == cx.NONE {
+            s.fail("cpu_baseline: 0 operands and result");
+            return true;
+        }
+        s.op("mov.u64 ");
+        s.emit_val(res);
+        bytes.push_str(&mut s.out, ", 8388608");
+        s.end();
+        return true;
+    }
+    if nm.eq(mem.str_bytes("pc_table")) {
+        if on != 0 || res == cx.NONE {
+            s.fail("pc_table: 0 operands and result");
+            return true;
+        }
+        s.op("mov.u64 ");
+        s.emit_val(res);
+        bytes.push_str(&mut s.out, ", 0");
+        s.end();
+        return true;
+    }
+    if nm.eq(mem.str_bytes("main_addr")) {
+        if on != 0 || res == cx.NONE {
+            s.fail("main_addr: 0 operands and result");
+            return true;
+        }
+        s.op("mov.u64 ");
+        s.emit_val(res);
+        if s.m.main != model.NONE && (s.m.main as usize) < s.m.fns() && s.m.has_body(s.m.main as usize) {
+            bytes.push_str(&mut s.out, ", __stave_main");
+        } else {
+            bytes.push_str(&mut s.out, ", 0");
+        }
+        s.end();
+        return true;
+    }
+    if nm.eq(mem.str_bytes("site_table")) {
+        if on != 0 || res == cx.NONE {
+            s.fail("site_table: 0 operands and result");
+            return true;
+        }
+        if s.m.site_line.len() == 0 {
+            s.op("mov.u64 ");
+            s.emit_val(res);
+            bytes.push_str(&mut s.out, ", 0");
+        } else {
+            s.op("cvta.global.u64 ");
+            s.emit_val(res);
+            bytes.push_str(&mut s.out, ", __stave_site_table");
+        }
+        s.end();
+        return true;
+    }
     if nm.eq(mem.str_bytes("static_addr")) {
         if on != 1 || res == cx.NONE {
             s.fail("static_addr: 1 operand and result");

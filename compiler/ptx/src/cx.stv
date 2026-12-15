@@ -1118,7 +1118,8 @@ pub fn push_uwidth(out: &mut vec.Vec<u8>, w: u64) {
 }
 
 // The PTX name of fn f: its path with every byte outside `[A-Za-z0-9_]` written `$` and two hex
-// digits, so distinct paths stay distinct.
+// digits, so distinct paths stay distinct. In program mode, colliding paths (such as generic
+// instantiations) are disambiguated with `$$<f>`.
 pub fn push_name(m: &model.Module, f: usize, out: &mut vec.Vec<u8>) {
     let p = m.fn_path.row(f);
     for k in 0..p.len() {
@@ -1128,6 +1129,16 @@ pub fn push_name(m: &model.Module, f: usize, out: &mut vec.Vec<u8>) {
         } else {
             out.push(36);
             bytes.push_hex(out, b as u64, 2);
+        }
+    }
+    if m.main != model.NONE {
+        let nf = m.fns();
+        for g in 0..nf {
+            if g != f && m.has_body(g) && m.fn_path.row(g).eq(p) {
+                bytes.push_str(out, "$$");
+                bytes.push_u64(out, f as u64);
+                break;
+            }
         }
     }
 }

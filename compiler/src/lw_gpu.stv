@@ -303,6 +303,7 @@ pub fn compile_all(
         return Result.Err(e);
     }
     let gpu_base = features.baseline(gpu_target);
+    lo.kernel_only = true;
 
     for ki in 0..kernels.len() {
         let kdecl = kernels[ki];
@@ -313,6 +314,7 @@ pub fn compile_all(
             push_msg(&mut e, "kernel ");
             e.extend_from_slice(kname);
             push_msg(&mut e, ": no callgraph node");
+            lo.kernel_only = false;
             return Result.Err(e);
         }
         let is_2d = (kdecl as usize) < sg.gpu.witness_kind.len() && sg.gpu.witness_kind.as_slice()[kdecl as usize] == gpu_types.WIT_2D;
@@ -327,6 +329,7 @@ pub fn compile_all(
             e.extend_from_slice(kname);
             push_msg(&mut e, ": ");
             e.extend_from_slice(sub.err_msg.as_slice());
+            lo.kernel_only = false;
             return Result.Err(e);
         }
 
@@ -339,6 +342,7 @@ pub fn compile_all(
             push_msg(&mut e, "kernel ");
             e.extend_from_slice(kname);
             push_msg(&mut e, ": invalid thread witness parameter");
+            lo.kernel_only = false;
             return Result.Err(e);
         }
         let r1 = canon.canon_remap(&mut km);
@@ -357,6 +361,7 @@ pub fn compile_all(
                 e.extend_from_slice(kname);
                 push_msg(&mut e, ": ");
                 e.extend_from_slice(msg.as_slice());
+                lo.kernel_only = false;
                 return Result.Err(e);
             }
         }
@@ -393,6 +398,7 @@ pub fn compile_all(
             push_msg(&mut e, "kernel ");
             e.extend_from_slice(kname);
             push_msg(&mut e, ": unresolved device call after inlining");
+            lo.kernel_only = false;
             return Result.Err(e);
         }
 
@@ -417,6 +423,7 @@ pub fn compile_all(
                 e.extend_from_slice(kname);
                 push_msg(&mut e, ": PTX emit: ");
                 e.extend_from_slice(why.as_slice());
+                lo.kernel_only = false;
                 return Result.Err(e);
             }
         }
@@ -461,6 +468,7 @@ pub fn compile_all(
         data.site_lo.push(slo);
         data.site_n.push(ns as% u32);
     }
+    lo.kernel_only = false;
     return Result.Ok(data);
 }
 

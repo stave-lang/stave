@@ -543,6 +543,7 @@ pub fn discover_bytes(root: &[u8], std_dir: &str, runtime_dir: &str, t: &Target)
     let mut queue = vec.Vec::<u32>.new();
     let cwd = working_dir();
     let root_lossy = text.lossy_str(root);
+    let mut root_is_shim = false;
     if paths.has_extension_bytes(root, "stv") && is_file_bytes(root) {
         l.name.push(string.String.from_str("main"));
         let pdir_b = paths.parent_bytes(root);
@@ -566,7 +567,12 @@ pub fn discover_bytes(root: &[u8], std_dir: &str, runtime_dir: &str, t: &Target)
         l.f_abs_raw.push_row(root);
         l.f_mod.push(string.String.from_str("main"));
     } else {
-        queue.push(l.add_package(root, dir_key(root_lossy.as_str(), cwd.as_str()), false, true, t));
+        let root_key = dir_key(root_lossy.as_str(), cwd.as_str());
+        let std_parent = paths.parent(std_dir);
+        let shim_key = dir_key(paths.join(std_parent.as_str(), "runtime-gpu/shim").as_str(), cwd.as_str());
+        root_is_shim = text.eq(root_key.as_bytes(), shim_key.as_bytes());
+        let has_src = is_dir(paths.join(root_lossy.as_str(), "src").as_str());
+        queue.push(l.add_package(root, root_key, root_is_shim && !has_src, true, t));
     }
     let s = l.add_package(mem.str_bytes(std_dir), dir_key(std_dir, cwd.as_str()), true, false, t);
     *l.name.get_mut(s as usize) = string.String.from_str("std");
@@ -616,6 +622,9 @@ pub fn discover_bytes(root: &[u8], std_dir: &str, runtime_dir: &str, t: &Target)
             l.bind(p as% u32, d.name.as_str(), id);
         }
     }
+    if root_is_shim {
+        *l.builtin.get_mut(0) = true;
+    }
     // a package that is not built in may not take a built-in package's name either
     for p in 0..l.name.len() {
         let mi = *l.man_of.get_ref(p);
@@ -625,7 +634,7 @@ pub fn discover_bytes(root: &[u8], std_dir: &str, runtime_dir: &str, t: &Target)
         }
     }
     for p in 0..l.name.len() {
-        if !*l.builtin.get_ref(p) { l.bind(p as% u32, "std", s); }
+        if !*l.builtin.get_ref(p) || (root_is_shim && p == 0) { l.bind(p as% u32, "std", s); }
     }
     let mut out = ordered(&l);
     for m in 0..l.m_pkg.len() {

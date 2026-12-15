@@ -323,7 +323,8 @@ test fn debug_and_release_builds_emit_elf_and_dumps() {
     mo.fl.man_off.push(mo.fl.man_bytes.len() as u64);
     let (is_l, is_s, pn, has_rs, rsz) = files.root_meta(&mo.fl, "app");
     debug.assert(!is_l && !is_s && text.eq_str(pn.as_bytes(), "app") && has_rs && rsz == 16384u64, "root_meta extracts [run] stack");
-    debug.assert(loops_cmd.target_of("gpu-sm86").is_none(), "unsupported target rejected");
+    let gpu_t = loops_cmd.target_of("gpu-sm86").unwrap();
+    debug.assert(text.eq_str(gpu_t.name.as_bytes(), "gpu-sm86") && text.eq_str(gpu_t.alias.as_bytes(), "gpu-sm86"), "gpu-sm86 target");
     debug.assert(text.eq_str(loops_cmd.target_of("aarch64-linux+sve").unwrap().alias.as_bytes(), "aarch64-linux"), "aarch64 alias");
 }
 

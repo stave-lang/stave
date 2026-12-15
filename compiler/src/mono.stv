@@ -255,7 +255,7 @@ impl lw.Lower {
     // in decl order; of either only those with a value (a const or static the evaluator fails
     // on as stage0's has none; one it does not evaluate has one in a program without errors).
     pub fn static_list(&mut self, x: &lw.In) {
-        if x.target == 6 { return; }
+        if self.kernel_only { return; }
         for d in 0..x.ds.decls() {
             let k = x.ds.kind.as_slice()[d];
             if k != decls.DK_STATIC && k != decls.DK_CONST { continue; }
@@ -446,6 +446,15 @@ impl lw.Lower {
                     let s = modules.lookup(&x.nm.tab, mem.str_bytes(wasm_items[k]));
                     let d = if m == NONE || s == NONE then NONE else x.ds.module_item(m, s);
                     if d == NONE || taken.as_slice()[d as usize] || !root_fn(x, &ii, d as usize) { continue; }
+                    fixed.push(d);
+                    taken.as_mut_slice()[d as usize] = true;
+                }
+            }
+            if bytes.is_gpu_target(x.target) && !self.kernel_only {
+                let m = sigs.builtin_module(x.fl, x.md, mem.str_bytes("runtime.gpu.start"));
+                let s = modules.lookup(&x.nm.tab, mem.str_bytes("entry"));
+                let d = if m == NONE || s == NONE then NONE else x.ds.module_item(m, s);
+                if d != NONE && !taken.as_slice()[d as usize] && root_fn(x, &ii, d as usize) {
                     fixed.push(d);
                     taken.as_mut_slice()[d as usize] = true;
                 }
