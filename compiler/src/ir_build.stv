@@ -42,6 +42,7 @@ import std.mem;
 import std.string;
 import std.time;
 import std.vec;
+import ptx.module as ptx_module;
 import wasm.module as wasm_module;
 import x64.cg;
 import x64.module;
@@ -589,6 +590,19 @@ pub fn emit_and_link_full(rm: &model.Module, gpu: &lw_gpu.GpuData, wasm_init: Op
             }
         }
     }
+    if bytes.is_gpu_target(rm.target) {
+        let mut ptx_bytes = vec.Vec::<u8>.new();
+        match ptx_module.emit(rm, &mut ptx_bytes) {
+            Result.Ok(()) => {
+                out.codegen_ns = time.now_ns() - t_start;
+                return Result.Ok(ptx_bytes);
+            }
+            Result.Err(why) => {
+                fmt_cmd.push_refusal(err, "codegen", why.as_slice());
+                return Result.Err(EXIT_USAGE);
+            }
+        }
+    }
     let mut graph: Option<stack.Graph> = Option.None;
     let mut reserve_slots = vec.Vec::<u32>.new();
     if rm.has_stack {
@@ -716,12 +730,13 @@ pub fn compile_loaded(file: &string.String, m: &mut model.Module, base_pass: fn(
         if rc != EXIT_OK { return Result.Err(rc); }
     }
     let is_wasm = bytes.is_wasm_target(m.target);
+    let is_gpu = bytes.is_gpu_target(m.target);
     if m.main == model.NONE && !(is_wasm && has_symbol_export(&*m)) {
         let s = f"{file}:1: error: the file has no `main` line: nothing to build\n";
         err.extend_from_slice(s.as_bytes());
         return Result.Err(EXIT_USER);
     }
-    if m.target > 2 && !is_wasm {
+    if m.target > 2 && !is_wasm && !is_gpu {
         bytes.push_str(err, "stave: target `");
         bytes.push_target(err, m.target);
         bytes.push_str(err, "` is not supported\n");
@@ -791,7 +806,8 @@ pub fn run(base_pass: fn(&string.String, &mut model.Module, &mut vec.Vec<u8>) ->
         }
     }
     let is_wasm = bytes.is_wasm_target(m.target);
-    let mode: u32 = if is_wasm then 420 else 493;
+    let is_gpu = bytes.is_gpu_target(m.target);
+    let mode: u32 = if is_wasm || is_gpu then 420 else 493;
     match compile_loaded(&file, &mut m, base_pass, &mut err) {
         Result.Ok(elf_bytes) => {
             match io.write_file_atomic(out_path.as_str(), elf_bytes.as_slice(), mode) {

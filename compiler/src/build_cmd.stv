@@ -1019,7 +1019,7 @@ fn lower_and_emit(
     let gpu_kernels = mem.replace(&mut lo.gpu_kernels, vec.Vec::<u32>.new());
     let mut gpu_data = lw_gpu.GpuData.empty();
     let mut gpu_ok = true;
-    if done && (cli.is_build || cli.tests) && !cli.emit && gpu_kernels.len() > 0 {
+    if done && (cli.is_build || cli.tests) && !cli.emit && !bytes.is_gpu_target(target_row) && gpu_kernels.len() > 0 {
         match lw_gpu.compile_all(&mut lo, gpu_kernels.as_slice(), kr, cg, &*sg, ds, fl, md, nm, set, toks, cut, tree, c, st, cp, &*m, &kn, x86) {
             Result.Ok(g) => { gpu_data = g; }
             Result.Err(msg) => {
@@ -1092,7 +1092,8 @@ fn lower_and_emit(
         return;
     }
     let is_wasm = bytes.is_wasm_target(target_row);
-    if !x86 && !is_wasm {
+    let is_gpu = bytes.is_gpu_target(target_row);
+    if !x86 && !is_wasm && !is_gpu {
         let tn = cli.target.as_str();
         let why = f"target `{tn}` is not supported for codegen";
         fmt_cmd.push_refusal(ir_err, "codegen", why.as_bytes());
@@ -1113,7 +1114,9 @@ fn lower_and_emit(
         }
         Result.Ok(op) => {
             *out_path = op;
-            stack_section(&mut module, &fn_nodes, cg, &*sg, ds, fl, md, nm, toks, cut, tree, c, &lo, &kn, target_row, has_run, run_stack);
+            if !is_gpu {
+                stack_section(&mut module, &fn_nodes, cg, &*sg, ds, fl, md, nm, toks, cut, tree, c, &lo, &kn, target_row, has_run, run_stack);
+            }
             let mut em = ir_build.Emit.new();
             match ir_build.emit_and_link_full(&module, &gpu_data, wasm_init, wasm_max, ir_err, &mut em) {
                 Result.Ok(eb) => {
@@ -1683,6 +1686,13 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
                 gpu_uniform.check(&mut d, &m, &dg, &cg, &kr, &sg, &ds, &nm, c, &tree, &toks, &cut, &lx, set);
             }
             unsafety.mark(c, gpu_err.as_slice(), tc_facts.B_ERROR);
+            if bytes.is_gpu_target(target_row) {
+                if !dp.fired() && !cg.capped {
+                    ffi_check.gpu_c_diags(&mut d, &cg, &sg, &ds, &md, fl, &nm, &lx, set, &toks, target_row);
+                } else {
+                    ffi_check.gpu_c_decl_diags(&mut d, &sg, &ds, &md, fl, &nm, &lx, set, &toks, target_row);
+                }
+            }
             let (fx, rec_short, lone_short) = recursion.check_all_except(&mut d, &cg, &sg, &ds, &md, &nm, &lx, set, &toks, kr.in_device.as_slice());
             rec_fx = fx;
             // stage0 may report a recursion error this run does not word
@@ -1798,6 +1808,9 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             }
         }
         Option.None => {
+            if !over && bytes.is_gpu_target(target_row) {
+                ffi_check.gpu_c_decl_diags(&mut d, &sg, &ds, &md, fl, &nm, &lx, set, &toks, target_row);
+            }
             if over {
                 stats.mark(dump_stats.S_BORROWCK, &mut clock, 0);
                 if cli.wants(D_FLOW) { flow_out = Option.Some(vec.Vec::<u8>.new()); }
@@ -1870,7 +1883,8 @@ pub fn build_root(cli: &mut Cli, target: &files.Target) -> Result<BuildOut, stri
     let lib = loops_cmd.library_dir()?;
     let std_dir = paths.join(lib.as_str(), "std");
     let runtime_dir = loops_cmd.runtime_dir(lib.as_str(), target);
-    if bytes.is_wasm_target(bytes.target_row(target.name.as_bytes())) && !files.is_dir(runtime_dir.as_str()) {
+    let tr = bytes.target_row(target.name.as_bytes());
+    if (bytes.is_wasm_target(tr) || bytes.is_gpu_target(tr)) && !files.is_dir(runtime_dir.as_str()) {
         return Result.Err(f"missing runtime directory `{runtime_dir}`");
     }
     let t_read = time.now_ns();
@@ -1905,7 +1919,8 @@ pub fn run() -> i32 {
         Result.Ok(res) => {
             let mut code = res.code;
             if code == fmt_cmd.EXIT_OK && res.has_elf {
-                let mode: u32 = if !cli.emit && bytes.is_wasm_target(bytes.target_row(cli.target.as_bytes())) then 420 else 493;
+                let tr = bytes.target_row(cli.target.as_bytes());
+                let mode: u32 = if !cli.emit && (bytes.is_wasm_target(tr) || bytes.is_gpu_target(tr)) then 420 else 493;
                 match io.write_file_atomic(res.out_path.as_str(), res.elf.as_slice(), mode) {
                     Result.Ok(_) => {}
                     Result.Err(e) => {

@@ -15,6 +15,7 @@
 //
 // A verdict is a `V_*` code; the codes ascend in the test order of D6, so the first test a row
 // fails is the smallest failing code of E and L.
+import ir.bytes;
 import ir.features;
 import ir.generated.intrinsic_table;
 import ir.generated.ir_text_terminals;
@@ -383,7 +384,7 @@ impl Facts {
     // intrinsic outside the CPU table fails `gpu`.
     fn callee_tests(&mut self, m: &model.Module, sc: &Scan) {
         let inl = known_items.KNOWN_INLINE;
-        let on_gpu = m.target == 6;
+        let on_gpu = bytes.is_gpu_target(m.target);
         for g in 0..m.fns() {
             let flags = m.fn_flags.as_slice()[g];
             let kn = m.fn_known.as_slice()[g];
@@ -399,7 +400,7 @@ impl Facts {
     // outside the closure of the target baseline and the caller's needs.
     fn caller_tests(&mut self, m: &model.Module) {
         let base = features.baseline(m.target);
-        let on_gpu = m.target == 6;
+        let on_gpu = bytes.is_gpu_target(m.target);
         for r in 0..self.site_f.len() {
             let f = self.site_f.as_slice()[r] as usize;
             let g = self.site_g.as_slice()[r] as usize;
