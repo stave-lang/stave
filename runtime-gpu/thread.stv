@@ -77,7 +77,8 @@ fn fn_words(f: fn()) -> [usize; 2] {
     return unsafe("a fn value is two words, code then environment") *(&f as *const fn() as *const [usize; 2]);
 }
 
-fn run_task(t: *mut queue_core.TaskRecord) {
+pub unsafe("t is a live TaskRecord")
+fn run_queued(t: *mut Thread) {
     let w: [usize; 2] = unsafe("t is a live TaskRecord holding code and env") [(*t).code, (*t).env];
     let f = unsafe("w holds the two words of a fn value") *(&w as *const [usize; 2] as *const fn());
     let saved = errtrace.save();
@@ -89,9 +90,8 @@ fn run_task(t: *mut queue_core.TaskRecord) {
     errtrace.restore(&saved);
 }
 
-pub unsafe("t is a live TaskRecord")
-fn run_queued(t: *mut Thread) {
-    run_task(t);
+fn run_task(t: *mut queue_core.TaskRecord) {
+    unsafe("t is a live TaskRecord") { run_queued(t); }
 }
 
 pub unsafe("f and everything it captures stay valid until join(handle) returns")

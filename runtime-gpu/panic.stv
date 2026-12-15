@@ -42,10 +42,7 @@ const PC_ROW: usize = 16;
 
 pub fn set_user_site(site: u32) {
     let b = state.block();
-    if (b as usize) == 0 {
-        return;
-    }
-    unsafe("b is this thread's block; only this thread uses it") { (*b).user_site = site; }
+    unsafe("state.block() always returns a valid writable Block") { (*b).user_site = site; }
 }
 
 pub fn user_site() -> u32 {

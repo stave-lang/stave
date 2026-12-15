@@ -130,6 +130,23 @@ static mut STATE: State = State.{
     blocks_per_thread: 0,
 };
 
+static mut FALLBACK_BLOCK: Block = Block.{
+    this: 0,
+    thread_id: 0,
+    user_site: NO_SITE,
+    requires_site: 0,
+    origin: NO_SITE,
+    count: 0,
+    ring: [0u32; NRING],
+    alt_top: 0,
+    alt_size: 0,
+    in_signal: 0,
+    use_tls_cache: 0,
+    tls_bins: [0usize; NCLASS],
+    tls_counts: [0u8; NCLASS],
+    gpu_ctx_id: 0,
+};
+
 pub fn get() -> *mut State {
     return unsafe("only the address is taken; callers synchronize per field") &mut STATE as *mut State;
 }
@@ -176,11 +193,15 @@ pub fn block() -> *mut Block {
     }
     let ptr = unsafe("st is STATE; blocks_ptr is release-published during start") ld_acquire_gpu_u64(&(*st).blocks_ptr as *const usize as usize) as usize;
     if ptr == 0 {
-        return 0usize as *mut Block;
+        return unsafe("FALLBACK_BLOCK is static writable fallback storage before blocks are initialized") &mut FALLBACK_BLOCK as *mut Block;
     }
     let cnt = unsafe("blocks_count is immutable once blocks_ptr is published") (*st).blocks_count;
     let per_t = unsafe("blocks_per_thread is immutable once blocks_ptr is published") (*st).blocks_per_thread;
-    return state_core.block_addr_for(tid, main_addr, ptr, cnt, per_t, size_of::<Block>()) as *mut Block;
+    let addr = state_core.block_addr_for(tid, main_addr, ptr, cnt, per_t, size_of::<Block>());
+    if addr == 0 {
+        return unsafe("FALLBACK_BLOCK is static writable fallback storage for threads without a slot") &mut FALLBACK_BLOCK as *mut Block;
+    }
+    return addr as *mut Block;
 }
 
 pub fn tls_block() -> *mut Block {
@@ -189,7 +210,12 @@ pub fn tls_block() -> *mut Block {
     if ready == 0 {
         return 0usize as *mut Block;
     }
-    return block();
+    let b = block();
+    let fb = unsafe("only comparing against the address of FALLBACK_BLOCK") &mut FALLBACK_BLOCK as *mut Block as usize;
+    if (b as usize) == fb {
+        return 0usize as *mut Block;
+    }
+    return b;
 }
 
 pub fn this_thread() -> *mut Block {
