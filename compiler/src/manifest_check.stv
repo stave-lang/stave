@@ -28,6 +28,9 @@ pub const C_BUILTIN_NAME: u8 = 12;
 pub const C_UNREADABLE: u8 = 13;
 pub const C_STACK: u8 = 14;
 pub const C_WASM_VAL: u8 = 15;
+pub const C_GPU_HEAP_MAX: u8 = 16;
+pub const C_GPU_BLOCK: u8 = 17;
+pub const C_GPU_POLL: u8 = 18;
 
 // The registry's name of a case ("" for the base shape). A number that is no case has no name
 // the registry knows, so its row is an internal error, not a diagnostic.
@@ -48,6 +51,9 @@ pub fn case_name(c: u8) -> &str {
     if c == C_UNREADABLE { return "unreadable"; }
     if c == C_STACK { return "stack"; }
     if c == C_WASM_VAL { return ""; }
+    if c == C_GPU_HEAP_MAX { return "heap-max"; }
+    if c == C_GPU_BLOCK { return "block"; }
+    if c == C_GPU_POLL { return "poll"; }
     return "no such case";
 }
 
@@ -207,6 +213,28 @@ pub fn parse_size(s: &[u8]) -> u64 {
     return n << shift;
 }
 
+// A percentage: decimal digits without a leading zero, sign, or space, then `%`, in `1..=100`.
+pub fn parse_percent(s: &[u8]) -> Option<u64> {
+    if s.len() < 2 || s[s.len() - 1] != 37 { return Option.None; }
+    let digits = &s[0..s.len() - 1];
+    if digits.len() == 0 || digits.len() > 3 || digits[0] == 48 { return Option.None; }
+    let mut v: u64 = 0;
+    for k in 0..digits.len() {
+        let c = digits[k];
+        if c < 48 || c > 57 { return Option.None; }
+        v = v * 10 + ((c - 48) as u64);
+    }
+    if v < 1 || v > 100 { return Option.None; }
+    return Option.Some(v);
+}
+
+pub fn parse_i64_entry(d: &manifest.Doc, src: &[u8], e: usize) -> Option<i64> {
+    if d.e_kind.as_slice()[e] != manifest.V_OTHER { return Option.None; }
+    let (lo, hi) = d.value_span(e);
+    if (lo as usize) >= (hi as usize) || (hi as usize) > src.len() { return Option.None; }
+    return manifest.parse_i64(&src[(lo as usize)..(hi as usize)]);
+}
+
 // `stack` of a `[run]` table: a size of at least 4 KiB; E1203 at the value otherwise.
 fn run_stack(d: &manifest.Doc, c: &Ctx, out: &mut Issues, t: u32) {
     match d.find(t, mem.str_bytes("stack")) {
@@ -222,17 +250,56 @@ fn run_stack(d: &manifest.Doc, c: &Ctx, out: &mut Issues, t: u32) {
 }
 
 fn expect_wasm_int(d: &manifest.Doc, c: &Ctx, out: &mut Issues, e: usize) -> Option<i64> {
-    if d.e_kind.as_slice()[e] == manifest.V_OTHER {
-        let (lo, hi) = d.value_span(e);
-        if (lo as usize) < (hi as usize) && (hi as usize) <= c.src.len() {
-            match manifest.parse_i64(&c.src[(lo as usize)..(hi as usize)]) {
-                Option.Some(v) => { return Option.Some(v); }
-                Option.None => {}
-            }
-        }
+    match parse_i64_entry(d, c.src, e) {
+        Option.Some(v) => { return Option.Some(v); }
+        Option.None => {}
     }
     wrong_type(d, c, out, e, "integer");
     return Option.None;
+}
+
+const MIN_GPU_HEAP_MAX: u64 = 64 * 1024 * 1024;
+
+// Validates `[gpu]` entries: `heap_max` (size >= 64 MiB or 1%..=100%), `block` (32..=1024,
+// multiple of 32), `poll` ("adaptive" or "busy"), and rejects unknown keys.
+fn gpu_table(d: &manifest.Doc, c: &Ctx, out: &mut Issues, t: u32) {
+    let es = d.entries(t);
+    for i in 0..es.len() {
+        let e = es.as_slice()[i];
+        let key = d.e_key.get_ref(e).as_slice();
+        if text.eq_str(key, "heap_max") {
+            let mut ok = false;
+            if d.e_kind.as_slice()[e] == manifest.V_STR {
+                let s = d.e_str.get_ref(e).as_slice();
+                ok = parse_size(s) >= MIN_GPU_HEAP_MAX || parse_percent(s).is_some();
+            }
+            if !ok {
+                let (lo, hi) = d.value_span(e);
+                out.add(c.man, 1203, C_GPU_HEAP_MAX, lo, hi, mem.str_bytes("heap_max"), mem.str_bytes(""));
+            }
+        } else if text.eq_str(key, "block") {
+            let ok = match parse_i64_entry(d, c.src, e) {
+                Option.Some(v) => v >= 32 && v <= 1024 && v % 32 == 0,
+                Option.None => false,
+            };
+            if !ok {
+                let (lo, hi) = d.value_span(e);
+                out.add(c.man, 1203, C_GPU_BLOCK, lo, hi, mem.str_bytes("block"), mem.str_bytes(""));
+            }
+        } else if text.eq_str(key, "poll") {
+            let mut ok = false;
+            if d.e_kind.as_slice()[e] == manifest.V_STR {
+                let s = d.e_str.get_ref(e).as_slice();
+                ok = text.eq_str(s, "adaptive") || text.eq_str(s, "busy");
+            }
+            if !ok {
+                let (lo, hi) = d.value_span(e);
+                out.add(c.man, 1203, C_GPU_POLL, lo, hi, mem.str_bytes("poll"), mem.str_bytes(""));
+            }
+        } else {
+            unknown(d, c, out, e);
+        }
+    }
 }
 
 // Validates `[wasm]` entries: optional `initial_pages` and `max_pages` positive integers in
@@ -339,7 +406,12 @@ fn root(d: &manifest.Doc, c: &Ctx, out: &mut Issues) {
                 Option.Some(t) => { wasm_table(d, c, out, t); }
                 Option.None => {}
             }
-        } else if text.eq_str(key, "gpu") || text.eq_str(key, "compiler") {
+        } else if text.eq_str(key, "gpu") {
+            match expect_table(d, c, out, e) {
+                Option.Some(t) => { gpu_table(d, c, out, t); }
+                Option.None => {}
+            }
+        } else if text.eq_str(key, "compiler") {
             let _ = expect_table(d, c, out, e);
         } else {
             unknown(d, c, out, e);

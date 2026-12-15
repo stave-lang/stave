@@ -249,7 +249,7 @@ test fn the_dependencies_carry_their_spans() {
 // The human text of one row `case` of manifest `p`/stave.toml (ten bytes of text, no newline).
 fn render_row(case: u8, key: &str, extra: &str) -> (bool, vec.Vec<u8>) {
     let mut fl = files.FileList.empty();
-    let code = if case == manifest_check.C_STACK || case == manifest_check.C_WASM_VAL then 1203u16 else 1002u16;
+    let code = if case == manifest_check.C_STACK || case == manifest_check.C_WASM_VAL || case == manifest_check.C_GPU_HEAP_MAX || case == manifest_check.C_GPU_BLOCK || case == manifest_check.C_GPU_POLL then 1203u16 else 1002u16;
     fl.issues.add(0, code, case, 2, 5, mem.str_bytes(key), mem.str_bytes(extra));
     fl.man_pkg.push(string.String.from_str("p"));
     fl.man_abs.push(string.String.from_str("stave.toml"));
@@ -266,9 +266,10 @@ fn render_row(case: u8, key: &str, extra: &str) -> (bool, vec.Vec<u8>) {
 }
 
 test fn every_case_builds_from_its_template() {
-    for c in 0..15u8 {
+    for c in 0..19u8 {
         let want_root = c == manifest_check.C_MISSING_ROOT;
-        let (ok, out) = render_row(c, "k", if want_root then "src/main.stv" else "string");
+        let key = if c == manifest_check.C_GPU_HEAP_MAX then "heap_max" else if c == manifest_check.C_GPU_BLOCK then "block" else if c == manifest_check.C_GPU_POLL then "poll" else "k";
+        let (ok, out) = render_row(c, key, if want_root then "src/main.stv" else "string");
         debug.assert(ok && out.len() > 0, "the row is built from the registry");
         debug.assert(test_kit.has(out.as_slice(), "stave.toml:1:3: error[E"), "located at offset 2 of the manifest");
     }
@@ -280,6 +281,12 @@ test fn every_case_builds_from_its_template() {
     debug.assert(test_kit.has(out.as_slice(), "the package has no root module `src/lib.stv`\n"), "missing-root message");
     let (ok, out) = render_row(manifest_check.C_WASM_VAL, "initial_pages", "");
     debug.assert(ok && test_kit.has(out.as_slice(), "invalid value for `initial_pages` in `stave.toml`\n"), "wasm value E1203 message");
+    let (ok, out) = render_row(manifest_check.C_GPU_HEAP_MAX, "heap_max", "");
+    debug.assert(ok && test_kit.has(out.as_slice(), "invalid value for `heap_max` in `stave.toml`\n") && test_kit.has(out.as_slice(), "64MiB"), "gpu heap-max E1203 message");
+    let (ok, out) = render_row(manifest_check.C_GPU_BLOCK, "block", "");
+    debug.assert(ok && test_kit.has(out.as_slice(), "invalid value for `block` in `stave.toml`\n") && test_kit.has(out.as_slice(), "multiple of 32"), "gpu block E1203 message");
+    let (ok, out) = render_row(manifest_check.C_GPU_POLL, "poll", "");
+    debug.assert(ok && test_kit.has(out.as_slice(), "invalid value for `poll` in `stave.toml`\n") && test_kit.has(out.as_slice(), "\"adaptive\""), "gpu poll E1203 message");
     let (ok, out) = render_row(99, "k", "");
     debug.assert(!ok, "a number that is no case is an internal error");
 }
@@ -444,4 +451,66 @@ test fn inline_table_dotted_keys_spans_and_errors() {
     located("x = { a = { b = { c = 1 }, b.d = 2 } }\n", 27, true);
     located("x = { a = { b ? 1 } }\n", 14, false);
     located("x = [1, { a = [2, { b ? 3 }] }]\n", 22, false);
+}
+
+fn gpu_cfg_from(man_txt: &str, single: bool) -> files.GpuConfig {
+    let mut fl = files.FileList.empty();
+    if mem.str_bytes(man_txt).len() > 0 {
+        fl.man_pkg.push(string.String.from_str("app"));
+        fl.man_abs.push(string.String.from_str("stave.toml"));
+        fl.man_bytes.extend_from_slice(mem.str_bytes(man_txt));
+        fl.man_off.push(fl.man_bytes.len() as u64);
+    }
+    return files.manifest_gpu_config(&fl, single, "app");
+}
+
+test fn gpu_manifest_table_validation_and_extraction() {
+    expect("[gpu]\n", "");
+    expect("[gpu]\nheap_max = \"64MiB\"\nblock = 32\npoll = \"adaptive\"\n", "");
+    expect("[gpu]\nheap_max = \"40GiB\"\nblock = 1024\npoll = \"busy\"\n", "");
+    expect("[gpu]\nheap_max = \"1%\"\nblock = 256\n", "");
+    expect("[gpu]\nheap_max = \"100%\"\nblock = 0x100\n", "");
+    expect("[gpu]\nheap_max = \"67108864B\"\nblock = 2_56\n", "");
+
+    expect("[gpu]\nheap_max = \"63MiB\"\n", "heap-max|heap_max||17-24\n");
+    expect("[gpu]\nheap_max = \"0%\"\n", "heap-max|heap_max||17-21\n");
+    expect("[gpu]\nheap_max = \"101%\"\n", "heap-max|heap_max||17-23\n");
+    expect("[gpu]\nheap_max = \"05%\"\n", "heap-max|heap_max||17-22\n");
+    expect("[gpu]\nheap_max = \"+50%\"\n", "heap-max|heap_max||17-23\n");
+    expect("[gpu]\nheap_max = \"-50%\"\n", "heap-max|heap_max||17-23\n");
+    expect("[gpu]\nheap_max = \"50 %\"\n", "heap-max|heap_max||17-23\n");
+    expect("[gpu]\nheap_max = \"%\"\n", "heap-max|heap_max||17-20\n");
+    expect("[gpu]\nheap_max = \"08GiB\"\n", "heap-max|heap_max||17-24\n");
+    expect("[gpu]\nheap_max = \"8GB\"\n", "heap-max|heap_max||17-22\n");
+    expect("[gpu]\nheap_max = 50\n", "heap-max|heap_max||17-19\n");
+
+    expect("[gpu]\nblock = 0\n", "block|block||14-15\n");
+    expect("[gpu]\nblock = -32\n", "block|block||14-17\n");
+    expect("[gpu]\nblock = 33\n", "block|block||14-16\n");
+    expect("[gpu]\nblock = 1056\n", "block|block||14-18\n");
+    expect("[gpu]\nblock = \"256\"\n", "block|block||14-19\n");
+    expect("[gpu]\nblock = 256.0\n", "block|block||14-19\n");
+    expect("[gpu]\nblock = true\n", "block|block||14-18\n");
+
+    expect("[gpu]\npoll = \"spin\"\n", "poll|poll||13-19\n");
+    expect("[gpu]\npoll = \"\"\n", "poll|poll||13-15\n");
+    expect("[gpu]\npoll = 1\n", "poll|poll||13-14\n");
+    expect("[gpu]\npoll = true\n", "poll|poll||13-17\n");
+
+    expect("[gpu]\nfoo = 1\n", "|foo||6-9\n");
+
+    let d0 = gpu_cfg_from("", false);
+    debug.assert(d0.heap_max_is_percent && d0.heap_max_val == 90 && d0.block_r == 256 && !d0.poll_busy, "defaults without manifest");
+
+    let d1 = gpu_cfg_from("name = \"app\"\n[gpu]\nheap_max = \"2GiB\"\nblock = 512\npoll = \"busy\"\n", true);
+    debug.assert(d1.heap_max_is_percent && d1.heap_max_val == 90 && d1.block_r == 256 && !d1.poll_busy, "single-file ignores manifest");
+
+    let c1 = gpu_cfg_from("name = \"app\"\n[gpu]\nheap_max = \"2GiB\"\nblock = 512\npoll = \"busy\"\n", false);
+    debug.assert(!c1.heap_max_is_percent && c1.heap_max_val == 2 * 1024 * 1024 * 1024 && c1.block_r == 512 && c1.poll_busy, "extracts size heap_max, block, busy poll");
+
+    let c2 = gpu_cfg_from("name = \"app\"\n[gpu]\nheap_max = \"75%\"\npoll = \"adaptive\"\n", false);
+    debug.assert(c2.heap_max_is_percent && c2.heap_max_val == 75 && c2.block_r == 256 && !c2.poll_busy, "extracts percent heap_max and partial defaults");
+
+    let c3 = gpu_cfg_from("name = \"app\"\n[gpu]\nheap_max = \"1MiB\"\nblock = 17\npoll = \"other\"\n", false);
+    debug.assert(c3.heap_max_is_percent && c3.heap_max_val == 90 && c3.block_r == 256 && !c3.poll_busy, "invalid [gpu] values fall back to defaults");
 }

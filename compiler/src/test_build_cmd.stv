@@ -8,9 +8,11 @@ import dump_stats;
 import files;
 import fmt_cmd;
 import generated.version;
+import ir_build;
 import ir_emit;
 import loops_cmd;
 import lw;
+import lw_gpu;
 import manifest;
 import manifest_check;
 import mir;
@@ -18,6 +20,11 @@ import source;
 import test_kit;
 import text;
 import ir.bytes;
+import ir.load;
+import obj.elf;
+import obj.gpu_program_image;
+import obj.image;
+import obj.shim_embed;
 import std.debug;
 import std.env;
 import std.io;
@@ -102,6 +109,9 @@ fn run_cli(pkg_name: &str, is_lib: bool, manifest_txt: &str, sub_src: &str, main
         o.fl.man_abs.push(string.String.from_str("stave.toml"));
         o.fl.man_bytes.extend_from_slice(mem.str_bytes(manifest_txt));
         o.fl.man_off.push(o.fl.man_bytes.len() as u64);
+        let mut is = manifest_check.Issues.new();
+        let _ = manifest_check.read(mem.str_bytes(manifest_txt), 0, &mut is);
+        o.fl.issues = is;
     }
     let tgt = loops_cmd.target_of(cli.target.as_str()).unwrap();
     return build_cmd.execute_set(cli, &o.fl, &o.set, &tgt);
@@ -135,6 +145,12 @@ test fn cli_parses_build_check_and_rejects_invalid_args() {
     let ak = test_kit.arg_vec(&["check", "--diagnostics=json", "--timings"]);
     debug.assert(build_cmd.parse_args(ak.as_slice(), 1).unwrap().timings, "check --timings");
     debug.assert(!build_cmd.parse_args(a0.as_slice(), 1).unwrap().timings, "no --timings by default");
+    let ag = test_kit.arg_vec(&["build", "--target", "gpu-sm86", "--alloc-check"]);
+    let cg = build_cmd.parse_args(ag.as_slice(), 1).unwrap();
+    debug.assert(cg.is_build && cg.alloc_check && text.eq_str(cg.target.as_bytes(), "gpu-sm86"), "build --target gpu-sm86 --alloc-check");
+    debug.assert(!build_cmd.parse_args(a0.as_slice(), 1).unwrap().alloc_check, "no --alloc-check by default");
+    debug.assert(build_cmd.stage0_only("check", mem.str_bytes("--alloc-check")) && build_cmd.stage0_only("test", mem.str_bytes("--alloc-check")), "check and test refuse --alloc-check");
+    debug.assert(!build_cmd.stage0_only("build", mem.str_bytes("--alloc-check")) && !build_cmd.stage0_only("run", mem.str_bytes("--alloc-check")), "build and run take --alloc-check");
     debug.assert(build_cmd.stage0_only("run", mem.str_bytes("--timings")) && build_cmd.stage0_only("test", mem.str_bytes("--timings")), "run and test refuse --timings");
     debug.assert(!build_cmd.stage0_only("build", mem.str_bytes("--timings")) && !build_cmd.stage0_only("check", mem.str_bytes("--timings")), "build and check take --timings");
     let a5 = test_kit.arg_vec(&["check", "app.stv", "--"]);
@@ -164,6 +180,11 @@ test fn cli_parses_build_check_and_rejects_invalid_args() {
     bad_cli(&["build", "--timings", "--timings"], "--timings given twice");
     bad_cli(&["build", "--cache", "d"], "does not take --cache");
     bad_cli(&["check", "--alloc-check"], "does not take --alloc-check");
+    bad_cli(&["check", "--alloc-check", "--target", "gpu-sm86"], "does not take --alloc-check");
+    bad_cli(&["build", "--alloc-check"], "--alloc-check needs --target gpu-sm86");
+    bad_cli(&["build", "--alloc-check", "--target", "x86_64-linux-v3"], "--alloc-check needs --target gpu-sm86");
+    bad_cli(&["build", "--target", "gpu-sm86", "--alloc-check=1"], "--alloc-check takes no value");
+    bad_cli(&["build", "--target", "gpu-sm86", "--alloc-check", "--alloc-check"], "--alloc-check given twice");
     bad_cli(&["build", "--watch"], "`stave build` does not take --watch");
     bad_cli(&["check", "--watch"], "unknown or unsupported flag `--watch`");
     bad_cli(&["build", "--interp"], "unknown or unsupported flag `--interp`");
@@ -1907,4 +1928,70 @@ test fn effects_and_build_lower_refusal_include_location_and_fn() {
     cli_bd.root = string.String.from_str("app");
     let r_bd = run_cli("app", false, "", "", src, &cli_bd);
     debug.assert(r_bd.code == fmt_cmd.EXIT_USAGE && test_kit.has(r_bd.err.as_slice(), "stave: `lower` is not implemented yet for this program: main:2:25: in main.count: f16/bf16 literals are not supported by the IR yet\n"), "build refusal includes file:line:col and fn path");
+}
+
+fn synthetic_dynamic_shim_elf() -> vec.Vec<u8> {
+    let mut img = image.Image.new(image.M_X86_64, image.Options.debug(image.M_X86_64));
+    debug.assert(img.add_needed(mem.str_bytes("libc.so.6")), "needed libc.so.6");
+    let st = img.declare(mem.str_bytes("_start"));
+    let start_code = [0x31u8, 0xff, 0xb8, 0xe7, 0, 0, 0, 0x0f, 0x05];
+    debug.assert(img.define_func(st, &start_code) == image.DEF_OK, "define _start");
+    debug.assert(img.set_entry(st), "set entry");
+    return elf.link(&img).unwrap();
+}
+
+test fn gpu_sm86_links_dynamic_elf_with_manifest_config_and_errors_on_missing_shim() {
+    let bad_gpu = run_pkg("app", false, "name = \"app\"\n[gpu]\nblock = 100\n", "fn main() -> i32 { return 0; }\n", true, false, "gpu-sm86", Option.None, 0, true);
+    debug.assert(bad_gpu.code == fmt_cmd.EXIT_USER && test_kit.has(bad_gpu.err.as_slice(), "\"code\":\"E1203\""), "invalid [gpu] block fails build with E1203");
+
+    let ir_src = "stave.ir 4 \"gpu-sm86\" debug checked\ntype t0 int s 32\nsite 0 \"src/main.stv\" 4 9 main.main\nmain @0\nfn @0 main.main() -> t0 {\nb0():\n  %0 = call t0 @1 !0\n  ret %0\n}\nfn @1 main.helper() -> t0 {\nb0():\n  ret 0\n}\n";
+    let ld = load.load(mem.str_bytes(ir_src));
+    debug.assert(ld.ok(), "gpu-sm86 IR loads");
+
+    let empty_gpu = lw_gpu.GpuData.empty();
+    let mut missing_err = vec.Vec::<u8>.new();
+    let mut em_miss = ir_build.Emit.new();
+    let mut miss_opts = ir_build.GpuBuildOpts.default();
+    miss_opts.shim_path = Option.Some(string.String.from_str("/tmp/nonexistent-stave-gpu-shim-0.1.0"));
+    match ir_build.emit_and_link_with(&ld.m, &empty_gpu, Option.None, Option.None, miss_opts, &mut missing_err, &mut em_miss) {
+        Result.Err(code) => {
+            debug.assert(code == ir_build.EXIT_BUG && test_kit.has(missing_err.as_slice(), "internal compiler error") && test_kit.has(missing_err.as_slice(), "nonexistent-stave-gpu-shim"), "missing shim exits 3 naming path");
+        }
+        Result.Ok(_) => { debug.assert(false, "expected missing shim error"); }
+    }
+
+    let pid = time.now_ns();
+    let shim_dir = f"/tmp/stave-gpu-shim-test-{pid}";
+    let shim_file = f"{shim_dir}/gpu-shim-0.1.0";
+    io.create_dir_all(shim_dir.as_str()).unwrap();
+    let shim_elf = synthetic_dynamic_shim_elf();
+    io.write_file(shim_file.as_str(), shim_elf.as_slice()).unwrap();
+
+    let mut opts = ir_build.GpuBuildOpts.default();
+    opts.cfg = files.GpuConfig.{ heap_max_is_percent: false, heap_max_val: 2u64 * 1024 * 1024 * 1024, block_r: 512, poll_busy: true };
+    opts.has_run = true;
+    opts.run_stack = 16u64 * 1024 * 1024;
+    opts.timings = true;
+    opts.alloc_check = true;
+    opts.shim_path = Option.Some(text.string_of(shim_file.as_bytes()));
+
+    let mut ok_err = vec.Vec::<u8>.new();
+    let mut em_ok = ir_build.Emit.new();
+    let built = ir_build.emit_and_link_with(&ld.m, &empty_gpu, Option.None, Option.None, opts, &mut ok_err, &mut em_ok);
+    let _ = io.remove_file(shim_file.as_str());
+    let _ = io.remove_dir(shim_dir.as_str());
+
+    let out_elf = built.unwrap();
+    debug.assert(ok_err.len() == 0 && out_elf.len() > shim_elf.len(), "gpu-sm86 dynamic ELF emitted");
+    let (sec_lo, sec_hi) = shim_embed.find_section_range(out_elf.as_slice(), gpu_program_image.SECTION_NAME).unwrap();
+    let dec = gpu_program_image.GpuProgramImage.decode(&out_elf.as_slice()[sec_lo..sec_hi]).unwrap();
+    debug.assert(dec.config.timings && dec.config.alloc_check && dec.config.poll_busy, "gpu config flags round-trip");
+    debug.assert(dec.config.block_r == 512 && dec.config.maxnreg == 64 && dec.config.hw_stack_bytes == 4096 && dec.config.kernel_shared_bytes == 0, "gpu launch params round-trip");
+    debug.assert(dec.config.frame_stack_limit == 16u64 * 1024 * 1024, "gpu frame_stack_limit round-trips");
+    match dec.config.heap_max {
+        gpu_program_image.HeapMax.Bytes(v) => { debug.assert(v == 2u64 * 1024 * 1024 * 1024, "gpu heap_max Bytes round-trips"); }
+        _ => { debug.assert(false, "expected Bytes heap_max"); }
+    }
+    debug.assert(test_kit.has(dec.ptx.as_slice(), ".visible .entry __stave_rt"), "PTX payload embedded");
+    debug.assert(dec.sites.len() == 1 && dec.files.len() == 1 && dec.fn_names.len() == 1, "site table embedded");
 }
