@@ -13,6 +13,8 @@ import prims.scan;
 import prims.search;
 import prims.select;
 import prims.sort;
+import std.atomic;
+import std.debug;
 import std.idx;
 import std.mem;
 import std.thread;
@@ -676,28 +678,73 @@ struct TaskSpec {
 
 impl Copy for TaskSpec {}
 
-struct TaskOut {
+struct TaskWriter {
     ok: bool,
     split_block: bool,
     fail: Fail,
-    kind: vec.Vec<u8>,
-    tok: vec.Vec<u32>,
-    tok_end: vec.Vec<u32>,
-    size: vec.Vec<u32>,
-    child_tasks: vec.Vec<TaskSpec>,
+    task_id: u32,
+    write_nodes: bool,
+    write_children: bool,
+    kind_base: *mut u8,
+    tok_base: *mut u32,
+    tok_end_base: *mut u32,
+    size_base: *mut u32,
+    node_idx: usize,
+    node_cap: usize,
+    child_base: *mut TaskSpec,
+    child_idx: usize,
+    child_cap: usize,
 }
 
-fn empty_task_out() -> TaskOut {
-    return TaskOut.{
+fn count_task_writer(task_id: u32) -> TaskWriter {
+    let u8_d = mem.dangling::<u8>();
+    let u32_d = mem.dangling::<u32>();
+    let ts_d = mem.dangling::<TaskSpec>();
+    return TaskWriter.{
         ok: true,
         split_block: false,
         fail: no_fail(),
-        kind: vec.Vec::<u8>.new(),
-        tok: vec.Vec::<u32>.new(),
-        tok_end: vec.Vec::<u32>.new(),
-        size: vec.Vec::<u32>.new(),
-        child_tasks: vec.Vec::<TaskSpec>.new(),
+        task_id: task_id,
+        write_nodes: false,
+        write_children: false,
+        kind_base: u8_d,
+        tok_base: u32_d,
+        tok_end_base: u32_d,
+        size_base: u32_d,
+        node_idx: 0,
+        node_cap: 0,
+        child_base: ts_d,
+        child_idx: 0,
+        child_cap: 0,
     };
+}
+
+fn emit_task_node(out: &mut TaskWriter, kd: u8, tok: u32, tok_end: u32, sz: u32) {
+    let idx = out.node_idx;
+    if out.write_nodes {
+        debug.assert(idx < out.node_cap, "pparse: task node write out of capacity");
+        unsafe("idx < node_cap: slot lies inside task's disjoint flat node slice") {
+            mem.add_mut(out.kind_base, idx).write(kd);
+            mem.add_mut(out.tok_base, idx).write(tok);
+            mem.add_mut(out.tok_end_base, idx).write(tok_end);
+            mem.add_mut(out.size_base, idx).write(sz);
+        }
+    }
+    out.node_idx = idx + 1;
+}
+
+fn emit_task_child(out: &mut TaskWriter, task_spec: TaskSpec) -> u32 {
+    let idx = out.child_idx;
+    if out.write_children {
+        debug.assert(idx < out.child_cap, "pparse: child task write out of capacity");
+        let mut s = task_spec;
+        s.parent_task = out.task_id;
+        unsafe("idx < child_cap: slot lies inside task's disjoint slice in next_frontier") {
+            mem.add_mut(out.child_base, idx).write(s);
+        }
+    }
+    out.child_idx = idx + 1;
+    return idx as% u32;
 }
 
 fn grow(v: &mut vec.Vec<u32>, need: usize) {
@@ -705,23 +752,6 @@ fn grow(v: &mut vec.Vec<u32>, need: usize) {
     if n < 64 { n = 64; }
     while n < need { n = n * 2; }
     while v.len() < n { v.push(0); }
-}
-
-fn grow_nodes(out: &mut TaskOut, need: usize) {
-    let n = need + (need - out.kind.len()) + 64;
-    while out.kind.len() < n {
-        out.kind.push(0);
-        out.tok.push(0);
-        out.tok_end.push(0);
-        out.size.push(0);
-    }
-}
-
-fn truncate_nodes(out: &mut TaskOut, n: usize) {
-    out.kind.truncate(n);
-    out.tok.truncate(n);
-    out.tok_end.truncate(n);
-    out.size.truncate(n);
 }
 
 fn fail_at(d2: &vec.Vec<u32>, top: u32, la: usize, la_kind: u32, shift: u32, open: &[u32], osp: usize) -> Fail {
@@ -740,7 +770,7 @@ fn fail_at(d2: &vec.Vec<u32>, top: u32, la: usize, la_kind: u32, shift: u32, ope
     return f;
 }
 
-fn run_pda(t: &Tables, tok_kind: &[u16], mate: &[u32], begin: usize, end: usize, start: u32, base_bottom: u32, sentinel: u32, allow_split: bool, skip_first_block_defer: bool, item_id: u32, out: &mut TaskOut) -> bool {
+fn run_pda(t: &Tables, tok_kind: &[u16], mate: &[u32], begin: usize, end: usize, start: u32, base_bottom: u32, sentinel: u32, allow_split: bool, skip_first_block_defer: bool, item_id: u32, out: &mut TaskWriter) -> bool {
     let table = t.table.as_slice();
     let rhs = t.rhs.as_slice();
     let off = t.off.as_slice();
@@ -769,11 +799,7 @@ fn run_pda(t: &Tables, tok_kind: &[u16], mate: &[u32], begin: usize, end: usize,
     let mut osp: usize = 0;
 
     let mut nn: usize = 0;
-    grow_nodes(out, 64);
-    let mut nk = out.kind.as_mut_slice();
-    let mut ntok = out.tok.as_mut_slice();
-    let mut nend = out.tok_end.as_mut_slice();
-    let mut nsize = out.size.as_mut_slice();
+    let mut last_size: u32 = 0;
 
     let mut i = begin;
     let mut cur: u32 = if i < end then tok_kind[i] as u32 else sentinel;
@@ -783,13 +809,6 @@ fn run_pda(t: &Tables, tok_kind: &[u16], mate: &[u32], begin: usize, end: usize,
     let mut first_nt = skip_first_block_defer;
 
     while sp > 0 {
-        if nn == nk.len() {
-            grow_nodes(out, nn + 1);
-            nk = out.kind.as_mut_slice();
-            ntok = out.tok.as_mut_slice();
-            nend = out.tok_end.as_mut_slice();
-            nsize = out.size.as_mut_slice();
-        }
         sp = sp - 1;
         let mut e = st[sp];
         let sym = e & SYM_MASK;
@@ -800,12 +819,10 @@ fn run_pda(t: &Tables, tok_kind: &[u16], mate: &[u32], begin: usize, end: usize,
                 let kind = kw & KIND_MASK;
                 let tok = op[osp + 1];
                 let b = (nn as% u32) - op[osp + 2];
-                let bare = pass[kind as usize] && kw & OWN == 0 && b > 0 && nsize[nn - 1] + 1 == b;
+                let bare = pass[kind as usize] && kw & OWN == 0 && b > 0 && last_size + 1 == b;
                 if !bare {
-                    nk[nn] = kind as% u8;
-                    ntok[nn] = tok;
-                    nend[nn] = if op[osp + 3] != nterm then last_end else tok;
-                    nsize[nn] = b;
+                    emit_task_node(out, kind as% u8, tok, if op[osp + 3] != nterm then last_end else tok, b);
+                    last_size = b;
                     nn = nn + 1;
                 }
             }
@@ -815,8 +832,7 @@ fn run_pda(t: &Tables, tok_kind: &[u16], mate: &[u32], begin: usize, end: usize,
             let nt = (sym & NT_MASK) as usize;
             if allow_split && nt == (t.block_nt as usize) && !first_nt && e & (F_CAST | F_D2) == 0 && cur == (tbl.T_L_BRACE as u32) && shift == 0 && i < end && mate[i] != NONE && (mate[i] as usize) < end {
                 let block_end = (mate[i] as usize) + 1;
-                let child_slot = out.child_tasks.len() as% u32;
-                out.child_tasks.push(TaskSpec.{
+                let child_slot = emit_task_child(out, TaskSpec.{
                     item: item_id,
                     tok_lo: i as% u32,
                     tok_hi: block_end as% u32,
@@ -824,10 +840,8 @@ fn run_pda(t: &Tables, tok_kind: &[u16], mate: &[u32], begin: usize, end: usize,
                     kind: TK_BLOCK,
                     allow_split: true,
                 });
-                nk[nn] = KIND_SPLICE;
-                ntok[nn] = child_slot;
-                nend[nn] = block_end as% u32;
-                nsize[nn] = 0;
+                emit_task_node(out, KIND_SPLICE, child_slot, block_end as% u32, 0);
+                last_size = 0;
                 nn = nn + 1;
                 i = block_end;
                 last_end = block_end as% u32;
@@ -847,20 +861,12 @@ fn run_pda(t: &Tables, tok_kind: &[u16], mate: &[u32], begin: usize, end: usize,
                 let ia = i as% u32;
                 let oa = mops_off[mk] as usize;
                 let ob = mops_off[mk + 1] as usize;
-                if nn + (ob - oa) > nk.len() {
-                    grow_nodes(out, nn + (ob - oa));
-                    nk = out.kind.as_mut_slice();
-                    ntok = out.tok.as_mut_slice();
-                    nend = out.tok_end.as_mut_slice();
-                    nsize = out.size.as_mut_slice();
-                }
                 for k in oa..ob {
                     let x = mops[k];
                     if x & EMIT != 0 {
-                        nk[nn] = (x & KIND_MASK) as% u8;
-                        ntok[nn] = ia;
-                        nend[nn] = ia;
-                        nsize[nn] = (x & 0x7FFF_FFFF) >> 8;
+                        let sz = (x & 0x7FFF_FFFF) >> 8;
+                        emit_task_node(out, (x & KIND_MASK) as% u8, ia, ia, sz);
+                        last_size = sz;
                         nn = nn + 1;
                         emitted = emitted + 1;
                     } else {
@@ -892,7 +898,7 @@ fn run_pda(t: &Tables, tok_kind: &[u16], mate: &[u32], begin: usize, end: usize,
                 let p = cell_prod(table, sf, nt, cur);
                 if p < 0 {
                     out.fail = fail_at(&d2, e, i, cur, shift, op, osp);
-                    truncate_nodes(out, 0);
+                    out.node_idx = 0;
                     return false;
                 }
                 let pu = p as% usize;
@@ -959,14 +965,14 @@ fn run_pda(t: &Tables, tok_kind: &[u16], mate: &[u32], begin: usize, end: usize,
             continue;
         }
         out.fail = fail_at(&d2, e, i, cur, shift, op, osp);
-        truncate_nodes(out, 0);
+        out.node_idx = 0;
         return false;
     }
-    truncate_nodes(out, nn);
+    debug.assert(out.node_idx == nn, "pparse: task node count mismatch");
     return true;
 }
 
-fn run_task(t: &Tables, tok_kind: &[u16], mate: &[u32], depth: &[i32], cands: &Cands, task: &TaskSpec, stmt_stride: usize, out: &mut TaskOut) {
+fn run_task(t: &Tables, tok_kind: &[u16], mate: &[u32], depth: &[i32], cands: &Cands, task: &TaskSpec, stmt_stride: usize, out: &mut TaskWriter) {
     let lo = task.tok_lo as usize;
     let hi = task.tok_hi as usize;
     if task.kind == TK_BLOCK && task.allow_split && stmt_stride > 0 && hi >= lo + 2 {
@@ -978,7 +984,7 @@ fn run_task(t: &Tables, tok_kind: &[u16], mate: &[u32], depth: &[i32], cands: &C
             let mut cs = task.tok_lo + 1;
             for j in 0..nch {
                 let ce = if j + 1 < nch then cps[ca + (j + 1) * stmt_stride - 1] + 1 else task.tok_hi - 1;
-                out.child_tasks.push(TaskSpec.{
+                let _ = emit_task_child(out, TaskSpec.{
                     item: task.item,
                     tok_lo: cs,
                     tok_hi: ce,
@@ -1053,51 +1059,31 @@ fn ret_fn_clause(kinds: &[u16], nk: &[u8], ntok: &[u32], nsize: &[u32], lo: usiz
     return best;
 }
 
-struct ItemAstOut {
-    status: u8,
-    fail: Fail,
-    kind: vec.Vec<u8>,
-    tok: vec.Vec<u32>,
-    tok_end: vec.Vec<u32>,
-    size: vec.Vec<u32>,
-    kids_off: vec.Vec<u32>,
-    kids_data: vec.Vec<u32>,
-}
-
-fn empty_item_ast() -> ItemAstOut {
-    return ItemAstOut.{
-        status: ITEM_OK,
-        fail: no_fail(),
-        kind: vec.Vec::<u8>.new(),
-        tok: vec.Vec::<u32>.new(),
-        tok_end: vec.Vec::<u32>.new(),
-        size: vec.Vec::<u32>.new(),
-        kids_off: vec.Vec::<u32>.new(),
-        kids_data: vec.Vec::<u32>.new(),
-    };
-}
-
-fn add_item_kids(sz: &[u32], kids_off: &mut vec.Vec<u32>, kids_data: &mut vec.Vec<u32>) {
-    let n = sz.len();
-    kids_off.reserve(n + 1);
-    kids_off.push(0);
-    let mut tmp = vec.Vec::<u32>.new();
-    for v in 0..n {
-        tmp.clear();
-        let lo = v - (sz[v] as usize);
-        let mut c = v;
-        while c > lo {
-            c = c - 1;
-            tmp.push(c as% u32);
-            c = c - (sz[c] as usize);
-        }
-        let ts = tmp.as_slice();
-        let m = ts.len();
-        for k in 0..m {
-            kids_data.push(ts[m - 1 - k]);
-        }
-        kids_off.push(kids_data.len() as% u32);
+fn node_degree(sz: &[u32], v: usize) -> u32 {
+    let lo = v - (sz[v] as usize);
+    let mut c = v;
+    let mut deg: u32 = 0;
+    while c > lo {
+        c = c - 1;
+        deg = deg + 1;
+        c = c - (sz[c] as usize);
     }
+    return deg;
+}
+
+fn fill_node_kids(sz: &[u32], v: usize, dst: *mut u32, ka: usize, kb: usize) {
+    let lo = v - (sz[v] as usize);
+    let mut c = v;
+    let mut pos = kb;
+    while c > lo {
+        c = c - 1;
+        pos = pos - 1;
+        unsafe("pos >= ka and lies inside node's disjoint kids_data slice") {
+            mem.add_mut(dst, pos).write(c as% u32);
+        }
+        c = c - (sz[c] as usize);
+    }
+    debug.assert(pos == ka, "pparse: kids_data degree mismatch");
 }
 
 struct StitchJob {
@@ -1107,16 +1093,27 @@ struct StitchJob {
 
 impl Copy for StitchJob {}
 
-fn stitch_item(all_specs: &[TaskSpec], all_outs: &[TaskOut], child_base: &[u32], total_nodes: &[u32], tok_kind: &[u16], root_task: usize, lo: usize, hi: usize, out: &mut ItemAstOut) {
+fn stitch_item(
+    all_specs: &[TaskSpec],
+    task_split: &[bool],
+    task_node_off: &[u32],
+    task_node_len: &[u32],
+    task_child_len: &[u32],
+    tn_kind: &[u8],
+    tn_tok: &[u32],
+    tn_tok_end: &[u32],
+    tn_size: &[u32],
+    child_base: &[u32],
+    total_nodes: &[u32],
+    root_task: usize,
+    out_kind: *mut u8,
+    out_tok: *mut u32,
+    out_tok_end: *mut u32,
+    out_size: *mut u32,
+    out_cap: usize,
+) {
     let total = total_nodes[root_task] as usize;
-    out.kind = col.filled(total, 0u8);
-    out.tok = col.filled(total, 0u32);
-    out.tok_end = col.filled(total, 0u32);
-    out.size = col.filled(total, 0u32);
-    let ok_s = out.kind.as_mut_slice();
-    let ot_s = out.tok.as_mut_slice();
-    let oe_s = out.tok_end.as_mut_slice();
-    let os_s = out.size.as_mut_slice();
+    debug.assert(total == out_cap, "pparse: stitch item capacity mismatch");
 
     let mut work = vec.Vec::<StitchJob>.new();
     work.push(StitchJob.{ task_id: root_task, out_base: 0 });
@@ -1127,10 +1124,9 @@ fn stitch_item(all_specs: &[TaskSpec], all_outs: &[TaskOut], child_base: &[u32],
         work.truncate(top_idx);
         let tid = job.task_id;
         let base = job.out_base;
-        let tout = &all_outs[tid];
         let cbase = child_base[tid] as usize;
-        if tout.split_block {
-            let nch = tout.child_tasks.len();
+        if task_split[tid] {
+            let nch = task_child_len[tid] as usize;
             let mut cur = base;
             for j in 0..nch {
                 let ct = cbase + j;
@@ -1138,19 +1134,23 @@ fn stitch_item(all_specs: &[TaskSpec], all_outs: &[TaskOut], child_base: &[u32],
                 cur = cur + (total_nodes[ct] as usize);
             }
             let b_idx = base + (total_nodes[tid] as usize) - 1;
-            ok_s[b_idx] = tbl.KIND_BLOCK;
-            ot_s[b_idx] = all_specs[tid].tok_lo;
-            oe_s[b_idx] = all_specs[tid].tok_hi;
-            os_s[b_idx] = total_nodes[tid] - 1;
+            debug.assert(b_idx < out_cap, "pparse: split block stitch write out of bounds");
+            unsafe("b_idx < out_cap: slot lies inside item's disjoint flat AST slice") {
+                mem.add_mut(out_kind, b_idx).write(tbl.KIND_BLOCK);
+                mem.add_mut(out_tok, b_idx).write(all_specs[tid].tok_lo);
+                mem.add_mut(out_tok_end, b_idx).write(all_specs[tid].tok_hi);
+                mem.add_mut(out_size, b_idx).write(total_nodes[tid] - 1);
+            }
         } else {
-            let ln = tout.kind.len();
+            let toff = task_node_off[tid] as usize;
+            let ln = task_node_len[tid] as usize;
             pref.clear();
             pref.reserve(ln + 1);
             pref.push(0);
-            let lk = tout.kind.as_slice();
-            let lt = tout.tok.as_slice();
-            let le = tout.tok_end.as_slice();
-            let ls = tout.size.as_slice();
+            let lk = &tn_kind[toff..toff + ln];
+            let lt = &tn_tok[toff..toff + ln];
+            let le = &tn_tok_end[toff..toff + ln];
+            let ls = &tn_size[toff..toff + ln];
             let mut acc: u32 = 0;
             for j in 0..ln {
                 if lk[j] == KIND_SPLICE {
@@ -1160,32 +1160,20 @@ fn stitch_item(all_specs: &[TaskSpec], all_outs: &[TaskOut], child_base: &[u32],
                 } else {
                     let dst = base + (acc as usize);
                     let lo_local = j - (ls[j] as usize);
-                    ok_s[dst] = lk[j];
-                    ot_s[dst] = lt[j];
-                    oe_s[dst] = le[j];
-                    os_s[dst] = acc - pref.as_slice()[lo_local];
+                    debug.assert(dst < out_cap, "pparse: stitch write out of bounds");
+                    let sz_val = acc - pref.as_slice()[lo_local];
+                    unsafe("dst < out_cap: slot lies inside item's disjoint flat AST slice") {
+                        mem.add_mut(out_kind, dst).write(lk[j]);
+                        mem.add_mut(out_tok, dst).write(lt[j]);
+                        mem.add_mut(out_tok_end, dst).write(le[j]);
+                        mem.add_mut(out_size, dst).write(sz_val);
+                    }
                     acc = acc + 1;
                 }
                 pref.push(acc);
             }
         }
     }
-
-    let (kw, fn_tok, close_tok) = ret_fn_clause(tok_kind, out.kind.as_slice(), out.tok.as_slice(), out.size.as_slice(), lo, hi);
-    if kw != NONE {
-        out.status = DROP_RET_FN_CLAUSE;
-        let mut f = no_fail();
-        f.tok = kw;
-        f.open_tok = fn_tok;
-        f.top = close_tok;
-        out.fail = f;
-        out.kind.clear();
-        out.tok.clear();
-        out.tok_end.clear();
-        out.size.clear();
-        return;
-    }
-    add_item_kids(out.size.as_slice(), &mut out.kids_off, &mut out.kids_data);
 }
 
 // Diagnostic classification helpers matching stage1/src/diag_syn.stv.
@@ -1535,8 +1523,17 @@ pub fn parse_with(t: &Tables, src: &[u8], lx: &plex.LexOut, opts: ParseOpts) -> 
 
     let cands = build_cands(tok_kind, depth.as_slice(), eof);
     let mut all_specs = vec.Vec::<TaskSpec>.new();
-    let mut all_outs = vec.Vec::<TaskOut>.new();
+    let mut task_ok = vec.Vec::<bool>.new();
+    let mut task_split = vec.Vec::<bool>.new();
+    let mut task_fail = vec.Vec::<Fail>.new();
+    let mut task_node_off = vec.Vec::<u32>.new();
+    let mut task_node_len = vec.Vec::<u32>.new();
+    let mut task_child_len = vec.Vec::<u32>.new();
     let mut child_base = vec.Vec::<u32>.new();
+    let mut tn_kind = vec.Vec::<u8>.new();
+    let mut tn_tok = vec.Vec::<u32>.new();
+    let mut tn_tok_end = vec.Vec::<u32>.new();
+    let mut tn_size = vec.Vec::<u32>.new();
     let mut rounds: usize = 0;
     let mut blocks_deferred: usize = 0;
     let mut chunks_split: usize = 0;
@@ -1544,49 +1541,117 @@ pub fn parse_with(t: &Tables, src: &[u8], lx: &plex.LexOut, opts: ParseOpts) -> 
     while frontier.len() > 0 {
         rounds = rounds + 1;
         let fn_cnt = frontier.len();
-        let mut r_outs = vec.Vec::<TaskOut>.with_capacity(fn_cnt);
-        for _ in 0..fn_cnt {
-            r_outs.push(empty_task_out());
-        }
+        let base_tid = all_specs.len();
+        let mut r_ok = col.filled(fn_cnt, true);
+        let mut r_split = col.filled(fn_cnt, false);
+        let mut r_fail = col.filled(fn_cnt, no_fail());
+        let mut r_node_cnt = col.filled(fn_cnt, 0u32);
+        let mut r_child_cnt = col.filled(fn_cnt, 0u32);
+        let r_ok_base = mem.slice_ptr_mut(r_ok.as_mut_slice()) as usize;
+        let r_sp_base = mem.slice_ptr_mut(r_split.as_mut_slice()) as usize;
+        let r_fl_base = mem.slice_ptr_mut(r_fail.as_mut_slice()) as usize;
+        let r_nc_base = mem.slice_ptr_mut(r_node_cnt.as_mut_slice()) as usize;
+        let r_cc_base = mem.slice_ptr_mut(r_child_cnt.as_mut_slice()) as usize;
         let fs = frontier.as_slice();
         let ms = mate.as_slice();
         let ds = depth.as_slice();
         let stride = opts.stmt_stride;
-        thread.par_for_mut(r_outs.as_mut_slice(), fn(idx: usize, dst: &mut TaskOut) {
-            run_task(t, tok_kind, ms, ds, &cands, &fs[idx], stride, dst);
+        thread.par_for(0, fn_cnt, fn(idx: usize) {
+            let mut w = count_task_writer((base_tid + idx) as% u32);
+            run_task(t, tok_kind, ms, ds, &cands, &fs[idx], stride, &mut w);
+            unsafe("idx < fn_cnt: task exclusively owns its round metadata slots") {
+                mem.add_mut(r_ok_base as *mut bool, idx).write(w.ok);
+                mem.add_mut(r_sp_base as *mut bool, idx).write(w.split_block);
+                mem.add_mut(r_fl_base as *mut Fail, idx).write(w.fail);
+                mem.add_mut(r_nc_base as *mut u32, idx).write(w.node_idx as% u32);
+                mem.add_mut(r_cc_base as *mut u32, idx).write(w.child_idx as% u32);
+            }
         });
 
-        let mut next_frontier = vec.Vec::<TaskSpec>.new();
-        let next_base = (all_specs.len() + fn_cnt) as% u32;
+        let r_node_off = scan.offsets(r_node_cnt.as_slice());
+        let r_child_off = scan.offsets(r_child_cnt.as_slice());
+        let rno_s = r_node_off.as_slice();
+        let rco_s = r_child_off.as_slice();
+        let round_nodes = rno_s[fn_cnt] as usize;
+        let round_children = rco_s[fn_cnt] as usize;
+
+        let tn_base = tn_kind.len();
+        tn_kind.reserve(round_nodes);
+        tn_tok.reserve(round_nodes);
+        tn_tok_end.reserve(round_nodes);
+        tn_size.reserve(round_nodes);
+        let tnk_base = tn_kind.spare_ptr() as usize;
+        let tnt_base = tn_tok.spare_ptr() as usize;
+        let tne_base = tn_tok_end.spare_ptr() as usize;
+        let tns_base = tn_size.spare_ptr() as usize;
+
+        let mut next_frontier = vec.Vec::<TaskSpec>.with_capacity(round_children);
+        let nf_base = next_frontier.spare_ptr() as usize;
+        let rok_s = r_ok.as_slice();
+
+        thread.par_for(0, fn_cnt, fn(idx: usize) {
+            let na = rno_s[idx] as usize;
+            let nb = rno_s[idx + 1] as usize;
+            let ca = rco_s[idx] as usize;
+            let cb = rco_s[idx + 1] as usize;
+            if na == nb && ca == cb { return; }
+            let ncap = if rok_s[idx] then nb - na else 0;
+            let mut w = TaskWriter.{
+                ok: true,
+                split_block: false,
+                fail: no_fail(),
+                task_id: (base_tid + idx) as% u32,
+                write_nodes: ncap > 0,
+                write_children: cb > ca,
+                kind_base: mem.add_mut(tnk_base as *mut u8, na),
+                tok_base: mem.add_mut(tnt_base as *mut u32, na),
+                tok_end_base: mem.add_mut(tne_base as *mut u32, na),
+                size_base: mem.add_mut(tns_base as *mut u32, na),
+                node_idx: 0,
+                node_cap: ncap,
+                child_base: mem.add_mut(nf_base as *mut TaskSpec, ca),
+                child_idx: 0,
+                child_cap: cb - ca,
+            };
+            run_task(t, tok_kind, ms, ds, &cands, &fs[idx], stride, &mut w);
+            if w.write_nodes {
+                debug.assert(w.node_idx == w.node_cap, "pparse: task node scatter count mismatch");
+            }
+            if w.write_children {
+                debug.assert(w.child_idx == w.child_cap, "pparse: child task scatter count mismatch");
+            }
+        });
+
+        unsafe("all round_nodes slots were written across disjoint task slices") {
+            tn_kind.set_len(tn_base + round_nodes);
+            tn_tok.set_len(tn_base + round_nodes);
+            tn_tok_end.set_len(tn_base + round_nodes);
+            tn_size.set_len(tn_base + round_nodes);
+        }
+        unsafe("all round_children TaskSpecs were written across disjoint task slices") {
+            next_frontier.set_len(round_children);
+        }
+
+        let next_base = (base_tid + fn_cnt) as% u32;
+        all_specs.extend_from_slice(fs);
+        task_ok.extend_from_slice(r_ok.as_slice());
+        task_split.extend_from_slice(r_split.as_slice());
+        task_fail.extend_from_slice(r_fail.as_slice());
+        task_node_len.extend_from_slice(r_node_cnt.as_slice());
+        task_child_len.extend_from_slice(r_child_cnt.as_slice());
+        let rcc_s = r_child_cnt.as_slice();
+        let rs_s = r_split.as_slice();
+        task_node_off.reserve(fn_cnt);
+        child_base.reserve(fn_cnt);
         for q in 0..fn_cnt {
-            let cur_tid = all_specs.len() as% u32;
-            all_specs.push(frontier.as_slice()[q]);
-            let mut ro = r_outs.get_mut(q);
-            let nch = ro.child_tasks.len();
-            if ro.split_block {
+            task_node_off.push((tn_base as% u32) + rno_s[q]);
+            child_base.push(next_base + rco_s[q]);
+            let nch = rcc_s[q] as usize;
+            if rs_s[q] {
                 chunks_split = chunks_split + nch;
             } else {
                 blocks_deferred = blocks_deferred + nch;
             }
-            child_base.push(next_base + (next_frontier.len() as% u32));
-            let cts = ro.child_tasks.as_slice();
-            for j in 0..nch {
-                let mut sp = cts[j];
-                sp.parent_task = cur_tid;
-                next_frontier.push(sp);
-            }
-            let taken = TaskOut.{
-                ok: ro.ok,
-                split_block: ro.split_block,
-                fail: ro.fail,
-                kind: vec.Vec::<u8>.new(),
-                tok: vec.Vec::<u32>.new(),
-                tok_end: vec.Vec::<u32>.new(),
-                size: vec.Vec::<u32>.new(),
-                child_tasks: vec.Vec::<TaskSpec>.new(),
-            };
-            let moved = mem.replace(ro, taken);
-            all_outs.push(moved);
         }
         frontier = next_frontier;
     }
@@ -1597,7 +1662,7 @@ pub fn parse_with(t: &Tables, src: &[u8], lx: &plex.LexOut, opts: ParseOpts) -> 
     let mut superseded = col.filled(ntasks, false);
     for tid in 0..ntasks {
         let tspec = all_specs.as_slice()[tid];
-        if tspec.kind != TK_CHUNK || all_outs.get_ref(tid).ok { continue; }
+        if tspec.kind != TK_CHUNK || task_ok.as_slice()[tid] { continue; }
         let pid = tspec.parent_task as usize;
         if pid >= ntasks || fb_done.as_slice()[pid] { continue; }
         let mut anc = all_specs.as_slice()[pid].parent_task;
@@ -1614,7 +1679,7 @@ pub fn parse_with(t: &Tables, src: &[u8], lx: &plex.LexOut, opts: ParseOpts) -> 
         fb_done.as_mut_slice()[pid] = true;
         fallbacks = fallbacks + 1;
         let pspec = all_specs.as_slice()[pid];
-        let mut fb_out = empty_task_out();
+        let mut w1 = count_task_writer(pid as% u32);
         let ok_fb = run_pda(
             t,
             tok_kind,
@@ -1627,11 +1692,60 @@ pub fn parse_with(t: &Tables, src: &[u8], lx: &plex.LexOut, opts: ParseOpts) -> 
             false,
             true,
             pspec.item,
-            &mut fb_out,
+            &mut w1,
         );
-        fb_out.ok = ok_fb;
-        let po = all_outs.get_mut(pid);
-        let _ = mem.replace(po, fb_out);
+        let fb_len = if ok_fb then w1.node_idx else 0;
+        let fb_off = tn_kind.len();
+        if fb_len > 0 {
+            tn_kind.reserve(fb_len);
+            tn_tok.reserve(fb_len);
+            tn_tok_end.reserve(fb_len);
+            tn_size.reserve(fb_len);
+            let mut w2 = TaskWriter.{
+                ok: true,
+                split_block: false,
+                fail: no_fail(),
+                task_id: pid as% u32,
+                write_nodes: true,
+                write_children: false,
+                kind_base: tn_kind.spare_ptr(),
+                tok_base: tn_tok.spare_ptr(),
+                tok_end_base: tn_tok_end.spare_ptr(),
+                size_base: tn_size.spare_ptr(),
+                node_idx: 0,
+                node_cap: fb_len,
+                child_base: mem.dangling::<TaskSpec>(),
+                child_idx: 0,
+                child_cap: 0,
+            };
+            let _ = run_pda(
+                t,
+                tok_kind,
+                mate.as_slice(),
+                pspec.tok_lo as usize,
+                pspec.tok_hi as usize,
+                t.block_nt,
+                EOF,
+                EOF,
+                false,
+                true,
+                pspec.item,
+                &mut w2,
+            );
+            debug.assert(w2.node_idx == fb_len, "pparse: fallback node scatter mismatch");
+            unsafe("all fb_len fallback slots were written") {
+                tn_kind.set_len(fb_off + fb_len);
+                tn_tok.set_len(fb_off + fb_len);
+                tn_tok_end.set_len(fb_off + fb_len);
+                tn_size.set_len(fb_off + fb_len);
+            }
+        }
+        task_ok.as_mut_slice()[pid] = ok_fb;
+        task_split.as_mut_slice()[pid] = false;
+        task_fail.as_mut_slice()[pid] = w1.fail;
+        task_node_off.as_mut_slice()[pid] = fb_off as% u32;
+        task_node_len.as_mut_slice()[pid] = fb_len as% u32;
+        task_child_len.as_mut_slice()[pid] = 0;
     }
     for tid in 0..ntasks {
         let p = all_specs.as_slice()[tid].parent_task;
@@ -1646,9 +1760,9 @@ pub fn parse_with(t: &Tables, src: &[u8], lx: &plex.LexOut, opts: ParseOpts) -> 
     let mut item_best_task = col.filled(ni, NONE);
     let mut item_best_tok = col.filled(ni, NONE);
     for tid in 0..ntasks {
-        if superseded.as_slice()[tid] || all_outs.get_ref(tid).ok { continue; }
+        if superseded.as_slice()[tid] || task_ok.as_slice()[tid] { continue; }
         let it = all_specs.as_slice()[tid].item as usize;
-        let ft = all_outs.get_ref(tid).fail.tok;
+        let ft = task_fail.as_slice()[tid].tok;
         if item_best_task.as_slice()[it] == NONE || ft < item_best_tok.as_slice()[it] {
             item_best_task.as_mut_slice()[it] = tid as% u32;
             item_best_tok.as_mut_slice()[it] = ft;
@@ -1659,7 +1773,7 @@ pub fn parse_with(t: &Tables, src: &[u8], lx: &plex.LexOut, opts: ParseOpts) -> 
         let bt = item_best_task.as_slice()[r];
         if bt != NONE {
             item_status.as_mut_slice()[r] = DROP_SYNTAX;
-            item_fail.as_mut_slice()[r] = all_outs.get_ref(bt as usize).fail;
+            item_fail.as_mut_slice()[r] = task_fail.as_slice()[bt as usize];
         } else if item_status.as_slice()[r] == ITEM_OK {
             let lo = item_tok_lo.as_slice()[r] as usize;
             let hi = item_tok_hi.as_slice()[r] as usize;
@@ -1680,19 +1794,21 @@ pub fn parse_with(t: &Tables, src: &[u8], lx: &plex.LexOut, opts: ParseOpts) -> 
             tid = tid - 1;
             let it = all_specs.as_slice()[tid].item as usize;
             if item_status.as_slice()[it] != ITEM_OK { continue; }
-            let tout = all_outs.get_ref(tid);
             let cbase = child_base.as_slice()[tid] as usize;
-            if tout.split_block {
+            if task_split.as_slice()[tid] {
                 let mut acc: u32 = 1;
-                for j in 0..tout.child_tasks.len() {
+                let nch = task_child_len.as_slice()[tid] as usize;
+                for j in 0..nch {
                     acc = acc + total_nodes.as_slice()[cbase + j];
                 }
                 total_nodes.as_mut_slice()[tid] = acc;
             } else {
                 let mut acc: u32 = 0;
-                let lk = tout.kind.as_slice();
-                let lt = tout.tok.as_slice();
-                for j in 0..lk.len() {
+                let toff = task_node_off.as_slice()[tid] as usize;
+                let tlen = task_node_len.as_slice()[tid] as usize;
+                let lk = &tn_kind.as_slice()[toff..toff + tlen];
+                let lt = &tn_tok.as_slice()[toff..toff + tlen];
+                for j in 0..tlen {
                     if lk[j] == KIND_SPLICE {
                         acc = acc + total_nodes.as_slice()[cbase + (lt[j] as usize)];
                     } else {
@@ -1704,70 +1820,202 @@ pub fn parse_with(t: &Tables, src: &[u8], lx: &plex.LexOut, opts: ParseOpts) -> 
         }
     }
 
-    let mut item_asts = vec.Vec::<ItemAstOut>.with_capacity(ni);
-    for _ in 0..ni {
-        item_asts.push(empty_item_ast());
+    let mut tent_counts = col.filled(ni, 0u32);
+    for r in 0..ni {
+        let rt = item_root_task.as_slice()[r];
+        if item_status.as_slice()[r] == ITEM_OK {
+            if rt == NONE {
+                item_status.as_mut_slice()[r] = DROP_EMPTY;
+            } else {
+                tent_counts.as_mut_slice()[r] = total_nodes.as_slice()[rt as usize];
+            }
+        }
     }
+    let tent_off = scan.offsets(tent_counts.as_slice());
+    let to_s = tent_off.as_slice();
+    let tent_total = to_s[ni] as usize;
+
+    let mut node_kind = vec.Vec::<u8>.with_capacity(tent_total);
+    let mut node_tok = vec.Vec::<u32>.with_capacity(tent_total);
+    let mut node_tok_end = vec.Vec::<u32>.with_capacity(tent_total);
+    let mut node_size = vec.Vec::<u32>.with_capacity(tent_total);
+    let nk_base = node_kind.spare_ptr() as usize;
+    let nt_base = node_tok.spare_ptr() as usize;
+    let ne_base = node_tok_end.spare_ptr() as usize;
+    let ns_base = node_size.spare_ptr() as usize;
+
     let ist_s = item_status.as_slice();
     let irt_s = item_root_task.as_slice();
     let itl_s = item_tok_lo.as_slice();
     let ith_s = item_tok_hi.as_slice();
     let as_s = all_specs.as_slice();
-    let ao_s = all_outs.as_slice();
+    let tsp_s = task_split.as_slice();
+    let tno_s = task_node_off.as_slice();
+    let tnl_s = task_node_len.as_slice();
+    let tcl_s = task_child_len.as_slice();
+    let tnk_s = tn_kind.as_slice();
+    let tnt_s = tn_tok.as_slice();
+    let tne_s = tn_tok_end.as_slice();
+    let tns_s = tn_size.as_slice();
     let cb_s = child_base.as_slice();
     let tn_s = total_nodes.as_slice();
-    thread.par_for_mut(item_asts.as_mut_slice(), fn(r: usize, dst: &mut ItemAstOut) {
-        if ist_s[r] != ITEM_OK {
-            dst.status = ist_s[r];
-            return;
-        }
-        let rt = irt_s[r];
-        if rt == NONE {
-            dst.status = DROP_EMPTY;
-            return;
-        }
-        stitch_item(as_s, ao_s, cb_s, tn_s, tok_kind, rt as usize, itl_s[r] as usize, ith_s[r] as usize, dst);
+
+    thread.par_for(0, ni, fn(r: usize) {
+        let a = to_s[r] as usize;
+        let b = to_s[r + 1] as usize;
+        if a == b || ist_s[r] != ITEM_OK { return; }
+        let rt = irt_s[r] as usize;
+        stitch_item(
+            as_s,
+            tsp_s,
+            tno_s,
+            tnl_s,
+            tcl_s,
+            tnk_s,
+            tnt_s,
+            tne_s,
+            tns_s,
+            cb_s,
+            tn_s,
+            rt,
+            mem.add_mut(nk_base as *mut u8, a),
+            mem.add_mut(nt_base as *mut u32, a),
+            mem.add_mut(ne_base as *mut u32, a),
+            mem.add_mut(ns_base as *mut u32, a),
+            b - a,
+        );
     });
 
-    for r in 0..ni {
-        let ia = item_asts.get_ref(r);
-        if ia.status != ITEM_OK && item_status.as_slice()[r] == ITEM_OK {
-            item_status.as_mut_slice()[r] = ia.status;
-            item_fail.as_mut_slice()[r] = ia.fail;
+    unsafe("all tent_total stitched AST node slots were written across disjoint item ranges") {
+        node_kind.set_len(tent_total);
+        node_tok.set_len(tent_total);
+        node_tok_end.set_len(tent_total);
+        node_size.set_len(tent_total);
+    }
+
+    let mut final_counts = col.filled(ni, 0u32);
+    let mut ret_drop = col.filled(ni, false);
+    let mut ret_fail = col.filled(ni, no_fail());
+    let ret_any = atomic.Bool.new(false);
+    let fc_base = mem.slice_ptr_mut(final_counts.as_mut_slice()) as usize;
+    let rd_base = mem.slice_ptr_mut(ret_drop.as_mut_slice()) as usize;
+    let rf_base = mem.slice_ptr_mut(ret_fail.as_mut_slice()) as usize;
+    let nk_ro = node_kind.as_slice();
+    let nt_ro = node_tok.as_slice();
+    let ns_ro = node_size.as_slice();
+
+    thread.par_for(0, ni, fn(r: usize) {
+        let a = to_s[r] as usize;
+        let b = to_s[r + 1] as usize;
+        if a == b || ist_s[r] != ITEM_OK { return; }
+        let (kw, fn_tok, close_tok) = ret_fn_clause(tok_kind, &nk_ro[a..b], &nt_ro[a..b], &ns_ro[a..b], itl_s[r] as usize, ith_s[r] as usize);
+        if kw != NONE {
+            let mut f = no_fail();
+            f.tok = kw;
+            f.open_tok = fn_tok;
+            f.top = close_tok;
+            unsafe("item r exclusively owns ret_drop[r] and ret_fail[r]") {
+                mem.add_mut(rd_base as *mut bool, r).write(true);
+                mem.add_mut(rf_base as *mut Fail, r).write(f);
+            }
+            ret_any.store(true);
+        } else {
+            unsafe("item r exclusively owns final_counts[r]") {
+                mem.add_mut(fc_base as *mut u32, r).write((b - a) as% u32);
+            }
         }
+    });
+
+    let mut item_node = tent_off;
+    if ret_any.load() {
+        for r in 0..ni {
+            if ret_drop.as_slice()[r] {
+                item_status.as_mut_slice()[r] = DROP_RET_FN_CLAUSE;
+                item_fail.as_mut_slice()[r] = ret_fail.as_slice()[r];
+            }
+        }
+        let comp_off = scan.offsets(final_counts.as_slice());
+        let co_s = comp_off.as_slice();
+        let comp_total = co_s[ni] as usize;
+        let mut c_kind = vec.Vec::<u8>.with_capacity(comp_total);
+        let mut c_tok = vec.Vec::<u32>.with_capacity(comp_total);
+        let mut c_tok_end = vec.Vec::<u32>.with_capacity(comp_total);
+        let mut c_size = vec.Vec::<u32>.with_capacity(comp_total);
+        let ck_base = c_kind.spare_ptr() as usize;
+        let ct_base = c_tok.spare_ptr() as usize;
+        let ce_base = c_tok_end.spare_ptr() as usize;
+        let cs_base = c_size.spare_ptr() as usize;
+        let src_k = node_kind.as_slice();
+        let src_t = node_tok.as_slice();
+        let src_e = node_tok_end.as_slice();
+        let src_s = node_size.as_slice();
+        let src_off = item_node.as_slice();
+        thread.par_for(0, ni, fn(r: usize) {
+            let dst_a = co_s[r] as usize;
+            let dst_b = co_s[r + 1] as usize;
+            if dst_a == dst_b { return; }
+            let src_a = src_off[r] as usize;
+            let len = dst_b - dst_a;
+            unsafe("dst_a..dst_b is disjoint per surviving item and matches src_a..src_a+len") {
+                for j in 0..len {
+                    mem.add_mut(ck_base as *mut u8, dst_a + j).write(src_k[src_a + j]);
+                    mem.add_mut(ct_base as *mut u32, dst_a + j).write(src_t[src_a + j]);
+                    mem.add_mut(ce_base as *mut u32, dst_a + j).write(src_e[src_a + j]);
+                    mem.add_mut(cs_base as *mut u32, dst_a + j).write(src_s[src_a + j]);
+                }
+            }
+        });
+        unsafe("all comp_total compacted AST node slots were written across disjoint item ranges") {
+            c_kind.set_len(comp_total);
+            c_tok.set_len(comp_total);
+            c_tok_end.set_len(comp_total);
+            c_size.set_len(comp_total);
+        }
+        node_kind = c_kind;
+        node_tok = c_tok;
+        node_tok_end = c_tok_end;
+        node_size = c_size;
+        item_node = comp_off;
     }
 
-    let mut item_node_counts = vec.Vec::<u32>.with_capacity(ni);
-    let mut total_kids_data: usize = 0;
-    for r in 0..ni {
-        let ia = item_asts.get_ref(r);
-        item_node_counts.push(ia.kind.len() as% u32);
-        total_kids_data = total_kids_data + ia.kids_data.len();
-    }
-    let item_node = scan.offsets(item_node_counts.as_slice());
-    let total_ast_nodes = item_node.as_slice()[ni] as usize;
+    let in_s = item_node.as_slice();
+    let total_ast_nodes = in_s[ni] as usize;
+    let mut node_deg = col.filled(total_ast_nodes, 0u32);
+    let deg_base = mem.slice_ptr_mut(node_deg.as_mut_slice()) as usize;
+    let ns_final = node_size.as_slice();
+    thread.par_for(0, ni, fn(r: usize) {
+        let a = in_s[r] as usize;
+        let b = in_s[r + 1] as usize;
+        if a == b { return; }
+        let sz = &ns_final[a..b];
+        for v in 0..(b - a) {
+            let deg = node_degree(sz, v);
+            unsafe("a + v lies inside item r's disjoint range in node_deg") {
+                mem.add_mut(deg_base as *mut u32, a + v).write(deg);
+            }
+        }
+    });
 
-    let mut node_kind = vec.Vec::<u8>.with_capacity(total_ast_nodes);
-    let mut node_tok = vec.Vec::<u32>.with_capacity(total_ast_nodes);
-    let mut node_tok_end = vec.Vec::<u32>.with_capacity(total_ast_nodes);
-    let mut node_size = vec.Vec::<u32>.with_capacity(total_ast_nodes);
-    let mut kids_off = vec.Vec::<u32>.with_capacity(total_ast_nodes + 1);
+    let kids_off = scan.offsets(node_deg.as_slice());
+    let ko_s = kids_off.as_slice();
+    let total_kids_data = ko_s[total_ast_nodes] as usize;
     let mut kids_data = vec.Vec::<u32>.with_capacity(total_kids_data);
-    kids_off.push(0);
-
-    for r in 0..ni {
-        let ia = item_asts.get_ref(r);
-        if ia.kind.len() == 0 { continue; }
-        node_kind.extend_from_slice(ia.kind.as_slice());
-        node_tok.extend_from_slice(ia.tok.as_slice());
-        node_tok_end.extend_from_slice(ia.tok_end.as_slice());
-        node_size.extend_from_slice(ia.size.as_slice());
-        let kbase = kids_data.len() as% u32;
-        let ko = ia.kids_off.as_slice();
-        for v in 1..ko.len() {
-            kids_off.push(kbase + ko[v]);
+    let kd_base = kids_data.spare_ptr() as usize;
+    thread.par_for(0, ni, fn(r: usize) {
+        let a = in_s[r] as usize;
+        let b = in_s[r + 1] as usize;
+        if a == b { return; }
+        let sz = &ns_final[a..b];
+        for v in 0..(b - a) {
+            let ka = ko_s[a + v] as usize;
+            let kb = ko_s[a + v + 1] as usize;
+            if ka < kb {
+                fill_node_kids(sz, v, kd_base as *mut u32, ka, kb);
+            }
         }
-        kids_data.extend_from_slice(ia.kids_data.as_slice());
+    });
+    unsafe("all total_kids_data slots were written across disjoint node ranges") {
+        kids_data.set_len(total_kids_data);
     }
 
     let mut diags = vec.Vec::<SynDiag>.new();

@@ -769,25 +769,37 @@ struct ChunkSummary {
 
 impl Copy for ChunkSummary {}
 
-struct ChunkOut {
-    kind: vec.Vec<u16>,
-    start: vec.Vec<u32>,
-    end: vec.Vec<u32>,
-    line: vec.Vec<u32>,
-    err_code: vec.Vec<u16>,
-    err_start: vec.Vec<u32>,
-    err_end: vec.Vec<u32>,
+struct TokWriter {
+    write: bool,
+    kind_base: *mut u16,
+    start_base: *mut u32,
+    end_base: *mut u32,
+    line_base: *mut u32,
+    tok_idx: usize,
+    tok_cap: usize,
+    err_code_base: *mut u16,
+    err_start_base: *mut u32,
+    err_end_base: *mut u32,
+    err_idx: usize,
+    err_cap: usize,
 }
 
-fn empty_chunk_out() -> ChunkOut {
-    return ChunkOut.{
-        kind: vec.Vec::<u16>.new(),
-        start: vec.Vec::<u32>.new(),
-        end: vec.Vec::<u32>.new(),
-        line: vec.Vec::<u32>.new(),
-        err_code: vec.Vec::<u16>.new(),
-        err_start: vec.Vec::<u32>.new(),
-        err_end: vec.Vec::<u32>.new(),
+fn count_writer() -> TokWriter {
+    let u16_d = mem.dangling::<u16>();
+    let u32_d = mem.dangling::<u32>();
+    return TokWriter.{
+        write: false,
+        kind_base: u16_d,
+        start_base: u32_d,
+        end_base: u32_d,
+        line_base: u32_d,
+        tok_idx: 0,
+        tok_cap: 0,
+        err_code_base: u16_d,
+        err_start_base: u32_d,
+        err_end_base: u32_d,
+        err_idx: 0,
+        err_cap: 0,
     };
 }
 
@@ -846,23 +858,37 @@ fn summarize_chunk(d: &Dfa, src: &[u8], lo: usize, hi: usize) -> ChunkSummary {
     return ChunkSummary.{ nl: nl, map: map };
 }
 
-fn push_tok(out: &mut ChunkOut, k: u16, s: usize, e: usize, ln: u32) {
-    out.kind.push(k);
-    out.start.push(s as% u32);
-    out.end.push(e as% u32);
-    out.line.push(ln);
+fn push_tok(out: &mut TokWriter, k: u16, s: usize, e: usize, ln: u32) {
+    let idx = out.tok_idx;
+    if out.write {
+        debug.assert(idx < out.tok_cap, "plex: token write out of chunk capacity");
+        unsafe("idx < tok_cap: slot lies inside chunk's disjoint flat token slice") {
+            mem.add_mut(out.kind_base, idx).write(k);
+            mem.add_mut(out.start_base, idx).write(s as% u32);
+            mem.add_mut(out.end_base, idx).write(e as% u32);
+            mem.add_mut(out.line_base, idx).write(ln);
+        }
+    }
+    out.tok_idx = idx + 1;
 }
 
-fn push_err(out: &mut ChunkOut, code: u16, s: usize, e: usize) {
-    out.err_code.push(code);
-    out.err_start.push(s as% u32);
-    out.err_end.push(e as% u32);
+fn push_err(out: &mut TokWriter, code: u16, s: usize, e: usize) {
+    let idx = out.err_idx;
+    if out.write {
+        debug.assert(idx < out.err_cap, "plex: error write out of chunk capacity");
+        unsafe("idx < err_cap: slot lies inside chunk's disjoint flat error slice") {
+            mem.add_mut(out.err_code_base, idx).write(code);
+            mem.add_mut(out.err_start_base, idx).write(s as% u32);
+            mem.add_mut(out.err_end_base, idx).write(e as% u32);
+        }
+    }
+    out.err_idx = idx + 1;
 }
 
-fn classify_fmt(d: &Dfa, src: &[u8], s: usize, e: usize, eof_lim: usize, at_eof: bool, out: &mut ChunkOut) -> u16 {
+fn classify_fmt(d: &Dfa, src: &[u8], s: usize, e: usize, eof_lim: usize, at_eof: bool, out: &mut TokWriter) -> u16 {
     let mut j = s + 2;
     let mut bad = false;
-    let err_mark = out.err_code.len();
+    let err_mark = out.err_idx;
     loop {
         if j >= e {
             if at_eof && e == eof_lim {
@@ -896,23 +922,41 @@ fn classify_fmt(d: &Dfa, src: &[u8], s: usize, e: usize, eof_lim: usize, at_eof:
     }
 }
 
-fn sort_chunk_errs(out: &mut ChunkOut, start_idx: usize) {
-    let n = out.err_code.len();
+fn sort_chunk_errs(out: &mut TokWriter, start_idx: usize) {
+    if !out.write { return; }
+    let n = out.err_idx;
     if n <= start_idx + 1 { return; }
+    debug.assert(n <= out.err_cap, "plex: error sort out of chunk capacity");
     let mut i = start_idx + 1;
     while i < n {
         let mut j = i;
-        while j > start_idx && out.err_start.as_slice()[j] < out.err_start.as_slice()[j - 1] {
-            out.err_code.swap(j, j - 1);
-            out.err_start.swap(j, j - 1);
-            out.err_end.swap(j, j - 1);
+        while j > start_idx {
+            let p_cur = mem.add_mut(out.err_start_base, j);
+            let p_prev = mem.add_mut(out.err_start_base, j - 1);
+            let s_cur = unsafe("j < n <= err_cap: initialized slot in chunk slice") p_cur.read();
+            let s_prev = unsafe("j - 1 >= start_idx: initialized slot in chunk slice") p_prev.read();
+            if s_cur >= s_prev { break; }
+            unsafe("j and j - 1 are distinct initialized slots inside chunk's disjoint error slice") {
+                p_cur.write(s_prev);
+                p_prev.write(s_cur);
+                let c_cur = mem.add_mut(out.err_code_base, j);
+                let c_prev = mem.add_mut(out.err_code_base, j - 1);
+                let cv = c_cur.read();
+                c_cur.write(c_prev.read());
+                c_prev.write(cv);
+                let e_cur = mem.add_mut(out.err_end_base, j);
+                let e_prev = mem.add_mut(out.err_end_base, j - 1);
+                let ev = e_cur.read();
+                e_cur.write(e_prev.read());
+                e_prev.write(ev);
+            }
             j = j - 1;
         }
         i = i + 1;
     }
 }
 
-fn close_token(d: &Dfa, src: &[u8], state: u8, s: usize, e: usize, ln: u32, closed_by_quote: bool, at_eof: bool, eof_lim: usize, out: &mut ChunkOut) {
+fn close_token(d: &Dfa, src: &[u8], state: u8, s: usize, e: usize, ln: u32, closed_by_quote: bool, at_eof: bool, eof_lim: usize, out: &mut TokWriter) {
     if state == S_WORD || state == S_W_A || state == S_W_AS || state == S_W_F {
         if e - s == 1 && src[s] == B_UNDERSCORE {
             push_tok(out, tables.T_UNDERSCORE as u16, s, e, ln);
@@ -997,12 +1041,12 @@ fn is_b1_state(state: u8) -> bool {
         || state == S_NUM_FLOAT_E_MINUS;
 }
 
-fn emit_fixed_byte(d: &Dfa, src: &[u8], i: usize, cur_line: u32, out: &mut ChunkOut) {
+fn emit_fixed_byte(d: &Dfa, src: &[u8], i: usize, cur_line: u32, out: &mut TokWriter) {
     let k = d.lookup_fixed(&src[i..i + 1]);
     push_tok(out, if k == NO_KIND then KIND_ERROR else k, i, i + 1, cur_line);
 }
 
-fn start_code_byte(d: &Dfa, src: &[u8], trans: &[u16], base: u8, b: u8, i: usize, lo: usize, hi: usize, cur_line: u32, tok_line: u32, out: &mut ChunkOut) -> (u32, u32) {
+fn start_code_byte(d: &Dfa, src: &[u8], trans: &[u16], base: u8, b: u8, i: usize, lo: usize, hi: usize, cur_line: u32, tok_line: u32, out: &mut TokWriter) -> (u32, u32) {
     let v = trans[(base as usize) * 256 + (b as usize)];
     let act = (v >> 8) as% u8;
     if act == ACT_START {
@@ -1018,7 +1062,7 @@ fn owned(ts: u32, lo: usize, hi: usize) -> bool {
     return ts != NONE && ts != OPEN_PRIOR && (ts as usize) >= lo && (ts as usize) < hi;
 }
 
-fn scan_chunk_tokens(d: &Dfa, src: &[u8], lo: usize, hi: usize, limit: usize, stopped: bool, entry_state: u8, base_line: u32, out: &mut ChunkOut) {
+fn scan_chunk_tokens(d: &Dfa, src: &[u8], lo: usize, hi: usize, limit: usize, stopped: bool, entry_state: u8, base_line: u32, out: &mut TokWriter) {
     let trans = d.trans.as_slice();
     let mut state = entry_state;
     let mut cur_line = base_line;
@@ -1228,25 +1272,23 @@ pub fn lex_with(d: &Dfa, src: &[u8], chunk_count: usize) -> LexOut {
     let base_nls = scan.exclusive(nl_counts.as_slice());
     let total_nl = base_nls.as_slice()[m - 1] + nl_counts.as_slice()[m - 1];
 
-    let mut chunk_outs = vec.Vec::<ChunkOut>.with_capacity(m);
-    for _ in 0..m {
-        chunk_outs.push(empty_chunk_out());
-    }
+    let mut tok_counts = col.filled(m, 0u32);
+    let mut err_counts = col.filled(m, 0u32);
+    let tc_base = mem.slice_ptr_mut(tok_counts.as_mut_slice()) as usize;
+    let ec_base = mem.slice_ptr_mut(err_counts.as_mut_slice()) as usize;
     let es_slice = entry_states.as_slice();
     let bn_slice = base_nls.as_slice();
-    thread.par_for_mut(chunk_outs.as_mut_slice(), fn(c: usize, out: &mut ChunkOut) {
+    thread.par_for(0, m, fn(c: usize) {
         let lo = start_off + (c * body_len) / m;
         let hi = start_off + ((c + 1) * body_len) / m;
-        scan_chunk_tokens(d, src, lo, hi, limit, stopped, es_slice[c], 1 + bn_slice[c], out);
+        let mut w = count_writer();
+        scan_chunk_tokens(d, src, lo, hi, limit, stopped, es_slice[c], 1 + bn_slice[c], &mut w);
+        unsafe("chunk c exclusively owns tok_counts[c] and err_counts[c]") {
+            mem.add_mut(tc_base as *mut u32, c).write(w.tok_idx as% u32);
+            mem.add_mut(ec_base as *mut u32, c).write(w.err_idx as% u32);
+        }
     });
 
-    let mut tok_counts = vec.Vec::<u32>.with_capacity(m);
-    let mut err_counts = vec.Vec::<u32>.with_capacity(m);
-    for c in 0..m {
-        let co = chunk_outs.get_ref(c);
-        tok_counts.push(co.kind.len() as% u32);
-        err_counts.push(co.err_code.len() as% u32);
-    }
     let tok_off = scan.offsets(tok_counts.as_slice());
     let err_off = scan.offsets(err_counts.as_slice());
     let total_toks = tok_off.as_slice()[m] as usize;
@@ -1260,20 +1302,54 @@ pub fn lex_with(d: &Dfa, src: &[u8], chunk_count: usize) -> LexOut {
     err_start.reserve(total_chunk_errs + 1);
     err_end.reserve(total_chunk_errs + 1);
 
+    let kind_base = kind.spare_ptr() as usize;
+    let start_base = start.spare_ptr() as usize;
+    let end_base = end.spare_ptr() as usize;
+    let line_base = line.spare_ptr() as usize;
+    let ec_out_base = err_code.spare_ptr() as usize;
+    let es_out_base = err_start.spare_ptr() as usize;
+    let ee_out_base = err_end.spare_ptr() as usize;
     let to_s = tok_off.as_slice();
     let eo_s = err_off.as_slice();
     let pre_errs = err_code.len();
-    for c in 0..m {
-        debug.assert(kind.len() == (to_s[c] as usize), "plex: token compaction offset mismatch");
-        debug.assert(err_code.len() - pre_errs == (eo_s[c] as usize), "plex: error compaction offset mismatch");
-        let co = chunk_outs.get_ref(c);
-        kind.extend_from_slice(co.kind.as_slice());
-        start.extend_from_slice(co.start.as_slice());
-        end.extend_from_slice(co.end.as_slice());
-        line.extend_from_slice(co.line.as_slice());
-        err_code.extend_from_slice(co.err_code.as_slice());
-        err_start.extend_from_slice(co.err_start.as_slice());
-        err_end.extend_from_slice(co.err_end.as_slice());
+
+    thread.par_for(0, m, fn(c: usize) {
+        let ta = to_s[c] as usize;
+        let tb = to_s[c + 1] as usize;
+        let ea = eo_s[c] as usize;
+        let eb = eo_s[c + 1] as usize;
+        if ta == tb && ea == eb { return; }
+        let lo = start_off + (c * body_len) / m;
+        let hi = start_off + ((c + 1) * body_len) / m;
+        let mut w = TokWriter.{
+            write: true,
+            kind_base: mem.add_mut(kind_base as *mut u16, ta),
+            start_base: mem.add_mut(start_base as *mut u32, ta),
+            end_base: mem.add_mut(end_base as *mut u32, ta),
+            line_base: mem.add_mut(line_base as *mut u32, ta),
+            tok_idx: 0,
+            tok_cap: tb - ta,
+            err_code_base: mem.add_mut(ec_out_base as *mut u16, ea),
+            err_start_base: mem.add_mut(es_out_base as *mut u32, ea),
+            err_end_base: mem.add_mut(ee_out_base as *mut u32, ea),
+            err_idx: 0,
+            err_cap: eb - ea,
+        };
+        scan_chunk_tokens(d, src, lo, hi, limit, stopped, es_slice[c], 1 + bn_slice[c], &mut w);
+        debug.assert(w.tok_idx == w.tok_cap, "plex: token scatter count mismatch");
+        debug.assert(w.err_idx == w.err_cap, "plex: error scatter count mismatch");
+    });
+
+    unsafe("all total_toks token slots were written across disjoint chunk slices") {
+        kind.set_len(total_toks);
+        start.set_len(total_toks);
+        end.set_len(total_toks);
+        line.set_len(total_toks);
+    }
+    unsafe("all total_chunk_errs error slots were written across disjoint chunk slices") {
+        err_code.set_len(pre_errs + total_chunk_errs);
+        err_start.set_len(pre_errs + total_chunk_errs);
+        err_end.set_len(pre_errs + total_chunk_errs);
     }
 
     kind.push(tables.T_EOF as u16);

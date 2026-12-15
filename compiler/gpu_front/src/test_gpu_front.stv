@@ -317,3 +317,112 @@ test fn test_pparse_item_recovery_and_syn_diags() {
     debug.assert(po_late.item_status.as_slice()[2] == pparse.DROP_LATE_IMPORT, "expected DROP_LATE_IMPORT");
     debug.assert(has_diag(&po_late, 4, pparse.CASE_NONE), "expected E0004 for pre/late items");
 }
+
+test fn test_plex_flat_scatter_and_multichunk_edges() {
+    let d = plex.dfa();
+
+    // Empty and comment-only sources across multiple chunk counts.
+    let empty = mem.str_bytes("");
+    let lx_empty = assert_lex_chunks(&d, empty);
+    debug.assert(lx_empty.len() == 1 && lx_empty.err_code.len() == 0, "empty input must emit only EOF");
+    assert_tok(&lx_empty, 0, tables.T_EOF as u16, 0, 0, 1);
+
+    let ws_comments = mem.str_bytes("// line 1\n    \n// line 3\n\nlet x = 1;\n// tail 1\n// tail 2\n");
+    let lx_ws = assert_lex_chunks(&d, ws_comments);
+    debug.assert(lx_ws.len() == 6, "expected 5 tokens + EOF around empty comment chunks");
+    assert_tok(&lx_ws, 0, tables.T_KW_LET as u16, 26, 29, 5);
+    assert_tok(&lx_ws, 5, tables.T_EOF as u16, ws_comments.len() as% u32, ws_comments.len() as% u32, 8);
+
+    // BOM + multiple f-string hole errors + invalid UTF-8 in one input.
+    let mut combo = vec.Vec::<u8>.new();
+    combo.push(0xef);
+    combo.push(0xbb);
+    combo.push(0xbf);
+    push_bytes(&mut combo, "let a = f\"{x+1} mid {y*2}\";\n// pad\nlet b = 1; ");
+    combo.push(0xf0);
+    combo.push(0x28);
+    let lx_combo = assert_lex_chunks(&d, combo.as_slice());
+    debug.assert(lx_combo.stop == plex.STOP_INVALID_UTF8, "expected STOP_INVALID_UTF8");
+    debug.assert(lx_combo.err_code.len() == 4, "expected BOM + 2 bad holes + invalid UTF-8");
+    debug.assert(lx_combo.err_code.as_slice()[0] == plex.E_BOM, "expected leading E_BOM");
+    debug.assert(lx_combo.err_code.as_slice()[1] == plex.E_BAD_HOLE, "expected first E_BAD_HOLE");
+    debug.assert(lx_combo.err_code.as_slice()[2] == plex.E_BAD_HOLE, "expected second E_BAD_HOLE");
+    debug.assert(lx_combo.err_code.as_slice()[3] == plex.E_INVALID_UTF8, "expected trailing E_INVALID_UTF8");
+
+    // Large multi-chunk source exercises multi-chunk carry-state and `prims.scan` above threshold.
+    let large_buf = build_large_block_src(120, true, 999);
+    let large = large_buf.as_slice();
+    debug.assert(large.len() > 4096, "expected >4 KiB source");
+    let lx_base = plex.lex_with(&d, large, 1);
+    let splits: [usize; 6] = [2, 3, 7, 13, 32, 64];
+    for i in 0..splits.len() {
+        let lx_p = plex.lex_with(&d, large, splits[i]);
+        debug.assert(lx_p.tokens_eq(&lx_base), "large source lex must match across chunk counts");
+    }
+}
+
+test fn test_pparse_ret_fn_compaction_and_empty_edges() {
+    let d = plex.dfa();
+    let t = pparse.tables();
+
+    let seq_opts = pparse.ParseOpts.{ split_threshold: 1_000_000, stmt_stride: 32, chunk_count: 1 };
+    let par_opts = pparse.ParseOpts.{ split_threshold: 0, stmt_stride: 2, chunk_count: 7 };
+
+    // Empty and comment-only files yield 0 items and 0 AST nodes.
+    let cmt = mem.str_bytes("// just a comment\n// second line\n");
+    let po_cmt_seq = pparse.parse_with(&t, cmt, &plex.lex_with(&d, cmt, 1), seq_opts);
+    let po_cmt_par = pparse.parse_with(&t, cmt, &plex.lex_with(&d, cmt, 5), par_opts);
+    debug.assert(po_cmt_seq.items() == 0 && po_cmt_seq.nodes() == 0, "comment-only file must have 0 items/nodes");
+    debug.assert(po_cmt_seq.kids_off.len() == 1 && po_cmt_seq.kids_data.len() == 0, "expected single 0 in kids_off");
+    debug.assert(po_cmt_par.ast_eq(&po_cmt_seq), "comment-only parallel parse must match sequential");
+
+    // All items dropped -> 0 AST nodes, empty kids_data, exact diagnostics.
+    let all_bad = mem.str_bytes("orphan = 1;\nfn bad() { let x = ; }\nimport std.mem;\n");
+    let po_bad_seq = pparse.parse_with(&t, all_bad, &plex.lex_with(&d, all_bad, 1), seq_opts);
+    let po_bad_par = pparse.parse_with(&t, all_bad, &plex.lex_with(&d, all_bad, 5), par_opts);
+    debug.assert(po_bad_seq.items() == 3 && po_bad_seq.nodes() == 0, "all dropped items must emit 0 nodes");
+    debug.assert(po_bad_par.ast_eq(&po_bad_seq), "all-dropped parallel parse must match sequential");
+
+    // Interleaved DROP_RET_FN_CLAUSE items compact cleanly while preserving surviving items and kids.
+    let mixed = mem.str_bytes(
+        "fn head(a: u32, b: u32) -> u32 {\n    if a < b { return b; }\n    return a;\n}\nfn bad1() -> fn() needs(avx2) {\n    return f;\n}\nfn mid(xs: &[u32]) -> u32 {\n    let mut s: u32 = 0;\n    for i in 0..xs.len() { s +%= xs[i]; }\n    return s;\n}\nfn bad2() -> &fn() without(alloc) {\n    return g;\n}\nconst TAIL: u32 = 9;\n",
+    );
+    let po_mix_seq = pparse.parse_with(&t, mixed, &plex.lex_with(&d, mixed, 1), seq_opts);
+    let po_mix_par = pparse.parse_with(&t, mixed, &plex.lex_with(&d, mixed, 7), par_opts);
+    debug.assert(po_mix_seq.items() == 5, "expected 5 items");
+    debug.assert(po_mix_seq.item_ok(0) && !po_mix_seq.item_ok(1) && po_mix_seq.item_ok(2) && !po_mix_seq.item_ok(3) && po_mix_seq.item_ok(4), "expected alternating ok/drop");
+    debug.assert(po_mix_seq.item_status.as_slice()[1] == pparse.DROP_RET_FN_CLAUSE, "expected DROP_RET_FN_CLAUSE on item 1");
+    debug.assert(po_mix_seq.item_status.as_slice()[3] == pparse.DROP_RET_FN_CLAUSE, "expected DROP_RET_FN_CLAUSE on item 3");
+    debug.assert(po_mix_seq.diags.len() == 2 && po_mix_seq.nodes() > 0 && po_mix_seq.kids_data.len() > 0, "expected surviving AST and kids");
+    debug.assert(po_mix_par.ast_eq(&po_mix_seq), "ret-fn compaction parallel parse must match sequential AST");
+}
+
+test fn test_pparse_deferred_error_and_large_multi_chunk_parity() {
+    let d = plex.dfa();
+    let t = pparse.tables();
+
+    let seq_opts = pparse.ParseOpts.{ split_threshold: 1_000_000, stmt_stride: 32, chunk_count: 1 };
+    let par_opts = pparse.ParseOpts.{ split_threshold: 0, stmt_stride: 2, chunk_count: 9 };
+
+    // Syntax error after a deferred inner block in the same task.
+    let defer_err = mem.str_bytes(
+        "fn defer_then_err(x: u32) -> u32 {\n    if x > 0 {\n        let a = x + 1;\n        let b = a * 2;\n    }\n    let broken = ;\n    return 0;\n}\nfn tail_ok(y: u32) -> u32 { return y + 1; }\n",
+    );
+    let po_de_seq = pparse.parse_with(&t, defer_err, &plex.lex_with(&d, defer_err, 1), seq_opts);
+    let po_de_par = pparse.parse_with(&t, defer_err, &plex.lex_with(&d, defer_err, 5), par_opts);
+    debug.assert(!po_de_seq.item_ok(0) && po_de_seq.item_ok(1), "expected item 0 error and item 1 OK");
+    debug.assert(po_de_par.blocks_deferred > 0, "expected deferred inner block before error");
+    debug.assert(po_de_par.ast_eq(&po_de_seq), "deferred-before-error parse must match sequential AST/diags");
+
+    // Large multi-chunk program (> 2048 AST nodes) exercising parallel scan and flat scatter.
+    let big_buf = build_large_block_src(260, true, 999);
+    let big_src = big_buf.as_slice();
+    let lx_big1 = plex.lex_with(&d, big_src, 1);
+    let lx_big13 = plex.lex_with(&d, big_src, 13);
+    debug.assert(lx_big1.tokens_eq(&lx_big13), "big source lex parity failed");
+    let seq_big = pparse.parse_with(&t, big_src, &lx_big1, seq_opts);
+    let par_big = pparse.parse_with(&t, big_src, &lx_big13, pparse.ParseOpts.{ split_threshold: 0, stmt_stride: 3, chunk_count: 13 });
+    debug.assert(seq_big.nodes() > 2048, "expected >2048 AST nodes");
+    debug.assert(par_big.chunks_split > 0 && par_big.rounds >= 3, "expected multi-round chunk splitting");
+    debug.assert(par_big.ast_eq(&seq_big), "large multi-chunk AST must match sequential baseline");
+}
