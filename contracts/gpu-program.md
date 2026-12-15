@@ -7,7 +7,7 @@ this contract and must stay within 400 tokens.
 
 ```text
 stave build --target gpu-sm86 [--release] [--alloc-check] [--timings]
-stave run   --target gpu-sm86 [-- ARGS...]
+stave run   --target gpu-sm86 [--release] [--alloc-check] [-- ARGS...]
 stave test  --target gpu-sm86        # E1001 (not run) on a host without a usable GPU
 ```
 
@@ -117,6 +117,9 @@ may itself return 101 or 125. The report line on stderr tells the cases apart. A
 to the program's panic sink, if one is registered.
 
 ## Allocation checker (`--alloc-check`, `gpu-sm86` only in v1)
+
+Not built yet: `--alloc-check` is refused at `codegen` (exit 2) until the device allocator has the
+checks below.
 
 The allocator adds 16 B red zones around each block (the front one also holds the block's size
 and allocation site), fills freed blocks with `0xDB`, and checks the bitmap state on each free. On
