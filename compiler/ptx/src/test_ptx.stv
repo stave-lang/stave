@@ -778,6 +778,9 @@ test fn program_lint_rules() {
 
     let bad_ld = ".version 7.3\n.target sm_86\n.address_size 64\n.visible .entry __stave_rt() {\n\t.reg .b32 %r<1>;\n\t.reg .b64 %rd<1>;\n\tld.u32 %r0, [%rd0];\n\tret;\n}\n";
     debug.assert(lint.check(mem.str_bytes(bad_ld), false).is_err(), "program lint rejects generic ld without space");
+
+    let bad_kernel_global = ".version 7.1\n.target sm_86\n.address_size 64\n\t.global .align 4 .b8 g[4];\n.visible .entry k() { ret; }\n";
+    debug.assert(lint.check(mem.str_bytes(bad_kernel_global), true).is_err(), "kernel lint rejects .global directive");
 }
 
 test fn program_calls_thunks_and_entry_stub() {
@@ -1078,6 +1081,33 @@ test fn program_refusals() {
         "}",
     ]), "runtime.gpu.start.entry with wrong param type is refused");
 
+    debug.assert(refused(&[
+        "type t0 int s 64",
+        "main @0",
+        "fn @0 main.main() {",
+        "b0():",
+        "  ret",
+        "}",
+        "fn @1 runtime.gpu.start.entry(t0) {",
+        "b0(%0: t0):",
+        "  ret",
+        "}",
+    ]), "runtime.gpu.start.entry with signed i64 param is refused");
+
+    debug.assert(refused(&[
+        "type t0 int s 32",
+        "type t1 int u 32",
+        "main @0",
+        "fn @0 main.main() {",
+        "b0():",
+        "  ret",
+        "}",
+        "fn @1 runtime.panic.trap(t0, t1) {",
+        "b0(%0: t0, %1: t1):",
+        "  ret",
+        "}",
+    ]), "runtime.panic.trap with signed i32 param is refused");
+
     let mut cyc = loaded(&[
         "type t0 int u 64",
         "static 0 t0 main.a",
@@ -1098,4 +1128,174 @@ test fn program_refusals() {
     cyc.m.ref_add.push(0);
     let mut cyc_out = vec.Vec::<u8>.new();
     debug.assert(module.emit(&cyc.m, &mut cyc_out).is_err(), "cyclic static initializer is refused cleanly");
+}
+
+test fn program_sub32_func_abi() {
+    let t = ptx(&[
+        "type t0 bool",
+        "type t1 int u 8",
+        "type t2 int s 8",
+        "type t3 int u 16",
+        "type t4 int s 16",
+        "type t5 fntype t0 t1 t2 t3 t4 -> t4",
+        "type t6 fntype t0 -> t0",
+        "type t7 int u 64",
+        "main @0",
+        "fn @0 main.main() -> t2 {",
+        "b0():",
+        "  %0 = call t0 @1 1",
+        "  %1 = call t1 @2 200",
+        "  %2 = call t2 @3 -5",
+        "  %3 = call t3 @4 50000",
+        "  %4 = call t4 @5 %0 %1 %2 %3 -1000",
+        "  %5 = call t4 @6 %0 %1 %2 %3 %4 @5",
+        "  %6 = fn.make t6 @7 0",
+        "  %7 = call.ind t0 %6 %0",
+        "  %8 = call t0 @8 %7 @1",
+        "  %9 = select t2 %8 10 -10",
+        "  %10 = cast.wrap t2 %5",
+        "  %11 = add.wrap t2 %9 %10",
+        "  ret %11",
+        "}",
+        "fn @1 main.flip(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = not t0 %0",
+        "  ret %1",
+        "}",
+        "fn @2 main.bump_u8(t1) -> t1 {",
+        "b0(%0: t1):",
+        "  %1 = add.wrap t1 %0 1",
+        "  ret %1",
+        "}",
+        "fn @3 main.bump_s8(t2) -> t2 {",
+        "b0(%0: t2):",
+        "  %1 = add.wrap t2 %0 1",
+        "  ret %1",
+        "}",
+        "fn @4 main.bump_u16(t3) -> t3 {",
+        "b0(%0: t3):",
+        "  %1 = add.wrap t3 %0 1",
+        "  ret %1",
+        "}",
+        "fn @5 main.mix_s16(t0, t1, t2, t3, t4) -> t4 {",
+        "b0(%0: t0, %1: t1, %2: t2, %3: t3, %4: t4):",
+        "  %5 = cast t4 %1",
+        "  %6 = cast t4 %2",
+        "  %7 = cast.wrap t4 %3",
+        "  %8 = add.wrap t4 %5 %6",
+        "  %9 = add.wrap t4 %8 %7",
+        "  %10 = add.wrap t4 %9 %4",
+        "  %11 = select t4 %0 %10 %4",
+        "  ret %11",
+        "}",
+        "fn @6 main.apply_mix(t0, t1, t2, t3, t4, t5) -> t4 {",
+        "b0(%0: t0, %1: t1, %2: t2, %3: t3, %4: t4, %5: t5):",
+        "  %6 = call.ind t4 %5 %0 %1 %2 %3 %4",
+        "  ret %6",
+        "}",
+        "fn @7 main.flip_clos(t0, t7) -> t0 {",
+        "b0(%0: t0, %1: t7):",
+        "  %2 = not t0 %0",
+        "  ret %2",
+        "}",
+        "fn @8 main.apply_bool(t0, t6) -> t0 {",
+        "b0(%0: t0, %1: t6):",
+        "  %2 = call.ind t0 %1 %0",
+        "  ret %2",
+        "}",
+    ]);
+    let s = t.as_slice();
+    debug.assert(!has(s, ".param .u8") && !has(s, ".param .s8") && !has(s, ".param .u16") && !has(s, ".param .s16"), ".func ABI emits no raw 8/16-bit .param types");
+    debug.assert(has(s, ".func (.param .align 1 .b8 main$2emain_ret_0[1]) main$2emain();"), "main returning i8 uses .align 1 .b8[1]");
+    debug.assert(has(s, ".param .align 1 .b8 __rt_r[1];"), "__stave_rt return param uses .align 1 .b8[1]");
+    debug.assert(has(s, ".func (.param .align 2 .b8 __stave_thunk_main$2emix_s16_ret_0[2]) __stave_thunk_main$2emix_s16(.param .align 1 .b8 __stave_thunk_main$2emix_s16_param_0[1], .param .align 1 .b8 __stave_thunk_main$2emix_s16_param_1[1], .param .align 1 .b8 __stave_thunk_main$2emix_s16_param_2[1], .param .align 2 .b8 __stave_thunk_main$2emix_s16_param_3[2], .param .align 2 .b8 __stave_thunk_main$2emix_s16_param_4[2], .param .u64 __stave_thunk_main$2emix_s16_env);"), "thunk uses byte-array ABI for all sub-32-bit scalars");
+    debug.assert(has(s, "__stave_thunk_main$2eflip"), "bare bool fn value emits thunk");
+    debug.assert(has(s, ".callprototype (.param .align 2 .b8 _[2]) _ (.param .align 1 .b8 _[1], .param .align 1 .b8 _[1], .param .align 1 .b8 _[1], .param .align 2 .b8 _[2], .param .align 2 .b8 _[2], .param .u64 _);"), "callprototype uses byte-array ABI for sub-32-bit scalars");
+    debug.assert(has(s, ".callprototype (.param .align 1 .b8 _[1]) _ (.param .align 1 .b8 _[1], .param .u64 _);"), "bool callprototype uses .align 1 .b8[1]");
+}
+
+test fn program_escaped_local_slot_provenance() {
+    let via_call = ptx(&[
+        "type t0 int u 32",
+        "type t1 ptr mut t0",
+        "type t2 ptr mut t1",
+        "type t3 tuple",
+        "main @0",
+        "fn @0 main.main(t1) -> t0 {",
+        "b0(%0: t1):",
+        "  %1 = slot t1",
+        "  %2 = slot t2",
+        "  store () %1 42",
+        "  store () %2 %1",
+        "  call () @1 %2 %0",
+        "  %3 = load t1 %2",
+        "  %4 = load t0 %3",
+        "  ret %4",
+        "}",
+        "fn @1 main.overwrite(t2, t1) {",
+        "b0(%0: t2, %1: t1):",
+        "  store () %0 %1",
+        "  ret",
+        "}",
+    ]);
+    let s1 = via_call.as_slice();
+    debug.assert(has(s1, "isspacep.local ") && has(s1, "$L__LDL_") && has(s1, "ld.global.u32 "), "dereference of pointer loaded from call-escaped .local slot dispatches across spaces");
+    debug.assert(find(s1, "isspacep.local ") < find(s1, "ld.local.u32 "), "isspacep.local guard precedes ld.local.u32 on escaped .local slot");
+
+    let via_ind_agg_store_clos = ptx(&[
+        "type t0 int u 32",
+        "type t1 ptr mut t0",
+        "type t2 ptr mut t1",
+        "type t3 tuple",
+        "type t4 fntype t2 t1 -> t3",
+        "type t5 tuple t2",
+        "type t6 ptr mut t2",
+        "type t7 fntype t1 -> t3",
+        "main @0",
+        "fn @0 main.main(t1, t4, t6) -> t0 {",
+        "b0(%0: t1, %1: t4, %2: t6):",
+        "  %3 = slot t1",
+        "  %4 = slot t2",
+        "  %5 = slot t2",
+        "  %6 = slot t2",
+        "  %7 = slot t2",
+        "  store () %3 42",
+        "  store () %4 %3",
+        "  store () %5 %3",
+        "  store () %6 %3",
+        "  store () %7 %3",
+        "  call.ind () %1 %4 %0",
+        "  %8 = make t5 %5",
+        "  call () @1 %8 %0",
+        "  store () %2 %6",
+        "  %9 = fn.make t7 @2 %7",
+        "  call.ind () %9 %0",
+        "  %10 = load t1 %4",
+        "  %11 = load t0 %10",
+        "  %12 = load t1 %5",
+        "  %13 = load t0 %12",
+        "  %14 = load t1 %6",
+        "  %15 = load t0 %14",
+        "  %16 = load t1 %7",
+        "  %17 = load t0 %16",
+        "  %18 = add.wrap t0 %11 %13",
+        "  %19 = add.wrap t0 %15 %17",
+        "  %20 = add.wrap t0 %18 %19",
+        "  ret %20",
+        "}",
+        "fn @1 main.overwrite_agg(t5, t1) {",
+        "b0(%0: t5, %1: t1):",
+        "  %2 = get t2 %0 0",
+        "  store () %2 %1",
+        "  ret",
+        "}",
+        "fn @2 main.overwrite_clos(t1, t2) {",
+        "b0(%0: t1, %1: t2):",
+        "  store () %1 %0",
+        "  ret",
+        "}",
+    ]);
+    let s2 = via_ind_agg_store_clos.as_slice();
+    debug.assert(has(s2, "isspacep.local ") && has(s2, "$L__LDL_") && has(s2, "ld.global.u32 "), "call.ind, aggregate, store-value, and fn.make-escaped .local slots dispatch across spaces");
+    debug.assert(find(s2, "isspacep.local ") < find(s2, "ld.local.u32 "), "isspacep.local guard precedes ld.local.u32 for all escaped .local slot dereferences");
 }

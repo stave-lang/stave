@@ -2212,10 +2212,10 @@ fn emit_call_block(s: &mut cx.Cx, indirect: bool, callee_g: u32, fn_or_ft: u32, 
             return;
         }
         s.op("\t.param ");
-        cx.push_param_prefix(m, l, pt, &mut s.out);
+        cx.push_param_prefix(m, l, pt, true, &mut s.out);
         s.out.push(32);
         push_call_param_name(cid, k, false, false, &mut s.out);
-        cx.push_param_suffix(m, l, pt, &mut s.out);
+        cx.push_param_suffix(m, l, pt, true, &mut s.out);
         s.end();
     }
     if indirect {
@@ -2230,10 +2230,10 @@ fn emit_call_block(s: &mut cx.Cx, indirect: bool, callee_g: u32, fn_or_ft: u32, 
             return;
         }
         s.op("\t.param ");
-        cx.push_param_prefix(m, l, rt, &mut s.out);
+        cx.push_param_prefix(m, l, rt, true, &mut s.out);
         s.out.push(32);
         push_call_param_name(cid, 0, true, false, &mut s.out);
-        cx.push_param_suffix(m, l, rt, &mut s.out);
+        cx.push_param_suffix(m, l, rt, true, &mut s.out);
         s.end();
     }
     let mut pn = vec.Vec::<u8>.new();
@@ -2256,17 +2256,17 @@ fn emit_call_block(s: &mut cx.Cx, indirect: bool, callee_g: u32, fn_or_ft: u32, 
         bytes.push_str(&mut s.out, ": .callprototype (");
         if has_ret {
             bytes.push_str(&mut s.out, ".param ");
-            cx.push_param_prefix(m, l, rt, &mut s.out);
+            cx.push_param_prefix(m, l, rt, true, &mut s.out);
             bytes.push_str(&mut s.out, " _");
-            cx.push_param_suffix(m, l, rt, &mut s.out);
+            cx.push_param_suffix(m, l, rt, true, &mut s.out);
         }
         bytes.push_str(&mut s.out, ") _ (");
         for k in 0..ps.len() {
             if k > 0 { bytes.push_str(&mut s.out, ", "); }
             bytes.push_str(&mut s.out, ".param ");
-            cx.push_param_prefix(m, l, ps[k], &mut s.out);
+            cx.push_param_prefix(m, l, ps[k], true, &mut s.out);
             bytes.push_str(&mut s.out, " _");
-            cx.push_param_suffix(m, l, ps[k], &mut s.out);
+            cx.push_param_suffix(m, l, ps[k], true, &mut s.out);
         }
         if ps.len() > 0 { bytes.push_str(&mut s.out, ", "); }
         bytes.push_str(&mut s.out, ".param .u64 _);");

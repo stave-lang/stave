@@ -692,6 +692,7 @@ impl Cx {
         self.ins_slot = col.filled(nins, NONE);
         let mut agg_sp = col.filled(nv, SP_NONE);
         let mut val_slot = col.filled(nv, NONE);
+        let mut agg_slot = col.filled(nv, NONE);
         let mut slot_sp = vec.Vec::<u8>.new();
         // Pre-allocate one `.local` slot ID per `slot` instruction.
         for b in blo..blo + nb {
@@ -733,6 +734,7 @@ impl Cx {
         let vs = self.val_sp.as_mut_slice();
         let ags = agg_sp.as_mut_slice();
         let vsl = val_slot.as_mut_slice();
+        let asl = agg_slot.as_mut_slice();
         let ssp = slot_sp.as_mut_slice();
         let mut converged = false;
         for _round in 0usize..16 {
@@ -753,18 +755,90 @@ impl Cx {
                             let sk = vsl[p as usize];
                             if sk == NONE - 1 || (sk == NONE && (vs[p as usize] & SP_LOCAL) != 0) {
                                 if vsp != SP_NONE {
-                                    for j in 0..ssp.len() {
-                                        if ssp[j] != SP_ALL {
-                                            ssp[j] = SP_ALL;
-                                            ch = true;
-                                        }
-                                    }
+                                    taint_slot(ssp, NONE - 1, &mut ch);
                                 }
                             } else if sk != NONE {
                                 let ski = sk as usize;
                                 if (ssp[ski] | vsp) != ssp[ski] {
                                     ssp[ski] = ssp[ski] | vsp;
                                     ch = true;
+                                }
+                            }
+                        }
+                        if m.opnd_kind.as_slice()[vo] == model.O_VALUE {
+                            let vv = m.opnd_id.as_slice()[vo] as usize;
+                            taint_slot(ssp, vsl[vv], &mut ch);
+                            taint_slot(ssp, asl[vv], &mut ch);
+                        }
+                        continue;
+                    }
+                    if op == ir_text_terminals.IR_T_KW_CALL || op == ir_text_terminals.IR_T_CALL_DOT_IND {
+                        for k in 0..on {
+                            if m.opnd_kind.as_slice()[ol + k] == model.O_VALUE {
+                                let av = m.opnd_id.as_slice()[ol + k] as usize;
+                                taint_slot(ssp, vsl[av], &mut ch);
+                                taint_slot(ssp, asl[av], &mut ch);
+                            }
+                        }
+                        if res != NONE && self.is_program {
+                            let r = res as usize;
+                            if regs.is_reg(regs.class_of(m, m.ins_ty.as_slice()[i])) {
+                                if vs[r] != SP_ALL {
+                                    vs[r] = SP_ALL;
+                                    ch = true;
+                                }
+                            } else if ags[r] != SP_ALL {
+                                ags[r] = SP_ALL;
+                                ch = true;
+                            }
+                        }
+                        continue;
+                    }
+                    if op == ir_text_terminals.IR_T_INTR {
+                        for k in 0..on {
+                            if m.opnd_kind.as_slice()[ol + k] == model.O_VALUE {
+                                let av = m.opnd_id.as_slice()[ol + k] as usize;
+                                taint_slot(ssp, vsl[av], &mut ch);
+                                taint_slot(ssp, asl[av], &mut ch);
+                            }
+                        }
+                        if res != NONE {
+                            let r = res as usize;
+                            let nm = m.intr.row(m.ins_intr.as_slice()[i] as usize);
+                            if nm.len() >= 9 && (&nm[0..9]).eq(mem.str_bytes("ld_shared")) {
+                                if (vs[r] | SP_SHARED) != vs[r] {
+                                    vs[r] = vs[r] | SP_SHARED;
+                                    ch = true;
+                                }
+                            } else if nm.eq(mem.str_bytes("static_addr")) {
+                                if (vs[r] | SP_GLOBAL) != vs[r] {
+                                    vs[r] = vs[r] | SP_GLOBAL;
+                                    ch = true;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if op == ir_text_terminals.IR_T_FN_DOT_MAKE {
+                        for k in 0..on {
+                            if m.opnd_kind.as_slice()[ol + k] == model.O_STR {
+                                if res != NONE && (ags[res as usize] | SP_CONST) != ags[res as usize] {
+                                    ags[res as usize] = ags[res as usize] | SP_CONST;
+                                    ch = true;
+                                }
+                            } else if m.opnd_kind.as_slice()[ol + k] == model.O_VALUE {
+                                let s = m.opnd_id.as_slice()[ol + k] as usize;
+                                taint_slot(ssp, vsl[s], &mut ch);
+                                taint_slot(ssp, asl[s], &mut ch);
+                                if res != NONE {
+                                    let r = res as usize;
+                                    let u = vs[s] | ags[s];
+                                    if (ags[r] | u) != ags[r] {
+                                        ags[r] = ags[r] | u;
+                                        ch = true;
+                                    }
+                                    let sa = merge_slot(vsl[s], asl[s]);
+                                    update_agg_slot(asl, r, sa, &mut ch);
                                 }
                             }
                         }
@@ -780,11 +854,8 @@ impl Cx {
                                 vs[r] = vs[r] | u;
                                 ch = true;
                             }
-                            if vsl[s] != NONE && vsl[r] != vsl[s] {
-                                vsl[r] = if vsl[r] == NONE || vsl[r] == vsl[s] then vsl[s] else NONE - 1;
-                                if vsl[r] == NONE - 1 && vs[r] != SP_ALL { vs[r] = SP_ALL; }
-                                ch = true;
-                            }
+                            let sv = vsl[s];
+                            update_slot(vsl, vs, r, sv, &mut ch);
                         }
                     } else if op == ir_text_terminals.IR_T_KW_ADD || op == ir_text_terminals.IR_T_ADD_DOT_WRAP || op == ir_text_terminals.IR_T_KW_SUB || op == ir_text_terminals.IR_T_SUB_DOT_WRAP {
                         for k in 0..on {
@@ -794,11 +865,8 @@ impl Cx {
                                     vs[r] = vs[r] | vs[s];
                                     ch = true;
                                 }
-                                if vsl[s] != NONE && vsl[r] != vsl[s] {
-                                    vsl[r] = if vsl[r] == NONE || vsl[r] == vsl[s] then vsl[s] else NONE - 1;
-                                    if vsl[r] == NONE - 1 && vs[r] != SP_ALL { vs[r] = SP_ALL; }
-                                    ch = true;
-                                }
+                                let sv = vsl[s];
+                                update_slot(vsl, vs, r, sv, &mut ch);
                             }
                         }
                         if (vs[r] & (SP_LOCAL | SP_SHARED)) != 0 && (vsl[r] == NONE || vsl[r] == NONE - 1) && vs[r] != SP_ALL {
@@ -822,14 +890,13 @@ impl Cx {
                                     ags[r] = ags[r] | ags[s];
                                     ch = true;
                                 }
-                                if vsl[s] != NONE && vsl[r] != vsl[s] {
-                                    vsl[r] = if vsl[r] == NONE || vsl[r] == vsl[s] then vsl[s] else NONE - 1;
-                                    if vsl[r] == NONE - 1 && vs[r] != SP_ALL { vs[r] = SP_ALL; }
-                                    ch = true;
-                                }
+                                let sv = vsl[s];
+                                let sa = asl[s];
+                                update_slot(vsl, vs, r, sv, &mut ch);
+                                update_agg_slot(asl, r, sa, &mut ch);
                             }
                         }
-                    } else if op == ir_text_terminals.IR_T_KW_MAKE || op == ir_text_terminals.IR_T_KW_SET || op == ir_text_terminals.IR_T_ENUM_DOT_MAKE || op == ir_text_terminals.IR_T_FN_DOT_MAKE {
+                    } else if op == ir_text_terminals.IR_T_KW_MAKE || op == ir_text_terminals.IR_T_KW_SET || op == ir_text_terminals.IR_T_ENUM_DOT_MAKE {
                         for k in 0..on {
                             if m.opnd_kind.as_slice()[ol + k] == model.O_STR {
                                 if (ags[r] | SP_CONST) != ags[r] {
@@ -843,6 +910,8 @@ impl Cx {
                                     ags[r] = ags[r] | u;
                                     ch = true;
                                 }
+                                let sa = merge_slot(vsl[s], asl[s]);
+                                update_agg_slot(asl, r, sa, &mut ch);
                             }
                         }
                     } else if op == ir_text_terminals.IR_T_SLICE_DOT_MAKE {
@@ -852,6 +921,7 @@ impl Cx {
                                 ags[r] = ags[r] | vs[s];
                                 ch = true;
                             }
+                            update_agg_slot(asl, r, vsl[s], &mut ch);
                         }
                     } else if op == ir_text_terminals.IR_T_SLICE_DOT_PTR {
                         if on >= 1 {
@@ -860,23 +930,28 @@ impl Cx {
                                 vs[r] = vs[r] | u;
                                 ch = true;
                             }
+                            if m.opnd_kind.as_slice()[ol] == model.O_VALUE {
+                                let s = m.opnd_id.as_slice()[ol] as usize;
+                                update_slot(vsl, vs, r, asl[s], &mut ch);
+                            }
                         }
                     } else if op == ir_text_terminals.IR_T_KW_GET || op == ir_text_terminals.IR_T_ENUM_DOT_GET {
                         if on >= 1 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
                             let s = m.opnd_id.as_slice()[ol] as usize;
                             let u = ags[s];
-                            if u != SP_NONE {
-                                if regs.is_reg(regs.class_of(m, m.ins_ty.as_slice()[i])) {
-                                    if (vs[r] | u) != vs[r] {
-                                        vs[r] = vs[r] | u;
-                                        ch = true;
-                                    }
-                                } else {
-                                    if (ags[r] | u) != ags[r] {
-                                        ags[r] = ags[r] | u;
-                                        ch = true;
-                                    }
+                            if regs.is_reg(regs.class_of(m, m.ins_ty.as_slice()[i])) {
+                                if u != SP_NONE && (vs[r] | u) != vs[r] {
+                                    vs[r] = vs[r] | u;
+                                    ch = true;
                                 }
+                                update_slot(vsl, vs, r, asl[s], &mut ch);
+                            } else {
+                                if u != SP_NONE && (ags[r] | u) != ags[r] {
+                                    ags[r] = ags[r] | u;
+                                    ch = true;
+                                }
+                                let sa = asl[s];
+                                update_agg_slot(asl, r, sa, &mut ch);
                             }
                         }
                     } else if op == ir_text_terminals.IR_T_KW_LOAD && on >= 1 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
@@ -907,31 +982,6 @@ impl Cx {
                             ags[r] = ags[r] | loaded_sp;
                             ch = true;
                         }
-                    } else if op == ir_text_terminals.IR_T_KW_CALL || op == ir_text_terminals.IR_T_CALL_DOT_IND {
-                        if self.is_program {
-                            if regs.is_reg(regs.class_of(m, m.ins_ty.as_slice()[i])) {
-                                if vs[r] != SP_ALL {
-                                    vs[r] = SP_ALL;
-                                    ch = true;
-                                }
-                            } else if ags[r] != SP_ALL {
-                                ags[r] = SP_ALL;
-                                ch = true;
-                            }
-                        }
-                    } else if op == ir_text_terminals.IR_T_INTR {
-                        let nm = m.intr.row(m.ins_intr.as_slice()[i] as usize);
-                        if nm.len() >= 9 && (&nm[0..9]).eq(mem.str_bytes("ld_shared")) {
-                            if (vs[r] | SP_SHARED) != vs[r] {
-                                vs[r] = vs[r] | SP_SHARED;
-                                ch = true;
-                            }
-                        } else if nm.eq(mem.str_bytes("static_addr")) {
-                            if (vs[r] | SP_GLOBAL) != vs[r] {
-                                vs[r] = vs[r] | SP_GLOBAL;
-                                ch = true;
-                            }
-                        }
                     }
                 }
                 let tl = m.blk_tgt_lo.as_slice()[b] as usize;
@@ -961,11 +1011,10 @@ impl Cx {
                             ags[d] = ags[d] | ags[s];
                             ch = true;
                         }
-                        if vsl[s] != NONE && vsl[d] != vsl[s] {
-                            vsl[d] = if vsl[d] == NONE || vsl[d] == vsl[s] then vsl[s] else NONE - 1;
-                            if vsl[d] == NONE - 1 && vs[d] != SP_ALL { vs[d] = SP_ALL; }
-                            ch = true;
-                        }
+                        let sv = vsl[s];
+                        let sa = asl[s];
+                        update_slot(vsl, vs, d, sv, &mut ch);
+                        update_agg_slot(asl, d, sa, &mut ch);
                     }
                 }
             }
@@ -1012,6 +1061,47 @@ impl Cx {
     }
 }
 
+fn merge_slot(cur: u32, add: u32) -> u32 {
+    if add == NONE || cur == add { return cur; }
+    if cur == NONE { return add; }
+    return NONE - 1;
+}
+
+fn update_slot(vsl: &mut [u32], vs: &mut [u8], r: usize, add: u32, ch: &mut bool) {
+    let next = merge_slot(vsl[r], add);
+    if next != vsl[r] {
+        vsl[r] = next;
+        if next == NONE - 1 && vs[r] != SP_ALL { vs[r] = SP_ALL; }
+        *ch = true;
+    }
+}
+
+fn update_agg_slot(asl: &mut [u32], r: usize, add: u32, ch: &mut bool) {
+    let next = merge_slot(asl[r], add);
+    if next != asl[r] {
+        asl[r] = next;
+        *ch = true;
+    }
+}
+
+fn taint_slot(ssp: &mut [u8], sid: u32, ch: &mut bool) {
+    if sid == NONE { return; }
+    if sid == NONE - 1 {
+        for j in 0..ssp.len() {
+            if ssp[j] != SP_ALL {
+                ssp[j] = SP_ALL;
+                *ch = true;
+            }
+        }
+        return;
+    }
+    let si = sid as usize;
+    if si < ssp.len() && ssp[si] != SP_ALL {
+        ssp[si] = SP_ALL;
+        *ch = true;
+    }
+}
+
 pub fn copy_step(rem: u64, off_or: u64, al: u64) -> u64 {
     if rem >= 8 && al >= 8 && (off_or & 7) == 0 { return 8; }
     if rem >= 4 && al >= 4 && (off_or & 3) == 0 { return 4; }
@@ -1055,10 +1145,14 @@ pub fn has_ret_val(m: &model.Module, l: &layout.Layouts, rt: u32) -> bool {
     return rt != model.NONE && !vtypes.is_unit(m, rt) && l.size(rt) > 0;
 }
 
+fn is_func_sub32(rc: u8, is_func: bool) -> bool {
+    return is_func && (rc == regs.PRED || rc == regs.B16);
+}
+
 // Emits the `.param` type prefix (before the param name or `_`) for IR type `t`.
-pub fn push_param_prefix(m: &model.Module, l: &layout.Layouts, t: u32, out: &mut vec.Vec<u8>) {
+pub fn push_param_prefix(m: &model.Module, l: &layout.Layouts, t: u32, is_func: bool, out: &mut vec.Vec<u8>) {
     let rc = regs.class_of(m, t);
-    if regs.is_reg(rc) {
+    if regs.is_reg(rc) && !is_func_sub32(rc, is_func) {
         let c = vtypes.classify(m, t);
         if c.k == vtypes.K_BOOL {
             bytes.push_str(out, ".u8");
@@ -1074,9 +1168,9 @@ pub fn push_param_prefix(m: &model.Module, l: &layout.Layouts, t: u32, out: &mut
 }
 
 // Emits the `[size]` suffix for non-scalar `.param` declarations of IR type `t`.
-pub fn push_param_suffix(m: &model.Module, l: &layout.Layouts, t: u32, out: &mut vec.Vec<u8>) {
+pub fn push_param_suffix(m: &model.Module, l: &layout.Layouts, t: u32, is_func: bool, out: &mut vec.Vec<u8>) {
     let rc = regs.class_of(m, t);
-    if regs.is_reg(rc) { return; }
+    if regs.is_reg(rc) && !is_func_sub32(rc, is_func) { return; }
     let sz = l.size(t);
     out.push(91);
     bytes.push_u64(out, if sz == 0 then 1u64 else sz);
