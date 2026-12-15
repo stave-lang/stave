@@ -1514,7 +1514,7 @@ impl tc_rows.Typeck {
             if ks.len() == 1 { return acc; }
             return self.binop(sg, t, tree, last, acc);
         }
-        if k == K_CMP { return self.compare(sg, t, tree, r); }
+        if k == K_CMP { return self.compare(sg, ds, t, tree, r); }
         if k == K_AND || k == K_OR {
             let ks = tree.kids.row(r);
             for j in 0..ks.len() {
@@ -2105,7 +2105,7 @@ impl tc_rows.Typeck {
         self.dg.x.as_mut_slice()[k] = common;
     }
 
-    fn compare(&mut self, sg: &mut sigs.Sigs, t: &lex.Tokens, tree: &ast.Ast, r: usize) -> u32 {
+    fn compare(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, tree: &ast.Ast, r: usize) -> u32 {
         let ks = tree.kids.row(r);
         let l = self.base + ks[0] as usize;
         let opn = self.base + ks[1] as usize;
@@ -2121,7 +2121,7 @@ impl tc_rows.Typeck {
         let eq_only = op == terminals.T_EQ_EQ || op == terminals.T_BANG_EQ;
         let tag = tab.tag_of(u);
         if tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR { return self.t_bool; }
-        if eq_only && (tag == types.TK_PTR || tag == types.TK_FN) { return self.t_bool; }
+        if eq_only && (tag == types.TK_PTR || tag == types.TK_FN || (tag == types.TK_ADT && decls.is_fieldless_enum(ds, tab.a_of(u)))) { return self.t_bool; }
         if tag == types.TK_VECTOR {
             self.gate_compare(tab, first_tok(tree, opn), op, u);
             let lane = tab.a_of(u);

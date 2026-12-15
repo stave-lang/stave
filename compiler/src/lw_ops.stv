@@ -244,12 +244,50 @@ impl lw.Lower {
         }
         let l = (self.base + ks[0] as usize) as% u32;
         let r = (self.base + ks[2] as usize) as% u32;
+        let ot = self.nty(x, l);
+        if !self.going() {
+            self.never_value();
+            return;
+        }
         let mark = self.f.holds.len() as% u32;
         self.frame3(lw_core_st.FC_COMPARE, n, mark, 0, 0);
         self.phase(self.frames() - 1, 1);
+        if ot != NONE && self.tab.tag_of(ot) == types.TK_ADT {
+            self.push_expr(l, NONE);
+            return;
+        }
         let rf = x.tree.tok.as_slice()[r as usize];
         let rt = x.tree.tok_end.as_slice()[r as usize] - 1;
         self.push_operand(l, NONE, rf, rt);
+    }
+
+    // Reads fieldless enum operand at node n on top of the value stack without moving its
+    // owner, spilling rvalues with drop glue to a statement temporary, and returns its u32 tag.
+    fn enum_cmp_tag(&mut self, x: &lw.In, n: u32) -> u64 {
+        let e = self.values() - 1;
+        if !self.place_of(x, e) {
+            self.pop_value();
+            return lw.NO;
+        }
+        let (first, last) = self.value_key(x, n);
+        self.own_temp(x, e, first, last);
+        if !self.going() {
+            self.pop_value();
+            return lw.NO;
+        }
+        let v = self.peek(x, e);
+        self.pop_value();
+        if v == lw.NO { return lw.NO; }
+        let u32t = self.t_u32();
+        return self.op1(ir_text_terminals.IR_T_ENUM_DOT_TAG, u32t, v);
+    }
+
+    fn cmp_operand(&mut self, x: &lw.In, n: u32, is_enum: bool) -> u64 {
+        if is_enum { return self.enum_cmp_tag(x, n); }
+        let e = self.values() - 1;
+        let v = self.operand_of(x, e);
+        self.pop_value();
+        return v;
     }
 
     fn f_compare(&mut self, x: &lw.In, top: usize) {
@@ -258,11 +296,22 @@ impl lw.Lower {
         let l = (self.base + ks[0] as usize) as% u32;
         let opn = self.base + ks[1] as usize;
         let r = (self.base + ks[2] as usize) as% u32;
-        if self.f_ph.as_slice()[top] == 1 {
-            let e = self.values() - 1;
-            let a = self.operand_of(x, e);
+        let ot = self.nty(x, l);
+        if !self.going() {
             self.pop_value();
+            if self.f_ph.as_slice()[top] != 1 { self.drop_ops(1); }
+            let mark = self.f_a.as_slice()[top] as usize;
+            self.f.holds.truncate(mark);
+            self.pop_frame();
+            self.never_value();
+            return;
+        }
+        let is_enum = ot != NONE && self.tab.tag_of(ot) == types.TK_ADT;
+        if self.f_ph.as_slice()[top] == 1 {
+            let a = self.cmp_operand(x, l, is_enum);
             if a == lw.NO {
+                let mark = self.f_a.as_slice()[top] as usize;
+                self.f.holds.truncate(mark);
                 self.pop_frame();
                 self.never_value();
                 return;
@@ -274,19 +323,29 @@ impl lw.Lower {
         }
         let a = self.ops.as_slice()[self.ops.len() - 1];
         self.drop_ops(1);
-        let e = self.values() - 1;
-        let b = self.operand_of(x, e);
-        self.pop_value();
         let mark = self.f_a.as_slice()[top] as usize;
-        self.pop_frame();
-        if b == lw.NO {
+        let rt = self.nty(x, n);
+        if !self.going() {
+            self.pop_value();
+            self.f.holds.truncate(mark);
+            self.pop_frame();
             self.never_value();
             return;
         }
-        self.release(x, mark);
-        if !self.going() {
+        let is_enum_bool = is_enum && self.tab.tag_of(rt) == types.TK_BOOL;
+        let b = self.cmp_operand(x, r, is_enum_bool);
+        self.pop_frame();
+        if b == lw.NO {
+            self.f.holds.truncate(mark);
             self.never_value();
             return;
+        }
+        if !is_enum_bool {
+            self.release(x, mark);
+            if !self.going() {
+                self.never_value();
+                return;
+            }
         }
         let tok = x.tree.tok.as_slice()[opn];
         let o = cmp_ir_op(consteval.tk(x.t, tok));
@@ -295,22 +354,12 @@ impl lw.Lower {
             self.never_value();
             return;
         }
-        let rt = self.nty(x, n);
-        if !self.going() {
-            self.never_value();
-            return;
-        }
         if self.tab.tag_of(rt) != types.TK_BOOL {
-            let ot = self.nty(x, l);
-            if !self.going() {
-                self.never_value();
-                return;
-            }
             self.vec_compare(x, tok, o, a, b, ot, rt);
             return;
         }
-        let r = self.op2(o, rt, a, b);
-        self.value(r, rt);
+        let res = self.op2(o, rt, a, b);
+        self.value(res, rt);
     }
 
     // ---------- binary operator chains ----------

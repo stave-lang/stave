@@ -148,3 +148,16 @@ test fn duplicate_members_and_methods() {
     let a = o.ds.step_member(e, o.sym("A"));
     debug.assert(o.ds.index.as_slice()[a as usize] == 0, "the first variant of a name");
 }
+
+test fn is_fieldless_enum_cases() {
+    let src = "struct S { a: u32 }\nenum One { Only }\nenum Multi { A, B, C }\nenum Gen<T> { X, Y }\nenum Tup { A, B(u8) }\nenum Rec { A, B { x: u8 } }\nfn main() {}\n";
+    let o = test_kit.single(src);
+    let m = o.module("main");
+    debug.assert(!decls.is_fieldless_enum(&o.ds, NONE), "NONE");
+    debug.assert(!decls.is_fieldless_enum(&o.ds, o.item(m, "S")), "struct");
+    debug.assert(decls.is_fieldless_enum(&o.ds, o.item(m, "One")), "1-variant enum");
+    debug.assert(decls.is_fieldless_enum(&o.ds, o.item(m, "Multi")), "multi-variant enum");
+    debug.assert(decls.is_fieldless_enum(&o.ds, o.item(m, "Gen")), "generic fieldless enum");
+    debug.assert(!decls.is_fieldless_enum(&o.ds, o.item(m, "Tup")), "tuple variant enum");
+    debug.assert(!decls.is_fieldless_enum(&o.ds, o.item(m, "Rec")), "record variant enum");
+}

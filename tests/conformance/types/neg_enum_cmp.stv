@@ -1,0 +1,48 @@
+//~ CHECK-ONLY
+enum Color {
+    Red,
+    Blue,
+}
+
+enum Other {
+    Red,
+}
+
+enum Tag<T> {
+    A,
+    B,
+}
+
+enum Mix {
+    A,
+    B(u8),
+}
+
+enum Rec {
+    A,
+    B { x: u8 },
+}
+
+const BAD_ORD: bool = Color.Red < Color.Blue;            //~ ERROR E0206
+const BAD_OPT: bool = Option::<u32>.None == Option.None; //~ ERROR E0206
+const BAD_MIX: bool = Mix.A == Mix.A;                    //~ ERROR E0206
+const BAD_REC: bool = Rec.A != Rec.A;                    //~ ERROR E0206
+const BAD_MISMATCH: bool = Color.Red == Other.Red;       //~ ERROR E0201
+
+fn check_bad(c: Color, o: Other, opt: Option<u32>, m: Mix, r: Rec, rc: &Color) {
+    let _o1 = c < Color.Blue;              //~ ERROR E0206
+    let _o2 = c <= Color.Blue;             //~ ERROR E0206
+    let _o3 = c > Color.Blue;              //~ ERROR E0206
+    let _o4 = c >= Color.Blue;             //~ ERROR E0206
+    let _g1 = Tag::<u32>.A < Tag.B;        //~ ERROR E0206
+    let _p1 = opt == Option.None;          //~ ERROR E0206
+    let _p2 = m != Mix.B(1u8);             //~ ERROR E0206
+    let _p3 = r == Rec.A;                  //~ ERROR E0206
+    let _m1 = c == o;                      //~ ERROR E0201
+    let _m2 = Tag::<u8>.A == Tag::<u16>.A; //~ ERROR E0201
+    let _rf = rc == &Color.Red;            //~ ERROR E0206
+}
+
+fn main() -> i32 {
+    return 0;
+}
