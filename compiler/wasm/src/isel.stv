@@ -577,6 +577,12 @@ impl Cx {
         self.out.push(lane);
     }
 
+    // `v128.load*_lane` / `v128.store*_lane`: the `memarg`, then the lane index byte.
+    pub fn v128_memarg_lane(&mut self, sub: u32, al: u32, off: u32, lane: u8) {
+        self.v128_memarg(sub, al, off);
+        self.out.push(lane);
+    }
+
     pub fn v128_const16(&mut self, b: &[u8]) {
         self.op_fd(0x0c);
         self.out.extend_from_slice(b);

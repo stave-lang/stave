@@ -21,6 +21,16 @@ const NONE: u32 = model.NONE;
 
 // WebAssembly SIMD128 (`0xFD`) sub-opcodes.
 pub const FD_V128_LOAD: u32 = 0x00;
+pub const FD_V128_LOAD8X8_S: u32 = 0x01;
+pub const FD_V128_LOAD8X8_U: u32 = 0x02;
+pub const FD_V128_LOAD16X4_S: u32 = 0x03;
+pub const FD_V128_LOAD16X4_U: u32 = 0x04;
+pub const FD_V128_LOAD32X2_S: u32 = 0x05;
+pub const FD_V128_LOAD32X2_U: u32 = 0x06;
+pub const FD_V128_LOAD8_SPLAT: u32 = 0x07;
+pub const FD_V128_LOAD16_SPLAT: u32 = 0x08;
+pub const FD_V128_LOAD32_SPLAT: u32 = 0x09;
+pub const FD_V128_LOAD64_SPLAT: u32 = 0x0a;
 pub const FD_V128_STORE: u32 = 0x0b;
 pub const FD_V128_CONST: u32 = 0x0c;
 pub const FD_I8X16_SHUFFLE: u32 = 0x0d;
@@ -101,6 +111,17 @@ pub const FD_V128_OR: u32 = 0x50;
 pub const FD_V128_XOR: u32 = 0x51;
 pub const FD_V128_BITSELECT: u32 = 0x52;
 pub const FD_V128_ANY_TRUE: u32 = 0x53;
+
+pub const FD_V128_LOAD8_LANE: u32 = 0x54;
+pub const FD_V128_LOAD16_LANE: u32 = 0x55;
+pub const FD_V128_LOAD32_LANE: u32 = 0x56;
+pub const FD_V128_LOAD64_LANE: u32 = 0x57;
+pub const FD_V128_STORE8_LANE: u32 = 0x58;
+pub const FD_V128_STORE16_LANE: u32 = 0x59;
+pub const FD_V128_STORE32_LANE: u32 = 0x5a;
+pub const FD_V128_STORE64_LANE: u32 = 0x5b;
+pub const FD_V128_LOAD32_ZERO: u32 = 0x5c;
+pub const FD_V128_LOAD64_ZERO: u32 = 0x5d;
 
 pub const FD_F32X4_DEMOTE_F64X2_ZERO: u32 = 0x5e;
 pub const FD_F64X2_PROMOTE_LOW_F32X4: u32 = 0x5f;
@@ -373,6 +394,99 @@ fn by_w(w: u32, op8: u32, op16: u32, op32: u32, op64: u32) -> u32 {
     if w == 2 { return op16; }
     if w == 4 { return op32; }
     return op64;
+}
+
+// Largest `memarg` alignment (`log2` bytes) a SIMD memory op accessing `bytes` bytes validates with.
+pub fn mem_align_log2(bytes: u32) -> u32 {
+    if bytes >= 8 { return 3; }
+    if bytes >= 4 { return 2; }
+    if bytes >= 2 { return 1; }
+    return 0;
+}
+
+// Op loading a `bytes`-wide sub-16-byte vector into the low bytes of a zeroed `v128`, or NONE.
+// `v128.load16_lane` needs the zero vector pushed after the address.
+pub fn narrow_load_sub(bytes: u32) -> u32 {
+    if bytes == 8 { return FD_V128_LOAD64_ZERO; }
+    if bytes == 4 { return FD_V128_LOAD32_ZERO; }
+    if bytes == 2 { return FD_V128_LOAD16_LANE; }
+    return NONE;
+}
+
+// `v128.load*_lane` for a `w`-byte lane, or NONE.
+pub fn lane_load_sub(w: u32) -> u32 {
+    if w == 1 { return FD_V128_LOAD8_LANE; }
+    if w == 2 { return FD_V128_LOAD16_LANE; }
+    if w == 4 { return FD_V128_LOAD32_LANE; }
+    if w == 8 { return FD_V128_LOAD64_LANE; }
+    return NONE;
+}
+
+// `v128.store*_lane` for a `w`-byte lane, or NONE.
+pub fn lane_store_sub(w: u32) -> u32 {
+    if w == 1 { return FD_V128_STORE8_LANE; }
+    if w == 2 { return FD_V128_STORE16_LANE; }
+    if w == 4 { return FD_V128_STORE32_LANE; }
+    if w == 8 { return FD_V128_STORE64_LANE; }
+    return NONE;
+}
+
+// `v128.load*_splat` for a `w`-byte lane, or NONE.
+pub fn splat_load_sub(w: u32) -> u32 {
+    if w == 1 { return FD_V128_LOAD8_SPLAT; }
+    if w == 2 { return FD_V128_LOAD16_SPLAT; }
+    if w == 4 { return FD_V128_LOAD32_SPLAT; }
+    if w == 8 { return FD_V128_LOAD64_SPLAT; }
+    return NONE;
+}
+
+// Load of 8 bytes extending each `src_w`-byte lane to twice its width, or NONE.
+pub fn widen_load_sub(src_w: u32, signed: bool) -> u32 {
+    if src_w == 1 { return if signed then FD_V128_LOAD8X8_S else FD_V128_LOAD8X8_U; }
+    if src_w == 2 { return if signed then FD_V128_LOAD16X4_S else FD_V128_LOAD16X4_U; }
+    if src_w == 4 { return if signed then FD_V128_LOAD32X2_S else FD_V128_LOAD32X2_U; }
+    return NONE;
+}
+
+fn clamp_align(al: u32, bytes: u32) -> u32 {
+    let mx = mem_align_log2(bytes);
+    return if al > mx then mx else al;
+}
+
+// Loads a `bytes`-wide sub-16-byte vector from `[addr + disp]` (address on the stack) into the low bytes of a
+// zeroed `v128`.
+fn emit_narrow_load(cx: &mut isel.Cx, bytes: u32, al: u32, disp: u32) {
+    let sub = narrow_load_sub(bytes);
+    if sub == NONE {
+        cx.fail("no v128 load for this vector width");
+        return;
+    }
+    if sub == FD_V128_LOAD16_LANE {
+        push_zero_v128(cx);
+        cx.v128_memarg_lane(sub, clamp_align(al, bytes), disp, 0);
+        return;
+    }
+    cx.v128_memarg(sub, clamp_align(al, bytes), disp);
+}
+
+// Stores `bytes`-wide lane `lane` of the `v128` on top of the stack to `[addr + disp]` (address below it).
+fn emit_lane_store(cx: &mut isel.Cx, bytes: u32, al: u32, disp: u32, lane: u8) {
+    let sub = lane_store_sub(bytes);
+    if sub == NONE {
+        cx.fail("no v128 lane store for this width");
+        return;
+    }
+    cx.v128_memarg_lane(sub, clamp_align(al, bytes), disp, lane);
+}
+
+// Loads the `w`-byte element at `[addr + disp]` (address below the `v128` on the stack) into lane `lane`.
+fn emit_lane_load(cx: &mut isel.Cx, w: u32, al: u32, disp: u32, lane: u8) {
+    let sub = lane_load_sub(w);
+    if sub == NONE {
+        cx.fail("no v128 lane load for this width");
+        return;
+    }
+    cx.v128_memarg_lane(sub, clamp_align(al, w), disp, lane);
 }
 
 fn push_zero_v128(cx: &mut isel.Cx) {
