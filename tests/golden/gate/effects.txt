@@ -11089,6 +11089,16 @@ exit_code.stv:3:4: main.status: trap
 exit_code.stv:7:4: main.main: trap
 === conformance/run/fat_raw_ptr_casts.stv exit 0
 fat_raw_ptr_casts.stv:7:4: main.main: alloc trap unsafe io block
+=== conformance/run/fieldless_enum_eq.stv exit 0
+fieldless_enum_eq.stv:37:8: main.DropEnum.drop: none
+fieldless_enum_eq.stv:48:8: main.Holder.drop: none
+fieldless_enum_eq.stv:62:4: main.mk_drop: none
+fieldless_enum_eq.stv:66:4: main.maybe_drop: none
+fieldless_enum_eq.stv:71:4: main.check_try: none
+fieldless_enum_eq.stv:76:4: main.check_contract: trap
+fieldless_enum_eq.stv:82:4: main.check_non_copy_result: trap
+fieldless_enum_eq.stv:87:4: main.take_nc: none
+fieldless_enum_eq.stv:91:4: main.main: trap io block
 === conformance/run/float_text_nan_class.stv exit 0
 float_text_nan_class.stv:9:4: main.show32: alloc trap io block
 float_text_nan_class.stv:14:4: main.show64: alloc trap io block
@@ -12580,6 +12590,28 @@ buf_codec.stv:196:4: main.main: alloc trap io block
 cmp_clamp_panic.stv:7:4: main.main: trap
 === conformance/std/cmp_num_ops.stv exit 0
 cmp_num_ops.stv:13:4: main.main: alloc trap io block
+=== conformance/std/core_expect_unwrap.stv exit 0
+core_expect_unwrap.stv:15:8: main.Tracked.drop: trap unsafe
+core_expect_unwrap.stv:22:4: main.pick_opt: none
+core_expect_unwrap.stv:26:4: main.pick_res: none
+core_expect_unwrap.stv:30:4: main.main: alloc trap unsafe io block
+=== conformance/std/core_expect_without_io.stv exit 0
+core_expect_without_io.stv:6:4: main.opt_exp: trap
+core_expect_without_io.stv:10:4: main.res_exp: trap
+core_expect_without_io.stv:14:4: main.res_ue: trap
+core_expect_without_io.stv:18:4: main.res_ee: trap
+core_expect_without_io.stv:22:4: main.all_non_trap: trap
+core_expect_without_io.stv:26:4: main.main: alloc trap io block
+=== conformance/std/core_option_expect_panic.stv exit 0
+core_option_expect_panic.stv:5:4: main.main: trap
+=== conformance/std/core_result_expect_err_panic.stv exit 0
+core_result_expect_err_panic.stv:5:4: main.main: alloc trap
+=== conformance/std/core_result_expect_panic.stv exit 0
+core_result_expect_panic.stv:4:4: main.fail: none
+core_result_expect_panic.stv:8:4: main.outer: none
+core_result_expect_panic.stv:13:4: main.main: trap
+=== conformance/std/core_result_unwrap_err_panic.stv exit 0
+core_result_unwrap_err_panic.stv:5:4: main.main: trap
 === conformance/std/env_var_edges.stv exit 0
 env_var_edges.stv:7:4: main.main: alloc trap io block
 === conformance/std/errtrace_io_env.stv exit 0
@@ -12687,6 +12719,44 @@ math_transcendentals.stv:31:4: main.check_special_cases: trap
 math_transcendentals.stv:91:4: main.check_accuracy_f64: trap
 math_transcendentals.stv:155:4: main.check_f32_transcendentals: trap
 math_transcendentals.stv:173:4: main.main: trap io block
+=== conformance/std/neg_core_expect_unwrap_borrow.stv exit 1
+-- stderr --
+neg_core_expect_unwrap_borrow.stv:9:12: error[E0512]: returned value borrows local `x`
+  neg_core_expect_unwrap_borrow.stv:9:12: returned here
+  neg_core_expect_unwrap_borrow.stv:7:9: `x` is dropped when the function returns
+  fix: return an owned value, or borrow from a parameter named in the `from` clause
+neg_core_expect_unwrap_borrow.stv:18:5: error[E0501]: cannot assign to `x`: it has a live `&` borrow
+  neg_core_expect_unwrap_borrow.stv:18:5: assign to here
+  neg_core_expect_unwrap_borrow.stv:15:39: `&` borrow of `x` created here
+  neg_core_expect_unwrap_borrow.stv:19:12: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+neg_core_expect_unwrap_borrow.stv:25:12: error[E0512]: returned value borrows local `x`
+  neg_core_expect_unwrap_borrow.stv:25:12: returned here
+  neg_core_expect_unwrap_borrow.stv:23:9: `x` is dropped when the function returns
+  fix: return an owned value, or borrow from a parameter named in the `from` clause
+neg_core_expect_unwrap_borrow.stv:32:5: error[E0501]: cannot assign to `x`: it has a live `&` borrow
+  neg_core_expect_unwrap_borrow.stv:32:5: assign to here
+  neg_core_expect_unwrap_borrow.stv:30:42: `&` borrow of `x` created here
+  neg_core_expect_unwrap_borrow.stv:33:12: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+neg_core_expect_unwrap_borrow.stv:39:12: error[E0512]: returned value borrows local `x`
+  neg_core_expect_unwrap_borrow.stv:39:12: returned here
+  neg_core_expect_unwrap_borrow.stv:37:9: `x` is dropped when the function returns
+  fix: return an owned value, or borrow from a parameter named in the `from` clause
+neg_core_expect_unwrap_borrow.stv:46:5: error[E0501]: cannot assign to `x`: it has a live `&` borrow
+  neg_core_expect_unwrap_borrow.stv:46:5: assign to here
+  neg_core_expect_unwrap_borrow.stv:44:43: `&` borrow of `x` created here
+  neg_core_expect_unwrap_borrow.stv:47:12: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+neg_core_expect_unwrap_borrow.stv:53:12: error[E0512]: returned value borrows local `x`
+  neg_core_expect_unwrap_borrow.stv:53:12: returned here
+  neg_core_expect_unwrap_borrow.stv:51:9: `x` is dropped when the function returns
+  fix: return an owned value, or borrow from a parameter named in the `from` clause
+neg_core_expect_unwrap_borrow.stv:62:5: error[E0501]: cannot assign to `x`: it has a live `&` borrow
+  neg_core_expect_unwrap_borrow.stv:62:5: assign to here
+  neg_core_expect_unwrap_borrow.stv:59:43: `&` borrow of `x` created here
+  neg_core_expect_unwrap_borrow.stv:63:12: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
 === conformance/std/neg_vec_ergo_borrow.stv exit 1
 -- stderr --
 neg_vec_ergo_borrow.stv:7:12: error[E0512]: returned value borrows local `x`
@@ -14301,11 +14371,11 @@ drop_glue_graph_limit.stv:11:13: error[E0902]: call graph limit exceeded at `mai
 -- stderr --
 drop_rejected_impl_kinds.stv:10:1: error[E0906]: impl of `std.core.Drop` lacks method `drop`
   drop_rejected_impl_kinds.stv:10:1: impl without `drop`
-  <ROOT>/std/core.stv:153:8: `drop` declared here
+  <ROOT>/std/core.stv:189:8: `drop` declared here
   fix: add `fn drop` with the trait's signature to this impl
 drop_rejected_impl_kinds.stv:14:1: error[E0906]: impl of `std.core.Drop` lacks method `drop`
   drop_rejected_impl_kinds.stv:14:1: impl without `drop`
-  <ROOT>/std/core.stv:153:8: `drop` declared here
+  <ROOT>/std/core.stv:189:8: `drop` declared here
   fix: add `fn drop` with the trait's signature to this impl
 drop_rejected_impl_kinds.stv:15:8: error[E0906]: method `foo` is not declared by `std.core.Drop`
   drop_rejected_impl_kinds.stv:15:8: not a method of `std.core.Drop`
@@ -14315,11 +14385,11 @@ drop_rejected_impl_kinds.stv:21:8: error[E0906]: method `foo` is not declared by
   fix: remove `foo` from this impl, or move it to an inherent `impl` block
 drop_rejected_impl_kinds.stv:28:8: error[E0905]: method `drop` does not match the trait's signature
   drop_rejected_impl_kinds.stv:28:8: impl signature
-  <ROOT>/std/core.stv:153:8: trait declares `drop` here
+  <ROOT>/std/core.stv:189:8: trait declares `drop` here
   fix: use the trait's signature: `fn drop(&mut self)`
 drop_rejected_impl_kinds.stv:33:1: error[E0906]: impl of `std.core.Drop` lacks method `drop`
   drop_rejected_impl_kinds.stv:33:1: impl without `drop`
-  <ROOT>/std/core.stv:153:8: `drop` declared here
+  <ROOT>/std/core.stv:189:8: `drop` declared here
   fix: add `fn drop` with the trait's signature to this impl
 === conformance/types/embed_bytes_neg.stv exit 1
 -- stderr --
@@ -17620,6 +17690,56 @@ neg_e0909_drop_paths.stv:29:19: error[E0909]: `drop` cannot be called explicitly
 neg_e0909_drop_paths.stv:30:7: error[E0909]: `drop` cannot be called explicitly
   neg_e0909_drop_paths.stv:30:7: explicit `drop` call
   fix: remove the call: the value is dropped when it goes out of scope or is overwritten; to end its life early, move it into `std.mem.drop(x)`
+=== conformance/types/neg_enum_cmp.stv exit 1
+-- stderr --
+neg_enum_cmp.stv:26:33: error[E0206]: operator `<` is not defined for `Color`
+  neg_enum_cmp.stv:26:33: `<` on `Color`
+  fix: use an operator that `Color` defines (floats: plain `+ - * /`), or convert the operands with `as` first
+neg_enum_cmp.stv:27:42: error[E0206]: operator `==` is not defined for `Option<u32>`
+  neg_enum_cmp.stv:27:42: `==` on `Option<u32>`
+  fix: use an operator that `Option<u32>` defines (floats: plain `+ - * /`), or convert the operands with `as` first
+neg_enum_cmp.stv:28:29: error[E0206]: operator `==` is not defined for `Mix`
+  neg_enum_cmp.stv:28:29: `==` on `Mix`
+  fix: use an operator that `Mix` defines (floats: plain `+ - * /`), or convert the operands with `as` first
+neg_enum_cmp.stv:29:29: error[E0206]: operator `!=` is not defined for `Rec`
+  neg_enum_cmp.stv:29:29: `!=` on `Rec`
+  fix: use an operator that `Rec` defines (floats: plain `+ - * /`), or convert the operands with `as` first
+neg_enum_cmp.stv:30:41: error[E0201]: mismatched types: expected `Color`, found `Other`
+  neg_enum_cmp.stv:30:41: this is `Other`
+  fix: write a value of type `Color` here, or change what requires `Color`
+neg_enum_cmp.stv:33:17: error[E0206]: operator `<` is not defined for `Color`
+  neg_enum_cmp.stv:33:17: `<` on `Color`
+  fix: use an operator that `Color` defines (floats: plain `+ - * /`), or convert the operands with `as` first
+neg_enum_cmp.stv:34:17: error[E0206]: operator `<=` is not defined for `Color`
+  neg_enum_cmp.stv:34:17: `<=` on `Color`
+  fix: use an operator that `Color` defines (floats: plain `+ - * /`), or convert the operands with `as` first
+neg_enum_cmp.stv:35:17: error[E0206]: operator `>` is not defined for `Color`
+  neg_enum_cmp.stv:35:17: `>` on `Color`
+  fix: use an operator that `Color` defines (floats: plain `+ - * /`), or convert the operands with `as` first
+neg_enum_cmp.stv:36:17: error[E0206]: operator `>=` is not defined for `Color`
+  neg_enum_cmp.stv:36:17: `>=` on `Color`
+  fix: use an operator that `Color` defines (floats: plain `+ - * /`), or convert the operands with `as` first
+neg_enum_cmp.stv:37:28: error[E0206]: operator `<` is not defined for `Tag<u32>`
+  neg_enum_cmp.stv:37:28: `<` on `Tag<u32>`
+  fix: use an operator that `Tag<u32>` defines (floats: plain `+ - * /`), or convert the operands with `as` first
+neg_enum_cmp.stv:38:19: error[E0206]: operator `==` is not defined for `Option<u32>`
+  neg_enum_cmp.stv:38:19: `==` on `Option<u32>`
+  fix: use an operator that `Option<u32>` defines (floats: plain `+ - * /`), or convert the operands with `as` first
+neg_enum_cmp.stv:39:17: error[E0206]: operator `!=` is not defined for `Mix`
+  neg_enum_cmp.stv:39:17: `!=` on `Mix`
+  fix: use an operator that `Mix` defines (floats: plain `+ - * /`), or convert the operands with `as` first
+neg_enum_cmp.stv:40:17: error[E0206]: operator `==` is not defined for `Rec`
+  neg_enum_cmp.stv:40:17: `==` on `Rec`
+  fix: use an operator that `Rec` defines (floats: plain `+ - * /`), or convert the operands with `as` first
+neg_enum_cmp.stv:41:20: error[E0201]: mismatched types: expected `Color`, found `Other`
+  neg_enum_cmp.stv:41:20: this is `Other`
+  fix: write a value of type `Color` here, or change what requires `Color`
+neg_enum_cmp.stv:42:30: error[E0201]: mismatched types: expected `Tag<u8>`, found `Tag<u16>`
+  neg_enum_cmp.stv:42:30: this is `Tag<u16>`
+  fix: write a value of type `Tag<u8>` here, or change what requires `Tag<u8>`
+neg_enum_cmp.stv:43:18: error[E0206]: operator `==` is not defined for `&Color`
+  neg_enum_cmp.stv:43:18: `==` on `&Color`
+  fix: `&Color` is a reference: apply `==` to the value behind it (`*a == *b`; the bindings of a `match` on a reference are references)
 === conformance/types/neg_fat_raw_ptr_casts.stv exit 1
 -- stderr --
 neg_fat_raw_ptr_casts.stv:17:17: error[E0204]: `as` from `*const [u8]` to `*const u8` can lose information
@@ -18995,11 +19115,11 @@ unsafe_ops.stv:19:18: error[E0803]: unsafe operation outside `unsafe(..)`
 -- stderr --
 unsafe_trait_impl.stv:11:1: error[E0810]: impl of unsafe trait `std.core.Send` needs `unsafe("..")`
   unsafe_trait_impl.stv:11:1: impl without an obligation
-  <ROOT>/std/core.stv:141:103: `std.core.Send` declared unsafe here
+  <ROOT>/std/core.stv:177:103: `std.core.Send` declared unsafe here
   fix: state why the type meets the obligation of `std.core.Send`: write `unsafe("<obligation>") impl`
 unsafe_trait_impl.stv:13:1: error[E0810]: impl of unsafe trait `std.core.Sync` needs `unsafe("..")`
   unsafe_trait_impl.stv:13:1: impl without an obligation
-  <ROOT>/std/core.stv:143:99: `std.core.Sync` declared unsafe here
+  <ROOT>/std/core.stv:179:99: `std.core.Sync` declared unsafe here
   fix: state why the type meets the obligation of `std.core.Sync`: write `unsafe("<obligation>") impl`
 unsafe_trait_impl.stv:15:1: error[E0810]: impl of unsafe trait `main.Marker` needs `unsafe("..")`
   unsafe_trait_impl.stv:15:1: impl without an obligation
@@ -21206,7 +21326,7 @@ neg_e0513_view_write.stv:7:5: error[E0513]: cannot write into `*l.src`: paramete
 -- stderr --
 neg_e0905_view_operator_from.stv:10:8: error[E0905]: method `add` does not match the trait's signature
   neg_e0905_view_operator_from.stv:10:8: impl signature
-  <ROOT>/std/core.stv:158:20: trait declares `add` here
+  <ROOT>/std/core.stv:194:20: trait declares `add` here
   fix: use the trait's signature: `fn add(self, rhs: Self) -> Self`
 === conformance/views/neg_fn_item_value_bounds.stv exit 1
 -- stderr --
