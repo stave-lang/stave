@@ -515,9 +515,9 @@ test fn stackification_dead_omission_and_disjoint_local_reuse() {
         // Stackified pure expression chain.
         "  %4 = add.wrap t0 %0 1",
         "  %5 = xor t0 %4 %1",
-        // tee_next handoff: %6 used at %7 (next) and %8.
+        // tee_next handoff: %6 used at %7 (non-inlineable trapping op) and %8.
         "  %6 = mul.wrap t0 %5 5",
-        "  %7 = add.wrap t0 %6 7",
+        "  %7 = div t0 %6 3",
         "  %8 = xor t0 %7 %6",
         // Disjoint intra-block temporaries: %6 died at %8, %9..%12 can reuse local slots.
         "  %9 = add.wrap t0 %8 2",
@@ -543,7 +543,10 @@ test fn stackification_dead_omission_and_disjoint_local_reuse() {
     let code_slice = &wasm.as_slice()[co..cl_end];
     let mut saw_tee = false;
     for b in 0..code_slice.len() {
-        if code_slice[b] == isel.OP_LOCAL_TEE { saw_tee = true; break; }
+        if code_slice[b] == isel.OP_LOCAL_TEE {
+            saw_tee = true;
+            break;
+        }
     }
     debug.assert(saw_tee, "tee_next emits local.tee");
 }

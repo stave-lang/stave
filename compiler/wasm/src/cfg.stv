@@ -516,7 +516,18 @@ fn first_direct_pushed_val(cx: &isel.Cx, bd: &blocks.Body, bi: usize, i: usize, 
         return v;
     }
     if op == tk.IR_T_KW_CAST || op == tk.IR_T_CAST_DOT_WRAP || op == tk.IR_T_CAST_DOT_ROUND || op == tk.IR_T_CAST_DOT_SAT {
-        return if vtypes.cast_kind(op) != vtypes.C_TRY then v else NONE;
+        if vtypes.cast_kind(op) == vtypes.C_TRY { return NONE; }
+        if is_ptr_i32_consumer(cx, i, 0) {
+            let (kind, base, disp) = cx.resolve_ptr_operand(ol);
+            let res = m.ins_res.as_slice()[i];
+            let res_i32 = res != NONE && (res as usize) < cx.ptr_i32_local.len() && cx.ptr_i32_local.as_slice()[res as usize];
+            let base_i32 = (base as usize) < cx.ptr_i32_local.len() && cx.ptr_i32_local.as_slice()[base as usize];
+            if kind == isel.PTR_VAL && base == v && disp == 0 && res_i32 == base_i32 {
+                return v;
+            }
+            return NONE;
+        }
+        return v;
     }
     if op == tk.IR_T_KW_LOAD {
         let (kind, base, _) = cx.resolve_ptr_operand(ol);
@@ -683,12 +694,10 @@ fn analyze_and_alloc_locals(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32], p0:
     for oi in 0..ord.len() {
         let bi = ord[oi] as usize;
         let (pl, bpn) = bd.params(m, bi);
-        if bi != 0 {
-            for k in 0..bpn as usize {
-                let pv = (pl as usize) + k;
-                def_kind.as_mut_slice()[pv] = 1;
-                def_blk.as_mut_slice()[pv] = bi as% u32;
-            }
+        for k in 0..bpn as usize {
+            let pv = (pl as usize) + k;
+            def_kind.as_mut_slice()[pv] = 1;
+            def_blk.as_mut_slice()[pv] = bi as% u32;
         }
         let (il, ih) = bd.insts(m, bi);
         for i in il..ih {
@@ -863,9 +872,11 @@ fn analyze_and_alloc_locals(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32], p0:
     let mut work = vec.Vec::<u32>.new();
     let mut tgt_from_blk = col.filled(m.tgt_blk.len(), NONE);
 
-    // Seed entry params? Entry params stay live unconditionally (`n_params` fixed).
+    // Entry params stay live unconditionally (`n_params` fixed) and seed back-edges into block 0.
     for k in 0..pn as usize {
-        alive.as_mut_slice()[(p0 as usize) + k] = true;
+        let pv = p0 + (k as% u32);
+        alive.as_mut_slice()[pv as usize] = true;
+        work.push(pv);
     }
 
     // Map target edges to incoming source blocks for reverse propagation along live block params.
@@ -1187,7 +1198,8 @@ fn analyze_and_alloc_locals(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32], p0:
             let r = cx.repr(m.ins_ty.as_slice()[i_prev]);
             if r.kind != abi.RK_I32 && r.kind != abi.RK_I64 && r.kind != abi.RK_F32 && r.kind != abi.RK_F64 && r.kind != abi.RK_V128 { continue; }
             let op_prev = m.ins_op.as_slice()[i_prev];
-            if op_prev == tk.IR_T_KW_MIN_NUM || op_prev == tk.IR_T_KW_MAX_NUM || op_prev == tk.IR_T_VEC_DOT_LOAD_MASKED || op_prev == tk.IR_T_KW_SLOT { continue; }
+            if op_prev == tk.IR_T_KW_MIN_NUM || op_prev == tk.IR_T_KW_MAX_NUM || op_prev == tk.IR_T_VEC_DOT_LOAD_MASKED || op_prev == tk.IR_T_KW_SLOT || op_prev == tk.IR_T_MASK_DOT_TO_BITS { continue; }
+            if op_prev == tk.IR_T_KW_LOAD && cx.walk.may_hold_mask(cx.l, m, m.ins_ty.as_slice()[i_prev]) { continue; }
             if op_prev == tk.IR_T_VEC_DOT_REDUCE_ADD || op_prev == tk.IR_T_VEC_DOT_REDUCE_ADD_ORDERED || op_prev == tk.IR_T_VEC_DOT_REDUCE_ADD_WRAP || op_prev == tk.IR_T_VEC_DOT_REDUCE_MIN || op_prev == tk.IR_T_VEC_DOT_REDUCE_MAX || op_prev == tk.IR_T_VEC_DOT_REDUCE_AND || op_prev == tk.IR_T_VEC_DOT_REDUCE_OR || op_prev == tk.IR_T_VEC_DOT_CHECKED_ADD || op_prev == tk.IR_T_VEC_DOT_CHECKED_SUB || op_prev == tk.IR_T_VEC_DOT_CHECKED_MUL || op_prev == tk.IR_T_VEC_DOT_DIV_LANES || op_prev == tk.IR_T_VEC_DOT_DIV_CONST || op_prev == tk.IR_T_VEC_DOT_SCAN_ADD || op_prev == tk.IR_T_VEC_DOT_SCAN_ADD_WRAP || op_prev == tk.IR_T_VEC_DOT_WIDEN_LO || op_prev == tk.IR_T_VEC_DOT_WIDEN_HI || op_prev == tk.IR_T_VEC_DOT_NARROW_WRAP || op_prev == tk.IR_T_VEC_DOT_NARROW_SAT || op_prev == tk.IR_T_VEC_DOT_SPLIT || op_prev == tk.IR_T_VEC_DOT_JOIN || op_prev == tk.IR_T_VEC_DOT_PERMUTE || op_prev == tk.IR_T_VEC_DOT_LOOKUP || op_prev == tk.IR_T_VEC_DOT_COMPRESS || op_prev == tk.IR_T_VEC_DOT_EXPAND || op_prev == tk.IR_T_VEC_DOT_GATHER || op_prev == tk.IR_T_VEC_DOT_FMA {
                 continue;
             }

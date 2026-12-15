@@ -1449,7 +1449,7 @@ fn emit_vec_minmax(cx: &mut isel.Cx, op: u16, ty: u32, res: u32, ol: usize) {
         }
         cx.op_fd(if is_min then FD_I64X2_LT_S else FD_I64X2_GT_S);
         cx.op_fd(FD_V128_BITSELECT);
-        cx.local_set(cx.val_local.as_slice()[res as usize]);
+        cx.store_result(res);
         return;
     }
 
@@ -2067,6 +2067,10 @@ fn emit_vec_shift(cx: &mut isel.Cx, op: u16, ty: u32, res: u32, ol: usize) {
             let (_, ahi, alo) = cx.int_const(ol + 1);
             if !is_wrap && (ahi != 0 || alo >= sh.bits as u64) {
                 cx.emit_trap(isel.PK_OVERFLOW);
+                if res != NONE && !cx.is_dead_res(res) && (cx.stack_res_mode == 2 || cx.stack_res_mode == 3) {
+                    cx.push_zero_val(ty);
+                    cx.store_result(res);
+                }
                 return;
             }
             cx.i32_const((alo & ((sh.bits as u64) - 1)) as% i32);
@@ -2115,6 +2119,10 @@ fn emit_vec_shift(cx: &mut isel.Cx, op: u16, ty: u32, res: u32, ol: usize) {
             let (_, ahi, alo) = cx.int_const(ol + 1);
             if !is_wrap && (ahi != 0 || alo >= sh.bits as u64) {
                 cx.emit_trap(isel.PK_OVERFLOW);
+                if res != NONE && !cx.is_dead_res(res) && (cx.stack_res_mode == 2 || cx.stack_res_mode == 3) {
+                    cx.push_zero_val(ty);
+                    cx.store_result(res);
+                }
                 return;
             }
             let k = alo & ((sh.bits as u64) - 1);
@@ -3090,7 +3098,10 @@ fn push_vec_mem_addr_stack(cx: &mut isel.Cx, mkind: u8, base_or_fat: u32, len_or
         }
         cx.op(isel.OP_I32_ADD);
         if allow_disp { return base_disp; }
-        if base_disp > 0 { cx.i32_const(base_disp as% i32); cx.op(isel.OP_I32_ADD); }
+        if base_disp > 0 {
+            cx.i32_const(base_disp as% i32);
+            cx.op(isel.OP_I32_ADD);
+        }
         return 0u32;
     }
 
@@ -3115,7 +3126,10 @@ fn push_vec_mem_addr_stack(cx: &mut isel.Cx, mkind: u8, base_or_fat: u32, len_or
         }
         cx.op(isel.OP_I32_ADD);
         if allow_disp { return base_disp; }
-        if base_disp > 0 { cx.i32_const(base_disp as% i32); cx.op(isel.OP_I32_ADD); }
+        if base_disp > 0 {
+            cx.i32_const(base_disp as% i32);
+            cx.op(isel.OP_I32_ADD);
+        }
         return 0u32;
     }
 

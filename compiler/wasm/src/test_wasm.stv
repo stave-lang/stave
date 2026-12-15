@@ -710,25 +710,30 @@ test fn site_none_and_live_only_str_and_site_pruning() {
     let src = ir_bytes(&[
         "type t0 int u 32",
         "type t1 int u 8",
-        "type t2 slice t1",
-        "type t3 never",
-        "type t4 int u size",
+        "type t2 ptr const t1",
+        "type t3 ptr const t2",
         "str s0 \"DEAD_STR_PRUNED\"",
         "str s1 \"LIVE_STR_PROBE\"",
-        "fn @0 app.dead() -> t4 {",
+        "static 0 t2 app.DEAD_PTR",
+        "ref 0 0 s0 0",
+        "static 1 t2 app.LIVE_PTR",
+        "ref 1 0 s1 0",
+        "fn @0 app.dead() -> t2 {",
         "b0():",
-        "  %0 = slice.len t4 s0",
-        "  ret %0",
+        "  %0 = intrinsic.static_addr t3 0",
+        "  %1 = load t2 %0",
+        "  ret %1",
         "}",
-        "fn @1 runtime.panic.trap(t0, t0) -> t3 {",
+        "fn @1 runtime.panic.trap(t0, t0) known {",
         "b0(%0: t0, %1: t0):",
         "  unreachable",
         "}",
-        "fn @2 app.live(t0) -> t4 symbol \"live\" {",
+        "fn @2 app.live(t0) -> t2 symbol \"live\" {",
         "b0(%0: t0):",
         "  check.bounds () %0 10",
-        "  %1 = slice.len t4 s1",
-        "  ret %1",
+        "  %1 = intrinsic.static_addr t3 1",
+        "  %2 = load t2 %1",
+        "  ret %2",
         "}",
     ]);
     let mut ld = read.read(src.as_slice());
@@ -788,31 +793,35 @@ test fn site_none_and_live_only_str_and_site_pruning() {
     debug.assert(!has_bytes(dt_d, mem.str_bytes("dead.stv")), "dead trap site pruned from site table");
 }
 
+fn make_test_sig_key(k: u32) -> (vec.Vec<u8>, [u8; 1]) {
+    let mut ps = vec.Vec::<u8>.new();
+    for j in 0..6u32 {
+        ps.push(if ((k >> j) & 1) == 0 then abi.VT_I32 else abi.VT_I64);
+    }
+    let rs: [u8; 1] = [if (k & 1) == 0 then abi.VT_F32 else abi.VT_I64];
+    return (ps, rs);
+}
+
 test fn sig_table_hash_lookup_and_rehash_determinism() {
     let mut sigs = abi.SigTable.new();
     let mut expected = vec.Vec::<u32>.new();
     for k in 0..40u32 {
-        let mut ps = vec.Vec::<u8>.new();
-        for j in 0..((k % 5) + 1) {
-            ps.push(if ((k + j) % 2) == 0 then abi.VT_I32 else abi.VT_I64);
-        }
-        let rs: [u8; 1] = [if (k % 3) == 0 then abi.VT_F32 else abi.VT_I64];
+        let (ps, rs) = make_test_sig_key(k);
         let id = sigs.intern(ps.as_slice(), &rs);
         debug.assert(id == k, "SigTable assigns deterministic insertion-order indices across rehashes");
         expected.push(id);
     }
     debug.assert(sigs.len() == 40, "all 40 signatures interned");
+    let (dup_ps, dup_rs) = make_test_sig_key(17);
+    let dup_id = sigs.intern(dup_ps.as_slice(), &dup_rs);
+    debug.assert(dup_id == 17 && sigs.len() == 40, "duplicate signature lookup returns existing index without inserting");
     // Re-probe in reverse order to check post-rehash lookup equality.
     let mut r = 40u32;
     while r > 0 {
         r = r - 1;
-        let mut ps = vec.Vec::<u8>.new();
-        for j in 0..((r % 5) + 1) {
-            ps.push(if ((r + j) % 2) == 0 then abi.VT_I32 else abi.VT_I64);
-        }
-        let rs: [u8; 1] = [if (r % 3) == 0 then abi.VT_F32 else abi.VT_I64];
+        let (ps, rs) = make_test_sig_key(r);
         let id = sigs.intern(ps.as_slice(), &rs);
-        debug.assert(id == expected.as_slice()[r as usize], "rehashed SigTable lookup returns original index");
+        debug.assert(id == expected.as_slice()[r as usize] && sigs.len() == 40, "rehashed SigTable lookup returns original index");
     }
     let mut buf1 = vec.Vec::<u8>.new();
     sigs.encode_payload(&mut buf1);
