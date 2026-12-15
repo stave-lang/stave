@@ -1,0 +1,837 @@
+import gpu_front.plex;
+import gpu_front.pparse;
+import gpu_opt.live;
+import gpu_opt.regalloc;
+import gpu_sema.presolve;
+import gpu_sema.ptypeck;
+import ir.bytes;
+import ir.load;
+import prims.bracket;
+import prims.col;
+import prims.rle;
+import prims.scan;
+import prims.scc_condense;
+import prims.select;
+import prims.sort;
+import std.debug;
+import std.io;
+import std.mem;
+import std.string;
+import std.time;
+import std.vec;
+
+const PRIMS_N: usize = 1_000_000;
+const SCC_NODES: usize = 65_536;
+
+const FRONT_FILES: usize = 64;
+const FRONT_FUNCS_PER_FILE: usize = 12;
+
+const SEMA_SCOPES: usize = 16_384;
+const SEMA_DECLS: usize = 32_768;
+const SEMA_QUERIES: usize = 65_536;
+const SEMA_INTERN_N: usize = 65_536;
+const SEMA_AST_STEPS: usize = 4_096;
+
+const OPT_FUNCS: usize = 64;
+const OPT_LIVE_VALS: usize = 72;
+const OPT_BLOCKS: usize = 10;
+const OPT_PER_BLK: usize = 14;
+
+const FNV_OFFSET: u64 = 14695981039346656037;
+const FNV_PRIME: u64 = 1099511628211;
+
+fn splitmix64(x0: u64) -> u64 {
+    let mut z = x0 +% 0x9E37_79B9_7F4A_7C15;
+    z = (z ^ (z >> 30)) *% 0xBF58_476D_1CE4_E5B9;
+    z = (z ^ (z >> 27)) *% 0x94D0_49BB_1331_11EB;
+    return z ^ (z >> 31);
+}
+
+fn fnv_mix(h: u64, v: u64) -> u64 {
+    return (h ^ v) *% FNV_PRIME;
+}
+
+fn hash_u8_slice(xs: &[u8]) -> u64 {
+    let mut h = FNV_OFFSET;
+    let n = xs.len();
+    let stride = if n > 8192 then n / 4096 else 1;
+    let mut i: usize = 0;
+    while i < n {
+        h = fnv_mix(h, xs[i] as u64);
+        i = i + stride;
+    }
+    return fnv_mix(h, n as u64);
+}
+
+fn hash_u32_slice(xs: &[u32]) -> u64 {
+    let mut h = FNV_OFFSET;
+    let n = xs.len();
+    let stride = if n > 8192 then n / 4096 else 1;
+    let mut i: usize = 0;
+    while i < n {
+        h = fnv_mix(h, xs[i] as u64);
+        i = i + stride;
+    }
+    return fnv_mix(h, n as u64);
+}
+
+fn hash_i32_slice(xs: &[i32]) -> u64 {
+    let mut h = FNV_OFFSET;
+    let n = xs.len();
+    let stride = if n > 8192 then n / 4096 else 1;
+    let mut i: usize = 0;
+    while i < n {
+        h = fnv_mix(h, xs[i] as% u64);
+        i = i + stride;
+    }
+    return fnv_mix(h, n as u64);
+}
+
+fn hash_u64_slice(xs: &[u64]) -> u64 {
+    let mut h = FNV_OFFSET;
+    let n = xs.len();
+    let stride = if n > 8192 then n / 4096 else 1;
+    let mut i: usize = 0;
+    while i < n {
+        h = fnv_mix(h, xs[i]);
+        i = i + stride;
+    }
+    return fnv_mix(h, n as u64);
+}
+
+fn hash_bool_slice(xs: &[bool]) -> u64 {
+    let mut h = FNV_OFFSET;
+    let n = xs.len();
+    let stride = if n > 8192 then n / 4096 else 1;
+    let mut i: usize = 0;
+    while i < n {
+        h = fnv_mix(h, if xs[i] then 1u64 else 0u64);
+        i = i + stride;
+    }
+    return fnv_mix(h, n as u64);
+}
+
+fn push_padded(out: &mut string.String, v0: u64, width: usize) {
+    let mut buf: [u8; 12] = [48u8; 12];
+    let mut v = v0;
+    let mut i = width;
+    while i > 0 {
+        i = i - 1;
+        buf[i] = 48u8 + ((v % 10) as% u8);
+        v = v / 10;
+    }
+    for k in 0..width {
+        out.push(buf[k] as char);
+    }
+}
+
+fn fmt_ms(ns: u64) -> string.String {
+    let whole = ns / 1_000_000;
+    let frac = ns % 1_000_000;
+    let mut s = f"{whole}.";
+    push_padded(&mut s, frac, 6);
+    return s;
+}
+
+fn fmt_rate_3(count: u64, ns: u64, unit_div: f64) -> string.String {
+    let units = (count as~ f64) / unit_div;
+    let secs = (ns as~ f64) / 1_000_000_000.0;
+    let rate = units / secs;
+    let milli = (rate * 1000.0 + 0.5) as| u64;
+    let whole = milli / 1000;
+    let frac = milli % 1000;
+    let mut s = f"{whole}.";
+    push_padded(&mut s, frac, 3);
+    return s;
+}
+
+fn elapsed_ns(t0: u64, t1: u64) -> u64 {
+    return if t1 > t0 then t1 - t0 else 1u64;
+}
+
+fn bench_prims() -> u64 {
+    let mut stage_ck = FNV_OFFSET;
+
+    // 1. scan
+    let mut scan_in = vec.Vec::<u64>.with_capacity(PRIMS_N);
+    let mut rng = splitmix64(101);
+    for i in 0..PRIMS_N {
+        rng = splitmix64(rng +% (i as u64));
+        scan_in.push(rng & 1023u64);
+    }
+    let ts0 = time.now_ns();
+    let scan_ex = scan.exclusive(scan_in.as_slice());
+    let mut scan_mut = col.filled(PRIMS_N, 0u64);
+    scan_mut.as_mut_slice().copy_from(scan_in.as_slice());
+    let scan_total = scan.inclusive_in_place(scan_mut.as_mut_slice());
+    let scan_off = scan.offsets(scan_in.as_slice());
+    let ts1 = time.now_ns();
+    debug.assert(scan_ex.len() == PRIMS_N && scan_off.len() == PRIMS_N + 1, "prims.scan length");
+    debug.assert(scan_off.as_slice()[PRIMS_N] == scan_total, "prims.scan total");
+    let ck_scan = fnv_mix(fnv_mix(hash_u64_slice(scan_ex.as_slice()), hash_u64_slice(scan_mut.as_slice())), scan_total);
+    let dt_scan = elapsed_ns(ts0, ts1);
+    let ms_scan = fmt_ms(dt_scan);
+    let rate_scan = fmt_rate_3((PRIMS_N as u64) * 3, dt_scan, 1_000_000.0);
+    io.print(f"stage prims.scan: n={PRIMS_N} total={scan_total} checksum={ck_scan} elapsed={ms_scan} ms throughput={rate_scan} Melem/s\n");
+    stage_ck = fnv_mix(stage_ck, ck_scan);
+
+    // 2. sort
+    let mut sort_keys = vec.Vec::<u32>.with_capacity(PRIMS_N);
+    rng = splitmix64(202);
+    for i in 0..PRIMS_N {
+        rng = splitmix64(rng +% (i as u64));
+        sort_keys.push((rng >> 16) as% u32);
+    }
+    let tso0 = time.now_ns();
+    let perm_ord = sort.sort_perm(sort_keys.as_slice());
+    let tso1 = time.now_ns();
+    debug.assert(perm_ord.len() == PRIMS_N, "prims.sort len");
+    let sk = sort_keys.as_slice();
+    let po = perm_ord.as_slice();
+    debug.assert(sk[po[0] as usize] <= sk[po[PRIMS_N - 1] as usize], "prims.sort endpoints");
+    let ck_sort = hash_u32_slice(po);
+    let dt_sort = elapsed_ns(tso0, tso1);
+    let ms_sort = fmt_ms(dt_sort);
+    let rate_sort = fmt_rate_3(PRIMS_N as u64, dt_sort, 1_000_000.0);
+    io.print(f"stage prims.sort: n={PRIMS_N} checksum={ck_sort} elapsed={ms_sort} ms throughput={rate_sort} Melem/s\n");
+    stage_ck = fnv_mix(stage_ck, ck_sort);
+
+    // 3. select
+    let mut flags = vec.Vec::<bool>.with_capacity(PRIMS_N);
+    rng = splitmix64(303);
+    for i in 0..PRIMS_N {
+        rng = splitmix64(rng +% (i as u64));
+        flags.push((rng & 3u64) != 0);
+    }
+    let tsl0 = time.now_ns();
+    let sel_vals = select.select(scan_in.as_slice(), flags.as_slice());
+    let sel_idx = select.indices(flags.as_slice());
+    let tsl1 = time.now_ns();
+    debug.assert(sel_vals.len() == sel_idx.len(), "prims.select len");
+    let kept = sel_vals.len();
+    let ck_select = fnv_mix(hash_u64_slice(sel_vals.as_slice()), hash_u32_slice(sel_idx.as_slice()));
+    let dt_select = elapsed_ns(tsl0, tsl1);
+    let ms_select = fmt_ms(dt_select);
+    let rate_select = fmt_rate_3((PRIMS_N as u64) * 2, dt_select, 1_000_000.0);
+    io.print(f"stage prims.select: n={PRIMS_N} kept={kept} checksum={ck_select} elapsed={ms_select} ms throughput={rate_select} Melem/s\n");
+    stage_ck = fnv_mix(stage_ck, ck_select);
+
+    // 4. rle
+    let mut rle_in = vec.Vec::<u32>.with_capacity(PRIMS_N);
+    let mut run_val: u32 = 1;
+    let mut run_rem: usize = 0;
+    rng = splitmix64(404);
+    for _ in 0..PRIMS_N {
+        if run_rem == 0 {
+            rng = splitmix64(rng);
+            run_val = ((rng & 255u64) + 1) as% u32;
+            run_rem = ((rng >> 8) & 15u64) as usize + 1;
+        }
+        rle_in.push(run_val);
+        run_rem = run_rem - 1;
+    }
+    let tr0 = time.now_ns();
+    let runs = rle.encode(rle_in.as_slice());
+    let decoded = runs.decode();
+    let tr1 = time.now_ns();
+    debug.assert(decoded.len() == PRIMS_N, "prims.rle decode len");
+    let n_runs = runs.len();
+    let ck_rle = fnv_mix(hash_u32_slice(runs.value.as_slice()), hash_u32_slice(runs.start.as_slice()));
+    let dt_rle = elapsed_ns(tr0, tr1);
+    let ms_rle = fmt_ms(dt_rle);
+    let rate_rle = fmt_rate_3((PRIMS_N as u64) * 2, dt_rle, 1_000_000.0);
+    io.print(f"stage prims.rle: n={PRIMS_N} runs={n_runs} checksum={ck_rle} elapsed={ms_rle} ms throughput={rate_rle} Melem/s\n");
+    stage_ck = fnv_mix(stage_ck, ck_rle);
+
+    // 5. bracket
+    let mut steps = vec.Vec::<i8>.with_capacity(PRIMS_N);
+    let mut cur_depth: i32 = 0;
+    rng = splitmix64(505);
+    for i in 0..PRIMS_N {
+        let rem = PRIMS_N - i;
+        if cur_depth >= (rem as% i32) {
+            steps.push(-1i8);
+            cur_depth = cur_depth - 1;
+        } else {
+            rng = splitmix64(rng);
+            let op = rng & 7u64;
+            if op < 3 && cur_depth < 64 {
+                steps.push(1i8);
+                cur_depth = cur_depth + 1;
+            } else if op < 5 && cur_depth > 0 {
+                steps.push(-1i8);
+                cur_depth = cur_depth - 1;
+            } else {
+                steps.push(0i8);
+            }
+        }
+    }
+    let tb0 = time.now_ns();
+    let depth = bracket.depth_of(steps.as_slice());
+    let mates = bracket.mates(depth.as_slice());
+    let tb1 = time.now_ns();
+    debug.assert(mates.len() == PRIMS_N, "prims.bracket len");
+    let ck_br = fnv_mix(hash_i32_slice(depth.as_slice()), hash_u32_slice(mates.as_slice()));
+    let dt_br = elapsed_ns(tb0, tb1);
+    let ms_br = fmt_ms(dt_br);
+    let rate_br = fmt_rate_3(PRIMS_N as u64, dt_br, 1_000_000.0);
+    io.print(f"stage prims.bracket: n={PRIMS_N} checksum={ck_br} elapsed={ms_br} ms throughput={rate_br} Melem/s\n");
+    stage_ck = fnv_mix(stage_ck, ck_br);
+
+    // 6. scc_condense: 32-layer compiler dependency/call graph with local 4/8-cycles and cross-layer DAG edges.
+    let n_layers: usize = 32;
+    let layer_sz = SCC_NODES / n_layers;
+    let mut scc_lo = vec.Vec::<u32>.with_capacity(SCC_NODES + 1);
+    let mut scc_to = vec.Vec::<u32>.with_capacity(SCC_NODES * 4);
+    rng = splitmix64(606);
+    for u in 0..SCC_NODES {
+        scc_lo.push(scc_to.len() as% u32);
+        let layer = u / layer_sz;
+        let blk_base = u & (~7usize);
+        let lane = u & 7usize;
+        if (u & 15) < 10 && blk_base + 8 <= SCC_NODES {
+            let cyc_sz: usize = if (u & 8) == 0 then 8 else 4;
+            let next_lane = (lane + 1) & (cyc_sz - 1);
+            scc_to.push((blk_base + next_lane) as% u32);
+        }
+        if layer + 1 < n_layers {
+            rng = splitmix64(rng);
+            let dst_layer1 = layer + 1;
+            let off1 = (rng as usize) % layer_sz;
+            scc_to.push((dst_layer1 * layer_sz + off1) as% u32);
+            let span2 = 1 + (((rng >> 16) as usize) % 4);
+            let dst_layer2 = if layer + span2 < n_layers then layer + span2 else n_layers - 1;
+            let off2 = ((rng >> 32) as usize) % layer_sz;
+            scc_to.push((dst_layer2 * layer_sz + off2) as% u32);
+        }
+    }
+    scc_lo.push(scc_to.len() as% u32);
+    let edges = scc_to.len();
+    let tsc0 = time.now_ns();
+    let dag = scc_condense.condense(SCC_NODES, scc_lo.as_slice(), scc_to.as_slice());
+    let tsc1 = time.now_ns();
+    debug.assert(dag.nodes() == SCC_NODES, "prims.scc_condense nodes");
+    let scc_cnt = dag.scc_count();
+    let lv_cnt = dag.level_count();
+    let dag_edges = dag.dag_to.len();
+    let ck_scc = fnv_mix(
+        fnv_mix(hash_u32_slice(dag.scc_of.as_slice()), hash_u32_slice(dag.scc_level.as_slice())),
+        fnv_mix(scc_cnt as u64, dag_edges as u64),
+    );
+    let dt_scc = elapsed_ns(tsc0, tsc1);
+    let ms_scc = fmt_ms(dt_scc);
+    let rate_scc = fmt_rate_3((SCC_NODES + edges) as u64, dt_scc, 1_000_000.0);
+    io.print(f"stage prims.scc_condense: nodes={SCC_NODES} edges={edges} sccs={scc_cnt} levels={lv_cnt} dag_edges={dag_edges} checksum={ck_scc} elapsed={ms_scc} ms throughput={rate_scc} Melem/s\n");
+    stage_ck = fnv_mix(stage_ck, ck_scc);
+
+    let total_dt = dt_scan + dt_sort + dt_select + dt_rle + dt_br + dt_scc;
+    let total_ms = fmt_ms(total_dt);
+    io.print(f"summary prims_gpu: checksum={stage_ck} elapsed={total_ms} ms\n");
+    return stage_ck;
+}
+
+fn push_str_bytes(dst: &mut vec.Vec<u8>, s: &str) {
+    dst.extend_from_slice(mem.str_bytes(s));
+}
+
+fn push_usize_ascii(dst: &mut vec.Vec<u8>, v0: usize) {
+    if v0 == 0 {
+        dst.push(48u8);
+        return;
+    }
+    let mut v = v0;
+    let mut tmp = [0u8; 20];
+    let mut len: usize = 0;
+    while v > 0 {
+        tmp[len] = (48 + (v % 10)) as% u8;
+        v = v / 10;
+        len = len + 1;
+    }
+    let mut k = len;
+    while k > 0 {
+        k = k - 1;
+        dst.push(tmp[k]);
+    }
+}
+
+fn build_synthetic_stave_corpus() -> (vec.Vec<u8>, vec.Vec<u64>) {
+    let mut bytes = vec.Vec::<u8>.with_capacity(FRONT_FILES * 16_384);
+    let mut file_off = vec.Vec::<u64>.with_capacity(FRONT_FILES + 1);
+    file_off.push(0);
+
+    for f in 0..FRONT_FILES {
+        push_str_bytes(&mut bytes, "import std.vec;\n\nconst K_");
+        push_usize_ascii(&mut bytes, f);
+        push_str_bytes(&mut bytes, ": u32 = ");
+        push_usize_ascii(&mut bytes, f * 17 + 5);
+        push_str_bytes(&mut bytes, ";\n\npub struct Rec_");
+        push_usize_ascii(&mut bytes, f);
+        push_str_bytes(&mut bytes, " { pub a: u32, pub b: u32, pub tag: u8 }\n\nenum Mode_");
+        push_usize_ascii(&mut bytes, f);
+        push_str_bytes(&mut bytes, " { Fast(u32), Full { x: u32, y: u32 }, Idle }\n\ntrait Fold_");
+        push_usize_ascii(&mut bytes, f);
+        push_str_bytes(&mut bytes, " { fn fold(&self, k: u32) -> u32; }\n\nimpl Fold_");
+        push_usize_ascii(&mut bytes, f);
+        push_str_bytes(&mut bytes, " for Rec_");
+        push_usize_ascii(&mut bytes, f);
+        push_str_bytes(&mut bytes, " {\n    fn fold(&self, k: u32) -> u32 {\n        return (self.a +% self.b) ^ k;\n    }\n}\n\n");
+
+        for k in 0..FRONT_FUNCS_PER_FILE {
+            push_str_bytes(&mut bytes, "fn work_");
+            push_usize_ascii(&mut bytes, f);
+            push_str_bytes(&mut bytes, "_");
+            push_usize_ascii(&mut bytes, k);
+            push_str_bytes(&mut bytes, "(xs: &[u32], seed: u32) -> u32 {\n    let mut acc: u32 = seed +% K_");
+            push_usize_ascii(&mut bytes, f);
+            push_str_bytes(&mut bytes, ";\n    let r = Rec_");
+            push_usize_ascii(&mut bytes, f);
+            push_str_bytes(&mut bytes, ".{ a: acc, b: ");
+            push_usize_ascii(&mut bytes, k * 7 + 3);
+            push_str_bytes(&mut bytes, ", tag: 1u8 };\n    acc = acc +% r.fold(seed);\n");
+            for s in 0..16usize {
+                if s % 4 == 0 {
+                    push_str_bytes(&mut bytes, "    if (acc & 3u32) == ");
+                    push_usize_ascii(&mut bytes, s % 3);
+                    push_str_bytes(&mut bytes, "u32 {\n        acc = acc +% ");
+                    push_usize_ascii(&mut bytes, (s + 1) * 11);
+                    push_str_bytes(&mut bytes, "u32;\n    } else {\n        acc = acc ^ ");
+                    push_usize_ascii(&mut bytes, (s + 2) * 13);
+                    push_str_bytes(&mut bytes, "u32;\n    }\n");
+                } else if s % 4 == 1 {
+                    push_str_bytes(&mut bytes, "    for i in 0..xs.len() {\n        acc = acc +% (xs[i] ^ ");
+                    push_usize_ascii(&mut bytes, s + k);
+                    push_str_bytes(&mut bytes, "u32);\n    }\n");
+                } else if s % 4 == 2 {
+                    push_str_bytes(&mut bytes, "    let m_");
+                    push_usize_ascii(&mut bytes, s);
+                    push_str_bytes(&mut bytes, " = Mode_");
+                    push_usize_ascii(&mut bytes, f);
+                    push_str_bytes(&mut bytes, ".Fast(acc);\n    match m_");
+                    push_usize_ascii(&mut bytes, s);
+                    push_str_bytes(&mut bytes, " {\n        Mode_");
+                    push_usize_ascii(&mut bytes, f);
+                    push_str_bytes(&mut bytes, ".Fast(v) => { acc = acc +% v; }\n        Mode_");
+                    push_usize_ascii(&mut bytes, f);
+                    push_str_bytes(&mut bytes, ".Full.{ x, y } => { acc = acc +% (x ^ y); }\n        Mode_");
+                    push_usize_ascii(&mut bytes, f);
+                    push_str_bytes(&mut bytes, ".Idle => { acc = acc +% 1u32; }\n    }\n");
+                } else {
+                    push_str_bytes(&mut bytes, "    let mut c_");
+                    push_usize_ascii(&mut bytes, s);
+                    push_str_bytes(&mut bytes, ": u32 = 0;\n    while c_");
+                    push_usize_ascii(&mut bytes, s);
+                    push_str_bytes(&mut bytes, " < 4u32 {\n        acc = (acc *% 1664525u32) +% 1013904223u32;\n        c_");
+                    push_usize_ascii(&mut bytes, s);
+                    push_str_bytes(&mut bytes, " = c_");
+                    push_usize_ascii(&mut bytes, s);
+                    push_str_bytes(&mut bytes, " + 1;\n    }\n");
+                }
+            }
+            push_str_bytes(&mut bytes, "    return acc;\n}\n\n");
+        }
+        file_off.push(bytes.len() as u64);
+    }
+    return (bytes, file_off);
+}
+
+fn bench_gpu_front() -> u64 {
+    let (bytes, file_off) = build_synthetic_stave_corpus();
+    let total_bytes = bytes.len();
+
+    let dfa = plex.dfa();
+    let tl0 = time.now_ns();
+    let lx = plex.lex_batch_with(&dfa, bytes.as_slice(), file_off.as_slice(), 0);
+    let tl1 = time.now_ns();
+    debug.assert(lx.files() == FRONT_FILES, "gpu_front lex file count");
+    debug.assert(lx.err_code.len() == 0, "gpu_front lex errors");
+
+    let n_toks = lx.len();
+    let ck_lex = fnv_mix(
+        fnv_mix(hash_u8_slice(lx.kind.as_slice()), hash_u32_slice(lx.start.as_slice())),
+        fnv_mix(hash_u32_slice(lx.line.as_slice()), hash_u32_slice(lx.file_tok.as_slice())),
+    );
+    let dt_lex = elapsed_ns(tl0, tl1);
+    let ms_lex = fmt_ms(dt_lex);
+    let mb_lex = fmt_rate_3(total_bytes as u64, dt_lex, 1_000_000.0);
+    let tok_lex = fmt_rate_3(n_toks as u64, dt_lex, 1_000_000.0);
+    io.print(f"stage gpu_front.plex: files={FRONT_FILES} bytes={total_bytes} tokens={n_toks} checksum={ck_lex} elapsed={ms_lex} ms throughput={mb_lex} MB/s ({tok_lex} Mtok/s)\n");
+
+    let tbl = pparse.tables();
+    let opts = pparse.default_opts();
+    let tp0 = time.now_ns();
+    let po = pparse.parse_batch_with(&tbl, bytes.as_slice(), file_off.as_slice(), &lx, opts);
+    let tp1 = time.now_ns();
+    debug.assert(po.files() == FRONT_FILES, "gpu_front parse file count");
+    debug.assert(po.diags.len() == 0, "gpu_front parse diagnostics");
+
+    let n_items = po.items();
+    let n_nodes = po.nodes();
+    let n_trace = po.trace_nodes();
+    let ck_parse = fnv_mix(
+        fnv_mix(hash_u8_slice(po.node_kind.as_slice()), hash_u32_slice(po.node_tok.as_slice())),
+        fnv_mix(hash_u32_slice(po.kids_off.as_slice()), hash_u32_slice(po.trace_kind.as_slice())),
+    );
+    let dt_parse = elapsed_ns(tp0, tp1);
+    let ms_parse = fmt_ms(dt_parse);
+    let tok_parse = fmt_rate_3(n_toks as u64, dt_parse, 1_000_000.0);
+    let node_parse = fmt_rate_3(n_nodes as u64, dt_parse, 1_000_000.0);
+    io.print(f"stage gpu_front.pparse: files={FRONT_FILES} items={n_items} nodes={n_nodes} trace={n_trace} rounds={po.rounds} checksum={ck_parse} elapsed={ms_parse} ms throughput={tok_parse} Mtok/s ({node_parse} Mnodes/s)\n");
+
+    let stage_ck = fnv_mix(ck_lex, ck_parse);
+    let total_ms = fmt_ms(dt_lex + dt_parse);
+    io.print(f"summary gpu_front: checksum={stage_ck} elapsed={total_ms} ms\n");
+    return stage_ck;
+}
+
+fn bench_gpu_sema() -> u64 {
+    // 1. presolve
+    let mut sc = presolve.ScopeTree.new();
+    let mut rng = splitmix64(707);
+    for i in 0..SEMA_SCOPES {
+        if i < 512 {
+            let _ = sc.add(presolve.NONE);
+        } else {
+            rng = splitmix64(rng);
+            let parent = ((rng >> 32) % (i as u64)) as% u32;
+            let _ = sc.add(parent);
+        }
+    }
+    let mut dc = presolve.RawDecls.new();
+    for i in 0..SEMA_DECLS {
+        rng = splitmix64(rng);
+        let scope_id = ((rng >> 32) % (SEMA_SCOPES as u64)) as% u32;
+        rng = splitmix64(rng);
+        let sym = ((rng >> 32) % 24) as% u32;
+        let file = (i % 16) as% u32;
+        let off = ((SEMA_DECLS - i) * 13) as% u32;
+        if (i & 7) == 0 {
+            let vlo = (i & 63) as% u32;
+            dc.push_range(scope_id, sym, (10_000 + i) as% u32, vlo, vlo + 128, file, off);
+        } else {
+            dc.push(scope_id, sym, (10_000 + i) as% u32, file, off);
+        }
+    }
+    let mut qs = presolve.Queries.new();
+    for i in 0..SEMA_QUERIES {
+        rng = splitmix64(rng);
+        let scope_id = ((rng >> 32) % (SEMA_SCOPES as u64)) as% u32;
+        rng = splitmix64(rng);
+        let sym = ((rng >> 32) % 28) as% u32;
+        let file = (i % 16) as% u32;
+        let off = ((SEMA_QUERIES - i) * 11) as% u32;
+        qs.push_at(scope_id, sym, (i & 255) as% u32, file, off);
+    }
+
+    let tpr0 = time.now_ns();
+    let rres = presolve.resolve(&sc, &dc, &qs);
+    let tpr1 = time.now_ns();
+    debug.assert(rres.decl.len() == SEMA_QUERIES, "gpu_sema.presolve len");
+    let (unres, dups) = rres.diags.counts();
+    let ck_presolve = fnv_mix(
+        fnv_mix(hash_u32_slice(rres.decl.as_slice()), hash_bool_slice(rres.ambig.as_slice())),
+        fnv_mix(hash_u32_slice(rres.diags.off.as_slice()), (unres as u64) * 131 + (dups as u64)),
+    );
+    let dt_presolve = elapsed_ns(tpr0, tpr1);
+    let ms_presolve = fmt_ms(dt_presolve);
+    let rate_presolve = fmt_rate_3(SEMA_QUERIES as u64, dt_presolve, 1_000_000.0);
+    io.print(f"stage gpu_sema.presolve: scopes={SEMA_SCOPES} decls={SEMA_DECLS} queries={SEMA_QUERIES} unres={unres} dups={dups} jump_rounds={rres.jump_rounds} checksum={ck_presolve} elapsed={ms_presolve} ms throughput={rate_presolve} Mqueries/s\n");
+
+    // 2. TypeTable.intern_batch
+    let mut tt = ptypeck.TypeTable.new();
+    let prim_pool = [tt.t_u8, tt.t_u16, tt.t_u32, tt.t_u64, tt.t_i32, tt.t_i64, tt.t_f32, tt.t_f64, tt.t_bool, tt.t_str];
+    let mut b_tags = vec.Vec::<u8>.with_capacity(SEMA_INTERN_N);
+    let mut b_a = vec.Vec::<u32>.with_capacity(SEMA_INTERN_N);
+    let mut b_b = vec.Vec::<u32>.with_capacity(SEMA_INTERN_N);
+    rng = splitmix64(808);
+    for i in 0..SEMA_INTERN_N {
+        rng = splitmix64(rng);
+        let kind = i & 3;
+        let inner = prim_pool[((rng >> 8) as usize) % prim_pool.len()];
+        if kind == 0 {
+            b_tags.push(ptypeck.TK_REF);
+            b_a.push(((rng >> 16) & 1u64) as% u32);
+            b_b.push(inner);
+        } else if kind == 1 {
+            b_tags.push(ptypeck.TK_PTR);
+            b_a.push(((rng >> 16) & 1u64) as% u32);
+            b_b.push(inner);
+        } else if kind == 2 {
+            b_tags.push(ptypeck.TK_ARRAY);
+            b_a.push(inner);
+            b_b.push((((rng >> 24) & 511u64) + 1) as% u32);
+        } else {
+            b_tags.push(ptypeck.TK_SLICE);
+            b_a.push(inner);
+            b_b.push(0u32);
+        }
+    }
+    let tib0 = time.now_ns();
+    let interned = tt.intern_batch(b_tags.as_slice(), b_a.as_slice(), b_b.as_slice());
+    let tib1 = time.now_ns();
+    debug.assert(interned.len() == SEMA_INTERN_N, "gpu_sema.intern_batch len");
+    let unique_types = tt.tag.len();
+    let ck_intern = fnv_mix(hash_u32_slice(interned.as_slice()), unique_types as u64);
+    let dt_intern = elapsed_ns(tib0, tib1);
+    let ms_intern = fmt_ms(dt_intern);
+    let rate_intern = fmt_rate_3(SEMA_INTERN_N as u64, dt_intern, 1_000_000.0);
+    io.print(f"stage gpu_sema.intern_batch: requests={SEMA_INTERN_N} unique_types={unique_types} checksum={ck_intern} elapsed={ms_intern} ms throughput={rate_intern} Mkeys/s\n");
+
+    // 3. ptypeck
+    let mut env = ptypeck.TypeTable.new();
+    let (sig_id, _) = env.add_fn_sig(&[env.t_u32, env.t_u32], env.t_u32);
+    let (st_id, _) = env.add_struct(55, &[1u32, 2], &[env.t_u32, env.t_f32]);
+    let mut bd = ptypeck.ExprBuilder.new();
+    let mut stmts = vec.Vec::<u32>.with_capacity(SEMA_AST_STEPS + 64);
+    let mut prev_slot = bd.add_local_slot(env.t_u32);
+    for step in 0..SEMA_AST_STEPS {
+        let f = (step % 8) as% u32;
+        let off_b = ((SEMA_AST_STEPS - step) * 32) as% u32;
+        let next_slot = bd.add_local_slot(ptypeck.NONE);
+        let lref = bd.push_node(ptypeck.NK_LOCAL, 0, prev_slot, 0, &[0u32; 0], f, off_b + 1);
+        let lit = bd.push_node(ptypeck.NK_INT_LIT, 0, ptypeck.NONE, 0, &[0u32; 0], f, off_b + 2);
+        let sum = bd.push_node(ptypeck.NK_BINARY, ptypeck.OP_WRAP_ADD, 0, 0, &[lref, lit], f, off_b + 3);
+        let cnd = bd.push_node(ptypeck.NK_BOOL_LIT, 0, 0, 0, &[0u32; 0], f, off_b + 4);
+        let lref2 = bd.push_node(ptypeck.NK_LOCAL, 0, prev_slot, 0, &[0u32; 0], f, off_b + 5);
+        let lit2 = bd.push_node(ptypeck.NK_INT_LIT, 0, ptypeck.NONE, 0, &[0u32; 0], f, off_b + 6);
+        let alt = bd.push_node(ptypeck.NK_CALL, ptypeck.CALL_DIRECT, sig_id, 0, &[lref2, lit2], f, off_b + 7);
+        let sel = bd.push_node(ptypeck.NK_IF, 0, 0, 0, &[cnd, sum, alt], f, off_b + 8);
+        let st_v = bd.push_node(ptypeck.NK_FLOAT_LIT, 0, ptypeck.NONE, 0, &[0u32; 0], f, off_b + 9);
+        let st_n = bd.push_node(ptypeck.NK_STRUCT_LIT, 0, st_id, 0, &[sel, st_v], f, off_b + 10);
+        let fx = bd.push_node(ptypeck.NK_FIELD, ptypeck.FIELD_BY_IDX, 0, 0, &[st_n], f, off_b + 11);
+        let r1 = bd.push_node(ptypeck.NK_UNARY, ptypeck.OP_REF, 0, 0, &[fx], f, off_b + 12);
+        let d1 = bd.push_node(ptypeck.NK_UNARY, ptypeck.OP_DEREF, 0, 0, &[r1], f, off_b + 13);
+        stmts.push(bd.push_node(ptypeck.NK_LET, 0, next_slot, ptypeck.NONE, &[d1], f, off_b));
+
+        let alen = ((step % 8) + 2) as% u32;
+        let av = bd.push_node(ptypeck.NK_INT_LIT, 0, env.t_u32, 0, &[0u32; 0], f, off_b + 14);
+        let an = bd.push_node(ptypeck.NK_INT_LIT, 0, ptypeck.NONE, 0, &[0u32; 0], f, off_b + 15);
+        let rep = bd.push_node(ptypeck.NK_ARRAY, ptypeck.ARR_REPEAT, alen, 0, &[av, an], f, off_b + 16);
+        let r_rep = bd.push_node(ptypeck.NK_UNARY, ptypeck.OP_REF, 0, 0, &[rep], f, off_b + 17);
+        stmts.push(bd.push_node(ptypeck.NK_EXPR_STMT, 0, 0, 0, &[r_rep], f, off_b + 18));
+
+        if (step & 255) == 17 {
+            let bad_l = bd.push_node(ptypeck.NK_INT_LIT, 0, ptypeck.NONE, 0, &[0u32; 0], f, off_b + 20);
+            let bad_r = bd.push_node(ptypeck.NK_INT_LIT, 0, ptypeck.NONE, 0, &[0u32; 0], f, off_b + 22);
+            let bad_e = bd.push_node(ptypeck.NK_BINARY, ptypeck.OP_ADD, 0, 0, &[bad_l, bad_r], f, off_b + 21);
+            stmts.push(bd.push_node(ptypeck.NK_EXPR_STMT, 0, 0, 0, &[bad_e], f, off_b + 19));
+        }
+        prev_slot = next_slot;
+    }
+    let _root = bd.push_node(ptypeck.NK_BLOCK, 0, 0, 0, stmts.as_slice(), 0, 9_999_999);
+    let ast = bd.finish();
+    let n_ast = ast.len();
+
+    let tpc0 = time.now_ns();
+    let cres = ptypeck.check(&ast, &mut env);
+    let tpc1 = time.now_ns();
+    debug.assert(cres.node_ty.len() == n_ast, "gpu_sema.ptypeck len");
+    let (e201, e202, e204) = cres.diags.counts();
+    let ck_ptypeck = fnv_mix(
+        fnv_mix(hash_u32_slice(cres.node_ty.as_slice()), hash_u32_slice(cres.local_ty.as_slice())),
+        fnv_mix(hash_u32_slice(cres.diags.off.as_slice()), (e201 as u64) + (e202 as u64) * 31 + (e204 as u64) * 997),
+    );
+    let dt_ptypeck = elapsed_ns(tpc0, tpc1);
+    let ms_ptypeck = fmt_ms(dt_ptypeck);
+    let rate_ptypeck = fmt_rate_3(n_ast as u64, dt_ptypeck, 1_000_000.0);
+    let n_types = env.tag.len();
+    io.print(f"stage gpu_sema.ptypeck: nodes={n_ast} rounds={cres.rounds} types={n_types} e202={e202} checksum={ck_ptypeck} elapsed={ms_ptypeck} ms throughput={rate_ptypeck} Mnodes/s\n");
+
+    let stage_ck = fnv_mix(fnv_mix(ck_presolve, ck_intern), ck_ptypeck);
+    let total_ms = fmt_ms(dt_presolve + dt_intern + dt_ptypeck);
+    io.print(f"summary gpu_sema: checksum={stage_ck} elapsed={total_ms} ms\n");
+    return stage_ck;
+}
+
+fn append_ptx_func(src: &mut vec.Vec<u8>, fn_id: usize) {
+    bytes.push_str(src, "fn @");
+    bytes.push_u64(src, fn_id as u64);
+    bytes.push_str(src, " t.f");
+    bytes.push_u64(src, fn_id as u64);
+    bytes.push_str(src, "(t0, t2) -> t0 {\nb0(%0: t0, %1: t2):\n");
+    let mut next_v: usize = 2;
+    for i in 2..OPT_LIVE_VALS {
+        bytes.push_str(src, "  %");
+        bytes.push_u64(src, next_v as u64);
+        bytes.push_str(src, " = add.wrap t0 %0 ");
+        bytes.push_u64(src, (i + fn_id) as u64);
+        src.push(10);
+        next_v = next_v + 1;
+    }
+    bytes.push_str(src, "  %");
+    bytes.push_u64(src, next_v as u64);
+    bytes.push_str(src, " = add t2 %1 %1\n");
+    let vec_v = next_v;
+    next_v = next_v + 1;
+    bytes.push_str(src, "  %");
+    bytes.push_u64(src, next_v as u64);
+    bytes.push_str(src, " = lt t1 %0 100\n");
+    let cond_v = next_v;
+    next_v = next_v + 1;
+    bytes.push_str(src, "  cbr %");
+    bytes.push_u64(src, cond_v as u64);
+    bytes.push_str(src, " b1() b2()\nb1():\n  %");
+    bytes.push_u64(src, next_v as u64);
+    bytes.push_str(src, " = add.wrap t0 %0 1\n  br b3(%");
+    bytes.push_u64(src, next_v as u64);
+    bytes.push_str(src, ")\nb2():\n  %");
+    next_v = next_v + 1;
+    bytes.push_u64(src, next_v as u64);
+    bytes.push_str(src, " = sub.wrap t0 %0 1\n  br b3(%");
+    bytes.push_u64(src, next_v as u64);
+    bytes.push_str(src, ")\n");
+    next_v = next_v + 1;
+
+    let mut blk_acc = vec.Vec::<usize>.new();
+    for b in 3..OPT_BLOCKS {
+        bytes.push_str(src, "b");
+        bytes.push_u64(src, b as u64);
+        if b == 3 {
+            bytes.push_str(src, "(%");
+            bytes.push_u64(src, next_v as u64);
+            bytes.push_str(src, ": t0):\n");
+            let mut prev = next_v;
+            next_v = next_v + 1;
+            for j in 0..OPT_PER_BLK {
+                let rhs = ((b + j + fn_id) % (OPT_LIVE_VALS - 2)) + 2;
+                bytes.push_str(src, "  %");
+                bytes.push_u64(src, next_v as u64);
+                bytes.push_str(src, " = add.wrap t0 %");
+                bytes.push_u64(src, prev as u64);
+                bytes.push_str(src, " %");
+                bytes.push_u64(src, rhs as u64);
+                src.push(10);
+                prev = next_v;
+                next_v = next_v + 1;
+            }
+            blk_acc.push(prev);
+        } else {
+            bytes.push_str(src, "():\n");
+            let mut prev: usize = 0;
+            for j in 0..OPT_PER_BLK {
+                let rhs = ((b + j + fn_id) % (OPT_LIVE_VALS - 2)) + 2;
+                bytes.push_str(src, "  %");
+                bytes.push_u64(src, next_v as u64);
+                bytes.push_str(src, " = add.wrap t0 %");
+                bytes.push_u64(src, prev as u64);
+                bytes.push_str(src, " %");
+                bytes.push_u64(src, rhs as u64);
+                src.push(10);
+                prev = next_v;
+                next_v = next_v + 1;
+            }
+            blk_acc.push(prev);
+        }
+        bytes.push_str(src, "  br b");
+        bytes.push_u64(src, (b + 1) as u64);
+        bytes.push_str(src, "()\n");
+    }
+
+    bytes.push_str(src, "b");
+    bytes.push_u64(src, OPT_BLOCKS as u64);
+    bytes.push_str(src, "():\n");
+    let mut acc: usize = 0;
+    for i in 2..OPT_LIVE_VALS {
+        bytes.push_str(src, "  %");
+        bytes.push_u64(src, next_v as u64);
+        bytes.push_str(src, " = add.wrap t0 %");
+        bytes.push_u64(src, acc as u64);
+        bytes.push_str(src, " %");
+        bytes.push_u64(src, i as u64);
+        src.push(10);
+        acc = next_v;
+        next_v = next_v + 1;
+    }
+    for j in 0..blk_acc.len() {
+        bytes.push_str(src, "  %");
+        bytes.push_u64(src, next_v as u64);
+        bytes.push_str(src, " = add.wrap t0 %");
+        bytes.push_u64(src, acc as u64);
+        bytes.push_str(src, " %");
+        bytes.push_u64(src, blk_acc.as_slice()[j] as u64);
+        src.push(10);
+        acc = next_v;
+        next_v = next_v + 1;
+    }
+    bytes.push_str(src, "  %");
+    bytes.push_u64(src, next_v as u64);
+    bytes.push_str(src, " = cast.sat t0 %");
+    bytes.push_u64(src, vec_v as u64);
+    src.push(10);
+    let f_cast = next_v;
+    next_v = next_v + 1;
+    bytes.push_str(src, "  %");
+    bytes.push_u64(src, next_v as u64);
+    bytes.push_str(src, " = add.wrap t0 %");
+    bytes.push_u64(src, acc as u64);
+    bytes.push_str(src, " %");
+    bytes.push_u64(src, f_cast as u64);
+    bytes.push_str(src, "\n  ret %");
+    bytes.push_u64(src, next_v as u64);
+    bytes.push_str(src, "\n}\n");
+}
+
+fn bench_gpu_opt() -> u64 {
+    let mut ir_src = vec.Vec::<u8>.with_capacity(OPT_FUNCS * 8192);
+    bytes.push_str(&mut ir_src, "stave.ir 4 \"gpu-sm86\" release opt\ntype t0 int u 64\ntype t1 bool\ntype t2 float 64\n");
+    for f in 0..OPT_FUNCS {
+        append_ptx_func(&mut ir_src, f);
+    }
+    let ld = load.load(ir_src.as_slice());
+    debug.assert(ld.ok(), "gpu_opt generated IR failed to load");
+    let m = &ld.m;
+    let regs = regalloc.TargetRegs.ptx();
+    debug.assert(regs.arch == regalloc.TARGET_PTX, "TargetRegs.ptx arch");
+
+    let tlv0 = time.now_ns();
+    let lv = live.compute(m);
+    let tlv1 = time.now_ns();
+    let ck_live = fnv_mix(
+        fnv_mix(hash_u32_slice(lv.live_in_off.as_slice()), hash_u32_slice(lv.live_in_val.as_slice())),
+        fnv_mix(hash_u32_slice(lv.live_out_off.as_slice()), hash_u32_slice(lv.live_out_val.as_slice())),
+    );
+    let dt_live = elapsed_ns(tlv0, tlv1);
+    let ms_live = fmt_ms(dt_live);
+    let rate_live = fmt_rate_3(lv.num_vals as u64, dt_live, 1_000_000.0);
+    let n_live_in = lv.live_in_val.len();
+    io.print(f"stage gpu_opt.live: funcs={OPT_FUNCS} blocks={lv.num_blks} vals={lv.num_vals} live_in={n_live_in} checksum={ck_live} elapsed={ms_live} ms throughput={rate_live} Mvals/s\n");
+
+    let tra0 = time.now_ns();
+    let ig = regalloc.build_interference(m, &lv, regs.arch);
+    let alloc = regalloc.color_graph(m, &lv, &ig, regs);
+    let tra1 = time.now_ns();
+    debug.assert(regalloc.verify_allocation(m, &lv, &ig, &alloc), "gpu_opt.regalloc verify");
+
+    let mut total_spills: u64 = 0;
+    let fs = alloc.fn_spills.as_slice();
+    for i in 0..fs.len() {
+        total_spills = total_spills + (fs[i] as u64);
+    }
+    let ck_reg = fnv_mix(
+        fnv_mix(hash_u32_slice(ig.adj_off.as_slice()), hash_u32_slice(ig.adj_to.as_slice())),
+        fnv_mix(hash_u32_slice(alloc.reg.as_slice()), hash_u32_slice(alloc.spill_slot.as_slice())),
+    );
+    let dt_reg = elapsed_ns(tra0, tra1);
+    let ms_reg = fmt_ms(dt_reg);
+    let rate_reg = fmt_rate_3(ig.num_vals as u64, dt_reg, 1_000_000.0);
+    let edges = ig.adj_to.len() / 2;
+    io.print(f"stage gpu_opt.regalloc: target=ptx vals={ig.num_vals} edges={edges} spills={total_spills} rounds={alloc.rounds} checksum={ck_reg} elapsed={ms_reg} ms throughput={rate_reg} Mvals/s\n");
+
+    let stage_ck = fnv_mix(ck_live, ck_reg);
+    let total_ms = fmt_ms(dt_live + dt_reg);
+    io.print(f"summary gpu_opt: checksum={stage_ck} elapsed={total_ms} ms\n");
+    return stage_ck;
+}
+
+fn main() -> i32 {
+    let t0 = time.now_ns();
+    let ck_prims = bench_prims();
+    let ck_front = bench_gpu_front();
+    let ck_sema = bench_gpu_sema();
+    let ck_opt = bench_gpu_opt();
+    let t1 = time.now_ns();
+
+    let total_ck = fnv_mix(fnv_mix(ck_prims, ck_front), fnv_mix(ck_sema, ck_opt));
+    let total_ms = fmt_ms(elapsed_ns(t0, t1));
+    io.print(f"total checksum={total_ck} elapsed={total_ms} ms\n");
+    return 0;
+}

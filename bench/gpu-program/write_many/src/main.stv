@@ -1,0 +1,247 @@
+import std.atomic;
+import std.env;
+import std.io;
+import std.mem;
+import std.string;
+import std.thread;
+import std.time;
+import std.vec;
+
+const SMALL_COUNT: usize = 1000;
+const SMALL_SIZE: usize = 1_048_576;
+const BIG_SIZE: usize = 1_073_741_824;
+const BIG_CHUNK_SIZE: usize = 32_768;
+const BIG_CHUNKS: usize = 32_768;
+const N_WORKERS: usize = 128;
+const SEED: u64 = 1;
+
+struct BufU8 {
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl Copy for BufU8 {}
+
+unsafe("parallel workers write strictly disjoint byte ranges") impl Sync for BufU8 {}
+
+fn splitmix64(x0: u64) -> u64 {
+    let mut z = x0 +% 0x9E37_79B9_7F4A_7C15;
+    z = (z ^ (z >> 30)) *% 0xBF58_476D_1CE4_E5B9;
+    z = (z ^ (z >> 27)) *% 0x94D0_49BB_1331_11EB;
+    return z ^ (z >> 31);
+}
+
+fn push_padded(out: &mut string.String, v0: u64, width: usize) {
+    let mut buf: [u8; 12] = [48u8; 12];
+    let mut v = v0;
+    let mut i = width;
+    while i > 0 {
+        i = i - 1;
+        buf[i] = 48u8 + ((v % 10) as% u8);
+        v = v / 10;
+    }
+    for k in 0..width {
+        out.push(buf[k] as char);
+    }
+}
+
+fn fmt_ms(ns: u64) -> string.String {
+    let whole = ns / 1_000_000;
+    let frac = ns % 1_000_000;
+    let mut s = f"{whole}.";
+    push_padded(&mut s, frac, 6);
+    return s;
+}
+
+fn fmt_gib_per_s(bytes: u64, ns: u64) -> string.String {
+    let gib = (bytes as~ f64) / 1_073_741_824.0;
+    let secs = (ns as~ f64) / 1_000_000_000.0;
+    let rate = gib / secs;
+    let milli = (rate * 1000.0 + 0.5) as| u64;
+    let whole = milli / 1000;
+    let frac = milli % 1000;
+    let mut s = f"{whole}.";
+    push_padded(&mut s, frac, 3);
+    return s;
+}
+
+fn small_file_path(dir: &str, idx: usize) -> string.String {
+    let db = mem.str_bytes(dir);
+    let mut s = string.String.with_capacity(db.len() + 20);
+    s.push_str(dir);
+    if db.len() > 0 && db[db.len() - 1] != 47 {
+        s.push_str("/");
+    }
+    s.push_str("file_");
+    push_padded(&mut s, idx as u64, 6);
+    s.push_str(".bin");
+    return s;
+}
+
+fn join_path(dir: &str, name: &str) -> string.String {
+    let db = mem.str_bytes(dir);
+    let mut s = string.String.with_capacity(db.len() + mem.str_bytes(name).len() + 2);
+    s.push_str(dir);
+    if db.len() > 0 && db[db.len() - 1] != 47 {
+        s.push_str("/");
+    }
+    s.push_str(name);
+    return s;
+}
+
+// Fills len bytes (a multiple of 8) at ptr from seed_in and returns a deterministic 64-bit hash.
+unsafe("ptr..ptr+len is exclusively writable for len bytes")
+fn fill_bytes(ptr: *mut u8, len: usize, seed_in: u64) -> u64 {
+    let aligned = ((ptr as usize) & 7) == 0;
+    let mut st = splitmix64(seed_in);
+    let mut h: u64 = 14695981039346656037;
+    let mut pos: usize = 0;
+    while pos + 8 <= len {
+        st = st +% 0x9E37_79B9_7F4A_7C15;
+        let mut z = st;
+        z = (z ^ (z >> 30)) *% 0xBF58_476D_1CE4_E5B9;
+        z = (z ^ (z >> 27)) *% 0x94D0_49BB_1331_11EB;
+        let w = z ^ (z >> 31);
+        h = (h ^ w) *% 1099511628211;
+        if aligned {
+            let p = mem.add_mut(ptr, pos) as *mut u64;
+            unsafe("pos + 8 <= len, p is 8-byte aligned and exclusively owned") { p.write(w); }
+        } else {
+            let p = mem.add_mut(ptr, pos);
+            unsafe("pos + 8 <= len and p..p+8 is exclusively owned") {
+                p.write((w & 0xFF) as% u8);
+                mem.add_mut(p, 1).write(((w >> 8) & 0xFF) as% u8);
+                mem.add_mut(p, 2).write(((w >> 16) & 0xFF) as% u8);
+                mem.add_mut(p, 3).write(((w >> 24) & 0xFF) as% u8);
+                mem.add_mut(p, 4).write(((w >> 32) & 0xFF) as% u8);
+                mem.add_mut(p, 5).write(((w >> 40) & 0xFF) as% u8);
+                mem.add_mut(p, 6).write(((w >> 48) & 0xFF) as% u8);
+                mem.add_mut(p, 7).write(((w >> 56) & 0xFF) as% u8);
+            }
+        }
+        pos = pos + 8;
+    }
+    return h;
+}
+
+fn write_small_worker(w: usize, dir: &str, file_hashes: &vec.Vec<atomic.U64>, errs: &atomic.U32) {
+    let lo = (w * SMALL_COUNT) / N_WORKERS;
+    let hi = ((w + 1) * SMALL_COUNT) / N_WORKERS;
+    if lo >= hi { return; }
+    let mut buf = vec.Vec::<u8>.with_capacity(SMALL_SIZE);
+    for idx in lo..hi {
+        buf.clear();
+        let p = buf.spare_ptr();
+        let seed_in = SEED +% (((idx as u64) + 1) *% 0x9E37_79B9_7F4A_7C15);
+        let h = unsafe("p points to SMALL_SIZE owned bytes inside buf") fill_bytes(p, SMALL_SIZE, seed_in);
+        unsafe("fill_bytes initialized all SMALL_SIZE bytes of buf") { buf.set_len(SMALL_SIZE); }
+        let path = small_file_path(dir, idx);
+        match io.write_file(path.as_str(), buf.as_slice()) {
+            Result.Ok(_) => { file_hashes.get_ref(idx).store(h); }
+            Result.Err(_) => {
+                let _ = errs.fetch_add(1);
+            }
+        }
+    }
+}
+
+fn fill_big_chunk(c: usize, raw: BufU8, big_hashes: &vec.Vec<atomic.U64>) {
+    let lo = c * BIG_CHUNK_SIZE;
+    if lo >= raw.len { return; }
+    let p = mem.add_mut(raw.ptr, lo);
+    let seed_in = SEED +% (((c as u64) + 100_000) *% 0x9E37_79B9_7F4A_7C15);
+    let h = unsafe("lo + BIG_CHUNK_SIZE <= raw.len and worker owns chunk c exclusively") fill_bytes(p, BIG_CHUNK_SIZE, seed_in);
+    big_hashes.get_ref(c).store(h);
+}
+
+fn main() -> i32 {
+    if env.count() < 2 {
+        io.eprint("usage: write_many <out_dir>\n");
+        return 2;
+    }
+    let mut dir = string.String.new();
+    match env.arg(1) {
+        Option.Some(s) => { dir = s; }
+        Option.None => {
+            io.eprint("write_many: invalid UTF-8 output directory argument\n");
+            return 2;
+        }
+    }
+    if dir.len() == 0 {
+        io.eprint("write_many: output directory must not be empty\n");
+        return 2;
+    }
+
+    match io.create_dir_all(dir.as_str()) {
+        Result.Ok(_) => {}
+        Result.Err(e) => {
+            io.eprint(f"write_many: {dir}: {e}\n");
+            return 1;
+        }
+    }
+
+    let mut file_hashes = vec.Vec::<atomic.U64>.with_capacity(SMALL_COUNT);
+    for i in 0..SMALL_COUNT {
+        file_hashes.push(atomic.U64.new(0));
+    }
+    let errs = atomic.U32.new(0);
+    let dir_ref = dir.as_str();
+
+    let t0 = time.now_ns();
+    thread.par_for(0, N_WORKERS, fn(w: usize) {
+        write_small_worker(w, dir_ref, &file_hashes, &errs);
+    });
+    if errs.load() != 0 {
+        io.eprint(f"write_many: failed writing small files in {dir}\n");
+        return 1;
+    }
+
+    let mut big = vec.Vec::<u8>.with_capacity(BIG_SIZE);
+    let raw_big = BufU8.{ ptr: big.spare_ptr(), len: BIG_SIZE };
+    let mut big_hashes = vec.Vec::<atomic.U64>.with_capacity(BIG_CHUNKS);
+    for i in 0..BIG_CHUNKS {
+        big_hashes.push(atomic.U64.new(0));
+    }
+    thread.par_for(0, BIG_CHUNKS, fn(c: usize) {
+        fill_big_chunk(c, raw_big, &big_hashes);
+    });
+    unsafe("all BIG_SIZE bytes of big were initialized by fill_big_chunk") {
+        big.set_len(BIG_SIZE);
+    }
+
+    let big_path = join_path(dir.as_str(), "big.bin");
+    match io.write_file(big_path.as_str(), big.as_slice()) {
+        Result.Ok(_) => {}
+        Result.Err(e) => {
+            io.eprint(f"write_many: {big_path}: {e}\n");
+            return 1;
+        }
+    }
+    mem.drop(big);
+    let t1 = time.now_ns();
+
+    let mut checksum: u64 = 14695981039346656037;
+    for i in 0..SMALL_COUNT {
+        checksum = (checksum ^ file_hashes.get_ref(i).load()) *% 1099511628211;
+    }
+    for c in 0..BIG_CHUNKS {
+        checksum = (checksum ^ big_hashes.get_ref(c).load()) *% 1099511628211;
+    }
+
+    let small_bytes: u64 = (SMALL_COUNT as u64) * (SMALL_SIZE as u64);
+    let big_bytes: u64 = BIG_SIZE as u64;
+    let total_bytes: u64 = small_bytes + big_bytes;
+    let total_files: usize = SMALL_COUNT + 1;
+    let dt_ns = if t1 > t0 then t1 - t0 else 1u64;
+    let rate_str = fmt_gib_per_s(total_bytes, dt_ns);
+    let ms_str = fmt_ms(dt_ns);
+
+    io.print(f"files: {total_files}\n");
+    io.print(f"small_bytes: {small_bytes}\n");
+    io.print(f"big_bytes: {big_bytes}\n");
+    io.print(f"total_bytes: {total_bytes}\n");
+    io.print(f"checksum: {checksum}\n");
+    io.print(f"throughput: {rate_str} GiB/s\n");
+    io.print(f"elapsed: {ms_str} ms\n");
+    return 0;
+}

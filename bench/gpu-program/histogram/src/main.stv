@@ -1,0 +1,126 @@
+import std.atomic;
+import std.debug;
+import std.io;
+import std.string;
+import std.thread;
+import std.time;
+import std.vec;
+
+const TOTAL_BYTES: usize = 1_073_741_824;
+const N_CHUNKS: usize = 32_768;
+const STEPS_PER_CHUNK: usize = 4_096;
+const N_STRIPES: usize = 128;
+const BUCKETS: usize = 256;
+const SEED: u64 = 1;
+
+fn splitmix64(x0: u64) -> u64 {
+    let mut z = x0 +% 0x9E37_79B9_7F4A_7C15;
+    z = (z ^ (z >> 30)) *% 0xBF58_476D_1CE4_E5B9;
+    z = (z ^ (z >> 27)) *% 0x94D0_49BB_1331_11EB;
+    return z ^ (z >> 31);
+}
+
+fn push_padded_6(out: &mut string.String, v0: u64) {
+    let mut buf: [u8; 6] = [48u8; 6];
+    let mut v = v0;
+    let mut i: usize = 6;
+    while i > 0 {
+        i = i - 1;
+        buf[i] = 48u8 + ((v % 10) as% u8);
+        v = v / 10;
+    }
+    for k in 0..6usize {
+        out.push(buf[k] as char);
+    }
+}
+
+fn fmt_ms(ns: u64) -> string.String {
+    let whole = ns / 1_000_000;
+    let frac = ns % 1_000_000;
+    let mut s = f"{whole}.";
+    push_padded_6(&mut s, frac);
+    return s;
+}
+
+fn process_chunk(chunk_idx: usize, stripes: &vec.Vec<atomic.U64>) {
+    let mut local: [u32; 256] = [0u32; 256];
+    let mut st = splitmix64(SEED +% ((chunk_idx as u64) *% 0x9E37_79B9_7F4A_7C15));
+    let mut step: usize = 0;
+    while step < STEPS_PER_CHUNK {
+        st = st +% 0x9E37_79B9_7F4A_7C15;
+        let mut z = st;
+        z = (z ^ (z >> 30)) *% 0xBF58_476D_1CE4_E5B9;
+        z = (z ^ (z >> 27)) *% 0x94D0_49BB_1331_11EB;
+        let w = (z ^ (z >> 31)) as usize;
+        local[w & 255] = local[w & 255] + 1;
+        local[(w >> 8) & 255] = local[(w >> 8) & 255] + 1;
+        local[(w >> 16) & 255] = local[(w >> 16) & 255] + 1;
+        local[(w >> 24) & 255] = local[(w >> 24) & 255] + 1;
+        local[(w >> 32) & 255] = local[(w >> 32) & 255] + 1;
+        local[(w >> 40) & 255] = local[(w >> 40) & 255] + 1;
+        local[(w >> 48) & 255] = local[(w >> 48) & 255] + 1;
+        local[(w >> 56) & 255] = local[(w >> 56) & 255] + 1;
+        step = step + 1;
+    }
+    let base = (chunk_idx & (N_STRIPES - 1)) * BUCKETS;
+    for b in 0..BUCKETS {
+        let c = local[b];
+        if c != 0 {
+            let _ = stripes.get_ref(base + b).fetch_add(c as u64);
+        }
+    }
+}
+
+fn fnv_mix(h0: u64, v: u64) -> u64 {
+    let mut h = h0;
+    for k in 0..8u64 {
+        let byte = (v >> (k * 8)) & 0xFF;
+        h = (h ^ byte) *% 1099511628211;
+    }
+    return h;
+}
+
+fn main() -> i32 {
+    let total_slots = N_STRIPES * BUCKETS;
+    let mut stripes = vec.Vec::<atomic.U64>.with_capacity(total_slots);
+    for i in 0..total_slots {
+        stripes.push(atomic.U64.new(0));
+    }
+
+    let t0 = time.now_ns();
+    thread.par_for(0, N_CHUNKS, fn(chunk_idx: usize) {
+        process_chunk(chunk_idx, &stripes);
+    });
+
+    let mut totals: [u64; 256] = [0u64; 256];
+    for s in 0..N_STRIPES {
+        let base = s * BUCKETS;
+        for b in 0..BUCKETS {
+            totals[b] = totals[b] + stripes.get_ref(base + b).load();
+        }
+    }
+    let t1 = time.now_ns();
+
+    let mut sum_bytes: u64 = 0;
+    let mut checksum: u64 = 14695981039346656037;
+    for b in 0..BUCKETS {
+        let c = totals[b];
+        sum_bytes = sum_bytes + c;
+        checksum = fnv_mix(checksum, c);
+    }
+    debug.assert(sum_bytes == (TOTAL_BYTES as u64), "histogram byte count mismatch");
+
+    let dt_ns = if t1 > t0 then t1 - t0 else 1u64;
+    let ms_str = fmt_ms(dt_ns);
+
+    let mut out = string.String.with_capacity(8192);
+    out.push_str(f"bytes: {sum_bytes}\n");
+    out.push_str(f"checksum: {checksum}\n");
+    for b in 0..BUCKETS {
+        let count = totals[b];
+        out.push_str(f"bucket {b}: {count}\n");
+    }
+    out.push_str(f"elapsed: {ms_str} ms\n");
+    io.print(out.as_str());
+    return 0;
+}

@@ -1,0 +1,218 @@
+import std.atomic;
+import std.env;
+import std.io;
+import std.mem;
+import std.string;
+import std.thread;
+import std.time;
+import std.vec;
+
+const MAX_WORKERS: usize = 128;
+
+fn push_padded(out: &mut string.String, v0: u64, width: usize) {
+    let mut buf: [u8; 12] = [48u8; 12];
+    let mut v = v0;
+    let mut i = width;
+    while i > 0 {
+        i = i - 1;
+        buf[i] = 48u8 + ((v % 10) as% u8);
+        v = v / 10;
+    }
+    for k in 0..width {
+        out.push(buf[k] as char);
+    }
+}
+
+fn fmt_ms(ns: u64) -> string.String {
+    let whole = ns / 1_000_000;
+    let frac = ns % 1_000_000;
+    let mut s = f"{whole}.";
+    push_padded(&mut s, frac, 6);
+    return s;
+}
+
+fn fmt_gib_per_s(bytes: u64, ns: u64) -> string.String {
+    let gib = (bytes as~ f64) / 1_073_741_824.0;
+    let secs = (ns as~ f64) / 1_000_000_000.0;
+    let rate = gib / secs;
+    let milli = (rate * 1000.0 + 0.5) as| u64;
+    let whole = milli / 1000;
+    let frac = milli % 1000;
+    let mut s = f"{whole}.";
+    push_padded(&mut s, frac, 3);
+    return s;
+}
+
+fn bytes_lt(a: &[u8], b: &[u8]) -> bool {
+    let n = if a.len() < b.len() then a.len() else b.len();
+    for i in 0..n {
+        if a[i] != b[i] { return a[i] < b[i]; }
+    }
+    return a.len() < b.len();
+}
+
+fn sift_down(paths: &mut vec.Vec<string.String>, lo0: usize, end: usize) {
+    let mut root = lo0;
+    loop {
+        let left = root * 2 + 1;
+        if left >= end { break; }
+        let mut child = left;
+        let right = left + 1;
+        if right < end && bytes_lt(paths.get_ref(left).as_bytes(), paths.get_ref(right).as_bytes()) {
+            child = right;
+        }
+        if !bytes_lt(paths.get_ref(root).as_bytes(), paths.get_ref(child).as_bytes()) { break; }
+        paths.swap(root, child);
+        root = child;
+    }
+}
+
+fn sort_paths(paths: &mut vec.Vec<string.String>) {
+    let n = paths.len();
+    if n < 2 { return; }
+    let mut start = n / 2;
+    while start > 0 {
+        start = start - 1;
+        sift_down(paths, start, n);
+    }
+    let mut end = n;
+    while end > 1 {
+        end = end - 1;
+        paths.swap(0, end);
+        sift_down(paths, 0, end);
+    }
+}
+
+fn join_path(dir: &str, name: &[u8]) -> Result<string.String, io.Error> {
+    let db = mem.str_bytes(dir);
+    let mut buf = vec.Vec::<u8>.with_capacity(db.len() + name.len() + 1);
+    buf.extend_from_slice(db);
+    if db.len() > 0 && db[db.len() - 1] != 47 {
+        buf.push(47);
+    }
+    buf.extend_from_slice(name);
+    return match string.String.from_utf8(buf) {
+        Result.Ok(s) => Result.Ok(s),
+        Result.Err(_) => Result.Err(io.Error.InvalidData),
+    };
+}
+
+fn hash_bytes(b: &[u8]) -> u64 {
+    let mut h: u64 = 14695981039346656037;
+    let n = b.len();
+    let mut i: usize = 0;
+    while i + 8 <= n {
+        let w = (b[i] as u64)
+            | ((b[i + 1] as u64) << 8)
+            | ((b[i + 2] as u64) << 16)
+            | ((b[i + 3] as u64) << 24)
+            | ((b[i + 4] as u64) << 32)
+            | ((b[i + 5] as u64) << 40)
+            | ((b[i + 6] as u64) << 48)
+            | ((b[i + 7] as u64) << 56);
+        h = (h ^ w) *% 1099511628211;
+        i = i + 8;
+    }
+    while i < n {
+        h = (h ^ (b[i] as u64)) *% 1099511628211;
+        i = i + 1;
+    }
+    return h;
+}
+
+fn main() -> i32 {
+    if env.count() < 2 {
+        io.eprint("usage: read_many <dir>\n");
+        return 2;
+    }
+    let mut dir = string.String.new();
+    match env.arg(1) {
+        Option.Some(s) => { dir = s; }
+        Option.None => {
+            io.eprint("read_many: invalid UTF-8 directory argument\n");
+            return 2;
+        }
+    }
+    if dir.len() == 0 {
+        io.eprint("read_many: directory path must not be empty\n");
+        return 2;
+    }
+
+    let t0 = time.now_ns();
+    let mut entries = vec.Vec::<io.DirEntry>.new();
+    match io.read_dir(dir.as_str()) {
+        Result.Ok(es) => { entries = es; }
+        Result.Err(e) => {
+            io.eprint(f"read_many: {dir}: {e}\n");
+            return 1;
+        }
+    }
+
+    let mut paths = vec.Vec::<string.String>.with_capacity(entries.len());
+    for i in 0..entries.len() {
+        let entry = entries.get_ref(i);
+        if entry.kind.is_file() {
+            match join_path(dir.as_str(), entry.name.as_slice()) {
+                Result.Ok(p) => { paths.push(p); }
+                Result.Err(e) => {
+                    io.eprint(f"read_many: invalid path encoding: {e}\n");
+                    return 1;
+                }
+            }
+        }
+    }
+    sort_paths(&mut paths);
+
+    let n_files = paths.len();
+    let mut file_bytes = vec.Vec::<atomic.U64>.with_capacity(n_files);
+    let mut file_hashes = vec.Vec::<atomic.U64>.with_capacity(n_files);
+    for i in 0..n_files {
+        file_bytes.push(atomic.U64.new(0));
+        file_hashes.push(atomic.U64.new(0));
+    }
+
+    let errs = atomic.U32.new(0);
+    let n_workers = if n_files < MAX_WORKERS then n_files else MAX_WORKERS;
+    if n_workers > 0 {
+        thread.par_for(0, n_workers, fn(w: usize) {
+            let lo = (w * n_files) / n_workers;
+            let hi = ((w + 1) * n_files) / n_workers;
+            for idx in lo..hi {
+                match io.read_file(paths.get_ref(idx).as_str()) {
+                    Result.Ok(data) => {
+                        let len = data.len() as u64;
+                        let h = hash_bytes(data.as_slice());
+                        file_bytes.get_ref(idx).store(len);
+                        file_hashes.get_ref(idx).store(h);
+                    }
+                    Result.Err(_) => {
+                        let _ = errs.fetch_add(1);
+                    }
+                }
+            }
+        });
+    }
+    if errs.load() != 0 {
+        io.eprint(f"read_many: failed reading files in {dir}\n");
+        return 1;
+    }
+
+    let mut total_bytes: u64 = 0;
+    let mut checksum: u64 = 14695981039346656037;
+    for i in 0..n_files {
+        total_bytes = total_bytes + file_bytes.get_ref(i).load();
+        checksum = (checksum ^ file_hashes.get_ref(i).load()) *% 1099511628211;
+    }
+    let t1 = time.now_ns();
+
+    let dt_ns = if t1 > t0 then t1 - t0 else 1u64;
+    let rate_str = fmt_gib_per_s(total_bytes, dt_ns);
+    let ms_str = fmt_ms(dt_ns);
+
+    io.print(f"files: {n_files}\n");
+    io.print(f"bytes: {total_bytes}\n");
+    io.print(f"checksum: {checksum}\n");
+    io.print(f"throughput: {rate_str} GiB/s\n");
+    io.print(f"elapsed: {ms_str} ms\n");
+    return 0;
+}

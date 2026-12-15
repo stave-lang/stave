@@ -1,0 +1,311 @@
+import std.atomic;
+import std.debug;
+import std.io;
+import std.mem;
+import std.string;
+import std.thread;
+import std.time;
+import std.vec;
+
+const N: usize = 100_000_000;
+const CHUNK: usize = 2048;
+const N_CHUNKS: usize = (N + CHUNK - 1) / CHUNK;
+const SEED: u64 = 1;
+
+struct BufU32 {
+    ptr: *mut u32,
+    len: usize,
+}
+
+impl Copy for BufU32 {}
+
+unsafe("parallel workers read and write strictly disjoint index ranges") impl Sync for BufU32 {}
+
+impl BufU32 {
+    fn read_at(self, i: usize) -> u32 {
+        return unsafe("i < self.len and slot is initialized") *mem.add(self.ptr as *const u32, i);
+    }
+
+    fn write_init(self, i: usize, v: u32) {
+        unsafe("i < self.len and worker owns slot i exclusively") { mem.add_mut(self.ptr, i).write(v); }
+    }
+
+    fn write_at(self, i: usize, v: u32) {
+        unsafe("i < self.len and worker owns initialized slot i exclusively") { *mem.add_mut(self.ptr, i) = v; }
+    }
+}
+
+fn splitmix64(x0: u64) -> u64 {
+    let mut z = x0 +% 0x9E37_79B9_7F4A_7C15;
+    z = (z ^ (z >> 30)) *% 0xBF58_476D_1CE4_E5B9;
+    z = (z ^ (z >> 27)) *% 0x94D0_49BB_1331_11EB;
+    return z ^ (z >> 31);
+}
+
+fn push_padded_6(out: &mut string.String, v0: u64) {
+    let mut buf: [u8; 6] = [48u8; 6];
+    let mut v = v0;
+    let mut i: usize = 6;
+    while i > 0 {
+        i = i - 1;
+        buf[i] = 48u8 + ((v % 10) as% u8);
+        v = v / 10;
+    }
+    for k in 0..6usize {
+        out.push(buf[k] as char);
+    }
+}
+
+fn fmt_ms(ns: u64) -> string.String {
+    let whole = ns / 1_000_000;
+    let frac = ns % 1_000_000;
+    let mut s = f"{whole}.";
+    push_padded_6(&mut s, frac);
+    return s;
+}
+
+fn init_chunk(c: usize, raw_a: BufU32, raw_b: BufU32) {
+    let lo = c * CHUNK;
+    if lo >= N { return; }
+    let hi = if N - lo < CHUNK then N else lo + CHUNK;
+    let mut st = splitmix64(SEED +% ((c as u64) *% 0x9E37_79B9_7F4A_7C15));
+    for i in lo..hi {
+        st = st +% 0x9E37_79B9_7F4A_7C15;
+        let mut z = st;
+        z = (z ^ (z >> 30)) *% 0xBF58_476D_1CE4_E5B9;
+        z = (z ^ (z >> 27)) *% 0x94D0_49BB_1331_11EB;
+        let v = (z ^ (z >> 31)) as% u32;
+        raw_a.write_init(i, v);
+        raw_b.write_init(i, 0u32);
+    }
+}
+
+fn insertion_sort(buf: BufU32, lo: usize, hi: usize) {
+    let mut i = lo + 1;
+    while i < hi {
+        let key = buf.read_at(i);
+        let mut j = i;
+        while j > lo {
+            let prev = buf.read_at(j - 1);
+            if prev <= key { break; }
+            buf.write_at(j, prev);
+            j = j - 1;
+        }
+        buf.write_at(j, key);
+        i = i + 1;
+    }
+}
+
+fn merge_range(src: BufU32, dst: BufU32, s0: usize, s1: usize, s2: usize) {
+    let mut ia = s0;
+    let mut ib = s1;
+    let mut dst_i = s0;
+    while ia < s1 && ib < s2 {
+        let va = src.read_at(ia);
+        let vb = src.read_at(ib);
+        if va <= vb {
+            dst.write_at(dst_i, va);
+            ia = ia + 1;
+        } else {
+            dst.write_at(dst_i, vb);
+            ib = ib + 1;
+        }
+        dst_i = dst_i + 1;
+    }
+    while ia < s1 {
+        dst.write_at(dst_i, src.read_at(ia));
+        ia = ia + 1;
+        dst_i = dst_i + 1;
+    }
+    while ib < s2 {
+        dst.write_at(dst_i, src.read_at(ib));
+        ib = ib + 1;
+        dst_i = dst_i + 1;
+    }
+}
+
+fn sort_chunk(c: usize, raw_a: BufU32, raw_b: BufU32) {
+    let lo = c * CHUNK;
+    if lo >= N { return; }
+    let hi = if N - lo < CHUNK then N else lo + CHUNK;
+    let mut s = lo;
+    while s < hi {
+        let e = if hi - s < 32 then hi else s + 32;
+        insertion_sort(raw_a, s, e);
+        s = e;
+    }
+    // 6 doubling passes (32 .. 1024) leave the sorted chunk in raw_a.
+    let mut w: usize = 32;
+    let mut src_is_a = true;
+    while w < CHUNK {
+        let src = if src_is_a then raw_a else raw_b;
+        let dst = if src_is_a then raw_b else raw_a;
+        let stride = w * 2;
+        let mut p = lo;
+        while p < hi {
+            let s1 = if hi - p < w then hi else p + w;
+            let s2 = if hi - p < stride then hi else p + stride;
+            merge_range(src, dst, p, s1, s2);
+            p = s2;
+        }
+        src_is_a = !src_is_a;
+        w = stride;
+    }
+}
+
+fn corank(src: BufU32, s0: usize, s1: usize, s2: usize, d: usize) -> usize {
+    let len_a = s1 - s0;
+    let len_b = s2 - s1;
+    let mut lo: usize = if d > len_b then d - len_b else 0;
+    let mut hi: usize = if d < len_a then d else len_a;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let j = d - mid;
+        if src.read_at(s0 + mid) <= src.read_at(s1 + j - 1) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+fn merge_tile(src: BufU32, dst: BufU32, t: usize, w: usize) {
+    let k_lo = t * CHUNK;
+    if k_lo >= N { return; }
+    let stride = w * 2;
+    let pair = k_lo / stride;
+    let s0 = pair * stride;
+    let s1 = if N - s0 < w then N else s0 + w;
+    let s2 = if N - s0 < stride then N else s0 + stride;
+    let k_hi = if s2 - k_lo < CHUNK then s2 else k_lo + CHUNK;
+    if s1 >= s2 {
+        for i in k_lo..k_hi {
+            dst.write_at(i, src.read_at(i));
+        }
+        return;
+    }
+    let d_lo = k_lo - s0;
+    let d_hi = k_hi - s0;
+    let ia0 = corank(src, s0, s1, s2, d_lo);
+    let ib0 = d_lo - ia0;
+    let ia1 = corank(src, s0, s1, s2, d_hi);
+    let ib1 = d_hi - ia1;
+    let mut ia = s0 + ia0;
+    let end_a = s0 + ia1;
+    let mut ib = s1 + ib0;
+    let end_b = s1 + ib1;
+    let mut dst_i = k_lo;
+    while ia < end_a && ib < end_b {
+        let va = src.read_at(ia);
+        let vb = src.read_at(ib);
+        if va <= vb {
+            dst.write_at(dst_i, va);
+            ia = ia + 1;
+        } else {
+            dst.write_at(dst_i, vb);
+            ib = ib + 1;
+        }
+        dst_i = dst_i + 1;
+    }
+    while ia < end_a {
+        dst.write_at(dst_i, src.read_at(ia));
+        ia = ia + 1;
+        dst_i = dst_i + 1;
+    }
+    while ib < end_b {
+        dst.write_at(dst_i, src.read_at(ib));
+        ib = ib + 1;
+        dst_i = dst_i + 1;
+    }
+}
+
+fn verify_chunk(c: usize, buf: BufU32, hashes: &vec.Vec<atomic.U64>, bad: &atomic.U64) {
+    let lo = c * CHUNK;
+    if lo >= N { return; }
+    let hi = if N - lo < CHUNK then N else lo + CHUNK;
+    let end_chk = if hi == N then N - 1 else hi;
+    let mut inv: u64 = 0;
+    for i in lo..end_chk {
+        if buf.read_at(i) > buf.read_at(i + 1) {
+            inv = inv + 1;
+        }
+    }
+    if inv != 0 {
+        let _ = bad.fetch_add(inv);
+    }
+    let mut h: u64 = 14695981039346656037;
+    for i in lo..hi {
+        h = (h ^ (buf.read_at(i) as u64)) *% 1099511628211;
+    }
+    hashes.get_ref(c).store(h);
+}
+
+fn main() -> i32 {
+    let mut buf_a = vec.Vec::<u32>.with_capacity(N);
+    let mut buf_b = vec.Vec::<u32>.with_capacity(N);
+    let raw_a = BufU32.{ ptr: buf_a.spare_ptr(), len: N };
+    let raw_b = BufU32.{ ptr: buf_b.spare_ptr(), len: N };
+
+    let t0 = time.now_ns();
+    thread.par_for(0, N_CHUNKS, fn(c: usize) {
+        init_chunk(c, raw_a, raw_b);
+    });
+    unsafe("all N slots of buf_a and buf_b were initialized by init_chunk") {
+        buf_a.set_len(N);
+        buf_b.set_len(N);
+    }
+
+    let sort_a = BufU32.{ ptr: mem.slice_ptr_mut(buf_a.as_mut_slice()), len: N };
+    let sort_b = BufU32.{ ptr: mem.slice_ptr_mut(buf_b.as_mut_slice()), len: N };
+
+    thread.par_for(0, N_CHUNKS, fn(c: usize) {
+        sort_chunk(c, sort_a, sort_b);
+    });
+
+    let mut w: usize = CHUNK;
+    let mut src_is_a = true;
+    while w < N {
+        let src = if src_is_a then sort_a else sort_b;
+        let dst = if src_is_a then sort_b else sort_a;
+        let width = w;
+        thread.par_for(0, N_CHUNKS, fn(t: usize) {
+            merge_tile(src, dst, t, width);
+        });
+        src_is_a = !src_is_a;
+        w = w * 2;
+    }
+
+    let final_buf = if src_is_a then sort_a else sort_b;
+    let mut hashes = vec.Vec::<atomic.U64>.with_capacity(N_CHUNKS);
+    for i in 0..N_CHUNKS {
+        hashes.push(atomic.U64.new(0));
+    }
+    let bad = atomic.U64.new(0);
+    thread.par_for(0, N_CHUNKS, fn(c: usize) {
+        verify_chunk(c, final_buf, &hashes, &bad);
+    });
+    let inversions = bad.load();
+    debug.assert(inversions == 0, "merge_sort output is not sorted");
+
+    let mut checksum: u64 = 14695981039346656037;
+    for c in 0..N_CHUNKS {
+        checksum = (checksum ^ hashes.get_ref(c).load()) *% 1099511628211;
+    }
+    let t1 = time.now_ns();
+
+    let first = final_buf.read_at(0);
+    let mid = final_buf.read_at(N / 2);
+    let last = final_buf.read_at(N - 1);
+    let dt_ns = if t1 > t0 then t1 - t0 else 1u64;
+    let ms_str = fmt_ms(dt_ns);
+
+    io.print(f"count: {N}\n");
+    io.print("sorted: true\n");
+    io.print(f"first: {first}\n");
+    io.print(f"mid: {mid}\n");
+    io.print(f"last: {last}\n");
+    io.print(f"checksum: {checksum}\n");
+    io.print(f"elapsed: {ms_str} ms\n");
+    return 0;
+}
