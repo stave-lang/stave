@@ -285,6 +285,10 @@ fn is_native_v128_no_scratch(m: &model.Module, l: &layout.Layouts, i: usize, vlo
     if op == tk.IR_T_VEC_DOT_LOAD || op == tk.IR_T_VEC_DOT_LOAD_ALIGNED || op == tk.IR_T_VEC_DOT_STORE || op == tk.IR_T_VEC_DOT_STORE_ALIGNED || op == tk.IR_T_VEC_DOT_STORE_STREAM || op == tk.IR_T_VEC_DOT_SPLAT {
         return true;
     }
+    // Per-lane `v128.load*_lane` forms.
+    if op == tk.IR_T_VEC_DOT_LOAD_MASKED || op == tk.IR_T_VEC_DOT_GATHER {
+        return true;
+    }
     if op == tk.IR_T_VEC_DOT_ADD || op == tk.IR_T_VEC_DOT_SUB || op == tk.IR_T_VEC_DOT_MUL || op == tk.IR_T_VEC_DOT_DIV || op == tk.IR_T_VEC_DOT_COPYSIGN || op == tk.IR_T_VEC_DOT_MIN || op == tk.IR_T_VEC_DOT_MAX || op == tk.IR_T_VEC_DOT_MIN_NUM || op == tk.IR_T_VEC_DOT_MAX_NUM || op == tk.IR_T_VEC_DOT_MIN_X86 || op == tk.IR_T_VEC_DOT_MAX_X86 {
         return true;
     }
@@ -879,6 +883,66 @@ fn finish_vec_res(cx: &mut isel.Cx, dst32: u32, is_v128: bool, res: u32) {
     cx.local_get(dst32);
     cx.v128_memarg(FD_V128_LOAD, 4, 0);
     cx.store_result(res);
+}
+
+// Sub-16-byte vector and mask shapes that compute in a `v128`: one lane-0 memory op moves their bytes, the
+// upper lanes stay zero, and no lane-wise op traps on a zero lane.
+fn is_narrow_v128(cx: &mut isel.Cx, sh: VShape) -> bool {
+    if !cx.has_simd128 || sh.native || sh.size >= 16 { return false; }
+    if sh.is_float && sh.w != 4 && sh.w != 8 { return false; }
+    return narrow_load_sub(sh.size) != NONE;
+}
+
+fn v128_ok(cx: &mut isel.Cx, sh: VShape) -> bool {
+    return sh.native || is_narrow_v128(cx, sh);
+}
+
+// Pushes vector or mask operand `o` as a `v128`; a sub-16-byte shape loads its frame home into the low bytes.
+fn push_vec_v128(cx: &mut isel.Cx, o: usize, ty: u32, sh: VShape) {
+    if sh.native {
+        push_v128(cx, o, ty);
+        return;
+    }
+    if !is_narrow_v128(cx, sh) {
+        cx.fail("vector shape has no v128 form");
+        return;
+    }
+    let okind = cx.m.opnd_kind.as_slice()[o];
+    if okind == model.O_CONST {
+        push_zero_v128(cx);
+        return;
+    }
+    if okind != model.O_VALUE {
+        cx.fail("unsupported vector operand kind");
+        return;
+    }
+    let off = cx.frame_off.as_slice()[cx.m.opnd_id.as_slice()[o] as usize];
+    if off == NONE {
+        cx.fail("vector source missing frame home");
+        return;
+    }
+    cx.push_frame_addr32(0);
+    emit_narrow_load(cx, sh.size, mem_align_log2(sh.size), off);
+}
+
+// Consumes the `v128` on the stack as result `res`: the value itself, or for a sub-16-byte shape its
+// `sh.size`-byte lane `lane` stored to the frame home.
+fn store_vec_v128(cx: &mut isel.Cx, res: u32, sh: VShape, lane: u8) {
+    if sh.native {
+        cx.store_result(res);
+        return;
+    }
+    let off = if res == NONE then NONE else cx.frame_off.as_slice()[res as usize];
+    if off == NONE {
+        if !cx.is_dead_res(res) { cx.fail("vector result missing frame home"); }
+        cx.op(isel.OP_DROP);
+        return;
+    }
+    let t = cx.scratch_v128();
+    cx.local_set(t);
+    cx.push_frame_addr32(0);
+    cx.local_get(t);
+    emit_lane_store(cx, sh.size, mem_align_log2(sh.size), off, lane);
 }
 
 // Loads a single scalar lane from `[base32 + disp]` onto the WASM stack.
@@ -3387,6 +3451,17 @@ fn push_mem_addr32(cx: &mut isel.Cx, base_is_64: bool, base_loc: u32, base_disp:
     return addr32;
 }
 
+// Pushes lane `j` of the unsigned `w`-byte index vector held in `v128` local `v`, zero-extended to `i64`.
+fn push_index_lane_i64(cx: &mut isel.Cx, v: u32, w: u32, j: u32) {
+    cx.local_get(v);
+    if w == 8 {
+        cx.v128_lane(FD_I64X2_EXTRACT, j as% u8);
+        return;
+    }
+    cx.v128_lane(by_w(w, FD_I8X16_EXTRACT_U, FD_I16X8_EXTRACT_U, FD_I32X4_EXTRACT, 0), j as% u8);
+    cx.op(isel.OP_I64_EXTEND_I32_U);
+}
+
 fn mask_bits(cx: &mut isel.Cx, m_o: usize, mt: u32, ms: VShape) -> (u32, bool) {
     let is_i64 = ms.k > 32;
     let bits = if is_i64 then cx.scratch_i64() else cx.scratch_i32();
@@ -3492,30 +3567,18 @@ fn emit_vec_load(cx: &mut isel.Cx, op: u16, ty: u32, res: u32, ol: usize) {
             cx.v128_memarg(FD_V128_LOAD, 0, 0);
             cx.local_set(tmp_v);
             cx.emit_else();
-            if cx.vec_scratch_off == NONE {
-                cx.fail("missing vector scratch frame slot");
-                return;
-            }
-            let scr = cx.scratch_i32();
-            cx.push_frame_addr32(cx.vec_scratch_off + 64);
-            cx.local_tee(scr);
-            cx.i32_const(0);
-            cx.i32_const(16);
-            cx.emit_memory_fill();
-            cx.local_get(scr);
-            cx.local_get(src32);
-            if mkind == VM_ARRAY { cx.i64_const(arr_len as% i64); } else { cx.local_get(len_loc); }
-            cx.local_get(idx64);
-            cx.op(isel.OP_I64_SUB);
-            cx.op(isel.OP_I32_WRAP_I64);
-            if sh.w > 1 {
-                cx.i32_const(sh.w as% i32);
-                cx.op(isel.OP_I32_MUL);
-            }
-            cx.emit_memory_copy();
-            cx.local_get(scr);
-            cx.v128_memarg(FD_V128_LOAD, 4, 0);
+            // Near the end of memory only active lanes are read; the bounds check above covers each of them.
+            push_zero_v128(cx);
             cx.local_set(tmp_v);
+            for j in 0..sh.k {
+                push_mask_lane_test(cx, bits, is_i64, j);
+                cx.begin_block(isel.OP_IF);
+                cx.local_get(src32);
+                cx.local_get(tmp_v);
+                emit_lane_load(cx, sh.w, mem_align_log2(sh.w), j * sh.w, j as% u8);
+                cx.local_set(tmp_v);
+                cx.end_block();
+            }
             cx.end_block();
             cx.local_get(tmp_v);
             cx.local_get(mask_v);
@@ -3551,6 +3614,12 @@ fn emit_vec_load(cx: &mut isel.Cx, op: u16, ty: u32, res: u32, ol: usize) {
         let disp = push_vec_mem_addr_stack(cx, mkind, base_or_fat, len_or_disp, arr_len, ol + 1, sh.w, sh.k, true);
         cx.v128_memarg(FD_V128_LOAD, if op == tk.IR_T_VEC_DOT_LOAD_ALIGNED then 4u32 else 0u32, disp);
         cx.store_result(res);
+        return;
+    }
+    if is_narrow_v128(cx, sh) {
+        let disp = push_vec_mem_addr_stack(cx, mkind, base_or_fat, len_or_disp, arr_len, ol + 1, sh.w, sh.k, true);
+        emit_narrow_load(cx, sh.size, if op == tk.IR_T_VEC_DOT_LOAD_ALIGNED then 4u32 else 0u32, disp);
+        store_vec_v128(cx, res, sh, 0);
         return;
     }
     let src32 = cx.scratch_i32();
@@ -3621,6 +3690,30 @@ fn emit_vec_gather(cx: &mut isel.Cx, ty: u32, res: u32, ol: usize) {
     let len_loc = if mkind == VM_SLICE_VAL then (base_or_fat + 1) else len_or_disp;
     let base_is_64 = mkind == VM_SLICE_VAL || mkind == VM_SLICE_SCR;
     let base_disp: u32 = if mkind == VM_ARRAY then len_or_disp else 0u32;
+    if v128_ok(cx, sh) && v128_ok(cx, is_sh) {
+        let idx_v = cx.scratch_v128();
+        push_vec_v128(cx, ol + 1, it, is_sh);
+        cx.local_set(idx_v);
+        let acc = cx.scratch_v128();
+        push_zero_v128(cx);
+        cx.local_set(acc);
+        let iv = cx.scratch_i64();
+        for j in 0..sh.k {
+            push_index_lane_i64(cx, idx_v, is_sh.w, j);
+            cx.local_tee(iv);
+            if mkind == VM_ARRAY { cx.i64_const(arr_len as% i64); } else { cx.local_get(len_loc); }
+            cx.op(isel.OP_I64_GE_U);
+            cx.trap_if_nz(isel.PK_BOUNDS);
+            let elem32 = push_mem_addr32(cx, base_is_64, base_or_fat, base_disp, iv, sh.w);
+            cx.local_get(elem32);
+            cx.local_get(acc);
+            emit_lane_load(cx, sh.w, mem_align_log2(sh.w), 0, j as% u8);
+            cx.local_set(acc);
+        }
+        cx.local_get(acc);
+        store_vec_v128(cx, res, sh, 0);
+        return;
+    }
     let idx32 = vec_addr32(cx, ol + 1, it, 0);
     let (dst32, is_v128) = res_addr32(cx, ty, res);
     for j in 0..sh.k {
