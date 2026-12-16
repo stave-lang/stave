@@ -8,6 +8,7 @@ import shim_embed;
 import shim_locate;
 import std.debug;
 import std.mem;
+import std.string;
 import std.vec;
 
 fn str_eq(a: &str, b: &str) -> bool {
@@ -81,6 +82,22 @@ fn make_sample_image() -> gpu_program_image.GpuProgramImage {
     let _s0 = img.add_site(f0, 12, 5, fn0);
     let _s1 = img.add_site(f1, 47, 19, fn1);
     let _s2 = img.add_site(f0, 99, 1, gpu_program_image.NONE_U32);
+    let g = &mut img.stack_graph;
+    g.names.push(string.String.from_str("leaf"));
+    g.names.push(string.String.from_str("a"));
+    g.names.push(string.String.from_str("b"));
+    g.name_end.push(1);
+    g.callee_end.push(0);
+    g.name_end.push(1);
+    g.callee_end.push(1);
+    g.callees.push(0);
+    g.name_end.push(3);
+    g.callee_end.push(3);
+    g.callees.push(0);
+    g.callees.push(1);
+    g.entries.extend_from_slice(&[0u32, 0, 1]);
+    g.link_end.extend_from_slice(&[0u32, 0, 2]);
+    g.links.extend_from_slice(&[1u32, 2, 2, 1]);
     return img;
 }
 
@@ -104,19 +121,20 @@ test fn gpu_program_image_round_trip_and_defaults() {
     let empty_dec = gpu_program_image.GpuProgramImage.decode(eb).unwrap();
     debug.assert(empty_dec.ptx.len() == 0 && empty_dec.cubin.len() == 0, "empty decode");
     debug.assert(empty_dec.sites.len() == 0 && empty_dec.fn_names.len() == 0, "empty tables");
+    debug.assert(empty_dec.stack_graph.name_end.len() == 0 && empty_dec.stack_graph.names.len() == 0, "empty stack graph");
 
     let img = make_sample_image();
     let enc = img.encode().unwrap();
     let raw = enc.as_slice();
     debug.assert(raw[0..8].eq(&gpu_program_image.MAGIC), "magic STAVEGPU");
-    debug.assert(reloc.rd32(raw, 8) == 1, "abi version 1");
+    debug.assert(reloc.rd32(raw, 8) == 2, "abi version 2");
     debug.assert(reloc.rd32(raw, 12) == (gpu_program_image.FLAG_TIMINGS | gpu_program_image.FLAG_ALLOC_CHECK | gpu_program_image.FLAG_POLL_BUSY), "flags");
     let ptx_off = gpu_program_image.rd64(raw, 64) as usize;
     let ptx_len = gpu_program_image.rd64(raw, 72) as usize;
     debug.assert(ptx_len == img.ptx.len() + 1 && raw[ptx_off + ptx_len - 1] == 0, "ptx NUL terminated in wire payload");
 
     let dec = gpu_program_image.GpuProgramImage.decode(raw).unwrap();
-    debug.assert(dec.shim_abi_version == 1, "decoded abi version");
+    debug.assert(dec.shim_abi_version == 2, "decoded abi version");
     debug.assert(dec.config.timings && dec.config.alloc_check && !dec.config.heap_release_enabled && dec.config.poll_busy, "decoded flags");
     debug.assert(dec.config.block_r == 128 && dec.config.maxnreg == 96, "decoded launch dims");
     debug.assert(dec.config.hw_stack_bytes == 8192 && dec.config.kernel_shared_bytes == 16384, "decoded stack/shared");
@@ -134,6 +152,12 @@ test fn gpu_program_image_round_trip_and_defaults() {
     debug.assert(s1.file_id == 1 && s1.line == 47 && s1.col == 19 && s1.fn_id == 1, "site 1 fields");
     let s2 = dec.sites.as_slice()[2];
     debug.assert(s2.file_id == 0 && s2.line == 99 && s2.col == 1 && s2.fn_id == gpu_program_image.NONE_U32, "site 2 none fn");
+    let g = &dec.stack_graph;
+    debug.assert(g.names.len() == 3 && str_eq(g.names.get_ref(2).as_str(), "b"), "stack graph names");
+    debug.assert(g.name_end.as_slice().eq(&[1u32, 1, 3]) && g.callee_end.as_slice().eq(&[0u32, 1, 3]), "stack graph ends");
+    debug.assert(g.callees.as_slice().eq(&[0u32, 0, 1]), "stack graph callees");
+    debug.assert(g.entries.as_slice().eq(&[0u32, 0, 1]) && g.link_end.as_slice().eq(&[0u32, 0, 2]), "stack graph entries and link ends");
+    debug.assert(g.links.as_slice().eq(&[1u32, 2, 2, 1]), "stack graph links");
 }
 
 test fn gpu_program_image_rejects_bad_and_truncated_bytes() {
@@ -160,6 +184,19 @@ test fn gpu_program_image_rejects_bad_and_truncated_bytes() {
     debug.assert(gpu_program_image.GpuProgramImage.decode(pct_img.encode().unwrap().as_slice()).is_err(), "rejects 0 percent free");
     pct_img.config.heap_max = gpu_program_image.HeapMax.PercentFree(101);
     debug.assert(gpu_program_image.GpuProgramImage.decode(pct_img.encode().unwrap().as_slice()).is_err(), "rejects 101 percent free");
+
+    let mut up = make_sample_image();
+    up.stack_graph.callees.as_mut_slice()[0] = 1;
+    debug.assert(gpu_program_image.GpuProgramImage.decode(up.encode().unwrap().as_slice()).is_err(), "rejects a callee not below its caller");
+    let mut short_ends = make_sample_image();
+    short_ends.stack_graph.name_end.as_mut_slice()[2] = 2;
+    debug.assert(gpu_program_image.GpuProgramImage.decode(short_ends.encode().unwrap().as_slice()).is_err(), "rejects name ends short of the names");
+    let mut out_link = make_sample_image();
+    out_link.stack_graph.links.as_mut_slice()[1] = 0;
+    debug.assert(gpu_program_image.GpuProgramImage.decode(out_link.encode().unwrap().as_slice()).is_err(), "rejects a link to a name outside its component");
+    let mut many_entries = make_sample_image();
+    many_entries.stack_graph.entries.as_mut_slice()[2] = 3;
+    debug.assert(gpu_program_image.GpuProgramImage.decode(many_entries.encode().unwrap().as_slice()).is_err(), "rejects more entries than names");
 
     let trunc = &good.as_slice()[0..good.len() - 4];
     debug.assert(gpu_program_image.GpuProgramImage.decode(trunc).is_err(), "rejects truncated payload");

@@ -26,6 +26,8 @@ stave test  --target gpu-sm86        # E1001 (not run) on a host without a usabl
 | `[gpu] heap_max` | `"90%"` | Device heap cap: a size (`"40GiB"`, at least `"64MiB"`) or a percentage of free device memory at start. Growing beyond it is OutOfMemory. Resident programs set it explicitly. `STAVE_GPU_HEAP_MAX` overrides it for one run (below) | gpu-sm86 |
 | `[gpu] block` | `256` | Runtime block size R: a multiple of 32, at most 1024. Kernels used by the program need block size B: a multiple of 32, B ≤ R, R % B == 0, and R/B ≤ 15 when B > 32 (E1202) | gpu-sm86 |
 | `[gpu] poll` | `"adaptive"` | Host poller: `"adaptive"` (busy, then 50 µs sleeps after 10 ms idle, 1 ms sleeps after 1 s) or `"busy"` | gpu-sm86 |
+| `[wasm] initial_pages` | `256` | Initial linear memory in 64 KiB pages, raised to fit the static data: an integer 1–65536, at most `max_pages` | wasm32 |
+| `[wasm] max_pages` | `32768` | Maximum linear memory in 64 KiB pages (never below the initial size): an integer 1–65536 | wasm32 |
 
 Value grammar:
 - A **size** is a TOML string: a decimal integer with no sign, point, `_`, or leading zero, then
@@ -34,7 +36,8 @@ Value grammar:
   least `"4KiB"`, `heap_max` at least `"64MiB"`.
 - A **percentage** (only `heap_max`) is a TOML string: an integer 1–100, then `%` (`"50%"`). `"0%"`
   and `"120%"` are invalid.
-- `block` is a TOML integer. `poll` is the string `"adaptive"` or `"busy"`.
+- `block` is a TOML integer. `poll` is the string `"adaptive"` or `"busy"`. `initial_pages` and
+  `max_pages` are TOML integers.
 
 Invalid values are E1203, located in `stave.toml`.
 
@@ -138,7 +141,7 @@ Reads of freed memory are not detected; they return the poison pattern.
 `--timings` on `gpu-sm86` adds three sections:
 
 ```text
-device: hw stack 4 KiB (bound), frame stack limit 8 MiB, R=256, regs 64
+device: frame stack limit 8 MiB, R=256, regs 64
 device: ptxas 312 ms (whole program, 16 threads), cubin 2.1 MiB
 parallelism: 41 fns sequential, 118 parallel, 9 both
   sequential: main, parse_args, load_config, report_totals, ...
@@ -162,11 +165,13 @@ when it exits, after its own output (and after a panic report):
 ```text
 gpu run: driver init 118.4 ms (not gated)
 gpu run: start→main 4.61 ms (stack limit 2.20, heap 0.41, module 1.18, slots 0.31, staging 0.22, launch→main 0.07)
-gpu run: grid 336x256 (R=256, regs 64), slots 2688, shared 0 B/block
+gpu run: grid 336x256 (R=256, regs 64), slots 2688, shared 0 B/block, hw stack 41216 B/thread
 gpu run: heap mapped 256 MiB, max 43.2 GiB, grow steps 0; frame stack high water 12 KiB/thread
 gpu run: regions 0, virtual grids 0, idle enter/leave 0/0, stop→grid exit 21 µs
 ```
 
+`hw stack` is the hardware stack limit per thread: the bound computed at start from the frame
+sizes of the compiled code ([host-channel.md](host-channel.md) "Hardware stack bound").
 `start→main` is the start latency that CI gates (driver init is reported, not gated). Its end is
 the device's `main_t0` converted to host time with the calibrated clock offset, accurate to about
 2 µs. The grid shape is known only

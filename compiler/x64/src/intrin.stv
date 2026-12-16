@@ -1,7 +1,7 @@
 // The intrinsics of the x86-64 table (`ir.generated.intrinsic_table`): system calls and C calls,
 // `cpuid` / `xgetbv`, the addresses of the compiler-emitted symbols and tables, the thread
-// block, atomics, `call_on_stack`, `copy_bytes`, and the CPU start checks. `intrinsic` is called
-// by `dispatch`.
+// block, atomics, `call_on_stack`, `copy_bytes`, `fill_bytes`, and the CPU start checks.
+// `intrinsic` is called by `dispatch`.
 import abi;
 import asm;
 import cg;
@@ -287,6 +287,11 @@ impl cg.Cg {
         if nbytes.eq(mem.str_bytes("copy_bytes")) {
             self.intr_arity(nbytes, args, 3)?;
             return self.call_known("std.slice.copy_raw", args, "intrinsic.copy_bytes without `std.slice.copy_raw`");
+        }
+
+        if nbytes.eq(mem.str_bytes("fill_bytes")) {
+            self.intr_arity(nbytes, args, 3)?;
+            return self.call_known("std.slice.fill_raw", args, "intrinsic.fill_bytes without `std.slice.fill_raw`");
         }
 
         if nbytes.eq(mem.str_bytes("thread_start_addr")) { return self.intr_addr(nbytes, self.cx.thread_sym, "`runtime.thread.entry`", res); }

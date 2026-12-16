@@ -13,7 +13,6 @@
 // codegen/link failure).
 import cg_drops;
 import fmt_cmd;
-import generated.version;
 import lw;
 import lw_gpu;
 import lw_stack;
@@ -38,7 +37,6 @@ import obj.elf;
 import obj.gpu_program_image;
 import obj.image;
 import obj.shim_embed;
-import obj.shim_locate;
 import obj.stub;
 import prims.col;
 import prims.ragged;
@@ -48,6 +46,7 @@ import std.mem;
 import std.string;
 import std.time;
 import std.vec;
+import ptx.callgraph as ptx_callgraph;
 import ptx.module as ptx_module;
 import wasm.module as wasm_module;
 import x64.cg;
@@ -645,6 +644,19 @@ fn populate_site_table(img: &mut gpu_program_image.GpuProgramImage, rm: &model.M
     }
 }
 
+// Copies call graph `g` into the image's form.
+fn put_stack_graph(g: &ptx_callgraph.CallGraph, out: &mut gpu_program_image.StackGraph) {
+    for i in 0..g.names.rows() {
+        out.names.push(text.string_of(g.names.row(i)));
+    }
+    out.name_end.extend_from_slice(g.name_end.as_slice());
+    out.callee_end.extend_from_slice(g.callee_end.as_slice());
+    out.callees.extend_from_slice(g.callees.as_slice());
+    out.entries.extend_from_slice(g.entries.as_slice());
+    out.link_end.extend_from_slice(g.link_end.as_slice());
+    out.links.extend_from_slice(g.links.as_slice());
+}
+
 // The executable of `rm`: its `.stave.gpu` image embedded into `gpu_opts.shim_path`, or the bare
 // image when `gpu_opts.image_only`.
 fn emit_and_link_gpu_target(rm: &model.Module, gpu_opts: &GpuBuildOpts, t_start: u64, err: &mut vec.Vec<u8>, out: &mut Emit) -> Result<vec.Vec<u8>, i32> {
@@ -677,6 +689,7 @@ fn emit_and_link_gpu_target(rm: &model.Module, gpu_opts: &GpuBuildOpts, t_start:
     cfg.heap_max = if gpu_opts.cfg.heap_max_is_percent then gpu_program_image.HeapMax.PercentFree(gpu_opts.cfg.heap_max_val) else gpu_program_image.HeapMax.Bytes(gpu_opts.cfg.heap_max_val);
 
     let mut img = gpu_program_image.GpuProgramImage.new(cfg);
+    put_stack_graph(&ptx_callgraph.of_text(ptx_bytes.as_slice()), &mut img.stack_graph);
     img.ptx = ptx_bytes;
     populate_site_table(&mut img, rm);
     let mut img_bytes = vec.Vec::<u8>.new();
@@ -726,19 +739,6 @@ pub fn read_shim(path: &str, err: &mut vec.Vec<u8>) -> Result<vec.Vec<u8>, i32> 
     }
 }
 
-// The prebuilt GPU host shim `gpu-shim-<version>` (`STAVE_SHIM_DIR`, else `<prefix>/lib/stave`
-// of the running compiler); Err: exit 2, its message in `err`.
-pub fn prebuilt_shim(err: &mut vec.Vec<u8>) -> Result<vec.Vec<u8>, i32> {
-    match shim_locate.locate(version.VERSION) {
-        Result.Ok(p) => { return read_shim(p.as_str(), err); }
-        Result.Err(msg) => {
-            let s = f"stave: {msg} (set STAVE_SHIM_DIR to the directory that holds it)\n";
-            err.extend_from_slice(s.as_bytes());
-            return Result.Err(EXIT_USAGE);
-        }
-    }
-}
-
 // The executable of a `gpu-sm86` program: `shim` (checked by `read_shim`) with its `.stave.gpu`
 // image `img` embedded. Err: exit 3, its message in `err`.
 pub fn link_shim(shim: &[u8], img: &[u8], err: &mut vec.Vec<u8>) -> Result<vec.Vec<u8>, i32> {
@@ -752,10 +752,15 @@ pub fn link_shim(shim: &[u8], img: &[u8], err: &mut vec.Vec<u8>) -> Result<vec.V
     }
 }
 
-// `emit_and_link_ex` with optional `.stave.gpu` payload and `[wasm]` memory page bounds.
+// The refusal of a `gpu-sm86` link anywhere but `stave build` and `stave run`: only they read the
+// `[gpu]` and `[run]` settings of `stave.toml` and link the host shim.
+pub const GPU_LINK_REFUSAL: &str = "stave: target gpu-sm86: only `stave build` and `stave run` link a gpu-sm86 executable\n";
+
+// `emit_and_link_ex` with optional `.stave.gpu` payload and `[wasm]` memory page bounds. A
+// `gpu-sm86` module is refused (`GPU_LINK_REFUSAL`, exit 2).
 pub fn emit_and_link_full(rm: &model.Module, gpu: &lw_gpu.GpuData, wasm_init: Option<u32>, wasm_max: Option<u32>, err: &mut vec.Vec<u8>, out: &mut Emit) -> Result<vec.Vec<u8>, i32> {
     if bytes.is_gpu_target(rm.target) {
-        fmt_cmd.push_refusal(err, "link", mem.str_bytes("a gpu-sm86 executable takes its [gpu] and [run] settings from stave.toml: only `stave build` and `stave run` link one"));
+        bytes.push_str(err, GPU_LINK_REFUSAL);
         return Result.Err(EXIT_USAGE);
     }
     return emit_and_link_with(rm, gpu, wasm_init, wasm_max, GpuBuildOpts.default(), err, out);
@@ -925,7 +930,11 @@ pub fn compile_loaded(file: &string.String, m: &mut model.Module, base_pass: fn(
         err.extend_from_slice(s.as_bytes());
         return Result.Err(EXIT_USER);
     }
-    if m.target > 2 && !is_wasm && !is_gpu {
+    if is_gpu {
+        bytes.push_str(err, GPU_LINK_REFUSAL);
+        return Result.Err(EXIT_USAGE);
+    }
+    if m.target > 2 && !is_wasm {
         bytes.push_str(err, "stave: target `");
         bytes.push_target(err, m.target);
         bytes.push_str(err, "` is not supported\n");

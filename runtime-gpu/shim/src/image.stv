@@ -8,8 +8,8 @@ import std.vec;
 
 pub const SECTION_NAME: &str = ".stave.gpu";
 pub const MAGIC: [u8; 8] = [83, 84, 65, 86, 69, 71, 80, 85];
-pub const SHIM_ABI_VERSION: u32 = 1;
-pub const HEADER_SIZE: usize = 128;
+pub const SHIM_ABI_VERSION: u32 = 2;
+pub const HEADER_SIZE: usize = 144;
 
 pub const FLAG_TIMINGS: u32 = 1;
 pub const FLAG_ALLOC_CHECK: u32 = 2;
@@ -83,6 +83,40 @@ pub struct SiteEntry {
 
 impl core.Copy for SiteEntry {}
 
+// The call graph of the PTX for the hardware stack bound: strongly connected components, callee
+// first (a callee component's number is below its caller's), each with the PTX names of its
+// functions. Component k's names are `names[name_end[k - 1]..name_end[k]]`, its callees
+// `callees[callee_end[k - 1]..callee_end[k]]`, its internal edges the (caller, callee) pairs of
+// name indices `links[2 * link_end[k - 1]..2 * link_end[k]]` (from 0 for k = 0). Its first
+// `entries[k]` names are those a call from another component reaches (0: any).
+pub struct StackGraph {
+    pub names: vec.Vec<string.String>,
+    pub name_end: vec.Vec<u32>,
+    pub callee_end: vec.Vec<u32>,
+    pub callees: vec.Vec<u32>,
+    pub entries: vec.Vec<u32>,
+    pub link_end: vec.Vec<u32>,
+    pub links: vec.Vec<u32>,
+}
+
+impl StackGraph {
+    pub fn empty() -> StackGraph {
+        return StackGraph.{
+            names: vec.Vec::<string.String>.new(),
+            name_end: vec.Vec::<u32>.new(),
+            callee_end: vec.Vec::<u32>.new(),
+            callees: vec.Vec::<u32>.new(),
+            entries: vec.Vec::<u32>.new(),
+            link_end: vec.Vec::<u32>.new(),
+            links: vec.Vec::<u32>.new(),
+        };
+    }
+
+    pub fn components(&self) -> usize {
+        return self.name_end.len();
+    }
+}
+
 pub struct GpuProgramImage {
     pub shim_abi_version: u32,
     pub config: RuntimeConfig,
@@ -91,20 +125,21 @@ pub struct GpuProgramImage {
     pub files: vec.Vec<string.String>,
     pub sites: vec.Vec<SiteEntry>,
     pub fn_names: vec.Vec<string.String>,
+    pub stack_graph: StackGraph,
 }
 
-fn rd16(b: &[u8], at: usize) -> u16 {
+pub fn rd16(b: &[u8], at: usize) -> u16 {
     return (b[at] as u16) | ((b[at + 1] as u16) << 8);
 }
 
-fn rd32(b: &[u8], at: usize) -> u32 {
+pub fn rd32(b: &[u8], at: usize) -> u32 {
     return (b[at] as u32)
         | ((b[at + 1] as u32) << 8)
         | ((b[at + 2] as u32) << 16)
         | ((b[at + 3] as u32) << 24);
 }
 
-fn rd64(b: &[u8], at: usize) -> u64 {
+pub fn rd64(b: &[u8], at: usize) -> u64 {
     return (rd32(b, at) as u64) | ((rd32(b, at + 4) as u64) << 32);
 }
 
@@ -152,6 +187,71 @@ fn decode_string_dir(tab: &[u8], dir_off: usize, count: usize) -> Result<vec.Vec
     return Result.Ok(out);
 }
 
+// Whether `ends` rises to `total` without falling.
+fn ends_ok(ends: &[u32], total: usize) -> bool {
+    let mut prev: u32 = 0;
+    for k in 0..ends.len() {
+        if ends[k] < prev { return false; }
+        prev = ends[k];
+    }
+    return (prev as usize) == total;
+}
+
+// Layout: u32 names, components, callees, links; per component u32 name_end, callee_end,
+// link_end, entries; u32 callees; u32 pairs of links; then the names as a string directory and pool.
+// Length 0: no graph (the bound then counts every cubin frame, `stack.bound`).
+fn decode_stack_graph(tab: &[u8]) -> Result<StackGraph, string.String> {
+    if tab.len() == 0 { return Result.Ok(StackGraph.empty()); }
+    if tab.len() < 16 { return Result.Err(truncated_err()); }
+    let nn = rd32(tab, 0) as usize;
+    let nc = rd32(tab, 4) as usize;
+    let ne = rd32(tab, 8) as usize;
+    let nl = rd32(tab, 12) as usize;
+    if nc > (tab.len() - 16) / 16 || ne > (tab.len() - 16 - nc * 16) / 4 || nl > (tab.len() - 16 - nc * 16 - ne * 4) / 8 {
+        return Result.Err(truncated_err());
+    }
+    let lk = 16 + nc * 16 + ne * 4;
+    let dir = lk + nl * 8;
+    if nn > (tab.len() - dir) / 8 { return Result.Err(truncated_err()); }
+    let mut g = StackGraph.empty();
+    for k in 0..nc {
+        g.name_end.push(rd32(tab, 16 + k * 16));
+        g.callee_end.push(rd32(tab, 16 + k * 16 + 4));
+        g.link_end.push(rd32(tab, 16 + k * 16 + 8));
+        g.entries.push(rd32(tab, 16 + k * 16 + 12));
+    }
+    for i in 0..ne {
+        g.callees.push(rd32(tab, 16 + nc * 16 + i * 4));
+    }
+    for i in 0..nl * 2 {
+        g.links.push(rd32(tab, lk + i * 4));
+    }
+    if !ends_ok(g.name_end.as_slice(), nn) || !ends_ok(g.callee_end.as_slice(), ne) || !ends_ok(g.link_end.as_slice(), nl) {
+        return Result.Err(truncated_err());
+    }
+    let mut lo: usize = 0;
+    let mut l0: usize = 0;
+    let mut n0: u32 = 0;
+    for k in 0..nc {
+        let hi = g.callee_end.as_slice()[k] as usize;
+        for i in lo..hi {
+            if (g.callees.as_slice()[i] as usize) >= k { return Result.Err(truncated_err()); }
+        }
+        lo = hi;
+        let n1 = g.name_end.as_slice()[k];
+        if g.entries.as_slice()[k] > n1 - n0 { return Result.Err(truncated_err()); }
+        let l1 = g.link_end.as_slice()[k] as usize;
+        for i in 2 * l0..2 * l1 {
+            let x = g.links.as_slice()[i];
+            if x < n0 || x >= n1 { return Result.Err(truncated_err()); }
+        }
+        l0 = l1;
+        n0 = n1;
+    }
+    g.names = decode_string_dir(tab, dir, nn)?;
+    return Result.Ok(g);
+}
+
 pub fn parse_section_bytes(bytes: &[u8]) -> Result<GpuProgramImage, string.String> {
     if bytes.len() < HEADER_SIZE {
         return Result.Err(truncated_err());
@@ -163,7 +263,8 @@ pub fn parse_section_bytes(bytes: &[u8]) -> Result<GpuProgramImage, string.Strin
     }
     let ver = rd32(bytes, 8);
     if ver != SHIM_ABI_VERSION {
-        return Result.Err(f"image ABI version {ver}, shim expects 1");
+        let want = SHIM_ABI_VERSION;
+        return Result.Err(f"image ABI version {ver}, shim expects {want}");
     }
     let flags = rd32(bytes, 12);
     let block_r = rd32(bytes, 16);
@@ -210,6 +311,11 @@ pub fn parse_section_bytes(bytes: &[u8]) -> Result<GpuProgramImage, string.Strin
     let mut fn_r: (usize, usize) = (0usize, 0usize);
     match check_range(bytes.len(), rd64(bytes, 112), rd64(bytes, 120)) {
         Option.Some(v) => { fn_r = v; }
+        Option.None => { return Result.Err(truncated_err()); }
+    }
+    let mut sg_r: (usize, usize) = (0usize, 0usize);
+    match check_range(bytes.len(), rd64(bytes, 128), rd64(bytes, 136)) {
+        Option.Some(v) => { sg_r = v; }
         Option.None => { return Result.Err(truncated_err()); }
     }
 
@@ -267,6 +373,7 @@ pub fn parse_section_bytes(bytes: &[u8]) -> Result<GpuProgramImage, string.Strin
             return Result.Err(truncated_err());
         }
     }
+    let stack_graph = decode_stack_graph(&bytes[sg_r.0..sg_r.1])?;
 
     return Result.Ok(GpuProgramImage.{
         shim_abi_version: ver,
@@ -288,6 +395,7 @@ pub fn parse_section_bytes(bytes: &[u8]) -> Result<GpuProgramImage, string.Strin
         files: files,
         sites: sites,
         fn_names: fn_names,
+        stack_graph: stack_graph,
     });
 }
 
@@ -370,6 +478,7 @@ impl GpuProgramImage {
             files: vec.Vec::<string.String>.new(),
             sites: vec.Vec::<SiteEntry>.new(),
             fn_names: vec.Vec::<string.String>.new(),
+            stack_graph: StackGraph.empty(),
         };
     }
 

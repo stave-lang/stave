@@ -145,7 +145,8 @@ lowered: `ld_global_nc_{b32,b64,b128}(p: usize)`, `atom_{min,max}_gpu_{s32,s64}`
 - Test-only helpers may be C (an early PTX loader, a driver fault shim, `nvcc` baselines). They
   live in `tests/gpu/support/`, are built on the test host only, and are never shipped or linked
   into a Stave program. GPU tests and helpers add no Rust.
-- GPU run tests set `CUDA_CACHE_DISABLE=1` (no writes under `$HOME`; the JIT is timed).
+- GPU run tests set `CUDA_CACHE_DISABLE=1` (the JIT is timed) and point `XDG_CACHE_HOME` at a
+  directory under `target/` (the built GPU host shim is cached there, cli.md): no writes under `$HOME`.
   `run-nodev` tests set `CUDA_VISIBLE_DEVICES=` (the probe reports `NoDevice`).
 
 ## Unavailable in device code (E1101 / E1102)

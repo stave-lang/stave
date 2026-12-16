@@ -1,0 +1,27 @@
+//~ TARGET gpu-sm86
+//~ STDOUT big_struct_local.stdout
+// A 3000-byte struct local takes more hardware stack than the 4 KiB floor with the frames above
+// and below it: the limit must come from the compiled frame sizes.
+import std.io;
+
+struct Big {
+    a: [u64; 375],
+}
+
+fn fill(n: u64) -> u64 {
+    let mut b = Big.{ a: [0u64; 375] };
+    for i in 0usize..375usize {
+        b.a[i] = n + (i as u64);
+    }
+    let mut s: u64 = 0;
+    for i in 0usize..375usize {
+        s = s + b.a[i];
+    }
+    return s;
+}
+
+fn main() -> i32 {
+    let s = fill(7u64);
+    io.print(f"sum {s}\n");
+    return 0;
+}

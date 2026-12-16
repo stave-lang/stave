@@ -596,7 +596,9 @@ while read -r stk_f stk_t stk_m stk_key stk_ekey stk_nr; do
       esac
       ;;
     3)
-      if grep -q 'without a body' "$stk_b.stack1.err"; then
+      # a fn without a body (an extern import), or f16 / bf16 lanes: native code generation has
+      # neither, so a CHECK-ONLY root that uses them builds only for wasm32
+      if grep -qE 'without a body|f16 / bf16 lanes' "$stk_b.stack1.err"; then
         stk_cg=$((stk_cg + 1))
       else
         echo "stage1-be-gate: stack: betool exit 3 on $stk_f: $(head -c 300 "$stk_b.stack1.err" | tr '\n' ' ')"

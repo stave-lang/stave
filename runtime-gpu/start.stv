@@ -153,6 +153,8 @@ fn entry(ctl: u64) {
         unsafe("cp points to live ControlBlock") {
             (*cp).main_t0 = channel.now_globaltimer();
         }
+        // The hardware stack bound counts the call to `__stave_main` only from the function that
+        // takes its address: keep the call here.
         let f_addr = unsafe("intrinsic: address of __stave_main stub") main_addr();
         let mut exit_code: i32 = 0;
         if f_addr != 0 {

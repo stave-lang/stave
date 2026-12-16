@@ -11,7 +11,7 @@ pub const TABLE: &str = "contracts/tables/known.toml";
 pub const STAVE_OUT: &str = "compiler/ir/src/generated/known_items.stv";
 
 /// The ABI types, in their Stave code order (`ITY_*`), with their type names.
-pub const ITYS: [(&str, &str); 9] = [
+pub const ITYS: [(&str, &str); 10] = [
     ("usize", "Usize"),
     ("isize", "Isize"),
     ("u32", "U32"),
@@ -21,6 +21,7 @@ pub const ITYS: [(&str, &str); 9] = [
     ("mut_ptr_u8", "MutPtrU8"),
     ("const_ptr_u8", "ConstPtrU8"),
     ("const_ptr_usize", "ConstPtrUsize"),
+    ("u8", "U8"),
 ];
 
 #[derive(Deserialize)]

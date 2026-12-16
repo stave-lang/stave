@@ -4,7 +4,7 @@
 // (`import arch.sys;`). Intrinsic lowering: contracts/intrinsics.md (`svc #0`: x8 = nr, x0..x5).
 //
 // Call ids are arch-neutral: id i is line i + 1 of runtime/syscalls.list. NR[id] is this
-// arch's number. A test checks that the NR_* values equal syscalls.list and the kernel ABI.
+// arch's number.
 
 extern "stave-intrinsic" {
     fn syscall0(nr: usize) -> isize;
@@ -67,14 +67,20 @@ pub const NR_PIPE2: usize = 59;
 pub const NR_DUP3: usize = 24;
 pub const NR_CHDIR: usize = 49;
 pub const NR_PPOLL: usize = 73;
+pub const NR_UTIMENSAT: usize = 88;
 
 // Byte offset of the u32 `st_mode` in this arch's `struct stat` (after st_dev, st_ino: two u64).
 pub const STAT_MODE_OFF: usize = 16;
+// Byte offset of the u32 `st_uid`, after `st_mode` and the u32 `st_nlink`.
+pub const STAT_UID_OFF: usize = 24;
 
-pub const NCALLS: usize = 45;
+// This arch's `O_NOFOLLOW`: an open whose last path component is a symlink fails with ELOOP.
+pub const O_NOFOLLOW: u32 = 32768;
+
+pub const NCALLS: usize = 46;
 
 // Indexed by call id (syscalls.list order).
-pub const NR: [usize; 45] = [
+pub const NR: [usize; 46] = [
     NR_READ,
     NR_WRITE,
     NR_PREAD64,
@@ -120,6 +126,7 @@ pub const NR: [usize; 45] = [
     NR_DUP3,
     NR_CHDIR,
     NR_PPOLL,
+    NR_UTIMENSAT,
 ];
 
 // Offset of the interrupted PC inside the kernel's `ucontext_t` passed to an SA_SIGINFO handler

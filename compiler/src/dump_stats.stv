@@ -27,6 +27,8 @@ pub const S_BORROWCK: usize = 7;
 pub const S_LOWER: usize = 8;
 pub const S_CODEGEN: usize = 9;
 pub const S_LINK: usize = 10;
+// finding, or building, the host shim of a `gpu-sm86` executable (before its `link`)
+pub const S_SHIM: usize = 11;
 
 // The stderr notes of a `stats` dump without a line stage0 writes.
 pub const NO_BORROWCK: &str = "stave: dump `stats`: no `borrowck` line: the type error state of a body is not decided\n";
@@ -44,7 +46,9 @@ fn stage_name(s: usize) -> &str {
         7 => "borrowck",
         8 => "lower",
         9 => "codegen",
-        _ => "link",
+        10 => "link",
+        11 => "shim",
+        _ => "?",
     };
 }
 
@@ -56,6 +60,7 @@ fn stage_unit(s: usize) -> &str {
         2 => "items",
         3 => "lines",
         4 => "strings",
+        11 => "bytes",
         _ => "fns",
     };
 }
@@ -98,6 +103,16 @@ impl Stats {
         self.add(s, ns, items);
         let k = self.shown.len() - 1;
         self.shown.as_mut_slice()[k] = false;
+    }
+
+    // The item count of the last line for `s`, 0 without one.
+    pub fn items_of(&self, s: usize) -> u64 {
+        let mut k = self.stage.len();
+        while k > 0 {
+            k = k - 1;
+            if self.stage.as_slice()[k] as usize == s { return self.items.as_slice()[k]; }
+        }
+        return 0;
     }
 
     // Adds a line for `s` that took `ns`.

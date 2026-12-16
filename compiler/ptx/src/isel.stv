@@ -2482,64 +2482,371 @@ fn float_int_bounds(is_f64: bool, c: vtypes.Cls) -> (&str, &str, bool) {
     return if is_f64 then ("0dc3e0000000000000", "0d43e0000000000000", true) else ("0fdf000000", "0f5f000000", true);
 }
 
+// Bulk moves (`copy_bytes`, `fill_bytes`) settle the state space before the loop: a pointer
+// whose inferred spaces leave several open is tested once for the global window. In one known
+// space, a move of at least BULK_MIN bytes aligns dst with a byte head, moves 16, 8 or 4 bytes
+// per access (the widest alignment dst and src share; four accesses per iteration while they
+// fit), and ends with a byte tail. Otherwise (a local, shared or const buffer behind a generic
+// pointer) it is a byte loop that picks the space per access, as a typed load or store does.
+const BULK_MIN: u64 = 32;
+
 fn emit_copy_bytes(s: &mut cx.Cx, ol: usize) {
     let sp_dst = s.ptr_space(ol);
     let sp_src = s.ptr_space(ol + 1);
     let (kn, khi, klo) = s.konst_i128(ol + 2);
     if kn == model.C_INT && khi == 0 && klo == 0 { return; }
+    let small = kn == model.C_INT && khi == 0 && klo < BULK_MIN;
     let uc = vtypes.Cls.{ k: vtypes.K_INT, bits: 64, signed: false, fmt: 0 };
-    let u8c = vtypes.Cls.{ k: vtypes.K_INT, bits: 8, signed: false, fmt: 0 };
     let dst = s.reg_of(ol, uc, regs.B64);
     let src = s.reg_of(ol + 1, uc, regs.B64);
     let nreg = s.reg_of(ol + 2, uc, regs.B64);
-    let idx = s.r.fresh(regs.B64);
-    s.op("mov.u64 ");
-    s.emit_reg(regs.B64, idx);
-    bytes.push_str(&mut s.out, ", 0");
-    s.end();
+    let (kd, rd) = s.fixed_space(sp_dst, dst, false);
+    let (ks, rs) = s.fixed_space(sp_src, src, true);
+    if kd != cx.SP_NONE && ks != cx.SP_NONE {
+        emit_copy_loops(s, kd, sp_dst, rd, ks, sp_src, rs, nreg, small);
+        return;
+    }
     let id = s.out.len();
-    s.emit_space_label("$L__CPH_", id);
-    let p_done = s.r.fresh(regs.PRED);
-    s.op("setp.ge.u64 ");
-    s.emit_reg(regs.PRED, p_done);
+    if kd == cx.SP_NONE { emit_bra_unless_global(s, rd, "$L__CPG_", id); }
+    if ks == cx.SP_NONE { emit_bra_unless_global(s, rs, "$L__CPG_", id); }
+    let gd = if kd == cx.SP_NONE then s.emit_cvta_to("global", rd) else rd;
+    let gs = if ks == cx.SP_NONE then s.emit_cvta_to("global", rs) else rs;
+    let kgd = if kd == cx.SP_NONE then cx.SP_GLOBAL else kd;
+    let kgs = if ks == cx.SP_NONE then cx.SP_GLOBAL else ks;
+    emit_copy_loops(s, kgd, sp_dst, gd, kgs, sp_src, gs, nreg, small);
+    s.emit_space_bra("$L__CPX_", id);
+    s.emit_space_label("$L__CPG_", id);
+    emit_copy_loops(s, kd, sp_dst, rd, ks, sp_src, rs, nreg, true);
+    s.emit_space_label("$L__CPX_", id);
+}
+
+// `fill_bytes(dst, val, n)`: val splat into 16-byte stores between byte head and tail.
+fn emit_fill_bytes(s: &mut cx.Cx, ol: usize) {
+    let sp_dst = s.ptr_space(ol);
+    let (kn, khi, klo) = s.konst_i128(ol + 2);
+    if kn == model.C_INT && khi == 0 && klo == 0 { return; }
+    let small = kn == model.C_INT && khi == 0 && klo < BULK_MIN;
+    let uc = vtypes.Cls.{ k: vtypes.K_INT, bits: 64, signed: false, fmt: 0 };
+    let u8c = vtypes.Cls.{ k: vtypes.K_INT, bits: 8, signed: false, fmt: 0 };
+    let dst = s.reg_of(ol, uc, regs.B64);
+    let b = s.reg_of(ol + 1, u8c, regs.B16);
+    let nreg = s.reg_of(ol + 2, uc, regs.B64);
+    let (kd, rd) = s.fixed_space(sp_dst, dst, false);
+    if kd != cx.SP_NONE {
+        emit_fill_loops(s, kd, sp_dst, rd, b, nreg, small);
+        return;
+    }
+    let id = s.out.len();
+    emit_bra_unless_global(s, rd, "$L__FLG_", id);
+    let gd = s.emit_cvta_to("global", rd);
+    emit_fill_loops(s, cx.SP_GLOBAL, sp_dst, gd, b, nreg, small);
+    s.emit_space_bra("$L__FLX_", id);
+    s.emit_space_label("$L__FLG_", id);
+    emit_fill_loops(s, cx.SP_NONE, sp_dst, rd, b, nreg, true);
+    s.emit_space_label("$L__FLX_", id);
+}
+
+fn emit_bra_unless_global(s: &mut cx.Cx, ptr: u32, prefix: &str, id: usize) {
+    let p = s.r.fresh(regs.PRED);
+    s.op("isspacep.global ");
+    s.emit_reg(regs.PRED, p);
     s.sep();
-    s.emit_reg(regs.B64, idx);
-    s.sep();
-    s.emit_reg(regs.B64, nreg);
+    s.emit_reg(regs.B64, ptr);
     s.end();
     s.out.push(9);
-    s.out.push(64);
-    s.emit_reg(regs.PRED, p_done);
-    bytes.push_str(&mut s.out, " bra $L__CPD_");
+    bytes.push_str(&mut s.out, "@!");
+    s.emit_reg(regs.PRED, p);
+    bytes.push_str(&mut s.out, " bra ");
+    bytes.push_str(&mut s.out, prefix);
     bytes.push_u64(&mut s.out, id as u64);
     s.end();
+}
+
+fn emit_bra_if(s: &mut cx.Cx, p: u32, prefix: &str, id: usize) {
+    s.out.push(9);
+    s.out.push(64);
+    s.emit_reg(regs.PRED, p);
+    bytes.push_str(&mut s.out, " bra ");
+    bytes.push_str(&mut s.out, prefix);
+    bytes.push_u64(&mut s.out, id as u64);
+    s.end();
+}
+
+fn emit_rrr(s: &mut cx.Cx, op: &str, rc: u8, d: u32, a: u32, b: u32) {
+    s.op(op);
+    s.emit_reg(rc, d);
+    s.sep();
+    s.emit_reg(rc, a);
+    s.sep();
+    s.emit_reg(rc, b);
+    s.end();
+}
+
+fn emit_rri(s: &mut cx.Cx, op: &str, rc: u8, d: u32, a: u32, imm: u64) {
+    s.op(op);
+    s.emit_reg(rc, d);
+    s.sep();
+    s.emit_reg(rc, a);
+    s.sep();
+    bytes.push_u64(&mut s.out, imm);
+    s.end();
+}
+
+// p = (i + step > end), and next = i + step.
+fn emit_step_past(s: &mut cx.Cx, p: u32, next: u32, i: u32, step: u64, end: u32) {
+    emit_rri(s, "add.u64 ", regs.B64, next, i, step);
+    s.op("setp.gt.u64 ");
+    s.emit_reg(regs.PRED, p);
+    s.sep();
+    s.emit_reg(regs.B64, next);
+    s.sep();
+    s.emit_reg(regs.B64, end);
+    s.end();
+}
+
+// One byte access at ptr: in the space k, or (k SP_NONE) in the one of the spaces sp the
+// generic address ptr is in.
+fn emit_byte_access(s: &mut cx.Cx, is_load: bool, k: u8, sp: u8, ptr: u32, b: u32) {
+    if k != cx.SP_NONE {
+        emit_bulk_access(s, is_load, k, 1, ptr, 0, b, b);
+        return;
+    }
+    let u8c = vtypes.Cls.{ k: vtypes.K_INT, bits: 8, signed: false, fmt: 0 };
+    if is_load {
+        s.load_from_ptr(sp, u8c, regs.B16, b, ptr, 0);
+    } else {
+        s.store_to_ptr(sp, u8c, ptr, 0, regs.B16, b);
+    }
+}
+
+// One access of w bytes (16: `.v2.u64` a, b; 8: `.u64` a; 4: `.u32` a; 1: `.u8` a) in the space
+// k (`cx.fixed_suffix`).
+fn emit_bulk_access(s: &mut cx.Cx, is_load: bool, k: u8, w: u64, ptr: u32, off: u64, a: u32, b: u32) {
+    s.op(if is_load then "ld" else "st");
+    bytes.push_str(&mut s.out, cx.fixed_suffix(k));
+    bytes.push_str(&mut s.out, if w == 16 then ".v2.u64 " else if w == 8 then ".u64 " else if w == 4 then ".u32 " else ".u8 ");
+    if !is_load {
+        s.emit_ptr_off(ptr, off);
+        s.sep();
+    }
+    if w == 16 {
+        s.out.push(123);
+        s.emit_reg(regs.B64, a);
+        s.sep();
+        s.emit_reg(regs.B64, b);
+        s.out.push(125);
+    } else {
+        s.emit_reg(if w == 8 then regs.B64 else if w == 4 then regs.B32 else regs.B16, a);
+    }
+    if is_load {
+        s.sep();
+        s.emit_ptr_off(ptr, off);
+    }
+    s.end();
+}
+
+fn emit_copy_loops(s: &mut cx.Cx, kd: u8, spd: u8, d: u32, ks: u8, sps: u8, sr: u32, n: u32, small: bool) {
+    let id = s.out.len();
+    let i = s.r.fresh(regs.B64);
+    s.op("mov.u64 ");
+    s.emit_reg(regs.B64, i);
+    bytes.push_str(&mut s.out, ", 0");
+    s.end();
+    if !small {
+        let p = s.r.fresh(regs.PRED);
+        s.op("setp.lt.u64 ");
+        s.emit_reg(regs.PRED, p);
+        s.sep();
+        s.emit_reg(regs.B64, n);
+        s.sep();
+        bytes.push_u64(&mut s.out, BULK_MIN);
+        s.end();
+        emit_bra_if(s, p, "$L__CBT_", id);
+        let x = s.r.fresh(regs.B64);
+        let t = s.r.fresh(regs.B64);
+        emit_rrr(s, "xor.b64 ", regs.B64, x, d, sr);
+        for w in [16u64, 8, 4] {
+            emit_rri(s, "and.b64 ", regs.B64, t, x, w - 1);
+            s.op("setp.eq.u64 ");
+            s.emit_reg(regs.PRED, p);
+            s.sep();
+            s.emit_reg(regs.B64, t);
+            bytes.push_str(&mut s.out, ", 0");
+            s.end();
+            emit_bra_if(s, p, wide_label(w), id);
+        }
+        s.emit_space_bra("$L__CBT_", id);
+        for w in [16u64, 8, 4] {
+            s.emit_space_label(wide_label(w), id);
+            let h = s.r.fresh(regs.B64);
+            s.op("neg.s64 ");
+            s.emit_reg(regs.B64, h);
+            s.sep();
+            s.emit_reg(regs.B64, d);
+            s.end();
+            emit_rri(s, "and.b64 ", regs.B64, h, h, w - 1);
+            emit_copy_byte_loop(s, kd, spd, d, ks, sps, sr, i, h);
+            emit_copy_wide_loop(s, kd, d, ks, sr, i, n, w);
+            if w != 4 { s.emit_space_bra("$L__CBT_", id); }
+        }
+    }
+    s.emit_space_label("$L__CBT_", id);
+    emit_copy_byte_loop(s, kd, spd, d, ks, sps, sr, i, n);
+}
+
+fn wide_label(w: u64) -> &str {
+    return if w == 16 then "$L__CW16_" else if w == 8 then "$L__CW8_" else "$L__CW4_";
+}
+
+// Copies the bytes i..end, leaving i = end.
+fn emit_copy_byte_loop(s: &mut cx.Cx, kd: u8, spd: u8, d: u32, ks: u8, sps: u8, sr: u32, i: u32, end: u32) {
+    let id = s.out.len();
+    s.emit_space_label("$L__CPH_", id);
+    let p = s.r.fresh(regs.PRED);
+    s.op("setp.ge.u64 ");
+    s.emit_reg(regs.PRED, p);
+    s.sep();
+    s.emit_reg(regs.B64, i);
+    s.sep();
+    s.emit_reg(regs.B64, end);
+    s.end();
+    emit_bra_if(s, p, "$L__CPD_", id);
     let sp = s.r.fresh(regs.B64);
     let dp = s.r.fresh(regs.B64);
     let b = s.r.fresh(regs.B16);
-    s.op("add.u64 ");
-    s.emit_reg(regs.B64, sp);
-    s.sep();
-    s.emit_reg(regs.B64, src);
-    s.sep();
-    s.emit_reg(regs.B64, idx);
-    s.end();
-    s.load_from_ptr(sp_src, u8c, regs.B16, b, sp, 0);
-    s.op("add.u64 ");
-    s.emit_reg(regs.B64, dp);
-    s.sep();
-    s.emit_reg(regs.B64, dst);
-    s.sep();
-    s.emit_reg(regs.B64, idx);
-    s.end();
-    s.store_to_ptr(sp_dst, u8c, dp, 0, regs.B16, b);
-    s.op("add.u64 ");
-    s.emit_reg(regs.B64, idx);
-    s.sep();
-    s.emit_reg(regs.B64, idx);
-    bytes.push_str(&mut s.out, ", 1");
-    s.end();
+    emit_rrr(s, "add.u64 ", regs.B64, sp, sr, i);
+    emit_byte_access(s, true, ks, sps, sp, b);
+    emit_rrr(s, "add.u64 ", regs.B64, dp, d, i);
+    emit_byte_access(s, false, kd, spd, dp, b);
+    emit_rri(s, "add.u64 ", regs.B64, i, i, 1);
     s.emit_space_bra("$L__CPH_", id);
     s.emit_space_label("$L__CPD_", id);
+}
+
+// Copies w-byte units from i while a whole unit fits before n; dst + i and src + i are w-aligned.
+fn emit_copy_wide_loop(s: &mut cx.Cx, kd: u8, d: u32, ks: u8, sr: u32, i: u32, n: u32, w: u64) {
+    let id = s.out.len();
+    let rc = if w == 4 then regs.B32 else regs.B64;
+    let mut va = vec.Vec::<u32>.new();
+    let mut vb = vec.Vec::<u32>.new();
+    for _ in 0..4usize {
+        va.push(s.r.fresh(rc));
+        vb.push(s.r.fresh(rc));
+    }
+    let p = s.r.fresh(regs.PRED);
+    let next = s.r.fresh(regs.B64);
+    let sp = s.r.fresh(regs.B64);
+    let dp = s.r.fresh(regs.B64);
+    for unroll in [4u64, 1] {
+        let (head, done) = if unroll == 4 then ("$L__CWU_", "$L__CWV_") else ("$L__CWV_", "$L__CWE_");
+        s.emit_space_label(head, id);
+        emit_step_past(s, p, next, i, w * unroll, n);
+        emit_bra_if(s, p, done, id);
+        emit_rrr(s, "add.u64 ", regs.B64, sp, sr, i);
+        emit_rrr(s, "add.u64 ", regs.B64, dp, d, i);
+        for u in 0..unroll {
+            emit_bulk_access(s, true, ks, w, sp, w * u, va[u as usize], vb[u as usize]);
+        }
+        for u in 0..unroll {
+            emit_bulk_access(s, false, kd, w, dp, w * u, va[u as usize], vb[u as usize]);
+        }
+        s.op("mov.u64 ");
+        s.emit_reg(regs.B64, i);
+        s.sep();
+        s.emit_reg(regs.B64, next);
+        s.end();
+        s.emit_space_bra(head, id);
+    }
+    s.emit_space_label("$L__CWE_", id);
+}
+
+fn emit_fill_loops(s: &mut cx.Cx, k: u8, sp: u8, d: u32, b: u32, n: u32, small: bool) {
+    let id = s.out.len();
+    let i = s.r.fresh(regs.B64);
+    s.op("mov.u64 ");
+    s.emit_reg(regs.B64, i);
+    bytes.push_str(&mut s.out, ", 0");
+    s.end();
+    if !small {
+        let p = s.r.fresh(regs.PRED);
+        s.op("setp.lt.u64 ");
+        s.emit_reg(regs.PRED, p);
+        s.sep();
+        s.emit_reg(regs.B64, n);
+        s.sep();
+        bytes.push_u64(&mut s.out, BULK_MIN);
+        s.end();
+        emit_bra_if(s, p, "$L__FBT_", id);
+        let h = s.r.fresh(regs.B64);
+        s.op("neg.s64 ");
+        s.emit_reg(regs.B64, h);
+        s.sep();
+        s.emit_reg(regs.B64, d);
+        s.end();
+        emit_rri(s, "and.b64 ", regs.B64, h, h, 15);
+        emit_fill_byte_loop(s, k, sp, d, b, i, h);
+        let v = s.r.fresh(regs.B32);
+        s.op("cvt.u32.u16 ");
+        s.emit_reg(regs.B32, v);
+        s.sep();
+        s.emit_reg(regs.B16, b);
+        s.end();
+        emit_rri(s, "and.b32 ", regs.B32, v, v, 255);
+        emit_rri(s, "mul.lo.u32 ", regs.B32, v, v, 0x01010101);
+        let next = s.r.fresh(regs.B64);
+        let dp = s.r.fresh(regs.B64);
+        let wid = s.out.len();
+        for unroll in [4u64, 1] {
+            let (head, done) = if unroll == 4 then ("$L__FWU_", "$L__FWV_") else ("$L__FWV_", "$L__FWE_");
+            s.emit_space_label(head, wid);
+            emit_step_past(s, p, next, i, 16 * unroll, n);
+            emit_bra_if(s, p, done, wid);
+            emit_rrr(s, "add.u64 ", regs.B64, dp, d, i);
+            for u in 0..unroll {
+                s.op("st");
+                bytes.push_str(&mut s.out, cx.fixed_suffix(k));
+                bytes.push_str(&mut s.out, ".v4.u32 ");
+                s.emit_ptr_off(dp, 16 * u);
+                bytes.push_str(&mut s.out, ", {");
+                for j in 0..4usize {
+                    if j > 0 { s.sep(); }
+                    s.emit_reg(regs.B32, v);
+                }
+                s.out.push(125);
+                s.end();
+            }
+            s.op("mov.u64 ");
+            s.emit_reg(regs.B64, i);
+            s.sep();
+            s.emit_reg(regs.B64, next);
+            s.end();
+            s.emit_space_bra(head, wid);
+        }
+        s.emit_space_label("$L__FWE_", wid);
+    }
+    s.emit_space_label("$L__FBT_", id);
+    emit_fill_byte_loop(s, k, sp, d, b, i, n);
+}
+
+// Stores the byte b at i..end, leaving i = end.
+fn emit_fill_byte_loop(s: &mut cx.Cx, k: u8, sp: u8, d: u32, b: u32, i: u32, end: u32) {
+    let id = s.out.len();
+    s.emit_space_label("$L__FLH_", id);
+    let p = s.r.fresh(regs.PRED);
+    s.op("setp.ge.u64 ");
+    s.emit_reg(regs.PRED, p);
+    s.sep();
+    s.emit_reg(regs.B64, i);
+    s.sep();
+    s.emit_reg(regs.B64, end);
+    s.end();
+    emit_bra_if(s, p, "$L__FLD_", id);
+    let dp = s.r.fresh(regs.B64);
+    emit_rrr(s, "add.u64 ", regs.B64, dp, d, i);
+    emit_byte_access(s, false, k, sp, dp, b);
+    emit_rri(s, "add.u64 ", regs.B64, i, i, 1);
+    s.emit_space_bra("$L__FLH_", id);
+    s.emit_space_label("$L__FLD_", id);
 }
 
 fn emit_shared_addr_op(s: &mut cx.Cx, op: &str, res: u32, ol: usize, on: usize) {
@@ -2687,6 +2994,14 @@ fn ptx_program_intrinsic(s: &mut cx.Cx, i: usize, res: u32, ty: u32, ol: usize, 
             return true;
         }
         emit_copy_bytes(s, ol);
+        return true;
+    }
+    if nm.eq(mem.str_bytes("fill_bytes")) {
+        if on != 3 {
+            s.fail("fill_bytes: 3 operands");
+            return true;
+        }
+        emit_fill_bytes(s, ol);
         return true;
     }
     if nm.eq(mem.str_bytes("match_any_u32")) && on == 2 && res != cx.NONE {

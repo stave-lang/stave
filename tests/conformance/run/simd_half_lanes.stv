@@ -1,0 +1,148 @@
+//~ CHECK-ONLY
+// f16 and bf16 lanes move as their 2-byte bit patterns (select, permute, split and join, compress and
+// expand, widen, a cast to their own type) and convert to and from f32 and f64 lanes rounding once to
+// nearest even: ties, subnormals, overflow to infinity, NaN, and signed zero. Every result is asserted bit for bit. The x86-64 and AArch64
+// backends have no f16/bf16 lanes, so the suite only checks it; the wasm gate runs it on every wasm32 build.
+import std.debug;
+
+fn h4(x: [u16; 4]) -> f16x4 {
+    return u16x4.load(&x, 0).bitcast::<f16x4>();
+}
+
+fn b4(x: [u16; 4]) -> bf16x4 {
+    return u16x4.load(&x, 0).bitcast::<bf16x4>();
+}
+
+fn f4(x: [u32; 4]) -> f32x4 {
+    return u32x4.load(&x, 0).bitcast::<f32x4>();
+}
+
+fn d2(x: [u64; 2]) -> f64x2 {
+    return u64x2.load(&x, 0).bitcast::<f64x2>();
+}
+
+fn bits_h(v: f16x4) -> [u16; 4] {
+    let mut o: [u16; 4] = [0; 4];
+    v.bitcast::<u16x4>().store(&mut o, 0);
+    return o;
+}
+
+fn bits_b(v: bf16x4) -> [u16; 4] {
+    let mut o: [u16; 4] = [0; 4];
+    v.bitcast::<u16x4>().store(&mut o, 0);
+    return o;
+}
+
+fn bits_f(v: f32x4) -> [u32; 4] {
+    let mut o: [u32; 4] = [0; 4];
+    v.bitcast::<u32x4>().store(&mut o, 0);
+    return o;
+}
+
+fn check16(tag: &str, got: [u16; 4], want: [u16; 4]) {
+    for i in 0..4usize {
+        debug.assert(got[i] == want[i], tag);
+    }
+}
+
+fn check32(tag: &str, got: [u32; 4], want: [u32; 4]) {
+    for i in 0..4usize {
+        debug.assert(got[i] == want[i], tag);
+    }
+}
+
+fn bits_u(v: u16x4) -> [u16; 4] {
+    let mut o: [u16; 4] = [0; 4];
+    v.store(&mut o, 0);
+    return o;
+}
+
+struct Framed {
+    lo: u64,
+    v: f16x4,
+    hi: u64,
+}
+
+fn moves() {
+    let a = h4([0x3c00, 0xc000, 0x3800, 0x7bff]);
+    let b = h4([0x3c00, 0x4000, 0x8000, 0x7c00]);
+    check16("f16x4 select", bits_h(mask16x4.first_n(2).select(a, b)), [0x3c00, 0xc000, 0x8000, 0x7c00]);
+    check16("f16x4 select none", bits_h(mask16x4.none().select(a, b)), [0x3c00, 0x4000, 0x8000, 0x7c00]);
+    let ba = b4([0x3f80, 0xbf80, 0x7fc0, 0x0001]);
+    let bb = b4([0x4000, 0x4040, 0x8000, 0xff80]);
+    check16("bf16x4 select", bits_b(mask16x4.first_n(3).select(ba, bb)), [0x3f80, 0xbf80, 0x7fc0, 0xff80]);
+    // The selected vector lands in a frame home between two sentinels, which must stay intact.
+    let mut f = Framed.{ lo: 0x1111_2222_3333_4444, v: a, hi: 0x5555_6666_7777_8888 };
+    f.v = mask16x4.first_n(1).select(b, a);
+    check16("f16x4 select into field", bits_h(f.v), [0x3c00, 0xc000, 0x3800, 0x7bff]);
+    debug.assert(f.lo == 0x1111_2222_3333_4444 && f.hi == 0x5555_6666_7777_8888, "f16x4 select keeps neighbours");
+    // Lane moves give the bits the same moves give on `u16` lanes.
+    let au = a.bitcast::<u16x4>();
+    check16("f16x4 permute", bits_h(a.permute::<[3, 2, 1, 0]>()), bits_u(au.permute::<[3, 2, 1, 0]>()));
+    check16("f16x4 permute bits", bits_h(a.permute::<[3, 2, 1, 0]>()), [0x7bff, 0x3800, 0xc000, 0x3c00]);
+    let (lo, hi) = a.split();
+    let (ulo, uhi) = au.split();
+    check16("f16x4 split join", bits_h(f16x4.join(hi, lo)), bits_u(u16x4.join(uhi, ulo)));
+    let m = mask16x4.first_n(4) ^ mask16x4.first_n(1);
+    check16("f16x4 compress", bits_h(a.compress(m)), bits_u(au.compress(m)));
+    check16("f16x4 expand", bits_h(a.expand(m)), bits_u(au.expand(m)));
+}
+
+fn to_f32() {
+    // f16 <-> f32 lane casts are class U on x86-64 v2.
+    emulate {
+        // 1, 2^-24 (smallest subnormal), 1023 * 2^-24 (largest subnormal), 65504 (largest finite)
+        check32("f16 -> f32 finite", bits_f(h4([0x3c00, 0x0001, 0x03ff, 0x7bff]) as f32x4), [0x3f80_0000, 0x3380_0000, 0x387f_c000, 0x477f_e000]);
+        check32("f16 -> f32 special", bits_f(h4([0xfc00, 0x7e01, 0x8000, 0x0400]) as f32x4), [0xff80_0000, 0x7fc0_0000, 0x8000_0000, 0x3880_0000]);
+        check32("bf16 -> f32", bits_f(b4([0x3f80, 0x7f81, 0x0001, 0xff80]) as f32x4), [0x3f80_0000, 0x7fc0_0000, 0x0001_0000, 0xff80_0000]);
+        let w = u16x8.load(&[0x3c00u16, 0x4000, 0x4200, 0x4400, 0xbc00, 0x0001, 0x7c00, 0xfe00], 0).bitcast::<f16x8>();
+        check32("f16x8 widen_lo", bits_f(w.widen_lo()), [0x3f80_0000, 0x4000_0000, 0x4040_0000, 0x4080_0000]);
+        check32("f16x8 widen_hi", bits_f(w.widen_hi()), [0xbf80_0000, 0x3380_0000, 0x7f80_0000, 0xffc0_0000]);
+        let d = u16x2.load(&[0x3c00u16, 0x0001], 0).bitcast::<f16x2>() as f64x2;
+        let mut o: [u64; 2] = [0; 2];
+        d.bitcast::<u64x2>().store(&mut o, 0);
+        debug.assert(o[0] == 0x3ff0_0000_0000_0000 && o[1] == 0x3e70_0000_0000_0000, "f16 -> f64");
+    }
+}
+
+fn to_half() {
+    // f16 <-> f32 lane casts are class U on x86-64 v2.
+    emulate {
+        // 1, -2, 65504, 65520 (the tie above the largest finite rounds to even: infinity)
+        check16("f32 -> f16 range", bits_h(f4([0x3f80_0000, 0xc000_0000, 0x477f_e000, 0x477f_f000]) as~ f16x4), [0x3c00, 0xc000, 0x7bff, 0x7c00]);
+        // 1 + 2^-11 (tie, to even), 1 + 3 * 2^-11 (tie, to even), just above 1 + 2^-11, 65519.996
+        check16("f32 -> f16 ties", bits_h(f4([0x3f80_1000, 0x3f80_3000, 0x3f80_1001, 0x477f_efff]) as~ f16x4), [0x3c00, 0x3c02, 0x3c01, 0x7bff]);
+        // 2^-25 (tie with 0), 3 * 2^-25 (tie, to 2), 2^-14 - 2^-25 (tie, to the smallest normal), 1e-8
+        check16("f32 -> f16 subnormal", bits_h(f4([0x3300_0000, 0x33c0_0000, 0x387f_e000, 0x322b_cc77]) as~ f16x4), [0x0000, 0x0002, 0x0400, 0x0000]);
+        check16("f32 -> f16 special", bits_h(f4([0x7f80_0000, 0xff80_0000, 0x7fa0_0000, 0x8000_0000]) as~ f16x4), [0x7c00, 0xfc00, 0x7e00, 0x8000]);
+        check16("f32 -> bf16 ties", bits_b(f4([0x3f80_8000, 0x3f81_8000, 0x3f80_8001, 0x7f7f_ffff]) as~ bf16x4), [0x3f80, 0x3f82, 0x3f81, 0x7f80]);
+        check16("f32 -> bf16 special", bits_b(f4([0x7fa0_0000, 0xff80_0001, 0x0000_8000, 0x0001_8000]) as~ bf16x4), [0x7fc0, 0xffc0, 0x0000, 0x0002]);
+        // Just above a tie: rounding f64 to f32 to nearest first would land on the tie and round down.
+        let h = d2([0x3ff0_0200_0000_1000, 0xc0ef_fe00_0000_0000]) as~ f16x2;
+        let mut o: [u16; 2] = [0; 2];
+        h.bitcast::<u16x2>().store(&mut o, 0);
+        debug.assert(o[0] == 0x3c01 && o[1] == 0xfc00, "f64 -> f16 rounds once");
+        let b = d2([0x3ff0_1000_0000_1000, 0x7ff8_0000_0000_0000]) as~ bf16x2;
+        b.bitcast::<u16x2>().store(&mut o, 0);
+        debug.assert(o[0] == 0x3f81 && o[1] == 0x7fc0, "f64 -> bf16 rounds once");
+    }
+}
+
+fn identity() {
+    // A cast to its own type is a bit copy: signaling NaNs and NaN payloads pass unchanged.
+    let want: [u16; 8] = [0x7c01, 0x7e01, 0xfd55, 0x8000, 0x0001, 0x3c00, 0xfc00, 0x7bff];
+    let a = u16x8.load(&want, 0).bitcast::<f16x8>();
+    let mut o: [u16; 8] = [0; 8];
+    (a as~ f16x8).bitcast::<u16x8>().store(&mut o, 0);
+    for i in 0..8usize {
+        debug.assert(o[i] == want[i], "f16x8 as~ f16x8");
+    }
+    check16("bf16x4 as~ bf16x4", bits_b(b4([0x7f81, 0xffc1, 0x8000, 0x0001]) as~ bf16x4), [0x7f81, 0xffc1, 0x8000, 0x0001]);
+}
+
+fn main() {
+    moves();
+    identity();
+    to_f32();
+    to_half();
+}

@@ -50,6 +50,7 @@ pub const SYS_PIPE2: usize = 41;
 pub const SYS_DUP3: usize = 42;
 pub const SYS_CHDIR: usize = 43;
 pub const SYS_PPOLL: usize = 44;
+pub const SYS_UTIMENSAT: usize = 45;
 
 pub const EPERM: isize = 1;
 pub const ENOENT: isize = 2;
@@ -76,10 +77,18 @@ pub const O_TRUNC: u32 = 512;
 pub const O_CLOEXEC: u32 = 524288;
 pub const O_PATH: u32 = 2097152;
 pub const AT_REMOVEDIR: u32 = 512;
+pub const AT_SYMLINK_NOFOLLOW: u32 = 256;
 pub const O_NONBLOCK: u32 = 2048;
+pub const O_NOFOLLOW: u32 = 131072;
 
 pub const STAT_SIZE: usize = 144;
 pub const STAT_MODE_OFF: usize = 24;
+pub const STAT_UID_OFF: usize = 28;
+pub const STAT_DEV_OFF: usize = 0;
+pub const STAT_INO_OFF: usize = 8;
+pub const STAT_SIZE_OFF: usize = 48;
+pub const STAT_MTIME_OFF: usize = 88;
+pub const STAT_CTIME_OFF: usize = 104;
 pub const S_IFMT: u32 = 61440;
 pub const S_IFDIR: u32 = 16384;
 pub const S_IFREG: u32 = 32768;
@@ -177,6 +186,11 @@ pub fn close(fd: i32) -> isize {
 pub unsafe("st points to a writable buffer of at least 144 bytes")
 fn fstat(fd: i32, st: *mut u8) -> isize {
     return -ENOSYS;
+}
+
+// `fstat` always fails here, so no time is ever read.
+pub fn stat_time_ns(st: &[u8], off: usize) -> u64 {
+    return 0;
 }
 
 pub fn lseek(fd: i32, off: i64, whence: i32) -> isize {
@@ -337,6 +351,11 @@ fn memfd_create(name: *const u8, flags: u32) -> isize {
 
 pub unsafe("fds..fds+8n is writable; ts is null or two readable i64 words")
 fn ppoll(fds: *mut u8, n: usize, ts: *const i64) -> isize {
+    return -ENOSYS;
+}
+
+pub unsafe("path points to a NUL-terminated byte string")
+fn utimensat_now(dirfd: i32, path: *const u8, flags: u32) -> isize {
     return -ENOSYS;
 }
 

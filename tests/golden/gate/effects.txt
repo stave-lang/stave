@@ -746,6 +746,15 @@ src/main.stv:153:4: main.trace_leaf: none
 src/main.stv:158:4: main.trace_via: none
 src/main.stv:163:4: main.check_proc_and_env: alloc trap io block
 src/main.stv:262:4: main.main: alloc trap io block
+=== conformance/std/io_metadata exit 0
+src/main.stv:14:4: main.kind_text: none
+src/main.stv:22:4: main.say_err: alloc trap io block
+src/main.stv:33:4: main.scratch: alloc trap
+src/main.stv:42:4: main.show: alloc trap io block
+src/main.stv:59:4: main.show_read: alloc trap io block
+src/main.stv:71:4: main.say: alloc trap io block
+src/main.stv:79:4: main.names: alloc trap io block
+src/main.stv:86:4: main.main: alloc trap io block
 === conformance/std/thread_guard_overflow exit 0
 src/main.stv:6:8: main.deep: trap rec
 src/main.stv:11:4: main.main: alloc trap rec io block
@@ -997,7 +1006,7 @@ src/main.stv:52:16: error[E0106]: struct `Gen` has a private field: its pattern 
   fix: take `Gen` apart inside `shapes` (a `pub` fn there), or use its methods outside it
 src/main.stv:58:13: error[E0106]: struct `Vec` has a private field: its pattern outside module `std.vec` is not allowed
   src/main.stv:58:13: `Vec` cannot be taken apart outside `std.vec`
-  <ROOT>/std/vec.stv:41:5: field declared here without `pub`
+  <ROOT>/std/vec.stv:42:5: field declared here without `pub`
   fix: take `Vec` apart inside `std.vec` (a `pub` fn there), or use its methods outside it
 src/main.stv:63:16: error[E0106]: struct `Mixed` has a private field: its pattern outside module `shapes` is not allowed
   src/main.stv:63:16: `Mixed` cannot be taken apart outside `shapes`
@@ -5948,7 +5957,7 @@ neg_generic_needs.stv:47:29: error[E0704]: `main.swap_via` at type argument `f32
   fix: add `needs(avx2)` to the caller, or reach `main.swap_via` through a `dispatch` function
 neg_generic_needs.stv:48:30: error[E0704]: `std.vec.Vec.new` at type argument `f32x8` needs `avx2`, which the caller does not have
   neg_generic_needs.stv:48:30: this use needs `avx2`
-  <ROOT>/std/vec.stv:101:12: declared here: at `f32x8` it drops a vector by value, so it inherits `avx2`
+  <ROOT>/std/vec.stv:107:12: declared here: at `f32x8` it drops a vector by value, so it inherits `avx2`
   fix: add `needs(avx2)` to the caller, or reach `std.vec.Vec.new` through a `dispatch` function
 neg_generic_needs.stv:55:24: error[E0704]: `main.id` at type argument `f32x16` needs `avx512bw, avx512vl, avx512dq, avx512cd`, which the caller does not have
   neg_generic_needs.stv:55:24: this use needs `avx512bw, avx512vl, avx512dq, avx512cd`
@@ -6332,7 +6341,7 @@ alloc_drop_neg.stv:9:4: main.main: alloc trap
 -- stderr --
 alloc_drop_neg.stv:6:31: error[E1401]: `main.g` denies `alloc`, but it reaches `runtime.alloc.free`, which frees memory
   alloc_drop_neg.stv:6:31: `main.g` must not have `alloc`
-  <ROOT>/std/vec.stv:399:23: call on the way
+  <ROOT>/std/vec.stv:462:23: call on the way
   alloc_drop_neg.stv:6:6: drop on the way
   alloc_drop_neg.stv:6:6: drop on the way
   fix: remove `alloc` from the deny clause, or change the calls so that `runtime.alloc.free` is not reached
@@ -6345,10 +6354,10 @@ alloc_neg.stv:10:36: error[E1401]: `main.g` denies `alloc`, but it reaches `runt
   alloc_neg.stv:10:36: `main.g` must not have `alloc`
   alloc_neg.stv:11:5: call on the way
   alloc_neg.stv:7:7: call on the way
-  <ROOT>/std/vec.stv:158:40: call on the way
-  <ROOT>/std/vec.stv:133:17: call on the way
-  <ROOT>/std/vec.stv:142:54: call on the way
-  <ROOT>/std/vec.stv:150:45: call on the way
+  <ROOT>/std/vec.stv:164:40: call on the way
+  <ROOT>/std/vec.stv:139:17: call on the way
+  <ROOT>/std/vec.stv:148:54: call on the way
+  <ROOT>/std/vec.stv:156:45: call on the way
   fix: remove `alloc` from the deny clause, or change the calls so that `runtime.alloc.try_alloc` is not reached
 === conformance/effects/alloc_neg_rec_vec.stv exit 1
 alloc_neg_rec_vec.stv:6:4: main.h: alloc trap
@@ -6360,10 +6369,10 @@ alloc_neg_rec_vec.stv:10:36: error[E1401]: `main.g` denies `alloc`, but it reach
   alloc_neg_rec_vec.stv:10:36: `main.g` must not have `alloc`
   alloc_neg_rec_vec.stv:11:5: call on the way
   alloc_neg_rec_vec.stv:7:7: call on the way
-  <ROOT>/std/vec.stv:158:40: call on the way
-  <ROOT>/std/vec.stv:133:17: call on the way
-  <ROOT>/std/vec.stv:142:54: call on the way
-  <ROOT>/std/vec.stv:150:45: call on the way
+  <ROOT>/std/vec.stv:164:40: call on the way
+  <ROOT>/std/vec.stv:139:17: call on the way
+  <ROOT>/std/vec.stv:148:54: call on the way
+  <ROOT>/std/vec.stv:156:45: call on the way
   fix: remove `alloc` from the deny clause, or change the calls so that `runtime.alloc.try_alloc` is not reached
 === conformance/effects/alloc_ok.stv exit 0
 alloc_ok.stv:3:4: main.h: none
@@ -6440,8 +6449,8 @@ call_forms_edges.stv:82:24: error[E1401]: `main.binary_op` denies `io`, but it r
   call_forms_edges.stv:8:8: call on the way
   <ROOT>/std/io.stv:66:13: call on the way
   <ROOT>/std/io.stv:80:56: call on the way
-  <ROOT>/runtime/os.stv:188:101: call on the way
-  <ROOT>/runtime/x86_64/sys.stv:172:166: `runtime_x86_64.sys.sc3` makes a system call here
+  <ROOT>/runtime/os.stv:201:101: call on the way
+  <ROOT>/runtime/x86_64/sys.stv:179:166: `runtime_x86_64.sys.sc3` makes a system call here
   fix: remove `io` from the deny clause, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 call_forms_edges.stv:86:23: error[E1401]: `main.unary_op` denies `io`, but it reaches `runtime_x86_64.sys.sc3`, which makes a system call
   call_forms_edges.stv:86:23: `main.unary_op` must not have `io`
@@ -6450,8 +6459,8 @@ call_forms_edges.stv:86:23: error[E1401]: `main.unary_op` denies `io`, but it re
   call_forms_edges.stv:8:8: call on the way
   <ROOT>/std/io.stv:66:13: call on the way
   <ROOT>/std/io.stv:80:56: call on the way
-  <ROOT>/runtime/os.stv:188:101: call on the way
-  <ROOT>/runtime/x86_64/sys.stv:172:166: `runtime_x86_64.sys.sc3` makes a system call here
+  <ROOT>/runtime/os.stv:201:101: call on the way
+  <ROOT>/runtime/x86_64/sys.stv:179:166: `runtime_x86_64.sys.sc3` makes a system call here
   fix: remove `io` from the deny clause, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 call_forms_edges.stv:90:30: error[E1401]: `main.compound_assign` denies `io`, but it reaches `runtime_x86_64.sys.sc3`, which makes a system call
   call_forms_edges.stv:90:30: `main.compound_assign` must not have `io`
@@ -6460,8 +6469,8 @@ call_forms_edges.stv:90:30: error[E1401]: `main.compound_assign` denies `io`, bu
   call_forms_edges.stv:8:8: call on the way
   <ROOT>/std/io.stv:66:13: call on the way
   <ROOT>/std/io.stv:80:56: call on the way
-  <ROOT>/runtime/os.stv:188:101: call on the way
-  <ROOT>/runtime/x86_64/sys.stv:172:166: `runtime_x86_64.sys.sc3` makes a system call here
+  <ROOT>/runtime/os.stv:201:101: call on the way
+  <ROOT>/runtime/x86_64/sys.stv:179:166: `runtime_x86_64.sys.sc3` makes a system call here
   fix: remove `io` from the deny clause, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 call_forms_edges.stv:95:21: error[E1401]: `main.method` denies `io`, but it reaches `runtime_x86_64.sys.sc3`, which makes a system call
   call_forms_edges.stv:95:21: `main.method` must not have `io`
@@ -6470,8 +6479,8 @@ call_forms_edges.stv:95:21: error[E1401]: `main.method` denies `io`, but it reac
   call_forms_edges.stv:8:8: call on the way
   <ROOT>/std/io.stv:66:13: call on the way
   <ROOT>/std/io.stv:80:56: call on the way
-  <ROOT>/runtime/os.stv:188:101: call on the way
-  <ROOT>/runtime/x86_64/sys.stv:172:166: `runtime_x86_64.sys.sc3` makes a system call here
+  <ROOT>/runtime/os.stv:201:101: call on the way
+  <ROOT>/runtime/x86_64/sys.stv:179:166: `runtime_x86_64.sys.sc3` makes a system call here
   fix: remove `io` from the deny clause, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 call_forms_edges.stv:100:35: error[E1401]: `main.trait_method_by_path` denies `io`, but it reaches `runtime_x86_64.sys.sc3`, which makes a system call
   call_forms_edges.stv:100:35: `main.trait_method_by_path` must not have `io`
@@ -6480,8 +6489,8 @@ call_forms_edges.stv:100:35: error[E1401]: `main.trait_method_by_path` denies `i
   call_forms_edges.stv:8:8: call on the way
   <ROOT>/std/io.stv:66:13: call on the way
   <ROOT>/std/io.stv:80:56: call on the way
-  <ROOT>/runtime/os.stv:188:101: call on the way
-  <ROOT>/runtime/x86_64/sys.stv:172:166: `runtime_x86_64.sys.sc3` makes a system call here
+  <ROOT>/runtime/os.stv:201:101: call on the way
+  <ROOT>/runtime/x86_64/sys.stv:179:166: `runtime_x86_64.sys.sc3` makes a system call here
   fix: remove `io` from the deny clause, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 call_forms_edges.stv:105:30: error[E1401]: `main.fstring_display` denies `io`, but it reaches `runtime_x86_64.sys.sc3`, which makes a system call
   call_forms_edges.stv:105:30: `main.fstring_display` must not have `io`
@@ -6490,8 +6499,8 @@ call_forms_edges.stv:105:30: error[E1401]: `main.fstring_display` denies `io`, b
   call_forms_edges.stv:8:8: call on the way
   <ROOT>/std/io.stv:66:13: call on the way
   <ROOT>/std/io.stv:80:56: call on the way
-  <ROOT>/runtime/os.stv:188:101: call on the way
-  <ROOT>/runtime/x86_64/sys.stv:172:166: `runtime_x86_64.sys.sc3` makes a system call here
+  <ROOT>/runtime/os.stv:201:101: call on the way
+  <ROOT>/runtime/x86_64/sys.stv:179:166: `runtime_x86_64.sys.sc3` makes a system call here
   fix: remove `io` from the deny clause, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 call_forms_edges.stv:110:24: error[E1401]: `main.drop_impl` denies `io`, but it reaches `runtime_x86_64.sys.sc3`, which makes a system call
   call_forms_edges.stv:110:24: `main.drop_impl` must not have `io`
@@ -6499,10 +6508,10 @@ call_forms_edges.stv:110:24: error[E1401]: `main.drop_impl` denies `io`, but it 
   call_forms_edges.stv:8:8: call on the way
   <ROOT>/std/io.stv:66:13: call on the way
   <ROOT>/std/io.stv:80:56: call on the way
-  <ROOT>/runtime/os.stv:188:101: call on the way
+  <ROOT>/runtime/os.stv:201:101: call on the way
   call_forms_edges.stv:111:9: drop on the way
   call_forms_edges.stv:111:9: drop on the way
-  <ROOT>/runtime/x86_64/sys.stv:172:166: `runtime_x86_64.sys.sc3` makes a system call here
+  <ROOT>/runtime/x86_64/sys.stv:179:166: `runtime_x86_64.sys.sc3` makes a system call here
   fix: remove `io` from the deny clause, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 call_forms_edges.stv:114:23: error[E1401]: `main.for_next` denies `io`, but it reaches `runtime_x86_64.sys.sc3`, which makes a system call
   call_forms_edges.stv:114:23: `main.for_next` must not have `io`
@@ -6511,8 +6520,8 @@ call_forms_edges.stv:114:23: error[E1401]: `main.for_next` denies `io`, but it r
   call_forms_edges.stv:8:8: call on the way
   <ROOT>/std/io.stv:66:13: call on the way
   <ROOT>/std/io.stv:80:56: call on the way
-  <ROOT>/runtime/os.stv:188:101: call on the way
-  <ROOT>/runtime/x86_64/sys.stv:172:166: `runtime_x86_64.sys.sc3` makes a system call here
+  <ROOT>/runtime/os.stv:201:101: call on the way
+  <ROOT>/runtime/x86_64/sys.stv:179:166: `runtime_x86_64.sys.sc3` makes a system call here
   fix: remove `io` from the deny clause, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 call_forms_edges.stv:119:28: error[E1401]: `main.fn_value_call` denies `io`, but it reaches `runtime_x86_64.sys.sc3`, which makes a system call
   call_forms_edges.stv:119:28: `main.fn_value_call` must not have `io`
@@ -6520,8 +6529,8 @@ call_forms_edges.stv:119:28: error[E1401]: `main.fn_value_call` denies `io`, but
   call_forms_edges.stv:8:8: call on the way
   <ROOT>/std/io.stv:66:13: call on the way
   <ROOT>/std/io.stv:80:56: call on the way
-  <ROOT>/runtime/os.stv:188:101: call on the way
-  <ROOT>/runtime/x86_64/sys.stv:172:166: `runtime_x86_64.sys.sc3` makes a system call here
+  <ROOT>/runtime/os.stv:201:101: call on the way
+  <ROOT>/runtime/x86_64/sys.stv:179:166: `runtime_x86_64.sys.sc3` makes a system call here
   fix: remove `io` from the deny clause, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 === conformance/effects/const_cond_bounds_neg.stv exit 1
 const_cond_bounds_neg.stv:9:4: main.g<String>: trap
@@ -6598,8 +6607,8 @@ const_cond_not_constant_neg.stv:52:48: error[E1401]: `main.by_and` denies `trap`
 const_cond_not_constant_neg.stv:59:58: error[E1401]: `main.clear_strings` denies `trap`, but it reaches `std.vec.Vec.truncate<String>`, which may trap
   const_cond_not_constant_neg.stv:59:58: `main.clear_strings` must not have `trap`
   const_cond_not_constant_neg.stv:60:7: call on the way
-  <ROOT>/std/vec.stv:215:14: call on the way
-  <ROOT>/std/vec.stv:224:37: `std.vec.Vec.truncate<String>` may trap here
+  <ROOT>/std/vec.stv:221:14: call on the way
+  <ROOT>/std/vec.stv:230:37: `std.vec.Vec.truncate<String>` may trap here
   fix: remove `trap` from the deny clause, or change the calls so that `std.vec.Vec.truncate<String>` is not reached
 === conformance/effects/contract_always_fails.stv exit 1
 contract_always_fails.stv:9:4: main.contradict: none
@@ -6857,8 +6866,8 @@ contract_impure.stv:39:23: error[E0211]: `main.log` cannot be called in a contra
   contract_impure.stv:10:8: call on the way
   <ROOT>/std/io.stv:66:13: call on the way
   <ROOT>/std/io.stv:80:56: call on the way
-  <ROOT>/runtime/os.stv:188:101: call on the way
-  <ROOT>/runtime/x86_64/sys.stv:172:166: `runtime_x86_64.sys.sc3` makes a system call here
+  <ROOT>/runtime/os.stv:201:101: call on the way
+  <ROOT>/runtime/x86_64/sys.stv:179:166: `runtime_x86_64.sys.sc3` makes a system call here
   fix: call only fns without `io`, `lock`, or `block` in `requires`/`ensures`; move this check into the body
 contract_impure.stv:41:29: error[E0211]: `main.logs` cannot be called in a contract: it has `block`, as it reaches `runtime.os.write`, which may wait on a file descriptor
   contract_impure.stv:41:29: called in a contract here
@@ -6873,8 +6882,8 @@ contract_impure.stv:41:29: error[E0211]: `main.logs` cannot be called in a contr
   contract_impure.stv:10:8: call on the way
   <ROOT>/std/io.stv:66:13: call on the way
   <ROOT>/std/io.stv:80:56: call on the way
-  <ROOT>/runtime/os.stv:188:101: call on the way
-  <ROOT>/runtime/x86_64/sys.stv:172:166: `runtime_x86_64.sys.sc3` makes a system call here
+  <ROOT>/runtime/os.stv:201:101: call on the way
+  <ROOT>/runtime/x86_64/sys.stv:179:166: `runtime_x86_64.sys.sc3` makes a system call here
   fix: call only fns without `io`, `lock`, or `block` in `requires`/`ensures`; move this check into the body
 contract_impure.stv:44:23: error[E0211]: `main.locked` cannot be called in a contract: it has `lock`, as it reaches `runtime.atomic.lock`, which takes a lock
   contract_impure.stv:44:23: called in a contract here
@@ -7040,10 +7049,10 @@ dead_closure_neg.stv:41:60: error[E1401]: `main.dead_alloc` denies `alloc`, but 
   dead_closure_neg.stv:47:12: call on the way
   dead_closure_neg.stv:44:9: call on the way
   dead_closure_neg.stv:17:7: call on the way
-  <ROOT>/std/vec.stv:158:40: call on the way
-  <ROOT>/std/vec.stv:133:17: call on the way
-  <ROOT>/std/vec.stv:142:54: call on the way
-  <ROOT>/std/vec.stv:150:45: call on the way
+  <ROOT>/std/vec.stv:164:40: call on the way
+  <ROOT>/std/vec.stv:139:17: call on the way
+  <ROOT>/std/vec.stv:148:54: call on the way
+  <ROOT>/std/vec.stv:156:45: call on the way
   fix: remove `alloc` from the deny clause, or change the calls so that `runtime.alloc.try_alloc` is not reached
 dead_closure_neg.stv:50:38: error[E1401]: `main.dead_block` denies `block`, but it reaches `runtime.thread.join`, which waits for other threads
   dead_closure_neg.stv:50:38: `main.dead_block` must not have `block`
@@ -7094,8 +7103,8 @@ dead_closure_ok.stv:52:4: main.main: none
 -- stderr --
 drop_impl_clears_kids.stv:11:19: error[E1402]: recursive call cycle `main.N.drop -> std.vec.Vec.clear<N> -> std.vec.Vec.truncate<N> -> drop of N -> main.N.drop`: `main.N.drop` is not a `rec fn`
   drop_impl_clears_kids.stv:11:19: `main.N.drop` calls the next fn of the cycle here
-  <ROOT>/std/vec.stv:215:14: next call of the cycle
-  <ROOT>/std/vec.stv:226:21: next call of the cycle
+  <ROOT>/std/vec.stv:221:14: next call of the cycle
+  <ROOT>/std/vec.stv:232:21: next call of the cycle
   drop_impl_clears_kids.stv:16:9: next call of the cycle
   fix: mark every fn of the recursion `rec fn` (its depth then has no static bound), or rewrite it as a loop
 === conformance/effects/drop_cycles/drop_impl_clears_kids_rec.stv exit 0
@@ -7121,15 +7130,15 @@ drop_impl_remakes_rec.stv:18:4: main.main: trap rec io block
 -- stderr --
 drop_impl_std_instances.stv:13:19: error[E1402]: recursive call cycle `main.T.drop -> std.vec.Vec.truncate<T> -> drop of T -> main.T.drop`: `main.T.drop` is not a `rec fn`
   drop_impl_std_instances.stv:13:19: `main.T.drop` calls the next fn of the cycle here
-  <ROOT>/std/vec.stv:226:21: next call of the cycle
+  <ROOT>/std/vec.stv:232:21: next call of the cycle
   drop_impl_std_instances.stv:28:9: next call of the cycle
   fix: mark every fn of the recursion `rec fn` (its depth then has no static bound), or rewrite it as a loop
 drop_impl_std_instances.stv:23:13: error[E1402]: recursive call cycle `main.M.drop -> drop of Vec<M> -> std.vec.Vec.drop<M> -> std.vec.Vec.clear<M> -> std.vec.Vec.truncate<M> -> drop of M -> main.M.drop`: `main.M.drop` is not a `rec fn`
   drop_impl_std_instances.stv:23:13: `main.M.drop` calls the next fn of the cycle here
   drop_impl_std_instances.stv:30:36: next call of the cycle
-  <ROOT>/std/vec.stv:395:14: next call of the cycle
-  <ROOT>/std/vec.stv:215:14: next call of the cycle
-  <ROOT>/std/vec.stv:226:21: next call of the cycle
+  <ROOT>/std/vec.stv:458:14: next call of the cycle
+  <ROOT>/std/vec.stv:221:14: next call of the cycle
+  <ROOT>/std/vec.stv:232:21: next call of the cycle
   drop_impl_std_instances.stv:30:9: next call of the cycle
   fix: mark every fn of the recursion `rec fn` (its depth then has no static bound), or rewrite it as a loop
 === conformance/effects/drop_cycles/drop_recursive_type.stv exit 0
@@ -7209,46 +7218,46 @@ fn_value_arms_made.stv:33:22: error[E1403]: `main.noisy` cannot be used as a fn 
   fn_value_arms_made.stv:12:8: call on the way
   <ROOT>/std/io.stv:66:13: call on the way
   <ROOT>/std/io.stv:80:56: call on the way
-  <ROOT>/runtime/os.stv:188:101: call on the way
-  <ROOT>/runtime/x86_64/sys.stv:172:166: `runtime_x86_64.sys.sc3` makes a system call here
+  <ROOT>/runtime/os.stv:201:101: call on the way
+  <ROOT>/runtime/x86_64/sys.stv:179:166: `runtime_x86_64.sys.sc3` makes a system call here
   fix: remove `io` from the fn type, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 fn_value_arms_made.stv:38:41: error[E1403]: `main.noisy` cannot be used as a fn value that denies `io`: it reaches `runtime_x86_64.sys.sc3`, which makes a system call
   fn_value_arms_made.stv:38:41: coerced here
   fn_value_arms_made.stv:12:8: call on the way
   <ROOT>/std/io.stv:66:13: call on the way
   <ROOT>/std/io.stv:80:56: call on the way
-  <ROOT>/runtime/os.stv:188:101: call on the way
-  <ROOT>/runtime/x86_64/sys.stv:172:166: `runtime_x86_64.sys.sc3` makes a system call here
+  <ROOT>/runtime/os.stv:201:101: call on the way
+  <ROOT>/runtime/x86_64/sys.stv:179:166: `runtime_x86_64.sys.sc3` makes a system call here
   fix: remove `io` from the fn type, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 fn_value_arms_made.stv:40:21: error[E1403]: `main.grow` cannot be used as a fn value that denies `alloc`: it reaches `runtime.alloc.free`, which frees memory
   fn_value_arms_made.stv:40:21: coerced here
-  <ROOT>/std/vec.stv:399:23: call on the way
+  <ROOT>/std/vec.stv:462:23: call on the way
   fn_value_arms_made.stv:16:9: drop on the way
-  <ROOT>/std/vec.stv:78:13: drop on the way
+  <ROOT>/std/vec.stv:84:13: drop on the way
   fix: remove `alloc` from the fn type, or change the calls so that `runtime.alloc.free` is not reached
 fn_value_arms_made.stv:44:17: error[E1403]: `main.noisy` cannot be used as a fn value that denies `io`: it reaches `runtime_x86_64.sys.sc3`, which makes a system call
   fn_value_arms_made.stv:44:17: coerced here
   fn_value_arms_made.stv:12:8: call on the way
   <ROOT>/std/io.stv:66:13: call on the way
   <ROOT>/std/io.stv:80:56: call on the way
-  <ROOT>/runtime/os.stv:188:101: call on the way
-  <ROOT>/runtime/x86_64/sys.stv:172:166: `runtime_x86_64.sys.sc3` makes a system call here
+  <ROOT>/runtime/os.stv:201:101: call on the way
+  <ROOT>/runtime/x86_64/sys.stv:179:166: `runtime_x86_64.sys.sc3` makes a system call here
   fix: remove `io` from the fn type, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 fn_value_arms_made.stv:48:58: error[E1403]: `main.noisy` cannot be used as a fn value that denies `io`: it reaches `runtime_x86_64.sys.sc3`, which makes a system call
   fn_value_arms_made.stv:48:58: coerced here
   fn_value_arms_made.stv:12:8: call on the way
   <ROOT>/std/io.stv:66:13: call on the way
   <ROOT>/std/io.stv:80:56: call on the way
-  <ROOT>/runtime/os.stv:188:101: call on the way
-  <ROOT>/runtime/x86_64/sys.stv:172:166: `runtime_x86_64.sys.sc3` makes a system call here
+  <ROOT>/runtime/os.stv:201:101: call on the way
+  <ROOT>/runtime/x86_64/sys.stv:179:166: `runtime_x86_64.sys.sc3` makes a system call here
   fix: remove `io` from the fn type, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 fn_value_arms_made.stv:50:42: error[E1403]: `main.main.0` cannot be used as a fn value that denies `io`: it reaches `runtime_x86_64.sys.sc3`, which makes a system call
   fn_value_arms_made.stv:50:42: coerced here
   fn_value_arms_made.stv:50:52: call on the way
   <ROOT>/std/io.stv:66:13: call on the way
   <ROOT>/std/io.stv:80:56: call on the way
-  <ROOT>/runtime/os.stv:188:101: call on the way
-  <ROOT>/runtime/x86_64/sys.stv:172:166: `runtime_x86_64.sys.sc3` makes a system call here
+  <ROOT>/runtime/os.stv:201:101: call on the way
+  <ROOT>/runtime/x86_64/sys.stv:179:166: `runtime_x86_64.sys.sc3` makes a system call here
   fix: remove `io` from the fn type, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 === conformance/effects/fn_value_arms_types.stv exit 1
 -- stderr --
@@ -7308,8 +7317,8 @@ callee_call_chain.stv:18:20: error[E1401]: `main.quiet` denies `io`, but it reac
   callee_call_chain.stv:7:8: call on the way
   <ROOT>/std/io.stv:66:13: call on the way
   <ROOT>/std/io.stv:80:56: call on the way
-  <ROOT>/runtime/os.stv:188:101: call on the way
-  <ROOT>/runtime/x86_64/sys.stv:172:166: `runtime_x86_64.sys.sc3` makes a system call here
+  <ROOT>/runtime/os.stv:201:101: call on the way
+  <ROOT>/runtime/x86_64/sys.stv:179:166: `runtime_x86_64.sys.sc3` makes a system call here
   fix: remove `io` from the deny clause, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 === conformance/effects/fn_value_writes/callee_call_result_contract.stv exit 1
 callee_call_result_contract.stv:7:4: main.bump: none
@@ -7337,8 +7346,8 @@ callee_call_result_io.stv:12:20: error[E1401]: `main.quiet` denies `io`, but it 
   callee_call_result_io.stv:5:8: call on the way
   <ROOT>/std/io.stv:66:13: call on the way
   <ROOT>/std/io.stv:80:56: call on the way
-  <ROOT>/runtime/os.stv:188:101: call on the way
-  <ROOT>/runtime/x86_64/sys.stv:172:166: `runtime_x86_64.sys.sc3` makes a system call here
+  <ROOT>/runtime/os.stv:201:101: call on the way
+  <ROOT>/runtime/x86_64/sys.stv:179:166: `runtime_x86_64.sys.sc3` makes a system call here
   fix: remove `io` from the deny clause, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 === conformance/effects/fn_value_writes/callee_call_result_once.stv exit 1
 -- stderr --
@@ -7384,8 +7393,8 @@ callee_method_result.stv:24:20: error[E1401]: `main.quiet` denies `io`, but it r
   callee_method_result.stv:7:8: call on the way
   <ROOT>/std/io.stv:66:13: call on the way
   <ROOT>/std/io.stv:80:56: call on the way
-  <ROOT>/runtime/os.stv:188:101: call on the way
-  <ROOT>/runtime/x86_64/sys.stv:172:166: `runtime_x86_64.sys.sc3` makes a system call here
+  <ROOT>/runtime/os.stv:201:101: call on the way
+  <ROOT>/runtime/x86_64/sys.stv:179:166: `runtime_x86_64.sys.sc3` makes a system call here
   fix: remove `io` from the deny clause, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 === conformance/effects/fn_value_writes/callee_trait_method_result.stv exit 1
 callee_trait_method_result.stv:4:4: main.nop: none
@@ -7402,8 +7411,8 @@ callee_trait_method_result.stv:28:20: error[E1401]: `main.quiet` denies `io`, bu
   callee_trait_method_result.stv:7:8: call on the way
   <ROOT>/std/io.stv:66:13: call on the way
   <ROOT>/std/io.stv:80:56: call on the way
-  <ROOT>/runtime/os.stv:188:101: call on the way
-  <ROOT>/runtime/x86_64/sys.stv:172:166: `runtime_x86_64.sys.sc3` makes a system call here
+  <ROOT>/runtime/os.stv:201:101: call on the way
+  <ROOT>/runtime/x86_64/sys.stv:179:166: `runtime_x86_64.sys.sc3` makes a system call here
   fix: remove `io` from the deny clause, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 === conformance/effects/fn_value_writes/contract_ptr_store_static.stv exit 1
 contract_ptr_store_static.stv:7:4: main.nop: none
@@ -7431,8 +7440,8 @@ field_ptr_io.stv:14:20: error[E1401]: `main.quiet` denies `io`, but it reaches `
   field_ptr_io.stv:7:8: call on the way
   <ROOT>/std/io.stv:66:13: call on the way
   <ROOT>/std/io.stv:80:56: call on the way
-  <ROOT>/runtime/os.stv:188:101: call on the way
-  <ROOT>/runtime/x86_64/sys.stv:172:166: `runtime_x86_64.sys.sc3` makes a system call here
+  <ROOT>/runtime/os.stv:201:101: call on the way
+  <ROOT>/runtime/x86_64/sys.stv:179:166: `runtime_x86_64.sys.sc3` makes a system call here
   fix: remove `io` from the deny clause, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 === conformance/effects/fn_value_writes/field_receiver_trait.stv exit 1
 field_receiver_trait.stv:5:4: main.nop: none
@@ -7448,8 +7457,8 @@ field_receiver_trait.stv:25:20: error[E1401]: `main.quiet` denies `io`, but it r
   field_receiver_trait.stv:8:8: call on the way
   <ROOT>/std/io.stv:66:13: call on the way
   <ROOT>/std/io.stv:80:56: call on the way
-  <ROOT>/runtime/os.stv:188:101: call on the way
-  <ROOT>/runtime/x86_64/sys.stv:172:166: `runtime_x86_64.sys.sc3` makes a system call here
+  <ROOT>/runtime/os.stv:201:101: call on the way
+  <ROOT>/runtime/x86_64/sys.stv:179:166: `runtime_x86_64.sys.sc3` makes a system call here
   fix: remove `io` from the deny clause, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 === conformance/effects/fn_value_writes/generic_trait_caller_effects.stv exit 1
 generic_trait_caller_effects.stv:15:8: main.Invoker.apply: alloc trap lock unsafe io block
@@ -7480,7 +7489,7 @@ generic_trait_caller_effects.stv:63:25: error[E1401]: `main.deny_alloc` denies `
   generic_trait_caller_effects.stv:64:5: call on the way
   generic_trait_caller_effects.stv:25:7: call on the way
   generic_trait_caller_effects.stv:16:9: call on the way
-  <ROOT>/std/vec.stv:399:23: call on the way
+  <ROOT>/std/vec.stv:462:23: call on the way
   generic_trait_caller_effects.stv:31:9: drop on the way
   generic_trait_caller_effects.stv:31:9: drop on the way
   fix: remove `alloc` from the deny clause, or change the calls so that `runtime.alloc.free` is not reached
@@ -7492,8 +7501,8 @@ generic_trait_caller_effects.stv:67:22: error[E1401]: `main.deny_io` denies `io`
   generic_trait_caller_effects.stv:36:8: call on the way
   <ROOT>/std/io.stv:66:13: call on the way
   <ROOT>/std/io.stv:80:56: call on the way
-  <ROOT>/runtime/os.stv:188:101: call on the way
-  <ROOT>/runtime/x86_64/sys.stv:172:166: `runtime_x86_64.sys.sc3` makes a system call here
+  <ROOT>/runtime/os.stv:201:101: call on the way
+  <ROOT>/runtime/x86_64/sys.stv:179:166: `runtime_x86_64.sys.sc3` makes a system call here
   fix: remove `io` from the deny clause, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 generic_trait_caller_effects.stv:71:24: error[E1401]: `main.deny_trap` denies `trap`, but it reaches `main.do_trap`, which may trap
   generic_trait_caller_effects.stv:71:24: `main.deny_trap` must not have `trap`
@@ -7532,8 +7541,8 @@ generic_trait_caller_effects.stv:88:32: error[E1403]: `main.coerce_bad.0` cannot
   generic_trait_caller_effects.stv:36:8: call on the way
   <ROOT>/std/io.stv:66:13: call on the way
   <ROOT>/std/io.stv:80:56: call on the way
-  <ROOT>/runtime/os.stv:188:101: call on the way
-  <ROOT>/runtime/x86_64/sys.stv:172:166: `runtime_x86_64.sys.sc3` makes a system call here
+  <ROOT>/runtime/os.stv:201:101: call on the way
+  <ROOT>/runtime/x86_64/sys.stv:179:166: `runtime_x86_64.sys.sc3` makes a system call here
   fix: remove `io` from the fn type, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 === conformance/effects/fn_value_writes/generic_trait_caller_ok.stv exit 0
 generic_trait_caller_ok.stv:14:8: main.Invoker.apply: none
@@ -7588,8 +7597,8 @@ helper_field_receiver_trait.stv:29:20: error[E1401]: `main.quiet` denies `io`, b
   helper_field_receiver_trait.stv:8:8: call on the way
   <ROOT>/std/io.stv:66:13: call on the way
   <ROOT>/std/io.stv:80:56: call on the way
-  <ROOT>/runtime/os.stv:188:101: call on the way
-  <ROOT>/runtime/x86_64/sys.stv:172:166: `runtime_x86_64.sys.sc3` makes a system call here
+  <ROOT>/runtime/os.stv:201:101: call on the way
+  <ROOT>/runtime/x86_64/sys.stv:179:166: `runtime_x86_64.sys.sc3` makes a system call here
   fix: remove `io` from the deny clause, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 === conformance/effects/fn_value_writes/helper_ptr_store.stv exit 1
 helper_ptr_store.stv:5:4: main.cheap: none
@@ -7602,7 +7611,7 @@ helper_ptr_store.stv:16:28: error[E1401]: `main.work` denies `alloc`, but it rea
   helper_ptr_store.stv:16:28: `main.work` must not have `alloc`
   helper_ptr_store.stv:19:12: call on the way
   helper_ptr_store.stv:14:38: call on the way
-  <ROOT>/std/vec.stv:399:23: call on the way
+  <ROOT>/std/vec.stv:462:23: call on the way
   helper_ptr_store.stv:8:9: drop on the way
   helper_ptr_store.stv:8:9: drop on the way
   fix: remove `alloc` from the deny clause, or change the calls so that `runtime.alloc.free` is not reached
@@ -7655,8 +7664,8 @@ op_assign_field_io.stv:29:20: error[E1401]: `main.quiet` denies `io`, but it rea
   op_assign_field_io.stv:26:8: call on the way
   <ROOT>/std/io.stv:66:13: call on the way
   <ROOT>/std/io.stv:80:56: call on the way
-  <ROOT>/runtime/os.stv:188:101: call on the way
-  <ROOT>/runtime/x86_64/sys.stv:172:166: `runtime_x86_64.sys.sc3` makes a system call here
+  <ROOT>/runtime/os.stv:201:101: call on the way
+  <ROOT>/runtime/x86_64/sys.stv:179:166: `runtime_x86_64.sys.sc3` makes a system call here
   fix: remove `io` from the deny clause, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 === conformance/effects/fn_value_writes/op_assign_io.stv exit 1
 op_assign_io.stv:13:8: main.H.add: trap io block
@@ -7672,8 +7681,8 @@ op_assign_io.stv:26:20: error[E1401]: `main.quiet` denies `io`, but it reaches `
   op_assign_io.stv:23:8: call on the way
   <ROOT>/std/io.stv:66:13: call on the way
   <ROOT>/std/io.stv:80:56: call on the way
-  <ROOT>/runtime/os.stv:188:101: call on the way
-  <ROOT>/runtime/x86_64/sys.stv:172:166: `runtime_x86_64.sys.sc3` makes a system call here
+  <ROOT>/runtime/os.stv:201:101: call on the way
+  <ROOT>/runtime/x86_64/sys.stv:179:166: `runtime_x86_64.sys.sc3` makes a system call here
   fix: remove `io` from the deny clause, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 === conformance/effects/fn_value_writes/op_assign_lock.stv exit 1
 op_assign_lock.stv:15:8: main.H.mul: lock
@@ -7722,8 +7731,8 @@ op_param_closure_io.stv:25:20: error[E1401]: `main.quiet` denies `io`, but it re
   op_param_closure_io.stv:14:8: call on the way
   <ROOT>/std/io.stv:66:13: call on the way
   <ROOT>/std/io.stv:80:56: call on the way
-  <ROOT>/runtime/os.stv:188:101: call on the way
-  <ROOT>/runtime/x86_64/sys.stv:172:166: `runtime_x86_64.sys.sc3` makes a system call here
+  <ROOT>/runtime/os.stv:201:101: call on the way
+  <ROOT>/runtime/x86_64/sys.stv:179:166: `runtime_x86_64.sys.sc3` makes a system call here
   fix: remove `io` from the deny clause, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 === conformance/effects/fn_value_writes/op_param_compound_io.stv exit 1
 op_param_compound_io.stv:13:8: main.H.add: trap io block
@@ -7739,8 +7748,8 @@ op_param_compound_io.stv:26:20: error[E1401]: `main.quiet` denies `io`, but it r
   op_param_compound_io.stv:23:8: call on the way
   <ROOT>/std/io.stv:66:13: call on the way
   <ROOT>/std/io.stv:80:56: call on the way
-  <ROOT>/runtime/os.stv:188:101: call on the way
-  <ROOT>/runtime/x86_64/sys.stv:172:166: `runtime_x86_64.sys.sc3` makes a system call here
+  <ROOT>/runtime/os.stv:201:101: call on the way
+  <ROOT>/runtime/x86_64/sys.stv:179:166: `runtime_x86_64.sys.sc3` makes a system call here
   fix: remove `io` from the deny clause, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 === conformance/effects/fn_value_writes/op_param_contract.stv exit 1
 op_param_contract.stv:13:4: main.nop: none
@@ -7771,8 +7780,8 @@ op_param_generic_field_io.stv:26:20: error[E1401]: `main.quiet` denies `io`, but
   op_param_generic_field_io.stv:23:8: call on the way
   <ROOT>/std/io.stv:66:13: call on the way
   <ROOT>/std/io.stv:80:56: call on the way
-  <ROOT>/runtime/os.stv:188:101: call on the way
-  <ROOT>/runtime/x86_64/sys.stv:172:166: `runtime_x86_64.sys.sc3` makes a system call here
+  <ROOT>/runtime/os.stv:201:101: call on the way
+  <ROOT>/runtime/x86_64/sys.stv:179:166: `runtime_x86_64.sys.sc3` makes a system call here
   fix: remove `io` from the deny clause, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 === conformance/effects/fn_value_writes/op_param_generic_io.stv exit 1
 op_param_generic_io.stv:11:4: main.nop: none
@@ -7790,8 +7799,8 @@ op_param_generic_io.stv:29:20: error[E1401]: `main.quiet` denies `io`, but it re
   op_param_generic_io.stv:14:8: call on the way
   <ROOT>/std/io.stv:66:13: call on the way
   <ROOT>/std/io.stv:80:56: call on the way
-  <ROOT>/runtime/os.stv:188:101: call on the way
-  <ROOT>/runtime/x86_64/sys.stv:172:166: `runtime_x86_64.sys.sc3` makes a system call here
+  <ROOT>/runtime/os.stv:201:101: call on the way
+  <ROOT>/runtime/x86_64/sys.stv:179:166: `runtime_x86_64.sys.sc3` makes a system call here
   fix: remove `io` from the deny clause, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 === conformance/effects/fn_value_writes/op_param_mul_assign_io.stv exit 1
 op_param_mul_assign_io.stv:11:4: main.nop: none
@@ -7807,8 +7816,8 @@ op_param_mul_assign_io.stv:25:20: error[E1401]: `main.quiet` denies `io`, but it
   op_param_mul_assign_io.stv:14:8: call on the way
   <ROOT>/std/io.stv:66:13: call on the way
   <ROOT>/std/io.stv:80:56: call on the way
-  <ROOT>/runtime/os.stv:188:101: call on the way
-  <ROOT>/runtime/x86_64/sys.stv:172:166: `runtime_x86_64.sys.sc3` makes a system call here
+  <ROOT>/runtime/os.stv:201:101: call on the way
+  <ROOT>/runtime/x86_64/sys.stv:179:166: `runtime_x86_64.sys.sc3` makes a system call here
   fix: remove `io` from the deny clause, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 === conformance/effects/fn_value_writes/op_param_once.stv exit 1
 -- stderr --
@@ -7850,8 +7859,8 @@ op_param_rhs_io.stv:26:20: error[E1401]: `main.quiet` denies `io`, but it reache
   op_param_rhs_io.stv:23:8: call on the way
   <ROOT>/std/io.stv:66:13: call on the way
   <ROOT>/std/io.stv:80:56: call on the way
-  <ROOT>/runtime/os.stv:188:101: call on the way
-  <ROOT>/runtime/x86_64/sys.stv:172:166: `runtime_x86_64.sys.sc3` makes a system call here
+  <ROOT>/runtime/os.stv:201:101: call on the way
+  <ROOT>/runtime/x86_64/sys.stv:179:166: `runtime_x86_64.sys.sc3` makes a system call here
   fix: remove `io` from the deny clause, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 === conformance/effects/fn_value_writes/op_param_stack.stv exit 0
 op_param_stack.stv:13:8: main.H.add: trap
@@ -7873,7 +7882,7 @@ ptr_store_alloc.stv:14:28: error[E1401]: `main.work` denies `alloc`, but it reac
   ptr_store_alloc.stv:14:28: `main.work` must not have `alloc`
   ptr_store_alloc.stv:18:12: call on the way
   ptr_store_alloc.stv:17:10: call on the way
-  <ROOT>/std/vec.stv:399:23: call on the way
+  <ROOT>/std/vec.stv:462:23: call on the way
   ptr_store_alloc.stv:8:9: drop on the way
   ptr_store_alloc.stv:8:9: drop on the way
   fix: remove `alloc` from the deny clause, or change the calls so that `runtime.alloc.free` is not reached
@@ -7890,8 +7899,8 @@ ptr_store_io.stv:11:20: error[E1401]: `main.quiet` denies `io`, but it reaches `
   ptr_store_io.stv:8:8: call on the way
   <ROOT>/std/io.stv:66:13: call on the way
   <ROOT>/std/io.stv:80:56: call on the way
-  <ROOT>/runtime/os.stv:188:101: call on the way
-  <ROOT>/runtime/x86_64/sys.stv:172:166: `runtime_x86_64.sys.sc3` makes a system call here
+  <ROOT>/runtime/os.stv:201:101: call on the way
+  <ROOT>/runtime/x86_64/sys.stv:179:166: `runtime_x86_64.sys.sc3` makes a system call here
   fix: remove `io` from the deny clause, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 === conformance/effects/fn_value_writes/ptr_store_trap.stv exit 1
 ptr_store_trap.stv:2:4: main.same: none
@@ -7977,7 +7986,7 @@ replace_alloc.stv:15:28: error[E1401]: `main.work` denies `alloc`, but it reache
   replace_alloc.stv:15:28: `main.work` must not have `alloc`
   replace_alloc.stv:18:12: call on the way
   replace_alloc.stv:17:35: call on the way
-  <ROOT>/std/vec.stv:399:23: call on the way
+  <ROOT>/std/vec.stv:462:23: call on the way
   replace_alloc.stv:9:9: drop on the way
   replace_alloc.stv:9:9: drop on the way
   fix: remove `alloc` from the deny clause, or change the calls so that `runtime.alloc.free` is not reached
@@ -7994,14 +8003,14 @@ replace_swap_io.stv:15:20: error[E1401]: `main.quiet` denies `io`, but it reache
   replace_swap_io.stv:12:8: call on the way
   <ROOT>/std/io.stv:66:13: call on the way
   <ROOT>/std/io.stv:80:56: call on the way
-  <ROOT>/runtime/os.stv:188:101: call on the way
-  <ROOT>/runtime/x86_64/sys.stv:172:166: `runtime_x86_64.sys.sc3` makes a system call here
+  <ROOT>/runtime/os.stv:201:101: call on the way
+  <ROOT>/runtime/x86_64/sys.stv:179:166: `runtime_x86_64.sys.sc3` makes a system call here
   fix: remove `io` from the deny clause, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 replace_swap_io.stv:15:24: error[E1401]: `main.quiet` denies `alloc`, but it reaches `runtime.alloc.free`, which frees memory
   replace_swap_io.stv:15:24: `main.quiet` must not have `alloc`
   replace_swap_io.stv:21:5: call on the way
   replace_swap_io.stv:19:35: call on the way
-  <ROOT>/std/vec.stv:399:23: call on the way
+  <ROOT>/std/vec.stv:462:23: call on the way
   replace_swap_io.stv:10:9: drop on the way
   replace_swap_io.stv:10:9: drop on the way
   fix: remove `alloc` from the deny clause, or change the calls so that `runtime.alloc.free` is not reached
@@ -8015,7 +8024,7 @@ replace_work_alloc.stv:15:28: error[E1401]: `main.work` denies `alloc`, but it r
   replace_work_alloc.stv:15:28: `main.work` must not have `alloc`
   replace_work_alloc.stv:18:12: call on the way
   replace_work_alloc.stv:17:35: call on the way
-  <ROOT>/std/vec.stv:399:23: call on the way
+  <ROOT>/std/vec.stv:462:23: call on the way
   replace_work_alloc.stv:9:9: drop on the way
   replace_work_alloc.stv:9:9: drop on the way
   fix: remove `alloc` from the deny clause, or change the calls so that `runtime.alloc.free` is not reached
@@ -8047,8 +8056,8 @@ shared_receiver_cast.stv:24:20: error[E1401]: `main.quiet` denies `io`, but it r
   shared_receiver_cast.stv:8:8: call on the way
   <ROOT>/std/io.stv:66:13: call on the way
   <ROOT>/std/io.stv:80:56: call on the way
-  <ROOT>/runtime/os.stv:188:101: call on the way
-  <ROOT>/runtime/x86_64/sys.stv:172:166: `runtime_x86_64.sys.sc3` makes a system call here
+  <ROOT>/runtime/os.stv:201:101: call on the way
+  <ROOT>/runtime/x86_64/sys.stv:179:166: `runtime_x86_64.sys.sc3` makes a system call here
   fix: remove `io` from the deny clause, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 === conformance/effects/fn_value_writes/spawn_stack_bound.stv exit 0
 spawn_stack_bound.stv:5:4: main.small: none
@@ -8072,7 +8081,7 @@ spec_set_once_ptr.stv:16:28: error[E1401]: `main.work` denies `alloc`, but it re
   spec_set_once_ptr.stv:22:12: call on the way
   spec_set_once_ptr.stv:14:46: call on the way
   spec_set_once_ptr.stv:20:14: call on the way
-  <ROOT>/std/vec.stv:399:23: call on the way
+  <ROOT>/std/vec.stv:462:23: call on the way
   spec_set_once_ptr.stv:8:9: drop on the way
   spec_set_once_ptr.stv:8:9: drop on the way
   fix: remove `alloc` from the deny clause, or change the calls so that `runtime.alloc.free` is not reached
@@ -8091,7 +8100,7 @@ swap_alloc.stv:15:28: error[E1401]: `main.work` denies `alloc`, but it reaches `
   swap_alloc.stv:15:28: `main.work` must not have `alloc`
   swap_alloc.stv:19:12: call on the way
   swap_alloc.stv:17:32: call on the way
-  <ROOT>/std/vec.stv:399:23: call on the way
+  <ROOT>/std/vec.stv:462:23: call on the way
   swap_alloc.stv:9:9: drop on the way
   swap_alloc.stv:9:9: drop on the way
   fix: remove `alloc` from the deny clause, or change the calls so that `runtime.alloc.free` is not reached
@@ -8106,7 +8115,7 @@ generic_instance.stv:40:13: error[E1401]: `main.total<Grow>` denies `alloc`, but
   generic_instance.stv:40:13: `main.total<Grow>` must not have `alloc`
   generic_instance.stv:32:43: `alloc` denied here
   generic_instance.stv:33:14: call on the way
-  <ROOT>/std/vec.stv:399:23: call on the way
+  <ROOT>/std/vec.stv:462:23: call on the way
   generic_instance.stv:26:13: drop on the way
   generic_instance.stv:26:13: drop on the way
   fix: remove `alloc` from the deny clause, or change the calls so that `runtime.alloc.free` is not reached
@@ -8172,8 +8181,8 @@ io_neg.stv:9:16: error[E1401]: `main.g` denies `io`, but it reaches `runtime_x86
   io_neg.stv:6:8: call on the way
   <ROOT>/std/io.stv:66:13: call on the way
   <ROOT>/std/io.stv:80:56: call on the way
-  <ROOT>/runtime/os.stv:188:101: call on the way
-  <ROOT>/runtime/x86_64/sys.stv:172:166: `runtime_x86_64.sys.sc3` makes a system call here
+  <ROOT>/runtime/os.stv:201:101: call on the way
+  <ROOT>/runtime/x86_64/sys.stv:179:166: `runtime_x86_64.sys.sc3` makes a system call here
   fix: remove `io` from the deny clause, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 === conformance/effects/io_ok.stv exit 0
 io_ok.stv:6:4: main.h: alloc trap
@@ -8338,8 +8347,8 @@ turbofish_fn_args.stv:47:34: error[E1401]: `main.many_literal` denies `io`, but 
   turbofish_fn_args.stv:75:24: call on the way
   <ROOT>/std/io.stv:66:13: call on the way
   <ROOT>/std/io.stv:80:56: call on the way
-  <ROOT>/runtime/os.stv:188:101: call on the way
-  <ROOT>/runtime/x86_64/sys.stv:172:166: `runtime_x86_64.sys.sc3` makes a system call here
+  <ROOT>/runtime/os.stv:201:101: call on the way
+  <ROOT>/runtime/x86_64/sys.stv:179:166: `runtime_x86_64.sys.sc3` makes a system call here
   fix: remove `io` from the deny clause, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 turbofish_fn_args.stv:78:32: error[E1401]: `main.many_local` denies `io`, but it reaches `runtime_x86_64.sys.sc3`, which makes a system call
   turbofish_fn_args.stv:78:32: `main.many_local` must not have `io`
@@ -8348,8 +8357,8 @@ turbofish_fn_args.stv:78:32: error[E1401]: `main.many_local` denies `io`, but it
   turbofish_fn_args.stv:80:30: call on the way
   <ROOT>/std/io.stv:66:13: call on the way
   <ROOT>/std/io.stv:80:56: call on the way
-  <ROOT>/runtime/os.stv:188:101: call on the way
-  <ROOT>/runtime/x86_64/sys.stv:172:166: `runtime_x86_64.sys.sc3` makes a system call here
+  <ROOT>/runtime/os.stv:201:101: call on the way
+  <ROOT>/runtime/x86_64/sys.stv:179:166: `runtime_x86_64.sys.sc3` makes a system call here
   fix: remove `io` from the deny clause, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 turbofish_fn_args.stv:110:35: error[E1401]: `main.sized_literal` denies `io`, but it reaches `runtime_x86_64.sys.sc3`, which makes a system call
   turbofish_fn_args.stv:110:35: `main.sized_literal` must not have `io`
@@ -8358,8 +8367,8 @@ turbofish_fn_args.stv:110:35: error[E1401]: `main.sized_literal` denies `io`, bu
   turbofish_fn_args.stv:112:58: call on the way
   <ROOT>/std/io.stv:66:13: call on the way
   <ROOT>/std/io.stv:80:56: call on the way
-  <ROOT>/runtime/os.stv:188:101: call on the way
-  <ROOT>/runtime/x86_64/sys.stv:172:166: `runtime_x86_64.sys.sc3` makes a system call here
+  <ROOT>/runtime/os.stv:201:101: call on the way
+  <ROOT>/runtime/x86_64/sys.stv:179:166: `runtime_x86_64.sys.sc3` makes a system call here
   fix: remove `io` from the deny clause, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 === conformance/effects/turbofish_fn_args_cycle.stv exit 1
 -- stderr --
@@ -11644,6 +11653,36 @@ select_words.stv:69:4: main.dec: trap
 select_words.stv:73:4: main.main: alloc trap io block
 === conformance/run/shebang.stv exit 0
 shebang.stv:6:4: main.main: trap io block
+=== conformance/run/simd_half_lanes.stv exit 0
+simd_half_lanes.stv:8:4: main.h4: none
+simd_half_lanes.stv:12:4: main.b4: none
+simd_half_lanes.stv:16:4: main.f4: none
+simd_half_lanes.stv:20:4: main.d2: none
+simd_half_lanes.stv:24:4: main.bits_h: none
+simd_half_lanes.stv:30:4: main.bits_b: none
+simd_half_lanes.stv:36:4: main.bits_f: none
+simd_half_lanes.stv:42:4: main.check16: trap
+simd_half_lanes.stv:48:4: main.check32: trap
+simd_half_lanes.stv:54:4: main.bits_u: none
+simd_half_lanes.stv:66:4: main.moves: trap
+simd_half_lanes.stv:91:4: main.to_f32: trap
+simd_half_lanes.stv:108:4: main.to_half: trap
+simd_half_lanes.stv:131:4: main.identity: trap
+simd_half_lanes.stv:143:4: main.main: trap
+=== conformance/run/simd_narrow_mem.stv exit 0
+simd_narrow_mem.stv:11:4: main.show_u8: alloc trap io block
+simd_narrow_mem.stv:22:4: main.show_i8: alloc trap io block
+simd_narrow_mem.stv:33:4: main.show_u16: alloc trap io block
+simd_narrow_mem.stv:44:4: main.show_i16: alloc trap io block
+simd_narrow_mem.stv:55:4: main.show_u32: alloc trap io block
+simd_narrow_mem.stv:66:4: main.show_i32: alloc trap io block
+simd_narrow_mem.stv:77:4: main.show_i64: alloc trap io block
+simd_narrow_mem.stv:88:4: main.show_f32: alloc trap io block
+simd_narrow_mem.stv:99:4: main.show_f64: alloc trap io block
+simd_narrow_mem.stv:110:4: main.splat_ref32: none
+simd_narrow_mem.stv:114:4: main.splat_ref16: none
+simd_narrow_mem.stv:118:4: main.splat_ref64: none
+simd_narrow_mem.stv:122:4: main.main: alloc trap io block
 === conformance/run/slice_of_arrays.stv exit 0
 slice_of_arrays.stv:6:4: main.get: trap
 slice_of_arrays.stv:10:4: main.bump: trap
@@ -11816,6 +11855,11 @@ vec_drop_paths_release.stv:27:8: main.Z.drop: trap io block
 vec_drop_paths_release.stv:33:4: main.filled: alloc trap io block
 vec_drop_paths_release.stv:41:4: main.end: alloc trap io block
 vec_drop_paths_release.stv:46:4: main.main: alloc trap io block
+=== conformance/run/vec_fill_bytes.stv exit 0
+vec_fill_bytes.stv:20:4: main.zeroed_ok: alloc trap
+vec_fill_bytes.stv:42:4: main.filled_ok: alloc trap
+vec_fill_bytes.stv:60:4: main.resize_ok: alloc trap
+vec_fill_bytes.stv:83:4: main.main: alloc trap io block
 === conformance/run/vec_for.stv exit 0
 vec_for.stv:12:4: main.sum: trap
 vec_for.stv:20:4: main.double: trap
@@ -14297,7 +14341,7 @@ data_size_tuples.stv:67:17: error[E0904]: compile-time data of type `([u8; 67108
   fix: fill the array at run time (a `[e; n]` in a fn body has no size limit), or use a heap buffer (`vec.Vec`)
 === conformance/types/data_total_limit.stv exit 1
 -- stderr --
-data_total_limit.stv:9:8: error[E0904]: the `static`s and `const`s of the program take 1149289004 bytes together, more than 1,073,741,824
+data_total_limit.stv:9:8: error[E0904]: the `static`s and `const`s of the program take 1149289112 bytes together, more than 1,073,741,824
   data_total_limit.stv:9:8: `S0` is the largest of the program's own
   data_total_limit.stv:10:8: another of the largest
   data_total_limit.stv:11:8: another of the largest
@@ -16364,6 +16408,59 @@ neg_e0201_type_args.stv:46:25: error[E0101]: cannot find `X` in this scope
 neg_e0201_type_args.stv:47:22: error[E0201]: `S` takes 1 generic arguments, found 0
   neg_e0201_type_args.stv:47:22: wrong number of generic arguments
   fix: give exactly 1 generic arguments
+=== conformance/types/neg_e0201_type_const_expr_literal.stv exit 1
+-- stderr --
+neg_e0201_type_const_expr_literal.stv:40:23: error[E0201]: `AU.{ x: 1 }.x` is not a value
+  neg_e0201_type_const_expr_literal.stv:40:23: a module, type, or trait used as a value
+  fix: use a value here: a local, a const, a fn, or a variant
+neg_e0201_type_const_expr_literal.stv:41:26: error[E0201]: `AE.{ x: 1 }.x` is not a value
+  neg_e0201_type_const_expr_literal.stv:41:26: a module, type, or trait used as a value
+  fix: use a value here: a local, a const, a fn, or a variant
+neg_e0201_type_const_expr_literal.stv:42:27: error[E0201]: `AT.{ x: 1 }.x` is not a value
+  neg_e0201_type_const_expr_literal.stv:42:27: a module, type, or trait used as a value
+  fix: use a value here: a local, a const, a fn, or a variant
+neg_e0201_type_const_expr_literal.stv:43:30: error[E0201]: `I::<u8>.{ x: 1 }.x` is not a value
+  neg_e0201_type_const_expr_literal.stv:43:30: a module, type, or trait used as a value
+  fix: use a value here: a local, a const, a fn, or a variant
+neg_e0201_type_const_expr_literal.stv:44:29: error[E0201]: `Pair::<u8>.{ x: 1 }.x` is not a value
+  neg_e0201_type_const_expr_literal.stv:44:29: a module, type, or trait used as a value
+  fix: use a value here: a local, a const, a fn, or a variant
+neg_e0201_type_const_expr_literal.stv:45:22: error[E0201]: `C.{ x: 1 }.x` is not a value
+  neg_e0201_type_const_expr_literal.stv:45:22: a module, type, or trait used as a value
+  fix: use a value here: a local, a const, a fn, or a variant
+neg_e0201_type_const_expr_literal.stv:46:19: error[E0201]: `ff.{ x: 1 }.x` is not a value
+  neg_e0201_type_const_expr_literal.stv:46:19: a module, type, or trait used as a value
+  fix: use a value here: a local, a const, a fn, or a variant
+neg_e0201_type_const_expr_literal.stv:47:23: error[E0201]: `S.{ x: 1 }.x` is not a value
+  neg_e0201_type_const_expr_literal.stv:47:23: a module, type, or trait used as a value
+  fix: use a value here: a local, a const, a fn, or a variant
+neg_e0201_type_const_expr_literal.stv:48:22: error[E0201]: `Tr.{ x: 1 }.x` is not a value
+  neg_e0201_type_const_expr_literal.stv:48:22: a module, type, or trait used as a value
+  fix: use a value here: a local, a const, a fn, or a variant
+neg_e0201_type_const_expr_literal.stv:49:28: error[E0201]: `E.Z.{}` is not a value
+  neg_e0201_type_const_expr_literal.stv:49:28: a module, type, or trait used as a value
+  fix: use a value here: a local, a const, a fn, or a variant
+neg_e0201_type_const_expr_literal.stv:50:36: error[E0201]: `E.U.{ x: 1 }` is not a value
+  neg_e0201_type_const_expr_literal.stv:50:36: a module, type, or trait used as a value
+  fix: use a value here: a local, a const, a fn, or a variant
+neg_e0201_type_const_expr_literal.stv:51:33: error[E0201]: `AE.Z.{}` is not a value
+  neg_e0201_type_const_expr_literal.stv:51:33: a module, type, or trait used as a value
+  fix: use a value here: a local, a const, a fn, or a variant
+neg_e0201_type_const_expr_literal.stv:52:28: error[E0201]: `E.{ x: 1 }` is not a value
+  neg_e0201_type_const_expr_literal.stv:52:28: a module, type, or trait used as a value
+  fix: use a value here: a local, a const, a fn, or a variant
+neg_e0201_type_const_expr_literal.stv:59:13: error[E0201]: `AU.{ x: 1 }.x` is not a value
+  neg_e0201_type_const_expr_literal.stv:59:13: a module, type, or trait used as a value
+  fix: use a value here: a local, a const, a fn, or a variant
+neg_e0201_type_const_expr_literal.stv:62:18: error[E0201]: `E.Z.{}.x` is not a value
+  neg_e0201_type_const_expr_literal.stv:62:18: a module, type, or trait used as a value
+  fix: use a value here: a local, a const, a fn, or a variant
+neg_e0201_type_const_expr_literal.stv:67:17: error[E0201]: `C.{ x: 1 }.x` is not a value
+  neg_e0201_type_const_expr_literal.stv:67:17: a module, type, or trait used as a value
+  fix: use a value here: a local, a const, a fn, or a variant
+neg_e0201_type_const_expr_literal.stv:69:28: error[E0201]: `ff.{ x: 1 }.x` is not a value
+  neg_e0201_type_const_expr_literal.stv:69:28: a module, type, or trait used as a value
+  fix: use a value here: a local, a const, a fn, or a variant
 === conformance/types/neg_e0201_type_name_head.stv exit 1
 -- stderr --
 neg_e0201_type_name_head.stv:32:13: error[E0201]: `vec(w)` of type `_` cannot be called
@@ -16935,6 +17032,107 @@ neg_e0208_pattern_missing_field.stv:148:13: error[E0208]: a pattern of `C` leave
 neg_e0208_pattern_missing_field.stv:154:16: error[E0208]: no method or field `yy` on type `C`
   neg_e0208_pattern_missing_field.stv:154:16: `C` has no `yy`
   fix: correct the spelling, or convert the value to a type that has `yy` (`stave explain E0208`)
+=== conformance/types/neg_e0208_type_const_expr_step.stv exit 1
+-- stderr --
+neg_e0208_type_const_expr_step.stv:36:24: error[E0208]: no method or field `a` on type `usize`
+  neg_e0208_type_const_expr_step.stv:36:24: `usize` has no `a`
+  fix: correct the spelling, or convert the value to a type that has `a` (`stave explain E0208`)
+neg_e0208_type_const_expr_step.stv:37:28: error[E0208]: no method or field `b` on type `Pt`
+  neg_e0208_type_const_expr_step.stv:37:28: `Pt` has no `b`
+  fix: correct the spelling, or convert the value to a type that has `b` (`stave explain E0208`)
+neg_e0208_type_const_expr_step.stv:38:26: error[E0208]: no method or field `a` on type `E`
+  neg_e0208_type_const_expr_step.stv:38:26: `E` has no `a`
+  fix: correct the spelling, or convert the value to a type that has `a` (`stave explain E0208`)
+neg_e0208_type_const_expr_step.stv:39:26: error[E0208]: no method or field `5` on type `(usize, usize)`
+  neg_e0208_type_const_expr_step.stv:39:26: `(usize, usize)` has no `5`
+  fix: correct the spelling, or convert the value to a type that has `5` (`stave explain E0208`)
+neg_e0208_type_const_expr_step.stv:40:26: error[E0208]: no method or field `0` on type `usize`
+  neg_e0208_type_const_expr_step.stv:40:26: `usize` has no `0`
+  fix: correct the spelling, or convert the value to a type that has `0` (`stave explain E0208`)
+neg_e0208_type_const_expr_step.stv:41:29: error[E0208]: no method or field `1usize` on type `(usize, usize)`
+  neg_e0208_type_const_expr_step.stv:41:29: `(usize, usize)` has no `1usize`
+  fix: correct the spelling, or convert the value to a type that has `1usize` (`stave explain E0208`)
+neg_e0208_type_const_expr_step.stv:42:30: error[E0208]: no method or field `99999999999999999999` on type `(usize, usize)`
+  neg_e0208_type_const_expr_step.stv:42:30: `(usize, usize)` has no `99999999999999999999`
+  fix: correct the spelling, or convert the value to a type that has `99999999999999999999` (`stave explain E0208`)
+neg_e0208_type_const_expr_step.stv:43:24: error[E0208]: no method or field `0x1` on type `(usize, usize)`
+  neg_e0208_type_const_expr_step.stv:43:24: `(usize, usize)` has no `0x1`
+  fix: correct the spelling, or convert the value to a type that has `0x1` (`stave explain E0208`)
+neg_e0208_type_const_expr_step.stv:44:27: error[E0208]: no method or field `0b1` on type `(usize, usize)`
+  neg_e0208_type_const_expr_step.stv:44:27: `(usize, usize)` has no `0b1`
+  fix: correct the spelling, or convert the value to a type that has `0b1` (`stave explain E0208`)
+neg_e0208_type_const_expr_step.stv:45:26: error[E0208]: no method or field `0o1` on type `(usize, usize)`
+  neg_e0208_type_const_expr_step.stv:45:26: `(usize, usize)` has no `0o1`
+  fix: correct the spelling, or convert the value to a type that has `0o1` (`stave explain E0208`)
+neg_e0208_type_const_expr_step.stv:46:31: error[E0208]: no method or field `1_` on type `(usize, usize)`
+  neg_e0208_type_const_expr_step.stv:46:31: `(usize, usize)` has no `1_`
+  fix: correct the spelling, or convert the value to a type that has `1_` (`stave explain E0208`)
+neg_e0208_type_const_expr_step.stv:47:30: error[E0208]: no method or field `0000000001` on type `(usize, usize)`
+  neg_e0208_type_const_expr_step.stv:47:30: `(usize, usize)` has no `0000000001`
+  fix: correct the spelling, or convert the value to a type that has `0000000001` (`stave explain E0208`)
+neg_e0208_type_const_expr_step.stv:48:33: error[E0208]: no method or field `0x1` on type `(usize, usize)`
+  neg_e0208_type_const_expr_step.stv:48:33: `(usize, usize)` has no `0x1`
+  fix: correct the spelling, or convert the value to a type that has `0x1` (`stave explain E0208`)
+neg_e0208_type_const_expr_step.stv:49:40: error[E0208]: no method or field `zz` on type `Pt`
+  neg_e0208_type_const_expr_step.stv:49:40: `Pt` has no `zz`
+  fix: correct the spelling, or convert the value to a type that has `zz` (`stave explain E0208`)
+neg_e0208_type_const_expr_step.stv:50:32: error[E0208]: missing field `b` in a literal of `Pt2`
+  neg_e0208_type_const_expr_step.stv:50:32: `b` not given
+  fix: give every field: `b: <value>`
+neg_e0208_type_const_expr_step.stv:52:22: error[E0208]: no method or field `a` on type `usize`
+  neg_e0208_type_const_expr_step.stv:52:22: `usize` has no `a`
+  fix: correct the spelling, or convert the value to a type that has `a` (`stave explain E0208`)
+neg_e0208_type_const_expr_step.stv:58:15: error[E0208]: no method or field `a` on type `usize`
+  neg_e0208_type_const_expr_step.stv:58:15: `usize` has no `a`
+  fix: correct the spelling, or convert the value to a type that has `a` (`stave explain E0208`)
+neg_e0208_type_const_expr_step.stv:61:17: error[E0208]: no method or field `a` on type `usize`
+  neg_e0208_type_const_expr_step.stv:61:17: `usize` has no `a`
+  fix: correct the spelling, or convert the value to a type that has `a` (`stave explain E0208`)
+neg_e0208_type_const_expr_step.stv:63:38: error[E0208]: no method or field `a` on type `usize`
+  neg_e0208_type_const_expr_step.stv:63:38: `usize` has no `a`
+  fix: correct the spelling, or convert the value to a type that has `a` (`stave explain E0208`)
+neg_e0208_type_const_expr_step.stv:65:26: error[E0208]: no method or field `a` on type `usize`
+  neg_e0208_type_const_expr_step.stv:65:26: `usize` has no `a`
+  fix: correct the spelling, or convert the value to a type that has `a` (`stave explain E0208`)
+neg_e0208_type_const_expr_step.stv:67:19: error[E0208]: no method or field `a` on type `usize`
+  neg_e0208_type_const_expr_step.stv:67:19: `usize` has no `a`
+  fix: correct the spelling, or convert the value to a type that has `a` (`stave explain E0208`)
+neg_e0208_type_const_expr_step.stv:69:30: error[E0208]: no method or field `a` on type `usize`
+  neg_e0208_type_const_expr_step.stv:69:30: `usize` has no `a`
+  fix: correct the spelling, or convert the value to a type that has `a` (`stave explain E0208`)
+neg_e0208_type_const_expr_step.stv:71:20: error[E0208]: no method or field `a` on type `usize`
+  neg_e0208_type_const_expr_step.stv:71:20: `usize` has no `a`
+  fix: correct the spelling, or convert the value to a type that has `a` (`stave explain E0208`)
+neg_e0208_type_const_expr_step.stv:73:23: error[E0208]: no method or field `a` on type `usize`
+  neg_e0208_type_const_expr_step.stv:73:23: `usize` has no `a`
+  fix: correct the spelling, or convert the value to a type that has `a` (`stave explain E0208`)
+neg_e0208_type_const_expr_step.stv:75:29: error[E0208]: no method or field `1u8` on type `(usize, usize)`
+  neg_e0208_type_const_expr_step.stv:75:29: `(usize, usize)` has no `1u8`
+  fix: correct the spelling, or convert the value to a type that has `1u8` (`stave explain E0208`)
+neg_e0208_type_const_expr_step.stv:77:24: error[E0208]: no method or field `0x1` on type `(usize, usize)`
+  neg_e0208_type_const_expr_step.stv:77:24: `(usize, usize)` has no `0x1`
+  fix: correct the spelling, or convert the value to a type that has `0x1` (`stave explain E0208`)
+neg_e0208_type_const_expr_step.stv:79:42: error[E0208]: no method or field `zz` on type `Pt2`
+  neg_e0208_type_const_expr_step.stv:79:42: `Pt2` has no `zz`
+  fix: correct the spelling, or convert the value to a type that has `zz` (`stave explain E0208`)
+neg_e0208_type_const_expr_step.stv:81:11: error[E0208]: no method or field `b` on type `usize`
+  neg_e0208_type_const_expr_step.stv:81:11: `usize` has no `b`
+  fix: correct the spelling, or convert the value to a type that has `b` (`stave explain E0208`)
+neg_e0208_type_const_expr_step.stv:92:19: error[E0208]: no method or field `a` on type `usize`
+  neg_e0208_type_const_expr_step.stv:92:19: `usize` has no `a`
+  fix: correct the spelling, or convert the value to a type that has `a` (`stave explain E0208`)
+neg_e0208_type_const_expr_step.stv:93:24: error[E0208]: no method or field `a` on type `usize`
+  neg_e0208_type_const_expr_step.stv:93:24: `usize` has no `a`
+  fix: correct the spelling, or convert the value to a type that has `a` (`stave explain E0208`)
+neg_e0208_type_const_expr_step.stv:94:30: error[E0208]: no method or field `a` on type `usize`
+  neg_e0208_type_const_expr_step.stv:94:30: `usize` has no `a`
+  fix: correct the spelling, or convert the value to a type that has `a` (`stave explain E0208`)
+neg_e0208_type_const_expr_step.stv:95:19: error[E0208]: no method or field `0000000001` on type `(usize, usize)`
+  neg_e0208_type_const_expr_step.stv:95:19: `(usize, usize)` has no `0000000001`
+  fix: correct the spelling, or convert the value to a type that has `0000000001` (`stave explain E0208`)
+neg_e0208_type_const_expr_step.stv:96:31: error[E0208]: missing field `a` in a literal of `Pt2`
+  neg_e0208_type_const_expr_step.stv:96:31: `a` not given
+  fix: give every field: `a: <value>`
 === conformance/types/neg_e0219_char_range.stv exit 1
 -- stderr --
 neg_e0219_char_range.stv:6:14: error[E0219]: `'a'..'d'` is not a `for` source
@@ -18369,6 +18567,38 @@ neg_scalar_float_methods.stv:38:18: error[E0201]: `a.fma` takes 2 arguments, fou
 neg_scalar_float_methods.stv:39:18: error[E0201]: `a.abs` takes 0 arguments, found 1
   neg_scalar_float_methods.stv:39:18: wrong number of arguments
   fix: pass exactly 0 arguments
+=== conformance/types/neg_size_of_after_reported_error.stv exit 1
+-- stderr --
+neg_size_of_after_reported_error.stv:7:15: error[E0208]: no method or field `a` on type `usize`
+  neg_size_of_after_reported_error.stv:7:15: `usize` has no `a`
+  fix: correct the spelling, or convert the value to a type that has `a` (`stave explain E0208`)
+neg_size_of_after_reported_error.stv:11:13: error[E0101]: cannot find `Nope` in this scope
+  neg_size_of_after_reported_error.stv:11:13: not found
+  fix: declare `Nope`, import the module that defines it, or correct the spelling
+neg_size_of_after_reported_error.stv:29:15: error[E0208]: no method or field `a` on type `usize`
+  neg_size_of_after_reported_error.stv:29:15: `usize` has no `a`
+  fix: correct the spelling, or convert the value to a type that has `a` (`stave explain E0208`)
+neg_size_of_after_reported_error.stv:35:15: error[E0208]: no method or field `a` on type `usize`
+  neg_size_of_after_reported_error.stv:35:15: `usize` has no `a`
+  fix: correct the spelling, or convert the value to a type that has `a` (`stave explain E0208`)
+neg_size_of_after_reported_error.stv:45:19: error[E0911]: `Unsized` has no layout for `size_of` / `align_of` / `needs_drop`
+  neg_size_of_after_reported_error.stv:45:19: no size or alignment for this type
+  fix: ask for the size of a sized type nested at most 1000 levels deep
+neg_size_of_after_reported_error.stv:46:19: error[E0911]: `ErrThenUnsized` has no layout for `size_of` / `align_of` / `needs_drop`
+  neg_size_of_after_reported_error.stv:46:19: no size or alignment for this type
+  fix: ask for the size of a sized type nested at most 1000 levels deep
+neg_size_of_after_reported_error.stv:47:19: error[E0911]: `UnsizedThenErr` has no layout for `size_of` / `align_of` / `needs_drop`
+  neg_size_of_after_reported_error.stv:47:19: no size or alignment for this type
+  fix: ask for the size of a sized type nested at most 1000 levels deep
+neg_size_of_after_reported_error.stv:48:19: error[E0911]: `(S, str)` has no layout for `size_of` / `align_of` / `needs_drop`
+  neg_size_of_after_reported_error.stv:48:19: no size or alignment for this type
+  fix: ask for the size of a sized type nested at most 1000 levels deep
+neg_size_of_after_reported_error.stv:55:13: error[E0911]: `Unsized` has no layout for `size_of` / `align_of` / `needs_drop`
+  neg_size_of_after_reported_error.stv:55:13: no size or alignment for this type
+  fix: ask for the size of a sized type nested at most 1000 levels deep
+neg_size_of_after_reported_error.stv:56:13: error[E0911]: `ErrThenUnsized` has no layout for `size_of` / `align_of` / `needs_drop`
+  neg_size_of_after_reported_error.stv:56:13: no size or alignment for this type
+  fix: ask for the size of a sized type nested at most 1000 levels deep
 === conformance/types/neg_slice_align_and_const_arg_literals.stv exit 1
 -- stderr --
 neg_slice_align_and_const_arg_literals.stv:15:19: error[E0203]: literal `16abc` is malformed
@@ -18473,6 +18703,45 @@ neg_type_alias_ctors.stv:83:9: error[E0901]: `NoEq` does not implement `NeedEq`
   neg_type_alias_ctors.stv:83:9: required by a bound here
   neg_type_alias_ctors.stv:5:15: the bound's parameter is declared here
   fix: implement `NeedEq` for `NoEq`, or pass a type that implements it
+=== conformance/types/neg_type_const_expr_failed_const.stv exit 1
+-- stderr --
+neg_type_const_expr_failed_const.stv:9:27: error[E0208]: no method or field `5` on type `(usize, usize)`
+  neg_type_const_expr_failed_const.stv:9:27: `(usize, usize)` has no `5`
+  fix: correct the spelling, or convert the value to a type that has `5` (`stave explain E0208`)
+neg_type_const_expr_failed_const.stv:10:30: error[E0203]: literal `0 - 1` is out of range for `usize`
+  neg_type_const_expr_failed_const.stv:10:30: does not fit in `usize`
+  fix: write a value from 0 to 18446744073709551615, or use a wider type than `usize`
+=== conformance/types/neg_type_const_expr_first_error.stv exit 1
+-- stderr --
+neg_type_const_expr_first_error.stv:13:30: error[E0208]: no method or field `a` on type `usize`
+  neg_type_const_expr_first_error.stv:13:30: `usize` has no `a`
+  fix: correct the spelling, or convert the value to a type that has `a` (`stave explain E0208`)
+neg_type_const_expr_first_error.stv:14:28: error[E0911]: `str` has no layout for `size_of` / `align_of` / `needs_drop`
+  neg_type_const_expr_first_error.stv:14:28: no size or alignment for this type
+  fix: ask for the size of a sized type nested at most 1000 levels deep
+neg_type_const_expr_first_error.stv:15:25: error[E0208]: no method or field `c` on type `usize`
+  neg_type_const_expr_first_error.stv:15:25: `usize` has no `c`
+  fix: correct the spelling, or convert the value to a type that has `c` (`stave explain E0208`)
+neg_type_const_expr_first_error.stv:16:37: error[E0201]: mismatched types: expected `u8`, found `u16`
+  neg_type_const_expr_first_error.stv:16:37: this is `u16`
+  fix: write a value of type `u8` here, or change what requires `u8`
+neg_type_const_expr_first_error.stv:17:45: error[E0208]: no method or field `f` on type `usize`
+  neg_type_const_expr_first_error.stv:17:45: `usize` has no `f`
+  fix: correct the spelling, or convert the value to a type that has `f` (`stave explain E0208`)
+neg_type_const_expr_first_error.stv:18:35: error[E0105]: field `a` of `main.P` is given twice in one struct literal
+  neg_type_const_expr_first_error.stv:18:35: `a` given again here
+  neg_type_const_expr_first_error.stv:18:29: `a` first given here
+  fix: give `a` once: remove one of the two values
+neg_type_const_expr_first_error.stv:19:42: error[E0105]: field `a` of `main.P` is given twice in one struct literal
+  neg_type_const_expr_first_error.stv:19:42: `a` given again here
+  neg_type_const_expr_first_error.stv:19:34: `a` first given here
+  fix: give `a` once: remove one of the two values
+neg_type_const_expr_first_error.stv:21:20: error[E0208]: no method or field `k` on type `usize`
+  neg_type_const_expr_first_error.stv:21:20: `usize` has no `k`
+  fix: correct the spelling, or convert the value to a type that has `k` (`stave explain E0208`)
+neg_type_const_expr_first_error.stv:24:28: error[E0911]: `str` has no layout for `size_of` / `align_of` / `needs_drop`
+  neg_type_const_expr_first_error.stv:24:28: no size or alignment for this type
+  fix: ask for the size of a sized type nested at most 1000 levels deep
 === conformance/types/neg_type_height_signatures.stv exit 1
 -- stderr --
 neg_type_height_signatures.stv:4:12: error[E0005]: type nested deeper than 1000 levels
@@ -21151,7 +21420,7 @@ neg_e0414_impl_params.stv:67:5: error[E0901]: `Slot<&u32>` does not implement `M
   fix: implement `Merge` for `Slot<&u32>`, or pass a type that implements it
 neg_e0414_impl_params.stv:70:16: error[E0414]: `&u32` is a view, but parameter `T` of `std.slice.impl` has no `view` bound
   neg_e0414_impl_params.stv:70:16: view type argument
-  <ROOT>/std/slice.stv:3069:6: `T` declared here
+  <ROOT>/std/slice.stv:3076:6: `T` declared here
   fix: add the bound `T: view` to `std.slice.impl`, or pass an owned type
 neg_e0414_impl_params.stv:71:20: error[E0206]: operator `+` is not defined for `Slot<&u32>`
   neg_e0414_impl_params.stv:71:20: `+` on `Slot<&u32>`
@@ -21349,6 +21618,38 @@ neg_e0513_raw_inner.stv:36:5: error[E0513]: cannot write into `t.second()`: it m
 neg_e0513_view_write.stv:7:5: error[E0513]: cannot write into `*l.src`: parameter `l` does not declare that it keeps a borrow of `s`
   neg_e0513_view_write.stv:7:5: write here
   fix: add `from s` to parameter `l` (`+ s` after a `from` it already has)
+=== conformance/views/neg_e0901_view_alias_bound.stv exit 1
+-- stderr --
+neg_e0901_view_alias_bound.stv:20:21: error[E0901]: `&u8` does not implement `K`
+  neg_e0901_view_alias_bound.stv:20:21: required by a bound here
+  neg_e0901_view_alias_bound.stv:18:8: the bound's parameter is declared here
+  fix: pass an owned type that implements `K`: `&u8` is a view, and the parameter takes no view (it has no `view` bound), so an impl of `K` for it would not help
+neg_e0901_view_alias_bound.stv:22:14: error[E0901]: `&u8` does not implement `K`
+  neg_e0901_view_alias_bound.stv:22:14: required by a bound here
+  neg_e0901_view_alias_bound.stv:14:10: the bound's parameter is declared here
+  fix: pass an owned type that implements `K`: `&u8` is a view, and the parameter takes no view (it has no `view` bound), so an impl of `K` for it would not help
+neg_e0901_view_alias_bound.stv:24:33: error[E0414]: `&u32` is a view, but parameter `T` of `main.A` has no `view` bound
+  neg_e0901_view_alias_bound.stv:24:33: view type argument
+  neg_e0901_view_alias_bound.stv:18:8: `T` declared here
+  fix: add the bound `T: view` to `main.A`, or pass an owned type
+neg_e0901_view_alias_bound.stv:29:26: error[E0414]: `T` is a view, and the impl of `std.vec.Vec` used here does not accept views: its parameter `T` has no `view` bound
+  neg_e0901_view_alias_bound.stv:29:26: view type argument
+  <ROOT>/std/vec.stv:391:6: `T` declared here
+  fix: pass an owned type for `T`: this impl of `std.vec.Vec` applies to no view
+=== conformance/views/neg_e0901_view_breaks_bound.stv exit 1
+-- stderr --
+neg_e0901_view_breaks_bound.stv:15:18: error[E0901]: `&u32` does not implement `Tag`
+  neg_e0901_view_breaks_bound.stv:15:18: required by a bound here
+  neg_e0901_view_breaks_bound.stv:10:11: the bound's parameter is declared here
+  fix: pass an owned type that implements `Tag`: `&u32` is a view, and the parameter takes no view (it has no `view` bound), so an impl of `Tag` for it would not help
+neg_e0901_view_breaks_bound.stv:16:18: error[E0414]: `&u32` is a view, but parameter `T` of `main.copied` has no `view` bound
+  neg_e0901_view_breaks_bound.stv:16:18: view type argument
+  neg_e0901_view_breaks_bound.stv:12:11: `T` declared here
+  fix: add the bound `T: view` to `main.copied`, or pass an owned type
+neg_e0901_view_breaks_bound.stv:22:29: error[E0901]: `&u32` does not implement `Zeroable`
+  neg_e0901_view_breaks_bound.stv:22:29: required by a bound here
+  <ROOT>/std/vec.stv:391:6: the bound's parameter is declared here
+  fix: pass an owned type that implements `Zeroable`: `&u32` is a view, and the parameter takes no view (it has no `view` bound), so an impl of `Zeroable` for it would not help
 === conformance/views/neg_e0905_view_operator_from.stv exit 1
 -- stderr --
 neg_e0905_view_operator_from.stv:10:8: error[E0905]: method `add` does not match the trait's signature
@@ -21373,34 +21674,34 @@ neg_fn_item_value_bounds.stv:28:30: error[E0901]: `D` does not implement `Copy`
   neg_fn_item_value_bounds.stv:28:30: required by a bound here
   neg_fn_item_value_bounds.stv:10:8: the bound's parameter is declared here
   fix: implement `Copy` for `D`, or pass a type that implements it
-neg_fn_item_value_bounds.stv:29:52: error[E0414]: `&mut u32` is a view, but parameter `T` of `main.dup` has no `view` bound
-  neg_fn_item_value_bounds.stv:29:52: view type argument
-  neg_fn_item_value_bounds.stv:10:8: `T` declared here
-  fix: add the bound `T: view` to `main.dup`, or pass an owned type
-neg_fn_item_value_bounds.stv:30:45: error[E0412]: view of type `MutexGuard<u32, 2>` passed to `forget`
-  neg_fn_item_value_bounds.stv:30:45: view argument
+neg_fn_item_value_bounds.stv:30:52: error[E0901]: `&mut u32` does not implement `Copy`
+  neg_fn_item_value_bounds.stv:30:52: required by a bound here
+  neg_fn_item_value_bounds.stv:10:8: the bound's parameter is declared here
+  fix: pass an owned type that implements `Copy`: `&mut u32` is a view, and the parameter takes no view (it has no `view` bound), so an impl of `Copy` for it would not help
+neg_fn_item_value_bounds.stv:31:45: error[E0412]: view of type `MutexGuard<u32, 2>` passed to `forget`
+  neg_fn_item_value_bounds.stv:31:45: view argument
   fix: remove the `forget` call and let the view go out of scope
-neg_fn_item_value_bounds.stv:31:40: error[E0807]: `std.mem.swap` cannot become a fn value: a parameter of it has a `from` clause, and a call through a fn value stores nothing
-  neg_fn_item_value_bounds.stv:31:40: fn with a parameter `from` used as a fn value
+neg_fn_item_value_bounds.stv:32:40: error[E0807]: `std.mem.swap` cannot become a fn value: a parameter of it has a `from` clause, and a call through a fn value stores nothing
+  neg_fn_item_value_bounds.stv:32:40: fn with a parameter `from` used as a fn value
   fix: call `std.mem.swap` directly, or pass a fn that returns the value and store it at the call site
-neg_fn_item_value_bounds.stv:32:34: error[E0901]: `Cell<u64>` does not implement `Sync`
-  neg_fn_item_value_bounds.stv:32:34: required by a bound here
+neg_fn_item_value_bounds.stv:33:34: error[E0901]: `Cell<u64>` does not implement `Sync`
+  neg_fn_item_value_bounds.stv:33:34: required by a bound here
   neg_fn_item_value_bounds.stv:11:10: the bound's parameter is declared here
   fix: implement `Sync` for `Cell<u64>`, or pass a type that implements it
-neg_fn_item_value_bounds.stv:33:14: error[E0414]: `Option<&u32>` is a view, and `std.cell.Cell` does not accept views: its parameter `T` has no `view` bound
-  neg_fn_item_value_bounds.stv:33:14: view type argument
+neg_fn_item_value_bounds.stv:34:14: error[E0414]: `Option<&u32>` is a view, and the impl of `std.cell.Cell` used here does not accept views: its parameter `T` has no `view` bound
+  neg_fn_item_value_bounds.stv:34:14: view type argument
   <ROOT>/std/cell.stv:40:6: `T` declared here
-  fix: keep `Option<&u32>` in a local or in a container whose parameter is `view`-bounded (`vec.Vec`, `Option`), or store an owned value
-neg_fn_item_value_bounds.stv:35:20: error[E0901]: `D` does not implement `Copy`
-  neg_fn_item_value_bounds.stv:35:20: required by a bound here
+  fix: pass an owned type for `T`: this impl of `std.cell.Cell` applies to no view
+neg_fn_item_value_bounds.stv:36:20: error[E0901]: `D` does not implement `Copy`
+  neg_fn_item_value_bounds.stv:36:20: required by a bound here
   neg_fn_item_value_bounds.stv:18:6: the bound's parameter is declared here
   fix: implement `Copy` for `D`, or pass a type that implements it
-neg_fn_item_value_bounds.stv:36:13: error[E0901]: `D` does not implement `Copy`
-  neg_fn_item_value_bounds.stv:36:13: required by a bound here
+neg_fn_item_value_bounds.stv:37:13: error[E0901]: `D` does not implement `Copy`
+  neg_fn_item_value_bounds.stv:37:13: required by a bound here
   neg_fn_item_value_bounds.stv:18:6: the bound's parameter is declared here
   fix: implement `Copy` for `D`, or pass a type that implements it
-neg_fn_item_value_bounds.stv:37:15: error[E0901]: `D` does not implement `Copy`
-  neg_fn_item_value_bounds.stv:37:15: required by a bound here
+neg_fn_item_value_bounds.stv:38:15: error[E0901]: `D` does not implement `Copy`
+  neg_fn_item_value_bounds.stv:38:15: required by a bound here
   <ROOT>/std/cell.stv:40:6: the bound's parameter is declared here
   fix: implement `Copy` for `D`, or pass a type that implements it
 === conformance/views/neg_leak_holder.stv exit 1
@@ -21605,10 +21906,10 @@ vec_neg_bound_sites.stv:57:18: error[E0414]: `&mut u32` is a view, but parameter
   vec_neg_bound_sites.stv:57:18: view type argument
   vec_neg_bound_sites.stv:9:6: `T` declared here
   fix: add the bound `T: view` to `main.Bag`, or pass an owned type
-vec_neg_bound_sites.stv:60:10: error[E0414]: `&str` is a view, and `std.vec.Vec` does not accept views: its parameter `T` has no `view` bound
+vec_neg_bound_sites.stv:60:10: error[E0414]: `&str` is a view, and the impl of `std.vec.Vec` used here does not accept views: its parameter `T` has no `view` bound
   vec_neg_bound_sites.stv:60:10: view type argument
   vec_neg_bound_sites.stv:20:6: `T` declared here
-  fix: keep `&str` in a local or in a container whose parameter is `view`-bounded (`vec.Vec`, `Option`), or store an owned value
+  fix: pass an owned type for `T`: this impl of `std.vec.Vec` applies to no view
 vec_neg_bound_sites.stv:61:11: error[E0901]: `Vec<&str>` does not implement `Merge`
   vec_neg_bound_sites.stv:61:11: required by a bound here
   fix: implement `Merge` for `Vec<&str>`, or pass a type that implements it
@@ -21618,7 +21919,7 @@ vec_neg_bound_sites.stv:62:5: error[E0901]: `Vec<&str>` does not implement `Merg
   fix: implement `Merge` for `Vec<&str>`, or pass a type that implements it
 vec_neg_bound_sites.stv:63:25: error[E0414]: `&str` is a view, but parameter `T` of `std.slice.impl` has no `view` bound
   vec_neg_bound_sites.stv:63:25: view type argument
-  <ROOT>/std/slice.stv:3069:6: `T` declared here
+  <ROOT>/std/slice.stv:3076:6: `T` declared here
   fix: add the bound `T: view` to `std.slice.impl`, or pass an owned type
 vec_neg_bound_sites.stv:64:11: error[E0414]: `&str` is a view, but parameter `T` of `main.push` has no `view` bound
   vec_neg_bound_sites.stv:64:11: view type argument

@@ -1305,24 +1305,24 @@ impl Cx {
         self.end();
     }
 
-    pub fn load_from_ptr(&mut self, sp: u8, c: vtypes.Cls, rc: u8, d: u32, ptr_reg: u32, off: u64) {
-        if sp == SP_CONST {
-            let r_con = self.emit_cvta_to("const", ptr_reg);
-            self.ld_space(".const", c, rc, d, r_con, off);
-            return;
-        }
+    // The one state space an access through ptr_reg (inferred spaces sp) uses, and the register
+    // holding the address in that space (a `cvta.to` when the pointer is generic). SP_NONE when
+    // sp leaves several spaces open: only a run-time test of the generic address tells.
+    pub fn fixed_space(&mut self, sp: u8, ptr_reg: u32, is_load: bool) -> (u8, u32) {
+        if is_load && sp == SP_CONST { return (SP_CONST, self.emit_cvta_to("const", ptr_reg)); }
         if !self.has_mixed || (!self.is_program && sp == SP_GLOBAL) || sp == SP_SHARED || (!self.is_program && sp == SP_NONE) {
-            self.ld_space(space_suffix(sp), c, rc, d, ptr_reg, off);
-            return;
+            let k = if sp == SP_LOCAL then SP_LOCAL else if sp == SP_SHARED then SP_SHARED else SP_GLOBAL;
+            return (k, ptr_reg);
         }
-        if sp == SP_GLOBAL || sp == SP_NONE {
-            let r_glo = self.emit_cvta_to("global", ptr_reg);
-            self.ld_space(".global", c, rc, d, r_glo, off);
-            return;
-        }
-        if sp == SP_LOCAL {
-            let r_loc = self.emit_cvta_to("local", ptr_reg);
-            self.ld_space(".local", c, rc, d, r_loc, off);
+        if sp == SP_GLOBAL || sp == SP_NONE { return (SP_GLOBAL, self.emit_cvta_to("global", ptr_reg)); }
+        if sp == SP_LOCAL { return (SP_LOCAL, self.emit_cvta_to("local", ptr_reg)); }
+        return (SP_NONE, ptr_reg);
+    }
+
+    pub fn load_from_ptr(&mut self, sp: u8, c: vtypes.Cls, rc: u8, d: u32, ptr_reg: u32, off: u64) {
+        let (k, r) = self.fixed_space(sp, ptr_reg, true);
+        if k != SP_NONE {
+            self.ld_space(fixed_suffix(k), c, rc, d, r, off);
             return;
         }
         let id = self.out.len();
@@ -1356,18 +1356,9 @@ impl Cx {
     }
 
     pub fn store_to_ptr(&mut self, sp: u8, c: vtypes.Cls, ptr_reg: u32, off: u64, src_rc: u8, v: u32) {
-        if !self.has_mixed || (!self.is_program && sp == SP_GLOBAL) || sp == SP_SHARED || (!self.is_program && sp == SP_NONE) {
-            self.st_space(space_suffix(sp), c, ptr_reg, off, src_rc, v);
-            return;
-        }
-        if sp == SP_GLOBAL || sp == SP_NONE {
-            let r_glo = self.emit_cvta_to("global", ptr_reg);
-            self.st_space(".global", c, r_glo, off, src_rc, v);
-            return;
-        }
-        if sp == SP_LOCAL {
-            let r_loc = self.emit_cvta_to("local", ptr_reg);
-            self.st_space(".local", c, r_loc, off, src_rc, v);
+        let (k, r) = self.fixed_space(sp, ptr_reg, false);
+        if k != SP_NONE {
+            self.st_space(fixed_suffix(k), c, r, off, src_rc, v);
             return;
         }
         let id = self.out.len();
@@ -1968,6 +1959,12 @@ pub fn space_suffix(sp: u8) -> &str {
     if sp == SP_LOCAL { return ".local"; }
     if sp == SP_SHARED { return ".shared"; }
     return ".global";
+}
+
+// The suffix of a space other than SP_NONE that `fixed_space` returns.
+pub fn fixed_suffix(k: u8) -> &str {
+    if k == SP_CONST { return ".const"; }
+    return space_suffix(k);
 }
 
 fn is_vec_mem_op(op: u16) -> bool {

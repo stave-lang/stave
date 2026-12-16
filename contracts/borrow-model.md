@@ -832,7 +832,8 @@ temporary (M13, M14); the capture references of each `fn.make` as a value of the
 the `from` clauses of each fn (M24).
 `runtime.alloc.{try_alloc, try_realloc, free}` are primitive events. Everything else is read off
 the IR: `load`, `store`, `vec.*` memory ops, and intrinsics that take a pointer are M1 and M2
-(`intrinsic.copy_bytes`: M1 on its source range, then M2 on its destination range);
+(`intrinsic.copy_bytes`: M1 on its source range, then M2 on its destination range;
+`intrinsic.fill_bytes`: M2 on its destination range);
 `addr.*` and casts keep the tag (M20). What the tracking mode gets of this list, and what it
 does without, is in "Side table".
 

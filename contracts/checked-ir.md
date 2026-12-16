@@ -248,6 +248,8 @@ except `d<D>`.
 - `intrinsic.copy_bytes () %dst %src %n` (contracts/intrinsics.md "Untyped copy"): operands
   `*mut u8`, `*const u8`, `usize`, no result. A copy of `n` bytes with their initialization,
   not a `load` or `store` of any type: the IR's one untyped memory access.
+- `intrinsic.fill_bytes () %dst %val %n` (contracts/intrinsics.md "Byte fill"): operands
+  `*mut u8`, `u8`, `usize`, no result. `n` stores of the `u8` `val` at `dst + 0..n`.
 
 ## Canonical module
 
@@ -867,7 +869,8 @@ reference (`Ref` / `RefMut`); `copy` captures are reserved (no syntax yet, LANG.
   code then checks the CPU against it. Without either request (no reachable dispatch with a
   tested arm, no `std.cpu.features`, a lowest-baseline target) a program has no `runtime.cpu`
   code. `intrinsic.cpu_baseline` is never in the IR: lowering replaces it by its constant.
-- In both modes a lowered `intrinsic.copy_bytes` requests `std.slice.copy_raw`, the fn the
-  backends call in its place (no IR calls it).
+- In both modes a lowered `intrinsic.copy_bytes` / `intrinsic.fill_bytes` requests
+  `std.slice.copy_raw` / `std.slice.fill_raw`, the fn the CPU backends call in its place (no
+  IR calls `copy_raw`; std also calls `fill_raw` directly).
 - Generic decls are never printed, only their instances. `kernel fn`s are printed like fns. Intrinsic calls,
   PTX rows included, print as `intrinsic.<name>`.

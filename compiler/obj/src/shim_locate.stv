@@ -135,7 +135,8 @@ pub fn locate_with(
     return Result.Err(missing_err(candidate.as_str()));
 }
 
-fn current_exe_path() -> Option<string.String> {
+// The path of the running executable (`/proc/self/exe`, else argv[0]).
+pub fn current_exe_path() -> Option<string.String> {
     match io.read_link("/proc/self/exe") {
         Result.Ok(v) => {
             if v.is_some() { return v; }

@@ -19,14 +19,15 @@ usage() {
   echo "usage: run.sh fmt|stave-fmt|clippy|build|test [ARGS]|stage1-rules|stage1-gate|stage1-fmt-gate|stage1-ir-gate [K/N]|stage1-irmut|stage1-opt-gate|stage1-be-gate [UNIT...]|stage1-selfhost-gate|stage1-run-test-gate|stage1-explain-gate|stage1-dump-goldens|stage1-guards [SECTION...]|stage1-conformance|seed fetch|verify|make|verify-rotation|stage1-test|gen|gen-check|gen-stale|lang-budget|dup-gate|check|check-gates|check-gates-rest|unsafe-diff|gpu-ptx-gate|gpu-run|gpu-sanitize|wasm-gate|agent-eval ARGS|bench [ARGS]|cargo ARGS" >&2
   exit 2
 }
-# Run a stave CLI command via STAVE_STAGE1_BIN or a seed-built stage1.
+# Run a stave CLI command via STAVE_STAGE1_BIN or a seed-built stage1. Its caches (the built GPU
+# host shim) go under target/, never under $HOME.
 run_stave() {
   if [ -n "${STAVE_STAGE1_BIN:-}" ]; then
     if [ ! -x "$STAVE_STAGE1_BIN" ]; then
       echo "run.sh: STAVE_STAGE1_BIN is not executable: $STAVE_STAGE1_BIN" >&2
       exit 2
     fi
-    STAVE_STD_DIR="$PWD" "$STAVE_STAGE1_BIN" "$@"
+    STAVE_STD_DIR="$PWD" XDG_CACHE_HOME="$PWD/target/stave-cache" "$STAVE_STAGE1_BIN" "$@"
   else
     _s1="$PWD/target/stage1-run/stave"
     if [ ! -x "$_s1" ]; then
@@ -34,7 +35,7 @@ run_stave() {
       _seed=$(sh "$PWD/tools/ci-step/seed.sh" fetch) || exit 1
       PATH="/bin:/usr/bin" STAVE_STD_DIR="$PWD" timeout 1800 "$_seed" build "$PWD/compiler" -o "$_s1" || exit 1
     fi
-    STAVE_STD_DIR="$PWD" "$_s1" "$@"
+    STAVE_STD_DIR="$PWD" XDG_CACHE_HOME="$PWD/target/stave-cache" "$_s1" "$@"
   fi
 }
 # Verify the pinned seed fixed point once and share the resulting stage1 binary across `check` steps.

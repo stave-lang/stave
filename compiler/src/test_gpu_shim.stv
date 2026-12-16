@@ -1,0 +1,314 @@
+// Tests of the `gpu-sm86` host shim lookup (`build_cmd.gpu_shim_from`): the tailored errors of
+// each lookup source, the in-process build from the library directory, and its cache.
+import build_cmd;
+import fmt_cmd;
+import loops_cmd;
+import paths;
+import shim_cache;
+import test_kit;
+import text;
+import obj.shim_embed;
+import std.debug;
+import std.io;
+import std.mem;
+import std.process;
+import std.string;
+import std.time;
+import std.vec;
+
+fn tmp_dir(tag: &str) -> string.String {
+    let pid = time.now_ns();
+    let d = f"/tmp/stave-gpu-shim-{tag}-{pid}";
+    io.create_dir_all(d.as_str()).unwrap();
+    return d;
+}
+
+// The exit status of a failed lookup, 0 for a shim.
+fn code_of(r: Result<vec.Vec<u8>, i32>) -> i32 {
+    return match r {
+        Result.Ok(_) => 0,
+        Result.Err(c) => c,
+    };
+}
+
+test fn shim_lookup_errors_name_their_source() {
+    let empty = tmp_dir("empty");
+    let lib = tmp_dir("lib");
+    let none: Option<&str> = Option.None;
+    let exe: Option<&str> = Option.Some("/nonexistent/bin/stave");
+
+    let mut e1 = vec.Vec::<u8>.new();
+    let r1 = build_cmd.gpu_shim_from(lib.as_str(), Option.Some(empty.as_str()), exe, none, &mut e1);
+    debug.assert(code_of(r1) == fmt_cmd.EXIT_USAGE, "STAVE_SHIM_DIR without the shim: exit 2");
+    debug.assert(test_kit.has(e1.as_slice(), "stave: missing GPU host shim: ") && test_kit.has(e1.as_slice(), "/gpu-shim-") && test_kit.has(e1.as_slice(), "STAVE_SHIM_DIR is set, so no other place is searched"), "explicit dir: no fallback hint");
+
+    let mut e2 = vec.Vec::<u8>.new();
+    let r2 = build_cmd.gpu_shim_from(lib.as_str(), Option.Some(""), exe, none, &mut e2);
+    debug.assert(code_of(r2) == fmt_cmd.EXIT_USAGE && test_kit.has(e2.as_slice(), "STAVE_SHIM_DIR is empty (unset it, or set it to the directory"), "empty STAVE_SHIM_DIR: exit 2");
+
+    let mut e3 = vec.Vec::<u8>.new();
+    let r3 = build_cmd.gpu_shim_from(lib.as_str(), none, exe, none, &mut e3);
+    debug.assert(code_of(r3) == fmt_cmd.EXIT_USAGE, "no install, no source: exit 2");
+    debug.assert(test_kit.has(e3.as_slice(), "/nonexistent/lib/stave/gpu-shim-") && test_kit.has(e3.as_slice(), "no shim source at ") && test_kit.has(e3.as_slice(), "set STAVE_SHIM_DIR"), "no source: names the install path and the variable");
+    debug.assert(!test_kit.has(e3.as_slice(), "internal compiler error"), "no ICE");
+    let _ = io.remove_dir(empty.as_str());
+    let _ = io.remove_dir(lib.as_str());
+}
+
+test fn shim_cache_key_separates_inputs() {
+    let mut a = shim_cache.Key.new();
+    a.add_str("ab");
+    a.add_str("c");
+    let mut b = shim_cache.Key.new();
+    b.add_str("a");
+    b.add_str("bc");
+    let mut c = shim_cache.Key.new();
+    c.add_str("ab");
+    c.add_str("c");
+    let na = a.name("0.1.0");
+    let nb = b.name("0.1.0");
+    let nc = c.name("0.1.0");
+    debug.assert(na.len() == mem.str_bytes("gpu-shim-0.1.0-").len() + 32, "name: prefix and 32 hex digits");
+    debug.assert(test_kit.has(na.as_bytes(), "gpu-shim-0.1.0-"), "name names the build id");
+    debug.assert(!text.eq(na.as_bytes(), nb.as_bytes()), "input boundaries are part of the key");
+    debug.assert(text.eq(na.as_bytes(), nc.as_bytes()), "same inputs, same key");
+}
+
+// Removes the files in `dir`, then `dir`.
+fn remove_tree(dir: &str) {
+    match io.read_dir(dir) {
+        Result.Ok(ents) => {
+            for k in 0..ents.len() {
+                let f = paths.join(dir, text.string_of(ents.as_slice()[k].name.as_slice()).as_str());
+                if ents.as_slice()[k].kind.is_dir() {
+                    let _ = io.remove_dir(f.as_str());
+                } else {
+                    let _ = io.remove_file(f.as_str());
+                }
+            }
+        }
+        Result.Err(_) => {}
+    }
+    let _ = io.remove_dir(dir);
+}
+
+// The in-process build: a valid shim, stored in the cache and taken from it next time; an entry
+// that is the bare shim (a planted executable without the trailer) is rebuilt.
+test fn shim_builds_from_source_through_the_cache() {
+    let lib = loops_cmd.library_dir().unwrap();
+    let cache = tmp_dir("cache");
+    let none: Option<&str> = Option.None;
+    let exe: Option<&str> = Option.Some("/nonexistent/bin/stave");
+    let mut e1 = vec.Vec::<u8>.new();
+    let first = build_cmd.gpu_shim_from(lib.as_str(), none, exe, Option.Some(cache.as_str()), &mut e1).unwrap();
+    debug.assert(e1.len() == 0 && shim_embed.check_shim(first.as_slice()).is_ok(), "the built shim is valid");
+
+    let ents = io.read_dir(cache.as_str()).unwrap();
+    debug.assert(ents.len() == 1, "one cache entry");
+    let name = text.string_of(ents.as_slice()[0].name.as_slice());
+    debug.assert(test_kit.has(name.as_bytes(), "gpu-shim-"), "entry name");
+    let entry = paths.join(cache.as_str(), name.as_str());
+    let stored = io.read_file(entry.as_str()).unwrap();
+    debug.assert(stored.len() > first.len() && text.eq(&stored.as_slice()[0..first.len()], first.as_slice()), "the entry is the shim and its trailer");
+
+    // a valid shim that differs from a fresh build proves the entry is used
+    let mut marked = vec.Vec::<u8>.new();
+    marked.extend_from_slice(first.as_slice());
+    marked.push(0);
+    let c = shim_cache.open(cache.as_str()).unwrap();
+    debug.assert(c.store(name.as_str(), marked.as_slice()), "stores");
+    let mut e2 = vec.Vec::<u8>.new();
+    let second = build_cmd.gpu_shim_from(lib.as_str(), none, exe, Option.Some(cache.as_str()), &mut e2).unwrap();
+    debug.assert(second.len() == first.len() + 1, "a cache hit returns the entry");
+
+    io.write_file(entry.as_str(), marked.as_slice()).unwrap();
+    let mut e3 = vec.Vec::<u8>.new();
+    let third = build_cmd.gpu_shim_from(lib.as_str(), none, exe, Option.Some(cache.as_str()), &mut e3).unwrap();
+    debug.assert(text.eq(third.as_slice(), first.as_slice()), "a planted executable without the trailer is rebuilt");
+    let again = io.read_file(entry.as_str()).unwrap();
+    debug.assert(text.eq(again.as_slice(), stored.as_slice()), "and stored again");
+
+    remove_tree(cache.as_str());
+}
+
+// What `Cache.load` refuses: a damaged body, an entry under another name, a group- or
+// other-writable entry, a directory, a file shorter than the trailer, a missing entry.
+test fn shim_cache_entry_checks() {
+    let dir = tmp_dir("entries");
+    let c = shim_cache.open(dir.as_str()).unwrap();
+    let body = mem.str_bytes("not really a shim, the cache does not care");
+    debug.assert(c.store("gpu-shim-t-a", body), "stores");
+    debug.assert(text.eq(c.load("gpu-shim-t-a").unwrap().as_slice(), body), "loads what it stored");
+    let pa = paths.join(dir.as_str(), "gpu-shim-t-a");
+    let raw = io.read_file(pa.as_str()).unwrap();
+
+    let mut flipped = vec.Vec::<u8>.new();
+    flipped.extend_from_slice(raw.as_slice());
+    let b0 = flipped[0];
+    flipped[0] = b0 ^ 1u8;
+    let pb = paths.join(dir.as_str(), "gpu-shim-t-b");
+    io.write_file(pb.as_str(), flipped.as_slice()).unwrap();
+    debug.assert(c.load("gpu-shim-t-b").is_none(), "a damaged body is a miss");
+    io.write_file(pb.as_str(), raw.as_slice()).unwrap();
+    debug.assert(c.load("gpu-shim-t-b").is_none(), "an entry copied under another name is a miss");
+
+    io.write_file_mode(pa.as_str(), raw.as_slice(), 438).unwrap();
+    debug.assert(c.load("gpu-shim-t-a").is_none(), "a group- or other-writable entry is a miss");
+    io.write_file_mode(pa.as_str(), raw.as_slice(), 420).unwrap();
+    debug.assert(c.load("gpu-shim-t-a").is_some(), "mode 0644 again: a hit");
+
+    io.write_file(pb.as_str(), &raw.as_slice()[0..10]).unwrap();
+    debug.assert(c.load("gpu-shim-t-b").is_none(), "a short entry is a miss");
+    let pd = paths.join(dir.as_str(), "gpu-shim-t-d");
+    io.create_dir_all(pd.as_str()).unwrap();
+    debug.assert(c.load("gpu-shim-t-d").is_none(), "a directory is a miss");
+    debug.assert(c.load("gpu-shim-t-none").is_none(), "no entry is a miss");
+    remove_tree(dir.as_str());
+}
+
+// A store keeps the `KEEP` newest entries, the one just written among them, and leaves other
+// files alone.
+test fn shim_cache_store_keeps_the_newest_entries() {
+    let dir = tmp_dir("prune");
+    let c = shim_cache.open(dir.as_str()).unwrap();
+    let other = paths.join(dir.as_str(), "unrelated");
+    io.write_file(other.as_str(), mem.str_bytes("x")).unwrap();
+    let n = shim_cache.KEEP + 3;
+    for k in 0..n {
+        let name = f"gpu-shim-t-{k}";
+        debug.assert(c.store(name.as_str(), name.as_bytes()), "stores");
+    }
+    let ents = io.read_dir(dir.as_str()).unwrap();
+    debug.assert(ents.len() == shim_cache.KEEP + 1, "KEEP entries and the unrelated file");
+    let last = n - 1;
+    let newest = f"gpu-shim-t-{last}";
+    debug.assert(c.load(newest.as_str()).is_some(), "the newest entry stays");
+    debug.assert(io.kind(other.as_str()).is_ok(), "a file that is no entry stays");
+    remove_tree(dir.as_str());
+}
+
+// Busy-waits `ms` milliseconds: file times are as coarse as the kernel's tick.
+fn spin_ms(ms: u64) {
+    let t0 = time.now_ns();
+    while time.now_ns() - t0 < ms * 1000000 {}
+}
+
+// A hit counts as a use: of KEEP entries, the one hit last survives the next store, and the
+// oldest unused one goes.
+test fn shim_cache_hit_keeps_an_entry() {
+    let dir = tmp_dir("lru");
+    let c = shim_cache.open(dir.as_str()).unwrap();
+    for k in 0..shim_cache.KEEP {
+        let name = f"gpu-shim-t-{k}";
+        debug.assert(c.store(name.as_str(), name.as_bytes()), "stores");
+        spin_ms(30);
+    }
+    debug.assert(c.load("gpu-shim-t-0").is_some(), "the oldest entry hits");
+    spin_ms(30);
+    debug.assert(c.store("gpu-shim-t-new", mem.str_bytes("new")), "stores");
+    debug.assert(c.load("gpu-shim-t-0").is_some(), "the entry hit last survives");
+    debug.assert(c.load("gpu-shim-t-1").is_none(), "the least recently used entry goes");
+    debug.assert(c.load("gpu-shim-t-new").is_some(), "the new entry stays");
+    let ents = io.read_dir(dir.as_str()).unwrap();
+    debug.assert(ents.len() == shim_cache.KEEP, "KEEP entries stay");
+    remove_tree(dir.as_str());
+}
+
+// Why a directory is refused, and the reasons said for it.
+test fn shim_cache_refusals_are_named() {
+    let base = tmp_dir("refuse");
+    let f = paths.join(base.as_str(), "file");
+    io.write_file(f.as_str(), mem.str_bytes("x")).unwrap();
+    match shim_cache.open_checked(f.as_str()) {
+        Result.Ok(_) => { debug.assert(false, "a regular file is no cache"); }
+        Result.Err(r) => { debug.assert(r.reason().is_none(), "a path that cannot be a directory is refused without a message"); }
+    }
+    debug.assert(shim_cache.Refusal.Unavailable.reason().is_none(), "no reason for an unavailable directory");
+    debug.assert(test_kit.has(mem.str_bytes(shim_cache.Refusal.NotOwned.reason().unwrap()), "owned by you"), "the owner reason");
+    debug.assert(test_kit.has(mem.str_bytes(shim_cache.Refusal.SharedWrite.reason().unwrap()), "writable by group or others"), "the shared-write reason");
+    remove_tree(base.as_str());
+}
+
+// A cache directory that group or others can write is not used, and the build says so once.
+test fn shim_cache_shared_directory_warns_once() {
+    let lib = loops_cmd.library_dir().unwrap();
+    let base = tmp_dir("shared");
+    let cache = paths.join(base.as_str(), "c");
+    io.create_dir_all(cache.as_str()).unwrap();
+    let mut chmod = "/bin/chmod";
+    if io.kind(chmod).is_err() { chmod = "/usr/bin/chmod"; }
+    let image = io.read_file(chmod).unwrap();
+    let mut args = vec.Vec::<string.String>.new();
+    args.push(string.String.from_str("0777"));
+    args.push(string.String.from_str(cache.as_str()));
+    let ran = process.run_image("chmod", image.as_slice(), args.as_slice(), "/", false, 30000).unwrap();
+    debug.assert(ran.exit == 0, "chmod runs");
+    match shim_cache.open_checked(cache.as_str()) {
+        Result.Ok(_) => { debug.assert(false, "a world-writable directory is refused"); }
+        Result.Err(r) => { debug.assert(r.reason().is_some(), "with a reason"); }
+    }
+    let none: Option<&str> = Option.None;
+    let exe: Option<&str> = Option.Some("/nonexistent/bin/stave");
+    let mut e1 = vec.Vec::<u8>.new();
+    let first = build_cmd.gpu_shim_from(lib.as_str(), none, exe, Option.Some(cache.as_str()), &mut e1).unwrap();
+    debug.assert(shim_embed.check_shim(first.as_slice()).is_ok(), "the shim is built without the cache");
+    debug.assert(test_kit.has(e1.as_slice(), "stave: warning: GPU shim cache") && test_kit.has(e1.as_slice(), cache.as_str()) && test_kit.has(e1.as_slice(), "disabled: it is writable by group or others"), "the first build warns");
+    let mut e2 = vec.Vec::<u8>.new();
+    let _ = build_cmd.gpu_shim_from(lib.as_str(), none, exe, Option.Some(cache.as_str()), &mut e2).unwrap();
+    debug.assert(e2.len() == 0, "the second build in the process is quiet");
+    let ents = io.read_dir(cache.as_str()).unwrap();
+    debug.assert(ents.len() == 0, "nothing is stored in it");
+    remove_tree(cache.as_str());
+    remove_tree(base.as_str());
+}
+
+// `open` takes a directory of this user that no one else may write, made if missing.
+test fn shim_cache_open_checks_the_directory() {
+    let base = tmp_dir("open");
+    let d = paths.join(base.as_str(), "a/b");
+    debug.assert(shim_cache.open(d.as_str()).is_some(), "a new directory is made and trusted");
+    let f = paths.join(base.as_str(), "file");
+    io.write_file(f.as_str(), mem.str_bytes("x")).unwrap();
+    debug.assert(shim_cache.open(f.as_str()).is_none(), "a regular file is no cache");
+    let _ = io.remove_dir(d.as_str());
+    let a = paths.join(base.as_str(), "a");
+    let _ = io.remove_dir(a.as_str());
+    remove_tree(base.as_str());
+}
+
+// A `gpu-sm86` build through `build_root` links the image into the shim and times both steps; a
+// stopped build prints no summary lines.
+test fn gpu_build_root_links_and_times_the_shim() {
+    let dir = tmp_dir("app");
+    let main = paths.join(dir.as_str(), "hello.stv");
+    io.write_file(main.as_str(), mem.str_bytes("import std.io;\n\nfn main() -> i32 {\n    io.print(\"hello gpu\\n\");\n    return 7;\n}\n")).unwrap();
+    let target = loops_cmd.target_of("gpu-sm86").unwrap();
+    let mut cli = build_cmd.Cli.defaults(true);
+    cli.root = text.string_of(main.as_bytes());
+    cli.target = string.String.from_str("gpu-sm86");
+    cli.out = Option.Some(text.string_of(dir.as_bytes()));
+    cli.timings = true;
+    cli.summary = true;
+    let cache = tmp_dir("rootcache");
+    cli.shim_cache_dir = Option.Some(text.string_of(cache.as_bytes()));
+    let mut res = build_cmd.build_root(&mut cli, &target).unwrap();
+    debug.assert(res.code == fmt_cmd.EXIT_OK && res.has_elf, "gpu-sm86 build links");
+    debug.assert(shim_embed.find_section_range(res.elf.as_slice(), ".stave.gpu").is_ok(), "the image is in the shim");
+    let t = build_cmd.summary_text(&cli, &res, 1000000u64);
+    debug.assert(test_kit.has(t.as_slice(), "  shim ") && test_kit.has(t.as_slice(), " bytes\n") && test_kit.has(t.as_slice(), "  link "), "--timings shows shim and link");
+    debug.assert(test_kit.has(t.as_slice(), "compiled on CPU in "), "summary line");
+    res.code = fmt_cmd.EXIT_USER;
+    let su = build_cmd.summary_text(&cli, &res, 1000000u64);
+    debug.assert(test_kit.has(su.as_slice(), "compiled on CPU in "), "exit 1: summary line");
+    res.code = fmt_cmd.EXIT_USAGE;
+    let st = build_cmd.summary_text(&cli, &res, 1000000u64);
+    debug.assert(test_kit.has(st.as_slice(), "  shim ") && !test_kit.has(st.as_slice(), "compiled on"), "exit 2: timings, no summary line");
+    res.code = fmt_cmd.EXIT_BUG;
+    let sb = build_cmd.summary_text(&cli, &res, 1000000u64);
+    debug.assert(!test_kit.has(sb.as_slice(), "compiled on"), "exit 3: no summary line");
+    let ents = io.read_dir(cache.as_str()).unwrap();
+    debug.assert(ents.len() == 1, "the shim went to the given cache");
+    remove_tree(cache.as_str());
+    let _ = io.remove_file(main.as_str());
+    let _ = io.remove_dir(dir.as_str());
+}

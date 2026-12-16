@@ -12,6 +12,12 @@
 #        indirect function calls, loops, switches, checked arithmetic, saturating float-to-int
 #        casts (`as|`), `memory.copy` / `memory.fill`, and trap/panic buffer inspection via
 #        `stave_last_panic_ptr` / `stave_last_panic_len`.
+#     3) `tests/conformance/run/simd_narrow_mem.stv` (`wasm32` debug, `wasm32+simd128` debug and
+#        `--release`): sub-16-byte, widening, splat, gather/scatter, and masked SIMD memory forms; the
+#        program asserts every lane itself.
+#     4) `tests/conformance/run/simd_half_lanes.stv` (same three builds): f16/bf16 lanes moved as bits and
+#        converted to and from f32/f64 lanes, asserted bit for bit by the program.
+#     5) f16/bf16 lane arithmetic: every wasm32 build refuses it with a source position.
 #   tools/ci-step/run.sh wasm-gate
 set -eu
 CALLER="$PWD"
@@ -116,7 +122,36 @@ fn switch_val(x: i32) -> i32 {
     };
 }
 
+struct Rgb {
+    pub r: u8,
+    pub g: u16,
+}
+
+impl Copy for Rgb {}
+
+// `Vec.zeroed`, `filled`, `resize` by byte fill (1-byte T, zeroed) and by prefix copies (wider T).
+fn vec_fill_checks() {
+    let sizes = [0usize, 1, 15, 16, 17, 4097];
+    for k in 0..sizes.len() {
+        let n = sizes[k];
+        let z8 = vec.Vec::<u8>.zeroed(n);
+        let z64 = vec.Vec::<u64>.zeroed(n);
+        let f8 = vec.Vec::<u8>.filled(n, 0x5a);
+        let f32v = vec.Vec::<u32>.filled(n, 0x01020304);
+        let fp = vec.Vec::<Rgb>.filled(n, Rgb.{ r: 9, g: 777 });
+        let mut r = vec.Vec::<u16>.filled(2, 1);
+        r.resize(2 + n, 3);
+        debug.assert(z8.len() == n && z64.len() == n && f8.len() == n && f32v.len() == n && fp.len() == n && r.len() == 2 + n, "vec fill len");
+        for i in 0..n {
+            debug.assert(z8[i] == 0 && z64[i] == 0 && f8[i] == 0x5a && f32v[i] == 0x01020304, "vec fill value");
+            debug.assert(fp[i].r == 9 && fp[i].g == 777 && r[i + 2] == 3, "vec fill struct / resize");
+        }
+        debug.assert(r[0] == 1 && r[1] == 1, "vec resize prefix");
+    }
+}
+
 fn main() {
+    vec_fill_checks();
     let mut v = vec.Vec::<u32>.new();
     for i in 0..32u32 {
         v.push(i * 3);
@@ -509,6 +544,61 @@ EOF
 "$S1" ir build "$OUT/reactor.ir" -o "$OUT/reactor-ir.wasm"
 "$BETOOL" wasm "$OUT/reactor.ir" -o "$OUT/reactor-betool.wasm"
 
+# 3. Sub-16-byte and per-lane SIMD memory forms: the conformance case asserts every lane it prints, so a
+#    wrong lane traps in `_start` (its stdout goes nowhere on wasm32).
+mkdir -p "$OUT/narrow/src"
+cat > "$OUT/narrow/stave.toml" <<'EOF'
+name = "wasm_narrow"
+kind = "bin"
+EOF
+cp "$ROOT/tests/conformance/run/simd_narrow_mem.stv" "$OUT/narrow/src/main.stv"
+"$S1" build "$OUT/narrow" --target wasm32 -o "$OUT/narrow-dbg.wasm"
+"$S1" build "$OUT/narrow" --target wasm32+simd128 -o "$OUT/narrow-simd128.wasm"
+"$S1" build "$OUT/narrow" --release --target wasm32+simd128 -o "$OUT/narrow-simd128-rel.wasm"
+
+# 4. f16/bf16 lanes: the conformance case asserts every converted or moved lane bit for bit.
+mkdir -p "$OUT/half/src"
+cat > "$OUT/half/stave.toml" <<'EOF'
+name = "wasm_half"
+kind = "bin"
+EOF
+cp "$ROOT/tests/conformance/run/simd_half_lanes.stv" "$OUT/half/src/main.stv"
+"$S1" build "$OUT/half" --target wasm32 -o "$OUT/half-dbg.wasm"
+"$S1" build "$OUT/half" --target wasm32+simd128 -o "$OUT/half-simd128.wasm"
+"$S1" build "$OUT/half" --release --target wasm32+simd128 -o "$OUT/half-simd128-rel.wasm"
+
+# 5. f16/bf16 lane arithmetic is refused with a source position (the op's, else its fn's: the IR gives
+#    sites to calls and trapping ops only) on every wasm32 build, also where simd128 would inline the op
+#    into its single use.
+mkdir -p "$OUT/half-arith/src"
+cat > "$OUT/half-arith/stave.toml" <<'EOF'
+name = "wasm_half_arith"
+kind = "bin"
+EOF
+cat > "$OUT/half-arith/src/main.stv" <<'EOF'
+import std.debug;
+
+fn main() {
+    let a = u16x8.load(&[0x3c00u16, 0xc000, 0, 0x8000, 0x7c00, 0x7e01, 1, 0x7bff], 0).bitcast::<f16x8>();
+    let mut o: [u16; 8] = [0; 8];
+    (a + a).bitcast::<u16x8>().store(&mut o, 0);
+    debug.assert(o[0] == 0x4000, "f16 add");
+}
+EOF
+for half_t in wasm32 wasm32+simd128; do
+  for half_r in "" --release; do
+    if "$S1" build "$OUT/half-arith" $half_r --target "$half_t" -o "$OUT/half-arith.wasm" >"$OUT/half-arith.log" 2>&1; then
+      echo "wasm-gate: f16x8 lane arithmetic built for $half_t $half_r" >&2
+      exit 1
+    fi
+    if ! grep -Eq 'f16/bf16 lanes on wasm32 support only .* (at src/main.stv:6:|in the fn at src/main.stv:3:)' "$OUT/half-arith.log"; then
+      echo "wasm-gate: f16x8 lane arithmetic for $half_t $half_r: no refusal at its source position" >&2
+      cat "$OUT/half-arith.log" >&2
+      exit 1
+    fi
+  done
+done
+
 cat > "$OUT/verify.mjs" <<'EOF'
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
@@ -825,6 +915,21 @@ for (const rName of [
     const msg = readPanic(pInst);
     assert.match(msg, /^panic: Contract at /, `${rName}: Contract ensures_trap header: ${msg}`);
     assert.match(msg, /result < 10/, `${rName}: Contract ensures_trap clause: ${msg}`);
+  }
+  passed++;
+}
+
+for (const nName of ['narrow-dbg.wasm', 'narrow-simd128.wasm', 'narrow-simd128-rel.wasm', 'half-dbg.wasm', 'half-simd128.wasm', 'half-simd128-rel.wasm']) {
+  const nBytes = fs.readFileSync(`${dir}/${nName}`);
+  assert.equal(hasSimd128InCode(nBytes), !nName.endsWith('-dbg.wasm'), `${nName}: 0xFD instructions iff simd128`);
+  const nInst = new WebAssembly.Instance(loadWasm(nName), { env: {} });
+  try {
+    nInst.exports._start();
+  } catch (e) {
+    const ptr = nInst.exports.stave_last_panic_ptr();
+    const len = nInst.exports.stave_last_panic_len();
+    const msg = new TextDecoder('utf-8').decode(new Uint8Array(nInst.exports.memory.buffer, ptr, len));
+    assert.fail(`${nName}: ${e} ${msg}`);
   }
   passed++;
 }

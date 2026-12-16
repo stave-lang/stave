@@ -59,6 +59,8 @@ if [ -z "${STAVE_GOLDEN:-}" ] || ! command -v golden_manifest_init >/dev/null 2>
 x64fn_floor_corpus=1015
 x64fn_floor_set=18
 x64fn_max_ext_fault=25
+# corpus fns with f16 / bf16 lanes (x86-64 has none: a CHECK-ONLY root builds them only for wasm32)
+x64fn_max_half_fault=32
 x64fn_dir="$OUT/x64fn"
 rm -rf "$x64fn_dir"
 mkdir -p "$x64fn_dir/set"
@@ -169,6 +171,7 @@ x64fn_have_set=0
 x64fn_n=0
 x64fn_bad=0
 x64fn_ext_fault=0
+x64fn_half_fault=0
 x64fn_ref=0
 x64fn_k=0
 while read -r x64fn_in x64fn_s1 x64fn_key; do
@@ -177,17 +180,20 @@ while read -r x64fn_in x64fn_s1 x64fn_key; do
   if [ "$x64fn_x" = 0 ] && [ -s "$x64fn_s1" ]; then
     x64fn_f_unsup=$(grep -c -E '^fn [0-9]+ unsupported ' "$x64fn_s1" || true)
     x64fn_f_ext=$(grep -c -E '^fn [0-9]+ fault .*: reference to a fn without a body"$' "$x64fn_s1" || true)
-    x64fn_f_oth=$(grep -E '^fn [0-9]+ fault ' "$x64fn_s1" | grep -cv -E ': reference to a fn without a body"$' || true)
-    if [ "$x64fn_k" -gt "$x64fn_ncorpus" ] && [ "$x64fn_f_ext" != 0 ]; then
-      x64fn_f_oth=$((x64fn_f_oth + x64fn_f_ext))
+    x64fn_f_half=$(grep -c -E '^fn [0-9]+ fault .*: f16 / bf16 lanes, or wider than ' "$x64fn_s1" || true)
+    x64fn_f_oth=$(grep -E '^fn [0-9]+ fault ' "$x64fn_s1" | grep -cv -E ': reference to a fn without a body"$|: f16 / bf16 lanes, or wider than ' || true)
+    if [ "$x64fn_k" -gt "$x64fn_ncorpus" ]; then
+      x64fn_f_oth=$((x64fn_f_oth + x64fn_f_ext + x64fn_f_half))
       x64fn_f_ext=0
+      x64fn_f_half=0
     fi
     x64fn_ext_fault=$((x64fn_ext_fault + x64fn_f_ext))
+    x64fn_half_fault=$((x64fn_half_fault + x64fn_f_half))
     x64fn_f_bad=$((x64fn_f_unsup + x64fn_f_oth))
     if [ "$x64fn_f_bad" != 0 ]; then
       if [ "$x64fn_bad" -lt 40 ]; then
         echo "stage1-be-gate: x64fn: $x64fn_key has $x64fn_f_bad unexpected fault/unsupported fn(s):"
-        grep -E '^fn [0-9]+ (fault|unsupported) ' "$x64fn_s1" | grep -v -E ': reference to a fn without a body"$' | head -n 5
+        grep -E '^fn [0-9]+ (fault|unsupported) ' "$x64fn_s1" | grep -v -E ': reference to a fn without a body"$|: f16 / bf16 lanes, or wider than ' | head -n 5
       fi
       x64fn_bad=$((x64fn_bad + x64fn_f_bad))
       fail=1
@@ -207,9 +213,13 @@ while read -r x64fn_in x64fn_s1 x64fn_key; do
   fi
 done < "$x64fn_dir/keys.txt"
 golden_manifest_finish be x64fn.sha "$x64fn_manifest" || fail=1
-echo "stage1-be-gate: x64fn: $x64fn_n fns built ($x64fn_have corpus texts, $x64fn_have_set of the set, $x64fn_ref refused, $x64fn_ext_fault extern-body faults, $x64fn_bad unexpected)"
+echo "stage1-be-gate: x64fn: $x64fn_n fns built ($x64fn_have corpus texts, $x64fn_have_set of the set, $x64fn_ref refused, $x64fn_ext_fault extern-body faults, $x64fn_half_fault f16/bf16-lane faults, $x64fn_bad unexpected)"
 if [ "$x64fn_ext_fault" -gt "$x64fn_max_ext_fault" ]; then
   echo "stage1-be-gate: x64fn: $x64fn_ext_fault extern-body faults, ceiling is $x64fn_max_ext_fault"
+  fail=1
+fi
+if [ "$x64fn_half_fault" -gt "$x64fn_max_half_fault" ]; then
+  echo "stage1-be-gate: x64fn: $x64fn_half_fault f16/bf16-lane faults, ceiling is $x64fn_max_half_fault"
   fail=1
 fi
 x64fn_floor=$(be_floor)

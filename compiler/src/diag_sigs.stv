@@ -398,7 +398,7 @@ fn lit_or_type(buf: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, nm: &int
 // none.
 pub fn eval_code(code: u8) -> u16 {
     if code == consteval.EV_NO_TYPE || code == consteval.EV_INFER { return 202; }
-    if code == consteval.EV_MISMATCH || code == consteval.EV_CONST_ARG { return 201; }
+    if code == consteval.EV_MISMATCH || code == consteval.EV_CONST_ARG || code == consteval.EV_NOT_VALUE { return 201; }
     if code == consteval.EV_NO_OP { return 206; }
     if code == consteval.EV_MALFORMED || code == consteval.EV_FLOAT || code == consteval.EV_RANGE || code == consteval.EV_INDEX { return 203; }
     if code == consteval.EV_LOSSY { return 204; }
@@ -412,6 +412,7 @@ pub fn eval_code(code: u8) -> u16 {
     if code == consteval.EV_DUP_FIELD { return 105; }
     if code == consteval.EV_PRIVATE { return 106; }
     if code == consteval.EV_EMBED { return 1004; }
+    if code == consteval.EV_NO_FIELD || code == consteval.EV_MISSING_FIELD { return 208; }
     return 0;
 }
 
@@ -568,6 +569,9 @@ fn eval_diags_opt(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: Opti
         } else if code == consteval.EV_CONST_ARG {
             d.begin(eval_code(code), "const-arg");
             d.arg("operand", src);
+        } else if code == consteval.EV_NOT_VALUE {
+            d.begin(eval_code(code), "not-value");
+            d.arg("operand", src);
         } else if consteval.is_vec_spelling(code) {
             d.begin(eval_code(code), if code == consteval.EV_VEC_LANES then "lanes" else if code == consteval.EV_VEC_GENERIC_LANE then "generic-lane" else if code == consteval.EV_VEC_LANE_TYPE then "lane-type" else "");
             d.arg("spelled", src);
@@ -625,6 +629,22 @@ fn eval_diags_opt(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: Opti
                     d.role("decl", f as% u32, s, e - s);
                 }
             }
+        } else if code == consteval.EV_NO_FIELD {
+            d.begin(eval_code(code), "");
+            d.arg("name", src);
+            if x != NONE {
+                d.arg("type", nm.tab.text(ds.name.as_slice()[x as usize] as usize));
+            } else {
+                buf.clear();
+                display(&mut buf, sg, ds, nm, &sc, ty);
+                d.arg("type", buf.as_slice());
+            }
+        } else if code == consteval.EV_MISSING_FIELD {
+            d.begin(eval_code(code), "missing-field");
+            d.arg("name", nm.tab.text(x as usize));
+            buf.clear();
+            display(&mut buf, sg, ds, nm, &sc, ty);
+            d.arg("type", buf.as_slice());
         } else if code == consteval.EV_EMBED {
             if x as% u8 == consteval.EM_TOO_LARGE {
                 d.begin(1004, "too-large");

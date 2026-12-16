@@ -718,7 +718,7 @@ fix = { description = "end every path of the `else` block with `return`, `break`
 code = "E0208"
 severity = "error"
 area = "types"
-rule = "no method or field `<name>` on type `<T>`; case `scalar-order`: `max` or `min` on an int or float, the base text with a `help` that writes the comparison; case `dependency`: only a trait impl of a package that takes no part in the call (not the calling package, `std`, a direct dependency, or the package of the receiver type at that level, of `T` for `&T` and `&mut T`) has the method, and the fix names the package to add; case `missing-field`: a struct literal without a field; case `pattern-missing-field`: a struct or struct-like variant pattern that does not name every field (`f: _` ignores one), by value or through a reference, at the type name; not reported with a misspelled field of the same pattern; case `reserved`: a type-relative name reserved for a built-in stage0 does not compile (`TxN.load_first_fault`)"
+rule = "no method or field `<name>` on type `<T>`; a tuple step `.N` names an element only when N is one to nine ASCII decimal digits (leading zeros allowed: `t.01` is `t.1`) whose value is below the element count; a suffix, radix prefix, `_`, or 10 or more digits names none; case `scalar-order`: `max` or `min` on an int or float, the base text with a `help` that writes the comparison; case `dependency`: only a trait impl of a package that takes no part in the call (not the calling package, `std`, a direct dependency, or the package of the receiver type at that level, of `T` for `&T` and `&mut T`) has the method, and the fix names the package to add; case `missing-field`: a struct literal without a field; case `pattern-missing-field`: a struct or struct-like variant pattern that does not name every field (`f: _` ignores one), by value or through a reference, at the type name; not reported with a misspelled field of the same pattern; case `reserved`: a type-relative name reserved for a built-in stage0 does not compile (`TxN.load_first_fault`)"
 holes = { name = "name", type = "type", missing = "pattern", added = "pattern", mask = "type", callee = "path", signature = "source", cmp = "text-literal", package = "name" }
 choices = { cmp = [">", "<"] }
 message = "no method or field `{name}` on type `{type}`"
@@ -1099,7 +1099,7 @@ fix = { description = "give `{name}` an owned type, or store a raw pointer (`*co
 code = "E0414"
 severity = "error"
 area = "kinds"
-rule = "generic parameter instantiated with a view without the `T: view` bound: at every use of a generic fn, method, impl, or type (a call, a fn item used as a value, an operator, a trait method's own params); an impl whose param has no `view` bound does not apply to a view; case `drop`: an `impl Drop` whose param has no `view` bound at a place where its type takes one (a destructor runs for every instance of its type)"
+rule = "generic parameter instantiated with a view without the `T: view` bound: at every use of a generic fn, method, impl, or type (a call, a fn item used as a value, an operator, a trait method's own params); an impl whose param has no `view` bound does not apply to a view; a trait bound of the param (other than `Flat` and `Frozen`) the view breaks is reported instead (E0901 case `view`), at an alias's own params too; case `container`: the param is of a struct or enum of the built-in packages; case `container-impl`: of an impl of one (that impl refuses the view, whatever the type takes); case `drop`: an `impl Drop` whose param has no `view` bound at a place where its type takes one (a destructor runs for every instance of its type)"
 holes = { param = "name", type = "type", generic = "path" }
 message = "`{type}` is a view, but parameter `{param}` of `{generic}` has no `view` bound"
 labels = [{ at = "primary", text = "view type argument" }, { at = "param", text = "`{param}` declared here" }]
@@ -1109,6 +1109,11 @@ fix = { description = "add the bound `{param}: view` to `{generic}`, or pass an 
 message = "`{type}` is a view, and `{generic}` does not accept views: its parameter `{param}` has no `view` bound"
 labels = [{ at = "primary", text = "view type argument" }, { at = "param", text = "`{param}` declared here" }]
 fix = { description = "keep `{type}` in a local or in a container whose parameter is `view`-bounded (`vec.Vec`, `Option`), or store an owned value" }
+
+[diag.cases.container-impl]
+message = "`{type}` is a view, and the impl of `{generic}` used here does not accept views: its parameter `{param}` has no `view` bound"
+labels = [{ at = "primary", text = "view type argument" }, { at = "param", text = "`{param}` declared here" }]
+fix = { description = "pass an owned type for `{param}`: this impl of `{generic}` applies to no view" }
 
 [diag.cases.drop]
 message = "`impl Drop for {type}` does not cover views: `{generic}` takes a view there, but parameter `{param}` of the impl has no `view` bound"
@@ -2043,7 +2048,7 @@ fix = { description = "convert it to `i32`, `u32`, `i64`, `u64`, `isize`, `usize
 code = "E0901"
 severity = "error"
 area = "generics"
-rule = "method or operator not provided by the generic's bounds (reported at the definition)"
+rule = "method or operator not provided by the generic's bounds (reported at the definition); case `unsatisfied`: a type does not implement a trait that a bound of the generic param it is bound to, or a trait call, requires; case `view`: a view bound to a param without `view` breaks one of its trait bounds other than `Flat` and `Frozen` (E0414 when it breaks none)"
 holes = { name = "source", param = "name" }
 message = "`{name}` is not provided by the bounds of `{param}`"
 labels = [{ at = "primary", text = "needs a bound on `{param}`" }, { at = "param", text = "`{param}` declared here" }]
@@ -2053,6 +2058,11 @@ fix = { description = "add a trait bound that provides `{name}`: `<{param}: Trai
 message = "`{name}` does not implement `{param}`"
 labels = [{ at = "primary", text = "required by a bound here" }, { at = "param", text = "the bound's parameter is declared here" }]
 fix = { description = "implement `{param}` for `{name}`, or pass a type that implements it" }
+
+[diag.cases.view]
+message = "`{name}` does not implement `{param}`"
+labels = [{ at = "primary", text = "required by a bound here" }, { at = "param", text = "the bound's parameter is declared here" }]
+fix = { description = "pass an owned type that implements `{param}`: `{name}` is a view, and the parameter takes no view (it has no `view` bound), so an impl of `{param}` for it would not help" }
 
 [[diag]]
 code = "E0902"
@@ -2208,7 +2218,7 @@ fix = { description = "use a struct with one field per column, e.g. `struct Row 
 code = "E0911"
 severity = "error"
 area = "generics"
-rule = "`size_of::<T>()` / `align_of::<T>()` / `needs_drop::<T>()` of a concrete type that has no layout to report: unsized (`str`, `[T]`); a type taller than the type height limit is never created (E0005 case `type`); at the call, in a const-expr too. Case `size`: a parameter, binding, expression value (all but a place read in place: contracts/lang-details.md, Size limits), or return value of a fn whose type takes more than 2^28 bytes, once per type and fn, at its first binding. Case `overflow`: such a value whose type's size does not fit in 64 bits. Case `frame`: the values of a fn (those, two slots for a value `if` / `match` (its result and the live arm, whatever the arm count), plus each call's result, by-value receiver, and arguments, whatever the callee) take more than 704,643,072 bytes together ((1 GiB - 16 MiB) / 1.5), at the fn. Case `instance`: a value past 2^28 bytes in an instance of a generic fn; `overflow` and `frame` also apply per instance, naming it, and so does `overflow` for a type with a param whose layout lowering reads (a `size_of` / `align_of` / `needs_drop` type, the row type of a `std.soa` row built-in); case `instance-layout`: such a type that the instance makes unsized; once per instance, at the generic fn"
+rule = "`size_of::<T>()` / `align_of::<T>()` / `needs_drop::<T>()` of a concrete type that has no layout to report: unsized (`str`, `[T]`); a type taller than the type height limit is never created (E0005 case `type`); at the call, in a const-expr too; not for a type whose layout fails only on errors already reported: each part without a layout (through fields, elements, and type arguments) is or holds a field of a struct or a struct-like variant whose written type failed on an error reported where it was lowered (a length with an error, also through a field, element, or type argument), and a part without a layout of its own is reported whatever the order of the parts; still reported: a field typed by an alias whose type has the error, a tuple-variant payload, a field whose length is a layout query of a type without a layout, whether or not that query has its own E0911, and cases `instance` / `instance-layout`. Case `size`: a parameter, binding, expression value (all but a place read in place: contracts/lang-details.md, Size limits), or return value of a fn whose type takes more than 2^28 bytes, once per type and fn, at its first binding. Case `overflow`: such a value whose type's size does not fit in 64 bits. Case `frame`: the values of a fn (those, two slots for a value `if` / `match` (its result and the live arm, whatever the arm count), plus each call's result, by-value receiver, and arguments, whatever the callee) take more than 704,643,072 bytes together ((1 GiB - 16 MiB) / 1.5), at the fn. Case `instance`: a value past 2^28 bytes in an instance of a generic fn; `overflow` and `frame` also apply per instance, naming it, and so does `overflow` for a type with a param whose layout lowering reads (a `size_of` / `align_of` / `needs_drop` type, the row type of a `std.soa` row built-in); case `instance-layout`: such a type that the instance makes unsized; once per instance, at the generic fn"
 holes = { type = "type", bytes = "int", instance = "path", fn = "path" }
 message = "`{type}` has no layout for `size_of` / `align_of` / `needs_drop`"
 labels = [{ at = "primary", text = "no size or alignment for this type" }]
@@ -2538,11 +2548,11 @@ fix = { description = "launch with a block size that is a multiple of 32 and div
 code = "E1203"
 severity = "error"
 area = "gpu-program"
-rule = "invalid `[run]` or `[gpu]` manifest value (gpu-program.md \"Manifest keys\"); the primary span is the value in `stave.toml`"
+rule = "invalid `[run]`, `[gpu]`, or `[wasm]` manifest value (gpu-program.md \"Manifest keys\"; `[wasm]` page counts are integers 1 to 65536, `initial_pages` at most `max_pages`); the primary span is the value in `stave.toml`"
 holes = { key = "source" }
 message = "invalid value for `{key}` in `stave.toml`"
 labels = [{ at = "primary", text = "invalid value" }]
-fix = { description = "write a size as a string of digits and one unit `B`, `KiB`, `MiB`, `GiB`, or `TiB`, e.g. `{key} = \"8MiB\"`" }
+fix = { description = "write `{key}` in the form its table takes" }
 
 [diag.cases.stack]
 fix = { description = "write a size of at least 4KiB, e.g. `stack = \"8MiB\"`" }
@@ -2555,6 +2565,9 @@ fix = { description = "write an integer multiple of 32 from 32 to 1024, e.g. `bl
 
 [diag.cases.poll]
 fix = { description = "write `poll = \"adaptive\"` or `poll = \"busy\"`" }
+
+[diag.cases.wasm-pages]
+fix = { description = "write integers from 1 to 65536, with `initial_pages` at most `max_pages`, e.g. `initial_pages = 16` and `max_pages = 256`" }
 
 [[diag]]
 code = "E1204"

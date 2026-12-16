@@ -3,9 +3,10 @@
 // related span and stage0's message (the component that breaks it, its path, the reason; case
 // `self`; case `depth` past the type depth limit); a written application in a signature or a
 // `let` annotation; a unit variant value; a bounded param of the caller holds; a view bound to a
-// param without `view` and without `Flat` (E0414, its bounds not checked: in a signature, a body's
-// written type, at a call, at an impl's method named through its type, case `container` for a
-// struct of std); the row rule of `std.soa` before the bounds; an alias with bounded params, its
+// param without `view` and without `Flat` (E0901 case `view` for each trait bound it breaks, else
+// E0414, at an alias's own params too: in a signature, a body's written type, at a call, at an
+// impl's method named through its type, case `container` for a struct of std, `container-impl`
+// for an impl of one); the row rule of `std.soa` before the bounds; an alias with bounded params, its
 // own params checked first, and an alias applying it; a trait's own `Self` in a signature; the
 // error flag of a body with a report; a type sharing its parts walked once per distinct part; any
 // other bound (E0901 `unsatisfied`).
@@ -27,7 +28,7 @@ import std.vec;
 
 const CORE: &str = "pub enum Option<T: view> { Some(T), None }\npub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub trait Send {}\npub trait Sync {}\npub trait Flat {}\npub trait Frozen {}\n";
 
-const CELL: &str = "pub struct Cell<T> { v: T }\n";
+const CELL: &str = "pub struct Cell<T> { v: T }\npub struct Slot<T: view> { v: Option<T> }\nimpl<T> Slot<T> {\n    pub fn make() -> Slot<T> { return Slot.{ v: Option.None }; }\n}\n";
 
 const SOA: &str = "pub struct Soa<T: Flat> { n: usize }\nimpl<T: Flat> Soa<T> {\n    pub fn new() -> Soa<T> { return Soa.{ n: 0 }; }\n}\n";
 
@@ -70,6 +71,18 @@ fn message_at(d: &diag.Diags, c: u16, off: u32) -> vec.Vec<u8> {
     return out;
 }
 
+// The fix text of the row of d at offset off with code c.
+fn fix_at(d: &diag.Diags, c: u16, off: u32) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    for i in 0..d.len() {
+        if d.code.as_slice()[i] == c && d.start.as_slice()[i] == off {
+            d.expand(i, d.reg.shape_fix.get(d.shape.as_slice()[i] as usize), true, &mut out);
+            return out;
+        }
+    }
+    return out;
+}
+
 // Whether the row of d at offset off with code c has message m and its param's name at p.
 fn says(d: &diag.Diags, c: u16, off: u32, m: &str, p: u32) -> bool {
     let got = message_at(d, c, off);
@@ -97,15 +110,22 @@ test fn holding_bounds() {
     debug.assert(test_unsafety.flags(&tc, &o, "g") & tc_facts.B_ERROR == 0, "no error");
 }
 
-test fn view_rule_before_bounds() {
+test fn view_rule_and_bounds() {
     let (d, _, o) = run("fn plain<T: Flat + Copy>() {}\nfn need<T: view + Flat>() {}\nfn f() {\n    plain::<&u32>();\n    need::<&u32>();\n}\nfn main() {}\n");
     let r = test_spawn_scope.rows(&d);
     debug.assert(r.len() == 4 && test_spawn_scope.has(&r, 1407, o.at(0, "plain::<", 0)) && test_spawn_scope.has(&r, 1407, o.at(0, "need::<", 0)), "a `Flat` param: E1407 names the view, no E0414");
-    let (d2, tc2, o2) = run("trait K {}\nfn plain<T: K>() {}\nfn f() {\n    plain::<&u32>();\n}\nfn main() {}\n");
+    let (d2, tc2, o2) = run("trait K {}\nfn plain<T: K>() {}\nfn copied<T: Copy>() {}\nfn f() {\n    plain::<&u32>();\n    copied::<&u32>();\n}\nfn main() {}\n");
     let r2 = test_spawn_scope.rows(&d2);
-    debug.assert(r2.len() == 2 && says(&d2, 414, o2.at(0, "plain::<", 0), "`&u32` is a view, but parameter `T` of `main.plain` has no `view` bound", o2.at(0, "T: K", 0)), "E0414 at the callee's name, its bound not asked");
+    debug.assert(r2.len() == 4 && says(&d2, 901, o2.at(0, "plain::<", 0), "`&u32` does not implement `K`", o2.at(0, "T: K", 0)), "a bound the view breaks: E0901 names it, no E0414");
+    debug.assert(says(&d2, 414, o2.at(0, "copied::<", 0), "`&u32` is a view, but parameter `T` of `main.copied` has no `view` bound", o2.at(0, "T: Copy", 0)), "bounds that hold: E0414 at the callee's name");
+    debug.assert(fix_at(&d2, 901, o2.at(0, "plain::<", 0)).as_slice().eq(mem.str_bytes("pass an owned type that implements `K`: `&u32` is a view, and the parameter takes no view (it has no `view` bound), so an impl of `K` for it would not help")), "case `view`: no impl suggested");
     let fl = test_unsafety.flags(&tc2, &o2, "f");
     debug.assert(fl & tc_facts.B_ERROR != 0 && fl & tc_facts.B_ERROR_UNK == 0, "the body has an error, its state known");
+    let (d3, _, o3, gap3) = run_gap("trait K {}\nimpl K for u32 {}\nstruct W<T: K> { pub x: T }\ntype A<T: K> = W<T>;\ntype B<T: Copy> = W<T>;\nfn f(a: A<&u32>) {}\nfn g(w: W<&u32>) {}\nfn h(b: B<&u32>) {}\nfn main() {}\n");
+    debug.assert(d3.len() == 3 && !gap3, "one row per application");
+    debug.assert(says(&d3, 901, o3.at(0, "A<&u32>", 0), "`&u32` does not implement `K`", o3.at(0, "T: K> = W", 0)), "an alias's own param: the bound the view breaks");
+    debug.assert(says(&d3, 901, o3.at(0, "W<&u32>", 0), "`&u32` does not implement `K`", o3.at(0, "T: K> { pub", 0)), "a struct's param: the same");
+    debug.assert(says(&d3, 414, o3.at(0, "B<&u32>", 0), "`&u32` is a view, but parameter `T` of `main.B` has no `view` bound", o3.at(0, "T: Copy> = W", 0)), "an alias's bounds that hold: E0414");
 }
 
 test fn soa_row_first() {
@@ -220,6 +240,8 @@ test fn views_for_params_without_view() {
     debug.assert(says(&d4, 414, o4.at(0, "new();", 0), "`&u8` is a view, but parameter `U` of `main.S` has no `view` bound", o4.at(0, "U> S<U>", 0)), "an impl's param: the struct it is for named");
     let (d5, _, o5) = run("import std.cell;\nfn g(c: cell.Cell<&u8>) {}\nfn main() {}\n");
     debug.assert(d5.len() == 1 && says(&d5, 414, o5.at(0, "cell.Cell<", 0), "`&u8` is a view, and `std.cell.Cell` does not accept views: its parameter `T` has no `view` bound", o5.at(3, "T>", 0)), "case `container`: a struct of std");
+    let (d6, _, o6) = run("import std.cell;\nfn f() {\n    let _ = cell.Slot::<&u8>.make();\n}\nfn main() {}\n");
+    debug.assert(d6.len() == 1 && says(&d6, 414, o6.at(0, "make();", 0), "`&u8` is a view, and the impl of `std.cell.Slot` used here does not accept views: its parameter `T` has no `view` bound", o6.at(3, "T> Slot<T>", 0)), "case `container-impl`: an impl of a std struct that takes views");
 }
 
 // 2^40 leaves, 41 distinct types: each binding's walks visit a distinct type once.

@@ -486,3 +486,69 @@ test fn alias_dag_site_dedup_and_budget_guard() {
     debug.assert(!d22.bad.get(), "valid diagnostic rows for over-budget discarded-param DAG");
     debug.assert(over22 == holds.OVER_SIGS && d22.len() >= 1 && d22.code.as_slice()[0] == 902, "L22 discarded-param DAG hits E0902 without NONE span panic");
 }
+
+fn push_decl(src: &mut vec.Vec<u8>, head: &str, k: u32, mid: &str, j: u32, end: &str) {
+    src.extend_from_slice(mem.str_bytes(head));
+    text.push_u32(src, k);
+    src.extend_from_slice(mem.str_bytes(mid));
+    if j != NONE { text.push_u32(src, j); }
+    src.extend_from_slice(mem.str_bytes(end));
+}
+
+// Chains declared against their dependency order: each decl waits on the one after it, so every
+// round finishes one link. Values, alias targets, and array lengths still settle, and a cycle
+// at the end of a chain leaves the whole chain without a value.
+test fn reverse_dependency_chains_settle() {
+    let n: u32 = 3000;
+    let mut src = vec.Vec::<u8>.new();
+    for k in 0..n - 1 {
+        push_decl(&mut src, "const C", k, ": usize = C", k + 1, " + 1;\n");
+        push_decl(&mut src, "type A", k, " = A", k + 1, ";\n");
+    }
+    push_decl(&mut src, "const C", n - 1, ": usize = 1;\n", NONE, "");
+    push_decl(&mut src, "type A", n - 1, " = [u8; C", n - 2, "];\n");
+    src.extend_from_slice(mem.str_bytes("const LEN: usize = size_of::<A0>();\nstruct S { a: [u16; C0] }\nconst SS: usize = size_of::<S>();\n"));
+    for k in 0..499u32 {
+        push_decl(&mut src, "const D", k, ": usize = D", k + 1, " + 1;\n");
+    }
+    src.extend_from_slice(mem.str_bytes("const D499: usize = D0;\nfn main() -> i32 { return 0; }\n"));
+    let (o, sg) = build(text.string_of(src.as_slice()).as_str());
+    debug.assert(sg.cx.skip == consteval.CV_NONE, "nothing undecided");
+    debug.assert(value_is(&o, &sg, "C0", false, 3000) && value_is(&o, &sg, "C2999", false, 1), "a reverse const chain has every value");
+    debug.assert(value_is(&o, &sg, "LEN", false, 2) && value_is(&o, &sg, "SS", false, 6000), "a reverse alias chain and a struct reach the chain's values");
+    debug.assert(fails(&o, &sg, "D0") && fails(&o, &sg, "D250") && fails(&o, &sg, "D499"), "a chain that ends in a cycle has no value");
+}
+
+// Decls that name every link of a chain that settles one link per round: a const's value, an
+// alias's array length, and an array length of `size_of`s of structs that wait on the chain. Each
+// wakes once per link and resumes its scan where it stopped, and every value still settles.
+test fn fan_in_dependencies_settle() {
+    let n: u32 = 3000;
+    let m: u32 = 100;
+    let mut src = vec.Vec::<u8>.new();
+    src.extend_from_slice(mem.str_bytes("const C0: usize = 1;\n"));
+    for k in 1..n {
+        push_decl(&mut src, "const C", k, ": usize = C", k - 1, " + 1;\n");
+    }
+    for k in 0..m {
+        push_decl(&mut src, "struct S", k, " { a: [u8; C", k, "] }\n");
+    }
+    src.extend_from_slice(mem.str_bytes("const FAN: usize = C0"));
+    for k in 1..n {
+        push_decl(&mut src, " + C", k, "", NONE, "");
+    }
+    src.extend_from_slice(mem.str_bytes(";\ntype FA = [u8; C0"));
+    for k in 1..m {
+        push_decl(&mut src, " + C", k, "", NONE, "");
+    }
+    src.extend_from_slice(mem.str_bytes("];\nconst FL: usize = size_of::<FA>();\ntype SA = [u8; size_of::<S0>()"));
+    for k in 1..m {
+        push_decl(&mut src, " + size_of::<S", k, ">()", NONE, "");
+    }
+    src.extend_from_slice(mem.str_bytes("];\nconst SL: usize = size_of::<SA>();\nfn main() -> i32 { return 0; }\n"));
+    let (o, sg) = build(text.string_of(src.as_slice()).as_str());
+    debug.assert(sg.cx.skip == consteval.CV_NONE, "nothing undecided");
+    debug.assert(value_is(&o, &sg, "FAN", false, 4501500), "a const naming every link has the sum");
+    debug.assert(value_is(&o, &sg, "FL", false, 5050), "an alias length naming every link has the sum");
+    debug.assert(value_is(&o, &sg, "SL", false, 5050), "an alias length over the sizes of waiting structs has the sum");
+}

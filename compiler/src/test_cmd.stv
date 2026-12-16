@@ -18,8 +18,8 @@
 // no `test fn`s and no `--filter`; the corpus runner starts one such child per test.
 //
 // Not here (exit 2): an AArch64 `--target` (an AArch64 `TARGET` annotation is the test's
-// `needs codegen` verdict), `--runner` on non-wasm32 targets, `--target wasm32*` without
-// `--runner`, and stage0's flags `--features`, `--compiler`, `--dump`, `--dump-dir`,
+// `needs codegen` verdict), `--runner` on non-wasm32 targets, `--target gpu-sm86` (`GPU_TARGET_REFUSAL`),
+// `--target wasm32*` without `--runner`, and stage0's flags `--features`, `--compiler`, `--dump`, `--dump-dir`,
 // `--diagnostics`, `--timings`, `--cache`, `--alloc-check`. stage0's `compiled on ...` summary line
 // is not printed.
 import build_cmd;
@@ -362,8 +362,13 @@ fn run_inputs(m: &mut model.Module, gpu: &lw_gpu.GpuData, p: &Plan, k: usize, na
     return Result.Ok(());
 }
 
+// The refusal of `--target gpu-sm86`: a `test fn` is linked as a CPU executable, and no gpu-sm86
+// executable is linked here. Device programs run from `stave run`; the device conformance cases
+// run under `stave test` of their directory without `--target`.
+pub const GPU_TARGET_REFUSAL: &str = "stave: target gpu-sm86: `stave test` links no gpu-sm86 executable, so it cannot run tests on it; run a device program with `stave run --target gpu-sm86`, or run the device conformance cases with `stave test` and no `--target`\n";
+
 // Validates target/runner pairing: wasm32 targets require non-empty `--runner`, while
-// non-wasm32 targets reject `--runner` (and non-x86 targets refuse codegen).
+// non-wasm32 targets reject `--runner`, gpu-sm86 is refused, and non-x86 targets refuse codegen.
 pub fn check_target_runner(cli: &TestCli, target: &files.Target) -> i32 {
     let is_wasm = bytes.is_wasm_target(bytes.target_row(target.name.as_bytes()));
     if is_wasm {
@@ -372,6 +377,10 @@ pub fn check_target_runner(cli: &TestCli, target: &files.Target) -> i32 {
             return build_cmd.usage(f"--target {tn} requires --runner CMD");
         }
         return fmt_cmd.EXIT_OK;
+    }
+    if bytes.is_gpu_target(bytes.target_row(target.name.as_bytes())) {
+        io.eprint(GPU_TARGET_REFUSAL);
+        return fmt_cmd.EXIT_USAGE;
     }
     if cli.runner.is_some() { return build_cmd.usage("--runner is only supported for wasm32 targets"); }
     if target.alias.as_bytes()[0] != 120 { return run_cmd.no_codegen(target); }

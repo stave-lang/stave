@@ -546,6 +546,7 @@ impl V {
             return m.types.find(types.TK_TUPLE, 0, 0, &four);
         }
         let u8_t = m.types.find(types.TK_INT, 0, types.W_8, e);
+        if x == known_items.ITY_U8 { return u8_t; }
         if x == known_items.ITY_MUT_PTR_U8 { return if u8_t == NONE then NONE else m.types.find(types.TK_PTR, 1, u8_t, e); }
         if x == known_items.ITY_CONST_PTR_U8 { return if u8_t == NONE then NONE else m.types.find(types.TK_PTR, 0, u8_t, e); }
         if x == known_items.ITY_CONST_PTR_USIZE { return if usize_t == NONE then NONE else m.types.find(types.TK_PTR, 0, usize_t, e); }

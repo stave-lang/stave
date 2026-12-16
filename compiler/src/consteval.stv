@@ -161,6 +161,15 @@ impl Uses {
         return search.contains(self.lost.as_slice(), search.pair(i, n));
     }
 
+    // Whether a chain of item i keyed at a node in lo..=hi ended unresolved (`unres`, reported in
+    // resolve) or at a member only a dropped impl could have (`lost`, whose error is that impl's).
+    pub fn lost_in(&self, i: u32, lo: u32, hi: u32) -> bool {
+        let a = search.lower_bound(self.unres.as_slice(), search.pair(i, lo));
+        if a < self.unres.len() && self.unres.as_slice()[a] <= search.pair(i, hi) { return true; }
+        let b = search.lower_bound(self.lost.as_slice(), search.pair(i, lo));
+        return b < self.lost.len() && self.lost.as_slice()[b] <= search.pair(i, hi);
+    }
+
     pub fn last(&self, i: u32, n: u32) -> u32 {
         let (lo, hi) = self.range(i, n);
         if lo == hi || self.unresolved(i, n) { return NONE; }
@@ -594,6 +603,14 @@ pub const EV_NEVER: u8 = 26;
 pub const EV_NOT_TRAIT: u8 = 27;
 // E1004: an `embed_bytes("..")` call that failed path resolution, file read, size limit, or literal check.
 pub const EV_EMBED: u8 = 28;
+// E0208: a field or tuple element step on a value whose type has no such member, `ty` the
+// value's type; or a struct literal's field name its type lacks, `x` the struct or enum.
+pub const EV_NO_FIELD: u8 = 29;
+// E0208 case `missing-field`: a field a struct literal leaves out, at its `.{`; `ty` the
+// literal's type, `x` the field's name.
+pub const EV_MISSING_FIELD: u8 = 30;
+// E0201 case `not-value`: a struct literal of a name with no fields of its own, at its chain.
+pub const EV_NOT_VALUE: u8 = 31;
 
 pub const EM_OK: u8 = 0;
 pub const EM_NOT_FOUND: u8 = 1;
@@ -893,7 +910,7 @@ pub const W_OUTSIDE: u32 = 3;
 // A code whose report a later evaluation of the same row repeats (a type lowered again, a body
 // checked again): reported once per span.
 pub fn from_lowering(c: u8) -> bool {
-    return c == EV_SHIFT || c == EV_ALIGN_POWER || c == EV_ALIGN_MAX || c == EV_NOT_TYPE || c == EV_NOT_TRAIT || c == EV_MALFORMED || c == EV_DUP_FIELD || c == EV_PRIVATE || c == EV_CONST_ARG || c == EV_FORM || c == EV_DEPTH || c == EV_GENERIC || c == EV_NEVER || c == EV_EMBED || is_vec_spelling(c);
+    return c == EV_SHIFT || c == EV_ALIGN_POWER || c == EV_ALIGN_MAX || c == EV_NOT_TYPE || c == EV_NOT_TRAIT || c == EV_MALFORMED || c == EV_DUP_FIELD || c == EV_PRIVATE || c == EV_CONST_ARG || c == EV_FORM || c == EV_DEPTH || c == EV_GENERIC || c == EV_NEVER || c == EV_EMBED || c == EV_NO_FIELD || c == EV_MISSING_FIELD || c == EV_NOT_VALUE || is_vec_spelling(c);
 }
 
 // Whether c is an E0609 row (`EV_VEC_*`).
@@ -1076,6 +1093,12 @@ pub struct Cx {
     pub lay_al: vec.Vec<u64>,
     pub lay_h: vec.Vec<u32>,
     pub lay_unk_d: vec.Vec<u32>,
+    // Per type without a layout: when each of its parts without a layout (through fields,
+    // elements, and type arguments) lost it to a field whose type failed on a reported error, the
+    // first such field in layout order, else NONE.
+    pub lay_err: vec.Vec<u32>,
+    // Per field decl: its type is the error type and lowering it reported that error.
+    pub ty_said: vec.Vec<bool>,
     pub emb: EmbedCache,
 }
 
@@ -1217,6 +1240,19 @@ pub fn tok_text(t: &lex.Tokens, set: &source.SourceSet, cut: &items.Items, it: u
         e = e + 1;
     }
     return &src[s..e];
+}
+
+// The element a tuple index token's text b names: ASCII decimal digits only, at most 9 of them
+// (leading zeros allowed), else NONE. A body step and a const-expr step in a written type both
+// decide the index by it.
+pub fn tuple_index(b: &[u8]) -> usize {
+    if b.len() == 0 || b.len() > 9 { return NONE as usize; }
+    let mut v: usize = 0;
+    for i in 0..b.len() {
+        if b[i] < 48 || b[i] > 57 { return NONE as usize; }
+        v = v * 10 + (b[i] - 48) as usize;
+    }
+    return v;
 }
 
 pub fn parse_int(b: &[u8]) -> (u64, bool, u8) {
@@ -1847,9 +1883,16 @@ impl Ev {
         self.own(cx, tree, EV_FORM, n, what);
     }
 
+    // Whether a failing step reports now. A const-expr in a written type reports only its first
+    // failing step, as the evaluation visits it: a step after a reported one (a duplicate field's
+    // value, decided on after the report) is silent there.
+    fn reports(&self, cx: &Cx) -> bool {
+        return !cx.typing_only && !(cx.type_pos && self.nrep);
+    }
+
     // Report `code` at node n now (not deferred) and fail the evaluation.
     fn own(&mut self, cx: &mut Cx, tree: &ast.Ast, code: u8, n: usize, x: u32) {
-        if !cx.typing_only {
+        if self.reports(cx) {
             cx.rep.add(code, self.it, tree.tok.as_slice()[n], tree.tok_end.as_slice()[n] - 1, NONE, x);
         }
         self.nrep = true;
@@ -2073,6 +2116,8 @@ struct LayStack {
     gargs: vec.Vec<u32>,
     rsz: vec.Vec<u64>,
     ral: vec.Vec<u64>,
+    // the first part (in layout order) without a layout through a reported error, else NONE
+    err: vec.Vec<u32>,
 }
 
 fn lay_stack_new() -> LayStack {
@@ -2094,6 +2139,7 @@ fn lay_stack_new() -> LayStack {
         gargs: vec.Vec::<u32>.new(),
         rsz: vec.Vec::<u64>.new(),
         ral: vec.Vec::<u64>.new(),
+        err: vec.Vec::<u32>.new(),
     };
 }
 
@@ -2104,6 +2150,7 @@ fn lay_grow(cx: &mut Cx, t: u32) {
         cx.lay_al.push(0);
         cx.lay_h.push(0);
         cx.lay_unk_d.push(layout.MAX_DEPTH);
+        cx.lay_err.push(NONE);
     }
 }
 
@@ -2116,9 +2163,10 @@ fn lay_cache_ok(cx: &mut Cx, t: u32, st: u8, sz: u64, al: u64, h: u32) {
     cx.lay_h.as_mut_slice()[i] = h;
 }
 
-fn lay_cache_unk(cx: &mut Cx, t: u32, depth: u32, hit_limit: bool, hit_busy: bool) {
+fn lay_cache_unk(cx: &mut Cx, t: u32, depth: u32, hit_limit: bool, hit_busy: bool, err_fld: u32) {
     lay_grow(cx, t);
     let i = t as usize;
+    if err_fld != NONE && cx.lay_err.as_slice()[i] == NONE { cx.lay_err.as_mut_slice()[i] = err_fld; }
     let d = if hit_limit || hit_busy then depth else 0u32;
     if cx.lay_st.as_slice()[i] == layout.LS_UNK {
         if d < cx.lay_unk_d.as_slice()[i] { cx.lay_unk_d.as_mut_slice()[i] = d; }
@@ -2150,6 +2198,7 @@ fn lay_pop(stk: &mut LayStack) {
     stk.gn.truncate(fi);
     stk.rlo.truncate(fi);
     stk.rn.truncate(fi);
+    stk.err.truncate(fi);
 }
 
 fn lay_enter(cx: &mut Cx, ds: &decls.Decls, stk: &mut LayStack, t: u32, depth: u32) -> (bool, u8, u64, u64, u32, bool, bool) {
@@ -2219,7 +2268,7 @@ fn lay_enter(cx: &mut Cx, ds: &decls.Decls, stk: &mut LayStack, t: u32, depth: u
     } else if tag == types.TK_ARRAY {
         let (ok, len) = arr_len(&cx.tab, t);
         if !ok {
-            lay_cache_unk(cx, t, depth, false, false);
+            lay_cache_unk(cx, t, depth, false, false, NONE);
             return (true, layout.LS_UNK, 0, 0, 0, false, false);
         }
         stk.parts.push(a);
@@ -2231,7 +2280,7 @@ fn lay_enter(cx: &mut Cx, ds: &decls.Decls, stk: &mut LayStack, t: u32, depth: u
     } else if tag == types.TK_ADT {
         let d = a as usize;
         if d >= cx.adt_vlo.len() || cx.adt_vlo.as_slice()[d] == NONE {
-            lay_cache_unk(cx, t, depth, false, false);
+            lay_cache_unk(cx, t, depth, false, false, NONE);
             return (true, layout.LS_UNK, 0, 0, 0, false, false);
         }
         if d < cx.wait.len() && cx.wait.as_slice()[d] {
@@ -2246,7 +2295,7 @@ fn lay_enter(cx: &mut Cx, ds: &decls.Decls, stk: &mut LayStack, t: u32, depth: u
             stk.parts.extend_from_slice(&cx.fld_ty.as_slice()[flo..flo + fn_]);
         }
     } else {
-        lay_cache_unk(cx, t, depth, false, false);
+        lay_cache_unk(cx, t, depth, false, false, NONE);
         return (true, layout.LS_UNK, 0, 0, 0, false, false);
     }
     cx.lay_st.as_mut_slice()[t as usize] = LS_BUSY;
@@ -2263,6 +2312,7 @@ fn lay_enter(cx: &mut Cx, ds: &decls.Decls, stk: &mut LayStack, t: u32, depth: u
     stk.gn.push((stk.gargs.len() as% u32) - glo);
     stk.rlo.push(rlo);
     stk.rn.push(0);
+    stk.err.push(NONE);
     return (false, 0, 0, 0, 0, false, false);
 }
 
@@ -2322,6 +2372,7 @@ pub fn type_layout(cx: &mut Cx, ds: &decls.Decls, t: u32, depth: u32) -> (u8, u6
     let mut d_h: u32 = 0;
     let mut d_lim = false;
     let mut d_busy = false;
+    let mut d_err = NONE;
     loop {
         if has_done {
             has_done = false;
@@ -2340,6 +2391,7 @@ pub fn type_layout(cx: &mut Cx, ds: &decls.Decls, t: u32, depth: u32) -> (u8, u6
                 lay_grow(cx, pt);
                 cx.lay_st.as_mut_slice()[pt as usize] = p_prev;
                 lay_pop(&mut stk);
+                d_err = NONE;
                 has_done = true;
                 continue;
             } else if d_st == layout.LS_OVER {
@@ -2352,10 +2404,17 @@ pub fn type_layout(cx: &mut Cx, ds: &decls.Decls, t: u32, depth: u32) -> (u8, u6
                 d_h = h;
                 d_lim = false;
                 d_busy = false;
+                d_err = NONE;
                 has_done = true;
                 continue;
+            } else if d_err != NONE {
+                // a part lost to a reported error: the rest is still laid out, so that a part
+                // without a layout of its own is found whatever the order
+                if stk.err.as_slice()[fi] == NONE { stk.err.as_mut_slice()[fi] = d_err; }
+                d_err = NONE;
+                continue;
             } else {
-                lay_cache_unk(cx, pt, p_depth, d_lim, d_busy);
+                lay_cache_unk(cx, pt, p_depth, d_lim, d_busy, NONE);
                 lay_pop(&mut stk);
                 d_st = layout.LS_UNK;
                 d_sz = 0;
@@ -2380,7 +2439,13 @@ pub fn type_layout(cx: &mut Cx, ds: &decls.Decls, t: u32, depth: u32) -> (u8, u6
                 let gn = stk.gn.as_slice()[fi] as usize;
                 let ga = &stk.gargs.as_slice()[glo..glo + gn];
                 if raw == types.ERR || cx.tab.subst_height(raw, ga) > types.MAX_HEIGHT {
-                    lay_cache_unk(cx, pt, p_depth, false, false);
+                    let said = if raw == types.ERR then said_field(cx, cx.tab.a_of(pt) as usize, next) else NONE;
+                    if said != NONE {
+                        if stk.err.as_slice()[fi] == NONE { stk.err.as_mut_slice()[fi] = said; }
+                        continue;
+                    }
+                    d_err = NONE;
+                    lay_cache_unk(cx, pt, p_depth, false, false, NONE);
                     lay_pop(&mut stk);
                     d_st = layout.LS_UNK;
                     d_sz = 0;
@@ -2401,8 +2466,23 @@ pub fn type_layout(cx: &mut Cx, ds: &decls.Decls, t: u32, depth: u32) -> (u8, u6
                 d_h = ch;
                 d_lim = clim;
                 d_busy = cbusy;
+                d_err = if cst == layout.LS_UNK then layout_err_field(cx, part_t) else NONE;
                 has_done = true;
             }
+            continue;
+        }
+        let p_err = stk.err.as_slice()[fi];
+        if p_err != NONE {
+            lay_cache_unk(cx, pt, p_depth, false, false, p_err);
+            lay_pop(&mut stk);
+            d_st = layout.LS_UNK;
+            d_sz = 0;
+            d_al = 0;
+            d_h = 0;
+            d_lim = false;
+            d_busy = false;
+            d_err = p_err;
+            has_done = true;
             continue;
         }
         let p_tag = stk.tag.as_slice()[fi];
@@ -2505,8 +2585,41 @@ pub fn type_layout(cx: &mut Cx, ds: &decls.Decls, t: u32, depth: u32) -> (u8, u6
         d_h = h;
         d_lim = false;
         d_busy = false;
+        d_err = NONE;
         has_done = true;
     }
+}
+
+// The field decl behind part k (in layout order) of struct or enum d when its type is the error
+// type and lowering it reported that error, else NONE.
+fn said_field(cx: &Cx, d: usize, k: usize) -> u32 {
+    let vlo = cx.adt_vlo.as_slice()[d] as usize;
+    let mut r = k;
+    for v in 0..cx.adt_vn.as_slice()[d] as usize {
+        let fn_ = cx.var_fn.as_slice()[vlo + v] as usize;
+        if r < fn_ {
+            let f = cx.fld_decl.as_slice()[cx.var_flo.as_slice()[vlo + v] as usize + r];
+            return if f != NONE && (f as usize) < cx.ty_said.len() && cx.ty_said.as_slice()[f as usize] then f else NONE;
+        }
+        r = r - fn_;
+    }
+    return NONE;
+}
+
+// The cached `layout_error_field` of type t, which `type_layout` gave no layout.
+fn layout_err_field(cx: &Cx, t: u32) -> u32 {
+    if t == NONE || t == types.ERR || (t as usize) >= cx.lay_err.len() { return NONE; }
+    return cx.lay_err.as_slice()[t as usize];
+}
+
+// When type t has no layout only because of fields whose types failed on an error that lowering
+// them reported (every part without a layout, through fields, elements, and type arguments, is
+// one or holds one): the first such field in layout order, else NONE. A layout query on t (E0911)
+// then reports nothing more; an error type left by a cycle being lowered is no reported error.
+pub fn layout_error_field(cx: &mut Cx, ds: &decls.Decls, t: u32) -> u32 {
+    if t == NONE || t == types.ERR { return NONE; }
+    if type_layout(cx, ds, t, 0).0 != layout.LS_UNK { return NONE; }
+    return layout_err_field(cx, t);
 }
 
 // The bytes a const or static of type t takes in the program's data: its size rounded up to its
@@ -3278,35 +3391,45 @@ fn adt_args_from(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Intern
     return concrete_ce_gargs(cx, tree, t, nm, set, cut, ds, ce, it, sc, d, count, targs, out);
 }
 
-// Resolves type alias `d` to `(underlying adt decl, out = adt gargs)` or `(NONE, false if non-ADT)`.
-fn alias_adt_args(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ce: &mut CeCache, it: u32, sc: Scope, d: u32, want: u32, targs: u32, out: &mut vec.Vec<u32>) -> (u32, bool) {
+// How `alias_adt_args` ends: a struct or enum, arguments not decided yet, a type that is no
+// struct or enum (the alias's target with its arguments, free of errors), or a failure with no
+// report of its own.
+const AA_FOUND: u8 = 0;
+const AA_OPEN: u8 = 1;
+const AA_NOT_ADT: u8 = 2;
+const AA_FAIL: u8 = 3;
+
+// Resolves type alias `d` to `(underlying adt decl, out = adt gargs)` or `(NONE, how it ended)`.
+fn alias_adt_args(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ce: &mut CeCache, it: u32, sc: Scope, d: u32, want: u32, targs: u32, out: &mut vec.Vec<u32>) -> (u32, u8) {
     out.clear();
-    if (d as usize) >= cx.ty.len() || !cx.ready.as_slice()[d as usize] { return (NONE, false); }
+    if (d as usize) >= cx.ty.len() || !cx.ready.as_slice()[d as usize] { return (NONE, AA_FAIL); }
     let target = cx.ty.as_slice()[d as usize];
-    if target == NONE || target == types.ERR || has_error(&cx.tab, target) { return (NONE, false); }
+    if target == NONE || target == types.ERR || has_error(&cx.tab, target) { return (NONE, AA_FAIL); }
     let glo = cx.gens.lo.as_slice()[d as usize];
     let ghi = cx.gens.lo.as_slice()[d as usize + 1];
     let count = (ghi - glo) as usize;
     if count == 0 {
-        if targs != NONE || cx.tab.tag_of(target) != types.TK_ADT { return (NONE, false); }
+        if targs != NONE { return (NONE, AA_FAIL); }
+        if cx.tab.tag_of(target) != types.TK_ADT { return (NONE, AA_NOT_ADT); }
         out.extend_from_slice(cx.tab.x(target));
-        return (cx.tab.a_of(target), true);
+        return (cx.tab.a_of(target), AA_FOUND);
     }
     let mut al_args = vec.Vec::<u32>.new();
     if concrete_ce_gargs(cx, tree, t, nm, set, cut, ds, ce, it, sc, d, count, targs, &mut al_args) {
-        if cx.tab.subst_height(target, al_args.as_slice()) > types.MAX_HEIGHT { return (NONE, false); }
+        if cx.tab.subst_height(target, al_args.as_slice()) > types.MAX_HEIGHT { return (NONE, AA_FAIL); }
         let sub = cx.tab.subst(target, al_args.as_slice());
-        if sub == types.ERR || cx.tab.tag_of(sub) != types.TK_ADT { return (NONE, false); }
+        if sub == types.ERR { return (NONE, AA_FAIL); }
+        if cx.tab.tag_of(sub) != types.TK_ADT { return (NONE, if has_error(&cx.tab, sub) then AA_FAIL else AA_NOT_ADT); }
         out.extend_from_slice(cx.tab.x(sub));
-        return (cx.tab.a_of(sub), true);
+        return (cx.tab.a_of(sub), AA_FOUND);
     }
-    if cx.tab.tag_of(target) != types.TK_ADT { return (NONE, true); }
+    if cx.tab.tag_of(target) != types.TK_ADT { return (NONE, AA_OPEN); }
     let def = cx.tab.a_of(target);
     if !ce.pend && want != NONE && want != types.ERR && cx.tab.tag_of(want) == types.TK_ADT && cx.tab.a_of(want) == def {
         out.extend_from_slice(cx.tab.x(want));
-        return (def, true);
+        return (def, AA_FOUND);
     }
-    return (NONE, true);
+    return (NONE, AA_OPEN);
 }
 
 fn alias_enum_variant(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ce: &mut CeCache, it: u32, sc: Scope, d: u32, vname: u32, targs: u32) -> u32 {
@@ -3617,9 +3740,9 @@ fn plan_variant(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interne
     let sc = cx.sc;
     let r0 = cx.rep.len();
     if alias_d != NONE {
-        let (ad, ok) = alias_adt_args(cx, tree, t, nm, set, cut, ds, ce, ev.it, sc, alias_d, want, targs, &mut gargs);
+        let (ad, how) = alias_adt_args(cx, tree, t, nm, set, cut, ds, ce, ev.it, sc, alias_d, want, targs, &mut gargs);
         if ad != adt_d {
-            if ok { args_undecided(cx, tree, ce, ev, r0, if from_call then at else unit); } else { ev.fail(CV_FAIL); }
+            if how == AA_OPEN || how == AA_FOUND { args_undecided(cx, tree, ce, ev, r0, if from_call then at else unit); } else { ev.fail(CV_FAIL); }
             return NONE;
         }
     } else if !adt_args_from(cx, tree, t, nm, set, cut, ds, ce, ev.it, sc, adt_d, want, targs, &mut gargs) {
@@ -3643,6 +3766,36 @@ fn plan_variant(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interne
     return mk_adt(&mut cx.tab, adt_d, gargs.as_slice());
 }
 
+// A field or tuple element step (name or index token seg) on a value of type ty that has no such
+// member: E0208 at the token where no body check types the expression (an array length or const
+// argument of a written type), and the evaluation fails. A trait's `Self` and `never` are not
+// modeled, as in the body check.
+fn no_field(cx: &mut Cx, ev: &mut Ev, ty: u32, seg: u32) {
+    let mut v = ty;
+    while v != NONE && v != types.ERR && cx.tab.tag_of(v) == types.TK_REF {
+        v = cx.tab.b_of(v);
+    }
+    let modeled = v != NONE && v != types.ERR && cx.tab.tag_of(v) != types.TK_SELF && cx.tab.tag_of(v) != types.TK_NEVER;
+    if modeled {
+        if cx.type_pos && ev.reports(cx) {
+            cx.rep.add(EV_NO_FIELD, ev.it, seg, seg, ty, NONE);
+        }
+        ev.nrep = true;
+    }
+    ev.fail(CV_FAIL);
+}
+
+// A struct literal at chain node at of a name with no fields of its own: an enum, a variant that
+// is not a record, a fn, a const, a static, a trait, or an alias to a type other than a struct.
+// In a written type: E0201 `not-value` at the chain, as in a body.
+fn not_value(cx: &mut Cx, tree: &ast.Ast, ev: &mut Ev, at: usize) {
+    if cx.type_pos && ev.reports(cx) {
+        cx.rep.add(EV_NOT_VALUE, ev.it, tree.tok.as_slice()[at], tree.tok_end.as_slice()[at] - 1, NONE, NONE);
+    }
+    ev.nrep = true;
+    ev.fail(CV_FAIL);
+}
+
 fn check_field_vis(cx: &mut Cx, cut: &items.Items, ds: &decls.Decls, ev: &mut Ev, fld_decl: u32, s: u32, at_tok: u32) -> bool {
     if fld_decl == NONE { return true; }
     if ds.flags.as_slice()[fld_decl as usize] & decls.F_PUB != 0 { return true; }
@@ -3651,14 +3804,17 @@ fn check_field_vis(cx: &mut Cx, cut: &items.Items, ds: &decls.Decls, ev: &mut Ev
     let f = cut.file.as_slice()[ev.it as usize] as usize;
     let cur_mod = if f < cx.file_mod.len() then cx.file_mod.as_slice()[f] else NONE;
     if ds.module.as_slice()[fld_decl as usize] == cur_mod { return true; }
-    if cx.type_pos && !cx.typing_only {
+    if cx.type_pos && ev.reports(cx) {
         cx.rep.add(EV_PRIVATE, ev.it, at_tok, at_tok, fld_decl, s);
     }
     ev.nrep = true;
     return false;
 }
 
-fn plan_struct(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ce: &mut CeCache, ev: &mut Ev, d: u32, sl: usize, want: u32, targs: u32, alias_d: u32, at: usize) -> u32 {
+// A struct literal, row sl, of struct, alias, or record variant d, its `.{` at token brace. A field
+// name the type lacks (E0208 naming the struct or enum) and a field left out (E0208
+// `missing-field` at the `.{`, the first in declaration order) are reported as in a body.
+fn plan_struct(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ce: &mut CeCache, ev: &mut Ev, d: u32, sl: usize, brace: u32, want: u32, targs: u32, alias_d: u32, at: usize) -> u32 {
     let dk = ds.kind.as_slice()[d as usize];
     let mut adt_d = d;
     let mut vi: u32 = 0;
@@ -3671,27 +3827,37 @@ fn plan_struct(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned
         adt_d = ds.parent.as_slice()[d as usize];
         is_enum = true;
         if alias_d != NONE {
-            let (ad, ok) = alias_adt_args(cx, tree, t, nm, set, cut, ds, ce, ev.it, sc, alias_d, want, targs, &mut gargs);
+            let (ad, how) = alias_adt_args(cx, tree, t, nm, set, cut, ds, ce, ev.it, sc, alias_d, want, targs, &mut gargs);
             if ad != adt_d {
-                if ok { args_undecided(cx, tree, ce, ev, r0, at); } else { ev.fail(CV_FAIL); }
+                if how == AA_OPEN || how == AA_FOUND { args_undecided(cx, tree, ce, ev, r0, at); } else { ev.fail(CV_FAIL); }
                 return NONE;
             }
             has_gargs = true;
         }
     } else if dk == decls.DK_TYPE_ALIAS {
-        let (ad, ok) = alias_adt_args(cx, tree, t, nm, set, cut, ds, ce, ev.it, sc, d, want, targs, &mut gargs);
+        let (ad, how) = alias_adt_args(cx, tree, t, nm, set, cut, ds, ce, ev.it, sc, d, want, targs, &mut gargs);
         if ad == NONE {
-            if ok { args_undecided(cx, tree, ce, ev, r0, at); } else { ev.fail(CV_FAIL); }
+            if how == AA_OPEN {
+                args_undecided(cx, tree, ce, ev, r0, at);
+            } else if how == AA_NOT_ADT {
+                not_value(cx, tree, ev, at);
+            } else {
+                ev.fail(CV_FAIL);
+            }
             return NONE;
         }
         adt_d = ad;
         if ds.kind.as_slice()[adt_d as usize] != decls.DK_STRUCT {
-            ev.fail(CV_FAIL);
+            not_value(cx, tree, ev, at);
             return NONE;
         }
         has_gargs = true;
     } else if dk != decls.DK_STRUCT {
-        ev.fail(CV_FAIL);
+        if dk == decls.DK_ENUM || dk == decls.DK_FN || dk == decls.DK_CONST || dk == decls.DK_STATIC || dk == decls.DK_TRAIT {
+            not_value(cx, tree, ev, at);
+        } else {
+            ev.fail(CV_FAIL);
+        }
         return NONE;
     }
     if adt_d == NONE || (adt_d as usize) >= cx.adt_vlo.len() || cx.adt_vlo.as_slice()[adt_d as usize] == NONE {
@@ -3707,7 +3873,7 @@ fn plan_struct(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned
     }
     let vrow = cx.adt_vlo.as_slice()[adt_d as usize] as usize + vi as usize;
     if cx.var_shape.as_slice()[vrow] != VS_RECORD {
-        ev.fail(CV_FAIL);
+        not_value(cx, tree, ev, at);
         return NONE;
     }
     let flo = cx.var_flo.as_slice()[vrow] as usize;
@@ -3739,6 +3905,10 @@ fn plan_struct(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned
             }
         }
         if fi == NONE {
+            if cx.type_pos && ev.reports(cx) {
+                cx.rep.add(EV_NO_FIELD, ev.it, name_tok, name_tok, NONE, adt_d);
+            }
+            ev.nrep = true;
             ev.fail(CV_FAIL);
             return NONE;
         }
@@ -3750,7 +3920,7 @@ fn plan_struct(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned
         let ft = cx.tab.subst(raw, gargs.as_slice());
         let first_tok = seen_tok.as_slice()[fi as usize];
         if first_tok != NONE {
-            if cx.type_pos && !cx.typing_only {
+            if cx.type_pos && ev.reports(cx) {
                 cx.rep.add_wide(EV_DUP_FIELD, ev.it, name_tok, name_tok, d, first_tok, s);
             }
             ev.nrep = true;
@@ -3770,6 +3940,10 @@ fn plan_struct(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned
     }
     for f in 0..fn_ {
         if seen_tok.as_slice()[f] == NONE {
+            if cx.type_pos && ev.reports(cx) {
+                cx.rep.add(EV_MISSING_FIELD, ev.it, brace, brace, mk_adt(&mut cx.tab, adt_d, gargs.as_slice()), cx.fld_name.as_slice()[flo + f]);
+            }
+            ev.nrep = true;
             faulty = true;
         }
     }
@@ -4049,12 +4223,20 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
             while inner != NONE && inner != types.ERR && cx.tab.tag_of(inner) == types.TK_REF {
                 inner = cx.tab.b_of(inner);
             }
-            if inner == NONE || inner == types.ERR || cx.tab.tag_of(inner) != types.TK_ADT {
+            if inner == NONE || inner == types.ERR {
                 ev.fail(CV_FAIL);
                 return (NONE, 0, 0);
             }
+            if cx.tab.tag_of(inner) != types.TK_ADT {
+                no_field(cx, ev, cur, seg);
+                return (NONE, 0, 0);
+            }
             let def = cx.tab.a_of(inner);
-            if ds.kind.as_slice()[def as usize] != decls.DK_STRUCT || (def as usize) >= cx.adt_vlo.len() || cx.adt_vlo.as_slice()[def as usize] == NONE {
+            if ds.kind.as_slice()[def as usize] != decls.DK_STRUCT {
+                no_field(cx, ev, cur, seg);
+                return (NONE, 0, 0);
+            }
+            if (def as usize) >= cx.adt_vlo.len() || cx.adt_vlo.as_slice()[def as usize] == NONE {
                 ev.fail(CV_FAIL);
                 return (NONE, 0, 0);
             }
@@ -4070,7 +4252,7 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
                 }
             }
             if fi == NONE {
-                ev.fail(CV_FAIL);
+                no_field(cx, ev, cur, seg);
                 return (NONE, 0, 0);
             }
             let fdecl = cx.fld_decl.as_slice()[flo + fi as usize];
@@ -4100,14 +4282,14 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
                 targs = NONE;
                 if cur == NONE { return (NONE, 0, 0); }
             }
-            let (s, e2) = lit_text(t, set, cut, it, p + 1);
-            let f = cut.file.as_slice()[it as usize] as usize;
-            let (v, big, suf) = parse_int(&set.file(f)[s..e2]);
-            if cx.tab.tag_of(cur) != types.TK_TUPLE || big || suf != 0 || v >= cx.tab.x(cur).len() as u64 {
-                ev.fail(CV_FAIL);
+            // An index other than plain decimal digits (a prefix, `_`, a suffix, 10 or more
+            // digits) names no element, as in a body.
+            let v = tuple_index(tok_text(t, set, cut, it, p + 1, false));
+            if v == NONE as usize || cx.tab.tag_of(cur) != types.TK_TUPLE || v >= cx.tab.x(cur).len() {
+                no_field(cx, ev, cur, p + 1);
                 return (NONE, 0, 0);
             }
-            cur = cx.tab.x(cur)[v as usize];
+            cur = cx.tab.x(cur)[v];
             ev.push_step(SK_PART, v as% u32, 0, 0);
             p = p + 2;
             continue;
@@ -4245,7 +4427,7 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
             let lit_targs = targs;
             targs = NONE;
             let s0 = ev.sub_node.len();
-            let st = plan_struct(cx, tree, t, nm, set, cut, ds, ce, ev, d, sl, want, lit_targs, ad, g);
+            let st = plan_struct(cx, tree, t, nm, set, cut, ds, ce, ev, d, sl, p, want, lit_targs, ad, g);
             if st == NONE {
                 if ev.post_faulty {
                     ev.post_faulty = false;
@@ -4832,7 +5014,14 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
                                 }
                                 let (lst, lsz, lal) = type_layout(cx, ds, q_ty, 0);
                                 if lst != layout.LS_OK {
-                                    cx.rep.add(EV_NO_LAYOUT, it, tree.tok.as_slice()[cur], tree.tok_end.as_slice()[cur] - 1, q_ty, NONE);
+                                    let ef = layout_error_field(cx, ds, q_ty);
+                                    if ef != NONE {
+                                        let d = cx.cur_decl;
+                                        if d != NONE && !cx.typing_only { cx.note_cover(d, ef); }
+                                    } else if ev.reports(cx) {
+                                        cx.rep.add(EV_NO_LAYOUT, it, tree.tok.as_slice()[cur], tree.tok_end.as_slice()[cur] - 1, q_ty, NONE);
+                                        ev.nrep = true;
+                                    }
                                     ev.fail(CV_FAIL);
                                     continue;
                                 }

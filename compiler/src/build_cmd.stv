@@ -72,6 +72,7 @@ import ranks;
 import recursion;
 import resdiag;
 import resolve;
+import shim_cache;
 import sigs;
 import source;
 import stmts;
@@ -90,6 +91,7 @@ import ir.canon;
 import ir.model;
 import ir.print;
 import ir.types;
+import obj.shim_embed;
 import obj.shim_locate;
 import prims.ragged;
 import prims.search;
@@ -157,11 +159,14 @@ pub struct Cli {
     pub gpu_image_only: bool,
     // `stage1 build` and `stage1 check`: make the lines of the summary (`BuildOut.lines`)
     pub summary: bool,
+    // gpu-sm86: the host shim cache directory to use instead of the environment's
+    // (`shim_cache.dir`)
+    pub shim_cache_dir: Option<string.String>,
 }
 
 impl Cli {
     pub fn defaults(is_build: bool) -> Cli {
-        return Cli.{ is_build: is_build, tests: false, conformance: false, parse_only: false, emit: false, help: false, version: false, release: false, root: string.String.from_str("."), raw_root: vec.Vec::<u8>.new(), out: Option.None, dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, dumps: 0, effects: false, read_ns: 0, timings: false, alloc_check: false, gpu_image_only: false, summary: false };
+        return Cli.{ is_build: is_build, tests: false, conformance: false, parse_only: false, emit: false, help: false, version: false, release: false, root: string.String.from_str("."), raw_root: vec.Vec::<u8>.new(), out: Option.None, dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, dumps: 0, effects: false, read_ns: 0, timings: false, alloc_check: false, gpu_image_only: false, summary: false, shim_cache_dir: Option.None };
     }
 
     pub fn wants(&self, bit: u32) -> bool {
@@ -1161,7 +1166,8 @@ fn lower_and_emit(
                     *has_elf = true;
                     *elf_bytes = eb;
                     stats.add_timed(dump_stats.S_CODEGEN, em.codegen_ns, module.fns() as u64);
-                    stats.add_timed(dump_stats.S_LINK, em.link_ns, module.fns() as u64);
+                    // a bare `.stave.gpu` image is linked by `build_root`, which times it
+                    if !cli.gpu_image_only { stats.add_timed(dump_stats.S_LINK, em.link_ns, module.fns() as u64); }
                     if cli.summary { stack_summary(stack_out, &em, &module, &fn_nodes, cg, &*sg, ds, fl, md, nm, cli.root.as_str(), lx, set, toks, target_row); }
                 }
                 Result.Err(ec) => { *ir_err_code = ec; }
@@ -1933,20 +1939,28 @@ pub fn build_root(cli: &mut Cli, target: &files.Target) -> Result<BuildOut, stri
     cli.read_ns = time.now_ns() - t_read;
     cli.gpu_image_only = bytes.is_gpu_target(tr);
     let mut res = execute_set(cli, &fl, &set, target);
-    if bytes.is_gpu_target(tr) && res.code == fmt_cmd.EXIT_OK && res.has_elf && !cli.emit { link_gpu(&mut res, lib.as_str()); }
+    if bytes.is_gpu_target(tr) && res.code == fmt_cmd.EXIT_OK && res.has_elf && !cli.emit { link_gpu(&mut res, lib.as_str(), opt_str(&cli.shim_cache_dir), cli.json); }
     return Result.Ok(res);
 }
 
-// Links the `.stave.gpu` image of a `gpu-sm86` build (`res.elf`) into the host shim; on failure
-// `res` keeps no executable and gets the exit status and message.
-fn link_gpu(res: &mut BuildOut, lib: &str) {
+// Links the `.stave.gpu` image of a `gpu-sm86` build (`res.elf`) into the host shim (cached in
+// `cache`, else where the environment says), timing `shim` and `link`; on failure `res` keeps no
+// executable and gets the exit status and message. A note about the cache that came with a
+// success goes into `res.err` unless `json`.
+fn link_gpu(res: &mut BuildOut, lib: &str, cache: Option<&str>, json: bool) {
     let mut err = vec.Vec::<u8>.new();
     let mut code = fmt_cmd.EXIT_OK;
-    match gpu_shim(lib, &mut err) {
+    let t0 = time.now_ns();
+    match gpu_shim(lib, cache, &mut err) {
         Result.Ok(shim) => {
+            let t1 = time.now_ns();
+            res.stats.add_timed(dump_stats.S_SHIM, t1 - t0, shim.len() as u64);
+            let fns = res.stats.items_of(dump_stats.S_CODEGEN);
             match ir_build.link_shim(shim.as_slice(), res.elf.as_slice(), &mut err) {
                 Result.Ok(elf) => {
+                    res.stats.add_timed(dump_stats.S_LINK, time.now_ns() - t1, fns);
                     res.elf = elf;
+                    if !json { res.err.extend_from_slice(err.as_slice()); }
                     return;
                 }
                 Result.Err(c) => { code = c; }
@@ -1960,35 +1974,142 @@ fn link_gpu(res: &mut BuildOut, lib: &str) {
     res.err.extend_from_slice(err.as_slice());
 }
 
-// The host shim of a `gpu-sm86` executable: the prebuilt `gpu-shim-<version>` when
-// `STAVE_SHIM_DIR` is set or one is installed beside the compiler, else one built (release) from
-// the library directory's `runtime-gpu/shim`. Err: the exit status, its message in `err`.
-fn gpu_shim(lib: &str, err: &mut vec.Vec<u8>) -> Result<vec.Vec<u8>, i32> {
+// The target of the host shim: a `gpu-sm86` executable is an x86-64 Linux ELF whatever the build
+// host is (contracts/gpu-program.md), so the shim is built for it, never for the host.
+const SHIM_TARGET: &str = "x86_64-linux";
+
+// The host shim of a `gpu-sm86` executable, from this process's environment (`gpu_shim_from`),
+// with the cache in `cache` when given.
+fn gpu_shim(lib: &str, cache: Option<&str>, err: &mut vec.Vec<u8>) -> Result<vec.Vec<u8>, i32> {
+    let env_dir = env.var(shim_locate.ENV_SHIM_DIR);
+    let exe = shim_locate.current_exe_path();
+    let env_cache = shim_cache.dir();
+    let dir = if cache.is_some() then cache else opt_str(&env_cache);
+    return gpu_shim_from(lib, opt_str(&env_dir), opt_str(&exe), dir, err);
+}
+
+fn opt_str(o: &Option<string.String>) -> Option<&str> from o {
+    return match o {
+        Option.Some(s) => Option.Some(s.as_str()),
+        Option.None => Option.None,
+    };
+}
+
+// The host shim of a `gpu-sm86` executable: the prebuilt `gpu-shim-<version>` from `env_dir`
+// (`STAVE_SHIM_DIR`; no other place then) or installed beside the compiler at `exe`, else one
+// built (release) from the library directory's `runtime-gpu/shim`, through the cache in
+// `cache_dir` when given. Err: the exit status, its message in `err`.
+pub fn gpu_shim_from(lib: &str, env_dir: Option<&str>, exe: Option<&str>, cache_dir: Option<&str>, err: &mut vec.Vec<u8>) -> Result<vec.Vec<u8>, i32> {
     let rt_gpu = paths.join(lib, "runtime-gpu");
     let src = paths.join(rt_gpu.as_str(), "shim");
     let man = paths.join(src.as_str(), "stave.toml");
-    let explicit = env.var(shim_locate.ENV_SHIM_DIR).is_some();
-    if explicit || shim_locate.locate(version.VERSION).is_ok() || !files.is_file(man.as_str()) { return ir_build.prebuilt_shim(err); }
+    match shim_locate.locate_with(env_dir, exe, version.VERSION, shim_locate.file_exists) {
+        Result.Ok(p) => { return ir_build.read_shim(p.as_str(), err); }
+        Result.Err(msg) => {
+            match env_dir {
+                Option.Some(d) => {
+                    let hint = if mem.str_bytes(d).len() == 0 then "unset it, or set it to the directory that holds the shim" else "STAVE_SHIM_DIR is set, so no other place is searched: put the shim there, or unset it";
+                    let s = f"stave: {msg} ({hint})\n";
+                    err.extend_from_slice(s.as_bytes());
+                    return Result.Err(fmt_cmd.EXIT_USAGE);
+                }
+                Option.None => {}
+            }
+            if !files.is_file(man.as_str()) {
+                let s = f"stave: {msg} (and no shim source at {src}: set STAVE_SHIM_DIR to the directory that holds the shim)\n";
+                err.extend_from_slice(s.as_bytes());
+                return Result.Err(fmt_cmd.EXIT_USAGE);
+            }
+        }
+    }
+    return build_shim(lib, src.as_str(), cache_dir, err);
+}
+
+// The host shim built (release, for `SHIM_TARGET`) from the shim package `src` of library
+// directory `lib`, taken from or stored into the cache in `cache_dir` when given.
+fn build_shim(lib: &str, src: &str, cache_dir: Option<&str>, err: &mut vec.Vec<u8>) -> Result<vec.Vec<u8>, i32> {
     let mut host = files.Target.{ name: string.String.new(), alias: string.String.new() };
-    match loops_cmd.target_of("x86_64-linux") {
+    match loops_cmd.target_of(SHIM_TARGET) {
         Option.Some(t) => { host = t; }
-        Option.None => { return ir_build.prebuilt_shim(err); }
+        Option.None => {
+            bytes.push_str(err, "stave: internal compiler error: the GPU host shim target is unknown\n");
+            return Result.Err(fmt_cmd.EXIT_BUG);
+        }
     }
     let mut c = Cli.defaults(true);
     c.release = true;
-    c.root = text.string_of(src.as_bytes());
+    c.root = string.String.from_str(src);
     c.target = text.string_of(host.name.as_bytes());
     let std_dir = paths.join(lib, "std");
     let rt = loops_cmd.runtime_dir(lib, &host);
-    let fl = files.discover_bytes(src.as_bytes(), std_dir.as_str(), rt.as_str(), &host);
+    let fl = files.discover_bytes(mem.str_bytes(src), std_dir.as_str(), rt.as_str(), &host);
     let set = source.read_all(&fl);
+    let mut entry = string.String.new();
+    let mut cache: Option<shim_cache.Cache> = Option.None;
+    match cache_dir {
+        Option.Some(d) => {
+            match shim_cache.compiler_identity() {
+                Option.Some(id) => { entry = shim_entry(id.as_slice(), &fl, &set, host.name.as_str()); }
+                Option.None => {}
+            }
+            if entry.len() > 0 {
+                match shim_cache.open_checked(d) {
+                    Result.Ok(k) => { cache = Option.Some(k); }
+                    Result.Err(r) => {
+                        match r.warning(d) {
+                            Option.Some(w) => { err.extend_from_slice(w.as_bytes()); }
+                            Option.None => {}
+                        }
+                    }
+                }
+            }
+        }
+        Option.None => {}
+    }
+    match &cache {
+        Option.Some(k) => {
+            match k.load(entry.as_str()) {
+                Option.Some(b) => {
+                    if shim_embed.check_shim(b.as_slice()).is_ok() { return Result.Ok(b); }
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
     let mut built = execute_set(&c, &fl, &set, &host);
-    if built.code == fmt_cmd.EXIT_OK && built.has_elf { return Result.Ok(mem.replace(&mut built.elf, vec.Vec::<u8>.new())); }
+    if built.code == fmt_cmd.EXIT_OK && built.has_elf {
+        let shim = mem.replace(&mut built.elf, vec.Vec::<u8>.new());
+        match &cache {
+            Option.Some(k) => { let _ = k.store(entry.as_str(), shim.as_slice()); }
+            Option.None => {}
+        }
+        return Result.Ok(shim);
+    }
     let s = f"stave: cannot build the GPU host shim from {src}:\n";
     err.extend_from_slice(s.as_bytes());
     err.extend_from_slice(built.err.as_slice());
     let code = if built.code == fmt_cmd.EXIT_BUG then fmt_cmd.EXIT_BUG else fmt_cmd.EXIT_USAGE;
     return Result.Err(code);
+}
+
+// The cache entry name of a shim build: the compiler `id`, the target, and every source and
+// manifest (path and text) of the build. Empty (no caching) when a source could not be read: its
+// text is not known, so neither is the build's.
+fn shim_entry(id: &[u8], fl: &files.FileList, set: &source.SourceSet, target: &str) -> string.String {
+    for f in 0..set.files() {
+        if set.read_err.as_slice()[f] != source.READ_OK { return string.String.new(); }
+    }
+    let mut k = shim_cache.Key.new();
+    k.add(id);
+    k.add_str(target);
+    for f in 0..set.files() {
+        k.add_str(fl.abs_path.get_ref(f).as_str());
+        k.add(set.file(f));
+    }
+    for m in 0..fl.man_abs.len() { k.add_str(fl.man_abs.get_ref(m).as_str()); }
+    k.add(fl.man_bytes.as_slice());
+    return k.name(version.VERSION);
 }
 
 pub fn run() -> i32 {
@@ -2012,7 +2133,8 @@ pub fn run() -> i32 {
     let t0 = time.now_ns();
     match compile(&mut cli) {
         Result.Err(code) => { return code; }
-        Result.Ok(res) => {
+        Result.Ok(r) => {
+            let mut res = r;
             let mut code = res.code;
             if code == fmt_cmd.EXIT_OK && res.has_elf {
                 let tr = bytes.target_row(cli.target.as_bytes());
@@ -2027,6 +2149,7 @@ pub fn run() -> i32 {
                     }
                 }
             }
+            res.code = code;
             let _ = io.write_all(2, summary_text(&cli, &res, time.now_ns() - t0).as_slice());
             return code;
         }
@@ -2035,11 +2158,13 @@ pub fn run() -> i32 {
 
 // What stage0 prints after the diagnostics of `build` and `check`, in its order: the `--timings`
 // text, the `emulated:` and `stack:` lines, and the `compiled on` line (the last two as human
-// output only). `total_ns` is the time of the whole run.
+// output only, and only for a build that ran to its verdict: exit 0 or 1; a refusal, a usage
+// error, a failed `gpu-sm86` shim link, or an internal error stops without them). `total_ns` is
+// the time of the whole run.
 pub fn summary_text(cli: &Cli, res: &BuildOut, total_ns: u64) -> vec.Vec<u8> {
     let mut out = vec.Vec::<u8>.new();
     if cli.timings { out.extend_from_slice(res.stats.timings(total_ns, cli.json, "cpu").as_slice()); }
-    if cli.json { return out; }
+    if cli.json || (res.code != fmt_cmd.EXIT_OK && res.code != fmt_cmd.EXIT_USER) { return out; }
     out.extend_from_slice(res.lines.as_slice());
     let ms = total_ns / 1000000;
     let line = f"compiled on CPU in {ms} ms\n";

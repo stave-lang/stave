@@ -1,0 +1,294 @@
+// Unit tests for the hardware stack bound: frame sizes from a cubin's `.nv.info` records, and
+// the heaviest path over the call graph's components.
+import image;
+import stack;
+import std.debug;
+import std.map;
+import std.mem as smem;
+import std.string;
+import std.vec;
+
+fn push16(out: &mut vec.Vec<u8>, v: u16) {
+    out.push((v & 0xff) as% u8);
+    out.push((v >> 8) as% u8);
+}
+
+fn push32(out: &mut vec.Vec<u8>, v: u32) {
+    for i in 0u32..4u32 { out.push(((v >> (8 * i)) & 0xff) as% u8); }
+}
+
+fn push64(out: &mut vec.Vec<u8>, v: u64) {
+    for i in 0u64..8u64 { out.push(((v >> (8 * i)) & 0xff) as% u8); }
+}
+
+fn push_shdr(out: &mut vec.Vec<u8>, name: u32, ty: u32, off: u64, size: u64, link: u32) {
+    push32(out, name);
+    push32(out, ty);
+    push64(out, 0);
+    push64(out, 0);
+    push64(out, off);
+    push64(out, size);
+    push32(out, link);
+    push32(out, 0);
+    push64(out, 1);
+    push64(out, 0);
+}
+
+// A cubin-shaped ELF64 whose `.nv.info` gives `frames[i]` bytes to function `names[i]`, between a
+// register-count record and a record of another format.
+fn cubin(names: &[&str], frames: &[u32]) -> vec.Vec<u8> {
+    let shstr = smem.str_bytes("\0.shstrtab\0.strtab\0.symtab\0.nv.info\0");
+    let mut strtab = vec.Vec::<u8>.new();
+    strtab.push(0);
+    let mut symtab = vec.Vec::<u8>.new();
+    for _i in 0..24usize { symtab.push(0); }
+    for i in 0..names.len() {
+        push32(&mut symtab, strtab.len() as% u32);
+        for _j in 0..20usize { symtab.push(0); }
+        strtab.extend_from_slice(smem.str_bytes(names[i]));
+        strtab.push(0);
+    }
+    let mut info = vec.Vec::<u8>.new();
+    for i in 0..names.len() {
+        info.push(4);
+        info.push(0x2f);
+        push16(&mut info, 8);
+        push32(&mut info, (i + 1) as% u32);
+        push32(&mut info, 40);
+        info.push(3);
+        info.push(0x5f);
+        push16(&mut info, 0);
+        info.push(4);
+        info.push(0x11);
+        push16(&mut info, 8);
+        push32(&mut info, (i + 1) as% u32);
+        push32(&mut info, frames[i]);
+    }
+    let mut out = vec.Vec::<u8>.new();
+    let ident = [0x7fu8, 69, 76, 70, 2, 1, 1, 0x33, 7, 0, 0, 0, 0, 0, 0, 0];
+    out.extend_from_slice(&ident);
+    for _i in 16..64usize { out.push(0); }
+    let shstr_off = out.len() as u64;
+    out.extend_from_slice(shstr);
+    let str_off = out.len() as u64;
+    out.extend_from_slice(strtab.as_slice());
+    let sym_off = out.len() as u64;
+    out.extend_from_slice(symtab.as_slice());
+    let info_off = out.len() as u64;
+    out.extend_from_slice(info.as_slice());
+    while (out.len() & 7) != 0 { out.push(0); }
+    let shoff = out.len() as u64;
+    for _i in 0..64usize { out.push(0); }
+    push_shdr(&mut out, 1, 3, shstr_off, shstr.len() as u64, 0);
+    push_shdr(&mut out, 11, 3, str_off, strtab.len() as u64, 0);
+    push_shdr(&mut out, 19, 2, sym_off, symtab.len() as u64, 2);
+    push_shdr(&mut out, 27, 0x70000000, info_off, info.len() as u64, 3);
+    let b = out.as_mut_slice();
+    for i in 0..8usize { b[40 + i] = ((shoff >> (8 * i as u64)) & 0xff) as% u8; }
+    b[58] = 64;
+    b[60] = 5;
+    b[62] = 1;
+    return out;
+}
+
+fn graph(names: &[&str], name_end: &[u32], callee_end: &[u32], callees: &[u32], entries: &[u32], link_end: &[u32], links: &[u32]) -> image.StackGraph {
+    let mut g = image.StackGraph.empty();
+    for i in 0..names.len() { g.names.push(string.String.from_str(names[i])); }
+    g.name_end.extend_from_slice(name_end);
+    g.callee_end.extend_from_slice(callee_end);
+    g.callees.extend_from_slice(callees);
+    g.entries.extend_from_slice(entries);
+    g.link_end.extend_from_slice(link_end);
+    g.links.extend_from_slice(links);
+    return g;
+}
+
+const NO_LINKS: [u32; 0] = [];
+
+fn frame_of(f: &stack.Frames, name: &str) -> u32 {
+    return f.sizes.as_slice()[*f.by_name.get(&string.String.from_str(name)).unwrap()];
+}
+
+test fn cubin_frames_reads_frame_size_records() {
+    let c = cubin(&["leaf", "mid", "__cuda_sm20_div_u64"], &[6408u32, 6424, 16]);
+    let f = stack.cubin_frames(c.as_slice()).unwrap();
+    debug.assert(f.sizes.len() == 3, "three frame records");
+    debug.assert(frame_of(&f, "mid") == 6424, "mid's frame");
+
+    let mut bad = cubin(&["leaf"], &[8u32]);
+    bad.as_mut_slice()[0] = 0;
+    debug.assert(stack.cubin_frames(bad.as_slice()).is_err(), "rejects a non-ELF cubin");
+    let mut cut = cubin(&["leaf"], &[8u32]);
+    let n = cut.len();
+    cut.as_mut_slice()[n - 64 + 39] = 0xff;
+    debug.assert(stack.cubin_frames(cut.as_slice()).is_err(), "rejects a section past the end");
+}
+
+test fn cubin_frames_strips_the_entry_prefix() {
+    let c = cubin(&["$__stave_rt$leaf", "__stave_rt", "$__stave_rt$", "$x"], &[64u32, 8, 4, 2]);
+    let f = stack.cubin_frames(c.as_slice()).unwrap();
+    debug.assert(frame_of(&f, "leaf") == 64 && frame_of(&f, "__stave_rt") == 8, "prefixed and plain names");
+    debug.assert(frame_of(&f, "$__stave_rt$") == 4 && frame_of(&f, "$x") == 2, "a name that is only a prefix stays");
+}
+
+test fn cubin_frames_refuses_a_cubin_without_frame_records() {
+    let mut no_info = cubin(&["leaf"], &[8u32]);
+    // The section name table starts at 64: rename `.nv.info` (at 27) to `.nv.infx`.
+    no_info.as_mut_slice()[64 + 27 + 7] = 120;
+    debug.assert(stack.cubin_frames(no_info.as_slice()).is_err(), "no .nv.info section");
+    let no_names: [&str; 0] = [];
+    let no_frames: [u32; 0] = [];
+    let none = cubin(&no_names, &no_frames);
+    debug.assert(stack.cubin_frames(none.as_slice()).is_err(), "no frame size record");
+}
+
+test fn bound_is_the_longest_path_plus_unnamed_frames() {
+    let c = cubin(&["leaf", "mid", "main", "entry", "a", "b", "__cuda_sm20_div_u64", "__cuda_sm20_rem_u64"], &[6408u32, 6424, 72, 0, 100, 30, 16, 8]);
+    let f = stack.cubin_frames(c.as_slice()).unwrap();
+    // 0: leaf; 1: mid -> leaf; 2: {a, b} -> leaf, a -> b; 3: main -> mid, {a, b}; 4: entry -> main.
+    let g = graph(&["leaf", "mid", "a", "b", "main", "entry"], &[1u32, 2, 4, 5, 6], &[0u32, 1, 2, 4, 5], &[0u32, 0, 1, 2, 3], &[0u32, 0, 1, 0, 0], &[0u32, 0, 1, 1, 1], &[2u32, 3]);
+    debug.assert(stack.bound(&g, &f) == 72 + 6424 + 6408 + 16 + 8, "main -> mid -> leaf, plus every helper");
+
+    // A path through a component holds each function once: main -> a -> b -> leaf outweighs mid
+    // when a and b are large.
+    let c2 = cubin(&["leaf", "mid", "main", "entry", "a", "b"], &[100u32, 50, 8, 0, 4000, 3000]);
+    let f2 = stack.cubin_frames(c2.as_slice()).unwrap();
+    debug.assert(stack.bound(&g, &f2) == 8 + 4000 + 3000 + 100, "a then b");
+
+    // A component without internal edges weighs the sum of its frames.
+    let g2 = graph(&["leaf", "mid", "a", "b", "main", "entry"], &[1u32, 2, 4, 5, 6], &[0u32, 1, 2, 4, 5], &[0u32, 0, 1, 2, 3], &[0u32, 0, 0, 0, 0], &[0u32, 0, 0, 0, 0], &NO_LINKS);
+    debug.assert(stack.bound(&g2, &f2) == 8 + 4000 + 3000 + 100, "the sum");
+}
+
+test fn siblings_on_a_false_cycle_are_not_summed() {
+    // One component {top, s1, s2, s3}, entered at top: top calls each sibling, each sibling calls
+    // back to top (the shape of a false cycle). No path from top holds two siblings.
+    let c = cubin(&["top", "s1", "s2", "s3", "leaf"], &[10u32, 1600, 1700, 1500, 5]);
+    let f = stack.cubin_frames(c.as_slice()).unwrap();
+    let links = [1u32, 2, 1, 3, 1, 4, 2, 1, 3, 1, 4, 1];
+    let g = graph(&["leaf", "top", "s1", "s2", "s3"], &[1u32, 5], &[0u32, 1], &[0u32], &[0u32, 1], &[0u32, 6], &links);
+    debug.assert(stack.bound(&g, &f) == 10 + 1700 + 5, "the heaviest sibling once");
+    // Entered anywhere, a path may hold two siblings: s2 -> top -> s1.
+    let any = graph(&["leaf", "top", "s1", "s2", "s3"], &[1u32, 5], &[0u32, 1], &[0u32], &[0u32, 0], &[0u32, 6], &links);
+    debug.assert(stack.bound(&any, &f) == 1700 + 10 + 1600 + 5, "two siblings");
+}
+
+test fn unresolved_names_count_every_frame() {
+    let c = cubin(&["leaf", "mid", "main"], &[100u32, 50, 8]);
+    let f = stack.cubin_frames(c.as_slice()).unwrap();
+    let empty = image.StackGraph.empty();
+    debug.assert(stack.bound(&empty, &f) == 158, "no graph: the sum of all frames");
+    let other = graph(&["x", "y"], &[1u32, 2], &[0u32, 1], &[0u32], &[0u32, 0], &[0u32, 0], &NO_LINKS);
+    debug.assert(stack.bound(&other, &f) == 158, "names that resolve to no frame: the sum of all frames");
+    let part = graph(&["leaf", "main"], &[1u32, 2], &[0u32, 1], &[0u32], &[0u32, 0], &[0u32, 0], &NO_LINKS);
+    debug.assert(stack.bound(&part, &f) == 8 + 100 + 50, "main -> leaf, plus mid, which the graph does not name");
+}
+
+fn add_fn(g: &mut image.StackGraph, f: &mut stack.Frames, name: &str, size: u32) {
+    g.names.push(string.String.from_str(name));
+    let at = f.sizes.len();
+    f.sizes.push(size);
+    let _ = f.by_name.insert(string.String.from_str(name), at);
+}
+
+fn close_component(g: &mut image.StackGraph, entries: u32) {
+    g.name_end.push(g.names.len() as% u32);
+    g.callee_end.push(g.callees.len() as% u32);
+    g.entries.push(entries);
+    g.link_end.push((g.links.len() / 2) as% u32);
+}
+
+// A component of `n` one-byte functions that all call each other, and one function of `iso`
+// bytes that calls none and is called by none. Any function may start a path, and the heaviest
+// path is the larger of `n` and `iso`; finding that out takes more steps than a component's
+// budget once `n` is large.
+fn add_dense(g: &mut image.StackGraph, f: &mut stack.Frames, tag: usize, n: usize, iso: u32) {
+    let base = g.names.len();
+    let x = f"d{tag}x";
+    add_fn(g, f, &x, iso);
+    for i in 0..n {
+        let k = f"d{tag}k{i}";
+        add_fn(g, f, &k, 1);
+    }
+    for i in 0..n {
+        for j in 0..n {
+            if i != j {
+                g.links.push((base + 1 + i) as% u32);
+                g.links.push((base + 1 + j) as% u32);
+            }
+        }
+    }
+    close_component(g, 0);
+}
+
+// The component of `siblings_on_a_false_cycle_are_not_summed`: entered at `top`, whose heaviest
+// path is `top` and the 1700-byte sibling (1710 bytes); the sum of its frames is 4810.
+fn add_siblings(g: &mut image.StackGraph, f: &mut stack.Frames, tag: usize) {
+    let base = g.names.len();
+    let top = f"s{tag}top";
+    add_fn(g, f, &top, 10);
+    let a = f"s{tag}a";
+    add_fn(g, f, &a, 1600);
+    let b = f"s{tag}b";
+    add_fn(g, f, &b, 1700);
+    let c = f"s{tag}c";
+    add_fn(g, f, &c, 1500);
+    for i in 1..4usize {
+        g.links.push(base as% u32);
+        g.links.push((base + i) as% u32);
+        g.links.push((base + i) as% u32);
+        g.links.push(base as% u32);
+    }
+    close_component(g, 1);
+}
+
+fn empty_frames() -> stack.Frames {
+    return stack.Frames.{ by_name: map.HashMap::<string.String, usize>.new(), sizes: vec.Vec::<u32>.new() };
+}
+
+test fn a_component_past_its_step_budget_weighs_the_sum() {
+    // Four mutually calling functions are searched out: the 1000-byte one alone is heaviest.
+    let mut f = empty_frames();
+    let mut g = image.StackGraph.empty();
+    add_dense(&mut g, &mut f, 0, 4, 1000);
+    debug.assert(stack.bound(&g, &f) == 1000, "a small component: the heaviest path");
+    // Ten take more steps than the budget allows: the sum, 1000 + 10.
+    let mut f2 = empty_frames();
+    let mut g2 = image.StackGraph.empty();
+    add_dense(&mut g2, &mut f2, 0, 10, 1000);
+    debug.assert(stack.bound(&g2, &f2) == 1010, "a component past the budget: the sum of its frames");
+}
+
+test fn each_component_has_its_own_step_budget() {
+    // A dense component that runs out of steps does not send a later (or an earlier) one to its sum.
+    let mut f = empty_frames();
+    let mut g = image.StackGraph.empty();
+    add_dense(&mut g, &mut f, 0, 10, 1000);
+    add_siblings(&mut g, &mut f, 0);
+    debug.assert(stack.bound(&g, &f) == 1710, "dense first: the siblings keep their path rule");
+    let mut f2 = empty_frames();
+    let mut g2 = image.StackGraph.empty();
+    add_siblings(&mut g2, &mut f2, 0);
+    add_dense(&mut g2, &mut f2, 0, 10, 1000);
+    debug.assert(stack.bound(&g2, &f2) == 1710, "dense last: the siblings keep their path rule");
+}
+
+test fn the_step_budget_of_a_bound_is_finite() {
+    // Components that each run out of steps use up the bound's budget; a component after them
+    // weighs the sum of its frames, 4810.
+    let mut f = empty_frames();
+    let mut g = image.StackGraph.empty();
+    for t in 0..32usize {
+        add_dense(&mut g, &mut f, t, 10, 1000);
+    }
+    add_siblings(&mut g, &mut f, 0);
+    debug.assert(stack.bound(&g, &f) == 4810, "after the budget: the sum");
+    // A few of them leave room for the next one.
+    let mut f2 = empty_frames();
+    let mut g2 = image.StackGraph.empty();
+    for t in 0..4usize {
+        add_dense(&mut g2, &mut f2, t, 10, 1000);
+    }
+    add_siblings(&mut g2, &mut f2, 0);
+    debug.assert(stack.bound(&g2, &f2) == 1710, "within the budget: the path rule");
+}

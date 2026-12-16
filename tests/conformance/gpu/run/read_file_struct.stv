@@ -1,0 +1,38 @@
+//~ TARGET gpu-sm86
+//~ STDOUT read_file_struct.stdout
+// io.read_file, then io.kind, returned in a Result of a struct that holds the Vec and a 2 KiB
+// struct: the host-service path and the copies of the result share one hardware stack.
+import std.io;
+import std.vec;
+
+struct Info {
+    kind: io.Kind,
+    tag: [u64; 256],
+}
+
+struct Wrap {
+    bytes: vec.Vec<u8>,
+    info: Info,
+}
+
+fn read_then_kind(p: &str) -> Result<Wrap, io.Error> {
+    let b = io.read_file(p)?;
+    let k = io.kind(p)?;
+    return Result.Ok(Wrap.{ bytes: b, info: Info.{ kind: k, tag: [3u64; 256] } });
+}
+
+fn main() -> i32 {
+    match read_then_kind("read_file_struct.stdout") {
+        Result.Ok(w) => {
+            let n = w.bytes.len();
+            let t = w.info.tag[255];
+            let f = match w.info.kind {
+                io.Kind.File => 1u32,
+                _ => 0u32,
+            };
+            io.print(f"read {n} {t} {f}\n");
+        }
+        Result.Err(e) => { io.print(f"err {e}\n"); }
+    }
+    return 0;
+}

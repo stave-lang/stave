@@ -19,6 +19,7 @@
 //                    copy_from(src) (T no view; lengths must match: `Assert` panic otherwise)
 //
 // Free functions (`import std.slice;`):
+//   unsafe fill_raw(dst, val, len)  the len bytes at dst = val (memset; dst may be uninitialized)
 //   sort_by(xs, less)          in-place non-allocating iterative introsort (O(n log n) worst case;
 //                              T: view, less: fn(&T, &T) -> bool)
 //   binary_search_by(xs, cmp)  binary search returning Result.Ok(index) or Result.Err(insert_index),
@@ -228,6 +229,18 @@ fn copy_raw(dst: *mut u8, src: *const u8, len: usize) {
     }
     let m = mask8x16.first_n(n - i);
     u8x16.load_masked(s, i, m).store_masked(d, i, m);
+}
+
+// The native code of the `fill_bytes` intrinsic (the backends call it in place of the
+// intrinsic, as for `copy_raw`); std calls it directly to fill spare capacity. Only stores reach
+// the range, so its bytes need not be initialized before. It runs `fill_u8_any`, not
+// `[u8].fill`, so `[u8].fill` may use the intrinsic.
+pub unsafe("dst..dst+len is writable and no other reference reaches it")
+fn fill_raw(dst: *mut u8, val: u8, len: usize) {
+    let mut dp: [usize; 2] = [dst as usize, len];
+    let q = &mut dp as *mut [usize; 2] as *mut &mut [u8];
+    let d = unsafe("a slice reference is (data pointer, length); q points to dp, held exclusively here; dst..dst+len is writable and no other reference reaches it (caller)") q.read();
+    fill_u8_any(d, val);
 }
 
 fn find_any_short(xs: &[u8], set: &[u8]) -> Option<usize> {
@@ -532,6 +545,17 @@ fn fill_u8_v3(xs: &mut [u8], x: u8) needs(avx2) {
 
 dispatch fn fill_u8_cpu(xs: &mut [u8], x: u8) { avx2 => fill_u8_v3, _ => fill_u8, }
 
+// The body of `[u8].fill` and of `fill_raw`, the native code the `fill_bytes` intrinsic lowers
+// to a call of. It and its callees are loops only: were the intrinsic reachable from here,
+// `fill_raw` would call itself.
+fn fill_u8_any(xs: &mut [u8], x: u8) {
+    if xs.len() >= LONG_B8 {
+        fill_u8_cpu(xs, x);
+        return;
+    }
+    fill_u8(xs, x);
+}
+
 impl [u8] {
     pub fn sum(&self) -> u8 {
         let n = self.len();
@@ -627,24 +651,7 @@ impl [u8] {
     }
 
     pub fn fill(&mut self, x: u8) {
-        let n = self.len();
-        if n < 16 {
-            for i in 0..n { self[i] = x; }
-            return;
-        }
-        if n >= LONG_B8 {
-            fill_u8_cpu(self, x);
-            return;
-        }
-        let k = u8x16.splat(x);
-        let mut i: usize = 0;
-        while i + 16 <= n {
-            k.store(self, i);
-            i = i + 16;
-        }
-        if i < n {
-            k.store(self, n - 16);
-        }
+        fill_u8_any(self, x);
     }
 
     pub fn starts_with(&self, prefix: &[u8]) -> bool {

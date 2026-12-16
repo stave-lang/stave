@@ -904,3 +904,40 @@ test fn x86_ptx_cpu_baseline_and_error_arms() {
         Result.Err(_) => { debug.assert(false, "copy_bytes with cached copy_raw compiles"); }
     }
 }
+
+test fn fill_bytes_calls_fill_raw() {
+    let ld = load_ir(&[
+        "type t0 int u 8",
+        "type t1 ptr mut t0",
+        "type t2 int u size",
+        "fn @0 std.slice.fill_raw(t1, t0, t2) known {",
+        "b0(%0: t1, %1: t0, %2: t2):",
+        "  ret",
+        "}",
+        "fn @1 app.fill_twice(t1, t0, t2) {",
+        "b0(%0: t1, %1: t0, %2: t2):",
+        "  intrinsic.fill_bytes () %0 %1 %2",
+        "  intrinsic.fill_bytes () %0 0 64",
+        "  ret",
+        "}",
+    ], true);
+    let cx = cg.Ctx.new(&ld.m, false, features.baseline(ld.m.target));
+    debug.assert(cx.fill_raw_fn == 0 && cx.copy_raw_fn == cg.NONE, "Ctx caches std.slice.fill_raw fn id");
+    let code = emit_ok(&ld, &cx, 1, false);
+    let rs = code.relocs.as_slice();
+    debug.assert(rs.len() == 2 && has_branch_reloc(rs, cx.func_sym.as_slice()[0]), "fill_bytes emits bl to std.slice.fill_raw per use");
+
+    let ld_m = load_ir(&[
+        "type t0 int u 8",
+        "type t1 ptr mut t0",
+        "type t2 int u size",
+        "fn @0 app.no_fill_raw(t1, t2) {",
+        "b0(%0: t1, %1: t2):",
+        "  intrinsic.fill_bytes () %0 0 %1",
+        "  ret",
+        "}",
+    ], true);
+    let cx_m = cg.Ctx.new(&ld_m.m, false, features.baseline(ld_m.m.target));
+    debug.assert(cx_m.fill_raw_fn == cg.NONE, "Ctx records NONE when std.slice.fill_raw is absent");
+    debug.assert(emit_err(&ld_m, &cx_m, 0, cg.FK_MALFORMED, "without `std.slice.fill_raw`"), "fill_bytes missing fill_raw");
+}

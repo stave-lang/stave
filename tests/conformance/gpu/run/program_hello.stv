@@ -1,0 +1,12 @@
+//~ TARGET gpu-sm86
+//~ STDOUT program_hello.stdout
+// A whole program on the device: its output reaches stdout through the host shim.
+import std.io;
+
+fn main() -> i32 {
+    let n: u32 = 6;
+    io.print(f"hello from the gpu, {n} * 7 = ");
+    let p = n * 7;
+    io.print(f"{p}\n");
+    return 0;
+}

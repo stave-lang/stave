@@ -1,7 +1,8 @@
 // AArch64 lowering for compiler intrinsics (`IR_T_INTR`): Linux syscalls (`syscall0`..`syscall6`),
 // AAPCS64 C calls (`ccall0`..`ccall12`), stack-switching `call_on_stack`, compiler-emitted table
 // and stub addresses, `thread_clone`, `tpidr_el0` thread-pointer accessors, sequentially consistent
-// atomics, `cpu_init`, `copy_bytes`, `link_dynamic`, and x86-64 / PTX / `cpu_baseline` rejections.
+// atomics, `cpu_init`, `copy_bytes`, `fill_bytes`, `link_dynamic`, and x86-64 / PTX /
+// `cpu_baseline` rejections.
 import abi;
 import analysis;
 import asm;
@@ -43,6 +44,7 @@ enum Intr {
         wide: bool,
     },
     CopyBytes,
+    FillBytes,
     StaticAddr,
     LinkDynamic,
     Ptx,
@@ -89,6 +91,7 @@ fn classify_intr(name: &[u8]) -> Intr {
     if name.eq(mem.str_bytes("cpu_baseline")) { return Intr.CpuBaseline; }
     if name.eq(mem.str_bytes("thread_clone")) { return Intr.ThreadClone; }
     if name.eq(mem.str_bytes("copy_bytes")) { return Intr.CopyBytes; }
+    if name.eq(mem.str_bytes("fill_bytes")) { return Intr.FillBytes; }
     if name.eq(mem.str_bytes("static_addr")) { return Intr.StaticAddr; }
     if name.eq(mem.str_bytes("link_dynamic")) { return Intr.LinkDynamic; }
     if name.eq(mem.str_bytes("atomic_load_u32")) { return Intr.Atomic.{ op: ATOMIC_LOAD, wide: false }; }
@@ -175,7 +178,7 @@ fn addr_of(g: &mut cg.Cg, sym: u32, what: &str, res: u32) -> Result<(), cg.Fault
 }
 
 // AAPCS64 integer/pointer call marshal shared by `ccallN` (`has_sym == false`, target at `args[0]`)
-// and `copy_bytes` (`has_sym == true`).
+// and `copy_bytes` / `fill_bytes` (`has_sym == true`).
 fn emit_gpr_call(
     g: &mut cg.Cg,
     args: cg.Args,
@@ -262,11 +265,10 @@ fn emit_thread_clone(g: &mut cg.Cg, args: cg.Args, res: u32) -> Result<(), cg.Fa
     return bind_x0(g, res);
 }
 
-fn emit_copy_bytes(g: &mut cg.Cg, args: cg.Args) -> Result<(), cg.Fault> {
-    let gf = g.cx.copy_raw_fn;
-    if gf == cg.NONE {
-        return Result.Err(cg.bad("intrinsic.copy_bytes without `std.slice.copy_raw`"));
-    }
+// `copy_bytes` / `fill_bytes`: a `bl` to the std fn gf (`copy_raw` / `fill_raw`) with the three
+// operands as its register arguments.
+fn emit_raw_call(g: &mut cg.Cg, args: cg.Args, gf: u32, missing: &str, what: &str) -> Result<(), cg.Fault> {
+    if gf == cg.NONE { return Result.Err(cg.bad(missing)); }
     let sym = g.cx.func_sym(gf)?;
     let params = g.m.fn_params.row(gf as usize);
     let np = params.len();
@@ -280,14 +282,14 @@ fn emit_copy_bytes(g: &mut cg.Cg, args: cg.Args) -> Result<(), cg.Fault> {
     let mut locs = vec.Vec::<abi.Arg>.new();
     let stack_bytes = abi.classify_param_ids(g.cx.tys.as_slice(), params, false, &mut locs);
     if stack_bytes != 0 || locs.len() > 8 {
-        return Result.Err(cg.bad("copy_bytes callee parameter layout"));
+        return Result.Err(cg.bad(what));
     }
     for k in 0..locs.len() {
         let ok = match locs.as_slice()[k].loc {
             abi.Loc.X(_) => !locs.as_slice()[k].by_ref,
             _ => false,
         };
-        if !ok { return Result.Err(cg.bad("copy_bytes callee parameter layout")); }
+        if !ok { return Result.Err(cg.bad(what)); }
     }
     return emit_gpr_call(g, args, 0, np, sym, true, cg.NONE);
 }
@@ -406,7 +408,14 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
             }
             return Result.Ok(());
         }
-        Intr.CopyBytes => { return emit_copy_bytes(g, args); }
+        Intr.CopyBytes => {
+            let gf = g.cx.copy_raw_fn;
+            return emit_raw_call(g, args, gf, "intrinsic.copy_bytes without `std.slice.copy_raw`", "copy_bytes callee parameter layout");
+        }
+        Intr.FillBytes => {
+            let gf = g.cx.fill_raw_fn;
+            return emit_raw_call(g, args, gf, "intrinsic.fill_bytes without `std.slice.fill_raw`", "fill_bytes callee parameter layout");
+        }
         Intr.Atomic.{ op, wide } => { return emit_atomic(g, op, wide, args, res); }
         Intr.LinkDynamic => {
             g.flush_all()?;

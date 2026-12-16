@@ -1,0 +1,67 @@
+//~ TARGET gpu-sm86
+//~ STDOUT frame_chain.stdout
+// A non-recursive chain of six calls, each with a 1600-byte local live across its call: the
+// bound sums the frames along the deepest path, tens of KiB.
+import std.io;
+
+struct Buf {
+    a: [u64; 200],
+}
+
+fn leaf(n: u64) -> u64 {
+    let mut b = Buf.{ a: [0u64; 200] };
+    for i in 0usize..200usize {
+        b.a[i] = n + (i as u64);
+    }
+    let mut s: u64 = 0;
+    for i in 0usize..200usize {
+        s = s + b.a[199usize - i];
+    }
+    return s;
+}
+
+fn l5(n: u64) -> u64 {
+    let mut b = Buf.{ a: [n; 200] };
+    b.a[(n % 200u64) as% usize] = leaf(n + 1u64);
+    let mut s: u64 = 0;
+    for i in 0usize..200usize { s = s + b.a[i]; }
+    return s;
+}
+
+fn l4(n: u64) -> u64 {
+    let mut b = Buf.{ a: [n; 200] };
+    b.a[(n % 200u64) as% usize] = l5(n + 1u64);
+    let mut s: u64 = 0;
+    for i in 0usize..200usize { s = s + b.a[i]; }
+    return s;
+}
+
+fn l3(n: u64) -> u64 {
+    let mut b = Buf.{ a: [n; 200] };
+    b.a[(n % 200u64) as% usize] = l4(n + 1u64);
+    let mut s: u64 = 0;
+    for i in 0usize..200usize { s = s + b.a[i]; }
+    return s;
+}
+
+fn l2(n: u64) -> u64 {
+    let mut b = Buf.{ a: [n; 200] };
+    b.a[(n % 200u64) as% usize] = l3(n + 1u64);
+    let mut s: u64 = 0;
+    for i in 0usize..200usize { s = s + b.a[i]; }
+    return s;
+}
+
+fn l1(n: u64) -> u64 {
+    let mut b = Buf.{ a: [n; 200] };
+    b.a[(n % 200u64) as% usize] = l2(n + 1u64);
+    let mut s: u64 = 0;
+    for i in 0usize..200usize { s = s + b.a[i]; }
+    return s;
+}
+
+fn main() -> i32 {
+    let s = l1(1u64);
+    io.print(f"chain {s}\n");
+    return 0;
+}

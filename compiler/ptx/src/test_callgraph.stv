@@ -1,0 +1,263 @@
+// Tests of the call graph read from PTX text: direct calls, declarations, multi-line entry
+// headers, cycles with their links and entries, indirect calls resolved by prototype shape, the
+// unresolved fallbacks, and the entry stub.
+import callgraph;
+import ir.bytes;
+import std.debug;
+import std.idx;
+import std.mem;
+import std.vec;
+
+// The call graph of the PTX text made of `lines`.
+fn graph_of(lines: &[&str]) -> callgraph.CallGraph {
+    let mut o = vec.Vec::<u8>.new();
+    for i in 0..lines.len() {
+        bytes.push_str(&mut o, lines[i]);
+        o.push(10);
+    }
+    return callgraph.of_text(o.as_slice());
+}
+
+fn comp(g: &callgraph.CallGraph, name: &str) -> u32 {
+    let k = g.component_of(mem.str_bytes(name));
+    debug.assert(k != idx.NONE, "the function has a component");
+    return k;
+}
+
+// Whether component `a` reaches component `b` (or is it).
+fn reaches(g: &callgraph.CallGraph, a: u32, b: u32) -> bool {
+    let mut seen = vec.Vec::<bool>.filled(g.components(), false);
+    let mut todo = vec.Vec::<u32>.new();
+    todo.push(a);
+    loop {
+        match todo.pop() {
+            Option.Some(k) => {
+                if k == b { return true; }
+                if !seen[k as usize] {
+                    seen[k as usize] = true;
+                    let cs = g.callees_of(k as usize);
+                    for i in 0..cs.len() { todo.push(cs[i]); }
+                }
+            }
+            Option.None => { return false; }
+        }
+    }
+}
+
+fn callees_below(g: &callgraph.CallGraph) -> bool {
+    for k in 0..g.components() {
+        let cs = g.callees_of(k);
+        for i in 0..cs.len() {
+            if (cs[i] as usize) >= k { return false; }
+        }
+    }
+    return true;
+}
+
+test fn direct_calls_and_multi_line_entry() {
+    let g = graph_of(&[
+        ".version 8.0",
+        ".func b();",
+        ".func (.param .u64 c_ret_0) c(.param .u64 c_param_0);",
+        ".func (.param .u64 c_ret_0) c(.param .u64 c_param_0)",
+        "{",
+        "\tret;",
+        "}",
+        ".func b()",
+        "{",
+        "\t{",
+        "\t\t.param .u64 __c0_r;",
+        "\t\tcall (__c0_r), c, (__c0_a0);",
+        "\t}",
+        "\tret;",
+        "}",
+        ".visible .entry e(",
+        "\t.param .u64 e_param_ctl",
+        ")",
+        "{",
+        "\t@%p1 call.uni b, ();",
+        "\tret;",
+        "}",
+    ]);
+    debug.assert(g.names.rows() == 3 && g.components() == 3, "three functions, no shape node");
+    debug.assert(callees_below(&g), "callees first");
+    let e = comp(&g, "e");
+    let b = comp(&g, "b");
+    let c = comp(&g, "c");
+    debug.assert(reaches(&g, e, c) && reaches(&g, b, c) && !reaches(&g, c, b), "e -> b -> c");
+}
+
+test fn a_cycle_is_one_component() {
+    let g = graph_of(&[
+        ".func a()",
+        "{",
+        "\tcall b, ();",
+        "}",
+        ".func b()",
+        "{",
+        "\tcall a, ();",
+        "\tcall z, ();",
+        "}",
+        ".func z()",
+        "{",
+        "\tret;",
+        "}",
+    ]);
+    debug.assert(comp(&g, "a") == comp(&g, "b"), "a and b share a component");
+    let (lo, hi) = g.name_range(comp(&g, "a") as usize);
+    debug.assert(hi - lo == 2, "the component lists both");
+    debug.assert(comp(&g, "z") < comp(&g, "a") && callees_below(&g), "z is below the cycle");
+}
+
+test fn indirect_calls_reach_address_taken_fns_of_their_shape() {
+    let g = graph_of(&[
+        ".func (.param .u64 two_ret_0) two(.param .u64 two_param_0, .param .u64 two_env)",
+        "{",
+        "\tret;",
+        "}",
+        ".func one(.param .u64 one_env)",
+        "{",
+        "\tret;",
+        "}",
+        ".func (.param .u64 same_ret_0) same(.param .u64 same_param_0, .param .u64 same_env)",
+        "{",
+        "\tret;",
+        "}",
+        ".func caller()",
+        "{",
+        "\tmov.u64 %rd1, two;",
+        "\tmov.u64 %rd2, one;",
+        "\t{",
+        "\t\t_proto_0: .callprototype (.param .u64 _) _ (.param .u64 _, .param .u64 _);",
+        "\t\tcall (__c0_r), %rd1, (__c0_a0, __c0_env), _proto_0;",
+        "\t}",
+        "}",
+    ]);
+    let c = comp(&g, "caller");
+    debug.assert(reaches(&g, c, comp(&g, "two")), "the matching address-taken fn is a target");
+    debug.assert(!reaches(&g, c, comp(&g, "one")), "another shape is no target");
+    debug.assert(!reaches(&g, c, comp(&g, "same")), "a fn whose address is never taken is no target");
+    debug.assert(callees_below(&g), "callees first");
+}
+
+test fn an_unknown_prototype_reaches_every_address_taken_fn() {
+    let g = graph_of(&[
+        ".global .align 8 .u64 tbl[1] = {one};",
+        ".func one(.param .u64 one_env)",
+        "{",
+        "\tret;",
+        "}",
+        ".func (.param .u64 two_ret_0) two(.param .u64 two_param_0)",
+        "{",
+        "\tret;",
+        "}",
+        ".func caller()",
+        "{",
+        "\tmov.u64 %rd1, two;",
+        "\tcall %rd1, (__c0_a0), _proto_9;",
+        "}",
+    ]);
+    let c = comp(&g, "caller");
+    debug.assert(reaches(&g, c, comp(&g, "one")) && reaches(&g, c, comp(&g, "two")), "every address-taken fn");
+}
+
+test fn a_shape_node_on_a_cycle_joins_it() {
+    let g = graph_of(&[
+        ".func (.param .u64 m_ret_0) m(.param .u64 m_env)",
+        "{",
+        "\tmov.u64 %rd1, m;",
+        "\t_proto_0: .callprototype (.param .u64 _) _ (.param .u64 _);",
+        "\tcall (__c0_r), %rd1, (__c0_env), _proto_0;",
+        "}",
+    ]);
+    debug.assert(g.components() == 1 && g.names.rows() == 1, "m and its shape node are one component");
+}
+
+test fn a_prototype_of_no_known_shape_reaches_every_address_taken_fn() {
+    let g = graph_of(&[
+        ".func (.param .u64 two_ret_0) two(.param .u64 two_param_0, .param .u64 two_env)",
+        "{",
+        "\tret;",
+        "}",
+        ".func caller()",
+        "{",
+        "\tmov.u64 %rd1, two;",
+        "\t_proto_0: .callprototype (.param .b64 _) _ (.param .b64 _, .param .b64 _);",
+        "\tcall (__c0_r), %rd1, (__c0_a0, __c0_env), _proto_0;",
+        "}",
+    ]);
+    debug.assert(reaches(&g, comp(&g, "caller"), comp(&g, "two")), "an ABI-equal spelling still reaches two");
+}
+
+test fn the_main_stub_is_reached_only_from_where_its_address_is_taken() {
+    // `__stave_main` has the shape of `g`, and `user` calls through that shape: grouping the stub
+    // by shape would put entry, __stave_main, main, and user on one false cycle.
+    let g = graph_of(&[
+        ".func (.param .u64 g_ret_0) g(.param .u64 g_param_0, .param .u64 g_env)",
+        "{",
+        "\tret;",
+        "}",
+        ".func user()",
+        "{",
+        "\tmov.u64 %rd1, g;",
+        "\t_proto_0: .callprototype (.param .u64 _) _ (.param .u64 _, .param .u64 _);",
+        "\tcall (__c0_r), %rd1, (__c0_a0, __c0_env), _proto_0;",
+        "}",
+        ".func main()",
+        "{",
+        "\tcall user, ();",
+        "}",
+        ".func (.param .u64 __stave_main_ret_0) __stave_main(.param .u64 __stave_main_param_0, .param .u64 __stave_main_env)",
+        "{",
+        "\tcall main, ();",
+        "}",
+        ".func entry()",
+        "{",
+        "\tmov.u64 %rd1, __stave_main;",
+        "\t_proto_1: .callprototype (.param .u64 _) _ (.param .u64 _, .param .u64 _);",
+        "\tcall (__c1_r), %rd1, (__c1_a0, __c1_env), _proto_1;",
+        "}",
+    ]);
+    let e = comp(&g, "entry");
+    let sm = comp(&g, "__stave_main");
+    let u = comp(&g, "user");
+    debug.assert(reaches(&g, e, sm) && reaches(&g, sm, u) && reaches(&g, u, comp(&g, "g")), "entry -> __stave_main -> main -> user -> g");
+    debug.assert(!reaches(&g, u, sm) && comp(&g, "main") != sm, "no cycle through __stave_main");
+    debug.assert(g.links.len() == 0, "no component of two functions");
+}
+
+test fn a_cycle_lists_its_links_and_entries_first() {
+    // top -> s1, s2 directly; s1 and s2 call back through top's shape; out calls top.
+    let g = graph_of(&[
+        ".func (.param .u64 top_ret_0) top(.param .u64 top_env)",
+        "{",
+        "\tcall s1, ();",
+        "\tcall s2, ();",
+        "}",
+        ".func s1()",
+        "{",
+        "\t_proto_0: .callprototype (.param .u64 _) _ (.param .u64 _);",
+        "\tcall (__c0_r), %rd1, (__c0_env), _proto_0;",
+        "}",
+        ".func s2()",
+        "{",
+        "\t_proto_0: .callprototype (.param .u64 _) _ (.param .u64 _);",
+        "\tcall (__c0_r), %rd1, (__c0_env), _proto_0;",
+        "}",
+        ".func out()",
+        "{",
+        "\tmov.u64 %rd1, top;",
+        "\tcall (__c0_r), top, (__c0_env);",
+        "}",
+    ]);
+    let k = comp(&g, "top") as usize;
+    debug.assert(comp(&g, "s1") as usize == k && comp(&g, "s2") as usize == k, "one component");
+    let (lo, hi) = g.name_range(k);
+    debug.assert(hi - lo == 3 && g.entries.as_slice()[k] == 1, "three functions, one entry");
+    debug.assert(g.names.row(lo).eq(mem.str_bytes("top")), "the entry first");
+    let ls = g.links_of(k);
+    debug.assert(ls.len() == 8, "top -> s1, top -> s2, s1 -> top, s2 -> top");
+    for i in 0..ls.len() {
+        debug.assert((ls[i] as usize) >= lo && (ls[i] as usize) < hi, "links stay in the component");
+    }
+}

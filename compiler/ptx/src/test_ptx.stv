@@ -990,6 +990,65 @@ test fn program_slots_statics_strings_and_enums() {
     debug.assert(res.is_ok(), "static_addr and copy_bytes emit and pass lint");
     debug.assert(has(out.as_slice(), "cvta.global.u64 ") && has(out.as_slice(), "__stave_static_0;"), "static_addr emits cvta.global of static");
     debug.assert(has(out.as_slice(), "$L__CPH_") && has(out.as_slice(), "$L__CPD_"), "copy_bytes lowers to inline byte copy loop");
+    debug.assert(count(out.as_slice(), "isspacep.global ") == 2 && has(out.as_slice(), "ld.global.v2.u64 {"), "generic pointers: one global-window test each, then wide moves");
+}
+
+fn count(text: &[u8], s: &str) -> usize {
+    let mut k: usize = 0;
+    let mut at: usize = 0;
+    loop {
+        let j = bytes.find_bytes(&text[at..text.len()], mem.str_bytes(s));
+        if j >= text.len() - at { return k; }
+        k = k + 1;
+        at = at + j + 1;
+    }
+}
+
+test fn fill_bytes_lowers_to_wide_stores() {
+    let t = ptx(&[
+        "type t0 int u 8",
+        "type t1 ptr mut t0",
+        "type t2 int u size",
+        "main @0",
+        "fn @0 main.main(t1, t0, t2) {",
+        "b0(%0: t1, %1: t0, %2: t2):",
+        "  intrinsic.fill_bytes () %0 %1 %2",
+        "  intrinsic.fill_bytes () %0 7 %2",
+        "  intrinsic.fill_bytes () %0 %1 0",
+        "  intrinsic.fill_bytes () %0 %1 5",
+        "  ret",
+        "}",
+    ]);
+    let s = t.as_slice();
+    // the 0-byte fill emits nothing; each other one tests the global window once
+    debug.assert(count(s, "isspacep.global ") == 3, "one space test per fill");
+    debug.assert(count(s, "mul.lo.u32 ") == 2 && count(s, "st.global.v4.u32 [") == 10, "two run-time counts splat val into 16-byte stores, four per unrolled step");
+    // the generic-pointer fallback keeps the per-access test only in its byte loop
+    debug.assert(count(s, "isspacep.local ") == 3 && count(s, "st.local.u8 ") == 3, "one fallback byte loop per fill");
+    debug.assert(count(s, "$L__FWU_") == 4 && count(s, "$L__FLH_") == 2 * (2 * 3 + 2), "head and tail byte loops around the wide loop, one fallback loop");
+}
+
+test fn copy_bytes_lowers_to_wide_moves() {
+    let t = ptx(&[
+        "type t0 int u 8",
+        "type t1 ptr mut t0",
+        "type t2 ptr const t0",
+        "type t3 int u size",
+        "main @0",
+        "fn @0 main.main(t1, t2, t3) {",
+        "b0(%0: t1, %1: t2, %2: t3):",
+        "  intrinsic.copy_bytes () %0 %1 %2",
+        "  intrinsic.copy_bytes () %0 %1 31",
+        "  ret",
+        "}",
+    ]);
+    let s = t.as_slice();
+    debug.assert(count(s, "isspacep.global ") == 4, "each generic pointer is tested once per copy");
+    debug.assert(count(s, "xor.b64 ") == 1 && count(s, "ld.global.v2.u64 {") == 5 && count(s, "st.global.v2.u64 [") == 5, "the run-time count picks the width from dst ^ src");
+    debug.assert(count(s, "ld.global.u64 ") == 5 && count(s, "ld.global.u32 ") == 5, "8- and 4-byte widths for a shared alignment below 16");
+    // global path: 3 heads + 1 tail for the run-time count, the tail alone for 31 (below
+    // BULK_MIN); one fallback byte loop per copy, which tests the space per access
+    debug.assert(count(s, "$L__CPH_") == 2 * 7 && count(s, "isspacep.local ") == 4, "byte head per width, byte tail, fallback loop");
 }
 
 test fn program_fail_panic_and_intrinsics() {
