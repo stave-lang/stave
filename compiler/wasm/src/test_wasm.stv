@@ -1,7 +1,8 @@
 // Unit tests for the standalone WebAssembly (.wasm) backend: LEB128 and IEEE-754 encodings,
 // signature deduplication, binary section ordering, single-block fast path, structured CFG
 // lowering with parallel block-param swaps and switch, shadow stack prologue/epilogue, indirect
-// calls, data segments with patched relocations, WASM intrinsics, and extern "C" trampolines.
+// calls, data segments with patched relocations, WASM intrinsics, extern "C" trampolines, and the
+// `name` section.
 import abi;
 import isel;
 import leb;
@@ -1751,4 +1752,81 @@ test fn simd128_stack_handoff_into_memory_fallback_keeps_store_operand_order() {
     let wasm = emit_ir_target(&lines, true, 8);
     assert_valid_local_indices(wasm.as_slice());
     assert_v128_store_values_are_v128(wasm.as_slice());
+}
+
+fn emit_names_opt(m: &model.Module, names: bool) -> vec.Vec<u8> {
+    let mut opts = module.default_opts();
+    opts.emit_names = names;
+    let mut out = vec.Vec::<u8>.new();
+    match module.emit_with_opts(m, opts, &mut out) {
+        Result.Ok(()) => {}
+        Result.Err(e) => {
+            let _ = io.write_all(2, e.as_slice());
+            debug.assert(false, "wasm module emit succeeds");
+        }
+    }
+    return out;
+}
+
+test fn name_section_function_names_by_index() {
+    let src = ir_bytes(&[
+        "type t0 int u 32",
+        "main @2",
+        "fn @0 app.host_fn(t0) -> t0 symbol \"host_fn\"",
+        "fn @1 app.use_it(t0) -> t0 symbol \"use_it\" {",
+        "b0(%0: t0):",
+        "  %1 = call t0 @0 %0",
+        "  ret %1",
+        "}",
+        "fn @2 app.main() {",
+        "b0():",
+        "  ret",
+        "}",
+    ]);
+    let mut ld = read.read(src.as_slice());
+    debug.assert(ld.ok(), "name section IR loads");
+    ld.m.target = 7;
+    let plain = emit_names_opt(&ld.m, false);
+    let named = emit_names_opt(&ld.m, true);
+    let (ids_p, _, _) = parse_sections(plain.as_slice());
+    for i in 0..ids_p.len() {
+        debug.assert(ids_p.as_slice()[i] != leb.SEC_CUSTOM, "no custom section without emit_names");
+    }
+    debug.assert(named.len() > plain.len() && named.as_slice()[0..plain.len()].eq(plain.as_slice()), "the name section is appended, the rest is unchanged");
+
+    let (ids, offs, lens) = parse_sections(named.as_slice());
+    let last = ids.len() - 1;
+    debug.assert(ids.as_slice()[last] == leb.SEC_CUSTOM, "name section last");
+    let (_, code_off, _) = find_section(ids.as_slice(), offs.as_slice(), lens.as_slice(), leb.SEC_CODE);
+    let mut cp = code_off;
+    let n_bodies = read_uleb(named.as_slice(), &mut cp) as usize;
+    let sec = &named.as_slice()[offs.as_slice()[last]..offs.as_slice()[last] + lens.as_slice()[last]];
+    let mut p: usize = 0;
+    let nl = read_uleb(sec, &mut p) as usize;
+    debug.assert(sec[p..p + nl].eq(mem.str_bytes("name")), "custom section named `name`");
+    p = p + nl;
+    debug.assert(sec[p] == 1, "function names subsection");
+    p = p + 1;
+    let sub_len = read_uleb(sec, &mut p) as usize;
+    debug.assert(p + sub_len == sec.len(), "one subsection fills the section");
+    let count = read_uleb(sec, &mut p) as usize;
+    debug.assert(count == 1 + n_bodies, "a name for the import and every body");
+    let mut seen_use = false;
+    let mut seen_export = false;
+    let mut seen_main = false;
+    for k in 0..count {
+        let idx = read_uleb(sec, &mut p) as usize;
+        debug.assert(idx == k, "entries sorted by dense function index");
+        let len = read_uleb(sec, &mut p) as usize;
+        let name = &sec[p..p + len];
+        p = p + len;
+        if k == 0 { debug.assert(name.eq(mem.str_bytes("app.host_fn")), "import named by its path"); }
+        if k == 1 { debug.assert(name.eq(mem.str_bytes("app.host_fn#import")), "import wrapper suffixed"); }
+        if k == count - 1 { debug.assert(name.eq(mem.str_bytes("_start")), "_start last"); }
+        if name.eq(mem.str_bytes("app.use_it")) { seen_use = true; }
+        if name.eq(mem.str_bytes("app.use_it#export")) { seen_export = true; }
+        if name.eq(mem.str_bytes("app.main")) { seen_main = true; }
+    }
+    debug.assert(p == sec.len(), "exact subsection size");
+    debug.assert(seen_use && seen_export && seen_main, "defined fns and export trampoline named");
 }

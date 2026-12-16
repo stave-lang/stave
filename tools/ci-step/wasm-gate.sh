@@ -938,3 +938,103 @@ console.log(`wasm-gate: ok (${passed} wasm modules validated and executed in nod
 EOF
 
 "$NODE" "$OUT/verify.mjs" "$OUT"
+
+# 3. Function names: debug images and `--release --names` images carry the `name` custom section
+#    (subsection 1, sorted dense function indices, Stave paths), `--release` alone none; the
+#    named release image is the plain one plus the appended section, byte for byte.
+"$S1" build "$OUT/prog" --release --names --target wasm32 -o "$OUT/prog-rel-names.wasm"
+"$S1" build "$OUT/reactor" --release --names --target wasm32 -o "$OUT/reactor-rel-names.wasm"
+cat > "$OUT/names.mjs" <<'EOF'
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+
+const dir = process.argv[2];
+
+function uleb(b, pos) {
+  let res = 0;
+  let shift = 0;
+  for (;;) {
+    const x = b[pos.i++];
+    res += (x & 0x7f) * 2 ** shift;
+    if ((x & 0x80) === 0) return res;
+    shift += 7;
+  }
+}
+
+function sections(b) {
+  const out = [];
+  const pos = { i: 8 };
+  while (pos.i < b.length) {
+    const start = pos.i;
+    const id = b[pos.i++];
+    const len = uleb(b, pos);
+    out.push({ id, start, body: pos.i, end: pos.i + len });
+    pos.i += len;
+  }
+  return out;
+}
+
+function vecCount(b, sec) {
+  return sec ? uleb(b, { i: sec.body }) : 0;
+}
+
+function decodeNames(name, bytes) {
+  const mod = new WebAssembly.Module(bytes);
+  const custom = WebAssembly.Module.customSections(mod, 'name');
+  assert.equal(custom.length, 1, `${name}: one name section`);
+  const b = new Uint8Array(custom[0]);
+  const pos = { i: 0 };
+  assert.equal(b[pos.i++], 1, `${name}: function names subsection`);
+  const subLen = uleb(b, pos);
+  assert.equal(pos.i + subLen, b.length, `${name}: one subsection fills the section`);
+  const n = uleb(b, pos);
+  const names = [];
+  const dec = new TextDecoder('utf-8', { fatal: true });
+  for (let k = 0; k < n; k++) {
+    assert.equal(uleb(b, pos), k, `${name}: entry ${k} has function index ${k}`);
+    const len = uleb(b, pos);
+    names.push(dec.decode(b.subarray(pos.i, pos.i + len)));
+    pos.i += len;
+  }
+  assert.equal(pos.i, b.length, `${name}: exact subsection size`);
+  const secs = sections(bytes);
+  const nFuncs = vecCount(bytes, secs.find((s) => s.id === 2)) + vecCount(bytes, secs.find((s) => s.id === 10));
+  assert.equal(n, nFuncs, `${name}: a name for every function index`);
+  assert.equal(secs[secs.length - 1].id, 0, `${name}: name section last`);
+  return names;
+}
+
+function read(name) {
+  const bytes = fs.readFileSync(`${dir}/${name}`);
+  assert.equal(WebAssembly.validate(bytes), true, `${name}: WebAssembly.validate failed`);
+  return bytes;
+}
+
+for (const name of ['prog-rel.wasm', 'reactor-rel.wasm']) {
+  const mod = new WebAssembly.Module(read(name));
+  assert.equal(WebAssembly.Module.customSections(mod, 'name').length, 0, `${name}: no name section without --names`);
+}
+for (const [plain, named] of [['prog-rel.wasm', 'prog-rel-names.wasm'], ['reactor-rel.wasm', 'reactor-rel-names.wasm']]) {
+  const p = read(plain);
+  const q = read(named);
+  const secs = sections(q);
+  const last = secs[secs.length - 1];
+  assert.equal(last.end, q.length, `${named}: name section ends the module`);
+  assert.equal(Buffer.compare(q.subarray(0, last.start), p), 0, `${named}: ${plain} plus the name section`);
+  console.log(`wasm-gate: ${named}: name section ${q.length - p.length} bytes on ${p.length}`);
+}
+for (const name of ['prog-dbg.wasm', 'prog-rel-names.wasm']) {
+  const names = decodeNames(name, read(name));
+  assert.equal(names[names.length - 1], '_start', `${name}: _start named, last`);
+  assert.ok(names.some((s) => /^[A-Za-z_][\w.]*\.main$/.test(s)), `${name}: fn main named by its path`);
+}
+for (const name of ['reactor-dbg.wasm', 'reactor-rel-names.wasm']) {
+  const names = decodeNames(name, read(name));
+  const fn = names.find((s) => /^[A-Za-z_][\w.]*\.add_u32$/.test(s));
+  assert.ok(fn, `${name}: extern "C" fn add_u32 named by its path`);
+  assert.ok(names.includes(`${fn}#export`), `${name}: its export trampoline named ${fn}#export`);
+  console.log(`wasm-gate: ${name}: ${names.length} names, e.g. ${fn}`);
+}
+console.log('wasm-gate: name sections ok');
+EOF
+"$NODE" "$OUT/names.mjs" "$OUT"
