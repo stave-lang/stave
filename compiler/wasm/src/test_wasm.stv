@@ -1389,7 +1389,11 @@ test fn simd128_splat_and_widen_read_memory_directly() {
 
 fn emit_err(lines: &[&str], target: u32) -> vec.Vec<u8> {
     let src = ir_bytes(lines);
-    let mut ld = read.read(src.as_slice());
+    return emit_err_src(src.as_slice(), target);
+}
+
+fn emit_err_src(src: &[u8], target: u32) -> vec.Vec<u8> {
+    let mut ld = read.read(src);
     debug.assert(ld.ok(), "test IR loads");
     ld.m.target = target;
     let mut out = vec.Vec::<u8>.new();
@@ -1488,5 +1492,102 @@ test fn half_lanes_move_as_bits_convert_or_refuse() {
     for target in [7u32, 8u32] {
         let e = emit_err(&arith, target);
         debug.assert(has_bytes(e.as_slice(), mem.str_bytes("f16/bf16 lanes")), "f16 lane arithmetic is refused, never lowered as f64");
+    }
+}
+
+// Module of `app.h(a: u16x8, pu: ptr mut u16, ph: ptr mut f16)` with `%3` = `a` as f16x8 (`%4` as bf16x8),
+// then `body`; site 0 is `src/half.stv:3:14`, the fn's name is at site 1, `src/half.stv:2:4`.
+fn half_lane_module(body: &[&str]) -> vec.Vec<u8> {
+    let head = [
+        "type t0 int u 16",
+        "type t1 vec t0 8",
+        "type t2 float 16",
+        "type t3 vec t2 8",
+        "type t4 ptr mut t0",
+        "type t5 mask 16 8",
+        "type t6 float b16",
+        "type t7 vec t6 8",
+        "type t8 ptr mut t2",
+        "site 0 \"src/half.stv\" 3 14 app.h",
+        "site 1 \"src/half.stv\" 2 4 app.h",
+        "fn @0 app.h(t1, t4, t8) -> t0 site 1 {",
+        "b0(%0: t1, %1: t4, %2: t8):",
+        "  %3 = vec.bitcast t3 %0",
+        "  %4 = vec.bitcast t7 %0",
+    ];
+    let foot = [
+        "  ret 0",
+        "}",
+        "fn @1 app.h_entry(t0, t4, t8) -> t0 symbol \"h_entry\" {",
+        "b0(%0: t0, %1: t4, %2: t8):",
+        "  %3 = vec.splat t1 %0",
+        "  %4 = call t0 @0 %3 %1 %2",
+        "  ret %4",
+        "}",
+    ];
+    let mut src = vec.Vec::<u8>.new();
+    bytes.push_str(&mut src, "stave.ir 4 \"x86_64-linux-v2\" release checked\n");
+    for k in 0..head.len() {
+        bytes.push_str(&mut src, head[k]);
+        src.push(10);
+    }
+    for k in 0..body.len() {
+        bytes.push_str(&mut src, body[k]);
+        src.push(10);
+    }
+    for k in 0..foot.len() {
+        bytes.push_str(&mut src, foot[k]);
+        src.push(10);
+    }
+    return src;
+}
+
+fn assert_half_refused(body: &[&str], what: &str, at: &str) {
+    let src = half_lane_module(body);
+    for target in [7u32, 8u32] {
+        let e = emit_err_src(src.as_slice(), target);
+        debug.assert(has_bytes(e.as_slice(), mem.str_bytes("f16/bf16 lanes on wasm32 support only")), what);
+        debug.assert(has_bytes(e.as_slice(), mem.str_bytes(at)), "the refusal names the op's source position, else its fn's");
+    }
+}
+
+// An op whose only use is another vector op is inlined into it on wasm32+simd128 (`cfg.inline_eff`); the
+// f16/bf16 refusal must reach it there too, or the lanes would be computed as f32x4 / i16x8 lanes.
+test fn half_lane_arithmetic_is_refused_when_inlined() {
+    assert_half_refused(&["  %5 = vec.add t3 %3 %3 !0", "  %6 = vec.bitcast t1 %5", "  vec.store () %1 0 %6"], "f16x8 add into a bitcast", " at src/half.stv:3:14");
+    assert_half_refused(&["  %5 = vec.add t3 %3 %3 !0", "  vec.store () %2 0 %5"], "f16x8 add into a store", " at src/half.stv:3:14");
+    assert_half_refused(&["  %5 = vec.add t7 %4 %4 !0", "  %6 = vec.bitcast t1 %5", "  vec.store () %1 0 %6"], "bf16x8 add into a bitcast", " at src/half.stv:3:14");
+    assert_half_refused(&["  %5 = vec.neg t3 %3 !0", "  %6 = vec.bitcast t1 %5", "  vec.store () %1 0 %6"], "f16x8 neg into a bitcast", " at src/half.stv:3:14");
+    assert_half_refused(&["  %5 = vec.sqrt t3 %3 !0", "  vec.store () %2 0 %5"], "f16x8 sqrt into a store", " at src/half.stv:3:14");
+    assert_half_refused(&["  %5 = vec.lt t5 %3 %3 !0", "  %6 = mask.to_vec t1 %5", "  vec.store () %1 0 %6"], "f16x8 compare into to_vec", " at src/half.stv:3:14");
+    assert_half_refused(&["  %5 = vec.add t3 %3 %3", "  vec.store () %2 0 %5"], "f16x8 add without a site", " in the fn at src/half.stv:2:4");
+    assert_half_refused(&["  %5 = vec.eq t5 %3 %3 !0", "  %6 = mask.select t3 %5 %3 %3", "  vec.store () %2 0 %6"], "f16x8 compare into select", " at src/half.stv:3:14");
+}
+
+// A cast to its own type copies the bits (no NaN is quieted or canonicalized): the same code as a bitcast.
+test fn half_lane_cast_to_own_type_is_a_bit_copy() {
+    let round = half_lane_module(&["  %5 = vec.cast.round t3 %3", "  vec.store () %2 0 %5"]);
+    let bits = half_lane_module(&["  %5 = vec.bitcast t3 %3", "  vec.store () %2 0 %5"]);
+    for target in [7u32, 8u32] {
+        let mut ld = read.read(round.as_slice());
+        debug.assert(ld.ok(), "test IR loads");
+        ld.m.target = target;
+        let mut w = vec.Vec::<u8>.new();
+        let ok = match module.emit(&ld.m, &mut w) {
+            Result.Ok(()) => true,
+            Result.Err(_) => false,
+        };
+        debug.assert(ok, "f16x8 as~ f16x8 builds");
+        assert_valid_local_indices(w.as_slice());
+        if target == 7 {
+            let mut lb = read.read(bits.as_slice());
+            lb.m.target = target;
+            let mut wb = vec.Vec::<u8>.new();
+            let okb = match module.emit(&lb.m, &mut wb) {
+                Result.Ok(()) => true,
+                Result.Err(_) => false,
+            };
+            debug.assert(okb && w.as_slice().eq(wb.as_slice()), "f16x8 as~ f16x8 emits the bitcast's code");
+        }
     }
 }

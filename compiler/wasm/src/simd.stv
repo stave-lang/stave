@@ -714,6 +714,10 @@ fn push_v128(cx: &mut isel.Cx, o: usize, ty: u32) {
             let op = cx.m.ins_op.as_slice()[i];
             let ol = cx.m.ins_opnd_lo.as_slice()[i] as usize;
             let nty = cx.m.ins_ty.as_slice()[i];
+            if !half_lanes_lower(cx, i) {
+                cx.fail("internal: inlined vector op on f16/bf16 lanes");
+                return;
+            }
 
             if op == tk.IR_T_VEC_DOT_LOAD || op == tk.IR_T_VEC_DOT_LOAD_ALIGNED {
                 let (ok_s, sh) = shape_of(cx, nty);
@@ -1167,8 +1171,9 @@ fn select_vec_body(cx: &mut isel.Cx, i: usize) {
     let res = m.ins_res.as_slice()[i];
     if i < m.ins_site.len() { cx.cur_site = m.ins_site.as_slice()[i]; }
 
-    if has_half_lanes(cx, ty, ol, on) && !is_half_lane_op(op) {
-        cx.fail("f16/bf16 lanes on wasm32 support only loads, stores, lane moves, select, and float casts");
+    if !half_lanes_lower(cx, i) {
+        let site = if i < m.ins_site.len() then m.ins_site.as_slice()[i] else NONE;
+        cx.fail_at("f16/bf16 lanes on wasm32 support only loads, stores, lane moves, select, and float casts", site);
         return;
     }
     if op >= tk.IR_T_MASK_DOT_ALL && op <= tk.IR_T_MASK_DOT_XOR {
@@ -1285,14 +1290,30 @@ fn has_half_lanes(cx: &mut isel.Cx, ty: u32, ol: usize, on: usize) -> bool {
     return false;
 }
 
-// Ops that move f16/bf16 lanes as bit patterns, plus the casts and widens `emit_half_cast` converts. Any
-// other op would need lane arithmetic, which wasm32 does not lower for these lanes.
-fn is_half_lane_op(op: u16) -> bool {
+// Whether wasm32 lowers instruction `i` with respect to f16/bf16 lanes. It moves such lanes as bit
+// patterns (loads, stores, lane moves, select) and converts them to or from float lanes, lane for lane
+// (`emit_half_cast`); any other op on them would need lane arithmetic, which wasm32 does not lower. The
+// v128 expression inliner (`cfg.inline_eff`) and `select_vec_body` both read this one answer, so no
+// emission path computes on these lanes.
+pub fn half_lanes_lower(cx: &mut isel.Cx, i: usize) -> bool {
+    let m = cx.m;
+    let op = m.ins_op.as_slice()[i];
+    let ty = m.ins_ty.as_slice()[i];
+    let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+    let on = m.ins_opnd_n.as_slice()[i] as usize;
+    if !has_half_lanes(cx, ty, ol, on) { return true; }
     if op == tk.IR_T_MASK_DOT_SELECT || op == tk.IR_T_VEC_DOT_SPLAT || op == tk.IR_T_VEC_DOT_BITCAST { return true; }
     if op == tk.IR_T_VEC_DOT_LOAD || op == tk.IR_T_VEC_DOT_LOAD_ALIGNED || op == tk.IR_T_VEC_DOT_LOAD_MASKED || op == tk.IR_T_VEC_DOT_GATHER { return true; }
     if op == tk.IR_T_VEC_DOT_STORE || op == tk.IR_T_VEC_DOT_STORE_ALIGNED || op == tk.IR_T_VEC_DOT_STORE_STREAM || op == tk.IR_T_VEC_DOT_STORE_MASKED || op == tk.IR_T_VEC_DOT_SCATTER { return true; }
     if op == tk.IR_T_VEC_DOT_SPLIT || op == tk.IR_T_VEC_DOT_JOIN || op == tk.IR_T_VEC_DOT_PERMUTE || op == tk.IR_T_VEC_DOT_LOOKUP || op == tk.IR_T_VEC_DOT_COMPRESS || op == tk.IR_T_VEC_DOT_EXPAND { return true; }
-    return op == tk.IR_T_VEC_DOT_CAST || op == tk.IR_T_VEC_DOT_CAST_DOT_ROUND || op == tk.IR_T_VEC_DOT_WIDEN_LO || op == tk.IR_T_VEC_DOT_WIDEN_HI;
+    let cast = op == tk.IR_T_VEC_DOT_CAST || op == tk.IR_T_VEC_DOT_CAST_DOT_ROUND;
+    if !cast && op != tk.IR_T_VEC_DOT_WIDEN_LO && op != tk.IR_T_VEC_DOT_WIDEN_HI { return false; }
+    let st = if on > 0 then cx.oty(ol) else NONE;
+    if st == NONE { return false; }
+    let (ok1, ss) = shape_of(cx, st);
+    let (ok2, ds) = shape_of(cx, ty);
+    if !ok1 || !ok2 || !(ss.is_float || ss.is_half) || !(ds.is_float || ds.is_half) { return false; }
+    return if cast then ds.k == ss.k else ds.k * 2 == ss.k;
 }
 
 // Writes `bits` (0 or 1) as canonical all-0s / all-1s in lane `j` of `[dst32 + j*w]`.
@@ -2749,9 +2770,13 @@ fn emit_vec_cast(cx: &mut isel.Cx, op: u16, ty: u32, res: u32, ol: usize) {
     let (ok1, ss) = shape_of(cx, st);
     let (ok2, ds) = shape_of(cx, ty);
     if !ok1 || !ok2 { return; }
+    // A cast to its own type is a bit copy: NaN payloads and signaling NaNs pass unchanged.
+    if st == ty {
+        emit_vec_bitcast(cx, ty, res, ol);
+        return;
+    }
     if ss.is_half || ds.is_half {
-        let castable = (op == tk.IR_T_VEC_DOT_CAST || op == tk.IR_T_VEC_DOT_CAST_DOT_ROUND) && ss.k == ds.k;
-        emit_half_cast(cx, castable, ty, res, ol, st, ss, ds, 0);
+        emit_half_cast(cx, ty, res, ol, st, ss, ds, 0);
         return;
     }
 
@@ -2852,11 +2877,11 @@ fn half_tmp(cx: &mut isel.Cx) -> HalfTmp {
 }
 
 // Converts lanes `first..first + ds.k` of source `ol` into the lanes of result `res`, where a lane on one
-// side is f16 or bf16 and on the other f16, bf16, f32, or f64. Every lane rounds once, to nearest even. A
-// cast that is not such a float conversion (`castable` false) is refused.
-fn emit_half_cast(cx: &mut isel.Cx, castable: bool, ty: u32, res: u32, ol: usize, st: u32, ss: VShape, ds: VShape, first: u32) {
-    if !castable || !(ss.is_float || ss.is_half) || !(ds.is_float || ds.is_half) {
-        cx.fail("f16/bf16 lane cast on wasm32 other than to or from float lanes");
+// side is f16 or bf16 and on the other f16, bf16, f32, or f64. Every lane rounds once, to nearest even.
+// `half_lanes_lower` admitted the op; a lane that is neither float nor half is still refused here.
+fn emit_half_cast(cx: &mut isel.Cx, ty: u32, res: u32, ol: usize, st: u32, ss: VShape, ds: VShape, first: u32) {
+    if !(ss.is_float || ss.is_half) || !(ds.is_float || ds.is_half) {
+        cx.fail("internal: f16/bf16 lane cast with a non-float side");
         return;
     }
     let src32 = vec_addr32(cx, ol, st, 0);
@@ -3320,8 +3345,7 @@ fn emit_vec_widen_narrow(cx: &mut isel.Cx, op: u16, ty: u32, res: u32, ol: usize
     if !ok1 || !ok2 { return; }
 
     if ss.is_half || ds.is_half {
-        let castable = (op == tk.IR_T_VEC_DOT_WIDEN_LO || op == tk.IR_T_VEC_DOT_WIDEN_HI) && ds.k * 2 == ss.k;
-        emit_half_cast(cx, castable, ty, res, ol, st, ss, ds, if op == tk.IR_T_VEC_DOT_WIDEN_HI then ds.k else 0u32);
+        emit_half_cast(cx, ty, res, ol, st, ss, ds, if op == tk.IR_T_VEC_DOT_WIDEN_HI then ds.k else 0u32);
         return;
     }
     if op == tk.IR_T_VEC_DOT_WIDEN_LO || op == tk.IR_T_VEC_DOT_WIDEN_HI {

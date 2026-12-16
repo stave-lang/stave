@@ -438,6 +438,28 @@ impl Cx {
         if self.err.len() == 0 { bytes.push_str(&mut self.err, what); }
     }
 
+    // `fail` for a refusal of a source construct (`site`: the instruction's site row, or NONE): `what`,
+    // then ` at <file>:<line>:<col>` of the site, or, for an instruction without one (the IR gives
+    // sites to calls and trapping ops only), ` in the fn at <file>:<line>:<col>` of the fn's name.
+    pub fn fail_at(&mut self, what: &str, site: u32) {
+        if self.err.len() > 0 { return; }
+        bytes.push_str(&mut self.err, what);
+        let m = self.m;
+        let mut s = site as usize;
+        if s < m.site_line.len() {
+            bytes.push_str(&mut self.err, " at ");
+        } else {
+            s = if self.f < m.fn_site.len() then m.fn_site.as_slice()[self.f] as usize else NONE as usize;
+            if s >= m.site_line.len() { return; }
+            bytes.push_str(&mut self.err, " in the fn at ");
+        }
+        self.err.extend_from_slice(m.site_file.row(s));
+        self.err.push(58);
+        bytes.push_u32(&mut self.err, m.site_line.as_slice()[s]);
+        self.err.push(58);
+        bytes.push_u32(&mut self.err, m.site_col.as_slice()[s]);
+    }
+
     pub fn failed(&self) -> bool {
         return self.err.len() > 0;
     }
