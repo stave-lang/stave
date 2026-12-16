@@ -72,6 +72,7 @@ import ranks;
 import recursion;
 import resdiag;
 import resolve;
+import shim_cache;
 import sigs;
 import source;
 import stmts;
@@ -90,6 +91,7 @@ import ir.canon;
 import ir.model;
 import ir.print;
 import ir.types;
+import obj.shim_embed;
 import obj.shim_locate;
 import prims.ragged;
 import prims.search;
@@ -193,6 +195,9 @@ pub struct BuildOut {
     pub shown: usize,
     pub observed: harness.Observed,
     pub tests: harness.TestSet,
+    // the build stopped after its diagnostics without an executable (a failed `gpu-sm86` link):
+    // the summary has no `emulated:`, `stack:`, or `compiled on` lines
+    pub stopped: bool,
 }
 
 // What `--version` prints on stdout: stage0's line with its own name in the parentheses. The
@@ -1161,7 +1166,8 @@ fn lower_and_emit(
                     *has_elf = true;
                     *elf_bytes = eb;
                     stats.add_timed(dump_stats.S_CODEGEN, em.codegen_ns, module.fns() as u64);
-                    stats.add_timed(dump_stats.S_LINK, em.link_ns, module.fns() as u64);
+                    // a bare `.stave.gpu` image is linked by `build_root`, which times it
+                    if !cli.gpu_image_only { stats.add_timed(dump_stats.S_LINK, em.link_ns, module.fns() as u64); }
                     if cli.summary { stack_summary(stack_out, &em, &module, &fn_nodes, cg, &*sg, ds, fl, md, nm, cli.root.as_str(), lx, set, toks, target_row); }
                 }
                 Result.Err(ec) => { *ir_err_code = ec; }
@@ -1493,7 +1499,7 @@ fn parsed(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, d: &diag.Diags
         bytes.push_str(&mut err_buf, "stave: internal compiler error: a diagnostic could not be built from its registry template\n");
         code = fmt_cmd.EXIT_BUG;
     }
-    return BuildOut.{ code: code, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: Option.None, ir: Option.None, opt: Option.None, diags: Option.None, effects: Option.None, lines: vec.Vec::<u8>.new(), stats: dump_stats.Stats.new(), shown: n_shown, observed: observe(d, rows.as_slice(), &ft, set), tests: harness.TestSet.new() };
+    return BuildOut.{ code: code, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: Option.None, ir: Option.None, opt: Option.None, diags: Option.None, effects: Option.None, lines: vec.Vec::<u8>.new(), stats: dump_stats.Stats.new(), shown: n_shown, observed: observe(d, rows.as_slice(), &ft, set), tests: harness.TestSet.new(), stopped: false };
 }
 
 // Executes the compiler pipeline over an already-discovered `FileList` and `SourceSet`.
@@ -1861,7 +1867,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     let shown = diag_out.render(&d, rows.as_slice(), &ft, set, cli.json);
     if d.bad.get() {
         bytes.push_str(&mut err_buf, "stave: internal compiler error: a diagnostic could not be built from its registry template\n");
-        return BuildOut.{ code: fmt_cmd.EXIT_BUG, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: Option.None, effects: Option.None, lines: vec.Vec::<u8>.new(), stats: stats, shown: 0, observed: harness.Observed.new(), tests: harness.TestSet.new() };
+        return BuildOut.{ code: fmt_cmd.EXIT_BUG, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: Option.None, effects: Option.None, lines: vec.Vec::<u8>.new(), stats: stats, shown: 0, observed: harness.Observed.new(), tests: harness.TestSet.new(), stopped: false };
     }
     let has_errs = d.has_errors(rows.as_slice());
     let worded = worded_errors(&d, rows.as_slice());
@@ -1880,7 +1886,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     let stats_dump = if cli.wants(D_STATS) then Option.Some(stats.text()) else Option.None;
     let mut not_run = string.String.new();
     if cli.dump_dir.len() > 0 && !dump.write_dir(cli.dump_dir.as_str(), cli.dumps, past == holds.OVER_SIGS, over, sigs_ok, has_errs || typeck_gap || rec_fx != recursion.FX_REPORT, &lx, &toks, &cut, &tree, &nm, &res, &sg, &ds, &md, &kd, &tc, &mir_out, &flow_out, &borrow_out, &lir_out, &ir_out, &opt_out, &diags_dump, &stats_dump, &mut not_run, &mut err_buf) {
-        return BuildOut.{ code: fmt_cmd.EXIT_USAGE, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: Option.None, lines: vec.Vec::<u8>.new(), stats: stats, shown: n_shown, observed: observed, tests: harness.TestSet.new() };
+        return BuildOut.{ code: fmt_cmd.EXIT_USAGE, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: Option.None, lines: vec.Vec::<u8>.new(), stats: stats, shown: n_shown, observed: observed, tests: harness.TestSet.new(), stopped: false };
     }
     let final_code = resolve_status(cli.is_build || cli.tests, cli.conformance, lib_refused, sigs_ok, over, has_errs, worded, borrow_unsolved, mir_ice, mir_unsup, mir_unk, mir_why.as_str(), unk_why.as_str(), typeck_gap, &short, lir_state, lir_stage.as_str(), lir_msg.as_slice(), ir_err_code, ir_err.as_slice(), not_run.as_str(), &mut err_buf);
     // the summary's lines, left out under `--diagnostics json`
@@ -1912,7 +1918,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     }
     // a refused run (or one that stopped on a bug) gives no report
     let effects_said = if final_code == fmt_cmd.EXIT_OK || final_code == fmt_cmd.EXIT_USER then effects_out else Option.None;
-    return BuildOut.{ code: final_code, err: err_buf, has_elf: final_code == fmt_cmd.EXIT_OK && has_elf, elf: elf_bytes, out_path: out_path, lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: effects_said, lines: lines_out, stats: stats, shown: n_shown, observed: observed, tests: tests };
+    return BuildOut.{ code: final_code, err: err_buf, has_elf: final_code == fmt_cmd.EXIT_OK && has_elf, elf: elf_bytes, out_path: out_path, lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: effects_said, lines: lines_out, stats: stats, shown: n_shown, observed: observed, tests: tests, stopped: false };
 }
 
 // Discovers the packages and sources of `cli.root` (a checked root) with the library directory's
@@ -1937,15 +1943,21 @@ pub fn build_root(cli: &mut Cli, target: &files.Target) -> Result<BuildOut, stri
     return Result.Ok(res);
 }
 
-// Links the `.stave.gpu` image of a `gpu-sm86` build (`res.elf`) into the host shim; on failure
-// `res` keeps no executable and gets the exit status and message.
+// Links the `.stave.gpu` image of a `gpu-sm86` build (`res.elf`) into the host shim, timing
+// `shim` and `link`; on failure `res` keeps no executable, stops its summary, and gets the exit
+// status and message.
 fn link_gpu(res: &mut BuildOut, lib: &str) {
     let mut err = vec.Vec::<u8>.new();
     let mut code = fmt_cmd.EXIT_OK;
+    let t0 = time.now_ns();
     match gpu_shim(lib, &mut err) {
         Result.Ok(shim) => {
+            let t1 = time.now_ns();
+            res.stats.add_timed(dump_stats.S_SHIM, t1 - t0, shim.len() as u64);
+            let fns = res.stats.items_of(dump_stats.S_CODEGEN);
             match ir_build.link_shim(shim.as_slice(), res.elf.as_slice(), &mut err) {
                 Result.Ok(elf) => {
+                    res.stats.add_timed(dump_stats.S_LINK, time.now_ns() - t1, fns);
                     res.elf = elf;
                     return;
                 }
@@ -1956,39 +1968,137 @@ fn link_gpu(res: &mut BuildOut, lib: &str) {
     }
     res.code = code;
     res.has_elf = false;
+    res.stopped = true;
     res.elf = vec.Vec::<u8>.new();
     res.err.extend_from_slice(err.as_slice());
 }
 
-// The host shim of a `gpu-sm86` executable: the prebuilt `gpu-shim-<version>` when
-// `STAVE_SHIM_DIR` is set or one is installed beside the compiler, else one built (release) from
-// the library directory's `runtime-gpu/shim`. Err: the exit status, its message in `err`.
+// The target of the host shim: a `gpu-sm86` executable is an x86-64 Linux ELF whatever the build
+// host is (contracts/gpu-program.md), so the shim is built for it, never for the host.
+const SHIM_TARGET: &str = "x86_64-linux";
+
+// The host shim of a `gpu-sm86` executable, from this process's environment (`gpu_shim_from`).
 fn gpu_shim(lib: &str, err: &mut vec.Vec<u8>) -> Result<vec.Vec<u8>, i32> {
+    let env_dir = env.var(shim_locate.ENV_SHIM_DIR);
+    let exe = shim_locate.current_exe_path();
+    let cache = shim_cache.dir();
+    return gpu_shim_from(lib, opt_str(&env_dir), opt_str(&exe), opt_str(&cache), err);
+}
+
+fn opt_str(o: &Option<string.String>) -> Option<&str> from o {
+    return match o {
+        Option.Some(s) => Option.Some(s.as_str()),
+        Option.None => Option.None,
+    };
+}
+
+// The host shim of a `gpu-sm86` executable: the prebuilt `gpu-shim-<version>` from `env_dir`
+// (`STAVE_SHIM_DIR`; no other place then) or installed beside the compiler at `exe`, else one
+// built (release) from the library directory's `runtime-gpu/shim`, through the cache in
+// `cache_dir` when given. Err: the exit status, its message in `err`.
+pub fn gpu_shim_from(lib: &str, env_dir: Option<&str>, exe: Option<&str>, cache_dir: Option<&str>, err: &mut vec.Vec<u8>) -> Result<vec.Vec<u8>, i32> {
     let rt_gpu = paths.join(lib, "runtime-gpu");
     let src = paths.join(rt_gpu.as_str(), "shim");
     let man = paths.join(src.as_str(), "stave.toml");
-    let explicit = env.var(shim_locate.ENV_SHIM_DIR).is_some();
-    if explicit || shim_locate.locate(version.VERSION).is_ok() || !files.is_file(man.as_str()) { return ir_build.prebuilt_shim(err); }
+    match shim_locate.locate_with(env_dir, exe, version.VERSION, shim_locate.file_exists) {
+        Result.Ok(p) => { return ir_build.read_shim(p.as_str(), err); }
+        Result.Err(msg) => {
+            match env_dir {
+                Option.Some(d) => {
+                    let hint = if mem.str_bytes(d).len() == 0 then "unset it, or set it to the directory that holds the shim" else "STAVE_SHIM_DIR is set, so no other place is searched: put the shim there, or unset it";
+                    let s = f"stave: {msg} ({hint})\n";
+                    err.extend_from_slice(s.as_bytes());
+                    return Result.Err(fmt_cmd.EXIT_USAGE);
+                }
+                Option.None => {}
+            }
+            if !files.is_file(man.as_str()) {
+                let s = f"stave: {msg} (and no shim source at {src}: set STAVE_SHIM_DIR to the directory that holds the shim)\n";
+                err.extend_from_slice(s.as_bytes());
+                return Result.Err(fmt_cmd.EXIT_USAGE);
+            }
+        }
+    }
+    return build_shim(lib, src.as_str(), cache_dir, err);
+}
+
+// The host shim built (release, for `SHIM_TARGET`) from the shim package `src` of library
+// directory `lib`, taken from or stored into the cache in `cache_dir` when given.
+fn build_shim(lib: &str, src: &str, cache_dir: Option<&str>, err: &mut vec.Vec<u8>) -> Result<vec.Vec<u8>, i32> {
     let mut host = files.Target.{ name: string.String.new(), alias: string.String.new() };
-    match loops_cmd.target_of("x86_64-linux") {
+    match loops_cmd.target_of(SHIM_TARGET) {
         Option.Some(t) => { host = t; }
-        Option.None => { return ir_build.prebuilt_shim(err); }
+        Option.None => {
+            bytes.push_str(err, "stave: internal compiler error: the GPU host shim target is unknown\n");
+            return Result.Err(fmt_cmd.EXIT_BUG);
+        }
     }
     let mut c = Cli.defaults(true);
     c.release = true;
-    c.root = text.string_of(src.as_bytes());
+    c.root = string.String.from_str(src);
     c.target = text.string_of(host.name.as_bytes());
     let std_dir = paths.join(lib, "std");
     let rt = loops_cmd.runtime_dir(lib, &host);
-    let fl = files.discover_bytes(src.as_bytes(), std_dir.as_str(), rt.as_str(), &host);
+    let fl = files.discover_bytes(mem.str_bytes(src), std_dir.as_str(), rt.as_str(), &host);
     let set = source.read_all(&fl);
+    let mut entry = string.String.new();
+    match cache_dir {
+        Option.Some(_) => {
+            match shim_cache.compiler_identity() {
+                Option.Some(id) => { entry = shim_entry(id.as_slice(), &fl, &set, host.name.as_str()); }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    match cache_dir {
+        Option.Some(d) => {
+            if entry.len() > 0 {
+                match shim_cache.load(d, entry.as_str()) {
+                    Option.Some(b) => {
+                        if shim_embed.check_shim(b.as_slice()).is_ok() { return Result.Ok(b); }
+                    }
+                    Option.None => {}
+                }
+            }
+        }
+        Option.None => {}
+    }
     let mut built = execute_set(&c, &fl, &set, &host);
-    if built.code == fmt_cmd.EXIT_OK && built.has_elf { return Result.Ok(mem.replace(&mut built.elf, vec.Vec::<u8>.new())); }
+    if built.code == fmt_cmd.EXIT_OK && built.has_elf {
+        let shim = mem.replace(&mut built.elf, vec.Vec::<u8>.new());
+        match cache_dir {
+            Option.Some(d) => {
+                if entry.len() > 0 { let _ = shim_cache.store(d, entry.as_str(), shim.as_slice()); }
+            }
+            Option.None => {}
+        }
+        return Result.Ok(shim);
+    }
     let s = f"stave: cannot build the GPU host shim from {src}:\n";
     err.extend_from_slice(s.as_bytes());
     err.extend_from_slice(built.err.as_slice());
     let code = if built.code == fmt_cmd.EXIT_BUG then fmt_cmd.EXIT_BUG else fmt_cmd.EXIT_USAGE;
     return Result.Err(code);
+}
+
+// The cache entry name of a shim build: the compiler `id`, the target, and every source and
+// manifest (path and text) of the build. Empty (no caching) when a source could not be read: its
+// text is not known, so neither is the build's.
+fn shim_entry(id: &[u8], fl: &files.FileList, set: &source.SourceSet, target: &str) -> string.String {
+    for f in 0..set.files() {
+        if set.read_err.as_slice()[f] != source.READ_OK { return string.String.new(); }
+    }
+    let mut k = shim_cache.Key.new();
+    k.add(id);
+    k.add_str(target);
+    for f in 0..set.files() {
+        k.add_str(fl.abs_path.get_ref(f).as_str());
+        k.add(set.file(f));
+    }
+    for m in 0..fl.man_abs.len() { k.add_str(fl.man_abs.get_ref(m).as_str()); }
+    k.add(fl.man_bytes.as_slice());
+    return k.name(version.VERSION);
 }
 
 pub fn run() -> i32 {
@@ -2039,7 +2149,7 @@ pub fn run() -> i32 {
 pub fn summary_text(cli: &Cli, res: &BuildOut, total_ns: u64) -> vec.Vec<u8> {
     let mut out = vec.Vec::<u8>.new();
     if cli.timings { out.extend_from_slice(res.stats.timings(total_ns, cli.json, "cpu").as_slice()); }
-    if cli.json { return out; }
+    if cli.json || res.stopped { return out; }
     out.extend_from_slice(res.lines.as_slice());
     let ms = total_ns / 1000000;
     let line = f"compiled on CPU in {ms} ms\n";

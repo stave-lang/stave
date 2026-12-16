@@ -59,6 +59,7 @@ test fn run_args_follow_the_path_and_the_dashes() {
     debug.assert(g.alloc_check && text.eq_str(g.target.as_bytes(), "gpu-sm86") && g.args.len() == 1, "run --target gpu-sm86 --alloc-check");
     debug.assert(!d.alloc_check, "no --alloc-check by default");
     debug.assert(!run_cmd.runnable(&loops_cmd.target_of("gpu-sm86").unwrap()), "run_cmd.runnable stays false for gpu-sm86");
+    debug.assert(run_cmd.gpu_runnable(), "an x86-64 CPU runs a gpu-sm86 executable (its shim)");
     run_err(&["p.stv", "--alloc-check"], "--alloc-check needs --target gpu-sm86");
     run_err(&["p.stv", "--alloc-check", "--target", "x86_64-linux-v3"], "--alloc-check needs --target gpu-sm86");
     run_err(&["p.stv", "--target", "gpu-sm86", "--alloc-check=1"], "--alloc-check takes no value");

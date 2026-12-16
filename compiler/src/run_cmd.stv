@@ -132,6 +132,15 @@ pub fn runnable(t: &files.Target) -> bool {
     return (f & need) == need;
 }
 
+// Whether this CPU runs a `gpu-sm86` executable: an x86-64 Linux ELF (its host shim), whatever
+// device it drives.
+pub fn gpu_runnable() -> bool {
+    return match loops_cmd.target_of("x86_64-linux") {
+        Option.Some(t) => runnable(&t),
+        Option.None => false,
+    };
+}
+
 // E1001 for target t on stderr (human or JSON); exit 1.
 pub fn not_runnable(t: &files.Target, json: bool) -> i32 {
     let mut d = diag.Diags.new();
@@ -191,6 +200,8 @@ pub fn run() -> i32 {
     if !is_gpu {
         if target.alias.as_bytes()[0] != 120 { return no_codegen(&target); }
         if !runnable(&target) { return not_runnable(&target, cli.json); }
+    } else if !gpu_runnable() {
+        return not_runnable(&target, cli.json);
     }
     let mut b = build_cmd.Cli.defaults(true);
     b.release = cli.release;
