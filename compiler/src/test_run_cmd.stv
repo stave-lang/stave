@@ -105,6 +105,9 @@ test fn test_flags_are_stage0_s_or_refused() {
     debug.assert(test_cmd.check_target_runner(&cw, &wst) == fmt_cmd.EXIT_OK, "wasm32+simd128 with --runner accepted");
     debug.assert(test_cmd.check_target_runner(&cw, &xt) == fmt_cmd.EXIT_USAGE, "x86_64-linux with --runner refused");
     debug.assert(test_cmd.check_target_runner(&c, &at) == fmt_cmd.EXIT_USAGE, "aarch64-linux refused");
+    let gt = loops_cmd.target_of("gpu-sm86").unwrap();
+    debug.assert(test_cmd.check_target_runner(&c, &gt) == fmt_cmd.EXIT_USAGE, "gpu-sm86 refused");
+    debug.assert(test_kit.has(mem.str_bytes(test_cmd.GPU_TARGET_REFUSAL), "target gpu-sm86") && test_kit.has(mem.str_bytes(test_cmd.GPU_TARGET_REFUSAL), "stave run --target gpu-sm86") && !test_kit.has(mem.str_bytes(test_cmd.GPU_TARGET_REFUSAL), "not implemented"), "the gpu-sm86 refusal names the target and the alternative");
 }
 
 // The child's part, chosen by argument 1 of a run of this test binary.
