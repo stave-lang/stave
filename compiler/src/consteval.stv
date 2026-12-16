@@ -594,6 +594,9 @@ pub const EV_NEVER: u8 = 26;
 pub const EV_NOT_TRAIT: u8 = 27;
 // E1004: an `embed_bytes("..")` call that failed path resolution, file read, size limit, or literal check.
 pub const EV_EMBED: u8 = 28;
+// E0208: a field or tuple element step on a value whose type has no such member; `ty` the
+// value's type.
+pub const EV_NO_FIELD: u8 = 29;
 
 pub const EM_OK: u8 = 0;
 pub const EM_NOT_FOUND: u8 = 1;
@@ -893,7 +896,7 @@ pub const W_OUTSIDE: u32 = 3;
 // A code whose report a later evaluation of the same row repeats (a type lowered again, a body
 // checked again): reported once per span.
 pub fn from_lowering(c: u8) -> bool {
-    return c == EV_SHIFT || c == EV_ALIGN_POWER || c == EV_ALIGN_MAX || c == EV_NOT_TYPE || c == EV_NOT_TRAIT || c == EV_MALFORMED || c == EV_DUP_FIELD || c == EV_PRIVATE || c == EV_CONST_ARG || c == EV_FORM || c == EV_DEPTH || c == EV_GENERIC || c == EV_NEVER || c == EV_EMBED || is_vec_spelling(c);
+    return c == EV_SHIFT || c == EV_ALIGN_POWER || c == EV_ALIGN_MAX || c == EV_NOT_TYPE || c == EV_NOT_TRAIT || c == EV_MALFORMED || c == EV_DUP_FIELD || c == EV_PRIVATE || c == EV_CONST_ARG || c == EV_FORM || c == EV_DEPTH || c == EV_GENERIC || c == EV_NEVER || c == EV_EMBED || c == EV_NO_FIELD || is_vec_spelling(c);
 }
 
 // Whether c is an E0609 row (`EV_VEC_*`).
@@ -3643,6 +3646,25 @@ fn plan_variant(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interne
     return mk_adt(&mut cx.tab, adt_d, gargs.as_slice());
 }
 
+// A field or tuple element step (name or index token seg) on a value of type ty that has no such
+// member: E0208 at the token where no body check types the expression (an array length or const
+// argument of a written type), and the evaluation fails. A trait's `Self` and `never` are not
+// modeled, as in the body check.
+fn no_field(cx: &mut Cx, ev: &mut Ev, ty: u32, seg: u32) {
+    let mut v = ty;
+    while v != NONE && v != types.ERR && cx.tab.tag_of(v) == types.TK_REF {
+        v = cx.tab.b_of(v);
+    }
+    let modeled = v != NONE && v != types.ERR && cx.tab.tag_of(v) != types.TK_SELF && cx.tab.tag_of(v) != types.TK_NEVER;
+    if modeled {
+        if cx.type_pos && !cx.typing_only {
+            cx.rep.add(EV_NO_FIELD, ev.it, seg, seg, ty, NONE);
+        }
+        ev.nrep = true;
+    }
+    ev.fail(CV_FAIL);
+}
+
 fn check_field_vis(cx: &mut Cx, cut: &items.Items, ds: &decls.Decls, ev: &mut Ev, fld_decl: u32, s: u32, at_tok: u32) -> bool {
     if fld_decl == NONE { return true; }
     if ds.flags.as_slice()[fld_decl as usize] & decls.F_PUB != 0 { return true; }
@@ -4049,12 +4071,20 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
             while inner != NONE && inner != types.ERR && cx.tab.tag_of(inner) == types.TK_REF {
                 inner = cx.tab.b_of(inner);
             }
-            if inner == NONE || inner == types.ERR || cx.tab.tag_of(inner) != types.TK_ADT {
+            if inner == NONE || inner == types.ERR {
                 ev.fail(CV_FAIL);
                 return (NONE, 0, 0);
             }
+            if cx.tab.tag_of(inner) != types.TK_ADT {
+                no_field(cx, ev, cur, seg);
+                return (NONE, 0, 0);
+            }
             let def = cx.tab.a_of(inner);
-            if ds.kind.as_slice()[def as usize] != decls.DK_STRUCT || (def as usize) >= cx.adt_vlo.len() || cx.adt_vlo.as_slice()[def as usize] == NONE {
+            if ds.kind.as_slice()[def as usize] != decls.DK_STRUCT {
+                no_field(cx, ev, cur, seg);
+                return (NONE, 0, 0);
+            }
+            if (def as usize) >= cx.adt_vlo.len() || cx.adt_vlo.as_slice()[def as usize] == NONE {
                 ev.fail(CV_FAIL);
                 return (NONE, 0, 0);
             }
@@ -4070,7 +4100,7 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
                 }
             }
             if fi == NONE {
-                ev.fail(CV_FAIL);
+                no_field(cx, ev, cur, seg);
                 return (NONE, 0, 0);
             }
             let fdecl = cx.fld_decl.as_slice()[flo + fi as usize];
@@ -4103,8 +4133,12 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
             let (s, e2) = lit_text(t, set, cut, it, p + 1);
             let f = cut.file.as_slice()[it as usize] as usize;
             let (v, big, suf) = parse_int(&set.file(f)[s..e2]);
-            if cx.tab.tag_of(cur) != types.TK_TUPLE || big || suf != 0 || v >= cx.tab.x(cur).len() as u64 {
+            if big || suf != 0 {
                 ev.fail(CV_FAIL);
+                return (NONE, 0, 0);
+            }
+            if cx.tab.tag_of(cur) != types.TK_TUPLE || v >= cx.tab.x(cur).len() as u64 {
+                no_field(cx, ev, cur, p + 1);
                 return (NONE, 0, 0);
             }
             cur = cx.tab.x(cur)[v as usize];
