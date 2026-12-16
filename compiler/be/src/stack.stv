@@ -7,9 +7,9 @@
 // **Graph** (`graph`, before code generation). Nodes: the call-graph nodes of the stack section,
 // then one node per fn with a body that stands for none (drop glue, `dispatch` bodies), in fn
 // order. Edges: the call graph's without `spawn`, plus each direct call of a body (and of the
-// `cpu_init` / `copy_bytes` intrinsics) the call graph lacks at the caller's node, plus for a
-// call through a fn value each node of a fn made into a value that no call-graph node stands
-// for and that can have been made at the call's fn type (`made_at`). Poison: a node whose code
+// `cpu_init` / `copy_bytes` / `fill_bytes` intrinsics) the call graph lacks at the caller's
+// node, plus for a call through a fn value each node of a fn made into a value that no
+// call-graph node stands for and that can have been made at the call's fn type (`made_at`). Poison: a node whose code
 // calls C code, or makes a fn-value call the call graph cannot resolve. Components: Tarjan's,
 // numbered in completion order (an edge between two components goes to the smaller number); a
 // member is a node on a cycle. A fn with a body probes at entry when one of its nodes `probes`:
@@ -110,6 +110,7 @@ const IC_NONE: u8 = 0;
 const IC_CPU_INIT: u8 = 1;
 const IC_COPY_BYTES: u8 = 2;
 const IC_FOREIGN: u8 = 3;
+const IC_FILL_BYTES: u8 = 4;
 
 fn in_table(name: &[u8]) -> bool {
     let off = intrinsic_table.INTR_NAME_OFF;
@@ -121,11 +122,12 @@ fn in_table(name: &[u8]) -> bool {
 }
 
 // What the bound reads of intrinsic `name`: `cpu_init` calls `runtime.cpu.init`, `copy_bytes`
-// calls `std.slice.copy_raw`, `ccall<k>` runs C code; a name outside the table has no known frame
+// calls `std.slice.copy_raw`, `fill_bytes` calls `std.slice.fill_raw`, `ccall<k>` runs C code; a name outside the table has no known frame
 // size either (the verifier refuses such a name, and the PTX set, before this runs).
 fn intr_class(name: &[u8]) -> u8 {
     if name.eq(mem.str_bytes("cpu_init")) { return IC_CPU_INIT; }
     if name.eq(mem.str_bytes("copy_bytes")) { return IC_COPY_BYTES; }
+    if name.eq(mem.str_bytes("fill_bytes")) { return IC_FILL_BYTES; }
     if intrinsics.is_wasm(name) { return IC_NONE; }
     if !in_table(name) { return IC_FOREIGN; }
     if name.len() >= 5 && name[0..5].eq(mem.str_bytes("ccall")) { return IC_FOREIGN; }
@@ -182,7 +184,7 @@ impl Calls {
     }
 
     // The rows of fn f (a fn without a body calls nothing).
-    fn scan(&mut self, m: &model.Module, f: usize, cpu_init: u32, copy_raw: u32, icls: &[u8]) {
+    fn scan(&mut self, m: &model.Module, f: usize, cpu_init: u32, copy_raw: u32, fill_raw: u32, icls: &[u8]) {
         if m.has_body(f) {
             let blo = m.fn_blk_lo[f] as usize;
             let vlo = m.fn_val_lo[f] as usize;
@@ -214,6 +216,8 @@ impl Calls {
                             if cpu_init != NONE { self.direct.push(cpu_init); }
                         } else if c == IC_COPY_BYTES {
                             if copy_raw != NONE { self.direct.push(copy_raw); }
+                        } else if c == IC_FILL_BYTES {
+                            if fill_raw != NONE { self.direct.push(fill_raw); }
                         } else if c == IC_FOREIGN {
                             self.foreign[f] = true;
                         }
@@ -486,13 +490,14 @@ pub fn graph(m: &model.Module) -> Graph {
     let queued = known_body(m, &kt, "runtime.thread.run_queued");
     let cpu_init = known_body(m, &kt, "runtime.cpu.init");
     let copy_raw = known_body(m, &kt, "std.slice.copy_raw");
+    let fill_raw = known_body(m, &kt, "std.slice.fill_raw");
     let mut icls = vec.Vec::<u8>.new();
     for r in 0..m.intr.rows() {
         icls.push(intr_class(m.intr.row(r)));
     }
     let mut c = Calls.new(nf);
     for f in 0..nf {
-        c.scan(m, f, cpu_init, copy_raw, icls.as_slice());
+        c.scan(m, f, cpu_init, copy_raw, fill_raw, icls.as_slice());
     }
     // a fn made into a fn value that no call-graph node stands for: a fn-value call of a type it
     // can have been made at may reach its own node; one without any node leaves every fn-value

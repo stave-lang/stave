@@ -2542,6 +2542,57 @@ fn emit_copy_bytes(s: &mut cx.Cx, ol: usize) {
     s.emit_space_label("$L__CPD_", id);
 }
 
+// `fill_bytes(dst, val, n)`: an inline loop storing the byte val at dst + 0..n.
+fn emit_fill_bytes(s: &mut cx.Cx, ol: usize) {
+    let sp_dst = s.ptr_space(ol);
+    let (kn, khi, klo) = s.konst_i128(ol + 2);
+    if kn == model.C_INT && khi == 0 && klo == 0 { return; }
+    let uc = vtypes.Cls.{ k: vtypes.K_INT, bits: 64, signed: false, fmt: 0 };
+    let u8c = vtypes.Cls.{ k: vtypes.K_INT, bits: 8, signed: false, fmt: 0 };
+    let dst = s.reg_of(ol, uc, regs.B64);
+    let b = s.reg_of(ol + 1, u8c, regs.B16);
+    let nreg = s.reg_of(ol + 2, uc, regs.B64);
+    let dp = s.r.fresh(regs.B64);
+    let end = s.r.fresh(regs.B64);
+    s.op("mov.u64 ");
+    s.emit_reg(regs.B64, dp);
+    s.sep();
+    s.emit_reg(regs.B64, dst);
+    s.end();
+    s.op("add.u64 ");
+    s.emit_reg(regs.B64, end);
+    s.sep();
+    s.emit_reg(regs.B64, dst);
+    s.sep();
+    s.emit_reg(regs.B64, nreg);
+    s.end();
+    let id = s.out.len();
+    s.emit_space_label("$L__FLH_", id);
+    let p_done = s.r.fresh(regs.PRED);
+    s.op("setp.ge.u64 ");
+    s.emit_reg(regs.PRED, p_done);
+    s.sep();
+    s.emit_reg(regs.B64, dp);
+    s.sep();
+    s.emit_reg(regs.B64, end);
+    s.end();
+    s.out.push(9);
+    s.out.push(64);
+    s.emit_reg(regs.PRED, p_done);
+    bytes.push_str(&mut s.out, " bra $L__FLD_");
+    bytes.push_u64(&mut s.out, id as u64);
+    s.end();
+    s.store_to_ptr(sp_dst, u8c, dp, 0, regs.B16, b);
+    s.op("add.u64 ");
+    s.emit_reg(regs.B64, dp);
+    s.sep();
+    s.emit_reg(regs.B64, dp);
+    bytes.push_str(&mut s.out, ", 1");
+    s.end();
+    s.emit_space_bra("$L__FLH_", id);
+    s.emit_space_label("$L__FLD_", id);
+}
+
 fn emit_shared_addr_op(s: &mut cx.Cx, op: &str, res: u32, ol: usize, on: usize) {
     s.rt_smem_used = true;
     let u32c = vtypes.Cls.{ k: vtypes.K_INT, bits: 32, signed: false, fmt: 0 };
@@ -2687,6 +2738,14 @@ fn ptx_program_intrinsic(s: &mut cx.Cx, i: usize, res: u32, ty: u32, ol: usize, 
             return true;
         }
         emit_copy_bytes(s, ol);
+        return true;
+    }
+    if nm.eq(mem.str_bytes("fill_bytes")) {
+        if on != 3 {
+            s.fail("fill_bytes: 3 operands");
+            return true;
+        }
+        emit_fill_bytes(s, ol);
         return true;
     }
     if nm.eq(mem.str_bytes("match_any_u32")) && on == 2 && res != cx.NONE {

@@ -347,6 +347,32 @@ test fn data_segment_relocs_imports_and_intrinsics() {
     debug.assert(has_bytes(code_slice, &[isel.OP_PREFIX_FC, 10, 0x00, 0x00]), "copy_bytes lowered to memory.copy");
 }
 
+test fn fill_bytes_lowers_to_memory_fill() {
+    let wasm = emit_ir(&[
+        "type t0 int u 8",
+        "type t1 int u 32",
+        "type t2 int u size",
+        "type t3 ptr mut t0",
+        "fn @0 app.fill(t3, t0, t2) -> t1 symbol \"fill\" {",
+        "b0(%0: t3, %1: t0, %2: t2):",
+        "  intrinsic.fill_bytes () %0 %1 %2",
+        "  intrinsic.fill_bytes () %0 0 16",
+        "  ret 0",
+        "}",
+    ], true);
+    let (ids, offs, lens) = parse_sections(wasm.as_slice());
+    assert_valid_section_order(ids.as_slice());
+    let (has_code, code_off, code_len) = find_section(ids.as_slice(), offs.as_slice(), lens.as_slice(), leb.SEC_CODE);
+    debug.assert(has_code, "code section present");
+    let code_slice = &wasm.as_slice()[code_off..code_off + code_len];
+    let fill = [isel.OP_PREFIX_FC, 11, 0x00];
+    let mut n: usize = 0;
+    for i in 0..code_slice.len() - 2 {
+        if code_slice[i..i + 3].eq(&fill) { n = n + 1; }
+    }
+    debug.assert(n == 2, "each fill_bytes lowers to one memory.fill");
+}
+
 test fn simd128_v128_encoding_and_plain_fallback() {
     let lines: [&str; 30] = [
         "type t0 int u 8",

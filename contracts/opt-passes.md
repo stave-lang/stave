@@ -1491,10 +1491,10 @@ call was. The caller's rows still cover everything that runs during its call, th
 included. A scope marker for an expanded call is added only when a measurement shows what the
 loss costs.
 
-**A4. Primitives.** No pass expands `intrinsic.copy_bytes` or inlines an allocator fn
-(`runtime.alloc`, or the module an `allocator` declaration names) into a fn outside it. Today
-F8 gives this for `runtime.alloc` and `std.slice.copy_raw`: they are known items that are not
-marked `inline`. Inside an allocator fn no pass reads a block as an allocation of its own.
+**A4. Primitives.** No pass expands `intrinsic.copy_bytes` / `intrinsic.fill_bytes` or inlines
+an allocator fn (`runtime.alloc`, or the module an `allocator` declaration names) into a fn
+outside it. Today F8 gives this for `runtime.alloc`, `std.slice.copy_raw`, and
+`std.slice.fill_raw`: they are known items that are not marked `inline`. Inside an allocator fn no pass reads a block as an allocation of its own.
 
 **A5. A memory pass never**
 - moves an access out of the call or loop whose scope justifies it;

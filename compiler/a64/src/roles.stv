@@ -48,6 +48,7 @@ pub struct Roles {
     pub reserve_sym: u32,
     pub fmod_sym: u32,
     pub copy_raw_fn: u32,
+    pub fill_raw_fn: u32,
     pub fn_sites: vec.Vec<u32>,
     pub line_file: vec.Vec<u32>,
     pub line_line: vec.Vec<u32>,
@@ -94,6 +95,7 @@ pub fn ctx(m: &model.Module, release: bool, baseline: u64) -> Roles {
     let trap_k = kt.find(mem.str_bytes("runtime.panic.trap"));
     let cpu_k = kt.find(mem.str_bytes("runtime.cpu.init"));
     let copy_raw_k = kt.find(mem.str_bytes("std.slice.copy_raw"));
+    let fill_raw_k = kt.find(mem.str_bytes("std.slice.fill_raw"));
 
     let mut r = Roles.{
         release: release,
@@ -114,6 +116,7 @@ pub fn ctx(m: &model.Module, release: bool, baseline: u64) -> Roles {
         reserve_sym: base + ROLE_RESERVE_TABLE,
         fmod_sym: base + ROLE_FMOD,
         copy_raw_fn: profile.NONE,
+        fill_raw_fn: profile.NONE,
         fn_sites: vec.Vec::<u32>.with_capacity(nf),
         line_file: vec.Vec::<u32>.with_capacity(m.site_line.len()),
         line_line: vec.Vec::<u32>.with_capacity(m.site_line.len()),
@@ -133,6 +136,9 @@ pub fn ctx(m: &model.Module, release: bool, baseline: u64) -> Roles {
         }
         if has_b && r.copy_raw_fn == profile.NONE && copy_raw_k != profile.NONE && fk == copy_raw_k {
             r.copy_raw_fn = f as% u32;
+        }
+        if has_b && r.fill_raw_fn == profile.NONE && fill_raw_k != profile.NONE && fk == fill_raw_k {
+            r.fill_raw_fn = f as% u32;
         }
         r.fn_sites.push(m.fn_site.as_slice()[f]);
     }

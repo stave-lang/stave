@@ -992,6 +992,34 @@ test fn program_slots_statics_strings_and_enums() {
     debug.assert(has(out.as_slice(), "$L__CPH_") && has(out.as_slice(), "$L__CPD_"), "copy_bytes lowers to inline byte copy loop");
 }
 
+test fn fill_bytes_lowers_to_store_loop() {
+    let t = ptx(&[
+        "type t0 int u 8",
+        "type t1 ptr mut t0",
+        "type t2 int u size",
+        "main @0",
+        "fn @0 main.main(t1, t0, t2) {",
+        "b0(%0: t1, %1: t0, %2: t2):",
+        "  intrinsic.fill_bytes () %0 %1 %2",
+        "  intrinsic.fill_bytes () %0 7 %2",
+        "  intrinsic.fill_bytes () %0 %1 0",
+        "  ret",
+        "}",
+    ]);
+    let s = t.as_slice();
+    debug.assert(has(s, "$L__FLH_") && has(s, "$L__FLD_") && has(s, ".u8 ["), "fill_bytes lowers to an inline byte store loop");
+    let mut loops: usize = 0;
+    let mut at: usize = 0;
+    loop {
+        let k = bytes.find_bytes(&s[at..s.len()], mem.str_bytes("$L__FLH_"));
+        if k >= s.len() - at { break; }
+        loops = loops + 1;
+        at = at + k + 1;
+    }
+    // each of the two non-empty fills has one label line and one back branch; the 0-byte fill none
+    debug.assert(loops == 4, "a constant 0 count emits no loop");
+}
+
 test fn program_fail_panic_and_intrinsics() {
     let t = ptx(&[
         "decl d0 enum main.TryOpt",

@@ -7,7 +7,7 @@ import std.idx;
 import std.mem;
 
 pub const ARCH_WASM: u8 = 4;
-pub const ITY_NEVER: u8 = 9;
+pub const ITY_NEVER: u8 = 10;
 pub const WASM_BASE: u32 = 0x1000;
 pub const WASM_N: usize = 4;
 
@@ -112,12 +112,12 @@ fn in_name_list(name: &[u8], allowed: &[&str]) -> bool {
 
 // Whether an arch-neutral compiler intrinsic is permitted on `ARCH_WASM`.
 pub fn is_wasm_neutral(name: &[u8]) -> bool {
-    return in_name_list(name, &["site_table", "pc_table", "cpu_baseline", "copy_bytes", "static_addr"]);
+    return in_name_list(name, &["site_table", "pc_table", "cpu_baseline", "copy_bytes", "fill_bytes", "static_addr"]);
 }
 
 // Whether an arch-neutral compiler intrinsic is permitted on `ARCH_PTX`.
 pub fn is_ptx_neutral(name: &[u8]) -> bool {
-    return in_name_list(name, &["site_table", "pc_table", "cpu_baseline", "copy_bytes", "static_addr", "main_addr", "stacksave"]);
+    return in_name_list(name, &["site_table", "pc_table", "cpu_baseline", "copy_bytes", "fill_bytes", "static_addr", "main_addr", "stacksave"]);
 }
 
 pub fn built_for(intr_arch: u8, name: &[u8], target_arch: u8) -> bool {

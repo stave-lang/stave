@@ -16,7 +16,7 @@ Rules:
   table, it is **E0805**.
 - Calls are `unsafe` (as for every `extern` import). Each intrinsic lowers to the listed
   instruction sequence inline. No call, no symbol, no relocation, except where a row names a
-  call (`ccallN`, `call_on_stack`, `cpu_init`, `copy_bytes`).
+  call (`ccallN`, `call_on_stack`, `cpu_init`, `copy_bytes`, `fill_bytes`).
 - An intrinsic whose arch column does not match the target is not compiled, like any function
   needing another arch's features. Calling it on the wrong arch is E0704.
 - Both compilers (stage0 and stage1) implement exactly this table. The checked IR
@@ -224,6 +224,25 @@ enum payload `T` has.
   that share a byte as `copy-overlap` (cli.md "Interpreter checking mode"); the tracking mode
   makes the two accesses and moves the tagged words.
 
+**Byte fill.** memset: what `Vec.zeroed` (and `filled` / `resize` of a 1-byte T) needs.
+
+| Intrinsic | Arch | Lowering |
+|---|---|---|
+| `fill_bytes(dst: *mut u8, val: u8, n: usize)` | x86-64 / AArch64 | `call` / `bl std.slice.fill_raw` (Stave convention, the three operands as its arguments) |
+| same | wasm32 | `memory.fill` (bulk memory is in every wasm32 target: `copy_bytes` is `memory.copy`) |
+| same | PTX | an inline loop of `st.u8` (nothing for a constant `n = 0`) |
+
+- **Contract.** Each of the `n` bytes at `dst` becomes `val`: `n` stores of a `u8`, so the range
+  may be uninitialized before and is initialized after; `n = 0` touches nothing (`dst` may
+  dangle). No effect.
+- **Borrow model**: a write of `dst..dst+n` through the tag `dst` carries (M2); a tagged word the
+  range covers or cuts into loses its tag.
+- **Native code.** `std.slice.fill_raw(dst, val, n)` (`pub unsafe`): `[u8].fill` on the range (a
+  128-bit loop, the `needs(avx2)` dispatch from 1 KiB on). A lowered `intrinsic.fill_bytes`
+  requests it. std's `Vec` calls it directly: the pinned seed compiler also builds std, and a
+  seed whose table lacks `fill_bytes` refuses the import (E0805).
+- **IR interpreter.** Runs the intrinsic itself: `n` `u8` stores.
+
 **Runtime start and traps** (CPU). The compiler emits two
 C-ABI stubs and three read-only tables per binary, and these intrinsics give their addresses or
 switch stacks. Each lowers inline (no call except the ones of `call_on_stack` and `cpu_init`).
@@ -338,7 +357,7 @@ list):
   checked: the compiler keeps the module's `alloc`, `free`, and `realloc` as roots (entry points,
   E0709) and std's calls go to `runtime.alloc`;
   `std.slice.copy_raw(dst: *mut u8, src: *const u8, n: usize)`, the native code of
-  `copy_bytes`;
+  `copy_bytes`; `std.slice.fill_raw(dst: *mut u8, val: u8, n: usize)`, that of `fill_bytes`;
 - compiler-emitted symbols: `_start`, `__stave_main`, `__stave_signal`, `__stave_thread_start`,
   `__stave_site_table`, `__stave_pc_table`, `__stave_stack_table` (and `__stave_rt` on PTX);
 - `std.cell.UnsafeCell`, the only interior-mutability type: `&T` is readonly for the optimizer

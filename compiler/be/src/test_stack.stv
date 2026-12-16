@@ -246,6 +246,12 @@ test fn intrinsic_calls() {
     expect(&t, &["8 0 1", "64 0 1"], &["fns 2 nodes 1", "members 0", "slots 0", "main 88 -", "threads 0", "alt 0", "signal 0", "table 0 4184 0", "rtable 0"]);
 }
 
+// `fill_bytes` calls `std.slice.fill_raw` (no call-graph edge: the bound adds it).
+test fn fill_bytes_calls_fill_raw() {
+    let t = ["type t0 int u 8", "type t1 ptr mut t0", "type t2 int u size", "main @0", "node 0", "nodes @0 0", "fn @0 main.main(t1, t0, t2) {", "b0(%0: t1, %1: t0, %2: t2):", "  intrinsic.fill_bytes () %0 %1 %2", "  ret", "}", "fn @1 std.slice.fill_raw(t1, t0, t2) known {", "b0(%0: t1, %1: t0, %2: t2):", "  ret", "}"];
+    expect(&t, &["8 0 1", "64 0 1"], &["fns 2 nodes 1", "members 0", "slots 0", "main 88 -", "threads 0", "alt 0", "signal 0", "table 0 4184 0", "rtable 0"]);
+}
+
 // The panic report on the alternate stack: its entry (trap) with what it calls, twice; main's
 // trap stub puts down `ENTRY`. A `begin` that traps leaves the report and every trapping stack
 // without a bound.

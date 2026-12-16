@@ -992,3 +992,54 @@ test fn dynamic_and_static_loader_and_thread_intrinsics() {
         debug.assert(d7.code.relocs.len() == 3 && d7.code.relocs[0].sym == 100 && d7.code.relocs[1].sym == 101 && d7.code.relocs[2].sym == 102, "all three loader calls preserve live values");
     }
 }
+
+test fn fill_bytes_calls_fill_raw() {
+    let lines = [
+        "type t0 int s 32",
+        "type t1 int u 8",
+        "type t2 ptr mut t1",
+        "type t3 int u size",
+        "main @0",
+        "fn @0 t.main() -> t0 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @1 std.slice.fill_raw(t2, t1, t3) known {",
+        "b0(%0: t2, %1: t1, %2: t3):",
+        "  ret",
+        "}",
+        "fn @2 t.fill_vals(t2, t1, t3) {",
+        "b0(%0: t2, %1: t1, %2: t3):",
+        "  intrinsic.fill_bytes () %0 %1 %2",
+        "  intrinsic.fill_bytes () %0 171 64",
+        "  ret",
+        "}",
+    ];
+    let ld = open_ir(true, &lines);
+    let c2 = compile_ok(&ld, 2, false);
+    let cx = roles.ctx(&ld.m, false, features.baseline(ld.m.target));
+    let rs = c2.code.relocs.as_slice();
+    debug.assert(rs.len() == 2 && rs[0].sym == cx.func_sym[1] && rs[1].sym == cx.func_sym[1], "fill_bytes calls std.slice.fill_raw once per use");
+    // the constant byte goes to the second argument register: mov esi, 0xab
+    let esi_ab: [u8; 5] = [0xbe, 0xab, 0x00, 0x00, 0x00];
+    debug.assert(has_bytes(c2.code.code.as_slice(), &esi_ab), "fill_bytes value in esi");
+
+    let missing = [
+        "type t0 int s 32",
+        "type t1 int u 8",
+        "type t2 ptr mut t1",
+        "type t3 int u size",
+        "main @0",
+        "fn @0 t.main() -> t0 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @1 t.no_fill_raw(t2, t3) {",
+        "b0(%0: t2, %1: t3):",
+        "  intrinsic.fill_bytes () %0 0 %1",
+        "  ret",
+        "}",
+    ];
+    let ld_m = open_ir(true, &missing);
+    debug.assert(compile_err(&ld_m, 1, cg.FK_MALFORMED, "without `std.slice.fill_raw`"), "missing fill_raw malformed");
+}
