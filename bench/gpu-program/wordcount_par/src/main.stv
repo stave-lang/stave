@@ -1,0 +1,191 @@
+import std.debug;
+import std.io;
+import std.mem;
+import std.string;
+import std.thread;
+import std.time;
+import std.vec;
+
+const TOTAL_BYTES: usize = 1_073_741_824;
+const CHUNK_BYTES: usize = 32_768;
+const N_CHUNKS: usize = 32_768;
+const STEPS_PER_CHUNK: usize = 4_096;
+const SEED: u64 = 1;
+
+const CHARS: [u8; 64] = [
+    97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112,
+    113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 97, 101, 105, 111, 117, 32,
+    32, 32, 10, 97, 101, 115, 116, 114, 110, 108, 100, 99, 109, 112, 32, 32,
+    32, 10, 98, 102, 103, 104, 107, 118, 119, 120, 121, 122, 32, 32, 32, 10,
+];
+
+struct BufU8 {
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl Copy for BufU8 {}
+
+unsafe("parallel workers write strictly disjoint byte ranges") impl Sync for BufU8 {}
+
+struct ChunkWc {
+    pub lines: u64,
+    pub words: u64,
+    pub bytes: u64,
+    pub hash: u64,
+}
+
+impl Copy for ChunkWc {}
+
+fn splitmix64(x0: u64) -> u64 {
+    let mut z = x0 +% 0x9E37_79B9_7F4A_7C15;
+    z = (z ^ (z >> 30)) *% 0xBF58_476D_1CE4_E5B9;
+    z = (z ^ (z >> 27)) *% 0x94D0_49BB_1331_11EB;
+    return z ^ (z >> 31);
+}
+
+fn push_padded_6(out: &mut string.String, v0: u64) {
+    let mut buf: [u8; 6] = [48u8; 6];
+    let mut v = v0;
+    let mut i: usize = 6;
+    while i > 0 {
+        i = i - 1;
+        buf[i] = 48u8 + ((v % 10) as% u8);
+        v = v / 10;
+    }
+    for k in 0..6usize {
+        out.push(buf[k] as char);
+    }
+}
+
+fn fmt_ms(ns: u64) -> string.String {
+    let whole = ns / 1_000_000;
+    let frac = ns % 1_000_000;
+    let mut s = f"{whole}.";
+    push_padded_6(&mut s, frac);
+    return s;
+}
+
+fn is_space(c: u8) -> bool {
+    return c == 32 || (c >= 9 && c <= 13);
+}
+
+fn fill_chunk(c: usize, raw: BufU8) {
+    let lo = c * CHUNK_BYTES;
+    if lo >= raw.len { return; }
+    let mut st = splitmix64(SEED +% ((c as u64) *% 0x9E37_79B9_7F4A_7C15));
+    let aligned = ((raw.ptr as usize) & 7) == 0;
+    let mut pos = lo;
+    let mut step: usize = 0;
+    while step < STEPS_PER_CHUNK {
+        st = st +% 0x9E37_79B9_7F4A_7C15;
+        let mut z = st;
+        z = (z ^ (z >> 30)) *% 0xBF58_476D_1CE4_E5B9;
+        z = (z ^ (z >> 27)) *% 0x94D0_49BB_1331_11EB;
+        let w = z ^ (z >> 31);
+        let uw = w as usize;
+        let b0 = CHARS[uw & 63];
+        let b1 = CHARS[(uw >> 8) & 63];
+        let b2 = CHARS[(uw >> 16) & 63];
+        let b3 = CHARS[(uw >> 24) & 63];
+        let b4 = CHARS[(uw >> 32) & 63];
+        let b5 = CHARS[(uw >> 40) & 63];
+        let b6 = CHARS[(uw >> 48) & 63];
+        let b7 = CHARS[(uw >> 56) & 63];
+        if aligned {
+            let word = (b0 as u64)
+                | ((b1 as u64) << 8)
+                | ((b2 as u64) << 16)
+                | ((b3 as u64) << 24)
+                | ((b4 as u64) << 32)
+                | ((b5 as u64) << 40)
+                | ((b6 as u64) << 48)
+                | ((b7 as u64) << 56);
+            let p = mem.add_mut(raw.ptr, pos) as *mut u64;
+            unsafe("pos + 8 <= raw.len, p is 8-byte aligned, and worker owns pos..pos+8 exclusively") { p.write(word); }
+        } else {
+            let p = mem.add_mut(raw.ptr, pos);
+            unsafe("pos + 8 <= raw.len and worker owns pos..pos+8 exclusively") {
+                p.write(b0);
+                mem.add_mut(p, 1).write(b1);
+                mem.add_mut(p, 2).write(b2);
+                mem.add_mut(p, 3).write(b3);
+                mem.add_mut(p, 4).write(b4);
+                mem.add_mut(p, 5).write(b5);
+                mem.add_mut(p, 6).write(b6);
+                mem.add_mut(p, 7).write(b7);
+            }
+        }
+        pos = pos + 8;
+        step = step + 1;
+    }
+}
+
+fn count_chunk(c: usize, text: &[u8], out: &mut ChunkWc) {
+    let lo = c * CHUNK_BYTES;
+    let hi = lo + CHUNK_BYTES;
+    let mut prev_space: bool = if lo == 0 then true else is_space(text[lo - 1]);
+    let mut lines: u64 = 0;
+    let mut words: u64 = 0;
+    let mut h: u64 = 14695981039346656037;
+    for i in lo..hi {
+        let b = text[i];
+        if b == 10 { lines = lines + 1; }
+        let sp = is_space(b);
+        if !sp && prev_space { words = words + 1; }
+        prev_space = sp;
+        h = (h ^ (b as u64)) *% 1099511628211;
+    }
+    *out = ChunkWc.{
+        lines: lines,
+        words: words,
+        bytes: (hi - lo) as u64,
+        hash: h,
+    };
+}
+
+fn main() -> i32 {
+    let mut buf = vec.Vec::<u8>.with_capacity(TOTAL_BYTES);
+    let raw = BufU8.{ ptr: buf.spare_ptr(), len: TOTAL_BYTES };
+
+    let t0 = time.now_ns();
+    thread.par_for(0, N_CHUNKS, fn(c: usize) {
+        fill_chunk(c, raw);
+    });
+    unsafe("all TOTAL_BYTES bytes of buf were initialized by fill_chunk") {
+        buf.set_len(TOTAL_BYTES);
+    }
+
+    let mut chunks = vec.Vec::<ChunkWc>.with_capacity(N_CHUNKS);
+    for i in 0..N_CHUNKS {
+        chunks.push(ChunkWc.{ lines: 0, words: 0, bytes: 0, hash: 0 });
+    }
+    let text = buf.as_slice();
+    thread.par_for_mut(chunks.as_mut_slice(), fn(c: usize, out: &mut ChunkWc) {
+        count_chunk(c, text, out);
+    });
+
+    let mut total_lines: u64 = 0;
+    let mut total_words: u64 = 0;
+    let mut total_bytes: u64 = 0;
+    let mut checksum: u64 = 14695981039346656037;
+    for c in 0..N_CHUNKS {
+        let ck = chunks.get_ref(c);
+        total_lines = total_lines + ck.lines;
+        total_words = total_words + ck.words;
+        total_bytes = total_bytes + ck.bytes;
+        checksum = (checksum ^ ck.hash) *% 1099511628211;
+    }
+    let t1 = time.now_ns();
+    debug.assert(total_bytes == (TOTAL_BYTES as u64), "wordcount_par byte count mismatch");
+
+    let dt_ns = if t1 > t0 then t1 - t0 else 1u64;
+    let ms_str = fmt_ms(dt_ns);
+
+    io.print(f"lines: {total_lines}\n");
+    io.print(f"words: {total_words}\n");
+    io.print(f"bytes: {total_bytes}\n");
+    io.print(f"checksum: {checksum}\n");
+    io.print(f"elapsed: {ms_str} ms\n");
+    return 0;
+}

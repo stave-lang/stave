@@ -28,6 +28,9 @@ pub const C_BUILTIN_NAME: u8 = 12;
 pub const C_UNREADABLE: u8 = 13;
 pub const C_STACK: u8 = 14;
 pub const C_WASM_VAL: u8 = 15;
+pub const C_GPU_HEAP_MAX: u8 = 16;
+pub const C_GPU_BLOCK: u8 = 17;
+pub const C_GPU_POLL: u8 = 18;
 
 // The registry's name of a case ("" for the base shape). A number that is no case has no name
 // the registry knows, so its row is an internal error, not a diagnostic.
@@ -48,6 +51,9 @@ pub fn case_name(c: u8) -> &str {
     if c == C_UNREADABLE { return "unreadable"; }
     if c == C_STACK { return "stack"; }
     if c == C_WASM_VAL { return ""; }
+    if c == C_GPU_HEAP_MAX { return "heap-max"; }
+    if c == C_GPU_BLOCK { return "block"; }
+    if c == C_GPU_POLL { return "poll"; }
     return "no such case";
 }
 
@@ -207,6 +213,28 @@ pub fn parse_size(s: &[u8]) -> u64 {
     return n << shift;
 }
 
+// A percentage: decimal digits without a leading zero, sign, or space, then `%`, in `1..=100`.
+pub fn parse_percent(s: &[u8]) -> Option<u64> {
+    if s.len() < 2 || s[s.len() - 1] != 37 { return Option.None; }
+    let digits = &s[0..s.len() - 1];
+    if digits.len() == 0 || digits.len() > 3 || digits[0] == 48 { return Option.None; }
+    let mut v: u64 = 0;
+    for k in 0..digits.len() {
+        let c = digits[k];
+        if c < 48 || c > 57 { return Option.None; }
+        v = v * 10 + ((c - 48) as u64);
+    }
+    if v < 1 || v > 100 { return Option.None; }
+    return Option.Some(v);
+}
+
+pub fn parse_i64_entry(d: &manifest.Doc, src: &[u8], e: usize) -> Option<i64> {
+    if d.e_kind.as_slice()[e] != manifest.V_OTHER { return Option.None; }
+    let (lo, hi) = d.value_span(e);
+    if (lo as usize) >= (hi as usize) || (hi as usize) > src.len() { return Option.None; }
+    return manifest.parse_i64(&src[(lo as usize)..(hi as usize)]);
+}
+
 // `stack` of a `[run]` table: a size of at least 4 KiB; E1203 at the value otherwise.
 fn run_stack(d: &manifest.Doc, c: &Ctx, out: &mut Issues, t: u32) {
     match d.find(t, mem.str_bytes("stack")) {
@@ -222,17 +250,113 @@ fn run_stack(d: &manifest.Doc, c: &Ctx, out: &mut Issues, t: u32) {
 }
 
 fn expect_wasm_int(d: &manifest.Doc, c: &Ctx, out: &mut Issues, e: usize) -> Option<i64> {
-    if d.e_kind.as_slice()[e] == manifest.V_OTHER {
-        let (lo, hi) = d.value_span(e);
-        if (lo as usize) < (hi as usize) && (hi as usize) <= c.src.len() {
-            match manifest.parse_i64(&c.src[(lo as usize)..(hi as usize)]) {
-                Option.Some(v) => { return Option.Some(v); }
-                Option.None => {}
-            }
-        }
+    match parse_i64_entry(d, c.src, e) {
+        Option.Some(v) => { return Option.Some(v); }
+        Option.None => {}
     }
     wrong_type(d, c, out, e, "integer");
     return Option.None;
+}
+
+const MIN_GPU_HEAP_MAX: u64 = 64 * 1024 * 1024;
+
+// `[gpu]` settings (defaults: `heap_max = "90%"`, `block = 256`, `poll = "adaptive"`).
+pub struct GpuConfig {
+    pub heap_max_is_percent: bool,
+    pub heap_max_val: u64,
+    pub block_r: u32,
+    pub poll_busy: bool,
+}
+
+impl Copy for GpuConfig {}
+
+impl GpuConfig {
+    pub fn default() -> GpuConfig {
+        return GpuConfig.{ heap_max_is_percent: true, heap_max_val: 90, block_r: 256, poll_busy: false };
+    }
+}
+
+// Applies `[gpu]` entry e (key and value) to cfg; Err(case): E1203 `case` at the value, or
+// `C_UNKNOWN_KEY` for a key `[gpu]` does not have. The one reading of a `[gpu]` entry: the
+// manifest check and the build's configuration both go through it.
+fn gpu_entry(d: &manifest.Doc, src: &[u8], e: usize, cfg: &mut GpuConfig) -> Result<(), u8> {
+    let key = d.e_key.get_ref(e).as_slice();
+    let is_str = d.e_kind.as_slice()[e] == manifest.V_STR;
+    if text.eq_str(key, "heap_max") {
+        if !is_str { return Result.Err(C_GPU_HEAP_MAX); }
+        let s = d.e_str.get_ref(e).as_slice();
+        let sz = parse_size(s);
+        if sz >= MIN_GPU_HEAP_MAX {
+            cfg.heap_max_is_percent = false;
+            cfg.heap_max_val = sz;
+            return Result.Ok(());
+        }
+        match parse_percent(s) {
+            Option.Some(pct) => {
+                cfg.heap_max_is_percent = true;
+                cfg.heap_max_val = pct;
+                return Result.Ok(());
+            }
+            Option.None => { return Result.Err(C_GPU_HEAP_MAX); }
+        }
+    }
+    if text.eq_str(key, "block") {
+        match parse_i64_entry(d, src, e) {
+            Option.Some(v) => {
+                if v >= 32 && v <= 1024 && v % 32 == 0 {
+                    cfg.block_r = v as% u32;
+                    return Result.Ok(());
+                }
+                return Result.Err(C_GPU_BLOCK);
+            }
+            Option.None => { return Result.Err(C_GPU_BLOCK); }
+        }
+    }
+    if text.eq_str(key, "poll") {
+        if !is_str { return Result.Err(C_GPU_POLL); }
+        let p = d.e_str.get_ref(e).as_slice();
+        if text.eq_str(p, "busy") {
+            cfg.poll_busy = true;
+            return Result.Ok(());
+        }
+        if text.eq_str(p, "adaptive") {
+            cfg.poll_busy = false;
+            return Result.Ok(());
+        }
+        return Result.Err(C_GPU_POLL);
+    }
+    return Result.Err(C_UNKNOWN_KEY);
+}
+
+// The configuration of `[gpu]` table t of manifest text src; None: an entry `gpu_table` reports.
+pub fn gpu_config(d: &manifest.Doc, src: &[u8], t: u32) -> Option<GpuConfig> {
+    let mut cfg = GpuConfig.default();
+    let es = d.entries(t);
+    for i in 0..es.len() {
+        if gpu_entry(d, src, es.as_slice()[i], &mut cfg).is_err() { return Option.None; }
+    }
+    return Option.Some(cfg);
+}
+
+// Validates `[gpu]` entries: `heap_max` (size >= 64 MiB or 1%..=100%), `block` (32..=1024,
+// multiple of 32), `poll` ("adaptive" or "busy"), and rejects unknown keys.
+fn gpu_table(d: &manifest.Doc, c: &Ctx, out: &mut Issues, t: u32) {
+    let es = d.entries(t);
+    let mut cfg = GpuConfig.default();
+    for i in 0..es.len() {
+        let e = es.as_slice()[i];
+        match gpu_entry(d, c.src, e, &mut cfg) {
+            Result.Ok(()) => {}
+            Result.Err(case) => {
+                if case == C_UNKNOWN_KEY {
+                    unknown(d, c, out, e);
+                } else {
+                    let (lo, hi) = d.value_span(e);
+                    out.add(c.man, 1203, case, lo, hi, d.e_key.get_ref(e).as_slice(), mem.str_bytes(""));
+                }
+            }
+        }
+    }
 }
 
 // Validates `[wasm]` entries: optional `initial_pages` and `max_pages` positive integers in
@@ -339,7 +463,12 @@ fn root(d: &manifest.Doc, c: &Ctx, out: &mut Issues) {
                 Option.Some(t) => { wasm_table(d, c, out, t); }
                 Option.None => {}
             }
-        } else if text.eq_str(key, "gpu") || text.eq_str(key, "compiler") {
+        } else if text.eq_str(key, "gpu") {
+            match expect_table(d, c, out, e) {
+                Option.Some(t) => { gpu_table(d, c, out, t); }
+                Option.None => {}
+            }
+        } else if text.eq_str(key, "compiler") {
             let _ = expect_table(d, c, out, e);
         } else {
             unknown(d, c, out, e);

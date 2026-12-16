@@ -78,9 +78,31 @@ fn is_singleton(pool: &mir_loans.RowPool, row: u32, atom: u32) -> bool {
 }
 
 fn sort_dedup_u32(xs: &mut vec.Vec<u32>) {
-    if xs.len() <= 1 { return; }
+    let n = xs.len();
+    if n <= 1 { return; }
+    if n <= 16 {
+        let s = xs.as_mut_slice();
+        for i in 1..n {
+            let key = s[i];
+            let mut j = i;
+            while j > 0 && s[j - 1] > key {
+                s[j] = s[j - 1];
+                j = j - 1;
+            }
+            s[j] = key;
+        }
+        let mut out: usize = 1;
+        for i in 1..n {
+            if s[i] != s[out - 1] {
+                s[out] = s[i];
+                out = out + 1;
+            }
+        }
+        xs.truncate(out);
+        return;
+    }
     let perm = sort.sort_perm(xs.as_slice());
-    let mut out = vec.Vec::<u32>.with_capacity(xs.len());
+    let mut out = vec.Vec::<u32>.with_capacity(n);
     for i in 0..perm.len() {
         let v = xs.as_slice()[perm.as_slice()[i] as usize];
         if out.len() == 0 || out.as_slice()[out.len() - 1] != v { out.push(v); }
@@ -131,6 +153,11 @@ struct Cx {
     tracing: bool,
     t_was: vec.Vec<u8>,
     t_changed: vec.Vec<u32>,
+    tmp_stores: mir_check_sub.Findings,
+    tmp_found: vec.Vec<u32>,
+    tmp_todo: vec.Vec<u32>,
+    tmp_loans: vec.Vec<u32>,
+    tmp_kept: vec.Vec<u32>,
     findings: mir_check_sub.Findings,
     f_blk: vec.Vec<u32>,
     accesses: mir_check_sub.DumpAccesses,
@@ -209,12 +236,13 @@ impl Cx {
         self.searches = self.searches + 1;
         let searches = self.searches;
         let nn = self.nloans as% u32;
-        let mut found = vec.Vec::<u32>.new();
-        let mut todo = vec.Vec::<u32>.with_capacity(self.roots.len());
-        todo.extend_from_slice(self.roots.as_slice());
-        while todo.len() > 0 {
-            let l = todo.as_slice()[todo.len() - 1];
-            todo.truncate(todo.len() - 1);
+        self.tmp_found.clear();
+        self.tmp_todo.clear();
+        self.tmp_todo.extend_from_slice(self.roots.as_slice());
+        while self.tmp_todo.len() > 0 {
+            let top = self.tmp_todo.len() - 1;
+            let l = self.tmp_todo.as_slice()[top];
+            self.tmp_todo.truncate(top);
             let x = fl.read_local(m, ek, l as usize);
             if x != NONE {
                 if self.read_at.as_slice()[x as usize] == searches { continue; }
@@ -229,12 +257,12 @@ impl Cx {
                 let la = fl.atoms.loan.as_slice()[a as usize];
                 if self.met.as_slice()[la as usize] == searches { continue; }
                 self.met.as_mut_slice()[la as usize] = searches;
-                found.push(la);
-                if self.leads.as_slice()[la as usize] && self.holders.as_slice()[la as usize] == 0 { todo.push(la); }
+                self.tmp_found.push(la);
+                if self.leads.as_slice()[la as usize] && self.holders.as_slice()[la as usize] == 0 { self.tmp_todo.push(la); }
             }
         }
-        for i in 0..found.len() {
-            let l = found.as_slice()[i] as usize;
+        for i in 0..self.tmp_found.len() {
+            let l = self.tmp_found.as_slice()[i] as usize;
             if !self.reached.as_slice()[l] {
                 self.reached.as_mut_slice()[l] = true;
                 if self.holders.as_slice()[l] == 0 { self.link(m, l); }
@@ -247,7 +275,7 @@ impl Cx {
                 if self.holders.as_slice()[l] == 0 { self.unlink(m, l); }
             }
         }
-        self.reached_list = found;
+        mem.swap(&mut self.reached_list, &mut self.tmp_found);
     }
 
     fn count(&mut self, m: &mir.Mir, fl: &mir_loans.Flow, t: u32, id: u32) {
@@ -418,7 +446,7 @@ impl Cx {
 
     fn access_in(&mut self, m: &mir.Mir, ek: &bkinds_ext.ExtKinds, fl: &mut mir_loans.Flow, st: &mir_loans.FlowState, blk: u32, stm_i: u32, kind: u8, loc: u32, plo: u32, pn: u32, ty: u32, sa: u32, sb: u32, off: u32, len: u32, node: u32, ex1: u32, ex2: u32, resolving: bool) {
         if self.stale { self.search(m, ek, fl, st); }
-        let mut loans = vec.Vec::<u32>.new();
+        self.tmp_loans.clear();
         for pass in 0..2usize {
             let of_mut = pass == 0;
             if !of_mut && !mir_check_sub.acc_exclusive(kind) { break; }
@@ -430,7 +458,7 @@ impl Cx {
                 let qpn = m.n_pn.as_slice()[lr];
                 let rsv = m.n_flags.as_slice()[lr] & mir.NF_RESOLVED != 0;
                 if l != ex1 && l != ex2 && mir_ext.places_conflict(m, self.b, loc, plo, pn, qloc, qplo, qpn, mir_check_sub.acc_to_ext(kind)) && !(rsv && mir_ext.behind_place(m, self.b, loc, plo, pn, qloc, qplo, qpn)) && !(resolving && mir_ext.behind_place(m, self.b, qloc, qplo, qpn, loc, plo, pn)) {
-                    loans.push(l);
+                    self.tmp_loans.push(l);
                 }
                 l = self.next.as_slice()[l as usize];
             }
@@ -443,22 +471,22 @@ impl Cx {
                 let qplo = m.n_plo.as_slice()[lr];
                 let qpn = m.n_pn.as_slice()[lr];
                 if l != ex1 && l != ex2 && mir_ext.places_conflict(m, self.b, loc, plo, pn, qloc, qplo, qpn, mir_ext.ACC_DEEP_DROP) && !mir_ext.places_conflict(m, self.b, loc, plo, pn, qloc, qplo, qpn, mir_ext.ACC_SHALLOW_WRITE) {
-                    loans.push(l);
+                    self.tmp_loans.push(l);
                 }
             }
         }
-        sort_dedup_u32(&mut loans);
-        let mut kept = vec.Vec::<u32>.with_capacity(loans.len());
-        for i in 0..loans.len() {
-            let l = loans.as_slice()[i];
-            if !mir_check_sub.detached(m, fl, self.b, blk, stm_i, kind, l) { kept.push(l); }
+        sort_dedup_u32(&mut self.tmp_loans);
+        self.tmp_kept.clear();
+        for i in 0..self.tmp_loans.len() {
+            let l = self.tmp_loans.as_slice()[i];
+            if !mir_check_sub.detached(m, fl, self.b, blk, stm_i, kind, l) { self.tmp_kept.push(l); }
         }
         let mut verdict = VER_OK;
         let mut reported = NONE;
-        if kept.len() > 0 {
+        if self.tmp_kept.len() > 0 {
             verdict = VER_E0501;
-            reported = mir_check_sub.pick_loan(m, self.b, self.loan_off.as_slice(), kept.as_slice());
-            self.findings.push_conflict(sa, sb, node, loc, plo, pn, ty, blk, stm_i, kind, kept.as_slice());
+            reported = mir_check_sub.pick_loan(m, self.b, self.loan_off.as_slice(), self.tmp_kept.as_slice());
+            self.findings.push_conflict(sa, sb, node, loc, plo, pn, ty, blk, stm_i, kind, self.tmp_kept.as_slice());
             if off != NONE { self.findings.set_last_byte_span(off, len); }
             self.f_blk.push(blk);
         }
@@ -532,8 +560,8 @@ impl Cx {
                     init_assign_ok = true;
                 }
             }
-            let mut stores = mir_check_sub.Findings.new();
-            mir_check_sub.collect_stores(m, ek, fl, st, self.b, s_abs, &mut stores);
+            if self.tmp_stores.len() > 0 { self.tmp_stores.clear(); }
+            mir_check_sub.collect_stores(m, ek, fl, st, self.b, s_abs, &mut self.tmp_stores);
             self.step_stmt(m, ek, fl, st, s_abs, idx, d_lo, d_hi, dies_sl, born_loc);
             if m.stm.flags.as_slice()[s_abs] & mir.SF_INIT == 0 {
                 if rv != mir.RV_REF && rv != mir.RV_REF_MUT {
@@ -560,10 +588,11 @@ impl Cx {
                     self.f_blk.push(blk);
                 }
             }
-            for ri in 0..stores.len() {
-                self.findings.append_from(&stores, ri);
+            for ri in 0..self.tmp_stores.len() {
+                self.findings.append_from(&self.tmp_stores, ri);
                 self.f_blk.push(blk);
             }
+            if self.tmp_stores.len() > 0 { self.tmp_stores.clear(); }
             return;
         }
         if k == mir.K_ACTIVATE {
@@ -719,6 +748,8 @@ fn check_body_slices(m: &mir.Mir, md: &mir_ext.MirDiag, ek: &bkinds_ext.ExtKinds
         block: 0, block_no: 0, live: col.filled(nt, false), known_at: col.filled(nt, 0u32),
         trace: mir_check_sub.FlowTrace.new(want_flow, grown, false, nl as% u32, nloans as% u32),
         tracing: false, t_was: col.filled(if tracing then nloans else 0usize, 0u8), t_changed: vec.Vec::<u32>.new(),
+        tmp_stores: mir_check_sub.Findings.new(), tmp_found: vec.Vec::<u32>.new(), tmp_todo: vec.Vec::<u32>.new(),
+        tmp_loans: vec.Vec::<u32>.new(), tmp_kept: vec.Vec::<u32>.new(),
         findings: mir_check_sub.Findings.new(), f_blk: vec.Vec::<u32>.new(), accesses: mir_check_sub.DumpAccesses.new(), a_blk: vec.Vec::<u32>.new(),
     };
     let mut st = mir_loans.FlowState.new(nt, nl);

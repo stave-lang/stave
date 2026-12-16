@@ -1,0 +1,19 @@
+//~ CHECK-ONLY
+//~ TARGET gpu-sm86
+// E1201: extern "C" declared or called when targeting gpu-sm86.
+unsafe("test only") extern "C" {
+    fn c_called(x: i32) -> i32;
+    fn c_unused(x: i32) -> i32; //~ ERROR E1201
+}
+
+unsafe("test only") extern "C" fn c_export(x: i32) -> i32 { //~ ERROR E1201
+    return x + 1;
+}
+
+fn helper() -> i32 {
+    return unsafe("test only") c_called(1); //~ ERROR E1201
+}
+
+fn main() -> i32 {
+    return helper();
+}

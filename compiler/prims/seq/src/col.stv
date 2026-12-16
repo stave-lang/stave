@@ -1,6 +1,9 @@
 // Columns: construction and the length rule shared by the other modules.
 import std.debug;
+import std.mem;
 import std.vec;
+
+static IOTA4: [u32; 4] = [0, 1, 2, 3];
 
 // A column of n copies of x, appended a block at a time (a call per element costs more than the
 // copy).
@@ -19,11 +22,26 @@ pub fn filled<T: Copy>(n: usize, x: T) -> vec.Vec<T> {
 // The ids 0..n in order.
 pub fn iota(n: usize) -> vec.Vec<u32> {
     let _ = ids(n);
-    let mut v = filled(n, 0u32);
-    let s = v.as_mut_slice();
-    for i in 0..s.len() {
-        s[i] = i as% u32;
+    let mut v = vec.Vec::<u32>.with_capacity(n);
+    if n == 0 { return v; }
+    {
+        let p = v.spare_ptr();
+        let s = unsafe("n elements are reserved in v and will all be initialized before set_len") mem.slice_mut(&mut v, p, n);
+        let sn = s.len();
+        let step = u32x4.splat(4);
+        let mut cur = u32x4.load(&IOTA4[0..4], 0);
+        let mut i: usize = 0;
+        while i + 4 <= sn {
+            cur.store(s, i);
+            cur = cur +% step;
+            i = i + 4;
+        }
+        while i < sn {
+            s[i] = i as% u32;
+            i = i + 1;
+        }
     }
+    unsafe("all n slots 0..n of v were initialized above") { v.set_len(n); }
     return v;
 }
 

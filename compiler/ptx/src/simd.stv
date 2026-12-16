@@ -1,0 +1,2563 @@
+// Portable scalarized PTX instruction selection for `mask.*` and `vec.*` IR operations.
+//
+// Vectors (`TK_VECTOR`) and masks (`TK_MASK`) are stored in `.local` byte buffers (`regs.AGG`).
+// Every operation lowers lane-by-lane to PTX scalar instructions with exact IEEE float,
+// signed/unsigned int, address-space provenance, element-alignment, and masked-bounds semantics.
+import checks;
+import cx;
+import regs;
+import be.layout;
+import ir.arith;
+import ir.bytes;
+import ir.generated.ir_text_terminals as tk;
+import ir.model;
+import ir.types;
+import ir.vtypes;
+import std.vec;
+
+const NONE: u32 = model.NONE;
+
+struct VShape {
+    is_mask: bool,
+    is_float: bool,
+    is_f64: bool,
+    is_half: bool,
+    signed: bool,
+    w: u32,
+    bits: u32,
+    k: u32,
+    size: u64,
+    al: u64,
+    lane_ty: u32,
+}
+
+impl Copy for VShape {}
+
+fn is_mask_op(op: u16) -> bool {
+    return op >= tk.IR_T_MASK_DOT_ALL && op <= tk.IR_T_MASK_DOT_XOR;
+}
+
+pub fn is_vec_op(op: u16) -> bool {
+    if is_mask_op(op) { return true; }
+    return op >= tk.IR_T_VEC_DOT_ABS && op <= tk.IR_T_VEC_DOT_XOR;
+}
+
+fn shape_of(s: &mut cx.Cx, ty: u32) -> (bool, VShape) {
+    let m = s.m;
+    let empty = VShape.{
+        is_mask: false,
+        is_float: false,
+        is_f64: false,
+        is_half: false,
+        signed: false,
+        w: 0,
+        bits: 0,
+        k: 0,
+        size: 0,
+        al: 1,
+        lane_ty: NONE,
+    };
+    let (vok, lane, lc, vk) = vtypes.vec_shape(m, ty);
+    if vok {
+        let bits = vtypes.lane_bits(lc);
+        let w = bits / 8;
+        let sz = (w as u64) * (vk as u64);
+        let is_fl = lc.k == vtypes.K_FLOAT;
+        return (true, VShape.{
+            is_mask: false,
+            is_float: is_fl,
+            is_f64: is_fl && lc.fmt == vtypes.F64,
+            is_half: is_fl && lc.fmt != vtypes.F32 && lc.fmt != vtypes.F64,
+            signed: lc.k == vtypes.K_INT && lc.signed,
+            w: w,
+            bits: bits,
+            k: vk,
+            size: sz,
+            al: if sz == 0 then 1u64 else sz,
+            lane_ty: lane,
+        });
+    }
+    let (mok, mbits, mk) = vtypes.mask_shape(m, ty);
+    if mok {
+        let w = mbits / 8;
+        let sz = (w as u64) * (mk as u64);
+        return (true, VShape.{
+            is_mask: true,
+            is_float: false,
+            is_f64: false,
+            is_half: false,
+            signed: true,
+            w: w,
+            bits: mbits,
+            k: mk,
+            size: sz,
+            al: if sz == 0 then 1u64 else sz,
+            lane_ty: NONE,
+        });
+    }
+    s.fail("expected vector or mask type");
+    return (false, empty);
+}
+
+fn raw_cls(w: u32) -> vtypes.Cls {
+    return vtypes.Cls.{ k: vtypes.K_INT, bits: w * 8, signed: false, fmt: 0 };
+}
+
+fn raw_rc(w: u32) -> u8 {
+    return if w <= 2 then regs.B16 else if w == 4 then regs.B32 else regs.B64;
+}
+
+fn lane_cls(sh: VShape) -> vtypes.Cls {
+    if sh.is_float {
+        return vtypes.Cls.{
+            k: vtypes.K_FLOAT,
+            bits: 0,
+            signed: false,
+            fmt: if sh.is_f64 then vtypes.F64 else vtypes.F32,
+        };
+    }
+    return vtypes.Cls.{ k: vtypes.K_INT, bits: sh.bits, signed: sh.signed, fmt: 0 };
+}
+
+fn lane_rc(sh: VShape) -> u8 {
+    if sh.is_float {
+        return if sh.is_f64 then regs.F64 else regs.F32;
+    }
+    return raw_rc(sh.w);
+}
+
+fn u64_cls() -> vtypes.Cls {
+    return vtypes.Cls.{ k: vtypes.K_INT, bits: 64, signed: false, fmt: 0 };
+}
+
+fn u32_cls() -> vtypes.Cls {
+    return vtypes.Cls.{ k: vtypes.K_INT, bits: 32, signed: false, fmt: 0 };
+}
+
+fn src_local_or_zero(s: &mut cx.Cx, o: usize) -> (bool, u32) {
+    let ok = s.m.opnd_kind.as_slice()[o];
+    if ok == model.O_VALUE {
+        return (true, s.agg_local(s.m.opnd_id.as_slice()[o]));
+    }
+    if ok == model.O_CONST {
+        let (ck, hi, lo) = s.konst_i128(o);
+        if ck == model.C_INT && hi == 0 && lo == 0 {
+            return (true, cx.NONE);
+        }
+    }
+    s.fail("unsupported vector or mask operand");
+    return (false, cx.NONE);
+}
+
+fn load_local_lane(s: &mut cx.Cx, src_id: u32, off: u64, c: vtypes.Cls, rc: u8) -> u32 {
+    let r = s.r.fresh(rc);
+    if src_id == cx.NONE {
+        s.emit_zero_reg(rc, r);
+        return r;
+    }
+    s.op("ld.local");
+    cx.push_mem(&mut s.out, c);
+    s.out.push(32);
+    s.emit_reg(rc, r);
+    s.sep();
+    s.emit_local_ref(src_id, off);
+    s.end();
+    return r;
+}
+
+fn store_local_lane(s: &mut cx.Cx, dst_id: u32, off: u64, c: vtypes.Cls, rc: u8, reg: u32) {
+    s.op("st.local");
+    cx.push_mem(&mut s.out, c);
+    s.out.push(32);
+    s.emit_local_ref(dst_id, off);
+    s.sep();
+    s.emit_reg(rc, reg);
+    s.end();
+}
+
+fn store_mask_lane(s: &mut cx.Cx, dst_id: u32, j: u32, w: u32, p: u32) {
+    let rc = raw_rc(w);
+    let c = raw_cls(w);
+    let tmp = s.r.fresh(rc);
+    s.op("selp");
+    bytes.push_str(&mut s.out, regs.reg_type(rc));
+    s.out.push(32);
+    s.emit_reg(rc, tmp);
+    bytes.push_str(&mut s.out, if w == 1 then ", 255, 0, " else ", -1, 0, ");
+    s.emit_reg(regs.PRED, p);
+    s.end();
+    store_local_lane(s, dst_id, (j as u64) * (w as u64), c, rc, tmp);
+}
+
+fn mask_lane_pred(s: &mut cx.Cx, src_id: u32, j: u32, mw: u32) -> u32 {
+    let p = s.r.fresh(regs.PRED);
+    if src_id == cx.NONE {
+        s.op("setp.ne.u32 ");
+        s.emit_reg(regs.PRED, p);
+        bytes.push_str(&mut s.out, ", 0, 0");
+        s.end();
+        return p;
+    }
+    let u8c = raw_cls(1);
+    let b = load_local_lane(s, src_id, (j as u64) * (mw as u64), u8c, regs.B16);
+    s.op("setp.ne.u16 ");
+    s.emit_reg(regs.PRED, p);
+    s.sep();
+    s.emit_reg(regs.B16, b);
+    bytes.push_str(&mut s.out, ", 0");
+    s.end();
+    return p;
+}
+
+fn pack_mask_u64(s: &mut cx.Cx, m_o: usize, ms: VShape) -> u32 {
+    let (ok, src_id) = src_local_or_zero(s, m_o);
+    let bits = s.r.fresh(regs.B64);
+    s.emit_zero_reg(regs.B64, bits);
+    if !ok || src_id == cx.NONE { return bits; }
+    let u8c = raw_cls(1);
+    for j in 0..ms.k {
+        let b = load_local_lane(s, src_id, (j as u64) * (ms.w as u64), u8c, regs.B16);
+        let p = s.r.fresh(regs.PRED);
+        s.op("setp.ne.u16 ");
+        s.emit_reg(regs.PRED, p);
+        s.sep();
+        s.emit_reg(regs.B16, b);
+        bytes.push_str(&mut s.out, ", 0");
+        s.end();
+        let bit = s.r.fresh(regs.B64);
+        s.op("selp.b64 ");
+        s.emit_reg(regs.B64, bit);
+        s.sep();
+        cx.push_int(&mut s.out, u64_cls(), 1u64 << (j as u64));
+        bytes.push_str(&mut s.out, ", 0, ");
+        s.emit_reg(regs.PRED, p);
+        s.end();
+        s.op("or.b64 ");
+        s.emit_reg(regs.B64, bits);
+        s.sep();
+        s.emit_reg(regs.B64, bits);
+        s.sep();
+        s.emit_reg(regs.B64, bit);
+        s.end();
+    }
+    return bits;
+}
+
+fn emit_fill_all1(s: &mut cx.Cx, dst_id: u32, sz: u64, al: u64) {
+    let mut off: u64 = 0;
+    while off < sz {
+        let w = cx.copy_step(sz - off, off, al);
+        let wrc = cx.width_reg(w);
+        let tmp = s.r.fresh(wrc);
+        s.op("mov");
+        bytes.push_str(&mut s.out, regs.reg_type(wrc));
+        s.out.push(32);
+        s.emit_reg(wrc, tmp);
+        bytes.push_str(&mut s.out, if w == 1 then ", 255" else ", -1");
+        s.end();
+        s.op("st.local");
+        cx.push_uwidth(&mut s.out, w);
+        s.out.push(32);
+        s.emit_local_ref(dst_id, off);
+        s.sep();
+        s.emit_reg(wrc, tmp);
+        s.end();
+        off = off + w;
+    }
+}
+
+fn emit_bitwise_mem(s: &mut cx.Cx, op: u16, sh: VShape, res: u32, ol: usize) {
+    let dst_id = s.agg_local(res);
+    if dst_id == cx.NONE { return; }
+    let is_not = op == tk.IR_T_MASK_DOT_NOT || op == tk.IR_T_VEC_DOT_NOT;
+    let is_andnot = op == tk.IR_T_VEC_DOT_ANDNOT;
+    let (ok_a, a_id) = src_local_or_zero(s, ol);
+    if !ok_a { return; }
+    let mut b_id = cx.NONE;
+    if !is_not {
+        let (ok_b, bid) = src_local_or_zero(s, ol + 1);
+        if !ok_b { return; }
+        b_id = bid;
+    }
+    let mn = if is_not then "not"
+        else if is_andnot || op == tk.IR_T_MASK_DOT_AND || op == tk.IR_T_VEC_DOT_AND then "and"
+        else if op == tk.IR_T_MASK_DOT_OR || op == tk.IR_T_VEC_DOT_OR then "or"
+        else "xor";
+    let mut off: u64 = 0;
+    while off < sh.size {
+        let w = cx.copy_step(sh.size - off, off, sh.al);
+        let wrc = cx.width_reg(w);
+        let wc = raw_cls(w as% u32);
+        let ra = load_local_lane(s, a_id, off, wc, wrc);
+        let rd = s.r.fresh(wrc);
+        if is_not {
+            s.op("not");
+            bytes.push_str(&mut s.out, regs.reg_type(wrc));
+            s.out.push(32);
+            s.emit_reg(wrc, rd);
+            s.sep();
+            s.emit_reg(wrc, ra);
+            s.end();
+        } else {
+            let mut rb = load_local_lane(s, b_id, off, wc, wrc);
+            if is_andnot {
+                let nb = s.r.fresh(wrc);
+                s.op("not");
+                bytes.push_str(&mut s.out, regs.reg_type(wrc));
+                s.out.push(32);
+                s.emit_reg(wrc, nb);
+                s.sep();
+                s.emit_reg(wrc, rb);
+                s.end();
+                rb = nb;
+            }
+            s.op(mn);
+            bytes.push_str(&mut s.out, regs.reg_type(wrc));
+            s.out.push(32);
+            s.emit_reg(wrc, rd);
+            s.sep();
+            s.emit_reg(wrc, ra);
+            s.sep();
+            s.emit_reg(wrc, rb);
+            s.end();
+        }
+        store_local_lane(s, dst_id, off, wc, wrc, rd);
+        off = off + w;
+    }
+}
+
+fn emit_mask_op(s: &mut cx.Cx, op: u16, ty: u32, res: u32, ol: usize) {
+    if op == tk.IR_T_MASK_DOT_TO_BITS {
+        let mt = s.oty(ol);
+        let (ok, ms) = shape_of(s, mt);
+        if !ok { return; }
+        let bits = pack_mask_u64(s, ol, ms);
+        let c = vtypes.classify(s.m, ty);
+        let rc = s.r.cls.as_slice()[res as usize];
+        let d = s.r.num.as_slice()[res as usize];
+        if rc == regs.B64 {
+            s.op("mov.b64 ");
+            s.emit_reg(regs.B64, d);
+            s.sep();
+            s.emit_reg(regs.B64, bits);
+            s.end();
+            return;
+        }
+        s.op("cvt");
+        cx.push_arith(&mut s.out, c);
+        bytes.push_str(&mut s.out, ".u64 ");
+        s.emit_reg(rc, d);
+        s.sep();
+        s.emit_reg(regs.B64, bits);
+        s.end();
+        s.renorm(c, d);
+        return;
+    }
+    let (ok, ds) = shape_of(s, ty);
+    if !ok { return; }
+    let dst_id = s.agg_local(res);
+    if dst_id == cx.NONE { return; }
+
+    if op == tk.IR_T_MASK_DOT_NONE {
+        s.zero_local(dst_id, ds.size, ds.al);
+        return;
+    }
+    if op == tk.IR_T_MASK_DOT_ALL {
+        emit_fill_all1(s, dst_id, ds.size, ds.al);
+        return;
+    }
+    if op == tk.IR_T_MASK_DOT_FIRST_N {
+        let n64 = s.widen_index_to_u64(ol);
+        let u64c = u64_cls();
+        for j in 0..ds.k {
+            let p = s.r.fresh(regs.PRED);
+            s.op("setp.gt.u64 ");
+            s.emit_reg(regs.PRED, p);
+            s.sep();
+            s.emit_reg(regs.B64, n64);
+            s.sep();
+            cx.push_int(&mut s.out, u64c, j as u64);
+            s.end();
+            store_mask_lane(s, dst_id, j, ds.w, p);
+        }
+        return;
+    }
+    if op == tk.IR_T_MASK_DOT_TO_VEC {
+        let (ok_src, src_id) = src_local_or_zero(s, ol);
+        if !ok_src { return; }
+        if src_id == cx.NONE {
+            s.zero_local(dst_id, ds.size, ds.al);
+        } else if src_id != dst_id {
+            s.copy_local_local(dst_id, 0, src_id, 0, ds.size, ds.al);
+        }
+        return;
+    }
+    if op == tk.IR_T_MASK_DOT_REWIDEN {
+        let mt = s.oty(ol);
+        let (ok2, ms) = shape_of(s, mt);
+        if !ok2 { return; }
+        let (ok_src, src_id) = src_local_or_zero(s, ol);
+        if !ok_src { return; }
+        for j in 0..ds.k {
+            let p = mask_lane_pred(s, src_id, j, ms.w);
+            store_mask_lane(s, dst_id, j, ds.w, p);
+        }
+        return;
+    }
+    if op == tk.IR_T_MASK_DOT_SELECT {
+        let mt = s.oty(ol);
+        let (ok2, ms) = shape_of(s, mt);
+        if !ok2 { return; }
+        let (ok_m, m_id) = src_local_or_zero(s, ol);
+        let (ok_a, a_id) = src_local_or_zero(s, ol + 1);
+        let (ok_b, b_id) = src_local_or_zero(s, ol + 2);
+        if !ok_m || !ok_a || !ok_b { return; }
+        let wc = raw_cls(ds.w);
+        let wrc = raw_rc(ds.w);
+        for j in 0..ds.k {
+            let off = (j as u64) * (ds.w as u64);
+            let p = mask_lane_pred(s, m_id, j, ms.w);
+            let ra = load_local_lane(s, a_id, off, wc, wrc);
+            let rb = load_local_lane(s, b_id, off, wc, wrc);
+            let rd = s.r.fresh(wrc);
+            s.ptx_selp(wrc, rd, ra, rb, p);
+            store_local_lane(s, dst_id, off, wc, wrc, rd);
+        }
+        return;
+    }
+    emit_bitwise_mem(s, op, ds, res, ol);
+}
+
+fn emit_vec_splat(s: &mut cx.Cx, ty: u32, res: u32, ol: usize) {
+    let (ok, sh) = shape_of(s, ty);
+    if !ok { return; }
+    let dst_id = s.agg_local(res);
+    if dst_id == cx.NONE { return; }
+    let lc = if sh.is_half then raw_cls(2) else lane_cls(sh);
+    let lrc = if sh.is_half then regs.B16 else lane_rc(sh);
+    let mut val: u32 = 0;
+    if sh.is_half {
+        let (_, bits) = s.konst(ol);
+        if s.m.opnd_kind.as_slice()[ol] == model.O_VALUE {
+            s.fail("f16/bf16 splat value has no PTX register");
+            return;
+        }
+        val = s.r.fresh(regs.B16);
+        s.op("mov.b16 ");
+        s.emit_reg(regs.B16, val);
+        s.sep();
+        cx.push_int(&mut s.out, lc, bits);
+        s.end();
+    } else {
+        val = s.reg_of(ol, lc, lrc);
+    }
+    for j in 0..sh.k {
+        store_local_lane(s, dst_id, (j as u64) * (sh.w as u64), lc, lrc, val);
+    }
+}
+
+fn emit_vec_bin_float(s: &mut cx.Cx, op: u16, ty: u32, res: u32, ol: usize) {
+    let (ok, sh) = shape_of(s, ty);
+    if !ok { return; }
+    if sh.is_half {
+        s.fail("f16/bf16 vector op has no PTX lowering");
+        return;
+    }
+    let dst_id = s.agg_local(res);
+    let (ok_a, a_id) = src_local_or_zero(s, ol);
+    let (ok_b, b_id) = src_local_or_zero(s, ol + 1);
+    if !ok_a || !ok_b || dst_id == cx.NONE { return; }
+    let lc = lane_cls(sh);
+    let lrc = lane_rc(sh);
+    let mn = if op == tk.IR_T_VEC_DOT_ADD then "add.rn"
+        else if op == tk.IR_T_VEC_DOT_SUB then "sub.rn"
+        else if op == tk.IR_T_VEC_DOT_MUL then "mul.rn"
+        else "div.rn";
+    for j in 0..sh.k {
+        let off = (j as u64) * (sh.w as u64);
+        let ra = load_local_lane(s, a_id, off, lc, lrc);
+        let rb = load_local_lane(s, b_id, off, lc, lrc);
+        let rd = s.r.fresh(lrc);
+        if op == tk.IR_T_VEC_DOT_COPYSIGN {
+            s.float_copysign_regs(lrc, rd, ra, rb);
+        } else {
+            s.op(mn);
+            cx.push_arith(&mut s.out, lc);
+            s.out.push(32);
+            s.emit_reg(lrc, rd);
+            s.sep();
+            s.emit_reg(lrc, ra);
+            s.sep();
+            s.emit_reg(lrc, rb);
+            s.end();
+        }
+        store_local_lane(s, dst_id, off, lc, lrc, rd);
+    }
+}
+
+fn emit_vec_fma(s: &mut cx.Cx, ty: u32, res: u32, ol: usize) {
+    let (ok, sh) = shape_of(s, ty);
+    if !ok { return; }
+    if sh.is_half {
+        s.fail("f16/bf16 fma has no PTX lowering");
+        return;
+    }
+    let dst_id = s.agg_local(res);
+    let (ok_a, a_id) = src_local_or_zero(s, ol);
+    let (ok_b, b_id) = src_local_or_zero(s, ol + 1);
+    let (ok_c, c_id) = src_local_or_zero(s, ol + 2);
+    if !ok_a || !ok_b || !ok_c || dst_id == cx.NONE { return; }
+    let lc = lane_cls(sh);
+    let lrc = lane_rc(sh);
+    for j in 0..sh.k {
+        let off = (j as u64) * (sh.w as u64);
+        let ra = load_local_lane(s, a_id, off, lc, lrc);
+        let rb = load_local_lane(s, b_id, off, lc, lrc);
+        let rc_reg = load_local_lane(s, c_id, off, lc, lrc);
+        let rd = s.r.fresh(lrc);
+        s.op("fma.rn");
+        cx.push_arith(&mut s.out, lc);
+        s.out.push(32);
+        s.emit_reg(lrc, rd);
+        s.sep();
+        s.emit_reg(lrc, ra);
+        s.sep();
+        s.emit_reg(lrc, rb);
+        s.sep();
+        s.emit_reg(lrc, rc_reg);
+        s.end();
+        store_local_lane(s, dst_id, off, lc, lrc, rd);
+    }
+}
+
+fn emit_vec_minmax(s: &mut cx.Cx, op: u16, ty: u32, res: u32, ol: usize) {
+    let (ok, sh) = shape_of(s, ty);
+    if !ok { return; }
+    if sh.is_half {
+        s.fail("f16/bf16 min/max has no PTX lowering");
+        return;
+    }
+    let dst_id = s.agg_local(res);
+    let (ok_a, a_id) = src_local_or_zero(s, ol);
+    let (ok_b, b_id) = src_local_or_zero(s, ol + 1);
+    if !ok_a || !ok_b || dst_id == cx.NONE { return; }
+    let lc = lane_cls(sh);
+    let lrc = lane_rc(sh);
+    let is_min = op == tk.IR_T_VEC_DOT_MIN || op == tk.IR_T_VEC_DOT_MIN_NUM || op == tk.IR_T_VEC_DOT_MIN_X86;
+    let is_num = op == tk.IR_T_VEC_DOT_MIN_NUM || op == tk.IR_T_VEC_DOT_MAX_NUM;
+    let is_x86 = op == tk.IR_T_VEC_DOT_MIN_X86 || op == tk.IR_T_VEC_DOT_MAX_X86;
+    for j in 0..sh.k {
+        let off = (j as u64) * (sh.w as u64);
+        let ra = load_local_lane(s, a_id, off, lc, lrc);
+        let rb = load_local_lane(s, b_id, off, lc, lrc);
+        let rd = s.r.fresh(lrc);
+        if sh.is_float {
+            if is_x86 {
+                let p = s.r.fresh(regs.PRED);
+                s.ptx_setp(if is_min then "setp.lt" else "setp.gt", lc, lrc, p, ra, rb);
+                s.ptx_selp(lrc, rd, ra, rb, p);
+            } else {
+                s.float_minmax_regs(is_min, is_num, lc, lrc, rd, ra, rb);
+            }
+        } else {
+            s.op(if is_min then "min" else "max");
+            cx.push_arith(&mut s.out, lc);
+            s.out.push(32);
+            s.emit_reg(lrc, rd);
+            s.sep();
+            s.emit_reg(lrc, ra);
+            s.sep();
+            s.emit_reg(lrc, rb);
+            s.end();
+        }
+        store_local_lane(s, dst_id, off, lc, lrc, rd);
+    }
+}
+
+fn emit_vec_bin_int(s: &mut cx.Cx, ins: usize, op: u16, ty: u32, res: u32, ol: usize) {
+    let (ok, sh) = shape_of(s, ty);
+    if !ok { return; }
+    if op == tk.IR_T_VEC_DOT_AND || op == tk.IR_T_VEC_DOT_OR || op == tk.IR_T_VEC_DOT_XOR || op == tk.IR_T_VEC_DOT_ANDNOT {
+        emit_bitwise_mem(s, op, sh, res, ol);
+        return;
+    }
+    let dst_id = s.agg_local(res);
+    let (ok_a, a_id) = src_local_or_zero(s, ol);
+    if !ok_a || dst_id == cx.NONE { return; }
+    let is_div_const = op == tk.IR_T_VEC_DOT_DIV_CONST;
+    let mut div_k: u64 = 0;
+    let mut b_id = cx.NONE;
+    if is_div_const {
+        let (kc, _, klo) = s.konst_i128(ol + 1);
+        if kc != model.C_INT {
+            s.fail("div_const requires constant divisor");
+            return;
+        }
+        let it = arith.IntTy.new(sh.bits as% u8, sh.signed);
+        div_k = it.norm(klo);
+        if div_k == 0 {
+            s.zero_local(dst_id, sh.size, sh.al);
+            checks.jump_fail(s, ins, checks.CK_DIVZERO);
+            return;
+        }
+    } else {
+        let (ok_b, bid) = src_local_or_zero(s, ol + 1);
+        if !ok_b { return; }
+        b_id = bid;
+    }
+
+    let lc = lane_cls(sh);
+    let lrc = lane_rc(sh);
+    let min_val = arith.IntTy.new(sh.bits as% u8, true).min().lo;
+    let all_ones: u64 = 0xffff_ffff_ffff_ffff;
+    for j in 0..sh.k {
+        let off = (j as u64) * (sh.w as u64);
+        let ra = load_local_lane(s, a_id, off, lc, lrc);
+        let rd = s.r.fresh(lrc);
+        if is_div_const {
+            let rb = s.r.fresh(lrc);
+            s.op("mov");
+            bytes.push_str(&mut s.out, regs.reg_type(lrc));
+            s.out.push(32);
+            s.emit_reg(lrc, rb);
+            s.sep();
+            cx.push_int(&mut s.out, lc, div_k);
+            s.end();
+            if sh.signed && div_k == all_ones {
+                let p_ov = s.r.fresh(regs.PRED);
+                s.op("setp.eq");
+                cx.push_arith(&mut s.out, lc);
+                s.out.push(32);
+                s.emit_reg(regs.PRED, p_ov);
+                s.sep();
+                s.emit_reg(lrc, ra);
+                s.sep();
+                cx.push_int(&mut s.out, lc, min_val);
+                s.end();
+                checks.branch_fail_if(s, p_ov, ins, checks.CK_OVERFLOW);
+            }
+            s.op("div");
+            cx.push_arith(&mut s.out, lc);
+            s.out.push(32);
+            s.emit_reg(lrc, rd);
+            s.sep();
+            s.emit_reg(lrc, ra);
+            s.sep();
+            s.emit_reg(lrc, rb);
+            s.end();
+            store_local_lane(s, dst_id, off, lc, lrc, rd);
+            continue;
+        }
+        let rb = load_local_lane(s, b_id, off, lc, lrc);
+        if op == tk.IR_T_VEC_DOT_ADD_DOT_WRAP || op == tk.IR_T_VEC_DOT_SUB_DOT_WRAP || op == tk.IR_T_VEC_DOT_MUL_DOT_WRAP {
+            s.op(if op == tk.IR_T_VEC_DOT_ADD_DOT_WRAP then "add" else if op == tk.IR_T_VEC_DOT_SUB_DOT_WRAP then "sub" else "mul.lo");
+            cx.push_arith(&mut s.out, lc);
+            s.out.push(32);
+            s.emit_reg(lrc, rd);
+            s.sep();
+            s.emit_reg(lrc, ra);
+            s.sep();
+            s.emit_reg(lrc, rb);
+            s.end();
+        } else if op == tk.IR_T_VEC_DOT_ADD_DOT_SAT || op == tk.IR_T_VEC_DOT_SUB_DOT_SAT || op == tk.IR_T_VEC_DOT_MUL_DOT_SAT {
+            let kind: u8 = if op == tk.IR_T_VEC_DOT_ADD_DOT_SAT then 0 else if op == tk.IR_T_VEC_DOT_SUB_DOT_SAT then 1 else 2;
+            s.sat_arith_regs(kind, lc, lrc, rd, ra, rb);
+        } else if op == tk.IR_T_VEC_DOT_DIV_LANES {
+            let p_z = s.r.fresh(regs.PRED);
+            let ucls = vtypes.Cls.{ k: vtypes.K_INT, bits: sh.bits, signed: false, fmt: 0 };
+            s.op("setp.eq");
+            cx.push_arith(&mut s.out, ucls);
+            s.out.push(32);
+            s.emit_reg(regs.PRED, p_z);
+            s.sep();
+            s.emit_reg(lrc, rb);
+            bytes.push_str(&mut s.out, ", 0");
+            s.end();
+            checks.branch_fail_if(s, p_z, ins, checks.CK_DIVZERO);
+            if sh.signed {
+                let p_ov = s.r.fresh(regs.PRED);
+                let p_n1 = s.r.fresh(regs.PRED);
+                s.op("setp.eq");
+                cx.push_arith(&mut s.out, lc);
+                s.out.push(32);
+                s.emit_reg(regs.PRED, p_ov);
+                s.sep();
+                s.emit_reg(lrc, ra);
+                s.sep();
+                cx.push_int(&mut s.out, lc, min_val);
+                s.end();
+                s.op("setp.eq");
+                cx.push_arith(&mut s.out, lc);
+                s.out.push(32);
+                s.emit_reg(regs.PRED, p_n1);
+                s.sep();
+                s.emit_reg(lrc, rb);
+                s.sep();
+                cx.push_int(&mut s.out, lc, all_ones);
+                s.end();
+                s.pred3("and.pred ", p_ov, p_ov, p_n1);
+                checks.branch_fail_if(s, p_ov, ins, checks.CK_OVERFLOW);
+            }
+            s.op("div");
+            cx.push_arith(&mut s.out, lc);
+            s.out.push(32);
+            s.emit_reg(lrc, rd);
+            s.sep();
+            s.emit_reg(lrc, ra);
+            s.sep();
+            s.emit_reg(lrc, rb);
+            s.end();
+        } else if sh.bits == 8 {
+            let tmp = s.r.fresh(regs.B16);
+            s.op("mul.lo");
+            cx.push_arith(&mut s.out, lc);
+            s.out.push(32);
+            s.emit_reg(regs.B16, tmp);
+            s.sep();
+            s.emit_reg(regs.B16, ra);
+            s.sep();
+            s.emit_reg(regs.B16, rb);
+            s.end();
+            s.op("shr");
+            cx.push_arith(&mut s.out, lc);
+            s.out.push(32);
+            s.emit_reg(regs.B16, rd);
+            s.sep();
+            s.emit_reg(regs.B16, tmp);
+            bytes.push_str(&mut s.out, ", 8");
+            s.end();
+        } else {
+            s.op("mul.hi");
+            cx.push_arith(&mut s.out, lc);
+            s.out.push(32);
+            s.emit_reg(lrc, rd);
+            s.sep();
+            s.emit_reg(lrc, ra);
+            s.sep();
+            s.emit_reg(lrc, rb);
+            s.end();
+        }
+        store_local_lane(s, dst_id, off, lc, lrc, rd);
+    }
+}
+
+fn option_layout(s: &mut cx.Cx, rt: u32) -> (bool, u32, u32, u64, u32) {
+    let sh = vtypes.shape_rows(s.m);
+    let (ok, vars) = vtypes.enum_variants(s.m, sh.as_slice(), rt);
+    if !ok || vars.len() != 2 {
+        s.fail("expected Option enum");
+        return (false, 0, 0, 0, NONE);
+    }
+    let vf0 = s.m.var_fields.row(vars[0] as usize);
+    let vf1 = s.m.var_fields.row(vars[1] as usize);
+    let none_var: u32 = if vf0.len() == 0 then 0 else 1;
+    let some_var: u32 = 1 - none_var;
+    let pty = if vf0.len() == 1 then vf0[0] else vf1[0];
+    match s.l.variant_offs(rt, some_var) {
+        Option.Some(os) => {
+            if os.len() == 1 { return (true, none_var, some_var, os[0], pty); }
+        }
+        Option.None => {}
+    }
+    s.fail("Option missing payload offset");
+    return (false, 0, 0, 0, NONE);
+}
+
+fn emit_option_tag(s: &mut cx.Cx, dst_id: u32, some_var: u32, none_var: u32, p_ok: u32) {
+    let tag_r = s.r.fresh(regs.B32);
+    s.op("selp.b32 ");
+    s.emit_reg(regs.B32, tag_r);
+    s.sep();
+    bytes.push_u32(&mut s.out, some_var);
+    s.sep();
+    bytes.push_u32(&mut s.out, none_var);
+    s.sep();
+    s.emit_reg(regs.PRED, p_ok);
+    s.end();
+    s.op("st.local.u32 ");
+    s.emit_local_ref(dst_id, 0);
+    s.sep();
+    s.emit_reg(regs.B32, tag_r);
+    s.end();
+}
+
+fn emit_pred_true(s: &mut cx.Cx) -> u32 {
+    let p = s.r.fresh(regs.PRED);
+    s.op("setp.eq.u32 ");
+    s.emit_reg(regs.PRED, p);
+    bytes.push_str(&mut s.out, ", 0, 0");
+    s.end();
+    return p;
+}
+
+fn emit_vec_checked(s: &mut cx.Cx, op: u16, rt: u32, res: u32, ol: usize) {
+    let (ok_o, none_var, some_var, pay_off, pty) = option_layout(s, rt);
+    if !ok_o { return; }
+    let (ok_s, sh) = shape_of(s, pty);
+    if !ok_s { return; }
+    let dst_id = s.agg_local(res);
+    if dst_id == cx.NONE { return; }
+    let (ok_a, a_id) = src_local_or_zero(s, ol);
+    let (ok_b, b_id) = src_local_or_zero(s, ol + 1);
+    if !ok_a || !ok_b { return; }
+    s.zero_local(dst_id, s.l.size(rt), s.l.alignment(rt));
+    let lc = lane_cls(sh);
+    let lrc = lane_rc(sh);
+    let p_all = emit_pred_true(s);
+    let kind: u8 = if op == tk.IR_T_VEC_DOT_CHECKED_ADD then 0 else if op == tk.IR_T_VEC_DOT_CHECKED_SUB then 1 else 2;
+    let it = arith.IntTy.new(sh.bits as% u8, sh.signed);
+
+    for j in 0..sh.k {
+        let off = (j as u64) * (sh.w as u64);
+        let ra = load_local_lane(s, a_id, off, lc, lrc);
+        let rb = load_local_lane(s, b_id, off, lc, lrc);
+        let rd = s.r.fresh(lrc);
+        let p_ov = s.r.fresh(regs.PRED);
+        s.op(if kind == 0 then "add" else if kind == 1 then "sub" else "mul.lo");
+        cx.push_arith(&mut s.out, lc);
+        s.out.push(32);
+        s.emit_reg(lrc, rd);
+        s.sep();
+        s.emit_reg(lrc, ra);
+        s.sep();
+        s.emit_reg(lrc, rb);
+        s.end();
+
+        if sh.bits == 8 {
+            if !sh.signed && kind == 1 {
+                s.ptx_setp("setp.lt", lc, lrc, p_ov, ra, rb);
+            } else if sh.signed {
+                let chk = s.r.fresh(regs.B16);
+                s.op("cvt.s16.s8 ");
+                s.emit_reg(regs.B16, chk);
+                s.sep();
+                s.emit_reg(regs.B16, rd);
+                s.end();
+                s.ptx_setp("setp.ne", vtypes.Cls.{ k: vtypes.K_INT, bits: 16, signed: false, fmt: 0 }, regs.B16, p_ov, chk, rd);
+            } else {
+                s.op("setp.gt.u16 ");
+                s.emit_reg(regs.PRED, p_ov);
+                s.sep();
+                s.emit_reg(regs.B16, rd);
+                bytes.push_str(&mut s.out, ", 255");
+                s.end();
+            }
+        } else if !sh.signed {
+            if kind == 0 {
+                s.ptx_setp("setp.lt", lc, lrc, p_ov, rd, ra);
+            } else if kind == 1 {
+                s.ptx_setp("setp.lt", lc, lrc, p_ov, ra, rb);
+            } else {
+                let hi = s.r.fresh(lrc);
+                s.op("mul.hi");
+                cx.push_arith(&mut s.out, lc);
+                s.out.push(32);
+                s.emit_reg(lrc, hi);
+                s.sep();
+                s.emit_reg(lrc, ra);
+                s.sep();
+                s.emit_reg(lrc, rb);
+                s.end();
+                s.op("setp.ne");
+                cx.push_arith(&mut s.out, lc);
+                s.out.push(32);
+                s.emit_reg(regs.PRED, p_ov);
+                s.sep();
+                s.emit_reg(lrc, hi);
+                bytes.push_str(&mut s.out, ", 0");
+                s.end();
+            }
+        } else if kind == 2 {
+            let hi = s.r.fresh(lrc);
+            let sgn = s.r.fresh(lrc);
+            s.op("mul.hi");
+            cx.push_arith(&mut s.out, lc);
+            s.out.push(32);
+            s.emit_reg(lrc, hi);
+            s.sep();
+            s.emit_reg(lrc, ra);
+            s.sep();
+            s.emit_reg(lrc, rb);
+            s.end();
+            s.op("shr");
+            cx.push_arith(&mut s.out, lc);
+            s.out.push(32);
+            s.emit_reg(lrc, sgn);
+            s.sep();
+            s.emit_reg(lrc, rd);
+            s.sep();
+            bytes.push_u32(&mut s.out, sh.bits - 1);
+            s.end();
+            s.ptx_setp("setp.ne", lc, lrc, p_ov, hi, sgn);
+        } else {
+            let bt = regs.reg_type(lrc);
+            let t1 = s.r.fresh(lrc);
+            let t2 = s.r.fresh(lrc);
+            s.op("xor");
+            bytes.push_str(&mut s.out, bt);
+            s.out.push(32);
+            s.emit_reg(lrc, t1);
+            s.sep();
+            s.emit_reg(lrc, ra);
+            s.sep();
+            s.emit_reg(lrc, if kind == 1 then rb else rd);
+            s.end();
+            s.op("xor");
+            bytes.push_str(&mut s.out, bt);
+            s.out.push(32);
+            s.emit_reg(lrc, t2);
+            s.sep();
+            s.emit_reg(lrc, if kind == 1 then ra else rb);
+            s.sep();
+            s.emit_reg(lrc, rd);
+            s.end();
+            s.op("and");
+            bytes.push_str(&mut s.out, bt);
+            s.out.push(32);
+            s.emit_reg(lrc, t1);
+            s.sep();
+            s.emit_reg(lrc, t1);
+            s.sep();
+            s.emit_reg(lrc, t2);
+            s.end();
+            s.op("setp.lt");
+            cx.push_arith(&mut s.out, lc);
+            s.out.push(32);
+            s.emit_reg(regs.PRED, p_ov);
+            s.sep();
+            s.emit_reg(lrc, t1);
+            bytes.push_str(&mut s.out, ", 0");
+            s.end();
+        }
+        let _ = it;
+        let p_ok = s.r.fresh(regs.PRED);
+        s.pred3("not.pred ", p_ok, p_ov, cx.NONE);
+        s.pred3("and.pred ", p_all, p_all, p_ok);
+        store_local_lane(s, dst_id, pay_off + off, lc, lrc, rd);
+    }
+    emit_option_tag(s, dst_id, some_var, none_var, p_all);
+}
+
+fn emit_vec_unary(s: &mut cx.Cx, ins: usize, op: u16, ty: u32, res: u32, ol: usize) {
+    let (ok, sh) = shape_of(s, ty);
+    if !ok { return; }
+    if op == tk.IR_T_VEC_DOT_NOT {
+        emit_bitwise_mem(s, op, sh, res, ol);
+        return;
+    }
+    if sh.is_half {
+        s.fail("f16/bf16 vector op has no PTX lowering");
+        return;
+    }
+    let dst_id = s.agg_local(res);
+    let (ok_a, a_id) = src_local_or_zero(s, ol);
+    if !ok_a || dst_id == cx.NONE { return; }
+    if (op == tk.IR_T_VEC_DOT_ABS || op == tk.IR_T_VEC_DOT_ABS_WRAP) && !sh.is_float && !sh.signed {
+        if a_id == cx.NONE {
+            s.zero_local(dst_id, sh.size, sh.al);
+        } else if a_id != dst_id {
+            s.copy_local_local(dst_id, 0, a_id, 0, sh.size, sh.al);
+        }
+        return;
+    }
+    let lc = lane_cls(sh);
+    let lrc = lane_rc(sh);
+    let min_val = arith.IntTy.new(sh.bits as% u8, true).min().lo;
+    for j in 0..sh.k {
+        let off = (j as u64) * (sh.w as u64);
+        let ra = load_local_lane(s, a_id, off, lc, lrc);
+        let rd = s.r.fresh(lrc);
+        if sh.is_float {
+            if op == tk.IR_T_VEC_DOT_NEG {
+                s.float_neg_reg(lrc, rd, ra);
+            } else if op == tk.IR_T_VEC_DOT_ABS {
+                s.float_abs_reg(lrc, rd, ra);
+            } else if op == tk.IR_T_VEC_DOT_SQRT {
+                s.op("sqrt.rn");
+                cx.push_arith(&mut s.out, lc);
+                s.out.push(32);
+                s.emit_reg(lrc, rd);
+                s.sep();
+                s.emit_reg(lrc, ra);
+                s.end();
+            } else {
+                let mode = if op == tk.IR_T_VEC_DOT_FLOOR then "cvt.rmi"
+                    else if op == tk.IR_T_VEC_DOT_CEIL then "cvt.rpi"
+                    else if op == tk.IR_T_VEC_DOT_ROUND then "cvt.rni"
+                    else "cvt.rzi";
+                s.op(mode);
+                cx.push_arith(&mut s.out, lc);
+                cx.push_arith(&mut s.out, lc);
+                s.out.push(32);
+                s.emit_reg(lrc, rd);
+                s.sep();
+                s.emit_reg(lrc, ra);
+                s.end();
+            }
+        } else if op == tk.IR_T_VEC_DOT_POPCOUNT || op == tk.IR_T_VEC_DOT_CLZ {
+            s.bitcount_reg(if op == tk.IR_T_VEC_DOT_POPCOUNT then 0u8 else 1u8, lc, lrc, rd, ra);
+        } else {
+            if (op == tk.IR_T_VEC_DOT_ABS || op == tk.IR_T_VEC_DOT_NEG) && sh.signed {
+                let p_ov = s.r.fresh(regs.PRED);
+                s.op("setp.eq");
+                cx.push_arith(&mut s.out, lc);
+                s.out.push(32);
+                s.emit_reg(regs.PRED, p_ov);
+                s.sep();
+                s.emit_reg(lrc, ra);
+                s.sep();
+                cx.push_int(&mut s.out, lc, min_val);
+                s.end();
+                checks.branch_fail_if(s, p_ov, ins, checks.CK_OVERFLOW);
+            }
+            s.op(if op == tk.IR_T_VEC_DOT_NEG then "neg" else "abs");
+            cx.push_arith(&mut s.out, lc);
+            s.out.push(32);
+            s.emit_reg(lrc, rd);
+            s.sep();
+            s.emit_reg(lrc, ra);
+            s.end();
+        }
+        store_local_lane(s, dst_id, off, lc, lrc, rd);
+    }
+}
+
+fn shift_amt_to_u32(s: &mut cx.Cx, ins: usize, amt_reg: u32, ac: vtypes.Cls, arc: u8, bits: u32, is_wrap: bool) -> u32 {
+    if !is_wrap {
+        let p_bad = s.r.fresh(regs.PRED);
+        let abits: u32 = if arc == regs.B16 then 16 else if arc == regs.B32 then 32 else 64;
+        let uac = vtypes.Cls.{ k: vtypes.K_INT, bits: abits, signed: false, fmt: 0 };
+        s.op("setp.ge");
+        cx.push_arith(&mut s.out, uac);
+        s.out.push(32);
+        s.emit_reg(regs.PRED, p_bad);
+        s.sep();
+        s.emit_reg(arc, amt_reg);
+        s.sep();
+        cx.push_int(&mut s.out, uac, bits as u64);
+        s.end();
+        checks.branch_fail_if(s, p_bad, ins, checks.CK_SHIFT);
+    }
+    let _ = ac;
+    let out32 = s.r.fresh(regs.B32);
+    if arc == regs.B32 {
+        if is_wrap {
+            s.op("and.b32 ");
+            s.emit_reg(regs.B32, out32);
+            s.sep();
+            s.emit_reg(regs.B32, amt_reg);
+            s.sep();
+            bytes.push_u32(&mut s.out, bits - 1);
+            s.end();
+            return out32;
+        }
+        return amt_reg;
+    }
+    s.op(if arc == regs.B16 then "cvt.u32.u16 " else "cvt.u32.u64 ");
+    s.emit_reg(regs.B32, out32);
+    s.sep();
+    s.emit_reg(arc, amt_reg);
+    s.end();
+    if is_wrap {
+        s.op("and.b32 ");
+        s.emit_reg(regs.B32, out32);
+        s.sep();
+        s.emit_reg(regs.B32, out32);
+        s.sep();
+        bytes.push_u32(&mut s.out, bits - 1);
+        s.end();
+    }
+    return out32;
+}
+
+fn emit_vec_shift(s: &mut cx.Cx, ins: usize, op: u16, ty: u32, res: u32, ol: usize) {
+    let (ok, sh) = shape_of(s, ty);
+    if !ok { return; }
+    let dst_id = s.agg_local(res);
+    let (ok_a, a_id) = src_local_or_zero(s, ol);
+    if !ok_a || dst_id == cx.NONE { return; }
+    let is_wrap = op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP;
+    let is_shl = op == tk.IR_T_VEC_DOT_SHL || is_wrap;
+    let at = s.oty(ol + 1);
+    let per_lane = at == ty;
+    let lc = lane_cls(sh);
+    let lrc = lane_rc(sh);
+
+    let mut scalar_amt: u32 = 0;
+    let mut b_id = cx.NONE;
+    if per_lane {
+        let (ok_b, bid) = src_local_or_zero(s, ol + 1);
+        if !ok_b { return; }
+        b_id = bid;
+    } else if at == NONE {
+        let (ck, ahi, alo) = s.konst_i128(ol + 1);
+        if ck != model.C_INT {
+            s.fail("shift: expected int constant");
+            return;
+        }
+        if !is_wrap && (ahi != 0 || alo >= sh.bits as u64) {
+            s.zero_local(dst_id, sh.size, sh.al);
+            checks.jump_fail(s, ins, checks.CK_SHIFT);
+            return;
+        }
+        scalar_amt = s.r.fresh(regs.B32);
+        s.op("mov.u32 ");
+        s.emit_reg(regs.B32, scalar_amt);
+        s.sep();
+        bytes.push_u64(&mut s.out, alo & ((sh.bits as u64) - 1));
+        s.end();
+    } else {
+        let ac = vtypes.classify(s.m, at);
+        let arc = regs.class_of(s.m, at);
+        if ac.k != vtypes.K_INT || !regs.is_reg(arc) {
+            s.fail("shift: an int amount");
+            return;
+        }
+        let ar = s.reg_of(ol + 1, ac, arc);
+        scalar_amt = shift_amt_to_u32(s, ins, ar, ac, arc, sh.bits, is_wrap);
+    }
+
+    for j in 0..sh.k {
+        let off = (j as u64) * (sh.w as u64);
+        let ra = load_local_lane(s, a_id, off, lc, lrc);
+        let mut amt = scalar_amt;
+        if per_lane {
+            let rb = load_local_lane(s, b_id, off, lc, lrc);
+            amt = shift_amt_to_u32(s, ins, rb, lc, lrc, sh.bits, is_wrap);
+        }
+        let rd = s.r.fresh(lrc);
+        if is_shl {
+            s.op("shl");
+            bytes.push_str(&mut s.out, regs.reg_type(lrc));
+        } else {
+            s.op("shr");
+            cx.push_arith(&mut s.out, lc);
+        }
+        s.out.push(32);
+        s.emit_reg(lrc, rd);
+        s.sep();
+        s.emit_reg(lrc, ra);
+        s.sep();
+        s.emit_reg(regs.B32, amt);
+        s.end();
+        store_local_lane(s, dst_id, off, lc, lrc, rd);
+    }
+}
+
+fn emit_vec_cmp(s: &mut cx.Cx, op: u16, ty: u32, res: u32, ol: usize) {
+    let vt = s.oty(ol);
+    let (ok1, vs) = shape_of(s, vt);
+    let (ok2, ms) = shape_of(s, ty);
+    if !ok1 || !ok2 { return; }
+    if vs.is_half {
+        s.fail("f16/bf16 vector compare has no PTX lowering");
+        return;
+    }
+    let dst_id = s.agg_local(res);
+    let (ok_a, a_id) = src_local_or_zero(s, ol);
+    let (ok_b, b_id) = src_local_or_zero(s, ol + 1);
+    if !ok_a || !ok_b || dst_id == cx.NONE { return; }
+    let lc = lane_cls(vs);
+    let lrc = lane_rc(vs);
+    let cmp = if op == tk.IR_T_VEC_DOT_EQ then "setp.eq"
+        else if op == tk.IR_T_VEC_DOT_NE then (if vs.is_float then "setp.neu" else "setp.ne")
+        else if op == tk.IR_T_VEC_DOT_LT then "setp.lt"
+        else if op == tk.IR_T_VEC_DOT_LE then "setp.le"
+        else if op == tk.IR_T_VEC_DOT_GT then "setp.gt"
+        else "setp.ge";
+    for j in 0..vs.k {
+        let off = (j as u64) * (vs.w as u64);
+        let ra = load_local_lane(s, a_id, off, lc, lrc);
+        let rb = load_local_lane(s, b_id, off, lc, lrc);
+        let p = s.r.fresh(regs.PRED);
+        s.ptx_setp(cmp, lc, lrc, p, ra, rb);
+        store_mask_lane(s, dst_id, j, ms.w, p);
+    }
+}
+
+fn emit_vec_reduce(s: &mut cx.Cx, op: u16, ty: u32, res: u32, ol: usize) {
+    let vt = s.oty(ol);
+    let (ok, sh) = shape_of(s, vt);
+    if !ok { return; }
+    if sh.is_half {
+        s.fail("f16/bf16 vector reduction has no PTX lowering");
+        return;
+    }
+    let (ok_src, src_id) = src_local_or_zero(s, ol);
+    if !ok_src { return; }
+    let lc = lane_cls(sh);
+    let lrc = lane_rc(sh);
+    let d = s.r.num.as_slice()[res as usize];
+
+    if op == tk.IR_T_VEC_DOT_REDUCE_ADD && sh.is_float {
+        let mut lanes = vec.Vec::<u32>.with_capacity(sh.k as usize);
+        for j in 0..sh.k {
+            lanes.push(load_local_lane(s, src_id, (j as u64) * (sh.w as u64), lc, lrc));
+        }
+        let ls = lanes.as_mut_slice();
+        let mut h = sh.k / 2;
+        while h >= 1 {
+            for j in 0..h {
+                let a = ls[j as usize];
+                let b = ls[(j + h) as usize];
+                let sum = s.r.fresh(lrc);
+                s.op("add.rn");
+                cx.push_arith(&mut s.out, lc);
+                s.out.push(32);
+                s.emit_reg(lrc, sum);
+                s.sep();
+                s.emit_reg(lrc, a);
+                s.sep();
+                s.emit_reg(lrc, b);
+                s.end();
+                ls[j as usize] = sum;
+            }
+            h = h / 2;
+        }
+        s.op("mov");
+        bytes.push_str(&mut s.out, regs.reg_type(lrc));
+        s.out.push(32);
+        s.emit_reg(lrc, d);
+        s.sep();
+        s.emit_reg(lrc, ls[0]);
+        s.end();
+        return;
+    }
+
+    let is_ordered = op == tk.IR_T_VEC_DOT_REDUCE_ADD_ORDERED;
+    let acc = s.r.fresh(lrc);
+    if is_ordered {
+        let init_r = s.reg_of(ol + 1, lc, lrc);
+        s.op("mov");
+        bytes.push_str(&mut s.out, regs.reg_type(lrc));
+        s.out.push(32);
+        s.emit_reg(lrc, acc);
+        s.sep();
+        s.emit_reg(lrc, init_r);
+        s.end();
+    } else {
+        let first = load_local_lane(s, src_id, 0, lc, lrc);
+        s.op("mov");
+        bytes.push_str(&mut s.out, regs.reg_type(lrc));
+        s.out.push(32);
+        s.emit_reg(lrc, acc);
+        s.sep();
+        s.emit_reg(lrc, first);
+        s.end();
+    }
+    let start: u32 = if is_ordered then 0 else 1;
+    for j in start..sh.k {
+        let cur = load_local_lane(s, src_id, (j as u64) * (sh.w as u64), lc, lrc);
+        if op == tk.IR_T_VEC_DOT_REDUCE_ADD || op == tk.IR_T_VEC_DOT_REDUCE_ADD_ORDERED || op == tk.IR_T_VEC_DOT_REDUCE_ADD_WRAP {
+            s.op(if sh.is_float then "add.rn" else "add");
+            cx.push_arith(&mut s.out, lc);
+            s.out.push(32);
+            s.emit_reg(lrc, acc);
+            s.sep();
+            s.emit_reg(lrc, acc);
+            s.sep();
+            s.emit_reg(lrc, cur);
+            s.end();
+        } else if op == tk.IR_T_VEC_DOT_REDUCE_AND || op == tk.IR_T_VEC_DOT_REDUCE_OR {
+            s.op(if op == tk.IR_T_VEC_DOT_REDUCE_AND then "and" else "or");
+            bytes.push_str(&mut s.out, regs.reg_type(lrc));
+            s.out.push(32);
+            s.emit_reg(lrc, acc);
+            s.sep();
+            s.emit_reg(lrc, acc);
+            s.sep();
+            s.emit_reg(lrc, cur);
+            s.end();
+        } else if sh.is_float {
+            s.float_minmax_regs(op == tk.IR_T_VEC_DOT_REDUCE_MIN, false, lc, lrc, acc, acc, cur);
+        } else {
+            s.op(if op == tk.IR_T_VEC_DOT_REDUCE_MIN then "min" else "max");
+            cx.push_arith(&mut s.out, lc);
+            s.out.push(32);
+            s.emit_reg(lrc, acc);
+            s.sep();
+            s.emit_reg(lrc, acc);
+            s.sep();
+            s.emit_reg(lrc, cur);
+            s.end();
+        }
+    }
+    s.op("mov");
+    bytes.push_str(&mut s.out, regs.reg_type(lrc));
+    s.out.push(32);
+    s.emit_reg(lrc, d);
+    s.sep();
+    s.emit_reg(lrc, acc);
+    s.end();
+    let _ = ty;
+    s.renorm(lc, d);
+}
+
+fn emit_vec_scan(s: &mut cx.Cx, op: u16, ty: u32, res: u32, ol: usize) {
+    let _ = op;
+    let (ok, sh) = shape_of(s, ty);
+    if !ok { return; }
+    if sh.is_half {
+        s.fail("f16/bf16 vector scan has no PTX lowering");
+        return;
+    }
+    let dst_id = s.agg_local(res);
+    let (ok_src, src_id) = src_local_or_zero(s, ol);
+    if !ok_src || dst_id == cx.NONE { return; }
+    let lc = lane_cls(sh);
+    let lrc = lane_rc(sh);
+    let acc = load_local_lane(s, src_id, 0, lc, lrc);
+    store_local_lane(s, dst_id, 0, lc, lrc, acc);
+    for j in 1..sh.k {
+        let off = (j as u64) * (sh.w as u64);
+        let cur = load_local_lane(s, src_id, off, lc, lrc);
+        s.op(if sh.is_float then "add.rn" else "add");
+        cx.push_arith(&mut s.out, lc);
+        s.out.push(32);
+        s.emit_reg(lrc, acc);
+        s.sep();
+        s.emit_reg(lrc, acc);
+        s.sep();
+        s.emit_reg(lrc, cur);
+        s.end();
+        store_local_lane(s, dst_id, off, lc, lrc, acc);
+    }
+}
+
+fn emit_vec_bitcast(s: &mut cx.Cx, ty: u32, res: u32, ol: usize) {
+    let (ok, sh) = shape_of(s, ty);
+    if !ok { return; }
+    let dst_id = s.agg_local(res);
+    let (ok_src, src_id) = src_local_or_zero(s, ol);
+    if !ok_src || dst_id == cx.NONE { return; }
+    if src_id == cx.NONE {
+        s.zero_local(dst_id, sh.size, sh.al);
+    } else if src_id != dst_id {
+        s.copy_local_local(dst_id, 0, src_id, 0, sh.size, sh.al);
+    }
+}
+
+fn emit_sat_int_to_int(s: &mut cx.Cx, ra: u32, src_c: vtypes.Cls, src_rc: u8, dst_c: vtypes.Cls, dst_rc: u8) -> u32 {
+    let s64 = vtypes.Cls.{ k: vtypes.K_INT, bits: 64, signed: src_c.signed, fmt: 0 };
+    let r64 = if src_rc == regs.B64 then ra else s.r.fresh(regs.B64);
+    if src_rc != regs.B64 {
+        s.convert("cvt", s64, src_c, true, regs.B64, r64, src_rc, ra);
+    }
+    let u64c = u64_cls();
+    let s64c = vtypes.Cls.{ k: vtypes.K_INT, bits: 64, signed: true, fmt: 0 };
+    if !dst_c.signed {
+        if src_c.signed {
+            let p_neg = s.r.fresh(regs.PRED);
+            s.op("setp.lt.s64 ");
+            s.emit_reg(regs.PRED, p_neg);
+            s.sep();
+            s.emit_reg(regs.B64, r64);
+            bytes.push_str(&mut s.out, ", 0");
+            s.end();
+            s.op("selp.b64 ");
+            s.emit_reg(regs.B64, r64);
+            bytes.push_str(&mut s.out, ", 0, ");
+            s.emit_reg(regs.B64, r64);
+            s.sep();
+            s.emit_reg(regs.PRED, p_neg);
+            s.end();
+        }
+        if dst_c.bits < 64 {
+            let max_u = (1u64 << (dst_c.bits as u64)) - 1;
+            let p_hi = s.r.fresh(regs.PRED);
+            s.op("setp.gt.u64 ");
+            s.emit_reg(regs.PRED, p_hi);
+            s.sep();
+            s.emit_reg(regs.B64, r64);
+            s.sep();
+            cx.push_int(&mut s.out, u64c, max_u);
+            s.end();
+            s.op("selp.b64 ");
+            s.emit_reg(regs.B64, r64);
+            s.sep();
+            cx.push_int(&mut s.out, u64c, max_u);
+            s.sep();
+            s.emit_reg(regs.B64, r64);
+            s.sep();
+            s.emit_reg(regs.PRED, p_hi);
+            s.end();
+        }
+    } else {
+        let half = 1u64 << ((dst_c.bits - 1) as u64);
+        let max_s = half - 1;
+        let min_s = 0u64 -% half;
+        if src_c.signed && dst_c.bits < 64 {
+            let p_lo = s.r.fresh(regs.PRED);
+            s.op("setp.lt.s64 ");
+            s.emit_reg(regs.PRED, p_lo);
+            s.sep();
+            s.emit_reg(regs.B64, r64);
+            s.sep();
+            cx.push_int(&mut s.out, s64c, min_s);
+            s.end();
+            s.op("selp.b64 ");
+            s.emit_reg(regs.B64, r64);
+            s.sep();
+            cx.push_int(&mut s.out, s64c, min_s);
+            s.sep();
+            s.emit_reg(regs.B64, r64);
+            s.sep();
+            s.emit_reg(regs.PRED, p_lo);
+            s.end();
+        }
+        if dst_c.bits < 64 || !src_c.signed {
+            let cmp_c = if src_c.signed then s64c else u64c;
+            let p_hi = s.r.fresh(regs.PRED);
+            s.op("setp.gt");
+            cx.push_arith(&mut s.out, cmp_c);
+            s.out.push(32);
+            s.emit_reg(regs.PRED, p_hi);
+            s.sep();
+            s.emit_reg(regs.B64, r64);
+            s.sep();
+            cx.push_int(&mut s.out, cmp_c, max_s);
+            s.end();
+            s.op("selp.b64 ");
+            s.emit_reg(regs.B64, r64);
+            s.sep();
+            cx.push_int(&mut s.out, cmp_c, max_s);
+            s.sep();
+            s.emit_reg(regs.B64, r64);
+            s.sep();
+            s.emit_reg(regs.PRED, p_hi);
+            s.end();
+        }
+    }
+    if dst_rc == regs.B64 { return r64; }
+    let rd = s.r.fresh(dst_rc);
+    s.convert("cvt", dst_c, if dst_c.signed then s64c else u64c, true, dst_rc, rd, regs.B64, r64);
+    return rd;
+}
+
+fn emit_vec_cast(s: &mut cx.Cx, op: u16, ty: u32, res: u32, ol: usize) {
+    let st = s.oty(ol);
+    let (ok1, ss) = shape_of(s, st);
+    let (ok2, ds) = shape_of(s, ty);
+    if !ok1 || !ok2 { return; }
+    if ss.is_half || ds.is_half {
+        s.fail("f16/bf16 vector cast has no PTX lowering");
+        return;
+    }
+    // The lowering per (kind, lane classes) pair is chosen once, before any lane: a pair
+    // without a lowering here is refused rather than given another kind's semantics.
+    let ck = vtypes.vec_cast_kind(op);
+    let ii = !ss.is_float && !ds.is_float;
+    let ok_kind = if ii then ck == vtypes.C_EXACT || ck == vtypes.C_WRAP || ck == vtypes.C_SAT else if ss.is_float && !ds.is_float then ck == vtypes.C_SAT else ck == vtypes.C_EXACT || ck == vtypes.C_ROUND;
+    if !ok_kind {
+        s.fail("vector cast kind has no PTX lowering for these lanes");
+        return;
+    }
+    let dst_id = s.agg_local(res);
+    let (ok_src, src_id) = src_local_or_zero(s, ol);
+    if !ok_src || dst_id == cx.NONE { return; }
+    let sc = lane_cls(ss);
+    let src_rc = lane_rc(ss);
+    let dc = lane_cls(ds);
+    let dst_rc = lane_rc(ds);
+
+    for j in 0..ds.k {
+        let ra = load_local_lane(s, src_id, (j as u64) * (ss.w as u64), sc, src_rc);
+        let rd = s.r.fresh(dst_rc);
+        if ii {
+            if ck == vtypes.C_SAT {
+                let sat_r = emit_sat_int_to_int(s, ra, sc, src_rc, dc, dst_rc);
+                store_local_lane(s, dst_id, (j as u64) * (ds.w as u64), dc, dst_rc, sat_r);
+                continue;
+            }
+            if src_rc == dst_rc {
+                s.convert("mov", dc, dc, false, dst_rc, rd, src_rc, ra);
+            } else {
+                s.convert("cvt", dc, sc, true, dst_rc, rd, src_rc, ra);
+            }
+        } else if !ss.is_float && ds.is_float {
+            s.convert("cvt.rn", dc, sc, true, dst_rc, rd, src_rc, ra);
+        } else if ss.is_float && ds.is_float {
+            if dst_rc == src_rc {
+                s.convert("mov", dc, dc, false, dst_rc, rd, src_rc, ra);
+            } else {
+                s.convert(if dst_rc == regs.F32 then "cvt.rn" else "cvt", dc, sc, true, dst_rc, rd, src_rc, ra);
+            }
+        } else {
+            s.convert("cvt.rzi", dc, sc, true, dst_rc, rd, src_rc, ra);
+            if ss.is_f64 || ds.bits == 64 {
+                let p = s.r.fresh(regs.PRED);
+                s.ptx_setp("setp.nan", sc, src_rc, p, ra, ra);
+                s.op("selp");
+                bytes.push_str(&mut s.out, regs.reg_type(dst_rc));
+                s.out.push(32);
+                s.emit_reg(dst_rc, rd);
+                bytes.push_str(&mut s.out, ", 0, ");
+                s.emit_reg(dst_rc, rd);
+                s.sep();
+                s.emit_reg(regs.PRED, p);
+                s.end();
+            }
+            if ds.bits == 8 {
+                if ds.signed {
+                    s.op("min.s16 ");
+                    s.emit_reg(regs.B16, rd);
+                    s.sep();
+                    s.emit_reg(regs.B16, rd);
+                    bytes.push_str(&mut s.out, ", 127");
+                    s.end();
+                    s.op("max.s16 ");
+                    s.emit_reg(regs.B16, rd);
+                    s.sep();
+                    s.emit_reg(regs.B16, rd);
+                    bytes.push_str(&mut s.out, ", -128");
+                    s.end();
+                } else {
+                    s.op("min.u16 ");
+                    s.emit_reg(regs.B16, rd);
+                    s.sep();
+                    s.emit_reg(regs.B16, rd);
+                    bytes.push_str(&mut s.out, ", 255");
+                    s.end();
+                }
+            }
+        }
+        store_local_lane(s, dst_id, (j as u64) * (ds.w as u64), dc, dst_rc, rd);
+    }
+}
+
+fn float_int_bounds(is_f64: bool, c: vtypes.Cls) -> (&str, &str, bool) {
+    if !c.signed {
+        if c.bits == 8 { return if is_f64 then ("0d0000000000000000", "0d406fe00000000000", false) else ("0f00000000", "0f437f0000", false); }
+        if c.bits == 16 { return if is_f64 then ("0d0000000000000000", "0d40efffe000000000", false) else ("0f00000000", "0f477fff00", false); }
+        if c.bits == 32 { return if is_f64 then ("0d0000000000000000", "0d41f0000000000000", true) else ("0f00000000", "0f4f800000", true); }
+        return if is_f64 then ("0d0000000000000000", "0d43f0000000000000", true) else ("0f00000000", "0f5f800000", true);
+    }
+    if c.bits == 8 { return if is_f64 then ("0dc060000000000000", "0d405fc00000000000", false) else ("0fc3000000", "0f42fe0000", false); }
+    if c.bits == 16 { return if is_f64 then ("0dc0e0000000000000", "0d40dfffc000000000", false) else ("0fc7000000", "0f46fffe00", false); }
+    if c.bits == 32 { return if is_f64 then ("0dc1e0000000000000", "0d41e0000000000000", true) else ("0fcf000000", "0f4f000000", true); }
+    return if is_f64 then ("0dc3e0000000000000", "0d43e0000000000000", true) else ("0fdf000000", "0f5f000000", true);
+}
+
+fn emit_vec_cast_try(s: &mut cx.Cx, rt: u32, res: u32, ol: usize) {
+    let (ok_o, none_var, some_var, pay_off, pty) = option_layout(s, rt);
+    if !ok_o { return; }
+    let st = s.oty(ol);
+    let (ok1, ss) = shape_of(s, st);
+    let (ok2, ds) = shape_of(s, pty);
+    if !ok1 || !ok2 { return; }
+    if ss.is_half || ds.is_half {
+        s.fail("f16/bf16 vector cast.try has no PTX lowering");
+        return;
+    }
+    let dst_id = s.agg_local(res);
+    let (ok_src, src_id) = src_local_or_zero(s, ol);
+    if !ok_src || dst_id == cx.NONE { return; }
+    s.zero_local(dst_id, s.l.size(rt), s.l.alignment(rt));
+    let sc = lane_cls(ss);
+    let src_rc = lane_rc(ss);
+    let dc = lane_cls(ds);
+    let dst_rc = lane_rc(ds);
+    let p_all = emit_pred_true(s);
+    let u64c = u64_cls();
+    let s64c = vtypes.Cls.{ k: vtypes.K_INT, bits: 64, signed: true, fmt: 0 };
+
+    for j in 0..ds.k {
+        let ra = load_local_lane(s, src_id, (j as u64) * (ss.w as u64), sc, src_rc);
+        let p_ok = s.r.fresh(regs.PRED);
+        let rd = s.r.fresh(dst_rc);
+        if !ss.is_float && !ds.is_float {
+            let x64 = if src_rc == regs.B64 then ra else s.r.fresh(regs.B64);
+            if src_rc != regs.B64 { s.convert("cvt", if sc.signed then s64c else u64c, sc, true, regs.B64, x64, src_rc, ra); }
+            let dty = arith.IntTy.new(ds.bits as% u8, ds.signed);
+            if !ds.signed && sc.signed && ds.bits == 64 {
+                s.op("setp.ge.s64 ");
+                s.emit_reg(regs.PRED, p_ok);
+                s.sep();
+                s.emit_reg(regs.B64, x64);
+                bytes.push_str(&mut s.out, ", 0");
+                s.end();
+            } else if !ds.signed || !sc.signed {
+                s.op("setp.le.u64 ");
+                s.emit_reg(regs.PRED, p_ok);
+                s.sep();
+                s.emit_reg(regs.B64, x64);
+                s.sep();
+                cx.push_int(&mut s.out, u64c, dty.max().lo);
+                s.end();
+            } else {
+                let p1 = s.r.fresh(regs.PRED);
+                let p2 = s.r.fresh(regs.PRED);
+                s.op("setp.ge.s64 ");
+                s.emit_reg(regs.PRED, p1);
+                s.sep();
+                s.emit_reg(regs.B64, x64);
+                s.sep();
+                cx.push_int(&mut s.out, s64c, dty.min().lo);
+                s.end();
+                s.op("setp.le.s64 ");
+                s.emit_reg(regs.PRED, p2);
+                s.sep();
+                s.emit_reg(regs.B64, x64);
+                s.sep();
+                cx.push_int(&mut s.out, s64c, dty.max().lo);
+                s.end();
+                s.pred3("and.pred ", p_ok, p1, p2);
+            }
+            if dst_rc == regs.B64 {
+                s.convert("mov", dc, dc, false, dst_rc, rd, regs.B64, x64);
+            } else {
+                s.convert("cvt", dc, s64c, true, dst_rc, rd, regs.B64, x64);
+            }
+        } else if ss.is_float && !ds.is_float {
+            let p_int = s.r.fresh(regs.PRED);
+            let tr = s.r.fresh(src_rc);
+            s.op("cvt.rzi");
+            cx.push_arith(&mut s.out, sc);
+            cx.push_arith(&mut s.out, sc);
+            s.out.push(32);
+            s.emit_reg(src_rc, tr);
+            s.sep();
+            s.emit_reg(src_rc, ra);
+            s.end();
+            s.ptx_setp("setp.eq", sc, src_rc, p_int, tr, ra);
+            let (lo_lit, hi_lit, hi_strict) = float_int_bounds(ss.is_f64, dc);
+            let p_lo = s.r.fresh(regs.PRED);
+            let p_hi = s.r.fresh(regs.PRED);
+            s.op("setp.ge");
+            cx.push_arith(&mut s.out, sc);
+            s.out.push(32);
+            s.emit_reg(regs.PRED, p_lo);
+            s.sep();
+            s.emit_reg(src_rc, ra);
+            s.sep();
+            bytes.push_str(&mut s.out, lo_lit);
+            s.end();
+            s.op(if hi_strict then "setp.lt" else "setp.le");
+            cx.push_arith(&mut s.out, sc);
+            s.out.push(32);
+            s.emit_reg(regs.PRED, p_hi);
+            s.sep();
+            s.emit_reg(src_rc, ra);
+            s.sep();
+            bytes.push_str(&mut s.out, hi_lit);
+            s.end();
+            s.pred3("and.pred ", p_ok, p_int, p_lo);
+            s.pred3("and.pred ", p_ok, p_ok, p_hi);
+            s.convert("cvt.rzi", dc, sc, true, dst_rc, rd, src_rc, ra);
+        } else if !ss.is_float && ds.is_float {
+            s.convert("cvt.rn", dc, sc, true, dst_rc, rd, src_rc, ra);
+            if (ss.bits <= 24 && !ds.is_f64) || (ss.bits <= 53 && ds.is_f64) {
+                s.ptx_setp("setp.eq", dc, dst_rc, p_ok, rd, rd);
+            } else {
+                let (_, hi_lit, _) = float_int_bounds(ds.is_f64, sc);
+                let p_hi = s.r.fresh(regs.PRED);
+                let rt_back = s.r.fresh(src_rc);
+                s.op("setp.lt");
+                cx.push_arith(&mut s.out, dc);
+                s.out.push(32);
+                s.emit_reg(regs.PRED, p_hi);
+                s.sep();
+                s.emit_reg(dst_rc, rd);
+                s.sep();
+                bytes.push_str(&mut s.out, hi_lit);
+                s.end();
+                s.convert("cvt.rzi", sc, dc, true, src_rc, rt_back, dst_rc, rd);
+                s.ptx_setp("setp.eq", sc, src_rc, p_ok, rt_back, ra);
+                s.pred3("and.pred ", p_ok, p_ok, p_hi);
+            }
+        } else {
+            if dst_rc == src_rc {
+                s.convert("mov", dc, dc, false, dst_rc, rd, src_rc, ra);
+                s.op("setp.eq.u32 ");
+                s.emit_reg(regs.PRED, p_ok);
+                bytes.push_str(&mut s.out, ", 0, 0");
+                s.end();
+            } else if ds.is_f64 {
+                s.convert("cvt", dc, sc, true, dst_rc, rd, src_rc, ra);
+                s.op("setp.eq.u32 ");
+                s.emit_reg(regs.PRED, p_ok);
+                bytes.push_str(&mut s.out, ", 0, 0");
+                s.end();
+            } else {
+                s.convert("cvt.rn", dc, sc, true, dst_rc, rd, src_rc, ra);
+                let rt_back = s.r.fresh(regs.F64);
+                let p_eq = s.r.fresh(regs.PRED);
+                let p_nan = s.r.fresh(regs.PRED);
+                s.convert("cvt", sc, dc, true, regs.F64, rt_back, regs.F32, rd);
+                s.ptx_setp("setp.eq", sc, regs.F64, p_eq, rt_back, ra);
+                s.ptx_setp("setp.neu", sc, regs.F64, p_nan, ra, ra);
+                s.pred3("or.pred ", p_ok, p_eq, p_nan);
+            }
+        }
+        s.pred3("and.pred ", p_all, p_all, p_ok);
+        store_local_lane(s, dst_id, pay_off + (j as u64) * (ds.w as u64), dc, dst_rc, rd);
+    }
+    emit_option_tag(s, dst_id, some_var, none_var, p_all);
+}
+
+fn emit_vec_split_join(s: &mut cx.Cx, op: u16, ty: u32, res: u32, ol: usize) {
+    let dst_id = s.agg_local(res);
+    if dst_id == cx.NONE { return; }
+    if op == tk.IR_T_VEC_DOT_SPLIT {
+        let st = s.oty(ol);
+        let (ok, ss) = shape_of(s, st);
+        if !ok { return; }
+        let (ok_src, src_id) = src_local_or_zero(s, ol);
+        if !ok_src { return; }
+        let half = ss.size / 2;
+        match s.l.field_offs(ty) {
+            Option.Some(offs) => {
+                let off0 = offs[0];
+                let off1 = offs[1];
+                if src_id == cx.NONE {
+                    s.zero_local_at(dst_id, off0, half, ss.al);
+                    s.zero_local_at(dst_id, off1, half, ss.al);
+                    return;
+                }
+                s.copy_local_local(dst_id, off0, src_id, 0, half, ss.al);
+                s.copy_local_local(dst_id, off1, src_id, half, half, ss.al);
+            }
+            Option.None => {
+                s.fail("split: expected tuple layout");
+            }
+        }
+        return;
+    }
+    let (ok, ds) = shape_of(s, ty);
+    if !ok { return; }
+    let (ok_a, a_id) = src_local_or_zero(s, ol);
+    let (ok_b, b_id) = src_local_or_zero(s, ol + 1);
+    if !ok_a || !ok_b { return; }
+    let half = ds.size / 2;
+    if a_id == cx.NONE { s.zero_local_at(dst_id, 0, half, ds.al); } else { s.copy_local_local(dst_id, 0, a_id, 0, half, ds.al); }
+    if b_id == cx.NONE { s.zero_local_at(dst_id, half, half, ds.al); } else { s.copy_local_local(dst_id, half, b_id, 0, half, ds.al); }
+}
+
+fn emit_vec_widen_narrow(s: &mut cx.Cx, op: u16, ty: u32, res: u32, ol: usize) {
+    let st = s.oty(ol);
+    let (ok1, ss) = shape_of(s, st);
+    let (ok2, ds) = shape_of(s, ty);
+    if !ok1 || !ok2 { return; }
+    if ss.is_half || ds.is_half {
+        s.fail("f16/bf16 widen/narrow has no PTX lowering");
+        return;
+    }
+    let dst_id = s.agg_local(res);
+    if dst_id == cx.NONE { return; }
+    let sc = lane_cls(ss);
+    let src_rc = lane_rc(ss);
+    let dc = lane_cls(ds);
+    let dst_rc = lane_rc(ds);
+
+    if op == tk.IR_T_VEC_DOT_WIDEN_LO || op == tk.IR_T_VEC_DOT_WIDEN_HI {
+        let (ok_src, src_id) = src_local_or_zero(s, ol);
+        if !ok_src { return; }
+        let base_j: u32 = if op == tk.IR_T_VEC_DOT_WIDEN_HI then ds.k else 0;
+        for j in 0..ds.k {
+            let ra = load_local_lane(s, src_id, ((base_j + j) as u64) * (ss.w as u64), sc, src_rc);
+            let rd = s.r.fresh(dst_rc);
+            s.convert("cvt", dc, sc, true, dst_rc, rd, src_rc, ra);
+            store_local_lane(s, dst_id, (j as u64) * (ds.w as u64), dc, dst_rc, rd);
+        }
+        return;
+    }
+    let (ok_a, a_id) = src_local_or_zero(s, ol);
+    let (ok_b, b_id) = src_local_or_zero(s, ol + 1);
+    if !ok_a || !ok_b { return; }
+    let sat = op == tk.IR_T_VEC_DOT_NARROW_SAT;
+    for j in 0..ds.k {
+        let src_id = if j < ss.k then a_id else b_id;
+        let sj = if j < ss.k then j else (j - ss.k);
+        let ra = load_local_lane(s, src_id, (sj as u64) * (ss.w as u64), sc, src_rc);
+        let mut rd: u32 = 0;
+        if sat {
+            rd = emit_sat_int_to_int(s, ra, sc, src_rc, dc, dst_rc);
+        } else {
+            rd = s.r.fresh(dst_rc);
+            if src_rc == dst_rc {
+                s.convert("mov", dc, dc, false, dst_rc, rd, src_rc, ra);
+            } else {
+                s.convert("cvt", dc, sc, true, dst_rc, rd, src_rc, ra);
+            }
+        }
+        store_local_lane(s, dst_id, (j as u64) * (ds.w as u64), dc, dst_rc, rd);
+    }
+}
+
+fn emit_vec_permute_lookup(s: &mut cx.Cx, op: u16, ty: u32, res: u32, ol: usize) {
+    let st = s.oty(ol);
+    let (ok1, ss) = shape_of(s, st);
+    let (ok2, ds) = shape_of(s, ty);
+    if !ok1 || !ok2 { return; }
+    let dst_id = s.agg_local(res);
+    if dst_id == cx.NONE { return; }
+    let wc = raw_cls(ds.w);
+    let wrc = raw_rc(ds.w);
+
+    if op == tk.IR_T_VEC_DOT_PERMUTE {
+        let (ok_src, src_id) = src_local_or_zero(s, ol);
+        if !ok_src { return; }
+        for j in 0..ds.k {
+            let (_, _, idx) = s.konst_i128(ol + 1 + (j as usize));
+            let r = load_local_lane(s, src_id, idx * (ss.w as u64), wc, wrc);
+            store_local_lane(s, dst_id, (j as u64) * (ds.w as u64), wc, wrc, r);
+        }
+        return;
+    }
+
+    let it = s.oty(ol + 1);
+    let (ok3, is_sh) = shape_of(s, it);
+    if !ok3 { return; }
+    let (ok_tbl, tbl_id) = src_local_or_zero(s, ol);
+    let (ok_idx, idx_id) = src_local_or_zero(s, ol + 1);
+    if !ok_tbl || !ok_idx { return; }
+    let ic = lane_cls(is_sh);
+    let irc = lane_rc(is_sh);
+    let u64c = u64_cls();
+
+    for j in 0..ds.k {
+        let ri = load_local_lane(s, idx_id, (j as u64) * (is_sh.w as u64), ic, irc);
+        let i64_r = if irc == regs.B64 then ri else s.r.fresh(regs.B64);
+        if irc != regs.B64 {
+            s.convert("cvt", if is_sh.signed then vtypes.Cls.{ k: vtypes.K_INT, bits: 64, signed: true, fmt: 0 } else u64c, ic, true, regs.B64, i64_r, irc, ri);
+        }
+        let p_ok = s.r.fresh(regs.PRED);
+        s.op("setp.lt.u64 ");
+        s.emit_reg(regs.PRED, p_ok);
+        s.sep();
+        s.emit_reg(regs.B64, i64_r);
+        s.sep();
+        cx.push_int(&mut s.out, u64c, ds.k as u64);
+        s.end();
+        let val = s.r.fresh(wrc);
+        s.emit_zero_reg(wrc, val);
+        if tbl_id != cx.NONE {
+            let lid = s.out.len();
+            let p_skip = s.r.fresh(regs.PRED);
+            s.pred3("not.pred ", p_skip, p_ok, cx.NONE);
+            s.out.push(9);
+            s.out.push(64);
+            s.emit_reg(regs.PRED, p_skip);
+            bytes.push_str(&mut s.out, " bra $L__LKP_");
+            bytes.push_u64(&mut s.out, lid as u64);
+            s.end();
+            let p_base = s.r.fresh(regs.B64);
+            s.op("mov.u64 ");
+            s.emit_reg(regs.B64, p_base);
+            s.sep();
+            regs.push_local(&mut s.out, tbl_id);
+            s.end();
+            let p_elem = s.r.fresh(regs.B64);
+            s.op("mad.lo.u64 ");
+            s.emit_reg(regs.B64, p_elem);
+            s.sep();
+            s.emit_reg(regs.B64, i64_r);
+            s.sep();
+            bytes.push_u32(&mut s.out, ds.w);
+            s.sep();
+            s.emit_reg(regs.B64, p_base);
+            s.end();
+            s.ld_space(".local", wc, wrc, val, p_elem, 0);
+            s.emit_space_label("$L__LKP_", lid);
+        }
+        store_local_lane(s, dst_id, (j as u64) * (ds.w as u64), wc, wrc, val);
+    }
+}
+
+fn emit_vec_compress_expand(s: &mut cx.Cx, compress: bool, ty: u32, res: u32, ol: usize) {
+    let (ok1, sh) = shape_of(s, ty);
+    let mt = s.oty(ol + 1);
+    let (ok2, ms) = shape_of(s, mt);
+    if !ok1 || !ok2 { return; }
+    let dst_id = s.agg_local(res);
+    let (ok_src, src_id) = src_local_or_zero(s, ol);
+    let (ok_m, m_id) = src_local_or_zero(s, ol + 1);
+    if !ok_src || !ok_m || dst_id == cx.NONE { return; }
+    s.zero_local(dst_id, sh.size, sh.al);
+    if m_id == cx.NONE { return; }
+    let wc = raw_cls(sh.w);
+    let wrc = raw_rc(sh.w);
+    let pos = s.r.fresh(regs.B64);
+    s.emit_zero_reg(regs.B64, pos);
+    let p_base = s.r.fresh(regs.B64);
+    s.op("mov.u64 ");
+    s.emit_reg(regs.B64, p_base);
+    s.sep();
+    if compress {
+        regs.push_local(&mut s.out, dst_id);
+    } else if src_id != cx.NONE {
+        regs.push_local(&mut s.out, src_id);
+    } else {
+        bytes.push_str(&mut s.out, "0");
+    }
+    s.end();
+
+    for j in 0..sh.k {
+        let p = mask_lane_pred(s, m_id, j, ms.w);
+        let p_skip = s.r.fresh(regs.PRED);
+        let lid = s.out.len();
+        s.pred3("not.pred ", p_skip, p, cx.NONE);
+        s.out.push(9);
+        s.out.push(64);
+        s.emit_reg(regs.PRED, p_skip);
+        bytes.push_str(&mut s.out, " bra $L__CE_");
+        bytes.push_u64(&mut s.out, lid as u64);
+        s.end();
+        let dyn_p = s.r.fresh(regs.B64);
+        s.op("add.u64 ");
+        s.emit_reg(regs.B64, dyn_p);
+        s.sep();
+        s.emit_reg(regs.B64, p_base);
+        s.sep();
+        s.emit_reg(regs.B64, pos);
+        s.end();
+        if compress {
+            let v = load_local_lane(s, src_id, (j as u64) * (sh.w as u64), wc, wrc);
+            s.st_space(".local", wc, dyn_p, 0, wrc, v);
+        } else {
+            let v = s.r.fresh(wrc);
+            if src_id == cx.NONE {
+                s.emit_zero_reg(wrc, v);
+            } else {
+                s.ld_space(".local", wc, wrc, v, dyn_p, 0);
+            }
+            store_local_lane(s, dst_id, (j as u64) * (sh.w as u64), wc, wrc, v);
+        }
+        s.op("add.u64 ");
+        s.emit_reg(regs.B64, pos);
+        s.sep();
+        s.emit_reg(regs.B64, pos);
+        s.sep();
+        bytes.push_u32(&mut s.out, sh.w);
+        s.end();
+        s.emit_space_label("$L__CE_", lid);
+    }
+}
+
+fn resolve_mem_base_len(s: &mut cx.Cx, mem_o: usize) -> (u32, bool, u32, u8) {
+    let ok = s.m.opnd_kind.as_slice()[mem_o];
+    if ok == model.O_STR {
+        let (p_reg, len) = s.str_ptr_len(s.m.opnd_id.as_slice()[mem_o]);
+        let l_reg = s.r.fresh(regs.B64);
+        s.op("mov.u64 ");
+        s.emit_reg(regs.B64, l_reg);
+        s.sep();
+        bytes.push_u64(&mut s.out, len);
+        s.end();
+        return (p_reg, true, l_reg, cx.SP_CONST);
+    }
+    let st = s.oty(mem_o);
+    let sp = s.ptr_space(mem_o);
+    let (is_elem, _, _) = vtypes.elem_ptr_operand(s.m, st);
+    if is_elem {
+        let pr = s.reg_of(mem_o, vtypes.cls_of(vtypes.K_PTR), regs.B64);
+        return (pr, false, 0, sp);
+    }
+    let inner = s.m.types.b_of(st);
+    if s.m.types.tag_of(inner) == types.TK_SLICE {
+        let src_id = s.agg_local(s.m.opnd_id.as_slice()[mem_o]);
+        let pr = s.r.fresh(regs.B64);
+        let lr = s.r.fresh(regs.B64);
+        s.op("ld.local.u64 ");
+        s.emit_reg(regs.B64, pr);
+        s.sep();
+        s.emit_local_ref(src_id, 0);
+        s.end();
+        s.op("ld.local.u64 ");
+        s.emit_reg(regs.B64, lr);
+        s.sep();
+        s.emit_local_ref(src_id, 8);
+        s.end();
+        return (pr, true, lr, sp);
+    }
+    let pr = s.reg_of(mem_o, vtypes.cls_of(vtypes.K_PTR), regs.B64);
+    let lr = s.r.fresh(regs.B64);
+    s.op("mov.u64 ");
+    s.emit_reg(regs.B64, lr);
+    s.sep();
+    bytes.push_u64(&mut s.out, vtypes.array_len(s.m, inner));
+    s.end();
+    return (pr, true, lr, sp);
+}
+
+fn compute_elem_ptr(s: &mut cx.Cx, base64: u32, idx_o: usize, w: u32) -> (u32, u32) {
+    let (ik, _, ilo) = s.konst_i128(idx_o);
+    if ik == model.C_INT {
+        let idx_reg = s.r.fresh(regs.B64);
+        s.op("mov.u64 ");
+        s.emit_reg(regs.B64, idx_reg);
+        s.sep();
+        cx.push_int(&mut s.out, u64_cls(), ilo);
+        s.end();
+        let disp = ilo *% (w as u64);
+        if disp == 0 { return (base64, idx_reg); }
+        let p = s.r.fresh(regs.B64);
+        s.op("add.u64 ");
+        s.emit_reg(regs.B64, p);
+        s.sep();
+        s.emit_reg(regs.B64, base64);
+        s.sep();
+        cx.push_int(&mut s.out, u64_cls(), disp);
+        s.end();
+        return (p, idx_reg);
+    }
+    let idx64 = s.widen_index_to_u64(idx_o);
+    let p = s.r.fresh(regs.B64);
+    if w == 1 {
+        s.op("add.u64 ");
+        s.emit_reg(regs.B64, p);
+        s.sep();
+        s.emit_reg(regs.B64, base64);
+        s.sep();
+        s.emit_reg(regs.B64, idx64);
+        s.end();
+    } else {
+        s.op("mad.lo.u64 ");
+        s.emit_reg(regs.B64, p);
+        s.sep();
+        s.emit_reg(regs.B64, idx64);
+        s.sep();
+        bytes.push_u32(&mut s.out, w);
+        s.sep();
+        s.emit_reg(regs.B64, base64);
+        s.end();
+    }
+    return (p, idx64);
+}
+
+fn check_aligned_idx(s: &mut cx.Cx, ins: usize, idx_o: usize, idx64: u32, k: u32) {
+    let (ik, _, ilo) = s.konst_i128(idx_o);
+    if ik == model.C_INT {
+        if (ilo % (k as u64)) != 0 {
+            checks.jump_fail(s, ins, checks.CK_BOUNDS);
+        }
+        return;
+    }
+    let rem = s.r.fresh(regs.B64);
+    s.op("and.b64 ");
+    s.emit_reg(regs.B64, rem);
+    s.sep();
+    s.emit_reg(regs.B64, idx64);
+    s.sep();
+    bytes.push_u32(&mut s.out, k - 1);
+    s.end();
+    let p = s.r.fresh(regs.PRED);
+    s.op("setp.ne.u64 ");
+    s.emit_reg(regs.PRED, p);
+    s.sep();
+    s.emit_reg(regs.B64, rem);
+    bytes.push_str(&mut s.out, ", 0");
+    s.end();
+    checks.branch_fail_if(s, p, ins, checks.CK_BOUNDS);
+}
+
+fn check_masked_bounds(s: &mut cx.Cx, ins: usize, has_len: bool, len64: u32, idx64: u32, bits: u32, skip_lbl: usize) {
+    let p_z = s.r.fresh(regs.PRED);
+    s.op("setp.eq.u64 ");
+    s.emit_reg(regs.PRED, p_z);
+    s.sep();
+    s.emit_reg(regs.B64, bits);
+    bytes.push_str(&mut s.out, ", 0");
+    s.end();
+    s.out.push(9);
+    s.out.push(64);
+    s.emit_reg(regs.PRED, p_z);
+    bytes.push_str(&mut s.out, " bra $L__MSK_SKIP_");
+    bytes.push_u64(&mut s.out, skip_lbl as u64);
+    s.end();
+    if !has_len { return; }
+    let p1 = s.r.fresh(regs.PRED);
+    s.ptx_setp("setp.ge", u64_cls(), regs.B64, p1, idx64, len64);
+    checks.branch_fail_if(s, p1, ins, checks.CK_BOUNDS);
+    let lz = s.r.fresh(regs.B32);
+    s.op("clz.b64 ");
+    s.emit_reg(regs.B32, lz);
+    s.sep();
+    s.emit_reg(regs.B64, bits);
+    s.end();
+    let hi32 = s.r.fresh(regs.B32);
+    s.op("sub.u32 ");
+    s.emit_reg(regs.B32, hi32);
+    bytes.push_str(&mut s.out, ", 63, ");
+    s.emit_reg(regs.B32, lz);
+    s.end();
+    let hi64 = s.r.fresh(regs.B64);
+    s.op("cvt.u64.u32 ");
+    s.emit_reg(regs.B64, hi64);
+    s.sep();
+    s.emit_reg(regs.B32, hi32);
+    s.end();
+    let rem = s.r.fresh(regs.B64);
+    s.op("sub.u64 ");
+    s.emit_reg(regs.B64, rem);
+    s.sep();
+    s.emit_reg(regs.B64, len64);
+    s.sep();
+    s.emit_reg(regs.B64, idx64);
+    s.end();
+    let p2 = s.r.fresh(regs.PRED);
+    s.ptx_setp("setp.ge", u64_cls(), regs.B64, p2, hi64, rem);
+    checks.branch_fail_if(s, p2, ins, checks.CK_BOUNDS);
+}
+
+fn emit_lane_mem_body(s: &mut cx.Cx, is_load: bool, is_masked: bool, sp_suffix: &str, sp_ptr: u32, loc_id: u32, sh: VShape, lane_preds: &[u32]) {
+    let wc = raw_cls(sh.w);
+    let wrc = raw_rc(sh.w);
+    for j in 0..sh.k {
+        let off = (j as u64) * (sh.w as u64);
+        if is_load {
+            let tmp = s.r.fresh(wrc);
+            if is_masked {
+                let p = lane_preds[j as usize];
+                s.out.push(9);
+                s.out.push(64);
+                s.emit_reg(regs.PRED, p);
+                bytes.push_str(&mut s.out, " ld");
+                bytes.push_str(&mut s.out, sp_suffix);
+                cx.push_mem(&mut s.out, wc);
+                s.out.push(32);
+                s.emit_reg(wrc, tmp);
+                s.sep();
+                s.emit_ptr_off(sp_ptr, off);
+                s.end();
+                s.out.push(9);
+                s.out.push(64);
+                s.emit_reg(regs.PRED, p);
+                bytes.push_str(&mut s.out, " st.local");
+                cx.push_mem(&mut s.out, wc);
+                s.out.push(32);
+                s.emit_local_ref(loc_id, off);
+                s.sep();
+                s.emit_reg(wrc, tmp);
+                s.end();
+            } else {
+                s.ld_space(sp_suffix, wc, wrc, tmp, sp_ptr, off);
+                store_local_lane(s, loc_id, off, wc, wrc, tmp);
+            }
+        } else if is_masked {
+            let p = lane_preds[j as usize];
+            let tmp = s.r.fresh(wrc);
+            if loc_id == cx.NONE {
+                s.emit_zero_reg(wrc, tmp);
+            } else {
+                s.out.push(9);
+                s.out.push(64);
+                s.emit_reg(regs.PRED, p);
+                bytes.push_str(&mut s.out, " ld.local");
+                cx.push_mem(&mut s.out, wc);
+                s.out.push(32);
+                s.emit_reg(wrc, tmp);
+                s.sep();
+                s.emit_local_ref(loc_id, off);
+                s.end();
+            }
+            s.out.push(9);
+            s.out.push(64);
+            s.emit_reg(regs.PRED, p);
+            bytes.push_str(&mut s.out, " st");
+            bytes.push_str(&mut s.out, sp_suffix);
+            cx.push_mem(&mut s.out, wc);
+            s.out.push(32);
+            s.emit_ptr_off(sp_ptr, off);
+            s.sep();
+            s.emit_reg(wrc, tmp);
+            s.end();
+        } else {
+            let tmp = load_local_lane(s, loc_id, off, wc, wrc);
+            s.st_space(sp_suffix, wc, sp_ptr, off, wrc, tmp);
+        }
+    }
+}
+
+fn emit_vec_mem_transfer(s: &mut cx.Cx, is_load: bool, is_masked: bool, sp: u8, elem_ptr: u32, loc_id: u32, sh: VShape, lane_preds: &[u32]) {
+    if is_load && sp == cx.SP_CONST {
+        let p_con = s.emit_cvta_to("const", elem_ptr);
+        emit_lane_mem_body(s, true, is_masked, ".const", p_con, loc_id, sh, lane_preds);
+        return;
+    }
+    if !s.has_mixed || (!s.is_program && sp == cx.SP_GLOBAL) || sp == cx.SP_SHARED || (!s.is_program && sp == cx.SP_NONE) {
+        emit_lane_mem_body(s, is_load, is_masked, cx.space_suffix(sp), elem_ptr, loc_id, sh, lane_preds);
+        return;
+    }
+    if sp == cx.SP_GLOBAL || sp == cx.SP_NONE {
+        let p_glo = s.emit_cvta_to("global", elem_ptr);
+        emit_lane_mem_body(s, is_load, is_masked, ".global", p_glo, loc_id, sh, lane_preds);
+        return;
+    }
+    if sp == cx.SP_LOCAL {
+        let p_loc = s.emit_cvta_to("local", elem_ptr);
+        emit_lane_mem_body(s, is_load, is_masked, ".local", p_loc, loc_id, sh, lane_preds);
+        return;
+    }
+    let id = s.out.len();
+    let has_loc = (sp & cx.SP_LOCAL) != 0;
+    let has_shr = (sp & cx.SP_SHARED) != 0;
+    let has_con = is_load && (sp & cx.SP_CONST) != 0;
+    if has_loc { s.emit_isspacep_bra("local", elem_ptr, "$L__VML_", id); }
+    if has_shr { s.emit_isspacep_bra("shared", elem_ptr, "$L__VMS_", id); }
+    if has_con { s.emit_isspacep_bra("const", elem_ptr, "$L__VMC_", id); }
+    let p_glo = s.emit_cvta_to("global", elem_ptr);
+    emit_lane_mem_body(s, is_load, is_masked, ".global", p_glo, loc_id, sh, lane_preds);
+    s.emit_space_bra("$L__VMD_", id);
+    if has_loc {
+        s.emit_space_label("$L__VML_", id);
+        let p_loc = s.emit_cvta_to("local", elem_ptr);
+        emit_lane_mem_body(s, is_load, is_masked, ".local", p_loc, loc_id, sh, lane_preds);
+        if has_shr || has_con { s.emit_space_bra("$L__VMD_", id); }
+    }
+    if has_shr {
+        s.emit_space_label("$L__VMS_", id);
+        let p_shr = s.emit_cvta_to("shared", elem_ptr);
+        emit_lane_mem_body(s, is_load, is_masked, ".shared", p_shr, loc_id, sh, lane_preds);
+        if has_con { s.emit_space_bra("$L__VMD_", id); }
+    }
+    if has_con {
+        s.emit_space_label("$L__VMC_", id);
+        let p_con = s.emit_cvta_to("const", elem_ptr);
+        emit_lane_mem_body(s, is_load, is_masked, ".const", p_con, loc_id, sh, lane_preds);
+    }
+    s.emit_space_label("$L__VMD_", id);
+}
+
+fn build_lane_preds(s: &mut cx.Cx, bits: u32, k: u32) -> vec.Vec<u32> {
+    let mut ps = vec.Vec::<u32>.with_capacity(k as usize);
+    let u64c = u64_cls();
+    for j in 0..k {
+        let t = s.r.fresh(regs.B64);
+        s.op("and.b64 ");
+        s.emit_reg(regs.B64, t);
+        s.sep();
+        s.emit_reg(regs.B64, bits);
+        s.sep();
+        cx.push_int(&mut s.out, u64c, 1u64 << (j as u64));
+        s.end();
+        let p = s.r.fresh(regs.PRED);
+        s.op("setp.ne.u64 ");
+        s.emit_reg(regs.PRED, p);
+        s.sep();
+        s.emit_reg(regs.B64, t);
+        bytes.push_str(&mut s.out, ", 0");
+        s.end();
+        ps.push(p);
+    }
+    return ps;
+}
+
+fn emit_vec_load(s: &mut cx.Cx, ins: usize, op: u16, ty: u32, res: u32, ol: usize) {
+    let (ok, sh) = shape_of(s, ty);
+    if !ok { return; }
+    let dst_id = s.agg_local(res);
+    if dst_id == cx.NONE { return; }
+    let (base64, has_len, len64, sp) = resolve_mem_base_len(s, ol);
+    if s.failed() { return; }
+    let (elem_ptr, idx64) = compute_elem_ptr(s, base64, ol + 1, sh.w);
+
+    if op == tk.IR_T_VEC_DOT_LOAD_MASKED {
+        s.zero_local(dst_id, sh.size, sh.al);
+        let mt = s.oty(ol + 2);
+        let (ok2, ms) = shape_of(s, mt);
+        if !ok2 { return; }
+        let bits = pack_mask_u64(s, ol + 2, ms);
+        let skip_lbl = s.out.len();
+        check_masked_bounds(s, ins, has_len, len64, idx64, bits, skip_lbl);
+        let preds = build_lane_preds(s, bits, sh.k);
+        emit_vec_mem_transfer(s, true, true, sp, elem_ptr, dst_id, sh, preds.as_slice());
+        s.emit_space_label("$L__MSK_SKIP_", skip_lbl);
+        return;
+    }
+
+    if op == tk.IR_T_VEC_DOT_LOAD_ALIGNED {
+        check_aligned_idx(s, ins, ol + 1, idx64, sh.k);
+    }
+    let no_preds: [u32; 0] = [];
+    emit_vec_mem_transfer(s, true, false, sp, elem_ptr, dst_id, sh, &no_preds);
+}
+
+fn emit_vec_store(s: &mut cx.Cx, ins: usize, op: u16, ol: usize) {
+    let vt = s.oty(ol + 2);
+    let (ok, sh) = shape_of(s, vt);
+    if !ok { return; }
+    let (ok_src, src_id) = src_local_or_zero(s, ol + 2);
+    if !ok_src { return; }
+    let (base64, has_len, len64, sp) = resolve_mem_base_len(s, ol);
+    if s.failed() { return; }
+    let (elem_ptr, idx64) = compute_elem_ptr(s, base64, ol + 1, sh.w);
+
+    if op == tk.IR_T_VEC_DOT_STORE_MASKED {
+        let mt = s.oty(ol + 3);
+        let (ok2, ms) = shape_of(s, mt);
+        if !ok2 { return; }
+        let bits = pack_mask_u64(s, ol + 3, ms);
+        let skip_lbl = s.out.len();
+        check_masked_bounds(s, ins, has_len, len64, idx64, bits, skip_lbl);
+        let preds = build_lane_preds(s, bits, sh.k);
+        emit_vec_mem_transfer(s, false, true, sp, elem_ptr, src_id, sh, preds.as_slice());
+        s.emit_space_label("$L__MSK_SKIP_", skip_lbl);
+        return;
+    }
+
+    if op == tk.IR_T_VEC_DOT_STORE_ALIGNED || op == tk.IR_T_VEC_DOT_STORE_STREAM {
+        check_aligned_idx(s, ins, ol + 1, idx64, sh.k);
+    }
+    let no_preds: [u32; 0] = [];
+    emit_vec_mem_transfer(s, false, false, sp, elem_ptr, src_id, sh, &no_preds);
+}
+
+fn emit_gather_scatter(s: &mut cx.Cx, ins: usize, is_gather: bool, ty: u32, res: u32, ol: usize) {
+    let vt = if is_gather then ty else s.oty(ol + 2);
+    let it = s.oty(ol + 1);
+    let (ok1, sh) = shape_of(s, vt);
+    let (ok2, is_sh) = shape_of(s, it);
+    if !ok1 || !ok2 { return; }
+    let (base64, has_len, len64, sp) = resolve_mem_base_len(s, ol);
+    if s.failed() || !has_len {
+        if !s.failed() { s.fail("gather/scatter requires slice or array"); }
+        return;
+    }
+    let (ok_idx, idx_id) = src_local_or_zero(s, ol + 1);
+    if !ok_idx { return; }
+    let ic = raw_cls(is_sh.w);
+    let irc = raw_rc(is_sh.w);
+    let u64c = u64_cls();
+    let mut idx_regs = vec.Vec::<u32>.with_capacity(sh.k as usize);
+    for j in 0..sh.k {
+        let ri = load_local_lane(s, idx_id, (j as u64) * (is_sh.w as u64), ic, irc);
+        let i64_r = if irc == regs.B64 then ri else s.r.fresh(regs.B64);
+        if irc != regs.B64 {
+            s.convert("cvt", u64c, ic, true, regs.B64, i64_r, irc, ri);
+        }
+        let p_oob = s.r.fresh(regs.PRED);
+        s.ptx_setp("setp.ge", u64c, regs.B64, p_oob, i64_r, len64);
+        checks.branch_fail_if(s, p_oob, ins, checks.CK_BOUNDS);
+        idx_regs.push(i64_r);
+    }
+
+    let wc = raw_cls(sh.w);
+    let wrc = raw_rc(sh.w);
+    let mut loc_id = cx.NONE;
+    if is_gather {
+        loc_id = s.agg_local(res);
+    } else {
+        let (ok_v, vid) = src_local_or_zero(s, ol + 2);
+        if !ok_v { return; }
+        loc_id = vid;
+    }
+    if is_gather && loc_id == cx.NONE { return; }
+
+    for j in 0..sh.k {
+        let i64_r = idx_regs.as_slice()[j as usize];
+        let elem_ptr = s.r.fresh(regs.B64);
+        if sh.w == 1 {
+            s.op("add.u64 ");
+            s.emit_reg(regs.B64, elem_ptr);
+            s.sep();
+            s.emit_reg(regs.B64, base64);
+            s.sep();
+            s.emit_reg(regs.B64, i64_r);
+            s.end();
+        } else {
+            s.op("mad.lo.u64 ");
+            s.emit_reg(regs.B64, elem_ptr);
+            s.sep();
+            s.emit_reg(regs.B64, i64_r);
+            s.sep();
+            bytes.push_u32(&mut s.out, sh.w);
+            s.sep();
+            s.emit_reg(regs.B64, base64);
+            s.end();
+        }
+        if is_gather {
+            let tmp = s.r.fresh(wrc);
+            s.load_from_ptr(sp, wc, wrc, tmp, elem_ptr, 0);
+            store_local_lane(s, loc_id, (j as u64) * (sh.w as u64), wc, wrc, tmp);
+        } else {
+            let tmp = load_local_lane(s, loc_id, (j as u64) * (sh.w as u64), wc, wrc);
+            s.store_to_ptr(sp, wc, elem_ptr, 0, wrc, tmp);
+        }
+    }
+}
+
+// Normalizes mask lanes in `res` loaded by `IR_T_KW_LOAD` so each lane is all-0s or all-1s.
+pub fn norm_loaded_masks(s: &mut cx.Cx, ty: u32, res: u32) {
+    if res == NONE || ty == NONE || s.is_reg(res) { return; }
+    if !s.walk.may_hold_mask(s.l, s.m, ty) { return; }
+    let mut steps = vec.Vec::<layout.MaskStep>.new();
+    if !s.walk.steps(s.l, s.m, ty, layout.MASK_STEPS_MAX, &mut steps) {
+        s.fail("load: mask normalization step limit exceeded");
+        return;
+    }
+    if steps.len() == 0 { return; }
+    let dst_id = s.agg_local(res);
+    if dst_id == cx.NONE { return; }
+    let mut end_at = vec.Vec::<usize>.new();
+    let mut end_lbl = vec.Vec::<usize>.new();
+    for si in 0..steps.len() {
+        while end_at.len() > 0 && end_at.as_slice()[end_at.len() - 1] == si {
+            let lid = end_lbl.as_slice()[end_lbl.len() - 1];
+            end_at.truncate(end_at.len() - 1);
+            end_lbl.truncate(end_lbl.len() - 1);
+            s.emit_space_label("$L__NML_", lid);
+        }
+        let st = steps.as_slice()[si];
+        if st.kind == layout.STEP_IF_TAG {
+            let t_reg = load_local_lane(s, dst_id, st.off, u32_cls(), regs.B32);
+            let p_ne = s.r.fresh(regs.PRED);
+            s.op("setp.ne.u32 ");
+            s.emit_reg(regs.PRED, p_ne);
+            s.sep();
+            s.emit_reg(regs.B32, t_reg);
+            s.sep();
+            bytes.push_u32(&mut s.out, st.tag);
+            s.end();
+            let lid = s.out.len();
+            s.out.push(9);
+            s.out.push(64);
+            s.emit_reg(regs.PRED, p_ne);
+            bytes.push_str(&mut s.out, " bra $L__NML_");
+            bytes.push_u64(&mut s.out, lid as u64);
+            s.end();
+            end_at.push(si + 1 + st.skip);
+            end_lbl.push(lid);
+            continue;
+        }
+        let (mok, mbits, mk) = vtypes.mask_shape(s.m, st.ty);
+        if !mok { continue; }
+        let w = mbits / 8;
+        let wc = raw_cls(w);
+        let wrc = raw_rc(w);
+        for j in 0..mk {
+            let off = st.off + (j as u64) * (w as u64);
+            let cur = load_local_lane(s, dst_id, off, wc, wrc);
+            let p = s.r.fresh(regs.PRED);
+            s.op("setp.ne");
+            cx.push_arith(&mut s.out, vtypes.Cls.{ k: vtypes.K_INT, bits: if w == 1 then 16u32 else w * 8, signed: false, fmt: 0 });
+            s.out.push(32);
+            s.emit_reg(regs.PRED, p);
+            s.sep();
+            s.emit_reg(wrc, cur);
+            bytes.push_str(&mut s.out, ", 0");
+            s.end();
+            let norm_v = s.r.fresh(wrc);
+            s.op("selp");
+            bytes.push_str(&mut s.out, regs.reg_type(wrc));
+            s.out.push(32);
+            s.emit_reg(wrc, norm_v);
+            bytes.push_str(&mut s.out, if w == 1 then ", 255, 0, " else ", -1, 0, ");
+            s.emit_reg(regs.PRED, p);
+            s.end();
+            store_local_lane(s, dst_id, off, wc, wrc, norm_v);
+        }
+    }
+    while end_at.len() > 0 {
+        let lid = end_lbl.as_slice()[end_lbl.len() - 1];
+        end_at.truncate(end_at.len() - 1);
+        end_lbl.truncate(end_lbl.len() - 1);
+        s.emit_space_label("$L__NML_", lid);
+    }
+}
+
+pub fn select(s: &mut cx.Cx, i: usize) {
+    let m = s.m;
+    let op = m.ins_op.as_slice()[i];
+    let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+    let ty = m.ins_ty.as_slice()[i];
+    let res = m.ins_res.as_slice()[i];
+
+    if op >= tk.IR_T_MASK_DOT_ALL && op <= tk.IR_T_MASK_DOT_XOR {
+        emit_mask_op(s, op, ty, res, ol);
+        return;
+    }
+    if op == tk.IR_T_VEC_DOT_STORE || op == tk.IR_T_VEC_DOT_STORE_ALIGNED || op == tk.IR_T_VEC_DOT_STORE_STREAM || op == tk.IR_T_VEC_DOT_STORE_MASKED {
+        emit_vec_store(s, i, op, ol);
+        return;
+    }
+    if op == tk.IR_T_VEC_DOT_SCATTER {
+        emit_gather_scatter(s, i, false, ty, res, ol);
+        return;
+    }
+    if res == NONE || ty == NONE {
+        s.fail("vector op without result");
+        return;
+    }
+    if op == tk.IR_T_VEC_DOT_SPLAT {
+        emit_vec_splat(s, ty, res, ol);
+        return;
+    }
+    if op == tk.IR_T_VEC_DOT_ADD || op == tk.IR_T_VEC_DOT_SUB || op == tk.IR_T_VEC_DOT_MUL || op == tk.IR_T_VEC_DOT_DIV || op == tk.IR_T_VEC_DOT_COPYSIGN {
+        emit_vec_bin_float(s, op, ty, res, ol);
+        return;
+    }
+    if op == tk.IR_T_VEC_DOT_MIN || op == tk.IR_T_VEC_DOT_MAX || op == tk.IR_T_VEC_DOT_MIN_NUM || op == tk.IR_T_VEC_DOT_MAX_NUM || op == tk.IR_T_VEC_DOT_MIN_X86 || op == tk.IR_T_VEC_DOT_MAX_X86 {
+        emit_vec_minmax(s, op, ty, res, ol);
+        return;
+    }
+    if op == tk.IR_T_VEC_DOT_FMA {
+        emit_vec_fma(s, ty, res, ol);
+        return;
+    }
+    if op == tk.IR_T_VEC_DOT_ADD_DOT_WRAP || op == tk.IR_T_VEC_DOT_SUB_DOT_WRAP || op == tk.IR_T_VEC_DOT_MUL_DOT_WRAP || op == tk.IR_T_VEC_DOT_ADD_DOT_SAT || op == tk.IR_T_VEC_DOT_SUB_DOT_SAT || op == tk.IR_T_VEC_DOT_MUL_DOT_SAT || op == tk.IR_T_VEC_DOT_MUL_HI || op == tk.IR_T_VEC_DOT_DIV_LANES || op == tk.IR_T_VEC_DOT_DIV_CONST || op == tk.IR_T_VEC_DOT_AND || op == tk.IR_T_VEC_DOT_OR || op == tk.IR_T_VEC_DOT_XOR || op == tk.IR_T_VEC_DOT_ANDNOT {
+        emit_vec_bin_int(s, i, op, ty, res, ol);
+        return;
+    }
+    if op == tk.IR_T_VEC_DOT_CHECKED_ADD || op == tk.IR_T_VEC_DOT_CHECKED_SUB || op == tk.IR_T_VEC_DOT_CHECKED_MUL {
+        emit_vec_checked(s, op, ty, res, ol);
+        return;
+    }
+    if op == tk.IR_T_VEC_DOT_NEG || op == tk.IR_T_VEC_DOT_ABS || op == tk.IR_T_VEC_DOT_ABS_WRAP || op == tk.IR_T_VEC_DOT_SQRT || op == tk.IR_T_VEC_DOT_FLOOR || op == tk.IR_T_VEC_DOT_CEIL || op == tk.IR_T_VEC_DOT_ROUND || op == tk.IR_T_VEC_DOT_TRUNC || op == tk.IR_T_VEC_DOT_NOT || op == tk.IR_T_VEC_DOT_POPCOUNT || op == tk.IR_T_VEC_DOT_CLZ {
+        emit_vec_unary(s, i, op, ty, res, ol);
+        return;
+    }
+    if op == tk.IR_T_VEC_DOT_SHL || op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP {
+        emit_vec_shift(s, i, op, ty, res, ol);
+        return;
+    }
+    if op == tk.IR_T_VEC_DOT_EQ || op == tk.IR_T_VEC_DOT_NE || op == tk.IR_T_VEC_DOT_LT || op == tk.IR_T_VEC_DOT_LE || op == tk.IR_T_VEC_DOT_GT || op == tk.IR_T_VEC_DOT_GE {
+        emit_vec_cmp(s, op, ty, res, ol);
+        return;
+    }
+    if op == tk.IR_T_VEC_DOT_REDUCE_ADD || op == tk.IR_T_VEC_DOT_REDUCE_ADD_ORDERED || op == tk.IR_T_VEC_DOT_REDUCE_ADD_WRAP || op == tk.IR_T_VEC_DOT_REDUCE_MIN || op == tk.IR_T_VEC_DOT_REDUCE_MAX || op == tk.IR_T_VEC_DOT_REDUCE_AND || op == tk.IR_T_VEC_DOT_REDUCE_OR {
+        emit_vec_reduce(s, op, ty, res, ol);
+        return;
+    }
+    if op == tk.IR_T_VEC_DOT_SCAN_ADD || op == tk.IR_T_VEC_DOT_SCAN_ADD_WRAP {
+        emit_vec_scan(s, op, ty, res, ol);
+        return;
+    }
+    if op == tk.IR_T_VEC_DOT_BITCAST {
+        emit_vec_bitcast(s, ty, res, ol);
+        return;
+    }
+    if op == tk.IR_T_VEC_DOT_CAST_DOT_TRY {
+        emit_vec_cast_try(s, ty, res, ol);
+        return;
+    }
+    if op == tk.IR_T_VEC_DOT_CAST || op == tk.IR_T_VEC_DOT_CAST_DOT_WRAP || op == tk.IR_T_VEC_DOT_CAST_DOT_SAT || op == tk.IR_T_VEC_DOT_CAST_DOT_ROUND {
+        emit_vec_cast(s, op, ty, res, ol);
+        return;
+    }
+    if op == tk.IR_T_VEC_DOT_SPLIT || op == tk.IR_T_VEC_DOT_JOIN {
+        emit_vec_split_join(s, op, ty, res, ol);
+        return;
+    }
+    if op == tk.IR_T_VEC_DOT_WIDEN_LO || op == tk.IR_T_VEC_DOT_WIDEN_HI || op == tk.IR_T_VEC_DOT_NARROW_WRAP || op == tk.IR_T_VEC_DOT_NARROW_SAT {
+        emit_vec_widen_narrow(s, op, ty, res, ol);
+        return;
+    }
+    if op == tk.IR_T_VEC_DOT_PERMUTE || op == tk.IR_T_VEC_DOT_LOOKUP {
+        emit_vec_permute_lookup(s, op, ty, res, ol);
+        return;
+    }
+    if op == tk.IR_T_VEC_DOT_COMPRESS || op == tk.IR_T_VEC_DOT_EXPAND {
+        emit_vec_compress_expand(s, op == tk.IR_T_VEC_DOT_COMPRESS, ty, res, ol);
+        return;
+    }
+    if op == tk.IR_T_VEC_DOT_LOAD || op == tk.IR_T_VEC_DOT_LOAD_ALIGNED || op == tk.IR_T_VEC_DOT_LOAD_MASKED {
+        emit_vec_load(s, i, op, ty, res, ol);
+        return;
+    }
+    if op == tk.IR_T_VEC_DOT_GATHER {
+        emit_gather_scatter(s, i, true, ty, res, ol);
+        return;
+    }
+    s.fail("vector op has no PTX lowering");
+}

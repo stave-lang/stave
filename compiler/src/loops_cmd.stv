@@ -91,16 +91,18 @@ pub fn target_of(t: &str) -> Option<files.Target> {
     let b = mem.str_bytes(t);
     let x86 = "x86_64-linux";
     let a64 = "aarch64-linux";
-    let name = if text.eq_str(b, "x86_64-linux") || text.eq_str(b, "x86_64-linux-v2") then "x86_64-linux-v2" else if text.eq_str(b, "x86_64-linux-v3") then "x86_64-linux-v3" else if text.eq_str(b, "x86_64-linux-v4") then "x86_64-linux-v4" else if text.eq_str(b, "aarch64-linux") then "aarch64-linux" else if text.eq_str(b, "aarch64-linux+sve") then "aarch64-linux+sve" else if text.eq_str(b, "aarch64-linux+sve2") then "aarch64-linux+sve2" else if text.eq_str(b, "wasm32") then "wasm32" else if text.eq_str(b, "wasm32+simd128") then "wasm32+simd128" else "";
+    let gpu = "gpu-sm86";
+    let name = if text.eq_str(b, "x86_64-linux") || text.eq_str(b, "x86_64-linux-v2") then "x86_64-linux-v2" else if text.eq_str(b, "x86_64-linux-v3") then "x86_64-linux-v3" else if text.eq_str(b, "x86_64-linux-v4") then "x86_64-linux-v4" else if text.eq_str(b, "aarch64-linux") then "aarch64-linux" else if text.eq_str(b, "aarch64-linux+sve") then "aarch64-linux+sve" else if text.eq_str(b, "aarch64-linux+sve2") then "aarch64-linux+sve2" else if text.eq_str(b, "gpu-sm86") then "gpu-sm86" else if text.eq_str(b, "wasm32") then "wasm32" else if text.eq_str(b, "wasm32+simd128") then "wasm32+simd128" else "";
     let nb = mem.str_bytes(name);
     if nb.len() == 0 { return Option.None; }
-    let alias = if nb[0] == 120 then x86 else if nb[0] == 119 then "wasm32" else a64;
+    let alias = if nb[0] == 120 then x86 else if nb[0] == 119 then "wasm32" else if nb[0] == 103 then gpu else a64;
     return Option.Some(files.Target.{ name: string.String.from_str(name), alias: string.String.from_str(alias) });
 }
 
 // Resolves the runtime package directory under `lib` for `target`.
 pub fn runtime_dir(lib: &str, target: &files.Target) -> string.String {
-    let name = if bytes.is_wasm_target(bytes.target_row(target.name.as_bytes())) then "runtime-wasm" else "runtime";
+    let row = bytes.target_row(target.name.as_bytes());
+    let name = if bytes.is_wasm_target(row) then "runtime-wasm" else if bytes.is_gpu_target(row) then "runtime-gpu" else "runtime";
     return paths.join(lib, name);
 }
 

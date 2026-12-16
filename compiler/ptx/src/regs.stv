@@ -5,9 +5,9 @@
 // Classes: `.pred` for bool; `.b16` for 8- and 16-bit ints (an 8-bit value is kept sign- or
 // zero-extended to 16 bits after every op, so compares and widening read it as is); `.b32` for
 // 32-bit ints and char; `.b64` for 64-bit ints, usize, isize and thin pointers; `.f32` and `.f64`
-// for floats; `AGG` for aggregates/fat pointers in `.local` buffers; `MEM` for non-scalar
-// `.param` types without register or `.local` lowering (vectors, masks, 16-bit floats). Any
-// other type has no register or param layout.
+// for floats; `AGG` for aggregates, fat pointers, vectors, and masks in `.local` buffers; `MEM`
+// for 16-bit floats without register or `.local` lowering. Any other type has no register or
+// param layout.
 import be.layout;
 import ir.bytes;
 import ir.model;
@@ -32,8 +32,8 @@ pub fn is_reg(c: u8) -> bool {
     return c < N_CLASSES as% u8;
 }
 
-// The scalar register class of type t (`MEM` for vector/mask/f16 types, `NONE` for aggregates/fat
-// pointers or types with neither a PTX register nor a `.param .align A .b8` layout).
+// The scalar register class of type t (`MEM` for 16-bit float types, `NONE` for aggregates, fat
+// pointers, vectors, masks, or types with neither a PTX register nor a `.param` layout).
 pub fn class_of(m: &model.Module, t: u32) -> u8 {
     let c = vtypes.classify(m, t);
     if c.k == vtypes.K_BOOL { return PRED; }
@@ -47,17 +47,16 @@ pub fn class_of(m: &model.Module, t: u32) -> u8 {
         if c.fmt == vtypes.F64 { return F64; }
         return MEM;
     }
-    let tag = m.types.tag_of(t);
-    if tag == types.TK_VECTOR || tag == types.TK_MASK {
-        return MEM;
-    }
     return NONE;
 }
 
-// Whether type t has a valid aggregate/fat-ptr/fn-value `.local` buffer lowering under `l`.
+// Whether type t has a valid aggregate/fat-ptr/fn-value/vector/mask `.local` buffer lowering under `l`.
 pub fn is_agg_type(m: &model.Module, l: &layout.Layouts, t: u32) -> bool {
     let sh = l.shape(t);
-    if sh == layout.SH_NONE || sh == layout.SH_BYTES { return false; }
+    if sh == layout.SH_NONE { return false; }
+    if sh == layout.SH_BYTES {
+        return l.err(t) == layout.E_OK && l.size(t) > 0;
+    }
     let c = vtypes.classify(m, t);
     return c.k == vtypes.K_AGG || c.k == vtypes.K_FAT || c.k == vtypes.K_FN;
 }
@@ -81,6 +80,21 @@ pub struct Regs {
 }
 
 impl Regs {
+    // Empty register/local state with zero counters.
+    pub fn empty() -> Regs {
+        let mut r = Regs.{
+            cls: vec.Vec::<u8>.new(),
+            num: vec.Vec::<u32>.new(),
+            next: vec.Vec::<u32>.new(),
+            local_sz: vec.Vec::<u64>.new(),
+            local_al: vec.Vec::<u64>.new(),
+        };
+        for _ in 0..N_CLASSES {
+            r.next.push(0);
+        }
+        return r;
+    }
+
     // Registers and `.local` slots for the nv values of fn f; `bad` is the first value whose
     // type cannot live in a PTX register, `MEM` param, or laid-out `.local` buffer, or nv when all fit.
     pub fn assign_with_layout(m: &model.Module, l: &layout.Layouts, f: usize) -> (Regs, usize) {

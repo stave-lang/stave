@@ -1,0 +1,191 @@
+// Primary CUDA context activation, CU_LIMIT_STACK_SIZE configuration, PTX/cubin loading, and
+// cooperative occupancy computation.
+import driver;
+import image;
+import std.mem;
+import std.string;
+import std.vec;
+
+pub struct LoadedModule {
+    pub module: usize,
+    pub entry_func: usize,
+    pub launch_stream: usize,
+    pub grid_blocks: u32,
+}
+
+pub fn retain_and_activate(api: &driver.DriverApi, dev: i32) -> Result<usize, string.String> {
+    let mut ctx: usize = 0;
+    let r1 = api.device_primary_ctx_retain(&mut ctx, dev);
+    if r1 != driver.CUDA_SUCCESS {
+        return Result.Err(api.format_driver_error("cuDevicePrimaryCtxRetain", r1));
+    }
+    let r2 = api.ctx_set_current(ctx);
+    if r2 != driver.CUDA_SUCCESS {
+        return Result.Err(api.format_driver_error("cuCtxSetCurrent", r2));
+    }
+    return Result.Ok(ctx);
+}
+
+pub fn set_stack_limit(api: &driver.DriverApi, stack_bytes: u32) -> Result<(), string.String> {
+    let r = api.ctx_set_limit(driver.CU_LIMIT_STACK_SIZE, stack_bytes as usize);
+    if r != driver.CUDA_SUCCESS {
+        return Result.Err(api.format_driver_error("cuCtxSetLimit", r));
+    }
+    return Result.Ok(());
+}
+
+fn cstr_trim_string(buf: &[u8]) -> string.String {
+    let mut n: usize = 0;
+    while n < buf.len() && buf[n] != 0 {
+        n = n + 1;
+    }
+    while n > 0 && (buf[n - 1] == 10 || buf[n - 1] == 13 || buf[n - 1] == 32) {
+        n = n - 1;
+    }
+    let mut v = vec.Vec::<u8>.with_capacity(n);
+    v.extend_from_slice(&buf[0..n]);
+    return match string.String.from_utf8(v) {
+        Result.Ok(s) => s,
+        Result.Err(_) => string.String.new(),
+    };
+}
+
+pub fn load_module_and_resolve(
+    api: &driver.DriverApi,
+    dev: i32,
+    driver_version: i32,
+    img: &image.GpuProgramImage,
+) -> Result<LoadedModule, string.String> {
+    let mut info_log = [0u8; 4096];
+    let mut err_log = [0u8; 4096];
+    let info_ptr = &mut info_log[0] as *mut u8 as usize;
+    let err_ptr = &mut err_log[0] as *mut u8 as usize;
+
+    let mut payload_ptx = vec.Vec::<u8>.new();
+    let mut image_ptr: usize = 0;
+    let mut mod_h: usize = 0;
+    let mut r_mod: i32 = driver.CUDA_SUCCESS;
+
+    if img.cubin.len() > 0 {
+        image_ptr = mem.slice_ptr(img.cubin.as_slice()) as usize;
+        let mut opts4: [u32; 4] = [
+            driver.CU_JIT_INFO_LOG_BUFFER,
+            driver.CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES,
+            driver.CU_JIT_ERROR_LOG_BUFFER,
+            driver.CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES,
+        ];
+        let mut vals4: [usize; 4] = [
+            info_ptr,
+            info_log.len(),
+            err_ptr,
+            err_log.len(),
+        ];
+        r_mod = api.module_load_data_ex(
+            &mut mod_h,
+            image_ptr,
+            4,
+            &mut opts4[0] as *mut u32 as usize,
+            &mut vals4[0] as *mut usize as usize,
+        );
+    } else {
+        payload_ptx = img.ptx_z();
+        image_ptr = mem.slice_ptr(payload_ptx.as_slice()) as usize;
+        let mut opts6: [u32; 6] = [
+            driver.CU_JIT_MAX_REGISTERS,
+            driver.CU_JIT_THREADS_PER_BLOCK,
+            driver.CU_JIT_INFO_LOG_BUFFER,
+            driver.CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES,
+            driver.CU_JIT_ERROR_LOG_BUFFER,
+            driver.CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES,
+        ];
+        let mut vals6: [usize; 6] = [
+            img.config.maxnreg as usize,
+            img.config.block_r as usize,
+            info_ptr,
+            info_log.len(),
+            err_ptr,
+            err_log.len(),
+        ];
+        r_mod = api.module_load_data_ex(
+            &mut mod_h,
+            image_ptr,
+            6,
+            &mut opts6[0] as *mut u32 as usize,
+            &mut vals6[0] as *mut usize as usize,
+        );
+    }
+
+    if r_mod == driver.CUDA_ERROR_UNSUPPORTED_PTX_VERSION {
+        let min_v = driver.MIN_CUDA_DRIVER_VERSION;
+        let ge = "\u{2265}";
+        return Result.Err(f"no CUDA device of compute capability {ge} 8.6: CUDA driver too old: version {driver_version}, need {min_v} or newer");
+    }
+    if r_mod != driver.CUDA_SUCCESS {
+        let base_err = api.format_driver_error("cuModuleLoadDataEx", r_mod);
+        let jit_msg = cstr_trim_string(&err_log);
+        if jit_msg.is_empty() {
+            return Result.Err(base_err);
+        }
+        return Result.Err(f"{base_err} ({jit_msg})");
+    }
+
+    let mut func: usize = 0;
+    let r_fn = api.module_get_function(&mut func, mod_h, "__stave_rt\0");
+    if r_fn != driver.CUDA_SUCCESS {
+        return Result.Err(api.format_driver_error("cuModuleGetFunction", r_fn));
+    }
+
+    if img.config.kernel_shared_bytes > 0 {
+        let r_attr = api.func_set_attribute(
+            func,
+            driver.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+            img.config.kernel_shared_bytes as% i32,
+        );
+        if r_attr != driver.CUDA_SUCCESS {
+            return Result.Err(api.format_driver_error("cuFuncSetAttribute", r_attr));
+        }
+    }
+
+    let mut coop_ok: i32 = 0;
+    let r_coop = api.device_get_attribute(&mut coop_ok, driver.CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH, dev);
+    if r_coop != driver.CUDA_SUCCESS {
+        return Result.Err(api.format_driver_error("cuDeviceGetAttribute", r_coop));
+    }
+    if coop_ok == 0 {
+        return Result.Err(string.String.from_str("CUDA device does not support cooperative kernel launch"));
+    }
+
+    let mut sm_count: i32 = 0;
+    let r_sm = api.device_get_attribute(&mut sm_count, driver.CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev);
+    if r_sm != driver.CUDA_SUCCESS {
+        return Result.Err(api.format_driver_error("cuDeviceGetAttribute", r_sm));
+    }
+
+    let mut blocks_per_sm: i32 = 0;
+    let r_occ = api.occupancy_max_active_blocks(
+        &mut blocks_per_sm,
+        func,
+        img.config.block_r as% i32,
+        img.config.kernel_shared_bytes as usize,
+    );
+    if r_occ != driver.CUDA_SUCCESS {
+        return Result.Err(api.format_driver_error("cuOccupancyMaxActiveBlocksPerMultiprocessor", r_occ));
+    }
+    let total_blocks_i = sm_count * blocks_per_sm;
+    if total_blocks_i <= 0 {
+        return Result.Err(string.String.from_str("cooperative occupancy returned zero active blocks per SM"));
+    }
+
+    let mut launch_stream: usize = 0;
+    let r_st = api.stream_create(&mut launch_stream, driver.CU_STREAM_NON_BLOCKING);
+    if r_st != driver.CUDA_SUCCESS {
+        return Result.Err(api.format_driver_error("cuStreamCreate", r_st));
+    }
+
+    return Result.Ok(LoadedModule.{
+        module: mod_h,
+        entry_func: func,
+        launch_stream: launch_stream,
+        grid_blocks: total_blocks_i as% u32,
+    });
+}

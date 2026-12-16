@@ -519,8 +519,24 @@ pub fn side_written(m: &model.Module, bm: &BodyMap, s: Side) -> (bool, u8, u32, 
     return (true, witness.ND_LEN, s.id, 0, arith.I128_ZERO);
 }
 
-pub fn fold_to(m: &model.Module, bm: &BodyMap, o_in: Opnd, stop: u32, emit: bool, w: &mut witness.FnWitness) -> (bool, Term) {
-    let start = w.e_fk.len();
+struct FoldEdge {
+    fk: u8,
+    fa: u32,
+    fb: u32,
+    tk: u8,
+    ta: u32,
+    tb: u32,
+    whi: u64,
+    wlo: u64,
+    sk: u8,
+    sa: u32,
+}
+
+impl Copy for FoldEdge {}
+
+const ZERO_FOLD_EDGE: FoldEdge = FoldEdge.{ fk: 0, fa: 0, fb: 0, tk: 0, ta: 0, tb: 0, whi: 0, wlo: 0, sk: 0, sa: 0 };
+
+fn fold_exec(m: &model.Module, bm: &BodyMap, o_in: Opnd, stop: u32, emit: bool, out: &mut [FoldEdge], out_n: &mut usize) -> (bool, Term) {
     let mut o = o_in;
     let mut k = arith.I128_ZERO;
     let mut nested: u32 = 0;
@@ -529,14 +545,10 @@ pub fn fold_to(m: &model.Module, bm: &BodyMap, o_in: Opnd, stop: u32, emit: bool
         let (is_sc, sc) = small_const(m, bm, o);
         if is_sc {
             let (ok_add, ks) = arith.i128_checked_add(k, sc);
-            if !ok_add {
-                if emit { truncate_edges(w, start); }
-                return (false, TERM_ZERO);
-            }
+            if !ok_add { return (false, TERM_ZERO); }
             return (true, Term.{ node: ZERO, khi: ks.hi, klo: ks.lo, root: NONE });
         }
         if o.kind != model.O_VALUE || !int_ty(m, bm, o.id).0 {
-            if emit { truncate_edges(w, start); }
             return (false, TERM_ZERO);
         }
         let v = o.id;
@@ -549,7 +561,9 @@ pub fn fold_to(m: &model.Module, bm: &BodyMap, o_in: Opnd, stop: u32, emit: bool
             let (ok_fn, fnode) = node_id(witness.ND_FIELD, sf_p, sf_field);
             if !ok_fn { return (true, opaque); }
             if emit {
-                push_edge(w, witness.ND_VAL, v, 0, witness.ND_FIELD, sf_p, sf_field, arith.I128_ZERO, sf_sk, d, 0, 1);
+                if *out_n >= out.len() { return (false, TERM_ZERO); }
+                out[*out_n] = FoldEdge.{ fk: witness.ND_VAL, fa: v, fb: 0, tk: witness.ND_FIELD, ta: sf_p, tb: sf_field, whi: 0, wlo: 0, sk: sf_sk, sa: d };
+                *out_n = *out_n + 1;
             }
             return (true, Term.{ node: fnode, khi: k.hi, klo: k.lo, root: v });
         }
@@ -568,11 +582,12 @@ pub fn fold_to(m: &model.Module, bm: &BodyMap, o_in: Opnd, stop: u32, emit: bool
             let (ok_w, tk, ta, tb, kx) = written(m, bm, next_o);
             let (ok_ew, ew) = arith.i128_checked_add(kx, c);
             let (ok_nk, nk) = arith.i128_checked_add(k, c);
-            if !ok_w || !ok_ew || !ok_nk {
-                if emit { truncate_edges(w, start); }
-                return (false, TERM_ZERO);
+            if !ok_w || !ok_ew || !ok_nk { return (false, TERM_ZERO); }
+            if emit {
+                if *out_n >= out.len() { return (false, TERM_ZERO); }
+                out[*out_n] = FoldEdge.{ fk: witness.ND_VAL, fa: v, fb: 0, tk: tk, ta: ta, tb: tb, whi: ew.hi, wlo: ew.lo, sk: witness.SRC_ARITH, sa: d };
+                *out_n = *out_n + 1;
             }
-            if emit { push_edge(w, witness.ND_VAL, v, 0, tk, ta, tb, ew, witness.SRC_ARITH, d, 0, 1); }
             k = nk;
             o = next_o;
         } else if op == ops.IR_T_KW_SUB && on == 2 {
@@ -583,26 +598,32 @@ pub fn fold_to(m: &model.Module, bm: &BodyMap, o_in: Opnd, stop: u32, emit: bool
             let (ok_w, tk, ta, tb, kx) = written(m, bm, x);
             let (ok_ew, ew) = arith.i128_checked_sub(kx, c);
             let (ok_nk, nk) = arith.i128_checked_sub(k, c);
-            if !ok_w || !ok_ew || !ok_nk {
-                if emit { truncate_edges(w, start); }
-                return (false, TERM_ZERO);
+            if !ok_w || !ok_ew || !ok_nk { return (false, TERM_ZERO); }
+            if emit {
+                if *out_n >= out.len() { return (false, TERM_ZERO); }
+                out[*out_n] = FoldEdge.{ fk: witness.ND_VAL, fa: v, fb: 0, tk: tk, ta: ta, tb: tb, whi: ew.hi, wlo: ew.lo, sk: witness.SRC_ARITH, sa: d };
+                *out_n = *out_n + 1;
             }
-            if emit { push_edge(w, witness.ND_VAL, v, 0, tk, ta, tb, ew, witness.SRC_ARITH, d, 0, 1); }
             k = nk;
             o = x;
         } else if (op == ops.IR_T_KW_CAST || op == ops.IR_T_CAST_DOT_WRAP || op == ops.IR_T_CAST_DOT_SAT) && on == 1 {
             let x = opnd_at(m, ol);
             if x.kind != model.O_VALUE || !widens(m, bm, x.id, v) { return (true, opaque); }
-            if emit { push_edge(w, witness.ND_VAL, v, 0, witness.ND_VAL, x.id, 0, arith.I128_ZERO, witness.SRC_CAST, d, 0, 1); }
+            if emit {
+                if *out_n >= out.len() { return (false, TERM_ZERO); }
+                out[*out_n] = FoldEdge.{ fk: witness.ND_VAL, fa: v, fb: 0, tk: witness.ND_VAL, ta: x.id, tb: 0, whi: 0, wlo: 0, sk: witness.SRC_CAST, sa: d };
+                *out_n = *out_n + 1;
+            }
             o = x;
         } else if op == ops.IR_T_SLICE_DOT_LEN && on == 1 {
             let s = opnd_at(m, ol);
-            if s.kind != model.O_VALUE {
-                if emit { truncate_edges(w, start); }
-                return (false, TERM_ZERO);
-            }
+            if s.kind != model.O_VALUE { return (false, TERM_ZERO); }
             let sv = s.id;
-            if emit { push_edge(w, witness.ND_VAL, v, 0, witness.ND_LEN, sv, 0, arith.I128_ZERO, witness.SRC_SLICE_LEN, d, 0, 1); }
+            if emit {
+                if *out_n >= out.len() { return (false, TERM_ZERO); }
+                out[*out_n] = FoldEdge.{ fk: witness.ND_VAL, fa: v, fb: 0, tk: witness.ND_LEN, ta: sv, tb: 0, whi: 0, wlo: 0, sk: witness.SRC_SLICE_LEN, sa: d };
+                *out_n = *out_n + 1;
+            }
             let ds = if stop != sv && (sv as usize) < bm.nv then bm.def_inst.as_slice()[sv as usize] else NONE;
             if ds != NONE {
                 let srow = bm.inst_row.as_slice()[ds as usize] as usize;
@@ -610,11 +631,12 @@ pub fn fold_to(m: &model.Module, bm: &BodyMap, o_in: Opnd, stop: u32, emit: bool
                     let n_op = opnd_at(m, m.ins_opnd_lo.as_slice()[srow] as usize + 1);
                     let (ok_w, tk, ta, tb, kn) = written(m, bm, n_op);
                     nested = nested + 1;
-                    if !ok_w || nested > DEPTH {
-                        if emit { truncate_edges(w, start); }
-                        return (false, TERM_ZERO);
+                    if !ok_w || nested > DEPTH { return (false, TERM_ZERO); }
+                    if emit {
+                        if *out_n >= out.len() { return (false, TERM_ZERO); }
+                        out[*out_n] = FoldEdge.{ fk: witness.ND_LEN, fa: sv, fb: 0, tk: tk, ta: ta, tb: tb, whi: kn.hi, wlo: kn.lo, sk: witness.SRC_SLICE_MAKE, sa: ds };
+                        *out_n = *out_n + 1;
                     }
-                    if emit { push_edge(w, witness.ND_LEN, sv, 0, tk, ta, tb, kn, witness.SRC_SLICE_MAKE, ds, 0, 1); }
                     o = n_op;
                     iter = 0;
                     continue;
@@ -624,14 +646,28 @@ pub fn fold_to(m: &model.Module, bm: &BodyMap, o_in: Opnd, stop: u32, emit: bool
         } else {
             return (true, opaque);
         }
-        if !arith.i128_in_max_const(k) {
-            if emit { truncate_edges(w, start); }
-            return (false, TERM_ZERO);
-        }
+        if !arith.i128_in_max_const(k) { return (false, TERM_ZERO); }
         iter = iter + 1;
     }
-    if emit { truncate_edges(w, start); }
     return (false, TERM_ZERO);
+}
+
+pub fn fold_to(m: &model.Module, bm: &BodyMap, o_in: Opnd, stop: u32, emit: bool, w: &mut witness.FnWitness) -> (bool, Term) {
+    if !emit {
+        let mut empty: [FoldEdge; 0] = [];
+        let mut n: usize = 0;
+        return fold_exec(m, bm, o_in, stop, false, &mut empty, &mut n);
+    }
+    let mut buf = [ZERO_FOLD_EDGE; 96];
+    let mut n: usize = 0;
+    let (ok, t) = fold_exec(m, bm, o_in, stop, true, &mut buf, &mut n);
+    if ok {
+        for i in 0..n {
+            let e = buf[i];
+            push_edge(w, e.fk, e.fa, e.fb, e.tk, e.ta, e.tb, arith.I128.{ hi: e.whi, lo: e.wlo }, e.sk, e.sa, 0, 1);
+        }
+    }
+    return (ok, t);
 }
 
 pub fn fold(m: &model.Module, bm: &BodyMap, o: Opnd, emit: bool, w: &mut witness.FnWitness) -> (bool, Term) {
@@ -639,8 +675,9 @@ pub fn fold(m: &model.Module, bm: &BodyMap, o: Opnd, emit: bool, w: &mut witness
 }
 
 pub fn fold_no_emit(m: &model.Module, bm: &BodyMap, o: Opnd) -> (bool, Term) {
-    let mut dummy = empty_witness_raw(0);
-    return fold_to(m, bm, o, NONE, false, &mut dummy);
+    let mut empty: [FoldEdge; 0] = [];
+    let mut n: usize = 0;
+    return fold_exec(m, bm, o, NONE, false, &mut empty, &mut n);
 }
 
 fn len_down(m: &model.Module, bm: &BodyMap, s: u32, stop: u32, emit: bool, w: &mut witness.FnWitness) -> (bool, Term) {
@@ -651,7 +688,7 @@ fn len_down(m: &model.Module, bm: &BodyMap, s: u32, stop: u32, emit: bool, w: &m
             let n_op = opnd_at(m, m.ins_opnd_lo.as_slice()[row] as usize + 1);
             let (ok_w, tk, ta, tb, kn) = written(m, bm, n_op);
             if !ok_w { return (false, TERM_ZERO); }
-            let start = w.e_fk.len();
+            let start = if emit then w.e_fk.len() else 0usize;
             if emit { push_edge(w, witness.ND_LEN, s, 0, tk, ta, tb, kn, witness.SRC_SLICE_MAKE, d, 0, 1); }
             let (ok_f, tf) = fold_to(m, bm, n_op, stop, emit, w);
             if !ok_f && emit { truncate_edges(w, start); }
@@ -661,10 +698,33 @@ fn len_down(m: &model.Module, bm: &BodyMap, s: u32, stop: u32, emit: bool, w: &m
     return (true, Term.{ node: len_node(s), khi: 0, klo: 0, root: NONE });
 }
 
-pub fn side_term_to(m: &model.Module, bm: &BodyMap, s: Side, stop: u32, w: &mut witness.FnWitness) -> (bool, Term) {
+fn len_down_no_emit(m: &model.Module, bm: &BodyMap, s: u32, stop: u32) -> (bool, Term) {
+    let d = if stop != s && (s as usize) < bm.nv then bm.def_inst.as_slice()[s as usize] else NONE;
+    if d != NONE {
+        let row = bm.inst_row.as_slice()[d as usize] as usize;
+        if m.ins_op.as_slice()[row] == ops.IR_T_SLICE_DOT_MAKE && m.ins_opnd_n.as_slice()[row] >= 2 {
+            let n_op = opnd_at(m, m.ins_opnd_lo.as_slice()[row] as usize + 1);
+            if !written(m, bm, n_op).0 { return (false, TERM_ZERO); }
+            let mut empty: [FoldEdge; 0] = [];
+            let mut n: usize = 0;
+            return fold_exec(m, bm, n_op, stop, false, &mut empty, &mut n);
+        }
+    }
+    return (true, Term.{ node: len_node(s), khi: 0, klo: 0, root: NONE });
+}
+
+pub fn side_term_no_emit(m: &model.Module, bm: &BodyMap, s: Side, stop: u32) -> (bool, Term) {
     if s.kind == SIDE_ZERO { return (true, term_const(0)); }
-    if s.kind == SIDE_VAL { return fold_to(m, bm, Opnd.{ kind: s.okind, id: s.id }, stop, false, w); }
-    return len_down(m, bm, s.id, stop, false, w);
+    if s.kind == SIDE_VAL {
+        let mut empty: [FoldEdge; 0] = [];
+        let mut n: usize = 0;
+        return fold_exec(m, bm, Opnd.{ kind: s.okind, id: s.id }, stop, false, &mut empty, &mut n);
+    }
+    return len_down_no_emit(m, bm, s.id, stop);
+}
+
+pub fn side_term_to(m: &model.Module, bm: &BodyMap, s: Side, stop: u32, w: &mut witness.FnWitness) -> (bool, Term) {
+    return side_term_no_emit(m, bm, s, stop);
 }
 
 pub fn down(m: &model.Module, bm: &BodyMap, o: Opnd, w: &mut witness.FnWitness) {

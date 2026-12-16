@@ -1,0 +1,69 @@
+//~ STDOUT slice_sum_unsigned_edges.stdout
+// Exact boundary sums for unsigned slices (`u8`, `u16`, `u32`, `u64`, `usize`) across scalar,
+// SIMD 128-bit, AVX2 256-bit, and tail elements without spurious overflow.
+import std.debug;
+import std.io;
+import std.vec;
+
+fn main() -> i32 {
+    // u8: max = 255 at 15, 16, 17, 31, 32, 33, 1024, 1025
+    let u8_lens = [15usize, 16, 17, 31, 32, 33, 1024, 1025];
+    for k in 0..u8_lens.len() {
+        let n = u8_lens[k];
+        let mut v = vec.Vec::<u8>.filled(n, 0u8);
+        v.as_mut_slice()[0] = 200;
+        v.as_mut_slice()[n - 1] = 55;
+        debug.assert(v.as_slice().sum() == 255, "u8 max sum");
+    }
+    let u8_unif: [u8; 17] = [15; 17];
+    debug.assert((&u8_unif[0..17]).sum() == 255, "u8 uniform 255");
+
+    // u16: max = 65535 at 7, 8, 9, 15, 16, 17, 512, 513
+    let u16_lens = [7usize, 8, 9, 15, 16, 17, 512, 513];
+    for k in 0..u16_lens.len() {
+        let n = u16_lens[k];
+        let mut v = vec.Vec::<u16>.filled(n, 0u16);
+        v.as_mut_slice()[0] = 40000;
+        v.as_mut_slice()[n / 2] = 20000;
+        v.as_mut_slice()[n - 1] = 5535;
+        debug.assert(v.as_slice().sum() == 65535, "u16 max sum");
+    }
+    let u16_unif: [u16; 5] = [13107; 5];
+    debug.assert((&u16_unif[0..5]).sum() == 65535, "u16 5x");
+
+    // u32: max = 0xFFFF_FFFF across short, 4, 8, tail, and >= 256
+    let u32_lens = [3usize, 4, 5, 7, 8, 9, 256, 257];
+    for k in 0..u32_lens.len() {
+        let n = u32_lens[k];
+        let mut v = vec.Vec::<u32>.filled(n, 0u32);
+        v.as_mut_slice()[0] = 0x8000_0000;
+        v.as_mut_slice()[1] = 0x4000_0000;
+        v.as_mut_slice()[n - 1] = 0x3FFF_FFFF;
+        debug.assert(v.as_slice().sum() == 0xFFFF_FFFF, "u32 max sum");
+    }
+    let u32_4: [u32; 4] = [0x4000_0000, 0x4000_0000, 0x4000_0000, 0x3FFF_FFFF];
+    debug.assert((&u32_4[0..4]).sum() == 0xFFFF_FFFF, "u32 4-lane max");
+
+    // u64: max = ~0u64 across short, 2, 4, tail, and >= 128
+    let u64_lens = [1usize, 2, 3, 4, 5, 128, 129];
+    for k in 0..u64_lens.len() {
+        let n = u64_lens[k];
+        let mut v = vec.Vec::<u64>.filled(n, 0u64);
+        if n == 1 {
+            v.as_mut_slice()[0] = ~0u64;
+        } else {
+            v.as_mut_slice()[0] = 0x8000_0000_0000_0000;
+            v.as_mut_slice()[n - 1] = 0x7FFF_FFFF_FFFF_FFFF;
+        }
+        debug.assert(v.as_slice().sum() == ~0u64, "u64 max sum");
+    }
+
+    // usize: max = ~0usize
+    let mut us = vec.Vec::<usize>.filled(131, 0usize);
+    us.as_mut_slice()[3] = (~0usize) / 2;
+    us.as_mut_slice()[130] = ((~0usize) / 2) + 1;
+    debug.assert(us.as_slice().sum() == ~0usize, "usize max sum");
+
+    io.print("slice_sum_unsigned_edges ok\n");
+    return 0;
+}

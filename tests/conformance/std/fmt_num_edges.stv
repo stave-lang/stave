@@ -1,0 +1,54 @@
+//~ STDOUT fmt_num_edges.stdout
+// Boundary round-trips for `std.fmt.write_u64` / Display and `std.num.parse_u64`
+// across `0`, `10^9` reduction steps, `u32::MAX`, `u64::MAX`, and overflow boundaries.
+import std.debug;
+import std.fmt;
+import std.io;
+import std.num;
+import std.string;
+
+fn check_roundtrip(v: u64, expected: &str) {
+    let mut s = string.String.new();
+    fmt.write_u64(&mut s, v);
+    debug.assert(s.as_str().eq(expected), f"fmt mismatch for {expected}");
+    debug.assert(f"{v}".as_str().eq(expected), f"display mismatch for {expected}");
+    debug.assert(num.parse_u64(expected).unwrap() == v, f"parse mismatch for {expected}");
+}
+
+fn main() -> i32 {
+    check_roundtrip(0, "0");
+    check_roundtrip(1, "1");
+    check_roundtrip(9, "9");
+    check_roundtrip(10, "10");
+    check_roundtrip(99, "99");
+    check_roundtrip(100, "100");
+    check_roundtrip(999, "999");
+    check_roundtrip(1000, "1000");
+    check_roundtrip(99_999_999, "99999999");
+    check_roundtrip(100_000_000, "100000000");
+    check_roundtrip(999_999_999, "999999999");
+    check_roundtrip(1_000_000_000, "1000000000");
+    check_roundtrip(1_000_000_001, "1000000001");
+    check_roundtrip(4_294_967_295, "4294967295");
+    check_roundtrip(4_294_967_296, "4294967296");
+    check_roundtrip(999_999_999_999_999_999, "999999999999999999");
+    check_roundtrip(1_000_000_000_000_000_000, "1000000000000000000");
+    check_roundtrip(1_000_000_000_000_000_001, "1000000000000000001");
+    check_roundtrip(1_844_674_407_370_955_161, "1844674407370955161");
+    check_roundtrip(18_446_744_073_709_551_614, "18446744073709551614");
+    check_roundtrip(18_446_744_073_709_551_615, "18446744073709551615");
+
+    // Non-digit and overflow rejections around MAX_DIV_10 and ASCII '0'-1 / '9'+1
+    debug.assert(num.parse_u64("").is_none(), "empty");
+    debug.assert(num.parse_u64("/").is_none(), "char below 0");
+    debug.assert(num.parse_u64(":").is_none(), "char above 9");
+    debug.assert(num.parse_u64("123a").is_none(), "trailing letter");
+    debug.assert(num.parse_u64("a123").is_none(), "leading letter");
+    debug.assert(num.parse_u64("18446744073709551616").is_none(), "u64::MAX + 1");
+    debug.assert(num.parse_u64("18446744073709551620").is_none(), "acc > MAX_DIV_10");
+    debug.assert(num.parse_u64("184467440737095516150").is_none(), "21 digits");
+    debug.assert(num.parse_u64("99999999999999999999").is_none(), "max 20 digits");
+
+    io.print("fmt_num_edges ok\n");
+    return 0;
+}

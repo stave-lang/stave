@@ -1,0 +1,249 @@
+// runtime.thread: lock-free GPU region queue and help-own-region synchronization.
+//
+// Resident worker warps poll the lock-free Vyukov bounded MPMC queue (`QUEUE`) and `ControlBlock.stop`.
+// `start`, `join`, `scope_spawn`, and `scope_join` enqueue closures onto `QUEUE` and execute any
+// unclaimed tasks of their own region locally during `join` / `scope_join` wait.
+
+import core.src.queue_core;
+import core.src.wire;
+import runtime.alloc;
+import runtime.atomic;
+import runtime.errtrace;
+import runtime.gpu.channel;
+import runtime.panic;
+import runtime.state;
+
+extern "stave-intrinsic" {
+    fn laneid() -> u32;
+}
+
+pub type Thread = queue_core.TaskRecord;
+
+static mut QUEUE: queue_core.QueueCore = queue_core.QueueCore.{
+    slots: 0,
+    cap: 0,
+    mask: 0,
+    head: 0,
+    q_tail: 0,
+};
+static mut QUEUE_SLOTS: [u64; queue_core.QUEUE_CAP * 2] = [0u64; queue_core.QUEUE_CAP * 2];
+static mut QUEUE_INIT_LOCK: u32 = 0;
+
+fn q_load64(addr: usize) -> u64 {
+    return unsafe("addr is an aligned global QueueCore/QueueSlot u64") atomic.load_u64(addr as *const u64);
+}
+
+fn q_store64(addr: usize, v: u64) {
+    unsafe("addr is an aligned global QueueCore/QueueSlot u64") {
+        let _ = atomic.swap_u64(addr as *mut u64, v);
+    }
+}
+
+fn q_cas64(addr: usize, expected: u64, new: u64) -> u64 {
+    return unsafe("addr is an aligned global QueueCore/QueueSlot u64") atomic.cas_u64(addr as *mut u64, expected, new);
+}
+
+fn q_cas32(addr: usize, expected: u32, new: u32) -> u32 {
+    return unsafe("addr is an aligned global TaskRecord.state u32") atomic.cas_u32(addr as *mut u32, expected, new);
+}
+
+fn q_store32(addr: usize, v: u32) {
+    unsafe("addr is an aligned global TaskRecord.state u32") {
+        let _ = atomic.swap_u32(addr as *mut u32, v);
+    }
+}
+
+pub fn init_queue() {
+    let lockp = unsafe("QUEUE_INIT_LOCK is static global storage") &mut QUEUE_INIT_LOCK as *mut u32;
+    unsafe("lockp is QUEUE_INIT_LOCK") { atomic.lock(lockp); }
+    unsafe("QUEUE_INIT_LOCK is held") {
+        if QUEUE.slots == 0 {
+            let buf = &mut QUEUE_SLOTS as *mut [u64; queue_core.QUEUE_CAP * 2] as usize;
+            QUEUE.init(buf, queue_core.QUEUE_CAP);
+        }
+    }
+    unsafe("this thread holds QUEUE_INIT_LOCK") { atomic.unlock(lockp); }
+}
+
+fn ensure_queue_init() {
+    let ready = unsafe("QUEUE.slots is non-zero once initialized") atomic.load_u64(&QUEUE.slots as *const usize as *const u64);
+    if ready != 0 {
+        return;
+    }
+    init_queue();
+}
+
+fn fn_words(f: fn()) -> [usize; 2] {
+    return unsafe("a fn value is two words, code then environment") *(&f as *const fn() as *const [usize; 2]);
+}
+
+pub unsafe("t is a live TaskRecord")
+fn run_queued(t: *mut Thread) {
+    let w: [usize; 2] = unsafe("t is a live TaskRecord holding code and env") [(*t).code, (*t).env];
+    let f = unsafe("w holds the two words of a fn value") *(&w as *const [usize; 2] as *const fn());
+    let saved = errtrace.save();
+    errtrace.clear();
+    let prev_site = panic.user_site();
+    panic.set_user_site(unsafe("t is a live TaskRecord") (*t).site);
+    f();
+    panic.set_user_site(prev_site);
+    errtrace.restore(&saved);
+}
+
+fn run_task(t: *mut queue_core.TaskRecord) {
+    unsafe("t is a live TaskRecord") { run_queued(t); }
+}
+
+pub unsafe("f and everything it captures stay valid until join(handle) returns")
+fn start(f: fn()) -> usize {
+    ensure_queue_init();
+    let w = fn_words(f);
+    let sz = size_of::<queue_core.TaskRecord>();
+    let al = align_of::<queue_core.TaskRecord>();
+    let t = alloc.alloc(sz, al) as *mut queue_core.TaskRecord;
+    let site = panic.user_site();
+    unsafe("t is a freshly allocated TaskRecord") {
+        t.write(queue_core.TaskRecord.{
+            state: queue_core.TASK_QUEUED,
+            site: site,
+            code: w[0],
+            env: w[1],
+            next: 0,
+        });
+    }
+    let pushed = unsafe("QUEUE is initialized and t stays live until join") queue_core.try_push(
+        &mut QUEUE,
+        t as usize,
+        q_load64,
+        q_store64,
+        q_cas64,
+    );
+    if !pushed {
+        unsafe("t is owned by this thread when push fails") {
+            q_store32(&mut (*t).state as *mut u32 as usize, queue_core.TASK_LOCAL);
+        }
+    }
+    let ctl = channel.control_block();
+    if (ctl as usize) != 0 {
+        unsafe("ctl points to live ControlBlock") {
+            if (*ctl).timings != 0 {
+                let _ = atomic.fetch_add_u64(&mut (*ctl).timing.regions as *mut u64, 1);
+            }
+        }
+    }
+    return t as usize;
+}
+
+unsafe("t is a live TaskRecord whose completion is awaited")
+fn wait_done_and_free(t: *mut queue_core.TaskRecord) {
+    let st_addr = unsafe("t is a live TaskRecord (caller)") &mut (*t).state as *mut u32 as *const u32;
+    let mut ns: u32 = 64;
+    loop {
+        if unsafe("st_addr is TaskRecord.state") atomic.load_u32(st_addr) == queue_core.TASK_DONE {
+            break;
+        }
+        channel.sleep_ns(ns);
+        if ns < 8192 {
+            ns = ns * 2;
+        }
+    }
+    let sz = size_of::<queue_core.TaskRecord>();
+    let al = align_of::<queue_core.TaskRecord>();
+    unsafe("t was allocated with sz and al and is no longer used") { alloc.free(t as *mut u8, sz, al); }
+}
+
+pub unsafe("h came from start and is joined once")
+fn join(h: usize) {
+    if h == 0 {
+        return;
+    }
+    let t = h as *mut queue_core.TaskRecord;
+    if unsafe("t is a live TaskRecord (caller)") queue_core.try_claim_task(t, q_cas32) {
+        run_task(t);
+        unsafe("t was claimed by this thread") { queue_core.mark_done(t, q_store32); }
+    }
+    unsafe("t is a live TaskRecord (caller)") { wait_done_and_free(t); }
+}
+
+pub unsafe("f's captures stay valid until scope_join(list) returns")
+fn scope_spawn(list: &mut usize, f: fn()) {
+    let h = unsafe("f's captures stay valid until scope_join(list) returns") start(f);
+    let t = h as *mut queue_core.TaskRecord;
+    unsafe("t is a live TaskRecord owned by the spawner's chain") { (*t).next = *list; }
+    *list = h;
+}
+
+pub unsafe("*list is 0 or the head of a chain built only by scope_spawn")
+fn scope_join(list: &mut usize) {
+    let mut old: usize = 0;
+    let mut h = *list;
+    while h != 0 {
+        let t = h as *mut queue_core.TaskRecord;
+        let next = unsafe("h is a live TaskRecord in the scope list (caller)") (*t).next;
+        unsafe("only the spawning thread reverses this list") { (*t).next = old; }
+        old = h;
+        h = next;
+    }
+    *list = 0;
+    // Help execute any unclaimed tasks belonging strictly to this scope's region.
+    unsafe("old is a valid scope list of live TaskRecords") {
+        queue_core.help_scope_list(old, q_cas32, q_store32, run_task);
+    }
+    let mut cur = old;
+    while cur != 0 {
+        let t = cur as *mut queue_core.TaskRecord;
+        let next = unsafe("t is a live TaskRecord in the reversed list") (*t).next;
+        unsafe("t is awaited and freed once") { wait_done_and_free(t); }
+        cur = next;
+    }
+}
+
+pub unsafe("arg is a thread start record")
+fn entry(arg: usize) -> usize {
+    let _ = arg;
+    return 0;
+}
+
+pub fn cpu_count() -> usize {
+    let ctl = channel.control_block();
+    if (ctl as usize) != 0 {
+        let n = unsafe("ctl points to live ControlBlock") (*ctl).n_slots as usize;
+        if n > 1 {
+            return n;
+        }
+    }
+    let st = state.get();
+    let n = unsafe("st is STATE") (*st).ncpu as usize;
+    return if n > 0 then n else 1;
+}
+
+// Resident worker warp loop: lane 0 pops and runs region tasks until ControlBlock.stop != 0;
+// lanes 1-31 sleep polling stop so they never interfere with lane 0's SIMT execution.
+pub fn worker_loop() {
+    let lane = unsafe("PTX laneid") laneid();
+    if lane != 0 {
+        while !channel.should_stop() {
+            channel.sleep_ns(20000);
+        }
+        return;
+    }
+    ensure_queue_init();
+    let mut ns: u32 = 64;
+    loop {
+        if channel.should_stop() {
+            return;
+        }
+        let raw = unsafe("QUEUE is initialized") queue_core.try_pop(&mut QUEUE, q_load64, q_store64, q_cas64);
+        if raw != 0 {
+            ns = 64;
+            let t = raw as *mut queue_core.TaskRecord;
+            if unsafe("t is a live TaskRecord dequeued from QUEUE") queue_core.try_claim_task(t, q_cas32) {
+                run_task(t);
+                unsafe("t was claimed by this worker") { queue_core.mark_done(t, q_store32); }
+            }
+        } else {
+            channel.sleep_ns(ns);
+            ns = wire.next_backoff_ns(ns, wire.MAX_BACKOFF_NS);
+        }
+    }
+}

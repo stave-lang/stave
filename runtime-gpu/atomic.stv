@@ -1,0 +1,121 @@
+// runtime.atomic: GPU sequentially consistent atomics and spinlock over PTX intrinsics.
+
+extern "stave-intrinsic" {
+    fn fence_sc_gpu();
+    fn ld_acquire_gpu_u32(p: usize) -> u32;
+    fn ld_acquire_gpu_u64(p: usize) -> u64;
+    fn st_release_gpu_u32(p: usize, v: u32);
+    fn atom_exch_gpu_u32_acqrel(p: usize, v: u32) -> u32;
+    fn atom_exch_gpu_u64_acqrel(p: usize, v: u64) -> u64;
+    fn atom_add_gpu_u32_acqrel(p: usize, v: u32) -> u32;
+    fn atom_add_gpu_u64_acqrel(p: usize, v: u64) -> u64;
+    fn atom_cas_gpu_u32_acqrel(p: usize, expected: u32, new: u32) -> u32;
+    fn atom_cas_gpu_u64_acqrel(p: usize, expected: u64, new: u64) -> u64;
+    fn nanosleep(ns: u32);
+}
+
+pub unsafe("p is a 4-byte aligned u32 in global memory that stays mapped during the call")
+fn load_u32(p: *const u32) -> u32 {
+    unsafe("p is a 4-byte aligned global u32 (caller)") {
+        fence_sc_gpu();
+        return ld_acquire_gpu_u32(p as usize);
+    }
+}
+
+pub unsafe("p is an 8-byte aligned u64 in global memory that stays mapped during the call")
+fn load_u64(p: *const u64) -> u64 {
+    unsafe("p is an 8-byte aligned global u64 (caller)") {
+        fence_sc_gpu();
+        return ld_acquire_gpu_u64(p as usize);
+    }
+}
+
+pub unsafe("p is a 4-byte aligned u32 in global memory that stays mapped during the call")
+fn swap_u32(p: *mut u32, v: u32) -> u32 {
+    unsafe("p is a 4-byte aligned global u32 (caller)") {
+        fence_sc_gpu();
+        let old = atom_exch_gpu_u32_acqrel(p as usize, v);
+        fence_sc_gpu();
+        return old;
+    }
+}
+
+pub unsafe("p is an 8-byte aligned u64 in global memory that stays mapped during the call")
+fn swap_u64(p: *mut u64, v: u64) -> u64 {
+    unsafe("p is an 8-byte aligned global u64 (caller)") {
+        fence_sc_gpu();
+        let old = atom_exch_gpu_u64_acqrel(p as usize, v);
+        fence_sc_gpu();
+        return old;
+    }
+}
+
+pub unsafe("p is a 4-byte aligned u32 in global memory that stays mapped during the call")
+fn fetch_add_u32(p: *mut u32, v: u32) -> u32 {
+    unsafe("p is a 4-byte aligned global u32 (caller)") {
+        fence_sc_gpu();
+        let old = atom_add_gpu_u32_acqrel(p as usize, v);
+        fence_sc_gpu();
+        return old;
+    }
+}
+
+pub unsafe("p is an 8-byte aligned u64 in global memory that stays mapped during the call")
+fn fetch_add_u64(p: *mut u64, v: u64) -> u64 {
+    unsafe("p is an 8-byte aligned global u64 (caller)") {
+        fence_sc_gpu();
+        let old = atom_add_gpu_u64_acqrel(p as usize, v);
+        fence_sc_gpu();
+        return old;
+    }
+}
+
+pub unsafe("p is a 4-byte aligned u32 in global memory that stays mapped during the call")
+fn cas_u32(p: *mut u32, expected: u32, new: u32) -> u32 {
+    unsafe("p is a 4-byte aligned global u32 (caller)") {
+        fence_sc_gpu();
+        let old = atom_cas_gpu_u32_acqrel(p as usize, expected, new);
+        fence_sc_gpu();
+        return old;
+    }
+}
+
+pub unsafe("p is an 8-byte aligned u64 in global memory that stays mapped during the call")
+fn cas_u64(p: *mut u64, expected: u64, new: u64) -> u64 {
+    unsafe("p is an 8-byte aligned global u64 (caller)") {
+        fence_sc_gpu();
+        let old = atom_cas_gpu_u64_acqrel(p as usize, expected, new);
+        fence_sc_gpu();
+        return old;
+    }
+}
+
+// ---- GPU spinlock with nanosleep backoff ----
+
+pub unsafe("w is a 4-byte aligned lock word in global memory (initially 0) that outlives every holder and waiter")
+fn lock(w: *mut u32) {
+    let mut ns: u32 = 64;
+    loop {
+        if unsafe("w is a valid global lock word (caller)") atom_cas_gpu_u32_acqrel(w as usize, 0, 1) == 0 {
+            return;
+        }
+        while unsafe("w is a valid global lock word (caller)") ld_acquire_gpu_u32(w as usize) != 0 {
+            unsafe("nanosleep yields the warp slot while waiting") { nanosleep(ns); }
+            if ns < 8192 {
+                ns = ns * 2;
+            }
+        }
+    }
+}
+
+pub unsafe("w is a 4-byte aligned lock word in global memory that outlives every holder and waiter")
+fn try_lock(w: *mut u32) -> bool {
+    return unsafe("w is a valid global lock word (caller)") atom_cas_gpu_u32_acqrel(w as usize, 0, 1) == 0;
+}
+
+pub unsafe("w is a lock word held by this thread")
+fn unlock(w: *mut u32) {
+    unsafe("w is held by this thread (caller)") {
+        st_release_gpu_u32(w as usize, 0);
+    }
+}

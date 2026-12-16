@@ -8,6 +8,7 @@ import mono;
 import resolve;
 import sigs;
 import tc_facts;
+import ir.bytes;
 import ir.generated.intrinsic_table;
 import ir.generated.ir_text_terminals as irt;
 import ir.model;
@@ -218,7 +219,7 @@ impl lw.Lower {
         if last == NONE { return d; }
         let first_mask = if masks.len() > 0 then masks.as_slice()[0] else 0u64;
         let first_target = if targets.len() > 0 then targets.as_slice()[0] else last;
-        let have = x.base | self.feats;
+        let have = x.base | self.feats | (if bytes.is_gpu_target(x.target) then CUDA_BIT else 0u64);
         return if (first_mask & ~have) == 0 then first_target else d;
     }
 
@@ -240,7 +241,7 @@ impl lw.Lower {
         let d_base = x.tree.item_node.as_slice()[it as usize] as usize;
         let d_g = d_base + nd as usize;
         let own = x.sg.feats.as_slice()[du];
-        let known = x.base | own;
+        let known = x.base | own | (if bytes.is_gpu_target(x.target) then CUDA_BIT else 0u64);
 
         let arms = dispcheck.arms_of(x.tree, x.nm, d_base, d_g);
         if validate {

@@ -1,0 +1,115 @@
+//~ STDOUT slice_u8_edges.stdout
+// Edge cases for `[u8]::eq`, `find`, `fill`, `find_any_byte` and `[u16]/[u32]/[u64]::eq` across
+// `<16B` scalar, `16B`/`32B` tail overlaps, `0/1/2/3/10` needles with `>= 0x80`, and `>= 1024B`.
+import std.debug;
+import std.io;
+import std.vec;
+
+fn fill_pattern(buf: &mut [u8]) {
+    for i in 0..buf.len() {
+        buf[i] = ((i * 29 + 7) & 0x7F) as% u8;
+    }
+}
+
+fn check_eq_find_fill(n: usize) {
+    let mut a = vec.Vec::<u8>.filled(n + 16, 0u8);
+    let mut b = vec.Vec::<u8>.filled(n + 16, 0u8);
+    fill_pattern(a.as_mut_slice());
+    fill_pattern(b.as_mut_slice());
+
+    for off in 0..4usize {
+        let sa = &a.as_slice()[off..off + n];
+        let sb = &b.as_slice()[off..off + n];
+        debug.assert(sa.eq(sb), "eq matching");
+        if n > 0 {
+            let mut bmut = vec.Vec::<u8>.new();
+            bmut.extend_from_slice(sb);
+            bmut.as_mut_slice()[0] = sa[0] ^ 1;
+            debug.assert(!sa.eq(bmut.as_slice()), "eq diff first");
+            bmut.as_mut_slice()[0] = sa[0];
+            bmut.as_mut_slice()[n / 2] = sa[n / 2] ^ 1;
+            debug.assert(!sa.eq(bmut.as_slice()), "eq diff mid");
+            bmut.as_mut_slice()[n / 2] = sa[n / 2];
+            bmut.as_mut_slice()[n - 1] = sa[n - 1] ^ 1;
+            debug.assert(!sa.eq(bmut.as_slice()), "eq diff last");
+        }
+    }
+
+    // find / find_byte with unique sentinel 0xF1
+    let mut f = vec.Vec::<u8>.filled(n, 0x11u8);
+    debug.assert(f.as_slice().find(0xF1).is_none(), "find miss");
+    if n > 0 {
+        f.as_mut_slice()[n - 1] = 0xF1;
+        debug.assert(f.as_slice().find(0xF1).unwrap() == n - 1, "find last");
+        f.as_mut_slice()[n / 2] = 0xF1;
+        debug.assert(f.as_slice().find(0xF1).unwrap() == n / 2, "find mid");
+        f.as_mut_slice()[0] = 0xF1;
+        debug.assert(f.as_slice().find(0xF1).unwrap() == 0, "find first");
+    }
+
+    // fill with 2-byte sentinels around `[2..2+n]` to verify no out-of-slice overwrite
+    let mut g = vec.Vec::<u8>.filled(n + 4, 0xAAu8);
+    (&mut g.as_mut_slice()[2..2 + n]).fill(0x5Cu8);
+    debug.assert(g.as_slice()[0] == 0xAA && g.as_slice()[1] == 0xAA, "fill guard pre");
+    debug.assert(g.as_slice()[n + 2] == 0xAA && g.as_slice()[n + 3] == 0xAA, "fill guard post");
+    for i in 0..n {
+        debug.assert(g.as_slice()[2 + i] == 0x5C, "fill body");
+    }
+}
+
+fn check_find_any(n: usize) {
+    // Low/high nibble collisions: 0x05/0x85/0x15/0xF5 share low nibble 5
+    let mut buf = vec.Vec::<u8>.filled(n, 0x15u8);
+    let bs = buf.as_slice();
+    let empty: [u8; 0] = [];
+    let one: [u8; 1] = [0x85];
+    let two: [u8; 2] = [0x05, 0x85];
+    let three: [u8; 3] = [0x05, 0x85, 0xF5];
+    let ten: [u8; 10] = [0x00, 0x0A, 0x3F, 0x7F, 0x80, 0x85, 0x9F, 0xC3, 0xE2, 0xF4];
+
+    debug.assert(bs.find_any_byte(&empty).is_none(), "find_any empty");
+    debug.assert(bs.find_any_byte(&one).is_none(), "find_any 1 miss");
+    debug.assert(bs.find_any_byte(&two).is_none(), "find_any 2 miss");
+    debug.assert(bs.find_any_byte(&three).is_none(), "find_any 3 miss");
+    debug.assert(bs.find_any_byte(&ten).is_none(), "find_any 10 miss (nibble guard)");
+
+    if n > 0 {
+        let bm = buf.as_mut_slice();
+        bm[n - 1] = 0xF4;
+        debug.assert(bm.find_any_byte(&ten).unwrap() == n - 1, "find_any 10 tail 0xF4");
+        bm[n - 1] = 0x85;
+        debug.assert(bm.find_any_byte(&one).unwrap() == n - 1, "find_any 1 tail");
+        debug.assert(bm.find_any_byte(&two).unwrap() == n - 1, "find_any 2 tail");
+        debug.assert(bm.find_any_byte(&three).unwrap() == n - 1, "find_any 3 tail");
+        debug.assert(bm.find_any_byte(&ten).unwrap() == n - 1, "find_any 10 tail");
+        if n > 16 {
+            bm[16] = 0x05;
+            debug.assert(bm.find_any_byte(&two).unwrap() == 16, "find_any 2 at 16");
+            debug.assert(bm.find_any_byte(&three).unwrap() == 16, "find_any 3 at 16");
+        }
+        bm[0] = 0x9F;
+        debug.assert(bm.find_any_byte(&ten).unwrap() == 0, "find_any 10 at 0");
+    }
+}
+
+fn main() -> i32 {
+    let lens = [0usize, 1, 2, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 1023, 1024, 1025];
+    for k in 0..lens.len() {
+        check_eq_find_fill(lens[k]);
+        check_find_any(lens[k]);
+    }
+    let a16 = [1u16, 2, 3, 4, 5, 6, 7, 8, 9];
+    let b16 = [1u16, 2, 3, 4, 5, 6, 7, 8, 9];
+    let c16 = [1u16, 2, 3, 4, 5, 6, 7, 8, 0];
+    debug.assert((&a16[0..9]).eq(&b16) && !(&a16[0..9]).eq(&c16), "u16 eq");
+    let a32 = [10u32, 20, 30, 40, 50];
+    let b32 = [10u32, 20, 30, 40, 50];
+    let c32 = [10u32, 20, 31, 40, 50];
+    debug.assert((&a32[0..5]).eq(&b32) && !(&a32[0..5]).eq(&c32), "u32 eq");
+    let a64 = [1u64 << 40, 2, 3];
+    let b64 = [1u64 << 40, 2, 3];
+    let c64 = [1u64 << 40, 2, 4];
+    debug.assert((&a64[0..3]).eq(&b64) && !(&a64[0..3]).eq(&c64), "u64 eq");
+    io.print("slice_u8_edges ok\n");
+    return 0;
+}

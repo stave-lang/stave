@@ -172,7 +172,7 @@ impl lw.Lower {
             self.never_value();
             return;
         }
-        if x.target == 6 {
+        if self.kernel_only {
             if decl == x.kn.panic_user_site && decl != NONE {
                 let z = self.int(0);
                 self.value(z, ret);
@@ -295,7 +295,7 @@ impl lw.Lower {
     // In a user fn: stores the site of token tok as the user site, unless the block
     // stored it last.
     pub fn user_site(&mut self, x: &lw.In, tok: u32) {
-        if x.target == 6 || self.hold_site || x.kn.set_user_site == NONE { return; }
+        if self.kernel_only || self.hold_site || x.kn.set_user_site == NONE { return; }
         let s = self.site(x, tok);
         let b = self.current();
         if b != NONE && self.f.last_blk == b && self.f.last_site == s { return; }
@@ -308,7 +308,7 @@ impl lw.Lower {
     // In a user fn: a call of error-trace hook d (NONE: the program has none) with the
     // site of token tok.
     pub fn errtrace_hook(&mut self, x: &lw.In, d: u32, tok: u32) {
-        if x.target == 6 || d == NONE || !self.user || !self.open() { return; }
+        if self.kernel_only || d == NONE || !self.user || !self.open() { return; }
         let s = self.site(x, tok);
         let none = vec.Vec::<u64>.new();
         self.call_runtime(x, d, none.as_slice(), s, tok);

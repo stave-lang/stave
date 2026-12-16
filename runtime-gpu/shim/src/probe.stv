@@ -1,0 +1,106 @@
+// Probes `libcuda.so.1` and selects the first device with compute capability >= 8.6.
+import driver;
+import std.env;
+import std.string;
+
+pub struct ProbeInfo {
+    pub api: driver.DriverApi,
+    pub driver_version: i32,
+    pub dev_ordinal: i32,
+    pub dev_handle: i32,
+    pub cc_major: u32,
+    pub cc_minor: u32,
+}
+
+fn no_usable_gpu_err(detail: &str) -> string.String {
+    let ge = "\u{2265}";
+    return f"no CUDA device of compute capability {ge} 8.6: {detail}";
+}
+
+fn is_cuda_visible_devices_empty() -> bool {
+    match env.var("CUDA_VISIBLE_DEVICES") {
+        Option.Some(v) => { return v.is_empty(); }
+        Option.None => { return false; }
+    }
+}
+
+pub fn probe_device() -> Result<ProbeInfo, string.String> {
+    let mut api = driver.DriverApi.empty();
+    match driver.DriverApi.load_cuda() {
+        Result.Ok(a) => { api = a; }
+        Result.Err(msg) => { return Result.Err(no_usable_gpu_err(msg.as_str())); }
+    }
+
+    let mut ver: i32 = 0;
+    let vr = api.driver_get_version(&mut ver);
+    if vr != driver.CUDA_SUCCESS {
+        return Result.Err(api.format_driver_error("cuDriverGetVersion", vr));
+    }
+    if ver < driver.MIN_CUDA_DRIVER_VERSION {
+        let min_v = driver.MIN_CUDA_DRIVER_VERSION;
+        let detail = f"CUDA driver too old: version {ver}, need {min_v} or newer";
+        return Result.Err(no_usable_gpu_err(detail.as_str()));
+    }
+
+    if is_cuda_visible_devices_empty() {
+        return Result.Err(no_usable_gpu_err("no CUDA device"));
+    }
+
+    let ir = api.init(0);
+    if ir == driver.CUDA_ERROR_NO_DEVICE {
+        return Result.Err(no_usable_gpu_err("no CUDA device"));
+    }
+    if ir != driver.CUDA_SUCCESS {
+        return Result.Err(api.format_driver_error("cuInit", ir));
+    }
+
+    let mut cnt: i32 = 0;
+    let cr = api.device_get_count(&mut cnt);
+    if cr != driver.CUDA_SUCCESS {
+        return Result.Err(api.format_driver_error("cuDeviceGetCount", cr));
+    }
+    if cnt <= 0 {
+        return Result.Err(no_usable_gpu_err("no CUDA device"));
+    }
+
+    let mut first_maj: u32 = 0;
+    let mut first_min: u32 = 0;
+    let mut ord: i32 = 0;
+    while ord < cnt {
+        let mut dev: i32 = 0;
+        let gr = api.device_get(&mut dev, ord);
+        if gr != driver.CUDA_SUCCESS {
+            return Result.Err(api.format_driver_error("cuDeviceGet", gr));
+        }
+        let mut maj_i: i32 = 0;
+        let r1 = api.device_get_attribute(&mut maj_i, driver.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev);
+        if r1 != driver.CUDA_SUCCESS {
+            return Result.Err(api.format_driver_error("cuDeviceGetAttribute", r1));
+        }
+        let mut min_i: i32 = 0;
+        let r2 = api.device_get_attribute(&mut min_i, driver.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev);
+        if r2 != driver.CUDA_SUCCESS {
+            return Result.Err(api.format_driver_error("cuDeviceGetAttribute", r2));
+        }
+        let maj = if maj_i < 0 then 0u32 else (maj_i as% u32);
+        let min = if min_i < 0 then 0u32 else (min_i as% u32);
+        if ord == 0 {
+            first_maj = maj;
+            first_min = min;
+        }
+        if maj > driver.REQ_CC_MAJOR || (maj == driver.REQ_CC_MAJOR && min >= driver.REQ_CC_MINOR) {
+            return Result.Ok(ProbeInfo.{
+                api: api,
+                driver_version: ver,
+                dev_ordinal: ord,
+                dev_handle: dev,
+                cc_major: maj,
+                cc_minor: min,
+            });
+        }
+        ord = ord + 1;
+    }
+
+    let detail = f"CUDA device 0 has compute capability {first_maj}.{first_min}, need 8.6 or higher";
+    return Result.Err(no_usable_gpu_err(detail.as_str()));
+}

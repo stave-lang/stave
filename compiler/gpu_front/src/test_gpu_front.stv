@@ -317,3 +317,429 @@ test fn test_pparse_item_recovery_and_syn_diags() {
     debug.assert(po_late.item_status.as_slice()[2] == pparse.DROP_LATE_IMPORT, "expected DROP_LATE_IMPORT");
     debug.assert(has_diag(&po_late, 4, pparse.CASE_NONE), "expected E0004 for pre/late items");
 }
+
+test fn test_plex_flat_scatter_and_multichunk_edges() {
+    let d = plex.dfa();
+
+    // Empty and comment-only sources across multiple chunk counts.
+    let empty = mem.str_bytes("");
+    let lx_empty = assert_lex_chunks(&d, empty);
+    debug.assert(lx_empty.len() == 1 && lx_empty.err_code.len() == 0, "empty input must emit only EOF");
+    assert_tok(&lx_empty, 0, tables.T_EOF as u16, 0, 0, 1);
+
+    let ws_comments = mem.str_bytes("// line 1\n    \n// line 3\n\nlet x = 1;\n// tail 1\n// tail 2\n");
+    let lx_ws = assert_lex_chunks(&d, ws_comments);
+    debug.assert(lx_ws.len() == 6, "expected 5 tokens + EOF around empty comment chunks");
+    assert_tok(&lx_ws, 0, tables.T_KW_LET as u16, 26, 29, 5);
+    assert_tok(&lx_ws, 5, tables.T_EOF as u16, ws_comments.len() as% u32, ws_comments.len() as% u32, 8);
+
+    // BOM + multiple f-string hole errors + invalid UTF-8 in one input.
+    let mut combo = vec.Vec::<u8>.new();
+    combo.push(0xef);
+    combo.push(0xbb);
+    combo.push(0xbf);
+    push_bytes(&mut combo, "let a = f\"{x+1} mid {y*2}\";\n// pad\nlet b = 1; ");
+    combo.push(0xf0);
+    combo.push(0x28);
+    let lx_combo = assert_lex_chunks(&d, combo.as_slice());
+    debug.assert(lx_combo.stop == plex.STOP_INVALID_UTF8, "expected STOP_INVALID_UTF8");
+    debug.assert(lx_combo.err_code.len() == 4, "expected BOM + 2 bad holes + invalid UTF-8");
+    debug.assert(lx_combo.err_code.as_slice()[0] == plex.E_BOM, "expected leading E_BOM");
+    debug.assert(lx_combo.err_code.as_slice()[1] == plex.E_BAD_HOLE, "expected first E_BAD_HOLE");
+    debug.assert(lx_combo.err_code.as_slice()[2] == plex.E_BAD_HOLE, "expected second E_BAD_HOLE");
+    debug.assert(lx_combo.err_code.as_slice()[3] == plex.E_INVALID_UTF8, "expected trailing E_INVALID_UTF8");
+
+    // Large multi-chunk source exercises multi-chunk carry-state and `prims.scan` above threshold.
+    let large_buf = build_large_block_src(120, true, 999);
+    let large = large_buf.as_slice();
+    debug.assert(large.len() > 4096, "expected >4 KiB source");
+    let lx_base = plex.lex_with(&d, large, 1);
+    let splits: [usize; 6] = [2, 3, 7, 13, 32, 64];
+    for i in 0..splits.len() {
+        let lx_p = plex.lex_with(&d, large, splits[i]);
+        debug.assert(lx_p.tokens_eq(&lx_base), "large source lex must match across chunk counts");
+    }
+}
+
+test fn test_pparse_ret_fn_compaction_and_empty_edges() {
+    let d = plex.dfa();
+    let t = pparse.tables();
+
+    let seq_opts = pparse.ParseOpts.{ split_threshold: 1_000_000, stmt_stride: 32, chunk_count: 1 };
+    let par_opts = pparse.ParseOpts.{ split_threshold: 0, stmt_stride: 2, chunk_count: 7 };
+
+    // Empty and comment-only files yield 0 items and 0 AST nodes.
+    let cmt = mem.str_bytes("// just a comment\n// second line\n");
+    let po_cmt_seq = pparse.parse_with(&t, cmt, &plex.lex_with(&d, cmt, 1), seq_opts);
+    let po_cmt_par = pparse.parse_with(&t, cmt, &plex.lex_with(&d, cmt, 5), par_opts);
+    debug.assert(po_cmt_seq.items() == 0 && po_cmt_seq.nodes() == 0, "comment-only file must have 0 items/nodes");
+    debug.assert(po_cmt_seq.kids_off.len() == 1 && po_cmt_seq.kids_data.len() == 0, "expected single 0 in kids_off");
+    debug.assert(po_cmt_par.ast_eq(&po_cmt_seq), "comment-only parallel parse must match sequential");
+
+    // All items dropped -> 0 AST nodes, empty kids_data, exact diagnostics.
+    let all_bad = mem.str_bytes("orphan = 1;\nfn bad() { let x = ; }\nimport std.mem;\n");
+    let po_bad_seq = pparse.parse_with(&t, all_bad, &plex.lex_with(&d, all_bad, 1), seq_opts);
+    let po_bad_par = pparse.parse_with(&t, all_bad, &plex.lex_with(&d, all_bad, 5), par_opts);
+    debug.assert(po_bad_seq.items() == 3 && po_bad_seq.nodes() == 0, "all dropped items must emit 0 nodes");
+    debug.assert(po_bad_par.ast_eq(&po_bad_seq), "all-dropped parallel parse must match sequential");
+
+    // Interleaved DROP_RET_FN_CLAUSE items compact cleanly while preserving surviving items and kids.
+    let mixed = mem.str_bytes(
+        "fn head(a: u32, b: u32) -> u32 {\n    if a < b { return b; }\n    return a;\n}\nfn bad1() -> fn() needs(avx2) {\n    return f;\n}\nfn mid(xs: &[u32]) -> u32 {\n    let mut s: u32 = 0;\n    for i in 0..xs.len() { s +%= xs[i]; }\n    return s;\n}\nfn bad2() -> &fn() without(alloc) {\n    return g;\n}\nconst TAIL: u32 = 9;\n",
+    );
+    let po_mix_seq = pparse.parse_with(&t, mixed, &plex.lex_with(&d, mixed, 1), seq_opts);
+    let po_mix_par = pparse.parse_with(&t, mixed, &plex.lex_with(&d, mixed, 7), par_opts);
+    debug.assert(po_mix_seq.items() == 5, "expected 5 items");
+    debug.assert(po_mix_seq.item_ok(0) && !po_mix_seq.item_ok(1) && po_mix_seq.item_ok(2) && !po_mix_seq.item_ok(3) && po_mix_seq.item_ok(4), "expected alternating ok/drop");
+    debug.assert(po_mix_seq.item_status.as_slice()[1] == pparse.DROP_RET_FN_CLAUSE, "expected DROP_RET_FN_CLAUSE on item 1");
+    debug.assert(po_mix_seq.item_status.as_slice()[3] == pparse.DROP_RET_FN_CLAUSE, "expected DROP_RET_FN_CLAUSE on item 3");
+    debug.assert(po_mix_seq.diags.len() == 2 && po_mix_seq.nodes() > 0 && po_mix_seq.kids_data.len() > 0, "expected surviving AST and kids");
+    debug.assert(po_mix_par.ast_eq(&po_mix_seq), "ret-fn compaction parallel parse must match sequential AST");
+}
+
+test fn test_pparse_deferred_error_and_large_multi_chunk_parity() {
+    let d = plex.dfa();
+    let t = pparse.tables();
+
+    let seq_opts = pparse.ParseOpts.{ split_threshold: 1_000_000, stmt_stride: 32, chunk_count: 1 };
+    let par_opts = pparse.ParseOpts.{ split_threshold: 0, stmt_stride: 2, chunk_count: 9 };
+
+    // Syntax error after a deferred inner block in the same task.
+    let defer_err = mem.str_bytes(
+        "fn defer_then_err(x: u32) -> u32 {\n    if x > 0 {\n        let a = x + 1;\n        let b = a * 2;\n    }\n    let broken = ;\n    return 0;\n}\nfn tail_ok(y: u32) -> u32 { return y + 1; }\n",
+    );
+    let po_de_seq = pparse.parse_with(&t, defer_err, &plex.lex_with(&d, defer_err, 1), seq_opts);
+    let po_de_par = pparse.parse_with(&t, defer_err, &plex.lex_with(&d, defer_err, 5), par_opts);
+    debug.assert(!po_de_seq.item_ok(0) && po_de_seq.item_ok(1), "expected item 0 error and item 1 OK");
+    debug.assert(po_de_par.blocks_deferred > 0, "expected deferred inner block before error");
+    debug.assert(po_de_par.ast_eq(&po_de_seq), "deferred-before-error parse must match sequential AST/diags");
+
+    // Large multi-chunk program (> 2048 AST nodes) exercising parallel scan and flat scatter.
+    let big_buf = build_large_block_src(260, true, 999);
+    let big_src = big_buf.as_slice();
+    let lx_big1 = plex.lex_with(&d, big_src, 1);
+    let lx_big13 = plex.lex_with(&d, big_src, 13);
+    debug.assert(lx_big1.tokens_eq(&lx_big13), "big source lex parity failed");
+    let seq_big = pparse.parse_with(&t, big_src, &lx_big1, seq_opts);
+    let par_big = pparse.parse_with(&t, big_src, &lx_big13, pparse.ParseOpts.{ split_threshold: 0, stmt_stride: 3, chunk_count: 13 });
+    debug.assert(seq_big.nodes() > 2048, "expected >2048 AST nodes");
+    debug.assert(par_big.chunks_split > 0 && par_big.rounds >= 3, "expected multi-round chunk splitting");
+    debug.assert(par_big.ast_eq(&seq_big), "large multi-chunk AST must match sequential baseline");
+}
+
+fn push_batch_file(bytes: &mut vec.Vec<u8>, file_off: &mut vec.Vec<u64>, src: &[u8]) {
+    if file_off.len() == 0 {
+        file_off.push(0);
+    }
+    bytes.extend_from_slice(src);
+    file_off.push(bytes.len() as u64);
+}
+
+fn push_batch_str(bytes: &mut vec.Vec<u8>, file_off: &mut vec.Vec<u64>, s: &str) {
+    push_batch_file(bytes, file_off, mem.str_bytes(s));
+}
+
+fn assert_batch_trace_parity(t: &pparse.Tables, lx: &plex.BatchLexOut, bp: &pparse.BatchParseOut) {
+    let nf = bp.files();
+    debug.assert(bp.file_trace_node.len() == nf + 1, "batch trace: file_trace_node len mismatch");
+    debug.assert(bp.item_trace_node.len() == bp.items() + 1, "batch trace: item_trace_node len mismatch");
+    debug.assert(bp.trace_producer.len() == lx.len(), "batch trace: producer len must match tokens");
+    debug.assert(bp.trace_owner.len() == lx.len(), "batch trace: owner len must match tokens");
+
+    let ftn = bp.file_trace_node.as_slice();
+    let fi = bp.file_item.as_slice();
+    let itn = bp.item_trace_node.as_slice();
+    for f in 0..nf + 1 {
+        debug.assert(ftn[f] == itn[fi[f] as usize], "batch trace: file_trace_node must align with file_item");
+    }
+
+    let mut tr = pparse.Trace.new();
+    let ks = lx.kind.as_slice();
+    let ik = bp.item_kind.as_slice();
+    let ilo = bp.item_tok_lo.as_slice();
+    let ihi = bp.item_tok_hi.as_slice();
+    let prod = bp.trace_producer.as_slice();
+    let own = bp.trace_owner.as_slice();
+
+    for r in 0..bp.items() {
+        let lo = ilo[r] as usize;
+        let hi = ihi[r] as usize;
+        let ta = itn[r] as usize;
+        let tb = itn[r + 1] as usize;
+        if bp.item_ok(r) {
+            let is_imp = ik[r] == pparse.ITEM_IMPORT;
+            let ok = pparse.trace_item(t, ks, lo, hi, is_imp, &mut tr);
+            debug.assert(ok, "batch trace: single-item trace_item must succeed on ITEM_OK");
+            let got = bp.item_trace(r);
+            debug.assert(got.trace_eq(&tr), "batch trace: item trace must match single-item trace_item");
+            debug.assert(tb > ta, "batch trace: ITEM_OK item must emit trace nodes");
+            debug.assert(got.parent.as_slice()[0] == pparse.NONE, "batch trace: root trace node must have NONE parent");
+            let want_root = if is_imp then (tables.KIND_IMPORT as u32) else (tables.KIND_ITEM as u32);
+            debug.assert(got.kind.as_slice()[0] == want_root, "batch trace: root trace node kind mismatch");
+            for n in 1..got.kind.len() {
+                debug.assert((got.parent.as_slice()[n] as usize) < n, "batch trace: parent must precede child in opening order");
+            }
+        } else {
+            debug.assert(ta == tb, "batch trace: dropped item must emit 0 trace nodes");
+            for i in lo..hi {
+                debug.assert(prod[i] == pparse.NONE16 && own[i] == pparse.NONE, "batch trace: dropped item tokens must stay NONE");
+            }
+        }
+    }
+
+    // EOF tokens and non-FILE_OK files keep NONE16 / NONE trace columns.
+    for f in 0..nf {
+        let f_lo = lx.file_tok.as_slice()[f] as usize;
+        let f_hi = lx.file_tok.as_slice()[f + 1] as usize;
+        let eof = f_hi - 1;
+        debug.assert(prod[eof] == pparse.NONE16 && own[eof] == pparse.NONE, "batch trace: EOF token must stay NONE");
+        if bp.file_state.as_slice()[f] != pparse.FILE_OK {
+            debug.assert(ftn[f] == ftn[f + 1], "batch trace: non-FILE_OK file must have 0 trace nodes");
+            for i in f_lo..f_hi {
+                debug.assert(prod[i] == pparse.NONE16 && own[i] == pparse.NONE, "batch trace: non-FILE_OK tokens must stay NONE");
+            }
+        }
+    }
+}
+
+test fn test_plex_batch_empty_and_chunk_invariance() {
+    let d = plex.dfa();
+
+    // Empty batch (`0` files).
+    let empty_bytes: [u8; 0] = [];
+    let empty_off: [u64; 1] = [0u64];
+    let lx0 = plex.lex_batch_with(&d, &empty_bytes, &empty_off, 8);
+    debug.assert(lx0.files() == 0 && lx0.len() == 0, "0-file batch must be empty");
+    debug.assert(lx0.file_tok.len() == 1 && lx0.file_tok.as_slice()[0] == 0, "0-file file_tok must be [0]");
+    debug.assert(lx0.file_err.len() == 1 && lx0.file_err.as_slice()[0] == 0, "0-file file_err must be [0]");
+
+    // Batch of only empty files.
+    let mut b_only_empty = vec.Vec::<u8>.new();
+    let mut off_only_empty = vec.Vec::<u64>.new();
+    push_batch_str(&mut b_only_empty, &mut off_only_empty, "");
+    push_batch_str(&mut b_only_empty, &mut off_only_empty, "");
+    push_batch_str(&mut b_only_empty, &mut off_only_empty, "");
+    let le1 = plex.lex_batch_with(&d, b_only_empty.as_slice(), off_only_empty.as_slice(), 1);
+    let le8 = plex.lex_batch_with(&d, b_only_empty.as_slice(), off_only_empty.as_slice(), 8);
+    let le64 = plex.lex_batch_with(&d, b_only_empty.as_slice(), off_only_empty.as_slice(), 64);
+    debug.assert(le1.files() == 3 && le1.len() == 3, "3 empty files must emit 3 EOF tokens");
+    debug.assert(le1.tokens_eq(&le8) && le1.tokens_eq(&le64), "empty batch must be chunk-invariant");
+    for f in 0usize..3 {
+        debug.assert(le1.kind.as_slice()[f] == tables.T_EOF, "empty file token must be u8 T_EOF");
+        debug.assert(le1.start.as_slice()[f] == 0 && le1.end.as_slice()[f] == 0 && le1.line.as_slice()[f] == 1, "empty file EOF offset/line mismatch");
+        debug.assert(le1.file_tok.as_slice()[f] == (f as% u32) && le1.file_tok.as_slice()[f + 1] == ((f + 1) as% u32), "empty file_tok range mismatch");
+        debug.assert(le1.file_err.as_slice()[f] == 0 && le1.file_err.as_slice()[f + 1] == 0, "empty file_err range mismatch");
+    }
+
+    // Mixed multi-file batch with empty files, BOM + errors + invalid UTF-8, shebang, and large file.
+    let mut bytes = vec.Vec::<u8>.new();
+    let mut foff = vec.Vec::<u64>.new();
+
+    // File 0: empty.
+    push_batch_str(&mut bytes, &mut foff, "");
+    // File 1: valid Stave with split tokens (`>>`, `>=`, `&&`) and all literal/op forms.
+    push_batch_str(
+        &mut bytes,
+        &mut foff,
+        "import std.vec;\nfn f<T: Copy>(xs: vec.Vec<vec.Vec<T>>, a: u32, b: u32) -> bool {\n    let ok = a >= b && &&true;\n    let s = f\"v={a} p={self.x}\";\n    return ok;\n}\n",
+    );
+    // File 2: BOM + bad format hole + lifetime + block comment + invalid UTF-8.
+    let mut bad_f = vec.Vec::<u8>.new();
+    bad_f.push(0xef);
+    bad_f.push(0xbb);
+    bad_f.push(0xbf);
+    push_bytes(&mut bad_f, "let a = f\"{x+1}\";\nlet lf = 'a;\n/* c */ ");
+    bad_f.push(0xf0);
+    bad_f.push(0x28);
+    push_batch_file(&mut bytes, &mut foff, bad_f.as_slice());
+    // File 3: empty in middle.
+    push_batch_str(&mut bytes, &mut foff, "");
+    // File 4: shebang + bad char.
+    push_batch_str(&mut bytes, &mut foff, "#!/usr/bin/env stave\nlet z = $;\n");
+    // File 5: large generated file.
+    let large_buf = build_large_block_src(80, true, 999);
+    push_batch_file(&mut bytes, &mut foff, large_buf.as_slice());
+    // File 6: trailing empty.
+    push_batch_str(&mut bytes, &mut foff, "");
+
+    let b1 = plex.lex_batch_with(&d, bytes.as_slice(), foff.as_slice(), 1);
+    let b8 = plex.lex_batch_with(&d, bytes.as_slice(), foff.as_slice(), 8);
+    let b64 = plex.lex_batch_with(&d, bytes.as_slice(), foff.as_slice(), 64);
+    let b_def = plex.lex_batch(bytes.as_slice(), foff.as_slice());
+
+    debug.assert(b1.files() == 7, "expected 7 files in batch");
+    debug.assert(b1.tokens_eq(&b8) && b1.tokens_eq(&b64) && b1.tokens_eq(&b_def), "batch lex must be invariant across chunk sizes 1/8/64 and default");
+    debug.assert(d.kind_name_u8(tables.T_EOF).eq(mem.str_bytes("EOF")), "kind_name_u8 EOF mismatch");
+    debug.assert(d.kind_name_u8(plex.KIND_ERROR_U8).eq(mem.str_bytes("ERROR")), "kind_name_u8 ERROR mismatch");
+    debug.assert(b1.stop.as_slice()[2] == plex.STOP_INVALID_UTF8, "file 2 must stop on invalid UTF-8");
+    debug.assert(b1.stop.as_slice()[5] == plex.STOP_NONE, "file 5 must lex cleanly");
+
+    // Verify canonical u8 KIND_ERROR_U8 (138) on file 4 (`$`).
+    let f4_lo = b1.file_tok.as_slice()[4] as usize;
+    let f4_hi = b1.file_tok.as_slice()[5] as usize;
+    let mut found_u8_err = false;
+    for i in f4_lo..f4_hi {
+        if b1.kind.as_slice()[i] == plex.KIND_ERROR_U8 { found_u8_err = true; }
+    }
+    debug.assert(found_u8_err, "expected canonical u8 KIND_ERROR_U8 in file 4");
+
+    // Verify exact file-by-file parity with single-file `plex.lex_with`.
+    for f in 0..b1.files() {
+        let sa = foff.as_slice()[f] as usize;
+        let sb = foff.as_slice()[f + 1] as usize;
+        let single = plex.lex_with(&d, &bytes.as_slice()[sa..sb], 1);
+        debug.assert(b1.file_matches_single(f, &single), "batch file must match single-file LexOut");
+    }
+}
+
+test fn test_pparse_batch_empty_midbatch_errors_and_parity() {
+    let d = plex.dfa();
+    let t = pparse.tables();
+
+    let seq_opts = pparse.ParseOpts.{ split_threshold: 1_000_000, stmt_stride: 32, chunk_count: 1 };
+    let par8_opts = pparse.ParseOpts.{ split_threshold: 0, stmt_stride: 2, chunk_count: 8 };
+    let par64_opts = pparse.ParseOpts.{ split_threshold: 0, stmt_stride: 1, chunk_count: 64 };
+
+    // Empty files batch.
+    let mut e_bytes = vec.Vec::<u8>.new();
+    let mut e_off = vec.Vec::<u64>.new();
+    push_batch_str(&mut e_bytes, &mut e_off, "");
+    push_batch_str(&mut e_bytes, &mut e_off, "// comment only\n");
+    let ep1 = pparse.parse_batch_opts(e_bytes.as_slice(), e_off.as_slice(), seq_opts);
+    let ep8 = pparse.parse_batch_opts(e_bytes.as_slice(), e_off.as_slice(), par8_opts);
+    let ep64 = pparse.parse_batch_opts(e_bytes.as_slice(), e_off.as_slice(), par64_opts);
+    debug.assert(ep1.files() == 2 && ep1.items() == 0 && ep1.nodes() == 0 && ep1.trace_nodes() == 0, "empty batch must have 0 items/nodes/trace");
+    debug.assert(ep1.ast_eq(&ep8) && ep1.ast_eq(&ep64), "empty batch must be chunk-invariant");
+
+    // Mixed 8-file batch: empty, valid with split tokens, unbalanced, mid-batch item errors, large split block, invalid UTF-8, trailing valid, trailing empty.
+    let mut bytes = vec.Vec::<u8>.new();
+    let mut foff = vec.Vec::<u64>.new();
+
+    // File 0: empty.
+    push_batch_str(&mut bytes, &mut foff, "");
+    // File 1: valid with nested generic `>>`, `>=`, `&&`, `if`/`else`, `match`.
+    push_batch_str(
+        &mut bytes,
+        &mut foff,
+        "import std.vec;\nfn split_and_flow(xs: &vec.Vec<vec.Vec<u32>>, a: u32, b: u32) -> u32 {\n    let v = vec.Vec::<vec.Vec<u32>>.new();\n    if a >= b && &&true != &&false {\n        return v.len() as% u32;\n    }\n    match a {\n        0 => { return 1; }\n        _ => { return xs.len() as% u32; }\n    }\n}\n",
+    );
+    // File 2: mid-batch unbalanced brackets (E0016).
+    push_batch_str(&mut bytes, &mut foff, "fn broken_braces() { let a = [1, 2); }\n");
+    // File 3: mid-batch item-level errors interleaved with valid items.
+    push_batch_str(
+        &mut bytes,
+        &mut foff,
+        "orphan = 1;\nfn ok_mid(x: u32) -> u32 { return x + 1; }\nfn bad_syn() { let s = Pt { x: 1 }; }\nfn bad_emp() { unsafe(\"\") { } }\nfn bad_ret() -> fn() needs(avx2) { return f; }\nimport std.mem;\nlet_err = $;\nconst TAIL_OK: u32 = 7;\n",
+    );
+    // File 4: large split block exercising block deferral & statement chunking.
+    let large_buf = build_large_block_src(32, true, 999);
+    push_batch_file(&mut bytes, &mut foff, large_buf.as_slice());
+    // File 5: invalid UTF-8 (`FILE_LEX_STOP`).
+    let mut bad_utf8 = vec.Vec::<u8>.new();
+    push_bytes(&mut bad_utf8, "fn stopped() { let x = 1; ");
+    bad_utf8.push(0xf0);
+    bad_utf8.push(0x28);
+    push_batch_file(&mut bytes, &mut foff, bad_utf8.as_slice());
+    // File 6: trailing valid file after errors & lex stop.
+    push_batch_str(&mut bytes, &mut foff, "struct Pair { x: u32, y: u32 }\nfn sum_pair(p: Pair) -> u32 { return p.x + p.y; }\n");
+    // File 7: trailing empty.
+    push_batch_str(&mut bytes, &mut foff, "");
+
+    let lx1 = plex.lex_batch_with(&d, bytes.as_slice(), foff.as_slice(), 1);
+    let lx8 = plex.lex_batch_with(&d, bytes.as_slice(), foff.as_slice(), 8);
+    let lx64 = plex.lex_batch_with(&d, bytes.as_slice(), foff.as_slice(), 64);
+    debug.assert(lx1.tokens_eq(&lx8) && lx1.tokens_eq(&lx64), "mixed batch lex must be invariant across 1/8/64 chunks");
+
+    let bp1 = pparse.parse_batch_with(&t, bytes.as_slice(), foff.as_slice(), &lx1, seq_opts);
+    let bp8 = pparse.parse_batch_with(&t, bytes.as_slice(), foff.as_slice(), &lx8, par8_opts);
+    let bp64 = pparse.parse_batch_with(&t, bytes.as_slice(), foff.as_slice(), &lx64, par64_opts);
+    let bp_def = pparse.parse_batch(bytes.as_slice(), foff.as_slice());
+
+    debug.assert(bp1.files() == 8, "expected 8 files in parsed batch");
+    debug.assert(bp1.ast_eq(&bp_def), "parse_batch default must match sequential batch");
+    debug.assert(bp1.file_state.as_slice()[0] == pparse.FILE_OK, "file 0 empty must be FILE_OK");
+    debug.assert(bp1.file_state.as_slice()[1] == pparse.FILE_OK, "file 1 must be FILE_OK");
+    debug.assert(bp1.file_state.as_slice()[2] == pparse.FILE_UNBALANCED, "file 2 must be FILE_UNBALANCED");
+    debug.assert(bp1.file_state.as_slice()[3] == pparse.FILE_OK, "file 3 must be FILE_OK");
+    debug.assert(bp1.file_state.as_slice()[4] == pparse.FILE_OK, "file 4 must be FILE_OK");
+    debug.assert(bp1.file_state.as_slice()[5] == pparse.FILE_LEX_STOP, "file 5 must be FILE_LEX_STOP");
+    debug.assert(bp1.file_state.as_slice()[6] == pparse.FILE_OK, "file 6 must be FILE_OK");
+    debug.assert(bp1.file_state.as_slice()[7] == pparse.FILE_OK, "file 7 empty must be FILE_OK");
+
+    debug.assert(bp8.blocks_deferred > 0 && bp8.chunks_split > 0 && bp8.rounds >= 3, "expected multi-round deferral/chunking in batch");
+    debug.assert(bp1.ast_eq(&bp8) && bp1.ast_eq(&bp64), "batch parse AST/diags/trace must be invariant across 1/8/64");
+
+    // Verify per-file parity with single-file `pparse.parse_with`.
+    for f in 0..bp1.files() {
+        let sa = foff.as_slice()[f] as usize;
+        let sb = foff.as_slice()[f + 1] as usize;
+        let src_f = &bytes.as_slice()[sa..sb];
+        let single_lx = plex.lex_with(&d, src_f, 1);
+        let single_po = pparse.parse_with(&t, src_f, &single_lx, seq_opts);
+        debug.assert(bp1.file_matches_single(f, &single_po), "batch file parse must match single-file ParseOut");
+        debug.assert(bp64.file_matches_single(f, &single_po), "chunked-64 batch file parse must match single-file ParseOut");
+    }
+
+    // Verify Trace parity and invariants for all items and files.
+    assert_batch_trace_parity(&t, &lx1, &bp1);
+
+    // Trace includes pass-through nodes omitted from AST (`item_trace_node` > `item_node`) and `item_file` maps items back to files.
+    for f in 0..bp1.files() {
+        let ia = bp1.file_item.as_slice()[f] as usize;
+        let ib = bp1.file_item.as_slice()[f + 1] as usize;
+        for r in ia..ib {
+            debug.assert((bp1.item_file.as_slice()[r] as usize) == f, "item_file mismatch");
+        }
+    }
+    let f1_item0 = bp1.file_item.as_slice()[1] as usize;
+    let f1_item1 = f1_item0 + 1;
+    let ast_n = (bp1.item_node.as_slice()[f1_item1 + 1] - bp1.item_node.as_slice()[f1_item1]) as usize;
+    let tr_n = (bp1.item_trace_node.as_slice()[f1_item1 + 1] - bp1.item_trace_node.as_slice()[f1_item1]) as usize;
+    debug.assert(tr_n > ast_n, "trace must retain pass-through nodes omitted from AST");
+}
+
+test fn test_pparse_batch_chunk_fallback_and_large_multifile() {
+    let d = plex.dfa();
+    let t = pparse.tables();
+
+    let mut bytes = vec.Vec::<u8>.new();
+    let mut foff = vec.Vec::<u64>.new();
+
+    // File 0: large valid block.
+    let ok_big = build_large_block_src(30, true, 999);
+    push_batch_file(&mut bytes, &mut foff, ok_big.as_slice());
+    // File 1: large block with mid-block syntax error forcing chunk fallback.
+    let bad_big = build_large_block_src(24, false, 9);
+    push_batch_file(&mut bytes, &mut foff, bad_big.as_slice());
+    // File 2: large valid block after fallback file.
+    let tail_big = build_large_block_src(28, true, 999);
+    push_batch_file(&mut bytes, &mut foff, tail_big.as_slice());
+
+    let seq_opts = pparse.ParseOpts.{ split_threshold: 1_000_000, stmt_stride: 32, chunk_count: 1 };
+    let par8_opts = pparse.ParseOpts.{ split_threshold: 0, stmt_stride: 2, chunk_count: 8 };
+    let par64_opts = pparse.ParseOpts.{ split_threshold: 0, stmt_stride: 1, chunk_count: 64 };
+
+    let lx1 = plex.lex_batch_with(&d, bytes.as_slice(), foff.as_slice(), 1);
+    let lx8 = plex.lex_batch_with(&d, bytes.as_slice(), foff.as_slice(), 8);
+    let lx64 = plex.lex_batch_with(&d, bytes.as_slice(), foff.as_slice(), 64);
+
+    let bp1 = pparse.parse_batch_with(&t, bytes.as_slice(), foff.as_slice(), &lx1, seq_opts);
+    let bp8 = pparse.parse_batch_with(&t, bytes.as_slice(), foff.as_slice(), &lx8, par8_opts);
+    let bp64 = pparse.parse_batch_with(&t, bytes.as_slice(), foff.as_slice(), &lx64, par64_opts);
+
+    debug.assert(bp8.fallbacks > 0 && bp8.chunks_split > 0, "expected chunk splitting and mid-batch fallback");
+    debug.assert(bp1.ast_eq(&bp8) && bp1.ast_eq(&bp64), "fallback batch parse must match sequential across 1/8/64");
+    debug.assert(bp1.file_diag.as_slice()[0] == bp1.file_diag.as_slice()[1], "file 0 must have 0 diags");
+    debug.assert(bp1.file_diag.as_slice()[2] - bp1.file_diag.as_slice()[1] == 1, "file 1 must have 1 diag");
+    debug.assert(bp1.file_diag.as_slice()[2] == bp1.file_diag.as_slice()[3], "file 2 must have 0 diags");
+
+    for f in 0..bp1.files() {
+        let sa = foff.as_slice()[f] as usize;
+        let sb = foff.as_slice()[f + 1] as usize;
+        let src_f = &bytes.as_slice()[sa..sb];
+        let single_po = pparse.parse_with(&t, src_f, &plex.lex_with(&d, src_f, 1), seq_opts);
+        debug.assert(bp8.file_matches_single(f, &single_po), "fallback batch file must match single-file ParseOut");
+    }
+
+    assert_batch_trace_parity(&t, &lx8, &bp8);
+}

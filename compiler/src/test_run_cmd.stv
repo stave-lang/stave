@@ -55,6 +55,14 @@ test fn run_args_follow_the_path_and_the_dashes() {
     run_err(&["p.stv", "--release", "--release"], "--release given twice");
     run_err(&["p.stv", "--target"], "--target needs a value");
     run_err(&["p.stv", "--diagnostics=xml"], "--diagnostics takes human or json");
+    let g = run_cmd.parse_args(test_kit.arg_vec(&["prog.stv", "--target", "gpu-sm86", "--alloc-check", "--", "arg1"]).as_slice(), 2).unwrap();
+    debug.assert(g.alloc_check && text.eq_str(g.target.as_bytes(), "gpu-sm86") && g.args.len() == 1, "run --target gpu-sm86 --alloc-check");
+    debug.assert(!d.alloc_check, "no --alloc-check by default");
+    debug.assert(!run_cmd.runnable(&loops_cmd.target_of("gpu-sm86").unwrap()), "run_cmd.runnable stays false for gpu-sm86");
+    run_err(&["p.stv", "--alloc-check"], "--alloc-check needs --target gpu-sm86");
+    run_err(&["p.stv", "--alloc-check", "--target", "x86_64-linux-v3"], "--alloc-check needs --target gpu-sm86");
+    run_err(&["p.stv", "--target", "gpu-sm86", "--alloc-check=1"], "--alloc-check takes no value");
+    run_err(&["p.stv", "--target", "gpu-sm86", "--alloc-check", "--alloc-check"], "--alloc-check given twice");
 }
 
 test fn test_flags_are_stage0_s_or_refused() {

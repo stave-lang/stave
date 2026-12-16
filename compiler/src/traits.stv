@@ -40,6 +40,7 @@ import sigs;
 import ir.types;
 import ir.umap;
 import prims.col;
+import prims.hindex;
 import prims.ragged;
 import prims.search;
 import prims.sort;
@@ -219,15 +220,14 @@ pub struct Impls {
     pub traits: vec.Vec<u32>,
     pub t_lo: vec.Vec<u32>,
     pub t_impl: vec.Vec<u32>,
+    t_index: hindex.HashIndex,
 }
 
 impl Impls {
     // The position of trait tr among `traits`, or NONE.
     pub fn trait_pos(&self, tr: u32) -> u32 {
-        for k in 0..self.traits.len() {
-            if self.traits.as_slice()[k] == tr { return k as% u32; }
-        }
-        return NONE;
+        if tr == NONE { return NONE; }
+        return self.t_index.probe(tr as u64);
     }
 
     // The impls of trait position k.
@@ -307,7 +307,7 @@ fn sort_lines(tab: &types.Table, ds: &decls.Decls, im: &Impls, ids: &mut vec.Vec
 // The impl table of the signatures.
 pub fn impls(sg: &sigs.Sigs, tab: &types.Table, ds: &decls.Decls) -> Impls {
     let n = ds.decls();
-    let mut im = Impls.{ trait_of: col.filled(n, NONE), head_of: col.filled(n, H_NONE), line: vec.Vec::<u32>.new(), traits: vec.Vec::<u32>.new(), t_lo: vec.Vec::<u32>.new(), t_impl: vec.Vec::<u32>.new() };
+    let mut im = Impls.{ trait_of: col.filled(n, NONE), head_of: col.filled(n, H_NONE), line: vec.Vec::<u32>.new(), traits: vec.Vec::<u32>.new(), t_lo: vec.Vec::<u32>.new(), t_impl: vec.Vec::<u32>.new(), t_index: hindex.HashIndex.build(&[0u64; 0]) };
     let mut all = vec.Vec::<u32>.new();
     for d in 0..n {
         if ds.kind.as_slice()[d] != decls.DK_IMPL || ds.item.as_slice()[d] == NONE { continue; }
@@ -345,6 +345,11 @@ pub fn impls(sg: &sigs.Sigs, tab: &types.Table, ds: &decls.Decls) -> Impls {
         im.t_impl.push(d);
     }
     im.t_lo.push(im.t_impl.len() as% u32);
+    let mut tkeys = vec.Vec::<u64>.with_capacity(im.traits.len());
+    for k in 0..im.traits.len() {
+        tkeys.push(im.traits.as_slice()[k] as u64);
+    }
+    im.t_index = hindex.HashIndex.build(tkeys.as_slice());
     return im;
 }
 
@@ -422,6 +427,7 @@ impl Comp {
     }
 
     pub fn ensure(&mut self, tab: &types.Table, adt_view: &[bool]) {
+        if self.is_view.len() >= tab.len() { return; }
         let mut kids = vec.Vec::<u32>.new();
         while self.is_view.len() < tab.len() {
             let t = self.is_view.len() as% u32;
@@ -492,6 +498,8 @@ pub struct Traits {
     s_sub: vec.Vec<u32>,
     s_stack: vec.Vec<u32>,
     s_bargs: vec.Vec<u32>,
+    s_ts: vec.Vec<u32>,
+    s_env: vec.Vec<u32>,
     s_seen: umap.Map,
     view_mark: vec.Vec<u32>,
     view_epoch: u32,
@@ -552,6 +560,8 @@ pub fn new(sg: &sigs.Sigs, tab: &types.Table, ds: &decls.Decls, fl: &files.FileL
         s_sub: vec.Vec::<u32>.new(),
         s_stack: vec.Vec::<u32>.new(),
         s_bargs: vec.Vec::<u32>.new(),
+        s_ts: vec.Vec::<u32>.new(),
+        s_env: vec.Vec::<u32>.new(),
         s_seen: umap.Map.new(),
         view_mark: vec.Vec::<u32>.new(),
         view_epoch: 0,
@@ -915,11 +925,14 @@ impl Traits {
 
     // A query: whether impl i applies to t (once solved: `holds`).
     pub fn applies_q(&mut self, tab: &mut types.Table, sg: &sigs.Sigs, i: u32, t: u32) -> u32 {
-        let mut mem = vec.Vec::<u32>.new();
-        let mut args = vec.Vec::<u32>.new();
-        let ok = self.applies(tab, sg, i, t, &mut mem, &mut args);
+        let mut ms = mem.replace(&mut self.s_mem, vec.Vec::<u32>.new());
+        let mut args = mem.replace(&mut self.s_args, vec.Vec::<u32>.new());
+        ms.clear();
+        let ok = self.applies(tab, sg, i, t, &mut ms, &mut args);
         self.q_ok.push(ok);
-        self.q_mem.push_row(mem.as_slice());
+        self.q_mem.push_row(ms.as_slice());
+        self.s_mem = ms;
+        self.s_args = args;
         return (self.q_ok.len() - 1) as% u32;
     }
 
@@ -997,18 +1010,30 @@ impl Traits {
     fn derived(&mut self, tab: &mut types.Table, sh: &layout.Shapes, pa: &mut layout.Parts, t: u32, tr: u32, targs: &[u32], frozen: bool) {
         let tag = tab.tag_of(t);
         let a = tab.a_of(t);
-        let mut ts = vec.Vec::<u32>.new();
         if tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR || tag == types.TK_VECTOR || tag == types.TK_MASK || tag == types.TK_NEVER || (frozen && tag == types.TK_STR) {
-            self.clause(ts.as_slice());
+            let empty: [u32; 0] = [];
+            self.clause(&empty);
             return;
         }
         if tag == types.TK_ARRAY || tag == types.TK_RANGE || (frozen && tag == types.TK_SLICE) {
-            ts.push(a);
-        } else if frozen && (tag == types.TK_REF || tag == types.TK_PTR) {
-            ts.push(tab.b_of(t));
-        } else if tag == types.TK_TUPLE {
+            let ts = [a];
+            self.each(&ts, tr, targs);
+            return;
+        }
+        if frozen && (tag == types.TK_REF || tag == types.TK_PTR) {
+            let ts = [tab.b_of(t)];
+            self.each(&ts, tr, targs);
+            return;
+        }
+        if tag == types.TK_TUPLE {
+            let mut ts = mem.replace(&mut self.s_ts, vec.Vec::<u32>.new());
+            ts.clear();
             ts.extend_from_slice(tab.x(t));
-        } else if tag == types.TK_ADT {
+            self.each(ts.as_slice(), tr, targs);
+            self.s_ts = ts;
+            return;
+        }
+        if tag == types.TK_ADT {
             if a == self.lang.unsafe_cell { return; }
             if !frozen {
                 if self.adt_view.as_slice()[a as usize] { return; }
@@ -1016,6 +1041,8 @@ impl Traits {
             }
             if sh.kind_of(a) == layout.SK_NONE { return; }
             pa.make(tab, sh, t);
+            let mut ts = mem.replace(&mut self.s_ts, vec.Vec::<u32>.new());
+            ts.clear();
             ts.extend_from_slice(pa.fields(t));
             let xs = tab.x(t);
             let mut k: usize = 0;
@@ -1023,35 +1050,40 @@ impl Traits {
                 if xs[k] == types.GA_TYPE { ts.push(xs[k + 1]); }
                 k = k + 3;
             }
-        } else {
-            return;
+            self.each(ts.as_slice(), tr, targs);
+            self.s_ts = ts;
         }
-        self.each(ts.as_slice(), tr, targs);
     }
 
     // The structural clause of Send or Sync over t; none when t itself breaks it.
     fn send_sync(&mut self, tab: &mut types.Table, sh: &layout.Shapes, pa: &mut layout.Parts, t: u32, tr: u32, targs: &[u32]) {
         let tag = tab.tag_of(t);
         let a = tab.a_of(t);
-        let mut ts = vec.Vec::<u32>.new();
         if tag == types.TK_PTR || tag == types.TK_FN { return; }
         if tag == types.TK_REF {
             // &T: Send iff T: Sync; &mut T: Send iff T: Send; both Sync iff T: Sync
             let want = if tr == self.lang.send && a == 0 then self.lang.sync else tr;
-            ts.push(tab.b_of(t));
-            let empty = vec.Vec::<u32>.new();
-            self.each(ts.as_slice(), want, empty.as_slice());
+            let ts = [tab.b_of(t)];
+            let empty: [u32; 0] = [];
+            self.each(&ts, want, &empty);
             return;
         }
         if tag == types.TK_ADT {
             if tr == self.lang.sync && a == self.lang.unsafe_cell { return; }
             if sh.kind_of(a) == layout.SK_NONE { return; }
             pa.make(tab, sh, t);
+            let mut ts = mem.replace(&mut self.s_ts, vec.Vec::<u32>.new());
+            ts.clear();
             ts.extend_from_slice(pa.fields(t));
-        } else {
-            tab.kids(t, &mut ts);
+            self.each(ts.as_slice(), tr, targs);
+            self.s_ts = ts;
+            return;
         }
+        let mut ts = mem.replace(&mut self.s_ts, vec.Vec::<u32>.new());
+        ts.clear();
+        tab.kids(t, &mut ts);
         self.each(ts.as_slice(), tr, targs);
+        self.s_ts = ts;
     }
 
     // Expands every goal not expanded yet, in goal order (and those its clauses create).
@@ -1081,22 +1113,25 @@ impl Traits {
     fn expand_one(&mut self, tab: &mut types.Table, sg: &sigs.Sigs, sh: &layout.Shapes, pa: &mut layout.Parts, t: u32, tr: u32, targs: &[u32]) {
         let tag = tab.tag_of(t);
         let a = tab.a_of(t);
-        let mut ts = vec.Vec::<u32>.new();
+        let empty: [u32; 0] = [];
         // a generic param implements what its bounds in the environment name
         if tag == types.TK_PARAM {
-            if self.env_holds(a, tr, targs) { self.clause(ts.as_slice()); }
+            if self.env_holds(a, tr, targs) { self.clause(&empty); }
             return;
         }
         let l_copy = self.lang.copy_tr;
         if tr == l_copy {
             if tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR || tag == types.TK_PTR || tag == types.TK_FN || tag == types.TK_NEVER || tag == types.TK_VECTOR || tag == types.TK_MASK || (tag == types.TK_REF && a == 0) {
-                self.clause(ts.as_slice());
+                self.clause(&empty);
             } else if tag == types.TK_ARRAY || tag == types.TK_RANGE {
-                ts.push(a);
-                self.each(ts.as_slice(), l_copy, targs);
+                let ts = [a];
+                self.each(&ts, l_copy, targs);
             } else if tag == types.TK_TUPLE {
+                let mut ts = mem.replace(&mut self.s_ts, vec.Vec::<u32>.new());
+                ts.clear();
                 ts.extend_from_slice(tab.x(t));
                 self.each(ts.as_slice(), l_copy, targs);
+                self.s_ts = ts;
             } else if tag == types.TK_ADT && l_copy != NONE {
                 self.impl_clauses(tab, sg, t, l_copy, targs);
             }
@@ -1113,7 +1148,7 @@ impl Traits {
         }
         for k in 0..N_OPS {
             if self.lang.ops.as_slice()[k] == tr && builtin_op(tab, k, t) {
-                self.clause(ts.as_slice());
+                self.clause(&empty);
                 return;
             }
         }
@@ -1291,7 +1326,9 @@ impl Traits {
     // The environment of a body's generic params: rows `pa..pb` then `oa..ob` of `sg.cx.gens`
     // (flat order). 0 when no param has a bound or `view` (it answers as the empty one).
     pub fn env_of(&mut self, sg: &sigs.Sigs, pa: u32, pb: u32, oa: u32, ob: u32) -> u32 {
-        let mut w = vec.Vec::<u32>.new();
+        if pa == pb && oa == ob { return 0; }
+        let mut w = mem.replace(&mut self.s_env, vec.Vec::<u32>.new());
+        w.clear();
         let mut any = false;
         let np = (pb - pa) as usize;
         let n = np + (ob - oa) as usize;
@@ -1312,8 +1349,12 @@ impl Traits {
             }
             any = any || v || bs.len() > 0;
         }
-        if !any { return 0; }
+        if !any {
+            self.s_env = w;
+            return 0;
+        }
         let (e, _) = self.envs.id(w.as_slice());
+        self.s_env = w;
         return e + 1;
     }
 
@@ -1356,14 +1397,14 @@ impl Traits {
 
     // Whether param p holds `Frozen` (directly or via `Flat`) in environment e.
     pub fn env_frozen(&self, e: u32, p: u32) -> bool {
-        let empty = vec.Vec::<u32>.new();
-        return self.env_holds_in(e, p, self.lang.frozen, empty.as_slice());
+        let empty: [u32; 0] = [];
+        return self.env_holds_in(e, p, self.lang.frozen, &empty);
     }
 
     // Whether param p has a `Flat` bound in environment e.
     pub fn env_flat(&self, e: u32, p: u32) -> bool {
-        let empty = vec.Vec::<u32>.new();
-        return self.env_holds_in(e, p, self.lang.flat, empty.as_slice());
+        let empty: [u32; 0] = [];
+        return self.env_holds_in(e, p, self.lang.flat, &empty);
     }
 
     // Whether param p implements tr with targs in environment e (a bound names them, or tr is

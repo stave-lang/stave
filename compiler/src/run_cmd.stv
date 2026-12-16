@@ -14,6 +14,7 @@ import fmt_cmd;
 import loops_cmd;
 import source;
 import text;
+import ir.bytes;
 import std.cpu;
 import std.env;
 import std.idx;
@@ -22,11 +23,12 @@ import std.process;
 import std.string;
 import std.vec;
 
-const USAGE: &str = "usage: stave run [PATH [ARGS...]] [--release] [--target T] [--diagnostics human|json] [-- ARGS...]\n";
+const USAGE: &str = "usage: stave run [PATH [ARGS...]] [--release] [--target T] [--alloc-check] [--diagnostics human|json] [-- ARGS...]\n";
 
 pub struct RunCli {
     pub help: bool,
     pub release: bool,
+    pub alloc_check: bool,
     pub json: bool,
     pub root: string.String,
     pub target: string.String,
@@ -41,7 +43,7 @@ pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Run
             return Result.Err(f"argument {idx_a} is not valid UTF-8");
         }
     }
-    let mut cli = RunCli.{ help: false, release: false, json: false, root: string.String.from_str("."), target: string.String.from_str("x86_64-linux"), args: vec.Vec::<string.String>.new() };
+    let mut cli = RunCli.{ help: false, release: false, alloc_check: false, json: false, root: string.String.from_str("."), target: string.String.from_str("x86_64-linux"), args: vec.Vec::<string.String>.new() };
     let mut root_set = false;
     let mut seen_target = false;
     let mut seen_diag = false;
@@ -79,6 +81,12 @@ pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Run
             cli.release = true;
             continue;
         }
+        if text.eq_str(fb, "--alloc-check") {
+            if inline.is_some() { return Result.Err(string.String.from_str("--alloc-check takes no value")); }
+            if cli.alloc_check { return Result.Err(string.String.from_str("--alloc-check given twice")); }
+            cli.alloc_check = true;
+            continue;
+        }
         if build_cmd.stage0_only("run", fb) { return Result.Err(f"`stave run` does not take {flag}"); }
         if !text.eq_str(fb, "--target") && !text.eq_str(fb, "--diagnostics") { return Result.Err(f"unknown flag `{flag}`"); }
         let mut value = string.String.new();
@@ -106,6 +114,9 @@ pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Run
         }
     }
     for k in 0..after.len() { cli.args.push(text.string_of(after.as_slice()[k].as_bytes())); }
+    if cli.alloc_check && !text.eq_str(cli.target.as_bytes(), "gpu-sm86") {
+        return Result.Err(string.String.from_str("--alloc-check needs --target gpu-sm86"));
+    }
     return Result.Ok(cli);
 }
 
@@ -152,7 +163,7 @@ pub fn run() -> i32 {
     let n = env.count();
     let mut args = vec.Vec::<Option<string.String>>.new();
     for i in 2..n { args.push(env.arg(i)); }
-    let mut cli = RunCli.{ help: false, release: false, json: false, root: string.String.new(), target: string.String.new(), args: vec.Vec::<string.String>.new() };
+    let mut cli = RunCli.{ help: false, release: false, alloc_check: false, json: false, root: string.String.new(), target: string.String.new(), args: vec.Vec::<string.String>.new() };
     match parse_args(args.as_slice(), 2) {
         Result.Ok(c) => { cli = c; }
         Result.Err(m) => { return build_cmd.usage(m.as_str()); }
@@ -176,10 +187,14 @@ pub fn run() -> i32 {
             return fmt_cmd.EXIT_USAGE;
         }
     }
-    if target.alias.as_bytes()[0] != 120 { return no_codegen(&target); }
-    if !runnable(&target) { return not_runnable(&target, cli.json); }
+    let is_gpu = bytes.is_gpu_target(bytes.target_row(target.name.as_bytes()));
+    if !is_gpu {
+        if target.alias.as_bytes()[0] != 120 { return no_codegen(&target); }
+        if !runnable(&target) { return not_runnable(&target, cli.json); }
+    }
     let mut b = build_cmd.Cli.defaults(true);
     b.release = cli.release;
+    b.alloc_check = cli.alloc_check;
     b.json = cli.json;
     b.root = text.string_of(cli.root.as_bytes());
     b.target = text.string_of(cli.target.as_bytes());

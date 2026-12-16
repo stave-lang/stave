@@ -1,0 +1,10 @@
+// runtime.gpu.start: compiler PTX entry bridge forwarding `__stave_rt(ctl)` to `runtime.start.entry`.
+
+import runtime.start;
+
+pub unsafe("ctl is the ControlBlock device address passed by __stave_rt")
+fn entry(ctl: *mut u8) {
+    unsafe("ctl is the ControlBlock device address (caller)") {
+        start.entry((ctl as usize) as u64);
+    }
+}

@@ -1,0 +1,366 @@
+import std.atomic;
+import std.debug;
+import std.env;
+import std.io;
+import std.mem;
+import std.num;
+import std.string;
+import std.thread;
+import std.time;
+import std.vec;
+
+const DEFAULT_THREADS: usize = 4096;
+const LARGE_WORKERS: usize = 64;
+const CROSS_SLOTS: usize = 2048;
+
+const SMALL_SIZES: [usize; 23] = [
+    16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144,
+    8192, 12288, 16384, 24576, 32768,
+];
+
+const ODD_SIZES: [usize; 6] = [1, 17, 65, 300, 1500, 17000];
+
+const LARGE_SIZES: [usize; 10] = [
+    32_769, 49_152, 65_536, 98_304, 131_072, 262_144, 524_288, 1_048_576, 2_097_152, 4_194_304,
+];
+
+fn splitmix64(x0: u64) -> u64 {
+    let mut z = x0 +% 0x9E37_79B9_7F4A_7C15;
+    z = (z ^ (z >> 30)) *% 0xBF58_476D_1CE4_E5B9;
+    z = (z ^ (z >> 27)) *% 0x94D0_49BB_1331_11EB;
+    return z ^ (z >> 31);
+}
+
+fn push_padded_6(out: &mut string.String, v0: u64) {
+    let mut buf: [u8; 6] = [48u8; 6];
+    let mut v = v0;
+    let mut i: usize = 6;
+    while i > 0 {
+        i = i - 1;
+        buf[i] = 48u8 + ((v % 10) as% u8);
+        v = v / 10;
+    }
+    for k in 0..6usize {
+        out.push(buf[k] as char);
+    }
+}
+
+fn fmt_ms(ns: u64) -> string.String {
+    let whole = ns / 1_000_000;
+    let frac = ns % 1_000_000;
+    let mut s = f"{whole}.";
+    push_padded_6(&mut s, frac);
+    return s;
+}
+
+fn eq_bytes(a: &[u8], b: &str) -> bool {
+    return a.eq(mem.str_bytes(b));
+}
+
+fn parse_threads() -> Result<usize, string.String> {
+    let argc = env.count();
+    let mut threads = DEFAULT_THREADS;
+    let mut i: usize = 1;
+    while i < argc {
+        let mut arg = string.String.new();
+        match env.arg(i) {
+            Option.Some(s) => { arg = s; }
+            Option.None => { return Result.Err(string.String.from_str("invalid UTF-8 argument")); }
+        }
+        i = i + 1;
+        let ab = arg.as_bytes();
+        if eq_bytes(ab, "--threads") {
+            if i >= argc { return Result.Err(string.String.from_str("--threads needs a value")); }
+            let mut val = string.String.new();
+            match env.arg(i) {
+                Option.Some(s) => { val = s; }
+                Option.None => { return Result.Err(string.String.from_str("invalid UTF-8 --threads value")); }
+            }
+            i = i + 1;
+            match num.parse_usize(val.as_str()) {
+                Option.Some(n) => {
+                    if n == 0 { return Result.Err(string.String.from_str("--threads must be > 0")); }
+                    threads = n;
+                }
+                Option.None => { return Result.Err(f"invalid --threads `{val}`"); }
+            }
+        } else if ab.len() > 10 && ab[0..10].eq(mem.str_bytes("--threads=")) {
+            let mut val_vec = vec.Vec::<u8>.with_capacity(ab.len() - 10);
+            val_vec.extend_from_slice(&ab[10..ab.len()]);
+            let mut val = string.String.new();
+            match string.String.from_utf8(val_vec) {
+                Result.Ok(s) => { val = s; }
+                Result.Err(_) => { return Result.Err(string.String.from_str("invalid --threads value")); }
+            }
+            match num.parse_usize(val.as_str()) {
+                Option.Some(n) => {
+                    if n == 0 { return Result.Err(string.String.from_str("--threads must be > 0")); }
+                    threads = n;
+                }
+                Option.None => { return Result.Err(f"invalid --threads `{val}`"); }
+            }
+        } else {
+            return Result.Err(f"unknown argument `{arg}`");
+        }
+    }
+    return Result.Ok(threads);
+}
+
+fn fill_exact(v: &mut vec.Vec<u8>, size: usize, seed: u64) {
+    v.clear();
+    v.reserve(size);
+    let mut pat: [u8; 256] = [0u8; 256];
+    let base = (seed & 0xFF) as% u8;
+    for k in 0..256usize {
+        pat[k] = base +% ((k as% u8) *% 13u8);
+    }
+    while v.len() < size {
+        let rem = size - v.len();
+        let take = if rem < 256 then rem else 256;
+        v.extend_from_slice(&pat[0..take]);
+    }
+}
+
+fn verify_exact(v: &[u8], expected_len: usize, seed: u64) -> (bool, u64) {
+    if v.len() != expected_len { return (false, 0); }
+    let base = (seed & 0xFF) as% u8;
+    let mut h = splitmix64(seed +% (expected_len as u64));
+    for i in 0..v.len() {
+        let want = base +% (((i & 255) as% u8) *% 13u8);
+        if v[i] != want { return (false, 0); }
+    }
+    if v.len() > 0 {
+        h = h ^ ((v[0] as u64) << 8) ^ (v[v.len() - 1] as u64);
+    }
+    return (true, h);
+}
+
+fn fill_large_vec(v: &mut vec.Vec<u8>, size: usize, seed: u64) {
+    v.clear();
+    v.reserve(size);
+    let mut pat: [u8; 4096] = [0u8; 4096];
+    let base = (seed & 0xFF) as% u8;
+    for k in 0..4096usize {
+        pat[k] = base +% ((k as% u8) *% 7u8);
+    }
+    while v.len() < size {
+        let rem = size - v.len();
+        let take = if rem < 4096 then rem else 4096;
+        v.extend_from_slice(&pat[0..take]);
+    }
+}
+
+fn verify_large_vec(v: &[u8], expected_len: usize, seed: u64) -> (bool, u64) {
+    if v.len() != expected_len { return (false, 0); }
+    if v.len() == 0 { return (true, splitmix64(seed)); }
+    let base = (seed & 0xFF) as% u8;
+    let mut i: usize = 0;
+    while i < v.len() {
+        let want = base +% (((i & 4095) as% u8) *% 7u8);
+        if v[i] != want { return (false, 0); }
+        i = i + 64;
+    }
+    let tail_start = if v.len() > 64 then v.len() - 64 else 0;
+    for j in tail_start..v.len() {
+        let want = base +% (((j & 4095) as% u8) *% 7u8);
+        if v[j] != want { return (false, 0); }
+    }
+    let h = splitmix64(seed +% (expected_len as u64)) ^ (v[0] as u64) ^ ((v[v.len() - 1] as u64) << 16);
+    return (true, h);
+}
+
+fn small_worker(tid: usize, acc: &atomic.U64, errs: &atomic.U32) {
+    let mut rng = splitmix64((tid as u64) +% 1);
+    let mut slots = vec.Vec::<vec.Vec<u8>>.with_capacity(6);
+    let mut sizes: [usize; 6] = [0usize; 6];
+    let mut seeds: [u64; 6] = [0u64; 6];
+
+    for s in 0..6usize {
+        rng = splitmix64(rng);
+        let max_cls: usize = if (tid & 7) == 0 then 23 else 17;
+        let cls = (rng as usize) % max_cls;
+        let sz = if s == 5 && (tid & 3) == 0 then ODD_SIZES[(tid / 4) % 6] else SMALL_SIZES[cls];
+        let sd = rng;
+        let mut v = vec.Vec::<u8>.new();
+        fill_exact(&mut v, sz, sd);
+        sizes[s] = sz;
+        seeds[s] = sd;
+        slots.push(v);
+    }
+
+    let mut idx: usize = 0;
+    while idx < 6 {
+        let (ok, h) = verify_exact(slots.get_ref(idx).as_slice(), sizes[idx], seeds[idx]);
+        if !ok { let _ = errs.fetch_add(1); }
+        let _ = acc.fetch_add(h);
+        *slots.get_mut(idx) = vec.Vec::<u8>.new();
+        idx = idx + 2;
+    }
+
+    let mut odd: usize = 1;
+    while odd < 6 {
+        let (ok0, h0) = verify_exact(slots.get_ref(odd).as_slice(), sizes[odd], seeds[odd]);
+        if !ok0 { let _ = errs.fetch_add(1); }
+        let _ = acc.fetch_add(h0);
+
+        let extra = SMALL_SIZES[(tid + odd) % 14];
+        let grow_seed = splitmix64(seeds[odd]);
+        {
+            let v = slots.get_mut(odd);
+            v.clear();
+            for p in 0..16usize {
+                v.push(((grow_seed +% (p as u64)) & 0xFF) as% u8);
+            }
+            if v.len() > 2 {
+                let _ = v.swap_remove(1);
+                let _ = v.pop();
+            }
+            v.truncate(4);
+            fill_exact(v, extra, grow_seed);
+        }
+        let (ok1, h1) = verify_exact(slots.get_ref(odd).as_slice(), extra, grow_seed);
+        if !ok1 { let _ = errs.fetch_add(1); }
+        let _ = acc.fetch_add(h1);
+        odd = odd + 2;
+    }
+
+    let mut e2: usize = 0;
+    while e2 < 6 {
+        rng = splitmix64(rng);
+        let sz = SMALL_SIZES[(rng as usize) % 15];
+        fill_exact(slots.get_mut(e2), sz, rng);
+        let (ok2, h2) = verify_exact(slots.get_ref(e2).as_slice(), sz, rng);
+        if !ok2 { let _ = errs.fetch_add(1); }
+        let _ = acc.fetch_add(h2);
+        *slots.get_mut(e2) = vec.Vec::<u8>.new();
+        e2 = e2 + 2;
+    }
+}
+
+fn large_worker(wid: usize, max_cls: usize, acc: &atomic.U64, errs: &atomic.U32) {
+    let mut rng = splitmix64((wid as u64) +% 99_991);
+    let idx0 = wid % max_cls;
+    let sz0 = LARGE_SIZES[idx0];
+    let sd0 = rng;
+    let mut v0 = vec.Vec::<u8>.new();
+    fill_large_vec(&mut v0, sz0, sd0);
+
+    let idx1 = (wid + 3) % 5;
+    let sz1 = LARGE_SIZES[idx1];
+    rng = splitmix64(rng);
+    let sd1 = rng;
+    let mut v1 = vec.Vec::<u8>.new();
+    fill_large_vec(&mut v1, sz1, sd1);
+
+    let (ok0, h0) = verify_large_vec(v0.as_slice(), sz0, sd0);
+    if !ok0 { let _ = errs.fetch_add(1); }
+    let _ = acc.fetch_add(h0);
+    mem.drop(v0);
+
+    let grow_sz = LARGE_SIZES[(idx1 + 2) % 7];
+    rng = splitmix64(rng);
+    fill_large_vec(&mut v1, grow_sz, rng);
+    let (ok1, h1) = verify_large_vec(v1.as_slice(), grow_sz, rng);
+    if !ok1 { let _ = errs.fetch_add(1); }
+    let _ = acc.fetch_add(h1);
+    v1.clear();
+}
+
+fn string_churn(tid: usize) -> u64 {
+    let mut s = string.String.with_capacity(64);
+    for k in 0..8usize {
+        s.push_str(f"item-{tid}-{k}:");
+    }
+    let h = splitmix64((s.len() as u64) +% (tid as u64));
+    s.clear();
+    return h;
+}
+
+fn main() -> i32 {
+    let mut n_threads = DEFAULT_THREADS;
+    match parse_threads() {
+        Result.Ok(n) => { n_threads = n; }
+        Result.Err(m) => {
+            io.eprint(f"vec_churn: {m}\n");
+            return 2;
+        }
+    }
+
+    let acc = atomic.U64.new(0);
+    let errs = atomic.U32.new(0);
+    let t0 = time.now_ns();
+
+    thread.par_for(0, n_threads, fn(tid: usize) {
+        small_worker(tid, &acc, &errs);
+    });
+
+    thread.par_for(0, LARGE_WORKERS, fn(wid: usize) {
+        large_worker(wid, 10, &acc, &errs);
+    });
+
+    let mut cross = vec.Vec::<vec.Vec<u8>>.with_capacity(CROSS_SLOTS);
+    for i in 0..CROSS_SLOTS {
+        cross.push(vec.Vec::<u8>.new());
+    }
+    thread.par_for_mut(cross.as_mut_slice(), fn(i: usize, slot: &mut vec.Vec<u8>) {
+        let sz = if (i & 15) == 0 then LARGE_SIZES[i % 4] else SMALL_SIZES[i % 23];
+        let sd = splitmix64((i as u64) +% 777);
+        fill_exact(slot, sz, sd);
+    });
+
+    let mut perm = vec.Vec::<u32>.with_capacity(CROSS_SLOTS);
+    for i in 0..CROSS_SLOTS {
+        perm.push(((i * 67 + 123) % CROSS_SLOTS) as% u32);
+    }
+    cross.permute(perm.as_slice());
+    mem.drop(perm);
+
+    thread.par_for_mut(cross.as_mut_slice(), fn(i: usize, slot: &mut vec.Vec<u8>) {
+        let orig = (i * 67 + 123) % CROSS_SLOTS;
+        let sz = if (orig & 15) == 0 then LARGE_SIZES[orig % 4] else SMALL_SIZES[orig % 23];
+        let sd = splitmix64((orig as u64) +% 777);
+        let (ok, h) = verify_exact(slot.as_slice(), sz, sd);
+        if !ok { let _ = errs.fetch_add(1); }
+        let _ = acc.fetch_add(h);
+        let new_sz = SMALL_SIZES[(orig + 5) % 19];
+        let new_sd = splitmix64(sd);
+        fill_exact(slot, new_sz, new_sd);
+        let (ok2, h2) = verify_exact(slot.as_slice(), new_sz, new_sd);
+        if !ok2 { let _ = errs.fetch_add(1); }
+        let _ = acc.fetch_add(h2);
+        slot.clear();
+        *slot = vec.Vec::<u8>.new();
+    });
+    mem.drop(cross);
+
+    let join_small_n = if n_threads < 1024 then n_threads else 1024usize;
+    let (ja, jb) = thread.join(
+        fn() -> u64 {
+            thread.par_for(0, join_small_n, fn(tid: usize) {
+                let h = string_churn(tid);
+                let _ = acc.fetch_add(h);
+                small_worker(tid + 50_000, &acc, &errs);
+            });
+            return 1;
+        },
+        fn() -> u64 {
+            thread.par_for(0, 32usize, fn(wid: usize) {
+                large_worker(wid + 1000, 7, &acc, &errs);
+            });
+            return 2;
+        },
+    );
+    let t1 = time.now_ns();
+
+    let err_total = errs.load();
+    debug.assert(err_total == 0, "vec_churn verification failure");
+    let checksum = acc.load() +% (ja + jb);
+    let dt_ns = if t1 > t0 then t1 - t0 else 1u64;
+    let ms_str = fmt_ms(dt_ns);
+
+    io.print(f"threads: {n_threads}\n");
+    io.print(f"errors: {err_total}\n");
+    io.print(f"checksum: {checksum}\n");
+    io.print(f"elapsed: {ms_str} ms\n");
+    return 0;
+}

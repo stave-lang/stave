@@ -13,11 +13,17 @@ import lex;
 import sigs;
 import tc_facts;
 import tc_rows;
+import ir.bytes;
+import ir.errs;
+import ir.model;
+import ir.read;
 import ir.types;
+import ir.verify;
 import prims.col;
 import prims.search;
 import prims.sort;
 import std.idx;
+import std.mem;
 import std.vec;
 
 const NONE: u32 = idx.NONE;
@@ -284,6 +290,64 @@ pub fn group_drops(own: &[u32], ty: &[u32], site: &[u32], gty: &[u32], dead: &[b
     g_site.clear();
     g_first.clear();
     let m = own.len();
+    if m == 0 { return; }
+    if m == 1 {
+        g_own.push(own[0]);
+        g_ty.push(ty[0]);
+        g_site.push(if dead[0] then NONE else site[0]);
+        g_first.push(site[0]);
+        return;
+    }
+    if m <= 32 {
+        let mut ord: [u32; 32] = [0; 32];
+        for i in 0..m {
+            ord[i] = i as% u32;
+        }
+        for j in 1..m {
+            let cur = ord[j];
+            let co = own[cur as usize];
+            let ct = ty[cur as usize];
+            let cs = site[cur as usize];
+            let mut k = j;
+            while k > 0 {
+                let prev = ord[k - 1] as usize;
+                let po = own[prev];
+                let pt = ty[prev];
+                let before = co < po || (co == po && (ct < pt || (ct == pt && cs < site[prev])));
+                if !before { break; }
+                ord[k] = ord[k - 1];
+                k = k - 1;
+            }
+            ord[k] = cur;
+        }
+        let mut j: usize = 0;
+        while j < m {
+            let i0 = ord[j] as usize;
+            let ko = own[i0];
+            let kt = ty[i0];
+            let mut live = NONE;
+            let mut live_gty = NONE;
+            let mut first = site[i0];
+            let mut k = j;
+            while k < m {
+                let i = ord[k] as usize;
+                if own[i] != ko || ty[i] != kt { break; }
+                if site[i] == SITE_UNKNOWN || gty[i] != gty[i0] { first = SITE_UNKNOWN; }
+                if !dead[i] {
+                    if live == NONE { live = site[i]; }
+                    if site[i] == SITE_UNKNOWN || (live_gty != NONE && gty[i] != live_gty) { live = SITE_UNKNOWN; }
+                    live_gty = gty[i];
+                }
+                k = k + 1;
+            }
+            g_own.push(ko);
+            g_ty.push(kt);
+            g_site.push(live);
+            g_first.push(first);
+            j = k;
+        }
+        return;
+    }
     let mut keys = vec.Vec::<u64>.with_capacity(m);
     for i in 0..m {
         keys.push(site[i] as u64);
@@ -349,13 +413,19 @@ fn owned(x: &In, ds: &mut DropSt, st_ix: &mut inst.St, open: &mut [bool], o: u32
     return true;
 }
 
+fn add_glue_part(x: &In, ds: &mut DropSt, p: u32) -> bool {
+    let pb = if p as usize >= x.sg.cx.tab.len() then 0u16 else x.bk.at(0, p);
+    if pb & bkinds.B_KNOWN == 0 { return false; }
+    if pb & bkinds.B_DROP != 0 { ds.part_tys.push(p); }
+    return true;
+}
+
 // Plans the `Drop` impl edge and part glue types (recorded into `ds.part_tys`) for glue type
 // `ty`.
 pub fn plan_glue(x: &In, ds: &mut DropSt, ty: u32) -> GluePlan {
     let tab = &x.sg.cx.tab;
     let b = x.bk.at(0, ty);
     let tag = tab.tag_of(ty);
-    let mut parts = vec.Vec::<u32>.new();
     let mut ok = b & bkinds.B_KNOWN != 0;
     let mut set_exit = false;
     let mut need_drop_inst = false;
@@ -376,25 +446,50 @@ pub fn plan_glue(x: &In, ds: &mut DropSt, ty: u32) -> GluePlan {
             }
         }
         if x.pa.made(ty) {
-            parts.extend_from_slice(x.pa.fields(ty));
+            let fs = x.pa.fields(ty);
+            for k in 0..fs.len() {
+                if !add_glue_part(x, ds, fs[k]) { ok = false; }
+            }
         } else {
             ok = false;
         }
     } else if ok && (tag == types.TK_TUPLE || tag == types.TK_ARRAY) {
-        tab.kids(ty, &mut parts);
+        ds.stk.clear();
+        tab.kids(ty, &mut ds.stk);
+        for k in 0..ds.stk.len() {
+            let p = ds.stk.as_slice()[k];
+            if !add_glue_part(x, ds, p) { ok = false; }
+        }
     } else {
         ok = false;
     }
-    for k in 0..parts.len() {
-        let p = parts.as_slice()[k];
-        let pb = if p as usize >= tab.len() then 0u16 else x.bk.at(0, p);
-        if pb & bkinds.B_KNOWN == 0 {
-            ok = false;
-        } else if pb & bkinds.B_DROP != 0 {
-            ds.part_tys.push(p);
-        }
-    }
     return GluePlan.{ ok: ok, std_code: false, set_exit: set_exit, need_drop_inst: need_drop_inst, user_inst: user_inst };
+}
+
+// Verifies canonical or in-memory IR directly without formatting and re-parsing IR text; returns
+// `"IR verifier: MSG"` on failure or empty on acceptance.
+pub fn verify_msg(m: &mut model.Module) -> vec.Vec<u8> {
+    let mut ld = read.Loaded.{
+        m: model.Module.new(),
+        errs: errs.Errs.new(),
+        hdr_line: 1,
+        ty_line: col.filled(m.types.len(), 0u32),
+        st_line: col.filled(m.st_ty.len(), 0u32),
+        da_line: col.filled(m.data_off.len(), 0u32),
+        fn_line: col.filled(m.fns(), 0u32),
+        blk_line: col.filled(m.blk_tkind.len(), 0u32),
+        blk_tline: col.filled(m.blk_tkind.len(), 0u32),
+        ins_line: col.filled(m.ins_op.len(), 0u32),
+    };
+    mem.swap(&mut ld.m, m);
+    verify.verify(&mut ld);
+    mem.swap(&mut ld.m, m);
+    let read.Loaded.{ m: _, errs: er, hdr_line: _, ty_line: _, st_line: _, da_line: _, fn_line: _, blk_line: _, blk_tline: _, ins_line: _ } = ld;
+    if er.len() == 0 { return vec.Vec::<u8>.new(); }
+    let mut msg = vec.Vec::<u8>.new();
+    bytes.push_str(&mut msg, "IR verifier: ");
+    if er.msg.rows() > 0 { msg.extend_from_slice(er.msg.row(0)); }
+    return msg;
 }
 
 // Marks entries the glue of every type a built-in package's generic code may hold.
@@ -645,17 +740,20 @@ pub fn within_limits(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, ix: &inst
     let top = tree.item_node.as_slice()[ds.item.as_slice()[d as usize] as usize] as usize + ds.node.as_slice()[d as usize] as usize;
     let lo = top - tree.size.as_slice()[top] as usize;
     let mut sum = concrete_bytes(sg, ix, st_ix, ub, sg.cx.ty.as_slice()[d as usize], generic);
+    if sum == NO_SIZE || sum *| 4 > MAX_FRAME_BYTES { return false; }
     for r in lo..top + 1 {
         sum = sum +| concrete_bytes(sg, ix, st_ix, ub, nty[r], generic);
         sum = sum +| concrete_bytes(sg, ix, st_ix, ub, loc[r], generic);
         // a call's receiver taken by reference: a pointer no node has as its type
         sum = sum +| 16;
+        if sum == NO_SIZE || sum *| 4 > MAX_FRAME_BYTES { return false; }
     }
-    return sum != NO_SIZE && sum *| 4 <= MAX_FRAME_BYTES;
+    return true;
 }
 
 // `value_bytes` of type t, 0 for a type with generic params in a generic body.
 fn concrete_bytes(sg: &sigs.Sigs, ix: &inst.In, st_ix: &mut inst.St, ub: &[u64], t: u32, generic: bool) -> u64 {
+    if t == NONE || t == UNK { return 0; }
     if generic && ix.has_params(&sg.cx.tab, st_ix, t) { return 0; }
     return value_bytes(ub, t);
 }

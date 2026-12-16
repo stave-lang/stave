@@ -1658,11 +1658,10 @@ fn cast_simd(g: &mut cg.Cg, kind: u8, src_vt: abi.VTy, to: abi.VTy, rd: asm.VReg
 // Lowers `vec.cast`, `vec.cast.wrap`, `vec.cast.sat`, `vec.cast.round`, `vec.cast.try`.
 pub fn emit_cast(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     let op = g.op(i);
-    if op < tk.IR_T_VEC_DOT_CAST || op > tk.IR_T_VEC_DOT_CAST_DOT_WRAP {
+    let kind = vtypes.vec_cast_kind(op);
+    if kind == 255 {
         return Result.Err(cg.bad("not a vector cast op"));
     }
-    let kinds = [vtypes.C_EXACT, vtypes.C_ROUND, vtypes.C_SAT, vtypes.C_TRY, vtypes.C_WRAP];
-    let kind = kinds[(op - tk.IR_T_VEC_DOT_CAST) as usize];
     let args = g.args(i);
     if args.n != 1u32 { return Result.Err(cg.bad("missing operand")); }
     let v = g.ins_res(i);

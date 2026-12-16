@@ -278,6 +278,162 @@ pub fn atoms_of(m: &mir.Mir, b: usize, trk: &[u32]) -> Atoms {
     return atoms(&m.n_local.as_slice()[n0..n1], &m.n_flags.as_slice()[n0..n1], &m.l_param.as_slice()[l0..l1], trk);
 }
 
+const LONG_WORDS: usize = 8;
+
+fn copy_v2(ws: &mut [u64], a: usize, b: usize, n: usize) {
+    let mut i: usize = 0;
+    while i + 2 <= n {
+        u64x2.load(ws, b + i).store(ws, a + i);
+        i = i + 2;
+    }
+    while i < n {
+        ws[a + i] = ws[b + i];
+        i = i + 1;
+    }
+}
+
+fn copy_v3(ws: &mut [u64], a: usize, b: usize, n: usize) needs(avx2) {
+    let mut i: usize = 0;
+    while i + 4 <= n {
+        u64x4.load(ws, b + i).store(ws, a + i);
+        i = i + 4;
+    }
+    while i < n {
+        ws[a + i] = ws[b + i];
+        i = i + 1;
+    }
+}
+
+dispatch fn copy_cpu(ws: &mut [u64], a: usize, b: usize, n: usize) { avx2 => copy_v3, _ => copy_v2, }
+
+fn union_v2(ws: &mut [u64], a: usize, b: usize, n: usize) -> bool {
+    let mut gained = u64x2.splat(0);
+    let mut i: usize = 0;
+    while i + 2 <= n {
+        let x = u64x2.load(ws, a + i);
+        let y = u64x2.load(ws, b + i);
+        gained = gained | y.andnot(x);
+        (x | y).store(ws, a + i);
+        i = i + 2;
+    }
+    let mut rest: u64 = 0;
+    while i < n {
+        let x = ws[a + i];
+        let y = ws[b + i];
+        rest = rest | (y & ~x);
+        ws[a + i] = x | y;
+        i = i + 1;
+    }
+    return (gained.reduce_or() | rest) != 0;
+}
+
+fn union_v3(ws: &mut [u64], a: usize, b: usize, n: usize) -> bool needs(avx2) {
+    let mut gained = u64x4.splat(0);
+    let mut i: usize = 0;
+    while i + 4 <= n {
+        let x = u64x4.load(ws, a + i);
+        let y = u64x4.load(ws, b + i);
+        gained = gained | y.andnot(x);
+        (x | y).store(ws, a + i);
+        i = i + 4;
+    }
+    let mut rest: u64 = 0;
+    while i < n {
+        let x = ws[a + i];
+        let y = ws[b + i];
+        rest = rest | (y & ~x);
+        ws[a + i] = x | y;
+        i = i + 1;
+    }
+    return (gained.reduce_or() | rest) != 0;
+}
+
+dispatch fn union_cpu(ws: &mut [u64], a: usize, b: usize, n: usize) -> bool { avx2 => union_v3, _ => union_v2, }
+
+fn subset_v2(x: &[u64], y: &[u64], n: usize) -> bool {
+    let mut i: usize = 0;
+    while i + 2 <= n {
+        if u64x2.load(x, i).andnot(u64x2.load(y, i)).reduce_or() != 0 { return false; }
+        i = i + 2;
+    }
+    while i < n {
+        if x[i] & ~y[i] != 0 { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn subset_v3(x: &[u64], y: &[u64], n: usize) -> bool needs(avx2) {
+    let mut i: usize = 0;
+    while i + 4 <= n {
+        if u64x4.load(x, i).andnot(u64x4.load(y, i)).reduce_or() != 0 { return false; }
+        i = i + 4;
+    }
+    while i < n {
+        if x[i] & ~y[i] != 0 { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+dispatch fn subset_cpu(x: &[u64], y: &[u64], n: usize) -> bool { avx2 => subset_v3, _ => subset_v2, }
+
+fn clear_v2(ws: &mut [u64], a: usize, n: usize) {
+    let z = u64x2.splat(0);
+    let mut i: usize = 0;
+    while i + 2 <= n {
+        z.store(ws, a + i);
+        i = i + 2;
+    }
+    while i < n {
+        ws[a + i] = 0;
+        i = i + 1;
+    }
+}
+
+fn clear_v3(ws: &mut [u64], a: usize, n: usize) needs(avx2) {
+    let z = u64x4.splat(0);
+    let mut i: usize = 0;
+    while i + 4 <= n {
+        z.store(ws, a + i);
+        i = i + 4;
+    }
+    while i < n {
+        ws[a + i] = 0;
+        i = i + 1;
+    }
+}
+
+dispatch fn clear_cpu(ws: &mut [u64], a: usize, n: usize) { avx2 => clear_v3, _ => clear_v2, }
+
+fn count_v2(row: &[u64]) -> usize {
+    let mut acc = u64x2.splat(0);
+    let mut i: usize = 0;
+    while i + 2 <= row.len() {
+        acc = acc +% u64x2.load(row, i).popcount();
+        i = i + 2;
+    }
+    let mut rest: usize = 0;
+    while i < row.len() {
+        rest = rest + (row[i].popcount() as usize);
+        i = i + 1;
+    }
+    return acc.reduce_add_wrap() as usize + rest;
+}
+
+fn count_v3(row: &[u64]) -> usize needs(avx2) {
+    let mut acc = u64x4.splat(0);
+    let mut rest: usize = 0;
+    for v: u64x4 in row {
+        acc = acc +% v.popcount();
+    } tail scalar (w) {
+        rest = rest + (w.popcount() as usize);
+    }
+    return acc.reduce_add_wrap() as usize + rest;
+}
+
+dispatch fn count_cpu(row: &[u64]) -> usize { avx2 => count_v3, _ => count_v2, }
+
 // A pool of bit rows over 0..atoms, `w` words each, row r at words[r * w..].
 pub struct Rows {
     atoms: usize,
@@ -332,9 +488,27 @@ impl Rows {
     // A new empty row.
     pub fn add(&mut self) -> u32 {
         let id = col.ids(self.n);
-        let _ = col.ids(self.words.len() + self.w);
-        for _i in 0..self.w {
+        let n = self.w;
+        let _ = col.ids(self.words.len() + n);
+        if n == 1 {
             self.words.push(0);
+        } else if n > 1 {
+            self.words.resize(self.words.len() + n, 0u64);
+        }
+        self.n = self.n + 1;
+        return id;
+    }
+
+    // Appends a row initialized from `xs` (`xs.len() == self.w`).
+    pub fn add_words(&mut self, xs: &[u64]) -> u32 {
+        debug.assert(xs.len() == self.w, "mir_set: bad row width");
+        let id = col.ids(self.n);
+        let n = self.w;
+        let _ = col.ids(self.words.len() + n);
+        if n == 1 {
+            self.words.push(xs[0]);
+        } else if n > 1 {
+            self.words.extend_from_slice(xs);
         }
         self.n = self.n + 1;
         return id;
@@ -342,8 +516,23 @@ impl Rows {
 
     // A new row equal to row r.
     pub fn dup(&mut self, r: u32) -> u32 {
-        let id = self.add();
-        self.copy_row(id, r);
+        let b = self.base(r);
+        let id = col.ids(self.n);
+        let n = self.w;
+        let _ = col.ids(self.words.len() + n);
+        if n == 1 {
+            let x = self.words.as_slice()[b];
+            self.words.push(x);
+            self.n = self.n + 1;
+            return id;
+        }
+        if n > 1 {
+            let a = self.words.len();
+            self.words.resize(a + n, 0u64);
+            let ws = self.words.as_mut_slice();
+            if n >= LONG_WORDS { copy_cpu(ws, a, b, n); } else { copy_v2(ws, a, b, n); }
+        }
+        self.n = self.n + 1;
         return id;
     }
 
@@ -351,29 +540,37 @@ impl Rows {
     pub fn copy_row(&mut self, d: u32, s: u32) {
         let a = self.edit(d);
         let b = self.base(s);
+        if a == b { return; }
         let n = self.w;
         let ws = self.words.as_mut_slice();
-        let mut i: usize = 0;
-        while i < n {
-            ws[a + i] = ws[b + i];
-            i = i + 1;
+        if n == 0 { return; }
+        if n == 1 {
+            ws[a] = ws[b];
+            return;
         }
+        if n >= LONG_WORDS {
+            copy_cpu(ws, a, b, n);
+            return;
+        }
+        copy_v2(ws, a, b, n);
     }
 
     // Row d gains the members of row s; whether d changed.
     pub fn union_into(&mut self, d: u32, s: u32) -> bool {
         let a = self.edit(d);
         let b = self.base(s);
+        if a == b || s == 0 { return false; }
         let n = self.w;
         let ws = self.words.as_mut_slice();
-        let mut gained: u64 = 0;
-        for i in 0..n {
-            let x = ws[a + i];
-            let y = ws[b + i];
-            gained = gained | (y & ~x);
-            ws[a + i] = x | y;
+        if n == 0 { return false; }
+        if n == 1 {
+            let x = ws[a];
+            let y = ws[b];
+            ws[a] = x | y;
+            return y & ~x != 0;
         }
-        return gained != 0;
+        if n >= LONG_WORDS { return union_cpu(ws, a, b, n); }
+        return union_v2(ws, a, b, n);
     }
 
     // Whether rows a and b have the same members.
@@ -386,10 +583,12 @@ impl Rows {
     pub fn subset(&self, a: u32, b: u32) -> bool {
         let x = self.row(a);
         let y = self.row(b);
-        for i in 0..x.len() {
-            if x[i] & ~y[i] != 0 { return false; }
-        }
-        return true;
+        if a == b || a == 0 { return true; }
+        let n = x.len();
+        if n == 0 { return true; }
+        if n == 1 { return x[0] & ~y[0] == 0; }
+        if n >= LONG_WORDS { return subset_cpu(x, y, n); }
+        return subset_v2(x, y, n);
     }
 
     // Row r becomes empty.
@@ -397,9 +596,16 @@ impl Rows {
         let a = self.edit(r);
         let n = self.w;
         let ws = self.words.as_mut_slice();
-        for i in a..a + n {
-            ws[i] = 0;
+        if n == 0 { return; }
+        if n == 1 {
+            ws[a] = 0;
+            return;
         }
+        if n >= LONG_WORDS {
+            clear_cpu(ws, a, n);
+            return;
+        }
+        clear_v2(ws, a, n);
     }
 
     // Adds atom x to row r; whether r changed (`Assert` unless x is an atom).
@@ -449,11 +655,18 @@ impl Rows {
     // The number of members of row r.
     pub fn count(&self, r: u32) -> usize {
         let row = self.row(r);
-        let mut n: usize = 0;
-        for i in 0..row.len() {
-            n = n + row[i].popcount() as usize;
+        let n = row.len();
+        if n == 0 { return 0; }
+        if n == 1 { return row[0].popcount() as usize; }
+        if n >= LONG_WORDS { return count_cpu(row); }
+        let mut acc = u64x2.splat(0);
+        let mut rest: usize = 0;
+        for v: u64x2 in row {
+            acc = acc +% v.popcount();
+        } tail scalar (w) {
+            rest = rest + (w.popcount() as usize);
         }
-        return n;
+        return acc.reduce_add_wrap() as usize + rest;
     }
 
     // Whether row r has a member in lo..hi (the run of one local's loans).
@@ -475,6 +688,21 @@ impl Rows {
     // The row of the union of rows a and b: a when it covers b, b when it covers a, else a new
     // row (so a join of equal ids makes nothing).
     pub fn join(&mut self, a: u32, b: u32) -> u32 {
+        if self.w == 1 {
+            let ba = self.base(a);
+            let bb = self.base(b);
+            let ws = self.words.as_slice();
+            let va = ws[ba];
+            let vb = ws[bb];
+            let u = va | vb;
+            if u == va { return a; }
+            if u == vb { return b; }
+            let id = col.ids(self.n);
+            let _ = col.ids(ws.len() + 1);
+            self.words.push(u);
+            self.n = self.n + 1;
+            return id;
+        }
         if self.subset(b, a) { return a; }
         if self.subset(a, b) { return b; }
         let r = self.dup(a);

@@ -11801,6 +11801,9 @@ uninit_let_run.stv:38:4: main.overwrite_drop: alloc trap io block
 uninit_let_run.stv:48:4: main.loop_cond_drop: alloc trap io block
 uninit_let_run.stv:60:4: main.early_ret_drop: alloc trap io block
 uninit_let_run.stv:70:4: main.main: alloc trap io block
+=== conformance/run/vec_cast_sat.stv exit 0
+vec_cast_sat.stv:8:4: main.cast_lane: none
+vec_cast_sat.stv:39:4: main.main: alloc trap io block
 === conformance/run/vec_drop_paths.stv exit 0
 vec_drop_paths.stv:19:8: main.D.drop: alloc trap io block
 vec_drop_paths.stv:29:8: main.Z.drop: trap io block
@@ -12621,6 +12624,12 @@ errtrace_io_env.stv:32:4: main.fail_leaf: none
 errtrace_io_env.stv:37:4: main.step_one: none
 errtrace_io_env.stv:42:4: main.step_two: none
 errtrace_io_env.stv:47:4: main.main: alloc trap io block
+=== conformance/std/fmt_num_edges.stv exit 0
+fmt_num_edges.stv:10:4: main.check_roundtrip: alloc trap
+fmt_num_edges.stv:18:4: main.main: alloc trap io block
+=== conformance/std/hash_bytes_edges.stv exit 0
+hash_bytes_edges.stv:9:4: main.hash_slice: trap
+hash_bytes_edges.stv:15:4: main.main: alloc trap io block
 === conformance/std/idvec_at_bounds.stv exit 0
 idvec_at_bounds.stv:9:4: main.main: alloc trap
 === conformance/std/idvec_at_mut_bounds.stv exit 0
@@ -12822,6 +12831,17 @@ slice_sort.stv:264:28: main.test_strings_and_views.6: none
 slice_sort.stv:269:38: main.test_strings_and_views.7: none
 slice_sort.stv:270:50: main.test_strings_and_views.8: none
 slice_sort.stv:276:4: main.main: alloc trap io block
+=== conformance/std/slice_sum_trap_u32.stv exit 0
+slice_sum_trap_u32.stv:6:4: main.main: trap
+=== conformance/std/slice_sum_trap_u64.stv exit 0
+slice_sum_trap_u64.stv:7:4: main.main: alloc trap
+=== conformance/std/slice_sum_unsigned_edges.stv exit 0
+slice_sum_unsigned_edges.stv:8:4: main.main: alloc trap io block
+=== conformance/std/slice_u8_edges.stv exit 0
+slice_u8_edges.stv:8:4: main.fill_pattern: trap
+slice_u8_edges.stv:14:4: main.check_eq_find_fill: alloc trap
+slice_u8_edges.stv:60:4: main.check_find_any: alloc trap
+slice_u8_edges.stv:95:4: main.main: alloc trap io block
 === conformance/std/slice_u8_search.stv exit 0
 slice_u8_search.stv:9:4: main.main: alloc trap io block
 === conformance/std/soa_permute_dup.stv exit 0
@@ -12830,6 +12850,8 @@ soa_permute_dup.stv:12:4: main.main: alloc trap
 soa_swap_remove_bounds.stv:14:4: main.main: alloc trap
 === conformance/std/string_ergo.stv exit 0
 string_ergo.stv:8:4: main.main: alloc trap io block
+=== conformance/std/string_utf8_edges.stv exit 0
+string_utf8_edges.stv:10:4: main.main: alloc trap io block
 === conformance/std/thread_non_guard_fault.stv exit 0
 thread_non_guard_fault.stv:11:4: main.churn: alloc trap io block
 thread_non_guard_fault.stv:16:13: main.churn.0: trap
@@ -14270,7 +14292,7 @@ data_size_tuples.stv:67:17: error[E0904]: compile-time data of type `([u8; 67108
   fix: fill the array at run time (a `[e; n]` in a fn body has no size limit), or use a heap buffer (`vec.Vec`)
 === conformance/types/data_total_limit.stv exit 1
 -- stderr --
-data_total_limit.stv:9:8: error[E0904]: the `static`s and `const`s of the program take 1149288652 bytes together, more than 1,073,741,824
+data_total_limit.stv:9:8: error[E0904]: the `static`s and `const`s of the program take 1149289004 bytes together, more than 1,073,741,824
   data_total_limit.stv:9:8: `S0` is the largest of the program's own
   data_total_limit.stv:10:8: another of the largest
   data_total_limit.stv:11:8: another of the largest
@@ -21124,7 +21146,7 @@ neg_e0414_impl_params.stv:67:5: error[E0901]: `Slot<&u32>` does not implement `M
   fix: implement `Merge` for `Slot<&u32>`, or pass a type that implements it
 neg_e0414_impl_params.stv:70:16: error[E0414]: `&u32` is a view, but parameter `T` of `std.slice.impl` has no `view` bound
   neg_e0414_impl_params.stv:70:16: view type argument
-  <ROOT>/std/slice.stv:2768:6: `T` declared here
+  <ROOT>/std/slice.stv:3069:6: `T` declared here
   fix: add the bound `T: view` to `std.slice.impl`, or pass an owned type
 neg_e0414_impl_params.stv:71:20: error[E0206]: operator `+` is not defined for `Slot<&u32>`
   neg_e0414_impl_params.stv:71:20: `+` on `Slot<&u32>`
@@ -21591,7 +21613,7 @@ vec_neg_bound_sites.stv:62:5: error[E0901]: `Vec<&str>` does not implement `Merg
   fix: implement `Merge` for `Vec<&str>`, or pass a type that implements it
 vec_neg_bound_sites.stv:63:25: error[E0414]: `&str` is a view, but parameter `T` of `std.slice.impl` has no `view` bound
   vec_neg_bound_sites.stv:63:25: view type argument
-  <ROOT>/std/slice.stv:2768:6: `T` declared here
+  <ROOT>/std/slice.stv:3069:6: `T` declared here
   fix: add the bound `T: view` to `std.slice.impl`, or pass an owned type
 vec_neg_bound_sites.stv:64:11: error[E0414]: `&str` is a view, but parameter `T` of `main.push` has no `view` bound
   vec_neg_bound_sites.stv:64:11: view type argument

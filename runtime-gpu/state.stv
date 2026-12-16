@@ -1,0 +1,267 @@
+// runtime.state: GPU device runtime state and per-thread/per-warp state blocks.
+//
+// `STATE.main_block` serves thread 0 (`main`). During `runtime.start.entry`, the remaining
+// resident hardware threads (or resident warps when the initial heap is small) receive their own
+// zero-initialized `Block`s allocated from the initial mapped device heap, so every thread
+// keeps its own `user_site`, error trace ring, and allocator TLS bin cache without locking.
+
+import core.src.state_core;
+
+extern "stave-intrinsic" {
+    fn tid_x() -> u32;
+    fn tid_y() -> u32;
+    fn tid_z() -> u32;
+    fn ntid_x() -> u32;
+    fn ntid_y() -> u32;
+    fn ntid_z() -> u32;
+    fn ctaid_x() -> u32;
+    fn ctaid_y() -> u32;
+    fn ctaid_z() -> u32;
+    fn nctaid_x() -> u32;
+    fn nctaid_y() -> u32;
+    fn nctaid_z() -> u32;
+    fn ld_acquire_gpu_u32(p: usize) -> u32;
+    fn ld_acquire_gpu_u64(p: usize) -> u64;
+    fn st_release_gpu_u64(p: usize, v: u64);
+}
+
+pub const NCLASS: usize = 23;
+pub const MAX_THREADS: usize = 1024;
+pub const REG_WORDS: usize = 4;
+pub const REG_LEN: usize = 4096;
+pub const NRING: usize = 32;
+pub const NO_SITE: u32 = 0xFFFF_FFFF;
+
+pub struct Block {
+    pub this: usize,
+    pub thread_id: u64,
+    pub user_site: u32,
+    pub requires_site: u32,
+    pub origin: u32,
+    pub count: u32,
+    pub ring: [u32; NRING],
+    pub alt_top: usize,
+    pub alt_size: usize,
+    pub in_signal: u32,
+    pub use_tls_cache: u32,
+    pub tls_bins: [usize; NCLASS],
+    pub tls_counts: [u8; NCLASS],
+    pub gpu_ctx_id: u64,
+}
+
+pub struct State {
+    pub argc: usize,
+    pub argv: usize,
+    pub envp: usize,
+    pub auxv: usize,
+    pub page_size: usize,
+    pub hwcap: u64,
+    pub hwcap2: u64,
+    pub at_random: usize,
+    pub stack_lo: usize,
+    pub stack_hi: usize,
+    pub guard_lo: usize,
+    pub guard_hi: usize,
+    pub altstack: usize,
+    pub altstack_size: usize,
+    pub panicking: u64,
+    pub main_block: Block,
+    pub free: [usize; NCLASS],
+    pub arena_cur: usize,
+    pub arena_end: usize,
+    pub small_mapped: usize,
+    pub large_mapped: usize,
+    pub tls_ready: u32,
+    pub alloc_lock: u32,
+    pub reg_lock: u32,
+    pub next_thread: u64,
+    pub ncpu: u64,
+    pub reg: [usize; REG_LEN],
+    pub blocks_ptr: usize,
+    pub blocks_count: usize,
+    pub blocks_per_thread: u32,
+}
+
+static mut STATE: State = State.{
+    argc: 0,
+    argv: 0,
+    envp: 0,
+    auxv: 0,
+    page_size: 4096,
+    hwcap: 0,
+    hwcap2: 0,
+    at_random: 0,
+    stack_lo: 0,
+    stack_hi: 0,
+    guard_lo: 0,
+    guard_hi: 0,
+    altstack: 0,
+    altstack_size: 0,
+    panicking: 0,
+    main_block: Block.{
+        this: 0,
+        thread_id: 0,
+        user_site: NO_SITE,
+        requires_site: 0,
+        origin: NO_SITE,
+        count: 0,
+        ring: [0u32; NRING],
+        alt_top: 0,
+        alt_size: 0,
+        in_signal: 0,
+        use_tls_cache: 1,
+        tls_bins: [0usize; NCLASS],
+        tls_counts: [0u8; NCLASS],
+        gpu_ctx_id: 0,
+    },
+    free: [0usize; NCLASS],
+    arena_cur: 0,
+    arena_end: 0,
+    small_mapped: 0,
+    large_mapped: 0,
+    tls_ready: 0,
+    alloc_lock: 0,
+    reg_lock: 0,
+    next_thread: 0,
+    ncpu: 1,
+    reg: [0usize; REG_LEN],
+    blocks_ptr: 0,
+    blocks_count: 0,
+    blocks_per_thread: 0,
+};
+
+static mut FALLBACK_BLOCK: Block = Block.{
+    this: 0,
+    thread_id: 0,
+    user_site: NO_SITE,
+    requires_site: 0,
+    origin: NO_SITE,
+    count: 0,
+    ring: [0u32; NRING],
+    alt_top: 0,
+    alt_size: 0,
+    in_signal: 0,
+    use_tls_cache: 0,
+    tls_bins: [0usize; NCLASS],
+    tls_counts: [0u8; NCLASS],
+    gpu_ctx_id: 0,
+};
+
+pub fn get() -> *mut State {
+    return unsafe("only the address is taken; callers synchronize per field") &mut STATE as *mut State;
+}
+
+pub fn flat_thread_id() -> usize {
+    unsafe("PTX special-register reads have no memory precondition") {
+        let bx = ctaid_x() as usize;
+        let by = ctaid_y() as usize;
+        let bz = ctaid_z() as usize;
+        let gx = nctaid_x() as usize;
+        let gy = nctaid_y() as usize;
+        let b_id = bx + by * gx + bz * gx * gy;
+
+        let tx = tid_x() as usize;
+        let ty = tid_y() as usize;
+        let tz = tid_z() as usize;
+        let dx = ntid_x() as usize;
+        let dy = ntid_y() as usize;
+        let dz = ntid_z() as usize;
+        let bsz = dx * dy * dz;
+        let t_in_b = tx + ty * dx + tz * dx * dy;
+        return b_id * bsz + t_in_b;
+    }
+}
+
+pub fn flat_warp_id() -> usize {
+    return flat_thread_id() / 32;
+}
+
+pub fn grid_thread_count() -> usize {
+    unsafe("PTX special-register reads have no memory precondition") {
+        let bsz = (ntid_x() as usize) * (ntid_y() as usize) * (ntid_z() as usize);
+        let gsz = (nctaid_x() as usize) * (nctaid_y() as usize) * (nctaid_z() as usize);
+        return bsz * gsz;
+    }
+}
+
+pub fn block() -> *mut Block {
+    let tid = flat_thread_id();
+    let st = get();
+    let main_addr = unsafe("st is STATE; only taking main_block address") &mut (*st).main_block as *mut Block as usize;
+    if tid == 0 {
+        return main_addr as *mut Block;
+    }
+    let ptr = unsafe("st is STATE; blocks_ptr is release-published during start") ld_acquire_gpu_u64(&(*st).blocks_ptr as *const usize as usize) as usize;
+    if ptr == 0 {
+        return unsafe("FALLBACK_BLOCK is static writable fallback storage before blocks are initialized") &mut FALLBACK_BLOCK as *mut Block;
+    }
+    let cnt = unsafe("blocks_count is immutable once blocks_ptr is published") (*st).blocks_count;
+    let per_t = unsafe("blocks_per_thread is immutable once blocks_ptr is published") (*st).blocks_per_thread;
+    let addr = state_core.block_addr_for(tid, main_addr, ptr, cnt, per_t, size_of::<Block>());
+    if addr == 0 {
+        return unsafe("FALLBACK_BLOCK is static writable fallback storage for threads without a slot") &mut FALLBACK_BLOCK as *mut Block;
+    }
+    return addr as *mut Block;
+}
+
+// This thread's own block, or null for a thread that has none: `block()` gives such a thread
+// the shared scratch block, which is written by every such thread at once and so is never read.
+pub fn own_block() -> *mut Block {
+    let b = block();
+    let fb = unsafe("only comparing against the address of FALLBACK_BLOCK") &mut FALLBACK_BLOCK as *mut Block as usize;
+    if (b as usize) == fb {
+        return 0usize as *mut Block;
+    }
+    return b;
+}
+
+pub fn tls_block() -> *mut Block {
+    let st = get();
+    let ready = unsafe("st is STATE; tls_ready is published before workers run") ld_acquire_gpu_u32(&(*st).tls_ready as *const u32 as usize);
+    if ready == 0 {
+        return 0usize as *mut Block;
+    }
+    return own_block();
+}
+
+pub fn this_thread() -> *mut Block {
+    let b = tls_block();
+    if (b as usize) == 0 {
+        return b;
+    }
+    if unsafe("b is this thread's block; only this thread uses it") (*b).use_tls_cache == 0 {
+        return 0usize as *mut Block;
+    }
+    return b;
+}
+
+pub fn page_size() -> usize {
+    return 4096;
+}
+
+pub unsafe("ptr..ptr+count*size_of::<Block>() is zero-initialized global memory")
+fn init_blocks(ptr: usize, count: usize, per_thread: bool) {
+    let st = get();
+    let stride = size_of::<Block>();
+    for i in 0..count {
+        let bp = (ptr + i * stride) as *mut Block;
+        unsafe("i < count: inside caller-provided blocks buffer") {
+            (*bp).this = bp as usize;
+            (*bp).thread_id = i as u64;
+            (*bp).user_site = NO_SITE;
+            (*bp).requires_site = 0;
+            (*bp).origin = NO_SITE;
+            (*bp).count = 0;
+            (*bp).alt_top = 0;
+            (*bp).alt_size = 0;
+            (*bp).in_signal = 0;
+            (*bp).use_tls_cache = if per_thread then 1 else 0;
+            (*bp).gpu_ctx_id = 0;
+        }
+    }
+    unsafe("st is STATE; initialized before releasing blocks_ptr") {
+        (*st).blocks_count = count;
+        (*st).blocks_per_thread = if per_thread then 1 else 0;
+        st_release_gpu_u64(&mut (*st).blocks_ptr as *mut usize as usize, ptr as u64);
+    }
+}

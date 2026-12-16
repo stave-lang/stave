@@ -1,0 +1,498 @@
+// Versioned `.stave.gpu` section payload: runtime configuration, PTX/cubin code, and diagnostic
+// tables (`site_table` and `fn_names`) serialized as little-endian bytes for the host shim.
+import dwarf;
+import reloc;
+import std.core;
+import std.debug;
+import std.string;
+import std.vec;
+
+pub const SECTION_NAME: &str = ".stave.gpu";
+pub const MAGIC: [u8; 8] = [83, 84, 65, 86, 69, 71, 80, 85];
+pub const SHIM_ABI_VERSION: u32 = 1;
+pub const HEADER_SIZE: usize = 128;
+
+pub const FLAG_TIMINGS: u32 = 1;
+pub const FLAG_ALLOC_CHECK: u32 = 2;
+pub const FLAG_HEAP_RELEASE_ENABLED: u32 = 4;
+pub const FLAG_POLL_BUSY: u32 = 8;
+
+pub const HEAP_MAX_BYTES: u8 = 0;
+pub const HEAP_MAX_PERCENT_FREE: u8 = 1;
+
+pub const NONE_U32: u32 = 0xFFFF_FFFF;
+
+pub const DEFAULT_BLOCK_R: u32 = 256;
+pub const DEFAULT_MAXNREG: u32 = 64;
+pub const DEFAULT_HW_STACK_BYTES: u32 = 4096;
+pub const MAX_KERNEL_SHARED_BYTES: u32 = 101120;
+pub const DEFAULT_FRAME_STACK_LIMIT: u64 = 8 * 1024 * 1024;
+pub const DEFAULT_HEAP_INITIAL: u64 = 256 * 1024 * 1024;
+pub const DEFAULT_HEAP_MAX_PERCENT: u64 = 90;
+
+pub enum HeapMax {
+    Bytes(u64),
+    PercentFree(u64),
+}
+
+impl core.Copy for HeapMax {}
+
+pub struct RuntimeConfig {
+    pub timings: bool,
+    pub alloc_check: bool,
+    pub heap_release_enabled: bool,
+    pub poll_busy: bool,
+    pub block_r: u32,
+    pub maxnreg: u32,
+    pub hw_stack_bytes: u32,
+    pub kernel_shared_bytes: u32,
+    pub frame_stack_limit: u64,
+    pub heap_initial: u64,
+    pub heap_max: HeapMax,
+}
+
+impl core.Copy for RuntimeConfig {}
+
+impl RuntimeConfig {
+    pub fn default() -> RuntimeConfig {
+        return RuntimeConfig.{
+            timings: false,
+            alloc_check: false,
+            heap_release_enabled: false,
+            poll_busy: false,
+            block_r: DEFAULT_BLOCK_R,
+            maxnreg: DEFAULT_MAXNREG,
+            hw_stack_bytes: DEFAULT_HW_STACK_BYTES,
+            kernel_shared_bytes: 0,
+            frame_stack_limit: DEFAULT_FRAME_STACK_LIMIT,
+            heap_initial: DEFAULT_HEAP_INITIAL,
+            heap_max: HeapMax.PercentFree(DEFAULT_HEAP_MAX_PERCENT),
+        };
+    }
+
+    pub fn flags(&self) -> u32 {
+        let mut f: u32 = 0;
+        if self.timings { f = f | FLAG_TIMINGS; }
+        if self.alloc_check { f = f | FLAG_ALLOC_CHECK; }
+        if self.heap_release_enabled { f = f | FLAG_HEAP_RELEASE_ENABLED; }
+        if self.poll_busy { f = f | FLAG_POLL_BUSY; }
+        return f;
+    }
+
+    pub fn from_raw(
+        flags: u32,
+        block_r: u32,
+        maxnreg: u32,
+        hw_stack_bytes: u32,
+        kernel_shared_bytes: u32,
+        frame_stack_limit: u64,
+        heap_initial: u64,
+        heap_max: HeapMax,
+    ) -> RuntimeConfig {
+        return RuntimeConfig.{
+            timings: (flags & FLAG_TIMINGS) != 0,
+            alloc_check: (flags & FLAG_ALLOC_CHECK) != 0,
+            heap_release_enabled: (flags & FLAG_HEAP_RELEASE_ENABLED) != 0,
+            poll_busy: (flags & FLAG_POLL_BUSY) != 0,
+            block_r: block_r,
+            maxnreg: maxnreg,
+            hw_stack_bytes: hw_stack_bytes,
+            kernel_shared_bytes: kernel_shared_bytes,
+            frame_stack_limit: frame_stack_limit,
+            heap_initial: heap_initial,
+            heap_max: heap_max,
+        };
+    }
+}
+
+pub struct SiteEntry {
+    pub file_id: u32,
+    pub line: u32,
+    pub col: u32,
+    pub fn_id: u32,
+}
+
+impl core.Copy for SiteEntry {}
+
+pub struct GpuProgramImage {
+    pub shim_abi_version: u32,
+    pub config: RuntimeConfig,
+    pub ptx: vec.Vec<u8>,
+    pub cubin: vec.Vec<u8>,
+    pub files: vec.Vec<string.String>,
+    pub sites: vec.Vec<SiteEntry>,
+    pub fn_names: vec.Vec<string.String>,
+}
+
+pub fn rd64(b: &[u8], at: usize) -> u64 {
+    let mut v: u64 = 0;
+    for i in 0..8usize {
+        v = v | ((b[at + i] as u64) << ((8 * i) as u64));
+    }
+    return v;
+}
+
+pub fn pad8(out: &mut vec.Vec<u8>) {
+    while (out.len() & 7) != 0 {
+        out.push(0);
+    }
+}
+
+fn truncated_err() -> string.String {
+    return string.String.from_str("missing or truncated .stave.gpu image");
+}
+
+fn has_nul(b: &[u8]) -> bool {
+    for i in 0..b.len() {
+        if b[i] == 0 { return true; }
+    }
+    return false;
+}
+
+fn check_range(total: usize, off: u64, len: u64) -> Option<(usize, usize)> {
+    if len == 0 { return Option.Some((0, 0)); }
+    let t = total as u64;
+    if off < (HEADER_SIZE as u64) || off > t || len > t - off {
+        return Option.None;
+    }
+    return Option.Some((off as usize, (off + len) as usize));
+}
+
+fn encode_string_pool(
+    strs: &vec.Vec<string.String>,
+    dir_start: usize,
+    out: &mut vec.Vec<u8>,
+) -> Result<(), string.String> {
+    let mut pool = vec.Vec::<u8>.new();
+    for i in 0..strs.len() {
+        let s = strs.get_ref(i).as_bytes();
+        if has_nul(s) {
+            return Result.Err(string.String.from_str("embedded NUL byte in .stave.gpu string table"));
+        }
+        let off = dir_start + strs.len() * 8 + pool.len();
+        if off > 0xFFFF_FFFE || s.len() > 0xFFFF_FFFE || off + s.len() + 1 > 0xFFFF_FFFE {
+            return Result.Err(string.String.from_str(".stave.gpu string table exceeds 32-bit offsets"));
+        }
+        let row_at = dir_start + i * 8;
+        let b = out.as_mut_slice();
+        reloc.wr32(b, row_at, off as% u32);
+        reloc.wr32(b, row_at + 4, s.len() as% u32);
+        pool.extend_from_slice(s);
+        pool.push(0);
+    }
+    out.extend_from_slice(pool.as_slice());
+    return Result.Ok(());
+}
+
+fn encode_site_table(
+    files: &vec.Vec<string.String>,
+    sites: &[SiteEntry],
+) -> Result<vec.Vec<u8>, string.String> {
+    if files.len() > 0xFFFF_FFFE || sites.len() > 0xFFFF_FFFE {
+        return Result.Err(string.String.from_str(".stave.gpu site table count overflow"));
+    }
+    let dir_off: usize = 8;
+    let site_off = dir_off + files.len() * 8;
+    let pool_start = site_off + sites.len() * 16;
+    let mut out = vec.Vec::<u8>.with_capacity(pool_start);
+    dwarf.push32(&mut out, files.len() as% u32);
+    dwarf.push32(&mut out, sites.len() as% u32);
+    for i in 0..files.len() * 8 { out.push(0); }
+    for i in 0..sites.len() {
+        let st = sites[i];
+        if st.file_id != NONE_U32 && (st.file_id as usize) >= files.len() {
+            return Result.Err(string.String.from_str("invalid file_id in .stave.gpu site table"));
+        }
+        dwarf.push32(&mut out, st.file_id);
+        dwarf.push32(&mut out, st.line);
+        dwarf.push32(&mut out, st.col);
+        dwarf.push32(&mut out, st.fn_id);
+    }
+    let mut pool = vec.Vec::<u8>.new();
+    for i in 0..files.len() {
+        let s = files.get_ref(i).as_bytes();
+        if has_nul(s) {
+            return Result.Err(string.String.from_str("embedded NUL byte in .stave.gpu file table"));
+        }
+        let off = pool_start + pool.len();
+        if off > 0xFFFF_FFFE || s.len() > 0xFFFF_FFFE || off + s.len() + 1 > 0xFFFF_FFFE {
+            return Result.Err(string.String.from_str(".stave.gpu file table exceeds 32-bit offsets"));
+        }
+        let b = out.as_mut_slice();
+        reloc.wr32(b, dir_off + i * 8, off as% u32);
+        reloc.wr32(b, dir_off + i * 8 + 4, s.len() as% u32);
+        pool.extend_from_slice(s);
+        pool.push(0);
+    }
+    out.extend_from_slice(pool.as_slice());
+    return Result.Ok(out);
+}
+
+fn encode_fn_names(names: &vec.Vec<string.String>) -> Result<vec.Vec<u8>, string.String> {
+    if names.len() > 0xFFFF_FFFE {
+        return Result.Err(string.String.from_str(".stave.gpu fn_names count overflow"));
+    }
+    let dir_off: usize = 4;
+    let mut out = vec.Vec::<u8>.with_capacity(dir_off + names.len() * 8);
+    dwarf.push32(&mut out, names.len() as% u32);
+    for i in 0..names.len() * 8 { out.push(0); }
+    encode_string_pool(names, dir_off, &mut out)?;
+    return Result.Ok(out);
+}
+
+fn decode_string_dir(tab: &[u8], dir_off: usize, count: usize) -> Result<vec.Vec<string.String>, string.String> {
+    let mut out = vec.Vec::<string.String>.with_capacity(count);
+    for i in 0..count {
+        let row = dir_off + i * 8;
+        let off = reloc.rd32(tab, row) as usize;
+        let len = reloc.rd32(tab, row + 4) as usize;
+        if off > tab.len() || len > tab.len() - off {
+            return Result.Err(truncated_err());
+        }
+        let mut buf = vec.Vec::<u8>.with_capacity(len);
+        buf.extend_from_slice(&tab[off..off + len]);
+        match string.String.from_utf8(buf) {
+            Result.Ok(v) => { out.push(v); }
+            Result.Err(_) => { return Result.Err(truncated_err()); }
+        }
+    }
+    return Result.Ok(out);
+}
+
+impl GpuProgramImage {
+    pub fn new(config: RuntimeConfig) -> GpuProgramImage {
+        return GpuProgramImage.{
+            shim_abi_version: SHIM_ABI_VERSION,
+            config: config,
+            ptx: vec.Vec::<u8>.new(),
+            cubin: vec.Vec::<u8>.new(),
+            files: vec.Vec::<string.String>.new(),
+            sites: vec.Vec::<SiteEntry>.new(),
+            fn_names: vec.Vec::<string.String>.new(),
+        };
+    }
+
+    pub fn add_file(&mut self, path: &str) -> u32 {
+        debug.assert(self.files.len() < (NONE_U32 as usize), "file table count overflows u32");
+        let id = self.files.len() as% u32;
+        self.files.push(string.String.from_str(path));
+        return id;
+    }
+
+    pub fn add_fn_name(&mut self, name: &str) -> u32 {
+        debug.assert(self.fn_names.len() < (NONE_U32 as usize), "fn_names count overflows u32");
+        let id = self.fn_names.len() as% u32;
+        self.fn_names.push(string.String.from_str(name));
+        return id;
+    }
+
+    pub fn add_site(&mut self, file_id: u32, line: u32, col: u32, fn_id: u32) -> u32 {
+        debug.assert(self.sites.len() < (NONE_U32 as usize), "site table count overflows u32");
+        let id = self.sites.len() as% u32;
+        self.sites.push(SiteEntry.{ file_id: file_id, line: line, col: col, fn_id: fn_id });
+        return id;
+    }
+
+    pub fn encode(&self) -> Result<vec.Vec<u8>, string.String> {
+        if self.config.kernel_shared_bytes > MAX_KERNEL_SHARED_BYTES {
+            return Result.Err(string.String.from_str("kernel_shared_bytes exceeds 101120 byte limit"));
+        }
+        for i in 0..self.sites.len() {
+            let fn_id = self.sites.as_slice()[i].fn_id;
+            if fn_id != NONE_U32 && (fn_id as usize) >= self.fn_names.len() {
+                return Result.Err(string.String.from_str("invalid fn_id in .stave.gpu site table"));
+            }
+        }
+        let st = encode_site_table(&self.files, self.sites.as_slice())?;
+        let ft = encode_fn_names(&self.fn_names)?;
+
+        let mut out = vec.Vec::<u8>.with_capacity(
+            HEADER_SIZE + self.ptx.len() + self.cubin.len() + st.len() + ft.len() + 32,
+        );
+        for i in 0..HEADER_SIZE { out.push(0); }
+
+        let mut ptx_off: u64 = 0;
+        let mut ptx_len: u64 = 0;
+        if self.ptx.len() > 0 {
+            pad8(&mut out);
+            ptx_off = out.len() as u64;
+            out.extend_from_slice(self.ptx.as_slice());
+            out.push(0);
+            ptx_len = (self.ptx.len() as u64) + 1;
+        }
+
+        let mut cubin_off: u64 = 0;
+        let mut cubin_len: u64 = 0;
+        if self.cubin.len() > 0 {
+            pad8(&mut out);
+            cubin_off = out.len() as u64;
+            out.extend_from_slice(self.cubin.as_slice());
+            cubin_len = self.cubin.len() as u64;
+        }
+
+        pad8(&mut out);
+        let site_off = out.len() as u64;
+        let site_len = st.len() as u64;
+        out.extend_from_slice(st.as_slice());
+
+        pad8(&mut out);
+        let fn_off = out.len() as u64;
+        let fn_len = ft.len() as u64;
+        out.extend_from_slice(ft.as_slice());
+
+        let (hm_kind, hm_val) = match self.config.heap_max {
+            HeapMax.Bytes(v) => (HEAP_MAX_BYTES, v),
+            HeapMax.PercentFree(v) => (HEAP_MAX_PERCENT_FREE, v),
+        };
+
+        let hdr = out.as_mut_slice();
+        for i in 0..8usize { hdr[i] = MAGIC[i]; }
+        reloc.wr32(hdr, 8, self.shim_abi_version);
+        reloc.wr32(hdr, 12, self.config.flags());
+        reloc.wr32(hdr, 16, self.config.block_r);
+        reloc.wr32(hdr, 20, self.config.maxnreg);
+        reloc.wr32(hdr, 24, self.config.hw_stack_bytes);
+        reloc.wr32(hdr, 28, self.config.kernel_shared_bytes);
+        reloc.wr64(hdr, 32, self.config.frame_stack_limit);
+        reloc.wr64(hdr, 40, self.config.heap_initial);
+        hdr[48] = hm_kind;
+        reloc.wr64(hdr, 56, hm_val);
+        reloc.wr64(hdr, 64, ptx_off);
+        reloc.wr64(hdr, 72, ptx_len);
+        reloc.wr64(hdr, 80, cubin_off);
+        reloc.wr64(hdr, 88, cubin_len);
+        reloc.wr64(hdr, 96, site_off);
+        reloc.wr64(hdr, 104, site_len);
+        reloc.wr64(hdr, 112, fn_off);
+        reloc.wr64(hdr, 120, fn_len);
+
+        return Result.Ok(out);
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<GpuProgramImage, string.String> {
+        if bytes.len() < HEADER_SIZE {
+            return Result.Err(truncated_err());
+        }
+        for i in 0..8usize {
+            if bytes[i] != MAGIC[i] {
+                return Result.Err(truncated_err());
+            }
+        }
+        let ver = reloc.rd32(bytes, 8);
+        let flags = reloc.rd32(bytes, 12);
+        let block_r = reloc.rd32(bytes, 16);
+        let maxnreg = reloc.rd32(bytes, 20);
+        let hw_stack_bytes = reloc.rd32(bytes, 24);
+        let kernel_shared_bytes = reloc.rd32(bytes, 28);
+        let frame_stack_limit = rd64(bytes, 32);
+        let heap_initial = rd64(bytes, 40);
+        let hm_kind = bytes[48];
+        let hm_val = rd64(bytes, 56);
+        let mut heap_max = HeapMax.Bytes(hm_val);
+        if hm_kind == HEAP_MAX_BYTES {
+            heap_max = HeapMax.Bytes(hm_val);
+        } else if hm_kind == HEAP_MAX_PERCENT_FREE {
+            if hm_val == 0 || hm_val > 100 {
+                return Result.Err(truncated_err());
+            }
+            heap_max = HeapMax.PercentFree(hm_val);
+        } else {
+            return Result.Err(truncated_err());
+        }
+
+        let mut ptx_r: (usize, usize) = (0usize, 0usize);
+        match check_range(bytes.len(), rd64(bytes, 64), rd64(bytes, 72)) {
+            Option.Some(v) => { ptx_r = v; }
+            Option.None => { return Result.Err(truncated_err()); }
+        }
+        let mut cubin_r: (usize, usize) = (0usize, 0usize);
+        match check_range(bytes.len(), rd64(bytes, 80), rd64(bytes, 88)) {
+            Option.Some(v) => { cubin_r = v; }
+            Option.None => { return Result.Err(truncated_err()); }
+        }
+        let mut st_r: (usize, usize) = (0usize, 0usize);
+        match check_range(bytes.len(), rd64(bytes, 96), rd64(bytes, 104)) {
+            Option.Some(v) => { st_r = v; }
+            Option.None => { return Result.Err(truncated_err()); }
+        }
+        let mut fn_r: (usize, usize) = (0usize, 0usize);
+        match check_range(bytes.len(), rd64(bytes, 112), rd64(bytes, 120)) {
+            Option.Some(v) => { fn_r = v; }
+            Option.None => { return Result.Err(truncated_err()); }
+        }
+
+        let mut ptx = vec.Vec::<u8>.new();
+        if ptx_r.1 > ptx_r.0 {
+            let mut end = ptx_r.1;
+            if bytes[end - 1] == 0 { end = end - 1; }
+            ptx.extend_from_slice(&bytes[ptx_r.0..end]);
+        }
+
+        let mut cubin = vec.Vec::<u8>.new();
+        if cubin_r.1 > cubin_r.0 {
+            cubin.extend_from_slice(&bytes[cubin_r.0..cubin_r.1]);
+        }
+
+        let st = &bytes[st_r.0..st_r.1];
+        if st.len() < 8 {
+            return Result.Err(truncated_err());
+        }
+        let n_files = reloc.rd32(st, 0) as usize;
+        let n_sites = reloc.rd32(st, 4) as usize;
+        if n_files > (st.len() - 8) / 8 {
+            return Result.Err(truncated_err());
+        }
+        let sites_off = 8 + n_files * 8;
+        if n_sites > (st.len() - sites_off) / 16 {
+            return Result.Err(truncated_err());
+        }
+        let files = decode_string_dir(st, 8, n_files)?;
+        let mut sites = vec.Vec::<SiteEntry>.with_capacity(n_sites);
+        for i in 0..n_sites {
+            let base = sites_off + i * 16;
+            let file_id = reloc.rd32(st, base);
+            let line = reloc.rd32(st, base + 4);
+            let col = reloc.rd32(st, base + 8);
+            let fn_id = reloc.rd32(st, base + 12);
+            if file_id != NONE_U32 && (file_id as usize) >= n_files {
+                return Result.Err(truncated_err());
+            }
+            sites.push(SiteEntry.{ file_id: file_id, line: line, col: col, fn_id: fn_id });
+        }
+
+        let ft = &bytes[fn_r.0..fn_r.1];
+        if ft.len() < 4 {
+            return Result.Err(truncated_err());
+        }
+        let n_fns = reloc.rd32(ft, 0) as usize;
+        if n_fns > (ft.len() - 4) / 8 {
+            return Result.Err(truncated_err());
+        }
+        let fn_names = decode_string_dir(ft, 4, n_fns)?;
+        for i in 0..sites.len() {
+            let fn_id = sites.as_slice()[i].fn_id;
+            if fn_id != NONE_U32 && (fn_id as usize) >= n_fns {
+                return Result.Err(truncated_err());
+            }
+        }
+
+        return Result.Ok(GpuProgramImage.{
+            shim_abi_version: ver,
+            config: RuntimeConfig.from_raw(
+                flags,
+                block_r,
+                maxnreg,
+                hw_stack_bytes,
+                kernel_shared_bytes,
+                frame_stack_limit,
+                heap_initial,
+                heap_max,
+            ),
+            ptx: ptx,
+            cubin: cubin,
+            files: files,
+            sites: sites,
+            fn_names: fn_names,
+        });
+    }
+}

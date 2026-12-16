@@ -661,18 +661,21 @@ impl Body {
     fn drop_dead(&mut self, m: &model.Module, cl: &Classes) -> bool {
         let nb = self.live.len();
         let nv = self.rk.len();
+        let no_edges = nb == 1 && self.g_n.as_slice()[0] == 0;
         let mut def = col.filled(nv, NONE);
-        let mut pblk = col.filled(nv, NONE);
-        let mut ppos = col.filled(nv, 0u32);
+        let mut pblk = if no_edges then vec.Vec::<u32>.new() else col.filled(nv, NONE);
+        let mut ppos = if no_edges then vec.Vec::<u32>.new() else col.filled(nv, 0u32);
         let mut lv = col.filled(nv, false);
         let mut work = vec.Vec::<u32>.new();
         for b in 0..nb {
             if !self.live.as_slice()[b] { continue; }
-            let plo = self.p_lo.as_slice()[b] as usize;
-            for j in 0..self.p_n.as_slice()[b] as usize {
-                let v = self.pv.as_slice()[plo + j] as usize;
-                pblk.as_mut_slice()[v] = b as% u32;
-                ppos.as_mut_slice()[v] = j as% u32;
+            if !no_edges {
+                let plo = self.p_lo.as_slice()[b] as usize;
+                for j in 0..self.p_n.as_slice()[b] as usize {
+                    let v = self.pv.as_slice()[plo + j] as usize;
+                    pblk.as_mut_slice()[v] = b as% u32;
+                    ppos.as_mut_slice()[v] = j as% u32;
+                }
             }
             let lo = self.l_lo.as_slice()[b] as usize;
             for j in lo..lo + self.l_n.as_slice()[b] as usize {
@@ -686,7 +689,7 @@ impl Body {
             let top = self.top.as_slice()[b];
             if top != NONE && (k == model.TM_CBR || k == model.TM_SWITCH || k == model.TM_RET) { self.mark(top as usize, 1, lv.as_mut_slice(), &mut work); }
         }
-        let (off, rows) = self.edges_into();
+        let (off, rows) = if no_edges then (vec.Vec::<u32>.new(), vec.Vec::<u32>.new()) else self.edges_into();
         while work.len() > 0 {
             let t = work.len() - 1;
             let v = work.as_slice()[t] as usize;
@@ -696,6 +699,7 @@ impl Body {
                 self.mark(self.i_lo.as_slice()[d as usize] as usize, self.i_n.as_slice()[d as usize] as usize, lv.as_mut_slice(), &mut work);
                 continue;
             }
+            if no_edges { continue; }
             let x = pblk.as_slice()[v];
             if x == NONE { continue; }
             let j = ppos.as_slice()[v] as usize;
@@ -852,14 +856,22 @@ pub fn run(m: &mut model.Module) -> u32 {
     let mut most: u32 = 0;
     for f in 0..m.fns() {
         if !m.has_body(f) { continue; }
+        let nb = m.fn_blk_n.as_slice()[f];
+        if nb == 0 { continue; }
+        let blo = m.fn_blk_lo.as_slice()[f] as usize;
+        if nb == 1 && m.blk_ins_n.as_slice()[blo] == 0 {
+            let tk = m.blk_tkind.as_slice()[blo];
+            if tk != model.TM_CBR && tk != model.TM_SWITCH { continue; }
+        }
         let mut b = take(&*m, f);
+        let one = nb == 1;
         let mut rounds: u32 = 0;
         loop {
-            let c1 = b.single_edge_params();
+            let c1 = if one then false else b.single_edge_params();
             let c2 = b.fold_constants(m, &cl);
             let c3 = b.fold_branches(&*m);
-            let c4 = b.drop_unreachable();
-            let c5 = b.merge_blocks();
+            let c4 = if one then false else b.drop_unreachable();
+            let c5 = if one then false else b.merge_blocks();
             let c6 = b.drop_dead(&*m, &cl);
             if !(c1 || c2 || c3 || c4 || c5 || c6) { break; }
             rounds = rounds + 1;

@@ -16,11 +16,15 @@ import prims.seg_reduce;
 import prims.seg_scan;
 import prims.select;
 import prims.sort;
+import prims.word;
 import std.thread;
 import std.vec;
 
 pub const TARGET_X64: u8 = 0;
 pub const TARGET_A64: u8 = 1;
+pub const TARGET_PTX: u8 = 2;
+
+const IR_TARGET_GPU_SM86: u32 = 6;
 
 pub const RC_NONE: u8 = 0;
 pub const RC_GPR: u8 = 1;
@@ -64,8 +68,17 @@ impl TargetRegs {
         return TargetRegs.{ arch: TARGET_A64, gpr_k: clamp_k(gpr_k), vec_k: clamp_k(vec_k) };
     }
 
+    pub fn ptx() -> TargetRegs {
+        return TargetRegs.{ arch: TARGET_PTX, gpr_k: 64, vec_k: 64 };
+    }
+
+    pub fn ptx_with(gpr_k: u32, vec_k: u32) -> TargetRegs {
+        return TargetRegs.{ arch: TARGET_PTX, gpr_k: clamp_k(gpr_k), vec_k: clamp_k(vec_k) };
+    }
+
     pub fn for_module(m: &model.Module) -> TargetRegs {
         if m.target >= 3 && m.target <= 5 { return TargetRegs.a64(); }
+        if m.target == IR_TARGET_GPU_SM86 { return TargetRegs.ptx(); }
         return TargetRegs.x64();
     }
 }
@@ -163,44 +176,232 @@ pub fn remove_sorted(set: &mut vec.Vec<u32>, v: u32) {
     set.truncate(n - 1);
 }
 
-fn add_opnd_live(m: &model.Module, o: usize, vlo: u32, nv: u32, val_class: &[u8], cur_live: &mut vec.Vec<u32>) {
+const SLOT_EMPTY: u8 = 0;
+const SLOT_FULL: u8 = 1;
+const SLOT_TOMB: u8 = 2;
+
+fn mix32(x: u32) -> u32 {
+    let mut h = x;
+    h = h ^ (h >> 16);
+    h = h *% 0x7feb352d;
+    h = h ^ (h >> 15);
+    h = h *% 0x846ca68b;
+    h = h ^ (h >> 16);
+    return h;
+}
+
+fn next_pow2_min(n: usize, min_cap: usize) -> usize {
+    let mut cap = min_cap;
+    while cap < n {
+        cap = cap * 2;
+    }
+    return cap;
+}
+
+// Open-addressed hash index paired with a compact dense element vector so block-local
+// live-set insertions, deletions, and iteration avoid O(N) sorted-array shifts.
+struct LiveSet {
+    pub dense: vec.Vec<u32>,
+    state: vec.Vec<u8>,
+    keys: vec.Vec<u32>,
+    pos: vec.Vec<u32>,
+    cap: usize,
+    used: usize,
+}
+
+impl LiveSet {
+    fn new() -> LiveSet {
+        return LiveSet.{
+            dense: vec.Vec::<u32>.new(),
+            state: vec.Vec::<u8>.new(),
+            keys: vec.Vec::<u32>.new(),
+            pos: vec.Vec::<u32>.new(),
+            cap: 0,
+            used: 0,
+        };
+    }
+
+    fn ensure_storage(&mut self, want: usize) {
+        let cur = self.state.len();
+        if cur < want {
+            self.state.reserve(want - cur);
+            self.keys.reserve(want - cur);
+            self.pos.reserve(want - cur);
+            for _ in cur..want {
+                self.state.push(SLOT_EMPTY);
+                self.keys.push(0);
+                self.pos.push(0);
+            }
+        }
+    }
+
+    fn reset(&mut self, expected: usize) {
+        let want = next_pow2_min(expected * 2 + 8, 32);
+        self.dense.clear();
+        self.ensure_storage(want);
+        self.state.as_mut_slice()[0..want].fill(SLOT_EMPTY);
+        self.cap = want;
+        self.used = 0;
+    }
+
+    fn rehash(&mut self, new_cap: usize) {
+        self.ensure_storage(new_cap);
+        self.state.as_mut_slice()[0..new_cap].fill(SLOT_EMPTY);
+        self.cap = new_cap;
+        let mask = new_cap - 1;
+        let dn = self.dense.len();
+        {
+            let ds = self.dense.as_slice();
+            let st = self.state.as_mut_slice();
+            let ks = self.keys.as_mut_slice();
+            let ps = self.pos.as_mut_slice();
+            for i in 0..dn {
+                let k = ds[i];
+                let mut slot = (mix32(k) as usize) & mask;
+                while st[slot] == SLOT_FULL {
+                    slot = (slot + 1) & mask;
+                }
+                st[slot] = SLOT_FULL;
+                ks[slot] = k;
+                ps[slot] = i as% u32;
+            }
+        }
+        self.used = dn;
+    }
+
+    fn insert(&mut self, k: u32) {
+        if (self.used + 1) * 2 > self.cap {
+            let next = if self.dense.len() * 4 > self.cap then self.cap * 2 else self.cap;
+            self.rehash(next);
+        }
+        let mask = self.cap - 1;
+        let mut slot = (mix32(k) as usize) & mask;
+        let mut tomb = self.cap;
+        let mut found_empty = false;
+        {
+            let st = self.state.as_slice();
+            let ks = self.keys.as_slice();
+            loop {
+                let s = st[slot];
+                if s == SLOT_EMPTY {
+                    found_empty = true;
+                    break;
+                }
+                if s == SLOT_FULL && ks[slot] == k { return; }
+                if s == SLOT_TOMB && tomb == self.cap { tomb = slot; }
+                slot = (slot + 1) & mask;
+            }
+        }
+        let dst = if tomb < self.cap then tomb else slot;
+        if found_empty && dst == slot {
+            self.used = self.used + 1;
+        }
+        let idx = self.dense.len() as% u32;
+        self.state.as_mut_slice()[dst] = SLOT_FULL;
+        self.keys.as_mut_slice()[dst] = k;
+        self.pos.as_mut_slice()[dst] = idx;
+        self.dense.push(k);
+    }
+
+    fn remove(&mut self, k: u32) {
+        let dn = self.dense.len();
+        if dn == 0 { return; }
+        let mask = self.cap - 1;
+        let mut slot = (mix32(k) as usize) & mask;
+        let mut found = self.cap;
+        {
+            let st = self.state.as_slice();
+            let ks = self.keys.as_slice();
+            loop {
+                let s = st[slot];
+                if s == SLOT_EMPTY { return; }
+                if s == SLOT_FULL && ks[slot] == k {
+                    found = slot;
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+        let idx = self.pos.as_slice()[found] as usize;
+        let last_idx = dn - 1;
+        self.state.as_mut_slice()[found] = SLOT_TOMB;
+        if idx != last_idx {
+            let last_k = self.dense.as_slice()[last_idx];
+            self.dense.as_mut_slice()[idx] = last_k;
+            let mut lslot = (mix32(last_k) as usize) & mask;
+            {
+                let st = self.state.as_slice();
+                let ks = self.keys.as_slice();
+                while !(st[lslot] == SLOT_FULL && ks[lslot] == last_k) {
+                    lslot = (lslot + 1) & mask;
+                }
+            }
+            self.pos.as_mut_slice()[lslot] = idx as% u32;
+        }
+        self.dense.truncate(last_idx);
+    }
+}
+
+fn add_opnd_live_sets(
+    m: &model.Module,
+    o: usize,
+    vlo: u32,
+    nv: u32,
+    val_class: &[u8],
+    live_gpr: &mut LiveSet,
+    live_vec: &mut LiveSet,
+) {
     if m.opnd_kind.as_slice()[o] != model.O_VALUE { return; }
     let lv = m.opnd_id.as_slice()[o];
     if lv >= nv { return; }
     let gv = vlo + lv;
-    if val_class[gv as usize] != RC_NONE {
-        insert_sorted(cur_live, gv);
+    let rc = val_class[gv as usize];
+    if rc == RC_GPR {
+        live_gpr.insert(gv);
+    } else if rc == RC_VEC {
+        live_vec.insert(gv);
     }
 }
 
-fn emit_clique_edges(v: u32, vc: u8, live_set: &[u32], val_class: &[u8], out: &mut vec.Vec<u64>) {
-    for i in 0..live_set.len() {
-        let u = live_set[i];
-        if u != v && val_class[u as usize] == vc {
-            out.push(search.pair(v, u));
-            out.push(search.pair(u, v));
-        }
+fn emit_class_clique_edges(v: u32, peers: &[u32], out: &mut vec.Vec<u64>) {
+    for i in 0..peers.len() {
+        let u = peers[i];
+        out.push(search.pair(v, u));
+        out.push(search.pair(u, v));
     }
 }
 
 fn collect_edge_chunks(m: &model.Module, lv: &live.Liveness, val_class: &[u8], chunks: &mut [EdgeChunk]) {
     thread.par_for_mut(chunks, fn(_ci: usize, ch: &mut EdgeChunk) {
-        let mut cur_live = vec.Vec::<u32>.new();
+        let mut live_gpr = LiveSet.new();
+        let mut live_vec = LiveSet.new();
         for gb in ch.lo..ch.hi {
             if !lv.blk_reach.as_slice()[gb] { continue; }
             let f = lv.blk_func.as_slice()[gb];
             if f == model.NONE { continue; }
             let vlo = m.fn_val_lo.as_slice()[f as usize];
             let nv = m.fn_val_n.as_slice()[f as usize];
-            cur_live.clear();
             let lout = lv.live_out_of(gb);
+            let mut n_gpr: usize = 0;
+            let mut n_vec: usize = 0;
+            for k in 0..lout.len() {
+                let c = val_class[lout[k] as usize];
+                if c == RC_GPR { n_gpr = n_gpr + 1; } else if c == RC_VEC { n_vec = n_vec + 1; }
+            }
+            live_gpr.reset(n_gpr);
+            live_vec.reset(n_vec);
             for k in 0..lout.len() {
                 let u = lout[k];
-                if val_class[u as usize] != RC_NONE { cur_live.push(u); }
+                let c = val_class[u as usize];
+                if c == RC_GPR {
+                    live_gpr.insert(u);
+                } else if c == RC_VEC {
+                    live_vec.insert(u);
+                }
             }
             let top = m.blk_topnd.as_slice()[gb];
             if top != model.NONE {
-                add_opnd_live(m, top as usize, vlo, nv, val_class, &mut cur_live);
+                add_opnd_live_sets(m, top as usize, vlo, nv, val_class, &mut live_gpr, &mut live_vec);
             }
             let tl = m.blk_tgt_lo.as_slice()[gb] as usize;
             let tn = m.blk_tgt_n.as_slice()[gb] as usize;
@@ -208,7 +409,7 @@ fn collect_edge_chunks(m: &model.Module, lv: &live.Liveness, val_class: &[u8], c
                 let ol = m.tgt_opnd_lo.as_slice()[t] as usize;
                 let on = m.tgt_opnd_n.as_slice()[t] as usize;
                 for o in ol..ol + on {
-                    add_opnd_live(m, o, vlo, nv, val_class, &mut cur_live);
+                    add_opnd_live_sets(m, o, vlo, nv, val_class, &mut live_gpr, &mut live_vec);
                 }
             }
             let il = m.blk_ins_lo.as_slice()[gb] as usize;
@@ -221,28 +422,44 @@ fn collect_edge_chunks(m: &model.Module, lv: &live.Liveness, val_class: &[u8], c
                 if res != model.NONE && res < nv {
                     let gr = vlo + res;
                     let rc = val_class[gr as usize];
-                    if rc != RC_NONE {
-                        emit_clique_edges(gr, rc, cur_live.as_slice(), val_class, &mut ch.edges);
-                        remove_sorted(&mut cur_live, gr);
+                    if rc == RC_GPR {
+                        live_gpr.remove(gr);
+                        emit_class_clique_edges(gr, live_gpr.dense.as_slice(), &mut ch.edges);
+                    } else if rc == RC_VEC {
+                        live_vec.remove(gr);
+                        emit_class_clique_edges(gr, live_vec.dense.as_slice(), &mut ch.edges);
                     }
                 }
                 let ol = m.ins_opnd_lo.as_slice()[ins] as usize;
                 let on = m.ins_opnd_n.as_slice()[ins] as usize;
                 for o in ol..ol + on {
-                    add_opnd_live(m, o, vlo, nv, val_class, &mut cur_live);
+                    add_opnd_live_sets(m, o, vlo, nv, val_class, &mut live_gpr, &mut live_vec);
                 }
             }
             let pv = m.blk_val_lo.as_slice()[gb];
             let pn = m.blk_param_n.as_slice()[gb];
             for j in 0..pn {
-                if pv < nv && j < nv - pv { remove_sorted(&mut cur_live, vlo + pv + j); }
+                if pv < nv && j < nv - pv {
+                    let gp = vlo + pv + j;
+                    let pc = val_class[gp as usize];
+                    if pc == RC_GPR {
+                        live_gpr.remove(gp);
+                    } else if pc == RC_VEC {
+                        live_vec.remove(gp);
+                    }
+                }
             }
             for j in 0..pn {
                 if pv >= nv || j >= nv - pv { continue; }
                 let gp = vlo + pv + j;
                 let pc = val_class[gp as usize];
-                if pc == RC_NONE { continue; }
-                emit_clique_edges(gp, pc, cur_live.as_slice(), val_class, &mut ch.edges);
+                if pc == RC_GPR {
+                    emit_class_clique_edges(gp, live_gpr.dense.as_slice(), &mut ch.edges);
+                } else if pc == RC_VEC {
+                    emit_class_clique_edges(gp, live_vec.dense.as_slice(), &mut ch.edges);
+                } else {
+                    continue;
+                }
                 for j2 in j + 1..pn {
                     if j2 >= nv - pv { continue; }
                     let gq = vlo + pv + j2;
@@ -570,20 +787,57 @@ pub fn allocate(m: &model.Module, lv: &live.Liveness, regs: TargetRegs) -> Alloc
     return allocate_with_chunk(m, lv, regs, REG_DEFAULT_CHUNK);
 }
 
+fn has_dup<T: word.Word + Copy>(xs: &[T]) -> bool {
+    if xs.len() < 2 { return false; }
+    let order = sort.sort_perm(xs);
+    let sorted = perm.gather(xs, order.as_slice());
+    let s = sorted.as_slice();
+    for i in 1..s.len() {
+        if s[i].same(s[i - 1]) { return true; }
+    }
+    return false;
+}
+
 fn live_slice_valid(vals: &[u32], vc: &[u8], reg: &[u32], spill: &[u32], vf: &[u32]) -> bool {
-    for i in 0..vals.len() {
-        let u = vals[i] as usize;
-        for j in i + 1..vals.len() {
-            let v = vals[j] as usize;
-            if u == v { return false; }
-            if reg[u] != NO_REG && reg[v] != NO_REG && vc[u] == vc[v] && reg[u] == reg[v] {
-                return false;
-            }
-            if spill[u] != NO_SPILL && spill[v] != NO_SPILL && vf[u] == vf[v] && spill[u] == spill[v] {
-                return false;
+    let n = vals.len();
+    if n < 2 { return true; }
+    if n <= 32 {
+        for i in 0..n {
+            let u = vals[i] as usize;
+            for j in i + 1..n {
+                let v = vals[j] as usize;
+                if u == v { return false; }
+                if reg[u] != NO_REG && reg[v] != NO_REG && vc[u] == vc[v] && reg[u] == reg[v] {
+                    return false;
+                }
+                if spill[u] != NO_SPILL && spill[v] != NO_SPILL && vf[u] == vf[v] && spill[u] == spill[v] {
+                    return false;
+                }
             }
         }
+        return true;
     }
+    let mut is_strict_inc = true;
+    for i in 1..n {
+        if vals[i] <= vals[i - 1] {
+            is_strict_inc = false;
+            break;
+        }
+    }
+    if !is_strict_inc && has_dup(vals) { return false; }
+    let mut reg_keys = vec.Vec::<u64>.new();
+    let mut spill_keys = vec.Vec::<u64>.new();
+    for i in 0..n {
+        let u = vals[i] as usize;
+        if reg[u] != NO_REG {
+            reg_keys.push(search.pair(vc[u] as u32, reg[u]));
+        }
+        if spill[u] != NO_SPILL {
+            spill_keys.push(search.pair(vf[u], spill[u]));
+        }
+    }
+    if has_dup(reg_keys.as_slice()) { return false; }
+    if has_dup(spill_keys.as_slice()) { return false; }
     return true;
 }
 

@@ -64,3 +64,24 @@ test fn unaligned_window() {
         debug.assert(xxhash.hash32(w, 7) == xxhash.hash32(c.as_slice(), 7), "window equals copy");
     }
 }
+
+test fn stripe_boundaries_and_alignment() {
+    let v = sanity_buffer(140);
+    let b = v.as_slice();
+    let lens = [0usize, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65];
+    for off in 0..8usize {
+        for k in 0..lens.len() {
+            let n = lens[k];
+            let w = &b[off..off + n];
+            let mut c = vec.Vec::<u8>.new();
+            c.extend_from_slice(w);
+            debug.assert(xxhash.hash32(w, 0) == xxhash.hash32(c.as_slice(), 0), "unaligned stripe seed 0");
+            debug.assert(xxhash.hash32(w, PRIME32) == xxhash.hash32(c.as_slice(), PRIME32), "unaligned stripe seed PRIME32");
+        }
+    }
+    debug.assert(xxhash.hash32(&b[0..15], 0) == SEED0[4], "len 15 seed 0");
+    debug.assert(xxhash.hash32(&b[0..16], 0) == SEED0[5], "len 16 seed 0");
+    debug.assert(xxhash.hash32(&b[0..17], 0) == SEED0[6], "len 17 seed 0");
+    debug.assert(xxhash.hash32(&b[0..32], 0) == SEED0[7], "len 32 seed 0");
+    debug.assert(xxhash.hash32(&b[0..33], 0) == SEED0[8], "len 33 seed 0");
+}

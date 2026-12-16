@@ -1,0 +1,886 @@
+// runtime.os: POSIX/Linux OS-call layer routed through the GPU host-service channel.
+//
+// Matches the `runtime.os` public surface expected by `std`. File, console, clock, random, and
+// exit calls dispatch through `runtime.gpu.channel` (opcodes 1-16, 22, 23, 40). Process, signal,
+// and mmap calls return `-ENOSYS` on `gpu-sm86`.
+
+import core.src.wire;
+import runtime.alloc;
+import runtime.atomic;
+import runtime.gpu.channel;
+
+pub const SYS_READ: usize = 0;
+pub const SYS_WRITE: usize = 1;
+pub const SYS_PREAD64: usize = 2;
+pub const SYS_PWRITE64: usize = 3;
+pub const SYS_OPENAT: usize = 4;
+pub const SYS_CLOSE: usize = 5;
+pub const SYS_FSTAT: usize = 6;
+pub const SYS_LSEEK: usize = 7;
+pub const SYS_FSYNC: usize = 8;
+pub const SYS_FDATASYNC: usize = 9;
+pub const SYS_FTRUNCATE: usize = 10;
+pub const SYS_FCNTL: usize = 11;
+pub const SYS_FLOCK: usize = 12;
+pub const SYS_MMAP: usize = 13;
+pub const SYS_MUNMAP: usize = 14;
+pub const SYS_MREMAP: usize = 15;
+pub const SYS_MPROTECT: usize = 16;
+pub const SYS_MADVISE: usize = 17;
+pub const SYS_CLONE3: usize = 18;
+pub const SYS_FUTEX: usize = 19;
+pub const SYS_EXIT_GROUP: usize = 20;
+pub const SYS_GETRANDOM: usize = 21;
+pub const SYS_CLOCK_GETTIME: usize = 22;
+pub const SYS_RT_SIGACTION: usize = 23;
+pub const SYS_RT_SIGPROCMASK: usize = 24;
+pub const SYS_SIGALTSTACK: usize = 25;
+pub const SYS_SCHED_GETAFFINITY: usize = 26;
+pub const SYS_SCHED_YIELD: usize = 27;
+pub const SYS_GETDENTS64: usize = 28;
+pub const SYS_UNLINKAT: usize = 29;
+pub const SYS_MKDIRAT: usize = 30;
+pub const SYS_RENAMEAT2: usize = 31;
+pub const SYS_KILL: usize = 32;
+pub const SYS_GETPID: usize = 33;
+pub const SYS_CLONE: usize = 34;
+pub const SYS_EXIT: usize = 35;
+pub const SYS_READLINKAT: usize = 36;
+pub const SYS_FCHMOD: usize = 37;
+pub const SYS_MEMFD_CREATE: usize = 38;
+pub const SYS_EXECVE: usize = 39;
+pub const SYS_WAIT4: usize = 40;
+pub const SYS_PIPE2: usize = 41;
+pub const SYS_DUP3: usize = 42;
+pub const SYS_CHDIR: usize = 43;
+pub const SYS_PPOLL: usize = 44;
+
+pub const EPERM: isize = 1;
+pub const ENOENT: isize = 2;
+pub const EINTR: isize = 4;
+pub const EACCES: isize = 13;
+pub const ENOMEM: isize = 12;
+pub const EEXIST: isize = 17;
+pub const EISDIR: isize = 21;
+pub const EINVAL: isize = 22;
+pub const ENOSYS: isize = 38;
+pub const ENAMETOOLONG: isize = 36;
+pub const EAGAIN: isize = 11;
+
+pub const STDIN: i32 = 0;
+pub const STDOUT: i32 = 1;
+pub const STDERR: i32 = 2;
+pub const AT_FDCWD: i32 = -100;
+pub const O_RDONLY: u32 = 0;
+pub const O_WRONLY: u32 = 1;
+pub const O_RDWR: u32 = 2;
+pub const O_CREAT: u32 = 64;
+pub const O_EXCL: u32 = 128;
+pub const O_TRUNC: u32 = 512;
+pub const O_CLOEXEC: u32 = 524288;
+pub const O_PATH: u32 = 2097152;
+pub const AT_REMOVEDIR: u32 = 512;
+pub const O_NONBLOCK: u32 = 2048;
+
+pub const STAT_SIZE: usize = 144;
+// Host channel op 7 writes the 88-byte StatWire layout with mode at offset 16.
+pub const STAT_MODE_OFF: usize = wire.STAT_OFF_MODE;
+pub const S_IFMT: u32 = 61440;
+pub const S_IFDIR: u32 = 16384;
+pub const S_IFREG: u32 = 32768;
+
+pub const DIRENT_RECLEN_OFF: usize = 16;
+pub const DIRENT_TYPE_OFF: usize = 18;
+pub const DIRENT_NAME_OFF: usize = 19;
+pub const DT_UNKNOWN: u8 = 0;
+pub const DT_DIR: u8 = 4;
+pub const DT_REG: u8 = 8;
+pub const DT_LNK: u8 = 10;
+
+pub const PROT_NONE: u32 = 0;
+pub const PROT_READ: u32 = 1;
+pub const PROT_WRITE: u32 = 2;
+pub const MAP_PRIVATE: u32 = 2;
+pub const MAP_FIXED: u32 = 16;
+pub const MAP_ANONYMOUS: u32 = 32;
+pub const MAP_NORESERVE: u32 = 16384;
+pub const MAP_STACK: u32 = 131072;
+pub const MAP_FIXED_NOREPLACE: u32 = 1048576;
+pub const MREMAP_MAYMOVE: u32 = 1;
+
+pub const SIGBUS: i32 = 7;
+pub const SIGSEGV: i32 = 11;
+pub const SIG_DFL: usize = 0;
+pub const SIG_BLOCK: i32 = 0;
+pub const SIG_UNBLOCK: i32 = 1;
+pub const SIGPIPE_SET: u64 = 1u64 << 12;
+pub const FAULT_SET: u64 = (1u64 << 10) | (1u64 << 6);
+pub const SA_SIGINFO: u64 = 4;
+pub const SA_ONSTACK: u64 = 0x0800_0000;
+pub const SA_NODEFER: u64 = 0x4000_0000;
+pub const SA_RESTORER: u64 = 0x0400_0000;
+
+pub const CLONE_THREAD_FLAGS: u64 = 0x003D_0F00;
+pub const CLONE_ARGS_SIZE: usize = 64;
+pub const FUTEX_WAIT: i32 = 0;
+pub const FUTEX_WAKE: i32 = 1;
+pub const FUTEX_PRIVATE: i32 = 128;
+
+pub const SIGKILL: i32 = 9;
+pub const SIGCHLD: usize = 17;
+pub const WNOHANG: i32 = 1;
+pub const MFD_CLOEXEC: u32 = 1;
+pub const MFD_EXEC: u32 = 16;
+pub const EBADF: isize = 9;
+pub const POLLIN: u16 = 1;
+pub const POLLERR: u16 = 8;
+pub const POLLHUP: u16 = 16;
+
+pub const CLOCK_REALTIME: i32 = 0;
+pub const CLOCK_MONOTONIC: i32 = 1;
+
+pub const AT_NULL: usize = 0;
+pub const AT_PAGESZ: usize = 6;
+pub const AT_HWCAP: usize = 16;
+pub const AT_RANDOM: usize = 25;
+pub const AT_HWCAP2: usize = 26;
+
+const NS_PER_SEC: u64 = 1_000_000_000;
+const INLINE_WRITE_BATCH_MAX: usize = wire.INLINE_CAP / wire.WARP_LANES;
+
+unsafe("p points to a NUL-terminated string")
+fn cstr_len_incl_nul(p: *const u8) -> usize {
+    if (p as usize) == 0 {
+        return 0;
+    }
+    let base = p as usize;
+    let mut i: usize = 0;
+    while i < wire.INLINE_CAP {
+        let b = unsafe("bytes up to NUL inside p are readable (caller)") *((base + i) as *const u8);
+        i = i + 1;
+        if b == 0 {
+            return i;
+        }
+    }
+    return 0;
+}
+
+unsafe("buf..buf+len is writable")
+fn read_with_bounce(opcode: u16, fd: i32, buf: *mut u8, len: usize, off: u64, has_off: bool) -> isize {
+    if len == 0 {
+        return 0;
+    }
+    let addr = buf as usize;
+    if channel.is_heap_ptr(addr) {
+        let a3 = if has_off then off else 0u64;
+        return unsafe("addr is in global device heap and writable (caller)") channel.call_posix(
+            opcode,
+            0,
+            fd as% u64,
+            addr as u64,
+            len as u64,
+            a3,
+            0,
+            0,
+            0usize as *const u8,
+            0,
+        );
+    }
+    let tmp = alloc.try_alloc(len, 16);
+    if (tmp as usize) == 0 {
+        return -ENOMEM;
+    }
+    let a3 = if has_off then off else 0u64;
+    let r = unsafe("tmp is a heap-allocated global buffer of len bytes") channel.call_posix(
+        opcode,
+        0,
+        fd as% u64,
+        (tmp as usize) as u64,
+        len as u64,
+        a3,
+        0,
+        0,
+        0usize as *const u8,
+        0,
+    );
+    if r > 0 {
+        let n = r as% usize;
+        let copy_n = if n > len then len else n;
+        unsafe("tmp and buf are distinct and valid for copy_n bytes") {
+            alloc.copy_bytes(buf, tmp as *const u8, copy_n);
+        }
+    }
+    unsafe("tmp was allocated with len and align 16") { alloc.free(tmp, len, 16); }
+    return r;
+}
+
+unsafe("buf..buf+len is readable")
+fn write_with_bounce(opcode: u16, fd: i32, buf: *const u8, len: usize, off: u64, has_off: bool) -> isize {
+    if len == 0 {
+        return 0;
+    }
+    if opcode == channel.OP_WRITE && len <= INLINE_WRITE_BATCH_MAX {
+        return unsafe("buf..buf+len is readable (caller)") channel.call_posix(
+            opcode,
+            0,
+            fd as% u64,
+            0,
+            len as u64,
+            0,
+            0,
+            0,
+            buf,
+            len,
+        );
+    }
+    let addr = buf as usize;
+    if channel.is_heap_ptr(addr) {
+        let a3 = if has_off then off else 0u64;
+        return unsafe("addr is in global device heap and readable (caller)") channel.call_posix(
+            opcode,
+            0,
+            fd as% u64,
+            addr as u64,
+            len as u64,
+            a3,
+            0,
+            0,
+            0usize as *const u8,
+            0,
+        );
+    }
+    let tmp = alloc.try_alloc(len, 16);
+    if (tmp as usize) == 0 {
+        // Fall back to small inline writes for OP_WRITE when heap is exhausted.
+        if opcode == channel.OP_WRITE {
+            let mut done: usize = 0;
+            while done < len {
+                let rem = len - done;
+                let step = if rem > INLINE_WRITE_BATCH_MAX then INLINE_WRITE_BATCH_MAX else rem;
+                let r = unsafe("buf+done..buf+done+step is readable (caller)") channel.call_posix(
+                    channel.OP_WRITE,
+                    0,
+                    fd as% u64,
+                    0,
+                    step as u64,
+                    0,
+                    0,
+                    0,
+                    ((addr + done) as *const u8),
+                    step,
+                );
+                if r <= 0 {
+                    return if done > 0 then done as% isize else r;
+                }
+                done = done + (r as% usize);
+                if (r as% usize) < step {
+                    return done as% isize;
+                }
+            }
+            return done as% isize;
+        }
+        return -ENOMEM;
+    }
+    unsafe("tmp and buf are distinct and valid for len bytes") {
+        alloc.copy_bytes(tmp, buf, len);
+    }
+    let a3 = if has_off then off else 0u64;
+    let r = unsafe("tmp is a heap-allocated global buffer of len bytes") channel.call_posix(
+        opcode,
+        0,
+        fd as% u64,
+        (tmp as usize) as u64,
+        len as u64,
+        a3,
+        0,
+        0,
+        0usize as *const u8,
+        0,
+    );
+    unsafe("tmp was allocated with len and align 16") { alloc.free(tmp, len, 16); }
+    return r;
+}
+
+pub unsafe("uctx is the ucontext pointer passed to a signal handler")
+fn signal_pc(uctx: usize) -> usize {
+    let _ = uctx;
+    return 0;
+}
+
+// ---- files ----
+
+pub unsafe("buf..buf+len is writable for the duration of the call")
+fn read(fd: i32, buf: *mut u8, len: usize) -> isize {
+    return unsafe("buf..buf+len is writable (caller)") read_with_bounce(channel.OP_READ, fd, buf, len, 0, false);
+}
+
+pub unsafe("buf..buf+len is readable for the duration of the call")
+fn write(fd: i32, buf: *const u8, len: usize) -> isize {
+    return unsafe("buf..buf+len is readable (caller)") write_with_bounce(channel.OP_WRITE, fd, buf, len, 0, false);
+}
+
+pub unsafe("buf..buf+len is writable for the duration of the call")
+fn pread64(fd: i32, buf: *mut u8, len: usize, off: u64) -> isize {
+    return unsafe("buf..buf+len is writable (caller)") read_with_bounce(channel.OP_PREAD, fd, buf, len, off, true);
+}
+
+pub unsafe("buf..buf+len is readable for the duration of the call")
+fn pwrite64(fd: i32, buf: *const u8, len: usize, off: u64) -> isize {
+    return unsafe("buf..buf+len is readable (caller)") write_with_bounce(channel.OP_PWRITE, fd, buf, len, off, true);
+}
+
+pub unsafe("path points to a NUL-terminated byte string")
+fn openat(dirfd: i32, path: *const u8, flags: u32, mode: u32) -> isize {
+    let n = unsafe("path is NUL-terminated (caller)") cstr_len_incl_nul(path);
+    if n == 0 {
+        return -ENAMETOOLONG;
+    }
+    return unsafe("path..+n is readable NUL-terminated path") channel.call_posix(
+        channel.OP_OPEN,
+        0,
+        flags as u64,
+        mode as u64,
+        dirfd as% u64,
+        0,
+        0,
+        0,
+        path,
+        n,
+    );
+}
+
+pub fn close(fd: i32) -> isize {
+    return unsafe("no inline buffers") channel.call_posix(
+        channel.OP_CLOSE,
+        0,
+        fd as% u64,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0usize as *const u8,
+        0,
+    );
+}
+
+pub unsafe("st points to a writable buffer of at least 144 bytes")
+fn fstat(fd: i32, st: *mut u8) -> isize {
+    if (st as usize) == 0 {
+        return -EINVAL;
+    }
+    let st_addr = st as usize;
+    for i in 0..STAT_SIZE {
+        unsafe("st..st+144 is writable (caller)") { *((st_addr + i) as *mut u8) = 0u8; }
+    }
+    if channel.is_heap_ptr(st_addr) {
+        return unsafe("st is in global device heap and writable (caller)") channel.call_posix(
+            channel.OP_FSTAT,
+            0,
+            fd as% u64,
+            st_addr as u64,
+            0,
+            0,
+            0,
+            0,
+            0usize as *const u8,
+            0,
+        );
+    }
+    let tmp = alloc.try_alloc(wire.STAT_WIRE_SIZE, 8);
+    if (tmp as usize) == 0 {
+        return -ENOMEM;
+    }
+    let r = unsafe("tmp is 88-byte heap buffer") channel.call_posix(
+        channel.OP_FSTAT,
+        0,
+        fd as% u64,
+        (tmp as usize) as u64,
+        0,
+        0,
+        0,
+        0,
+        0usize as *const u8,
+        0,
+    );
+    if r >= 0 {
+        unsafe("tmp..+88 and st..+88 are distinct valid buffers") {
+            alloc.copy_bytes(st, tmp as *const u8, wire.STAT_WIRE_SIZE);
+        }
+    }
+    unsafe("tmp was allocated with size STAT_WIRE_SIZE and align 8") { alloc.free(tmp, wire.STAT_WIRE_SIZE, 8); }
+    return r;
+}
+
+pub fn lseek(fd: i32, off: i64, whence: i32) -> isize {
+    return unsafe("no inline buffers") channel.call_posix(
+        channel.OP_LSEEK,
+        0,
+        fd as% u64,
+        off as% u64,
+        whence as% u64,
+        0,
+        0,
+        0,
+        0usize as *const u8,
+        0,
+    );
+}
+
+pub fn fsync(fd: i32) -> isize {
+    return unsafe("no inline buffers") channel.call_posix(
+        channel.OP_FSYNC,
+        0,
+        fd as% u64,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0usize as *const u8,
+        0,
+    );
+}
+
+pub fn fdatasync(fd: i32) -> isize {
+    return unsafe("no inline buffers") channel.call_posix(
+        channel.OP_FDATASYNC,
+        0,
+        fd as% u64,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0usize as *const u8,
+        0,
+    );
+}
+
+pub fn ftruncate(fd: i32, len: u64) -> isize {
+    return unsafe("no inline buffers") channel.call_posix(
+        channel.OP_FTRUNCATE,
+        0,
+        fd as% u64,
+        len,
+        0,
+        0,
+        0,
+        0,
+        0usize as *const u8,
+        0,
+    );
+}
+
+const F_SETLK: i32 = 6;
+const F_SETLKW: i32 = 7;
+
+pub unsafe("arg is valid for cmd")
+fn fcntl(fd: i32, cmd: i32, arg: usize) -> isize {
+    if cmd != F_SETLK && cmd != F_SETLKW {
+        let _ = fd;
+        return -ENOSYS;
+    }
+    if arg == 0 {
+        return -EINVAL;
+    }
+    let l_type = unsafe("arg points to a readable struct flock (caller)") *(arg as *const i16);
+    let l_whence = unsafe("arg points to a readable struct flock (caller)") *((arg + 2) as *const i16);
+    if l_whence != 0 {
+        return -ENOSYS;
+    }
+    let l_start = unsafe("arg points to a readable struct flock (caller)") *((arg + 8) as *const i64);
+    let l_len = unsafe("arg points to a readable struct flock (caller)") *((arg + 16) as *const i64);
+    return unsafe("no inline buffers") channel.call_posix(
+        channel.OP_LOCK,
+        0,
+        fd as% u64,
+        cmd as% u64,
+        (l_type as i64) as% u64,
+        l_start as% u64,
+        l_len as% u64,
+        0,
+        0usize as *const u8,
+        0,
+    );
+}
+
+pub fn flock(fd: i32, op: i32) -> isize {
+    return unsafe("no inline buffers") channel.call_posix(
+        channel.OP_LOCK,
+        1,
+        fd as% u64,
+        0,
+        op as% u64,
+        0,
+        0,
+        0,
+        0usize as *const u8,
+        0,
+    );
+}
+
+pub unsafe("buf..buf+len is writable for the duration of the call")
+fn getdents64(fd: i32, buf: *mut u8, len: usize) -> isize {
+    return unsafe("buf..buf+len is writable (caller)") read_with_bounce(channel.OP_GETDENTS, fd, buf, len, 0, false);
+}
+
+pub unsafe("path points to a NUL-terminated byte string")
+fn unlinkat(dirfd: i32, path: *const u8, flags: u32) -> isize {
+    let n = unsafe("path is NUL-terminated (caller)") cstr_len_incl_nul(path);
+    if n == 0 {
+        return -ENAMETOOLONG;
+    }
+    return unsafe("path..+n is readable NUL-terminated path") channel.call_posix(
+        channel.OP_UNLINK,
+        0,
+        flags as u64,
+        dirfd as% u64,
+        0,
+        0,
+        0,
+        0,
+        path,
+        n,
+    );
+}
+
+pub unsafe("path points to a NUL-terminated byte string")
+fn mkdirat(dirfd: i32, path: *const u8, mode: u32) -> isize {
+    let n = unsafe("path is NUL-terminated (caller)") cstr_len_incl_nul(path);
+    if n == 0 {
+        return -ENAMETOOLONG;
+    }
+    return unsafe("path..+n is readable NUL-terminated path") channel.call_posix(
+        channel.OP_MKDIR,
+        0,
+        mode as u64,
+        dirfd as% u64,
+        0,
+        0,
+        0,
+        0,
+        path,
+        n,
+    );
+}
+
+pub unsafe("path points to a NUL-terminated byte string; buf..buf+len is writable for the duration of the call")
+fn readlinkat(dirfd: i32, path: *const u8, buf: *mut u8, len: usize) -> isize {
+    let _ = dirfd;
+    let _ = path;
+    let _ = buf;
+    let _ = len;
+    return -ENOSYS;
+}
+
+pub unsafe("old and new point to NUL-terminated byte strings")
+fn renameat2(olddir: i32, old: *const u8, newdir: i32, new: *const u8, flags: u32) -> isize {
+    let n1 = unsafe("old is NUL-terminated (caller)") cstr_len_incl_nul(old);
+    let n2 = unsafe("new is NUL-terminated (caller)") cstr_len_incl_nul(new);
+    if n1 == 0 || n2 == 0 || n1 + n2 > wire.INLINE_CAP {
+        return -ENAMETOOLONG;
+    }
+    let mut packed: [u8; wire.INLINE_CAP] = [0u8; wire.INLINE_CAP];
+    let p_base = &mut packed as *mut [u8; wire.INLINE_CAP] as usize;
+    unsafe("n1 + n2 <= INLINE_CAP; old and new are readable (caller)") {
+        alloc.copy_bytes(p_base as *mut u8, old, n1);
+        alloc.copy_bytes((p_base + n1) as *mut u8, new, n2);
+        return channel.call_posix(
+            channel.OP_RENAME,
+            0,
+            n1 as u64,
+            n2 as u64,
+            flags as u64,
+            olddir as% u64,
+            newdir as% u64,
+            0,
+            p_base as *const u8,
+            n1 + n2,
+        );
+    }
+}
+
+pub fn fchmod(fd: i32, mode: u32) -> isize {
+    let _ = fd;
+    let _ = mode;
+    return -ENOSYS;
+}
+
+// ---- memory (unsupported on GPU; allocator uses heap_grow) ----
+
+pub unsafe("with MAP_FIXED, addr..addr+len holds no live object")
+fn mmap(addr: usize, len: usize, prot: u32, flags: u32, fd: i32, off: u64) -> isize {
+    let _ = addr;
+    let _ = len;
+    let _ = prot;
+    let _ = flags;
+    let _ = fd;
+    let _ = off;
+    return -ENOSYS;
+}
+
+pub unsafe("addr..addr+len holds no live object")
+fn munmap(addr: usize, len: usize) -> isize {
+    let _ = addr;
+    let _ = len;
+    return -ENOSYS;
+}
+
+pub unsafe("old_addr..old_addr+old_len is a mapping owned by the caller")
+fn mremap(old_addr: usize, old_len: usize, new_len: usize, flags: u32) -> isize {
+    let _ = old_addr;
+    let _ = old_len;
+    let _ = new_len;
+    let _ = flags;
+    return -ENOSYS;
+}
+
+pub unsafe("no live object in addr..addr+len needs an access that prot removes")
+fn mprotect(addr: usize, len: usize, prot: u32) -> isize {
+    let _ = addr;
+    let _ = len;
+    let _ = prot;
+    return -ENOSYS;
+}
+
+pub unsafe("the advice discards no live memory")
+fn madvise(addr: usize, len: usize, advice: i32) -> isize {
+    let _ = addr;
+    let _ = len;
+    let _ = advice;
+    return -ENOSYS;
+}
+
+// ---- synchronization & threads ----
+
+pub unsafe("uaddr is valid for the op")
+fn futex(uaddr: *mut u32, op: i32, val: u32, timeout: usize, uaddr2: usize, val3: u32) -> isize {
+    let _ = timeout;
+    let _ = uaddr2;
+    let _ = val3;
+    let cmd = op & 127;
+    if cmd == FUTEX_WAIT {
+        return unsafe("uaddr is a valid global u32 (caller)") futex_wait(uaddr, val);
+    }
+    if cmd == FUTEX_WAKE {
+        return 0;
+    }
+    return -ENOSYS;
+}
+
+pub unsafe("uaddr is a u32 word that stays mapped while the call waits")
+fn futex_wait(uaddr: *mut u32, val: u32) -> isize {
+    let mut ns: u32 = 64;
+    loop {
+        let cur = unsafe("uaddr is a valid global u32 (caller)") atomic.load_u32(uaddr as *const u32);
+        if cur != val {
+            return 0;
+        }
+        channel.sleep_ns(ns);
+        if ns < 8192 {
+            ns = ns * 2;
+        }
+    }
+}
+
+pub unsafe("mask..mask+len is writable")
+fn sched_getaffinity(pid: i32, len: usize, mask: *mut u8) -> isize {
+    let _ = pid;
+    let _ = len;
+    let _ = mask;
+    return -ENOSYS;
+}
+
+pub unsafe("stack, tid, tls, and arg describe a thread launch")
+fn spawn_thread(stack: usize, size: usize, tid: *mut u32, tls: usize, arg: usize) -> isize {
+    let _ = stack;
+    let _ = size;
+    let _ = tid;
+    let _ = tls;
+    let _ = arg;
+    return -ENOSYS;
+}
+
+pub unsafe("p is a runtime.state Block of this thread that outlives it")
+fn set_thread_pointer(p: usize) -> isize {
+    let _ = p;
+    return -ENOSYS;
+}
+
+pub fn sched_yield() -> isize {
+    channel.sleep_ns(100);
+    return 0;
+}
+
+// ---- process, random, clock, signals ----
+
+pub fn exit_group(code: i32) -> never {
+    channel.send_exit(code);
+}
+
+pub fn getpid() -> i32 {
+    return 1;
+}
+
+pub fn kill(pid: i32, sig: i32) -> isize {
+    let _ = pid;
+    let _ = sig;
+    return -ENOSYS;
+}
+
+pub unsafe("in the child, only system calls are made")
+fn fork() -> isize {
+    return -ENOSYS;
+}
+
+pub unsafe("path, argv, and envp are valid NUL-terminated C strings/arrays")
+fn execve(path: *const u8, argv: *const usize, envp: *const usize) -> isize {
+    let _ = path;
+    let _ = argv;
+    let _ = envp;
+    return -ENOSYS;
+}
+
+pub fn wait4(pid: i32, status: &mut [i32; 1], options: i32) -> isize {
+    let _ = pid;
+    let _ = status;
+    let _ = options;
+    return -ENOSYS;
+}
+
+pub fn pipe2(fds: &mut [i32; 2], flags: u32) -> isize {
+    let _ = fds;
+    let _ = flags;
+    return -ENOSYS;
+}
+
+pub fn dup3(oldfd: i32, newfd: i32, flags: u32) -> isize {
+    let _ = oldfd;
+    let _ = newfd;
+    let _ = flags;
+    return -ENOSYS;
+}
+
+pub fn dup_min(fd: i32, min: i32) -> isize {
+    let _ = fd;
+    let _ = min;
+    return -ENOSYS;
+}
+
+pub unsafe("path points to a NUL-terminated byte string")
+fn chdir(path: *const u8) -> isize {
+    let _ = path;
+    return -ENOSYS;
+}
+
+pub unsafe("name points to a NUL-terminated byte string")
+fn memfd_create(name: *const u8, flags: u32) -> isize {
+    let _ = name;
+    let _ = flags;
+    return -ENOSYS;
+}
+
+pub unsafe("fds..fds+8n is writable; ts is null or two readable i64 words")
+fn ppoll(fds: *mut u8, n: usize, ts: *const i64) -> isize {
+    let _ = fds;
+    let _ = n;
+    let _ = ts;
+    return -ENOSYS;
+}
+
+pub unsafe("buf..buf+len is writable")
+fn getrandom(buf: *mut u8, len: usize, flags: u32) -> isize {
+    let _ = flags;
+    if len == 0 {
+        return 0;
+    }
+    let addr = buf as usize;
+    if channel.is_heap_ptr(addr) {
+        return unsafe("addr is in global device heap and writable (caller)") channel.call_posix(
+            channel.OP_GETRANDOM,
+            0,
+            addr as u64,
+            len as u64,
+            0,
+            0,
+            0,
+            0,
+            0usize as *const u8,
+            0,
+        );
+    }
+    let tmp = alloc.try_alloc(len, 16);
+    if (tmp as usize) == 0 {
+        return -ENOMEM;
+    }
+    let r = unsafe("tmp is heap-allocated global buffer of len bytes") channel.call_posix(
+        channel.OP_GETRANDOM,
+        0,
+        (tmp as usize) as u64,
+        len as u64,
+        0,
+        0,
+        0,
+        0,
+        0usize as *const u8,
+        0,
+    );
+    if r > 0 {
+        let n = r as% usize;
+        let copy_n = if n > len then len else n;
+        unsafe("tmp and buf are distinct and valid for copy_n bytes") {
+            alloc.copy_bytes(buf, tmp as *const u8, copy_n);
+        }
+    }
+    unsafe("tmp was allocated with len and align 16") { alloc.free(tmp, len, 16); }
+    return r;
+}
+
+pub fn clock_gettime(clock: i32, ts: &mut [i64; 2]) -> isize {
+    let r = unsafe("no inline buffers") channel.call(
+        channel.OP_CLOCK,
+        0,
+        clock as% u64,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0usize as *const u8,
+        0,
+        0usize as *mut u8,
+        0,
+    );
+    if r.1 != 0 {
+        let e = if r.1 < 0 then r.1 else -r.1;
+        return e as% isize;
+    }
+    let ns = r.0;
+    ts[0] = (ns / NS_PER_SEC) as% i64;
+    ts[1] = (ns % NS_PER_SEC) as% i64;
+    return 0;
+}
+
+pub unsafe("act and old are null or point to four readable/writable u64 words")
+fn rt_sigaction(sig: i32, act: *const u64, old: *mut u64) -> isize {
+    let _ = sig;
+    let _ = act;
+    let _ = old;
+    return -ENOSYS;
+}
+
+pub unsafe("set and old are null or point to one u64")
+fn rt_sigprocmask(how: i32, set: *const u64, old: *mut u64) -> isize {
+    let _ = how;
+    let _ = set;
+    let _ = old;
+    return -ENOSYS;
+}
+
+pub unsafe("ss and old are null or point to three words")
+fn sigaltstack(ss: *const u64, old: *mut u64) -> isize {
+    let _ = ss;
+    let _ = old;
+    return -ENOSYS;
+}

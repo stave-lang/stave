@@ -1,0 +1,644 @@
+// Parity, edge-case, and large-scale stress tests for `gpu_opt.live`.
+import live;
+import ir.bytes;
+import ir.canon;
+import ir.load;
+import ir.model;
+import ir.read;
+import prims.col;
+import prims.search;
+import std.debug;
+import std.mem;
+import std.vec;
+
+fn load_ir(types_src: &str, body_src: &str) -> read.Loaded {
+    let mut src = vec.Vec::<u8>.new();
+    bytes.push_str(&mut src, "stave.ir 4 \"x86_64-linux-v2\" release opt\n");
+    bytes.push_str(&mut src, types_src);
+    bytes.push_str(&mut src, body_src);
+    let ld = load.load(src.as_slice());
+    debug.assert(ld.ok(), "test_gpu_live: IR module failed to load");
+    return ld;
+}
+
+fn push_usize(buf: &mut vec.Vec<u8>, n: usize) {
+    bytes.push_u64(buf, n as u64);
+}
+
+fn check_csr_row_strictly_sorted(off: &[u32], vals: &[u32], rows: usize) -> bool {
+    if off.len() != rows + 1 { return false; }
+    if off[0] != 0 || (off[rows] as usize) != vals.len() { return false; }
+    for r in 0..rows {
+        let a = off[r] as usize;
+        let b = off[r + 1] as usize;
+        if b < a || b > vals.len() { return false; }
+        for k in a + 1..b {
+            if vals[k] <= vals[k - 1] { return false; }
+        }
+    }
+    return true;
+}
+
+fn check_pair_canonical(off: &[u32], blk: &[u32], val: &[u32], rows: usize) -> bool {
+    if blk.len() != val.len() { return false; }
+    if !check_csr_row_strictly_sorted(off, val, rows) { return false; }
+    for r in 0..rows {
+        let a = off[r] as usize;
+        let b = off[r + 1] as usize;
+        for k in a..b {
+            if blk[k] as usize != r { return false; }
+        }
+    }
+    return true;
+}
+
+fn assert_liveness_eq(a: &live.Liveness, b: &live.Liveness, msg: &str) {
+    debug.assert(a.num_blks == b.num_blks, msg);
+    debug.assert(a.num_vals == b.num_vals, msg);
+    debug.assert(a.blk_func.as_slice().eq(b.blk_func.as_slice()), msg);
+    debug.assert(a.blk_reach.as_slice().eq(b.blk_reach.as_slice()), msg);
+    debug.assert(a.pred_off.as_slice().eq(b.pred_off.as_slice()), msg);
+    debug.assert(a.pred_blk.as_slice().eq(b.pred_blk.as_slice()), msg);
+    debug.assert(a.val_func.as_slice().eq(b.val_func.as_slice()), msg);
+    debug.assert(a.val_def_blk.as_slice().eq(b.val_def_blk.as_slice()), msg);
+    debug.assert(a.live_in_off.as_slice().eq(b.live_in_off.as_slice()), msg);
+    debug.assert(a.live_in_blk.as_slice().eq(b.live_in_blk.as_slice()), msg);
+    debug.assert(a.live_in_val.as_slice().eq(b.live_in_val.as_slice()), msg);
+    debug.assert(a.live_out_off.as_slice().eq(b.live_out_off.as_slice()), msg);
+    debug.assert(a.live_out_blk.as_slice().eq(b.live_out_blk.as_slice()), msg);
+    debug.assert(a.live_out_val.as_slice().eq(b.live_out_val.as_slice()), msg);
+    debug.assert(check_csr_row_strictly_sorted(a.pred_off.as_slice(), a.pred_blk.as_slice(), a.num_blks), msg);
+    debug.assert(check_pair_canonical(a.live_in_off.as_slice(), a.live_in_blk.as_slice(), a.live_in_val.as_slice(), a.num_blks), msg);
+    debug.assert(check_pair_canonical(a.live_out_off.as_slice(), a.live_out_blk.as_slice(), a.live_out_val.as_slice(), a.num_blks), msg);
+}
+
+fn ref_note_use(
+    m: &model.Module,
+    o: usize,
+    gb: u32,
+    vlo: u32,
+    nv: u32,
+    val_def_blk: &[u32],
+    uses: &mut vec.Vec<u64>,
+) {
+    if m.opnd_kind.as_slice()[o] != model.O_VALUE { return; }
+    let lv = m.opnd_id.as_slice()[o];
+    if lv >= nv { return; }
+    let gv = vlo + lv;
+    let db = val_def_blk[gv as usize];
+    if db != model.NONE && db != gb {
+        uses.push(search.pair(gb, gv));
+    }
+}
+
+fn insert_sorted_unique(dst: &mut vec.Vec<u32>, x: u32) -> bool {
+    let k = search.lower_bound(dst.as_slice(), x);
+    let n = dst.len();
+    if k < n && dst.as_slice()[k] == x { return false; }
+    dst.push(0);
+    let s = dst.as_mut_slice();
+    let mut i = n;
+    while i > k {
+        s[i] = s[i - 1];
+        i = i - 1;
+    }
+    s[k] = x;
+    return true;
+}
+
+// Single-threaded classical backward iterative dataflow reference over reachable blocks.
+fn ref_liveness(m: &model.Module) -> live.Liveness {
+    let num_blks = m.blk_tkind.len();
+    let num_vals = m.val_ty.len();
+    let mut blk_func = col.filled(num_blks, model.NONE);
+    let mut blk_reach = col.filled(num_blks, false);
+    let mut val_func = col.filled(num_vals, model.NONE);
+    let mut val_def_blk = col.filled(num_vals, model.NONE);
+    if num_blks == 0 {
+        return live.Liveness.{
+            num_blks: 0,
+            num_vals: num_vals,
+            blk_func: blk_func,
+            blk_reach: blk_reach,
+            pred_off: col.filled(1, 0u32),
+            pred_blk: vec.Vec::<u32>.new(),
+            val_func: val_func,
+            val_def_blk: val_def_blk,
+            live_in_off: col.filled(1, 0u32),
+            live_in_blk: vec.Vec::<u32>.new(),
+            live_in_val: vec.Vec::<u32>.new(),
+            live_out_off: col.filled(1, 0u32),
+            live_out_blk: vec.Vec::<u32>.new(),
+            live_out_val: vec.Vec::<u32>.new(),
+        };
+    }
+
+    for f in 0..m.fns() {
+        if !m.has_body(f) { continue; }
+        let blo = m.fn_blk_lo.as_slice()[f] as usize;
+        let nb = m.fn_blk_n.as_slice()[f] as usize;
+        let vlo = m.fn_val_lo.as_slice()[f] as usize;
+        let nv = m.fn_val_n.as_slice()[f] as usize;
+        let reach = canon.reached(m, blo, nb);
+        let rs = reach.as_slice();
+        for lb in 0..nb {
+            blk_func.as_mut_slice()[blo + lb] = f as% u32;
+            blk_reach.as_mut_slice()[blo + lb] = rs[lb];
+        }
+        for lv in 0..nv {
+            val_func.as_mut_slice()[vlo + lv] = f as% u32;
+        }
+    }
+
+    for gb in 0..num_blks {
+        if !blk_reach.as_slice()[gb] { continue; }
+        let f = blk_func.as_slice()[gb];
+        if f == model.NONE { continue; }
+        let vlo = m.fn_val_lo.as_slice()[f as usize] as usize;
+        let nv = m.fn_val_n.as_slice()[f as usize] as usize;
+        let pv = m.blk_val_lo.as_slice()[gb] as usize;
+        let pn = m.blk_param_n.as_slice()[gb] as usize;
+        let gbu = gb as% u32;
+        for j in 0..pn {
+            if pv + j < nv { val_def_blk.as_mut_slice()[vlo + pv + j] = gbu; }
+        }
+        let il = m.blk_ins_lo.as_slice()[gb] as usize;
+        let inum = m.blk_ins_n.as_slice()[gb] as usize;
+        for ins in il..il + inum {
+            let r = m.ins_res.as_slice()[ins];
+            if r != model.NONE && (r as usize) < nv {
+                val_def_blk.as_mut_slice()[vlo + (r as usize)] = gbu;
+            }
+        }
+    }
+
+    let mut raw_preds = vec.Vec::<u64>.new();
+    let mut raw_succs = vec.Vec::<u64>.new();
+    let mut raw_uses = vec.Vec::<u64>.new();
+    for gb in 0..num_blks {
+        if !blk_reach.as_slice()[gb] { continue; }
+        let f = blk_func.as_slice()[gb];
+        if f == model.NONE { continue; }
+        let blo = m.fn_blk_lo.as_slice()[f as usize];
+        let nb = m.fn_blk_n.as_slice()[f as usize];
+        let vlo = m.fn_val_lo.as_slice()[f as usize];
+        let nv = m.fn_val_n.as_slice()[f as usize];
+        let gbu = gb as% u32;
+
+        let il = m.blk_ins_lo.as_slice()[gb] as usize;
+        let inum = m.blk_ins_n.as_slice()[gb] as usize;
+        for ins in il..il + inum {
+            let ol = m.ins_opnd_lo.as_slice()[ins] as usize;
+            let on = m.ins_opnd_n.as_slice()[ins] as usize;
+            for o in ol..ol + on {
+                ref_note_use(m, o, gbu, vlo, nv, val_def_blk.as_slice(), &mut raw_uses);
+            }
+        }
+        let top = m.blk_topnd.as_slice()[gb];
+        if top != model.NONE {
+            ref_note_use(m, top as usize, gbu, vlo, nv, val_def_blk.as_slice(), &mut raw_uses);
+        }
+        let tl = m.blk_tgt_lo.as_slice()[gb] as usize;
+        let tn = m.blk_tgt_n.as_slice()[gb] as usize;
+        for t in tl..tl + tn {
+            let ltgt = m.tgt_blk.as_slice()[t];
+            if ltgt < nb {
+                let gtgt = blo + ltgt;
+                if blk_reach.as_slice()[gtgt as usize] {
+                    raw_preds.push(search.pair(gtgt, gbu));
+                    raw_succs.push(search.pair(gbu, gtgt));
+                }
+            }
+            let ol = m.tgt_opnd_lo.as_slice()[t] as usize;
+            let on = m.tgt_opnd_n.as_slice()[t] as usize;
+            for o in ol..ol + on {
+                ref_note_use(m, o, gbu, vlo, nv, val_def_blk.as_slice(), &mut raw_uses);
+            }
+        }
+    }
+
+    let (pred_off, _, pred_blk) = live.dedup_pairs_csr(num_blks, raw_preds.as_slice());
+    let (succ_off, _, succ_blk) = live.dedup_pairs_csr(num_blks, raw_succs.as_slice());
+    let (use_off, _, use_val) = live.dedup_pairs_csr(num_blks, raw_uses.as_slice());
+
+    let mut in_sets = vec.Vec::<vec.Vec<u32>>.with_capacity(num_blks);
+    let mut out_sets = vec.Vec::<vec.Vec<u32>>.with_capacity(num_blks);
+    for gb in 0..num_blks {
+        let mut s = vec.Vec::<u32>.new();
+        let row = live.csr_row(use_off.as_slice(), use_val.as_slice(), gb);
+        s.extend_from_slice(row);
+        in_sets.push(s);
+        out_sets.push(vec.Vec::<u32>.new());
+    }
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut gb = num_blks;
+        while gb > 0 {
+            gb = gb - 1;
+            if !blk_reach.as_slice()[gb] { continue; }
+            let sa = succ_off.as_slice()[gb] as usize;
+            let sb = succ_off.as_slice()[gb + 1] as usize;
+            for e in sa..sb {
+                let s = succ_blk.as_slice()[e] as usize;
+                let n_sin = in_sets.get_ref(s).len();
+                for k in 0..n_sin {
+                    let v = in_sets.get_ref(s).as_slice()[k];
+                    if insert_sorted_unique(out_sets.get_mut(gb), v) {
+                        changed = true;
+                    }
+                    if val_def_blk.as_slice()[v as usize] != (gb as% u32) {
+                        if insert_sorted_unique(in_sets.get_mut(gb), v) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut all_in = vec.Vec::<u64>.new();
+    let mut all_out = vec.Vec::<u64>.new();
+    for gb in 0..num_blks {
+        let gbu = gb as% u32;
+        let ins = in_sets.get_ref(gb).as_slice();
+        for k in 0..ins.len() {
+            all_in.push(search.pair(gbu, ins[k]));
+        }
+        let outs = out_sets.get_ref(gb).as_slice();
+        for k in 0..outs.len() {
+            all_out.push(search.pair(gbu, outs[k]));
+        }
+    }
+
+    let (live_in_off, live_in_blk, live_in_val) = live.dedup_pairs_csr(num_blks, all_in.as_slice());
+    let (live_out_off, live_out_blk, live_out_val) = live.dedup_pairs_csr(num_blks, all_out.as_slice());
+    return live.Liveness.{
+        num_blks: num_blks,
+        num_vals: num_vals,
+        blk_func: blk_func,
+        blk_reach: blk_reach,
+        pred_off: pred_off,
+        pred_blk: pred_blk,
+        val_func: val_func,
+        val_def_blk: val_def_blk,
+        live_in_off: live_in_off,
+        live_in_blk: live_in_blk,
+        live_in_val: live_in_val,
+        live_out_off: live_out_off,
+        live_out_blk: live_out_blk,
+        live_out_val: live_out_val,
+    };
+}
+
+fn assert_parity_all_chunks(m: &model.Module, label: &str) {
+    let expected = ref_liveness(m);
+    let base = live.compute(m);
+    assert_liveness_eq(&base, &expected, label);
+    let chunks: [usize; 9] = [0, 1, 2, 3, 4, 7, 16, 64, 512];
+    for i in 0..chunks.len() {
+        let got = live.compute_with_chunk(m, chunks[i]);
+        assert_liveness_eq(&got, &expected, label);
+    }
+}
+
+test fn empty_and_bodiless_modules() {
+    let empty_m = model.Module.new();
+    assert_parity_all_chunks(&empty_m, "empty module");
+
+    let bodiless = load_ir(
+        "type t0 int u 64\n",
+        "fn @0 ext.a(t0) -> t0\nfn @1 ext.b(t0, t0) -> t0\n",
+    );
+    assert_parity_all_chunks(&bodiless.m, "bodiless-only module");
+}
+
+test fn single_block_self_loop_and_duplicate_edges() {
+    let single = load_ir(
+        "type t0 int u 64\n",
+        "fn @0 t.id(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  %2 = add.wrap t0 %0 7\n  ret %0\n}\n",
+    );
+    assert_parity_all_chunks(&single.m, "single block");
+
+    let self_loop = load_ir(
+        "type t0 int u 64\ntype t1 bool\n",
+        "fn @0 t.self_loop(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  %2 = lt t1 %0 10\n  cbr %2 b1(%0) b1(%1)\nb1(%3: t0):\n  %4 = add.wrap t0 %3 %1\n  %5 = lt t1 %4 100\n  switch %5 0:b1(%4) 1:b1(%4) _:b2(%4)\nb2(%6: t0):\n  ret %6\n}\n",
+    );
+    assert_parity_all_chunks(&self_loop.m, "self-loop and duplicate edges");
+}
+
+// Builds a synthetic module with an unreachable block (`b1` defining and using values and
+// targeting `b2`), verifying `blk_reach`, `val_def_blk`, and liveness parity.
+test fn unreachable_blocks_and_dead_defs_parity() {
+    let mut m = model.Module.new();
+    m.fn_flags.push(model.F_BODY);
+    m.fn_blk_lo.push(0);
+    m.fn_blk_n.push(3);
+    m.fn_val_lo.push(0);
+    m.fn_val_n.push(4);
+
+    // b0: param %0, br b2(%0)
+    m.val_ty.push(0);
+    m.val_ty.push(0);
+    m.val_ty.push(0);
+    m.val_ty.push(0);
+
+    m.blk_val_lo.push(0);
+    m.blk_param_n.push(1);
+    m.blk_ins_lo.push(0);
+    m.blk_ins_n.push(0);
+    m.blk_tkind.push(model.TM_BR);
+    m.blk_topnd.push(model.NONE);
+    m.blk_tgt_lo.push(0);
+    m.blk_tgt_n.push(1);
+    m.tgt_blk.push(2);
+    m.tgt_opnd_lo.push(0);
+    m.tgt_opnd_n.push(1);
+    m.opnd_kind.push(model.O_VALUE);
+    m.opnd_id.push(0);
+
+    // b1 (unreachable): defines %1 as param and %2 via instruction, uses %0, branches to b2(%2)
+    m.blk_val_lo.push(1);
+    m.blk_param_n.push(1);
+    m.blk_ins_lo.push(0);
+    m.blk_ins_n.push(1);
+    m.ins_op.push(0);
+    m.ins_intr.push(model.NONE);
+    m.ins_ty.push(0);
+    m.ins_res.push(2);
+    m.ins_opnd_lo.push(1);
+    m.ins_opnd_n.push(1);
+    m.opnd_kind.push(model.O_VALUE);
+    m.opnd_id.push(0);
+    m.ins_site.push(0);
+    m.blk_tkind.push(model.TM_BR);
+    m.blk_topnd.push(model.NONE);
+    m.blk_tgt_lo.push(1);
+    m.blk_tgt_n.push(1);
+    m.tgt_blk.push(2);
+    m.tgt_opnd_lo.push(2);
+    m.tgt_opnd_n.push(1);
+    m.opnd_kind.push(model.O_VALUE);
+    m.opnd_id.push(2);
+
+    // b2 (reachable): param %3, ret %0 (upward-exposed use of %0!)
+    m.blk_val_lo.push(3);
+    m.blk_param_n.push(1);
+    m.blk_ins_lo.push(1);
+    m.blk_ins_n.push(0);
+    m.blk_tkind.push(model.TM_RET);
+    m.blk_topnd.push(3);
+    m.opnd_kind.push(model.O_VALUE);
+    m.opnd_id.push(0);
+    m.blk_tgt_lo.push(2);
+    m.blk_tgt_n.push(0);
+
+    assert_parity_all_chunks(&m, "unreachable block");
+    let lv = live.compute(&m);
+    debug.assert(lv.blk_reach.as_slice()[0] && !lv.blk_reach.as_slice()[1] && lv.blk_reach.as_slice()[2], "b1 is unreachable");
+    debug.assert(lv.val_def_blk.as_slice()[1] == model.NONE && lv.val_def_blk.as_slice()[2] == model.NONE, "unreachable defs stay NONE");
+    debug.assert(lv.live_in_of(2).eq(&[0u32]), "b2 live_in %0");
+    debug.assert(lv.live_out_of(0).eq(&[0u32]), "b0 live_out %0");
+    debug.assert(lv.live_out_of(1).len() == 0, "unreachable b1 has empty live_out");
+}
+
+test fn scrambled_functions_and_interleaved_bodiless_parity() {
+    let types_src = "type t0 int u 64\ntype t1 bool\n";
+    let body_src = "fn @0 ext.first(t0) -> t0\nfn @1 t.f1(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  %2 = lt t1 %0 5\n  cbr %2 b1() b2()\nb1():\n  %3 = add.wrap t0 %0 %1\n  br b3(%3)\nb2():\n  %4 = sub.wrap t0 %0 %1\n  br b3(%4)\nb3(%5: t0):\n  ret %5\n}\nfn @2 ext.mid() -> t0\nfn @3 t.f2(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  br b1(0)\nb1(%2: t0):\n  %3 = lt t1 %2 %0\n  cbr %3 b2() b3()\nb2():\n  %4 = add.wrap t0 %2 1\n  br b1(%4)\nb3():\n  %5 = add.wrap t0 %2 %1\n  ret %5\n}\nfn @4 t.f3(t0) -> t0 {\nb0(%0: t0):\n  ret %0\n}\nfn @5 ext.last(t0) -> t0\n";
+    let mut ld = load_ir(types_src, body_src);
+    assert_parity_all_chunks(&ld.m, "interleaved bodiless");
+
+    // Reverse function metadata order so fn_blk_lo / fn_val_lo are non-monotonic while remaining disjoint.
+    let nf = ld.m.fns();
+    for i in 0..nf / 2 {
+        let j = nf - 1 - i;
+        ld.m.fn_flags.swap(i, j);
+        ld.m.fn_blk_lo.swap(i, j);
+        ld.m.fn_blk_n.swap(i, j);
+        ld.m.fn_val_lo.swap(i, j);
+        ld.m.fn_val_n.swap(i, j);
+    }
+    assert_parity_all_chunks(&ld.m, "scrambled non-monotonic fn ranges");
+}
+
+// Exercises the `populate_fn_metadata_serial` fallback when malformed inputs have overlapping
+// function block ranges.
+test fn overlapping_malformed_metadata_fallback() {
+    let mut m = model.Module.new();
+    m.fn_flags.push(model.F_BODY);
+    m.fn_blk_lo.push(0);
+    m.fn_blk_n.push(2);
+    m.fn_val_lo.push(0);
+    m.fn_val_n.push(1);
+
+    m.fn_flags.push(model.F_BODY);
+    m.fn_blk_lo.push(1);
+    m.fn_blk_n.push(1);
+    m.fn_val_lo.push(0);
+    m.fn_val_n.push(1);
+
+    m.val_ty.push(0);
+
+    // b0: param %0, br b1()
+    m.blk_val_lo.push(0);
+    m.blk_param_n.push(1);
+    m.blk_ins_lo.push(0);
+    m.blk_ins_n.push(0);
+    m.blk_tkind.push(model.TM_BR);
+    m.blk_topnd.push(model.NONE);
+    m.blk_tgt_lo.push(0);
+    m.blk_tgt_n.push(1);
+    m.tgt_blk.push(1);
+    m.tgt_opnd_lo.push(0);
+    m.tgt_opnd_n.push(0);
+
+    // b1: ret %0
+    m.blk_val_lo.push(0);
+    m.blk_param_n.push(0);
+    m.blk_ins_lo.push(0);
+    m.blk_ins_n.push(0);
+    m.blk_tkind.push(model.TM_RET);
+    m.blk_topnd.push(0);
+    m.opnd_kind.push(model.O_VALUE);
+    m.opnd_id.push(0);
+    m.blk_tgt_lo.push(1);
+    m.blk_tgt_n.push(0);
+
+    assert_parity_all_chunks(&m, "overlapping fallback");
+}
+
+// Forces `visited` hash table overflow (`CLAIM_FULL`), `extract_slots`, `cap` growth, and
+// `repopulate_visited` by creating a 360-block chain where a single upward use starts a
+// frontier of size 1 (initial cap = 256) and walks > 256 blocks.
+test fn hash_table_overflow_and_resize_deep_chain() {
+    let mut body = vec.Vec::<u8>.new();
+    bytes.push_str(&mut body, "fn @0 t.deep_chain(t0) -> t0 {\nb0(%0: t0):\n  br b1()\n");
+    let depth: usize = 360;
+    for b in 1..depth {
+        bytes.push_str(&mut body, "b");
+        push_usize(&mut body, b);
+        bytes.push_str(&mut body, "():\n  br b");
+        push_usize(&mut body, b + 1);
+        bytes.push_str(&mut body, "()\n");
+    }
+    bytes.push_str(&mut body, "b");
+    push_usize(&mut body, depth);
+    bytes.push_str(&mut body, "():\n  ret %0\n}\n");
+
+    let body_str = unsafe("ASCII IR text constructed from valid UTF-8 literals and decimal digits") mem.str_from(&body, mem.slice_ptr(body.as_slice()), body.len());
+    let ld = load_ir("type t0 int u 64\n", body_str);
+    let m = &ld.m;
+
+    let expected = ref_liveness(m);
+    let chunks: [usize; 5] = [1, 3, 17, 64, 512];
+    for i in 0..chunks.len() {
+        let got = live.compute_with_chunk(m, chunks[i]);
+        assert_liveness_eq(&got, &expected, "deep chain resize");
+    }
+    debug.assert(expected.live_in_of(depth).eq(&[0u32]), "deep chain tail live_in");
+    debug.assert(expected.live_out_of(0).eq(&[0u32]), "deep chain entry live_out");
+    debug.assert(expected.live_in_of(0).len() == 0, "deep chain entry live_in empty");
+}
+
+test fn large_scale_multi_fn_stress_and_chunk_parity() {
+    let types_src = "type t0 int u 64\ntype t1 bool\n";
+    let mut body = vec.Vec::<u8>.new();
+    let num_fns: usize = 80;
+    for f in 0..num_fns {
+        if f % 7 == 0 {
+            bytes.push_str(&mut body, "fn @");
+            push_usize(&mut body, f);
+            bytes.push_str(&mut body, " ext.noop");
+            push_usize(&mut body, f);
+            bytes.push_str(&mut body, "(t0) -> t0\n");
+            continue;
+        }
+        bytes.push_str(&mut body, "fn @");
+        push_usize(&mut body, f);
+        bytes.push_str(&mut body, " t.f");
+        push_usize(&mut body, f);
+        bytes.push_str(&mut body, "(t0, t0, t0, t0) -> t0 {\n");
+        bytes.push_str(&mut body, "b0(%0: t0, %1: t0, %2: t0, %3: t0):\n");
+        bytes.push_str(&mut body, "  %4 = lt t1 %0 10\n");
+        bytes.push_str(&mut body, "  cbr %4 b1() b2()\n");
+        bytes.push_str(&mut body, "b1():\n  %5 = add.wrap t0 %0 %1\n  br b3(%5)\n");
+        bytes.push_str(&mut body, "b2():\n  %6 = sub.wrap t0 %0 %2\n  br b3(%6)\n");
+        bytes.push_str(&mut body, "b3(%7: t0):\n  br b4(0, %7)\n");
+        bytes.push_str(&mut body, "b4(%8: t0, %9: t0):\n  %10 = lt t1 %8 %3\n  cbr %10 b5() b12()\n");
+        // Chain of 7 loop body blocks carrying %1, %2, %3, %8, %9 across edges
+        for step_b in 5..11usize {
+            bytes.push_str(&mut body, "b");
+            push_usize(&mut body, step_b);
+            bytes.push_str(&mut body, "():\n  br b");
+            push_usize(&mut body, step_b + 1);
+            bytes.push_str(&mut body, "()\n");
+        }
+        bytes.push_str(&mut body, "b11():\n  %11 = add.wrap t0 %8 1\n  %12 = add.wrap t0 %9 %1\n  %13 = add.wrap t0 %12 %2\n  br b4(%11, %13)\n");
+        bytes.push_str(&mut body, "b12():\n  switch %9 0:b13() 1:b14() _:b15()\n");
+        bytes.push_str(&mut body, "b13():\n  %14 = add.wrap t0 %9 %1\n  ret %14\n");
+        bytes.push_str(&mut body, "b14():\n  %15 = add.wrap t0 %9 %2\n  ret %15\n");
+        bytes.push_str(&mut body, "b15():\n  %16 = add.wrap t0 %9 %3\n  ret %16\n}\n");
+    }
+
+    let body_str = unsafe("ASCII IR text constructed from valid UTF-8 literals and decimal digits") mem.str_from(&body, mem.slice_ptr(body.as_slice()), body.len());
+    let ld = load_ir(types_src, body_str);
+    let m = &ld.m;
+    let expected = ref_liveness(m);
+
+    let chunks: [usize; 8] = [0, 1, 2, 3, 7, 16, 64, 256];
+    for i in 0..chunks.len() {
+        let got = live.compute_with_chunk(m, chunks[i]);
+        assert_liveness_eq(&got, &expected, "large multi-fn stress");
+    }
+    for _ in 0..4usize {
+        let rep = live.compute(m);
+        assert_liveness_eq(&rep, &expected, "large multi-fn repeat");
+    }
+}
+
+// High live-value pressure across a diamond ladder (> 2048 live pairs) to exercise parallel
+// unpack/scatter paths in `dedup_pairs_csr` and multi-round BFS frontier compaction.
+test fn wide_fan_in_and_high_live_pressure_stress() {
+    let mut body = vec.Vec::<u8>.new();
+    let nparams: usize = 36;
+    let rungs: usize = 35;
+
+    bytes.push_str(&mut body, "fn @0 t.ladder(");
+    for p in 0..nparams {
+        if p > 0 { bytes.push_str(&mut body, ", "); }
+        bytes.push_str(&mut body, "t0");
+    }
+    bytes.push_str(&mut body, ") -> t0 {\nb0(");
+    for p in 0..nparams {
+        if p > 0 { bytes.push_str(&mut body, ", "); }
+        bytes.push_str(&mut body, "%");
+        push_usize(&mut body, p);
+        bytes.push_str(&mut body, ": t0");
+    }
+    bytes.push_str(&mut body, "):\n  %");
+    push_usize(&mut body, nparams);
+    bytes.push_str(&mut body, " = lt t1 %0 10\n  br b1()\n");
+
+    // Each rung r has 3 blocks: header b(1+3r), left b(2+3r), right b(3+3r)
+    for r in 0..rungs {
+        let hdr = 1 + 3 * r;
+        let lft = hdr + 1;
+        let rgt = hdr + 2;
+        let nxt = hdr + 3;
+        bytes.push_str(&mut body, "b");
+        push_usize(&mut body, hdr);
+        bytes.push_str(&mut body, "():\n  cbr %");
+        push_usize(&mut body, nparams);
+        bytes.push_str(&mut body, " b");
+        push_usize(&mut body, lft);
+        bytes.push_str(&mut body, "() b");
+        push_usize(&mut body, rgt);
+        bytes.push_str(&mut body, "()\n");
+
+        bytes.push_str(&mut body, "b");
+        push_usize(&mut body, lft);
+        bytes.push_str(&mut body, "():\n  br b");
+        push_usize(&mut body, nxt);
+        bytes.push_str(&mut body, "()\n");
+
+        bytes.push_str(&mut body, "b");
+        push_usize(&mut body, rgt);
+        bytes.push_str(&mut body, "():\n  br b");
+        push_usize(&mut body, nxt);
+        bytes.push_str(&mut body, "()\n");
+    }
+
+    let exit_b = 1 + 3 * rungs;
+    bytes.push_str(&mut body, "b");
+    push_usize(&mut body, exit_b);
+    bytes.push_str(&mut body, "():\n");
+    let mut cur_val = nparams + 1;
+    let mut acc: usize = 0;
+    for p in 1..nparams {
+        bytes.push_str(&mut body, "  %");
+        push_usize(&mut body, cur_val);
+        bytes.push_str(&mut body, " = add.wrap t0 %");
+        push_usize(&mut body, acc);
+        bytes.push_str(&mut body, " %");
+        push_usize(&mut body, p);
+        bytes.push_str(&mut body, "\n");
+        acc = cur_val;
+        cur_val = cur_val + 1;
+    }
+    bytes.push_str(&mut body, "  ret %");
+    push_usize(&mut body, acc);
+    bytes.push_str(&mut body, "\n}\n");
+
+    let body_str = unsafe("ASCII IR text constructed from valid UTF-8 literals and decimal digits") mem.str_from(&body, mem.slice_ptr(body.as_slice()), body.len());
+    let ld = load_ir("type t0 int u 64\ntype t1 bool\n", body_str);
+    let m = &ld.m;
+    let expected = ref_liveness(m);
+    debug.assert(expected.live_in_val.len() >= 3000, "ladder stress produces > 3000 live_in entries");
+
+    let chunks: [usize; 4] = [1, 4, 32, 64];
+    for i in 0..chunks.len() {
+        let got = live.compute_with_chunk(m, chunks[i]);
+        assert_liveness_eq(&got, &expected, "wide ladder stress");
+    }
+}

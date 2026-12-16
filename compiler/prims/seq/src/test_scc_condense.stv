@@ -386,3 +386,46 @@ test fn random_graphs() {
         }
     }
 }
+
+test fn multi_wave_trim_and_color_reuse() {
+    // Long incoming trim chain (0..19) -> 3-cycle {20,21,22} -> out chain (23..32) -> 2-cycle {33,34},
+    // plus a parallel 4-cycle {35,36,37,38} feeding 39 -> 40.
+    let mut frm = vec.Vec::<u32>.new();
+    let mut dst = vec.Vec::<u32>.new();
+    for i in 0..20u32 {
+        frm.push(i);
+        dst.push(i + 1);
+    }
+    frm.push(20);
+    dst.push(21);
+    frm.push(21);
+    dst.push(22);
+    frm.push(22);
+    dst.push(20);
+    frm.push(22);
+    dst.push(23);
+    for i in 23..33u32 {
+        frm.push(i);
+        dst.push(i + 1);
+    }
+    frm.push(33);
+    dst.push(34);
+    frm.push(34);
+    dst.push(33);
+    frm.push(35);
+    dst.push(36);
+    frm.push(36);
+    dst.push(37);
+    frm.push(37);
+    dst.push(38);
+    frm.push(38);
+    dst.push(35);
+    frm.push(38);
+    dst.push(39);
+    frm.push(39);
+    dst.push(40);
+    let (lo, to) = build_csr(41, frm.as_slice(), dst.as_slice());
+    check_graph(41, lo.as_slice(), to.as_slice(), "multi-wave trim and color");
+    let d = scc_condense.condense(41, lo.as_slice(), to.as_slice());
+    debug.assert(d.scc_count() == 35, "35 SCCs total");
+}

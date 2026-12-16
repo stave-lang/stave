@@ -1,0 +1,569 @@
+// Host-channel Unix socket and poll RPC handlers (opcodes 50..55).
+import driver;
+import mem as chmem;
+import std.mem as smem;
+import std.time;
+import std.vec;
+
+const AT_FDCWD: i32 = -100;
+const AT_SYMLINK_NOFOLLOW: u32 = 256;
+
+const O_RDONLY: u32 = 0;
+const O_DIRECTORY: u32 = 65536;
+const O_NOFOLLOW: u32 = 131072;
+const O_CLOEXEC: u32 = 524288;
+
+const S_IFMT: u32 = 61440;
+const S_IFDIR: u32 = 16384;
+const S_IFSOCK: u32 = 49152;
+const MODE_PERM_MASK: u32 = 4095;
+
+const AF_UNIX: i32 = 1;
+const SOCK_STREAM: i32 = 1;
+const SOCK_CLOEXEC: i32 = 524288;
+const SOL_SOCKET: i32 = 1;
+const SO_PEERCRED: i32 = 17;
+const MSG_NOSIGNAL: u32 = 0x4000;
+
+const POLLIN: u16 = 1;
+const POLLERR: u16 = 8;
+const POLLHUP: u16 = 16;
+const POLLNVAL: u16 = 32;
+
+const UNIX_PATH_MAX: usize = 108;
+pub const MAX_POLL_FDS: usize = 64;
+const NS_PER_MS_U64: u64 = 1_000_000;
+const NS_PER_SEC_U64: u64 = 1_000_000_000;
+
+// Returns true when `OP_RECV` populates `ReplySlot.inline_in` at `slot_idx * stride`.
+pub fn recv_uses_inline(dev_ptr: u64, in_cap: usize, n_read: usize, stride: usize) -> bool {
+    return dev_ptr == 0 && in_cap > 0 && in_cap <= stride && n_read <= stride;
+}
+
+// Extracts a NUL-terminated path from `inline_out`, handling optional `out_nul` padding byte.
+pub unsafe("inline_ptr points to 2032 readable bytes of ReqSlot.inline_out")
+fn read_sock_path(
+    inline_ptr: usize,
+    cursor: &mut usize,
+    inline_limit: usize,
+    path_len: usize,
+    out: &mut vec.Vec<u8>,
+) -> Result<(), i64> {
+    if path_len == 0 || path_len > inline_limit || *cursor > chmem.INLINE_CAP || path_len > chmem.INLINE_CAP - *cursor {
+        return Result.Err(chmem.ENAMETOOLONG_I64);
+    }
+    let last_b = unsafe("cursor + path_len <= INLINE_CAP") *((inline_ptr + *cursor + path_len - 1) as *const u8);
+    let mut consumed = path_len;
+    if last_b != 0 {
+        if path_len + 1 > inline_limit || path_len + 1 > chmem.INLINE_CAP - *cursor {
+            return Result.Err(chmem.ENAMETOOLONG_I64);
+        }
+        let extra = unsafe("cursor + path_len < INLINE_CAP") *((inline_ptr + *cursor + path_len) as *const u8);
+        if extra != 0 {
+            return Result.Err(chmem.EINVAL_I64);
+        }
+        consumed = path_len + 1;
+    }
+    out.clear();
+    let mut clean_len = path_len;
+    while clean_len > 0 {
+        let b = unsafe("within path_len") *((inline_ptr + *cursor + clean_len - 1) as *const u8);
+        if b != 0 { break; }
+        clean_len = clean_len - 1;
+    }
+    if clean_len == 0 {
+        *cursor = *cursor + consumed;
+        return Result.Err(chmem.EINVAL_I64);
+    }
+    for i in 0..clean_len {
+        let b = unsafe("within clean_len") *((inline_ptr + *cursor + i) as *const u8);
+        if b == 0 {
+            *cursor = *cursor + consumed;
+            return Result.Err(chmem.EINVAL_I64);
+        }
+        out.push(b);
+    }
+    out.push(0);
+    *cursor = *cursor + consumed;
+    return Result.Ok(());
+}
+
+fn find_last_slash(path_no_nul: &[u8]) -> Option<usize> {
+    let mut i = path_no_nul.len();
+    while i > 0 {
+        i = i - 1;
+        if path_no_nul[i] == 47 {
+            return Option.Some(i);
+        }
+    }
+    return Option.None;
+}
+
+fn ensure_parent_dir(parent_no_nul: &[u8], dir_mode: u32) -> Result<(), i64> {
+    let mut pz = vec.Vec::<u8>.with_capacity(parent_no_nul.len() + 1);
+    pz.extend_from_slice(parent_no_nul);
+    pz.push(0);
+    let p_ptr = smem.slice_ptr(pz.as_slice()) as usize;
+
+    let rm = unsafe("p_ptr is NUL-terminated") driver.sys_mkdirat(AT_FDCWD, p_ptr, dir_mode);
+    if rm == 0 {
+        let dfd = unsafe("p_ptr is NUL-terminated") driver.sys_openat(
+            AT_FDCWD,
+            p_ptr,
+            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+            0,
+        );
+        if dfd >= 0 {
+            let _ = driver.sys_fchmod(dfd as% i32, dir_mode);
+            let _ = driver.sys_close(dfd as% i32);
+        }
+    } else if (rm as i64) != -chmem.EEXIST_I64 {
+        return Result.Err(-(rm as i64));
+    }
+
+    let mut kstat = [0u64; 18];
+    let rst = unsafe("p_ptr is NUL-terminated and kstat holds 144 writable bytes") driver.sys_newfstatat(
+        AT_FDCWD,
+        p_ptr,
+        &mut kstat[0] as *mut u64 as usize,
+        AT_SYMLINK_NOFOLLOW,
+    );
+    if rst < 0 {
+        return Result.Err(-(rst as i64));
+    }
+    let mode = (kstat[3] & 0xFFFF_FFFFu64) as% u32;
+    let uid = ((kstat[3] >> 32) & 0xFFFF_FFFFu64) as% u32;
+    if (mode & S_IFMT) != S_IFDIR {
+        return Result.Err(chmem.ENOTDIR_I64);
+    }
+    let my_uid = driver.sys_getuid();
+    if uid != my_uid || (mode & MODE_PERM_MASK) != (dir_mode & MODE_PERM_MASK) {
+        return Result.Err(chmem.EACCES_I64);
+    }
+    return Result.Ok(());
+}
+
+fn listen_unix_one(path_z: &[u8], dir_mode: u32, backlog: u32) -> Result<u64, i64> {
+    if path_z.len() < 2 {
+        return Result.Err(chmem.EINVAL_I64);
+    }
+    let no_nul = &path_z[0..path_z.len() - 1];
+    if path_z.len() > UNIX_PATH_MAX {
+        return Result.Err(chmem.ENAMETOOLONG_I64);
+    }
+    match find_last_slash(no_nul) {
+        Option.Some(sep) => {
+            if sep > 0 {
+                ensure_parent_dir(&no_nul[0..sep], dir_mode)?;
+            }
+        }
+        Option.None => {}
+    }
+
+    let p_ptr = smem.slice_ptr(path_z) as usize;
+    let mut kstat = [0u64; 18];
+    let rst = unsafe("p_ptr is NUL-terminated and kstat holds 144 writable bytes") driver.sys_newfstatat(
+        AT_FDCWD,
+        p_ptr,
+        &mut kstat[0] as *mut u64 as usize,
+        AT_SYMLINK_NOFOLLOW,
+    );
+    if rst == 0 {
+        let mode = (kstat[3] & 0xFFFF_FFFFu64) as% u32;
+        if (mode & S_IFMT) == S_IFSOCK {
+            let ru = unsafe("p_ptr is NUL-terminated") driver.sys_unlinkat(AT_FDCWD, p_ptr, 0);
+            if ru < 0 && (ru as i64) != -chmem.ENOENT_I64 {
+                return Result.Err(-(ru as i64));
+            }
+        }
+    }
+
+    let sfd_r = driver.sys_socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if sfd_r < 0 {
+        return Result.Err(-(sfd_r as i64));
+    }
+    let fd = sfd_r as% i32;
+
+    let mut sa = [0u8; 110];
+    sa[0] = (AF_UNIX & 0xFF) as% u8;
+    sa[1] = ((AF_UNIX >> 8) & 0xFF) as% u8;
+    for i in 0..path_z.len() {
+        sa[2 + i] = path_z[i];
+    }
+    let addrlen = 2 + path_z.len();
+    let rb = unsafe("sa..+addrlen holds valid sockaddr_un") driver.sys_bind(fd, &sa[0] as *const u8 as usize, addrlen);
+    if rb < 0 {
+        let _ = driver.sys_close(fd);
+        return Result.Err(-(rb as i64));
+    }
+    let eff_bl: i32 = if backlog == 0 then 128i32 else if backlog > 0x7FFF_FFFFu32 then 0x7FFF_FFFFi32 else (backlog as% i32);
+    let rl = driver.sys_listen(fd, eff_bl);
+    if rl < 0 {
+        let _ = driver.sys_close(fd);
+        return Result.Err(-(rl as i64));
+    }
+    return Result.Ok(fd as% u32 as u64);
+}
+
+fn handle_listen_unix(slot_addr: usize, req_flags: u16, mask: u32, stage: usize) {
+    if (req_flags & chmem.REQ_FLAG_INLINE) == 0 {
+        unsafe("stage is writable") { chmem.set_err_all_lanes(stage, mask, chmem.EINVAL_I64); }
+        return;
+    }
+    let args_ptr = (slot_addr + 16) as *const [[u64; 8]; 32];
+    let inline_ptr = slot_addr + 2064;
+    let mut inline_cursor: usize = 0;
+    let mut path_buf = vec.Vec::<u8>.new();
+
+    for lane in 0..32usize {
+        if (mask & (1u32 << (lane as% u32))) == 0 { continue; }
+        let a = unsafe("lane < 32 in ReqSlot.args") (*args_ptr)[lane];
+        let dir_mode = a[0] as% u32;
+        let backlog = a[1] as% u32;
+        let path_len = a[2] as usize;
+        match unsafe("inline_ptr points to ReqSlot.inline_out") read_sock_path(inline_ptr, &mut inline_cursor, chmem.INLINE_CAP, path_len, &mut path_buf) {
+            Result.Ok(()) => {
+                match listen_unix_one(path_buf.as_slice(), dir_mode, backlog) {
+                    Result.Ok(fd_u64) => {
+                        unsafe("stage is writable") { chmem.set_reply_lane(stage, lane, fd_u64, 0); }
+                    }
+                    Result.Err(eno) => {
+                        unsafe("stage is writable") { chmem.set_reply_err(stage, lane, eno); }
+                    }
+                }
+            }
+            Result.Err(eno) => {
+                unsafe("stage is writable") { chmem.set_reply_err(stage, lane, eno); }
+            }
+        }
+    }
+}
+
+fn handle_accept(slot_addr: usize, mask: u32, stage: usize) {
+    let args_ptr = (slot_addr + 16) as *const [[u64; 8]; 32];
+    for lane in 0..32usize {
+        if (mask & (1u32 << (lane as% u32))) == 0 { continue; }
+        let a = unsafe("lane < 32 in ReqSlot.args") (*args_ptr)[lane];
+        let fd = a[0] as% u32 as% i32;
+        let mut r: isize = 0;
+        loop {
+            r = unsafe("null addr/addrlen with SOCK_CLOEXEC") driver.sys_accept4(fd, 0, 0, SOCK_CLOEXEC as% u32);
+            if (r as i64) != -chmem.EINTR_I64 { break; }
+        }
+        if r < 0 {
+            unsafe("stage is writable") { chmem.set_reply_err(stage, lane, -(r as i64)); }
+        } else {
+            unsafe("stage is writable") { chmem.set_reply_lane(stage, lane, r as% u64, 0); }
+        }
+    }
+}
+
+fn handle_recv(
+    api: &driver.DriverApi,
+    pair: &mut chmem.StagingPair,
+    slot_addr: usize,
+    mask: u32,
+    stage: usize,
+) {
+    let args_ptr = (slot_addr + 16) as *const [[u64; 8]; 32];
+    let stride = chmem.inline_stride(mask);
+
+    for lane in 0..32usize {
+        if (mask & (1u32 << (lane as% u32))) == 0 { continue; }
+        let a = unsafe("lane < 32 in ReqSlot.args") (*args_ptr)[lane];
+        let fd = a[0] as% u32 as% i32;
+        let dev_ptr = a[1];
+        let len = a[2] as usize;
+        if len == 0 {
+            unsafe("stage is writable") { chmem.set_reply_lane(stage, lane, 0, 0); }
+            continue;
+        }
+        let want_inline = dev_ptr == 0 && len <= stride;
+        if !want_inline && dev_ptr == 0 {
+            unsafe("stage is writable") { chmem.set_reply_err(stage, lane, chmem.EFAULT_I64); }
+            continue;
+        }
+        let cap = if len > chmem.STAGING_CHUNK_SIZE then chmem.STAGING_CHUNK_SIZE else len;
+        let Result.Ok(idx) = pair.next_ready_idx(api) else {
+            unsafe("stage is writable") { chmem.set_reply_err(stage, lane, chmem.EIO_I64); }
+            continue;
+        };
+        let host_buf = pair.chunks[idx].host_ptr;
+        let mut r: isize = 0;
+        loop {
+            r = unsafe("host_buf..+cap is writable pinned memory") driver.sys_recvfrom(fd, host_buf, cap, 0, 0, 0);
+            if (r as i64) != -chmem.EINTR_I64 { break; }
+        }
+        if r < 0 {
+            unsafe("stage is writable") { chmem.set_reply_err(stage, lane, -(r as i64)); }
+            continue;
+        }
+        let n = r as% usize;
+        if n > 0 {
+            if recv_uses_inline(dev_ptr, len, n, stride) {
+                let off = chmem.reply_inline_offset(mask, lane);
+                let ok = unsafe("stage is writable ReplySlot mirror; host_buf..+n is readable") chmem.copy_into_reply_inline(stage, off, host_buf, n);
+                if !ok {
+                    unsafe("stage is writable") { chmem.set_reply_err(stage, lane, chmem.EIO_I64); }
+                    continue;
+                }
+            } else {
+                if dev_ptr == 0 {
+                    unsafe("stage is writable") { chmem.set_reply_err(stage, lane, chmem.EFAULT_I64); }
+                    continue;
+                }
+                if pair.chunks[idx].copy_htod_async(api, dev_ptr, n).is_err() {
+                    unsafe("stage is writable") { chmem.set_reply_err(stage, lane, chmem.EIO_I64); }
+                    continue;
+                }
+            }
+        }
+        unsafe("stage is writable") { chmem.set_reply_lane(stage, lane, n as u64, 0); }
+    }
+}
+
+unsafe("buf..buf+len is readable")
+fn send_all_fd(fd: i32, buf: usize, len: usize) -> Result<(), i64> {
+    let mut done: usize = 0;
+    while done < len {
+        let rem = len - done;
+        let cur = buf + done;
+        let r = unsafe("cur..+rem is readable (caller)") driver.sys_sendto(fd, cur, rem, MSG_NOSIGNAL, 0, 0);
+        let ri = r as i64;
+        if ri == -chmem.EINTR_I64 { continue; }
+        if ri < 0 { return Result.Err(-ri); }
+        if ri == 0 { return Result.Err(chmem.EPIPE_I64); }
+        done = done + (r as% usize);
+    }
+    return Result.Ok(());
+}
+
+fn send_staged(
+    api: &driver.DriverApi,
+    stg: &mut chmem.StagingBuffer,
+    fd: i32,
+    dev_ptr: u64,
+    len: usize,
+) -> Result<(), i64> {
+    if dev_ptr == 0 { return Result.Err(chmem.EFAULT_I64); }
+    let mut done: usize = 0;
+    while done < len {
+        let rem = len - done;
+        let chunk = if rem > chmem.STAGING_CHUNK_SIZE then chmem.STAGING_CHUNK_SIZE else rem;
+        let off_u64 = done as u64;
+        if dev_ptr > 0xFFFF_FFFF_FFFF_FFFFu64 - off_u64 {
+            return Result.Err(chmem.EFAULT_I64);
+        }
+        if stg.copy_dtoh_sync(api, dev_ptr + off_u64, chunk).is_err() {
+            return Result.Err(chmem.EIO_I64);
+        }
+        unsafe("stg.host_ptr holds chunk synchronized bytes") {
+            send_all_fd(fd, stg.host_ptr, chunk)?;
+        }
+        done = done + chunk;
+    }
+    return Result.Ok(());
+}
+
+fn handle_send(
+    api: &driver.DriverApi,
+    dtoh_stg: &mut chmem.StagingBuffer,
+    slot_addr: usize,
+    req_flags: u16,
+    mask: u32,
+    stage: usize,
+) {
+    let args_ptr = (slot_addr + 16) as *const [[u64; 8]; 32];
+    let inline_ptr = slot_addr + 2064;
+    let is_inline = (req_flags & chmem.REQ_FLAG_INLINE) != 0;
+    let mut inline_cursor: usize = 0;
+
+    for lane in 0..32usize {
+        if (mask & (1u32 << (lane as% u32))) == 0 { continue; }
+        let a = unsafe("lane < 32 in ReqSlot.args") (*args_ptr)[lane];
+        let fd = a[0] as% u32 as% i32;
+        let dev_ptr = a[1];
+        let len = a[2] as usize;
+        if len == 0 {
+            unsafe("stage is writable") { chmem.set_reply_lane(stage, lane, 0, 0); }
+            continue;
+        }
+        if is_inline && dev_ptr == 0 {
+            if inline_cursor > chmem.INLINE_CAP || len > chmem.INLINE_CAP - inline_cursor {
+                unsafe("stage is writable") { chmem.set_reply_err(stage, lane, chmem.EINVAL_I64); }
+                continue;
+            }
+            let src = inline_ptr + inline_cursor;
+            inline_cursor = inline_cursor + len;
+            match unsafe("src..+len lies inside ReqSlot.inline_out") send_all_fd(fd, src, len) {
+                Result.Ok(()) => {
+                    unsafe("stage is writable") { chmem.set_reply_lane(stage, lane, len as u64, 0); }
+                }
+                Result.Err(eno) => {
+                    unsafe("stage is writable") { chmem.set_reply_err(stage, lane, eno); }
+                }
+            }
+        } else {
+            if dev_ptr == 0 {
+                unsafe("stage is writable") { chmem.set_reply_err(stage, lane, chmem.EFAULT_I64); }
+                continue;
+            }
+            match send_staged(api, dtoh_stg, fd, dev_ptr, len) {
+                Result.Ok(()) => {
+                    unsafe("stage is writable") { chmem.set_reply_lane(stage, lane, len as u64, 0); }
+                }
+                Result.Err(eno) => {
+                    unsafe("stage is writable") { chmem.set_reply_err(stage, lane, eno); }
+                }
+            }
+        }
+    }
+}
+
+fn handle_peer_uid(slot_addr: usize, mask: u32, stage: usize) {
+    let args_ptr = (slot_addr + 16) as *const [[u64; 8]; 32];
+    for lane in 0..32usize {
+        if (mask & (1u32 << (lane as% u32))) == 0 { continue; }
+        let a = unsafe("lane < 32 in ReqSlot.args") (*args_ptr)[lane];
+        let fd = a[0] as% u32 as% i32;
+        let mut ucred: [u32; 3] = [0u32; 3];
+        let mut optlen: u32 = 12;
+        let r = unsafe("ucred and optlen are local writable buffers") driver.sys_getsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_PEERCRED,
+            &mut ucred[0] as *mut u32 as usize,
+            &mut optlen as *mut u32 as usize,
+        );
+        if r < 0 {
+            unsafe("stage is writable") { chmem.set_reply_err(stage, lane, -(r as i64)); }
+        } else if optlen < 8 {
+            unsafe("stage is writable") { chmem.set_reply_err(stage, lane, chmem.EIO_I64); }
+        } else {
+            unsafe("stage is writable") { chmem.set_reply_lane(stage, lane, ucred[1] as u64, 0); }
+        }
+    }
+}
+
+fn handle_poll(slot_addr: usize, req_flags: u16, mask: u32, stage: usize) {
+    let args_ptr = (slot_addr + 16) as *const [[u64; 8]; 32];
+    let inline_ptr = slot_addr + 2064;
+    let is_inline = (req_flags & chmem.REQ_FLAG_INLINE) != 0;
+    let mut inline_cursor: usize = 0;
+
+    for lane in 0..32usize {
+        if (mask & (1u32 << (lane as% u32))) == 0 { continue; }
+        let a = unsafe("lane < 32 in ReqSlot.args") (*args_ptr)[lane];
+        let count = a[0] as usize;
+        let timeout_ms = a[1] as% u32;
+        if count > MAX_POLL_FDS {
+            unsafe("stage is writable") { chmem.set_reply_err(stage, lane, chmem.EINVAL_I64); }
+            continue;
+        }
+        if count == 0 {
+            unsafe("stage is writable") { chmem.set_reply_lane(stage, lane, 0, 0); }
+            continue;
+        }
+        let need_bytes = count * 4;
+        if !is_inline || inline_cursor > chmem.INLINE_CAP || need_bytes > chmem.INLINE_CAP - inline_cursor {
+            unsafe("stage is writable") { chmem.set_reply_err(stage, lane, chmem.EINVAL_I64); }
+            continue;
+        }
+
+        let mut pfds: [u64; MAX_POLL_FDS] = [0u64; MAX_POLL_FDS];
+        for i in 0..count {
+            let p = inline_ptr + inline_cursor + i * 4;
+            let b0 = unsafe("within inline_out") *(p as *const u8) as u32;
+            let b1 = unsafe("within inline_out") *((p + 1) as *const u8) as u32;
+            let b2 = unsafe("within inline_out") *((p + 2) as *const u8) as u32;
+            let b3 = unsafe("within inline_out") *((p + 3) as *const u8) as u32;
+            let fd_u32 = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+            pfds[i] = (fd_u32 as u64) | ((POLLIN as u64) << 32);
+        }
+        inline_cursor = inline_cursor + need_bytes;
+
+        let infinite = timeout_ms == 0xFFFF_FFFFu32;
+        let start_ns = if infinite then 0u64 else time.now_ns();
+        let timeout_ns = (timeout_ms as u64) * NS_PER_MS_U64;
+        let deadline = start_ns +% timeout_ns;
+        let mut r: isize = 0;
+        loop {
+            let mut ts: [i64; 2] = [0; 2];
+            let mut ts_ptr: usize = 0;
+            if !infinite {
+                let mut rem_ns: u64 = 0;
+                if timeout_ms != 0 {
+                    let now = time.now_ns();
+                    rem_ns = if now >= deadline then 0u64 else (deadline - now);
+                }
+                ts[0] = (rem_ns / NS_PER_SEC_U64) as% i64;
+                ts[1] = (rem_ns % NS_PER_SEC_U64) as% i64;
+                ts_ptr = &ts[0] as *const i64 as usize;
+            }
+            r = unsafe("pfds holds count writable pollfd records; ts_ptr is 0 or local timespec") driver.sys_ppoll(
+                &mut pfds[0] as *mut u64 as usize,
+                count,
+                ts_ptr,
+            );
+            if (r as i64) != -chmem.EINTR_I64 { break; }
+            if !infinite && time.now_ns() >= deadline {
+                r = 0;
+                break;
+            }
+        }
+        if r < 0 {
+            unsafe("stage is writable") { chmem.set_reply_err(stage, lane, -(r as i64)); }
+            continue;
+        }
+        if r == 0 {
+            unsafe("stage is writable") { chmem.set_reply_lane(stage, lane, 0, 0); }
+            continue;
+        }
+        let mut ready_mask: u64 = 0;
+        let ready_bits = POLLIN | POLLERR | POLLHUP | POLLNVAL;
+        for i in 0..count {
+            let rev = ((pfds[i] >> 48) & 0xFFFFu64) as% u16;
+            if (rev & ready_bits) != 0 {
+                ready_mask = ready_mask | (1u64 << (i as u64));
+            }
+        }
+        unsafe("stage is writable") { chmem.set_reply_lane(stage, lane, ready_mask, 0); }
+    }
+}
+
+pub fn dispatch_sock(
+    api: &driver.DriverApi,
+    dtoh_stg: &mut chmem.StagingBuffer,
+    htod_pair: &mut chmem.StagingPair,
+    slot_addr: usize,
+    opcode: u16,
+    req_flags: u16,
+    mask: u32,
+    stage: usize,
+) -> bool {
+    if opcode == chmem.OP_LISTEN_UNIX {
+        handle_listen_unix(slot_addr, req_flags, mask, stage);
+        return true;
+    }
+    if opcode == chmem.OP_ACCEPT {
+        handle_accept(slot_addr, mask, stage);
+        return true;
+    }
+    if opcode == chmem.OP_RECV {
+        handle_recv(api, htod_pair, slot_addr, mask, stage);
+        return true;
+    }
+    if opcode == chmem.OP_SEND {
+        handle_send(api, dtoh_stg, slot_addr, req_flags, mask, stage);
+        return true;
+    }
+    if opcode == chmem.OP_PEER_UID {
+        handle_peer_uid(slot_addr, mask, stage);
+        return true;
+    }
+    if opcode == chmem.OP_POLL {
+        handle_poll(slot_addr, req_flags, mask, stage);
+        return true;
+    }
+    return false;
+}

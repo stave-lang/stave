@@ -31,6 +31,7 @@ import resolve;
 import sigs;
 import source;
 import traits;
+import ir.bytes;
 import ir.known;
 import ir.types;
 import prims.perm;
@@ -306,6 +307,7 @@ pub fn check_for(d: &mut diag.Diags, sg: &mut sigs.Sigs, fl: &files.FileList, s:
 }
 
 fn check_in(d: &mut diag.Diags, sg: &mut sigs.Sigs, fl: &files.FileList, s: &Src, x86: bool, target: u32, has_target: bool, base: u64) {
+    let eff_base = if has_target && bytes.is_gpu_target(target) then (base | (1u64 << 23)) else base;
     let ds = s.ds;
     let mut rf = Refused.{ known: vec.Vec::<u32>.new(), lang: traits.lang_items(fl, s.md, ds, s.nm) };
     let mut ready = false;
@@ -328,7 +330,7 @@ fn check_in(d: &mut diag.Diags, sg: &mut sigs.Sigs, fl: &files.FileList, s: &Src
             let want = own | arms.fs.as_slice()[j];
             let want_ok = if has_target then sigs.built_on_target(want, target) else sigs.built_on(want, x86);
             if !want_ok { continue; }
-            check_arm(d, sg, s, &rf, base, k as% u32, it, ib, arms.name.as_slice()[j], arms.wild.as_slice()[j], want);
+            check_arm(d, sg, s, &rf, eff_base, k as% u32, it, ib, arms.name.as_slice()[j], arms.wild.as_slice()[j], want);
         }
     }
 }

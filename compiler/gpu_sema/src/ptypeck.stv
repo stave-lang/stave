@@ -11,6 +11,7 @@ import prims.sort;
 import std.atomic;
 import std.debug;
 import std.idx;
+import std.mem;
 import std.thread;
 import std.vec;
 
@@ -280,6 +281,124 @@ impl TypeTable {
         return id;
     }
 
+    // Batch-interns `(tags[i], a[i], b[i])` in parallel via canonical `(tag, a, b)` sorting
+    // and deduplication, parallel `find`, one batch insertion of genuinely new unique keys, and
+    // parallel scatter back to input order.
+    pub fn intern_batch(&mut self, tags: &[u8], a: &[u32], b: &[u32]) -> vec.Vec<u32> {
+        let m = tags.len();
+        debug.assert(a.len() == m && b.len() == m, "ptypeck: intern_batch column lengths differ");
+        if m == 0 { return vec.Vec::<u32>.new(); }
+
+        let mut k_ta = col.filled(m, 0u64);
+        thread.par_for_mut(k_ta.as_mut_slice(), fn(i: usize, dst: &mut u64) {
+            *dst = search.pair(tags[i] as u32, a[i]);
+        });
+
+        // Canonical sort by `(tag, a, b)` keeps ID assignment independent of input/chunk order.
+        let p_b = sort.sort_perm(b);
+        let ta_by_b = perm.gather(k_ta.as_slice(), p_b.as_slice());
+        let p_ta = sort.sort_perm(ta_by_b.as_slice());
+        let ord = perm.gather(p_b.as_slice(), p_ta.as_slice());
+
+        let s_ta = perm.gather(k_ta.as_slice(), ord.as_slice());
+        let s_b = perm.gather(b, ord.as_slice());
+
+        let mut is_head = col.filled(m, false);
+        {
+            let sta = s_ta.as_slice();
+            let sb = s_b.as_slice();
+            thread.par_for_mut(is_head.as_mut_slice(), fn(j: usize, dst: &mut bool) {
+                *dst = j == 0 || sta[j] != sta[j - 1] || sb[j] != sb[j - 1];
+            });
+        }
+
+        let u_ta = select.select(s_ta.as_slice(), is_head.as_slice());
+        let u_b = select.select(s_b.as_slice(), is_head.as_slice());
+        let grp_id = seg_scan.seg_ids_from_flags(is_head.as_slice());
+        let nu = u_ta.len();
+
+        let mut u_ty = col.filled(nu, NONE);
+        {
+            let er = &*self;
+            let uta = u_ta.as_slice();
+            let ub = u_b.as_slice();
+            thread.par_for_mut(u_ty.as_mut_slice(), fn(u: usize, dst: &mut u32) {
+                let ta = uta[u];
+                *dst = er.find((ta >> 32) as% u8, ta as% u32, ub[u]);
+            });
+        }
+
+        let mut is_new = col.filled(nu, false);
+        {
+            let uty = u_ty.as_slice();
+            thread.par_for_mut(is_new.as_mut_slice(), fn(u: usize, dst: &mut bool) {
+                *dst = uty[u] == NONE;
+            });
+        }
+
+        let new_idx = select.indices(is_new.as_slice());
+        let k = new_idx.len();
+        if k > 0 {
+            let new_ta = perm.gather(u_ta.as_slice(), new_idx.as_slice());
+            let new_b = perm.gather(u_b.as_slice(), new_idx.as_slice());
+            let mut new_tags = col.filled(k, 0u8);
+            let mut new_a = col.filled(k, 0u32);
+            let mut new_hashes = col.filled(k, 0u64);
+            let mut new_ids = col.filled(k, 0u32);
+            let base_id = self.tag.len();
+            let _ = col.ids(base_id + k);
+            {
+                let nta = new_ta.as_slice();
+                let nb_s = new_b.as_slice();
+                thread.par_for_mut(new_tags.as_mut_slice(), fn(j: usize, dst: &mut u8) {
+                    *dst = (nta[j] >> 32) as% u8;
+                });
+                thread.par_for_mut(new_a.as_mut_slice(), fn(j: usize, dst: &mut u32) {
+                    *dst = nta[j] as% u32;
+                });
+                let nt_s = new_tags.as_slice();
+                let na_s = new_a.as_slice();
+                thread.par_for_mut(new_hashes.as_mut_slice(), fn(j: usize, dst: &mut u64) {
+                    *dst = hash_type_key(nt_s[j], na_s[j], nb_s[j]);
+                });
+                thread.par_for_mut(new_ids.as_mut_slice(), fn(j: usize, dst: &mut u32) {
+                    *dst = (base_id + j) as% u32;
+                });
+            }
+
+            self.tag.extend_from_slice(new_tags.as_slice());
+            self.a.extend_from_slice(new_a.as_slice());
+            self.b.extend_from_slice(new_b.as_slice());
+            self.hashes.extend_from_slice(new_hashes.as_slice());
+
+            let total = self.tag.len();
+            if total * 2 > self.slots.len() {
+                let mut new_cap = self.slots.len();
+                while total * 2 > new_cap {
+                    new_cap = new_cap * 2;
+                }
+                self.rebuild_slots(new_cap);
+            } else {
+                let mask = self.slots.len() - 1;
+                let sl = self.slots.as_mut_slice();
+                let hs = self.hashes.as_slice();
+                for id_u in base_id..total {
+                    let mut at = (hs[id_u] as usize) & mask;
+                    while sl[at] != NONE {
+                        at = (at + 1) & mask;
+                    }
+                    sl[at] = id_u as% u32;
+                }
+            }
+            perm.scatter(u_ty.as_mut_slice(), new_idx.as_slice(), new_ids.as_slice());
+        }
+
+        let s_ty = perm.gather(u_ty.as_slice(), grp_id.as_slice());
+        let mut out = col.filled(m, NONE);
+        perm.scatter(out.as_mut_slice(), ord.as_slice(), s_ty.as_slice());
+        return out;
+    }
+
     fn mk_ind(&mut self, tag: u8, mutable: bool, inner: u32) -> u32 {
         if inner == ERR { return ERR; }
         return self.intern(tag, if mutable then 1u32 else 0u32, inner);
@@ -473,10 +592,7 @@ impl ExprAst {
     // Derives node depths top-down from `parent` links (postorder guarantees parents follow kids).
     pub fn annotate_depths(&mut self) {
         let n = self.kind.len();
-        self.depth.clear();
-        for _ in 0..n {
-            self.depth.push(0);
-        }
+        self.depth = col.filled(n, 0u32);
         let ps = self.parent.as_slice();
         let ds = self.depth.as_mut_slice();
         let mut i = n;
@@ -1478,11 +1594,13 @@ fn run_diag_passes(env: &TypeTable, ast: &ExprAst, ch: usize, nty: &[atomic.U32]
 fn sort_type_diags(d: &TypeDiag) -> TypeDiag {
     let n = d.len();
     if n == 0 { return TypeDiag.new(); }
-    let mut fo = vec.Vec::<u64>.with_capacity(n);
-    let fs = d.file.as_slice();
-    let os = d.off.as_slice();
-    for i in 0..n {
-        fo.push(search.pair(fs[i], os[i]));
+    let mut fo = col.filled(n, 0u64);
+    {
+        let fs = d.file.as_slice();
+        let os = d.off.as_slice();
+        thread.par_for_mut(fo.as_mut_slice(), fn(i: usize, dst: &mut u64) {
+            *dst = search.pair(fs[i], os[i]);
+        });
     }
     let p = sort.sort_perm(fo.as_slice());
     let ps = p.as_slice();
@@ -1496,48 +1614,42 @@ fn sort_type_diags(d: &TypeDiag) -> TypeDiag {
     };
 }
 
-pub fn check(ast: &ExprAst, env: &mut TypeTable) -> CheckResult {
-    return check_chunked(ast, env, 0);
+fn alloc_atomic_u32(n: usize, init: u32) -> vec.Vec<atomic.U32> {
+    let mut v = vec.Vec::<atomic.U32>.with_capacity(n);
+    if n == 0 { return v; }
+    let base = v.spare_ptr() as usize;
+    let sz = mem.type_size::<atomic.U32>();
+    let ch = if n <= 256 * 256 then 256usize else (n + 255) / 256;
+    let chunks = (n + ch - 1) / ch;
+    thread.par_for(0, chunks, fn(c: usize) {
+        let lo = c * ch;
+        let hi = if n - lo < ch then n else lo + ch;
+        for i in lo..hi {
+            let p = (base + i * sz) as *mut atomic.U32;
+            unsafe("slots lo..hi are disjoint inside allocated capacity n") { p.write(atomic.U32.new(init)); }
+        }
+    });
+    unsafe("all n atomic slots 0..n were initialized within capacity") { v.set_len(n); }
+    return v;
 }
 
-pub fn check_chunked(ast: &ExprAst, env: &mut TypeTable, chunk_size: usize) -> CheckResult {
+fn init_node_atomics(ast: &ExprAst, env: &TypeTable, ch: usize) -> (vec.Vec<atomic.U32>, vec.Vec<atomic.U32>, vec.Vec<atomic.U32>) {
     let n = ast.len();
-    let nl = ast.local_init.len();
-    debug.assert(ast.op.len() == n && ast.extra0.len() == n && ast.extra1.len() == n && ast.depth.len() == n && ast.parent.len() == n && ast.file.len() == n && ast.off.len() == n && ast.kid_off.len() == n + 1, "ptypeck: ExprAst column lengths differ");
-
-    if n == 0 {
-        let mut lt_out = vec.Vec::<u32>.with_capacity(nl);
-        let li = ast.local_init.as_slice();
-        for j in 0..nl {
-            lt_out.push(if li[j] == NONE then UNK else li[j]);
-        }
-        return CheckResult.{
-            node_ty: vec.Vec::<u32>.new(),
-            local_ty: lt_out,
-            diags: TypeDiag.new(),
-            rounds: 0,
-        };
-    }
-
-    let buckets = bucket_by_depth(ast.depth.as_slice());
-    let nb = buckets.num_buckets();
-    let ch = if chunk_size == 0 then 1usize else chunk_size;
-
     let mut nty = vec.Vec::<atomic.U32>.with_capacity(n);
-    let mut hint = vec.Vec::<atomic.U32>.with_capacity(n);
     let mut lit_rep = vec.Vec::<atomic.U32>.with_capacity(n);
     let mut top_lit = vec.Vec::<atomic.U32>.with_capacity(n);
-    let mut req_tag = vec.Vec::<atomic.U32>.with_capacity(n);
-    let mut req_a = vec.Vec::<atomic.U32>.with_capacity(n);
-    let mut req_b = vec.Vec::<atomic.U32>.with_capacity(n);
-    let mut has_req = vec.Vec::<atomic.U32>.with_capacity(n);
-    let mut d_code = vec.Vec::<atomic.U32>.with_capacity(n);
-    let mut d_exp = vec.Vec::<atomic.U32>.with_capacity(n);
-    let mut d_fnd = vec.Vec::<atomic.U32>.with_capacity(n);
-    {
-        let ks = ast.kind.as_slice();
-        let e0s = ast.extra0.as_slice();
-        for i in 0..n {
+    if n == 0 { return (nty, lit_rep, top_lit); }
+    let nty_base = nty.spare_ptr() as usize;
+    let lr_base = lit_rep.spare_ptr() as usize;
+    let tl_base = top_lit.spare_ptr() as usize;
+    let sz = mem.type_size::<atomic.U32>();
+    let nc = (n - 1) / ch + 1;
+    let ks = ast.kind.as_slice();
+    let e0s = ast.extra0.as_slice();
+    thread.par_for(0, nc, fn(c: usize) {
+        let lo = c * ch;
+        let hi = if n - lo < ch then n else lo + ch;
+        for i in lo..hi {
             let k = ks[i];
             let e0 = e0s[i];
             let mut init_t = UNK;
@@ -1565,27 +1677,83 @@ pub fn check_chunked(ast: &ExprAst, env: &mut TypeTable, chunk_size: usize) -> C
             } else if k == NK_UNIT {
                 init_t = env.t_unit;
             }
-            nty.push(atomic.U32.new(init_t));
-            hint.push(atomic.U32.new(NONE));
-            lit_rep.push(atomic.U32.new(init_r));
-            top_lit.push(atomic.U32.new(init_r));
-            req_tag.push(atomic.U32.new(0));
-            req_a.push(atomic.U32.new(0));
-            req_b.push(atomic.U32.new(0));
-            has_req.push(atomic.U32.new(0));
-            d_code.push(atomic.U32.new(0));
-            d_exp.push(atomic.U32.new(0));
-            d_fnd.push(atomic.U32.new(0));
+            let pn = (nty_base + i * sz) as *mut atomic.U32;
+            let pl = (lr_base + i * sz) as *mut atomic.U32;
+            let pt = (tl_base + i * sz) as *mut atomic.U32;
+            unsafe("slots lo..hi are disjoint inside allocated capacity n") {
+                pn.write(atomic.U32.new(init_t));
+                pl.write(atomic.U32.new(init_r));
+                pt.write(atomic.U32.new(init_r));
+            }
         }
+    });
+    unsafe("all n atomic slots 0..n were initialized within capacity") {
+        nty.set_len(n);
+        lit_rep.set_len(n);
+        top_lit.set_len(n);
+    }
+    return (nty, lit_rep, top_lit);
+}
+
+fn init_local_atomics(init: &[u32], ch: usize) -> vec.Vec<atomic.U32> {
+    let nl = init.len();
+    let mut v = vec.Vec::<atomic.U32>.with_capacity(nl);
+    if nl == 0 { return v; }
+    let base = v.spare_ptr() as usize;
+    let sz = mem.type_size::<atomic.U32>();
+    let nc = (nl - 1) / ch + 1;
+    thread.par_for(0, nc, fn(c: usize) {
+        let lo = c * ch;
+        let hi = if nl - lo < ch then nl else lo + ch;
+        for j in lo..hi {
+            let val = if init[j] == NONE then UNK else init[j];
+            let p = (base + j * sz) as *mut atomic.U32;
+            unsafe("slots lo..hi are disjoint inside allocated capacity nl") { p.write(atomic.U32.new(val)); }
+        }
+    });
+    unsafe("all nl atomic slots 0..nl were initialized within capacity") { v.set_len(nl); }
+    return v;
+}
+
+pub fn check(ast: &ExprAst, env: &mut TypeTable) -> CheckResult {
+    return check_chunked(ast, env, 0);
+}
+
+pub fn check_chunked(ast: &ExprAst, env: &mut TypeTable, chunk_size: usize) -> CheckResult {
+    let n = ast.len();
+    let nl = ast.local_init.len();
+    debug.assert(ast.op.len() == n && ast.extra0.len() == n && ast.extra1.len() == n && ast.depth.len() == n && ast.parent.len() == n && ast.file.len() == n && ast.off.len() == n && ast.kid_off.len() == n + 1, "ptypeck: ExprAst column lengths differ");
+
+    if n == 0 {
+        let mut lt_out = col.filled(nl, 0u32);
+        if nl > 0 {
+            let li = ast.local_init.as_slice();
+            thread.par_for_mut(lt_out.as_mut_slice(), fn(j: usize, dst: &mut u32) {
+                *dst = if li[j] == NONE then UNK else li[j];
+            });
+        }
+        return CheckResult.{
+            node_ty: vec.Vec::<u32>.new(),
+            local_ty: lt_out,
+            diags: TypeDiag.new(),
+            rounds: 0,
+        };
     }
 
-    let mut local_ty = vec.Vec::<atomic.U32>.with_capacity(nl);
-    {
-        let li = ast.local_init.as_slice();
-        for j in 0..nl {
-            local_ty.push(atomic.U32.new(if li[j] == NONE then UNK else li[j]));
-        }
-    }
+    let buckets = bucket_by_depth(ast.depth.as_slice());
+    let nb = buckets.num_buckets();
+    let ch = if chunk_size == 0 then 1usize else chunk_size;
+
+    let (nty, lit_rep, top_lit) = init_node_atomics(ast, &*env, ch);
+    let hint = alloc_atomic_u32(n, NONE);
+    let req_tag = alloc_atomic_u32(n, 0);
+    let req_a = alloc_atomic_u32(n, 0);
+    let req_b = alloc_atomic_u32(n, 0);
+    let has_req = alloc_atomic_u32(n, 0);
+    let d_code = alloc_atomic_u32(n, 0);
+    let d_exp = alloc_atomic_u32(n, 0);
+    let d_fnd = alloc_atomic_u32(n, 0);
+    let local_ty = init_local_atomics(ast.local_init.as_slice(), ch);
 
     let max_rounds = n * 4 + nl * 2 + 8;
     let mut rounds: u32 = 0;
@@ -1642,21 +1810,57 @@ pub fn check_chunked(ast: &ExprAst, env: &mut TypeTable, chunk_size: usize) -> C
                 });
             }
             if level_req.load() != 0 {
-                let ord = buckets.ord.as_slice();
-                let nt = nty.as_slice();
-                let rtg = req_tag.as_slice();
-                let ra = req_a.as_slice();
-                let rb = req_b.as_slice();
-                let hr = has_req.as_slice();
-                for idx_k in blo..bhi {
-                    let node = ord[idx_k] as usize;
-                    if hr[node].load() != 0 {
-                        hr[node].store(0);
-                        let new_t = env.intern(rtg[node].load() as% u8, ra[node].load(), rb[node].load());
-                        if nt[node].load() != new_t {
-                            nt[node].store(new_t);
-                            round_changed.store(1);
+                let ord_b = &buckets.ord.as_slice()[blo..bhi];
+                let mut req_flags = col.filled(blen, false);
+                {
+                    let hr = has_req.as_slice();
+                    thread.par_for_mut(req_flags.as_mut_slice(), fn(off_k: usize, dst: &mut bool) {
+                        let node = ord_b[off_k] as usize;
+                        if hr[node].load() != 0 {
+                            hr[node].store(0);
+                            *dst = true;
                         }
+                    });
+                }
+                let req_nodes = select.select(ord_b, req_flags.as_slice());
+                let m = req_nodes.len();
+                if m > 0 {
+                    let mut req_t = col.filled(m, 0u8);
+                    let mut req_a_v = col.filled(m, 0u32);
+                    let mut req_b_v = col.filled(m, 0u32);
+                    {
+                        let rns = req_nodes.as_slice();
+                        let rtg = req_tag.as_slice();
+                        let ra = req_a.as_slice();
+                        let rb = req_b.as_slice();
+                        thread.par_for_mut(req_t.as_mut_slice(), fn(j: usize, dst: &mut u8) {
+                            *dst = rtg[rns[j] as usize].load() as% u8;
+                        });
+                        thread.par_for_mut(req_a_v.as_mut_slice(), fn(j: usize, dst: &mut u32) {
+                            *dst = ra[rns[j] as usize].load();
+                        });
+                        thread.par_for_mut(req_b_v.as_mut_slice(), fn(j: usize, dst: &mut u32) {
+                            *dst = rb[rns[j] as usize].load();
+                        });
+                    }
+                    let resolved = env.intern_batch(req_t.as_slice(), req_a_v.as_slice(), req_b_v.as_slice());
+                    {
+                        let rns = req_nodes.as_slice();
+                        let res_s = resolved.as_slice();
+                        let nt = nty.as_slice();
+                        let nc_req = (m - 1) / ch + 1;
+                        thread.par_for(0, nc_req, fn(c: usize) {
+                            let lo = c * ch;
+                            let hi = if m - lo < ch then m else lo + ch;
+                            for j in lo..hi {
+                                let node = rns[j] as usize;
+                                let new_t = res_s[j];
+                                if nt[node].load() != new_t {
+                                    nt[node].store(new_t);
+                                    round_changed.store(1);
+                                }
+                            }
+                        });
                     }
                 }
             }
@@ -1668,51 +1872,66 @@ pub fn check_chunked(ast: &ExprAst, env: &mut TypeTable, chunk_size: usize) -> C
     run_top_down(&*env, ast, &buckets, ch, nty.as_slice(), hint.as_slice(), lit_rep.as_slice(), top_lit.as_slice(), &dummy);
     run_diag_passes(&*env, ast, ch, nty.as_slice(), hint.as_slice(), lit_rep.as_slice(), top_lit.as_slice(), d_code.as_slice(), d_exp.as_slice(), d_fnd.as_slice());
 
-    let mut out_ty = vec.Vec::<u32>.with_capacity(n);
-    let mut has_diag = vec.Vec::<bool>.with_capacity(n);
+    let mut out_ty = col.filled(n, 0u32);
+    let mut has_diag = col.filled(n, false);
     {
         let nt = nty.as_slice();
         let dc = d_code.as_slice();
-        for i in 0..n {
+        thread.par_for_mut(out_ty.as_mut_slice(), fn(i: usize, dst: &mut u32) {
             let t = nt[i].load();
-            out_ty.push(if is_lit_ty(t) || t == UNK then ERR else t);
-            has_diag.push(dc[i].load() != 0);
-        }
+            *dst = if is_lit_ty(t) || t == UNK then ERR else t;
+        });
+        thread.par_for_mut(has_diag.as_mut_slice(), fn(i: usize, dst: &mut bool) {
+            *dst = dc[i].load() != 0;
+        });
     }
 
-    let mut out_loc = vec.Vec::<u32>.with_capacity(nl);
-    {
+    let mut out_loc = col.filled(nl, 0u32);
+    if nl > 0 {
         let lts = local_ty.as_slice();
-        for j in 0..nl {
+        thread.par_for_mut(out_loc.as_mut_slice(), fn(j: usize, dst: &mut u32) {
             let t = lts[j].load();
-            out_loc.push(if is_lit_ty(t) || t == UNK then ERR else t);
-        }
+            *dst = if is_lit_ty(t) || t == UNK then ERR else t;
+        });
     }
 
     let diag_ids = select.indices(has_diag.as_slice());
-    let mut raw_diags = TypeDiag.new();
-    {
+    let nd = diag_ids.len();
+    let mut sorted_diags = TypeDiag.new();
+    if nd != 0 {
         let dis = diag_ids.as_slice();
-        let fs = ast.file.as_slice();
-        let os = ast.off.as_slice();
-        let dc = d_code.as_slice();
-        let de = d_exp.as_slice();
-        let df = d_fnd.as_slice();
-        for k in 0..dis.len() {
-            let i = dis[k] as usize;
-            raw_diags.code.push(dc[i].load() as% u16);
-            raw_diags.file.push(fs[i]);
-            raw_diags.off.push(os[i]);
-            raw_diags.node.push(dis[k]);
-            raw_diags.expected.push(de[i].load());
-            raw_diags.found.push(df[i].load());
+        let mut code = col.filled(nd, 0u16);
+        let mut expected = col.filled(nd, 0u32);
+        let mut found = col.filled(nd, 0u32);
+        {
+            let dc = d_code.as_slice();
+            let de = d_exp.as_slice();
+            let df = d_fnd.as_slice();
+            thread.par_for_mut(code.as_mut_slice(), fn(k: usize, dst: &mut u16) {
+                *dst = dc[dis[k] as usize].load() as% u16;
+            });
+            thread.par_for_mut(expected.as_mut_slice(), fn(k: usize, dst: &mut u32) {
+                *dst = de[dis[k] as usize].load();
+            });
+            thread.par_for_mut(found.as_mut_slice(), fn(k: usize, dst: &mut u32) {
+                *dst = df[dis[k] as usize].load();
+            });
         }
+        let raw_diags = TypeDiag.{
+            code: code,
+            file: perm.gather(ast.file.as_slice(), dis),
+            off: perm.gather(ast.off.as_slice(), dis),
+            node: diag_ids,
+            expected: expected,
+            found: found,
+        };
+        sorted_diags = sort_type_diags(&raw_diags);
     }
 
     return CheckResult.{
         node_ty: out_ty,
         local_ty: out_loc,
-        diags: sort_type_diags(&raw_diags),
+        diags: sorted_diags,
         rounds: rounds,
     };
 }

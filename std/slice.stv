@@ -36,10 +36,10 @@
 // 128-bit loop (a call from the method would cost the short slices; float sum and dot call
 // their `_` arm, whose call costs little next to its 32-lane fold). No signature names a vector
 // width, and every loop gives the same results:
-// - Int sums wrap lane-wise and keep the running prefix sum in every lane (`scan_add_wrap`); a
-//   lane whose prefix overflowed sets a flag (the loops outside the method return None then). A
-//   set flag only sends the sum to the method's sequential loop, which traps at the overflowing
-//   element. Widths therefore never change a result.
+// - Unsigned int sums accumulate lane-wise with wrap detection (`next < acc`) and widen into a
+//   checked reduction; signed int sums keep the running prefix sum (`scan_add_wrap`). An overflow
+//   flag sends the sum to the method's sequential loop, which traps at the overflowing element.
+//   Widths therefore never change a result.
 // - Float sum and dot follow the logical-lane rule (LANG.md §4 Float semantics): term i (the
 //   element, or for dot the product) adds into lane i % L of L lanes that start at -0.0, L = 32
 //   for f32 and 16 for f64 (1024 bits: eight 128-bit, four 256-bit or two 512-bit vectors), then
@@ -66,6 +66,8 @@ const LONG_B8: usize = 1024;
 const LONG_B16: usize = 512;
 const LONG_B32: usize = 128;
 const LONG_B64: usize = 64;
+
+static HI_BITS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
 
 // The block of the two-level float sum and dot (file head), in elements: slices of at most this
 // many elements are one block, summed by the one-level rule alone.
@@ -97,24 +99,39 @@ fn some_at(i: usize, bits: u64) -> Option<usize> {
 
 fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
     let n = a.len();
+    if b.len() != n { return false; }
+    if n < 16 {
+        for i in 0..n {
+            if a[i] != b[i] { return false; }
+        }
+        return true;
+    }
     let mut i: usize = 0;
     while i + 16 <= n {
         if (u8x16.load(a, i) != u8x16.load(b, i)).to_bits() != 0 { return false; }
         i = i + 16;
     }
-    let m = mask8x16.first_n(n - i);
-    return ((u8x16.load_masked(a, i, m) != u8x16.load_masked(b, i, m)) & m).to_bits() == 0;
+    if i < n {
+        let t = n - 16;
+        return (u8x16.load(a, t) != u8x16.load(b, t)).to_bits() == 0;
+    }
+    return true;
 }
 
 fn bytes_eq_v3(a: &[u8], b: &[u8]) -> bool needs(avx2) {
     let n = a.len();
+    if b.len() != n { return false; }
+    if n < 32 { return bytes_eq(a, b); }
     let mut i: usize = 0;
     while i + 32 <= n {
         if (u8x32.load(a, i) != u8x32.load(b, i)).to_bits() != 0 { return false; }
         i = i + 32;
     }
-    let m = mask8x32.first_n(n - i);
-    return ((u8x32.load_masked(a, i, m) != u8x32.load_masked(b, i, m)) & m).to_bits() == 0;
+    if i < n {
+        let t = n - 32;
+        return (u8x32.load(a, t) != u8x32.load(b, t)).to_bits() == 0;
+    }
+    return true;
 }
 
 // bytes_eq, bytes_eq_v3: a.len() == b.len().
@@ -122,16 +139,25 @@ dispatch fn bytes_eq_cpu(a: &[u8], b: &[u8]) -> bool { avx2 => bytes_eq_v3, _ =>
 
 // a == b as bytes, for every int and bool slice.
 fn bytes_eq_any(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() { return false; }
-    if a.len() >= LONG_B8 { return bytes_eq_cpu(a, b); }
     let n = a.len();
+    if n != b.len() { return false; }
+    if n < 16 {
+        for i in 0..n {
+            if a[i] != b[i] { return false; }
+        }
+        return true;
+    }
+    if n >= LONG_B8 { return bytes_eq_cpu(a, b); }
     let mut i: usize = 0;
     while i + 16 <= n {
         if (u8x16.load(a, i) != u8x16.load(b, i)).to_bits() != 0 { return false; }
         i = i + 16;
     }
-    let m = mask8x16.first_n(n - i);
-    return ((u8x16.load_masked(a, i, m) != u8x16.load_masked(b, i, m)) & m).to_bits() == 0;
+    if i < n {
+        let t = n - 16;
+        return (u8x16.load(a, t) != u8x16.load(b, t)).to_bits() == 0;
+    }
+    return true;
 }
 
 fn copy_lanes(s: &[u8], d: &mut [u8]) {
@@ -204,36 +230,144 @@ fn copy_raw(dst: *mut u8, src: *const u8, len: usize) {
     u8x16.load_masked(s, i, m).store_masked(d, i, m);
 }
 
+fn find_any_short(xs: &[u8], set: &[u8]) -> Option<usize> {
+    let n = xs.len();
+    let m = set.len();
+    if n == 0 || m == 0 { return Option.None; }
+    if m <= 4 {
+        for i in 0..n {
+            let b = xs[i];
+            for j in 0..m {
+                if b == set[j] { return Option.Some(i); }
+            }
+        }
+        return Option.None;
+    }
+    let mut bm: [u64; 4] = [0u64; 4];
+    for j in 0..m {
+        let c = set[j] as u64;
+        let idx = (c >> 6) as usize;
+        bm[idx] = bm[idx] | (1u64 << (c & 63));
+    }
+    for i in 0..n {
+        let c = xs[i] as u64;
+        let idx = (c >> 6) as usize;
+        if (bm[idx] & (1u64 << (c & 63))) != 0 { return Option.Some(i); }
+    }
+    return Option.None;
+}
+
+fn nibble_luts(set: &[u8]) -> (u8x16, u8x16) {
+    let mut t0: [u8; 16] = [0; 16];
+    let mut t1: [u8; 16] = [0; 16];
+    for j in 0..set.len() {
+        let c = set[j];
+        let lo = (c & 15) as usize;
+        let bit = 1u8 << ((c >> 4) & 7);
+        if c < 0x80 {
+            t0[lo] = t0[lo] | bit;
+        } else {
+            t1[lo] = t1[lo] | bit;
+        }
+    }
+    return (u8x16.load(&t0[0..16], 0), u8x16.load(&t1[0..16], 0));
+}
+
 fn find_any_byte(xs: &[u8], set: &[u8]) -> Option<usize> {
+    if set.len() == 0 { return Option.None; }
+    if set.len() == 1 { return find_u8(xs, set[0]); }
+    let n = xs.len();
+    if n < 16 { return find_any_short(xs, set); }
+    let (lo0, lo1) = nibble_luts(set);
+    let hi_bits = u8x16.load(&HI_BITS[0..16], 0);
+    let m8f = u8x16.splat(0x8F);
+    let m80 = u8x16.splat(0x80);
+    let z = u8x16.splat(0);
     let mut i: usize = 0;
-    for v: u8x16 in xs {
-        let mut hit = mask8x16.none();
-        for j in 0..set.len() { hit = hit | (v == u8x16.splat(set[j])); }
-        let b = hit.to_bits();
+    while i + 16 <= n {
+        let v = u8x16.load(xs, i);
+        let v8f = v & m8f;
+        let hit = (lo0.lookup(v8f) | lo1.lookup(v8f ^ m80)) & hi_bits.lookup(v >> 4);
+        let b = (hit != z).to_bits();
         if b != 0 { return some_at(i, b as u64); }
         i = i + 16;
-    } tail masked (v, m) {
-        let mut hit = mask8x16.none();
-        for j in 0..set.len() { hit = hit | (v == u8x16.splat(set[j])); }
-        let b = (hit & m).to_bits();
-        if b != 0 { return some_at(i, b as u64); }
+    }
+    if i < n {
+        let t = n - 16;
+        let v = u8x16.load(xs, t);
+        let v8f = v & m8f;
+        let hit = (lo0.lookup(v8f) | lo1.lookup(v8f ^ m80)) & hi_bits.lookup(v >> 4);
+        let b = (hit != z).to_bits();
+        if b != 0 { return some_at(t, b as u64); }
     }
     return Option.None;
 }
 
 fn find_any_byte_v3(xs: &[u8], set: &[u8]) -> Option<usize> needs(avx2) {
+    if set.len() == 0 { return Option.None; }
+    if set.len() == 1 { return find_u8_v3(xs, set[0]); }
+    let n = xs.len();
+    if n < 32 { return find_any_byte(xs, set); }
+    if set.len() <= 3 {
+        let mut i: usize = 0;
+        if set.len() == 2 {
+            let k0 = u8x32.splat(set[0]);
+            let k1 = u8x32.splat(set[1]);
+            while i + 32 <= n {
+                let v = u8x32.load(xs, i);
+                let b = ((v == k0) | (v == k1)).to_bits();
+                if b != 0 { return some_at(i, b as u64); }
+                i = i + 32;
+            }
+            if i < n {
+                let t = n - 32;
+                let v = u8x32.load(xs, t);
+                let b = ((v == k0) | (v == k1)).to_bits();
+                if b != 0 { return some_at(t, b as u64); }
+            }
+        } else {
+            let k0 = u8x32.splat(set[0]);
+            let k1 = u8x32.splat(set[1]);
+            let k2 = u8x32.splat(set[2]);
+            while i + 32 <= n {
+                let v = u8x32.load(xs, i);
+                let b = ((v == k0) | (v == k1) | (v == k2)).to_bits();
+                if b != 0 { return some_at(i, b as u64); }
+                i = i + 32;
+            }
+            if i < n {
+                let t = n - 32;
+                let v = u8x32.load(xs, t);
+                let b = ((v == k0) | (v == k1) | (v == k2)).to_bits();
+                if b != 0 { return some_at(t, b as u64); }
+            }
+        }
+        return Option.None;
+    }
+    let (lo0_16, lo1_16) = nibble_luts(set);
+    let lo0 = u8x32.join(lo0_16, lo0_16);
+    let lo1 = u8x32.join(lo1_16, lo1_16);
+    let hi16 = u8x16.load(&HI_BITS[0..16], 0);
+    let hi_bits = u8x32.join(hi16, hi16);
+    let m8f = u8x32.splat(0x8F);
+    let m80 = u8x32.splat(0x80);
+    let z = u8x32.splat(0);
     let mut i: usize = 0;
-    for v: u8x32 in xs {
-        let mut hit = mask8x32.none();
-        for j in 0..set.len() { hit = hit | (v == u8x32.splat(set[j])); }
-        let b = hit.to_bits();
+    while i + 32 <= n {
+        let v = u8x32.load(xs, i);
+        let v8f = v & m8f;
+        let hit = (lo0.lookup(v8f) | lo1.lookup(v8f ^ m80)) & hi_bits.lookup(v >> 4);
+        let b = (hit != z).to_bits();
         if b != 0 { return some_at(i, b as u64); }
         i = i + 32;
-    } tail masked (v, m) {
-        let mut hit = mask8x32.none();
-        for j in 0..set.len() { hit = hit | (v == u8x32.splat(set[j])); }
-        let b = (hit & m).to_bits();
-        if b != 0 { return some_at(i, b as u64); }
+    }
+    if i < n {
+        let t = n - 32;
+        let v = u8x32.load(xs, t);
+        let v8f = v & m8f;
+        let hit = (lo0.lookup(v8f) | lo1.lookup(v8f ^ m80)) & hi_bits.lookup(v >> 4);
+        let b = (hit != z).to_bits();
+        if b != 0 { return some_at(t, b as u64); }
     }
     return Option.None;
 }
@@ -241,35 +375,52 @@ fn find_any_byte_v3(xs: &[u8], set: &[u8]) -> Option<usize> needs(avx2) {
 dispatch fn find_any_byte_cpu(xs: &[u8], set: &[u8]) -> Option<usize> { avx2 => find_any_byte_v3, _ => find_any_byte, }
 
 fn sum_u8(xs: &[u8]) -> Option<u8> {
-    let mut s = u8x16.splat(0);
+    let n = xs.len();
+    let mut acc = u8x16.splat(0);
     let mut bad = mask8x16.none();
-    for v: u8x16 in xs {
-        let p = s +% v.scan_add_wrap();
-        bad = bad | (p < (p -% v));
-        s = p.permute::<[15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15]>();
-    } tail masked (v, m) {
-        let p = s +% v.scan_add_wrap();
-        bad = bad | (p < (p -% v));
-        s = p.permute::<[15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15]>();
+    let mut i: usize = 0;
+    while i + 16 <= n {
+        let v = u8x16.load(xs, i);
+        let next = acc +% v;
+        bad = bad | (next < acc);
+        acc = next;
+        i = i + 16;
     }
-    if bad.to_bits() != 0 { return Option.None; }
-    return Option.Some(s.reduce_max());
+    let s16 = acc.widen_lo() +% acc.widen_hi();
+    let s32 = s16.widen_lo() +% s16.widen_hi();
+    let mut total = s32.reduce_add_wrap();
+    if bad.to_bits() != 0 || total > 255 { return Option.None; }
+    while i < n {
+        total = total + (xs[i] as u32);
+        if total > 255 { return Option.None; }
+        i = i + 1;
+    }
+    return Option.Some(total as% u8);
 }
 
 fn sum_u8_v3(xs: &[u8]) -> Option<u8> needs(avx2) {
-    let mut s = u8x32.splat(0);
+    let n = xs.len();
+    let mut acc = u8x32.splat(0);
     let mut bad = mask8x32.none();
-    for v: u8x32 in xs {
-        let p = s +% v.scan_add_wrap();
-        bad = bad | (p < (p -% v));
-        s = p.permute::<[31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31]>();
-    } tail masked (v, m) {
-        let p = s +% v.scan_add_wrap();
-        bad = bad | (p < (p -% v));
-        s = p.permute::<[31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31]>();
+    let mut i: usize = 0;
+    while i + 32 <= n {
+        let v = u8x32.load(xs, i);
+        let next = acc +% v;
+        bad = bad | (next < acc);
+        acc = next;
+        i = i + 32;
     }
-    if bad.to_bits() != 0 { return Option.None; }
-    return Option.Some(s.reduce_max());
+    let (lo, hi) = acc.split();
+    let s16 = (lo.widen_lo() +% lo.widen_hi()) +% (hi.widen_lo() +% hi.widen_hi());
+    let s32 = s16.widen_lo() +% s16.widen_hi();
+    let mut total = s32.reduce_add_wrap();
+    if bad.to_bits() != 0 || total > 255 { return Option.None; }
+    while i < n {
+        total = total + (xs[i] as u32);
+        if total > 255 { return Option.None; }
+        i = i + 1;
+    }
+    return Option.Some(total as% u8);
 }
 
 dispatch fn sum_u8_cpu(xs: &[u8]) -> Option<u8> { avx2 => sum_u8_v3, _ => sum_u8, }
@@ -303,29 +454,42 @@ fn max_u8_v3(xs: &[u8]) -> u8 needs(avx2) {
 dispatch fn max_u8_cpu(xs: &[u8]) -> u8 { avx2 => max_u8_v3, _ => max_u8, }
 
 fn find_u8(xs: &[u8], x: u8) -> Option<usize> {
+    let n = xs.len();
+    if n < 16 {
+        for i in 0..n {
+            if xs[i] == x { return Option.Some(i); }
+        }
+        return Option.None;
+    }
     let k = u8x16.splat(x);
     let mut i: usize = 0;
-    for v: u8x16 in xs {
-        let b = (v == k).to_bits();
+    while i + 16 <= n {
+        let b = (u8x16.load(xs, i) == k).to_bits();
         if b != 0 { return some_at(i, b as u64); }
         i = i + 16;
-    } tail masked (v, m) {
-        let b = ((v == k) & m).to_bits();
-        if b != 0 { return some_at(i, b as u64); }
+    }
+    if i < n {
+        let t = n - 16;
+        let b = (u8x16.load(xs, t) == k).to_bits();
+        if b != 0 { return some_at(t, b as u64); }
     }
     return Option.None;
 }
 
 fn find_u8_v3(xs: &[u8], x: u8) -> Option<usize> needs(avx2) {
+    let n = xs.len();
+    if n < 32 { return find_u8(xs, x); }
     let k = u8x32.splat(x);
     let mut i: usize = 0;
-    for v: u8x32 in xs {
-        let b = (v == k).to_bits();
+    while i + 32 <= n {
+        let b = (u8x32.load(xs, i) == k).to_bits();
         if b != 0 { return some_at(i, b as u64); }
         i = i + 32;
-    } tail masked (v, m) {
-        let b = ((v == k) & m).to_bits();
-        if b != 0 { return some_at(i, b as u64); }
+    }
+    if i < n {
+        let t = n - 32;
+        let b = (u8x32.load(xs, t) == k).to_bits();
+        if b != 0 { return some_at(t, b as u64); }
     }
     return Option.None;
 }
@@ -333,40 +497,79 @@ fn find_u8_v3(xs: &[u8], x: u8) -> Option<usize> needs(avx2) {
 dispatch fn find_u8_cpu(xs: &[u8], x: u8) -> Option<usize> { avx2 => find_u8_v3, _ => find_u8, }
 
 fn fill_u8(xs: &mut [u8], x: u8) {
+    let n = xs.len();
+    if n < 16 {
+        for i in 0..n { xs[i] = x; }
+        return;
+    }
     let k = u8x16.splat(x);
-    for v: &mut u8x16 in xs { *v = k; } tail masked (v, m) { *v = k; }
+    let mut i: usize = 0;
+    while i + 16 <= n {
+        k.store(xs, i);
+        i = i + 16;
+    }
+    if i < n {
+        k.store(xs, n - 16);
+    }
 }
 
 fn fill_u8_v3(xs: &mut [u8], x: u8) needs(avx2) {
+    let n = xs.len();
+    if n < 32 {
+        fill_u8(xs, x);
+        return;
+    }
     let k = u8x32.splat(x);
-    for v: &mut u8x32 in xs { *v = k; } tail masked (v, m) { *v = k; }
+    let mut i: usize = 0;
+    while i + 32 <= n {
+        k.store(xs, i);
+        i = i + 32;
+    }
+    if i < n {
+        k.store(xs, n - 32);
+    }
 }
 
 dispatch fn fill_u8_cpu(xs: &mut [u8], x: u8) { avx2 => fill_u8_v3, _ => fill_u8, }
 
 impl [u8] {
     pub fn sum(&self) -> u8 {
-        if self.len() >= LONG_B8 {
+        let n = self.len();
+        if n < 16 {
+            let mut t: u8 = 0;
+            for i in 0..n { t = t + self[i]; }
+            return t;
+        }
+        if n >= LONG_B8 {
             match sum_u8_cpu(self) {
                 Option.Some(s) => { return s; }
                 Option.None => {}
             }
         } else {
-            let mut s = u8x16.splat(0);
+            let mut acc = u8x16.splat(0);
             let mut bad = mask8x16.none();
-            for v: u8x16 in self {
-                let p = s +% v.scan_add_wrap();
-                bad = bad | (p < (p -% v));
-                s = p.permute::<[15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15]>();
-            } tail masked (v, m) {
-                let p = s +% v.scan_add_wrap();
-                bad = bad | (p < (p -% v));
-                s = p.permute::<[15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15]>();
+            let mut i: usize = 0;
+            while i + 16 <= n {
+                let v = u8x16.load(self, i);
+                let next = acc +% v;
+                bad = bad | (next < acc);
+                acc = next;
+                i = i + 16;
             }
-            if bad.to_bits() == 0 { return s.reduce_max(); }
+            let s16 = acc.widen_lo() +% acc.widen_hi();
+            let s32 = s16.widen_lo() +% s16.widen_hi();
+            let total = s32.reduce_add_wrap();
+            if bad.to_bits() == 0 && total <= 255 {
+                let mut t = total as% u8;
+                while i < n {
+                    t = t + self[i];
+                    i = i + 1;
+                }
+                return t;
+            }
         }
         let mut t: u8 = 0;
-        for i in 0..self.len() { t = t + self[i]; }
+        for i in 0..n { t = t + self[i]; }
         return t;
     }
 
@@ -387,16 +590,25 @@ impl [u8] {
     }
 
     pub fn find(&self, x: u8) -> Option<usize> {
-        if self.len() >= LONG_B8 { return find_u8_cpu(self, x); }
+        let n = self.len();
+        if n < 16 {
+            for i in 0..n {
+                if self[i] == x { return Option.Some(i); }
+            }
+            return Option.None;
+        }
+        if n >= LONG_B8 { return find_u8_cpu(self, x); }
         let k = u8x16.splat(x);
         let mut i: usize = 0;
-        for v: u8x16 in self {
-            let b = (v == k).to_bits();
+        while i + 16 <= n {
+            let b = (u8x16.load(self, i) == k).to_bits();
             if b != 0 { return some_at(i, b as u64); }
             i = i + 16;
-        } tail masked (v, m) {
-            let b = ((v == k) & m).to_bits();
-            if b != 0 { return some_at(i, b as u64); }
+        }
+        if i < n {
+            let t = n - 16;
+            let b = (u8x16.load(self, t) == k).to_bits();
+            if b != 0 { return some_at(t, b as u64); }
         }
         return Option.None;
     }
@@ -407,20 +619,7 @@ impl [u8] {
 
     pub fn find_any_byte(&self, set: &[u8]) -> Option<usize> {
         if self.len() >= LONG_B8 { return find_any_byte_cpu(self, set); }
-        let mut i: usize = 0;
-        for v: u8x16 in self {
-            let mut hit = mask8x16.none();
-            for j in 0..set.len() { hit = hit | (v == u8x16.splat(set[j])); }
-            let b = hit.to_bits();
-            if b != 0 { return some_at(i, b as u64); }
-            i = i + 16;
-        } tail masked (v, m) {
-            let mut hit = mask8x16.none();
-            for j in 0..set.len() { hit = hit | (v == u8x16.splat(set[j])); }
-            let b = (hit & m).to_bits();
-            if b != 0 { return some_at(i, b as u64); }
-        }
-        return Option.None;
+        return find_any_byte(self, set);
     }
 
     pub fn eq(&self, other: &[u8]) -> bool {
@@ -428,12 +627,24 @@ impl [u8] {
     }
 
     pub fn fill(&mut self, x: u8) {
-        if self.len() >= LONG_B8 {
+        let n = self.len();
+        if n < 16 {
+            for i in 0..n { self[i] = x; }
+            return;
+        }
+        if n >= LONG_B8 {
             fill_u8_cpu(self, x);
             return;
         }
         let k = u8x16.splat(x);
-        for v: &mut u8x16 in self { *v = k; } tail masked (v, m) { *v = k; }
+        let mut i: usize = 0;
+        while i + 16 <= n {
+            k.store(self, i);
+            i = i + 16;
+        }
+        if i < n {
+            k.store(self, n - 16);
+        }
     }
 
     pub fn starts_with(&self, prefix: &[u8]) -> bool {
@@ -477,35 +688,49 @@ impl [u8] {
 }
 
 fn sum_u16(xs: &[u16]) -> Option<u16> {
-    let mut s = u16x8.splat(0);
+    let n = xs.len();
+    let mut acc = u16x8.splat(0);
     let mut bad = mask16x8.none();
-    for v: u16x8 in xs {
-        let p = s +% v.scan_add_wrap();
-        bad = bad | (p < (p -% v));
-        s = p.permute::<[7, 7, 7, 7, 7, 7, 7, 7]>();
-    } tail masked (v, m) {
-        let p = s +% v.scan_add_wrap();
-        bad = bad | (p < (p -% v));
-        s = p.permute::<[7, 7, 7, 7, 7, 7, 7, 7]>();
+    let mut i: usize = 0;
+    while i + 8 <= n {
+        let v = u16x8.load(xs, i);
+        let next = acc +% v;
+        bad = bad | (next < acc);
+        acc = next;
+        i = i + 8;
     }
-    if bad.to_bits() != 0 { return Option.None; }
-    return Option.Some(s.reduce_max());
+    let s32 = acc.widen_lo() +% acc.widen_hi();
+    let mut total = s32.reduce_add_wrap();
+    if bad.to_bits() != 0 || total > 65535 { return Option.None; }
+    while i < n {
+        total = total + (xs[i] as u32);
+        if total > 65535 { return Option.None; }
+        i = i + 1;
+    }
+    return Option.Some(total as% u16);
 }
 
 fn sum_u16_v3(xs: &[u16]) -> Option<u16> needs(avx2) {
-    let mut s = u16x16.splat(0);
+    let n = xs.len();
+    let mut acc = u16x16.splat(0);
     let mut bad = mask16x16.none();
-    for v: u16x16 in xs {
-        let p = s +% v.scan_add_wrap();
-        bad = bad | (p < (p -% v));
-        s = p.permute::<[15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15]>();
-    } tail masked (v, m) {
-        let p = s +% v.scan_add_wrap();
-        bad = bad | (p < (p -% v));
-        s = p.permute::<[15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15]>();
+    let mut i: usize = 0;
+    while i + 16 <= n {
+        let v = u16x16.load(xs, i);
+        let next = acc +% v;
+        bad = bad | (next < acc);
+        acc = next;
+        i = i + 16;
     }
-    if bad.to_bits() != 0 { return Option.None; }
-    return Option.Some(s.reduce_max());
+    let s32 = acc.widen_lo() +% acc.widen_hi();
+    let mut total = s32.reduce_add_wrap();
+    if bad.to_bits() != 0 || total > 65535 { return Option.None; }
+    while i < n {
+        total = total + (xs[i] as u32);
+        if total > 65535 { return Option.None; }
+        i = i + 1;
+    }
+    return Option.Some(total as% u16);
 }
 
 dispatch fn sum_u16_cpu(xs: &[u16]) -> Option<u16> { avx2 => sum_u16_v3, _ => sum_u16, }
@@ -582,27 +807,41 @@ dispatch fn fill_u16_cpu(xs: &mut [u16], x: u16) { avx2 => fill_u16_v3, _ => fil
 
 impl [u16] {
     pub fn sum(&self) -> u16 {
-        if self.len() >= LONG_B16 {
+        let n = self.len();
+        if n < 8 {
+            let mut t: u16 = 0;
+            for i in 0..n { t = t + self[i]; }
+            return t;
+        }
+        if n >= LONG_B16 {
             match sum_u16_cpu(self) {
                 Option.Some(s) => { return s; }
                 Option.None => {}
             }
         } else {
-            let mut s = u16x8.splat(0);
+            let mut acc = u16x8.splat(0);
             let mut bad = mask16x8.none();
-            for v: u16x8 in self {
-                let p = s +% v.scan_add_wrap();
-                bad = bad | (p < (p -% v));
-                s = p.permute::<[7, 7, 7, 7, 7, 7, 7, 7]>();
-            } tail masked (v, m) {
-                let p = s +% v.scan_add_wrap();
-                bad = bad | (p < (p -% v));
-                s = p.permute::<[7, 7, 7, 7, 7, 7, 7, 7]>();
+            let mut i: usize = 0;
+            while i + 8 <= n {
+                let v = u16x8.load(self, i);
+                let next = acc +% v;
+                bad = bad | (next < acc);
+                acc = next;
+                i = i + 8;
             }
-            if bad.to_bits() == 0 { return s.reduce_max(); }
+            let s32 = acc.widen_lo() +% acc.widen_hi();
+            let total = s32.reduce_add_wrap();
+            if bad.to_bits() == 0 && total <= 65535 {
+                let mut t = total as% u16;
+                while i < n {
+                    t = t + self[i];
+                    i = i + 1;
+                }
+                return t;
+            }
         }
         let mut t: u16 = 0;
-        for i in 0..self.len() { t = t + self[i]; }
+        for i in 0..n { t = t + self[i]; }
         return t;
     }
 
@@ -652,35 +891,49 @@ impl [u16] {
 }
 
 fn sum_u32(xs: &[u32]) -> Option<u32> {
-    let mut s = u32x4.splat(0);
+    let n = xs.len();
+    let mut acc = u32x4.splat(0);
     let mut bad = mask32x4.none();
-    for v: u32x4 in xs {
-        let p = s +% v.scan_add_wrap();
-        bad = bad | (p < (p -% v));
-        s = p.permute::<[3, 3, 3, 3]>();
-    } tail masked (v, m) {
-        let p = s +% v.scan_add_wrap();
-        bad = bad | (p < (p -% v));
-        s = p.permute::<[3, 3, 3, 3]>();
+    let mut i: usize = 0;
+    while i + 4 <= n {
+        let v = u32x4.load(xs, i);
+        let next = acc +% v;
+        bad = bad | (next < acc);
+        acc = next;
+        i = i + 4;
     }
-    if bad.to_bits() != 0 { return Option.None; }
-    return Option.Some(s.reduce_max());
+    let s64 = acc.widen_lo() +% acc.widen_hi();
+    let mut total = s64.reduce_add_wrap();
+    if bad.to_bits() != 0 || total > 0xffff_ffff { return Option.None; }
+    while i < n {
+        total = total + (xs[i] as u64);
+        if total > 0xffff_ffff { return Option.None; }
+        i = i + 1;
+    }
+    return Option.Some(total as% u32);
 }
 
 fn sum_u32_v3(xs: &[u32]) -> Option<u32> needs(avx2) {
-    let mut s = u32x8.splat(0);
+    let n = xs.len();
+    let mut acc = u32x8.splat(0);
     let mut bad = mask32x8.none();
-    for v: u32x8 in xs {
-        let p = s +% v.scan_add_wrap();
-        bad = bad | (p < (p -% v));
-        s = p.permute::<[7, 7, 7, 7, 7, 7, 7, 7]>();
-    } tail masked (v, m) {
-        let p = s +% v.scan_add_wrap();
-        bad = bad | (p < (p -% v));
-        s = p.permute::<[7, 7, 7, 7, 7, 7, 7, 7]>();
+    let mut i: usize = 0;
+    while i + 8 <= n {
+        let v = u32x8.load(xs, i);
+        let next = acc +% v;
+        bad = bad | (next < acc);
+        acc = next;
+        i = i + 8;
     }
-    if bad.to_bits() != 0 { return Option.None; }
-    return Option.Some(s.reduce_max());
+    let s64 = acc.widen_lo() +% acc.widen_hi();
+    let mut total = s64.reduce_add_wrap();
+    if bad.to_bits() != 0 || total > 0xffff_ffff { return Option.None; }
+    while i < n {
+        total = total + (xs[i] as u64);
+        if total > 0xffff_ffff { return Option.None; }
+        i = i + 1;
+    }
+    return Option.Some(total as% u32);
 }
 
 dispatch fn sum_u32_cpu(xs: &[u32]) -> Option<u32> { avx2 => sum_u32_v3, _ => sum_u32, }
@@ -757,27 +1010,41 @@ dispatch fn fill_u32_cpu(xs: &mut [u32], x: u32) { avx2 => fill_u32_v3, _ => fil
 
 impl [u32] {
     pub fn sum(&self) -> u32 {
-        if self.len() >= LONG_B32 {
+        let n = self.len();
+        if n < 4 {
+            let mut t: u32 = 0;
+            for i in 0..n { t = t + self[i]; }
+            return t;
+        }
+        if n >= LONG_B32 {
             match sum_u32_cpu(self) {
                 Option.Some(s) => { return s; }
                 Option.None => {}
             }
         } else {
-            let mut s = u32x4.splat(0);
+            let mut acc = u32x4.splat(0);
             let mut bad = mask32x4.none();
-            for v: u32x4 in self {
-                let p = s +% v.scan_add_wrap();
-                bad = bad | (p < (p -% v));
-                s = p.permute::<[3, 3, 3, 3]>();
-            } tail masked (v, m) {
-                let p = s +% v.scan_add_wrap();
-                bad = bad | (p < (p -% v));
-                s = p.permute::<[3, 3, 3, 3]>();
+            let mut i: usize = 0;
+            while i + 4 <= n {
+                let v = u32x4.load(self, i);
+                let next = acc +% v;
+                bad = bad | (next < acc);
+                acc = next;
+                i = i + 4;
             }
-            if bad.to_bits() == 0 { return s.reduce_max(); }
+            let s64 = acc.widen_lo() +% acc.widen_hi();
+            let total = s64.reduce_add_wrap();
+            if bad.to_bits() == 0 && total <= 0xffff_ffff {
+                let mut t = total as% u32;
+                while i < n {
+                    t = t + self[i];
+                    i = i + 1;
+                }
+                return t;
+            }
         }
         let mut t: u32 = 0;
-        for i in 0..self.len() { t = t + self[i]; }
+        for i in 0..n { t = t + self[i]; }
         return t;
     }
 
@@ -827,35 +1094,55 @@ impl [u32] {
 }
 
 fn sum_u64(xs: &[u64]) -> Option<u64> {
-    let mut s = u64x2.splat(0);
+    let n = xs.len();
+    let mut acc = u64x2.splat(0);
     let mut bad = mask64x2.none();
-    for v: u64x2 in xs {
-        let p = s +% v.scan_add_wrap();
-        bad = bad | (p < (p -% v));
-        s = p.permute::<[1, 1]>();
-    } tail masked (v, m) {
-        let p = s +% v.scan_add_wrap();
-        bad = bad | (p < (p -% v));
-        s = p.permute::<[1, 1]>();
+    let mut i: usize = 0;
+    while i + 2 <= n {
+        let v = u64x2.load(xs, i);
+        let next = acc +% v;
+        bad = bad | (next < acc);
+        acc = next;
+        i = i + 2;
     }
+    let sum = acc +% acc.permute::<[1, 0]>();
+    bad = bad | (sum < acc);
     if bad.to_bits() != 0 { return Option.None; }
-    return Option.Some(s.reduce_max());
+    let mut total = sum.reduce_min();
+    while i < n {
+        let next = total +% xs[i];
+        if next < total { return Option.None; }
+        total = next;
+        i = i + 1;
+    }
+    return Option.Some(total);
 }
 
 fn sum_u64_v3(xs: &[u64]) -> Option<u64> needs(avx2) {
-    let mut s = u64x4.splat(0);
+    let n = xs.len();
+    let mut acc = u64x4.splat(0);
     let mut bad = mask64x4.none();
-    for v: u64x4 in xs {
-        let p = s +% v.scan_add_wrap();
-        bad = bad | (p < (p -% v));
-        s = p.permute::<[3, 3, 3, 3]>();
-    } tail masked (v, m) {
-        let p = s +% v.scan_add_wrap();
-        bad = bad | (p < (p -% v));
-        s = p.permute::<[3, 3, 3, 3]>();
+    let mut i: usize = 0;
+    while i + 4 <= n {
+        let v = u64x4.load(xs, i);
+        let next = acc +% v;
+        bad = bad | (next < acc);
+        acc = next;
+        i = i + 4;
     }
+    let p1 = acc +% acc.permute::<[2, 3, 0, 1]>();
+    bad = bad | (p1 < acc);
+    let p2 = p1 +% p1.permute::<[1, 0, 3, 2]>();
+    bad = bad | (p2 < p1);
     if bad.to_bits() != 0 { return Option.None; }
-    return Option.Some(s.reduce_max());
+    let mut total = p2.reduce_min();
+    while i < n {
+        let next = total +% xs[i];
+        if next < total { return Option.None; }
+        total = next;
+        i = i + 1;
+    }
+    return Option.Some(total);
 }
 
 dispatch fn sum_u64_cpu(xs: &[u64]) -> Option<u64> { avx2 => sum_u64_v3, _ => sum_u64, }
@@ -932,27 +1219,41 @@ dispatch fn fill_u64_cpu(xs: &mut [u64], x: u64) { avx2 => fill_u64_v3, _ => fil
 
 impl [u64] {
     pub fn sum(&self) -> u64 {
-        if self.len() >= LONG_B64 {
+        let n = self.len();
+        if n < 2 {
+            let mut t: u64 = 0;
+            for i in 0..n { t = t + self[i]; }
+            return t;
+        }
+        if n >= LONG_B64 {
             match sum_u64_cpu(self) {
                 Option.Some(s) => { return s; }
                 Option.None => {}
             }
         } else {
-            let mut s = u64x2.splat(0);
+            let mut acc = u64x2.splat(0);
             let mut bad = mask64x2.none();
-            for v: u64x2 in self {
-                let p = s +% v.scan_add_wrap();
-                bad = bad | (p < (p -% v));
-                s = p.permute::<[1, 1]>();
-            } tail masked (v, m) {
-                let p = s +% v.scan_add_wrap();
-                bad = bad | (p < (p -% v));
-                s = p.permute::<[1, 1]>();
+            let mut i: usize = 0;
+            while i + 2 <= n {
+                let v = u64x2.load(self, i);
+                let next = acc +% v;
+                bad = bad | (next < acc);
+                acc = next;
+                i = i + 2;
             }
-            if bad.to_bits() == 0 { return s.reduce_max(); }
+            let sum = acc +% acc.permute::<[1, 0]>();
+            bad = bad | (sum < acc);
+            if bad.to_bits() == 0 {
+                let mut t = sum.reduce_min();
+                while i < n {
+                    t = t + self[i];
+                    i = i + 1;
+                }
+                return t;
+            }
         }
         let mut t: u64 = 0;
-        for i in 0..self.len() { t = t + self[i]; }
+        for i in 0..n { t = t + self[i]; }
         return t;
     }
 

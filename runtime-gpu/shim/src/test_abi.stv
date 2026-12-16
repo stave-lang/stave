@@ -1,0 +1,152 @@
+// ABI layout and constant verification for ControlBlock, TimingBlock, ErrorRecord, ReqSlot,
+// ReplySlot, StatWire, and channel opcodes against `contracts/host-channel.md`.
+import mem as chmem;
+import std.debug;
+import std.mem as smem;
+
+test fn abi_struct_sizes_match_contract() {
+    debug.assert(smem.type_size::<chmem.TimingBlock>() == chmem.TIMING_BLOCK_SIZE, "TimingBlock is 128 B");
+    debug.assert(smem.type_size::<chmem.ErrorRecord>() == chmem.ERROR_RECORD_SIZE, "ErrorRecord is 128 B");
+    debug.assert(smem.type_size::<chmem.ControlBlock>() == chmem.CTL_SIZE, "ControlBlock is 384 B");
+    debug.assert(smem.type_size::<chmem.ReqSlot>() == chmem.REQ_SLOT_SIZE, "ReqSlot is 4096 B");
+    debug.assert(smem.type_size::<chmem.ReplySlot>() == chmem.REPLY_SLOT_SIZE, "ReplySlot is 2560 B");
+    debug.assert(smem.type_size::<chmem.StatWire>() == chmem.STAT_WIRE_SIZE, "StatWire is 88 B");
+    debug.assert(smem.type_size::<chmem.LeakEntry>() == chmem.LEAK_ENTRY_SIZE, "LeakEntry is 16 B");
+    debug.assert(smem.type_size::<chmem.LeakReport>() == chmem.LEAK_REPORT_SIZE, "LeakReport is 352 B");
+}
+
+test fn abi_control_block_field_offsets() {
+    let ctl = chmem.ControlBlock.zero();
+    let base = &ctl as *const chmem.ControlBlock as usize;
+    debug.assert((&ctl.stop as *const u32 as usize) - base == 0, "stop @0");
+    debug.assert((&ctl.exit_code as *const i32 as usize) - base == 4, "exit_code @4");
+    debug.assert((&ctl.timings as *const u32 as usize) - base == 8, "timings @8");
+    debug.assert((&ctl.n_slots as *const u32 as usize) - base == 12, "n_slots @12");
+    debug.assert((&ctl.req_slots as *const u64 as usize) - base == 16, "req_slots @16");
+    debug.assert((&ctl.reply_slots as *const u64 as usize) - base == 24, "reply_slots @24");
+    debug.assert((&ctl.heap_base as *const u64 as usize) - base == 32, "heap_base @32");
+    debug.assert((&ctl.heap_mapped as *const u64 as usize) - base == 40, "heap_mapped @40");
+    debug.assert((&ctl.heap_max as *const u64 as usize) - base == 48, "heap_max @48");
+    debug.assert((&ctl.main_t0 as *const u64 as usize) - base == 56, "main_t0 @56");
+    debug.assert((&ctl.clock_offset as *const i64 as usize) - base == 64, "clock_offset @64");
+    debug.assert((&ctl.hw_stack_bytes as *const u32 as usize) - base == 72, "hw_stack_bytes @72");
+    debug.assert((&ctl.flags as *const u32 as usize) - base == 76, "flags @76");
+    debug.assert((&ctl.frame_stack_limit as *const u64 as usize) - base == 80, "frame_stack_limit @80");
+    debug.assert((&ctl.block_r as *const u32 as usize) - base == 88, "block_r @88");
+    debug.assert((&ctl.kernel_shared_bytes as *const u32 as usize) - base == 92, "kernel_shared_bytes @92");
+    debug.assert((&ctl.leak_report_ptr as *const u64 as usize) - base == 96, "leak_report_ptr @96");
+    debug.assert((&ctl.reserved as *const [u64; 3] as usize) - base == 104, "reserved @104");
+    debug.assert((&ctl.timing as *const chmem.TimingBlock as usize) - base == 128, "timing @128");
+    debug.assert((&ctl.error as *const chmem.ErrorRecord as usize) - base == 256, "error @256");
+
+    let tb = &ctl.timing;
+    let tb_base = tb as *const chmem.TimingBlock as usize;
+    debug.assert((&tb.regions as *const u64 as usize) - tb_base == 0, "timing.regions @0");
+    debug.assert((&tb.virtual_grids as *const u64 as usize) - tb_base == 8, "timing.virtual_grids @8");
+    debug.assert((&tb.idle_enter as *const u64 as usize) - tb_base == 16, "timing.idle_enter @16");
+    debug.assert((&tb.idle_leave as *const u64 as usize) - tb_base == 24, "timing.idle_leave @24");
+    debug.assert((&tb.heap_grow_steps as *const u64 as usize) - tb_base == 32, "timing.heap_grow_steps @32");
+    debug.assert((&tb.frame_stack_hw as *const u64 as usize) - tb_base == 40, "timing.frame_stack_hw @40");
+    debug.assert((&tb.reserved as *const [u64; 10] as usize) - tb_base == 48, "timing.reserved @48");
+
+    let er = &ctl.error;
+    let er_base = er as *const chmem.ErrorRecord as usize;
+    debug.assert((&er.status as *const u32 as usize) - er_base == 0, "error.status @0");
+    debug.assert((&er.site_id as *const u32 as usize) - er_base == 4, "error.site_id @4");
+    debug.assert((&er.kind as *const u32 as usize) - er_base == 8, "error.kind @8");
+    debug.assert((&er.pad0 as *const u32 as usize) - er_base == 12, "error.pad0 @12");
+    debug.assert((&er.thread_id as *const u64 as usize) - er_base == 16, "error.thread_id @16");
+    debug.assert((&er.block as *const [u32; 3] as usize) - er_base == 24, "error.block @24");
+    debug.assert((&er.thread as *const [u32; 3] as usize) - er_base == 36, "error.thread @36");
+    debug.assert((&er.operands as *const [u64; 4] as usize) - er_base == 48, "error.operands @48");
+    debug.assert((&er.msg_len as *const u32 as usize) - er_base == 80, "error.msg_len @80");
+    debug.assert((&er.pad1 as *const u32 as usize) - er_base == 84, "error.pad1 @84");
+    debug.assert((&er.msg as *const [u8; chmem.ERR_MSG_CAP] as usize) - er_base == 88, "error.msg @88");
+}
+
+test fn abi_slot_and_stat_field_offsets() {
+    let req = chmem.ReqSlot.{
+        req_seq: 0,
+        opcode: 0,
+        flags: 0,
+        lane_mask: 0,
+        args: [[0u64; 8]; 32],
+        inline_out: [0u8; chmem.INLINE_CAP],
+    };
+    let rb = &req as *const chmem.ReqSlot as usize;
+    debug.assert((&req.req_seq as *const u64 as usize) - rb == 0, "req_seq @0");
+    debug.assert((&req.opcode as *const u16 as usize) - rb == 8, "opcode @8");
+    debug.assert((&req.flags as *const u16 as usize) - rb == 10, "flags @10");
+    debug.assert((&req.lane_mask as *const u32 as usize) - rb == 12, "lane_mask @12");
+    debug.assert((&req.args as *const [[u64; 8]; 32] as usize) - rb == 16, "args @16");
+    debug.assert((&req.inline_out as *const [u8; chmem.INLINE_CAP] as usize) - rb == 2064, "inline_out @2064");
+
+    let rep = chmem.ReplySlot.{
+        reply_seq: 0,
+        pad: 0,
+        results: [[0u64; 2]; 32],
+        inline_in: [0u8; chmem.INLINE_CAP],
+    };
+    let pb = &rep as *const chmem.ReplySlot as usize;
+    debug.assert((&rep.reply_seq as *const u64 as usize) - pb == 0, "reply_seq @0");
+    debug.assert((&rep.pad as *const u64 as usize) - pb == 8, "reply_pad @8");
+    debug.assert((&rep.results as *const [[u64; 2]; 32] as usize) - pb == 16, "results @16");
+    debug.assert((&rep.inline_in as *const [u8; chmem.INLINE_CAP] as usize) - pb == 528, "inline_in @528");
+
+    let lr = chmem.LeakReport.zero();
+    let lb = &lr as *const chmem.LeakReport as usize;
+    debug.assert((&lr.errors as *const u64 as usize) - lb == 0, "leak.errors @0");
+    debug.assert((&lr.leak_count as *const u64 as usize) - lb == 8, "leak.leak_count @8");
+    debug.assert((&lr.leak_bytes as *const u64 as usize) - lb == 16, "leak.leak_bytes @16");
+    debug.assert((&lr.shown as *const u32 as usize) - lb == 24, "leak.shown @24");
+    debug.assert((&lr.entries as *const [chmem.LeakEntry; chmem.MAX_LEAK_ENTRIES] as usize) - lb == 32, "leak.entries @32");
+    let le = &lr.entries[0];
+    let leb = le as *const chmem.LeakEntry as usize;
+    debug.assert((&le.size as *const u64 as usize) - leb == 0, "leak_entry.size @0");
+    debug.assert((&le.site_id as *const u32 as usize) - leb == 8, "leak_entry.site_id @8");
+
+    let st = chmem.StatWire.{
+        dev: 0,
+        ino: 0,
+        mode: 0,
+        nlink: 0,
+        uid: 0,
+        gid: 0,
+        rdev: 0,
+        size: 0,
+        blksize: 0,
+        blocks: 0,
+        atime_ns: 0,
+        mtime_ns: 0,
+        ctime_ns: 0,
+    };
+    let sb = &st as *const chmem.StatWire as usize;
+    debug.assert((&st.dev as *const u64 as usize) - sb == 0, "stat.dev @0");
+    debug.assert((&st.ino as *const u64 as usize) - sb == 8, "stat.ino @8");
+    debug.assert((&st.mode as *const u32 as usize) - sb == 16, "stat.mode @16");
+    debug.assert((&st.nlink as *const u32 as usize) - sb == 20, "stat.nlink @20");
+    debug.assert((&st.uid as *const u32 as usize) - sb == 24, "stat.uid @24");
+    debug.assert((&st.gid as *const u32 as usize) - sb == 28, "stat.gid @28");
+    debug.assert((&st.rdev as *const u64 as usize) - sb == 32, "stat.rdev @32");
+    debug.assert((&st.size as *const i64 as usize) - sb == 40, "stat.size @40");
+    debug.assert((&st.blksize as *const u64 as usize) - sb == 48, "stat.blksize @48");
+    debug.assert((&st.blocks as *const u64 as usize) - sb == 56, "stat.blocks @56");
+    debug.assert((&st.atime_ns as *const i64 as usize) - sb == 64, "stat.atime_ns @64");
+    debug.assert((&st.mtime_ns as *const i64 as usize) - sb == 72, "stat.mtime_ns @72");
+    debug.assert((&st.ctime_ns as *const i64 as usize) - sb == 80, "stat.ctime_ns @80");
+}
+
+test fn abi_channel_opcodes_match_contract() {
+    debug.assert(chmem.OP_WRITE == 1 && chmem.OP_READ == 2 && chmem.OP_PREAD == 3 && chmem.OP_PWRITE == 4, "ops 1..4");
+    debug.assert(chmem.OP_OPEN == 5 && chmem.OP_CLOSE == 6 && chmem.OP_FSTAT == 7 && chmem.OP_LSEEK == 8, "ops 5..8");
+    debug.assert(chmem.OP_GETDENTS == 9 && chmem.OP_UNLINK == 10 && chmem.OP_MKDIR == 11 && chmem.OP_RENAME == 12, "ops 9..12");
+    debug.assert(chmem.OP_FSYNC == 13 && chmem.OP_FDATASYNC == 14 && chmem.OP_FTRUNCATE == 15 && chmem.OP_LOCK == 16, "ops 13..16");
+    debug.assert(chmem.OP_ARGS == 20 && chmem.OP_ENV == 21 && chmem.OP_CLOCK == 22 && chmem.OP_GETRANDOM == 23 && chmem.OP_MEM_INFO == 24, "ops 20..24");
+    debug.assert(chmem.OP_HEAP_GROW == 30 && chmem.OP_HEAP_RELEASE == 31, "ops 30..31");
+    debug.assert(chmem.OP_EXIT == 40 && chmem.OP_PANIC_REPORT == 41 && chmem.OP_PANIC_SINK == 42, "ops 40..42");
+    debug.assert(chmem.OP_LISTEN_UNIX == 50 && chmem.OP_ACCEPT == 51 && chmem.OP_RECV == 52 && chmem.OP_SEND == 53, "ops 50..53");
+    debug.assert(chmem.OP_PEER_UID == 54 && chmem.OP_POLL == 55 && chmem.OP_PTX_COMPILE == 60, "ops 54,55,60");
+    debug.assert(chmem.REQ_FLAG_INLINE == 1, "REQ_FLAG_INLINE bit 0");
+    debug.assert(chmem.REQ_FLAG_PANIC_TRACE == 2 && chmem.REQ_FLAG_PANIC_MSG == 4, "panic flags off bit 0");
+    debug.assert(chmem.ERR_MSG_CAP == 40, "ERR_MSG_CAP is 40");
+}

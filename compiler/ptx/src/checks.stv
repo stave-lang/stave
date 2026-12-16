@@ -29,6 +29,14 @@ pub const CK_OVERFLOW: u32 = 1;
 pub const CK_DIVZERO: u32 = 2;
 pub const CK_SHIFT: u32 = 3;
 
+pub const PK_ASSERT: u32 = 3;
+pub const PK_OUT_OF_MEMORY: u32 = 4;
+pub const PK_STACK_OVERFLOW: u32 = 5;
+pub const PK_UNWRAP: u32 = 6;
+pub const PK_UNSUPPORTED_CPU: u32 = 7;
+pub const PK_DEADLOCK: u32 = 8;
+pub const PK_CONTRACT: u32 = 9;
+
 const SITE_MAX: u32 = 0x003f_ffff;
 const ONES: u64 = 0xffff_ffff_ffff_ffff;
 
@@ -47,7 +55,7 @@ pub fn push_hidden_params(m: &model.Module, f: usize, has_prev: bool, out: &mut 
 
 // Per-entry `.shared` block failure flag declaration when runtime check stubs are emitted.
 pub fn decls(c: &cx.Cx, out: &mut vec.Vec<u8>) {
-    if c.fail_sites.len() == 0 { return; }
+    if c.fail_sites.len() == 0 || c.fail_mode == profile.FAIL_PANIC { return; }
     bytes.push_str(out, "\t.shared .align 4 .u32 __stave_blk_fail;\n");
 }
 
@@ -156,6 +164,18 @@ fn emit_fail_label(c: &mut cx.Cx, k: usize) {
 
 fn fail_stub(c: &mut cx.Cx, i: usize, kind: u32) -> usize {
     let site = c.m.ins_site.as_slice()[i];
+    if c.fail_mode == profile.FAIL_PANIC {
+        let pk = if kind == CK_SHIFT then CK_OVERFLOW else kind;
+        let n = c.fail_sites.len();
+        for k in 0..n {
+            if c.fail_sites.as_slice()[k] == site && c.fail_kinds.as_slice()[k] == pk { return k; }
+        }
+        if c.site_reg == cx.NONE { c.site_reg = c.r.fresh(regs.B32); }
+        if c.kind_reg == cx.NONE { c.kind_reg = c.r.fresh(regs.B32); }
+        c.fail_sites.push(site);
+        c.fail_kinds.push(pk);
+        return n;
+    }
     if site != cx.NONE && site >= SITE_MAX {
         c.fail("site id exceeds 22-bit error-record limit");
         return 0;
@@ -190,6 +210,7 @@ pub fn jump_fail(c: &mut cx.Cx, i: usize, kind: u32) {
 // sequence collides with the `0xffffffff` clean sentinel or another launch already failed. When
 // the entry has runtime check stubs, initializes `.shared __stave_blk_fail` before the body.
 pub fn prologue(c: &mut cx.Cx, m: &model.Module, f: usize) {
+    if c.fail_mode == profile.FAIL_PANIC { return; }
     if c.fail_mode != profile.FAIL_EXIT {
         c.fail("PTX fail_mode has no lowering yet");
         return;
@@ -249,10 +270,65 @@ pub fn prologue(c: &mut cx.Cx, m: &model.Module, f: usize) {
     c.end();
 }
 
+fn emit_cold_panic(c: &mut cx.Cx) {
+    let n = c.fail_sites.len();
+    if c.trap_fn == cx.NONE || c.trap_fn == (c.f as% u32) {
+        for k in 0..n {
+            emit_fail_label(c, k);
+            bytes.push_str(&mut c.out, ":\n");
+        }
+        c.op("exit");
+        c.end();
+        return;
+    }
+    let kind_reg = c.kind_reg;
+    let site_reg = c.site_reg;
+    let u32c = ucls_of(32);
+    for k in 0..n {
+        emit_fail_label(c, k);
+        bytes.push_str(&mut c.out, ":\n");
+        c.op("mov.u32 ");
+        c.emit_reg(regs.B32, kind_reg);
+        c.sep();
+        bytes.push_u32(&mut c.out, c.fail_kinds.as_slice()[k]);
+        c.end();
+        c.op("mov.u32 ");
+        c.emit_reg(regs.B32, site_reg);
+        c.sep();
+        cx.push_int(&mut c.out, u32c, c.fail_sites.as_slice()[k] as u64);
+        c.end();
+        if k + 1 < n {
+            c.op("bra $L__FAIL_COMMON");
+            c.end();
+        }
+    }
+    bytes.push_str(&mut c.out, "$L__FAIL_COMMON:\n");
+    c.op("{\n");
+    c.op("\t.param .u32 __trap_k;\n");
+    c.op("\t.param .u32 __trap_s;\n");
+    c.op("\tst.param.u32 [__trap_k], ");
+    c.emit_reg(regs.B32, kind_reg);
+    c.end();
+    c.op("\tst.param.u32 [__trap_s], ");
+    c.emit_reg(regs.B32, site_reg);
+    c.end();
+    c.op("\tcall ");
+    cx.push_name(c.m, c.trap_fn as usize, &mut c.out);
+    bytes.push_str(&mut c.out, ", (__trap_k, __trap_s)");
+    c.end();
+    c.op("}\n");
+    c.op("exit");
+    c.end();
+}
+
 // Cold failure stubs and shared error-record handler emitted after all IR blocks.
 pub fn emit_cold(c: &mut cx.Cx) {
     let n = c.fail_sites.len();
     if n == 0 { return; }
+    if c.fail_mode == profile.FAIL_PANIC {
+        emit_cold_panic(c);
+        return;
+    }
     if c.fail_mode != profile.FAIL_EXIT {
         c.fail("PTX fail_mode has no lowering yet");
         return;
@@ -769,6 +845,22 @@ pub fn panic_op(c: &mut cx.Cx, i: usize) {
         kind = CK_OVERFLOW;
     } else if op == ir_text_terminals.IR_T_PANIC_DOT_DIV_BY_ZERO {
         kind = CK_DIVZERO;
+    } else if c.fail_mode == profile.FAIL_PANIC {
+        if op == ir_text_terminals.IR_T_PANIC_DOT_ASSERT {
+            kind = PK_ASSERT;
+        } else if op == ir_text_terminals.IR_T_PANIC_DOT_OUT_OF_MEMORY {
+            kind = PK_OUT_OF_MEMORY;
+        } else if op == ir_text_terminals.IR_T_PANIC_DOT_STACK_OVERFLOW {
+            kind = PK_STACK_OVERFLOW;
+        } else if op == ir_text_terminals.IR_T_PANIC_DOT_UNWRAP {
+            kind = PK_UNWRAP;
+        } else if op == ir_text_terminals.IR_T_PANIC_DOT_UNSUPPORTED_CPU {
+            kind = PK_UNSUPPORTED_CPU;
+        } else if op == ir_text_terminals.IR_T_PANIC_DOT_DEADLOCK {
+            kind = PK_DEADLOCK;
+        } else if op == ir_text_terminals.IR_T_PANIC_DOT_CONTRACT {
+            kind = PK_CONTRACT;
+        }
     }
     jump_fail(c, i, kind);
 }

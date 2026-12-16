@@ -8,7 +8,6 @@
 import cg;
 import be.link;
 import ir.bytes;
-import ir.known;
 import ir.model;
 import std.mem;
 import std.vec;
@@ -27,8 +26,7 @@ pub fn ctx(m: &model.Module, release: bool, baseline: u64) -> cg.Ctx {
     let ns = m.strs.rows();
     let nk = m.st_ty.len();
     let b = base(m);
-    let kt = known.Table.new();
-    let trap = kt.find(mem.str_bytes("runtime.panic.trap"));
+    let trap = cx.known.find(mem.str_bytes("runtime.panic.trap"));
     cx.trap_sym = b;
     let mut found = false;
     for f in 0..nf {

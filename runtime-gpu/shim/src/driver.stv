@@ -1,0 +1,1122 @@
+// Lazy dynamic loader for `libcuda.so.1` via `dl_open`/`dl_sym`/`dl_error`/`ccallN` and direct
+// Linux syscalls via `syscall0..6`. All `extern "stave-intrinsic"` calls are isolated in this
+// module.
+import std.atomic;
+import std.core;
+import std.mem;
+import std.string;
+import std.vec;
+
+extern "stave-intrinsic" {
+    fn link_dynamic() -> usize;
+    fn dl_open(path: usize, flags: usize) -> usize;
+    fn dl_sym(handle: usize, name: usize) -> usize;
+    fn dl_error() -> usize;
+    fn syscall0(nr: usize) -> isize;
+    fn syscall1(nr: usize, a1: usize) -> isize;
+    fn syscall2(nr: usize, a1: usize, a2: usize) -> isize;
+    fn syscall3(nr: usize, a1: usize, a2: usize, a3: usize) -> isize;
+    fn syscall4(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> isize;
+    fn syscall5(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> isize;
+    fn syscall6(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize) -> isize;
+    fn ccall1(f: usize, a1: usize) -> usize;
+    fn ccall2(f: usize, a1: usize, a2: usize) -> usize;
+    fn ccall3(f: usize, a1: usize, a2: usize, a3: usize) -> usize;
+    fn ccall4(f: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> usize;
+    fn ccall5(f: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> usize;
+    fn ccall8(
+        f: usize,
+        a1: usize,
+        a2: usize,
+        a3: usize,
+        a4: usize,
+        a5: usize,
+        a6: usize,
+        a7: usize,
+        a8: usize,
+    ) -> usize;
+    fn ccall10(
+        f: usize,
+        a1: usize,
+        a2: usize,
+        a3: usize,
+        a4: usize,
+        a5: usize,
+        a6: usize,
+        a7: usize,
+        a8: usize,
+        a9: usize,
+        a10: usize,
+    ) -> usize;
+}
+
+const SYS_READ: usize = 0;
+const SYS_WRITE: usize = 1;
+const SYS_CLOSE: usize = 3;
+const SYS_FSTAT: usize = 5;
+const SYS_LSEEK: usize = 8;
+const SYS_RT_SIGACTION: usize = 13;
+const SYS_PREAD64: usize = 17;
+const SYS_PWRITE64: usize = 18;
+const SYS_NANOSLEEP: usize = 35;
+const SYS_GETPID: usize = 39;
+const SYS_SOCKET: usize = 41;
+const SYS_SENDTO: usize = 44;
+const SYS_RECVFROM: usize = 45;
+const SYS_BIND: usize = 49;
+const SYS_LISTEN: usize = 50;
+const SYS_SETSOCKOPT: usize = 54;
+const SYS_GETSOCKOPT: usize = 55;
+const SYS_FORK: usize = 57;
+const SYS_EXECVE: usize = 59;
+const SYS_WAIT4: usize = 61;
+const SYS_KILL: usize = 62;
+const SYS_FCNTL: usize = 72;
+const SYS_FLOCK: usize = 73;
+const SYS_FSYNC: usize = 74;
+const SYS_FDATASYNC: usize = 75;
+const SYS_FTRUNCATE: usize = 77;
+const SYS_FCHMOD: usize = 91;
+const SYS_GETUID: usize = 102;
+const SYS_PRCTL: usize = 157;
+const SYS_FUTEX: usize = 202;
+const SYS_GETDENTS64: usize = 217;
+const SYS_CLOCK_GETTIME: usize = 228;
+const SYS_EXIT_GROUP: usize = 231;
+const SYS_OPENAT: usize = 257;
+const SYS_MKDIRAT: usize = 258;
+const SYS_NEWFSTATAT: usize = 262;
+const SYS_UNLINKAT: usize = 263;
+const SYS_PPOLL: usize = 271;
+const SYS_ACCEPT4: usize = 288;
+const SYS_DUP3: usize = 292;
+const SYS_PIPE2: usize = 293;
+const SYS_RENAMEAT2: usize = 316;
+const SYS_GETRANDOM: usize = 318;
+const SYS_MEMFD_CREATE: usize = 319;
+
+const FUTEX_WAIT_PRIVATE: usize = 128;
+const FUTEX_WAKE_PRIVATE: usize = 129;
+
+pub const RTLD_LAZY: usize = 1;
+pub const RTLD_NOW: usize = 2;
+
+pub const CUDA_SUCCESS: i32 = 0;
+pub const CUDA_ERROR_INVALID_VALUE: i32 = 1;
+pub const CUDA_ERROR_OUT_OF_MEMORY: i32 = 2;
+pub const CUDA_ERROR_NO_DEVICE: i32 = 100;
+pub const CUDA_ERROR_INVALID_IMAGE: i32 = 200;
+pub const CUDA_ERROR_NO_BINARY_FOR_GPU: i32 = 209;
+pub const CUDA_ERROR_INVALID_PTX: i32 = 218;
+pub const CUDA_ERROR_UNSUPPORTED_PTX_VERSION: i32 = 222;
+pub const CUDA_ERROR_NOT_FOUND: i32 = 500;
+pub const CUDA_ERROR_ILLEGAL_ADDRESS: i32 = 700;
+
+pub const MIN_CUDA_DRIVER_VERSION: i32 = 11010;
+pub const REQ_CC_MAJOR: u32 = 8;
+pub const REQ_CC_MINOR: u32 = 6;
+
+pub const CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK: i32 = 1;
+pub const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK: i32 = 8;
+pub const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: i32 = 16;
+pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: i32 = 75;
+pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: i32 = 76;
+pub const CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH: i32 = 95;
+pub const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN: i32 = 97;
+
+pub const CU_LIMIT_STACK_SIZE: u32 = 0;
+pub const CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: i32 = 8;
+
+pub const CU_JIT_MAX_REGISTERS: u32 = 0;
+pub const CU_JIT_THREADS_PER_BLOCK: u32 = 1;
+pub const CU_JIT_INFO_LOG_BUFFER: u32 = 3;
+pub const CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES: u32 = 4;
+pub const CU_JIT_ERROR_LOG_BUFFER: u32 = 5;
+pub const CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES: u32 = 6;
+pub const CU_JIT_OPTIMIZATION_LEVEL: u32 = 7;
+pub const CU_JIT_TARGET: u32 = 9;
+pub const CU_JIT_GENERATE_DEBUG_INFO: u32 = 11;
+pub const CU_JIT_GENERATE_LINE_INFO: u32 = 13;
+
+pub const CU_JIT_INPUT_PTX: u32 = 1;
+
+pub const CU_MEM_ALLOCATION_TYPE_PINNED: u32 = 1;
+pub const CU_MEM_LOCATION_TYPE_DEVICE: u32 = 1;
+pub const CU_MEM_ACCESS_FLAGS_PROT_READWRITE: u32 = 3;
+pub const CU_MEM_ALLOC_GRANULARITY_MINIMUM: u32 = 0;
+
+pub const CU_MEMHOSTALLOC_PORTABLE: u32 = 1;
+pub const CU_MEMHOSTALLOC_DEVICEMAP: u32 = 2;
+
+pub const CU_STREAM_NON_BLOCKING: u32 = 1;
+pub const CU_EVENT_DISABLE_TIMING: u32 = 2;
+pub const CU_STREAM_WRITE_VALUE_DEFAULT: u32 = 0;
+
+pub const PR_SET_TIMERSLACK: usize = 29;
+pub const SIGINT: i32 = 2;
+pub const SIGTERM: i32 = 15;
+
+static TERM_SIGNAL: atomic.U32 = atomic.U32.new(0);
+
+pub struct DriverApi {
+    pub lib: usize,
+    pub cu_init: usize,
+    pub cu_driver_get_version: usize,
+    pub cu_device_get_count: usize,
+    pub cu_device_get: usize,
+    pub cu_device_get_attribute: usize,
+    pub cu_device_primary_ctx_retain: usize,
+    pub cu_device_primary_ctx_release_v2: usize,
+    pub cu_ctx_set_current: usize,
+    pub cu_ctx_set_limit: usize,
+    pub cu_ctx_create_v2: usize,
+    pub cu_mem_get_info_v2: usize,
+    pub cu_mem_address_reserve: usize,
+    pub cu_mem_address_free: usize,
+    pub cu_mem_create: usize,
+    pub cu_mem_map: usize,
+    pub cu_mem_set_access: usize,
+    pub cu_mem_unmap: usize,
+    pub cu_mem_release: usize,
+    pub cu_mem_get_allocation_granularity: usize,
+    pub cu_mem_alloc_v2: usize,
+    pub cu_mem_free_v2: usize,
+    pub cu_mem_host_alloc: usize,
+    pub cu_mem_free_host: usize,
+    pub cu_mem_host_get_device_pointer_v2: usize,
+    pub cu_memcpy_htod_v2: usize,
+    pub cu_memcpy_dtoh_v2: usize,
+    pub cu_memcpy_htod_async_v2: usize,
+    pub cu_memcpy_dtoh_async_v2: usize,
+    pub cu_memset_d8_v2: usize,
+    pub cu_module_load_data_ex: usize,
+    pub cu_module_get_function: usize,
+    pub cu_func_set_attribute: usize,
+    pub cu_occupancy_max_active_blocks: usize,
+    pub cu_launch_cooperative_kernel: usize,
+    pub cu_stream_create: usize,
+    pub cu_stream_destroy_v2: usize,
+    pub cu_stream_synchronize: usize,
+    pub cu_stream_write_value32: usize,
+    pub cu_stream_write_value64: usize,
+    pub cu_event_create: usize,
+    pub cu_event_record: usize,
+    pub cu_event_synchronize: usize,
+    pub cu_link_create_v2: usize,
+    pub cu_link_add_data_v2: usize,
+    pub cu_link_complete: usize,
+    pub cu_link_destroy: usize,
+    pub cu_get_error_name: usize,
+    pub cu_get_error_string: usize,
+}
+
+impl core.Copy for DriverApi {}
+
+pub fn is_dynamic_build() -> bool {
+    return unsafe("intrinsic has no preconditions") link_dynamic() != 0;
+}
+
+pub fn environ_ptr() -> usize {
+    if !is_dynamic_build() { return 0; }
+    let sym = unsafe("static NUL-terminated C symbol name") dl_sym(0, mem.str_ptr("environ\0") as usize);
+    if sym == 0 { return 0; }
+    return unsafe("environ symbol holds char** pointer") *(sym as *const usize);
+}
+
+fn on_term_signal(sig: i32) {
+    let code = if sig > 0 then (sig as% u32) else (SIGTERM as% u32);
+    TERM_SIGNAL.store(code);
+}
+
+fn install_one_term_signal(sig_fn: usize, sig: i32, handler_addr: usize) {
+    let prev = unsafe("sig_fn is libc signal and SIG_IGN (1) is a valid handler") ccall2(
+        sig_fn,
+        sig as isize as% usize,
+        1usize,
+    );
+    if prev == 1usize || prev == (0xFFFF_FFFF_FFFF_FFFFu64 as usize) {
+        return;
+    }
+    let _ = unsafe("sig_fn is libc signal and handler_addr is C-ABI signal handler") ccall2(
+        sig_fn,
+        sig as isize as% usize,
+        handler_addr,
+    );
+}
+
+pub fn install_term_handlers() {
+    TERM_SIGNAL.store(0);
+    if !is_dynamic_build() {
+        return;
+    }
+    let sig_fn = unsafe("static NUL-terminated C symbol name") dl_sym(0, mem.str_ptr("signal\0") as usize);
+    if sig_fn == 0 {
+        return;
+    }
+    let h: fn(i32) = on_term_signal;
+    let h_addr = unsafe("fn value holds (code_ptr, env_ptr)") *(&h as *const fn(i32) as *const usize);
+    install_one_term_signal(sig_fn, SIGINT, h_addr);
+    install_one_term_signal(sig_fn, SIGTERM, h_addr);
+}
+
+pub fn restore_default_signal(sig: i32) {
+    if is_dynamic_build() {
+        let sig_fn = unsafe("static NUL-terminated C symbol name") dl_sym(0, mem.str_ptr("signal\0") as usize);
+        if sig_fn != 0 {
+            let _ = unsafe("sig_fn is libc signal and SIG_DFL (0) is valid") ccall2(
+                sig_fn,
+                sig as isize as% usize,
+                0usize,
+            );
+            return;
+        }
+    }
+    let dfl: [u64; 4] = [0u64; 4];
+    let _ = unsafe("dfl is 4-word SIG_DFL kernel sigaction") syscall4(
+        SYS_RT_SIGACTION,
+        sig as isize as% usize,
+        &dfl[0] as *const u64 as usize,
+        0,
+        8,
+    );
+}
+
+pub fn poll_term_signal() -> u32 {
+    return TERM_SIGNAL.load();
+}
+
+// ---- direct Linux x86-64 syscall helpers ----
+
+pub unsafe("buf..buf+len is writable")
+fn sys_read(fd: i32, buf: usize, len: usize) -> isize {
+    return unsafe("caller guarantees buf..buf+len is writable") syscall3(SYS_READ, fd as isize as% usize, buf, len);
+}
+
+pub unsafe("buf..buf+len is readable")
+fn sys_write(fd: i32, buf: usize, len: usize) -> isize {
+    return unsafe("caller guarantees buf..buf+len is readable") syscall3(SYS_WRITE, fd as isize as% usize, buf, len);
+}
+
+pub unsafe("buf..buf+len is writable")
+fn sys_pread64(fd: i32, buf: usize, len: usize, off: u64) -> isize {
+    return unsafe("caller guarantees buf..buf+len is writable") syscall4(SYS_PREAD64, fd as isize as% usize, buf, len, off as usize);
+}
+
+pub unsafe("buf..buf+len is readable")
+fn sys_pwrite64(fd: i32, buf: usize, len: usize, off: u64) -> isize {
+    return unsafe("caller guarantees buf..buf+len is readable") syscall4(SYS_PWRITE64, fd as isize as% usize, buf, len, off as usize);
+}
+
+pub unsafe("path is a NUL-terminated byte string")
+fn sys_openat(dirfd: i32, path: usize, flags: u32, mode: u32) -> isize {
+    return unsafe("caller guarantees path is NUL-terminated") syscall4(SYS_OPENAT, dirfd as isize as% usize, path, flags as usize, mode as usize);
+}
+
+pub fn sys_close(fd: i32) -> isize {
+    return unsafe("close takes no memory") syscall1(SYS_CLOSE, fd as isize as% usize);
+}
+
+pub unsafe("st_buf points to 144 writable bytes")
+fn sys_fstat(fd: i32, st_buf: usize) -> isize {
+    return unsafe("caller guarantees st_buf holds 144 writable bytes") syscall2(SYS_FSTAT, fd as isize as% usize, st_buf);
+}
+
+pub unsafe("path is NUL-terminated and st_buf points to 144 writable bytes")
+fn sys_newfstatat(dirfd: i32, path: usize, st_buf: usize, flags: u32) -> isize {
+    return unsafe("caller guarantees path and st_buf are valid") syscall4(SYS_NEWFSTATAT, dirfd as isize as% usize, path, st_buf, flags as usize);
+}
+
+pub fn sys_lseek(fd: i32, off: i64, whence: i32) -> isize {
+    return unsafe("lseek takes no memory") syscall3(SYS_LSEEK, fd as isize as% usize, off as isize as% usize, whence as isize as% usize);
+}
+
+pub unsafe("buf..buf+len is writable")
+fn sys_getdents64(fd: i32, buf: usize, len: usize) -> isize {
+    return unsafe("caller guarantees buf..buf+len is writable") syscall3(SYS_GETDENTS64, fd as isize as% usize, buf, len);
+}
+
+pub unsafe("path is a NUL-terminated byte string")
+fn sys_unlinkat(dirfd: i32, path: usize, flags: u32) -> isize {
+    return unsafe("caller guarantees path is NUL-terminated") syscall3(SYS_UNLINKAT, dirfd as isize as% usize, path, flags as usize);
+}
+
+pub unsafe("path is a NUL-terminated byte string")
+fn sys_mkdirat(dirfd: i32, path: usize, mode: u32) -> isize {
+    return unsafe("caller guarantees path is NUL-terminated") syscall3(SYS_MKDIRAT, dirfd as isize as% usize, path, mode as usize);
+}
+
+pub unsafe("old_path and new_path are NUL-terminated byte strings")
+fn sys_renameat2(olddir: i32, old_path: usize, newdir: i32, new_path: usize, flags: u32) -> isize {
+    return unsafe("caller guarantees old_path and new_path are NUL-terminated") syscall5(
+        SYS_RENAMEAT2,
+        olddir as isize as% usize,
+        old_path,
+        newdir as isize as% usize,
+        new_path,
+        flags as usize,
+    );
+}
+
+pub fn sys_fsync(fd: i32) -> isize {
+    return unsafe("fsync takes no memory") syscall1(SYS_FSYNC, fd as isize as% usize);
+}
+
+pub fn sys_fdatasync(fd: i32) -> isize {
+    return unsafe("fdatasync takes no memory") syscall1(SYS_FDATASYNC, fd as isize as% usize);
+}
+
+pub fn sys_ftruncate(fd: i32, len: u64) -> isize {
+    return unsafe("ftruncate takes no memory") syscall2(SYS_FTRUNCATE, fd as isize as% usize, len as usize);
+}
+
+pub fn sys_fchmod(fd: i32, mode: u32) -> isize {
+    return unsafe("fchmod takes no memory") syscall2(SYS_FCHMOD, fd as isize as% usize, mode as usize);
+}
+
+pub unsafe("arg is valid for cmd")
+fn sys_fcntl(fd: i32, cmd: i32, arg: usize) -> isize {
+    return unsafe("caller guarantees arg is valid for cmd") syscall3(SYS_FCNTL, fd as isize as% usize, cmd as isize as% usize, arg);
+}
+
+pub fn sys_flock(fd: i32, op: i32) -> isize {
+    return unsafe("flock takes no memory") syscall2(SYS_FLOCK, fd as isize as% usize, op as isize as% usize);
+}
+
+pub fn sys_getuid() -> u32 {
+    let r = unsafe("getuid takes no memory") syscall0(SYS_GETUID);
+    return r as% u32;
+}
+
+pub unsafe("ts points to 16 writable bytes for struct timespec")
+fn sys_clock_gettime(clock_id: i32, ts: usize) -> isize {
+    return unsafe("caller guarantees ts is writable 16-byte timespec") syscall2(SYS_CLOCK_GETTIME, clock_id as isize as% usize, ts);
+}
+
+pub unsafe("buf..buf+len is writable")
+fn sys_getrandom(buf: usize, len: usize, flags: u32) -> isize {
+    return unsafe("caller guarantees buf..buf+len is writable") syscall3(SYS_GETRANDOM, buf, len, flags as usize);
+}
+
+pub fn sys_socket(domain: i32, stype: i32, protocol: i32) -> isize {
+    return unsafe("socket takes no memory") syscall3(SYS_SOCKET, domain as isize as% usize, stype as isize as% usize, protocol as isize as% usize);
+}
+
+pub unsafe("addr..addr+addrlen is readable")
+fn sys_bind(fd: i32, addr: usize, addrlen: usize) -> isize {
+    return unsafe("caller guarantees addr..addr+addrlen is readable") syscall3(SYS_BIND, fd as isize as% usize, addr, addrlen);
+}
+
+pub fn sys_listen(fd: i32, backlog: i32) -> isize {
+    return unsafe("listen takes no memory") syscall2(SYS_LISTEN, fd as isize as% usize, backlog as isize as% usize);
+}
+
+pub unsafe("addr and addrlen are 0 or valid pointers")
+fn sys_accept4(fd: i32, addr: usize, addrlen: usize, flags: u32) -> isize {
+    return unsafe("caller guarantees addr and addrlen are 0 or valid") syscall4(SYS_ACCEPT4, fd as isize as% usize, addr, addrlen, flags as usize);
+}
+
+pub unsafe("buf..buf+len is writable")
+fn sys_recvfrom(fd: i32, buf: usize, len: usize, flags: u32, src: usize, srclen: usize) -> isize {
+    return unsafe("caller guarantees buf..buf+len is writable") syscall6(SYS_RECVFROM, fd as isize as% usize, buf, len, flags as usize, src, srclen);
+}
+
+pub unsafe("buf..buf+len is readable")
+fn sys_sendto(fd: i32, buf: usize, len: usize, flags: u32, dst: usize, dstlen: usize) -> isize {
+    return unsafe("caller guarantees buf..buf+len is readable") syscall6(SYS_SENDTO, fd as isize as% usize, buf, len, flags as usize, dst, dstlen);
+}
+
+pub unsafe("optval..optval+optlen is readable")
+fn sys_setsockopt(fd: i32, level: i32, optname: i32, optval: usize, optlen: usize) -> isize {
+    return unsafe("caller guarantees optval..optval+optlen is readable") syscall5(SYS_SETSOCKOPT, fd as isize as% usize, level as isize as% usize, optname as isize as% usize, optval, optlen);
+}
+
+pub unsafe("optval and optlen are valid writable pointers")
+fn sys_getsockopt(fd: i32, level: i32, optname: i32, optval: usize, optlen: usize) -> isize {
+    return unsafe("caller guarantees optval and optlen are writable") syscall5(SYS_GETSOCKOPT, fd as isize as% usize, level as isize as% usize, optname as isize as% usize, optval, optlen);
+}
+
+pub unsafe("fds..fds+8n is writable; ts is 0 or readable 16-byte timespec")
+fn sys_ppoll(fds: usize, n: usize, ts: usize) -> isize {
+    return unsafe("caller guarantees fds and ts are valid") syscall5(SYS_PPOLL, fds, n, ts, 0, 8);
+}
+
+pub unsafe("fds points to 2 writable i32 words")
+fn sys_pipe2(fds: usize, flags: u32) -> isize {
+    return unsafe("caller guarantees fds holds 2 writable i32s") syscall2(SYS_PIPE2, fds, flags as usize);
+}
+
+pub fn sys_dup3(oldfd: i32, newfd: i32, flags: u32) -> isize {
+    return unsafe("dup3 takes no memory") syscall3(SYS_DUP3, oldfd as isize as% usize, newfd as isize as% usize, flags as usize);
+}
+
+pub unsafe("in child up to execve or exit_group, only syscalls are called")
+fn sys_fork() -> isize {
+    return unsafe("caller ensures async-signal-safe child up to execve or exit_group") syscall0(SYS_FORK);
+}
+
+pub unsafe("path, argv, envp are NUL/NULL-terminated")
+fn sys_execve(path: usize, argv: usize, envp: usize) -> isize {
+    return unsafe("caller guarantees path, argv, envp are valid") syscall3(SYS_EXECVE, path, argv, envp);
+}
+
+pub unsafe("status is 0 or a writable i32")
+fn sys_wait4(pid: i32, status: usize, options: i32) -> isize {
+    return unsafe("caller guarantees status is 0 or writable i32") syscall4(SYS_WAIT4, pid as isize as% usize, status, options as isize as% usize, 0);
+}
+
+pub unsafe("name is a NUL-terminated byte string")
+fn sys_memfd_create(name: usize, flags: u32) -> isize {
+    return unsafe("caller guarantees name is NUL-terminated") syscall2(SYS_MEMFD_CREATE, name, flags as usize);
+}
+
+pub unsafe("uaddr points to a 4-byte aligned u32 word")
+fn sys_futex_wait_private(uaddr: usize, val: u32) -> isize {
+    return unsafe("caller guarantees uaddr is valid 4-byte aligned u32") syscall4(SYS_FUTEX, uaddr, FUTEX_WAIT_PRIVATE, val as usize, 0);
+}
+
+pub unsafe("uaddr points to a 4-byte aligned u32 word")
+fn sys_futex_wake_private(uaddr: usize, count: u32) -> isize {
+    return unsafe("caller guarantees uaddr is valid 4-byte aligned u32") syscall3(SYS_FUTEX, uaddr, FUTEX_WAKE_PRIVATE, count as usize);
+}
+
+pub fn sys_getpid() -> i32 {
+    let r = unsafe("getpid takes no memory") syscall0(SYS_GETPID);
+    return r as% i32;
+}
+
+pub fn sys_kill(pid: i32, sig: i32) -> isize {
+    return unsafe("kill takes no memory") syscall2(SYS_KILL, pid as isize as% usize, sig as isize as% usize);
+}
+
+pub fn sys_exit_group_raw(code: i32) -> never {
+    let _ = unsafe("sys_exit_group terminates the process") syscall1(SYS_EXIT_GROUP, code as isize as% usize);
+    loop {}
+}
+
+unsafe("ptr points to a NUL-terminated static or TLS C string")
+fn copy_cstr_to_string(ptr: usize, max_len: usize) -> string.String {
+    if ptr == 0 {
+        return string.String.new();
+    }
+    let mut bytes = vec.Vec::<u8>.new();
+    let mut i: usize = 0;
+    while i < max_len {
+        let b = unsafe("ptr..ptr+i+1 is readable until NUL") *((ptr + i) as *const u8);
+        if b == 0 { break; }
+        bytes.push(b);
+        i = i + 1;
+    }
+    return match string.String.from_utf8(bytes) {
+        Result.Ok(s) => s,
+        Result.Err(_) => string.String.from_str("<non-utf8>"),
+    };
+}
+
+fn dlerror_string() -> string.String {
+    let p = unsafe("dl_error returns 0 or a readable C error string") dl_error();
+    if p == 0 {
+        return string.String.from_str("unknown dlopen error");
+    }
+    return unsafe("dlerror string is NUL-terminated") copy_cstr_to_string(p, 512);
+}
+
+fn clean_sym_name(name_z: &str) -> string.String {
+    let b = mem.str_bytes(name_z);
+    let mut n = b.len();
+    while n > 0 && b[n - 1] == 0 {
+        n = n - 1;
+    }
+    let mut v = vec.Vec::<u8>.with_capacity(n);
+    v.extend_from_slice(&b[0..n]);
+    return match string.String.from_utf8(v) {
+        Result.Ok(s) => s,
+        Result.Err(_) => string.String.new(),
+    };
+}
+
+fn sym_req(handle: usize, name_z: &str, out: &mut usize) -> Result<(), string.String> {
+    let addr = unsafe("name_z is a static NUL-terminated C symbol name") dl_sym(handle, mem.str_ptr(name_z) as usize);
+    if addr == 0 {
+        let clean = clean_sym_name(name_z);
+        return Result.Err(f"missing symbol {clean}");
+    }
+    *out = addr;
+    return Result.Ok(());
+}
+
+fn sym_opt(handle: usize, name_z: &str) -> usize {
+    return unsafe("name_z is a static NUL-terminated C symbol name") dl_sym(handle, mem.str_ptr(name_z) as usize);
+}
+
+impl DriverApi {
+    pub fn empty() -> DriverApi {
+        return DriverApi.{
+            lib: 0,
+            cu_init: 0,
+            cu_driver_get_version: 0,
+            cu_device_get_count: 0,
+            cu_device_get: 0,
+            cu_device_get_attribute: 0,
+            cu_device_primary_ctx_retain: 0,
+            cu_device_primary_ctx_release_v2: 0,
+            cu_ctx_set_current: 0,
+            cu_ctx_set_limit: 0,
+            cu_ctx_create_v2: 0,
+            cu_mem_get_info_v2: 0,
+            cu_mem_address_reserve: 0,
+            cu_mem_address_free: 0,
+            cu_mem_create: 0,
+            cu_mem_map: 0,
+            cu_mem_set_access: 0,
+            cu_mem_unmap: 0,
+            cu_mem_release: 0,
+            cu_mem_get_allocation_granularity: 0,
+            cu_mem_alloc_v2: 0,
+            cu_mem_free_v2: 0,
+            cu_mem_host_alloc: 0,
+            cu_mem_free_host: 0,
+            cu_mem_host_get_device_pointer_v2: 0,
+            cu_memcpy_htod_v2: 0,
+            cu_memcpy_dtoh_v2: 0,
+            cu_memcpy_htod_async_v2: 0,
+            cu_memcpy_dtoh_async_v2: 0,
+            cu_memset_d8_v2: 0,
+            cu_module_load_data_ex: 0,
+            cu_module_get_function: 0,
+            cu_func_set_attribute: 0,
+            cu_occupancy_max_active_blocks: 0,
+            cu_launch_cooperative_kernel: 0,
+            cu_stream_create: 0,
+            cu_stream_destroy_v2: 0,
+            cu_stream_synchronize: 0,
+            cu_stream_write_value32: 0,
+            cu_stream_write_value64: 0,
+            cu_event_create: 0,
+            cu_event_record: 0,
+            cu_event_synchronize: 0,
+            cu_link_create_v2: 0,
+            cu_link_add_data_v2: 0,
+            cu_link_complete: 0,
+            cu_link_destroy: 0,
+            cu_get_error_name: 0,
+            cu_get_error_string: 0,
+        };
+    }
+
+    pub fn load_cuda() -> Result<DriverApi, string.String> {
+        let mut api = DriverApi.empty();
+        if !is_dynamic_build() {
+            return Result.Err(string.String.from_str("no CUDA driver: dynamic loading is not available"));
+        }
+        let lib = unsafe("static NUL-terminated path") dl_open(mem.str_ptr("libcuda.so.1\0") as usize, RTLD_NOW);
+        if lib == 0 {
+            let reason = dlerror_string();
+            return Result.Err(f"no CUDA driver: {reason}");
+        }
+        api.lib = lib;
+        sym_req(lib, "cuInit\0", &mut api.cu_init)?;
+        sym_req(lib, "cuDriverGetVersion\0", &mut api.cu_driver_get_version)?;
+        sym_req(lib, "cuDeviceGetCount\0", &mut api.cu_device_get_count)?;
+        sym_req(lib, "cuDeviceGet\0", &mut api.cu_device_get)?;
+        sym_req(lib, "cuDeviceGetAttribute\0", &mut api.cu_device_get_attribute)?;
+        sym_req(lib, "cuDevicePrimaryCtxRetain\0", &mut api.cu_device_primary_ctx_retain)?;
+        sym_req(lib, "cuDevicePrimaryCtxRelease_v2\0", &mut api.cu_device_primary_ctx_release_v2)?;
+        sym_req(lib, "cuCtxSetCurrent\0", &mut api.cu_ctx_set_current)?;
+        sym_req(lib, "cuCtxSetLimit\0", &mut api.cu_ctx_set_limit)?;
+        api.cu_ctx_create_v2 = sym_opt(lib, "cuCtxCreate_v2\0");
+        sym_req(lib, "cuMemGetInfo_v2\0", &mut api.cu_mem_get_info_v2)?;
+        sym_req(lib, "cuMemAddressReserve\0", &mut api.cu_mem_address_reserve)?;
+        sym_req(lib, "cuMemAddressFree\0", &mut api.cu_mem_address_free)?;
+        sym_req(lib, "cuMemCreate\0", &mut api.cu_mem_create)?;
+        sym_req(lib, "cuMemMap\0", &mut api.cu_mem_map)?;
+        sym_req(lib, "cuMemSetAccess\0", &mut api.cu_mem_set_access)?;
+        sym_req(lib, "cuMemUnmap\0", &mut api.cu_mem_unmap)?;
+        sym_req(lib, "cuMemRelease\0", &mut api.cu_mem_release)?;
+        sym_req(lib, "cuMemGetAllocationGranularity\0", &mut api.cu_mem_get_allocation_granularity)?;
+        sym_req(lib, "cuMemAlloc_v2\0", &mut api.cu_mem_alloc_v2)?;
+        sym_req(lib, "cuMemFree_v2\0", &mut api.cu_mem_free_v2)?;
+        sym_req(lib, "cuMemHostAlloc\0", &mut api.cu_mem_host_alloc)?;
+        sym_req(lib, "cuMemFreeHost\0", &mut api.cu_mem_free_host)?;
+        sym_req(lib, "cuMemHostGetDevicePointer_v2\0", &mut api.cu_mem_host_get_device_pointer_v2)?;
+        sym_req(lib, "cuMemcpyHtoD_v2\0", &mut api.cu_memcpy_htod_v2)?;
+        sym_req(lib, "cuMemcpyDtoH_v2\0", &mut api.cu_memcpy_dtoh_v2)?;
+        sym_req(lib, "cuMemcpyHtoDAsync_v2\0", &mut api.cu_memcpy_htod_async_v2)?;
+        sym_req(lib, "cuMemcpyDtoHAsync_v2\0", &mut api.cu_memcpy_dtoh_async_v2)?;
+        sym_req(lib, "cuMemsetD8_v2\0", &mut api.cu_memset_d8_v2)?;
+        sym_req(lib, "cuModuleLoadDataEx\0", &mut api.cu_module_load_data_ex)?;
+        sym_req(lib, "cuModuleGetFunction\0", &mut api.cu_module_get_function)?;
+        sym_req(lib, "cuFuncSetAttribute\0", &mut api.cu_func_set_attribute)?;
+        sym_req(lib, "cuOccupancyMaxActiveBlocksPerMultiprocessor\0", &mut api.cu_occupancy_max_active_blocks)?;
+        sym_req(lib, "cuLaunchCooperativeKernel\0", &mut api.cu_launch_cooperative_kernel)?;
+        sym_req(lib, "cuStreamCreate\0", &mut api.cu_stream_create)?;
+        sym_req(lib, "cuStreamDestroy_v2\0", &mut api.cu_stream_destroy_v2)?;
+        sym_req(lib, "cuStreamSynchronize\0", &mut api.cu_stream_synchronize)?;
+        let w32_v2 = sym_opt(lib, "cuStreamWriteValue32_v2\0");
+        if w32_v2 != 0 {
+            api.cu_stream_write_value32 = w32_v2;
+        } else {
+            sym_req(lib, "cuStreamWriteValue32\0", &mut api.cu_stream_write_value32)?;
+        }
+        let w64_v2 = sym_opt(lib, "cuStreamWriteValue64_v2\0");
+        if w64_v2 != 0 {
+            api.cu_stream_write_value64 = w64_v2;
+        } else {
+            sym_req(lib, "cuStreamWriteValue64\0", &mut api.cu_stream_write_value64)?;
+        }
+        api.cu_event_create = sym_opt(lib, "cuEventCreate\0");
+        api.cu_event_record = sym_opt(lib, "cuEventRecord\0");
+        api.cu_event_synchronize = sym_opt(lib, "cuEventSynchronize\0");
+        api.cu_link_create_v2 = sym_opt(lib, "cuLinkCreate_v2\0");
+        api.cu_link_add_data_v2 = sym_opt(lib, "cuLinkAddData_v2\0");
+        api.cu_link_complete = sym_opt(lib, "cuLinkComplete\0");
+        api.cu_link_destroy = sym_opt(lib, "cuLinkDestroy\0");
+        sym_req(lib, "cuGetErrorName\0", &mut api.cu_get_error_name)?;
+        sym_req(lib, "cuGetErrorString\0", &mut api.cu_get_error_string)?;
+        return Result.Ok(api);
+    }
+
+    pub fn init(&self, flags: u32) -> i32 {
+        return (unsafe("cu_init is valid") ccall1(self.cu_init, flags as usize)) as% i32;
+    }
+
+    pub fn driver_get_version(&self, out_ver: &mut i32) -> i32 {
+        return (unsafe("out_ver is writable 4-byte i32") ccall1(self.cu_driver_get_version, out_ver as *mut i32 as usize)) as% i32;
+    }
+
+    pub fn device_get_count(&self, out_count: &mut i32) -> i32 {
+        return (unsafe("out_count is writable i32") ccall1(self.cu_device_get_count, out_count as *mut i32 as usize)) as% i32;
+    }
+
+    pub fn device_get(&self, out_dev: &mut i32, ordinal: i32) -> i32 {
+        return (unsafe("out_dev is writable i32") ccall2(self.cu_device_get, out_dev as *mut i32 as usize, ordinal as isize as% usize)) as% i32;
+    }
+
+    pub fn device_get_attribute(&self, out_val: &mut i32, attr: i32, dev: i32) -> i32 {
+        return (unsafe("out_val is writable i32") ccall3(
+            self.cu_device_get_attribute,
+            out_val as *mut i32 as usize,
+            attr as isize as% usize,
+            dev as isize as% usize,
+        )) as% i32;
+    }
+
+    pub fn device_primary_ctx_retain(&self, out_ctx: &mut usize, dev: i32) -> i32 {
+        return (unsafe("out_ctx is writable CUcontext pointer") ccall2(
+            self.cu_device_primary_ctx_retain,
+            out_ctx as *mut usize as usize,
+            dev as isize as% usize,
+        )) as% i32;
+    }
+
+    pub fn ctx_set_current(&self, ctx: usize) -> i32 {
+        return (unsafe("ctx is valid CUcontext") ccall1(self.cu_ctx_set_current, ctx)) as% i32;
+    }
+
+    pub fn ctx_set_limit(&self, limit: u32, val: usize) -> i32 {
+        return (unsafe("cuCtxSetLimit takes CUlimit and size_t") ccall2(self.cu_ctx_set_limit, limit as usize, val)) as% i32;
+    }
+
+    pub fn ctx_create(&self, ctx_out: &mut usize, flags: u32, dev: i32) -> i32 {
+        if self.cu_ctx_create_v2 == 0 { return CUDA_ERROR_NOT_FOUND; }
+        return (unsafe("ctx_out is writable CUcontext") ccall3(
+            self.cu_ctx_create_v2,
+            ctx_out as *mut usize as usize,
+            flags as usize,
+            dev as isize as% usize,
+        )) as% i32;
+    }
+
+    pub fn mem_get_info(&self, free_out: &mut u64, total_out: &mut u64) -> i32 {
+        return (unsafe("free_out and total_out are writable u64 slots") ccall2(
+            self.cu_mem_get_info_v2,
+            free_out as *mut u64 as usize,
+            total_out as *mut u64 as usize,
+        )) as% i32;
+    }
+
+    pub fn mem_get_allocation_granularity(&self, gran_out: &mut u64, prop_ptr: usize, opt: u32) -> i32 {
+        return (unsafe("gran_out and prop_ptr point to valid size_t and CUmemAllocationProp") ccall3(
+            self.cu_mem_get_allocation_granularity,
+            gran_out as *mut u64 as usize,
+            prop_ptr,
+            opt as usize,
+        )) as% i32;
+    }
+
+    pub fn mem_address_reserve(&self, ptr_out: &mut u64, size: u64, alignment: u64, addr: u64, flags: u64) -> i32 {
+        return (unsafe("ptr_out is writable CUdeviceptr") ccall5(
+            self.cu_mem_address_reserve,
+            ptr_out as *mut u64 as usize,
+            size as usize,
+            alignment as usize,
+            addr as usize,
+            flags as usize,
+        )) as% i32;
+    }
+
+    pub fn mem_address_free(&self, ptr: u64, size: u64) -> i32 {
+        return (unsafe("ptr was reserved by cuMemAddressReserve") ccall2(self.cu_mem_address_free, ptr as usize, size as usize)) as% i32;
+    }
+
+    pub fn mem_create(&self, handle_out: &mut u64, size: u64, prop_ptr: usize, flags: u64) -> i32 {
+        return (unsafe("handle_out and prop_ptr point to valid memory") ccall4(
+            self.cu_mem_create,
+            handle_out as *mut u64 as usize,
+            size as usize,
+            prop_ptr,
+            flags as usize,
+        )) as% i32;
+    }
+
+    pub fn mem_map(&self, ptr: u64, size: u64, offset: u64, handle: u64, flags: u64) -> i32 {
+        return (unsafe("VMM range and handle are valid") ccall5(
+            self.cu_mem_map,
+            ptr as usize,
+            size as usize,
+            offset as usize,
+            handle as usize,
+            flags as usize,
+        )) as% i32;
+    }
+
+    pub fn mem_set_access(&self, ptr: u64, size: u64, desc_ptr: usize, count: usize) -> i32 {
+        return (unsafe("desc_ptr points to CUmemAccessDesc array") ccall4(
+            self.cu_mem_set_access,
+            ptr as usize,
+            size as usize,
+            desc_ptr,
+            count,
+        )) as% i32;
+    }
+
+    pub fn mem_unmap(&self, ptr: u64, size: u64) -> i32 {
+        return (unsafe("ptr..ptr+size is VMM mapped") ccall2(self.cu_mem_unmap, ptr as usize, size as usize)) as% i32;
+    }
+
+    pub fn mem_release(&self, handle: u64) -> i32 {
+        return (unsafe("handle came from cuMemCreate") ccall1(self.cu_mem_release, handle as usize)) as% i32;
+    }
+
+    pub fn mem_alloc(&self, dev_out: &mut u64, bytes: usize) -> i32 {
+        return (unsafe("dev_out is writable CUdeviceptr") ccall2(self.cu_mem_alloc_v2, dev_out as *mut u64 as usize, bytes)) as% i32;
+    }
+
+    pub fn mem_free(&self, dev_ptr: u64) -> i32 {
+        return (unsafe("dev_ptr came from cuMemAlloc_v2") ccall1(self.cu_mem_free_v2, dev_ptr as usize)) as% i32;
+    }
+
+    pub fn mem_host_alloc(&self, host_out: &mut usize, bytes: usize, flags: u32) -> i32 {
+        return (unsafe("host_out is writable void*") ccall3(
+            self.cu_mem_host_alloc,
+            host_out as *mut usize as usize,
+            bytes,
+            flags as usize,
+        )) as% i32;
+    }
+
+    pub fn mem_host_get_device_pointer(&self, dev_out: &mut u64, host_ptr: usize, flags: u32) -> i32 {
+        return (unsafe("dev_out is writable CUdeviceptr and host_ptr was allocated with DEVICEMAP") ccall3(
+            self.cu_mem_host_get_device_pointer_v2,
+            dev_out as *mut u64 as usize,
+            host_ptr,
+            flags as usize,
+        )) as% i32;
+    }
+
+    pub fn memcpy_htod(&self, dst_dev: u64, src_host: usize, bytes: usize) -> i32 {
+        return (unsafe("dst_dev and src_host span readable/writable bytes") ccall3(
+            self.cu_memcpy_htod_v2,
+            dst_dev as usize,
+            src_host,
+            bytes,
+        )) as% i32;
+    }
+
+    pub fn memcpy_dtoh(&self, dst_host: usize, src_dev: u64, bytes: usize) -> i32 {
+        return (unsafe("dst_host and src_dev span readable/writable bytes") ccall3(
+            self.cu_memcpy_dtoh_v2,
+            dst_host,
+            src_dev as usize,
+            bytes,
+        )) as% i32;
+    }
+
+    pub fn memcpy_htod_async(&self, dst_dev: u64, src_host: usize, bytes: usize, stream: usize) -> i32 {
+        return (unsafe("dst_dev and pinned src_host stay valid through stream completion") ccall4(
+            self.cu_memcpy_htod_async_v2,
+            dst_dev as usize,
+            src_host,
+            bytes,
+            stream,
+        )) as% i32;
+    }
+
+    pub fn memcpy_dtoh_async(&self, dst_host: usize, src_dev: u64, bytes: usize, stream: usize) -> i32 {
+        return (unsafe("dst_host and src_dev stay valid through stream completion") ccall4(
+            self.cu_memcpy_dtoh_async_v2,
+            dst_host,
+            src_dev as usize,
+            bytes,
+            stream,
+        )) as% i32;
+    }
+
+    pub fn memset_d8(&self, dst_dev: u64, val: u8, bytes: usize) -> i32 {
+        return (unsafe("dst_dev..+bytes is allocated device memory") ccall3(
+            self.cu_memset_d8_v2,
+            dst_dev as usize,
+            val as usize,
+            bytes,
+        )) as% i32;
+    }
+
+    pub fn module_load_data_ex(
+        &self,
+        mod_out: &mut usize,
+        image_ptr: usize,
+        num_opts: u32,
+        opts_ptr: usize,
+        vals_ptr: usize,
+    ) -> i32 {
+        return (unsafe("image_ptr and JIT option arrays are valid") ccall5(
+            self.cu_module_load_data_ex,
+            mod_out as *mut usize as usize,
+            image_ptr,
+            num_opts as usize,
+            opts_ptr,
+            vals_ptr,
+        )) as% i32;
+    }
+
+    pub fn module_get_function(&self, func_out: &mut usize, module: usize, name_z: &str) -> i32 {
+        return (unsafe("module is loaded and name_z is NUL-terminated") ccall3(
+            self.cu_module_get_function,
+            func_out as *mut usize as usize,
+            module,
+            mem.str_ptr(name_z) as usize,
+        )) as% i32;
+    }
+
+    pub fn func_set_attribute(&self, func: usize, attr: i32, val: i32) -> i32 {
+        return (unsafe("func is valid CUfunction") ccall3(
+            self.cu_func_set_attribute,
+            func,
+            attr as isize as% usize,
+            val as isize as% usize,
+        )) as% i32;
+    }
+
+    pub fn occupancy_max_active_blocks(
+        &self,
+        num_blocks_out: &mut i32,
+        func: usize,
+        block_size: i32,
+        dynamic_smem: usize,
+    ) -> i32 {
+        return (unsafe("func and num_blocks_out are valid") ccall4(
+            self.cu_occupancy_max_active_blocks,
+            num_blocks_out as *mut i32 as usize,
+            func,
+            block_size as isize as% usize,
+            dynamic_smem,
+        )) as% i32;
+    }
+
+    pub fn launch_cooperative_kernel(
+        &self,
+        func: usize,
+        gx: u32,
+        gy: u32,
+        gz: u32,
+        bx: u32,
+        by: u32,
+        bz: u32,
+        shared_bytes: u32,
+        stream: usize,
+        kernel_params_ptr: usize,
+    ) -> i32 {
+        return (unsafe("kernel handle, stream, and kernelParams array are valid") ccall10(
+            self.cu_launch_cooperative_kernel,
+            func,
+            gx as usize,
+            gy as usize,
+            gz as usize,
+            bx as usize,
+            by as usize,
+            bz as usize,
+            shared_bytes as usize,
+            stream,
+            kernel_params_ptr,
+        )) as% i32;
+    }
+
+    pub fn stream_create(&self, stream_out: &mut usize, flags: u32) -> i32 {
+        return (unsafe("stream_out is writable CUstream") ccall2(
+            self.cu_stream_create,
+            stream_out as *mut usize as usize,
+            flags as usize,
+        )) as% i32;
+    }
+
+    pub fn stream_synchronize(&self, stream: usize) -> i32 {
+        return (unsafe("stream is valid CUstream") ccall1(self.cu_stream_synchronize, stream)) as% i32;
+    }
+
+    pub fn stream_write_value32(&self, stream: usize, dev_addr: u64, val: u32, flags: u32) -> i32 {
+        return (unsafe("stream and dev_addr are valid 4-byte aligned GPU address") ccall4(
+            self.cu_stream_write_value32,
+            stream,
+            dev_addr as usize,
+            val as usize,
+            flags as usize,
+        )) as% i32;
+    }
+
+    pub fn stream_write_value64(&self, stream: usize, dev_addr: u64, val: u64, flags: u32) -> i32 {
+        return (unsafe("stream and dev_addr are valid 8-byte aligned GPU address") ccall4(
+            self.cu_stream_write_value64,
+            stream,
+            dev_addr as usize,
+            val as usize,
+            flags as usize,
+        )) as% i32;
+    }
+
+    pub fn event_create(&self, event_out: &mut usize, flags: u32) -> i32 {
+        if self.cu_event_create == 0 { return CUDA_ERROR_NOT_FOUND; }
+        return (unsafe("event_out is writable CUevent") ccall2(
+            self.cu_event_create,
+            event_out as *mut usize as usize,
+            flags as usize,
+        )) as% i32;
+    }
+
+    pub fn event_record(&self, event: usize, stream: usize) -> i32 {
+        if self.cu_event_record == 0 { return CUDA_ERROR_NOT_FOUND; }
+        return (unsafe("event and stream are valid CUDA handles") ccall2(self.cu_event_record, event, stream)) as% i32;
+    }
+
+    pub fn event_synchronize(&self, event: usize) -> i32 {
+        if self.cu_event_synchronize == 0 { return CUDA_ERROR_NOT_FOUND; }
+        return (unsafe("event is valid CUevent") ccall1(self.cu_event_synchronize, event)) as% i32;
+    }
+
+    pub fn link_create(&self, num_opts: u32, opts_ptr: usize, vals_ptr: usize, state_out: &mut usize) -> i32 {
+        if self.cu_link_create_v2 == 0 { return CUDA_ERROR_NOT_FOUND; }
+        return (unsafe("JIT option arrays and state_out are valid") ccall4(
+            self.cu_link_create_v2,
+            num_opts as usize,
+            opts_ptr,
+            vals_ptr,
+            state_out as *mut usize as usize,
+        )) as% i32;
+    }
+
+    pub fn link_add_data(
+        &self,
+        state: usize,
+        input_type: u32,
+        data: usize,
+        size: usize,
+        name_z: &str,
+        num_opts: u32,
+        opts_ptr: usize,
+        vals_ptr: usize,
+    ) -> i32 {
+        if self.cu_link_add_data_v2 == 0 { return CUDA_ERROR_NOT_FOUND; }
+        return (unsafe("state, data..+size, and name_z are valid") ccall8(
+            self.cu_link_add_data_v2,
+            state,
+            input_type as usize,
+            data,
+            size,
+            mem.str_ptr(name_z) as usize,
+            num_opts as usize,
+            opts_ptr,
+            vals_ptr,
+        )) as% i32;
+    }
+
+    pub fn link_complete(&self, state: usize, cubin_out: &mut usize, size_out: &mut usize) -> i32 {
+        if self.cu_link_complete == 0 { return CUDA_ERROR_NOT_FOUND; }
+        return (unsafe("state, cubin_out, and size_out are valid") ccall3(
+            self.cu_link_complete,
+            state,
+            cubin_out as *mut usize as usize,
+            size_out as *mut usize as usize,
+        )) as% i32;
+    }
+
+    pub fn link_destroy(&self, state: usize) -> i32 {
+        if self.cu_link_destroy == 0 { return CUDA_ERROR_NOT_FOUND; }
+        return (unsafe("state is valid CUlinkState") ccall1(self.cu_link_destroy, state)) as% i32;
+    }
+
+    pub fn error_name(&self, code: i32) -> string.String {
+        if self.cu_get_error_name == 0 {
+            return f"CUDA_ERROR_{code}";
+        }
+        let mut p: usize = 0;
+        let r = (unsafe("cuGetErrorName writes static string pointer") ccall2(
+            self.cu_get_error_name,
+            code as isize as% usize,
+            &mut p as *mut usize as usize,
+        )) as% i32;
+        if r != CUDA_SUCCESS || p == 0 {
+            return f"CUDA_ERROR_{code}";
+        }
+        return unsafe("cuGetErrorName returns static NUL-terminated ASCII string") copy_cstr_to_string(p, 256);
+    }
+
+    pub fn error_string(&self, code: i32) -> string.String {
+        if self.cu_get_error_string == 0 {
+            return string.String.from_str("unknown CUDA error");
+        }
+        let mut p: usize = 0;
+        let r = (unsafe("cuGetErrorString writes static string pointer") ccall2(
+            self.cu_get_error_string,
+            code as isize as% usize,
+            &mut p as *mut usize as usize,
+        )) as% i32;
+        if r != CUDA_SUCCESS || p == 0 {
+            return string.String.from_str("unknown CUDA error");
+        }
+        return unsafe("cuGetErrorString returns static NUL-terminated string") copy_cstr_to_string(p, 512);
+    }
+
+    pub fn format_driver_error(&self, call: &str, code: i32) -> string.String {
+        let name = self.error_name(code);
+        let text = self.error_string(code);
+        return f"CUDA driver error in {call}: {name} ({code}): {text}";
+    }
+
+    pub fn sleep_ns(&self, ns: u64) {
+        let sec = (ns / 1_000_000_000) as% i64;
+        let nsec = (ns % 1_000_000_000) as% i64;
+        let mut ts: [i64; 2] = [sec, nsec];
+        let _ = unsafe("ts is a readable 16-byte struct timespec") syscall2(
+            SYS_NANOSLEEP,
+            &mut ts[0] as *mut i64 as usize,
+            0,
+        );
+    }
+
+    pub fn set_timer_slack_ns(&self, ns: usize) {
+        let _ = unsafe("PR_SET_TIMERSLACK takes slack in ns") syscall5(
+            SYS_PRCTL,
+            PR_SET_TIMERSLACK,
+            ns,
+            0,
+            0,
+            0,
+        );
+    }
+
+    pub fn exit_immediate(&self, code: i32) -> never {
+        let _ = unsafe("sys_exit_group terminates the process") syscall1(
+            SYS_EXIT_GROUP,
+            code as isize as% usize,
+        );
+        loop {}
+    }
+}

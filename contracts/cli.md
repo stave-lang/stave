@@ -8,9 +8,9 @@ compiler's own; a built program's exit codes are in LANG.md §3 (101 on a panic)
 
 | Command | Purpose |
 |---|---|
-| `stave build [PATH] [--release] [--target T] [-o OUT] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human\|json] [--timings]` | Build a static executable (`PATH` defaults to `.`) |
+| `stave build [PATH] [--release] [--target T] [--alloc-check] [-o OUT] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human\|json] [--timings]` | Build a static executable (`PATH` defaults to `.`) |
 | `stave check [PATH] [--release] [--target T] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human\|json] [--timings]` | Parse, resolve, type check, borrow check, and check deny clauses (`without(..)`). No codegen |
-| `stave run [PATH [ARGS...]] [--release] [--target T] [--diagnostics human\|json] [-- ARGS...]` | Build in memory, then exec. `--target` only runnable host targets; otherwise E1001 |
+| `stave run [PATH [ARGS...]] [--release] [--target T] [--alloc-check] [--diagnostics human\|json] [-- ARGS...]` | Build in memory, then exec. `--target` only runnable host targets or `gpu-sm86`; otherwise E1001 |
 | `stave test [PATH] [--release] [--target T] [--filter S [--exact]] [--runner CMD] [--input N] [--timeout S]` | Build and run `test fn`s and the conformance files (`--case NAME`: internal single-test child mode). `--filter S` selects those whose name contains `S`; with `--exact`, the one named `S` (`main.sums`; `--exact` without `--filter`: exit 2). `--input N` runs only input N of the selected `test fn`: a selection of no `test fn`, of several, or of one without parameters is exit 2, and so is a PKG_DIR without `stave.toml`. `--runner` wraps wasm32 execution. `--timeout S` limits the run time of each test process (default 60 s; 0: no limit). A target the CPU cannot run reports `not run` (E1001), never `ok` |
 | `stave effects [PKG_DIR] [--json]` | List the effect set of each fn of the program's own packages |
 | `stave loops [PKG_DIR] [--target T] [--json] [--all]` | List the loops of the root package with their form and class |
@@ -29,7 +29,7 @@ compiler's own; a built program's exit codes are in LANG.md §3 (101 on a panic)
 | `stave build --watch`, `stave daemon status\|stop\|evict [PKG_DIR]` | Planned: resident GPU compiler daemon ([resident-protocol.md](resident-protocol.md)) |
 
 Usage errors print `stave: <msg>\nrun \`stave --help\` for usage\n` on stderr and exit 2. Usage
-messages for unimplemented flags (`--features`, `--compiler`, `--cache`, `--alloc-check`, `--watch`,
+messages for unimplemented flags (`--features`, `--compiler`, `--cache`, `--alloc-check` outside `build` and `run`, `--watch`,
 `--dump`, `--dump-dir`, `--interp`, `--timings`, `--runner`, `--diagnostics` per subcommand rules)
 are exit 2 (`\`stave <cmd>\` does not take <flag>`), and any other flag is an unknown flag. Internal
 errors print `stave: internal compiler error: ...` and exit 3.
@@ -66,8 +66,9 @@ Outputs and statuses of the code-generating commands:
   `/proc/self/fd/N`) with argv `NAME ARGS...`, this environment, working directory, inherited stdio,
   and no time limit, exiting with the program's status (`128 + n` when killed by signal `n`). `ARGS`
   are the words after `PATH` that are not flags, plus everything after `--`. A target this CPU
-  cannot run is E1001 (exit 1) before anything is built; non-x86-64 targets refuse at `codegen`
-  (exit 2). No summary, `stack:`, or `emulated:` line is printed; launch failure is
+  cannot run is E1001 (exit 1) before anything is built; non-x86-64 targets other than `gpu-sm86`
+  refuse at `codegen` (exit 2). `gpu-sm86` builds and runs the shim-linked dynamic ELF (below). No
+  summary, `stack:`, or `emulated:` line is printed; launch failure is
   `stave: cannot run the program: <OS error>` (exit 2).
 - Scripts: `PKG_DIR` may be one `.stv` file, a program without a manifest, in every command. Its
   first line may be a shebang line (LANG.md §2), so an executable file starting with
@@ -346,7 +347,7 @@ Outputs and statuses of the code-generating commands:
     round (`FILE: internal error: <phase>: @<inst>: MSG`, exit 3 on failure); `--limit NAME=N`
     overrides `[limits]` (`opt.toml`) subject to opt-passes.md K3 (`rounds=0`: usage error).
   - `build FILE [-o OUT]`: loads FILE (promoting `lowered` with `whole = true`), requires `main`,
-    refuses non-x86-64 ELF targets (exit 2; wasm32 supported), runs `base` passes when `release checked`,
+    refuses non-x86-64 ELF targets, `gpu-sm86` included (exit 2; wasm32 supported), runs `base` passes when `release checked`,
     builds `be.stack` bounds if present, lowers via `x64.module` / wasm, and links atomically to
     `OUT` (default `./<file stem>`).
   - `emit [ROOT] [--release] [--target T] [-o FILE]`: compiles `ROOT` as `stave build` does through
@@ -382,7 +383,15 @@ Common flags come after the subcommand (`stave build --release`, not `stave --re
   `wasm32+simd128`, or `gpu-sm86` ([gpu-program.md](gpu-program.md); never a default). Default: host
   baseline (`-v2` or plain NEON).
 - `--features F,...` (planned): add CPU features beyond baseline.
-- `--alloc-check` (planned): device allocator checks for `gpu-sm86` builds.
+- `--alloc-check` (`build`, `run`): device allocator checks ([gpu-program.md](gpu-program.md)); without
+  `--target gpu-sm86` exit 2 `--alloc-check needs --target gpu-sm86`; with a value or twice, exit 2.
+  Not built yet: with `gpu-sm86` the build is refused at `codegen` (exit 2).
+- `gpu-sm86` link: the device image goes into the host shim `gpu-shim-<version>`, taken from
+  `$STAVE_SHIM_DIR` when set (no fallback), else `<prefix>/lib/stave/` beside the compiler, else built
+  (release) from the library directory's `runtime-gpu/shim`. A missing, unreadable, or invalid shim
+  is exit 2 (`stave: missing GPU host shim: <path> (…)`, `stave: cannot read GPU host shim <path>:
+  <OS error>`, `stave: invalid GPU host shim <path>: <why>`); exit 3 only when embedding into a valid
+  shim fails. `stave test` and `stave ir build` link no `gpu-sm86` executable (exit 2).
 - `--compiler auto|cpu|gpu` (planned for GPU daemon): select CPU vs resident GPU compiler. Probe
   failures report E1302/E1303/E1304, memory estimates report E1301.
 - `--dump=STAGE[,STAGE...] --dump-dir DIR`: writes `DIR/STAGE.txt` per stage (`tokens items ast

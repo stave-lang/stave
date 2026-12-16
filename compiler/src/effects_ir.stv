@@ -4,6 +4,7 @@ import ast;
 import bkinds;
 import callgraph;
 import captures;
+import cg_drops;
 import cg_ext;
 import decls;
 import files;
@@ -26,9 +27,7 @@ import tc_traits;
 import ir.bfindings;
 import ir.bprove;
 import ir.canon;
-import ir.load;
 import ir.model;
-import ir.print;
 import ir.traps;
 import ir.umap;
 import ir.witness;
@@ -499,13 +498,9 @@ fn node_ir(
         return fail_nir(st_code, sub.why, sub.err_msg.as_slice(), nn);
     }
 
-    let txt = print.print(&m);
-    let re = load.load_no_audit(txt.as_slice());
-    if !re.ok() {
-        let mut msg = vec.Vec::<u8>.new();
-        msg.extend_from_slice(mem.str_bytes("IR verifier: "));
-        if re.errs.msg.rows() > 0 { msg.extend_from_slice(re.errs.msg.row(0)); }
-        return fail_nir(ST_VERIFY, 0, msg.as_slice(), nn);
+    let vmsg = cg_drops.verify_msg(&mut m);
+    if vmsg.len() > 0 {
+        return fail_nir(ST_VERIFY, 0, vmsg.as_slice(), nn);
     }
 
     let remap = canon.canon_remap(&mut m);

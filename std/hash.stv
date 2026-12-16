@@ -45,17 +45,39 @@ impl Hasher {
     pub fn write_bytes(&mut self, bytes: &[u8]) {
         let n = bytes.len();
         let mut i: usize = 0;
-        while i + 8 <= n {
-            let w = (bytes[i] as u64)
-                | ((bytes[i + 1] as u64) << 8)
-                | ((bytes[i + 2] as u64) << 16)
-                | ((bytes[i + 3] as u64) << 24)
-                | ((bytes[i + 4] as u64) << 32)
-                | ((bytes[i + 5] as u64) << 40)
-                | ((bytes[i + 6] as u64) << 48)
-                | ((bytes[i + 7] as u64) << 56);
-            self.state = mum(self.state ^ w, P1);
-            i = i + 8;
+        if n >= 8 {
+            match bytes.align_to::<8>() {
+                Option.Some(_) => {
+                    let nw = n / 8;
+                    let p = mem.slice_ptr(bytes) as usize as *const u64;
+                    let ws = unsafe("align_to::<8> proved 8-byte alignment (u64 alignment); bytes covers nw * 8 <= n initialized bytes") mem.slice(bytes, p, nw);
+                    for k in 0..ws.len() {
+                        self.state = mum(self.state ^ ws[k], P1);
+                    }
+                    i = nw * 8;
+                }
+                Option.None => {
+                    while i + 16 <= n {
+                        let mut pair: [u64; 2] = [0; 2];
+                        u8x16.load(bytes, i).bitcast::<u64x2>().store(&mut pair[0..2], 0);
+                        self.state = mum(self.state ^ pair[0], P1);
+                        self.state = mum(self.state ^ pair[1], P1);
+                        i = i + 16;
+                    }
+                    if i + 8 <= n {
+                        let w = (bytes[i] as u64)
+                            | ((bytes[i + 1] as u64) << 8)
+                            | ((bytes[i + 2] as u64) << 16)
+                            | ((bytes[i + 3] as u64) << 24)
+                            | ((bytes[i + 4] as u64) << 32)
+                            | ((bytes[i + 5] as u64) << 40)
+                            | ((bytes[i + 6] as u64) << 48)
+                            | ((bytes[i + 7] as u64) << 56);
+                        self.state = mum(self.state ^ w, P1);
+                        i = i + 8;
+                    }
+                }
+            }
         }
         if i + 4 <= n {
             let w4 = (bytes[i] as u64)

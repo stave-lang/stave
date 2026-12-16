@@ -140,3 +140,27 @@ test fn stability_by_construction() {
         debug.assert(a < b || (a == b && ps[i - 1] < ps[i]), "equal keys in input order");
     }
 }
+
+test fn small_threshold_and_iota() {
+    let lens = [0usize, 1, 2, 3, 4, 5, 15, 16, 17, 31, 32, 33, 34, 35];
+    let mut r = test_util.Rng.new(4242);
+    for k in 0..lens.len() {
+        let n = lens[k];
+        let iota = col.iota(n);
+        let is = iota.as_slice();
+        debug.assert(is.len() == n, "iota len");
+        for i in 0..n {
+            debug.assert(is[i] as usize == i, "iota value");
+        }
+        check(col.filled(n, 9u32).as_slice(), "boundary all equal u32");
+        let small = test_util.keys_u32(&mut r, n, 4);
+        check(small.as_slice(), "boundary small-range stability");
+        let wide = test_util.keys_u64(&mut r, n, 5, 56);
+        check(wide.as_slice(), "boundary single-byte u64");
+        let mut rev = vec.Vec::<u32>.with_capacity(n);
+        for i in 0..n {
+            rev.push(((n - i) / 3) as% u32);
+        }
+        check(rev.as_slice(), "boundary rev duplicates");
+    }
+}

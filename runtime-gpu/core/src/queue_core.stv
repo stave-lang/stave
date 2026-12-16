@@ -1,0 +1,162 @@
+// Pure-Stave lock-free Vyukov bounded MPMC region queue and task state machine.
+//
+// Each QueueSlot stores a monotonic 64-bit sequence stamp and a Task pointer (0 = empty).
+// Producers and consumers coordinate without locks and without ABA hazard. When the ring is
+// full, tasks stay marked TASK_LOCAL and are executed by the owning joiner during wait.
+
+pub const QUEUE_CAP: usize = 8192;
+pub const QUEUE_MASK: usize = QUEUE_CAP - 1;
+
+pub const TASK_QUEUED: u32 = 0;
+pub const TASK_CLAIMED: u32 = 1;
+pub const TASK_DONE: u32 = 2;
+pub const TASK_LOCAL: u32 = 3;
+
+pub struct QueueSlot {
+    pub seq: u64,
+    pub task: usize,
+}
+
+pub struct TaskRecord {
+    pub state: u32,
+    pub site: u32,
+    pub code: usize,
+    pub env: usize,
+    pub next: usize,
+}
+
+pub struct QueueCore {
+    pub slots: usize,
+    pub cap: usize,
+    pub mask: usize,
+    pub head: u64,
+    pub q_tail: u64,
+}
+
+impl QueueCore {
+    pub fn empty() -> QueueCore {
+        return QueueCore.{
+            slots: 0,
+            cap: 0,
+            mask: 0,
+            head: 0,
+            q_tail: 0,
+        };
+    }
+
+    pub unsafe("buf holds at least cap QueueSlot structs (16 bytes each), cap is a power of two")
+    fn init(&mut self, buf: usize, cap: usize) {
+        self.slots = buf;
+        self.cap = cap;
+        self.mask = cap - 1;
+        self.head = 0;
+        self.q_tail = 0;
+        for i in 0..cap {
+            let sp = (buf + i * 16) as *mut QueueSlot;
+            unsafe("i < cap: slot lies inside buf (caller)") {
+                (*sp).seq = i as u64;
+                (*sp).task = 0;
+            }
+        }
+    }
+}
+
+pub unsafe("q is initialized and slots stay live; load64/store64/cas64 operate atomically on u64")
+fn try_push(
+    q: &mut QueueCore,
+    task: usize,
+    load64: fn(usize) -> u64,
+    store64: fn(usize, u64),
+    cas64: fn(usize, u64, u64) -> u64,
+) -> bool {
+    if q.slots == 0 || q.cap == 0 {
+        return false;
+    }
+    let tail_addr = &mut q.q_tail as *mut u64 as usize;
+    loop {
+        let pos = load64(tail_addr);
+        let idx = (pos as usize) & q.mask;
+        let slot_addr = q.slots + idx * 16;
+        let seq = load64(slot_addr);
+        let diff = (seq as% i64) - (pos as% i64);
+        if diff == 0 {
+            if cas64(tail_addr, pos, pos +% 1) == pos {
+                store64(slot_addr + 8, task as u64);
+                store64(slot_addr, pos +% 1);
+                return true;
+            }
+        } else if diff < 0 {
+            return false;
+        }
+    }
+}
+
+pub unsafe("q is initialized and slots stay live; load64/store64/cas64 operate atomically on u64")
+fn try_pop(
+    q: &mut QueueCore,
+    load64: fn(usize) -> u64,
+    store64: fn(usize, u64),
+    cas64: fn(usize, u64, u64) -> u64,
+) -> usize {
+    if q.slots == 0 || q.cap == 0 {
+        return 0;
+    }
+    let head_addr = &mut q.head as *mut u64 as usize;
+    loop {
+        let pos = load64(head_addr);
+        let idx = (pos as usize) & q.mask;
+        let slot_addr = q.slots + idx * 16;
+        let seq = load64(slot_addr);
+        let diff = (seq as% i64) - ((pos +% 1) as% i64);
+        if diff == 0 {
+            if cas64(head_addr, pos, pos +% 1) == pos {
+                let task = load64(slot_addr + 8) as usize;
+                store64(slot_addr + 8, 0);
+                store64(slot_addr, pos +% (q.cap as u64));
+                return task;
+            }
+        } else if diff < 0 {
+            return 0;
+        }
+    }
+}
+
+pub unsafe("t is a live TaskRecord; cas32 operates atomically on u32")
+fn try_claim_task(t: *mut TaskRecord, cas32: fn(usize, u32, u32) -> u32) -> bool {
+    let st_addr = unsafe("t is a live TaskRecord (caller)") &mut (*t).state as *mut u32 as usize;
+    let cur = cas32(st_addr, TASK_QUEUED, TASK_CLAIMED);
+    if cur == TASK_QUEUED {
+        return true;
+    }
+    if cur == TASK_LOCAL {
+        return cas32(st_addr, TASK_LOCAL, TASK_CLAIMED) == TASK_LOCAL;
+    }
+    return false;
+}
+
+pub unsafe("t is a live TaskRecord claimed by caller; store32 releases u32")
+fn mark_done(t: *mut TaskRecord, store32: fn(usize, u32)) {
+    let st_addr = unsafe("t is a live TaskRecord (caller)") &mut (*t).state as *mut u32 as usize;
+    store32(st_addr, TASK_DONE);
+}
+
+// Helps execute unclaimed tasks in a scope list (oldest-first order after reversal) and returns
+// once the caller has finished all unclaimed tasks; callers still wait on any TASK_CLAIMED ones.
+pub unsafe("head is 0 or a scope chain of live TaskRecord nodes")
+fn help_scope_list(
+    head: usize,
+    cas32: fn(usize, u32, u32) -> u32,
+    store32: fn(usize, u32),
+    run: fn(*mut TaskRecord),
+) {
+    let mut cur = head;
+    while cur != 0 {
+        let t = cur as *mut TaskRecord;
+        let next = unsafe("t is a live TaskRecord in the scope chain (caller)") (*t).next;
+        if unsafe("t is a live TaskRecord (caller)") try_claim_task(t, cas32) {
+            run(t);
+            unsafe("t was claimed by this thread") { mark_done(t, store32); }
+        }
+        cur = next;
+    }
+}

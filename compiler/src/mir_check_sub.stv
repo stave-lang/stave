@@ -112,6 +112,31 @@ impl Findings {
         return self.kind.len();
     }
 
+    pub fn clear(&mut self) {
+        self.kind.clear();
+        self.sa.clear();
+        self.sb.clear();
+        self.off.clear();
+        self.len.clear();
+        self.node.clear();
+        self.local.clear();
+        self.plo.clear();
+        self.pn.clear();
+        self.ty.clear();
+        self.blk.clear();
+        self.stm.clear();
+        self.aux.clear();
+        self.from_sa.clear();
+        self.from_sb.clear();
+        self.diag_row.clear();
+        self.loan_lo.clear();
+        self.loan_hi.clear();
+        self.conflict_loans.clear();
+        self.add_lo.clear();
+        self.add_hi.clear();
+        self.clause_adds.clear();
+    }
+
     fn push_raw(&mut self, k: u8, sa: u32, sb: u32, node: u32, loc: u32, plo: u32, pn: u32, ty: u32, blk: u32, stm: u32, aux: u32, fsa: u32, fsb: u32, drow: u32) {
         self.kind.push(k);
         self.sa.push(sa);
@@ -799,8 +824,7 @@ pub fn collect_stores(m: &mir.Mir, ek: &bkinds_ext.ExtKinds, fl: &mut mir_loans.
             let p = m.l_param.as_slice()[l0 + dloc as usize];
             let t = if p != NONE && fl.pb(p) != NONE then fl.pool.singleton(fl.pb(p)) else 0u32;
             if !fl.pool.subset(val, t) {
-                let empty = vec.Vec::<u64>.new();
-                out.push_view_write(ssa, ssb, snd, dloc, dplo, dpn, dty, UF_ORIGINS, NONE, false, empty.as_slice());
+                out.push_view_write(ssa, ssb, snd, dloc, dplo, dpn, dty, UF_ORIGINS, NONE, false, &[0u64; 0]);
             }
         }
     }

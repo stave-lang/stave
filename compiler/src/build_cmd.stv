@@ -61,6 +61,7 @@ import lw_job_st;
 import lw_known;
 import lw_stack;
 import lw_sub;
+import manifest_check;
 import mb;
 import mir;
 import mir_ext;
@@ -89,6 +90,7 @@ import ir.canon;
 import ir.model;
 import ir.print;
 import ir.types;
+import obj.shim_locate;
 import prims.ragged;
 import prims.search;
 import std.env;
@@ -116,7 +118,7 @@ pub const D_OPT: u32 = dump.D_OPT;
 pub const D_DIAGS: u32 = dump.D_DIAGS;
 pub const D_STATS: u32 = dump.D_STATS;
 
-const USAGE: &str = "usage: stave build|check [PATH] [--release] [-o OUT] [--target T] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human|json] [--timings]\n";
+const USAGE: &str = "usage: stave build|check [PATH] [--release] [-o OUT] [--target T] [--alloc-check] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human|json] [--timings]\n";
 
 // `emit` (with `is_build`): `stage1 ir emit`, a build that stops at the checked module and keeps
 // it, stack section attached, as the emit-form IR text in place of the ELF image.
@@ -149,13 +151,17 @@ pub struct Cli {
     pub read_ns: u64,
     // `--timings`: print the stage times with the summary
     pub timings: bool,
+    // `--alloc-check`: device allocator red-zone/leak checks (gpu-sm86 only)
+    pub alloc_check: bool,
+    // gpu-sm86: codegen returns the bare `.stave.gpu` image; set only by `build_root`, which links it
+    pub gpu_image_only: bool,
     // `stage1 build` and `stage1 check`: make the lines of the summary (`BuildOut.lines`)
     pub summary: bool,
 }
 
 impl Cli {
     pub fn defaults(is_build: bool) -> Cli {
-        return Cli.{ is_build: is_build, tests: false, conformance: false, parse_only: false, emit: false, help: false, version: false, release: false, root: string.String.from_str("."), raw_root: vec.Vec::<u8>.new(), out: Option.None, dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, dumps: 0, effects: false, read_ns: 0, timings: false, summary: false };
+        return Cli.{ is_build: is_build, tests: false, conformance: false, parse_only: false, emit: false, help: false, version: false, release: false, root: string.String.from_str("."), raw_root: vec.Vec::<u8>.new(), out: Option.None, dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, dumps: 0, effects: false, read_ns: 0, timings: false, alloc_check: false, gpu_image_only: false, summary: false };
     }
 
     pub fn wants(&self, bit: u32) -> bool {
@@ -212,11 +218,12 @@ pub fn opt_text(o: &Option<string.String>) -> string.String {
 // `test` only, since `run`, `build`, and `check` take it; `--timings` is taken by `build` and
 // `check` only.
 pub fn stage0_only(cmd: &str, flag: &[u8]) -> bool {
-    let both = ["--features", "--compiler", "--cache", "--alloc-check"];
+    let both = ["--features", "--compiler", "--cache"];
     for k in 0..both.len() {
         if text.eq_str(flag, both[k]) { return true; }
     }
     let c = mem.str_bytes(cmd);
+    if text.eq_str(flag, "--alloc-check") { return !text.eq_str(c, "build") && !text.eq_str(c, "run"); }
     if text.eq_str(flag, "--timings") { return !text.eq_str(c, "build") && !text.eq_str(c, "check"); }
     if text.eq_str(c, "build") { return text.eq_str(flag, "--watch"); }
     if text.eq_str(c, "check") { return false; }
@@ -230,7 +237,7 @@ pub fn stage0_only(cmd: &str, flag: &[u8]) -> bool {
 
 // Parses arguments starting with `build` or `check` (`base_idx = 1` for process argv).
 pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Cli, string.String> {
-    if args.len() == 0 { return Result.Err(string.String.from_str("usage: stave build|check [PATH] [--release] [-o OUT] [--target T] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human|json] [--timings]")); }
+    if args.len() == 0 { return Result.Err(string.String.from_str("usage: stave build|check [PATH] [--release] [-o OUT] [--target T] [--alloc-check] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human|json] [--timings]")); }
     for k in 0..args.len() {
         if args[k].is_none() {
             let idx_a = base_idx + k;
@@ -290,6 +297,12 @@ pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Cli
             cli.timings = true;
             continue;
         }
+        if text.eq_str(fb, "--alloc-check") && !stage0_only(cmd.as_str(), fb) {
+            if inline.is_some() { return Result.Err(string.String.from_str("--alloc-check takes no value")); }
+            if cli.alloc_check { return Result.Err(string.String.from_str("--alloc-check given twice")); }
+            cli.alloc_check = true;
+            continue;
+        }
         if stage0_only(cmd.as_str(), fb) { return Result.Err(f"`stave {cmd}` does not take {flag}"); }
         let known = text.eq_str(fb, "--dump") || text.eq_str(fb, "--dump-dir") || text.eq_str(fb, "--target") || text.eq_str(fb, "-o") || text.eq_str(fb, "--diagnostics");
         if !known { return Result.Err(f"unknown or unsupported flag `{flag}`"); }
@@ -340,6 +353,7 @@ pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Cli
         }
     }
     if cli.wants(D_OPT) && !cli.release { return Result.Err(string.String.from_str("--dump=opt needs --release")); }
+    if cli.alloc_check && !text.eq_str(cli.target.as_bytes(), "gpu-sm86") { return Result.Err(string.String.from_str("--alloc-check needs --target gpu-sm86")); }
     return Result.Ok(cli);
 }
 
@@ -979,6 +993,7 @@ fn lower_and_emit(
     run_stack: u64,
     wasm_init: Option<u32>,
     wasm_max: Option<u32>,
+    gpu_cfg: Option<manifest_check.GpuConfig>,
     lir_state: &mut u8,
     lir_stage: &mut string.String,
     lir_msg: &mut vec.Vec<u8>,
@@ -1019,7 +1034,7 @@ fn lower_and_emit(
     let gpu_kernels = mem.replace(&mut lo.gpu_kernels, vec.Vec::<u32>.new());
     let mut gpu_data = lw_gpu.GpuData.empty();
     let mut gpu_ok = true;
-    if done && (cli.is_build || cli.tests) && !cli.emit && gpu_kernels.len() > 0 {
+    if done && (cli.is_build || cli.tests) && !cli.emit && !bytes.is_gpu_target(target_row) && gpu_kernels.len() > 0 {
         match lw_gpu.compile_all(&mut lo, gpu_kernels.as_slice(), kr, cg, &*sg, ds, fl, md, nm, set, toks, cut, tree, c, st, cp, &*m, &kn, x86) {
             Result.Ok(g) => { gpu_data = g; }
             Result.Err(msg) => {
@@ -1080,8 +1095,12 @@ fn lower_and_emit(
         return;
     }
     if !cli.is_build && !cli.tests { return; }
+    let is_wasm = bytes.is_wasm_target(target_row);
+    let is_gpu = bytes.is_gpu_target(target_row);
     if cli.emit {
-        stack_section(&mut module, &fn_nodes, cg, &*sg, ds, fl, md, nm, toks, cut, tree, c, &lo, &kn, target_row, has_run, run_stack);
+        if !is_gpu {
+            stack_section(&mut module, &fn_nodes, cg, &*sg, ds, fl, md, nm, toks, cut, tree, c, &lo, &kn, target_row, has_run, run_stack);
+        }
         let t = print.print(&module);
         if !ir_build.verify_final(&module, t.as_slice(), false, ir_err) {
             *ir_err_code = fmt_cmd.EXIT_BUG;
@@ -1091,8 +1110,7 @@ fn lower_and_emit(
         *elf_bytes = t;
         return;
     }
-    let is_wasm = bytes.is_wasm_target(target_row);
-    if !x86 && !is_wasm {
+    if !x86 && !is_wasm && !is_gpu {
         let tn = cli.target.as_str();
         let why = f"target `{tn}` is not supported for codegen";
         fmt_cmd.push_refusal(ir_err, "codegen", why.as_bytes());
@@ -1113,9 +1131,32 @@ fn lower_and_emit(
         }
         Result.Ok(op) => {
             *out_path = op;
-            stack_section(&mut module, &fn_nodes, cg, &*sg, ds, fl, md, nm, toks, cut, tree, c, &lo, &kn, target_row, has_run, run_stack);
+            if !is_gpu {
+                stack_section(&mut module, &fn_nodes, cg, &*sg, ds, fl, md, nm, toks, cut, tree, c, &lo, &kn, target_row, has_run, run_stack);
+            }
             let mut em = ir_build.Emit.new();
-            match ir_build.emit_and_link_full(&module, &gpu_data, wasm_init, wasm_max, ir_err, &mut em) {
+            let mut cfg = manifest_check.GpuConfig.default();
+            match gpu_cfg {
+                Option.Some(g) => { cfg = g; }
+                Option.None => {
+                    if is_gpu {
+                        let s = "stave: internal compiler error: an invalid [gpu] table reached codegen\n";
+                        ir_err.extend_from_slice(mem.str_bytes(s));
+                        *ir_err_code = fmt_cmd.EXIT_BUG;
+                        return;
+                    }
+                }
+            }
+            let gpu_opts = ir_build.GpuBuildOpts.{
+                cfg: cfg,
+                has_run: has_run,
+                run_stack: run_stack,
+                timings: cli.timings,
+                alloc_check: cli.alloc_check,
+                shim_path: Option.None,
+                image_only: cli.gpu_image_only,
+            };
+            match ir_build.emit_and_link_with(&module, &gpu_data, wasm_init, wasm_max, gpu_opts, ir_err, &mut em) {
                 Result.Ok(eb) => {
                     *has_elf = true;
                     *elf_bytes = eb;
@@ -1462,6 +1503,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     let is_wasm = bytes.is_wasm_target(target_row);
     let (is_lib, single, pkg_name, has_run, run_stack) = files.root_meta(fl, cli.root.as_str());
     let (wasm_init, wasm_max) = files.root_wasm_pages(fl, single, pkg_name.as_str());
+    let gpu_cfg = files.manifest_gpu_config(fl, single, pkg_name.as_str());
     let lib_refused = cli.is_build && is_lib && !is_wasm;
     let mut stats = dump_stats.Stats.new();
     let mut clock = time.now_ns();
@@ -1683,6 +1725,13 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
                 gpu_uniform.check(&mut d, &m, &dg, &cg, &kr, &sg, &ds, &nm, c, &tree, &toks, &cut, &lx, set);
             }
             unsafety.mark(c, gpu_err.as_slice(), tc_facts.B_ERROR);
+            if bytes.is_gpu_target(target_row) {
+                if !dp.fired() && !cg.capped {
+                    ffi_check.gpu_c_diags(&mut d, &cg, &sg, &ds, &md, fl, &nm, &lx, set, &toks, target_row);
+                } else {
+                    ffi_check.gpu_c_decl_diags(&mut d, &sg, &ds, &md, fl, &nm, &lx, set, &toks, target_row);
+                }
+            }
             let (fx, rec_short, lone_short) = recursion.check_all_except(&mut d, &cg, &sg, &ds, &md, &nm, &lx, set, &toks, kr.in_device.as_slice());
             rec_fx = fx;
             // stage0 may report a recursion error this run does not word
@@ -1794,10 +1843,13 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             let can_lower = (cli.wants_ir_pipeline() || !cli.effects) && !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && rec_fx == recursion.FX_REPORT && !((cli.is_build || cli.tests) && mir_unk) && lir_state == lw.S_OK && !short.any() && !d.has_errors(after_ranks.as_slice()) && !lib_refused;
             if can_lower {
                 no_lower_lines = cli.is_build;
-                lower_and_emit(cli, fl, &md, &ds, &nm, set, &toks, &cut, &tree, &mut sg, c, &st, &cp, &cg, &mut m, &dg, &kr, kn_opt, lo_opt, bk_opt, x86, target_row, base, single, pkg_name.as_str(), has_run, run_stack, wasm_init, wasm_max, &mut lir_state, &mut lir_stage, &mut lir_msg, &mut lir_out, &mut ir_out, &mut opt_out, &mut has_elf, &mut elf_bytes, &mut out_path, &mut ir_err, &mut ir_err_code, &mut kept, &mut kept_gpu, &lx, &mut stats, &mut stack_out);
+                lower_and_emit(cli, fl, &md, &ds, &nm, set, &toks, &cut, &tree, &mut sg, c, &st, &cp, &cg, &mut m, &dg, &kr, kn_opt, lo_opt, bk_opt, x86, target_row, base, single, pkg_name.as_str(), has_run, run_stack, wasm_init, wasm_max, gpu_cfg, &mut lir_state, &mut lir_stage, &mut lir_msg, &mut lir_out, &mut ir_out, &mut opt_out, &mut has_elf, &mut elf_bytes, &mut out_path, &mut ir_err, &mut ir_err_code, &mut kept, &mut kept_gpu, &lx, &mut stats, &mut stack_out);
             }
         }
         Option.None => {
+            if !over && bytes.is_gpu_target(target_row) {
+                ffi_check.gpu_c_decl_diags(&mut d, &sg, &ds, &md, fl, &nm, &lx, set, &toks, target_row);
+            }
             if over {
                 stats.mark(dump_stats.S_BORROWCK, &mut clock, 0);
                 if cli.wants(D_FLOW) { flow_out = Option.Some(vec.Vec::<u8>.new()); }
@@ -1870,7 +1922,8 @@ pub fn build_root(cli: &mut Cli, target: &files.Target) -> Result<BuildOut, stri
     let lib = loops_cmd.library_dir()?;
     let std_dir = paths.join(lib.as_str(), "std");
     let runtime_dir = loops_cmd.runtime_dir(lib.as_str(), target);
-    if bytes.is_wasm_target(bytes.target_row(target.name.as_bytes())) && !files.is_dir(runtime_dir.as_str()) {
+    let tr = bytes.target_row(target.name.as_bytes());
+    if (bytes.is_wasm_target(tr) || bytes.is_gpu_target(tr)) && !files.is_dir(runtime_dir.as_str()) {
         return Result.Err(f"missing runtime directory `{runtime_dir}`");
     }
     let t_read = time.now_ns();
@@ -1878,7 +1931,64 @@ pub fn build_root(cli: &mut Cli, target: &files.Target) -> Result<BuildOut, stri
     let fl = files.discover_bytes(root_bytes, std_dir.as_str(), runtime_dir.as_str(), target);
     let set = source.read_all(&fl);
     cli.read_ns = time.now_ns() - t_read;
-    return Result.Ok(execute_set(cli, &fl, &set, target));
+    cli.gpu_image_only = bytes.is_gpu_target(tr);
+    let mut res = execute_set(cli, &fl, &set, target);
+    if bytes.is_gpu_target(tr) && res.code == fmt_cmd.EXIT_OK && res.has_elf && !cli.emit { link_gpu(&mut res, lib.as_str()); }
+    return Result.Ok(res);
+}
+
+// Links the `.stave.gpu` image of a `gpu-sm86` build (`res.elf`) into the host shim; on failure
+// `res` keeps no executable and gets the exit status and message.
+fn link_gpu(res: &mut BuildOut, lib: &str) {
+    let mut err = vec.Vec::<u8>.new();
+    let mut code = fmt_cmd.EXIT_OK;
+    match gpu_shim(lib, &mut err) {
+        Result.Ok(shim) => {
+            match ir_build.link_shim(shim.as_slice(), res.elf.as_slice(), &mut err) {
+                Result.Ok(elf) => {
+                    res.elf = elf;
+                    return;
+                }
+                Result.Err(c) => { code = c; }
+            }
+        }
+        Result.Err(c) => { code = c; }
+    }
+    res.code = code;
+    res.has_elf = false;
+    res.elf = vec.Vec::<u8>.new();
+    res.err.extend_from_slice(err.as_slice());
+}
+
+// The host shim of a `gpu-sm86` executable: the prebuilt `gpu-shim-<version>` when
+// `STAVE_SHIM_DIR` is set or one is installed beside the compiler, else one built (release) from
+// the library directory's `runtime-gpu/shim`. Err: the exit status, its message in `err`.
+fn gpu_shim(lib: &str, err: &mut vec.Vec<u8>) -> Result<vec.Vec<u8>, i32> {
+    let rt_gpu = paths.join(lib, "runtime-gpu");
+    let src = paths.join(rt_gpu.as_str(), "shim");
+    let man = paths.join(src.as_str(), "stave.toml");
+    let explicit = env.var(shim_locate.ENV_SHIM_DIR).is_some();
+    if explicit || shim_locate.locate(version.VERSION).is_ok() || !files.is_file(man.as_str()) { return ir_build.prebuilt_shim(err); }
+    let mut host = files.Target.{ name: string.String.new(), alias: string.String.new() };
+    match loops_cmd.target_of("x86_64-linux") {
+        Option.Some(t) => { host = t; }
+        Option.None => { return ir_build.prebuilt_shim(err); }
+    }
+    let mut c = Cli.defaults(true);
+    c.release = true;
+    c.root = text.string_of(src.as_bytes());
+    c.target = text.string_of(host.name.as_bytes());
+    let std_dir = paths.join(lib, "std");
+    let rt = loops_cmd.runtime_dir(lib, &host);
+    let fl = files.discover_bytes(src.as_bytes(), std_dir.as_str(), rt.as_str(), &host);
+    let set = source.read_all(&fl);
+    let mut built = execute_set(&c, &fl, &set, &host);
+    if built.code == fmt_cmd.EXIT_OK && built.has_elf { return Result.Ok(mem.replace(&mut built.elf, vec.Vec::<u8>.new())); }
+    let s = f"stave: cannot build the GPU host shim from {src}:\n";
+    err.extend_from_slice(s.as_bytes());
+    err.extend_from_slice(built.err.as_slice());
+    let code = if built.code == fmt_cmd.EXIT_BUG then fmt_cmd.EXIT_BUG else fmt_cmd.EXIT_USAGE;
+    return Result.Err(code);
 }
 
 pub fn run() -> i32 {
@@ -1905,7 +2015,8 @@ pub fn run() -> i32 {
         Result.Ok(res) => {
             let mut code = res.code;
             if code == fmt_cmd.EXIT_OK && res.has_elf {
-                let mode: u32 = if !cli.emit && bytes.is_wasm_target(bytes.target_row(cli.target.as_bytes())) then 420 else 493;
+                let tr = bytes.target_row(cli.target.as_bytes());
+                let mode: u32 = if !cli.emit && bytes.is_wasm_target(tr) then 420 else 493;
                 match io.write_file_atomic(res.out_path.as_str(), res.elf.as_slice(), mode) {
                     Result.Ok(_) => {}
                     Result.Err(e) => {

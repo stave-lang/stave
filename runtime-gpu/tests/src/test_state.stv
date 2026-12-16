@@ -1,0 +1,52 @@
+// Tests for runtime-gpu state block indexing, tls_ready == 0 gating, and out-of-range safety.
+
+import core.state_core;
+import std.debug;
+
+test fn state_block_lookup_never_falls_back_for_workers() {
+    let main_addr: usize = 0x10000;
+    let blocks_ptr: usize = 0x200000;
+    let stride: usize = 400;
+    let count: usize = 8;
+
+    // Thread 0 always maps to main_block, while tls_ready == 0 disables TLS lookup.
+    debug.assert(state_core.block_addr_for(0, main_addr, 0, 0, 0, stride) == main_addr, "tid 0 maps to main_block when blocks_ptr == 0");
+    debug.assert(state_core.tls_block_addr_for(0, 0, main_addr, 0, 0, 0, stride) == 0, "tls_ready == 0 returns null for tid 0");
+    debug.assert(state_core.tls_block_addr_for(0, 0, main_addr, blocks_ptr, count, 1, stride) == 0, "tls_ready == 0 returns null even with blocks table");
+    debug.assert(state_core.tls_block_addr_for(1, 0, main_addr, blocks_ptr, count, 1, stride) == main_addr, "tls_ready == 1 returns main_block for tid 0");
+
+    // Non-zero tids must NEVER fall back to main_block when blocks_ptr == 0 or out of range.
+    debug.assert(state_core.block_addr_for(1, main_addr, 0, 0, 1, stride) == 0, "tid != 0 with blocks_ptr == 0 returns null");
+    debug.assert(state_core.block_addr_for(32, main_addr, 0, count, 0, stride) == 0, "warp tid with blocks_ptr == 0 returns null");
+    debug.assert(state_core.tls_block_addr_for(1, 5, main_addr, 0, count, 1, stride) == 0, "tls lookup with blocks_ptr == 0 returns null");
+
+    // Out-of-range indices return null in both per-thread and per-warp modes.
+    debug.assert(state_core.block_addr_for(count, main_addr, blocks_ptr, count, 1, stride) == 0, "per-thread idx == count returns null");
+    debug.assert(state_core.block_addr_for(count + 10, main_addr, blocks_ptr, count, 1, stride) == 0, "per-thread idx > count returns null");
+    debug.assert(state_core.block_addr_for(count * 32, main_addr, blocks_ptr, count, 0, stride) == 0, "per-warp idx == count returns null");
+    debug.assert(state_core.block_addr_for(1, main_addr, blocks_ptr, count, 0, stride) == 0, "per-warp tid < 32 (idx == 0) returns null");
+    debug.assert(state_core.block_addr_for(31, main_addr, blocks_ptr, count, 0, stride) == 0, "per-warp tid 31 (idx == 0) returns null");
+
+    // Valid worker threads resolve to their disjoint slot.
+    debug.assert(state_core.block_addr_for(5, main_addr, blocks_ptr, count, 1, stride) == blocks_ptr + 5 * stride, "per-thread valid slot");
+    debug.assert(state_core.tls_block_addr_for(1, 5, main_addr, blocks_ptr, count, 1, stride) == blocks_ptr + 5 * stride, "per-thread tls valid slot");
+    debug.assert(state_core.block_addr_for(64, main_addr, blocks_ptr, count, 0, stride) == blocks_ptr + 2 * stride, "per-warp valid slot");
+    debug.assert(state_core.tls_block_addr_for(0, 64, main_addr, blocks_ptr, count, 0, stride) == 0, "per-warp tls_ready == 0 returns null");
+}
+
+test fn panic_owner_tokens_are_distinct_per_thread() {
+    // Threads with their own block: main (id 0) and slots 1..
+    let main_tok = state_core.panic_owner(true, 0, 0);
+    debug.assert(main_tok != 0, "a token is never the free value 0");
+    debug.assert(state_core.panic_owner(true, 0, 0) == main_tok, "same thread, same token");
+    // Threads sharing the scratch block: one token each, none equal to a block thread's.
+    for f in 1usize..200 {
+        let t = state_core.panic_owner(false, 0, f);
+        debug.assert(t != 0 && t != main_tok, "no-block thread differs from main");
+        debug.assert(t == state_core.panic_owner(false, 0, f), "no-block thread: same token twice");
+        debug.assert(t != state_core.panic_owner(false, 0, f + 1), "no-block threads differ");
+        for id in 0u64..200 {
+            debug.assert(t != state_core.panic_owner(true, id, f), "no-block thread differs from every slot thread");
+        }
+    }
+}

@@ -1,0 +1,244 @@
+// VMM-backed device heap reservation and initial physical mapping (`cuMemAddressReserve`,
+// `cuMemCreate`, `cuMemMap`, `cuMemSetAccess`). Never uses `cuMemAlloc`.
+import driver;
+import env;
+import image;
+import std.core;
+import std.string;
+import std.vec;
+
+pub const FRAME_POOL_BYTES: u64 = 32 * 1024 * 1024;
+pub const WARP_SIZE_U64: u64 = 32;
+pub const THREAD_STATE_BYTES: u64 = 168;
+pub const WARP_STATE_BYTES: u64 = 16;
+
+pub struct MappedChunk {
+    pub offset: u64,
+    pub size: u64,
+    pub handle: u64,
+}
+
+impl core.Copy for MappedChunk {}
+
+pub struct DeviceHeap {
+    pub base: u64,
+    pub reserved_size: u64,
+    pub mapped_size: u64,
+    pub gran: u64,
+    pub dev: i32,
+    pub primary_ctx: usize,
+    pub helper_ctx: usize,
+    pub chunks: vec.Vec<MappedChunk>,
+}
+
+impl DeviceHeap {
+    pub fn empty(dev: i32) -> DeviceHeap {
+        return DeviceHeap.{
+            base: 0,
+            reserved_size: 0,
+            mapped_size: 0,
+            gran: 0,
+            dev: dev,
+            primary_ctx: 0,
+            helper_ctx: 0,
+            chunks: vec.Vec::<MappedChunk>.new(),
+        };
+    }
+}
+
+pub fn align_up(v: u64, a: u64) -> u64 {
+    if a <= 1 { return v; }
+    let r = v % a;
+    if r == 0 { return v; }
+    if v > 0xFFFF_FFFF_FFFF_FFFFu64 - (a - r) { return 0xFFFF_FFFF_FFFF_FFFFu64; }
+    return v + (a - r);
+}
+
+pub fn min_initial_bytes(n_slots: u32, gran: u64) -> u64 {
+    let eff_gran = if gran > env.VMM_ALIGN_BYTES then gran else env.VMM_ALIGN_BYTES;
+    let slots = if n_slots == 0 then 1u64 else (n_slots as u64);
+    let ts_bytes = slots * WARP_SIZE_U64 * THREAD_STATE_BYTES;
+    let ws_bytes = slots * WARP_STATE_BYTES;
+    let wstates_start = align_up(FRAME_POOL_BYTES + ts_bytes, 16);
+    let states_end = wstates_start + ws_bytes;
+    return align_up(states_end, eff_gran);
+}
+
+// Packs CUmemAllocationProp in an 8-byte aligned [u64; 4] (32 B).
+pub fn make_alloc_prop(dev: i32) -> [u64; 4] {
+    let mut prop = [0u64; 4];
+    prop[0] = driver.CU_MEM_ALLOCATION_TYPE_PINNED as u64;
+    prop[1] = (driver.CU_MEM_LOCATION_TYPE_DEVICE as u64) | (((dev as% u32) as u64) << 32);
+    return prop;
+}
+
+pub fn make_access_desc(dev: i32) -> [u32; 3] {
+    return [
+        driver.CU_MEM_LOCATION_TYPE_DEVICE,
+        dev as% u32,
+        driver.CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
+    ];
+}
+
+pub const MAP_STAGE_CREATE: u8 = 1;
+pub const MAP_STAGE_MAP: u8 = 2;
+pub const MAP_STAGE_ACCESS: u8 = 3;
+
+pub fn map_stage_name(stage: u8) -> &str {
+    if stage == MAP_STAGE_CREATE { return "cuMemCreate"; }
+    if stage == MAP_STAGE_MAP { return "cuMemMap"; }
+    return "cuMemSetAccess";
+}
+
+// Maps `[heap.base + off, heap.base + off + size)` with a fresh physical handle and RW access.
+pub fn map_extent(
+    api: &driver.DriverApi,
+    heap: &mut DeviceHeap,
+    off: u64,
+    size: u64,
+) -> Result<(), (u8, i32)> {
+    let mut prop = make_alloc_prop(heap.dev);
+    let mut handle: u64 = 0;
+    let r_cre = api.mem_create(&mut handle, size, &mut prop[0] as *mut u64 as usize, 0);
+    if r_cre != driver.CUDA_SUCCESS {
+        return Result.Err((MAP_STAGE_CREATE, r_cre));
+    }
+
+    let addr = heap.base + off;
+    let r_map = api.mem_map(addr, size, 0, handle, 0);
+    if r_map != driver.CUDA_SUCCESS {
+        let _ = api.mem_release(handle);
+        return Result.Err((MAP_STAGE_MAP, r_map));
+    }
+
+    let mut desc = make_access_desc(heap.dev);
+    let r_acc = api.mem_set_access(addr, size, &mut desc[0] as *mut u32 as usize, 1);
+    if r_acc != driver.CUDA_SUCCESS {
+        let _ = api.mem_unmap(addr, size);
+        let _ = api.mem_release(handle);
+        return Result.Err((MAP_STAGE_ACCESS, r_acc));
+    }
+
+    heap.chunks.push(MappedChunk.{
+        offset: off,
+        size: size,
+        handle: handle,
+    });
+    return Result.Ok(());
+}
+
+pub fn reserve_heap(
+    api: &driver.DriverApi,
+    dev: i32,
+    cfg: &image.RuntimeConfig,
+) -> Result<DeviceHeap, string.String> {
+    let mut free_bytes: u64 = 0;
+    let mut total_bytes: u64 = 0;
+    let r_info = api.mem_get_info(&mut free_bytes, &mut total_bytes);
+    if r_info != driver.CUDA_SUCCESS {
+        return Result.Err(api.format_driver_error("cuMemGetInfo_v2", r_info));
+    }
+
+    let mut prop = make_alloc_prop(dev);
+    let mut gran: u64 = 0;
+    let r_gran = api.mem_get_allocation_granularity(
+        &mut gran,
+        &mut prop[0] as *mut u64 as usize,
+        driver.CU_MEM_ALLOC_GRANULARITY_MINIMUM,
+    );
+    if r_gran != driver.CUDA_SUCCESS {
+        return Result.Err(api.format_driver_error("cuMemGetAllocationGranularity", r_gran));
+    }
+    if gran < env.VMM_ALIGN_BYTES {
+        gran = env.VMM_ALIGN_BYTES;
+    }
+
+    let heap_max = env.resolve_heap_max(cfg.heap_max, free_bytes, gran)?;
+
+    let mut base: u64 = 0;
+    let r_res = api.mem_address_reserve(&mut base, heap_max, gran, 0, 0);
+    if r_res != driver.CUDA_SUCCESS {
+        return Result.Err(api.format_driver_error("cuMemAddressReserve", r_res));
+    }
+
+    return Result.Ok(DeviceHeap.{
+        base: base,
+        reserved_size: heap_max,
+        mapped_size: 0,
+        gran: gran,
+        dev: dev,
+        primary_ctx: 0,
+        helper_ctx: 0,
+        chunks: vec.Vec::<MappedChunk>.new(),
+    });
+}
+
+fn unmap_all_startup(api: &driver.DriverApi, heap: &mut DeviceHeap) {
+    while heap.chunks.len() > 0 {
+        match heap.chunks.pop() {
+            Option.Some(c) => {
+                let _ = api.mem_unmap(heap.base + c.offset, c.size);
+                let _ = api.mem_release(c.handle);
+            }
+            Option.None => { break; }
+        }
+    }
+    let _ = api.mem_address_free(heap.base, heap.reserved_size);
+    heap.mapped_size = 0;
+}
+
+pub fn map_initial_heap(
+    api: &driver.DriverApi,
+    heap: &mut DeviceHeap,
+    cfg: &image.RuntimeConfig,
+    n_slots: u32,
+) -> Result<(), string.String> {
+    let min_bytes = min_initial_bytes(n_slots, heap.gran);
+    if min_bytes > heap.reserved_size {
+        let max_mib = heap.reserved_size / (1024 * 1024);
+        let min_mib = min_bytes / (1024 * 1024);
+        let _ = api.mem_address_free(heap.base, heap.reserved_size);
+        return Result.Err(f"heap_max resolves to {max_mib} MiB, below the {min_mib} MiB runtime minimum");
+    }
+
+    let init_req = align_up(cfg.heap_initial, heap.gran);
+    let target = if init_req > min_bytes then init_req else min_bytes;
+    let initial = if target < heap.reserved_size then target else heap.reserved_size;
+
+    if !cfg.heap_release_enabled || initial <= min_bytes {
+        match map_extent(api, heap, 0, initial) {
+            Result.Ok(()) => {}
+            Result.Err(err) => {
+                let (st, code) = err;
+                let _ = api.mem_address_free(heap.base, heap.reserved_size);
+                return Result.Err(api.format_driver_error(map_stage_name(st), code));
+            }
+        }
+    } else {
+        match map_extent(api, heap, 0, min_bytes) {
+            Result.Ok(()) => {}
+            Result.Err(err) => {
+                let (st, code) = err;
+                let _ = api.mem_address_free(heap.base, heap.reserved_size);
+                return Result.Err(api.format_driver_error(map_stage_name(st), code));
+            }
+        }
+        let mut off = min_bytes;
+        while off < initial {
+            let rem = initial - off;
+            let step = if rem > heap.gran then heap.gran else rem;
+            match map_extent(api, heap, off, step) {
+                Result.Ok(()) => {}
+                Result.Err(err) => {
+                    let (st, code) = err;
+                    unmap_all_startup(api, heap);
+                    return Result.Err(api.format_driver_error(map_stage_name(st), code));
+                }
+            }
+            off = off + step;
+        }
+    }
+
+    heap.mapped_size = initial;
+    return Result.Ok(());
+}

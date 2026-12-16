@@ -23,7 +23,6 @@ import consteval;
 import decls;
 import generated.node_kinds;
 import generated.terminals;
-import intern;
 import mb;
 import mb_core;
 import mir;
@@ -132,19 +131,16 @@ fn try_err_info(x: &mb.In, bt: u32) -> (bool, u32, u32) {
     let def = tab.a_of(bt);
     if x.ds.kind.as_slice()[def as usize] != decls.DK_ENUM { return (false, NONE, NONE); }
     let xs = tab.x(bt);
-    let err_sym = intern.find_str(&x.nm.tab, mem.str_bytes("Err"));
-    let err_v = if err_sym == NONE then NONE else x.ds.step_member(def, err_sym);
+    let err_v = if x.q_err == NONE then NONE else x.ds.step_member(def, x.q_err);
     if err_v != NONE {
-        let ok_sym = intern.find_str(&x.nm.tab, mem.str_bytes("Ok"));
-        if ok_sym == NONE || x.ds.step_member(def, ok_sym) == NONE { return (false, NONE, NONE); }
+        if x.q_ok == NONE || x.ds.step_member(def, x.q_ok) == NONE { return (false, NONE, NONE); }
         if xs.len() != 6 || xs[0] != types.GA_TYPE || xs[3] != types.GA_TYPE { return (false, NONE, NONE); }
         let et = xs[4];
         if !mb_core.is_ty(et) { return (false, NONE, NONE); }
         return (true, x.ds.index.as_slice()[err_v as usize], et);
     }
-    let none_sym = intern.find_str(&x.nm.tab, mem.str_bytes("None"));
-    if none_sym == NONE || x.q_some == NONE { return (false, NONE, NONE); }
-    if x.ds.step_member(def, none_sym) == NONE || x.ds.step_member(def, x.q_some) == NONE { return (false, NONE, NONE); }
+    if x.q_none == NONE || x.q_some == NONE { return (false, NONE, NONE); }
+    if x.ds.step_member(def, x.q_none) == NONE || x.ds.step_member(def, x.q_some) == NONE { return (false, NONE, NONE); }
     if xs.len() != 3 || xs[0] != types.GA_TYPE { return (false, NONE, NONE); }
     return (true, NONE, NONE);
 }

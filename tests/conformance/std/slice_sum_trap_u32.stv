@@ -1,0 +1,14 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Overflow at std/slice.stv:"
+// Unsigned `u32` slice sum traps on exact horizontal overflow without per-lane wrap.
+import std.debug;
+
+fn main() -> i32 {
+    let v_ok: [u32; 4] = [0x4000_0000, 0x4000_0000, 0x4000_0000, 0x3FFF_FFFF];
+    let ok = (&v_ok[0..4]).sum();
+    debug.assert(ok == 0xFFFF_FFFF, "just below overflow");
+    let v_bad: [u32; 4] = [0x4000_0000; 4];
+    let bad = (&v_bad[0..4]).sum();
+    debug.assert(bad == 0, "unreachable");
+    return 0;
+}

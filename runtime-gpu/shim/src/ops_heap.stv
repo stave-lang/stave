@@ -1,0 +1,242 @@
+// Host-channel device heap growth and release RPC handlers (opcodes 30..31).
+import driver;
+import heap;
+import mem as chmem;
+import std.mem as smem;
+import std.sync;
+
+pub const MIN_GROW_BYTES: u64 = 64 * 1024 * 1024;
+pub const VMM_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
+
+// Computes the VMM mapping step (`>= 64 MiB` when room allows, aligned to `gran`, `<= heap_max`).
+pub fn plan_heap_grow(mapped: u64, reserved: u64, gran: u64, req_bytes: u64) -> Result<u64, i64> {
+    let eff_gran = if gran > VMM_CHUNK_BYTES then gran else VMM_CHUNK_BYTES;
+    if mapped > reserved {
+        return Result.Err(chmem.ENOMEM_I64);
+    }
+    if req_bytes == 0 {
+        return Result.Ok(0);
+    }
+    if req_bytes > 0xFFFF_FFFF_FFFF_FFFFu64 - (eff_gran - 1) {
+        return Result.Err(chmem.ENOMEM_I64);
+    }
+    let aligned_req = heap.align_up(req_bytes, eff_gran);
+    let room = reserved - mapped;
+    if aligned_req > room {
+        return Result.Err(chmem.ENOMEM_I64);
+    }
+    let min_step = heap.align_up(MIN_GROW_BYTES, eff_gran);
+    if aligned_req >= min_step {
+        return Result.Ok(aligned_req);
+    }
+    if min_step <= room {
+        return Result.Ok(min_step);
+    }
+    let aligned_room = room - (room % eff_gran);
+    if aligned_room < aligned_req {
+        return Result.Err(chmem.ENOMEM_I64);
+    }
+    return Result.Ok(aligned_room);
+}
+
+// Validates a trailing VMM release `[offset, offset + bytes)` at `gran` alignment.
+pub fn plan_heap_release(mapped: u64, gran: u64, offset: u64, bytes: u64) -> Result<(u64, u64), i64> {
+    let eff_gran = if gran > VMM_CHUNK_BYTES then gran else VMM_CHUNK_BYTES;
+    if bytes == 0 {
+        return if offset <= mapped then Result.Ok((offset, 0)) else Result.Err(chmem.EINVAL_I64);
+    }
+    if (offset % eff_gran) != 0 || (bytes % eff_gran) != 0 {
+        return Result.Err(chmem.EINVAL_I64);
+    }
+    if offset > mapped || bytes > mapped - offset || offset + bytes != mapped {
+        return Result.Err(chmem.EINVAL_I64);
+    }
+    return Result.Ok((offset, bytes));
+}
+
+fn grow_heap_locked(
+    api: &driver.DriverApi,
+    h: &mut heap.DeviceHeap,
+    req_bytes: u64,
+    release_enabled: bool,
+) -> Result<(u64, u64), i64> {
+    if h.base == 0 {
+        return Result.Err(chmem.ENOMEM_I64);
+    }
+    let step = plan_heap_grow(h.mapped_size, h.reserved_size, h.gran, req_bytes)?;
+    if step == 0 {
+        return Result.Ok((h.mapped_size, h.base + h.mapped_size));
+    }
+    let eff_gran = if h.gran > VMM_CHUNK_BYTES then h.gran else VMM_CHUNK_BYTES;
+    let start_chunks = h.chunks.len();
+    let start_off = h.mapped_size;
+
+    if !release_enabled {
+        match heap.map_extent(api, h, start_off, step) {
+            Result.Ok(()) => {}
+            Result.Err(_) => { return Result.Err(chmem.ENOMEM_I64); }
+        }
+    } else {
+        let mut off = start_off;
+        let end = start_off + step;
+        while off < end {
+            let rem = end - off;
+            let chunk = if rem > eff_gran then eff_gran else rem;
+            match heap.map_extent(api, h, off, chunk) {
+                Result.Ok(()) => {}
+                Result.Err(_) => {
+                    while h.chunks.len() > start_chunks {
+                        match h.chunks.pop() {
+                            Option.Some(c) => {
+                                let _ = api.mem_unmap(h.base + c.offset, c.size);
+                                let _ = api.mem_release(c.handle);
+                            }
+                            Option.None => { break; }
+                        }
+                    }
+                    return Result.Err(chmem.ENOMEM_I64);
+                }
+            }
+            off = off + chunk;
+        }
+    }
+
+    h.mapped_size = start_off + step;
+    return Result.Ok((h.mapped_size, h.base + h.mapped_size));
+}
+
+fn ensure_helper_ctx(api: &driver.DriverApi, h: &mut heap.DeviceHeap) -> bool {
+    if h.helper_ctx != 0 {
+        return api.ctx_set_current(h.helper_ctx) == driver.CUDA_SUCCESS;
+    }
+    let mut hc: usize = 0;
+    if api.ctx_create(&mut hc, 0, h.dev) != driver.CUDA_SUCCESS || hc == 0 {
+        return false;
+    }
+    h.helper_ctx = hc;
+    return true;
+}
+
+fn release_heap_locked(
+    api: &driver.DriverApi,
+    h: &mut heap.DeviceHeap,
+    offset: u64,
+    bytes: u64,
+) -> Result<u64, i64> {
+    if h.base == 0 {
+        return Result.Err(chmem.EINVAL_I64);
+    }
+    let (off, rel_bytes) = plan_heap_release(h.mapped_size, h.gran, offset, bytes)?;
+    if rel_bytes == 0 {
+        return Result.Ok(h.mapped_size);
+    }
+
+    let mut match_count: usize = 0;
+    let mut cursor = h.mapped_size;
+    let mut idx = h.chunks.len();
+    while cursor > off && idx > 0 {
+        idx = idx - 1;
+        let c = h.chunks.as_slice()[idx];
+        if c.offset + c.size != cursor || c.offset < off {
+            return Result.Err(chmem.EINVAL_I64);
+        }
+        cursor = c.offset;
+        match_count = match_count + 1;
+    }
+    if cursor != off {
+        return Result.Err(chmem.EINVAL_I64);
+    }
+
+    if !ensure_helper_ctx(api, h) {
+        if h.primary_ctx != 0 {
+            let _ = api.ctx_set_current(h.primary_ctx);
+        }
+        return Result.Err(chmem.EIO_I64);
+    }
+
+    let mut released_all = true;
+    for _k in 0..match_count {
+        if h.chunks.len() == 0 {
+            released_all = false;
+            break;
+        }
+        let top_idx = h.chunks.len() - 1;
+        let c = h.chunks.as_slice()[top_idx];
+        let r1 = api.mem_unmap(h.base + c.offset, c.size);
+        if r1 != driver.CUDA_SUCCESS {
+            released_all = false;
+            break;
+        }
+        h.mapped_size = c.offset;
+        let _ = h.chunks.pop();
+        let r2 = api.mem_release(c.handle);
+        if r2 != driver.CUDA_SUCCESS {
+            released_all = false;
+            break;
+        }
+    }
+
+    if h.primary_ctx != 0 {
+        let _ = api.ctx_set_current(h.primary_ctx);
+    }
+    if !released_all {
+        return Result.Err(chmem.EIO_I64);
+    }
+    return Result.Ok(h.mapped_size);
+}
+
+pub fn dispatch_heap(
+    api: &driver.DriverApi,
+    ch: &chmem.ChannelMem,
+    htod_stg: &mut chmem.StagingBuffer,
+    slot_addr: usize,
+    opcode: u16,
+    mask: u32,
+    stage: usize,
+    heap_lock: &sync.Mutex<heap.DeviceHeap, 1>,
+    release_enabled: bool,
+) -> bool {
+    if opcode != chmem.OP_HEAP_GROW && opcode != chmem.OP_HEAP_RELEASE {
+        return false;
+    }
+    let args_ptr = (slot_addr + 16) as *const [[u64; 8]; 32];
+    for lane in 0..32usize {
+        if (mask & (1u32 << (lane as% u32))) == 0 { continue; }
+        let a = unsafe("lane < 32 in ReqSlot.args") (*args_ptr)[lane];
+        if opcode == chmem.OP_HEAP_GROW {
+            let req_bytes = a[0];
+            let mut g = heap_lock.lock();
+            let res = grow_heap_locked(api, g.get_mut(), req_bytes, release_enabled);
+            smem.drop(g);
+            match res {
+                Result.Ok((new_mapped, new_end)) => {
+                    let _ = chmem.update_ctl_heap_mapped(api, ch, htod_stg, new_mapped);
+                    unsafe("stage is writable") { chmem.set_reply_lane(stage, lane, new_end, 0); }
+                }
+                Result.Err(eno) => {
+                    unsafe("stage is writable") { chmem.set_reply_lane(stage, lane, 0, eno as% u64); }
+                }
+            }
+        } else {
+            if !release_enabled {
+                unsafe("stage is writable") { chmem.set_reply_err(stage, lane, chmem.ENOSYS_I64); }
+                continue;
+            }
+            let offset = a[0];
+            let bytes = a[1];
+            let mut g = heap_lock.lock();
+            let res = release_heap_locked(api, g.get_mut(), offset, bytes);
+            smem.drop(g);
+            match res {
+                Result.Ok(new_mapped) => {
+                    let _ = chmem.update_ctl_heap_mapped(api, ch, htod_stg, new_mapped);
+                    unsafe("stage is writable") { chmem.set_reply_lane(stage, lane, 0, 0); }
+                }
+                Result.Err(eno) => {
+                    unsafe("stage is writable") { chmem.set_reply_err(stage, lane, eno); }
+                }
+            }
+        }
+    }
+    return true;
+}

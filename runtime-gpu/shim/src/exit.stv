@@ -1,0 +1,161 @@
+// Prints panic/device-fault/timing outputs at program exit, notifies any registered panic
+// sink, and terminates cleanly or immediately if parked warps/workers remain alive.
+import driver;
+import image;
+import mem as chmem;
+import poller;
+import report;
+import std.io;
+import std.mem as smem;
+import timings;
+
+fn read_panic_sink(svc: &poller.ShimServices) -> report.PanicSink {
+    let g = svc.sink_lock.lock();
+    let sink = *g.get();
+    smem.drop(g);
+    return sink;
+}
+
+fn emit_panic(
+    img: &image.GpuProgramImage,
+    err: &chmem.ErrorRecord,
+    svc: &poller.ShimServices,
+    full_msg: &[u8],
+    has_trace: bool,
+    trace_origin: u32,
+    trace_count: u32,
+    trace_ring: &[u32; 32],
+) {
+    let msg = report.format_gpu_panic_with_detail(
+        img,
+        err,
+        full_msg,
+        has_trace,
+        trace_origin,
+        trace_count,
+        trace_ring,
+    );
+    io.eprint(msg.as_str());
+    let sink = read_panic_sink(svc);
+    report.send_panic_sink_best_effort(&sink, msg.as_bytes());
+}
+
+fn emit_fault(api: &driver.DriverApi, cu_err: i32, svc: &poller.ShimServices) {
+    let err_name = api.error_name(cu_err);
+    let msg = report.format_device_fault(err_name.as_str());
+    io.eprint(msg.as_str());
+    let sink = read_panic_sink(svc);
+    report.send_panic_sink_best_effort(&sink, msg.as_bytes());
+}
+
+pub fn finish_and_exit(
+    api: &driver.DriverApi,
+    img: &image.GpuProgramImage,
+    ch: &chmem.ChannelMem,
+    outcome: poller.PollOutcome,
+    waiter: &poller.WaiterState,
+    svc: &poller.ShimServices,
+    t: &mut timings.RunTimings,
+) -> never {
+    t.stop_req_host_ns = outcome.stop_req_host_ns;
+    t.grid_exit_host_ns = waiter.exit_host_ns.load();
+
+    let mut has_ctl = false;
+    let mut ctl_err: i32 = 0;
+    let mut ctl = chmem.ControlBlock.zero();
+    match chmem.snapshot_ctl(api, ch) {
+        Result.Ok(c) => {
+            ctl = c;
+            has_ctl = true;
+            t.apply_ctl(&ctl, outcome.idle_enter, outcome.idle_leave);
+        }
+        Result.Err(cu_err) => {
+            ctl_err = cu_err;
+            t.idle_enter = outcome.idle_enter as u64;
+            t.idle_leave = outcome.idle_leave as u64;
+        }
+    }
+    if !has_ctl {
+        let g = svc.heap_lock.lock();
+        t.heap_mapped = g.get().mapped_size;
+        smem.drop(g);
+    }
+
+    let empty_msg: [u8; 0] = [];
+    let zero_ring = [0u32; 32];
+    let mut exit_code: i32 = 0;
+    let mut normal_exit = false;
+    match outcome.reason {
+        poller.StopReason.Exit(c) => {
+            exit_code = c;
+            normal_exit = true;
+        }
+        poller.StopReason.Panic(inline_err) => {
+            let mut err_rec = inline_err;
+            if inline_err.status == 0 && has_ctl && ctl.error.status != 0 {
+                err_rec = ctl.error;
+            }
+            emit_panic(
+                img,
+                &err_rec,
+                svc,
+                outcome.panic_msg.as_slice(),
+                outcome.panic_has_trace,
+                outcome.panic_trace_origin,
+                outcome.panic_trace_count,
+                &outcome.panic_trace_ring,
+            );
+            exit_code = 101;
+        }
+        poller.StopReason.Fault(cu_err) => {
+            emit_fault(api, cu_err, svc);
+            exit_code = 101;
+        }
+        poller.StopReason.ControlStopped(polled_ctl) => {
+            let eff = if has_ctl then ctl else polled_ctl;
+            if !has_ctl {
+                t.apply_ctl(&eff, outcome.idle_enter, outcome.idle_leave);
+            }
+            if eff.error.status != 0 {
+                emit_panic(img, &eff.error, svc, &empty_msg, false, image.NONE_U32, 0, &zero_ring);
+                exit_code = 101;
+            } else {
+                exit_code = eff.exit_code;
+                normal_exit = true;
+                ctl = eff;
+                has_ctl = true;
+            }
+        }
+        poller.StopReason.StreamEnded => {
+            if !has_ctl {
+                emit_fault(api, ctl_err, svc);
+                exit_code = 101;
+            } else if ctl.error.status != 0 {
+                emit_panic(img, &ctl.error, svc, &empty_msg, false, image.NONE_U32, 0, &zero_ring);
+                exit_code = 101;
+            } else {
+                exit_code = ctl.exit_code;
+                normal_exit = true;
+            }
+        }
+    }
+
+    if normal_exit && img.config.alloc_check && has_ctl && ctl.leak_report_ptr != 0 {
+        match chmem.snapshot_leak_report(api, ch, ctl.leak_report_ptr) {
+            Result.Ok(rep) => {
+                report.print_leak_report(img, &rep);
+            }
+            Result.Err(_) => {}
+        }
+    }
+
+    if img.config.timings {
+        let report_str = timings.format_all(t, &img.config);
+        io.eprint(report_str.as_str());
+    }
+
+    if ch.reply_stream != 0 {
+        let _ = api.stream_synchronize(ch.reply_stream);
+    }
+    api.exit_immediate(exit_code);
+}

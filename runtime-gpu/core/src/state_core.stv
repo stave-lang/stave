@@ -1,0 +1,51 @@
+// Pure-Stave state-block index calculation shared by `runtime.state` and CPU unit tests.
+
+pub fn block_addr_for(
+    tid: usize,
+    main_block_addr: usize,
+    blocks_ptr: usize,
+    blocks_count: usize,
+    blocks_per_thread: u32,
+    stride: usize,
+) -> usize {
+    if tid == 0 {
+        return main_block_addr;
+    }
+    if blocks_ptr == 0 {
+        return 0;
+    }
+    let idx = if blocks_per_thread != 0 then tid else tid / 32;
+    if idx == 0 || idx >= blocks_count {
+        return 0;
+    }
+    return blocks_ptr + idx * stride;
+}
+
+pub fn tls_block_addr_for(
+    tls_ready: u32,
+    tid: usize,
+    main_block_addr: usize,
+    blocks_ptr: usize,
+    blocks_count: usize,
+    blocks_per_thread: u32,
+    stride: usize,
+) -> usize {
+    if tls_ready == 0 {
+        return 0;
+    }
+    return block_addr_for(tid, main_block_addr, blocks_ptr, blocks_count, blocks_per_thread, stride);
+}
+
+// Bit set in the panic owner token of a thread without its own state block.
+pub const OWNER_NO_BLOCK: u64 = 1u64 << 63;
+
+// The token a thread writes into the panicking word: equal for two calls on one hardware
+// thread, different for any two threads. A thread with its own block is named by the block's
+// thread id; one without (it shares the scratch block) by its flat hardware thread id, tagged
+// so that it never equals a block thread's token.
+pub fn panic_owner(has_block: bool, block_thread_id: u64, flat_tid: usize) -> u64 {
+    if has_block {
+        return block_thread_id +% 1;
+    }
+    return OWNER_NO_BLOCK | (flat_tid as u64);
+}

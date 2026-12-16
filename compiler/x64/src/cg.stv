@@ -34,6 +34,7 @@ import ir.arith;
 import ir.bytes;
 import ir.features;
 import ir.grammar;
+import ir.known;
 import ir.model;
 import ir.print as irtext;
 import ir.types;
@@ -211,6 +212,7 @@ pub const NTAB: usize = 11;
 // where the module has no such symbol.
 pub struct Ctx {
     pub layouts: layout.Layouts,
+    pub known: known.Table,
     // The class of every type for a fn without 256-bit vector registers, with them, and in the
     // AVX-512 mode. They differ in which types have a class and in how a fn holds a mask, not in
     // how a value crosses a call.
@@ -262,6 +264,7 @@ impl Ctx {
         let c64 = abi.classify_all(m, &l, 64, true);
         return Ctx.{
             layouts: l,
+            known: known.Table.new(),
             cls16: c16,
             cls32: c32,
             cls64: c64,

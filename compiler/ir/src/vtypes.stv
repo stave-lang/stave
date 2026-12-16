@@ -296,6 +296,16 @@ pub fn cast_kind(op: u16) -> u8 {
     return 255;
 }
 
+// The lane cast kind of vector cast op `op`, or 255 for another op.
+pub fn vec_cast_kind(op: u16) -> u8 {
+    if op == ir_text_terminals.IR_T_VEC_DOT_CAST { return C_EXACT; }
+    if op == ir_text_terminals.IR_T_VEC_DOT_CAST_DOT_WRAP { return C_WRAP; }
+    if op == ir_text_terminals.IR_T_VEC_DOT_CAST_DOT_SAT { return C_SAT; }
+    if op == ir_text_terminals.IR_T_VEC_DOT_CAST_DOT_ROUND { return C_ROUND; }
+    if op == ir_text_terminals.IR_T_VEC_DOT_CAST_DOT_TRY { return C_TRY; }
+    return 255;
+}
+
 // Whether op `op` is one of the six comparison operations.
 pub fn is_compare(op: u16) -> bool {
     return op == ir_text_terminals.IR_T_KW_EQ || op == ir_text_terminals.IR_T_KW_NE || op == ir_text_terminals.IR_T_KW_LT || op == ir_text_terminals.IR_T_KW_LE || op == ir_text_terminals.IR_T_KW_GT || op == ir_text_terminals.IR_T_KW_GE;

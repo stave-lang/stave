@@ -22,6 +22,7 @@
 //   `str` pass. An argument of the error type has its own diagnostic. A body with a report has an
 //   error; one with an argument the checker did not type is left in an unknown state.
 import ast;
+import callgraph;
 import consteval;
 import decls;
 import diag;
@@ -40,11 +41,13 @@ import tc_facts;
 import tc_rows;
 import text;
 import unsafety;
+import ir.bytes;
 import ir.generated.intrinsic_table;
 import ir.generated.known_items;
 import ir.intrinsics;
 import ir.types;
 import ir.umap;
+import prims.col;
 import prims.search;
 import std.idx;
 import std.mem;
@@ -129,7 +132,7 @@ pub fn intrinsic_diags(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md:
         let name = nm.tab.text(ds.name.as_slice()[k] as usize);
         let m = ds.module.as_slice()[k];
         let p = if m == NONE then NONE else md.mod_pkg.as_slice()[m as usize];
-        let shipped = p != NONE && (p as usize) < fl.pkg_builtin.len() && fl.pkg_builtin.as_slice()[p as usize];
+        let shipped = p != NONE && (p as usize) < fl.pkg_builtin.len() && (fl.pkg_builtin.as_slice()[p as usize] || p == fl.shim_intrinsic_pkg);
         if !shipped {
             let b = extern_item(sg, tree, (tree.item_node.as_slice()[it as usize] + n) as usize);
             if b == NONE || blocks.get(b as u64) != NONE { continue; }
@@ -345,4 +348,127 @@ pub fn variadic_diags(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &sigs.Sig
     }
     unsafety.mark(tc, err.as_slice(), tc_facts.B_ERROR);
     unsafety.mark(tc, unk.as_slice(), tc_facts.B_ERROR_UNK);
+}
+
+fn is_c_fn(ds: &decls.Decls, sg: &sigs.Sigs, k: usize) -> bool {
+    return ds.kind.as_slice()[k] == decls.DK_FN && ds.flags.as_slice()[k] & (decls.F_EXTERN_IMPORT | decls.F_EXTERN_EXPORT) != 0 && sg.sflags.as_slice()[k] & sigs.SF_ABI_C != 0;
+}
+
+fn is_builtin_decl(ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, k: usize) -> bool {
+    let m = ds.module.as_slice()[k];
+    let p = if m == NONE then NONE else md.mod_pkg.as_slice()[m as usize];
+    return p != NONE && (p as usize) < fl.pkg_builtin.len() && fl.pkg_builtin.as_slice()[p as usize];
+}
+
+fn find_main_node(cg: &callgraph.Graph, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, nm: &intern.Interned) -> u32 {
+    let main_sym = modules.lookup(&nm.tab, mem.str_bytes("main"));
+    if main_sym == NONE { return NONE; }
+    for p in 0..fl.pkg_root.len() {
+        if !fl.pkg_root.as_slice()[p] || p >= md.pkg_root_mod.len() { continue; }
+        let rm = md.pkg_root_mod.as_slice()[p];
+        if rm == NONE { continue; }
+        let d = ds.module_item(rm, main_sym);
+        if d == NONE || ds.kind.as_slice()[d as usize] != decls.DK_FN { return NONE; }
+        if (d as usize) < cg.of_decl.len() { return cg.of_decl.as_slice()[d as usize]; }
+        return NONE;
+    }
+    return NONE;
+}
+
+fn emit_c_declared(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, skip: &[bool]) {
+    let mut buf = vec.Vec::<u8>.new();
+    for k in 0..ds.decls() {
+        if skip[k] || !is_c_fn(ds, sg, k) || is_builtin_decl(ds, md, fl, k) { continue; }
+        let c = k as% u32;
+        let (nf, ns, nz) = decls.span(ds, md, lx, set, t, c);
+        d.begin(1201, "declared");
+        buf.clear();
+        decls.decl_path(&mut buf, ds, md, nm, c);
+        d.arg("name", buf.as_slice());
+        d.end(nf, ns, nz);
+    }
+}
+
+// E1201 (`declared` case) when targeting `gpu-sm86` and no call graph was built.
+pub fn gpu_c_decl_diags(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, target_row: u32) {
+    if !bytes.is_gpu_target(target_row) { return; }
+    let skip = col.filled(ds.decls(), false);
+    emit_c_declared(d, sg, ds, md, fl, nm, lx, set, t, skip.as_slice());
+}
+
+// E1201 over `extern "C"` calls reachable from `main` (with call chain) and any remaining
+// non-builtin `extern "C"` declarations when targeting `gpu-sm86`.
+pub fn gpu_c_diags(d: &mut diag.Diags, cg: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, target_row: u32) {
+    if !bytes.is_gpu_target(target_row) { return; }
+    let nd = ds.decls();
+    let mut reported = col.filled(nd, false);
+    let main_n = find_main_node(cg, ds, md, fl, nm);
+    if main_n != NONE && (main_n as usize) < cg.nodes() {
+        let nn = cg.nodes();
+        let mut seen = col.filled(nn, false);
+        let mut parent_node = col.filled(nn, NONE);
+        let mut parent_edge = col.filled(nn, NONE);
+        let mut queue = vec.Vec::<u32>.new();
+        let mut reached = vec.Vec::<u32>.new();
+        seen.as_mut_slice()[main_n as usize] = true;
+        queue.push(main_n);
+        let mut head: usize = 0;
+        while head < queue.len() {
+            let u = queue.as_slice()[head];
+            head = head + 1;
+            let lo = cg.lo.as_slice()[u as usize] as usize;
+            let hi = cg.lo.as_slice()[u as usize + 1] as usize;
+            for ei in lo..hi {
+                let v = cg.to.as_slice()[ei];
+                if (v as usize) >= nn || seen.as_slice()[v as usize] { continue; }
+                seen.as_mut_slice()[v as usize] = true;
+                parent_node.as_mut_slice()[v as usize] = u;
+                parent_edge.as_mut_slice()[v as usize] = ei as% u32;
+                let vd = cg.decl.as_slice()[v as usize];
+                if cg.kind.as_slice()[v as usize] == callgraph.NK_FN && vd != NONE && (vd as usize) < nd && is_c_fn(ds, sg, vd as usize) {
+                    if !reported.as_slice()[vd as usize] {
+                        reported.as_mut_slice()[vd as usize] = true;
+                        reached.push(v);
+                    }
+                    if ds.flags.as_slice()[vd as usize] & decls.F_EXTERN_EXPORT != 0 {
+                        queue.push(v);
+                    }
+                } else {
+                    queue.push(v);
+                }
+            }
+        }
+        let mut buf = vec.Vec::<u8>.new();
+        let mut chain_edges = vec.Vec::<u32>.new();
+        for ri in 0..reached.len() {
+            let v = reached.as_slice()[ri];
+            let vd = cg.decl.as_slice()[v as usize];
+            chain_edges.clear();
+            let mut cur = v;
+            while cur != NONE && cur != main_n {
+                let pe = parent_edge.as_slice()[cur as usize];
+                if pe == NONE { break; }
+                chain_edges.push(pe);
+                cur = parent_node.as_slice()[cur as usize];
+            }
+            if chain_edges.len() == 0 { continue; }
+            let call_tok = cg.site.as_slice()[chain_edges.as_slice()[0] as usize];
+            let (pf, ps, pz) = if call_tok != NONE && call_tok != callgraph.SITE_UNKNOWN && (call_tok as usize) < t.start.len() then modules.tok_span(lx, set, t, call_tok) else decls.span(ds, md, lx, set, t, vd);
+            d.begin(1201, "");
+            buf.clear();
+            decls.decl_path(&mut buf, ds, md, nm, vd);
+            d.arg("name", buf.as_slice());
+            let mut j = chain_edges.len();
+            while j > 1 {
+                j = j - 1;
+                let st = cg.site.as_slice()[chain_edges.as_slice()[j] as usize];
+                if st == NONE || st == callgraph.SITE_UNKNOWN || (st as usize) >= t.start.len() { continue; }
+                let (cf, cs, cz) = modules.tok_span(lx, set, t, st);
+                if cf == pf && cs == ps && cz == pz { continue; }
+                d.role("call", cf, cs, cz);
+            }
+            d.end(pf, ps, pz);
+        }
+    }
+    emit_c_declared(d, sg, ds, md, fl, nm, lx, set, t, reported.as_slice());
 }

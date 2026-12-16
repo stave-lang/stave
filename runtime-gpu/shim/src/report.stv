@@ -1,0 +1,347 @@
+// Formats and prints GPU startup failures, panics, device faults, leak summaries, and panic
+// sink CBOR frames.
+import driver;
+import image;
+import mem as chmem;
+import std.core;
+import std.io;
+import std.mem as smem;
+import std.string;
+import std.vec;
+
+pub const KIND_BOUNDS: u32 = 0;
+pub const KIND_OVERFLOW: u32 = 1;
+pub const KIND_DIV_BY_ZERO: u32 = 2;
+pub const KIND_ASSERT: u32 = 3;
+pub const KIND_OUT_OF_MEMORY: u32 = 4;
+pub const KIND_STACK_OVERFLOW: u32 = 5;
+pub const KIND_UNWRAP: u32 = 6;
+pub const KIND_UNSUPPORTED_CPU: u32 = 7;
+pub const KIND_DEADLOCK: u32 = 8;
+pub const KIND_CONTRACT: u32 = 9;
+pub const KIND_HW_STACK_OVERFLOW: u32 = 10;
+pub const KIND_ALLOC_CHECK: u32 = 11;
+
+pub const ALLOC_CHECK_DOUBLE_FREE: u64 = 0;
+pub const ALLOC_CHECK_INVALID_FREE: u64 = 1;
+pub const ALLOC_CHECK_REDZONE: u64 = 2;
+
+pub const STDERR_FD: i32 = 2;
+pub const MAX_PANIC_SINK_PREFIX: usize = 256;
+
+const SOL_SOCKET: i32 = 1;
+const SO_SNDTIMEO: i32 = 21;
+const MSG_NOSIGNAL: u32 = 0x4000;
+const ENOTSOCK_ISIZE: isize = -88;
+
+pub struct PanicSink {
+    pub fd: i32,
+    pub prefix_len: usize,
+    pub prefix: [u8; MAX_PANIC_SINK_PREFIX],
+}
+
+impl core.Copy for PanicSink {}
+
+impl PanicSink {
+    pub fn new() -> PanicSink {
+        return PanicSink.{
+            fd: STDERR_FD,
+            prefix_len: 0,
+            prefix: [0u8; MAX_PANIC_SINK_PREFIX],
+        };
+    }
+
+    pub fn clear(&mut self) {
+        self.fd = STDERR_FD;
+        self.prefix_len = 0;
+    }
+
+    pub fn set(&mut self, handle: i32, prefix: &[u8]) -> Result<(), i64> {
+        if handle < 0 {
+            return Result.Err(chmem.EBADF_I64);
+        }
+        if handle == 0 {
+            self.clear();
+            return Result.Ok(());
+        }
+        if prefix.len() > MAX_PANIC_SINK_PREFIX {
+            return Result.Err(chmem.EINVAL_I64);
+        }
+        self.fd = handle;
+        self.prefix_len = prefix.len();
+        for i in 0..prefix.len() {
+            self.prefix[i] = prefix[i];
+        }
+        return Result.Ok(());
+    }
+
+    pub fn on_close(&mut self, closed_fd: i32) {
+        if closed_fd > 0 && closed_fd != STDERR_FD && self.fd == closed_fd {
+            self.clear();
+        }
+    }
+
+    pub fn is_registered(&self) -> bool {
+        return self.fd > 0 && self.fd != STDERR_FD;
+    }
+
+    pub fn output_fd(&self) -> i32 {
+        return if self.fd > 0 then self.fd else STDERR_FD;
+    }
+}
+
+pub fn format_cannot_start(reason: &str) -> string.String {
+    return f"stave: cannot start GPU program: {reason}\n";
+}
+
+pub fn print_cannot_start(reason: &str) {
+    let line = format_cannot_start(reason);
+    io.eprint(line.as_str());
+}
+
+pub fn format_device_fault(err_name: &str) -> string.String {
+    return f"device fault: {err_name} (unsafe code or compiler bug)\n";
+}
+
+pub fn print_device_fault(err_name: &str) {
+    let line = format_device_fault(err_name);
+    io.eprint(line.as_str());
+}
+
+pub fn format_alloc_check_what(img: &image.GpuProgramImage, ops: &[u64; 4]) -> string.String {
+    let sub = ops[0];
+    if sub == ALLOC_CHECK_DOUBLE_FREE {
+        return string.String.from_str("double free");
+    }
+    if sub == ALLOC_CHECK_INVALID_FREE {
+        return string.String.from_str("invalid free");
+    }
+    if sub == ALLOC_CHECK_REDZONE {
+        let size = ops[1];
+        let alloc_site = ops[2] as% u32;
+        let loc = format_site_file_line_col(img, alloc_site);
+        return f"red zone overwritten (block of {size} B allocated at {loc})";
+    }
+    return string.String.from_str("invalid block");
+}
+
+fn format_site_file_line_col(img: &image.GpuProgramImage, site_id: u32) -> string.String {
+    if site_id == image.NONE_U32 || (site_id as usize) >= img.sites.len() {
+        return string.String.from_str("<unknown>:0:0");
+    }
+    let s = img.sites.as_slice()[site_id as usize];
+    let mut file = "<unknown>";
+    if s.file_id != image.NONE_U32 && (s.file_id as usize) < img.files.len() {
+        file = img.files.get_ref(s.file_id as usize).as_str();
+    }
+    let ln = s.line;
+    let col = s.col;
+    return f"{file}:{ln}:{col}";
+}
+
+pub fn panic_kind_name(img: &image.GpuProgramImage, err: &chmem.ErrorRecord) -> string.String {
+    let k = err.kind;
+    if k == KIND_BOUNDS { return string.String.from_str("Bounds"); }
+    if k == KIND_OVERFLOW { return string.String.from_str("Overflow"); }
+    if k == KIND_DIV_BY_ZERO { return string.String.from_str("DivByZero"); }
+    if k == KIND_ASSERT { return string.String.from_str("Assert"); }
+    if k == KIND_OUT_OF_MEMORY { return string.String.from_str("OutOfMemory"); }
+    if k == KIND_STACK_OVERFLOW { return string.String.from_str("StackOverflow"); }
+    if k == KIND_UNWRAP { return string.String.from_str("Unwrap"); }
+    if k == KIND_UNSUPPORTED_CPU { return string.String.from_str("UnsupportedCpu"); }
+    if k == KIND_DEADLOCK { return string.String.from_str("Deadlock"); }
+    if k == KIND_CONTRACT { return string.String.from_str("Contract"); }
+    if k == KIND_HW_STACK_OVERFLOW { return string.String.from_str("HwStackOverflow"); }
+    if k == KIND_ALLOC_CHECK {
+        let what = format_alloc_check_what(img, &err.operands);
+        return f"AllocCheck({what})";
+    }
+    return string.String.from_str("Unknown");
+}
+
+fn extract_record_msg(err: &chmem.ErrorRecord) -> string.String {
+    let max_n = if (err.msg_len as usize) < chmem.ERR_MSG_CAP then (err.msg_len as usize) else chmem.ERR_MSG_CAP;
+    let mut n: usize = 0;
+    while n < max_n && err.msg[n] != 0 {
+        n = n + 1;
+    }
+    if n == 0 { return string.String.new(); }
+    let mut v = vec.Vec::<u8>.with_capacity(n);
+    v.extend_from_slice(&err.msg[0..n]);
+    return match string.String.from_utf8(v) {
+        Result.Ok(s) => s,
+        Result.Err(_) => string.String.new(),
+    };
+}
+
+pub fn format_gpu_panic_with_detail(
+    img: &image.GpuProgramImage,
+    err: &chmem.ErrorRecord,
+    full_msg: &[u8],
+    has_trace: bool,
+    trace_origin: u32,
+    trace_count: u32,
+    trace_ring: &[u32; 32],
+) -> string.String {
+    let mut out = format_gpu_panic_header(img, err, full_msg);
+    if has_trace {
+        if trace_origin != image.NONE_U32 {
+            let oloc = img.format_site(trace_origin);
+            let line = f"  from {oloc}\n";
+            out.push_str(line.as_str());
+        }
+        let kept = if trace_count > 32 then 32usize else trace_count as usize;
+        let skipped = if trace_count > 32 then trace_count - 32 else 0u32;
+        if skipped > 0 {
+            let line = f"  ({skipped} earlier via sites not kept)\n";
+            out.push_str(line.as_str());
+        }
+        let first = (trace_count as usize) - kept;
+        for i in 0..kept {
+            let site_id = trace_ring[(first + i) % 32];
+            let vloc = img.format_site(site_id);
+            let line = f"  via {vloc}\n";
+            out.push_str(line.as_str());
+        }
+    }
+    return out;
+}
+
+fn format_gpu_panic_header(
+    img: &image.GpuProgramImage,
+    err: &chmem.ErrorRecord,
+    full_msg: &[u8],
+) -> string.String {
+    let kind_str = panic_kind_name(img, err);
+    let loc = img.format_site(err.site_id);
+    let bx = err.block[0];
+    let by = err.block[1];
+    let bz = err.block[2];
+    let tx = err.thread[0];
+    let ty = err.thread[1];
+    let tz = err.thread[2];
+    let mut out = f"panic: {kind_str} at {loc} (thread block ({bx},{by},{bz}) thread ({tx},{ty},{tz}))\n";
+    if err.kind == KIND_ASSERT || err.kind == KIND_CONTRACT {
+        let mut msg = string.String.new();
+        if full_msg.len() > 0 {
+            let mut v = vec.Vec::<u8>.with_capacity(full_msg.len());
+            v.extend_from_slice(full_msg);
+            match string.String.from_utf8(v) {
+                Result.Ok(s) => { msg = s; }
+                Result.Err(_) => { msg = extract_record_msg(err); }
+            }
+        } else {
+            msg = extract_record_msg(err);
+        }
+        if !msg.is_empty() {
+            let line = f"  {msg}\n";
+            out.push_str(line.as_str());
+        }
+    }
+    return out;
+}
+
+pub fn format_gpu_panic(img: &image.GpuProgramImage, err: &chmem.ErrorRecord) -> string.String {
+    let empty: [u8; 0] = [];
+    return format_gpu_panic_header(img, err, &empty);
+}
+
+pub fn print_gpu_panic(img: &image.GpuProgramImage, err: &chmem.ErrorRecord) {
+    let s = format_gpu_panic(img, err);
+    io.eprint(s.as_str());
+}
+
+// Encodes `[u32 LE length][prefix][CBOR text string header][report bytes]` for the panic sink.
+pub fn encode_panic_sink_frame(sink: &PanicSink, report_bytes: &[u8]) -> vec.Vec<u8> {
+    let n = report_bytes.len();
+    let hdr_len: usize = if n <= 23 then 1 else if n <= 255 then 2 else if n <= 65535 then 3 else 5;
+    let payload_len = sink.prefix_len + hdr_len + n;
+    let mut frame = vec.Vec::<u8>.with_capacity(4 + payload_len);
+    let plen32 = payload_len as% u32;
+    frame.push(plen32 as% u8);
+    frame.push((plen32 >> 8) as% u8);
+    frame.push((plen32 >> 16) as% u8);
+    frame.push((plen32 >> 24) as% u8);
+    if sink.prefix_len > 0 {
+        frame.extend_from_slice(&sink.prefix[0..sink.prefix_len]);
+    }
+    if n <= 23 {
+        frame.push((0x60 | n) as% u8);
+    } else if n <= 255 {
+        frame.push(0x78u8);
+        frame.push(n as% u8);
+    } else if n <= 65535 {
+        frame.push(0x79u8);
+        frame.push((n >> 8) as% u8);
+        frame.push(n as% u8);
+    } else {
+        frame.push(0x7Au8);
+        frame.push((n >> 24) as% u8);
+        frame.push((n >> 16) as% u8);
+        frame.push((n >> 8) as% u8);
+        frame.push(n as% u8);
+    }
+    frame.extend_from_slice(report_bytes);
+    return frame;
+}
+
+pub fn send_panic_sink_best_effort(sink: &PanicSink, report_bytes: &[u8]) {
+    if !sink.is_registered() { return; }
+    let tv: [i64; 2] = [0, 100_000];
+    let r_to = unsafe("tv is a readable 16-byte struct timeval") driver.sys_setsockopt(
+        sink.fd,
+        SOL_SOCKET,
+        SO_SNDTIMEO,
+        &tv as *const [i64; 2] as usize,
+        16,
+    );
+    if r_to == ENOTSOCK_ISIZE && sink.prefix_len == 0 {
+        let mut done: usize = 0;
+        let base = smem.slice_ptr(report_bytes) as usize;
+        while done < report_bytes.len() {
+            let w = unsafe("report_bytes[done..] is readable") driver.sys_write(sink.fd, base + done, report_bytes.len() - done);
+            if (w as i64) == -chmem.EINTR_I64 { continue; }
+            if w <= 0 { break; }
+            done = done + (w as% usize);
+        }
+        return;
+    }
+    let frame = encode_panic_sink_frame(sink, report_bytes);
+    let fslice = frame.as_slice();
+    let fbase = smem.slice_ptr(fslice) as usize;
+    let mut done: usize = 0;
+    while done < fslice.len() {
+        let s = unsafe("fslice[done..] is readable") driver.sys_sendto(
+            sink.fd,
+            fbase + done,
+            fslice.len() - done,
+            MSG_NOSIGNAL,
+            0,
+            0,
+        );
+        if (s as i64) == -chmem.EINTR_I64 { continue; }
+        if s <= 0 { break; }
+        done = done + (s as% usize);
+    }
+}
+
+pub fn format_leak_report(img: &image.GpuProgramImage, rep: &chmem.LeakReport) -> string.String {
+    let errs = rep.errors;
+    let leaks = rep.leak_count;
+    let bytes = rep.leak_bytes;
+    let mut out = f"alloc-check: {errs} errors, {leaks} leaks ({bytes} B)\n";
+    let n = if (rep.shown as usize) < chmem.MAX_LEAK_ENTRIES then (rep.shown as usize) else chmem.MAX_LEAK_ENTRIES;
+    for i in 0..n {
+        let e = rep.entries[i];
+        let sz = e.size;
+        let loc = img.format_site(e.site_id);
+        let line = f"alloc-check: leak {sz} B allocated at {loc}\n";
+        out.push_str(line.as_str());
+    }
+    return out;
+}
+
+pub fn print_leak_report(img: &image.GpuProgramImage, rep: &chmem.LeakReport) {
+    let s = format_leak_report(img, rep);
+    io.eprint(s.as_str());
+}

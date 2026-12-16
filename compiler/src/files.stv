@@ -69,6 +69,8 @@ pub struct FileList {
     pub pkg_root: vec.Vec<bool>,
     pub pkg_lib: vec.Vec<bool>,
     pub pkg_dir_raw: ragged.Ragged<u8>,
+    // ordered package index of the host GPU shim when it is the root package, else NONE
+    pub shim_intrinsic_pkg: u32,
     // package p binds `dep_name[k]` to package `dep_pkg[k]` for k in dep_off[p]..dep_off[p + 1]
     pub dep_off: vec.Vec<u32>,
     pub dep_name: vec.Vec<string.String>,
@@ -101,6 +103,7 @@ impl FileList {
             pkg_root: vec.Vec::<bool>.new(),
             pkg_lib: vec.Vec::<bool>.new(),
             pkg_dir_raw: ragged.Ragged::<u8>.new(),
+            shim_intrinsic_pkg: NONE,
             dep_off: off,
             dep_name: vec.Vec::<string.String>.new(),
             dep_pkg: vec.Vec::<u32>.new(),
@@ -543,6 +546,7 @@ pub fn discover_bytes(root: &[u8], std_dir: &str, runtime_dir: &str, t: &Target)
     let mut queue = vec.Vec::<u32>.new();
     let cwd = working_dir();
     let root_lossy = text.lossy_str(root);
+    let mut root_is_shim = false;
     if paths.has_extension_bytes(root, "stv") && is_file_bytes(root) {
         l.name.push(string.String.from_str("main"));
         let pdir_b = paths.parent_bytes(root);
@@ -566,7 +570,11 @@ pub fn discover_bytes(root: &[u8], std_dir: &str, runtime_dir: &str, t: &Target)
         l.f_abs_raw.push_row(root);
         l.f_mod.push(string.String.from_str("main"));
     } else {
-        queue.push(l.add_package(root, dir_key(root_lossy.as_str(), cwd.as_str()), false, true, t));
+        let root_key = dir_key(root_lossy.as_str(), cwd.as_str());
+        let std_parent = paths.parent(std_dir);
+        let shim_key = dir_key(paths.join(std_parent.as_str(), "runtime-gpu/shim").as_str(), cwd.as_str());
+        root_is_shim = text.eq(root_key.as_bytes(), shim_key.as_bytes());
+        queue.push(l.add_package(root, root_key, false, true, t));
     }
     let s = l.add_package(mem.str_bytes(std_dir), dir_key(std_dir, cwd.as_str()), true, false, t);
     *l.name.get_mut(s as usize) = string.String.from_str("std");
@@ -628,6 +636,10 @@ pub fn discover_bytes(root: &[u8], std_dir: &str, runtime_dir: &str, t: &Target)
         if !*l.builtin.get_ref(p) { l.bind(p as% u32, "std", s); }
     }
     let mut out = ordered(&l);
+    if root_is_shim {
+        let rp = root_pkg_idx(&out);
+        if rp < out.pkg_name.len() { out.shim_intrinsic_pkg = rp as% u32; }
+    }
     for m in 0..l.m_pkg.len() {
         out.man_pkg.push(dup(l.name.get_ref(*l.m_pkg.get_ref(m) as usize)));
         out.man_abs.push(dup(l.m_abs.get_ref(m)));
@@ -721,14 +733,24 @@ pub fn root_pkg_idx(fl: &FileList) -> usize {
     return NONE as usize;
 }
 
-fn manifest_run_stack(fl: &FileList, single: bool, pkg_name: &str) -> (bool, u64) {
+fn root_manifest_bytes(fl: &FileList, single: bool, pkg_name: &str) -> Option<&[u8]> from fl {
     if single || fl.man_pkg.len() == 0 || fl.man_off.len() < 2 || !text.eq(fl.man_pkg.get_ref(0).as_bytes(), mem.str_bytes(pkg_name)) {
-        return (false, 0);
+        return Option.None;
     }
     let lo = fl.man_off.as_slice()[0] as usize;
     let hi = fl.man_off.as_slice()[1] as usize;
-    if hi > fl.man_bytes.len() || lo >= hi { return (false, 0); }
-    let (doc, _) = manifest.read(&fl.man_bytes.as_slice()[lo..hi]);
+    if hi > fl.man_bytes.len() || lo >= hi { return Option.None; }
+    return Option.Some(&fl.man_bytes.as_slice()[lo..hi]);
+}
+
+fn manifest_run_stack(fl: &FileList, single: bool, pkg_name: &str) -> (bool, u64) {
+    let empty: [u8; 0] = [];
+    let mut src: &[u8] = &empty;
+    match root_manifest_bytes(fl, single, pkg_name) {
+        Option.Some(b) => { src = b; }
+        Option.None => { return (false, 0); }
+    }
+    let (doc, _) = manifest.read(src);
     let mut re: usize = 0;
     match doc.find(0, mem.str_bytes("run")) {
         Option.Some(x) => { re = x; }
@@ -768,11 +790,30 @@ pub fn root_meta(fl: &FileList, root: &str) -> (bool, bool, string.String, bool,
 
 // Returns optional `(initial_pages, max_pages)` from `[wasm]` of the root package's manifest.
 pub fn root_wasm_pages(fl: &FileList, single: bool, pkg_name: &str) -> (Option<u32>, Option<u32>) {
-    if single || fl.man_pkg.len() == 0 || fl.man_off.len() < 2 || !text.eq(fl.man_pkg.get_ref(0).as_bytes(), mem.str_bytes(pkg_name)) {
-        return (Option.None, Option.None);
+    return match root_manifest_bytes(fl, single, pkg_name) {
+        Option.Some(src) => manifest.read_wasm_pages(src),
+        Option.None => (Option.None, Option.None),
+    };
+}
+
+// The `[gpu]` configuration of the root package's manifest (`manifest_check.gpu_config`):
+// defaults without a manifest or `[gpu]` table; None when `[gpu]` is invalid (the manifest check
+// reports it, so a build that gets this far has no invalid `[gpu]`).
+pub fn manifest_gpu_config(fl: &FileList, single: bool, pkg_name: &str) -> Option<manifest_check.GpuConfig> {
+    let empty: [u8; 0] = [];
+    let mut src: &[u8] = &empty;
+    match root_manifest_bytes(fl, single, pkg_name) {
+        Option.Some(b) => { src = b; }
+        Option.None => { return Option.Some(manifest_check.GpuConfig.default()); }
     }
-    let lo = fl.man_off.as_slice()[0] as usize;
-    let hi = fl.man_off.as_slice()[1] as usize;
-    if hi > fl.man_bytes.len() || lo >= hi { return (Option.None, Option.None); }
-    return manifest.read_wasm_pages(&fl.man_bytes.as_slice()[lo..hi]);
+    let (doc, _) = manifest.read(src);
+    let mut ge: usize = 0;
+    match doc.find(0, mem.str_bytes("gpu")) {
+        Option.Some(x) => { ge = x; }
+        Option.None => { return Option.Some(manifest_check.GpuConfig.default()); }
+    }
+    return match doc.sub_table(ge) {
+        Option.Some(gt) => manifest_check.gpu_config(&doc, src, gt),
+        Option.None => Option.None,
+    };
 }

@@ -600,6 +600,7 @@ pub struct Lower {
     pub s_mono: lw_mono_st.St,
     pub s_place: lw_place_st.St,
     pub gpu_kernels: vec.Vec<u32>,
+    pub kernel_only: bool,
 }
 
 // The tables the instance facts read (`inst`), from lowering's inputs and its kinds: the one
@@ -728,6 +729,7 @@ pub fn new(tq: tc_traits.Tq, bk: bkinds.BKinds, ds: &decls.Decls, ntypes: usize)
         s_mono: lw_mono_st.new(),
         s_place: lw_place_st.new(),
         gpu_kernels: vec.Vec::<u32>.new(),
+        kernel_only: false,
     };
 }
 
@@ -764,6 +766,7 @@ pub fn lower_mode(lo: &mut Lower, module: &mut model.Module, sg: &sigs.Sigs, ds:
         base: base,
     };
     lo.s_mono.release = release;
+    lo.kernel_only = false;
     module.target = target;
     module.mode = if release then model.MODE_RELEASE else model.MODE_DEBUG;
     module.level = model.LEVEL_LOWERED;
