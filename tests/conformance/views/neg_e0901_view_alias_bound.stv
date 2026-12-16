@@ -1,7 +1,8 @@
 //~ CHECK-ONLY
 // An alias's own param takes the same view rule as a struct's: a view that breaks a trait bound of
 // the param is E0901 for that bound, and E0414 only when every such bound holds. A view that meets
-// every bound of an impl without `view` is E0414 at the impl's method.
+// every bound of an impl without `view` is E0414 at the impl's method. An alias whose target names
+// another alias is one written site: its view is refused once.
 import std.mem;
 import std.vec;
 
@@ -24,6 +25,10 @@ fn direct(w: W<&u8>) {} //~ ERROR E0901
 fn through_alias_bound_holds(a: A<&u32>) {} //~ ERROR E0414
 
 fn owned(a: A<u32>) {}
+
+type D<U> = A<&U>; //~ ERROR E0414
+
+fn through_alias_of_alias(d: D<u32>) {} //~ ERROR E0414
 
 fn zeroed_view<T: view + mem.Zeroable>() -> usize {
     let v = vec.Vec::<T>.zeroed(1); //~ ERROR E0414

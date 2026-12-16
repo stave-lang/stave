@@ -1099,7 +1099,7 @@ fix = { description = "give `{name}` an owned type, or store a raw pointer (`*co
 code = "E0414"
 severity = "error"
 area = "kinds"
-rule = "generic parameter instantiated with a view without the `T: view` bound: at every use of a generic fn, method, impl, or type (a call, a fn item used as a value, an operator, a trait method's own params); an impl whose param has no `view` bound does not apply to a view; a trait bound of the param (other than `Flat` and `Frozen`) the view breaks is reported instead (E0901 case `view`), at an alias's own params too; case `container`: the param is of a struct or enum of the built-in packages; case `container-impl`: of an impl of one (that impl refuses the view, whatever the type takes); case `drop`: an `impl Drop` whose param has no `view` bound at a place where its type takes one (a destructor runs for every instance of its type)"
+rule = "generic parameter instantiated with a view without the `T: view` bound: at every use of a generic fn, method, impl, or type (a call, a fn item used as a value, an operator, a trait method's own params); an impl whose param has no `view` bound does not apply to a view; a trait bound of the param (other than `Flat` and `Frozen`) the view breaks is reported instead (E0901 case `view`), at an alias's own params too; case `container`: the param is of a struct or enum of the built-in packages; case `container-impl`: of an impl in the built-in packages of one (that impl refuses the view, whatever the type takes); case `impl`: of an impl outside the built-in packages of a struct or enum (the impl's own param needs the bound); case `drop`: an `impl Drop` whose param has no `view` bound at a place where its type takes one (a destructor runs for every instance of its type)"
 holes = { param = "name", type = "type", generic = "path" }
 message = "`{type}` is a view, but parameter `{param}` of `{generic}` has no `view` bound"
 labels = [{ at = "primary", text = "view type argument" }, { at = "param", text = "`{param}` declared here" }]
@@ -1114,6 +1114,11 @@ fix = { description = "keep `{type}` in a local or in a container whose paramete
 message = "`{type}` is a view, and the impl of `{generic}` used here does not accept views: its parameter `{param}` has no `view` bound"
 labels = [{ at = "primary", text = "view type argument" }, { at = "param", text = "`{param}` declared here" }]
 fix = { description = "pass an owned type for `{param}`: this impl of `{generic}` applies to no view" }
+
+[diag.cases.impl]
+message = "`{type}` is a view, but parameter `{param}` of the impl of `{generic}` used here has no `view` bound"
+labels = [{ at = "primary", text = "view type argument" }, { at = "param", text = "`{param}` declared here" }]
+fix = { description = "add the bound `{param}: view` to this impl of `{generic}`, or pass an owned type" }
 
 [diag.cases.drop]
 message = "`impl Drop for {type}` does not cover views: `{generic}` takes a view there, but parameter `{param}` of the impl has no `view` bound"

@@ -1392,6 +1392,15 @@ fn ptx_intrinsic(s: &mut cx.Cx, i: usize, res: u32, ty: u32, ol: usize, on: usiz
         s.end();
         return;
     }
+    // bulk moves lower alike in a kernel and in a program (`fixed_space` settles each mode's spaces)
+    if nm.eq(mem.str_bytes("copy_bytes")) || nm.eq(mem.str_bytes("fill_bytes")) {
+        if on != 3 {
+            s.fail("copy_bytes/fill_bytes: 3 operands");
+            return;
+        }
+        if nm.eq(mem.str_bytes("copy_bytes")) { emit_copy_bytes(s, ol); } else { emit_fill_bytes(s, ol); }
+        return;
+    }
     if s.is_program && ptx_program_intrinsic(s, i, res, ty, ol, on, nm) {
         return;
     }
@@ -2986,22 +2995,6 @@ fn ptx_program_intrinsic(s: &mut cx.Cx, i: usize, res: u32, ty: u32, ol: usize, 
         s.op("stacksave.u64 ");
         s.emit_val(res);
         s.end();
-        return true;
-    }
-    if nm.eq(mem.str_bytes("copy_bytes")) {
-        if on != 3 {
-            s.fail("copy_bytes: 3 operands");
-            return true;
-        }
-        emit_copy_bytes(s, ol);
-        return true;
-    }
-    if nm.eq(mem.str_bytes("fill_bytes")) {
-        if on != 3 {
-            s.fail("fill_bytes: 3 operands");
-            return true;
-        }
-        emit_fill_bytes(s, ol);
         return true;
     }
     if nm.eq(mem.str_bytes("match_any_u32")) && on == 2 && res != cx.NONE {
