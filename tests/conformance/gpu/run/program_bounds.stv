@@ -1,0 +1,19 @@
+//~ TARGET gpu-sm86
+//~ EXIT 101
+//~ STDOUT program_bounds.stdout
+//~ STDERR-CONTAINS "panic: Bounds at program_bounds.stv:10:"
+// An index past the end traps on the device: exit 101 with the source location of the index.
+import std.env;
+import std.io;
+
+fn pick(xs: &[u32], i: usize) -> u32 {
+    return xs[i];
+}
+
+fn main() -> i32 {
+    let xs: [u32; 3] = [1, 2, 3];
+    io.print("before\n");
+    let v = pick(&xs, env.count() + 3);
+    io.print(f"after {v}\n");
+    return 0;
+}

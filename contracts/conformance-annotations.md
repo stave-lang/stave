@@ -55,7 +55,9 @@ number) gets the same meaning as `STDOUT expected.stdout` / `EXIT n`.
   and every stated expectation must hold. A run past
   the `stave test` time limit ([cli.md](cli.md) "Time limit") is killed and fails the test.
 - A target the host cannot run (without `--runner`) is E1001 for run tests: reported as "not run",
-  never "passed". Check-only and negative tests are not affected.
+  never "passed". Check-only and negative tests are not affected. A `gpu-sm86` binary runs only
+  from the GPU suite's `run/` (device execution enabled) or `run-nodev/` directory, on an x86-64
+  host; elsewhere its run test is E1001.
 - Every code in an annotation must exist in the registry: the union of
   [diagnostic-codes.md](diagnostic-codes.md), [gpu-diagnostics.md](gpu-diagnostics.md) (E11xx),
   and [gpu-program-diagnostics.md](gpu-program-diagnostics.md) (E12xx). Otherwise the test is

@@ -8,7 +8,8 @@
 // line) multiset; a positive one iff it exits 0 with exactly the annotated warnings, and, as a
 // run test, its binary then runs from memory in the test's base directory (stdin `/dev/null`,
 // output captured, killed at the time limit) and meets every `STDOUT`, `STDERR-CONTAINS`, and
-// `EXIT` expectation. A target this CPU cannot run is `not run` (E1001). `RESOURCE-LIMIT` and
+// `EXIT` expectation. A target this CPU cannot run is `not run` (E1001); a `gpu-sm86` binary runs
+// only from a `gpu/run/` or `gpu/run-nodev/` directory, on an x86-64 CPU. `RESOURCE-LIMIT` and
 // `INTERP-REPORT` have no effect here, as in `stave test` (other tools read them).
 //
 // A test is `ok` only when stage1 checked everything stage0's verdict rests on, and `not run`
@@ -813,13 +814,22 @@ fn run_one(c: &conf_spec.Case, ts: &conf_spec.Spec, tname: &str, runner: &Option
     if !front && !ts.parse_only { return judge_parsed_only(ts, tname, res.code, status, &obs); }
     let v = judge_build(ts, res.code, status, &obs);
     if v.o != O_PASSED || ts.negative() || check_only || ts.parse_only { return v; }
-    let gated = gate_gpu_run(case_gpu_kind(c), gpu_run_enabled(), v);
+    let gpu_kind = case_gpu_kind(c);
+    let gated = gate_gpu_run(gpu_kind, gpu_run_enabled(), v);
     if gated.o != O_PASSED || !ts.is_run() { return gated; }
-    let is_wasm = bytes.is_wasm_target(bytes.target_row(target.name.as_bytes()));
-    let has_runner = wasm_runner.has_words(runner);
-    if !run_cmd.runnable(&target) && !(is_wasm && has_runner) {
-        let tn = target.name.as_str();
-        return verdict(O_NOT_RUN, f"E1001: target {tn} is not runnable on this host (binary built; pass --runner to run it)");
+    let row = bytes.target_row(target.name.as_bytes());
+    let is_wasm = bytes.is_wasm_target(row);
+    if bytes.is_gpu_target(row) {
+        // a device run needs a device directory: `run/` (gated above) or `run-nodev/`
+        if (gpu_kind != GPU_RUN && gpu_kind != GPU_RUN_NODEV) || !run_cmd.gpu_runnable() {
+            return verdict(O_NOT_RUN, string.String.from_str("E1001: target gpu-sm86 is not runnable here (binary built; it runs from gpu/run/ or gpu/run-nodev/ on an x86-64 host)"));
+        }
+    } else {
+        let has_runner = wasm_runner.has_words(runner);
+        if !run_cmd.runnable(&target) && !(is_wasm && has_runner) {
+            let tn = target.name.as_str();
+            return verdict(O_NOT_RUN, f"E1001: target {tn} is not runnable on this host (binary built; pass --runner to run it)");
+        }
     }
     if !res.has_elf { return verdict(O_FAILED, string.String.from_str("harness: no binary was built")); }
     if is_wasm {

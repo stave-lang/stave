@@ -1,0 +1,27 @@
+//~ TARGET gpu-sm86
+//~ STDOUT program_args.stdout
+// `std.env` on the device reads the host process's argv through the shim.
+import std.env;
+import std.io;
+
+fn main() -> i32 {
+    let n = env.count();
+    match env.arg(0) {
+        Option.Some(a) => {
+            if a.len() == 0 {
+                io.eprint("argv[0] is empty\n");
+                return 1;
+            }
+        }
+        Option.None => {
+            io.eprint("no argv[0]\n");
+            return 1;
+        }
+    }
+    if env.arg(n).is_some() {
+        io.eprint("an argument past the count\n");
+        return 1;
+    }
+    io.print(f"args: {n}\n");
+    return 0;
+}
