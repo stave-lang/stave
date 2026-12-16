@@ -418,7 +418,7 @@ Common flags come after the subcommand (`stave build --release`, not `stave --re
   ``stave: target gpu-sm86: only `stave build` and `stave run` link a gpu-sm86 executable``; `test
   --target gpu-sm86` refuses before building: ``stave: target gpu-sm86: `stave test` links no gpu-sm86
   executable, so it cannot run tests on it; run a device program with `stave run --target gpu-sm86`,
-  or run the device conformance cases with `stave test` and no `--target```).
+  or run the device conformance cases with `stave test` and no `--target`).
 - `--compiler auto|cpu|gpu` (planned for GPU daemon): select CPU vs resident GPU compiler. Probe
   failures report E1302/E1303/E1304, memory estimates report E1301.
 - `--dump=STAGE[,STAGE...] --dump-dir DIR`: writes `DIR/STAGE.txt` per stage (`tokens items ast
