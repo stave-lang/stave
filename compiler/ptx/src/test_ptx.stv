@@ -1053,6 +1053,24 @@ test fn copy_bytes_lowers_to_wide_moves() {
     debug.assert(count(s, "$L__CPH_") == 2 * 7 && count(s, "isspacep.local ") == 4, "byte head per width, byte tail, fallback loop");
 }
 
+// A kernel lowers bulk moves as a program does (`[T].copy_from` and `fill` in a kernel fn).
+test fn kernel_lowers_bulk_moves() {
+    let t = ptx(&[
+        "type t0 int u 8",
+        "type t1 ptr mut t0",
+        "type t2 ptr const t0",
+        "type t3 int u size",
+        "fn @0 main.k(t1, t2, t3) {",
+        "b0(%0: t1, %1: t2, %2: t3):",
+        "  intrinsic.copy_bytes () %0 %1 %2",
+        "  intrinsic.fill_bytes () %0 7 %2",
+        "  ret",
+        "}",
+    ]);
+    let s = t.as_slice();
+    debug.assert(has(s, ".visible .entry main$2ek(") && has(s, "$L__CPH_") && has(s, "$L__FWU_"), "copy_bytes and fill_bytes lower in a kernel");
+}
+
 test fn program_fail_panic_and_intrinsics() {
     let t = ptx(&[
         "decl d0 enum main.TryOpt",
