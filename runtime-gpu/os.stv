@@ -81,10 +81,18 @@ pub const O_CLOEXEC: u32 = 524288;
 pub const O_PATH: u32 = 2097152;
 pub const AT_REMOVEDIR: u32 = 512;
 pub const O_NONBLOCK: u32 = 2048;
+// the x86-64 host's value: the host channel passes open flags through
+pub const O_NOFOLLOW: u32 = 131072;
 
 pub const STAT_SIZE: usize = 144;
 // Host channel op 7 writes the 88-byte StatWire layout with mode at offset 16.
 pub const STAT_MODE_OFF: usize = wire.STAT_OFF_MODE;
+pub const STAT_UID_OFF: usize = wire.STAT_OFF_UID;
+pub const STAT_DEV_OFF: usize = wire.STAT_OFF_DEV;
+pub const STAT_INO_OFF: usize = wire.STAT_OFF_INO;
+pub const STAT_SIZE_OFF: usize = wire.STAT_OFF_SIZE;
+pub const STAT_MTIME_OFF: usize = wire.STAT_OFF_MTIME_NS;
+pub const STAT_CTIME_OFF: usize = wire.STAT_OFF_CTIME_NS;
 pub const S_IFMT: u32 = 61440;
 pub const S_IFDIR: u32 = 16384;
 pub const S_IFREG: u32 = 32768;
@@ -410,6 +418,17 @@ fn fstat(fd: i32, st: *mut u8) -> isize {
     }
     unsafe("tmp was allocated with size STAT_WIRE_SIZE and align 8") { alloc.free(tmp, wire.STAT_WIRE_SIZE, 8); }
     return r;
+}
+
+// The time at byte `off` of a StatWire filled by `fstat` (`STAT_MTIME_OFF`, `STAT_CTIME_OFF`: one
+// i64 of nanoseconds) in nanoseconds since the Unix epoch; 0 for a time before it.
+pub fn stat_time_ns(st: &[u8], off: usize) -> u64 {
+    let mut v: u64 = 0;
+    for k in 0..8usize {
+        v = v | ((st[off + k] as u64) << ((k as% u64) * 8));
+    }
+    if (v as% i64) < 0 { return 0; }
+    return v;
 }
 
 pub fn lseek(fd: i32, off: i64, whence: i32) -> isize {

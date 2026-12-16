@@ -86,10 +86,20 @@ pub const O_PATH: u32 = 2097152;
 pub const AT_REMOVEDIR: u32 = 512;
 // an open that never waits (a FIFO opened for reading has no writer yet)
 pub const O_NONBLOCK: u32 = 2048;
+// an open that refuses a symlink as the last path component (ELOOP)
+pub const O_NOFOLLOW: u32 = sys.O_NOFOLLOW;
 
 // `struct stat` (fstat): the u32 `st_mode` at this arch's offset; its S_IFMT bits give the kind.
 pub const STAT_SIZE: usize = 144;
 pub const STAT_MODE_OFF: usize = sys.STAT_MODE_OFF;
+pub const STAT_UID_OFF: usize = sys.STAT_UID_OFF;
+// u64 `st_dev`, u64 `st_ino`, i64 `st_size`, and the `struct timespec` `st_mtim` and `st_ctim`:
+// the same offsets on x86-64 and AArch64.
+pub const STAT_DEV_OFF: usize = 0;
+pub const STAT_INO_OFF: usize = 8;
+pub const STAT_SIZE_OFF: usize = 48;
+pub const STAT_MTIME_OFF: usize = 88;
+pub const STAT_CTIME_OFF: usize = 104;
 pub const S_IFMT: u32 = 61440;
 pub const S_IFDIR: u32 = 16384;
 pub const S_IFREG: u32 = 32768;
@@ -211,6 +221,22 @@ pub fn close(fd: i32) -> isize {
 pub unsafe("st points to a writable buffer of at least 144 bytes")
 fn fstat(fd: i32, st: *mut u8) -> isize {
     return unsafe("fstat writes the arch's struct stat (at most 144 bytes) at st, writable (this fn's obligation)") sys.sc2(SYS_FSTAT, fd_arg(fd), mut_arg(st));
+}
+
+fn stat_u64(st: &[u8], off: usize) -> u64 {
+    let mut v: u64 = 0;
+    for k in 0..8usize {
+        v = v | ((st[off + k] as u64) << ((k as% u64) * 8));
+    }
+    return v;
+}
+
+// The time at byte `off` of a `struct stat` filled by `fstat` (`STAT_MTIME_OFF`, `STAT_CTIME_OFF`)
+// in nanoseconds since the Unix epoch; 0 for a time before it.
+pub fn stat_time_ns(st: &[u8], off: usize) -> u64 {
+    let s = stat_u64(st, off) as% i64;
+    if s < 0 { return 0; }
+    return (s as% u64) *% 1000000000 +% stat_u64(st, off + 8);
 }
 
 pub fn lseek(fd: i32, off: i64, whence: i32) -> isize {
