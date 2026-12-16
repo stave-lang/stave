@@ -107,6 +107,7 @@ const K_STRUCT_LIT: u8 = node_kinds.KIND_STRUCT_LIT;
 const K_ARGS: u8 = node_kinds.KIND_ARGS;
 const K_PARAMS: u8 = node_kinds.KIND_PARAMS;
 const K_PARAM: u8 = node_kinds.KIND_PARAM;
+const K_BOUND: u8 = node_kinds.KIND_BOUND;
 const K_BLOCK: u8 = node_kinds.KIND_BLOCK;
 
 // The resolutions of every use, by (item, key node), then offset: `resolve`'s rows with a
@@ -3516,14 +3517,17 @@ fn alias_enum_variant(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
     return ds.member_kind(adt_d, vname, decls.DK_VARIANT);
 }
 
-// Whether the fields of a literal decide every generic param of struct or enum adt_d: each a
-// type param that is the whole type of one of its n fields (field rows from flo, the fields in
-// `s_kids` order: by position, else their indices in `s_flds` from klo).
-fn fields_decide(cx: &Cx, ev: &Ev, adt_d: u32, flo: usize, klo: usize, n: usize, by_pos: bool) -> bool {
+// Whether the fields of a literal decide every generic param of struct or enum adt_d: each an
+// unbounded type param that is the whole type of one of its n fields (field rows from flo, the
+// fields in `s_kids` order: by position, else their indices in `s_flds` from klo). A bounded
+// param is not decided here: a const-expr does not check the arguments it infers against bounds.
+fn fields_decide(cx: &Cx, tree: &ast.Ast, ds: &decls.Decls, ev: &Ev, adt_d: u32, flo: usize, klo: usize, n: usize, by_pos: bool) -> bool {
     let glo = cx.gens.lo.as_slice()[adt_d as usize] as usize;
     let ng = cx.gens.lo.as_slice()[adt_d as usize + 1] as usize - glo;
+    let base = tree.item_node.as_slice()[ds.item.as_slice()[adt_d as usize] as usize] as usize;
     for i in 0..ng {
         if cx.gens.is_const.as_slice()[glo + i] { return false; }
+        if child(tree, base, base + cx.gens.node.as_slice()[glo + i] as usize, K_BOUND) != NONE { return false; }
         let mut found = false;
         for q in 0..n {
             let fi = if by_pos then q else ev.s_flds.as_slice()[klo + q] as usize;
@@ -3833,7 +3837,7 @@ fn plan_variant(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interne
         }
     } else if !adt_args_from(cx, tree, t, nm, set, cut, ds, ce, ev.it, sc, adt_d, want, targs, &mut gargs) {
         // arguments neither written nor wanted: a call's fields decide them (`finish_lit_infer`)
-        if !from_call || targs != NONE || ce.pend || !fields_decide(cx, ev, adt_d, flo, 0, fn_, true) {
+        if !from_call || targs != NONE || ce.pend || !fields_decide(cx, tree, ds, ev, adt_d, flo, 0, fn_, true) {
             args_undecided(cx, tree, ce, ev, r0, if from_call then at else unit);
             return NONE;
         }
@@ -4123,7 +4127,7 @@ fn plan_struct(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned
     let packed_vi = if is_enum then 0x8000_0000u32 | vi else vi;
     let packed_cnt = ((fn_ as% u32) << 16) | kept_cnt;
     if infer {
-        if !fields_decide(cx, ev, adt_d, flo, klo as usize, kept_cnt as usize, false) {
+        if !fields_decide(cx, tree, ds, ev, adt_d, flo, klo as usize, kept_cnt as usize, false) {
             args_undecided(cx, tree, ce, ev, r0, at);
             return NONE;
         }

@@ -1,7 +1,8 @@
 //~ CHECK-ONLY
 // A literal in a const-expr inside a written type whose fields decide its generic arguments is
 // checked as in a body: fields of one param's type that differ are E0201, and literals only
-// leave it unknown (E0202). Each type reports its first error.
+// leave it unknown (E0202). A bounded param is not inferred there: its arguments are written or
+// come from the expected type (else E0904). Each type reports its first error.
 struct Cell<T> {
     v: T,
     w: T,
@@ -17,12 +18,22 @@ struct S<T> {
     b: [T; 2],
 }
 
+trait Tr {}
+
+impl Tr for u16 {}
+
+struct W<T: Tr> {
+    v: T,
+    n: usize,
+}
+
 type Mixed = [u8; Cell.{ v: 1usize, w: 2u8 }.v]; //~ ERROR E0201
 type Open = [u8; Cell.{ v: 1, w: 2 }.v]; //~ ERROR E0202
 type MixedRecord = [u8; (G.V.{ x: 1usize, y: 2u16 }, 1usize).1]; //~ ERROR E0201
 type MixedTuple = [u8; (G.U(1u8, 2usize), 1usize).1]; //~ ERROR E0201
 type FloatInt = [u8; (G.U(1.0, 2usize), 1usize).1]; //~ ERROR E0201
 type NestedMixed = [u8; S.{ a: 1usize, b: [3u8, 4] }.a]; //~ ERROR E0201
+type Bounded = [u8; W.{ v: 1u8, n: 2 }.n]; //~ ERROR E0904
 
 fn main() -> i32 {
     let a = Cell.{ v: 1usize, w: 2u8 }.v; //~ ERROR E0201
