@@ -184,6 +184,8 @@ else
 fi
 
 mkdir -p "$OUT/bin" "$OUT/logs"
+# No writes under $HOME: the built GPU host shim is cached here.
+export XDG_CACHE_HOME="$OUT/cache"
 fail=0
 ran=0
 idx=0
