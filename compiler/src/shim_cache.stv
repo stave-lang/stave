@@ -143,8 +143,10 @@ fn owned(m: &io.Meta, uid: u32) -> bool {
 pub enum Refusal {
     // it cannot be made or looked at, or the user id is unknown
     Unavailable,
-    // it is no directory (or a symlink), or another user owns it
+    // it is no directory, or another user owns it
     NotOwned,
+    // it is a symlink (to a directory: `create_dir_all` took it)
+    Symlink,
     // group or others may write it
     SharedWrite,
 }
@@ -159,9 +161,18 @@ impl Refusal {
         match self {
             Refusal.Unavailable => {}
             Refusal.NotOwned => { why = Option.Some("it is not a directory owned by you"); }
+            Refusal.Symlink => { why = Option.Some("it is a symlink"); }
             Refusal.SharedWrite => { why = Option.Some("it is writable by group or others"); }
         }
         return why;
+    }
+
+    // How the user mends it, for the warning.
+    fn mend(&self) -> &str {
+        return match self {
+            Refusal.Symlink => "replace it with a directory",
+            _ => "fix its owner or mode",
+        };
     }
 
     // The warning line for a refused `dir`, only the first time in this process.
@@ -169,7 +180,8 @@ impl Refusal {
         match self.reason() {
             Option.Some(r) => {
                 if WARNED.swap(true) { return Option.None; }
-                return Option.Some(f"stave: warning: GPU shim cache {dir} is disabled: {r} (fix its owner or mode, or set {ENV_SWITCH}=0)\n");
+                let fix = self.mend();
+                return Option.Some(f"stave: warning: GPU shim cache {dir} is disabled: {r} ({fix}, or set {ENV_SWITCH}=0)\n");
             }
             Option.None => { return Option.None; }
         }
@@ -201,7 +213,14 @@ pub fn open_checked(dir: &str) -> Result<Cache, Refusal> {
     }
     match io.metadata_nofollow(dir) {
         Result.Ok(m) => {
-            if !m.kind.is_dir() || m.uid != uid { return Result.Err(Refusal.NotOwned); }
+            if !m.kind.is_dir() {
+                let to_dir = match io.metadata(dir) {
+                    Result.Ok(t) => t.kind.is_dir(),
+                    Result.Err(_) => false,
+                };
+                return Result.Err(if to_dir then Refusal.Symlink else Refusal.NotOwned);
+            }
+            if m.uid != uid { return Result.Err(Refusal.NotOwned); }
             if !owned(&m, uid) { return Result.Err(Refusal.SharedWrite); }
         }
         Result.Err(_) => { return Result.Err(Refusal.Unavailable); }

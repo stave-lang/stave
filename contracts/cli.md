@@ -415,10 +415,11 @@ Common flags come after the subcommand (`stave build --release`, not `stave --re
   owned by another user can swap the directory after the check, which lets it serve only entries of this
   user that pass the checks above (never another program's shim; nothing runs from the cache) and
   place or delete `gpu-shim-` files in the directory it names. A miss, or a cache that cannot be read or
-  written, costs a rebuild, with no message; except that a directory that exists but is not owned by
-  the user, or that group or others can write, disables the cache with one warning on stderr per
-  process (`stave: warning: GPU shim cache <dir> is disabled: <why> (fix its owner or mode, or set
-  STAVE_SHIM_CACHE=0)`; none under `--diagnostics json`). An entry is written to a fresh temporary file,
+  written, costs a rebuild, with no message; except that a directory that exists but is a symlink, is
+  not owned by the user, or that group or others can write, disables the cache with one warning on
+  stderr per process (`stave: warning: GPU shim cache <dir> is disabled: <why> (<fix>, or set
+  STAVE_SHIM_CACHE=0)`, `<fix>` being `replace it with a directory` for a symlink, else `fix its owner
+  or mode`; none under `--diagnostics json`, whether the build succeeds or fails). An entry is written to a fresh temporary file,
   `fsync`ed, and renamed into place; a hit refreshes its modification time (a failure is ignored); each
   store keeps the 8 most recently used entries (stored or hit, by modification time) and removes the
   cache's temporary files older than one hour. A missing, unreadable, or invalid shim is exit 2 (`stave:

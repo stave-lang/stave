@@ -2,11 +2,13 @@
 // permission bits, and owner of a file, a directory, and a symlink (a process's own /proc links:
 // std has no way to make a symlink) with and without following it; a no-follow read that refuses
 // a symlink and a directory; an atomic write that sets its mode, replaces the file with a new
-// inode, and leaves no temporary file; a touch that moves the modification time forward.
+// inode, and leaves no temporary file; a touch that moves the modification time forward, of a file,
+// a directory, and a symlink itself (made by /bin/ln) while its target keeps its own.
 import std.debug;
 import std.env;
 import std.io;
 import std.mem;
+import std.process;
 import std.string;
 import std.time;
 import std.vec;
@@ -74,6 +76,23 @@ fn say(what: &str, r: Result<(), io.Error>) {
         Result.Ok(_) => { io.print("ok\n"); }
         Result.Err(e) => { say_err(e); }
     }
+}
+
+fn wait_50ms() {
+    let t0 = time.now_ns();
+    while time.now_ns() - t0 < 50000000 {}
+}
+
+// `ln -s target link` by /bin/ln (else /usr/bin/ln); whether it exits 0.
+fn symlink(target: &str, link: &str) -> bool {
+    let mut ln = "/bin/ln";
+    if io.kind(ln).is_err() { ln = "/usr/bin/ln"; }
+    let image = io.read_file(ln).unwrap();
+    let mut args = vec.Vec::<string.String>.new();
+    args.push(string.String.from_str("-s"));
+    args.push(string.String.from_str(target));
+    args.push(string.String.from_str(link));
+    return process.run_image("ln", image.as_slice(), args.as_slice(), "/", false, 30000).unwrap().exit == 0;
 }
 
 fn names(dir: &str) -> usize {
@@ -145,8 +164,7 @@ fn main() -> i32 {
     io.print(f"entries after failures {n2}\n");
 
     let before = io.metadata(f.as_str()).unwrap().mtime_ns;
-    let t0 = time.now_ns();
-    while time.now_ns() - t0 < 50000000 {}
+    wait_50ms();
     say("touch", io.touch(f.as_str()));
     let after = io.metadata(f.as_str()).unwrap();
     let moved = after.mtime_ns > before;
@@ -155,6 +173,27 @@ fn main() -> i32 {
     io.print(f"touch moved mtime forward {moved} size kept {size_kept} perm kept {perm_kept}\n");
     say("touch missing", io.touch(f"{d}/none"));
     say("touch nul", io.touch("x\0y"));
+    let dir_before = io.metadata(d.as_str()).unwrap().mtime_ns;
+    wait_50ms();
+    say("touch dir", io.touch(d.as_str()));
+    let dir_moved = io.metadata(d.as_str()).unwrap().mtime_ns > dir_before;
+    io.print(f"touch dir moved mtime forward {dir_moved}\n");
+    say("touch below a file", io.touch(f"{f}/x"));
+    let t = f"{d}/target.txt";
+    let l = f"{d}/link";
+    let _ = io.remove_file(l.as_str());
+    io.write_file(t.as_str(), mem.str_bytes("t")).unwrap();
+    let made = symlink(t.as_str(), l.as_str());
+    io.print(f"symlink made {made}\n");
+    let target_before = io.metadata(t.as_str()).unwrap().mtime_ns;
+    let link_before = io.metadata_nofollow(l.as_str()).unwrap().mtime_ns;
+    wait_50ms();
+    say("touch link", io.touch(l.as_str()));
+    let link_moved = io.metadata_nofollow(l.as_str()).unwrap().mtime_ns > link_before;
+    let target_kept = io.metadata(t.as_str()).unwrap().mtime_ns == target_before;
+    io.print(f"touch link moved the link {link_moved} target kept {target_kept}\n");
+    say("rm link", io.remove_file(l.as_str()));
+    say("rm target", io.remove_file(t.as_str()));
 
     say("rm f", io.remove_file(f.as_str()));
     say("rm atomic", io.remove_file(a.as_str()));
