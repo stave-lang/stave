@@ -1939,14 +1939,15 @@ pub fn build_root(cli: &mut Cli, target: &files.Target) -> Result<BuildOut, stri
     cli.read_ns = time.now_ns() - t_read;
     cli.gpu_image_only = bytes.is_gpu_target(tr);
     let mut res = execute_set(cli, &fl, &set, target);
-    if bytes.is_gpu_target(tr) && res.code == fmt_cmd.EXIT_OK && res.has_elf && !cli.emit { link_gpu(&mut res, lib.as_str(), opt_str(&cli.shim_cache_dir)); }
+    if bytes.is_gpu_target(tr) && res.code == fmt_cmd.EXIT_OK && res.has_elf && !cli.emit { link_gpu(&mut res, lib.as_str(), opt_str(&cli.shim_cache_dir), cli.json); }
     return Result.Ok(res);
 }
 
 // Links the `.stave.gpu` image of a `gpu-sm86` build (`res.elf`) into the host shim (cached in
 // `cache`, else where the environment says), timing `shim` and `link`; on failure `res` keeps no
-// executable and gets the exit status and message.
-fn link_gpu(res: &mut BuildOut, lib: &str, cache: Option<&str>) {
+// executable and gets the exit status and message. A note about the cache that came with a
+// success goes into `res.err` unless `json`.
+fn link_gpu(res: &mut BuildOut, lib: &str, cache: Option<&str>, json: bool) {
     let mut err = vec.Vec::<u8>.new();
     let mut code = fmt_cmd.EXIT_OK;
     let t0 = time.now_ns();
@@ -1959,6 +1960,7 @@ fn link_gpu(res: &mut BuildOut, lib: &str, cache: Option<&str>) {
                 Result.Ok(elf) => {
                     res.stats.add_timed(dump_stats.S_LINK, time.now_ns() - t1, fns);
                     res.elf = elf;
+                    if !json { res.err.extend_from_slice(err.as_slice()); }
                     return;
                 }
                 Result.Err(c) => { code = c; }
@@ -2050,7 +2052,17 @@ fn build_shim(lib: &str, src: &str, cache_dir: Option<&str>, err: &mut vec.Vec<u
                 Option.Some(id) => { entry = shim_entry(id.as_slice(), &fl, &set, host.name.as_str()); }
                 Option.None => {}
             }
-            if entry.len() > 0 { cache = shim_cache.open(d); }
+            if entry.len() > 0 {
+                match shim_cache.open_checked(d) {
+                    Result.Ok(k) => { cache = Option.Some(k); }
+                    Result.Err(r) => {
+                        match r.warning(d) {
+                            Option.Some(w) => { err.extend_from_slice(w.as_bytes()); }
+                            Option.None => {}
+                        }
+                    }
+                }
+            }
         }
         Option.None => {}
     }

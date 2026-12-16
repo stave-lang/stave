@@ -11,7 +11,7 @@ compiler's own; a built program's exit codes are in LANG.md §3 (101 on a panic)
 | `stave build [PATH] [--release] [--target T] [--alloc-check] [-o OUT] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human\|json] [--timings]` | Build a static executable (`PATH` defaults to `.`) |
 | `stave check [PATH] [--release] [--target T] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human\|json] [--timings]` | Parse, resolve, type check, borrow check, and check deny clauses (`without(..)`). No codegen |
 | `stave run [PATH [ARGS...]] [--release] [--target T] [--alloc-check] [--diagnostics human\|json] [-- ARGS...]` | Build in memory, then exec. `--target` only runnable host targets or `gpu-sm86`; otherwise E1001 |
-| `stave test [PATH] [--release] [--target T] [--filter S [--exact]] [--runner CMD] [--input N] [--timeout S]` | Build and run `test fn`s and the conformance files (`--case NAME`: internal single-test child mode). `--filter S` selects those whose name contains `S`; with `--exact`, the one named `S` (`main.sums`; `--exact` without `--filter`: exit 2). `--input N` runs only input N of the selected `test fn`: a selection of no `test fn`, of several, or of one without parameters is exit 2, and so is a PKG_DIR without `stave.toml`. `--runner` wraps wasm32 execution. `--timeout S` limits the run time of each test process (default 60 s; 0: no limit). A target the CPU cannot run reports `not run` (E1001), never `ok` |
+| `stave test [PATH] [--release] [--target T] [--filter S [--exact]] [--runner CMD] [--input N] [--timeout S]` | Build and run `test fn`s and the conformance files (`--case NAME`: internal single-test child mode). `--filter S` selects those whose name contains `S`; with `--exact`, the one named `S` (`main.sums`; `--exact` without `--filter`: exit 2). `--input N` runs only input N of the selected `test fn`: a selection of no `test fn`, of several, or of one without parameters is exit 2, and so is a PKG_DIR without `stave.toml`. `--runner` wraps wasm32 execution. `--timeout S` limits the run time of each test process (default 60 s; 0: no limit). A target the CPU cannot run reports `not run` (E1001), never `ok`; `--target gpu-sm86` is exit 2 (below) |
 | `stave effects [PKG_DIR] [--json]` | List the effect set of each fn of the program's own packages |
 | `stave loops [PKG_DIR] [--target T] [--json] [--all]` | List the loops of the root package with their form and class |
 | `stave dup [PKG_DIR] [--target T] [--all] [--min-size N] [--json \| --baseline FILE \| --write-baseline FILE]` | List the classes of fns with the same code and the re-declared consts; with `--baseline`, fail on a new class |
@@ -393,20 +393,32 @@ Common flags come after the subcommand (`stave build --release`, not `stave --re
   A built shim is cached in `$XDG_CACHE_HOME/stave/gpu-shim/` (else `$HOME/.cache/stave/gpu-shim/`;
   each must be absolute; `STAVE_SHIM_CACHE=0` turns the cache off), one file
   `gpu-shim-<version>-<32 hex digits>` per key: the compiler executable (device, inode, size,
-  modification and change times; its bytes when it runs from a memory or deleted file), the shim target, and the absolute path and text of every source
+  modification and change times; its bytes when it runs from a memory or deleted file; a file system with
+  no real change time (sshfs, vfat) or a restored snapshot can give a stale hit, a shim built by another
+  compiler, which `STAVE_SHIM_CACHE=0` avoids), the shim target, and the absolute path and text of every source
   and manifest of the shim build (std, runtime, `runtime-gpu/shim`). The cache is not consulted
   when `$STAVE_SHIM_DIR` is set or an installed shim is found. An entry holds the shim and a
   checksum of its name and bytes; it is used only if the directory is a directory and the entry a
   regular file (neither a symlink), both owned by the user and writable by no one else, and the
-  checksum matches; else it is a miss. A miss, or a cache that cannot be read or written, costs a
-  rebuild, with no message. An entry is written to a fresh temporary file, `fsync`ed, and renamed
-  into place; each store keeps the 8 newest entries (by modification time) and removes the cache's
-  temporary files older than one hour. A missing, unreadable, or invalid shim is exit 2 (`stave:
+  checksum matches; else it is a miss. Only the final directory is checked, not its parents: a parent
+  owned by another user can swap the directory after the check, which lets it serve only entries of this
+  user that pass the checks above (never another program's shim; nothing runs from the cache) and
+  place or delete `gpu-shim-` files in the directory it names. A miss, or a cache that cannot be read or
+  written, costs a rebuild, with no message; except that a directory that exists but is not owned by
+  the user, or that group or others can write, disables the cache with one warning on stderr per
+  process (`stave: warning: GPU shim cache <dir> is disabled: <why> (fix its owner or mode, or set
+  STAVE_SHIM_CACHE=0)`; none under `--diagnostics json`). An entry is written to a fresh temporary file,
+  `fsync`ed, and renamed into place; a hit refreshes its modification time (a failure is ignored); each
+  store keeps the 8 most recently used entries (stored or hit, by modification time) and removes the
+  cache's temporary files older than one hour. A missing, unreadable, or invalid shim is exit 2 (`stave:
   missing GPU host shim: <path> (…)`, `stave: cannot read GPU host shim <path>: <OS error>`, `stave:
   invalid GPU host shim <path>: <why>`); exit 3 only when embedding into a valid shim fails.
   `--timings` shows `shim` (finding or building it, in bytes) before `link`. `stave test` and
   `stave ir build` link no `gpu-sm86` executable (exit 2; `ir build` refuses at its target check:
-  ``stave: target gpu-sm86: only `stave build` and `stave run` link a gpu-sm86 executable``).
+  ``stave: target gpu-sm86: only `stave build` and `stave run` link a gpu-sm86 executable``; `test
+  --target gpu-sm86` refuses before building: ``stave: target gpu-sm86: `stave test` links no gpu-sm86
+  executable, so it cannot run tests on it; run a device program with `stave run --target gpu-sm86`,
+  or run the device conformance cases with `stave test` and no `--target```).
 - `--compiler auto|cpu|gpu` (planned for GPU daemon): select CPU vs resident GPU compiler. Probe
   failures report E1302/E1303/E1304, memory estimates report E1301.
 - `--dump=STAGE[,STAGE...] --dump-dir DIR`: writes `DIR/STAGE.txt` per stage (`tokens items ast

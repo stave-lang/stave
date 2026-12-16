@@ -11,6 +11,7 @@ import obj.shim_embed;
 import std.debug;
 import std.io;
 import std.mem;
+import std.process;
 import std.string;
 import std.time;
 import std.vec;
@@ -184,6 +185,81 @@ test fn shim_cache_store_keeps_the_newest_entries() {
     debug.assert(c.load(newest.as_str()).is_some(), "the newest entry stays");
     debug.assert(io.kind(other.as_str()).is_ok(), "a file that is no entry stays");
     remove_tree(dir.as_str());
+}
+
+// Busy-waits `ms` milliseconds: file times are as coarse as the kernel's tick.
+fn spin_ms(ms: u64) {
+    let t0 = time.now_ns();
+    while time.now_ns() - t0 < ms * 1000000 {}
+}
+
+// A hit counts as a use: of KEEP entries, the one hit last survives the next store, and the
+// oldest unused one goes.
+test fn shim_cache_hit_keeps_an_entry() {
+    let dir = tmp_dir("lru");
+    let c = shim_cache.open(dir.as_str()).unwrap();
+    for k in 0..shim_cache.KEEP {
+        let name = f"gpu-shim-t-{k}";
+        debug.assert(c.store(name.as_str(), name.as_bytes()), "stores");
+        spin_ms(30);
+    }
+    debug.assert(c.load("gpu-shim-t-0").is_some(), "the oldest entry hits");
+    spin_ms(30);
+    debug.assert(c.store("gpu-shim-t-new", mem.str_bytes("new")), "stores");
+    debug.assert(c.load("gpu-shim-t-0").is_some(), "the entry hit last survives");
+    debug.assert(c.load("gpu-shim-t-1").is_none(), "the least recently used entry goes");
+    debug.assert(c.load("gpu-shim-t-new").is_some(), "the new entry stays");
+    let ents = io.read_dir(dir.as_str()).unwrap();
+    debug.assert(ents.len() == shim_cache.KEEP, "KEEP entries stay");
+    remove_tree(dir.as_str());
+}
+
+// Why a directory is refused, and the reasons said for it.
+test fn shim_cache_refusals_are_named() {
+    let base = tmp_dir("refuse");
+    let f = paths.join(base.as_str(), "file");
+    io.write_file(f.as_str(), mem.str_bytes("x")).unwrap();
+    match shim_cache.open_checked(f.as_str()) {
+        Result.Ok(_) => { debug.assert(false, "a regular file is no cache"); }
+        Result.Err(r) => { debug.assert(r.reason().is_none(), "a path that cannot be a directory is refused without a message"); }
+    }
+    debug.assert(shim_cache.Refusal.Unavailable.reason().is_none(), "no reason for an unavailable directory");
+    debug.assert(test_kit.has(mem.str_bytes(shim_cache.Refusal.NotOwned.reason().unwrap()), "owned by you"), "the owner reason");
+    debug.assert(test_kit.has(mem.str_bytes(shim_cache.Refusal.SharedWrite.reason().unwrap()), "writable by group or others"), "the shared-write reason");
+    remove_tree(base.as_str());
+}
+
+// A cache directory that group or others can write is not used, and the build says so once.
+test fn shim_cache_shared_directory_warns_once() {
+    let lib = loops_cmd.library_dir().unwrap();
+    let base = tmp_dir("shared");
+    let cache = paths.join(base.as_str(), "c");
+    io.create_dir_all(cache.as_str()).unwrap();
+    let mut chmod = "/bin/chmod";
+    if io.kind(chmod).is_err() { chmod = "/usr/bin/chmod"; }
+    let image = io.read_file(chmod).unwrap();
+    let mut args = vec.Vec::<string.String>.new();
+    args.push(string.String.from_str("0777"));
+    args.push(string.String.from_str(cache.as_str()));
+    let ran = process.run_image("chmod", image.as_slice(), args.as_slice(), "/", false, 30000).unwrap();
+    debug.assert(ran.exit == 0, "chmod runs");
+    match shim_cache.open_checked(cache.as_str()) {
+        Result.Ok(_) => { debug.assert(false, "a world-writable directory is refused"); }
+        Result.Err(r) => { debug.assert(r.reason().is_some(), "with a reason"); }
+    }
+    let none: Option<&str> = Option.None;
+    let exe: Option<&str> = Option.Some("/nonexistent/bin/stave");
+    let mut e1 = vec.Vec::<u8>.new();
+    let first = build_cmd.gpu_shim_from(lib.as_str(), none, exe, Option.Some(cache.as_str()), &mut e1).unwrap();
+    debug.assert(shim_embed.check_shim(first.as_slice()).is_ok(), "the shim is built without the cache");
+    debug.assert(test_kit.has(e1.as_slice(), "stave: warning: GPU shim cache") && test_kit.has(e1.as_slice(), cache.as_str()) && test_kit.has(e1.as_slice(), "disabled: it is writable by group or others"), "the first build warns");
+    let mut e2 = vec.Vec::<u8>.new();
+    let _ = build_cmd.gpu_shim_from(lib.as_str(), none, exe, Option.Some(cache.as_str()), &mut e2).unwrap();
+    debug.assert(e2.len() == 0, "the second build in the process is quiet");
+    let ents = io.read_dir(cache.as_str()).unwrap();
+    debug.assert(ents.len() == 0, "nothing is stored in it");
+    remove_tree(cache.as_str());
+    remove_tree(base.as_str());
 }
 
 // `open` takes a directory of this user that no one else may write, made if missing.
