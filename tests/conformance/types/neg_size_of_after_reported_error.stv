@@ -1,7 +1,8 @@
 //~ CHECK-ONLY
 // `size_of` / `align_of` of a type whose layout fails on an error already reported (a field length
 // that has an error, directly or through a field, an element, or a type argument) reports
-// nothing more (no E0911); a type without a layout of its own still gets E0911.
+// nothing more (no E0911); a type with a part without a layout of its own still gets E0911,
+// whatever the order of its parts.
 struct S {
     f: [u8; R.a], //~ ERROR E0208
 }
@@ -24,6 +25,16 @@ struct Unsized {
     s: str,
 }
 
+struct ErrThenUnsized {
+    a: [u8; R.a], //~ ERROR E0208
+    s: str,
+}
+
+struct UnsizedThenErr {
+    s: str,
+    a: [u8; R.a], //~ ERROR E0208
+}
+
 const R: usize = 9;
 
 const K1: usize = size_of::<S>();
@@ -32,6 +43,9 @@ const K3: usize = align_of::<G<S2>>();
 const K4: usize = size_of::<(u8, [S; 2])>();
 type A = [u8; size_of::<G<W>>()];
 const K5: usize = size_of::<Unsized>(); //~ ERROR E0911
+const K6: usize = size_of::<ErrThenUnsized>(); //~ ERROR E0911
+const K7: usize = size_of::<UnsizedThenErr>(); //~ ERROR E0911
+const K8: usize = size_of::<(S, str)>(); //~ ERROR E0911
 
 fn main() -> i32 {
     let a = size_of::<S>();
@@ -39,5 +53,6 @@ fn main() -> i32 {
     let c = align_of::<(u8, S2)>();
     let d = size_of::<[G<S>; 2]>();
     let e = size_of::<Unsized>(); //~ ERROR E0911
+    let f = size_of::<ErrThenUnsized>(); //~ ERROR E0911
     return 0;
 }

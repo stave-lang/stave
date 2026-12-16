@@ -161,7 +161,8 @@ impl Uses {
         return search.contains(self.lost.as_slice(), search.pair(i, n));
     }
 
-    // Whether a name of item i at a node in lo..=hi did not resolve (reported in resolve).
+    // Whether a chain of item i keyed at a node in lo..=hi ended unresolved (`unres`, reported in
+    // resolve) or at a member only a dropped impl could have (`lost`, whose error is that impl's).
     pub fn lost_in(&self, i: u32, lo: u32, hi: u32) -> bool {
         let a = search.lower_bound(self.unres.as_slice(), search.pair(i, lo));
         if a < self.unres.len() && self.unres.as_slice()[a] <= search.pair(i, hi) { return true; }
@@ -1090,8 +1091,9 @@ pub struct Cx {
     pub lay_al: vec.Vec<u64>,
     pub lay_h: vec.Vec<u32>,
     pub lay_unk_d: vec.Vec<u32>,
-    // Per type without a layout: the field whose type failed on a reported error when that is the
-    // first part (in layout order) without a layout, else NONE.
+    // Per type without a layout: when each of its parts without a layout (through fields,
+    // elements, and type arguments) lost it to a field whose type failed on a reported error, the
+    // first such field in layout order, else NONE.
     pub lay_err: vec.Vec<u32>,
     // Per field decl: its type is the error type and lowering it reported that error.
     pub ty_said: vec.Vec<bool>,
@@ -2112,6 +2114,8 @@ struct LayStack {
     gargs: vec.Vec<u32>,
     rsz: vec.Vec<u64>,
     ral: vec.Vec<u64>,
+    // the first part (in layout order) without a layout through a reported error, else NONE
+    err: vec.Vec<u32>,
 }
 
 fn lay_stack_new() -> LayStack {
@@ -2133,6 +2137,7 @@ fn lay_stack_new() -> LayStack {
         gargs: vec.Vec::<u32>.new(),
         rsz: vec.Vec::<u64>.new(),
         ral: vec.Vec::<u64>.new(),
+        err: vec.Vec::<u32>.new(),
     };
 }
 
@@ -2191,6 +2196,7 @@ fn lay_pop(stk: &mut LayStack) {
     stk.gn.truncate(fi);
     stk.rlo.truncate(fi);
     stk.rn.truncate(fi);
+    stk.err.truncate(fi);
 }
 
 fn lay_enter(cx: &mut Cx, ds: &decls.Decls, stk: &mut LayStack, t: u32, depth: u32) -> (bool, u8, u64, u64, u32, bool, bool) {
@@ -2304,6 +2310,7 @@ fn lay_enter(cx: &mut Cx, ds: &decls.Decls, stk: &mut LayStack, t: u32, depth: u
     stk.gn.push((stk.gargs.len() as% u32) - glo);
     stk.rlo.push(rlo);
     stk.rn.push(0);
+    stk.err.push(NONE);
     return (false, 0, 0, 0, 0, false, false);
 }
 
@@ -2398,8 +2405,14 @@ pub fn type_layout(cx: &mut Cx, ds: &decls.Decls, t: u32, depth: u32) -> (u8, u6
                 d_err = NONE;
                 has_done = true;
                 continue;
+            } else if d_err != NONE {
+                // a part lost to a reported error: the rest is still laid out, so that a part
+                // without a layout of its own is found whatever the order
+                if stk.err.as_slice()[fi] == NONE { stk.err.as_mut_slice()[fi] = d_err; }
+                d_err = NONE;
+                continue;
             } else {
-                lay_cache_unk(cx, pt, p_depth, d_lim, d_busy, d_err);
+                lay_cache_unk(cx, pt, p_depth, d_lim, d_busy, NONE);
                 lay_pop(&mut stk);
                 d_st = layout.LS_UNK;
                 d_sz = 0;
@@ -2424,8 +2437,13 @@ pub fn type_layout(cx: &mut Cx, ds: &decls.Decls, t: u32, depth: u32) -> (u8, u6
                 let gn = stk.gn.as_slice()[fi] as usize;
                 let ga = &stk.gargs.as_slice()[glo..glo + gn];
                 if raw == types.ERR || cx.tab.subst_height(raw, ga) > types.MAX_HEIGHT {
-                    d_err = if raw == types.ERR then said_field(cx, cx.tab.a_of(pt) as usize, next) else NONE;
-                    lay_cache_unk(cx, pt, p_depth, false, false, d_err);
+                    let said = if raw == types.ERR then said_field(cx, cx.tab.a_of(pt) as usize, next) else NONE;
+                    if said != NONE {
+                        if stk.err.as_slice()[fi] == NONE { stk.err.as_mut_slice()[fi] = said; }
+                        continue;
+                    }
+                    d_err = NONE;
+                    lay_cache_unk(cx, pt, p_depth, false, false, NONE);
                     lay_pop(&mut stk);
                     d_st = layout.LS_UNK;
                     d_sz = 0;
@@ -2449,6 +2467,20 @@ pub fn type_layout(cx: &mut Cx, ds: &decls.Decls, t: u32, depth: u32) -> (u8, u6
                 d_err = if cst == layout.LS_UNK then layout_err_field(cx, part_t) else NONE;
                 has_done = true;
             }
+            continue;
+        }
+        let p_err = stk.err.as_slice()[fi];
+        if p_err != NONE {
+            lay_cache_unk(cx, pt, p_depth, false, false, p_err);
+            lay_pop(&mut stk);
+            d_st = layout.LS_UNK;
+            d_sz = 0;
+            d_al = 0;
+            d_h = 0;
+            d_lim = false;
+            d_busy = false;
+            d_err = p_err;
+            has_done = true;
             continue;
         }
         let p_tag = stk.tag.as_slice()[fi];
@@ -2578,10 +2610,10 @@ fn layout_err_field(cx: &Cx, t: u32) -> u32 {
     return cx.lay_err.as_slice()[t as usize];
 }
 
-// When type t has no layout because the first part without one (in layout order, through fields,
-// elements, and type arguments) is a field whose type failed on an error that lowering it
-// reported: that field, else NONE. A layout query on t (E0911) then reports nothing more; an
-// error type left by a cycle being lowered is no reported error.
+// When type t has no layout only because of fields whose types failed on an error that lowering
+// them reported (every part without a layout, through fields, elements, and type arguments, is
+// one or holds one): the first such field in layout order, else NONE. A layout query on t (E0911)
+// then reports nothing more; an error type left by a cycle being lowered is no reported error.
 pub fn layout_error_field(cx: &mut Cx, ds: &decls.Decls, t: u32) -> u32 {
     if t == NONE || t == types.ERR { return NONE; }
     if type_layout(cx, ds, t, 0).0 != layout.LS_UNK { return NONE; }
