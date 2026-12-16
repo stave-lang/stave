@@ -1,0 +1,26 @@
+//~ CHECK-ONLY
+// A const-expr in a written type reports one error: the first step that fails as the evaluation
+// visits it. Operands are typed left to right, a struct literal's field names before its field
+// values; a const-expr in a type inside it is one of its own. Each line below holds two errors
+// and reports the first.
+struct P {
+    a: usize,
+    b: usize,
+}
+
+const R: usize = 9;
+
+type MissThenLayout = [u8; R.a + size_of::<str>()]; //~ ERROR E0208
+type LayoutThenMiss = [u8; size_of::<str>() + R.b]; //~ ERROR E0911
+type TwoMisses = [u8; R.c + R.d]; //~ ERROR E0208
+type MismatchThenMiss = [u8; (1u8 + 1u16) as usize + R.e]; //~ ERROR E0201
+type NestedThenMiss = [u8; size_of::<[u8; R.f]>() + R.g]; //~ ERROR E0208
+type DupThenMiss = [u8; P.{ a: 1, a: R.h, b: R.i }.a]; //~ ERROR E0105
+type MissInDupLiteral = [u8; P.{ a: R.j, a: 1, b: 2 }.a]; //~ ERROR E0105
+
+fn param(x: [u8; R.k + R.l]) {} //~ ERROR E0208
+
+fn main() -> i32 {
+    let n = size_of::<[u8; size_of::<str>() + R.m]>(); //~ ERROR E0911
+    return 0;
+}

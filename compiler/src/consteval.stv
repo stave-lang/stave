@@ -1850,9 +1850,16 @@ impl Ev {
         self.own(cx, tree, EV_FORM, n, what);
     }
 
+    // Whether a failing step reports now. A const-expr in a written type reports only its first
+    // failing step, as the evaluation visits it: a step after a reported one (a duplicate field's
+    // value, decided on after the report) is silent there.
+    fn reports(&self, cx: &Cx) -> bool {
+        return !cx.typing_only && !(cx.type_pos && self.nrep);
+    }
+
     // Report `code` at node n now (not deferred) and fail the evaluation.
     fn own(&mut self, cx: &mut Cx, tree: &ast.Ast, code: u8, n: usize, x: u32) {
-        if !cx.typing_only {
+        if self.reports(cx) {
             cx.rep.add(code, self.it, tree.tok.as_slice()[n], tree.tok_end.as_slice()[n] - 1, NONE, x);
         }
         self.nrep = true;
@@ -3657,7 +3664,7 @@ fn no_field(cx: &mut Cx, ev: &mut Ev, ty: u32, seg: u32) {
     }
     let modeled = v != NONE && v != types.ERR && cx.tab.tag_of(v) != types.TK_SELF && cx.tab.tag_of(v) != types.TK_NEVER;
     if modeled {
-        if cx.type_pos && !cx.typing_only {
+        if cx.type_pos && ev.reports(cx) {
             cx.rep.add(EV_NO_FIELD, ev.it, seg, seg, ty, NONE);
         }
         ev.nrep = true;
@@ -3673,7 +3680,7 @@ fn check_field_vis(cx: &mut Cx, cut: &items.Items, ds: &decls.Decls, ev: &mut Ev
     let f = cut.file.as_slice()[ev.it as usize] as usize;
     let cur_mod = if f < cx.file_mod.len() then cx.file_mod.as_slice()[f] else NONE;
     if ds.module.as_slice()[fld_decl as usize] == cur_mod { return true; }
-    if cx.type_pos && !cx.typing_only {
+    if cx.type_pos && ev.reports(cx) {
         cx.rep.add(EV_PRIVATE, ev.it, at_tok, at_tok, fld_decl, s);
     }
     ev.nrep = true;
@@ -3772,7 +3779,7 @@ fn plan_struct(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned
         let ft = cx.tab.subst(raw, gargs.as_slice());
         let first_tok = seen_tok.as_slice()[fi as usize];
         if first_tok != NONE {
-            if cx.type_pos && !cx.typing_only {
+            if cx.type_pos && ev.reports(cx) {
                 cx.rep.add_wide(EV_DUP_FIELD, ev.it, name_tok, name_tok, d, first_tok, s);
             }
             ev.nrep = true;

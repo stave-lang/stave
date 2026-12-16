@@ -1,0 +1,29 @@
+//~ CHECK-ONLY
+// A step on a const whose own value failed is not reported in a written type: the const's own
+// error is reported once, at the const, however many types step on it.
+struct Pt {
+    a: usize,
+}
+
+const T: (usize, usize) = (1, 2);
+const BAD: Pt = Pt.{ a: T.5 }; //~ ERROR E0208
+const NEG: (usize, usize) = (0 - 1, 2); //~ ERROR E0203
+
+type UseField = [u8; BAD.a];
+type UseMissing = [u8; BAD.zz];
+type UseIndex = [u8; NEG.1];
+
+struct S {
+    f: [u8; BAD.a],
+    g: [u8; NEG.0],
+}
+
+const K: [u8; BAD.a] = [0u8; 3];
+
+fn param(x: [u8; NEG.1], y: UseField) {}
+
+fn main() -> i32 {
+    let n = size_of::<[u8; BAD.a]>();
+    let m: [u8; NEG.0] = [0u8; 2];
+    return 0;
+}

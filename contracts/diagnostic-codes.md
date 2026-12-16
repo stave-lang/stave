@@ -17,6 +17,12 @@ the same bytes. Location-less (NOLOC) codes, with no primary span, are exactly E
 E1301, E1302, E1303. CI fails if a generated table is stale. E0004's expected set is printed in the
 terminal order of the generated parse table (`tools/ll1gen`).
 
+A const-expr in a written type (an array length, a const argument) reports at most one error: the
+first step that fails as the evaluation visits it. Types are decided before values; operands left
+to right, each before the operator that combines them; a struct literal's field names before its
+field values. A const-expr in a type inside it is one of its own. A step on a const whose own
+value failed reports nothing more: that const reports its error once, where it is declared.
+
 | Range | Area |
 |---|---|
 | E00xx | lexing and parsing |
