@@ -147,9 +147,20 @@ impl Edges {
         return self.c.preds(b);
     }
 
+    // The loop nesting depth per block: how many natural loops hold it, one per header (at
+    // most 255). Unlike the optimizer's depth, a loop with several back edges (each `continue`)
+    // counts once.
     pub fn loop_depths(&self) -> vec.Vec<u8> {
-        let mut d = vec.Vec::<u8>.with_capacity(self.c.depth.len());
-        d.extend_from_slice(self.c.depth.as_slice());
+        let mut d = col.filled(self.c.nb, 0u8);
+        let l = self.natural_loops();
+        for k in 0..l.hdr.len() {
+            let row = l.blocks.row(k);
+            for j in 0..row.len() {
+                let b = row[j] as usize;
+                let n = d.as_slice()[b];
+                if n < 255 { d.as_mut_slice()[b] = n + 1; }
+            }
+        }
         return d;
     }
 

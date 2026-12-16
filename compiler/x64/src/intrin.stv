@@ -60,6 +60,18 @@ fn parse_atomic(name: &[u8]) -> Option<(u8, bool)> {
     return Option.None;
 }
 
+// Whether `intrinsic.<name>` destroys the call-clobbered registers as a call does. The symbol
+// and table addresses, the thread block, and the atomics write only registers of the cache
+// (`rax`, `rcx`, `rdx`, a free one), never one a value owns; every other intrinsic counts as a
+// call.
+pub fn clobbers(name: &[u8]) -> bool {
+    if parse_atomic(name).is_some() { return false; }
+    if intrinsics.row(name) == intrinsic_table.INTR_STATIC_ADDR { return false; }
+    if name.eq(mem.str_bytes("thread_block")) || name.eq(mem.str_bytes("thread_start_addr")) || name.eq(mem.str_bytes("main_addr")) { return false; }
+    if name.eq(mem.str_bytes("signal_handler_addr")) || name.eq(mem.str_bytes("site_table")) || name.eq(mem.str_bytes("pc_table")) { return false; }
+    return !name.eq(mem.str_bytes("stack_table")) && !name.eq(mem.str_bytes("gpu_table"));
+}
+
 fn bad_arity(name: &[u8], got: u32) -> cg.Fault {
     let mut msg = vec.Vec::<u8>.new();
     bytes.push_str(&mut msg, "intrinsic.");

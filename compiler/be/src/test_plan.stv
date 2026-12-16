@@ -254,6 +254,9 @@ test fn the_back_edges_of_one_header_make_one_loop() {
     // b1's latches b2 and b5 make one loop b1..b5 around the inner loop b3, b4: b1 moves after
     // b5, then the inner loop rotates where b1's rotation left it
     debug.assert(blocks.rotated_order(m, 2, bits("1111111").as_slice()).as_slice().eq(&[0u32, 2, 4, 3, 5, 1, 6]), "both loops rotated");
+    // the weights' depth: b1 heads one loop whatever its latch count, b3 and b4 are one deeper
+    let g = blocks.edges(m, 2);
+    debug.assert(g.loop_depths().as_slice().eq(&[0u8, 1, 1, 2, 2, 1, 0]), "nesting depth, one loop per header");
 }
 
 test fn a_call_result_is_not_clobbered_by_its_call() {

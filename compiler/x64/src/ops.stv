@@ -596,6 +596,22 @@ impl cg.Cg {
         if op == tk.IR_T_KW_POPCOUNT {
             // every level has `popcnt` (x86-64-v2)
             cg.ck(self.a.popcnt(asm.Size.Q, r, asm.Rm.R(r)))?;
+        } else if self.fx.bmi2 && op == tk.IR_T_KW_CLZ {
+            // the operand is zero-extended: the 32-bit form counts the 32 - bits extra zeros
+            if t.bits == 64 {
+                cg.ck(self.a.lzcnt(asm.Size.Q, r, asm.Rm.R(r)))?;
+            } else {
+                cg.ck(self.a.lzcnt(asm.Size.D, r, asm.Rm.R(r)))?;
+                if t.bits < 32 { cg.ck(self.a.alu_ri(inst.AluOp.Sub, asm.Size.D, r, 32 - (t.bits as i64)))?; }
+            }
+        } else if self.fx.bmi2 && op == tk.IR_T_KW_CTZ {
+            // a set bit at position `bits` caps the count of a zero operand at the width
+            if t.bits == 64 {
+                cg.ck(self.a.tzcnt(asm.Size.Q, r, asm.Rm.R(r)))?;
+            } else {
+                if t.bits < 32 { cg.ck(self.a.alu_ri(inst.AluOp.Or, asm.Size.D, r, 1i64 << (t.bits as i64)))?; }
+                cg.ck(self.a.tzcnt(asm.Size.D, r, asm.Rm.R(r)))?;
+            }
         } else if op == tk.IR_T_KW_CLZ {
             cg.ck(self.a.bsr(asm.Size.Q, cg.S0, asm.Rm.R(r)))?;
             cg.ck(self.a.mov_ri(asm.Size.Q, cg.S1, -1))?;

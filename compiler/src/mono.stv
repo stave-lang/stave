@@ -63,8 +63,9 @@ const LOWER_INST_DEPTH: u32 = 256;
 // Most nodes in the demand-driven feature inheritance graph.
 const FG_NODE_BUDGET: usize = 2097152;
 
-// A const of more cells than this is a static of the module (an image), not a value inlined at
-// each use; cells are counted up to one above it.
+// A const of more cells than this, or an array const of more than one cell, is a static of the
+// module (an image), not a value inlined at each use: indexing or borrowing it reads the image
+// in place. Cells are counted up to one above it.
 const CONST_INLINE_CELLS: u32 = 64;
 // `cells`: no known shape. A type whose count is being made reads as `NONE`, which is no
 // shape either: a cycle has none.
@@ -251,8 +252,8 @@ fn node_last(a: u32, e: u32) -> u32 {
 
 impl lw.Lower {
     // The statics of the module in index order (`self.add_static`, before the first job):
-    // every `static`, and every const of more than 64 cells whose type has no generic param,
-    // in decl order; of either only those with a value (a const or static the evaluator fails
+    // every `static`, and every const of more than 64 cells or of an array type of more than
+    // one cell whose type has no generic param, in decl order; of either only those with a value (a const or static the evaluator fails
     // on as stage0's has none; one it does not evaluate has one in a program without errors).
     pub fn static_list(&mut self, x: &lw.In) {
         if self.kernel_only { return; }
@@ -270,7 +271,8 @@ impl lw.Lower {
             let c = self.cells(x, t);
             let is_scalar_sv = self.tab.tag_of(t) == types.TK_REF && self.tab.a_of(t) == 0 && (self.tab.tag_of(self.tab.b_of(t)) == types.TK_STR || consteval.is_ref_u8_slice(&self.tab, t));
             let promote_sv = sigs.is_view_tab(&self.tab, &x.sg.cx, x.ds, t, consteval.no_scope()) && !is_scalar_sv;
-            if c != CELLS_NONE && (c > CONST_INLINE_CELLS || (c > 0 && promote_sv)) { let _ = self.add_static(d as% u32); }
+            let array = self.tab.tag_of(t) == types.TK_ARRAY && c > 1;
+            if c != CELLS_NONE && (c > CONST_INLINE_CELLS || array || (c > 0 && promote_sv)) { let _ = self.add_static(d as% u32); }
         }
     }
 

@@ -12,6 +12,7 @@ import abi;
 import asm;
 import cg;
 import inst;
+import intrin;
 import lay;
 import regs;
 import be.blocks;
@@ -138,6 +139,14 @@ fn has_cpuid(m: &model.Module, fi: usize) -> bool {
     return false;
 }
 
+// Whether the `intrinsic.*` instruction at row i destroys the call-clobbered registers (an
+// unknown name does).
+fn intr_clobbers(m: &model.Module, i: usize) -> bool {
+    let id = m.ins_intr.as_slice()[i] as usize;
+    if id >= m.intr.rows() { return true; }
+    return intrin.clobbers(m.intr.row(id));
+}
+
 fn is_out_of_regs(e: &cg.Fault) -> bool {
     if e.kind != cg.FK_MALFORMED { return false; }
     let s = e.msg.as_slice();
@@ -210,7 +219,7 @@ fn reg_classes(g: &cg.Cg, cls: &[Option<abi.VCls>]) -> (vec.Vec<u8>, vec.Vec<boo
             let iu = row as% u32;
             let op = g.op(iu);
             let res = g.ins_res(iu);
-            if op == tk.IR_T_KW_CALL || op == tk.IR_T_CALL_DOT_IND || op == tk.IR_T_INTR || ((op == tk.IR_T_VEC_DOT_FMA || op == tk.IR_T_KW_FMA) && !g.fx.fma) {
+            if op == tk.IR_T_KW_CALL || op == tk.IR_T_CALL_DOT_IND || (op == tk.IR_T_INTR && intr_clobbers(m, row)) || ((op == tk.IR_T_VEC_DOT_FMA || op == tk.IR_T_KW_FMA) && !g.fx.fma) {
                 if idx < clobbers.len() { clobbers.as_mut_slice()[idx] = true; }
             } else if op == tk.IR_T_KW_SLOT {
                 if res != cg.NONE && (res as usize) < nv { frame_addr.as_mut_slice()[res as usize] = true; }

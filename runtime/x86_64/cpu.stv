@@ -42,6 +42,14 @@ fn query(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
     return unsafe("cpuid only reads processor identification; every x86-64 CPU has it") cpuid(leaf, subleaf);
 }
 
+// LZCNT: extended leaf 80000001H ECX bit 5, read only if leaf 80000000H reports it.
+fn has_lzcnt() -> bool {
+    let (max_ext, _, _, _) = query(0x8000_0000, 0);
+    if max_ext < 0x8000_0001 { return false; }
+    let (_, _, ecx, _) = query(0x8000_0001, 0);
+    return (ecx >> 5) & 1 == 1;
+}
+
 // Features the CPU reports and the OS has enabled, not yet closed under implication. The
 // AArch64 auxiliary vector words are unused here.
 pub fn probe(hwcap: u64, hwcap2: u64) -> u64 {
@@ -52,7 +60,9 @@ pub fn probe(hwcap: u64, hwcap2: u64) -> u64 {
     w = w | bit(ecx1, 20, SSE42) | bit(ecx1, 28, AVX) | bit(ecx1, 12, FMA) | bit(ecx1, 29, F16C);
     if max_leaf >= 7 {
         let (max_sub7, ebx7, ecx7, edx7) = query(7, 0);
-        w = w | bit(ebx7, 5, AVX2) | bit(ebx7, 8, BMI2);
+        w = w | bit(ebx7, 5, AVX2);
+        // `bmi2` also covers BMI1 (`tzcnt`, bit 3) and LZCNT (extended leaf)
+        if (ebx7 >> 8) & 1 == 1 && (ebx7 >> 3) & 1 == 1 && has_lzcnt() { w = w | BMI2; }
         w = w | bit(ebx7, 16, AVX512F) | bit(ebx7, 17, AVX512DQ) | bit(ebx7, 28, AVX512CD);
         w = w | bit(ebx7, 30, AVX512BW) | bit(ebx7, 31, AVX512VL);
         w = w | bit(ecx7, 1, AVX512VBMI) | bit(ecx7, 6, AVX512VBMI2);

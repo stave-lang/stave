@@ -470,6 +470,12 @@ test fn intrinsics_bytes_relocs_and_release_stack() {
     debug.assert(has_bytes(c5.code.code.as_slice(), &cpuid_seq) && has_bytes(c5.code.code.as_slice(), &xgetbv_seq) && has_bytes(c5.code.code.as_slice(), &fs0_pat), "cpuid, xgetbv, thread_block emit expected sequences");
     // cpu_init skipped when runtime.cpu.init is absent, copy_bytes calls fn @2
     debug.assert(c5.code.relocs.len() == 1, "only copy_bytes reloc when cpu.init absent");
+    // the release plan: only the intrinsics that are calls clobber the scratch registers
+    let cxr = roles.ctx(&ld.m, true, features.baseline(ld.m.target));
+    let (_, k5) = func.plan_inputs(&ld.m, &cxr, 5);
+    debug.assert(k5.len() >= 9 && (&k5.as_slice()[0..9]).eq(&[false, false, false, false, true, false, true, true, true]), "atomics and thread_block are no calls; xgetbv, cpuid, cpu_init, copy_bytes are");
+    let (_, k7) = func.plan_inputs(&ld.m, &cxr, 7);
+    debug.assert(k7.len() >= 8 && (&k7.as_slice()[0..8]).eq(&[true, false, false, false, false, false, false, false]), "thread_clone is a call; the address intrinsics are not");
 
     let c6 = compile_ok(&ld, 6, false);
     // call_on_stack enters with `push rbx; mov rbx, rsp; mov rsp, rax` and exits with `mov rsp, rbx; pop rbx`.

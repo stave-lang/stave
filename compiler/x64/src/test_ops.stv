@@ -176,6 +176,58 @@ test fn shifts_counts_and_mul_wide() {
     debug.assert(c5.stack.traps, "shift by -2^64 traps Overflow");
 }
 
+// An F3-prefixed `0F op` (`tzcnt` BC, `lzcnt` BD), with or without a REX byte between.
+fn has_f3_op(code: &[u8], op: u8) -> bool {
+    for i in 2..code.len() {
+        if code[i - 1] == 0x0f && code[i] == op {
+            if code[i - 2] == 0xf3 { return true; }
+            if i >= 3 && code[i - 3] == 0xf3 && (code[i - 2] & 0xf0) == 0x40 { return true; }
+        }
+    }
+    return false;
+}
+
+test fn counts_with_bmi2_use_tzcnt_lzcnt() {
+    let lines = [
+        "type t0 int u 8",
+        "type t1 int u 64",
+        "type t2 int s 32",
+        "main @0",
+        "fn @0 t.main() -> t2 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @1 t.c64(t1) -> t1 needs(bmi2) {",
+        "b0(%0: t1):",
+        "  %1 = ctz t1 %0",
+        "  %2 = clz t1 %1",
+        "  ret %2",
+        "}",
+        "fn @2 t.c8(t0) -> t0 needs(bmi2) {",
+        "b0(%0: t0):",
+        "  %1 = ctz t0 %0",
+        "  %2 = clz t0 %1",
+        "  ret %2",
+        "}",
+        "fn @3 t.base(t1) -> t1 {",
+        "b0(%0: t1):",
+        "  %1 = ctz t1 %0",
+        "  %2 = clz t1 %1",
+        "  ret %2",
+        "}",
+    ];
+    let ld = load_ir(&lines);
+    let c1 = compile_ok(&ld, 1);
+    debug.assert(has_f3_op(c1.code.code.as_slice(), 0xbc) && has_f3_op(c1.code.code.as_slice(), 0xbd), "needs(bmi2) u64 ctz / clz emit tzcnt / lzcnt");
+    // no `cmove` (0F 44): the zero operand needs no fix-up
+    let cmove: [u8; 2] = [0x0f, 0x44];
+    debug.assert(!has_bytes(c1.code.code.as_slice(), &cmove), "needs(bmi2) u64 ctz / clz have no cmove");
+    let c2 = compile_ok(&ld, 2);
+    debug.assert(has_f3_op(c2.code.code.as_slice(), 0xbc) && has_f3_op(c2.code.code.as_slice(), 0xbd), "needs(bmi2) u8 ctz / clz emit tzcnt / lzcnt");
+    let c3 = compile_ok(&ld, 3);
+    debug.assert(!has_f3_op(c3.code.code.as_slice(), 0xbc) && !has_f3_op(c3.code.code.as_slice(), 0xbd), "v2 ctz / clz keep bsf / bsr");
+}
+
 test fn float_ops_half_compare_and_select_large() {
     let lines = [
         "type t0 int s 32",

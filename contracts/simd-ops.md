@@ -46,7 +46,7 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
   - `avx2`: 256-bit integer instructions, and the AVX2-only instructions at 128 bits (broadcast
     from a register, per-lane shift counts, gathers, integer masked moves).
   - `fma`, `bmi2`, `f16c`: their instructions; without them the baseline sequence (software
-    `fma`).
+    `fma`). `bmi2` also covers BMI1 and LZCNT (`tzcnt`, `lzcnt` for scalar `ctz`, `clz`).
 - A function never contains an instruction outside F. An op with no lowering under F (a 256-bit
   integer op with `avx` alone) is a code generation error, never another instruction. Which cell
   of the generated table describes a function: "Lowering class of a function" below.
