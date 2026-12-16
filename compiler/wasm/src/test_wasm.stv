@@ -1413,3 +1413,57 @@ test fn nonzero_vector_constant_operand_is_refused() {
     let e = emit_err(&konst, 8);
     debug.assert(has_bytes(e.as_slice(), mem.str_bytes("non-zero vector constant")), "a non-zero vector constant operand is refused, never pushed as zero");
 }
+
+test fn half_lanes_move_as_bits_convert_or_refuse() {
+    let moves = [
+        "type t0 int u 16",
+        "type t1 vec t0 4",
+        "type t2 float 16",
+        "type t3 vec t2 4",
+        "type t4 mask 16 4",
+        "type t5 float 32",
+        "type t6 vec t5 4",
+        "type t7 float b16",
+        "type t8 vec t7 4",
+        "type t9 float 64",
+        "type t10 vec t9 2",
+        "type t11 vec t2 2",
+        "type t12 int u size",
+        "fn @0 app.half(t1, t1, t12, t6, t10) -> t1 symbol \"half\" {",
+        "b0(%0: t1, %1: t1, %2: t12, %3: t6, %4: t10):",
+        "  %5 = vec.bitcast t3 %0",
+        "  %6 = vec.bitcast t3 %1",
+        "  %7 = mask.first_n t4 %2",
+        "  %8 = mask.select t3 %7 %5 %6",
+        "  %9 = vec.cast t6 %8",
+        "  %10 = vec.cast.round t3 %3",
+        "  %11 = vec.cast.round t8 %9",
+        "  %12 = vec.cast t6 %11",
+        "  %13 = vec.cast.round t11 %4",
+        "  %14 = vec.cast t10 %13",
+        "  %15 = vec.bitcast t1 %10",
+        "  ret %15",
+        "}",
+    ];
+    for target in [7u32, 8u32] {
+        let w = emit_ir_target(&moves, false, target);
+        assert_valid_local_indices(w.as_slice());
+    }
+    let arith = [
+        "type t0 int u 16",
+        "type t1 vec t0 4",
+        "type t2 float 16",
+        "type t3 vec t2 4",
+        "fn @0 app.half_add(t1) -> t1 symbol \"half_add\" {",
+        "b0(%0: t1):",
+        "  %1 = vec.bitcast t3 %0",
+        "  %2 = vec.add t3 %1 %1",
+        "  %3 = vec.bitcast t1 %2",
+        "  ret %3",
+        "}",
+    ];
+    for target in [7u32, 8u32] {
+        let e = emit_err(&arith, target);
+        debug.assert(has_bytes(e.as_slice(), mem.str_bytes("f16/bf16 lanes")), "f16 lane arithmetic is refused, never lowered as f64");
+    }
+}

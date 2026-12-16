@@ -14,6 +14,8 @@
 #     3) `tests/conformance/run/simd_narrow_mem.stv` (`wasm32` debug, `wasm32+simd128` debug and
 #        `--release`): sub-16-byte, widening, splat, gather/scatter, and masked SIMD memory forms; the
 #        program asserts every lane itself.
+#     4) `tests/conformance/run/simd_half_lanes.stv` (same three builds): f16/bf16 lanes moved as bits and
+#        converted to and from f32/f64 lanes, asserted bit for bit by the program.
 #   tools/ci-step/run.sh wasm-gate
 set -eu
 CALLER="$PWD"
@@ -513,6 +515,17 @@ cp "$ROOT/tests/conformance/run/simd_narrow_mem.stv" "$OUT/narrow/src/main.stv"
 "$S1" build "$OUT/narrow" --target wasm32+simd128 -o "$OUT/narrow-simd128.wasm"
 "$S1" build "$OUT/narrow" --release --target wasm32+simd128 -o "$OUT/narrow-simd128-rel.wasm"
 
+# 4. f16/bf16 lanes: the conformance case asserts every converted or moved lane bit for bit.
+mkdir -p "$OUT/half/src"
+cat > "$OUT/half/stave.toml" <<'EOF'
+name = "wasm_half"
+kind = "bin"
+EOF
+cp "$ROOT/tests/conformance/run/simd_half_lanes.stv" "$OUT/half/src/main.stv"
+"$S1" build "$OUT/half" --target wasm32 -o "$OUT/half-dbg.wasm"
+"$S1" build "$OUT/half" --target wasm32+simd128 -o "$OUT/half-simd128.wasm"
+"$S1" build "$OUT/half" --release --target wasm32+simd128 -o "$OUT/half-simd128-rel.wasm"
+
 cat > "$OUT/verify.mjs" <<'EOF'
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
@@ -819,9 +832,9 @@ for (const rName of [
   passed++;
 }
 
-for (const nName of ['narrow-dbg.wasm', 'narrow-simd128.wasm', 'narrow-simd128-rel.wasm']) {
+for (const nName of ['narrow-dbg.wasm', 'narrow-simd128.wasm', 'narrow-simd128-rel.wasm', 'half-dbg.wasm', 'half-simd128.wasm', 'half-simd128-rel.wasm']) {
   const nBytes = fs.readFileSync(`${dir}/${nName}`);
-  assert.equal(hasSimd128InCode(nBytes), nName !== 'narrow-dbg.wasm', `${nName}: 0xFD instructions iff simd128`);
+  assert.equal(hasSimd128InCode(nBytes), !nName.endsWith('-dbg.wasm'), `${nName}: 0xFD instructions iff simd128`);
   const nInst = new WebAssembly.Instance(loadWasm(nName), { env: {} });
   try {
     nInst.exports._start();
