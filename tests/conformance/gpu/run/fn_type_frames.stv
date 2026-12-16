@@ -1,0 +1,755 @@
+//~ TARGET gpu-sm86
+//~ STDOUT fn_type_frames.stdout
+// 40 address-taken `fn(u64) -> u64` handlers, each with a 16000-byte local and a call through a
+// `fn(usize) -> usize` value. PTX gives both fn types one signature: matched by signature, the
+// handlers form a complete false cycle whose heaviest path holds all of them, a bound the driver
+// rejects. Matched by fn type, a call stack holds one handler at a time.
+import std.io;
+import std.vec;
+
+view struct Op {
+    f: fn(u64) -> u64,
+}
+
+view struct Hk {
+    f: fn(usize) -> usize,
+}
+
+fn small(x: usize) -> usize {
+    return x +% 1usize;
+}
+
+fn small2(x: usize) -> usize {
+    return x +% 2usize;
+}
+
+fn hook(v: &vec.Vec<u64>) -> Hk {
+    if v.len() > 3usize { return Hk.{ f: small2 }; }
+    return Hk.{ f: small };
+}
+
+fn t1(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 8];
+    for j in 0usize..8usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 8u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..8usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn t2(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 8];
+    for j in 0usize..8usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 8u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..8usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn h0(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = g(x as% usize) as u64;
+    if x % 2u64 == 0u64 { a[0] = t1(x); } else { a[1] = t2(x); }
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn h1(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn h2(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn h3(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn h4(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn h5(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn h6(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn h7(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn h8(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn h9(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn h10(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn h11(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn h12(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn h13(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn h14(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn h15(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn h16(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn h17(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn h18(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn h19(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn h20(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn h21(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn h22(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn h23(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn h24(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn h25(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn h26(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn h27(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn h28(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn h29(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn h30(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn h31(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn h32(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn h33(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn h34(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn h35(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn h36(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn h37(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn h38(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn h39(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook(&v).f;
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = g(x as% usize) as u64;
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn main() -> i32 {
+    let mut ops = vec.Vec::<Op>.new();
+    ops.push(Op.{ f: h0 });
+    ops.push(Op.{ f: h1 });
+    ops.push(Op.{ f: h2 });
+    ops.push(Op.{ f: h3 });
+    ops.push(Op.{ f: h4 });
+    ops.push(Op.{ f: h5 });
+    ops.push(Op.{ f: h6 });
+    ops.push(Op.{ f: h7 });
+    ops.push(Op.{ f: h8 });
+    ops.push(Op.{ f: h9 });
+    ops.push(Op.{ f: h10 });
+    ops.push(Op.{ f: h11 });
+    ops.push(Op.{ f: h12 });
+    ops.push(Op.{ f: h13 });
+    ops.push(Op.{ f: h14 });
+    ops.push(Op.{ f: h15 });
+    ops.push(Op.{ f: h16 });
+    ops.push(Op.{ f: h17 });
+    ops.push(Op.{ f: h18 });
+    ops.push(Op.{ f: h19 });
+    ops.push(Op.{ f: h20 });
+    ops.push(Op.{ f: h21 });
+    ops.push(Op.{ f: h22 });
+    ops.push(Op.{ f: h23 });
+    ops.push(Op.{ f: h24 });
+    ops.push(Op.{ f: h25 });
+    ops.push(Op.{ f: h26 });
+    ops.push(Op.{ f: h27 });
+    ops.push(Op.{ f: h28 });
+    ops.push(Op.{ f: h29 });
+    ops.push(Op.{ f: h30 });
+    ops.push(Op.{ f: h31 });
+    ops.push(Op.{ f: h32 });
+    ops.push(Op.{ f: h33 });
+    ops.push(Op.{ f: h34 });
+    ops.push(Op.{ f: h35 });
+    ops.push(Op.{ f: h36 });
+    ops.push(Op.{ f: h37 });
+    ops.push(Op.{ f: h38 });
+    ops.push(Op.{ f: h39 });
+
+    let mut t: u64 = 0;
+    for i in 0usize..ops.len() {
+        let f = ops.as_slice()[i].f;
+        t = t +% f(t);
+    }
+
+    io.print(f"dense {t}\n");
+    return 0;
+}

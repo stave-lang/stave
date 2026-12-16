@@ -658,6 +658,7 @@ fn put_stack_graph(g: &ptx_callgraph.CallGraph, out: &mut gpu_program_image.Stac
     out.callee_end.extend_from_slice(g.callee_end.as_slice());
     out.callees.extend_from_slice(g.callees.as_slice());
     out.entries.extend_from_slice(g.entries.as_slice());
+    out.hubs.extend_from_slice(g.hubs.as_slice());
     out.link_end.extend_from_slice(g.link_end.as_slice());
     out.links.extend_from_slice(g.links.as_slice());
 }
@@ -694,7 +695,7 @@ fn emit_and_link_gpu_target(rm: &model.Module, gpu_opts: &GpuBuildOpts, t_start:
     cfg.heap_max = if gpu_opts.cfg.heap_max_is_percent then gpu_program_image.HeapMax.PercentFree(gpu_opts.cfg.heap_max_val) else gpu_program_image.HeapMax.Bytes(gpu_opts.cfg.heap_max_val);
 
     let mut img = gpu_program_image.GpuProgramImage.new(cfg);
-    put_stack_graph(&ptx_callgraph.of_text(ptx_bytes.as_slice()), &mut img.stack_graph);
+    put_stack_graph(&ptx_callgraph.of_text(ptx_bytes.as_slice(), &ptx_callgraph.value_types(rm)), &mut img.stack_graph);
     img.ptx = ptx_bytes;
     populate_site_table(&mut img, rm);
     let mut img_bytes = vec.Vec::<u8>.new();

@@ -98,6 +98,7 @@ fn graph(names: &[&str], name_end: &[u32], callee_end: &[u32], callees: &[u32], 
     g.callee_end.extend_from_slice(callee_end);
     g.callees.extend_from_slice(callees);
     g.entries.extend_from_slice(entries);
+    for _k in 0..name_end.len() { g.hubs.push(0); }
     g.link_end.extend_from_slice(link_end);
     g.links.extend_from_slice(links);
     return g;
@@ -195,6 +196,7 @@ fn close_component(g: &mut image.StackGraph, entries: u32) {
     g.name_end.push(g.names.len() as% u32);
     g.callee_end.push(g.callees.len() as% u32);
     g.entries.push(entries);
+    g.hubs.push(0);
     g.link_end.push((g.links.len() / 2) as% u32);
 }
 
@@ -291,4 +293,65 @@ test fn the_step_budget_of_a_bound_is_finite() {
     }
     add_siblings(&mut g2, &mut f2, 0);
     debug.assert(stack.bound(&g2, &f2) == 1710, "within the budget: the path rule");
+}
+
+test fn a_lone_expensive_component_is_searched_again() {
+    // Eight mutually calling functions take more than a component's first search allows, and
+    // less than its second: the heaviest path, not the sum 1008.
+    let mut f = empty_frames();
+    let mut g = image.StackGraph.empty();
+    add_dense(&mut g, &mut f, 0, 8, 1000);
+    debug.assert(stack.bound(&g, &f) == 1000, "the second search finds the heaviest path");
+}
+
+test fn second_searches_share_the_bound_budget() {
+    // Four components run out of their first search and use half the bound's budget; the second
+    // search of the first takes the rest, so the last one, which a second search would finish,
+    // weighs its sum.
+    let mut f = empty_frames();
+    let mut g = image.StackGraph.empty();
+    for t in 0..3usize {
+        add_dense(&mut g, &mut f, t, 10, 1);
+    }
+    add_dense(&mut g, &mut f, 3, 8, 1000);
+    debug.assert(stack.bound(&g, &f) == 1008, "no budget left for the last second search");
+}
+
+test fn searches_that_finish_count_toward_the_bound_budget() {
+    // Seven mutually calling functions are searched out within a component's first search; 26
+    // such components use up the bound's budget, and the component after them weighs its sum.
+    let mut f = empty_frames();
+    let mut g = image.StackGraph.empty();
+    for t in 0..26usize {
+        add_dense(&mut g, &mut f, t, 7, 1);
+    }
+    add_siblings(&mut g, &mut f, 0);
+    debug.assert(stack.bound(&g, &f) == 4810, "finished searches spend the budget too");
+    let mut f2 = empty_frames();
+    let mut g2 = image.StackGraph.empty();
+    for t in 0..4usize {
+        add_dense(&mut g2, &mut f2, t, 7, 1);
+    }
+    add_siblings(&mut g2, &mut f2, 0);
+    debug.assert(stack.bound(&g2, &f2) == 1710, "within the budget: the path rule");
+}
+
+test fn a_path_passes_a_hub_more_than_once() {
+    // One component: a, b, c and the hub h of their fn type. a, b, and c are fn values of that
+    // type and each calls through it; entered at a. a calls b through h, and b calls c through h:
+    // the stack holds a, b, and c.
+    let c = cubin(&["a", "b", "c"], &[10u32, 100, 1000]);
+    let f = stack.cubin_frames(c.as_slice()).unwrap();
+    let mut g = image.StackGraph.empty();
+    g.names.push(string.String.from_str("a"));
+    g.names.push(string.String.from_str("b"));
+    g.names.push(string.String.from_str("c"));
+    g.names.push(string.String.new());
+    g.name_end.push(4);
+    g.callee_end.push(0);
+    g.entries.push(1);
+    g.hubs.push(1);
+    g.links.extend_from_slice(&[0u32, 3, 1, 3, 2, 3, 3, 0, 3, 1, 3, 2]);
+    g.link_end.push(6);
+    debug.assert(stack.bound(&g, &f) == 1110, "a, b, and c on one stack");
 }

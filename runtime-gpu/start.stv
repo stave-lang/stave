@@ -154,7 +154,8 @@ fn entry(ctl: u64) {
             (*cp).main_t0 = channel.now_globaltimer();
         }
         // The hardware stack bound counts the call to `__stave_main` only from the function that
-        // takes its address: keep the call here.
+        // takes its address: keep the call here. Called from elsewhere, the stub counts as a
+        // callee of every call through a fn value.
         let f_addr = unsafe("intrinsic: address of __stave_main stub") main_addr();
         let mut exit_code: i32 = 0;
         if f_addr != 0 {

@@ -1,6 +1,8 @@
 // Tests of the PTX text of small kernels: the header, the entry with its params and hidden
 // error-record params, checked int arithmetic, bounds and panic checks, cold block ordering,
-// wrapping and float ops, compares, branches with block arguments, and the refusals.
+// wrapping and float ops, compares, branches with block arguments, the refusals, and the call
+// graph of a program's PTX with the IR's fn types.
+import callgraph;
 import checks;
 import cx;
 import func;
@@ -1718,4 +1720,51 @@ test fn simd_int_cast_sat_clamps_and_wrap_truncates() {
     let ws = w.as_slice();
     debug.assert(has(ws, "\tcvt.s16.s32 "), "i32 -> i16 wrap truncates");
     debug.assert(!has(ws, ", 32767;"), "a wrapping cast does not clamp");
+}
+
+test fn program_call_graph_keeps_fn_types_of_one_signature_apart() {
+    // h64 is a `fn(u64) -> u64` value and calls through a `fn(usize) -> usize` value; PTX gives
+    // both one signature. Matched by signature, h64 would reach itself through `runs`.
+    let ld = loaded(&[
+        "type t0 int u 64",
+        "type t1 int u size",
+        "type t2 fntype t0 -> t0",
+        "type t3 fntype t1 -> t1",
+        "main @0",
+        "fn @0 main.main() -> t0 {",
+        "b0():",
+        "  %0 = call t0 @1 @2",
+        "  ret %0",
+        "}",
+        "fn @1 main.run64(t2) -> t0 {",
+        "b0(%0: t2):",
+        "  %1 = call.ind t0 %0 7",
+        "  ret %1",
+        "}",
+        "fn @2 main.h64(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = call t1 @3 @4",
+        "  ret %0",
+        "}",
+        "fn @3 main.runs(t3) -> t1 {",
+        "b0(%0: t3):",
+        "  %1 = call.ind t1 %0 7",
+        "  ret %1",
+        "}",
+        "fn @4 main.hs(t1) -> t1 {",
+        "b0(%0: t1):",
+        "  ret %0",
+        "}",
+    ]);
+    let mut t = vec.Vec::<u8>.new();
+    debug.assert(module.emit(&ld.m, &mut t).is_ok(), "the module lowers");
+    let vt = callgraph.value_types(&ld.m);
+    debug.assert(vt.callers.rows() == 2 && vt.targets.rows() == 4, "two typed callers; h64 and hs, each with its thunk");
+    let g = callgraph.of_text(t.as_slice(), &vt);
+    let h = g.component_of(mem.str_bytes("main$2eh64"));
+    let r = g.component_of(mem.str_bytes("main$2eruns"));
+    let th = g.component_of(mem.str_bytes("__stave_thunk_main$2eh64"));
+    let ts = g.component_of(mem.str_bytes("__stave_thunk_main$2ehs"));
+    debug.assert(h != r && th != h && ts != r && g.links.len() == 0, "no cycle");
+    debug.assert(g.callees_of(r as usize).len() == 1 && g.callees_of(h as usize).len() == 1, "runs reaches hs's hub only, h64 calls runs only");
 }

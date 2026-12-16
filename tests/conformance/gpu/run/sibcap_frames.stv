@@ -2,11 +2,10 @@
 //~ STDOUT sibcap_frames.stdout
 // `sibling_frames` plus a call from `s0` to `dense`. `dense` calls eight small fns through an array
 // of `fn(u64, u64) -> u64`; each of them calls a hook of type `fn(usize, usize) -> usize`, which
-// has the same PTX shape. The call graph then has a small dense component whose path search runs
-// out of its step budget (that component weighs the sum of its frames), and a later component,
-// `drive` and the 40 siblings, whose path search is cheap and must still weigh the heaviest path:
-// a step budget shared by all components would send the siblings to their sum, a bound the
-// driver rejects.
+// has the same PTX signature. Matched by signature, these form a small dense false cycle whose
+// path search runs out of steps, and a step budget shared by all components then sent the later
+// component, `drive` and the 40 siblings, to its sum, a bound the driver rejects. Matched by fn
+// type there is no such cycle. Either way the siblings must weigh the heaviest path.
 import std.io;
 import std.vec;
 

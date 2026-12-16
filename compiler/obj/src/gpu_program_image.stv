@@ -10,7 +10,7 @@ import std.vec;
 
 pub const SECTION_NAME: &str = ".stave.gpu";
 pub const MAGIC: [u8; 8] = [83, 84, 65, 86, 69, 71, 80, 85];
-pub const SHIM_ABI_VERSION: u32 = 2;
+pub const SHIM_ABI_VERSION: u32 = 3;
 pub const HEADER_SIZE: usize = 144;
 
 pub const FLAG_TIMINGS: u32 = 1;
@@ -120,13 +120,16 @@ impl core.Copy for SiteEntry {}
 // functions. Component k's names are `names[name_end[k - 1]..name_end[k]]`, its callees
 // `callees[callee_end[k - 1]..callee_end[k]]`, its internal edges the (caller, callee) pairs of
 // name indices `links[2 * link_end[k - 1]..2 * link_end[k]]` (from 0 for k = 0). Its first
-// `entries[k]` names are those a call from another component reaches (0: any).
+// `entries[k]` names are those a call from another component reaches (0: any); its last `hubs[k]`
+// names are hubs: no function, no frame, and a path may pass through one more than once. No link
+// joins two hubs.
 pub struct StackGraph {
     pub names: vec.Vec<string.String>,
     pub name_end: vec.Vec<u32>,
     pub callee_end: vec.Vec<u32>,
     pub callees: vec.Vec<u32>,
     pub entries: vec.Vec<u32>,
+    pub hubs: vec.Vec<u32>,
     pub link_end: vec.Vec<u32>,
     pub links: vec.Vec<u32>,
 }
@@ -139,6 +142,7 @@ impl StackGraph {
             callee_end: vec.Vec::<u32>.new(),
             callees: vec.Vec::<u32>.new(),
             entries: vec.Vec::<u32>.new(),
+            hubs: vec.Vec::<u32>.new(),
             link_end: vec.Vec::<u32>.new(),
             links: vec.Vec::<u32>.new(),
         };
@@ -273,11 +277,11 @@ fn encode_fn_names(names: &vec.Vec<string.String>) -> Result<vec.Vec<u8>, string
 }
 
 // Layout: u32 names, components, callees, links; per component u32 name_end, callee_end,
-// link_end, entries; u32 callees; u32 pairs of links; then the names as a string directory and pool.
+// link_end, entries, hubs; u32 callees; u32 pairs of links; then the names as a string directory and pool.
 fn encode_stack_graph(g: &StackGraph) -> Result<vec.Vec<u8>, string.String> {
     let nc = g.name_end.len();
     let nl = g.links.len() / 2;
-    if g.callee_end.len() != nc || g.link_end.len() != nc || g.entries.len() != nc || g.links.len() % 2 != 0 || g.names.len() > 0xFFFF_FFFE || nc > 0xFFFF_FFFE || g.callees.len() > 0xFFFF_FFFE || nl > 0xFFFF_FFFE {
+    if g.callee_end.len() != nc || g.link_end.len() != nc || g.entries.len() != nc || g.hubs.len() != nc || g.links.len() % 2 != 0 || g.names.len() > 0xFFFF_FFFE || nc > 0xFFFF_FFFE || g.callees.len() > 0xFFFF_FFFE || nl > 0xFFFF_FFFE {
         return Result.Err(string.String.from_str("invalid .stave.gpu stack graph"));
     }
     let mut out = vec.Vec::<u8>.new();
@@ -290,6 +294,7 @@ fn encode_stack_graph(g: &StackGraph) -> Result<vec.Vec<u8>, string.String> {
         dwarf.push32(&mut out, g.callee_end.as_slice()[k]);
         dwarf.push32(&mut out, g.link_end.as_slice()[k]);
         dwarf.push32(&mut out, g.entries.as_slice()[k]);
+        dwarf.push32(&mut out, g.hubs.as_slice()[k]);
     }
     for i in 0..g.callees.len() {
         dwarf.push32(&mut out, g.callees.as_slice()[i]);
@@ -320,21 +325,22 @@ fn decode_stack_graph(tab: &[u8]) -> Result<StackGraph, string.String> {
     let nc = reloc.rd32(tab, 4) as usize;
     let ne = reloc.rd32(tab, 8) as usize;
     let nl = reloc.rd32(tab, 12) as usize;
-    if nc > (tab.len() - 16) / 16 || ne > (tab.len() - 16 - nc * 16) / 4 || nl > (tab.len() - 16 - nc * 16 - ne * 4) / 8 {
+    if nc > (tab.len() - 16) / 20 || ne > (tab.len() - 16 - nc * 20) / 4 || nl > (tab.len() - 16 - nc * 20 - ne * 4) / 8 {
         return Result.Err(truncated_err());
     }
-    let lk = 16 + nc * 16 + ne * 4;
+    let lk = 16 + nc * 20 + ne * 4;
     let dir = lk + nl * 8;
     if nn > (tab.len() - dir) / 8 { return Result.Err(truncated_err()); }
     let mut g = StackGraph.empty();
     for k in 0..nc {
-        g.name_end.push(reloc.rd32(tab, 16 + k * 16));
-        g.callee_end.push(reloc.rd32(tab, 16 + k * 16 + 4));
-        g.link_end.push(reloc.rd32(tab, 16 + k * 16 + 8));
-        g.entries.push(reloc.rd32(tab, 16 + k * 16 + 12));
+        g.name_end.push(reloc.rd32(tab, 16 + k * 20));
+        g.callee_end.push(reloc.rd32(tab, 16 + k * 20 + 4));
+        g.link_end.push(reloc.rd32(tab, 16 + k * 20 + 8));
+        g.entries.push(reloc.rd32(tab, 16 + k * 20 + 12));
+        g.hubs.push(reloc.rd32(tab, 16 + k * 20 + 16));
     }
     for i in 0..ne {
-        g.callees.push(reloc.rd32(tab, 16 + nc * 16 + i * 4));
+        g.callees.push(reloc.rd32(tab, 16 + nc * 20 + i * 4));
     }
     for i in 0..nl * 2 {
         g.links.push(reloc.rd32(tab, lk + i * 4));
@@ -352,11 +358,15 @@ fn decode_stack_graph(tab: &[u8]) -> Result<StackGraph, string.String> {
         }
         lo = hi;
         let n1 = g.name_end.as_slice()[k];
-        if g.entries.as_slice()[k] > n1 - n0 { return Result.Err(truncated_err()); }
+        let ent = g.entries.as_slice()[k];
+        let hubs = g.hubs.as_slice()[k];
+        if ent > n1 - n0 || hubs > n1 - n0 - ent { return Result.Err(truncated_err()); }
+        let h0 = n1 - hubs;
         let l1 = g.link_end.as_slice()[k] as usize;
-        for i in 2 * l0..2 * l1 {
-            let x = g.links.as_slice()[i];
-            if x < n0 || x >= n1 { return Result.Err(truncated_err()); }
+        for i in l0..l1 {
+            let x = g.links.as_slice()[2 * i];
+            let y = g.links.as_slice()[2 * i + 1];
+            if x < n0 || x >= n1 || y < n0 || y >= n1 || (x >= h0 && y >= h0) { return Result.Err(truncated_err()); }
         }
         l0 = l1;
         n0 = n1;
