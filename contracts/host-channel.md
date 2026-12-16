@@ -186,10 +186,10 @@ once. Closing the sink's handle also clears the sink in the shim.
   `call` through a register is an edge to the shape node of its `.callprototype`, or to every
   shape node when the prototype is not declared in the calling function or no address-taken
   function has its shape; a shape node has an edge to each address-taken function of that shape.
-  The entry stub `__stave_main` is in no shape group when a function body names it: each such
-  function (the runtime calls the stub there) has an edge to it. A stub named outside function
-  bodies, such as in a data initializer, is address-taken like any other function and grouped by
-  shape. The table holds the strongly connected
+  Each function whose body names the entry stub `__stave_main` (the runtime calls the stub
+  there) has an edge to it. The stub is in no shape group unless something outside function
+  bodies, such as a data initializer, names it: then it is also address-taken like any other
+  function and grouped by shape. The table holds the strongly connected
   components, callee first: `u32` names, components, callees, links; per component `u32` name
   end, callee end, link end (cumulative), and entries; the `u32` callee components, each below
   its caller's number; the links, `u32` pairs (caller, callee) of name indices of one component:
