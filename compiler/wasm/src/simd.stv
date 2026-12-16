@@ -859,9 +859,17 @@ fn vec_addr32(cx: &mut isel.Cx, o: usize, ty: u32, scratch_off: u32) -> u32 {
             cx.fail("missing vector scratch frame slot");
             return addr;
         }
+        // An operand handed off on the stack (`stack_val`) already sits where the store address
+        // must go: park it in a local so the address is pushed first.
+        let on_stack = cx.m.opnd_kind.as_slice()[o] == model.O_VALUE && cx.m.opnd_id.as_slice()[o] == cx.stack_val;
+        let parked = if on_stack then cx.scratch_v128() else NONE;
+        if on_stack {
+            cx.stack_val = NONE;
+            cx.local_set(parked);
+        }
         cx.push_frame_addr32(cx.vec_scratch_off + scratch_off);
         cx.local_tee(addr);
-        push_v128(cx, o, ty);
+        if on_stack { cx.local_get(parked); } else { push_v128(cx, o, ty); }
         cx.v128_memarg(FD_V128_STORE, 4, 0);
         return addr;
     }

@@ -4,7 +4,8 @@
 #     `STAVE_STAGE1_BIN=PATH` / the pinned seed when `crates/stave-cli` is absent
 #   - compiles and executes standalone `.wasm` binaries in Node.js with zero host imports `{ env: {} }`:
 #     1) `fn main()` program mode (debug + `--release`), plus `stage1 check`, `ir emit`, `ir build`,
-#        and `betool wasm`
+#        and `betool wasm`; and the conformance run cases `tests/conformance/*/run_wasm_*.stv`
+#        built for `wasm32+simd128` (debug + `--release`)
 #     2) `kind = "lib"` reactor mode (`wasm32` debug + `--release`, and `wasm32+simd128` scalar):
 #        multiple `extern "C" fn` exports (`i32`/`u32`/`f32`/`f64`/`*const u8`/`*mut u8`),
 #        `std.vec.Vec` / `alloc` / `realloc` / `dealloc` multi-MB transient buffer reuse,
@@ -223,6 +224,16 @@ EOF
 "$S1" ir emit "$OUT/prog" --target wasm32 -o "$OUT/prog.ir"
 "$S1" ir build "$OUT/prog.ir" -o "$OUT/prog-ir.wasm"
 "$BETOOL" wasm "$OUT/prog.ir" -o "$OUT/prog-betool.wasm"
+
+# 1b. Conformance run cases named `run_wasm_*.stv`: built for `wasm32+simd128` (debug and
+# `--release`) into `conf/`, then validated and run (`_start` must return without a trap).
+mkdir -p "$OUT/conf"
+for c in "$ROOT"/tests/conformance/*/run_wasm_*.stv; do
+  [ -f "$c" ] || continue
+  n=$(basename "$c" .stv)
+  "$S1" build "$c" --target wasm32+simd128 -o "$OUT/conf/$n-dbg.wasm"
+  "$S1" build "$c" --release --target wasm32+simd128 -o "$OUT/conf/$n-rel.wasm"
+done
 
 # 2. Reactor / library mode package (`kind = "lib"`, no `fn main`).
 cat > "$OUT/reactor/stave.toml" <<'EOF'
@@ -690,6 +701,20 @@ for (const progName of ['prog-dbg.wasm', 'prog-simd128.wasm', 'prog-rel.wasm', '
   assert.equal(typeof inst.exports.stave_last_panic_ptr, 'function', `${progName}: panic ptr export`);
   assert.equal(typeof inst.exports.stave_last_panic_len, 'function', `${progName}: panic len export`);
   inst.exports._start();
+  passed++;
+}
+
+for (const confName of fs.readdirSync(`${dir}/conf`).filter((n) => n.endsWith('.wasm')).sort()) {
+  const mod = loadWasm(`conf/${confName}`);
+  const inst = new WebAssembly.Instance(mod, { env: {} });
+  try {
+    inst.exports._start();
+  } catch (e) {
+    const ptr = inst.exports.stave_last_panic_ptr();
+    const len = inst.exports.stave_last_panic_len();
+    const msg = new TextDecoder('utf-8').decode(new Uint8Array(inst.exports.memory.buffer, ptr, len));
+    assert.fail(`conf/${confName}: trapped: ${msg || e.message}`);
+  }
   passed++;
 }
 
