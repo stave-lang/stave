@@ -193,10 +193,10 @@ fn build_minimal_elf(with_gpu_sec: bool, sec_bytes: &[u8]) -> vec.Vec<u8> {
 }
 
 test fn image_elf_extract_abi_version_and_truncation_errors() {
-    let wire = build_wire_image(1, image.FLAG_TIMINGS | image.FLAG_POLL_BUSY, ".version 7.3\n");
+    let wire = build_wire_image(2, image.FLAG_TIMINGS | image.FLAG_POLL_BUSY, ".version 7.3\n");
     let elf_ok = build_minimal_elf(true, wire.as_slice());
     let img = image.load_from_elf_bytes(elf_ok.as_slice()).unwrap();
-    debug.assert(img.shim_abi_version == 1 && img.config.timings && img.config.poll_busy, "decoded config");
+    debug.assert(img.shim_abi_version == 2 && img.config.timings && img.stack_graph.components() == 0 && img.config.poll_busy, "decoded config");
     debug.assert(!img.config.alloc_check && img.config.block_r == 256, "remaining fields");
     let pz = img.ptx_z();
     debug.assert(pz.len() > 0 && pz.as_slice()[pz.len() - 1] == 0, "ptx_z NUL terminated");
@@ -217,7 +217,7 @@ test fn image_elf_extract_abi_version_and_truncation_errors() {
     match image.load_from_elf_bytes(elf_v9.as_slice()) {
         Result.Ok(_) => { debug.assert(false, "abi mismatch must error"); }
         Result.Err(msg) => {
-            debug.assert(str_eq(msg.as_str(), "image ABI version 9, shim expects 1"), "exact ABI mismatch msg");
+            debug.assert(str_eq(msg.as_str(), "image ABI version 9, shim expects 2"), "exact ABI mismatch msg");
         }
     }
 
@@ -304,7 +304,7 @@ test fn report_and_timings_formatting() {
         "device fault line",
     );
 
-    let wire = build_wire_image(1, image.FLAG_TIMINGS, ".version 7.3\n");
+    let wire = build_wire_image(2, image.FLAG_TIMINGS, ".version 7.3\n");
     let img = image.parse_section_bytes(wire.as_slice()).unwrap();
 
     let mut err = chmem.ErrorRecord.zero();
@@ -349,13 +349,14 @@ test fn report_and_timings_formatting() {
     t.heap_mapped = 256u64 * 1024 * 1024;
     t.heap_max = 432u64 * 1024 * 1024 * 1024 / 10;
     t.frame_high_water = 12 * 1024;
+    t.hw_stack_bytes = 41216;
     t.stop_req_host_ns = 1_010_000_000;
     t.grid_exit_host_ns = 1_010_021_000;
 
     let formatted = timings.format_all(&t, &img.config);
     debug.assert(str_contains(formatted.as_str(), "gpu run: driver init 118.4 ms (not gated)\n"), "driver init line");
     debug.assert(str_contains(formatted.as_str(), "start\u{2192}main 4.61 ms (stack limit 2.20, heap 0.41, module 1.18, slots 0.31, staging 0.22, launch\u{2192}main 0.07)"), "start->main line");
-    debug.assert(str_contains(formatted.as_str(), "gpu run: grid 336x256 (R=256, regs 64), slots 2688, shared 0 B/block\n"), "grid line");
+    debug.assert(str_contains(formatted.as_str(), "gpu run: grid 336x256 (R=256, regs 64), slots 2688, shared 0 B/block, hw stack 41216 B/thread\n"), "grid line");
     debug.assert(str_contains(formatted.as_str(), "gpu run: heap mapped 256 MiB, max 43.2 GiB, grow steps 0; frame stack high water 12 KiB/thread\n"), "heap line");
     debug.assert(str_contains(formatted.as_str(), "stop\u{2192}grid exit 21 \u{00B5}s\n"), "exit timing line");
 

@@ -1,5 +1,5 @@
-// Primary CUDA context activation, CU_LIMIT_STACK_SIZE configuration, PTX/cubin loading, and
-// cooperative occupancy computation.
+// Primary CUDA context activation, CU_LIMIT_STACK_SIZE configuration, PTX compilation to a cubin,
+// cubin loading, and cooperative occupancy computation.
 import driver;
 import image;
 import std.mem;
@@ -26,7 +26,9 @@ pub fn retain_and_activate(api: &driver.DriverApi, dev: i32) -> Result<usize, st
     return Result.Ok(ctx);
 }
 
-pub fn set_stack_limit(api: &driver.DriverApi, stack_bytes: u32) -> Result<(), string.String> {
+// The driver reserves `stack_bytes` per resident thread of the device: a bound too large for its
+// memory fails here, before the program starts.
+pub fn set_stack_limit(api: &driver.DriverApi, stack_bytes: u64) -> Result<(), string.String> {
     let r = api.ctx_set_limit(driver.CU_LIMIT_STACK_SIZE, stack_bytes as usize);
     if r != driver.CUDA_SUCCESS {
         return Result.Err(api.format_driver_error("cuCtxSetLimit", r));
@@ -50,76 +52,104 @@ fn cstr_trim_string(buf: &[u8]) -> string.String {
     };
 }
 
-pub fn load_module_and_resolve(
-    api: &driver.DriverApi,
-    dev: i32,
-    driver_version: i32,
-    img: &image.GpuProgramImage,
-) -> Result<LoadedModule, string.String> {
+// The cubin of the image's code: its cubin, else its PTX compiled by the driver's linker (which
+// uses the driver's JIT cache). The stack bound reads frame sizes from these bytes, so they are
+// also the bytes the module loads.
+pub fn jit_cubin(api: &driver.DriverApi, driver_version: i32, img: &image.GpuProgramImage) -> Result<vec.Vec<u8>, string.String> {
+    if img.cubin.len() > 0 {
+        let mut c = vec.Vec::<u8>.with_capacity(img.cubin.len());
+        c.extend_from_slice(img.cubin.as_slice());
+        return Result.Ok(c);
+    }
     let mut info_log = [0u8; 4096];
     let mut err_log = [0u8; 4096];
-    let info_ptr = &mut info_log[0] as *mut u8 as usize;
-    let err_ptr = &mut err_log[0] as *mut u8 as usize;
-
-    let mut payload_ptx = vec.Vec::<u8>.new();
-    let mut image_ptr: usize = 0;
-    let mut mod_h: usize = 0;
-    let mut r_mod: i32 = driver.CUDA_SUCCESS;
-
-    if img.cubin.len() > 0 {
-        image_ptr = mem.slice_ptr(img.cubin.as_slice()) as usize;
-        let mut opts4: [u32; 4] = [
-            driver.CU_JIT_INFO_LOG_BUFFER,
-            driver.CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES,
-            driver.CU_JIT_ERROR_LOG_BUFFER,
-            driver.CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES,
-        ];
-        let mut vals4: [usize; 4] = [
-            info_ptr,
-            info_log.len(),
-            err_ptr,
-            err_log.len(),
-        ];
-        r_mod = api.module_load_data_ex(
-            &mut mod_h,
-            image_ptr,
-            4,
-            &mut opts4[0] as *mut u32 as usize,
-            &mut vals4[0] as *mut usize as usize,
-        );
-    } else {
-        payload_ptx = img.ptx_z();
-        image_ptr = mem.slice_ptr(payload_ptx.as_slice()) as usize;
-        let mut opts6: [u32; 6] = [
-            driver.CU_JIT_MAX_REGISTERS,
-            driver.CU_JIT_THREADS_PER_BLOCK,
-            driver.CU_JIT_INFO_LOG_BUFFER,
-            driver.CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES,
-            driver.CU_JIT_ERROR_LOG_BUFFER,
-            driver.CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES,
-        ];
-        let mut vals6: [usize; 6] = [
-            img.config.maxnreg as usize,
-            img.config.block_r as usize,
-            info_ptr,
-            info_log.len(),
-            err_ptr,
-            err_log.len(),
-        ];
-        r_mod = api.module_load_data_ex(
-            &mut mod_h,
-            image_ptr,
-            6,
-            &mut opts6[0] as *mut u32 as usize,
-            &mut vals6[0] as *mut usize as usize,
-        );
+    let payload_ptx = img.ptx_z();
+    let mut opts: [u32; 6] = [
+        driver.CU_JIT_MAX_REGISTERS,
+        driver.CU_JIT_THREADS_PER_BLOCK,
+        driver.CU_JIT_INFO_LOG_BUFFER,
+        driver.CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES,
+        driver.CU_JIT_ERROR_LOG_BUFFER,
+        driver.CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES,
+    ];
+    let mut vals: [usize; 6] = [
+        img.config.maxnreg as usize,
+        img.config.block_r as usize,
+        &mut info_log[0] as *mut u8 as usize,
+        info_log.len(),
+        &mut err_log[0] as *mut u8 as usize,
+        err_log.len(),
+    ];
+    let mut st: usize = 0;
+    let r_cre = api.link_create(6, &mut opts[0] as *mut u32 as usize, &mut vals[0] as *mut usize as usize, &mut st);
+    if r_cre != driver.CUDA_SUCCESS {
+        return Result.Err(api.format_driver_error("cuLinkCreate_v2", r_cre));
     }
-
-    if r_mod == driver.CUDA_ERROR_UNSUPPORTED_PTX_VERSION {
+    let r_add = api.link_add_data(
+        st,
+        driver.CU_JIT_INPUT_PTX,
+        mem.slice_ptr(payload_ptx.as_slice()) as usize,
+        payload_ptx.len(),
+        "stave.ptx\0",
+        0,
+        0,
+        0,
+    );
+    let mut cubin_ptr: usize = 0;
+    let mut cubin_size: usize = 0;
+    let r_comp = if r_add == driver.CUDA_SUCCESS then api.link_complete(st, &mut cubin_ptr, &mut cubin_size) else r_add;
+    if r_comp == driver.CUDA_ERROR_UNSUPPORTED_PTX_VERSION {
+        let _ = api.link_destroy(st);
         let min_v = driver.MIN_CUDA_DRIVER_VERSION;
         let ge = "\u{2265}";
         return Result.Err(f"no CUDA device of compute capability {ge} 8.6: CUDA driver too old: version {driver_version}, need {min_v} or newer");
     }
+    if r_comp != driver.CUDA_SUCCESS || cubin_ptr == 0 {
+        let _ = api.link_destroy(st);
+        let what = if r_add != driver.CUDA_SUCCESS then "cuLinkAddData_v2" else "cuLinkComplete";
+        let base_err = api.format_driver_error(what, r_comp);
+        let jit_msg = cstr_trim_string(&err_log);
+        if jit_msg.is_empty() {
+            return Result.Err(base_err);
+        }
+        return Result.Err(f"{base_err} ({jit_msg})");
+    }
+    let anchor = cubin_ptr;
+    let bytes = unsafe("cuLinkComplete's cubin stays valid until cuLinkDestroy") mem.slice(&anchor, anchor as *const u8, cubin_size);
+    let mut c = vec.Vec::<u8>.with_capacity(cubin_size);
+    c.extend_from_slice(bytes);
+    let _ = api.link_destroy(st);
+    return Result.Ok(c);
+}
+
+pub fn load_module_and_resolve(
+    api: &driver.DriverApi,
+    dev: i32,
+    cubin: &[u8],
+    img: &image.GpuProgramImage,
+) -> Result<LoadedModule, string.String> {
+    let mut info_log = [0u8; 4096];
+    let mut err_log = [0u8; 4096];
+    let mut mod_h: usize = 0;
+    let mut opts4: [u32; 4] = [
+        driver.CU_JIT_INFO_LOG_BUFFER,
+        driver.CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES,
+        driver.CU_JIT_ERROR_LOG_BUFFER,
+        driver.CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES,
+    ];
+    let mut vals4: [usize; 4] = [
+        &mut info_log[0] as *mut u8 as usize,
+        info_log.len(),
+        &mut err_log[0] as *mut u8 as usize,
+        err_log.len(),
+    ];
+    let r_mod = api.module_load_data_ex(
+        &mut mod_h,
+        mem.slice_ptr(cubin) as usize,
+        4,
+        &mut opts4[0] as *mut u32 as usize,
+        &mut vals4[0] as *mut usize as usize,
+    );
     if r_mod != driver.CUDA_SUCCESS {
         let base_err = api.format_driver_error("cuModuleLoadDataEx", r_mod);
         let jit_msg = cstr_trim_string(&err_log);

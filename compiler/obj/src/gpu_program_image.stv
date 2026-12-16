@@ -1,5 +1,6 @@
-// Versioned `.stave.gpu` section payload: runtime configuration, PTX/cubin code, and diagnostic
-// tables (`site_table` and `fn_names`) serialized as little-endian bytes for the host shim.
+// Versioned `.stave.gpu` section payload: runtime configuration, PTX/cubin code, diagnostic
+// tables (`site_table` and `fn_names`), and the call graph of the hardware stack bound, serialized
+// as little-endian bytes for the host shim.
 import dwarf;
 import reloc;
 import std.core;
@@ -9,8 +10,8 @@ import std.vec;
 
 pub const SECTION_NAME: &str = ".stave.gpu";
 pub const MAGIC: [u8; 8] = [83, 84, 65, 86, 69, 71, 80, 85];
-pub const SHIM_ABI_VERSION: u32 = 1;
-pub const HEADER_SIZE: usize = 128;
+pub const SHIM_ABI_VERSION: u32 = 2;
+pub const HEADER_SIZE: usize = 144;
 
 pub const FLAG_TIMINGS: u32 = 1;
 pub const FLAG_ALLOC_CHECK: u32 = 2;
@@ -114,6 +115,28 @@ pub struct SiteEntry {
 
 impl core.Copy for SiteEntry {}
 
+// The call graph of the PTX for the hardware stack bound: strongly connected components, callee
+// first (a callee component's number is below its caller's), each with the PTX names of its
+// functions. Component k's names are `names[name_end[k - 1]..name_end[k]]`, its callees
+// `callees[callee_end[k - 1]..callee_end[k]]` (from 0 for k = 0).
+pub struct StackGraph {
+    pub names: vec.Vec<string.String>,
+    pub name_end: vec.Vec<u32>,
+    pub callee_end: vec.Vec<u32>,
+    pub callees: vec.Vec<u32>,
+}
+
+impl StackGraph {
+    pub fn empty() -> StackGraph {
+        return StackGraph.{
+            names: vec.Vec::<string.String>.new(),
+            name_end: vec.Vec::<u32>.new(),
+            callee_end: vec.Vec::<u32>.new(),
+            callees: vec.Vec::<u32>.new(),
+        };
+    }
+}
+
 pub struct GpuProgramImage {
     pub shim_abi_version: u32,
     pub config: RuntimeConfig,
@@ -122,6 +145,7 @@ pub struct GpuProgramImage {
     pub files: vec.Vec<string.String>,
     pub sites: vec.Vec<SiteEntry>,
     pub fn_names: vec.Vec<string.String>,
+    pub stack_graph: StackGraph,
 }
 
 pub fn rd64(b: &[u8], at: usize) -> u64 {
@@ -240,6 +264,75 @@ fn encode_fn_names(names: &vec.Vec<string.String>) -> Result<vec.Vec<u8>, string
     return Result.Ok(out);
 }
 
+// Layout: u32 names, components, callees, 0; per component u32 name_end, callee_end; u32
+// callees; then the names as a string directory and pool.
+fn encode_stack_graph(g: &StackGraph) -> Result<vec.Vec<u8>, string.String> {
+    let nc = g.name_end.len();
+    if g.callee_end.len() != nc || g.names.len() > 0xFFFF_FFFE || nc > 0xFFFF_FFFE || g.callees.len() > 0xFFFF_FFFE {
+        return Result.Err(string.String.from_str("invalid .stave.gpu stack graph"));
+    }
+    let mut out = vec.Vec::<u8>.new();
+    dwarf.push32(&mut out, g.names.len() as% u32);
+    dwarf.push32(&mut out, nc as% u32);
+    dwarf.push32(&mut out, g.callees.len() as% u32);
+    dwarf.push32(&mut out, 0);
+    for k in 0..nc {
+        dwarf.push32(&mut out, g.name_end.as_slice()[k]);
+        dwarf.push32(&mut out, g.callee_end.as_slice()[k]);
+    }
+    for i in 0..g.callees.len() {
+        dwarf.push32(&mut out, g.callees.as_slice()[i]);
+    }
+    let dir = out.len();
+    for i in 0..g.names.len() * 8 { out.push(0); }
+    encode_string_pool(&g.names, dir, &mut out)?;
+    return Result.Ok(out);
+}
+
+// Whether `ends` rises to `total` without falling.
+fn ends_ok(ends: &[u32], total: usize) -> bool {
+    let mut prev: u32 = 0;
+    for k in 0..ends.len() {
+        if ends[k] < prev { return false; }
+        prev = ends[k];
+    }
+    return (prev as usize) == total;
+}
+
+fn decode_stack_graph(tab: &[u8]) -> Result<StackGraph, string.String> {
+    if tab.len() == 0 { return Result.Ok(StackGraph.empty()); }
+    if tab.len() < 16 { return Result.Err(truncated_err()); }
+    let nn = reloc.rd32(tab, 0) as usize;
+    let nc = reloc.rd32(tab, 4) as usize;
+    let ne = reloc.rd32(tab, 8) as usize;
+    if nc > (tab.len() - 16) / 8 || ne > (tab.len() - 16 - nc * 8) / 4 {
+        return Result.Err(truncated_err());
+    }
+    let dir = 16 + nc * 8 + ne * 4;
+    if nn > (tab.len() - dir) / 8 { return Result.Err(truncated_err()); }
+    let mut g = StackGraph.empty();
+    for k in 0..nc {
+        g.name_end.push(reloc.rd32(tab, 16 + k * 8));
+        g.callee_end.push(reloc.rd32(tab, 16 + k * 8 + 4));
+    }
+    for i in 0..ne {
+        g.callees.push(reloc.rd32(tab, 16 + nc * 8 + i * 4));
+    }
+    if !ends_ok(g.name_end.as_slice(), nn) || !ends_ok(g.callee_end.as_slice(), ne) {
+        return Result.Err(truncated_err());
+    }
+    let mut lo: usize = 0;
+    for k in 0..nc {
+        let hi = g.callee_end.as_slice()[k] as usize;
+        for i in lo..hi {
+            if (g.callees.as_slice()[i] as usize) >= k { return Result.Err(truncated_err()); }
+        }
+        lo = hi;
+    }
+    g.names = decode_string_dir(tab, dir, nn)?;
+    return Result.Ok(g);
+}
+
 fn decode_string_dir(tab: &[u8], dir_off: usize, count: usize) -> Result<vec.Vec<string.String>, string.String> {
     let mut out = vec.Vec::<string.String>.with_capacity(count);
     for i in 0..count {
@@ -269,6 +362,7 @@ impl GpuProgramImage {
             files: vec.Vec::<string.String>.new(),
             sites: vec.Vec::<SiteEntry>.new(),
             fn_names: vec.Vec::<string.String>.new(),
+            stack_graph: StackGraph.empty(),
         };
     }
 
@@ -305,9 +399,10 @@ impl GpuProgramImage {
         }
         let st = encode_site_table(&self.files, self.sites.as_slice())?;
         let ft = encode_fn_names(&self.fn_names)?;
+        let sg = encode_stack_graph(&self.stack_graph)?;
 
         let mut out = vec.Vec::<u8>.with_capacity(
-            HEADER_SIZE + self.ptx.len() + self.cubin.len() + st.len() + ft.len() + 32,
+            HEADER_SIZE + self.ptx.len() + self.cubin.len() + st.len() + ft.len() + sg.len() + 40,
         );
         for i in 0..HEADER_SIZE { out.push(0); }
 
@@ -340,6 +435,11 @@ impl GpuProgramImage {
         let fn_len = ft.len() as u64;
         out.extend_from_slice(ft.as_slice());
 
+        pad8(&mut out);
+        let sg_off = out.len() as u64;
+        let sg_len = sg.len() as u64;
+        out.extend_from_slice(sg.as_slice());
+
         let (hm_kind, hm_val) = match self.config.heap_max {
             HeapMax.Bytes(v) => (HEAP_MAX_BYTES, v),
             HeapMax.PercentFree(v) => (HEAP_MAX_PERCENT_FREE, v),
@@ -365,6 +465,8 @@ impl GpuProgramImage {
         reloc.wr64(hdr, 104, site_len);
         reloc.wr64(hdr, 112, fn_off);
         reloc.wr64(hdr, 120, fn_len);
+        reloc.wr64(hdr, 128, sg_off);
+        reloc.wr64(hdr, 136, sg_len);
 
         return Result.Ok(out);
     }
@@ -418,6 +520,11 @@ impl GpuProgramImage {
         let mut fn_r: (usize, usize) = (0usize, 0usize);
         match check_range(bytes.len(), rd64(bytes, 112), rd64(bytes, 120)) {
             Option.Some(v) => { fn_r = v; }
+            Option.None => { return Result.Err(truncated_err()); }
+        }
+        let mut sg_r: (usize, usize) = (0usize, 0usize);
+        match check_range(bytes.len(), rd64(bytes, 128), rd64(bytes, 136)) {
+            Option.Some(v) => { sg_r = v; }
             Option.None => { return Result.Err(truncated_err()); }
         }
 
@@ -475,6 +582,7 @@ impl GpuProgramImage {
                 return Result.Err(truncated_err());
             }
         }
+        let stack_graph = decode_stack_graph(&bytes[sg_r.0..sg_r.1])?;
 
         return Result.Ok(GpuProgramImage.{
             shim_abi_version: ver,
@@ -493,6 +601,7 @@ impl GpuProgramImage {
             files: files,
             sites: sites,
             fn_names: fn_names,
+            stack_graph: stack_graph,
         });
     }
 }

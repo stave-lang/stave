@@ -1,0 +1,133 @@
+// Unit tests for the hardware stack bound: frame sizes from a cubin's `.nv.info` records, and
+// the longest path over the call graph's components.
+import image;
+import stack;
+import std.debug;
+import std.mem as smem;
+import std.string;
+import std.vec;
+
+fn push16(out: &mut vec.Vec<u8>, v: u16) {
+    out.push((v & 0xff) as% u8);
+    out.push((v >> 8) as% u8);
+}
+
+fn push32(out: &mut vec.Vec<u8>, v: u32) {
+    for i in 0u32..4u32 { out.push(((v >> (8 * i)) & 0xff) as% u8); }
+}
+
+fn push64(out: &mut vec.Vec<u8>, v: u64) {
+    for i in 0u64..8u64 { out.push(((v >> (8 * i)) & 0xff) as% u8); }
+}
+
+fn push_shdr(out: &mut vec.Vec<u8>, name: u32, ty: u32, off: u64, size: u64, link: u32) {
+    push32(out, name);
+    push32(out, ty);
+    push64(out, 0);
+    push64(out, 0);
+    push64(out, off);
+    push64(out, size);
+    push32(out, link);
+    push32(out, 0);
+    push64(out, 1);
+    push64(out, 0);
+}
+
+// A cubin-shaped ELF64 whose `.nv.info` gives `frames[i]` bytes to function `names[i]`, between a
+// register-count record and a record of another format.
+fn cubin(names: &[&str], frames: &[u32]) -> vec.Vec<u8> {
+    let shstr = smem.str_bytes("\0.shstrtab\0.strtab\0.symtab\0.nv.info\0");
+    let mut strtab = vec.Vec::<u8>.new();
+    strtab.push(0);
+    let mut symtab = vec.Vec::<u8>.new();
+    for _i in 0..24usize { symtab.push(0); }
+    for i in 0..names.len() {
+        push32(&mut symtab, strtab.len() as% u32);
+        for _j in 0..20usize { symtab.push(0); }
+        strtab.extend_from_slice(smem.str_bytes(names[i]));
+        strtab.push(0);
+    }
+    let mut info = vec.Vec::<u8>.new();
+    for i in 0..names.len() {
+        info.push(4);
+        info.push(0x2f);
+        push16(&mut info, 8);
+        push32(&mut info, (i + 1) as% u32);
+        push32(&mut info, 40);
+        info.push(3);
+        info.push(0x5f);
+        push16(&mut info, 0);
+        info.push(4);
+        info.push(0x11);
+        push16(&mut info, 8);
+        push32(&mut info, (i + 1) as% u32);
+        push32(&mut info, frames[i]);
+    }
+    let mut out = vec.Vec::<u8>.new();
+    let ident = [0x7fu8, 69, 76, 70, 2, 1, 1, 0x33, 7, 0, 0, 0, 0, 0, 0, 0];
+    out.extend_from_slice(&ident);
+    for _i in 16..64usize { out.push(0); }
+    let shstr_off = out.len() as u64;
+    out.extend_from_slice(shstr);
+    let str_off = out.len() as u64;
+    out.extend_from_slice(strtab.as_slice());
+    let sym_off = out.len() as u64;
+    out.extend_from_slice(symtab.as_slice());
+    let info_off = out.len() as u64;
+    out.extend_from_slice(info.as_slice());
+    while (out.len() & 7) != 0 { out.push(0); }
+    let shoff = out.len() as u64;
+    for _i in 0..64usize { out.push(0); }
+    push_shdr(&mut out, 1, 3, shstr_off, shstr.len() as u64, 0);
+    push_shdr(&mut out, 11, 3, str_off, strtab.len() as u64, 0);
+    push_shdr(&mut out, 19, 2, sym_off, symtab.len() as u64, 2);
+    push_shdr(&mut out, 27, 0x70000000, info_off, info.len() as u64, 3);
+    let b = out.as_mut_slice();
+    for i in 0..8usize { b[40 + i] = ((shoff >> (8 * i as u64)) & 0xff) as% u8; }
+    b[58] = 64;
+    b[60] = 5;
+    b[62] = 1;
+    return out;
+}
+
+fn graph(names: &[&str], name_end: &[u32], callee_end: &[u32], callees: &[u32]) -> image.StackGraph {
+    let mut g = image.StackGraph.empty();
+    for i in 0..names.len() { g.names.push(string.String.from_str(names[i])); }
+    g.name_end.extend_from_slice(name_end);
+    g.callee_end.extend_from_slice(callee_end);
+    g.callees.extend_from_slice(callees);
+    return g;
+}
+
+test fn cubin_frames_reads_frame_size_records() {
+    let c = cubin(&["leaf", "mid", "__cuda_sm20_div_u64"], &[6408u32, 6424, 16]);
+    let f = stack.cubin_frames(c.as_slice()).unwrap();
+    debug.assert(f.sizes.len() == 3, "three frame records");
+    let j = *f.by_name.get(&string.String.from_str("mid")).unwrap();
+    debug.assert(f.sizes.as_slice()[j] == 6424, "mid's frame");
+
+    let mut bad = cubin(&["leaf"], &[8u32]);
+    bad.as_mut_slice()[0] = 0;
+    debug.assert(stack.cubin_frames(bad.as_slice()).is_err(), "rejects a non-ELF cubin");
+    let mut cut = cubin(&["leaf"], &[8u32]);
+    let n = cut.len();
+    cut.as_mut_slice()[n - 64 + 39] = 0xff;
+    debug.assert(stack.cubin_frames(cut.as_slice()).is_err(), "rejects a section past the end");
+}
+
+test fn bound_is_the_longest_path_plus_unnamed_helpers() {
+    let c = cubin(&["leaf", "mid", "main", "entry", "a", "b", "__cuda_sm20_div_u64"], &[6408u32, 6424, 72, 0, 100, 30, 16]);
+    let f = stack.cubin_frames(c.as_slice()).unwrap();
+    // 0: leaf; 1: mid -> leaf; 2: {a, b} -> leaf; 3: main -> mid, {a, b}; 4: entry -> main.
+    let g = graph(&["leaf", "mid", "a", "b", "main", "entry"], &[1u32, 2, 4, 5, 6], &[0u32, 1, 2, 4, 5], &[0u32, 0, 1, 2, 3]);
+    debug.assert(stack.bound(&g, &f) == 72 + 6424 + 6408 + 16, "main -> mid -> leaf, plus the helper");
+
+    // A cycle weighs each of its functions once: main -> {a, b} -> leaf outweighs mid when a and b
+    // are large.
+    let c2 = cubin(&["leaf", "mid", "main", "entry", "a", "b"], &[100u32, 50, 8, 0, 4000, 3000]);
+    let f2 = stack.cubin_frames(c2.as_slice()).unwrap();
+    debug.assert(stack.bound(&g, &f2) == 8 + 4000 + 3000 + 100, "the cycle's sum");
+
+    let empty = image.StackGraph.empty();
+    debug.assert(stack.bound(&empty, &f2) == 4000, "no graph: the largest frame");
+}

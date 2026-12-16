@@ -46,6 +46,7 @@ import std.mem;
 import std.string;
 import std.time;
 import std.vec;
+import ptx.callgraph as ptx_callgraph;
 import ptx.module as ptx_module;
 import wasm.module as wasm_module;
 import x64.cg;
@@ -643,6 +644,16 @@ fn populate_site_table(img: &mut gpu_program_image.GpuProgramImage, rm: &model.M
     }
 }
 
+// Copies call graph `g` into the image's form.
+fn put_stack_graph(g: &ptx_callgraph.CallGraph, out: &mut gpu_program_image.StackGraph) {
+    for i in 0..g.names.rows() {
+        out.names.push(text.string_of(g.names.row(i)));
+    }
+    out.name_end.extend_from_slice(g.name_end.as_slice());
+    out.callee_end.extend_from_slice(g.callee_end.as_slice());
+    out.callees.extend_from_slice(g.callees.as_slice());
+}
+
 // The executable of `rm`: its `.stave.gpu` image embedded into `gpu_opts.shim_path`, or the bare
 // image when `gpu_opts.image_only`.
 fn emit_and_link_gpu_target(rm: &model.Module, gpu_opts: &GpuBuildOpts, t_start: u64, err: &mut vec.Vec<u8>, out: &mut Emit) -> Result<vec.Vec<u8>, i32> {
@@ -675,6 +686,7 @@ fn emit_and_link_gpu_target(rm: &model.Module, gpu_opts: &GpuBuildOpts, t_start:
     cfg.heap_max = if gpu_opts.cfg.heap_max_is_percent then gpu_program_image.HeapMax.PercentFree(gpu_opts.cfg.heap_max_val) else gpu_program_image.HeapMax.Bytes(gpu_opts.cfg.heap_max_val);
 
     let mut img = gpu_program_image.GpuProgramImage.new(cfg);
+    put_stack_graph(&ptx_callgraph.of_text(ptx_bytes.as_slice()), &mut img.stack_graph);
     img.ptx = ptx_bytes;
     populate_site_table(&mut img, rm);
     let mut img_bytes = vec.Vec::<u8>.new();

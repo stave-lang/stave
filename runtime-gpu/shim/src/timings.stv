@@ -18,6 +18,7 @@ pub struct RunTimings {
     pub maxnreg: u32,
     pub n_slots: u32,
     pub kernel_shared_bytes: u32,
+    pub hw_stack_bytes: u64,
     pub heap_mapped: u64,
     pub heap_max: u64,
     pub grow_steps: u64,
@@ -51,6 +52,7 @@ impl RunTimings {
             maxnreg: 0,
             n_slots: 0,
             kernel_shared_bytes: 0,
+            hw_stack_bytes: 0,
             heap_mapped: 0,
             heap_max: 0,
             grow_steps: 0,
@@ -162,6 +164,7 @@ pub fn format_all(t: &RunTimings, _cfg: &image.RuntimeConfig) -> string.String {
     let nr = t.maxnreg;
     let ns = t.n_slots;
     let sh = t.kernel_shared_bytes;
+    let hs = t.hw_stack_bytes;
 
     let mapped_mib = t.heap_mapped / (1024 * 1024);
     let max_s = fmt_heap_max(t.heap_max);
@@ -176,7 +179,7 @@ pub fn format_all(t: &RunTimings, _cfg: &image.RuntimeConfig) -> string.String {
     let mut out = string.String.new();
     let l0 = f"gpu run: driver init {drv_s} ms (not gated)\n";
     let l1 = f"gpu run: start{ARROW}main {stm_s} ms (stack limit {stk_s}, heap {hp_s}, module {mod_s}, slots {sl_s}, staging {stg_s}, launch{ARROW}main {ltm_s})\n";
-    let l2 = f"gpu run: grid {gb}x{br} (R={br}, regs {nr}), slots {ns}, shared {sh} B/block\n";
+    let l2 = f"gpu run: grid {gb}x{br} (R={br}, regs {nr}), slots {ns}, shared {sh} B/block, hw stack {hs} B/thread\n";
     let l3 = f"gpu run: heap mapped {mapped_mib} MiB, max {max_s}, grow steps {gsteps}; frame stack high water {hw_kib} KiB/thread\n";
     let l4 = f"gpu run: regions {regs}, virtual grids {vgs}, idle enter/leave {ie}/{il}, stop{ARROW}grid exit {stop_to_exit_us} {MICRO}s\n";
     out.push_str(l0.as_str());

@@ -1,4 +1,4 @@
-# Contract: host-service channel (internal ABI v1)
+# Contract: host-service channel (internal ABI v2)
 
 This is the protocol between the device runtime (`runtime-gpu/gpu/channel.stv`) and the host shim
 (`crates/stave-gpu-shim`). It is internal: user code never sees it. It is versioned by
@@ -179,6 +179,27 @@ once. Closing the sink's handle also clears the sink in the shim.
 - **Finding the image**: the shim opens `/proc/self/exe`, reads the section headers, and reads
   `.stave.gpu`. A missing or truncated section, an unknown `shim_abi_version`, or a `PtxCompile`
   image in the base shim exits 125 with `stave: cannot start GPU program: <reason>`.
+- **Stack graph**: the image header (144 bytes) ends with the offset and length (`u64` each, at
+  128 and 136) of the call graph of its PTX, read from the PTX text the compiler emits. Nodes are
+  the functions the text defines plus one node per signature shape (return and parameter lists
+  without names) of the address-taken functions. A direct `call` is an edge to its target; a
+  `call` through a register is an edge to the shape node of its `.callprototype` (to every shape
+  node when the prototype is not declared in the calling function); a shape node has an edge to
+  each address-taken function of that shape. The table holds the strongly connected components,
+  callee first: `u32` names, components, callees, 0; per component `u32` name end and callee end
+  (cumulative); the `u32` callee components, each below its caller's number; then the PTX names
+  as a string directory (`u32` offset, length) and a NUL-terminated pool. Length 0: no graph.
+
+## Hardware stack bound
+
+The shim weighs the stack graph with the frame sizes of the cubin it loads: the `.nv.info`
+`EIATTR_FRAME_SIZE` record of each function (saved registers and spills included). A component
+weighs the sum of its functions' frames, the bound is the longest path of weights plus the
+largest frame of a cubin function the graph does not name (helpers ptxas adds), and
+`CU_LIMIT_STACK_SIZE` is `max(hw_stack_bytes, bound)`. `hw_stack_bytes` (4 KiB) is a floor:
+recursion runs on the hardware stack, which the bound counts one frame per function of a cycle.
+The frame sizes are known only once the driver has compiled the PTX for the device, so the
+bound is computed at start, not at build.
 
 ## Shim lifecycle
 
@@ -188,13 +209,17 @@ once. Closing the sink's handle also clears the sink in the shim.
    like "40GiB" or a percentage like "50%"`). The variables stay visible to the program.
 1. Probe the driver (same steps and texts as [gpu-ops.md](gpu-ops.md) "Errors"). On failure: exit 125.
 2. Retain the primary context and make it current (`cuCtxSetCurrent`). **The start-latency window
-   (`start→main`, [gpu-program.md](gpu-program.md)) starts when `cuCtxSetCurrent` returns.** Set `CU_LIMIT_STACK_SIZE = hw_stack_bytes`. The limit is
-   never changed again.
+   (`start→main`, [gpu-program.md](gpu-program.md)) starts when `cuCtxSetCurrent` returns.** Take
+   the image's cubin, or compile its PTX to one with the driver's linker (`cuLinkCreate`,
+   `cuLinkAddData`, `cuLinkComplete`, which use the driver's JIT cache). Set `CU_LIMIT_STACK_SIZE`
+   to the hardware stack bound ("Hardware stack bound"). The driver reserves the limit for every
+   thread the device can hold, so a bound too large for device memory fails here: exit 125 with
+   `hardware stack bound <n> B per thread: <driver error>`. The limit is never changed again.
 3. Resolve `heap_max`: `STAVE_GPU_HEAP_MAX` if set, else the image's `RuntimeConfig.heap_max` (the
    stage1 compiler daemon sets `50%`). A percentage is of `cuMemGetInfo` free
    memory, read now. A result below 64 MiB exits 125. Reserve the heap range and map
    `min(heap_initial, heap_max)`.
-4. Load the cubin and get `__stave_rt` (`cuModuleGetFunction`). If `kernel_shared_bytes` > 48 KiB,
+4. Load the cubin of step 2 and get `__stave_rt` (`cuModuleGetFunction`). If `kernel_shared_bytes` > 48 KiB,
    set `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES`. Compute the grid with
    `cuOccupancyMaxActiveBlocksPerMultiprocessor` (block R, dynamic shared `kernel_shared_bytes`)
    × SM count. Allocate request slots (mapped), reply slots and the control block (device), and

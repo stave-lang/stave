@@ -1,0 +1,166 @@
+// The hardware stack bound: the frame sizes of the cubin the driver compiled, weighed over the
+// image's call graph.
+//
+// Frames come from the cubin's `.nv.info` section: each EIATTR_FRAME_SIZE record (format
+// EIFMT_SVAL, attribute 0x11, payload: symbol index, bytes) gives the stack a function takes,
+// saved registers and spills included. A component weighs the sum of its functions' frames: a
+// path through a cycle holds each of its functions at most once until a call repeats, and a
+// repeated call (recursion) is past any static bound. The bound is the longest path of weights
+// over the components, plus the largest frame of a cubin function the graph does not name (the
+// helpers ptxas adds, such as `__cuda_sm20_div_u64`, are leaves callable from anywhere).
+import image;
+import std.map;
+import std.mem;
+import std.string;
+import std.vec;
+
+const SHT_SYMTAB: u32 = 2;
+const SHDR_SIZE: usize = 64;
+const SYM_SIZE: usize = 24;
+const EIFMT_SVAL: u8 = 4;
+const EIATTR_FRAME_SIZE: u8 = 0x11;
+
+// Stack frame bytes per cubin function.
+pub struct Frames {
+    pub by_name: map.HashMap<string.String, usize>,
+    pub sizes: vec.Vec<u32>,
+}
+
+fn bad_cubin() -> string.String {
+    return string.String.from_str("cannot read stack frame sizes: malformed cubin");
+}
+
+// The range of section `i` in `elf`, checked against its length.
+fn section(elf: &[u8], shoff: usize, i: usize) -> Result<(usize, usize), string.String> {
+    let h = shoff + i * SHDR_SIZE;
+    let off = image.rd64(elf, h + 24);
+    let len = image.rd64(elf, h + 32);
+    let total = elf.len() as u64;
+    if off > total || len > total - off { return Result.Err(bad_cubin()); }
+    return Result.Ok((off as usize, (off + len) as usize));
+}
+
+// The NUL-terminated name at `off` of string table `tab`.
+fn name_at(tab: &[u8], off: usize) -> &[u8] from tab {
+    if off >= tab.len() { return &tab[0..0]; }
+    let mut e = off;
+    while e < tab.len() && tab[e] != 0 {
+        e = e + 1;
+    }
+    return &tab[off..e];
+}
+
+fn add_frame(f: &mut Frames, name: &[u8], size: u32) {
+    let mut b = vec.Vec::<u8>.with_capacity(name.len());
+    b.extend_from_slice(name);
+    let mut key = string.String.new();
+    match string.String.from_utf8(b) {
+        Result.Ok(s) => { key = s; }
+        Result.Err(_) => { return; }
+    }
+    match f.by_name.get(&key) {
+        Option.Some(j) => {
+            let at = *j;
+            if size > f.sizes.as_slice()[at] { f.sizes.as_mut_slice()[at] = size; }
+            return;
+        }
+        Option.None => {}
+    }
+    let _ = f.by_name.insert(key, f.sizes.len());
+    f.sizes.push(size);
+}
+
+// The frame sizes of ELF64 cubin `elf`.
+pub fn cubin_frames(elf: &[u8]) -> Result<Frames, string.String> {
+    let mut f = Frames.{ by_name: map.HashMap::<string.String, usize>.new(), sizes: vec.Vec::<u32>.new() };
+    if elf.len() < 64 || elf[0] != 0x7F || elf[1] != 69 || elf[2] != 76 || elf[3] != 70 || elf[4] != 2 || elf[5] != 1 {
+        return Result.Err(bad_cubin());
+    }
+    if image.rd16(elf, 58) != (SHDR_SIZE as% u16) { return Result.Err(bad_cubin()); }
+    let shoff_u = image.rd64(elf, 40);
+    let shnum = image.rd16(elf, 60) as usize;
+    let shstrndx = image.rd16(elf, 62) as usize;
+    let total = elf.len() as u64;
+    if shnum == 0 || shstrndx >= shnum || shoff_u > total || (shnum as u64) * (SHDR_SIZE as u64) > total - shoff_u {
+        return Result.Err(bad_cubin());
+    }
+    let shoff = shoff_u as usize;
+    let (ss0, ss1) = section(elf, shoff, shstrndx)?;
+    let shstr = &elf[ss0..ss1];
+    let mut sym_i = shnum;
+    let mut info_i = shnum;
+    for i in 0..shnum {
+        let h = shoff + i * SHDR_SIZE;
+        if image.rd32(elf, h + 4) == SHT_SYMTAB { sym_i = i; }
+        if name_at(shstr, image.rd32(elf, h) as usize).eq(mem.str_bytes(".nv.info")) { info_i = i; }
+    }
+    if info_i == shnum { return Result.Ok(f); }
+    if sym_i == shnum { return Result.Err(bad_cubin()); }
+    let (y0, y1) = section(elf, shoff, sym_i)?;
+    let link = image.rd32(elf, shoff + sym_i * SHDR_SIZE + 40) as usize;
+    if link >= shnum { return Result.Err(bad_cubin()); }
+    let (t0, t1) = section(elf, shoff, link)?;
+    let strtab = &elf[t0..t1];
+    let nsym = (y1 - y0) / SYM_SIZE;
+    let (i0, i1) = section(elf, shoff, info_i)?;
+    let info = &elf[i0..i1];
+    let mut p: usize = 0;
+    while p + 4 <= info.len() {
+        let fmt = info[p];
+        let attr = info[p + 1];
+        let v = image.rd16(info, p + 2) as usize;
+        p = p + 4;
+        if fmt != EIFMT_SVAL { continue; }
+        if v > info.len() - p { return Result.Err(bad_cubin()); }
+        if attr == EIATTR_FRAME_SIZE && v >= 8 {
+            let sym = image.rd32(info, p) as usize;
+            let size = image.rd32(info, p + 4);
+            if sym >= nsym { return Result.Err(bad_cubin()); }
+            let nm = image.rd32(elf, y0 + sym * SYM_SIZE) as usize;
+            add_frame(&mut f, name_at(strtab, nm), size);
+        }
+        p = p + v;
+    }
+    return Result.Ok(f);
+}
+
+// The hardware stack bytes per thread that the code of `g` takes with frames `f`.
+pub fn bound(g: &image.StackGraph, f: &Frames) -> u64 {
+    let mut named = vec.Vec::<bool>.with_capacity(f.sizes.len());
+    for _i in 0..f.sizes.len() {
+        named.push(false);
+    }
+    let mut depth = vec.Vec::<u64>.with_capacity(g.components());
+    let mut best: u64 = 0;
+    let mut n0: usize = 0;
+    let mut e0: usize = 0;
+    for k in 0..g.components() {
+        let n1 = g.name_end.as_slice()[k] as usize;
+        let e1 = g.callee_end.as_slice()[k] as usize;
+        let mut w: u64 = 0;
+        for i in n0..n1 {
+            match f.by_name.get(g.names.get_ref(i)) {
+                Option.Some(j) => {
+                    w = w + (f.sizes.as_slice()[*j] as u64);
+                    named.as_mut_slice()[*j] = true;
+                }
+                Option.None => {}
+            }
+        }
+        let mut d: u64 = 0;
+        for e in e0..e1 {
+            let c = depth.as_slice()[g.callees.as_slice()[e] as usize];
+            if c > d { d = c; }
+        }
+        depth.push(w + d);
+        if w + d > best { best = w + d; }
+        n0 = n1;
+        e0 = e1;
+    }
+    let mut extra: u64 = 0;
+    for j in 0..f.sizes.len() {
+        let s = f.sizes.as_slice()[j] as u64;
+        if !named.as_slice()[j] && s > extra { extra = s; }
+    }
+    return best + extra;
+}

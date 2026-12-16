@@ -51,7 +51,10 @@ The checker computes a stack size for every thread whose calls cannot reach a ca
   function: `panic: StackOverflow at <unknown>:0:0 in <unknown> (thread 0)`. Which fn the report
   names depends on where the stack ends: the same program can name `std.vec.Vec.drop` or
   `std.vec.Vec.truncate` on another target or in the other build. The exit code is 101 as always.
-- There is no stack bound for the GPU target (it is design only).
+- `gpu-sm86` has no Stave frame stack yet: recursion runs on the hardware stack, whose limit is the
+  bound of the non-recursive code (each function of a cycle counted once) and at least 4 KiB. A
+  recursion deeper than that ends with `device fault: CUDA_ERROR_ILLEGAL_ADDRESS` (exit 101), not
+  `StackOverflow`. The debug-build `HwStackOverflow` check does not exist either.
 - `stave test` runs each `test fn` on the default 8 MiB stack and does not read `[run] stack`. With
   `[run] stack = "64MiB"` and `rec fn depth(n: u64) -> u64`, `depth(400000)` runs under `stave run`
   and traps `StackOverflow` in a `test fn`; with `[run] stack = "64KiB"` and `depth(50000)` the

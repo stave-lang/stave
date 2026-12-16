@@ -141,7 +141,7 @@ Reads of freed memory are not detected; they return the poison pattern.
 `--timings` on `gpu-sm86` adds three sections:
 
 ```text
-device: hw stack 4 KiB (bound), frame stack limit 8 MiB, R=256, regs 64
+device: frame stack limit 8 MiB, R=256, regs 64
 device: ptxas 312 ms (whole program, 16 threads), cubin 2.1 MiB
 parallelism: 41 fns sequential, 118 parallel, 9 both
   sequential: main, parse_args, load_config, report_totals, ...
@@ -165,11 +165,13 @@ when it exits, after its own output (and after a panic report):
 ```text
 gpu run: driver init 118.4 ms (not gated)
 gpu run: start→main 4.61 ms (stack limit 2.20, heap 0.41, module 1.18, slots 0.31, staging 0.22, launch→main 0.07)
-gpu run: grid 336x256 (R=256, regs 64), slots 2688, shared 0 B/block
+gpu run: grid 336x256 (R=256, regs 64), slots 2688, shared 0 B/block, hw stack 41216 B/thread
 gpu run: heap mapped 256 MiB, max 43.2 GiB, grow steps 0; frame stack high water 12 KiB/thread
 gpu run: regions 0, virtual grids 0, idle enter/leave 0/0, stop→grid exit 21 µs
 ```
 
+`hw stack` is the hardware stack limit per thread: the bound computed at start from the frame
+sizes of the compiled code ([host-channel.md](host-channel.md) "Hardware stack bound").
 `start→main` is the start latency that CI gates (driver init is reported, not gated). Its end is
 the device's `main_t0` converted to host time with the calibrated clock offset, accurate to about
 2 µs. The grid shape is known only

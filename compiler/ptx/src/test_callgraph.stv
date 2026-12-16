@@ -1,0 +1,163 @@
+// Tests of the call graph read from PTX text: direct calls, declarations, multi-line entry
+// headers, cycles, indirect calls resolved by prototype shape, and the unresolved fallback.
+import callgraph;
+import ir.bytes;
+import std.debug;
+import std.idx;
+import std.mem;
+import std.vec;
+
+// The call graph of the PTX text made of `lines`.
+fn graph_of(lines: &[&str]) -> callgraph.CallGraph {
+    let mut o = vec.Vec::<u8>.new();
+    for i in 0..lines.len() {
+        bytes.push_str(&mut o, lines[i]);
+        o.push(10);
+    }
+    return callgraph.of_text(o.as_slice());
+}
+
+fn comp(g: &callgraph.CallGraph, name: &str) -> u32 {
+    let k = g.component_of(mem.str_bytes(name));
+    debug.assert(k != idx.NONE, "the function has a component");
+    return k;
+}
+
+// Whether component `a` reaches component `b` (or is it).
+rec fn reaches(g: &callgraph.CallGraph, a: u32, b: u32) -> bool {
+    if a == b { return true; }
+    let cs = g.callees_of(a as usize);
+    for i in 0..cs.len() {
+        if reaches(g, cs[i], b) { return true; }
+    }
+    return false;
+}
+
+fn callees_below(g: &callgraph.CallGraph) -> bool {
+    for k in 0..g.components() {
+        let cs = g.callees_of(k);
+        for i in 0..cs.len() {
+            if (cs[i] as usize) >= k { return false; }
+        }
+    }
+    return true;
+}
+
+test fn direct_calls_and_multi_line_entry() {
+    let g = graph_of(&[
+        ".version 8.0",
+        ".func b();",
+        ".func (.param .u64 c_ret_0) c(.param .u64 c_param_0);",
+        ".func (.param .u64 c_ret_0) c(.param .u64 c_param_0)",
+        "{",
+        "\tret;",
+        "}",
+        ".func b()",
+        "{",
+        "\t{",
+        "\t\t.param .u64 __c0_r;",
+        "\t\tcall (__c0_r), c, (__c0_a0);",
+        "\t}",
+        "\tret;",
+        "}",
+        ".visible .entry e(",
+        "\t.param .u64 e_param_ctl",
+        ")",
+        "{",
+        "\t@%p1 call.uni b, ();",
+        "\tret;",
+        "}",
+    ]);
+    debug.assert(g.names.rows() == 3 && g.components() == 3, "three functions, no shape node");
+    debug.assert(callees_below(&g), "callees first");
+    let e = comp(&g, "e");
+    let b = comp(&g, "b");
+    let c = comp(&g, "c");
+    debug.assert(reaches(&g, e, c) && reaches(&g, b, c) && !reaches(&g, c, b), "e -> b -> c");
+}
+
+test fn a_cycle_is_one_component() {
+    let g = graph_of(&[
+        ".func a()",
+        "{",
+        "\tcall b, ();",
+        "}",
+        ".func b()",
+        "{",
+        "\tcall a, ();",
+        "\tcall z, ();",
+        "}",
+        ".func z()",
+        "{",
+        "\tret;",
+        "}",
+    ]);
+    debug.assert(comp(&g, "a") == comp(&g, "b"), "a and b share a component");
+    let (lo, hi) = g.name_range(comp(&g, "a") as usize);
+    debug.assert(hi - lo == 2, "the component lists both");
+    debug.assert(comp(&g, "z") < comp(&g, "a") && callees_below(&g), "z is below the cycle");
+}
+
+test fn indirect_calls_reach_address_taken_fns_of_their_shape() {
+    let g = graph_of(&[
+        ".func (.param .u64 two_ret_0) two(.param .u64 two_param_0, .param .u64 two_env)",
+        "{",
+        "\tret;",
+        "}",
+        ".func one(.param .u64 one_env)",
+        "{",
+        "\tret;",
+        "}",
+        ".func (.param .u64 same_ret_0) same(.param .u64 same_param_0, .param .u64 same_env)",
+        "{",
+        "\tret;",
+        "}",
+        ".func caller()",
+        "{",
+        "\tmov.u64 %rd1, two;",
+        "\tmov.u64 %rd2, one;",
+        "\t{",
+        "\t\t_proto_0: .callprototype (.param .u64 _) _ (.param .u64 _, .param .u64 _);",
+        "\t\tcall (__c0_r), %rd1, (__c0_a0, __c0_env), _proto_0;",
+        "\t}",
+        "}",
+    ]);
+    let c = comp(&g, "caller");
+    debug.assert(reaches(&g, c, comp(&g, "two")), "the matching address-taken fn is a target");
+    debug.assert(!reaches(&g, c, comp(&g, "one")), "another shape is no target");
+    debug.assert(!reaches(&g, c, comp(&g, "same")), "a fn whose address is never taken is no target");
+    debug.assert(callees_below(&g), "callees first");
+}
+
+test fn an_unknown_prototype_reaches_every_address_taken_fn() {
+    let g = graph_of(&[
+        ".global .align 8 .u64 tbl[1] = {one};",
+        ".func one(.param .u64 one_env)",
+        "{",
+        "\tret;",
+        "}",
+        ".func (.param .u64 two_ret_0) two(.param .u64 two_param_0)",
+        "{",
+        "\tret;",
+        "}",
+        ".func caller()",
+        "{",
+        "\tmov.u64 %rd1, two;",
+        "\tcall %rd1, (__c0_a0), _proto_9;",
+        "}",
+    ]);
+    let c = comp(&g, "caller");
+    debug.assert(reaches(&g, c, comp(&g, "one")) && reaches(&g, c, comp(&g, "two")), "every address-taken fn");
+}
+
+test fn a_shape_node_on_a_cycle_joins_it() {
+    let g = graph_of(&[
+        ".func (.param .u64 m_ret_0) m(.param .u64 m_env)",
+        "{",
+        "\tmov.u64 %rd1, m;",
+        "\t_proto_0: .callprototype (.param .u64 _) _ (.param .u64 _);",
+        "\tcall (__c0_r), %rd1, (__c0_env), _proto_0;",
+        "}",
+    ]);
+    debug.assert(g.components() == 1 && g.names.rows() == 1, "m and its shape node are one component");
+}

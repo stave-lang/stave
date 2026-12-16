@@ -8,7 +8,9 @@ import launch;
 import mem as chmem;
 import probe;
 import report;
+import stack;
 import std.time;
+import std.vec;
 import timings;
 
 const EXIT_CANNOT_START: i32 = 125;
@@ -82,21 +84,44 @@ pub fn main() -> i32 {
     let t_ctx_ready = time.now_ns();
     t.start_window_t0_ns = t_ctx_ready;
 
-    let mut eff_hw_stack = img.config.hw_stack_bytes;
-    match env.test_hw_stack_override() {
-        Option.Some(v) => { eff_hw_stack = v; }
-        Option.None => {}
-    }
-
-    match ctx.set_stack_limit(&probed.api, eff_hw_stack) {
-        Result.Ok(()) => {}
+    let mut cubin = vec.Vec::<u8>.new();
+    match ctx.jit_cubin(&probed.api, probed.driver_version, &img) {
+        Result.Ok(c) => { cubin = c; }
         Result.Err(msg) => {
             report.print_cannot_start(msg.as_str());
             return EXIT_CANNOT_START;
         }
     }
+    let t_jit1 = time.now_ns();
+
+    // The image's `hw_stack_bytes` is a floor under the bound: recursion runs on the hardware
+    // stack, which the bound counts one frame per function of a cycle.
+    let mut hw_stack = img.config.hw_stack_bytes as u64;
+    match stack.cubin_frames(cubin.as_slice()) {
+        Result.Ok(fr) => {
+            let b = stack.bound(&img.stack_graph, &fr);
+            if b > hw_stack { hw_stack = b; }
+        }
+        Result.Err(msg) => {
+            report.print_cannot_start(msg.as_str());
+            return EXIT_CANNOT_START;
+        }
+    }
+    match env.test_hw_stack_override() {
+        Option.Some(v) => { hw_stack = v as u64; }
+        Option.None => {}
+    }
+    match ctx.set_stack_limit(&probed.api, hw_stack) {
+        Result.Ok(()) => {}
+        Result.Err(msg) => {
+            let m = f"hardware stack bound {hw_stack} B per thread: {msg}";
+            report.print_cannot_start(m.as_str());
+            return EXIT_CANNOT_START;
+        }
+    }
     let t_stack1 = time.now_ns();
-    t.stack_limit_ns = if t_stack1 >= t_ctx_ready then (t_stack1 - t_ctx_ready) else 0u64;
+    t.stack_limit_ns = if t_stack1 >= t_jit1 then (t_stack1 - t_jit1) else 0u64;
+    t.hw_stack_bytes = hw_stack;
 
     let mut dev_heap = heap.DeviceHeap.empty(probed.dev_handle);
     match heap.reserve_heap(&probed.api, probed.dev_handle, &img.config) {
@@ -115,7 +140,7 @@ pub fn main() -> i32 {
         launch_stream: 0,
         grid_blocks: 0,
     };
-    match ctx.load_module_and_resolve(&probed.api, probed.dev_handle, probed.driver_version, &img) {
+    match ctx.load_module_and_resolve(&probed.api, probed.dev_handle, cubin.as_slice(), &img) {
         Result.Ok(m) => { loaded_mod = m; }
         Result.Err(msg) => {
             report.print_cannot_start(msg.as_str());
@@ -123,7 +148,8 @@ pub fn main() -> i32 {
         }
     }
     let t_mod1 = time.now_ns();
-    t.module_ns = if t_mod1 >= t_heap_res1 then (t_mod1 - t_heap_res1) else 0u64;
+    let jit_ns = if t_jit1 >= t_ctx_ready then (t_jit1 - t_ctx_ready) else 0u64;
+    t.module_ns = jit_ns + (if t_mod1 >= t_heap_res1 then (t_mod1 - t_heap_res1) else 0u64);
     t.grid_blocks = loaded_mod.grid_blocks;
     t.block_r = img.config.block_r;
     t.maxnreg = img.config.maxnreg;
@@ -157,7 +183,7 @@ pub fn main() -> i32 {
         dev_heap.base,
         dev_heap.mapped_size,
         dev_heap.reserved_size,
-        eff_hw_stack,
+        hw_stack as| u32,
         &img.config,
     ) {
         Result.Ok(c) => { ch = c; }
