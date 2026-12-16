@@ -2716,6 +2716,8 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
         lay_al: vec.Vec::<u64>.new(),
         lay_h: vec.Vec::<u32>.new(),
         lay_unk_d: vec.Vec::<u32>.new(),
+        lay_err: vec.Vec::<u32>.new(),
+        ty_said: col.filled(n, false),
         emb: consteval.embeds_from_files(fl, md.file_mod.len()),
     };
     let mut sg = Sigs.{
@@ -3150,8 +3152,15 @@ fn field_or_variant(sg: &mut Sigs, lw: &mut Lw, ds: &decls.Decls, nm: &intern.In
     let sc = if adt == NONE then consteval.no_scope() else scope_of(&sg.cx, ds, adt, NONE);
     if k == decls.DK_FIELD {
         let tn = child(tree, base, g as usize, K_TYPE);
+        let rows0 = sg.rows.len();
+        let rep0 = sg.cx.rep.len();
         let ty = if tn == NONE then ERR else lower(&mut sg.cx, lw, tree, t, nm, set, cut, ds, it, tn as usize, false, sc);
         sg.cx.ty.as_mut_slice()[d] = ty;
+        if ty == ERR && tn != NONE {
+            let hi = tn - base as% u32;
+            let lo = hi - tree.size.as_slice()[tn as usize];
+            sg.cx.ty_said.as_mut_slice()[d] = sg.rows.len() > rows0 || sg.cx.rep.len() > rep0 || sg.cx.uses.lost_in(it, lo, hi);
+        }
         sg.sflags.as_mut_slice()[d] = SF_BUILT;
         if adt != NONE && ds.flags.as_slice()[adt as usize] & decls.F_VIEW == 0 && ty != ERR && is_view_in(&sg.cx, ds, ty, consteval.no_scope()) {
             let a = tree.tok.as_slice()[g as usize];

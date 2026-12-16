@@ -311,7 +311,17 @@ impl tc_rows.Typeck {
                 return;
             }
         }
-        if ty != NONE && ty != ERR && !consteval.has_error(&sg.cx.tab, ty) && self.bt.is_type_query(s) && !sigs.has_params(&sg.cx.tab, ty) && !self.tq.has_layout(&mut sg.cx.tab, ty) {
+        let mut no_layout = ty != NONE && ty != ERR && !consteval.has_error(&sg.cx.tab, ty) && self.bt.is_type_query(s) && !sigs.has_params(&sg.cx.tab, ty) && !self.tq.has_layout(&mut sg.cx.tab, ty);
+        if no_layout {
+            // a type whose layout is lost to a field's reported error is answered as the error
+            // type is, that field covering the declaration
+            let ef = consteval.layout_error_field(&mut sg.cx, ds, ty);
+            if ef != NONE {
+                sg.cx.note_cover(self.cur_d, ef);
+                no_layout = false;
+            }
+        }
+        if no_layout {
             // no layout: E0911 at the call `()`; with arguments the arity error comes first (the fn
             // type's call reports it)
             let q = tree.tok_end.as_slice()[ga as usize];

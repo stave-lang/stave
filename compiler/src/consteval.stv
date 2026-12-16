@@ -161,6 +161,14 @@ impl Uses {
         return search.contains(self.lost.as_slice(), search.pair(i, n));
     }
 
+    // Whether a name of item i at a node in lo..=hi did not resolve (reported in resolve).
+    pub fn lost_in(&self, i: u32, lo: u32, hi: u32) -> bool {
+        let a = search.lower_bound(self.unres.as_slice(), search.pair(i, lo));
+        if a < self.unres.len() && self.unres.as_slice()[a] <= search.pair(i, hi) { return true; }
+        let b = search.lower_bound(self.lost.as_slice(), search.pair(i, lo));
+        return b < self.lost.len() && self.lost.as_slice()[b] <= search.pair(i, hi);
+    }
+
     pub fn last(&self, i: u32, n: u32) -> u32 {
         let (lo, hi) = self.range(i, n);
         if lo == hi || self.unresolved(i, n) { return NONE; }
@@ -1079,6 +1087,11 @@ pub struct Cx {
     pub lay_al: vec.Vec<u64>,
     pub lay_h: vec.Vec<u32>,
     pub lay_unk_d: vec.Vec<u32>,
+    // Per type without a layout: the field whose type failed on a reported error when that is the
+    // first part (in layout order) without a layout, else NONE.
+    pub lay_err: vec.Vec<u32>,
+    // Per field decl: its type is the error type and lowering it reported that error.
+    pub ty_said: vec.Vec<bool>,
     pub emb: EmbedCache,
 }
 
@@ -2114,6 +2127,7 @@ fn lay_grow(cx: &mut Cx, t: u32) {
         cx.lay_al.push(0);
         cx.lay_h.push(0);
         cx.lay_unk_d.push(layout.MAX_DEPTH);
+        cx.lay_err.push(NONE);
     }
 }
 
@@ -2126,9 +2140,10 @@ fn lay_cache_ok(cx: &mut Cx, t: u32, st: u8, sz: u64, al: u64, h: u32) {
     cx.lay_h.as_mut_slice()[i] = h;
 }
 
-fn lay_cache_unk(cx: &mut Cx, t: u32, depth: u32, hit_limit: bool, hit_busy: bool) {
+fn lay_cache_unk(cx: &mut Cx, t: u32, depth: u32, hit_limit: bool, hit_busy: bool, err_fld: u32) {
     lay_grow(cx, t);
     let i = t as usize;
+    if err_fld != NONE && cx.lay_err.as_slice()[i] == NONE { cx.lay_err.as_mut_slice()[i] = err_fld; }
     let d = if hit_limit || hit_busy then depth else 0u32;
     if cx.lay_st.as_slice()[i] == layout.LS_UNK {
         if d < cx.lay_unk_d.as_slice()[i] { cx.lay_unk_d.as_mut_slice()[i] = d; }
@@ -2229,7 +2244,7 @@ fn lay_enter(cx: &mut Cx, ds: &decls.Decls, stk: &mut LayStack, t: u32, depth: u
     } else if tag == types.TK_ARRAY {
         let (ok, len) = arr_len(&cx.tab, t);
         if !ok {
-            lay_cache_unk(cx, t, depth, false, false);
+            lay_cache_unk(cx, t, depth, false, false, NONE);
             return (true, layout.LS_UNK, 0, 0, 0, false, false);
         }
         stk.parts.push(a);
@@ -2241,7 +2256,7 @@ fn lay_enter(cx: &mut Cx, ds: &decls.Decls, stk: &mut LayStack, t: u32, depth: u
     } else if tag == types.TK_ADT {
         let d = a as usize;
         if d >= cx.adt_vlo.len() || cx.adt_vlo.as_slice()[d] == NONE {
-            lay_cache_unk(cx, t, depth, false, false);
+            lay_cache_unk(cx, t, depth, false, false, NONE);
             return (true, layout.LS_UNK, 0, 0, 0, false, false);
         }
         if d < cx.wait.len() && cx.wait.as_slice()[d] {
@@ -2256,7 +2271,7 @@ fn lay_enter(cx: &mut Cx, ds: &decls.Decls, stk: &mut LayStack, t: u32, depth: u
             stk.parts.extend_from_slice(&cx.fld_ty.as_slice()[flo..flo + fn_]);
         }
     } else {
-        lay_cache_unk(cx, t, depth, false, false);
+        lay_cache_unk(cx, t, depth, false, false, NONE);
         return (true, layout.LS_UNK, 0, 0, 0, false, false);
     }
     cx.lay_st.as_mut_slice()[t as usize] = LS_BUSY;
@@ -2332,6 +2347,7 @@ pub fn type_layout(cx: &mut Cx, ds: &decls.Decls, t: u32, depth: u32) -> (u8, u6
     let mut d_h: u32 = 0;
     let mut d_lim = false;
     let mut d_busy = false;
+    let mut d_err = NONE;
     loop {
         if has_done {
             has_done = false;
@@ -2350,6 +2366,7 @@ pub fn type_layout(cx: &mut Cx, ds: &decls.Decls, t: u32, depth: u32) -> (u8, u6
                 lay_grow(cx, pt);
                 cx.lay_st.as_mut_slice()[pt as usize] = p_prev;
                 lay_pop(&mut stk);
+                d_err = NONE;
                 has_done = true;
                 continue;
             } else if d_st == layout.LS_OVER {
@@ -2362,10 +2379,11 @@ pub fn type_layout(cx: &mut Cx, ds: &decls.Decls, t: u32, depth: u32) -> (u8, u6
                 d_h = h;
                 d_lim = false;
                 d_busy = false;
+                d_err = NONE;
                 has_done = true;
                 continue;
             } else {
-                lay_cache_unk(cx, pt, p_depth, d_lim, d_busy);
+                lay_cache_unk(cx, pt, p_depth, d_lim, d_busy, d_err);
                 lay_pop(&mut stk);
                 d_st = layout.LS_UNK;
                 d_sz = 0;
@@ -2390,7 +2408,8 @@ pub fn type_layout(cx: &mut Cx, ds: &decls.Decls, t: u32, depth: u32) -> (u8, u6
                 let gn = stk.gn.as_slice()[fi] as usize;
                 let ga = &stk.gargs.as_slice()[glo..glo + gn];
                 if raw == types.ERR || cx.tab.subst_height(raw, ga) > types.MAX_HEIGHT {
-                    lay_cache_unk(cx, pt, p_depth, false, false);
+                    d_err = if raw == types.ERR then said_field(cx, cx.tab.a_of(pt) as usize, next) else NONE;
+                    lay_cache_unk(cx, pt, p_depth, false, false, d_err);
                     lay_pop(&mut stk);
                     d_st = layout.LS_UNK;
                     d_sz = 0;
@@ -2411,6 +2430,7 @@ pub fn type_layout(cx: &mut Cx, ds: &decls.Decls, t: u32, depth: u32) -> (u8, u6
                 d_h = ch;
                 d_lim = clim;
                 d_busy = cbusy;
+                d_err = if cst == layout.LS_UNK then layout_err_field(cx, part_t) else NONE;
                 has_done = true;
             }
             continue;
@@ -2515,8 +2535,41 @@ pub fn type_layout(cx: &mut Cx, ds: &decls.Decls, t: u32, depth: u32) -> (u8, u6
         d_h = h;
         d_lim = false;
         d_busy = false;
+        d_err = NONE;
         has_done = true;
     }
+}
+
+// The field decl behind part k (in layout order) of struct or enum d when its type is the error
+// type and lowering it reported that error, else NONE.
+fn said_field(cx: &Cx, d: usize, k: usize) -> u32 {
+    let vlo = cx.adt_vlo.as_slice()[d] as usize;
+    let mut r = k;
+    for v in 0..cx.adt_vn.as_slice()[d] as usize {
+        let fn_ = cx.var_fn.as_slice()[vlo + v] as usize;
+        if r < fn_ {
+            let f = cx.fld_decl.as_slice()[cx.var_flo.as_slice()[vlo + v] as usize + r];
+            return if f != NONE && (f as usize) < cx.ty_said.len() && cx.ty_said.as_slice()[f as usize] then f else NONE;
+        }
+        r = r - fn_;
+    }
+    return NONE;
+}
+
+// The cached `layout_error_field` of type t, which `type_layout` gave no layout.
+fn layout_err_field(cx: &Cx, t: u32) -> u32 {
+    if t == NONE || t == types.ERR || (t as usize) >= cx.lay_err.len() { return NONE; }
+    return cx.lay_err.as_slice()[t as usize];
+}
+
+// When type t has no layout because the first part without one (in layout order, through fields,
+// elements, and type arguments) is a field whose type failed on an error that lowering it
+// reported: that field, else NONE. A layout query on t (E0911) then reports nothing more; an
+// error type left by a cycle being lowered is no reported error.
+pub fn layout_error_field(cx: &mut Cx, ds: &decls.Decls, t: u32) -> u32 {
+    if t == NONE || t == types.ERR { return NONE; }
+    if type_layout(cx, ds, t, 0).0 != layout.LS_UNK { return NONE; }
+    return layout_err_field(cx, t);
 }
 
 // The bytes a const or static of type t takes in the program's data: its size rounded up to its
@@ -4870,7 +4923,14 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
                                 }
                                 let (lst, lsz, lal) = type_layout(cx, ds, q_ty, 0);
                                 if lst != layout.LS_OK {
-                                    cx.rep.add(EV_NO_LAYOUT, it, tree.tok.as_slice()[cur], tree.tok_end.as_slice()[cur] - 1, q_ty, NONE);
+                                    let ef = layout_error_field(cx, ds, q_ty);
+                                    if ef != NONE {
+                                        let d = cx.cur_decl;
+                                        if d != NONE && !cx.typing_only { cx.note_cover(d, ef); }
+                                    } else if ev.reports(cx) {
+                                        cx.rep.add(EV_NO_LAYOUT, it, tree.tok.as_slice()[cur], tree.tok_end.as_slice()[cur] - 1, q_ty, NONE);
+                                        ev.nrep = true;
+                                    }
                                     ev.fail(CV_FAIL);
                                     continue;
                                 }

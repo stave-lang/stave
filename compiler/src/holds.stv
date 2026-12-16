@@ -2031,13 +2031,15 @@ fn drive(e: &mut Ens, d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, 
                 let over = consteval.type_layout(&mut sg.cx, ds, b, 0).0 != layout.LS_OK;
                 if e.failed.as_slice()[c as usize] || over {
                     e.fail(c);
-                    let sc0 = [0u32, 0u32, 0u32, 0u32];
-                    e.path.clear();
-                    diag_sigs.display(&mut e.path, sg, ds, nm, &sc0, b);
-                    let (f, st, sz) = diag_tc.node_span(tree, lx, set, t, a);
-                    d.begin(911, "");
-                    d.arg("type", e.path.as_slice());
-                    d.end(f, st, sz);
+                    if consteval.layout_error_field(&mut sg.cx, ds, b) == NONE {
+                        let sc0 = [0u32, 0u32, 0u32, 0u32];
+                        e.path.clear();
+                        diag_sigs.display(&mut e.path, sg, ds, nm, &sc0, b);
+                        let (f, st, sz) = diag_tc.node_span(tree, lx, set, t, a);
+                        d.begin(911, "");
+                        d.arg("type", e.path.as_slice());
+                        d.end(f, st, sz);
+                    }
                 }
             } else if op == A_LAY {
                 lay(e, &sg.cx.tab, &sh, a, b, c);
