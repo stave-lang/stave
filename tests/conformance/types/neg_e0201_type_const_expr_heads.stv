@@ -3,7 +3,7 @@
 // `not-value` at its chain, as in a body: a method named through its type or its trait, a
 // module, a built-in type name, a type or const param, and `Self` of an impl of an enum or a
 // scalar or of a trait. `Self` of an impl of a struct builds its self type; a field it lacks is
-// E0208 as for the struct's name.
+// E0208 as for the struct's name. A body says the same for each head.
 import std.vec;
 
 struct P {
@@ -56,6 +56,7 @@ trait Tu {
 impl Tu for u16 {
     fn u(self) -> usize {
         let a: [u8; Self.{ x: 2 }.x] = [0u8; 2]; //~ ERROR E0201
+        let b = Self.{ x: 2 }.x; //~ ERROR E0201
         return 1;
     }
 }
@@ -87,5 +88,7 @@ fn main() -> i32 {
     let b2 = Tr.tm.{ a: 1 }.a; //~ ERROR E0201
     let b3 = P.tm.{ a: 1 }.a; //~ ERROR E0201
     let b4 = vec.{ a: 1 }.a; //~ ERROR E0201
+    let b5 = E.U.{ x: 1 }; //~ ERROR E0201
+    let b6 = E.Z.{}; //~ ERROR E0201
     return 0;
 }
