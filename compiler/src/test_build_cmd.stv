@@ -2002,6 +2002,13 @@ test fn gpu_sm86_links_dynamic_elf_with_manifest_config_and_errors_on_missing_sh
         Result.Err(code) => { debug.assert(code == ir_build.EXIT_BUG && test_kit.has(bare_err.as_slice(), "internal compiler error: a gpu-sm86 link reached codegen without a host shim"), "no shim and no image_only: exit 3"); }
         Result.Ok(_) => { debug.assert(false, "bare .stave.gpu image returned as an executable"); }
     }
+    // the plain link (`stave test`) refuses a gpu-sm86 module itself, whatever its caller checked
+    let mut full_err = vec.Vec::<u8>.new();
+    let mut em_full = ir_build.Emit.new();
+    match ir_build.emit_and_link_full(&ld.m, &empty_gpu, Option.None, Option.None, &mut full_err, &mut em_full) {
+        Result.Err(code) => { debug.assert(code == ir_build.EXIT_USAGE && text.eq_str(full_err.as_slice(), ir_build.GPU_LINK_REFUSAL), "emit_and_link_full refuses gpu-sm86: exit 2"); }
+        Result.Ok(_) => { debug.assert(false, "emit_and_link_full linked a gpu-sm86 module"); }
+    }
 
     let mut ok_err = vec.Vec::<u8>.new();
     let mut em_ok = ir_build.Emit.new();

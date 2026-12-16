@@ -26,6 +26,8 @@ stave test  --target gpu-sm86        # E1001 (not run) on a host without a usabl
 | `[gpu] heap_max` | `"90%"` | Device heap cap: a size (`"40GiB"`, at least `"64MiB"`) or a percentage of free device memory at start. Growing beyond it is OutOfMemory. Resident programs set it explicitly. `STAVE_GPU_HEAP_MAX` overrides it for one run (below) | gpu-sm86 |
 | `[gpu] block` | `256` | Runtime block size R: a multiple of 32, at most 1024. Kernels used by the program need block size B: a multiple of 32, B ≤ R, R % B == 0, and R/B ≤ 15 when B > 32 (E1202) | gpu-sm86 |
 | `[gpu] poll` | `"adaptive"` | Host poller: `"adaptive"` (busy, then 50 µs sleeps after 10 ms idle, 1 ms sleeps after 1 s) or `"busy"` | gpu-sm86 |
+| `[wasm] initial_pages` | `256` | Initial linear memory in 64 KiB pages, raised to fit the static data: an integer 1–65536, at most `max_pages` | wasm32 |
+| `[wasm] max_pages` | `32768` | Maximum linear memory in 64 KiB pages (never below the initial size): an integer 1–65536 | wasm32 |
 
 Value grammar:
 - A **size** is a TOML string: a decimal integer with no sign, point, `_`, or leading zero, then
@@ -34,7 +36,8 @@ Value grammar:
   least `"4KiB"`, `heap_max` at least `"64MiB"`.
 - A **percentage** (only `heap_max`) is a TOML string: an integer 1–100, then `%` (`"50%"`). `"0%"`
   and `"120%"` are invalid.
-- `block` is a TOML integer. `poll` is the string `"adaptive"` or `"busy"`.
+- `block` is a TOML integer. `poll` is the string `"adaptive"` or `"busy"`. `initial_pages` and
+  `max_pages` are TOML integers.
 
 Invalid values are E1203, located in `stave.toml`.
 

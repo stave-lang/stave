@@ -737,8 +737,17 @@ pub fn link_shim(shim: &[u8], img: &[u8], err: &mut vec.Vec<u8>) -> Result<vec.V
     }
 }
 
-// `emit_and_link_ex` with optional `.stave.gpu` payload and `[wasm]` memory page bounds.
+// The refusal of a `gpu-sm86` link anywhere but `stave build` and `stave run`: only they read the
+// `[gpu]` and `[run]` settings of `stave.toml` and link the host shim.
+pub const GPU_LINK_REFUSAL: &str = "stave: target gpu-sm86: only `stave build` and `stave run` link a gpu-sm86 executable\n";
+
+// `emit_and_link_ex` with optional `.stave.gpu` payload and `[wasm]` memory page bounds. A
+// `gpu-sm86` module is refused (`GPU_LINK_REFUSAL`, exit 2).
 pub fn emit_and_link_full(rm: &model.Module, gpu: &lw_gpu.GpuData, wasm_init: Option<u32>, wasm_max: Option<u32>, err: &mut vec.Vec<u8>, out: &mut Emit) -> Result<vec.Vec<u8>, i32> {
+    if bytes.is_gpu_target(rm.target) {
+        bytes.push_str(err, GPU_LINK_REFUSAL);
+        return Result.Err(EXIT_USAGE);
+    }
     return emit_and_link_with(rm, gpu, wasm_init, wasm_max, GpuBuildOpts.default(), err, out);
 }
 
@@ -907,7 +916,7 @@ pub fn compile_loaded(file: &string.String, m: &mut model.Module, base_pass: fn(
         return Result.Err(EXIT_USER);
     }
     if is_gpu {
-        fmt_cmd.push_refusal(err, "link", mem.str_bytes("a gpu-sm86 executable takes its [gpu] and [run] settings from stave.toml: only `stave build` and `stave run` link one"));
+        bytes.push_str(err, GPU_LINK_REFUSAL);
         return Result.Err(EXIT_USAGE);
     }
     if m.target > 2 && !is_wasm {
