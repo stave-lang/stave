@@ -1099,7 +1099,7 @@ fix = { description = "give `{name}` an owned type, or store a raw pointer (`*co
 code = "E0414"
 severity = "error"
 area = "kinds"
-rule = "generic parameter instantiated with a view without the `T: view` bound: at every use of a generic fn, method, impl, or type (a call, a fn item used as a value, an operator, a trait method's own params); an impl whose param has no `view` bound does not apply to a view; case `drop`: an `impl Drop` whose param has no `view` bound at a place where its type takes one (a destructor runs for every instance of its type)"
+rule = "generic parameter instantiated with a view without the `T: view` bound: at every use of a generic fn, method, impl, or type (a call, a fn item used as a value, an operator, a trait method's own params); an impl whose param has no `view` bound does not apply to a view; a trait bound of the param (other than `Flat` and `Frozen`) the view breaks is reported instead (E0901 case `unsatisfied`); case `drop`: an `impl Drop` whose param has no `view` bound at a place where its type takes one (a destructor runs for every instance of its type)"
 holes = { param = "name", type = "type", generic = "path" }
 message = "`{type}` is a view, but parameter `{param}` of `{generic}` has no `view` bound"
 labels = [{ at = "primary", text = "view type argument" }, { at = "param", text = "`{param}` declared here" }]

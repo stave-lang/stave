@@ -17,7 +17,8 @@
 // - the first param of a group whose decl is of `std.soa` and which has a `Flat` bound, bound to
 //   a type that is no struct and no generic param: E0910, its other rules skipped;
 // - a param without `view` and without a `Flat` bound bound to a view: E0414 (`diag_tc.view_arg`),
-//   its bounds not checked; `std.mem.forget`'s is E0412, `diag_forget`'s;
+//   unless one of its bounds other than `Frozen` breaks for the view (E0901 for that bound, as
+//   below, and no E0414); `Frozen` is not checked; `std.mem.forget`'s is E0412, `diag_forget`'s;
 // - each bound, in written order, the binding breaks in the environment: `Flat` or `Frozen`:
 //   E1407 / E1410 naming the first component that breaks it and its path
 //   (`bkinds_ext.check_derived_at`), or case `depth` when that walk passes the type depth limit;
@@ -618,21 +619,18 @@ fn param(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &d
         }
     }
     // a view for a param without `view` (and without `Flat`, whose E1407 names the view instead):
-    // E0414, its bounds not checked
-    if !sg.cx.gens.is_view.as_slice()[gp] && !flat_bound && sigs.is_view_in(&sg.cx, ds, v, at.sc) {
-        if !ps.report { return 0; }
-        if at.gen != ps.forget {
-            diag_sigs.display(&mut buf, sg, ds, nm, &scw, v);
-            diag_tc.view_arg(d, sg, ds, md, nm, lx, set, t, tree, at.gen, ds.item.as_slice()[gd as usize], gp, buf.as_slice(), at.f, at.s, at.z);
-        }
-        return P_HIT;
-    }
-    if !any || (at.skip_params && sg.cx.tab.holds_param(v)) { return 0; }
+    // E0414, unless a bound other than `Frozen` breaks for it (E0901 names that bound, which a
+    // `view` bound would not mend); `Frozen` is not checked
+    let view_hit = !sg.cx.gens.is_view.as_slice()[gp] && !flat_bound && sigs.is_view_in(&sg.cx, ds, v, at.sc);
+    if view_hit && at.gen == ps.forget { return if ps.report then P_HIT else 0; }
+    let check = any && !(at.skip_params && sg.cx.tab.holds_param(v));
+    if !view_hit && !check { return 0; }
     let it = ds.item.as_slice()[gd as usize];
     let mut res: u8 = 0;
     // each bound in written order: `Flat` and `Frozen` by the derived rule, any other by the
     // solver (E0901 case `unsatisfied`, naming the trait without its arguments)
-    for q in 0..nb {
+    let nq = if check then nb else 0;
+    for q in 0..nq {
         let bx = sg.gp_bounds.row(gp)[q] as usize;
         let tr = sg.b_trait.as_slice()[bx];
         if tr == NONE { continue; }
@@ -656,6 +654,7 @@ fn param(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &d
             res = res | P_HIT;
             continue;
         }
+        if view_hit { continue; }
         let is_flat = tr == ps.flat;
         let h = tc.tq.holds(sg, at.env, v, tr);
         if h == tc_traits.A_WAIT { ps.waited = true; }
@@ -689,6 +688,15 @@ fn param(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &d
         d.role("param", pf, pz0, pz);
         d.end(at.f, at.s, at.z);
         res = res | P_HIT;
+    }
+    if view_hit {
+        if !ps.report { return 0; }
+        if (res & P_HIT) == 0 {
+            buf.clear();
+            diag_sigs.display(&mut buf, sg, ds, nm, &scw, v);
+            diag_tc.view_arg(d, sg, ds, md, nm, lx, set, t, tree, at.gen, it, gp, buf.as_slice(), at.f, at.s, at.z);
+        }
+        return P_HIT;
     }
     return res;
 }

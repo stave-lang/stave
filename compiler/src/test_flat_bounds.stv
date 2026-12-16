@@ -97,13 +97,14 @@ test fn holding_bounds() {
     debug.assert(test_unsafety.flags(&tc, &o, "g") & tc_facts.B_ERROR == 0, "no error");
 }
 
-test fn view_rule_before_bounds() {
+test fn view_rule_and_bounds() {
     let (d, _, o) = run("fn plain<T: Flat + Copy>() {}\nfn need<T: view + Flat>() {}\nfn f() {\n    plain::<&u32>();\n    need::<&u32>();\n}\nfn main() {}\n");
     let r = test_spawn_scope.rows(&d);
     debug.assert(r.len() == 4 && test_spawn_scope.has(&r, 1407, o.at(0, "plain::<", 0)) && test_spawn_scope.has(&r, 1407, o.at(0, "need::<", 0)), "a `Flat` param: E1407 names the view, no E0414");
-    let (d2, tc2, o2) = run("trait K {}\nfn plain<T: K>() {}\nfn f() {\n    plain::<&u32>();\n}\nfn main() {}\n");
+    let (d2, tc2, o2) = run("trait K {}\nfn plain<T: K>() {}\nfn copied<T: Copy>() {}\nfn f() {\n    plain::<&u32>();\n    copied::<&u32>();\n}\nfn main() {}\n");
     let r2 = test_spawn_scope.rows(&d2);
-    debug.assert(r2.len() == 2 && says(&d2, 414, o2.at(0, "plain::<", 0), "`&u32` is a view, but parameter `T` of `main.plain` has no `view` bound", o2.at(0, "T: K", 0)), "E0414 at the callee's name, its bound not asked");
+    debug.assert(r2.len() == 4 && says(&d2, 901, o2.at(0, "plain::<", 0), "`&u32` does not implement `K`", o2.at(0, "T: K", 0)), "a bound the view breaks: E0901 names it, no E0414");
+    debug.assert(says(&d2, 414, o2.at(0, "copied::<", 0), "`&u32` is a view, but parameter `T` of `main.copied` has no `view` bound", o2.at(0, "T: Copy", 0)), "bounds that hold: E0414 at the callee's name");
     let fl = test_unsafety.flags(&tc2, &o2, "f");
     debug.assert(fl & tc_facts.B_ERROR != 0 && fl & tc_facts.B_ERROR_UNK == 0, "the body has an error, its state known");
 }
