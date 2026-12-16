@@ -3,12 +3,19 @@
 // whose type has no such member: in an alias's array length or const argument, a struct field's
 // type, a fn param's, a const's, a static's (also a const argument of `sync.Mutex`), an impl's
 // self type, a local's annotation, a turbofish, and the type of `size_of` in a const and in a body.
-// Once at the step, also where the alias is used again; a suffixed or oversized tuple index names
-// no element; a step to a member the value has is its value.
+// Once at the step, also where the alias is used again. A tuple index other than plain decimal
+// digits (a radix prefix, `_`, a suffix, 10 or more digits) names no element, as in a body. A
+// struct literal's field name its type lacks, or a field it leaves out, is E0208 as in a body. A
+// step to a member the value has is its value.
 import std.sync;
 
 struct Pt {
     a: usize,
+}
+
+struct Pt2 {
+    a: usize,
+    b: usize,
 }
 
 struct G<const N: usize> {
@@ -23,6 +30,7 @@ enum E {
 const R: usize = 9;
 const P: Pt = Pt.{ a: 3 };
 const Q: (usize, usize) = (1, 2);
+const QQ: ((usize, usize), usize) = ((1, 2), 3);
 const EA: E = E.A;
 
 type AliasLen = [u8; R.a]; //~ ERROR E0208
@@ -32,6 +40,15 @@ type AliasTuple = [u8; Q.5]; //~ ERROR E0208
 type AliasIndex = [u8; R.0]; //~ ERROR E0208
 type AliasSuffixed = [u8; Q.1usize]; //~ ERROR E0208
 type AliasOversized = [u8; Q.99999999999999999999]; //~ ERROR E0208
+type AliasHex = [u8; Q.0x1]; //~ ERROR E0208
+type AliasBinary = [u8; Q.0b1]; //~ ERROR E0208
+type AliasOctal = [u8; Q.0o1]; //~ ERROR E0208
+type AliasUnderscore = [u8; Q.1_]; //~ ERROR E0208
+type AliasTenDigits = [u8; Q.0000000001]; //~ ERROR E0208
+type AliasNestedHex = [u8; QQ.0.0x1]; //~ ERROR E0208
+type AliasLitUnknown = [u8; Pt.{ a: 1, zz: 2 }.a]; //~ ERROR E0208
+type AliasLitMissing = [u8; Pt2.{ a: 1 }.a]; //~ ERROR E0208
+type ZeroLead = [u8; Q.01];
 type AliasArg = G<{R.a}>; //~ ERROR E0208
 type Fine = [u8; P.a + Q.1];
 
@@ -57,6 +74,10 @@ fn param_arg(x: &G<{R.a}>) {} //~ ERROR E0208
 
 fn param_suffixed(x: [u8; Q.1u8]) {} //~ ERROR E0208
 
+fn param_hex(x: [u8; Q.0x1]) {} //~ ERROR E0208
+
+fn param_lit_unknown(x: [u8; Pt2.{ a: 1, zz: 2, b: 3 }.a]) {} //~ ERROR E0208
+
 impl G<{R.b}> { //~ ERROR E0208
     fn m(&self) {}
 }
@@ -71,5 +92,7 @@ fn main() -> i32 {
     let l: [u8; R.a] = [0u8; 9]; //~ ERROR E0208
     let n = count::<{R.a}>(); //~ ERROR E0208
     let k = size_of::<[u8; R.a]>(); //~ ERROR E0208
+    let z: [u8; Q.0000000001] = [0u8; 2]; //~ ERROR E0208
+    let m = size_of::<[u8; Pt2.{ b: 1 }.b]>(); //~ ERROR E0208
     return 0;
 }

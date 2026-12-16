@@ -602,9 +602,12 @@ pub const EV_NEVER: u8 = 26;
 pub const EV_NOT_TRAIT: u8 = 27;
 // E1004: an `embed_bytes("..")` call that failed path resolution, file read, size limit, or literal check.
 pub const EV_EMBED: u8 = 28;
-// E0208: a field or tuple element step on a value whose type has no such member; `ty` the
-// value's type.
+// E0208: a field or tuple element step on a value whose type has no such member, `ty` the
+// value's type; or a struct literal's field name its type lacks, `x` the struct or enum.
 pub const EV_NO_FIELD: u8 = 29;
+// E0208 case `missing-field`: a field a struct literal leaves out, at its `.{`; `ty` the
+// literal's type, `x` the field's name.
+pub const EV_MISSING_FIELD: u8 = 30;
 
 pub const EM_OK: u8 = 0;
 pub const EM_NOT_FOUND: u8 = 1;
@@ -904,7 +907,7 @@ pub const W_OUTSIDE: u32 = 3;
 // A code whose report a later evaluation of the same row repeats (a type lowered again, a body
 // checked again): reported once per span.
 pub fn from_lowering(c: u8) -> bool {
-    return c == EV_SHIFT || c == EV_ALIGN_POWER || c == EV_ALIGN_MAX || c == EV_NOT_TYPE || c == EV_NOT_TRAIT || c == EV_MALFORMED || c == EV_DUP_FIELD || c == EV_PRIVATE || c == EV_CONST_ARG || c == EV_FORM || c == EV_DEPTH || c == EV_GENERIC || c == EV_NEVER || c == EV_EMBED || c == EV_NO_FIELD || is_vec_spelling(c);
+    return c == EV_SHIFT || c == EV_ALIGN_POWER || c == EV_ALIGN_MAX || c == EV_NOT_TYPE || c == EV_NOT_TRAIT || c == EV_MALFORMED || c == EV_DUP_FIELD || c == EV_PRIVATE || c == EV_CONST_ARG || c == EV_FORM || c == EV_DEPTH || c == EV_GENERIC || c == EV_NEVER || c == EV_EMBED || c == EV_NO_FIELD || c == EV_MISSING_FIELD || is_vec_spelling(c);
 }
 
 // Whether c is an E0609 row (`EV_VEC_*`).
@@ -1233,6 +1236,19 @@ pub fn tok_text(t: &lex.Tokens, set: &source.SourceSet, cut: &items.Items, it: u
         e = e + 1;
     }
     return &src[s..e];
+}
+
+// The element a tuple index token's text b names: ASCII decimal digits only, at most 9 of them
+// (leading zeros allowed), else NONE. A body step and a const-expr step in a written type both
+// decide the index by it.
+pub fn tuple_index(b: &[u8]) -> usize {
+    if b.len() == 0 || b.len() > 9 { return NONE as usize; }
+    let mut v: usize = 0;
+    for i in 0..b.len() {
+        if b[i] < 48 || b[i] > 57 { return NONE as usize; }
+        v = v * 10 + (b[i] - 48) as usize;
+    }
+    return v;
 }
 
 pub fn parse_int(b: &[u8]) -> (u64, bool, u8) {
@@ -3740,7 +3756,10 @@ fn check_field_vis(cx: &mut Cx, cut: &items.Items, ds: &decls.Decls, ev: &mut Ev
     return false;
 }
 
-fn plan_struct(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ce: &mut CeCache, ev: &mut Ev, d: u32, sl: usize, want: u32, targs: u32, alias_d: u32, at: usize) -> u32 {
+// A struct literal, row sl, of struct, alias, or record variant d, its `.{` at token brace. A field
+// name the type lacks (E0208 naming the struct or enum) and a field left out (E0208
+// `missing-field` at the `.{`, the first in declaration order) are reported as in a body.
+fn plan_struct(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ce: &mut CeCache, ev: &mut Ev, d: u32, sl: usize, brace: u32, want: u32, targs: u32, alias_d: u32, at: usize) -> u32 {
     let dk = ds.kind.as_slice()[d as usize];
     let mut adt_d = d;
     let mut vi: u32 = 0;
@@ -3821,6 +3840,10 @@ fn plan_struct(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned
             }
         }
         if fi == NONE {
+            if cx.type_pos && ev.reports(cx) {
+                cx.rep.add(EV_NO_FIELD, ev.it, name_tok, name_tok, NONE, adt_d);
+            }
+            ev.nrep = true;
             ev.fail(CV_FAIL);
             return NONE;
         }
@@ -3852,6 +3875,10 @@ fn plan_struct(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned
     }
     for f in 0..fn_ {
         if seen_tok.as_slice()[f] == NONE {
+            if cx.type_pos && ev.reports(cx) {
+                cx.rep.add(EV_MISSING_FIELD, ev.it, brace, brace, mk_adt(&mut cx.tab, adt_d, gargs.as_slice()), cx.fld_name.as_slice()[flo + f]);
+            }
+            ev.nrep = true;
             faulty = true;
         }
     }
@@ -4190,15 +4217,14 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
                 targs = NONE;
                 if cur == NONE { return (NONE, 0, 0); }
             }
-            let (s, e2) = lit_text(t, set, cut, it, p + 1);
-            let f = cut.file.as_slice()[it as usize] as usize;
-            let (v, big, suf) = parse_int(&set.file(f)[s..e2]);
-            // A suffixed or oversized index names no element, as in a body.
-            if big || suf != 0 || cx.tab.tag_of(cur) != types.TK_TUPLE || v >= cx.tab.x(cur).len() as u64 {
+            // An index other than plain decimal digits (a prefix, `_`, a suffix, 10 or more
+            // digits) names no element, as in a body.
+            let v = tuple_index(tok_text(t, set, cut, it, p + 1, false));
+            if v == NONE as usize || cx.tab.tag_of(cur) != types.TK_TUPLE || v >= cx.tab.x(cur).len() {
                 no_field(cx, ev, cur, p + 1);
                 return (NONE, 0, 0);
             }
-            cur = cx.tab.x(cur)[v as usize];
+            cur = cx.tab.x(cur)[v];
             ev.push_step(SK_PART, v as% u32, 0, 0);
             p = p + 2;
             continue;
@@ -4336,7 +4362,7 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
             let lit_targs = targs;
             targs = NONE;
             let s0 = ev.sub_node.len();
-            let st = plan_struct(cx, tree, t, nm, set, cut, ds, ce, ev, d, sl, want, lit_targs, ad, g);
+            let st = plan_struct(cx, tree, t, nm, set, cut, ds, ce, ev, d, sl, p, want, lit_targs, ad, g);
             if st == NONE {
                 if ev.post_faulty {
                     ev.post_faulty = false;

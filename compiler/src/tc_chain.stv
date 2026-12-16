@@ -1059,7 +1059,7 @@ impl tc_rows.Typeck {
                     self.set_callee(self.call_ending(r as% u32, p - 1));
                 }
                 if recv != ERR && recv != UNK && e != ERR && e != UNK {
-                    let i = lit_index(consteval.tok_text(t, set, cut, self.it, p + 1, false)) as% u32;
+                    let i = consteval.tuple_index(consteval.tok_text(t, set, cut, self.it, p + 1, false)) as% u32;
                     let x = self.fact(p + 1, tc_facts.T_TUPLE, NONE, i, tc_facts.ref_depth(&sg.cx.tab, recv), 0, NONE, NONE);
                     self.fx.set_val(x, e);
                 }
@@ -3359,7 +3359,7 @@ impl tc_rows.Typeck {
         if recv == ERR { return ERR; }
         let inner = peel_refs(tab, recv);
         if tab.tag_of(inner) != types.TK_TUPLE { return ERR; }
-        let i = lit_index(consteval.tok_text(t, set, cut, self.it, tok, false));
+        let i = consteval.tuple_index(consteval.tok_text(t, set, cut, self.it, tok, false));
         let xs = tab.x(inner);
         if i >= xs.len() { return ERR; }
         return xs[i];
@@ -3450,17 +3450,6 @@ fn field_count(ds: &decls.Decls, d: u32) -> usize {
         k = k + 1;
     }
     return n;
-}
-
-// The value of a tuple index (decimal digits only), or NONE.
-fn lit_index(b: &[u8]) -> usize {
-    if b.len() == 0 || b.len() > 9 { return NONE as usize; }
-    let mut v: usize = 0;
-    for i in 0..b.len() {
-        if b[i] < 48 || b[i] > 57 { return NONE as usize; }
-        v = v * 10 + (b[i] - 48) as usize;
-    }
-    return v;
 }
 
 // Whether a tuple element step on a value of type recv (no element of it) is stage0's E0208: a

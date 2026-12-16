@@ -412,7 +412,7 @@ pub fn eval_code(code: u8) -> u16 {
     if code == consteval.EV_DUP_FIELD { return 105; }
     if code == consteval.EV_PRIVATE { return 106; }
     if code == consteval.EV_EMBED { return 1004; }
-    if code == consteval.EV_NO_FIELD { return 208; }
+    if code == consteval.EV_NO_FIELD || code == consteval.EV_MISSING_FIELD { return 208; }
     return 0;
 }
 
@@ -629,6 +629,16 @@ fn eval_diags_opt(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: Opti
         } else if code == consteval.EV_NO_FIELD {
             d.begin(eval_code(code), "");
             d.arg("name", src);
+            if x != NONE {
+                d.arg("type", nm.tab.text(ds.name.as_slice()[x as usize] as usize));
+            } else {
+                buf.clear();
+                display(&mut buf, sg, ds, nm, &sc, ty);
+                d.arg("type", buf.as_slice());
+            }
+        } else if code == consteval.EV_MISSING_FIELD {
+            d.begin(eval_code(code), "missing-field");
+            d.arg("name", nm.tab.text(x as usize));
             buf.clear();
             display(&mut buf, sg, ds, nm, &sc, ty);
             d.arg("type", buf.as_slice());
