@@ -25,13 +25,23 @@ fn comp(g: &callgraph.CallGraph, name: &str) -> u32 {
 }
 
 // Whether component `a` reaches component `b` (or is it).
-rec fn reaches(g: &callgraph.CallGraph, a: u32, b: u32) -> bool {
-    if a == b { return true; }
-    let cs = g.callees_of(a as usize);
-    for i in 0..cs.len() {
-        if reaches(g, cs[i], b) { return true; }
+fn reaches(g: &callgraph.CallGraph, a: u32, b: u32) -> bool {
+    let mut seen = vec.Vec::<bool>.filled(g.components(), false);
+    let mut todo = vec.Vec::<u32>.new();
+    todo.push(a);
+    loop {
+        match todo.pop() {
+            Option.Some(k) => {
+                if k == b { return true; }
+                if !seen[k as usize] {
+                    seen[k as usize] = true;
+                    let cs = g.callees_of(k as usize);
+                    for i in 0..cs.len() { todo.push(cs[i]); }
+                }
+            }
+            Option.None => { return false; }
+        }
     }
-    return false;
 }
 
 fn callees_below(g: &callgraph.CallGraph) -> bool {
