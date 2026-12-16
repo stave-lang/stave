@@ -609,6 +609,8 @@ pub const EV_NO_FIELD: u8 = 29;
 // E0208 case `missing-field`: a field a struct literal leaves out, at its `.{`; `ty` the
 // literal's type, `x` the field's name.
 pub const EV_MISSING_FIELD: u8 = 30;
+// E0201 case `not-value`: a struct literal of a name with no fields of its own, at its chain.
+pub const EV_NOT_VALUE: u8 = 31;
 
 pub const EM_OK: u8 = 0;
 pub const EM_NOT_FOUND: u8 = 1;
@@ -908,7 +910,7 @@ pub const W_OUTSIDE: u32 = 3;
 // A code whose report a later evaluation of the same row repeats (a type lowered again, a body
 // checked again): reported once per span.
 pub fn from_lowering(c: u8) -> bool {
-    return c == EV_SHIFT || c == EV_ALIGN_POWER || c == EV_ALIGN_MAX || c == EV_NOT_TYPE || c == EV_NOT_TRAIT || c == EV_MALFORMED || c == EV_DUP_FIELD || c == EV_PRIVATE || c == EV_CONST_ARG || c == EV_FORM || c == EV_DEPTH || c == EV_GENERIC || c == EV_NEVER || c == EV_EMBED || c == EV_NO_FIELD || c == EV_MISSING_FIELD || is_vec_spelling(c);
+    return c == EV_SHIFT || c == EV_ALIGN_POWER || c == EV_ALIGN_MAX || c == EV_NOT_TYPE || c == EV_NOT_TRAIT || c == EV_MALFORMED || c == EV_DUP_FIELD || c == EV_PRIVATE || c == EV_CONST_ARG || c == EV_FORM || c == EV_DEPTH || c == EV_GENERIC || c == EV_NEVER || c == EV_EMBED || c == EV_NO_FIELD || c == EV_MISSING_FIELD || c == EV_NOT_VALUE || is_vec_spelling(c);
 }
 
 // Whether c is an E0609 row (`EV_VEC_*`).
@@ -3389,35 +3391,45 @@ fn adt_args_from(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Intern
     return concrete_ce_gargs(cx, tree, t, nm, set, cut, ds, ce, it, sc, d, count, targs, out);
 }
 
-// Resolves type alias `d` to `(underlying adt decl, out = adt gargs)` or `(NONE, false if non-ADT)`.
-fn alias_adt_args(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ce: &mut CeCache, it: u32, sc: Scope, d: u32, want: u32, targs: u32, out: &mut vec.Vec<u32>) -> (u32, bool) {
+// How `alias_adt_args` ends: a struct or enum, arguments not decided yet, a type that is no
+// struct or enum (the alias's target with its arguments, free of errors), or a failure with no
+// report of its own.
+const AA_FOUND: u8 = 0;
+const AA_OPEN: u8 = 1;
+const AA_NOT_ADT: u8 = 2;
+const AA_FAIL: u8 = 3;
+
+// Resolves type alias `d` to `(underlying adt decl, out = adt gargs)` or `(NONE, how it ended)`.
+fn alias_adt_args(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ce: &mut CeCache, it: u32, sc: Scope, d: u32, want: u32, targs: u32, out: &mut vec.Vec<u32>) -> (u32, u8) {
     out.clear();
-    if (d as usize) >= cx.ty.len() || !cx.ready.as_slice()[d as usize] { return (NONE, false); }
+    if (d as usize) >= cx.ty.len() || !cx.ready.as_slice()[d as usize] { return (NONE, AA_FAIL); }
     let target = cx.ty.as_slice()[d as usize];
-    if target == NONE || target == types.ERR || has_error(&cx.tab, target) { return (NONE, false); }
+    if target == NONE || target == types.ERR || has_error(&cx.tab, target) { return (NONE, AA_FAIL); }
     let glo = cx.gens.lo.as_slice()[d as usize];
     let ghi = cx.gens.lo.as_slice()[d as usize + 1];
     let count = (ghi - glo) as usize;
     if count == 0 {
-        if targs != NONE || cx.tab.tag_of(target) != types.TK_ADT { return (NONE, false); }
+        if targs != NONE { return (NONE, AA_FAIL); }
+        if cx.tab.tag_of(target) != types.TK_ADT { return (NONE, AA_NOT_ADT); }
         out.extend_from_slice(cx.tab.x(target));
-        return (cx.tab.a_of(target), true);
+        return (cx.tab.a_of(target), AA_FOUND);
     }
     let mut al_args = vec.Vec::<u32>.new();
     if concrete_ce_gargs(cx, tree, t, nm, set, cut, ds, ce, it, sc, d, count, targs, &mut al_args) {
-        if cx.tab.subst_height(target, al_args.as_slice()) > types.MAX_HEIGHT { return (NONE, false); }
+        if cx.tab.subst_height(target, al_args.as_slice()) > types.MAX_HEIGHT { return (NONE, AA_FAIL); }
         let sub = cx.tab.subst(target, al_args.as_slice());
-        if sub == types.ERR || cx.tab.tag_of(sub) != types.TK_ADT { return (NONE, false); }
+        if sub == types.ERR { return (NONE, AA_FAIL); }
+        if cx.tab.tag_of(sub) != types.TK_ADT { return (NONE, if has_error(&cx.tab, sub) then AA_FAIL else AA_NOT_ADT); }
         out.extend_from_slice(cx.tab.x(sub));
-        return (cx.tab.a_of(sub), true);
+        return (cx.tab.a_of(sub), AA_FOUND);
     }
-    if cx.tab.tag_of(target) != types.TK_ADT { return (NONE, true); }
+    if cx.tab.tag_of(target) != types.TK_ADT { return (NONE, AA_OPEN); }
     let def = cx.tab.a_of(target);
     if !ce.pend && want != NONE && want != types.ERR && cx.tab.tag_of(want) == types.TK_ADT && cx.tab.a_of(want) == def {
         out.extend_from_slice(cx.tab.x(want));
-        return (def, true);
+        return (def, AA_FOUND);
     }
-    return (NONE, true);
+    return (NONE, AA_OPEN);
 }
 
 fn alias_enum_variant(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ce: &mut CeCache, it: u32, sc: Scope, d: u32, vname: u32, targs: u32) -> u32 {
@@ -3728,9 +3740,9 @@ fn plan_variant(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interne
     let sc = cx.sc;
     let r0 = cx.rep.len();
     if alias_d != NONE {
-        let (ad, ok) = alias_adt_args(cx, tree, t, nm, set, cut, ds, ce, ev.it, sc, alias_d, want, targs, &mut gargs);
+        let (ad, how) = alias_adt_args(cx, tree, t, nm, set, cut, ds, ce, ev.it, sc, alias_d, want, targs, &mut gargs);
         if ad != adt_d {
-            if ok { args_undecided(cx, tree, ce, ev, r0, if from_call then at else unit); } else { ev.fail(CV_FAIL); }
+            if how == AA_OPEN || how == AA_FOUND { args_undecided(cx, tree, ce, ev, r0, if from_call then at else unit); } else { ev.fail(CV_FAIL); }
             return NONE;
         }
     } else if !adt_args_from(cx, tree, t, nm, set, cut, ds, ce, ev.it, sc, adt_d, want, targs, &mut gargs) {
@@ -3773,6 +3785,17 @@ fn no_field(cx: &mut Cx, ev: &mut Ev, ty: u32, seg: u32) {
     ev.fail(CV_FAIL);
 }
 
+// A struct literal at chain node at of a name with no fields of its own: an enum, a variant that
+// is not a record, a fn, a const, a static, a trait, or an alias to a type other than a struct.
+// In a written type: E0201 `not-value` at the chain, as in a body.
+fn not_value(cx: &mut Cx, tree: &ast.Ast, ev: &mut Ev, at: usize) {
+    if cx.type_pos && ev.reports(cx) {
+        cx.rep.add(EV_NOT_VALUE, ev.it, tree.tok.as_slice()[at], tree.tok_end.as_slice()[at] - 1, NONE, NONE);
+    }
+    ev.nrep = true;
+    ev.fail(CV_FAIL);
+}
+
 fn check_field_vis(cx: &mut Cx, cut: &items.Items, ds: &decls.Decls, ev: &mut Ev, fld_decl: u32, s: u32, at_tok: u32) -> bool {
     if fld_decl == NONE { return true; }
     if ds.flags.as_slice()[fld_decl as usize] & decls.F_PUB != 0 { return true; }
@@ -3804,27 +3827,37 @@ fn plan_struct(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned
         adt_d = ds.parent.as_slice()[d as usize];
         is_enum = true;
         if alias_d != NONE {
-            let (ad, ok) = alias_adt_args(cx, tree, t, nm, set, cut, ds, ce, ev.it, sc, alias_d, want, targs, &mut gargs);
+            let (ad, how) = alias_adt_args(cx, tree, t, nm, set, cut, ds, ce, ev.it, sc, alias_d, want, targs, &mut gargs);
             if ad != adt_d {
-                if ok { args_undecided(cx, tree, ce, ev, r0, at); } else { ev.fail(CV_FAIL); }
+                if how == AA_OPEN || how == AA_FOUND { args_undecided(cx, tree, ce, ev, r0, at); } else { ev.fail(CV_FAIL); }
                 return NONE;
             }
             has_gargs = true;
         }
     } else if dk == decls.DK_TYPE_ALIAS {
-        let (ad, ok) = alias_adt_args(cx, tree, t, nm, set, cut, ds, ce, ev.it, sc, d, want, targs, &mut gargs);
+        let (ad, how) = alias_adt_args(cx, tree, t, nm, set, cut, ds, ce, ev.it, sc, d, want, targs, &mut gargs);
         if ad == NONE {
-            if ok { args_undecided(cx, tree, ce, ev, r0, at); } else { ev.fail(CV_FAIL); }
+            if how == AA_OPEN {
+                args_undecided(cx, tree, ce, ev, r0, at);
+            } else if how == AA_NOT_ADT {
+                not_value(cx, tree, ev, at);
+            } else {
+                ev.fail(CV_FAIL);
+            }
             return NONE;
         }
         adt_d = ad;
         if ds.kind.as_slice()[adt_d as usize] != decls.DK_STRUCT {
-            ev.fail(CV_FAIL);
+            not_value(cx, tree, ev, at);
             return NONE;
         }
         has_gargs = true;
     } else if dk != decls.DK_STRUCT {
-        ev.fail(CV_FAIL);
+        if dk == decls.DK_ENUM || dk == decls.DK_FN || dk == decls.DK_CONST || dk == decls.DK_STATIC || dk == decls.DK_TRAIT {
+            not_value(cx, tree, ev, at);
+        } else {
+            ev.fail(CV_FAIL);
+        }
         return NONE;
     }
     if adt_d == NONE || (adt_d as usize) >= cx.adt_vlo.len() || cx.adt_vlo.as_slice()[adt_d as usize] == NONE {
@@ -3840,7 +3873,7 @@ fn plan_struct(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned
     }
     let vrow = cx.adt_vlo.as_slice()[adt_d as usize] as usize + vi as usize;
     if cx.var_shape.as_slice()[vrow] != VS_RECORD {
-        ev.fail(CV_FAIL);
+        not_value(cx, tree, ev, at);
         return NONE;
     }
     let flo = cx.var_flo.as_slice()[vrow] as usize;

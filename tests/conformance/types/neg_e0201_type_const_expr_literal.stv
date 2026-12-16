@@ -1,0 +1,71 @@
+//~ CHECK-ONLY
+// A struct literal in a const-expr inside a written type whose head has no fields of its own is
+// E0201 `not-value` at its chain, as in a body: an alias to a scalar, an enum, or a tuple (also
+// through generic arguments), a const, a fn, a static, a trait, a unit or tuple variant (also
+// through an alias), and the enum itself. Once at the chain, also where the type is used again.
+// A literal of a struct or record variant, also through an alias, is its value.
+trait Tr {
+    fn f(self) -> usize;
+}
+
+enum E {
+    V { x: usize, y: usize },
+    U(usize),
+    Z,
+}
+
+struct P {
+    a: usize,
+}
+
+struct W {
+    a: usize,
+    e: E,
+}
+
+type AU = u8;
+type AE = E;
+type AT = (usize, usize);
+type AP = P;
+type I<T> = T;
+type Pair<T> = (T, T);
+
+const C: usize = 1;
+static S: usize = 1;
+
+fn ff() -> usize {
+    return 1;
+}
+
+type LenScalar = [u8; AU.{ x: 1 }.x]; //~ ERROR E0201
+type LenEnumAlias = [u8; AE.{ x: 1 }.x]; //~ ERROR E0201
+type LenTupleAlias = [u8; AT.{ x: 1 }.x]; //~ ERROR E0201
+type LenGenericScalar = [u8; I::<u8>.{ x: 1 }.x]; //~ ERROR E0201
+type LenGenericTuple = [u8; Pair::<u8>.{ x: 1 }.x]; //~ ERROR E0201
+type LenConst = [u8; C.{ x: 1 }.x]; //~ ERROR E0201
+type LenFn = [u8; ff.{ x: 1 }.x]; //~ ERROR E0201
+type LenStatic = [u8; S.{ x: 1 }.x]; //~ ERROR E0201
+type LenTrait = [u8; Tr.{ x: 1 }.x]; //~ ERROR E0201
+type LenUnit = [u8; P.{ a: E.Z.{} }.a]; //~ ERROR E0201
+type LenTupleVariant = [u8; P.{ a: E.U.{ x: 1 } }.a]; //~ ERROR E0201
+type LenAliasUnit = [u8; P.{ a: AE.Z.{} }.a]; //~ ERROR E0201
+type LenEnum = [u8; P.{ a: E.{ x: 1 } }.a]; //~ ERROR E0201
+type Fine = [u8; AP.{ a: 2 }.a + I::<P>.{ a: 1 }.a];
+type FineVariant = [u8; W.{ a: 1, e: E.V.{ x: 1, y: 2 } }.a + W.{ a: 1, e: AE.V.{ x: 1, y: 2 } }.a];
+
+const FINE_LEN: [u8; 5] = [0u8; size_of::<Fine>() + size_of::<FineVariant>()];
+
+struct F {
+    f: [u8; AU.{ x: 1 }.x], //~ ERROR E0201
+}
+
+fn param(x: [u8; E.Z.{}.x]) {} //~ ERROR E0201
+
+fn uses(a: LenScalar, b: LenEnum) {}
+
+fn main() -> i32 {
+    let l: [u8; C.{ x: 1 }.x] = [0u8; 1]; //~ ERROR E0201
+    let m: LenScalar = [0u8; 1];
+    let n = size_of::<[u8; ff.{ x: 1 }.x]>(); //~ ERROR E0201
+    return 0;
+}
