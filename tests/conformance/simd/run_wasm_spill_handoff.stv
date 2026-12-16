@@ -1,0 +1,85 @@
+//~ STDOUT run_wasm_spill_handoff.stdout
+// A vector result consumed first by an operation whose lowering goes through memory (a cast to a
+// narrower shape: `i32x4 as% u8x4`, `i32x4 as% i16x4`). Each loop result is used twice
+// (`a = res`), each `once` value once. tools/ci-step/wasm-gate.sh also builds this
+// file for `wasm32+simd128` (debug and release), validates it, and runs it.
+import std.debug;
+import std.io;
+
+fn avg_row(filt: &[u8], prev: &[u8], out: &mut [u8], n: usize) -> u32 {
+    let v255 = i32x4.splat(255);
+    let mut a = i32x4.splat(0);
+    let mut x: usize = 0;
+    while x + 4 <= n {
+        let fv = u8x4.load(filt, x) as i32x4;
+        let b = u8x4.load(prev, x) as i32x4;
+        let res = (fv +% ((a +% b) >> 1)) & v255;
+        (res as% u8x4).store(out, x);
+        a = res;
+        x = x + 4;
+    }
+    return a.reduce_add_wrap() as% u32;
+}
+
+fn paeth_row(filt: &[u8], prev: &[u8], out: &mut [u8], n: usize) -> u32 {
+    let v0 = i32x4.splat(0);
+    let v255 = i32x4.splat(255);
+    let mut a = v0;
+    let mut c = v0;
+    let mut x: usize = 0;
+    while x + 4 <= n {
+        let fv = u8x4.load(filt, x) as i32x4;
+        let b = u8x4.load(prev, x) as i32x4;
+        let da = b -% c;
+        let db = a -% c;
+        let dc = da +% db;
+        let pa = (da < v0).select(v0 -% da, da);
+        let pb = (db < v0).select(v0 -% db, db);
+        let pc = (dc < v0).select(v0 -% dc, dc);
+        let pred = ((pa <= pb) & (pa <= pc)).select(a, (pb <= pc).select(b, c));
+        let res = (fv +% pred) & v255;
+        (res as% u8x4).store(out, x);
+        a = res;
+        c = b;
+        x = x + 4;
+    }
+    return a.reduce_add_wrap() as% u32;
+}
+
+fn once(xs: &[i32], out: &mut [u8]) -> i16 {
+    let a = i32x4.load(xs, 0);
+    let b = i32x4.load(xs, 4);
+    (((a +% b) & i32x4.splat(255)) as% u8x4).store(out, 0);
+    let narrow = ((a -% b) ^ a) as% i16x4;
+    return narrow.reduce_add_wrap();
+}
+
+fn main() -> i32 {
+    let filt: [u8; 12] = [1, 2, 3, 250, 5, 6, 7, 10, 200, 100, 50, 25];
+    let prev: [u8; 12] = [9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 255, 128];
+    let mut out: [u8; 12] = [0; 12];
+    let s1 = avg_row(&filt, &prev, &mut out, 12);
+    debug.assert(out[0] == 5 && out[3] == 253 && out[7] == 137 && out[11] == 157 && s1 == 650, "avg lanes");
+    let o0 = out[0];
+    let o3 = out[3];
+    let o7 = out[7];
+    let o11 = out[11];
+    io.print(f"avg {s1} {o0} {o3} {o7} {o11}\n");
+    let s2 = paeth_row(&filt, &prev, &mut out, 12);
+    debug.assert(s2 == 511 && out[0] == 10 && out[5] == 10 && out[10] == 49, "paeth lanes");
+    let p0 = out[0];
+    let p5 = out[5];
+    let p10 = out[10];
+    io.print(f"paeth {s2} {p0} {p5} {p10}\n");
+    let xs: [i32; 8] = [100, 200, 300, -400, 7, 60, -5, 1000];
+    let mut small: [u8; 4] = [0; 4];
+    let w = once(&xs, &mut small);
+    debug.assert(w == 1426, "once narrow");
+    debug.assert(small[0] == 107 && small[1] == 4 && small[2] == 39 && small[3] == 88, "once lanes");
+    let q0 = small[0];
+    let q1 = small[1];
+    let q2 = small[2];
+    let q3 = small[3];
+    io.print(f"once {w} {q0} {q1} {q2} {q3}\n");
+    return 0;
+}
