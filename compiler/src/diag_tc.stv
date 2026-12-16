@@ -71,7 +71,8 @@ pub fn ty_text(out: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, nm: &int
 // E0414 at (f, s, z): view type `ty` (its text) bound to generic param row gp of item it, a param
 // without `view`, of generic decl g. It names the struct or enum an impl is for (an impl of
 // another self type: the impl itself), else g; case `container` when that is a struct or enum of
-// the built-in std package.
+// the built-in std package, `container-impl` when g is an impl of one (the impl refuses the view,
+// whatever the struct or enum takes).
 pub fn view_arg(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, g: u32, it: u32, gp: usize, ty: &[u8], f: u32, s: u32, z: u32) {
     let mut named = g;
     if ds.kind.as_slice()[g as usize] == decls.DK_IMPL {
@@ -81,7 +82,8 @@ pub fn view_arg(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: &modul
     let nk = ds.kind.as_slice()[named as usize];
     let m = ds.module.as_slice()[named as usize];
     let in_std = md.core_mod != NONE && m != NONE && md.mod_pkg.as_slice()[m as usize] == md.mod_pkg.as_slice()[md.core_mod as usize];
-    d.begin(414, if (nk == decls.DK_STRUCT || nk == decls.DK_ENUM) && in_std then "container" else "");
+    let container = (nk == decls.DK_STRUCT || nk == decls.DK_ENUM) && in_std;
+    d.begin(414, if !container then "" else if named != g then "container-impl" else "container");
     d.arg("param", nm.tab.text(sg.cx.gens.name.as_slice()[gp] as usize));
     d.arg("type", ty);
     let mut path = vec.Vec::<u8>.new();

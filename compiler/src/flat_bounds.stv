@@ -17,8 +17,9 @@
 // - the first param of a group whose decl is of `std.soa` and which has a `Flat` bound, bound to
 //   a type that is no struct and no generic param: E0910, its other rules skipped;
 // - a param without `view` and without a `Flat` bound bound to a view: E0414 (`diag_tc.view_arg`),
-//   unless one of its bounds other than `Frozen` breaks for the view (E0901 for that bound, as
-//   below, and no E0414); `Frozen` is not checked; `std.mem.forget`'s is E0412, `diag_forget`'s;
+//   unless one of its bounds other than `Frozen` breaks for the view (E0901 case `view` for that
+//   bound, and no E0414); `Frozen` is not checked; `std.mem.forget`'s is E0412, `diag_forget`'s;
+//   an alias's own params by the same rule;
 // - each bound, in written order, the binding breaks in the environment: `Flat` or `Frozen`:
 //   E1407 / E1410 naming the first component that breaks it and its path
 //   (`bkinds_ext.check_derived_at`), or case `depth` when that walk passes the type depth limit;
@@ -299,6 +300,12 @@ fn flat_bound(sg: &sigs.Sigs, ps: &Pass, gp: usize) -> bool {
     return false;
 }
 
+// Whether v, bound to generic param gp, is a view gp does not take: gp has neither `view` nor a
+// `Flat` bound (whose E1407 names the view instead).
+fn view_refused(sg: &sigs.Sigs, ps: &Pass, ds: &decls.Decls, gp: usize, v: u32, sc: consteval.Scope) -> bool {
+    return !sg.cx.gens.is_view.as_slice()[gp] && !flat_bound(sg, ps, gp) && sigs.is_view_in(&sg.cx, ds, v, sc);
+}
+
 // Whether every argument of xs (3 words each) holds a generic param (or is the error type).
 fn all_hold_params(tab: &types.Table, xs: &[u32]) -> bool {
     let mut k: usize = 0;
@@ -366,25 +373,14 @@ fn expand(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &
             if j + 1 >= eff.len() || eff.as_slice()[j] != types.GA_TYPE { continue; }
             let v = eff.as_slice()[j + 1];
             if v == types.ERR || consteval.has_error(&sg.cx.tab, v) { continue; }
-            let fb = flat_bound(sg, ps, gp);
-            if !fb && !sg.cx.gens.is_view.as_slice()[gp] && sigs.is_view_in(&sg.cx, ds, v, sc) {
-                eff.as_mut_slice()[j + 1] = types.ERR;
-                if ps.report {
-                    let scw = [sc.par_lo, sc.par_hi, sc.own_lo, sc.own_hi];
-                    let mut buf = vec.Vec::<u8>.new();
-                    diag_sigs.display(&mut buf, sg, ds, nm, &scw, v);
-                    diag_tc.view_arg(d, sg, ds, md, nm, lx, set, t, tree, a, ds.item.as_slice()[a as usize], gp, buf.as_slice(), f, s, z);
-                    hit = true;
-                }
-                continue;
-            }
             let at = At.{ gen: a, env: env, sc: sc, f: f, s: s, z: z, soa_first: in_soa(ps, ds, a) && gp == glo, skip_params: skip, trait_self: trait_self(ds, o), partial: false };
             raw.clear();
             raw.extend_from_slice(st.args_of(k));
             let res = param(d, tc, sg, ds, md, nm, lx, set, t, tree, ps, at, a, gp, v, raw.as_slice(), NONE);
             if res & P_HIT != 0 { hit = true; }
             if res & P_OPEN != 0 { gap = true; }
-            if res != 0 { eff.as_mut_slice()[j + 1] = types.ERR; }
+            // a refused view stands for the error type in the round that only asks too
+            if res != 0 || view_refused(sg, ps, ds, gp, v, sc) { eff.as_mut_slice()[j + 1] = types.ERR; }
         }
         // a report, or a bound whose answer is not given: a body has an error (without a report
         // for the latter), a signature with the latter makes `build` refuse
@@ -621,14 +617,15 @@ fn param(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &d
     // a view for a param without `view` (and without `Flat`, whose E1407 names the view instead):
     // E0414, unless a bound other than `Frozen` breaks for it (E0901 names that bound, which a
     // `view` bound would not mend); `Frozen` is not checked
-    let view_hit = !sg.cx.gens.is_view.as_slice()[gp] && !flat_bound && sigs.is_view_in(&sg.cx, ds, v, at.sc);
+    let view_hit = view_refused(sg, ps, ds, gp, v, at.sc);
     if view_hit && at.gen == ps.forget { return if ps.report then P_HIT else 0; }
     let check = any && !(at.skip_params && sg.cx.tab.holds_param(v));
     if !view_hit && !check { return 0; }
     let it = ds.item.as_slice()[gd as usize];
     let mut res: u8 = 0;
     // each bound in written order: `Flat` and `Frozen` by the derived rule, any other by the
-    // solver (E0901 case `unsatisfied`, naming the trait without its arguments)
+    // solver (E0901 case `unsatisfied`, or `view` for a refused view, naming the trait without its
+    // arguments)
     let nq = if check then nb else 0;
     for q in 0..nq {
         let bx = sg.gp_bounds.row(gp)[q] as usize;
@@ -643,7 +640,8 @@ fn param(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &d
                 res = res | P_OPEN;
                 continue;
             }
-            d.begin(901, "unsatisfied");
+            // case `view`: an impl of the trait for the view would not make it valid here
+            d.begin(901, if view_hit then "view" else "unsatisfied");
             buf.clear();
             diag_sigs.display(&mut buf, sg, ds, nm, &scw, v);
             d.arg("name", buf.as_slice());

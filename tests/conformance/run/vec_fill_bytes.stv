@@ -1,9 +1,9 @@
 //~ STDOUT vec_fill_bytes.stdout
 // `Vec.zeroed` (T: mem.Zeroable: scalars, char, and arrays and tuples of them) gives n all-zero
-// elements; `filled` and `resize` give n copies
-// of a value of any Copy type: a 1-byte type by a byte fill, a wider one with padding (P) or of
-// a size that does not divide the copy chunk ([u8; 3]) by copies of the filled prefix. Each size
-// around the 16-byte vector and the element loop bound (0, 1, 15, 16, 17) and one past a page.
+// elements; `filled` and `resize` give n copies of a value of any Copy type: a 1-byte type by a
+// byte fill, a wider one with padding (P) or of an odd size ([u8; 3], whose copy chunk is a
+// multiple of 48 bytes) by copies of the filled prefix. Each size around the 16-byte vector and
+// the element loop bound (0, 1, 15, 16, 17) and one past a page.
 import std.debug;
 import std.io;
 import std.mem;
