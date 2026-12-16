@@ -19,6 +19,7 @@
 //                    copy_from(src) (T no view; lengths must match: `Assert` panic otherwise)
 //
 // Free functions (`import std.slice;`):
+//   unsafe fill_raw(dst, val, len)  the len bytes at dst = val (memset; dst may be uninitialized)
 //   sort_by(xs, less)          in-place non-allocating iterative introsort (O(n log n) worst case;
 //                              T: view, less: fn(&T, &T) -> bool)
 //   binary_search_by(xs, cmp)  binary search returning Result.Ok(index) or Result.Err(insert_index),
@@ -228,6 +229,17 @@ fn copy_raw(dst: *mut u8, src: *const u8, len: usize) {
     }
     let m = mask8x16.first_n(n - i);
     u8x16.load_masked(s, i, m).store_masked(d, i, m);
+}
+
+// The native code of the `fill_bytes` intrinsic (the backends call it in place of the
+// intrinsic, as for `copy_raw`); std calls it directly to fill spare capacity. Only stores reach
+// the range, so its bytes need not be initialized before.
+pub unsafe("dst..dst+len is writable and no other reference reaches it")
+fn fill_raw(dst: *mut u8, val: u8, len: usize) {
+    let mut dp: [usize; 2] = [dst as usize, len];
+    let q = &mut dp as *mut [usize; 2] as *mut &mut [u8];
+    let d = unsafe("a slice reference is (data pointer, length); q points to dp, held exclusively here; dst..dst+len is writable and no other reference reaches it (caller)") q.read();
+    d.fill(val);
 }
 
 fn find_any_short(xs: &[u8], set: &[u8]) -> Option<usize> {

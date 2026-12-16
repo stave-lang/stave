@@ -131,3 +131,23 @@ pub fn f32_bits(x: f32) -> u32 {
 pub fn f32_from_bits(b: u32) -> f32 {
     return unsafe("f32 and u32 have the same size and every bit pattern is an f32") *(&b as *const u32 as *const f32);
 }
+
+// ---- all-zero values ----
+
+// The types whose value with every byte 0 is valid (`vec.Vec.zeroed`): every int, float (+0.0),
+// and bool (false). An impl for another type states that all-zero bytes are a valid value of it.
+pub unsafe("all-zero bytes are a valid value of the type") trait Zeroable {}
+
+unsafe("all-zero bytes are the u8 0") impl Zeroable for u8 {}
+unsafe("all-zero bytes are the u16 0") impl Zeroable for u16 {}
+unsafe("all-zero bytes are the u32 0") impl Zeroable for u32 {}
+unsafe("all-zero bytes are the u64 0") impl Zeroable for u64 {}
+unsafe("all-zero bytes are the usize 0") impl Zeroable for usize {}
+unsafe("all-zero bytes are the i8 0") impl Zeroable for i8 {}
+unsafe("all-zero bytes are the i16 0") impl Zeroable for i16 {}
+unsafe("all-zero bytes are the i32 0") impl Zeroable for i32 {}
+unsafe("all-zero bytes are the i64 0") impl Zeroable for i64 {}
+unsafe("all-zero bytes are the isize 0") impl Zeroable for isize {}
+unsafe("all-zero bytes are the f32 +0.0") impl Zeroable for f32 {}
+unsafe("all-zero bytes are the f64 +0.0") impl Zeroable for f64 {}
+unsafe("the byte 0 is the bool false") impl Zeroable for bool {}

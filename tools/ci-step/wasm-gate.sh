@@ -121,7 +121,36 @@ fn switch_val(x: i32) -> i32 {
     };
 }
 
+struct Rgb {
+    pub r: u8,
+    pub g: u16,
+}
+
+impl Copy for Rgb {}
+
+// `Vec.zeroed`, `filled`, `resize` by byte fill (1-byte T, zeroed) and by prefix copies (wider T).
+fn vec_fill_checks() {
+    let sizes = [0usize, 1, 15, 16, 17, 4097];
+    for k in 0..sizes.len() {
+        let n = sizes[k];
+        let z8 = vec.Vec::<u8>.zeroed(n);
+        let z64 = vec.Vec::<u64>.zeroed(n);
+        let f8 = vec.Vec::<u8>.filled(n, 0x5a);
+        let f32v = vec.Vec::<u32>.filled(n, 0x01020304);
+        let fp = vec.Vec::<Rgb>.filled(n, Rgb.{ r: 9, g: 777 });
+        let mut r = vec.Vec::<u16>.filled(2, 1);
+        r.resize(2 + n, 3);
+        debug.assert(z8.len() == n && z64.len() == n && f8.len() == n && f32v.len() == n && fp.len() == n && r.len() == 2 + n, "vec fill len");
+        for i in 0..n {
+            debug.assert(z8[i] == 0 && z64[i] == 0 && f8[i] == 0x5a && f32v[i] == 0x01020304, "vec fill value");
+            debug.assert(fp[i].r == 9 && fp[i].g == 777 && r[i + 2] == 3, "vec fill struct / resize");
+        }
+        debug.assert(r[0] == 1 && r[1] == 1, "vec resize prefix");
+    }
+}
+
 fn main() {
+    vec_fill_checks();
     let mut v = vec.Vec::<u32>.new();
     for i in 0..32u32 {
         v.push(i * 3);

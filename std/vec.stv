@@ -19,6 +19,7 @@ import runtime.errtrace;
 import runtime.panic;
 import std.core;
 import std.mem;
+import std.slice;
 
 extern "stave-intrinsic" {
     fn copy_bytes(dst: *mut u8, src: *const u8, n: usize);
@@ -47,6 +48,11 @@ unsafe("a Vec uniquely owns its buffer and elements; moving it moves them") impl
 unsafe("&Vec<T> gives only &T and &[T]; every mutation needs &mut Vec<T>") impl<T: core.Sync + view> core.Sync for Vec<T> {}
 
 const USIZE_MAX: usize = 0xFFFF_FFFF_FFFF_FFFF;
+
+// `fill_slots`: up to this many elements are written one by one; the bytes of the prefix it
+// copies at once (it stays in the L1 cache).
+const FILL_LOOP: usize = 16;
+const FILL_CHUNK: usize = 4096;
 
 fn oom() -> never {
     panic.trap(panic.KIND_OUT_OF_MEMORY, panic.user_site());
@@ -334,12 +340,7 @@ impl<T: Copy + view> Vec<T> {
 
     pub fn try_filled(n: usize, val: T) -> Result<Vec<T>, AllocError> from val {
         let mut v = Self.try_with_capacity(n)?;
-        if mem.type_size::<T>() != 0 {
-            for i in 0..n {
-                let slot = mem.add_mut(v.ptr, i);
-                unsafe("i < n <= cap: slot is inside the buffer and uninitialized") { slot.write(val); }
-            }
-        }
+        unsafe("n <= cap: the first n slots are inside the buffer, uninitialized, and reached only through v") { fill_slots(v.ptr, n, val); }
         v.len = n;
         return Result.Ok(v);
     }
@@ -357,12 +358,8 @@ impl<T: Copy + view> Vec<T> {
         }
         let extra = n - self.len;
         self.try_reserve(extra)?;
-        if mem.type_size::<T>() != 0 {
-            for i in self.len..n {
-                let slot = mem.add_mut(self.ptr, i);
-                unsafe("len <= i < n <= cap: slot is inside the buffer and uninitialized") { slot.write(val); }
-            }
-        }
+        let p = mem.add_mut(self.ptr, self.len);
+        unsafe("len + extra <= cap: the extra slots after len are inside the buffer, uninitialized, and reached only through self") { fill_slots(p, extra, val); }
         self.len = n;
         return Result.Ok(());
     }
@@ -387,6 +384,65 @@ impl<T: Copy + view> Vec<T> {
             v.len = n;
         }
         return Result.Ok(v);
+    }
+}
+
+// Every byte 0 is a valid T, so a byte fill makes the elements.
+impl<T: mem.Zeroable> Vec<T> {
+    // Returns a Vec of n all-zero elements, allocated once and filled by bytes.
+    pub fn zeroed(n: usize) -> Vec<T> {
+        match Self.try_zeroed(n) {
+            Result.Ok(v) => { return v; }
+            Result.Err(_) => { oom(); }
+        }
+    }
+
+    pub fn try_zeroed(n: usize) -> Result<Vec<T>, AllocError> {
+        let mut v = Self.try_with_capacity(n)?;
+        let size = mem.type_size::<T>();
+        if size != 0 && n != 0 {
+            unsafe("n <= cap: the n * size bytes at ptr are spare capacity reached only through v (the allocation bounds n * size); all-zero bytes are a valid T (T: Zeroable)") {
+                slice.fill_raw(v.ptr as *mut u8, 0u8, n * size);
+            }
+        }
+        v.len = n;
+        return Result.Ok(v);
+    }
+}
+
+// Writes n copies of val to the slots p..p+n. A 1-byte T is stored as its byte: no value of it
+// leaves a byte unset (a type with padding or an unused payload byte has another byte beside
+// it). Other T: n <= FILL_LOOP typed writes; else one typed write, then byte copies of the
+// filled prefix (`copy_bytes`, padding included), doubling up to FILL_CHUNK bytes and then of
+// that prefix. Every copy but the last lands at a multiple of the element size, so the bytes
+// repeat val's.
+unsafe("p..p+n are uninitialized slots of one allocation, reached by no other pointer")
+fn fill_slots<T: Copy + view>(p: *mut T, n: usize, val: T) {
+    let size = mem.type_size::<T>();
+    if size == 0 || n == 0 { return; }
+    if size == 1 {
+        let b = unsafe("val is a live local; a 1-byte value has its byte set (above) and every byte is a valid u8") *(&val as *const T as *const u8);
+        unsafe("p..p+n are the n one-byte slots (caller)") { slice.fill_raw(p as *mut u8, b, n); }
+        return;
+    }
+    if n <= FILL_LOOP {
+        for i in 0..n {
+            unsafe("i < n: slot i is one of the slots (caller)") { mem.add_mut(p, i).write(val); }
+        }
+        return;
+    }
+    unsafe("slot 0 is one of the slots (caller)") { p.write(val); }
+    let d = p as *mut u8;
+    let total = n * size;
+    let cap = if size >= FILL_CHUNK then size else FILL_CHUNK - FILL_CHUNK % size;
+    let mut done = size;
+    while done < total {
+        let mut k = if done < cap then done else cap;
+        if k > total - done { k = total - done; }
+        unsafe("k <= done: d..d+k (filled) and d+done..d+done+k lie in the slots (caller) and do not overlap; T is Copy") {
+            copy_bytes(mem.add_mut(d, done), d as *const u8, k);
+        }
+        done = done + k;
     }
 }
 

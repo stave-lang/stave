@@ -1,0 +1,89 @@
+//~ STDOUT vec_fill_bytes.stdout
+// `Vec.zeroed` (T: mem.Zeroable) gives n all-zero elements; `filled` and `resize` give n copies
+// of a value of any Copy type: a 1-byte type by a byte fill, a wider one with padding (P) or of
+// a size that does not divide the copy chunk ([u8; 3]) by copies of the filled prefix. Each size
+// around the 16-byte vector and the element loop bound (0, 1, 15, 16, 17) and one past a page.
+import std.debug;
+import std.io;
+import std.mem;
+import std.vec;
+
+struct P {
+    pub a: u8,
+    pub b: u32,
+    pub c: u16,
+}
+
+impl Copy for P {}
+
+fn zeroed_ok(n: usize) -> bool {
+    let a = vec.Vec::<u8>.zeroed(n);
+    let b = vec.Vec::<u32>.zeroed(n);
+    let c = vec.Vec::<f64>.zeroed(n);
+    let d = vec.Vec::<bool>.zeroed(n);
+    let e = vec.Vec::<i16>.try_zeroed(n).unwrap();
+    if a.len() != n || b.len() != n || c.len() != n || d.len() != n || e.len() != n { return false; }
+    for i in 0..n {
+        if a[i] != 0 || b[i] != 0 || c[i] != 0.0 || d[i] || e[i] != 0 { return false; }
+    }
+    return true;
+}
+
+fn filled_ok(n: usize) -> bool {
+    let a = vec.Vec::<u8>.filled(n, 0xA5);
+    let b = vec.Vec::<i8>.filled(n, -3);
+    let c = vec.Vec::<bool>.filled(n, true);
+    let d = vec.Vec::<u32>.filled(n, 0x01020304);
+    let e = vec.Vec::<[u8; 3]>.try_filled(n, [7u8, 8, 9]).unwrap();
+    let p = P.{ a: 1, b: 0xDEADBEEF, c: 515 };
+    let f = vec.Vec::<P>.filled(n, p);
+    let g = vec.Vec::<f32>.filled(n, -1.5);
+    if a.len() != n || b.len() != n || c.len() != n || d.len() != n || e.len() != n || f.len() != n || g.len() != n { return false; }
+    for i in 0..n {
+        if a[i] != 0xA5 || b[i] != -3 || !c[i] || d[i] != 0x01020304 || g[i] != -1.5 { return false; }
+        if e[i][0] != 7 || e[i][1] != 8 || e[i][2] != 9 { return false; }
+        if f[i].a != 1 || f[i].b != 0xDEADBEEF || f[i].c != 515 { return false; }
+    }
+    return true;
+}
+
+fn resize_ok(n: usize) -> bool {
+    let mut a = vec.Vec::<u8>.filled(3, 1);
+    a.resize(3 + n, 2);
+    let mut b = vec.Vec::<u64>.filled(5, 11);
+    b.resize(5 + n, 12);
+    let mut c = vec.Vec::<[u8; 3]>.new();
+    c.push([1u8, 2, 3]);
+    c.try_resize(1 + n, [4u8, 5, 6]).unwrap();
+    if a.len() != 3 + n || b.len() != 5 + n || c.len() != 1 + n { return false; }
+    for i in 0..a.len() {
+        if a[i] != (if i < 3 then 1u8 else 2u8) { return false; }
+    }
+    for i in 0..b.len() {
+        if b[i] != (if i < 5 then 11u64 else 12u64) { return false; }
+    }
+    if c[0][2] != 3 { return false; }
+    for i in 1..c.len() {
+        if c[i][0] != 4 || c[i][1] != 5 || c[i][2] != 6 { return false; }
+    }
+    b.resize(2, 99);
+    return b.len() == 2 && b[1] == 11;
+}
+
+fn main() {
+    let sizes = [0usize, 1, 15, 16, 17, 4097];
+    for k in 0..sizes.len() {
+        let n = sizes[k];
+        let z = zeroed_ok(n);
+        let f = filled_ok(n);
+        let r = resize_ok(n);
+        io.print(f"{n} zeroed {z} filled {f} resize {r}\n");
+    }
+    let big = vec.Vec::<u16>.filled(70000, 0xBEEF);
+    let mut sum: u64 = 0;
+    for i in 0..big.len() {
+        sum = sum + (big[i] as u64);
+    }
+    debug.assert(mem.type_size::<P>() == 12, "P has padding");
+    io.print(f"big {sum}\n");
+}
