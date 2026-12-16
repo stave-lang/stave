@@ -3,11 +3,19 @@
 //
 // Frames come from the cubin's `.nv.info` section: each EIATTR_FRAME_SIZE record (format
 // EIFMT_SVAL, attribute 0x11, payload: symbol index, bytes) gives the stack a function takes,
-// saved registers and spills included. A component weighs the sum of its functions' frames: a
-// path through a cycle holds each of its functions at most once until a call repeats, and a
-// repeated call (recursion) is past any static bound. The bound is the longest path of weights
-// over the components, plus the largest frame of a cubin function the graph does not name (the
-// helpers ptxas adds, such as `__cuda_sm20_div_u64`, are leaves callable from anywhere).
+// saved registers and spills included. A symbol name `$<entry>$<name>` (offline ptxas prefixes
+// the functions an entry reaches) counts as `<name>`. A cubin with no such record is refused: the
+// bound cannot be computed.
+//
+// A call stack without recursion holds each function at most once, and it enters a component of
+// the graph once, at a function a call from another component reaches. A component's depth is
+// the heaviest path through it from such an entry that repeats no function, over its internal
+// edges, plus the deepest of its callee components. The bound is the deepest component plus the
+// frames of every cubin function the graph does not name: the helpers ptxas adds (such as
+// `__cuda_sm20_div_u64`) and any function whose name did not resolve; with no graph, every frame.
+// A graph function without a frame record has no frame of its own (ptxas inlined or dropped it).
+// The path search has a step budget; past it a component weighs the sum of its frames, which
+// bounds every such path. A recursive call stack repeats functions and is past any static bound.
 import image;
 import std.map;
 import std.mem;
@@ -30,6 +38,10 @@ fn bad_cubin() -> string.String {
     return string.String.from_str("cannot read stack frame sizes: malformed cubin");
 }
 
+fn no_frames() -> string.String {
+    return string.String.from_str("cannot read stack frame sizes: the cubin has no .nv.info frame size records");
+}
+
 // The range of section `i` in `elf`, checked against its length.
 fn section(elf: &[u8], shoff: usize, i: usize) -> Result<(usize, usize), string.String> {
     let h = shoff + i * SHDR_SIZE;
@@ -50,9 +62,21 @@ fn name_at(tab: &[u8], off: usize) -> &[u8] from tab {
     return &tab[off..e];
 }
 
+// `name` without a `$<entry>$` prefix.
+fn plain_name(name: &[u8]) -> &[u8] from name {
+    if name.len() == 0 || name[0] != 36 { return name; }
+    let mut e: usize = 1;
+    while e < name.len() && name[e] != 36 {
+        e = e + 1;
+    }
+    if e + 1 >= name.len() { return name; }
+    return &name[e + 1..name.len()];
+}
+
 fn add_frame(f: &mut Frames, name: &[u8], size: u32) {
-    let mut b = vec.Vec::<u8>.with_capacity(name.len());
-    b.extend_from_slice(name);
+    let plain = plain_name(name);
+    let mut b = vec.Vec::<u8>.with_capacity(plain.len());
+    b.extend_from_slice(plain);
     let mut key = string.String.new();
     match string.String.from_utf8(b) {
         Result.Ok(s) => { key = s; }
@@ -94,7 +118,7 @@ pub fn cubin_frames(elf: &[u8]) -> Result<Frames, string.String> {
         if image.rd32(elf, h + 4) == SHT_SYMTAB { sym_i = i; }
         if name_at(shstr, image.rd32(elf, h) as usize).eq(mem.str_bytes(".nv.info")) { info_i = i; }
     }
-    if info_i == shnum { return Result.Ok(f); }
+    if info_i == shnum { return Result.Err(no_frames()); }
     if sym_i == shnum { return Result.Err(bad_cubin()); }
     let (y0, y1) = section(elf, shoff, sym_i)?;
     let link = image.rd32(elf, shoff + sym_i * SHDR_SIZE + 40) as usize;
@@ -121,7 +145,103 @@ pub fn cubin_frames(elf: &[u8]) -> Result<Frames, string.String> {
         }
         p = p + v;
     }
+    if f.sizes.len() == 0 { return Result.Err(no_frames()); }
     return Result.Ok(f);
+}
+
+// The path search steps of one bound.
+const STEP_BUDGET: u64 = 1 << 20;
+
+// The heaviest path that repeats no node and starts at a node below `starts`, over the `m` nodes
+// with weights `w` and edges `adj[adj_lo[i]..adj_lo[i + 1]]` out of node `i`; `None` once
+// `*steps` exceeds the budget.
+fn heaviest_simple_path(m: usize, starts: usize, adj_lo: &[usize], adj: &[usize], w: &[u64], steps: &mut u64) -> Option<u64> {
+    let mut on = vec.Vec::<bool>.with_capacity(m);
+    for _i in 0..m {
+        on.push(false);
+    }
+    let mut node = vec.Vec::<usize>.new();
+    let mut next = vec.Vec::<usize>.new();
+    let mut best: u64 = 0;
+    for s in 0..starts {
+        on.as_mut_slice()[s] = true;
+        node.push(s);
+        next.push(adj_lo[s]);
+        let mut cur = w[s];
+        if cur > best { best = cur; }
+        while node.len() > 0 {
+            let top = node.len() - 1;
+            let v = node.as_slice()[top];
+            let e = next.as_slice()[top];
+            if e < adj_lo[v + 1] {
+                next.as_mut_slice()[top] = e + 1;
+                *steps = *steps + 1;
+                if *steps > STEP_BUDGET { return Option.None; }
+                let u = adj[e];
+                if !on.as_slice()[u] {
+                    on.as_mut_slice()[u] = true;
+                    node.push(u);
+                    next.push(adj_lo[u]);
+                    cur = cur + w[u];
+                    if cur > best { best = cur; }
+                }
+            } else {
+                on.as_mut_slice()[v] = false;
+                cur = cur - w[v];
+                let _ = node.pop();
+                let _ = next.pop();
+            }
+        }
+    }
+    return Option.Some(best);
+}
+
+// The weight of a path through component `k`, whose names are `n0..n1` with weights `w` (indexed
+// by name). A call stack enters the component once, at one of its entries, and leaves it for
+// good.
+fn component_weight(g: &image.StackGraph, k: usize, n0: usize, n1: usize, w: &[u64], steps: &mut u64) -> u64 {
+    let mut sum: u64 = 0;
+    for i in n0..n1 {
+        sum = sum + w[i];
+    }
+    let m = n1 - n0;
+    let l0 = if k == 0 then 0usize else g.link_end.as_slice()[k - 1] as usize;
+    let l1 = g.link_end.as_slice()[k] as usize;
+    if m < 2 || l1 == l0 { return sum; }
+    let mut adj_lo = vec.Vec::<usize>.with_capacity(m + 1);
+    for _i in 0..m + 1 {
+        adj_lo.push(0);
+    }
+    let links = g.links.as_slice();
+    for l in l0..l1 {
+        let a = (links[2 * l] as usize) - n0;
+        let c = adj_lo.as_slice()[a + 1];
+        adj_lo.as_mut_slice()[a + 1] = c + 1;
+    }
+    for i in 0..m {
+        let c = adj_lo.as_slice()[i + 1] + adj_lo.as_slice()[i];
+        adj_lo.as_mut_slice()[i + 1] = c;
+    }
+    let mut fill = vec.Vec::<usize>.with_capacity(m);
+    for i in 0..m {
+        fill.push(adj_lo.as_slice()[i]);
+    }
+    let mut adj = vec.Vec::<usize>.with_capacity(l1 - l0);
+    for _l in l0..l1 {
+        adj.push(0);
+    }
+    for l in l0..l1 {
+        let a = (links[2 * l] as usize) - n0;
+        let at = fill.as_slice()[a];
+        adj.as_mut_slice()[at] = (links[2 * l + 1] as usize) - n0;
+        fill.as_mut_slice()[a] = at + 1;
+    }
+    let ne = g.entries.as_slice()[k] as usize;
+    let starts = if ne == 0 then m else ne;
+    return match heaviest_simple_path(m, starts, adj_lo.as_slice(), adj.as_slice(), &w[n0..n1], steps) {
+        Option.Some(b) => b,
+        Option.None => sum,
+    };
 }
 
 // The hardware stack bytes per thread that the code of `g` takes with frames `f`.
@@ -130,37 +250,38 @@ pub fn bound(g: &image.StackGraph, f: &Frames) -> u64 {
     for _i in 0..f.sizes.len() {
         named.push(false);
     }
+    let mut w = vec.Vec::<u64>.with_capacity(g.names.len());
+    for i in 0..g.names.len() {
+        match f.by_name.get(g.names.get_ref(i)) {
+            Option.Some(j) => {
+                w.push(f.sizes.as_slice()[*j] as u64);
+                named.as_mut_slice()[*j] = true;
+            }
+            Option.None => { w.push(0); }
+        }
+    }
     let mut depth = vec.Vec::<u64>.with_capacity(g.components());
     let mut best: u64 = 0;
+    let mut steps: u64 = 0;
     let mut n0: usize = 0;
     let mut e0: usize = 0;
     for k in 0..g.components() {
         let n1 = g.name_end.as_slice()[k] as usize;
         let e1 = g.callee_end.as_slice()[k] as usize;
-        let mut w: u64 = 0;
-        for i in n0..n1 {
-            match f.by_name.get(g.names.get_ref(i)) {
-                Option.Some(j) => {
-                    w = w + (f.sizes.as_slice()[*j] as u64);
-                    named.as_mut_slice()[*j] = true;
-                }
-                Option.None => {}
-            }
-        }
         let mut d: u64 = 0;
         for e in e0..e1 {
             let c = depth.as_slice()[g.callees.as_slice()[e] as usize];
             if c > d { d = c; }
         }
-        depth.push(w + d);
-        if w + d > best { best = w + d; }
+        let t = component_weight(g, k, n0, n1, w.as_slice(), &mut steps) + d;
+        depth.push(t);
+        if t > best { best = t; }
         n0 = n1;
         e0 = e1;
     }
     let mut extra: u64 = 0;
     for j in 0..f.sizes.len() {
-        let s = f.sizes.as_slice()[j] as u64;
-        if !named.as_slice()[j] && s > extra { extra = s; }
+        if !named.as_slice()[j] { extra = extra + (f.sizes.as_slice()[j] as u64); }
     }
     return best + extra;
 }

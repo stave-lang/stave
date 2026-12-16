@@ -183,23 +183,38 @@ once. Closing the sink's handle also clears the sink in the shim.
   128 and 136) of the call graph of its PTX, read from the PTX text the compiler emits. Nodes are
   the functions the text defines plus one node per signature shape (return and parameter lists
   without names) of the address-taken functions. A direct `call` is an edge to its target; a
-  `call` through a register is an edge to the shape node of its `.callprototype` (to every shape
-  node when the prototype is not declared in the calling function); a shape node has an edge to
-  each address-taken function of that shape. The table holds the strongly connected components,
-  callee first: `u32` names, components, callees, 0; per component `u32` name end and callee end
-  (cumulative); the `u32` callee components, each below its caller's number; then the PTX names
-  as a string directory (`u32` offset, length) and a NUL-terminated pool. Length 0: no graph.
+  `call` through a register is an edge to the shape node of its `.callprototype`, or to every
+  shape node when the prototype is not declared in the calling function or no address-taken
+  function has its shape; a shape node has an edge to each address-taken function of that shape.
+  The entry stub `__stave_main` is in no shape group: each function that takes its address in its
+  body (the runtime calls it there) has an edge to it. The table holds the strongly connected
+  components, callee first: `u32` names, components, callees, links; per component `u32` name
+  end, callee end, link end (cumulative), and entries; the `u32` callee components, each below
+  its caller's number; the links, `u32` pairs (caller, callee) of name indices of one component:
+  the edges between its functions, an edge through one of its shape nodes included (listed for
+  components of two or more functions); then the PTX names as a string directory (`u32` offset,
+  length) and a NUL-terminated pool. A component's first `entries` names are the functions a call
+  from another component reaches (0: any). Length 0: no graph.
 
 ## Hardware stack bound
 
 The shim weighs the stack graph with the frame sizes of the cubin it loads: the `.nv.info`
-`EIATTR_FRAME_SIZE` record of each function (saved registers and spills included). A component
-weighs the sum of its functions' frames, the bound is the longest path of weights plus the
-largest frame of a cubin function the graph does not name (helpers ptxas adds), and
-`CU_LIMIT_STACK_SIZE` is `max(hw_stack_bytes, bound)`. `hw_stack_bytes` (4 KiB) is a floor:
-recursion runs on the hardware stack, which the bound counts one frame per function of a cycle.
-The frame sizes are known only once the driver has compiled the PTX for the device, so the
-bound is computed at start, not at build.
+`EIATTR_FRAME_SIZE` record of each function (saved registers and spills included). A cubin
+symbol `$<entry>$<name>` (offline ptxas) counts as `<name>`. A cubin with no `.nv.info` section or
+no such record exits 125 (`cannot read stack frame sizes: ...`).
+
+Without recursion a call stack holds each function at most once, and enters each component once,
+at one of its entries. A component's depth is the heaviest path from an entry over its links
+that repeats no function, plus the deepest of its callee components; the path search has a
+budget of 2^20 steps in all, past which a component weighs the sum of its frames. The bound is
+the deepest component plus the frames of every cubin function the graph does not name: the
+helpers ptxas adds, and any function whose name does not resolve, so an image with no graph (or
+with names that miss) gets the sum of all frames. A graph function without a frame record weighs
+0 (ptxas inlined or dropped it). `CU_LIMIT_STACK_SIZE` is `max(hw_stack_bytes, bound)`.
+`hw_stack_bytes` (4 KiB) is a floor: recursion runs on the hardware stack, which the bound holds
+to one frame per function ([known-limits.md](known-limits.md)). The frame sizes are known only
+once the driver has compiled the PTX for the device, so the bound is computed at start, not at
+build.
 
 ## Shim lifecycle
 

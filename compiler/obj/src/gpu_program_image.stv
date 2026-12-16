@@ -118,12 +118,17 @@ impl core.Copy for SiteEntry {}
 // The call graph of the PTX for the hardware stack bound: strongly connected components, callee
 // first (a callee component's number is below its caller's), each with the PTX names of its
 // functions. Component k's names are `names[name_end[k - 1]..name_end[k]]`, its callees
-// `callees[callee_end[k - 1]..callee_end[k]]` (from 0 for k = 0).
+// `callees[callee_end[k - 1]..callee_end[k]]`, its internal edges the (caller, callee) pairs of
+// name indices `links[2 * link_end[k - 1]..2 * link_end[k]]` (from 0 for k = 0). Its first
+// `entries[k]` names are those a call from another component reaches (0: any).
 pub struct StackGraph {
     pub names: vec.Vec<string.String>,
     pub name_end: vec.Vec<u32>,
     pub callee_end: vec.Vec<u32>,
     pub callees: vec.Vec<u32>,
+    pub entries: vec.Vec<u32>,
+    pub link_end: vec.Vec<u32>,
+    pub links: vec.Vec<u32>,
 }
 
 impl StackGraph {
@@ -133,6 +138,9 @@ impl StackGraph {
             name_end: vec.Vec::<u32>.new(),
             callee_end: vec.Vec::<u32>.new(),
             callees: vec.Vec::<u32>.new(),
+            entries: vec.Vec::<u32>.new(),
+            link_end: vec.Vec::<u32>.new(),
+            links: vec.Vec::<u32>.new(),
         };
     }
 }
@@ -264,24 +272,30 @@ fn encode_fn_names(names: &vec.Vec<string.String>) -> Result<vec.Vec<u8>, string
     return Result.Ok(out);
 }
 
-// Layout: u32 names, components, callees, 0; per component u32 name_end, callee_end; u32
-// callees; then the names as a string directory and pool.
+// Layout: u32 names, components, callees, links; per component u32 name_end, callee_end,
+// link_end, entries; u32 callees; u32 pairs of links; then the names as a string directory and pool.
 fn encode_stack_graph(g: &StackGraph) -> Result<vec.Vec<u8>, string.String> {
     let nc = g.name_end.len();
-    if g.callee_end.len() != nc || g.names.len() > 0xFFFF_FFFE || nc > 0xFFFF_FFFE || g.callees.len() > 0xFFFF_FFFE {
+    let nl = g.links.len() / 2;
+    if g.callee_end.len() != nc || g.link_end.len() != nc || g.entries.len() != nc || g.links.len() % 2 != 0 || g.names.len() > 0xFFFF_FFFE || nc > 0xFFFF_FFFE || g.callees.len() > 0xFFFF_FFFE || nl > 0xFFFF_FFFE {
         return Result.Err(string.String.from_str("invalid .stave.gpu stack graph"));
     }
     let mut out = vec.Vec::<u8>.new();
     dwarf.push32(&mut out, g.names.len() as% u32);
     dwarf.push32(&mut out, nc as% u32);
     dwarf.push32(&mut out, g.callees.len() as% u32);
-    dwarf.push32(&mut out, 0);
+    dwarf.push32(&mut out, nl as% u32);
     for k in 0..nc {
         dwarf.push32(&mut out, g.name_end.as_slice()[k]);
         dwarf.push32(&mut out, g.callee_end.as_slice()[k]);
+        dwarf.push32(&mut out, g.link_end.as_slice()[k]);
+        dwarf.push32(&mut out, g.entries.as_slice()[k]);
     }
     for i in 0..g.callees.len() {
         dwarf.push32(&mut out, g.callees.as_slice()[i]);
+    }
+    for i in 0..g.links.len() {
+        dwarf.push32(&mut out, g.links.as_slice()[i]);
     }
     let dir = out.len();
     for i in 0..g.names.len() * 8 { out.push(0); }
@@ -305,29 +319,47 @@ fn decode_stack_graph(tab: &[u8]) -> Result<StackGraph, string.String> {
     let nn = reloc.rd32(tab, 0) as usize;
     let nc = reloc.rd32(tab, 4) as usize;
     let ne = reloc.rd32(tab, 8) as usize;
-    if nc > (tab.len() - 16) / 8 || ne > (tab.len() - 16 - nc * 8) / 4 {
+    let nl = reloc.rd32(tab, 12) as usize;
+    if nc > (tab.len() - 16) / 16 || ne > (tab.len() - 16 - nc * 16) / 4 || nl > (tab.len() - 16 - nc * 16 - ne * 4) / 8 {
         return Result.Err(truncated_err());
     }
-    let dir = 16 + nc * 8 + ne * 4;
+    let lk = 16 + nc * 16 + ne * 4;
+    let dir = lk + nl * 8;
     if nn > (tab.len() - dir) / 8 { return Result.Err(truncated_err()); }
     let mut g = StackGraph.empty();
     for k in 0..nc {
-        g.name_end.push(reloc.rd32(tab, 16 + k * 8));
-        g.callee_end.push(reloc.rd32(tab, 16 + k * 8 + 4));
+        g.name_end.push(reloc.rd32(tab, 16 + k * 16));
+        g.callee_end.push(reloc.rd32(tab, 16 + k * 16 + 4));
+        g.link_end.push(reloc.rd32(tab, 16 + k * 16 + 8));
+        g.entries.push(reloc.rd32(tab, 16 + k * 16 + 12));
     }
     for i in 0..ne {
-        g.callees.push(reloc.rd32(tab, 16 + nc * 8 + i * 4));
+        g.callees.push(reloc.rd32(tab, 16 + nc * 16 + i * 4));
     }
-    if !ends_ok(g.name_end.as_slice(), nn) || !ends_ok(g.callee_end.as_slice(), ne) {
+    for i in 0..nl * 2 {
+        g.links.push(reloc.rd32(tab, lk + i * 4));
+    }
+    if !ends_ok(g.name_end.as_slice(), nn) || !ends_ok(g.callee_end.as_slice(), ne) || !ends_ok(g.link_end.as_slice(), nl) {
         return Result.Err(truncated_err());
     }
     let mut lo: usize = 0;
+    let mut l0: usize = 0;
+    let mut n0: u32 = 0;
     for k in 0..nc {
         let hi = g.callee_end.as_slice()[k] as usize;
         for i in lo..hi {
             if (g.callees.as_slice()[i] as usize) >= k { return Result.Err(truncated_err()); }
         }
         lo = hi;
+        let n1 = g.name_end.as_slice()[k];
+        if g.entries.as_slice()[k] > n1 - n0 { return Result.Err(truncated_err()); }
+        let l1 = g.link_end.as_slice()[k] as usize;
+        for i in 2 * l0..2 * l1 {
+            let x = g.links.as_slice()[i];
+            if x < n0 || x >= n1 { return Result.Err(truncated_err()); }
+        }
+        l0 = l1;
+        n0 = n1;
     }
     g.names = decode_string_dir(tab, dir, nn)?;
     return Result.Ok(g);

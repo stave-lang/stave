@@ -1,5 +1,5 @@
 // Unit tests for the hardware stack bound: frame sizes from a cubin's `.nv.info` records, and
-// the longest path over the call graph's components.
+// the heaviest path over the call graph's components.
 import image;
 import stack;
 import std.debug;
@@ -90,21 +90,29 @@ fn cubin(names: &[&str], frames: &[u32]) -> vec.Vec<u8> {
     return out;
 }
 
-fn graph(names: &[&str], name_end: &[u32], callee_end: &[u32], callees: &[u32]) -> image.StackGraph {
+fn graph(names: &[&str], name_end: &[u32], callee_end: &[u32], callees: &[u32], entries: &[u32], link_end: &[u32], links: &[u32]) -> image.StackGraph {
     let mut g = image.StackGraph.empty();
     for i in 0..names.len() { g.names.push(string.String.from_str(names[i])); }
     g.name_end.extend_from_slice(name_end);
     g.callee_end.extend_from_slice(callee_end);
     g.callees.extend_from_slice(callees);
+    g.entries.extend_from_slice(entries);
+    g.link_end.extend_from_slice(link_end);
+    g.links.extend_from_slice(links);
     return g;
+}
+
+const NO_LINKS: [u32; 0] = [];
+
+fn frame_of(f: &stack.Frames, name: &str) -> u32 {
+    return f.sizes.as_slice()[*f.by_name.get(&string.String.from_str(name)).unwrap()];
 }
 
 test fn cubin_frames_reads_frame_size_records() {
     let c = cubin(&["leaf", "mid", "__cuda_sm20_div_u64"], &[6408u32, 6424, 16]);
     let f = stack.cubin_frames(c.as_slice()).unwrap();
     debug.assert(f.sizes.len() == 3, "three frame records");
-    let j = *f.by_name.get(&string.String.from_str("mid")).unwrap();
-    debug.assert(f.sizes.as_slice()[j] == 6424, "mid's frame");
+    debug.assert(frame_of(&f, "mid") == 6424, "mid's frame");
 
     let mut bad = cubin(&["leaf"], &[8u32]);
     bad.as_mut_slice()[0] = 0;
@@ -115,19 +123,62 @@ test fn cubin_frames_reads_frame_size_records() {
     debug.assert(stack.cubin_frames(cut.as_slice()).is_err(), "rejects a section past the end");
 }
 
-test fn bound_is_the_longest_path_plus_unnamed_helpers() {
-    let c = cubin(&["leaf", "mid", "main", "entry", "a", "b", "__cuda_sm20_div_u64"], &[6408u32, 6424, 72, 0, 100, 30, 16]);
+test fn cubin_frames_strips_the_entry_prefix() {
+    let c = cubin(&["$__stave_rt$leaf", "__stave_rt", "$__stave_rt$", "$x"], &[64u32, 8, 4, 2]);
     let f = stack.cubin_frames(c.as_slice()).unwrap();
-    // 0: leaf; 1: mid -> leaf; 2: {a, b} -> leaf; 3: main -> mid, {a, b}; 4: entry -> main.
-    let g = graph(&["leaf", "mid", "a", "b", "main", "entry"], &[1u32, 2, 4, 5, 6], &[0u32, 1, 2, 4, 5], &[0u32, 0, 1, 2, 3]);
-    debug.assert(stack.bound(&g, &f) == 72 + 6424 + 6408 + 16, "main -> mid -> leaf, plus the helper");
+    debug.assert(frame_of(&f, "leaf") == 64 && frame_of(&f, "__stave_rt") == 8, "prefixed and plain names");
+    debug.assert(frame_of(&f, "$__stave_rt$") == 4 && frame_of(&f, "$x") == 2, "a name that is only a prefix stays");
+}
 
-    // A cycle weighs each of its functions once: main -> {a, b} -> leaf outweighs mid when a and b
-    // are large.
+test fn cubin_frames_refuses_a_cubin_without_frame_records() {
+    let mut no_info = cubin(&["leaf"], &[8u32]);
+    // The section name table starts at 64: rename `.nv.info` (at 27) to `.nv.infx`.
+    no_info.as_mut_slice()[64 + 27 + 7] = 120;
+    debug.assert(stack.cubin_frames(no_info.as_slice()).is_err(), "no .nv.info section");
+    let no_names: [&str; 0] = [];
+    let no_frames: [u32; 0] = [];
+    let none = cubin(&no_names, &no_frames);
+    debug.assert(stack.cubin_frames(none.as_slice()).is_err(), "no frame size record");
+}
+
+test fn bound_is_the_longest_path_plus_unnamed_frames() {
+    let c = cubin(&["leaf", "mid", "main", "entry", "a", "b", "__cuda_sm20_div_u64", "__cuda_sm20_rem_u64"], &[6408u32, 6424, 72, 0, 100, 30, 16, 8]);
+    let f = stack.cubin_frames(c.as_slice()).unwrap();
+    // 0: leaf; 1: mid -> leaf; 2: {a, b} -> leaf, a -> b; 3: main -> mid, {a, b}; 4: entry -> main.
+    let g = graph(&["leaf", "mid", "a", "b", "main", "entry"], &[1u32, 2, 4, 5, 6], &[0u32, 1, 2, 4, 5], &[0u32, 0, 1, 2, 3], &[0u32, 0, 1, 0, 0], &[0u32, 0, 1, 1, 1], &[2u32, 3]);
+    debug.assert(stack.bound(&g, &f) == 72 + 6424 + 6408 + 16 + 8, "main -> mid -> leaf, plus every helper");
+
+    // A path through a component holds each function once: main -> a -> b -> leaf outweighs mid
+    // when a and b are large.
     let c2 = cubin(&["leaf", "mid", "main", "entry", "a", "b"], &[100u32, 50, 8, 0, 4000, 3000]);
     let f2 = stack.cubin_frames(c2.as_slice()).unwrap();
-    debug.assert(stack.bound(&g, &f2) == 8 + 4000 + 3000 + 100, "the cycle's sum");
+    debug.assert(stack.bound(&g, &f2) == 8 + 4000 + 3000 + 100, "a then b");
 
+    // A component without internal edges weighs the sum of its frames.
+    let g2 = graph(&["leaf", "mid", "a", "b", "main", "entry"], &[1u32, 2, 4, 5, 6], &[0u32, 1, 2, 4, 5], &[0u32, 0, 1, 2, 3], &[0u32, 0, 0, 0, 0], &[0u32, 0, 0, 0, 0], &NO_LINKS);
+    debug.assert(stack.bound(&g2, &f2) == 8 + 4000 + 3000 + 100, "the sum");
+}
+
+test fn siblings_on_a_false_cycle_are_not_summed() {
+    // One component {top, s1, s2, s3}, entered at top: top calls each sibling, each sibling calls
+    // back to top (the shape of a false cycle). No path from top holds two siblings.
+    let c = cubin(&["top", "s1", "s2", "s3", "leaf"], &[10u32, 1600, 1700, 1500, 5]);
+    let f = stack.cubin_frames(c.as_slice()).unwrap();
+    let links = [1u32, 2, 1, 3, 1, 4, 2, 1, 3, 1, 4, 1];
+    let g = graph(&["leaf", "top", "s1", "s2", "s3"], &[1u32, 5], &[0u32, 1], &[0u32], &[0u32, 1], &[0u32, 6], &links);
+    debug.assert(stack.bound(&g, &f) == 10 + 1700 + 5, "the heaviest sibling once");
+    // Entered anywhere, a path may hold two siblings: s2 -> top -> s1.
+    let any = graph(&["leaf", "top", "s1", "s2", "s3"], &[1u32, 5], &[0u32, 1], &[0u32], &[0u32, 0], &[0u32, 6], &links);
+    debug.assert(stack.bound(&any, &f) == 1700 + 10 + 1600 + 5, "two siblings");
+}
+
+test fn unresolved_names_count_every_frame() {
+    let c = cubin(&["leaf", "mid", "main"], &[100u32, 50, 8]);
+    let f = stack.cubin_frames(c.as_slice()).unwrap();
     let empty = image.StackGraph.empty();
-    debug.assert(stack.bound(&empty, &f2) == 4000, "no graph: the largest frame");
+    debug.assert(stack.bound(&empty, &f) == 158, "no graph: the sum of all frames");
+    let other = graph(&["x", "y"], &[1u32, 2], &[0u32, 1], &[0u32], &[0u32, 0], &[0u32, 0], &NO_LINKS);
+    debug.assert(stack.bound(&other, &f) == 158, "names that resolve to no frame: the sum of all frames");
+    let part = graph(&["leaf", "main"], &[1u32, 2], &[0u32, 1], &[0u32], &[0u32, 0], &[0u32, 0], &NO_LINKS);
+    debug.assert(stack.bound(&part, &f) == 8 + 100 + 50, "main -> leaf, plus mid, which the graph does not name");
 }

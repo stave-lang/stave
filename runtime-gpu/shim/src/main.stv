@@ -95,7 +95,7 @@ pub fn main() -> i32 {
     let t_jit1 = time.now_ns();
 
     // The image's `hw_stack_bytes` is a floor under the bound: recursion runs on the hardware
-    // stack, which the bound counts one frame per function of a cycle.
+    // stack, and the bound holds each function at most once.
     let mut hw_stack = img.config.hw_stack_bytes as u64;
     match stack.cubin_frames(cubin.as_slice()) {
         Result.Ok(fr) => {
