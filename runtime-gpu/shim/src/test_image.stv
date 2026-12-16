@@ -452,8 +452,8 @@ test fn stack_graph_hubs_decode_and_are_checked() {
     let g = &img.stack_graph;
     debug.assert(g.components() == 1 && g.names.len() == 3 && g.names.get_ref(2).len() == 0, "names, the hub's empty");
     debug.assert(g.entries.as_slice()[0] == 1 && g.hubs.as_slice()[0] == 1 && g.links.len() == 6, "entries, hubs, links");
-    let crowded = wire_with_graph(2, 2);
-    debug.assert(image.parse_section_bytes(crowded.as_slice()).is_err(), "more entries and hubs than names");
+    let crowded = wire_with_graph(3, 1);
+    debug.assert(image.parse_section_bytes(crowded.as_slice()).is_err(), "every name an entry, and one more a hub");
     let hub_to_hub = wire_with_graph(1, 2);
     debug.assert(image.parse_section_bytes(hub_to_hub.as_slice()).is_err(), "a link between two hubs");
 }

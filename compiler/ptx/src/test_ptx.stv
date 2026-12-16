@@ -1785,4 +1785,43 @@ test fn program_call_graph_keeps_fn_types_of_one_signature_apart() {
     let ts = g.component_of(mem.str_bytes("__stave_thunk_main$2ehs"));
     debug.assert(h != r && th != h && ts != r && g.links.len() == 0, "no cycle");
     debug.assert(g.callees_of(r as usize).len() == 1 && g.callees_of(h as usize).len() == 1, "runs reaches hs's hub only, h64 calls runs only");
+    let hub_s = g.callees_of(r as usize)[0] as usize;
+    debug.assert(g.callees_of(hub_s).eq(&[ts]), "the fn(usize) -> usize hub reaches hs's thunk");
+    let run = g.component_of(mem.str_bytes("main$2erun64")) as usize;
+    debug.assert(g.callees_of(run).len() == 1, "run64 reaches its hub only");
+    let hub_64 = g.callees_of(run)[0] as usize;
+    debug.assert(g.callees_of(hub_64).eq(&[th]), "the fn(u64) -> u64 hub reaches h64's thunk");
+}
+
+test fn program_call_graph_reaches_a_closure_through_its_env_param() {
+    // `clos` takes its environment as its last param; `fn.make` makes it a `fn(u64) -> u64`
+    // value without a thunk, and `apply` calls through that type.
+    let ld = loaded(&[
+        "type t0 int u 64",
+        "type t1 fntype t0 -> t0",
+        "main @0",
+        "fn @0 main.main() -> t0 {",
+        "b0():",
+        "  %0 = fn.make t1 @1 0",
+        "  %1 = call t0 @2 %0",
+        "  ret %1",
+        "}",
+        "fn @1 main.clos(t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0):",
+        "  ret %0",
+        "}",
+        "fn @2 main.apply(t1) -> t0 {",
+        "b0(%0: t1):",
+        "  %1 = call.ind t0 %0 7",
+        "  ret %1",
+        "}",
+    ]);
+    let mut t = vec.Vec::<u8>.new();
+    debug.assert(module.emit(&ld.m, &mut t).is_ok(), "the module lowers");
+    let g = callgraph.of_text(t.as_slice(), &callgraph.value_types(&ld.m));
+    let a = g.component_of(mem.str_bytes("main$2eapply")) as usize;
+    let c = g.component_of(mem.str_bytes("main$2eclos"));
+    debug.assert(g.callees_of(a).len() == 1, "apply reaches its hub only");
+    let hub = g.callees_of(a)[0] as usize;
+    debug.assert(g.callees_of(hub).eq(&[c]), "the hub reaches the closure");
 }

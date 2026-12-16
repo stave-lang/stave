@@ -369,3 +369,33 @@ test fn a_hub_keeps_its_component_linear_in_size() {
     debug.assert(hi - lo == k + 1 && g.hubs.as_slice()[c] == 1, "the handlers and one hub");
     debug.assert(g.links_of(c).len() == 4 * k, "2k links");
 }
+
+test fn a_hub_inside_a_cycle_makes_its_targets_entries() {
+    // e calls through a fn value of no known type; t1 and t2 are fn values that call e. main
+    // calls e directly and also through a fn value: a stack can enter at t1, e, or t2, and
+    // t1 -> e -> hub -> t2 holds all three.
+    let g = graph_of(&[
+        ".func t1()",
+        "{",
+        "\tcall e, ();",
+        "}",
+        ".func t2()",
+        "{",
+        "\tcall e, ();",
+        "}",
+        ".func e()",
+        "{",
+        "\tcall (__c0_r), %rd1, (__c0_env), _proto_0;",
+        "}",
+        ".func main()",
+        "{",
+        "\tmov.u64 %rd1, t1;",
+        "\tmov.u64 %rd2, t2;",
+        "\tcall e, ();",
+        "\tcall (__c1_r), %rd1, (__c1_env), _proto_1;",
+        "}",
+    ]);
+    let k = comp(&g, "e") as usize;
+    debug.assert(comp(&g, "t1") as usize == k && comp(&g, "t2") as usize == k, "one component");
+    debug.assert(g.entries.as_slice()[k] == 3 && g.hubs.as_slice()[k] == 1, "t1, t2 through the hub, e directly; the unknown hub");
+}
