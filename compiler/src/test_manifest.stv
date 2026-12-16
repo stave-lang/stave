@@ -280,7 +280,7 @@ test fn every_case_builds_from_its_template() {
     let (ok, out) = render_row(manifest_check.C_MISSING_ROOT, "", "src/lib.stv");
     debug.assert(test_kit.has(out.as_slice(), "the package has no root module `src/lib.stv`\n"), "missing-root message");
     let (ok, out) = render_row(manifest_check.C_WASM_VAL, "initial_pages", "");
-    debug.assert(ok && test_kit.has(out.as_slice(), "invalid value for `initial_pages` in `stave.toml`\n"), "wasm value E1203 message");
+    debug.assert(ok && test_kit.has(out.as_slice(), "invalid value for `initial_pages` in `stave.toml`\n") && test_kit.has(out.as_slice(), "from 1 to 65536"), "wasm value E1203 message");
     let (ok, out) = render_row(manifest_check.C_GPU_HEAP_MAX, "heap_max", "");
     debug.assert(ok && test_kit.has(out.as_slice(), "invalid value for `heap_max` in `stave.toml`\n") && test_kit.has(out.as_slice(), "64MiB"), "gpu heap-max E1203 message");
     let (ok, out) = render_row(manifest_check.C_GPU_BLOCK, "block", "");
@@ -303,12 +303,12 @@ test fn wasm_manifest_table_and_pages_validation() {
     expect("[wasm]\ninitial_pages = \"16\"\n", "wrong-type|initial_pages|integer|23-27\n");
     expect("[wasm]\ninitial_pages = 1.5\n", "wrong-type|initial_pages|integer|23-26\n");
     expect("[wasm]\nmax_pages = true\n", "wrong-type|max_pages|integer|19-23\n");
-    expect("[wasm]\ninitial_pages = 0\n", "|initial_pages||23-24\n");
-    expect("[wasm]\ninitial_pages = -5\n", "|initial_pages||23-25\n");
-    expect("[wasm]\nmax_pages = 0\n", "|max_pages||19-20\n");
-    expect("[wasm]\nmax_pages = 65537\n", "|max_pages||19-24\n");
-    expect("[wasm]\ninitial_pages = 65537\n", "|initial_pages||23-28\n");
-    expect("[wasm]\ninitial_pages = 512\nmax_pages = 256\n", "|max_pages||39-42\n");
+    expect("[wasm]\ninitial_pages = 0\n", "wasm-pages|initial_pages||23-24\n");
+    expect("[wasm]\ninitial_pages = -5\n", "wasm-pages|initial_pages||23-25\n");
+    expect("[wasm]\nmax_pages = 0\n", "wasm-pages|max_pages||19-20\n");
+    expect("[wasm]\nmax_pages = 65537\n", "wasm-pages|max_pages||19-24\n");
+    expect("[wasm]\ninitial_pages = 65537\n", "wasm-pages|initial_pages||23-28\n");
+    expect("[wasm]\ninitial_pages = 512\nmax_pages = 256\n", "wasm-pages|max_pages||39-42\n");
 
     let (i0, m0) = manifest.read_wasm_pages(mem.str_bytes("name = \"a\"\n"));
     debug.assert(i0.is_none() && m0.is_none(), "omitted [wasm]");
@@ -460,6 +460,9 @@ fn gpu_cfg_from(man_txt: &str, single: bool) -> Option<manifest_check.GpuConfig>
         fl.man_abs.push(string.String.from_str("stave.toml"));
         fl.man_bytes.extend_from_slice(mem.str_bytes(man_txt));
         fl.man_off.push(fl.man_bytes.len() as u64);
+        let mut is = manifest_check.Issues.new();
+        let (_, g) = manifest_check.read_full(mem.str_bytes(man_txt), 0, &mut is);
+        fl.man_gpu.push(g);
     }
     return files.manifest_gpu_config(&fl, single, "app");
 }
@@ -516,4 +519,5 @@ test fn gpu_manifest_table_validation_and_extraction() {
     debug.assert(gpu_cfg_from("name = \"app\"\n[gpu]\npoll = \"other\"\n", false).is_none(), "invalid poll: no configuration");
     debug.assert(gpu_cfg_from("name = \"app\"\n[gpu]\nfoo = 1\n", false).is_none(), "unknown key: no configuration");
     debug.assert(gpu_cfg_from("name = \"app\"\ngpu = 5\n", false).is_none(), "non-table gpu: no configuration");
+    debug.assert(gpu_cfg_from("name = \"app\"\n[gpu]\nblock = 512\n[gpu]\n", false).is_none(), "parse stopped: no configuration");
 }

@@ -50,7 +50,7 @@ pub fn case_name(c: u8) -> &str {
     if c == C_BUILTIN_NAME { return "builtin-name"; }
     if c == C_UNREADABLE { return "unreadable"; }
     if c == C_STACK { return "stack"; }
-    if c == C_WASM_VAL { return ""; }
+    if c == C_WASM_VAL { return "wasm-pages"; }
     if c == C_GPU_HEAP_MAX { return "heap-max"; }
     if c == C_GPU_BLOCK { return "block"; }
     if c == C_GPU_POLL { return "poll"; }
@@ -276,14 +276,19 @@ impl GpuConfig {
     }
 }
 
-// Applies `[gpu]` entry e (key and value) to cfg; Err(case): E1203 `case` at the value, or
-// `C_UNKNOWN_KEY` for a key `[gpu]` does not have. The one reading of a `[gpu]` entry: the
-// manifest check and the build's configuration both go through it.
-fn gpu_entry(d: &manifest.Doc, src: &[u8], e: usize, cfg: &mut GpuConfig) -> Result<(), u8> {
+// Why a `[gpu]` entry is rejected: a key the table does not have (E1002), or a value its key does
+// not take (E1203 of that case).
+enum GpuBad {
+    UnknownKey,
+    Value(u8),
+}
+
+// Applies `[gpu]` entry e (key and value) to cfg.
+fn gpu_entry(d: &manifest.Doc, src: &[u8], e: usize, cfg: &mut GpuConfig) -> Result<(), GpuBad> {
     let key = d.e_key.get_ref(e).as_slice();
     let is_str = d.e_kind.as_slice()[e] == manifest.V_STR;
     if text.eq_str(key, "heap_max") {
-        if !is_str { return Result.Err(C_GPU_HEAP_MAX); }
+        if !is_str { return Result.Err(GpuBad.Value(C_GPU_HEAP_MAX)); }
         let s = d.e_str.get_ref(e).as_slice();
         let sz = parse_size(s);
         if sz >= MIN_GPU_HEAP_MAX {
@@ -297,7 +302,7 @@ fn gpu_entry(d: &manifest.Doc, src: &[u8], e: usize, cfg: &mut GpuConfig) -> Res
                 cfg.heap_max_val = pct;
                 return Result.Ok(());
             }
-            Option.None => { return Result.Err(C_GPU_HEAP_MAX); }
+            Option.None => { return Result.Err(GpuBad.Value(C_GPU_HEAP_MAX)); }
         }
     }
     if text.eq_str(key, "block") {
@@ -307,13 +312,13 @@ fn gpu_entry(d: &manifest.Doc, src: &[u8], e: usize, cfg: &mut GpuConfig) -> Res
                     cfg.block_r = v as% u32;
                     return Result.Ok(());
                 }
-                return Result.Err(C_GPU_BLOCK);
+                return Result.Err(GpuBad.Value(C_GPU_BLOCK));
             }
-            Option.None => { return Result.Err(C_GPU_BLOCK); }
+            Option.None => { return Result.Err(GpuBad.Value(C_GPU_BLOCK)); }
         }
     }
     if text.eq_str(key, "poll") {
-        if !is_str { return Result.Err(C_GPU_POLL); }
+        if !is_str { return Result.Err(GpuBad.Value(C_GPU_POLL)); }
         let p = d.e_str.get_ref(e).as_slice();
         if text.eq_str(p, "busy") {
             cfg.poll_busy = true;
@@ -323,40 +328,34 @@ fn gpu_entry(d: &manifest.Doc, src: &[u8], e: usize, cfg: &mut GpuConfig) -> Res
             cfg.poll_busy = false;
             return Result.Ok(());
         }
-        return Result.Err(C_GPU_POLL);
+        return Result.Err(GpuBad.Value(C_GPU_POLL));
     }
-    return Result.Err(C_UNKNOWN_KEY);
-}
-
-// The configuration of `[gpu]` table t of manifest text src; None: an entry `gpu_table` reports.
-pub fn gpu_config(d: &manifest.Doc, src: &[u8], t: u32) -> Option<GpuConfig> {
-    let mut cfg = GpuConfig.default();
-    let es = d.entries(t);
-    for i in 0..es.len() {
-        if gpu_entry(d, src, es.as_slice()[i], &mut cfg).is_err() { return Option.None; }
-    }
-    return Option.Some(cfg);
+    return Result.Err(GpuBad.UnknownKey);
 }
 
 // Validates `[gpu]` entries: `heap_max` (size >= 64 MiB or 1%..=100%), `block` (32..=1024,
-// multiple of 32), `poll` ("adaptive" or "busy"), and rejects unknown keys.
-fn gpu_table(d: &manifest.Doc, c: &Ctx, out: &mut Issues, t: u32) {
+// multiple of 32), `poll` ("adaptive" or "busy"), and rejects unknown keys. The configuration they
+// set, None when any entry is rejected: the build reads this answer, never the text again.
+fn gpu_table(d: &manifest.Doc, c: &Ctx, out: &mut Issues, t: u32) -> Option<GpuConfig> {
     let es = d.entries(t);
     let mut cfg = GpuConfig.default();
+    let mut ok = true;
     for i in 0..es.len() {
         let e = es.as_slice()[i];
         match gpu_entry(d, c.src, e, &mut cfg) {
             Result.Ok(()) => {}
-            Result.Err(case) => {
-                if case == C_UNKNOWN_KEY {
-                    unknown(d, c, out, e);
-                } else {
-                    let (lo, hi) = d.value_span(e);
-                    out.add(c.man, 1203, case, lo, hi, d.e_key.get_ref(e).as_slice(), mem.str_bytes(""));
-                }
+            Result.Err(GpuBad.UnknownKey) => {
+                ok = false;
+                unknown(d, c, out, e);
+            }
+            Result.Err(GpuBad.Value(case)) => {
+                ok = false;
+                let (lo, hi) = d.value_span(e);
+                out.add(c.man, 1203, case, lo, hi, d.e_key.get_ref(e).as_slice(), mem.str_bytes(""));
             }
         }
     }
+    return if ok then Option.Some(cfg) else Option.None;
 }
 
 // Validates `[wasm]` entries: optional `initial_pages` and `max_pages` positive integers in
@@ -418,8 +417,9 @@ fn trim_quotes(s: &[u8]) -> &[u8] from s {
     return &s[lo..hi];
 }
 
-// The keys of the root table, in order.
-fn root(d: &manifest.Doc, c: &Ctx, out: &mut Issues) {
+// The keys of the root table, in order; `gpu` gets the `[gpu]` configuration (`gpu_table`), None
+// when `gpu` is not a table.
+fn root(d: &manifest.Doc, c: &Ctx, out: &mut Issues, gpu: &mut Option<GpuConfig>) {
     let es = d.entries(0);
     for i in 0..es.len() {
         let e = es.as_slice()[i];
@@ -464,10 +464,10 @@ fn root(d: &manifest.Doc, c: &Ctx, out: &mut Issues) {
                 Option.None => {}
             }
         } else if text.eq_str(key, "gpu") {
-            match expect_table(d, c, out, e) {
-                Option.Some(t) => { gpu_table(d, c, out, t); }
-                Option.None => {}
-            }
+            *gpu = match expect_table(d, c, out, e) {
+                Option.Some(t) => gpu_table(d, c, out, t),
+                Option.None => Option.None,
+            };
         } else if text.eq_str(key, "compiler") {
             let _ = expect_table(d, c, out, e);
         } else {
@@ -515,11 +515,21 @@ fn ends_key(b: u8) -> bool {
 // Reads and validates manifest `man` (text `src`): the rows go to `out`, and what discovery
 // needs comes back.
 pub fn read(src: &[u8], man: u32, out: &mut Issues) -> manifest.Manifest {
+    let (m, _) = read_full(src, man, out);
+    return m;
+}
+
+// `read`, also returning the `[gpu]` configuration: the defaults without a `[gpu]` table, None
+// when `[gpu]` is invalid or the parse stopped (the rows are in `out`).
+pub fn read_full(src: &[u8], man: u32, out: &mut Issues) -> (manifest.Manifest, Option<GpuConfig>) {
     let (d, err) = manifest.read(src);
     let c = Ctx.{ src: src, man: man };
-    root(&d, &c, out);
+    let mut gpu: Option<GpuConfig> = Option.Some(GpuConfig.default());
+    root(&d, &c, out, &mut gpu);
     match &err {
         Option.Some(e) => {
+            // the tables after the error were never read
+            gpu = Option.None;
             let lo = e.offset as usize;
             let mut end = lo;
             if e.dup {
@@ -540,5 +550,5 @@ pub fn read(src: &[u8], man: u32, out: &mut Issues) -> manifest.Manifest {
             }
         }
     }
-    return manifest.read_back(&d);
+    return (manifest.read_back(&d), gpu);
 }

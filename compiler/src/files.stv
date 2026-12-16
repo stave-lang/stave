@@ -81,6 +81,9 @@ pub struct FileList {
     pub man_abs: vec.Vec<string.String>,
     pub man_bytes: vec.Vec<u8>,
     pub man_off: vec.Vec<u64>,
+    // per manifest: its `[gpu]` configuration as the manifest check decided it (None: invalid or
+    // unreadable)
+    pub man_gpu: vec.Vec<Option<manifest_check.GpuConfig>>,
     // the E1002 and E1203 rows of the manifests
     pub issues: manifest_check.Issues,
 }
@@ -111,6 +114,7 @@ impl FileList {
             man_abs: vec.Vec::<string.String>.new(),
             man_bytes: vec.Vec::<u8>.new(),
             man_off: moff,
+            man_gpu: vec.Vec::<Option<manifest_check.GpuConfig>>.new(),
             issues: manifest_check.Issues.new(),
         };
     }
@@ -141,6 +145,7 @@ struct Loader {
     m_abs: vec.Vec<string.String>,
     m_bytes: vec.Vec<u8>,
     m_off: vec.Vec<u64>,
+    m_gpu: vec.Vec<Option<manifest_check.GpuConfig>>,
     man_of: vec.Vec<u32>,
     name_lo: vec.Vec<u32>,
     name_hi: vec.Vec<u32>,
@@ -400,6 +405,7 @@ impl Loader {
             m_abs: vec.Vec::<string.String>.new(),
             m_bytes: vec.Vec::<u8>.new(),
             m_off: moff,
+            m_gpu: vec.Vec::<Option<manifest_check.GpuConfig>>.new(),
             man_of: vec.Vec::<u32>.new(),
             name_lo: vec.Vec::<u32>.new(),
             name_hi: vec.Vec::<u32>.new(),
@@ -440,10 +446,13 @@ impl Loader {
                 Result.Ok(b) => {
                     self.m_bytes.extend_from_slice(b.as_slice());
                     self.m_off.push(self.m_bytes.len() as u64);
-                    m = manifest_check.read(b.as_slice(), mi, &mut self.iss);
+                    let (rm, g) = manifest_check.read_full(b.as_slice(), mi, &mut self.iss);
+                    m = rm;
+                    self.m_gpu.push(g);
                 }
                 Result.Err(_) => {
                     self.m_off.push(self.m_bytes.len() as u64);
+                    self.m_gpu.push(Option.None);
                     self.iss.add(mi, 1002, manifest_check.C_UNREADABLE, 0, 0, mem.str_bytes(""), mem.str_bytes(""));
                     unreadable = true;
                 }
@@ -644,6 +653,7 @@ pub fn discover_bytes(root: &[u8], std_dir: &str, runtime_dir: &str, t: &Target)
         out.man_pkg.push(dup(l.name.get_ref(*l.m_pkg.get_ref(m) as usize)));
         out.man_abs.push(dup(l.m_abs.get_ref(m)));
         out.man_off.push(*l.m_off.get_ref(m + 1));
+        out.man_gpu.push(*l.m_gpu.get_ref(m));
     }
     out.man_bytes = mem.replace(&mut l.m_bytes, vec.Vec::<u8>.new());
     out.issues = mem.replace(&mut l.iss, manifest_check.Issues.new());
@@ -796,24 +806,11 @@ pub fn root_wasm_pages(fl: &FileList, single: bool, pkg_name: &str) -> (Option<u
     };
 }
 
-// The `[gpu]` configuration of the root package's manifest (`manifest_check.gpu_config`):
-// defaults without a manifest or `[gpu]` table; None when `[gpu]` is invalid (the manifest check
-// reports it, so a build that gets this far has no invalid `[gpu]`).
+// The `[gpu]` configuration of the root package's manifest, as its check decided it: defaults
+// without a manifest or `[gpu]` table; None when `[gpu]` is invalid (the check reports it, so a
+// build that gets this far has no invalid `[gpu]`).
 pub fn manifest_gpu_config(fl: &FileList, single: bool, pkg_name: &str) -> Option<manifest_check.GpuConfig> {
-    let empty: [u8; 0] = [];
-    let mut src: &[u8] = &empty;
-    match root_manifest_bytes(fl, single, pkg_name) {
-        Option.Some(b) => { src = b; }
-        Option.None => { return Option.Some(manifest_check.GpuConfig.default()); }
-    }
-    let (doc, _) = manifest.read(src);
-    let mut ge: usize = 0;
-    match doc.find(0, mem.str_bytes("gpu")) {
-        Option.Some(x) => { ge = x; }
-        Option.None => { return Option.Some(manifest_check.GpuConfig.default()); }
-    }
-    return match doc.sub_table(ge) {
-        Option.Some(gt) => manifest_check.gpu_config(&doc, src, gt),
-        Option.None => Option.None,
-    };
+    if root_manifest_bytes(fl, single, pkg_name).is_none() { return Option.Some(manifest_check.GpuConfig.default()); }
+    if fl.man_gpu.len() == 0 { return Option.None; }
+    return fl.man_gpu.as_slice()[0];
 }

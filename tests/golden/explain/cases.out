@@ -3223,15 +3223,15 @@ base shape
 === CASE 308 (825B) | [E1202] [--json] ===
 {"code":"E1202","retired":false,"rule":"a kernel launched from a GPU program with a constant block size B that breaks the virtual-grid rules: B not a multiple of 32, B > R, R % B != 0, or R/B > 15 when B > 32","severity":"error","area":"gpu-program","located":true,"holes":[{"name":"block","kind":"int","choices":[]},{"name":"resident","kind":"int","choices":[]}],"shapes":[{"case":"","message":"kernel block size {block} does not fit the runtime block size {resident}","labels":[{"at":"primary","text":"block size {block}"}],"fix":{"description":"launch with a block size that is a multiple of 32 and divides {resident} (at most 15 such blocks when it is above 32), or set `[gpu] block = <value>` in `stave.toml` to a multiple of {block} (itself a multiple of 32, at most 1024)","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 309 (1158B) | [E1203] ===
+=== CASE 309 (1407B) | [E1203] ===
 E1203: error (gpu-program)
-rule: invalid `[run]` or `[gpu]` manifest value (gpu-program.md "Manifest keys"); the primary span is the value in `stave.toml`
+rule: invalid `[run]`, `[gpu]`, or `[wasm]` manifest value (gpu-program.md "Manifest keys"; `[wasm]` page counts are integers 1 to 65536, `initial_pages` at most `max_pages`); the primary span is the value in `stave.toml`
 hole <key>: source
 
 base shape
   message: invalid value for `<key>` in `stave.toml`
   label at primary: invalid value
-  fix (placeholder): write a size as a string of digits and one unit `B`, `KiB`, `MiB`, `GiB`, or `TiB`, e.g. `<key> = "8MiB"`
+  fix (placeholder): write `<key>` in the form its table takes
 
 case block
   message: invalid value for `<key>` in `stave.toml`
@@ -3253,8 +3253,13 @@ case stack
   label at primary: invalid value
   fix (placeholder): write a size of at least 4KiB, e.g. `stack = "8MiB"`
 
-=== CASE 310 (1612B) | [E1203] [--json] ===
-{"code":"E1203","retired":false,"rule":"invalid `[run]` or `[gpu]` manifest value (gpu-program.md \"Manifest keys\"); the primary span is the value in `stave.toml`","severity":"error","area":"gpu-program","located":true,"holes":[{"name":"key","kind":"source","choices":[]}],"shapes":[{"case":"","message":"invalid value for `{key}` in `stave.toml`","labels":[{"at":"primary","text":"invalid value"}],"fix":{"description":"write a size as a string of digits and one unit `B`, `KiB`, `MiB`, `GiB`, or `TiB`, e.g. `{key} = \"8MiB\"`","applicability":"placeholder","edits":[]}},{"case":"block","message":"invalid value for `{key}` in `stave.toml`","labels":[{"at":"primary","text":"invalid value"}],"fix":{"description":"write an integer multiple of 32 from 32 to 1024, e.g. `block = 256`","applicability":"placeholder","edits":[]}},{"case":"heap-max","message":"invalid value for `{key}` in `stave.toml`","labels":[{"at":"primary","text":"invalid value"}],"fix":{"description":"write a size of at least 64MiB or a percentage from 1 to 100, e.g. `heap_max = \"40GiB\"` or `heap_max = \"90%\"`","applicability":"placeholder","edits":[]}},{"case":"poll","message":"invalid value for `{key}` in `stave.toml`","labels":[{"at":"primary","text":"invalid value"}],"fix":{"description":"write `poll = \"adaptive\"` or `poll = \"busy\"`","applicability":"placeholder","edits":[]}},{"case":"stack","message":"invalid value for `{key}` in `stave.toml`","labels":[{"at":"primary","text":"invalid value"}],"fix":{"description":"write a size of at least 4KiB, e.g. `stack = \"8MiB\"`","applicability":"placeholder","edits":[]}}]}
+case wasm-pages
+  message: invalid value for `<key>` in `stave.toml`
+  label at primary: invalid value
+  fix (placeholder): write an integer from 1 to 65536, with `initial_pages` at most `max_pages`, e.g. `<key> = 16`
+
+=== CASE 310 (1926B) | [E1203] [--json] ===
+{"code":"E1203","retired":false,"rule":"invalid `[run]`, `[gpu]`, or `[wasm]` manifest value (gpu-program.md \"Manifest keys\"; `[wasm]` page counts are integers 1 to 65536, `initial_pages` at most `max_pages`); the primary span is the value in `stave.toml`","severity":"error","area":"gpu-program","located":true,"holes":[{"name":"key","kind":"source","choices":[]}],"shapes":[{"case":"","message":"invalid value for `{key}` in `stave.toml`","labels":[{"at":"primary","text":"invalid value"}],"fix":{"description":"write `{key}` in the form its table takes","applicability":"placeholder","edits":[]}},{"case":"block","message":"invalid value for `{key}` in `stave.toml`","labels":[{"at":"primary","text":"invalid value"}],"fix":{"description":"write an integer multiple of 32 from 32 to 1024, e.g. `block = 256`","applicability":"placeholder","edits":[]}},{"case":"heap-max","message":"invalid value for `{key}` in `stave.toml`","labels":[{"at":"primary","text":"invalid value"}],"fix":{"description":"write a size of at least 64MiB or a percentage from 1 to 100, e.g. `heap_max = \"40GiB\"` or `heap_max = \"90%\"`","applicability":"placeholder","edits":[]}},{"case":"poll","message":"invalid value for `{key}` in `stave.toml`","labels":[{"at":"primary","text":"invalid value"}],"fix":{"description":"write `poll = \"adaptive\"` or `poll = \"busy\"`","applicability":"placeholder","edits":[]}},{"case":"stack","message":"invalid value for `{key}` in `stave.toml`","labels":[{"at":"primary","text":"invalid value"}],"fix":{"description":"write a size of at least 4KiB, e.g. `stack = \"8MiB\"`","applicability":"placeholder","edits":[]}},{"case":"wasm-pages","message":"invalid value for `{key}` in `stave.toml`","labels":[{"at":"primary","text":"invalid value"}],"fix":{"description":"write an integer from 1 to 65536, with `initial_pages` at most `max_pages`, e.g. `{key} = 16`","applicability":"placeholder","edits":[]}}]}
 
 === CASE 311 (593B) | [E1204] ===
 E1204: error (gpu-program)

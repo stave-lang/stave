@@ -2538,11 +2538,11 @@ fix = { description = "launch with a block size that is a multiple of 32 and div
 code = "E1203"
 severity = "error"
 area = "gpu-program"
-rule = "invalid `[run]` or `[gpu]` manifest value (gpu-program.md \"Manifest keys\"); the primary span is the value in `stave.toml`"
+rule = "invalid `[run]`, `[gpu]`, or `[wasm]` manifest value (gpu-program.md \"Manifest keys\"; `[wasm]` page counts are integers 1 to 65536, `initial_pages` at most `max_pages`); the primary span is the value in `stave.toml`"
 holes = { key = "source" }
 message = "invalid value for `{key}` in `stave.toml`"
 labels = [{ at = "primary", text = "invalid value" }]
-fix = { description = "write a size as a string of digits and one unit `B`, `KiB`, `MiB`, `GiB`, or `TiB`, e.g. `{key} = \"8MiB\"`" }
+fix = { description = "write `{key}` in the form its table takes" }
 
 [diag.cases.stack]
 fix = { description = "write a size of at least 4KiB, e.g. `stack = \"8MiB\"`" }
@@ -2555,6 +2555,9 @@ fix = { description = "write an integer multiple of 32 from 32 to 1024, e.g. `bl
 
 [diag.cases.poll]
 fix = { description = "write `poll = \"adaptive\"` or `poll = \"busy\"`" }
+
+[diag.cases.wasm-pages]
+fix = { description = "write an integer from 1 to 65536, with `initial_pages` at most `max_pages`, e.g. `{key} = 16`" }
 
 [[diag]]
 code = "E1204"
