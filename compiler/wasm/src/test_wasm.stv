@@ -1608,6 +1608,33 @@ test fn half_lane_refusal_names_the_fn_the_op_is_in() {
     debug.assert(simd.half_lane_refusal(&ld3.m).len() == 0, "moved lanes: no refusal");
 }
 
+// An op inlined from another fn keeps its site row, whose fn is that other fn: the refusal names
+// it, not the fn the op now sits in.
+test fn half_lane_refusal_names_the_site_fn_of_inlined_code() {
+    let src = half_lane_module(&["  %5 = vec.add t3 %3 %3 !0", "  vec.store () %2 0 %5"]);
+    let mut moved = vec.Vec::<u8>.new();
+    let at = mem.str_bytes("3 14 app.h");
+    let s = src.as_slice();
+    let mut i: usize = 0;
+    while i < s.len() {
+        if i + at.len() <= s.len() && s[i..i + at.len()].eq(at) {
+            moved.extend_from_slice(mem.str_bytes("3 14 app.inner"));
+            i = i + at.len();
+        } else {
+            moved.push(s[i]);
+            i = i + 1;
+        }
+    }
+    let ld = read.read(moved.as_slice());
+    debug.assert(ld.ok(), "test IR loads");
+    let e = simd.half_lane_refusal(&ld.m);
+    debug.assert(has_bytes(e.as_slice(), mem.str_bytes("src/half.stv:3:14: in app.inner: f16/bf16 lanes")), "the site row's fn");
+    for target in [7u32, 8u32] {
+        let ce = emit_err_src(moved.as_slice(), target);
+        debug.assert(has_bytes(ce.as_slice(), mem.str_bytes("src/half.stv:3:14: in app.inner: f16/bf16 lanes")), "codegen names the site row's fn too");
+    }
+}
+
 // A cast to its own type copies the bits (no NaN is quieted or canonicalized): the same code as a bitcast.
 test fn half_lane_cast_to_own_type_is_a_bit_copy() {
     let round = half_lane_module(&["  %5 = vec.cast.round t3 %3", "  vec.store () %2 0 %5"]);
