@@ -1,0 +1,91 @@
+//~ CHECK-ONLY
+// A struct literal in a const-expr inside a written type whose head builds nothing is E0201
+// `not-value` at its chain, as in a body: a method named through its type or its trait, a
+// module, a built-in type name, a type or const param, and `Self` of an impl of an enum or a
+// scalar or of a trait. `Self` of an impl of a struct builds its self type; a field it lacks is
+// E0208 as for the struct's name.
+import std.vec;
+
+struct P {
+    a: usize,
+}
+
+enum E {
+    V { x: usize },
+    U(usize),
+    Z,
+}
+
+struct W {
+    a: usize,
+    e: E,
+}
+
+impl P {
+    fn m() -> usize {
+        return 1;
+    }
+
+    fn missing(x: [u8; Self.{}.a]) {} //~ ERROR E0208
+
+    fn unknown(x: [u8; Self.{ a: 1, b: 2 }.a]) {} //~ ERROR E0208
+
+    fn local() {
+        let c: [u8; Self.{ a: 1 }.c] = [0u8; 1]; //~ ERROR E0208
+    }
+}
+
+trait Tr {
+    fn tm() -> usize;
+}
+
+impl Tr for P {
+    fn tm() -> usize {
+        return 2;
+    }
+}
+
+trait Ts {
+    fn s(x: [u8; Self.{ a: 1 }.a]); //~ ERROR E0201
+}
+
+trait Tu {
+    fn u(self) -> usize;
+}
+
+impl Tu for u16 {
+    fn u(self) -> usize {
+        let a: [u8; Self.{ x: 2 }.x] = [0u8; 2]; //~ ERROR E0201
+        return 1;
+    }
+}
+
+impl E {
+    fn record(x: [u8; Self.{ x: 2 }.x]) {} //~ ERROR E0201
+
+    fn unit(x: [u8; W.{ a: 1, e: Self.Z.{} }.a]) {} //~ ERROR E0201
+
+    fn tuple(x: [u8; W.{ a: 1, e: Self.U.{ x: 1 } }.a]) {} //~ ERROR E0201
+
+    fn variant_field(x: [u8; Self.V.{ x: 2 }.x]) {} //~ ERROR E0208
+}
+
+type Method = [u8; P.m.{ a: 1 }.a]; //~ ERROR E0201
+type TraitMethod = [u8; Tr.tm.{ a: 1 }.a]; //~ ERROR E0201
+type TypeTraitMethod = [u8; P.tm.{ a: 1 }.a]; //~ ERROR E0201
+type Module = [u8; vec.{ a: 1 }.a]; //~ ERROR E0201
+type Builtin = [u8; u8.{ a: 1 }.a]; //~ ERROR E0201
+
+fn type_param<T>(x: [u8; T.{ a: 1 }.a]) {} //~ ERROR E0201
+
+fn const_param<const N: usize>(x: [u8; N.{ a: 1 }.a]) {} //~ ERROR E0201
+
+fn uses(a: Method, b: Module) {}
+
+fn main() -> i32 {
+    let b1 = P.m.{ a: 1 }.a; //~ ERROR E0201
+    let b2 = Tr.tm.{ a: 1 }.a; //~ ERROR E0201
+    let b3 = P.tm.{ a: 1 }.a; //~ ERROR E0201
+    let b4 = vec.{ a: 1 }.a; //~ ERROR E0201
+    return 0;
+}

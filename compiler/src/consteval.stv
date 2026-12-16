@@ -611,6 +611,9 @@ pub const EV_NO_FIELD: u8 = 29;
 pub const EV_MISSING_FIELD: u8 = 30;
 // E0201 case `not-value`: a struct literal of a name with no fields of its own, at its chain.
 pub const EV_NOT_VALUE: u8 = 31;
+// E0201 case `type-args`: a path segment given another number of generic arguments than it
+// takes, at the arguments (none written: at the segment); `ty` the number taken, `x` given.
+pub const EV_TYPE_ARGS: u8 = 32;
 
 pub const EM_OK: u8 = 0;
 pub const EM_NOT_FOUND: u8 = 1;
@@ -910,7 +913,7 @@ pub const W_OUTSIDE: u32 = 3;
 // A code whose report a later evaluation of the same row repeats (a type lowered again, a body
 // checked again): reported once per span.
 pub fn from_lowering(c: u8) -> bool {
-    return c == EV_SHIFT || c == EV_ALIGN_POWER || c == EV_ALIGN_MAX || c == EV_NOT_TYPE || c == EV_NOT_TRAIT || c == EV_MALFORMED || c == EV_DUP_FIELD || c == EV_PRIVATE || c == EV_CONST_ARG || c == EV_FORM || c == EV_DEPTH || c == EV_GENERIC || c == EV_NEVER || c == EV_EMBED || c == EV_NO_FIELD || c == EV_MISSING_FIELD || c == EV_NOT_VALUE || is_vec_spelling(c);
+    return c == EV_SHIFT || c == EV_ALIGN_POWER || c == EV_ALIGN_MAX || c == EV_NOT_TYPE || c == EV_NOT_TRAIT || c == EV_MALFORMED || c == EV_DUP_FIELD || c == EV_PRIVATE || c == EV_CONST_ARG || c == EV_FORM || c == EV_DEPTH || c == EV_GENERIC || c == EV_NEVER || c == EV_EMBED || c == EV_NO_FIELD || c == EV_MISSING_FIELD || c == EV_NOT_VALUE || c == EV_TYPE_ARGS || is_vec_spelling(c);
 }
 
 // Whether c is an E0609 row (`EV_VEC_*`).
@@ -1648,6 +1651,23 @@ struct Ev {
     ctor_inf_p: u32,
     ctor_inf_kid: u32,
     ctor_inf_step_lo: u32,
+    // Struct literals and variant calls whose generic arguments their fields decide: the step
+    // that builds it (`SK_STRUCT` or `SK_VARIANT`, `li_a` and `li_c` as there), the struct or enum,
+    // the first field row of its variant, its `s_kids` start and count, the steps its postfix
+    // planned before it (start, count), and where that planning resumes (token, kid index).
+    // `li_open`: the one planned last, its frame not pushed yet.
+    li_kind: vec.Vec<u8>,
+    li_a: vec.Vec<u32>,
+    li_c: vec.Vec<u32>,
+    li_adt: vec.Vec<u32>,
+    li_flo: vec.Vec<u32>,
+    li_klo: vec.Vec<u32>,
+    li_n: vec.Vec<u32>,
+    li_step_lo: vec.Vec<u32>,
+    li_steps: vec.Vec<u32>,
+    li_p: vec.Vec<u32>,
+    li_kid: vec.Vec<u32>,
+    li_open: u32,
     // Bound const-ctor parameters (`Param` node in `it` -> `(ty, ValId)`).
     p_node: vec.Vec<u32>,
     p_ty: vec.Vec<u32>,
@@ -1715,6 +1735,7 @@ const ACC_TUPLE: u64 = 0xfffe_0000_0000_0002;
 const ACC_POST_HEAD: u64 = 0xfffe_0000_0000_0004;
 const ACC_POST_SUBS: u64 = 0xfffe_0000_0000_0005;
 const ACC_POST_CTOR: u64 = 0xfffe_0000_0000_0006;
+const ACC_POST_LIT: u64 = 0xfffe_0000_0000_0007;
 
 const SM_NORMAL: u8 = 0;
 const SM_DECIDE_ONLY: u8 = 1;
@@ -1767,6 +1788,18 @@ fn new_ev(it: u32, base: usize, lo: usize, g: usize, a: u32, depth0: usize) -> E
         ctor_inf_p: 0,
         ctor_inf_kid: 0,
         ctor_inf_step_lo: 0,
+        li_kind: vec.Vec::<u8>.new(),
+        li_a: vec.Vec::<u32>.new(),
+        li_c: vec.Vec::<u32>.new(),
+        li_adt: vec.Vec::<u32>.new(),
+        li_flo: vec.Vec::<u32>.new(),
+        li_klo: vec.Vec::<u32>.new(),
+        li_n: vec.Vec::<u32>.new(),
+        li_step_lo: vec.Vec::<u32>.new(),
+        li_steps: vec.Vec::<u32>.new(),
+        li_p: vec.Vec::<u32>.new(),
+        li_kid: vec.Vec::<u32>.new(),
+        li_open: NONE,
         p_node: vec.Vec::<u32>.new(),
         p_ty: vec.Vec::<u32>.new(),
         p_val: vec.Vec::<u32>.new(),
@@ -1822,6 +1855,18 @@ fn reset_ev(ev: &mut Ev, rep0: usize, dfr0: Defer) {
     ev.ctor_inf_p = 0;
     ev.ctor_inf_kid = 0;
     ev.ctor_inf_step_lo = 0;
+    ev.li_kind.clear();
+    ev.li_a.clear();
+    ev.li_c.clear();
+    ev.li_adt.clear();
+    ev.li_flo.clear();
+    ev.li_klo.clear();
+    ev.li_n.clear();
+    ev.li_step_lo.clear();
+    ev.li_steps.clear();
+    ev.li_p.clear();
+    ev.li_kid.clear();
+    ev.li_open = NONE;
     ev.ctor_row = 0;
     ev.ctor_step = 0;
     ev.ctor_cur = NONE;
@@ -2000,6 +2045,23 @@ impl Ev {
         self.sub_want.push(want);
         self.sub_size_ty.push(NONE);
         self.sub_mode.push(mode);
+    }
+
+    // Opens a record (`li_*`) of a literal whose fields decide its generic arguments; the
+    // postfix planning it sets where to resume.
+    fn open_li(&mut self, kind: u8, a: u32, c: u32, adt: u32, flo: u32, klo: u32, n: u32) {
+        self.li_open = self.li_kind.len() as% u32;
+        self.li_kind.push(kind);
+        self.li_a.push(a);
+        self.li_c.push(c);
+        self.li_adt.push(adt);
+        self.li_flo.push(flo);
+        self.li_klo.push(klo);
+        self.li_n.push(n);
+        self.li_step_lo.push(0);
+        self.li_steps.push(0);
+        self.li_p.push(0);
+        self.li_kid.push(0);
     }
 
     fn find_param(&self, local_node: u32) -> u32 {
@@ -3384,11 +3446,16 @@ fn adt_args_from(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Intern
     let ghi = cx.gens.lo.as_slice()[d as usize + 1];
     let count = (ghi - glo) as usize;
     if count == 0 { return true; }
+    // written arguments decide, the wanted type only those not written or holding a param (a
+    // generic ctor's body, the param its instance's argument)
+    if concrete_ce_gargs(cx, tree, t, nm, set, cut, ds, ce, it, sc, d, count, targs, out) { return true; }
+    if ce.pend { return false; }
+    out.clear();
     if want != NONE && want != types.ERR && cx.tab.tag_of(want) == types.TK_ADT && cx.tab.a_of(want) == d {
         out.extend_from_slice(cx.tab.x(want));
         return out.len() == 3 * count;
     }
-    return concrete_ce_gargs(cx, tree, t, nm, set, cut, ds, ce, it, sc, d, count, targs, out);
+    return false;
 }
 
 // How `alias_adt_args` ends: a struct or enum, arguments not decided yet, a type that is no
@@ -3400,7 +3467,7 @@ const AA_NOT_ADT: u8 = 2;
 const AA_FAIL: u8 = 3;
 
 // Resolves type alias `d` to `(underlying adt decl, out = adt gargs)` or `(NONE, how it ended)`.
-fn alias_adt_args(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ce: &mut CeCache, it: u32, sc: Scope, d: u32, want: u32, targs: u32, out: &mut vec.Vec<u32>) -> (u32, u8) {
+fn alias_adt_args(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ce: &mut CeCache, it: u32, sc: Scope, d: u32, targs: u32, out: &mut vec.Vec<u32>) -> (u32, u8) {
     out.clear();
     if (d as usize) >= cx.ty.len() || !cx.ready.as_slice()[d as usize] { return (NONE, AA_FAIL); }
     let target = cx.ty.as_slice()[d as usize];
@@ -3422,12 +3489,6 @@ fn alias_adt_args(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Inter
         if cx.tab.tag_of(sub) != types.TK_ADT { return (NONE, if has_error(&cx.tab, sub) then AA_FAIL else AA_NOT_ADT); }
         out.extend_from_slice(cx.tab.x(sub));
         return (cx.tab.a_of(sub), AA_FOUND);
-    }
-    if cx.tab.tag_of(target) != types.TK_ADT { return (NONE, AA_OPEN); }
-    let def = cx.tab.a_of(target);
-    if !ce.pend && want != NONE && want != types.ERR && cx.tab.tag_of(want) == types.TK_ADT && cx.tab.a_of(want) == def {
-        out.extend_from_slice(cx.tab.x(want));
-        return (def, AA_FOUND);
     }
     return (NONE, AA_OPEN);
 }
@@ -3453,6 +3514,28 @@ fn alias_enum_variant(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
     }
     if adt_d == NONE || ds.kind.as_slice()[adt_d as usize] != decls.DK_ENUM { return NONE; }
     return ds.member_kind(adt_d, vname, decls.DK_VARIANT);
+}
+
+// Whether the fields of a literal decide every generic param of struct or enum adt_d: each a
+// type param that is the whole type of one of its n fields (field rows from flo, the fields in
+// `s_kids` order: by position, else their indices in `s_flds` from klo).
+fn fields_decide(cx: &Cx, ev: &Ev, adt_d: u32, flo: usize, klo: usize, n: usize, by_pos: bool) -> bool {
+    let glo = cx.gens.lo.as_slice()[adt_d as usize] as usize;
+    let ng = cx.gens.lo.as_slice()[adt_d as usize + 1] as usize - glo;
+    for i in 0..ng {
+        if cx.gens.is_const.as_slice()[glo + i] { return false; }
+        let mut found = false;
+        for q in 0..n {
+            let fi = if by_pos then q else ev.s_flds.as_slice()[klo + q] as usize;
+            let raw = cx.fld_ty.as_slice()[flo + fi];
+            if raw != types.ERR && cx.tab.tag_of(raw) == types.TK_PARAM && cx.tab.a_of(raw) as usize == i {
+                found = true;
+                break;
+            }
+        }
+        if !found { return false; }
+    }
+    return true;
 }
 
 fn mk_adt(tab: &mut types.Table, d: u32, gargs: &[u32]) -> u32 {
@@ -3638,10 +3721,12 @@ fn arr_len(tab: &types.Table, t: u32) -> (bool, u64) {
 
 fn plan_head_path(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ce: &mut CeCache, ev: &mut Ev, n: usize, u: u32, want: u32, targs: u32) -> u32 {
     if u == NONE {
-        // a built-in type named alone is no const (an unresolved name has its own error)
+        // a built-in type or `Self` named alone is no const (an unresolved name has its own
+        // error)
         let a = tree.tok.as_slice()[n];
         let s = nm.tok_str.as_slice()[a as usize];
-        if tree.tok_end.as_slice()[n] == a + 1 && s != NONE && ds.is_prim.as_slice()[s as usize] && !cx.uses.unresolved(ev.it, (n - ev.base) as% u32) {
+        let ty_name = (s != NONE && ds.is_prim.as_slice()[s as usize]) || tk(t, a) == terminals.T_KW_SELF_TYPE;
+        if tree.tok_end.as_slice()[n] == a + 1 && ty_name && !cx.uses.unresolved(ev.it, (n - ev.base) as% u32) {
             ev.form(cx, tree, n, W_NON_CONST);
         } else {
             if cx.uses.unresolved(ev.it, (n - ev.base) as% u32) { cx.unres_hit = true; }
@@ -3739,15 +3824,20 @@ fn plan_variant(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interne
     let mut gargs = vec.Vec::<u32>.new();
     let sc = cx.sc;
     let r0 = cx.rep.len();
+    let mut infer = false;
     if alias_d != NONE {
-        let (ad, how) = alias_adt_args(cx, tree, t, nm, set, cut, ds, ce, ev.it, sc, alias_d, want, targs, &mut gargs);
+        let (ad, how) = alias_adt_args(cx, tree, t, nm, set, cut, ds, ce, ev.it, sc, alias_d, targs, &mut gargs);
         if ad != adt_d {
             if how == AA_OPEN || how == AA_FOUND { args_undecided(cx, tree, ce, ev, r0, if from_call then at else unit); } else { ev.fail(CV_FAIL); }
             return NONE;
         }
     } else if !adt_args_from(cx, tree, t, nm, set, cut, ds, ce, ev.it, sc, adt_d, want, targs, &mut gargs) {
-        args_undecided(cx, tree, ce, ev, r0, if from_call then at else unit);
-        return NONE;
+        // arguments neither written nor wanted: a call's fields decide them (`finish_lit_infer`)
+        if !from_call || targs != NONE || ce.pend || !fields_decide(cx, ev, adt_d, flo, 0, fn_, true) {
+            args_undecided(cx, tree, ce, ev, r0, if from_call then at else unit);
+            return NONE;
+        }
+        infer = true;
     }
     let klo = ev.s_kids.len() as% u32;
     for k in 0..fn_ {
@@ -3756,11 +3846,15 @@ fn plan_variant(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interne
             ev.fail(CV_FAIL);
             return NONE;
         }
-        let ft = cx.tab.subst(raw, gargs.as_slice());
+        let ft = if !infer then cx.tab.subst(raw, gargs.as_slice()) else if has_params_or_err(&cx.tab, raw) then NONE else raw;
         let arg_row = ev.base + args[k] as usize;
-        ev.push_sub(arg_row as% u32, ft, SM_NORMAL);
+        if !infer || ft != NONE || cx.tab.tag_of(raw) == types.TK_PARAM { ev.push_sub(arg_row as% u32, ft, SM_NORMAL); }
         ev.s_kids.push((arg_row - ev.lo) as% u32);
         ev.s_flds.push(0);
+    }
+    if infer {
+        ev.open_li(SK_VARIANT, vi, fn_ as% u32, adt_d, flo as% u32, klo, fn_ as% u32);
+        return NONE;
     }
     ev.push_step(SK_VARIANT, vi, klo, fn_ as% u32);
     return mk_adt(&mut cx.tab, adt_d, gargs.as_slice());
@@ -3785,15 +3879,73 @@ fn no_field(cx: &mut Cx, ev: &mut Ev, ty: u32, seg: u32) {
     ev.fail(CV_FAIL);
 }
 
-// A struct literal at chain node at of a name with no fields of its own: an enum, a variant that
-// is not a record, a fn, a const, a static, a trait, or an alias to a type other than a struct.
-// In a written type: E0201 `not-value` at the chain, as in a body.
+// A struct literal at chain node at of a head with no fields of its own (`lit_decl_fieldless`,
+// `lit_type_fieldless`), a built-in type name, a generic param, or a value. In a written type:
+// E0201 `not-value` at the chain, as in a body.
 fn not_value(cx: &mut Cx, tree: &ast.Ast, ev: &mut Ev, at: usize) {
     if cx.type_pos && ev.reports(cx) {
         cx.rep.add(EV_NOT_VALUE, ev.it, tree.tok.as_slice()[at], tree.tok_end.as_slice()[at] - 1, NONE, NONE);
     }
     ev.nrep = true;
     ev.fail(CV_FAIL);
+}
+
+// E0201 `type-args` at tokens lo..hi: a path segment that takes `count` generic arguments given
+// `given`. In a written type it is reported, as in a body (a const value's body check reports it
+// there); the evaluation fails.
+fn type_args(cx: &mut Cx, ev: &mut Ev, lo: u32, hi: u32, count: usize, given: usize) {
+    if cx.type_pos && ev.reports(cx) {
+        cx.rep.add(EV_TYPE_ARGS, ev.it, lo, hi, count as% u32, given as% u32);
+    }
+    ev.nrep = true;
+    ev.fail(CV_FAIL);
+}
+
+// Whether `given` generic arguments (`written` false: none) fit a path segment naming a struct,
+// enum, or type alias with n params of its own: exactly n, or none for a struct or enum (its
+// literal or context decides them). The body check and a const-expr in a written type both ask
+// this.
+pub fn head_args_fit(alias: bool, n: usize, written: bool, given: usize) -> bool {
+    if !written { return !alias || n == 0; }
+    return given == n;
+}
+
+// Whether the generic arguments at `GenericArgs` row targs (NONE: none) fit path segment use u
+// at token seg (`head_args_fit`); else E0201 `type-args` at them (none written: at seg).
+fn seg_args_fit(cx: &mut Cx, tree: &ast.Ast, ds: &decls.Decls, ev: &mut Ev, u: u32, targs: u32, seg: u32) -> bool {
+    if u == NONE || cx.uses.tag.as_slice()[u as usize] != resolve.TAG_DECL { return true; }
+    let d = cx.uses.target.as_slice()[u as usize];
+    let dk = ds.kind.as_slice()[d as usize];
+    if dk != decls.DK_STRUCT && dk != decls.DK_ENUM && dk != decls.DK_TYPE_ALIAS { return true; }
+    let n = (cx.gens.lo.as_slice()[d as usize + 1] - cx.gens.lo.as_slice()[d as usize]) as usize;
+    let given = if targs == NONE then 0usize else tree.kids.row(targs as usize).len();
+    if head_args_fit(dk == decls.DK_TYPE_ALIAS, n, targs != NONE, given) { return true; }
+    if targs == NONE {
+        type_args(cx, ev, seg, seg, n, 0);
+    } else {
+        type_args(cx, ev, tree.tok.as_slice()[targs as usize], tree.tok_end.as_slice()[targs as usize] - 1, n, given);
+    }
+    return false;
+}
+
+// Whether a struct literal of a path naming decl d, no type alias and no erroneous decl, builds
+// nothing: any name but a struct or a record variant (an enum, another variant, a fn, a method,
+// a const, a static, a trait, a module). The body check and a const-expr in a written type both
+// ask this.
+pub fn lit_decl_fieldless(ds: &decls.Decls, d: u32) -> bool {
+    let dk = ds.kind.as_slice()[d as usize];
+    if dk == decls.DK_STRUCT { return false; }
+    if dk == decls.DK_VARIANT { return ds.flags.as_slice()[d as usize] & decls.F_RECORD == 0; }
+    return true;
+}
+
+// Whether a struct literal of a path naming type ty (an alias's target, an impl's `Self`), no
+// error type, builds nothing: any type but a struct (a built-in type, a tuple, an enum, a
+// generic param, a trait's `Self`). The body check and a const-expr in a written type both ask
+// this.
+pub fn lit_type_fieldless(tab: &types.Table, ds: &decls.Decls, ty: u32) -> bool {
+    if tab.tag_of(ty) != types.TK_ADT { return true; }
+    return ds.kind.as_slice()[tab.a_of(ty) as usize] != decls.DK_STRUCT;
 }
 
 fn check_field_vis(cx: &mut Cx, cut: &items.Items, ds: &decls.Decls, ev: &mut Ev, fld_decl: u32, s: u32, at_tok: u32) -> bool {
@@ -3823,11 +3975,20 @@ fn plan_struct(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned
     let sc = cx.sc;
     let r0 = cx.rep.len();
     let mut has_gargs = false;
+    // an erroneous decl has its own error
+    if dk == decls.DK_ERROR {
+        ev.fail(CV_FAIL);
+        return NONE;
+    }
+    if dk != decls.DK_TYPE_ALIAS && lit_decl_fieldless(ds, d) {
+        not_value(cx, tree, ev, at);
+        return NONE;
+    }
     if dk == decls.DK_VARIANT {
         adt_d = ds.parent.as_slice()[d as usize];
         is_enum = true;
         if alias_d != NONE {
-            let (ad, how) = alias_adt_args(cx, tree, t, nm, set, cut, ds, ce, ev.it, sc, alias_d, want, targs, &mut gargs);
+            let (ad, how) = alias_adt_args(cx, tree, t, nm, set, cut, ds, ce, ev.it, sc, alias_d, targs, &mut gargs);
             if ad != adt_d {
                 if how == AA_OPEN || how == AA_FOUND { args_undecided(cx, tree, ce, ev, r0, at); } else { ev.fail(CV_FAIL); }
                 return NONE;
@@ -3835,7 +3996,7 @@ fn plan_struct(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned
             has_gargs = true;
         }
     } else if dk == decls.DK_TYPE_ALIAS {
-        let (ad, how) = alias_adt_args(cx, tree, t, nm, set, cut, ds, ce, ev.it, sc, d, want, targs, &mut gargs);
+        let (ad, how) = alias_adt_args(cx, tree, t, nm, set, cut, ds, ce, ev.it, sc, d, targs, &mut gargs);
         if ad == NONE {
             if how == AA_OPEN {
                 args_undecided(cx, tree, ce, ev, r0, at);
@@ -3852,13 +4013,6 @@ fn plan_struct(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned
             return NONE;
         }
         has_gargs = true;
-    } else if dk != decls.DK_STRUCT {
-        if dk == decls.DK_ENUM || dk == decls.DK_FN || dk == decls.DK_CONST || dk == decls.DK_STATIC || dk == decls.DK_TRAIT {
-            not_value(cx, tree, ev, at);
-        } else {
-            ev.fail(CV_FAIL);
-        }
-        return NONE;
     }
     if adt_d == NONE || (adt_d as usize) >= cx.adt_vlo.len() || cx.adt_vlo.as_slice()[adt_d as usize] == NONE {
         ev.fail(CV_FAIL);
@@ -3878,9 +4032,14 @@ fn plan_struct(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned
     }
     let flo = cx.var_flo.as_slice()[vrow] as usize;
     let fn_ = cx.var_fn.as_slice()[vrow] as usize;
+    // arguments neither written nor wanted: the fields decide them (`finish_lit_infer`)
+    let mut infer = false;
     if !has_gargs && !adt_args_from(cx, tree, t, nm, set, cut, ds, ce, ev.it, sc, adt_d, want, targs, &mut gargs) {
-        args_undecided(cx, tree, ce, ev, r0, at);
-        return NONE;
+        if targs != NONE || ce.pend {
+            args_undecided(cx, tree, ce, ev, r0, at);
+            return NONE;
+        }
+        infer = true;
     }
     let s0 = ev.sub_node.len();
     let es = tree.kids.row(sl);
@@ -3917,7 +4076,7 @@ fn plan_struct(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned
             ev.fail(CV_FAIL);
             return NONE;
         }
-        let ft = cx.tab.subst(raw, gargs.as_slice());
+        let ft = if !infer then cx.tab.subst(raw, gargs.as_slice()) else if has_params_or_err(&cx.tab, raw) then NONE else raw;
         let first_tok = seen_tok.as_slice()[fi as usize];
         if first_tok != NONE {
             if cx.type_pos && ev.reports(cx) {
@@ -3933,7 +4092,9 @@ fn plan_struct(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned
         if !check_field_vis(cx, cut, ds, ev, fdecl, s, name_tok) {
             faulty = true;
         }
-        ev.push_sub(e as% u32, ft, SM_NORMAL);
+        // with arguments to infer, a field whose type holds a param inside is decided once they
+        // are (`finish_lit_infer`)
+        if !infer || ft != NONE || cx.tab.tag_of(raw) == types.TK_PARAM { ev.push_sub(e as% u32, ft, SM_NORMAL); }
         ev.s_kids.push((e - ev.lo) as% u32);
         ev.s_flds.push(fi);
         kept_cnt = kept_cnt + 1;
@@ -3947,6 +4108,10 @@ fn plan_struct(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned
             faulty = true;
         }
     }
+    if faulty && infer {
+        ev.fail(CV_FAIL);
+        return NONE;
+    }
     if faulty {
         if ev.sub_node.len() > s0 {
             ev.post_faulty = true;
@@ -3957,6 +4122,14 @@ fn plan_struct(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned
     }
     let packed_vi = if is_enum then 0x8000_0000u32 | vi else vi;
     let packed_cnt = ((fn_ as% u32) << 16) | kept_cnt;
+    if infer {
+        if !fields_decide(cx, ev, adt_d, flo, klo as usize, kept_cnt as usize, false) {
+            args_undecided(cx, tree, ce, ev, r0, at);
+            return NONE;
+        }
+        ev.open_li(SK_STRUCT, packed_vi, packed_cnt, adt_d, flo as% u32, klo, kept_cnt);
+        return NONE;
+    }
     ev.push_step(SK_STRUCT, packed_vi, klo, packed_cnt);
     return mk_adt(&mut cx.tab, adt_d, gargs.as_slice());
 }
@@ -4101,6 +4274,104 @@ fn finish_ctor_infer(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.In
     return plan_postfix_steps(cx, tree, t, nm, set, cut, ds, ce, ev, g, want, cty, NONE, NONE, resume_p, resume_kid, step_lo, sub_lo);
 }
 
+// The frame a planned postfix's sub-tasks go under and its last word: a generic ctor call or a
+// literal whose arguments they decide (its `li_*` record), else the postfix's type.
+fn post_acc(ev: &mut Ev, fty: u32) -> (u64, u32) {
+    if ev.ctor_inf_m != NONE { return (ACC_POST_CTOR, fty); }
+    if ev.li_open != NONE {
+        let li = ev.li_open;
+        ev.li_open = NONE;
+        return (ACC_POST_LIT, li);
+    }
+    return (ACC_POST_SUBS, fty);
+}
+
+// A literal (record li, postfix row g) whose fields of a param's type are decided: each generic
+// param takes the type of the fields of just that type (`unify`: a literal's type takes another
+// field's), a param left a literal's type is E0202 at it, as in a body. Those fields then coerce
+// to that type, the fields whose type holds a param inside are decided with those arguments, and
+// planning resumes after the literal. The postfix's steps planned before it are repeated after
+// those its fields planned, so its steps stay one range.
+fn finish_lit_infer(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ce: &mut CeCache, ev: &mut Ev, li: usize, g: usize, want: u32) -> (u32, u32, u32) {
+    let sk = ev.li_kind.as_slice()[li];
+    let adt_d = ev.li_adt.as_slice()[li];
+    let flo = ev.li_flo.as_slice()[li] as usize;
+    let klo = ev.li_klo.as_slice()[li] as usize;
+    let n = ev.li_n.as_slice()[li] as usize;
+    let glo = cx.gens.lo.as_slice()[adt_d as usize] as usize;
+    let ng = cx.gens.lo.as_slice()[adt_d as usize + 1] as usize - glo;
+    let mut bind = col.filled(ng, NO_TY);
+    for q in 0..n {
+        let fi = if sk == SK_VARIANT then q else ev.s_flds.as_slice()[klo + q] as usize;
+        let raw = cx.fld_ty.as_slice()[flo + fi];
+        if raw == types.ERR || cx.tab.tag_of(raw) != types.TK_PARAM || cx.tab.a_of(raw) as usize >= ng { continue; }
+        let pi = cx.tab.a_of(raw) as usize;
+        let kc = ev.s_kids.as_slice()[klo + q] as usize;
+        let ty = ev.nty.as_slice()[kc];
+        let b = bind.as_slice()[pi];
+        if b == NO_TY {
+            bind.as_mut_slice()[pi] = ev.resolve(ty);
+            continue;
+        }
+        ev.at = tree.tok_end.as_slice()[ev.lo + kc] - 1;
+        let u = ev.unify(cx, tree, ev.lo + kc, b, ty);
+        if u == NO_TY { return (NONE, 0, 0); }
+        bind.as_mut_slice()[pi] = u;
+    }
+    let mut gargs = vec.Vec::<u32>.with_capacity(3 * ng);
+    for i in 0..ng {
+        let b = ev.resolve(bind.as_slice()[i]);
+        if b == NO_TY {
+            ev.fail(CV_FAIL);
+            return (NONE, 0, 0);
+        }
+        if b & LIT != 0 {
+            ev.no_type(cx, tree, b);
+            return (NONE, 0, 0);
+        }
+        if has_params_or_err(&cx.tab, b as% u32) {
+            ev.fail(CV_FAIL);
+            return (NONE, 0, 0);
+        }
+        gargs.push(types.GA_TYPE);
+        gargs.push(b as% u32);
+        gargs.push(0);
+    }
+    let cty = mk_adt(&mut cx.tab, adt_d, gargs.as_slice());
+    if !check_size(cx, tree, ds, ev, g, cty) { return (NONE, 0, 0); }
+    let sub_lo = ev.sub_node.len() as% u32;
+    for q in 0..n {
+        let fi = if sk == SK_VARIANT then q else ev.s_flds.as_slice()[klo + q] as usize;
+        let raw = cx.fld_ty.as_slice()[flo + fi];
+        if !has_params_or_err(&cx.tab, raw) { continue; }
+        if cx.tab.subst_height(raw, gargs.as_slice()) > types.MAX_HEIGHT {
+            ev.fail(CV_FAIL);
+            return (NONE, 0, 0);
+        }
+        let ft = cx.tab.subst(raw, gargs.as_slice());
+        let kc = ev.s_kids.as_slice()[klo + q] as usize;
+        if cx.tab.tag_of(raw) != types.TK_PARAM {
+            ev.push_sub((ev.lo + kc) as% u32, ft, SM_NORMAL);
+            continue;
+        }
+        ev.at = tree.tok_end.as_slice()[ev.lo + kc] - 1;
+        let ty = ev.nty.as_slice()[kc];
+        if !ev.coerce(cx, tree, ev.lo + kc, ty, ft) { return (NONE, 0, 0); }
+        ev.nty.as_mut_slice()[kc] = ft as u64;
+    }
+    let step_lo = ev.s_kind.len();
+    let s_lo = ev.li_step_lo.as_slice()[li] as usize;
+    for s in s_lo..s_lo + ev.li_steps.as_slice()[li] as usize {
+        let (k, a, b, c, y) = (ev.s_kind.as_slice()[s], ev.s_a.as_slice()[s], ev.s_b.as_slice()[s], ev.s_c.as_slice()[s], ev.s_cty.as_slice()[s]);
+        ev.push_step(k, a, b, c);
+        let last = ev.s_cty.len() - 1;
+        ev.s_cty.as_mut_slice()[last] = y;
+    }
+    ev.push_step(sk, ev.li_a.as_slice()[li], klo as% u32, ev.li_c.as_slice()[li]);
+    let (rp, rkid) = (ev.li_p.as_slice()[li], ev.li_kid.as_slice()[li] as usize);
+    return plan_postfix_steps(cx, tree, t, nm, set, cut, ds, ce, ev, g, want, cty, NONE, NONE, rp, rkid, step_lo, sub_lo);
+}
+
 // Plans all steps and child typing sub-tasks of `K_POSTFIX` (or bare `K_PRIMARY` ident) row `g`.
 // When `head_ty != NONE`, `prim` was a non-ident expression already decided to `head_ty`.
 fn plan_postfix(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ce: &mut CeCache, ev: &mut Ev, g: usize, want: u32, head_ty: u32) -> (u32, u32, u32) {
@@ -4136,11 +4407,32 @@ fn plan_postfix(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interne
             }
             return (NONE, 0, 0);
         }
+        if tk(t, pa) == terminals.T_KW_SELF_TYPE {
+            // `Self` outside an impl or a trait, or of an erroneous self type, has its own error
+            let st = cx.sc.self_ty;
+            if st == NONE || st == types.ERR {
+                ev.fail(CV_FAIL);
+                return (NONE, 0, 0);
+            }
+        }
         path_u = use_at(cx, it, (prim - base) as% u32, t.start.as_slice()[pa as usize]);
         targs = child(tree, base, prim, K_GENERIC_ARGS);
+        if !seg_args_fit(cx, tree, ds, ev, path_u, targs, pa) { return (NONE, 0, 0); }
     }
     let p0 = tree.tok_end.as_slice()[prim];
     return plan_postfix_steps(cx, tree, t, nm, set, cut, ds, ce, ev, g, want, head_ty, path_u, targs, p0, 1, step_lo, sub_lo);
+}
+
+// The literal record `li_open` resumes its postfix's planning at token p, kid index kid, its
+// steps from step_lo; the postfix's sub-tasks from sub_lo are its fields (and what its steps
+// planned before it).
+fn open_li_resume(ev: &mut Ev, p: u32, kid: usize, step_lo: usize, sub_lo: u32) -> (u32, u32, u32) {
+    let li = ev.li_open as usize;
+    ev.li_p.as_mut_slice()[li] = p;
+    ev.li_kid.as_mut_slice()[li] = kid as% u32;
+    ev.li_step_lo.as_mut_slice()[li] = step_lo as% u32;
+    ev.li_steps.as_mut_slice()[li] = (ev.s_kind.len() - step_lo) as% u32;
+    return (NONE, sub_lo, ev.sub_node.len() as% u32);
 }
 
 fn plan_head(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ce: &mut CeCache, ev: &mut Ev, n: usize, u: u32, alias_var: u32, alias_d: u32, want: u32, targs: u32) -> u32 {
@@ -4165,6 +4457,11 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
     let mut alias_d = NONE;
     let mut p = p0;
     let mut kid = kid0;
+    let pa = tree.tok.as_slice()[prim];
+    // a chain whose head is `Self`: the impl's self type (a trait's `Self` there), which also
+    // gives the generic arguments of a variant named through it
+    let self_t = if cur0 == NONE && path_u0 == NONE && kind(tree, prim) == K_PRIMARY && tk(t, pa) == terminals.T_KW_SELF_TYPE then cx.sc.self_ty else NONE;
+    let aw = if self_t != NONE then self_t else want;
     while p < end {
         let tok_k = tk(t, p);
         if tok_k == terminals.T_DOT && p + 1 < end && tk(t, p + 1) == terminals.T_IDENT {
@@ -4176,10 +4473,12 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
                     alias_d = NONE;
                     path_u = u;
                     p = p + 2;
+                    let mut seg_targs = NONE;
                     if p < end && tk(t, p) == terminals.T_COLON_COLON {
                         if is_post && kid < ks.len() && kind(tree, base + ks[kid] as usize) == K_GENERIC_ARGS {
                             let ga = base + ks[kid] as usize;
                             targs = ga as% u32;
+                            seg_targs = targs;
                             p = tree.tok_end.as_slice()[ga];
                             kid = kid + 1;
                         } else {
@@ -4188,6 +4487,7 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
                             return (NONE, 0, 0);
                         }
                     }
+                    if !seg_args_fit(cx, tree, ds, ev, u, seg_targs, seg) { return (NONE, 0, 0); }
                     continue;
                 }
                 if alias_var == NONE && path_u != NONE && cx.uses.tag.as_slice()[path_u as usize] == resolve.TAG_DECL {
@@ -4206,7 +4506,7 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
                 }
             }
             if cur == NONE {
-                cur = plan_head(cx, tree, t, nm, set, cut, ds, ce, ev, prim, path_u, alias_var, alias_d, NONE, targs);
+                cur = plan_head(cx, tree, t, nm, set, cut, ds, ce, ev, prim, path_u, alias_var, alias_d, self_t, targs);
                 path_u = NONE;
                 alias_var = NONE;
                 alias_d = NONE;
@@ -4275,7 +4575,7 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
         }
         if tok_k == terminals.T_DOT && p + 1 < end && tk(t, p + 1) == terminals.T_INT_LIT {
             if cur == NONE {
-                cur = plan_head(cx, tree, t, nm, set, cut, ds, ce, ev, prim, path_u, alias_var, alias_d, NONE, targs);
+                cur = plan_head(cx, tree, t, nm, set, cut, ds, ce, ev, prim, path_u, alias_var, alias_d, self_t, targs);
                 path_u = NONE;
                 alias_var = NONE;
                 alias_d = NONE;
@@ -4392,8 +4692,11 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
             }
             if var_d != NONE {
                 let s0 = ev.sub_node.len();
-                let vt = plan_variant(cx, tree, t, nm, set, cut, ds, ce, ev, var_d, args.as_slice(), want, call_targs, var_ad, g, NONE as usize);
-                if vt == NONE { return (NONE, 0, 0); }
+                let vt = plan_variant(cx, tree, t, nm, set, cut, ds, ce, ev, var_d, args.as_slice(), aw, call_targs, var_ad, g, NONE as usize);
+                if vt == NONE {
+                    if ev.li_open != NONE { return open_li_resume(ev, close + 1, kid, step_lo, sub_lo); }
+                    return (NONE, 0, 0);
+                }
                 if ev.sub_node.len() > s0 {
                     let last_s = ev.sub_node.len() - 1;
                     ev.sub_size_ty.as_mut_slice()[last_s] = vt;
@@ -4415,11 +4718,25 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
             }
             let sl = base + ks[kid] as usize;
             kid = kid + 1;
-            if cur != NONE || (alias_var == NONE && (path_u == NONE || cx.uses.tag.as_slice()[path_u as usize] != resolve.TAG_DECL)) {
+            // `Self.{ .. }`: a literal of the impl's self type. A literal of a value, of `Self`
+            // naming no struct, of a built-in type or fn name, or of a generic param builds
+            // nothing, as in a body; of a run-time value in a type, it is no const-expr.
+            let named = cur == NONE && alias_var == NONE;
+            let self_lit = named && path_u == NONE && self_t != NONE;
+            let pu_local = named && path_u != NONE && cx.uses.tag.as_slice()[path_u as usize] == resolve.TAG_LOCAL;
+            let pu_node = if pu_local then cx.uses.target.as_slice()[path_u as usize] else NONE;
+            let gen_par = pu_local && (kind(tree, base + pu_node as usize) == K_GENERIC_PARAM || ev.find_param(pu_node) != NONE);
+            let ps = nm.tok_str.as_slice()[pa as usize];
+            let builtin_name = named && path_u == NONE && self_t == NONE && tk(t, pa) == terminals.T_IDENT && ps != NONE && ((tree.tok_end.as_slice()[prim] == pa + 1 && ds.is_prim.as_slice()[ps as usize]) || ds.builtin_fn(ps, true));
+            if cur != NONE || (self_lit && lit_type_fieldless(&cx.tab, ds, self_t)) || gen_par || builtin_name {
+                not_value(cx, tree, ev, g);
+                return (NONE, 0, 0);
+            }
+            if !self_lit && alias_var == NONE && (path_u == NONE || cx.uses.tag.as_slice()[path_u as usize] != resolve.TAG_DECL) {
                 ev.form(cx, tree, g, W_NON_CONST);
                 return (NONE, 0, 0);
             }
-            let d = if alias_var != NONE then alias_var else cx.uses.target.as_slice()[path_u as usize];
+            let d = if self_lit then cx.tab.a_of(self_t) else if alias_var != NONE then alias_var else cx.uses.target.as_slice()[path_u as usize];
             let ad = alias_d;
             alias_var = NONE;
             alias_d = NONE;
@@ -4427,8 +4744,9 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
             let lit_targs = targs;
             targs = NONE;
             let s0 = ev.sub_node.len();
-            let st = plan_struct(cx, tree, t, nm, set, cut, ds, ce, ev, d, sl, p, want, lit_targs, ad, g);
+            let st = plan_struct(cx, tree, t, nm, set, cut, ds, ce, ev, d, sl, p, aw, lit_targs, ad, g);
             if st == NONE {
+                if ev.li_open != NONE { return open_li_resume(ev, close + 1, kid, step_lo, sub_lo); }
                 if ev.post_faulty {
                     ev.post_faulty = false;
                     return (NONE, sub_lo, ev.sub_node.len() as% u32);
@@ -4458,7 +4776,7 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
                 return (NONE, 0, 0);
             }
             if cur == NONE {
-                cur = plan_head(cx, tree, t, nm, set, cut, ds, ce, ev, prim, path_u, alias_var, alias_d, NONE, targs);
+                cur = plan_head(cx, tree, t, nm, set, cut, ds, ce, ev, prim, path_u, alias_var, alias_d, self_t, targs);
                 path_u = NONE;
                 alias_var = NONE;
                 alias_d = NONE;
@@ -4494,7 +4812,7 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
         return (NONE, 0, 0);
     }
     if cur == NONE {
-        cur = plan_head(cx, tree, t, nm, set, cut, ds, ce, ev, prim, path_u, alias_var, alias_d, want, targs);
+        cur = plan_head(cx, tree, t, nm, set, cut, ds, ce, ev, prim, path_u, alias_var, alias_d, aw, targs);
         if cur == NONE { return (NONE, 0, 0); }
     }
     let step_cnt = ev.s_kind.len() - step_lo;
@@ -4969,7 +5287,8 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
             if k == K_POSTFIX {
                 let head = base + ks[0] as usize;
                 let ha = tree.tok.as_slice()[head];
-                if kind(tree, head) == K_PRIMARY && tk(t, ha) == terminals.T_IDENT && is_layout_fn(nm, name_of(nm, ha)) {
+                // `size_of::<T>()`; a struct literal of the built-in fn is planned as any
+                if kind(tree, head) == K_PRIMARY && tk(t, ha) == terminals.T_IDENT && is_layout_fn(nm, name_of(nm, ha)) && tk(t, tree.tok_end.as_slice()[head]) != terminals.T_DOT_L_BRACE {
                     let (ulo, uhi) = cx.uses.range(it, (head - base) as% u32);
                     if ulo == uhi {
                         let ga = child(tree, base, head, K_GENERIC_ARGS);
@@ -5097,7 +5416,7 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
                         continue;
                     }
                 }
-                if kind(tree, head) == K_PRIMARY && tk(t, ha) == terminals.T_IDENT {
+                if kind(tree, head) == K_PRIMARY && (tk(t, ha) == terminals.T_IDENT || tk(t, ha) == terminals.T_KW_SELF_TYPE) {
                     let (fty, slo, shi) = plan_postfix(cx, tree, t, nm, set, cut, ds, ce, ev, cur, hint, NONE);
                     if ev.out != CV_OK { continue; }
                     if slo == shi {
@@ -5110,8 +5429,8 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
                         entering = false;
                         continue;
                     }
-                    let facc_k = if ev.ctor_inf_m != NONE then ACC_POST_CTOR else ACC_POST_SUBS;
-                    fr.push_subs(cur, hint, facc_k, slo, shi, fty);
+                    let (facc_k, fin) = post_acc(ev, fty);
+                    fr.push_subs(cur, hint, facc_k, slo, shi, fin);
                     cur = ev.sub_node.as_slice()[slo as usize] as usize;
                     hint = ev.sub_want.as_slice()[slo as usize];
                     continue;
@@ -5214,7 +5533,7 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
                     hint = eh;
                     continue;
                 }
-                if op == terminals.T_IDENT {
+                if op == terminals.T_IDENT || op == terminals.T_KW_SELF_TYPE {
                     let (fty, slo, shi) = plan_postfix(cx, tree, t, nm, set, cut, ds, ce, ev, cur, hint, NONE);
                     if ev.out != CV_OK { continue; }
                     if slo == shi {
@@ -5227,8 +5546,8 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
                         entering = false;
                         continue;
                     }
-                    let facc_k = if ev.ctor_inf_m != NONE then ACC_POST_CTOR else ACC_POST_SUBS;
-                    fr.push_subs(cur, hint, facc_k, slo, shi, fty);
+                    let (facc_k, fin) = post_acc(ev, fty);
+                    fr.push_subs(cur, hint, facc_k, slo, shi, fin);
                     cur = ev.sub_node.as_slice()[slo as usize] as usize;
                     hint = ev.sub_want.as_slice()[slo as usize];
                     continue;
@@ -5293,7 +5612,7 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
             entering = true;
             continue;
         }
-        if facc == ACC_POST_CTOR {
+        if facc == ACC_POST_CTOR || facc == ACC_POST_LIT {
             let slo = fr.s_lo.as_slice()[f];
             let shi = fr.s_hi.as_slice()[f];
             let idx = slo + kk as% u32 - 1;
@@ -5303,6 +5622,11 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
             if swant != NONE {
                 if !ev.coerce(cx, tree, snode, ret, swant) { return NO_TY; }
                 ev.nty.as_mut_slice()[snode - ev.lo] = swant as u64;
+            } else if facc == ACC_POST_LIT {
+                // a literal's field whose type holds a param keeps its type open (a literal's)
+                // until the fields decide the arguments
+                let r = ev.resolve(ret);
+                ev.nty.as_mut_slice()[snode - ev.lo] = r;
             } else {
                 let ft = ev.force(cx, tree, ret);
                 if ft == NONE { return NO_TY; }
@@ -5315,8 +5639,9 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
                 entering = true;
                 continue;
             }
+            let li = fr.fin_ty.as_slice()[f] as usize;
             fr.pop(f);
-            let (fty2, slo2, shi2) = finish_ctor_infer(cx, tree, t, nm, set, cut, ds, ce, ev, fnode, fh);
+            let (fty2, slo2, shi2) = if facc == ACC_POST_LIT then finish_lit_infer(cx, tree, t, nm, set, cut, ds, ce, ev, li, fnode, fh) else finish_ctor_infer(cx, tree, t, nm, set, cut, ds, ce, ev, fnode, fh);
             if ev.out != CV_OK { return NO_TY; }
             if slo2 == shi2 {
                 if fty2 == NONE {
@@ -5327,7 +5652,8 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
                 ev.nty.as_mut_slice()[fnode - ev.lo] = ret;
                 continue;
             }
-            fr.push_subs(fnode, fh, ACC_POST_SUBS, slo2, shi2, fty2);
+            let (facc2, fin2) = post_acc(ev, fty2);
+            fr.push_subs(fnode, fh, facc2, slo2, shi2, fin2);
             cur = ev.sub_node.as_slice()[slo2 as usize] as usize;
             hint = ev.sub_want.as_slice()[slo2 as usize];
             entering = true;
