@@ -226,11 +226,22 @@ EOF
 "$BETOOL" wasm "$OUT/prog.ir" -o "$OUT/prog-betool.wasm"
 
 # 1b. Conformance run cases named `run_wasm_*.stv`: built for `wasm32+simd128` (debug and
-# `--release`) into `conf/`, then validated and run (`_start` must return without a trap).
+# `--release`) into `conf/`, then validated and run (`_start` must return without a trap). On wasm32
+# the gate sees only a trap: stdout goes nowhere and `_start` drops main's return value (the native
+# conformance run checks both). So such a case checks itself with `debug.assert`, and its `main`
+# returns nothing or only `return 0;`; the gate refuses a case that does not.
 mkdir -p "$OUT/conf"
 for c in "$ROOT"/tests/conformance/*/run_wasm_*.stv; do
   [ -f "$c" ] || continue
   n=$(basename "$c" .stv)
+  if ! grep -q 'debug\.assert' "$c"; then
+    echo "wasm-gate: $c: a run_wasm case checks itself with debug.assert (wasm32 shows no stdout)" >&2
+    exit 1
+  fi
+  if ! awk '/^fn main\(/ { m = 1 } m && /return/ && !/return( 0)?;/ { bad = 1 } m && /^}/ { m = 0 } END { exit bad }' "$c"; then
+    echo "wasm-gate: $c: main returns a value other than 0, which wasm32 drops unseen" >&2
+    exit 1
+  fi
   "$S1" build "$c" --target wasm32+simd128 -o "$OUT/conf/$n-dbg.wasm"
   "$S1" build "$c" --release --target wasm32+simd128 -o "$OUT/conf/$n-rel.wasm"
 done
@@ -608,8 +619,13 @@ let passed = 0;
 
 function loadWasm(name) {
   const bytes = fs.readFileSync(`${dir}/${name}`);
+  let mod;
+  try {
+    mod = new WebAssembly.Module(bytes);
+  } catch (e) {
+    assert.fail(`${name}: invalid module: ${e.message}`);
+  }
   assert.equal(WebAssembly.validate(bytes), true, `${name}: WebAssembly.validate failed`);
-  const mod = new WebAssembly.Module(bytes);
   assert.equal(WebAssembly.Module.imports(mod).length, 0, `${name}: expected 0 host imports`);
   return mod;
 }

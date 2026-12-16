@@ -303,6 +303,8 @@ pub view struct Cx {
     pub need_fp64: bool,
     pub stack_val: u32,
     pub stack_res_mode: u8,
+    // `out.len()` when the instruction being selected began (`begin_select`).
+    pub sel_at: usize,
     // Reusable iterative work stack for scalar expression tree flattening.
     pk: vec.Vec<u8>,
     pid: vec.Vec<u32>,
@@ -372,6 +374,7 @@ impl Cx {
             need_fp64: false,
             stack_val: NONE,
             stack_res_mode: 0,
+            sel_at: 0,
             pk: vec.Vec::<u8>.new(),
             pid: vec.Vec::<u32>.new(),
             paux: vec.Vec::<u32>.new(),
@@ -393,6 +396,7 @@ impl Cx {
     }
 
     pub fn begin_select(&mut self, res: u32) -> u8 {
+        self.sel_at = self.out.len();
         let prev = self.stack_res_mode;
         if res != NONE && (res as usize) < self.stack_only_res.len() && self.stack_only_res.as_slice()[res as usize] {
             self.stack_res_mode = 2;
@@ -402,6 +406,13 @@ impl Cx {
             self.stack_res_mode = 0;
         }
         return prev;
+    }
+
+    // Takes the vector value handed on the stack to the instruction being selected. By the stack
+    // handoff contract (`cfg.first_direct_pushed_val`) the instruction has emitted nothing yet.
+    pub fn take_handed_vec(&mut self) {
+        if self.out.len() != self.sel_at { self.fail("internal: a vector value handed on the stack is taken after its consumer emitted code"); }
+        self.stack_val = NONE;
     }
 
     pub fn end_select(&mut self, prev: u8) {

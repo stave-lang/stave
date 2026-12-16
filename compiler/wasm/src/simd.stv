@@ -659,7 +659,7 @@ fn push_v128(cx: &mut isel.Cx, o: usize, ty: u32) {
     if okind == model.O_VALUE {
         let v = cx.m.opnd_id.as_slice()[o];
         if v == cx.stack_val {
-            cx.stack_val = NONE;
+            cx.take_handed_vec();
             return;
         }
         let vu = v as usize;
@@ -864,7 +864,7 @@ fn vec_addr32(cx: &mut isel.Cx, o: usize, ty: u32, scratch_off: u32) -> u32 {
         let on_stack = cx.m.opnd_kind.as_slice()[o] == model.O_VALUE && cx.m.opnd_id.as_slice()[o] == cx.stack_val;
         let parked = if on_stack then cx.scratch_v128() else NONE;
         if on_stack {
-            cx.stack_val = NONE;
+            cx.take_handed_vec();
             cx.local_set(parked);
         }
         cx.push_frame_addr32(cx.vec_scratch_off + scratch_off);

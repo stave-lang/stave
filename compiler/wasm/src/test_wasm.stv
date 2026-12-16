@@ -1830,3 +1830,57 @@ test fn name_section_function_names_by_index() {
     debug.assert(p == sec.len(), "exact subsection size");
     debug.assert(seen_use && seen_export && seen_main, "defined fns and export trampoline named");
 }
+
+// The stack handoff contract (`cfg.first_direct_pushed_val`) over vector consumers lowered natively
+// and through memory, each handed a `stack_only` value or a `tee_next` one: i32x4 `+|` and popcount
+// (fallbacks), `as| i16x4` (fallback), u64x2 `<` (xor path), mask not and to_vec, f32x4 neg and
+// copysign, bitcast. Each consumer takes the handed value before it emits anything (else the emit is
+// refused), and every `v128.store` stores a v128.
+test fn simd128_stack_handoff_contract_holds_for_vector_consumers() {
+    let lines = [
+        "type t0 int s 32",
+        "type t1 vec t0 4",
+        "type t2 int u 64",
+        "type t3 vec t2 2",
+        "type t4 mask 64 2",
+        "type t5 float 32",
+        "type t6 vec t5 4",
+        "type t7 int s 16",
+        "type t8 vec t7 4",
+        "fn @0 app.consumers(t1, t1, t3, t6) -> t0 {",
+        "b0(%0: t1, %1: t1, %2: t3, %3: t6):",
+        "  %4 = vec.add.wrap t1 %0 %1",
+        "  %5 = vec.add.sat t1 %4 %1",
+        "  %6 = vec.sub.wrap t1 %5 %0",
+        "  %7 = vec.popcount t1 %6",
+        "  %8 = vec.and t1 %7 %6",
+        "  %9 = vec.cast.sat t8 %8",
+        "  %10 = vec.xor t3 %2 %2",
+        "  %11 = vec.lt t4 %10 %2",
+        "  %12 = mask.not t4 %11",
+        "  %13 = mask.to_vec t3 %12",
+        "  %14 = vec.neg t6 %3",
+        "  %15 = vec.copysign t6 %14 %3",
+        "  %16 = vec.bitcast t1 %15",
+        "  %17 = vec.cast t1 %9",
+        "  %18 = vec.bitcast t1 %13",
+        "  %19 = vec.add.wrap t1 %16 %17",
+        "  %20 = vec.add.wrap t1 %19 %18",
+        "  %21 = vec.add.wrap t1 %20 %8",
+        "  %22 = vec.reduce_add_wrap t0 %21",
+        "  ret %22",
+        "}",
+        "fn @1 app.contract_entry(t0, t0) -> t0 symbol \"contract_entry\" {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = vec.splat t1 %0",
+        "  %3 = vec.splat t1 %1",
+        "  %4 = vec.bitcast t3 %2",
+        "  %5 = vec.bitcast t6 %3",
+        "  %6 = call t0 @0 %2 %3 %4 %5",
+        "  ret %6",
+        "}",
+    ];
+    let wasm = emit_ir_target(&lines, true, 8);
+    assert_valid_local_indices(wasm.as_slice());
+    assert_v128_store_values_are_v128(wasm.as_slice());
+}
