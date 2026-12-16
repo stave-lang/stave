@@ -238,11 +238,12 @@ enum payload `T` has.
   dangle). No effect.
 - **Borrow model**: a write of `dst..dst+n` through the tag `dst` carries (M2); a tagged word the
   range covers or cuts into loses its tag.
-- **Native code.** `std.slice.fill_raw(dst, val, n)` (`pub unsafe`): `[u8].fill` on the range (a
-  128-bit loop, the `needs(avx2)` dispatch from 1 KiB on). A lowered `intrinsic.fill_bytes`
-  requests it. std's `Vec` calls it directly: the pinned seed compiler also builds std, and a
-  seed whose table lacks `fill_bytes` refuses the import (E0805).
-- **IR interpreter.** Runs the intrinsic itself: `n` `u8` stores.
+- **Native code.** `std.slice.fill_raw(dst, val, n)` (`pub unsafe`): the loops `[u8].fill` runs
+  too (a 128-bit loop, the `needs(avx2)` dispatch from 1 KiB on), not `[u8].fill` itself, and
+  nothing it reaches uses `fill_bytes` (a call of the intrinsic there would call `fill_raw`
+  again). A lowered `intrinsic.fill_bytes` requests it. std's `Vec` calls it directly: the pinned
+  seed compiler also builds std, and a seed whose table lacks `fill_bytes` refuses the import
+  (E0805).
 
 **Runtime start and traps** (CPU). The compiler emits two
 C-ABI stubs and three read-only tables per binary, and these intrinsics give their addresses or

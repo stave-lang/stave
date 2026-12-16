@@ -135,7 +135,8 @@ pub fn f32_from_bits(b: u32) -> f32 {
 // ---- all-zero values ----
 
 // The types whose value with every byte 0 is valid (`vec.Vec.zeroed`): every int, float (+0.0),
-// and bool (false). An impl for another type states that all-zero bytes are a valid value of it.
+// bool (false), char (U+0000), and arrays and tuples (up to 4) of such types. An impl for another
+// type states that all-zero bytes are a valid value of it.
 pub unsafe("all-zero bytes are a valid value of the type") trait Zeroable {}
 
 unsafe("all-zero bytes are the u8 0") impl Zeroable for u8 {}
@@ -151,3 +152,9 @@ unsafe("all-zero bytes are the isize 0") impl Zeroable for isize {}
 unsafe("all-zero bytes are the f32 +0.0") impl Zeroable for f32 {}
 unsafe("all-zero bytes are the f64 +0.0") impl Zeroable for f64 {}
 unsafe("the byte 0 is the bool false") impl Zeroable for bool {}
+unsafe("all-zero bytes are the char U+0000, a scalar value") impl Zeroable for char {}
+// Padding bytes need no value, so all-zero bytes make one when the elements' zero bytes do.
+unsafe("every element is all-zero bytes, a valid T (T: Zeroable)") impl<T: Zeroable, const N: usize> Zeroable for [T; N] {}
+unsafe("every field is all-zero bytes, a valid value of its type (each Zeroable); padding needs no value") impl<A: Zeroable, B: Zeroable> Zeroable for (A, B) {}
+unsafe("every field is all-zero bytes, a valid value of its type (each Zeroable); padding needs no value") impl<A: Zeroable, B: Zeroable, C: Zeroable> Zeroable for (A, B, C) {}
+unsafe("every field is all-zero bytes, a valid value of its type (each Zeroable); padding needs no value") impl<A: Zeroable, B: Zeroable, C: Zeroable, D: Zeroable> Zeroable for (A, B, C, D) {}

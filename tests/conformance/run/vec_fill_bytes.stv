@@ -1,5 +1,6 @@
 //~ STDOUT vec_fill_bytes.stdout
-// `Vec.zeroed` (T: mem.Zeroable) gives n all-zero elements; `filled` and `resize` give n copies
+// `Vec.zeroed` (T: mem.Zeroable: scalars, char, and arrays and tuples of them) gives n all-zero
+// elements; `filled` and `resize` give n copies
 // of a value of any Copy type: a 1-byte type by a byte fill, a wider one with padding (P) or of
 // a size that does not divide the copy chunk ([u8; 3]) by copies of the filled prefix. Each size
 // around the 16-byte vector and the element loop bound (0, 1, 15, 16, 17) and one past a page.
@@ -22,9 +23,18 @@ fn zeroed_ok(n: usize) -> bool {
     let c = vec.Vec::<f64>.zeroed(n);
     let d = vec.Vec::<bool>.zeroed(n);
     let e = vec.Vec::<i16>.try_zeroed(n).unwrap();
+    let ch = vec.Vec::<char>.zeroed(n);
+    let ar = vec.Vec::<[u32; 4]>.zeroed(n);
+    let t2 = vec.Vec::<(u32, u8)>.zeroed(n);
+    let t3 = vec.Vec::<([u16; 3], char, i64)>.zeroed(n);
+    let t4 = vec.Vec::<(u8, f32, bool, [(u8, u64); 2])>.zeroed(n);
     if a.len() != n || b.len() != n || c.len() != n || d.len() != n || e.len() != n { return false; }
+    if ch.len() != n || ar.len() != n || t2.len() != n || t3.len() != n || t4.len() != n { return false; }
     for i in 0..n {
         if a[i] != 0 || b[i] != 0 || c[i] != 0.0 || d[i] || e[i] != 0 { return false; }
+        if ch[i] != '\x00' || ar[i][3] != 0 || t2[i].0 != 0 || t2[i].1 != 0 { return false; }
+        if t3[i].0[2] != 0 || t3[i].1 != '\x00' || t3[i].2 != 0 { return false; }
+        if t4[i].0 != 0 || t4[i].1 != 0.0 || t4[i].2 || t4[i].3[1].0 != 0 || t4[i].3[1].1 != 0 { return false; }
     }
     return true;
 }

@@ -413,9 +413,11 @@ impl<T: mem.Zeroable> Vec<T> {
 // Writes n copies of val to the slots p..p+n. A 1-byte T is stored as its byte: no value of it
 // leaves a byte unset (a type with padding or an unused payload byte has another byte beside
 // it). Other T: n <= FILL_LOOP typed writes; else one typed write, then byte copies of the
-// filled prefix (`copy_bytes`, padding included), doubling up to FILL_CHUNK bytes and then of
-// that prefix. Every copy but the last lands at a multiple of the element size, so the bytes
-// repeat val's.
+// filled prefix (`copy_bytes`, padding included), doubling up to a chunk of at most FILL_CHUNK
+// bytes and then of that chunk. Every copy starts at a multiple of the element size and moves
+// whole elements (total, done and the chunk are multiples of it), so the bytes repeat val's.
+// The chunk is a multiple of 16 bytes too when such a multiple of the size fits, so dst and src
+// of the chunk copies share their alignment and a bulk copy can move wide units.
 unsafe("p..p+n are uninitialized slots of one allocation, reached by no other pointer")
 fn fill_slots<T: Copy + view>(p: *mut T, n: usize, val: T) {
     let size = mem.type_size::<T>();
@@ -434,7 +436,12 @@ fn fill_slots<T: Copy + view>(p: *mut T, n: usize, val: T) {
     unsafe("slot 0 is one of the slots (caller)") { p.write(val); }
     let d = p as *mut u8;
     let total = n * size;
-    let cap = if size >= FILL_CHUNK then size else FILL_CHUNK - FILL_CHUNK % size;
+    let mut cap = if size >= FILL_CHUNK then size else FILL_CHUNK - FILL_CHUNK % size;
+    if size < FILL_CHUNK {
+        let low = size & (0 -% size);
+        let unit = if low >= 16 then size else size * (16 / low);
+        if unit <= FILL_CHUNK { cap = FILL_CHUNK - FILL_CHUNK % unit; }
+    }
     let mut done = size;
     while done < total {
         let mut k = if done < cap then done else cap;
