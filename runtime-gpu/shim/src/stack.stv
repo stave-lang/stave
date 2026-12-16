@@ -14,8 +14,9 @@
 // frames of every cubin function the graph does not name: the helpers ptxas adds (such as
 // `__cuda_sm20_div_u64`) and any function whose name did not resolve; with no graph, every frame.
 // A graph function without a frame record has no frame of its own (ptxas inlined or dropped it).
-// The path search has a step budget; past it a component weighs the sum of its frames, which
-// bounds every such path. A recursive call stack repeats functions and is past any static bound.
+// The path search has a step budget per component and one for the whole bound; a component past
+// either weighs the sum of its frames, which bounds every such path. A recursive call stack
+// repeats functions and is past any static bound.
 import image;
 import std.map;
 import std.mem;
@@ -149,13 +150,14 @@ pub fn cubin_frames(elf: &[u8]) -> Result<Frames, string.String> {
     return Result.Ok(f);
 }
 
-// The path search steps of one bound.
-const STEP_BUDGET: u64 = 1 << 20;
+// The path search steps of one component, and of one bound.
+const COMPONENT_STEPS: u64 = 1 << 18;
+const BOUND_STEPS: u64 = 1 << 21;
 
 // The heaviest path that repeats no node and starts at a node below `starts`, over the `m` nodes
 // with weights `w` and edges `adj[adj_lo[i]..adj_lo[i + 1]]` out of node `i`; `None` once
-// `*steps` exceeds the budget.
-fn heaviest_simple_path(m: usize, starts: usize, adj_lo: &[usize], adj: &[usize], w: &[u64], steps: &mut u64) -> Option<u64> {
+// `limit` steps are used up. `*steps` counts them.
+fn heaviest_simple_path(m: usize, starts: usize, adj_lo: &[usize], adj: &[usize], w: &[u64], limit: u64, steps: &mut u64) -> Option<u64> {
     let mut on = vec.Vec::<bool>.with_capacity(m);
     for _i in 0..m {
         on.push(false);
@@ -176,7 +178,7 @@ fn heaviest_simple_path(m: usize, starts: usize, adj_lo: &[usize], adj: &[usize]
             if e < adj_lo[v + 1] {
                 next.as_mut_slice()[top] = e + 1;
                 *steps = *steps + 1;
-                if *steps > STEP_BUDGET { return Option.None; }
+                if *steps > limit { return Option.None; }
                 let u = adj[e];
                 if !on.as_slice()[u] {
                     on.as_mut_slice()[u] = true;
@@ -198,8 +200,9 @@ fn heaviest_simple_path(m: usize, starts: usize, adj_lo: &[usize], adj: &[usize]
 
 // The weight of a path through component `k`, whose names are `n0..n1` with weights `w` (indexed
 // by name). A call stack enters the component once, at one of its entries, and leaves it for
-// good.
-fn component_weight(g: &image.StackGraph, k: usize, n0: usize, n1: usize, w: &[u64], steps: &mut u64) -> u64 {
+// good. The search takes at most `COMPONENT_STEPS` and what is left of `BOUND_STEPS` after
+// `*used` steps; `*used` grows by the steps it takes.
+fn component_weight(g: &image.StackGraph, k: usize, n0: usize, n1: usize, w: &[u64], used: &mut u64) -> u64 {
     let mut sum: u64 = 0;
     for i in n0..n1 {
         sum = sum + w[i];
@@ -238,7 +241,13 @@ fn component_weight(g: &image.StackGraph, k: usize, n0: usize, n1: usize, w: &[u
     }
     let ne = g.entries.as_slice()[k] as usize;
     let starts = if ne == 0 then m else ne;
-    return match heaviest_simple_path(m, starts, adj_lo.as_slice(), adj.as_slice(), &w[n0..n1], steps) {
+    let left = BOUND_STEPS - *used;
+    let limit = if left < COMPONENT_STEPS then left else COMPONENT_STEPS;
+    let mut steps: u64 = 0;
+    let found = heaviest_simple_path(m, starts, adj_lo.as_slice(), adj.as_slice(), &w[n0..n1], limit, &mut steps);
+    let spent = if steps < limit then steps else limit;
+    *used = *used + spent;
+    return match found {
         Option.Some(b) => b,
         Option.None => sum,
     };
@@ -262,7 +271,7 @@ pub fn bound(g: &image.StackGraph, f: &Frames) -> u64 {
     }
     let mut depth = vec.Vec::<u64>.with_capacity(g.components());
     let mut best: u64 = 0;
-    let mut steps: u64 = 0;
+    let mut used: u64 = 0;
     let mut n0: usize = 0;
     let mut e0: usize = 0;
     for k in 0..g.components() {
@@ -273,7 +282,7 @@ pub fn bound(g: &image.StackGraph, f: &Frames) -> u64 {
             let c = depth.as_slice()[g.callees.as_slice()[e] as usize];
             if c > d { d = c; }
         }
-        let t = component_weight(g, k, n0, n1, w.as_slice(), &mut steps) + d;
+        let t = component_weight(g, k, n0, n1, w.as_slice(), &mut used) + d;
         depth.push(t);
         if t > best { best = t; }
         n0 = n1;

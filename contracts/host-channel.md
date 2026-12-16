@@ -186,8 +186,10 @@ once. Closing the sink's handle also clears the sink in the shim.
   `call` through a register is an edge to the shape node of its `.callprototype`, or to every
   shape node when the prototype is not declared in the calling function or no address-taken
   function has its shape; a shape node has an edge to each address-taken function of that shape.
-  The entry stub `__stave_main` is in no shape group: each function that takes its address in its
-  body (the runtime calls it there) has an edge to it. The table holds the strongly connected
+  The entry stub `__stave_main` is in no shape group when a function body names it: each such
+  function (the runtime calls the stub there) has an edge to it. A stub named outside function
+  bodies, such as in a data initializer, is address-taken like any other function and grouped by
+  shape. The table holds the strongly connected
   components, callee first: `u32` names, components, callees, links; per component `u32` name
   end, callee end, link end (cumulative), and entries; the `u32` callee components, each below
   its caller's number; the links, `u32` pairs (caller, callee) of name indices of one component:
@@ -206,7 +208,8 @@ no such record exits 125 (`cannot read stack frame sizes: ...`).
 Without recursion a call stack holds each function at most once, and enters each component once,
 at one of its entries. A component's depth is the heaviest path from an entry over its links
 that repeats no function, plus the deepest of its callee components; the path search has a
-budget of 2^20 steps in all, past which a component weighs the sum of its frames. The bound is
+budget of 2^18 steps per component and 2^21 in all, past which a component weighs the sum of
+its frames. The bound is
 the deepest component plus the frames of every cubin function the graph does not name: the
 helpers ptxas adds, and any function whose name does not resolve, so an image with no graph (or
 with names that miss) gets the sum of all frames. A graph function without a frame record weighs

@@ -62,8 +62,8 @@ The checker computes a stack size for every thread whose calls cannot reach a ca
 - The driver reserves the `gpu-sm86` hardware stack limit for every thread the device can hold
   (about 117,000 on an RTX A6000), whatever the grid: a 40 KB bound takes about 4.7 GB of device
   memory, before the heap is sized from what is left. A bound the device memory cannot hold, or
-  one the driver rejects (512 KiB is rejected on that device), exits 125 at start; so can a smaller one on a device other
-  processes already fill.
+  one the driver rejects (512 KiB is rejected on that device), exits 125 at start; so can a
+  smaller one on a device other processes already fill.
 - `stave test` runs each `test fn` on the default 8 MiB stack and does not read `[run] stack`. With
   `[run] stack = "64MiB"` and `rec fn depth(n: u64) -> u64`, `depth(400000)` runs under `stave run`
   and traps `StackOverflow` in a `test fn`; with `[run] stack = "64KiB"` and `depth(50000)` the

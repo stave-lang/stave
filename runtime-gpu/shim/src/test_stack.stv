@@ -3,6 +3,7 @@
 import image;
 import stack;
 import std.debug;
+import std.map;
 import std.mem as smem;
 import std.string;
 import std.vec;
@@ -181,4 +182,113 @@ test fn unresolved_names_count_every_frame() {
     debug.assert(stack.bound(&other, &f) == 158, "names that resolve to no frame: the sum of all frames");
     let part = graph(&["leaf", "main"], &[1u32, 2], &[0u32, 1], &[0u32], &[0u32, 0], &[0u32, 0], &NO_LINKS);
     debug.assert(stack.bound(&part, &f) == 8 + 100 + 50, "main -> leaf, plus mid, which the graph does not name");
+}
+
+fn add_fn(g: &mut image.StackGraph, f: &mut stack.Frames, name: &str, size: u32) {
+    g.names.push(string.String.from_str(name));
+    let at = f.sizes.len();
+    f.sizes.push(size);
+    let _ = f.by_name.insert(string.String.from_str(name), at);
+}
+
+fn close_component(g: &mut image.StackGraph, entries: u32) {
+    g.name_end.push(g.names.len() as% u32);
+    g.callee_end.push(g.callees.len() as% u32);
+    g.entries.push(entries);
+    g.link_end.push((g.links.len() / 2) as% u32);
+}
+
+// A component of `n` one-byte functions that all call each other, and one function of `iso`
+// bytes that calls none and is called by none. Any function may start a path, and the heaviest
+// path is the larger of `n` and `iso`; finding that out takes more steps than a component's
+// budget once `n` is large.
+fn add_dense(g: &mut image.StackGraph, f: &mut stack.Frames, tag: usize, n: usize, iso: u32) {
+    let base = g.names.len();
+    let x = f"d{tag}x";
+    add_fn(g, f, &x, iso);
+    for i in 0..n {
+        let k = f"d{tag}k{i}";
+        add_fn(g, f, &k, 1);
+    }
+    for i in 0..n {
+        for j in 0..n {
+            if i != j {
+                g.links.push((base + 1 + i) as% u32);
+                g.links.push((base + 1 + j) as% u32);
+            }
+        }
+    }
+    close_component(g, 0);
+}
+
+// The component of `siblings_on_a_false_cycle_are_not_summed`: entered at `top`, whose heaviest
+// path is `top` and the 1700-byte sibling (1710 bytes); the sum of its frames is 4810.
+fn add_siblings(g: &mut image.StackGraph, f: &mut stack.Frames, tag: usize) {
+    let base = g.names.len();
+    let top = f"s{tag}top";
+    add_fn(g, f, &top, 10);
+    let a = f"s{tag}a";
+    add_fn(g, f, &a, 1600);
+    let b = f"s{tag}b";
+    add_fn(g, f, &b, 1700);
+    let c = f"s{tag}c";
+    add_fn(g, f, &c, 1500);
+    for i in 1..4usize {
+        g.links.push(base as% u32);
+        g.links.push((base + i) as% u32);
+        g.links.push((base + i) as% u32);
+        g.links.push(base as% u32);
+    }
+    close_component(g, 1);
+}
+
+fn empty_frames() -> stack.Frames {
+    return stack.Frames.{ by_name: map.HashMap::<string.String, usize>.new(), sizes: vec.Vec::<u32>.new() };
+}
+
+test fn a_component_past_its_step_budget_weighs_the_sum() {
+    // Four mutually calling functions are searched out: the 1000-byte one alone is heaviest.
+    let mut f = empty_frames();
+    let mut g = image.StackGraph.empty();
+    add_dense(&mut g, &mut f, 0, 4, 1000);
+    debug.assert(stack.bound(&g, &f) == 1000, "a small component: the heaviest path");
+    // Ten take more steps than the budget allows: the sum, 1000 + 10.
+    let mut f2 = empty_frames();
+    let mut g2 = image.StackGraph.empty();
+    add_dense(&mut g2, &mut f2, 0, 10, 1000);
+    debug.assert(stack.bound(&g2, &f2) == 1010, "a component past the budget: the sum of its frames");
+}
+
+test fn each_component_has_its_own_step_budget() {
+    // A dense component that runs out of steps does not send a later (or an earlier) one to its sum.
+    let mut f = empty_frames();
+    let mut g = image.StackGraph.empty();
+    add_dense(&mut g, &mut f, 0, 10, 1000);
+    add_siblings(&mut g, &mut f, 0);
+    debug.assert(stack.bound(&g, &f) == 1710, "dense first: the siblings keep their path rule");
+    let mut f2 = empty_frames();
+    let mut g2 = image.StackGraph.empty();
+    add_siblings(&mut g2, &mut f2, 0);
+    add_dense(&mut g2, &mut f2, 0, 10, 1000);
+    debug.assert(stack.bound(&g2, &f2) == 1710, "dense last: the siblings keep their path rule");
+}
+
+test fn the_step_budget_of_a_bound_is_finite() {
+    // Components that each run out of steps use up the bound's budget; a component after them
+    // weighs the sum of its frames, 4810.
+    let mut f = empty_frames();
+    let mut g = image.StackGraph.empty();
+    for t in 0..32usize {
+        add_dense(&mut g, &mut f, t, 10, 1000);
+    }
+    add_siblings(&mut g, &mut f, 0);
+    debug.assert(stack.bound(&g, &f) == 4810, "after the budget: the sum");
+    // A few of them leave room for the next one.
+    let mut f2 = empty_frames();
+    let mut g2 = image.StackGraph.empty();
+    for t in 0..4usize {
+        add_dense(&mut g2, &mut f2, t, 10, 1000);
+    }
+    add_siblings(&mut g2, &mut f2, 0);
+    debug.assert(stack.bound(&g2, &f2) == 1710, "within the budget: the path rule");
 }

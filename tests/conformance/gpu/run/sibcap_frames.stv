@@ -1,0 +1,698 @@
+//~ TARGET gpu-sm86
+//~ STDOUT sibcap_frames.stdout
+// `sibling_frames` plus a call from `s0` to `dense`. `dense` calls eight small fns through an array
+// of `fn(u64, u64) -> u64`; each of them calls a hook of type `fn(usize, usize) -> usize`, which
+// has the same PTX shape. The call graph then has a small dense component whose path search runs
+// out of its step budget (that component weighs the sum of its frames), and a later component,
+// `drive` and the 40 siblings, whose path search is cheap and must still weigh the heaviest path:
+// a step budget shared by all components would send the siblings to their sum, a bound the
+// driver rejects.
+import std.io;
+import std.vec;
+
+view struct Hk2 {
+    f: fn(usize, usize) -> usize,
+}
+
+view struct Op2 {
+    f: fn(u64, u64) -> u64,
+}
+
+fn sm2(x: usize, y: usize) -> usize {
+    return x +% y;
+}
+
+fn sm3(x: usize, y: usize) -> usize {
+    return x +% y +% 1usize;
+}
+
+fn hook2(v: &vec.Vec<u64>) -> Hk2 {
+    if v.len() > 3usize { return Hk2.{ f: sm3 }; }
+    return Hk2.{ f: sm2 };
+}
+
+fn k0(x: u64, y: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook2(&v).f;
+    return g(x as usize, y as usize) as u64 +% 0u64;
+}
+
+fn k1(x: u64, y: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook2(&v).f;
+    return g(x as usize, y as usize) as u64 +% 1u64;
+}
+
+fn k2(x: u64, y: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook2(&v).f;
+    return g(x as usize, y as usize) as u64 +% 2u64;
+}
+
+fn k3(x: u64, y: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook2(&v).f;
+    return g(x as usize, y as usize) as u64 +% 3u64;
+}
+
+fn k4(x: u64, y: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook2(&v).f;
+    return g(x as usize, y as usize) as u64 +% 4u64;
+}
+
+fn k5(x: u64, y: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook2(&v).f;
+    return g(x as usize, y as usize) as u64 +% 5u64;
+}
+
+fn k6(x: u64, y: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook2(&v).f;
+    return g(x as usize, y as usize) as u64 +% 6u64;
+}
+
+fn k7(x: u64, y: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    let g = hook2(&v).f;
+    return g(x as usize, y as usize) as u64 +% 7u64;
+}
+
+fn dense(x: u64) -> u64 {
+    let mut ops = vec.Vec::<Op2>.new();
+    ops.push(Op2.{ f: k0 });
+    ops.push(Op2.{ f: k1 });
+    ops.push(Op2.{ f: k2 });
+    ops.push(Op2.{ f: k3 });
+    ops.push(Op2.{ f: k4 });
+    ops.push(Op2.{ f: k5 });
+    ops.push(Op2.{ f: k6 });
+    ops.push(Op2.{ f: k7 });
+    let mut t: u64 = x;
+    for i in 0usize..ops.len() {
+        let f = ops.as_slice()[i].f;
+        t = t +% f(t, x);
+    }
+    return t;
+}
+
+fn inc(x: u64) -> u64 {
+    return x +% 1u64;
+}
+
+fn s0(g: fn(u64) -> u64, x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64) +% 0u64;
+    }
+    a[(x % 2000u64) as% usize] = g(x) +% dense(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn s1(g: fn(u64) -> u64, x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64) +% 1u64;
+    }
+    a[(x % 2000u64) as% usize] = g(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn s2(g: fn(u64) -> u64, x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64) +% 2u64;
+    }
+    a[(x % 2000u64) as% usize] = g(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn s3(g: fn(u64) -> u64, x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64) +% 3u64;
+    }
+    a[(x % 2000u64) as% usize] = g(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn s4(g: fn(u64) -> u64, x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64) +% 4u64;
+    }
+    a[(x % 2000u64) as% usize] = g(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn s5(g: fn(u64) -> u64, x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64) +% 5u64;
+    }
+    a[(x % 2000u64) as% usize] = g(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn s6(g: fn(u64) -> u64, x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64) +% 6u64;
+    }
+    a[(x % 2000u64) as% usize] = g(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn s7(g: fn(u64) -> u64, x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64) +% 7u64;
+    }
+    a[(x % 2000u64) as% usize] = g(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn s8(g: fn(u64) -> u64, x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64) +% 8u64;
+    }
+    a[(x % 2000u64) as% usize] = g(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn s9(g: fn(u64) -> u64, x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64) +% 9u64;
+    }
+    a[(x % 2000u64) as% usize] = g(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn s10(g: fn(u64) -> u64, x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64) +% 10u64;
+    }
+    a[(x % 2000u64) as% usize] = g(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn s11(g: fn(u64) -> u64, x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64) +% 11u64;
+    }
+    a[(x % 2000u64) as% usize] = g(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn s12(g: fn(u64) -> u64, x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64) +% 12u64;
+    }
+    a[(x % 2000u64) as% usize] = g(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn s13(g: fn(u64) -> u64, x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64) +% 13u64;
+    }
+    a[(x % 2000u64) as% usize] = g(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn s14(g: fn(u64) -> u64, x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64) +% 14u64;
+    }
+    a[(x % 2000u64) as% usize] = g(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn s15(g: fn(u64) -> u64, x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64) +% 15u64;
+    }
+    a[(x % 2000u64) as% usize] = g(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn s16(g: fn(u64) -> u64, x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64) +% 16u64;
+    }
+    a[(x % 2000u64) as% usize] = g(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn s17(g: fn(u64) -> u64, x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64) +% 17u64;
+    }
+    a[(x % 2000u64) as% usize] = g(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn s18(g: fn(u64) -> u64, x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64) +% 18u64;
+    }
+    a[(x % 2000u64) as% usize] = g(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn s19(g: fn(u64) -> u64, x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64) +% 19u64;
+    }
+    a[(x % 2000u64) as% usize] = g(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn s20(g: fn(u64) -> u64, x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64) +% 20u64;
+    }
+    a[(x % 2000u64) as% usize] = g(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn s21(g: fn(u64) -> u64, x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64) +% 21u64;
+    }
+    a[(x % 2000u64) as% usize] = g(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn s22(g: fn(u64) -> u64, x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64) +% 22u64;
+    }
+    a[(x % 2000u64) as% usize] = g(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn s23(g: fn(u64) -> u64, x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64) +% 23u64;
+    }
+    a[(x % 2000u64) as% usize] = g(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn s24(g: fn(u64) -> u64, x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64) +% 24u64;
+    }
+    a[(x % 2000u64) as% usize] = g(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn s25(g: fn(u64) -> u64, x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64) +% 25u64;
+    }
+    a[(x % 2000u64) as% usize] = g(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn s26(g: fn(u64) -> u64, x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64) +% 26u64;
+    }
+    a[(x % 2000u64) as% usize] = g(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn s27(g: fn(u64) -> u64, x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64) +% 27u64;
+    }
+    a[(x % 2000u64) as% usize] = g(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn s28(g: fn(u64) -> u64, x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64) +% 28u64;
+    }
+    a[(x % 2000u64) as% usize] = g(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn s29(g: fn(u64) -> u64, x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64) +% 29u64;
+    }
+    a[(x % 2000u64) as% usize] = g(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn s30(g: fn(u64) -> u64, x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64) +% 30u64;
+    }
+    a[(x % 2000u64) as% usize] = g(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn s31(g: fn(u64) -> u64, x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64) +% 31u64;
+    }
+    a[(x % 2000u64) as% usize] = g(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn s32(g: fn(u64) -> u64, x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64) +% 32u64;
+    }
+    a[(x % 2000u64) as% usize] = g(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn s33(g: fn(u64) -> u64, x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64) +% 33u64;
+    }
+    a[(x % 2000u64) as% usize] = g(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn s34(g: fn(u64) -> u64, x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64) +% 34u64;
+    }
+    a[(x % 2000u64) as% usize] = g(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn s35(g: fn(u64) -> u64, x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64) +% 35u64;
+    }
+    a[(x % 2000u64) as% usize] = g(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn s36(g: fn(u64) -> u64, x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64) +% 36u64;
+    }
+    a[(x % 2000u64) as% usize] = g(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn s37(g: fn(u64) -> u64, x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64) +% 37u64;
+    }
+    a[(x % 2000u64) as% usize] = g(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn s38(g: fn(u64) -> u64, x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64) +% 38u64;
+    }
+    a[(x % 2000u64) as% usize] = g(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn s39(g: fn(u64) -> u64, x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64) +% 39u64;
+    }
+    a[(x % 2000u64) as% usize] = g(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[j];
+    }
+    return s;
+}
+
+fn drive(x: u64) -> u64 {
+    let mut t = x;
+    t = t +% s0(inc, t);
+    t = t +% s1(inc, t);
+    t = t +% s2(inc, t);
+    t = t +% s3(inc, t);
+    t = t +% s4(inc, t);
+    t = t +% s5(inc, t);
+    t = t +% s6(inc, t);
+    t = t +% s7(inc, t);
+    t = t +% s8(inc, t);
+    t = t +% s9(inc, t);
+    t = t +% s10(inc, t);
+    t = t +% s11(inc, t);
+    t = t +% s12(inc, t);
+    t = t +% s13(inc, t);
+    t = t +% s14(inc, t);
+    t = t +% s15(inc, t);
+    t = t +% s16(inc, t);
+    t = t +% s17(inc, t);
+    t = t +% s18(inc, t);
+    t = t +% s19(inc, t);
+    t = t +% s20(inc, t);
+    t = t +% s21(inc, t);
+    t = t +% s22(inc, t);
+    t = t +% s23(inc, t);
+    t = t +% s24(inc, t);
+    t = t +% s25(inc, t);
+    t = t +% s26(inc, t);
+    t = t +% s27(inc, t);
+    t = t +% s28(inc, t);
+    t = t +% s29(inc, t);
+    t = t +% s30(inc, t);
+    t = t +% s31(inc, t);
+    t = t +% s32(inc, t);
+    t = t +% s33(inc, t);
+    t = t +% s34(inc, t);
+    t = t +% s35(inc, t);
+    t = t +% s36(inc, t);
+    t = t +% s37(inc, t);
+    t = t +% s38(inc, t);
+    t = t +% s39(inc, t);
+    return t;
+}
+
+fn small(x: u64) -> u64 {
+    return x;
+}
+
+view struct Op {
+    f: fn(u64) -> u64,
+}
+
+fn pick(v: &vec.Vec<u64>) -> Op {
+    if v.len() > 3usize { return Op.{ f: small }; }
+    return Op.{ f: drive };
+}
+
+fn main() -> i32 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(1u64);
+    let op = pick(&v);
+    let f = op.f;
+    let t = f(0u64);
+    io.print(f"sib {t}\n");
+    return 0;
+}
