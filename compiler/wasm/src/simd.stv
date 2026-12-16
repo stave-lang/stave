@@ -402,6 +402,7 @@ fn by_w(w: u32, op8: u32, op16: u32, op32: u32, op64: u32) -> u32 {
 
 // Largest `memarg` alignment (`log2` bytes) a SIMD memory op accessing `bytes` bytes validates with.
 pub fn mem_align_log2(bytes: u32) -> u32 {
+    if bytes >= 16 { return 4; }
     if bytes >= 8 { return 3; }
     if bytes >= 4 { return 2; }
     if bytes >= 2 { return 1; }
@@ -496,6 +497,17 @@ fn emit_lane_load(cx: &mut isel.Cx, w: u32, al: u32, disp: u32, lane: u8) {
 fn push_zero_v128(cx: &mut isel.Cx) {
     let z: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     cx.v128_const16(&z);
+}
+
+// Pushes constant vector or mask operand `o`. The IR has no lane layout for a non-zero vector constant, so
+// only the all-zero one lowers.
+fn push_const_v128(cx: &mut isel.Cx, o: usize) {
+    let (ok, hi, lo) = cx.int_const(o);
+    if !ok || hi != 0 || lo != 0 {
+        cx.fail("non-zero vector constant operand");
+        return;
+    }
+    push_zero_v128(cx);
 }
 
 fn push_all1_v128(cx: &mut isel.Cx) {
@@ -632,7 +644,7 @@ fn push_v128(cx: &mut isel.Cx, o: usize, ty: u32) {
     }
     let okind = cx.m.opnd_kind.as_slice()[o];
     if okind == model.O_CONST {
-        push_zero_v128(cx);
+        push_const_v128(cx, o);
         return;
     }
     if okind == model.O_VALUE {
@@ -671,7 +683,7 @@ fn push_v128(cx: &mut isel.Cx, o: usize, ty: u32) {
         if fk == VP_OPND {
             let ok = cx.m.opnd_kind.as_slice()[fid as usize];
             if ok == model.O_CONST {
-                push_zero_v128(cx);
+                push_const_v128(cx, fid as usize);
                 continue;
             }
             if ok != model.O_VALUE {
@@ -840,6 +852,10 @@ fn vec_addr32(cx: &mut isel.Cx, o: usize, ty: u32, scratch_off: u32) -> u32 {
         cx.v128_memarg(FD_V128_STORE, 4, 0);
         return addr;
     }
+    if cx.m.opnd_kind.as_slice()[o] != model.O_VALUE {
+        cx.fail("vector constant operand without a frame home");
+        return addr;
+    }
     let v = cx.m.opnd_id.as_slice()[o] as usize;
     let off = cx.frame_off.as_slice()[v];
     if off == NONE {
@@ -849,6 +865,20 @@ fn vec_addr32(cx: &mut isel.Cx, o: usize, ty: u32, scratch_off: u32) -> u32 {
     cx.push_frame_addr32(off);
     cx.local_set(addr);
     return addr;
+}
+
+// Pushes the frame address of memory-held vector operand `o`.
+fn push_opnd_home32(cx: &mut isel.Cx, o: usize) {
+    if cx.m.opnd_kind.as_slice()[o] != model.O_VALUE {
+        cx.fail("vector constant operand without a frame home");
+        return;
+    }
+    let off = cx.frame_off.as_slice()[cx.m.opnd_id.as_slice()[o] as usize];
+    if off == NONE {
+        cx.fail("vector source missing frame home");
+        return;
+    }
+    cx.push_frame_addr32(off);
 }
 
 fn res_addr32(cx: &mut isel.Cx, ty: u32, res: u32) -> (u32, bool) {
@@ -904,7 +934,7 @@ fn push_vec_v128(cx: &mut isel.Cx, o: usize, ty: u32, sh: VShape) {
     }
     let okind = cx.m.opnd_kind.as_slice()[o];
     if okind == model.O_CONST {
-        push_zero_v128(cx);
+        push_const_v128(cx, o);
         return;
     }
     if okind != model.O_VALUE {
@@ -1450,9 +1480,8 @@ fn emit_mask_op(cx: &mut isel.Cx, op: u16, ty: u32, res: u32, ol: usize) {
         let m32 = vec_addr32(cx, ol, mt, 0);
         let a32 = vec_addr32(cx, ol + 1, ty, 32);
         let (dst32, is_v128) = res_addr32(cx, ty, res);
-        let bv = cx.m.opnd_id.as_slice()[ol + 2] as usize;
         let b32 = cx.scratch_i32();
-        cx.push_frame_addr32(cx.frame_off.as_slice()[bv]);
+        push_opnd_home32(cx, ol + 2);
         cx.local_set(b32);
         cx.copy_mem32(dst32, b32, ds.size);
         let cond = cx.scratch_i32();
@@ -1828,11 +1857,9 @@ fn emit_vec_fma(cx: &mut isel.Cx, ty: u32, res: u32, ol: usize) {
         push_v128(cx, ol + 1, ty);
         cx.v128_memarg(FD_V128_STORE, 4, 0);
     } else {
-        let av = cx.m.opnd_id.as_slice()[ol] as usize;
-        let bv = cx.m.opnd_id.as_slice()[ol + 1] as usize;
-        cx.push_frame_addr32(cx.frame_off.as_slice()[av]);
+        push_opnd_home32(cx, ol);
         cx.local_set(a32);
-        cx.push_frame_addr32(cx.frame_off.as_slice()[bv]);
+        push_opnd_home32(cx, ol + 1);
         cx.local_set(b32);
     }
     let (dst32, is_v128) = res_addr32(cx, ty, res);
@@ -3521,8 +3548,9 @@ fn push_vec_mem_addr_stack(cx: &mut isel.Cx, mkind: u8, base_or_fat: u32, len_or
     return 0;
 }
 
-fn push_mem_addr32(cx: &mut isel.Cx, base_is_64: bool, base_loc: u32, base_disp: u32, idx64: u32, w: u32) -> u32 {
-    let addr32 = cx.scratch_i32();
+// Sets `i32` local `addr32` to the address of element `idx64`; a per-lane loop passes one local for every
+// lane.
+fn set_mem_addr32(cx: &mut isel.Cx, addr32: u32, base_is_64: bool, base_loc: u32, base_disp: u32, idx64: u32, w: u32) {
     cx.local_get(base_loc);
     if base_is_64 { cx.op(isel.OP_I32_WRAP_I64); }
     if base_disp > 0 {
@@ -3537,7 +3565,6 @@ fn push_mem_addr32(cx: &mut isel.Cx, base_is_64: bool, base_loc: u32, base_disp:
     }
     cx.op(isel.OP_I32_ADD);
     cx.local_set(addr32);
-    return addr32;
 }
 
 // Pushes lane `j` of the unsigned `w`-byte index vector held in `v128` local `v`, zero-extended to `i64`.
@@ -3637,7 +3664,8 @@ fn emit_vec_load(cx: &mut isel.Cx, op: u16, ty: u32, res: u32, ol: usize) {
             let bits = mask_bits_from_v128(cx, mask_v, ms, is_i64);
             check_masked_bounds(cx, mkind, len_loc, arr_len, idx64, bits, is_i64);
             let base_disp: u32 = if mkind == VM_ARRAY then len_or_disp else 0u32;
-            let src32 = push_mem_addr32(cx, mkind == VM_SLICE_VAL || mkind == VM_SLICE_SCR, base_or_fat, base_disp, idx64, sh.w);
+            let src32 = cx.scratch_i32();
+            set_mem_addr32(cx, src32, mkind == VM_SLICE_VAL || mkind == VM_SLICE_SCR, base_or_fat, base_disp, idx64, sh.w);
             let dst = cx.val_local.as_slice()[res as usize];
             if dst != NONE {
                 push_zero_v128(cx);
@@ -3679,7 +3707,8 @@ fn emit_vec_load(cx: &mut isel.Cx, op: u16, ty: u32, res: u32, ol: usize) {
         let (bits, is_i64) = mask_bits(cx, ol + 2, mt, ms);
         check_masked_bounds(cx, mkind, len_loc, arr_len, idx64, bits, is_i64);
         let base_disp: u32 = if mkind == VM_ARRAY then len_or_disp else 0u32;
-        let src32 = push_mem_addr32(cx, mkind == VM_SLICE_VAL || mkind == VM_SLICE_SCR, base_or_fat, base_disp, idx64, sh.w);
+        let src32 = cx.scratch_i32();
+        set_mem_addr32(cx, src32, mkind == VM_SLICE_VAL || mkind == VM_SLICE_SCR, base_or_fat, base_disp, idx64, sh.w);
         if is_narrow_v128(cx, sh) {
             let acc = cx.scratch_v128();
             push_zero_v128(cx);
@@ -3761,7 +3790,8 @@ fn emit_vec_store(cx: &mut isel.Cx, op: u16, ol: usize) {
         let len_loc = if mkind == VM_SLICE_VAL then (base_or_fat + 1) else len_or_disp;
         check_masked_bounds(cx, mkind, len_loc, arr_len, idx64, bits, is_i64);
         let base_disp: u32 = if mkind == VM_ARRAY then len_or_disp else 0u32;
-        let dst32 = push_mem_addr32(cx, mkind == VM_SLICE_VAL || mkind == VM_SLICE_SCR, base_or_fat, base_disp, idx64, sh.w);
+        let dst32 = cx.scratch_i32();
+        set_mem_addr32(cx, dst32, mkind == VM_SLICE_VAL || mkind == VM_SLICE_SCR, base_or_fat, base_disp, idx64, sh.w);
         if v128_ok(cx, sh) {
             let val_v = cx.scratch_v128();
             push_vec_v128(cx, ol + 2, vt, sh);
@@ -3831,13 +3861,14 @@ fn emit_vec_gather(cx: &mut isel.Cx, ty: u32, res: u32, ol: usize) {
         push_zero_v128(cx);
         cx.local_set(acc);
         let iv = cx.scratch_i64();
+        let elem32 = cx.scratch_i32();
         for j in 0..sh.k {
             push_index_lane_i64(cx, idx_v, is_sh.w, j);
             cx.local_tee(iv);
             if mkind == VM_ARRAY { cx.i64_const(arr_len as% i64); } else { cx.local_get(len_loc); }
             cx.op(isel.OP_I64_GE_U);
             cx.trap_if_nz(isel.PK_BOUNDS);
-            let elem32 = push_mem_addr32(cx, base_is_64, base_or_fat, base_disp, iv, sh.w);
+            set_mem_addr32(cx, elem32, base_is_64, base_or_fat, base_disp, iv, sh.w);
             cx.local_get(elem32);
             cx.local_get(acc);
             emit_lane_load(cx, sh.w, mem_align_log2(sh.w), 0, j as% u8);
@@ -3849,17 +3880,20 @@ fn emit_vec_gather(cx: &mut isel.Cx, ty: u32, res: u32, ol: usize) {
     }
     let idx32 = vec_addr32(cx, ol + 1, it, 0);
     let (dst32, is_v128) = res_addr32(cx, ty, res);
+    let iv = cx.scratch_i64();
+    let elem32 = cx.scratch_i32();
+    let val = alloc_lane_local(cx, sh.w, sh.is_float);
     for j in 0..sh.k {
-        let iv = cx.scratch_i64();
         load_lane_at(cx, idx32, j * is_sh.w, is_sh.w, false, false);
         if is_sh.w < 8 { cx.op(isel.OP_I64_EXTEND_I32_U); }
         cx.local_tee(iv);
         if mkind == VM_ARRAY { cx.i64_const(arr_len as% i64); } else { cx.local_get(len_loc); }
         cx.op(isel.OP_I64_GE_U);
         cx.trap_if_nz(isel.PK_BOUNDS);
-        let elem32 = push_mem_addr32(cx, base_is_64, base_or_fat, base_disp, iv, sh.w);
+        set_mem_addr32(cx, elem32, base_is_64, base_or_fat, base_disp, iv, sh.w);
         load_lane_at(cx, elem32, 0, sh.w, false, sh.is_float);
-        store_stack_lane(cx, dst32, j * sh.w, sh.w, sh.is_float);
+        cx.local_set(val);
+        store_lane_from(cx, dst32, j * sh.w, sh.w, sh.is_float, val);
     }
     finish_vec_res(cx, dst32, is_v128, res);
 }
@@ -3882,13 +3916,14 @@ fn emit_vec_scatter(cx: &mut isel.Cx, ol: usize) {
         push_vec_v128(cx, ol + 2, vt, sh);
         cx.local_set(val_v);
         let iv = cx.scratch_i64();
+        let elem32 = cx.scratch_i32();
         for j in 0..sh.k {
             push_index_lane_i64(cx, idx_v, is_sh.w, j);
             cx.local_tee(iv);
             if mkind == VM_ARRAY { cx.i64_const(arr_len as% i64); } else { cx.local_get(len_loc); }
             cx.op(isel.OP_I64_GE_U);
             cx.trap_if_nz(isel.PK_BOUNDS);
-            let elem32 = push_mem_addr32(cx, base_is_64, base_or_fat, base_disp, iv, sh.w);
+            set_mem_addr32(cx, elem32, base_is_64, base_or_fat, base_disp, iv, sh.w);
             cx.local_get(elem32);
             cx.local_get(val_v);
             emit_lane_store(cx, sh.w, mem_align_log2(sh.w), 0, j as% u8);
@@ -3897,17 +3932,20 @@ fn emit_vec_scatter(cx: &mut isel.Cx, ol: usize) {
     }
     let idx32 = vec_addr32(cx, ol + 1, it, 0);
     let val32 = vec_addr32(cx, ol + 2, vt, 64);
+    let iv = cx.scratch_i64();
+    let elem32 = cx.scratch_i32();
+    let val = alloc_lane_local(cx, sh.w, sh.is_float);
     for j in 0..sh.k {
-        let iv = cx.scratch_i64();
         load_lane_at(cx, idx32, j * is_sh.w, is_sh.w, false, false);
         if is_sh.w < 8 { cx.op(isel.OP_I64_EXTEND_I32_U); }
         cx.local_tee(iv);
         if mkind == VM_ARRAY { cx.i64_const(arr_len as% i64); } else { cx.local_get(len_loc); }
         cx.op(isel.OP_I64_GE_U);
         cx.trap_if_nz(isel.PK_BOUNDS);
-        let elem32 = push_mem_addr32(cx, base_is_64, base_or_fat, base_disp, iv, sh.w);
+        set_mem_addr32(cx, elem32, base_is_64, base_or_fat, base_disp, iv, sh.w);
         load_lane_at(cx, val32, j * sh.w, sh.w, false, sh.is_float);
-        store_stack_lane(cx, elem32, 0, sh.w, sh.is_float);
+        cx.local_set(val);
+        store_lane_from(cx, elem32, 0, sh.w, sh.is_float, val);
     }
 }
 

@@ -1155,7 +1155,7 @@ test fn simd128_memory_lane_opcodes_follow_spec_table() {
     for i in 0..subs.len() {
         debug.assert(subs[i] == want[i], "0xFD memory sub-opcode matches the SIMD spec table");
     }
-    debug.assert(simd.mem_align_log2(1) == 0 && simd.mem_align_log2(2) == 1 && simd.mem_align_log2(4) == 2 && simd.mem_align_log2(8) == 3 && simd.mem_align_log2(16) == 3, "natural alignment is log2 of the access width, at most 3 for lane forms");
+    debug.assert(simd.mem_align_log2(1) == 0 && simd.mem_align_log2(2) == 1 && simd.mem_align_log2(4) == 2 && simd.mem_align_log2(8) == 3 && simd.mem_align_log2(16) == 4, "natural alignment is log2 of the access width");
     debug.assert(simd.narrow_load_sub(8) == simd.FD_V128_LOAD64_ZERO && simd.narrow_load_sub(4) == simd.FD_V128_LOAD32_ZERO && simd.narrow_load_sub(2) == simd.FD_V128_LOAD16_LANE, "8/4/2-byte vectors load with load64_zero / load32_zero / load16_lane");
     debug.assert(simd.narrow_load_sub(16) == model.NONE && simd.narrow_load_sub(1) == model.NONE && simd.narrow_load_sub(32) == model.NONE, "no narrow load for other widths");
     debug.assert(simd.lane_store_sub(8) == simd.FD_V128_STORE64_LANE && simd.lane_store_sub(4) == simd.FD_V128_STORE32_LANE && simd.lane_store_sub(2) == simd.FD_V128_STORE16_LANE && simd.lane_store_sub(1) == simd.FD_V128_STORE8_LANE && simd.lane_store_sub(16) == model.NONE, "lane stores by width");
@@ -1385,4 +1385,31 @@ test fn simd128_splat_and_widen_read_memory_directly() {
     assert_valid_local_indices(w0.as_slice());
     let (cs0, ce0) = code_section(w0.as_slice());
     debug.assert(!has_bytes(&w0.as_slice()[cs0..ce0], &[fd]), "plain wasm32 keeps zero 0xFD instructions");
+}
+
+fn emit_err(lines: &[&str], target: u32) -> vec.Vec<u8> {
+    let src = ir_bytes(lines);
+    let mut ld = read.read(src.as_slice());
+    debug.assert(ld.ok(), "test IR loads");
+    ld.m.target = target;
+    let mut out = vec.Vec::<u8>.new();
+    match module.emit(&ld.m, &mut out) {
+        Result.Ok(()) => { debug.assert(false, "wasm module emit fails"); }
+        Result.Err(e) => { return e; }
+    }
+    return vec.Vec::<u8>.new();
+}
+
+test fn nonzero_vector_constant_operand_is_refused() {
+    let konst = [
+        "type t0 int u 8",
+        "type t1 vec t0 16",
+        "fn @0 app.vk(t1) -> t1 symbol \"vk\" {",
+        "b0(%0: t1):",
+        "  %1 = vec.add.wrap t1 %0 7",
+        "  ret %1",
+        "}",
+    ];
+    let e = emit_err(&konst, 8);
+    debug.assert(has_bytes(e.as_slice(), mem.str_bytes("non-zero vector constant")), "a non-zero vector constant operand is refused, never pushed as zero");
 }
