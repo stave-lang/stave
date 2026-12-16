@@ -1103,7 +1103,7 @@ fn lower_and_emit(
     }
     let mut fn_nodes = lw_stack.collect_fn_nodes(&lo, &module, cg);
     let run_opt = (cli.is_build && !cli.emit) || cli.tests || cli.wants(D_OPT);
-    let rc = ir_build.promote_and_opt(&cli.root, &mut module, &mut fn_nodes, cli.release, run_opt, ir_cmd.full_pass, cli.wants(D_LIR), lir_out, cli.wants(D_IR), ir_out, cli.wants(D_OPT), opt_out, ir_err);
+    let rc = ir_build.promote_and_opt(&cli.root, &mut module, &mut fn_nodes, cli.release, run_opt, ir_cmd.full_pass, cli.wants(D_LIR), lir_out, cli.wants(D_IR), ir_out, cli.wants(D_OPT), opt_out, cli.is_build && !cli.emit, ir_err);
     if rc != fmt_cmd.EXIT_OK {
         *ir_err_code = rc;
         return;

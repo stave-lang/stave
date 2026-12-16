@@ -1181,7 +1181,7 @@ fn select_vec_body(cx: &mut isel.Cx, i: usize) {
 
     if !half_lanes_lower(cx, i) {
         let site = if i < m.ins_site.len() then m.ins_site.as_slice()[i] else NONE;
-        cx.fail_at("f16/bf16 lanes on wasm32 support only loads, stores, lane moves, select, and float casts", site);
+        cx.fail_at(HALF_REFUSAL, site);
         return;
     }
     if op >= tk.IR_T_MASK_DOT_ALL && op <= tk.IR_T_MASK_DOT_XOR {
@@ -1289,39 +1289,83 @@ fn is_half_vec(m: &model.Module, t: u32) -> bool {
     return ok && lc.k == vtypes.K_FLOAT && (lc.fmt == vtypes.F16 || lc.fmt == vtypes.BF16);
 }
 
+// The type of operand o of an instruction of the fn whose values start at vlo (NONE: no value).
+fn oty_in(m: &model.Module, vlo: usize, o: usize) -> u32 {
+    if m.opnd_kind.as_slice()[o] != model.O_VALUE { return NONE; }
+    return m.val_ty.as_slice()[vlo + m.opnd_id.as_slice()[o] as usize];
+}
+
 // Whether the result type or an operand of an instruction is a vector of f16/bf16 lanes.
-fn has_half_lanes(cx: &mut isel.Cx, ty: u32, ol: usize, on: usize) -> bool {
-    if is_half_vec(cx.m, ty) { return true; }
+fn has_half_lanes(m: &model.Module, vlo: usize, ty: u32, ol: usize, on: usize) -> bool {
+    if is_half_vec(m, ty) { return true; }
     for k in 0..on {
-        if is_half_vec(cx.m, cx.oty(ol + k)) { return true; }
+        if is_half_vec(m, oty_in(m, vlo, ol + k)) { return true; }
     }
     return false;
 }
 
+// The lane count of vector type t and whether its lanes are floats (f16/bf16 included); 0 for a
+// type that is no vector of float lanes.
+fn float_lanes(m: &model.Module, t: u32) -> u32 {
+    let (ok, _, lc, k) = vtypes.vec_shape(m, t);
+    return if ok && lc.k == vtypes.K_FLOAT then k else 0;
+}
+
+// What wasm32 says of an f16/bf16 lane op it does not lower.
+pub const HALF_REFUSAL: &str = "f16/bf16 lanes on wasm32 support only loads, stores, lane moves, select, and float casts";
+
 // Whether wasm32 lowers instruction `i` with respect to f16/bf16 lanes. It moves such lanes as bit
 // patterns (loads, stores, lane moves, select) and converts them to or from float lanes, lane for lane
 // (`emit_half_cast`); any other op on them would need lane arithmetic, which wasm32 does not lower. The
-// v128 expression inliner (`cfg.inline_eff`) and `select_vec_body` both read this one answer, so no
-// emission path computes on these lanes.
+// v128 expression inliner (`cfg.inline_eff`), `select_vec_body`, and a build before the optimizer
+// (`half_lane_refusal`) all read this one answer, so no emission path computes on these lanes.
 pub fn half_lanes_lower(cx: &mut isel.Cx, i: usize) -> bool {
-    let m = cx.m;
+    return half_lanes_lower_in(cx.m, cx.vlo, i);
+}
+
+// `half_lanes_lower` for instruction `i` of the fn of m whose values start at vlo.
+fn half_lanes_lower_in(m: &model.Module, vlo: usize, i: usize) -> bool {
     let op = m.ins_op.as_slice()[i];
     let ty = m.ins_ty.as_slice()[i];
     let ol = m.ins_opnd_lo.as_slice()[i] as usize;
     let on = m.ins_opnd_n.as_slice()[i] as usize;
-    if !has_half_lanes(cx, ty, ol, on) { return true; }
+    if !has_half_lanes(m, vlo, ty, ol, on) { return true; }
     if op == tk.IR_T_MASK_DOT_SELECT || op == tk.IR_T_VEC_DOT_SPLAT || op == tk.IR_T_VEC_DOT_BITCAST { return true; }
     if op == tk.IR_T_VEC_DOT_LOAD || op == tk.IR_T_VEC_DOT_LOAD_ALIGNED || op == tk.IR_T_VEC_DOT_LOAD_MASKED || op == tk.IR_T_VEC_DOT_GATHER { return true; }
     if op == tk.IR_T_VEC_DOT_STORE || op == tk.IR_T_VEC_DOT_STORE_ALIGNED || op == tk.IR_T_VEC_DOT_STORE_STREAM || op == tk.IR_T_VEC_DOT_STORE_MASKED || op == tk.IR_T_VEC_DOT_SCATTER { return true; }
     if op == tk.IR_T_VEC_DOT_SPLIT || op == tk.IR_T_VEC_DOT_JOIN || op == tk.IR_T_VEC_DOT_PERMUTE || op == tk.IR_T_VEC_DOT_LOOKUP || op == tk.IR_T_VEC_DOT_COMPRESS || op == tk.IR_T_VEC_DOT_EXPAND { return true; }
     let cast = op == tk.IR_T_VEC_DOT_CAST || op == tk.IR_T_VEC_DOT_CAST_DOT_ROUND;
     if !cast && op != tk.IR_T_VEC_DOT_WIDEN_LO && op != tk.IR_T_VEC_DOT_WIDEN_HI { return false; }
-    let st = if on > 0 then cx.oty(ol) else NONE;
+    let st = if on > 0 then oty_in(m, vlo, ol) else NONE;
     if st == NONE { return false; }
-    let (ok1, ss) = shape_of(cx, st);
-    let (ok2, ds) = shape_of(cx, ty);
-    if !ok1 || !ok2 || !(ss.is_float || ss.is_half) || !(ds.is_float || ds.is_half) { return false; }
-    return if cast then ds.k == ss.k else ds.k * 2 == ss.k;
+    let sk = float_lanes(m, st);
+    let dk = float_lanes(m, ty);
+    if sk == 0 || dk == 0 { return false; }
+    return if cast then dk == sk else dk * 2 == sk;
+}
+
+// The refusal (`isel.refusal_at`) of the first f16/bf16 lane op of m that wasm32 does not lower,
+// else empty. A build runs it before the optimizer, while each op is still in the fn it was written
+// in: inlining moves a site-less op into its caller, where codegen could name only the caller.
+pub fn half_lane_refusal(m: &model.Module) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    for f in 0..m.fns() {
+        if !m.has_body(f) { continue; }
+        let vlo = m.fn_val_lo.as_slice()[f] as usize;
+        let blo = m.fn_blk_lo.as_slice()[f] as usize;
+        let nb = m.fn_blk_n.as_slice()[f] as usize;
+        for b in blo..blo + nb {
+            let ilo = m.blk_ins_lo.as_slice()[b] as usize;
+            let inn = m.blk_ins_n.as_slice()[b] as usize;
+            for i in ilo..ilo + inn {
+                if !is_vec_op(m.ins_op.as_slice()[i]) || half_lanes_lower_in(m, vlo, i) { continue; }
+                let site = if i < m.ins_site.len() then m.ins_site.as_slice()[i] else NONE;
+                isel.refusal_at(m, f, site, HALF_REFUSAL, &mut out);
+                return out;
+            }
+        }
+    }
+    return out;
 }
 
 // Writes `bits` (0 or 1) as canonical all-0s / all-1s in lane `j` of `[dst32 + j*w]`.

@@ -655,14 +655,7 @@ pub fn emit_with_opts(m: &model.Module, opts: EmitOpts, out: &mut vec.Vec<u8>) -
         body_buf.clear();
         match cfg.emit_func(&env, &mut sigs, f, &mut body_buf) {
             Result.Ok(()) => {}
-            Result.Err(e) => {
-                let mut msg = vec.Vec::<u8>.new();
-                bytes.push_str(&mut msg, "fn ");
-                bytes.push_path(&mut msg, m.fn_path.row(f));
-                bytes.push_str(&mut msg, ": ");
-                msg.extend_from_slice(e.as_slice());
-                return Result.Err(msg);
-            }
+            Result.Err(e) => { return Result.Err(e); }
         }
         bodies.push_row(body_buf.as_slice());
     }

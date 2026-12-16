@@ -1581,14 +1581,31 @@ fn assert_half_refused(body: &[&str], what: &str, at: &str) {
 // An op whose only use is another vector op is inlined into it on wasm32+simd128 (`cfg.inline_eff`); the
 // f16/bf16 refusal must reach it there too, or the lanes would be computed as f32x4 / i16x8 lanes.
 test fn half_lane_arithmetic_is_refused_when_inlined() {
-    assert_half_refused(&["  %5 = vec.add t3 %3 %3 !0", "  %6 = vec.bitcast t1 %5", "  vec.store () %1 0 %6"], "f16x8 add into a bitcast", " at src/half.stv:3:14");
-    assert_half_refused(&["  %5 = vec.add t3 %3 %3 !0", "  vec.store () %2 0 %5"], "f16x8 add into a store", " at src/half.stv:3:14");
-    assert_half_refused(&["  %5 = vec.add t7 %4 %4 !0", "  %6 = vec.bitcast t1 %5", "  vec.store () %1 0 %6"], "bf16x8 add into a bitcast", " at src/half.stv:3:14");
-    assert_half_refused(&["  %5 = vec.neg t3 %3 !0", "  %6 = vec.bitcast t1 %5", "  vec.store () %1 0 %6"], "f16x8 neg into a bitcast", " at src/half.stv:3:14");
-    assert_half_refused(&["  %5 = vec.sqrt t3 %3 !0", "  vec.store () %2 0 %5"], "f16x8 sqrt into a store", " at src/half.stv:3:14");
-    assert_half_refused(&["  %5 = vec.lt t5 %3 %3 !0", "  %6 = mask.to_vec t1 %5", "  vec.store () %1 0 %6"], "f16x8 compare into to_vec", " at src/half.stv:3:14");
-    assert_half_refused(&["  %5 = vec.add t3 %3 %3", "  vec.store () %2 0 %5"], "f16x8 add without a site", " in the fn at src/half.stv:2:4");
-    assert_half_refused(&["  %5 = vec.eq t5 %3 %3 !0", "  %6 = mask.select t3 %5 %3 %3", "  vec.store () %2 0 %6"], "f16x8 compare into select", " at src/half.stv:3:14");
+    assert_half_refused(&["  %5 = vec.add t3 %3 %3 !0", "  %6 = vec.bitcast t1 %5", "  vec.store () %1 0 %6"], "f16x8 add into a bitcast", "src/half.stv:3:14: in app.h: f16/bf16 lanes");
+    assert_half_refused(&["  %5 = vec.add t3 %3 %3 !0", "  vec.store () %2 0 %5"], "f16x8 add into a store", "src/half.stv:3:14: in app.h: f16/bf16 lanes");
+    assert_half_refused(&["  %5 = vec.add t7 %4 %4 !0", "  %6 = vec.bitcast t1 %5", "  vec.store () %1 0 %6"], "bf16x8 add into a bitcast", "src/half.stv:3:14: in app.h: f16/bf16 lanes");
+    assert_half_refused(&["  %5 = vec.neg t3 %3 !0", "  %6 = vec.bitcast t1 %5", "  vec.store () %1 0 %6"], "f16x8 neg into a bitcast", "src/half.stv:3:14: in app.h: f16/bf16 lanes");
+    assert_half_refused(&["  %5 = vec.sqrt t3 %3 !0", "  vec.store () %2 0 %5"], "f16x8 sqrt into a store", "src/half.stv:3:14: in app.h: f16/bf16 lanes");
+    assert_half_refused(&["  %5 = vec.lt t5 %3 %3 !0", "  %6 = mask.to_vec t1 %5", "  vec.store () %1 0 %6"], "f16x8 compare into to_vec", "src/half.stv:3:14: in app.h: f16/bf16 lanes");
+    assert_half_refused(&["  %5 = vec.add t3 %3 %3", "  vec.store () %2 0 %5"], "f16x8 add without a site", "src/half.stv:2:4: in app.h: f16/bf16 lanes");
+    assert_half_refused(&["  %5 = vec.eq t5 %3 %3 !0", "  %6 = mask.select t3 %5 %3 %3", "  vec.store () %2 0 %6"], "f16x8 compare into select", "src/half.stv:3:14: in app.h: f16/bf16 lanes");
+}
+
+// The refusal a build gives before the optimizer: the op's position and fn, else its fn's name with
+// the note that the position is the fn's; none for a module whose f16/bf16 lanes only move.
+test fn half_lane_refusal_names_the_fn_the_op_is_in() {
+    let src = half_lane_module(&["  %5 = vec.add t3 %3 %3", "  vec.store () %2 0 %5"]);
+    let ld = read.read(src.as_slice());
+    debug.assert(ld.ok(), "test IR loads");
+    let e = simd.half_lane_refusal(&ld.m);
+    debug.assert(e.as_slice().eq(mem.str_bytes("src/half.stv:2:4: in app.h: f16/bf16 lanes on wasm32 support only loads, stores, lane moves, select, and float casts (the position of its fn)")), "a site-less op: its fn's name and position");
+    let src2 = half_lane_module(&["  %5 = vec.add t3 %3 %3 !0", "  vec.store () %2 0 %5"]);
+    let ld2 = read.read(src2.as_slice());
+    let e2 = simd.half_lane_refusal(&ld2.m);
+    debug.assert(e2.as_slice().eq(mem.str_bytes("src/half.stv:3:14: in app.h: f16/bf16 lanes on wasm32 support only loads, stores, lane moves, select, and float casts")), "an op with a site: its own position");
+    let src3 = half_lane_module(&["  %5 = vec.bitcast t3 %3", "  vec.store () %2 0 %5"]);
+    let ld3 = read.read(src3.as_slice());
+    debug.assert(simd.half_lane_refusal(&ld3.m).len() == 0, "moved lanes: no refusal");
 }
 
 // A cast to its own type copies the bits (no NaN is quieted or canonicalized): the same code as a bitcast.

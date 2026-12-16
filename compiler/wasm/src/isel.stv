@@ -305,6 +305,8 @@ pub view struct Cx {
     pub stack_res_mode: u8,
     // `out.len()` when the instruction being selected began (`begin_select`).
     pub sel_at: usize,
+    // `err` names its own position and fn (`fail_at`).
+    pub err_whole: bool,
     // Reusable iterative work stack for scalar expression tree flattening.
     pk: vec.Vec<u8>,
     pid: vec.Vec<u32>,
@@ -375,6 +377,7 @@ impl Cx {
             stack_val: NONE,
             stack_res_mode: 0,
             sel_at: 0,
+            err_whole: false,
             pk: vec.Vec::<u8>.new(),
             pid: vec.Vec::<u32>.new(),
             paux: vec.Vec::<u32>.new(),
@@ -449,26 +452,25 @@ impl Cx {
         if self.err.len() == 0 { bytes.push_str(&mut self.err, what); }
     }
 
-    // `fail` for a refusal of a source construct (`site`: the instruction's site row, or NONE): `what`,
-    // then ` at <file>:<line>:<col>` of the site, or, for an instruction without one (the IR gives
-    // sites to calls and trapping ops only), ` in the fn at <file>:<line>:<col>` of the fn's name.
+    // `fail` for a refusal of a source construct (`site`: the instruction's site row, or NONE), worded
+    // by `refusal_at`, whole: `take_err` adds no fn to it.
     pub fn fail_at(&mut self, what: &str, site: u32) {
         if self.err.len() > 0 { return; }
-        bytes.push_str(&mut self.err, what);
-        let m = self.m;
-        let mut s = site as usize;
-        if s < m.site_line.len() {
-            bytes.push_str(&mut self.err, " at ");
-        } else {
-            s = if self.f < m.fn_site.len() then m.fn_site.as_slice()[self.f] as usize else NONE as usize;
-            if s >= m.site_line.len() { return; }
-            bytes.push_str(&mut self.err, " in the fn at ");
-        }
-        self.err.extend_from_slice(m.site_file.row(s));
-        self.err.push(58);
-        bytes.push_u32(&mut self.err, m.site_line.as_slice()[s]);
-        self.err.push(58);
-        bytes.push_u32(&mut self.err, m.site_col.as_slice()[s]);
+        refusal_at(self.m, self.f, site, what, &mut self.err);
+        self.err_whole = true;
+    }
+
+    // The refusal of the fn being emitted, taken out: `fn <path>: <err>`, or the message of
+    // `fail_at` as it is.
+    pub fn take_err(&mut self) -> vec.Vec<u8> {
+        let e = mem.replace(&mut self.err, vec.Vec::<u8>.new());
+        if self.err_whole { return e; }
+        let mut msg = vec.Vec::<u8>.new();
+        bytes.push_str(&mut msg, "fn ");
+        bytes.push_path(&mut msg, self.m.fn_path.row(self.f));
+        bytes.push_str(&mut msg, ": ");
+        msg.extend_from_slice(e.as_slice());
+        return msg;
     }
 
     pub fn failed(&self) -> bool {
@@ -1575,6 +1577,30 @@ fn emit_inline_finish(cx: &mut Cx, i: usize, aux: u32) {
         return;
     }
     cx.fail("unsupported inline finish op");
+}
+
+// A refusal of a source construct in fn f of m: `<file>:<line>:<col>: in <fn>: <what>`. The position
+// and fn are those of site row `site` (inlined code keeps the rows of its source, so the fn is the
+// one the construct was written in); for an instruction without a site (the IR gives sites to calls
+// and trapping ops only) they are fn f's name and f, and ` (the position of its fn)` follows `what`.
+pub fn refusal_at(m: &model.Module, f: usize, site: u32, what: &str, out: &mut vec.Vec<u8>) {
+    let mut s = site as usize;
+    let own = s < m.site_line.len();
+    if !own { s = if f < m.fn_site.len() then m.fn_site.as_slice()[f] as usize else NONE as usize; }
+    let at = s < m.site_line.len();
+    if at {
+        out.extend_from_slice(m.site_file.row(s));
+        out.push(58);
+        bytes.push_u32(out, m.site_line.as_slice()[s]);
+        out.push(58);
+        bytes.push_u32(out, m.site_col.as_slice()[s]);
+        bytes.push_str(out, ": ");
+    }
+    bytes.push_str(out, "in ");
+    bytes.push_path(out, if own then m.site_fn.row(s) else m.fn_path.row(f));
+    bytes.push_str(out, ": ");
+    bytes.push_str(out, what);
+    if at && !own { bytes.push_str(out, " (the position of its fn)"); }
 }
 
 // Lowers instruction `i` into `cx.out`.

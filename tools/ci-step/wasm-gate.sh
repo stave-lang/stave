@@ -17,7 +17,8 @@
 #        program asserts every lane itself.
 #     4) `tests/conformance/run/simd_half_lanes.stv` (same three builds): f16/bf16 lanes moved as bits and
 #        converted to and from f32/f64 lanes, asserted bit for bit by the program.
-#     5) f16/bf16 lane arithmetic: every wasm32 build refuses it with a source position.
+#     5) f16/bf16 lane arithmetic: every wasm32 build refuses it with a source position and the fn it
+#        is written in.
 #   tools/ci-step/run.sh wasm-gate
 set -eu
 CALLER="$PWD"
@@ -579,8 +580,9 @@ cp "$ROOT/tests/conformance/run/simd_half_lanes.stv" "$OUT/half/src/main.stv"
 "$S1" build "$OUT/half" --release --target wasm32+simd128 -o "$OUT/half-simd128-rel.wasm"
 
 # 5. f16/bf16 lane arithmetic is refused with a source position (the op's, else its fn's: the IR gives
-#    sites to calls and trapping ops only) on every wasm32 build, also where simd128 would inline the op
-#    into its single use.
+#    sites to calls and trapping ops only) and the fn it is written in, on every wasm32 build, also
+#    where simd128 would inline the op into its single use and where `--release` inlines its fn into
+#    the caller (`half-call`).
 mkdir -p "$OUT/half-arith/src"
 cat > "$OUT/half-arith/stave.toml" <<'EOF'
 name = "wasm_half_arith"
@@ -602,9 +604,41 @@ for half_t in wasm32 wasm32+simd128; do
       echo "wasm-gate: f16x8 lane arithmetic built for $half_t $half_r" >&2
       exit 1
     fi
-    if ! grep -Eq 'f16/bf16 lanes on wasm32 support only .* (at src/main.stv:6:|in the fn at src/main.stv:3:)' "$OUT/half-arith.log"; then
+    if ! grep -Eq 'src/main.stv:(6:[0-9]+|3:4): in main.main: f16/bf16 lanes on wasm32 support only' "$OUT/half-arith.log"; then
       echo "wasm-gate: f16x8 lane arithmetic for $half_t $half_r: no refusal at its source position" >&2
       cat "$OUT/half-arith.log" >&2
+      exit 1
+    fi
+  done
+done
+mkdir -p "$OUT/half-call/src"
+cat > "$OUT/half-call/stave.toml" <<'EOF'
+name = "wasm_half_call"
+kind = "bin"
+EOF
+cat > "$OUT/half-call/src/main.stv" <<'EOF'
+import std.debug;
+
+fn dbl(a: f16x8) -> u16x8 {
+    return (a + a).bitcast::<u16x8>();
+}
+
+fn main() {
+    let a = u16x8.load(&[0x3c00u16, 0xc000, 0, 0x8000, 0x7c00, 0x7e01, 1, 0x7bff], 0).bitcast::<f16x8>();
+    let mut o: [u16; 8] = [0; 8];
+    dbl(a).store(&mut o, 0);
+    debug.assert(o[0] == 0x4000, "f16 add");
+}
+EOF
+for half_t in wasm32 wasm32+simd128; do
+  for half_r in "" --release; do
+    if "$S1" build "$OUT/half-call" $half_r --target "$half_t" -o "$OUT/half-call.wasm" >"$OUT/half-call.log" 2>&1; then
+      echo "wasm-gate: f16x8 lane arithmetic in a called fn built for $half_t $half_r" >&2
+      exit 1
+    fi
+    if ! grep -Eq 'src/main.stv:(4:[0-9]+|3:4): in main.dbl: f16/bf16 lanes on wasm32 support only' "$OUT/half-call.log"; then
+      echo "wasm-gate: f16x8 lane arithmetic in a called fn for $half_t $half_r: the refusal does not name that fn" >&2
+      cat "$OUT/half-call.log" >&2
       exit 1
     fi
   done

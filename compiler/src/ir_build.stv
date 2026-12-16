@@ -49,6 +49,7 @@ import std.vec;
 import ptx.callgraph as ptx_callgraph;
 import ptx.module as ptx_module;
 import wasm.module as wasm_module;
+import wasm.simd as wasm_simd;
 import x64.cg;
 import x64.module;
 import x64.stubs;
@@ -258,6 +259,8 @@ pub fn verify_why(lir_txt: &[u8]) -> vec.Vec<u8> {
 
 // Promotes canonical `lowered` module `m` to `checked` (extending and permuting `fn_nodes`),
 // runs `--release` full passes + bounds audit when `run_opt`, and captures requested dump text.
+// `codegen`: the module is built into a program, so a target's refusal that needs the code before
+// the optimizer is given here.
 pub fn promote_and_opt(
     file: &string.String,
     m: &mut model.Module,
@@ -271,6 +274,7 @@ pub fn promote_and_opt(
     ir_out: &mut Option<vec.Vec<u8>>,
     want_opt: bool,
     opt_out: &mut Option<vec.Vec<u8>>,
+    codegen: bool,
     err: &mut vec.Vec<u8>,
 ) -> i32 {
     if release { m.mode = model.MODE_RELEASE; }
@@ -303,6 +307,14 @@ pub fn promote_and_opt(
                 *ir_out = Option.Some(ir_txt);
             } else {
                 if !verify_final_module(m, audit_lower, err) { return EXIT_BUG; }
+            }
+            // wasm32's f16/bf16 lane refusal, while each op is in the fn it was written in
+            if codegen && release && run_opt && bytes.is_wasm_target(m.target) {
+                let why = wasm_simd.half_lane_refusal(&*m);
+                if why.len() > 0 {
+                    fmt_cmd.push_refusal(err, "codegen", why.as_slice());
+                    return EXIT_USAGE;
+                }
             }
             if release && run_opt {
                 let mut o_txt = vec.Vec::<u8>.new();
