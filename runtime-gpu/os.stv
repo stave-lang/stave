@@ -54,6 +54,7 @@ pub const SYS_PIPE2: usize = 41;
 pub const SYS_DUP3: usize = 42;
 pub const SYS_CHDIR: usize = 43;
 pub const SYS_PPOLL: usize = 44;
+pub const SYS_UTIMENSAT: usize = 45;
 
 pub const EPERM: isize = 1;
 pub const ENOENT: isize = 2;
@@ -80,6 +81,7 @@ pub const O_TRUNC: u32 = 512;
 pub const O_CLOEXEC: u32 = 524288;
 pub const O_PATH: u32 = 2097152;
 pub const AT_REMOVEDIR: u32 = 512;
+pub const AT_SYMLINK_NOFOLLOW: u32 = 256;
 pub const O_NONBLOCK: u32 = 2048;
 // the x86-64 host's value: the host channel passes open flags through
 pub const O_NOFOLLOW: u32 = 131072;
@@ -805,6 +807,14 @@ fn ppoll(fds: *mut u8, n: usize, ts: *const i64) -> isize {
     let _ = fds;
     let _ = n;
     let _ = ts;
+    return -ENOSYS;
+}
+
+pub unsafe("path points to a NUL-terminated byte string")
+fn utimensat_now(dirfd: i32, path: *const u8, flags: u32) -> isize {
+    let _ = dirfd;
+    let _ = path;
+    let _ = flags;
     return -ENOSYS;
 }
 

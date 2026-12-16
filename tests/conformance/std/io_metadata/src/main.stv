@@ -1,0 +1,163 @@
+// std.io file metadata, no-follow read, atomic synced write, and touch, on x86-64: the kind, size,
+// permission bits, and owner of a file, a directory, and a symlink (a process's own /proc links:
+// std has no way to make a symlink) with and without following it; a no-follow read that refuses
+// a symlink and a directory; an atomic write that sets its mode, replaces the file with a new
+// inode, and leaves no temporary file; a touch that moves the modification time forward.
+import std.debug;
+import std.env;
+import std.io;
+import std.mem;
+import std.string;
+import std.time;
+import std.vec;
+
+fn kind_text(k: io.Kind) -> &str {
+    return match k {
+        io.Kind.File => "file",
+        io.Kind.Dir => "dir",
+        io.Kind.Other => "other",
+    };
+}
+
+fn say_err(e: io.Error) {
+    match e {
+        io.Error.NotFound => { io.print("not found\n"); }
+        io.Error.PermissionDenied => { io.print("permission denied\n"); }
+        io.Error.IsDirectory => { io.print("is a directory\n"); }
+        io.Error.InvalidData => { io.print("invalid data\n"); }
+        io.Error.InvalidInput => { io.print("invalid input\n"); }
+        io.Error.Os(n) => { io.print(f"os {n}\n"); }
+    }
+}
+
+fn scratch() -> string.String {
+    let p = env.arg(0).unwrap();
+    let mut h: u64 = 14695981039346656037;
+    for b in p.as_bytes() { h = (h ^ (*b as u64)) *% 1099511628211; }
+    return f"/tmp/stave-io-metadata-{h}";
+}
+
+// The size of a directory, and the owner and mode of the working directory, vary by file system and
+// by where the test runs: only a file's size and the kind of any other are shown.
+fn show(label: &str, r: Result<io.Meta, io.Error>) {
+    io.print(f"{label}: ");
+    match r {
+        Result.Ok(m) => {
+            let k = kind_text(m.kind);
+            let ids = m.dev != 0 && m.ino != 0;
+            let times = m.mtime_ns != 0 && m.ctime_ns != 0;
+            if m.kind.is_file() {
+                io.print(f"{k} perm {m.perm} size {m.size} ids {ids} times {times}\n");
+            } else {
+                io.print(f"{k} ids {ids} times {times}\n");
+            }
+        }
+        Result.Err(e) => { say_err(e); }
+    }
+}
+
+fn show_read(label: &str, r: Result<io.FileRead, io.Error>) {
+    io.print(f"{label}: ");
+    match r {
+        Result.Ok(f) => {
+            let n = f.bytes.len();
+            let k = kind_text(f.meta.kind);
+            io.print(f"{n} bytes, {k} perm {f.meta.perm} size {f.meta.size}\n");
+        }
+        Result.Err(e) => { say_err(e); }
+    }
+}
+
+fn say(what: &str, r: Result<(), io.Error>) {
+    io.print(f"{what}: ");
+    match r {
+        Result.Ok(_) => { io.print("ok\n"); }
+        Result.Err(e) => { say_err(e); }
+    }
+}
+
+fn names(dir: &str) -> usize {
+    match io.read_dir(dir) {
+        Result.Ok(v) => { return v.len(); }
+        Result.Err(_) => { return 0; }
+    }
+}
+
+fn main() -> i32 {
+    let d = scratch();
+    let f = f"{d}/f.txt";
+    let a = f"{d}/atomic.bin";
+    let _ = io.remove_file(f.as_str());
+    let _ = io.remove_file(a.as_str());
+    io.create_dir_all(d.as_str()).unwrap();
+    io.write_file_mode(f.as_str(), mem.str_bytes("hello\n"), 416).unwrap();
+
+    show("file", io.metadata(f.as_str()));
+    show("file nofollow", io.metadata_nofollow(f.as_str()));
+    show("dir", io.metadata(d.as_str()));
+    show("dir nofollow", io.metadata_nofollow(d.as_str()));
+    show("cwd link", io.metadata("/proc/self/cwd"));
+    show("cwd link nofollow", io.metadata_nofollow("/proc/self/cwd"));
+    show("exe link nofollow", io.metadata_nofollow("/proc/self/exe"));
+    show("missing", io.metadata(f"{d}/none"));
+    show("missing nofollow", io.metadata_nofollow(f"{d}/none"));
+    show("below a file", io.metadata(f"{f}/x"));
+    show("nul", io.metadata("x\0y"));
+    show("nul nofollow", io.metadata_nofollow("x\0y"));
+
+    let fm = io.metadata(f.as_str()).unwrap();
+    let dm = io.metadata(d.as_str()).unwrap();
+    let same_owner = fm.uid == dm.uid && fm.dev == dm.dev && fm.ino != dm.ino;
+    let link = io.metadata_nofollow("/proc/self/cwd").unwrap();
+    let target = io.metadata("/proc/self/cwd").unwrap();
+    let distinct = link.ino != target.ino;
+    io.print(f"same owner {same_owner} link is not its target {distinct}\n");
+
+    show_read("read file", io.read_file_nofollow(f.as_str()));
+    show_read("read dir", io.read_file_nofollow(d.as_str()));
+    show_read("read cwd link", io.read_file_nofollow("/proc/self/cwd"));
+    show_read("read exe link", io.read_file_nofollow("/proc/self/exe"));
+    show_read("read missing", io.read_file_nofollow(f"{d}/none"));
+    show_read("read nul", io.read_file_nofollow("x\0y"));
+    let r = io.read_file_nofollow(f.as_str()).unwrap();
+    let same = r.meta.ino == fm.ino && r.meta.size == fm.size && r.meta.mtime_ns == fm.mtime_ns;
+    let got = r.bytes.len();
+    io.print(f"read meta is the file's {same} bytes {got}\n");
+
+    say("atomic one", io.write_file_atomic_synced(a.as_str(), mem.str_bytes("one"), 384));
+    show("atomic one meta", io.metadata_nofollow(a.as_str()));
+    let first = io.metadata(a.as_str()).unwrap();
+    say("atomic two", io.write_file_atomic_synced(a.as_str(), mem.str_bytes("second!"), 420));
+    show("atomic two meta", io.metadata_nofollow(a.as_str()));
+    let second = io.metadata(a.as_str()).unwrap();
+    let renewed = first.ino != second.ino;
+    io.print(f"replaced by a new inode {renewed}\n");
+    match io.read_to_string(a.as_str()) {
+        Result.Ok(s) => { io.print(f"read back {s}\n"); }
+        Result.Err(e) => { say_err(e); }
+    }
+    let n = names(d.as_str());
+    io.print(f"entries {n}\n");
+    say("atomic missing dir", io.write_file_atomic_synced(f"{d}/no/x", mem.str_bytes("x"), 420));
+    say("atomic over dir", io.write_file_atomic_synced(d.as_str(), mem.str_bytes("x"), 420));
+    say("atomic nul", io.write_file_atomic_synced("x\0y", mem.str_bytes("x"), 420));
+    let n2 = names(d.as_str());
+    io.print(f"entries after failures {n2}\n");
+
+    let before = io.metadata(f.as_str()).unwrap().mtime_ns;
+    let t0 = time.now_ns();
+    while time.now_ns() - t0 < 50000000 {}
+    say("touch", io.touch(f.as_str()));
+    let after = io.metadata(f.as_str()).unwrap();
+    let moved = after.mtime_ns > before;
+    let size_kept = after.size == 6;
+    let perm_kept = after.perm == 416;
+    io.print(f"touch moved mtime forward {moved} size kept {size_kept} perm kept {perm_kept}\n");
+    say("touch missing", io.touch(f"{d}/none"));
+    say("touch nul", io.touch("x\0y"));
+
+    say("rm f", io.remove_file(f.as_str()));
+    say("rm atomic", io.remove_file(a.as_str()));
+    say("rmdir", io.remove_dir(d.as_str()));
+    return 0;
+}

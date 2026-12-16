@@ -9,10 +9,26 @@
 // the entry a regular file (not a symlink), both owned by this user and writable by no one else,
 // and the trailer matches; anything else is a miss, which costs a rebuild. The checksum catches a
 // damaged, torn, or renamed entry; it is no signature: the owner checks keep other users out.
+//
+// The compiler is told by (device, inode, size, modification time, change time) of its file, not
+// by its bytes. The change time is kernel-kept and cannot be set back, which is what makes a
+// rewrite with a restored modification time differ. A file system without a real change time
+// (sshfs, vfat) or a restored snapshot (the same inode, times, and device come back) can give a
+// stale hit: a shim built by another compiler is linked. `STAVE_SHIM_CACHE=0` avoids it.
+//
+// Only the final directory is checked; its parents are not, and every operation re-joins
+// directory and name. A parent owned by another user can swap the directory for a symlink after
+// the check. That can serve only entries that pass every entry check above (an entry of this
+// user, whose trailer names its own key), never another program's shim, and it can place a
+// `gpu-shim-` entry into, and delete `gpu-shim-` entries and stale temporary files from, the
+// directory the swap names. Nothing is executed from the cache: a shim is read whole and embedded.
+//
+// A hit refreshes the entry's modification time, so a store keeps the entries used most recently.
 import paths;
 import text;
 import ir.bytes;
 import obj.stub;
+import std.atomic;
 import std.env;
 import std.hash;
 import std.io;
@@ -24,7 +40,7 @@ import std.vec;
 // Set to `0`, no cache is read or written.
 pub const ENV_SWITCH: &str = "STAVE_SHIM_CACHE";
 
-// A store keeps this many entries, the newest by modification time.
+// A store keeps this many entries, the most recently used (stored or hit) by modification time.
 pub const KEEP: usize = 8;
 
 // A store removes a temporary file of this cache last modified this long before it (a write
@@ -123,6 +139,43 @@ fn owned(m: &io.Meta, uid: u32) -> bool {
     return m.uid == uid && (m.perm & WRITE_GO) == 0;
 }
 
+// Why a cache directory is not used.
+pub enum Refusal {
+    // it cannot be made or looked at, or the user id is unknown
+    Unavailable,
+    // it is no directory (or a symlink), or another user owns it
+    NotOwned,
+    // group or others may write it
+    SharedWrite,
+}
+
+static WARNED: atomic.Bool = atomic.Bool.new(false);
+
+impl Refusal {
+    // What the user can mend, as the reason the cache is disabled; None for a refusal with no
+    // message.
+    pub fn reason(&self) -> Option<&str> {
+        let mut why: Option<&str> = Option.None;
+        match self {
+            Refusal.Unavailable => {}
+            Refusal.NotOwned => { why = Option.Some("it is not a directory owned by you"); }
+            Refusal.SharedWrite => { why = Option.Some("it is writable by group or others"); }
+        }
+        return why;
+    }
+
+    // The warning line for a refused `dir`, only the first time in this process.
+    pub fn warning(&self, dir: &str) -> Option<string.String> {
+        match self.reason() {
+            Option.Some(r) => {
+                if WARNED.swap(true) { return Option.None; }
+                return Option.Some(f"stave: warning: GPU shim cache {dir} is disabled: {r} (fix its owner or mode, or set {ENV_SWITCH}=0)\n");
+            }
+            Option.None => { return Option.None; }
+        }
+    }
+}
+
 // An open cache: its directory and the user id it trusts.
 pub struct Cache {
     dir: string.String,
@@ -132,23 +185,33 @@ pub struct Cache {
 // The cache in `dir`, created if missing. None when it cannot be made, the user id is unknown, or
 // `dir` is not a directory of this user that no one else may write.
 pub fn open(dir: &str) -> Option<Cache> {
-    if io.create_dir_all(dir).is_err() { return Option.None; }
+    return match open_checked(dir) {
+        Result.Ok(c) => Option.Some(c),
+        Result.Err(_) => Option.None,
+    };
+}
+
+// `open`, saying why a directory is refused.
+pub fn open_checked(dir: &str) -> Result<Cache, Refusal> {
+    if io.create_dir_all(dir).is_err() { return Result.Err(Refusal.Unavailable); }
     let mut uid: u32 = 0;
     match euid() {
         Option.Some(u) => { uid = u; }
-        Option.None => { return Option.None; }
+        Option.None => { return Result.Err(Refusal.Unavailable); }
     }
-    match io.lmeta(dir) {
+    match io.metadata_nofollow(dir) {
         Result.Ok(m) => {
-            if !m.kind.is_dir() || !owned(&m, uid) { return Option.None; }
+            if !m.kind.is_dir() || m.uid != uid { return Result.Err(Refusal.NotOwned); }
+            if !owned(&m, uid) { return Result.Err(Refusal.SharedWrite); }
         }
-        Result.Err(_) => { return Option.None; }
+        Result.Err(_) => { return Result.Err(Refusal.Unavailable); }
     }
-    return Option.Some(Cache.{ dir: string.String.from_str(dir), uid: uid });
+    return Result.Ok(Cache.{ dir: string.String.from_str(dir), uid: uid });
 }
 
 impl Cache {
-    // The shim of entry `name`, when the entry passes every check (above).
+    // The shim of entry `name`, when the entry passes every check (above); a hit refreshes the
+    // entry's modification time (a failure to do so is ignored).
     pub fn load(&self, name: &str) -> Option<vec.Vec<u8>> {
         let p = paths.join(self.dir.as_str(), name);
         let mut b = vec.Vec::<u8>.new();
@@ -165,6 +228,7 @@ impl Cache {
         let want = trailer(name, &b[0..body]);
         if !text.eq(&b[body..b.len()], want.as_slice()) { return Option.None; }
         b.truncate(body);
+        let _ = io.touch(p.as_str());
         return Option.Some(b);
     }
 
@@ -180,13 +244,13 @@ impl Cache {
         return true;
     }
 
-    // Keeps the `KEEP` newest entries (`keep`, just written, among them) and removes this cache's
+    // Keeps the `KEEP` most recently used entries (`keep`, just written, among them) and removes this cache's
     // temporary files last modified `STALE_TMP_NS` or more before `keep`.
     fn prune(&self, keep: &str) {
         let d = self.dir.as_str();
         let kp = paths.join(d, keep);
         let mut now: u64 = 0;
-        match io.lmeta(kp.as_str()) {
+        match io.metadata_nofollow(kp.as_str()) {
             Result.Ok(m) => { now = m.mtime_ns; }
             Result.Err(_) => { return; }
         }
@@ -203,7 +267,7 @@ impl Cache {
             let is_entry = text.starts_with(n, mem.str_bytes(ENTRY_PREFIX)) && !text.eq_str(n, keep);
             if !is_tmp && !is_entry { continue; }
             let p = paths.join(d, text.string_of(n).as_str());
-            match io.lmeta(p.as_str()) {
+            match io.metadata_nofollow(p.as_str()) {
                 Result.Ok(m) => {
                     if !m.kind.is_file() { continue; }
                     if is_tmp {
@@ -280,7 +344,7 @@ pub fn compiler_identity() -> Option<vec.Vec<u8>> {
             Result.Err(_) => Option.None,
         };
     }
-    return match io.meta("/proc/self/exe") {
+    return match io.metadata("/proc/self/exe") {
         Result.Ok(m) => Option.Some(identity_of(&m)),
         Result.Err(_) => Option.None,
     };

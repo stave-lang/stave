@@ -250,13 +250,13 @@ fn meta_with(path: &str, flags: u32) -> Result<Meta, Error> {
 }
 
 // The `Meta` of what path names, following symlinks (a dangling one is `NotFound`).
-pub fn meta(path: &str) -> Result<Meta, Error> {
+pub fn metadata(path: &str) -> Result<Meta, Error> {
     return meta_with(path, 0);
 }
 
 // The `Meta` of what path names without following a symlink in its last component (then the
 // kind is `Other`).
-pub fn lmeta(path: &str) -> Result<Meta, Error> {
+pub fn metadata_nofollow(path: &str) -> Result<Meta, Error> {
     return meta_with(path, os.O_NOFOLLOW);
 }
 
@@ -639,6 +639,18 @@ fn unlinkat_retry(dirfd: i32, path: *const u8, flags: u32) -> isize {
     loop {
         let r = unsafe("path points to a NUL-terminated byte string (this fn's obligation)") os.unlinkat(dirfd, path, flags);
         if r != -os.EINTR { return r; }
+    }
+}
+
+// Sets the modification and access times of what path names to now; a symlink in the last
+// component is itself the target.
+pub fn touch(path: &str) -> Result<(), Error> {
+    let z = c_path(path)?;
+    loop {
+        let r = unsafe("z is NUL-terminated and alive during the call") os.utimensat_now(os.AT_FDCWD, mem.slice_ptr(z.as_slice()), os.AT_SYMLINK_NOFOLLOW);
+        if r == -os.EINTR { continue; }
+        if r < 0 { return Result.Err(made(error_of(r))); }
+        return Result.Ok(());
     }
 }
 

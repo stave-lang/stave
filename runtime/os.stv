@@ -56,6 +56,7 @@ pub const SYS_PIPE2: usize = 41;
 pub const SYS_DUP3: usize = 42;
 pub const SYS_CHDIR: usize = 43;
 pub const SYS_PPOLL: usize = 44;
+pub const SYS_UTIMENSAT: usize = 45;
 
 // ---- Linux ABI constants (identical on x86-64 and AArch64) ----
 pub const EPERM: isize = 1;
@@ -84,6 +85,8 @@ pub const O_CLOEXEC: u32 = 524288;
 // opens the path itself (fstat only, no read or write); follows symlinks, never blocks on a FIFO
 pub const O_PATH: u32 = 2097152;
 pub const AT_REMOVEDIR: u32 = 512;
+// `utimensat` flag: a final symlink is itself the target
+pub const AT_SYMLINK_NOFOLLOW: u32 = 256;
 // an open that never waits (a FIFO opened for reading has no writer yet)
 pub const O_NONBLOCK: u32 = 2048;
 // an open that refuses a symlink as the last path component (ELOOP)
@@ -440,6 +443,12 @@ fn memfd_create(name: *const u8, flags: u32) -> isize {
 pub unsafe("fds..fds+8n is writable; ts is null or two readable i64 words")
 fn ppoll(fds: *mut u8, n: usize, ts: *const i64) -> isize {
     return unsafe("ppoll writes only the revents words of the n records at fds and reads ts, as this fn's obligation allows") sys.sc5(SYS_PPOLL, mut_arg(fds), n, ts as usize, 0, 8);
+}
+
+// Sets the access and modification times of path (relative to dirfd) to now.
+pub unsafe("path points to a NUL-terminated byte string")
+fn utimensat_now(dirfd: i32, path: *const u8, flags: u32) -> isize {
+    return unsafe("utimensat reads the NUL-terminated string at path (this fn's obligation); its times pointer is null, so it reads no other memory") sys.sc4(SYS_UTIMENSAT, fd_arg(dirfd), ptr_arg(path), 0, flags as usize);
 }
 
 pub unsafe("buf..buf+len is writable")
