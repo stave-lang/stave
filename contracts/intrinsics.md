@@ -200,6 +200,7 @@ enum payload `T` has.
 | Intrinsic | Arch | Lowering |
 |---|---|---|
 | `copy_bytes(dst: *mut u8, src: *const u8, n: usize)` | x86-64 / AArch64 | `call` / `bl std.slice.copy_raw` (Stave convention, the three operands as its arguments) |
+| same | PTX | inline: one `isspacep.global` test per pointer that may be in several state spaces, before the loop; both in one space each, `n >= 32` picks the widest unit, 16, 8 or 4 bytes, whose alignment `dst` and `src` share (`dst ^ src`), copies bytes up to a `dst` boundary of it, then units (`.v2.u64`, `.u64`, `.u32`; four per iteration while they fit), then bytes; else (no shared 4-byte alignment, a constant `n < 32`, or a local, shared or const buffer behind a generic pointer) a byte loop. Nothing for a constant `n = 0` |
 
 - **Contract.** The `n` bytes at `src` move to `dst`; the two ranges share no byte (the
   caller's obligation). It is not a read or write of any typed value: a byte no store
@@ -230,7 +231,7 @@ enum payload `T` has.
 |---|---|---|
 | `fill_bytes(dst: *mut u8, val: u8, n: usize)` | x86-64 / AArch64 | `call` / `bl std.slice.fill_raw` (Stave convention, the three operands as its arguments) |
 | same | wasm32 | `memory.fill` (bulk memory is in every wasm32 target: `copy_bytes` is `memory.copy`) |
-| same | PTX | an inline loop of `st.u8` (nothing for a constant `n = 0`) |
+| same | PTX | inline: when `dst` may be in several state spaces, one `isspacep.global` test before the loop; in one space, `n >= 32` stores bytes up to a 16-byte boundary, then `val` splat into `st.v4.u32` (four per iteration while they fit), then bytes; else (a local or shared buffer behind a generic pointer, or a constant `n < 32`) a `st.u8` loop. Nothing for a constant `n = 0` |
 
 - **Contract.** Each of the `n` bytes at `dst` becomes `val`: `n` stores of a `u8`, so the range
   may be uninitialized before and is initialized after; `n = 0` touches nothing (`dst` may

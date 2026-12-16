@@ -2170,23 +2170,9 @@ fn emit_lane_mem_body(s: &mut cx.Cx, is_load: bool, is_masked: bool, sp_suffix: 
 }
 
 fn emit_vec_mem_transfer(s: &mut cx.Cx, is_load: bool, is_masked: bool, sp: u8, elem_ptr: u32, loc_id: u32, sh: VShape, lane_preds: &[u32]) {
-    if is_load && sp == cx.SP_CONST {
-        let p_con = s.emit_cvta_to("const", elem_ptr);
-        emit_lane_mem_body(s, true, is_masked, ".const", p_con, loc_id, sh, lane_preds);
-        return;
-    }
-    if !s.has_mixed || (!s.is_program && sp == cx.SP_GLOBAL) || sp == cx.SP_SHARED || (!s.is_program && sp == cx.SP_NONE) {
-        emit_lane_mem_body(s, is_load, is_masked, cx.space_suffix(sp), elem_ptr, loc_id, sh, lane_preds);
-        return;
-    }
-    if sp == cx.SP_GLOBAL || sp == cx.SP_NONE {
-        let p_glo = s.emit_cvta_to("global", elem_ptr);
-        emit_lane_mem_body(s, is_load, is_masked, ".global", p_glo, loc_id, sh, lane_preds);
-        return;
-    }
-    if sp == cx.SP_LOCAL {
-        let p_loc = s.emit_cvta_to("local", elem_ptr);
-        emit_lane_mem_body(s, is_load, is_masked, ".local", p_loc, loc_id, sh, lane_preds);
+    let (k, p_fix) = s.fixed_space(sp, elem_ptr, is_load);
+    if k != cx.SP_NONE {
+        emit_lane_mem_body(s, is_load, is_masked, cx.fixed_suffix(k), p_fix, loc_id, sh, lane_preds);
         return;
     }
     let id = s.out.len();
