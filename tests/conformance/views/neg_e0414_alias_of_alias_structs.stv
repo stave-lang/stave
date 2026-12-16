@@ -1,0 +1,32 @@
+//~ CHECK-ONLY
+// An alias whose target names another alias and a struct, each refusing a view: at a use of the
+// outer alias the inner alias and the struct are each reported once, the struct behind the inner
+// alias not again.
+trait K {}
+
+impl K for u32 {}
+
+impl K for &u32 {}
+
+struct W<T: K> {
+    pub x: T,
+}
+
+type A<T: K> = W<T>;
+
+struct V2<T> {
+    pub x: T,
+}
+
+struct Two<X: view, Y: view> {
+    pub x: X,
+    pub y: Y,
+}
+
+type D2<U> = Two<A<&U>, V2<&U>>; //~ ERROR E0414
+//~^ ERROR E0414
+
+fn f(d: D2<u32>) {} //~ ERROR E0414
+//~^ ERROR E0414
+
+fn main() {}

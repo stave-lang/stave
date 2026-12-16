@@ -99,9 +99,10 @@ struct Pass {
     alias_phase: u8,
 }
 
-// `alias_phase`: no dedup; the alias sites of an expansion (record each refused view at its
-// span); the struct and enum sites of that expansion (a view refused at the span already is not
-// reported again: an alias inside an alias's target and the struct behind it are one written site).
+// `alias_phase`: no dedup; the alias sites of an expansion (record each refused view at its span
+// with the struct or enum behind the alias); the struct and enum sites of that expansion (a view
+// refused at the span already for that struct is not reported again: an alias inside an alias's
+// target and the struct behind it are one written site; another struct there is reported).
 const AP_OFF: u8 = 0;
 const AP_RECORD: u8 = 1;
 const AP_FILTER: u8 = 2;
@@ -715,7 +716,13 @@ fn param(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &d
     if view_hit {
         if !ps.report { return 0; }
         if ps.alias_phase != AP_OFF {
-            let key = (((at.f as u64) << 32) ^ at.s as u64) *% 0x100000001b3 ^ v as u64;
+            // the struct or enum the refusal stands for: an alias's target's, else the decl's own
+            let mut behind = at.gen;
+            if ds.kind.as_slice()[at.gen as usize] == decls.DK_TYPE_ALIAS {
+                let tt = sg.cx.ty.as_slice()[at.gen as usize];
+                behind = if tt != NONE && tt != types.ERR && sg.cx.tab.tag_of(tt) == types.TK_ADT then sg.cx.tab.a_of(tt) else NONE;
+            }
+            let key = ((((at.f as u64) << 32) ^ at.s as u64) *% 0x100000001b3 ^ v as u64) *% 0x100000001b3 ^ behind as u64;
             if ps.alias_phase == AP_FILTER && ps.alias_views.get(key) != NONE { return P_HIT; }
             if ps.alias_phase == AP_RECORD { let _ = ps.alias_views.insert(key, 0); }
         }
