@@ -1,7 +1,7 @@
 //~ CHECK-ONLY
 // f16 and bf16 lanes move as their 2-byte bit patterns (select, permute, split and join, compress and
-// expand, widen) and convert to and from f32 and f64 lanes rounding once to nearest even: ties, subnormals,
-// overflow to infinity, NaN, and signed zero. Every result is asserted bit for bit. The x86-64 and AArch64
+// expand, widen, a cast to their own type) and convert to and from f32 and f64 lanes rounding once to
+// nearest even: ties, subnormals, overflow to infinity, NaN, and signed zero. Every result is asserted bit for bit. The x86-64 and AArch64
 // backends have no f16/bf16 lanes, so the suite only checks it; the wasm gate runs it on every wasm32 build.
 import std.debug;
 
@@ -128,8 +128,21 @@ fn to_half() {
     }
 }
 
+fn identity() {
+    // A cast to its own type is a bit copy: signaling NaNs and NaN payloads pass unchanged.
+    let want: [u16; 8] = [0x7c01, 0x7e01, 0xfd55, 0x8000, 0x0001, 0x3c00, 0xfc00, 0x7bff];
+    let a = u16x8.load(&want, 0).bitcast::<f16x8>();
+    let mut o: [u16; 8] = [0; 8];
+    (a as~ f16x8).bitcast::<u16x8>().store(&mut o, 0);
+    for i in 0..8usize {
+        debug.assert(o[i] == want[i], "f16x8 as~ f16x8");
+    }
+    check16("bf16x4 as~ bf16x4", bits_b(b4([0x7f81, 0xffc1, 0x8000, 0x0001]) as~ bf16x4), [0x7f81, 0xffc1, 0x8000, 0x0001]);
+}
+
 fn main() {
     moves();
+    identity();
     to_f32();
     to_half();
 }
