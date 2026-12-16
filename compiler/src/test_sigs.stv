@@ -518,3 +518,37 @@ test fn reverse_dependency_chains_settle() {
     debug.assert(value_is(&o, &sg, "LEN", false, 2) && value_is(&o, &sg, "SS", false, 6000), "a reverse alias chain and a struct reach the chain's values");
     debug.assert(fails(&o, &sg, "D0") && fails(&o, &sg, "D250") && fails(&o, &sg, "D499"), "a chain that ends in a cycle has no value");
 }
+
+// Decls that name every link of a chain that settles one link per round: a const's value, an
+// alias's array length, and an array length of `size_of`s of structs that wait on the chain. Each
+// wakes once per link and resumes its scan where it stopped, and every value still settles.
+test fn fan_in_dependencies_settle() {
+    let n: u32 = 3000;
+    let m: u32 = 100;
+    let mut src = vec.Vec::<u8>.new();
+    src.extend_from_slice(mem.str_bytes("const C0: usize = 1;\n"));
+    for k in 1..n {
+        push_decl(&mut src, "const C", k, ": usize = C", k - 1, " + 1;\n");
+    }
+    for k in 0..m {
+        push_decl(&mut src, "struct S", k, " { a: [u8; C", k, "] }\n");
+    }
+    src.extend_from_slice(mem.str_bytes("const FAN: usize = C0"));
+    for k in 1..n {
+        push_decl(&mut src, " + C", k, "", NONE, "");
+    }
+    src.extend_from_slice(mem.str_bytes(";\ntype FA = [u8; C0"));
+    for k in 1..m {
+        push_decl(&mut src, " + C", k, "", NONE, "");
+    }
+    src.extend_from_slice(mem.str_bytes("];\nconst FL: usize = size_of::<FA>();\ntype SA = [u8; size_of::<S0>()"));
+    for k in 1..m {
+        push_decl(&mut src, " + size_of::<S", k, ">()", NONE, "");
+    }
+    src.extend_from_slice(mem.str_bytes("];\nconst SL: usize = size_of::<SA>();\nfn main() -> i32 { return 0; }\n"));
+    let (o, sg) = build(text.string_of(src.as_slice()).as_str());
+    debug.assert(sg.cx.skip == consteval.CV_NONE, "nothing undecided");
+    debug.assert(value_is(&o, &sg, "FAN", false, 4501500), "a const naming every link has the sum");
+    debug.assert(value_is(&o, &sg, "FL", false, 5050), "an alias length naming every link has the sum");
+    debug.assert(value_is(&o, &sg, "SL", false, 5050), "an alias length over the sizes of waiting structs has the sum");
+}
