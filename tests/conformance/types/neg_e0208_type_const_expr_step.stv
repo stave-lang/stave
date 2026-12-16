@@ -3,8 +3,8 @@
 // whose type has no such member: in an alias's array length or const argument, a struct field's
 // type, a fn param's, a const's, a static's (also a const argument of `sync.Mutex`), an impl's
 // self type, a local's annotation, a turbofish, and the type of `size_of` in a const and in a body.
-// Once at the step, also where the alias is used again; a step to a member the value has is its
-// value.
+// Once at the step, also where the alias is used again; a suffixed or oversized tuple index names
+// no element; a step to a member the value has is its value.
 import std.sync;
 
 struct Pt {
@@ -30,6 +30,8 @@ type AliasMissing = [u8; P.b]; //~ ERROR E0208
 type AliasEnum = [u8; EA.a]; //~ ERROR E0208
 type AliasTuple = [u8; Q.5]; //~ ERROR E0208
 type AliasIndex = [u8; R.0]; //~ ERROR E0208
+type AliasSuffixed = [u8; Q.1usize]; //~ ERROR E0208
+type AliasOversized = [u8; Q.99999999999999999999]; //~ ERROR E0208
 type AliasArg = G<{R.a}>; //~ ERROR E0208
 type Fine = [u8; P.a + Q.1];
 
@@ -52,6 +54,8 @@ static M: sync.Mutex<u32, {R.a as% u32}> = sync.Mutex::<u32, {3}>.new(0); //~ ER
 fn param(x: [u8; R.a]) {} //~ ERROR E0208
 
 fn param_arg(x: &G<{R.a}>) {} //~ ERROR E0208
+
+fn param_suffixed(x: [u8; Q.1u8]) {} //~ ERROR E0208
 
 impl G<{R.b}> { //~ ERROR E0208
     fn m(&self) {}

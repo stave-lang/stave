@@ -4133,11 +4133,8 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
             let (s, e2) = lit_text(t, set, cut, it, p + 1);
             let f = cut.file.as_slice()[it as usize] as usize;
             let (v, big, suf) = parse_int(&set.file(f)[s..e2]);
-            if big || suf != 0 {
-                ev.fail(CV_FAIL);
-                return (NONE, 0, 0);
-            }
-            if cx.tab.tag_of(cur) != types.TK_TUPLE || v >= cx.tab.x(cur).len() as u64 {
+            // A suffixed or oversized index names no element, as in a body.
+            if big || suf != 0 || cx.tab.tag_of(cur) != types.TK_TUPLE || v >= cx.tab.x(cur).len() as u64 {
                 no_field(cx, ev, cur, p + 1);
                 return (NONE, 0, 0);
             }
