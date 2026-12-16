@@ -1103,7 +1103,8 @@ fn lower_and_emit(
     }
     let mut fn_nodes = lw_stack.collect_fn_nodes(&lo, &module, cg);
     let run_opt = (cli.is_build && !cli.emit) || cli.tests || cli.wants(D_OPT);
-    let rc = ir_build.promote_and_opt(&cli.root, &mut module, &mut fn_nodes, cli.release, run_opt, ir_cmd.full_pass, cli.wants(D_LIR), lir_out, cli.wants(D_IR), ir_out, cli.wants(D_OPT), opt_out, cli.is_build && !cli.emit, ir_err);
+    let mut half_hint = vec.Vec::<u8>.new();
+    let rc = ir_build.promote_and_opt(&cli.root, &mut module, &mut fn_nodes, cli.release, run_opt, ir_cmd.full_pass, cli.wants(D_LIR), lir_out, cli.wants(D_IR), ir_out, cli.wants(D_OPT), opt_out, if cli.is_build && !cli.emit then Option.Some(&mut half_hint) else Option.None, ir_err);
     if rc != fmt_cmd.EXIT_OK {
         *ir_err_code = rc;
         return;
@@ -1171,6 +1172,7 @@ fn lower_and_emit(
                 image_only: cli.gpu_image_only,
                 names: cli.names,
             };
+            let mark = ir_err.len();
             match ir_build.emit_and_link_with(&module, &gpu_data, wasm_init, wasm_max, gpu_opts, ir_err, &mut em) {
                 Result.Ok(eb) => {
                     *has_elf = true;
@@ -1180,7 +1182,10 @@ fn lower_and_emit(
                     if !cli.gpu_image_only { stats.add_timed(dump_stats.S_LINK, em.link_ns, module.fns() as u64); }
                     if cli.summary { stack_summary(stack_out, &em, &module, &fn_nodes, cg, &*sg, ds, fl, md, nm, cli.root.as_str(), lx, set, toks, target_row); }
                 }
-                Result.Err(ec) => { *ir_err_code = ec; }
+                Result.Err(ec) => {
+                    *ir_err_code = ec;
+                    ir_build.name_half_refusal(ir_err, mark, half_hint.as_slice());
+                }
             }
         }
     }

@@ -1345,8 +1345,9 @@ fn half_lanes_lower_in(m: &model.Module, vlo: usize, i: usize) -> bool {
 }
 
 // The refusal (`isel.refusal_at`) of the first f16/bf16 lane op of m that wasm32 does not lower,
-// else empty. A build runs it before the optimizer, while each op is still in the fn it was written
-// in: inlining moves a site-less op into its caller, where codegen could name only the caller.
+// else empty, dead ops included. A release build asks it before the optimizer, while each op is
+// still in the fn it was written in, only to word codegen's own refusal of such an op: inlining
+// moves a site-less op into its caller, where codegen could name only the caller.
 pub fn half_lane_refusal(m: &model.Module) -> vec.Vec<u8> {
     let mut out = vec.Vec::<u8>.new();
     for f in 0..m.fns() {

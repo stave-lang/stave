@@ -643,6 +643,30 @@ for half_t in wasm32 wasm32+simd128; do
     fi
   done
 done
+# An unused f16/bf16 lane op is dead code, which codegen drops: every build succeeds.
+mkdir -p "$OUT/half-dead/src"
+cat > "$OUT/half-dead/stave.toml" <<'EOF'
+name = "wasm_half_dead"
+kind = "bin"
+EOF
+cat > "$OUT/half-dead/src/main.stv" <<'EOF'
+import std.debug;
+
+fn main() {
+    let a = u16x8.load(&[0x3c00u16, 0, 0, 0, 0, 0, 0, 0], 0).bitcast::<f16x8>();
+    let d = a + a;
+    debug.assert(true, "dead f16 add");
+}
+EOF
+for half_t in wasm32 wasm32+simd128; do
+  for half_r in "" --release; do
+    if ! "$S1" build "$OUT/half-dead" $half_r --target "$half_t" -o "$OUT/half-dead.wasm" >"$OUT/half-dead.log" 2>&1; then
+      echo "wasm-gate: a dead f16x8 add refused for $half_t $half_r" >&2
+      cat "$OUT/half-dead.log" >&2
+      exit 1
+    fi
+  done
+done
 
 cat > "$OUT/verify.mjs" <<'EOF'
 import fs from 'node:fs';
