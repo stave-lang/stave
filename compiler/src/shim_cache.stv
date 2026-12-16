@@ -1,11 +1,18 @@
 // The on-disk cache of the GPU host shim that a `gpu-sm86` link builds from source:
-// `$XDG_CACHE_HOME/stave/gpu-shim/` (else `$HOME/.cache/stave/gpu-shim/`), one file per key. The
-// key covers everything the bytes depend on: the compiler executable and every input of the shim
-// build (paths and texts), each length-prefixed so no two input lists hash the same stream. An
-// entry is only a hint: the caller checks it as a shim, and a miss, a bad entry, or a failed write
-// costs a rebuild, never a wrong executable.
+// `$XDG_CACHE_HOME/stave/gpu-shim/` (else `$HOME/.cache/stave/gpu-shim/`; none when
+// `STAVE_SHIM_CACHE=0`), one file per key. The key covers everything the bytes depend on: the
+// compiler executable (`compiler_identity`) and every input of the shim build (paths and texts),
+// each length-prefixed so no two input lists hash the same stream.
+//
+// An entry is the shim and a trailer: `MAGIC`, the shim's length, and a 128-bit checksum of the
+// entry name and the shim. It is used only when the directory is a directory (not a symlink) and
+// the entry a regular file (not a symlink), both owned by this user and writable by no one else,
+// and the trailer matches; anything else is a miss, which costs a rebuild. The checksum catches a
+// damaged, torn, or renamed entry; it is no signature: the owner checks keep other users out.
 import paths;
+import text;
 import ir.bytes;
+import obj.stub;
 import std.env;
 import std.hash;
 import std.io;
@@ -14,8 +21,34 @@ import std.path;
 import std.string;
 import std.vec;
 
-// The cache directory, None when neither variable names an absolute directory.
+// Set to `0`, no cache is read or written.
+pub const ENV_SWITCH: &str = "STAVE_SHIM_CACHE";
+
+// A store keeps this many entries, the newest by modification time.
+pub const KEEP: usize = 8;
+
+// A store removes a temporary file of this cache last modified this long before it (a write
+// killed before its rename); a live write is far younger.
+pub const STALE_TMP_NS: u64 = 3600000000000;
+
+const MAGIC: &str = "stvshim1";
+const TRAILER: usize = 32;
+const ENTRY_PREFIX: &str = "gpu-shim-";
+const TMP_PREFIX: &str = ".gpu-shim-";
+const TMP_MARK: &str = ".tmp.";
+
+// group- and other-write permission bits (0o022)
+const WRITE_GO: u32 = 18;
+
+// The cache directory, None when the cache is switched off or neither variable names an absolute
+// directory.
 pub fn dir() -> Option<string.String> {
+    match env.var(ENV_SWITCH) {
+        Option.Some(v) => {
+            if text.eq_str(v.as_bytes(), "0") { return Option.None; }
+        }
+        Option.None => {}
+    }
     match env.var("XDG_CACHE_HOME") {
         Option.Some(x) => {
             if path.is_absolute_bytes(x.as_bytes()) { return Option.Some(paths.join(x.as_str(), "stave/gpu-shim")); }
@@ -59,7 +92,7 @@ impl Key {
     // The entry name: `gpu-shim-<build id>-<32 hex digits>`.
     pub fn name(&self, build_id: &str) -> string.String {
         let mut v = vec.Vec::<u8>.new();
-        bytes.push_str(&mut v, "gpu-shim-");
+        bytes.push_str(&mut v, ENTRY_PREFIX);
         bytes.push_str(&mut v, build_id);
         v.push(45);
         bytes.push_hex(&mut v, self.a.finish(), 16);
@@ -71,28 +104,194 @@ impl Key {
     }
 }
 
-// The bytes of entry `name` in `dir`, if there is one.
-pub fn load(dir: &str, name: &str) -> Option<vec.Vec<u8>> {
-    let p = paths.join(dir, name);
-    return match io.read_file(p.as_str()) {
-        Result.Ok(b) => Option.Some(b),
-        Result.Err(_) => Option.None,
-    };
+// The trailer of entry `name` holding `shim`.
+fn trailer(name: &str, shim: &[u8]) -> vec.Vec<u8> {
+    let mut k = Key.new();
+    k.add_str(name);
+    k.add(shim);
+    let mut t = vec.Vec::<u8>.with_capacity(TRAILER);
+    bytes.push_str(&mut t, MAGIC);
+    stub.push64(&mut t, shim.len() as u64);
+    stub.push64(&mut t, k.a.finish());
+    stub.push64(&mut t, k.b.finish());
+    return t;
 }
 
-// Stores `shim` as entry `name` in `dir` (created if missing), replacing it atomically. Whether
-// it was stored.
-pub fn store(dir: &str, name: &str, shim: &[u8]) -> bool {
-    if io.create_dir_all(dir).is_err() { return false; }
-    let p = paths.join(dir, name);
-    return io.write_file_atomic(p.as_str(), shim, 420).is_ok();
+// Whether a file or directory with `m` may be trusted by user `uid`: owned by it, writable by no
+// one else.
+fn owned(m: &io.Meta, uid: u32) -> bool {
+    return m.uid == uid && (m.perm & WRITE_GO) == 0;
 }
 
-// The bytes the key gives the compiler executable: the running image, None when it cannot be
-// read (then nothing is cached).
+// An open cache: its directory and the user id it trusts.
+pub struct Cache {
+    dir: string.String,
+    uid: u32,
+}
+
+// The cache in `dir`, created if missing. None when it cannot be made, the user id is unknown, or
+// `dir` is not a directory of this user that no one else may write.
+pub fn open(dir: &str) -> Option<Cache> {
+    if io.create_dir_all(dir).is_err() { return Option.None; }
+    let mut uid: u32 = 0;
+    match euid() {
+        Option.Some(u) => { uid = u; }
+        Option.None => { return Option.None; }
+    }
+    match io.lmeta(dir) {
+        Result.Ok(m) => {
+            if !m.kind.is_dir() || !owned(&m, uid) { return Option.None; }
+        }
+        Result.Err(_) => { return Option.None; }
+    }
+    return Option.Some(Cache.{ dir: string.String.from_str(dir), uid: uid });
+}
+
+impl Cache {
+    // The shim of entry `name`, when the entry passes every check (above).
+    pub fn load(&self, name: &str) -> Option<vec.Vec<u8>> {
+        let p = paths.join(self.dir.as_str(), name);
+        let mut b = vec.Vec::<u8>.new();
+        match io.read_file_nofollow(p.as_str()) {
+            Result.Ok(r) => {
+                let io.FileRead.{ bytes: got, meta: m } = r;
+                if !owned(&m, self.uid) { return Option.None; }
+                b = got;
+            }
+            Result.Err(_) => { return Option.None; }
+        }
+        if b.len() < TRAILER { return Option.None; }
+        let body = b.len() - TRAILER;
+        let want = trailer(name, &b[0..body]);
+        if !text.eq(&b[body..b.len()], want.as_slice()) { return Option.None; }
+        b.truncate(body);
+        return Option.Some(b);
+    }
+
+    // Stores `shim` as entry `name`, written whole, synced, and renamed into place, then prunes the
+    // directory. Whether it was stored.
+    pub fn store(&self, name: &str, shim: &[u8]) -> bool {
+        let p = paths.join(self.dir.as_str(), name);
+        let mut v = vec.Vec::<u8>.with_capacity(shim.len() + TRAILER);
+        v.extend_from_slice(shim);
+        v.extend_from_slice(trailer(name, shim).as_slice());
+        if io.write_file_atomic_synced(p.as_str(), v.as_slice(), 420).is_err() { return false; }
+        self.prune(name);
+        return true;
+    }
+
+    // Keeps the `KEEP` newest entries (`keep`, just written, among them) and removes this cache's
+    // temporary files last modified `STALE_TMP_NS` or more before `keep`.
+    fn prune(&self, keep: &str) {
+        let d = self.dir.as_str();
+        let kp = paths.join(d, keep);
+        let mut now: u64 = 0;
+        match io.lmeta(kp.as_str()) {
+            Result.Ok(m) => { now = m.mtime_ns; }
+            Result.Err(_) => { return; }
+        }
+        let mut ents = vec.Vec::<io.DirEntry>.new();
+        match io.read_dir(d) {
+            Result.Ok(e) => { ents = e; }
+            Result.Err(_) => { return; }
+        }
+        let mut names = vec.Vec::<string.String>.new();
+        let mut times = vec.Vec::<u64>.new();
+        for k in 0..ents.len() {
+            let n = ents.as_slice()[k].name.as_slice();
+            let is_tmp = text.starts_with(n, mem.str_bytes(TMP_PREFIX)) && bytes.find_bytes(n, mem.str_bytes(TMP_MARK)) < n.len();
+            let is_entry = text.starts_with(n, mem.str_bytes(ENTRY_PREFIX)) && !text.eq_str(n, keep);
+            if !is_tmp && !is_entry { continue; }
+            let p = paths.join(d, text.string_of(n).as_str());
+            match io.lmeta(p.as_str()) {
+                Result.Ok(m) => {
+                    if !m.kind.is_file() { continue; }
+                    if is_tmp {
+                        if now >= STALE_TMP_NS && m.mtime_ns <= now - STALE_TMP_NS { let _ = io.remove_file(p.as_str()); }
+                    } else {
+                        names.push(p);
+                        times.push(m.mtime_ns);
+                    }
+                }
+                Result.Err(_) => {}
+            }
+        }
+        let mut left = names.len();
+        while left + 1 > KEEP {
+            let mut old: usize = 0;
+            for k in 1..left {
+                if times.as_slice()[k] < times.as_slice()[old] { old = k; }
+            }
+            let _ = io.remove_file(names.as_slice()[old].as_str());
+            let _ = names.swap_remove(old);
+            let _ = times.swap_remove(old);
+            left = left - 1;
+        }
+    }
+}
+
+// The effective user id, from the `Uid:` line (real, effective, saved, filesystem) of
+// `/proc/self/status`.
+fn euid() -> Option<u32> {
+    let mut b = vec.Vec::<u8>.new();
+    match io.read_file("/proc/self/status") {
+        Result.Ok(v) => { b = v; }
+        Result.Err(_) => { return Option.None; }
+    }
+    let s = b.as_slice();
+    let key = mem.str_bytes("\nUid:");
+    let mut i = bytes.find_bytes(s, key);
+    if i == s.len() { return Option.None; }
+    i = i + key.len();
+    let mut field: usize = 0;
+    while i < s.len() && s[i] != 10 {
+        if s[i] == 32 || s[i] == 9 {
+            i = i + 1;
+            continue;
+        }
+        let start = i;
+        let mut v: u64 = 0;
+        while i < s.len() && bytes.is_digit(s[i]) {
+            v = v * 10 + ((s[i] - 48) as u64);
+            if v > 4294967295 { return Option.None; }
+            i = i + 1;
+        }
+        if i == start { return Option.None; }
+        if field == 1 { return Option.Some(v as% u32); }
+        field = field + 1;
+    }
+    return Option.None;
+}
+
+// The bytes the key gives the compiler executable, None when it cannot be told (then nothing is
+// cached). A file on disk is told by its device, inode, size, and modification and change times
+// (a rebuilt or rewritten compiler differs in at least one). An image without a file (a memory
+// file, as the test harness runs its children, or a deleted one: the link ends in ` (deleted)`)
+// has a fresh inode per process, so its bytes are the identity.
 pub fn compiler_identity() -> Option<vec.Vec<u8>> {
-    return match io.read_file("/proc/self/exe") {
-        Result.Ok(b) => Option.Some(b),
+    let gone = match io.read_link_bytes(mem.str_bytes("/proc/self/exe")) {
+        Result.Ok(Option.Some(t)) => text.ends_with(t.as_slice(), mem.str_bytes(" (deleted)")),
+        Result.Ok(Option.None) => true,
+        Result.Err(_) => true,
+    };
+    if gone {
+        return match io.read_file("/proc/self/exe") {
+            Result.Ok(b) => Option.Some(b),
+            Result.Err(_) => Option.None,
+        };
+    }
+    return match io.meta("/proc/self/exe") {
+        Result.Ok(m) => Option.Some(identity_of(&m)),
         Result.Err(_) => Option.None,
     };
+}
+
+fn identity_of(m: &io.Meta) -> vec.Vec<u8> {
+    let mut v = vec.Vec::<u8>.new();
+    stub.push64(&mut v, m.dev);
+    stub.push64(&mut v, m.ino);
+    stub.push64(&mut v, m.size);
+    stub.push64(&mut v, m.mtime_ns);
+    stub.push64(&mut v, m.ctime_ns);
+    return v;
 }

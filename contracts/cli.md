@@ -390,13 +390,23 @@ Common flags come after the subcommand (`stave build --release`, not `stave --re
 - `gpu-sm86` link: the device image goes into the host shim `gpu-shim-<version>`, taken from
   `$STAVE_SHIM_DIR` when set (no fallback), else `<prefix>/lib/stave/` beside the compiler, else built
   (release, for `x86_64-linux` on any build host) from the library directory's `runtime-gpu/shim`.
-  A built shim is cached in `$XDG_CACHE_HOME/stave/gpu-shim/` (else `$HOME/.cache/stave/gpu-shim/`),
-  keyed by the compiler executable and every shim source; a cache that cannot be read or written
-  only costs a rebuild. A missing, unreadable, or invalid shim is exit 2 (`stave: missing GPU host
-  shim: <path> (…)`, `stave: cannot read GPU host shim <path>: <OS error>`, `stave: invalid GPU host
-  shim <path>: <why>`), with no summary line; exit 3 only when embedding into a valid shim fails.
+  A built shim is cached in `$XDG_CACHE_HOME/stave/gpu-shim/` (else `$HOME/.cache/stave/gpu-shim/`;
+  each must be absolute; `STAVE_SHIM_CACHE=0` turns the cache off), one file
+  `gpu-shim-<version>-<32 hex digits>` per key: the compiler executable (device, inode, size,
+  modification and change times; its bytes when it runs from a memory or deleted file), the shim target, and the absolute path and text of every source
+  and manifest of the shim build (std, runtime, `runtime-gpu/shim`). The cache is not consulted
+  when `$STAVE_SHIM_DIR` is set or an installed shim is found. An entry holds the shim and a
+  checksum of its name and bytes; it is used only if the directory is a directory and the entry a
+  regular file (neither a symlink), both owned by the user and writable by no one else, and the
+  checksum matches; else it is a miss. A miss, or a cache that cannot be read or written, costs a
+  rebuild, with no message. An entry is written to a fresh temporary file, `fsync`ed, and renamed
+  into place; each store keeps the 8 newest entries (by modification time) and removes the cache's
+  temporary files older than one hour. A missing, unreadable, or invalid shim is exit 2 (`stave:
+  missing GPU host shim: <path> (…)`, `stave: cannot read GPU host shim <path>: <OS error>`, `stave:
+  invalid GPU host shim <path>: <why>`); exit 3 only when embedding into a valid shim fails.
   `--timings` shows `shim` (finding or building it, in bytes) before `link`. `stave test` and
-  `stave ir build` link no `gpu-sm86` executable (exit 2; `ir build` refuses at its target check).
+  `stave ir build` link no `gpu-sm86` executable (exit 2; `ir build` refuses at its target check:
+  ``stave: target gpu-sm86: only `stave build` and `stave run` link a gpu-sm86 executable``).
 - `--compiler auto|cpu|gpu` (planned for GPU daemon): select CPU vs resident GPU compiler. Probe
   failures report E1302/E1303/E1304, memory estimates report E1301.
 - `--dump=STAGE[,STAGE...] --dump-dir DIR`: writes `DIR/STAGE.txt` per stage (`tokens items ast
@@ -416,7 +426,10 @@ Common flags come after the subcommand (`stave build --release`, not `stave --re
   or `unbounded (<why>), [run] stack <n>[ + <m>] bytes`.
 - `--cache DIR` (planned): incremental build cache.
 
-**Summary line** (printed by `build` and `check`, except under `--diagnostics json` or shebang scripts):
+**Summary line** (printed by `build` and `check` when they exit 0 or 1, except under `--diagnostics
+json` or shebang scripts; a build that stops with exit 2 or above (a refusal, a usage error, a failed
+`gpu-sm86` shim link, an output that cannot be written, an internal error) prints no summary line
+and no `emulated:` or `stack:` lines; `--timings` still prints):
 - `compiled on CPU in <n> ms`
 - `compiled on GPU (<device>) in <n> ms` (planned)
 

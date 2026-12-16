@@ -71,4 +71,7 @@ else
   fi
 fi
 
+# No writes under $HOME: the CUDA JIT cache is off, and the built GPU host shim is cached here.
+export CUDA_CACHE_DISABLE=1
+export XDG_CACHE_HOME="$OUT/cache"
 STAVE_GPU_RUN="$gpu_run" timeout "$STEP_TIMEOUT" "$S1" test "$TESTS_DIR" --timeout "$TEST_TIMEOUT"
