@@ -45,6 +45,8 @@ collect() {
       file = $0
       gate = substr(file, length(pre) + 1)
       sub(/^\/+/, "", gate)
+      # golden-lib writes the items of MANIFEST in MANIFEST.items: the same gate.
+      sub(/\.items$/, "", gate)
       stats = -1
       while ((getline line < file) > 0) {
         if (stats < 0) stats = (substr(line, 1, 4) == "=== ")
@@ -407,8 +409,9 @@ EOF
     fi
   done
 
-  # Manifests: one item changed the same way in three entries, one changed differently in two,
-  # one entry without items, one added, a stats file.
+  # Manifests: one item changed the same way in three entries, one changed differently in two
+  # (its items in the MANIFEST.items file golden-lib writes), one entry without items, one added,
+  # a stats file.
   z=0000000000000000000000000000000000000000000000000000000000000000
   mkdir -p "$st/base/gate" "$st/head/gate"
   {
@@ -419,7 +422,7 @@ EOF
     done
     for c in e f; do
       echo "$c.stv:lir 99$c${z#000} 50"
-      echo "$c.stv:lir#fn:runtime.sc0 98$c${z#000} 50"
+      echo "$c.stv:lir#fn:runtime.sc0 98$c${z#000} 50" >>"$st/base/gate/dumps.sha.items"
     done
     echo "d.stv:tokens 4444${z#0000} 10"
   } >"$st/base/gate/dumps.sha"
@@ -431,7 +434,7 @@ EOF
     done
     for c in e f; do
       echo "$c.stv:lir 97$c${z#000} 50"
-      echo "$c.stv:lir#fn:runtime.sc0 96$c${z#000} 50"
+      echo "$c.stv:lir#fn:runtime.sc0 96$c${z#000} 50" >>"$st/head/gate/dumps.sha.items"
     done
     echo "d.stv:tokens 7777${z#0000} 12"
     echo "e.stv:tokens 8888${z#0000} 12"

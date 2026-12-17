@@ -39,6 +39,8 @@ Each step can be run alone (`run.sh stage1-test`; extra arguments go to the test
   committed: in golden mode the gates write them to `target/golden-manifest/`
   (`STAVE_MANIFEST_DIR`), and CI posts how they differ from main's in the job summary without
   failing (`tools/ci-step/golden-report.sh --manifests BASE_DIR HEAD_DIR` does the same locally).
+  `STAVE_MANIFEST_ITEMS=1`, as CI sets it, also writes the per-item hashes the report uses to
+  name the fns and files that changed.
 - Sources below `compiler/` have no parameter `from` clause, no `Vec` of references, and no new
   `rec fn` (`tools/ci-step/run.sh stage1-rules`).
 - Comments say only what the code cannot: invariants, reasons, non-obvious constraints. They do

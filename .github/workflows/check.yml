@@ -82,7 +82,11 @@ jobs:
           chmod +x target/seed-bin/B
           echo "STAVE_STAGE1_BIN=$PWD/target/seed-bin/B" >> "$GITHUB_ENV"
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-user binutils-aarch64-linux-gnu
+      # Beside each hash manifest the leg writes its item manifest (MANIFEST.items, the item kinds
+      # of tools/ci-step/golden-lib.sh), which the report uses to say where a dump changed.
       - run: sh tools/ci-step/run.sh ${{ matrix.step }}
+        env:
+          STAVE_MANIFEST_ITEMS: "1"
       # The hash manifests a leg wrote (target/golden-manifest/) are not compared here: each leg
       # uploads its part, and the golden-manifest job merges and reports them.
       - if: always()
@@ -157,7 +161,21 @@ jobs:
             [ "$GATES" = success ] || echo "Some gate legs failed: their manifests are missing or partial."
             echo
             sh tools/ci-step/golden-report.sh --manifests target/golden-manifest target/golden-head || echo "golden-report failed (exit $?)."
-          } >> "$GITHUB_STEP_SUMMARY"
+          } > target/golden-report.md
+          # A step summary holds at most 1 MiB; the whole report is the golden-report artifact.
+          if [ "$(wc -c < target/golden-report.md)" -gt 900000 ]; then
+            head -c 900000 target/golden-report.md | sed '$d'
+            printf '\n\nReport cut at 900 kB: the whole of it is the golden-report artifact.\n'
+          else
+            cat target/golden-report.md
+          fi >> "$GITHUB_STEP_SUMMARY"
+      - if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: golden-report
+          path: target/golden-report.md
+          if-no-files-found: ignore
+          retention-days: 30
   # The required status check is this job: it runs on every event and succeeds only when the
   # scope is known and every leg either passed or was left out for a markdown-only diff. The
   # result of a matrix job is `success` only when each of its legs succeeded.

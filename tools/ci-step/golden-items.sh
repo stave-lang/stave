@@ -93,6 +93,12 @@ case "$head1" in
     ;;
 esac
 kind=${base%.txt}
+# GOLDEN_ITEM_KINDS, when set, lists the kinds to split (`ir`, `objin`, `fns`, `plan`, `layout`,
+# or a front-end dump name); a dump of any other kind has no items.
+if [ "${GOLDEN_ITEM_KINDS+set}" = set ]; then
+  case "$fmt" in fe) k=$kind ;; *) k=$fmt ;; esac
+  case " $GOLDEN_ITEM_KINDS " in *" $k "*) ;; *) exit 0 ;; esac
+fi
 
 if command -v sha256sum >/dev/null 2>&1; then
   SHA="sha256sum"
@@ -303,17 +309,17 @@ function flushrows(   k) {
 # Link symbols named by a number the build gives: the file and fn path strings of the site table
 # and string constants are named by their bytes, fns (`path`, or `path@inst` when the path has
 # several instances) by the fn key.
-function unhex(h,   o, i, n) {
+function unhex(h, len,   o, i, n) {
   o = ""
   for (i = 1; i < length(h) && i < 160; i += 2) {
     n = hx[substr(h, i, 1)] * 16 + hx[substr(h, i + 1, 1)]
     o = o ((n >= 32 && n < 127 && n != 34 && n != 92) ? sprintf("%c", n) : sprintf("\\x%02x", n))
   }
-  if (length(h) > 160) o = o "..." (length(h) / 2)
+  if (len > 160) o = o "..." (len / 2)
   return o
 }
 function symkey(n,   i) {
-  if (n ~ /^__stave_(file|fnpath|str)\.[0-9]+$/ && (n in symhex)) { i = n; sub(/\.[0-9]+$/, "", i); return i ":" unhex(symhex[n]) }
+  if (n ~ /^__stave_(file|fnpath|str)\.[0-9]+$/ && (n in symhex)) { i = n; sub(/\.[0-9]+$/, "", i); return i ":" unhex(symhex[n], symlen[n]) }
   if (havectx && match(n, /@[0-9]+(\.[0-9u]+)*$/)) return fref(substr(n, RSTART + 1))
   if (havectx && (n in pathinst)) return fref(pathinst[n])
   return n
@@ -325,7 +331,11 @@ function symname(   n) {
 }
 function objinctx() {
   if ($1 == "undef" || $1 == "func" || $1 == "rodata" || $1 == "data" || $1 == "bss" || $1 == "import") { osym = symname(); return }
-  if ($1 == "hex" && osym ~ /^__stave_/) symhex[osym] = symhex[osym] $2
+  # A name keeps only the first 80 bytes, so no more hex is held (a string constant can be large).
+  if ($1 == "hex" && osym ~ /^__stave_(file|fnpath|str)\.[0-9]+$/) {
+    if (length(symhex[osym]) < 162) symhex[osym] = symhex[osym] $2
+    symlen[osym] += length($2)
+  }
 }
 # A code record (an objin symbol, a fns fn) is held until its end: the site row a call to a hook
 # takes as an immediate is rewritten like `!<row>` in IR text. x86-64: `mov esi|edi, imm32`
@@ -359,8 +369,17 @@ function recmask(x, k,   q, v, w) {
     }
   }
 }
+# The hex lines of a record joined in halves: appending each line to the whole would copy a large
+# record (a data table) once per line.
+function hjoin(lo, hi,   m) {
+  if (lo > hi) return ""
+  if (lo == hi) return hexl[lo]
+  m = int((lo + hi) / 2)
+  return hjoin(lo, m) hjoin(m + 1, hi)
+}
 function recflush(   i, j, b, v) {
   if (!inrec) return
+  chex = hjoin(1, nhex)
   nm = 0
   for (i = 1; i <= nrel; i++) if (relhook[i]) recmask(reloff[i], relkind[i])
   # Rewrites go from the highest offset down, so none moves the bytes of another.
@@ -373,7 +392,7 @@ function recflush(   i, j, b, v) {
   if (chex != "") iline("hex " chex)
   for (i = 1; i <= nrel; i++) iline(rell[i])
   for (i = 1; i <= nrecl; i++) iline(recl[i])
-  inrec = 0; chex = ""; nrel = 0; nrecl = 0
+  inrec = 0; chex = ""; nhex = 0; nrel = 0; nrecl = 0
 }
 function recbegin(key, inst) {
   recflush()
@@ -382,7 +401,7 @@ function recbegin(key, inst) {
   ibegin(key)
 }
 function recline() {
-  if ($1 == "hex") { chex = chex $2; return 1 }
+  if ($1 == "hex") { hexl[++nhex] = $2; return 1 }
   if ($1 == "row" || $1 == "stack") { recl[++nrecl] = ($1 == "row") ? rowline(rowfile()) : $0; return 1 }
   return 0
 }

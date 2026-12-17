@@ -1103,6 +1103,10 @@ if [ "${1:-}" = "--one" ]; then
         golden_manifest_add "$d/golden.dumps.sha" "${gkey}:${kind}" "$d/1/${kind}.txt"
       fi
     done
+    if ! golden_manifest_items "$d/golden.dumps.sha"; then
+      echo "FAIL golden-items on the dumps of $root${*:+ $*}"
+      exit 0
+    fi
     # The dumps have no golden to differ from, so in check mode every STAVE_GATE_TWICE-th root
     # (default 16, 0: none; never the stage1 package) is checked a second time: the same exit,
     # dumps, and diagnostics, or a DIFF line.

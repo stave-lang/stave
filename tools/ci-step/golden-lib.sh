@@ -11,6 +11,19 @@
 
 STAVE_GOLDEN="${STAVE_GOLDEN:-off}"
 
+# Item manifests (STAVE_MANIFEST_ITEMS=1): beside each hash manifest, the dumps it hashes split
+# into items by tools/ci-step/golden-items.sh, as "KEY#ITEM SHA BYTES" lines in MANIFEST.items.
+# GOLDEN_ITEM_KINDS is the set of dump kinds split, in golden-items.sh's names: ir objin fns plan
+# layout, and the front-end dumps tokens items ast names types borrow sigs mir flow. Left out are
+# the front-end dumps that hold the text of every std file a root links (tokens ast names types
+# borrow) or one item per std body (mir flow): splitting them costs about as much CPU as the rest of
+# stage1-gate and gives most of all item lines, while a std change already shows by fn and site
+# file in the IR items and by module in sigs. A dump that is not split still has its whole-file
+# hash. An item hash keeps its first GOLDEN_ITEM_HEX hex digits: it only locates a change the
+# whole-file hash records.
+GOLDEN_ITEM_KINDS="${GOLDEN_ITEM_KINDS-ir objin fns plan layout items sigs}"
+GOLDEN_ITEM_HEX="${GOLDEN_ITEM_HEX:-16}"
+
 # golden_mode_check: validates STAVE_GOLDEN and exits 2 on an unknown mode.
 golden_mode_check() {
   case "${STAVE_GOLDEN:-off}" in
@@ -106,7 +119,7 @@ golden_manifest_init() {
   fi
   mkdir -p "$(dirname "$_golden_tmp")"
   : > "$_golden_tmp"
-  rm -f "$_golden_tmp.items"
+  rm -rf "$_golden_tmp.items" "$_golden_tmp.queue" "$_golden_tmp.split"
 }
 
 # golden_manifest_add TMPFILE KEY FILE: appends a "KEY SHA256 BYTES" entry to TMPFILE.
@@ -126,12 +139,77 @@ golden_manifest_add() {
   _golden_bytes=$(wc -c < "$_golden_file")
   _golden_bytes=$((_golden_bytes))
   printf '%s %s %s\n' "$_golden_key" "$_golden_sha" "$_golden_bytes" >> "$_golden_tmp"
-  # STAVE_MANIFEST_ITEMS=1 also splits FILE into items (tools/ci-step/golden-items.sh) as
-  # "KEY#ITEM SHA256 BYTES" lines in TMPFILE.items; golden_manifest_finish sorts them beside it.
-  if [ "${STAVE_MANIFEST_ITEMS:-}" = 1 ] && [ -f "${ROOT:-}/tools/ci-step/golden-items.sh" ]; then
-    sh "$ROOT/tools/ci-step/golden-items.sh" "$_golden_file" |
-      LC_ALL=C awk -v k="$_golden_key" '{ $1 = k "#" $1; print }' >> "$_golden_tmp.items" || return 1
+  # With items, a file golden-items.sh may split (by name or first line, as it decides) is queued:
+  # golden_manifest_items splits the queue in parallel, so such a file must stay as it is until
+  # then (checked by its hash). Any other file (an ELF, an error text) may go once it is added.
+  if [ "${STAVE_MANIFEST_ITEMS:-}" = 1 ]; then
+    case "${_golden_file##*/}" in
+      tokens.txt | items.txt | ast.txt | names.txt | types.txt | borrow.txt | sigs.txt | mir.txt | flow.txt) _golden_split=1 ;;
+      *.elf | *.err | *.norm) _golden_split=0 ;;
+      *)
+        case "$(head -c 16 "$_golden_file" | tr -d '\000')" in
+          "stave.ir "* | "objin "* | "fns "* | "plan "* | "types "*) _golden_split=1 ;;
+          *) _golden_split=0 ;;
+        esac
+        ;;
+    esac
+    if [ "$_golden_split" = 1 ]; then
+      printf '%s\t%s\t%s\n' "$_golden_key" "$_golden_sha" "$_golden_file" >> "$_golden_tmp.queue"
+    fi
   fi
+}
+
+# golden_items_part QUEUE OUT: splits the files QUEUE lists ("KEY<tab>SHA<tab>FILE") into OUT.
+golden_items_part() {
+  : > "$2"
+  _golden_tab=$(printf '\t')
+  while IFS="$_golden_tab" read -r _golden_ikey _golden_isha _golden_ifile; do
+    if ! GOLDEN_ITEM_KINDS="$GOLDEN_ITEM_KINDS" sh "$ROOT/tools/ci-step/golden-items.sh" "$_golden_ifile" > "$2.one"; then
+      printf 'golden_manifest_items: tools/ci-step/golden-items.sh failed on %s\n' "$_golden_ifile" >&2
+      return 1
+    fi
+    [ -s "$2.one" ] || continue
+    _golden_inow=$(golden_sha256 "$_golden_ifile") || return 1
+    if [ "$_golden_inow" != "$_golden_isha" ]; then
+      printf 'golden_manifest_items: %s changed after golden_manifest_add hashed it\n' "$_golden_ifile" >&2
+      return 1
+    fi
+    LC_ALL=C awk -v k="$_golden_ikey" -v n="$GOLDEN_ITEM_HEX" '{ $1 = k "#" $1; $2 = substr($2, 1, n); print }' "$2.one" >> "$2" || return 1
+  done < "$1"
+  rm -f "$2.one"
+}
+
+# golden_manifest_items TMPFILE: splits the files golden_manifest_add queued for TMPFILE into
+# items, one job per CPU, appending them to TMPFILE.items. golden_manifest_finish calls it; a
+# caller that keeps TMPFILE for a later merge calls it while the files are still there. A failing
+# split fails the call: it is a tooling fault, not a hash difference.
+golden_manifest_items() {
+  _golden_tmp="${1:-}"
+  [ -f "$_golden_tmp.queue" ] || return 0
+  if [ ! -f "${ROOT:-}/tools/ci-step/golden-items.sh" ]; then
+    printf 'golden_manifest_items: %s/tools/ci-step/golden-items.sh not found\n' "${ROOT:-}" >&2
+    return 1
+  fi
+  _golden_jobs=$(nproc 2>/dev/null || echo 2)
+  _golden_qd="$_golden_tmp.split"
+  rm -rf "$_golden_qd"
+  mkdir -p "$_golden_qd"
+  LC_ALL=C awk -v n="$_golden_jobs" -v d="$_golden_qd" '{ print > (d "/q" ((NR - 1) % n)) }' "$_golden_tmp.queue"
+  _golden_pids=""
+  for _golden_q in "$_golden_qd"/q*; do
+    [ -f "$_golden_q" ] || continue
+    golden_items_part "$_golden_q" "$_golden_q.out" &
+    _golden_pids="$_golden_pids $!"
+  done
+  _golden_ifail=0
+  for _golden_p in $_golden_pids; do
+    wait "$_golden_p" || _golden_ifail=1
+  done
+  if [ "$_golden_ifail" = 0 ]; then
+    cat "$_golden_qd"/q*.out >> "$_golden_tmp.items" || _golden_ifail=1
+  fi
+  rm -rf "$_golden_qd" "$_golden_tmp.queue"
+  return "$_golden_ifail"
 }
 
 # golden_manifest_dir: prints the directory hash manifests and other untracked artifacts go to:
@@ -168,7 +246,9 @@ golden_manifest_finish() {
   _golden_path="$(golden_manifest_dir)/$_golden_gate/$_golden_rel"
   mkdir -p "$(dirname "$_golden_path")"
   LC_ALL=C sort "$_golden_tmp" > "$_golden_path"
-  if [ -f "$_golden_tmp.items" ]; then
+  rm -f "$_golden_path.items"
+  golden_manifest_items "$_golden_tmp" || return 1
+  if [ -s "$_golden_tmp.items" ]; then
     LC_ALL=C sort "$_golden_tmp.items" > "$_golden_path.items"
   fi
   case "$STAVE_GOLDEN" in
