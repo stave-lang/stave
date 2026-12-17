@@ -5,7 +5,7 @@
 // 0x10_1000, 64 KiB page-aligned HEAP_BASE), resolves live imports/exports/indirect-call table
 // entries, emits extern "C" boundary trampolines and `_start`, and writes sections in WebAssembly
 // binary specification order: Type(1), Import(2), Function(3), Table(4), Memory(5), Global(6),
-// Export(7), Element(9), DataCount(12), Code(10), Data(11).
+// Export(7), Element(9), DataCount(12), Code(10), Data(11), then the optional `name` custom section.
 import abi;
 import cfg;
 import isel;
@@ -40,6 +40,8 @@ pub struct EmitOpts {
     pub stack_top: u32,
     pub emit_site_table: bool,
     pub check_target: bool,
+    // append the `name` custom section (function names), which profilers and debuggers show
+    pub emit_names: bool,
 }
 
 impl Copy for EmitOpts {}
@@ -52,6 +54,7 @@ pub fn default_opts() -> EmitOpts {
         stack_top: DATA_START,
         emit_site_table: true,
         check_target: true,
+        emit_names: false,
     };
 }
 
@@ -831,7 +834,76 @@ pub fn emit_with_opts(m: &model.Module, opts: EmitOpts, out: &mut vec.Vec<u8>) -
         leb.push_section(out, leb.SEC_DATA, sec.as_slice());
     }
 
+    if opts.emit_names {
+        let helpers = [need_fmod32, need_fmod64, need_fma32, need_fma64, has_start];
+        let fns = NameFns.{ imports: import_fns.as_slice(), defined: defined_fns.as_slice(), exports: export_fns.as_slice(), thunks: thunk_fns.as_slice() };
+        push_name_section(m, &fns, &helpers, bodies.rows(), out);
+    }
+
     return Result.Ok(());
+}
+
+// The IR fns behind each group of the function index space, in index order.
+view struct NameFns {
+    imports: &[u32],
+    defined: &[u32],
+    exports: &[u32],
+    thunks: &[u32],
+}
+
+// One name entry: `idx`, then `path` and `suffix` as one name.
+fn push_fn_name(sec: &mut vec.Vec<u8>, idx: u32, path: &[u8], suffix: &str) {
+    let sb = mem.str_bytes(suffix);
+    leb.push_u32(sec, idx);
+    leb.push_u32(sec, (path.len() + sb.len()) as% u32);
+    sec.extend_from_slice(path);
+    sec.extend_from_slice(sb);
+}
+
+// Appends the `name` custom section with subsection 1 (function names) only. The index space is
+// imports, then the bodies in emission order: import wrappers, defined fns, export trampolines,
+// indirect thunks, the helpers `helpers` marks as present, `_start` last; so entries come out
+// sorted by index. Stave fns carry their qualified path (`m.fn_path`); the generated adapters add
+// a `#` suffix, which no identifier contains, so they never take a Stave fn's name.
+fn push_name_section(m: &model.Module, fns: &NameFns, helpers: &[bool; 5], n_bodies: usize, out: &mut vec.Vec<u8>) {
+    let n_imports = fns.imports.len();
+    let mut sub = vec.Vec::<u8>.new();
+    leb.push_u32(&mut sub, (n_imports + n_bodies) as% u32);
+    let mut idx: u32 = 0;
+    for k in 0..n_imports {
+        push_fn_name(&mut sub, idx, m.fn_path.row(fns.imports[k] as usize), "");
+        idx = idx + 1;
+    }
+    for k in 0..n_imports {
+        push_fn_name(&mut sub, idx, m.fn_path.row(fns.imports[k] as usize), "#import");
+        idx = idx + 1;
+    }
+    for k in 0..fns.defined.len() {
+        push_fn_name(&mut sub, idx, m.fn_path.row(fns.defined[k] as usize), "");
+        idx = idx + 1;
+    }
+    for k in 0..fns.exports.len() {
+        push_fn_name(&mut sub, idx, m.fn_path.row(fns.exports[k] as usize), "#export");
+        idx = idx + 1;
+    }
+    for k in 0..fns.thunks.len() {
+        push_fn_name(&mut sub, idx, m.fn_path.row(fns.thunks[k] as usize), "#thunk");
+        idx = idx + 1;
+    }
+    // in the order `emit_with_opts` gives the helpers indices
+    let helper_names = ["__stave_fmod32", "__stave_fmod64", "__stave_fma32", "__stave_fma64", "_start"];
+    let empty: [u8; 0] = [];
+    for k in 0..helper_names.len() {
+        if !helpers[k] { continue; }
+        push_fn_name(&mut sub, idx, &empty, helper_names[k]);
+        idx = idx + 1;
+    }
+    let mut sec = vec.Vec::<u8>.new();
+    leb.push_name_str(&mut sec, "name");
+    sec.push(1);
+    leb.push_u32(&mut sec, sub.len() as% u32);
+    sec.extend_from_slice(sub.as_slice());
+    leb.push_section(out, leb.SEC_CUSTOM, sec.as_slice());
 }
 
 // Emits the site table into `data` (8-byte aligned) and returns its linear memory address.

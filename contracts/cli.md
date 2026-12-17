@@ -8,7 +8,7 @@ compiler's own; a built program's exit codes are in LANG.md §3 (101 on a panic)
 
 | Command | Purpose |
 |---|---|
-| `stave build [PATH] [--release] [--target T] [--alloc-check] [-o OUT] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human\|json] [--timings]` | Build a static executable (`PATH` defaults to `.`) |
+| `stave build [PATH] [--release] [--target T] [--alloc-check] [--names] [-o OUT] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human\|json] [--timings]` | Build a static executable (`PATH` defaults to `.`) |
 | `stave check [PATH] [--release] [--target T] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human\|json] [--timings]` | Parse, resolve, type check, borrow check, and check deny clauses (`without(..)`). No codegen |
 | `stave run [PATH [ARGS...]] [--release] [--target T] [--alloc-check] [--diagnostics human\|json] [-- ARGS...]` | Build in memory, then exec. `--target` only runnable host targets or `gpu-sm86`; otherwise E1001 |
 | `stave test [PATH] [--release] [--target T] [--filter S [--exact]] [--runner CMD] [--input N] [--timeout S]` | Build and run `test fn`s and the conformance files (`--case NAME`: internal single-test child mode). `--filter S` selects those whose name contains `S`; with `--exact`, the one named `S` (`main.sums`; `--exact` without `--filter`: exit 2). `--input N` runs only input N of the selected `test fn`: a selection of no `test fn`, of several, or of one without parameters is exit 2, and so is a PKG_DIR without `stave.toml`. `--runner` wraps wasm32 execution. `--timeout S` limits the run time of each test process (default 60 s; 0: no limit). A target the CPU cannot run reports `not run` (E1001), never `ok`; `--target gpu-sm86` is exit 2 (below) |
@@ -387,6 +387,17 @@ Common flags come after the subcommand (`stave build --release`, not `stave --re
 - `--alloc-check` (`build`, `run`): device allocator checks ([gpu-program.md](gpu-program.md)); without
   `--target gpu-sm86` exit 2 `--alloc-check needs --target gpu-sm86`; with a value or twice, exit 2.
   Not built yet: with `gpu-sm86` the build is refused at `codegen` (exit 2).
+- `--names` (`build`): keep function names in a `--release` image. On `wasm32` they are the
+  standard `name` custom section, after the data section: subsection 1 only (function names, no
+  local names), one entry per function index in increasing order. A Stave fn is named by its
+  checked-IR path ([checked-ir.md](checked-ir.md); generic instances and closures share their fn's
+  path); imports by their path too; generated adapters append `#import` (the wrapper of an
+  import), `#export` (an `extern "C"` export trampoline), or `#thunk` (an indirect-call thunk) to
+  it; the helpers are `__stave_fmod32`, `__stave_fmod64`, `__stave_fma32`, `__stave_fma64`, and
+  `_start`. A debug wasm32 image (no `--release`; `build`, `test`, `ir build`) always carries
+  the section; a `--release` one only with `--names`, and without it is byte-identical to a build
+  that has no such flag. On native targets the flag is accepted and does nothing yet (ELF symbols are
+  planned under it). With a value or twice, exit 2; `stave check` refuses it (exit 2).
 - `gpu-sm86` link: the device image goes into the host shim `gpu-shim-<version>`, taken from
   `$STAVE_SHIM_DIR` when set (no fallback), else `<prefix>/lib/stave/` beside the compiler, else built
   (release, for `x86_64-linux` on any build host) from the library directory's `runtime-gpu/shim`.

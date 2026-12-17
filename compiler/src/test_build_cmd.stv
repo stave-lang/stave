@@ -153,6 +153,10 @@ test fn cli_parses_build_check_and_rejects_invalid_args() {
     debug.assert(!build_cmd.stage0_only("build", mem.str_bytes("--alloc-check")) && !build_cmd.stage0_only("run", mem.str_bytes("--alloc-check")), "build and run take --alloc-check");
     debug.assert(build_cmd.stage0_only("run", mem.str_bytes("--timings")) && build_cmd.stage0_only("test", mem.str_bytes("--timings")), "run and test refuse --timings");
     debug.assert(!build_cmd.stage0_only("build", mem.str_bytes("--timings")) && !build_cmd.stage0_only("check", mem.str_bytes("--timings")), "build and check take --timings");
+    let an = test_kit.arg_vec(&["build", "--release", "--names", "--target", "wasm32"]);
+    let cn = build_cmd.parse_args(an.as_slice(), 1).unwrap();
+    debug.assert(cn.is_build && cn.release && cn.names, "build --release --names");
+    debug.assert(!build_cmd.parse_args(a0.as_slice(), 1).unwrap().names, "no --names by default");
     let a5 = test_kit.arg_vec(&["check", "app.stv", "--"]);
     let c5 = build_cmd.parse_args(a5.as_slice(), 1).unwrap();
     debug.assert(!c5.is_build && text.eq_str(c5.root.as_bytes(), "app.stv"), "trailing bare -- accepted for check");
@@ -172,6 +176,9 @@ test fn cli_parses_build_check_and_rejects_invalid_args() {
     bad_cli(&["build", "--", "extra"], "`--` is only accepted by `stave run`");
     bad_cli(&["build", "--release=1"], "--release takes no value");
     bad_cli(&["build", "--release", "--release"], "--release given twice");
+    bad_cli(&["build", "--names=1"], "--names takes no value");
+    bad_cli(&["build", "--names", "--names"], "--names given twice");
+    bad_cli(&["check", "--names"], "`stave check` does not take --names");
     bad_cli(&["check", "-o", "bin"], "`stave check` does not take -o");
     bad_cli(&["build", "--features", "a,b"], "`stave build` does not take --features");
     bad_cli(&["check", "--features=a"], "`stave check` does not take --features");

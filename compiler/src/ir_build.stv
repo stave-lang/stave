@@ -568,7 +568,8 @@ pub fn emit_and_link_gpu_ex(rm: &model.Module, gpu: &lw_gpu.GpuData, err: &mut v
     return emit_and_link_full(rm, gpu, Option.None, Option.None, err, out);
 }
 
-// Options controlling `.stave.gpu` RuntimeConfig and host shim linking on `--target gpu-sm86`.
+// Options of `stave build` for codegen and link: `.stave.gpu` RuntimeConfig and host shim linking
+// on `--target gpu-sm86`, and `--names`.
 pub struct GpuBuildOpts {
     pub cfg: manifest_check.GpuConfig,
     pub has_run: bool,
@@ -581,6 +582,9 @@ pub struct GpuBuildOpts {
     // (`build_cmd.build_root`). Unset, a gpu build without a shim is an internal error: the bare
     // image is no executable.
     pub image_only: bool,
+    // `--names`: function names in a `--release` image (wasm32: the `name` section). A debug image
+    // has them anyway; native targets ignore it.
+    pub names: bool,
 }
 
 impl GpuBuildOpts {
@@ -593,6 +597,7 @@ impl GpuBuildOpts {
             alloc_check: false,
             shim_path: Option.None,
             image_only: false,
+            names: false,
         };
     }
 }
@@ -782,6 +787,7 @@ pub fn emit_and_link_with(rm: &model.Module, gpu: &lw_gpu.GpuData, wasm_init: Op
             Option.None => {}
         }
         opts.emit_site_table = !release;
+        opts.emit_names = !release || gpu_opts.names;
         let mut wasm_bytes = vec.Vec::<u8>.new();
         match wasm_module.emit_with_opts(rm, opts, &mut wasm_bytes) {
             Result.Ok(()) => {
