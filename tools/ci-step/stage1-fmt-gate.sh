@@ -12,6 +12,7 @@
 # Fails on any difference; on a byte difference it lists the files that differ.
 # Env:
 #   STAVE_GOLDEN=off|write|check|measure  check (default) compares against tests/golden/fmt/;
+#     the hashes of the formatted files (formatted.sha) go to the manifest dir (golden-lib.sh);
 #     off compares against stage0.
 #   STAVE_STAGE1_BIN=PATH                 pre-built stage1 binary (skips stage0/stage1 build
 #     when STAVE_GOLDEN is non-off).

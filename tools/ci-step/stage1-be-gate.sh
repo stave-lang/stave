@@ -33,8 +33,9 @@
 #   STAVE_BE_CORPUS_SRC=stage0|stage1 (default stage1 when STAVE_GOLDEN != off, else stage0)
 #   selects which compiler dumps `$OUT/w` (`stage1` builds `$STAGE1` first when needed;
 #   `$OUT/corpus.src` records the source so `keep` never mixes corpora).
-#   STAVE_GOLDEN=off|write|check|measure  check (default) compares supported units against
-#     tests/golden/be/; off compares against stage0; write/measure record/measure goldens.
+#   STAVE_GOLDEN=off|write|check|measure  check (default) compares the encoder reports against
+#     tests/golden/be/ and hashes the other units' outputs into the manifest dir (be/UNIT.sha,
+#     golden-lib.sh); off compares against stage0; write/measure record/measure them.
 #   STAVE_STAGE1_BIN=PATH                 pre-built stage1 binary (skips cargo/stage0 build
 #     when STAVE_GOLDEN is non-off; builds $BETOOL and supplies $STAGE1).
 # Internal: stage1-be-gate.sh --one N ROOT makes the texts of one root (run in parallel by xargs).

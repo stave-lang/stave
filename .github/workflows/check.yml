@@ -83,6 +83,81 @@ jobs:
           echo "STAVE_STAGE1_BIN=$PWD/target/seed-bin/B" >> "$GITHUB_ENV"
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-user binutils-aarch64-linux-gnu
       - run: sh tools/ci-step/run.sh ${{ matrix.step }}
+      # The hash manifests a leg wrote (target/golden-manifest/) are not compared here: each leg
+      # uploads its part, and the golden-manifest job merges and reports them.
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: golden-manifest-part-${{ strategy.job-index }}
+          path: target/golden-manifest
+          if-no-files-found: ignore
+          retention-days: 1
+  # Merges the legs' hash manifests and reports how they differ from the merge base's on main in
+  # the job summary. It never fails on a difference, and the required `check` job does not wait
+  # for it. A push to main whose gates all passed caches its manifest under its sha; a pull
+  # request restores the one of its merge base, else the newest one cached (and says so).
+  golden-manifest:
+    needs: [scope, gates]
+    if: always() && needs.gates.result != 'skipped' && needs.gates.result != 'cancelled'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: golden-manifest-part-*
+          path: target/golden-head
+          merge-multiple: true
+      - run: mkdir -p target/golden-head
+      - uses: actions/upload-artifact@v4
+        with:
+          name: golden-manifest
+          path: target/golden-head
+          if-no-files-found: ignore
+          retention-days: 30
+      - if: github.event_name == 'push' && needs.gates.result == 'success'
+        run: mkdir -p target && cp -R target/golden-head target/golden-manifest
+      - if: github.event_name == 'push' && needs.gates.result == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: target/golden-manifest
+          key: golden-manifest-${{ github.sha }}
+      - id: base
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          mb=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BASE...$HEAD_SHA" --jq .merge_base_commit.sha) || mb=""
+          echo "sha=${mb:-$BASE}" >> "$GITHUB_OUTPUT"
+      - id: restore
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: target/golden-manifest
+          key: golden-manifest-${{ steps.base.outputs.sha }}
+          restore-keys: golden-manifest-
+      - if: github.event_name == 'pull_request'
+        env:
+          WANT: ${{ steps.base.outputs.sha }}
+          GOT: ${{ steps.restore.outputs.cache-matched-key }}
+          GATES: ${{ needs.gates.result }}
+        run: |
+          {
+            echo "## Golden manifests (report only)"
+            echo
+            if [ -z "$GOT" ]; then
+              echo "No manifest of main is cached: every file counts as new."
+            elif [ "$GOT" != "golden-manifest-$WANT" ]; then
+              echo "No manifest for the merge base $WANT; compared with the newest cached one, ${GOT#golden-manifest-}, so some differences may come from main."
+            else
+              echo "Compared with the merge base $WANT."
+            fi
+            [ "$GATES" = success ] || echo "Some gate legs failed: their manifests are missing or partial."
+            echo
+            sh tools/ci-step/golden-report.sh --manifests target/golden-manifest target/golden-head || echo "golden-report failed (exit $?)."
+          } >> "$GITHUB_STEP_SUMMARY"
   # The required status check is this job: it runs on every event and succeeds only when the
   # scope is known and every leg either passed or was left out for a markdown-only diff. The
   # result of a matrix job is `success` only when each of its legs succeeded.

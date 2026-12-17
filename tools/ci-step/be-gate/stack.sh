@@ -450,7 +450,7 @@ fi
 else
 # Golden mode: stage1 generates the emit/opt stack corpus, `betool stack --self` computes the
 # bound from x86-64 codegen without stage0, and both stack dumps and sampled `ir emit` texts
-# are frozen into tests/golden/be/stack.sha.
+# are hashed into the manifest dir as be/stack.sha.
 be_stage1
 stk_c0=$(date +%s)
 if [ "${STAVE_STACK_CORPUS:-}" = keep ] && [ -d "$stk_w" ] && [ -f "$stk_dir/result.txt" ] && [ -f "$stk_dir/jobs.txt" ]; then

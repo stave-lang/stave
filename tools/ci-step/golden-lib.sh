@@ -1,6 +1,10 @@
 # Shared golden helper library for CI gate scripts (POSIX /bin/sh, sourced).
 # Callers set ROOT before invoking golden_text or golden_manifest_finish.
 # Mode is controlled by STAVE_GOLDEN=off|write|check|measure (default: off).
+# Text goldens (golden_text) live in tests/golden/: write rewrites them, check fails on any
+# difference. Hash manifests (golden_manifest_*) and volatile text (golden_artifact) are not in
+# git: every non-off mode writes them under golden_manifest_dir, and golden_manifest_compare
+# reports how two such dirs differ.
 # Optional GOLDEN_MEASURE_LOG redirects measure output from stdout to a file;
 # golden_measure_setup sets a default log when unset, and golden_measure_summary
 # prints per-gate and per-kind byte totals.
@@ -102,6 +106,7 @@ golden_manifest_init() {
   fi
   mkdir -p "$(dirname "$_golden_tmp")"
   : > "$_golden_tmp"
+  rm -f "$_golden_tmp.items"
 }
 
 # golden_manifest_add TMPFILE KEY FILE: appends a "KEY SHA256 BYTES" entry to TMPFILE.
@@ -121,9 +126,29 @@ golden_manifest_add() {
   _golden_bytes=$(wc -c < "$_golden_file")
   _golden_bytes=$((_golden_bytes))
   printf '%s %s %s\n' "$_golden_key" "$_golden_sha" "$_golden_bytes" >> "$_golden_tmp"
+  # STAVE_MANIFEST_ITEMS=1 also splits FILE into items (tools/ci-step/golden-items.sh) as
+  # "KEY#ITEM SHA256 BYTES" lines in TMPFILE.items; golden_manifest_finish sorts them beside it.
+  if [ "${STAVE_MANIFEST_ITEMS:-}" = 1 ] && [ -f "${ROOT:-}/tools/ci-step/golden-items.sh" ]; then
+    sh "$ROOT/tools/ci-step/golden-items.sh" "$_golden_file" |
+      LC_ALL=C awk -v k="$_golden_key" '{ $1 = k "#" $1; print }' >> "$_golden_tmp.items" || return 1
+  fi
 }
 
-# golden_manifest_finish GATE MANIFEST_REL TMPFILE: sorts entries and writes, checks, or measures.
+# golden_manifest_dir: prints the directory hash manifests and other untracked artifacts go to:
+# STAVE_MANIFEST_DIR (relative to ROOT when not absolute), default $ROOT/target/golden-manifest.
+golden_manifest_dir() {
+  _golden_mdir="${STAVE_MANIFEST_DIR:-target/golden-manifest}"
+  case "$_golden_mdir" in
+    /*) ;;
+    *) _golden_mdir="$ROOT/$_golden_mdir" ;;
+  esac
+  printf '%s\n' "$_golden_mdir"
+}
+
+# golden_manifest_finish GATE MANIFEST_REL TMPFILE: sorts entries into the manifest dir.
+# Hash manifests are not kept in git and are never compared here: every non-off mode writes
+# $(golden_manifest_dir)/GATE/MANIFEST_REL, and CI reports how it differs from main's. A copy
+# under tests/golden/ fails check mode so a stale one cannot pass for an oracle.
 golden_manifest_finish() {
   golden_mode_check
   _golden_gate="${1:-}"
@@ -140,66 +165,23 @@ golden_manifest_finish() {
   if [ "${STAVE_GOLDEN:-off}" = off ]; then
     return 0
   fi
-  _golden_sorted="$_golden_tmp.sorted"
-  LC_ALL=C sort "$_golden_tmp" > "$_golden_sorted"
-  _golden_path="$ROOT/tests/golden/$_golden_gate/$_golden_rel"
+  _golden_path="$(golden_manifest_dir)/$_golden_gate/$_golden_rel"
+  mkdir -p "$(dirname "$_golden_path")"
+  LC_ALL=C sort "$_golden_tmp" > "$_golden_path"
+  if [ -f "$_golden_tmp.items" ]; then
+    LC_ALL=C sort "$_golden_tmp.items" > "$_golden_path.items"
+  fi
   case "$STAVE_GOLDEN" in
-    write)
-      mkdir -p "$(dirname "$_golden_path")"
-      cp "$_golden_sorted" "$_golden_path"
-      rm -f "$_golden_sorted"
-      ;;
     check)
-      if [ ! -f "$_golden_path" ]; then
-        printf 'golden_manifest_finish: missing golden %s/%s (%s)\n' "$_golden_gate" "$_golden_rel" "$_golden_path" >&2
-        rm -f "$_golden_sorted"
+      if [ -e "$ROOT/tests/golden/$_golden_gate/$_golden_rel" ]; then
+        printf 'golden_manifest_finish: tests/golden/%s/%s exists; hash manifests live in %s, delete it\n' "$_golden_gate" "$_golden_rel" "$(golden_manifest_dir)" >&2
         return 1
       fi
-      if ! cmp -s "$_golden_path" "$_golden_sorted"; then
-        printf 'golden_manifest_finish: mismatch %s/%s\n' "$_golden_gate" "$_golden_rel" >&2
-        LC_ALL=C awk '
-          NR == FNR {
-            old_keys[++n_old] = $1
-            old_sha[$1] = $2
-            old_bytes[$1] = $3
-            old_seen[$1] = 1
-            next
-          }
-          {
-            new_seen[$1] = 1
-            if (!($1 in old_seen)) {
-              diffs[++n] = "added: " $1 " (" $2 " " $3 "B)"
-            } else if (old_sha[$1] != $2 || old_bytes[$1] != $3) {
-              diffs[++n] = "changed: " $1 " (" old_sha[$1] " " old_bytes[$1] "B -> " $2 " " $3 "B)"
-            }
-          }
-          END {
-            for (i = 1; i <= n_old; i++) {
-              k = old_keys[i]
-              if (!(k in new_seen)) {
-                diffs[++n] = "removed: " k " (" old_sha[k] " " old_bytes[k] "B)"
-              }
-            }
-            limit = 20
-            for (i = 1; i <= n && i <= limit; i++) {
-              print diffs[i]
-            }
-            if (n > limit) {
-              printf "... and %d more difference(s)\n", n - limit
-            }
-          }
-        ' "$_golden_path" "$_golden_sorted" >&2
-        rm -f "$_golden_sorted"
-        return 1
-      fi
-      rm -f "$_golden_sorted"
       ;;
     measure)
-      mkdir -p "$(dirname "$_golden_path")"
-      cp "$_golden_sorted" "$_golden_path"
-      _golden_mbytes=$(wc -c < "$_golden_sorted")
+      _golden_mbytes=$(wc -c < "$_golden_path")
       _golden_mbytes=$((_golden_mbytes))
-      _golden_stats=$(LC_ALL=C awk '{ sum += $3; cnt++ } END { printf "%d %d\n", sum + 0, cnt + 0 }' "$_golden_sorted")
+      _golden_stats=$(LC_ALL=C awk '{ sum += $3; cnt++ } END { printf "%d %d\n", sum + 0, cnt + 0 }' "$_golden_path")
       _golden_pbytes="${_golden_stats%% *}"
       _golden_count="${_golden_stats#* }"
       _golden_line="$_golden_mbytes $_golden_gate/$_golden_rel payload=$_golden_pbytes entries=$_golden_count"
@@ -209,9 +191,64 @@ golden_manifest_finish() {
       else
         printf '%s\n' "$_golden_line"
       fi
-      rm -f "$_golden_sorted"
       ;;
   esac
+}
+
+# golden_artifact GATE REL_PATH ACTUAL_FILE: a text output too volatile to review as a golden
+# (byte counts that move with any std change): copied verbatim into the manifest dir in every
+# non-off mode, like a hash manifest, and reported, never compared here.
+golden_artifact() {
+  golden_mode_check
+  _golden_gate="${1:-}"
+  _golden_rel="${2:-}"
+  _golden_actual="${3:-}"
+  if [ -z "${ROOT:-}" ]; then
+    printf 'golden_artifact: ROOT is not set\n' >&2
+    return 1
+  fi
+  if [ -z "$_golden_gate" ] || [ -z "$_golden_rel" ] || [ ! -f "$_golden_actual" ]; then
+    printf 'golden_artifact: invalid arguments or missing file: %s\n' "$_golden_actual" >&2
+    return 1
+  fi
+  if [ "${STAVE_GOLDEN:-off}" = off ]; then
+    return 0
+  fi
+  _golden_path="$(golden_manifest_dir)/$_golden_gate/$_golden_rel"
+  mkdir -p "$(dirname "$_golden_path")"
+  cp "$_golden_actual" "$_golden_path"
+  case "$STAVE_GOLDEN" in
+    check)
+      if [ -e "$ROOT/tests/golden/$_golden_gate/$_golden_rel" ]; then
+        printf 'golden_artifact: tests/golden/%s/%s exists; it lives in %s, delete it\n' "$_golden_gate" "$_golden_rel" "$(golden_manifest_dir)" >&2
+        return 1
+      fi
+      ;;
+    measure)
+      _golden_bytes=$(wc -c < "$_golden_path")
+      _golden_line="$((_golden_bytes)) $_golden_gate/$_golden_rel"
+      if [ -n "${GOLDEN_MEASURE_LOG:-}" ]; then
+        mkdir -p "$(dirname "$GOLDEN_MEASURE_LOG")"
+        printf '%s\n' "$_golden_line" >> "$GOLDEN_MEASURE_LOG"
+      else
+        printf '%s\n' "$_golden_line"
+      fi
+      ;;
+  esac
+}
+
+# golden_manifest_compare BASE_DIR HEAD_DIR: prints a markdown summary of how the manifest dir
+# HEAD_DIR differs from BASE_DIR (tools/ci-step/golden-compare.sh). Never fails on a difference.
+golden_manifest_compare() {
+  if [ $# -ne 2 ]; then
+    printf 'golden_manifest_compare: usage: golden_manifest_compare BASE_DIR HEAD_DIR\n' >&2
+    return 2
+  fi
+  if [ -z "${ROOT:-}" ]; then
+    printf 'golden_manifest_compare: ROOT is not set\n' >&2
+    return 2
+  fi
+  sh "$ROOT/tools/ci-step/golden-compare.sh" "$1" "$2"
 }
 
 # golden_check_trailer RANGE CHANGED_KINDS: verifies Golden-Change trailers in RANGE cover every

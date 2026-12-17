@@ -26,9 +26,10 @@
 #
 # Times (no threshold): the normal stage1 (built by stage0), stage0's `--release` build of stage1,
 # and stage1-fast, each on `build --dump=tokens,items,ast` of the stage1 sources, best of three.
-#   STAVE_GOLDEN=off|write|check|measure  check (default) checks compiled ELFs against
-#     tests/golden/opt/elf.sha (non-off modes skip stage0 and AArch64 targets, emit IR via
-#     stage1, and check behaviour against conformance expectations); off compares against stage0.
+#   STAVE_GOLDEN=off|write|check|measure  check (default) hashes the compiled ELFs into the
+#     manifest dir as opt/elf.sha (golden-lib.sh; non-off modes skip stage0 and AArch64 targets,
+#     emit IR via stage1, and check behaviour against conformance expectations); off compares
+#     against stage0.
 #   STAVE_STAGE1_BIN=PATH                 pre-built stage1 binary (skips stage0/stage1 build
 #     when STAVE_GOLDEN is non-off).
 #   tools/ci-step/run.sh stage1-opt-gate

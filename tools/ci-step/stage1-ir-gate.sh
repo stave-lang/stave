@@ -46,8 +46,9 @@
 # first, so the other roots run beside it. Each shard runs all the optimizer goldens and command
 # line cases, and its own STAVE_IR_MUTANTS mutants.
 # Env:
-#   STAVE_GOLDEN=off|write|check|measure  check (default) compares against tests/golden/ir/;
-#     off compares against stage0.
+#   STAVE_GOLDEN=off|write|check|measure  check (default) compares the mutant verdicts against
+#     tests/golden/ir/; the round trip hashes (roundtrip*.sha) go to the manifest dir
+#     (golden-lib.sh); off compares against stage0.
 #   STAVE_STAGE1_BIN=PATH                 pre-built stage1 binary (skips stage0/stage1 build
 #     when STAVE_GOLDEN is non-off).
 #   tools/ci-step/run.sh stage1-ir-gate [K/N]

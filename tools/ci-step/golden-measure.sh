@@ -1,6 +1,7 @@
 #!/bin/sh
 # Runs golden-capable CI gates under STAVE_GOLDEN=measure and prints a per-gate / per-kind
-# byte-size summary via golden_measure_summary (N4).
+# byte-size summary via golden_measure_summary. Hash manifests land in the manifest dir
+# (golden-lib.sh), not tests/golden/.
 #   tools/ci-step/golden-measure.sh [--stage1 PATH] [--log PATH] [--gates "g1 g2 ..."] [--self-test]
 # Env: STAVE_STAGE1_BIN, GOLDEN_MEASURE_LOG. Exit: 0 ok, 1 gate failure, 2 usage/invalid bin.
 set -eu

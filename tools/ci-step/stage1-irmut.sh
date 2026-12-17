@@ -8,7 +8,7 @@
 # with it.
 # Env:
 #   STAVE_GOLDEN=off|write|check|measure  off (default) compares against stage0; non-off modes
-#     record/check/measure the deterministic SHA manifest tests/golden/irmut/mutants.sha without
+#     write the SHA manifest irmut/mutants.sha to the manifest dir (golden-lib.sh) without
 #     running stage0's ir_text_mutants.
 #   STAVE_STAGE1_BIN=PATH                 pre-built stage1 binary (skips cargo/stage0 build when
 #     STAVE_GOLDEN is non-off).
