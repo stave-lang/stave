@@ -4,10 +4,18 @@
 //~ TARGET aarch64-linux
 // `std.endian`: array and slice forms, little- and big-endian, for `u16 u32 u64`, at aligned and
 // unaligned offsets, round trips through signed values, and the bytes outside a store left
-// unchanged. tools/ci-step/wasm-gate.sh builds this file for `wasm32+simd128` and runs it.
+// unchanged. The array forms have no `trap` effect: `swapped` calls each under `without(trap)`. tools/ci-step/wasm-gate.sh builds this file for `wasm32+simd128` and runs it.
 import std.debug;
 import std.endian;
 import std.io;
+
+// Every array form, round trip through the other byte order: x with its bytes reversed.
+fn swapped(x: u16, y: u32, z: u64) -> (u16, u32, u64) without(trap, alloc, io) {
+    let a = endian.u16_from_le_bytes(endian.u16_to_be_bytes(x)) ^ endian.u16_from_be_bytes(endian.u16_to_le_bytes(x)) ^ x;
+    let b = endian.u32_from_le_bytes(endian.u32_to_be_bytes(y));
+    let c = endian.u64_from_be_bytes(endian.u64_to_le_bytes(z));
+    return (a, b, c);
+}
 
 fn main() -> i32 {
     let b2: [u8; 2] = [0x12, 0x34];
@@ -30,6 +38,10 @@ fn main() -> i32 {
     debug.assert(t4[0] == 0x12 && t4[3] == 0x78 && t2[0] == 0x12 && t2[1] == 0x34, "u32 u16 to bytes");
     let n: i32 = -2;
     debug.assert(endian.u32_from_be_bytes(endian.u32_to_be_bytes(n as% u32)) as% i32 == n, "i32 round trip");
+
+    let (sa, sb, sc) = swapped(0x1234, 0x1234_5678, 0x0123_4567_89ab_cdef);
+    debug.assert(sa == 0x1234, "u16 both orders");
+    debug.assert(sb == 0x7856_3412 && sc == 0xefcd_ab89_6745_2301, "u32 u64 swapped");
 
     let mut s = [0u8; 20];
     for k in 0..20usize { s[k] = (k * 17 + 3) as% u8; }
