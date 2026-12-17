@@ -1,0 +1,74 @@
+//~ STDOUT e0912_builtin_method_hidden.stdout
+// A trait impl method named like a built-in method of its self type (at any reference level) is
+// never reached by `x.m(..)`, which takes the built-in: E0912 warns at the impl method. The trait
+// method stays callable qualified and through a bound. `u32` has no built-in `abs`, so `y.abs()`
+// is the trait's and no warning is given.
+import std.io;
+
+trait Mn {
+    fn min(self, o: Self) -> Self;
+    fn abs(self) -> Self;
+    fn checked_add(self, o: Self) -> Self;
+}
+
+impl Mn for i32 {
+    fn min(self, o: i32) -> i32 { //~ WARNING E0912
+        return 42;
+    }
+
+    fn abs(self) -> i32 { //~ WARNING E0912
+        return 43;
+    }
+
+    fn checked_add(self, o: i32) -> i32 { //~ WARNING E0912
+        return 44;
+    }
+}
+
+impl Mn for u32 {
+    fn min(self, o: u32) -> u32 { //~ WARNING E0912
+        return 52;
+    }
+
+    fn abs(self) -> u32 {
+        return 53;
+    }
+
+    fn checked_add(self, o: u32) -> u32 { //~ WARNING E0912
+        return 54;
+    }
+}
+
+trait Top {
+    fn max(&self) -> f32;
+    fn clamp_all(&self) -> f32;
+}
+
+impl Top for &f32 {
+    fn max(&self) -> f32 { //~ WARNING E0912
+        return 7.0;
+    }
+
+    fn clamp_all(&self) -> f32 {
+        return 8.0;
+    }
+}
+
+fn via_bound<T: Mn>(a: T, b: T) -> T {
+    return a.min(b);
+}
+
+fn main() -> i32 {
+    let x: i32 = 3;
+    let y: u32 = 3;
+    let a = x.min(5);
+    let b = Mn.min(x, 5);
+    let c = y.abs();
+    let d = via_bound(x, 5);
+    let e = Mn.checked_add(x, 1);
+    let f: f32 = 2.0;
+    let r = &f;
+    let g = r.clamp_all();
+    io.print(f"{a} {b} {c} {d} {e} {g}\n");
+    return 0;
+}

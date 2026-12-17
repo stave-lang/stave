@@ -2882,7 +2882,23 @@ case size
 === CASE 272 (4006B) | [E0911] [--json] ===
 {"code":"E0911","retired":false,"rule":"`size_of::<T>()` / `align_of::<T>()` / `needs_drop::<T>()` of a concrete type that has no layout to report: unsized (`str`, `[T]`); a type taller than the type height limit is never created (E0005 case `type`); at the call, in a const-expr too; not for a type whose layout fails only on errors already reported: each part without a layout (through fields, elements, and type arguments) is or holds a field of a struct or a struct-like variant whose written type failed on an error reported where it was lowered (a length with an error, also through a field, element, or type argument), and a part without a layout of its own is reported whatever the order of the parts; still reported: a field typed by an alias whose type has the error, a tuple-variant payload, a field whose length is a layout query of a type without a layout, whether or not that query has its own E0911, and cases `instance` / `instance-layout`. Case `size`: a parameter, binding, expression value (all but a place read in place: contracts/lang-details.md, Size limits), or return value of a fn whose type takes more than 2^28 bytes, once per type and fn, at its first binding. Case `overflow`: such a value whose type's size does not fit in 64 bits. Case `frame`: the values of a fn (those, two slots for a value `if` / `match` (its result and the live arm, whatever the arm count), plus each call's result, by-value receiver, and arguments, whatever the callee) take more than 704,643,072 bytes together ((1 GiB - 16 MiB) / 1.5), at the fn. Case `instance`: a value past 2^28 bytes in an instance of a generic fn; `overflow` and `frame` also apply per instance, naming it, and so does `overflow` for a type with a param whose layout lowering reads (a `size_of` / `align_of` / `needs_drop` type, the row type of a `std.soa` row built-in); case `instance-layout`: such a type that the instance makes unsized; once per instance, at the generic fn","severity":"error","area":"generics","located":true,"holes":[{"name":"bytes","kind":"int","choices":[]},{"name":"fn","kind":"path","choices":[]},{"name":"instance","kind":"path","choices":[]},{"name":"type","kind":"type","choices":[]}],"shapes":[{"case":"","message":"`{type}` has no layout for `size_of` / `align_of` / `needs_drop`","labels":[{"at":"primary","text":"no size or alignment for this type"}],"fix":{"description":"ask for the size of a sized type nested at most 1000 levels deep","applicability":"placeholder","edits":[]}},{"case":"frame","message":"the values `{fn}` holds take {bytes} bytes together, more than 704,643,072","labels":[{"at":"primary","text":"too large a stack frame"}],"fix":{"description":"split the fn, or keep large values in a heap buffer (`vec.Vec`)","applicability":"placeholder","edits":[]}},{"case":"instance","message":"in `{instance}`, a value of type `{type}` takes {bytes} bytes, more than 268,435,456","labels":[{"at":"primary","text":"too large a value in this instance"}],"fix":{"description":"instantiate with a smaller type or length, or keep the value in a heap buffer (`vec.Vec`)","applicability":"placeholder","edits":[]}},{"case":"instance-layout","message":"in `{fn}`, `{type}` has no layout for `size_of` / `align_of` / `needs_drop`","labels":[{"at":"primary","text":"no size or alignment for this type in this instance"}],"fix":{"description":"instantiate with a sized type argument","applicability":"placeholder","edits":[]}},{"case":"overflow","message":"in `{fn}`, the size of type `{type}` does not fit in 64 bits","labels":[{"at":"primary","text":"no value of this type can exist"}],"fix":{"description":"use a smaller array length or type argument","applicability":"placeholder","edits":[]}},{"case":"size","message":"a value of type `{type}` takes {bytes} bytes, more than 268,435,456","labels":[{"at":"primary","text":"too large a value"}],"fix":{"description":"keep a value this large behind a reference, or in a heap buffer (`vec.Vec`)","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 273 (581B) | [E1001] ===
+=== CASE 273 (823B) | [E0912] ===
+E0912: warning (generics)
+rule: warning: a method of a trait impl that method-call syntax never reaches: the impl's self type (behind its references) has a built-in method of that name, which method lookup takes before every trait method, so `x.name(..)` calls the built-in; the trait method stays callable qualified (`Trait.name(x, ..)`) and through a bound; not reported for an impl whose self type is a generic param
+hole <name>: name
+hole <tname>: name
+hole <trait>: path
+hole <type>: type
+
+base shape
+  message: `<type>` has a built-in `<name>`: a method call `x.<name>(..)` never calls `<trait>.<name>`
+  label at primary: reached only qualified or through a bound
+  fix (placeholder): rename `<name>` in `<trait>`, or call it qualified: `<tname>.<name>(x, ..)` (through the module that declares `<tname>` elsewhere)
+
+=== CASE 274 (1070B) | [E0912] [--json] ===
+{"code":"E0912","retired":false,"rule":"warning: a method of a trait impl that method-call syntax never reaches: the impl's self type (behind its references) has a built-in method of that name, which method lookup takes before every trait method, so `x.name(..)` calls the built-in; the trait method stays callable qualified (`Trait.name(x, ..)`) and through a bound; not reported for an impl whose self type is a generic param","severity":"warning","area":"generics","located":true,"holes":[{"name":"name","kind":"name","choices":[]},{"name":"tname","kind":"name","choices":[]},{"name":"trait","kind":"path","choices":[]},{"name":"type","kind":"type","choices":[]}],"shapes":[{"case":"","message":"`{type}` has a built-in `{name}`: a method call `x.{name}(..)` never calls `{trait}.{name}`","labels":[{"at":"primary","text":"reached only qualified or through a bound"}],"fix":{"description":"rename `{name}` in `{trait}`, or call it qualified: `{tname}.{name}(x, ..)` (through the module that declares `{tname}` elsewhere)","applicability":"placeholder","edits":[]}}]}
+
+=== CASE 275 (581B) | [E1001] ===
 E1001: error (driver)
 rule: target not runnable on this host (binary built, tests reported as not run, never as passed); reported by `stave test` and `stave run`; no location
 location: none
@@ -2892,10 +2908,10 @@ base shape
   message: target `<target>` cannot run on this host; the binary was built but not run
   fix (placeholder): run on a `<target>` host, or pass `--runner CMD` (e.g. `--runner "qemu-aarch64 -cpu max"`)
 
-=== CASE 274 (720B) | [E1001] [--json] ===
+=== CASE 276 (720B) | [E1001] [--json] ===
 {"code":"E1001","retired":false,"rule":"target not runnable on this host (binary built, tests reported as not run, never as passed); reported by `stave test` and `stave run`; no location","severity":"error","area":"driver","located":false,"holes":[{"name":"target","kind":"text-literal","choices":["x86_64-linux","x86_64-linux-v2","x86_64-linux-v3","x86_64-linux-v4","aarch64-linux","aarch64-linux+sve","aarch64-linux+sve2","gpu-sm86"]}],"shapes":[{"case":"","message":"target `{target}` cannot run on this host; the binary was built but not run","labels":[],"fix":{"description":"run on a `{target}` host, or pass `--runner CMD` (e.g. `--runner \"qemu-aarch64 -cpu max\"`)","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 275 (3869B) | [E1002] ===
+=== CASE 277 (3869B) | [E1002] ===
 E1002: error (driver)
 rule: invalid `stave.toml`: unknown key or table, wrong value type, non-path dependency, `[target.<t>]` naming no known target, TOML syntax error, duplicate key, bad `kind`, missing `name`, a `name` that is not a plain file name, missing root file, missing dependency directory, a path dependency naming a built-in package's directory, a dependency of a package that is not built in bound under a built-in package's name (`std`, `runtime`; at the name, whatever the dependency's own `name`) or such a package's own `name` being one (at the value), or unreadable manifest; located in `stave.toml`
 hole <expected>: text-literal, one of "string", "integer", "boolean", "array", "table"
@@ -2972,10 +2988,10 @@ case wrong-type
   label at primary: not a <expected>
   fix (placeholder): write the value of `<key>` as a TOML <expected>
 
-=== CASE 276 (4954B) | [E1002] [--json] ===
+=== CASE 278 (4954B) | [E1002] [--json] ===
 {"code":"E1002","retired":false,"rule":"invalid `stave.toml`: unknown key or table, wrong value type, non-path dependency, `[target.<t>]` naming no known target, TOML syntax error, duplicate key, bad `kind`, missing `name`, a `name` that is not a plain file name, missing root file, missing dependency directory, a path dependency naming a built-in package's directory, a dependency of a package that is not built in bound under a built-in package's name (`std`, `runtime`; at the name, whatever the dependency's own `name`) or such a package's own `name` being one (at the value), or unreadable manifest; located in `stave.toml`","severity":"error","area":"driver","located":true,"holes":[{"name":"expected","kind":"text-literal","choices":["string","integer","boolean","array","table"]},{"name":"key","kind":"source","choices":[]},{"name":"root","kind":"text-literal","choices":["src/main.stv","src/lib.stv"]}],"shapes":[{"case":"","message":"unknown key `{key}` in `stave.toml`","labels":[{"at":"primary","text":"unknown key"}],"fix":{"description":"remove `{key}`, or correct its spelling","applicability":"placeholder","edits":[]}},{"case":"bad-kind","message":"`kind` in `stave.toml` must be `\"bin\"` or `\"lib\"`, not {key}","labels":[{"at":"primary","text":"unknown package kind"}],"fix":{"description":"write `kind = \"bin\"` (a program, `src/main.stv`) or `kind = \"lib\"` (a library, `src/lib.stv`)","applicability":"placeholder","edits":[]}},{"case":"bad-name","message":"`name` in `stave.toml` cannot be {key}","labels":[{"at":"primary","text":"not a plain file name"}],"fix":{"description":"use a name that is one path component: not empty, `.`, or `..`, without `/`, `\\`, or NUL, and not starting with `-`","applicability":"placeholder","edits":[]}},{"case":"builtin-dependency","message":"dependency `{key}`: its `path` is a built-in package","labels":[{"at":"primary","text":"built-in package directory"}],"fix":{"description":"remove dependency `{key}`: `std` is imported without one, and the other built-in packages are not for user code","applicability":"placeholder","edits":[]}},{"case":"builtin-name","message":"`{key}` is the name of a built-in package","labels":[{"at":"primary","text":"a built-in package's name"}],"fix":{"description":"use another name for the package or the dependency: `{key}` always names the built-in package (`std` needs no dependency)","applicability":"placeholder","edits":[]}},{"case":"duplicate-key","message":"`{key}` is defined twice in `stave.toml`","labels":[{"at":"primary","text":"second definition"}],"fix":{"description":"keep one definition of `{key}`","applicability":"placeholder","edits":[]}},{"case":"missing-dependency","message":"dependency `{key}`: its `path` holds no `stave.toml`","labels":[{"at":"primary","text":"no package at this path"}],"fix":{"description":"point `path` at a package directory (one with `stave.toml`), relative to this `stave.toml`","applicability":"placeholder","edits":[]}},{"case":"missing-name","message":"`stave.toml` has no `name`","labels":[{"at":"primary","text":"package without a name"}],"fix":{"description":"add `name = \"<package>\"` at the top of `stave.toml`","applicability":"placeholder","edits":[]}},{"case":"missing-root","message":"the package has no root module `{root}`","labels":[{"at":"primary","text":"`{root}` is missing"}],"fix":{"description":"create `{root}`, or change `kind` to match the root file that exists (`bin`: `src/main.stv`, `lib`: `src/lib.stv`)","applicability":"placeholder","edits":[]}},{"case":"non-path-dependency","message":"dependency `{key}` is not a path dependency","labels":[{"at":"primary","text":"only path dependencies are supported"}],"fix":{"description":"write `{key} = {{ path = \"<dir>\" }}`","applicability":"placeholder","edits":[]}},{"case":"syntax","message":"invalid TOML in `stave.toml` at `{key}`","labels":[{"at":"primary","text":"TOML syntax error"}],"fix":{"description":"correct the TOML syntax (stave.toml takes `key = value` lines, `[table]` headers, strings, integers, booleans, arrays, and one-line inline tables)","applicability":"placeholder","edits":[]}},{"case":"unknown-target","message":"`[target.{key}]` names no known target","labels":[{"at":"primary","text":"unknown target"}],"fix":{"description":"use a target name: `x86_64-linux`, `x86_64-linux-v2`, `-v3`, `-v4`, `aarch64-linux`, `aarch64-linux+sve`, `+sve2`, or `gpu-sm86`","applicability":"placeholder","edits":[]}},{"case":"unreadable","message":"`stave.toml` cannot be read","labels":[{"at":"primary","text":"unreadable manifest"}],"fix":{"description":"make `stave.toml` readable (check that it exists and its permissions)","applicability":"placeholder","edits":[]}},{"case":"wrong-type","message":"`{key}` in `stave.toml` must be a {expected}","labels":[{"at":"primary","text":"not a {expected}"}],"fix":{"description":"write the value of `{key}` as a TOML {expected}","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 277 (479B) | [E1003] ===
+=== CASE 279 (479B) | [E1003] ===
 E1003: error (driver)
 rule: a source file of a package cannot be read (it vanished after discovery, permissions, or an I/O error); located at offset 0 of that file
 hole <reason>: text-literal, one of "not found", "permission denied", "is a directory", "read error"
@@ -2985,10 +3001,10 @@ base shape
   label at primary: unreadable file
   fix (placeholder): make the file readable (check that it exists and its permissions), or remove it from `src/`
 
-=== CASE 278 (639B) | [E1003] [--json] ===
+=== CASE 280 (639B) | [E1003] [--json] ===
 {"code":"E1003","retired":false,"rule":"a source file of a package cannot be read (it vanished after discovery, permissions, or an I/O error); located at offset 0 of that file","severity":"error","area":"driver","located":true,"holes":[{"name":"reason","kind":"text-literal","choices":["not found","permission denied","is a directory","read error"]}],"shapes":[{"case":"","message":"this source file cannot be read: {reason}","labels":[{"at":"primary","text":"unreadable file"}],"fix":{"description":"make the file readable (check that it exists and its permissions), or remove it from `src/`","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 279 (1220B) | [E1004] ===
+=== CASE 281 (1220B) | [E1004] ===
 E1004: error (driver)
 rule: an `embed_bytes("..")` call cannot embed the file: missing or unreadable file, directory, invalid, symlinked, or escaping path (empty, leading `/`, `\`, NUL, or `..` past the package root), file over 67,108,864 bytes, or non-literal argument
 hole <bytes>: int
@@ -3010,10 +3026,10 @@ case too-large
   label at primary: file exceeds 64 MiB limit
   fix (placeholder): read `<path>` at run time (`std.io.read_file`), or shrink it to at most 67,108,864 bytes
 
-=== CASE 280 (1564B) | [E1004] [--json] ===
+=== CASE 282 (1564B) | [E1004] [--json] ===
 {"code":"E1004","retired":false,"rule":"an `embed_bytes(\"..\")` call cannot embed the file: missing or unreadable file, directory, invalid, symlinked, or escaping path (empty, leading `/`, `\\`, NUL, or `..` past the package root), file over 67,108,864 bytes, or non-literal argument","severity":"error","area":"driver","located":true,"holes":[{"name":"bytes","kind":"int","choices":[]},{"name":"path","kind":"source","choices":[]},{"name":"reason","kind":"text-literal","choices":["not found","permission denied","is a directory","read error","empty path","absolute path","contains a backslash","contains a NUL byte","escapes package root"]}],"shapes":[{"case":"","message":"cannot embed `{path}`: {reason}","labels":[{"at":"primary","text":"cannot embed this file"}],"fix":{"description":"pass a relative path within the package root (`..` cannot leave it) to an existing readable file","applicability":"placeholder","edits":[]}},{"case":"not-literal","message":"`embed_bytes` expects a plain string literal path, found `{path}`","labels":[{"at":"primary","text":"not a string literal"}],"fix":{"description":"write a plain string literal path relative to this file, such as `embed_bytes(\"data.bin\")`","applicability":"placeholder","edits":[]}},{"case":"too-large","message":"embedded file `{path}` is {bytes} bytes, more than 67,108,864","labels":[{"at":"primary","text":"file exceeds 64 MiB limit"}],"fix":{"description":"read `{path}` at run time (`std.io.read_file`), or shrink it to at most 67,108,864 bytes","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 281 (617B) | [E1101] ===
+=== CASE 283 (617B) | [E1101] ===
 E1101: error (gpu-kernel)
 rule: a CPU-only feature (heap, I/O, threads, `extern`, `dispatch`, f-strings) is reachable from a kernel; the shortest call chain from a kernel is listed, ties broken by the smallest caller decl id
 hole <feature>: text-literal, one of "heap allocation", "I/O", "threads", "an `extern` call", "`dispatch`", "an f-string"
@@ -3025,10 +3041,10 @@ base shape
   label at call: on the call chain from `<kernel>`
   fix (placeholder): move this work to the host, or pass the data in to `<kernel>` as a buffer
 
-=== CASE 282 (806B) | [E1101] [--json] ===
+=== CASE 284 (806B) | [E1101] [--json] ===
 {"code":"E1101","retired":false,"rule":"a CPU-only feature (heap, I/O, threads, `extern`, `dispatch`, f-strings) is reachable from a kernel; the shortest call chain from a kernel is listed, ties broken by the smallest caller decl id","severity":"error","area":"gpu-kernel","located":true,"holes":[{"name":"feature","kind":"text-literal","choices":["heap allocation","I/O","threads","an `extern` call","`dispatch`","an f-string"]},{"name":"kernel","kind":"path","choices":[]}],"shapes":[{"case":"","message":"{feature} is reachable from kernel `{kernel}`","labels":[{"at":"primary","text":"{feature} here"},{"at":"call","text":"on the call chain from `{kernel}`"}],"fix":{"description":"move this work to the host, or pass the data in to `{kernel}` as a buffer","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 283 (513B) | [E1102] ===
+=== CASE 285 (513B) | [E1102] ===
 E1102: error (gpu-kernel)
 rule: recursion or a call through a fn value in device code
 hole <name>: path
@@ -3044,10 +3060,10 @@ case indirect
   label at primary: indirect call
   fix (placeholder): call the function directly by name, or `match` over an enum of the cases
 
-=== CASE 284 (758B) | [E1102] [--json] ===
+=== CASE 286 (758B) | [E1102] [--json] ===
 {"code":"E1102","retired":false,"rule":"recursion or a call through a fn value in device code","severity":"error","area":"gpu-kernel","located":true,"holes":[{"name":"name","kind":"path","choices":[]}],"shapes":[{"case":"","message":"recursive call of `{name}` in device code","labels":[{"at":"primary","text":"recursive call"},{"at":"cycle","text":"part of the recursion cycle"}],"fix":{"description":"rewrite the recursion through `{name}` as a loop","applicability":"placeholder","edits":[]}},{"case":"indirect","message":"call through a fn value in device code","labels":[{"at":"primary","text":"indirect call"}],"fix":{"description":"call the function directly by name, or `match` over an enum of the cases","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 285 (454B) | [E1103] ===
+=== CASE 287 (454B) | [E1103] ===
 E1103: error (gpu-kernel)
 rule: write to `gpu.Out`, `gpu.AtomicOut`, or `gpu.Shared` other than through `at(t)` or an atomic operation
 hole <memory>: text-literal, one of "`gpu.Out`", "`gpu.AtomicOut`", "`gpu.Shared`"
@@ -3057,10 +3073,10 @@ base shape
   label at primary: direct write
   fix (placeholder): write through `out.at(t)`, use an atomic operation, or wrap the write in `unsafe("<obligation>")`
 
-=== CASE 286 (617B) | [E1103] [--json] ===
+=== CASE 288 (617B) | [E1103] [--json] ===
 {"code":"E1103","retired":false,"rule":"write to `gpu.Out`, `gpu.AtomicOut`, or `gpu.Shared` other than through `at(t)` or an atomic operation","severity":"error","area":"gpu-kernel","located":true,"holes":[{"name":"memory","kind":"text-literal","choices":["`gpu.Out`","`gpu.AtomicOut`","`gpu.Shared`"]}],"shapes":[{"case":"","message":"write to {memory} not through `at(t)` or an atomic operation","labels":[{"at":"primary","text":"direct write"}],"fix":{"description":"write through `out.at(t)`, use an atomic operation, or wrap the write in `unsafe(\"<obligation>\")`","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 287 (329B) | [E1104] ===
+=== CASE 289 (329B) | [E1104] ===
 E1104: error (gpu-kernel)
 rule: a `gpu.Launch` goes out of scope without `wait()`
 hole <name>: name
@@ -3071,10 +3087,10 @@ base shape
   label at launch: `<name>` launched here
   fix (placeholder): call `<name>.wait()?` before the end of the scope
 
-=== CASE 288 (507B) | [E1104] [--json] ===
+=== CASE 290 (507B) | [E1104] [--json] ===
 {"code":"E1104","retired":false,"rule":"a `gpu.Launch` goes out of scope without `wait()`","severity":"error","area":"gpu-kernel","located":true,"holes":[{"name":"name","kind":"name","choices":[]}],"shapes":[{"case":"","message":"`gpu.Launch` `{name}` goes out of scope without `wait()`","labels":[{"at":"primary","text":"scope ends here"},{"at":"launch","text":"`{name}` launched here"}],"fix":{"description":"call `{name}.wait()?` before the end of the scope","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 289 (375B) | [E1105] ===
+=== CASE 291 (375B) | [E1105] ===
 E1105: error (gpu-kernel)
 rule: a collective in non-uniform control flow (the non-uniform source is shown)
 hole <op>: name
@@ -3085,10 +3101,10 @@ base shape
   label at source: non-uniform value here
   fix (placeholder): hoist `<op>` out of the branch, or make the condition depend only on uniform values
 
-=== CASE 290 (553B) | [E1105] [--json] ===
+=== CASE 292 (553B) | [E1105] [--json] ===
 {"code":"E1105","retired":false,"rule":"a collective in non-uniform control flow (the non-uniform source is shown)","severity":"error","area":"gpu-kernel","located":true,"holes":[{"name":"op","kind":"name","choices":[]}],"shapes":[{"case":"","message":"collective `{op}` in non-uniform control flow","labels":[{"at":"primary","text":"collective here"},{"at":"source","text":"non-uniform value here"}],"fix":{"description":"hoist `{op}` out of the branch, or make the condition depend only on uniform values","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 291 (449B) | [E1106] ===
+=== CASE 293 (449B) | [E1106] ===
 E1106: error (gpu-kernel)
 rule: memory-space mismatch (host vs device, `In` vs `Out`, global vs shared)
 hole <expected>: type
@@ -3100,10 +3116,10 @@ base shape
   label at expected: `<expected>` required by this
   fix (placeholder): pass a `<expected>`: copy host data to the device with `dev.alloc_copy`, or use the buffer of the right kind
 
-=== CASE 292 (652B) | [E1106] [--json] ===
+=== CASE 294 (652B) | [E1106] [--json] ===
 {"code":"E1106","retired":false,"rule":"memory-space mismatch (host vs device, `In` vs `Out`, global vs shared)","severity":"error","area":"gpu-kernel","located":true,"holes":[{"name":"expected","kind":"type","choices":[]},{"name":"found","kind":"type","choices":[]}],"shapes":[{"case":"","message":"memory-space mismatch: expected `{expected}`, found `{found}`","labels":[{"at":"primary","text":"this is `{found}`"},{"at":"expected","text":"`{expected}` required by this"}],"fix":{"description":"pass a `{expected}`: copy host data to the device with `dev.alloc_copy`, or use the buffer of the right kind","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 293 (303B) | [E1107] ===
+=== CASE 295 (303B) | [E1107] ===
 E1107: error (gpu-kernel)
 rule: thread witness copied, stored, returned, or captured
 hole <how>: text-literal, one of "copied", "stored", "returned", "captured"
@@ -3113,10 +3129,10 @@ base shape
   label at primary: witness <how> here
   fix (placeholder): pass `&t` to device functions instead
 
-=== CASE 294 (463B) | [E1107] [--json] ===
+=== CASE 296 (463B) | [E1107] [--json] ===
 {"code":"E1107","retired":false,"rule":"thread witness copied, stored, returned, or captured","severity":"error","area":"gpu-kernel","located":true,"holes":[{"name":"how","kind":"text-literal","choices":["copied","stored","returned","captured"]}],"shapes":[{"case":"","message":"thread witness {how}","labels":[{"at":"primary","text":"witness {how} here"}],"fix":{"description":"pass `&t` to device functions instead","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 295 (1628B) | [E1108] ===
+=== CASE 297 (1628B) | [E1108] ===
 E1108: error (gpu-kernel)
 rule: invalid kernel signature: no thread witness as the first parameter (no parameters, or another type first), a return type, `needs`, generics, or a later parameter of a `std.gpu` type other than `gpu.In`, `gpu.Out`, `gpu.AtomicOut`; any other parameter type is checked as `Flat` (E1407)
 hole <name>: name
@@ -3152,10 +3168,10 @@ case return
   label at primary: return type `<type>`
   fix (placeholder): remove the return type and write results through a `gpu.Out` parameter
 
-=== CASE 296 (2160B) | [E1108] [--json] ===
+=== CASE 298 (2160B) | [E1108] [--json] ===
 {"code":"E1108","retired":false,"rule":"invalid kernel signature: no thread witness as the first parameter (no parameters, or another type first), a return type, `needs`, generics, or a later parameter of a `std.gpu` type other than `gpu.In`, `gpu.Out`, `gpu.AtomicOut`; any other parameter type is checked as `Flat` (E1407)","severity":"error","area":"gpu-kernel","located":true,"holes":[{"name":"name","kind":"name","choices":[]},{"name":"type","kind":"type","choices":[]}],"shapes":[{"case":"","message":"first parameter of kernel `{name}` must be the thread witness","labels":[{"at":"primary","text":"not a thread witness"}],"fix":{"description":"make the first parameter `t: gpu.Thread1` (or `t: gpu.Thread2` for a 2-D grid)","applicability":"placeholder","edits":[]}},{"case":"generic","message":"kernel `{name}` cannot be generic","labels":[{"at":"primary","text":"generic parameters"}],"fix":{"description":"remove the generic parameters: write one kernel per concrete type","applicability":"placeholder","edits":[]}},{"case":"needs","message":"kernel `{name}` cannot declare `needs`","labels":[{"at":"primary","text":"`needs` here"}],"fix":{"description":"remove `needs(...)` from the signature of `{name}`","applicability":"placeholder","edits":[]}},{"case":"none","message":"kernel `{name}` has no thread witness parameter","labels":[{"at":"primary","text":"parameters of `{name}`"}],"fix":{"description":"add `t: gpu.Thread1` (or `t: gpu.Thread2` for a 2-D grid) as the first parameter","applicability":"placeholder","edits":[]}},{"case":"param","message":"parameter type `{type}` of kernel `{name}` is not a kernel parameter type","labels":[{"at":"primary","text":"a `std.gpu` type other than `gpu.In`, `gpu.Out`, `gpu.AtomicOut`"}],"fix":{"description":"use `gpu.In<T>`, `gpu.Out<T>`, `gpu.AtomicOut<T>`, or a `Flat` value instead of `{type}`","applicability":"placeholder","edits":[]}},{"case":"return","message":"kernel `{name}` must return `()`","labels":[{"at":"primary","text":"return type `{type}`"}],"fix":{"description":"remove the return type and write results through a `gpu.Out` parameter","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 297 (678B) | [E1109] ===
+=== CASE 299 (678B) | [E1109] ===
 E1109: error (gpu-kernel)
 rule: a constant launch configuration exceeds the target's limits (threads per block, shared memory)
 hole <limit>: int
@@ -3171,17 +3187,17 @@ case shared
   label at primary: <value> bytes of shared memory per block
   fix (placeholder): use at most <limit> bytes of shared memory per block: load smaller tiles, or launch smaller blocks
 
-=== CASE 298 (942B) | [E1109] [--json] ===
+=== CASE 300 (942B) | [E1109] [--json] ===
 {"code":"E1109","retired":false,"rule":"a constant launch configuration exceeds the target's limits (threads per block, shared memory)","severity":"error","area":"gpu-kernel","located":true,"holes":[{"name":"limit","kind":"int","choices":[]},{"name":"value","kind":"int","choices":[]}],"shapes":[{"case":"","message":"block of {value} threads exceeds the limit of {limit} threads per block","labels":[{"at":"primary","text":"{value} threads per block"}],"fix":{"description":"launch blocks of at most {limit} threads, e.g. `gpu.Grid1.cover(n, 256)`","applicability":"placeholder","edits":[]}},{"case":"shared","message":"block uses {value} bytes of shared memory, over the limit of {limit} bytes","labels":[{"at":"primary","text":"{value} bytes of shared memory per block"}],"fix":{"description":"use at most {limit} bytes of shared memory per block: load smaller tiles, or launch smaller blocks","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 299 (100B) | [E1110] ===
+=== CASE 301 (100B) | [E1110] ===
 E1110: retired
 rule: retired: a buffer element or kernel parameter type that is not `Flat` is E1407
 
-=== CASE 300 (120B) | [E1110] [--json] ===
+=== CASE 302 (120B) | [E1110] [--json] ===
 {"code":"E1110","retired":true,"rule":"retired: a buffer element or kernel parameter type that is not `Flat` is E1407"}
 
-=== CASE 301 (584B) | [E1111] ===
+=== CASE 303 (584B) | [E1111] ===
 E1111: error (gpu-kernel)
 rule: a `gpu.Tile` used after the next collective (including another `tile_load` or a call to a device fn that runs one); the collective that ended the borrow is a related span
 hole <name>: name
@@ -3192,10 +3208,10 @@ base shape
   label at collective: this collective ends the borrow of `<name>`
   fix (placeholder): use `<name>` before that collective, or copy the needed elements into locals first; call `gpu.tile_load` again after the collective if the data is still needed
 
-=== CASE 302 (762B) | [E1111] [--json] ===
+=== CASE 304 (762B) | [E1111] [--json] ===
 {"code":"E1111","retired":false,"rule":"a `gpu.Tile` used after the next collective (including another `tile_load` or a call to a device fn that runs one); the collective that ended the borrow is a related span","severity":"error","area":"gpu-kernel","located":true,"holes":[{"name":"name","kind":"name","choices":[]}],"shapes":[{"case":"","message":"tile `{name}` used after the collective that ended its borrow","labels":[{"at":"primary","text":"used here"},{"at":"collective","text":"this collective ends the borrow of `{name}`"}],"fix":{"description":"use `{name}` before that collective, or copy the needed elements into locals first; call `gpu.tile_load` again after the collective if the data is still needed","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 303 (527B) | [E1112] ===
+=== CASE 305 (527B) | [E1112] ===
 E1112: warning (gpu-kernel)
 rule: a branch on a thread-varying value inside a loop of a kernel or device fn; the non-uniform source is a related span; uniform branches and branches outside loops are not warned (planned)
 
@@ -3205,10 +3221,10 @@ base shape
   label at source: varies per thread here
   fix (placeholder): use `c.select(a, b)` (lowers to `selp`, no divergence), or hoist the condition out of the loop
 
-=== CASE 304 (681B) | [E1112] [--json] ===
+=== CASE 306 (681B) | [E1112] [--json] ===
 {"code":"E1112","retired":false,"rule":"a branch on a thread-varying value inside a loop of a kernel or device fn; the non-uniform source is a related span; uniform branches and branches outside loops are not warned (planned)","severity":"warning","area":"gpu-kernel","located":true,"holes":[],"shapes":[{"case":"","message":"branch on a thread-varying value inside a loop: the warp diverges each iteration","labels":[{"at":"primary","text":"thread-varying condition"},{"at":"source","text":"varies per thread here"}],"fix":{"description":"use `c.select(a, b)` (lowers to `selp`, no divergence), or hoist the condition out of the loop","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 305 (747B) | [E1201] ===
+=== CASE 307 (747B) | [E1201] ===
 E1201: error (gpu-program)
 rule: `extern "C"` function declared or called in a program built for `gpu-sm86`; the call chain from `main` is listed
 hole <name>: path
@@ -3224,10 +3240,10 @@ case declared
   label at primary: C declaration
   fix (placeholder): GPU programs cannot call C code: all user code runs on the GPU. Write the function in Stave, or build for a CPU target
 
-=== CASE 306 (998B) | [E1201] [--json] ===
+=== CASE 308 (998B) | [E1201] [--json] ===
 {"code":"E1201","retired":false,"rule":"`extern \"C\"` function declared or called in a program built for `gpu-sm86`; the call chain from `main` is listed","severity":"error","area":"gpu-program","located":true,"holes":[{"name":"name","kind":"path","choices":[]}],"shapes":[{"case":"","message":"`extern \"C\"` function `{name}` called in a program built for `gpu-sm86`","labels":[{"at":"primary","text":"C call"},{"at":"call","text":"on the call chain from `main`"}],"fix":{"description":"GPU programs cannot call C code: all user code runs on the GPU. Write the function in Stave, or build for a CPU target","applicability":"placeholder","edits":[]}},{"case":"declared","message":"`extern \"C\"` function `{name}` declared in a program built for `gpu-sm86`","labels":[{"at":"primary","text":"C declaration"}],"fix":{"description":"GPU programs cannot call C code: all user code runs on the GPU. Write the function in Stave, or build for a CPU target","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 307 (628B) | [E1202] ===
+=== CASE 309 (628B) | [E1202] ===
 E1202: error (gpu-program)
 rule: a kernel launched from a GPU program with a constant block size B that breaks the virtual-grid rules: B not a multiple of 32, B > R, R % B != 0, or R/B > 15 when B > 32
 hole <block>: int
@@ -3238,10 +3254,10 @@ base shape
   label at primary: block size <block>
   fix (placeholder): launch with a block size that is a multiple of 32 and divides <resident> (at most 15 such blocks when it is above 32), or set `[gpu] block = <value>` in `stave.toml` to a multiple of <block> (itself a multiple of 32, at most 1024)
 
-=== CASE 308 (825B) | [E1202] [--json] ===
+=== CASE 310 (825B) | [E1202] [--json] ===
 {"code":"E1202","retired":false,"rule":"a kernel launched from a GPU program with a constant block size B that breaks the virtual-grid rules: B not a multiple of 32, B > R, R % B != 0, or R/B > 15 when B > 32","severity":"error","area":"gpu-program","located":true,"holes":[{"name":"block","kind":"int","choices":[]},{"name":"resident","kind":"int","choices":[]}],"shapes":[{"case":"","message":"kernel block size {block} does not fit the runtime block size {resident}","labels":[{"at":"primary","text":"block size {block}"}],"fix":{"description":"launch with a block size that is a multiple of 32 and divides {resident} (at most 15 such blocks when it is above 32), or set `[gpu] block = <value>` in `stave.toml` to a multiple of {block} (itself a multiple of 32, at most 1024)","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 309 (1435B) | [E1203] ===
+=== CASE 311 (1435B) | [E1203] ===
 E1203: error (gpu-program)
 rule: invalid `[run]`, `[gpu]`, or `[wasm]` manifest value (gpu-program.md "Manifest keys"; `[wasm]` page counts are integers 1 to 65536, `initial_pages` at most `max_pages`); the primary span is the value in `stave.toml`
 hole <key>: source
@@ -3276,10 +3292,10 @@ case wasm-pages
   label at primary: invalid value
   fix (placeholder): write integers from 1 to 65536, with `initial_pages` at most `max_pages`, e.g. `initial_pages = 16` and `max_pages = 256`
 
-=== CASE 310 (1954B) | [E1203] [--json] ===
+=== CASE 312 (1954B) | [E1203] [--json] ===
 {"code":"E1203","retired":false,"rule":"invalid `[run]`, `[gpu]`, or `[wasm]` manifest value (gpu-program.md \"Manifest keys\"; `[wasm]` page counts are integers 1 to 65536, `initial_pages` at most `max_pages`); the primary span is the value in `stave.toml`","severity":"error","area":"gpu-program","located":true,"holes":[{"name":"key","kind":"source","choices":[]}],"shapes":[{"case":"","message":"invalid value for `{key}` in `stave.toml`","labels":[{"at":"primary","text":"invalid value"}],"fix":{"description":"write `{key}` in the form its table takes","applicability":"placeholder","edits":[]}},{"case":"block","message":"invalid value for `{key}` in `stave.toml`","labels":[{"at":"primary","text":"invalid value"}],"fix":{"description":"write an integer multiple of 32 from 32 to 1024, e.g. `block = 256`","applicability":"placeholder","edits":[]}},{"case":"heap-max","message":"invalid value for `{key}` in `stave.toml`","labels":[{"at":"primary","text":"invalid value"}],"fix":{"description":"write a size of at least 64MiB or a percentage from 1 to 100, e.g. `heap_max = \"40GiB\"` or `heap_max = \"90%\"`","applicability":"placeholder","edits":[]}},{"case":"poll","message":"invalid value for `{key}` in `stave.toml`","labels":[{"at":"primary","text":"invalid value"}],"fix":{"description":"write `poll = \"adaptive\"` or `poll = \"busy\"`","applicability":"placeholder","edits":[]}},{"case":"stack","message":"invalid value for `{key}` in `stave.toml`","labels":[{"at":"primary","text":"invalid value"}],"fix":{"description":"write a size of at least 4KiB, e.g. `stack = \"8MiB\"`","applicability":"placeholder","edits":[]}},{"case":"wasm-pages","message":"invalid value for `{key}` in `stave.toml`","labels":[{"at":"primary","text":"invalid value"}],"fix":{"description":"write integers from 1 to 65536, with `initial_pages` at most `max_pages`, e.g. `initial_pages = 16` and `max_pages = 256`","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 311 (593B) | [E1204] ===
+=== CASE 313 (593B) | [E1204] ===
 E1204: error (gpu-program)
 rule: shared memory per resident block exceeds 101,120 B (99 KiB opt-in on sm_86 minus the runtime's 256 B): max over kernels of block-shared bytes x R/B; the largest kernel and its share are listed
 hole <amount>: int
@@ -3290,10 +3306,10 @@ base shape
   label at primary: kernel `<kernel>` needs <amount> bytes per resident block
   fix (placeholder): lower `[gpu] block` in `stave.toml`, launch `<kernel>` with a larger block size, or reduce the shared memory of `<kernel>`
 
-=== CASE 312 (790B) | [E1204] [--json] ===
+=== CASE 314 (790B) | [E1204] [--json] ===
 {"code":"E1204","retired":false,"rule":"shared memory per resident block exceeds 101,120 B (99 KiB opt-in on sm_86 minus the runtime's 256 B): max over kernels of block-shared bytes x R/B; the largest kernel and its share are listed","severity":"error","area":"gpu-program","located":true,"holes":[{"name":"amount","kind":"int","choices":[]},{"name":"kernel","kind":"path","choices":[]}],"shapes":[{"case":"","message":"shared memory per resident block is {amount} bytes, over the limit of 101120 bytes","labels":[{"at":"primary","text":"kernel `{kernel}` needs {amount} bytes per resident block"}],"fix":{"description":"lower `[gpu] block` in `stave.toml`, launch `{kernel}` with a larger block size, or reduce the shared memory of `{kernel}`","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 313 (530B) | [E1205] ===
+=== CASE 315 (530B) | [E1205] ===
 E1205: warning (gpu-program)
 rule: a recursion cycle (call-graph SCC) is reachable from a `par_for`, `join`, or `scope` body; it runs with explicit frames per lane; the cycle is listed; runtime-internal cycles are not reported
 hole <name>: path
@@ -3304,10 +3320,10 @@ base shape
   label at cycle: part of the recursion cycle
   fix (placeholder): rewrite the recursion through `<name>` as a loop, with an explicit stack (`Vec`) if needed
 
-=== CASE 314 (708B) | [E1205] [--json] ===
+=== CASE 316 (708B) | [E1205] [--json] ===
 {"code":"E1205","retired":false,"rule":"a recursion cycle (call-graph SCC) is reachable from a `par_for`, `join`, or `scope` body; it runs with explicit frames per lane; the cycle is listed; runtime-internal cycles are not reported","severity":"warning","area":"gpu-program","located":true,"holes":[{"name":"name","kind":"path","choices":[]}],"shapes":[{"case":"","message":"recursion cycle through `{name}` is reachable from a parallel region","labels":[{"at":"primary","text":"recursive call"},{"at":"cycle","text":"part of the recursion cycle"}],"fix":{"description":"rewrite the recursion through `{name}` as a loop, with an explicit stack (`Vec`) if needed","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 315 (410B) | [E1206] ===
+=== CASE 317 (410B) | [E1206] ===
 E1206: warning (gpu-program)
 rule: an indirect call (through a fn value) inside a `par_for`, `join`, or `scope` body; the call site and the fn type are shown
 hole <type>: type
@@ -3317,10 +3333,10 @@ base shape
   label at primary: indirect call
   fix (placeholder): use `match` over an enum of the cases, or a generic parameter, instead of a fn value
 
-=== CASE 316 (582B) | [E1206] [--json] ===
+=== CASE 318 (582B) | [E1206] [--json] ===
 {"code":"E1206","retired":false,"rule":"an indirect call (through a fn value) inside a `par_for`, `join`, or `scope` body; the call site and the fn type are shown","severity":"warning","area":"gpu-program","located":true,"holes":[{"name":"type","kind":"type","choices":[]}],"shapes":[{"case":"","message":"indirect call through a fn value of type `{type}` in a parallel region","labels":[{"at":"primary","text":"indirect call"}],"fix":{"description":"use `match` over an enum of the cases, or a generic parameter, instead of a fn value","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 317 (511B) | [E1301] ===
+=== CASE 319 (511B) | [E1301] ===
 E1301: error (gpu-compiler)
 rule: project needs more device memory than the daemon may use (estimate after lexing vs the daemon's `heap_max`, bounded by free memory); shows needed and available bytes; no location
 location: none
@@ -3331,10 +3347,10 @@ base shape
   message: project needs <needed> bytes of device memory, the GPU compiler may use <available>
   fix (placeholder): use `--compiler cpu`, raise `[compiler] gpu_mem`, or free GPU memory (`stave daemon stop` frees the daemon's own)
 
-=== CASE 318 (689B) | [E1301] [--json] ===
+=== CASE 320 (689B) | [E1301] [--json] ===
 {"code":"E1301","retired":false,"rule":"project needs more device memory than the daemon may use (estimate after lexing vs the daemon's `heap_max`, bounded by free memory); shows needed and available bytes; no location","severity":"error","area":"gpu-compiler","located":false,"holes":[{"name":"available","kind":"int","choices":[]},{"name":"needed","kind":"int","choices":[]}],"shapes":[{"case":"","message":"project needs {needed} bytes of device memory, the GPU compiler may use {available}","labels":[],"fix":{"description":"use `--compiler cpu`, raise `[compiler] gpu_mem`, or free GPU memory (`stave daemon stop` frees the daemon's own)","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 319 (743B) | [E1302] ===
+=== CASE 321 (743B) | [E1302] ===
 E1302: error (gpu-compiler)
 rule: `--compiler gpu` but no usable GPU (reason as in the summary line); no location
 location: none
@@ -3350,10 +3366,10 @@ case cc
   message: `--compiler gpu`: no usable GPU (compute capability <major>.<minor> < 8.6)
   fix (placeholder): use `--compiler auto` or `--compiler cpu`: stage1 needs compute capability 8.6 or higher
 
-=== CASE 320 (996B) | [E1302] [--json] ===
+=== CASE 322 (996B) | [E1302] [--json] ===
 {"code":"E1302","retired":false,"rule":"`--compiler gpu` but no usable GPU (reason as in the summary line); no location","severity":"error","area":"gpu-compiler","located":false,"holes":[{"name":"major","kind":"int","choices":[]},{"name":"minor","kind":"int","choices":[]},{"name":"reason","kind":"text-literal","choices":["stage1 image missing","no NVIDIA driver","no device","daemon not reachable"]}],"shapes":[{"case":"","message":"`--compiler gpu`: no usable GPU ({reason})","labels":[],"fix":{"description":"use `--compiler auto` or `--compiler cpu`; or make the GPU usable ({reason}): install the NVIDIA driver, check the device, or reinstall Stave with the GPU compiler image","applicability":"placeholder","edits":[]}},{"case":"cc","message":"`--compiler gpu`: no usable GPU (compute capability {major}.{minor} < 8.6)","labels":[],"fix":{"description":"use `--compiler auto` or `--compiler cpu`: stage1 needs compute capability 8.6 or higher","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 321 (530B) | [E1303] ===
+=== CASE 323 (530B) | [E1303] ===
 E1303: error (gpu-compiler)
 rule: `--compiler gpu` with a code-generating command (`build`, `run`, `test`) for a target stage1 does not support (AArch64 in v1); `stave check` is not affected; reported instead of E1302 when both apply; no location
 location: none
@@ -3363,10 +3379,10 @@ base shape
   message: `--compiler gpu`: target `<target>` not supported by stage1
   fix (placeholder): use `--compiler auto` or `--compiler cpu`: stage0 builds this target
 
-=== CASE 322 (672B) | [E1303] [--json] ===
+=== CASE 324 (672B) | [E1303] [--json] ===
 {"code":"E1303","retired":false,"rule":"`--compiler gpu` with a code-generating command (`build`, `run`, `test`) for a target stage1 does not support (AArch64 in v1); `stave check` is not affected; reported instead of E1302 when both apply; no location","severity":"error","area":"gpu-compiler","located":false,"holes":[{"name":"target","kind":"text-literal","choices":["aarch64-linux","aarch64-linux+sve","aarch64-linux+sve2"]}],"shapes":[{"case":"","message":"`--compiler gpu`: target `{target}` not supported by stage1","labels":[],"fix":{"description":"use `--compiler auto` or `--compiler cpu`: stage0 builds this target","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 323 (453B) | [E1304] ===
+=== CASE 325 (453B) | [E1304] ===
 E1304: error (gpu-compiler)
 rule: `--compiler gpu` and the package links C objects, which stage1 v1 does not support; located at the first C-link input in stave.toml (or the first `extern "C"` import block); `stave check` is not affected
 
@@ -3375,10 +3391,10 @@ base shape
   label at primary: the package links C objects here
   fix (placeholder): use `--compiler auto` or `--compiler cpu`: stage0 links C objects
 
-=== CASE 324 (603B) | [E1304] [--json] ===
+=== CASE 326 (603B) | [E1304] [--json] ===
 {"code":"E1304","retired":false,"rule":"`--compiler gpu` and the package links C objects, which stage1 v1 does not support; located at the first C-link input in stave.toml (or the first `extern \"C\"` import block); `stave check` is not affected","severity":"error","area":"gpu-compiler","located":true,"holes":[],"shapes":[{"case":"","message":"`--compiler gpu`: C linking not supported by stage1","labels":[{"at":"primary","text":"the package links C objects here"}],"fix":{"description":"use `--compiler auto` or `--compiler cpu`: stage0 links C objects","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 325 (1565B) | [E1401] ===
+=== CASE 327 (1565B) | [E1401] ===
 E1401: error (effects)
 rule: a fn with a deny clause has a denied effect through what it can call; checked per instance of a generic fn; names the call chain and the op; at the denied effect, or for an instance at the call that instantiates it; case `self` when the op is in the fn itself
 hole <at>: path
@@ -3404,10 +3420,10 @@ case self
   label at op: `<at>` <op> here
   fix (placeholder): remove `<effect>` from the deny clause, or remove what has it
 
-=== CASE 326 (1889B) | [E1401] [--json] ===
+=== CASE 328 (1889B) | [E1401] [--json] ===
 {"code":"E1401","retired":false,"rule":"a fn with a deny clause has a denied effect through what it can call; checked per instance of a generic fn; names the call chain and the op; at the denied effect, or for an instance at the call that instantiates it; case `self` when the op is in the fn itself","severity":"error","area":"effects","located":true,"holes":[{"name":"at","kind":"path","choices":[]},{"name":"effect","kind":"text-literal","choices":["alloc","trap","rec","lock","unsafe","io","block","park"]},{"name":"fn","kind":"path","choices":[]},{"name":"op","kind":"text-literal","choices":["allocates","frees memory","may run out of memory","may trap","is recursive","takes a lock","has an `unsafe` block","makes a system call","waits for other threads","may wait on a file descriptor","starts a thread","is an `extern` fn, which has every effect its `without` does not list","runs code the call graph does not show","has a `requires` clause that the call does not prove"]}],"shapes":[{"case":"","message":"`{fn}` denies `{effect}`, but it reaches `{at}`, which {op}","labels":[{"at":"primary","text":"`{fn}` must not have `{effect}`"},{"at":"deny","text":"`{effect}` denied here"},{"at":"call","text":"call on the way"},{"at":"drop","text":"drop on the way"},{"at":"op","text":"`{at}` {op} here"}],"fix":{"description":"remove `{effect}` from the deny clause, or change the calls so that `{at}` is not reached","applicability":"placeholder","edits":[]}},{"case":"self","message":"`{fn}` denies `{effect}`, but it {op}","labels":[{"at":"primary","text":"`{fn}` must not have `{effect}`"},{"at":"deny","text":"`{effect}` denied here"},{"at":"call","text":"call on the way"},{"at":"drop","text":"drop on the way"},{"at":"op","text":"`{at}` {op} here"}],"fix":{"description":"remove `{effect}` from the deny clause, or remove what has it","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 327 (1106B) | [E1402] ===
+=== CASE 329 (1106B) | [E1402] ===
 E1402: error (effects)
 rule: unmarked recursion: a call cycle (a strongly connected component of the whole-program call graph over instances: calls, implied calls, `dispatch` arms, fn-value calls resolved to the values that reach them, drops) with a fn not declared `rec fn`; one per cycle, at the call leaving its first unmarked fn (smallest path); the cycle is listed from there along a shortest path, and every other unmarked fn of the component gets a label at its name; a cycle made only by dropping a recursive value (drop glue and built-in fns) needs no marker; on one through drop glue and a user fn (a user `Drop` impl) only the user fns need it; a cycle through a closure literal is E1409
 hole <cycle>: path
@@ -3420,10 +3436,10 @@ base shape
   label at unmarked: also in this recursion, not a `rec fn`
   fix (placeholder): mark every fn of the recursion `rec fn` (its depth then has no static bound), or rewrite it as a loop
 
-=== CASE 328 (1315B) | [E1402] [--json] ===
+=== CASE 330 (1315B) | [E1402] [--json] ===
 {"code":"E1402","retired":false,"rule":"unmarked recursion: a call cycle (a strongly connected component of the whole-program call graph over instances: calls, implied calls, `dispatch` arms, fn-value calls resolved to the values that reach them, drops) with a fn not declared `rec fn`; one per cycle, at the call leaving its first unmarked fn (smallest path); the cycle is listed from there along a shortest path, and every other unmarked fn of the component gets a label at its name; a cycle made only by dropping a recursive value (drop glue and built-in fns) needs no marker; on one through drop glue and a user fn (a user `Drop` impl) only the user fns need it; a cycle through a closure literal is E1409","severity":"error","area":"effects","located":true,"holes":[{"name":"cycle","kind":"path","choices":[]},{"name":"name","kind":"path","choices":[]}],"shapes":[{"case":"","message":"recursive call cycle `{cycle}`: `{name}` is not a `rec fn`","labels":[{"at":"primary","text":"`{name}` calls the next fn of the cycle here"},{"at":"call","text":"next call of the cycle"},{"at":"unmarked","text":"also in this recursion, not a `rec fn`"}],"fix":{"description":"mark every fn of the recursion `rec fn` (its depth then has no static bound), or rewrite it as a loop","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 329 (1464B) | [E1403] ===
+=== CASE 331 (1464B) | [E1403] ===
 E1403: error (effects)
 rule: fn value coercion widens the effects: a value of `fn(..) without(D1)` used as `fn(..) without(D2)` with D2 not a subset of D1 (every fn type denies `park`); case `made`: a closure literal or fn item made into such a value has a denied effect (the call chain and the op, as E1401)
 hole <at>: path
@@ -3446,10 +3462,10 @@ case made
   label at op: `<at>` <op> here
   fix (placeholder): remove `<effect>` from the fn type, or change the calls so that `<at>` is not reached
 
-=== CASE 330 (1808B) | [E1403] [--json] ===
+=== CASE 332 (1808B) | [E1403] [--json] ===
 {"code":"E1403","retired":false,"rule":"fn value coercion widens the effects: a value of `fn(..) without(D1)` used as `fn(..) without(D2)` with D2 not a subset of D1 (every fn type denies `park`); case `made`: a closure literal or fn item made into such a value has a denied effect (the call chain and the op, as E1401)","severity":"error","area":"effects","located":true,"holes":[{"name":"at","kind":"path","choices":[]},{"name":"effect","kind":"text-literal","choices":["alloc","trap","rec","lock","unsafe","io","block","park"]},{"name":"fn","kind":"path","choices":[]},{"name":"from","kind":"type","choices":[]},{"name":"op","kind":"text-literal","choices":["allocates","frees memory","may run out of memory","may trap","is recursive","takes a lock","has an `unsafe` block","makes a system call","waits for other threads","may wait on a file descriptor","starts a thread","is an `extern` fn, which has every effect its `without` does not list","runs code the call graph does not show","has a `requires` clause that the call does not prove"]},{"name":"to","kind":"type","choices":[]}],"shapes":[{"case":"","message":"`{from}` cannot be used as `{to}`: it does not deny `{effect}`","labels":[{"at":"primary","text":"coerced here"}],"fix":{"description":"add `{effect}` to the deny clause of `{from}`, or remove it from `{to}`","applicability":"placeholder","edits":[]}},{"case":"made","message":"`{fn}` cannot be used as a fn value that denies `{effect}`: it reaches `{at}`, which {op}","labels":[{"at":"primary","text":"coerced here"},{"at":"call","text":"call on the way"},{"at":"drop","text":"drop on the way"},{"at":"op","text":"`{at}` {op} here"}],"fix":{"description":"remove `{effect}` from the fn type, or change the calls so that `{at}` is not reached","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 331 (261B) | [E1404] ===
+=== CASE 333 (261B) | [E1404] ===
 E1404: error (effects)
 rule: unknown effect name in a deny clause
 hole <name>: name
@@ -3459,10 +3475,10 @@ base shape
   label at primary: not an effect
   fix (placeholder): use one of `alloc`, `trap`, `rec`, `lock`, `unsafe`, `io`, `block`, `park`
 
-=== CASE 332 (433B) | [E1404] [--json] ===
+=== CASE 334 (433B) | [E1404] [--json] ===
 {"code":"E1404","retired":false,"rule":"unknown effect name in a deny clause","severity":"error","area":"effects","located":true,"holes":[{"name":"name","kind":"name","choices":[]}],"shapes":[{"case":"","message":"unknown effect `{name}`","labels":[{"at":"primary","text":"not an effect"}],"fix":{"description":"use one of `alloc`, `trap`, `rec`, `lock`, `unsafe`, `io`, `block`, `park`","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 333 (2741B) | [E1405] ===
+=== CASE 335 (2741B) | [E1405] ===
 E1405: error (effects)
 rule: a lock acquired against rank order: while a guard of rank r may be held, a call acquires a lock of rank r or lower (`Mutex.lock`, `Once.get_or_init`, `lock_pair`, directly or through what it can call, fn values and `Once` inits included); checked per instance after the type and borrow checks pass; names the held and the acquired type and the call chain; inside `std` (`with_lock`, a `Once` init) at the user call that leads there; case `drop`: a value whose drop glue acquires such a lock is dropped (any drop of the drop schedule: scope end, temporary, exit, a part a pattern ignores, overwritten old value) while the guard is held; case `own`: the dropped value holds the guard itself while its type's `Drop` impl, or the drop glue of a part dropped before the guard, acquires the lock; case `opaque`: such a value has a drop step the call graph has no node for, which counts as acquiring any lock
 hole <fn>: path
@@ -3501,10 +3517,10 @@ case own
   label at drop: drop on the way
   fix (placeholder): let the guard be dropped first: put it before the part whose drop takes the lock (a type's `drop` runs first, then its fields in declaration order), or give `<lock>` a rank above <held_rank>
 
-=== CASE 334 (3274B) | [E1405] [--json] ===
+=== CASE 336 (3274B) | [E1405] [--json] ===
 {"code":"E1405","retired":false,"rule":"a lock acquired against rank order: while a guard of rank r may be held, a call acquires a lock of rank r or lower (`Mutex.lock`, `Once.get_or_init`, `lock_pair`, directly or through what it can call, fn values and `Once` inits included); checked per instance after the type and borrow checks pass; names the held and the acquired type and the call chain; inside `std` (`with_lock`, a `Once` init) at the user call that leads there; case `drop`: a value whose drop glue acquires such a lock is dropped (any drop of the drop schedule: scope end, temporary, exit, a part a pattern ignores, overwritten old value) while the guard is held; case `own`: the dropped value holds the guard itself while its type's `Drop` impl, or the drop glue of a part dropped before the guard, acquires the lock; case `opaque`: such a value has a drop step the call graph has no node for, which counts as acquiring any lock","severity":"error","area":"effects","located":true,"holes":[{"name":"fn","kind":"path","choices":[]},{"name":"held","kind":"type","choices":[]},{"name":"held_rank","kind":"int","choices":[]},{"name":"lock","kind":"type","choices":[]},{"name":"rank","kind":"int","choices":[]}],"shapes":[{"case":"","message":"`{fn}` acquires `{lock}` (rank {rank}) while it holds `{held}` (rank {held_rank}): locks are taken in increasing rank order","labels":[{"at":"primary","text":"acquires rank {rank} here"},{"at":"held","text":"`{held}` held from here"},{"at":"call","text":"call on the way"},{"at":"drop","text":"drop on the way"}],"fix":{"description":"release the guard before this call, give `{lock}` a rank above {held_rank}, or take two mutexes of one rank together with `sync.lock_pair`","applicability":"placeholder","edits":[]}},{"case":"drop","message":"`{fn}` drops a value whose drop acquires `{lock}` (rank {rank}) while it holds `{held}` (rank {held_rank})","labels":[{"at":"primary","text":"dropped here"},{"at":"held","text":"`{held}` held from here"},{"at":"call","text":"call on the way"},{"at":"drop","text":"drop on the way"}],"fix":{"description":"release the guard before the value is dropped (declare the value before the guard, or end the guard's block first), or give `{lock}` a rank above {held_rank}","applicability":"placeholder","edits":[]}},{"case":"opaque","message":"`{fn}` drops a value that holds `{held}` (rank {held_rank}) and whose drop the lock check cannot follow","labels":[{"at":"primary","text":"dropped here"},{"at":"held","text":"the value holding `{held}`"}],"fix":{"description":"release the guard before the value is dropped, or keep the guard out of the value","applicability":"placeholder","edits":[]}},{"case":"own","message":"`{fn}` drops a value whose drop acquires `{lock}` (rank {rank}) while the value itself still holds `{held}` (rank {held_rank})","labels":[{"at":"primary","text":"dropped here"},{"at":"held","text":"the value holding `{held}`"},{"at":"call","text":"call on the way"},{"at":"drop","text":"drop on the way"}],"fix":{"description":"let the guard be dropped first: put it before the part whose drop takes the lock (a type's `drop` runs first, then its fields in declaration order), or give `{lock}` a rank above {held_rank}","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 335 (762B) | [E1406] ===
+=== CASE 337 (762B) | [E1406] ===
 E1406: error (effects)
 rule: a guard held across a join whose children acquire a lock at or below its rank: at a `scope` end, `thread.join`, or `par_for` / `par_for_mut` call, the ranks held must be below every rank the joined threads may acquire; names the held and the acquired type and the chain
 hole <fn>: path
@@ -3521,10 +3537,10 @@ base shape
   label at drop: drop on the way
   fix (placeholder): release the guard before the join, or give `<lock>` a rank above <held_rank>
 
-=== CASE 336 (1052B) | [E1406] [--json] ===
+=== CASE 338 (1052B) | [E1406] [--json] ===
 {"code":"E1406","retired":false,"rule":"a guard held across a join whose children acquire a lock at or below its rank: at a `scope` end, `thread.join`, or `par_for` / `par_for_mut` call, the ranks held must be below every rank the joined threads may acquire; names the held and the acquired type and the chain","severity":"error","area":"effects","located":true,"holes":[{"name":"fn","kind":"path","choices":[]},{"name":"held","kind":"type","choices":[]},{"name":"held_rank","kind":"int","choices":[]},{"name":"lock","kind":"type","choices":[]},{"name":"rank","kind":"int","choices":[]}],"shapes":[{"case":"","message":"`{fn}` waits for threads that acquire `{lock}` (rank {rank}) while it holds `{held}` (rank {held_rank})","labels":[{"at":"primary","text":"threads joined here"},{"at":"held","text":"`{held}` held from here"},{"at":"call","text":"call on the way"},{"at":"drop","text":"drop on the way"}],"fix":{"description":"release the guard before the join, or give `{lock}` a rank above {held_rank}","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 337 (1989B) | [E1407] ===
+=== CASE 339 (1989B) | [E1407] ===
 E1407: error (effects)
 rule: `Flat` demanded by a bound or by a by-value kernel parameter, type not `Flat`: names the first non-flat component and its path (field chain); case `self` when the type itself is the component; case `depth` when the path to that component is longer than the type depth limit
 hole <limit>: int
@@ -3554,10 +3570,10 @@ case self
   label at kernel: a kernel copies its by-value parameters to the device: pass device memory as `gpu.In<T>` / `gpu.Out<T>` (launcher argument `&gpu.Buf<T>`)
   fix (placeholder): pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers
 
-=== CASE 338 (2415B) | [E1407] [--json] ===
+=== CASE 340 (2415B) | [E1407] [--json] ===
 {"code":"E1407","retired":false,"rule":"`Flat` demanded by a bound or by a by-value kernel parameter, type not `Flat`: names the first non-flat component and its path (field chain); case `self` when the type itself is the component; case `depth` when the path to that component is longer than the type depth limit","severity":"error","area":"effects","located":true,"holes":[{"name":"limit","kind":"int","choices":[]},{"name":"part","kind":"type","choices":[]},{"name":"path","kind":"place","choices":[]},{"name":"reason","kind":"text-literal","choices":["a reference","a raw pointer","a fn value","a view type","`UnsafeCell` (interior mutability)","a type with `Drop`","a generic parameter without a `Flat` bound","unsized"]},{"name":"type","kind":"type","choices":[]}],"shapes":[{"case":"","message":"`{type}` is not `Flat`: component `{path}` has type `{part}`, {reason}","labels":[{"at":"primary","text":"`Flat` required here"},{"at":"param","text":"the `Flat` bound is on this parameter"},{"at":"kernel","text":"a kernel copies its by-value parameters to the device: pass device memory as `gpu.In<T>` / `gpu.Out<T>` (launcher argument `&gpu.Buf<T>`)"}],"fix":{"description":"pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers","applicability":"placeholder","edits":[]}},{"case":"depth","message":"`{type}` is not `Flat`: it nests deeper than {limit} levels, the limit of the `Flat` check","labels":[{"at":"primary","text":"`Flat` required here"},{"at":"param","text":"the `Flat` bound is on this parameter"},{"at":"kernel","text":"a kernel copies its by-value parameters to the device: pass device memory as `gpu.In<T>` / `gpu.Out<T>` (launcher argument `&gpu.Buf<T>`)"}],"fix":{"description":"nest the type less deeply","applicability":"placeholder","edits":[]}},{"case":"self","message":"`{type}` is not `Flat`: it is {reason}","labels":[{"at":"primary","text":"`Flat` required here"},{"at":"param","text":"the `Flat` bound is on this parameter"},{"at":"kernel","text":"a kernel copies its by-value parameters to the device: pass device memory as `gpu.In<T>` / `gpu.Out<T>` (launcher argument `&gpu.Buf<T>`)"}],"fix":{"description":"pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 339 (438B) | [E1408] ===
+=== CASE 341 (438B) | [E1408] ===
 E1408: error (effects)
 rule: an `impl Flat` or `impl Frozen` (safe or `unsafe(..)`): both are derived by the compiler from the type's structure and never implemented
 hole <trait>: path
@@ -3568,10 +3584,10 @@ base shape
   label at primary: remove this impl
   fix (placeholder): remove the impl: the compiler decides `<trait>` from the type's fields
 
-=== CASE 340 (635B) | [E1408] [--json] ===
+=== CASE 342 (635B) | [E1408] [--json] ===
 {"code":"E1408","retired":false,"rule":"an `impl Flat` or `impl Frozen` (safe or `unsafe(..)`): both are derived by the compiler from the type's structure and never implemented","severity":"error","area":"effects","located":true,"holes":[{"name":"trait","kind":"path","choices":[]},{"name":"type","kind":"type","choices":[]}],"shapes":[{"case":"","message":"`impl {trait} for {type}`: `{trait}` is derived by the compiler, never implemented","labels":[{"at":"primary","text":"remove this impl"}],"fix":{"description":"remove the impl: the compiler decides `{trait}` from the type's fields","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 341 (551B) | [E1409] ===
+=== CASE 343 (551B) | [E1409] ===
 E1409: error (effects)
 rule: a call cycle through a closure literal (also when the closure is reached through a fn value); one per cycle, at its first closure literal; the cycle is listed from there along a shortest path
 hole <cycle>: path
@@ -3583,10 +3599,10 @@ base shape
   label at call: next call of the cycle
   fix (placeholder): write the recursive part as a `rec fn` item and call it from the closure
 
-=== CASE 342 (754B) | [E1409] [--json] ===
+=== CASE 344 (754B) | [E1409] [--json] ===
 {"code":"E1409","retired":false,"rule":"a call cycle through a closure literal (also when the closure is reached through a fn value); one per cycle, at its first closure literal; the cycle is listed from there along a shortest path","severity":"error","area":"effects","located":true,"holes":[{"name":"cycle","kind":"path","choices":[]},{"name":"name","kind":"path","choices":[]}],"shapes":[{"case":"","message":"recursive call cycle `{cycle}` goes through a closure literal in `{name}`","labels":[{"at":"primary","text":"this closure literal is part of the cycle"},{"at":"call","text":"next call of the cycle"}],"fix":{"description":"write the recursive part as a `rec fn` item and call it from the closure","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 343 (1470B) | [E1410] ===
+=== CASE 345 (1470B) | [E1410] ===
 E1410: error (effects)
 rule: `Frozen` demanded by a bound, type not `Frozen`: names the first component that is `UnsafeCell`, a fn value, or a generic param without a `Frozen` (or `Flat`) bound, and its path (field chain, `*` for a pointee); case `self` when the type itself is the component; case `depth` when the path to that component is longer than the type depth limit
 hole <limit>: int
@@ -3613,10 +3629,10 @@ case self
   label at param: the `Frozen` bound is on this parameter
   fix (placeholder): pass a type that reaches no `UnsafeCell` (`Cell`, atomics, `Mutex`, `Once`) and no fn value
 
-=== CASE 344 (1883B) | [E1410] [--json] ===
+=== CASE 346 (1883B) | [E1410] [--json] ===
 {"code":"E1410","retired":false,"rule":"`Frozen` demanded by a bound, type not `Frozen`: names the first component that is `UnsafeCell`, a fn value, or a generic param without a `Frozen` (or `Flat`) bound, and its path (field chain, `*` for a pointee); case `self` when the type itself is the component; case `depth` when the path to that component is longer than the type depth limit","severity":"error","area":"effects","located":true,"holes":[{"name":"limit","kind":"int","choices":[]},{"name":"part","kind":"type","choices":[]},{"name":"path","kind":"place","choices":[]},{"name":"reason","kind":"text-literal","choices":["`UnsafeCell` (interior mutability)","a fn value (its captures are not in its type)","a generic parameter without a `Frozen` bound"]},{"name":"type","kind":"type","choices":[]}],"shapes":[{"case":"","message":"`{type}` is not `Frozen`: component `{path}` has type `{part}`, {reason}","labels":[{"at":"primary","text":"`Frozen` required here"},{"at":"param","text":"the `Frozen` bound is on this parameter"}],"fix":{"description":"pass a type that reaches no `UnsafeCell` (`Cell`, atomics, `Mutex`, `Once`) and no fn value","applicability":"placeholder","edits":[]}},{"case":"depth","message":"`{type}` is not `Frozen`: it nests deeper than {limit} levels, the limit of the `Frozen` check","labels":[{"at":"primary","text":"`Frozen` required here"},{"at":"param","text":"the `Frozen` bound is on this parameter"}],"fix":{"description":"nest the type less deeply","applicability":"placeholder","edits":[]}},{"case":"self","message":"`{type}` is not `Frozen`: it is {reason}","labels":[{"at":"primary","text":"`Frozen` required here"},{"at":"param","text":"the `Frozen` bound is on this parameter"}],"fix":{"description":"pass a type that reaches no `UnsafeCell` (`Cell`, atomics, `Mutex`, `Once`) and no fn value","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 345 (417B) | [E1411] ===
+=== CASE 347 (417B) | [E1411] ===
 E1411: warning (effects)
 rule: a `rec fn` none of whose instances is on a call cycle (not reported when the call graph is truncated, nor for a generic never instantiated): the marker names nothing, and the stack bound ignores it
 hole <name>: path
@@ -3626,80 +3642,80 @@ base shape
   label at primary: no instance of this fn recurses
   fix (placeholder): remove `rec`: the fn is not recursive
 
-=== CASE 346 (589B) | [E1411] [--json] ===
+=== CASE 348 (589B) | [E1411] [--json] ===
 {"code":"E1411","retired":false,"rule":"a `rec fn` none of whose instances is on a call cycle (not reported when the call graph is truncated, nor for a generic never instantiated): the marker names nothing, and the stack bound ignores it","severity":"warning","area":"effects","located":true,"holes":[{"name":"name","kind":"path","choices":[]}],"shapes":[{"case":"","message":"`rec fn {name}` is on no call cycle","labels":[{"at":"primary","text":"no instance of this fn recurses"}],"fix":{"description":"remove `rec`: the fn is not recursive","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 347 (0B) | [E0000] ===
+=== CASE 349 (0B) | [E0000] ===
 
-=== CASE 348 (0B) | [E0000] [--json] ===
+=== CASE 350 (0B) | [E0000] [--json] ===
 
-=== CASE 349 (0B) | [E0200] ===
+=== CASE 351 (0B) | [E0200] ===
 
-=== CASE 350 (0B) | [E0200] [--json] ===
+=== CASE 352 (0B) | [E0200] [--json] ===
 
-=== CASE 351 (0B) | [E9999] ===
+=== CASE 353 (0B) | [E9999] ===
 
-=== CASE 352 (0B) | [E9999] [--json] ===
+=== CASE 354 (0B) | [E9999] [--json] ===
 
-=== CASE 353 (0B) | [E1999] ===
+=== CASE 355 (0B) | [E1999] ===
 
-=== CASE 354 (0B) | [E1999] [--json] ===
+=== CASE 356 (0B) | [E1999] [--json] ===
 
-=== CASE 355 (0B) |  ===
+=== CASE 357 (0B) |  ===
 
-=== CASE 356 (0B) | [--json] ===
+=== CASE 358 (0B) | [--json] ===
 
-=== CASE 357 (0B) | [--compiler] [gpu] ===
+=== CASE 359 (0B) | [--compiler] [gpu] ===
 
-=== CASE 358 (0B) | [E201] ===
+=== CASE 360 (0B) | [E201] ===
 
-=== CASE 359 (0B) | [E02011] ===
+=== CASE 361 (0B) | [E02011] ===
 
-=== CASE 360 (0B) | [e0201] ===
+=== CASE 362 (0B) | [e0201] ===
 
-=== CASE 361 (0B) | [x0201] ===
+=== CASE 363 (0B) | [x0201] ===
 
-=== CASE 362 (0B) | [EABCD] ===
+=== CASE 364 (0B) | [EABCD] ===
 
-=== CASE 363 (0B) | [0201] ===
+=== CASE 365 (0B) | [0201] ===
 
-=== CASE 364 (0B) | [E+201] ===
+=== CASE 366 (0B) | [E+201] ===
 
-=== CASE 365 (0B) | [ E0201] ===
+=== CASE 367 (0B) | [ E0201] ===
 
-=== CASE 366 (0B) | [E0201 ] ===
+=== CASE 368 (0B) | [E0201 ] ===
 
-=== CASE 367 (0B) | [E０００１] ===
+=== CASE 369 (0B) | [E０００１] ===
 
-=== CASE 368 (0B) | [] ===
+=== CASE 370 (0B) | [] ===
 
-=== CASE 369 (0B) | [E0201] [] ===
+=== CASE 371 (0B) | [E0201] [] ===
 
-=== CASE 370 (0B) | [-] [E0201] ===
+=== CASE 372 (0B) | [-] [E0201] ===
 
-=== CASE 371 (0B) | [E0201] [-] ===
+=== CASE 373 (0B) | [E0201] [-] ===
 
-=== CASE 372 (0B) | [E0201] [E0202] ===
+=== CASE 374 (0B) | [E0201] [E0202] ===
 
-=== CASE 373 (0B) | [E0201] [E0202] [E0203] ===
+=== CASE 375 (0B) | [E0201] [E0202] [E0203] ===
 
-=== CASE 374 (0B) | [E0201] [E0202] [--bogus] ===
+=== CASE 376 (0B) | [E0201] [E0202] [--bogus] ===
 
-=== CASE 375 (0B) | [--bogus] [E0201] [E0202] ===
+=== CASE 377 (0B) | [--bogus] [E0201] [E0202] ===
 
-=== CASE 376 (8038B) | [E0201] [--json] ===
+=== CASE 378 (8038B) | [E0201] [--json] ===
 {"code":"E0201","retired":false,"rule":"mismatched types, with no implicit conversion; cases `fn-arms`, `fn-arms-wanted`: value `if` / `match` arms of fn types that differ only in `needs` or `without`; the fix names a form that converts (cases `cast-marked`, `some`, `ok`, `unwrap-option`, `unwrap-result`, `borrow`, `borrow-mut`, `deref`), plain `as` only where the cast table admits it, else case `no-cast`","severity":"error","area":"types","located":true,"holes":[{"name":"callee","kind":"path","choices":[]},{"name":"cast","kind":"text-literal","choices":["as%","as|","as~"]},{"name":"common","kind":"type","choices":[]},{"name":"count","kind":"int","choices":[]},{"name":"expected","kind":"type","choices":[]},{"name":"found","kind":"type","choices":[]},{"name":"given","kind":"int","choices":[]},{"name":"operand","kind":"source","choices":[]},{"name":"signature","kind":"source","choices":[]}],"shapes":[{"case":"","message":"mismatched types: expected `{expected}`, found `{found}`","labels":[{"at":"primary","text":"this is `{found}`"},{"at":"expected","text":"`{expected}` required by this"}],"fix":{"description":"convert explicitly: `{operand} as {expected}` (or `as%`, `as|`, `as?`, `as~` when lossy)","applicability":"maybe","edits":[{"at":"primary","replacement":"{operand} as {expected}"}]},"help":"`{callee}` is declared `{signature}`"},{"case":"arity","message":"`{operand}` takes {count} arguments, found {given}","labels":[{"at":"primary","text":"wrong number of arguments"}],"fix":{"description":"pass exactly {count} arguments","applicability":"placeholder","edits":[]},"help":"`{callee}` is declared `{signature}`"},{"case":"borrow","message":"mismatched types: expected `{expected}`, found `{found}`","labels":[{"at":"primary","text":"this is `{found}`"},{"at":"expected","text":"`{expected}` required by this"}],"fix":{"description":"borrow it: `&{operand}`","applicability":"maybe","edits":[{"at":"primary","replacement":"&{operand}"}]},"help":"`{callee}` is declared `{signature}`"},{"case":"borrow-mut","message":"mismatched types: expected `{expected}`, found `{found}`","labels":[{"at":"primary","text":"this is `{found}`"},{"at":"expected","text":"`{expected}` required by this"}],"fix":{"description":"borrow it mutably: `&mut {operand}`","applicability":"maybe","edits":[{"at":"primary","replacement":"&mut {operand}"}]},"help":"`{callee}` is declared `{signature}`"},{"case":"cast-marked","message":"mismatched types: expected `{expected}`, found `{found}`","labels":[{"at":"primary","text":"this is `{found}`"},{"at":"expected","text":"`{expected}` required by this"}],"fix":{"description":"convert explicitly: `{operand} {cast} {expected}` (plain `as` from `{found}` can lose information, E0204; `as%` wraps or truncates, `as|` saturates, `as~` rounds)","applicability":"maybe","edits":[{"at":"primary","replacement":"{operand} {cast} {expected}"}]},"help":"`{callee}` is declared `{signature}`"},{"case":"const-arg","message":"`{operand}` is not a const generic argument","labels":[{"at":"primary","text":"expected an int literal, a const, or `{{ const-expr }}`"}],"fix":{"description":"pass a const-expr, braced when it is not a literal or a name: `{{N + 1}}`","applicability":"placeholder","edits":[]}},{"case":"const-param-type","message":"const parameter `{operand}` has type `{found}`, not an unsigned integer type","labels":[{"at":"primary","text":"a const parameter is `u8`, `u16`, `u32`, `u64`, or `usize`"}],"fix":{"description":"declare it with an unsigned integer type: `const {operand}: usize`","applicability":"placeholder","edits":[]}},{"case":"deref","message":"mismatched types: expected `{expected}`, found `{found}`","labels":[{"at":"primary","text":"this is `{found}`"},{"at":"expected","text":"`{expected}` required by this"}],"fix":{"description":"copy the value out: `*{operand}`","applicability":"maybe","edits":[{"at":"primary","replacement":"*{operand}"}]},"help":"`{callee}` is declared `{signature}`"},{"case":"fn-arms","message":"the arms have different fn types: `{expected}` and `{found}`","labels":[{"at":"primary","text":"this is `{found}`"},{"at":"expected","text":"`{expected}` required by this"}],"fix":{"description":"give the value a fn type both arms convert to: `let f: {common} = ..;` (`as` converts no fn value)","applicability":"placeholder","edits":[]}},{"case":"fn-arms-wanted","message":"arm of type `{found}` is not usable as `{expected}`: a fn item arm gains a `without` clause only alone","labels":[{"at":"primary","text":"this is `{found}`"},{"at":"expected","text":"`{expected}` required by this"}],"fix":{"description":"convert the arm alone first: `let g: {expected} = {operand};`, then use `g` as the arm (`as` converts no fn value)","applicability":"placeholder","edits":[]}},{"case":"no-cast","message":"mismatched types: expected `{expected}`, found `{found}`","labels":[{"at":"primary","text":"this is `{found}`"},{"at":"expected","text":"`{expected}` required by this"}],"fix":{"description":"write a value of type `{expected}` here, or change what requires `{expected}`","applicability":"placeholder","edits":[]},"help":"`{callee}` is declared `{signature}`"},{"case":"not-callable","message":"`{operand}` of type `{found}` cannot be called","labels":[{"at":"primary","text":"not a fn"}],"fix":{"description":"call a fn item, a method, a variant constructor, or a value of fn type","applicability":"placeholder","edits":[]}},{"case":"not-in-loop","message":"`{operand}` outside of a loop","labels":[{"at":"primary","text":"no enclosing `loop`, `while`, or `for`"}],"fix":{"description":"use `{operand}` only inside a loop body; to leave a fn, use `return`","applicability":"placeholder","edits":[]}},{"case":"not-value","message":"`{operand}` is not a value","labels":[{"at":"primary","text":"a module, type, or trait used as a value"}],"fix":{"description":"use a value here: a local, a const, a fn, or a variant","applicability":"placeholder","edits":[]}},{"case":"ok","message":"mismatched types: expected `{expected}`, found `{found}`","labels":[{"at":"primary","text":"this is `{found}`"},{"at":"expected","text":"`{expected}` required by this"}],"fix":{"description":"wrap the value: `Result.Ok({operand})`","applicability":"maybe","edits":[{"at":"primary","replacement":"Result.Ok({operand})"}]},"help":"`{callee}` is declared `{signature}`"},{"case":"some","message":"mismatched types: expected `{expected}`, found `{found}`","labels":[{"at":"primary","text":"this is `{found}`"},{"at":"expected","text":"`{expected}` required by this"}],"fix":{"description":"wrap the value: `Option.Some({operand})`","applicability":"maybe","edits":[{"at":"primary","replacement":"Option.Some({operand})"}]},"help":"`{callee}` is declared `{signature}`"},{"case":"type-args","message":"`{operand}` takes {count} generic arguments, found {given}","labels":[{"at":"primary","text":"wrong number of generic arguments"}],"fix":{"description":"give exactly {count} generic arguments","applicability":"placeholder","edits":[]}},{"case":"unwrap-option","message":"mismatched types: expected `{expected}`, found `{found}`","labels":[{"at":"primary","text":"this is `{found}`"},{"at":"expected","text":"`{expected}` required by this"}],"fix":{"description":"take the value out: `{operand}.unwrap()` (panics `Unwrap` on `Option.None`), `{operand}?` in a fn returning `Option`, or `match {operand} {{ Option.Some(v) => v, Option.None => .. }}`","applicability":"placeholder","edits":[]},"help":"`{callee}` is declared `{signature}`"},{"case":"unwrap-result","message":"mismatched types: expected `{expected}`, found `{found}`","labels":[{"at":"primary","text":"this is `{found}`"},{"at":"expected","text":"`{expected}` required by this"}],"fix":{"description":"take the value out: `{operand}.unwrap()` (panics `Unwrap` on `Result.Err`), `{operand}?` in a fn returning `Result` of the same error type, or `match {operand} {{ Result.Ok(v) => v, Result.Err(e) => .. }}`","applicability":"placeholder","edits":[]},"help":"`{callee}` is declared `{signature}`"}]}
 
-=== CASE 377 (8038B) | [--json] [E0201] ===
+=== CASE 379 (8038B) | [--json] [E0201] ===
 {"code":"E0201","retired":false,"rule":"mismatched types, with no implicit conversion; cases `fn-arms`, `fn-arms-wanted`: value `if` / `match` arms of fn types that differ only in `needs` or `without`; the fix names a form that converts (cases `cast-marked`, `some`, `ok`, `unwrap-option`, `unwrap-result`, `borrow`, `borrow-mut`, `deref`), plain `as` only where the cast table admits it, else case `no-cast`","severity":"error","area":"types","located":true,"holes":[{"name":"callee","kind":"path","choices":[]},{"name":"cast","kind":"text-literal","choices":["as%","as|","as~"]},{"name":"common","kind":"type","choices":[]},{"name":"count","kind":"int","choices":[]},{"name":"expected","kind":"type","choices":[]},{"name":"found","kind":"type","choices":[]},{"name":"given","kind":"int","choices":[]},{"name":"operand","kind":"source","choices":[]},{"name":"signature","kind":"source","choices":[]}],"shapes":[{"case":"","message":"mismatched types: expected `{expected}`, found `{found}`","labels":[{"at":"primary","text":"this is `{found}`"},{"at":"expected","text":"`{expected}` required by this"}],"fix":{"description":"convert explicitly: `{operand} as {expected}` (or `as%`, `as|`, `as?`, `as~` when lossy)","applicability":"maybe","edits":[{"at":"primary","replacement":"{operand} as {expected}"}]},"help":"`{callee}` is declared `{signature}`"},{"case":"arity","message":"`{operand}` takes {count} arguments, found {given}","labels":[{"at":"primary","text":"wrong number of arguments"}],"fix":{"description":"pass exactly {count} arguments","applicability":"placeholder","edits":[]},"help":"`{callee}` is declared `{signature}`"},{"case":"borrow","message":"mismatched types: expected `{expected}`, found `{found}`","labels":[{"at":"primary","text":"this is `{found}`"},{"at":"expected","text":"`{expected}` required by this"}],"fix":{"description":"borrow it: `&{operand}`","applicability":"maybe","edits":[{"at":"primary","replacement":"&{operand}"}]},"help":"`{callee}` is declared `{signature}`"},{"case":"borrow-mut","message":"mismatched types: expected `{expected}`, found `{found}`","labels":[{"at":"primary","text":"this is `{found}`"},{"at":"expected","text":"`{expected}` required by this"}],"fix":{"description":"borrow it mutably: `&mut {operand}`","applicability":"maybe","edits":[{"at":"primary","replacement":"&mut {operand}"}]},"help":"`{callee}` is declared `{signature}`"},{"case":"cast-marked","message":"mismatched types: expected `{expected}`, found `{found}`","labels":[{"at":"primary","text":"this is `{found}`"},{"at":"expected","text":"`{expected}` required by this"}],"fix":{"description":"convert explicitly: `{operand} {cast} {expected}` (plain `as` from `{found}` can lose information, E0204; `as%` wraps or truncates, `as|` saturates, `as~` rounds)","applicability":"maybe","edits":[{"at":"primary","replacement":"{operand} {cast} {expected}"}]},"help":"`{callee}` is declared `{signature}`"},{"case":"const-arg","message":"`{operand}` is not a const generic argument","labels":[{"at":"primary","text":"expected an int literal, a const, or `{{ const-expr }}`"}],"fix":{"description":"pass a const-expr, braced when it is not a literal or a name: `{{N + 1}}`","applicability":"placeholder","edits":[]}},{"case":"const-param-type","message":"const parameter `{operand}` has type `{found}`, not an unsigned integer type","labels":[{"at":"primary","text":"a const parameter is `u8`, `u16`, `u32`, `u64`, or `usize`"}],"fix":{"description":"declare it with an unsigned integer type: `const {operand}: usize`","applicability":"placeholder","edits":[]}},{"case":"deref","message":"mismatched types: expected `{expected}`, found `{found}`","labels":[{"at":"primary","text":"this is `{found}`"},{"at":"expected","text":"`{expected}` required by this"}],"fix":{"description":"copy the value out: `*{operand}`","applicability":"maybe","edits":[{"at":"primary","replacement":"*{operand}"}]},"help":"`{callee}` is declared `{signature}`"},{"case":"fn-arms","message":"the arms have different fn types: `{expected}` and `{found}`","labels":[{"at":"primary","text":"this is `{found}`"},{"at":"expected","text":"`{expected}` required by this"}],"fix":{"description":"give the value a fn type both arms convert to: `let f: {common} = ..;` (`as` converts no fn value)","applicability":"placeholder","edits":[]}},{"case":"fn-arms-wanted","message":"arm of type `{found}` is not usable as `{expected}`: a fn item arm gains a `without` clause only alone","labels":[{"at":"primary","text":"this is `{found}`"},{"at":"expected","text":"`{expected}` required by this"}],"fix":{"description":"convert the arm alone first: `let g: {expected} = {operand};`, then use `g` as the arm (`as` converts no fn value)","applicability":"placeholder","edits":[]}},{"case":"no-cast","message":"mismatched types: expected `{expected}`, found `{found}`","labels":[{"at":"primary","text":"this is `{found}`"},{"at":"expected","text":"`{expected}` required by this"}],"fix":{"description":"write a value of type `{expected}` here, or change what requires `{expected}`","applicability":"placeholder","edits":[]},"help":"`{callee}` is declared `{signature}`"},{"case":"not-callable","message":"`{operand}` of type `{found}` cannot be called","labels":[{"at":"primary","text":"not a fn"}],"fix":{"description":"call a fn item, a method, a variant constructor, or a value of fn type","applicability":"placeholder","edits":[]}},{"case":"not-in-loop","message":"`{operand}` outside of a loop","labels":[{"at":"primary","text":"no enclosing `loop`, `while`, or `for`"}],"fix":{"description":"use `{operand}` only inside a loop body; to leave a fn, use `return`","applicability":"placeholder","edits":[]}},{"case":"not-value","message":"`{operand}` is not a value","labels":[{"at":"primary","text":"a module, type, or trait used as a value"}],"fix":{"description":"use a value here: a local, a const, a fn, or a variant","applicability":"placeholder","edits":[]}},{"case":"ok","message":"mismatched types: expected `{expected}`, found `{found}`","labels":[{"at":"primary","text":"this is `{found}`"},{"at":"expected","text":"`{expected}` required by this"}],"fix":{"description":"wrap the value: `Result.Ok({operand})`","applicability":"maybe","edits":[{"at":"primary","replacement":"Result.Ok({operand})"}]},"help":"`{callee}` is declared `{signature}`"},{"case":"some","message":"mismatched types: expected `{expected}`, found `{found}`","labels":[{"at":"primary","text":"this is `{found}`"},{"at":"expected","text":"`{expected}` required by this"}],"fix":{"description":"wrap the value: `Option.Some({operand})`","applicability":"maybe","edits":[{"at":"primary","replacement":"Option.Some({operand})"}]},"help":"`{callee}` is declared `{signature}`"},{"case":"type-args","message":"`{operand}` takes {count} generic arguments, found {given}","labels":[{"at":"primary","text":"wrong number of generic arguments"}],"fix":{"description":"give exactly {count} generic arguments","applicability":"placeholder","edits":[]}},{"case":"unwrap-option","message":"mismatched types: expected `{expected}`, found `{found}`","labels":[{"at":"primary","text":"this is `{found}`"},{"at":"expected","text":"`{expected}` required by this"}],"fix":{"description":"take the value out: `{operand}.unwrap()` (panics `Unwrap` on `Option.None`), `{operand}?` in a fn returning `Option`, or `match {operand} {{ Option.Some(v) => v, Option.None => .. }}`","applicability":"placeholder","edits":[]},"help":"`{callee}` is declared `{signature}`"},{"case":"unwrap-result","message":"mismatched types: expected `{expected}`, found `{found}`","labels":[{"at":"primary","text":"this is `{found}`"},{"at":"expected","text":"`{expected}` required by this"}],"fix":{"description":"take the value out: `{operand}.unwrap()` (panics `Unwrap` on `Result.Err`), `{operand}?` in a fn returning `Result` of the same error type, or `match {operand} {{ Result.Ok(v) => v, Result.Err(e) => .. }}`","applicability":"placeholder","edits":[]},"help":"`{callee}` is declared `{signature}`"}]}
 
-=== CASE 378 (0B) | [E0201] [--json] [--json] ===
+=== CASE 380 (0B) | [E0201] [--json] [--json] ===
 
-=== CASE 379 (0B) | [E0201] [--json=1] ===
+=== CASE 381 (0B) | [E0201] [--json=1] ===
 
-=== CASE 380 (0B) | [E0201] [--json=] ===
+=== CASE 382 (0B) | [E0201] [--json=] ===
 
-=== CASE 381 (6303B) | [E0201] [--compiler] [gpu] ===
+=== CASE 383 (6303B) | [E0201] [--compiler] [gpu] ===
 E0201: error (types)
 rule: mismatched types, with no implicit conversion; cases `fn-arms`, `fn-arms-wanted`: value `if` / `match` arms of fn types that differ only in `needs` or `without`; the fix names a form that converts (cases `cast-marked`, `some`, `ok`, `unwrap-option`, `unwrap-result`, `borrow`, `borrow-mut`, `deref`), plain `as` only where the cast table admits it, else case `no-cast`
 hole <callee>: path
@@ -3837,10 +3853,10 @@ case unwrap-result
   fix (placeholder): take the value out: `<operand>.unwrap()` (panics `Unwrap` on `Result.Err`), `<operand>?` in a fn returning `Result` of the same error type, or `match <operand> { Result.Ok(v) => v, Result.Err(e) => .. }`
   help: `<callee>` is declared `<signature>`
 
-=== CASE 382 (8038B) | [E0201] [--compiler] [cpu] [--json] ===
+=== CASE 384 (8038B) | [E0201] [--compiler] [cpu] [--json] ===
 {"code":"E0201","retired":false,"rule":"mismatched types, with no implicit conversion; cases `fn-arms`, `fn-arms-wanted`: value `if` / `match` arms of fn types that differ only in `needs` or `without`; the fix names a form that converts (cases `cast-marked`, `some`, `ok`, `unwrap-option`, `unwrap-result`, `borrow`, `borrow-mut`, `deref`), plain `as` only where the cast table admits it, else case `no-cast`","severity":"error","area":"types","located":true,"holes":[{"name":"callee","kind":"path","choices":[]},{"name":"cast","kind":"text-literal","choices":["as%","as|","as~"]},{"name":"common","kind":"type","choices":[]},{"name":"count","kind":"int","choices":[]},{"name":"expected","kind":"type","choices":[]},{"name":"found","kind":"type","choices":[]},{"name":"given","kind":"int","choices":[]},{"name":"operand","kind":"source","choices":[]},{"name":"signature","kind":"source","choices":[]}],"shapes":[{"case":"","message":"mismatched types: expected `{expected}`, found `{found}`","labels":[{"at":"primary","text":"this is `{found}`"},{"at":"expected","text":"`{expected}` required by this"}],"fix":{"description":"convert explicitly: `{operand} as {expected}` (or `as%`, `as|`, `as?`, `as~` when lossy)","applicability":"maybe","edits":[{"at":"primary","replacement":"{operand} as {expected}"}]},"help":"`{callee}` is declared `{signature}`"},{"case":"arity","message":"`{operand}` takes {count} arguments, found {given}","labels":[{"at":"primary","text":"wrong number of arguments"}],"fix":{"description":"pass exactly {count} arguments","applicability":"placeholder","edits":[]},"help":"`{callee}` is declared `{signature}`"},{"case":"borrow","message":"mismatched types: expected `{expected}`, found `{found}`","labels":[{"at":"primary","text":"this is `{found}`"},{"at":"expected","text":"`{expected}` required by this"}],"fix":{"description":"borrow it: `&{operand}`","applicability":"maybe","edits":[{"at":"primary","replacement":"&{operand}"}]},"help":"`{callee}` is declared `{signature}`"},{"case":"borrow-mut","message":"mismatched types: expected `{expected}`, found `{found}`","labels":[{"at":"primary","text":"this is `{found}`"},{"at":"expected","text":"`{expected}` required by this"}],"fix":{"description":"borrow it mutably: `&mut {operand}`","applicability":"maybe","edits":[{"at":"primary","replacement":"&mut {operand}"}]},"help":"`{callee}` is declared `{signature}`"},{"case":"cast-marked","message":"mismatched types: expected `{expected}`, found `{found}`","labels":[{"at":"primary","text":"this is `{found}`"},{"at":"expected","text":"`{expected}` required by this"}],"fix":{"description":"convert explicitly: `{operand} {cast} {expected}` (plain `as` from `{found}` can lose information, E0204; `as%` wraps or truncates, `as|` saturates, `as~` rounds)","applicability":"maybe","edits":[{"at":"primary","replacement":"{operand} {cast} {expected}"}]},"help":"`{callee}` is declared `{signature}`"},{"case":"const-arg","message":"`{operand}` is not a const generic argument","labels":[{"at":"primary","text":"expected an int literal, a const, or `{{ const-expr }}`"}],"fix":{"description":"pass a const-expr, braced when it is not a literal or a name: `{{N + 1}}`","applicability":"placeholder","edits":[]}},{"case":"const-param-type","message":"const parameter `{operand}` has type `{found}`, not an unsigned integer type","labels":[{"at":"primary","text":"a const parameter is `u8`, `u16`, `u32`, `u64`, or `usize`"}],"fix":{"description":"declare it with an unsigned integer type: `const {operand}: usize`","applicability":"placeholder","edits":[]}},{"case":"deref","message":"mismatched types: expected `{expected}`, found `{found}`","labels":[{"at":"primary","text":"this is `{found}`"},{"at":"expected","text":"`{expected}` required by this"}],"fix":{"description":"copy the value out: `*{operand}`","applicability":"maybe","edits":[{"at":"primary","replacement":"*{operand}"}]},"help":"`{callee}` is declared `{signature}`"},{"case":"fn-arms","message":"the arms have different fn types: `{expected}` and `{found}`","labels":[{"at":"primary","text":"this is `{found}`"},{"at":"expected","text":"`{expected}` required by this"}],"fix":{"description":"give the value a fn type both arms convert to: `let f: {common} = ..;` (`as` converts no fn value)","applicability":"placeholder","edits":[]}},{"case":"fn-arms-wanted","message":"arm of type `{found}` is not usable as `{expected}`: a fn item arm gains a `without` clause only alone","labels":[{"at":"primary","text":"this is `{found}`"},{"at":"expected","text":"`{expected}` required by this"}],"fix":{"description":"convert the arm alone first: `let g: {expected} = {operand};`, then use `g` as the arm (`as` converts no fn value)","applicability":"placeholder","edits":[]}},{"case":"no-cast","message":"mismatched types: expected `{expected}`, found `{found}`","labels":[{"at":"primary","text":"this is `{found}`"},{"at":"expected","text":"`{expected}` required by this"}],"fix":{"description":"write a value of type `{expected}` here, or change what requires `{expected}`","applicability":"placeholder","edits":[]},"help":"`{callee}` is declared `{signature}`"},{"case":"not-callable","message":"`{operand}` of type `{found}` cannot be called","labels":[{"at":"primary","text":"not a fn"}],"fix":{"description":"call a fn item, a method, a variant constructor, or a value of fn type","applicability":"placeholder","edits":[]}},{"case":"not-in-loop","message":"`{operand}` outside of a loop","labels":[{"at":"primary","text":"no enclosing `loop`, `while`, or `for`"}],"fix":{"description":"use `{operand}` only inside a loop body; to leave a fn, use `return`","applicability":"placeholder","edits":[]}},{"case":"not-value","message":"`{operand}` is not a value","labels":[{"at":"primary","text":"a module, type, or trait used as a value"}],"fix":{"description":"use a value here: a local, a const, a fn, or a variant","applicability":"placeholder","edits":[]}},{"case":"ok","message":"mismatched types: expected `{expected}`, found `{found}`","labels":[{"at":"primary","text":"this is `{found}`"},{"at":"expected","text":"`{expected}` required by this"}],"fix":{"description":"wrap the value: `Result.Ok({operand})`","applicability":"maybe","edits":[{"at":"primary","replacement":"Result.Ok({operand})"}]},"help":"`{callee}` is declared `{signature}`"},{"case":"some","message":"mismatched types: expected `{expected}`, found `{found}`","labels":[{"at":"primary","text":"this is `{found}`"},{"at":"expected","text":"`{expected}` required by this"}],"fix":{"description":"wrap the value: `Option.Some({operand})`","applicability":"maybe","edits":[{"at":"primary","replacement":"Option.Some({operand})"}]},"help":"`{callee}` is declared `{signature}`"},{"case":"type-args","message":"`{operand}` takes {count} generic arguments, found {given}","labels":[{"at":"primary","text":"wrong number of generic arguments"}],"fix":{"description":"give exactly {count} generic arguments","applicability":"placeholder","edits":[]}},{"case":"unwrap-option","message":"mismatched types: expected `{expected}`, found `{found}`","labels":[{"at":"primary","text":"this is `{found}`"},{"at":"expected","text":"`{expected}` required by this"}],"fix":{"description":"take the value out: `{operand}.unwrap()` (panics `Unwrap` on `Option.None`), `{operand}?` in a fn returning `Option`, or `match {operand} {{ Option.Some(v) => v, Option.None => .. }}`","applicability":"placeholder","edits":[]},"help":"`{callee}` is declared `{signature}`"},{"case":"unwrap-result","message":"mismatched types: expected `{expected}`, found `{found}`","labels":[{"at":"primary","text":"this is `{found}`"},{"at":"expected","text":"`{expected}` required by this"}],"fix":{"description":"take the value out: `{operand}.unwrap()` (panics `Unwrap` on `Result.Err`), `{operand}?` in a fn returning `Result` of the same error type, or `match {operand} {{ Result.Ok(v) => v, Result.Err(e) => .. }}`","applicability":"placeholder","edits":[]},"help":"`{callee}` is declared `{signature}`"}]}
 
-=== CASE 383 (6303B) | [--compiler=auto] [E0201] ===
+=== CASE 385 (6303B) | [--compiler=auto] [E0201] ===
 E0201: error (types)
 rule: mismatched types, with no implicit conversion; cases `fn-arms`, `fn-arms-wanted`: value `if` / `match` arms of fn types that differ only in `needs` or `without`; the fix names a form that converts (cases `cast-marked`, `some`, `ok`, `unwrap-option`, `unwrap-result`, `borrow`, `borrow-mut`, `deref`), plain `as` only where the cast table admits it, else case `no-cast`
 hole <callee>: path
@@ -3978,67 +3994,67 @@ case unwrap-result
   fix (placeholder): take the value out: `<operand>.unwrap()` (panics `Unwrap` on `Result.Err`), `<operand>?` in a fn returning `Result` of the same error type, or `match <operand> { Result.Ok(v) => v, Result.Err(e) => .. }`
   help: `<callee>` is declared `<signature>`
 
-=== CASE 384 (0B) | [E0201] [--compiler] ===
+=== CASE 386 (0B) | [E0201] [--compiler] ===
 
-=== CASE 385 (0B) | [E0201] [--compiler=] ===
+=== CASE 387 (0B) | [E0201] [--compiler=] ===
 
-=== CASE 386 (0B) | [E0201] [--compiler] [] ===
+=== CASE 388 (0B) | [E0201] [--compiler] [] ===
 
-=== CASE 387 (0B) | [E0201] [--compiler] [x] ===
+=== CASE 389 (0B) | [E0201] [--compiler] [x] ===
 
-=== CASE 388 (0B) | [E0201] [--compiler=x] ===
+=== CASE 390 (0B) | [E0201] [--compiler=x] ===
 
-=== CASE 389 (0B) | [E0201] [--compiler=cpu] [--compiler] [gpu] ===
+=== CASE 391 (0B) | [E0201] [--compiler=cpu] [--compiler] [gpu] ===
 
-=== CASE 390 (0B) | [E0201] [--compiler] [gpu] [--compiler=gpu] ===
+=== CASE 392 (0B) | [E0201] [--compiler] [gpu] [--compiler=gpu] ===
 
-=== CASE 391 (0B) | [--compiler] [--json] [E0201] ===
+=== CASE 393 (0B) | [--compiler] [--json] [E0201] ===
 
-=== CASE 392 (0B) | [--compiler] [E0201] ===
+=== CASE 394 (0B) | [--compiler] [E0201] ===
 
-=== CASE 393 (0B) | [E0201] [--check] ===
+=== CASE 395 (0B) | [E0201] [--check] ===
 
-=== CASE 394 (0B) | [E0201] [--release] ===
+=== CASE 396 (0B) | [E0201] [--release] ===
 
-=== CASE 395 (0B) | [E0201] [--target] [x86_64-linux] ===
+=== CASE 397 (0B) | [E0201] [--target] [x86_64-linux] ===
 
-=== CASE 396 (0B) | [E0201] [--target] ===
+=== CASE 398 (0B) | [E0201] [--target] ===
 
-=== CASE 397 (0B) | [E0201] [-o] ===
+=== CASE 399 (0B) | [E0201] [-o] ===
 
-=== CASE 398 (0B) | [E0201] [-o] [out] ===
+=== CASE 400 (0B) | [E0201] [-o] [out] ===
 
-=== CASE 399 (0B) | [E0201] [--dry-run] ===
+=== CASE 401 (0B) | [E0201] [--dry-run] ===
 
-=== CASE 400 (0B) | [E0201] [--all] ===
+=== CASE 402 (0B) | [E0201] [--all] ===
 
-=== CASE 401 (0B) | [E0201] [--min-size=3] ===
+=== CASE 403 (0B) | [E0201] [--min-size=3] ===
 
-=== CASE 402 (0B) | [E0201] [--interp] ===
+=== CASE 404 (0B) | [E0201] [--interp] ===
 
-=== CASE 403 (0B) | [E0201] [--help=1] ===
+=== CASE 405 (0B) | [E0201] [--help=1] ===
 
-=== CASE 404 (0B) | [E0201] [-x] ===
+=== CASE 406 (0B) | [E0201] [-x] ===
 
-=== CASE 405 (0B) | [E0201] [-x=1] ===
+=== CASE 407 (0B) | [E0201] [-x=1] ===
 
-=== CASE 406 (0B) | [E0201] [--bogus] ===
+=== CASE 408 (0B) | [E0201] [--bogus] ===
 
-=== CASE 407 (0B) | [E0201] [--=1] ===
+=== CASE 409 (0B) | [E0201] [--=1] ===
 
-=== CASE 408 (0B) | [E0201] [--bogus=1] ===
+=== CASE 410 (0B) | [E0201] [--bogus=1] ===
 
-=== CASE 409 (0B) | [E0201] [-V] ===
+=== CASE 411 (0B) | [E0201] [-V] ===
 
-=== CASE 410 (0B) | [E0201] [--version] ===
+=== CASE 412 (0B) | [E0201] [--version] ===
 
-=== CASE 411 (0B) | [E0201] [--] ===
+=== CASE 413 (0B) | [E0201] [--] ===
 
-=== CASE 412 (0B) | [--] [E0201] ===
+=== CASE 414 (0B) | [--] [E0201] ===
 
-=== CASE 413 (0B) | [E0201] [--] [E0202] ===
+=== CASE 415 (0B) | [E0201] [--] [E0202] ===
 
-=== CASE 414 (3438B) | [E0201] [-h] ===
+=== CASE 416 (3438B) | [E0201] [-h] ===
 usage: stave <command> [args]
 
 commands:
@@ -4098,7 +4114,7 @@ flags of build, run, check, test:
 
 exit status: 0 ok, 1 diagnostics, 2 usage error, 3 internal compiler error (a bug)
 
-=== CASE 415 (3438B) | [E0201] [--help] ===
+=== CASE 417 (3438B) | [E0201] [--help] ===
 usage: stave <command> [args]
 
 commands:
@@ -4158,7 +4174,7 @@ flags of build, run, check, test:
 
 exit status: 0 ok, 1 diagnostics, 2 usage error, 3 internal compiler error (a bug)
 
-=== CASE 416 (3438B) | [-h] ===
+=== CASE 418 (3438B) | [-h] ===
 usage: stave <command> [args]
 
 commands:
@@ -4218,7 +4234,7 @@ flags of build, run, check, test:
 
 exit status: 0 ok, 1 diagnostics, 2 usage error, 3 internal compiler error (a bug)
 
-=== CASE 417 (3438B) | [--help] ===
+=== CASE 419 (3438B) | [--help] ===
 usage: stave <command> [args]
 
 commands:
@@ -4278,7 +4294,7 @@ flags of build, run, check, test:
 
 exit status: 0 ok, 1 diagnostics, 2 usage error, 3 internal compiler error (a bug)
 
-=== CASE 418 (3438B) | [--help] [E0201] ===
+=== CASE 420 (3438B) | [--help] [E0201] ===
 usage: stave <command> [args]
 
 commands:
@@ -4338,7 +4354,7 @@ flags of build, run, check, test:
 
 exit status: 0 ok, 1 diagnostics, 2 usage error, 3 internal compiler error (a bug)
 
-=== CASE 419 (3438B) | [-h] [--bogus] ===
+=== CASE 421 (3438B) | [-h] [--bogus] ===
 usage: stave <command> [args]
 
 commands:
@@ -4398,9 +4414,9 @@ flags of build, run, check, test:
 
 exit status: 0 ok, 1 diagnostics, 2 usage error, 3 internal compiler error (a bug)
 
-=== CASE 420 (0B) | [--bogus] [-h] ===
+=== CASE 422 (0B) | [--bogus] [-h] ===
 
-=== CASE 421 (3438B) | [E0201] [E0202] [-h] ===
+=== CASE 423 (3438B) | [E0201] [E0202] [-h] ===
 usage: stave <command> [args]
 
 commands:
@@ -4460,7 +4476,7 @@ flags of build, run, check, test:
 
 exit status: 0 ok, 1 diagnostics, 2 usage error, 3 internal compiler error (a bug)
 
-=== CASE 422 (3438B) | [E201] [-h] ===
+=== CASE 424 (3438B) | [E201] [-h] ===
 usage: stave <command> [args]
 
 commands:
@@ -4520,5 +4536,5 @@ flags of build, run, check, test:
 
 exit status: 0 ok, 1 diagnostics, 2 usage error, 3 internal compiler error (a bug)
 
-=== CASE 423 (0B) | [--json] [--json] [-h] ===
+=== CASE 425 (0B) | [--json] [--json] [-h] ===
 

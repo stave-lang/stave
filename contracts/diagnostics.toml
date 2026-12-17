@@ -2255,6 +2255,16 @@ labels = [{ at = "primary", text = "too large a stack frame" }]
 fix = { description = "split the fn, or keep large values in a heap buffer (`vec.Vec`)" }
 
 [[diag]]
+code = "E0912"
+severity = "warning"
+area = "generics"
+rule = "warning: a method of a trait impl that method-call syntax never reaches: the impl's self type (behind its references) has a built-in method of that name, which method lookup takes before every trait method, so `x.name(..)` calls the built-in; the trait method stays callable qualified (`Trait.name(x, ..)`) and through a bound; not reported for an impl whose self type is a generic param"
+holes = { name = "name", trait = "path", tname = "name", type = "type" }
+message = "`{type}` has a built-in `{name}`: a method call `x.{name}(..)` never calls `{trait}.{name}`"
+labels = [{ at = "primary", text = "reached only qualified or through a bound" }]
+fix = { description = "rename `{name}` in `{trait}`, or call it qualified: `{tname}.{name}(x, ..)` (through the module that declares `{tname}` elsewhere)" }
+
+[[diag]]
 code = "E1001"
 severity = "error"
 area = "driver"

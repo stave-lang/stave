@@ -14518,6 +14518,17 @@ drop_rejected_impl_kinds.stv:33:1: error[E0906]: impl of `std.core.Drop` lacks m
   drop_rejected_impl_kinds.stv:33:1: impl without `drop`
   <ROOT>/std/core.stv:189:8: `drop` declared here
   fix: add `fn drop` with the trait's signature to this impl
+=== conformance/types/e0912_builtin_method_hidden.stv exit 0
+e0912_builtin_method_hidden.stv:15:8: main.i32.min: none
+e0912_builtin_method_hidden.stv:19:8: main.i32.abs: none
+e0912_builtin_method_hidden.stv:23:8: main.i32.checked_add: none
+e0912_builtin_method_hidden.stv:29:8: main.u32.min: none
+e0912_builtin_method_hidden.stv:33:8: main.u32.abs: none
+e0912_builtin_method_hidden.stv:37:8: main.u32.checked_add: none
+e0912_builtin_method_hidden.stv:48:8: main.impl.max: none
+e0912_builtin_method_hidden.stv:52:8: main.impl.clamp_all: none
+e0912_builtin_method_hidden.stv:57:4: main.via_bound<i32>: none
+e0912_builtin_method_hidden.stv:61:4: main.main: alloc trap io block
 === conformance/types/embed_bytes_neg.stv exit 1
 -- stderr --
 embed_bytes_neg.stv:10:18: error[E0413]: const `BAD_SLICE` has reference or view type `&[u8]`
@@ -18520,6 +18531,9 @@ neg_instances_pointer_family.stv:6:8: error[E0902]: type instance limit exceeded
   fix: make the types `main.Y` reaches converge: its fields, through pointers too, must not reach instances whose type arguments keep growing or branching
 === conformance/types/neg_method_builtin_first_unsafe.stv exit 1
 -- stderr --
+neg_method_builtin_first_unsafe.stv:9:8: warning[E0912]: `*const u8` has a built-in `read`: a method call `x.read(..)` never calls `main.Peek.read`
+  neg_method_builtin_first_unsafe.stv:9:8: reached only qualified or through a bound
+  fix: rename `read` in `main.Peek`, or call it qualified: `Peek.read(x, ..)` (through the module that declares `Peek` elsewhere)
 neg_method_builtin_first_unsafe.stv:15:14: error[E0803]: unsafe operation outside `unsafe(..)`
   neg_method_builtin_first_unsafe.stv:15:14: unsafe operation
   fix: wrap it in `unsafe("<obligation>") { ... }`, or `unsafe("<obligation>") expr` in a value position
