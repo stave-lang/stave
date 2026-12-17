@@ -68,7 +68,7 @@ Casts and overflow operators (outside the table: they contain `|`):
 | `pub(crate)`, struct update `..base`, `A = 1` discriminants | `pub`; write every field; undecided (§8) |
 | `b'a'`, `b".."`, `r".."` | the byte value (`97u8`); `"…"` with `\` escapes |
 | `i128`, `u128` (no such types) | multi-word math on `a.mul_wide(b) -> (hi, lo)` (i32/i64/u32/u64), `a.mul_hi(b)` (high half; any fixed-width int) |
-| `a.max(b)`, `x.abs()`, `x.sqrt()` on scalar ints / `f16` / `bf16` (E0208; `f32`/`f64` and vectors have them) | `if a > b then a else b`; scalar ints have `popcount clz ctz mul_hi mul_wide`; `f32`/`f64` have §4 float ops |
+| `a.max(b)`, `x.abs()`, `x.sqrt()` on scalar ints / `f16` / `bf16` (E0208; `f32`/`f64` and vectors have them) | `if a > b then a else b`; scalar ints have `popcount clz ctz mul_hi mul_wide`, `rotl(n) rotr(n)` (`n: u32` mod the width), `bswap reverse_bits`; `f32`/`f64` have §4 float ops |
 
 Notes:
 - `unsafe("..") expr` is for value positions only. At statement start `unsafe` always opens a block: `unsafe("..") { *p = 1; }`, not `unsafe("..") *p = 1;`.
@@ -171,7 +171,7 @@ Same as Rust: `fn`, `let`/`let mut` (with `= e`, `= e else { .. };` whose `else`
 - arithmetic: `sqrt abs copysign(s) floor ceil round trunc fma(b, c) min max min_num max_num min_x86 max_x86` (floats; `round` ties to even), `div_lanes(b) div_const(k)` (ints), `mul_hi(b)` (ints: high half of the double-width product, signed iff the lanes are), `abs_wrap` (signed ints), `min max` (both)
   - `min`/`max` propagate NaN. `min_num`/`max_num` treat any NaN (quiet or signaling) as missing; two NaNs give a quiet NaN. `min_x86`/`max_x86` use x86 semantics (`a < b ? a : b`, `a > b ? a : b`); a NaN result has unspecified quiet bit and payload.
 - bitwise: `& | ^ ~ andnot(b)` (`a & ~b`), shifts `<< >> <<%` by a vector or a literal (`v << 3`: a lane value)
-- lane counting: `popcount clz`
+- lane counting: `popcount clz`; bits: `rotl(n) rotr(n)` (per-lane counts mod the width), `bswap reverse_bits` (ints)
 - compare `a < b` → mask. Masks: `& | ^ ~`, `m.select(a, b)` (a where set), `m.to_bits()` → smallest uint, `m.to_vec::<i32>()`, `m.rewiden::<16>()`; constructors `maskWxN.first_n(k)`, `maskWxN.all()`, `maskWxN.none()`. A mask lane is all zeros or all ones; one read from memory (`*p`, `p.read()`, in a loaded aggregate) is set iff any of its bits is
 - reductions (fixed tree): `reduce_add` (floats), `reduce_add_wrap` (ints), `reduce_min reduce_max reduce_and reduce_or`, `reduce_add_ordered(init)` (floats; sequential, init + v[0] + ..)
 - `scan_add` (floats), `scan_add_wrap` (ints)

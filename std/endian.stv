@@ -1,0 +1,208 @@
+// std.endian: integers to and from little- and big-endian bytes.
+//
+// `{u16,u32,u64}_from_le_bytes / _from_be_bytes` read an array of the type's size,
+// `_to_le_bytes / _to_be_bytes` write one, and `load_*_le / _be(s, i)` and `store_*_le / _be(s,
+// i, x)` read and write the bytes `s[i..i + size]` of a slice (an out-of-range range panics
+// `Bounds` at the caller, before any byte is written). A signed value goes through its unsigned
+// type with `as%`. The compiler's seed builds every std module, so this file uses no built-in the
+// seed lacks (`bswap`).
+
+import runtime.panic;
+
+fn check_range(len: usize, i: usize, n: usize) {
+    if i > len || len - i < n {
+        panic.trap(panic.KIND_BOUNDS, panic.user_site());
+    }
+}
+
+pub fn u16_from_le_bytes(b: [u8; 2]) -> u16 {
+    let mut v: u16 = 0;
+    for k in 0..2usize {
+        v = v | ((b[k] as u16) << ((8 * k) as% u16));
+    }
+    return v;
+}
+
+pub fn u16_from_be_bytes(b: [u8; 2]) -> u16 {
+    let mut v: u16 = 0;
+    for k in 0..2usize {
+        v = (v << 8) | (b[k] as u16);
+    }
+    return v;
+}
+
+pub fn u16_to_le_bytes(x: u16) -> [u8; 2] {
+    let mut b = [0u8; 2];
+    for k in 0..2usize {
+        b[k] = (x >> ((8 * k) as% u16)) as% u8;
+    }
+    return b;
+}
+
+pub fn u16_to_be_bytes(x: u16) -> [u8; 2] {
+    let mut b = [0u8; 2];
+    for k in 0..2usize {
+        b[k] = (x >> ((8 * (1 - k)) as% u16)) as% u8;
+    }
+    return b;
+}
+
+pub fn load_u16_le(s: &[u8], i: usize) -> u16 {
+    check_range(s.len(), i, 2);
+    let mut v: u16 = 0;
+    for k in 0..2usize {
+        v = v | ((s[i + k] as u16) << ((8 * k) as% u16));
+    }
+    return v;
+}
+
+pub fn load_u16_be(s: &[u8], i: usize) -> u16 {
+    check_range(s.len(), i, 2);
+    let mut v: u16 = 0;
+    for k in 0..2usize {
+        v = (v << 8) | (s[i + k] as u16);
+    }
+    return v;
+}
+
+pub fn store_u16_le(s: &mut [u8], i: usize, x: u16) {
+    check_range(s.len(), i, 2);
+    for k in 0..2usize {
+        s[i + k] = (x >> ((8 * k) as% u16)) as% u8;
+    }
+}
+
+pub fn store_u16_be(s: &mut [u8], i: usize, x: u16) {
+    check_range(s.len(), i, 2);
+    for k in 0..2usize {
+        s[i + k] = (x >> ((8 * (1 - k)) as% u16)) as% u8;
+    }
+}
+
+pub fn u32_from_le_bytes(b: [u8; 4]) -> u32 {
+    let mut v: u32 = 0;
+    for k in 0..4usize {
+        v = v | ((b[k] as u32) << ((8 * k) as% u32));
+    }
+    return v;
+}
+
+pub fn u32_from_be_bytes(b: [u8; 4]) -> u32 {
+    let mut v: u32 = 0;
+    for k in 0..4usize {
+        v = (v << 8) | (b[k] as u32);
+    }
+    return v;
+}
+
+pub fn u32_to_le_bytes(x: u32) -> [u8; 4] {
+    let mut b = [0u8; 4];
+    for k in 0..4usize {
+        b[k] = (x >> ((8 * k) as% u32)) as% u8;
+    }
+    return b;
+}
+
+pub fn u32_to_be_bytes(x: u32) -> [u8; 4] {
+    let mut b = [0u8; 4];
+    for k in 0..4usize {
+        b[k] = (x >> ((8 * (3 - k)) as% u32)) as% u8;
+    }
+    return b;
+}
+
+pub fn load_u32_le(s: &[u8], i: usize) -> u32 {
+    check_range(s.len(), i, 4);
+    let mut v: u32 = 0;
+    for k in 0..4usize {
+        v = v | ((s[i + k] as u32) << ((8 * k) as% u32));
+    }
+    return v;
+}
+
+pub fn load_u32_be(s: &[u8], i: usize) -> u32 {
+    check_range(s.len(), i, 4);
+    let mut v: u32 = 0;
+    for k in 0..4usize {
+        v = (v << 8) | (s[i + k] as u32);
+    }
+    return v;
+}
+
+pub fn store_u32_le(s: &mut [u8], i: usize, x: u32) {
+    check_range(s.len(), i, 4);
+    for k in 0..4usize {
+        s[i + k] = (x >> ((8 * k) as% u32)) as% u8;
+    }
+}
+
+pub fn store_u32_be(s: &mut [u8], i: usize, x: u32) {
+    check_range(s.len(), i, 4);
+    for k in 0..4usize {
+        s[i + k] = (x >> ((8 * (3 - k)) as% u32)) as% u8;
+    }
+}
+
+pub fn u64_from_le_bytes(b: [u8; 8]) -> u64 {
+    let mut v: u64 = 0;
+    for k in 0..8usize {
+        v = v | ((b[k] as u64) << ((8 * k) as% u64));
+    }
+    return v;
+}
+
+pub fn u64_from_be_bytes(b: [u8; 8]) -> u64 {
+    let mut v: u64 = 0;
+    for k in 0..8usize {
+        v = (v << 8) | (b[k] as u64);
+    }
+    return v;
+}
+
+pub fn u64_to_le_bytes(x: u64) -> [u8; 8] {
+    let mut b = [0u8; 8];
+    for k in 0..8usize {
+        b[k] = (x >> ((8 * k) as% u64)) as% u8;
+    }
+    return b;
+}
+
+pub fn u64_to_be_bytes(x: u64) -> [u8; 8] {
+    let mut b = [0u8; 8];
+    for k in 0..8usize {
+        b[k] = (x >> ((8 * (7 - k)) as% u64)) as% u8;
+    }
+    return b;
+}
+
+pub fn load_u64_le(s: &[u8], i: usize) -> u64 {
+    check_range(s.len(), i, 8);
+    let mut v: u64 = 0;
+    for k in 0..8usize {
+        v = v | ((s[i + k] as u64) << ((8 * k) as% u64));
+    }
+    return v;
+}
+
+pub fn load_u64_be(s: &[u8], i: usize) -> u64 {
+    check_range(s.len(), i, 8);
+    let mut v: u64 = 0;
+    for k in 0..8usize {
+        v = (v << 8) | (s[i + k] as u64);
+    }
+    return v;
+}
+
+pub fn store_u64_le(s: &mut [u8], i: usize, x: u64) {
+    check_range(s.len(), i, 8);
+    for k in 0..8usize {
+        s[i + k] = (x >> ((8 * k) as% u64)) as% u8;
+    }
+}
+
+pub fn store_u64_be(s: &mut [u8], i: usize, x: u64) {
+    check_range(s.len(), i, 8);
+    for k in 0..8usize {
+        s[i + k] = (x >> ((8 * (7 - k)) as% u64)) as% u8;
+    }
+}

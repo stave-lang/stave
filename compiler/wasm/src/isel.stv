@@ -124,6 +124,8 @@ pub const OP_I32_XOR: u8 = 0x73;
 pub const OP_I32_SHL: u8 = 0x74;
 pub const OP_I32_SHR_S: u8 = 0x75;
 pub const OP_I32_SHR_U: u8 = 0x76;
+pub const OP_I32_ROTL: u8 = 0x77;
+pub const OP_I32_ROTR: u8 = 0x78;
 
 pub const OP_I64_CLZ: u8 = 0x79;
 pub const OP_I64_CTZ: u8 = 0x7a;
@@ -141,6 +143,8 @@ pub const OP_I64_XOR: u8 = 0x85;
 pub const OP_I64_SHL: u8 = 0x86;
 pub const OP_I64_SHR_S: u8 = 0x87;
 pub const OP_I64_SHR_U: u8 = 0x88;
+pub const OP_I64_ROTL: u8 = 0x89;
+pub const OP_I64_ROTR: u8 = 0x8a;
 
 pub const OP_F32_ABS: u8 = 0x8b;
 pub const OP_F32_NEG: u8 = 0x8c;
@@ -1725,6 +1729,31 @@ fn select_body(cx: &mut Cx, i: usize) {
         emit_mul_wide(cx, ty, res, ol);
         return;
     }
+    if op == tk.IR_T_KW_ROTL || op == tk.IR_T_KW_ROTR {
+        let c = vtypes.classify(cx.m, ty);
+        if c.k != vtypes.K_INT {
+            cx.fail("rotate on non-int");
+            return;
+        }
+        cx.push_scalar(ol, ty);
+        cx.push_scalar(ol + 1, ty);
+        let l = if c.bits == 64 then cx.scratch_i64() else cx.scratch_i32();
+        emit_rotate_finish(cx, op, c.bits, c.signed, l);
+        cx.store_result(res);
+        return;
+    }
+    if op == tk.IR_T_KW_BSWAP || op == tk.IR_T_KW_REVERSE_BITS {
+        let c = vtypes.classify(cx.m, ty);
+        if c.k != vtypes.K_INT {
+            cx.fail("bit reorder on non-int");
+            return;
+        }
+        cx.push_scalar(ol, ty);
+        let l = if c.bits == 64 then cx.scratch_i64() else cx.scratch_i32();
+        emit_reorder_finish(cx, op, c.bits, c.signed, l);
+        cx.store_result(res);
+        return;
+    }
     if op == tk.IR_T_KW_EQ || op == tk.IR_T_KW_NE || op == tk.IR_T_KW_LT || op == tk.IR_T_KW_LE || op == tk.IR_T_KW_GT || op == tk.IR_T_KW_GE {
         emit_compare(cx, op, res, ol);
         return;
@@ -2585,6 +2614,105 @@ fn emit_bitcount_finish(cx: &mut Cx, op: u16, ty: u32) {
         }
     } else {
         cx.op(if op == tk.IR_T_KW_POPCOUNT then OP_I32_POPCNT else if op == tk.IR_T_KW_CLZ then OP_I32_CLZ else OP_I32_CTZ);
+    }
+}
+
+// [x, n] on the stack (`i64` for 64 bits, else `i32`) -> `rotl` / `rotr` of the `bits`-bit x by n
+// modulo `bits`, normalized; `l` a scratch local of that type. An 8- or 16-bit x is repeated
+// across 32 bits first, so the 32-bit rotate by any n leaves the rotated value in the low bits.
+pub fn emit_rotate_finish(cx: &mut Cx, op: u16, bits: u32, signed: bool, l: u32) {
+    let left = op == tk.IR_T_KW_ROTL;
+    if bits == 64 {
+        cx.op(if left then OP_I64_ROTL else OP_I64_ROTR);
+        return;
+    }
+    if bits < 32 {
+        cx.local_set(l);
+        cx.i32_const(if bits == 8 then 0xff else 0xffff);
+        cx.op(OP_I32_AND);
+        cx.i32_const(if bits == 8 then 0x0101_0101 else 0x0001_0001);
+        cx.op(OP_I32_MUL);
+        cx.local_get(l);
+    }
+    cx.op(if left then OP_I32_ROTL else OP_I32_ROTR);
+    cx.norm_i32(bits, signed);
+}
+
+// One swap step of a reversal: x = ((x >> k) & mask) | ((x & mask) << k), x in local l.
+fn swap_step(cx: &mut Cx, is64: bool, l: u32, k: u32, mask: u64) {
+    cx.local_get(l);
+    if is64 {
+        cx.i64_const(k as i64);
+        cx.op(OP_I64_SHR_U);
+        cx.i64_const(mask as% i64);
+        cx.op(OP_I64_AND);
+        cx.local_get(l);
+        cx.i64_const(mask as% i64);
+        cx.op(OP_I64_AND);
+        cx.i64_const(k as i64);
+        cx.op(OP_I64_SHL);
+        cx.op(OP_I64_OR);
+    } else {
+        cx.i32_const(k as% i32);
+        cx.op(OP_I32_SHR_U);
+        cx.i32_const(mask as% i32);
+        cx.op(OP_I32_AND);
+        cx.local_get(l);
+        cx.i32_const(mask as% i32);
+        cx.op(OP_I32_AND);
+        cx.i32_const(k as% i32);
+        cx.op(OP_I32_SHL);
+        cx.op(OP_I32_OR);
+    }
+    cx.local_set(l);
+}
+
+// x on the stack (`i64` for 64 bits, else `i32`) -> `bswap` / `reverse_bits` of the `bits`-bit
+// x, normalized; `l` a scratch local of that type. Each swap step exchanges the halves of every
+// block of 2k bits; the steps commute, and a final rotate by half the width swaps the halves.
+pub fn emit_reorder_finish(cx: &mut Cx, op: u16, bits: u32, signed: bool, l: u32) {
+    let is64 = bits == 64;
+    if op == tk.IR_T_KW_BSWAP {
+        if bits == 8 { return; }
+        if bits == 16 {
+            // 0xaabb * 0x10001 = 0xaabbaabb: bits 8..24 hold 0xbbaa
+            cx.i32_const(0xffff);
+            cx.op(OP_I32_AND);
+            cx.i32_const(0x0001_0001);
+            cx.op(OP_I32_MUL);
+            cx.i32_const(8);
+            cx.op(OP_I32_SHR_U);
+            cx.norm_i32(16, signed);
+            return;
+        }
+    }
+    cx.local_set(l);
+    if !is64 && op == tk.IR_T_KW_REVERSE_BITS {
+        swap_step(cx, false, l, 1, 0x5555_5555);
+        swap_step(cx, false, l, 2, 0x3333_3333);
+        swap_step(cx, false, l, 4, 0x0f0f_0f0f);
+    }
+    if is64 {
+        if op == tk.IR_T_KW_REVERSE_BITS {
+            swap_step(cx, true, l, 1, 0x5555_5555_5555_5555);
+            swap_step(cx, true, l, 2, 0x3333_3333_3333_3333);
+            swap_step(cx, true, l, 4, 0x0f0f_0f0f_0f0f_0f0f);
+        }
+        swap_step(cx, true, l, 8, 0x00ff_00ff_00ff_00ff);
+        swap_step(cx, true, l, 16, 0x0000_ffff_0000_ffff);
+        cx.local_get(l);
+        cx.i64_const(32);
+        cx.op(OP_I64_ROTL);
+        return;
+    }
+    swap_step(cx, false, l, 8, 0x00ff_00ff);
+    cx.local_get(l);
+    cx.i32_const(16);
+    cx.op(OP_I32_ROTL);
+    if bits < 32 {
+        cx.i32_const((32 - bits) as% i32);
+        cx.op(OP_I32_SHR_U);
+        cx.norm_i32(bits, signed);
     }
 }
 

@@ -50,7 +50,7 @@ const B_END: u32 = 0xffff_fff0;
 
 // The names the table looks up, in the order of their k. The groups are what the guards below
 // test as ranges.
-const NAMES: &str = "len sqrt abs floor ceil round trunc scan_add copysign min_num max_num min_x86 max_x86 fma min max popcount clz scan_add_wrap andnot div_lanes mul_hi lookup abs_wrap reduce_add reduce_add_wrap reduce_min reduce_max reduce_and reduce_or reduce_add_ordered split widen_lo widen_hi narrow_wrap narrow_sat compress expand store store_masked scatter ctz mul_wide store_stream to_bits read write write_stream prefetch_read_l1 prefetch_read_l2 prefetch_read_l3 prefetch_read_nta prefetch_write_l1 prefetch_write_l2 prefetch_write_l3 prefetch_write_nta splat load load_masked gather join first_n all none select permute load_aligned store_aligned checked_add checked_sub checked_mul div_const bitcast to_vec rewiden align_to clamp is_nan is_finite";
+const NAMES: &str = "len sqrt abs floor ceil round trunc scan_add copysign min_num max_num min_x86 max_x86 fma min max popcount clz scan_add_wrap andnot div_lanes mul_hi lookup abs_wrap reduce_add reduce_add_wrap reduce_min reduce_max reduce_and reduce_or reduce_add_ordered split widen_lo widen_hi narrow_wrap narrow_sat compress expand store store_masked scatter ctz mul_wide store_stream to_bits read write write_stream prefetch_read_l1 prefetch_read_l2 prefetch_read_l3 prefetch_read_nta prefetch_write_l1 prefetch_write_l2 prefetch_write_l3 prefetch_write_nta splat load load_masked gather join first_n all none select permute load_aligned store_aligned checked_add checked_sub checked_mul div_const bitcast to_vec rewiden align_to clamp is_nan is_finite rotl rotr bswap reverse_bits";
 
 // `len` of an array, slice, or `str`: no parameters, `usize`.
 const K_LEN: u32 = 0;
@@ -126,6 +126,12 @@ const K_ALIGN_TO: u32 = 75;
 const K_CLAMP: u32 = 76;
 const K_IS_NAN: u32 = 77;
 const K_IS_FINITE: u32 = 78;
+// Integer lanes (a scalar int too): `rotl rotr` (one parameter: the scalar's `u32` count, or a
+// vector of counts) and `bswap reverse_bits` (none).
+const K_ROTL: u32 = 79;
+const K_ROTR: u32 = 80;
+const K_BSWAP: u32 = 81;
+const K_REVERSE_BITS: u32 = 82;
 
 // Whether x is a built-in of this table.
 pub fn is_builtin(x: u32) -> bool {
@@ -397,6 +403,7 @@ fn vector_ok(tab: &types.Table, k: u32, c: u32) -> bool {
     if k == K_POPCOUNT || k == K_CLZ || k == K_SCAN_ADD_WRAP || (k >= K_ANDNOT && k <= K_LOOKUP) { return !float; }
     if k == K_REDUCE_ADD_WRAP || k == K_REDUCE_AND || k == K_REDUCE_OR || (k >= K_CHECKED0 && k <= K_DIV_CONST) { return !float; }
     if k == K_ABS_WRAP { return tab.is_signed(lane); }
+    if k >= K_ROTL && k <= K_REVERSE_BITS { return !float; }
     if k == K_SPLIT { return half_ok(n); }
     if k == K_WIDEN_LO || k == K_WIDEN_HI { return half_ok(n) && widen_ok(tab, lane); }
     if k == K_NARROW_WRAP || k == K_NARROW_SAT { return n <= 32 && narrow_ok(tab, lane); }
@@ -437,7 +444,7 @@ fn int_ok(tab: &types.Table, k: u32, c: u32) -> bool {
     let w = tab.b_of(c);
     if k == K_MUL_WIDE { return w == types.W_32 || w == types.W_64; }
     if k == K_MUL_HI || k == K_STORE_STREAM { return w != types.W_SIZE; }
-    return k == K_POPCOUNT || k == K_CLZ || k == K_CTZ;
+    return k == K_POPCOUNT || k == K_CLZ || k == K_CTZ || (k >= K_ROTL && k <= K_REVERSE_BITS);
 }
 
 impl Builtins {
@@ -540,6 +547,8 @@ impl Builtins {
         if k == K_ALL || k == K_NONE || k == K_PERMUTE { return 0; }
         if k == K_SELECT || k == K_LOAD_ALIGNED || k == K_STORE_ALIGNED { return 2; }
         if (k >= K_CHECKED0 && k <= K_CHECKED1) || k == K_DIV_CONST { return 1; }
+        if k == K_ROTL || k == K_ROTR { return 1; }
+        if k == K_BSWAP || k == K_REVERSE_BITS { return 0; }
         return UNK;
     }
 
@@ -620,6 +629,7 @@ impl Builtins {
         if k == K_WRITE || k == K_WRITE_STREAM { return tab.b_of(c); }
         if k == K_MUL_WIDE || (k == K_MUL_HI && tag == types.TK_INT) || (tag == types.TK_FLOAT && scalar_float_ok(k)) { return c; }
         if k == K_FIRST_N { return tab.usize_t(); }
+        if (k == K_ROTL || k == K_ROTR) && tag == types.TK_INT { return tab.int(false, types.W_32); }
         if tag != types.TK_VECTOR { return UNK; }
         let lane = tab.a_of(c);
         if k == K_SPLAT || k == K_REDUCE_ADD_ORDERED || k == K_DIV_CONST { return lane; }

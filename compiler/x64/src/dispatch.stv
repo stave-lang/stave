@@ -29,6 +29,7 @@ fn is_pure(op: u16, float: bool, fixed: bool) -> bool {
     if is_wrap_sat(op) || vtypes.is_compare(op) || opfam.is_cast(op) { return true; }
     if op == tk.IR_T_SHL_DOT_WRAP || op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR || op == tk.IR_T_KW_NOT { return true; }
     if op == tk.IR_T_KW_POPCOUNT || op == tk.IR_T_KW_CLZ || op == tk.IR_T_KW_CTZ || op == tk.IR_T_MUL_DOT_WIDE || op == tk.IR_T_KW_SELECT { return true; }
+    if op == tk.IR_T_KW_ROTL || op == tk.IR_T_KW_ROTR || op == tk.IR_T_KW_BSWAP || op == tk.IR_T_KW_REVERSE_BITS { return true; }
     if op == tk.IR_T_KW_MAKE || op == tk.IR_T_ENUM_DOT_MAKE || op == tk.IR_T_ENUM_DOT_TAG || op == tk.IR_T_ENUM_DOT_GET || op == tk.IR_T_KW_SLOT { return true; }
     if op == tk.IR_T_ADDR_DOT_FIELD || op == tk.IR_T_ADDR_DOT_ENUM_FIELD || op == tk.IR_T_ADDR_DOT_ELEM { return true; }
     return op == tk.IR_T_SLICE_DOT_MAKE || op == tk.IR_T_SLICE_DOT_LEN || op == tk.IR_T_SLICE_DOT_PTR || op == tk.IR_T_FN_DOT_MAKE;
@@ -129,6 +130,22 @@ impl cg.Cg {
                 Option.None => {}
             }
             return Result.Err(cg.bad("bit count of a non-int type"));
+        }
+        if op == tk.IR_T_KW_ROTL || op == tk.IR_T_KW_ROTR || op == tk.IR_T_KW_BSWAP || op == tk.IR_T_KW_REVERSE_BITS {
+            let rt = self.need_ty(i)?;
+            match self.sk(rt) {
+                Option.Some(k) => {
+                    match k {
+                        cg.Sk.Int(t) => {
+                            if op == tk.IR_T_KW_ROTL || op == tk.IR_T_KW_ROTR { return self.rotate(op, t, self.arg(a, 0)?, self.arg(a, 1)?, self.need_res(i)?); }
+                            return self.reorder(op, t, self.arg(a, 0)?, self.need_res(i)?);
+                        }
+                        _ => {}
+                    }
+                }
+                Option.None => {}
+            }
+            return Result.Err(cg.bad("rotate or reorder of a non-int type"));
         }
         if op == tk.IR_T_MUL_DOT_WIDE { return self.mul_wide(self.arg(a, 0)?, self.arg(a, 1)?, self.need_ty(i)?, self.need_res(i)?); }
         if vtypes.is_compare(op) { return self.compare(op, self.arg(a, 0)?, self.arg(a, 1)?, self.need_res(i)?); }
@@ -307,6 +324,8 @@ impl cg.Cg {
             return self.v_int_un(op, self.arg(a, 0)?, rt, rv);
         }
         if op == tk.IR_T_VEC_DOT_SHL || op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP { return self.v_shift(op, self.arg(a, 0)?, self.arg(a, 1)?, rt, rv); }
+        if op == tk.IR_T_VEC_DOT_BSWAP || op == tk.IR_T_VEC_DOT_REVERSE_BITS { return self.v_reorder(op, self.arg(a, 0)?, rt, rv); }
+        if op == tk.IR_T_VEC_DOT_ROTL || op == tk.IR_T_VEC_DOT_ROTR { return self.v_bits_lanes(op, self.arg(a, 0)?, self.arg(a, 1)?, rt, rv); }
         if op == tk.IR_T_VEC_DOT_SCAN_ADD || op == tk.IR_T_VEC_DOT_SCAN_ADD_WRAP { return self.v_scan(self.arg(a, 0)?, rt, rv); }
         if opfam.is_vec_cast(op) { return self.v_cast(op, self.arg(a, 0)?, rt, rv); }
         if op == tk.IR_T_VEC_DOT_BITCAST || op == tk.IR_T_MASK_DOT_TO_VEC { return self.v_copy(self.arg(a, 0)?, rt, rv); }

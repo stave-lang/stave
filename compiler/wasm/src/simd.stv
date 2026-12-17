@@ -1232,6 +1232,10 @@ fn select_vec_body(cx: &mut isel.Cx, i: usize) {
         emit_vec_shift(cx, op, ty, res, ol);
         return;
     }
+    if op == tk.IR_T_VEC_DOT_ROTL || op == tk.IR_T_VEC_DOT_ROTR || op == tk.IR_T_VEC_DOT_BSWAP || op == tk.IR_T_VEC_DOT_REVERSE_BITS {
+        emit_vec_bits(cx, op, ty, res, ol);
+        return;
+    }
     if op == tk.IR_T_VEC_DOT_EQ || op == tk.IR_T_VEC_DOT_NE || op == tk.IR_T_VEC_DOT_LT || op == tk.IR_T_VEC_DOT_LE || op == tk.IR_T_VEC_DOT_GT || op == tk.IR_T_VEC_DOT_GE {
         emit_vec_cmp(cx, op, ty, res, ol);
         return;
@@ -2455,6 +2459,49 @@ fn emit_vec_unary(cx: &mut isel.Cx, op: u16, ty: u32, res: u32, ol: usize) {
                 cx.op(isel.OP_I32_GE_S);
                 cx.op(isel.OP_SELECT);
             }
+        }
+        store_stack_lane(cx, dst32, disp, sh.w, false);
+    }
+    finish_vec_res(cx, dst32, is_v128, res);
+}
+
+// `vec.rotl rotr bswap reverse_bits`. With a `v128`, `bswap` is one `i8x16.swizzle` reversing the
+// bytes of each lane; the rest run lane by lane through the scalar sequences.
+fn emit_vec_bits(cx: &mut isel.Cx, op: u16, ty: u32, res: u32, ol: usize) {
+    let (ok, sh) = shape_of(cx, ty);
+    if !ok { return; }
+    if sh.is_float || sh.is_mask || sh.is_half {
+        cx.fail("bit op on vector lanes that are not ints");
+        return;
+    }
+    if op == tk.IR_T_VEC_DOT_BSWAP && v128_ok(cx, sh) {
+        push_vec_v128(cx, ol, ty, sh);
+        if sh.w > 1 {
+            let mut tbl: [u8; 16] = [0; 16];
+            let w = sh.w as usize;
+            for i in 0usize..16usize {
+                tbl[i] = ((i / w) * w + (w - 1 - i % w)) as% u8;
+            }
+            cx.v128_const16(&tbl);
+            cx.op_fd(FD_I8X16_SWIZZLE);
+        }
+        store_vec_v128(cx, res, sh, 0);
+        return;
+    }
+    let rot = op == tk.IR_T_VEC_DOT_ROTL || op == tk.IR_T_VEC_DOT_ROTR;
+    let sop = if op == tk.IR_T_VEC_DOT_ROTL then tk.IR_T_KW_ROTL else if op == tk.IR_T_VEC_DOT_ROTR then tk.IR_T_KW_ROTR else if op == tk.IR_T_VEC_DOT_BSWAP then tk.IR_T_KW_BSWAP else tk.IR_T_KW_REVERSE_BITS;
+    let a32 = vec_addr32(cx, ol, ty, 0);
+    let b32 = if rot then vec_addr32(cx, ol + 1, ty, 32) else 0u32;
+    let (dst32, is_v128) = res_addr32(cx, ty, res);
+    let l = if sh.w == 8 then cx.scratch_i64() else cx.scratch_i32();
+    for j in 0..sh.k {
+        let disp = j * sh.w;
+        load_lane_at(cx, a32, disp, sh.w, false, false);
+        if rot {
+            load_lane_at(cx, b32, disp, sh.w, false, false);
+            isel.emit_rotate_finish(cx, sop, sh.bits, false, l);
+        } else {
+            isel.emit_reorder_finish(cx, sop, sh.bits, false, l);
         }
         store_stack_lane(cx, dst32, disp, sh.w, false);
     }

@@ -1708,6 +1708,120 @@ v2 = { class = "M", recipe = "psrlw; pand x2; pshufb x2; pcmpeqb; pand; paddb; p
 v3 = { class = "M", recipe = "vpsrlw; vpand x2; vpshufb x2; vpcmpeqb; vpand; vpaddb; vpsrlw; vpand; vpcmpeqw; vpand; vpaddw; vpsrld; vpand; vpcmpeqd; vpand; vpaddd; vpsrlq; vpand; vpcmpeqq; vpand; vpaddq" }
 v4 = { class = "N", recipe = "vplzcntq" }
 
+# bit order
+
+[[op]]
+op = "vec.rotl"
+ty = ["int8"]
+v2 = { class = "M", recipe = "movx x32; rol x16; mov x16", note = "per lane through general registers" }
+v3 = { class = "M", recipe = "movx x64; rol x32; mov x32", note = "per lane through general registers" }
+v4 = { class = "M", recipe = "movx x128; rol x64; mov x64", note = "per lane through general registers" }
+
+[[op]]
+op = "vec.rotl"
+ty = ["int16"]
+v2 = { class = "M", recipe = "movx x16; rol x8; mov x8", note = "per lane through general registers" }
+v3 = { class = "M", recipe = "movx x32; rol x16; mov x16", note = "per lane through general registers" }
+v4 = { class = "M", recipe = "movx x64; rol x32; mov x32", note = "per lane through general registers" }
+
+[[op]]
+op = "vec.rotl"
+ty = ["int32"]
+v2 = { class = "M", recipe = "movx x8; rol x4; mov x4", note = "per lane through general registers" }
+v3 = { class = "M", recipe = "movx x16; rol x8; mov x8", note = "per lane through general registers" }
+v4 = { class = "M", recipe = "movx x32; rol x16; mov x16", note = "per lane through general registers" }
+
+[[op]]
+op = "vec.rotl"
+ty = ["int64"]
+v2 = { class = "M", recipe = "mov x6; rol x2", note = "per lane through general registers" }
+v3 = { class = "M", recipe = "mov x12; rol x4", note = "per lane through general registers" }
+v4 = { class = "M", recipe = "mov x24; rol x8", note = "per lane through general registers" }
+
+[[op]]
+op = "vec.rotr"
+ty = ["int8"]
+v2 = { class = "M", recipe = "movx x32; ror x16; mov x16", note = "per lane through general registers" }
+v3 = { class = "M", recipe = "movx x64; ror x32; mov x32", note = "per lane through general registers" }
+v4 = { class = "M", recipe = "movx x128; ror x64; mov x64", note = "per lane through general registers" }
+
+[[op]]
+op = "vec.rotr"
+ty = ["int16"]
+v2 = { class = "M", recipe = "movx x16; ror x8; mov x8", note = "per lane through general registers" }
+v3 = { class = "M", recipe = "movx x32; ror x16; mov x16", note = "per lane through general registers" }
+v4 = { class = "M", recipe = "movx x64; ror x32; mov x32", note = "per lane through general registers" }
+
+[[op]]
+op = "vec.rotr"
+ty = ["int32"]
+v2 = { class = "M", recipe = "movx x8; ror x4; mov x4", note = "per lane through general registers" }
+v3 = { class = "M", recipe = "movx x16; ror x8; mov x8", note = "per lane through general registers" }
+v4 = { class = "M", recipe = "movx x32; ror x16; mov x16", note = "per lane through general registers" }
+
+[[op]]
+op = "vec.rotr"
+ty = ["int64"]
+v2 = { class = "M", recipe = "mov x6; ror x2", note = "per lane through general registers" }
+v3 = { class = "M", recipe = "mov x12; ror x4", note = "per lane through general registers" }
+v4 = { class = "M", recipe = "mov x24; ror x8", note = "per lane through general registers" }
+
+[[op]]
+op = "vec.bswap"
+ty = ["int8"]
+v2 = { class = "N", recipe = "none" }
+v3 = { class = "N", recipe = "none" }
+v4 = { class = "N", recipe = "none" }
+
+[[op]]
+op = "vec.bswap"
+ty = ["int16"]
+v2 = { class = "N", recipe = "pshufb" }
+v3 = { class = "N", recipe = "vpshufb" }
+v4 = { class = "M", recipe = "movx x64; rol x32; mov x32", note = "per lane through general registers" }
+
+[[op]]
+op = "vec.bswap"
+ty = ["int32"]
+v2 = { class = "N", recipe = "pshufb" }
+v3 = { class = "N", recipe = "vpshufb" }
+v4 = { class = "M", recipe = "mov x48; bswap x16", note = "per lane through general registers" }
+
+[[op]]
+op = "vec.bswap"
+ty = ["int64"]
+v2 = { class = "N", recipe = "pshufb" }
+v3 = { class = "N", recipe = "vpshufb" }
+v4 = { class = "M", recipe = "mov x16; bswap x8", note = "per lane through general registers" }
+
+[[op]]
+op = "vec.reverse_bits"
+ty = ["int8"]
+v2 = { class = "M", recipe = "psrlw; pand x2; pshufb x2; psllw; por" }
+v3 = { class = "M", recipe = "vpsrlw; vpand x2; vpshufb x2; vpsllw; vpor" }
+v4 = { class = "M", recipe = "movx x128; bswap x64; mov x448; shr x256; and x384; shl x192; or x192", note = "per lane through general registers" }
+
+[[op]]
+op = "vec.reverse_bits"
+ty = ["int16"]
+v2 = { class = "M", recipe = "psrlw; pand x2; pshufb x2; psllw; por; pshufb" }
+v3 = { class = "M", recipe = "vpsrlw; vpand x2; vpshufb x2; vpsllw; vpor; vpshufb" }
+v4 = { class = "M", recipe = "movx x64; bswap x32; mov x224; shr x128; and x192; shl x96; or x96", note = "per lane through general registers" }
+
+[[op]]
+op = "vec.reverse_bits"
+ty = ["int32"]
+v2 = { class = "M", recipe = "psrlw; pand x2; pshufb x2; psllw; por; pshufb" }
+v3 = { class = "M", recipe = "vpsrlw; vpand x2; vpshufb x2; vpsllw; vpor; vpshufb" }
+v4 = { class = "M", recipe = "movx x32; bswap x16; mov x112; shr x64; and x96; shl x48; or x48", note = "per lane through general registers" }
+
+[[op]]
+op = "vec.reverse_bits"
+ty = ["int64"]
+v2 = { class = "M", recipe = "psrlw; pand x2; pshufb x2; psllw; por; pshufb" }
+v3 = { class = "M", recipe = "vpsrlw; vpand x2; vpshufb x2; vpsllw; vpor; vpshufb" }
+v4 = { class = "M", recipe = "mov x64; bswap x8; shr x24; and x48; shl x24; or x24", note = "per lane through general registers" }
+
 # widen and narrow
 
 [[op]]

@@ -753,6 +753,12 @@ impl asm.Asm {
         return self.simd_emit(0x0e20_0800 | arr.q() | (u << 29) | (arr.size() << 22) | (opcode << 12) | rr(vd, vn));
     }
 
+    // `rbit vd.T, vn.T`: reverses the bits of each byte (`8b`, `16b`).
+    pub fn vrbit(&mut self, arr: Arr, vd: asm.VReg, vn: asm.VReg) -> Result<(), asm.EncError> {
+        if !arr.has(B) { return Result.Err(asm.EncError.Invalid("rbit works on byte lanes")); }
+        return self.simd_emit(0x2e60_5800 | arr.q() | rr(vd, vn));
+    }
+
     fn simd_fp_misc(&mut self, u: u32, a: u32, opcode: u32, arr: Arr, vd: asm.VReg, vn: asm.VReg) -> Result<(), asm.EncError> {
         let sz = arr.fsz()?;
         return self.simd_emit(0x0e20_0800 | arr.q() | (u << 29) | (a << 23) | sz | (opcode << 12) | rr(vd, vn));

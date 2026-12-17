@@ -26,6 +26,7 @@ pub fn is_op(op: u16) -> bool {
     if op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR || op == tk.IR_T_SHL_DOT_WRAP { return true; }
     if op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR || op == tk.IR_T_KW_NOT { return true; }
     if op == tk.IR_T_KW_POPCOUNT || op == tk.IR_T_KW_CLZ || op == tk.IR_T_KW_CTZ || op == tk.IR_T_MUL_DOT_WIDE { return true; }
+    if op == tk.IR_T_KW_ROTL || op == tk.IR_T_KW_ROTR || op == tk.IR_T_KW_BSWAP || op == tk.IR_T_KW_REVERSE_BITS { return true; }
     if op == tk.IR_T_KW_EQ || op == tk.IR_T_KW_NE || op == tk.IR_T_KW_LT || op == tk.IR_T_KW_LE || op == tk.IR_T_KW_GT || op == tk.IR_T_KW_GE { return true; }
     if op == tk.IR_T_KW_SELECT || op == tk.IR_T_KW_MAKE || op == tk.IR_T_KW_GET || op == tk.IR_T_KW_SET { return true; }
     if op == tk.IR_T_ENUM_DOT_MAKE || op == tk.IR_T_ENUM_DOT_TAG || op == tk.IR_T_ENUM_DOT_GET { return true; }
@@ -449,6 +450,76 @@ fn count_op(g: &mut cg.Cg, op: u16, s: abi.Sc, a: cg.Opnd, v: u32) -> Result<(),
     cg.ck(g.a.logic_imm(inst.Logic.Orr, cg.W, t, ra, 1u64 << (bits as u64)))?;
     cg.ck(g.a.rbit(cg.W, t, t))?;
     return cg.ck(g.a.clz(cg.W, rd, t));
+}
+
+// `rotl rotr`: `ror` / `rorv`, which read the count modulo the register width; a left rotate is a
+// right one by the negated count. An 8- or 16-bit value is first repeated across the `w`
+// register, so rotating it by any count modulo 32 leaves the rotated value in the low bits.
+fn rotate(g: &mut cg.Cg, op: u16, s: abi.Sc, a: cg.Opnd, n: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+    let bits = s.bits();
+    let w = if bits == 64 then cg.X else cg.W;
+    let left = op == tk.IR_T_KW_ROTL;
+    let ra = g.use_g(a)?;
+    match g.int_const(n) {
+        Option.Some(c) => {
+            let m = (bits as u64) - 1;
+            let k = (if left then (0u64 -% c.lo) & m else c.lo & m) as% u32;
+            let rd = g.def_g(v)?;
+            if k == 0 { return cg.ck(g.a.mov(cg.X, rd, ra)); }
+            if bits >= 32 {
+                cg.ck(g.a.shift_imm(inst.Shift.Ror, w, rd, ra, k))?;
+            } else {
+                repeat_low(g, bits, rd, ra)?;
+                cg.ck(g.a.shift_imm(inst.Shift.Ror, cg.W, rd, rd, k))?;
+            }
+            return cast.norm(g, rd, s);
+        }
+        Option.None => {}
+    }
+    let rn = g.use_g(n)?;
+    let t = g.tmp_g()?;
+    if left {
+        cg.ck(g.a.neg(w, t, rn))?;
+    } else {
+        cg.ck(g.a.mov(w, t, rn))?;
+    }
+    let rd = g.def_g(v)?;
+    if bits >= 32 {
+        cg.ck(g.a.shift_reg(inst.Shift.Ror, w, rd, ra, t))?;
+    } else {
+        repeat_low(g, bits, rd, ra)?;
+        cg.ck(g.a.shift_reg(inst.Shift.Ror, cg.W, rd, rd, t))?;
+    }
+    return cast.norm(g, rd, s);
+}
+
+// rd = the low `bits` (8 or 16) bits of ra repeated across 32 bits.
+fn repeat_low(g: &mut cg.Cg, bits: u8, rd: asm.Reg, ra: asm.Reg) -> Result<(), cg.Fault> {
+    cg.ck(g.a.uxt(rd, ra, if bits == 8 then inst.Ext.B else inst.Ext.H))?;
+    if bits == 8 { cg.ck(g.a.logic_reg(inst.Logic.Orr, cg.W, rd, rd, rd, inst.Shift.Lsl, 8))?; }
+    return cg.ck(g.a.logic_reg(inst.Logic.Orr, cg.W, rd, rd, rd, inst.Shift.Lsl, 16));
+}
+
+// `bswap reverse_bits`: `rev` / `rev16` and `rbit`; a narrow value's reversed bits are shifted
+// down from the top of the `w` register.
+fn reorder(g: &mut cg.Cg, op: u16, s: abi.Sc, a: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+    let bits = s.bits();
+    let ra = g.use_g(a)?;
+    let rd = g.def_g(v)?;
+    if op == tk.IR_T_KW_BSWAP {
+        if bits == 64 { return cg.ck(g.a.rev(cg.X, rd, ra)); }
+        if bits == 8 { return cg.ck(g.a.mov(cg.X, rd, ra)); }
+        if bits == 32 {
+            cg.ck(g.a.rev(cg.W, rd, ra))?;
+        } else {
+            cg.ck(g.a.rev16(cg.W, rd, ra))?;
+        }
+        return cast.norm(g, rd, s);
+    }
+    if bits == 64 { return cg.ck(g.a.rbit(cg.X, rd, ra)); }
+    cg.ck(g.a.rbit(cg.W, rd, ra))?;
+    if bits < 32 { cg.ck(g.a.shift_imm(inst.Shift.Lsr, cg.W, rd, rd, 32u32 - (bits as u32)))?; }
+    return cast.norm(g, rd, s);
 }
 
 fn mul_wide(g: &mut cg.Cg, i: u32, a: cg.Opnd, bo: cg.Opnd) -> Result<(), cg.Fault> {
@@ -1252,6 +1323,19 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
         let v = res_of(g, i)?;
         let a0 = g.arg(args, 0)?;
         return count_op(g, op, s, a0, v);
+    }
+    if op == tk.IR_T_KW_ROTL || op == tk.IR_T_KW_ROTR {
+        let s = sc_of(g, ty)?;
+        let v = res_of(g, i)?;
+        let a0 = g.arg(args, 0)?;
+        let a1 = g.arg(args, 1)?;
+        return rotate(g, op, s, a0, a1, v);
+    }
+    if op == tk.IR_T_KW_BSWAP || op == tk.IR_T_KW_REVERSE_BITS {
+        let s = sc_of(g, ty)?;
+        let v = res_of(g, i)?;
+        let a0 = g.arg(args, 0)?;
+        return reorder(g, op, s, a0, v);
     }
     if op == tk.IR_T_MUL_DOT_WIDE {
         let a0 = g.arg(args, 0)?;

@@ -406,6 +406,8 @@ instructions; the trap kind is the matching panic kind (`Overflow`, `Bounds`, `D
 | `shl shr` † | `a amount` | amount ≥ bits traps `Overflow`; `shr` arithmetic iff signed. The front end gives the amount the left operand's type |
 | `and or xor`, `not` | `a b`, `a` | bitwise on ints, logical on `bool` |
 | `popcount clz ctz` | `a` | bit counts within the type's width; result type = operand type |
+| `rotl rotr` | `a amount` | rotate within the type's width; the amount has `a`'s type and is masked by bits-1 (the front end converts a method's `u32` count with `cast.wrap`) |
+| `bswap reverse_bits` | `a` | reverse the bytes (8-bit: unchanged) / the bits of the type's width |
 | `abs sqrt floor ceil round trunc` | `a` | `f32`/`f64` scalar float ops, IEEE (`abs` bit-exact, `round` ties to even; result type = operand type) |
 | `copysign min max min_num max_num` | `a b` | `f32`/`f64` scalar float ops (`copysign` bit-exact; `min`/`max` propagate NaN with `-0.0 < +0.0`; `min_num`/`max_num` treat any NaN as missing and yield quiet NaN if both are NaN) |
 | `fma` | `a b c` | `f32`/`f64` fused `a * b + c` with one rounding |
@@ -443,6 +445,7 @@ ops take the lane semantics of the scalar op; V = the vector result type, M = `m
 | `vec.mul_hi` | `a b` | int lanes: the high half of the exact double-width product, signed iff the lanes are; never traps |
 | `vec.div_lanes` † `vec.div_const` † | `a b` / `a K` | int division per lane (traps as scalar `div`); `K` a constant of the lane type |
 | `vec.and or xor andnot not abs_wrap popcount clz` | lanes | int lanes (`abs_wrap`: signed); `andnot` = `a & ~b` |
+| `vec.rotl rotr`, `vec.bswap reverse_bits` | `a amount`, `a` | int lanes, as the scalar ops; `amount` is V (each lane's count is its own lane) |
 | `vec.shl shr` † `vec.shl.wrap` | `a amount` | amount: V or an int; as scalar shifts |
 | `vec.eq ne lt le gt ge` | `a b` | result M |
 | `vec.reduce_add reduce_add_wrap reduce_min reduce_max reduce_and reduce_or` | `v` | lane type; tree: lane i with lane i+N/2 until one lane remains (`reduce_add`: float lanes; `reduce_add_wrap`: int lanes, wrapping) |

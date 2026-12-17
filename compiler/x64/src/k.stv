@@ -1211,6 +1211,12 @@ impl cg.Cg {
         if op == tk.IR_T_VEC_DOT_DIV_LANES {
             return self.v_div(op, self.karg(op, a, 0)?, self.karg(op, a, 1)?, rt, rv);
         }
+        if op == tk.IR_T_VEC_DOT_ROTL || op == tk.IR_T_VEC_DOT_ROTR {
+            return self.v_bits_lanes(op, self.karg(op, a, 0)?, self.karg(op, a, 1)?, rt, rv);
+        }
+        if op == tk.IR_T_VEC_DOT_BSWAP || op == tk.IR_T_VEC_DOT_REVERSE_BITS {
+            return self.v_bits_lanes(op, self.karg(op, a, 0)?, self.karg(op, a, 0)?, rt, rv);
+        }
         return self.kops_emit(op, a, ty, res);
     }
 }

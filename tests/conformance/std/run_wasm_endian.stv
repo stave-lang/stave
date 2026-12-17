@@ -1,0 +1,53 @@
+//~ STDOUT run_wasm_endian.stdout
+//~ EXIT 0
+//~ TARGET x86_64-linux
+//~ TARGET aarch64-linux
+// `std.endian`: array and slice forms, little- and big-endian, for `u16 u32 u64`, at aligned and
+// unaligned offsets, round trips through signed values, and the bytes outside a store left
+// unchanged. tools/ci-step/wasm-gate.sh builds this file for `wasm32+simd128` and runs it.
+import std.debug;
+import std.endian;
+import std.io;
+
+fn main() -> i32 {
+    let b2: [u8; 2] = [0x12, 0x34];
+    let b4: [u8; 4] = [0x12, 0x34, 0x56, 0x78];
+    let b8: [u8; 8] = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef];
+    debug.assert(endian.u16_from_le_bytes(b2) == 0x3412, "u16 le");
+    debug.assert(endian.u16_from_be_bytes(b2) == 0x1234, "u16 be");
+    debug.assert(endian.u32_from_le_bytes(b4) == 0x7856_3412, "u32 le");
+    debug.assert(endian.u32_from_be_bytes(b4) == 0x1234_5678, "u32 be");
+    debug.assert(endian.u64_from_le_bytes(b8) == 0xefcd_ab89_6745_2301, "u64 le");
+    debug.assert(endian.u64_from_be_bytes(b8) == 0x0123_4567_89ab_cdef, "u64 be");
+    let t8 = endian.u64_to_be_bytes(0x0123_4567_89ab_cdef);
+    let l8 = endian.u64_to_le_bytes(0x0123_4567_89ab_cdef);
+    for k in 0..8usize {
+        debug.assert(t8[k] == b8[k], "u64 to be");
+        debug.assert(l8[k] == b8[7 - k], "u64 to le");
+    }
+    let t4 = endian.u32_to_be_bytes(0x1234_5678);
+    let t2 = endian.u16_to_le_bytes(0x3412);
+    debug.assert(t4[0] == 0x12 && t4[3] == 0x78 && t2[0] == 0x12 && t2[1] == 0x34, "u32 u16 to bytes");
+    let n: i32 = -2;
+    debug.assert(endian.u32_from_be_bytes(endian.u32_to_be_bytes(n as% u32)) as% i32 == n, "i32 round trip");
+
+    let mut s = [0u8; 20];
+    for k in 0..20usize { s[k] = (k * 17 + 3) as% u8; }
+    let v = endian.load_u32_le(&s, 3);
+    debug.assert(v == (s[3] as u32) | ((s[4] as u32) << 8) | ((s[5] as u32) << 16) | ((s[6] as u32) << 24), "load u32 le at 3");
+    debug.assert(endian.load_u32_be(&s, 3) == v.bswap(), "load u32 be at 3");
+    debug.assert(endian.load_u64_be(&s, 11) == endian.load_u64_le(&s, 11).bswap(), "load u64 at 11");
+    debug.assert(endian.load_u16_be(&s, 18) == ((s[18] as u16) << 8) | (s[19] as u16), "load u16 be at the end");
+    endian.store_u64_be(&mut s, 5, 0x0123_4567_89ab_cdef);
+    endian.store_u16_le(&mut s, 1, 0xbeef);
+    endian.store_u32_be(&mut s, 15, 0xdead_beef);
+    debug.assert(s[0] == 3 && s[3] == 54 && s[4] == 71 && s[13] == 224 && s[14] == 241 && s[19] == 70, "bytes outside the stores");
+    debug.assert(s[1] == 0xef && s[2] == 0xbe, "store u16 le");
+    debug.assert(endian.load_u64_be(&s, 5) == 0x0123_4567_89ab_cdef && s[5] == 0x01 && s[12] == 0xef, "store u64 be");
+    debug.assert(endian.load_u32_le(&s, 15) == 0xefbe_adde, "store u32 be");
+    let p = endian.load_u64_le(&s, 5);
+    let q = endian.load_u32_be(&s, 15);
+    let r = endian.load_u16_be(&s, 1);
+    io.print(f"{p} {q} {r}\n");
+    return 0;
+}

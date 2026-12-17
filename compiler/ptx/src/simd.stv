@@ -1022,6 +1022,37 @@ fn emit_vec_unary(s: &mut cx.Cx, ins: usize, op: u16, ty: u32, res: u32, ol: usi
     }
 }
 
+// `vec.rotl rotr bswap reverse_bits`: lane by lane through the scalar sequences.
+fn emit_vec_bits(s: &mut cx.Cx, op: u16, ty: u32, res: u32, ol: usize) {
+    let (ok, sh) = shape_of(s, ty);
+    if !ok { return; }
+    if sh.is_float || sh.is_half {
+        s.fail("bit op on vector lanes that are not ints");
+        return;
+    }
+    let rot = op == tk.IR_T_VEC_DOT_ROTL || op == tk.IR_T_VEC_DOT_ROTR;
+    let dst_id = s.agg_local(res);
+    let (ok_a, a_id) = src_local_or_zero(s, ol);
+    if !ok_a || dst_id == cx.NONE { return; }
+    let mut b_id = cx.NONE;
+    if rot {
+        let (ok_b, bid) = src_local_or_zero(s, ol + 1);
+        if !ok_b { return; }
+        b_id = bid;
+    }
+    let kind: u8 = if op == tk.IR_T_VEC_DOT_ROTL then 0 else if op == tk.IR_T_VEC_DOT_ROTR then 1 else if op == tk.IR_T_VEC_DOT_BSWAP then 2 else 3;
+    let lc = lane_cls(sh);
+    let lrc = lane_rc(sh);
+    for j in 0..sh.k {
+        let off = (j as u64) * (sh.w as u64);
+        let ra = load_local_lane(s, a_id, off, lc, lrc);
+        let rb = if rot then load_local_lane(s, b_id, off, lc, lrc) else cx.NONE;
+        let rd = s.r.fresh(lrc);
+        s.bits_reg(kind, lc, lrc, rd, ra, rb);
+        store_local_lane(s, dst_id, off, lc, lrc, rd);
+    }
+}
+
 fn shift_amt_to_u32(s: &mut cx.Cx, ins: usize, amt_reg: u32, ac: vtypes.Cls, arc: u8, bits: u32, is_wrap: bool) -> u32 {
     if !is_wrap {
         let p_bad = s.r.fresh(regs.PRED);
@@ -2495,6 +2526,10 @@ pub fn select(s: &mut cx.Cx, i: usize) {
     }
     if op == tk.IR_T_VEC_DOT_SHL || op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP {
         emit_vec_shift(s, i, op, ty, res, ol);
+        return;
+    }
+    if op == tk.IR_T_VEC_DOT_ROTL || op == tk.IR_T_VEC_DOT_ROTR || op == tk.IR_T_VEC_DOT_BSWAP || op == tk.IR_T_VEC_DOT_REVERSE_BITS {
+        emit_vec_bits(s, op, ty, res, ol);
         return;
     }
     if op == tk.IR_T_VEC_DOT_EQ || op == tk.IR_T_VEC_DOT_NE || op == tk.IR_T_VEC_DOT_LT || op == tk.IR_T_VEC_DOT_LE || op == tk.IR_T_VEC_DOT_GT || op == tk.IR_T_VEC_DOT_GE {

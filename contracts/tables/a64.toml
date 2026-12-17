@@ -1048,6 +1048,68 @@ ty = ["int64"]
 neon = { class = "M", recipe = "umov x2; clz x2; ins x2", note = "no 64-bit lane clz: per lane through general registers" }
 sve = { class = "N", recipe = "clz" }
 
+# bit order
+
+[[op]]
+op = "vec.rotl"
+ty = ["int"]
+neon = { class = "M", recipe = "and; ushl; sub; ushl; orr", note = "the left count is the amount mod the width; ushl by it minus the width shifts right" }
+sve = { class = "M", recipe = "and; lsl; subr; lsr; orr" }
+
+[[op]]
+op = "vec.rotr"
+ty = ["int"]
+neon = { class = "M", recipe = "neg; and; ushl; sub; ushl; orr", note = "the left count is the amount mod the width; ushl by it minus the width shifts right" }
+sve = { class = "M", recipe = "and; lsr; subr; lsl; orr" }
+
+[[op]]
+op = "vec.bswap"
+ty = ["int8"]
+neon = { class = "N", recipe = "none" }
+sve = { class = "N", recipe = "none" }
+
+[[op]]
+op = "vec.bswap"
+ty = ["int16"]
+neon = { class = "N", recipe = "rev16" }
+sve = { class = "N", recipe = "revb" }
+
+[[op]]
+op = "vec.bswap"
+ty = ["int32"]
+neon = { class = "N", recipe = "rev32" }
+sve = { class = "N", recipe = "revb" }
+
+[[op]]
+op = "vec.bswap"
+ty = ["int64"]
+neon = { class = "N", recipe = "rev64" }
+sve = { class = "N", recipe = "revb" }
+
+[[op]]
+op = "vec.reverse_bits"
+ty = ["int8"]
+neon = { class = "N", recipe = "rbit" }
+sve = { class = "N", recipe = "rbit" }
+
+[[op]]
+op = "vec.reverse_bits"
+ty = ["int16"]
+neon = { class = "N", recipe = "rbit; rev16" }
+sve = { class = "N", recipe = "rbit" }
+
+[[op]]
+op = "vec.reverse_bits"
+ty = ["int32"]
+neon = { class = "N", recipe = "rbit; rev32" }
+sve = { class = "N", recipe = "rbit" }
+
+[[op]]
+op = "vec.reverse_bits"
+ty = ["int64"]
+neon = { class = "N", recipe = "rbit; rev64" }
+sve = { class = "N", recipe = "rbit" }
+
 # widen and narrow
 
 [[op]]

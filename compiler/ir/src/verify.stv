@@ -1121,6 +1121,16 @@ impl V {
             if vtypes.classify(m, ty).k != vtypes.K_INT { return self.fail_t(m, "bit count of ", ty); }
             return self.args1(m, ol, ty);
         }
+        if op == ir_text_terminals.IR_T_KW_BSWAP || op == ir_text_terminals.IR_T_KW_REVERSE_BITS {
+            if !self.arity(n, 1) || !self.res(ty) { return false; }
+            if vtypes.classify(m, ty).k != vtypes.K_INT { return self.fail_t(m, "bit reorder of ", ty); }
+            return self.args1(m, ol, ty);
+        }
+        if op == ir_text_terminals.IR_T_KW_ROTL || op == ir_text_terminals.IR_T_KW_ROTR {
+            if !self.arity(n, 2) || !self.res(ty) { return false; }
+            if vtypes.classify(m, ty).k != vtypes.K_INT { return self.fail_t(m, "rotate of ", ty); }
+            return self.args2(m, ol, ty);
+        }
         if op == ir_text_terminals.IR_T_MUL_DOT_WIDE {
             if !self.arity(n, 2) || !self.res(ty) { return false; }
             let xs = m.types.x(ty);
@@ -1756,11 +1766,17 @@ impl V {
             if !c.signed { return self.fail_t(m, "abs_wrap on unsigned lanes ", ty); }
             return self.args1(m, ol, ty);
         }
-        if op == ir_text_terminals.IR_T_VEC_DOT_POPCOUNT || op == ir_text_terminals.IR_T_VEC_DOT_CLZ || op == ir_text_terminals.IR_T_VEC_DOT_NOT || op == ir_text_terminals.IR_T_VEC_DOT_SCAN_ADD_WRAP {
+        if op == ir_text_terminals.IR_T_VEC_DOT_POPCOUNT || op == ir_text_terminals.IR_T_VEC_DOT_CLZ || op == ir_text_terminals.IR_T_VEC_DOT_NOT || op == ir_text_terminals.IR_T_VEC_DOT_SCAN_ADD_WRAP || op == ir_text_terminals.IR_T_VEC_DOT_BSWAP || op == ir_text_terminals.IR_T_VEC_DOT_REVERSE_BITS {
             if !self.arity(n, 1) || !self.res(ty) { return false; }
             let (ok, _, _) = self.int_lanes(m, ty);
             if !ok { return false; }
             return self.args1(m, ol, ty);
+        }
+        if op == ir_text_terminals.IR_T_VEC_DOT_ROTL || op == ir_text_terminals.IR_T_VEC_DOT_ROTR {
+            if !self.arity(n, 2) || !self.res(ty) { return false; }
+            let (ok, _, _) = self.int_lanes(m, ty);
+            if !ok { return false; }
+            return self.args2(m, ol, ty);
         }
         if op == ir_text_terminals.IR_T_VEC_DOT_SHL || op == ir_text_terminals.IR_T_VEC_DOT_SHR || op == ir_text_terminals.IR_T_VEC_DOT_SHL_DOT_WRAP {
             if !self.arity(n, 2) || !self.res(ty) { return false; }

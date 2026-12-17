@@ -25,6 +25,7 @@ const BL_PREFETCH: u8 = lw_chain_st.BL_PREFETCH;
 const BL_SOA: u8 = lw_chain_st.BL_SOA;
 const BL_FLOAT_OP: u8 = lw_chain_st.BL_FLOAT_OP;
 const BL_FLOAT_CLAMP: u8 = lw_chain_st.BL_FLOAT_CLAMP;
+const BL_ROTATE: u8 = lw_chain_st.BL_ROTATE;
 
 fn scalar_float_ir_op(name: &[u8]) -> (u16, u8) {
     if name.eq(mem.str_bytes("abs")) { return (irt.IR_T_KW_ABS, 0); }
@@ -162,6 +163,18 @@ impl lw.Lower {
             }
         } else if kind == BL_FLOAT_CLAMP {
             self.finish_float_clamp(x, tok, ty, op0, vs.as_slice());
+        } else if kind == BL_ROTATE {
+            if vs.len() < 1 {
+                self.internal(tok, "rotate");
+                self.never_value();
+            } else {
+                // the `u32` count in the operand's type: its low bits, all the op reads
+                let mut n = vs.as_slice()[0];
+                let u32t = self.t_int(false, types.W_32);
+                if ty != u32t { n = self.op1(irt.IR_T_CAST_DOT_WRAP, ty, n); }
+                let r = self.op2(op2, ty, op0, n);
+                self.value(r, ty);
+            }
         }
         if !self.going() { return; }
         self.pop_builtin(bid);
@@ -543,6 +556,38 @@ impl lw.Lower {
             let o = if name.eq(mem.str_bytes("popcount")) then irt.IR_T_KW_POPCOUNT else if name.eq(mem.str_bytes("clz")) then irt.IR_T_KW_CLZ else irt.IR_T_KW_CTZ;
             let r = self.op1(o, pty, a);
             self.value(r, pty);
+            return;
+        }
+        if name.eq(mem.str_bytes("bswap")) || name.eq(mem.str_bytes("reverse_bits")) {
+            let a = self.read(x, e);
+            self.pop_value();
+            if a == lw.NO {
+                self.never_value();
+                return;
+            }
+            let o = if name.eq(mem.str_bytes("bswap")) then irt.IR_T_KW_BSWAP else irt.IR_T_KW_REVERSE_BITS;
+            let r = self.op1(o, pty, a);
+            self.value(r, pty);
+            return;
+        }
+        if name.eq(mem.str_bytes("rotl")) || name.eq(mem.str_bytes("rotr")) {
+            if self.tab.tag_of(pty) != types.TK_INT {
+                self.internal(tok, "rotate");
+                return;
+            }
+            let a = self.read(x, e);
+            self.pop_value();
+            if a == lw.NO {
+                self.never_value();
+                return;
+            }
+            self.sig.clear();
+            let u32t = self.t_int(false, types.W_32);
+            self.sig.push(u32t);
+            let o = if name.eq(mem.str_bytes("rotl")) then irt.IR_T_KW_ROTL else irt.IR_T_KW_ROTR;
+            let bid = self.alloc_builtin(BL_ROTATE, tok, pty, a, 0, o);
+            self.frame3(lw_chain_st.OP_BUILTIN, NONE, bid as% u32, 0, 0);
+            self.push_args(args_node);
             return;
         }
         if self.tab.tag_of(pty) == types.TK_FLOAT && self.enter_scalar_float(x, e, pty, tok, name, args_node) { return; }

@@ -277,6 +277,9 @@ type, `bool`, or `char`; `bits` is R's width, 64 for `int s|u size` on every cur
   two's-complement `bits`-wide representations, read back in R.
 - `popcount clz ctz`: the count over the `bits`-wide representation of `x` (`clz` and `ctz` of 0
   are `bits`).
+- `rotl rotr`: the `bits`-wide representation of `x` rotated by `y mod bits` (the amount's
+  two's-complement bits masked by `bits - 1`), read back in R. `bswap reverse_bits`: its bytes
+  (`bits` 8: `x`) or its bits in reverse order, read back in R.
 - `eq ne lt le gt ge`: the comparison of the two mathematical values; the result is 1 or 0. Two
   int constants compare as integers: no position gives them a type, and none is needed.
 - `cast` with R an int type, `bool`, or `char`: `x`. `cast.wrap`, `cast.sat` with R an int type: `x`

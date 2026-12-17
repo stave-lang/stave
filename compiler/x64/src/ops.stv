@@ -29,6 +29,18 @@ const MAX64: i64 = 0x7fff_ffff_ffff_ffff;
 // Words of an aggregate `select` emitted straight-line; longer values use a counted loop.
 const SELECT_UNROLL: u32 = 64;
 
+// The swap steps of a bit reversal after `bswap`: shift and mask of each.
+const REV_SHIFTS: [u8; 3] = [4, 2, 1];
+const REV_MASKS: [u64; 3] = [0x0f0f_0f0f_0f0f_0f0f, 0x3333_3333_3333_3333, 0x5555_5555_5555_5555];
+
+// The operand size of an int of `bits` bits.
+pub fn size_of_bits(bits: u8) -> asm.Size {
+    if bits == 8 { return asm.Size.B; }
+    if bits == 16 { return asm.Size.W; }
+    if bits == 32 { return asm.Size.D; }
+    return asm.Size.Q;
+}
+
 fn int_min(t: arith.IntTy) -> i64 {
     return t.min().lo as% i64;
 }
@@ -627,6 +639,66 @@ impl cg.Cg {
             return Result.Err(cg.bad("not a bit count op"));
         }
         return self.bind_g(v, r);
+    }
+
+    // `rotl rotr`: `rol` / `ror` at the type's width, which reads the count modulo the width.
+    pub fn rotate(&mut self, op: u16, t: arith.IntTy, a: cg.Opnd, n: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        let sop = if op == tk.IR_T_KW_ROTL then inst.ShiftOp.Rol else inst.ShiftOp.Ror;
+        let sz = size_of_bits(t.bits);
+        match self.int_const(n) {
+            Option.Some(c) => {
+                let k = (c.lo & ((t.bits as u64) - 1)) as% u8;
+                let r = self.take_g(a)?;
+                if k != 0 {
+                    cg.ck(self.a.shift_ri(sop, sz, asm.Rm.R(r), k))?;
+                    self.norm(r, t)?;
+                }
+                return self.bind_g(v, r);
+            }
+            Option.None => {}
+        }
+        self.reserve_g(asm.RCX)?;
+        self.copy_to_g(n, asm.RCX)?;
+        let r = self.take_g(a)?;
+        cg.ck(self.a.shift_cl(sop, sz, asm.Rm.R(r)))?;
+        self.norm(r, t)?;
+        return self.bind_g(v, r);
+    }
+
+    // `bswap reverse_bits`.
+    pub fn reorder(&mut self, op: u16, t: arith.IntTy, a: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        let r = self.take_g(a)?;
+        self.reorder_g(op, t, r)?;
+        return self.bind_g(v, r);
+    }
+
+    // r = `bswap` / `reverse_bits` of the normalized int r of type t, normalized. Clobbers
+    // `cg.S0`, `cg.S1`.
+    pub fn reorder_g(&mut self, op: u16, t: arith.IntTy, r: asm.Gpr) -> Result<(), cg.Fault> {
+        if op == tk.IR_T_KW_BSWAP {
+            if t.bits == 8 { return Result.Ok(()); }
+            if t.bits == 16 {
+                cg.ck(self.a.shift_ri(inst.ShiftOp.Rol, asm.Size.W, asm.Rm.R(r), 8))?;
+            } else {
+                cg.ck(self.a.bswap(size_of_bits(t.bits), r))?;
+            }
+            return self.norm(r, t);
+        }
+        // the 64-bit reversal: bytes, then nibbles, bit pairs, and bits within each byte; the
+        // type's bits end at the top
+        cg.ck(self.a.bswap(asm.Size.Q, r))?;
+        for k in 0..3usize {
+            let sh = REV_SHIFTS[k];
+            self.a.mov_rr(asm.Size.Q, cg.S0, r);
+            cg.ck(self.a.shift_ri(inst.ShiftOp.Shr, asm.Size.Q, asm.Rm.R(cg.S0), sh))?;
+            cg.ck(self.a.mov_ri(asm.Size.Q, cg.S1, REV_MASKS[k] as% i64))?;
+            self.a.alu_rr(inst.AluOp.And, asm.Size.Q, cg.S0, cg.S1);
+            self.a.alu_rr(inst.AluOp.And, asm.Size.Q, r, cg.S1);
+            cg.ck(self.a.shift_ri(inst.ShiftOp.Shl, asm.Size.Q, asm.Rm.R(r), sh))?;
+            self.a.alu_rr(inst.AluOp.Or, asm.Size.Q, r, cg.S0);
+        }
+        if t.bits < 64 { cg.ck(self.a.shift_ri(inst.ShiftOp.Shr, asm.Size.Q, asm.Rm.R(r), 64 - t.bits))?; }
+        return self.norm(r, t);
     }
 
     pub fn mul_wide(&mut self, a: cg.Opnd, b: cg.Opnd, rt: u32, v: u32) -> Result<(), cg.Fault> {

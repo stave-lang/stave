@@ -20,6 +20,8 @@ import std.vec;
 static POPCOUNT_LUT: [u8; 16] = [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4];
 // Leading zeros of the nibbles 0..16 within 4 bits.
 static CLZ_LUT: [u8; 16] = [4, 3, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+// The nibbles 0..16 with their 4 bits reversed.
+static REV_LUT: [u8; 16] = [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15];
 static V_SMIN: [vex_ops.VBin; 3] = [vex_ops.VBin.Pminsb, vex_ops.VBin.Pminsw, vex_ops.VBin.Pminsd];
 static V_UMIN: [vex_ops.VBin; 3] = [vex_ops.VBin.Pminub, vex_ops.VBin.Pminuw, vex_ops.VBin.Pminud];
 static V_SMAX: [vex_ops.VBin; 3] = [vex_ops.VBin.Pmaxsb, vex_ops.VBin.Pmaxsw, vex_ops.VBin.Pmaxsd];
@@ -1079,6 +1081,66 @@ impl cg.Cg {
             self.sized_load(r, simd.lane(ma, k, sh.w)?, wb, t.signed)?;
             cg.ck(self.a.shift_cl(sop, asm.Size.Q, asm.Rm.R(r)))?;
             cg.ck(self.a.mov_mr(simd.size_of(sh.w), simd.lane(d, k, sh.w)?, r))?;
+        }
+        return Result.Ok(());
+    }
+
+    // `vec.bswap reverse_bits`: one `pshufb` reverses the bytes of each lane; `reverse_bits`
+    // first reverses the bits of each byte by two nibble lookups.
+    pub fn v_reorder(&mut self, op: u16, a: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let sh = self.vshape(rt)?;
+        let _ = self.vint(sh)?;
+        let wide = sh.wide();
+        let mut x = self.vget(a, sh.size)?;
+        if op == tk.IR_T_VEC_DOT_REVERSE_BITS {
+            let (lo, hi) = self.vnibbles(wide, x, &REV_LUT)?;
+            // a reversed low nibble is below 16: shifting the words by 4 keeps it in its byte
+            self.vsh(vex_ops.VShiftI.Psllw, wide, lo, 4)?;
+            self.vb(vex_ops.VBin.Por, wide, lo, hi)?;
+            x = lo;
+        }
+        if sh.w > 1 {
+            let mut tbl = [0u8; 16];
+            for i in 0..16usize {
+                let w = sh.w as usize;
+                tbl[i] = ((i / w) * w + (w - 1 - i % w)) as% u8;
+            }
+            self.vconst(cg.xs0(), wide, &tbl)?;
+            self.vb(vex_ops.VBin.Pshufb, wide, x, cg.xs0())?;
+        }
+        return self.vput(rv, x, sh.size);
+    }
+
+    // `vec.rotl rotr` (any mode), and `vec.bswap reverse_bits` in the AVX-512 mode: lane by lane
+    // on the home bytes in general registers; `amt` is read by the rotates only.
+    pub fn v_bits_lanes(&mut self, op: u16, a: cg.Opnd, amt: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let sh = self.vshape(rt)?;
+        let _ = self.vint(sh)?;
+        if op == tk.IR_T_VEC_DOT_BSWAP && sh.w == 1 { return self.v_copy(a, rt, rv); }
+        let rot = op == tk.IR_T_VEC_DOT_ROTL || op == tk.IR_T_VEC_DOT_ROTR;
+        let ma = self.vmem(a)?;
+        let mut mb = ma;
+        if rot {
+            mb = self.vmem(amt)?;
+            self.reserve_g(asm.RCX)?;
+        }
+        let r = self.alloc_g()?;
+        let d = self.def_mem(rv)?;
+        let wb = sh.w as% u8;
+        let sz = simd.size_of(sh.w);
+        let sop = if op == tk.IR_T_VEC_DOT_ROTL then inst.ShiftOp.Rol else inst.ShiftOp.Ror;
+        let sop1 = if op == tk.IR_T_VEC_DOT_BSWAP then tk.IR_T_KW_BSWAP else tk.IR_T_KW_REVERSE_BITS;
+        let lt = arith.IntTy.new((8 * sh.w) as% u8, false);
+        for k in 0..sh.n {
+            self.sized_load(r, simd.lane(ma, k, sh.w)?, wb, false)?;
+            if rot {
+                // `rol` / `ror` at the lane's width read the count modulo the width
+                self.sized_load(asm.RCX, simd.lane(mb, k, sh.w)?, wb, false)?;
+                cg.ck(self.a.shift_cl(sop, sz, asm.Rm.R(r)))?;
+            } else {
+                self.reorder_g(sop1, lt, r)?;
+            }
+            cg.ck(self.a.mov_mr(sz, simd.lane(d, k, sh.w)?, r))?;
         }
         return Result.Ok(());
     }
