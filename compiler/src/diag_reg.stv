@@ -1,7 +1,7 @@
-// The diagnostic registry as stage1 reads it: the tables of generated/diag_templates.stv copied
-// into columns once (a const is copied at each use, so the tables are read here and nowhere
-// else). Rows are in code order; `*_first` columns are row ranges of the next table, one entry
-// more than their rows.
+// The diagnostic registry as stage1 reads it: the record stream of generated/diag_templates.stv
+// decoded into columns once (a const is copied at each use, so the stream is read here and
+// nowhere else). Rows are in code order; `*_first` columns are row ranges of the next table, one
+// entry more than their rows.
 import generated.diag_templates;
 import prims.search;
 import std.debug;
@@ -35,11 +35,32 @@ impl Strs {
     }
 }
 
-fn strs(bytes: &[u8], off: &[u32]) -> Strs {
-    let mut s = Strs.new();
-    s.bytes.extend_from_slice(bytes);
-    s.off = column(off);
-    return s;
+// Reads the stream of generated/diag_templates.stv (layout in its header) front to back.
+fn byte(b: &[u8], pos: &mut usize) -> u8 {
+    let v = b[*pos];
+    *pos = *pos + 1;
+    return v;
+}
+
+fn flag(b: &[u8], pos: &mut usize) -> bool {
+    return byte(b, pos) != 0;
+}
+
+fn count(b: &[u8], pos: &mut usize) -> usize {
+    return byte(b, pos) as usize;
+}
+
+fn half(b: &[u8], pos: &mut usize) -> u16 {
+    let lo = byte(b, pos) as u16;
+    let hi = byte(b, pos) as u16;
+    return lo | (hi << 8);
+}
+
+fn text(b: &[u8], pos: &mut usize) -> &[u8] from b {
+    let n = half(b, pos) as usize;
+    let at = *pos;
+    *pos = at + n;
+    return &b[at..(at + n)];
 }
 
 pub fn column<T: Copy>(xs: &[T]) -> vec.Vec<T> {
@@ -48,10 +69,10 @@ pub fn column<T: Copy>(xs: &[T]) -> vec.Vec<T> {
     return v;
 }
 
-// Hole kinds (`HOLE_KIND`).
+// Hole kinds (a hole's `kind` in the registry stream).
 pub const KIND_SOURCE: u8 = 6;
 
-// Fix applicability (`SHAPE_FIX_APPLICABILITY`).
+// Fix applicability (a shape's fix applicability in the registry stream).
 pub const APPLICABILITY_PLACEHOLDER: u8 = 2;
 
 // What `explain` prints besides the shapes: the area and the rule of each code, whether it is
@@ -66,14 +87,21 @@ pub struct Explain {
 }
 
 impl Explain {
-    pub fn load() -> Explain {
+    fn empty() -> Explain {
         return Explain.{
-            area: strs(&diag_templates.DIAG_AREA, &diag_templates.DIAG_AREA_OFF),
-            rule: strs(&diag_templates.DIAG_RULE, &diag_templates.DIAG_RULE_OFF),
-            retired: column(&diag_templates.DIAG_RETIRED),
-            choice_first: column(&diag_templates.HOLE_CHOICE_FIRST),
-            choice_text: strs(&diag_templates.CHOICE_TEXT, &diag_templates.CHOICE_TEXT_OFF),
+            area: Strs.new(),
+            rule: Strs.new(),
+            retired: vec.Vec::<bool>.new(),
+            choice_first: vec.Vec::<u32>.new(),
+            choice_text: Strs.new(),
         };
+    }
+
+    pub fn load() -> Explain {
+        let mut ex = Explain.empty();
+        let mut reg = Registry.empty();
+        decode(&diag_templates.REGISTRY, &mut reg, &mut ex, true);
+        return ex;
     }
 }
 
@@ -101,29 +129,36 @@ pub struct Registry {
 }
 
 impl Registry {
-    pub fn load() -> Registry {
+    fn empty() -> Registry {
         return Registry.{
-            number: column(&diag_templates.DIAG_NUMBER),
-            code: strs(&diag_templates.DIAG_CODE, &diag_templates.DIAG_CODE_OFF),
-            severity: column(&diag_templates.DIAG_SEVERITY),
-            located: column(&diag_templates.DIAG_LOCATED),
-            hole_first: column(&diag_templates.DIAG_HOLE_FIRST),
-            shape_first: column(&diag_templates.DIAG_SHAPE_FIRST),
-            hole_name: strs(&diag_templates.HOLE_NAME, &diag_templates.HOLE_NAME_OFF),
-            hole_kind: column(&diag_templates.HOLE_KIND),
-            shape_case: strs(&diag_templates.SHAPE_CASE, &diag_templates.SHAPE_CASE_OFF),
-            shape_message: strs(&diag_templates.SHAPE_MESSAGE, &diag_templates.SHAPE_MESSAGE_OFF),
-            shape_has_fix: column(&diag_templates.SHAPE_HAS_FIX),
-            shape_fix: strs(&diag_templates.SHAPE_FIX, &diag_templates.SHAPE_FIX_OFF),
-            shape_applicability: column(&diag_templates.SHAPE_FIX_APPLICABILITY),
-            shape_help: strs(&diag_templates.SHAPE_HELP, &diag_templates.SHAPE_HELP_OFF),
-            label_first: column(&diag_templates.SHAPE_LABEL_FIRST),
-            label_at: strs(&diag_templates.LABEL_AT, &diag_templates.LABEL_AT_OFF),
-            label_text: strs(&diag_templates.LABEL_TEXT, &diag_templates.LABEL_TEXT_OFF),
-            edit_first: column(&diag_templates.SHAPE_EDIT_FIRST),
-            edit_at: strs(&diag_templates.EDIT_AT, &diag_templates.EDIT_AT_OFF),
-            edit_replacement: strs(&diag_templates.EDIT_REPLACEMENT, &diag_templates.EDIT_REPLACEMENT_OFF),
+            number: vec.Vec::<u16>.new(),
+            code: Strs.new(),
+            severity: vec.Vec::<u8>.new(),
+            located: vec.Vec::<bool>.new(),
+            hole_first: vec.Vec::<u32>.new(),
+            shape_first: vec.Vec::<u32>.new(),
+            hole_name: Strs.new(),
+            hole_kind: vec.Vec::<u8>.new(),
+            shape_case: Strs.new(),
+            shape_message: Strs.new(),
+            shape_has_fix: vec.Vec::<bool>.new(),
+            shape_fix: Strs.new(),
+            shape_applicability: vec.Vec::<u8>.new(),
+            shape_help: Strs.new(),
+            label_first: vec.Vec::<u32>.new(),
+            label_at: Strs.new(),
+            label_text: Strs.new(),
+            edit_first: vec.Vec::<u32>.new(),
+            edit_at: Strs.new(),
+            edit_replacement: Strs.new(),
         };
+    }
+
+    pub fn load() -> Registry {
+        let mut reg = Registry.empty();
+        let mut ex = Explain.empty();
+        decode(&diag_templates.REGISTRY, &mut reg, &mut ex, false);
+        return reg;
     }
 
     // Whether `number` is a code of the registry.
@@ -176,4 +211,59 @@ impl Registry {
         debug.assert(false, "diagnostic hole is not in the registry");
         return lo;
     }
+}
+
+// Decodes every record of the stream `b` (diag_templates.REGISTRY) into `reg`, and into `ex` too
+// when `explain` is set.
+fn decode(b: &[u8], reg: &mut Registry, ex: &mut Explain, explain: bool) {
+    reg.number = column(&diag_templates.DIAG_NUMBER);
+    let mut pos: usize = 0;
+    while pos < b.len() {
+        reg.severity.push(byte(b, &mut pos));
+        let retired = flag(b, &mut pos);
+        reg.located.push(flag(b, &mut pos));
+        reg.code.push(text(b, &mut pos));
+        let area = text(b, &mut pos);
+        let rule = text(b, &mut pos);
+        if explain {
+            ex.retired.push(retired);
+            ex.area.push(area);
+            ex.rule.push(rule);
+        }
+        reg.hole_first.push(reg.hole_kind.len() as% u32);
+        for _ in 0..count(b, &mut pos) {
+            reg.hole_name.push(text(b, &mut pos));
+            reg.hole_kind.push(byte(b, &mut pos));
+            let choices = count(b, &mut pos);
+            if explain { ex.choice_first.push(ex.choice_text.len() as% u32); }
+            for _ in 0..choices {
+                let c = text(b, &mut pos);
+                if explain { ex.choice_text.push(c); }
+            }
+        }
+        reg.shape_first.push(reg.shape_has_fix.len() as% u32);
+        for _ in 0..count(b, &mut pos) {
+            reg.shape_case.push(text(b, &mut pos));
+            reg.shape_message.push(text(b, &mut pos));
+            reg.shape_has_fix.push(flag(b, &mut pos));
+            reg.shape_applicability.push(byte(b, &mut pos));
+            reg.shape_fix.push(text(b, &mut pos));
+            reg.shape_help.push(text(b, &mut pos));
+            reg.label_first.push(reg.label_at.len() as% u32);
+            for _ in 0..count(b, &mut pos) {
+                reg.label_at.push(text(b, &mut pos));
+                reg.label_text.push(text(b, &mut pos));
+            }
+            reg.edit_first.push(reg.edit_at.len() as% u32);
+            for _ in 0..count(b, &mut pos) {
+                reg.edit_at.push(text(b, &mut pos));
+                reg.edit_replacement.push(text(b, &mut pos));
+            }
+        }
+    }
+    reg.hole_first.push(reg.hole_kind.len() as% u32);
+    reg.shape_first.push(reg.shape_has_fix.len() as% u32);
+    reg.label_first.push(reg.label_at.len() as% u32);
+    reg.edit_first.push(reg.edit_at.len() as% u32);
+    if explain { ex.choice_first.push(ex.choice_text.len() as% u32); }
 }
