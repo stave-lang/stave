@@ -185,8 +185,10 @@
 # STAVE_GOLDEN=off|write|check|measure (default: check):
 #   off: compares stage1 outputs/dumps against stage0 and enforces ratchets.
 #   write|check|measure: stage0-free golden mode recording/checking/measuring stage1 outputs under
-#     tests/golden/gate/ (exit.txt, effects.txt, a64-diags.txt, diags/*.txt); the dump hashes
-#     (dumps.sha) and phase byte counts (stats.txt) go to the manifest dir (golden-lib.sh).
+#     tests/golden/gate/ (exit.txt, effects.txt, a64-diags.txt, diags/*.txt, and dumps.keys,
+#     the root and dump kind of every dump hashed); the dump hashes (dumps.sha) and phase byte
+#     counts (stats.txt) go to the manifest dir (golden-lib.sh).
+# STAVE_GATE_TWICE=N (default 16): in check mode every N-th root runs twice (below); 0: none.
 # Internal: stage1-gate.sh --one N ROOT [TARGET] compares one root (run in parallel by xargs).
 set -eu
 CALLER="$PWD"
@@ -195,6 +197,12 @@ ROOT="$PWD"
 export ROOT
 STAVE_GOLDEN="${STAVE_GOLDEN:-check}"
 . "$ROOT/tools/ci-step/golden-lib.sh"
+case "${STAVE_GATE_TWICE:-16}" in
+  *[!0-9]* | 0?*)
+    echo "stage1-gate: STAVE_GATE_TWICE must be a non-negative integer, not \`$STAVE_GATE_TWICE\`" >&2
+    exit 2
+    ;;
+esac
 OUT="$ROOT/target/stage1-gate"
 PROFILE="${STAVE_GATE_PROFILE:-debug}"
 S0="$ROOT/target/$PROFILE/stave"
@@ -1039,6 +1047,7 @@ if [ "${1:-}" = "--one" ]; then
   d="$OUT/w/$2"
   one_n="$2"
   mkdir -p "$d"
+  rm -f "$d/golden.items-failed"
   for k in 0 1; do
     rm -f "$d/$k/tokens.txt" "$d/$k/items.txt" "$d/$k/ast.txt" "$d/$k/strings.txt" "$d/$k/names.txt" "$d/$k/sigs.txt" "$d/$k/kinds.txt" "$d/$k/types.txt" "$d/$k/mir.txt" "$d/$k/flow.txt" "$d/$k/borrow.txt" "$d/$k/lir.txt" "$d/$k/diags.txt" "$d/$k/stats.txt"
   done
@@ -1103,10 +1112,8 @@ if [ "${1:-}" = "--one" ]; then
         golden_manifest_add "$d/golden.dumps.sha" "${gkey}:${kind}" "$d/1/${kind}.txt"
       fi
     done
-    if ! golden_manifest_items "$d/golden.dumps.sha"; then
-      echo "FAIL golden-items on the dumps of $root${*:+ $*}"
-      exit 0
-    fi
+    # A failed split only costs the report its items: stderr says why, the merge warns.
+    golden_manifest_items "$d/golden.dumps.sha" || : > "$d/golden.items-failed"
     # The dumps have no golden to differ from, so in check mode every STAVE_GATE_TWICE-th root
     # (default 16, 0: none; never the stage1 package) is checked a second time: the same exit,
     # dumps, and diagnostics, or a DIFF line.
@@ -1394,13 +1401,16 @@ if [ "$STAVE_GOLDEN" != off ]; then
   : > "$GDIR/effects.txt"
   : > "$GDIR/a64-diags.txt"
   golden_manifest_init "$GDIR/dumps.sha.raw"
-  while read -r n _; do
+  while read -r n nroot; do
     d="$OUT/w/$n"
     [ -f "$d/golden.exit" ] && cat "$d/golden.exit" >> "$GDIR/exit.txt"
     [ -f "$d/golden.stats" ] && cat "$d/golden.stats" >> "$GDIR/stats.txt"
     [ -f "$d/golden.eff" ] && cat "$d/golden.eff" >> "$GDIR/effects.txt"
     [ -f "$d/golden.dumps.sha" ] && cat "$d/golden.dumps.sha" >> "$GDIR/dumps.sha.raw"
     [ -f "$d/golden.dumps.sha.items" ] && cat "$d/golden.dumps.sha.items" >> "$GDIR/dumps.sha.raw.items"
+    if [ -f "$d/golden.items-failed" ]; then
+      golden_warn "stage1-gate: no items for the dumps of $nroot: the split failed"
+    fi
     grp=$(cat "$d/golden.group")
     if [ ! -f "$GDIR/diags/${grp}.txt" ]; then
       printf '# diags %s\n' "$grp" > "$GDIR/diags/${grp}.txt"

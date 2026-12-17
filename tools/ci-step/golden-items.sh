@@ -627,7 +627,9 @@ BEGIN {
   for (i = 0; i < 16; i++) hx[substr("0123456789abcdef", i + 1, 1)] = i
   for (i = 32; i < 127; i++) chars = chars sprintf("%c", i)
 }
-FNR == 1 { fi++ }
+# fi is the argument index of the file being read: awk never reads an empty file, so it skips
+# past the empty context files.
+FNR == 1 { fi++; while (fi < ARGC && ARGV[fi] != FILENAME) fi++ }
 fmt == "ir" && fi == 1 { irctx(); next }
 fmt == "ir" { irline(); next }
 fmt == "objin" && fi == nfiles - 2 { havectx = 1; irctx(); next }

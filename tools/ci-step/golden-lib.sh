@@ -119,7 +119,7 @@ golden_manifest_init() {
   fi
   mkdir -p "$(dirname "$_golden_tmp")"
   : > "$_golden_tmp"
-  rm -rf "$_golden_tmp.items" "$_golden_tmp.queue" "$_golden_tmp.split"
+  rm -rf "$_golden_tmp.items" "$_golden_tmp.queue" "$_golden_tmp.split" "$_golden_tmp.keys"
 }
 
 # golden_manifest_add TMPFILE KEY FILE: appends a "KEY SHA256 BYTES" entry to TMPFILE.
@@ -181,35 +181,50 @@ golden_items_part() {
 
 # golden_manifest_items TMPFILE: splits the files golden_manifest_add queued for TMPFILE into
 # items, one job per CPU, appending them to TMPFILE.items. golden_manifest_finish calls it; a
-# caller that keeps TMPFILE for a later merge calls it while the files are still there. A failing
-# split fails the call: it is a tooling fault, not a hash difference.
+# caller that keeps TMPFILE for a later merge calls it while the files are still there. Items only
+# explain a hash change in the report, so a failing split (a tooling fault, or a dump that changed
+# after it was hashed) returns 1 with a message on stderr and leaves no TMPFILE.items: the caller
+# warns and goes on without those items. Nothing is printed on stdout.
 golden_manifest_items() {
   _golden_tmp="${1:-}"
   [ -f "$_golden_tmp.queue" ] || return 0
+  _golden_ifail=0
+  _golden_qd="$_golden_tmp.split"
   if [ ! -f "${ROOT:-}/tools/ci-step/golden-items.sh" ]; then
     printf 'golden_manifest_items: %s/tools/ci-step/golden-items.sh not found\n' "${ROOT:-}" >&2
-    return 1
+    _golden_ifail=1
+  elif ! { rm -rf "$_golden_qd" && mkdir -p "$_golden_qd"; }; then
+    _golden_ifail=1
+  else
+    _golden_jobs=$(nproc 2>/dev/null || echo 2)
+    LC_ALL=C awk -v n="$_golden_jobs" -v d="$_golden_qd" '{ print > (d "/q" ((NR - 1) % n)) }' "$_golden_tmp.queue" || _golden_ifail=1
   fi
-  _golden_jobs=$(nproc 2>/dev/null || echo 2)
-  _golden_qd="$_golden_tmp.split"
-  rm -rf "$_golden_qd"
-  mkdir -p "$_golden_qd"
-  LC_ALL=C awk -v n="$_golden_jobs" -v d="$_golden_qd" '{ print > (d "/q" ((NR - 1) % n)) }' "$_golden_tmp.queue"
-  _golden_pids=""
-  for _golden_q in "$_golden_qd"/q*; do
-    [ -f "$_golden_q" ] || continue
-    golden_items_part "$_golden_q" "$_golden_q.out" &
-    _golden_pids="$_golden_pids $!"
-  done
-  _golden_ifail=0
-  for _golden_p in $_golden_pids; do
-    wait "$_golden_p" || _golden_ifail=1
-  done
+  if [ "$_golden_ifail" = 0 ]; then
+    _golden_pids=""
+    for _golden_q in "$_golden_qd"/q*; do
+      [ -f "$_golden_q" ] || continue
+      golden_items_part "$_golden_q" "$_golden_q.out" &
+      _golden_pids="$_golden_pids $!"
+    done
+    for _golden_p in $_golden_pids; do
+      wait "$_golden_p" || _golden_ifail=1
+    done
+  fi
   if [ "$_golden_ifail" = 0 ]; then
     cat "$_golden_qd"/q*.out >> "$_golden_tmp.items" || _golden_ifail=1
   fi
   rm -rf "$_golden_qd" "$_golden_tmp.queue"
-  return "$_golden_ifail"
+  if [ "$_golden_ifail" != 0 ]; then
+    rm -f "$_golden_tmp.items"
+    return 1
+  fi
+}
+
+# golden_warn MESSAGE: prints MESSAGE as a warning on stderr, and as a GitHub Actions warning
+# annotation on stdout when run there.
+golden_warn() {
+  printf 'warning: %s\n' "$*" >&2
+  if [ "${GITHUB_ACTIONS:-}" = true ]; then printf '::warning::%s\n' "$*"; fi
 }
 
 # golden_manifest_dir: prints the directory hash manifests and other untracked artifacts go to:
@@ -223,15 +238,101 @@ golden_manifest_dir() {
   printf '%s\n' "$_golden_mdir"
 }
 
-# golden_manifest_finish GATE MANIFEST_REL TMPFILE: sorts entries into the manifest dir.
-# Hash manifests are not kept in git and are never compared here: every non-off mode writes
-# $(golden_manifest_dir)/GATE/MANIFEST_REL, and CI reports how it differs from main's. A copy
-# under tests/golden/ fails check mode so a stale one cannot pass for an oracle.
+# golden_keys_text MANIFEST DEPTH OUT: writes to OUT the keys of MANIFEST grouped, sorted (C
+# locale): one line
+# `PREFIX SUFFIX...` per prefix, PREFIX a key up to and including its DEPTH-th last `/` or `:`; a
+# key with fewer separators is a line of its own.
+golden_keys_text() {
+  LC_ALL=C awk -v n="$2" '
+    {
+      k = $1
+      p = length(k)
+      for (i = 0; i < n; i++) {
+        if (i > 0) p--
+        while (p > 0 && substr(k, p, 1) != "/" && substr(k, p, 1) != ":") p--
+        if (p <= 0) break
+      }
+      if (p <= 0) { print k; next }
+      pre = substr(k, 1, p)
+      g[pre] = g[pre] " " substr(k, p + 1)
+    }
+    END { for (pre in g) print pre g[pre] }
+  ' "$1" > "$3.raw" || return 1
+  LC_ALL=C sort "$3.raw" > "$3" || return 1
+  rm -f "$3.raw"
+}
+
+# golden_keys GATE KEYS_REL ACTUAL [PART ALL]: the key set of a hash manifest as a text golden,
+# tests/golden/GATE/KEYS_REL: write rewrites it, check fails on any difference, so an entry that
+# appears, vanishes, or turns into another kind (a refusal's `.err`) fails while its hash does
+# not. With PART and ALL (files of line prefixes), the run covers only the lines whose first word
+# is in PART: write replaces those and drops the lines whose first word is not in ALL; check
+# compares those and fails on a line whose first word is not in ALL.
+golden_keys() {
+  _golden_kpath="$ROOT/tests/golden/$1/$2"
+  _golden_kact="$3"
+  _golden_kpart="${4:-}"
+  _golden_kall="${5:-}"
+  _golden_ksel='
+    FILENAME == pf { part[$1] = 1; next }
+    FILENAME == af { all[$1] = 1; next }
+    !($1 in all) { print > stale; next }
+    ($1 in part) == want'
+  case "$STAVE_GOLDEN" in
+    write)
+      mkdir -p "$(dirname "$_golden_kpath")" || return 1
+      if [ -n "$_golden_kpart" ]; then
+        : > "$_golden_kact.rest" || return 1
+        if [ -f "$_golden_kpath" ]; then
+          LC_ALL=C awk -v pf="$_golden_kpart" -v af="$_golden_kall" -v stale=/dev/null -v want=0 "$_golden_ksel" \
+            "$_golden_kpart" "$_golden_kall" "$_golden_kpath" > "$_golden_kact.rest" || return 1
+        fi
+        LC_ALL=C sort "$_golden_kact.rest" "$_golden_kact" > "$_golden_kpath" || return 1
+      else
+        cp "$_golden_kact" "$_golden_kpath" || return 1
+      fi
+      ;;
+    check)
+      if [ ! -f "$_golden_kpath" ]; then
+        printf 'golden_keys: missing golden %s/%s (%s); STAVE_GOLDEN=write makes it\n' "$1" "$2" "$_golden_kpath" >&2
+        return 1
+      fi
+      _golden_kwant="$_golden_kpath"
+      if [ -n "$_golden_kpart" ]; then
+        _golden_kwant="$_golden_kact.want"
+        : > "$_golden_kact.stale" || return 1
+        LC_ALL=C awk -v pf="$_golden_kpart" -v af="$_golden_kall" -v stale="$_golden_kact.stale" -v want=1 "$_golden_ksel" \
+          "$_golden_kpart" "$_golden_kall" "$_golden_kpath" > "$_golden_kwant" || return 1
+        if [ -s "$_golden_kact.stale" ]; then
+          printf 'golden_keys: %s/%s has lines of no corpus root; STAVE_GOLDEN=write drops them:\n' "$1" "$2" >&2
+          head -n 20 "$_golden_kact.stale" >&2
+          return 1
+        fi
+      fi
+      if ! cmp -s "$_golden_kwant" "$_golden_kact"; then
+        printf 'golden_keys: mismatch %s/%s: an entry appeared, vanished, or changed kind (a refusal is `.err`); if that is meant, STAVE_GOLDEN=write rewrites it\n' "$1" "$2" >&2
+        diff -u "$_golden_kwant" "$_golden_kact" | head -n 40 >&2 || true
+        return 1
+      fi
+      ;;
+  esac
+}
+
+# golden_manifest_finish GATE MANIFEST_REL TMPFILE [KEYS_REL [DEPTH [PART ALL]]]: sorts entries
+# into the manifest dir and checks their keys. Hash manifests are not kept in git and their hashes
+# are never compared here: every non-off mode writes $(golden_manifest_dir)/GATE/MANIFEST_REL,
+# and CI reports how it differs from main's. The key set is a text golden (golden_keys, keys
+# grouped by golden_keys_text with DEPTH, default 1) in tests/golden/GATE/KEYS_REL, default
+# MANIFEST_REL with `.sha` replaced by `.keys`; `-` has none, for a manifest whose keys the gate
+# checks itself. A copy of the manifest under tests/golden/ fails check mode so a stale one cannot
+# pass for an oracle.
 golden_manifest_finish() {
   golden_mode_check
   _golden_gate="${1:-}"
   _golden_rel="${2:-}"
   _golden_tmp="${3:-}"
+  _golden_krel="${4:-${_golden_rel%.sha}.keys}"
+  _golden_kdepth="${5:-1}"
   if [ -z "${ROOT:-}" ]; then
     printf 'golden_manifest_finish: ROOT is not set\n' >&2
     return 1
@@ -244,12 +345,24 @@ golden_manifest_finish() {
     return 0
   fi
   _golden_path="$(golden_manifest_dir)/$_golden_gate/$_golden_rel"
-  mkdir -p "$(dirname "$_golden_path")"
-  LC_ALL=C sort "$_golden_tmp" > "$_golden_path"
-  rm -f "$_golden_path.items"
-  golden_manifest_items "$_golden_tmp" || return 1
-  if [ -s "$_golden_tmp.items" ]; then
-    LC_ALL=C sort "$_golden_tmp.items" > "$_golden_path.items"
+  if ! mkdir -p "$(dirname "$_golden_path")" || ! LC_ALL=C sort "$_golden_tmp" > "$_golden_path" ||
+    ! rm -f "$_golden_path.items"; then
+    printf 'golden_manifest_finish: cannot write %s\n' "$_golden_path" >&2
+    return 1
+  fi
+  _golden_ffail=0
+  if [ "$_golden_krel" != - ] && [ "$STAVE_GOLDEN" != measure ]; then
+    if ! golden_keys_text "$_golden_path" "$_golden_kdepth" "$_golden_tmp.keys"; then
+      printf 'golden_manifest_finish: cannot list the keys of %s\n' "$_golden_path" >&2
+      return 1
+    fi
+    golden_keys "$_golden_gate" "$_golden_krel" "$_golden_tmp.keys" "${6:-}" "${7:-}" || _golden_ffail=1
+  fi
+  if ! golden_manifest_items "$_golden_tmp"; then
+    golden_warn "golden_manifest_finish: $_golden_gate/$_golden_rel has no item manifest: the split failed"
+  elif [ -s "$_golden_tmp.items" ] && ! LC_ALL=C sort "$_golden_tmp.items" > "$_golden_path.items"; then
+    rm -f "$_golden_path.items"
+    golden_warn "golden_manifest_finish: $_golden_gate/$_golden_rel has no item manifest: cannot write it"
   fi
   case "$STAVE_GOLDEN" in
     check)
@@ -273,6 +386,7 @@ golden_manifest_finish() {
       fi
       ;;
   esac
+  return "$_golden_ffail"
 }
 
 # golden_artifact GATE REL_PATH ACTUAL_FILE: a text output too volatile to review as a golden
@@ -295,8 +409,10 @@ golden_artifact() {
     return 0
   fi
   _golden_path="$(golden_manifest_dir)/$_golden_gate/$_golden_rel"
-  mkdir -p "$(dirname "$_golden_path")"
-  cp "$_golden_actual" "$_golden_path"
+  if ! mkdir -p "$(dirname "$_golden_path")" || ! cp "$_golden_actual" "$_golden_path"; then
+    printf 'golden_artifact: cannot write %s\n' "$_golden_path" >&2
+    return 1
+  fi
   case "$STAVE_GOLDEN" in
     check)
       if [ -e "$ROOT/tests/golden/$_golden_gate/$_golden_rel" ]; then
@@ -317,8 +433,30 @@ golden_artifact() {
   esac
 }
 
+# golden_hash_guard: fails when tests/golden/ holds a hash manifest, an item manifest, or the
+# phase byte counts (gate/stats.txt): they live in the manifest dir. A gate catches a stale copy
+# of only the manifests it writes; this covers every one, of every shard. Lists the files git
+# tracks, or in a tree without git every file.
+golden_hash_guard() {
+  if [ -z "${ROOT:-}" ]; then
+    printf 'golden_hash_guard: ROOT is not set\n' >&2
+    return 1
+  fi
+  if git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    _golden_hg=$(git -C "$ROOT" ls-files -- 'tests/golden/*.sha' 'tests/golden/*.items' tests/golden/gate/stats.txt) || return 1
+  else
+    _golden_hg=$(cd "$ROOT" && find tests/golden \( -name '*.sha' -o -name '*.items' -o -path tests/golden/gate/stats.txt \) -print) || return 1
+  fi
+  if [ -n "$_golden_hg" ]; then
+    printf 'golden_hash_guard: hash manifests live in the manifest dir (golden-lib.sh), not in tests/golden/; delete:\n%s\n' "$_golden_hg" >&2
+    return 1
+  fi
+  echo "golden_hash_guard: ok"
+}
+
 # golden_manifest_compare BASE_DIR HEAD_DIR: prints a markdown summary of how the manifest dir
-# HEAD_DIR differs from BASE_DIR (tools/ci-step/golden-compare.sh). Never fails on a difference.
+# HEAD_DIR differs from BASE_DIR (tools/ci-step/golden-compare.sh). Never fails on a difference;
+# returns 1 when the compare itself fails.
 golden_manifest_compare() {
   if [ $# -ne 2 ]; then
     printf 'golden_manifest_compare: usage: golden_manifest_compare BASE_DIR HEAD_DIR\n' >&2

@@ -101,7 +101,8 @@ else
     golden_manifest_add "$OUT/mutants.tmp" "$k.ir" "$f" || exit 1
     k=$((k + 1))
   done
-  if ! golden_manifest_finish irmut mutants.sha "$OUT/mutants.tmp"; then
+  # The keys are 0.ir .. MUTANTS-1.ir, each checked above: no key golden.
+  if ! golden_manifest_finish irmut mutants.sha "$OUT/mutants.tmp" -; then
     echo "stage1-irmut: FAILED" >&2
     exit 1
   fi

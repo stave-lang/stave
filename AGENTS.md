@@ -17,7 +17,8 @@ PTX for NVIDIA GPUs is designed. Goal: whole programs and the compiler itself ru
   `stave fmt --check` on them.
 - Goldens: `STAVE_GOLDEN=write` rewrites the text goldens in `tests/golden/`; `STAVE_BLESS=1` the
   known lists and baselines. Review the diff. Hash manifests are not in git: gates write them to
-  `target/golden-manifest/` and CI reports how they differ from main's without failing.
+  `target/golden-manifest/` and CI reports how they differ from main's without failing; their key
+  sets (`tests/golden/**/*.keys`) are text goldens.
 
 ## Comments
 
