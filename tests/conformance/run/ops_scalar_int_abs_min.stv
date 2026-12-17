@@ -1,0 +1,14 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Overflow at ops_scalar_int_abs_min.stv:6:"
+//~ STDERR-CONTAINS "in main.abs_of (thread 0)"
+// `abs` of a signed int's min traps with Overflow, as `-x` does; one above it does not.
+fn abs_of(x: i64) -> i64 {
+    return x.abs();
+}
+
+fn main() -> i32 {
+    let a = abs_of(-9223372036854775807);
+    if a != 9223372036854775807 { return 3; }
+    let b = abs_of(-9223372036854775807 - 1);
+    return b as% i32;
+}

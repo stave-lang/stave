@@ -50,7 +50,7 @@ Read whole file before writing Stave. Assume Rust **only** where this file is si
 
 Casts and overflow operators (outside the table: they contain `|`):
 - `as` lossless only: int to int of the same sign and no fewer bits, or unsigned to wider signed; `usize`/`isize` are `u64`/`i64` here (`i: usize`: `i as u32`, `i as i32`, `i as i64` are E0204, write `as%` or `as?`; `u32 as usize` is fine). `as%` wraps or truncates. `as|` saturates (float NaN → 0). `as?` returns `Option`. `as~` converts to a float type, rounding to nearest even (int→float, f64→f32, f32→f16 lanes). To its own type (bit copy): scalars, vectors, masks, refs, raw pointers only (else E0204).
-- `+% -% *% <<%` wrap. `+| -| *|` saturate. Compound forms: `+%= -%= *%= <<%= +|= -|= *|=`.
+- `+% -% *% <<%` wrap. `+| -| *|` saturate. Compound forms: `+%= -%= *%= <<%= +|= -|= *|=`. Int methods: `popcount clz ctz mul_hi mul_wide rotl(n) rotr(n) bswap reverse_bits min max abs clamp(lo, hi) div_ceil checked_add/sub/mul` (`None` where `+ - *` trap); rotate count `n: u32` is taken mod the width; signed `abs` of MIN and `div_ceil` trap as `-x`, `/`; `clamp` with lo > hi traps `Assert`.
 
 **Not in Stave** (write the right column):
 
@@ -68,7 +68,6 @@ Casts and overflow operators (outside the table: they contain `|`):
 | `pub(crate)`, struct update `..base`, `A = 1` discriminants | `pub`; write every field; undecided (§8) |
 | `b'a'`, `b".."`, `r".."` | the byte value (`97u8`); `"…"` with `\` escapes |
 | `i128`, `u128` (no such types) | multi-word math on `a.mul_wide(b) -> (hi, lo)` (i32/i64/u32/u64), `a.mul_hi(b)` (high half; any fixed-width int) |
-| `a.max(b)`, `x.abs()`, `x.sqrt()` on scalar ints / `f16` / `bf16` (E0208; `f32`/`f64` and vectors have them) | `if a > b then a else b`; scalar ints have `popcount clz ctz mul_hi mul_wide`, `rotl(n) rotr(n)` (`n: u32` mod the width), `bswap reverse_bits`; `f32`/`f64` have §4 float ops |
 
 Notes:
 - `unsafe("..") expr` is for value positions only. At statement start `unsafe` always opens a block: `unsafe("..") { *p = 1; }`, not `unsafe("..") *p = 1;`.

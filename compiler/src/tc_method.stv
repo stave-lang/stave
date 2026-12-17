@@ -631,7 +631,8 @@ impl tc_rows.Typeck {
     // none when that or an impl's answer is not decided, or when two packages' trait impls apply
     // (stage0 names the first of its impl lists): the check is open (`O_LOOKUP`); case
     // `dependency` when a trait impl of a package the caller sees but that takes no part in the
-    // call has it and applies at a level; `scalar-order` for `max` / `min` on an int or float;
+    // call has it and applies at a level; `scalar-order` for `max` / `min` on a float type
+    // without them (`f16`, `bf16`; the ints and `f32` / `f64` have them built in);
     // else the base.
     fn absent_call(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, recv: u32, seg: u32, n: u32) {
         let s = nm.tok_str.as_slice()[seg as usize];
@@ -696,7 +697,7 @@ impl tc_rows.Typeck {
         // c is the receiver's type with its references peeled
         let vt = sg.cx.tab.tag_of(c);
         let t = nm.tab.text(s as usize);
-        if (vt == types.TK_INT || vt == types.TK_FLOAT) && (t.eq(mem.str_bytes("max")) || t.eq(mem.str_bytes("min"))) {
+        if vt == types.TK_FLOAT && (t.eq(mem.str_bytes("max")) || t.eq(mem.str_bytes("min"))) {
             self.report_span(208, tc_rows.C_SCALAR_ORDER, seg, seg, n, recv, NONE, NONE);
             return;
         }

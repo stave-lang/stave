@@ -1,8 +1,8 @@
 //~ CHECK-ONLY
 // E0208 for a member no lookup finds, in every expression position: a field read, written, or
 // borrowed; a method call on a struct, enum, tuple, scalar, vector, slice, or generic param's
-// value; an element past a tuple; a method without `self` called on a value; `max` of a scalar
-// (case `scalar-order`); a type-relative call and value; a struct literal's field; a field step
+// value; an element past a tuple; a method without `self` called on a value; `abs` of an
+// unsigned int; a type-relative call and value; a struct literal's field; a field step
 // of an f-string hole. A step after one is of the error type: nothing more is reported along the
 // chain.
 struct S {
@@ -57,7 +57,7 @@ fn methods(s: S, e: E, t: (u32, u32), x: u32, xs: &[u32]) -> u32 {
     let h = s.get().nofield; //~ ERROR E0208
     let i = s.mk(1); //~ ERROR E0208
     let j = true.one(); //~ ERROR E0208
-    return x.max(x); //~ ERROR E0208
+    return x.abs(); //~ ERROR E0208
 }
 
 fn vector(v: f32x4) -> u32 {

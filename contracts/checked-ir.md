@@ -403,6 +403,7 @@ instructions; the trap kind is the matching panic kind (`Overflow`, `Bounds`, `D
 | `neg` † | `a` | signed int: `-MIN` traps `Overflow`; float: sign flip |
 | `add.wrap sub.wrap mul.wrap shl.wrap` | `a b` | `+% -% *% <<%` (`shl.wrap` masks the amount by bits-1) |
 | `add.sat sub.sat mul.sat` | `a b` | `+\| -\| *\|` |
+| `checked_add checked_sub checked_mul` | `a b` | ints: the `Option<T>` instance of the operand type T (`T.checked_add` ..): `Some` of the exact result when T holds it, else `None`; never traps |
 | `shl shr` † | `a amount` | amount ≥ bits traps `Overflow`; `shr` arithmetic iff signed. The front end gives the amount the left operand's type |
 | `and or xor`, `not` | `a b`, `a` | bitwise on ints, logical on `bool` |
 | `popcount clz ctz` | `a` | bit counts within the type's width; result type = operand type |

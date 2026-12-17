@@ -1,0 +1,12 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Overflow at ops_scalar_int_div_ceil_overflow.stv:6:"
+//~ STDERR-CONTAINS "in main.up (thread 0)"
+// A signed `div_ceil` of the min by -1 traps with Overflow, as `/` does.
+fn up(a: i8, b: i8) -> i8 {
+    return a.div_ceil(b);
+}
+
+fn main() -> i32 {
+    let r = up(-128, -1);
+    return r as i32;
+}

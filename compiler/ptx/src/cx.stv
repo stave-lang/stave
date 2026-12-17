@@ -65,6 +65,9 @@ pub view struct Cx {
     pub has_mixed: bool,
     pub str_used: vec.Vec<bool>,
     pub walk: layout.MaskWalk,
+    // While a checked op (`checked_add` ..) is lowered: the predicate register its overflow tests
+    // are or-ed into in place of a branch to the failure stub; NONE otherwise.
+    pub ovf_acc: u32,
 }
 
 impl Cx {

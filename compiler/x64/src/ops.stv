@@ -496,6 +496,83 @@ impl cg.Cg {
         return self.bind_g(v, asm.RAX);
     }
 
+    // `checked_add checked_sub checked_mul` of a and b into the `Option` value v of type rt: the
+    // operation and overflow test of the trapping op, whose jump goes to the `None` store.
+    pub fn checked_arith(&mut self, op: u16, a: cg.Opnd, b: cg.Opnd, rt: u32, v: u32) -> Result<(), cg.Fault> {
+        let (none, some, pty) = self.option_shape(rt)?;
+        let mut t = arith.IntTy.new(64, false);
+        let mut is_int = false;
+        match self.sk(pty) {
+            Option.Some(k) => {
+                match k {
+                    cg.Sk.Int(it) => {
+                        t = it;
+                        is_int = true;
+                    }
+                    _ => {}
+                }
+            }
+            Option.None => {}
+        }
+        if !is_int { return Result.Err(cg.bad("checked op payload must be an int")); }
+        let lnone = self.a.new_label();
+        let lend = self.a.new_label();
+        let mul = op == tk.IR_T_KW_CHECKED_MUL;
+        // Every register is taken before the first branch (the cache must agree on all paths).
+        let mut r = asm.RAX;
+        if mul && t.bits == 64 && !t.signed {
+            self.reserve_g(asm.RAX)?;
+            self.reserve_g(asm.RDX)?;
+            let br = self.read_g(b)?;
+            self.copy_to_g(a, asm.RAX)?;
+            let (d, off, _) = self.option_home(rt, some, v)?;
+            cg.ck(self.a.unary(inst.UnaryOp.Mul, asm.Size.Q, asm.Rm.R(br)))?;
+            cg.ck(self.a.jcc(asm.Cond.O, lnone))?;
+            return self.checked_store(d, off, r, t, some, none, lnone, lend);
+        }
+        let bo = self.read_gi(b)?;
+        r = self.take_g(a)?;
+        let (d, off, _) = self.option_home(rt, some, v)?;
+        if mul {
+            if t.signed && t.bits >= 32 {
+                self.imul_gi(if t.bits == 64 then asm.Size.Q else asm.Size.D, r, bo)?;
+                cg.ck(self.a.jcc(asm.Cond.O, lnone))?;
+            } else {
+                // |a|, |b| < 2^32: the 64-bit product is exact (as unsigned for u32)
+                self.imul_gi(asm.Size.Q, r, bo)?;
+                self.fits_jump(r, t, lnone)?;
+            }
+        } else {
+            let aop = if op == tk.IR_T_KW_CHECKED_ADD then inst.AluOp.Add else inst.AluOp.Sub;
+            if t.bits >= 32 {
+                self.alu_gi(aop, if t.bits == 64 then asm.Size.Q else asm.Size.D, r, bo)?;
+                cg.ck(self.a.jcc(if t.signed then asm.Cond.O else asm.Cond.B, lnone))?;
+            } else {
+                self.alu_gi(aop, asm.Size.Q, r, bo)?;
+                self.fits_jump(r, t, lnone)?;
+            }
+        }
+        return self.checked_store(d, off, r, t, some, none, lnone, lend);
+    }
+
+    // Jumps to l unless `r` is a normalized value of `t`.
+    fn fits_jump(&mut self, r: asm.Gpr, t: arith.IntTy, l: asm.Label) -> Result<(), cg.Fault> {
+        self.norm_into(cg.S0, r, t)?;
+        self.a.alu_rr(inst.AluOp.Cmp, asm.Size.Q, cg.S0, r);
+        return cg.ck(self.a.jcc(asm.Cond.Ne, l));
+    }
+
+    // The `Some(r)` store of a checked op at its home d (payload at off), then the `None` store
+    // at lnone.
+    fn checked_store(&mut self, d: asm.Mem, off: i64, r: asm.Gpr, t: arith.IntTy, some: u32, none: u32, lnone: asm.Label, lend: asm.Label) -> Result<(), cg.Fault> {
+        cg.ck(self.a.mov_mr(cg.size_of_bytes(t.bits / 8), cg.disp(d, off)?, r))?;
+        self.store_imm(d, 4, some as i64)?;
+        cg.ck(self.a.jmp(lend))?;
+        cg.ck(self.a.bind(lnone))?;
+        self.store_imm(d, 4, none as i64)?;
+        return cg.ck(self.a.bind(lend));
+    }
+
     // `div rem` on ints.
     pub fn int_divrem(&mut self, op: u16, t: arith.IntTy, a: cg.Opnd, b: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
         if op != tk.IR_T_KW_DIV && op != tk.IR_T_KW_REM { return Result.Err(cg.bad("not a div or rem op")); }

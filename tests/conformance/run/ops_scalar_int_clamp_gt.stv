@@ -1,0 +1,12 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Assert at ops_scalar_int_clamp_gt.stv:6:"
+//~ STDERR-CONTAINS "in main.bad_clamp (thread 0)"
+// An int `clamp(lo, hi)` traps with Assert when `lo > hi`, as the float one does.
+fn bad_clamp(x: u16, lo: u16, hi: u16) -> u16 {
+    return x.clamp(lo, hi);
+}
+
+fn main() -> i32 {
+    let r = bad_clamp(1, 5, 2);
+    return r as i32;
+}

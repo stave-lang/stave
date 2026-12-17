@@ -392,7 +392,7 @@ fn helps(d: &diag.Diags) -> vec.Vec<u8> {
     return out;
 }
 
-const HELP: &str = "struct S { a: u32 }\nimpl S {\n    fn get(&self) -> u8 { return 1; }\n    fn one(&self, x: u32) -> u32 { return x; }\n}\nfn mk() -> u8 { return 1; }\nfn pair() -> (u32, u32) { return (1, 2); }\nfn mks() -> S { return S.{ a: 1 }; }\nfn t(s: &S, a: u32, b: u32) {\n    let c: u32 = mk();\n    let d: u32 = (s.get());\n    let e = s.one(1, 2);\n    let (f, g) = mk();\n    let h = mks().nope;\n    let i: u32 = a.max(b);\n    let j = s.nope();\n}\nfn main() {}\n";
+const HELP: &str = "struct S { a: u32 }\nimpl S {\n    fn get(&self) -> u8 { return 1; }\n    fn one(&self, x: u32) -> u32 { return x; }\n}\nfn mk() -> u8 { return 1; }\nfn pair() -> (u32, u32) { return (1, 2); }\nfn mks() -> S { return S.{ a: 1 }; }\nfn t(s: &S, a: f16, b: f16) {\n    let c: u32 = mk();\n    let d: u32 = (s.get());\n    let e = s.one(1, 2);\n    let (f, g) = mk();\n    let h = mks().nope;\n    let i: f16 = a.max(b);\n    let j = s.nope();\n}\nfn main() {}\n";
 
 test fn help_shows_the_declaration_of_the_call() {
     let (d, _) = check(HELP);
@@ -402,7 +402,7 @@ test fn help_shows_the_declaration_of_the_call() {
     debug.assert(test_kit.has(hs, "`main.S.get` is declared `fn get(&self) -> u8`\n"), "a method named after its self type, a call in parentheses");
     debug.assert(test_kit.has(hs, "`main.S.one` is declared `fn one(&self, x: u32) -> u32`\n"), "a miscounted call");
     debug.assert(test_kit.has(hs, "`main.mks` is declared `fn mks() -> S`\n"), "a member of a call's result");
-    debug.assert(test_kit.has(hs, "scalars have no `max`: write `if a > b then a else b`, in parentheses where it is an operand\n"), "`max` on a scalar");
+    debug.assert(test_kit.has(hs, "`f16` has no `max`: write `if a > b then a else b`, in parentheses where it is an operand\n"), "`max` on a float type without it");
     debug.assert(occurrences(hs, "\n") == 6, "a method that is not found on a local has none");
 }
 
@@ -627,9 +627,9 @@ test fn pattern_step_names_a_method_or_a_reserved_name() {
 
 // A member no impl, built-in, field, or element supplies is E0208 at its name, in every position
 // a lookup of the checker decides: a field read, a method call (also one without `self`, and
-// `max` on an int), an element, a type-relative call and value, a struct literal's field name.
+// `max` on an `f16`), an element, a type-relative call and value, a struct literal's field name.
 test fn absent_member_is_e0208() {
-    let (d, tc) = check("struct S {\n    a: u32,\n}\nenum E {\n    A,\n}\nimpl S {\n    fn mk(a: u32) -> S {\n        return S.{ a: a };\n    }\n}\nfn main() {\n    let s = S.{ a: 1 };\n    let t: (u32, u32) = (1, 2);\n    let x: u32 = 1;\n    let a = s.nofield;\n    let b = s.nomethod(5);\n    let c = t.5;\n    let e = x.nope();\n    let f = u32.nope2(x);\n    let g = s.mk(1);\n    let h = x.max(x);\n    let i = E.A.nofield2;\n    let j = u32.nope3;\n    let k = S.{ a: 1, b: 2 };\n    let l = s.nofield.deeper.nomethod();\n}\n");
+    let (d, tc) = check("struct S {\n    a: u32,\n}\nenum E {\n    A,\n}\nimpl S {\n    fn mk(a: u32) -> S {\n        return S.{ a: a };\n    }\n}\nfn main() {\n    let s = S.{ a: 1 };\n    let t: (u32, u32) = (1, 2);\n    let x: u32 = 1;\n    let y: f16 = 1.0;\n    let a = s.nofield;\n    let b = s.nomethod(5);\n    let c = t.5;\n    let e = x.nope();\n    let f = u32.nope2(x);\n    let g = s.mk(1);\n    let h = y.max(y);\n    let i = E.A.nofield2;\n    let j = u32.nope3;\n    let k = S.{ a: 1, b: 2 };\n    let l = s.nofield.deeper.nomethod();\n}\n");
     let m = messages(&d);
     let ms = m.as_slice();
     debug.assert(d.len() == 11, "one report per absent member, none after one");
@@ -639,7 +639,7 @@ test fn absent_member_is_e0208() {
     debug.assert(test_kit.has(ms, "no method or field `nope` on type `u32`\n"), "a method of a scalar");
     debug.assert(test_kit.has(ms, "no method or field `nope2` on type `u32`\n"), "a type-relative call");
     debug.assert(test_kit.has(ms, "no method or field `mk` on type `S`\n"), "a method without `self` called on a value");
-    debug.assert(test_kit.has(ms, "no method or field `max` on type `u32`\n"), "`max` of a scalar");
+    debug.assert(test_kit.has(ms, "no method or field `max` on type `f16`\n"), "`max` of a float type without it");
     debug.assert(test_kit.has(ms, "no method or field `nofield2` on type `E`\n"), "a field of a unit variant's value");
     debug.assert(test_kit.has(ms, "no method or field `nope3` on type `u32`\n"), "a type-relative value");
     debug.assert(test_kit.has(ms, "no method or field `b` on type `S`\n"), "a struct literal's field");
@@ -647,7 +647,7 @@ test fn absent_member_is_e0208() {
     for k in 0..tc.dg.len() {
         if tc.dg.code.as_slice()[k] == 208 && tc.dg.case.as_slice()[k] == tc_rows.C_SCALAR_ORDER { n = n + 1; }
     }
-    debug.assert(n == 1, "`max` of an int is case `scalar-order`");
+    debug.assert(n == 1, "`max` of an `f16` is case `scalar-order`");
 }
 
 // A call of another count of arguments is E0201 `arity` in every form: a fn or a method called

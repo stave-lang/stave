@@ -1077,6 +1077,13 @@ impl V {
             if vtypes.classify(m, ty).k != vtypes.K_INT { return self.fail_t(m, "int op on ", ty); }
             return self.args2(m, ol, ty);
         }
+        if op == ir_text_terminals.IR_T_KW_CHECKED_ADD || op == ir_text_terminals.IR_T_KW_CHECKED_SUB || op == ir_text_terminals.IR_T_KW_CHECKED_MUL {
+            if !self.arity(n, 2) || !self.res(ty) { return false; }
+            let p = vtypes.option_payload(m, self.sh.as_slice(), ty);
+            if p == NONE { return self.fail("checked op result must be an Option"); }
+            if vtypes.classify(m, p).k != vtypes.K_INT { return self.fail_t(m, "checked op on ", p); }
+            return self.args2(m, ol, p);
+        }
         if op == ir_text_terminals.IR_T_KW_NEG {
             if !self.arity(n, 1) || !self.res(ty) { return false; }
             let c = vtypes.classify(m, ty);

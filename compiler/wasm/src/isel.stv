@@ -1754,6 +1754,10 @@ fn select_body(cx: &mut Cx, i: usize) {
         cx.store_result(res);
         return;
     }
+    if op == tk.IR_T_KW_CHECKED_ADD || op == tk.IR_T_KW_CHECKED_SUB || op == tk.IR_T_KW_CHECKED_MUL {
+        emit_checked_option(cx, op, ty, res, ol);
+        return;
+    }
     if op == tk.IR_T_KW_EQ || op == tk.IR_T_KW_NE || op == tk.IR_T_KW_LT || op == tk.IR_T_KW_LE || op == tk.IR_T_KW_GT || op == tk.IR_T_KW_GE {
         emit_compare(cx, op, res, ol);
         return;
@@ -2401,6 +2405,184 @@ pub fn emit_i64_checked_or_sat_vals(cx: &mut Cx, kind: u8, signed: bool, trap_ov
     }
     cx.end_block();
     cx.local_get(sr);
+}
+
+// `checked_add checked_sub checked_mul` into the `Option` home of res (type rt): the overflow
+// tests of the trapping ops (`emit_checked_i32_vals`, `emit_i64_checked_or_sat_vals`) as a flag
+// that picks the tag.
+fn emit_checked_option(cx: &mut Cx, op: u16, rt: u32, res: u32, ol: usize) {
+    let (ok_enum, vars) = vtypes.enum_variants(cx.m, cx.env.shape_rows, rt);
+    if !ok_enum || vars.len() != 2 {
+        cx.fail("checked op: expected Option enum");
+        return;
+    }
+    let vf0 = cx.m.var_fields.row(vars[0] as usize);
+    let vf1 = cx.m.var_fields.row(vars[1] as usize);
+    let none_var: u32 = if vf0.len() == 0 then 0 else 1;
+    let some_var: u32 = 1 - none_var;
+    let pty = if vf0.len() == 1 then vf0[0] else vf1[0];
+    let c = vtypes.classify(cx.m, pty);
+    if c.k != vtypes.K_INT {
+        cx.fail("checked op: int payload expected");
+        return;
+    }
+    let pay_opt = cx.l.variant_offs(rt, some_var);
+    if pay_opt.is_none() {
+        cx.fail("checked op: missing payload offset");
+        return;
+    }
+    let pay_off = pay_opt.unwrap()[0] as% u32;
+    let dst_off = cx.frame_off.as_slice()[res as usize];
+    let size = cx.l.size(rt) as% u32;
+    cx.push_frame_addr32(dst_off);
+    cx.i32_const(0);
+    cx.i32_const(size as% i32);
+    cx.emit_memory_fill();
+    cx.push_frame_addr32(dst_off);
+    cx.i32_const(none_var as% i32);
+    cx.memarg(OP_I32_STORE, 2, 0);
+    let kind: u8 = if op == tk.IR_T_KW_CHECKED_ADD then 0 else if op == tk.IR_T_KW_CHECKED_SUB then 1 else 2;
+    let is64 = c.bits == 64;
+    let sa = if is64 then cx.scratch_i64() else cx.scratch_i32();
+    let sb = if is64 then cx.scratch_i64() else cx.scratch_i32();
+    let sr = if is64 then cx.scratch_i64() else cx.scratch_i32();
+    cx.push_scalar(ol, pty);
+    cx.local_set(sa);
+    cx.push_scalar(ol + 1, pty);
+    cx.local_set(sb);
+    if is64 {
+        emit_i64_overflow(cx, kind, c.signed, sa, sb, sr);
+    } else {
+        emit_i32_overflow(cx, kind, c.bits, c.signed, sa, sb, sr);
+    }
+    cx.op(OP_I32_EQZ);
+    cx.begin_block(OP_IF);
+    cx.push_frame_addr32(dst_off);
+    cx.i32_const(some_var as% i32);
+    cx.memarg(OP_I32_STORE, 2, 0);
+    cx.push_frame_addr32(dst_off + pay_off);
+    cx.local_get(sr);
+    if is64 {
+        cx.memarg(OP_I64_STORE, 3, 0);
+    } else if c.bits == 8 {
+        cx.memarg(OP_I32_STORE8, 0, 0);
+    } else if c.bits == 16 {
+        cx.memarg(OP_I32_STORE16, 1, 0);
+    } else {
+        cx.memarg(OP_I32_STORE, 2, 0);
+    }
+    cx.end_block();
+}
+
+// sr = the wrapped add (kind 0), sub (1), or mul (2) of the int locals sa, sb of `bits` (at
+// most 32); pushes 1 when the exact result does not fit, else 0.
+fn emit_i32_overflow(cx: &mut Cx, kind: u8, bits: u32, signed: bool, sa: u32, sb: u32, sr: u32) {
+    if bits < 32 {
+        cx.local_get(sa);
+        cx.local_get(sb);
+        cx.op(if kind == 0 then OP_I32_ADD else if kind == 1 then OP_I32_SUB else OP_I32_MUL);
+        cx.local_tee(sr);
+        cx.local_get(sr);
+        cx.norm_i32(bits, signed);
+        cx.op(OP_I32_NE);
+        return;
+    }
+    let r64 = cx.scratch_i64();
+    cx.local_get(sa);
+    cx.op(if signed then OP_I64_EXTEND_I32_S else OP_I64_EXTEND_I32_U);
+    cx.local_get(sb);
+    cx.op(if signed then OP_I64_EXTEND_I32_S else OP_I64_EXTEND_I32_U);
+    cx.op(if kind == 0 then OP_I64_ADD else if kind == 1 then OP_I64_SUB else OP_I64_MUL);
+    cx.local_tee(r64);
+    cx.op(OP_I32_WRAP_I64);
+    cx.local_tee(sr);
+    cx.op(if signed then OP_I64_EXTEND_I32_S else OP_I64_EXTEND_I32_U);
+    cx.local_get(r64);
+    cx.op(OP_I64_NE);
+}
+
+// sr = the wrapped add (kind 0), sub (1), or mul (2) of the i64 locals sa, sb; pushes 1 when the
+// exact result does not fit, else 0. A product is checked by dividing it back.
+fn emit_i64_overflow(cx: &mut Cx, kind: u8, signed: bool, sa: u32, sb: u32, sr: u32) {
+    cx.local_get(sa);
+    cx.local_get(sb);
+    cx.op(if kind == 0 then OP_I64_ADD else if kind == 1 then OP_I64_SUB else OP_I64_MUL);
+    cx.local_set(sr);
+    if kind == 0 {
+        if signed {
+            // ((a ^ r) & (b ^ r)) < 0
+            cx.local_get(sa);
+            cx.local_get(sr);
+            cx.op(OP_I64_XOR);
+            cx.local_get(sb);
+            cx.local_get(sr);
+            cx.op(OP_I64_XOR);
+            cx.op(OP_I64_AND);
+            cx.i64_const(0);
+            cx.op(OP_I64_LT_S);
+        } else {
+            cx.local_get(sr);
+            cx.local_get(sa);
+            cx.op(OP_I64_LT_U);
+        }
+        return;
+    }
+    if kind == 1 {
+        if signed {
+            // ((a ^ b) & (a ^ r)) < 0
+            cx.local_get(sa);
+            cx.local_get(sb);
+            cx.op(OP_I64_XOR);
+            cx.local_get(sa);
+            cx.local_get(sr);
+            cx.op(OP_I64_XOR);
+            cx.op(OP_I64_AND);
+            cx.i64_const(0);
+            cx.op(OP_I64_LT_S);
+        } else {
+            cx.local_get(sa);
+            cx.local_get(sb);
+            cx.op(OP_I64_LT_U);
+        }
+        return;
+    }
+    let so = cx.scratch_i32();
+    cx.i32_const(0);
+    cx.local_set(so);
+    cx.local_get(sb);
+    cx.i64_const(0);
+    cx.op(OP_I64_NE);
+    cx.begin_block(OP_IF);
+    if signed {
+        // MIN * -1 first: the division back would trap
+        cx.local_get(sb);
+        cx.i64_const(-1);
+        cx.op(OP_I64_EQ);
+        cx.local_get(sa);
+        cx.i64_const(-0x7fff_ffff_ffff_ffff - 1);
+        cx.op(OP_I64_EQ);
+        cx.op(OP_I32_AND);
+        cx.begin_block(OP_IF);
+        cx.i32_const(1);
+        cx.local_set(so);
+        cx.emit_else();
+        cx.local_get(sr);
+        cx.local_get(sb);
+        cx.op(OP_I64_DIV_S);
+        cx.local_get(sa);
+        cx.op(OP_I64_NE);
+        cx.local_set(so);
+        cx.end_block();
+    } else {
+        cx.local_get(sr);
+        cx.local_get(sb);
+        cx.op(OP_I64_DIV_U);
+        cx.local_get(sa);
+        cx.op(OP_I64_NE);
+        cx.local_set(so);
+    }
+    cx.end_block();
+    cx.local_get(so);
 }
 
 fn emit_neg(cx: &mut Cx, ty: u32, res: u32, ol: usize) {

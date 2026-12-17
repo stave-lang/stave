@@ -1,0 +1,12 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: DivByZero at ops_scalar_int_div_ceil_zero.stv:6:"
+//~ STDERR-CONTAINS "in main.up (thread 0)"
+// `div_ceil` by zero traps with DivByZero, as `/` does.
+fn up(a: u32, b: u32) -> u32 {
+    return a.div_ceil(b);
+}
+
+fn main() -> i32 {
+    let r = up(7, 0);
+    return r as% i32;
+}
