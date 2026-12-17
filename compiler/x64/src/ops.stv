@@ -146,10 +146,25 @@ impl cg.Cg {
         if a.n < 2 { return Result.Ok(AddrForm.None); }
         let p = self.arg(a, 0)?;
         let k = self.arg(a, 1)?;
+        let op = self.op(i);
+        if op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_SUB_DOT_WRAP {
+            // a 64-bit integer address: the sum wraps as the addressing mode's does
+            match self.int_const(k) {
+                Option.Some(c) => {
+                    let d = c.lo as% i64;
+                    let off = if op == tk.IR_T_SUB_DOT_WRAP then 0 -% d else d;
+                    if fits_i32(off) { return Result.Ok(AddrForm.Disp(off as% i32)); }
+                    return Result.Ok(AddrForm.None);
+                }
+                Option.None => {
+                    if op == tk.IR_T_ADD_DOT_WRAP && k.kind == model.O_VALUE { return Result.Ok(AddrForm.Scale(asm.Scale.S1)); }
+                    return Result.Ok(AddrForm.None);
+                }
+            }
+        }
         let pt = self.oty(p);
         if pt == cg.NONE { return Result.Ok(AddrForm.None); }
         let inner = self.pointee(pt)?;
-        let op = self.op(i);
         let mut off: i64 = 0;
         if op == tk.IR_T_ADDR_DOT_FIELD {
             let (o, _) = self.field(inner, k)?;
@@ -185,15 +200,51 @@ impl cg.Cg {
         return Result.Ok(AddrForm.None);
     }
 
+    // The pointer cast among instructions lo .. lim that is the one reader of v, when its
+    // result has one reader too.
+    fn ptr_cast_of(&self, v: u32, lo: u32, lim: u32) -> Result<u32, cg.Fault> {
+        for k in lo..lim {
+            let ka = self.args(k);
+            let mut has_me = false;
+            for j in 0..ka.n {
+                let o = self.arg(ka, j)?;
+                if o.kind == model.O_VALUE && o.id == v {
+                    has_me = true;
+                    break;
+                }
+            }
+            if !has_me { continue; }
+            if self.op(k) != tk.IR_T_KW_CAST || ka.n != 1 { return Result.Ok(cg.NONE); }
+            let c = self.ins_res(k);
+            if c == cg.NONE || (c as usize) >= self.uses.len() || self.uses[c as usize] != 1 { return Result.Ok(cg.NONE); }
+            match self.sk(self.ins_ty(k)) {
+                Option.Some(s) => {
+                    match s {
+                        cg.Sk.Ptr => { return Result.Ok(k); }
+                        _ => { return Result.Ok(cg.NONE); }
+                    }
+                }
+                Option.None => { return Result.Ok(cg.NONE); }
+            }
+        }
+        return Result.Ok(cg.NONE);
+    }
+
     // Release: whether address instruction i is left to the load or store that reads its result:
-    // the result has that one use within WINDOW instructions as the address.
+    // the result has that one use within WINDOW instructions as the address. A 64-bit `add.wrap`
+    // / `sub.wrap` is an address when its one reader is a pointer cast whose one reader is that
+    // load or store; the cast is then left to it too.
     pub fn fold_addr(&mut self, i: u32, ih: u32) -> Result<bool, cg.Fault> {
         let window: u32 = 4;
         let op = self.op(i);
-        if op != tk.IR_T_ADDR_DOT_ELEM && op != tk.IR_T_ADDR_DOT_FIELD && op != tk.IR_T_ADDR_DOT_ENUM_FIELD {
+        let v = self.ins_res(i);
+        if op == tk.IR_T_KW_CAST {
+            return Result.Ok(v != cg.NONE && (v as usize) < self.folded.len() && self.folded[v as usize] != cg.NONE);
+        }
+        let int_addr = op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_SUB_DOT_WRAP;
+        if !int_addr && op != tk.IR_T_ADDR_DOT_ELEM && op != tk.IR_T_ADDR_DOT_FIELD && op != tk.IR_T_ADDR_DOT_ENUM_FIELD {
             return Result.Ok(false);
         }
-        let v = self.ins_res(i);
         if v == cg.NONE || (v as usize) >= self.uses.len() || self.uses[v as usize] != 1 {
             return Result.Ok(false);
         }
@@ -202,6 +253,28 @@ impl cg.Cg {
         let base = self.arg(a, 0)?;
         let index = self.arg(a, 1)?;
         if base.kind != model.O_VALUE || self.slot_off(base).is_some() { return Result.Ok(false); }
+        let lim = if i + 1 + window < ih then i + 1 + window else ih;
+        // the value the load or store reads as its address, and where its reader may be
+        let mut av = v;
+        let mut start = i + 1;
+        let mut cast_at = cg.NONE;
+        if int_addr {
+            match self.sk(self.ins_ty(i)) {
+                Option.Some(s) => {
+                    match s {
+                        cg.Sk.Int(t) => {
+                            if t.bits != 64 { return Result.Ok(false); }
+                        }
+                        _ => { return Result.Ok(false); }
+                    }
+                }
+                Option.None => { return Result.Ok(false); }
+            }
+            cast_at = self.ptr_cast_of(v, i + 1, lim)?;
+            if cast_at == cg.NONE { return Result.Ok(false); }
+            av = self.ins_res(cast_at);
+            start = cast_at + 1;
+        }
         let form = self.addr_form(i)?;
         let mut scaled = false;
         match form {
@@ -209,13 +282,12 @@ impl cg.Cg {
             AddrForm.Scale(_) => { scaled = true; }
             AddrForm.Disp(_) => {}
         }
-        let lim = if i + 1 + window < ih then i + 1 + window else ih;
-        for k in i + 1..lim {
+        for k in start..lim {
             let ka = self.args(k);
             let mut has_me = false;
             for j in 0..ka.n {
                 let at = (ka.lo + j) as usize;
-                if self.m.opnd_kind.as_slice()[at] == model.O_VALUE && self.m.opnd_id.as_slice()[at] == v {
+                if self.m.opnd_kind.as_slice()[at] == model.O_VALUE && self.m.opnd_id.as_slice()[at] == av {
                     has_me = true;
                     break;
                 }
@@ -223,12 +295,12 @@ impl cg.Cg {
             if !has_me { continue; }
             let kop = self.op(k);
             let mut cls = abi.VCls.G.{ bytes: 8, signed: false };
-            if kop == tk.IR_T_KW_LOAD && ka.n == 1 && self.arg(ka, 0)?.id == v && self.arg(ka, 0)?.kind == model.O_VALUE {
+            if kop == tk.IR_T_KW_LOAD && ka.n == 1 && self.arg(ka, 0)?.id == av && self.arg(ka, 0)?.kind == model.O_VALUE {
                 let kt = self.ins_ty(k);
                 if kt == cg.NONE { return Result.Ok(false); }
                 cls = self.vcls(kt)?;
-            } else if kop == tk.IR_T_KW_STORE && ka.n == 2 && self.arg(ka, 0)?.kind == model.O_VALUE && self.arg(ka, 0)?.id == v && (self.arg(ka, 1)?.kind != model.O_VALUE || self.arg(ka, 1)?.id != v) {
-                cls = self.vcls(self.pointee(self.vty(v)?)?)?;
+            } else if kop == tk.IR_T_KW_STORE && ka.n == 2 && self.arg(ka, 0)?.kind == model.O_VALUE && self.arg(ka, 0)?.id == av && (self.arg(ka, 1)?.kind != model.O_VALUE || self.arg(ka, 1)?.id != av) {
+                cls = self.vcls(self.pointee(self.vty(av)?)?)?;
             } else {
                 return Result.Ok(false);
             }
@@ -244,7 +316,8 @@ impl cg.Cg {
             let at = self.pos + (k - i);
             self.extend_use(base, at);
             if scaled { self.extend_use(index, at); }
-            self.folded[v as usize] = i;
+            self.folded[av as usize] = i;
+            if cast_at != cg.NONE { self.folded[v as usize] = i; }
             return Result.Ok(true);
         }
         return Result.Ok(false);
@@ -403,12 +476,14 @@ impl cg.Cg {
         let sat64 = t.bits == 64 && (op == tk.IR_T_ADD_DOT_SAT || op == tk.IR_T_SUB_DOT_SAT || op == tk.IR_T_MUL_DOT_SAT);
         let bo = self.read_gi(b)?;
         let r = if sat64 then self.new_g(a)? else self.take_g(a)?;
+        // a 32-bit instruction zero-extends its result: the `u32` value is normalized
+        let zx32 = t.bits == 32 && !t.signed;
         if op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_SUB_DOT_WRAP {
-            self.alu_gi(bin_alu(op)?, asm.Size.Q, r, bo)?;
-            self.norm(r, t)?;
+            self.alu_gi(bin_alu(op)?, if zx32 then asm.Size.D else asm.Size.Q, r, bo)?;
+            if !zx32 { self.norm(r, t)?; }
         } else if op == tk.IR_T_MUL_DOT_WRAP {
-            self.imul_gi(asm.Size.Q, r, bo)?;
-            self.norm(r, t)?;
+            self.imul_gi(if zx32 then asm.Size.D else asm.Size.Q, r, bo)?;
+            if !zx32 { self.norm(r, t)?; }
         } else if op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR {
             self.alu_gi(bin_alu(op)?, asm.Size.Q, r, bo)?;
         } else if op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_SUB {
@@ -420,7 +495,7 @@ impl cg.Cg {
             } else if t.bits == 32 {
                 self.alu_gi(aop, asm.Size.D, r, bo)?;
                 self.jtrap(c, cg.PK_OVERFLOW)?;
-                self.norm(r, t)?;
+                if t.signed { self.norm(r, t)?; }
             } else {
                 self.alu_gi(aop, asm.Size.Q, r, bo)?;
                 self.fits_check(r, t)?;

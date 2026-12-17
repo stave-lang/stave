@@ -183,7 +183,11 @@ pub fn compile(m: &model.Module, cx: &cg.Ctx, f: u32) -> Result<Compiled, cg.Fau
 // Per value its register class (`CLASS_PRED` for AVX-512 masks) and per instruction whether
 // it clobbers the scratch registers.
 pub fn plan_inputs(m: &model.Module, cx: &cg.Ctx, f: u32) -> (vec.Vec<u8>, vec.Vec<bool>) {
-    let g = cg.Cg.new(m, cx, f);
+    let mut g = cg.Cg.new(m, cx, f);
+    match g.find_dispatch() {
+        Result.Ok(_) => {}
+        Result.Err(_) => { g.dead.clear(); }
+    }
     return reg_classes(&g, cx.cls_of(g.fx));
 }
 
@@ -238,6 +242,12 @@ fn reg_classes(g: &cg.Cg, cls: &[Option<abi.VCls>]) -> (vec.Vec<u8>, vec.Vec<boo
     }
     for v in 0..nv {
         if frame_addr.as_slice()[v] { class.as_mut_slice()[v] = regalloc.CLASS_NONE; }
+    }
+    // the param of a `dead` block is never written or read
+    for b in 0..g.dead.len() {
+        if !g.dead[b] { continue; }
+        let p = m.blk_val_lo.as_slice()[(g.blk_lo as usize) + b] as usize;
+        if p < nv { class.as_mut_slice()[p] = regalloc.CLASS_NONE; }
     }
     return (class, clobbers);
 }
@@ -371,6 +381,7 @@ fn compile_with(m: &model.Module, cx: &cg.Ctx, f: u32, release: bool) -> Result<
     let cls = cx.cls_of(g.fx);
     g.rel = release;
     if release {
+        g.find_dispatch()?;
         let (class, clobbers) = reg_classes(&g, cls);
         let mut in_reg = col.filled(nv, false);
         for v in 0..nv {
@@ -502,10 +513,19 @@ impl cg.Cg {
     // The compare instruction of block row b that its `cbr` can emit itself.
     fn fusable(&self, b: usize) -> u32 {
         let m = self.m;
-        if m.blk_tkind.as_slice()[b] != model.TM_CBR { return cg.NONE; }
-        let top = m.blk_topnd.as_slice()[b];
-        if top == cg.NONE { return cg.NONE; }
-        let cond = self.opnd(top);
+        let kind = m.blk_tkind.as_slice()[b];
+        let mut cond = cg.Opnd.{ kind: model.O_CONST, id: cg.NONE };
+        if kind == model.TM_CBR {
+            let top = m.blk_topnd.as_slice()[b];
+            if top == cg.NONE { return cg.NONE; }
+            cond = self.opnd(top);
+        } else if kind == model.TM_BR {
+            let t = self.thread(m.blk_tgt_lo.as_slice()[b] as usize);
+            if self.through(t).is_none() { return cg.NONE; }
+            cond = self.opnd(m.tgt_opnd_lo.as_slice()[t]);
+        } else {
+            return cg.NONE;
+        }
         if cond.kind != model.O_VALUE || (cond.id as usize) >= self.uses.len() || self.uses[cond.id as usize] != 1 {
             return cg.NONE;
         }
@@ -544,6 +564,117 @@ impl cg.Cg {
             }
             Option.None => { return cg.NONE; }
         }
+    }
+
+    // Fills `disp` and `dead`.
+    fn find_dispatch(&mut self) -> Result<(), cg.Fault> {
+        let m = self.m;
+        let nb = m.fn_blk_n.as_slice()[self.f as usize] as usize;
+        let lo = self.blk_lo as usize;
+        // the param may be read past the block (where the block dominates): it must have no
+        // reader but the `cbr`
+        let uses = use_counts(m, self.f as usize);
+        let mut shape = col.filled(nb, false);
+        for b in 1..nb {
+            let row = lo + b;
+            if m.blk_ins_n.as_slice()[row] != 0 || m.blk_param_n.as_slice()[row] != 1 { continue; }
+            if m.blk_tkind.as_slice()[row] != model.TM_CBR || m.blk_tgt_n.as_slice()[row] != 2 { continue; }
+            let top = m.blk_topnd.as_slice()[row];
+            if top == cg.NONE { continue; }
+            let c = self.opnd(top);
+            let p = m.blk_val_lo.as_slice()[row];
+            if c.kind != model.O_VALUE || c.id != p || (p as usize) >= uses.len() || uses.as_slice()[p as usize] != 1 { continue; }
+            match self.sk(self.vty(p)?) {
+                Option.Some(k) => {
+                    match k {
+                        cg.Sk.Bool => { shape.as_mut_slice()[b] = true; }
+                        _ => {}
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        self.disp = col.filled(nb, false);
+        // A block joins once each target takes no arguments or a constant into a block that
+        // joined before it: threading a constant always ends at a row without arguments.
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for b in 1..nb {
+                if !shape.as_slice()[b] || self.disp[b] { continue; }
+                let tl = m.blk_tgt_lo.as_slice()[lo + b] as usize;
+                let mut ok = true;
+                for t in tl..tl + 2 {
+                    let n = m.tgt_opnd_n.as_slice()[t];
+                    if n == 0 { continue; }
+                    let tb = m.tgt_blk.as_slice()[t] as usize;
+                    if n == 1 && tb < nb && self.disp[tb] && self.int_const(self.opnd(m.tgt_opnd_lo.as_slice()[t])).is_some() { continue; }
+                    ok = false;
+                }
+                if ok {
+                    self.disp[b] = true;
+                    changed = true;
+                }
+            }
+        }
+        // The branches as `term` emits them: a `disp` block none of them names is dead.
+        let mut named = col.filled(nb, false);
+        for b in 0..nb {
+            let row = lo + b;
+            let kind = m.blk_tkind.as_slice()[row];
+            let tl = m.blk_tgt_lo.as_slice()[row] as usize;
+            let tn = m.blk_tgt_n.as_slice()[row] as usize;
+            for t in tl..tl + tn {
+                let mut r = t;
+                if kind == model.TM_BR || kind == model.TM_CBR { r = self.thread(t); }
+                if kind == model.TM_BR && self.through(r).is_some() { continue; }
+                let tb = m.tgt_blk.as_slice()[r] as usize;
+                if tb < nb { named.as_mut_slice()[tb] = true; }
+            }
+        }
+        self.dead = col.filled(nb, false);
+        for b in 1..nb {
+            if self.disp[b] && !named.as_slice()[b] { self.dead[b] = true; }
+        }
+        return Result.Ok(());
+    }
+
+    // Target row t; when it passes a constant to a `disp` block, the row that block then takes,
+    // followed to a row without arguments (t itself when no such row is reached).
+    fn thread(&self, t: usize) -> usize {
+        let m = self.m;
+        let mut r = t;
+        let mut steps: u32 = 0;
+        while steps < 64 {
+            let tb = m.tgt_blk.as_slice()[r] as usize;
+            if tb >= self.disp.len() || !self.disp[tb] || m.tgt_opnd_n.as_slice()[r] != 1 { break; }
+            match self.int_const(self.opnd(m.tgt_opnd_lo.as_slice()[r])) {
+                Option.Some(c) => {
+                    let jl = m.blk_tgt_lo.as_slice()[(self.blk_lo as usize) + tb] as usize;
+                    r = if c.hi != 0 || c.lo != 0 then jl else jl + 1;
+                }
+                Option.None => { break; }
+            }
+            steps = steps + 1;
+        }
+        if r != t && m.tgt_opnd_n.as_slice()[r] != 0 { return t; }
+        return r;
+    }
+
+    // The `disp` block target row t passes a non-constant to, when both of its targets thread
+    // to rows without arguments: a branch along t branches on that value to them instead.
+    fn through(&self, t: usize) -> Option<u32> {
+        let m = self.m;
+        let tb = m.tgt_blk.as_slice()[t];
+        if (tb as usize) >= self.disp.len() || !self.disp[tb as usize] || m.tgt_opnd_n.as_slice()[t] != 1 { return Option.None; }
+        if self.int_const(self.opnd(m.tgt_opnd_lo.as_slice()[t])).is_some() { return Option.None; }
+        let jl = m.blk_tgt_lo.as_slice()[(self.blk_lo + tb) as usize] as usize;
+        if m.tgt_opnd_n.as_slice()[self.thread(jl)] != 0 || m.tgt_opnd_n.as_slice()[self.thread(jl + 1)] != 0 { return Option.None; }
+        return Option.Some(tb);
+    }
+
+    fn is_dead(&self, b: u32) -> bool {
+        return (b as usize) < self.dead.len() && self.dead[b as usize];
     }
 
     // The owned register of a param of the block's only successor, when instruction i's result
@@ -727,7 +858,10 @@ impl cg.Cg {
         for k in 0..nr {
             self.cur_at = k as% u32;
             let bi = self.an.rpo[k];
-            let next = if k + 1 < nr then self.an.rpo[k + 1] else cg.NONE;
+            if self.is_dead(bi) { continue; }
+            let mut nk = k + 1;
+            while nk < nr && self.is_dead(self.an.rpo[nk]) { nk = nk + 1; }
+            let next = if nk < nr then self.an.rpo[nk] else cg.NONE;
             if (bi as usize) >= self.labels.len() { return Result.Err(cg.bad("block out of range")); }
             let b = (self.blk_lo + bi) as usize;
             let l = self.labels[bi as usize];
@@ -1376,17 +1510,72 @@ impl cg.Cg {
         return self.jump_block(self.m.tgt_blk.as_slice()[t], next);
     }
 
+    // To target row tt when jc holds, else to row els.
+    fn branch2(&mut self, jc: cg.Jc, tt: usize, els: usize, next: u32) -> Result<(), cg.Fault> {
+        let m = self.m;
+        let tb = m.tgt_blk.as_slice()[tt];
+        let eb = m.tgt_blk.as_slice()[els];
+        let tlab = self.block_label(tb)?;
+        let elab = self.block_label(eb)?;
+        let tc = self.has_copies(tt);
+        let ec = self.has_copies(els);
+        if !tc && !ec {
+            if next == tb { return self.jump_unless(jc, elab); }
+            self.jump_if(jc, tlab)?;
+            return self.jump_block(eb, next);
+        }
+        if !tc {
+            self.jump_if(jc, tlab)?;
+            return self.goto(els, next);
+        }
+        if !ec {
+            self.jump_unless(jc, elab)?;
+            return self.goto(tt, next);
+        }
+        let l = self.a.new_label();
+        self.jump_unless(jc, l)?;
+        self.edge(tt)?;
+        cg.ck(self.a.jmp(tlab))?;
+        cg.ck(self.a.bind(l))?;
+        return self.goto(els, next);
+    }
+
+    // A `br` along target row t into `disp` block jb: branches on the value t passes straight
+    // to jb's targets (the block's compare, when fused, sets the flags).
+    fn branch_through(&mut self, t: usize, jb: u32, next: u32) -> Result<(), cg.Fault> {
+        let m = self.m;
+        let cond = self.opnd(m.tgt_opnd_lo.as_slice()[t]);
+        let mut jc = cg.Jc.Flag(asm.Cond.Ne);
+        if self.fused == cg.NONE {
+            let c = self.read_g(cond)?;
+            self.a.test_rr(asm.Size.D, c, c);
+        } else {
+            let a = self.args(self.fused);
+            if a.n != 2 { return Result.Err(cg.bad("internal: fused compare")); }
+            jc = self.compare_flags(self.op(self.fused), self.arg(a, 0)?, self.arg(a, 1)?)?;
+        }
+        let jl = m.blk_tgt_lo.as_slice()[(self.blk_lo + jb) as usize] as usize;
+        return self.branch2(jc, self.thread(jl), self.thread(jl + 1), next);
+    }
+
     // The terminator of block row b; `next`: the block emitted after this one (`cg.NONE`: none).
     fn term(&mut self, b: usize, next: u32) -> Result<(), cg.Fault> {
         let m = self.m;
         let kind = m.blk_tkind.as_slice()[b];
         let tl = m.blk_tgt_lo.as_slice()[b] as usize;
         let top = m.blk_topnd.as_slice()[b];
-        if kind == model.TM_BR { return self.goto(tl, next); }
+        if kind == model.TM_BR {
+            let t = self.thread(tl);
+            match self.through(t) {
+                Option.Some(jb) => { return self.branch_through(t, jb, next); }
+                Option.None => {}
+            }
+            return self.goto(t, next);
+        }
         if kind == model.TM_CBR {
             let cond = self.opnd(top);
-            let tt = tl;
-            let els = tl + 1;
+            let tt = self.thread(tl);
+            let els = self.thread(tl + 1);
             match self.int_const(cond) {
                 Option.Some(c) => {
                     if c.hi != 0 || c.lo != 0 { return self.goto(tt, next); }
@@ -1403,31 +1592,7 @@ impl cg.Cg {
                 if a.n != 2 { return Result.Err(cg.bad("internal: fused compare")); }
                 jc = self.compare_flags(self.op(self.fused), self.arg(a, 0)?, self.arg(a, 1)?)?;
             }
-            let tb = m.tgt_blk.as_slice()[tt];
-            let eb = m.tgt_blk.as_slice()[els];
-            let tlab = self.block_label(tb)?;
-            let elab = self.block_label(eb)?;
-            let tc = self.has_copies(tt);
-            let ec = self.has_copies(els);
-            if !tc && !ec {
-                if next == tb { return self.jump_unless(jc, elab); }
-                self.jump_if(jc, tlab)?;
-                return self.jump_block(eb, next);
-            }
-            if !tc {
-                self.jump_if(jc, tlab)?;
-                return self.goto(els, next);
-            }
-            if !ec {
-                self.jump_unless(jc, elab)?;
-                return self.goto(tt, next);
-            }
-            let l = self.a.new_label();
-            self.jump_unless(jc, l)?;
-            self.edge(tt)?;
-            cg.ck(self.a.jmp(tlab))?;
-            cg.ck(self.a.bind(l))?;
-            return self.goto(els, next);
+            return self.branch2(jc, tt, els, next);
         }
         if kind == model.TM_SWITCH { return self.switch(b, next); }
         if kind == model.TM_RET {

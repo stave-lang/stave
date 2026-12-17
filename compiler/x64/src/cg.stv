@@ -584,8 +584,16 @@ pub view struct Cg {
     // Release: per value, the instruction defining it that its one reader emits as part of
     // itself (`NONE`: none); empty otherwise.
     pub folded: vec.Vec<u32>,
-    // Release: the compare of the block being compiled that its `cbr` emits (`NONE`: none).
+    // Release: the compare of the block being compiled that its `cbr`, or its `br` through a
+    // `disp` block, emits (`NONE`: none).
     pub fused: u32,
+    // Release, per block: it has no instructions and only branches on its one `bool` param, read
+    // nowhere else, to targets that take no arguments, directly or through more such blocks
+    // given a constant.
+    pub disp: vec.Vec<bool>,
+    // Release, per block: a `disp` block no branch reaches once branches into `disp` blocks go
+    // to its targets directly; it is not emitted.
+    pub dead: vec.Vec<bool>,
     // The frame holds a 32- or 64-byte-aligned value: the prologue realigns the stack so that
     // `rbp` is 16 above a multiple of `frame_align` and keeps the entry frame address at
     // `[rbp - 8]`.
@@ -707,6 +715,8 @@ impl Cg {
             uses: vec.Vec::<u8>.new(),
             folded: vec.Vec::<u32>.new(),
             fused: NONE,
+            disp: vec.Vec::<bool>.new(),
+            dead: vec.Vec::<bool>.new(),
             realign: false,
             frame_align: 32,
             ydirty: false,

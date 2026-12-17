@@ -35,6 +35,8 @@ static V_PABSS: [vex_ops.VUn; 4] = [vex_ops.VUn.Pabsb, vex_ops.VUn.Pabsw, vex_op
 static NIBBLE_STEPS: [u32; 3] = [1, 2, 4];
 static V_SHLS: [vex_ops.VBin; 3] = [vex_ops.VBin.Psllw, vex_ops.VBin.Pslld, vex_ops.VBin.Psllq];
 static V_SHRS: [vex_ops.VBin; 3] = [vex_ops.VBin.Psrlw, vex_ops.VBin.Psrld, vex_ops.VBin.Psrlq];
+static V_SHLI: [vex_ops.VShiftI; 3] = [vex_ops.VShiftI.Psllw, vex_ops.VShiftI.Pslld, vex_ops.VShiftI.Psllq];
+static V_SHRI: [vex_ops.VShiftI; 3] = [vex_ops.VShiftI.Psrlw, vex_ops.VShiftI.Psrld, vex_ops.VShiftI.Psrlq];
 
 fn is_f32(p: inst.Prec) -> bool {
     return match p {
@@ -997,6 +999,46 @@ impl cg.Cg {
         return self.vb_x(if right then shr else shl, wide, a, c);
     }
 
+    // a = a shift n (below the lane width), by immediate counts. Clobbers `cg.xs0()`.
+    fn vshift_imm(&mut self, op: u16, sh: simd.Sh, signed: bool, a: asm.Xmm, n: u8) -> Result<(), cg.Fault> {
+        if n == 0 { return Result.Ok(()); }
+        let wide = sh.wide();
+        let right = op == tk.IR_T_VEC_DOT_SHR;
+        let arith = right && signed;
+        if sh.w == 1 {
+            let m = self.alloc_x()?;
+            if arith {
+                // even and odd bytes as words, each shifted in its own word
+                self.vmov(wide, cg.xs0(), a)?;
+                self.vsh(vex_ops.VShiftI.Psraw, wide, cg.xs0(), 8 + n)?;
+                self.vsh(vex_ops.VShiftI.Psllw, wide, cg.xs0(), 8)?;
+                self.vsh(vex_ops.VShiftI.Psllw, wide, a, 8)?;
+                self.vsh(vex_ops.VShiftI.Psraw, wide, a, 8 + n)?;
+                self.vsplat(m, wide, 2, 0x00ff)?;
+                self.vb(vex_ops.VBin.Pand, wide, a, m)?;
+                return self.vb(vex_ops.VBin.Por, wide, a, cg.xs0());
+            }
+            // a word shift, then only the bits that stay in their byte
+            let keep: u64 = if right then (0xffu64 >> (n as u64)) else ((0xffu64 << (n as u64)) & 0xff);
+            self.vsh(if right then vex_ops.VShiftI.Psrlw else vex_ops.VShiftI.Psllw, wide, a, n)?;
+            self.vsplat(m, wide, 1, keep)?;
+            return self.vb(vex_ops.VBin.Pand, wide, a, m);
+        }
+        if sh.w == 8 && arith {
+            // !(!a >> n) for a negative lane
+            self.vzero(cg.xs0())?;
+            self.vb(vex_ops.VBin.Pcmpgtq, wide, cg.xs0(), a)?;
+            self.vb(vex_ops.VBin.Pxor, wide, a, cg.xs0())?;
+            self.vsh(vex_ops.VShiftI.Psrlq, wide, a, n)?;
+            return self.vb(vex_ops.VBin.Pxor, wide, a, cg.xs0());
+        }
+        if arith { return self.vsh(if sh.w == 2 then vex_ops.VShiftI.Psraw else vex_ops.VShiftI.Psrad, wide, a, n); }
+        let tz = sh.w.ctz() as usize;
+        let k = if tz > 0 then tz - 1 else 0usize;
+        if right { return self.vsh(V_SHRI[k], wide, a, n); }
+        return self.vsh(V_SHLI[k], wide, a, n);
+    }
+
     // `vec.shl shr shl.wrap`.
     pub fn v_shift(&mut self, op: u16, a: cg.Opnd, amt: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
         let sh = self.vshape(rt)?;
@@ -1013,8 +1055,8 @@ impl cg.Cg {
                         self.vput(rv, x, sh.size)?;
                         return self.trap_now(cg.PK_OVERFLOW);
                     }
-                    cg.ck(self.a.mov_ri(asm.Size.D, cg.S0, (k.lo & ((sh.bits() as u64) - 1)) as% i64))?;
-                    self.vmovd_xg(asm.Size.D, cg.xs1(), cg.S0)?;
+                    self.vshift_imm(op, sh, t.signed, x, (k.lo & ((sh.bits() as u64) - 1)) as% u8)?;
+                    return self.vput(rv, x, sh.size);
                 }
                 Option.None => {
                     let g = self.read_g(amt)?;
