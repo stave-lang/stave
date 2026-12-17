@@ -4,7 +4,7 @@
 #   tools/ci-step/golden-report.sh [--base REV] [--head REV] [--self-test]
 # Env: STAVE_GOLDEN_BASE (default origin/main), STAVE_GOLDEN_HEAD (default HEAD).
 # With --manifests, prints the markdown summary of how the hash manifest dir HEAD_DIR differs
-# from BASE_DIR (golden_manifest_compare) and exits 0 whatever differs:
+# from BASE_DIR (golden_manifest_compare); exits 0 whatever differs, 1 when the compare fails:
 #   tools/ci-step/golden-report.sh --manifests BASE_DIR HEAD_DIR
 set -eu
 
@@ -84,6 +84,7 @@ run_report() {
           _gr_first="${_gr_rest%%/*}"
           _gr_kind="${_gr_first%.txt}"
           _gr_kind="${_gr_kind%.sha}"
+          _gr_kind="${_gr_kind%.keys}"
           echo "$_gr_gate/$_gr_kind" >> "$_gr_tmp"
           ;;
         *)
@@ -201,12 +202,24 @@ if [ "$SELF_TEST" = 1 ]; then
     echo "self-test 6 failed: $_st_out" >&2
     exit 1
   }
-  printf '%s\n' "$_st_out" | grep -qF '| `gate/dumps.sha` | changed | 2 | 3 | 1 | 1 | 0 |' || {
+  printf '%s\n' "$_st_out" | grep -qF '| gate/dumps.sha | 2 | 3 | 1 | 0 | 1 |' || {
     echo "self-test 6 unexpected summary: $_st_out" >&2
     exit 1
   }
 
-  echo "golden-report: self-test passed (6/6)"
+  # 7. --manifests: a base dir whose files hold no manifest line -> exit 1, not `no baseline`.
+  mkdir -p "$_st_dir/mj/gate"
+  echo "no manifest here" > "$_st_dir/mj/gate/dumps.sha"
+  if _st_out=$(sh "$SCRIPT_DIR/golden-report.sh" --manifests "$_st_dir/mj" "$_st_dir/mh" 2>&1); then
+    echo "self-test 7 failed: expected error, got 0: $_st_out" >&2
+    exit 1
+  fi
+  if printf '%s\n' "$_st_out" | grep -q 'no baseline'; then
+    echo "self-test 7: an unreadable base is reported as no baseline: $_st_out" >&2
+    exit 1
+  fi
+
+  echo "golden-report: self-test passed (7/7)"
   exit 0
 fi
 

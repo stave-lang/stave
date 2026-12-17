@@ -1,14 +1,15 @@
 #!/bin/sh
 # Compares the golden manifests of a head tree with those of its base and prints a markdown
-# report on stdout. Never fails a build: exit 0 on any difference, 2 on a usage error.
+# report on stdout. Exit 0 whatever differs, 1 when the compare itself fails (a manifest it
+# cannot read, a failing tool: the report is then partial), 2 on a usage error.
 #   tools/ci-step/golden-compare.sh BASE_DIR HEAD_DIR
 #   tools/ci-step/golden-compare.sh --self-test
 #
 # Each directory holds manifest files (any depth; the gate of a line is its file's path below the
 # directory). A manifest line is `ENTRY SHA256 BYTES` for a whole dump, or `ENTRY#ITEM SHA256
 # BYTES` for one item of it (tools/ci-step/golden-items.sh). A file whose lines start with `=== `
-# is a stats file (tests/golden/gate/stats.txt form: `=== KEY`, then `PHASE MS ITEMS ROUNDS
-# FALLBACKS PEAK_BYTES` lines).
+# is a stats file (the form of gate/stats.txt, which stage1-gate writes: `=== KEY`, then `PHASE MS
+# ITEMS ROUNDS FALLBACKS PEAK_BYTES` lines).
 #
 # Report: per gate the entries added, removed, changed, and bytes; then the items that changed in
 # the changed entries, one row per item and the gates and kinds it changed in: the number of
@@ -16,8 +17,8 @@
 # number of distinct (base, head) variants; most entries first, then fewest variants (at most
 # GOLDEN_COMPARE_TOP, default 50, rows); then the changed entries no item explains (no item
 # differs, or one side has no items), per gate and kind; then, with stats files, the ITEMS and
-# PEAK_BYTES sums per phase. A BASE_DIR that is missing or holds no manifest prints `no baseline`
-# and the head totals.
+# PEAK_BYTES sums per phase. A BASE_DIR that is missing or holds no file prints `no baseline` and
+# the head totals; one whose files hold no manifest line is an error.
 set -u
 
 usage() {
@@ -30,13 +31,14 @@ TOP="${GOLDEN_COMPARE_TOP:-50}"
 case "$TOP" in '' | *[!0-9]*) usage ;; esac
 
 # collect DIR OUT: OUT.e (gate entry sha bytes), OUT.i (gate entry item sha bytes), OUT.s (gate
-# phase items peak), tab separated.
+# phase items peak), tab separated. Returns 1 when DIR cannot be read.
 collect() {
-  : >"$2.e"
-  : >"$2.i"
-  : >"$2.s"
+  : >"$2.e" || return 1
+  : >"$2.i" || return 1
+  : >"$2.s" || return 1
   [ -d "$1" ] || return 0
-  find "$1" -type f | sort >"$2.files"
+  find "$1" -type f >"$2.found" || return 1
+  sort "$2.found" >"$2.files" || return 1
   [ -s "$2.files" ] || return 0
   # Lines are read with getline: file names come from a list, so none is taken for an awk
   # assignment operand.
@@ -48,7 +50,7 @@ collect() {
       # golden-lib writes the items of MANIFEST in MANIFEST.items: the same gate.
       sub(/\.items$/, "", gate)
       stats = -1
-      while ((getline line < file) > 0) {
+      while ((r = (getline line < file)) > 0) {
         if (stats < 0) stats = (substr(line, 1, 4) == "=== ")
         n = split(line, a, " ")
         if (stats) {
@@ -60,15 +62,21 @@ collect() {
         if (h) printf "%s\t%s\t%s\t%s\t%s\n", gate, substr(a[1], 1, h - 1), substr(a[1], h + 1), a[2], a[3] > it
         else printf "%s\t%s\t%s\t%s\n", gate, a[1], a[2], a[3] > e
       }
+      if (r < 0) { printf "golden-compare: cannot read %s\n", file > "/dev/stderr"; bad = 1 }
       close(file)
     }
-  ' "$2.files"
+    END { exit bad }
+  ' "$2.files" || return 1
+  if [ ! -s "$2.e" ] && [ ! -s "$2.i" ] && [ ! -s "$2.s" ]; then
+    echo "golden-compare: $1 holds files but no manifest line" >&2
+    return 1
+  fi
 }
 
 report() {
   t=$3
-  collect "$1" "$t/b"
-  collect "$2" "$t/h"
+  collect "$1" "$t/b" || return 1
+  collect "$2" "$t/h" || return 1
 
   # Entry kind: what an entry key names after its case (`case:lir` -> lir, `.../x86_64-linux-
   # debug/ir.txt` -> ir.txt, `T.s1.fns` -> s1.fns).
@@ -90,7 +98,8 @@ report() {
     echo
     echo "| gate | entries | bytes |"
     echo "|---|---:|---:|"
-    awk -F'\t' '{ n[$1]++; b[$1] += $4 } END { for (g in n) printf "| %s | %d | %d |\n", g, n[g], b[g] }' "$t/h.e" | sort
+    awk -F'\t' '{ n[$1]++; b[$1] += $4 } END { for (g in n) printf "| %s | %d | %d |\n", g, n[g], b[g] }' "$t/h.e" >"$t/htotals" || return 1
+    sort "$t/htotals" || return 1
     return 0
   fi
 
@@ -110,7 +119,8 @@ report() {
       }
       for (x in g) printf "%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n", x, bn[x], hn[x], add[x], rem[x], chg[x], bb2[x], hb[x]
     }
-  ' "$t/b.e" "$t/h.e" | sort >"$t/totals"
+  ' "$t/b.e" "$t/h.e" >"$t/totals.raw" || return 1
+  sort "$t/totals.raw" >"$t/totals" || return 1
   : >>"$t/changed"
   : >>"$t/addrem"
 
@@ -119,12 +129,13 @@ report() {
   awk -F'\t' '{
     d = ($7 > 0) ? sprintf("%+.2f", ($8 - $7) * 100 / $7) : "-"
     printf "| %s | %d | %d | %d | %d | %d | %d | %d | %s |\n", $1, $2, $3, $4, $5, $6, $7, $8, d
-  }' "$t/totals"
+  }' "$t/totals" || return 1
   echo
 
   if [ -s "$t/addrem" ]; then
-    awk -F'\t' '{ n[$1]++ } END { printf "Added entries: %d, removed: %d.\n", n["added"], n["removed"] }' "$t/addrem"
-    sort "$t/addrem" | awk -F'\t' '{ c[$1]++; if (c[$1] <= 10) printf "- %s `%s` %s\n", $1, $2, $3 }'
+    awk -F'\t' '{ n[$1]++ } END { printf "Added entries: %d, removed: %d.\n", n["added"], n["removed"] }' "$t/addrem" || return 1
+    sort "$t/addrem" >"$t/addrem.sorted" || return 1
+    awk -F'\t' '{ c[$1]++; if (c[$1] <= 10) printf "- %s `%s` %s\n", $1, $2, $3 }' "$t/addrem.sorted" || return 1
     echo
   fi
 
@@ -140,7 +151,8 @@ report() {
       printf "%s\t%s\t%s\t%s\t%s\t%s\n", $1, $2, $3, side, $4, $5
     }
     END { for (x in c) { split(x, a, SUBSEP); printf "%s\t%s\t%s\n", a[1], a[2], a[3] > cnt } }
-  ' "$t/changed" "$t/b.i" "$t/h.i" | sort -t "$(printf '\t')" -k1,1 -k2,2 -k3,3 -k4,4 >"$t/items"
+  ' "$t/changed" "$t/b.i" "$t/h.i" >"$t/items.raw" || return 1
+  sort -t "$(printf '\t')" -k1,1 -k2,2 -k3,3 -k4,4 "$t/items.raw" >"$t/items" || return 1
   : >>"$t/icount"
 
   awk -F'\t' -v ex="$t/explained" '
@@ -159,7 +171,8 @@ report() {
       if ($4 == "b") { bsha = $5; bb = $6 } else { hsha = $5; hb = $6 }
     }
     END { flush() }
-  ' "$t/icount" "$t/items" | sort -t "$(printf '\t')" -k1,1 -k2,2 -k3,3 >"$t/ichanges"
+  ' "$t/icount" "$t/items" >"$t/ichanges.raw" || return 1
+  sort -t "$(printf '\t')" -k1,1 -k2,2 -k3,3 "$t/ichanges.raw" >"$t/ichanges" || return 1
   : >>"$t/explained"
 
   # Groups: one per (item, base hash, head hash), with the gates and kinds it is in; then one row
@@ -177,7 +190,9 @@ report() {
       if (!(w in gs)) { gs[w] = 1; if (++nw <= 3) gw = gw (nw > 1 ? ", " : "") w }
     }
     END { flush() }
-  ' "$t/ichanges" | sort -t "$(printf '\t')" -k1,1 -k2,2 -k3,3nr | awk -F'\t' '
+  ' "$t/ichanges" >"$t/groups1" || return 1
+  sort -t "$(printf '\t')" -k1,1 -k2,2 -k3,3nr "$t/groups1" >"$t/groups2" || return 1
+  awk -F'\t' '
     function flush() {
       if (cur != "") printf "%d\t%d\t%s\t%s\t%s\t%s\t%d\t%s\n", n, v, gi, gw, gb, gh, gd, ge
     }
@@ -187,7 +202,8 @@ report() {
       n += $3; v++
     }
     END { flush() }
-  ' | sort -t "$(printf '\t')" -k1,1nr -k2,2n -k3,3 >"$t/groups"
+  ' "$t/groups2" >"$t/groups3" || return 1
+  sort -t "$(printf '\t')" -k1,1nr -k2,2n -k3,3 "$t/groups3" >"$t/groups" || return 1
 
   ngroups=$(wc -l <"$t/groups" | tr -d ' ')
   nchanges=$(wc -l <"$t/ichanges" | tr -d ' ')
@@ -213,7 +229,7 @@ report() {
             d = sprintf("%+d", $7)
           }
           printf "| %d | `%s` | %s | %s | %s | `%s` |\n", $1, md($3), md($4), c, d, md($8)
-        }'
+        }' || return 1
       if [ "$ngroups" -gt "$TOP" ]; then
         echo
         echo "$((ngroups - TOP)) more items not shown."
@@ -228,13 +244,14 @@ report() {
         if (n[k] <= 3) eg[k] = eg[k] (n[k] > 1 ? ", " : "") "`" md($2) "`"
       }
       END { for (k in n) { split(k, a, SUBSEP); printf "%d\t%s\t%s\t%s\n", n[k], a[1], a[2], eg[k] } }
-    ' "$t/explained" "$t/changed" | sort -t "$(printf '\t')" -k1,1nr -k2,2 >"$t/unexpl"
+    ' "$t/explained" "$t/changed" >"$t/unexpl.raw" || return 1
+    sort -t "$(printf '\t')" -k1,1nr -k2,2 "$t/unexpl.raw" >"$t/unexpl" || return 1
     if [ -s "$t/unexpl" ]; then
       echo "### Changed entries without item-level explanation"
       echo
       echo "| entries | gate | kind | examples |"
       echo "|---:|---|---|---|"
-      awk -F'\t' '{ printf "| %d | %s | %s | %s |\n", $1, $2, $3, $4 }' "$t/unexpl"
+      awk -F'\t' '{ printf "| %d | %s | %s | %s |\n", $1, $2, $3, $4 }' "$t/unexpl" || return 1
       echo
     fi
   fi
@@ -259,7 +276,7 @@ report() {
           printf "| %s | %d | %d | %s | %s |\n", p, ib, ih, pct(ib, ih), q
         }
       }
-    ' "$t/b.s" "$t/h.s"
+    ' "$t/b.s" "$t/h.s" || return 1
     echo
   fi
 }
@@ -453,8 +470,20 @@ EOF
     echo "golden-compare self-test: an unchanged item is reported" >&2
     fail=1
   fi
+  sh "$me" "$st/base/" "$st/head//" >"$st/out" || fail=1
+  check slash '| gate/dumps.sha | 6 | 7 | 1 | 0 | 6 |'
   sh "$me" "$st/none" "$st/head" >"$st/out" || fail=1
   check baseline 'no baseline'
+  # A base that cannot be read is an error, never `no baseline`.
+  mkdir -p "$st/junk/gate"
+  echo 'no manifest here' >"$st/junk/gate/dumps.sha"
+  rc=0
+  sh "$me" "$st/junk" "$st/head" >"$st/out" 2>/dev/null || rc=$?
+  [ "$rc" = 1 ] || { echo "golden-compare self-test: unreadable base exit $rc, want 1" >&2; fail=1; }
+  if grep -qF 'no baseline' "$st/out"; then
+    echo "golden-compare self-test: an unreadable base is reported as no baseline" >&2
+    fail=1
+  fi
   rc=0
   sh "$me" "$st/base" >/dev/null 2>&1 || rc=$?
   [ "$rc" = 2 ] || { echo "golden-compare self-test: usage exit $rc, want 2" >&2; fail=1; }
@@ -467,9 +496,17 @@ if [ "$#" = 1 ] && [ "$1" = --self-test ]; then
   exit $?
 fi
 [ "$#" = 2 ] || usage
-[ -d "$2" ] || usage
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/golden-compare.XXXXXX") || exit 0
+# A trailing slash would cut a character off every gate name.
+base=$1
+head=$2
+while :; do case "$base" in ?*/) base=${base%/} ;; *) break ;; esac; done
+while :; do case "$head" in ?*/) head=${head%/} ;; *) break ;; esac; done
+[ -d "$head" ] || usage
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/golden-compare.XXXXXX") || exit 1
 trap 'rm -rf "$tmp"' EXIT
-trap 'exit 0' INT TERM
-report "$1" "$2" "$tmp" || true
+trap 'exit 1' INT TERM
+if ! report "$base" "$head" "$tmp"; then
+  echo "golden-compare: failed; the report above is partial" >&2
+  exit 1
+fi
 exit 0
