@@ -96,13 +96,19 @@ impl Explain {
             choice_text: Strs.new(),
         };
     }
+}
 
-    pub fn load() -> Explain {
-        let mut ex = Explain.empty();
-        let mut reg = Registry.empty();
-        decode(&diag_templates.REGISTRY, &mut reg, &mut ex, true);
-        return ex;
-    }
+// The registry and the `explain` columns, decoded in one pass.
+pub struct Loaded {
+    pub reg: Registry,
+    pub explain: Explain,
+}
+
+pub fn load_explained() -> Loaded {
+    let mut reg = Registry.empty();
+    let mut ex = Explain.empty();
+    decode(&diag_templates.REGISTRY, &mut reg, &mut ex, true);
+    return Loaded.{ reg: reg, explain: ex };
 }
 
 pub struct Registry {
@@ -266,4 +272,5 @@ fn decode(b: &[u8], reg: &mut Registry, ex: &mut Explain, explain: bool) {
     reg.label_first.push(reg.label_at.len() as% u32);
     reg.edit_first.push(reg.edit_at.len() as% u32);
     if explain { ex.choice_first.push(ex.choice_text.len() as% u32); }
+    debug.assert(reg.code.len() == reg.number.len(), "the diagnostic record count differs from DIAG_NUMBER");
 }

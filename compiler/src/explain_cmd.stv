@@ -303,8 +303,7 @@ fn json(reg: &diag_reg.Registry, ex: &diag_reg.Explain, row: usize, out: &mut ve
 // The entry of `code` (well formed) into `out`, as JSON or as text. False, `out` untouched, for a
 // code the registry does not hold.
 pub fn render(code: &[u8], as_json: bool, out: &mut vec.Vec<u8>) -> bool {
-    let reg = diag_reg.Registry.load();
-    let ex = diag_reg.Explain.load();
+    let diag_reg.Loaded.{ reg, explain: ex } = diag_reg.load_explained();
     let mut row: usize = 0;
     while row < reg.code.len() {
         if reg.code.get(row).eq(code) { break; }
