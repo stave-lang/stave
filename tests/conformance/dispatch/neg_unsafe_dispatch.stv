@@ -1,0 +1,36 @@
+//~ CHECK-ONLY
+//~ TARGET x86_64-linux-v2
+// An `unsafe("..") dispatch fn` has `unsafe` arms only, a safe dispatch safe arms only (E0705
+// case `unsafe`). Like an `unsafe` fn, a call of it needs `unsafe` (E0803), and it is no fn value
+// (E0807).
+unsafe("x is below 10") fn below_v3(x: u32) -> u32 needs(avx2) {
+    return x;
+}
+
+unsafe("x is below 10") fn below(x: u32) -> u32 {
+    return x;
+}
+
+fn plain(x: u32) -> u32 {
+    return x;
+}
+
+unsafe("x is below 10") dispatch fn run_below(x: u32) -> u32 {
+    avx2 => below_v3,
+    _ => below,
+}
+
+unsafe("x is below 10") dispatch fn run_plain(x: u32) -> u32 {
+    _ => plain, //~ ERROR E0705
+}
+
+dispatch fn safe_below(x: u32) -> u32 {
+    _ => below, //~ ERROR E0705
+}
+
+fn main() -> i32 {
+    let a = run_below(3); //~ ERROR E0803
+    let b = unsafe("3 is below 10") run_below(3);
+    let f = run_below; //~ ERROR E0807
+    return 0;
+}

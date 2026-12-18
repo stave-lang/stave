@@ -2190,8 +2190,10 @@ impl tc_rows.Typeck {
         let incl = tk(t, first_tok(tree, rr) - 1) == terminals.T_DOT_DOT_EQ;
         let tab = &mut sg.cx.tab;
         let lt = self.resolve_e_at(l);
-        let rt = self.resolve_e_at(rr);
-        let u = self.unify(tab, lt, rt, rr as% u32);
+        // an open end (`a..`, a sub-slice index only) takes the start's type
+        let open = kind(tree, rr) == node_kinds.KIND_RANGE_OPEN;
+        let rt = if open then lt else self.resolve_e_at(rr);
+        let u = if open then lt else self.unify(tab, lt, rt, rr as% u32);
         if u == UNK { return UNK; }
         let e = self.force_e(u);
         if e == UNK || e == ERR { return e; }

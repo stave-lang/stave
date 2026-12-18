@@ -732,8 +732,9 @@ the **Slots** rule still holds.
 - **Sub-slices** (`xs[a..b]`, a slice place; `n` as for `xs[i]`): `cbr (gt b n)` to a block
   `panic.bounds ()` + `unreachable`, then `cbr (gt a b)` the same way, then
   `slice.make (addr.elem p a) (sub.wrap b a)`. `xs[a..=b]` tests `ge b n` first and uses
-  `e = add b 1` for `b`. A constant `a` makes the length `e - a` a constant, `e` itself (`a = 0`),
-  or a trapping `sub`, so bounds facts see it. No test between two constants is emitted; a range
+  `e = add b 1` for `b`. `xs[a..]` uses `n` for `b` and has no `gt b n` test. A constant `a` makes
+  the length `e - a` a constant, `e` itself (`a = 0`), or a trapping `sub`, and `b` made by `add` or
+  `add.wrap` of `a` and a constant K makes it K, so bounds facts see it. No test between two constants is emitted; a range
   out of a constant length is `panic.bounds ()` + `unreachable`. That `addr.elem` feeds only the
   `slice.make` and may be one past the end (`a = n`); the audit accepts it with `a <= n` proven
   from the two tests (`SliceStart`).

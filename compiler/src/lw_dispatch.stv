@@ -40,8 +40,9 @@ fn valid_disp_arm(x: &lw.In, ii: &inst.In, d: u32, t: u32, d_params: &[u32], d_r
     let tu = t as usize;
     let tf = x.ds.flags.as_slice()[tu];
     let tsf = x.sg.sflags.as_slice()[tu];
-    if tf & (decls.F_EXTERN_EXPORT | decls.F_UNSAFE) != 0 { return false; }
-    if tsf & (sigs.SF_ABI_INTRINSIC | sigs.SF_UNSAFE | sigs.SF_VARIADIC) != 0 { return false; }
+    // an `unsafe` target: `same_shape` requires the dispatch to be `unsafe` too
+    if tf & decls.F_EXTERN_EXPORT != 0 { return false; }
+    if tsf & (sigs.SF_ABI_INTRINSIC | sigs.SF_VARIADIC) != 0 { return false; }
     if x.kn.row_of(t) != NONE { return false; }
     let par = x.ds.parent.as_slice()[tu];
     if x.kn.tr_drop != NONE && (par == x.kn.tr_drop || (par != NONE && (par as usize) < x.sg.trait_ref.len() && x.sg.trait_ref.as_slice()[par as usize] != NONE && x.sg.b_trait.as_slice()[x.sg.trait_ref.as_slice()[par as usize] as usize] == x.kn.tr_drop)) {

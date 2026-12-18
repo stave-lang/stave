@@ -1,0 +1,25 @@
+//~ STDOUT run_unsafe_dispatch.stdout
+// An `unsafe("..") dispatch fn` states the caller's obligation like an `unsafe` fn: its arms are
+// `unsafe` fns of its signature, and each call of it needs `unsafe` and states the obligation for
+// the arm it runs. The output does not depend on the CPU.
+import std.io;
+
+unsafe("p is valid for reads") fn first_v3(p: *const u8) -> u32 needs(avx2) {
+    return unsafe("the caller's obligation") *p as u32;
+}
+
+unsafe("p is valid for reads") fn first_base(p: *const u8) -> u32 {
+    return unsafe("the caller's obligation") *p as u32;
+}
+
+pub unsafe("p is valid for reads") dispatch fn first(p: *const u8) -> u32 {
+    avx2 => first_v3,
+    _ => first_base,
+}
+
+fn main() -> i32 {
+    let x: u8 = 7;
+    let v = unsafe("p points at x") first(&x as *const u8);
+    io.print(f"first {v}\n");
+    return 0;
+}

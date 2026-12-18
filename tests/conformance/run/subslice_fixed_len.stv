@@ -1,0 +1,26 @@
+//~ EXIT 101
+//~ STDOUT subslice_fixed_len.stdout
+//~ STDERR-CONTAINS "panic: Bounds at subslice_fixed_len.stv:13:18 in main.put (thread 0)"
+// `&xs[a..a + K]` has length K: a constant index below K needs no check, one at K or above traps
+// `Bounds` at the index, and the sub-slice itself still traps unless `a + K <= len`.
+import std.io;
+
+fn put(out: &mut [u8], n: usize, k: usize) {
+    let w = &mut out[n..n + 4];
+    w[0] = 1;
+    w[3] = 4;
+    if k >= 4 {
+        let z = w[k];
+        io.print(f"not reached {z}\n");
+    }
+}
+
+fn main() -> i32 {
+    let mut b: [u8; 8] = [0; 8];
+    put(&mut b, 4, 0);
+    let b4 = b[4];
+    let b7 = b[7];
+    io.print(f"{b4} {b7}\n");
+    put(&mut b, 2, 4);
+    return 0;
+}

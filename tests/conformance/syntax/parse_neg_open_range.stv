@@ -1,0 +1,38 @@
+//~ PARSE-ONLY
+// E0031: a range with no end (`a..`) is a sub-slice index only (`&xs[a..]`, `xs[a..]`); anywhere
+// else both ends are written. A missing start (`..b`) and an inclusive range with no end (`a..=`)
+// are no syntax (write `0..b`).
+fn loop_open() {
+    for i in 0.. { } //~ ERROR E0031
+}
+
+fn value_open() {
+    let r = 1..; //~ ERROR E0031
+}
+
+fn paren_open(xs: &[u32]) -> usize {
+    return xs[(1..)].len(); //~ ERROR E0031
+}
+
+fn array_open() {
+    let a = [1..]; //~ ERROR E0031
+}
+
+fn arg_open(xs: &[u32]) {
+    take(1..); //~ ERROR E0031
+}
+
+fn open_start(xs: &[u32]) -> usize {
+    return xs[..2].len(); //~ ERROR E0004
+}
+
+fn open_inclusive(xs: &[u32]) -> usize {
+    return xs[1..=].len(); //~ ERROR E0004
+}
+
+// accepted: the index of a sub-slice
+fn ok(xs: &mut [u32], n: usize) -> usize {
+    let b = &mut xs[n + 1..];
+    b[0] = 1;
+    return xs[1..].len() + xs[0..][n..].len();
+}

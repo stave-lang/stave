@@ -60,6 +60,11 @@ the fn (or fn type) that `->` belongs to, so the type must be parenthesized eith
 the `)` that closes the fn type's last clause; the fix inserts `(` and `)` there, the reading D5
 gives.
 
+**Open range**: an item that parses without error, empty obligation, or returned fn type clause
+but has a `RangeOpen` node (the missing end of `a..`) whose `RangeExpr` is not a direct child of a
+`Postfix` right after its `[` (a sub-slice index) gets E0031 at that range's `..`, of several the
+first in postorder. The item is dropped like one with a syntax error.
+
 ## E0004: expected set and found token
 
 Both parsers print E0004 as `unexpected <found>, expected one of: <expected>` (diagnostics.toml),

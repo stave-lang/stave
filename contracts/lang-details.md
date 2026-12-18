@@ -898,9 +898,12 @@ A dispatch arm target is a fn or method with a body: not a `dispatch fn` (E0705 
 name its arms in the outer dispatch instead), an extern import, or a trait signature. A call of
 the dispatch runs the arm without naming it, as a call through a fn value does, so a fn that may
 not be a fn value is no arm target, by the same check and with the same diagnostic: a `Drop` impl
-method (E0909), an `unsafe` fn, an `extern "C"` export, `thread.join` / `par_for` /
-`par_for_mut` (E0807). A parameter `from` clause is the one exception: the dispatch must have the
-arm's clauses (E0705), so its calls are checked against them. Nor is a fn the compiler knows by
+method (E0909), an `extern "C"` export, `thread.join` / `par_for` / `par_for_mut` (E0807). Two
+refusals are kept by the dispatch's own signature instead, so its calls are checked against them:
+a parameter `from` clause (the dispatch must have the arm's clauses, E0705), and `unsafe`: an
+`unsafe("..") dispatch fn` has `unsafe` arms only, a safe one safe arms only (E0705 case
+`unsafe`); a call of it needs `unsafe` (E0803) and states the obligation for the arm it runs, and
+it is no fn value (E0807). Nor is a fn the compiler knows by
 path an arm target (contracts/intrinsics.md "Paths fixed by the compiler"; E0705 case `known`):
 a check keyed on such a path sees a call of the dispatch, which names the dispatch.
 

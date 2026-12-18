@@ -3,8 +3,9 @@
 // A call of a dispatch runs its arm without naming it, as a call through a fn value does: a fn
 // that may not be a fn value is no arm target, with the diagnostic of the fn value. Each refusal
 // as an arm, then as a fn value: a `Drop` impl method of the program and of std (E0909), an
-// `unsafe` fn, an `extern "C"` export, a thread fn (E0807). A parameter `from` clause is kept by
-// the dispatch's own signature: an arm with one needs a dispatch with the same clause (E0705).
+// `extern "C"` export, a thread fn (E0807). A parameter `from` clause and `unsafe` are kept by the
+// dispatch's own signature: an arm with one needs a dispatch with the same (E0705); as a fn
+// value an `unsafe` fn is E0807.
 import std.arena;
 import std.string;
 import std.thread;
@@ -45,7 +46,7 @@ dispatch fn kill_late(d: &mut D) {
 fn kill_v3(d: &mut D) needs(avx2) { }
 
 dispatch fn run_below(x: u32) -> u32 {
-    _ => below, //~ ERROR E0807
+    _ => below, //~ ERROR E0705
 }
 
 dispatch fn run_exported(x: u64) -> u64 {

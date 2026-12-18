@@ -369,6 +369,15 @@ labels = [{ at = "primary", text = "the returned fn type's `{kw}`, or the fn's o
 fix = { description = "write `-> (fn(..) {kw}(..))` for the returned fn type's clause (the edits), or `-> (fn(..)) {kw}(..)` for the clause of the fn that `->` belongs to", applicability = "maybe", edits = [{ at = "open", replacement = "(" }, { at = "close", replacement = ")" }] }
 
 [[diag]]
+code = "E0031"
+severity = "error"
+area = "lex-parse"
+rule = "a range with no end (`a..`) that is not the index of a sub-slice (`&xs[a..]`, `xs[a..]`): ranges elsewhere (`for`, values, parenthesized, `..=`) write both ends; at the `..` of the item's first such range, the item is dropped"
+message = "a range with no end is only a sub-slice index"
+labels = [{ at = "primary", text = "`..` with no end" }]
+fix = { description = "write the end (`a..n`), or index a slice with it: `&xs[a..]`" }
+
+[[diag]]
 code = "E0101"
 severity = "error"
 area = "resolve"
@@ -1749,8 +1758,9 @@ fix = { description = "add `needs({feature})` to the caller, or make the call in
 code = "E0705"
 severity = "error"
 area = "features"
-rule = "dispatch arm signature differs from the dispatch signature, or the arm target is not a fn with a body. Case `dispatch`: the target is a `dispatch fn`. Case `known`: the target is a fn the compiler knows by path, whose calls it checks by that path"
-holes = { expected = "type", found = "type", target = "path" }
+rule = "dispatch arm signature differs from the dispatch signature, or the arm target is not a fn with a body. Case `dispatch`: the target is a `dispatch fn`. Case `known`: the target is a fn the compiler knows by path, whose calls it checks by that path. Case `unsafe`: the target is an `unsafe` fn and the dispatch is not, or the reverse (a call of an `unsafe` dispatch states the obligation of the arm it runs)"
+holes = { expected = "type", found = "type", target = "path", which = "text-literal" }
+choices = { which = ["an `unsafe` fn of a safe dispatch", "a safe fn of an `unsafe` dispatch"] }
 message = "dispatch arm has type `{found}`, expected `{expected}`"
 labels = [{ at = "primary", text = "this arm's function" }, { at = "dispatch", text = "dispatch signature" }]
 fix = { description = "give the arm's function the type `{expected}` (the dispatch signature, with needs = dispatch needs + the arm's features)" }
@@ -1759,6 +1769,11 @@ fix = { description = "give the arm's function the type `{expected}` (the dispat
 message = "dispatch arm names `dispatch fn` `{target}`: an arm target is a fn with a body"
 labels = [{ at = "primary", text = "a `dispatch fn`" }, { at = "dispatch", text = "this dispatch" }]
 fix = { description = "name the arms of `{target}` in this dispatch directly, each fn that has the features of its arm" }
+
+[diag.cases.unsafe]
+message = "dispatch arm `{target}` is {which}: an arm has the dispatch's signature, `unsafe` included"
+labels = [{ at = "primary", text = "this arm's function" }, { at = "dispatch", text = "this dispatch" }]
+fix = { description = "mark the dispatch and every arm `unsafe(\"..\")` with one obligation, or none of them: a call of an `unsafe` dispatch states it for the arm it runs" }
 
 [diag.cases.known]
 message = "dispatch arm names `{target}`, a fn the compiler checks at each call by its path: a call of the dispatch would skip those checks"
