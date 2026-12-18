@@ -185,6 +185,25 @@ test fn size_and_the_budget_cut_follow_the_limits() {
     debug.assert(dumps(&lines, &ls, &none), "a caller above CAP grows by nothing");
 }
 
+// A callee of closed size 4 called once before a loop and once in it.
+fn loop_rows() -> [&str; 22] {
+    return ["stave.ir 4 \"x86_64-linux-v2\" release checked", "type t0 int u 64", "type t1 bool", "fn @0 m.mid(t0) -> t0 {", "b0(%0: t0):", "  %1 = add.wrap t0 %0 1", "  %2 = add.wrap t0 %1 2", "  %3 = add.wrap t0 %2 3", "  %4 = add.wrap t0 %3 4", "  ret %4", "}", "fn @1 m.top(t0) -> t0 {", "b0(%0: t0):", "  %1 = call t0 @0 %0", "  br b1(%1)", "b1(%2: t0):", "  %3 = call t0 @0 %2", "  %4 = lt t1 %3 100", "  cbr %4 b1(%3) b2()", "b2():", "  ret %3", "}"];
+}
+
+test fn a_row_in_a_loop_is_held_to_threshold_loop() {
+    let lines = loop_rows();
+    let mut lim = decide.Limits.table();
+    debug.assert(lim.set(mem.str_bytes("threshold"), 3) && lim.set(mem.str_bytes("threshold_loop"), 4), "threshold 3, threshold_loop 4");
+    let want = ["round 1", "fn @0 size 4 closed 4 slots 0 level 0", "fn @1 size 8 closed 9 slots 0 level 1", "site @1 b0 0 @0 4 size", "site @1 b1 0 @0 4 inline"];
+    debug.assert(dumps(&lines, &lim, &want), "the row in the loop takes T_LOOP, the one before it T");
+    debug.assert(lim.set(mem.str_bytes("threshold_loop"), 3), "threshold_loop 3");
+    let none = ["round 1", "fn @0 size 4 closed 4 slots 0 level 0", "fn @1 size 8 closed 8 slots 0 level 1", "site @1 b0 0 @0 4 size", "site @1 b1 0 @0 4 size"];
+    debug.assert(dumps(&lines, &lim, &none), "S(g) > T_LOOP: both rows are size");
+    debug.assert(lim.set(mem.str_bytes("threshold"), 4) && lim.set(mem.str_bytes("threshold_loop"), 0), "threshold 4, threshold_loop 0");
+    let both = ["round 1", "fn @0 size 4 closed 4 slots 0 level 0", "fn @1 size 8 closed 10 slots 0 level 1", "site @1 b0 0 @0 4 inline", "site @1 b1 0 @0 4 inline"];
+    debug.assert(dumps(&lines, &lim, &both), "T_LOOP below T takes nothing away from a row in a loop");
+}
+
 test fn limits_refuse_what_k3_refuses() {
     let mut lim = decide.Limits.table();
     debug.assert(lim.set(mem.str_bytes("call_saved"), 3) && lim.call_saved == 3, "W_CALL = w(call)");
@@ -310,6 +329,12 @@ test fn c2_repeats_until_no_instruction_folds() {
     let lines = ["stave.ir 4 \"x86_64-linux-v2\" release opt", "type t0 int u 64", "type t1 bool", "fn @0 m.f(t1) -> t0 {", "b0(%0: t1):", "  br b2()", "b1():", "  %2 = mul t0 %1 4", "  ret %2", "b2():", "  %1 = add t0 2 3", "  cbr %0 b1() b3()", "b3():", "  ret 0", "}"];
     let want = ["stave.ir 4 \"x86_64-linux-v2\" release opt", "type t0 int u 64", "type t1 bool", "fn @0 m.f(t1) -> t0 {", "b0(%0: t1):", "  cbr %0 b1() b2()", "b1():", "  ret 20", "b2():", "  ret 0", "}"];
     debug.assert(cleans_to(&lines, &want, 1), "C2: the mul printed before the add it reads folds in the same round");
+}
+
+test fn c2_forwards_a_get_of_a_make() {
+    let lines = ["stave.ir 4 \"x86_64-linux-v2\" release opt", "type t0 int u 64", "type t1 tuple t0 t0", "type t2 array t0 2", "fn @0 m.f(t0, t0, t0) -> t0 {", "b0(%0: t0, %1: t0, %2: t0):", "  %3 = make t1 %0 %1", "  %4 = get t0 %3 1", "  %5 = make t2 %4 7", "  %6 = get t0 %5 0", "  %7 = get t0 %5 1", "  %8 = get t0 %5 %2", "  %9 = get t0 %5 2", "  %10 = add.wrap t0 %6 %7", "  %11 = add.wrap t0 %10 %8", "  %12 = add.wrap t0 %11 %9", "  ret %12", "}"];
+    let want = ["stave.ir 4 \"x86_64-linux-v2\" release opt", "type t0 int u 64", "type t1 array t0 2", "fn @0 m.f(t0, t0, t0) -> t0 {", "b0(%0: t0, %1: t0, %2: t0):", "  %3 = make t1 %1 7", "  %4 = get t0 %3 %2", "  %5 = get t0 %3 2", "  %6 = add.wrap t0 %1 7", "  %7 = add.wrap t0 %6 %4", "  %8 = add.wrap t0 %7 %5", "  ret %8", "}"];
+    debug.assert(cleans_to(&lines, &want, 1), "C2: a constant index below the make's operand count reads that operand; a dynamic index and one past the length stay");
 }
 
 test fn c3_switch_and_cbr_on_constants_become_br() {

@@ -20,6 +20,7 @@ import std.vec;
 // The limits of opt.toml `[limits]` (K1) for one run.
 pub struct Limits {
     pub threshold: u64,
+    pub threshold_loop: u64,
     pub cap: u64,
     pub call_saved: u64,
     pub slot_callee: u64,
@@ -30,7 +31,7 @@ pub struct Limits {
 
 impl Limits {
     pub fn table() -> Limits {
-        return Limits.{ threshold: opt_table.OPT_THRESHOLD as u64, cap: opt_table.OPT_CAP as u64, call_saved: opt_table.OPT_CALL_SAVED as u64, slot_callee: opt_table.OPT_SLOT_CALLEE, slot_caller: opt_table.OPT_SLOT_CALLER, rounds: opt_table.OPT_ROUNDS as u64, unbounded: false };
+        return Limits.{ threshold: opt_table.OPT_THRESHOLD as u64, threshold_loop: opt_table.OPT_THRESHOLD_LOOP as u64, cap: opt_table.OPT_CAP as u64, call_saved: opt_table.OPT_CALL_SAVED as u64, slot_callee: opt_table.OPT_SLOT_CALLEE, slot_caller: opt_table.OPT_SLOT_CALLER, rounds: opt_table.OPT_ROUNDS as u64, unbounded: false };
     }
 
     // `--limit NAME=N`: false for a name that is no limit, `rounds` 0, or a `call_saved` above
@@ -38,6 +39,8 @@ impl Limits {
     pub fn set(&mut self, name: &[u8], n: u64) -> bool {
         if name.eq(mem.str_bytes("threshold")) {
             self.threshold = n;
+        } else if name.eq(mem.str_bytes("threshold_loop")) {
+            self.threshold_loop = n;
         } else if name.eq(mem.str_bytes("cap")) {
             self.cap = n;
         } else if name.eq(mem.str_bytes("call_saved")) {
@@ -61,6 +64,8 @@ pub struct Decision {
     // S and SB per fn (0 without a body)
     pub closed: vec.Vec<u64>,
     pub slots: vec.Vec<u64>,
+    // LP per fn: its expanded body has a loop
+    pub looped: vec.Vec<bool>,
     // per site row of the facts: its verdict (`facts.V_*`)
     pub verdict: vec.Vec<u8>,
 }
@@ -74,7 +79,7 @@ fn first(a: u8, b: u8) -> u8 {
 
 pub fn decide(m: &model.Module, fx: &facts.Facts, lim: &Limits) -> Decision {
     let nf = m.fns();
-    let mut d = Decision.{ closed: col.filled(nf, 0u64), slots: col.filled(nf, 0u64), verdict: col.filled(fx.site_f.len(), facts.V_INLINE) };
+    let mut d = Decision.{ closed: col.filled(nf, 0u64), slots: col.filled(nf, 0u64), looped: col.filled(nf, false), verdict: col.filled(fx.site_f.len(), facts.V_INLINE) };
     let order = sort.sort_perm(fx.level.as_slice());
     let mut cand = vec.Vec::<u32>.new();
     let mut key = vec.Vec::<u64>.new();
@@ -85,12 +90,23 @@ pub fn decide(m: &model.Module, fx: &facts.Facts, lim: &Limits) -> Decision {
         key.clear();
         let lo = fx.site_off.as_slice()[f] as usize;
         let hi = fx.site_off.as_slice()[f + 1] as usize;
+        let mut looped = vec.Vec::<bool>.new();
+        let mut asked = false;
         for r in lo..hi {
             let g = fx.site_g.as_slice()[r] as usize;
             let mut v = first(fx.callee.as_slice()[g], fx.caller.as_slice()[r]);
             if v == facts.V_INLINE {
                 debug.assert(fx.level.as_slice()[g] < fx.level.as_slice()[f], "a callee that passes F8 lies in a lower level");
-                if !lim.unbounded && d.closed.as_slice()[g] > lim.threshold {
+                let s = d.closed.as_slice()[g];
+                let mut big = !lim.unbounded && s > lim.threshold;
+                if big && s <= lim.threshold_loop && !d.looped.as_slice()[g] {
+                    if !asked {
+                        looped = facts.in_loop(m, fx, f);
+                        asked = true;
+                    }
+                    big = !looped.as_slice()[r - lo];
+                }
+                if big {
                     v = facts.V_SIZE;
                 } else if !lim.unbounded && d.slots.as_slice()[g] > lim.slot_callee {
                     v = facts.V_SLOTS;
@@ -108,6 +124,7 @@ pub fn decide(m: &model.Module, fx: &facts.Facts, lim: &Limits) -> Decision {
         let mut grow: u64 = 0;
         let mut calls: u64 = 0;
         let mut sb = fx.slot0.as_slice()[f];
+        let mut lp = fx.looped.as_slice()[f];
         let p = sort.sort_perm(key.as_slice());
         for c in 0..cand.len() {
             let r = cand.as_slice()[p.as_slice()[c] as usize] as usize;
@@ -121,6 +138,7 @@ pub fn decide(m: &model.Module, fx: &facts.Facts, lim: &Limits) -> Decision {
                 grow = grow +| s;
                 calls = calls + 1;
                 sb = sb +| z;
+                lp = lp || d.looped.as_slice()[g];
             } else {
                 d.verdict.as_mut_slice()[r] = facts.V_BUDGET;
             }
@@ -129,6 +147,7 @@ pub fn decide(m: &model.Module, fx: &facts.Facts, lim: &Limits) -> Decision {
         debug.assert(up >= calls * lim.call_saved, "a closed size is never negative (K3)");
         d.closed.as_mut_slice()[f] = up - calls * lim.call_saved;
         d.slots.as_mut_slice()[f] = sb;
+        d.looped.as_mut_slice()[f] = lp;
     }
     return d;
 }

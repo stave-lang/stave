@@ -41,6 +41,7 @@ struct RawTable {
 #[serde(deny_unknown_fields)]
 pub struct Limits {
     pub threshold: u32,
+    pub threshold_loop: u32,
     pub cap: u32,
     pub call_saved: u32,
     pub slot_callee: u64,
@@ -151,6 +152,7 @@ pub fn emit_stave(t: &Table) -> String {
     o += "// every op with that prefix that no other row names), OPT_OP_WEIGHT[i], OPT_OP_REMOVABLE[i]\n";
     o += "// (`REMOVABLE_*`), OPT_OP_FOLD[i] (`FOLD_*`).\n\n";
     let _ = writeln!(o, "pub const OPT_THRESHOLD: u32 = {};", l.threshold);
+    let _ = writeln!(o, "pub const OPT_THRESHOLD_LOOP: u32 = {};", l.threshold_loop);
     let _ = writeln!(o, "pub const OPT_CAP: u32 = {};", l.cap);
     let _ = writeln!(o, "pub const OPT_CALL_SAVED: u32 = {};", l.call_saved);
     let _ = writeln!(o, "pub const OPT_SLOT_CALLEE: u64 = {};", l.slot_callee);
@@ -214,6 +216,7 @@ mod tests {
     const SMALL: &str = r#"
 [limits]
 threshold = 32
+threshold_loop = 64
 cap = 2000
 call_saved = 3
 slot_callee = 64

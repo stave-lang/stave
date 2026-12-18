@@ -411,9 +411,27 @@ impl Body {
         return changed;
     }
 
+    // C2 `get` of a `make`: instruction i is `get` of the result of the live `make` def[v] at an
+    // int constant index below that `make`'s operand count; its result becomes that operand. An
+    // array `make` has one operand per element, so the index is in range and nothing traps.
+    fn forward_get(&self, m: &model.Module, def: &[u32], i: usize) -> (bool, u8, u32) {
+        let lo = self.i_lo.as_slice()[i] as usize;
+        if self.i_n.as_slice()[i] != 2 || self.ok.as_slice()[lo] != model.O_VALUE { return (false, 0, 0); }
+        let v = self.oi.as_slice()[lo] as usize;
+        if v >= def.len() || def[v] == NONE { return (false, 0, 0); }
+        let d = def[v] as usize;
+        if !self.i_live.as_slice()[d] || self.i_op.as_slice()[d] != term.IR_T_KW_MAKE { return (false, 0, 0); }
+        let (c, hi, k) = self.int_const(m, lo + 1);
+        if !c || hi != 0 || k >= self.i_n.as_slice()[d] as u64 { return (false, 0, 0); }
+        let x = self.i_lo.as_slice()[d] as usize + k as usize;
+        let (rk, ri) = self.resolve(self.ok.as_slice()[x], self.oi.as_slice()[x]);
+        return (true, rk, ri);
+    }
+
     // Whether instruction i folds (C2), and the operand its result becomes.
-    fn fold(&mut self, m: &mut model.Module, cl: &Classes, i: usize) -> (bool, u8, u32) {
+    fn fold(&mut self, m: &mut model.Module, cl: &Classes, def: &[u32], i: usize) -> (bool, u8, u32) {
         let op = self.i_op.as_slice()[i];
+        if op == term.IR_T_KW_GET { return self.forward_get(&*m, def, i); }
         let f = cl.fold_of(op, self.i_intr.as_slice()[i]);
         let lo = self.i_lo.as_slice()[i] as usize;
         let n = self.i_n.as_slice()[i] as usize;
@@ -450,6 +468,11 @@ impl Body {
     // C2: folds until no instruction folds; each sweep reads operands through the replacements
     // so far.
     fn fold_constants(&mut self, m: &mut model.Module, cl: &Classes) -> bool {
+        let mut def = col.filled(self.rk.len(), NONE);
+        for i in 0..self.i_res.len() {
+            let r = self.i_res.as_slice()[i];
+            if r != NONE && self.i_op.as_slice()[i] == term.IR_T_KW_MAKE { def.as_mut_slice()[r as usize] = i as% u32; }
+        }
         let mut changed = false;
         loop {
             let mut more = false;
@@ -463,7 +486,7 @@ impl Body {
                     let olo = self.i_lo.as_slice()[i] as usize;
                     let on = self.i_n.as_slice()[i] as usize;
                     self.rewrite(olo, on);
-                    let (folds, k, id) = self.fold(m, cl, i);
+                    let (folds, k, id) = self.fold(m, cl, def.as_slice(), i);
                     if !folds { continue; }
                     self.i_live.as_mut_slice()[i] = false;
                     self.replace(r, k, id);
