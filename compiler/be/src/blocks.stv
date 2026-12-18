@@ -97,25 +97,48 @@ pub fn value_of(m: &model.Module, k: usize) -> u32 {
 // Every value operand of block k in reading order: its instructions' operands, the operand its
 // terminator tests or returns, then its targets' arguments, appended to `out`.
 pub fn block_uses(m: &model.Module, bd: &Body, k: usize, out: &mut vec.Vec<u32>) {
+    let mut at = vec.Vec::<u32>.new();
+    use_sites(m, bd, k, out, &mut at, false);
+}
+
+// As `block_uses`, and per operand appended to `at` the instruction reading it: its index in the
+// body (`Body.ni` numbering, so the body must be `contiguous`), the block's end (one past its last
+// instruction) for the terminator.
+pub fn block_use_sites(m: &model.Module, bd: &Body, k: usize, out: &mut vec.Vec<u32>, at: &mut vec.Vec<u32>) {
+    use_sites(m, bd, k, out, at, true);
+}
+
+fn use_sites(m: &model.Module, bd: &Body, k: usize, out: &mut vec.Vec<u32>, at: &mut vec.Vec<u32>, sites: bool) {
     let (il, ih) = bd.insts(m, k);
     for i in il..ih {
         let ol = m.ins_opnd_lo.as_slice()[i] as usize;
         for o in ol..ol + m.ins_opnd_n.as_slice()[i] as usize {
             let v = value_of(m, o);
-            if v != NONE { out.push(v); }
+            if v != NONE {
+                out.push(v);
+                if sites { at.push((i - bd.ilo) as% u32); }
+            }
         }
     }
+    // a body that is not contiguous gets no sites (`Body.ni` numbering needs `contiguous`)
+    let end = if sites then (ih - bd.ilo) as% u32 else 0u32;
     let top = m.blk_topnd.as_slice()[bd.blo + k];
     if top != NONE {
         let v = value_of(m, top as usize);
-        if v != NONE { out.push(v); }
+        if v != NONE {
+            out.push(v);
+            if sites { at.push(end); }
+        }
     }
     let (tl, th) = bd.targets(m, k);
     for t in tl..th {
         let ol = m.tgt_opnd_lo.as_slice()[t] as usize;
         for o in ol..ol + m.tgt_opnd_n.as_slice()[t] as usize {
             let v = value_of(m, o);
-            if v != NONE { out.push(v); }
+            if v != NONE {
+                out.push(v);
+                if sites { at.push(end); }
+            }
         }
     }
 }
@@ -202,6 +225,107 @@ impl Edges {
         if out.hdr.len() > 0 { out.blocks.end_row(); }
         return out;
     }
+}
+
+// One execution per entry of the fn, in `frequencies`' fixed point.
+pub const FREQ_ONE: u64 = 1u64 << 16;
+// The estimated executions per loop entry of a block in the loop.
+const TRIPS: u64 = 8;
+// The weight of an edge into a block that only leaves the fn against any other edge.
+const EXIT_EDGE: u64 = 1;
+const STAY_EDGE: u64 = 16;
+
+// Per block an estimate of how often it runs per entry of fn f (`FREQ_ONE` once), from the
+// shape of the control flow alone. Over the reverse postorder, a block gets from each forward
+// edge into it its source's estimate times the edge's share among the source's forward edges: an
+// edge into an exit block (one that ends in `ret` or `unreachable`, or a `br` into an exit
+// block: an early return, an error path, a trap) weighs `EXIT_EDGE`, every other `STAY_EDGE`.
+// A loop header (the target of a back edge) runs `TRIPS` times per entry; an edge out of loops
+// multiplies its share by `TRIPS` per loop it leaves, a block gets at most `FREQ_ONE` times
+// `TRIPS` per loop that holds it. Unreachable blocks get 0.
+pub fn frequencies(m: &model.Module, f: usize, g: &Edges) -> vec.Vec<u64> {
+    let bd = body(m, f);
+    let nb = g.c.nb;
+    let mut freq = col.filled(nb, 0u64);
+    if nb == 0 || bd.nb != nb { return freq; }
+    let rpo = g.c.rpo.as_slice();
+    let mut at = col.filled(nb, NONE);
+    for k in 0..rpo.len() {
+        let b = rpo[k] as usize;
+        if b < nb { at.as_mut_slice()[b] = k as% u32; }
+    }
+    let mut exit = col.filled(nb, false);
+    let mut k = rpo.len();
+    while k > 0 {
+        k = k - 1;
+        let b = rpo[k] as usize;
+        if b >= nb { continue; }
+        let kind = m.blk_tkind.as_slice()[bd.blo + b];
+        if kind == model.TM_RET || kind == model.TM_UNREACHABLE {
+            exit.as_mut_slice()[b] = true;
+        } else if kind == model.TM_BR {
+            let ss = g.succs(b);
+            if ss.len() == 1 {
+                let t = ss[0] as usize;
+                // a forward `br` only: a back edge closes a loop
+                let e = t < nb && at.as_slice()[t] > (k as% u32) && exit.as_slice()[t];
+                exit.as_mut_slice()[b] = e;
+            }
+        }
+    }
+    let mut header = col.filled(nb, false);
+    for j in 0..g.c.back_to.len() {
+        let h = g.c.back_to.as_slice()[j] as usize;
+        if h < nb { header.as_mut_slice()[h] = true; }
+    }
+    let depth = g.loop_depths();
+    let dep = depth.as_slice();
+    // `cap[d]`: the most a block at loop depth d gets
+    let mut cap = vec.Vec::<u64>.with_capacity(256);
+    let mut c = FREQ_ONE;
+    for d in 0..256usize {
+        cap.push(c);
+        if d < 8 { c = c * TRIPS; }
+    }
+    for k in 0..rpo.len() {
+        let b = rpo[k] as usize;
+        if b >= nb { continue; }
+        let mut n: u64 = 0;
+        if k == 0 {
+            n = FREQ_ONE;
+        } else {
+            let ps = g.preds(b);
+            for j in 0..ps.len() {
+                let p = ps[j] as usize;
+                if p >= nb || at.as_slice()[p] >= (k as% u32) { continue; }
+                // the source's forward edges, one per edge
+                let ss = g.succs(p);
+                let mut total: u64 = 0;
+                let mut mine: u64 = 0;
+                for e in 0..ss.len() {
+                    let t = ss[e] as usize;
+                    if t >= nb || at.as_slice()[t] <= at.as_slice()[p] { continue; }
+                    let w = if exit.as_slice()[t] then EXIT_EDGE else STAY_EDGE;
+                    total = total + w;
+                    if t == b { mine = mine + w; }
+                }
+                if total == 0 { continue; }
+                let mut share = freq.as_slice()[p] / total * mine;
+                let dp = dep[p];
+                let db = dep[b];
+                let mut d = db;
+                while d < dp && d < 8 {
+                    share = share *| TRIPS;
+                    d = d + 1;
+                }
+                n = n +| share;
+            }
+            if header.as_slice()[b] { n = n *| TRIPS; }
+        }
+        let lim = cap.as_slice()[dep[b] as usize];
+        freq.as_mut_slice()[b] = if n > lim then lim else n;
+    }
+    return freq;
 }
 
 // The emission order of a release build: every reachable block, the entry first, a definition
