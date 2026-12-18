@@ -193,7 +193,12 @@ impl asm.Asm {
         let d = op.desc();
         check_imm(d, imm, 8)?;
         let rm = legacy_rm(d, src)?;
-        return self.legacy_d(d, dst.num(), rm, Option.Some(imm));
+        self.legacy_d(d, dst.num(), rm, Option.Some(imm))?;
+        match op.extra_feature() {
+            Option.Some(f) => { self.note(f); }
+            Option.None => {}
+        }
+        return Result.Ok(());
     }
 
     // `op dst, src, imm8` (`pshufd`, `roundps`, ...).
@@ -353,6 +358,10 @@ impl asm.Asm {
         let rm = vrm(d, l, b)?;
         self.vex_d(d, l, dst.vreg().num(), a.vreg().num(), rm, Option.Some(imm))?;
         self.note(op.feature(l.l256()));
+        match op.extra_feature() {
+            Option.Some(f) => { self.note(f); }
+            Option.None => {}
+        }
         return Result.Ok(());
     }
 

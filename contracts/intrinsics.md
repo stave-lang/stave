@@ -36,7 +36,8 @@ auxiliary vector on the initial stack.
 
 **CPU feature detection**: `runtime.cpu.detect() -> u64` returns the **feature word**: bit i is
 feature i of the compiler's closed feature list (`crates/stave-target/src/features.rs`, the order of LANG.md §4 Features:
-`sse42` = bit 0 … `sve2` = bit 22, `cuda` = bit 23, never set by the CPU probe). The constants
+`sse42` = bit 0 … `sve2` = bit 22, `cuda` = bit 23 and the wasm32 `simd128` = bit 24, never set by
+the CPU probe, `pclmul` = bit 25, `pmull` = bit 26). The constants
 `runtime.cpu.SSE42 …` and the `std.cpu` names are these masks; a test checks them against the
 compiler. The probe (`arch.cpu.probe`, per arch) sets a feature when its row below holds; then
 **closure**: a feature stays set only if every feature it implies (transitively, per
@@ -87,12 +88,13 @@ read only if leaf 0 EAX ≥ 7; sub-leaf 1 only if leaf 07H.0 EAX ≥ 1.
 | `bmi2` | 07H.0 EBX[8] | | `avx512vbmi2` | 07H.0 ECX[6] |
 | `avx512f` | 07H.0 EBX[16] | | `avx512bitalg` | 07H.0 ECX[12] |
 | `avx512fp16` | 07H.0 EDX[23] | | `avx512vpopcntdq` | 07H.0 ECX[14] |
-| `avx512bf16` | 07H.1 EAX[5] | | | |
+| `avx512bf16` | 07H.1 EAX[5] | | `pclmul` | 01H ECX[1] |
 
 OS state: `xgetbv(0)` (XCR0) is read only if 01H ECX[26] (XSAVE) and ECX[27] (OSXSAVE) are set,
 else XCR0 counts as 0. AVX-class features (`avx avx2 fma f16c` and every `avx512*`) need
 `XCR0 & 0x6 == 0x6` (SSE, YMM state); AVX-512-class features (`avx512*`) also need
-`XCR0 & 0xe6 == 0xe6` (opmask, ZMM_Hi256, Hi16_ZMM). `sse42` and `bmi2` need no OS state.
+`XCR0 & 0xe6 == 0xe6` (opmask, ZMM_Hi256, Hi16_ZMM). `sse42`, `bmi2` and `pclmul` need no OS
+state.
 `bmi2` also needs BMI1 (07H.0 EBX[3]) and LZCNT (80000001H ECX[5], read only if leaf 80000000H
 EAX ≥ 80000001H): code compiled with `bmi2` uses `tzcnt` and `lzcnt`.
 
@@ -106,6 +108,7 @@ AArch64 (Linux `arch/arm64/include/uapi/asm/hwcap.h`):
 | `bf16` | `AT_HWCAP2` bit 14 (`HWCAP2_BF16`) |
 | `sve` | `AT_HWCAP` bit 22 (`HWCAP_SVE`) |
 | `sve2` | `AT_HWCAP2` bit 1 (`HWCAP2_SVE2`) |
+| `pmull` | `AT_HWCAP` bit 4 (`HWCAP_PMULL`) |
 
 **`ccallN`** calls C functions whose address comes from `dl_sym` (below; e.g. the
 CUDA driver table of `std.gpu`). Only integer-class arguments and results: pointers and integers,

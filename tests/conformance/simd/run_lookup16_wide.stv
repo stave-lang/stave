@@ -1,0 +1,75 @@
+//~ STDOUT run_lookup16_wide.stdout
+//~ TARGET x86_64-linux-v3
+//~ ARGS --release
+// 32 bytes: `lookup16` reads each 16-byte block's own table (one `vpshufb`), `extract` reaches
+// the upper block, and `split` halves feed `get`s straight from the vector's register.
+import std.io;
+import std.mem;
+
+fn show(v: u8x32) {
+    let mut out: [u8; 32] = [0; 32];
+    v.store(&mut out, 0);
+    for j in 0usize..32 {
+        let x = out[j];
+        io.print(f"{x} ");
+    }
+    io.print(f"\n");
+}
+
+// The low nibble classes of a JSON scanner: one lookup per nibble, the two ANDed.
+fn classify(v: u8x32, lo_t: u8x32, hi_t: u8x32) -> u8x32 {
+    let lo = v & u8x32.splat(15);
+    let hi = (v >> 4) & u8x32.splat(15);
+    return lo_t.lookup16(lo) & hi_t.lookup16(hi);
+}
+
+fn halves(v: u8x32) -> u8x16 {
+    let (a, b) = v.split();
+    return a +% b;
+}
+
+fn main() -> i32 {
+    let mut tb: [u8; 32] = [0; 32];
+    let mut ib: [u8; 32] = [0; 32];
+    for j in 0usize..32 {
+        tb[j] = (j * 3) as% u8;
+        ib[j] = (j * 37 + 5) as% u8;
+    }
+    let t = u8x32.load(&tb, 0);
+    let i = u8x32.load(&ib, 0);
+    show(t.lookup16(i));
+
+    let text = "{\"a\": [1, 2], \"bc\": \"x yz\"}\t\n   ";
+    let bytes = mem.str_bytes(text);
+    let v = u8x32.load(bytes, 0);
+    let mut lt: [u8; 32] = [0; 32];
+    let mut ht: [u8; 32] = [0; 32];
+    for j in 0usize..32 {
+        let n = j % 16;
+        lt[j] = if n == 11 || n == 13 then 1u8 else if n == 12 then 2u8 else if n == 10 then 4u8 else 0u8;
+        ht[j] = if n == 5 || n == 7 then 3u8 else if n == 3 then 4u8 else if n == 2 then 6u8 else 0u8;
+    }
+    show(classify(v, u8x32.load(&lt, 0), u8x32.load(&ht, 0)));
+
+    let e20 = t.extract::<20>();
+    let w = t.bitcast::<u64x4>();
+    let (w0, w3) = (w.extract::<0>(), w.extract::<3>());
+    let s = i.bitcast::<i16x16>();
+    let (s9, s15) = (s.extract::<9>(), s.extract::<15>());
+    let fb: [f64; 4] = [1.0, 2.5, -3.75, 8.0];
+    let f = f64x4.load(&fb, 0);
+    let (f2, f3) = (f.extract::<2>(), f.extract::<3>());
+    let gb: [f32; 8] = [0.5, 1.5, 2.5, 3.5, 4.5, -5.5, 6.5, 7.5];
+    let g = f32x8.load(&gb, 0);
+    let g5 = g.extract::<5>();
+    io.print(f"{e20} {w0} {w3} {s9} {s15} {f2} {f3} {g5}\n");
+
+    let h = halves(t);
+    let mut hb: [u8; 16] = [0; 16];
+    h.store(&mut hb, 0);
+    let (h0, h15) = (hb[0], hb[15]);
+    let (lo, hi) = i.split();
+    show(u8x32.join(hi, lo));
+    io.print(f"{h0} {h15}\n");
+    return 0;
+}

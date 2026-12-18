@@ -383,6 +383,26 @@ impl cg.Cg {
         return cg.ck(self.a.sse_movd_r(s, asm.Rm.R(g), x));
     }
 
+    // The low (`hi` false) or high 64 bits of the carry-less product of the `u64`s a and b.
+    pub fn clmul(&mut self, hi: bool, a: cg.Opnd, b: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        if !self.fx.pclmul { return Result.Err(cg.unsup("clmul without `pclmul`")); }
+        let ga = self.read_g(a)?;
+        let gb = self.read_g(b)?;
+        let (x, t) = (cg.xs0(), cg.xs1());
+        self.vmovd_xg(asm.Size.Q, x, ga)?;
+        self.vmovd_xg(asm.Size.Q, t, gb)?;
+        self.vbi(vex_ops.VBinI.Pclmulqdq, false, x, t, 0)?;
+        let g = self.alloc_g()?;
+        if !hi {
+            self.vmovd_gx(asm.Size.Q, g, x)?;
+        } else if self.vex() {
+            cg.ck(self.a.vex_pextr(vex_ops.PExtr.Pextrq, asm.Rm.R(g), x, 1))?;
+        } else {
+            cg.ck(self.a.sse_pextr(vex_ops.PExtr.Pextrq, asm.Rm.R(g), x, 1))?;
+        }
+        return self.bind_g(v, g);
+    }
+
     // The flags of `ptest a, b`.
     pub fn vptest(&mut self, wide: bool, a: asm.Xmm, b: asm.Xmm) -> Result<(), cg.Fault> {
         return self.vu(vex_ops.VUn.Ptest, wide, a, b);

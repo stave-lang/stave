@@ -59,21 +59,25 @@ pub const BF16: u64 = 1 << 20;
 pub const SVE: u64 = 1 << 21;
 pub const SVE2: u64 = 1 << 22;
 pub const CUDA: u64 = 1 << 23;
+// Bit 24 is the wasm32 `simd128`, which no CPU probe reports.
+pub const SIMD128: u64 = 1 << 24;
+pub const PCLMUL: u64 = 1 << 25;
+pub const PMULL: u64 = 1 << 26;
 
-pub const NFEATURES: usize = 24;
+pub const NFEATURES: usize = 27;
 
 // Internal dispatch bits masked out of `std.cpu.features()`.
 pub const NO_CUDA: u64 = 1 << 62;
 pub const TRACE: u64 = 1 << 63;
 
 // The feature names in bit order, one space apart (a test checks them against the compiler).
-const NAMES: &str = "sse42 avx avx2 fma bmi2 f16c avx512f avx512bw avx512vl avx512dq avx512cd avx512vbmi avx512vbmi2 avx512vpopcntdq avx512bitalg avx512fp16 avx512bf16 neon fp16 dotprod bf16 sve sve2 cuda";
+const NAMES: &str = "sse42 avx avx2 fma bmi2 f16c avx512f avx512bw avx512vl avx512dq avx512cd avx512vbmi avx512vbmi2 avx512vpopcntdq avx512bitalg avx512fp16 avx512bf16 neon fp16 dotprod bf16 sve sve2 cuda simd128 pclmul pmull";
 
 const MSG_CAP: usize = 512;
 const NAME_CAP: usize = 64;
 
 // CLOSURE[i]: feature i and everything it implies, transitively.
-const CLOSURE: [u64; 24] = [
+const CLOSURE: [u64; 27] = [
     SSE42,
     SSE42 | AVX,
     SSE42 | AVX | AVX2,
@@ -98,6 +102,9 @@ const CLOSURE: [u64; 24] = [
     NEON | FP16 | SVE,
     NEON | FP16 | SVE | SVE2,
     CUDA,
+    SIMD128,
+    SSE42 | PCLMUL,
+    NEON | PMULL,
 ];
 
 // The largest subset of `raw` closed under implication: feature i stays iff CLOSURE[i] ⊆ raw.

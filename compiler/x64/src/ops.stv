@@ -1628,6 +1628,7 @@ impl cg.Cg {
     pub fn get(&mut self, agg: cg.Opnd, k: cg.Opnd, rt: u32, v: u32) -> Result<(), cg.Fault> {
         if agg.kind != model.O_VALUE { return Result.Err(cg.bad("get of a non-value")); }
         let e = agg.id;
+        if self.split_folded(e) { return self.split_half(e, k, v); }
         let et = self.vty(e)?;
         self.layout_of(et)?;
         let (_, _, _, sh) = lay.of(&self.cx.layouts, et);

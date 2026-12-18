@@ -413,6 +413,7 @@ instructions; the trap kind is the matching panic kind (`Overflow`, `Bounds`, `D
 | `copysign min max min_num max_num` | `a b` | `f32`/`f64` scalar float ops (`copysign` bit-exact; `min`/`max` propagate NaN with `-0.0 < +0.0`; `min_num`/`max_num` treat any NaN as missing and yield quiet NaN if both are NaN) |
 | `fma` | `a b c` | `f32`/`f64` fused `a * b + c` with one rounding |
 | `mul.wide` | `a b` | `i32`/`i64`/`u32`/`u64` → `tuple (hi, lo)`: the exact double-width product, `hi` signed iff the type is, `lo` its low bits |
+| `clmul clmul_hi` | `a b` | `u64` only: the low / high 64 bits of the 127-bit carry-less (GF(2)[x]) product; in a fn whose features have `pclmul` (x86-64) or `pmull` (AArch64) only (simd-ops.md "Per-function feature sets") |
 | `eq ne lt le gt ge` | `a b` | result `bool`; ints by signedness, floats IEEE (unordered: only `ne` true); pointers and fn values `eq`/`ne` only |
 | `select` | `c a b` | `c ? a : b`: `c` is `bool`, `a` and `b` have the result type (any type, aggregates included). Both operands are already computed; a backend emits no branch on `c` and no memory access whose address depends on `c` (a conditional move per scalar or per 8-byte word). A mask `c` with vector operands of its shape is the lane-wise form, verified when vector lowering lands |
 | `cast cast.wrap cast.sat cast.round cast.try` | `x` | `as as% as\| as~ as?` (allowed pairs: below); `cast.try` yields the `Option` instance |
@@ -452,7 +453,8 @@ ops take the lane semantics of the scalar op; V = the vector result type, M = `m
 | `vec.reduce_add reduce_add_wrap reduce_min reduce_max reduce_and reduce_or` | `v` | lane type; tree: lane i with lane i+N/2 until one lane remains (`reduce_add`: float lanes; `reduce_add_wrap`: int lanes, wrapping) |
 | `vec.reduce_add_ordered` / `vec.scan_add scan_add_wrap` | `v init` / `v` | sequential from lane 0; `reduce_add_ordered` and `scan_add`: float lanes; `scan_add_wrap`: int lanes, wrapping |
 | `vec.cast cast.wrap cast.sat cast.round cast.try` | `v` | `as as% as\| as~ as?` per lane (`try`: `Option<V>`, `Some` iff every lane converts) |
-| `vec.bitcast split join widen_lo widen_hi narrow_wrap narrow_sat permute lookup compress expand` | | shape ops (`permute v k0 ..`: constant lane indices) |
+| `vec.bitcast split join widen_lo widen_hi narrow_wrap narrow_sat permute lookup lookup16 compress expand` | | shape ops (`permute v k0 ..`: constant lane indices; `lookup16 t i`: a multiple of 16 8-bit lanes, per 16-byte block, simd-ops.md Semantics) |
+| `vec.extract` | `v K` | lane `K` of `v` (an int constant below the lane count); result the lane type |
 | `vec.load` / `vec.store` | `s i` / `s i v` | lanes `s[i..i+N]`, after `check.bounds i (sub.sat (slice.len s) N-1)` or under a chunk loop's head test; release passes (which run after the removal of proven bounds checks) may replace a slice `s` by its `slice.ptr` (unchecked `*T`) |
 | `vec.load_aligned` † / `vec.store_aligned` † | `s i` / `s i v` | as `load` / `store`; `i % N != 0` traps `Bounds` |
 | `vec.store_stream` † | `s i v` | `vec.store_aligned` with a non-temporal hint, after the same `check.bounds` |

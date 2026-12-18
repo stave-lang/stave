@@ -1183,11 +1183,15 @@ impl Typeck {
             let v = self.bt.targs_ret(tab, m, c, xs);
             return v;
         }
-        // `permute::<[i0, ..]>` on a vector called (a `(` follows, whatever its arguments): its
-        // lane indices are decided before the arguments (`permute_indices`); an error makes the
-        // call of the error type. Not followed by `(` it is no call: nothing is decided here.
+        // `permute::<[i0, ..]>` or `extract::<K>` on a vector called (a `(` follows, whatever its
+        // arguments): its lane indices are decided before the arguments (`permute_indices`,
+        // `extract_index`); an error makes the call of the error type. Not followed by `(` it is
+        // no call: nothing is decided here.
         if tab.tag_of(c) != types.TK_VECTOR { return if unit then self.err() else NONE; }
-        if consteval.tk(t, q) == terminals.T_L_PAREN && self.permute_indices(t, set, cut, tree, ga as usize, tab.b_of(c)) { return ERR; }
+        if consteval.tk(t, q) == terminals.T_L_PAREN {
+            let bad = if tc_builtins.is_extract(m) then self.extract_index(t, set, cut, tree, ga as usize, tab.b_of(c)) else self.permute_indices(t, set, cut, tree, ga as usize, tab.b_of(c));
+            if bad { return ERR; }
+        }
         if !unit { return NONE; }
         let v = self.bt.ret(tab, m, c);
         self.gate_named(tab, tree, seg, m, c, NONE, v);

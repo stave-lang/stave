@@ -9,9 +9,11 @@ const DOTPROD: u64 = 1 << 19;
 const BF16: u64 = 1 << 20;
 const SVE: u64 = 1 << 21;
 const SVE2: u64 = 1 << 22;
+const PMULL: u64 = 1 << 26;
 
 // Linux arch/arm64/include/uapi/asm/hwcap.h.
 const HWCAP_ASIMD: u64 = 1 << 1;
+const HWCAP_PMULL: u64 = 1 << 4;
 const HWCAP_FPHP: u64 = 1 << 9;
 const HWCAP_ASIMDHP: u64 = 1 << 10;
 const HWCAP_ASIMDDP: u64 = 1 << 20;
@@ -31,5 +33,6 @@ pub fn probe(hwcap: u64, hwcap2: u64) -> u64 {
     w = w | has(hwcap2, HWCAP2_BF16, BF16);
     w = w | has(hwcap, HWCAP_SVE, SVE);
     w = w | has(hwcap2, HWCAP2_SVE2, SVE2);
+    w = w | has(hwcap, HWCAP_PMULL, PMULL);
     return w;
 }

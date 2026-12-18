@@ -10,6 +10,7 @@ import lay;
 import be.layout;
 import ir.arith;
 import ir.generated.ir_text_terminals as tk;
+import ir.model;
 import ir.vtypes;
 import simd;
 import std.mem;
@@ -389,6 +390,7 @@ impl cg.Cg {
         return self.vput(rv, x, sh.size);
     }
 
+    // A `ymm` stores its halves from its register; other sizes copy memory to memory.
     pub fn v_split(&mut self, a: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
         let sh = self.voshape(a)?;
         self.layout_of(rt)?;
@@ -401,15 +403,96 @@ impl cg.Cg {
         let (ok1, off1, _) = lay.field(l, rt, 1);
         if !ok0 || !ok1 { return Result.Err(cg.bad("split result must be a pair")); }
         let h = sh.size / 2;
+        if sh.size == 32 {
+            let x = self.vread(a, sh.size)?;
+            let d = self.def_mem(rv)?;
+            self.vstore(cg.disp(d, off0 as% i64)?, x, h)?;
+            let _ = self.vform(true)?;
+            let op = if self.fx.avx2 then vex_ops.VExtract.Extracti128 else vex_ops.VExtract.Extractf128;
+            return cg.ck(self.a.vex_extract(op, asm.XRm.M(cg.disp(d, off1 as% i64)?), simd.y(x), 1));
+        }
         let m = self.vmem(a)?;
         let d = self.def_mem(rv)?;
         self.copy_mem(cg.disp(d, off0 as% i64)?, cg.MSrc.Mem(m), h)?;
         return self.copy_mem(cg.disp(d, off1 as% i64)?, cg.MSrc.Mem(cg.disp(m, h as i64)?), h);
     }
 
+    // Release: whether the `vec.split` i of a 16- or 32-byte vector is left to the `get`s of its
+    // pair, which must be all its readers and in its block: each `get` then takes its half from
+    // the vector's register, and the pair is never made.
+    pub fn fold_split(&mut self, i: u32, ih: u32) -> Result<bool, cg.Fault> {
+        if self.op(i) != tk.IR_T_VEC_DOT_SPLIT || self.fx.v4 { return Result.Ok(false); }
+        let p = self.ins_res(i);
+        if p == cg.NONE || (p as usize) >= self.uses.len() || (p as usize) >= self.folded.len() { return Result.Ok(false); }
+        let a = self.args(i);
+        if a.n != 1 { return Result.Ok(false); }
+        let src = self.arg(a, 0)?;
+        if src.kind != model.O_VALUE { return Result.Ok(false); }
+        let size = self.voshape(src)?.size;
+        if size != 16 && size != 32 { return Result.Ok(false); }
+        let mut seen: u32 = 0;
+        let mut last = i;
+        for k in i + 1..ih {
+            let ka = self.args(k);
+            for j in 0..ka.n {
+                let o = self.arg(ka, j)?;
+                if o.kind != model.O_VALUE || o.id != p { continue; }
+                if self.op(k) != tk.IR_T_KW_GET || j != 0 || ka.n != 2 || self.int_const(self.arg(ka, 1)?).is_none() {
+                    return Result.Ok(false);
+                }
+                seen = seen + 1;
+                last = k;
+            }
+        }
+        if seen == 0 || seen != self.uses[p as usize] as u32 { return Result.Ok(false); }
+        self.extend_use(src, self.pos + (last - i));
+        self.folded[p as usize] = i;
+        return Result.Ok(true);
+    }
+
+    // Whether pair value e is a `vec.split` that `fold_split` left to its `get`s.
+    pub fn split_folded(&self, e: u32) -> bool {
+        if (e as usize) >= self.folded.len() { return false; }
+        let i = self.folded[e as usize];
+        return i != cg.NONE && self.op(i) == tk.IR_T_VEC_DOT_SPLIT;
+    }
+
+    // `get` k of the folded `vec.split` pair e: half k of the split vector, from its register.
+    pub fn split_half(&mut self, e: u32, k: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        let src = self.arg(self.args(self.folded[e as usize]), 0)?;
+        let sh = self.voshape(src)?;
+        let mut hi = false;
+        match self.int_const(k) {
+            Option.Some(c) => {
+                if c.hi != 0 || c.lo > 1 { return Result.Err(cg.bad("split half index")); }
+                hi = c.lo == 1;
+            }
+            Option.None => { return Result.Err(cg.bad("split half index")); }
+        }
+        let x = self.vread(src, sh.size)?;
+        let r = self.alloc_x()?;
+        if sh.size == 32 {
+            if hi { self.vhigh(r, x)?; } else { self.vmov(false, r, x)?; }
+        } else if hi {
+            self.vmov(false, r, x)?;
+            self.vsh(vex_ops.VShiftI.Psrldq, false, r, 8)?;
+        } else {
+            self.vu(vex_ops.VUn.Movq, false, r, x)?;
+        }
+        return self.vput(v, r, sh.size / 2);
+    }
+
+    // A `ymm` from two `xmm` halves (`vinserti128`), 16 bytes from two 8-byte halves
+    // (`punpcklqdq`); other sizes copy memory to memory.
     pub fn v_join(&mut self, a: cg.Opnd, b: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
         let sh = self.vshape(rt)?;
         let h = sh.size / 2;
+        if sh.size == 32 || sh.size == 16 {
+            let r = self.vget(a, h)?;
+            let xb = self.vread(b, h)?;
+            if sh.size == 32 { self.vset_high(r, xb)?; } else { self.vb(vex_ops.VBin.Punpcklqdq, false, r, xb)?; }
+            return self.vput(rv, r, sh.size);
+        }
         let ma = self.vmem(a)?;
         let mb = self.vmem(b)?;
         let d = self.def_mem(rv)?;
@@ -635,6 +718,76 @@ impl cg.Cg {
         self.vb(vex_ops.VBin.Pshufb, true, hi, cg.xs1())?;
         self.vb(vex_ops.VBin.Por, true, t, hi)?;
         return self.vput(rv, t, sh.size);
+    }
+
+    // `vec.lookup16`: one `pshufb` of the table by the indices, per 16-byte block.
+    pub fn v_lookup16(&mut self, tbl: cg.Opnd, idx: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let sh = self.vshape(rt)?;
+        let t = self.vget(tbl, sh.size)?;
+        let i = self.vread(idx, sh.size)?;
+        self.vb(vex_ops.VBin.Pshufb, sh.wide(), t, i)?;
+        return self.vput(rv, t, sh.size);
+    }
+
+    // `vec.extract`: lane k of a. Int lanes leave a register by `movd` / `movq` / `pextr*` from
+    // the lane's 16-byte block (`vextracti128` first for the upper one); a float lane is moved to
+    // the bottom of a register by `pshufd`. A 512-bit vector loads the lane from its home.
+    pub fn v_extract(&mut self, a: cg.Opnd, ko: cg.Opnd, rv: u32) -> Result<(), cg.Fault> {
+        let sh = self.voshape(a)?;
+        let mut k: u32 = 0;
+        match self.int_const(ko) {
+            Option.Some(c) => {
+                if c.hi != 0 || c.lo >= (sh.n as u64) { return Result.Err(cg.bad("extract lane")); }
+                k = c.lo as% u32;
+            }
+            Option.None => { return Result.Err(cg.bad("extract lane")); }
+        }
+        if sh.size > 32 || self.fx.v4 {
+            let m = simd.lane(self.vmem(a)?, k, sh.w)?;
+            match sh.int() {
+                Option.Some(it) => {
+                    let g = self.alloc_g()?;
+                    self.sized_load(g, m, sh.w as% u8, it.signed)?;
+                    return self.bind_g(rv, g);
+                }
+                Option.None => {
+                    let x = self.alloc_x()?;
+                    cg.ck(self.a.movs(self.vprec(sh)?, x, asm.XRm.M(m)))?;
+                    return self.bind(rv, cg.R.X(x));
+                }
+            }
+        }
+        let mut x = self.vread(a, sh.size)?;
+        let per = 16 / sh.w;
+        if k >= per {
+            self.vhigh(cg.xs0(), x)?;
+            x = cg.xs0();
+            k = k - per;
+        }
+        match sh.int() {
+            Option.Some(it) => {
+                let g = self.alloc_g()?;
+                if k == 0 && sh.w >= 4 {
+                    self.vmovd_gx(if sh.w == 8 then asm.Size.Q else asm.Size.D, g, x)?;
+                } else {
+                    let op = if sh.w == 1 then vex_ops.PExtr.Pextrb else if sh.w == 2 then vex_ops.PExtr.Pextrw else if sh.w == 4 then vex_ops.PExtr.Pextrd else vex_ops.PExtr.Pextrq;
+                    if self.vex() {
+                        cg.ck(self.a.vex_pextr(op, asm.Rm.R(g), x, k as% u8))?;
+                    } else {
+                        cg.ck(self.a.sse_pextr(op, asm.Rm.R(g), x, k as% u8))?;
+                    }
+                }
+                self.norm(g, it)?;
+                return self.bind_g(rv, g);
+            }
+            Option.None => {
+                let r = self.alloc_x()?;
+                // the dwords of the lane moved to the bottom
+                let imm = if sh.w == 8 then (if k == 0 then 0x44u8 else 0xeeu8) else (k as% u8);
+                self.vui(vex_ops.VUnI.Pshufd, false, r, x, imm)?;
+                return self.bind(rv, cg.R.X(r));
+            }
+        }
     }
 
     // `vec.compress` (`expand`: `vec.expand`) of a by the mask m: the active lanes packed low or

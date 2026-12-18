@@ -172,9 +172,10 @@ pub fn feature_of(b: &[u8]) -> (bool, u64) {
     return (false, 0);
 }
 
-// Target features owned by one architecture: x86-64 0..=16, AArch64 17..=22, wasm32 24 (`cuda` 23 belongs to all).
-const X86_FEATS: u64 = 0x1ffff;
-const A64_FEATS: u64 = 0x7e_0000;
+// Target features owned by one architecture: x86-64 0..=16 and 25, AArch64 17..=22 and 26, wasm32
+// 24 (`cuda` 23 belongs to all).
+const X86_FEATS: u64 = 0x201_ffff;
+const A64_FEATS: u64 = 0x47e_0000;
 const WASM_FEATS: u64 = 0x100_0000;
 
 // Whether a fn needing feature bits `feats` is owned by the build target architecture.

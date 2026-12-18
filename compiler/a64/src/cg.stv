@@ -567,6 +567,11 @@ impl Cg {
         return (m.const_kind.as_slice()[c], m.const_bits.as_slice()[c]);
     }
 
+    // The features of the fn: the module's with the fn's own `needs`.
+    pub fn fn_feats(&self) -> profile.Feats {
+        return profile.Feats.of(self.fx.set | self.m.fn_feat.as_slice()[self.f as usize]);
+    }
+
     pub fn int_const(&self, o: Opnd) -> Option<arith.I128> {
         let (k, b) = self.konst(o);
         if k != model.C_INT { return Option.None; }

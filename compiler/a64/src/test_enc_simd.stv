@@ -88,6 +88,8 @@ fn sample(t: &mut vec.Vec<u8>) {
     sample_line(t, "vext 8b v0 v1 v2 8 => !immediate 8 not encodable in 4 bits");
     sample_line(t, "vperm zip1 4s v0 v1 v2 => 2038824e");
     sample_line(t, "vtbl tbl 16b v0 v30 4 v1 => c063014e");
+    sample_line(t, "pmull v0 v1 v2 => 20e0e20e");
+    sample_line(t, "pmull v31 v30 v29 => dfe3fd0e");
     sample_line(t, "vtbl tbx 8b v0 v1 5 v2 => !immediate 5 not encodable in 2 bits");
     sample_line(t, "vint_un cnt 16b v0 v1 => 2058204e");
     sample_line(t, "vaddlp unsigned 4s v0 v1 => 2028a06e");
@@ -548,6 +550,10 @@ fn simd_word(a: &mut asm.Asm, p: &mut Parse) -> Result<(), asm.EncError> {
     if p.is(0, "vperm") {
         p.arity(6);
         return a.vperm(p.perm(1), p.arr(2), p.vreg(3), p.vreg(4), p.vreg(5));
+    }
+    if p.is(0, "pmull") {
+        p.arity(4);
+        return a.pmull_1q(p.vreg(1), p.vreg(2), p.vreg(3));
     }
     if p.is(0, "vtbl") {
         p.arity(7);

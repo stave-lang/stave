@@ -31,13 +31,15 @@ pub const SVE: u64 = 1 << 21;
 pub const SVE2: u64 = 1 << 22;
 pub const CUDA: u64 = 1 << 23;
 pub const SIMD128: u64 = 1 << 24;
+pub const PCLMUL: u64 = 1 << 25;
+pub const PMULL: u64 = 1 << 26;
 
-pub const NFEATURES: usize = 25;
+pub const NFEATURES: usize = 27;
 
 pub const NO_CUDA: u64 = 1 << 62;
 pub const TRACE: u64 = 1 << 63;
 
-const CLOSURE: [u64; 25] = [
+const CLOSURE: [u64; 27] = [
     SSE42,
     SSE42 | AVX,
     SSE42 | AVX | AVX2,
@@ -63,6 +65,8 @@ const CLOSURE: [u64; 25] = [
     NEON | FP16 | SVE | SVE2,
     CUDA,
     SIMD128,
+    SSE42 | PCLMUL,
+    NEON | PMULL,
 ];
 
 pub fn close(raw: u64) -> u64 {

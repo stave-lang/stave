@@ -910,7 +910,7 @@ impl cg.Cg {
                 }
                 let mut folded = false;
                 if self.rel {
-                    if self.fold_addr(i, ih)? { folded = true; } else if self.fold_vload(i, ih)? { folded = true; }
+                    if self.fold_addr(i, ih)? { folded = true; } else if self.fold_vload(i, ih)? { folded = true; } else if self.fold_split(i, ih)? { folded = true; }
                 }
                 if i != self.fused && !folded { self.inst(i)?; }
                 self.end_inst(i)?;

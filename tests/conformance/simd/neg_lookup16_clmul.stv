@@ -1,0 +1,20 @@
+//~ CHECK-ONLY
+// E0208: `lookup16` exists on vectors of 8-bit int lanes, a multiple of 16 of them; `clmul` /
+// `clmul_hi` on fixed-width unsigned ints.
+fn lookups(a: u16x8, b: u8x8, c: f32x4, d: u8x16) -> u8x16 {
+    let x = a.lookup16(a); //~ ERROR E0208
+    let y = b.lookup16(b); //~ ERROR E0208
+    let z = c.lookup16(c); //~ ERROR E0208
+    return d.lookup16(d);
+}
+
+fn products(a: i32, b: usize, c: u64, d: u8) -> u64 {
+    let x = a.clmul(a); //~ ERROR E0208
+    let y = b.clmul_hi(b); //~ ERROR E0208
+    let z = d.clmul_hi(d);
+    return c.clmul(c);
+}
+
+fn main() -> i32 {
+    return 0;
+}

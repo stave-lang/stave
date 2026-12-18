@@ -805,9 +805,9 @@ with no way out. Whether a marker param should stop counting is open.
 
 ## §4 Feature names
 
-Each architecture owns its feature names (contracts/simd-ops.md "Features"): `sse42` to `avx512bf16`
-and the groups `v3` / `v4` belong to x86-64, `neon`, `fp16`, `dotprod`, `bf16`, `sve`, and `sve2` to
-AArch64, and `cuda` to every target. The set of names is the target's, not the language's: another
+Each architecture owns its feature names (contracts/simd-ops.md "Features"): `sse42` to `avx512bf16`,
+`pclmul`, and the groups `v3` / `v4` belong to x86-64, `neon`, `fp16`, `dotprod`, `bf16`, `sve`,
+`sve2`, and `pmull` to AArch64, and `cuda` to every target. The set of names is the target's, not the language's: another
 target may bring its own. A fn whose `needs` names a feature the target's architecture does not own
 is not built for that target: its body is not checked, a `dispatch` arm that names it is dropped
 from the arm chain, and no call of it runs there. A name no target has is E0708. Code that must

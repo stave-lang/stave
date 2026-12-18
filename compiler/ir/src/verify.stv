@@ -27,6 +27,9 @@ import std.idx;
 import std.mem;
 import std.vec;
 
+// The `pclmul` and `pmull` bits of `features`: a fn with `clmul` / `clmul_hi` needs one of them.
+const CLMUL_FEATS: u64 = (1u64 << 25) | (1u64 << 26);
+
 const NONE: u32 = idx.NONE;
 const MAX_STATIC_BYTES: u64 = 1073741824;
 
@@ -1138,6 +1141,13 @@ impl V {
             if vtypes.classify(m, ty).k != vtypes.K_INT { return self.fail_t(m, "rotate of ", ty); }
             return self.args2(m, ol, ty);
         }
+        if op == ir_text_terminals.IR_T_KW_CLMUL || op == ir_text_terminals.IR_T_KW_CLMUL_HI {
+            if !self.arity(n, 2) || !self.res(ty) { return false; }
+            let c = vtypes.classify(m, ty);
+            if c.k != vtypes.K_INT || c.bits != 64 || c.signed { return self.fail_t(m, "carry-less multiply of ", ty); }
+            if m.fn_feat.as_slice()[self.f] & CLMUL_FEATS == 0 { return self.fail("carry-less multiply in a fn without `pclmul` or `pmull`"); }
+            return self.args2(m, ol, ty);
+        }
         if op == ir_text_terminals.IR_T_MUL_DOT_WIDE {
             if !self.arity(n, 2) || !self.res(ty) { return false; }
             let xs = m.types.x(ty);
@@ -1907,6 +1917,24 @@ impl V {
                 let (c, hi, lo) = self.int_const(m, j);
                 if !c || hi != 0 || lo >= k0 as u64 { return self.fail("permute index must be a constant below the lane count"); }
             }
+            return true;
+        }
+        if op == ir_text_terminals.IR_T_VEC_DOT_LOOKUP16 {
+            if !self.arity(n, 2) || !self.res(ty) { return false; }
+            let (ok, lc, k) = self.int_lanes(m, ty);
+            if !ok { return false; }
+            if lc.bits != 8 || k % 16 != 0 { return self.fail_t(m, "lookup16 of other than a multiple of 16 8-bit lanes: ", ty); }
+            return self.args2(m, ol, ty);
+        }
+        if op == ir_text_terminals.IR_T_VEC_DOT_EXTRACT {
+            if !self.arity(n, 2) || !self.res(ty) { return false; }
+            let vt = self.value_ty(m, ol);
+            if vt == NONE { return false; }
+            let (ok, lane, _, k) = self.vshape(m, vt);
+            if !ok { return false; }
+            if ty != lane { return self.fail_t(m, "extract result is not the lane type: ", ty); }
+            let (c, hi, lo) = self.int_const(m, ol + 1);
+            if !c || hi != 0 || lo >= k as u64 { return self.fail("extract lane must be a constant below the lane count"); }
             return true;
         }
         if op == ir_text_terminals.IR_T_VEC_DOT_LOOKUP {

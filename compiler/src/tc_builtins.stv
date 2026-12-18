@@ -50,7 +50,7 @@ const B_END: u32 = 0xffff_fff0;
 
 // The names the table looks up, in the order of their k. The groups are what the guards below
 // test as ranges.
-const NAMES: &str = "len sqrt abs floor ceil round trunc scan_add copysign min_num max_num min_x86 max_x86 fma min max popcount clz scan_add_wrap andnot div_lanes mul_hi lookup abs_wrap reduce_add reduce_add_wrap reduce_min reduce_max reduce_and reduce_or reduce_add_ordered split widen_lo widen_hi narrow_wrap narrow_sat compress expand store store_masked scatter ctz mul_wide store_stream to_bits read write write_stream prefetch_read_l1 prefetch_read_l2 prefetch_read_l3 prefetch_read_nta prefetch_write_l1 prefetch_write_l2 prefetch_write_l3 prefetch_write_nta splat load load_masked gather join first_n all none select permute load_aligned store_aligned checked_add checked_sub checked_mul div_const bitcast to_vec rewiden align_to clamp is_nan is_finite rotl rotr bswap reverse_bits div_ceil";
+const NAMES: &str = "len sqrt abs floor ceil round trunc scan_add copysign min_num max_num min_x86 max_x86 fma min max popcount clz scan_add_wrap andnot div_lanes mul_hi lookup abs_wrap reduce_add reduce_add_wrap reduce_min reduce_max reduce_and reduce_or reduce_add_ordered split widen_lo widen_hi narrow_wrap narrow_sat compress expand store store_masked scatter ctz mul_wide store_stream to_bits read write write_stream prefetch_read_l1 prefetch_read_l2 prefetch_read_l3 prefetch_read_nta prefetch_write_l1 prefetch_write_l2 prefetch_write_l3 prefetch_write_nta splat load load_masked gather join first_n all none select permute load_aligned store_aligned checked_add checked_sub checked_mul div_const bitcast to_vec rewiden align_to clamp is_nan is_finite rotl rotr bswap reverse_bits div_ceil lookup16 extract clmul clmul_hi";
 
 // `len` of an array, slice, or `str`: no parameters, `usize`.
 const K_LEN: u32 = 0;
@@ -135,6 +135,13 @@ const K_BSWAP: u32 = 81;
 const K_REVERSE_BITS: u32 = 82;
 // Scalar int: `div_ceil`.
 const K_DIV_CEIL: u32 = 83;
+// 8-bit int lanes, one vector parameter, the vector: `lookup16`.
+const K_LOOKUP16: u32 = 84;
+// Any lane but f16 / bf16, a lane index in its turbofish, the lane type: `extract`.
+const K_EXTRACT: u32 = 85;
+// Scalar unsigned int but `usize`, one parameter, the int: `clmul clmul_hi`.
+const K_CLMUL: u32 = 86;
+const K_CLMUL_HI: u32 = 87;
 
 // Whether x is a built-in of this table.
 pub fn is_builtin(x: u32) -> bool {
@@ -161,6 +168,11 @@ pub fn is_min(b: u32) -> bool {
 
 pub fn is_max(b: u32) -> bool {
     return b == B_BASE + K_MAX;
+}
+
+// Whether callee b is a vector's `extract`, whose turbofish is its lane index.
+pub fn is_extract(b: u32) -> bool {
+    return b == B_BASE + K_EXTRACT;
 }
 
 // Whether built-in callee b is one of the scalar methods allowed in a lane loop body.
@@ -407,6 +419,8 @@ fn vector_ok(tab: &types.Table, k: u32, c: u32) -> bool {
     if k == K_REDUCE_ADD_WRAP || k == K_REDUCE_AND || k == K_REDUCE_OR || (k >= K_CHECKED0 && k <= K_DIV_CONST) { return !float; }
     if k == K_ABS_WRAP { return tab.is_signed(lane); }
     if k >= K_ROTL && k <= K_REVERSE_BITS { return !float; }
+    if k == K_LOOKUP16 { return !float && tab.b_of(lane) == types.W_8 && n % 16 == 0; }
+    if k == K_EXTRACT { return !float || tab.a_of(lane) == 1 || tab.a_of(lane) == 2; }
     if k == K_SPLIT { return half_ok(n); }
     if k == K_WIDEN_LO || k == K_WIDEN_HI { return half_ok(n) && widen_ok(tab, lane); }
     if k == K_NARROW_WRAP || k == K_NARROW_SAT { return n <= 32 && narrow_ok(tab, lane); }
@@ -448,6 +462,7 @@ fn int_ok(tab: &types.Table, k: u32, c: u32) -> bool {
     let w = tab.b_of(c);
     if k == K_MUL_WIDE { return w == types.W_32 || w == types.W_64; }
     if k == K_MUL_HI || k == K_STORE_STREAM { return w != types.W_SIZE; }
+    if k == K_CLMUL || k == K_CLMUL_HI { return w != types.W_SIZE && !tab.is_signed(c); }
     if k == K_ABS { return tab.is_signed(c); }
     return k == K_POPCOUNT || k == K_CLZ || k == K_CTZ || k == K_MIN || k == K_MAX || k == K_CLAMP || (k >= K_CHECKED0 && k <= K_CHECKED1) || k == K_DIV_CEIL || (k >= K_ROTL && k <= K_REVERSE_BITS);
 }
@@ -553,7 +568,8 @@ impl Builtins {
         if k == K_SELECT || k == K_LOAD_ALIGNED || k == K_STORE_ALIGNED { return 2; }
         if (k >= K_CHECKED0 && k <= K_CHECKED1) || k == K_DIV_CONST || k == K_DIV_CEIL { return 1; }
         if k == K_ROTL || k == K_ROTR { return 1; }
-        if k == K_BSWAP || k == K_REVERSE_BITS { return 0; }
+        if k == K_BSWAP || k == K_REVERSE_BITS || k == K_EXTRACT { return 0; }
+        if k == K_LOOKUP16 || k == K_CLMUL || k == K_CLMUL_HI { return 1; }
         return UNK;
     }
 
@@ -568,10 +584,10 @@ impl Builtins {
         return A_IS;
     }
 
-    // Whether built-in b takes generic arguments (`v.permute::<[..]>()`, `v.bitcast::<T>()`); on
-    // any other built-in they are an error.
+    // Whether built-in b takes generic arguments (`v.permute::<[..]>()`, `v.extract::<K>()`,
+    // `v.bitcast::<T>()`); on any other built-in they are an error.
     pub fn takes_targs(&self, b: u32) -> bool {
-        return is_builtin(b) && (b - B_BASE == K_PERMUTE || self.shaped_targs(b));
+        return is_builtin(b) && (b - B_BASE == K_PERMUTE || b - B_BASE == K_EXTRACT || self.shaped_targs(b));
     }
 
     // Whether built-in b takes generic arguments lowered by their shape (a type, or a constant
@@ -694,7 +710,7 @@ impl Builtins {
         if (k >= K_FIRST_N && k <= K_NONE) || k == K_SPLAT || k == K_LOAD || k == K_LOAD_MASKED || k == K_GATHER || k == K_JOIN { return c; }
         let lane = tab.a_of(c);
         let n = tab.b_of(c);
-        if k >= K_REDUCE_ADD && k <= K_REDUCE_ADD_ORDERED { return lane; }
+        if (k >= K_REDUCE_ADD && k <= K_REDUCE_ADD_ORDERED) || k == K_EXTRACT { return lane; }
         if k == K_STORE || k == K_STORE_MASKED || k == K_SCATTER { return tab.unit(); }
         if k == K_SPLIT {
             let h = half_of(tab, lane, n);

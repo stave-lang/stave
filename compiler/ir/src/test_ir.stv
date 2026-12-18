@@ -704,7 +704,7 @@ test fn wasm32_targets_simd128_and_intrinsics() {
     debug.assert(bytes.N_TARGETS == 9, "9 target rows including wasm32 and wasm32+simd128");
     debug.assert(bytes.target_row(mem.str_bytes("wasm32")) == 7 && bytes.target_row(mem.str_bytes("wasm32+simd128")) == 8, "wasm32 target rows");
     debug.assert(bytes.is_wasm_target(7) && bytes.is_wasm_target(8) && !bytes.is_wasm_target(6) && !bytes.is_wasm_target(0), "is_wasm_target");
-    debug.assert(features.COUNT == 25 && features.index(mem.str_bytes("simd128")) == 24, "simd128 feature index 24");
+    debug.assert(features.COUNT == 27 && features.index(mem.str_bytes("simd128")) == 24, "simd128 feature index 24");
     debug.assert(features.baseline(7) == 0 && features.baseline(8) == 0x100_0000, "wasm32 baselines");
     debug.assert(intrinsics.ARCH_WASM == 4, "ARCH_WASM constant");
     debug.assert(intrinsics.target_arch(bytes.target_row(mem.str_bytes("wasm32"))) == intrinsics.ARCH_WASM && intrinsics.target_arch(bytes.target_row(mem.str_bytes("wasm32+simd128"))) == intrinsics.ARCH_WASM, "wasm32 target_arch");
@@ -986,4 +986,18 @@ test fn verify_many_static_refs_and_switch_cases() {
     }
     bytes.push_str(&mut sw_dup, " _:b2()\nb1():\n  ret 1\nb2():\n  ret 2\n}\n");
     debug.assert(first_has(&load.load(sw_dup.as_slice()), "duplicate switch case"), "duplicate switch case rejected");
+}
+
+test fn carry_less_multiply_needs_its_feature_and_lane_ops_their_shapes() {
+    let hdr = "stave.ir 4 \"x86_64-linux-v2\" debug checked";
+    let ok = [hdr, "type t0 int u 64", "type t1 int u 8", "type t2 vec t1 16", "type t3 vec t0 2", "fn @0 a.f(t0, t0) -> t0 needs(pclmul) {", "b0(%0: t0, %1: t0):", "  %2 = clmul_hi t0 %0 %1", "  ret %2", "}", "fn @1 a.g(t2, t3) -> t0 {", "b0(%0: t2, %1: t3):", "  %2 = vec.lookup16 t2 %0 %0", "  %3 = vec.extract t0 %1 1", "  ret %3", "}"];
+    debug.assert(load.load(text(&ok).as_slice()).ok(), "clmul under pclmul, lookup16 of 16 bytes, extract of lane 1 pass");
+    let no_feat = [hdr, "type t0 int u 64", "fn @0 a.f(t0, t0) -> t0 {", "b0(%0: t0, %1: t0):", "  %2 = clmul t0 %0 %1", "  ret %2", "}"];
+    debug.assert(any_has(&load.load(text(&no_feat).as_slice()), "without `pclmul` or `pmull`"), "clmul without its feature");
+    let narrow = [hdr, "type t0 int u 32", "fn @0 a.f(t0, t0) -> t0 needs(pclmul) {", "b0(%0: t0, %1: t0):", "  %2 = clmul t0 %0 %1", "  ret %2", "}"];
+    debug.assert(any_has(&load.load(text(&narrow).as_slice()), "carry-less multiply of"), "clmul of u32");
+    let short = [hdr, "type t0 int u 8", "type t1 vec t0 8", "fn @0 a.f(t1) -> t1 {", "b0(%0: t1):", "  %1 = vec.lookup16 t1 %0 %0", "  ret %1", "}"];
+    debug.assert(any_has(&load.load(text(&short).as_slice()), "lookup16 of other than"), "lookup16 of 8 lanes");
+    let far = [hdr, "type t0 int u 64", "type t1 vec t0 2", "fn @0 a.f(t1) -> t0 {", "b0(%0: t1):", "  %1 = vec.extract t0 %0 2", "  ret %1", "}"];
+    debug.assert(any_has(&load.load(text(&far).as_slice()), "extract lane must be"), "extract past the lanes");
 }

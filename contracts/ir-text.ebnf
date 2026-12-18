@@ -107,7 +107,7 @@ Feature      = "sse42" | "avx" | "avx2" | "fma" | "bmi2" | "f16c"
              | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq" | "avx512cd" | "avx512vbmi"
              | "avx512vbmi2" | "avx512vpopcntdq" | "avx512bitalg" | "avx512fp16" | "avx512bf16"
              | "neon" | "fp16" | "dotprod" | "bf16" | "sve" | "sve2"
-             | "cuda" ;
+             | "cuda" | "pclmul" | "pmull" ;
 
 ShapeLine    = "shape" TId ShapeBody ;
 ShapeBody    = "struct" TId*
@@ -192,7 +192,7 @@ Op2          = "add" | "sub" | "mul" | "div" | "rem"
              | "add.wrap" | "sub.wrap" | "mul.wrap" | "shl.wrap"
              | "add.sat" | "sub.sat" | "mul.sat"
              | "checked_add" | "checked_sub" | "checked_mul"
-             | "shl" | "shr" | "rotl" | "rotr" | "and" | "or" | "xor" | "mul.wide"
+             | "shl" | "shr" | "rotl" | "rotr" | "and" | "or" | "xor" | "mul.wide" | "clmul" | "clmul_hi"
              | "copysign" | "min" | "max" | "min_num" | "max_num"
              | "eq" | "ne" | "lt" | "le" | "gt" | "ge"
              | "get" | "addr.elem" | "slice.make" ;
@@ -216,7 +216,7 @@ VecOp2       = "vec.add" | "vec.sub" | "vec.mul" | "vec.div" | "vec.copysign"
              | "vec.rotl" | "vec.rotr"
              | "vec.eq" | "vec.ne" | "vec.lt" | "vec.le" | "vec.gt" | "vec.ge"
              | "vec.reduce_add_ordered" | "vec.join" | "vec.narrow_wrap" | "vec.narrow_sat"
-             | "vec.lookup" | "vec.compress" | "vec.expand"
+             | "vec.lookup" | "vec.lookup16" | "vec.extract" | "vec.compress" | "vec.expand"
              | "vec.load" | "vec.load_aligned" | "vec.gather"
              | "mask.and" | "mask.or" | "mask.xor" ;
 VecOp3       = "vec.fma" | "vec.load_masked" | "mask.select" ;

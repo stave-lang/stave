@@ -29,6 +29,7 @@ fn is_pure(op: u16, float: bool, fixed: bool) -> bool {
     if is_wrap_sat(op) || vtypes.is_compare(op) || opfam.is_cast(op) { return true; }
     if op == tk.IR_T_SHL_DOT_WRAP || op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR || op == tk.IR_T_KW_NOT { return true; }
     if op == tk.IR_T_KW_POPCOUNT || op == tk.IR_T_KW_CLZ || op == tk.IR_T_KW_CTZ || op == tk.IR_T_MUL_DOT_WIDE || op == tk.IR_T_KW_SELECT { return true; }
+    if op == tk.IR_T_KW_CLMUL || op == tk.IR_T_KW_CLMUL_HI { return true; }
     if op == tk.IR_T_KW_ROTL || op == tk.IR_T_KW_ROTR || op == tk.IR_T_KW_BSWAP || op == tk.IR_T_KW_REVERSE_BITS { return true; }
     if op == tk.IR_T_KW_CHECKED_ADD || op == tk.IR_T_KW_CHECKED_SUB || op == tk.IR_T_KW_CHECKED_MUL { return true; }
     if op == tk.IR_T_KW_MAKE || op == tk.IR_T_ENUM_DOT_MAKE || op == tk.IR_T_ENUM_DOT_TAG || op == tk.IR_T_ENUM_DOT_GET || op == tk.IR_T_KW_SLOT { return true; }
@@ -148,6 +149,7 @@ impl cg.Cg {
             }
             return Result.Err(cg.bad("rotate or reorder of a non-int type"));
         }
+        if op == tk.IR_T_KW_CLMUL || op == tk.IR_T_KW_CLMUL_HI { return self.clmul(op == tk.IR_T_KW_CLMUL_HI, self.arg(a, 0)?, self.arg(a, 1)?, self.need_res(i)?); }
         if op == tk.IR_T_MUL_DOT_WIDE { return self.mul_wide(self.arg(a, 0)?, self.arg(a, 1)?, self.need_ty(i)?, self.need_res(i)?); }
         if op == tk.IR_T_KW_CHECKED_ADD || op == tk.IR_T_KW_CHECKED_SUB || op == tk.IR_T_KW_CHECKED_MUL { return self.checked_arith(op, self.arg(a, 0)?, self.arg(a, 1)?, self.need_ty(i)?, self.need_res(i)?); }
         if vtypes.is_compare(op) { return self.compare(op, self.arg(a, 0)?, self.arg(a, 1)?, self.need_res(i)?); }
@@ -297,6 +299,7 @@ impl cg.Cg {
             return self.v_reduce(op, self.arg(a, 0)?, rv);
         }
         if op == tk.IR_T_VEC_DOT_REDUCE_ADD_ORDERED { return self.v_reduce_ordered(self.arg(a, 0)?, self.arg(a, 1)?, rv); }
+        if op == tk.IR_T_VEC_DOT_EXTRACT { return self.v_extract(self.arg(a, 0)?, self.arg(a, 1)?, rv); }
         if op == tk.IR_T_MASK_DOT_TO_BITS { return self.v_to_bits(self.arg(a, 0)?, rv); }
         if ty == cg.NONE { return Result.Err(cg.bad("vector op without its result type")); }
         let rt = ty;
@@ -339,6 +342,7 @@ impl cg.Cg {
         if op == tk.IR_T_VEC_DOT_NARROW_SAT { return self.v_narrow(true, self.arg(a, 0)?, self.arg(a, 1)?, rt, rv); }
         if op == tk.IR_T_VEC_DOT_PERMUTE { return self.v_permute(a, rt, rv); }
         if op == tk.IR_T_VEC_DOT_LOOKUP { return self.v_lookup(self.arg(a, 0)?, self.arg(a, 1)?, rt, rv); }
+        if op == tk.IR_T_VEC_DOT_LOOKUP16 { return self.v_lookup16(self.arg(a, 0)?, self.arg(a, 1)?, rt, rv); }
         if op == tk.IR_T_VEC_DOT_COMPRESS { return self.v_compress(false, self.arg(a, 0)?, self.arg(a, 1)?, rt, rv); }
         if op == tk.IR_T_VEC_DOT_EXPAND { return self.v_compress(true, self.arg(a, 0)?, self.arg(a, 1)?, rt, rv); }
         if op == tk.IR_T_VEC_DOT_LOAD { return self.v_load(false, self.arg(a, 0)?, self.arg(a, 1)?, rt, rv); }

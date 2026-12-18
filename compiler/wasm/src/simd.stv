@@ -1272,6 +1272,14 @@ fn select_vec_body(cx: &mut isel.Cx, i: usize) {
         emit_vec_permute_lookup(cx, op, ty, res, ol, on);
         return;
     }
+    if op == tk.IR_T_VEC_DOT_LOOKUP16 {
+        emit_vec_lookup16(cx, ty, res, ol);
+        return;
+    }
+    if op == tk.IR_T_VEC_DOT_EXTRACT {
+        emit_vec_extract(cx, res, ol);
+        return;
+    }
     if op == tk.IR_T_VEC_DOT_COMPRESS || op == tk.IR_T_VEC_DOT_EXPAND {
         emit_vec_compress_expand(cx, op == tk.IR_T_VEC_DOT_COMPRESS, ty, res, ol);
         return;
@@ -3664,6 +3672,70 @@ fn emit_vec_permute_lookup(cx: &mut isel.Cx, op: u16, ty: u32, res: u32, ol: usi
         cx.end_block();
     }
     finish_vec_res(cx, dst32, is_v128, res);
+}
+
+// `vec.lookup16`. `v128`: the indices keep bit 7 and their low four bits (`and` with 0x8f), so
+// `i8x16.swizzle`, which gives 0 for an index from 16 on, gives 0 exactly where `pshufb` does.
+// Otherwise lane by lane: an index from 128 on gives 0, any other reads the table at its low
+// four bits within the lane's 16-byte block.
+fn emit_vec_lookup16(cx: &mut isel.Cx, ty: u32, res: u32, ol: usize) {
+    let (ok, ds) = shape_of(cx, ty);
+    if !ok { return; }
+    if ds.native {
+        push_v128(cx, ol, ty);
+        push_v128(cx, ol + 1, ty);
+        cx.v128_const16(&[0x8fu8; 16]);
+        cx.op_fd(FD_V128_AND);
+        cx.op_fd(FD_I8X16_SWIZZLE);
+        cx.store_result(res);
+        return;
+    }
+    let tbl32 = vec_addr32(cx, ol, ty, 0);
+    let idx32 = vec_addr32(cx, ol + 1, ty, 64);
+    let (dst32, is_v128) = res_addr32(cx, ty, res);
+    for j in 0..ds.k {
+        let iv = cx.scratch_i32();
+        load_lane_at(cx, idx32, j, 1, false, false);
+        cx.local_tee(iv);
+        cx.i32_const(0x80);
+        cx.op(isel.OP_I32_AND);
+        cx.op(isel.OP_I32_EQZ);
+        cx.begin_block(isel.OP_IF);
+        cx.local_get(tbl32);
+        cx.local_get(iv);
+        cx.i32_const(15);
+        cx.op(isel.OP_I32_AND);
+        cx.op(isel.OP_I32_ADD);
+        let ptr_l = cx.scratch_i32();
+        cx.local_set(ptr_l);
+        load_lane_at(cx, ptr_l, j - j % 16, 1, false, false);
+        store_stack_lane(cx, dst32, j, 1, false);
+        cx.emit_else();
+        cx.local_get(dst32);
+        cx.i32_const(0);
+        cx.memarg(isel.OP_I32_STORE8, 0, j);
+        cx.end_block();
+    }
+    finish_vec_res(cx, dst32, is_v128, res);
+}
+
+// `vec.extract`: lane k by `extract_lane` from a `v128`, else loaded from the vector's bytes.
+fn emit_vec_extract(cx: &mut isel.Cx, res: u32, ol: usize) {
+    let vt = cx.oty(ol);
+    let (ok, sh) = shape_of(cx, vt);
+    if !ok { return; }
+    let (_, _, kc) = cx.int_const(ol + 1);
+    let k = kc as% u32;
+    if sh.native {
+        push_v128(cx, ol, vt);
+        let op = if sh.is_float then (if sh.is_f64 then FD_F64X2_EXTRACT else FD_F32X4_EXTRACT) else if sh.w == 8 then FD_I64X2_EXTRACT else if sh.w == 4 then FD_I32X4_EXTRACT else if sh.w == 2 then (if sh.signed then FD_I16X8_EXTRACT_S else FD_I16X8_EXTRACT_U) else (if sh.signed then FD_I8X16_EXTRACT_S else FD_I8X16_EXTRACT_U);
+        cx.v128_lane(op, k as% u8);
+        cx.store_result(res);
+        return;
+    }
+    let src32 = vec_addr32(cx, ol, vt, 0);
+    load_lane_at(cx, src32, k * sh.w, sh.w, sh.signed, sh.is_float);
+    cx.store_result(res);
 }
 
 fn emit_vec_compress_expand(cx: &mut isel.Cx, compress: bool, ty: u32, res: u32, ol: usize) {

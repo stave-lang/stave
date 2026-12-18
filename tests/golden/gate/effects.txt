@@ -12377,6 +12377,20 @@ neg_e0609_lane_type.stv:12:9: error[E0609]: `vec<usize, 2>` has the lane type `u
 neg_e0609_lane_type.stv:15:9: error[E0609]: `vec<char, 8>` has the lane type `char`, which no vector has
   neg_e0609_lane_type.stv:15:9: lanes are `i8`..`i64`, `u8`..`u64`, `f16`, `bf16`, `f32`, `f64`
   fix: use an array `[char; 8]`, or a vector of a lane type such as `u32x8` (a mask such as `mask32x8` for `bool` lanes)
+=== conformance/simd/neg_extract_lane.stv exit 1
+-- stderr --
+neg_extract_lane.stv:6:25: error[E0608]: index 4 out of range for 4 lanes
+  neg_extract_lane.stv:6:25: index 4
+  fix: use lane indices from 0 to 4 - 1
+neg_extract_lane.stv:7:25: error[E0608]: index 2 out of range for 2 lanes
+  neg_extract_lane.stv:7:25: index 2
+  fix: use lane indices from 0 to 2 - 1
+neg_extract_lane.stv:8:24: error[E0201]: `<K>` is not a const generic argument
+  neg_extract_lane.stv:8:24: expected an int literal, a const, or `{ const-expr }`
+  fix: pass a const-expr, braced when it is not a literal or a name: `{N + 1}`
+neg_extract_lane.stv:9:24: error[E0201]: `<[1]>` is not a const generic argument
+  neg_extract_lane.stv:9:24: expected an int literal, a const, or `{ const-expr }`
+  fix: pass a const-expr, braced when it is not a literal or a name: `{N + 1}`
 === conformance/simd/neg_gate_needs.stv exit 1
 -- stderr --
 neg_gate_needs.stv:7:15: error[E0700]: `vec.fma` on `f32x8` is not available with `needs(avx2)` on target `x86_64-linux-v2`
@@ -12424,6 +12438,17 @@ neg_gate_strict.stv:21:23: error[E0701]: `vec.mul.wrap` on `i64x2` is class M on
   neg_gate_strict.stv:21:23: class M operation
   neg_gate_strict.stv:20:9: `strict` block here
   fix: move `vec.mul.wrap` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op vec.mul.wrap`)
+=== conformance/simd/neg_gate_strict_lookup16.stv exit 1
+-- stderr --
+neg_gate_strict_lookup16.stv:6:9: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
+  neg_gate_strict_lookup16.stv:6:9: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+neg_gate_strict_lookup16.stv:6:19: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
+  neg_gate_strict_lookup16.stv:6:19: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+neg_gate_strict_lookup16.stv:6:29: error[E0702]: `u64x4` is 256 bits wide, the target's vector registers have 128
+  neg_gate_strict_lookup16.stv:6:29: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
 === conformance/simd/neg_gate_unavailable_a64.stv exit 1
 -- stderr --
 neg_gate_unavailable_a64.stv:5:15: error[E0700]: `vec.fma` on `f32x4` is not available on target `x86_64-linux-v2`
@@ -12622,6 +12647,23 @@ neg_load_first_fault.stv:8:18: error[E0208]: `f32x4.load_first_fault` is reserve
 neg_load_first_fault.stv:14:23: error[E0208]: `u8x16.load_first_fault` is reserved: first-fault loads are not available yet
   neg_load_first_fault.stv:14:23: reserved name
   fix: load the lanes in bounds with a masked load: `u8x16.load_masked(s, i, mask8x16.first_n(s.len() -| i))` (inactive lanes read 0)
+=== conformance/simd/neg_lookup16_clmul.stv exit 1
+-- stderr --
+neg_lookup16_clmul.stv:5:15: error[E0208]: no method or field `lookup16` on type `u16x8`
+  neg_lookup16_clmul.stv:5:15: `u16x8` has no `lookup16`
+  fix: correct the spelling, or convert the value to a type that has `lookup16` (`stave explain E0208`)
+neg_lookup16_clmul.stv:6:15: error[E0208]: no method or field `lookup16` on type `u8x8`
+  neg_lookup16_clmul.stv:6:15: `u8x8` has no `lookup16`
+  fix: correct the spelling, or convert the value to a type that has `lookup16` (`stave explain E0208`)
+neg_lookup16_clmul.stv:7:15: error[E0208]: no method or field `lookup16` on type `f32x4`
+  neg_lookup16_clmul.stv:7:15: `f32x4` has no `lookup16`
+  fix: correct the spelling, or convert the value to a type that has `lookup16` (`stave explain E0208`)
+neg_lookup16_clmul.stv:12:15: error[E0208]: no method or field `clmul` on type `i32`
+  neg_lookup16_clmul.stv:12:15: `i32` has no `clmul`
+  fix: correct the spelling, or convert the value to a type that has `clmul` (`stave explain E0208`)
+neg_lookup16_clmul.stv:13:15: error[E0208]: no method or field `clmul_hi` on type `usize`
+  neg_lookup16_clmul.stv:13:15: `usize` has no `clmul_hi`
+  fix: correct the spelling, or convert the value to a type that has `clmul_hi` (`stave explain E0208`)
 === conformance/simd/neg_mask_mismatch.stv exit 1
 -- stderr --
 neg_mask_mismatch.stv:5:22: error[E0605]: mask `mask16x8` does not match vector `f32x4`
@@ -12788,6 +12830,11 @@ run_chunk_tails.stv:40:4: main.scale: trap
 run_chunk_tails.stv:49:4: main.first_big: trap
 run_chunk_tails.stv:63:4: main.mark: trap
 run_chunk_tails.stv:73:4: main.main: alloc trap io block
+=== conformance/simd/run_clmul.stv exit 0
+run_clmul.stv:11:4: main.all_pclmul: none
+run_clmul.stv:25:4: main.all_soft: none
+run_clmul.stv:38:4: main.show: alloc trap io block
+run_clmul.stv:46:4: main.main: alloc trap io block
 === conformance/simd/run_div_const.stv exit 0
 run_div_const.stv:13:4: main.show: alloc trap io block
 run_div_const.stv:26:4: main.i8s: alloc trap io block
@@ -12823,6 +12870,65 @@ run_int.stv:7:4: main.show: alloc trap io block
 run_int.stv:17:4: main.main: alloc trap io block
 === conformance/simd/run_load_trap.stv exit 0
 run_load_trap.stv:6:4: main.main: alloc trap io block
+=== conformance/simd/run_lookup16_extract.stv exit 0
+run_lookup16_extract.stv:9:4: main.show: alloc trap io block
+run_lookup16_extract.stv:19:4: main.main: alloc trap io block
+=== conformance/simd/run_lookup16_wide.stv exit 1
+-- stderr --
+run_lookup16_wide.stv:9:12: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
+  run_lookup16_wide.stv:9:12: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_lookup16_wide.stv:20:16: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
+  run_lookup16_wide.stv:20:16: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_lookup16_wide.stv:20:29: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
+  run_lookup16_wide.stv:20:29: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_lookup16_wide.stv:20:42: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
+  run_lookup16_wide.stv:20:42: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_lookup16_wide.stv:20:52: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
+  run_lookup16_wide.stv:20:52: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_lookup16_wide.stv:21:18: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
+  run_lookup16_wide.stv:21:18: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_lookup16_wide.stv:22:25: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
+  run_lookup16_wide.stv:22:25: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_lookup16_wide.stv:26:14: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
+  run_lookup16_wide.stv:26:14: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_lookup16_wide.stv:38:13: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
+  run_lookup16_wide.stv:38:13: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_lookup16_wide.stv:39:13: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
+  run_lookup16_wide.stv:39:13: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_lookup16_wide.stv:44:13: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
+  run_lookup16_wide.stv:44:13: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_lookup16_wide.stv:52:22: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
+  run_lookup16_wide.stv:52:22: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_lookup16_wide.stv:52:42: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
+  run_lookup16_wide.stv:52:42: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_lookup16_wide.stv:55:25: error[E0702]: `u64x4` is 256 bits wide, the target's vector registers have 128
+  run_lookup16_wide.stv:55:25: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_lookup16_wide.stv:57:25: error[E0702]: `i16x16` is 256 bits wide, the target's vector registers have 128
+  run_lookup16_wide.stv:57:25: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_lookup16_wide.stv:60:13: error[E0702]: `f64x4` is 256 bits wide, the target's vector registers have 128
+  run_lookup16_wide.stv:60:13: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_lookup16_wide.stv:63:13: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
+  run_lookup16_wide.stv:63:13: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_lookup16_wide.stv:72:10: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
+  run_lookup16_wide.stv:72:10: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
 === conformance/simd/run_mask_bits.stv exit 0
 run_mask_bits.stv:9:4: main.show: alloc trap io block
 run_mask_bits.stv:18:4: main.lanes: unsafe
@@ -14620,7 +14726,7 @@ data_size_tuples.stv:67:17: error[E0904]: compile-time data of type `([u8; 67108
   fix: fill the array at run time (a `[e; n]` in a fn body has no size limit), or use a heap buffer (`vec.Vec`)
 === conformance/types/data_total_limit.stv exit 1
 -- stderr --
-data_total_limit.stv:9:8: error[E0904]: the `static`s and `const`s of the program take 1149289112 bytes together, more than 1,073,741,824
+data_total_limit.stv:9:8: error[E0904]: the `static`s and `const`s of the program take 1149289184 bytes together, more than 1,073,741,824
   data_total_limit.stv:9:8: `S0` is the largest of the program's own
   data_total_limit.stv:10:8: another of the largest
   data_total_limit.stv:11:8: another of the largest

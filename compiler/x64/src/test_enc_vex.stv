@@ -18,7 +18,7 @@ import vex_ops;
 // The operation names of each table, in the order of its `*_ALL` list.
 const V_BIN: &str = "addps addpd subps subpd mulps mulpd divps divpd minps minpd maxps maxpd andps andpd andnps andnpd orps orpd xorps xorpd unpcklps unpcklpd unpckhps unpckhpd haddps haddpd movhlps movlhps paddb paddw paddd paddq psubb psubw psubd psubq paddsb paddsw paddusb paddusw psubsb psubsw psubusb psubusw pmullw pmulld pmuludq pmuldq pmulhw pmulhuw pminsb pminsw pminsd pminub pminuw pminud pmaxsb pmaxsw pmaxsd pmaxub pmaxuw pmaxud pand pandn por pxor pcmpeqb pcmpeqw pcmpeqd pcmpeqq pcmpgtb pcmpgtw pcmpgtd pcmpgtq pshufb punpcklbw punpcklwd punpckldq punpcklqdq punpckhbw punpckhwd punpckhdq punpckhqdq packsswb packssdw packuswb packusdw psllw pslld psllq psrlw psrld psrlq psraw psrad psllvd psllvq psrlvd psrlvq psravd permd permps permilps permilpd maskmovps maskmovpd pmaskmovd pmaskmovq fmadd132ps fmadd132pd fmadd132ss fmadd132sd fmadd213ps fmadd213pd fmadd213ss fmadd213sd fmadd231ps fmadd231pd fmadd231ss fmadd231sd fmsub132ps fmsub132pd fmsub132ss fmsub132sd fmsub213ps fmsub213pd fmsub213ss fmsub213sd fmsub231ps fmsub231pd fmsub231ss fmsub231sd fnmadd132ps fnmadd132pd fnmadd132ss fnmadd132sd fnmadd213ps fnmadd213pd fnmadd213ss fnmadd213sd fnmadd231ps fnmadd231pd fnmadd231ss fnmadd231sd fnmsub132ps fnmsub132pd fnmsub132ss fnmsub132sd fnmsub213ps fnmsub213pd fnmsub213ss fnmsub213sd fnmsub231ps fnmsub231pd fnmsub231ss fnmsub231sd";
 const V_UN: &str = "sqrtps sqrtpd movups movaps movdqu movdqa movq pabsb pabsw pabsd ptest cvtdq2ps cvtps2dq cvttps2dq cvtdq2pd cvtps2pd pmovsxbw pmovsxbd pmovsxbq pmovsxwd pmovsxwq pmovsxdq pmovzxbw pmovzxbd pmovzxbq pmovzxwd pmovzxwq pmovzxdq broadcastss broadcastsd pbroadcastb pbroadcastw pbroadcastd pbroadcastq cvtph2ps";
-const V_BIN_I: &str = "cmpps cmppd shufps shufpd blendps blendpd pblendw palignr insertps roundss roundsd pblendd perm2f128 perm2i128 insertf128 inserti128";
+const V_BIN_I: &str = "cmpps cmppd shufps shufpd blendps blendpd pblendw palignr insertps roundss roundsd pblendd perm2f128 perm2i128 insertf128 inserti128 pclmulqdq";
 const V_UN_I: &str = "pshufd pshuflw pshufhw roundps roundpd permq permpd permilps permilpd";
 const V_STORE: &str = "movups movaps movdqu movdqa movq movntps movntpd movntdq";
 const V_CVT_N: &str = "cvtpd2dq cvttpd2dq cvtpd2ps";
@@ -49,6 +49,9 @@ fn sample(t: &mut vec.Vec<u8>) {
     sample_line(t, "vex_movd_x q x0 rax => c4e1f96ec0 f:3");
     sample_line(t, "sse_bin pmulld x9 x2 => 66440f3840ca");
     sample_line(t, "sse_bin pminsb x2 m:r12:-:1:0 => 66410f38381424");
+    sample_line(t, "sse_bin_i pclmulqdq x1 x2 17 => 660f3a44ca11 f:2000001");
+    sample_line(t, "vex_bin_i pclmulqdq x1 x2 x3 16 => c4e36944cb10 f:2000003");
+    sample_line(t, "vex_bin_i pclmulqdq y1 y2 y3 0 => !invalid operands: instruction exists only at 128 bits");
     sample_line(t, "sse_un pmovsxbw x2 m:rsp:r10:4:-128 => 66420f3820549480");
     sample_line(t, "sse_pextr pextrq r12 x9 1 => 664d0f3a16cc01");
     sample_line(t, "sse_shift_i psrldq x15 255 => 66410f73dfff");
@@ -453,4 +456,5 @@ test fn feature_bits_match_the_feature_table() {
     debug.assert(features.index(mem.str_bytes("fma")) as usize == vex_ops.F_FMA, "F_FMA");
     debug.assert(features.index(mem.str_bytes("bmi2")) as usize == vex_ops.F_BMI2, "F_BMI2");
     debug.assert(features.index(mem.str_bytes("f16c")) as usize == vex_ops.F_F16C, "F_F16C");
+    debug.assert(features.index(mem.str_bytes("pclmul")) as usize == vex_ops.F_PCLMUL, "F_PCLMUL");
 }

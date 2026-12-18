@@ -1646,6 +1646,50 @@ v2 = { class = "M", recipe = "mov x6; xor x2; cmp x2; jae x2" }
 v3 = { class = "M", recipe = "mov x12; xor x4; cmp x4; jae x4" }
 v4 = { class = "N", recipe = "vpcmpu*; vpermi2* {k}{z}" }
 
+[[op]]
+op = "vec.lookup16"
+ty = ["int8"]
+v2 = { class = "N", recipe = "pshufb" }
+v3 = { class = "N", recipe = "vpshufb", note = "in-lane: each 16-byte block of the indices reads the same block of the table" }
+v4 = { class = "N", recipe = "vpshufb" }
+
+# lane extract (a constant lane; worst case a lane above the low 128 bits)
+
+[[op]]
+op = "vec.extract"
+ty = ["int8"]
+v2 = { class = "N", recipe = "pextrb; movsx", note = "movsx for signed lanes" }
+v3 = { class = "M", recipe = "vextracti128; vpextrb; movsx" }
+v4 = { class = "M", recipe = "vextracti32x4; vpextrb; movsx" }
+
+[[op]]
+op = "vec.extract"
+ty = ["int16"]
+v2 = { class = "N", recipe = "pextrw; movsx", note = "movsx for signed lanes" }
+v3 = { class = "M", recipe = "vextracti128; vpextrw; movsx" }
+v4 = { class = "M", recipe = "vextracti32x4; vpextrw; movsx" }
+
+[[op]]
+op = "vec.extract"
+ty = ["int32"]
+v2 = { class = "N", recipe = "pextrd; movsxd", note = "movd for lane 0; movsxd for signed lanes" }
+v3 = { class = "M", recipe = "vextracti128; vpextrd; movsxd" }
+v4 = { class = "M", recipe = "vextracti32x4; vpextrd; movsxd" }
+
+[[op]]
+op = "vec.extract"
+ty = ["int64"]
+v2 = { class = "N", recipe = "pextrq", note = "movq for lane 0" }
+v3 = { class = "N", recipe = "vextracti128; vpextrq" }
+v4 = { class = "N", recipe = "vextracti64x2; vpextrq" }
+
+[[op]]
+op = "vec.extract"
+ty = ["f32", "f64"]
+v2 = { class = "N", recipe = "pshufd", note = "none for lane 0" }
+v3 = { class = "N", recipe = "vextractf128; vpermilp%" }
+v4 = { class = "N", recipe = "vextractf32x4; vpermilp%" }
+
 # bit counts
 
 [[op]]
@@ -3171,15 +3215,15 @@ v4 = { class = "N", recipe = "none" }
 [[op]]
 op = "vec.split"
 ty = ["any"]
-v2 = { class = "N", recipe = "none", note = "the halves are copied between homes (memory traffic, not counted)" }
-v3 = { class = "N", recipe = "none", note = "the halves are copied between homes (memory traffic, not counted)" }
+v2 = { class = "N", recipe = "none", note = "release, 16 bytes, read only by `get`s in its block: each `get` takes its half from the register (movq / psrldq); else the halves are copied between homes (memory traffic, not counted)" }
+v3 = { class = "N", recipe = "none", note = "release, read only by `get`s in its block: each `get` takes its half from the register (vmovdqa / vextracti128); else the halves are stored from the register (vmovdqu / vextracti128 to memory)" }
 v4 = { class = "N", recipe = "vextracti64x4" }
 
 [[op]]
 op = "vec.join"
 ty = ["any"]
-v2 = { class = "N", recipe = "none", note = "the halves are copied between homes (memory traffic, not counted)" }
-v3 = { class = "N", recipe = "none", note = "the halves are copied between homes (memory traffic, not counted)" }
+v2 = { class = "N", recipe = "punpcklqdq", note = "16 bytes; narrower: the halves are copied between homes (memory traffic, not counted)" }
+v3 = { class = "N", recipe = "vinserti128", note = "32 bytes; 16 bytes: punpcklqdq" }
 v4 = { class = "N", recipe = "vinserti64x4" }
 
 [[op]]

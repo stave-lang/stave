@@ -381,7 +381,7 @@ test fn target_baselines_match_ir_table() {
 }
 
 test fn simd128_feature_ownership() {
-    debug.assert(features.COUNT == 25, "feature count is 25");
+    debug.assert(features.COUNT == 27, "feature count is 27");
     debug.assert(features.index(mem.str_bytes("simd128")) == 24, "simd128 is bit 24");
     let simd128 = 1u64 << 24;
     let cuda = 1u64 << 23;
@@ -392,6 +392,10 @@ test fn simd128_feature_ownership() {
     debug.assert(!sigs.built_on(simd128, true) && !sigs.built_on(simd128, false), "built_on rejects simd128 on x86 and a64");
     debug.assert(sigs.built_on_target(cuda, 7) && sigs.built_on_target(cuda, 8), "cuda shared across targets");
     debug.assert(!sigs.built_on_target(sse42, 7) && !sigs.built_on_target(neon, 7), "wasm32 rejects x86 and a64 features");
+    let pclmul = 1u64 << (features.index(mem.str_bytes("pclmul")) as u64);
+    let pmull = 1u64 << (features.index(mem.str_bytes("pmull")) as u64);
+    debug.assert(sigs.built_on(pclmul, true) && !sigs.built_on(pclmul, false) && !sigs.built_on_target(pclmul, 8), "pclmul is x86's");
+    debug.assert(sigs.built_on(pmull, false) && !sigs.built_on(pmull, true) && !sigs.built_on_target(pmull, 8), "pmull is AArch64's");
 }
 
 // E0005 case `type` of a signature whose generic argument `[ELEM; 1]` holds an element past the

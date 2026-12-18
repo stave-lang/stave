@@ -1232,6 +1232,49 @@ fn emit_lookup(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     return set_v(g, v, rd);
 }
 
+// `vec.lookup16`: the indices keep bit 7 and their low four bits (`and` with 0x8f), so `tbl`,
+// which gives 0 for an index from 16 on, gives 0 exactly where `pshufb` does.
+fn emit_lookup16(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
+    let args = g.args(i);
+    if args.n != 2u32 { return Result.Err(cg.bad("missing operand")); }
+    let v = g.ins_res(i);
+    let a0 = g.arg(args, 0u32)?;
+    let a1 = g.arg(args, 1u32)?;
+    let (tbl, tt) = use_v(g, a0)?;
+    let (idx, _) = use_v(g, a1)?;
+    let m = g.tmp_f()?;
+    let rd = g.tmp_f()?;
+    cg.ck(g.a.movi(enc.Arr.B16, m, 0x8fu8, enc.ImmShift.Lsl(0u8)))?;
+    cg.ck(g.a.vlogic(enc.VLogic.And, enc.Arr.B16, m, idx, m))?;
+    cg.ck(g.a.vtbl(enc.Tbl.Tbl, bytes_arr(tt.size), rd, tbl, 1u8, m))?;
+    return set_v(g, v, rd);
+}
+
+// `vec.extract`: lane k by `umov` / `smov` (int) or `dup` (float).
+fn emit_extract(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
+    let args = g.args(i);
+    if args.n != 2u32 { return Result.Err(cg.bad("missing operand")); }
+    let v = g.ins_res(i);
+    let a0 = g.arg(args, 0u32)?;
+    let a1 = g.arg(args, 1u32)?;
+    let (a, vt) = use_v(g, a0)?;
+    let mut k: u32 = 0;
+    match g.int_const(a1) {
+        Option.Some(c) => {
+            if c.hi != 0 || c.lo >= (vt.lanes() as u64) { return Result.Err(cg.bad("extract lane")); }
+            k = c.lo as% u32;
+        }
+        Option.None => { return Result.Err(cg.bad("extract lane")); }
+    }
+    if vt.is_float() {
+        if vt.is_half() { return Result.Err(cg.unsup("f16/bf16 lane extract")); }
+        let rd = g.def_f(v)?;
+        return cg.ck(g.a.dup_scalar(lane_of(vt), rd, a, k));
+    }
+    let rd = g.def_g(v)?;
+    return lane_get(g, rd, a, vt.lane, k, vt.signed());
+}
+
 fn emit_compress_expand(g: &mut cg.Cg, is_compress: bool, i: u32) -> Result<(), cg.Fault> {
     let args = g.args(i);
     if args.n != 2u32 { return Result.Err(cg.bad("missing operand")); }
@@ -1810,6 +1853,8 @@ pub fn emit_op(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     }
     if op == tk.IR_T_VEC_DOT_PERMUTE { return emit_permute(g, i); }
     if op == tk.IR_T_VEC_DOT_LOOKUP { return emit_lookup(g, i); }
+    if op == tk.IR_T_VEC_DOT_LOOKUP16 { return emit_lookup16(g, i); }
+    if op == tk.IR_T_VEC_DOT_EXTRACT { return emit_extract(g, i); }
     if op == tk.IR_T_VEC_DOT_COMPRESS || op == tk.IR_T_VEC_DOT_EXPAND {
         return emit_compress_expand(g, op == tk.IR_T_VEC_DOT_COMPRESS, i);
     }
