@@ -583,6 +583,10 @@ pub view struct Cg {
     // before the instruction, loaded back after.
     pub saves_at: vec.Vec<u32>,
     pub saves_v: vec.Vec<u32>,
+    // Release, per value: the `cur_at` of the block whose code last stored its register for a
+    // clobbering instruction. Within a block nothing writes an owned register after its value's
+    // definition, so a later store there would write the same bits.
+    pub saved_in: vec.Vec<u32>,
     // Emission index of the block being compiled.
     pub cur_at: u32,
     // The register the result of the instruction being compiled should end up in: the next
@@ -721,6 +725,7 @@ impl Cg {
             last: vec.Vec::<u32>.new(),
             saves_at: vec.Vec::<u32>.new(),
             saves_v: vec.Vec::<u32>.new(),
+            saved_in: vec.Vec::<u32>.new(),
             cur_at: 0,
             hint: Option.None,
             uses: vec.Vec::<u8>.new(),

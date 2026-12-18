@@ -1,0 +1,94 @@
+//~ ARGS --release
+//~ STDOUT release_compare_after_call.stdout
+// A compare whose only reader is the branch, with a call between them: its operands, from an
+// earlier block and read nowhere else, must hold their values at the branch (ints, floats, an
+// equality test whose operand is also an argument of the call, and a compare in a loop).
+import std.io;
+
+rec fn mix6(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, n: u32) -> u64 {
+    if n == 0 { return a ^ (b <<% 1) ^ (c <<% 2) ^ (d <<% 3) ^ (e <<% 4) ^ (f <<% 5); }
+    return mix6(b +% 1, c *% 3, d, e +% 7, f, a, n - 1) +% 1;
+}
+
+rec fn fmix(a: f64, b: f64, n: u32) -> f64 {
+    if n == 0 { return a * 0.5 + b; }
+    let mut x0 = a;
+    let mut x1 = b;
+    let mut x2 = a + 1.0;
+    let mut x3 = b + 2.0;
+    let mut x4 = a * 0.25;
+    let mut x5 = b * 0.75;
+    let mut x6 = a - b;
+    let mut x7 = b - a;
+    for i in 0u32..n {
+        x0 = x0 + x1 * 0.5;
+        x1 = x1 + x2 * 0.25;
+        x2 = x2 + x3 * 0.125;
+        x3 = x3 + x4 * 0.5;
+        x4 = x4 + x5 * 0.25;
+        x5 = x5 + x6 * 0.125;
+        x6 = x6 + x7 * 0.5;
+        x7 = x7 + x0 * 0.25;
+    }
+    return fmix(x0 + x1 + x2 + x3, x4 + x5 + x6 + x7, n - 1);
+}
+
+fn int_cmp(x: u64, y: u64, k: u32) -> u64 {
+    let a = x *% 3;
+    let b = y *% 5;
+    if k == 0 { return 0; }
+    let c = a < b;
+    let r = mix6(7, 8, 9, 10, 11, 12, k);
+    if c { return r +% 1000; }
+    return r +% 2000;
+}
+
+fn int_cmp_eq(x: u64, y: u64, k: u32) -> u64 {
+    let a = x +% 1;
+    let b = y +% 1;
+    if k == 0 { return 0; }
+    let c = a == b;
+    let r = mix6(a, 8, 9, 10, 11, 12, k);
+    if c { return r +% 1000; }
+    return r +% 2000;
+}
+
+fn flt_cmp(x: f64, y: f64, k: u32) -> f64 {
+    let a = x * 3.0;
+    let b = y * 5.0;
+    if k == 0 { return 0.0; }
+    let c = a < b;
+    let r = fmix(1.5, 2.5, k);
+    if c { return r + 1000.0; }
+    return r + 2000.0;
+}
+
+fn loop_cmp(xs: &[u64], k: u32) -> u64 {
+    let mut acc: u64 = 0;
+    for i in 0usize..xs.len() {
+        let a = xs[i] *% 7;
+        let b = (i as u64) *% 11;
+        if (i % 3) == 0 { continue; }
+        let c = a < b;
+        let r = mix6(acc, 2, 3, 4, 5, 6, k);
+        if c { acc = acc +% r; } else { acc = acc ^ r; }
+    }
+    return acc;
+}
+
+fn main() {
+    let mut t: u64 = 0;
+    for k in 1u32..6 {
+        let r1 = int_cmp(10, 3, k);
+        let r2 = int_cmp(1, 30, k);
+        let r3 = int_cmp_eq(5, 5, k);
+        let r4 = int_cmp_eq(5, 6, k);
+        io.print(f"{k} {r1} {r2} {r3} {r4}\n");
+        let f1 = flt_cmp(10.0, 3.0, k);
+        let f2 = flt_cmp(1.0, 30.0, k);
+        io.print(f"{f1} {f2}\n");
+    }
+    let xs: [u64; 12] = [5, 1, 9, 3, 8, 2, 7, 4, 6, 0, 11, 10];
+    let l = loop_cmp(&xs, 3);
+    io.print(f"loop {l}\n");
+}

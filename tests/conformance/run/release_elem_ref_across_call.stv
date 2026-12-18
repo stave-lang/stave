@@ -1,0 +1,54 @@
+//~ ARGS --release
+//~ STDOUT release_elem_ref_across_call.stdout
+// An element address taken before a call and written or read through after it: the store and
+// the load must use the base and index the address was taken with. The fns are recursive only
+// so that they are not inlined.
+import std.io;
+
+rec fn mix6(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, n: u32) -> u64 {
+    if n == 0 { return a ^ (b <<% 1) ^ (c <<% 2) ^ (d <<% 3) ^ (e <<% 4) ^ (f <<% 5); }
+    return mix6(b +% 1, c *% 3, d, e +% 7, f, a, n - 1) +% 1;
+}
+
+rec fn put(xs: &mut [u64], i: usize, k: u32) {
+    if k > 9 { put(xs, i, k - 1); return; }
+    let j = i + 1;
+    if k == 0 { return; }
+    let r = &mut xs[j];
+    *r = mix6(1, 2, 3, 4, 5, 6, k);
+}
+
+rec fn put2(xs: &mut [u64], i: usize, k: u32) {
+    if k > 9 { put2(xs, i, k - 1); return; }
+    let j = i * 2;
+    if k == 0 { return; }
+    let r = &mut xs[j];
+    let v = mix6(6, 5, 4, 3, 2, 1, k);
+    *r = v;
+}
+
+rec fn get(xs: &[u64], i: usize, k: u32) -> u64 {
+    if k > 9 { return get(xs, i, k - 1); }
+    let j = i + 3;
+    if k == 0 { return 0; }
+    let r = &xs[j];
+    let v = mix6(1, 1, 1, 1, 1, 1, k);
+    return *r +% v;
+}
+
+fn main() {
+    let mut a: [u64; 16] = [0; 16];
+    for i in 0usize..6 {
+        put(&mut a, i, 3);
+        put2(&mut a, i + 1, 2);
+    }
+    let mut s: u64 = 0;
+    for i in 0usize..10 {
+        s = s *% 31 +% get(&a, i, 2);
+    }
+    for i in 0usize..16 {
+        let x = a[i];
+        io.print(f"{x} ");
+    }
+    io.print(f"\n{s}\n");
+}

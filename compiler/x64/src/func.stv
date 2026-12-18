@@ -225,7 +225,7 @@ fn reg_classes(g: &cg.Cg, cls: &[Option<abi.VCls>]) -> (vec.Vec<u8>, vec.Vec<boo
             let iu = row as% u32;
             let op = g.op(iu);
             let res = g.ins_res(iu);
-            if op == tk.IR_T_KW_CALL || op == tk.IR_T_CALL_DOT_IND || (op == tk.IR_T_INTR && intr_clobbers(m, row)) || ((op == tk.IR_T_VEC_DOT_FMA || op == tk.IR_T_KW_FMA) && !g.fx.fma) {
+            if g.clobbering(iu) {
                 if idx < clobbers.len() { clobbers.as_mut_slice()[idx] = true; }
             } else if op == tk.IR_T_KW_SLOT {
                 if res != cg.NONE && (res as usize) < nv { frame_addr.as_mut_slice()[res as usize] = true; }
@@ -435,6 +435,7 @@ fn compile_with(m: &model.Module, cx: &cg.Ctx, f: u32, release: bool) -> Result<
         g.last = own_last;
         g.saves_at = own_saves_at;
         g.saves_v = own_saves_v;
+        g.saved_in = col.filled(nv, cg.NONE);
         g.early = early;
         g.uses = use_counts(m, fi);
         g.folded = col.filled(nv, cg.NONE);
@@ -526,9 +527,29 @@ fn compile_with(m: &model.Module, cx: &cg.Ctx, f: u32, release: bool) -> Result<
 }
 
 impl cg.Cg {
+    // Whether instruction row i destroys the call-clobbered registers: a call, an intrinsic that
+    // counts as one, an `fma` emulated by a call. The register plan sees each value read where the
+    // IR reads it, so no transform may move a read past such an instruction: a value it does not
+    // cross may sit in a call-clobbered register.
+    pub fn clobbering(&self, i: u32) -> bool {
+        let op = self.op(i);
+        if op == tk.IR_T_KW_CALL || op == tk.IR_T_CALL_DOT_IND { return true; }
+        if op == tk.IR_T_INTR { return intr_clobbers(self.m, i as usize); }
+        return (op == tk.IR_T_VEC_DOT_FMA || op == tk.IR_T_KW_FMA) && !self.fx.fma;
+    }
+
+    // Whether a row in lo..hi is `clobbering`.
+    pub fn clobber_in(&self, lo: u32, hi: u32) -> bool {
+        for i in lo..hi {
+            if self.clobbering(i) { return true; }
+        }
+        return false;
+    }
+
     // ---- blocks
 
-    // The compare instruction of block row b that its `cbr` can emit itself.
+    // The compare instruction of block row b that its `cbr` can emit itself: none when a
+    // clobbering instruction lies between them (the compare would read its operands after it).
     fn fusable(&self, b: usize) -> u32 {
         let m = self.m;
         let kind = m.blk_tkind.as_slice()[b];
@@ -556,7 +577,7 @@ impl cg.Cg {
                 break;
             }
         }
-        if j == cg.NONE { return cg.NONE; }
+        if j == cg.NONE || self.clobber_in(j + 1, ih) { return cg.NONE; }
         let op = self.op(j);
         if op != tk.IR_T_KW_EQ && op != tk.IR_T_KW_NE && op != tk.IR_T_KW_LT && op != tk.IR_T_KW_LE && op != tk.IR_T_KW_GT && op != tk.IR_T_KW_GE {
             return cg.NONE;
@@ -716,16 +737,20 @@ impl cg.Cg {
     }
 
     // Before (`out`) a clobbering instruction owned value v is live across: its register to its
-    // home; after it: back. The home is not marked: the register stays where v is read.
+    // home, unless this block stored it already; after it: back. The home is not marked: the
+    // register stays where v is read.
     fn cross_save(&mut self, v: u32, out: bool) -> Result<(), cg.Fault> {
         let mut r = cg.R.K(0);
         match self.owned(v) {
             Option.Some(o) => { r = o; }
             Option.None => { return Result.Err(cg.bad("internal: a saved value without a register")); }
         }
+        let vi = v as usize;
+        if out && vi < self.saved_in.len() && self.saved_in[vi] == self.cur_at { return Result.Ok(()); }
         let m = self.hmem(v)?;
-        if out { return self.put_home(v, r, m); }
-        return self.get_home(v, r, m);
+        if !out { return self.get_home(v, r, m); }
+        if vi < self.saved_in.len() { self.saved_in[vi] = self.cur_at; }
+        return self.put_home(v, r, m);
     }
 
     // The owned register of a param of the block's only successor, when instruction i's result

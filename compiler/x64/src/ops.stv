@@ -313,6 +313,8 @@ impl cg.Cg {
                 };
                 if bad_cls { return Result.Ok(false); }
             }
+            // the load or store reads base and index: never past a clobbering instruction
+            if self.clobber_in(i + 1, k) { return Result.Ok(false); }
             let at = self.pos + (k - i);
             self.extend_use(base, at);
             if scaled { self.extend_use(index, at); }

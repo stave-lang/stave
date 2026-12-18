@@ -22,7 +22,11 @@
 #   out assign K order|rotated IU FU [V:R:FIRST:LAST]...
 #                              pass K over that order: the used-register masks of the int and the
 #                              float pool, then per value with a register (ascending V) its
-#                              register and its interval (indices into the order)
+#                              register and its run (indices into the order)
+#   out saves K order|rotated [I:V]...
+#                              after its `out assign` line when pass K saves any value: value V
+#                              is stored before instruction I and loaded after it (ascending I,
+#                              then V)
 #   end
 # The `in` lines are the columns stage0's x86-64 mapping computes (`reg_classes`, the ownership
 # pools: pass 0 the general and vector registers, pass 1 the mask registers when the fn has
