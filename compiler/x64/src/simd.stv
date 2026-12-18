@@ -242,6 +242,43 @@ impl cg.Cg {
         };
     }
 
+    // `d = a op s`, the second operand a register or unaligned memory (VEX only); without VEX `d`
+    // must be `a`.
+    pub fn vb3_rm(&mut self, op: vex_ops.VBin, wide: bool, d: asm.Xmm, a: asm.Xmm, s: VSrc) -> Result<(), cg.Fault> {
+        if d.num() == a.num() { return self.vb_rm(op, wide, d, s); }
+        let mut rm = vex.VRm.M(asm.Mem.base(asm.RBP, 0));
+        match s {
+            VSrc.R(r) => { rm = vex.VRm.R(if wide then vex.VReg.Y(y(r)) else vex.VReg.X(r)); }
+            VSrc.M(m) => { rm = vex.VRm.M(m); }
+        }
+        return match self.vform(wide)? {
+            Form.Sse => Result.Err(cg.bad("internal: a three-operand vector op without avx")),
+            Form.X => cg.ck(self.a.vex_bin(op, d, a, rm)),
+            Form.Y => cg.ck(self.a.vex_bin(self.yop(op), y(d), y(a), rm)),
+        };
+    }
+
+    // The registers of `d = a op ..` for an op whose two-operand form overwrites `a`: `a`'s own
+    // register for both when the op may take it or `a` is not in a register (`vget`); with VEX
+    // and `a` still needed in its register, a fresh `d` and `a`'s register, so `a` is not copied.
+    pub fn vget3(&mut self, o: cg.Opnd, size: u32) -> Result<(asm.Xmm, asm.Xmm), cg.Fault> {
+        if self.rel && self.vex() {
+            let v = self.vec_value(o)?;
+            match self.vreg_x(v) {
+                Option.Some(x) => {
+                    if !(self.takeable(v) && !self.locked(cg.R.X(x)) && self.single_arg(o)) {
+                        let a = self.vec_read(o)?;
+                        let d = self.alloc_x()?;
+                        return Result.Ok((d, a));
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        let x = self.vget(o, size)?;
+        return Result.Ok((x, x));
+    }
+
     // `d = d op s`, the second operand a register or unaligned memory (VEX only).
     pub fn vb_rm(&mut self, op: vex_ops.VBin, wide: bool, d: asm.Xmm, s: VSrc) -> Result<(), cg.Fault> {
         let mut m = asm.Mem.base(asm.RBP, 0);

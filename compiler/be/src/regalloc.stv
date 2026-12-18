@@ -19,14 +19,18 @@
 //    register to others in between. No value gives up a register it took.
 //
 // Registers come in two kinds per class: saved (preserved by calls) and scratch (clobbered by
-// calls); indices below the class's saved count are saved. A value is clobbered when a clobbering
-// instruction lies where it is live: in the defining block after the definition, or in a block
-// where it is live-in, with the value read at or after that instruction (its operands count, as
-// the instruction may clobber before it reads them) or live out of the block. Only an unclobbered
-// value takes a scratch register: a call in a block the value is dead in (an error return, a
-// trap) costs it nothing. Among free registers the lowest index is taken: an unclobbered value
-// tries the scratch registers first (no save in the prologue), a clobbered float the saved
-// registers that keep no vector first.
+// calls); indices below the class's saved count are saved. A value crosses a clobbering
+// instruction that lies where it is live: in the defining block after the definition, or in a
+// block where it is live-in, with the value read after the instruction or live out of the block.
+// A value is clobbered when it crosses one or is an operand of one (which may clobber before it
+// reads). Only an unclobbered value takes a scratch register as such: a call in a block the value
+// is dead in (an error return, a trap) costs it nothing. A clobbered value takes a saved register;
+// failing that, when it is no operand of a clobbering instruction and its crossings (each counted
+// with its block's frequency) weigh at most half its weight, a scratch register proper
+// (not a float register that keeps floats but not vectors), which the back end stores before each
+// crossing and loads after (`Assignment.saves_at`). Among free registers the lowest index is
+// taken: an unclobbered value tries the scratch registers first (no save in the prologue), a
+// clobbered float the saved registers that keep no vector first.
 //
 // Vector values (CLASS_VEC) take the float registers: a vector register and the float register of
 // the same number are one register, so the two classes share one pool and differ only in which of
@@ -71,14 +75,19 @@ impl Copy for Pools {}
 
 // Per value a register index within its class or NO_REG; per value with a register the run of
 // positions of the emission order around its defining block's in which no other value has the
-// register, as its first and last index (0 for a value without one); bit i of `int_used` / `float_used`: register i of
-// the int / float pool is some value's (a float's or a vector's alike).
+// register, as its first and last index (0 for a value without one); bit i of `int_used` /
+// `float_used`: register i of the int / float pool is some value's (a float's or a vector's
+// alike). Per clobbering instruction (its index in the body, ascending) each value of a scratch
+// register live across it, `saves_v[k]` at `saves_at[k]`, ascending values per instruction: the
+// back end stores the value to its home before the instruction and loads it back after.
 pub struct Assignment {
     pub reg: vec.Vec<u8>,
     pub first: vec.Vec<u32>,
     pub last: vec.Vec<u32>,
     pub int_used: u32,
     pub float_used: u32,
+    pub saves_at: vec.Vec<u32>,
+    pub saves_v: vec.Vec<u32>,
 }
 
 impl Assignment {
@@ -110,20 +119,32 @@ fn free_in(held: &[u32], npos: usize, base: usize, rlo: usize, rhi: usize, at: &
     return NONE;
 }
 
-// Whether a value is live across a clobbering instruction of block b at or after instruction
-// `at` (up to the block's end `to`): it is read at or after that instruction (`read`, NONE for
-// no read), or live-in at a successor (`stamp[s] == v`).
-fn live_across(g: &blocks.Edges, b: usize, at: u32, to: u32, read: u32, next_clob: &[u32], stamp: &[u32], v: u32) -> bool {
-    if at >= to { return false; }
-    let c = next_clob[at as usize];
-    if c == NONE { return false; }
-    if read != NONE && read >= c { return true; }
+// The weight `w` times the clobbering instructions of block b at or after instruction `at` (up to
+// the block's end `to`) that a value is live across: read after it (`read`: the last read in the
+// block, NONE for none) or live-in at a successor (`stamp[s] == v`); each is appended to `sink`.
+fn across(g: &blocks.Edges, b: usize, at: u32, to: u32, read: u32, next_clob: &[u32], stamp: &[u32], v: u32, w: u64, sink: &mut vec.Vec<u32>) -> u64 {
+    if at >= to { return 0; }
+    let mut out = false;
     let ss = g.succs(b);
     for k in 0..ss.len() {
         let s = ss[k] as usize;
-        if s < stamp.len() && stamp[s] == v { return true; }
+        if s < stamp.len() && stamp[s] == v { out = true; }
     }
-    return false;
+    let mut cost: u64 = 0;
+    let mut c = next_clob[at as usize];
+    while c != NONE && c < to {
+        if !out && (read == NONE || read <= c) { break; }
+        cost = cost +| w;
+        sink.push(c);
+        c = if c + 1 < to then next_clob[(c + 1) as usize] else NONE;
+    }
+    return cost;
+}
+
+// One past the last instruction of block b, as an index into the body.
+fn blk_end(bd: &blocks.Body, m: &model.Module, b: u32) -> usize {
+    let (_, ih) = bd.insts(m, b as usize);
+    return ih - bd.ilo;
 }
 
 // Assigns registers to the values of fn f.
@@ -136,7 +157,7 @@ pub fn assign(m: &model.Module, f: usize, order: &[u32], class: &[u8], clobbers:
     let bd = blocks.body(m, f);
     let nb = bd.nb;
     let nv = bd.nv;
-    let mut out = Assignment.{ reg: col.filled(nv, NO_REG), first: col.filled(nv, 0u32), last: col.filled(nv, 0u32), int_used: 0, float_used: 0 };
+    let mut out = Assignment.{ reg: col.filled(nv, NO_REG), first: col.filled(nv, 0u32), last: col.filled(nv, 0u32), int_used: 0, float_used: 0, saves_at: vec.Vec::<u32>.new(), saves_v: vec.Vec::<u32>.new() };
     if !bd.contiguous(m) { return out; }
     let ints = pools.int_saved as usize + pools.int_scratch as usize;
     let floats = pools.float_saved as usize + pools.float_scratch as usize;
@@ -211,11 +232,15 @@ pub fn assign(m: &model.Module, f: usize, order: &[u32], class: &[u8], clobbers:
     let mut last = col.filled(nv, NONE);
     let mut used = col.filled(nv, false);
     let mut def_last = col.filled(nv, NONE);
+    // read by a clobbering instruction, which may clobber before it reads
+    let mut operand = col.filled(nv, false);
     for j in 0..use_v.len() {
         let v = use_v.as_slice()[j] as usize;
         let bi = use_b.as_slice()[j];
         if v < nv && def_block.as_slice()[v] != NONE {
             used.as_mut_slice()[v] = true;
+            let ui = use_i.as_slice()[j] as usize;
+            if ui < blk_end(&bd, m, bi) && (ui >= clobbers.len() || clobbers[ui]) { operand.as_mut_slice()[v] = true; }
             let n = weight.as_slice()[v] +| block_weight(freq, bi);
             weight.as_mut_slice()[v] = n;
             if def_block.as_slice()[v] == bi {
@@ -283,6 +308,12 @@ pub fn assign(m: &model.Module, f: usize, order: &[u32], class: &[u8], clobbers:
     let mut iv_weight = vec.Vec::<u64>.new();
     let mut iv_class = vec.Vec::<u8>.new();
     let mut iv_clob = vec.Vec::<bool>.new();
+    // clobbered, and may take a scratch register with saves around the crossings
+    let mut iv_save = vec.Vec::<bool>.new();
+    // the crossings of such values: clobbering instruction, value
+    let mut cross_at = vec.Vec::<u32>.new();
+    let mut cross_v = vec.Vec::<u32>.new();
+    let mut sink = vec.Vec::<u32>.new();
     // `stamp[b] == v`: v is live-in at b; `ustamp[b] == v`: v is read in b, last at `uat[b]`
     let mut stamp = col.filled(nb, NONE);
     let mut ustamp = col.filled(nb, NONE);
@@ -318,17 +349,27 @@ pub fn assign(m: &model.Module, f: usize, order: &[u32], class: &[u8], clobbers:
             stack.extend_from_slice(g.preds(x as usize));
         }
         if walked > WALK_LIMIT { return out; }
-        // the definition's block from just after the definition, then every live-in block
+        // the clobbering instructions it is live across: in the definition's block after the
+        // definition, then in every live-in block; each counted with its block's frequency
         let du = d as usize;
         let di = def_inst.as_slice()[v];
         let at = if di == NONE then blk_lo.as_slice()[du] else di + 1;
-        let mut clob = live_across(&g, du, at, blk_hi.as_slice()[du], def_last.as_slice()[v], next_clob.as_slice(), stamp.as_slice(), vv);
+        let mut cost = across(&g, du, at, blk_hi.as_slice()[du], def_last.as_slice()[v], next_clob.as_slice(), stamp.as_slice(), vv, block_weight(freq, d), &mut sink);
         for k in 0..live.len() {
-            if clob { break; }
             let x = live.as_slice()[k] as usize;
             let read = if ustamp.as_slice()[x] == vv then uat.as_slice()[x] else NONE;
-            clob = live_across(&g, x, blk_lo.as_slice()[x], blk_hi.as_slice()[x], read, next_clob.as_slice(), stamp.as_slice(), vv);
+            cost = cost +| across(&g, x, blk_lo.as_slice()[x], blk_hi.as_slice()[x], read, next_clob.as_slice(), stamp.as_slice(), vv, block_weight(freq, x as% u32), &mut sink);
         }
+        let clob = cost > 0 || operand.as_slice()[v];
+        // a scratch register costs a store and a load per crossing, a value in memory a load per read
+        let savable = !operand.as_slice()[v] && cost <= weight.as_slice()[v] / 2;
+        if clob && savable {
+            for k in 0..sink.len() {
+                cross_at.push(sink.as_slice()[k]);
+                cross_v.push(vv);
+            }
+        }
+        sink.clear();
         iv_value.push(vv);
         iv_def.push(pos.as_slice()[du]);
         iv_start.push(iv_at.len() as% u32);
@@ -339,6 +380,7 @@ pub fn assign(m: &model.Module, f: usize, order: &[u32], class: &[u8], clobbers:
         iv_weight.push(weight.as_slice()[v]);
         iv_class.push(class[v]);
         iv_clob.push(clob);
+        iv_save.push(clob && savable);
     }
 
     iv_start.push(iv_at.len() as% u32);
@@ -355,6 +397,8 @@ pub fn assign(m: &model.Module, f: usize, order: &[u32], class: &[u8], clobbers:
     // order; pool 0 is the int registers, pool 1 the float registers.
     let npos = order.len();
     let mut held = col.filled(64 * npos, NONE);
+    // per value: clobbered, in a scratch register
+    let mut saving = col.filled(nv, false);
     for k in 0..by_w.len() {
         let i = by_lo.as_slice()[by_w.as_slice()[k] as usize] as usize;
         let at = &iv_at.as_slice()[iv_start.as_slice()[i] as usize..iv_start.as_slice()[i + 1] as usize];
@@ -383,6 +427,13 @@ pub fn assign(m: &model.Module, f: usize, order: &[u32], class: &[u8], clobbers:
         if clobbered {
             r = free_in(held.as_slice(), npos, base, vsaved, saved, at);
             if r == NONE { r = free_in(held.as_slice(), npos, base, 0, vsaved, at); }
+            if r == NONE && iv_save.as_slice()[i] {
+                // the scratch registers proper: a float register below `float_saved` keeps a
+                // float but not a vector, and has no save
+                let scr = if cls == CLASS_INT then saved else pools.float_saved as usize;
+                r = free_in(held.as_slice(), npos, base, scr, total, at);
+                if r != NONE { saving.as_mut_slice()[iv_value.as_slice()[i] as usize] = true; }
+            }
         } else {
             r = free_in(held.as_slice(), npos, base, pushed, total, at);
             if r == NONE { r = free_in(held.as_slice(), npos, base, 0, pushed, at); }
@@ -419,6 +470,22 @@ pub fn assign(m: &model.Module, f: usize, order: &[u32], class: &[u8], clobbers:
                 out.float_used = out.float_used | (1u32 << (r as u32));
             }
         }
+    }
+    // the crossings of values that took a scratch register while clobbered, by instruction
+    let mut keep_at = vec.Vec::<u32>.new();
+    let mut keep_v = vec.Vec::<u32>.new();
+    for k in 0..cross_at.len() {
+        let v = cross_v.as_slice()[k] as usize;
+        if !saving.as_slice()[v] { continue; }
+        keep_at.push(cross_at.as_slice()[k]);
+        keep_v.push(cross_v.as_slice()[k]);
+    }
+    // by instruction, then value: the crossings are by value, and the sort is stable
+    let by_at = sort.sort_perm(keep_at.as_slice());
+    for k in 0..by_at.len() {
+        let j = by_at.as_slice()[k] as usize;
+        out.saves_at.push(keep_at.as_slice()[j]);
+        out.saves_v.push(keep_v.as_slice()[j]);
     }
     return out;
 }

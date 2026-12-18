@@ -578,6 +578,11 @@ pub view struct Cg {
     // Release: per owned value, the first and last block (emission index) of its interval.
     pub first: vec.Vec<u32>,
     pub last: vec.Vec<u32>,
+    // Release: per clobbering instruction (its index in the body, ascending) each owned value of
+    // a call-clobbered register live across it, `saves_v[k]` at `saves_at[k]`: stored to its home
+    // before the instruction, loaded back after.
+    pub saves_at: vec.Vec<u32>,
+    pub saves_v: vec.Vec<u32>,
     // Emission index of the block being compiled.
     pub cur_at: u32,
     // The register the result of the instruction being compiled should end up in: the next
@@ -714,6 +719,8 @@ impl Cg {
             epilogue_bound: false,
             first: vec.Vec::<u32>.new(),
             last: vec.Vec::<u32>.new(),
+            saves_at: vec.Vec::<u32>.new(),
+            saves_v: vec.Vec::<u32>.new(),
             cur_at: 0,
             hint: Option.None,
             uses: vec.Vec::<u8>.new(),

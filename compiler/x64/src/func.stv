@@ -122,6 +122,8 @@ struct Owned {
     kown: u8,
     first: vec.Vec<u32>,
     last: vec.Vec<u32>,
+    saves_at: vec.Vec<u32>,
+    saves_v: vec.Vec<u32>,
 }
 
 fn has_cpuid(m: &model.Module, fi: usize) -> bool {
@@ -271,7 +273,7 @@ fn ownership(m: &model.Module, fi: usize, order: &[u32], class: &[u8], clobbers:
     }
     let cls_pass1 = if pred then plain.as_slice() else class;
     let asg = regalloc.assign(m, fi, order, cls_pass1, clobbers, pools);
-    let regalloc.Assignment.{ reg: asg_reg, first: mut first, last: mut last, int_used: _, float_used: _ } = asg;
+    let regalloc.Assignment.{ reg: asg_reg, first: mut first, last: mut last, int_used: _, float_used: _, saves_at: mut saves_at, saves_v: mut saves_v } = asg;
     let mut gown: u16 = 0;
     let mut xown: u16 = 0;
     let mut reg = vec.Vec::<Option<cg.R>>.with_capacity(asg_reg.len());
@@ -306,8 +308,22 @@ fn ownership(m: &model.Module, fi: usize, order: &[u32], class: &[u8], clobbers:
             if v < first.len() { first.as_mut_slice()[v] = masg.first.as_slice()[v]; }
             if v < last.len() { last.as_mut_slice()[v] = masg.last.as_slice()[v]; }
         }
+        if masg.saves_at.len() > 0 {
+            // one list by instruction: the passes' lists are each by instruction
+            saves_at.extend_from_slice(masg.saves_at.as_slice());
+            saves_v.extend_from_slice(masg.saves_v.as_slice());
+            let by = sort.sort_perm(saves_at.as_slice());
+            let mut at = vec.Vec::<u32>.with_capacity(by.len());
+            let mut vs = vec.Vec::<u32>.with_capacity(by.len());
+            for k in 0..by.len() {
+                at.push(saves_at.as_slice()[by.as_slice()[k] as usize]);
+                vs.push(saves_v.as_slice()[by.as_slice()[k] as usize]);
+            }
+            saves_at = at;
+            saves_v = vs;
+        }
     }
-    return Owned.{ reg: reg, gown: gown, xown: xown, kown: kown, first: first, last: last };
+    return Owned.{ reg: reg, gown: gown, xown: xown, kown: kown, first: first, last: last, saves_at: saves_at, saves_v: saves_v };
 }
 
 // Per value: read in a block emitted before the block that defines it.
@@ -410,13 +426,15 @@ fn compile_with(m: &model.Module, cx: &cg.Ctx, f: u32, release: bool) -> Result<
             early = vec.Vec::<bool>.new();
             fin = ownership(m, fi, g.an.rpo.as_slice(), class.as_slice(), clobbers.as_slice());
         }
-        let Owned.{ reg: own_reg, gown: own_g, xown: own_x, kown: own_k, first: own_first, last: own_last } = fin;
+        let Owned.{ reg: own_reg, gown: own_g, xown: own_x, kown: own_k, first: own_first, last: own_last, saves_at: own_saves_at, saves_v: own_saves_v } = fin;
         g.own = own_reg;
         g.gown = own_g;
         g.xown = own_x;
         g.kown = own_k;
         g.first = own_first;
         g.last = own_last;
+        g.saves_at = own_saves_at;
+        g.saves_v = own_saves_v;
         g.early = early;
         g.uses = use_counts(m, fi);
         g.folded = col.filled(nv, cg.NONE);
@@ -677,6 +695,39 @@ impl cg.Cg {
         return (b as usize) < self.dead.len() && self.dead[b as usize];
     }
 
+    // The entries `saves_at[s0..s1]` of instruction row i.
+    fn saves_of(&self, i: u32) -> (usize, usize) {
+        let n = self.saves_at.len();
+        if n == 0 { return (0, 0); }
+        let ilo = self.m.blk_ins_lo.as_slice()[self.blk_lo as usize];
+        if i < ilo { return (0, 0); }
+        let at = i - ilo;
+        let mut lo: usize = 0;
+        let mut hi = n;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.saves_at[mid] < at { lo = mid + 1; } else { hi = mid; }
+        }
+        let mut end = lo;
+        while end < n && self.saves_at[end] == at {
+            end = end + 1;
+        }
+        return (lo, end);
+    }
+
+    // Before (`out`) a clobbering instruction owned value v is live across: its register to its
+    // home; after it: back. The home is not marked: the register stays where v is read.
+    fn cross_save(&mut self, v: u32, out: bool) -> Result<(), cg.Fault> {
+        let mut r = cg.R.K(0);
+        match self.owned(v) {
+            Option.Some(o) => { r = o; }
+            Option.None => { return Result.Err(cg.bad("internal: a saved value without a register")); }
+        }
+        let m = self.hmem(v)?;
+        if out { return self.put_home(v, r, m); }
+        return self.get_home(v, r, m);
+    }
+
     // The owned register of a param of the block's only successor, when instruction i's result
     // is nothing but that param's next value.
     fn edge_hint(&self, b: usize, i: u32) -> Option<cg.R> {
@@ -912,8 +963,15 @@ impl cg.Cg {
                 if self.rel {
                     if self.fold_addr(i, ih)? { folded = true; } else if self.fold_vload(i, ih)? { folded = true; } else if self.fold_split(i, ih)? { folded = true; }
                 }
+                let (s0, s1) = self.saves_of(i);
+                for k in s0..s1 {
+                    self.cross_save(self.saves_v[k], true)?;
+                }
                 if i != self.fused && !folded { self.inst(i)?; }
                 self.end_inst(i)?;
+                for k in s0..s1 {
+                    self.cross_save(self.saves_v[k], false)?;
+                }
             }
             self.pos = n;
             self.term(b, next)?;

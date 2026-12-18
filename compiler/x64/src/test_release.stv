@@ -222,14 +222,15 @@ test fn rotated_loop_and_early_use_fallback() {
     let ld = load_rel("x86_64-linux-v2", "release opt", &lines);
     let c_rot = compile_rel(&ld.m, true, 1);
     let c_dbg = compile_rel(&ld.m, false, 1);
-    // In rotated mode, b1's loop test (`cmp rbx, 10`) is emitted AFTER b2's `call @0`, whereas
-    // unrotated reverse postorder emits b1 before b2.
+    // In rotated mode, b1's loop test (`cmp r9, 10`) is emitted AFTER b2's `call @0`, whereas
+    // unrotated reverse postorder emits b1 before b2. %1 is dead after the call (b2 passes %4),
+    // so it takes the call-clobbered `r9` and the prologue saves no register.
     debug.assert(c_rot.code.code.len() < c_dbg.code.code.len(), "rotated loop avoids per-block spills");
     debug.assert(c_rot.code.relocs.len() == 1, "rotated loop call reloc");
     let call_off = c_rot.code.relocs[0].offset as usize;
-    let cmp_rbx_10: [u8; 4] = [0x48, 0x83, 0xfb, 0x0a];
+    let cmp_r9_10: [u8; 4] = [0x49, 0x83, 0xf9, 0x0a];
     let code_rot = c_rot.code.code.as_slice();
-    debug.assert(!has_pat(&code_rot[0..call_off], &cmp_rbx_10) && has_pat(&code_rot[call_off..code_rot.len()], &cmp_rbx_10), "rotated header test follows loop body");
+    debug.assert(!has_pat(&code_rot[0..call_off], &cmp_r9_10) && has_pat(&code_rot[call_off..code_rot.len()], &cmp_r9_10), "rotated header test follows loop body");
     // Unrotated fallback: 9 cross-block values exceed the 7 owned GPRs; must compile cleanly without fault.
     let c_unrot = compile_rel(&ld.m, true, 2);
     debug.assert(c_unrot.stack.frame >= 32, "spilled values allocate stack homes in unrotated fallback");
