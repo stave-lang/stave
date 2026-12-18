@@ -175,14 +175,14 @@ test fn roots_skip_error_bodies() {
 }
 
 test fn statics_and_const_cell_threshold() {
-    let src = "static S0: u32 = 1;\nconst SMALL: [u8; 64] = [0u8; 64];\nconst BIG: [u8; 65] = [0u8; 65];\nconst PAIRS: [(u32, u32); 40] = [(0u32, 0u32); 40];\nconst NEST_OK: [[u8; 8]; 8] = [[0u8; 8]; 8];\nconst NEST_BIG: [[u8; 9]; 9] = [[0u8; 9]; 9];\nconst EMPTY: [u64; 0] = [];\nconst EMPTY_NEST: [[u8; 0]; 100] = [[]; 100];\nstatic S1: &str = \"hi\";\nfn main() {}\n";
+    let src = "static S0: u32 = 1;\nconst SMALL: [u8; 64] = [0u8; 64];\nconst BIG: [u8; 65] = [0u8; 65];\nconst PAIRS: [(u32, u32); 40] = [(0u32, 0u32); 40];\nconst NEST_OK: [[u8; 8]; 8] = [[0u8; 8]; 8];\nconst NEST_BIG: [[u8; 9]; 9] = [[0u8; 9]; 9];\nconst EMPTY: [u64; 0] = [];\nconst EMPTY_NEST: [[u8; 0]; 100] = [[]; 100];\nconst ONE: [u8; 1] = [0u8; 1];\nconst T64: (u64, [u8; 63]) = (0u64, [0u8; 63]);\nconst T65: (u64, [u8; 64]) = (0u64, [0u8; 64]);\nstatic S1: &str = \"hi\";\nfn main() {}\n";
     let mut e = single_env(src);
     {
         let x = lw.In.{ tree: &e.o.tree, t: &e.o.toks, mate: e.o.cut.mate.as_slice(), cut: &e.o.cut, set: &e.o.set, file: e.o.cut.file.as_slice(), fl: &e.o.fl, md: &e.o.md, ds: &e.o.ds, nm: &e.o.nm, sg: &e.sg, nty: e.tc.nty.as_slice(), loc: e.tc.loc.as_slice(), fx: &e.tc.fx, st: &e.st, cp: &e.cp, mr: &e.m, kn: &e.kn, x86: e.x86, target: e.target, base: e.base };
         e.lo.static_list(&x);
-        debug.assert(e.lo.statics() == 5, "two statics and three >64-cell consts");
-        let want = ["S0", "BIG", "PAIRS", "NEST_BIG", "S1"];
-        for i in 0..5usize {
+        debug.assert(e.lo.statics() == 8, "two statics, five array consts of more than one cell, one other const of more than 64 cells");
+        let want = ["S0", "SMALL", "BIG", "PAIRS", "NEST_OK", "NEST_BIG", "T65", "S1"];
+        for i in 0..8usize {
             let d = e.lo.st_decl.as_slice()[i];
             if i > 0 { debug.assert(e.lo.st_decl.as_slice()[i - 1] < d, "statics in ascending decl order"); }
             let nm = e.o.nm.tab.text(e.o.ds.name.as_slice()[d as usize] as usize);
@@ -190,7 +190,7 @@ test fn statics_and_const_cell_threshold() {
             for wi in 0..want.len() {
                 if nm.eq(mem.str_bytes(want[wi])) { hit = true; }
             }
-            debug.assert(hit, "only statics and >64-cell consts included");
+            debug.assert(hit, "only statics, arrays of more than one cell, and >64-cell consts included");
             debug.assert(e.lo.static_of(d) == i as% u32, "reverse index matches");
         }
     }

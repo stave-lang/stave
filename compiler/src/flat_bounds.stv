@@ -85,7 +85,8 @@ impl Copy for Group {}
 
 // What a pass carries: the lang traits, `std.mem.forget` (its view rule is E0412, which
 // `diag_forget` reports), whether it reports or only asks, whether a question was not answered
-// yet, and whether a signature has a bound whose answer is not given.
+// yet, whether a signature has a bound whose answer is not given, and the views refused at an
+// alias's site (`alias_views`, filled and read per `alias_phase`).
 struct Pass {
     flat: u32,
     frozen: u32,
@@ -94,7 +95,17 @@ struct Pass {
     report: bool,
     waited: bool,
     gap: bool,
+    alias_views: umap.Map,
+    alias_phase: u8,
 }
+
+// `alias_phase`: no dedup; the alias sites of an expansion (record each refused view at its span
+// with the struct or enum behind the alias); the struct and enum sites of that expansion (a view
+// refused at the span already for that struct is not reported again: an alias inside an alias's
+// target and the struct behind it are one written site; another struct there is reported).
+const AP_OFF: u8 = 0;
+const AP_RECORD: u8 = 1;
+const AP_FILTER: u8 = 2;
 
 // Where one param's rules are checked: the generic decl the step or application names, the
 // environment and scope, the span, whether the param is
@@ -189,7 +200,7 @@ fn bind3(tc: &tc_rows.Typeck, tab: &types.Table, r: usize, i: usize) -> (u32, u3
 // sites its alias stands for. Whether a signature has a bound whose answer is not given (stage0
 // may report there: `build` refuses then).
 pub fn check(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast) -> bool {
-    let mut ps = Pass.{ flat: tc.tq.tr.lang.flat, frozen: tc.tq.tr.lang.frozen, forget: diag_forget.forget_decl(md, ds, nm), soa_mod: tc.soa_mod, report: false, waited: false, gap: false };
+    let mut ps = Pass.{ flat: tc.tq.tr.lang.flat, frozen: tc.tq.tr.lang.frozen, forget: diag_forget.forget_decl(md, ds, nm), soa_mod: tc.soa_mod, report: false, waited: false, gap: false, alias_views: umap.Map.new(), alias_phase: AP_OFF };
     let mut sites = mem.replace(&mut tc.lw.sites, sigs.Sites.new());
     let sig = mem.replace(&mut sg.sites, sigs.Sites.new());
     for round in 0usize..2 {
@@ -281,10 +292,10 @@ fn check_kernels(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs
 fn scan(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, ps: &mut Pass, sig_sites: &sigs.Sites, body_sites: &sigs.Sites, sig_ex: &sigs.Sites, body_ex: &sigs.Sites, err: &mut vec.Vec<u32>) {
     check_kernels(d, tc, sg, ds, md, nm, lx, set, t, tree, ps, err);
     steps(d, tc, sg, ds, md, nm, lx, set, t, cut, tree, ps, err);
-    written(d, tc, sg, ds, md, nm, lx, set, t, tree, ps, sig_sites, false, err);
-    written(d, tc, sg, ds, md, nm, lx, set, t, tree, ps, sig_ex, false, err);
-    written(d, tc, sg, ds, md, nm, lx, set, t, tree, ps, body_sites, true, err);
-    written(d, tc, sg, ds, md, nm, lx, set, t, tree, ps, body_ex, true, err);
+    written(d, tc, sg, ds, md, nm, lx, set, t, tree, ps, sig_sites, false, false, err);
+    written(d, tc, sg, ds, md, nm, lx, set, t, tree, ps, sig_ex, false, true, err);
+    written(d, tc, sg, ds, md, nm, lx, set, t, tree, ps, body_sites, true, false, err);
+    written(d, tc, sg, ds, md, nm, lx, set, t, tree, ps, body_ex, true, true, err);
     unsafety.mark(tc, err.as_slice(), tc_facts.B_ERROR);
 }
 
@@ -540,7 +551,20 @@ fn steps(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &d
 }
 
 // The written applications of sites (`body`: the bodies', checked ones only), each once.
-fn written(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, ps: &mut Pass, st: &sigs.Sites, body: bool, err: &mut vec.Vec<u32>) {
+// The applications in st, each checked once. Expansion sites (`ex`) are checked alias sites
+// first, so that a view an alias in an alias's target refuses is reported once, for that alias.
+fn written(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, ps: &mut Pass, st: &sigs.Sites, body: bool, ex: bool, err: &mut vec.Vec<u32>) {
+    ps.alias_views.reset();
+    let rounds: usize = if ex then 2 else 1;
+    for r in 0..rounds {
+        ps.alias_phase = if !ex then AP_OFF else if r == 0 then AP_RECORD else AP_FILTER;
+        written_round(d, tc, sg, ds, md, nm, lx, set, t, tree, ps, st, body, ex && r == 0, ex && r == 1, err);
+    }
+    ps.alias_phase = AP_OFF;
+}
+
+// `written` over the sites of st whose decl is an alias (`aliases`), else not (`others`), else all.
+fn written_round(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, ps: &mut Pass, st: &sigs.Sites, body: bool, aliases: bool, others: bool, err: &mut vec.Vec<u32>) {
     let mut seen = umap.Map.new();
     let mut env_d = NONE;
     let mut env: u32 = 0;
@@ -551,6 +575,8 @@ fn written(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: 
         let a = st.decl.as_slice()[k];
         let o = st.owner.as_slice()[k];
         if o == NONE || o as usize >= ds.decls() || a as usize >= ds.decls() { continue; }
+        let is_alias = ds.kind.as_slice()[a as usize] == decls.DK_TYPE_ALIAS;
+        if (aliases && !is_alias) || (others && is_alias) { continue; }
         if body && (tc.fx.body.as_slice()[o as usize] & tc_facts.B_CHECKED == 0 || st.pass.as_slice()[k] != tc.last_pass.as_slice()[o as usize]) { continue; }
         // one application per span, ADT, and arguments (an alias's target may apply one ADT twice)
         let xs = st.args_of(k);
@@ -689,6 +715,17 @@ fn param(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &d
     }
     if view_hit {
         if !ps.report { return 0; }
+        if ps.alias_phase != AP_OFF {
+            // the struct or enum the refusal stands for: an alias's target's, else the decl's own
+            let mut behind = at.gen;
+            if ds.kind.as_slice()[at.gen as usize] == decls.DK_TYPE_ALIAS {
+                let tt = sg.cx.ty.as_slice()[at.gen as usize];
+                behind = if tt != NONE && tt != types.ERR && sg.cx.tab.tag_of(tt) == types.TK_ADT then sg.cx.tab.a_of(tt) else NONE;
+            }
+            let key = ((((at.f as u64) << 32) ^ at.s as u64) *% 0x100000001b3 ^ v as u64) *% 0x100000001b3 ^ behind as u64;
+            if ps.alias_phase == AP_FILTER && ps.alias_views.get(key) != NONE { return P_HIT; }
+            if ps.alias_phase == AP_RECORD { let _ = ps.alias_views.insert(key, 0); }
+        }
         if (res & P_HIT) == 0 {
             buf.clear();
             diag_sigs.display(&mut buf, sg, ds, nm, &scw, v);

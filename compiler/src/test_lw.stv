@@ -657,6 +657,14 @@ test fn promoted_const_rodata_places() {
     }
 }
 
+test fn small_array_consts_are_read_in_place() {
+    let r = lowered("const SMALL: [u64; 4] = [1, 3, 5, 7];\nconst ONE: [u64; 1] = [9];\nconst PAIR: (u64, u64) = (2, 4);\nfn idx(i: usize) -> u64 { return SMALL[i]; }\nfn ref_arr() -> u64 { let r = &SMALL; return r[3]; }\nfn one() -> u64 { return ONE[0]; }\nfn pair() -> u64 { return PAIR.1; }\nfn main() -> u64 {\n    return idx(1) + ref_arr() + one() + pair();\n}\n");
+    debug.assert(r.done && !r.partial && r.refused == 0, "all fns lower cleanly");
+    let txt = r.text.as_slice();
+    debug.assert(test_kit.has(txt, "main.SMALL\n") && !test_kit.has(txt, "main.ONE\n") && !test_kit.has(txt, "main.PAIR\n"), "an array of more than one cell is a static; a one-cell array and a tuple stay values");
+    debug.assert(count(txt, "intrinsic.static_addr ") == 2 && count(txt, " = slot ") == 0, "SMALL[i] and &SMALL read the image: no stack copy");
+}
+
 test fn every_body_is_a_job_with_its_reason() {
     let r = lowered("struct P { a: u32 }\n\nconst C_BAD: u32 = 1 << 40;\n\nfn get(p: &P) -> u32 {\n    return p.a;\n}\n\nfn id<T>(x: T) -> T {\n    return x;\n}\n\nfn main() {\n    let p = P.{ a: 1 };\n    let _ = C_BAD;\n    let _ = id::<u32>(get(&p));\n}\n");
     debug.assert(r.done && r.partial, "the run ends, partial at unlowered constant");

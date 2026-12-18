@@ -398,7 +398,7 @@ fn lit_or_type(buf: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, nm: &int
 // none.
 pub fn eval_code(code: u8) -> u16 {
     if code == consteval.EV_NO_TYPE || code == consteval.EV_INFER { return 202; }
-    if code == consteval.EV_MISMATCH || code == consteval.EV_CONST_ARG || code == consteval.EV_NOT_VALUE { return 201; }
+    if code == consteval.EV_MISMATCH || code == consteval.EV_CONST_ARG || code == consteval.EV_NOT_VALUE || code == consteval.EV_TYPE_ARGS { return 201; }
     if code == consteval.EV_NO_OP { return 206; }
     if code == consteval.EV_MALFORMED || code == consteval.EV_FLOAT || code == consteval.EV_RANGE || code == consteval.EV_INDEX { return 203; }
     if code == consteval.EV_LOSSY { return 204; }
@@ -572,6 +572,15 @@ fn eval_diags_opt(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: Opti
         } else if code == consteval.EV_NOT_VALUE {
             d.begin(eval_code(code), "not-value");
             d.arg("operand", src);
+        } else if code == consteval.EV_TYPE_ARGS {
+            d.begin(eval_code(code), "type-args");
+            d.arg("operand", src);
+            buf.clear();
+            text.push_u64(&mut buf, ty as u64);
+            d.arg("count", buf.as_slice());
+            buf.clear();
+            text.push_u64(&mut buf, x as u64);
+            d.arg("given", buf.as_slice());
         } else if consteval.is_vec_spelling(code) {
             d.begin(eval_code(code), if code == consteval.EV_VEC_LANES then "lanes" else if code == consteval.EV_VEC_GENERIC_LANE then "generic-lane" else if code == consteval.EV_VEC_LANE_TYPE then "lane-type" else "");
             d.arg("spelled", src);

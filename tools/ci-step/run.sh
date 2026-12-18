@@ -16,7 +16,7 @@ fi
 export PATH="$HOME/.cargo/bin:$PATH"
 step="${1:-}"; [ $# -gt 0 ] && shift
 usage() {
-  echo "usage: run.sh fmt|stave-fmt|clippy|build|test [ARGS]|stage1-rules|stage1-gate|stage1-fmt-gate|stage1-ir-gate [K/N]|stage1-irmut|stage1-opt-gate|stage1-be-gate [UNIT...]|stage1-selfhost-gate|stage1-run-test-gate|stage1-explain-gate|stage1-dump-goldens|stage1-guards [SECTION...]|stage1-conformance|seed fetch|verify|make|verify-rotation|stage1-test|gen|gen-check|gen-stale|lang-budget|dup-gate|check|check-gates|check-gates-rest|unsafe-diff|gpu-ptx-gate|gpu-run|gpu-sanitize|wasm-gate|agent-eval ARGS|bench [ARGS]|cargo ARGS" >&2
+  echo "usage: run.sh fmt|stave-fmt|clippy|build|test [ARGS]|stage1-rules|stage1-gate|stage1-fmt-gate|stage1-ir-gate [K/N]|stage1-irmut|stage1-opt-gate|stage1-be-gate [UNIT...]|stage1-selfhost-gate|stage1-run-test-gate|stage1-explain-gate|stage1-dump-goldens|stage1-guards [SECTION...]|stage1-conformance|seed fetch|verify|make|verify-rotation|stage1-test|gen|gen-check|gen-stale|lang-budget|dup-gate|check|check-gates|check-gates-rest|golden-guard|unsafe-diff|gpu-ptx-gate|gpu-run|gpu-sanitize|wasm-gate|agent-eval ARGS|bench [ARGS]|cargo ARGS" >&2
   exit 2
 }
 # Run a stave CLI command via STAVE_STAGE1_BIN or a seed-built stage1. Its caches (the built GPU
@@ -120,8 +120,10 @@ case "$step" in
   # `stage1-conformance`, `stage1-gate`, `stage1-test`, `stage1-ir-gate`, `stage1-opt-gate`,
   # `stage1-selfhost-gate`, `stage1-run-test-gate`, `stage1-dump-goldens`, `stage1-be-gate`, and
   # `wasm-gate`.
+  # No hash manifest under tests/golden/ (they live in target/golden-manifest/; no build).
+  golden-guard) ROOT="$PWD" sh -c '. tools/ci-step/golden-lib.sh && golden_hash_guard' ;;
   check-gates-rest)
-           ensure_stage1_bin; "$0" stage1-rules; "$0" stave-fmt; "$0" stage1-fmt-gate; "$0" stage1-explain-gate; "$0" gen-stale; "$0" lang-budget; "$0" dup-gate ;;
+           ensure_stage1_bin; "$0" golden-guard; "$0" stage1-rules; "$0" stave-fmt; "$0" stage1-fmt-gate; "$0" stage1-explain-gate; "$0" gen-stale; "$0" lang-budget; "$0" dup-gate ;;
   check-gates)
            ensure_stage1_bin; "$0" check-gates-rest; "$0" stage1-guards; "$0" stage1-conformance; "$0" stage1-gate; "$0" stage1-test; "$0" stage1-ir-gate; "$0" stage1-opt-gate; "$0" stage1-selfhost-gate; "$0" stage1-run-test-gate; "$0" stage1-dump-goldens; "$0" stage1-be-gate obj objdyn plan layout x64fn x64mod irbuild stack x64enc x64vex x64evex a64enc a64simd a64mod a64fn; "$0" wasm-gate ;;
   check)   ensure_stage1_bin; "$0" check-gates ;;

@@ -1,0 +1,1003 @@
+//~ STDOUT run_wasm_int_methods.stdout
+// The scalar int methods on every int width: `checked_add checked_sub checked_mul` (`None` exactly
+// where `+ - *` trap), `min max clamp`, `abs` (signed), and `div_ceil`, at the edges of each type,
+// with operands from calls and with literal operands. The program checks every result itself, so
+// tools/ci-step/wasm-gate.sh runs it too (`wasm32+simd128`, debug and release).
+import std.debug;
+import std.io;
+
+fn id_i8(x: i8) -> i8 { return x; }
+
+fn ck_i8(o: Option<i8>, some: bool, v: i8, k: u32) -> u32 {
+    let ok = match o {
+        Option.Some(x) => some && x == v,
+        Option.None => !some,
+    };
+    if ok { return 0; }
+    io.print(f"FAIL i8 {k}\n");
+    return 1;
+}
+
+fn eq_i8(x: i8, v: i8, k: u32) -> u32 {
+    if x == v { return 0; }
+    io.print(f"FAIL i8 {k}\n");
+    return 1;
+}
+
+fn id_u8(x: u8) -> u8 { return x; }
+
+fn ck_u8(o: Option<u8>, some: bool, v: u8, k: u32) -> u32 {
+    let ok = match o {
+        Option.Some(x) => some && x == v,
+        Option.None => !some,
+    };
+    if ok { return 0; }
+    io.print(f"FAIL u8 {k}\n");
+    return 1;
+}
+
+fn eq_u8(x: u8, v: u8, k: u32) -> u32 {
+    if x == v { return 0; }
+    io.print(f"FAIL u8 {k}\n");
+    return 1;
+}
+
+fn id_i16(x: i16) -> i16 { return x; }
+
+fn ck_i16(o: Option<i16>, some: bool, v: i16, k: u32) -> u32 {
+    let ok = match o {
+        Option.Some(x) => some && x == v,
+        Option.None => !some,
+    };
+    if ok { return 0; }
+    io.print(f"FAIL i16 {k}\n");
+    return 1;
+}
+
+fn eq_i16(x: i16, v: i16, k: u32) -> u32 {
+    if x == v { return 0; }
+    io.print(f"FAIL i16 {k}\n");
+    return 1;
+}
+
+fn id_u16(x: u16) -> u16 { return x; }
+
+fn ck_u16(o: Option<u16>, some: bool, v: u16, k: u32) -> u32 {
+    let ok = match o {
+        Option.Some(x) => some && x == v,
+        Option.None => !some,
+    };
+    if ok { return 0; }
+    io.print(f"FAIL u16 {k}\n");
+    return 1;
+}
+
+fn eq_u16(x: u16, v: u16, k: u32) -> u32 {
+    if x == v { return 0; }
+    io.print(f"FAIL u16 {k}\n");
+    return 1;
+}
+
+fn id_i32(x: i32) -> i32 { return x; }
+
+fn ck_i32(o: Option<i32>, some: bool, v: i32, k: u32) -> u32 {
+    let ok = match o {
+        Option.Some(x) => some && x == v,
+        Option.None => !some,
+    };
+    if ok { return 0; }
+    io.print(f"FAIL i32 {k}\n");
+    return 1;
+}
+
+fn eq_i32(x: i32, v: i32, k: u32) -> u32 {
+    if x == v { return 0; }
+    io.print(f"FAIL i32 {k}\n");
+    return 1;
+}
+
+fn id_u32(x: u32) -> u32 { return x; }
+
+fn ck_u32(o: Option<u32>, some: bool, v: u32, k: u32) -> u32 {
+    let ok = match o {
+        Option.Some(x) => some && x == v,
+        Option.None => !some,
+    };
+    if ok { return 0; }
+    io.print(f"FAIL u32 {k}\n");
+    return 1;
+}
+
+fn eq_u32(x: u32, v: u32, k: u32) -> u32 {
+    if x == v { return 0; }
+    io.print(f"FAIL u32 {k}\n");
+    return 1;
+}
+
+fn id_i64(x: i64) -> i64 { return x; }
+
+fn ck_i64(o: Option<i64>, some: bool, v: i64, k: u32) -> u32 {
+    let ok = match o {
+        Option.Some(x) => some && x == v,
+        Option.None => !some,
+    };
+    if ok { return 0; }
+    io.print(f"FAIL i64 {k}\n");
+    return 1;
+}
+
+fn eq_i64(x: i64, v: i64, k: u32) -> u32 {
+    if x == v { return 0; }
+    io.print(f"FAIL i64 {k}\n");
+    return 1;
+}
+
+fn id_u64(x: u64) -> u64 { return x; }
+
+fn ck_u64(o: Option<u64>, some: bool, v: u64, k: u32) -> u32 {
+    let ok = match o {
+        Option.Some(x) => some && x == v,
+        Option.None => !some,
+    };
+    if ok { return 0; }
+    io.print(f"FAIL u64 {k}\n");
+    return 1;
+}
+
+fn eq_u64(x: u64, v: u64, k: u32) -> u32 {
+    if x == v { return 0; }
+    io.print(f"FAIL u64 {k}\n");
+    return 1;
+}
+
+fn id_isize(x: isize) -> isize { return x; }
+
+fn ck_isize(o: Option<isize>, some: bool, v: isize, k: u32) -> u32 {
+    let ok = match o {
+        Option.Some(x) => some && x == v,
+        Option.None => !some,
+    };
+    if ok { return 0; }
+    io.print(f"FAIL isize {k}\n");
+    return 1;
+}
+
+fn eq_isize(x: isize, v: isize, k: u32) -> u32 {
+    if x == v { return 0; }
+    io.print(f"FAIL isize {k}\n");
+    return 1;
+}
+
+fn id_usize(x: usize) -> usize { return x; }
+
+fn ck_usize(o: Option<usize>, some: bool, v: usize, k: u32) -> u32 {
+    let ok = match o {
+        Option.Some(x) => some && x == v,
+        Option.None => !some,
+    };
+    if ok { return 0; }
+    io.print(f"FAIL usize {k}\n");
+    return 1;
+}
+
+fn eq_usize(x: usize, v: usize, k: u32) -> u32 {
+    if x == v { return 0; }
+    io.print(f"FAIL usize {k}\n");
+    return 1;
+}
+
+fn run_i8() -> u32 {
+    let mut n: u32 = 0;
+    n = n + ck_i8(id_i8(127).checked_add(id_i8(0)), true, 127, 1);
+    n = n + ck_i8(id_i8(127).checked_add(id_i8(1)), false, 0, 2);
+    n = n + ck_i8(id_i8(126).checked_add(id_i8(1)), true, 127, 3);
+    n = n + ck_i8(id_i8(-128).checked_add(id_i8(0)), true, -128, 4);
+    n = n + ck_i8(id_i8(0).checked_add(id_i8(0)), true, 0, 5);
+    n = n + ck_i8(id_i8(127).checked_add(id_i8(127)), false, 0, 6);
+    n = n + ck_i8(id_i8(1).checked_add(id_i8(127)), false, 0, 7);
+    n = n + ck_i8(id_i8(-128).checked_add(id_i8(-1)), false, 0, 8);
+    n = n + ck_i8(id_i8(-1).checked_add(id_i8(-128)), false, 0, 9);
+    n = n + ck_i8(id_i8(-128).checked_add(id_i8(127)), true, -1, 10);
+    n = n + ck_i8(id_i8(127).checked_add(id_i8(-128)), true, -1, 11);
+    n = n + ck_i8(id_i8(-1).checked_add(id_i8(-1)), true, -2, 12);
+    n = n + ck_i8(id_i8(-128).checked_sub(id_i8(0)), true, -128, 13);
+    n = n + ck_i8(id_i8(-128).checked_sub(id_i8(1)), false, 0, 14);
+    n = n + ck_i8(id_i8(0).checked_sub(id_i8(1)), true, -1, 15);
+    n = n + ck_i8(id_i8(5).checked_sub(id_i8(5)), true, 0, 16);
+    n = n + ck_i8(id_i8(127).checked_sub(id_i8(127)), true, 0, 17);
+    n = n + ck_i8(id_i8(0).checked_sub(id_i8(127)), true, -127, 18);
+    n = n + ck_i8(id_i8(127).checked_sub(id_i8(-1)), false, 0, 19);
+    n = n + ck_i8(id_i8(-1).checked_sub(id_i8(127)), true, -128, 20);
+    n = n + ck_i8(id_i8(-128).checked_sub(id_i8(-1)), true, -127, 21);
+    n = n + ck_i8(id_i8(-2).checked_sub(id_i8(127)), false, 0, 22);
+    n = n + ck_i8(id_i8(0).checked_sub(id_i8(-128)), false, 0, 23);
+    n = n + ck_i8(id_i8(-1).checked_sub(id_i8(-128)), true, 127, 24);
+    n = n + ck_i8(id_i8(127).checked_mul(id_i8(1)), true, 127, 25);
+    n = n + ck_i8(id_i8(127).checked_mul(id_i8(2)), false, 0, 26);
+    n = n + ck_i8(id_i8(0).checked_mul(id_i8(127)), true, 0, 27);
+    n = n + ck_i8(id_i8(16).checked_mul(id_i8(16)), false, 0, 28);
+    n = n + ck_i8(id_i8(15).checked_mul(id_i8(16)), false, 0, 29);
+    n = n + ck_i8(id_i8(16).checked_mul(id_i8(8)), false, 0, 30);
+    n = n + ck_i8(id_i8(127).checked_mul(id_i8(127)), false, 0, 31);
+    n = n + ck_i8(id_i8(-128).checked_mul(id_i8(1)), true, -128, 32);
+    n = n + ck_i8(id_i8(-128).checked_mul(id_i8(0)), true, 0, 33);
+    n = n + ck_i8(id_i8(-128).checked_mul(id_i8(-1)), false, 0, 34);
+    n = n + ck_i8(id_i8(-1).checked_mul(id_i8(-128)), false, 0, 35);
+    n = n + ck_i8(id_i8(-1).checked_mul(id_i8(127)), true, -127, 36);
+    n = n + ck_i8(id_i8(-16).checked_mul(id_i8(8)), true, -128, 37);
+    n = n + ck_i8(id_i8(-16).checked_mul(id_i8(16)), false, 0, 38);
+    n = n + ck_i8(id_i8(-8).checked_mul(id_i8(32)), false, 0, 39);
+    n = n + ck_i8(id_i8(-9).checked_mul(id_i8(32)), false, 0, 40);
+    n = n + ck_i8(id_i8(-128).checked_mul(id_i8(2)), false, 0, 41);
+    n = n + ck_i8(id_i8(-1).checked_mul(id_i8(-1)), true, 1, 42);
+    n = n + ck_i8(id_i8(127).checked_add(1), false, 0, 43);
+    n = n + ck_i8(id_i8(126).checked_add(1), true, 127, 44);
+    n = n + ck_i8(id_i8(-128).checked_sub(1), false, 0, 45);
+    n = n + ck_i8(id_i8(127).checked_mul(2), false, 0, 46);
+    n = n + ck_i8(id_i8(15).checked_mul(16), false, 0, 47);
+    n = n + eq_i8(id_i8(-128).min(id_i8(127)), -128, 48);
+    n = n + eq_i8(id_i8(-128).max(id_i8(127)), 127, 49);
+    n = n + eq_i8(id_i8(127).min(id_i8(-128)), -128, 50);
+    n = n + eq_i8(id_i8(127).max(id_i8(-128)), 127, 51);
+    n = n + eq_i8(id_i8(0).min(id_i8(1)), 0, 52);
+    n = n + eq_i8(id_i8(0).max(id_i8(1)), 1, 53);
+    n = n + eq_i8(id_i8(7).min(id_i8(7)), 7, 54);
+    n = n + eq_i8(id_i8(7).max(id_i8(7)), 7, 55);
+    n = n + eq_i8(id_i8(-1).min(id_i8(0)), -1, 56);
+    n = n + eq_i8(id_i8(-1).max(id_i8(0)), 0, 57);
+    n = n + eq_i8(id_i8(-128).min(id_i8(-1)), -128, 58);
+    n = n + eq_i8(id_i8(-128).max(id_i8(-1)), -1, 59);
+    n = n + eq_i8(id_i8(127).min(3), 3, 60);
+    n = n + eq_i8(id_i8(-128).max(3), 3, 61);
+    n = n + eq_i8(id_i8(-128).clamp(id_i8(-128), id_i8(127)), -128, 62);
+    n = n + eq_i8(id_i8(127).clamp(id_i8(-128), id_i8(127)), 127, 63);
+    n = n + eq_i8(id_i8(0).clamp(id_i8(3), id_i8(9)), 3, 64);
+    n = n + eq_i8(id_i8(20).clamp(id_i8(3), id_i8(9)), 9, 65);
+    n = n + eq_i8(id_i8(5).clamp(id_i8(3), id_i8(9)), 5, 66);
+    n = n + eq_i8(id_i8(5).clamp(id_i8(5), id_i8(5)), 5, 67);
+    n = n + eq_i8(id_i8(-128).clamp(id_i8(127), id_i8(127)), 127, 68);
+    n = n + eq_i8(id_i8(127).clamp(id_i8(-128), id_i8(-128)), -128, 69);
+    n = n + eq_i8(id_i8(-100).clamp(id_i8(-5), id_i8(5)), -5, 70);
+    n = n + eq_i8(id_i8(-128).clamp(id_i8(-1), id_i8(1)), -1, 71);
+    n = n + eq_i8(id_i8(-127).abs(), 127, 72);
+    n = n + eq_i8(id_i8(-1).abs(), 1, 73);
+    n = n + eq_i8(id_i8(0).abs(), 0, 74);
+    n = n + eq_i8(id_i8(5).abs(), 5, 75);
+    n = n + eq_i8(id_i8(127).abs(), 127, 76);
+    n = n + eq_i8(id_i8(7).div_ceil(id_i8(2)), 4, 77);
+    n = n + eq_i8(id_i8(6).div_ceil(id_i8(3)), 2, 78);
+    n = n + eq_i8(id_i8(0).div_ceil(id_i8(5)), 0, 79);
+    n = n + eq_i8(id_i8(127).div_ceil(id_i8(2)), 64, 80);
+    n = n + eq_i8(id_i8(127).div_ceil(id_i8(127)), 1, 81);
+    n = n + eq_i8(id_i8(127).div_ceil(id_i8(1)), 127, 82);
+    n = n + eq_i8(id_i8(1).div_ceil(id_i8(127)), 1, 83);
+    n = n + eq_i8(id_i8(-128).div_ceil(id_i8(1)), -128, 84);
+    n = n + eq_i8(id_i8(-7).div_ceil(id_i8(2)), -3, 85);
+    n = n + eq_i8(id_i8(7).div_ceil(id_i8(-2)), -3, 86);
+    n = n + eq_i8(id_i8(-7).div_ceil(id_i8(-2)), 4, 87);
+    n = n + eq_i8(id_i8(-128).div_ceil(id_i8(-2)), 64, 88);
+    n = n + eq_i8(id_i8(-127).div_ceil(id_i8(-2)), 64, 89);
+    n = n + eq_i8(id_i8(-128).div_ceil(id_i8(2)), -64, 90);
+    n = n + eq_i8(id_i8(-128).div_ceil(id_i8(127)), -1, 91);
+    n = n + eq_i8(id_i8(127).div_ceil(id_i8(-128)), 0, 92);
+    n = n + eq_i8(id_i8(-1).div_ceil(id_i8(-128)), 1, 93);
+    n = n + eq_i8(id_i8(1).div_ceil(id_i8(-128)), 0, 94);
+    n = n + eq_i8(id_i8(-1).div_ceil(id_i8(1)), -1, 95);
+    n = n + eq_i8(id_i8(127).div_ceil(2), 64, 96);
+    io.print(f"i8 96 checks, {n} failed\n");
+    return n;
+}
+
+fn run_u8() -> u32 {
+    let mut n: u32 = 0;
+    n = n + ck_u8(id_u8(255).checked_add(id_u8(0)), true, 255, 1);
+    n = n + ck_u8(id_u8(255).checked_add(id_u8(1)), false, 0, 2);
+    n = n + ck_u8(id_u8(254).checked_add(id_u8(1)), true, 255, 3);
+    n = n + ck_u8(id_u8(0).checked_add(id_u8(0)), true, 0, 4);
+    n = n + ck_u8(id_u8(0).checked_add(id_u8(0)), true, 0, 5);
+    n = n + ck_u8(id_u8(255).checked_add(id_u8(255)), false, 0, 6);
+    n = n + ck_u8(id_u8(1).checked_add(id_u8(255)), false, 0, 7);
+    n = n + ck_u8(id_u8(0).checked_sub(id_u8(0)), true, 0, 8);
+    n = n + ck_u8(id_u8(0).checked_sub(id_u8(1)), false, 0, 9);
+    n = n + ck_u8(id_u8(0).checked_sub(id_u8(1)), false, 0, 10);
+    n = n + ck_u8(id_u8(5).checked_sub(id_u8(5)), true, 0, 11);
+    n = n + ck_u8(id_u8(255).checked_sub(id_u8(255)), true, 0, 12);
+    n = n + ck_u8(id_u8(0).checked_sub(id_u8(255)), false, 0, 13);
+    n = n + ck_u8(id_u8(255).checked_mul(id_u8(1)), true, 255, 14);
+    n = n + ck_u8(id_u8(255).checked_mul(id_u8(2)), false, 0, 15);
+    n = n + ck_u8(id_u8(0).checked_mul(id_u8(255)), true, 0, 16);
+    n = n + ck_u8(id_u8(16).checked_mul(id_u8(16)), false, 0, 17);
+    n = n + ck_u8(id_u8(15).checked_mul(id_u8(16)), true, 240, 18);
+    n = n + ck_u8(id_u8(16).checked_mul(id_u8(8)), true, 128, 19);
+    n = n + ck_u8(id_u8(255).checked_mul(id_u8(255)), false, 0, 20);
+    n = n + ck_u8(id_u8(0).checked_mul(id_u8(1)), true, 0, 21);
+    n = n + ck_u8(id_u8(0).checked_mul(id_u8(0)), true, 0, 22);
+    n = n + ck_u8(id_u8(255).checked_add(1), false, 0, 23);
+    n = n + ck_u8(id_u8(254).checked_add(1), true, 255, 24);
+    n = n + ck_u8(id_u8(0).checked_sub(1), false, 0, 25);
+    n = n + ck_u8(id_u8(255).checked_mul(2), false, 0, 26);
+    n = n + ck_u8(id_u8(15).checked_mul(16), true, 240, 27);
+    n = n + eq_u8(id_u8(0).min(id_u8(255)), 0, 28);
+    n = n + eq_u8(id_u8(0).max(id_u8(255)), 255, 29);
+    n = n + eq_u8(id_u8(255).min(id_u8(0)), 0, 30);
+    n = n + eq_u8(id_u8(255).max(id_u8(0)), 255, 31);
+    n = n + eq_u8(id_u8(0).min(id_u8(1)), 0, 32);
+    n = n + eq_u8(id_u8(0).max(id_u8(1)), 1, 33);
+    n = n + eq_u8(id_u8(7).min(id_u8(7)), 7, 34);
+    n = n + eq_u8(id_u8(7).max(id_u8(7)), 7, 35);
+    n = n + eq_u8(id_u8(255).min(3), 3, 36);
+    n = n + eq_u8(id_u8(0).max(3), 3, 37);
+    n = n + eq_u8(id_u8(0).clamp(id_u8(0), id_u8(255)), 0, 38);
+    n = n + eq_u8(id_u8(255).clamp(id_u8(0), id_u8(255)), 255, 39);
+    n = n + eq_u8(id_u8(0).clamp(id_u8(3), id_u8(9)), 3, 40);
+    n = n + eq_u8(id_u8(20).clamp(id_u8(3), id_u8(9)), 9, 41);
+    n = n + eq_u8(id_u8(5).clamp(id_u8(3), id_u8(9)), 5, 42);
+    n = n + eq_u8(id_u8(5).clamp(id_u8(5), id_u8(5)), 5, 43);
+    n = n + eq_u8(id_u8(0).clamp(id_u8(255), id_u8(255)), 255, 44);
+    n = n + eq_u8(id_u8(255).clamp(id_u8(0), id_u8(0)), 0, 45);
+    n = n + eq_u8(id_u8(7).div_ceil(id_u8(2)), 4, 46);
+    n = n + eq_u8(id_u8(6).div_ceil(id_u8(3)), 2, 47);
+    n = n + eq_u8(id_u8(0).div_ceil(id_u8(5)), 0, 48);
+    n = n + eq_u8(id_u8(255).div_ceil(id_u8(2)), 128, 49);
+    n = n + eq_u8(id_u8(255).div_ceil(id_u8(255)), 1, 50);
+    n = n + eq_u8(id_u8(255).div_ceil(id_u8(1)), 255, 51);
+    n = n + eq_u8(id_u8(1).div_ceil(id_u8(255)), 1, 52);
+    n = n + eq_u8(id_u8(0).div_ceil(id_u8(1)), 0, 53);
+    n = n + eq_u8(id_u8(255).div_ceil(2), 128, 54);
+    io.print(f"u8 54 checks, {n} failed\n");
+    return n;
+}
+
+fn run_i16() -> u32 {
+    let mut n: u32 = 0;
+    n = n + ck_i16(id_i16(32767).checked_add(id_i16(0)), true, 32767, 1);
+    n = n + ck_i16(id_i16(32767).checked_add(id_i16(1)), false, 0, 2);
+    n = n + ck_i16(id_i16(32766).checked_add(id_i16(1)), true, 32767, 3);
+    n = n + ck_i16(id_i16(-32768).checked_add(id_i16(0)), true, -32768, 4);
+    n = n + ck_i16(id_i16(0).checked_add(id_i16(0)), true, 0, 5);
+    n = n + ck_i16(id_i16(32767).checked_add(id_i16(32767)), false, 0, 6);
+    n = n + ck_i16(id_i16(1).checked_add(id_i16(32767)), false, 0, 7);
+    n = n + ck_i16(id_i16(-32768).checked_add(id_i16(-1)), false, 0, 8);
+    n = n + ck_i16(id_i16(-1).checked_add(id_i16(-32768)), false, 0, 9);
+    n = n + ck_i16(id_i16(-32768).checked_add(id_i16(32767)), true, -1, 10);
+    n = n + ck_i16(id_i16(32767).checked_add(id_i16(-32768)), true, -1, 11);
+    n = n + ck_i16(id_i16(-1).checked_add(id_i16(-1)), true, -2, 12);
+    n = n + ck_i16(id_i16(-32768).checked_sub(id_i16(0)), true, -32768, 13);
+    n = n + ck_i16(id_i16(-32768).checked_sub(id_i16(1)), false, 0, 14);
+    n = n + ck_i16(id_i16(0).checked_sub(id_i16(1)), true, -1, 15);
+    n = n + ck_i16(id_i16(5).checked_sub(id_i16(5)), true, 0, 16);
+    n = n + ck_i16(id_i16(32767).checked_sub(id_i16(32767)), true, 0, 17);
+    n = n + ck_i16(id_i16(0).checked_sub(id_i16(32767)), true, -32767, 18);
+    n = n + ck_i16(id_i16(32767).checked_sub(id_i16(-1)), false, 0, 19);
+    n = n + ck_i16(id_i16(-1).checked_sub(id_i16(32767)), true, -32768, 20);
+    n = n + ck_i16(id_i16(-32768).checked_sub(id_i16(-1)), true, -32767, 21);
+    n = n + ck_i16(id_i16(-2).checked_sub(id_i16(32767)), false, 0, 22);
+    n = n + ck_i16(id_i16(0).checked_sub(id_i16(-32768)), false, 0, 23);
+    n = n + ck_i16(id_i16(-1).checked_sub(id_i16(-32768)), true, 32767, 24);
+    n = n + ck_i16(id_i16(32767).checked_mul(id_i16(1)), true, 32767, 25);
+    n = n + ck_i16(id_i16(32767).checked_mul(id_i16(2)), false, 0, 26);
+    n = n + ck_i16(id_i16(0).checked_mul(id_i16(32767)), true, 0, 27);
+    n = n + ck_i16(id_i16(256).checked_mul(id_i16(256)), false, 0, 28);
+    n = n + ck_i16(id_i16(255).checked_mul(id_i16(256)), false, 0, 29);
+    n = n + ck_i16(id_i16(256).checked_mul(id_i16(128)), false, 0, 30);
+    n = n + ck_i16(id_i16(32767).checked_mul(id_i16(32767)), false, 0, 31);
+    n = n + ck_i16(id_i16(-32768).checked_mul(id_i16(1)), true, -32768, 32);
+    n = n + ck_i16(id_i16(-32768).checked_mul(id_i16(0)), true, 0, 33);
+    n = n + ck_i16(id_i16(-32768).checked_mul(id_i16(-1)), false, 0, 34);
+    n = n + ck_i16(id_i16(-1).checked_mul(id_i16(-32768)), false, 0, 35);
+    n = n + ck_i16(id_i16(-1).checked_mul(id_i16(32767)), true, -32767, 36);
+    n = n + ck_i16(id_i16(-256).checked_mul(id_i16(128)), true, -32768, 37);
+    n = n + ck_i16(id_i16(-256).checked_mul(id_i16(256)), false, 0, 38);
+    n = n + ck_i16(id_i16(-128).checked_mul(id_i16(512)), false, 0, 39);
+    n = n + ck_i16(id_i16(-129).checked_mul(id_i16(512)), false, 0, 40);
+    n = n + ck_i16(id_i16(-32768).checked_mul(id_i16(2)), false, 0, 41);
+    n = n + ck_i16(id_i16(-1).checked_mul(id_i16(-1)), true, 1, 42);
+    n = n + ck_i16(id_i16(32767).checked_add(1), false, 0, 43);
+    n = n + ck_i16(id_i16(32766).checked_add(1), true, 32767, 44);
+    n = n + ck_i16(id_i16(-32768).checked_sub(1), false, 0, 45);
+    n = n + ck_i16(id_i16(32767).checked_mul(2), false, 0, 46);
+    n = n + ck_i16(id_i16(255).checked_mul(256), false, 0, 47);
+    n = n + eq_i16(id_i16(-32768).min(id_i16(32767)), -32768, 48);
+    n = n + eq_i16(id_i16(-32768).max(id_i16(32767)), 32767, 49);
+    n = n + eq_i16(id_i16(32767).min(id_i16(-32768)), -32768, 50);
+    n = n + eq_i16(id_i16(32767).max(id_i16(-32768)), 32767, 51);
+    n = n + eq_i16(id_i16(0).min(id_i16(1)), 0, 52);
+    n = n + eq_i16(id_i16(0).max(id_i16(1)), 1, 53);
+    n = n + eq_i16(id_i16(7).min(id_i16(7)), 7, 54);
+    n = n + eq_i16(id_i16(7).max(id_i16(7)), 7, 55);
+    n = n + eq_i16(id_i16(-1).min(id_i16(0)), -1, 56);
+    n = n + eq_i16(id_i16(-1).max(id_i16(0)), 0, 57);
+    n = n + eq_i16(id_i16(-32768).min(id_i16(-1)), -32768, 58);
+    n = n + eq_i16(id_i16(-32768).max(id_i16(-1)), -1, 59);
+    n = n + eq_i16(id_i16(32767).min(3), 3, 60);
+    n = n + eq_i16(id_i16(-32768).max(3), 3, 61);
+    n = n + eq_i16(id_i16(-32768).clamp(id_i16(-32768), id_i16(32767)), -32768, 62);
+    n = n + eq_i16(id_i16(32767).clamp(id_i16(-32768), id_i16(32767)), 32767, 63);
+    n = n + eq_i16(id_i16(0).clamp(id_i16(3), id_i16(9)), 3, 64);
+    n = n + eq_i16(id_i16(20).clamp(id_i16(3), id_i16(9)), 9, 65);
+    n = n + eq_i16(id_i16(5).clamp(id_i16(3), id_i16(9)), 5, 66);
+    n = n + eq_i16(id_i16(5).clamp(id_i16(5), id_i16(5)), 5, 67);
+    n = n + eq_i16(id_i16(-32768).clamp(id_i16(32767), id_i16(32767)), 32767, 68);
+    n = n + eq_i16(id_i16(32767).clamp(id_i16(-32768), id_i16(-32768)), -32768, 69);
+    n = n + eq_i16(id_i16(-100).clamp(id_i16(-5), id_i16(5)), -5, 70);
+    n = n + eq_i16(id_i16(-32768).clamp(id_i16(-1), id_i16(1)), -1, 71);
+    n = n + eq_i16(id_i16(-32767).abs(), 32767, 72);
+    n = n + eq_i16(id_i16(-1).abs(), 1, 73);
+    n = n + eq_i16(id_i16(0).abs(), 0, 74);
+    n = n + eq_i16(id_i16(5).abs(), 5, 75);
+    n = n + eq_i16(id_i16(32767).abs(), 32767, 76);
+    n = n + eq_i16(id_i16(7).div_ceil(id_i16(2)), 4, 77);
+    n = n + eq_i16(id_i16(6).div_ceil(id_i16(3)), 2, 78);
+    n = n + eq_i16(id_i16(0).div_ceil(id_i16(5)), 0, 79);
+    n = n + eq_i16(id_i16(32767).div_ceil(id_i16(2)), 16384, 80);
+    n = n + eq_i16(id_i16(32767).div_ceil(id_i16(32767)), 1, 81);
+    n = n + eq_i16(id_i16(32767).div_ceil(id_i16(1)), 32767, 82);
+    n = n + eq_i16(id_i16(1).div_ceil(id_i16(32767)), 1, 83);
+    n = n + eq_i16(id_i16(-32768).div_ceil(id_i16(1)), -32768, 84);
+    n = n + eq_i16(id_i16(-7).div_ceil(id_i16(2)), -3, 85);
+    n = n + eq_i16(id_i16(7).div_ceil(id_i16(-2)), -3, 86);
+    n = n + eq_i16(id_i16(-7).div_ceil(id_i16(-2)), 4, 87);
+    n = n + eq_i16(id_i16(-32768).div_ceil(id_i16(-2)), 16384, 88);
+    n = n + eq_i16(id_i16(-32767).div_ceil(id_i16(-2)), 16384, 89);
+    n = n + eq_i16(id_i16(-32768).div_ceil(id_i16(2)), -16384, 90);
+    n = n + eq_i16(id_i16(-32768).div_ceil(id_i16(32767)), -1, 91);
+    n = n + eq_i16(id_i16(32767).div_ceil(id_i16(-32768)), 0, 92);
+    n = n + eq_i16(id_i16(-1).div_ceil(id_i16(-32768)), 1, 93);
+    n = n + eq_i16(id_i16(1).div_ceil(id_i16(-32768)), 0, 94);
+    n = n + eq_i16(id_i16(-1).div_ceil(id_i16(1)), -1, 95);
+    n = n + eq_i16(id_i16(32767).div_ceil(2), 16384, 96);
+    io.print(f"i16 96 checks, {n} failed\n");
+    return n;
+}
+
+fn run_u16() -> u32 {
+    let mut n: u32 = 0;
+    n = n + ck_u16(id_u16(65535).checked_add(id_u16(0)), true, 65535, 1);
+    n = n + ck_u16(id_u16(65535).checked_add(id_u16(1)), false, 0, 2);
+    n = n + ck_u16(id_u16(65534).checked_add(id_u16(1)), true, 65535, 3);
+    n = n + ck_u16(id_u16(0).checked_add(id_u16(0)), true, 0, 4);
+    n = n + ck_u16(id_u16(0).checked_add(id_u16(0)), true, 0, 5);
+    n = n + ck_u16(id_u16(65535).checked_add(id_u16(65535)), false, 0, 6);
+    n = n + ck_u16(id_u16(1).checked_add(id_u16(65535)), false, 0, 7);
+    n = n + ck_u16(id_u16(0).checked_sub(id_u16(0)), true, 0, 8);
+    n = n + ck_u16(id_u16(0).checked_sub(id_u16(1)), false, 0, 9);
+    n = n + ck_u16(id_u16(0).checked_sub(id_u16(1)), false, 0, 10);
+    n = n + ck_u16(id_u16(5).checked_sub(id_u16(5)), true, 0, 11);
+    n = n + ck_u16(id_u16(65535).checked_sub(id_u16(65535)), true, 0, 12);
+    n = n + ck_u16(id_u16(0).checked_sub(id_u16(65535)), false, 0, 13);
+    n = n + ck_u16(id_u16(65535).checked_mul(id_u16(1)), true, 65535, 14);
+    n = n + ck_u16(id_u16(65535).checked_mul(id_u16(2)), false, 0, 15);
+    n = n + ck_u16(id_u16(0).checked_mul(id_u16(65535)), true, 0, 16);
+    n = n + ck_u16(id_u16(256).checked_mul(id_u16(256)), false, 0, 17);
+    n = n + ck_u16(id_u16(255).checked_mul(id_u16(256)), true, 65280, 18);
+    n = n + ck_u16(id_u16(256).checked_mul(id_u16(128)), true, 32768, 19);
+    n = n + ck_u16(id_u16(65535).checked_mul(id_u16(65535)), false, 0, 20);
+    n = n + ck_u16(id_u16(0).checked_mul(id_u16(1)), true, 0, 21);
+    n = n + ck_u16(id_u16(0).checked_mul(id_u16(0)), true, 0, 22);
+    n = n + ck_u16(id_u16(65535).checked_add(1), false, 0, 23);
+    n = n + ck_u16(id_u16(65534).checked_add(1), true, 65535, 24);
+    n = n + ck_u16(id_u16(0).checked_sub(1), false, 0, 25);
+    n = n + ck_u16(id_u16(65535).checked_mul(2), false, 0, 26);
+    n = n + ck_u16(id_u16(255).checked_mul(256), true, 65280, 27);
+    n = n + eq_u16(id_u16(0).min(id_u16(65535)), 0, 28);
+    n = n + eq_u16(id_u16(0).max(id_u16(65535)), 65535, 29);
+    n = n + eq_u16(id_u16(65535).min(id_u16(0)), 0, 30);
+    n = n + eq_u16(id_u16(65535).max(id_u16(0)), 65535, 31);
+    n = n + eq_u16(id_u16(0).min(id_u16(1)), 0, 32);
+    n = n + eq_u16(id_u16(0).max(id_u16(1)), 1, 33);
+    n = n + eq_u16(id_u16(7).min(id_u16(7)), 7, 34);
+    n = n + eq_u16(id_u16(7).max(id_u16(7)), 7, 35);
+    n = n + eq_u16(id_u16(65535).min(3), 3, 36);
+    n = n + eq_u16(id_u16(0).max(3), 3, 37);
+    n = n + eq_u16(id_u16(0).clamp(id_u16(0), id_u16(65535)), 0, 38);
+    n = n + eq_u16(id_u16(65535).clamp(id_u16(0), id_u16(65535)), 65535, 39);
+    n = n + eq_u16(id_u16(0).clamp(id_u16(3), id_u16(9)), 3, 40);
+    n = n + eq_u16(id_u16(20).clamp(id_u16(3), id_u16(9)), 9, 41);
+    n = n + eq_u16(id_u16(5).clamp(id_u16(3), id_u16(9)), 5, 42);
+    n = n + eq_u16(id_u16(5).clamp(id_u16(5), id_u16(5)), 5, 43);
+    n = n + eq_u16(id_u16(0).clamp(id_u16(65535), id_u16(65535)), 65535, 44);
+    n = n + eq_u16(id_u16(65535).clamp(id_u16(0), id_u16(0)), 0, 45);
+    n = n + eq_u16(id_u16(7).div_ceil(id_u16(2)), 4, 46);
+    n = n + eq_u16(id_u16(6).div_ceil(id_u16(3)), 2, 47);
+    n = n + eq_u16(id_u16(0).div_ceil(id_u16(5)), 0, 48);
+    n = n + eq_u16(id_u16(65535).div_ceil(id_u16(2)), 32768, 49);
+    n = n + eq_u16(id_u16(65535).div_ceil(id_u16(65535)), 1, 50);
+    n = n + eq_u16(id_u16(65535).div_ceil(id_u16(1)), 65535, 51);
+    n = n + eq_u16(id_u16(1).div_ceil(id_u16(65535)), 1, 52);
+    n = n + eq_u16(id_u16(0).div_ceil(id_u16(1)), 0, 53);
+    n = n + eq_u16(id_u16(65535).div_ceil(2), 32768, 54);
+    io.print(f"u16 54 checks, {n} failed\n");
+    return n;
+}
+
+fn run_i32() -> u32 {
+    let mut n: u32 = 0;
+    n = n + ck_i32(id_i32(2147483647).checked_add(id_i32(0)), true, 2147483647, 1);
+    n = n + ck_i32(id_i32(2147483647).checked_add(id_i32(1)), false, 0, 2);
+    n = n + ck_i32(id_i32(2147483646).checked_add(id_i32(1)), true, 2147483647, 3);
+    n = n + ck_i32(id_i32(-2147483648).checked_add(id_i32(0)), true, -2147483648, 4);
+    n = n + ck_i32(id_i32(0).checked_add(id_i32(0)), true, 0, 5);
+    n = n + ck_i32(id_i32(2147483647).checked_add(id_i32(2147483647)), false, 0, 6);
+    n = n + ck_i32(id_i32(1).checked_add(id_i32(2147483647)), false, 0, 7);
+    n = n + ck_i32(id_i32(-2147483648).checked_add(id_i32(-1)), false, 0, 8);
+    n = n + ck_i32(id_i32(-1).checked_add(id_i32(-2147483648)), false, 0, 9);
+    n = n + ck_i32(id_i32(-2147483648).checked_add(id_i32(2147483647)), true, -1, 10);
+    n = n + ck_i32(id_i32(2147483647).checked_add(id_i32(-2147483648)), true, -1, 11);
+    n = n + ck_i32(id_i32(-1).checked_add(id_i32(-1)), true, -2, 12);
+    n = n + ck_i32(id_i32(-2147483648).checked_sub(id_i32(0)), true, -2147483648, 13);
+    n = n + ck_i32(id_i32(-2147483648).checked_sub(id_i32(1)), false, 0, 14);
+    n = n + ck_i32(id_i32(0).checked_sub(id_i32(1)), true, -1, 15);
+    n = n + ck_i32(id_i32(5).checked_sub(id_i32(5)), true, 0, 16);
+    n = n + ck_i32(id_i32(2147483647).checked_sub(id_i32(2147483647)), true, 0, 17);
+    n = n + ck_i32(id_i32(0).checked_sub(id_i32(2147483647)), true, -2147483647, 18);
+    n = n + ck_i32(id_i32(2147483647).checked_sub(id_i32(-1)), false, 0, 19);
+    n = n + ck_i32(id_i32(-1).checked_sub(id_i32(2147483647)), true, -2147483648, 20);
+    n = n + ck_i32(id_i32(-2147483648).checked_sub(id_i32(-1)), true, -2147483647, 21);
+    n = n + ck_i32(id_i32(-2).checked_sub(id_i32(2147483647)), false, 0, 22);
+    n = n + ck_i32(id_i32(0).checked_sub(id_i32(-2147483648)), false, 0, 23);
+    n = n + ck_i32(id_i32(-1).checked_sub(id_i32(-2147483648)), true, 2147483647, 24);
+    n = n + ck_i32(id_i32(2147483647).checked_mul(id_i32(1)), true, 2147483647, 25);
+    n = n + ck_i32(id_i32(2147483647).checked_mul(id_i32(2)), false, 0, 26);
+    n = n + ck_i32(id_i32(0).checked_mul(id_i32(2147483647)), true, 0, 27);
+    n = n + ck_i32(id_i32(65536).checked_mul(id_i32(65536)), false, 0, 28);
+    n = n + ck_i32(id_i32(65535).checked_mul(id_i32(65536)), false, 0, 29);
+    n = n + ck_i32(id_i32(65536).checked_mul(id_i32(32768)), false, 0, 30);
+    n = n + ck_i32(id_i32(2147483647).checked_mul(id_i32(2147483647)), false, 0, 31);
+    n = n + ck_i32(id_i32(-2147483648).checked_mul(id_i32(1)), true, -2147483648, 32);
+    n = n + ck_i32(id_i32(-2147483648).checked_mul(id_i32(0)), true, 0, 33);
+    n = n + ck_i32(id_i32(-2147483648).checked_mul(id_i32(-1)), false, 0, 34);
+    n = n + ck_i32(id_i32(-1).checked_mul(id_i32(-2147483648)), false, 0, 35);
+    n = n + ck_i32(id_i32(-1).checked_mul(id_i32(2147483647)), true, -2147483647, 36);
+    n = n + ck_i32(id_i32(-65536).checked_mul(id_i32(32768)), true, -2147483648, 37);
+    n = n + ck_i32(id_i32(-65536).checked_mul(id_i32(65536)), false, 0, 38);
+    n = n + ck_i32(id_i32(-32768).checked_mul(id_i32(131072)), false, 0, 39);
+    n = n + ck_i32(id_i32(-32769).checked_mul(id_i32(131072)), false, 0, 40);
+    n = n + ck_i32(id_i32(-2147483648).checked_mul(id_i32(2)), false, 0, 41);
+    n = n + ck_i32(id_i32(-1).checked_mul(id_i32(-1)), true, 1, 42);
+    n = n + ck_i32(id_i32(2147483647).checked_add(1), false, 0, 43);
+    n = n + ck_i32(id_i32(2147483646).checked_add(1), true, 2147483647, 44);
+    n = n + ck_i32(id_i32(-2147483648).checked_sub(1), false, 0, 45);
+    n = n + ck_i32(id_i32(2147483647).checked_mul(2), false, 0, 46);
+    n = n + ck_i32(id_i32(65535).checked_mul(65536), false, 0, 47);
+    n = n + eq_i32(id_i32(-2147483648).min(id_i32(2147483647)), -2147483648, 48);
+    n = n + eq_i32(id_i32(-2147483648).max(id_i32(2147483647)), 2147483647, 49);
+    n = n + eq_i32(id_i32(2147483647).min(id_i32(-2147483648)), -2147483648, 50);
+    n = n + eq_i32(id_i32(2147483647).max(id_i32(-2147483648)), 2147483647, 51);
+    n = n + eq_i32(id_i32(0).min(id_i32(1)), 0, 52);
+    n = n + eq_i32(id_i32(0).max(id_i32(1)), 1, 53);
+    n = n + eq_i32(id_i32(7).min(id_i32(7)), 7, 54);
+    n = n + eq_i32(id_i32(7).max(id_i32(7)), 7, 55);
+    n = n + eq_i32(id_i32(-1).min(id_i32(0)), -1, 56);
+    n = n + eq_i32(id_i32(-1).max(id_i32(0)), 0, 57);
+    n = n + eq_i32(id_i32(-2147483648).min(id_i32(-1)), -2147483648, 58);
+    n = n + eq_i32(id_i32(-2147483648).max(id_i32(-1)), -1, 59);
+    n = n + eq_i32(id_i32(2147483647).min(3), 3, 60);
+    n = n + eq_i32(id_i32(-2147483648).max(3), 3, 61);
+    n = n + eq_i32(id_i32(-2147483648).clamp(id_i32(-2147483648), id_i32(2147483647)), -2147483648, 62);
+    n = n + eq_i32(id_i32(2147483647).clamp(id_i32(-2147483648), id_i32(2147483647)), 2147483647, 63);
+    n = n + eq_i32(id_i32(0).clamp(id_i32(3), id_i32(9)), 3, 64);
+    n = n + eq_i32(id_i32(20).clamp(id_i32(3), id_i32(9)), 9, 65);
+    n = n + eq_i32(id_i32(5).clamp(id_i32(3), id_i32(9)), 5, 66);
+    n = n + eq_i32(id_i32(5).clamp(id_i32(5), id_i32(5)), 5, 67);
+    n = n + eq_i32(id_i32(-2147483648).clamp(id_i32(2147483647), id_i32(2147483647)), 2147483647, 68);
+    n = n + eq_i32(id_i32(2147483647).clamp(id_i32(-2147483648), id_i32(-2147483648)), -2147483648, 69);
+    n = n + eq_i32(id_i32(-100).clamp(id_i32(-5), id_i32(5)), -5, 70);
+    n = n + eq_i32(id_i32(-2147483648).clamp(id_i32(-1), id_i32(1)), -1, 71);
+    n = n + eq_i32(id_i32(-2147483647).abs(), 2147483647, 72);
+    n = n + eq_i32(id_i32(-1).abs(), 1, 73);
+    n = n + eq_i32(id_i32(0).abs(), 0, 74);
+    n = n + eq_i32(id_i32(5).abs(), 5, 75);
+    n = n + eq_i32(id_i32(2147483647).abs(), 2147483647, 76);
+    n = n + eq_i32(id_i32(7).div_ceil(id_i32(2)), 4, 77);
+    n = n + eq_i32(id_i32(6).div_ceil(id_i32(3)), 2, 78);
+    n = n + eq_i32(id_i32(0).div_ceil(id_i32(5)), 0, 79);
+    n = n + eq_i32(id_i32(2147483647).div_ceil(id_i32(2)), 1073741824, 80);
+    n = n + eq_i32(id_i32(2147483647).div_ceil(id_i32(2147483647)), 1, 81);
+    n = n + eq_i32(id_i32(2147483647).div_ceil(id_i32(1)), 2147483647, 82);
+    n = n + eq_i32(id_i32(1).div_ceil(id_i32(2147483647)), 1, 83);
+    n = n + eq_i32(id_i32(-2147483648).div_ceil(id_i32(1)), -2147483648, 84);
+    n = n + eq_i32(id_i32(-7).div_ceil(id_i32(2)), -3, 85);
+    n = n + eq_i32(id_i32(7).div_ceil(id_i32(-2)), -3, 86);
+    n = n + eq_i32(id_i32(-7).div_ceil(id_i32(-2)), 4, 87);
+    n = n + eq_i32(id_i32(-2147483648).div_ceil(id_i32(-2)), 1073741824, 88);
+    n = n + eq_i32(id_i32(-2147483647).div_ceil(id_i32(-2)), 1073741824, 89);
+    n = n + eq_i32(id_i32(-2147483648).div_ceil(id_i32(2)), -1073741824, 90);
+    n = n + eq_i32(id_i32(-2147483648).div_ceil(id_i32(2147483647)), -1, 91);
+    n = n + eq_i32(id_i32(2147483647).div_ceil(id_i32(-2147483648)), 0, 92);
+    n = n + eq_i32(id_i32(-1).div_ceil(id_i32(-2147483648)), 1, 93);
+    n = n + eq_i32(id_i32(1).div_ceil(id_i32(-2147483648)), 0, 94);
+    n = n + eq_i32(id_i32(-1).div_ceil(id_i32(1)), -1, 95);
+    n = n + eq_i32(id_i32(2147483647).div_ceil(2), 1073741824, 96);
+    io.print(f"i32 96 checks, {n} failed\n");
+    return n;
+}
+
+fn run_u32() -> u32 {
+    let mut n: u32 = 0;
+    n = n + ck_u32(id_u32(4294967295).checked_add(id_u32(0)), true, 4294967295, 1);
+    n = n + ck_u32(id_u32(4294967295).checked_add(id_u32(1)), false, 0, 2);
+    n = n + ck_u32(id_u32(4294967294).checked_add(id_u32(1)), true, 4294967295, 3);
+    n = n + ck_u32(id_u32(0).checked_add(id_u32(0)), true, 0, 4);
+    n = n + ck_u32(id_u32(0).checked_add(id_u32(0)), true, 0, 5);
+    n = n + ck_u32(id_u32(4294967295).checked_add(id_u32(4294967295)), false, 0, 6);
+    n = n + ck_u32(id_u32(1).checked_add(id_u32(4294967295)), false, 0, 7);
+    n = n + ck_u32(id_u32(0).checked_sub(id_u32(0)), true, 0, 8);
+    n = n + ck_u32(id_u32(0).checked_sub(id_u32(1)), false, 0, 9);
+    n = n + ck_u32(id_u32(0).checked_sub(id_u32(1)), false, 0, 10);
+    n = n + ck_u32(id_u32(5).checked_sub(id_u32(5)), true, 0, 11);
+    n = n + ck_u32(id_u32(4294967295).checked_sub(id_u32(4294967295)), true, 0, 12);
+    n = n + ck_u32(id_u32(0).checked_sub(id_u32(4294967295)), false, 0, 13);
+    n = n + ck_u32(id_u32(4294967295).checked_mul(id_u32(1)), true, 4294967295, 14);
+    n = n + ck_u32(id_u32(4294967295).checked_mul(id_u32(2)), false, 0, 15);
+    n = n + ck_u32(id_u32(0).checked_mul(id_u32(4294967295)), true, 0, 16);
+    n = n + ck_u32(id_u32(65536).checked_mul(id_u32(65536)), false, 0, 17);
+    n = n + ck_u32(id_u32(65535).checked_mul(id_u32(65536)), true, 4294901760, 18);
+    n = n + ck_u32(id_u32(65536).checked_mul(id_u32(32768)), true, 2147483648, 19);
+    n = n + ck_u32(id_u32(4294967295).checked_mul(id_u32(4294967295)), false, 0, 20);
+    n = n + ck_u32(id_u32(0).checked_mul(id_u32(1)), true, 0, 21);
+    n = n + ck_u32(id_u32(0).checked_mul(id_u32(0)), true, 0, 22);
+    n = n + ck_u32(id_u32(4294967295).checked_add(1), false, 0, 23);
+    n = n + ck_u32(id_u32(4294967294).checked_add(1), true, 4294967295, 24);
+    n = n + ck_u32(id_u32(0).checked_sub(1), false, 0, 25);
+    n = n + ck_u32(id_u32(4294967295).checked_mul(2), false, 0, 26);
+    n = n + ck_u32(id_u32(65535).checked_mul(65536), true, 4294901760, 27);
+    n = n + eq_u32(id_u32(0).min(id_u32(4294967295)), 0, 28);
+    n = n + eq_u32(id_u32(0).max(id_u32(4294967295)), 4294967295, 29);
+    n = n + eq_u32(id_u32(4294967295).min(id_u32(0)), 0, 30);
+    n = n + eq_u32(id_u32(4294967295).max(id_u32(0)), 4294967295, 31);
+    n = n + eq_u32(id_u32(0).min(id_u32(1)), 0, 32);
+    n = n + eq_u32(id_u32(0).max(id_u32(1)), 1, 33);
+    n = n + eq_u32(id_u32(7).min(id_u32(7)), 7, 34);
+    n = n + eq_u32(id_u32(7).max(id_u32(7)), 7, 35);
+    n = n + eq_u32(id_u32(4294967295).min(3), 3, 36);
+    n = n + eq_u32(id_u32(0).max(3), 3, 37);
+    n = n + eq_u32(id_u32(0).clamp(id_u32(0), id_u32(4294967295)), 0, 38);
+    n = n + eq_u32(id_u32(4294967295).clamp(id_u32(0), id_u32(4294967295)), 4294967295, 39);
+    n = n + eq_u32(id_u32(0).clamp(id_u32(3), id_u32(9)), 3, 40);
+    n = n + eq_u32(id_u32(20).clamp(id_u32(3), id_u32(9)), 9, 41);
+    n = n + eq_u32(id_u32(5).clamp(id_u32(3), id_u32(9)), 5, 42);
+    n = n + eq_u32(id_u32(5).clamp(id_u32(5), id_u32(5)), 5, 43);
+    n = n + eq_u32(id_u32(0).clamp(id_u32(4294967295), id_u32(4294967295)), 4294967295, 44);
+    n = n + eq_u32(id_u32(4294967295).clamp(id_u32(0), id_u32(0)), 0, 45);
+    n = n + eq_u32(id_u32(7).div_ceil(id_u32(2)), 4, 46);
+    n = n + eq_u32(id_u32(6).div_ceil(id_u32(3)), 2, 47);
+    n = n + eq_u32(id_u32(0).div_ceil(id_u32(5)), 0, 48);
+    n = n + eq_u32(id_u32(4294967295).div_ceil(id_u32(2)), 2147483648, 49);
+    n = n + eq_u32(id_u32(4294967295).div_ceil(id_u32(4294967295)), 1, 50);
+    n = n + eq_u32(id_u32(4294967295).div_ceil(id_u32(1)), 4294967295, 51);
+    n = n + eq_u32(id_u32(1).div_ceil(id_u32(4294967295)), 1, 52);
+    n = n + eq_u32(id_u32(0).div_ceil(id_u32(1)), 0, 53);
+    n = n + eq_u32(id_u32(4294967295).div_ceil(2), 2147483648, 54);
+    io.print(f"u32 54 checks, {n} failed\n");
+    return n;
+}
+
+fn run_i64() -> u32 {
+    let mut n: u32 = 0;
+    n = n + ck_i64(id_i64(9223372036854775807).checked_add(id_i64(0)), true, 9223372036854775807, 1);
+    n = n + ck_i64(id_i64(9223372036854775807).checked_add(id_i64(1)), false, 0, 2);
+    n = n + ck_i64(id_i64(9223372036854775806).checked_add(id_i64(1)), true, 9223372036854775807, 3);
+    n = n + ck_i64(id_i64(-9223372036854775808).checked_add(id_i64(0)), true, -9223372036854775808, 4);
+    n = n + ck_i64(id_i64(0).checked_add(id_i64(0)), true, 0, 5);
+    n = n + ck_i64(id_i64(9223372036854775807).checked_add(id_i64(9223372036854775807)), false, 0, 6);
+    n = n + ck_i64(id_i64(1).checked_add(id_i64(9223372036854775807)), false, 0, 7);
+    n = n + ck_i64(id_i64(-9223372036854775808).checked_add(id_i64(-1)), false, 0, 8);
+    n = n + ck_i64(id_i64(-1).checked_add(id_i64(-9223372036854775808)), false, 0, 9);
+    n = n + ck_i64(id_i64(-9223372036854775808).checked_add(id_i64(9223372036854775807)), true, -1, 10);
+    n = n + ck_i64(id_i64(9223372036854775807).checked_add(id_i64(-9223372036854775808)), true, -1, 11);
+    n = n + ck_i64(id_i64(-1).checked_add(id_i64(-1)), true, -2, 12);
+    n = n + ck_i64(id_i64(-9223372036854775808).checked_sub(id_i64(0)), true, -9223372036854775808, 13);
+    n = n + ck_i64(id_i64(-9223372036854775808).checked_sub(id_i64(1)), false, 0, 14);
+    n = n + ck_i64(id_i64(0).checked_sub(id_i64(1)), true, -1, 15);
+    n = n + ck_i64(id_i64(5).checked_sub(id_i64(5)), true, 0, 16);
+    n = n + ck_i64(id_i64(9223372036854775807).checked_sub(id_i64(9223372036854775807)), true, 0, 17);
+    n = n + ck_i64(id_i64(0).checked_sub(id_i64(9223372036854775807)), true, -9223372036854775807, 18);
+    n = n + ck_i64(id_i64(9223372036854775807).checked_sub(id_i64(-1)), false, 0, 19);
+    n = n + ck_i64(id_i64(-1).checked_sub(id_i64(9223372036854775807)), true, -9223372036854775808, 20);
+    n = n + ck_i64(id_i64(-9223372036854775808).checked_sub(id_i64(-1)), true, -9223372036854775807, 21);
+    n = n + ck_i64(id_i64(-2).checked_sub(id_i64(9223372036854775807)), false, 0, 22);
+    n = n + ck_i64(id_i64(0).checked_sub(id_i64(-9223372036854775808)), false, 0, 23);
+    n = n + ck_i64(id_i64(-1).checked_sub(id_i64(-9223372036854775808)), true, 9223372036854775807, 24);
+    n = n + ck_i64(id_i64(9223372036854775807).checked_mul(id_i64(1)), true, 9223372036854775807, 25);
+    n = n + ck_i64(id_i64(9223372036854775807).checked_mul(id_i64(2)), false, 0, 26);
+    n = n + ck_i64(id_i64(0).checked_mul(id_i64(9223372036854775807)), true, 0, 27);
+    n = n + ck_i64(id_i64(4294967296).checked_mul(id_i64(4294967296)), false, 0, 28);
+    n = n + ck_i64(id_i64(4294967295).checked_mul(id_i64(4294967296)), false, 0, 29);
+    n = n + ck_i64(id_i64(4294967296).checked_mul(id_i64(2147483648)), false, 0, 30);
+    n = n + ck_i64(id_i64(9223372036854775807).checked_mul(id_i64(9223372036854775807)), false, 0, 31);
+    n = n + ck_i64(id_i64(-9223372036854775808).checked_mul(id_i64(1)), true, -9223372036854775808, 32);
+    n = n + ck_i64(id_i64(-9223372036854775808).checked_mul(id_i64(0)), true, 0, 33);
+    n = n + ck_i64(id_i64(-9223372036854775808).checked_mul(id_i64(-1)), false, 0, 34);
+    n = n + ck_i64(id_i64(-1).checked_mul(id_i64(-9223372036854775808)), false, 0, 35);
+    n = n + ck_i64(id_i64(-1).checked_mul(id_i64(9223372036854775807)), true, -9223372036854775807, 36);
+    n = n + ck_i64(id_i64(-4294967296).checked_mul(id_i64(2147483648)), true, -9223372036854775808, 37);
+    n = n + ck_i64(id_i64(-4294967296).checked_mul(id_i64(4294967296)), false, 0, 38);
+    n = n + ck_i64(id_i64(-2147483648).checked_mul(id_i64(8589934592)), false, 0, 39);
+    n = n + ck_i64(id_i64(-2147483649).checked_mul(id_i64(8589934592)), false, 0, 40);
+    n = n + ck_i64(id_i64(-9223372036854775808).checked_mul(id_i64(2)), false, 0, 41);
+    n = n + ck_i64(id_i64(-1).checked_mul(id_i64(-1)), true, 1, 42);
+    n = n + ck_i64(id_i64(9223372036854775807).checked_add(1), false, 0, 43);
+    n = n + ck_i64(id_i64(9223372036854775806).checked_add(1), true, 9223372036854775807, 44);
+    n = n + ck_i64(id_i64(-9223372036854775808).checked_sub(1), false, 0, 45);
+    n = n + ck_i64(id_i64(9223372036854775807).checked_mul(2), false, 0, 46);
+    n = n + ck_i64(id_i64(4294967295).checked_mul(4294967296), false, 0, 47);
+    n = n + eq_i64(id_i64(-9223372036854775808).min(id_i64(9223372036854775807)), -9223372036854775808, 48);
+    n = n + eq_i64(id_i64(-9223372036854775808).max(id_i64(9223372036854775807)), 9223372036854775807, 49);
+    n = n + eq_i64(id_i64(9223372036854775807).min(id_i64(-9223372036854775808)), -9223372036854775808, 50);
+    n = n + eq_i64(id_i64(9223372036854775807).max(id_i64(-9223372036854775808)), 9223372036854775807, 51);
+    n = n + eq_i64(id_i64(0).min(id_i64(1)), 0, 52);
+    n = n + eq_i64(id_i64(0).max(id_i64(1)), 1, 53);
+    n = n + eq_i64(id_i64(7).min(id_i64(7)), 7, 54);
+    n = n + eq_i64(id_i64(7).max(id_i64(7)), 7, 55);
+    n = n + eq_i64(id_i64(-1).min(id_i64(0)), -1, 56);
+    n = n + eq_i64(id_i64(-1).max(id_i64(0)), 0, 57);
+    n = n + eq_i64(id_i64(-9223372036854775808).min(id_i64(-1)), -9223372036854775808, 58);
+    n = n + eq_i64(id_i64(-9223372036854775808).max(id_i64(-1)), -1, 59);
+    n = n + eq_i64(id_i64(9223372036854775807).min(3), 3, 60);
+    n = n + eq_i64(id_i64(-9223372036854775808).max(3), 3, 61);
+    n = n + eq_i64(id_i64(-9223372036854775808).clamp(id_i64(-9223372036854775808), id_i64(9223372036854775807)), -9223372036854775808, 62);
+    n = n + eq_i64(id_i64(9223372036854775807).clamp(id_i64(-9223372036854775808), id_i64(9223372036854775807)), 9223372036854775807, 63);
+    n = n + eq_i64(id_i64(0).clamp(id_i64(3), id_i64(9)), 3, 64);
+    n = n + eq_i64(id_i64(20).clamp(id_i64(3), id_i64(9)), 9, 65);
+    n = n + eq_i64(id_i64(5).clamp(id_i64(3), id_i64(9)), 5, 66);
+    n = n + eq_i64(id_i64(5).clamp(id_i64(5), id_i64(5)), 5, 67);
+    n = n + eq_i64(id_i64(-9223372036854775808).clamp(id_i64(9223372036854775807), id_i64(9223372036854775807)), 9223372036854775807, 68);
+    n = n + eq_i64(id_i64(9223372036854775807).clamp(id_i64(-9223372036854775808), id_i64(-9223372036854775808)), -9223372036854775808, 69);
+    n = n + eq_i64(id_i64(-100).clamp(id_i64(-5), id_i64(5)), -5, 70);
+    n = n + eq_i64(id_i64(-9223372036854775808).clamp(id_i64(-1), id_i64(1)), -1, 71);
+    n = n + eq_i64(id_i64(-9223372036854775807).abs(), 9223372036854775807, 72);
+    n = n + eq_i64(id_i64(-1).abs(), 1, 73);
+    n = n + eq_i64(id_i64(0).abs(), 0, 74);
+    n = n + eq_i64(id_i64(5).abs(), 5, 75);
+    n = n + eq_i64(id_i64(9223372036854775807).abs(), 9223372036854775807, 76);
+    n = n + eq_i64(id_i64(7).div_ceil(id_i64(2)), 4, 77);
+    n = n + eq_i64(id_i64(6).div_ceil(id_i64(3)), 2, 78);
+    n = n + eq_i64(id_i64(0).div_ceil(id_i64(5)), 0, 79);
+    n = n + eq_i64(id_i64(9223372036854775807).div_ceil(id_i64(2)), 4611686018427387904, 80);
+    n = n + eq_i64(id_i64(9223372036854775807).div_ceil(id_i64(9223372036854775807)), 1, 81);
+    n = n + eq_i64(id_i64(9223372036854775807).div_ceil(id_i64(1)), 9223372036854775807, 82);
+    n = n + eq_i64(id_i64(1).div_ceil(id_i64(9223372036854775807)), 1, 83);
+    n = n + eq_i64(id_i64(-9223372036854775808).div_ceil(id_i64(1)), -9223372036854775808, 84);
+    n = n + eq_i64(id_i64(-7).div_ceil(id_i64(2)), -3, 85);
+    n = n + eq_i64(id_i64(7).div_ceil(id_i64(-2)), -3, 86);
+    n = n + eq_i64(id_i64(-7).div_ceil(id_i64(-2)), 4, 87);
+    n = n + eq_i64(id_i64(-9223372036854775808).div_ceil(id_i64(-2)), 4611686018427387904, 88);
+    n = n + eq_i64(id_i64(-9223372036854775807).div_ceil(id_i64(-2)), 4611686018427387904, 89);
+    n = n + eq_i64(id_i64(-9223372036854775808).div_ceil(id_i64(2)), -4611686018427387904, 90);
+    n = n + eq_i64(id_i64(-9223372036854775808).div_ceil(id_i64(9223372036854775807)), -1, 91);
+    n = n + eq_i64(id_i64(9223372036854775807).div_ceil(id_i64(-9223372036854775808)), 0, 92);
+    n = n + eq_i64(id_i64(-1).div_ceil(id_i64(-9223372036854775808)), 1, 93);
+    n = n + eq_i64(id_i64(1).div_ceil(id_i64(-9223372036854775808)), 0, 94);
+    n = n + eq_i64(id_i64(-1).div_ceil(id_i64(1)), -1, 95);
+    n = n + eq_i64(id_i64(9223372036854775807).div_ceil(2), 4611686018427387904, 96);
+    io.print(f"i64 96 checks, {n} failed\n");
+    return n;
+}
+
+fn run_u64() -> u32 {
+    let mut n: u32 = 0;
+    n = n + ck_u64(id_u64(18446744073709551615).checked_add(id_u64(0)), true, 18446744073709551615, 1);
+    n = n + ck_u64(id_u64(18446744073709551615).checked_add(id_u64(1)), false, 0, 2);
+    n = n + ck_u64(id_u64(18446744073709551614).checked_add(id_u64(1)), true, 18446744073709551615, 3);
+    n = n + ck_u64(id_u64(0).checked_add(id_u64(0)), true, 0, 4);
+    n = n + ck_u64(id_u64(0).checked_add(id_u64(0)), true, 0, 5);
+    n = n + ck_u64(id_u64(18446744073709551615).checked_add(id_u64(18446744073709551615)), false, 0, 6);
+    n = n + ck_u64(id_u64(1).checked_add(id_u64(18446744073709551615)), false, 0, 7);
+    n = n + ck_u64(id_u64(0).checked_sub(id_u64(0)), true, 0, 8);
+    n = n + ck_u64(id_u64(0).checked_sub(id_u64(1)), false, 0, 9);
+    n = n + ck_u64(id_u64(0).checked_sub(id_u64(1)), false, 0, 10);
+    n = n + ck_u64(id_u64(5).checked_sub(id_u64(5)), true, 0, 11);
+    n = n + ck_u64(id_u64(18446744073709551615).checked_sub(id_u64(18446744073709551615)), true, 0, 12);
+    n = n + ck_u64(id_u64(0).checked_sub(id_u64(18446744073709551615)), false, 0, 13);
+    n = n + ck_u64(id_u64(18446744073709551615).checked_mul(id_u64(1)), true, 18446744073709551615, 14);
+    n = n + ck_u64(id_u64(18446744073709551615).checked_mul(id_u64(2)), false, 0, 15);
+    n = n + ck_u64(id_u64(0).checked_mul(id_u64(18446744073709551615)), true, 0, 16);
+    n = n + ck_u64(id_u64(4294967296).checked_mul(id_u64(4294967296)), false, 0, 17);
+    n = n + ck_u64(id_u64(4294967295).checked_mul(id_u64(4294967296)), true, 18446744069414584320, 18);
+    n = n + ck_u64(id_u64(4294967296).checked_mul(id_u64(2147483648)), true, 9223372036854775808, 19);
+    n = n + ck_u64(id_u64(18446744073709551615).checked_mul(id_u64(18446744073709551615)), false, 0, 20);
+    n = n + ck_u64(id_u64(0).checked_mul(id_u64(1)), true, 0, 21);
+    n = n + ck_u64(id_u64(0).checked_mul(id_u64(0)), true, 0, 22);
+    n = n + ck_u64(id_u64(18446744073709551615).checked_add(1), false, 0, 23);
+    n = n + ck_u64(id_u64(18446744073709551614).checked_add(1), true, 18446744073709551615, 24);
+    n = n + ck_u64(id_u64(0).checked_sub(1), false, 0, 25);
+    n = n + ck_u64(id_u64(18446744073709551615).checked_mul(2), false, 0, 26);
+    n = n + ck_u64(id_u64(4294967295).checked_mul(4294967296), true, 18446744069414584320, 27);
+    n = n + eq_u64(id_u64(0).min(id_u64(18446744073709551615)), 0, 28);
+    n = n + eq_u64(id_u64(0).max(id_u64(18446744073709551615)), 18446744073709551615, 29);
+    n = n + eq_u64(id_u64(18446744073709551615).min(id_u64(0)), 0, 30);
+    n = n + eq_u64(id_u64(18446744073709551615).max(id_u64(0)), 18446744073709551615, 31);
+    n = n + eq_u64(id_u64(0).min(id_u64(1)), 0, 32);
+    n = n + eq_u64(id_u64(0).max(id_u64(1)), 1, 33);
+    n = n + eq_u64(id_u64(7).min(id_u64(7)), 7, 34);
+    n = n + eq_u64(id_u64(7).max(id_u64(7)), 7, 35);
+    n = n + eq_u64(id_u64(18446744073709551615).min(3), 3, 36);
+    n = n + eq_u64(id_u64(0).max(3), 3, 37);
+    n = n + eq_u64(id_u64(0).clamp(id_u64(0), id_u64(18446744073709551615)), 0, 38);
+    n = n + eq_u64(id_u64(18446744073709551615).clamp(id_u64(0), id_u64(18446744073709551615)), 18446744073709551615, 39);
+    n = n + eq_u64(id_u64(0).clamp(id_u64(3), id_u64(9)), 3, 40);
+    n = n + eq_u64(id_u64(20).clamp(id_u64(3), id_u64(9)), 9, 41);
+    n = n + eq_u64(id_u64(5).clamp(id_u64(3), id_u64(9)), 5, 42);
+    n = n + eq_u64(id_u64(5).clamp(id_u64(5), id_u64(5)), 5, 43);
+    n = n + eq_u64(id_u64(0).clamp(id_u64(18446744073709551615), id_u64(18446744073709551615)), 18446744073709551615, 44);
+    n = n + eq_u64(id_u64(18446744073709551615).clamp(id_u64(0), id_u64(0)), 0, 45);
+    n = n + eq_u64(id_u64(7).div_ceil(id_u64(2)), 4, 46);
+    n = n + eq_u64(id_u64(6).div_ceil(id_u64(3)), 2, 47);
+    n = n + eq_u64(id_u64(0).div_ceil(id_u64(5)), 0, 48);
+    n = n + eq_u64(id_u64(18446744073709551615).div_ceil(id_u64(2)), 9223372036854775808, 49);
+    n = n + eq_u64(id_u64(18446744073709551615).div_ceil(id_u64(18446744073709551615)), 1, 50);
+    n = n + eq_u64(id_u64(18446744073709551615).div_ceil(id_u64(1)), 18446744073709551615, 51);
+    n = n + eq_u64(id_u64(1).div_ceil(id_u64(18446744073709551615)), 1, 52);
+    n = n + eq_u64(id_u64(0).div_ceil(id_u64(1)), 0, 53);
+    n = n + eq_u64(id_u64(18446744073709551615).div_ceil(2), 9223372036854775808, 54);
+    io.print(f"u64 54 checks, {n} failed\n");
+    return n;
+}
+
+fn run_isize() -> u32 {
+    let mut n: u32 = 0;
+    n = n + ck_isize(id_isize(9223372036854775807).checked_add(id_isize(0)), true, 9223372036854775807, 1);
+    n = n + ck_isize(id_isize(9223372036854775807).checked_add(id_isize(1)), false, 0, 2);
+    n = n + ck_isize(id_isize(9223372036854775806).checked_add(id_isize(1)), true, 9223372036854775807, 3);
+    n = n + ck_isize(id_isize(-9223372036854775808).checked_add(id_isize(0)), true, -9223372036854775808, 4);
+    n = n + ck_isize(id_isize(0).checked_add(id_isize(0)), true, 0, 5);
+    n = n + ck_isize(id_isize(9223372036854775807).checked_add(id_isize(9223372036854775807)), false, 0, 6);
+    n = n + ck_isize(id_isize(1).checked_add(id_isize(9223372036854775807)), false, 0, 7);
+    n = n + ck_isize(id_isize(-9223372036854775808).checked_add(id_isize(-1)), false, 0, 8);
+    n = n + ck_isize(id_isize(-1).checked_add(id_isize(-9223372036854775808)), false, 0, 9);
+    n = n + ck_isize(id_isize(-9223372036854775808).checked_add(id_isize(9223372036854775807)), true, -1, 10);
+    n = n + ck_isize(id_isize(9223372036854775807).checked_add(id_isize(-9223372036854775808)), true, -1, 11);
+    n = n + ck_isize(id_isize(-1).checked_add(id_isize(-1)), true, -2, 12);
+    n = n + ck_isize(id_isize(-9223372036854775808).checked_sub(id_isize(0)), true, -9223372036854775808, 13);
+    n = n + ck_isize(id_isize(-9223372036854775808).checked_sub(id_isize(1)), false, 0, 14);
+    n = n + ck_isize(id_isize(0).checked_sub(id_isize(1)), true, -1, 15);
+    n = n + ck_isize(id_isize(5).checked_sub(id_isize(5)), true, 0, 16);
+    n = n + ck_isize(id_isize(9223372036854775807).checked_sub(id_isize(9223372036854775807)), true, 0, 17);
+    n = n + ck_isize(id_isize(0).checked_sub(id_isize(9223372036854775807)), true, -9223372036854775807, 18);
+    n = n + ck_isize(id_isize(9223372036854775807).checked_sub(id_isize(-1)), false, 0, 19);
+    n = n + ck_isize(id_isize(-1).checked_sub(id_isize(9223372036854775807)), true, -9223372036854775808, 20);
+    n = n + ck_isize(id_isize(-9223372036854775808).checked_sub(id_isize(-1)), true, -9223372036854775807, 21);
+    n = n + ck_isize(id_isize(-2).checked_sub(id_isize(9223372036854775807)), false, 0, 22);
+    n = n + ck_isize(id_isize(0).checked_sub(id_isize(-9223372036854775808)), false, 0, 23);
+    n = n + ck_isize(id_isize(-1).checked_sub(id_isize(-9223372036854775808)), true, 9223372036854775807, 24);
+    n = n + ck_isize(id_isize(9223372036854775807).checked_mul(id_isize(1)), true, 9223372036854775807, 25);
+    n = n + ck_isize(id_isize(9223372036854775807).checked_mul(id_isize(2)), false, 0, 26);
+    n = n + ck_isize(id_isize(0).checked_mul(id_isize(9223372036854775807)), true, 0, 27);
+    n = n + ck_isize(id_isize(4294967296).checked_mul(id_isize(4294967296)), false, 0, 28);
+    n = n + ck_isize(id_isize(4294967295).checked_mul(id_isize(4294967296)), false, 0, 29);
+    n = n + ck_isize(id_isize(4294967296).checked_mul(id_isize(2147483648)), false, 0, 30);
+    n = n + ck_isize(id_isize(9223372036854775807).checked_mul(id_isize(9223372036854775807)), false, 0, 31);
+    n = n + ck_isize(id_isize(-9223372036854775808).checked_mul(id_isize(1)), true, -9223372036854775808, 32);
+    n = n + ck_isize(id_isize(-9223372036854775808).checked_mul(id_isize(0)), true, 0, 33);
+    n = n + ck_isize(id_isize(-9223372036854775808).checked_mul(id_isize(-1)), false, 0, 34);
+    n = n + ck_isize(id_isize(-1).checked_mul(id_isize(-9223372036854775808)), false, 0, 35);
+    n = n + ck_isize(id_isize(-1).checked_mul(id_isize(9223372036854775807)), true, -9223372036854775807, 36);
+    n = n + ck_isize(id_isize(-4294967296).checked_mul(id_isize(2147483648)), true, -9223372036854775808, 37);
+    n = n + ck_isize(id_isize(-4294967296).checked_mul(id_isize(4294967296)), false, 0, 38);
+    n = n + ck_isize(id_isize(-2147483648).checked_mul(id_isize(8589934592)), false, 0, 39);
+    n = n + ck_isize(id_isize(-2147483649).checked_mul(id_isize(8589934592)), false, 0, 40);
+    n = n + ck_isize(id_isize(-9223372036854775808).checked_mul(id_isize(2)), false, 0, 41);
+    n = n + ck_isize(id_isize(-1).checked_mul(id_isize(-1)), true, 1, 42);
+    n = n + ck_isize(id_isize(9223372036854775807).checked_add(1), false, 0, 43);
+    n = n + ck_isize(id_isize(9223372036854775806).checked_add(1), true, 9223372036854775807, 44);
+    n = n + ck_isize(id_isize(-9223372036854775808).checked_sub(1), false, 0, 45);
+    n = n + ck_isize(id_isize(9223372036854775807).checked_mul(2), false, 0, 46);
+    n = n + ck_isize(id_isize(4294967295).checked_mul(4294967296), false, 0, 47);
+    n = n + eq_isize(id_isize(-9223372036854775808).min(id_isize(9223372036854775807)), -9223372036854775808, 48);
+    n = n + eq_isize(id_isize(-9223372036854775808).max(id_isize(9223372036854775807)), 9223372036854775807, 49);
+    n = n + eq_isize(id_isize(9223372036854775807).min(id_isize(-9223372036854775808)), -9223372036854775808, 50);
+    n = n + eq_isize(id_isize(9223372036854775807).max(id_isize(-9223372036854775808)), 9223372036854775807, 51);
+    n = n + eq_isize(id_isize(0).min(id_isize(1)), 0, 52);
+    n = n + eq_isize(id_isize(0).max(id_isize(1)), 1, 53);
+    n = n + eq_isize(id_isize(7).min(id_isize(7)), 7, 54);
+    n = n + eq_isize(id_isize(7).max(id_isize(7)), 7, 55);
+    n = n + eq_isize(id_isize(-1).min(id_isize(0)), -1, 56);
+    n = n + eq_isize(id_isize(-1).max(id_isize(0)), 0, 57);
+    n = n + eq_isize(id_isize(-9223372036854775808).min(id_isize(-1)), -9223372036854775808, 58);
+    n = n + eq_isize(id_isize(-9223372036854775808).max(id_isize(-1)), -1, 59);
+    n = n + eq_isize(id_isize(9223372036854775807).min(3), 3, 60);
+    n = n + eq_isize(id_isize(-9223372036854775808).max(3), 3, 61);
+    n = n + eq_isize(id_isize(-9223372036854775808).clamp(id_isize(-9223372036854775808), id_isize(9223372036854775807)), -9223372036854775808, 62);
+    n = n + eq_isize(id_isize(9223372036854775807).clamp(id_isize(-9223372036854775808), id_isize(9223372036854775807)), 9223372036854775807, 63);
+    n = n + eq_isize(id_isize(0).clamp(id_isize(3), id_isize(9)), 3, 64);
+    n = n + eq_isize(id_isize(20).clamp(id_isize(3), id_isize(9)), 9, 65);
+    n = n + eq_isize(id_isize(5).clamp(id_isize(3), id_isize(9)), 5, 66);
+    n = n + eq_isize(id_isize(5).clamp(id_isize(5), id_isize(5)), 5, 67);
+    n = n + eq_isize(id_isize(-9223372036854775808).clamp(id_isize(9223372036854775807), id_isize(9223372036854775807)), 9223372036854775807, 68);
+    n = n + eq_isize(id_isize(9223372036854775807).clamp(id_isize(-9223372036854775808), id_isize(-9223372036854775808)), -9223372036854775808, 69);
+    n = n + eq_isize(id_isize(-100).clamp(id_isize(-5), id_isize(5)), -5, 70);
+    n = n + eq_isize(id_isize(-9223372036854775808).clamp(id_isize(-1), id_isize(1)), -1, 71);
+    n = n + eq_isize(id_isize(-9223372036854775807).abs(), 9223372036854775807, 72);
+    n = n + eq_isize(id_isize(-1).abs(), 1, 73);
+    n = n + eq_isize(id_isize(0).abs(), 0, 74);
+    n = n + eq_isize(id_isize(5).abs(), 5, 75);
+    n = n + eq_isize(id_isize(9223372036854775807).abs(), 9223372036854775807, 76);
+    n = n + eq_isize(id_isize(7).div_ceil(id_isize(2)), 4, 77);
+    n = n + eq_isize(id_isize(6).div_ceil(id_isize(3)), 2, 78);
+    n = n + eq_isize(id_isize(0).div_ceil(id_isize(5)), 0, 79);
+    n = n + eq_isize(id_isize(9223372036854775807).div_ceil(id_isize(2)), 4611686018427387904, 80);
+    n = n + eq_isize(id_isize(9223372036854775807).div_ceil(id_isize(9223372036854775807)), 1, 81);
+    n = n + eq_isize(id_isize(9223372036854775807).div_ceil(id_isize(1)), 9223372036854775807, 82);
+    n = n + eq_isize(id_isize(1).div_ceil(id_isize(9223372036854775807)), 1, 83);
+    n = n + eq_isize(id_isize(-9223372036854775808).div_ceil(id_isize(1)), -9223372036854775808, 84);
+    n = n + eq_isize(id_isize(-7).div_ceil(id_isize(2)), -3, 85);
+    n = n + eq_isize(id_isize(7).div_ceil(id_isize(-2)), -3, 86);
+    n = n + eq_isize(id_isize(-7).div_ceil(id_isize(-2)), 4, 87);
+    n = n + eq_isize(id_isize(-9223372036854775808).div_ceil(id_isize(-2)), 4611686018427387904, 88);
+    n = n + eq_isize(id_isize(-9223372036854775807).div_ceil(id_isize(-2)), 4611686018427387904, 89);
+    n = n + eq_isize(id_isize(-9223372036854775808).div_ceil(id_isize(2)), -4611686018427387904, 90);
+    n = n + eq_isize(id_isize(-9223372036854775808).div_ceil(id_isize(9223372036854775807)), -1, 91);
+    n = n + eq_isize(id_isize(9223372036854775807).div_ceil(id_isize(-9223372036854775808)), 0, 92);
+    n = n + eq_isize(id_isize(-1).div_ceil(id_isize(-9223372036854775808)), 1, 93);
+    n = n + eq_isize(id_isize(1).div_ceil(id_isize(-9223372036854775808)), 0, 94);
+    n = n + eq_isize(id_isize(-1).div_ceil(id_isize(1)), -1, 95);
+    n = n + eq_isize(id_isize(9223372036854775807).div_ceil(2), 4611686018427387904, 96);
+    io.print(f"isize 96 checks, {n} failed\n");
+    return n;
+}
+
+fn run_usize() -> u32 {
+    let mut n: u32 = 0;
+    n = n + ck_usize(id_usize(18446744073709551615).checked_add(id_usize(0)), true, 18446744073709551615, 1);
+    n = n + ck_usize(id_usize(18446744073709551615).checked_add(id_usize(1)), false, 0, 2);
+    n = n + ck_usize(id_usize(18446744073709551614).checked_add(id_usize(1)), true, 18446744073709551615, 3);
+    n = n + ck_usize(id_usize(0).checked_add(id_usize(0)), true, 0, 4);
+    n = n + ck_usize(id_usize(0).checked_add(id_usize(0)), true, 0, 5);
+    n = n + ck_usize(id_usize(18446744073709551615).checked_add(id_usize(18446744073709551615)), false, 0, 6);
+    n = n + ck_usize(id_usize(1).checked_add(id_usize(18446744073709551615)), false, 0, 7);
+    n = n + ck_usize(id_usize(0).checked_sub(id_usize(0)), true, 0, 8);
+    n = n + ck_usize(id_usize(0).checked_sub(id_usize(1)), false, 0, 9);
+    n = n + ck_usize(id_usize(0).checked_sub(id_usize(1)), false, 0, 10);
+    n = n + ck_usize(id_usize(5).checked_sub(id_usize(5)), true, 0, 11);
+    n = n + ck_usize(id_usize(18446744073709551615).checked_sub(id_usize(18446744073709551615)), true, 0, 12);
+    n = n + ck_usize(id_usize(0).checked_sub(id_usize(18446744073709551615)), false, 0, 13);
+    n = n + ck_usize(id_usize(18446744073709551615).checked_mul(id_usize(1)), true, 18446744073709551615, 14);
+    n = n + ck_usize(id_usize(18446744073709551615).checked_mul(id_usize(2)), false, 0, 15);
+    n = n + ck_usize(id_usize(0).checked_mul(id_usize(18446744073709551615)), true, 0, 16);
+    n = n + ck_usize(id_usize(4294967296).checked_mul(id_usize(4294967296)), false, 0, 17);
+    n = n + ck_usize(id_usize(4294967295).checked_mul(id_usize(4294967296)), true, 18446744069414584320, 18);
+    n = n + ck_usize(id_usize(4294967296).checked_mul(id_usize(2147483648)), true, 9223372036854775808, 19);
+    n = n + ck_usize(id_usize(18446744073709551615).checked_mul(id_usize(18446744073709551615)), false, 0, 20);
+    n = n + ck_usize(id_usize(0).checked_mul(id_usize(1)), true, 0, 21);
+    n = n + ck_usize(id_usize(0).checked_mul(id_usize(0)), true, 0, 22);
+    n = n + ck_usize(id_usize(18446744073709551615).checked_add(1), false, 0, 23);
+    n = n + ck_usize(id_usize(18446744073709551614).checked_add(1), true, 18446744073709551615, 24);
+    n = n + ck_usize(id_usize(0).checked_sub(1), false, 0, 25);
+    n = n + ck_usize(id_usize(18446744073709551615).checked_mul(2), false, 0, 26);
+    n = n + ck_usize(id_usize(4294967295).checked_mul(4294967296), true, 18446744069414584320, 27);
+    n = n + eq_usize(id_usize(0).min(id_usize(18446744073709551615)), 0, 28);
+    n = n + eq_usize(id_usize(0).max(id_usize(18446744073709551615)), 18446744073709551615, 29);
+    n = n + eq_usize(id_usize(18446744073709551615).min(id_usize(0)), 0, 30);
+    n = n + eq_usize(id_usize(18446744073709551615).max(id_usize(0)), 18446744073709551615, 31);
+    n = n + eq_usize(id_usize(0).min(id_usize(1)), 0, 32);
+    n = n + eq_usize(id_usize(0).max(id_usize(1)), 1, 33);
+    n = n + eq_usize(id_usize(7).min(id_usize(7)), 7, 34);
+    n = n + eq_usize(id_usize(7).max(id_usize(7)), 7, 35);
+    n = n + eq_usize(id_usize(18446744073709551615).min(3), 3, 36);
+    n = n + eq_usize(id_usize(0).max(3), 3, 37);
+    n = n + eq_usize(id_usize(0).clamp(id_usize(0), id_usize(18446744073709551615)), 0, 38);
+    n = n + eq_usize(id_usize(18446744073709551615).clamp(id_usize(0), id_usize(18446744073709551615)), 18446744073709551615, 39);
+    n = n + eq_usize(id_usize(0).clamp(id_usize(3), id_usize(9)), 3, 40);
+    n = n + eq_usize(id_usize(20).clamp(id_usize(3), id_usize(9)), 9, 41);
+    n = n + eq_usize(id_usize(5).clamp(id_usize(3), id_usize(9)), 5, 42);
+    n = n + eq_usize(id_usize(5).clamp(id_usize(5), id_usize(5)), 5, 43);
+    n = n + eq_usize(id_usize(0).clamp(id_usize(18446744073709551615), id_usize(18446744073709551615)), 18446744073709551615, 44);
+    n = n + eq_usize(id_usize(18446744073709551615).clamp(id_usize(0), id_usize(0)), 0, 45);
+    n = n + eq_usize(id_usize(7).div_ceil(id_usize(2)), 4, 46);
+    n = n + eq_usize(id_usize(6).div_ceil(id_usize(3)), 2, 47);
+    n = n + eq_usize(id_usize(0).div_ceil(id_usize(5)), 0, 48);
+    n = n + eq_usize(id_usize(18446744073709551615).div_ceil(id_usize(2)), 9223372036854775808, 49);
+    n = n + eq_usize(id_usize(18446744073709551615).div_ceil(id_usize(18446744073709551615)), 1, 50);
+    n = n + eq_usize(id_usize(18446744073709551615).div_ceil(id_usize(1)), 18446744073709551615, 51);
+    n = n + eq_usize(id_usize(1).div_ceil(id_usize(18446744073709551615)), 1, 52);
+    n = n + eq_usize(id_usize(0).div_ceil(id_usize(1)), 0, 53);
+    n = n + eq_usize(id_usize(18446744073709551615).div_ceil(2), 9223372036854775808, 54);
+    io.print(f"usize 54 checks, {n} failed\n");
+    return n;
+}
+
+fn main() -> i32 {
+    let n = run_i8() + run_u8() + run_i16() + run_u16() + run_i32() + run_u32() + run_i64() + run_u64() + run_isize() + run_usize();
+    debug.assert(n == 0, "an int method gave a wrong result");
+    return 0;
+}

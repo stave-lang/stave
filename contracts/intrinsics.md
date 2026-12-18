@@ -93,6 +93,8 @@ OS state: `xgetbv(0)` (XCR0) is read only if 01H ECX[26] (XSAVE) and ECX[27] (OS
 else XCR0 counts as 0. AVX-class features (`avx avx2 fma f16c` and every `avx512*`) need
 `XCR0 & 0x6 == 0x6` (SSE, YMM state); AVX-512-class features (`avx512*`) also need
 `XCR0 & 0xe6 == 0xe6` (opmask, ZMM_Hi256, Hi16_ZMM). `sse42` and `bmi2` need no OS state.
+`bmi2` also needs BMI1 (07H.0 EBX[3]) and LZCNT (80000001H ECX[5], read only if leaf 80000000H
+EAX ≥ 80000001H): code compiled with `bmi2` uses `tzcnt` and `lzcnt`.
 
 AArch64 (Linux `arch/arm64/include/uapi/asm/hwcap.h`):
 

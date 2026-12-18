@@ -8,7 +8,7 @@
 # with it.
 # Env:
 #   STAVE_GOLDEN=off|write|check|measure  off (default) compares against stage0; non-off modes
-#     record/check/measure the deterministic SHA manifest tests/golden/irmut/mutants.sha without
+#     write the SHA manifest irmut/mutants.sha to the manifest dir (golden-lib.sh) without
 #     running stage0's ir_text_mutants.
 #   STAVE_STAGE1_BIN=PATH                 pre-built stage1 binary (skips cargo/stage0 build when
 #     STAVE_GOLDEN is non-off).
@@ -101,7 +101,8 @@ else
     golden_manifest_add "$OUT/mutants.tmp" "$k.ir" "$f" || exit 1
     k=$((k + 1))
   done
-  if ! golden_manifest_finish irmut mutants.sha "$OUT/mutants.tmp"; then
+  # The keys are 0.ir .. MUTANTS-1.ir, each checked above: no key golden.
+  if ! golden_manifest_finish irmut mutants.sha "$OUT/mutants.tmp" -; then
     echo "stage1-irmut: FAILED" >&2
     exit 1
   fi

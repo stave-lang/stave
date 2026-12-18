@@ -1,12 +1,15 @@
 #!/bin/sh
-# Prints changed golden (gate, kind) counts under tests/golden/ and fails if any changed
+# Prints changed text golden (gate, kind) counts under tests/golden/ and fails if any changed
 # kind is not covered by a Golden-Change trailer in BASE..HEAD.
 #   tools/ci-step/golden-report.sh [--base REV] [--head REV] [--self-test]
 # Env: STAVE_GOLDEN_BASE (default origin/main), STAVE_GOLDEN_HEAD (default HEAD).
+# With --manifests, prints the markdown summary of how the hash manifest dir HEAD_DIR differs
+# from BASE_DIR (golden_manifest_compare); exits 0 whatever differs, 1 when the compare fails:
+#   tools/ci-step/golden-report.sh --manifests BASE_DIR HEAD_DIR
 set -eu
 
 usage() {
-  echo "usage: golden-report.sh [--base REV] [--head REV] [--self-test]" >&2
+  echo "usage: golden-report.sh [--base REV] [--head REV] [--self-test] | --manifests BASE_DIR HEAD_DIR" >&2
   exit 2
 }
 
@@ -29,6 +32,14 @@ while [ $# -gt 0 ]; do
     --self-test)
       SELF_TEST=1
       shift
+      ;;
+    --manifests)
+      [ $# -eq 3 ] || usage
+      ROOT=$(CDPATH= cd "$(dirname "$0")/../.." && pwd)
+      # shellcheck source=/dev/null
+      . "$ROOT/tools/ci-step/golden-lib.sh"
+      golden_manifest_compare "$2" "$3"
+      exit $?
       ;;
     -h | --help)
       usage
@@ -58,33 +69,13 @@ run_report() {
     fi
 
     _gr_tmp=$(mktemp)
-    trap 'rm -f "$_gr_tmp" "$_gr_tmp.old" "$_gr_tmp.new"' EXIT
+    trap 'rm -f "$_gr_tmp"' EXIT
 
     printf '%s\n' "$_gr_diff" | while IFS= read -r _gr_path; do
       [ -n "$_gr_path" ] || continue
       case "$_gr_path" in
         tests/golden/gate/diags/*)
           echo "gate/diags" >> "$_gr_tmp"
-          ;;
-        tests/golden/gate/dumps.sha)
-          git show "$_gr_base:$_gr_path" > "$_gr_tmp.old" 2>/dev/null || : > "$_gr_tmp.old"
-          git show "$_gr_head:$_gr_path" > "$_gr_tmp.new" 2>/dev/null || : > "$_gr_tmp.new"
-          LC_ALL=C awk '
-            NR == FNR { old[$1] = $2 " " $3; next }
-            {
-              new_k[$1] = 1
-              val = $2 " " $3
-              if (!($1 in old) || old[$1] != val) chg[$1] = 1
-            }
-            END {
-              for (k in old) if (!(k in new_k)) chg[k] = 1
-              for (k in chg) {
-                n = split(k, p, ":")
-                if (n >= 2 && p[n] != "") print "gate/" p[n]
-                else print "gate/dumps"
-              }
-            }
-          ' "$_gr_tmp.old" "$_gr_tmp.new" >> "$_gr_tmp"
           ;;
         tests/golden/*/*)
           _gr_rel="${_gr_path#tests/golden/}"
@@ -93,6 +84,7 @@ run_report() {
           _gr_first="${_gr_rest%%/*}"
           _gr_kind="${_gr_first%.txt}"
           _gr_kind="${_gr_kind%.sha}"
+          _gr_kind="${_gr_kind%.keys}"
           echo "$_gr_gate/$_gr_kind" >> "$_gr_tmp"
           ;;
         *)
@@ -130,8 +122,9 @@ if [ "$SELF_TEST" = 1 ]; then
   mkdir -p "$_st_dir/tests/golden/gate/diags" "$_st_dir/tests/golden/be"
   echo "unrelated" > "$_st_dir/README.md"
   echo "diag0" > "$_st_dir/tests/golden/gate/diags/parse.txt"
-  printf 'a.stv:tokens aaaa 10\na.stv:lir bbbb 20\n' > "$_st_dir/tests/golden/gate/dumps.sha"
-  echo "fn0" > "$_st_dir/tests/golden/be/x64fn.sha"
+  echo "a 0" > "$_st_dir/tests/golden/gate/exit.txt"
+  echo "eff0" > "$_st_dir/tests/golden/gate/effects.txt"
+  echo "enc0" > "$_st_dir/tests/golden/be/x64enc.txt"
   git -C "$_st_dir" add .
   git -C "$_st_dir" commit -q -m "base"
   git -C "$_st_dir" branch -M main
@@ -170,20 +163,22 @@ if [ "$SELF_TEST" = 1 ]; then
     exit 1
   }
 
-  # 4. dumps.sha changing tokens + lir with only tokens trailer -> exit 1 naming gate/lir, then both -> exit 0.
-  git -C "$_st_dir" checkout -q -b test-dumps main
-  printf 'a.stv:tokens cccc 10\na.stv:lir dddd 20\n' > "$_st_dir/tests/golden/gate/dumps.sha"
-  git -C "$_st_dir" add tests/golden/gate/dumps.sha
-  git -C "$_st_dir" commit -q -m "update tokens and lir" -m "Golden-Change: gate/tokens: reason"
+  # 4. exit.txt + effects.txt changed with only the exit trailer -> exit 1 naming gate/effects,
+  # then both -> exit 0.
+  git -C "$_st_dir" checkout -q -b test-gate main
+  echo "a 1" > "$_st_dir/tests/golden/gate/exit.txt"
+  echo "eff1" > "$_st_dir/tests/golden/gate/effects.txt"
+  git -C "$_st_dir" add tests/golden/gate
+  git -C "$_st_dir" commit -q -m "update exit and effects" -m "Golden-Change: gate/exit: reason"
   if _st_out=$(run_report "$_st_dir" "$SCRIPT_DIR/golden-lib.sh" main HEAD 2>&1); then
     echo "self-test 4a failed: expected error, got 0: $_st_out" >&2
     exit 1
   fi
-  printf '%s\n' "$_st_out" | grep -q 'gate/lir' || {
-    echo "self-test 4a missing gate/lir: $_st_out" >&2
+  printf '%s\n' "$_st_out" | grep -q 'gate/effects' || {
+    echo "self-test 4a missing gate/effects: $_st_out" >&2
     exit 1
   }
-  git -C "$_st_dir" commit -q --allow-empty -m "declare lir" -m "Golden-Change: gate/lir: reason"
+  git -C "$_st_dir" commit -q --allow-empty -m "declare effects" -m "Golden-Change: gate/effects: reason"
   run_report "$_st_dir" "$SCRIPT_DIR/golden-lib.sh" main HEAD >/dev/null || {
     echo "self-test 4b failed" >&2
     exit 1
@@ -191,15 +186,40 @@ if [ "$SELF_TEST" = 1 ]; then
 
   # 5. Bare trailer without : reason -> exit 0.
   git -C "$_st_dir" checkout -q -b test-be main
-  echo "fn1" > "$_st_dir/tests/golden/be/x64fn.sha"
-  git -C "$_st_dir" add tests/golden/be/x64fn.sha
-  git -C "$_st_dir" commit -q -m "update x64fn" -m "Golden-Change: be/x64fn"
+  echo "enc1" > "$_st_dir/tests/golden/be/x64enc.txt"
+  git -C "$_st_dir" add tests/golden/be/x64enc.txt
+  git -C "$_st_dir" commit -q -m "update x64enc" -m "Golden-Change: be/x64enc"
   run_report "$_st_dir" "$SCRIPT_DIR/golden-lib.sh" main HEAD >/dev/null || {
     echo "self-test 5 failed" >&2
     exit 1
   }
 
-  echo "golden-report: self-test passed (5/5)"
+  # 6. --manifests: a changed, an added, and a removed key; exit 0.
+  mkdir -p "$_st_dir/mb/gate" "$_st_dir/mh/gate"
+  printf 'a:ir 1111 1\nb:ir 2222 2\n' > "$_st_dir/mb/gate/dumps.sha"
+  printf 'a:ir 1111 1\nb:ir 3333 2\nc:ir 4444 3\n' > "$_st_dir/mh/gate/dumps.sha"
+  _st_out=$(sh "$SCRIPT_DIR/golden-report.sh" --manifests "$_st_dir/mb" "$_st_dir/mh") || {
+    echo "self-test 6 failed: $_st_out" >&2
+    exit 1
+  }
+  printf '%s\n' "$_st_out" | grep -qF '| gate/dumps.sha | 2 | 3 | 1 | 0 | 1 |' || {
+    echo "self-test 6 unexpected summary: $_st_out" >&2
+    exit 1
+  }
+
+  # 7. --manifests: a base dir whose files hold no manifest line -> exit 1, not `no baseline`.
+  mkdir -p "$_st_dir/mj/gate"
+  echo "no manifest here" > "$_st_dir/mj/gate/dumps.sha"
+  if _st_out=$(sh "$SCRIPT_DIR/golden-report.sh" --manifests "$_st_dir/mj" "$_st_dir/mh" 2>&1); then
+    echo "self-test 7 failed: expected error, got 0: $_st_out" >&2
+    exit 1
+  fi
+  if printf '%s\n' "$_st_out" | grep -q 'no baseline'; then
+    echo "self-test 7: an unreadable base is reported as no baseline: $_st_out" >&2
+    exit 1
+  fi
+
+  echo "golden-report: self-test passed (7/7)"
   exit 0
 fi
 

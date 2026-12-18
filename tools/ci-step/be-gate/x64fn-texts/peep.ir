@@ -1,0 +1,174 @@
+stave.ir 4 "x86_64-linux-v3" release opt
+type t0 int u 8
+type t1 int u 32
+type t2 int u 64
+type t3 int u size
+type t4 bool
+type t5 ptr const t1
+type t6 ptr mut t1
+type t7 int u 16
+type t8 vec t7 16
+type t9 vec t0 32
+type t10 int s 8
+type t11 vec t10 32
+type t12 ptr const t0
+type t13 int s 64
+type t14 vec t13 4
+type t15 ref t0
+type t16 int s 32
+main @0
+fn @0 peep.main() -> t16 {
+b0():
+  ret 0
+}
+fn @1 peep.and2(t1, t1, t1) -> t1 {
+b0(%0: t1, %1: t1, %2: t1):
+  %3 = lt t4 %0 %1
+  cbr %3 b3() b4(0)
+b1():
+  ret 1
+b2():
+  ret 2
+b3():
+  %4 = lt t4 %1 %2
+  br b4(%4)
+b4(%5: t4):
+  cbr %5 b1() b2()
+}
+fn @2 peep.or2(t1, t1) -> t1 {
+b0(%0: t1, %1: t1):
+  %2 = eq t4 %0 0
+  cbr %2 b4(1) b3()
+b1():
+  ret 1
+b2():
+  ret 2
+b3():
+  %3 = eq t4 %1 7
+  br b4(%3)
+b4(%4: t4):
+  cbr %4 b1() b2()
+}
+fn @3 peep.scan(t12, t3) -> t3 {
+b0(%0: t12, %1: t3):
+  br b1(0)
+b1(%2: t3):
+  %3 = lt t4 %2 %1
+  cbr %3 b4() b5(0)
+b2():
+  %4 = add.wrap t3 %2 1
+  br b1(%4)
+b3():
+  ret %2
+b4():
+  %5 = addr.elem t15 %0 %2
+  %6 = load t0 %5
+  %7 = ne t4 %6 32
+  br b5(%7)
+b5(%8: t4):
+  cbr %8 b2() b3()
+}
+fn @4 peep.and_val(t4, t4, t1) -> t1 {
+b0(%0: t4, %1: t4, %2: t1):
+  cbr %0 b3() b4(0)
+b1():
+  ret %2
+b2():
+  ret 0
+b3():
+  br b4(%1)
+b4(%3: t4):
+  cbr %3 b1() b2()
+}
+fn @5 peep.add32(t1, t1) -> t1 {
+b0(%0: t1, %1: t1):
+  %2 = add.wrap t1 %0 %1
+  ret %2
+}
+fn @6 peep.trunc32(t2) -> t1 {
+b0(%0: t2):
+  %1 = cast.wrap t1 %0
+  %2 = add.wrap t1 %1 1
+  ret %2
+}
+fn @7 peep.tr32(t1, t1) -> t2 {
+b0(%0: t1, %1: t1):
+  %2 = add.wrap t1 %0 %1
+  %3 = cast.wrap t1 %2
+  %4 = cast t2 %3
+  ret %4
+}
+fn @8 peep.cadd32(t1, t1) -> t1 {
+b0(%0: t1, %1: t1):
+  %2 = add t1 %0 %1
+  ret %2
+}
+fn @9 peep.rd32(t3) -> t1 {
+b0(%0: t3):
+  %1 = add.wrap t3 %0 4
+  %2 = cast t5 %1
+  %3 = load t1 %2
+  ret %3
+}
+fn @10 peep.wr32(t3, t1) {
+b0(%0: t3, %1: t1):
+  %2 = add.wrap t3 %0 4
+  %3 = cast t6 %2
+  store () %3 %1
+  ret
+}
+fn @11 peep.rdidx(t3, t3) -> t0 {
+b0(%0: t3, %1: t3):
+  %2 = add.wrap t3 %0 %1
+  %3 = cast t12 %2
+  %4 = load t0 %3
+  ret %4
+}
+fn @12 peep.rdneg(t3) -> t1 {
+b0(%0: t3):
+  %1 = sub.wrap t3 %0 8
+  %2 = cast t5 %1
+  %3 = load t1 %2
+  ret %3
+}
+fn @13 peep.twice(t3, t1) -> t3 {
+b0(%0: t3, %1: t1):
+  %2 = add.wrap t3 %0 4
+  %3 = cast t6 %2
+  store () %3 %1
+  ret %2
+}
+fn @14 peep.vshr16(t8) -> t8 {
+b0(%0: t8):
+  %1 = vec.shr t8 %0 4
+  ret %1
+}
+fn @15 peep.vshl8(t9) -> t9 {
+b0(%0: t9):
+  %1 = vec.shl t9 %0 3
+  ret %1
+}
+fn @16 peep.vsar8(t11) -> t11 {
+b0(%0: t11):
+  %1 = vec.shr t11 %0 3
+  ret %1
+}
+fn @17 peep.vsar64(t14) -> t14 {
+b0(%0: t14):
+  %1 = vec.shr t14 %0 5
+  ret %1
+}
+fn @18 peep.and_kept(t1, t1, t1) -> t4 {
+b0(%0: t1, %1: t1, %2: t1):
+  %3 = lt t4 %0 %1
+  cbr %3 b3() b4(0)
+b1():
+  ret %5
+b2():
+  ret 0
+b3():
+  %4 = lt t4 %1 %2
+  br b4(%4)
+b4(%5: t4):
+  cbr %5 b1() b2()
+}

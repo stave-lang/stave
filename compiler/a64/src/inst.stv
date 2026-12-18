@@ -1321,6 +1321,16 @@ impl asm.Asm {
         return self.dp1(0, w, rd, rn);
     }
 
+    // `rev16 rd, rn` (reverse the bytes of each halfword).
+    pub fn rev16(&mut self, w: asm.Width, rd: asm.Reg, rn: asm.Reg) -> Result<(), asm.EncError> {
+        return self.dp1(1, w, rd, rn);
+    }
+
+    // `rev rd, rn` (reverse the bytes of the register).
+    pub fn rev(&mut self, w: asm.Width, rd: asm.Reg, rn: asm.Reg) -> Result<(), asm.EncError> {
+        return self.dp1(if is_x(w) then 3u32 else 2u32, w, rd, rn);
+    }
+
     // `clz rd, rn` (count leading zeros; the width for zero).
     pub fn clz(&mut self, w: asm.Width, rd: asm.Reg, rn: asm.Reg) -> Result<(), asm.EncError> {
         return self.dp1(4, w, rd, rn);

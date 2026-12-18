@@ -1,0 +1,75 @@
+//~ CHECK-ONLY
+// The generic arguments of a path in a const-expr inside a written type follow the body's rule:
+// a struct or enum takes as many as it has params, or none; a type alias exactly as many. Any
+// other count is E0201 `type-args` at the arguments (none written: at the alias), as in a body,
+// also where the expected type could decide them. Written arguments give the literal its type,
+// also where the expected type differs (E0201 mismatch).
+enum G<T> {
+    V { x: T },
+    U(T),
+    Z,
+}
+
+struct P {
+    a: usize,
+}
+
+struct Gs<T> {
+    v: T,
+}
+
+struct H {
+    a: usize,
+    g: G<usize>,
+}
+
+struct HS {
+    a: usize,
+    s: Gs<usize>,
+}
+
+type AU = u8;
+type AP = P;
+type AG = G<usize>;
+type AI<T> = T;
+type AGg<T> = G<T>;
+type AGs<T> = Gs<T>;
+
+type ScalarAlias = [u8; AU::<u8>.{ x: 1 }.x]; //~ ERROR E0201
+type StructAlias = [u8; AP::<u8>.{ a: 2 }.a]; //~ ERROR E0201
+type TupleVariantAlias = [u8; H.{ a: 3, g: AG::<u8>.U(1) }.a]; //~ ERROR E0201
+type RecordVariantAlias = [u8; H.{ a: 4, g: AG::<u8>.V.{ x: 1 } }.a]; //~ ERROR E0201
+type UnitVariantAlias = [u8; H.{ a: 5, g: AG::<u8>.Z }.a]; //~ ERROR E0201
+type Struct = [u8; P::<u8>.{ a: 6 }.a]; //~ ERROR E0201
+type GenericStruct = [u8; Gs::<usize, u8>.{ v: 7 }.v]; //~ ERROR E0201
+type GenericAlias = [u8; AI::<P, u8>.{ a: 8 }.a]; //~ ERROR E0201
+type Enum = [u8; H.{ a: 9, g: G::<usize, u8>.U(1) }.a]; //~ ERROR E0201
+type NoArgsTuple = [u8; H.{ a: 10, g: AGg.U(1) }.a]; //~ ERROR E0201
+type NoArgsRecord = [u8; H.{ a: 11, g: AGg.V.{ x: 1 } }.a]; //~ ERROR E0201
+type NoArgsUnit = [u8; H.{ a: 12, g: AGg.Z }.a]; //~ ERROR E0201
+type NoArgsStruct = [u8; AGs.{ v: 13usize }.v]; //~ ERROR E0201
+type NoArgsScalar = [u8; AI.{ a: 14 }.a]; //~ ERROR E0201
+type WrittenTuple = [u8; H.{ a: 15, g: G::<u8>.U(1) }.a]; //~ ERROR E0201
+type WrittenRecord = [u8; H.{ a: 16, g: G::<u8>.V.{ x: 1 } }.a]; //~ ERROR E0201
+type WrittenUnit = [u8; H.{ a: 17, g: G::<u8>.Z }.a]; //~ ERROR E0201
+type WrittenStruct = [u8; HS.{ a: 18, s: Gs::<u8>.{ v: 1 } }.a]; //~ ERROR E0201
+
+type Fine = [u8; H.{ a: 1, g: AGg::<usize>.U(1) }.a + AGs::<usize>.{ v: 2 }.v + AI::<P>.{ a: 3 }.a + Gs::<usize>.{ v: 4 }.v + H.{ a: 5, g: G.U(1) }.a + H.{ a: 6, g: AG.V.{ x: 1 } }.a];
+
+const FINE_LEN: [u8; 21] = [0u8; size_of::<Fine>()];
+
+struct F {
+    f: [u8; AP::<u8>.{ a: 1 }.a], //~ ERROR E0201
+}
+
+fn param(x: [u8; AGs.{ v: 1usize }.v]) {} //~ ERROR E0201
+
+fn uses(a: StructAlias, b: NoArgsStruct) {}
+
+fn main() -> i32 {
+    let l: [u8; AU::<u8>.{ x: 1 }.x] = [0u8; 1]; //~ ERROR E0201
+    let m: StructAlias = [0u8; 2];
+    let b = AP::<u8>.{ a: 2 }.a; //~ ERROR E0201
+    let c = H.{ a: 1, g: AGg.U(1) }.a; //~ ERROR E0201
+    return 0;
+}

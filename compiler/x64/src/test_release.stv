@@ -1,7 +1,8 @@
 // Unit tests of x86-64 release code generation: callee-saved top-of-frame layout, realigned
 // saves, inline vs shared epilogues, loop rotation and early-use fallback, call save/drop and
 // argument parallel moves, move cycle breaking across register files, compare fusion, edge hints,
-// address and vector load folding, scalar VEX selection, and register-exhaustion fallbacks.
+// address and vector load folding, scalar VEX selection, register-exhaustion fallbacks, branches
+// threaded through a `bool` join, immediate vector shifts, and 32-bit wrapping ops.
 import abi;
 import asm;
 import cg;
@@ -945,4 +946,266 @@ test fn vec_take_single_arg_edge_hint_cpuid_and_out_of_g_fallback() {
     let before_bind = gb.a.bytes().len();
     debug.assert(gb.bind(0, cg.R.G(asm.R12)).is_ok(), "bind owned escaping value");
     debug.assert(gb.a.bytes().len() == before_bind && !gb.has_home[0], "bind skips store_home for owned result");
+}
+
+// The code of fn f of a release compile of `ld`.
+fn rel_code(ld: &read.Loaded, f: u32) -> vec.Vec<u8> {
+    let func.Compiled.{ code, stack: _ } = compile_rel(&ld.m, true, f);
+    let asm.FuncCode.{ code: out, relocs: _, lines: _ } = code;
+    return out;
+}
+
+test fn branch_threading_shift_imm_u32_and_int_address_folds() {
+    let lines = [
+        "type t0 int u 8",
+        "type t1 int u 32",
+        "type t2 int u 64",
+        "type t3 int u size",
+        "type t4 bool",
+        "type t5 ptr const t1",
+        "type t6 ptr mut t1",
+        "type t7 int u 16",
+        "type t8 vec t7 16",
+        "type t9 vec t0 32",
+        "type t10 int s 8",
+        "type t11 vec t10 32",
+        "type t12 ptr const t0",
+        "type t13 int s 64",
+        "type t14 vec t13 4",
+        "type t15 ref t0",
+        "type t16 int s 32",
+        "fn @0 peep.main() -> t16 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @1 peep.and2(t1, t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1, %2: t1):",
+        "  %3 = lt t4 %0 %1",
+        "  cbr %3 b3() b4(0)",
+        "b1():",
+        "  ret 1",
+        "b2():",
+        "  ret 2",
+        "b3():",
+        "  %4 = lt t4 %1 %2",
+        "  br b4(%4)",
+        "b4(%5: t4):",
+        "  cbr %5 b1() b2()",
+        "}",
+        "fn @2 peep.or2(t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1):",
+        "  %2 = eq t4 %0 0",
+        "  cbr %2 b4(1) b3()",
+        "b1():",
+        "  ret 1",
+        "b2():",
+        "  ret 2",
+        "b3():",
+        "  %3 = eq t4 %1 7",
+        "  br b4(%3)",
+        "b4(%4: t4):",
+        "  cbr %4 b1() b2()",
+        "}",
+        "fn @3 peep.scan(t12, t3) -> t3 {",
+        "b0(%0: t12, %1: t3):",
+        "  br b1(0)",
+        "b1(%2: t3):",
+        "  %3 = lt t4 %2 %1",
+        "  cbr %3 b4() b5(0)",
+        "b2():",
+        "  %4 = add.wrap t3 %2 1",
+        "  br b1(%4)",
+        "b3():",
+        "  ret %2",
+        "b4():",
+        "  %5 = addr.elem t15 %0 %2",
+        "  %6 = load t0 %5",
+        "  %7 = ne t4 %6 32",
+        "  br b5(%7)",
+        "b5(%8: t4):",
+        "  cbr %8 b2() b3()",
+        "}",
+        "fn @4 peep.and_val(t4, t4, t1) -> t1 {",
+        "b0(%0: t4, %1: t4, %2: t1):",
+        "  cbr %0 b3() b4(0)",
+        "b1():",
+        "  ret %2",
+        "b2():",
+        "  ret 0",
+        "b3():",
+        "  br b4(%1)",
+        "b4(%3: t4):",
+        "  cbr %3 b1() b2()",
+        "}",
+        "fn @5 peep.add32(t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1):",
+        "  %2 = add.wrap t1 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @6 peep.trunc32(t2) -> t1 {",
+        "b0(%0: t2):",
+        "  %1 = cast.wrap t1 %0",
+        "  %2 = add.wrap t1 %1 1",
+        "  ret %2",
+        "}",
+        "fn @7 peep.tr32(t1, t1) -> t2 {",
+        "b0(%0: t1, %1: t1):",
+        "  %2 = add.wrap t1 %0 %1",
+        "  %3 = cast.wrap t1 %2",
+        "  %4 = cast t2 %3",
+        "  ret %4",
+        "}",
+        "fn @8 peep.cadd32(t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1):",
+        "  %2 = add t1 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @9 peep.rd32(t3) -> t1 {",
+        "b0(%0: t3):",
+        "  %1 = add.wrap t3 %0 4",
+        "  %2 = cast t5 %1",
+        "  %3 = load t1 %2",
+        "  ret %3",
+        "}",
+        "fn @10 peep.wr32(t3, t1) {",
+        "b0(%0: t3, %1: t1):",
+        "  %2 = add.wrap t3 %0 4",
+        "  %3 = cast t6 %2",
+        "  store () %3 %1",
+        "  ret",
+        "}",
+        "fn @11 peep.rdidx(t3, t3) -> t0 {",
+        "b0(%0: t3, %1: t3):",
+        "  %2 = add.wrap t3 %0 %1",
+        "  %3 = cast t12 %2",
+        "  %4 = load t0 %3",
+        "  ret %4",
+        "}",
+        "fn @12 peep.rdneg(t3) -> t1 {",
+        "b0(%0: t3):",
+        "  %1 = sub.wrap t3 %0 8",
+        "  %2 = cast t5 %1",
+        "  %3 = load t1 %2",
+        "  ret %3",
+        "}",
+        "fn @13 peep.twice(t3, t1) -> t3 {",
+        "b0(%0: t3, %1: t1):",
+        "  %2 = add.wrap t3 %0 4",
+        "  %3 = cast t6 %2",
+        "  store () %3 %1",
+        "  ret %2",
+        "}",
+        "fn @14 peep.vshr16(t8) -> t8 {",
+        "b0(%0: t8):",
+        "  %1 = vec.shr t8 %0 4",
+        "  ret %1",
+        "}",
+        "fn @15 peep.vshl8(t9) -> t9 {",
+        "b0(%0: t9):",
+        "  %1 = vec.shl t9 %0 3",
+        "  ret %1",
+        "}",
+        "fn @16 peep.vsar8(t11) -> t11 {",
+        "b0(%0: t11):",
+        "  %1 = vec.shr t11 %0 3",
+        "  ret %1",
+        "}",
+        "fn @17 peep.vsar64(t14) -> t14 {",
+        "b0(%0: t14):",
+        "  %1 = vec.shr t14 %0 5",
+        "  ret %1",
+        "}",
+    ];
+    let ld = load_rel("x86_64-linux-v3", "release opt", &lines);
+    let setb: [u8; 2] = [0x0f, 0x92];
+    let sete: [u8; 2] = [0x0f, 0x94];
+    let setne: [u8; 2] = [0x0f, 0x95];
+    let test_r9d: [u8; 3] = [0x45, 0x85, 0xc9];
+    // `&&` / `||` (`@1` `@2` `@3`): the second compare branches to the targets of the block that
+    // only tests the joined `bool`; nothing materializes it.
+    let c1 = rel_code(&ld, 1);
+    let jae: [u8; 2] = [0x0f, 0x83];
+    let jb: [u8; 2] = [0x0f, 0x82];
+    debug.assert(!has_pat(c1.as_slice(), &setb) && !has_pat(c1.as_slice(), &test_r9d), "a && b: no setcc, no test of the joined bool");
+    debug.assert(has_pat(c1.as_slice(), &jae) && has_pat(c1.as_slice(), &jb), "a && b: the compares branch");
+    let c2 = rel_code(&ld, 2);
+    let je: [u8; 2] = [0x0f, 0x84];
+    debug.assert(!has_pat(c2.as_slice(), &sete) && count_subslice(c2.as_slice(), &je) == 2, "a || b: both compares branch to the then block");
+    // a loop condition: the joined `bool` gets no callee-saved register either
+    let c3 = rel_code(&ld, 3);
+    let save_r12: [u8; 4] = [0x4c, 0x89, 0x65, 0xf0];
+    debug.assert(!has_pat(c3.as_slice(), &setne) && !has_pat(c3.as_slice(), &save_r12), "while i < n && p[i] != 32: no setcc, one saved register");
+    // a non-compare `bool` into the join is tested once
+    let c4 = rel_code(&ld, 4);
+    let xor_r9d: [u8; 3] = [0x45, 0x31, 0xc9];
+    debug.assert(!has_pat(c4.as_slice(), &xor_r9d), "a && b of plain bools: the constant false is not materialized");
+    // u32 `add.wrap` (`@5`), a wrap cast to the same type (`@7`), a checked u32 add (`@8`): one
+    // 32-bit instruction, no `mov r32, r32`
+    let add_edi_esi: [u8; 2] = [0x01, 0xf7];
+    let mov_edi_edi: [u8; 2] = [0x89, 0xff];
+    let c5 = rel_code(&ld, 5);
+    debug.assert(has_pat(c5.as_slice(), &add_edi_esi) && !has_pat(c5.as_slice(), &mov_edi_edi), "u32 add.wrap is one 32-bit add");
+    let c7 = rel_code(&ld, 7);
+    debug.assert(has_pat(c7.as_slice(), &add_edi_esi) && !has_pat(c7.as_slice(), &mov_edi_edi), "cast.wrap u32 of a u32 is no instruction");
+    let c8 = rel_code(&ld, 8);
+    debug.assert(!has_pat(c8.as_slice(), &mov_edi_edi), "checked u32 add needs no normalization");
+    // a narrowing wrap cast (`@6`) keeps its `mov r32, r32`
+    let c6 = rel_code(&ld, 6);
+    debug.assert(count_subslice(c6.as_slice(), &mov_edi_edi) == 1, "u64 -> u32 cast.wrap still truncates");
+    // integer address + constant or + index (`@9` .. `@12`) in the memory operand
+    let ld_rdi4: [u8; 3] = [0x8b, 0x77, 0x04];
+    let add_rdi4: [u8; 4] = [0x48, 0x83, 0xc7, 0x04];
+    let c9 = rel_code(&ld, 9);
+    debug.assert(has_pat(c9.as_slice(), &ld_rdi4) && !has_pat(c9.as_slice(), &add_rdi4), "*((a +% 4) as *const u32) is mov esi, [rdi + 4]");
+    let c10 = rel_code(&ld, 10);
+    let st_rdi4: [u8; 3] = [0x89, 0x77, 0x04];
+    debug.assert(has_pat(c10.as_slice(), &st_rdi4), "*((a +% 4) as *mut u32) = v is mov [rdi + 4], esi");
+    let c11 = rel_code(&ld, 11);
+    let ld_idx: [u8; 4] = [0x0f, 0xb6, 0x04, 0x37];
+    debug.assert(has_pat(c11.as_slice(), &ld_idx), "*((a +% i) as *const u8) is movzx r8d, [rdi + rsi]");
+    let c12 = rel_code(&ld, 12);
+    let ld_rdim8: [u8; 3] = [0x8b, 0x77, 0xf8];
+    debug.assert(has_pat(c12.as_slice(), &ld_rdim8), "*((a -% 8) as *const u32) is mov esi, [rdi - 8]");
+    // an address read twice is computed once and not folded
+    let c13 = rel_code(&ld, 13);
+    debug.assert(has_pat(c13.as_slice(), &add_rdi4), "an address with a second reader keeps its add");
+    // vector shifts by a literal take the immediate form, no count register
+    let vmovd_x14: [u8; 2] = [0x79, 0x6e];
+    let c14 = rel_code(&ld, 14);
+    let vpsrlw4: [u8; 5] = [0xc5, 0xfd, 0x71, 0xd0, 0x04];
+    debug.assert(has_pat(c14.as_slice(), &vpsrlw4) && !has_pat(c14.as_slice(), &vmovd_x14), "u16x16 >> 4 is vpsrlw ymm0, ymm0, 4");
+    let c15 = rel_code(&ld, 15);
+    let c16 = rel_code(&ld, 16);
+    let c17 = rel_code(&ld, 17);
+    debug.assert(!has_pat(c15.as_slice(), &vmovd_x14) && !has_pat(c16.as_slice(), &vmovd_x14) && !has_pat(c17.as_slice(), &vmovd_x14), "byte and i64 shifts by a literal load no count");
+    let vpsrlq5: [u8; 5] = [0xc5, 0xfd, 0x73, 0xd0, 0x05];
+    debug.assert(has_pat(c17.as_slice(), &vpsrlq5), "i64x4 >> 5 shifts the flipped lanes by an immediate");
+}
+
+test fn a_bool_join_read_past_its_block_is_not_threaded() {
+    // `b4`'s param is also read by `b1`: branches into `b4` must still write it
+    let lines = [
+        "type t0 int u 32",
+        "type t1 bool",
+        "fn @0 peep.and_kept(t0, t0, t0) -> t1 {",
+        "b0(%0: t0, %1: t0, %2: t0):",
+        "  %3 = lt t1 %0 %1",
+        "  cbr %3 b3() b4(0)",
+        "b1():",
+        "  ret %5",
+        "b2():",
+        "  ret 0",
+        "b3():",
+        "  %4 = lt t1 %1 %2",
+        "  br b4(%4)",
+        "b4(%5: t1):",
+        "  cbr %5 b1() b2()",
+        "}",
+    ];
+    let ld = load_rel("x86_64-linux-v3", "release opt", &lines);
+    let cx = roles.ctx(&ld.m, true, features.baseline(ld.m.target));
+    match func.compile(&ld.m, &cx, 0) {
+        Result.Ok(_) => {}
+        Result.Err(_) => { debug.assert(false, "a join param read past its block compiles"); }
+    }
 }

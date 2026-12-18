@@ -184,14 +184,15 @@ ValueOp      = Op0 TId
              | "vec.permute" TId Opnd Int+ ;
 
 Op0          = "slot" ;
-Op1          = "neg" | "not" | "popcount" | "clz" | "ctz"
+Op1          = "neg" | "not" | "popcount" | "clz" | "ctz" | "bswap" | "reverse_bits"
              | "abs" | "sqrt" | "floor" | "ceil" | "round" | "trunc"
              | "cast" | "cast.wrap" | "cast.sat" | "cast.round" | "cast.try"
              | "enum.tag" | "load" | "slice.len" | "slice.ptr" ;
 Op2          = "add" | "sub" | "mul" | "div" | "rem"
              | "add.wrap" | "sub.wrap" | "mul.wrap" | "shl.wrap"
              | "add.sat" | "sub.sat" | "mul.sat"
-             | "shl" | "shr" | "and" | "or" | "xor" | "mul.wide"
+             | "checked_add" | "checked_sub" | "checked_mul"
+             | "shl" | "shr" | "rotl" | "rotr" | "and" | "or" | "xor" | "mul.wide"
              | "copysign" | "min" | "max" | "min_num" | "max_num"
              | "eq" | "ne" | "lt" | "le" | "gt" | "ge"
              | "get" | "addr.elem" | "slice.make" ;
@@ -200,6 +201,7 @@ Op3          = "select" | "set" | "fma" ;
 VecOp0       = "mask.all" | "mask.none" ;
 VecOp1       = "vec.splat" | "vec.neg" | "vec.abs" | "vec.sqrt" | "vec.floor" | "vec.ceil"
              | "vec.round" | "vec.trunc" | "vec.abs_wrap" | "vec.popcount" | "vec.clz" | "vec.not"
+             | "vec.bswap" | "vec.reverse_bits"
              | "vec.reduce_add" | "vec.reduce_add_wrap" | "vec.reduce_min" | "vec.reduce_max"
              | "vec.reduce_and" | "vec.reduce_or" | "vec.scan_add" | "vec.scan_add_wrap"
              | "vec.cast" | "vec.cast.wrap" | "vec.cast.sat" | "vec.cast.round" | "vec.cast.try"
@@ -211,6 +213,7 @@ VecOp2       = "vec.add" | "vec.sub" | "vec.mul" | "vec.div" | "vec.copysign"
              | "vec.mul.sat" | "vec.mul_hi" | "vec.checked_add" | "vec.checked_sub"
              | "vec.checked_mul" | "vec.div_lanes"
              | "vec.and" | "vec.or" | "vec.xor" | "vec.andnot" | "vec.shl" | "vec.shr" | "vec.shl.wrap"
+             | "vec.rotl" | "vec.rotr"
              | "vec.eq" | "vec.ne" | "vec.lt" | "vec.le" | "vec.gt" | "vec.ge"
              | "vec.reduce_add_ordered" | "vec.join" | "vec.narrow_wrap" | "vec.narrow_sat"
              | "vec.lookup" | "vec.compress" | "vec.expand"

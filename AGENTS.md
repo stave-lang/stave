@@ -15,7 +15,10 @@ PTX for NVIDIA GPUs is designed. Goal: whole programs and the compiler itself ru
 - Build/test through `tools/ci-step/run.sh <step>` (`check`, `test`, `gen`, ...), Linux only.
 - `std/`, `runtime/`, `runtime-wasm/`, and `compiler/` stay `stave fmt`-clean: `check` runs
   `stave fmt --check` on them.
-- Goldens: `STAVE_BLESS=1` rewrites them. Review the diff.
+- Goldens: `STAVE_GOLDEN=write` rewrites the text goldens in `tests/golden/`; `STAVE_BLESS=1` the
+  known lists and baselines. Review the diff. Hash manifests are not in git: gates write them to
+  `target/golden-manifest/` and CI reports how they differ from main's without failing; their key
+  sets (`tests/golden/**/*.keys`) are text goldens.
 
 ## Comments
 

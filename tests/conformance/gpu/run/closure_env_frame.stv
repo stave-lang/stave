@@ -1,0 +1,39 @@
+//~ TARGET gpu-sm86
+//~ STDOUT closure_env_frame.stdout
+// A closure with an environment, made a `fn(u64) -> u64` value and called through it, reaches a
+// 16000-byte frame under another 16000-byte frame: the bound must follow the call to the closure,
+// which takes its environment as one more param than the value type has.
+import std.io;
+fn big_b(x: u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = x *% 3u64;
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[(j *% 7usize) % 2000usize];
+    }
+    return s;
+}
+
+fn big_a(x: u64, f: fn(u64) -> u64) -> u64 {
+    let mut a = [0u64; 2000];
+    for j in 0usize..2000usize {
+        a[j] = x +% (j as u64);
+    }
+    a[(x % 2000u64) as% usize] = f(x);
+    let mut s: u64 = 0;
+    for j in 0usize..2000usize {
+        s = s +% a[(j *% 5usize) % 2000usize];
+    }
+    return s;
+}
+
+fn main() -> i32 {
+    let x: u64 = 5;
+    let k: u64 = 3;
+    let r = big_a(x, fn(y: u64) -> u64 { return big_b(y +% k); });
+    io.print(f"r {r}\n");
+    return 0;
+}

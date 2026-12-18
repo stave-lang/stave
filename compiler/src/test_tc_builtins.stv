@@ -12,7 +12,7 @@ const NONE: u32 = idx.NONE;
 // The decl of `Option` the tests give the table.
 const OPT: u32 = 7;
 
-const ALL: &str = "len sqrt abs floor ceil round trunc scan_add copysign min_num max_num min_x86 max_x86 fma min max popcount clz scan_add_wrap andnot div_lanes mul_hi lookup abs_wrap reduce_add reduce_add_wrap reduce_min reduce_max reduce_and reduce_or reduce_add_ordered split widen_lo widen_hi narrow_wrap narrow_sat compress expand store store_masked scatter ctz mul_wide store_stream to_bits read write write_stream prefetch_read_l1 prefetch_read_l2 prefetch_read_l3 prefetch_read_nta prefetch_write_l1 prefetch_write_l2 prefetch_write_l3 prefetch_write_nta splat load load_masked gather join first_n all none select checked_add load_aligned store_aligned permute div_const clamp is_nan is_finite";
+const ALL: &str = "len sqrt abs floor ceil round trunc scan_add copysign min_num max_num min_x86 max_x86 fma min max popcount clz scan_add_wrap andnot div_lanes mul_hi lookup abs_wrap reduce_add reduce_add_wrap reduce_min reduce_max reduce_and reduce_or reduce_add_ordered split widen_lo widen_hi narrow_wrap narrow_sat compress expand store store_masked scatter ctz mul_wide store_stream to_bits read write write_stream prefetch_read_l1 prefetch_read_l2 prefetch_read_l3 prefetch_read_nta prefetch_write_l1 prefetch_write_l2 prefetch_write_l3 prefetch_write_nta splat load load_masked gather join first_n all none select checked_add load_aligned store_aligned permute div_const clamp is_nan is_finite rotl rotr bswap reverse_bits checked_mul div_ceil";
 
 // The strings of a program that uses every name of ALL once.
 fn strings() -> intern.Table {
@@ -186,6 +186,10 @@ test fn vector_methods() {
     debug.assert(n == UNK, "u8 has no narrower lane");
     let (n, r) = sig(&st, &mut tab, vu, "popcount", &mut a);
     debug.assert(n == 0 && r == vu, "vector popcount");
+    let (n, r) = sig(&st, &mut tab, vu, "rotl", &mut a);
+    debug.assert(n == 1 && a[0] == vu && r == vu, "vector rotl: per-lane counts");
+    let (n, r) = sig(&st, &mut tab, vu, "bswap", &mut a);
+    debug.assert(n == 0 && r == vu, "vector bswap");
     let (n, _) = sig(&st, &mut tab, vu, "select", &mut a);
     debug.assert(n == UNK, "a vector has no select");
     tab.begin();
@@ -248,6 +252,16 @@ test fn scalar_slice_and_pointer_methods() {
     debug.assert(n == 0 && r == u32_, "int popcount");
     let (n, r) = sig(&st, &mut tab, u8_, "ctz", &mut a);
     debug.assert(n == 0 && r == u8_, "int ctz");
+    let (n, r) = sig(&st, &mut tab, u8_, "rotl", &mut a);
+    debug.assert(n == 1 && a[0] == u32_ && r == u8_, "int rotl: a u32 count");
+    let (n, r) = sig(&st, &mut tab, u64_, "rotr", &mut a);
+    debug.assert(n == 1 && a[0] == u32_ && r == u64_, "int rotr: a u32 count");
+    let (n, r) = sig(&st, &mut tab, sz, "bswap", &mut a);
+    debug.assert(n == 0 && r == sz, "int bswap");
+    let (n, r) = sig(&st, &mut tab, u8_, "reverse_bits", &mut a);
+    debug.assert(n == 0 && r == u8_, "int reverse_bits");
+    let (n, _) = sig(&st, &mut tab, f32_, "rotl", &mut a);
+    debug.assert(n == UNK, "f32 has no rotl");
     let uu = pair(&mut tab, u32_, u32_);
     let (n, r) = sig(&st, &mut tab, u32_, "mul_wide", &mut a);
     debug.assert(n == 1 && a[0] == u32_ && r == uu, "mul_wide");
@@ -326,8 +340,13 @@ test fn scalar_float_methods() {
         debug.assert(n32 == 0 && r32 == f32_ && n64 == 0 && r64 == f64_, "scalar float unary methods");
         let (n16, _) = sig(&st, &mut tab, f16_, unary[i], &mut a);
         let (nbf, _) = sig(&st, &mut tab, bf16_, unary[i], &mut a);
-        let (ni, _) = sig(&st, &mut tab, i32_, unary[i], &mut a);
-        debug.assert(n16 == UNK && nbf == UNK && ni == UNK, "not on f16, bf16, or ints");
+        let (ni, ri) = sig(&st, &mut tab, i32_, unary[i], &mut a);
+        debug.assert(n16 == UNK && nbf == UNK, "not on f16 or bf16");
+        if mem.str_bytes(unary[i]).eq(mem.str_bytes("abs")) {
+            debug.assert(ni == 0 && ri == i32_, "signed int abs");
+        } else {
+            debug.assert(ni == UNK, "float-only unary methods not on ints");
+        }
     }
 
     let binary = ["copysign", "min", "max", "min_num", "max_num"];
@@ -348,6 +367,24 @@ test fn scalar_float_methods() {
     debug.assert(nn == 0 && rn == bool_, "f32 is_nan -> bool");
     let (nfi, rfi) = sig(&st, &mut tab, f64_, "is_finite", &mut a);
     debug.assert(nfi == 0 && rfi == bool_, "f64 is_finite -> bool");
+
+    let u16_ = tab.int(false, types.W_16);
+    let u32_ = tab.int(false, types.W_32);
+    let (nua, _) = sig(&st, &mut tab, u16_, "abs", &mut a);
+    debug.assert(nua == UNK, "no abs on unsigned ints");
+    let int_same = ["min", "max", "div_ceil"];
+    for i in 0..int_same.len() {
+        let (n, r) = sig(&st, &mut tab, u16_, int_same[i], &mut a);
+        debug.assert(n == 1 && a[0] == u16_ && r == u16_, "int binary method takes and returns its type");
+    }
+    let (ncl, rcl) = sig(&st, &mut tab, i32_, "clamp", &mut a);
+    debug.assert(ncl == 2 && a[0] == i32_ && a[1] == i32_ && rcl == i32_, "i32 clamp");
+    let (nck, rck) = sig(&st, &mut tab, u16_, "checked_mul", &mut a);
+    debug.assert(nck == 1 && a[0] == u16_ && tab.tag_of(rck) == types.TK_ADT, "checked_mul -> Option");
+    let (nr, rr) = sig(&st, &mut tab, u16_, "rotl", &mut a);
+    debug.assert(nr == 1 && a[0] == u32_ && rr == u16_, "scalar rotl count is u32");
+    let (nb, rb) = sig(&st, &mut tab, i32_, "bswap", &mut a);
+    debug.assert(nb == 0 && rb == i32_, "scalar bswap");
 
     let vec_only = ["scan_add", "min_x86", "max_x86"];
     for i in 0..vec_only.len() {

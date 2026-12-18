@@ -1,0 +1,646 @@
+//~ STDOUT run_wasm_int_bitops.stdout
+//~ EXIT 0
+//~ TARGET x86_64-linux
+//~ TARGET aarch64-linux
+// Scalar `rotl rotr bswap reverse_bits` on every int type and the int vectors of 128 bits and
+// less, checked against shift-and-mask references: rotate counts 0, 1, width - 1, width,
+// width + 1, 2 * width + 3 and `u32` max (a count is taken modulo the width; a vector lane's count
+// is its own lane, read as unsigned bits). Values go through `id_*` so each op runs at run time;
+// the literal lines also fold. tools/ci-step/wasm-gate.sh builds this file for `wasm32+simd128`
+// (debug and release) and runs it.
+import std.debug;
+import std.io;
+
+fn id_u8(x: u8) -> u8 { return x; }
+fn id_i8(x: i8) -> i8 { return x; }
+fn id_u16(x: u16) -> u16 { return x; }
+fn id_i16(x: i16) -> i16 { return x; }
+fn id_u32(x: u32) -> u32 { return x; }
+fn id_i32(x: i32) -> i32 { return x; }
+fn id_u64(x: u64) -> u64 { return x; }
+fn id_i64(x: i64) -> i64 { return x; }
+fn id_usize(x: usize) -> usize { return x; }
+fn id_isize(x: isize) -> isize { return x; }
+fn id_u32c(x: u32) -> u32 { return x; }
+
+fn mask_of(w: u32) -> u64 {
+    return if w == 64 then 0xffff_ffff_ffff_ffffu64 else (1u64 << (w as u64)) - 1;
+}
+
+fn ref_rotl(x: u64, n: u32, w: u32) -> u64 {
+    let m = (n % w) as u64;
+    let v = x & mask_of(w);
+    if m == 0 { return v; }
+    return ((v << m) | (v >> ((w as u64) - m))) & mask_of(w);
+}
+
+fn ref_rotr(x: u64, n: u32, w: u32) -> u64 {
+    return ref_rotl(x, (w - n % w) % w, w);
+}
+
+fn ref_bswap(x: u64, w: u32) -> u64 {
+    let mut r: u64 = 0;
+    let mut k: u64 = 0;
+    while k < (w as u64) {
+        r = (r << 8) | ((x >> k) & 0xff);
+        k = k + 8;
+    }
+    return r;
+}
+
+fn ref_rev(x: u64, w: u32) -> u64 {
+    let mut r: u64 = 0;
+    let mut k: u64 = 0;
+    while k < (w as u64) {
+        r = (r << 1) | ((x >> k) & 1);
+        k = k + 1;
+    }
+    return r;
+}
+
+fn check(got: u64, want: u64, what: &str) {
+    if got != want {
+        io.print(f"FAIL {what}: got {got} want {want}\n");
+    }
+    debug.assert(got == want, what);
+}
+
+fn scalar_u8(x: u8) {
+    let counts: [u32; 7] = [0, 1, 7, 8, 9, 19, 0xffff_ffff];
+    let b = (x as% u8) as u64;
+    for i in 0..7usize {
+        let n = id_u32c(counts[i]);
+        check((id_u8(x).rotl(n) as% u8) as u64, ref_rotl(b, n, 8), "u8 rotl");
+        check((id_u8(x).rotr(n) as% u8) as u64, ref_rotr(b, n, 8), "u8 rotr");
+    }
+    check((id_u8(x).bswap() as% u8) as u64, ref_bswap(b, 8), "u8 bswap");
+    check((id_u8(x).reverse_bits() as% u8) as u64, ref_rev(b, 8), "u8 reverse_bits");
+    check((id_u8(x).bswap().bswap() as% u8) as u64, b, "u8 bswap twice");
+    check((id_u8(x).rotl(5).rotr(5) as% u8) as u64, b, "u8 rotl then rotr");
+}
+
+fn scalar_i8(x: i8) {
+    let counts: [u32; 7] = [0, 1, 7, 8, 9, 19, 0xffff_ffff];
+    let b = (x as% u8) as u64;
+    for i in 0..7usize {
+        let n = id_u32c(counts[i]);
+        check((id_i8(x).rotl(n) as% u8) as u64, ref_rotl(b, n, 8), "i8 rotl");
+        check((id_i8(x).rotr(n) as% u8) as u64, ref_rotr(b, n, 8), "i8 rotr");
+    }
+    check((id_i8(x).bswap() as% u8) as u64, ref_bswap(b, 8), "i8 bswap");
+    check((id_i8(x).reverse_bits() as% u8) as u64, ref_rev(b, 8), "i8 reverse_bits");
+    check((id_i8(x).bswap().bswap() as% u8) as u64, b, "i8 bswap twice");
+    check((id_i8(x).rotl(5).rotr(5) as% u8) as u64, b, "i8 rotl then rotr");
+}
+
+fn scalar_u16(x: u16) {
+    let counts: [u32; 7] = [0, 1, 15, 16, 17, 35, 0xffff_ffff];
+    let b = (x as% u16) as u64;
+    for i in 0..7usize {
+        let n = id_u32c(counts[i]);
+        check((id_u16(x).rotl(n) as% u16) as u64, ref_rotl(b, n, 16), "u16 rotl");
+        check((id_u16(x).rotr(n) as% u16) as u64, ref_rotr(b, n, 16), "u16 rotr");
+    }
+    check((id_u16(x).bswap() as% u16) as u64, ref_bswap(b, 16), "u16 bswap");
+    check((id_u16(x).reverse_bits() as% u16) as u64, ref_rev(b, 16), "u16 reverse_bits");
+    check((id_u16(x).bswap().bswap() as% u16) as u64, b, "u16 bswap twice");
+    check((id_u16(x).rotl(5).rotr(5) as% u16) as u64, b, "u16 rotl then rotr");
+}
+
+fn scalar_i16(x: i16) {
+    let counts: [u32; 7] = [0, 1, 15, 16, 17, 35, 0xffff_ffff];
+    let b = (x as% u16) as u64;
+    for i in 0..7usize {
+        let n = id_u32c(counts[i]);
+        check((id_i16(x).rotl(n) as% u16) as u64, ref_rotl(b, n, 16), "i16 rotl");
+        check((id_i16(x).rotr(n) as% u16) as u64, ref_rotr(b, n, 16), "i16 rotr");
+    }
+    check((id_i16(x).bswap() as% u16) as u64, ref_bswap(b, 16), "i16 bswap");
+    check((id_i16(x).reverse_bits() as% u16) as u64, ref_rev(b, 16), "i16 reverse_bits");
+    check((id_i16(x).bswap().bswap() as% u16) as u64, b, "i16 bswap twice");
+    check((id_i16(x).rotl(5).rotr(5) as% u16) as u64, b, "i16 rotl then rotr");
+}
+
+fn scalar_u32(x: u32) {
+    let counts: [u32; 7] = [0, 1, 31, 32, 33, 67, 0xffff_ffff];
+    let b = (x as% u32) as u64;
+    for i in 0..7usize {
+        let n = id_u32c(counts[i]);
+        check((id_u32(x).rotl(n) as% u32) as u64, ref_rotl(b, n, 32), "u32 rotl");
+        check((id_u32(x).rotr(n) as% u32) as u64, ref_rotr(b, n, 32), "u32 rotr");
+    }
+    check((id_u32(x).bswap() as% u32) as u64, ref_bswap(b, 32), "u32 bswap");
+    check((id_u32(x).reverse_bits() as% u32) as u64, ref_rev(b, 32), "u32 reverse_bits");
+    check((id_u32(x).bswap().bswap() as% u32) as u64, b, "u32 bswap twice");
+    check((id_u32(x).rotl(5).rotr(5) as% u32) as u64, b, "u32 rotl then rotr");
+}
+
+fn scalar_i32(x: i32) {
+    let counts: [u32; 7] = [0, 1, 31, 32, 33, 67, 0xffff_ffff];
+    let b = (x as% u32) as u64;
+    for i in 0..7usize {
+        let n = id_u32c(counts[i]);
+        check((id_i32(x).rotl(n) as% u32) as u64, ref_rotl(b, n, 32), "i32 rotl");
+        check((id_i32(x).rotr(n) as% u32) as u64, ref_rotr(b, n, 32), "i32 rotr");
+    }
+    check((id_i32(x).bswap() as% u32) as u64, ref_bswap(b, 32), "i32 bswap");
+    check((id_i32(x).reverse_bits() as% u32) as u64, ref_rev(b, 32), "i32 reverse_bits");
+    check((id_i32(x).bswap().bswap() as% u32) as u64, b, "i32 bswap twice");
+    check((id_i32(x).rotl(5).rotr(5) as% u32) as u64, b, "i32 rotl then rotr");
+}
+
+fn scalar_u64(x: u64) {
+    let counts: [u32; 7] = [0, 1, 63, 64, 65, 131, 0xffff_ffff];
+    let b = (x as% u64) as u64;
+    for i in 0..7usize {
+        let n = id_u32c(counts[i]);
+        check((id_u64(x).rotl(n) as% u64) as u64, ref_rotl(b, n, 64), "u64 rotl");
+        check((id_u64(x).rotr(n) as% u64) as u64, ref_rotr(b, n, 64), "u64 rotr");
+    }
+    check((id_u64(x).bswap() as% u64) as u64, ref_bswap(b, 64), "u64 bswap");
+    check((id_u64(x).reverse_bits() as% u64) as u64, ref_rev(b, 64), "u64 reverse_bits");
+    check((id_u64(x).bswap().bswap() as% u64) as u64, b, "u64 bswap twice");
+    check((id_u64(x).rotl(5).rotr(5) as% u64) as u64, b, "u64 rotl then rotr");
+}
+
+fn scalar_i64(x: i64) {
+    let counts: [u32; 7] = [0, 1, 63, 64, 65, 131, 0xffff_ffff];
+    let b = (x as% u64) as u64;
+    for i in 0..7usize {
+        let n = id_u32c(counts[i]);
+        check((id_i64(x).rotl(n) as% u64) as u64, ref_rotl(b, n, 64), "i64 rotl");
+        check((id_i64(x).rotr(n) as% u64) as u64, ref_rotr(b, n, 64), "i64 rotr");
+    }
+    check((id_i64(x).bswap() as% u64) as u64, ref_bswap(b, 64), "i64 bswap");
+    check((id_i64(x).reverse_bits() as% u64) as u64, ref_rev(b, 64), "i64 reverse_bits");
+    check((id_i64(x).bswap().bswap() as% u64) as u64, b, "i64 bswap twice");
+    check((id_i64(x).rotl(5).rotr(5) as% u64) as u64, b, "i64 rotl then rotr");
+}
+
+fn scalar_usize(x: usize) {
+    let counts: [u32; 7] = [0, 1, 63, 64, 65, 131, 0xffff_ffff];
+    let b = (x as% usize) as u64;
+    for i in 0..7usize {
+        let n = id_u32c(counts[i]);
+        check((id_usize(x).rotl(n) as% usize) as u64, ref_rotl(b, n, 64), "usize rotl");
+        check((id_usize(x).rotr(n) as% usize) as u64, ref_rotr(b, n, 64), "usize rotr");
+    }
+    check((id_usize(x).bswap() as% usize) as u64, ref_bswap(b, 64), "usize bswap");
+    check((id_usize(x).reverse_bits() as% usize) as u64, ref_rev(b, 64), "usize reverse_bits");
+    check((id_usize(x).bswap().bswap() as% usize) as u64, b, "usize bswap twice");
+    check((id_usize(x).rotl(5).rotr(5) as% usize) as u64, b, "usize rotl then rotr");
+}
+
+fn scalar_isize(x: isize) {
+    let counts: [u32; 7] = [0, 1, 63, 64, 65, 131, 0xffff_ffff];
+    let b = (x as% usize) as u64;
+    for i in 0..7usize {
+        let n = id_u32c(counts[i]);
+        check((id_isize(x).rotl(n) as% usize) as u64, ref_rotl(b, n, 64), "isize rotl");
+        check((id_isize(x).rotr(n) as% usize) as u64, ref_rotr(b, n, 64), "isize rotr");
+    }
+    check((id_isize(x).bswap() as% usize) as u64, ref_bswap(b, 64), "isize bswap");
+    check((id_isize(x).reverse_bits() as% usize) as u64, ref_rev(b, 64), "isize reverse_bits");
+    check((id_isize(x).bswap().bswap() as% usize) as u64, b, "isize bswap twice");
+    check((id_isize(x).rotl(5).rotr(5) as% usize) as u64, b, "isize rotl then rotr");
+}
+
+fn vec_u8x16(xs: [u8; 16], cs: [u8; 16]) {
+    let v = u8x16.load(&xs, 0);
+    let c = u8x16.load(&cs, 0);
+    let mut l: [u8; 16] = [0; 16];
+    let mut r: [u8; 16] = [0; 16];
+    let mut b: [u8; 16] = [0; 16];
+    let mut e: [u8; 16] = [0; 16];
+    v.rotl(c).store(&mut l, 0);
+    v.rotr(c).store(&mut r, 0);
+    v.bswap().store(&mut b, 0);
+    v.reverse_bits().store(&mut e, 0);
+    for k in 0..16usize {
+        let x = (xs[k] as% u8) as u64;
+        let m = ((cs[k] as% u8) as u64) as% u32;
+        check((l[k] as% u8) as u64, ref_rotl(x, m, 8), "u8x16 rotl");
+        check((r[k] as% u8) as u64, ref_rotr(x, m, 8), "u8x16 rotr");
+        check((b[k] as% u8) as u64, ref_bswap(x, 8), "u8x16 bswap");
+        check((e[k] as% u8) as u64, ref_rev(x, 8), "u8x16 reverse_bits");
+    }
+}
+
+fn vec_i8x16(xs: [i8; 16], cs: [i8; 16]) {
+    let v = i8x16.load(&xs, 0);
+    let c = i8x16.load(&cs, 0);
+    let mut l: [i8; 16] = [0; 16];
+    let mut r: [i8; 16] = [0; 16];
+    let mut b: [i8; 16] = [0; 16];
+    let mut e: [i8; 16] = [0; 16];
+    v.rotl(c).store(&mut l, 0);
+    v.rotr(c).store(&mut r, 0);
+    v.bswap().store(&mut b, 0);
+    v.reverse_bits().store(&mut e, 0);
+    for k in 0..16usize {
+        let x = (xs[k] as% u8) as u64;
+        let m = ((cs[k] as% u8) as u64) as% u32;
+        check((l[k] as% u8) as u64, ref_rotl(x, m, 8), "i8x16 rotl");
+        check((r[k] as% u8) as u64, ref_rotr(x, m, 8), "i8x16 rotr");
+        check((b[k] as% u8) as u64, ref_bswap(x, 8), "i8x16 bswap");
+        check((e[k] as% u8) as u64, ref_rev(x, 8), "i8x16 reverse_bits");
+    }
+}
+
+fn vec_u16x8(xs: [u16; 8], cs: [u16; 8]) {
+    let v = u16x8.load(&xs, 0);
+    let c = u16x8.load(&cs, 0);
+    let mut l: [u16; 8] = [0; 8];
+    let mut r: [u16; 8] = [0; 8];
+    let mut b: [u16; 8] = [0; 8];
+    let mut e: [u16; 8] = [0; 8];
+    v.rotl(c).store(&mut l, 0);
+    v.rotr(c).store(&mut r, 0);
+    v.bswap().store(&mut b, 0);
+    v.reverse_bits().store(&mut e, 0);
+    for k in 0..8usize {
+        let x = (xs[k] as% u16) as u64;
+        let m = ((cs[k] as% u16) as u64) as% u32;
+        check((l[k] as% u16) as u64, ref_rotl(x, m, 16), "u16x8 rotl");
+        check((r[k] as% u16) as u64, ref_rotr(x, m, 16), "u16x8 rotr");
+        check((b[k] as% u16) as u64, ref_bswap(x, 16), "u16x8 bswap");
+        check((e[k] as% u16) as u64, ref_rev(x, 16), "u16x8 reverse_bits");
+    }
+}
+
+fn vec_i16x8(xs: [i16; 8], cs: [i16; 8]) {
+    let v = i16x8.load(&xs, 0);
+    let c = i16x8.load(&cs, 0);
+    let mut l: [i16; 8] = [0; 8];
+    let mut r: [i16; 8] = [0; 8];
+    let mut b: [i16; 8] = [0; 8];
+    let mut e: [i16; 8] = [0; 8];
+    v.rotl(c).store(&mut l, 0);
+    v.rotr(c).store(&mut r, 0);
+    v.bswap().store(&mut b, 0);
+    v.reverse_bits().store(&mut e, 0);
+    for k in 0..8usize {
+        let x = (xs[k] as% u16) as u64;
+        let m = ((cs[k] as% u16) as u64) as% u32;
+        check((l[k] as% u16) as u64, ref_rotl(x, m, 16), "i16x8 rotl");
+        check((r[k] as% u16) as u64, ref_rotr(x, m, 16), "i16x8 rotr");
+        check((b[k] as% u16) as u64, ref_bswap(x, 16), "i16x8 bswap");
+        check((e[k] as% u16) as u64, ref_rev(x, 16), "i16x8 reverse_bits");
+    }
+}
+
+fn vec_u32x4(xs: [u32; 4], cs: [u32; 4]) {
+    let v = u32x4.load(&xs, 0);
+    let c = u32x4.load(&cs, 0);
+    let mut l: [u32; 4] = [0; 4];
+    let mut r: [u32; 4] = [0; 4];
+    let mut b: [u32; 4] = [0; 4];
+    let mut e: [u32; 4] = [0; 4];
+    v.rotl(c).store(&mut l, 0);
+    v.rotr(c).store(&mut r, 0);
+    v.bswap().store(&mut b, 0);
+    v.reverse_bits().store(&mut e, 0);
+    for k in 0..4usize {
+        let x = (xs[k] as% u32) as u64;
+        let m = ((cs[k] as% u32) as u64) as% u32;
+        check((l[k] as% u32) as u64, ref_rotl(x, m, 32), "u32x4 rotl");
+        check((r[k] as% u32) as u64, ref_rotr(x, m, 32), "u32x4 rotr");
+        check((b[k] as% u32) as u64, ref_bswap(x, 32), "u32x4 bswap");
+        check((e[k] as% u32) as u64, ref_rev(x, 32), "u32x4 reverse_bits");
+    }
+}
+
+fn vec_i32x4(xs: [i32; 4], cs: [i32; 4]) {
+    let v = i32x4.load(&xs, 0);
+    let c = i32x4.load(&cs, 0);
+    let mut l: [i32; 4] = [0; 4];
+    let mut r: [i32; 4] = [0; 4];
+    let mut b: [i32; 4] = [0; 4];
+    let mut e: [i32; 4] = [0; 4];
+    v.rotl(c).store(&mut l, 0);
+    v.rotr(c).store(&mut r, 0);
+    v.bswap().store(&mut b, 0);
+    v.reverse_bits().store(&mut e, 0);
+    for k in 0..4usize {
+        let x = (xs[k] as% u32) as u64;
+        let m = ((cs[k] as% u32) as u64) as% u32;
+        check((l[k] as% u32) as u64, ref_rotl(x, m, 32), "i32x4 rotl");
+        check((r[k] as% u32) as u64, ref_rotr(x, m, 32), "i32x4 rotr");
+        check((b[k] as% u32) as u64, ref_bswap(x, 32), "i32x4 bswap");
+        check((e[k] as% u32) as u64, ref_rev(x, 32), "i32x4 reverse_bits");
+    }
+}
+
+fn vec_u64x2(xs: [u64; 2], cs: [u64; 2]) {
+    let v = u64x2.load(&xs, 0);
+    let c = u64x2.load(&cs, 0);
+    let mut l: [u64; 2] = [0; 2];
+    let mut r: [u64; 2] = [0; 2];
+    let mut b: [u64; 2] = [0; 2];
+    let mut e: [u64; 2] = [0; 2];
+    v.rotl(c).store(&mut l, 0);
+    v.rotr(c).store(&mut r, 0);
+    v.bswap().store(&mut b, 0);
+    v.reverse_bits().store(&mut e, 0);
+    for k in 0..2usize {
+        let x = (xs[k] as% u64) as u64;
+        let m = ((cs[k] as% u64) as u64) as% u32;
+        check((l[k] as% u64) as u64, ref_rotl(x, m, 64), "u64x2 rotl");
+        check((r[k] as% u64) as u64, ref_rotr(x, m, 64), "u64x2 rotr");
+        check((b[k] as% u64) as u64, ref_bswap(x, 64), "u64x2 bswap");
+        check((e[k] as% u64) as u64, ref_rev(x, 64), "u64x2 reverse_bits");
+    }
+}
+
+fn vec_i64x2(xs: [i64; 2], cs: [i64; 2]) {
+    let v = i64x2.load(&xs, 0);
+    let c = i64x2.load(&cs, 0);
+    let mut l: [i64; 2] = [0; 2];
+    let mut r: [i64; 2] = [0; 2];
+    let mut b: [i64; 2] = [0; 2];
+    let mut e: [i64; 2] = [0; 2];
+    v.rotl(c).store(&mut l, 0);
+    v.rotr(c).store(&mut r, 0);
+    v.bswap().store(&mut b, 0);
+    v.reverse_bits().store(&mut e, 0);
+    for k in 0..2usize {
+        let x = (xs[k] as% u64) as u64;
+        let m = ((cs[k] as% u64) as u64) as% u32;
+        check((l[k] as% u64) as u64, ref_rotl(x, m, 64), "i64x2 rotl");
+        check((r[k] as% u64) as u64, ref_rotr(x, m, 64), "i64x2 rotr");
+        check((b[k] as% u64) as u64, ref_bswap(x, 64), "i64x2 bswap");
+        check((e[k] as% u64) as u64, ref_rev(x, 64), "i64x2 reverse_bits");
+    }
+}
+
+fn vec_u8x8(xs: [u8; 8], cs: [u8; 8]) {
+    let v = u8x8.load(&xs, 0);
+    let c = u8x8.load(&cs, 0);
+    let mut l: [u8; 8] = [0; 8];
+    let mut r: [u8; 8] = [0; 8];
+    let mut b: [u8; 8] = [0; 8];
+    let mut e: [u8; 8] = [0; 8];
+    v.rotl(c).store(&mut l, 0);
+    v.rotr(c).store(&mut r, 0);
+    v.bswap().store(&mut b, 0);
+    v.reverse_bits().store(&mut e, 0);
+    for k in 0..8usize {
+        let x = (xs[k] as% u8) as u64;
+        let m = ((cs[k] as% u8) as u64) as% u32;
+        check((l[k] as% u8) as u64, ref_rotl(x, m, 8), "u8x8 rotl");
+        check((r[k] as% u8) as u64, ref_rotr(x, m, 8), "u8x8 rotr");
+        check((b[k] as% u8) as u64, ref_bswap(x, 8), "u8x8 bswap");
+        check((e[k] as% u8) as u64, ref_rev(x, 8), "u8x8 reverse_bits");
+    }
+}
+
+fn vec_u16x4(xs: [u16; 4], cs: [u16; 4]) {
+    let v = u16x4.load(&xs, 0);
+    let c = u16x4.load(&cs, 0);
+    let mut l: [u16; 4] = [0; 4];
+    let mut r: [u16; 4] = [0; 4];
+    let mut b: [u16; 4] = [0; 4];
+    let mut e: [u16; 4] = [0; 4];
+    v.rotl(c).store(&mut l, 0);
+    v.rotr(c).store(&mut r, 0);
+    v.bswap().store(&mut b, 0);
+    v.reverse_bits().store(&mut e, 0);
+    for k in 0..4usize {
+        let x = (xs[k] as% u16) as u64;
+        let m = ((cs[k] as% u16) as u64) as% u32;
+        check((l[k] as% u16) as u64, ref_rotl(x, m, 16), "u16x4 rotl");
+        check((r[k] as% u16) as u64, ref_rotr(x, m, 16), "u16x4 rotr");
+        check((b[k] as% u16) as u64, ref_bswap(x, 16), "u16x4 bswap");
+        check((e[k] as% u16) as u64, ref_rev(x, 16), "u16x4 reverse_bits");
+    }
+}
+
+fn vec_u32x2(xs: [u32; 2], cs: [u32; 2]) {
+    let v = u32x2.load(&xs, 0);
+    let c = u32x2.load(&cs, 0);
+    let mut l: [u32; 2] = [0; 2];
+    let mut r: [u32; 2] = [0; 2];
+    let mut b: [u32; 2] = [0; 2];
+    let mut e: [u32; 2] = [0; 2];
+    v.rotl(c).store(&mut l, 0);
+    v.rotr(c).store(&mut r, 0);
+    v.bswap().store(&mut b, 0);
+    v.reverse_bits().store(&mut e, 0);
+    for k in 0..2usize {
+        let x = (xs[k] as% u32) as u64;
+        let m = ((cs[k] as% u32) as u64) as% u32;
+        check((l[k] as% u32) as u64, ref_rotl(x, m, 32), "u32x2 rotl");
+        check((r[k] as% u32) as u64, ref_rotr(x, m, 32), "u32x2 rotr");
+        check((b[k] as% u32) as u64, ref_bswap(x, 32), "u32x2 bswap");
+        check((e[k] as% u32) as u64, ref_rev(x, 32), "u32x2 reverse_bits");
+    }
+}
+
+fn vec_u8x4(xs: [u8; 4], cs: [u8; 4]) {
+    let v = u8x4.load(&xs, 0);
+    let c = u8x4.load(&cs, 0);
+    let mut l: [u8; 4] = [0; 4];
+    let mut r: [u8; 4] = [0; 4];
+    let mut b: [u8; 4] = [0; 4];
+    let mut e: [u8; 4] = [0; 4];
+    v.rotl(c).store(&mut l, 0);
+    v.rotr(c).store(&mut r, 0);
+    v.bswap().store(&mut b, 0);
+    v.reverse_bits().store(&mut e, 0);
+    for k in 0..4usize {
+        let x = (xs[k] as% u8) as u64;
+        let m = ((cs[k] as% u8) as u64) as% u32;
+        check((l[k] as% u8) as u64, ref_rotl(x, m, 8), "u8x4 rotl");
+        check((r[k] as% u8) as u64, ref_rotr(x, m, 8), "u8x4 rotr");
+        check((b[k] as% u8) as u64, ref_bswap(x, 8), "u8x4 bswap");
+        check((e[k] as% u8) as u64, ref_rev(x, 8), "u8x4 reverse_bits");
+    }
+}
+
+fn vec_i16x2(xs: [i16; 2], cs: [i16; 2]) {
+    let v = i16x2.load(&xs, 0);
+    let c = i16x2.load(&cs, 0);
+    let mut l: [i16; 2] = [0; 2];
+    let mut r: [i16; 2] = [0; 2];
+    let mut b: [i16; 2] = [0; 2];
+    let mut e: [i16; 2] = [0; 2];
+    v.rotl(c).store(&mut l, 0);
+    v.rotr(c).store(&mut r, 0);
+    v.bswap().store(&mut b, 0);
+    v.reverse_bits().store(&mut e, 0);
+    for k in 0..2usize {
+        let x = (xs[k] as% u16) as u64;
+        let m = ((cs[k] as% u16) as u64) as% u32;
+        check((l[k] as% u16) as u64, ref_rotl(x, m, 16), "i16x2 rotl");
+        check((r[k] as% u16) as u64, ref_rotr(x, m, 16), "i16x2 rotr");
+        check((b[k] as% u16) as u64, ref_bswap(x, 16), "i16x2 bswap");
+        check((e[k] as% u16) as u64, ref_rev(x, 16), "i16x2 reverse_bits");
+    }
+}
+
+fn main() -> i32 {
+    scalar_u8(0);
+    scalar_u8(1);
+    scalar_u8(129);
+    scalar_u8(239);
+    scalar_u8(16);
+    scalar_u8(1);
+    scalar_u8(255);
+    scalar_u8(90);
+    scalar_i8(0);
+    scalar_i8(1);
+    scalar_i8((-127));
+    scalar_i8((-17));
+    scalar_i8(16);
+    scalar_i8(1);
+    scalar_i8((-1));
+    scalar_i8(90);
+    scalar_u16(0);
+    scalar_u16(1);
+    scalar_u16(129);
+    scalar_u16(52719);
+    scalar_u16(12816);
+    scalar_u16(1);
+    scalar_u16(65535);
+    scalar_u16(23130);
+    scalar_i16(0);
+    scalar_i16(1);
+    scalar_i16(129);
+    scalar_i16((-12817));
+    scalar_i16(12816);
+    scalar_i16(1);
+    scalar_i16((-1));
+    scalar_i16(23130);
+    scalar_u32(0);
+    scalar_u32(1);
+    scalar_u32(129);
+    scalar_u32(2309737967);
+    scalar_u32(1985229328);
+    scalar_u32(1);
+    scalar_u32(4294967295);
+    scalar_u32(1515870810);
+    scalar_i32(0);
+    scalar_i32(1);
+    scalar_i32(129);
+    scalar_i32((-1985229329));
+    scalar_i32(1985229328);
+    scalar_i32(1);
+    scalar_i32((-1));
+    scalar_i32(1515870810);
+    scalar_u64(0);
+    scalar_u64(1);
+    scalar_u64(129);
+    scalar_u64(81985529216486895);
+    scalar_u64(18364758544493064720);
+    scalar_u64(9223372036854775809);
+    scalar_u64(18446744073709551615);
+    scalar_u64(6510615555426900570);
+    scalar_i64(0);
+    scalar_i64(1);
+    scalar_i64(129);
+    scalar_i64(81985529216486895);
+    scalar_i64((-81985529216486896));
+    scalar_i64((-9223372036854775807));
+    scalar_i64((-1));
+    scalar_i64(6510615555426900570);
+    scalar_usize(0);
+    scalar_usize(1);
+    scalar_usize(129);
+    scalar_usize(81985529216486895);
+    scalar_usize(18364758544493064720);
+    scalar_usize(9223372036854775809);
+    scalar_usize(18446744073709551615);
+    scalar_usize(6510615555426900570);
+    scalar_isize(0);
+    scalar_isize(1);
+    scalar_isize(129);
+    scalar_isize(81985529216486895);
+    scalar_isize((-81985529216486896));
+    scalar_isize((-9223372036854775807));
+    scalar_isize((-1));
+    scalar_isize(6510615555426900570);
+    vec_u8x16([129, 242, 38, 101, 166, 12, 18, 210, 137, 24, 93, 149, 14, 232, 129, 54], [0, 1, 7, 8, 9, 19, 255, 5, 3, 4, 7, 6, 9, 11, 13, 2]);
+    vec_u8x16([9, 22, 111, 107, 17, 61, 23, 141, 108, 15, 211, 144, 31, 242, 57, 161], [160, 149, 242, 15, 147, 149, 101, 12, 249, 56, 11, 142, 219, 34, 74, 107]);
+    vec_i8x16([(-127), (-118), 30, (-110), 78, (-113), (-48), (-82), 46, 26, (-108), (-110), (-93), 48, 95, 24], [0, 1, 7, 8, 9, 19, (-1), 5, 3, 4, 7, 6, 9, 11, 13, 2]);
+    vec_i8x16([(-116), (-74), 16, (-112), 15, (-98), 52, 127, (-82), (-120), 109, (-58), 80, 119, (-107), (-20)], [116, 92, 76, 63, (-53), 46, (-78), (-57), 62, 20, (-109), 76, (-122), 126, (-32), 87]);
+    vec_u16x8([32769, 29414, 18870, 39908, 64236, 4797, 7737, 33550], [0, 1, 15, 16, 17, 35, 65535, 5]);
+    vec_u16x8([27402, 10810, 49619, 22416, 9960, 61162, 32044, 27636], [2569, 63046, 43792, 5086, 50106, 36574, 37553, 51714]);
+    vec_i16x8([(-32767), (-11905), 20561, 22290, (-19970), 22949, (-26584), 32550], [0, 1, 15, 16, 17, 35, (-1), 5]);
+    vec_i16x8([(-27532), (-13311), 29897, 4506, (-10488), 6133, (-3626), 17690], [31070, (-19855), (-22011), 4259, 3976, (-17619), (-19564), 20290]);
+    vec_u32x4([2147483649, 2482260147, 4265314571, 2925891379], [0, 1, 31, 32]);
+    vec_u32x4([3530140069, 1914012528, 1222328495, 3077892946], [1656961615, 3809809032, 2871841566, 1490376253]);
+    vec_i32x4([(-2147483647), (-254912459), 1982966162, 1526706729], [0, 1, 31, 32]);
+    vec_i32x4([721762278, (-1671087816), 502922616, 2120395274], [253207296, 937195259, (-995431743), 1234510745]);
+    vec_u64x2([9223372036854775809, 7339916659716763523], [0, 1]);
+    vec_u64x2([16912274246189008796, 9158932120814846640], [3068916285533387239, 7409028826178384386]);
+    vec_i64x2([(-9223372036854775807), 2525841537240494425], [0, 1]);
+    vec_i64x2([7941722669324194521, (-8296984700209195511)], [(-5416024703329985971), (-249638297917137075)]);
+    vec_u8x8([129, 174, 226, 97, 245, 59, 38, 21], [0, 1, 7, 8, 9, 19, 255, 5]);
+    vec_u8x8([45, 38, 59, 168, 59, 3, 124, 212], [150, 46, 67, 72, 1, 37, 107, 136]);
+    vec_u16x4([32769, 39964, 37115, 20880], [0, 1, 15, 16]);
+    vec_u16x4([62462, 8224, 45252, 56308], [33783, 62273, 40474, 42923]);
+    vec_u32x2([2147483649, 3177351297], [0, 1]);
+    vec_u32x2([231897701, 1961269853], [3863464847, 3740828468]);
+    vec_u8x4([129, 243, 223, 174], [0, 1, 7, 8]);
+    vec_u8x4([204, 143, 100, 101], [102, 100, 26, 123]);
+    vec_i16x2([(-32767), 26243], [0, 1]);
+    vec_i16x2([4079, 12491], [4413, (-1005)]);
+    let k0: u8 = 129;
+    let f0 = k0.rotl(1);
+    let g0 = k0.rotr(1);
+    let h0 = k0.bswap();
+    let j0 = k0.reverse_bits();
+    let q0 = id_u8(k0).rotl(id_u32c(1));
+    io.print(f"u8 {k0}: rotl 1 {f0} {q0} rotr 1 {g0} bswap {h0} reverse_bits {j0}\n");
+    let k1: i8 = (-127);
+    let f1 = k1.rotl(1);
+    let g1 = k1.rotr(1);
+    let h1 = k1.bswap();
+    let j1 = k1.reverse_bits();
+    let q1 = id_i8(k1).rotl(id_u32c(1));
+    io.print(f"i8 {k1}: rotl 1 {f1} {q1} rotr 1 {g1} bswap {h1} reverse_bits {j1}\n");
+    let k2: u16 = 4660;
+    let f2 = k2.rotl(4);
+    let g2 = k2.rotr(4);
+    let h2 = k2.bswap();
+    let j2 = k2.reverse_bits();
+    let q2 = id_u16(k2).rotl(id_u32c(4));
+    io.print(f"u16 {k2}: rotl 4 {f2} {q2} rotr 4 {g2} bswap {h2} reverse_bits {j2}\n");
+    let k3: i16 = (-32767);
+    let f3 = k3.rotl(15);
+    let g3 = k3.rotr(15);
+    let h3 = k3.bswap();
+    let j3 = k3.reverse_bits();
+    let q3 = id_i16(k3).rotl(id_u32c(15));
+    io.print(f"i16 {k3}: rotl 15 {f3} {q3} rotr 15 {g3} bswap {h3} reverse_bits {j3}\n");
+    let k4: u32 = 305419896;
+    let f4 = k4.rotl(8);
+    let g4 = k4.rotr(8);
+    let h4 = k4.bswap();
+    let j4 = k4.reverse_bits();
+    let q4 = id_u32(k4).rotl(id_u32c(8));
+    io.print(f"u32 {k4}: rotl 8 {f4} {q4} rotr 8 {g4} bswap {h4} reverse_bits {j4}\n");
+    let k5: i32 = (-2147483648);
+    let f5 = k5.rotl(1);
+    let g5 = k5.rotr(1);
+    let h5 = k5.bswap();
+    let j5 = k5.reverse_bits();
+    let q5 = id_i32(k5).rotl(id_u32c(1));
+    io.print(f"i32 {k5}: rotl 1 {f5} {q5} rotr 1 {g5} bswap {h5} reverse_bits {j5}\n");
+    let k6: u64 = 81985529216486895;
+    let f6 = k6.rotl(12);
+    let g6 = k6.rotr(12);
+    let h6 = k6.bswap();
+    let j6 = k6.reverse_bits();
+    let q6 = id_u64(k6).rotl(id_u32c(12));
+    io.print(f"u64 {k6}: rotl 12 {f6} {q6} rotr 12 {g6} bswap {h6} reverse_bits {j6}\n");
+    let k7: i64 = (-9223372036854775808);
+    let f7 = k7.rotl(63);
+    let g7 = k7.rotr(63);
+    let h7 = k7.bswap();
+    let j7 = k7.reverse_bits();
+    let q7 = id_i64(k7).rotl(id_u32c(63));
+    io.print(f"i64 {k7}: rotl 63 {f7} {q7} rotr 63 {g7} bswap {h7} reverse_bits {j7}\n");
+    io.print("ok\n");
+    return 0;
+}

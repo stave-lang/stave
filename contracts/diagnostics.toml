@@ -718,7 +718,7 @@ fix = { description = "end every path of the `else` block with `return`, `break`
 code = "E0208"
 severity = "error"
 area = "types"
-rule = "no method or field `<name>` on type `<T>`; a tuple step `.N` names an element only when N is one to nine ASCII decimal digits (leading zeros allowed: `t.01` is `t.1`) whose value is below the element count; a suffix, radix prefix, `_`, or 10 or more digits names none; case `scalar-order`: `max` or `min` on an int or float, the base text with a `help` that writes the comparison; case `dependency`: only a trait impl of a package that takes no part in the call (not the calling package, `std`, a direct dependency, or the package of the receiver type at that level, of `T` for `&T` and `&mut T`) has the method, and the fix names the package to add; case `missing-field`: a struct literal without a field; case `pattern-missing-field`: a struct or struct-like variant pattern that does not name every field (`f: _` ignores one), by value or through a reference, at the type name; not reported with a misspelled field of the same pattern; case `reserved`: a type-relative name reserved for a built-in stage0 does not compile (`TxN.load_first_fault`)"
+rule = "no method or field `<name>` on type `<T>`; a tuple step `.N` names an element only when N is one to nine ASCII decimal digits (leading zeros allowed: `t.01` is `t.1`) whose value is below the element count; a suffix, radix prefix, `_`, or 10 or more digits names none; case `scalar-order`: `max` or `min` on `f16` or `bf16`, the base text with a `help` that writes the comparison; case `dependency`: only a trait impl of a package that takes no part in the call (not the calling package, `std`, a direct dependency, or the package of the receiver type at that level, of `T` for `&T` and `&mut T`) has the method, and the fix names the package to add; case `missing-field`: a struct literal without a field; case `pattern-missing-field`: a struct or struct-like variant pattern that does not name every field (`f: _` ignores one), by value or through a reference, at the type name; not reported with a misspelled field of the same pattern; case `reserved`: a type-relative name reserved for a built-in stage0 does not compile (`TxN.load_first_fault`)"
 holes = { name = "name", type = "type", missing = "pattern", added = "pattern", mask = "type", callee = "path", signature = "source", cmp = "text-literal", package = "name" }
 choices = { cmp = [">", "<"] }
 message = "no method or field `{name}` on type `{type}`"
@@ -727,7 +727,7 @@ fix = { description = "correct the spelling, or convert the value to a type that
 help = "`{callee}` is declared `{signature}`"
 
 [diag.cases.scalar-order]
-help = "scalars have no `{name}`: write `if a {cmp} b then a else b`, in parentheses where it is an operand"
+help = "`{type}` has no `{name}`: write `if a {cmp} b then a else b`, in parentheses where it is an operand"
 
 [diag.cases.dependency]
 message = "no method `{name}` on type `{type}` here: package `{package}` supplies one, but it is no direct dependency of this package"
@@ -1099,7 +1099,7 @@ fix = { description = "give `{name}` an owned type, or store a raw pointer (`*co
 code = "E0414"
 severity = "error"
 area = "kinds"
-rule = "generic parameter instantiated with a view without the `T: view` bound: at every use of a generic fn, method, impl, or type (a call, a fn item used as a value, an operator, a trait method's own params); an impl whose param has no `view` bound does not apply to a view; a trait bound of the param (other than `Flat` and `Frozen`) the view breaks is reported instead (E0901 case `view`), at an alias's own params too; case `container`: the param is of a struct or enum of the built-in packages; case `container-impl`: of an impl of one (that impl refuses the view, whatever the type takes); case `drop`: an `impl Drop` whose param has no `view` bound at a place where its type takes one (a destructor runs for every instance of its type)"
+rule = "generic parameter instantiated with a view without the `T: view` bound: at every use of a generic fn, method, impl, or type (a call, a fn item used as a value, an operator, a trait method's own params); an impl whose param has no `view` bound does not apply to a view; a trait bound of the param (other than `Flat` and `Frozen`) the view breaks is reported instead (E0901 case `view`), at an alias's own params too; case `container`: the param is of a struct or enum of the built-in packages; case `container-impl`: of an impl in the built-in packages of one (that impl refuses the view, whatever the type takes); case `impl`: of an impl outside the built-in packages of a struct or enum (the impl's own param needs the bound); case `drop`: an `impl Drop` whose param has no `view` bound at a place where its type takes one (a destructor runs for every instance of its type)"
 holes = { param = "name", type = "type", generic = "path" }
 message = "`{type}` is a view, but parameter `{param}` of `{generic}` has no `view` bound"
 labels = [{ at = "primary", text = "view type argument" }, { at = "param", text = "`{param}` declared here" }]
@@ -1114,6 +1114,11 @@ fix = { description = "keep `{type}` in a local or in a container whose paramete
 message = "`{type}` is a view, and the impl of `{generic}` used here does not accept views: its parameter `{param}` has no `view` bound"
 labels = [{ at = "primary", text = "view type argument" }, { at = "param", text = "`{param}` declared here" }]
 fix = { description = "pass an owned type for `{param}`: this impl of `{generic}` applies to no view" }
+
+[diag.cases.impl]
+message = "`{type}` is a view, but parameter `{param}` of the impl of `{generic}` used here has no `view` bound"
+labels = [{ at = "primary", text = "view type argument" }, { at = "param", text = "`{param}` declared here" }]
+fix = { description = "add the bound `{param}: view` to this impl of `{generic}`, or pass an owned type" }
 
 [diag.cases.drop]
 message = "`impl Drop for {type}` does not cover views: `{generic}` takes a view there, but parameter `{param}` of the impl has no `view` bound"
@@ -2248,6 +2253,16 @@ fix = { description = "instantiate with a sized type argument" }
 message = "the values `{fn}` holds take {bytes} bytes together, more than 704,643,072"
 labels = [{ at = "primary", text = "too large a stack frame" }]
 fix = { description = "split the fn, or keep large values in a heap buffer (`vec.Vec`)" }
+
+[[diag]]
+code = "E0912"
+severity = "warning"
+area = "generics"
+rule = "warning: a method of a trait impl that method-call syntax never reaches: the impl's self type (behind its references) has a built-in method of that name, which method lookup takes before every trait method, so `x.name(..)` calls the built-in; the trait method stays callable qualified (`Trait.name(x, ..)`) and through a bound; not reported for an impl whose self type is a generic param"
+holes = { name = "name", trait = "path", tname = "name", type = "type" }
+message = "`{type}` has a built-in `{name}`: a method call `x.{name}(..)` never calls `{trait}.{name}`"
+labels = [{ at = "primary", text = "reached only qualified or through a bound" }]
+fix = { description = "rename `{name}` in `{trait}`, or call it qualified: `{tname}.{name}(x, ..)` (through the module that declares `{tname}` elsewhere)" }
 
 [[diag]]
 code = "E1001"

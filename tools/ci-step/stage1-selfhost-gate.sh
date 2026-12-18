@@ -19,7 +19,8 @@
 # Env:
 #   STAVE_GOLDEN=off|write|check|measure  check (default) checks stage1 outputs against
 #     tests/golden/selfhost/ without running stage0; off compares against stage0; write|measure
-#     record/measure stage1's outputs under tests/golden/selfhost/ without running stage0.
+#     record/measure stage1's outputs under tests/golden/selfhost/ without running stage0. The
+#     spot dump hashes (dumps.sha) go to the manifest dir (golden-lib.sh) in every non-off mode.
 #   STAVE_STAGE1_BIN=PATH                 pre-built stage1 binary used as stage1_0 (skips stage0
 #     build when STAVE_GOLDEN is non-off).
 set -eu
@@ -146,7 +147,8 @@ fi
 run_s1 "$S1_DBG" check "$e0108_src"
 
 # Compare compiled executable output and `--dump=mir,flow,borrow,lir,ir,opt,diags` against stage0
-# (or against human expectations + tests/golden/selfhost/ when STAVE_GOLDEN != off).
+# (or against human expectations + tests/golden/selfhost/ when STAVE_GOLDEN != off, the dumps
+# hashed into the manifest dir).
 fail=0
 if [ "$STAVE_GOLDEN" != off ]; then
   golden_manifest_init "$OUT/spot/dumps.tmp"

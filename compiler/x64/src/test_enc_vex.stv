@@ -67,6 +67,9 @@ fn sample(t: &mut vec.Vec<u8>) {
     sample_line(t, "vex_gather gatherdpd y1 rax x2 4 0 y3 => c4e2e5920c90 f:7");
     sample_line(t, "vex_gather pgatherqq y15 - y7 8 256 y0 => c462fd913cfd00010000 f:7");
     sample_line(t, "popcnt w r10 m:r13:-:1:0 => 66f3450fb85500");
+    sample_line(t, "tzcnt q rax rcx => f3480fbcc1 f:10");
+    sample_line(t, "lzcnt d r10 m:r13:-:1:0 => f3450fbd5500 f:10");
+    sample_line(t, "tzcnt w rax rcx => !invalid operands: tzcnt / lzcnt need a 32- or 64-bit operand");
     sample_line(t, "pext q rcx r15 rdx => c4e282f5ca f:10");
     sample_line(t, "prefetch nta m:-:r9:8:16 => 420f1804cd10000000");
     sample_line(t, "vzeroupper ; vzeroall ; sfence => c5f877c5fc770faef8 f:3");
@@ -248,6 +251,8 @@ impl test_enc_scalar.Steps for VexSteps {
             return Option.Some(Result.Ok(()));
         }
         if p.is(0, "popcnt") { return Option.Some(a.popcnt(p.size(1), p.gpr(2), p.rm(3))); }
+        if p.is(0, "tzcnt") { return Option.Some(a.tzcnt(p.size(1), p.gpr(2), p.rm(3))); }
+        if p.is(0, "lzcnt") { return Option.Some(a.lzcnt(p.size(1), p.gpr(2), p.rm(3))); }
         if p.is(0, "vex_bin") {
             let o = vbin(p, 1);
             if wide(p, 2) { return Option.Some(a.vex_bin(o, ymm(p, 2), ymm(p, 3), vrm(p, 4))); }

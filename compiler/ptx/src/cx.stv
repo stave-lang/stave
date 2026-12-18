@@ -65,6 +65,9 @@ pub view struct Cx {
     pub has_mixed: bool,
     pub str_used: vec.Vec<bool>,
     pub walk: layout.MaskWalk,
+    // While a checked op (`checked_add` ..) is lowered: the predicate register its overflow tests
+    // are or-ed into in place of a branch to the failure stub; NONE otherwise.
+    pub ovf_acc: u32,
 }
 
 impl Cx {
@@ -1831,6 +1834,161 @@ impl Cx {
         self.emit_reg(regs.PRED, p_neg);
         self.end();
         self.ptx_selp(rc, d, sat, d, p_ov);
+    }
+
+    // `op rc d, a[, b]` on registers of one class (`b` NONE: no second operand).
+    fn ins_rr(&mut self, mn: &str, rc: u8, d: u32, a: u32, b: u32) {
+        self.op(mn);
+        self.emit_reg(rc, d);
+        self.sep();
+        self.emit_reg(rc, a);
+        if b != NONE {
+            self.sep();
+            self.emit_reg(rc, b);
+        }
+        self.end();
+    }
+
+    // `op.b32 d, a, imm`.
+    fn ins_ri32(&mut self, mn: &str, d: u32, a: u32, imm: u64) {
+        self.op(mn);
+        self.emit_reg(regs.B32, d);
+        self.sep();
+        self.emit_reg(regs.B32, a);
+        self.sep();
+        push_int(&mut self.out, vtypes.Cls.{ k: vtypes.K_INT, bits: 32, signed: false, fmt: 0 }, imm);
+        self.end();
+    }
+
+    // `prmt.b32 d, a, a, sel`: byte k of d is byte sel[4k+3..4k] of a.
+    fn prmt_reg(&mut self, d: u32, a: u32, sel: u64) {
+        self.op("prmt.b32 ");
+        self.emit_reg(regs.B32, d);
+        self.sep();
+        self.emit_reg(regs.B32, a);
+        self.sep();
+        self.emit_reg(regs.B32, a);
+        self.sep();
+        push_int(&mut self.out, vtypes.Cls.{ k: vtypes.K_INT, bits: 32, signed: false, fmt: 0 }, sel);
+        self.end();
+    }
+
+    // The zero-extended 32-bit value of 8- or 16-bit int register sr (class B16).
+    fn widen_b16(&mut self, bits: u32, sr: u32) -> u32 {
+        let w = self.r.fresh(regs.B32);
+        self.op("cvt.u32.u16 ");
+        self.emit_reg(regs.B32, w);
+        self.sep();
+        self.emit_reg(regs.B16, sr);
+        self.end();
+        if bits == 8 { self.ins_ri32("and.b32 ", w, w, 255); }
+        return w;
+    }
+
+    // d = `rotl` (kind 0) / `rotr` (1) of sr by nr modulo the width, `bswap` (2), or
+    // `reverse_bits` (3) of int register sr of class c, rc (nr: the count, of the same class, for
+    // the rotates). 32 bits: `shf.wrap`, `prmt`, `brev`; 8 and 16 bits run in 32 (a rotated value
+    // repeated across them first); 64 bits: two shifts, two `prmt` halves, `brev.b64`.
+    pub fn bits_reg(&mut self, kind: u8, c: vtypes.Cls, rc: u8, d: u32, sr: u32, nr: u32) {
+        let bits = c.bits;
+        if bits == 64 {
+            if kind == 3 {
+                self.ins_rr("brev.b64 ", regs.B64, d, sr, NONE);
+                return;
+            }
+            if kind == 2 {
+                let lo = self.r.fresh(regs.B32);
+                let hi = self.r.fresh(regs.B32);
+                self.op("mov.b64 {");
+                self.emit_reg(regs.B32, lo);
+                self.sep();
+                self.emit_reg(regs.B32, hi);
+                bytes.push_str(&mut self.out, "}, ");
+                self.emit_reg(regs.B64, sr);
+                self.end();
+                let lo2 = self.r.fresh(regs.B32);
+                let hi2 = self.r.fresh(regs.B32);
+                self.prmt_reg(lo2, hi, 0x0123);
+                self.prmt_reg(hi2, lo, 0x0123);
+                self.op("mov.b64 ");
+                self.emit_reg(regs.B64, d);
+                bytes.push_str(&mut self.out, ", {");
+                self.emit_reg(regs.B32, lo2);
+                self.sep();
+                self.emit_reg(regs.B32, hi2);
+                self.out.push(125);
+                self.end();
+                return;
+            }
+            let n = self.r.fresh(regs.B32);
+            self.op("cvt.u32.u64 ");
+            self.emit_reg(regs.B32, n);
+            self.sep();
+            self.emit_reg(regs.B64, nr);
+            self.end();
+            self.ins_ri32("and.b32 ", n, n, 63);
+            // the other shift is by 64 - n; PTX clamps a shift by 64 to all zeros
+            let k64 = self.r.fresh(regs.B32);
+            self.op("mov.u32 ");
+            self.emit_reg(regs.B32, k64);
+            bytes.push_str(&mut self.out, ", 64");
+            self.end();
+            let m = self.r.fresh(regs.B32);
+            self.ins_rr("sub.u32 ", regs.B32, m, k64, n);
+            let t1 = self.r.fresh(regs.B64);
+            let t2 = self.r.fresh(regs.B64);
+            let nl = if kind == 0 then n else m;
+            let nr2 = if kind == 0 then m else n;
+            for side in 0..2u32 {
+                self.op(if side == 0 then "shl.b64 " else "shr.b64 ");
+                self.emit_reg(regs.B64, if side == 0 then t1 else t2);
+                self.sep();
+                self.emit_reg(regs.B64, sr);
+                self.sep();
+                self.emit_reg(regs.B32, if side == 0 then nl else nr2);
+                self.end();
+            }
+            self.ins_rr("or.b64 ", regs.B64, d, t1, t2);
+            return;
+        }
+        if bits == 8 && kind == 2 {
+            self.ins_rr("mov.b16 ", regs.B16, d, sr, NONE);
+            return;
+        }
+        let narrow = bits < 32;
+        let w = if narrow then self.widen_b16(bits, sr) else sr;
+        let r = if narrow then self.r.fresh(regs.B32) else d;
+        if kind == 0 || kind == 1 {
+            let n = if narrow then self.widen_b16(16, nr) else nr;
+            let mut x = w;
+            if narrow {
+                x = self.r.fresh(regs.B32);
+                self.ins_ri32("mul.lo.u32 ", x, w, if bits == 8 then 0x0101_0101u64 else 0x0001_0001u64);
+            }
+            self.op(if kind == 0 then "shf.l.wrap.b32 " else "shf.r.wrap.b32 ");
+            self.emit_reg(regs.B32, r);
+            self.sep();
+            self.emit_reg(regs.B32, x);
+            self.sep();
+            self.emit_reg(regs.B32, x);
+            self.sep();
+            self.emit_reg(regs.B32, n);
+            self.end();
+        } else if kind == 2 {
+            self.prmt_reg(r, w, if bits == 16 then 0x0001u64 else 0x0123u64);
+        } else {
+            self.ins_rr("brev.b32 ", regs.B32, r, w, NONE);
+            if narrow { self.ins_ri32("shr.u32 ", r, r, (32 - bits) as u64); }
+        }
+        if narrow {
+            self.op("cvt.u16.u32 ");
+            self.emit_reg(regs.B16, d);
+            self.sep();
+            self.emit_reg(regs.B32, r);
+            self.end();
+            self.renorm(c, d);
+        }
+        let _ = rc;
     }
 
     pub fn bitcount_reg(&mut self, op_kind: u8, c: vtypes.Cls, rc: u8, d: u32, sr: u32) {

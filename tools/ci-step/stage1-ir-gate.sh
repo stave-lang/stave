@@ -46,8 +46,9 @@
 # first, so the other roots run beside it. Each shard runs all the optimizer goldens and command
 # line cases, and its own STAVE_IR_MUTANTS mutants.
 # Env:
-#   STAVE_GOLDEN=off|write|check|measure  check (default) compares against tests/golden/ir/;
-#     off compares against stage0.
+#   STAVE_GOLDEN=off|write|check|measure  check (default) compares the mutant verdicts against
+#     tests/golden/ir/; the round trip hashes (roundtrip*.sha) go to the manifest dir
+#     (golden-lib.sh); off compares against stage0.
 #   STAVE_STAGE1_BIN=PATH                 pre-built stage1 binary (skips stage0/stage1 build
 #     when STAVE_GOLDEN is non-off).
 #   tools/ci-step/run.sh stage1-ir-gate [K/N]
@@ -304,9 +305,8 @@ EOF
 echo "stage1-ir-gate: opt command line $cliok / $clicases cases exit and report as cli.md says"
 
 LIST="$OUT/roots.txt"
-{
-  corpus_roots "$OUT"
-} | awk -v k="$K" -v n="$N" -v heavy="$ROOT/compiler" -v hw=250 '
+corpus_roots "$OUT" > "$OUT/roots-all.txt"
+awk -v k="$K" -v n="$N" -v heavy="$ROOT/compiler" -v hw=250 '
   { root[NR] = $0; if ($0 == heavy) h = NR }
   END {
     for (i = 1; i <= n; i++) load[i] = 0
@@ -320,7 +320,7 @@ LIST="$OUT/roots.txt"
       load[b] += (r == h) ? hw : 1
       if (b == k) print r, root[r]
     }
-  }' > "$LIST"
+  }' "$OUT/roots-all.txt" > "$LIST"
 
 # the later stages find their inputs below w/: nothing of an earlier run may be left there
 rm -rf "$OUT/w"
@@ -373,7 +373,14 @@ if [ "$STAVE_GOLDEN" != off ]; then
     [ -n "$key" ] || continue
     golden_manifest_add "$OUT/roundtrip.tmp" "$key" "$file" || fail=1
   done < "$OUT/roundtrip.list"
-  golden_manifest_finish ir "$RT_MANIFEST" "$OUT/roundtrip.tmp" || fail=1
+  # The key set (ROOT/TARGET-MODE/DUMP) is one golden for all shards, a line per root: a text that
+  # turns EMPTY or is no longer written drops its key. A shard checks the lines of its own roots,
+  # so adding a root moves no line between files.
+  awk -v root="$ROOT/" '{ if (index($0, root) == 1) $0 = substr($0, length(root) + 1); print $0 "/" }' \
+    "$OUT/roots-all.txt" > "$OUT/keys-all.txt"
+  cut -d' ' -f2- "$LIST" | awk -v root="$ROOT/" '{ if (index($0, root) == 1) $0 = substr($0, length(root) + 1); print $0 "/" }' \
+    > "$OUT/keys-part.txt"
+  golden_manifest_finish ir "$RT_MANIFEST" "$OUT/roundtrip.tmp" roundtrip.keys 2 "$OUT/keys-part.txt" "$OUT/keys-all.txt" || fail=1
 fi
 
 # Lowered -> checked (`stage1 ir elide`): on every non-empty `lir.txt` of the round trip that has

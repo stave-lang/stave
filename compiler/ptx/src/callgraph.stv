@@ -1,37 +1,48 @@
 // The call graph of whole-program PTX text. The host shim weighs it with the frame sizes of the
-// JIT-compiled code to get the hardware stack bound, so it is read from the text the driver
+// JIT-compiled code to get the hardware stack bound. The functions, the direct calls, the calls
+// through a register, and the functions whose address is taken are read from the text the driver
 // compiles: every call the back end emits is in it, whichever part of the back end emitted it.
+// Which functions a call through a register reaches comes from the IR's fn types
+// (`value_types`): one PTX signature serves fn types the program keeps apart, such as
+// `fn(u64) -> u64` and `fn(usize) -> usize`.
 //
-// Nodes: each function the text defines (`.func` or `.entry` with a body), then one node per
-// signature shape of an address-taken function. A function is address-taken when its name
-// appears anywhere but in a definition or declaration header or as the target of a direct
-// `call`. Edges: a direct `call` goes to its target; a `call` through a register goes to the
-// shape node of its `.callprototype`, or to every shape node when that prototype is not declared
-// in the calling function or no address-taken function has its shape (PTX accepts ABI-equal
-// spellings such as `.b64` for `.u64`, so the text may differ from the callee's); a shape node
-// goes to each address-taken function of its shape.
+// Nodes: each function the text defines (`.func` or `.entry` with a body), then one hub per fn
+// type of a call through a fn value, then one hub for calls whose type is not known. A function
+// is address-taken when its name appears anywhere but in a definition or declaration header or as
+// the target of a direct `call`. Edges: a direct `call` goes to its target. A function with a
+// call through a register goes to the hub of each fn type the IR gives its fn-value calls, or to
+// the unknown hub when the IR does not give a fn type to each of them. A hub goes to each
+// address-taken function that the IR makes into a fn value it can call (`be.stack.made_at`, with
+// or without the environment parameter); the unknown hub goes to every address-taken function,
+// and so does every hub to an address-taken function the IR makes no fn value of.
 //
-// An entry stub (`__stave_main`) is in no shape group: the runtime takes its address and calls it
-// in the same function, so each function that names it in its body has an edge to it. Grouping it
-// by shape would join every caller of that common shape to `main` in one false cycle. Named
-// outside function bodies as well, it is also grouped like any other function.
-//
-// A shape is a signature's return list and parameter list with names and white space removed.
+// An entry stub (`__stave_main`) is in no hub: the runtime takes its address and calls it in the
+// same function, so each function that names it in its body has an edge to it. Putting it in a
+// hub would join every caller of that fn type and `main` in one false cycle. A function that
+// names the stub but has no call through a register passes the address on; the stub is then
+// address-taken like any other function, as it is when named outside function bodies.
 //
 // The result is the strongly connected components, callee first: every edge between two
 // components goes to the one with the smaller number. Each component lists the names of its
-// functions; a component of shape nodes only lists none. A component of two or more functions
-// also lists its internal edges between functions, an edge through one of its shape nodes
-// included, and lists first the functions a call from another component reaches, so that a path
-// through it can be weighed without counting functions it never holds at once.
+// functions; a component of hubs only lists none. A component of two or more functions also lists
+// its hubs, after its functions and with empty names, and its internal edges between those nodes.
+// It lists first the functions a call from another component reaches, directly or through one of
+// its hubs, so that a path through it can be weighed without counting functions it never holds at
+// once.
+import cx;
+import be.stack;
 import ir.bytes;
 import ir.form;
+import ir.generated.ir_text_terminals;
+import ir.model;
+import ir.types;
 import prims.col;
 import prims.hindex;
 import prims.perm;
 import prims.ragged;
 import prims.scan;
 import prims.scc_condense;
+import prims.search;
 import prims.sort;
 import std.idx;
 import std.mem;
@@ -40,7 +51,7 @@ import std.vec;
 const NONE: u32 = idx.NONE;
 
 pub struct CallGraph {
-    // The function names of each component, component by component.
+    // The function names of each component, component by component; a hub's name is empty.
     pub names: ragged.Ragged<u8>,
     // Per component: the end of its names in `names` and of its callees in `callees`.
     pub name_end: vec.Vec<u32>,
@@ -50,6 +61,8 @@ pub struct CallGraph {
     // Per component: how many of its first names a call stack can enter it at, through a call
     // from another component; 0: any.
     pub entries: vec.Vec<u32>,
+    // Per component: how many of its last names are hubs.
+    pub hubs: vec.Vec<u32>,
     // Per component: the end of its internal edges in `links`, two words each (caller, callee:
     // indices into `names`, both of the component), ordered and without repeats.
     pub link_end: vec.Vec<u32>,
@@ -79,16 +92,126 @@ impl CallGraph {
         return &self.callees.as_slice()[lo..self.callee_end.as_slice()[k] as usize];
     }
 
-    // The component whose names include `name`, else `NONE`.
+    // The component whose function names include `name`, else `NONE`.
     pub fn component_of(&self, name: &[u8]) -> u32 {
         for k in 0..self.components() {
             let (lo, hi) = self.name_range(k);
-            for i in lo..hi {
+            for i in lo..hi - self.hubs.as_slice()[k] as usize {
                 if self.names.row(i).eq(name) { return k as% u32; }
             }
         }
         return NONE;
     }
+}
+
+// The fn types of the calls through fn values, from the IR, by PTX function name. A key is an IR
+// fn type id.
+pub struct ValueTypes {
+    // The functions whose calls through a fn value all have a fn type, with those types, sorted.
+    pub callers: ragged.Ragged<u8>,
+    pub caller_keys: ragged.Ragged<u32>,
+    // The functions the IR makes into fn values (a fn's own name and its thunk's), with the keys
+    // of the calls that can reach them, sorted.
+    pub targets: ragged.Ragged<u8>,
+    pub target_keys: ragged.Ragged<u32>,
+}
+
+impl ValueTypes {
+    pub fn new() -> ValueTypes {
+        return ValueTypes.{ callers: ragged.Ragged::<u8>.new(), caller_keys: ragged.Ragged::<u32>.new(), targets: ragged.Ragged::<u8>.new(), target_keys: ragged.Ragged::<u32>.new() };
+    }
+}
+
+// Marks fn `g` made into a fn value when operand `o` names it.
+fn mark_made(m: &model.Module, o: usize, made: &mut [bool]) {
+    if m.opnd_kind.as_slice()[o] != model.O_FUNC { return; }
+    let g = m.opnd_id.as_slice()[o] as usize;
+    if g < made.len() { made[g] = true; }
+}
+
+// `xs` sorted, each once.
+fn sorted_set(xs: &[u32]) -> vec.Vec<u32> {
+    let order = sort.sort_perm(xs);
+    let mut out = vec.Vec::<u32>.with_capacity(xs.len());
+    for k in 0..order.len() {
+        let x = xs[order.as_slice()[k] as usize];
+        if out.len() == 0 || out.as_slice()[out.len() - 1] != x { out.push(x); }
+    }
+    return out;
+}
+
+// The fn types of module `m`'s calls through fn values, and the fns each can reach. A fn whose
+// call goes through a value of no fn type is no caller here.
+pub fn value_types(m: &model.Module) -> ValueTypes {
+    let nf = m.fns();
+    let mut vt = ValueTypes.new();
+    let mut made = col.filled(nf, false);
+    let mut all = vec.Vec::<u32>.new();
+    let mut row = vec.Vec::<u32>.new();
+    let mut name = vec.Vec::<u8>.new();
+    for f in 0..nf {
+        if !m.has_body(f) { continue; }
+        row.clear();
+        let mut typed = true;
+        let vlo = m.fn_val_lo.as_slice()[f] as usize;
+        let blo = m.fn_blk_lo.as_slice()[f] as usize;
+        for b in blo..blo + m.fn_blk_n.as_slice()[f] as usize {
+            let il = m.blk_ins_lo.as_slice()[b] as usize;
+            for i in il..il + m.blk_ins_n.as_slice()[b] as usize {
+                let op = m.ins_op.as_slice()[i];
+                let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+                let on = m.ins_opnd_n.as_slice()[i] as usize;
+                let call = op == ir_text_terminals.IR_T_KW_CALL || op == ir_text_terminals.IR_T_CALL_DOT_IND;
+                for o in ol..ol + on {
+                    if !call || o > ol { mark_made(m, o, made.as_mut_slice()); }
+                }
+                if op != ir_text_terminals.IR_T_CALL_DOT_IND || on == 0 || m.opnd_kind.as_slice()[ol] == model.O_FUNC { continue; }
+                let mut t = NONE;
+                if m.opnd_kind.as_slice()[ol] == model.O_VALUE { t = m.val_ty.as_slice()[vlo + m.opnd_id.as_slice()[ol] as usize]; }
+                if t != NONE && m.types.tag_of(t) == types.TK_FN {
+                    row.push(t);
+                } else {
+                    typed = false;
+                }
+            }
+            let top = m.blk_topnd.as_slice()[b];
+            if top != NONE { mark_made(m, top as usize, made.as_mut_slice()); }
+            let tl = m.blk_tgt_lo.as_slice()[b] as usize;
+            for t in tl..tl + m.blk_tgt_n.as_slice()[b] as usize {
+                let ol = m.tgt_opnd_lo.as_slice()[t] as usize;
+                for o in ol..ol + m.tgt_opnd_n.as_slice()[t] as usize {
+                    mark_made(m, o, made.as_mut_slice());
+                }
+            }
+        }
+        if row.len() == 0 || !typed { continue; }
+        let keys = sorted_set(row.as_slice());
+        name.clear();
+        cx.push_name(m, f, &mut name);
+        vt.callers.push_row(name.as_slice());
+        vt.caller_keys.push_row(keys.as_slice());
+        all.extend_from_slice(keys.as_slice());
+    }
+    let ks = sorted_set(all.as_slice());
+    // the name of a fn's thunk, for each fn made into a value
+    let thunked = col.filled(nf, true);
+    for g in 0..nf {
+        if !made.as_slice()[g] || !m.has_body(g) { continue; }
+        row.clear();
+        for k in 0..ks.len() {
+            let t = ks.as_slice()[k];
+            if stack.made_at(m, g, false, t) || stack.made_at(m, g, true, t) { row.push(t); }
+        }
+        name.clear();
+        cx.push_name(m, g, &mut name);
+        vt.targets.push_row(name.as_slice());
+        vt.target_keys.push_row(row.as_slice());
+        name.clear();
+        cx.push_fn_val_name(m, thunked.as_slice(), g as% u32, &mut name);
+        vt.targets.push_row(name.as_slice());
+        vt.target_keys.push_row(row.as_slice());
+    }
+    return vt;
 }
 
 fn is_id_start(c: u8) -> bool {
@@ -144,26 +267,6 @@ fn group_end(s: &[u8], at: usize) -> usize {
     return s.len();
 }
 
-// Appends group text `g` without identifiers and white space.
-fn push_shape(g: &[u8], out: &mut vec.Vec<u8>) {
-    let mut i: usize = 0;
-    while i < g.len() {
-        if id_starts(g, i) {
-            i = id_end(g, i);
-            continue;
-        }
-        if !is_space(g[i]) { out.push(g[i]); }
-        i = i + 1;
-    }
-}
-
-// The shape of the return group `s[r0..r1]` (empty when absent) and parameter group `s[p0..p1]`.
-fn shape_of(s: &[u8], r0: usize, r1: usize, p0: usize, p1: usize, out: &mut vec.Vec<u8>) {
-    push_shape(&s[r0..r1], out);
-    out.push(124);
-    push_shape(&s[p0..p1], out);
-}
-
 // The first position of word `w` in `s` at the start of `s` or after white space, and not followed
 // by an identifier byte; else `s.len()`.
 fn find_word(s: &[u8], w: &str) -> usize {
@@ -179,8 +282,8 @@ fn find_word(s: &[u8], w: &str) -> usize {
 }
 
 // A function header `head` (`[.visible] .func [(rets)] name(params)` or `.entry name(params)`):
-// the name's range and the shape. None when `head` is no function header.
-fn parse_header(head: &[u8], shape: &mut vec.Vec<u8>) -> Option<(usize, usize)> {
+// the name's range. None when `head` is no function header.
+fn parse_header(head: &[u8]) -> Option<(usize, usize)> {
     let mut at = find_word(head, ".func");
     let mut kw: usize = 5;
     if at == head.len() {
@@ -189,26 +292,9 @@ fn parse_header(head: &[u8], shape: &mut vec.Vec<u8>) -> Option<(usize, usize)> 
     }
     if at == head.len() { return Option.None; }
     let mut i = skip_space(head, at + kw);
-    let mut r0 = i;
-    let mut r1 = i;
-    if i < head.len() && head[i] == 40 {
-        let e = group_end(head, i);
-        r0 = i + 1;
-        r1 = if e > r0 then e - 1 else r0;
-        i = skip_space(head, e);
-    }
+    if i < head.len() && head[i] == 40 { i = skip_space(head, group_end(head, i)); }
     if i >= head.len() || !is_id_start(head[i]) { return Option.None; }
-    let n0 = i;
-    let n1 = id_end(head, i);
-    let mut p0 = skip_space(head, n1);
-    let mut p1 = p0;
-    if p0 < head.len() && head[p0] == 40 {
-        let e = group_end(head, p0);
-        p0 = p0 + 1;
-        p1 = if e > p0 then e - 1 else p0;
-    }
-    shape_of(head, r0, r1, p0, p1, shape);
-    return Option.Some((n0, n1));
+    return Option.Some((i, id_end(head, i)));
 }
 
 // The end (past the `}`) of the brace block that opens at `s[at]`.
@@ -227,49 +313,49 @@ fn block_end(s: &[u8], at: usize) -> usize {
     return s.len();
 }
 
-// Defined functions: names, shapes, and body ranges; plus the top-level text outside headers.
+// The row of `names` equal to `s`, else `NONE`; `ix` indexes the rows by `form.hash_bytes`.
+fn find_row(names: &ragged.Ragged<u8>, ix: &hindex.HashIndex, s: &[u8]) -> u32 {
+    let h = form.hash_bytes(s);
+    let mut id = ix.probe(h);
+    while id != NONE {
+        if names.row(id as usize).eq(s) { return id; }
+        id = ix.probe_after(h, id);
+    }
+    return NONE;
+}
+
+// The index of `names` by `form.hash_bytes`.
+fn name_index(names: &ragged.Ragged<u8>) -> hindex.HashIndex {
+    let mut hs = vec.Vec::<u64>.with_capacity(names.rows());
+    for i in 0..names.rows() {
+        hs.push(form.hash_bytes(names.row(i)));
+    }
+    return hindex.HashIndex.build(hs.as_slice());
+}
+
+// Defined functions: names and body ranges; plus the top-level text outside headers.
 struct Defs {
     names: ragged.Ragged<u8>,
-    shapes: ragged.Ragged<u8>,
     body_lo: vec.Vec<u32>,
     body_hi: vec.Vec<u32>,
     other_lo: vec.Vec<u32>,
     other_hi: vec.Vec<u32>,
     by_name: hindex.HashIndex,
-    by_shape: hindex.HashIndex,
 }
 
 impl Defs {
     // The function named `s`, else `NONE`.
     fn find(&self, s: &[u8]) -> u32 {
-        let mut id = self.by_name.probe(form.hash_bytes(s));
-        while id != NONE {
-            if self.names.row(id as usize).eq(s) { return id; }
-            id = self.by_name.probe_after(form.hash_bytes(s), id);
-        }
-        return NONE;
-    }
-
-    // The lowest function whose shape is `s`, else `NONE`.
-    fn first_of_shape(&self, s: &[u8]) -> u32 {
-        let h = form.hash_bytes(s);
-        let mut id = self.by_shape.probe(h);
-        while id != NONE {
-            if self.shapes.row(id as usize).eq(s) { return id; }
-            id = self.by_shape.probe_after(h, id);
-        }
-        return NONE;
+        return find_row(&self.names, &self.by_name, s);
     }
 }
 
 fn scan_defs(t: &[u8]) -> Defs {
     let mut names = ragged.Ragged::<u8>.new();
-    let mut shapes = ragged.Ragged::<u8>.new();
     let mut body_lo = vec.Vec::<u32>.new();
     let mut body_hi = vec.Vec::<u32>.new();
     let mut other_lo = vec.Vec::<u32>.new();
     let mut other_hi = vec.Vec::<u32>.new();
-    let mut shape = vec.Vec::<u8>.new();
     let n = t.len();
     let mut p: usize = 0;
     while p < n {
@@ -295,13 +381,11 @@ fn scan_defs(t: &[u8]) -> Defs {
             p = p + 1;
         }
         let head = &t[st..p];
-        shape.clear();
-        match parse_header(head, &mut shape) {
+        match parse_header(head) {
             Option.Some((n0, n1)) => {
                 if p < n && t[p] == 123 {
                     let e = block_end(t, p);
                     names.push_row(&head[n0..n1]);
-                    shapes.push_row(shape.as_slice());
                     body_lo.push((p + 1) as% u32);
                     body_hi.push((if e > p + 1 then e - 1 else p + 1) as% u32);
                     p = e;
@@ -317,22 +401,8 @@ fn scan_defs(t: &[u8]) -> Defs {
             }
         }
     }
-    let mut nh = vec.Vec::<u64>.with_capacity(names.rows());
-    let mut sh = vec.Vec::<u64>.with_capacity(names.rows());
-    for i in 0..names.rows() {
-        nh.push(form.hash_bytes(names.row(i)));
-        sh.push(form.hash_bytes(shapes.row(i)));
-    }
-    return Defs.{
-        names: names,
-        shapes: shapes,
-        body_lo: body_lo,
-        body_hi: body_hi,
-        other_lo: other_lo,
-        other_hi: other_hi,
-        by_name: hindex.HashIndex.build(nh.as_slice()),
-        by_shape: hindex.HashIndex.build(sh.as_slice()),
-    };
+    let by_name = name_index(&names);
+    return Defs.{ names: names, body_lo: body_lo, body_hi: body_hi, other_lo: other_lo, other_hi: other_hi, by_name: by_name };
 }
 
 // Whether `name` is an entry stub: the runtime calls it only from the function that takes its
@@ -341,18 +411,28 @@ fn is_entry_stub(name: &[u8]) -> bool {
     return name.eq(mem.str_bytes("__stave_main"));
 }
 
+// What the text says of each defined function: whether its address is taken, whether it calls
+// through a register; and the (function, stub) pairs of entry stubs named in a body.
+struct Uses {
+    taken: vec.Vec<bool>,
+    reg_call: vec.Vec<bool>,
+    stub_by: vec.Vec<u64>,
+}
+
 // Marks each defined function named in `s` as address-taken; in the body of function `taker`
 // (`NONE` outside bodies), an entry stub gets an edge from `taker` in `pairs` instead.
-fn mark_uses(d: &Defs, s: &[u8], taker: u32, taken: &mut [bool], pairs: &mut vec.Vec<u64>) {
+fn mark_uses(d: &Defs, s: &[u8], taker: u32, u: &mut Uses, pairs: &mut vec.Vec<u64>) {
     let mut i: usize = 0;
     while i < s.len() {
         if id_starts(s, i) {
             let e = id_end(s, i);
             let f = d.find(&s[i..e]);
             if f != NONE && taker != NONE && is_entry_stub(&s[i..e]) {
-                pairs.push(((taker as u64) << 32) | (f as u64));
+                let pr = ((taker as u64) << 32) | (f as u64);
+                pairs.push(pr);
+                u.stub_by.push(pr);
             } else if f != NONE {
-                taken[f as usize] = true;
+                u.taken.as_mut_slice()[f as usize] = true;
             }
             i = e;
             continue;
@@ -373,14 +453,11 @@ fn trim(s: &[u8]) -> &[u8] from s {
     return &s[lo..hi];
 }
 
-// A call found in one line of a body.
+// A call found in one line of a body: the direct target's name range, or (0, 0) for a call
+// through a register.
 struct Call {
-    // The direct target's name range, or (0, 0) for a call through a register.
     n0: usize,
     n1: usize,
-    // For a call through a register: the prototype label's range.
-    l0: usize,
-    l1: usize,
 }
 
 // The call instruction in body line `s` (trimmed, no comment), if it is one.
@@ -404,106 +481,21 @@ fn parse_call(s: &[u8]) -> Option<Call> {
         if j < s.len() && s[j] == 44 { j = skip_space(s, j + 1); }
     }
     if j >= s.len() { return Option.None; }
-    if s[j] == 37 {
-        let mut e = s.len();
-        while e > j && (s[e - 1] == 59 || is_space(s[e - 1])) {
-            e = e - 1;
-        }
-        let mut b = e;
-        while b > j && is_id_byte(s[b - 1]) {
-            b = b - 1;
-        }
-        return Option.Some(Call.{ n0: 0, n1: 0, l0: b, l1: e });
-    }
+    if s[j] == 37 { return Option.Some(Call.{ n0: 0, n1: 0 }); }
     if !is_id_start(s[j]) { return Option.None; }
-    return Option.Some(Call.{ n0: j, n1: id_end(s, j), l0: 0, l1: 0 });
+    return Option.Some(Call.{ n0: j, n1: id_end(s, j) });
 }
 
-// Edges of the function bodies, as `from << 32 | to` over nodes; `shape_node[f]` is the shape
-// node of the shape whose lowest function is `f`, else `NONE`. A call through a register whose
-// prototype is not declared before it, or has no shape node, goes to every shape node.
-fn body_edges(t: &[u8], d: &Defs, shape_node: &[u32], all_shapes: &[u32], pairs: &mut vec.Vec<u64>) {
-    let mut labels = ragged.Ragged::<u8>.new();
-    let mut label_shape = vec.Vec::<u32>.new();
-    let mut shape = vec.Vec::<u8>.new();
-    for f in 0..d.names.rows() {
-        labels = ragged.Ragged::<u8>.new();
-        label_shape.clear();
-        let caller = (f as u64) << 32;
-        let body = &t[d.body_lo.as_slice()[f] as usize..d.body_hi.as_slice()[f] as usize];
-        let mut lo: usize = 0;
-        while lo < body.len() {
-            let mut hi = lo;
-            while hi < body.len() && body[hi] != 10 {
-                hi = hi + 1;
-            }
-            let raw = &body[lo..hi];
-            lo = hi + 1;
-            let cut = bytes.find_bytes(raw, mem.str_bytes("//"));
-            let s = trim(&raw[0..cut]);
-            if s.len() == 0 { continue; }
-            let cp = find_word(s, ".callprototype");
-            if cp < s.len() {
-                let colon = bytes.find_bytes(s, mem.str_bytes(":"));
-                let r0 = skip_space(s, cp + 14);
-                let re = if r0 < s.len() && s[r0] == 40 then group_end(s, r0) else r0;
-                let mut p0 = re;
-                while p0 < s.len() && s[p0] != 40 {
-                    p0 = p0 + 1;
-                }
-                let pe = group_end(s, p0);
-                let ra = if re > r0 then r0 + 1 else r0;
-                let rb = if re > r0 then re - 1 else r0;
-                let pa = if pe > p0 then p0 + 1 else p0;
-                let pb = if pe > p0 then pe - 1 else p0;
-                shape.clear();
-                shape_of(s, ra, rb, pa, pb, &mut shape);
-                labels.push_row(trim(&s[0..colon]));
-                let rep = d.first_of_shape(shape.as_slice());
-                label_shape.push(if rep == NONE then NONE else shape_node[rep as usize]);
-                continue;
-            }
-            match parse_call(s) {
-                Option.Some(c) => {
-                    if c.n1 > c.n0 {
-                        let g = d.find(&s[c.n0..c.n1]);
-                        if g != NONE { pairs.push(caller | (g as u64)); }
-                        continue;
-                    }
-                    let lab = &s[c.l0..c.l1];
-                    let mut k = labels.rows();
-                    let mut found = false;
-                    while k > 0 {
-                        k = k - 1;
-                        if labels.row(k).eq(lab) {
-                            let sn = label_shape.as_slice()[k];
-                            if sn != NONE {
-                                found = true;
-                                pairs.push(caller | (sn as u64));
-                            }
-                            break;
-                        }
-                    }
-                    if !found {
-                        for x in 0..all_shapes.len() {
-                            pairs.push(caller | (all_shapes[x] as u64));
-                        }
-                    }
-                }
-                Option.None => {}
-            }
-        }
-    }
-}
-
-// Marks the functions whose names appear outside headers and direct-call targets; adds the edges
-// to entry stubs named in bodies to `pairs`.
-fn address_taken(t: &[u8], d: &Defs, pairs: &mut vec.Vec<u64>) -> vec.Vec<bool> {
-    let mut taken = col.filled(d.names.rows(), false);
+// Scans the function bodies: their direct calls into `pairs` as `from << 32 | to`, and what
+// `Uses` records, outside bodies too.
+fn scan_bodies(t: &[u8], d: &Defs, pairs: &mut vec.Vec<u64>) -> Uses {
+    let nf = d.names.rows();
+    let mut u = Uses.{ taken: col.filled(nf, false), reg_call: col.filled(nf, false), stub_by: vec.Vec::<u64>.new() };
     for k in 0..d.other_lo.len() {
-        mark_uses(d, &t[d.other_lo.as_slice()[k] as usize..d.other_hi.as_slice()[k] as usize], NONE, taken.as_mut_slice(), pairs);
+        mark_uses(d, &t[d.other_lo.as_slice()[k] as usize..d.other_hi.as_slice()[k] as usize], NONE, &mut u, pairs);
     }
-    for f in 0..d.names.rows() {
+    for f in 0..nf {
+        let caller = (f as u64) << 32;
         let body = &t[d.body_lo.as_slice()[f] as usize..d.body_hi.as_slice()[f] as usize];
         let mut lo: usize = 0;
         while lo < body.len() {
@@ -518,17 +510,72 @@ fn address_taken(t: &[u8], d: &Defs, pairs: &mut vec.Vec<u64>) -> vec.Vec<bool> 
             if s.len() == 0 || find_word(s, ".callprototype") < s.len() { continue; }
             match parse_call(s) {
                 Option.Some(c) => {
-                    if c.n1 > c.n0 { mark_uses(d, &s[c.n1..s.len()], f as% u32, taken.as_mut_slice(), pairs); }
+                    if c.n1 == c.n0 {
+                        u.reg_call.as_mut_slice()[f] = true;
+                        continue;
+                    }
+                    let g = d.find(&s[c.n0..c.n1]);
+                    if g != NONE { pairs.push(caller | (g as u64)); }
+                    mark_uses(d, &s[c.n1..s.len()], f as% u32, &mut u, pairs);
                 }
-                Option.None => { mark_uses(d, s, f as% u32, taken.as_mut_slice(), pairs); }
+                Option.None => { mark_uses(d, s, f as% u32, &mut u, pairs); }
             }
         }
     }
-    return taken;
+    // a stub named by a function that does not call through a register is called elsewhere
+    for k in 0..u.stub_by.len() {
+        let pr = u.stub_by.as_slice()[k];
+        if !u.reg_call.as_slice()[(pr >> 32) as usize] { u.taken.as_mut_slice()[(pr & 0xffff_ffff) as usize] = true; }
+    }
+    return u;
+}
+
+// The hub of key `key` among the sorted keys `ks`, numbered from `first`; else `NONE`.
+fn hub_of(ks: &[u32], first: usize, key: u32) -> u32 {
+    let p = search.lower_bound(ks, key);
+    if p < ks.len() && ks[p] == key { return (first + p) as% u32; }
+    return NONE;
+}
+
+// The edges of the hubs and of the calls through a register, into `pairs`: the hubs of the keys
+// `ks` are the nodes from `nf` on, the unknown hub `nf + ks.len()`.
+fn hub_edges(d: &Defs, u: &Uses, vt: &ValueTypes, ks: &[u32], pairs: &mut vec.Vec<u64>) {
+    let nf = d.names.rows();
+    let any = (nf + ks.len()) as u64;
+    let by_caller = name_index(&vt.callers);
+    let by_target = name_index(&vt.targets);
+    for f in 0..nf {
+        let src = (f as u64) << 32;
+        if u.reg_call.as_slice()[f] {
+            let r = find_row(&vt.callers, &by_caller, d.names.row(f));
+            if r == NONE {
+                pairs.push(src | any);
+            } else {
+                let keys = vt.caller_keys.row(r as usize);
+                for i in 0..keys.len() {
+                    pairs.push(src | (hub_of(ks, nf, keys[i]) as u64));
+                }
+            }
+        }
+        if !u.taken.as_slice()[f] { continue; }
+        pairs.push((any << 32) | (f as u64));
+        let r = find_row(&vt.targets, &by_target, d.names.row(f));
+        if r == NONE {
+            for h in 0..ks.len() {
+                pairs.push((((nf + h) as u64) << 32) | (f as u64));
+            }
+            continue;
+        }
+        let keys = vt.target_keys.row(r as usize);
+        for i in 0..keys.len() {
+            let h = hub_of(ks, nf, keys[i]);
+            if h != NONE { pairs.push(((h as u64) << 32) | (f as u64)); }
+        }
+    }
 }
 
 // Per function node: whether a call stack can enter its component at it, through an edge from
-// another component, directly or through a shape node of its component.
+// another component, directly or through a hub of its component.
 fn entries(nf: usize, n: usize, lo: &[u32], to: &[u32], scc_of: &[u32]) -> vec.Vec<bool> {
     let mut ext_in = col.filled(n, false);
     for u in 0..n {
@@ -553,30 +600,15 @@ fn entries(nf: usize, n: usize, lo: &[u32], to: &[u32], scc_of: &[u32]) -> vec.V
     return entry;
 }
 
-// Appends the link `a -> b` (name indices) unless it is a self edge.
-fn push_link(links: &mut vec.Vec<u64>, a: u32, b: u32) {
-    if a != b { links.push(((a as u64) << 32) | (b as u64)); }
-}
-
-// The call graph of PTX text `t`.
-pub fn of_text(t: &[u8]) -> CallGraph {
+// The call graph of PTX text `t`, whose calls through fn values `vt` types.
+pub fn of_text(t: &[u8], vt: &ValueTypes) -> CallGraph {
     let d = scan_defs(t);
     let nf = d.names.rows();
     let mut pairs = vec.Vec::<u64>.new();
-    let taken = address_taken(t, &d, &mut pairs);
-    let mut shape_node = col.filled(nf, NONE);
-    let mut all_shapes = vec.Vec::<u32>.new();
-    for f in 0..nf {
-        if !taken.as_slice()[f] { continue; }
-        let rep = d.first_of_shape(d.shapes.row(f)) as usize;
-        if shape_node.as_slice()[rep] == NONE {
-            shape_node.as_mut_slice()[rep] = (nf + all_shapes.len()) as% u32;
-            all_shapes.push((nf + all_shapes.len()) as% u32);
-        }
-        pairs.push(((shape_node.as_slice()[rep] as u64) << 32) | (f as u64));
-    }
-    body_edges(t, &d, shape_node.as_slice(), all_shapes.as_slice(), &mut pairs);
-    let n = nf + all_shapes.len();
+    let u = scan_bodies(t, &d, &mut pairs);
+    let ks = sorted_set(vt.caller_keys.data());
+    hub_edges(&d, &u, vt, ks.as_slice(), &mut pairs);
+    let n = nf + ks.len() + 1;
     let order = sort.sort_perm(pairs.as_slice());
     let sorted = perm.gather(pairs.as_slice(), order.as_slice());
     let mut out_n = col.filled(n, 0u32);
@@ -596,6 +628,7 @@ pub fn of_text(t: &[u8]) -> CallGraph {
         callee_end: vec.Vec::<u32>.with_capacity(dag.scc_count()),
         callees: vec.Vec::<u32>.new(),
         entries: vec.Vec::<u32>.with_capacity(dag.scc_count()),
+        hubs: vec.Vec::<u32>.with_capacity(dag.scc_count()),
         link_end: vec.Vec::<u32>.with_capacity(dag.scc_count()),
         links: vec.Vec::<u32>.new(),
     };
@@ -603,7 +636,8 @@ pub fn of_text(t: &[u8]) -> CallGraph {
     let to_s = to.as_slice();
     let scc_of = dag.scc_of.as_slice();
     let entry = entries(nf, n, lo_s, to_s, scc_of);
-    let mut pos = col.filled(nf, NONE);
+    let mut pos = col.filled(n, NONE);
+    let mut lk = vec.Vec::<u64>.new();
     for k in 0..dag.scc_count() {
         let members = dag.scc(k as% u32);
         let mut ne: u32 = 0;
@@ -617,36 +651,31 @@ pub fn of_text(t: &[u8]) -> CallGraph {
                 }
             }
         }
-        g.name_end.push(g.names.rows() as% u32);
-        g.entries.push(ne);
-        let cs = dag.succ(k as% u32);
-        g.callees.extend_from_slice(cs);
-        g.callee_end.push(g.callees.len() as% u32);
-    }
-    let mut lk = vec.Vec::<u64>.new();
-    for k in 0..dag.scc_count() {
-        let (a, b) = g.name_range(k);
-        if b - a < 2 { continue; }
-        let members = dag.scc(k as% u32);
-        for i in 0..members.len() {
-            let v = members[i] as usize;
-            if v >= nf { continue; }
-            let pv = pos.as_slice()[v];
-            let (e0, e1) = (lo_s[v] as usize, lo_s[v + 1] as usize);
-            for e in e0..e1 {
-                let u = to_s[e] as usize;
-                if (scc_of[u] as usize) != k { continue; }
-                if u < nf {
-                    push_link(&mut lk, pv, pos.as_slice()[u]);
-                    continue;
+        let fa = if k == 0 then 0usize else g.name_end.as_slice()[k - 1] as usize;
+        let mut nh: u32 = 0;
+        if g.names.rows() - fa >= 2 {
+            for i in 0..members.len() {
+                let v = members[i] as usize;
+                if v >= nf {
+                    pos.as_mut_slice()[v] = g.names.rows() as% u32;
+                    g.names.end_row();
+                    nh = nh + 1;
                 }
-                let (f0, f1) = (lo_s[u] as usize, lo_s[u + 1] as usize);
-                for e2 in f0..f1 {
-                    let w = to_s[e2] as usize;
-                    if w < nf && (scc_of[w] as usize) == k { push_link(&mut lk, pv, pos.as_slice()[w]); }
+            }
+            for i in 0..members.len() {
+                let v = members[i] as usize;
+                for e in lo_s[v] as usize..lo_s[v + 1] as usize {
+                    let w = to_s[e] as usize;
+                    if (scc_of[w] as usize) == k && w != v { lk.push(((pos.as_slice()[v] as u64) << 32) | (pos.as_slice()[w] as u64)); }
                 }
             }
         }
+        g.name_end.push(g.names.rows() as% u32);
+        g.entries.push(ne);
+        g.hubs.push(nh);
+        let cs = dag.succ(k as% u32);
+        g.callees.extend_from_slice(cs);
+        g.callee_end.push(g.callees.len() as% u32);
     }
     let lorder = sort.sort_perm(lk.as_slice());
     let lsorted = perm.gather(lk.as_slice(), lorder.as_slice());

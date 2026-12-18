@@ -70,9 +70,10 @@ pub fn ty_text(out: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, nm: &int
 
 // E0414 at (f, s, z): view type `ty` (its text) bound to generic param row gp of item it, a param
 // without `view`, of generic decl g. It names the struct or enum an impl is for (an impl of
-// another self type: the impl itself), else g; case `container` when that is a struct or enum of
-// the built-in std package, `container-impl` when g is an impl of one (the impl refuses the view,
-// whatever the struct or enum takes).
+// another self type: the impl itself), else g. The case follows the package of the decl that
+// holds the param: `container` for a struct or enum of the built-in std package, `container-impl`
+// for an impl of std of one (the impl refuses the view, whatever the type takes), `impl` for an
+// impl outside std of any struct or enum (its own param needs the bound, not the type's).
 pub fn view_arg(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, g: u32, it: u32, gp: usize, ty: &[u8], f: u32, s: u32, z: u32) {
     let mut named = g;
     if ds.kind.as_slice()[g as usize] == decls.DK_IMPL {
@@ -80,10 +81,12 @@ pub fn view_arg(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: &modul
         if st != NONE && st != types.ERR && sg.cx.tab.tag_of(st) == types.TK_ADT { named = sg.cx.tab.a_of(st); }
     }
     let nk = ds.kind.as_slice()[named as usize];
-    let m = ds.module.as_slice()[named as usize];
-    let in_std = md.core_mod != NONE && m != NONE && md.mod_pkg.as_slice()[m as usize] == md.mod_pkg.as_slice()[md.core_mod as usize];
-    let container = (nk == decls.DK_STRUCT || nk == decls.DK_ENUM) && in_std;
-    d.begin(414, if !container then "" else if named != g then "container-impl" else "container");
+    let adt = nk == decls.DK_STRUCT || nk == decls.DK_ENUM;
+    let in_std = in_std_pkg(ds, md, g);
+    let mut case = "";
+    if adt && named == g && in_std { case = "container"; }
+    if adt && named != g { case = if in_std then "container-impl" else "impl"; }
+    d.begin(414, case);
     d.arg("param", nm.tab.text(sg.cx.gens.name.as_slice()[gp] as usize));
     d.arg("type", ty);
     let mut path = vec.Vec::<u8>.new();
@@ -92,6 +95,12 @@ pub fn view_arg(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: &modul
     let (pf, ps, pz) = gparam_span(sg, tree, lx, set, t, it, gp);
     d.role("param", pf, ps, pz);
     d.end(f, s, z);
+}
+
+// Whether decl x is in a module of the built-in std package.
+fn in_std_pkg(ds: &decls.Decls, md: &modules.Modules, x: u32) -> bool {
+    let m = ds.module.as_slice()[x as usize];
+    return md.core_mod != NONE && m != NONE && md.mod_pkg.as_slice()[m as usize] == md.mod_pkg.as_slice()[md.core_mod as usize];
 }
 
 // The span (file, start, size) of the name of generic param row r of a decl in item it.

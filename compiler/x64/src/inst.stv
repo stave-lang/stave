@@ -652,6 +652,17 @@ impl asm.Asm {
         return self.sized(s, asm.OPC_NONE, asm.opc2(0x0f, 0xbc), dst.num(), true, asm.rm_enc(src), 0);
     }
 
+    // `bswap dst` (0F C8+r): 32 or 64 bits.
+    pub fn bswap(&mut self, s: asm.Size, dst: asm.Gpr) -> Result<(), asm.EncError> {
+        if s.bits() < 32 { return Result.Err(asm.EncError.Invalid("bswap has no 8- or 16-bit form")); }
+        let r = dst.num();
+        let rex = 0x40u8 | (if s.bits() == 64 then 8u8 else 0u8) | ((r >> 3) & 1);
+        if rex != 0x40 { self.put(rex); }
+        self.put(0x0f);
+        self.put(0xc8 + (r & 7));
+        return Result.Ok(());
+    }
+
     // ---- x87, only for the exact float remainder (`fprem`) ----
 
     fn x87_m(&mut self, p: Prec, digit: u8, m: asm.Mem) -> Result<(), asm.EncError> {

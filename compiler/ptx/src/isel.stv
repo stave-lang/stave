@@ -189,6 +189,26 @@ pub fn select(s: &mut cx.Cx, i: usize) {
         bitcount(s, op, c, rc, d, ol);
         return;
     }
+    if s.is_program && (op == ir_text_terminals.IR_T_KW_ROTL || op == ir_text_terminals.IR_T_KW_ROTR || op == ir_text_terminals.IR_T_KW_BSWAP || op == ir_text_terminals.IR_T_KW_REVERSE_BITS) {
+        let rot = op == ir_text_terminals.IR_T_KW_ROTL || op == ir_text_terminals.IR_T_KW_ROTR;
+        if c.k != vtypes.K_INT || on != (if rot then 2usize else 1usize) || !regs.is_reg(rc) {
+            s.fail("rotate or bit reorder: int operands");
+            return;
+        }
+        let sr = s.reg_of(ol, c, rc);
+        let nr = if rot then s.reg_of(ol + 1, c, rc) else cx.NONE;
+        let kind: u8 = if op == ir_text_terminals.IR_T_KW_ROTL then 0 else if op == ir_text_terminals.IR_T_KW_ROTR then 1 else if op == ir_text_terminals.IR_T_KW_BSWAP then 2 else 3;
+        s.bits_reg(kind, c, rc, d, sr, nr);
+        return;
+    }
+    if s.is_program && (op == ir_text_terminals.IR_T_KW_CHECKED_ADD || op == ir_text_terminals.IR_T_KW_CHECKED_SUB || op == ir_text_terminals.IR_T_KW_CHECKED_MUL) {
+        if on != 2 {
+            s.fail("checked op: two operands");
+            return;
+        }
+        checked_option(s, i, op, ty, res, ol);
+        return;
+    }
     if s.is_program && op == ir_text_terminals.IR_T_MUL_DOT_WIDE {
         if on != 2 || s.is_reg(res) {
             s.fail("mul.wide: two operands and tuple result");
@@ -1392,6 +1412,15 @@ fn ptx_intrinsic(s: &mut cx.Cx, i: usize, res: u32, ty: u32, ol: usize, on: usiz
         s.end();
         return;
     }
+    // bulk moves lower alike in a kernel and in a program (`fixed_space` settles each mode's spaces)
+    if nm.eq(mem.str_bytes("copy_bytes")) || nm.eq(mem.str_bytes("fill_bytes")) {
+        if on != 3 {
+            s.fail("copy_bytes/fill_bytes: 3 operands");
+            return;
+        }
+        if nm.eq(mem.str_bytes("copy_bytes")) { emit_copy_bytes(s, ol); } else { emit_fill_bytes(s, ol); }
+        return;
+    }
     if s.is_program && ptx_program_intrinsic(s, i, res, ty, ol, on, nm) {
         return;
     }
@@ -2139,6 +2168,74 @@ fn mul_wide(s: &mut cx.Cx, ty: u32, res: u32, ol: usize) {
     bytes.push_str(&mut s.out, "], ");
     s.emit_reg(regs.B64, r_lo);
     s.end();
+}
+
+// `checked_add checked_sub checked_mul` into the `Option` local of res (type ty): the trapping
+// op's overflow tests (`checks.int_arith`), or-ed into one predicate that picks the tag.
+fn checked_option(s: &mut cx.Cx, i: usize, op: u16, ty: u32, res: u32, ol: usize) {
+    let sh = vtypes.shape_rows(s.m);
+    let to_t = vtypes.option_payload(s.m, sh.as_slice(), ty);
+    if to_t == vtypes.NONE {
+        s.fail("checked op: Option enum result expected");
+        return;
+    }
+    let to_c = vtypes.classify(s.m, to_t);
+    let to_rc = regs.class_of(s.m, to_t);
+    if to_c.k != vtypes.K_INT || to_rc == regs.NONE {
+        s.fail("checked op: int payload expected");
+        return;
+    }
+    let dst_id = s.agg_local(res);
+    let sz = s.l.size(ty);
+    let al = s.l.alignment(ty);
+    if dst_id == cx.NONE || sz == 0 { return; }
+    let v0_n = match s.l.variant_offs(ty, 0) {
+        Option.Some(os) => os.len(),
+        Option.None => 99usize,
+    };
+    let v1_n = match s.l.variant_offs(ty, 1) {
+        Option.Some(os) => os.len(),
+        Option.None => 99usize,
+    };
+    let mut none_tag: u32 = 0;
+    let mut some_tag: u32 = 1;
+    let mut some_off: u64 = 0;
+    if v0_n == 0 && v1_n == 1 {
+        some_off = s.l.variant_offs(ty, 1).unwrap()[0];
+    } else if v1_n == 0 && v0_n == 1 {
+        none_tag = 1;
+        some_tag = 0;
+        some_off = s.l.variant_offs(ty, 0).unwrap()[0];
+    } else {
+        s.fail("checked op: Option layout expected");
+        return;
+    }
+    let z = s.r.fresh(regs.B32);
+    s.op("mov.u32 ");
+    s.emit_reg(regs.B32, z);
+    s.sep();
+    bytes.push_u32(&mut s.out, 0);
+    s.end();
+    let acc = s.r.fresh(regs.PRED);
+    s.op("setp.ne.u32 ");
+    s.emit_reg(regs.PRED, acc);
+    s.sep();
+    s.emit_reg(regs.B32, z);
+    s.sep();
+    bytes.push_u32(&mut s.out, 0);
+    s.end();
+    let d = s.r.fresh(to_rc);
+    let trapping = if op == ir_text_terminals.IR_T_KW_CHECKED_ADD then ir_text_terminals.IR_T_KW_ADD else if op == ir_text_terminals.IR_T_KW_CHECKED_SUB then ir_text_terminals.IR_T_KW_SUB else ir_text_terminals.IR_T_KW_MUL;
+    s.ovf_acc = acc;
+    checks.int_arith(s, i, trapping, to_c, to_rc, d, ol);
+    s.ovf_acc = cx.NONE;
+    let p_ok = s.r.fresh(regs.PRED);
+    s.op("not.pred ");
+    s.emit_reg(regs.PRED, p_ok);
+    s.sep();
+    s.emit_reg(regs.PRED, acc);
+    s.end();
+    emit_option_write(s, dst_id, sz, al, some_tag, none_tag, some_off, p_ok, to_c, to_rc, d);
 }
 
 fn emit_option_write(s: &mut cx.Cx, dst_id: u32, sz: u64, al: u64, some_tag: u32, none_tag: u32, some_off: u64, p_ok: u32, to_c: vtypes.Cls, to_rc: u8, val_reg: u32) {
@@ -2986,22 +3083,6 @@ fn ptx_program_intrinsic(s: &mut cx.Cx, i: usize, res: u32, ty: u32, ol: usize, 
         s.op("stacksave.u64 ");
         s.emit_val(res);
         s.end();
-        return true;
-    }
-    if nm.eq(mem.str_bytes("copy_bytes")) {
-        if on != 3 {
-            s.fail("copy_bytes: 3 operands");
-            return true;
-        }
-        emit_copy_bytes(s, ol);
-        return true;
-    }
-    if nm.eq(mem.str_bytes("fill_bytes")) {
-        if on != 3 {
-            s.fail("fill_bytes: 3 operands");
-            return true;
-        }
-        emit_fill_bytes(s, ol);
         return true;
     }
     if nm.eq(mem.str_bytes("match_any_u32")) && on == 2 && res != cx.NONE {

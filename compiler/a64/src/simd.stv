@@ -824,6 +824,55 @@ fn emit_shift(g: &mut cg.Cg, op: u16, i: u32) -> Result<(), cg.Fault> {
     return set_v(g, v, rd);
 }
 
+// `vec.bswap reverse_bits`: `rev16/32/64` of the bytes of each lane, after `rbit` of each byte.
+// `vec.rotl rotr`: with m the left count modulo the lane width, `ushl` by m or'ed with `ushl` by
+// m - width (a negative count shifts right, logically).
+fn emit_bits(g: &mut cg.Cg, op: u16, i: u32) -> Result<(), cg.Fault> {
+    let args = g.args(i);
+    let rot = op == tk.IR_T_VEC_DOT_ROTL || op == tk.IR_T_VEC_DOT_ROTR;
+    if args.n != (if rot then 2u32 else 1u32) { return Result.Err(cg.bad("missing operand")); }
+    let v = g.ins_res(i);
+    let a0 = g.arg(args, 0u32)?;
+    let (a, vt) = use_v(g, a0)?;
+    if vt.is_float() { return Result.Err(cg.bad("expected int vector")); }
+    let arr = arr_of(vt);
+    if !rot {
+        let rd = g.dst_vec(v)?;
+        let bytes = bytes_arr(vt.size);
+        let mut src = a;
+        if op == tk.IR_T_VEC_DOT_REVERSE_BITS {
+            cg.ck(g.a.vrbit(bytes, rd, a))?;
+            src = rd;
+        }
+        if vt.lane == abi.LANE_B {
+            if op == tk.IR_T_VEC_DOT_BSWAP { cg.ck(g.a.vmov(enc.Arr.B16, rd, a))?; }
+        } else {
+            let r = if vt.lane == abi.LANE_H then enc.Rev.R16 else if vt.lane == abi.LANE_S then enc.Rev.R32 else enc.Rev.R64;
+            cg.ck(g.a.vrev(r, bytes, rd, src))?;
+        }
+        return set_v(g, v, rd);
+    }
+    let bits = abi.lane_bits(vt.lane) as u64;
+    let a1 = g.arg(args, 1u32)?;
+    let (n, _) = use_v(g, a1)?;
+    let cnt = g.tmp_f()?;
+    let t = g.tmp_f()?;
+    let rd = g.tmp_f()?;
+    splat_imm(g, t, arr, bits - 1u64)?;
+    if op == tk.IR_T_VEC_DOT_ROTR {
+        cg.ck(g.a.vint_un(enc.VIntUn.Neg, arr, cnt, n))?;
+        cg.ck(g.a.vlogic(enc.VLogic.And, enc.Arr.B16, cnt, cnt, t))?;
+    } else {
+        cg.ck(g.a.vlogic(enc.VLogic.And, enc.Arr.B16, cnt, n, t))?;
+    }
+    cg.ck(g.a.vbin(enc.VBin.Ushl, arr, rd, a, cnt))?;
+    splat_imm(g, t, arr, bits)?;
+    cg.ck(g.a.vbin(enc.VBin.Sub, arr, t, cnt, t))?;
+    cg.ck(g.a.vbin(enc.VBin.Ushl, arr, t, a, t))?;
+    cg.ck(g.a.vlogic(enc.VLogic.Orr, enc.Arr.B16, rd, rd, t))?;
+    return set_v(g, v, rd);
+}
+
 // ---- comparisons ----
 
 fn emit_cmp(g: &mut cg.Cg, op: u16, i: u32) -> Result<(), cg.Fault> {
@@ -1737,6 +1786,9 @@ pub fn emit_op(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     if op == tk.IR_T_VEC_DOT_DIV_LANES || op == tk.IR_T_VEC_DOT_DIV_CONST { return emit_div(g, op, i); }
     if op == tk.IR_T_VEC_DOT_SHL || op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP {
         return emit_shift(g, op, i);
+    }
+    if op == tk.IR_T_VEC_DOT_ROTL || op == tk.IR_T_VEC_DOT_ROTR || op == tk.IR_T_VEC_DOT_BSWAP || op == tk.IR_T_VEC_DOT_REVERSE_BITS {
+        return emit_bits(g, op, i);
     }
     if op == tk.IR_T_VEC_DOT_EQ || op == tk.IR_T_VEC_DOT_NE || op == tk.IR_T_VEC_DOT_LT || op == tk.IR_T_VEC_DOT_LE || op == tk.IR_T_VEC_DOT_GT || op == tk.IR_T_VEC_DOT_GE {
         return emit_cmp(g, op, i);

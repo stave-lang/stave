@@ -46,7 +46,7 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
   - `avx2`: 256-bit integer instructions, and the AVX2-only instructions at 128 bits (broadcast
     from a register, per-lane shift counts, gathers, integer masked moves).
   - `fma`, `bmi2`, `f16c`: their instructions; without them the baseline sequence (software
-    `fma`).
+    `fma`). `bmi2` also covers BMI1 and LZCNT (`tzcnt`, `lzcnt` for scalar `ctz`, `clz`).
 - A function never contains an instruction outside F. An op with no lowering under F (a 256-bit
   integer op with `avx` alone) is a code generation error, never another instruction. Which cell
   of the generated table describes a function: "Lowering class of a function" below.
@@ -308,6 +308,9 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
 | permute (const indices) | `v.permute::<[i0, …]>()` | N | M 8/16, N | M 8, N | N | N |
 | table lookup bytes (out-of-range → 0) | `tbl.lookup(idx)` | N (16 B) | M | N (+avx512vbmi), M | N | N |
 | popcount | `v.popcount()` | M | M | N 32/64 (+avx512vpopcntdq), N 8/16 (+avx512bitalg), else M | N 8/16, M | N |
+| rotate (per-lane counts) | `v.rotl(n)`, `v.rotr(n)` | M | M | M | M | M |
+| byte swap | `v.bswap()` | N | N | N 8, M | N | N |
+| bit reverse | `v.reverse_bits()` | M | M | M | N | N |
 | leading zeros | `v.clz()` | M | M | N 32/64, M 8/16 | N ≤32, M 64 | N |
 | widen | `v.widen_lo()`, `v.widen_hi()` | N | N | N | N | N |
 | narrow truncating | `v.narrow_wrap(w)` | N 64, M | N 64, M | M 16, N | M | N |

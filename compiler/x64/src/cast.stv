@@ -39,6 +39,14 @@ fn int_like(s: cg.Sk) -> Option<arith.IntTy> {
     };
 }
 
+// Every normalized value of s is already a normalized value of t: a wrapping cast from s to t
+// changes no bits.
+fn wrap_keeps(s: arith.IntTy, t: arith.IntTy) -> bool {
+    if t.bits == 64 { return true; }
+    if t.bits < s.bits { return false; }
+    return s.signed == t.signed || (!s.signed && t.bits > s.bits);
+}
+
 fn is_fn_type(m: &model.Module, t: u32) -> bool {
     return t != cg.NONE && (t as usize) < m.types.len() && m.types.tag_of(t) == types.TK_FN;
 }
@@ -463,7 +471,7 @@ impl cg.Cg {
                 }
                 let r = self.take_g(a)?;
                 if kind == vtypes.C_WRAP {
-                    self.norm(r, t)?;
+                    if !wrap_keeps(s, t) { self.norm(r, t)?; }
                 } else if kind == vtypes.C_SAT {
                     self.sat_clamp(r, s, t)?;
                 }

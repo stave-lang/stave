@@ -1103,7 +1103,8 @@ fn lower_and_emit(
     }
     let mut fn_nodes = lw_stack.collect_fn_nodes(&lo, &module, cg);
     let run_opt = (cli.is_build && !cli.emit) || cli.tests || cli.wants(D_OPT);
-    let rc = ir_build.promote_and_opt(&cli.root, &mut module, &mut fn_nodes, cli.release, run_opt, ir_cmd.full_pass, cli.wants(D_LIR), lir_out, cli.wants(D_IR), ir_out, cli.wants(D_OPT), opt_out, ir_err);
+    let mut half_hint = vec.Vec::<u8>.new();
+    let rc = ir_build.promote_and_opt(&cli.root, &mut module, &mut fn_nodes, cli.release, run_opt, ir_cmd.full_pass, cli.wants(D_LIR), lir_out, cli.wants(D_IR), ir_out, cli.wants(D_OPT), opt_out, if cli.is_build && !cli.emit then Option.Some(&mut half_hint) else Option.None, ir_err);
     if rc != fmt_cmd.EXIT_OK {
         *ir_err_code = rc;
         return;
@@ -1171,6 +1172,7 @@ fn lower_and_emit(
                 image_only: cli.gpu_image_only,
                 names: cli.names,
             };
+            let mark = ir_err.len();
             match ir_build.emit_and_link_with(&module, &gpu_data, wasm_init, wasm_max, gpu_opts, ir_err, &mut em) {
                 Result.Ok(eb) => {
                     *has_elf = true;
@@ -1180,7 +1182,10 @@ fn lower_and_emit(
                     if !cli.gpu_image_only { stats.add_timed(dump_stats.S_LINK, em.link_ns, module.fns() as u64); }
                     if cli.summary { stack_summary(stack_out, &em, &module, &fn_nodes, cg, &*sg, ds, fl, md, nm, cli.root.as_str(), lx, set, toks, target_row); }
                 }
-                Result.Err(ec) => { *ir_err_code = ec; }
+                Result.Err(ec) => {
+                    *ir_err_code = ec;
+                    ir_build.name_half_refusal(ir_err, mark, half_hint.as_slice());
+                }
             }
         }
     }
@@ -1955,13 +1960,16 @@ pub fn build_root(cli: &mut Cli, target: &files.Target) -> Result<BuildOut, stri
 
 // Links the `.stave.gpu` image of a `gpu-sm86` build (`res.elf`) into the host shim (cached in
 // `cache`, else where the environment says), timing `shim` and `link`; on failure `res` keeps no
-// executable and gets the exit status and message. A note about the cache that came with a
-// success goes into `res.err` unless `json`.
+// executable and gets the exit status and message. A warning about the cache goes into `res.err`
+// unless `json`, whether the build succeeds or not.
 fn link_gpu(res: &mut BuildOut, lib: &str, cache: Option<&str>, json: bool) {
     let mut err = vec.Vec::<u8>.new();
+    let mut warn = vec.Vec::<u8>.new();
     let mut code = fmt_cmd.EXIT_OK;
     let t0 = time.now_ns();
-    match gpu_shim(lib, cache, &mut err) {
+    let got = gpu_shim(lib, cache, &mut err, &mut warn);
+    if !json { res.err.extend_from_slice(warn.as_slice()); }
+    match got {
         Result.Ok(shim) => {
             let t1 = time.now_ns();
             res.stats.add_timed(dump_stats.S_SHIM, t1 - t0, shim.len() as u64);
@@ -1970,7 +1978,6 @@ fn link_gpu(res: &mut BuildOut, lib: &str, cache: Option<&str>, json: bool) {
                 Result.Ok(elf) => {
                     res.stats.add_timed(dump_stats.S_LINK, time.now_ns() - t1, fns);
                     res.elf = elf;
-                    if !json { res.err.extend_from_slice(err.as_slice()); }
                     return;
                 }
                 Result.Err(c) => { code = c; }
@@ -1990,12 +1997,12 @@ const SHIM_TARGET: &str = "x86_64-linux";
 
 // The host shim of a `gpu-sm86` executable, from this process's environment (`gpu_shim_from`),
 // with the cache in `cache` when given.
-fn gpu_shim(lib: &str, cache: Option<&str>, err: &mut vec.Vec<u8>) -> Result<vec.Vec<u8>, i32> {
+fn gpu_shim(lib: &str, cache: Option<&str>, err: &mut vec.Vec<u8>, warn: &mut vec.Vec<u8>) -> Result<vec.Vec<u8>, i32> {
     let env_dir = env.var(shim_locate.ENV_SHIM_DIR);
     let exe = shim_locate.current_exe_path();
     let env_cache = shim_cache.dir();
     let dir = if cache.is_some() then cache else opt_str(&env_cache);
-    return gpu_shim_from(lib, opt_str(&env_dir), opt_str(&exe), dir, err);
+    return gpu_shim_from(lib, opt_str(&env_dir), opt_str(&exe), dir, err, warn);
 }
 
 fn opt_str(o: &Option<string.String>) -> Option<&str> from o {
@@ -2008,8 +2015,9 @@ fn opt_str(o: &Option<string.String>) -> Option<&str> from o {
 // The host shim of a `gpu-sm86` executable: the prebuilt `gpu-shim-<version>` from `env_dir`
 // (`STAVE_SHIM_DIR`; no other place then) or installed beside the compiler at `exe`, else one
 // built (release) from the library directory's `runtime-gpu/shim`, through the cache in
-// `cache_dir` when given. Err: the exit status, its message in `err`.
-pub fn gpu_shim_from(lib: &str, env_dir: Option<&str>, exe: Option<&str>, cache_dir: Option<&str>, err: &mut vec.Vec<u8>) -> Result<vec.Vec<u8>, i32> {
+// `cache_dir` when given. Err: the exit status, its message in `err`. A warning about the cache,
+// whatever the result, goes into `warn`.
+pub fn gpu_shim_from(lib: &str, env_dir: Option<&str>, exe: Option<&str>, cache_dir: Option<&str>, err: &mut vec.Vec<u8>, warn: &mut vec.Vec<u8>) -> Result<vec.Vec<u8>, i32> {
     let rt_gpu = paths.join(lib, "runtime-gpu");
     let src = paths.join(rt_gpu.as_str(), "shim");
     let man = paths.join(src.as_str(), "stave.toml");
@@ -2032,12 +2040,13 @@ pub fn gpu_shim_from(lib: &str, env_dir: Option<&str>, exe: Option<&str>, cache_
             }
         }
     }
-    return build_shim(lib, src.as_str(), cache_dir, err);
+    return build_shim(lib, src.as_str(), cache_dir, err, warn);
 }
 
 // The host shim built (release, for `SHIM_TARGET`) from the shim package `src` of library
-// directory `lib`, taken from or stored into the cache in `cache_dir` when given.
-fn build_shim(lib: &str, src: &str, cache_dir: Option<&str>, err: &mut vec.Vec<u8>) -> Result<vec.Vec<u8>, i32> {
+// directory `lib`, taken from or stored into the cache in `cache_dir` when given (a warning about
+// it in `warn`).
+fn build_shim(lib: &str, src: &str, cache_dir: Option<&str>, err: &mut vec.Vec<u8>, warn: &mut vec.Vec<u8>) -> Result<vec.Vec<u8>, i32> {
     let mut host = files.Target.{ name: string.String.new(), alias: string.String.new() };
     match loops_cmd.target_of(SHIM_TARGET) {
         Option.Some(t) => { host = t; }
@@ -2067,7 +2076,7 @@ fn build_shim(lib: &str, src: &str, cache_dir: Option<&str>, err: &mut vec.Vec<u
                     Result.Ok(k) => { cache = Option.Some(k); }
                     Result.Err(r) => {
                         match r.warning(d) {
-                            Option.Some(w) => { err.extend_from_slice(w.as_bytes()); }
+                            Option.Some(w) => { warn.extend_from_slice(w.as_bytes()); }
                             Option.None => {}
                         }
                     }

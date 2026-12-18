@@ -1,0 +1,73 @@
+// `Self` heads and literals whose fields decide their generic arguments, in a const-expr inside
+// a written type, are values as in a body: `Self.{ .. }` of an impl of a struct, `Self.V.{ .. }`,
+// `Self.U(..)`, and `Self.Z` of an impl of an enum, in a param, a return type, and a local's
+// type; `Cell.{ v: 1usize, w: 2 }` takes `T` from its fields, an unsuffixed literal the type
+// another field gives, as do a record variant and a tuple variant call; a field whose type holds
+// the param inside (`[T; 2]`) takes the type the other fields decide.
+struct P {
+    a: usize,
+    b: usize,
+}
+
+enum E {
+    V { x: usize },
+    U(usize),
+    Z,
+}
+
+struct H {
+    a: usize,
+    e: E,
+}
+
+struct Cell<T> {
+    v: T,
+    w: T,
+}
+
+enum G<T> {
+    V { x: T },
+    U(T),
+    Z,
+}
+
+struct S<T> {
+    a: T,
+    b: [T; 2],
+}
+
+impl P {
+    fn ok(x: [u8; Self.{ a: 2, b: 3 }.a]) -> usize {
+        let c: [u8; Self.{ a: 4, b: 5 }.b] = [0u8; 5];
+        return x.len() + c.len();
+    }
+
+    fn r() -> [u8; Self.{ a: 6, b: 7 }.b] {
+        return [0u8; 7];
+    }
+}
+
+impl E {
+    fn t(x: [u8; H.{ a: 2, e: Self.V.{ x: 1 } }.a]) -> usize {
+        let b: [u8; H.{ a: 3, e: Self.U(1) }.a] = [0u8; 3];
+        let c: [u8; H.{ a: 4, e: Self.Z }.a] = [0u8; 4];
+        return x.len() + b.len() + c.len();
+    }
+}
+
+type Cells = [u8; Cell.{ v: 1usize, w: 2usize }.v + Cell.{ v: 3, w: 4usize }.v + Cell.{ v: 5usize, w: 6 }.w + (G.V.{ x: 7usize }, 2usize).1 + (G.U(8u8), 3usize).1 + S.{ a: 1usize, b: [3, 4] }.b[1]];
+
+const CELLS: [u8; 19] = [0u8; size_of::<Cells>()];
+const K: usize = Cell.{ v: 3usize, w: 2usize }.v;
+const KG: G<usize> = G.U(6usize);
+
+fn main() -> i32 {
+    let a = P.ok([0u8; 2]);
+    let b = P.r();
+    let c = E.t([0u8; 2]);
+    let d: [u8; K] = [0u8; 3];
+    if a + b.len() + c + d.len() != 7 + 7 + 9 + 3 {
+        return 1;
+    }
+    return 0;
+}

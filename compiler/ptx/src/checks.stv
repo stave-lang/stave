@@ -162,20 +162,10 @@ fn emit_fail_label(c: &mut cx.Cx, k: usize) {
     bytes.push_u64(&mut c.out, k as u64);
 }
 
+// `kind` is a `CK_*` check kind; in panic mode a shift fault reports as Overflow.
 fn fail_stub(c: &mut cx.Cx, i: usize, kind: u32) -> usize {
     let site = c.m.ins_site.as_slice()[i];
-    if c.fail_mode == profile.FAIL_PANIC {
-        let pk = if kind == CK_SHIFT then CK_OVERFLOW else kind;
-        let n = c.fail_sites.len();
-        for k in 0..n {
-            if c.fail_sites.as_slice()[k] == site && c.fail_kinds.as_slice()[k] == pk { return k; }
-        }
-        if c.site_reg == cx.NONE { c.site_reg = c.r.fresh(regs.B32); }
-        if c.kind_reg == cx.NONE { c.kind_reg = c.r.fresh(regs.B32); }
-        c.fail_sites.push(site);
-        c.fail_kinds.push(pk);
-        return n;
-    }
+    if c.fail_mode == profile.FAIL_PANIC { return panic_stub(c, site, if kind == CK_SHIFT then CK_OVERFLOW else kind); }
     if site != cx.NONE && site >= SITE_MAX {
         c.fail("site id exceeds 22-bit error-record limit");
         return 0;
@@ -191,7 +181,31 @@ fn fail_stub(c: &mut cx.Cx, i: usize, kind: u32) -> usize {
     return n;
 }
 
+// The panic-mode stub of `site` reporting the panic kind `pk` (`KIND_*` numbering, where `PK_ASSERT`
+// shares its value with `CK_SHIFT`).
+fn panic_stub(c: &mut cx.Cx, site: u32, pk: u32) -> usize {
+    let n = c.fail_sites.len();
+    for k in 0..n {
+        if c.fail_sites.as_slice()[k] == site && c.fail_kinds.as_slice()[k] == pk { return k; }
+    }
+    if c.site_reg == cx.NONE { c.site_reg = c.r.fresh(regs.B32); }
+    if c.kind_reg == cx.NONE { c.kind_reg = c.r.fresh(regs.B32); }
+    c.fail_sites.push(site);
+    c.fail_kinds.push(pk);
+    return n;
+}
+
 pub fn branch_fail_if(c: &mut cx.Cx, p: u32, i: usize, kind: u32) {
+    if c.ovf_acc != cx.NONE {
+        c.op("or.pred ");
+        c.emit_reg(regs.PRED, c.ovf_acc);
+        c.sep();
+        c.emit_reg(regs.PRED, c.ovf_acc);
+        c.sep();
+        c.emit_reg(regs.PRED, p);
+        c.end();
+        return;
+    }
     let k = fail_stub(c, i, kind);
     emit_guard(c, p);
     bytes.push_str(&mut c.out, " bra ");
@@ -861,6 +875,12 @@ pub fn panic_op(c: &mut cx.Cx, i: usize) {
         } else if op == ir_text_terminals.IR_T_PANIC_DOT_CONTRACT {
             kind = PK_CONTRACT;
         }
+        let site = c.m.ins_site.as_slice()[i];
+        let k = panic_stub(c, site, kind);
+        c.op("bra ");
+        emit_fail_label(c, k);
+        c.end();
+        return;
     }
     jump_fail(c, i, kind);
 }

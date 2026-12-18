@@ -237,11 +237,13 @@ test fn views_for_params_without_view() {
     let (d3, _, _, gap3) = run_gap("struct P<T: view> { pub v: T }\nfn g(x: Option<P<&u8>>) {}\nfn main() {}\n");
     debug.assert(d3.len() == 0 && !gap3, "a `view` param takes the view");
     let (d4, _, o4) = run("struct S<T: view> { pub v: Option<T> }\nimpl<U> S<U> {\n    pub fn new() -> S<U> { return S.{ v: Option.None }; }\n}\nfn f() {\n    let s = S::<&u8>.new();\n}\nfn main() {}\n");
-    debug.assert(says(&d4, 414, o4.at(0, "new();", 0), "`&u8` is a view, but parameter `U` of `main.S` has no `view` bound", o4.at(0, "U> S<U>", 0)), "an impl's param: the struct it is for named");
+    debug.assert(says(&d4, 414, o4.at(0, "new();", 0), "`&u8` is a view, but parameter `U` of the impl of `main.S` used here has no `view` bound", o4.at(0, "U> S<U>", 0)), "case `impl`: an impl's own param, the struct it is for named");
     let (d5, _, o5) = run("import std.cell;\nfn g(c: cell.Cell<&u8>) {}\nfn main() {}\n");
     debug.assert(d5.len() == 1 && says(&d5, 414, o5.at(0, "cell.Cell<", 0), "`&u8` is a view, and `std.cell.Cell` does not accept views: its parameter `T` has no `view` bound", o5.at(3, "T>", 0)), "case `container`: a struct of std");
     let (d6, _, o6) = run("import std.cell;\nfn f() {\n    let _ = cell.Slot::<&u8>.make();\n}\nfn main() {}\n");
     debug.assert(d6.len() == 1 && says(&d6, 414, o6.at(0, "make();", 0), "`&u8` is a view, and the impl of `std.cell.Slot` used here does not accept views: its parameter `T` has no `view` bound", o6.at(3, "T> Slot<T>", 0)), "case `container-impl`: an impl of a std struct that takes views");
+    let (d7, _, o7) = run("trait Tr {\n    fn t(&self) -> u32;\n}\nimpl<T> Tr for Option<T> {\n    fn t(&self) -> u32 { return 1; }\n}\nfn f(o: Option<&u8>) -> u32 {\n    return o.t();\n}\nfn main() {}\n");
+    debug.assert(d7.len() == 1 && says(&d7, 414, o7.at(0, "t();", 0), "`&u8` is a view, but parameter `T` of the impl of `std.core.Option` used here has no `view` bound", o7.at(0, "T> Tr for", 0)), "case `impl`: a user's impl of a std enum asks for the bound on the impl");
 }
 
 // 2^40 leaves, 41 distinct types: each binding's walks visit a distinct type once.

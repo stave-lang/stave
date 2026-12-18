@@ -292,6 +292,29 @@ impl asm.Asm {
         return self.enc(asm.Enc.{ pfx: Option.Some(0xf3u8), w: s.bits() == 64, rex8: false, opc: asm.opc2(0x0f, 0xb8), reg: dst.num(), rm: rm, trailing: 0 });
     }
 
+    // `tzcnt dst, src` (`D`, `Q`): the count of trailing zero bits, the operand width when `src`
+    // is 0. BMI1, which feature `bmi2` covers.
+    pub fn tzcnt(&mut self, s: asm.Size, dst: asm.Gpr, src: asm.Rm) -> Result<(), asm.EncError> {
+        return self.f3_count(s, 0xbc, dst, src);
+    }
+
+    // `lzcnt dst, src` (`D`, `Q`): the count of leading zero bits, the operand width when `src`
+    // is 0. LZCNT, which feature `bmi2` covers.
+    pub fn lzcnt(&mut self, s: asm.Size, dst: asm.Gpr, src: asm.Rm) -> Result<(), asm.EncError> {
+        return self.f3_count(s, 0xbd, dst, src);
+    }
+
+    // Without the feature the CPU reads F3 0F BC / BD as `bsf` / `bsr`, so the encoding records
+    // `bmi2`.
+    fn f3_count(&mut self, s: asm.Size, opc: u8, dst: asm.Gpr, src: asm.Rm) -> Result<(), asm.EncError> {
+        if s.bits() < 32 { return Result.Err(asm.EncError.Invalid("tzcnt / lzcnt need a 32- or 64-bit operand")); }
+        let rm = asm.rm_enc(src);
+        let _ = self.rm_xb(rm)?;
+        self.enc(asm.Enc.{ pfx: Option.Some(0xf3u8), w: s.bits() == 64, rex8: false, opc: asm.opc2(0x0f, opc), reg: dst.num(), rm: rm, trailing: 0 })?;
+        self.note(vex_ops.F_BMI2);
+        return Result.Ok(());
+    }
+
     // ---- VEX (128 and 256 bit) ----
 
     // `vop dst, a, b`: the three-operand form of `sse_bin`, plus the AVX2 / FMA-only instructions

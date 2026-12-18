@@ -542,15 +542,22 @@ test fn cycles_through_layout_arguments() {
 }
 
 test fn consteval_resolves_type_alias_ctors() {
-    let src = "struct Pair<T> { pub a: T, pub b: u32 }\nenum Opt<T> { None, Some(T), Named { x: T, y: u32 } }\ntype GPair<T> = Pair<T>;\ntype U32Pair = Pair<u32>;\ntype GOpt<T> = Opt<T>;\ntype U32Opt = Opt<u32>;\nconst P0: Pair<u32> = U32Pair.{ a: 10, b: 20 };\nconst P1: Pair<u32> = GPair::<u32>.{ a: 3, b: 4 };\nconst O0: Opt<u32> = U32Opt.None;\nconst O1: Opt<u32> = GOpt::<u32>.Some(7);\nconst O2: Opt<u32> = GOpt::<u32>.Named.{ x: 5, y: 6 };\nconst DP: Pair<u32> = GPair.{ a: 9, b: 1 };\nconst DO: Opt<u32> = GOpt.Some(2);\nconst SUM: u32 = P0.a + P1.b + DP.a;\nfn main() -> i32 { return 0; }\n";
+    let src = "struct Pair<T> { pub a: T, pub b: u32 }\nenum Opt<T> { None, Some(T), Named { x: T, y: u32 } }\ntype GPair<T> = Pair<T>;\ntype U32Pair = Pair<u32>;\ntype GOpt<T> = Opt<T>;\ntype U32Opt = Opt<u32>;\nconst P0: Pair<u32> = U32Pair.{ a: 10, b: 20 };\nconst P1: Pair<u32> = GPair::<u32>.{ a: 3, b: 4 };\nconst O0: Opt<u32> = U32Opt.None;\nconst O1: Opt<u32> = GOpt::<u32>.Some(7);\nconst O2: Opt<u32> = GOpt::<u32>.Named.{ x: 5, y: 6 };\nconst DP: Pair<u32> = GPair.{ a: 9, b: 1 };\nconst DO: Opt<u32> = GOpt.Some(2);\nconst SUM: u32 = P0.a + P1.b;\nfn main() -> i32 { return 0; }\n";
     let (o, sg, d, _) = eval_src(src);
     debug.assert(d.len() == 0, "type alias ctors in consteval report zero diagnostics");
-    debug.assert(int_is(&o, &sg, "SUM", false, 23), "U32Pair and GPair fields evaluate");
-    let names = ["P0", "P1", "O0", "O1", "O2", "DP", "DO"];
+    debug.assert(int_is(&o, &sg, "SUM", false, 14), "U32Pair and GPair fields evaluate");
+    let names = ["P0", "P1", "O0", "O1", "O2"];
     for i in 0..names.len() {
         let dl = decl_of(&o, names[i]);
         let (st, _, _, _) = consteval.const_value(&sg.cx, dl);
         debug.assert(st == consteval.CV_OK, "alias ctor const evaluates cleanly");
+    }
+    // a generic alias without its arguments is E0201 `type-args`, also where the const's type
+    // could decide them: the body check reports it, the value is not evaluated
+    let undecided = ["DP", "DO"];
+    for i in 0..undecided.len() {
+        let (st, _, _, _) = consteval.const_value(&sg.cx, decl_of(&o, undecided[i]));
+        debug.assert(st != consteval.CV_OK, "alias ctor without arguments is no value");
     }
 }
 

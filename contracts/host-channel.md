@@ -1,4 +1,4 @@
-# Contract: host-service channel (internal ABI v2)
+# Contract: host-service channel (internal ABI v3)
 
 This is the protocol between the device runtime (`runtime-gpu/gpu/channel.stv`) and the host shim
 (`crates/stave-gpu-shim`). It is internal: user code never sees it. It is versioned by
@@ -180,23 +180,32 @@ once. Closing the sink's handle also clears the sink in the shim.
   `.stave.gpu`. A missing or truncated section, an unknown `shim_abi_version`, or a `PtxCompile`
   image in the base shim exits 125 with `stave: cannot start GPU program: <reason>`.
 - **Stack graph**: the image header (144 bytes) ends with the offset and length (`u64` each, at
-  128 and 136) of the call graph of its PTX, read from the PTX text the compiler emits. Nodes are
-  the functions the text defines plus one node per signature shape (return and parameter lists
-  without names) of the address-taken functions. A direct `call` is an edge to its target; a
-  `call` through a register is an edge to the shape node of its `.callprototype`, or to every
-  shape node when the prototype is not declared in the calling function or no address-taken
-  function has its shape; a shape node has an edge to each address-taken function of that shape.
-  Each function whose body names the entry stub `__stave_main` (the runtime calls the stub
-  there) has an edge to it. The stub is in no shape group unless something outside function
-  bodies, such as a data initializer, names it: then it is also address-taken like any other
-  function and grouped by shape. The table holds the strongly connected
-  components, callee first: `u32` names, components, callees, links; per component `u32` name
-  end, callee end, link end (cumulative), and entries; the `u32` callee components, each below
-  its caller's number; the links, `u32` pairs (caller, callee) of name indices of one component:
-  the edges between its functions, an edge through one of its shape nodes included (listed for
-  components of two or more functions); then the PTX names as a string directory (`u32` offset,
-  length) and a NUL-terminated pool. A component's first `entries` names are the functions a call
-  from another component reaches (0: any). Length 0: no graph.
+  128 and 136) of the call graph of its PTX. Functions, direct calls, calls through a register,
+  and the functions whose address is taken (named anywhere but in a header or as a direct `call`
+  target) are read from the PTX text the compiler emits; which functions a call through a
+  register reaches comes from the IR's fn types, since one PTX signature serves fn types the
+  program keeps apart (`fn(u64) -> u64` and `fn(usize) -> usize`). Nodes are the functions the
+  text defines plus hubs: one per fn type of a call through a fn value, and one for calls of no
+  known type. A direct `call` is an edge to its target. A function with a call through a register
+  has an edge to the hub of each fn type of its fn-value calls, or to the unknown hub when the IR
+  does not type all of them. A hub has an edge to each address-taken function the IR makes into a
+  fn value of a type it can be called at (the fn's parameters, with or without its environment
+  parameter, and its return type); the unknown hub has an edge to every address-taken function,
+  and every hub has one to an address-taken function the IR makes no fn value of. A call through
+  a fn value of one type of a function made at another, which only unsafe code can make, is not in
+  the graph. Each function whose body names the entry stub `__stave_main` (the runtime calls the
+  stub there) has an edge to it. The stub is in no hub unless something outside function bodies,
+  such as a data initializer, names it, or a function that names it has no call through a
+  register: then it is also address-taken like any other function. The table holds the strongly
+  connected components, callee first: `u32` names, components, callees, links; per component
+  `u32` name end, callee end, link end (cumulative), entries, and hubs; the `u32` callee
+  components, each below its caller's number; the links, `u32` pairs (caller, callee) of name
+  indices of one component: its internal edges (listed for components of two or more functions);
+  then the names as a string directory (`u32` offset, length) and a NUL-terminated pool. A
+  component's first `entries` names are the functions a call from another component reaches,
+  directly or through one of its hubs (0: any); its last `hubs` names are its hubs, with empty
+  names (listed for components of two or more functions). No link joins two hubs. Length 0: no
+  graph.
 
 ## Hardware stack bound
 
@@ -207,9 +216,11 @@ no such record exits 125 (`cannot read stack frame sizes: ...`).
 
 Without recursion a call stack holds each function at most once, and enters each component once,
 at one of its entries. A component's depth is the heaviest path from an entry over its links
-that repeats no function, plus the deepest of its callee components; the path search has a
-budget of 2^18 steps per component and 2^21 in all, past which a component weighs the sum of
-its frames. The bound is
+that repeats no function, plus the deepest of its callee components. A hub weighs nothing, and a
+path may pass through one more than once (two calls through fn values of one type on one stack).
+The path search of each component has 2^18 steps; once every component had its search, each one
+that ran out is searched again, in component order, with 2^20 steps. All searches share 2^21
+steps, past which a component weighs the sum of its frames. The bound is
 the deepest component plus the frames of every cubin function the graph does not name: the
 helpers ptxas adds, and any function whose name does not resolve, so an image with no graph (or
 with names that miss) gets the sum of all frames. A graph function without a frame record weighs

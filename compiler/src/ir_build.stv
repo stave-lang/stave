@@ -49,6 +49,7 @@ import std.vec;
 import ptx.callgraph as ptx_callgraph;
 import ptx.module as ptx_module;
 import wasm.module as wasm_module;
+import wasm.simd as wasm_simd;
 import x64.cg;
 import x64.module;
 import x64.stubs;
@@ -258,6 +259,30 @@ pub fn verify_why(lir_txt: &[u8]) -> vec.Vec<u8> {
 
 // Promotes canonical `lowered` module `m` to `checked` (extending and permuting `fn_nodes`),
 // runs `--release` full passes + bounds audit when `run_opt`, and captures requested dump text.
+// `half_hint`: when given and the module is a wasm32 release build, the f16/bf16 lane refusal
+// `wasm_simd.half_lane_refusal` words for the code before the optimizer (empty: none). It decides
+// nothing: codegen decides (dead ops included or not) and the hint only names the fn
+// (`name_half_refusal`).
+// Codegen's refusal in `err` from byte `mark` on, when it is the f16/bf16 lane refusal, replaced
+// by `hint` (`promote_and_opt`'s `half_hint`): the same rule asked before the optimizer moved the op.
+pub fn name_half_refusal(err: &mut vec.Vec<u8>, mark: usize, hint: &[u8]) {
+    if hint.len() == 0 || mark > err.len() { return; }
+    let what = mem.str_bytes(wasm_simd.HALF_REFUSAL);
+    let rest = &err.as_slice()[mark..err.len()];
+    let mut found = false;
+    if rest.len() >= what.len() {
+        for i in 0..rest.len() - what.len() + 1 {
+            if rest[i..i + what.len()].eq(what) {
+                found = true;
+                break;
+            }
+        }
+    }
+    if !found { return; }
+    err.truncate(mark);
+    fmt_cmd.push_refusal(err, "codegen", hint);
+}
+
 pub fn promote_and_opt(
     file: &string.String,
     m: &mut model.Module,
@@ -271,6 +296,7 @@ pub fn promote_and_opt(
     ir_out: &mut Option<vec.Vec<u8>>,
     want_opt: bool,
     opt_out: &mut Option<vec.Vec<u8>>,
+    half_hint: Option<&mut vec.Vec<u8>>,
     err: &mut vec.Vec<u8>,
 ) -> i32 {
     if release { m.mode = model.MODE_RELEASE; }
@@ -303,6 +329,13 @@ pub fn promote_and_opt(
                 *ir_out = Option.Some(ir_txt);
             } else {
                 if !verify_final_module(m, audit_lower, err) { return EXIT_BUG; }
+            }
+            // the f16/bf16 lane refusal of the code before inlining moves an op into its caller
+            if release && run_opt && bytes.is_wasm_target(m.target) {
+                match half_hint {
+                    Option.Some(h) => { *h = wasm_simd.half_lane_refusal(&*m); }
+                    Option.None => {}
+                }
             }
             if release && run_opt {
                 let mut o_txt = vec.Vec::<u8>.new();
@@ -658,6 +691,7 @@ fn put_stack_graph(g: &ptx_callgraph.CallGraph, out: &mut gpu_program_image.Stac
     out.callee_end.extend_from_slice(g.callee_end.as_slice());
     out.callees.extend_from_slice(g.callees.as_slice());
     out.entries.extend_from_slice(g.entries.as_slice());
+    out.hubs.extend_from_slice(g.hubs.as_slice());
     out.link_end.extend_from_slice(g.link_end.as_slice());
     out.links.extend_from_slice(g.links.as_slice());
 }
@@ -694,7 +728,7 @@ fn emit_and_link_gpu_target(rm: &model.Module, gpu_opts: &GpuBuildOpts, t_start:
     cfg.heap_max = if gpu_opts.cfg.heap_max_is_percent then gpu_program_image.HeapMax.PercentFree(gpu_opts.cfg.heap_max_val) else gpu_program_image.HeapMax.Bytes(gpu_opts.cfg.heap_max_val);
 
     let mut img = gpu_program_image.GpuProgramImage.new(cfg);
-    put_stack_graph(&ptx_callgraph.of_text(ptx_bytes.as_slice()), &mut img.stack_graph);
+    put_stack_graph(&ptx_callgraph.of_text(ptx_bytes.as_slice(), &ptx_callgraph.value_types(rm)), &mut img.stack_graph);
     img.ptx = ptx_bytes;
     populate_site_table(&mut img, rm);
     let mut img_bytes = vec.Vec::<u8>.new();

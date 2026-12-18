@@ -1,7 +1,7 @@
 # Stave language reference for agents (v0.7; grammar: contracts/grammar.ebnf)
 
 Stave = Rust-family syntax + borrow checker, **no lifetimes, no macros, no implicit anything**, SIMD in type system.
-Read whole file before writing Stave. Assume Rust **only** where this file is silent. Compiler is truth; error codes are in contracts/diagnostic-codes.md. Stage0 generates vector code on x86-64 and AArch64 (§4 Status); release builds optimize little; no GPU yet. Items marked *planned*, §4, and §7 describe design.
+Read whole file before writing Stave. Assume Rust **only** where this file is silent. Compiler is truth; error codes are in contracts/diagnostic-codes.md. Stage0 generates vector code on x86-64 and wasm32 (§4 Status); release builds optimize little; no GPU yet. Items marked *planned*, §4, and §7 describe design.
 
 ## 1. Differences from Rust (most common agent mistakes first)
 
@@ -16,7 +16,7 @@ Read whole file before writing Stave. Assume Rust **only** where this file is si
 | `pub use`, `geo::shapes` via `use geo` | none | No re-exports: `import geo;` gives `geo`'s items only, not `geo.shapes`: `import geo.shapes;` | one path per item |
 | prelude `Vec`, `String`, `drop` | `import std.vec;` → `vec.Vec::<u8>.new()`; `import std.string;` → `string.String` | Prelude = `pub` items of `std.core` (`Option Result Copy Send Sync Flat Frozen Drop Display Write`, operator traits) + built-in type names | small, explicit prelude |
 | `mod`, `use {..}`, `crate::` | none | Module = file. `src/a/b.stv` is `a.b` (a dot in a file or directory name = E0107); `src/a.stv` and `src/a/` may coexist. Imports acyclic (E0102) | file tree is the module tree |
-| `use Trait;` to call its methods | no import needed | `x.m()`: inherent and built-in methods at any deref level first, then trait impls of this package, `std`, direct dependencies, or the receiver type's package. Two traits with `m`, or two impls of one trait (`Tr<u32>`, `Tr<u64>`) = E0908: call `Trait.m(x)` / `Tr::<u32>.m(x)`. An inherent impl belongs in the package of its struct or enum, a trait impl in that of the trait or of the self type's head (built-in types: `std`); elsewhere: E0420 | method lookup needs no import state |
+| `use Trait;` to call its methods | no import needed | `x.m()`: inherent and built-in methods at any deref level first (E0912 warns), then trait impls of this package, `std`, direct dependencies, or the receiver type's package. Two traits with `m`, or two impls of one trait (`Tr<u32>`, `Tr<u64>`) = E0908: call `Trait.m(x)` / `Tr::<u32>.m(x)`. An inherent impl belongs in the package of its struct or enum, a trait impl in that of the trait or of the self type's head (built-in types: `std`); elsewhere: E0420 | method lookup needs no import state |
 | `let k = 7;` | `let k: i32 = 7;` or `7i32` | Literals have **no default type** (E0202). Type comes from annotation, param, field, variant payload, tuple element, other operand, or return type; an index is `usize`; a generic arg position takes the type inferred from the non-literal args, else a suffix | no inference across uses |
 | `S { a: 1, b: 2 }` | `S.{ a: 1, b: 2 }` | Struct literals **and** struct patterns use `.{` (one token, no space): `Shape.Rect.{ w, h }`. `S { … }` = E0014. Generic: `Cell::<u32>.{ v: 1u32 }`, or args inferred from the expected type or fields. `Self.{ .. }` inside impls | `{` after a name always opens a block: LL(1), parallel parse |
 | `S { a, b }` (shorthand) | `S.{ a: a, b: b }` | No field-init shorthand in literals. Pattern shorthand `S.{ a, b: p }` is allowed. Declarations keep plain `{`: `struct S { a: i32 }` | one spelling per construct |
@@ -50,7 +50,7 @@ Read whole file before writing Stave. Assume Rust **only** where this file is si
 
 Casts and overflow operators (outside the table: they contain `|`):
 - `as` lossless only: int to int of the same sign and no fewer bits, or unsigned to wider signed; `usize`/`isize` are `u64`/`i64` here (`i: usize`: `i as u32`, `i as i32`, `i as i64` are E0204, write `as%` or `as?`; `u32 as usize` is fine). `as%` wraps or truncates. `as|` saturates (float NaN → 0). `as?` returns `Option`. `as~` converts to a float type, rounding to nearest even (int→float, f64→f32, f32→f16 lanes). To its own type (bit copy): scalars, vectors, masks, refs, raw pointers only (else E0204).
-- `+% -% *% <<%` wrap. `+| -| *|` saturate. Compound forms: `+%= -%= *%= <<%= +|= -|= *|=`.
+- `+% -% *% <<%` wrap. `+| -| *|` saturate. Compound forms: `+%= -%= *%= <<%= +|= -|= *|=`. Int methods `popcount clz ctz mul_hi mul_wide rotl(n) rotr(n) bswap reverse_bits min max abs clamp div_ceil checked_add/sub/mul` (`None` where `+ - *` trap; rotate `n: u32` mod the width); `abs` (signed), `div_ceil` trap as `-x`, `/`; `clamp(lo, hi)` asserts `lo <= hi`.
 
 **Not in Stave** (write the right column):
 
@@ -68,7 +68,6 @@ Casts and overflow operators (outside the table: they contain `|`):
 | `pub(crate)`, struct update `..base`, `A = 1` discriminants | `pub`; write every field; undecided (§8) |
 | `b'a'`, `b".."`, `r".."` | the byte value (`97u8`); `"…"` with `\` escapes |
 | `i128`, `u128` (no such types) | multi-word math on `a.mul_wide(b) -> (hi, lo)` (i32/i64/u32/u64), `a.mul_hi(b)` (high half; any fixed-width int) |
-| `a.max(b)`, `x.abs()`, `x.sqrt()` on scalar ints / `f16` / `bf16` (E0208; `f32`/`f64` and vectors have them) | `if a > b then a else b`; scalar ints have `popcount clz ctz mul_hi mul_wide`; `f32`/`f64` have §4 float ops |
 
 Notes:
 - `unsafe("..") expr` is for value positions only. At statement start `unsafe` always opens a block: `unsafe("..") { *p = 1; }`, not `unsafe("..") *p = 1;`.
@@ -156,7 +155,7 @@ Same as Rust: `fn`, `let`/`let mut` (with `= e`, `= e else { .. };` whose `else`
 
 ## 4. SIMD
 
-**Status.** Stage0 checks vector code and lowers it to checked IR (fixed lane counts; the IR interpreter runs it). Vector machine code: x86-64 (`x86_64-linux`: up to 128 bits, SSE4.2; `x86_64-linux-v3`: up to 256 bits, AVX2) and `aarch64-linux` (Advanced SIMD, up to 128 bits); no f16/bf16 lanes. `wasm32`, `wasm32+simd128`: f16/bf16 lanes only move, select, and convert to/from f32/f64. Planned (not enforced): E0700/E0701 on `gpu-sm86`. Reserved: `TxN.load_first_fault` (E0208). E0601-E0604, E0607, E0704 are checked in part.
+**Status.** Stage0 checks vector code and lowers it to checked IR (fixed lane counts; the IR interpreter runs it). Vector machine code: x86-64 (`x86_64-linux`: up to 128 bits, SSE4.2; `x86_64-linux-v3`: up to 256 bits, AVX2), no f16/bf16 lanes; `wasm32`, `wasm32+simd128`: f16/bf16 lanes only move, select, and convert between float lane types. `aarch64-linux`: `check` only. Planned (not enforced): E0700/E0701 on `gpu-sm86`. Reserved: `TxN.load_first_fault` (E0208). E0601-E0604, E0607, E0704 are checked in part.
 
 **Types.** `TxN`: T ∈ `i8..i64 u8..u64 f32 f64 f16 bf16`, N a power of two from 2 to 64. Total width ≤ target register: 128 bits everywhere (portable), 256 needs `avx2`, 512 needs `v4` (`avx512f` alone is not enough). Too wide = E0702. Masks `maskWxN` are typed by lane **width** and count: `i32x8`, `u32x8` and `f32x8` compares all give `mask32x8`. `vec<T, N>` / `mask<W, N>` are E0609: write `f32x8` (a generic lane type is planned); lane counts and mask widths are literals, never a const param.
 
@@ -171,7 +170,7 @@ Same as Rust: `fn`, `let`/`let mut` (with `= e`, `= e else { .. };` whose `else`
 - arithmetic: `sqrt abs copysign(s) floor ceil round trunc fma(b, c) min max min_num max_num min_x86 max_x86` (floats; `round` ties to even), `div_lanes(b) div_const(k)` (ints), `mul_hi(b)` (ints: high half of the double-width product, signed iff the lanes are), `abs_wrap` (signed ints), `min max` (both)
   - `min`/`max` propagate NaN. `min_num`/`max_num` treat any NaN (quiet or signaling) as missing; two NaNs give a quiet NaN. `min_x86`/`max_x86` use x86 semantics (`a < b ? a : b`, `a > b ? a : b`); a NaN result has unspecified quiet bit and payload.
 - bitwise: `& | ^ ~ andnot(b)` (`a & ~b`), shifts `<< >> <<%` by a vector or a literal (`v << 3`: a lane value)
-- lane counting: `popcount clz`
+- lane counting: `popcount clz`; bits: `rotl(n) rotr(n)` (per-lane counts mod the width), `bswap reverse_bits` (ints)
 - compare `a < b` → mask. Masks: `& | ^ ~`, `m.select(a, b)` (a where set), `m.to_bits()` → smallest uint, `m.to_vec::<i32>()`, `m.rewiden::<16>()`; constructors `maskWxN.first_n(k)`, `maskWxN.all()`, `maskWxN.none()`. A mask lane is all zeros or all ones; one read from memory (`*p`, `p.read()`, in a loaded aggregate) is set iff any of its bits is
 - reductions (fixed tree): `reduce_add` (floats), `reduce_add_wrap` (ints), `reduce_min reduce_max reduce_and reduce_or`, `reduce_add_ordered(init)` (floats; sequential, init + v[0] + ..)
 - `scan_add` (floats), `scan_add_wrap` (ints)
@@ -400,7 +399,7 @@ fn double_all(xs: &mut [u64]) {
 ## 6. Tooling
 
 - Package: `stave.toml` (`name` required, `kind = "bin" | "lib"`, `version`, path-only `[dependencies]`, per-target `[target.<name>.dependencies]` merged over them, no `cfg`; contracts/cli.md) plus `src/main.stv` or `src/lib.stv`. Bad manifest, or a package or dependency named like a built-in package (`std`), = E1002.
-- `stave check` (fast, no codegen), `stave build [--release] [--target x86_64-linux-v3|aarch64-linux+sve]`, `stave run`, `stave test [--filter S [--exact]] [--runner CMD] [--input N]`, `stave unsafe-report`, `stave effects` (each fn's effects), `stave fmt [--check]` (the one layout), `stave fix [--dry-run]` (applies fixes whose `applicability` is `exact`, re-checks), `stave lowering --target T [--op OP]` (the target's lowering table), `stave explain E0601`. Planned: `stave grammar --format lark|gbnf|ebnf` (for constrained decoding of the code region), `stave caps-report` (OS capabilities each package reaches).
+- `stave check` (fast, no codegen), `stave build [--release] [--target x86_64-linux-v3|wasm32+simd128]`, `stave run`, `stave test [--filter S [--exact]] [--runner CMD] [--input N]`, `stave effects` (each fn's effects), `stave fmt [--check]` (the one layout), `stave explain E0601`. Planned (contracts/cli.md): `stave unsafe-report`, `stave fix [--dry-run]` (applies `exact` fixes, re-checks), `stave lowering --target T [--op OP]` (the lowering table), `stave grammar --format lark|gbnf|ebnf` (constrained decoding), `stave caps-report` (OS capabilities each package reaches).
 - `--diagnostics json` emits one JSON diagnostic per line, each with a fix and its `applicability` (`exact`, `maybe`, `placeholder`). Exit codes: 0 ok, 1 diagnostics, 2 usage, 3 compiler bug.
 - The default target is the baseline (v2 / neon), never auto-upgraded.
 - No warnings in v1 for unused imports, variables, `mut`, or private fns. Lint: E1411 (§2 `rec`).

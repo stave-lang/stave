@@ -39,7 +39,7 @@ pub fn emit_func(env: &isel.ModEnv, sigs: &mut abi.SigTable, f: usize, out: &mut
     let fallback_ord = blocks.order(m, f);
     if fallback_ord.len() == 0 {
         cx.fail("function has no reachable blocks");
-        return Result.Err(mem.replace(&mut cx.err, vec.Vec::<u8>.new()));
+        return Result.Err(cx.take_err());
     }
     let b0 = fallback_ord.as_slice()[0] as usize;
     let b0_tk = m.blk_tkind.as_slice()[bd.blo + b0];
@@ -56,7 +56,7 @@ pub fn emit_func(env: &isel.ModEnv, sigs: &mut abi.SigTable, f: usize, out: &mut
     } else {
         setup_locals_and_frame(&mut cx, &bd, fallback_ord.as_slice());
     }
-    if cx.failed() { return Result.Err(mem.replace(&mut cx.err, vec.Vec::<u8>.new())); }
+    if cx.failed() { return Result.Err(cx.take_err()); }
 
     if !single_fast && !use_structured {
         cx.pc_local = cx.alloc_local(abi.VT_I32);
@@ -73,7 +73,7 @@ pub fn emit_func(env: &isel.ModEnv, sigs: &mut abi.SigTable, f: usize, out: &mut
     if cx.frame_size > 0 {
         if cx.frame_size > 0xffff_fff0 {
             cx.fail("stack frame exceeds 32-bit address space");
-            return Result.Err(mem.replace(&mut cx.err, vec.Vec::<u8>.new()));
+            return Result.Err(cx.take_err());
         }
         let aligned = (cx.frame_size + 15) / 16 * 16;
         cx.op_u32(isel.OP_GLOBAL_GET, 0);
@@ -152,7 +152,7 @@ pub fn emit_func(env: &isel.ModEnv, sigs: &mut abi.SigTable, f: usize, out: &mut
         cx.op(isel.OP_UNREACHABLE);
     }
 
-    if cx.failed() { return Result.Err(mem.replace(&mut cx.err, vec.Vec::<u8>.new())); }
+    if cx.failed() { return Result.Err(cx.take_err()); }
     encode_locals(cx.decl_locals.as_slice(), out);
     out.extend_from_slice(cx.out.as_slice());
     out.push(isel.OP_END);
@@ -480,6 +480,14 @@ fn can_consumer_inline_read(cx: &isel.Cx, u: usize, pos: usize) -> bool {
     return true;
 }
 
+// The stack handoff contract. A value whose next emitted instruction `i` names it here is left on
+// the WebAssembly stack by its producer (`stack_only`, or `tee_next` when it has other uses) and not
+// read from a local, so `i` must consume it before it leaves any other value on the stack: the
+// handed value is the first value `i` takes. A consumer listed here therefore pushes operand 0
+// first (or spills it: `local.set`, `simd.vec_addr32`) and only then emits anything else; an
+// emitter that pushes some other value first would read the two in the wrong order, which
+// validation catches only when their types differ. The vector consumers (`want_vec`) check it as
+// they take the value (`isel.Cx.take_handed_vec`). Returns the handed value of `i`, else NONE.
 fn first_direct_pushed_val(cx: &isel.Cx, bd: &blocks.Body, bi: usize, i: usize, want_vec: bool) -> u32 {
     let m = cx.m;
     let op = m.ins_op.as_slice()[i];

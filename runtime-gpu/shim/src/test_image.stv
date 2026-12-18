@@ -193,10 +193,10 @@ fn build_minimal_elf(with_gpu_sec: bool, sec_bytes: &[u8]) -> vec.Vec<u8> {
 }
 
 test fn image_elf_extract_abi_version_and_truncation_errors() {
-    let wire = build_wire_image(2, image.FLAG_TIMINGS | image.FLAG_POLL_BUSY, ".version 7.3\n");
+    let wire = build_wire_image(3, image.FLAG_TIMINGS | image.FLAG_POLL_BUSY, ".version 7.3\n");
     let elf_ok = build_minimal_elf(true, wire.as_slice());
     let img = image.load_from_elf_bytes(elf_ok.as_slice()).unwrap();
-    debug.assert(img.shim_abi_version == 2 && img.config.timings && img.stack_graph.components() == 0 && img.config.poll_busy, "decoded config");
+    debug.assert(img.shim_abi_version == 3 && img.config.timings && img.stack_graph.components() == 0 && img.config.poll_busy, "decoded config");
     debug.assert(!img.config.alloc_check && img.config.block_r == 256, "remaining fields");
     let pz = img.ptx_z();
     debug.assert(pz.len() > 0 && pz.as_slice()[pz.len() - 1] == 0, "ptx_z NUL terminated");
@@ -217,7 +217,7 @@ test fn image_elf_extract_abi_version_and_truncation_errors() {
     match image.load_from_elf_bytes(elf_v9.as_slice()) {
         Result.Ok(_) => { debug.assert(false, "abi mismatch must error"); }
         Result.Err(msg) => {
-            debug.assert(str_eq(msg.as_str(), "image ABI version 9, shim expects 2"), "exact ABI mismatch msg");
+            debug.assert(str_eq(msg.as_str(), "image ABI version 9, shim expects 3"), "exact ABI mismatch msg");
         }
     }
 
@@ -304,7 +304,7 @@ test fn report_and_timings_formatting() {
         "device fault line",
     );
 
-    let wire = build_wire_image(2, image.FLAG_TIMINGS, ".version 7.3\n");
+    let wire = build_wire_image(3, image.FLAG_TIMINGS, ".version 7.3\n");
     let img = image.parse_section_bytes(wire.as_slice()).unwrap();
 
     let mut err = chmem.ErrorRecord.zero();
@@ -407,4 +407,53 @@ test fn report_and_timings_formatting() {
     debug.assert(rt.regions == 11 && rt.vgrids == 22, "apply_ctl regions and virtual_grids");
     debug.assert(rt.idle_enter == 3 && rt.idle_leave == 2, "apply_ctl idle counters");
     debug.assert(rt.grow_steps == 4 && rt.frame_high_water == 16384, "apply_ctl heap_grow_steps and frame_stack_hw");
+}
+
+// The image of `build_wire_image` with a stack graph of one component: names `a`, `b` and one
+// more, the first `entries` of them entries and the last `hubs` hubs; links a -> 2, 2 -> b,
+// b -> a.
+fn wire_with_graph(entries: u32, hubs: u32) -> vec.Vec<u8> {
+    let mut out = build_wire_image(3, 0, ".version 7.3\n");
+    while (out.len() & 7) != 0 { out.push(0); }
+    let at = out.len();
+    let mut t = vec.Vec::<u8>.new();
+    push32(&mut t, 3);
+    push32(&mut t, 1);
+    push32(&mut t, 0);
+    push32(&mut t, 3);
+    push32(&mut t, 3);
+    push32(&mut t, 0);
+    push32(&mut t, 3);
+    push32(&mut t, entries);
+    push32(&mut t, hubs);
+    for x in [0u32, 2, 2, 1, 1, 0] { push32(&mut t, x); }
+    let pool = t.len() + 24;
+    push32(&mut t, pool as% u32);
+    push32(&mut t, 1);
+    push32(&mut t, (pool + 2) as% u32);
+    push32(&mut t, 1);
+    push32(&mut t, (pool + 4) as% u32);
+    push32(&mut t, 0);
+    t.extend_from_slice(smem.str_bytes("a"));
+    t.push(0);
+    t.extend_from_slice(smem.str_bytes("b"));
+    t.push(0);
+    t.push(0);
+    out.extend_from_slice(t.as_slice());
+    let len = t.len() as u64;
+    wr64(out.as_mut_slice(), 128, at as u64);
+    wr64(out.as_mut_slice(), 136, len);
+    return out;
+}
+
+test fn stack_graph_hubs_decode_and_are_checked() {
+    let ok = wire_with_graph(1, 1);
+    let img = image.parse_section_bytes(ok.as_slice()).unwrap();
+    let g = &img.stack_graph;
+    debug.assert(g.components() == 1 && g.names.len() == 3 && g.names.get_ref(2).len() == 0, "names, the hub's empty");
+    debug.assert(g.entries.as_slice()[0] == 1 && g.hubs.as_slice()[0] == 1 && g.links.len() == 6, "entries, hubs, links");
+    let crowded = wire_with_graph(3, 1);
+    debug.assert(image.parse_section_bytes(crowded.as_slice()).is_err(), "every name an entry, and one more a hub");
+    let hub_to_hub = wire_with_graph(1, 2);
+    debug.assert(image.parse_section_bytes(hub_to_hub.as_slice()).is_err(), "a link between two hubs");
 }

@@ -7,9 +7,11 @@ on:
   merge_group:
 permissions:
   contents: read
+# A newer push to a pull request cancels its older run; every push to main runs to the end, so each
+# main sha caches its manifests.
 concurrency:
   group: check-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   CI: "1"
   # A native test leg that cannot run here (CPU feature, qemu-aarch64) fails instead of skipping.
@@ -82,7 +84,110 @@ jobs:
           chmod +x target/seed-bin/B
           echo "STAVE_STAGE1_BIN=$PWD/target/seed-bin/B" >> "$GITHUB_ENV"
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-user binutils-aarch64-linux-gnu
+      # Beside each hash manifest the leg writes its item manifest (MANIFEST.items, the item kinds
+      # of tools/ci-step/golden-lib.sh), which the report uses to say where a dump changed.
       - run: sh tools/ci-step/run.sh ${{ matrix.step }}
+        env:
+          STAVE_MANIFEST_ITEMS: "1"
+      # The hash manifests a leg wrote (target/golden-manifest/) are not compared here: each leg
+      # uploads its part, and the golden-manifest job merges and reports them. A failed upload
+      # only costs the report: it never fails the leg.
+      - if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: golden-manifest-part-${{ strategy.job-index }}
+          path: target/golden-manifest
+          if-no-files-found: ignore
+          retention-days: 1
+  # Merges the legs' hash manifests and reports how they differ from main's in the job summary.
+  # It never fails on a difference, and the required `check` job does not wait for it; a report
+  # that cannot be made fails this job, with an error annotation. A push to main whose gates all
+  # passed caches its manifest under its sha. A pull request's gates test the merge commit, so it
+  # restores the manifest of that commit's first parent, the main sha it merges into, else the
+  # newest one cached (and says so).
+  golden-manifest:
+    needs: [scope, gates]
+    if: always() && needs.gates.result != 'skipped' && needs.gates.result != 'cancelled'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: golden-manifest-part-*
+          path: target/golden-head
+          merge-multiple: true
+      - run: mkdir -p target/golden-head
+      - uses: actions/upload-artifact@v4
+        with:
+          name: golden-manifest
+          path: target/golden-head
+          if-no-files-found: ignore
+          retention-days: 30
+      - if: github.event_name == 'push' && needs.gates.result == 'success'
+        run: mkdir -p target && cp -R target/golden-head target/golden-manifest
+      - if: github.event_name == 'push' && needs.gates.result == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: target/golden-manifest
+          key: golden-manifest-${{ github.sha }}
+      - id: base
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          p=$(git rev-parse --verify -q HEAD^1) || p=""
+          echo "sha=${p:-$BASE}" >> "$GITHUB_OUTPUT"
+      - id: restore
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: target/golden-manifest
+          key: golden-manifest-${{ steps.base.outputs.sha }}
+          restore-keys: golden-manifest-
+      - if: github.event_name == 'pull_request'
+        env:
+          WANT: ${{ steps.base.outputs.sha }}
+          GOT: ${{ steps.restore.outputs.cache-matched-key }}
+          GATES: ${{ needs.gates.result }}
+        run: |
+          {
+            echo "## Golden manifests (report only)"
+            echo
+            if [ -z "$GOT" ]; then
+              echo "No manifest of main is cached: every file counts as new."
+            elif [ "$GOT" != "golden-manifest-$WANT" ]; then
+              echo "No manifest for main at $WANT, which this pull request merges into; compared with the newest cached one, ${GOT#golden-manifest-}, so some differences may come from main."
+            else
+              echo "Compared with main at $WANT, which this pull request merges into."
+            fi
+            [ "$GATES" = success ] || echo "Some gate legs failed: their manifests are missing or partial."
+            echo
+            rc=0
+            sh tools/ci-step/golden-report.sh --manifests target/golden-manifest target/golden-head || rc=$?
+            [ "$rc" = 0 ] || printf '\n**golden-report failed (exit %s): the report above is partial.**\n' "$rc"
+          } > target/golden-report.md
+          # A step summary holds at most 1 MiB; the whole report is the golden-report artifact.
+          if [ "$(wc -c < target/golden-report.md)" -gt 900000 ]; then
+            head -c 900000 target/golden-report.md | sed '$d'
+            printf '\n\nReport cut at 900 kB: the whole of it is the golden-report artifact.\n'
+          else
+            cat target/golden-report.md
+          fi >> "$GITHUB_STEP_SUMMARY"
+          if [ "$rc" != 0 ]; then
+            echo "::error::golden-report failed (exit $rc): the golden manifest report is partial (see the log)"
+            exit 1
+          fi
+      - if: always() && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: golden-report
+          path: target/golden-report.md
+          if-no-files-found: ignore
+          retention-days: 30
   # The required status check is this job: it runs on every event and succeeds only when the
   # scope is known and every leg either passed or was left out for a markdown-only diff. The
   # result of a matrix job is `success` only when each of its legs succeeded.

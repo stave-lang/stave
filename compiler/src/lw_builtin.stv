@@ -25,6 +25,29 @@ const BL_PREFETCH: u8 = lw_chain_st.BL_PREFETCH;
 const BL_SOA: u8 = lw_chain_st.BL_SOA;
 const BL_FLOAT_OP: u8 = lw_chain_st.BL_FLOAT_OP;
 const BL_FLOAT_CLAMP: u8 = lw_chain_st.BL_FLOAT_CLAMP;
+const BL_ROTATE: u8 = lw_chain_st.BL_ROTATE;
+const BL_INT_OP: u8 = lw_chain_st.BL_INT_OP;
+
+// The scalar int methods with arguments, as `BL_INT_OP`'s sub-kind.
+const IM_MIN: u16 = 0;
+const IM_MAX: u16 = 1;
+const IM_CLAMP: u16 = 2;
+const IM_CHECKED_ADD: u16 = 3;
+const IM_CHECKED_SUB: u16 = 4;
+const IM_CHECKED_MUL: u16 = 5;
+const IM_DIV_CEIL: u16 = 6;
+const IM_NONE: u16 = 0xffff;
+
+fn int_method(name: &[u8]) -> u16 {
+    if name.eq(mem.str_bytes("min")) { return IM_MIN; }
+    if name.eq(mem.str_bytes("max")) { return IM_MAX; }
+    if name.eq(mem.str_bytes("clamp")) { return IM_CLAMP; }
+    if name.eq(mem.str_bytes("checked_add")) { return IM_CHECKED_ADD; }
+    if name.eq(mem.str_bytes("checked_sub")) { return IM_CHECKED_SUB; }
+    if name.eq(mem.str_bytes("checked_mul")) { return IM_CHECKED_MUL; }
+    if name.eq(mem.str_bytes("div_ceil")) { return IM_DIV_CEIL; }
+    return IM_NONE;
+}
 
 fn scalar_float_ir_op(name: &[u8]) -> (u16, u8) {
     if name.eq(mem.str_bytes("abs")) { return (irt.IR_T_KW_ABS, 0); }
@@ -162,6 +185,20 @@ impl lw.Lower {
             }
         } else if kind == BL_FLOAT_CLAMP {
             self.finish_float_clamp(x, tok, ty, op0, vs.as_slice());
+        } else if kind == BL_ROTATE {
+            if vs.len() < 1 {
+                self.internal(tok, "rotate");
+                self.never_value();
+            } else {
+                // the `u32` count in the operand's type: its low bits, all the op reads
+                let mut n = vs.as_slice()[0];
+                let u32t = self.t_int(false, types.W_32);
+                if ty != u32t { n = self.op1(irt.IR_T_CAST_DOT_WRAP, ty, n); }
+                let r = self.op2(op2, ty, op0, n);
+                self.value(r, ty);
+            }
+        } else if kind == BL_INT_OP {
+            self.finish_int_op(x, tok, ty, aux, op2, op0, vs.as_slice());
         }
         if !self.going() { return; }
         self.pop_builtin(bid);
@@ -189,6 +226,83 @@ impl lw.Lower {
         let m = self.op2(irt.IR_T_KW_MAX, ty, v, lo);
         let r = self.op2(irt.IR_T_KW_MIN, ty, m, hi);
         self.value(r, ty);
+    }
+
+    // Scalar int method m (`IM_*`) on a of type t with arguments vs; rt the result type (the
+    // `Option` instance of the checked ops). `min max` select; `clamp` traps `Assert` unless
+    // `lo <= hi`; `div_ceil` traps as `/` does; the checked ops are one op each.
+    fn finish_int_op(&mut self, x: &lw.In, tok: u32, t: u32, rt: u32, m: u16, a: u64, vs: &[u64]) {
+        let need: usize = if m == IM_CLAMP then 2 else 1;
+        if vs.len() < need {
+            self.internal(tok, "int method");
+            self.never_value();
+            return;
+        }
+        let b = vs[0];
+        let bt = self.t_bool();
+        if m == IM_MIN || m == IM_MAX {
+            let c = self.op2(if m == IM_MIN then irt.IR_T_KW_LT else irt.IR_T_KW_GT, bt, a, b);
+            let r = self.opn(irt.IR_T_KW_SELECT, t, &[c, a, b]);
+            self.value(r, t);
+            return;
+        }
+        if m == IM_CLAMP {
+            let hi = vs[1];
+            let ok = self.op2(irt.IR_T_KW_LE, bt, b, hi);
+            let ok_b = self.create_block();
+            let fail_b = self.create_block();
+            let empty = vec.Vec::<u64>.new();
+            self.cbr(ok, ok_b, empty.as_slice(), fail_b, empty.as_slice());
+            self.switch_to(fail_b);
+            let _ = self.trapping(x, tok, irt.IR_T_PANIC_DOT_ASSERT, NONE, empty.as_slice());
+            self.unreachable();
+            self.switch_to(ok_b);
+            let below = self.op2(irt.IR_T_KW_LT, bt, a, b);
+            let lo_cut = self.opn(irt.IR_T_KW_SELECT, t, &[below, b, a]);
+            let above = self.op2(irt.IR_T_KW_GT, bt, lo_cut, hi);
+            let r = self.opn(irt.IR_T_KW_SELECT, t, &[above, hi, lo_cut]);
+            self.value(r, t);
+            return;
+        }
+        if m == IM_CHECKED_ADD || m == IM_CHECKED_SUB || m == IM_CHECKED_MUL {
+            let o = if m == IM_CHECKED_ADD then irt.IR_T_KW_CHECKED_ADD else if m == IM_CHECKED_SUB then irt.IR_T_KW_CHECKED_SUB else irt.IR_T_KW_CHECKED_MUL;
+            let r = self.op2(o, rt, a, b);
+            self.value(r, rt);
+            return;
+        }
+        // div_ceil: the truncated quotient, one up when the remainder is nonzero and has the
+        // divisor's sign (then the quotient is below the type's max)
+        let q = self.trapping(x, tok, irt.IR_T_KW_DIV, t, &[a, b]);
+        if q == lw.NO {
+            self.never_value();
+            return;
+        }
+        let rm = self.trapping(x, tok, irt.IR_T_KW_REM, t, &[a, b]);
+        let z = self.int(0);
+        let mut up = self.op2(irt.IR_T_KW_NE, bt, rm, z);
+        if self.tab.is_signed(t) {
+            let sx = self.op2(irt.IR_T_KW_XOR, t, rm, b);
+            let same = self.op2(irt.IR_T_KW_GE, bt, sx, z);
+            up = self.op2(irt.IR_T_KW_AND, bt, up, same);
+        }
+        let one = self.int(1);
+        let q1 = self.op2(irt.IR_T_ADD_DOT_WRAP, t, q, one);
+        let r = self.opn(irt.IR_T_KW_SELECT, t, &[up, q1, q]);
+        self.value(r, t);
+    }
+
+    // `abs` of signed int a of type t: traps `Overflow` on the type's min, as `-a` does.
+    fn int_abs(&mut self, x: &lw.In, tok: u32, t: u32, a: u64) {
+        let bt = self.t_bool();
+        let z = self.int(0);
+        let neg = self.op2(irt.IR_T_KW_LT, bt, a, z);
+        let n = self.trapping(x, tok, irt.IR_T_KW_NEG, t, &[a]);
+        if n == lw.NO {
+            self.never_value();
+            return;
+        }
+        let r = self.opn(irt.IR_T_KW_SELECT, t, &[neg, n, a]);
+        self.value(r, t);
     }
 
     pub fn finish_mul_hi(&mut self, x: &lw.In, tok: u32, t: u32, a: u64, aux: u32, vs: &[u64]) {
@@ -545,6 +659,39 @@ impl lw.Lower {
             self.value(r, pty);
             return;
         }
+        if name.eq(mem.str_bytes("bswap")) || name.eq(mem.str_bytes("reverse_bits")) {
+            let a = self.read(x, e);
+            self.pop_value();
+            if a == lw.NO {
+                self.never_value();
+                return;
+            }
+            let o = if name.eq(mem.str_bytes("bswap")) then irt.IR_T_KW_BSWAP else irt.IR_T_KW_REVERSE_BITS;
+            let r = self.op1(o, pty, a);
+            self.value(r, pty);
+            return;
+        }
+        if name.eq(mem.str_bytes("rotl")) || name.eq(mem.str_bytes("rotr")) {
+            if self.tab.tag_of(pty) != types.TK_INT {
+                self.internal(tok, "rotate");
+                return;
+            }
+            let a = self.read(x, e);
+            self.pop_value();
+            if a == lw.NO {
+                self.never_value();
+                return;
+            }
+            self.sig.clear();
+            let u32t = self.t_int(false, types.W_32);
+            self.sig.push(u32t);
+            let o = if name.eq(mem.str_bytes("rotl")) then irt.IR_T_KW_ROTL else irt.IR_T_KW_ROTR;
+            let bid = self.alloc_builtin(BL_ROTATE, tok, pty, a, 0, o);
+            self.frame3(lw_chain_st.OP_BUILTIN, NONE, bid as% u32, 0, 0);
+            self.push_args(args_node);
+            return;
+        }
+        if self.tab.tag_of(pty) == types.TK_INT && self.enter_scalar_int(x, e, pty, rt, tok, name, args_node) { return; }
         if self.tab.tag_of(pty) == types.TK_FLOAT && self.enter_scalar_float(x, e, pty, tok, name, args_node) { return; }
         if name.eq(mem.str_bytes("read")) {
             let (inner, _, _) = self.pointee(pty);
@@ -652,6 +799,29 @@ impl lw.Lower {
             return;
         }
         self.refuse(tok, "unsupported built-in method");
+    }
+
+    fn enter_scalar_int(&mut self, x: &lw.In, e: usize, pty: u32, rt: u32, tok: u32, name: &[u8], args_node: u32) -> bool {
+        let abs = name.eq(mem.str_bytes("abs"));
+        let m = int_method(name);
+        if !abs && m == IM_NONE { return false; }
+        let a = self.read(x, e);
+        self.pop_value();
+        if a == lw.NO {
+            self.never_value();
+            return true;
+        }
+        if abs {
+            self.int_abs(x, tok, pty, a);
+            return true;
+        }
+        self.sig.clear();
+        self.sig.push(pty);
+        if m == IM_CLAMP { self.sig.push(pty); }
+        let bid = self.alloc_builtin(BL_INT_OP, tok, pty, a, rt, m);
+        self.frame3(lw_chain_st.OP_BUILTIN, NONE, bid as% u32, 0, 0);
+        self.push_args(args_node);
+        return true;
     }
 
     fn enter_scalar_float(&mut self, x: &lw.In, e: usize, pty: u32, tok: u32, name: &[u8], args_node: u32) -> bool {

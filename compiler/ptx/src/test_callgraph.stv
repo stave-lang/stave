@@ -1,6 +1,6 @@
 // Tests of the call graph read from PTX text: direct calls, declarations, multi-line entry
-// headers, cycles with their links and entries, indirect calls resolved by prototype shape, the
-// unresolved fallbacks, and the entry stub.
+// headers, cycles with their links, hubs and entries, calls through fn values resolved by fn type,
+// the untyped fallbacks, the entry stub, and the size of a large hub's component.
 import callgraph;
 import ir.bytes;
 import std.debug;
@@ -8,14 +8,31 @@ import std.idx;
 import std.mem;
 import std.vec;
 
-// The call graph of the PTX text made of `lines`.
-fn graph_of(lines: &[&str]) -> callgraph.CallGraph {
+// The call graph of the PTX text made of `lines`, its fn-value calls typed by `vt`.
+fn typed_graph_of(lines: &[&str], vt: &callgraph.ValueTypes) -> callgraph.CallGraph {
     let mut o = vec.Vec::<u8>.new();
     for i in 0..lines.len() {
         bytes.push_str(&mut o, lines[i]);
         o.push(10);
     }
-    return callgraph.of_text(o.as_slice());
+    return callgraph.of_text(o.as_slice(), vt);
+}
+
+// The call graph of the PTX text made of `lines`, no fn-value call typed.
+fn graph_of(lines: &[&str]) -> callgraph.CallGraph {
+    return typed_graph_of(lines, &callgraph.ValueTypes.new());
+}
+
+// Function `name` calls through fn values of the types `keys` only.
+fn caller(vt: &mut callgraph.ValueTypes, name: &str, keys: &[u32]) {
+    vt.callers.push_row(mem.str_bytes(name));
+    vt.caller_keys.push_row(keys);
+}
+
+// Function `name` is a fn value that calls of the types `keys` reach.
+fn target(vt: &mut callgraph.ValueTypes, name: &str, keys: &[u32]) {
+    vt.targets.push_row(mem.str_bytes(name));
+    vt.target_keys.push_row(keys);
 }
 
 fn comp(g: &callgraph.CallGraph, name: &str) -> u32 {
@@ -79,7 +96,7 @@ test fn direct_calls_and_multi_line_entry() {
         "\tret;",
         "}",
     ]);
-    debug.assert(g.names.rows() == 3 && g.components() == 3, "three functions, no shape node");
+    debug.assert(g.names.rows() == 3 && g.components() == 4, "three functions and the unknown hub");
     debug.assert(callees_below(&g), "callees first");
     let e = comp(&g, "e");
     let b = comp(&g, "b");
@@ -109,13 +126,15 @@ test fn a_cycle_is_one_component() {
     debug.assert(comp(&g, "z") < comp(&g, "a") && callees_below(&g), "z is below the cycle");
 }
 
-test fn indirect_calls_reach_address_taken_fns_of_their_shape() {
-    let g = graph_of(&[
+// The graph of three fns of one PTX signature, `two`, `one`, and `same`, and `caller`, which takes
+// the addresses of `two` and `one` and calls through a register; `vt` types its fn-value calls.
+fn with_caller(vt: &callgraph.ValueTypes) -> callgraph.CallGraph {
+    return typed_graph_of(&[
         ".func (.param .u64 two_ret_0) two(.param .u64 two_param_0, .param .u64 two_env)",
         "{",
         "\tret;",
         "}",
-        ".func one(.param .u64 one_env)",
+        ".func (.param .u64 one_ret_0) one(.param .u64 one_param_0, .param .u64 one_env)",
         "{",
         "\tret;",
         "}",
@@ -132,36 +151,87 @@ test fn indirect_calls_reach_address_taken_fns_of_their_shape() {
         "\t\tcall (__c0_r), %rd1, (__c0_a0, __c0_env), _proto_0;",
         "\t}",
         "}",
-    ]);
+    ], vt);
+}
+
+test fn calls_through_fn_values_reach_the_fns_of_their_type() {
+    let mut vt = callgraph.ValueTypes.new();
+    caller(&mut vt, "caller", &[1u32]);
+    target(&mut vt, "two", &[1u32]);
+    target(&mut vt, "one", &[2u32]);
+    target(&mut vt, "same", &[1u32]);
+    let g = with_caller(&vt);
     let c = comp(&g, "caller");
-    debug.assert(reaches(&g, c, comp(&g, "two")), "the matching address-taken fn is a target");
-    debug.assert(!reaches(&g, c, comp(&g, "one")), "another shape is no target");
+    debug.assert(reaches(&g, c, comp(&g, "two")), "the address-taken fn of the call's type is a target");
+    debug.assert(!reaches(&g, c, comp(&g, "one")), "one of the same PTX signature and another fn type is no target");
     debug.assert(!reaches(&g, c, comp(&g, "same")), "a fn whose address is never taken is no target");
     debug.assert(callees_below(&g), "callees first");
 }
 
-test fn an_unknown_prototype_reaches_every_address_taken_fn() {
-    let g = graph_of(&[
-        ".global .align 8 .u64 tbl[1] = {one};",
-        ".func one(.param .u64 one_env)",
-        "{",
-        "\tret;",
-        "}",
-        ".func (.param .u64 two_ret_0) two(.param .u64 two_param_0)",
-        "{",
-        "\tret;",
-        "}",
-        ".func caller()",
-        "{",
-        "\tmov.u64 %rd1, two;",
-        "\tcall %rd1, (__c0_a0), _proto_9;",
-        "}",
-    ]);
+test fn a_call_of_no_known_type_reaches_every_address_taken_fn() {
+    let g = with_caller(&callgraph.ValueTypes.new());
     let c = comp(&g, "caller");
     debug.assert(reaches(&g, c, comp(&g, "one")) && reaches(&g, c, comp(&g, "two")), "every address-taken fn");
+    debug.assert(!reaches(&g, c, comp(&g, "same")), "but no other");
 }
 
-test fn a_shape_node_on_a_cycle_joins_it() {
+test fn an_address_taken_fn_the_ir_makes_no_value_of_joins_every_hub() {
+    let mut vt = callgraph.ValueTypes.new();
+    caller(&mut vt, "caller", &[1u32]);
+    target(&mut vt, "two", &[2u32]);
+    let g = with_caller(&vt);
+    let c = comp(&g, "caller");
+    debug.assert(reaches(&g, c, comp(&g, "one")), "one: no IR fact, so any call reaches it");
+    debug.assert(!reaches(&g, c, comp(&g, "two")), "two: of another type");
+}
+
+test fn fns_of_one_signature_and_two_fn_types_make_no_false_cycle() {
+    // `h1` and `h2` are fn values of type 1 (`fn(u64) -> u64`) and call through values of type 2
+    // (`fn(usize) -> usize`); `leaf` is of type 2. PTX gives all three one signature.
+    let lines = [
+        ".func (.param .u64 leaf_ret_0) leaf(.param .u64 leaf_param_0, .param .u64 leaf_env)",
+        "{",
+        "\tret;",
+        "}",
+        ".func (.param .u64 h1_ret_0) h1(.param .u64 h1_param_0, .param .u64 h1_env)",
+        "{",
+        "\tcall (__c0_r), %rd1, (__c0_a0, __c0_env), _proto_0;",
+        "}",
+        ".func (.param .u64 h2_ret_0) h2(.param .u64 h2_param_0, .param .u64 h2_env)",
+        "{",
+        "\tcall (__c0_r), %rd1, (__c0_a0, __c0_env), _proto_0;",
+        "}",
+        ".func main()",
+        "{",
+        "\tmov.u64 %rd1, h1;",
+        "\tmov.u64 %rd2, h2;",
+        "\tmov.u64 %rd3, leaf;",
+        "\tcall (__c0_r), %rd1, (__c0_a0, __c0_env), _proto_0;",
+        "}",
+    ];
+    let mut vt = callgraph.ValueTypes.new();
+    caller(&mut vt, "main", &[1u32]);
+    caller(&mut vt, "h1", &[2u32]);
+    caller(&mut vt, "h2", &[2u32]);
+    target(&mut vt, "h1", &[1u32]);
+    target(&mut vt, "h2", &[1u32]);
+    target(&mut vt, "leaf", &[2u32]);
+    let g = typed_graph_of(&lines, &vt);
+    debug.assert(comp(&g, "h1") != comp(&g, "h2") && g.links.len() == 0, "no cycle");
+    debug.assert(reaches(&g, comp(&g, "main"), comp(&g, "h1")) && reaches(&g, comp(&g, "h2"), comp(&g, "leaf")), "main -> h1, h2 -> leaf");
+    // With one fn type for all, the handlers call each other: one component.
+    let mut one = callgraph.ValueTypes.new();
+    caller(&mut one, "main", &[1u32]);
+    caller(&mut one, "h1", &[1u32]);
+    caller(&mut one, "h2", &[1u32]);
+    target(&mut one, "h1", &[1u32]);
+    target(&mut one, "h2", &[1u32]);
+    target(&mut one, "leaf", &[1u32]);
+    let g1 = typed_graph_of(&lines, &one);
+    debug.assert(comp(&g1, "h1") == comp(&g1, "h2"), "a real cycle of fn values");
+}
+
+test fn a_hub_on_a_cycle_joins_it() {
     let g = graph_of(&[
         ".func (.param .u64 m_ret_0) m(.param .u64 m_env)",
         "{",
@@ -170,28 +240,12 @@ test fn a_shape_node_on_a_cycle_joins_it() {
         "\tcall (__c0_r), %rd1, (__c0_env), _proto_0;",
         "}",
     ]);
-    debug.assert(g.components() == 1 && g.names.rows() == 1, "m and its shape node are one component");
-}
-
-test fn a_prototype_of_no_known_shape_reaches_every_address_taken_fn() {
-    let g = graph_of(&[
-        ".func (.param .u64 two_ret_0) two(.param .u64 two_param_0, .param .u64 two_env)",
-        "{",
-        "\tret;",
-        "}",
-        ".func caller()",
-        "{",
-        "\tmov.u64 %rd1, two;",
-        "\t_proto_0: .callprototype (.param .b64 _) _ (.param .b64 _, .param .b64 _);",
-        "\tcall (__c0_r), %rd1, (__c0_a0, __c0_env), _proto_0;",
-        "}",
-    ]);
-    debug.assert(reaches(&g, comp(&g, "caller"), comp(&g, "two")), "an ABI-equal spelling still reaches two");
+    debug.assert(g.components() == 1 && g.names.rows() == 1 && g.hubs.as_slice()[0] == 0, "m and the hub are one component, which lists m only");
 }
 
 test fn the_main_stub_is_reached_only_from_where_its_address_is_taken() {
-    // `__stave_main` has the shape of `g`, and `user` calls through that shape: grouping the stub
-    // by shape would put entry, __stave_main, main, and user on one false cycle.
+    // `__stave_main` has the PTX signature of `g`, and `user` calls through it: putting the stub
+    // in a hub would put entry, __stave_main, main, and user on one false cycle.
     let g = graph_of(&[
         ".func (.param .u64 g_ret_0) g(.param .u64 g_param_0, .param .u64 g_env)",
         "{",
@@ -226,8 +280,34 @@ test fn the_main_stub_is_reached_only_from_where_its_address_is_taken() {
     debug.assert(g.links.len() == 0, "no component of two functions");
 }
 
-test fn a_cycle_lists_its_links_and_entries_first() {
-    // top -> s1, s2 directly; s1 and s2 call back through top's shape; out calls top.
+test fn a_main_stub_called_away_from_its_address_is_address_taken() {
+    // `entry` takes the stub's address but does not call through a register: `run` does. The
+    // stub is then reached from every call through a fn value, `run`'s included.
+    let g = graph_of(&[
+        ".func main()",
+        "{",
+        "\tret;",
+        "}",
+        ".func (.param .u64 __stave_main_ret_0) __stave_main(.param .u64 __stave_main_param_0, .param .u64 __stave_main_env)",
+        "{",
+        "\tcall main, ();",
+        "}",
+        ".func run(.param .u64 run_param_0)",
+        "{",
+        "\tcall (__c1_r), %rd1, (__c1_a0, __c1_env), _proto_1;",
+        "}",
+        ".func entry()",
+        "{",
+        "\tmov.u64 %rd1, __stave_main;",
+        "\tcall run, (%rd1);",
+        "}",
+    ]);
+    let sm = comp(&g, "__stave_main");
+    debug.assert(reaches(&g, comp(&g, "run"), sm) && reaches(&g, sm, comp(&g, "main")), "run -> __stave_main -> main");
+}
+
+test fn a_cycle_lists_its_links_hubs_and_entries_first() {
+    // top -> s1, s2 directly; s1 and s2 call back through a fn value; out calls top.
     let g = graph_of(&[
         ".func (.param .u64 top_ret_0) top(.param .u64 top_env)",
         "{",
@@ -253,11 +333,69 @@ test fn a_cycle_lists_its_links_and_entries_first() {
     let k = comp(&g, "top") as usize;
     debug.assert(comp(&g, "s1") as usize == k && comp(&g, "s2") as usize == k, "one component");
     let (lo, hi) = g.name_range(k);
-    debug.assert(hi - lo == 3 && g.entries.as_slice()[k] == 1, "three functions, one entry");
-    debug.assert(g.names.row(lo).eq(mem.str_bytes("top")), "the entry first");
+    debug.assert(hi - lo == 4 && g.entries.as_slice()[k] == 1 && g.hubs.as_slice()[k] == 1, "three functions and the hub, one entry");
+    debug.assert(g.names.row(lo).eq(mem.str_bytes("top")) && g.names.row(hi - 1).len() == 0, "the entry first, the hub last");
     let ls = g.links_of(k);
-    debug.assert(ls.len() == 8, "top -> s1, top -> s2, s1 -> top, s2 -> top");
+    debug.assert(ls.len() == 10, "top -> s1, top -> s2, s1 -> hub, s2 -> hub, hub -> top");
     for i in 0..ls.len() {
         debug.assert((ls[i] as usize) >= lo && (ls[i] as usize) < hi, "links stay in the component");
     }
+}
+
+test fn a_hub_keeps_its_component_linear_in_size() {
+    // 300 fn values of one type, each calling through that type: 300 links into the hub and 300
+    // out of it, not one per pair.
+    let k: usize = 300;
+    let mut text = vec.Vec::<u8>.new();
+    let mut vt = callgraph.ValueTypes.new();
+    bytes.push_str(&mut text, ".func main()\n{\n");
+    for i in 0..k {
+        let line = f"\tmov.u64 %rd1, h{i};\n";
+        bytes.push_str(&mut text, line.as_str());
+    }
+    bytes.push_str(&mut text, "}\n");
+    for i in 0..k {
+        let def = f".func (.param .u64 h{i}_ret_0) h{i}(.param .u64 h{i}_param_0, .param .u64 h{i}_env)\n\{\n\tcall (__c0_r), %rd1, (__c0_a0, __c0_env), _proto_0;\n\}\n";
+        bytes.push_str(&mut text, def.as_str());
+        let name = f"h{i}";
+        vt.callers.push_row(mem.str_bytes(name.as_str()));
+        vt.caller_keys.push_row(&[1u32]);
+        vt.targets.push_row(mem.str_bytes(name.as_str()));
+        vt.target_keys.push_row(&[1u32]);
+    }
+    let g = callgraph.of_text(text.as_slice(), &vt);
+    let c = comp(&g, "h0") as usize;
+    let (lo, hi) = g.name_range(c);
+    debug.assert(hi - lo == k + 1 && g.hubs.as_slice()[c] == 1, "the handlers and one hub");
+    debug.assert(g.links_of(c).len() == 4 * k, "2k links");
+}
+
+test fn a_hub_inside_a_cycle_makes_its_targets_entries() {
+    // e calls through a fn value of no known type; t1 and t2 are fn values that call e. main
+    // calls e directly and also through a fn value: a stack can enter at t1, e, or t2, and
+    // t1 -> e -> hub -> t2 holds all three.
+    let g = graph_of(&[
+        ".func t1()",
+        "{",
+        "\tcall e, ();",
+        "}",
+        ".func t2()",
+        "{",
+        "\tcall e, ();",
+        "}",
+        ".func e()",
+        "{",
+        "\tcall (__c0_r), %rd1, (__c0_env), _proto_0;",
+        "}",
+        ".func main()",
+        "{",
+        "\tmov.u64 %rd1, t1;",
+        "\tmov.u64 %rd2, t2;",
+        "\tcall e, ();",
+        "\tcall (__c1_r), %rd1, (__c1_env), _proto_1;",
+        "}",
+    ]);
+    let k = comp(&g, "e") as usize;
+    debug.assert(comp(&g, "t1") as usize == k && comp(&g, "t2") as usize == k, "one component");
+    debug.assert(g.entries.as_slice()[k] == 3 && g.hubs.as_slice()[k] == 1, "t1, t2 through the hub, e directly; the unknown hub");
 }

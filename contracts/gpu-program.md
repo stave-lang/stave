@@ -108,7 +108,7 @@ Cannot-start reasons, each on one line after the prefix:
   is the `Display` text of the `gpu.Error` `NoDriver`, `NoDevice`, `DriverTooOld`, or
   `CcTooLow` ([gpu-ops.md](gpu-ops.md) "Errors"). The shim runs the probe steps of that table in
   the same order;
-- image: `missing or truncated .stave.gpu image`, `image ABI version <n>, shim expects 1`,
+- image: `missing or truncated .stave.gpu image`, `image ABI version <n>, shim expects 3`,
   `image needs the ptx_compile shim`;
 - environment: `invalid STAVE_GPU_HEAP_MAX "<value>": …`, `heap_max resolves to <n> MiB, below the
   64 MiB minimum`;

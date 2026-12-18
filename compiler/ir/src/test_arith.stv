@@ -431,3 +431,41 @@ test fn what_is_no_int_fold_is_refused() {
     debug.assert(is_err(arith.int_cast(refused[2], i32, i32, 0), arith.E_OP), "cast.try does not fold");
     debug.assert(is_err(arith.int_cast(refused[3], i32, i32, 0), arith.E_OP), "cast.round does not fold");
 }
+
+fn folds_to(r: Result<u64, u8>, want: u64) -> bool {
+    return match r {
+        Result.Ok(v) => v == want,
+        Result.Err(_) => false,
+    };
+}
+
+test fn rotates_and_byte_and_bit_reversal_fold() {
+    let u8t = arith.IntTy.new(8, false);
+    let i8t = arith.IntTy.new(8, true);
+    let u16t = arith.IntTy.new(16, false);
+    let i32t = arith.IntTy.new(32, true);
+    let u32t = arith.IntTy.new(32, false);
+    let u64t = arith.IntTy.new(64, false);
+    let rl = ops.IR_T_KW_ROTL;
+    let rr = ops.IR_T_KW_ROTR;
+    debug.assert(folds_to(arith.fold_binary(rl, u8t, 0x81, u8t.value(0)), 0x81), "rotl by 0");
+    debug.assert(folds_to(arith.fold_binary(rl, u8t, 0x81, u8t.value(1)), 0x03), "rotl u8 by 1");
+    debug.assert(folds_to(arith.fold_binary(rl, u8t, 0x81, u8t.value(7)), 0xc0), "rotl u8 by 7");
+    debug.assert(folds_to(arith.fold_binary(rl, u8t, 0x81, u8t.value(9)), 0x03), "rotl u8 by 9 is by 1");
+    debug.assert(folds_to(arith.fold_binary(rr, u8t, 0x81, u8t.value(1)), 0xc0), "rotr u8 by 1");
+    debug.assert(folds_to(arith.fold_binary(rl, i8t, i8t.norm(0x81), i8t.value(1)), 3), "rotl i8 by 1");
+    debug.assert(folds_to(arith.fold_binary(rr, i8t, 3, i8t.value(1)), i8t.norm(0x81)), "rotr i8 into the sign");
+    debug.assert(folds_to(arith.fold_binary(rl, i8t, 1, i8t.value(0xff)), i8t.norm(0x80)), "rotl i8 by -1 is by 7");
+    debug.assert(folds_to(arith.fold_binary(rl, u16t, 0x1234, u16t.value(4)), 0x2341), "rotl u16");
+    debug.assert(folds_to(arith.fold_binary(rr, u32t, 0x12345678, u32t.value(8)), 0x78123456), "rotr u32");
+    debug.assert(folds_to(arith.fold_binary(rl, u32t, 0x80000000, u32t.value(32)), 0x80000000), "rotl u32 by 32");
+    debug.assert(folds_to(arith.fold_binary(rl, u64t, 0x8000000000000001, u64t.value(63)), 0xc000000000000000), "rotl u64 by 63");
+    debug.assert(folds_to(arith.fold_unary(ops.IR_T_KW_BSWAP, u8t, 0xab), 0xab), "bswap u8");
+    debug.assert(folds_to(arith.fold_unary(ops.IR_T_KW_BSWAP, u16t, 0x1234), 0x3412), "bswap u16");
+    debug.assert(folds_to(arith.fold_unary(ops.IR_T_KW_BSWAP, i32t, 0x80), i32t.norm(0x80000000)), "bswap i32");
+    debug.assert(folds_to(arith.fold_unary(ops.IR_T_KW_BSWAP, u64t, 0x0102030405060708), 0x0807060504030201), "bswap u64");
+    debug.assert(folds_to(arith.fold_unary(ops.IR_T_KW_REVERSE_BITS, u8t, 0x01), 0x80), "reverse_bits u8");
+    debug.assert(folds_to(arith.fold_unary(ops.IR_T_KW_REVERSE_BITS, u16t, 0x0003), 0xc000), "reverse_bits u16");
+    debug.assert(folds_to(arith.fold_unary(ops.IR_T_KW_REVERSE_BITS, i32t, 1), i32t.norm(0x80000000)), "reverse_bits i32");
+    debug.assert(folds_to(arith.fold_unary(ops.IR_T_KW_REVERSE_BITS, u64t, 0x0f), 0xf000000000000000), "reverse_bits u64");
+}

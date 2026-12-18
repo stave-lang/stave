@@ -3,7 +3,7 @@
 // its trait nor that of its self type's head), E1408 (an impl of `Flat` or `Frozen`), E0810 (an
 // unsafe trait implemented without `unsafe("..")`), E0907 (`pub` on a trait impl method), E0906
 // (a trait method missing, or a method the trait lacks), E0905 (a method whose signature differs
-// from the trait method's), E0419 (`Drop` for a type of another
+// from the trait method's), E0912 (a method a built-in of the self type hides), E0419 (`Drop` for a type of another
 // package), E0416 (a `Drop` impl whose head unifies with a `Copy` impl's), E0414 case `drop` (a
 // `Drop` impl that does not cover the view params of its ADT), and E0903 (two impls of one trait
 // whose heads and trait arguments unify, or an operator impl beside a built-in one). An impl that
@@ -28,6 +28,7 @@ import lex;
 import modules;
 import source;
 import sigs;
+import tc_builtins;
 import tc_traits;
 import text;
 import traits;
@@ -950,6 +951,7 @@ fn check(d: &mut diag.Diags, tab: &mut types.Table, sg: &sigs.Sigs, ds: &decls.D
     let mut ms = vec.Vec::<u32>.new();
     let mut tms = vec.Vec::<u32>.new();
     let mut buf = vec.Vec::<u8>.new();
+    let bt = tc_builtins.table(&nm.tab, NONE);
     for x in 0..n {
         if ds.kind.as_slice()[x] != decls.DK_IMPL || ds.item.as_slice()[x] == NONE { continue; }
         let i = x as% u32;
@@ -1065,6 +1067,30 @@ fn check(d: &mut diag.Diags, tab: &mut types.Table, sg: &sigs.Sigs, ds: &decls.D
             d.arg("trait", tpath);
             let (mf, mst, mz) = span_of(ds, md, lx, set, t, m);
             d.end(mf, mst, mz);
+        }
+        // E0912: a method with `self` that a built-in method of the self type, at any of its
+        // reference levels, takes the place of in method-call syntax
+        if st != ERR {
+            for j in 0..ms.len() {
+                let m = ms.as_slice()[j];
+                if ds.flags.as_slice()[m as usize] & decls.F_HAS_SELF == 0 { continue; }
+                let name = ds.name.as_slice()[m as usize];
+                let mut c = st;
+                let mut hit = false;
+                loop {
+                    if bt.method(tab, c, name) != tc_builtins.UNK { hit = true; }
+                    if hit || tab.tag_of(c) != types.TK_REF { break; }
+                    c = tab.b_of(c);
+                }
+                if !hit { continue; }
+                d.begin(912, "");
+                d.arg("name", name_of(nm, ds, m));
+                d.arg("trait", tpath);
+                d.arg("tname", name_of(nm, ds, tr));
+                d.arg("type", self_text);
+                let (mf, mst, mz) = span_of(ds, md, lx, set, t, m);
+                d.end(mf, mst, mz);
+            }
         }
         // E0419: a `Drop` impl's self type is a struct or enum of its package; E0416: no
         // instance of its head may be Copy (a Copy impl whose head unifies with it)

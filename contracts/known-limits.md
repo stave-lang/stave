@@ -56,9 +56,11 @@ The checker computes a stack size for every thread whose calls cannot reach a ca
   4 KiB. A recursion deeper than that ends with `device fault: CUDA_ERROR_ILLEGAL_ADDRESS
   (unsafe code or compiler bug)` (exit 101), not `StackOverflow`. The debug-build
   `HwStackOverflow` check does not exist either.
-- The `gpu-sm86` hardware stack bound matches calls through fn values by PTX signature shape, not
-  by fn type: a call through a value of one shape counts every address-taken function of that
-  shape as a callee, so the bound can exceed what the program needs.
+- The `gpu-sm86` hardware stack bound matches calls through fn values by fn type, not by the fn
+  values a program makes: a call through a value of one type counts every function made into a
+  value of that type as a callee, so the bound can exceed what the program needs. A call through
+  a fn value whose type differs from the one its function was made at (only unsafe code makes one)
+  is not counted.
 - The driver reserves the `gpu-sm86` hardware stack limit for every thread the device can hold
   (about 117,000 on an RTX A6000), whatever the grid: a 40 KB bound takes about 4.7 GB of device
   memory, before the heap is sized from what is left. A bound the device memory cannot hold, or
