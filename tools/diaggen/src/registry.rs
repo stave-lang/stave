@@ -7,8 +7,13 @@ use serde::Deserialize;
 use crate::md::{self, Row};
 use crate::template;
 
+/// The hole kinds. A kind's position is its id in the generated stream, so the order is part of
+/// the format.
 pub const HOLE_KINDS: [&str; 9] =
-    ["name", "path", "type", "token-kinds", "int", "place", "pattern", "source", "text-literal"];
+    ["name", "path", "type", "token-kinds", "int", "place", "source", "text-literal", "pattern"];
+
+/// What the rule of a retired code starts with; `explain` prints the rest after `retired`.
+pub const RETIRED_PREFIX: &str = "retired: ";
 
 /// Code range prefix (first three characters) → area name.
 pub const AREAS: [(&str, &str); 15] = [
@@ -120,6 +125,7 @@ pub enum Applicability {
 }
 
 impl Applicability {
+    /// In stream id order: an applicability's position here is its id.
     pub const ALL: [Applicability; 3] =
         [Applicability::Exact, Applicability::Maybe, Applicability::Placeholder];
 
@@ -148,7 +154,7 @@ pub struct Shape {
     pub message: String,
     pub labels: Vec<Label>,
     pub fix: Option<Fix>,
-    /// The advisory line (stage0 only).
+    /// The advisory line.
     pub help: Option<String>,
 }
 
@@ -341,6 +347,9 @@ fn check_entry(raw: RawEntry, errs: &mut Vec<String>) -> Option<Entry> {
     }
     let retired = raw.retired.unwrap_or(false);
     if retired {
+        if !rule.starts_with(RETIRED_PREFIX) {
+            c.err(format!("a retired entry's `rule` starts with {RETIRED_PREFIX:?}"));
+        }
         let extra = [
             ("severity", raw.severity.is_some()),
             ("area", raw.area.is_some()),

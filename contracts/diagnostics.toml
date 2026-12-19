@@ -3,8 +3,7 @@
 # The registry is the union of three human tables: diagnostic-codes.md (E00xx-E10xx, E13xx),
 # gpu-diagnostics.md (E11xx, GPU kernels), and gpu-program-diagnostics.md (E12xx, `gpu-sm86`). They
 # hold the rule text; this file holds one entry per code of that union, with its templates.
-# tools/diaggen reads it and generates crates/stave-diag/src/generated/templates.rs (stage0) and
-# stage1/src/generated/diag_templates.stv (stage1). diaggen fails if:
+# tools/diaggen reads it and generates compiler/src/generated/diag_templates.stv. diaggen fails if:
 #   - a code of diagnostic-codes.md, gpu-diagnostics.md (E11xx) or gpu-program-diagnostics.md
 #     (E12xx), retired ones included, has no entry here, or an entry has no row there, or a code
 #     appears twice, or the entries are not sorted by code;
@@ -21,7 +20,8 @@
 #   area      range name of diagnostic-codes.md: "lex-parse" "resolve" "types" "patterns" "kinds"
 #             "borrow" "simd" "features" "threads-unsafe-ffi" "generics" "driver" "gpu-kernel"
 #             "gpu-program" "gpu-compiler" "effects"
-#   rule      one line, same meaning as the diagnostic-codes.md row
+#   rule      one line summarizing the diagnostic-codes.md row (the row is the full rule);
+#             a retired code's rule starts "retired: "
 #   retired   true for a retired code (then only code, rule, retired)
 #   located   false for codes with no primary span (they sort first); default true. Exactly
 #             E1001, E1301, E1302, E1303 are location-less
@@ -54,7 +54,7 @@
 #   Codes whose rule ends "(planned)" are registered before the compiler emits them.
 #   help      optional template: one advisory line, a fix hint or the signature the program has
 #             to match. It prints only when the compiler supplies every hole it names. No dump
-#             holds the line, so the stage1 gate does not compare it. It never replaces
+#             holds the line, so no dump gate compares it. It never replaces
 #             `message` or `fix`
 #   cases     optional { case-name = { message, labels, fix, help } } for a code with several
 #             shapes; the compiler picks the case, keys not given in a case come from the entry

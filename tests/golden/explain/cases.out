@@ -226,9 +226,9 @@ base shape
 === CASE 030 (556B) | [E0019] [--json] ===
 {"code":"E0019","retired":false,"rule":"`if let` or `while let` (Rust): Stave has no `let` conditions; write a `match`","severity":"error","area":"lex-parse","located":true,"holes":[{"name":"kw","kind":"text-literal","choices":["if","while"]}],"shapes":[{"case":"","message":"`{kw} let` is not Stave: use `match`","labels":[{"at":"primary","text":"`{kw} let` here"}],"fix":{"description":"write `match e {{ P => {{ .. }} _ => {{ }} }}` (`while let`: `loop {{ match e {{ P => {{ .. }} _ => {{ break; }} }} }}`)","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 031 (71B) | [E0020] ===
+=== CASE 031 (62B) | [E0020] ===
 E0020: retired
-rule: retired: `let P = e else { .. };` is valid syntax
+rule: `let P = e else { .. };` is valid syntax
 
 === CASE 032 (91B) | [E0020] [--json] ===
 {"code":"E0020","retired":true,"rule":"retired: `let P = e else { .. };` is valid syntax"}
@@ -1300,9 +1300,9 @@ base shape
 === CASE 116 (614B) | [E0410] [--json] ===
 {"code":"E0410","retired":false,"rule":"reference- or view-typed field in a non-view ADT","severity":"error","area":"kinds","located":true,"holes":[{"name":"adt","kind":"name","choices":[]},{"name":"field","kind":"name","choices":[]},{"name":"type","kind":"type","choices":[]}],"shapes":[{"case":"","message":"field `{field}` has reference or view type `{type}`, but `{adt}` is not a view type","labels":[{"at":"primary","text":"borrowed type in a non-view type"}],"fix":{"description":"declare `{adt}` as `view struct` or `view enum`, or give `{field}` an owned type","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 117 (159B) | [E0411] ===
+=== CASE 117 (150B) | [E0411] ===
 E0411: retired
-rule: retired: `vec.Vec` and the other std containers that may hold views take `T: view`; a std ADT without the bound is E0414 case `container`
+rule: `vec.Vec` and the other std containers that may hold views take `T: view`; a std ADT without the bound is E0414 case `container`
 
 === CASE 118 (179B) | [E0411] [--json] ===
 {"code":"E0411","retired":true,"rule":"retired: `vec.Vec` and the other std containers that may hold views take `T: view`; a std ADT without the bound is E0414 case `container`"}
@@ -1833,9 +1833,9 @@ case no-from
 === CASE 154 (1547B) | [E0510] [--json] ===
 {"code":"E0510","retired":false,"rule":"returned reference or view not covered by the `from` clause; case `copy`: the value borrows the parameter itself (a field of the view it points to, or what a `&mut` in that view points to) and the clause names it `from copy`","severity":"error","area":"borrow","located":true,"holes":[{"name":"origin","kind":"name","choices":[]}],"shapes":[{"case":"","message":"returned value borrows from `{origin}`, which the `from` clause does not name","labels":[{"at":"primary","text":"returned here"},{"at":"from","text":"`from` clause"}],"fix":{"description":"add `{origin}` to the `from` clause, or return a value borrowed from a listed parameter","applicability":"placeholder","edits":[]}},{"case":"copy","message":"returned value borrows `{origin}` itself, which `from copy {origin}` does not cover","labels":[{"at":"primary","text":"returned here"},{"at":"from","text":"`from` clause"}],"fix":{"description":"write `from {origin}` (the result then keeps `{origin}` borrowed), or return only what is copied out of the view: a borrow through a `&mut` held in it is not a copy","applicability":"placeholder","edits":[]}},{"case":"no-from","message":"returned value borrows from `{origin}`, but the signature has no `from` clause","labels":[{"at":"primary","text":"returned here"},{"at":"from","text":"return type without `from`: the result may borrow nothing"}],"fix":{"description":"write `from {origin}` after the return type, or return a value that borrows nothing","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 155 (142B) | [E0511] ===
+=== CASE 155 (133B) | [E0511] ===
 E0511: retired
-rule: retired: a missing `from` clause declares the empty origin set; returning a borrow of a parameter not in `from` is E0510
+rule: a missing `from` clause declares the empty origin set; returning a borrow of a parameter not in `from` is E0510
 
 === CASE 156 (162B) | [E0511] [--json] ===
 {"code":"E0511","retired":true,"rule":"retired: a missing `from` clause declares the empty origin set; returning a borrow of a parameter not in `from` is E0510"}
@@ -2310,58 +2310,58 @@ case test
 === CASE 206 (1141B) | [E0709] [--json] ===
 {"code":"E0709","retired":false,"rule":"an entry point (`main`, a `test fn`, an `extern` export, an allocator fn, a runtime entry fn: code that runs with no typed call site, on any CPU of the target) or a trait method declares `needs`. Case `test`: a `test fn`","severity":"error","area":"features","located":true,"holes":[{"name":"what","kind":"text-literal","choices":["`main`","a trait method","an `extern` export","a `test fn`","an allocator fn","a runtime entry fn"]}],"shapes":[{"case":"","message":"{what} cannot declare `needs`","labels":[{"at":"primary","text":"`needs` here"}],"fix":{"description":"remove `needs(...)` here, and call the feature-specific code through a `dispatch` function","applicability":"placeholder","edits":[]}},{"case":"test","message":"{what} cannot declare `needs`","labels":[{"at":"primary","text":"`needs` here: the harness runs this test on any CPU"}],"fix":{"description":"remove `needs(...)`: move the body to a fn with `needs(...)` and call it through a `dispatch` fn whose `_` arm returns without it (the test then passes on a CPU without the features)","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 207 (155B) | [E0710] ===
+=== CASE 207 (146B) | [E0710] ===
 E0710: retired
-rule: retired: a sizeless vector used without `needs(sve)`; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal
+rule: a sizeless vector used without `needs(sve)`; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal
 
 === CASE 208 (175B) | [E0710] [--json] ===
 {"code":"E0710","retired":true,"rule":"retired: a sizeless vector used without `needs(sve)`; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal"}
 
-=== CASE 209 (145B) | [E0711] ===
+=== CASE 209 (136B) | [E0711] ===
 E0711: retired
-rule: retired: a sizeless vector as an ADT field; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal
+rule: a sizeless vector as an ADT field; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal
 
 === CASE 210 (165B) | [E0711] [--json] ===
 {"code":"E0711","retired":true,"rule":"retired: a sizeless vector as an ADT field; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal"}
 
-=== CASE 211 (149B) | [E0712] ===
+=== CASE 211 (140B) | [E0712] ===
 E0712: retired
-rule: retired: a sizeless vector as an array element; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal
+rule: a sizeless vector as an array element; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal
 
 === CASE 212 (169B) | [E0712] [--json] ===
 {"code":"E0712","retired":true,"rule":"retired: a sizeless vector as an array element; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal"}
 
-=== CASE 213 (150B) | [E0713] ===
+=== CASE 213 (141B) | [E0713] ===
 E0713: retired
-rule: retired: a sizeless vector as a global or const; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal
+rule: a sizeless vector as a global or const; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal
 
 === CASE 214 (170B) | [E0713] [--json] ===
 {"code":"E0713","retired":true,"rule":"retired: a sizeless vector as a global or const; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal"}
 
-=== CASE 215 (162B) | [E0714] ===
+=== CASE 215 (153B) | [E0714] ===
 E0714: retired
-rule: retired: `size_of` or pointer arithmetic on a sizeless type; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal
+rule: `size_of` or pointer arithmetic on a sizeless type; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal
 
 === CASE 216 (182B) | [E0714] [--json] ===
 {"code":"E0714","retired":true,"rule":"retired: `size_of` or pointer arithmetic on a sizeless type; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal"}
 
-=== CASE 217 (151B) | [E0715] ===
+=== CASE 217 (142B) | [E0715] ===
 E0715: retired
-rule: retired: a sizeless vector captured by a closure; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal
+rule: a sizeless vector captured by a closure; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal
 
 === CASE 218 (171B) | [E0715] [--json] ===
 {"code":"E0715","retired":true,"rule":"retired: a sizeless vector captured by a closure; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal"}
 
-=== CASE 219 (169B) | [E0716] ===
+=== CASE 219 (160B) | [E0716] ===
 E0716: retired
-rule: retired: a sizeless vector as a generic argument that needs a size; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal
+rule: a sizeless vector as a generic argument that needs a size; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal
 
 === CASE 220 (189B) | [E0716] [--json] ===
 {"code":"E0716","retired":true,"rule":"retired: a sizeless vector as a generic argument that needs a size; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal"}
 
-=== CASE 221 (174B) | [E0717] ===
+=== CASE 221 (165B) | [E0717] ===
 E0717: retired
-rule: retired: a vector-length-dependent float reduction on a sizeless vector; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal
+rule: a vector-length-dependent float reduction on a sizeless vector; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal
 
 === CASE 222 (194B) | [E0717] [--json] ===
 {"code":"E0717","retired":true,"rule":"retired: a vector-length-dependent float reduction on a sizeless vector; there are no sizeless (`Txn`, `maskWxn`) vectors, every lane count is a literal"}
@@ -3195,9 +3195,9 @@ case shared
 === CASE 300 (942B) | [E1109] [--json] ===
 {"code":"E1109","retired":false,"rule":"a constant launch configuration exceeds the target's limits (threads per block, shared memory)","severity":"error","area":"gpu-kernel","located":true,"holes":[{"name":"limit","kind":"int","choices":[]},{"name":"value","kind":"int","choices":[]}],"shapes":[{"case":"","message":"block of {value} threads exceeds the limit of {limit} threads per block","labels":[{"at":"primary","text":"{value} threads per block"}],"fix":{"description":"launch blocks of at most {limit} threads, e.g. `gpu.Grid1.cover(n, 256)`","applicability":"placeholder","edits":[]}},{"case":"shared","message":"block uses {value} bytes of shared memory, over the limit of {limit} bytes","labels":[{"at":"primary","text":"{value} bytes of shared memory per block"}],"fix":{"description":"use at most {limit} bytes of shared memory per block: load smaller tiles, or launch smaller blocks","applicability":"placeholder","edits":[]}}]}
 
-=== CASE 301 (100B) | [E1110] ===
+=== CASE 301 (91B) | [E1110] ===
 E1110: retired
-rule: retired: a buffer element or kernel parameter type that is not `Flat` is E1407
+rule: a buffer element or kernel parameter type that is not `Flat` is E1407
 
 === CASE 302 (120B) | [E1110] [--json] ===
 {"code":"E1110","retired":true,"rule":"retired: a buffer element or kernel parameter type that is not `Flat` is E1407"}
@@ -4069,487 +4069,31 @@ case unwrap-result
 
 === CASE 415 (0B) | [E0201] [--] [E0202] ===
 
-=== CASE 416 (3438B) | [E0201] [-h] ===
-usage: stave <command> [args]
+=== CASE 416 (62B) | [E0201] [-h] ===
+usage: stave explain EXXXX [--json] [--compiler auto|cpu|gpu]
 
-commands:
-  build [PKG_DIR] [--release] [--target T] [--features F,...] [-o OUT] [--watch]
-                        (default OUT: ./<package name>)
-  run [PKG_DIR [ARGS...]] [--release] [--target T] [-- ARGS...]
-                        (host targets only, else E1001; ARGS go to the program,
-                        those starting with `-` only after `--`)
-  run --interp [PKG_DIR [ARGS...]] [--release] [--target T] [--diagnostics human|json]
-      [-- ARGS...]      (in the reference interpreter with memory checks and borrow
-                        tracking: a report of undefined behaviour is exit 1; any CPU
-                        target; empty stdin, no files, one thread; output at the end)
-  check [PKG_DIR]
-  test [PKG_DIR] [--release] [--target T] [--filter S [--exact]] [--runner CMD] [--input N]
-       [--timeout S]
-                        (--filter S: tests whose name contains S; --exact: named S;
-                        --input N: only input N of the one selected test fn;
-                        --timeout S: seconds each test process may run, default 60, 0: no limit)
-  fix [PKG_DIR] [--dry-run] [--target T] [--diagnostics human|json]
-                        (apply the exact fixes, re-check, repeat; --dry-run prints a diff)
-  unsafe-report [PKG_DIR] [--json]
-  effects [PKG_DIR] [--json]
-                        (the effects of each fn of the program's own packages)
-  loops [PKG_DIR] [--json] [--all]
-                        (the loops of the root package and their classes; --all: of every
-                        package)
-  dup [PKG_DIR] [--target T] [--all] [--min-size N] [--json]
-      [--baseline FILE | --write-baseline FILE]
-                        (classes of fns with the same code, and re-declared consts;
-                        --baseline: exit 1 on a class the baseline does not hold)
-  fmt [PKG_DIR | FILE...] [--check]
-                        rewrite sources in the canonical layout (a directory: every
-                        .stv file below it; --check: list the files that would change)
-  lowering --target T [--op OP]
-  explain EXXXX [--json]
-                        (the rule and the message templates of a diagnostic code)
-  daemon status|stop|evict [PKG_DIR]
-  ir check|fmt|opt|run|build FILE [-o OUT] [-- ARGS...]
-  ir emit [PKG_DIR] [--release] [--target T] [-o FILE]
-                        (IR text: contracts/checked-ir.md; `emit` prints a program's IR text with
-                        its stack section, the other verbs load, check, reprint, optimize,
-                        interpret, or build a file; -o: `build` and `emit` only)
+=== CASE 417 (62B) | [E0201] [--help] ===
+usage: stave explain EXXXX [--json] [--compiler auto|cpu|gpu]
 
-flags of build, run, check, test:
-  --target T            x86_64-linux[-v2|-v3|-v4], aarch64-linux[+sve|+sve2], gpu-sm86
-                        (default: the host baseline, never auto-upgraded)
-  --features F,...      add features to the target baseline (not implemented yet)
-  --compiler auto|cpu|gpu
-  --dump=STAGE,... --dump-dir DIR
-                        stages: tokens items ast strings names sigs kinds types
-                        mir flow borrow lir ir opt diags stats (opt: with --release
-                        only)
-  --diagnostics human|json
-  --timings             per-stage times on stderr
-  --cache DIR           incremental cache (not implemented yet)
-  --alloc-check         device allocator checks (gpu-sm86 only)
+=== CASE 418 (62B) | [-h] ===
+usage: stave explain EXXXX [--json] [--compiler auto|cpu|gpu]
 
-exit status: 0 ok, 1 diagnostics, 2 usage error, 3 internal compiler error (a bug)
+=== CASE 419 (62B) | [--help] ===
+usage: stave explain EXXXX [--json] [--compiler auto|cpu|gpu]
 
-=== CASE 417 (3438B) | [E0201] [--help] ===
-usage: stave <command> [args]
+=== CASE 420 (62B) | [--help] [E0201] ===
+usage: stave explain EXXXX [--json] [--compiler auto|cpu|gpu]
 
-commands:
-  build [PKG_DIR] [--release] [--target T] [--features F,...] [-o OUT] [--watch]
-                        (default OUT: ./<package name>)
-  run [PKG_DIR [ARGS...]] [--release] [--target T] [-- ARGS...]
-                        (host targets only, else E1001; ARGS go to the program,
-                        those starting with `-` only after `--`)
-  run --interp [PKG_DIR [ARGS...]] [--release] [--target T] [--diagnostics human|json]
-      [-- ARGS...]      (in the reference interpreter with memory checks and borrow
-                        tracking: a report of undefined behaviour is exit 1; any CPU
-                        target; empty stdin, no files, one thread; output at the end)
-  check [PKG_DIR]
-  test [PKG_DIR] [--release] [--target T] [--filter S [--exact]] [--runner CMD] [--input N]
-       [--timeout S]
-                        (--filter S: tests whose name contains S; --exact: named S;
-                        --input N: only input N of the one selected test fn;
-                        --timeout S: seconds each test process may run, default 60, 0: no limit)
-  fix [PKG_DIR] [--dry-run] [--target T] [--diagnostics human|json]
-                        (apply the exact fixes, re-check, repeat; --dry-run prints a diff)
-  unsafe-report [PKG_DIR] [--json]
-  effects [PKG_DIR] [--json]
-                        (the effects of each fn of the program's own packages)
-  loops [PKG_DIR] [--json] [--all]
-                        (the loops of the root package and their classes; --all: of every
-                        package)
-  dup [PKG_DIR] [--target T] [--all] [--min-size N] [--json]
-      [--baseline FILE | --write-baseline FILE]
-                        (classes of fns with the same code, and re-declared consts;
-                        --baseline: exit 1 on a class the baseline does not hold)
-  fmt [PKG_DIR | FILE...] [--check]
-                        rewrite sources in the canonical layout (a directory: every
-                        .stv file below it; --check: list the files that would change)
-  lowering --target T [--op OP]
-  explain EXXXX [--json]
-                        (the rule and the message templates of a diagnostic code)
-  daemon status|stop|evict [PKG_DIR]
-  ir check|fmt|opt|run|build FILE [-o OUT] [-- ARGS...]
-  ir emit [PKG_DIR] [--release] [--target T] [-o FILE]
-                        (IR text: contracts/checked-ir.md; `emit` prints a program's IR text with
-                        its stack section, the other verbs load, check, reprint, optimize,
-                        interpret, or build a file; -o: `build` and `emit` only)
-
-flags of build, run, check, test:
-  --target T            x86_64-linux[-v2|-v3|-v4], aarch64-linux[+sve|+sve2], gpu-sm86
-                        (default: the host baseline, never auto-upgraded)
-  --features F,...      add features to the target baseline (not implemented yet)
-  --compiler auto|cpu|gpu
-  --dump=STAGE,... --dump-dir DIR
-                        stages: tokens items ast strings names sigs kinds types
-                        mir flow borrow lir ir opt diags stats (opt: with --release
-                        only)
-  --diagnostics human|json
-  --timings             per-stage times on stderr
-  --cache DIR           incremental cache (not implemented yet)
-  --alloc-check         device allocator checks (gpu-sm86 only)
-
-exit status: 0 ok, 1 diagnostics, 2 usage error, 3 internal compiler error (a bug)
-
-=== CASE 418 (3438B) | [-h] ===
-usage: stave <command> [args]
-
-commands:
-  build [PKG_DIR] [--release] [--target T] [--features F,...] [-o OUT] [--watch]
-                        (default OUT: ./<package name>)
-  run [PKG_DIR [ARGS...]] [--release] [--target T] [-- ARGS...]
-                        (host targets only, else E1001; ARGS go to the program,
-                        those starting with `-` only after `--`)
-  run --interp [PKG_DIR [ARGS...]] [--release] [--target T] [--diagnostics human|json]
-      [-- ARGS...]      (in the reference interpreter with memory checks and borrow
-                        tracking: a report of undefined behaviour is exit 1; any CPU
-                        target; empty stdin, no files, one thread; output at the end)
-  check [PKG_DIR]
-  test [PKG_DIR] [--release] [--target T] [--filter S [--exact]] [--runner CMD] [--input N]
-       [--timeout S]
-                        (--filter S: tests whose name contains S; --exact: named S;
-                        --input N: only input N of the one selected test fn;
-                        --timeout S: seconds each test process may run, default 60, 0: no limit)
-  fix [PKG_DIR] [--dry-run] [--target T] [--diagnostics human|json]
-                        (apply the exact fixes, re-check, repeat; --dry-run prints a diff)
-  unsafe-report [PKG_DIR] [--json]
-  effects [PKG_DIR] [--json]
-                        (the effects of each fn of the program's own packages)
-  loops [PKG_DIR] [--json] [--all]
-                        (the loops of the root package and their classes; --all: of every
-                        package)
-  dup [PKG_DIR] [--target T] [--all] [--min-size N] [--json]
-      [--baseline FILE | --write-baseline FILE]
-                        (classes of fns with the same code, and re-declared consts;
-                        --baseline: exit 1 on a class the baseline does not hold)
-  fmt [PKG_DIR | FILE...] [--check]
-                        rewrite sources in the canonical layout (a directory: every
-                        .stv file below it; --check: list the files that would change)
-  lowering --target T [--op OP]
-  explain EXXXX [--json]
-                        (the rule and the message templates of a diagnostic code)
-  daemon status|stop|evict [PKG_DIR]
-  ir check|fmt|opt|run|build FILE [-o OUT] [-- ARGS...]
-  ir emit [PKG_DIR] [--release] [--target T] [-o FILE]
-                        (IR text: contracts/checked-ir.md; `emit` prints a program's IR text with
-                        its stack section, the other verbs load, check, reprint, optimize,
-                        interpret, or build a file; -o: `build` and `emit` only)
-
-flags of build, run, check, test:
-  --target T            x86_64-linux[-v2|-v3|-v4], aarch64-linux[+sve|+sve2], gpu-sm86
-                        (default: the host baseline, never auto-upgraded)
-  --features F,...      add features to the target baseline (not implemented yet)
-  --compiler auto|cpu|gpu
-  --dump=STAGE,... --dump-dir DIR
-                        stages: tokens items ast strings names sigs kinds types
-                        mir flow borrow lir ir opt diags stats (opt: with --release
-                        only)
-  --diagnostics human|json
-  --timings             per-stage times on stderr
-  --cache DIR           incremental cache (not implemented yet)
-  --alloc-check         device allocator checks (gpu-sm86 only)
-
-exit status: 0 ok, 1 diagnostics, 2 usage error, 3 internal compiler error (a bug)
-
-=== CASE 419 (3438B) | [--help] ===
-usage: stave <command> [args]
-
-commands:
-  build [PKG_DIR] [--release] [--target T] [--features F,...] [-o OUT] [--watch]
-                        (default OUT: ./<package name>)
-  run [PKG_DIR [ARGS...]] [--release] [--target T] [-- ARGS...]
-                        (host targets only, else E1001; ARGS go to the program,
-                        those starting with `-` only after `--`)
-  run --interp [PKG_DIR [ARGS...]] [--release] [--target T] [--diagnostics human|json]
-      [-- ARGS...]      (in the reference interpreter with memory checks and borrow
-                        tracking: a report of undefined behaviour is exit 1; any CPU
-                        target; empty stdin, no files, one thread; output at the end)
-  check [PKG_DIR]
-  test [PKG_DIR] [--release] [--target T] [--filter S [--exact]] [--runner CMD] [--input N]
-       [--timeout S]
-                        (--filter S: tests whose name contains S; --exact: named S;
-                        --input N: only input N of the one selected test fn;
-                        --timeout S: seconds each test process may run, default 60, 0: no limit)
-  fix [PKG_DIR] [--dry-run] [--target T] [--diagnostics human|json]
-                        (apply the exact fixes, re-check, repeat; --dry-run prints a diff)
-  unsafe-report [PKG_DIR] [--json]
-  effects [PKG_DIR] [--json]
-                        (the effects of each fn of the program's own packages)
-  loops [PKG_DIR] [--json] [--all]
-                        (the loops of the root package and their classes; --all: of every
-                        package)
-  dup [PKG_DIR] [--target T] [--all] [--min-size N] [--json]
-      [--baseline FILE | --write-baseline FILE]
-                        (classes of fns with the same code, and re-declared consts;
-                        --baseline: exit 1 on a class the baseline does not hold)
-  fmt [PKG_DIR | FILE...] [--check]
-                        rewrite sources in the canonical layout (a directory: every
-                        .stv file below it; --check: list the files that would change)
-  lowering --target T [--op OP]
-  explain EXXXX [--json]
-                        (the rule and the message templates of a diagnostic code)
-  daemon status|stop|evict [PKG_DIR]
-  ir check|fmt|opt|run|build FILE [-o OUT] [-- ARGS...]
-  ir emit [PKG_DIR] [--release] [--target T] [-o FILE]
-                        (IR text: contracts/checked-ir.md; `emit` prints a program's IR text with
-                        its stack section, the other verbs load, check, reprint, optimize,
-                        interpret, or build a file; -o: `build` and `emit` only)
-
-flags of build, run, check, test:
-  --target T            x86_64-linux[-v2|-v3|-v4], aarch64-linux[+sve|+sve2], gpu-sm86
-                        (default: the host baseline, never auto-upgraded)
-  --features F,...      add features to the target baseline (not implemented yet)
-  --compiler auto|cpu|gpu
-  --dump=STAGE,... --dump-dir DIR
-                        stages: tokens items ast strings names sigs kinds types
-                        mir flow borrow lir ir opt diags stats (opt: with --release
-                        only)
-  --diagnostics human|json
-  --timings             per-stage times on stderr
-  --cache DIR           incremental cache (not implemented yet)
-  --alloc-check         device allocator checks (gpu-sm86 only)
-
-exit status: 0 ok, 1 diagnostics, 2 usage error, 3 internal compiler error (a bug)
-
-=== CASE 420 (3438B) | [--help] [E0201] ===
-usage: stave <command> [args]
-
-commands:
-  build [PKG_DIR] [--release] [--target T] [--features F,...] [-o OUT] [--watch]
-                        (default OUT: ./<package name>)
-  run [PKG_DIR [ARGS...]] [--release] [--target T] [-- ARGS...]
-                        (host targets only, else E1001; ARGS go to the program,
-                        those starting with `-` only after `--`)
-  run --interp [PKG_DIR [ARGS...]] [--release] [--target T] [--diagnostics human|json]
-      [-- ARGS...]      (in the reference interpreter with memory checks and borrow
-                        tracking: a report of undefined behaviour is exit 1; any CPU
-                        target; empty stdin, no files, one thread; output at the end)
-  check [PKG_DIR]
-  test [PKG_DIR] [--release] [--target T] [--filter S [--exact]] [--runner CMD] [--input N]
-       [--timeout S]
-                        (--filter S: tests whose name contains S; --exact: named S;
-                        --input N: only input N of the one selected test fn;
-                        --timeout S: seconds each test process may run, default 60, 0: no limit)
-  fix [PKG_DIR] [--dry-run] [--target T] [--diagnostics human|json]
-                        (apply the exact fixes, re-check, repeat; --dry-run prints a diff)
-  unsafe-report [PKG_DIR] [--json]
-  effects [PKG_DIR] [--json]
-                        (the effects of each fn of the program's own packages)
-  loops [PKG_DIR] [--json] [--all]
-                        (the loops of the root package and their classes; --all: of every
-                        package)
-  dup [PKG_DIR] [--target T] [--all] [--min-size N] [--json]
-      [--baseline FILE | --write-baseline FILE]
-                        (classes of fns with the same code, and re-declared consts;
-                        --baseline: exit 1 on a class the baseline does not hold)
-  fmt [PKG_DIR | FILE...] [--check]
-                        rewrite sources in the canonical layout (a directory: every
-                        .stv file below it; --check: list the files that would change)
-  lowering --target T [--op OP]
-  explain EXXXX [--json]
-                        (the rule and the message templates of a diagnostic code)
-  daemon status|stop|evict [PKG_DIR]
-  ir check|fmt|opt|run|build FILE [-o OUT] [-- ARGS...]
-  ir emit [PKG_DIR] [--release] [--target T] [-o FILE]
-                        (IR text: contracts/checked-ir.md; `emit` prints a program's IR text with
-                        its stack section, the other verbs load, check, reprint, optimize,
-                        interpret, or build a file; -o: `build` and `emit` only)
-
-flags of build, run, check, test:
-  --target T            x86_64-linux[-v2|-v3|-v4], aarch64-linux[+sve|+sve2], gpu-sm86
-                        (default: the host baseline, never auto-upgraded)
-  --features F,...      add features to the target baseline (not implemented yet)
-  --compiler auto|cpu|gpu
-  --dump=STAGE,... --dump-dir DIR
-                        stages: tokens items ast strings names sigs kinds types
-                        mir flow borrow lir ir opt diags stats (opt: with --release
-                        only)
-  --diagnostics human|json
-  --timings             per-stage times on stderr
-  --cache DIR           incremental cache (not implemented yet)
-  --alloc-check         device allocator checks (gpu-sm86 only)
-
-exit status: 0 ok, 1 diagnostics, 2 usage error, 3 internal compiler error (a bug)
-
-=== CASE 421 (3438B) | [-h] [--bogus] ===
-usage: stave <command> [args]
-
-commands:
-  build [PKG_DIR] [--release] [--target T] [--features F,...] [-o OUT] [--watch]
-                        (default OUT: ./<package name>)
-  run [PKG_DIR [ARGS...]] [--release] [--target T] [-- ARGS...]
-                        (host targets only, else E1001; ARGS go to the program,
-                        those starting with `-` only after `--`)
-  run --interp [PKG_DIR [ARGS...]] [--release] [--target T] [--diagnostics human|json]
-      [-- ARGS...]      (in the reference interpreter with memory checks and borrow
-                        tracking: a report of undefined behaviour is exit 1; any CPU
-                        target; empty stdin, no files, one thread; output at the end)
-  check [PKG_DIR]
-  test [PKG_DIR] [--release] [--target T] [--filter S [--exact]] [--runner CMD] [--input N]
-       [--timeout S]
-                        (--filter S: tests whose name contains S; --exact: named S;
-                        --input N: only input N of the one selected test fn;
-                        --timeout S: seconds each test process may run, default 60, 0: no limit)
-  fix [PKG_DIR] [--dry-run] [--target T] [--diagnostics human|json]
-                        (apply the exact fixes, re-check, repeat; --dry-run prints a diff)
-  unsafe-report [PKG_DIR] [--json]
-  effects [PKG_DIR] [--json]
-                        (the effects of each fn of the program's own packages)
-  loops [PKG_DIR] [--json] [--all]
-                        (the loops of the root package and their classes; --all: of every
-                        package)
-  dup [PKG_DIR] [--target T] [--all] [--min-size N] [--json]
-      [--baseline FILE | --write-baseline FILE]
-                        (classes of fns with the same code, and re-declared consts;
-                        --baseline: exit 1 on a class the baseline does not hold)
-  fmt [PKG_DIR | FILE...] [--check]
-                        rewrite sources in the canonical layout (a directory: every
-                        .stv file below it; --check: list the files that would change)
-  lowering --target T [--op OP]
-  explain EXXXX [--json]
-                        (the rule and the message templates of a diagnostic code)
-  daemon status|stop|evict [PKG_DIR]
-  ir check|fmt|opt|run|build FILE [-o OUT] [-- ARGS...]
-  ir emit [PKG_DIR] [--release] [--target T] [-o FILE]
-                        (IR text: contracts/checked-ir.md; `emit` prints a program's IR text with
-                        its stack section, the other verbs load, check, reprint, optimize,
-                        interpret, or build a file; -o: `build` and `emit` only)
-
-flags of build, run, check, test:
-  --target T            x86_64-linux[-v2|-v3|-v4], aarch64-linux[+sve|+sve2], gpu-sm86
-                        (default: the host baseline, never auto-upgraded)
-  --features F,...      add features to the target baseline (not implemented yet)
-  --compiler auto|cpu|gpu
-  --dump=STAGE,... --dump-dir DIR
-                        stages: tokens items ast strings names sigs kinds types
-                        mir flow borrow lir ir opt diags stats (opt: with --release
-                        only)
-  --diagnostics human|json
-  --timings             per-stage times on stderr
-  --cache DIR           incremental cache (not implemented yet)
-  --alloc-check         device allocator checks (gpu-sm86 only)
-
-exit status: 0 ok, 1 diagnostics, 2 usage error, 3 internal compiler error (a bug)
+=== CASE 421 (62B) | [-h] [--bogus] ===
+usage: stave explain EXXXX [--json] [--compiler auto|cpu|gpu]
 
 === CASE 422 (0B) | [--bogus] [-h] ===
 
-=== CASE 423 (3438B) | [E0201] [E0202] [-h] ===
-usage: stave <command> [args]
+=== CASE 423 (62B) | [E0201] [E0202] [-h] ===
+usage: stave explain EXXXX [--json] [--compiler auto|cpu|gpu]
 
-commands:
-  build [PKG_DIR] [--release] [--target T] [--features F,...] [-o OUT] [--watch]
-                        (default OUT: ./<package name>)
-  run [PKG_DIR [ARGS...]] [--release] [--target T] [-- ARGS...]
-                        (host targets only, else E1001; ARGS go to the program,
-                        those starting with `-` only after `--`)
-  run --interp [PKG_DIR [ARGS...]] [--release] [--target T] [--diagnostics human|json]
-      [-- ARGS...]      (in the reference interpreter with memory checks and borrow
-                        tracking: a report of undefined behaviour is exit 1; any CPU
-                        target; empty stdin, no files, one thread; output at the end)
-  check [PKG_DIR]
-  test [PKG_DIR] [--release] [--target T] [--filter S [--exact]] [--runner CMD] [--input N]
-       [--timeout S]
-                        (--filter S: tests whose name contains S; --exact: named S;
-                        --input N: only input N of the one selected test fn;
-                        --timeout S: seconds each test process may run, default 60, 0: no limit)
-  fix [PKG_DIR] [--dry-run] [--target T] [--diagnostics human|json]
-                        (apply the exact fixes, re-check, repeat; --dry-run prints a diff)
-  unsafe-report [PKG_DIR] [--json]
-  effects [PKG_DIR] [--json]
-                        (the effects of each fn of the program's own packages)
-  loops [PKG_DIR] [--json] [--all]
-                        (the loops of the root package and their classes; --all: of every
-                        package)
-  dup [PKG_DIR] [--target T] [--all] [--min-size N] [--json]
-      [--baseline FILE | --write-baseline FILE]
-                        (classes of fns with the same code, and re-declared consts;
-                        --baseline: exit 1 on a class the baseline does not hold)
-  fmt [PKG_DIR | FILE...] [--check]
-                        rewrite sources in the canonical layout (a directory: every
-                        .stv file below it; --check: list the files that would change)
-  lowering --target T [--op OP]
-  explain EXXXX [--json]
-                        (the rule and the message templates of a diagnostic code)
-  daemon status|stop|evict [PKG_DIR]
-  ir check|fmt|opt|run|build FILE [-o OUT] [-- ARGS...]
-  ir emit [PKG_DIR] [--release] [--target T] [-o FILE]
-                        (IR text: contracts/checked-ir.md; `emit` prints a program's IR text with
-                        its stack section, the other verbs load, check, reprint, optimize,
-                        interpret, or build a file; -o: `build` and `emit` only)
-
-flags of build, run, check, test:
-  --target T            x86_64-linux[-v2|-v3|-v4], aarch64-linux[+sve|+sve2], gpu-sm86
-                        (default: the host baseline, never auto-upgraded)
-  --features F,...      add features to the target baseline (not implemented yet)
-  --compiler auto|cpu|gpu
-  --dump=STAGE,... --dump-dir DIR
-                        stages: tokens items ast strings names sigs kinds types
-                        mir flow borrow lir ir opt diags stats (opt: with --release
-                        only)
-  --diagnostics human|json
-  --timings             per-stage times on stderr
-  --cache DIR           incremental cache (not implemented yet)
-  --alloc-check         device allocator checks (gpu-sm86 only)
-
-exit status: 0 ok, 1 diagnostics, 2 usage error, 3 internal compiler error (a bug)
-
-=== CASE 424 (3438B) | [E201] [-h] ===
-usage: stave <command> [args]
-
-commands:
-  build [PKG_DIR] [--release] [--target T] [--features F,...] [-o OUT] [--watch]
-                        (default OUT: ./<package name>)
-  run [PKG_DIR [ARGS...]] [--release] [--target T] [-- ARGS...]
-                        (host targets only, else E1001; ARGS go to the program,
-                        those starting with `-` only after `--`)
-  run --interp [PKG_DIR [ARGS...]] [--release] [--target T] [--diagnostics human|json]
-      [-- ARGS...]      (in the reference interpreter with memory checks and borrow
-                        tracking: a report of undefined behaviour is exit 1; any CPU
-                        target; empty stdin, no files, one thread; output at the end)
-  check [PKG_DIR]
-  test [PKG_DIR] [--release] [--target T] [--filter S [--exact]] [--runner CMD] [--input N]
-       [--timeout S]
-                        (--filter S: tests whose name contains S; --exact: named S;
-                        --input N: only input N of the one selected test fn;
-                        --timeout S: seconds each test process may run, default 60, 0: no limit)
-  fix [PKG_DIR] [--dry-run] [--target T] [--diagnostics human|json]
-                        (apply the exact fixes, re-check, repeat; --dry-run prints a diff)
-  unsafe-report [PKG_DIR] [--json]
-  effects [PKG_DIR] [--json]
-                        (the effects of each fn of the program's own packages)
-  loops [PKG_DIR] [--json] [--all]
-                        (the loops of the root package and their classes; --all: of every
-                        package)
-  dup [PKG_DIR] [--target T] [--all] [--min-size N] [--json]
-      [--baseline FILE | --write-baseline FILE]
-                        (classes of fns with the same code, and re-declared consts;
-                        --baseline: exit 1 on a class the baseline does not hold)
-  fmt [PKG_DIR | FILE...] [--check]
-                        rewrite sources in the canonical layout (a directory: every
-                        .stv file below it; --check: list the files that would change)
-  lowering --target T [--op OP]
-  explain EXXXX [--json]
-                        (the rule and the message templates of a diagnostic code)
-  daemon status|stop|evict [PKG_DIR]
-  ir check|fmt|opt|run|build FILE [-o OUT] [-- ARGS...]
-  ir emit [PKG_DIR] [--release] [--target T] [-o FILE]
-                        (IR text: contracts/checked-ir.md; `emit` prints a program's IR text with
-                        its stack section, the other verbs load, check, reprint, optimize,
-                        interpret, or build a file; -o: `build` and `emit` only)
-
-flags of build, run, check, test:
-  --target T            x86_64-linux[-v2|-v3|-v4], aarch64-linux[+sve|+sve2], gpu-sm86
-                        (default: the host baseline, never auto-upgraded)
-  --features F,...      add features to the target baseline (not implemented yet)
-  --compiler auto|cpu|gpu
-  --dump=STAGE,... --dump-dir DIR
-                        stages: tokens items ast strings names sigs kinds types
-                        mir flow borrow lir ir opt diags stats (opt: with --release
-                        only)
-  --diagnostics human|json
-  --timings             per-stage times on stderr
-  --cache DIR           incremental cache (not implemented yet)
-  --alloc-check         device allocator checks (gpu-sm86 only)
-
-exit status: 0 ok, 1 diagnostics, 2 usage error, 3 internal compiler error (a bug)
+=== CASE 424 (62B) | [E201] [-h] ===
+usage: stave explain EXXXX [--json] [--compiler auto|cpu|gpu]
 
 === CASE 425 (0B) | [--json] [--json] [-h] ===
 
