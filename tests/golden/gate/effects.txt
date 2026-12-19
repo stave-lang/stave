@@ -11577,12 +11577,27 @@ release_compare_after_call.stv:79:4: main.main: alloc trap rec io block
 release_compare_after_call_min.stv:7:8: main.six: trap rec
 release_compare_after_call_min.stv:12:8: main.pick: trap rec
 release_compare_after_call_min.stv:23:4: main.main: alloc trap rec io block
+=== conformance/run/release_compare_through_join.stv exit 0
+release_compare_through_join.stv:8:8: main.six: trap rec
+release_compare_through_join.stv:13:8: main.thr: trap rec
+release_compare_through_join.stv:28:4: main.main: alloc trap rec io block
 === conformance/run/release_elem_ref_across_call.stv exit 0
 release_elem_ref_across_call.stv:8:8: main.mix6: trap rec
 release_elem_ref_across_call.stv:13:8: main.put: trap rec
-release_elem_ref_across_call.stv:21:8: main.put2: trap rec
-release_elem_ref_across_call.stv:30:8: main.get: trap rec
-release_elem_ref_across_call.stv:39:4: main.main: alloc trap rec io block
+release_elem_ref_across_call.stv:24:8: main.put2: trap rec
+release_elem_ref_across_call.stv:36:8: main.get: trap rec
+release_elem_ref_across_call.stv:45:4: main.main: alloc trap rec io block
+=== conformance/run/release_mask_across_call_v4.stv exit 1
+-- stderr --
+release_mask_across_call_v4.stv:14:8: warning[E1411]: `rec fn main.mk` is on no call cycle
+  release_mask_across_call_v4.stv:14:8: no instance of this fn recurses
+  fix: remove `rec`: the fn is not recursive
+release_mask_across_call_v4.stv:16:13: error[E0702]: `i32x8` is 256 bits wide, the target's vector registers have 128
+  release_mask_across_call_v4.stv:16:13: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+release_mask_across_call_v4.stv:17:13: error[E0702]: `i32x8` is 256 bits wide, the target's vector registers have 128
+  release_mask_across_call_v4.stv:17:13: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
 === conformance/run/run_wasm_int_bitops.stv exit 0
 run_wasm_int_bitops.stv:14:4: main.id_u8: none
 run_wasm_int_bitops.stv:15:4: main.id_i8: none
