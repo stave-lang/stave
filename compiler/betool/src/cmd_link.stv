@@ -1,6 +1,7 @@
 // `betool link OBJIN -o FILE`: reads the link input text OBJIN (contracts/obj-input.md), links it,
-// and writes the ELF to FILE. Exit 0 written; 1 the text or the link refused (`OBJIN:LINE: error:
-// MSG`, or `betool: link: MSG`); 2 usage, or a file that cannot be read or written.
+// and writes the ELF to FILE, mode 0755. Exit 0 written; 1 the text or the link refused
+// (`OBJIN:LINE: error: MSG`, or `betool: link: MSG`); 2 usage, or a file that cannot be read or
+// written.
 import cmd_objin;
 import obj.elf;
 import obj.objin;
@@ -8,6 +9,14 @@ import std.io;
 import std.mem;
 import std.string;
 import std.vec;
+
+const MODE_EXEC_0755: u32 = 0x1ED;
+
+// Writes the ELF as a whole file at path with mode 0755 (set with `fchmod`, so the umask does not
+// mask it): an emulator refuses a file without the exec bit.
+pub fn write_elf(path: &str, bytes: &[u8]) -> Result<(), io.Error> {
+    return io.write_file_atomic(path, bytes, MODE_EXEC_0755);
+}
 
 pub fn run(args: &[string.String]) -> i32 {
     if args.len() != 5 || !args[3].as_bytes().eq(mem.str_bytes("-o")) {
@@ -21,7 +30,7 @@ pub fn run(args: &[string.String]) -> i32 {
             match elf.link(&img) {
                 Result.Ok(b) => {
                     let out = &args[4];
-                    match io.write_file(out.as_str(), b.as_slice()) {
+                    match write_elf(out.as_str(), b.as_slice()) {
                         Result.Ok(_) => { return 0; }
                         Result.Err(e) => {
                             io.eprint(f"betool: cannot write {out}: {e}\n");

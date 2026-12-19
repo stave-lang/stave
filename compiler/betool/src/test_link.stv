@@ -1,0 +1,20 @@
+// Tests for `betool link`: the file it writes.
+import cmd_link;
+import std.debug;
+import std.io;
+import std.mem;
+import std.time;
+
+test fn link_output_is_executable_and_replaces_a_plain_file() {
+    let stamp = time.now_ns();
+    let d = f"/tmp/stave-betool-link-{stamp}";
+    io.create_dir_all(d.as_str()).unwrap();
+    let p = f"{d}/out";
+    io.write_file(p.as_str(), mem.str_bytes("old")).unwrap();
+    cmd_link.write_elf(p.as_str(), mem.str_bytes("new")).unwrap();
+    let m = io.metadata(p.as_str()).unwrap();
+    debug.assert(m.perm == 0x1ED, "mode 0755");
+    debug.assert(io.read_file(p.as_str()).unwrap().as_slice().eq(mem.str_bytes("new")), "replaced");
+    let _ = io.remove_file(p.as_str());
+    let _ = io.remove_dir(d.as_str());
+}

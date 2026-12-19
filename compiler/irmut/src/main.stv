@@ -1,11 +1,14 @@
 // irmut: the mutants of IR texts for the IR gate, `irmut LIST OUT N [SEED]`. LIST names the input
-// texts, one path per line (a trailing carriage return dropped, empty lines skipped). Mutant k,
-// for k below N, is made from input k modulo the input count and written to `OUT/k.ir`; one
-// generator (`draw.Rng`, SEED in decimal, default 0x9e3779b97f4a7c15) serves all mutants in the
-// order of k: k of 1 modulo 4 by `aimed.retype`, k of 3 modulo 4 by `aimed.remut`, every other k
-// by `mutate.mutate`. So the mutants are fixed by the input list, N, and SEED. `OUT/recipes.txt`
-// has one line `k KIND INPUT` per mutant. Exit 0 written; 2 usage, an input that cannot be read
-// or is not UTF-8 (the aimed mutators read text), or a file that cannot be written.
+// texts, one per line (a trailing carriage return dropped, empty lines skipped): `PATH`, or
+// `KEY<TAB>PATH` when the input has a name that outlives its path; the key is the PATH otherwise.
+// Mutant k, for k below N, is mutant k / M of input k % M, M the input count, written to `OUT/k.ir`.
+// Its generator (`draw.Rng`) starts at `draw.stream_seed` of SEED (decimal, default
+// 0x9e3779b97f4a7c15), the input's key, and that ordinal, and its kind is the ordinal modulo 4: 1 by
+// `aimed.retype`, 3 by `aimed.remut`, every other by `mutate.mutate`. So a mutant is fixed by SEED,
+// the key and text of its input, and its ordinal: adding or removing another input changes no
+// mutant of this one, only how many ordinals it gets (N is dealt round robin). `OUT/recipes.txt`
+// has one line `k KIND ORDINAL KEY` per mutant. Exit 0 written; 2 usage, an input that cannot be
+// read or is not UTF-8 (the aimed mutators read text), or a file that cannot be written.
 import aimed;
 import draw;
 import mutate;
@@ -29,20 +32,35 @@ fn number(s: &[u8]) -> Option<u64> {
     return text.parse_usize(s);
 }
 
-// The paths of list text b.
-fn list_paths(b: &[u8]) -> vec.Vec<string.String> {
-    let mut out = vec.Vec::<string.String>.new();
+// The keys and the paths of list text b, in line order.
+fn list_entries(b: &[u8], keys: &mut vec.Vec<string.String>, paths: &mut vec.Vec<string.String>) {
     let lines = text.split(b, 10);
     for i in 0..lines.len() {
         let l = lines[i].as_slice();
         let n = if l.len() > 0 && l[l.len() - 1] == 13 then l.len() - 1 else l.len();
         if n == 0 { continue; }
-        match string.String.from_utf8(text.dup(&l[0..n])) {
-            Result.Ok(s) => { out.push(s); }
+        let mut tab = n;
+        for j in 0..n {
+            if l[j] == 9 {
+                tab = j;
+                break;
+            }
+        }
+        let key_end = tab;
+        let path_lo = if tab < n then tab + 1 else 0;
+        match string.String.from_utf8(text.dup(&l[0..key_end])) {
+            Result.Ok(kk) => {
+                match string.String.from_utf8(text.dup(&l[path_lo..n])) {
+                    Result.Ok(pp) => {
+                        keys.push(kk);
+                        paths.push(pp);
+                    }
+                    Result.Err(_) => {}
+                }
+            }
             Result.Err(_) => {}
         }
     }
-    return out;
 }
 
 fn main() -> i32 {
@@ -71,9 +89,10 @@ fn main() -> i32 {
     let list = &a[1];
     let out = &a[2];
     let mut inputs = vec.Vec::<vec.Vec<u8>>.new();
+    let mut keys = vec.Vec::<string.String>.new();
     let mut names = vec.Vec::<string.String>.new();
     match io.read_to_string(list.as_str()) {
-        Result.Ok(t) => { names = list_paths(t.as_bytes()); }
+        Result.Ok(t) => { list_entries(t.as_bytes(), &mut keys, &mut names); }
         Result.Err(e) => {
             io.eprint(f"irmut: cannot read {list}: {e}\n");
             return 2;
@@ -106,13 +125,14 @@ fn main() -> i32 {
             return 2;
         }
     }
-    let mut r = draw.Rng.new(seed);
     let mut recipes = vec.Vec::<u8>.new();
     let total = n as usize;
     for k in 0..total {
         let x = k % inputs.len();
+        let ordinal = k / inputs.len();
         let base = inputs[x].as_slice();
-        let kind = k % 4;
+        let mut r = draw.Rng.new(draw.stream_seed(seed, keys[x].as_bytes(), ordinal as u64));
+        let kind = ordinal % 4;
         let m = if kind == 1 then aimed.retype(&mut r, base) else if kind == 3 then aimed.remut(&mut r, base) else mutate.mutate(&mut r, base);
         let path = f"{out}/{k}.ir";
         match io.write_file(path.as_str(), m.as_slice()) {
@@ -125,7 +145,9 @@ fn main() -> i32 {
         bytes.push_u64(&mut recipes, k as u64);
         let label = if kind == 1 then " retype " else if kind == 3 then " remut " else " mutate ";
         bytes.push_str(&mut recipes, label);
-        recipes.extend_from_slice(names[x].as_bytes());
+        bytes.push_u64(&mut recipes, ordinal as u64);
+        recipes.push(32);
+        recipes.extend_from_slice(keys[x].as_bytes());
         recipes.push(10);
     }
     let rpath = f"{out}/recipes.txt";

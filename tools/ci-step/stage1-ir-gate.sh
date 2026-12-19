@@ -17,6 +17,9 @@
 # `ir_text_mutants` (the reader fuzz test's mutator): the two sets are equal byte for byte, and
 # `stage1 ir check` on each of irmut's must agree: accepted, refused in lines or structure (an
 # `error:` line), or refused by the verifier or the bounds audit (a `verify:` line).
+# The mutants golden has one line per input, `ROOT:TARGET-MODE/LEVEL`, a tab, and a letter per mutant of
+# that input (a accepted, v verify, e error), so a corpus change moves only the lines of the inputs it adds,
+# drops, or edits (and the last ordinals the fixed total takes from or gives to the others).
 #
 # Optimizer goldens, each run under the case's `limits` (one `--limit` per line), on `input.ir`
 # and on its `stage1 ir fmt` text, both byte-equal to the expected file: `--dump=inline` against
@@ -546,7 +549,17 @@ fi
 # mutants
 MDIR="$OUT/mutants"
 mkdir -p "$MDIR"
-awk '$1 == "SAME" && $5 <= 131072 { print $6 }' "$OUT/result.txt" | LC_ALL=C sort > "$OUT/mutant-inputs.txt"
+# Each input is named `ROOT:TARGET-MODE/LEVEL`, ROOT relative to the checkout: the name is what irmut
+# derives a text's mutants from, and the path (it holds the root's number in the list) is not stable.
+awk -v out="$OUT/w/" -v top="$ROOT/" '
+  FILENAME == ARGV[1] { r = $2; if (index(r, top) == 1) r = substr(r, length(top) + 1); root[$1] = r; next }
+  $1 == "SAME" && $5 <= 131072 {
+    rest = substr($6, length(out) + 1)
+    i = index(rest, "/")
+    lv = substr(rest, i + 1)
+    sub(/\.txt$/, "", lv)
+    printf "%s:%s\t%s\n", root[substr(rest, 1, i - 1)], lv, $6
+  }' "$LIST" "$OUT/result.txt" | LC_ALL=C sort > "$OUT/mutant-inputs.txt"
 M1="$OUT/mutants-s1"
 rm -rf "$M1"
 if [ "$STAVE_GOLDEN" = off ]; then
@@ -583,7 +596,16 @@ else
     awk '$2 == "crash" { print "MUTANT " $1 ".ir stage1 crash" }' "$MDIR/stage1.txt" | head -20
     fail=1
   else
-    golden_text ir "$MUT_FILE" "$MDIR/stage1.txt" || fail=1
+    # One line per input, `NAME<TAB>V...`, a letter per ordinal in order: a accept, v verify, e error.
+    # A mutant's verdict does not depend on the other inputs, so a corpus change moves only its lines.
+    awk -F ' ' '
+      FILENAME == ARGV[1] { v[$1] = $2; next }
+      { k = $1; key = $0; sub(/^[^ ]+ [^ ]+ [^ ]+ /, "", key)
+        c = (v[k] == "accept") ? "a" : (v[k] == "verify") ? "v" : "e"
+        s[key] = s[key] c }
+      END { for (key in s) printf "%s\t%s\n", key, s[key] }' \
+      "$MDIR/stage1.txt" "$M1/recipes.txt" | LC_ALL=C sort > "$MDIR/verdicts-by-input.txt"
+    golden_text ir "$MUT_FILE" "$MDIR/verdicts-by-input.txt" || fail=1
   fi
 fi
 if [ "$fail" != 0 ]; then
