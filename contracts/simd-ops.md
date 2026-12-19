@@ -219,8 +219,9 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
   one `pshufb` / `vpshufb`; AArch64 and wasm32 first keep bit 7 and the low four bits of each
   index (`and` with 0x8f: a table index ≥ 16 reads 0 there), then one `tbl` / `swizzle` per 16
   bytes.
-- `v.extract::<K>()`: lane K of `v` as a scalar of the lane type (f16 / bf16 lanes: none), K an
-  unsigned const in 0..N (else E0608).
+- `v.extract::<K>()`: lane K of `v` as a scalar of the lane type (f16 / bf16 lanes: none), K one
+  int literal, unsuffixed or with an unsigned suffix (else E0201 case `lane-index`), in 0..N
+  (else E0608).
 - Scalar `a.clmul(b)` / `a.clmul_hi(b)` on `u8 u16 u32 u64` (`usize`: none): the low / high W
   bits of the carry-less product of the two W-bit values (W the width; for W ≤ 32 the product
   fits 64 bits, the low half is its low W bits, the high half the bits W.. up). Not gated by
@@ -231,7 +232,10 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
   low 64 bits of x·y are, with the masks m_k = 0x1111_1111_1111_1111 << k and x_k = x & m_k,
   y_k = y & m_k, z_k = XOR of (x_i *% y_j) over i + j ≡ k (mod 4), result OR of (z_k & m_k) (each
   wrapping product has at most 15 terms per kept bit below bit 60, so no carry reaches the next
-  kept bit); the high 64 bits are `reverse_bits(low(reverse_bits(x), reverse_bits(y))) >> 1`.
+  kept bit); with the 32-bit halves x = x1·2^32 ⊕ x0 (likewise y), whose products have degree at
+  most 62 and so are exact in that low half, the high 64 bits are
+  `low(x1, y1) ^ ((low(x1, y0) ^ low(x0, y1)) >> 32)` (no `reverse_bits`, which GPU kernels
+  lack).
 - Integer vector arithmetic needs a mode (`+%`, `+|`, `checked_add`). Plain `+ - *` is E0604.
 - Shifts: per-lane amounts ≥ bits trap (`<<`, `>>`) or are masked (`<<%`), as for scalars.
   A constant out-of-range amount is E0205.

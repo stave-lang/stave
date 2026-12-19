@@ -454,7 +454,7 @@ ops take the lane semantics of the scalar op; V = the vector result type, M = `m
 | `vec.reduce_add_ordered` / `vec.scan_add scan_add_wrap` | `v init` / `v` | sequential from lane 0; `reduce_add_ordered` and `scan_add`: float lanes; `scan_add_wrap`: int lanes, wrapping |
 | `vec.cast cast.wrap cast.sat cast.round cast.try` | `v` | `as as% as\| as~ as?` per lane (`try`: `Option<V>`, `Some` iff every lane converts) |
 | `vec.bitcast split join widen_lo widen_hi narrow_wrap narrow_sat permute lookup lookup16 compress expand` | | shape ops (`permute v k0 ..`: constant lane indices; `lookup16 t i`: a multiple of 16 8-bit lanes, per 16-byte block, simd-ops.md Semantics) |
-| `vec.extract` | `v K` | lane `K` of `v` (an int constant below the lane count); result the lane type |
+| `vec.extract` | `v K` | lane `K` of `v` (an int constant below the lane count; f16 / bf16 lanes: none); result the lane type |
 | `vec.load` / `vec.store` | `s i` / `s i v` | lanes `s[i..i+N]`, after `check.bounds i (sub.sat (slice.len s) N-1)` or under a chunk loop's head test; release passes (which run after the removal of proven bounds checks) may replace a slice `s` by its `slice.ptr` (unchecked `*T`) |
 | `vec.load_aligned` † / `vec.store_aligned` † | `s i` / `s i v` | as `load` / `store`; `i % N != 0` traps `Bounds` |
 | `vec.store_stream` † | `s i v` | `vec.store_aligned` with a non-temporal hint, after the same `check.bounds` |
