@@ -1878,6 +1878,138 @@ fn guard_of(
     return (false, 0, NONE, PROOF_ZERO);
 }
 
+// Blocks the run can enter at level `opt` once the traps that always fire are known
+// (`dead_access`): `trap[b]` is the first instruction of block `b` that traps on every run
+// (`always_traps`), and `live` holds the blocks reached from the entry over edges that may be
+// taken, never past such an instruction or along the edge a constant `cbr` condition does not
+// take.
+struct Dead {
+    ready: bool,
+    live: vec.Vec<bool>,
+    trap: vec.Vec<u32>,
+}
+
+// Whether instruction `q`, a trapping int op (`add`, `sub`, `mul`, `div`, `rem`, `shl`, `shr`,
+// `neg`) on int constants only, traps whenever it runs.
+fn always_traps(m: &model.Module, bm: &bfacts_fold.BodyMap, q: usize) -> bool {
+    let row = bm.inst_row.as_slice()[q] as usize;
+    let op = m.ins_op.as_slice()[row];
+    let n = m.ins_opnd_n.as_slice()[row] as usize;
+    let two = op == ops.IR_T_KW_ADD || op == ops.IR_T_KW_SUB || op == ops.IR_T_KW_MUL || op == ops.IR_T_KW_DIV
+        || op == ops.IR_T_KW_REM || op == ops.IR_T_KW_SHL || op == ops.IR_T_KW_SHR;
+    if !(two && n == 2) && !(op == ops.IR_T_KW_NEG && n == 1) { return false; }
+    let c = vtypes.classify(m, m.ins_ty.as_slice()[row]);
+    if c.k != vtypes.K_INT { return false; }
+    let t = arith.IntTy.new(c.bits as% u8, c.signed);
+    let ol = m.ins_opnd_lo.as_slice()[row] as usize;
+    let (ok_a, a) = bfacts_fold.int_const(m, bm, bfacts_fold.opnd_at(m, ol));
+    if !ok_a || !t.fits(a) { return false; }
+    let mut r: Result<u64, u8> = Result.Err(arith.E_OP);
+    if n == 1 {
+        r = arith.fold_unary(op, t, a.lo);
+    } else {
+        let (ok_b, b) = bfacts_fold.int_const(m, bm, bfacts_fold.opnd_at(m, ol + 1));
+        if !ok_b || (op != ops.IR_T_KW_SHL && op != ops.IR_T_KW_SHR && !t.fits(b)) { return false; }
+        r = arith.fold_binary(op, t, a.lo, b);
+    }
+    return match r {
+        Result.Ok(_) => false,
+        Result.Err(e) => e == arith.E_OVERFLOW || e == arith.E_DIV_ZERO,
+    };
+}
+
+// The value of the condition of block `b`'s `cbr` when it is one on every run: a compare of two
+// int operands that fold (`bfacts_fold.fold_no_emit`) to constants. (false, _) otherwise.
+fn const_cond(m: &model.Module, bm: &bfacts_fold.BodyMap, b: usize) -> (bool, bool) {
+    let top = m.blk_topnd.as_slice()[bm.blo + b];
+    if top == NONE { return (false, false); }
+    let c = bfacts_fold.opnd_at(m, top as usize);
+    if c.kind != model.O_VALUE || (c.id as usize) >= bm.nv { return (false, false); }
+    let d = bm.def_inst.as_slice()[c.id as usize];
+    if d == NONE { return (false, false); }
+    let row = bm.inst_row.as_slice()[d as usize] as usize;
+    let op = m.ins_op.as_slice()[row];
+    if !vtypes.is_compare(op) || m.ins_opnd_n.as_slice()[row] != 2 { return (false, false); }
+    let ol = m.ins_opnd_lo.as_slice()[row] as usize;
+    let mut k0 = arith.I128_ZERO;
+    let mut k1 = arith.I128_ZERO;
+    let mut typed = false;
+    for j in 0..2usize {
+        let o = bfacts_fold.opnd_at(m, ol + j);
+        if o.kind == model.O_VALUE {
+            if (o.id as usize) >= bm.nv || vtypes.classify(m, m.val_ty.as_slice()[bm.vlo + o.id as usize]).k != vtypes.K_INT { return (false, false); }
+            typed = true;
+        } else if o.kind != model.O_CONST {
+            return (false, false);
+        }
+        let (ok, t) = bfacts_fold.fold_no_emit(m, bm, o);
+        if !ok || t.node != bfacts_fold.ZERO { return (false, false); }
+        if j == 0 { k0 = bfacts_fold.term_k(t); } else { k1 = bfacts_fold.term_k(t); }
+    }
+    if !typed { return (false, false); }
+    return match arith.wide_cmp(op, k0, k1) {
+        Result.Ok(v) => (true, v != 0),
+        Result.Err(_) => (false, false),
+    };
+}
+
+fn ensure_dead(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, dd: &mut Dead) {
+    if dd.ready { return; }
+    dd.ready = true;
+    dd.trap = col.filled(g.nb, NONE);
+    for q in 0..bm.ni {
+        let bk = bm.block_of.as_slice()[q] as usize;
+        if bk < g.nb && dd.trap.as_slice()[bk] == NONE && always_traps(m, bm, q) { dd.trap.as_mut_slice()[bk] = q as% u32; }
+    }
+    dd.live = col.filled(g.nb, false);
+    if g.nb == 0 { return; }
+    let mut work = vec.Vec::<u32>.new();
+    dd.live.as_mut_slice()[0] = true;
+    work.push(0);
+    while work.len() > 0 {
+        let b = work.as_slice()[work.len() - 1] as usize;
+        work.truncate(work.len() - 1);
+        if dd.trap.as_slice()[b] != NONE { continue; }
+        let mb = bm.blo + b;
+        let tk = m.blk_tkind.as_slice()[mb];
+        let tl = m.blk_tgt_lo.as_slice()[mb] as usize;
+        let tn = m.blk_tgt_n.as_slice()[mb] as usize;
+        let mut lo = tl;
+        let mut hi = tl;
+        if tk == model.TM_BR && tn >= 1 {
+            hi = tl + 1;
+        } else if tk == model.TM_CBR && tn >= 2 {
+            let (known, v) = const_cond(m, bm, b);
+            if known {
+                lo = if v then tl else tl + 1;
+                hi = lo + 1;
+            } else {
+                hi = tl + 2;
+            }
+        } else if tk == model.TM_SWITCH {
+            hi = tl + tn;
+        }
+        for e in lo..hi {
+            let s = m.tgt_blk.as_slice()[e] as usize;
+            if s < g.nb && !dd.live.as_slice()[s] {
+                dd.live.as_mut_slice()[s] = true;
+                work.push(s as% u32);
+            }
+        }
+    }
+}
+
+// Level-`opt` rule: access `i` never runs when no run enters its block (`Dead.live`) or an
+// instruction before it in its block traps on every run. It needs no guard.
+fn dead_access(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, dd: &mut Dead, i: u32) -> bool {
+    if !opt_rules(m, bm) { return false; }
+    ensure_dead(m, bm, g, dd);
+    let bk = bm.block_of.as_slice()[i as usize] as usize;
+    if bk >= g.nb || !dd.live.as_slice()[bk] { return true; }
+    let t = dd.trap.as_slice()[bk];
+    return t != NONE && t < i;
+}
+
 pub fn audit_func_with_bm(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fg: &bfacts.FuncGraph, out_ok: &mut Accesses, out_bad: &mut Unguardeds) {
     let mut rl = ReloadInfo.{ ready: false, reload_of: vec.Vec::<u32>.new(), used: vec.Vec::<bool>.new() };
     audit_body(m, bm, g, fg, out_ok, out_bad, &mut rl);
@@ -1944,10 +2076,12 @@ fn audit_body(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fg: &bfac
         )
         else vec.Vec::<u32>.new();
 
+    let mut dd = Dead.{ ready: false, live: vec.Vec::<bool>.new(), trap: vec.Vec::<u32>.new() };
     for ai in 0..acc_qi.len() {
         let i = acc_qi.as_slice()[ai];
         let kind = acc_kind.as_slice()[ai];
         let (guarded, gk, gval, pr) = guard_of(m, bm, g, fg, dom_checks.as_slice(), &mut uses, &mut memo, &mut misuse, &mut cd, rl, i, kind);
+        if !guarded && dead_access(m, bm, g, &mut dd, i) { continue; }
         if guarded {
             out_ok.func.push(bm.f as% u32);
             out_ok.inst.push(i);

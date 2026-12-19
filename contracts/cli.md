@@ -363,7 +363,10 @@ constant `k` or proved below `m` and `n` is a slice length; a reload index from 
 (through no `UnsafeCell`) from a `slot` or `&T` param with a dominating earlier `load` and no
 potentially writing op on a path from that `load` to the reload that does not pass it again; and a
 block-param + constant index when length is fixed above and every incoming edge proves
-`arg + const < len`.
+`arg + const < len`. An access needs no guard when it never runs: a trapping int op (`add`,
+`sub`, `mul`, `div`, `rem`, `shl`, `shr`, `neg`) on int constants that traps precedes it in its
+block, or no path from the entry reaches its block without passing such an op or along an edge of
+a `cbr` whose condition, a compare of two int operands that fold to constants, never takes it.
 
 Planned commands (exit codes as above):
 

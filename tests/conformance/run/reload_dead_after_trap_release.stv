@@ -1,0 +1,39 @@
+//~ ARGS --release
+//~ EXIT 101
+//~ STDOUT reload_dead_after_trap_release.stdout
+//~ STDERR-CONTAINS "panic: Bounds at reload_dead_after_trap_release.stv:17:16 in main.sum_from"
+// Helpers inlined with constant arguments whose sub-slice traps on every run that reaches it: a
+// `+` of constants that overflows (`win`), or a start past a constant length (`sum_from`). The
+// accesses behind such a trap never run, so the release build needs no check for them, and it
+// runs like the debug one.
+import std.io;
+
+fn win(xs: &[u8], a: usize) -> usize {
+    let w = &xs[a..a + 4];
+    return w.len() + w[0] as usize;
+}
+
+fn sum_from(xs: &[u32], a: usize) -> u32 {
+    let w = &xs[a..xs.len()];
+    let mut s: u32 = 0;
+    for i in 0..w.len() {
+        s += w[i];
+    }
+    return s;
+}
+
+fn main() -> i32 {
+    let b: [u8; 8] = [1; 8];
+    let m: usize = 0;
+    let arr: [u32; 5] = [1, 2, 3, 4, 5];
+    let mut t: usize = 0;
+    for r in 0..3usize {
+        if r == 7 { t = t + win(&b, m -% 1); }
+        t = t + win(&b, r);
+    }
+    let s = sum_from(&arr, 2);
+    io.print(f"win {t} sum {s}\n");
+    let past = sum_from(&arr, 6);
+    io.print(f"not reached {past}\n");
+    return 0;
+}
