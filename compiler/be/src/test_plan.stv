@@ -1,8 +1,9 @@
 // Tests of the release plan on shapes the corpus lacks or holds rarely: an empty body, a loop
 // whose test rotates, a back edge into the entry, critical edges, more values than registers in
 // each class, a rare call in a loop, values across calls with every clobber set, loads read in
-// place, two back edges of one header around an inner loop, and a call's own result. Expected
-// values follow the rules of `inplace`, `blocks`, and `regalloc` on the same bodies and columns.
+// place, two back edges of one header around an inner loop, a call's own result, and how often a
+// loop's exit runs. Expected values follow the rules of `inplace`, `blocks`, and `regalloc` on the
+// same bodies and columns.
 import blocks;
 import inplace;
 import regalloc;
@@ -293,4 +294,17 @@ test fn a_call_result_is_not_clobbered_by_its_call() {
     let a = regalloc.assign(m, 3, o.as_slice(), digits("1111").as_slice(), bits("100").as_slice(), x64());
     debug.assert(a.reg.as_slice().eq(regs(4, &[1u8, 5, 2, 6]).as_slice()), "the result and a later value take scratch registers");
     debug.assert(a.first.as_slice()[1] == 0 && a.last.as_slice()[1] == 1 && a.int_used == 96, "interval and mask");
+}
+
+test fn a_loop_exit_runs_once_per_loop_entry() {
+    // the loop of b1-b2 is entered on half of the entries of the fn: its exit b3 gets that half,
+    // not the cap of its depth
+    let lines = ["fn @0 t.loop_in_branch(t0) -> t0 {", "b0(%0: t0):", "  %1 = lt t1 %0 5", "  cbr %1 b1(%0) b4()", "b1(%2: t0):", "  %3 = lt t1 %2 10", "  cbr %3 b2() b3()", "b2():", "  %4 = add.wrap t0 %2 1", "  br b1(%4)", "b3():", "  br b5(%2)", "b4():", "  br b5(%0)", "b5(%5: t0):", "  %6 = lt t1 %5 7", "  cbr %6 b6() b7()", "b6():", "  ret %5", "b7():", "  ret %0", "}"];
+    let ld = loaded(&lines);
+    let m = &ld.m;
+    let g = blocks.edges(m, 0);
+    let f = blocks.frequencies(m, 0, &g);
+    let one = blocks.FREQ_ONE;
+    let half = one / 2;
+    debug.assert(f.as_slice().eq(&[one, 8 * half, 4 * half, half, half, one, half, half]), "per block runs per entry");
 }

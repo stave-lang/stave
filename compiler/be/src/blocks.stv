@@ -241,7 +241,8 @@ const STAY_EDGE: u64 = 16;
 // edge into an exit block (one that ends in `ret` or `unreachable`, or a `br` into an exit
 // block: an early return, an error path, a trap) weighs `EXIT_EDGE`, every other `STAY_EDGE`.
 // A loop header (the target of a back edge) runs `TRIPS` times per entry; an edge out of loops
-// multiplies its share by `TRIPS` per loop it leaves, a block gets at most `FREQ_ONE` times
+// multiplies its share by `TRIPS` per loop it leaves, up to the flow into the outermost loop it
+// leaves (taken at most once per entry of that loop); a block gets at most `FREQ_ONE` times
 // `TRIPS` per loop that holds it. Unreachable blocks get 0.
 pub fn frequencies(m: &model.Module, f: usize, g: &Edges) -> vec.Vec<u64> {
     let bd = body(m, f);
@@ -280,6 +281,27 @@ pub fn frequencies(m: &model.Module, f: usize, g: &Edges) -> vec.Vec<u64> {
     }
     let depth = g.loop_depths();
     let dep = depth.as_slice();
+    // per block the innermost loop that holds it, per loop the next one out; loops in order of
+    // their headers' depth, so a loop comes after every loop that holds it
+    let loops = g.natural_loops();
+    let nl = loops.hdr.len();
+    let mut keys = vec.Vec::<u64>.with_capacity(nl);
+    for l in 0..nl {
+        keys.push(((dep[loops.hdr.as_slice()[l] as usize] as u64) << 32) | l as u64);
+    }
+    let perm = sort.sort_perm(keys.as_slice());
+    let mut inner = col.filled(nb, NONE);
+    let mut outer = col.filled(nl, NONE);
+    for j in 0..perm.len() {
+        let l = perm.as_slice()[j] as usize;
+        outer.as_mut_slice()[l] = inner.as_slice()[loops.hdr.as_slice()[l] as usize];
+        let row = loops.blocks.row(l);
+        for e in 0..row.len() {
+            inner.as_mut_slice()[row[e] as usize] = l as% u32;
+        }
+    }
+    // per header the flow into its loop from outside, before `TRIPS`
+    let mut entry = col.filled(nb, 0u64);
     // `cap[d]`: the most a block at loop depth d gets
     let mut cap = vec.Vec::<u64>.with_capacity(256);
     let mut c = FREQ_ONE;
@@ -293,6 +315,7 @@ pub fn frequencies(m: &model.Module, f: usize, g: &Edges) -> vec.Vec<u64> {
         let mut n: u64 = 0;
         if k == 0 {
             n = FREQ_ONE;
+            entry.as_mut_slice()[b] = n;
         } else {
             let ps = g.preds(b);
             for j in 0..ps.len() {
@@ -318,9 +341,25 @@ pub fn frequencies(m: &model.Module, f: usize, g: &Edges) -> vec.Vec<u64> {
                     share = share *| TRIPS;
                     d = d + 1;
                 }
+                if dp > db {
+                    // at most what enters the outermost loop the edge leaves
+                    let mut l = inner.as_slice()[p];
+                    let mut top = NONE;
+                    while l != NONE && dep[loops.hdr.as_slice()[l as usize] as usize] > db {
+                        top = l;
+                        l = outer.as_slice()[l as usize];
+                    }
+                    if top != NONE {
+                        let e = entry.as_slice()[loops.hdr.as_slice()[top as usize] as usize];
+                        if share > e { share = e; }
+                    }
+                }
                 n = n +| share;
             }
-            if header.as_slice()[b] { n = n *| TRIPS; }
+            if header.as_slice()[b] {
+                entry.as_mut_slice()[b] = n;
+                n = n *| TRIPS;
+            }
         }
         let lim = cap.as_slice()[dep[b] as usize];
         freq.as_mut_slice()[b] = if n > lim then lim else n;
