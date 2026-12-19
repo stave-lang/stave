@@ -192,6 +192,11 @@ impl tc_rows.Typeck {
         }
         let dk = ds.kind.as_slice()[d as usize];
         if dk == decls.DK_VARIANT || dk == decls.DK_STRUCT {
+            if sg.cx.uses.off.as_slice()[u as usize] != t.start.as_slice()[e as usize] {
+                if !sg.cx.uses.lost(self.it, (n - self.base) as% u32) { self.struct_step(sg, ds, nm, set, t, cut, n, a, e, u, d, ty); }
+                self.sub_err(tree, n, slot, lvl);
+                return;
+            }
             let through = self.through_module(sg, ds, n, u);
             self.adt_or_alias_pattern(sg, ds, nm, tree, n, d, NONE, d, ty, m, slot, lvl, e, paren, braces, through, a);
             return;
@@ -211,6 +216,24 @@ impl tc_rows.Typeck {
         }
         if dk != decls.DK_ERROR { self.report(201, tc_rows.C_NOT_VALUE, n as% u32, NONE, NONE, NONE); }
         self.sub_err(tree, n, slot, lvl);
+    }
+
+    // A path pattern n whose last use u names struct d before the path's end: the resolver
+    // records no use for the step after a struct when two traits supply its name. The step is
+    // looked up on the scrutinee's type ty as in an expression (`report_rel_pat`) when that type
+    // is d; any other type has no such pattern (E0201 `not-value`).
+    fn struct_step(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, n: usize, a: u32, e: u32, u: u32, d: u32, ty: u32) {
+        let uoff = sg.cx.uses.off.as_slice()[u as usize];
+        let mut q = a;
+        while q + 2 < e && t.start.as_slice()[q as usize] != uoff {
+            q = q + 2;
+        }
+        let (pt, _) = peel(&sg.cx.tab, ty, M_MOVE);
+        if sg.cx.tab.tag_of(pt) == types.TK_ADT && sg.cx.tab.a_of(pt) == d {
+            self.report_rel_pat(sg, ds, nm, set, t, cut, n, q + 2, pt);
+            return;
+        }
+        self.report(201, tc_rows.C_NOT_VALUE, n as% u32, NONE, NONE, NONE);
     }
 
     fn through_module(&self, sg: &sigs.Sigs, ds: &decls.Decls, n: usize, u: u32) -> bool {

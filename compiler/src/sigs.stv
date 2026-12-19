@@ -1393,8 +1393,9 @@ fn visit_garg(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens
             }
             if ck == K_TYPE_BASE {
                 let (lo, hi) = cx.uses.range(it, (c as usize - base) as% u32);
-                if lo < hi && cx.uses.unresolved(it, (c as usize - base) as% u32) {
-                    // a later step the resolver did not resolve (its E0101): the error, no report
+                if cx.uses.unresolved(it, (c as usize - base) as% u32) {
+                    // a head or a step the resolver left unresolved (its E0101 / E0103), whatever
+                    // the head: the error, no report
                     cx.unres_hit = true;
                     lw.garg(types.GA_ERROR, 0, 0);
                     return;
@@ -1416,13 +1417,6 @@ fn visit_garg(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens
                             lw.garg(k, x, y);
                             return;
                         }
-                    }
-                } else {
-                    let s = nm.tok_str.as_slice()[tree.tok.as_slice()[c as usize] as usize];
-                    if s != NONE && !ds.is_prim.as_slice()[s as usize] && ds.builtin.as_slice()[s as usize] == 0 {
-                        cx.unres_hit = true;
-                        lw.garg(types.GA_ERROR, 0, 0);
-                        return;
                     }
                 }
             }
@@ -1856,12 +1850,18 @@ pub fn lower_type_args(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &l
     lw.gas.truncate(g0);
 }
 
-// The trait a `BoundItem` or `TypeBase` path row names, with its arguments: a row of `bounds`,
-// or NONE (not a trait, or a wrong argument count).
+// The trait a `BoundItem` or `TypeBase` path row names (or the type at row g after `impl`), with
+// its arguments: a row of `bounds`, or NONE, reported: a name the resolver left unresolved or a
+// failed import (their own error), any other name or type (E0101 `not-trait`), or a wrong
+// argument count.
 fn trait_ref_at(sg: &mut Sigs, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, it: u32, g: usize, sc: consteval.Scope) -> u32 {
     let base = tree.item_node.as_slice()[it as usize] as usize;
-    let u = sg.cx.uses.last(it, (g - base) as% u32);
-    if u == NONE || sg.cx.uses.tag.as_slice()[u as usize] != resolve.TAG_DECL { return NONE; }
+    let rel = (g - base) as% u32;
+    let u = sg.cx.uses.last(it, rel);
+    if u == NONE || sg.cx.uses.tag.as_slice()[u as usize] != resolve.TAG_DECL {
+        if !sg.cx.uses.lost_in(it, rel - tree.size.as_slice()[g], rel) { not_trait(&mut sg.cx, tree, t, cut, it, g); }
+        return NONE;
+    }
     let d = sg.cx.uses.target.as_slice()[u as usize];
     let dk = ds.kind.as_slice()[d as usize];
     if dk != decls.DK_TRAIT {

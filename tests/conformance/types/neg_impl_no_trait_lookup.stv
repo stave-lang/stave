@@ -1,7 +1,8 @@
 //~ CHECK-ONLY
 // An impl whose trait name does not resolve to a trait is no trait impl to method lookup: its
 // methods are inherent ones, found before every trait impl's, so a call one or two traits also
-// supply is neither ambiguous nor of the error type.
+// supply is neither ambiguous nor of the error type. Its E0101 is its only diagnostic: an impl that
+// writes a trait is no inherent impl to coherence (E0420).
 trait K1 {
     fn k(&self) -> u32;
 }
@@ -38,8 +39,7 @@ impl K1 for u32 {
     }
 }
 
-impl NoTrait for u32 { //~ ERROR E0420
-//~^ ERROR E0101
+impl NoTrait for u32 { //~ ERROR E0101
     fn k(&self) -> u32 {
         return 3;
     }

@@ -241,9 +241,6 @@ src/main.stv:27:1: error[E0421]: impl param `T` does not occur in the self type 
   src/main.stv:27:1: impl here
   src/main.stv:27:6: `T` declared here
   fix: use `T` in the self type, move it to the methods that need it (`fn m<T>(..)`), or remove it
-src/main.stv:33:1: error[E0420]: inherent `impl u16` outside the package that declares `u16`
-  src/main.stv:33:1: only the package of a struct or enum adds inherent methods to it
-  fix: declare a trait in this package and implement it for `u16`, or give a struct of this package a field of type `u16` and its methods
 src/main.stv:33:6: error[E0101]: cannot find `Missing` in this scope
   src/main.stv:33:6: not found
   fix: declare `Missing`, import the module that defines it, or correct the spelling
@@ -5807,6 +5804,24 @@ neg_dispatch_arm_known.stv:24:10: error[E0807]: `std.thread.par_for` cannot beco
 neg_dispatch_arm_known.stv:29:10: error[E0807]: `std.thread.par_for` cannot become a fn value: its calls check the captures of their closure arguments
   neg_dispatch_arm_known.stv:29:10: thread fn used as a fn value
   fix: call `std.thread.par_for` directly with a closure literal or fn item
+=== conformance/dispatch/neg_dispatch_arm_step.stv exit 1
+-- stderr --
+neg_dispatch_arm_step.stv:17:15: error[E0101]: cannot find `junk` in this scope
+  neg_dispatch_arm_step.stv:17:15: not found
+  fix: declare `junk`, import the module that defines it, or correct the spelling
+neg_dispatch_arm_step.stv:21:15: error[E0101]: cannot find `junk` in this scope
+  neg_dispatch_arm_step.stv:21:15: not found
+  fix: declare `junk`, import the module that defines it, or correct the spelling
+neg_dispatch_arm_step.stv:25:12: error[E0101]: cannot find `junk` in this scope
+  neg_dispatch_arm_step.stv:25:12: not found
+  fix: declare `junk`, import the module that defines it, or correct the spelling
+neg_dispatch_arm_step.stv:29:14: error[E0101]: cannot find `junk` in this scope
+  neg_dispatch_arm_step.stv:29:14: not found
+  fix: declare `junk`, import the module that defines it, or correct the spelling
+neg_dispatch_arm_step.stv:33:10: error[E0705]: dispatch arm has type `u32`, expected `fn(u32) -> u32`
+  neg_dispatch_arm_step.stv:33:10: this arm's function
+  neg_dispatch_arm_step.stv:32:13: dispatch signature
+  fix: give the arm's function the type `fn(u32) -> u32` (the dispatch signature, with needs = dispatch needs + the arm's features)
 === conformance/dispatch/neg_dispatch_arm_value.stv exit 1
 -- stderr --
 neg_dispatch_arm_value.stv:33:10: error[E0909]: `drop` cannot be called explicitly
@@ -8567,6 +8582,58 @@ generics_self.stv:15:8: main.Wrap.new<Tri>: none
 generics_self.stv:16:8: main.Wrap.count<Tri>: none
 generics_self.stv:23:4: main.sum<2>: trap
 generics_self.stv:31:4: main.main: trap
+=== conformance/resolve/pattern_step_after_value.stv exit 1
+-- stderr --
+pattern_step_after_value.stv:26:21: error[E0101]: cannot find `x` in this scope
+  pattern_step_after_value.stv:26:21: not found
+  fix: declare `x`, import the module that defines it, or correct the spelling
+pattern_step_after_value.stv:33:21: error[E0101]: cannot find `a` in this scope
+  pattern_step_after_value.stv:33:21: not found
+  fix: declare `a`, import the module that defines it, or correct the spelling
+pattern_step_after_value.stv:40:14: error[E0101]: cannot find `B` in this scope
+  pattern_step_after_value.stv:40:14: not found
+  fix: declare `B`, import the module that defines it, or correct the spelling
+pattern_step_after_value.stv:47:14: error[E0101]: cannot find `x` in this scope
+  pattern_step_after_value.stv:47:14: not found
+  fix: declare `x`, import the module that defines it, or correct the spelling
+pattern_step_after_value.stv:54:11: error[E0101]: cannot find `x` in this scope
+  pattern_step_after_value.stv:54:11: not found
+  fix: declare `x`, import the module that defines it, or correct the spelling
+pattern_step_after_value.stv:61:11: error[E0101]: cannot find `x` in this scope
+  pattern_step_after_value.stv:61:11: not found
+  fix: declare `x`, import the module that defines it, or correct the spelling
+pattern_step_after_value.stv:68:14: error[E0101]: cannot find `x` in this scope
+  pattern_step_after_value.stv:68:14: not found
+  fix: declare `x`, import the module that defines it, or correct the spelling
+pattern_step_after_value.stv:74:21: error[E0101]: cannot find `x` in this scope
+  pattern_step_after_value.stv:74:21: not found
+  fix: declare `x`, import the module that defines it, or correct the spelling
+pattern_step_after_value.stv:80:12: error[E0908]: method `m` of `Sx` is ambiguous: both `main.T2` and `main.T1` supply it
+  pattern_step_after_value.stv:80:12: ambiguous call
+  pattern_step_after_value.stv:12:15: `main.T2.m` declared here
+  pattern_step_after_value.stv:10:15: `main.T1.m` declared here
+  fix: call it qualified, with the receiver as first argument (`&x` for `&self`, `&mut x` for `&mut self`): `T2.m(x)` or `T1.m(x)`
+pattern_step_after_value.stv:86:12: error[E0908]: method `m` of `Sx` is ambiguous: both `main.T2` and `main.T1` supply it
+  pattern_step_after_value.stv:86:12: ambiguous call
+  pattern_step_after_value.stv:12:15: `main.T2.m` declared here
+  pattern_step_after_value.stv:10:15: `main.T1.m` declared here
+  fix: call it qualified, with the receiver as first argument (`&x` for `&self`, `&mut x` for `&mut self`): `T2.m(x)` or `T1.m(x)`
+=== conformance/resolve/pattern_step_after_value_build.stv exit 1
+-- stderr --
+pattern_step_after_value_build.stv:8:21: error[E0101]: cannot find `junk` in this scope
+  pattern_step_after_value_build.stv:8:21: not found
+  fix: declare `junk`, import the module that defines it, or correct the spelling
+=== conformance/resolve/run_path_steps_accepted.stv exit 0
+run_path_steps_accepted.stv:18:8: main.P.get: none
+run_path_steps_accepted.stv:22:8: main.P.mk: trap
+run_path_steps_accepted.stv:29:4: main.base: trap
+run_path_steps_accepted.stv:39:4: main.k<2>: none
+run_path_steps_accepted.stv:39:4: main.k<3>: none
+run_path_steps_accepted.stv:39:4: main.k<4>: none
+run_path_steps_accepted.stv:43:4: main.fwd<4>: none
+run_path_steps_accepted.stv:47:4: main.by_bound<P>: none
+run_path_steps_accepted.stv:51:4: main.pats: trap
+run_path_steps_accepted.stv:65:4: main.main: alloc trap io block
 === conformance/resolve/shadowing.stv exit 1
 -- stderr --
 shadowing.stv:14:18: error[E0101]: cannot find `z` in this scope
@@ -15963,6 +16030,29 @@ neg_alias_adt_bounds.stv:104:15: error[E0414]: `&u32` is a view, but parameter `
 neg_alias_adt_bounds.stv:105:15: error[E0910]: `u32` cannot be the row type of `soa.Soa`: it is not a struct
   neg_alias_adt_bounds.stv:105:15: a struct is required here
   fix: use a struct with one field per column, e.g. `struct Row { pub v: u32 }` and `soa.Soa<Row>`
+=== conformance/types/neg_const_arg_builtin_head.stv exit 1
+-- stderr --
+neg_const_arg_builtin_head.stv:10:21: error[E0101]: cannot find `Thing` in this scope
+  neg_const_arg_builtin_head.stv:10:21: not found
+  fix: declare `Thing`, import the module that defines it, or correct the spelling
+neg_const_arg_builtin_head.stv:11:23: error[E0101]: cannot find `Thing` in this scope
+  neg_const_arg_builtin_head.stv:11:23: not found
+  fix: declare `Thing`, import the module that defines it, or correct the spelling
+neg_const_arg_builtin_head.stv:12:21: error[E0101]: cannot find `Vec` in this scope: `vec` here is the built-in type, not the module `std.vec`
+  neg_const_arg_builtin_head.stv:12:21: not found
+  fix: add `import std.vec;`
+neg_const_arg_builtin_head.stv:13:21: error[E0101]: cannot find `Thing` in this scope
+  neg_const_arg_builtin_head.stv:13:21: not found
+  fix: declare `Thing`, import the module that defines it, or correct the spelling
+neg_const_arg_builtin_head.stv:14:22: error[E0101]: cannot find `Thing` in this scope
+  neg_const_arg_builtin_head.stv:14:22: not found
+  fix: declare `Thing`, import the module that defines it, or correct the spelling
+neg_const_arg_builtin_head.stv:15:17: error[E0101]: cannot find `Nope` in this scope
+  neg_const_arg_builtin_head.stv:15:17: not found
+  fix: declare `Nope`, import the module that defines it, or correct the spelling
+neg_const_arg_builtin_head.stv:16:17: error[E0201]: `u32` is not a const generic argument
+  neg_const_arg_builtin_head.stv:16:17: expected an int literal, a const, or `{ const-expr }`
+  fix: pass a const-expr, braced when it is not a literal or a name: `{N + 1}`
 === conformance/types/neg_const_arg_unresolved_step.stv exit 1
 -- stderr --
 neg_const_arg_unresolved_step.stv:18:20: error[E0101]: cannot find `X` in this scope
@@ -18560,15 +18650,59 @@ neg_identity_cast.stv:24:27: error[E0204]: `as` from `P` to `P` can lose informa
   fix: name the lossy conversion: `as%` wraps or truncates, `as|` saturates, `as?` returns `Option`, `as~` rounds to a float type
 === conformance/types/neg_impl_no_trait_lookup.stv exit 1
 -- stderr --
-neg_impl_no_trait_lookup.stv:29:6: error[E0101]: cannot find `NoTrait` in this scope
-  neg_impl_no_trait_lookup.stv:29:6: not found
+neg_impl_no_trait_lookup.stv:30:6: error[E0101]: cannot find `NoTrait` in this scope
+  neg_impl_no_trait_lookup.stv:30:6: not found
   fix: declare `NoTrait`, import the module that defines it, or correct the spelling
-neg_impl_no_trait_lookup.stv:41:1: error[E0420]: inherent `impl u32` outside the package that declares `u32`
-  neg_impl_no_trait_lookup.stv:41:1: only the package of a struct or enum adds inherent methods to it
-  fix: declare a trait in this package and implement it for `u32`, or give a struct of this package a field of type `u32` and its methods
-neg_impl_no_trait_lookup.stv:41:6: error[E0101]: cannot find `NoTrait` in this scope
-  neg_impl_no_trait_lookup.stv:41:6: not found
+neg_impl_no_trait_lookup.stv:42:6: error[E0101]: cannot find `NoTrait` in this scope
+  neg_impl_no_trait_lookup.stv:42:6: not found
   fix: declare `NoTrait`, import the module that defines it, or correct the spelling
+=== conformance/types/neg_impl_trait_not_trait.stv exit 1
+-- stderr --
+neg_impl_trait_not_trait.stv:9:6: error[E0101]: cannot find `Nope` in this scope
+  neg_impl_trait_not_trait.stv:9:6: not found
+  fix: declare `Nope`, import the module that defines it, or correct the spelling
+neg_impl_trait_not_trait.stv:13:6: error[E0101]: cannot find `sync` in this scope
+  neg_impl_trait_not_trait.stv:13:6: not found
+  fix: declare `sync`, import the module that defines it, or correct the spelling
+neg_impl_trait_not_trait.stv:16:11: error[E0101]: cannot find `Nope` in this scope
+  neg_impl_trait_not_trait.stv:16:11: not found
+  fix: declare `Nope`, import the module that defines it, or correct the spelling
+neg_impl_trait_not_trait.stv:19:6: error[E0101]: `u32` is not a trait
+  neg_impl_trait_not_trait.stv:19:6: expected a trait here
+  fix: name a trait in the bound or after `impl`
+neg_impl_trait_not_trait.stv:22:6: error[E0101]: `vec` is not a trait
+  neg_impl_trait_not_trait.stv:22:6: expected a trait here
+  fix: name a trait in the bound or after `impl`
+neg_impl_trait_not_trait.stv:25:6: error[E0101]: `Pair` is not a trait
+  neg_impl_trait_not_trait.stv:25:6: expected a trait here
+  fix: name a trait in the bound or after `impl`
+neg_impl_trait_not_trait.stv:28:6: error[E0101]: `u32` is not a trait
+  neg_impl_trait_not_trait.stv:28:6: expected a trait here
+  fix: name a trait in the bound or after `impl`
+neg_impl_trait_not_trait.stv:31:9: error[E0101]: `T` is not a trait
+  neg_impl_trait_not_trait.stv:31:9: expected a trait here
+  fix: name a trait in the bound or after `impl`
+neg_impl_trait_not_trait.stv:34:6: error[E0101]: `&Pair` is not a trait
+  neg_impl_trait_not_trait.stv:34:6: expected a trait here
+  fix: name a trait in the bound or after `impl`
+neg_impl_trait_not_trait.stv:37:7: error[E0101]: cannot find `Nope` in this scope
+  neg_impl_trait_not_trait.stv:37:7: not found
+  fix: declare `Nope`, import the module that defines it, or correct the spelling
+neg_impl_trait_not_trait.stv:40:10: error[E0101]: `u32` is not a trait
+  neg_impl_trait_not_trait.stv:40:10: expected a trait here
+  fix: name a trait in the bound or after `impl`
+neg_impl_trait_not_trait.stv:42:10: error[E0101]: `never` is not a trait
+  neg_impl_trait_not_trait.stv:42:10: expected a trait here
+  fix: name a trait in the bound or after `impl`
+neg_impl_trait_not_trait.stv:44:13: error[E0101]: `U` is not a trait
+  neg_impl_trait_not_trait.stv:44:13: expected a trait here
+  fix: name a trait in the bound or after `impl`
+neg_impl_trait_not_trait.stv:46:10: error[E0101]: `Pair` is not a trait
+  neg_impl_trait_not_trait.stv:46:10: expected a trait here
+  fix: name a trait in the bound or after `impl`
+neg_impl_trait_not_trait.stv:48:10: error[E0101]: cannot find `Nope` in this scope
+  neg_impl_trait_not_trait.stv:48:10: not found
+  fix: declare `Nope`, import the module that defines it, or correct the spelling
 === conformance/types/neg_instances_alias_family.stv exit 1
 -- stderr --
 neg_instances_alias_family.stv:25:6: error[E0902]: type instance limit exceeded at `main.A21`

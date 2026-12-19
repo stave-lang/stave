@@ -1,0 +1,12 @@
+// A pattern step after a variant names nothing in a build as in a check: the program is
+// rejected, not run with the step left out.
+import std.io;
+
+fn main() -> i32 {
+    let x = Option.Some(7u32);
+    match x {
+        Option.Some.junk(a) => { io.print(f"{a}\n"); } //~ ERROR E0101
+        _ => {}
+    }
+    return 0;
+}

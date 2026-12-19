@@ -1,0 +1,38 @@
+//~ CHECK-ONLY
+//~ TARGET x86_64-linux-v2
+// A dispatch arm name has no step after a value (a fn, a method, a static), so such a step names
+// nothing: one E0101 at the step, and the arm is not checked as the path before it. A step after
+// a built-in type is no fn (E0705).
+struct P { n: u32 }
+
+impl P {
+    fn mk(x: u32) -> u32 { return x; }
+}
+
+static S: u32 = 1;
+
+fn base(x: u32) -> u32 { return x; }
+
+dispatch fn after_fn(x: u32) -> u32 {
+    _ => base.junk, //~ ERROR E0101
+}
+
+dispatch fn after_method(x: u32) -> u32 {
+    _ => P.mk.junk, //~ ERROR E0101
+}
+
+dispatch fn after_static(x: u32) -> u32 {
+    _ => S.junk, //~ ERROR E0101
+}
+
+dispatch fn after_memberless(x: u32) -> u32 {
+    _ => vec.junk, //~ ERROR E0101
+}
+
+dispatch fn after_scalar(x: u32) -> u32 {
+    _ => u32.junk, //~ ERROR E0705
+}
+
+fn main() -> i32 {
+    return 0;
+}
