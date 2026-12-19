@@ -67,7 +67,7 @@ case "$step" in
   stage1-gate) sh tools/ci-step/stage1-gate.sh "$@" ;;
   # stage1's `fmt` against stage0's on every `.stv` file of std, runtime, stage1, tests, bench.
   stage1-fmt-gate) sh tools/ci-step/stage1-fmt-gate.sh ;;
-  # stage1's IR library against stage0's IR text: round trip of every dumped text, mutant verdicts.
+  # stage1's IR library: round trip of every dumped IR text, mutant verdicts.
   # K/N: only shard K of N of the corpus roots; the N shards together cover every root.
   stage1-ir-gate) sh tools/ci-step/stage1-ir-gate.sh "$@" ;;
   # The IR text mutator in Stave (`stage1/irmut`): its unit tests, and the SHA manifest of its

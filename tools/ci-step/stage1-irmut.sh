@@ -18,7 +18,7 @@ ROOT="$PWD"
 
 STAVE_GOLDEN="${STAVE_GOLDEN:-check}"
 if [ "$STAVE_GOLDEN" = off ]; then
-  echo "stage1-irmut: STAVE_GOLDEN=off is gone (stage0 is not built any more): use check, write, or measure" >&2
+  echo "stage1-irmut: STAVE_GOLDEN must be check, write, or measure" >&2
   exit 2
 fi
 . "$ROOT/tools/ci-step/golden-lib.sh"

@@ -48,7 +48,8 @@ pub fn stream_seed(seed: u64, key: &[u8], ordinal: u64) -> u64 {
 
 // The kind of mutant `ordinal` of the input named `key`, 0 to 3: the ordinals of one input cycle
 // through the kinds from a per-key start, so an input with a single mutant still has a uniform
-// chance of each kind, as the many inputs of a list make the kinds even.
+// chance of each kind, as the many inputs of a list make the kinds even. The start comes from the
+// stream of ordinal 2^64-1, which no real mutant reaches, so it is independent of every draw.
 pub fn kind_of(seed: u64, key: &[u8], ordinal: u64) -> u64 {
     let start = stream_seed(seed, key, 0xffff_ffff_ffff_ffff) >> 62;
     return (start +% ordinal) % 4;
