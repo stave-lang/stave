@@ -100,9 +100,9 @@ test fn shadowed_on_every_target() {
 test fn targets_no_value_may_name() {
     let src = "view struct Pick { best: &u32, count: usize }\nunsafe(\"x is small\") fn below(x: u32) -> u32 { return x; }\nextern \"C\" fn exported(x: u64) -> u64 { return x; }\nfn put(dst: &mut Pick from x, x: &u32) { dst.best = x; }\ndispatch fn a(x: u32) -> u32 { _ => below, }\ndispatch fn b(x: u64) -> u64 { _ => exported, }\ndispatch fn c(dst: &mut Pick from x, x: &u32) { _ => put, }\nfn main() -> i32 { return 0; }\n";
     let out = run(src, "x86_64-linux");
-    debug.assert(test_kit.has(out.as_slice(), "E0807 unsafe fn `main.below` cannot become a fn value"), "an `unsafe` target");
+    debug.assert(test_kit.has(out.as_slice(), "E0705 dispatch arm `main.below` is an `unsafe` fn of a safe dispatch"), "an `unsafe` arm of a safe dispatch is case `unsafe`");
     debug.assert(test_kit.has(out.as_slice(), "E0807 `extern \"C\"` export `main.exported` cannot become a fn value"), "case `extern`");
-    debug.assert(count(out.as_slice(), "E0") == 2, "the dispatch keeps a parameter `from` clause; no E0705 after E0807");
+    debug.assert(count(out.as_slice(), "E0") == 2, "the dispatch keeps a parameter `from` clause; no E0705 after the E0807");
 }
 
 test fn shadowing_arm_and_same_shape_helpers() {
