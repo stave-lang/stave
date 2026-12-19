@@ -731,7 +731,8 @@ impl cg.Cg {
 
     // `vec.extract`: lane k of a. Int lanes leave a register by `movd` / `movq` / `pextr*` from
     // the lane's 16-byte block (`vextracti128` first for the upper one); a float lane is moved to
-    // the bottom of a register by `pshufd`. A 512-bit vector loads the lane from its home.
+    // the bottom of a register by `pshufd`. A 512-bit vector, and any vector in v4 mode, loads
+    // the lane from its home.
     pub fn v_extract(&mut self, a: cg.Opnd, ko: cg.Opnd, rv: u32) -> Result<(), cg.Fault> {
         let sh = self.voshape(a)?;
         let mut k: u32 = 0;

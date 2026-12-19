@@ -1,0 +1,89 @@
+//~ STDOUT run_extract_upper.stdout
+//~ TARGET x86_64-linux-v3
+// `extract::<K>` on 32-byte vectors at the lanes the x64 code splits on: 0, the last lane of
+// the low block, the first and second lane of the upper block (k - per == 0 takes the
+// movd / movq / pshufd-0 arm after vextracti128), and the last lane. Signed 8/16/32-bit lanes
+// above the low block check the sign extension after vextracti128 + pextr*. Every result is
+// compared with the stored array.
+import std.debug;
+import std.io;
+
+fn main() -> i32 {
+    let mut b: [u8; 32] = [0; 32];
+    for j in 0usize..32 {
+        b[j] = (j * 37 + 133) as% u8;
+    }
+    let u8v = u8x32.load(&b, 0);
+    let mut bad: u32 = 0;
+    // u8 / i8: per = 16
+    if u8v.extract::<0>() != b[0] { bad = bad + 1; }
+    if u8v.extract::<15>() != b[15] { bad = bad + 1; }
+    if u8v.extract::<16>() != b[16] { bad = bad + 1; }
+    if u8v.extract::<17>() != b[17] { bad = bad + 1; }
+    if u8v.extract::<31>() != b[31] { bad = bad + 1; }
+    let i8v = u8v.bitcast::<i8x32>();
+    let mut sb: [i8; 32] = [0; 32];
+    i8v.store(&mut sb, 0);
+    if i8v.extract::<0>() != sb[0] { bad = bad + 1; }
+    if i8v.extract::<15>() != sb[15] { bad = bad + 1; }
+    if i8v.extract::<16>() != sb[16] { bad = bad + 1; }
+    if i8v.extract::<17>() != sb[17] { bad = bad + 1; }
+    if i8v.extract::<31>() != sb[31] { bad = bad + 1; }
+    // u16 / i16: per = 8
+    let u16v = u8v.bitcast::<u16x16>();
+    let mut h: [u16; 16] = [0; 16];
+    u16v.store(&mut h, 0);
+    if u16v.extract::<0>() != h[0] { bad = bad + 1; }
+    if u16v.extract::<7>() != h[7] { bad = bad + 1; }
+    if u16v.extract::<8>() != h[8] { bad = bad + 1; }
+    if u16v.extract::<9>() != h[9] { bad = bad + 1; }
+    if u16v.extract::<15>() != h[15] { bad = bad + 1; }
+    let i16v = u8v.bitcast::<i16x16>();
+    let mut sh: [i16; 16] = [0; 16];
+    i16v.store(&mut sh, 0);
+    if i16v.extract::<8>() != sh[8] { bad = bad + 1; }
+    if i16v.extract::<15>() != sh[15] { bad = bad + 1; }
+    // u32 / i32: per = 4
+    let u32v = u8v.bitcast::<u32x8>();
+    let mut w: [u32; 8] = [0; 8];
+    u32v.store(&mut w, 0);
+    if u32v.extract::<0>() != w[0] { bad = bad + 1; }
+    if u32v.extract::<3>() != w[3] { bad = bad + 1; }
+    if u32v.extract::<4>() != w[4] { bad = bad + 1; }
+    if u32v.extract::<5>() != w[5] { bad = bad + 1; }
+    if u32v.extract::<7>() != w[7] { bad = bad + 1; }
+    let i32v = u8v.bitcast::<i32x8>();
+    let mut sw: [i32; 8] = [0; 8];
+    i32v.store(&mut sw, 0);
+    if i32v.extract::<0>() != sw[0] { bad = bad + 1; }
+    if i32v.extract::<4>() != sw[4] { bad = bad + 1; }
+    if i32v.extract::<7>() != sw[7] { bad = bad + 1; }
+    // u64 / i64: per = 2
+    let u64v = u8v.bitcast::<u64x4>();
+    let mut q: [u64; 4] = [0; 4];
+    u64v.store(&mut q, 0);
+    if u64v.extract::<1>() != q[1] { bad = bad + 1; }
+    if u64v.extract::<2>() != q[2] { bad = bad + 1; }
+    if u64v.extract::<3>() != q[3] { bad = bad + 1; }
+    let i64v = u8v.bitcast::<i64x4>();
+    let mut sq: [i64; 4] = [0; 4];
+    i64v.store(&mut sq, 0);
+    if i64v.extract::<2>() != sq[2] { bad = bad + 1; }
+    if i64v.extract::<3>() != sq[3] { bad = bad + 1; }
+    // f32: per = 4; f64: per = 2
+    let fb: [f32; 8] = [0.5, 1.5, 2.5, 3.5, 4.5, -5.5, 6.5, -7.5];
+    let f = f32x8.load(&fb, 0);
+    if f.extract::<0>() != fb[0] { bad = bad + 1; }
+    if f.extract::<3>() != fb[3] { bad = bad + 1; }
+    if f.extract::<4>() != fb[4] { bad = bad + 1; }
+    if f.extract::<7>() != fb[7] { bad = bad + 1; }
+    let gb: [f64; 4] = [1.25, -2.5, 3.75, -4.0];
+    let g = f64x4.load(&gb, 0);
+    if g.extract::<1>() != gb[1] { bad = bad + 1; }
+    if g.extract::<3>() != gb[3] { bad = bad + 1; }
+    // printed values: sign extension visible
+    let (a, c, d) = (i8v.extract::<17>(), i16v.extract::<9>(), i32v.extract::<5>());
+    io.print(f"bad {bad} i8[17] {a} i16[9] {c} i32[5] {d}\n");
+    debug.assert(bad == 0, "extract equals the stored lane");
+    return 0;
+}

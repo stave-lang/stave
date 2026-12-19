@@ -1,0 +1,108 @@
+//~ EXIT 0
+// `lookup16`, `extract` and `clmul` / `clmul_hi` checked by debug.assert against scalar references,
+// natively and in tools/ci-step/wasm-gate.sh (wasm32+simd128: swizzle, extract_lane; wasm32: the
+// lane loop and memory extract). wasm32 shows no stdout, so the case checks itself.
+import std.debug;
+
+fn ref_lo(a: u64, b: u64) -> u64 {
+    let mut r: u64 = 0;
+    for i in 0u64..64 {
+        if ((b >> i) & 1) == 1 { r = r ^ (a <<% i); }
+    }
+    return r;
+}
+
+fn ref_hi(a: u64, b: u64) -> u64 {
+    let mut r: u64 = 0;
+    for i in 1u64..64 {
+        if ((b >> i) & 1) == 1 { r = r ^ (a >> (64 - i)); }
+    }
+    return r;
+}
+
+fn check_lookup(seed: u64) {
+    let mut tb: [u8; 16] = [0; 16];
+    let mut ib: [u8; 16] = [0; 16];
+    let mut s = seed;
+    for j in 0usize..16 {
+        s = s *% 6364136223846793005 +% 1442695040888963407;
+        tb[j] = (s >> 33) as% u8;
+        ib[j] = (s >> 41) as% u8;
+    }
+    let mut out: [u8; 16] = [0; 16];
+    u8x16.load(&tb, 0).lookup16(u8x16.load(&ib, 0)).store(&mut out, 0);
+    let mut sout: [i8; 16] = [0; 16];
+    u8x16.load(&tb, 0).bitcast::<i8x16>().lookup16(u8x16.load(&ib, 0).bitcast::<i8x16>()).store(&mut sout, 0);
+    for j in 0usize..16 {
+        let x = ib[j];
+        let want = if (x & 0x80) != 0 then 0u8 else tb[(x & 15) as usize];
+        debug.assert(out[j] == want, "u8 lookup16 lane");
+        debug.assert((sout[j] as% u8) == want, "i8 lookup16 lane");
+    }
+}
+
+fn check_extract(seed: u64) {
+    let mut b: [u8; 16] = [0; 16];
+    let mut s = seed;
+    for j in 0usize..16 {
+        s = s *% 2862933555777941757 +% 3037000493;
+        b[j] = (s >> 40) as% u8;
+    }
+    let v = u8x16.load(&b, 0);
+    debug.assert(v.extract::<0>() == b[0] && v.extract::<9>() == b[9] && v.extract::<15>() == b[15], "u8 extract");
+    let mut sb: [i8; 16] = [0; 16];
+    v.bitcast::<i8x16>().store(&mut sb, 0);
+    debug.assert(v.bitcast::<i8x16>().extract::<15>() == sb[15] && v.bitcast::<i8x16>().extract::<3>() == sb[3], "i8 extract");
+    let mut h: [i16; 8] = [0; 8];
+    v.bitcast::<i16x8>().store(&mut h, 0);
+    debug.assert(v.bitcast::<i16x8>().extract::<7>() == h[7] && v.bitcast::<i16x8>().extract::<0>() == h[0], "i16 extract");
+    let mut uh: [u16; 8] = [0; 8];
+    v.bitcast::<u16x8>().store(&mut uh, 0);
+    debug.assert(v.bitcast::<u16x8>().extract::<5>() == uh[5], "u16 extract");
+    let mut w: [i32; 4] = [0; 4];
+    v.bitcast::<i32x4>().store(&mut w, 0);
+    debug.assert(v.bitcast::<i32x4>().extract::<3>() == w[3] && v.bitcast::<i32x4>().extract::<1>() == w[1], "i32 extract");
+    let mut q: [u64; 2] = [0; 2];
+    v.bitcast::<u64x2>().store(&mut q, 0);
+    debug.assert(v.bitcast::<u64x2>().extract::<1>() == q[1] && v.bitcast::<u64x2>().extract::<0>() == q[0], "u64 extract");
+    let fb: [f32; 4] = [1.5, -2.25, 8.75, 4.0];
+    let f = f32x4.load(&fb, 0);
+    debug.assert(f.extract::<2>() == 8.75 && f.extract::<0>() == 1.5 && f.extract::<3>() == 4.0, "f32 extract");
+    let gb: [f64; 2] = [0.5, -7.75];
+    let g = f64x2.load(&gb, 0);
+    debug.assert(g.extract::<1>() == -7.75 && g.extract::<0>() == 0.5, "f64 extract");
+}
+
+fn check_clmul(a: u64, b: u64) {
+    debug.assert(a.clmul(b) == ref_lo(a, b), "u64 clmul");
+    debug.assert(a.clmul_hi(b) == ref_hi(a, b), "u64 clmul_hi");
+    let (a32, b32) = (a & 0xffff_ffff, b & 0xffff_ffff);
+    let p32 = ref_lo(a32, b32);
+    debug.assert(((a as% u32).clmul(b as% u32) as u64) == (p32 & 0xffff_ffff), "u32 clmul");
+    debug.assert(((a as% u32).clmul_hi(b as% u32) as u64) == (p32 >> 32), "u32 clmul_hi");
+    let (a16, b16) = (a & 0xffff, b & 0xffff);
+    let p16 = ref_lo(a16, b16);
+    debug.assert(((a as% u16).clmul(b as% u16) as u64) == (p16 & 0xffff), "u16 clmul");
+    debug.assert(((a as% u16).clmul_hi(b as% u16) as u64) == (p16 >> 16), "u16 clmul_hi");
+    let (a8, b8) = (a & 0xff, b & 0xff);
+    let p8 = ref_lo(a8, b8);
+    debug.assert(((a as% u8).clmul(b as% u8) as u64) == (p8 & 0xff), "u8 clmul");
+    debug.assert(((a as% u8).clmul_hi(b as% u8) as u64) == (p8 >> 8), "u8 clmul_hi");
+}
+
+fn main() {
+    let mut a: u64 = 0x0123_4567_89ab_cdef;
+    let mut b: u64 = 0xfedc_ba98_7654_3210;
+    for i in 0u64..64 {
+        check_lookup(a ^ i);
+        check_extract(b +% i);
+        check_clmul(a, b);
+        a = a *% 6364136223846793005 +% 1442695040888963407;
+        b = b *% 2862933555777941757 +% 3037000493;
+    }
+    let m = 0xffff_ffff_ffff_ffffu64;
+    check_clmul(m, m);
+    check_clmul(1u64 << 63, 1u64 << 63);
+    check_clmul(0, m);
+    check_clmul(1, m);
+}

@@ -3693,8 +3693,10 @@ fn emit_vec_lookup16(cx: &mut isel.Cx, ty: u32, res: u32, ol: usize) {
     let tbl32 = vec_addr32(cx, ol, ty, 0);
     let idx32 = vec_addr32(cx, ol + 1, ty, 64);
     let (dst32, is_v128) = res_addr32(cx, ty, res);
+    // one index and one address local for every lane: each lane is done with them before the next
+    let iv = cx.scratch_i32();
+    let ptr_l = cx.scratch_i32();
     for j in 0..ds.k {
-        let iv = cx.scratch_i32();
         load_lane_at(cx, idx32, j, 1, false, false);
         cx.local_tee(iv);
         cx.i32_const(0x80);
@@ -3706,7 +3708,6 @@ fn emit_vec_lookup16(cx: &mut isel.Cx, ty: u32, res: u32, ol: usize) {
         cx.i32_const(15);
         cx.op(isel.OP_I32_AND);
         cx.op(isel.OP_I32_ADD);
-        let ptr_l = cx.scratch_i32();
         cx.local_set(ptr_l);
         load_lane_at(cx, ptr_l, j - j % 16, 1, false, false);
         store_stack_lane(cx, dst32, j, 1, false);

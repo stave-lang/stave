@@ -1,0 +1,57 @@
+//~ STDOUT run_split_fold16.stdout
+//~ TARGET x86_64-linux-v2
+//~ TARGET x86_64-linux-v3
+//~ ARGS --release
+// x64 release: a 16-byte `split` read only by its destructured halves hands them out of the
+// register (movq / psrldq), and a 16-byte `join` of two halves in registers is one punpcklqdq.
+import std.io;
+
+fn halves16(v: u8x16) -> u8x8 {
+    let (a, b) = v.split();
+    return a +% b;
+}
+
+fn hi_minus_lo(v: u32x4) -> u32x2 {
+    let (a, b) = v.split();
+    return b -% a;
+}
+
+fn swap16(v: u8x16) -> u8x16 {
+    let (a, b) = v.split();
+    return u8x16.join(b, a);
+}
+
+fn show8(v: u8x8) {
+    let mut out: [u8; 8] = [0; 8];
+    v.store(&mut out, 0);
+    for j in 0usize..8 {
+        let x = out[j];
+        io.print(f"{x} ");
+    }
+    io.print(f"\n");
+}
+
+fn show16(v: u8x16) {
+    let mut out: [u8; 16] = [0; 16];
+    v.store(&mut out, 0);
+    for j in 0usize..16 {
+        let x = out[j];
+        io.print(f"{x} ");
+    }
+    io.print(f"\n");
+}
+
+fn main() -> i32 {
+    let mut tb: [u8; 16] = [0; 16];
+    for j in 0usize..16 {
+        tb[j] = (j * 29 + 3) as% u8;
+    }
+    show8(halves16(u8x16.load(&tb, 0)));
+    show16(swap16(u8x16.load(&tb, 0)));
+    let wb: [u32; 4] = [10, 20, 35, 47];
+    let mut w: [u32; 2] = [0; 2];
+    hi_minus_lo(u32x4.load(&wb, 0)).store(&mut w, 0);
+    let (w0, w1) = (w[0], w[1]);
+    io.print(f"{w0} {w1}\n");
+    return 0;
+}

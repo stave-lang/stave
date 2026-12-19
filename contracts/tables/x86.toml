@@ -1660,35 +1660,35 @@ op = "vec.extract"
 ty = ["int8"]
 v2 = { class = "N", recipe = "pextrb; movsx", note = "movsx for signed lanes" }
 v3 = { class = "M", recipe = "vextracti128; vpextrb; movsx" }
-v4 = { class = "M", recipe = "vextracti32x4; vpextrb; movsx" }
+v4 = { class = "M", recipe = "vextracti32x4; vpextrb; movsx", note = "the class of the worst case; in v4 mode every lane is loaded from the vector's home" }
 
 [[op]]
 op = "vec.extract"
 ty = ["int16"]
 v2 = { class = "N", recipe = "pextrw; movsx", note = "movsx for signed lanes" }
 v3 = { class = "M", recipe = "vextracti128; vpextrw; movsx" }
-v4 = { class = "M", recipe = "vextracti32x4; vpextrw; movsx" }
+v4 = { class = "M", recipe = "vextracti32x4; vpextrw; movsx", note = "the class of the worst case; in v4 mode every lane is loaded from the vector's home" }
 
 [[op]]
 op = "vec.extract"
 ty = ["int32"]
 v2 = { class = "N", recipe = "pextrd; movsxd", note = "movd for lane 0; movsxd for signed lanes" }
 v3 = { class = "M", recipe = "vextracti128; vpextrd; movsxd" }
-v4 = { class = "M", recipe = "vextracti32x4; vpextrd; movsxd" }
+v4 = { class = "M", recipe = "vextracti32x4; vpextrd; movsxd", note = "the class of the worst case; in v4 mode every lane is loaded from the vector's home" }
 
 [[op]]
 op = "vec.extract"
 ty = ["int64"]
 v2 = { class = "N", recipe = "pextrq", note = "movq for lane 0" }
 v3 = { class = "N", recipe = "vextracti128; vpextrq" }
-v4 = { class = "N", recipe = "vextracti64x2; vpextrq" }
+v4 = { class = "N", recipe = "mov", note = "every vector in v4 mode: the lane is loaded from the vector's home" }
 
 [[op]]
 op = "vec.extract"
 ty = ["f32", "f64"]
-v2 = { class = "N", recipe = "pshufd", note = "none for lane 0" }
-v3 = { class = "N", recipe = "vextractf128; vpermilp%" }
-v4 = { class = "N", recipe = "vextractf32x4; vpermilp%" }
+v2 = { class = "N", recipe = "pshufd", note = "the lane's dwords moved to the bottom, lane 0 too" }
+v3 = { class = "N", recipe = "vextracti128; vpshufd", note = "vextracti128 for a lane above the low 128 bits" }
+v4 = { class = "N", recipe = "vmovs%", note = "every vector in v4 mode: the lane is loaded from the vector's home" }
 
 # bit counts
 
@@ -3216,7 +3216,7 @@ v4 = { class = "N", recipe = "none" }
 op = "vec.split"
 ty = ["any"]
 v2 = { class = "N", recipe = "none", note = "release, 16 bytes, read only by `get`s in its block: each `get` takes its half from the register (movq / psrldq); else the halves are copied between homes (memory traffic, not counted)" }
-v3 = { class = "N", recipe = "none", note = "release, read only by `get`s in its block: each `get` takes its half from the register (vmovdqa / vextracti128); else the halves are stored from the register (vmovdqu / vextracti128 to memory)" }
+v3 = { class = "N", recipe = "none", note = "release, read only by `get`s in its block: each `get` takes its half from the register (vmovdqa / vextracti128); else 32 bytes: the halves are stored from the register (vmovdqu / vextracti128 to memory); 16 bytes: copied between homes (memory traffic, not counted)" }
 v4 = { class = "N", recipe = "vextracti64x4" }
 
 [[op]]

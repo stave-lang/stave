@@ -406,6 +406,10 @@ fn half_of(tab: &mut types.Table, lane: u32, n: u32) -> u32 {
     return tab.key(types.TK_VECTOR, lane, n / 2);
 }
 
+// The `a` of the float types `f32` and `f64` (`f16`: 0, `bf16`: 3).
+const FLOAT_F32: u32 = 1;
+const FLOAT_F64: u32 = 2;
+
 // Whether the vector method k exists on vector type c.
 fn vector_ok(tab: &types.Table, k: u32, c: u32) -> bool {
     let lane = tab.a_of(c);
@@ -420,7 +424,7 @@ fn vector_ok(tab: &types.Table, k: u32, c: u32) -> bool {
     if k == K_ABS_WRAP { return tab.is_signed(lane); }
     if k >= K_ROTL && k <= K_REVERSE_BITS { return !float; }
     if k == K_LOOKUP16 { return !float && tab.b_of(lane) == types.W_8 && n % 16 == 0; }
-    if k == K_EXTRACT { return !float || tab.a_of(lane) == 1 || tab.a_of(lane) == 2; }
+    if k == K_EXTRACT { return !float || tab.a_of(lane) == FLOAT_F32 || tab.a_of(lane) == FLOAT_F64; }
     if k == K_SPLIT { return half_ok(n); }
     if k == K_WIDEN_LO || k == K_WIDEN_HI { return half_ok(n) && widen_ok(tab, lane); }
     if k == K_NARROW_WRAP || k == K_NARROW_SAT { return n <= 32 && narrow_ok(tab, lane); }

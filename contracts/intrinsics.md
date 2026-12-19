@@ -36,8 +36,8 @@ auxiliary vector on the initial stack.
 
 **CPU feature detection**: `runtime.cpu.detect() -> u64` returns the **feature word**: bit i is
 feature i of the compiler's closed feature list (`crates/stave-target/src/features.rs`, the order of LANG.md §4 Features:
-`sse42` = bit 0 … `sve2` = bit 22, `cuda` = bit 23 and the wasm32 `simd128` = bit 24, never set by
-the CPU probe, `pclmul` = bit 25, `pmull` = bit 26). The constants
+`sse42` = bit 0 … `sve2` = bit 22, `cuda` = bit 23 and the wasm32 `simd128` = bit 24 (these two
+never set by the CPU probe), `pclmul` = bit 25, `pmull` = bit 26). The constants
 `runtime.cpu.SSE42 …` and the `std.cpu` names are these masks; a test checks them against the
 compiler. The probe (`arch.cpu.probe`, per arch) sets a feature when its row below holds; then
 **closure**: a feature stays set only if every feature it implies (transitively, per

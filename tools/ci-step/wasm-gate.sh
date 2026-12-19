@@ -5,7 +5,7 @@
 #   - compiles and executes standalone `.wasm` binaries in Node.js with zero host imports `{ env: {} }`:
 #     1) `fn main()` program mode (debug + `--release`), plus `stage1 check`, `ir emit`, `ir build`,
 #        and `betool wasm`; and the conformance run cases `tests/conformance/*/run_wasm_*.stv`
-#        built for `wasm32+simd128` (debug + `--release`)
+#        built for `wasm32+simd128` (debug + `--release`) and `wasm32` (debug)
 #     2) `kind = "lib"` reactor mode (`wasm32` debug + `--release`, and `wasm32+simd128` scalar):
 #        multiple `extern "C" fn` exports (`i32`/`u32`/`f32`/`f64`/`*const u8`/`*mut u8`),
 #        `std.vec.Vec` / `alloc` / `realloc` / `dealloc` multi-MB transient buffer reuse,
@@ -227,7 +227,7 @@ EOF
 "$BETOOL" wasm "$OUT/prog.ir" -o "$OUT/prog-betool.wasm"
 
 # 1b. Conformance run cases named `run_wasm_*.stv`: built for `wasm32+simd128` (debug and
-# `--release`) into `conf/`, then validated and run (`_start` must return without a trap). On wasm32
+# `--release`) and `wasm32` (debug: vectors without simd128) into `conf/`, then validated and run (`_start` must return without a trap). On wasm32
 # the gate sees only a trap: stdout goes nowhere and `_start` drops main's return value (the native
 # conformance run checks both). So such a case checks itself with `debug.assert`, and its `main`
 # returns nothing or only `return 0;`; the gate refuses a case that does not.
@@ -245,6 +245,7 @@ for c in "$ROOT"/tests/conformance/*/run_wasm_*.stv; do
   fi
   "$S1" build "$c" --target wasm32+simd128 -o "$OUT/conf/$n-dbg.wasm"
   "$S1" build "$c" --release --target wasm32+simd128 -o "$OUT/conf/$n-rel.wasm"
+  "$S1" build "$c" --target wasm32 -o "$OUT/conf/$n-w32.wasm"
 done
 
 # 2. Reactor / library mode package (`kind = "lib"`, no `fn main`).
