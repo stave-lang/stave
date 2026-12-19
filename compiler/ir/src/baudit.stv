@@ -688,6 +688,13 @@ fn never_writes(op: u16) -> bool {
         || op == ops.IR_T_KW_SLOT || op == ops.IR_T_CHECK_DOT_BOUNDS;
 }
 
+// Whether instruction `q` of body `bm` may write memory: its op may (`never_writes`), unless, in a
+// body read as copied, it is a call the copy expands into a body that writes nothing.
+fn may_write(m: &model.Module, bm: &bfacts_fold.BodyMap, q: usize) -> bool {
+    if never_writes(m.ins_op.as_slice()[bm.inst_row.as_slice()[q] as usize]) { return false; }
+    return !bm.inlined || q >= bm.exp.len() || bm.exp.as_slice()[q] != bfacts_fold.EXP_PURE;
+}
+
 // The pointee of reference or pointer value `v` when it is not the `UnsafeCell` of a module that
 // names one (what a cell holds, another thread may write meanwhile); NONE otherwise.
 fn plain_pointee(m: &model.Module, bm: &bfacts_fold.BodyMap, v: u32) -> u32 {
@@ -1047,12 +1054,12 @@ fn plain_addr_key(m: &model.Module, bm: &bfacts_fold.BodyMap, q: usize) -> (bool
 }
 
 // In a body read as copied into a caller (`BodyMap.inlined`): whether instruction `q` is a call of
-// a getter (`bfacts_fold.getter_field`) on a plain address, with the key of the load the getter's
-// body makes of it, which is what the call becomes once the getter is expanded into the copy.
-// Such a call writes nothing.
+// a getter (`bfacts_fold.getter_field`) on a plain address that the copy expands (`BodyMap.exp`),
+// with the key of the load the getter's body makes of it, which is what the call becomes. A call
+// that stays a call reads nothing the audit can key.
 fn getter_read(m: &model.Module, bm: &bfacts_fold.BodyMap, q: usize) -> (bool, PlainAddrKey) {
     let mut k = addr_key_zero();
-    if !bm.inlined { return (false, k); }
+    if !bm.inlined || q >= bm.exp.len() || bm.exp.as_slice()[q] == bfacts_fold.EXP_CALL { return (false, k); }
     let r = bm.inst_row.as_slice()[q] as usize;
     if m.ins_op.as_slice()[r] != ops.IR_T_KW_CALL || m.ins_opnd_n.as_slice()[r] != 2 || m.ins_res.as_slice()[r] == NONE { return (false, k); }
     let ol = m.ins_opnd_lo.as_slice()[r] as usize;
@@ -1186,6 +1193,8 @@ fn addr_map_intern(map: &mut AddrMap, k: PlainAddrKey, grp_cnt: &mut vec.Vec<u32
 struct ReloadInfo {
     ready: bool,
     reload_of: vec.Vec<u32>,
+    // per instruction: a proof read the value of this load as that of its `reload_of` (empty: none)
+    used: vec.Vec<bool>,
 }
 
 struct ReloadFrame {
@@ -1355,7 +1364,7 @@ fn ensure_reload(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, rl: &m
         for off in 0..inn {
             let q = ilo + off;
             write_prefix.as_mut_slice()[q] = wp;
-            if !never_writes(m.ins_op.as_slice()[bm.inst_row.as_slice()[q] as usize]) && !getter_read(m, bm, q).0 {
+            if may_write(m, bm, q) {
                 blk_has_write.as_mut_slice()[bi] = true;
                 blk_last_write.as_mut_slice()[bi] = q as% u32;
                 wp = wp + 1;
@@ -1577,13 +1586,25 @@ fn param_join(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fg: &bfac
     return true;
 }
 
+// Records that a proof read term `t`, the value of a load, as that of its `reload_of`.
+fn mark_used(bm: &bfacts_fold.BodyMap, rl: &mut ReloadInfo, t: bfacts_fold.Term) {
+    let (_, v, _) = bfacts_fold.node_of(t.node);
+    let l2 = bm.def_inst.as_slice()[v as usize] as usize;
+    if rl.used.len() == 0 { rl.used = col.filled(bm.ni, false); }
+    rl.used.as_mut_slice()[l2] = true;
+}
+
 // The level-`opt` proof of `t < n` right before access `i`, by a reload or a block param join.
 fn opt_proof(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fg: &bfacts.FuncGraph, rl: &mut ReloadInfo, i: u32, t: bfacts_fold.Term, n: bfacts_fold.Term) -> u8 {
     let t2 = reload_term(m, bm, g, rl, t);
     let n2 = reload_term(m, bm, g, rl, n);
     if t2.node != t.node || n2.node != n.node {
         let mut dummy = vec.Vec::<u32>.new();
-        if bfacts.prove_lt(bm, fg, g, i, t2, n2, false, &mut dummy).kind != bfacts.PR_NONE { return PK_RELOAD; }
+        if bfacts.prove_lt(bm, fg, g, i, t2, n2, false, &mut dummy).kind != bfacts.PR_NONE {
+            if t2.node != t.node { mark_used(bm, rl, t); }
+            if n2.node != n.node { mark_used(bm, rl, n); }
+            return PK_RELOAD;
+        }
     }
     return if param_join(m, bm, g, fg, t, n) then PK_PARAM_JOIN else PK_NONE;
 }
@@ -1858,7 +1879,7 @@ fn guard_of(
 }
 
 pub fn audit_func_with_bm(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fg: &bfacts.FuncGraph, out_ok: &mut Accesses, out_bad: &mut Unguardeds) {
-    let mut rl = ReloadInfo.{ ready: false, reload_of: vec.Vec::<u32>.new() };
+    let mut rl = ReloadInfo.{ ready: false, reload_of: vec.Vec::<u32>.new(), used: vec.Vec::<bool>.new() };
     audit_body(m, bm, g, fg, out_ok, out_bad, &mut rl);
 }
 
@@ -1955,35 +1976,48 @@ pub fn audit_func(m: &model.Module, f: usize, g: &cfg.Cfg, fg: &bfacts.FuncGraph
 // No reload proof reads an address through the param (`kept_inlined`).
 pub const NO_STEPS: u8 = 255;
 
-// Fact F11 of opt-passes.md for fn `f`: whether every access of its body keeps a guard under the
-// level-`opt` rules with the body read as copied into a caller (`BodyMap.inlined`), and per param
-// of the entry block the most field steps of the address of a load that a reload replaces whose
-// root is that param (`NO_STEPS` when none). In a copy the param is the caller's argument, which
-// must root that address in the caller in at most `DEPTH - 1` steps in all (`arg_root`).
-pub fn kept_inlined(m: &model.Module, f: usize, cl: &witness.Claims, ca: &mut bfacts.Cache) -> (bool, vec.Vec<u8>) {
-    let has = f < m.fns() && m.has_body(f);
-    let pn = if has then m.blk_param_n.as_slice()[m.fn_blk_lo.as_slice()[f] as usize] as usize else 0usize;
-    let mut steps = col.filled(pn, NO_STEPS);
-    if !has || !has_access(m, f) { return (true, steps); }
+// The body of fn `f` read as copied into a caller (`BodyMap.inlined`), every call in it staying a
+// call until the caller sets `exp`.
+pub fn inlined_map(m: &model.Module, f: usize) -> bfacts_fold.BodyMap {
     let mut bm = bfacts_fold.body_map(m, f);
     bm.inlined = true;
+    bm.exp = col.filled(bm.ni, bfacts_fold.EXP_CALL);
+    return bm;
+}
+
+// Fact F11 of opt-passes.md for the fn of `bm` (`inlined_map`, with `exp` set): whether every
+// access of its body keeps a guard under the level-`opt` rules with the body read as copied into a
+// caller, and per param of the entry block the most field steps of the address of a load that a
+// proof reads as a reload whose root is that param (`NO_STEPS` when none). In a copy the param is
+// the caller's argument, which must root that address in the caller in at most `DEPTH - 1` steps
+// in all (`arg_root`). Last, whether the expanded body may write memory (`may_write`).
+pub fn kept_inlined(m: &model.Module, bm: &bfacts_fold.BodyMap, cl: &witness.Claims, ca: &mut bfacts.Cache) -> (bool, vec.Vec<u8>, bool) {
+    let f = bm.f;
+    let has = f < m.fns() && m.has_body(f) && bm.nb > 0;
+    let pn = if has then m.blk_param_n.as_slice()[bm.blo] as usize else 0usize;
+    let mut steps = col.filled(pn, NO_STEPS);
+    let mut writes = !has;
+    for q in 0..bm.ni {
+        if may_write(m, bm, q) { writes = true; }
+    }
+    if !has || !has_access(m, f) { return (true, steps, writes); }
     let g = cfg.of(m, f);
-    let fg = bfacts.build(m, &bm, &g, cl, ca);
+    let fg = bfacts.build(m, bm, &g, cl, ca);
     let mut ok = accesses_new();
     let mut bad = unguardeds_new();
-    let mut rl = ReloadInfo.{ ready: false, reload_of: vec.Vec::<u32>.new() };
-    audit_body(m, &bm, &g, &fg, &mut ok, &mut bad, &mut rl);
-    if bad.inst.len() > 0 { return (false, steps); }
+    let mut rl = ReloadInfo.{ ready: false, reload_of: vec.Vec::<u32>.new(), used: vec.Vec::<bool>.new() };
+    audit_body(m, bm, &g, &fg, &mut ok, &mut bad, &mut rl);
+    if bad.inst.len() > 0 { return (false, steps, writes); }
     let pv = m.blk_val_lo.as_slice()[bm.blo];
-    for q in 0..rl.reload_of.len() {
-        if rl.reload_of.as_slice()[q] == NONE { continue; }
-        let (ok_k, k) = plain_addr_key(m, &bm, q);
+    for q in 0..rl.used.len() {
+        if !rl.used.as_slice()[q] { continue; }
+        let (ok_k, k) = plain_addr_key(m, bm, q);
         if !ok_k || k.root_val < pv || ((k.root_val - pv) as usize) >= pn { continue; }
         let j = (k.root_val - pv) as usize;
         let cur = steps.as_slice()[j];
         if cur == NO_STEPS || k.nsteps > cur { steps.as_mut_slice()[j] = k.nsteps; }
     }
-    return (true, steps);
+    return (true, steps, writes);
 }
 
 // The plain root of argument `o` of a call in body `bm` (`root_walk`): ok, the index of the entry

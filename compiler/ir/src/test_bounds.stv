@@ -1678,25 +1678,60 @@ fn kept_text(mid: &str) -> vec.Vec<u8> {
     return b;
 }
 
+// F11 of fn `f` of `m` with the call at instruction `q` of its body expanded as `e`
+// (`q == NONE`: every call stays a call).
+fn kept_with(m: &model.Module, f: usize, q: u32, e: u8) -> (bool, vec.Vec<u8>, bool) {
+    let cl = claims_of(m);
+    let mut ca = bfacts.cache_new();
+    let mut bm = baudit.inlined_map(m, f);
+    if q != NONE { bm.exp.as_mut_slice()[q as usize] = e; }
+    return baudit.kept_inlined(m, &bm, &cl, &mut ca);
+}
+
 test fn kept_inlined_drops_the_param_field_facts() {
     let ok = load.load_no_audit(kept_text("").as_slice());
     debug.assert(ok.ok(), "loads");
     let cl = claims_of(&ok.m);
     debug.assert(baudit.audit_module(&ok.m, &cl).1.inst.len() == 0, "in its own call the param's field is one value");
-    let mut ca = bfacts.cache_new();
-    let (k1, s1) = baudit.kept_inlined(&ok.m, 1, &cl, &mut ca);
-    debug.assert(k1 && s1.len() == 2 && s1.as_slice()[0] == 1 && s1.as_slice()[1] == baudit.NO_STEPS, "copied, the getter's read reloads: one field step through param 0");
-    let (k0, s0) = baudit.kept_inlined(&ok.m, 0, &cl, &mut ca);
-    debug.assert(k0 && s0.as_slice()[0] == baudit.NO_STEPS, "a body without an access is kept");
+    let (k1, s1, w1) = kept_with(&ok.m, 1, 1, bfacts_fold.EXP_PURE);
+    debug.assert(k1 && s1.len() == 2 && s1.as_slice()[0] == 1 && s1.as_slice()[1] == baudit.NO_STEPS, "copied, the expanded getter's read reloads: one field step through param 0");
+    debug.assert(!w1, "a slot, loads and an expanded getter write nothing");
+    debug.assert(!kept_with(&ok.m, 1, NONE, 0).0, "copied, a getter call that stays a call reads nothing the audit keys");
+    let (k0, s0, w0) = kept_with(&ok.m, 0, NONE, 0);
+    debug.assert(k0 && s0.as_slice()[0] == baudit.NO_STEPS && !w0, "a body without an access is kept");
+    let (_, _, w2) = kept_with(&ok.m, 2, NONE, 0);
+    debug.assert(!w2, "an empty body writes nothing");
     let call = load.load_no_audit(kept_text("  call () @2\n").as_slice());
     debug.assert(call.ok(), "loads with a call");
     let clc = claims_of(&call.m);
     debug.assert(baudit.audit_module(&call.m, &clc).1.inst.len() == 0, "in its own call a call between does not write the `&` param's bytes");
     let mut cb = bfacts.cache_new();
-    debug.assert(!baudit.kept_inlined(&call.m, 1, &clc, &mut cb).0, "copied, a call between the reads may write them");
+    let mut bm = baudit.inlined_map(&call.m, 1);
+    bm.exp.as_mut_slice()[1] = bfacts_fold.EXP_PURE;
+    debug.assert(!baudit.kept_inlined(&call.m, &bm, &clc, &mut cb).0, "copied, a call between the reads may write them");
+    bm.exp.as_mut_slice()[3] = bfacts_fold.EXP_WRITES;
+    debug.assert(!baudit.kept_inlined(&call.m, &bm, &clc, &mut cb).0, "and so may its expanded body when that writes");
+    bm.exp.as_mut_slice()[3] = bfacts_fold.EXP_PURE;
+    let (kp, _, wp) = baudit.kept_inlined(&call.m, &bm, &clc, &mut cb);
+    debug.assert(kp && !wp, "an expanded callee that writes nothing is no write");
     let st = load.load_no_audit(kept_text("  %13 = addr.field t16 %12 1\n  store () %13 %1\n").as_slice());
     debug.assert(st.ok(), "loads with a store");
-    let cls = claims_of(&st.m);
-    let mut cc = bfacts.cache_new();
-    debug.assert(!baudit.kept_inlined(&st.m, 1, &cls, &mut cc).0, "a store between the reads, even to a local");
+    let (ks, _, ws) = kept_with(&st.m, 1, 1, bfacts_fold.EXP_PURE);
+    debug.assert(!ks && ws, "a store between the reads, even to a local");
+}
+
+test fn kept_inlined_counts_only_the_reloads_a_proof_reads() {
+    let mut b = vec.Vec::<u8>.new();
+    bytes.push_str(&mut b, CHECKED_LEVEL);
+    bytes.push_str(&mut b, MORE_DECLS);
+    bytes.push_str(&mut b, CELL_LINE);
+    bytes.push_str(&mut b, "fn @0 app.two(t10, t10, t0) -> t1 {\nb0(%0: t10, %1: t10, %2: t0):\n  %3 = addr.field t12 %1 1\n  %4 = load t0 %3\n  %5 = addr.field t12 %1 1\n  %6 = load t0 %5\n");
+    bytes.push_str(&mut b, "  %7 = addr.field t12 %0 1\n  %8 = load t0 %7\n  %9 = lt t2 %2 %8\n  cbr %9 b1() b2()\nb1():\n  %10 = addr.field t17 %0 0\n  %11 = load t8 %10\n  %12 = addr.field t12 %0 1\n  %13 = load t0 %12\n");
+    bytes.push_str(&mut b, "  %14 = slice.make t7 %11 %13\n  %15 = slice.ptr t8 %14\n  %16 = addr.elem t5 %15 %2\n  %17 = load t1 %16\n  ret %17\nb2():\n  ret 0\n}\n");
+    let ld = load.load_no_audit(b.as_slice());
+    debug.assert(ld.ok(), "loads");
+    let (k, s, _) = kept_with(&ld.m, 0, NONE, 0);
+    debug.assert(k && s.len() == 3, "kept");
+    debug.assert(s.as_slice()[0] == 1, "the index's proof reads a reload through param 0");
+    debug.assert(s.as_slice()[1] == baudit.NO_STEPS, "no proof reads the second load of param 1's field");
 }

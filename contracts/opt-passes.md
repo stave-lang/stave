@@ -94,6 +94,10 @@ Op weights: `slot` 0; `call`, `call.ind` 3; `intrinsic.*` 2; every other op 1. T
 within K3. `T_LOOP` (saturating product) is never below `T`, and `T = 0` inlines nothing in a loop
 either.
 
+`DEPTH` = 8 is not a table key: the post-opt bounds audit (cli.md) keys a reloaded address by its
+root and the constant `addr.field` steps up to it, at most `DEPTH - 1` = 7 of them; an address
+with more has no reload.
+
 A limit override `NAME=N` (`stage1 ir opt --limit`, a golden's `limits` file) names a key of
 `[limits]` (`threshold`, `loop_scale`, `cap`, `call_saved`, `slot_callee`, `slot_caller`,
 `rounds`) and gives a decimal integer `N` without sign. The ranges: `threshold`, `cap`,
@@ -175,14 +179,18 @@ a panic report entry, which is never marked `inline`, so it fails `noret` or `kn
 **F10. `loop(f, b)`**: block `b` of `f` has loop depth (B7) at least 1. Only rows whose callee
 has `T < S(g) <= T_LOOP` read it. [F: as B7.]
 
-**F11. `kept(g)`, `RS(g, i)`**: for a fn `g` with `S(g) <= T_LOOP`, whether every access of its
-body keeps a guard under the post-opt bounds audit (cli.md) when the body is read as a copy in a
-caller: each param stands for an argument, so no field of a `&` param is one value (fact O1 of
-borrow-model.md holds only while `g`'s own call runs), and a call of a getter on a plain address
-is the load its body makes (it writes nothing). `RS(g, i)` is the most field steps of the
-address of a reloaded load rooted at param `i` of `g`'s entry block, in `F(g)`: in `g`'s body, or
-through an accepted row's argument rooted at param `i` (D4). The audit decides both, on the body
-of `M'`. [F: one audit of the body per fn, in level order.]
+**F11. `kept(g)`, `RS(g, i)`, `writes(g)`**: for a fn `g` with `S(g) <= T_LOOP`, whether every
+access of its body keeps a guard under the post-opt bounds audit (cli.md) when the body is read
+as a copy in a caller, its rows `A(g)` expanded (D4). Each param stands for an argument, so no
+field of a `&` param is one value (fact O1 of borrow-model.md holds only while `g`'s own call
+runs). A call of a row in `A(g)` whose callee is a getter on a plain address is the load the
+getter's body makes; a call of any other row stays a call. A call of a row in `A(g)` whose callee
+`h` has `writes(h)` false writes nothing; any other call may write. `writes(g)`: some op of `g`'s
+body may write memory, under that rule for its calls; a fn without F11 counts as writing.
+`RS(g, i)` is the most field steps of the address of a load that a guard of `F(g)` reads as a
+reload, rooted at param `i` of `g`'s entry block: in `g`'s body, or through an accepted row's
+argument rooted at param `i` (D4). The audit decides all three, on the body of `M'` and the
+verdicts of `g`'s rows. [F: one audit of the body per fn, in level order, after D4 of `g`.]
 
 **D1. Closed size and slots.** For a fn `f` with a body, with `A(f)` its accepted rows (D4):
 
@@ -197,8 +205,8 @@ well-founded recursion.]
 **D2. Candidates** of `f`: its rows that pass F8 and F9 and whose callee has `S(g) <= T`, or
 `S(g) <= T_LOOP` with `loop(f, b)`, and `SB(g) <= SLOT_CALLEE`, and that pass `audit`: `kept(g)`,
 and for every param `i` with `RS(g, i)` the row's argument `a_i` is rooted, as the audit roots a
-reload address, at a `slot`, a cast of one, or a `&` param of `f`, in `s` field steps with
-`RS(g, i) + s <= DEPTH - 1`. A call in a loop runs once per iteration, and the registers it
+reload address, at a `slot`, a cast of one, or a shared `&` param of `f` whose pointee is not an
+`UnsafeCell` (never a `&mut` param), in `s` field steps with `RS(g, i) + s <= DEPTH - 1`. A call in a loop runs once per iteration, and the registers it
 clobbers hold no value live across it. A copy of a callee that fails `audit` would leave an access
 the audit refuses: its call stays.
 

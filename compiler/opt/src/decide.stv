@@ -81,9 +81,10 @@ fn first(a: u8, b: u8) -> u8 {
     return b;
 }
 
-// F11 per fn, as the decision builds it: `KEPT_*`, and per param of the entry block the most
-// field steps of a reload address rooted at it in the expanded body (`baudit.NO_STEPS`: none),
-// `steps[lo[f] .. lo[f] + n[f]]`.
+// F11 per fn, as the decision builds it: `KEPT_*`, per param of the entry block the most field
+// steps of a reload address rooted at it in the expanded body (`baudit.NO_STEPS`: none),
+// `steps[lo[f] .. lo[f] + n[f]]`, and whether the expanded body may write memory (true until F11
+// of the fn is known).
 const KEPT_UNKNOWN: u8 = 0;
 const KEPT_YES: u8 = 1;
 const KEPT_NO: u8 = 2;
@@ -93,6 +94,7 @@ struct Kept {
     lo: vec.Vec<u32>,
     n: vec.Vec<u32>,
     steps: vec.Vec<u8>,
+    writes: vec.Vec<bool>,
 }
 
 // Test `audit` (D2) of row `r`, call of `g` in `f`: ok when `g` is kept (F11) and every param of
@@ -133,7 +135,7 @@ pub fn decide(m: &model.Module, fx: &facts.Facts, lim: &Limits) -> Decision {
     let pids = known.panic_ids(&kt);
     let cl = bsummary.claims_from_module(m, pids.req_fail, pids.ens_fail);
     let mut ca = bfacts.cache_new();
-    let mut kp = Kept.{ kept: col.filled(nf, KEPT_UNKNOWN), lo: col.filled(nf, 0u32), n: col.filled(nf, 0u32), steps: vec.Vec::<u8>.new() };
+    let mut kp = Kept.{ kept: col.filled(nf, KEPT_UNKNOWN), lo: col.filled(nf, 0u32), n: col.filled(nf, 0u32), steps: vec.Vec::<u8>.new(), writes: col.filled(nf, true) };
     let mut cand_lo = vec.Vec::<u32>.new();
     let mut cand_j = vec.Vec::<u32>.new();
     let mut cand_s = vec.Vec::<u8>.new();
@@ -226,8 +228,15 @@ pub fn decide(m: &model.Module, fx: &facts.Facts, lim: &Limits) -> Decision {
         d.closed.as_mut_slice()[f] = up - calls * lim.call_saved;
         d.slots.as_mut_slice()[f] = sb;
         if !lim.unbounded && d.closed.as_slice()[f] <= t_loop {
-            let (ok, steps0) = baudit.kept_inlined(m, f, &cl, &mut ca);
+            let mut kb = baudit.inlined_map(m, f);
+            for r in lo..hi {
+                if d.verdict.as_slice()[r] != facts.V_INLINE { continue; }
+                let q = kb.blk_ilo.as_slice()[fx.site_b.as_slice()[r] as usize] as usize + fx.site_k.as_slice()[r] as usize;
+                kb.exp.as_mut_slice()[q] = if kp.writes.as_slice()[fx.site_g.as_slice()[r] as usize] then bfacts_fold.EXP_WRITES else bfacts_fold.EXP_PURE;
+            }
+            let (ok, steps0, wr) = baudit.kept_inlined(m, &kb, &cl, &mut ca);
             kp.kept.as_mut_slice()[f] = if ok then KEPT_YES else KEPT_NO;
+            kp.writes.as_mut_slice()[f] = wr;
             kp.lo.as_mut_slice()[f] = kp.steps.len() as% u32;
             kp.n.as_mut_slice()[f] = steps0.len() as% u32;
             let base = kp.steps.len();

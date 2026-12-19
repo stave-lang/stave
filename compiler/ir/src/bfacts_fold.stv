@@ -98,7 +98,15 @@ pub struct BodyMap {
     // caller's argument, and fact O1 of borrow-model.md covers the bytes of a `&` param only
     // while its own call runs, so no field of a param is one value here.
     pub inlined: bool,
+    // With `inlined`, per instruction: `EXP_CALL`, or for a call the decision expands into the
+    // copy, `EXP_WRITES` or `EXP_PURE` by whether the callee's expanded body may write memory.
+    pub exp: vec.Vec<u8>,
 }
+
+// Values of `BodyMap.exp`.
+pub const EXP_CALL: u8 = 0;
+pub const EXP_WRITES: u8 = 1;
+pub const EXP_PURE: u8 = 2;
 
 pub fn empty_witness_raw(f: u32) -> witness.FnWitness {
     return witness.FnWitness.{
@@ -256,6 +264,7 @@ pub fn body_map(m: &model.Module, f: usize) -> BodyMap {
         def_inst: def_inst,
         def_blk: def_blk,
         inlined: false,
+        exp: vec.Vec::<u8>.new(),
     };
 }
 

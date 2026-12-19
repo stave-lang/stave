@@ -1,0 +1,51 @@
+//~ ARGS --release
+//~ EXIT 101
+//~ STDOUT reload_cold_getter_release.stdout
+//~ STDERR-CONTAINS "panic: Assert at reload_cold_getter_release.stv:14:11 in main.die"
+// Helpers on a `&Vec` param whose test `i < v.len()` and index lie on a path that ends in a
+// `-> never` call: the `v.len()` call there is cold, so it stays a call in any copy of the helper,
+// and a copy would have no load of the length to reload. The release build keeps these calls,
+// whether the helper is small or mid-size in a loop, and runs like the debug one.
+import std.io;
+import std.vec;
+import std.debug;
+
+fn die(x: u64) -> never {
+    debug.assert(x == 999999, "die");
+    loop { }
+}
+
+fn pick(v: &vec.Vec<u64>, i: usize, bad: bool) -> u64 {
+    if bad {
+        if i < v.len() { die(v[i]); }
+        die(0);
+    }
+    return i as u64;
+}
+
+fn pick_mid(v: &vec.Vec<u64>, i: usize, bad: bool) -> u64 {
+    if bad {
+        if i < v.len() { die(v[i]); }
+        die(0);
+    }
+    let a = i as u64;
+    let c = a *% 31 +% 7;
+    let d = c ^ (c >> 7);
+    let e = d +% (a << 2);
+    let f = e *% 17 +% (a ^ 0x55);
+    let g = f ^ (f >> 3);
+    let h = g +% (g << 5) +% a;
+    return h ^ (h >> 9);
+}
+
+fn main() -> i32 {
+    let mut v = vec.Vec::<u64>.new();
+    for k in 0..8usize { v.push(k as u64 *% 3); }
+    let mut m: u64 = 0;
+    for r in 0..20usize { m = m +% pick_mid(&v, r % 8, r == 99); }
+    io.print(f"mid {m}\n");
+    let mut s: u64 = 0;
+    for r in 0..20usize { s = s +% pick(&v, r % 8, r == 19); }
+    io.print(f"small {s}\n");
+    return 0;
+}
