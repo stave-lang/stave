@@ -12385,12 +12385,35 @@ neg_extract_lane.stv:6:25: error[E0608]: index 4 out of range for 4 lanes
 neg_extract_lane.stv:7:25: error[E0608]: index 2 out of range for 2 lanes
   neg_extract_lane.stv:7:25: index 2
   fix: use lane indices from 0 to 2 - 1
-neg_extract_lane.stv:8:24: error[E0201]: `<K>` is not a const generic argument
-  neg_extract_lane.stv:8:24: expected an int literal, a const, or `{ const-expr }`
-  fix: pass a const-expr, braced when it is not a literal or a name: `{N + 1}`
-neg_extract_lane.stv:9:24: error[E0201]: `<[1]>` is not a const generic argument
-  neg_extract_lane.stv:9:24: expected an int literal, a const, or `{ const-expr }`
-  fix: pass a const-expr, braced when it is not a literal or a name: `{N + 1}`
+neg_extract_lane.stv:8:24: error[E0201]: `<K>` is not a lane index
+  neg_extract_lane.stv:8:24: expected an unsigned int literal
+  fix: write the lane as an int literal, unsuffixed or with an unsigned suffix: `extract::<0>()`
+neg_extract_lane.stv:9:24: error[E0201]: `<[1]>` is not a lane index
+  neg_extract_lane.stv:9:24: expected an unsigned int literal
+  fix: write the lane as an int literal, unsuffixed or with an unsigned suffix: `extract::<0>()`
+=== conformance/simd/neg_extract_lane_forms.stv exit 1
+-- stderr --
+neg_extract_lane_forms.stv:8:24: error[E0201]: `<2i8>` is not a lane index
+  neg_extract_lane_forms.stv:8:24: expected an unsigned int literal
+  fix: write the lane as an int literal, unsuffixed or with an unsigned suffix: `extract::<0>()`
+neg_extract_lane_forms.stv:9:24: error[E0201]: `<0i64>` is not a lane index
+  neg_extract_lane_forms.stv:9:24: expected an unsigned int literal
+  fix: write the lane as an int literal, unsuffixed or with an unsigned suffix: `extract::<0>()`
+neg_extract_lane_forms.stv:10:24: error[E0201]: `<1isize>` is not a lane index
+  neg_extract_lane_forms.stv:10:24: expected an unsigned int literal
+  fix: write the lane as an int literal, unsuffixed or with an unsigned suffix: `extract::<0>()`
+neg_extract_lane_forms.stv:11:24: error[E0201]: `<1f32>` is not a lane index
+  neg_extract_lane_forms.stv:11:24: expected an unsigned int literal
+  fix: write the lane as an int literal, unsuffixed or with an unsigned suffix: `extract::<0>()`
+neg_extract_lane_forms.stv:12:24: error[E0201]: `<{ K + 1 }>` is not a lane index
+  neg_extract_lane_forms.stv:12:24: expected an unsigned int literal
+  fix: write the lane as an int literal, unsuffixed or with an unsigned suffix: `extract::<0>()`
+neg_extract_lane_forms.stv:13:15: error[E0208]: no method or field `extract` on type `f16x8`
+  neg_extract_lane_forms.stv:13:15: `f16x8` has no `extract`
+  fix: correct the spelling, or convert the value to a type that has `extract` (`stave explain E0208`)
+neg_extract_lane_forms.stv:14:15: error[E0208]: no method or field `extract` on type `bf16x8`
+  neg_extract_lane_forms.stv:14:15: `bf16x8` has no `extract`
+  fix: correct the spelling, or convert the value to a type that has `extract` (`stave explain E0208`)
 === conformance/simd/neg_gate_needs.stv exit 1
 -- stderr --
 neg_gate_needs.stv:7:15: error[E0700]: `vec.fma` on `f32x8` is not available with `needs(avx2)` on target `x86_64-linux-v2`
@@ -12848,6 +12871,38 @@ run_div_const.stv:104:4: main.u64s: alloc trap io block
 run_div_const.stv:110:4: main.main: alloc trap io block
 === conformance/simd/run_div_const_trap.stv exit 0
 run_div_const_trap.stv:6:4: main.main: alloc trap io block
+=== conformance/simd/run_extract_upper.stv exit 1
+-- stderr --
+run_extract_upper.stv:16:15: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
+  run_extract_upper.stv:16:15: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_extract_upper.stv:24:29: error[E0702]: `i8x32` is 256 bits wide, the target's vector registers have 128
+  run_extract_upper.stv:24:29: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_extract_upper.stv:33:30: error[E0702]: `u16x16` is 256 bits wide, the target's vector registers have 128
+  run_extract_upper.stv:33:30: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_extract_upper.stv:41:30: error[E0702]: `i16x16` is 256 bits wide, the target's vector registers have 128
+  run_extract_upper.stv:41:30: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_extract_upper.stv:47:30: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
+  run_extract_upper.stv:47:30: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_extract_upper.stv:55:30: error[E0702]: `i32x8` is 256 bits wide, the target's vector registers have 128
+  run_extract_upper.stv:55:30: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_extract_upper.stv:62:30: error[E0702]: `u64x4` is 256 bits wide, the target's vector registers have 128
+  run_extract_upper.stv:62:30: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_extract_upper.stv:68:30: error[E0702]: `i64x4` is 256 bits wide, the target's vector registers have 128
+  run_extract_upper.stv:68:30: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_extract_upper.stv:75:13: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
+  run_extract_upper.stv:75:13: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_extract_upper.stv:81:13: error[E0702]: `f64x4` is 256 bits wide, the target's vector registers have 128
+  run_extract_upper.stv:81:13: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
 === conformance/simd/run_float.stv exit 0
 run_float.stv:7:4: main.bits: none
 run_float.stv:11:4: main.main: alloc trap io block
@@ -12944,12 +12999,31 @@ run_mask_many.stv:50:4: main.main: alloc trap io block
 run_min_num_snan.stv:8:4: main.show32: alloc trap io block
 run_min_num_snan.stv:23:4: main.show64: alloc trap io block
 run_min_num_snan.stv:38:4: main.main: alloc trap io block
+=== conformance/simd/run_split_fold16.stv exit 0
+run_split_fold16.stv:9:4: main.halves16: none
+run_split_fold16.stv:14:4: main.hi_minus_lo: none
+run_split_fold16.stv:19:4: main.swap16: none
+run_split_fold16.stv:24:4: main.show8: alloc trap io block
+run_split_fold16.stv:34:4: main.show16: alloc trap io block
+run_split_fold16.stv:44:4: main.main: alloc trap io block
+=== conformance/simd/run_split_held.stv exit 1
+-- stderr --
+run_split_held.stv:33:13: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
+  run_split_held.stv:33:13: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
 === conformance/simd/run_store_masked_trap.stv exit 0
 run_store_masked_trap.stv:7:4: main.show: alloc trap io block
 run_store_masked_trap.stv:15:4: main.main: alloc trap io block
 === conformance/simd/run_tail_exact_trap.stv exit 0
 run_tail_exact_trap.stv:7:4: main.total: trap
 run_tail_exact_trap.stv:15:4: main.main: alloc trap io block
+=== conformance/simd/run_wasm_lookup16_extract_clmul.stv exit 0
+run_wasm_lookup16_extract_clmul.stv:7:4: main.ref_lo: trap
+run_wasm_lookup16_extract_clmul.stv:15:4: main.ref_hi: trap
+run_wasm_lookup16_extract_clmul.stv:23:4: main.check_lookup: trap
+run_wasm_lookup16_extract_clmul.stv:44:4: main.check_extract: trap
+run_wasm_lookup16_extract_clmul.stv:76:4: main.check_clmul: trap
+run_wasm_lookup16_extract_clmul.stv:93:4: main.main: trap
 === conformance/simd/run_wasm_spill_handoff.stv exit 0
 run_wasm_spill_handoff.stv:9:4: main.avg_row: trap
 run_wasm_spill_handoff.stv:24:4: main.paeth_row: trap
