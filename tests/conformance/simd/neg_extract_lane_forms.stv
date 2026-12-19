@@ -1,0 +1,21 @@
+//~ CHECK-ONLY
+// `v.extract::<K>()`: K is one int literal, unsuffixed or with an unsigned suffix. A braced
+// const-expr, or a signed or float suffix whatever the value, is E0201 case `lane-index`; f16 /
+// bf16 lanes have no `extract` (E0208).
+const K: usize = 1;
+
+fn f(a: u32x4, b: i8x16, h: f16x8, g: bf16x8) -> u32 {
+    let x = a.extract::<2i8>();       //~ ERROR E0201
+    let y = b.extract::<0i64>();      //~ ERROR E0201
+    let z = a.extract::<1isize>();    //~ ERROR E0201
+    let w = a.extract::<1f32>();      //~ ERROR E0201
+    let u = a.extract::<{ K + 1 }>(); //~ ERROR E0201
+    let p = h.extract::<0>();         //~ ERROR E0208
+    let q = g.extract::<0>();         //~ ERROR E0208
+    let v = (b.extract::<15u8>() as i32) as% u32;
+    return a.extract::<3usize>() +% a.extract::<0x1u32>() +% v;
+}
+
+fn main() -> i32 {
+    return 0;
+}

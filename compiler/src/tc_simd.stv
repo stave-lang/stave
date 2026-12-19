@@ -126,8 +126,9 @@ impl tc_rows.Typeck {
     }
 
     // Whether the lane index of `extract::<K>` (`GenericArgs` row ga) on a vector of n lanes has an
-    // error, reported here: one int literal (any suffix) not below n is E0608 at it; any other
-    // form is E0201 case `const-arg` at the arguments.
+    // error, reported here: one unsigned int literal (no suffix or `u8`..`usize`) not below n is
+    // E0608 at it; any other form, a signed suffix included, is E0201 case `lane-index` at the
+    // arguments.
     pub fn extract_index(&mut self, t: &lex.Tokens, set: &source.SourceSet, cut: &items.Items, tree: &ast.Ast, ga: usize, n: u32) -> bool {
         let ks = tree.kids.row(ga);
         if ks.len() == 1 {
@@ -135,14 +136,14 @@ impl tc_rows.Typeck {
             let a = tree.tok.as_slice()[c];
             if tree.tok_end.as_slice()[c] == a + 1 && consteval.tk(t, a) == terminals.T_INT_LIT {
                 let (v, big, suf) = consteval.parse_int(consteval.tok_text(t, set, cut, self.it, a, false));
-                if suf != 0xffu8 {
+                if suf == 0u8 || (suf >= 6u8 && suf <= 10u8) {
                     if !big && v < n as u64 { return false; }
                     self.report_span(608, 0u8, a, a, NONE, n, NONE, NONE);
                     return true;
                 }
             }
         }
-        self.report_span(201, tc_rows.C_CONST_ARG, tree.tok.as_slice()[ga], tree.tok_end.as_slice()[ga] - 1, NONE, NONE, NONE, NONE);
+        self.report_span(201, tc_rows.C_LANE_INDEX, tree.tok.as_slice()[ga], tree.tok_end.as_slice()[ga] - 1, NONE, NONE, NONE, NONE);
         return true;
     }
 

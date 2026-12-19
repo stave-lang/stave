@@ -550,6 +550,12 @@ labels = [{ at = "primary", text = "expected an int literal, a const, or `{{ con
 fix = { description = "pass a const-expr, braced when it is not a literal or a name: `{{N + 1}}`" }
 help = ""
 
+[diag.cases.lane-index]
+message = "`{operand}` is not a lane index"
+labels = [{ at = "primary", text = "expected an unsigned int literal" }]
+fix = { description = "write the lane as an int literal, unsuffixed or with an unsigned suffix: `extract::<0>()`" }
+help = ""
+
 [diag.cases.const-param-type]
 message = "const parameter `{operand}` has type `{found}`, not an unsigned integer type"
 labels = [{ at = "primary", text = "a const parameter is `u8`, `u16`, `u32`, `u64`, or `usize`" }]
@@ -1646,7 +1652,7 @@ fix = { description = "divide by a nonzero constant" }
 code = "E0608"
 severity = "error"
 area = "simd"
-rule = "permute or table index out of range at compile time"
+rule = "permute, table, or `extract` lane index out of range at compile time"
 holes = { index = "int", lanes = "int" }
 message = "index {index} out of range for {lanes} lanes"
 labels = [{ at = "primary", text = "index {index}" }]

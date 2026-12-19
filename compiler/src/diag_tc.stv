@@ -269,6 +269,9 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
         } else if code == 201 && case == tc_rows.C_CONST_ARG {
             d.begin(201, "const-arg");
             d.arg("operand", &set.file(f as usize)[s as usize..(s + z) as usize]);
+        } else if code == 201 && case == tc_rows.C_LANE_INDEX {
+            d.begin(201, "lane-index");
+            d.arg("operand", &set.file(f as usize)[s as usize..(s + z) as usize]);
         } else if code == 201 && case == tc_rows.C_ARITY {
             d.begin(201, "arity");
             let (_, s0, z0) = tok_range(lx, set, t, g.x.as_slice()[k], lo - 1);
