@@ -134,7 +134,8 @@ line on AArch64, no entry, an entry that is not a function, a
 relocation kind of the other machine or a field outside its symbol, a value that does not fit its
 field, a row outside its function or naming a `FileId` past the `file` lines (0 is allowed when
 there are none), an option out of range, an image too large): `stave_obj::ObjError`. `betool link`
-exits 0 when it wrote the ELF, 1 when the reader or the link refused the input, 2 on a usage error.
+exits 0 when it wrote the ELF, 1 when the reader or the link refused the input, 2 on a usage error
+or a file it cannot read or write. The ELF file has mode 0755, whatever the umask.
 
 ## Dynamic file
 

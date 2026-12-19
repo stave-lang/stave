@@ -70,9 +70,9 @@ case "$step" in
   # stage1's IR library against stage0's IR text: round trip of every dumped text, mutant verdicts.
   # K/N: only shard K of N of the corpus roots; the N shards together cover every root.
   stage1-ir-gate) sh tools/ci-step/stage1-ir-gate.sh "$@" ;;
-  # The IR text mutator in Stave (`stage1/irmut`): its unit tests, and its mutants of the reader
-  # fuzz corpus against stage0's, byte for byte (not in `check`: `stage1-ir-gate` compares the
-  # two on its own inputs).
+  # The IR text mutator in Stave (`stage1/irmut`): its unit tests, and the SHA manifest of its
+  # mutants of the reader fuzz corpus (not in `check`: `stage1-ir-gate` takes the verdicts on the
+  # mutants of its own inputs).
   stage1-irmut) sh tools/ci-step/stage1-irmut.sh ;;
   # stage1 optimizing itself: `ir emit --release`, `stage1 ir opt`, `ir build` make `stage1-fast`; its
   # output is the normal stage1's, and the conformance run programs built through the optimizer behave

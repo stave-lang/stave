@@ -14,6 +14,55 @@ test fn stream_seed_is_a_function_of_seed_key_and_ordinal() {
     debug.assert(draw.stream_seed(7, a, 0) != draw.stream_seed(7, a, 1), "neighbouring ordinals differ");
 }
 
+// Values from an independent implementation of FNV-1a over the key and two splitmix64 rounds.
+test fn stream_seed_known_answers() {
+    let seed: u64 = 0x9e37_79b9_7f4a_7c15;
+    debug.assert(draw.stream_seed(seed, mem.str_bytes("k"), 0) == 0x2ae9_da83_53d7_c892, "key k, ordinal 0");
+    debug.assert(draw.stream_seed(seed, mem.str_bytes("tests/a:x86_64-linux-debug/ir"), 3) == 0xea22_4331_b685_355f, "a path key, ordinal 3");
+    debug.assert(draw.stream_seed(seed, mem.str_bytes(""), 0) == 0x8043_fcd4_ef0c_3a11, "the empty key");
+}
+
+// The counts of the four kinds over the k below n of a list of m inputs named input-0 to input-m.
+fn kind_counts(m: usize, n: usize) -> [usize; 4] {
+    let mut c: [usize; 4] = [0; 4];
+    for k in 0..n {
+        let x = k % m;
+        let key = f"input-{x}";
+        let kind = draw.kind_of(0x9e37_79b9_7f4a_7c15, key.as_bytes(), (k / m) as u64);
+        c[kind as usize] = c[kind as usize] + 1;
+    }
+    return c;
+}
+
+fn check_kinds(m: usize) {
+    let c = kind_counts(m, 4000);
+    let mut i: usize = 0;
+    while i < 4 {
+        debug.assert(c[i] > 0, "every kind occurs");
+        debug.assert(c[i] >= 900 && c[i] <= 1100, "each kind within 10% of a quarter");
+        i = i + 1;
+    }
+}
+
+// The gate deals 4000 mutants over 1400 to 3400 inputs, so most inputs have one or two ordinals:
+// every kind, the aimed ones included, must still get its quarter.
+test fn kinds_are_even_when_inputs_have_few_ordinals() {
+    check_kinds(1448);
+    check_kinds(3413);
+    check_kinds(4000);
+    check_kinds(9000);
+}
+
+test fn kinds_cycle_through_the_ordinals_of_one_input() {
+    let key = mem.str_bytes("input-5");
+    let first = draw.kind_of(1, key, 0);
+    let mut o: u64 = 0;
+    while o < 16 {
+        debug.assert(draw.kind_of(1, key, o) == (first + o) % 4, "ordinal o is o steps from ordinal 0");
+        o = o + 1;
+    }
+}
+
 test fn stream_seed_is_never_zero() {
     let empty = mem.str_bytes("");
     let mut o: u64 = 0;

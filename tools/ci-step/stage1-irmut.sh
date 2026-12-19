@@ -1,33 +1,26 @@
 #!/bin/sh
-# The IR text mutator in Stave (`compiler/irmut`) on its own: the package's unit tests, then
-# STAVE_IR_MUTANTS (default 4000) mutants of the IR texts below tests (every case file below
-# tests/conformance/dumps that starts with `stave.ir `, and the printer goldens), at most 128 KiB
-# each; every mutant is written and not empty. stage1-ir-gate runs irmut on its own inputs and
-# checks the verdicts. The compiler: STAVE_STAGE1_BIN, else the one the seed builds from compiler/.
+# The IR text mutator in Stave (`compiler/irmut`): the package's unit tests, then STAVE_IR_MUTANTS
+# (default 4000) mutants of one input list, whose SHA manifest irmut/mutants.sha goes to the
+# manifest dir (golden-lib.sh). Inputs: the texts the reader fuzz test mutates (every case file
+# below tests/conformance/dumps that starts with `stave.ir `, and the printer goldens), at most
+# 128 KiB each, each named by its path relative to the checkout, so the mutants do not depend on
+# where the tree is. The verdicts on the mutants are the IR gate's (`stage1-ir-gate`).
 # Env:
-#   STAVE_GOLDEN=off|write|check|measure  non-off modes also write the SHA manifest
-#     irmut/mutants.sha to the manifest dir (golden-lib.sh).
-#   STAVE_STAGE1_BIN=PATH                 pre-built compiler.
+#   STAVE_GOLDEN=write|check|measure  check (default); `off` is refused: there is no stage0 to
+#     compare against.
+#   STAVE_STAGE1_BIN=PATH             pre-built compiler (else the one the seed builds from
+#     compiler/).
 #   tools/ci-step/run.sh stage1-irmut
-# Internal: stage1-irmut.sh --same DIR0 DIR1 N compares DIR0/k.ir with DIR1/k.ir for every k
-# below N: prints `irmut: mutant k differs` for the first 20 that differ, exit 1 on any.
 set -eu
 CALLER="$PWD"
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
 
-if [ "${1:-}" = "--same" ]; then
-  seq 0 $(($4 - 1)) | while read -r k; do
-    cmp -s "$2/$k.ir" "$3/$k.ir" || echo "irmut: mutant $k differs ($2/$k.ir, $3/$k.ir)"
-  done > "$3/differ.txt"
-  if [ -s "$3/differ.txt" ]; then
-    head -20 "$3/differ.txt"
-    echo "irmut: $(wc -l < "$3/differ.txt") of $4 mutants differ"
-    exit 1
-  fi
-  exit 0
+STAVE_GOLDEN="${STAVE_GOLDEN:-check}"
+if [ "$STAVE_GOLDEN" = off ]; then
+  echo "stage1-irmut: STAVE_GOLDEN=off is gone (stage0 is not built any more): use check, write, or measure" >&2
+  exit 2
 fi
-
 . "$ROOT/tools/ci-step/golden-lib.sh"
 
 OUT="$ROOT/target/stage1-irmut"
@@ -36,24 +29,26 @@ export STAVE_STD_DIR="$ROOT"
 mkdir -p "$OUT"
 
 S1_BIN="${STAVE_STAGE1_BIN:-${STAGE1:-}}"
+mkdir -p "$OUT"
 if [ -n "$S1_BIN" ]; then
   case "$S1_BIN" in /*) BUILDER="$S1_BIN" ;; *) BUILDER="$CALLER/$S1_BIN" ;; esac
+  if [ ! -x "$BUILDER" ]; then
+    echo "stage1-irmut: STAVE_STAGE1_BIN is not executable: $BUILDER" >&2
+    exit 2
+  fi
 else
   seed=$(sh "$ROOT/tools/ci-step/seed.sh" fetch) || exit 1
   PATH="/bin:/usr/bin" STAVE_STD_DIR="$ROOT" timeout 1800 "$seed" build "$ROOT/compiler" -o "$OUT/stage1" >"$OUT/build-stage1.log" 2>&1 || { cat "$OUT/build-stage1.log"; exit 1; }
   BUILDER="$OUT/stage1"
-fi
-if [ ! -x "$BUILDER" ]; then
-  echo "stage1-irmut: compiler is not executable: $BUILDER" >&2
-  exit 2
 fi
 rm -rf "$OUT/s1"
 "$BUILDER" test "$ROOT/compiler/irmut" >"$OUT/test.log" 2>&1 || { cat "$OUT/test.log"; exit 1; }
 "$BUILDER" build "$ROOT/compiler/irmut" -o "$OUT/irmut" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
 
 for f in "$ROOT"/tests/conformance/dumps/*/*.txt "$ROOT"/tests/ir/print_golden/*.ir; do
-  [ -f "$f" ] && [ "$(wc -c < "$f")" -le 131072 ] && [ "$(head -c 9 "$f")" = "stave.ir " ] && echo "$f"
+  [ -f "$f" ] && [ "$(wc -c < "$f")" -le 131072 ] && [ "$(head -c 9 "$f")" = "stave.ir " ] && printf '%s\t%s\n' "${f#"$ROOT"/}" "$f"
 done | LC_ALL=C sort > "$OUT/inputs.txt"
+
 if [ ! -s "$OUT/inputs.txt" ]; then
   echo "stage1-irmut: no inputs found in $OUT/inputs.txt" >&2
   exit 1
