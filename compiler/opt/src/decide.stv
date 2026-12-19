@@ -7,8 +7,13 @@
 // (S(g), b, k) (a stable sort by S(g) of rows already in (b, k) order), and accepted as the
 // prefix the budget cut allows; their sums give the caller's closed size and slots.
 import facts;
+import ir.baudit;
+import ir.bfacts;
+import ir.bfacts_fold;
+import ir.bsummary;
 import ir.bytes;
 import ir.generated.opt_table;
+import ir.known;
 import ir.model;
 import ir.print;
 import prims.col;
@@ -76,22 +81,78 @@ fn first(a: u8, b: u8) -> u8 {
     return b;
 }
 
+// F11 per fn, as the decision builds it: `KEPT_*`, and per param of the entry block the most
+// field steps of a reload address rooted at it in the expanded body (`baudit.NO_STEPS`: none),
+// `steps[lo[f] .. lo[f] + n[f]]`.
+const KEPT_UNKNOWN: u8 = 0;
+const KEPT_YES: u8 = 1;
+const KEPT_NO: u8 = 2;
+
+struct Kept {
+    kept: vec.Vec<u8>,
+    lo: vec.Vec<u32>,
+    n: vec.Vec<u32>,
+    steps: vec.Vec<u8>,
+}
+
+// Test `audit` (D2) of row `r`, call of `g` in `f`: ok when `g` is kept (F11) and every param of
+// `g` that roots a reload address gets an argument rooted plainly in `f` within `DEPTH - 1`
+// steps in all. On ok, appends to `cj` / `cs` the params of `f` such an argument is rooted at,
+// with the steps through them.
+fn audit_row(m: &model.Module, fx: &facts.Facts, kp: &Kept, bm: &bfacts_fold.BodyMap, f: usize, r: usize, g: usize, cj: &mut vec.Vec<u32>, cs: &mut vec.Vec<u8>) -> bool {
+    if kp.kept.as_slice()[g] != KEPT_YES { return false; }
+    let glo = kp.lo.as_slice()[g] as usize;
+    let gn = kp.n.as_slice()[g] as usize;
+    if gn == 0 { return true; }
+    let b = m.fn_blk_lo.as_slice()[f] as usize + fx.site_b.as_slice()[r] as usize;
+    let row = m.blk_ins_lo.as_slice()[b] as usize + fx.site_k.as_slice()[r] as usize;
+    let ol = m.ins_opnd_lo.as_slice()[row] as usize;
+    let on = m.ins_opnd_n.as_slice()[row] as usize;
+    for i in 0..gn {
+        let sg = kp.steps.as_slice()[glo + i];
+        if sg == baudit.NO_STEPS { continue; }
+        if i + 1 >= on { return false; }
+        let (ok, pj, sa) = baudit.arg_root(m, bm, bfacts_fold.opnd_at(m, ol + 1 + i));
+        if !ok || (sg as u32) + (sa as u32) > bfacts_fold.DEPTH - 1 { return false; }
+        if pj != facts.NONE {
+            cj.push(pj);
+            cs.push(sg + sa);
+        }
+    }
+    return true;
+}
+
 pub fn decide(m: &model.Module, fx: &facts.Facts, lim: &Limits) -> Decision {
     let nf = m.fns();
     let mut d = Decision.{ closed: col.filled(nf, 0u64), slots: col.filled(nf, 0u64), verdict: col.filled(fx.site_f.len(), facts.V_INLINE) };
     let order = sort.sort_perm(fx.level.as_slice());
     let mut cand = vec.Vec::<u32>.new();
     let mut key = vec.Vec::<u64>.new();
+    let t_loop = lim.threshold *| lim.loop_scale;
+    let kt = known.Table.new();
+    let pids = known.panic_ids(&kt);
+    let cl = bsummary.claims_from_module(m, pids.req_fail, pids.ens_fail);
+    let mut ca = bfacts.cache_new();
+    let mut kp = Kept.{ kept: col.filled(nf, KEPT_UNKNOWN), lo: col.filled(nf, 0u32), n: col.filled(nf, 0u32), steps: vec.Vec::<u8>.new() };
+    let mut cand_lo = vec.Vec::<u32>.new();
+    let mut cand_j = vec.Vec::<u32>.new();
+    let mut cand_s = vec.Vec::<u8>.new();
+    let mut own_j = vec.Vec::<u32>.new();
+    let mut own_s = vec.Vec::<u8>.new();
     for j in 0..nf {
         let f = order.as_slice()[j] as usize;
         if !m.has_body(f) { continue; }
         cand.clear();
         key.clear();
+        cand_lo.clear();
+        cand_j.clear();
+        cand_s.clear();
         let lo = fx.site_off.as_slice()[f] as usize;
         let hi = fx.site_off.as_slice()[f + 1] as usize;
-        let t_loop = lim.threshold *| lim.loop_scale;
         let mut in_loop = vec.Vec::<bool>.new();
         let mut asked = false;
+        let mut bm = bfacts_fold.body_map(m, nf);
+        let mut have_bm = false;
         for r in lo..hi {
             let g = fx.site_g.as_slice()[r] as usize;
             let mut v = first(fx.callee.as_slice()[g], fx.caller.as_slice()[r]);
@@ -111,8 +172,20 @@ pub fn decide(m: &model.Module, fx: &facts.Facts, lim: &Limits) -> Decision {
                 } else if !lim.unbounded && d.slots.as_slice()[g] > lim.slot_callee {
                     v = facts.V_SLOTS;
                 } else {
-                    cand.push(r as% u32);
-                    key.push(d.closed.as_slice()[g]);
+                    if !have_bm && !lim.unbounded {
+                        bm = bfacts_fold.body_map(m, f);
+                        have_bm = true;
+                    }
+                    let at = cand_j.len() as% u32;
+                    if !lim.unbounded && !audit_row(m, fx, &kp, &bm, f, r, g, &mut cand_j, &mut cand_s) {
+                        cand_j.truncate(at as usize);
+                        cand_s.truncate(at as usize);
+                        v = facts.V_AUDIT;
+                    } else {
+                        cand.push(r as% u32);
+                        key.push(d.closed.as_slice()[g]);
+                        cand_lo.push(at);
+                    }
                 }
             }
             d.verdict.as_mut_slice()[r] = v;
@@ -124,9 +197,12 @@ pub fn decide(m: &model.Module, fx: &facts.Facts, lim: &Limits) -> Decision {
         let mut grow: u64 = 0;
         let mut calls: u64 = 0;
         let mut sb = fx.slot0.as_slice()[f];
+        own_j.clear();
+        own_s.clear();
         let p = sort.sort_perm(key.as_slice());
         for c in 0..cand.len() {
-            let r = cand.as_slice()[p.as_slice()[c] as usize] as usize;
+            let ci = p.as_slice()[c] as usize;
+            let r = cand.as_slice()[ci] as usize;
             let g = fx.site_g.as_slice()[r] as usize;
             let s = d.closed.as_slice()[g];
             let z = d.slots.as_slice()[g];
@@ -137,6 +213,10 @@ pub fn decide(m: &model.Module, fx: &facts.Facts, lim: &Limits) -> Decision {
                 grow = grow +| s;
                 calls = calls + 1;
                 sb = sb +| z;
+                let clo = cand_lo.as_slice()[ci] as usize;
+                let chi = if ci + 1 < cand_lo.len() then cand_lo.as_slice()[ci + 1] as usize else cand_j.len();
+                own_j.extend_from_slice(&cand_j.as_slice()[clo..chi]);
+                own_s.extend_from_slice(&cand_s.as_slice()[clo..chi]);
             } else {
                 d.verdict.as_mut_slice()[r] = facts.V_BUDGET;
             }
@@ -145,12 +225,26 @@ pub fn decide(m: &model.Module, fx: &facts.Facts, lim: &Limits) -> Decision {
         debug.assert(up >= calls * lim.call_saved, "a closed size is never negative (K3)");
         d.closed.as_mut_slice()[f] = up - calls * lim.call_saved;
         d.slots.as_mut_slice()[f] = sb;
+        if !lim.unbounded && d.closed.as_slice()[f] <= t_loop {
+            let (ok, steps0) = baudit.kept_inlined(m, f, &cl, &mut ca);
+            kp.kept.as_mut_slice()[f] = if ok then KEPT_YES else KEPT_NO;
+            kp.lo.as_mut_slice()[f] = kp.steps.len() as% u32;
+            kp.n.as_mut_slice()[f] = steps0.len() as% u32;
+            let base = kp.steps.len();
+            kp.steps.extend_from_slice(steps0.as_slice());
+            for e in 0..own_j.len() {
+                let at = base + own_j.as_slice()[e] as usize;
+                let cur = kp.steps.as_slice()[at];
+                let sv = own_s.as_slice()[e];
+                if cur == baudit.NO_STEPS || sv > cur { kp.steps.as_mut_slice()[at] = sv; }
+            }
+        }
     }
     return d;
 }
 
 fn push_verdict(o: &mut vec.Vec<u8>, v: u8) {
-    let s = if v == facts.V_INLINE then "inline" else if v == facts.V_NOBODY then "nobody" else if v == facts.V_NORET then "noret" else if v == facts.V_CYCLIC then "cyclic" else if v == facts.V_ALTSTACK then "altstack" else if v == facts.V_SYMBOL then "symbol" else if v == facts.V_KNOWN then "known" else if v == facts.V_INDIRECT then "indirect" else if v == facts.V_GPU then "gpu" else if v == facts.V_FEATURES then "features" else if v == facts.V_COLD then "cold" else if v == facts.V_SIZE then "size" else if v == facts.V_SLOTS then "slots" else "budget";
+    let s = if v == facts.V_INLINE then "inline" else if v == facts.V_NOBODY then "nobody" else if v == facts.V_NORET then "noret" else if v == facts.V_CYCLIC then "cyclic" else if v == facts.V_ALTSTACK then "altstack" else if v == facts.V_SYMBOL then "symbol" else if v == facts.V_KNOWN then "known" else if v == facts.V_INDIRECT then "indirect" else if v == facts.V_GPU then "gpu" else if v == facts.V_FEATURES then "features" else if v == facts.V_COLD then "cold" else if v == facts.V_SIZE then "size" else if v == facts.V_SLOTS then "slots" else if v == facts.V_AUDIT then "audit" else "budget";
     bytes.push_str(o, s);
 }
 

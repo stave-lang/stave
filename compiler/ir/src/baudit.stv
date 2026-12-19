@@ -658,6 +658,12 @@ pub fn inst_dominates(bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, a: u32, b: u32) -> 
 // fields the facts read may be gone from the body that indexes; each rule proves `idx < n` from
 // that body alone, and where none applies the access stays unguarded.
 
+// Whether the level-`opt` rules apply to body `bm`: a module at level `opt`, or a body read as
+// copied into a caller (`BodyMap.inlined`), where the rules must hold for the copy.
+fn opt_rules(m: &model.Module, bm: &bfacts_fold.BodyMap) -> bool {
+    return m.level == model.LEVEL_OPT || bm.inlined;
+}
+
 // Whether `op` never writes memory: int arithmetic, compares, casts, address arithmetic, `load`,
 // slice and SSA aggregate ops, `slot`, and `check.bounds` (its trap ends the run). Any other op
 // (a store, a call, an intrinsic, a vector or stream memory op, ...) may write.
@@ -686,8 +692,12 @@ fn never_writes(op: u16) -> bool {
 // names one (what a cell holds, another thread may write meanwhile); NONE otherwise.
 fn plain_pointee(m: &model.Module, bm: &bfacts_fold.BodyMap, v: u32) -> u32 {
     if m.cell == NONE || (v as usize) >= bm.nv { return NONE; }
-    let t = m.val_ty.as_slice()[bm.vlo + v as usize];
-    if !vtypes.in_range(m, t) { return NONE; }
+    return plain_pointee_ty(m, m.val_ty.as_slice()[bm.vlo + v as usize]);
+}
+
+// `plain_pointee` of a value of type `t`.
+fn plain_pointee_ty(m: &model.Module, t: u32) -> u32 {
+    if m.cell == NONE || !vtypes.in_range(m, t) { return NONE; }
     let tag = m.types.tag_of(t);
     if tag != types.TK_REF && tag != types.TK_PTR { return NONE; }
     let inner = m.types.b_of(t);
@@ -1026,52 +1036,89 @@ fn addr_key_hash(k: &PlainAddrKey) -> u64 {
 fn plain_addr_key(m: &model.Module, bm: &bfacts_fold.BodyMap, q: usize) -> (bool, PlainAddrKey) {
     let mut k = addr_key_zero();
     let r = bm.inst_row.as_slice()[q] as usize;
+    if bm.inlined && m.ins_op.as_slice()[r] == ops.IR_T_KW_CALL { return getter_read(m, bm, q); }
     if m.ins_op.as_slice()[r] != ops.IR_T_KW_LOAD || m.ins_opnd_n.as_slice()[r] != 1 { return (false, k); }
     if m.ins_res.as_slice()[r] == NONE { return (false, k); }
     k.load_ty = m.ins_ty.as_slice()[r];
     let a = bfacts_fold.opnd_at(m, m.ins_opnd_lo.as_slice()[r] as usize);
     if a.kind != model.O_VALUE || (a.id as usize) >= bm.nv { return (false, k); }
-    let mut cur = a.id;
-    for step in 0..bfacts_fold.DEPTH as usize {
+    let ok = root_walk(m, bm, a.id, &mut k, 0);
+    return (ok, k);
+}
+
+// In a body read as copied into a caller (`BodyMap.inlined`): whether instruction `q` is a call of
+// a getter (`bfacts_fold.getter_field`) on a plain address, with the key of the load the getter's
+// body makes of it, which is what the call becomes once the getter is expanded into the copy.
+// Such a call writes nothing.
+fn getter_read(m: &model.Module, bm: &bfacts_fold.BodyMap, q: usize) -> (bool, PlainAddrKey) {
+    let mut k = addr_key_zero();
+    if !bm.inlined { return (false, k); }
+    let r = bm.inst_row.as_slice()[q] as usize;
+    if m.ins_op.as_slice()[r] != ops.IR_T_KW_CALL || m.ins_opnd_n.as_slice()[r] != 2 || m.ins_res.as_slice()[r] == NONE { return (false, k); }
+    let ol = m.ins_opnd_lo.as_slice()[r] as usize;
+    if m.opnd_kind.as_slice()[ol] != model.O_FUNC { return (false, k); }
+    let gf = m.opnd_id.as_slice()[ol] as usize;
+    let p = bfacts_fold.opnd_at(m, ol + 1);
+    if p.kind != model.O_VALUE || (p.id as usize) >= bm.nv { return (false, k); }
+    let (ok_g, field) = bfacts_fold.getter_field(m, gf, m.val_ty.as_slice()[bm.vlo + p.id as usize]);
+    if !ok_g { return (false, k); }
+    let il = m.blk_ins_lo.as_slice()[m.fn_blk_lo.as_slice()[gf] as usize] as usize;
+    let at = m.ins_ty.as_slice()[il];
+    if plain_pointee_ty(m, at) == NONE { return (false, k); }
+    k.load_ty = m.ins_ty.as_slice()[il + 1];
+    k.step_ty[0] = at;
+    k.step_hi[0] = 0;
+    k.step_lo[0] = field as u64;
+    let ok = root_walk(m, bm, p.id, &mut k, 1);
+    return (ok, k);
+}
+
+// Fills `k`'s root and field steps from address value `start` up: through constant `addr.field`
+// steps over plain `&` or pointer values (`plain_pointee`) to a `&` param, a `slot`, or a cast of
+// a `slot` to a reference to the same pointee. False when the walk meets anything else or needs
+// more than `DEPTH - 1` steps.
+fn root_walk(m: &model.Module, bm: &bfacts_fold.BodyMap, start: u32, k: &mut PlainAddrKey, first: usize) -> bool {
+    let mut cur = start;
+    for step in first..bfacts_fold.DEPTH as usize {
         let pp = plain_pointee(m, bm, cur);
-        if pp == NONE { return (false, k); }
+        if pp == NONE { return false; }
         if bfacts_fold.shared_param(m, bm, cur) != NONE {
             k.root_val = cur;
             k.nsteps = step as% u8;
-            return (true, k);
+            return true;
         }
         let d = bm.def_inst.as_slice()[cur as usize];
-        if d == NONE { return (false, k); }
+        if d == NONE { return false; }
         let dr = bm.inst_row.as_slice()[d as usize] as usize;
         let op = m.ins_op.as_slice()[dr];
         let ol = m.ins_opnd_lo.as_slice()[dr] as usize;
         if op == ops.IR_T_KW_SLOT {
             k.root_val = cur;
             k.nsteps = step as% u8;
-            return (true, k);
+            return true;
         }
         if vtypes.cast_kind(op) != 255 && m.ins_opnd_n.as_slice()[dr] == 1 {
             let s = bfacts_fold.opnd_at(m, ol);
-            if s.kind != model.O_VALUE || (s.id as usize) >= bm.nv { return (false, k); }
+            if s.kind != model.O_VALUE || (s.id as usize) >= bm.nv { return false; }
             let ds = bm.def_inst.as_slice()[s.id as usize];
-            if ds == NONE || m.ins_op.as_slice()[bm.inst_row.as_slice()[ds as usize] as usize] != ops.IR_T_KW_SLOT { return (false, k); }
-            if plain_pointee(m, bm, s.id) != pp { return (false, k); }
+            if ds == NONE || m.ins_op.as_slice()[bm.inst_row.as_slice()[ds as usize] as usize] != ops.IR_T_KW_SLOT { return false; }
+            if plain_pointee(m, bm, s.id) != pp { return false; }
             k.root_val = cur;
             k.nsteps = step as% u8;
-            return (true, k);
+            return true;
         }
-        if step == (bfacts_fold.DEPTH as usize) - 1 { return (false, k); }
-        if op != ops.IR_T_ADDR_DOT_FIELD || m.ins_opnd_n.as_slice()[dr] != 2 { return (false, k); }
+        if step == (bfacts_fold.DEPTH as usize) - 1 { return false; }
+        if op != ops.IR_T_ADDR_DOT_FIELD || m.ins_opnd_n.as_slice()[dr] != 2 { return false; }
         let (ok_c, kc) = bfacts_fold.int_const(m, bm, bfacts_fold.opnd_at(m, ol + 1));
-        if !ok_c { return (false, k); }
+        if !ok_c { return false; }
         let bx = bfacts_fold.opnd_at(m, ol);
-        if bx.kind != model.O_VALUE || (bx.id as usize) >= bm.nv { return (false, k); }
+        if bx.kind != model.O_VALUE || (bx.id as usize) >= bm.nv { return false; }
         k.step_ty[step] = m.ins_ty.as_slice()[dr];
         k.step_hi[step] = kc.hi;
         k.step_lo[step] = kc.lo;
         cur = bx.id;
     }
-    return (false, k);
+    return false;
 }
 
 struct AddrMap {
@@ -1268,7 +1315,7 @@ fn clean_root_of(g: &cfg.Cfg, has_write: &[bool], cs: &mut CleanRoots, b: usize)
 fn ensure_reload(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, rl: &mut ReloadInfo) {
     if rl.ready { return; }
     rl.ready = true;
-    if m.cell == NONE || m.level != model.LEVEL_OPT || g.nb == 0 { return; }
+    if m.cell == NONE || !opt_rules(m, bm) || g.nb == 0 { return; }
     let mut amap = addr_map_new();
     let mut grp_cnt = vec.Vec::<u32>.new();
     let mut load_q = vec.Vec::<u32>.new();
@@ -1308,7 +1355,7 @@ fn ensure_reload(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, rl: &m
         for off in 0..inn {
             let q = ilo + off;
             write_prefix.as_mut_slice()[q] = wp;
-            if !never_writes(m.ins_op.as_slice()[bm.inst_row.as_slice()[q] as usize]) {
+            if !never_writes(m.ins_op.as_slice()[bm.inst_row.as_slice()[q] as usize]) && !getter_read(m, bm, q).0 {
                 blk_has_write.as_mut_slice()[bi] = true;
                 blk_last_write.as_mut_slice()[bi] = q as% u32;
                 wp = wp + 1;
@@ -1633,7 +1680,7 @@ fn loop_bound(m: &model.Module, bm: &bfacts_fold.BodyMap, fg: &bfacts.FuncGraph,
     // one a `u64` holds is non-negative, and the comparison against that `usize` length compares
     // unsigned. Against an array's constant length the comparison would compare two untyped
     // constants, and a constant below that length has its proof already, so there it is refused.
-    if !unsigned_op(m, bm, idx) && !(m.level == model.LEVEL_OPT && !has_len && konst(m, bm, idx).0) { return NONE; }
+    if !unsigned_op(m, bm, idx) && !(opt_rules(m, bm) && !has_len && konst(m, bm, idx).0) { return NONE; }
     ensure_cond_dom(m, bm, g, cd);
     let b0 = bm.block_of.as_slice()[i as usize] as usize;
     let mut t = if b0 < cd.dom.len() then cd.dom.as_slice()[b0] else NONE;
@@ -1643,7 +1690,7 @@ fn loop_bound(m: &model.Module, bm: &bfacts_fold.BodyMap, fg: &bfacts.FuncGraph,
         if ok_e {
             let d = g.single_from.as_slice()[tu];
             let cond = bfacts_fold.opnd_at(m, top as usize);
-            if m.level == model.LEVEL_OPT {
+            if opt_rules(m, bm) {
                 if opt_loop_cond(m, bm, fg, g, i, cond, pol, idx, p, has_len, arr_len, is_vec, lanes) {
                     return d;
                 }
@@ -1749,7 +1796,7 @@ fn guard_of(
             if k < len { return (true, GK_PROOF, NONE, Proof.{ kind: PK_CONST, a: k, b: len, has_base: false, base: NONE }); }
             // A constant at or past the length is legal at level `opt` only, where a release pass
             // substituted it (opt-passes.md P4); every back end checks it and traps `Bounds`.
-            return if m.level == model.LEVEL_OPT then (true, GK_SELF, NONE, PROOF_ZERO) else (false, 0, NONE, PROOF_ZERO);
+            return if opt_rules(m, bm) then (true, GK_SELF, NONE, PROOF_ZERO) else (false, 0, NONE, PROOF_ZERO);
         }
         return (true, GK_SELF, NONE, PROOF_ZERO);
     }
@@ -1800,7 +1847,7 @@ fn guard_of(
     let mut dummy = vec.Vec::<u32>.new();
     let pr = bfacts.prove_lt(bm, fg, g, i, query_t, n_term, false, &mut dummy);
     if pr.kind != bfacts.PR_NONE { return (true, GK_PROOF, NONE, proof_from_bfacts(pr)); }
-    if m.level == model.LEVEL_OPT {
+    if opt_rules(m, bm) {
         let pk = opt_proof(m, bm, g, fg, rl, i, query_t, n_term);
         if pk != PK_NONE { return (true, GK_PROOF, NONE, Proof.{ kind: pk, a: 0, b: 0, has_base: false, base: NONE }); }
     }
@@ -1811,12 +1858,16 @@ fn guard_of(
 }
 
 pub fn audit_func_with_bm(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fg: &bfacts.FuncGraph, out_ok: &mut Accesses, out_bad: &mut Unguardeds) {
+    let mut rl = ReloadInfo.{ ready: false, reload_of: vec.Vec::<u32>.new() };
+    audit_body(m, bm, g, fg, out_ok, out_bad, &mut rl);
+}
+
+fn audit_body(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fg: &bfacts.FuncGraph, out_ok: &mut Accesses, out_bad: &mut Unguardeds, rl: &mut ReloadInfo) {
     if !has_access(m, bm.f) { return; }
     let mut uses = Uses.{ ready: false, state: vec.Vec::<u8>.new(), inst: vec.Vec::<u32>.new(), pos: vec.Vec::<u32>.new(), slice_base: vec.Vec::<u8>.new() };
     let mut memo = vec.Vec::<u8>.new();
     let mut misuse = vec.Vec::<bool>.new();
     let mut cd = CondDom.{ ready: false, dom: vec.Vec::<u32>.new() };
-    let mut rl = ReloadInfo.{ ready: false, reload_of: vec.Vec::<u32>.new() };
 
     let mut acc_qi = vec.Vec::<u32>.new();
     let mut acc_kind = vec.Vec::<u8>.new();
@@ -1875,7 +1926,7 @@ pub fn audit_func_with_bm(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cf
     for ai in 0..acc_qi.len() {
         let i = acc_qi.as_slice()[ai];
         let kind = acc_kind.as_slice()[ai];
-        let (guarded, gk, gval, pr) = guard_of(m, bm, g, fg, dom_checks.as_slice(), &mut uses, &mut memo, &mut misuse, &mut cd, &mut rl, i, kind);
+        let (guarded, gk, gval, pr) = guard_of(m, bm, g, fg, dom_checks.as_slice(), &mut uses, &mut memo, &mut misuse, &mut cd, rl, i, kind);
         if guarded {
             out_ok.func.push(bm.f as% u32);
             out_ok.inst.push(i);
@@ -1899,6 +1950,52 @@ pub fn audit_func(m: &model.Module, f: usize, g: &cfg.Cfg, fg: &bfacts.FuncGraph
     if f >= m.fns() || !m.has_body(f) || !has_access(m, f) { return; }
     let bm = bfacts_fold.body_map(m, f);
     audit_func_with_bm(m, &bm, g, fg, out_ok, out_bad);
+}
+
+// No reload proof reads an address through the param (`kept_inlined`).
+pub const NO_STEPS: u8 = 255;
+
+// Fact F11 of opt-passes.md for fn `f`: whether every access of its body keeps a guard under the
+// level-`opt` rules with the body read as copied into a caller (`BodyMap.inlined`), and per param
+// of the entry block the most field steps of the address of a load that a reload replaces whose
+// root is that param (`NO_STEPS` when none). In a copy the param is the caller's argument, which
+// must root that address in the caller in at most `DEPTH - 1` steps in all (`arg_root`).
+pub fn kept_inlined(m: &model.Module, f: usize, cl: &witness.Claims, ca: &mut bfacts.Cache) -> (bool, vec.Vec<u8>) {
+    let has = f < m.fns() && m.has_body(f);
+    let pn = if has then m.blk_param_n.as_slice()[m.fn_blk_lo.as_slice()[f] as usize] as usize else 0usize;
+    let mut steps = col.filled(pn, NO_STEPS);
+    if !has || !has_access(m, f) { return (true, steps); }
+    let mut bm = bfacts_fold.body_map(m, f);
+    bm.inlined = true;
+    let g = cfg.of(m, f);
+    let fg = bfacts.build(m, &bm, &g, cl, ca);
+    let mut ok = accesses_new();
+    let mut bad = unguardeds_new();
+    let mut rl = ReloadInfo.{ ready: false, reload_of: vec.Vec::<u32>.new() };
+    audit_body(m, &bm, &g, &fg, &mut ok, &mut bad, &mut rl);
+    if bad.inst.len() > 0 { return (false, steps); }
+    let pv = m.blk_val_lo.as_slice()[bm.blo];
+    for q in 0..rl.reload_of.len() {
+        if rl.reload_of.as_slice()[q] == NONE { continue; }
+        let (ok_k, k) = plain_addr_key(m, &bm, q);
+        if !ok_k || k.root_val < pv || ((k.root_val - pv) as usize) >= pn { continue; }
+        let j = (k.root_val - pv) as usize;
+        let cur = steps.as_slice()[j];
+        if cur == NO_STEPS || k.nsteps > cur { steps.as_mut_slice()[j] = k.nsteps; }
+    }
+    return (true, steps);
+}
+
+// The plain root of argument `o` of a call in body `bm` (`root_walk`): ok, the index of the entry
+// param it is when that is the root (NONE for a `slot` root), and the field steps up to it.
+pub fn arg_root(m: &model.Module, bm: &bfacts_fold.BodyMap, o: bfacts_fold.Opnd) -> (bool, u32, u8) {
+    if o.kind != model.O_VALUE || (o.id as usize) >= bm.nv || bm.nb == 0 { return (false, NONE, 0); }
+    let mut k = addr_key_zero();
+    if !root_walk(m, bm, o.id, &mut k, 0) { return (false, NONE, 0); }
+    let pv = m.blk_val_lo.as_slice()[bm.blo];
+    let pn = m.blk_param_n.as_slice()[bm.blo];
+    let j = if k.root_val >= pv && k.root_val - pv < pn then k.root_val - pv else NONE;
+    return (true, j, k.nsteps);
 }
 
 pub fn audit_module(m: &model.Module, cl: &witness.Claims) -> (Accesses, Unguardeds) {

@@ -597,3 +597,94 @@ test fn saturates_u64_slot_and_budget_sums() {
     debug.assert(d.verdict.as_slice().eq(&[facts.V_BUDGET, facts.V_INLINE, facts.V_INLINE]), "sum_a saturates without wrapping back under room");
     debug.assert(d.closed.as_slice()[2] == u64_max - 6, "size0 + grow saturates before subtracting calls * call_saved");
 }
+
+// `at` (@1) and `bad` (@2) test `i < s.len()` (getter @0) and index the slice of `&S` param `s`;
+// `bad` stores through its `&mut usize` param between the two reads. `top` (@3) calls both.
+fn audit_rows() -> [&str; 61] {
+    return [
+        "stave.ir 4 \"x86_64-linux-v2\" release checked",
+        "decl d0 struct std.cell.UnsafeCell",
+        "decl d1 struct m.S",
+        "type t0 int u size",
+        "type t1 int u 32",
+        "type t2 bool",
+        "type t3 ptr const t1",
+        "type t4 adt d1",
+        "type t5 ref t4",
+        "type t6 ref t0",
+        "type t7 ref t3",
+        "type t8 slice t1",
+        "type t9 ref t8",
+        "type t10 ref t1",
+        "type t11 adt d0",
+        "type t12 ref mut t0",
+        "shape t4 struct t3 t0",
+        "shape t11 struct t0",
+        "cell d0",
+        "fn @0 m.len(t5) -> t0 {",
+        "b0(%0: t5):",
+        "  %1 = addr.field t6 %0 1",
+        "  %2 = load t0 %1",
+        "  ret %2",
+        "}",
+        "fn @1 m.at(t5, t0) -> t1 {",
+        "b0(%0: t5, %1: t0):",
+        "  %2 = call t0 @0 %0",
+        "  %3 = lt t2 %1 %2",
+        "  cbr %3 b1() b2()",
+        "b1():",
+        "  %4 = addr.field t7 %0 0",
+        "  %5 = load t3 %4",
+        "  %6 = addr.field t6 %0 1",
+        "  %7 = load t0 %6",
+        "  %8 = slice.make t9 %5 %7",
+        "  %9 = slice.ptr t3 %8",
+        "  %10 = addr.elem t10 %9 %1",
+        "  %11 = load t1 %10",
+        "  ret %11",
+        "b2():",
+        "  ret 0",
+        "}",
+        "fn @2 m.bad(t5, t0, t12) -> t1 {",
+        "b0(%0: t5, %1: t0, %2: t12):",
+        "  %3 = call t0 @0 %0",
+        "  %4 = lt t2 %1 %3",
+        "  cbr %4 b1() b2()",
+        "b1():",
+        "  store () %2 0",
+        "  %5 = addr.field t7 %0 0",
+        "  %6 = load t3 %5",
+        "  %7 = addr.field t6 %0 1",
+        "  %8 = load t0 %7",
+        "  %9 = slice.make t9 %6 %8",
+        "  %10 = slice.ptr t3 %9",
+        "  %11 = addr.elem t10 %10 %1",
+        "  %12 = load t1 %11",
+        "  ret %12",
+        "b2():",
+        "  ret 0",
+    ];
+}
+
+test fn a_callee_whose_proof_needs_its_own_call_is_not_inlined() {
+    let mut src = vec.Vec::<u8>.new();
+    let rows = audit_rows();
+    for i in 0..rows.len() {
+        bytes.push_str(&mut src, rows[i]);
+        src.push(10);
+    }
+    bytes.push_str(&mut src, "}\nfn @3 m.top(t5, t0, t12) -> t1 {\nb0(%0: t5, %1: t0, %2: t12):\n  %3 = call t1 @1 %0 %1\n  %4 = call t1 @2 %0 %1 %2\n  %5 = add.wrap t1 %3 %4\n  ret %5\n}\n");
+    let ld = load.load(src.as_slice());
+    debug.assert(ld.ok(), "loads: in their own calls both proofs hold");
+    let fx = facts.build(&ld.m);
+    let d = decide.decide(&ld.m, &fx, &decide.Limits.table());
+    let mut at_v = facts.V_BUDGET;
+    let mut bad_v = facts.V_BUDGET;
+    for r in 0..fx.site_f.len() {
+        if fx.site_f.as_slice()[r] != 3 { continue; }
+        if fx.site_g.as_slice()[r] == 1 { at_v = d.verdict.as_slice()[r]; }
+        if fx.site_g.as_slice()[r] == 2 { bad_v = d.verdict.as_slice()[r]; }
+    }
+    debug.assert(at_v == facts.V_INLINE, "a copy of `at` reloads the length: inline");
+    debug.assert(bad_v == facts.V_AUDIT, "a copy of `bad` has a store between the reads: audit");
+}
