@@ -60,7 +60,8 @@ fn applicability_id(a: Applicability) -> u8 {
 }
 
 /// `PREFIX_OFF` and `PREFIX`: the names as one byte pool, name i being
-/// `PREFIX[PREFIX_OFF[i]..PREFIX_OFF[i + 1]]`. Consts hold no references, so the names are bytes.
+/// `PREFIX[PREFIX_OFF[i]..PREFIX_OFF[i + 1]]`. The seed compiler rejects a `[&str; N]` const
+/// (E0413), so the names are bytes.
 fn name_pool(o: &mut String, prefix: &str, names: &[&str]) {
     let mut ends = vec![0usize];
     for n in names {
