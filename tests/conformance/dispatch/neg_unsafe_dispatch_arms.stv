@@ -1,0 +1,77 @@
+//~ CHECK-ONLY
+//~ TARGET x86_64-linux-v2
+// The arms of `unsafe` and safe dispatches beyond `_` arms: a feature arm with the wrong `unsafe`
+// (E0705 case `unsafe`); with `unsafe` matching, a signature or needs that differ (E0705); an arm
+// with both the wrong `unsafe` and the wrong signature (case `unsafe` only); an extern import
+// (case `no-body`) and a dispatch (case `dispatch`) as arms of an `unsafe` dispatch. An `unsafe`
+// fn's body is no `unsafe` context: a call of an `unsafe` dispatch there needs `unsafe` (E0803).
+import std.io;
+
+unsafe("p valid") extern "C" {
+    fn c_read(p: *const u8) -> u32;
+}
+
+unsafe("x < 10") fn u_v3(x: u32) -> u32 needs(avx2) {
+    return x;
+}
+
+fn s_v3(x: u32) -> u32 needs(avx2) {
+    return x;
+}
+
+unsafe("x < 10") fn u_base(x: u32) -> u32 {
+    return x;
+}
+
+fn s_base(x: u32) -> u32 {
+    return x;
+}
+
+unsafe("x < 10") fn u_wide(x: u64) -> u32 {
+    return 0;
+}
+
+unsafe("x < 10") fn u_v3_no_needs(x: u32) -> u32 {
+    return x;
+}
+
+unsafe("x < 10") dispatch fn d1(x: u32) -> u32 {
+    avx2 => s_v3, //~ ERROR E0705
+    _ => u_base,
+}
+
+dispatch fn d2(x: u32) -> u32 {
+    avx2 => u_v3, //~ ERROR E0705
+    _ => s_base,
+}
+
+unsafe("x < 10") dispatch fn d3(x: u32) -> u32 {
+    _ => u_wide, //~ ERROR E0705
+}
+
+unsafe("x < 10") dispatch fn d4(x: u32) -> u32 {
+    avx2 => u_v3_no_needs, //~ ERROR E0705
+    _ => u_base,
+}
+
+dispatch fn d5(x: u32) -> u32 {
+    _ => u_wide, //~ ERROR E0705
+}
+
+unsafe("p valid") dispatch fn d6(p: *const u8) -> u32 {
+    _ => c_read, //~ ERROR E0705
+}
+
+unsafe("x < 10") dispatch fn d7(x: u32) -> u32 {
+    _ => d1, //~ ERROR E0705
+}
+
+unsafe("x < 10") fn caller(x: u32) -> u32 {
+    return d1(x); //~ ERROR E0803
+}
+
+fn main() -> i32 {
+    let ok = unsafe("3 < 10") d1(3);
+    io.print(f"{ok}\n");
+    return 0;
+}

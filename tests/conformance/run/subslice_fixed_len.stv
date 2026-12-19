@@ -2,7 +2,7 @@
 //~ STDOUT subslice_fixed_len.stdout
 //~ STDERR-CONTAINS "panic: Bounds at subslice_fixed_len.stv:13:18 in main.put (thread 0)"
 // `&xs[a..a + K]` has length K: a constant index below K needs no check, one at K or above traps
-// `Bounds` at the index, and the sub-slice itself still traps unless `a + K <= len`.
+// `Bounds` at the index. The sub-slice's own traps are in `subslice_fixed_len_{end,overflow,wrap}`.
 import std.io;
 
 fn put(out: &mut [u8], n: usize, k: usize) {

@@ -1,0 +1,20 @@
+//~ EXIT 101
+//~ STDOUT subslice_fixed_len_end.stdout
+//~ STDERR-CONTAINS "panic: Bounds at subslice_fixed_len_end.stv:9:16 in main.win (thread 0)"
+// `&xs[a..a + K]` has length K only when it does not trap: an end past the length traps `Bounds`
+// at the sub-slice, before any index of it runs.
+import std.io;
+
+fn win(xs: &[u8], a: usize) -> usize {
+    let w = &xs[a..a + 4];
+    return w.len();
+}
+
+fn main() -> i32 {
+    let b: [u8; 8] = [0; 8];
+    let k = win(&b, 4);
+    io.print(f"ok {k}\n");
+    let bad = win(&b, 5);
+    io.print(f"not reached {bad}\n");
+    return 0;
+}

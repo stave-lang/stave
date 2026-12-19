@@ -92,15 +92,22 @@ src/main.stv:3:4: main.between: none
 src/main.stv:7:4: main.outside: none
 src/main.stv:11:4: main.main: none
 === conformance/dumps/ir_bounds_kept/input exit 0
-src/main.stv:6:4: main.first_n: trap
-src/main.stv:14:4: main.pairs: trap
-src/main.stv:22:4: main.main: trap
+src/main.stv:8:4: main.first_n: trap
+src/main.stv:16:4: main.pairs: trap
+src/main.stv:24:4: main.put_incl: trap
+src/main.stv:29:4: main.put_over: trap
+src/main.stv:36:4: main.put_cast: trap
+src/main.stv:41:4: main.main: trap
 === conformance/dumps/ir_bounds_removed/input exit 0
-src/main.stv:5:4: main.sum: trap
-src/main.stv:13:4: main.dot: trap
-src/main.stv:24:4: main.rises: trap
-src/main.stv:32:4: main.pair_sum: trap
-src/main.stv:42:4: main.main: trap
+src/main.stv:6:4: main.sum: trap
+src/main.stv:14:4: main.dot: trap
+src/main.stv:25:4: main.rises: trap
+src/main.stv:33:4: main.pair_sum: trap
+src/main.stv:45:4: main.put: trap
+src/main.stv:51:4: main.put_rev: trap
+src/main.stv:56:4: main.put_wrap: trap
+src/main.stv:61:4: main.put_const: trap
+src/main.stv:66:4: main.main: trap
 === conformance/dumps/ir_closure/input exit 0
 src/main.stv:6:4: main.twice: trap
 src/main.stv:10:4: main.apply: trap
@@ -5763,10 +5770,10 @@ neg_dispatch_arm_kinds.stv:40:10: error[E0705]: dispatch arm has type `std.io`, 
   neg_dispatch_arm_kinds.stv:40:10: this arm's function
   neg_dispatch_arm_kinds.stv:39:13: dispatch signature
   fix: give the arm's function the type `fn(u32) -> u32` (the dispatch signature, with needs = dispatch needs + the arm's features)
-neg_dispatch_arm_kinds.stv:44:10: error[E0705]: dispatch arm has type `fn(u32) -> u32`, expected `fn(u32) -> u32`
-  neg_dispatch_arm_kinds.stv:44:10: this arm's function
-  neg_dispatch_arm_kinds.stv:43:13: dispatch signature
-  fix: give the arm's function the type `fn(u32) -> u32` (the dispatch signature, with needs = dispatch needs + the arm's features)
+neg_dispatch_arm_kinds.stv:44:10: error[E0705]: dispatch arm `main.T.t` is a trait method: an arm target is a fn with a body
+  neg_dispatch_arm_kinds.stv:44:10: a fn without a body
+  neg_dispatch_arm_kinds.stv:43:13: this dispatch
+  fix: name a fn with a body of the dispatch's signature that calls `main.T.t`
 neg_dispatch_arm_kinds.stv:48:10: error[E0705]: dispatch arm has type `fn(u32) -> u32`, expected `fn(u32) -> u32`
   neg_dispatch_arm_kinds.stv:48:10: this arm's function
   neg_dispatch_arm_kinds.stv:47:13: dispatch signature
@@ -5821,7 +5828,7 @@ neg_dispatch_arm_value.stv:43:10: error[E0909]: `drop` cannot be called explicit
 neg_dispatch_arm_value.stv:49:10: error[E0705]: dispatch arm `main.below` is an `unsafe` fn of a safe dispatch: an arm has the dispatch's signature, `unsafe` included
   neg_dispatch_arm_value.stv:49:10: this arm's function
   neg_dispatch_arm_value.stv:48:13: this dispatch
-  fix: mark the dispatch and every arm `unsafe("..")` with one obligation, or none of them: a call of an `unsafe` dispatch states it for the arm it runs
+  fix: mark the dispatch and every arm `unsafe("..")`, or none of them: a call of an `unsafe` dispatch states the obligation for the arm it runs
 neg_dispatch_arm_value.stv:53:10: error[E0807]: `extern "C"` export `main.exported` cannot become a fn value
   neg_dispatch_arm_value.stv:53:10: C-ABI fn used as a fn value
   fix: call `main.exported` directly, or wrap the call in a closure
@@ -6020,17 +6027,50 @@ neg_test_fn_needs.stv:12:31: error[E0709]: a `test fn` cannot declare `needs`
 neg_unsafe_dispatch.stv:24:10: error[E0705]: dispatch arm `main.plain` is a safe fn of an `unsafe` dispatch: an arm has the dispatch's signature, `unsafe` included
   neg_unsafe_dispatch.stv:24:10: this arm's function
   neg_unsafe_dispatch.stv:23:37: this dispatch
-  fix: mark the dispatch and every arm `unsafe("..")` with one obligation, or none of them: a call of an `unsafe` dispatch states it for the arm it runs
+  fix: mark the dispatch and every arm `unsafe("..")`, or none of them: a call of an `unsafe` dispatch states the obligation for the arm it runs
 neg_unsafe_dispatch.stv:28:10: error[E0705]: dispatch arm `main.below` is an `unsafe` fn of a safe dispatch: an arm has the dispatch's signature, `unsafe` included
   neg_unsafe_dispatch.stv:28:10: this arm's function
   neg_unsafe_dispatch.stv:27:13: this dispatch
-  fix: mark the dispatch and every arm `unsafe("..")` with one obligation, or none of them: a call of an `unsafe` dispatch states it for the arm it runs
+  fix: mark the dispatch and every arm `unsafe("..")`, or none of them: a call of an `unsafe` dispatch states the obligation for the arm it runs
 neg_unsafe_dispatch.stv:32:13: error[E0803]: unsafe operation outside `unsafe(..)`
   neg_unsafe_dispatch.stv:32:13: unsafe operation
   fix: wrap it in `unsafe("<obligation>") { ... }`, or `unsafe("<obligation>") expr` in a value position
 neg_unsafe_dispatch.stv:34:13: error[E0807]: unsafe fn `main.run_below` cannot become a fn value
   neg_unsafe_dispatch.stv:34:13: unsafe fn used as a fn value
   fix: wrap the call in a safe fn or closure with its own `unsafe("..")`
+=== conformance/dispatch/neg_unsafe_dispatch_arms.stv exit 1
+-- stderr --
+neg_unsafe_dispatch_arms.stv:39:13: error[E0705]: dispatch arm `main.s_v3` is a safe fn of an `unsafe` dispatch: an arm has the dispatch's signature, `unsafe` included
+  neg_unsafe_dispatch_arms.stv:39:13: this arm's function
+  neg_unsafe_dispatch_arms.stv:38:30: this dispatch
+  fix: mark the dispatch and every arm `unsafe("..")`, or none of them: a call of an `unsafe` dispatch states the obligation for the arm it runs
+neg_unsafe_dispatch_arms.stv:44:13: error[E0705]: dispatch arm `main.u_v3` is an `unsafe` fn of a safe dispatch: an arm has the dispatch's signature, `unsafe` included
+  neg_unsafe_dispatch_arms.stv:44:13: this arm's function
+  neg_unsafe_dispatch_arms.stv:43:13: this dispatch
+  fix: mark the dispatch and every arm `unsafe("..")`, or none of them: a call of an `unsafe` dispatch states the obligation for the arm it runs
+neg_unsafe_dispatch_arms.stv:49:10: error[E0705]: dispatch arm has type `fn(u64) -> u32`, expected `fn(u32) -> u32`
+  neg_unsafe_dispatch_arms.stv:49:10: this arm's function
+  neg_unsafe_dispatch_arms.stv:48:30: dispatch signature
+  fix: give the arm's function the type `fn(u32) -> u32` (the dispatch signature, with needs = dispatch needs + the arm's features)
+neg_unsafe_dispatch_arms.stv:53:13: error[E0705]: dispatch arm has type `fn(u32) -> u32`, expected `fn(u32) -> u32 needs(avx2)`
+  neg_unsafe_dispatch_arms.stv:53:13: this arm's function
+  neg_unsafe_dispatch_arms.stv:52:30: dispatch signature
+  fix: give the arm's function the type `fn(u32) -> u32 needs(avx2)` (the dispatch signature, with needs = dispatch needs + the arm's features)
+neg_unsafe_dispatch_arms.stv:58:10: error[E0705]: dispatch arm `main.u_wide` is an `unsafe` fn of a safe dispatch: an arm has the dispatch's signature, `unsafe` included
+  neg_unsafe_dispatch_arms.stv:58:10: this arm's function
+  neg_unsafe_dispatch_arms.stv:57:13: this dispatch
+  fix: mark the dispatch and every arm `unsafe("..")`, or none of them: a call of an `unsafe` dispatch states the obligation for the arm it runs
+neg_unsafe_dispatch_arms.stv:62:10: error[E0705]: dispatch arm `main.c_read` is an extern import: an arm target is a fn with a body
+  neg_unsafe_dispatch_arms.stv:62:10: a fn without a body
+  neg_unsafe_dispatch_arms.stv:61:31: this dispatch
+  fix: name a fn with a body of the dispatch's signature that calls `main.c_read`
+neg_unsafe_dispatch_arms.stv:66:10: error[E0705]: dispatch arm names `dispatch fn` `main.d1`: an arm target is a fn with a body
+  neg_unsafe_dispatch_arms.stv:66:10: a `dispatch fn`
+  neg_unsafe_dispatch_arms.stv:65:30: this dispatch
+  fix: name the arms of `main.d1` in this dispatch directly, each fn that has the features of its arm
+neg_unsafe_dispatch_arms.stv:70:12: error[E0803]: unsafe operation outside `unsafe(..)`
+  neg_unsafe_dispatch_arms.stv:70:12: unsafe operation
+  fix: wrap it in `unsafe("<obligation>") { ... }`, or `unsafe("<obligation>") expr` in a value position
 === conformance/dispatch/neg_vector_sig.stv exit 1
 -- stderr --
 neg_vector_sig.stv:6:14: error[E0703]: `f32x8` in this signature needs `avx2`, which the function's `needs` does not list
@@ -6256,9 +6296,10 @@ run_test_fn_dispatch.stv:20:4: main.sum_ok: trap
 run_test_fn_dispatch.stv:28:9: main.wide: trap
 run_test_fn_dispatch.stv:32:4: main.main: trap io block
 === conformance/dispatch/run_unsafe_dispatch.stv exit 0
-run_unsafe_dispatch.stv:7:35: main.first_v3: unsafe
-run_unsafe_dispatch.stv:11:35: main.first_base: unsafe
-run_unsafe_dispatch.stv:20:4: main.main: alloc trap unsafe io block
+run_unsafe_dispatch.stv:9:35: main.first_v3: trap unsafe
+run_unsafe_dispatch.stv:13:35: main.first_base: unsafe
+run_unsafe_dispatch.stv:22:4: main.arm_name: none
+run_unsafe_dispatch.stv:26:4: main.main: alloc trap unsafe io block
 === conformance/dispatch/run_vector_arms.stv exit 0
 run_vector_arms.stv:26:4: main.out_f: none
 run_vector_arms.stv:31:4: main.fsum_v3: trap
@@ -11865,11 +11906,38 @@ subslice.stv:60:15: main.main.0: none
 === conformance/run/subslice_fixed_len.stv exit 0
 subslice_fixed_len.stv:8:4: main.put: alloc trap io block
 subslice_fixed_len.stv:18:4: main.main: alloc trap io block
+=== conformance/run/subslice_fixed_len_end.stv exit 0
+subslice_fixed_len_end.stv:8:4: main.win: trap
+subslice_fixed_len_end.stv:13:4: main.main: alloc trap io block
+=== conformance/run/subslice_fixed_len_fresh.stv exit 0
+subslice_fixed_len_fresh.stv:11:4: main.bump: trap
+subslice_fixed_len_fresh.stv:16:4: main.mut_start: alloc trap io block
+subslice_fixed_len_fresh.stv:25:4: main.field: trap
+subslice_fixed_len_fresh.stv:30:4: main.main: alloc trap io block
+=== conformance/run/subslice_fixed_len_overflow.stv exit 0
+subslice_fixed_len_overflow.stv:7:4: main.win: trap
+subslice_fixed_len_overflow.stv:13:4: main.main: alloc trap io block
+=== conformance/run/subslice_fixed_len_wrap.stv exit 0
+subslice_fixed_len_wrap.stv:9:4: main.win: trap
+subslice_fixed_len_wrap.stv:15:4: main.win_rev: trap
+subslice_fixed_len_wrap.stv:20:4: main.main: alloc trap io block
 === conformance/run/subslice_open.stv exit 0
 subslice_open.stv:10:4: main.sum_from: trap
 subslice_open.stv:19:4: main.fill_from: trap
 subslice_open.stv:26:4: main.bump: trap
 subslice_open.stv:33:4: main.main: alloc trap io block
+=== conformance/run/subslice_open_arr_ref.stv exit 0
+subslice_open_arr_ref.stv:6:4: main.arr_ref: trap
+subslice_open_arr_ref.stv:10:4: main.main: alloc trap io block
+=== conformance/run/subslice_open_const.stv exit 0
+subslice_open_const.stv:10:4: main.past: trap
+subslice_open_const.stv:16:4: main.main: alloc trap io block
+=== conformance/run/subslice_open_len.stv exit 0
+subslice_open_len.stv:10:4: main.slice_from: trap
+subslice_open_len.stv:14:4: main.vec_from: trap
+subslice_open_len.stv:19:4: main.arr_ref: trap
+subslice_open_len.stv:23:4: main.pick: trap
+subslice_open_len.stv:28:4: main.main: alloc trap io block
 === conformance/run/subslice_trap_const.stv exit 0
 subslice_trap_const.stv:8:4: main.main: alloc trap io block
 === conformance/run/subslice_trap_end.stv exit 0
@@ -13462,6 +13530,14 @@ parse_neg_ret_fn_clause.stv:34:44: error[E0101]: cannot find `fs` in this scope
 -- stderr --
 parse_neg_unsafe.stv:3:5: error[E0013]: `unsafe` needs an obligation string
   parse_neg_unsafe.stv:3:5: `unsafe` without `("...")`
+  fix: state why the code is sound: write `unsafe("<obligation>")` before the block, expression, or item
+=== conformance/syntax/parse_neg_unsafe_dispatch.stv exit 1
+-- stderr --
+parse_neg_unsafe_dispatch.stv:8:1: error[E0013]: `unsafe` has an empty obligation string
+  parse_neg_unsafe_dispatch.stv:8:1: empty obligation
+  fix: state why the code is sound in the string: `unsafe("<obligation>")`
+parse_neg_unsafe_dispatch.stv:12:1: error[E0013]: `unsafe` needs an obligation string
+  parse_neg_unsafe_dispatch.stv:12:1: `unsafe` without `("...")`
   fix: state why the code is sound: write `unsafe("<obligation>")` before the block, expression, or item
 === conformance/syntax/parse_patterns.stv exit 1
 -- stderr --
