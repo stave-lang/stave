@@ -1,0 +1,28 @@
+//~ ARGS --release
+//~ EXIT 101
+//~ STDOUT reload_write_between_release.stdout
+//~ STDERR-CONTAINS "panic: Bounds at reload_write_between_release.stv:14:17 in main.pop_then_at"
+// A helper that tests `i < v.len()`, shrinks `v`, then indexes it, called in a loop: the write
+// between the test and the index keeps the bounds check in the release build, and it traps once
+// the shrunk `Vec` is no longer longer than `i`.
+import std.io;
+import std.vec;
+
+fn pop_then_at(v: &mut vec.Vec<u64>, i: usize) -> u64 {
+    if i < v.len() {
+        let _ = v.pop();
+        return v[i];
+    }
+    return 0;
+}
+
+fn main() -> i32 {
+    let mut v = vec.Vec::<u64>.new();
+    for i in 0..10usize { v.push(i as u64 *% 7); }
+    let mut acc: u64 = 0;
+    for k in 0..10usize {
+        acc = acc +% pop_then_at(&mut v, 3);
+        io.print(f"{k}: {acc}\n");
+    }
+    return 0;
+}

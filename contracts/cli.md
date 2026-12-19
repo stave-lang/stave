@@ -361,8 +361,9 @@ past array length (traps `Bounds`, opt-passes.md P4); a loop bound (`cbr` condit
 `not` to `k < n`, `n > k`, or `k <= m < n` / `k < m <= n` / `k < m == n`) whose index is `u64`
 constant `k` or proved below `m` and `n` is a slice length; a reload index from the same field path
 (through no `UnsafeCell`) from a `slot` or `&T` param with a dominating earlier `load` and no
-intervening potentially writing op; and a block-param + constant index when length is fixed above
-and every incoming edge proves `arg + const < len`.
+potentially writing op on a path from that `load` to the reload that does not pass it again; and a
+block-param + constant index when length is fixed above and every incoming edge proves
+`arg + const < len`.
 
 Planned commands (exit codes as above):
 

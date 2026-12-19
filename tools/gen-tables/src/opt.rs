@@ -3,11 +3,11 @@
 //! `compiler/ir/src/generated/opt_table.stv`. The known items it inlines are the `inline` column of
 //! the known-item table ([`crate::known`]).
 //!
-//! Checks: every limit is set and `rounds` is at least 1; the five terminators have a weight;
-//! op names are unique and well formed; a family name (`prefix*`) is the prefix of no other row;
-//! `removable` and `fold` take their listed values; `call_saved` is at most the weight of `call`
-//! and `br` weighs what `ret` weighs, so the closed sizes of the inlining decision stay
-//! non-negative and exact.
+//! Checks: every limit is set and `rounds` and `loop_scale` are at least 1; the five terminators
+//! have a weight; op names are unique and well formed; a family name (`prefix*`) is the prefix of
+//! no other row; `removable` and `fold` take their listed values; `call_saved` is at most the
+//! weight of `call` and `br` weighs what `ret` weighs, so the closed sizes of the inlining decision
+//! stay non-negative and exact.
 
 use std::collections::BTreeSet;
 use std::fmt::Write;
@@ -41,7 +41,7 @@ struct RawTable {
 #[serde(deny_unknown_fields)]
 pub struct Limits {
     pub threshold: u32,
-    pub threshold_loop: u32,
+    pub loop_scale: u32,
     pub cap: u32,
     pub call_saved: u32,
     pub slot_callee: u64,
@@ -100,6 +100,9 @@ pub fn parse(text: &str) -> Result<Table, String> {
     if raw.limits.rounds == 0 {
         return Err(format!("{TABLE}: limits.rounds must be at least 1"));
     }
+    if raw.limits.loop_scale == 0 {
+        return Err(format!("{TABLE}: limits.loop_scale must be at least 1"));
+    }
     let t = &raw.term;
     let term = [t.br, t.cbr, t.switch, t.ret, t.unreachable];
     let mut ops = Vec::new();
@@ -152,7 +155,7 @@ pub fn emit_stave(t: &Table) -> String {
     o += "// every op with that prefix that no other row names), OPT_OP_WEIGHT[i], OPT_OP_REMOVABLE[i]\n";
     o += "// (`REMOVABLE_*`), OPT_OP_FOLD[i] (`FOLD_*`).\n\n";
     let _ = writeln!(o, "pub const OPT_THRESHOLD: u32 = {};", l.threshold);
-    let _ = writeln!(o, "pub const OPT_THRESHOLD_LOOP: u32 = {};", l.threshold_loop);
+    let _ = writeln!(o, "pub const OPT_LOOP_SCALE: u32 = {};", l.loop_scale);
     let _ = writeln!(o, "pub const OPT_CAP: u32 = {};", l.cap);
     let _ = writeln!(o, "pub const OPT_CALL_SAVED: u32 = {};", l.call_saved);
     let _ = writeln!(o, "pub const OPT_SLOT_CALLEE: u64 = {};", l.slot_callee);
@@ -216,7 +219,7 @@ mod tests {
     const SMALL: &str = r#"
 [limits]
 threshold = 32
-threshold_loop = 64
+loop_scale = 2
 cap = 2000
 call_saved = 3
 slot_callee = 64
@@ -263,6 +266,7 @@ fold = "no"
     fn table_errors() {
         let bad = |from: &str, to: &str| parse(&SMALL.replacen(from, to, 1)).unwrap_err();
         assert!(bad("rounds = 1", "rounds = 0").contains("rounds"));
+        assert!(bad("loop_scale = 2", "loop_scale = 0").contains("loop_scale"));
         assert!(bad("removable = \"float\"", "removable = \"maybe\"").contains("removable `maybe`"));
         assert!(bad("fold = \"int\"", "fold = \"float\"").contains("fold `float`"));
         assert!(bad("name = \"add\"", "name = \"intrinsic.x\"").contains("family `intrinsic.*`"));

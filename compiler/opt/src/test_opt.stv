@@ -190,18 +190,21 @@ fn loop_rows() -> [&str; 22] {
     return ["stave.ir 4 \"x86_64-linux-v2\" release checked", "type t0 int u 64", "type t1 bool", "fn @0 m.mid(t0) -> t0 {", "b0(%0: t0):", "  %1 = add.wrap t0 %0 1", "  %2 = add.wrap t0 %1 2", "  %3 = add.wrap t0 %2 3", "  %4 = add.wrap t0 %3 4", "  ret %4", "}", "fn @1 m.top(t0) -> t0 {", "b0(%0: t0):", "  %1 = call t0 @0 %0", "  br b1(%1)", "b1(%2: t0):", "  %3 = call t0 @0 %2", "  %4 = lt t1 %3 100", "  cbr %4 b1(%3) b2()", "b2():", "  ret %3", "}"];
 }
 
-test fn a_row_in_a_loop_is_held_to_threshold_loop() {
+test fn a_row_in_a_loop_is_held_to_threshold_times_loop_scale() {
     let lines = loop_rows();
     let mut lim = decide.Limits.table();
-    debug.assert(lim.set(mem.str_bytes("threshold"), 3) && lim.set(mem.str_bytes("threshold_loop"), 4), "threshold 3, threshold_loop 4");
+    debug.assert(lim.set(mem.str_bytes("threshold"), 2) && lim.set(mem.str_bytes("loop_scale"), 2), "threshold 2, loop_scale 2");
     let want = ["round 1", "fn @0 size 4 closed 4 slots 0 level 0", "fn @1 size 8 closed 9 slots 0 level 1", "site @1 b0 0 @0 4 size", "site @1 b1 0 @0 4 inline"];
-    debug.assert(dumps(&lines, &lim, &want), "the row in the loop takes T_LOOP, the one before it T");
-    debug.assert(lim.set(mem.str_bytes("threshold_loop"), 3), "threshold_loop 3");
+    debug.assert(dumps(&lines, &lim, &want), "the row in the loop takes T * LOOP_SCALE, the one before it T");
+    debug.assert(lim.set(mem.str_bytes("threshold"), 3) && lim.set(mem.str_bytes("loop_scale"), 1), "threshold 3, loop_scale 1");
     let none = ["round 1", "fn @0 size 4 closed 4 slots 0 level 0", "fn @1 size 8 closed 8 slots 0 level 1", "site @1 b0 0 @0 4 size", "site @1 b1 0 @0 4 size"];
-    debug.assert(dumps(&lines, &lim, &none), "S(g) > T_LOOP: both rows are size");
-    debug.assert(lim.set(mem.str_bytes("threshold"), 4) && lim.set(mem.str_bytes("threshold_loop"), 0), "threshold 4, threshold_loop 0");
+    debug.assert(dumps(&lines, &lim, &none), "loop_scale 1: a row in a loop is held to T");
+    debug.assert(lim.set(mem.str_bytes("threshold"), 0) && lim.set(mem.str_bytes("loop_scale"), 8), "threshold 0, loop_scale 8");
+    debug.assert(dumps(&lines, &lim, &none), "threshold 0 inlines nothing, in a loop or not");
+    debug.assert(lim.set(mem.str_bytes("threshold"), 4) && lim.set(mem.str_bytes("loop_scale"), 1), "threshold 4, loop_scale 1");
     let both = ["round 1", "fn @0 size 4 closed 4 slots 0 level 0", "fn @1 size 8 closed 10 slots 0 level 1", "site @1 b0 0 @0 4 inline", "site @1 b1 0 @0 4 inline"];
-    debug.assert(dumps(&lines, &lim, &both), "T_LOOP below T takes nothing away from a row in a loop");
+    debug.assert(dumps(&lines, &lim, &both), "S(g) <= T: both rows inline");
+    debug.assert(!lim.set(mem.str_bytes("loop_scale"), 0), "loop_scale 0 is refused");
 }
 
 test fn limits_refuse_what_k3_refuses() {

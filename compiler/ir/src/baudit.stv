@@ -11,7 +11,6 @@ import generated.ir_text_terminals as ops;
 import model;
 import prims.col;
 import prims.scan;
-import prims.scc_condense;
 import prims.search;
 import print;
 import std.idx;
@@ -1188,6 +1187,84 @@ fn rmq_query(rmq: &[u32], rmq_base: usize, cnt: usize, lo: usize, hi: usize) -> 
     return if a < b then a else b;
 }
 
+// The lazily built dominator-chain facts of one body. `dirty[x]`: 0 not yet known, 1 no, 2 a
+// path from the end of `idom(x)` to the start of `x` that does not pass `idom(x)` again holds a
+// write. `root[x]`: NONE or the clean root of `x` (`clean_root_of`). `seen[y]` names the block whose
+// search last visited `y`.
+struct CleanRoots {
+    root: vec.Vec<u32>,
+    dirty: vec.Vec<u8>,
+    seen: vec.Vec<u32>,
+    work: vec.Vec<u32>,
+}
+
+// Whether `x` (not the entry) is dirty. A block `y` lies on such a path exactly when it is reachable
+// and reaches `x` over at least one edge without entering `idom(x)`: every reachable block that
+// reaches `x` around `idom(x)` is entered from `idom(x)`, as `idom(x)` dominates `x`. `x` itself
+// counts when such a path returns to it.
+fn dirty_into(g: &cfg.Cfg, has_write: &[bool], cs: &mut CleanRoots, x: usize) -> bool {
+    let st = cs.dirty.as_slice()[x];
+    if st != 0 { return st == 2; }
+    let d = g.idom.as_slice()[x];
+    let tag = x as% u32;
+    cs.work.clear();
+    let mut found = false;
+    let mut y = x;
+    loop {
+        let ps = g.preds(y);
+        for pi in 0..ps.len() {
+            let p = ps[pi];
+            if p == d || !g.reach.as_slice()[p as usize] || cs.seen.as_slice()[p as usize] == tag { continue; }
+            cs.seen.as_mut_slice()[p as usize] = tag;
+            cs.work.push(p);
+        }
+        if cs.work.len() == 0 { break; }
+        y = cs.work.as_slice()[cs.work.len() - 1] as usize;
+        cs.work.truncate(cs.work.len() - 1);
+        if has_write[y] {
+            found = true;
+            break;
+        }
+    }
+    cs.dirty.as_mut_slice()[x] = if found then 2u8 else 1u8;
+    return found;
+}
+
+// The clean root of reachable block `b`: the highest block `a` on `b`'s dominator chain such that no
+// path from the end of `a` to the start of `b` that does not pass `a` again holds a write. Such a
+// path visits every block of the chain between them, so `a` is `b` when `b` is dirty, else
+// `idom(b)` when that block writes, else the clean root of `idom(b)`. Every block from `a` down to
+// `b`'s parent has the property too, so a load after the last write of any of them still holds its
+// value at the start of `b`.
+fn clean_root_of(g: &cfg.Cfg, has_write: &[bool], cs: &mut CleanRoots, b: usize) -> u32 {
+    let mut x = b;
+    let mut ans = NONE;
+    loop {
+        let r = cs.root.as_slice()[x];
+        if r != NONE {
+            ans = r;
+            break;
+        }
+        if x == 0 || dirty_into(g, has_write, cs, x) {
+            ans = x as% u32;
+            break;
+        }
+        let d = g.idom.as_slice()[x] as usize;
+        if has_write[d] {
+            ans = d as% u32;
+            break;
+        }
+        x = d;
+    }
+    let mut y = b;
+    loop {
+        cs.root.as_mut_slice()[y] = ans;
+        if y == x { break; }
+        y = g.idom.as_slice()[y] as usize;
+    }
+    return ans;
+}
+
 fn ensure_reload(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, rl: &mut ReloadInfo) {
     if rl.ready { return; }
     rl.ready = true;
@@ -1239,123 +1316,12 @@ fn ensure_reload(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, rl: &m
         }
     }
 
-    let scc = scc_condense.condense(g.nb, g.succ_off.as_slice(), g.succ.as_slice());
-    let nscc = scc.scc_count();
-    let mut scc_has_write = col.filled(nscc, false);
-    let mut scc_rpo_cnt = col.filled(nscc, 0u32);
-    for s in 0..nscc {
-        let lo = scc.scc_start.as_slice()[s] as usize;
-        let hi = scc.scc_start.as_slice()[s + 1] as usize;
-        scc_rpo_cnt.as_mut_slice()[s] = (hi - lo) as% u32;
-        for idx in lo..hi {
-            let u = scc.scc_nodes.as_slice()[idx] as usize;
-            if u < g.nb && blk_has_write.as_slice()[u] {
-                scc_has_write.as_mut_slice()[s] = true;
-                break;
-            }
-        }
-    }
-    let scc_rpo_off = scan.offsets(scc_rpo_cnt.as_slice());
-    let mut scc_rpo_fill = vec.Vec::<u32>.with_capacity(nscc);
-    scc_rpo_fill.extend_from_slice(&scc_rpo_off.as_slice()[0..nscc]);
-    let mut scc_rpo = col.filled(g.nb, 0u32);
-    for ri in 0..g.rpo.len() {
-        let b = g.rpo.as_slice()[ri];
-        if (b as usize) >= g.nb { continue; }
-        let s = scc.scc_of.as_slice()[b as usize] as usize;
-        let at = scc_rpo_fill.as_slice()[s] as usize;
-        scc_rpo.as_mut_slice()[at] = b;
-        scc_rpo_fill.as_mut_slice()[s] = (at + 1) as% u32;
-    }
-
-    let mut clean_root = col.iota(g.nb);
-    let mut s_rev = nscc;
-    while s_rev > 0 {
-        s_rev = s_rev - 1;
-        let s = s_rev;
-        let lo = scc.scc_start.as_slice()[s] as usize;
-        let hi = scc.scc_start.as_slice()[s + 1] as usize;
-        if lo >= hi { continue; }
-        let first_u = scc.scc_nodes.as_slice()[lo] as usize;
-        if !g.reach.as_slice()[first_u] { continue; }
-        if scc.is_cycle.as_slice()[s] && scc_has_write.as_slice()[s] {
-            for idx in lo..hi {
-                let u = scc.scc_nodes.as_slice()[idx];
-                clean_root.as_mut_slice()[u as usize] = u;
-            }
-            continue;
-        }
-        if hi - lo == 1 {
-            let b = first_u;
-            if b == 0 {
-                clean_root.as_mut_slice()[0] = 0;
-                continue;
-            }
-            let d = g.idom.as_slice()[b] as usize;
-            let sd = scc.scc_of.as_slice()[d] as usize;
-            let mut ok = !(scc.is_cycle.as_slice()[sd] && scc_has_write.as_slice()[sd]);
-            if ok {
-                let ps = g.preds(b);
-                for pi in 0..ps.len() {
-                    let p = ps[pi] as usize;
-                    if p == b || p == d { continue; }
-                    if blk_has_write.as_slice()[p] || !g.dominates(clean_root.as_slice()[p] as usize, d) {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-            let cr_d = clean_root.as_slice()[d];
-            clean_root.as_mut_slice()[b] = if !ok then b as% u32 else if blk_has_write.as_slice()[d] then d as% u32 else cr_d;
-            continue;
-        }
-        let s0 = scc.scc_of.as_slice()[0] as usize;
-        if s0 == s {
-            for idx in lo..hi {
-                clean_root.as_mut_slice()[scc.scc_nodes.as_slice()[idx] as usize] = 0;
-            }
-            continue;
-        }
-        let mut d_out = NONE as usize;
-        for idx in lo..hi {
-            let u = scc.scc_nodes.as_slice()[idx] as usize;
-            let du = g.idom.as_slice()[u] as usize;
-            if (scc.scc_of.as_slice()[du] as usize) != s {
-                d_out = du;
-                break;
-            }
-        }
-        let sd = scc.scc_of.as_slice()[d_out] as usize;
-        let mut ext_clean = !(scc.is_cycle.as_slice()[sd] && scc_has_write.as_slice()[sd]);
-        if ext_clean {
-            for idx in lo..hi {
-                let u = scc.scc_nodes.as_slice()[idx] as usize;
-                let ps = g.preds(u);
-                for pi in 0..ps.len() {
-                    let p = ps[pi] as usize;
-                    if (scc.scc_of.as_slice()[p] as usize) == s || p == d_out { continue; }
-                    if blk_has_write.as_slice()[p] || !g.dominates(clean_root.as_slice()[p] as usize, d_out) {
-                        ext_clean = false;
-                        break;
-                    }
-                }
-                if !ext_clean { break; }
-            }
-        }
-        let rlo = scc_rpo_off.as_slice()[s] as usize;
-        let rhi = scc_rpo_fill.as_slice()[s] as usize;
-        for ri in rlo..rhi {
-            let b = scc_rpo.as_slice()[ri] as usize;
-            let d = g.idom.as_slice()[b] as usize;
-            if (scc.scc_of.as_slice()[d] as usize) == s {
-                let cr_d = clean_root.as_slice()[d];
-                clean_root.as_mut_slice()[b] = cr_d;
-            } else {
-                let cr_d = clean_root.as_slice()[d_out];
-                clean_root.as_mut_slice()[b] = if !ext_clean then b as% u32 else if blk_has_write.as_slice()[d_out] then d_out as% u32 else cr_d;
-            }
-        }
-    }
+    let mut cs = CleanRoots.{
+        root: col.filled(g.nb, NONE),
+        dirty: col.filled(g.nb, 0u8),
+        seen: col.filled(g.nb, NONE),
+        work: vec.Vec::<u32>.new(),
+    };
 
     let mut blk_ld_cnt = col.filled(g.nb, 0u32);
     let mut act_tot: usize = 0;
@@ -1419,9 +1385,7 @@ fn ensure_reload(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, rl: &m
             let llo = blk_load_off.as_slice()[bb] as usize;
             let lhi = blk_load_off.as_slice()[bb + 1] as usize;
             if llo < lhi {
-                let sbb = scc.scc_of.as_slice()[bb] as usize;
-                let in_write_cyc = scc.is_cycle.as_slice()[sbb] && scc_has_write.as_slice()[sbb];
-                let cr_bb = clean_root.as_slice()[bb] as usize;
+                let cr_bb = clean_root_of(g, blk_has_write.as_slice(), &mut cs, bb) as usize;
                 let tin_cr = g.tin.as_slice()[cr_bb];
                 let bb_last_w = blk_last_write.as_slice()[bb];
                 for p in llo..lhi {
@@ -1434,7 +1398,7 @@ fn ensure_reload(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, rl: &m
                         exit_first.as_mut_slice()[ag] = NONE;
                         let mut ba = NONE;
                         let sl = stk_len.as_slice()[ag] as usize;
-                        if !in_write_cyc && cr_bb != bb && sl > 0 {
+                        if cr_bb != bb && sl > 0 {
                             let so = stk_off.as_slice()[ag] as usize;
                             let lo_i = search.lower_bound(&tins.as_slice()[so..so + sl], tin_cr);
                             if lo_i < sl {
@@ -1444,24 +1408,22 @@ fn ensure_reload(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, rl: &m
                         best_anc.as_mut_slice()[ag] = ba;
                         bb_touched.push(ag as% u32);
                     }
-                    if !in_write_cyc {
-                        let ep = write_prefix.as_slice()[l2 as usize];
-                        let mut ans = NONE;
-                        if ep == 0 {
-                            ans = best_anc.as_slice()[ag];
-                        }
-                        if same_ep.as_slice()[ag] == ep && same_first.as_slice()[ag] != NONE {
-                            let sf = same_first.as_slice()[ag];
-                            if ans == NONE || sf < ans { ans = sf; }
-                        }
-                        rl.reload_of.as_mut_slice()[l2 as usize] = ans;
-                        if same_ep.as_slice()[ag] != ep {
-                            same_ep.as_mut_slice()[ag] = ep;
-                            same_first.as_mut_slice()[ag] = l2;
-                        }
-                        if exit_first.as_slice()[ag] == NONE && (bb_last_w == NONE || l2 > bb_last_w) {
-                            exit_first.as_mut_slice()[ag] = l2;
-                        }
+                    let ep = write_prefix.as_slice()[l2 as usize];
+                    let mut ans = NONE;
+                    if ep == 0 {
+                        ans = best_anc.as_slice()[ag];
+                    }
+                    if same_ep.as_slice()[ag] == ep && same_first.as_slice()[ag] != NONE {
+                        let sf = same_first.as_slice()[ag];
+                        if ans == NONE || sf < ans { ans = sf; }
+                    }
+                    rl.reload_of.as_mut_slice()[l2 as usize] = ans;
+                    if same_ep.as_slice()[ag] != ep {
+                        same_ep.as_mut_slice()[ag] = ep;
+                        same_first.as_mut_slice()[ag] = l2;
+                    }
+                    if exit_first.as_slice()[ag] == NONE && (bb_last_w == NONE || l2 > bb_last_w) {
+                        exit_first.as_mut_slice()[ag] = l2;
                     }
                 }
                 let tin_bb = g.tin.as_slice()[bb];
@@ -1509,8 +1471,8 @@ fn ensure_reload(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, rl: &m
 }
 
 // `t` with its node, the value of an int `load`, replaced by the value of an earlier `load` of the
-// same plain address that dominates it with no possible write on any path between: both reads
-// see one value.
+// same plain address that dominates it with no possible write on any path from the earlier load
+// to it that does not pass the earlier load again: both reads see one value.
 fn reload_term(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, rl: &mut ReloadInfo, t: bfacts_fold.Term) -> bfacts_fold.Term {
     let (nk, v, _) = bfacts_fold.node_of(t.node);
     if nk != witness.ND_VAL || (v as usize) >= bm.nv { return t; }

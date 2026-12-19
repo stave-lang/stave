@@ -1509,9 +1509,15 @@ fn depth_reload_ir(depth: usize) -> vec.Vec<u8> {
     return b;
 }
 
-fn same_blk_cyc_body(mid_write: bool) -> vec.Vec<u8> {
+// Two reads of `s.n` in one block of a loop; `between` stores the length between them, `mid_write`
+// stores it on the way back to the block.
+fn same_blk_cyc_body(between: bool, mid_write: bool) -> vec.Vec<u8> {
     let mut b = vec.Vec::<u8>.new();
-    bytes.push_str(&mut b, "fn @0 app.f(t8, t0, t0, t2) -> t1 {\nb0(%0: t8, %1: t0, %2: t0, %3: t2):\n  %4 = slot t11\n  %5 = make t9 %0 %1\n  store () %4 %5\n  %6 = cast t10 %4\n  br b1()\nb1():\n  %7 = addr.field t12 %6 1\n  %8 = load t0 %7\n  %9 = addr.field t12 %6 1\n  %10 = load t0 %9\n  %11 = lt t2 %2 %8\n  cbr %11 b2() b3()\nb2():\n");
+    bytes.push_str(&mut b, "fn @0 app.f(t8, t0, t0, t2) -> t1 {\nb0(%0: t8, %1: t0, %2: t0, %3: t2):\n  %4 = slot t11\n  %5 = make t9 %0 %1\n  store () %4 %5\n  %6 = cast t10 %4\n  br b1()\nb1():\n  %7 = addr.field t12 %6 1\n  %8 = load t0 %7\n");
+    if between {
+        bytes.push_str(&mut b, "  %18 = addr.field t16 %4 1\n  store () %18 %2\n");
+    }
+    bytes.push_str(&mut b, "  %9 = addr.field t12 %6 1\n  %10 = load t0 %9\n  %11 = lt t2 %2 %8\n  cbr %11 b2() b3()\nb2():\n");
     if mid_write {
         bytes.push_str(&mut b, "  %12 = addr.field t16 %4 1\n  store () %12 %2\n");
     }
@@ -1553,8 +1559,9 @@ test fn opt_level_reload_scc_non_rpo_and_depth_limit() {
     ]);
     debug.assert(more_unguarded(non_rpo.as_slice(), true) == 0, "dominating block with higher qi reloads in dominated block");
 
-    debug.assert(more_unguarded(same_blk_cyc_body(false).as_slice(), true) == 0, "same-block loads inside write-free SCC can reload");
-    debug.assert(more_unguarded(same_blk_cyc_body(true).as_slice(), true) == 1, "same-block loads inside write-containing SCC cannot reload");
+    debug.assert(more_unguarded(same_blk_cyc_body(false, false).as_slice(), true) == 0, "same-block loads inside a write-free loop reload");
+    debug.assert(more_unguarded(same_blk_cyc_body(false, true).as_slice(), true) == 0, "a write on the way back enters the block above both loads");
+    debug.assert(more_unguarded(same_blk_cyc_body(true, false).as_slice(), true) == 1, "a store between the two loads of one block");
 
     // 6 nested layers + 1 field hop = 7 addr.field hops (passes DEPTH=8), 7 + 1 = 8 hops (fails DEPTH=8).
     let d7 = depth_reload_ir(6);
@@ -1568,4 +1575,53 @@ test fn opt_level_reload_scc_non_rpo_and_depth_limit() {
     debug.assert(ld8.ok(), "depth 8 loads");
     let cl8 = claims_of(&ld8.m);
     debug.assert(baudit.audit_module(&ld8.m, &cl8).1.inst.len() == 1, "8 addr.field hops exceeds DEPTH=8");
+}
+
+// A loop over `i < k` whose body writes `pre`, reads `s.n` (`l1`), tests `i < s.n`, and on the true
+// edge runs `mid`, reads `s.n` again (`l2`) for the slice it indexes, then `last`. With `arm` the
+// true edge first splits into two arms, the first running `arm`, that join before `l2`.
+fn loop_reload_body(pre: &str, arm: &str, mid: &str, last: &str, split: bool) -> vec.Vec<u8> {
+    let mut b = vec.Vec::<u8>.new();
+    bytes.push_str(&mut b, "fn @0 app.f(t8, t0, t0, t2) -> t1 {\nb0(%0: t8, %1: t0, %2: t0, %3: t2):\n  %4 = slot t11\n  %5 = make t9 %0 %1\n  store () %4 %5\n  %6 = cast t10 %4\n  br b1(0, 0)\nb1(%7: t0, %8: t1):\n  %9 = lt t2 %7 %2\n  cbr %9 b2() b5()\nb2():\n");
+    bytes.push_str(&mut b, pre);
+    bytes.push_str(&mut b, "  %10 = addr.field t12 %6 1\n  %11 = load t0 %10\n  %12 = lt t2 %7 %11\n  cbr %12 b3() b4(0)\nb3():\n");
+    if split {
+        bytes.push_str(&mut b, "  cbr %3 b6() b7()\nb6():\n");
+        bytes.push_str(&mut b, arm);
+        bytes.push_str(&mut b, "  br b8()\nb7():\n  br b8()\nb8():\n");
+    }
+    bytes.push_str(&mut b, mid);
+    bytes.push_str(&mut b, "  %13 = addr.field t12 %6 1\n  %14 = load t0 %13\n  %15 = slice.make t7 %0 %14\n  %16 = slice.ptr t8 %15\n  %17 = addr.elem t5 %16 %7\n  %18 = load t1 %17\n");
+    bytes.push_str(&mut b, last);
+    bytes.push_str(&mut b, "  br b4(%18)\nb4(%19: t1):\n  %20 = add.wrap t1 %8 %19\n  %21 = add.wrap t0 %7 1\n  br b1(%21, %20)\nb5():\n  ret %8\n}\nfn @1 app.g() {\nb0():\n  ret\n}\n");
+    return b;
+}
+
+// An outer loop that stores `s.n` and then reads it (`l1`) before an inner loop over `j < s.n`
+// whose body reads `s.n` again (`l2`) for the slice it indexes, then runs `inner`.
+fn nested_reload_body(inner: &str) -> vec.Vec<u8> {
+    let mut b = vec.Vec::<u8>.new();
+    bytes.push_str(&mut b, "fn @0 app.f(t8, t0, t0) -> t1 {\nb0(%0: t8, %1: t0, %2: t0):\n  %3 = slot t11\n  %4 = make t9 %0 %1\n  store () %3 %4\n  %5 = cast t10 %3\n  br b1(0, 0)\nb1(%6: t0, %7: t1):\n  %8 = lt t2 %6 %2\n  cbr %8 b2() b6()\nb2():\n  %9 = addr.field t16 %3 1\n  store () %9 %1\n  %10 = addr.field t12 %5 1\n  %11 = load t0 %10\n  br b3(0, %7)\nb3(%12: t0, %13: t1):\n  %14 = lt t2 %12 %11\n  cbr %14 b4() b5()\nb4():\n  %15 = addr.field t12 %5 1\n  %16 = load t0 %15\n  %17 = slice.make t7 %0 %16\n  %18 = slice.ptr t8 %17\n  %19 = addr.elem t5 %18 %12\n  %20 = load t1 %19\n  %21 = add.wrap t1 %13 %20\n  %22 = add.wrap t0 %12 1\n");
+    bytes.push_str(&mut b, inner);
+    bytes.push_str(&mut b, "  br b3(%22, %21)\nb5():\n  %23 = add.wrap t0 %6 1\n  br b1(%23, %13)\nb6():\n  ret %7\n}\nfn @1 app.g() {\nb0():\n  ret\n}\n");
+    return b;
+}
+
+test fn opt_level_reload_in_a_loop_with_writes() {
+    let st = "  %30 = addr.field t16 %4 1\n  store () %30 %7\n";
+    let call = "  call () @1\n";
+    debug.assert(more_unguarded(loop_reload_body("", "", "", "", false).as_slice(), true) == 0, "a write-free loop");
+    debug.assert(more_unguarded(loop_reload_body(st, "", "", "", false).as_slice(), true) == 0, "a store to the length before the first read of the iteration");
+    debug.assert(more_unguarded(loop_reload_body(call, "", "", "", false).as_slice(), true) == 0, "a call before the first read of the iteration");
+    debug.assert(more_unguarded(loop_reload_body("", "", "", st, false).as_slice(), true) == 0, "a store after the access returns only through the first read");
+    debug.assert(more_unguarded(loop_reload_body(st, "", "", call, true).as_slice(), true) == 0, "writes before and after, arms without one");
+    debug.assert(more_unguarded(loop_reload_body("", "", st, "", false).as_slice(), true) == 1, "a store to the length between the reads");
+    debug.assert(more_unguarded(loop_reload_body("", "", call, "", false).as_slice(), true) == 1, "a call between the reads");
+    let st_arm = "  %31 = addr.field t16 %4 1\n  store () %31 %7\n";
+    debug.assert(more_unguarded(loop_reload_body(st, st_arm, "", "", true).as_slice(), true) == 1, "a store in one arm between the reads");
+    debug.assert(more_unguarded(loop_reload_body("", call, "", "", true).as_slice(), true) == 1, "a call in one arm between the reads");
+    let st2 = "  %30 = addr.field t16 %3 1\n  store () %30 %12\n";
+    debug.assert(more_unguarded(nested_reload_body("").as_slice(), true) == 0, "an outer loop writes before the read above a write-free inner loop");
+    debug.assert(more_unguarded(nested_reload_body(st2).as_slice(), true) == 1, "an inner store reaches the inner reread over the inner back edge");
+    debug.assert(more_unguarded(nested_reload_body("  call () @1\n").as_slice(), true) == 1, "an inner call reaches the inner reread over the inner back edge");
 }

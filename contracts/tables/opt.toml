@@ -10,7 +10,8 @@
 #
 # [limits] (names as in opt-passes.md "Constants"):
 #   threshold       T: the largest closed size of a callee that is inlined
-#   threshold_loop  T_LOOP: the same at a call in a loop (loop depth at least 1)
+#   loop_scale      LOOP_SCALE: a call in a loop (loop depth at least 1) takes callees up to
+#                   threshold * loop_scale
 #   cap             CAP: the closed size up to which a caller still grows
 #   call_saved      W_CALL: the weight an inlined call removes
 #   slot_callee     SLOT_CALLEE: the most closed slot bytes of a callee that is inlined
@@ -32,7 +33,7 @@
 
 [limits]
 threshold = 32
-threshold_loop = 64
+loop_scale = 2
 cap = 2000
 call_saved = 3
 slot_callee = 64

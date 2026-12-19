@@ -79,7 +79,7 @@ phase module and the output may hold one.
 | Name | Table key | Value | Meaning |
 |---|---|---|---|
 | `T` | `limits.threshold` | 32 | largest closed size `S` of an inlined callee |
-| `T_LOOP` | `limits.threshold_loop` | 64 | the same for a row whose block is in a loop (F10) |
+| `LOOP_SCALE` | `limits.loop_scale` | 2 | a row whose block is in a loop (F10) takes `S(g) <= T_LOOP = T * LOOP_SCALE` |
 | `CAP` | `limits.cap` | 2000 | the closed size up to which a caller still grows |
 | `W_CALL` | `limits.call_saved` | 3 | the weight an inlined call removes |
 | `SLOT_CALLEE` | `limits.slot_callee` | 64 | largest closed slot bytes `SB` of an inlined callee |
@@ -90,14 +90,15 @@ phase module and the output may hold one.
 | inlined known items | `inline` column of `known.toml` | `SetUserSite` (`runtime.panic.set_user_site`) | rule F8 |
 
 Op weights: `slot` 0; `call`, `call.ind` 3; `intrinsic.*` 2; every other op 1. The weights,
-`T`, `T_LOOP`, `CAP`, and the slot limits are tunable data: changing them changes no rule, within
-K3. `T_LOOP` below `T` adds nothing: a row in a loop is held to the larger of the two.
+`T`, `LOOP_SCALE`, `CAP`, and the slot limits are tunable data: changing them changes no rule,
+within K3. `T_LOOP` (saturating product) is never below `T`, and `T = 0` inlines nothing in a loop
+either.
 
 A limit override `NAME=N` (`stage1 ir opt --limit`, a golden's `limits` file) names a key of
-`[limits]` (`threshold`, `threshold_loop`, `cap`, `call_saved`, `slot_callee`, `slot_caller`,
-`rounds`) and gives a decimal integer `N` without sign. The ranges: `threshold`, `threshold_loop`,
-`cap`, `slot_callee`, `slot_caller` `N >= 0`; `call_saved` `0 <= N <= w(call)` (K3); `rounds`
-`N >= 1`. An unknown `NAME` or an `N` outside its range is an error, never replaced by the
+`[limits]` (`threshold`, `loop_scale`, `cap`, `call_saved`, `slot_callee`, `slot_caller`,
+`rounds`) and gives a decimal integer `N` without sign. The ranges: `threshold`, `cap`,
+`slot_callee`, `slot_caller` `N >= 0`; `call_saved` `0 <= N <= w(call)` (K3); `loop_scale`,
+`rounds` `N >= 1`. An unknown `NAME` or an `N` outside its range is an error, never replaced by the
 table's value.
 
 **K2.** An op row's `removable`: `yes`; `no`; `float` (yes iff the result type is a float type);
@@ -172,25 +173,21 @@ a panic report entry, which is never marked `inline`, so it fails `noret` or `kn
 [N: pointwise.]
 
 **F10. `loop(f, b)`**: block `b` of `f` has loop depth (B7) at least 1. Only rows whose callee
-has `T < S(g) <= T_LOOP` and not `LP(g)` (D1) read it. [F: as B7.]
-
-**F11. `looped0(f)`**: the depth-first search of B7 on `f`'s body finds a back edge. [F: as B7.]
+has `T < S(g) <= T_LOOP` read it. [F: as B7.]
 
 **D1. Closed size and slots.** For a fn `f` with a body, with `A(f)` its accepted rows (D4):
 
     S(f)  = size0(f) + sum over (f, b, k, g) in A(f) of (S(g) - W_CALL)
     SB(f) = slot0(f) + sum over (f, b, k, g) in A(f) of SB(g)
-    LP(f) = looped0(f) or LP(g) for some (f, b, k, g) in A(f)
 
-`SB(f)` is the slot bytes of the expanded body `F(f)` of rule X1, `LP(f)` whether it has a loop.
-`S(f)` is its weight when `W_CALL` equals `w(call)` (with K3's `w(br) = w(ret)`); under K3 it is
-never negative. All three are defined by recursion on `level`: an accepted callee lies in a lower
-level (D5). [N: sums and a disjunction over a well-founded recursion.]
+`SB(f)` is the slot bytes of the expanded body `F(f)` of rule X1. `S(f)` is its weight when
+`W_CALL` equals `w(call)` (with K3's `w(br) = w(ret)`); under K3 it is never negative. Both are
+defined by recursion on `level`: an accepted callee lies in a lower level (D5). [N: sums over a
+well-founded recursion.]
 
 **D2. Candidates** of `f`: its rows that pass F8 and F9 and whose callee has `S(g) <= T`, or
-`S(g) <= T_LOOP` with `loop(f, b)` and not `LP(g)`, and `SB(g) <= SLOT_CALLEE`. A call in a loop
-runs once per iteration, and the registers it clobbers hold no value live across it; a callee
-with a loop of its own spreads its call over its iterations.
+`S(g) <= T_LOOP` with `loop(f, b)`, and `SB(g) <= SLOT_CALLEE`. A call in a loop runs once per
+iteration, and the registers it clobbers hold no value live across it.
 
 **D3. Order.** Candidates sort by the key `(S(g), b, k)` ascending. The key is total: `(b, k)`
 names one instruction of `f`. [A.]
@@ -209,7 +206,7 @@ cyclic component decide like other callers; their callees inside the component f
 
 **D6. Verdict** of a row: the name of the first test it fails, in the order `nobody`, `noret`,
 `cyclic`, `altstack` (caller), `symbol`, `known`, `indirect`, `gpu`, `features`, `cold`, then
-**`size`** (`S(g) > T`, unless `S(g) <= T_LOOP`, `loop(f, b)`, and not `LP(g)`), **`slots`**
+**`size`** (`S(g) > T`, unless `S(g) <= T_LOOP` and `loop(f, b)`), **`slots`**
 (`SB(g) > SLOT_CALLEE`), **`budget`** (a candidate D4 does not accept); else **`inline`**. [N: the
 first failing test of a fixed list.]
 

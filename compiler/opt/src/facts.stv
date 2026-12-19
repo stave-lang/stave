@@ -1,4 +1,4 @@
-// The facts of the inlining decision (contracts/opt-passes.md F1-F11): tables over the round's
+// The facts of the inlining decision (contracts/opt-passes.md F1-F10): tables over the round's
 // canonical input module, each computed once. The decision and the `inline` dump read these
 // tables, never the bodies again; F10 is computed per fn, for the fns whose rows need it.
 //
@@ -12,8 +12,7 @@
 //   connected components (Tarjan): a component is complete only after every component it has an
 //   edge to, so its level is final when the component is found.
 // - E (F8) per fn: the first callee test it fails. L (F9) per row: the first caller test.
-// - F10 `in_loop` per row of one fn: its block's loop depth (B7) is at least 1. F11 `looped`
-//   per fn: its body has a back edge.
+// - F10 `in_loop` per row of one fn: its block's loop depth (B7) is at least 1.
 //
 // A verdict is a `V_*` code; the codes ascend in the test order of D6, so the first test a row
 // fails is the smallest failing code of E and L.
@@ -66,8 +65,6 @@ pub struct Facts {
     pub slot0: vec.Vec<u64>,
     // F4 per block
     pub ret: vec.Vec<bool>,
-    // F11 per fn: its body has a loop (false without a body)
-    pub looped: vec.Vec<bool>,
     // F5: the callees of fn f are `g_to[g_off[f]..g_off[f + 1]]`
     pub g_off: vec.Vec<u32>,
     pub g_to: vec.Vec<u32>,
@@ -209,7 +206,6 @@ pub fn build(m: &model.Module) -> Facts {
         size0: vec.Vec::<u64>.with_capacity(nf),
         slot0: vec.Vec::<u64>.with_capacity(nf),
         ret: vec.Vec::<bool>.new(),
-        looped: vec.Vec::<bool>.new(),
         g_off: vec.Vec::<u32>.new(),
         g_to: vec.Vec::<u32>.new(),
         cyc: vec.Vec::<bool>.new(),
@@ -219,7 +215,6 @@ pub fn build(m: &model.Module) -> Facts {
     };
     let sc = fx.scan(m);
     fx.ret = ret_blocks(m);
-    fx.looped = looped_bodies(m);
     fx.graph();
     fx.components();
     fx.callee_tests(m, &sc);
@@ -431,36 +426,6 @@ pub fn in_loop(m: &model.Module, fx: &Facts, f: usize) -> vec.Vec<bool> {
     let mut o = vec.Vec::<bool>.with_capacity(hi - lo);
     for r in lo..hi {
         o.push(g.depth.as_slice()[fx.site_b.as_slice()[r] as usize] > 0);
-    }
-    return o;
-}
-
-// F11: per fn, whether a depth-first search of its body from b0 meets a back edge (B7).
-fn looped_bodies(m: &model.Module) -> vec.Vec<bool> {
-    let mut o = vec.Vec::<bool>.with_capacity(m.fns());
-    let mut off = vec.Vec::<u32>.new();
-    let mut succ = vec.Vec::<u32>.new();
-    let mut post = vec.Vec::<u32>.new();
-    let mut back_from = vec.Vec::<u32>.new();
-    let mut back_to = vec.Vec::<u32>.new();
-    for f in 0..m.fns() {
-        let blo = m.fn_blk_lo.as_slice()[f] as usize;
-        let nb = m.fn_blk_n.as_slice()[f] as usize;
-        off.clear();
-        succ.clear();
-        for b in blo..blo + nb {
-            off.push(col.ids(succ.len()));
-            let tlo = m.blk_tgt_lo.as_slice()[b] as usize;
-            for t in tlo..tlo + m.blk_tgt_n.as_slice()[b] as usize {
-                succ.push(m.tgt_blk.as_slice()[t]);
-            }
-        }
-        off.push(col.ids(succ.len()));
-        post.clear();
-        back_from.clear();
-        back_to.clear();
-        cfg.dfs_post(off.as_slice(), succ.as_slice(), nb, &mut post, &mut back_from, &mut back_to);
-        o.push(back_from.len() > 0);
     }
     return o;
 }
