@@ -168,16 +168,6 @@ fn in_order(hay: &[u8], first: &str, second: &str) -> bool {
     return find_at(hay, second, p + mem.str_bytes(first).len()) < hay.len();
 }
 
-fn count_str(hay: &[u8], needle: &str) -> usize {
-    let n = mem.str_bytes(needle);
-    if n.len() == 0 || n.len() > hay.len() { return 0; }
-    let mut c: usize = 0;
-    for i in 0..hay.len() - n.len() + 1 {
-        if hay[i..i + n.len()].eq(n) { c = c + 1; }
-    }
-    return c;
-}
-
 fn fn_slice(ir_txt: &[u8], header: &str) -> &[u8] from ir_txt {
     let s = find_at(ir_txt, header, 0);
     debug.assert(s < ir_txt.len(), "found fn header in IR text");
@@ -297,7 +287,7 @@ test fn match_switch_duplicates_consts_wide_ints_and_ranges() {
     let src = "import consts;\n\nenum Sw { A(bool), B }\n\nfn sw(x: i32, c: bool) -> i32 {\n    return match x {\n        consts.K_NEG if c => 10,\n        -5 => 999,\n        consts.K_ZERO => 20,\n        1 | 2 => 30,\n        _ => 40,\n    };\n}\n\nfn sw_interleaved(s: Sw) -> i32 {\n    return match s {\n        Sw.A(true) => 10,\n        Sw.B => 20,\n        Sw.A(false) => 30,\n    };\n}\n\nfn sw_wide(x: u64, y: i64) -> i32 {\n    let a = match x {\n        0x8000_0000_0000_0005u64 => 7i32,\n        _ => 0i32,\n    };\n    let b = match y {\n        -9223372036854775808i64 => 3i32,\n        _ => 0i32,\n    };\n    return a + b;\n}\n\nfn rng(c: char, n: i32) -> i32 {\n    let a = match c {\n        'a'..='f' => 1i32,\n        consts.K_CH => 2i32,\n        _ => 3i32,\n    };\n    let b = match n {\n        -10..0 => 100i32,\n        0..=5 => 200i32,\n        _ => 300i32,\n    };\n    let k = match true {\n        false => 0i32,\n        true => 7i32,\n    };\n    let k2 = match 3i32 {\n        3 => 8i32,\n        _ => 0i32,\n    };\n    return a + b + k + k2;\n}\n\nfn main() -> i32 {\n    return sw(-5, true) + sw_interleaved(Sw.A(false)) + sw_wide(0u64, 0i64) + rng('c', -1);\n}\n";
     let (_, _, _, txt) = compile_prog_mod(src, "consts", csrc);
     let sw_ir = fn_slice(txt.as_slice(), " main.sw(");
-    debug.assert(test_kit.has(sw_ir, "switch ") && count_str(sw_ir, "-5:b") == 1, "switch deduplicates repeated -5 case");
+    debug.assert(test_kit.has(sw_ir, "switch ") && test_kit.count(sw_ir, "-5:b") == 1, "switch deduplicates repeated -5 case");
     debug.assert(test_kit.has(sw_ir, "(10)") && test_kit.has(sw_ir, "(999)"), "first -5 arm enters guard and falls back to second -5 arm");
 
     let swi_ir = fn_slice(txt.as_slice(), " main.sw_interleaved(");
@@ -425,7 +415,7 @@ test fn match_guards_or_patterns_and_shape_empty() {
     debug.assert(in_order(te_ir, "b1():\n  br b2()\nb2():\n  cbr %1 b3() b4()\nb3():\n  store () ", "br b8(5)") && in_order(te_ir, "b5():\n  store () ", "br b8(7)"), "Option.None arm clears temporary scrutinee drop flag in bb after guard cbr via shape_empty");
 
     let tdi_ir = fn_slice(txt.as_slice(), " main.temp_drop_impl(");
-    debug.assert(test_kit.has(tdi_ir, "b3():\n  br b8(%7)") && count_str(tdi_ir, "store () ") == 7, "Drop impl struct matched by Copy field does not clear temporary drop flag");
+    debug.assert(test_kit.has(tdi_ir, "b3():\n  br b8(%7)") && test_kit.count(tdi_ir, "store () ") == 7, "Drop impl struct matched by Copy field does not clear temporary drop flag");
 
     // Drive `F_MATCH` directly on `unguarded_mixed_or` before `end_temps` so `lo.st(temp_l)`
     // directly observes `merge_states` (`EO.Empty` cleared it to GONE, `EO.HasD(_)` keeps FULL).
@@ -479,16 +469,16 @@ test fn for_loops_ranges_seqs_vec_h_rest_and_iterators() {
     debug.assert(test_kit.has(rng_ir, " = lt ") && test_kit.has(rng_ir, " = le ") && test_kit.has(rng_ir, " = get "), "exclusive and inclusive value ranges lower cleanly");
 
     let seq_ir = fn_slice(txt.as_slice(), " main.sum_seqs(");
-    debug.assert(count_str(seq_ir, "slice.len ") >= 3 && count_str(seq_ir, "slice.make ") >= 2, "slice and Vec sequence loops read slice.len once in header");
+    debug.assert(test_kit.count(seq_ir, "slice.len ") >= 3 && test_kit.count(seq_ir, "slice.make ") >= 2, "slice and Vec sequence loops read slice.len once in header");
 
     let arr_ir = fn_slice(txt.as_slice(), " main.drop_array_early(");
     let p_aw = find_at(arr_ir, "add.wrap ", 0);
     let p_st = find_at(arr_ir, "store () ", p_aw);
     let p_cb = find_at(arr_ir, "check.bounds ", p_aw);
-    debug.assert(count_str(arr_ir, "add.wrap ") == 3 && p_st < p_cb && p_cb < find_at(arr_ir, " = add ", 0), "FK_ARRAY stores i + 1 into H_REST taken slot before element access and body");
+    debug.assert(test_kit.count(arr_ir, "add.wrap ") == 3 && p_st < p_cb && p_cb < find_at(arr_ir, " = add ", 0), "FK_ARRAY stores i + 1 into H_REST taken slot before element access and body");
 
     let it_ir = fn_slice(txt.as_slice(), " main.iter_both(");
-    debug.assert(count_str(it_ir, "enum.tag ") >= 2 && count_str(it_ir, "enum.get ") >= 2, "FK_ITER and FK_ITER_MUT test Option tag and extract payload");
+    debug.assert(test_kit.count(it_ir, "enum.tag ") >= 2 && test_kit.count(it_ir, "enum.get ") >= 2, "FK_ITER and FK_ITER_MUT test Option tag and extract payload");
 
     let ide_ir = fn_slice(txt.as_slice(), " main.iter_drop_elem(");
     debug.assert(test_kit.has(ide_ir, "call () @"), "iterator yielding Drop element owns and drops ignored element per iteration");

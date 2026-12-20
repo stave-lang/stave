@@ -30,16 +30,6 @@ const SOA: &str = "pub struct Soa<P> { n: usize }\n";
 const VEC_MOD: &str = "pub struct Vec<T: view> { ptr: *mut T, len: usize }\n";
 const STR_MOD: &str = "import std.vec;\npub struct String { bytes: vec.Vec<u8> }\n";
 
-fn messages(d: &diag.Diags) -> vec.Vec<u8> {
-    debug.assert(!d.bad.get(), "every diagnostic builds from its registry template");
-    let mut out = vec.Vec::<u8>.new();
-    for i in 0..d.len() {
-        d.message(i, &mut out);
-        out.push(10);
-    }
-    return out;
-}
-
 fn check_src(main_src: &str) -> (diag.Diags, vec.Vec<testgen.Domain>) {
     return check_two(main_src, "");
 }
@@ -331,7 +321,7 @@ test fn zst_scalars_and_slice_ranges() {
 test fn e0214_all_diagnostic_cases_and_edge_bounds() {
     let src = "import std.string;\nimport std.vec;\nstruct P { x: u32 }\nview struct V { s: &str }\nenum E { A, B }\nstruct Holder { e: E }\nstruct Outer { p: P, h: Holder }\nstruct WithVec { v: vec.Vec<u8> }\nstruct WithString { name: string.String }\nstruct Big { a: [u64; 5000] }\nconst MAX: usize = 8;\nstatic ST: usize = 4;\ntest fn str_param(s: &str) {}\ntest fn mut_slice(xs: &mut [u8]) {}\ntest fn nested_slice(xs: &[&[u8]]) requires(xs.len() <= 4) {}\ntest fn slice_in_tuple(t: (&[u8], u32)) {}\ntest fn ref_param(r: &u32) {}\ntest fn unbounded(xs: &[u8]) {}\ntest fn lower_only(xs: &[u8]) requires(xs.len() >= 2) {}\ntest fn neq_only(xs: &[u8]) requires(xs.len() != 3) {}\ntest fn float_suf(xs: &[u8]) requires(xs.len() <= 4f64) {}\ntest fn static_bound(xs: &[u8]) requires(xs.len() <= ST) {}\ntest fn huge_lit(xs: &[u8]) requires(xs.len() <= 170141183460469231731687303715884105728) {}\ntest fn too_long(xs: &[u32]) requires(xs.len() <= 5000) {}\ntest fn eq_too_long(xs: &[u32]) requires(xs.len() == 5000) {}\ntest fn zst_pair_long(xs: &[((), ())]) requires(xs.len() <= 3000) {}\ntest fn zst_arr_big(a: [(); 5000]) {}\ntest fn too_large(a: [u64; 5000]) {}\ntest fn returns(x: u32) -> u32 { return x; }\ntest fn view_param(v: V) {}\ntest fn enum_param(e: E) {}\ntest fn enum_field(o: Outer) {}\ntest fn vec_field(w: WithVec) {}\ntest fn string_field(w: WithString) {}\ntest fn vec_param(v: vec.Vec<u32>) {}\ntest fn struct_too_large(b: Big) {}\ntest fn f16_param(x: f16) {}\ntest fn generic_param<T>(x: T) {}\ntest fn bounded_ok(xs: &[u8], k: u32) requires((xs.len() <= MAX) && (16 >= k)) {}\ntest fn empty_high_ok(xs: &[u32]) requires(xs.len() >= 5000 && xs.len() <= 4999) {}\ntest fn neg_len_ok(xs: &[u32]) requires(xs.len() < 0) {}\nfn main() {}\n";
     let (d, doms) = check_src(src);
-    let m = messages(&d);
+    let m = test_kit.messages(&d);
     let ms = m.as_slice();
     debug.assert(doms.len() == 3, "three valid parameterized test fns");
     let mut n214: usize = 0;
@@ -360,13 +350,13 @@ test fn e0214_all_diagnostic_cases_and_edge_bounds() {
 
     let deep = "struct S0 { x: u8 }\nstruct S1 { a: S0, b: S0 }\nstruct S2 { a: S1, b: S1 }\nstruct S3 { a: S2, b: S2 }\nstruct S4 { a: S3, b: S3 }\nstruct S5 { a: S4, b: S4 }\nstruct S6 { a: S5, b: S5 }\nstruct S7 { a: S6, b: S6 }\nstruct S8 { a: S7, b: S7 }\nstruct S9 { a: S8, b: S8 }\nstruct S10 { a: S9, b: S9 }\nstruct S11 { a: S10, b: S10 }\nstruct S12 { a: S11, b: S11 }\nstruct S13 { a: S12, b: S12 }\ntest fn deep_slice(xs: &[S13]) requires(xs.len() <= 1) {}\nfn main() {}\n";
     let (dd, _) = check_src(deep);
-    let dm = messages(&dd);
+    let dm = test_kit.messages(&dd);
     debug.assert(dd.len() == 1 && test_kit.has(dm.as_slice(), "values of `&[S13]` are too large to generate (more than 4096 scalars)\n"), "deeply nested slice element caught by memoized cells");
 
     let geo = "pub struct Open { pub x: i32 }\npub struct Sealed { pub x: i32, y: i32 }\npub struct Outer { pub s: Sealed }\nstruct Hidden { pub z: i32 }\npub struct WrapHidden { pub h: Hidden }\n";
     let main_priv = "import geo;\ntest fn open(o: geo.Open) requires(o.x < 5) {}\ntest fn sealed(s: geo.Sealed) {}\ntest fn sealed_inside(o: geo.Outer) {}\ntest fn sealed_arr(a: [geo.Sealed; 2]) {}\ntest fn wrap_hidden(w: geo.WrapHidden) {}\nfn main() {}\n";
     let (dp, pdoms) = check_two(main_priv, geo);
-    let pm = messages(&dp);
+    let pm = test_kit.messages(&dp);
     let pms = pm.as_slice();
     debug.assert(pdoms.len() == 1 && dp.len() == 4, "1 valid open struct, 4 private errors");
     debug.assert(test_kit.has(pms, "the test runner cannot generate values of type `Sealed`: `y` is private to module `geo`\n"), "private field");
@@ -534,7 +524,7 @@ test fn e0214_field_fn_and_const_array_module_qualification() {
     let geo_src = "import a;\nimport b;\nimport c;\nimport inner;\npub struct HasFn { pub f: fn(inner.Open) }\npub struct HasComplexFn<const N: usize> { pub f: fn(a.A, &mut b.B) -> [c.C; N] without(alloc) }\npub struct HasArr<const N: usize> { pub f: [c.C; N] }\npub struct HasRetFn { pub f: fn(inner.Open) -> (fn(a.A) without(io)) needs(avx2) }\n";
     let main_src = "import a;\nimport b;\nimport c;\nimport geo;\nimport inner;\ntest fn t_has_fn(h: geo.HasFn) {}\ntest fn t_complex_fn<const N: usize>(h: geo.HasComplexFn<N>) {}\ntest fn t_const_arr<const N: usize>(h: geo.HasArr<N>) {}\ntest fn t_ret_fn(h: geo.HasRetFn) {}\nfn main() {}\n";
     let (d, doms) = check_mods(&["a", "b", "c", "geo", "inner", "main"], &[a_src, b_src, c_src, geo_src, inner_src, main_src]);
-    let m = messages(&d);
+    let m = test_kit.messages(&d);
     let ms = m.as_slice();
     debug.assert(doms.len() == 0 && count_e0214(&d) == 4, "all 4 E0214 field errors reported");
     debug.assert(test_kit.has(ms, "the test runner cannot generate values of type `HasFn`: it cannot generate field `f` of type `fn(inner.Open)`\n"), "fn param ADT qualified via ModuleNames");
@@ -544,6 +534,6 @@ test fn e0214_field_fn_and_const_array_module_qualification() {
 
     let main_alias = "import a as aa;\nimport geo;\ntest fn t_alias(h: geo.HasComplexFn<4>) {}\nfn main() {}\n";
     let (da, _) = check_mods(&["a", "b", "c", "geo", "inner", "main"], &[a_src, b_src, c_src, geo_src, inner_src, main_alias]);
-    let ma = messages(&da);
+    let ma = test_kit.messages(&da);
     debug.assert(count_e0214(&da) == 1 && test_kit.has(ma.as_slice(), "the test runner cannot generate values of type `HasComplexFn<4>`: it cannot generate field `f` of type `fn(aa.A, &mut b.B) -> [c.C; 4] without(alloc)`\n"), "aliased and unimported module paths inside fn type");
 }

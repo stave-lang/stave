@@ -36,13 +36,7 @@ fn gate_messages(main_src: &str, target: &str) -> (usize, vec.Vec<u8>) {
     let tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, x86, base);
     let mut c = Option.Some(tc);
     gates.check(&mut d, &mut sg, &mut c, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree, x86, base);
-    debug.assert(!d.bad.get(), "every row builds from its template");
-    let mut out = vec.Vec::<u8>.new();
-    for i in 0..d.len() {
-        d.message(i, &mut out);
-        out.push(10);
-    }
-    return (d.len(), out);
+    return (d.len(), test_kit.messages(&d));
 }
 
 const WRITTEN: &str = "struct S {\n    v: f32x8,\n    ok: f32x4,\n}\ntype A = u8x32;\nfn f(a: i64x4, m: mask8x16) -> mask16x16 {\n    let x: f64x8 = f64x8.splat(0.0);\n    let w = m.rewiden::<16>();\n    let n = m.rewiden::<8>();\n    return w;\n}\nfn main() {}\n";

@@ -1,7 +1,8 @@
-// A build in memory for the tests of `modules`, `decls`, and `resolve`: packages and files are
-// added in rank order (packages by name, files by package name then path), then every stage
-// runs on them as `main` runs them on a discovered build.
+// Helpers shared by the tests. A build in memory: packages and files are added in rank order
+// (packages by name, files by package name then path), then every stage up to `resolve` runs on
+// them as `main` runs them on a discovered build.
 import decls;
+import diag;
 import files;
 import intern;
 import items;
@@ -13,6 +14,7 @@ import resolve;
 import source;
 import ast;
 import text;
+import std.debug;
 import std.mem;
 import std.string;
 import std.vec;
@@ -199,6 +201,28 @@ pub fn arg_vec(xs: &[&str]) -> vec.Vec<Option<string.String>> {
         v.push(Option.Some(string.String.from_str(xs[i])));
     }
     return v;
+}
+
+// Every message of d, one per line.
+pub fn messages(d: &diag.Diags) -> vec.Vec<u8> {
+    debug.assert(!d.bad.get(), "every row builds from its template");
+    let mut out = vec.Vec::<u8>.new();
+    for i in 0..d.len() {
+        d.message(i, &mut out);
+        out.push(10);
+    }
+    return out;
+}
+
+// How many times the bytes of `needle` occur in `hay`, overlaps counted.
+pub fn count(hay: &[u8], needle: &str) -> usize {
+    let n = mem.str_bytes(needle);
+    let mut k: usize = 0;
+    if n.len() > hay.len() { return 0; }
+    for i in 0..hay.len() - n.len() + 1 {
+        if hay[i..i + n.len()].eq(n) { k = k + 1; }
+    }
+    return k;
 }
 
 // Whether the bytes of `needle` occur in `hay`.

@@ -101,17 +101,6 @@ fn lowered(src: &str) -> Run {
     return Run.{ text: dump_lir.lir_txt(&module, &p.lo), done: done, jobs: p.lo.jobs.len(), refused: refused, partial: dump_lir.partial(&p.lo) };
 }
 
-fn count(hay: &[u8], needle: &str) -> usize {
-    let n = mem.str_bytes(needle);
-    let mut c: usize = 0;
-    let mut i: usize = 0;
-    while i + n.len() <= hay.len() {
-        if hay[i..i + n.len()].eq(n) { c = c + 1; }
-        i = i + 1;
-    }
-    return c;
-}
-
 test fn frames_keep_their_words_and_heights() {
     let mut lo = bare("fn main() {}\n");
     debug.assert(lo.frames() == 0, "no frame at first");
@@ -650,9 +639,9 @@ test fn promoted_const_rodata_places() {
             debug.assert(test_kit.has(body, " = slot ") && test_kit.has(body, "store () "), "mutable promoted const path materializes stack slot");
         }
         if ni == 0 {
-            debug.assert(test_kit.has(body, "check.bounds ") && test_kit.has(body, "addr.elem ") && count(body, " = load ") == 1, "BIG[i] emits bounds check, addr.elem, and 1 scalar load");
+            debug.assert(test_kit.has(body, "check.bounds ") && test_kit.has(body, "addr.elem ") && test_kit.count(body, " = load ") == 1, "BIG[i] emits bounds check, addr.elem, and 1 scalar load");
         } else if ni == 2 {
-            debug.assert(test_kit.has(body, "addr.elem ") && test_kit.has(body, "slice.make ") && test_kit.has(body, "slice.len ") && count(body, " = load ") == 0, "&BIG[a..b].len() reads directly from .rodata with 0 loads");
+            debug.assert(test_kit.has(body, "addr.elem ") && test_kit.has(body, "slice.make ") && test_kit.has(body, "slice.len ") && test_kit.count(body, " = load ") == 0, "&BIG[a..b].len() reads directly from .rodata with 0 loads");
         }
     }
 }
@@ -662,7 +651,7 @@ test fn small_array_consts_are_read_in_place() {
     debug.assert(r.done && !r.partial && r.refused == 0, "all fns lower cleanly");
     let txt = r.text.as_slice();
     debug.assert(test_kit.has(txt, "main.SMALL\n") && !test_kit.has(txt, "main.ONE\n") && !test_kit.has(txt, "main.PAIR\n"), "an array of more than one cell is a static; a one-cell array and a tuple stay values");
-    debug.assert(count(txt, "intrinsic.static_addr ") == 2 && count(txt, " = slot ") == 0, "SMALL[i] and &SMALL read the image: no stack copy");
+    debug.assert(test_kit.count(txt, "intrinsic.static_addr ") == 2 && test_kit.count(txt, " = slot ") == 0, "SMALL[i] and &SMALL read the image: no stack copy");
 }
 
 test fn every_body_is_a_job_with_its_reason() {
@@ -670,13 +659,13 @@ test fn every_body_is_a_job_with_its_reason() {
     debug.assert(r.done && r.partial, "the run ends, partial at unlowered constant");
     debug.assert(r.jobs == 2 && r.refused == 1, "get lowers cleanly while main stops at C_BAD");
     debug.assert(test_kit.has(r.text.as_slice(), "stave.ir 4 \"x86_64-linux-v2\" debug lowered ?\n"), "the first line is marked");
-    debug.assert(count(r.text.as_slice(), "\njob d") == 0 && count(r.text.as_slice(), " ? not-checked const\n") == 1, "only main refuses at const_use");
-    debug.assert(count(r.text.as_slice(), "\nfn @") == 2 && test_kit.has(r.text.as_slice(), "addr.field "), "get body lowered and both root fn headers assembled");
+    debug.assert(test_kit.count(r.text.as_slice(), "\njob d") == 0 && test_kit.count(r.text.as_slice(), " ? not-checked const\n") == 1, "only main refuses at const_use");
+    debug.assert(test_kit.count(r.text.as_slice(), "\nfn @") == 2 && test_kit.has(r.text.as_slice(), "addr.field "), "get body lowered and both root fn headers assembled");
 }
 
 test fn a_body_with_an_error_is_never_lowered() {
     let r = lowered("fn bad() -> u32 {\n    return true;\n}\n\nfn main() {}\n");
     debug.assert(r.done && !r.partial && r.jobs == 1 && r.refused == 0, "error body excluded from roots, main lowered");
     debug.assert(test_kit.has(r.text.as_slice(), "stave.ir 4 \"x86_64-linux-v2\" debug lowered\n"), "whole module header has no marker");
-    debug.assert(count(r.text.as_slice(), "\nfn @") == 1 && count(r.text.as_slice(), " ? ") == 0, "only main lowered");
+    debug.assert(test_kit.count(r.text.as_slice(), "\nfn @") == 1 && test_kit.count(r.text.as_slice(), " ? ") == 0, "only main lowered");
 }
