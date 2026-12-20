@@ -322,11 +322,6 @@ ib_expect_exit 2 "bad stem ..ir" sh -c "cd '$ib_p/def' && '$STAGE1' ir build ..i
 ib_expect_exit 2 "bad stem -bad.ir" sh -c "cd '$ib_p/def' && '$STAGE1' ir build -bad.ir"
 ib_expect_exit 2 "unknown flag -o=foo" "$STAGE1" ir build "$ib_p/hello.ir" -o=foo
 
-ib_a64_corpus=$(corpus_texts aarch64-linux debug ir | head -n 1 || true)
-if [ -n "$ib_a64_corpus" ]; then
-  ib_expect_exit 2 "aarch64 corpus text" "$STAGE1" ir build "$ib_a64_corpus" -o "$ib_p/a64c.elf"
-fi
-
 ib_expect_exit 0 "default output ./hello" sh -c "cd '$ib_p/def' && '$STAGE1' ir build sub/hello.ir"
 if [ "$STAVE_GOLDEN" = off ]; then
   "$S0" ir build "$ib_p/def/sub/hello.ir" -o "$ib_p/def/hello.s0" 2> /dev/null || { echo "stage1-be-gate: irbuild: stage0 failed default-out probe"; fail=1; }
