@@ -1,0 +1,29 @@
+//~ ARGS --release
+//~ EXIT 101
+//~ STDOUT bounds_order_len.stdout
+//~ STDERR-CONTAINS "panic: Bounds at bounds_order_len.stv:27:14 in main.main (thread 0)"
+// `.len()` of an element evaluates the place, every index step tested in order:
+// `g[f()][h()].len()` traps at the first `[` before `h` prints.
+import std.io;
+import std.vec;
+
+fn f(i: usize) -> usize {
+    io.print("f\n");
+    return i;
+}
+
+fn h(i: usize) -> usize {
+    io.print("h\n");
+    return i;
+}
+
+fn k(v: u8) -> u8 {
+    io.print("k\n");
+    return v;
+}
+
+fn main() -> i32 {
+    let g: [[[u8; 4]; 3]; 2] = [[[0u8; 4]; 3]; 2];
+    let n = g[f(5)][h(0)].len();
+    return n as% i32;
+}

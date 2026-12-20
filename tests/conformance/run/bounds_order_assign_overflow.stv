@@ -1,0 +1,18 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Bounds at bounds_order_assign_overflow.stv:16:6 in main.main (thread 0)"
+// The index test of an assigned place comes before its right side: `a[i] = inc(255)` with `i`
+// out of range traps `Bounds`, never the `Overflow` the right side would raise.
+fn inc(x: u8) -> u8 {
+    return x + 1;
+}
+
+fn idx(i: usize) -> usize {
+    return i;
+}
+
+fn main() -> i32 {
+    let mut a: [u8; 2] = [0u8; 2];
+    let i: usize = idx(5);
+    a[i] = inc(255u8);
+    return 0;
+}

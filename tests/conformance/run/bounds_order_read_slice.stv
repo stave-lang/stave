@@ -1,0 +1,31 @@
+//~ EXIT 101
+//~ STDOUT bounds_order_read_slice.stdout
+//~ STDERR-CONTAINS "panic: Bounds at bounds_order_read_slice.stv:25:13 in main.rd (thread 0)"
+// A slice tests its index against its length before the next index step runs: `s[f()][h()]`
+// traps at the first `[` before `h` prints.
+import std.io;
+import std.vec;
+
+fn f(i: usize) -> usize {
+    io.print("f\n");
+    return i;
+}
+
+fn h(i: usize) -> usize {
+    io.print("h\n");
+    return i;
+}
+
+fn k(v: u8) -> u8 {
+    io.print("k\n");
+    return v;
+}
+
+fn rd(s: &[[u8; 3]]) -> u8 {
+    return s[f(5)][h(0)];
+}
+
+fn main() -> i32 {
+    let a: [[u8; 3]; 2] = [[0u8; 3]; 2];
+    return rd(&a) as i32;
+}

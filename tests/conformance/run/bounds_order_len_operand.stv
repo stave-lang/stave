@@ -1,0 +1,13 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Overflow at bounds_order_len_operand.stv:6:14 in main.inc (thread 0)"
+// The index operand of a place runs before its test: `g[inc(255) as usize].len()` traps
+// `Overflow` in `inc`, before any `Bounds` test.
+fn inc(x: u8) -> u8 {
+    return x + 1;
+}
+
+fn main() -> i32 {
+    let g: [[u8; 3]; 2] = [[0u8; 3]; 2];
+    let n: usize = g[inc(255u8) as usize].len();
+    return n as% i32;
+}

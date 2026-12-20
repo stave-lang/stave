@@ -1028,8 +1028,10 @@ impl lw.Lower {
             let empty = vec.Vec::<u64>.new();
             let _ = self.trapping(x, tok, irt.IR_T_PANIC_DOT_BOUNDS, NONE, empty.as_slice());
             self.after_trap();
+            self.proj_elem(x, e, i_op, elem, tok);
+            return true;
         }
-        self.proj_elem(x, e, i_op, elem, tok);
+        self.proj_elem_checked(x, e, i_op, elem, tok, has_len, len);
         return true;
     }
 

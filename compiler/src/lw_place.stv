@@ -6,9 +6,16 @@
 //
 // A place is a base and its projections. A local kept as an SSA value is read by `get` steps
 // from its value and written by rebuilding the aggregates along the path (`set`); memory is
-// read and written through the address of the last step (`addr.field`, `addr.elem` after its
-// bounds check, `addr.enum_field`); an rvalue is read by `get` steps and gets a slot of its
-// own each time its address is asked for.
+// read and written through the address of the last step (`addr.field`, `addr.elem`,
+// `addr.enum_field`); an rvalue is read by `get` steps and gets a slot of its own each time its
+// address is asked for.
+//
+// An index step of an index expression checks its index where it is made, after its operand
+// and before any later step or operand runs (`proj_elem_checked`), whether the place is then
+// read, written, borrowed, or dropped unused; a use of the place checks it no more. A `get`
+// checks a dynamic index itself, so a read of an SSA value drops the step checks that nothing
+// but other such checks follows (`fold_step_checks`): its `get`s check the same indices in the
+// same order at the same `[`.
 //
 // An assignment decides the drop of the value it overwrites through the owners' part: this
 // file names the key (the assignment's point at the destination's node row, the old value)
@@ -131,7 +138,7 @@ impl lw.Lower {
         let n = self.e_pn.as_slice()[e] as usize;
         let mut any = false;
         for r in lo..lo + n {
-            if self.pj_kind.as_slice()[r] == lw.PJ_ELEM { any = true; }
+            if self.pj_kind.as_slice()[r] == lw.PJ_ELEM && self.pj_a.as_slice()[r] != lw.PJ_CHECKED { any = true; }
         }
         if !any { return true; }
         let base = self.e_base.as_slice()[e];
@@ -144,6 +151,7 @@ impl lw.Lower {
     fn read_steps(&mut self, x: &lw.In, v0: u64, e: usize) -> u64 {
         let lo = self.e_plo.as_slice()[e] as usize;
         let n = self.e_pn.as_slice()[e] as usize;
+        self.fold_step_checks(e);
         let mut v = v0;
         for r in lo..lo + n {
             let pk = self.pj_kind.as_slice()[r];
@@ -165,6 +173,31 @@ impl lw.Lower {
             }
         }
         return v;
+    }
+
+    // Drops the step checks of SSA place e's elements, the last one first, while nothing but
+    // the dropped ones follows a check in the current block: the read of e gets the elements
+    // in step order next, and each `get` checks its index where the check it replaces stood.
+    fn fold_step_checks(&mut self, e: usize) {
+        let lo = self.e_plo.as_slice()[e] as usize;
+        let n = self.e_pn.as_slice()[e] as usize;
+        let cur = self.f.b.cur;
+        if cur == NONE { return; }
+        let mut end = self.f.b.insts();
+        let mut k = lo + n;
+        while k > lo {
+            k = k - 1;
+            if self.pj_kind.as_slice()[k] != lw.PJ_ELEM || self.pj_a.as_slice()[k] != lw.PJ_CHECKED { continue; }
+            let c = self.pj_b.as_slice()[k];
+            if c == NONE { continue; }
+            let ci = c as usize;
+            if ci >= end || self.f.b.i_blk.as_slice()[ci] != cur { return; }
+            for r in ci + 1..end {
+                if self.f.b.i_blk.as_slice()[r] != NONE { return; }
+            }
+            self.f.b.i_blk.as_mut_slice()[ci] = NONE;
+            end = ci;
+        }
     }
 
     // The value of place e moved out of it without the move of its owner (a part a
@@ -255,9 +288,11 @@ impl lw.Lower {
             let last = k + 1 == n && !materialize;
             if pk == lw.PJ_ELEM {
                 let i = self.pj_op.as_slice()[r];
-                let tok = self.pj_tok.as_slice()[r];
-                let len = self.elems_of(cur, cur_t);
-                let _ = self.trapping(x, tok, ir_text_terminals.IR_T_CHECK_DOT_BOUNDS, NONE, &[i, len]);
+                if a != lw.PJ_CHECKED {
+                    let tok = self.pj_tok.as_slice()[r];
+                    let len = self.elems_of(cur, cur_t);
+                    let _ = self.trapping(x, tok, ir_text_terminals.IR_T_CHECK_DOT_BOUNDS, NONE, &[i, len]);
+                }
                 let nt = if last && want != NONE then want else self.ptr_like(cur_t, ft);
                 cur = self.op2(ir_text_terminals.IR_T_ADDR_DOT_ELEM, nt, cur, i);
                 cur_t = nt;
@@ -449,6 +484,33 @@ impl lw.Lower {
     // of its bounds check).
     pub fn proj_elem(&mut self, x: &lw.In, e: usize, i: u64, t: u32, tok: u32) {
         self.proj(e, lw.PJ_ELEM, 0, 0, i, t, tok);
+    }
+
+    // Place e becomes its element at index operand i, of type t, and checks i now; tok the
+    // `[`, n the length of e's array type when has_len, else e is a slice. A constant index
+    // below the length of an SSA array needs no check: its `get` takes the element. A place
+    // with no length operand of its own here keeps the check for its use.
+    pub fn proj_elem_checked(&mut self, x: &lw.In, e: usize, i: u64, t: u32, tok: u32, has_len: bool, n: u64) {
+        let base = self.e_base.as_slice()[e];
+        let mem = base == lw.B_MEM || base == lw.B_CONST_MEM;
+        let mut len = lw.NO;
+        if has_len {
+            let (is_k, kh, kl) = self.kval(i);
+            if !mem && is_k && kh == 0 && kl < n {
+                self.proj(e, lw.PJ_ELEM, lw.PJ_CHECKED, NONE, i, t, tok);
+                return;
+            }
+            len = self.int(n);
+        } else if mem && self.e_pn.as_slice()[e] == 0 {
+            len = self.elems_of(self.e_bop.as_slice()[e], self.e_bty.as_slice()[e]);
+        }
+        if len == lw.NO {
+            self.proj_elem(x, e, i, t, tok);
+            return;
+        }
+        let c = self.f.b.insts() as% u32;
+        let _ = self.trapping(x, tok, ir_text_terminals.IR_T_CHECK_DOT_BOUNDS, NONE, &[i, len]);
+        self.proj(e, lw.PJ_ELEM, lw.PJ_CHECKED, c, i, t, tok);
     }
 
     // Place e becomes field i of its variant v, of type t.

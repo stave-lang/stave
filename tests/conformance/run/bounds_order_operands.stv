@@ -1,0 +1,33 @@
+//~ EXIT 101
+//~ STDOUT bounds_order_operands.stdout
+//~ STDERR-CONTAINS "panic: Bounds at bounds_order_operands.stv:31:18 in main.main (thread 0)"
+// A place operand is evaluated and tested before the next operand: `g[f()] + k()` and a call's
+// arguments `two(g[f()], h())` trap at the `[` before the later operand runs.
+import std.io;
+import std.vec;
+
+fn f(i: usize) -> usize {
+    io.print("f\n");
+    return i;
+}
+
+fn h(i: usize) -> usize {
+    io.print("h\n");
+    return i;
+}
+
+fn k(v: u8) -> u8 {
+    io.print("k\n");
+    return v;
+}
+
+fn two(a: u8, b: usize) -> u8 {
+    return a + (b as% u8);
+}
+
+fn main() -> i32 {
+    let g: [u8; 2] = [0u8; 2];
+    let x = g[f(1)] + k(1);
+    let y = two(g[f(5)], h(0));
+    return (x + y) as i32;
+}

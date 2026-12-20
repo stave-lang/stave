@@ -296,10 +296,21 @@ of an `if`, `while`, or value `if`, each operand of `&&` and `||`, a guard, the 
 counts through. `if *r { .. }` is a use of `r`, and `if s.ok { .. }` after `let t = s;` is
 E0502.
 
-An assignment `p = e` evaluates the operands of the place `p` first (an index `xs[i]`, the call
-a dereference `*pick(&mut a)` or a field `sref(&mut s).f` goes through), then `e`, then makes
-the moves of `e` and writes `p`: `xs[i] = bump(&mut i)` writes the element of the old `i`, and
-`s = make(s, dup(&s.d))` is E0502 at `&s.d`. `p op= e` is `p = p op e`: the value of `p` is a
+An index step of a place evaluates its index (or range) operand and then runs its `Bounds`
+test, before the place's next step and before any later operand: steps go left to right, each
+one evaluated and tested before the next begins, for an array (a local, a field, a temporary,
+behind any `&` / `&mut`), a slice, and a `std.vec.Vec` alike. `g[f()][h()]` runs `f`, the test
+of its result, `h`, the test of its result; with `f()` out of range `h` never runs. The tests
+are part of evaluating the place: a read, write, borrow, method call, `.len()`, sub-slice, or
+vector load of the place runs no test of an index step again, and a place that is evaluated
+and then not used has run them all (`let _ = g[i];`, `match g[i] { _ => .. }`, `g[i].len()`:
+each traps for `i` out of range).
+
+An assignment `p = e` evaluates the operands of the place `p` first (an index `xs[i]` with its
+`Bounds` test, the call a dereference `*pick(&mut a)` or a field `sref(&mut s).f` goes
+through), then `e`, then makes the moves of `e` and writes `p`: `xs[i] = bump(&mut i)` writes
+the element of the old `i`, `xs[f()] = k()` traps before `k` runs when `f()` is out of range,
+and `s = make(s, dup(&s.d))` is E0502 at `&s.d`. `p op= e` is `p = p op e`: the value of `p` is a
 by-value operand evaluated after the place's operands and before `e`. It is a copy (§2
 Operator traits), so `e` may use `p` and may change it: `c += set(&mut c, 4)` adds the old value
 of `c`.

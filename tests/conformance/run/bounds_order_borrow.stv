@@ -1,0 +1,33 @@
+//~ ARGS --release
+//~ EXIT 101
+//~ STDOUT bounds_order_borrow.stdout
+//~ STDERR-CONTAINS "panic: Bounds at bounds_order_borrow.stv:31:20 in main.main (thread 0)"
+// A borrow of an element tests its index before a later operand runs: `pair(&a[f()], h())`
+// traps at the `[` before `h` prints.
+import std.io;
+import std.vec;
+
+fn f(i: usize) -> usize {
+    io.print("f\n");
+    return i;
+}
+
+fn h(i: usize) -> usize {
+    io.print("h\n");
+    return i;
+}
+
+fn k(v: u8) -> u8 {
+    io.print("k\n");
+    return v;
+}
+
+fn pair(p: &u8, q: usize) -> u8 {
+    return *p + (q as% u8);
+}
+
+fn main() -> i32 {
+    let a: [u8; 2] = [0u8; 2];
+    let x = pair(&a[f(5)], h(0));
+    return x as i32;
+}
