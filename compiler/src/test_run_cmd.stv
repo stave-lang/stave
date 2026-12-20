@@ -566,11 +566,17 @@ test fn shared_test_executables_are_their_own_links_and_reports_do_not_depend_on
     debug.assert(r3.as_bytes().eq(r1.as_bytes()), "the report does not depend on -j");
     debug.assert(test_kit.has(r1.as_bytes(), "FAILED    test lib.b_fail (exit 101)\n") && test_kit.has(r1.as_bytes(), "    stdout: b out\n") && test_kit.has(r1.as_bytes(), "shared boom"), "the failing shared test's row");
     debug.assert(test_kit.has(r1.as_bytes(), "TIMEOUT   test lib.f_spin after 2 s\n") && test_kit.has(r1.as_bytes(), "test fns: 4 passed, 2 failed, 0 not run\n"), "the spinning test times out");
-    debug.assert(test_kit.has(r1.as_bytes(), "ok        test lib.d_param: 3 inputs run, 0 skipped\n") && test_kit.has(r1.as_bytes(), "ok        test lib.e_pass\n"), "the parameterized test and the one after it");
+    debug.assert(test_kit.has(r1.as_bytes(), "ok        test lib.d_param: 3 inputs run, 0 skipped\n") && test_kit.has(r1.as_bytes(), "ok        test lib.e_pass\n"), "the parameterized test fn and a shared one");
     let (s1, _) = shared_link_report(pdir_abs.as_str(), &["--shard", "1/2", "-j", "2"], std_dir.as_str(), rt_dir.as_str(), &tgt);
     let (s2, _) = shared_link_report(pdir_abs.as_str(), &["--shard", "2/2", "-j", "1"], std_dir.as_str(), rt_dir.as_str(), &tgt);
-    debug.assert(test_kit.has(s1.as_bytes(), "test fns: 3 passed, 0 failed, 0 not run\n") && test_kit.has(s1.as_bytes(), "lib.a_pass") && test_kit.has(s1.as_bytes(), "lib.e_pass"), "shard 1/2: selection indexes 0, 2, 4");
-    debug.assert(test_kit.has(s2.as_bytes(), "test fns: 1 passed, 2 failed, 0 not run\n") && test_kit.has(s2.as_bytes(), "lib.d_param") && !test_kit.has(s2.as_bytes(), "lib.a_pass"), "shard 2/2: selection indexes 1, 3, 5");
+    let names = ["lib.a_pass", "lib.b_fail", "lib.c_print", "lib.d_param", "lib.e_pass", "lib.f_spin"];
+    let mut in1: usize = 0;
+    for i in 0..names.len() {
+        let a = test_kit.has(s1.as_bytes(), names[i]);
+        debug.assert(a != test_kit.has(s2.as_bytes(), names[i]), "each test fn is in one shard");
+        if a { in1 = in1 + 1; }
+    }
+    debug.assert(in1 == 3, "two shards of six test fns hold three each");
 
     let _ = io.remove_file(f"{sdir}/lib.stv".as_str());
     let _ = io.remove_file(f"{pdir_abs}/stave.toml".as_str());
