@@ -222,7 +222,9 @@ enum payload `T` has.
   (M20), as for any stored word.
 - **Native code.** `std.slice.copy_raw(dst, src, n)`: 128-bit `u8` vector loads and stores below
   1 KiB, the `std.slice.copy_lanes_cpu` dispatch (a 256-bit loop under `needs(avx2)`, else the
-  128-bit one) from 1 KiB on. No IR calls it: a lowered `intrinsic.copy_bytes` requests it
+  128-bit one) from 1 KiB on. A tail is one more full-width move ending at `n` (it overlaps bytes
+  already written with the same values), and `n < 16` is two overlapping 8-, 4- or 2-byte moves
+  (one byte for `n = 1`): no masked access. No IR calls it: a lowered `intrinsic.copy_bytes` requests it
   (checked-ir.md "Instance root set"), and the backends call it in place of the intrinsic.
 - **IR interpreter.** Runs the intrinsic itself on its memory (it never runs `copy_raw`'s
   body). The checking mode keeps the initialization of every byte as above and reports ranges

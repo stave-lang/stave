@@ -1,0 +1,70 @@
+//~ STDOUT slice_copy_eq_sizes.stdout
+//~ EXIT 0
+// `copy_from` and `eq` of byte slices at every length 0..=80 and 1000..=1100 and at offsets 0..3
+// (the short moves below 16 bytes, the overlapping 16- and 32-byte tails, the 1 KiB dispatch):
+// a copy writes exactly its range, and `eq` sees a difference at every position. `eq` of u32
+// and u64 slices goes through the same byte compare.
+import std.io;
+import std.vec;
+
+fn pat(i: usize, seed: usize) -> u8 {
+    return ((i *% 131 +% seed *% 7 +% 3) & 255) as% u8;
+}
+
+fn check_len(n: usize) -> u64 {
+    let mut bad: u64 = 0;
+    let mut src = vec.Vec::<u8>.filled(n + 8, 0u8);
+    for i in 0..src.len() {
+        src[i] = pat(i, n);
+    }
+    for off in 0usize..4 {
+        let mut dst = vec.Vec::<u8>.filled(n + 8, 0xEEu8);
+        dst[off..off + n].copy_from(&src[off..off + n]);
+        for i in 0..dst.len() {
+            let want = if i >= off && i < off + n then src[i] else 0xEEu8;
+            if dst[i] != want { bad = bad + 1; }
+        }
+        if !dst[off..off + n].eq(&src[off..off + n]) { bad = bad + 1; }
+        for k in 0..n {
+            dst[off + k] = dst[off + k] ^ 0x40;
+            if dst[off..off + n].eq(&src[off..off + n]) { bad = bad + 1; }
+            dst[off + k] = dst[off + k] ^ 0x40;
+        }
+    }
+    return bad;
+}
+
+fn main() -> i32 {
+    let mut bad: u64 = 0;
+    let mut cases: u64 = 0;
+    for n in 0usize..81 {
+        bad = bad + check_len(n);
+        cases = cases + 1;
+    }
+    for n in 1000usize..1101 {
+        bad = bad + check_len(n);
+        cases = cases + 1;
+    }
+    io.print(f"bytes: {cases} lengths, {bad} wrong\n");
+    let mut wbad: u64 = 0;
+    for n in 0usize..9 {
+        let mut a = vec.Vec::<u32>.new();
+        let mut b = vec.Vec::<u64>.new();
+        for i in 0..n {
+            a.push((i as% u32) * 77);
+            b.push((i as u64) * 99);
+        }
+        let a2 = vec.Vec::<u32>.from_slice(a.as_slice());
+        let b2 = vec.Vec::<u64>.from_slice(b.as_slice());
+        if !a.as_slice().eq(a2.as_slice()) || !b.as_slice().eq(b2.as_slice()) { wbad = wbad + 1; }
+        for k in 0..n {
+            a[k] = a[k] + 1;
+            b[k] = b[k] + 1;
+            if a.as_slice().eq(a2.as_slice()) || b.as_slice().eq(b2.as_slice()) { wbad = wbad + 1; }
+            a[k] = a[k] - 1;
+            b[k] = b[k] - 1;
+        }
+    }
+    io.print(f"words: {wbad} wrong\n");
+    return 0;
+}
