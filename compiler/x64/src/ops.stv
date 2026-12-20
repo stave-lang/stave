@@ -65,6 +65,13 @@ fn is_nan_bits(p: inst.Prec, bits: u64) -> bool {
     }
 }
 
+fn is_one(k: Option<arith.I128>) -> bool {
+    match k {
+        Option.Some(c) => { return c.hi == 0 && c.lo == 1; }
+        Option.None => { return false; }
+    }
+}
+
 fn fits_i32(v: i64) -> bool {
     return v >= -0x8000_0000 && v <= 0x7fff_ffff;
 }
@@ -2179,6 +2186,15 @@ impl cg.Cg {
         }
         match cls {
             abi.VCls.G.{ bytes: _, signed: _ } => {
+                // a bool is 0 or 1: `select c 1 0` is c, `select c 0 1` is `c ^ 1`
+                let ka = self.int_const(a);
+                let kb = self.int_const(b);
+                let one_zero = is_one(ka) && is_zero(kb);
+                if one_zero || (is_zero(ka) && is_one(kb)) {
+                    let r = self.take_g(c)?;
+                    if !one_zero { cg.ck(self.a.alu_ri(inst.AluOp.Xor, asm.Size.D, r, 1))?; }
+                    return self.bind_g(v, r);
+                }
                 let cr = self.read_g(c)?;
                 let ar = self.read_g(a)?;
                 let r = self.new_g(b)?;
