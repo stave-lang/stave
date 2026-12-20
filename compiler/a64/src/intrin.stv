@@ -8,7 +8,6 @@ import analysis;
 import asm;
 import cg;
 import inst;
-import profile;
 import ir.arith;
 import ir.intrinsics;
 import ir.model;
@@ -423,9 +422,13 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
             cg.ck(g.a.mov_imm(cg.X, cg.xr(0), 0))?;
             return bind_x0(g, res);
         }
-        Intr.Cpuid | Intr.Xgetbv | Intr.CpuBaseline | Intr.Ptx => {
-            profile.Feats.check_intrinsic_support(g.m.intr.row(intr_id as usize))?;
-            return Result.Err(cg.unsup("unsupported intrinsic"));
+        Intr.Cpuid => { return Result.Err(cg.unsup("intrinsic.cpuid is x86-64 only")); }
+        Intr.Xgetbv => { return Result.Err(cg.unsup("intrinsic.xgetbv is x86-64 only")); }
+        Intr.CpuBaseline | Intr.Ptx => {
+            let mut msg = vec.Vec::<u8>.new();
+            msg.extend_from_slice(mem.str_bytes("intrinsic."));
+            msg.extend_from_slice(g.m.intr.row(intr_id as usize));
+            return Result.Err(cg.fault_bytes(cg.FK_UNSUPPORTED, msg));
         }
         Intr.Unknown => { return Result.Err(cg.bad("unknown intrinsic")); }
     }

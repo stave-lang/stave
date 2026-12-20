@@ -59,7 +59,7 @@ fn empty_res(fkind: u8, msg: vec.Vec<u8>) -> EmitRes {
 }
 
 fn run_loaded(ld: &read.Loaded, release: bool, use_cast_entry: bool) -> EmitRes {
-    let cx = cg.Ctx.new(&ld.m, release, profile.CLOSURE_NEON);
+    let cx = cg.Ctx.new(&ld.m, release, profile.MASK_NEON);
     let mut an = analysis.Analysis.new();
     let mut walk = layout.MaskWalk.new();
     match an.run(&ld.m, &cx.layouts, &mut walk, cx.tys.as_slice(), release, 0) {
@@ -200,7 +200,7 @@ test fn in_place_hints() {
     let src = ir_bytes(&lines);
     let ld = load.load_no_audit(src.as_slice());
     debug.assert(ld.ok(), "in_place IR valid");
-    let cx = cg.Ctx.new(&ld.m, true, profile.CLOSURE_NEON);
+    let cx = cg.Ctx.new(&ld.m, true, profile.MASK_NEON);
     let g = cg.Cg.new(&ld.m, &cx, 0u32);
     let blk = ld.m.fn_blk_lo.as_slice()[0] as usize;
     let ilo = ld.m.blk_ins_lo.as_slice()[blk];

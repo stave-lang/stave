@@ -1,6 +1,6 @@
 // AArch64 target profiles (`aarch64-linux`, `aarch64-linux+sve`, `aarch64-linux+sve2`), CPU
-// feature flags, baseline register pool / ABI capability constants, CPU feature mask and dispatch
-// stub types, and stage0-compatible codegen fault construction and formatting.
+// feature flags, baseline register pool / ABI capability constants, and codegen fault
+// construction and formatting.
 import asm;
 import ir.bytes;
 import ir.features;
@@ -21,34 +21,10 @@ pub const F_DOTPROD: usize = 19;
 pub const F_BF16: usize = 20;
 pub const F_SVE: usize = 21;
 pub const F_SVE2: usize = 22;
-pub const F_CUDA: usize = 23;
 pub const F_PMULL: usize = 26;
 
-// Mask of all AArch64-owned features (bits 17..=22 and 26).
-pub const A64_FEAT_MASK: u64 = 0x47e_0000;
-
-// Feature bit masks matching `runtime/cpu.stv` and `ir.features`.
+// The `aarch64-linux` baseline feature set.
 pub const MASK_NEON: u64 = 1u64 << 17;
-pub const MASK_FP16: u64 = 1u64 << 18;
-pub const MASK_DOTPROD: u64 = 1u64 << 19;
-pub const MASK_BF16: u64 = 1u64 << 20;
-pub const MASK_SVE: u64 = 1u64 << 21;
-pub const MASK_SVE2: u64 = 1u64 << 22;
-pub const MASK_CUDA: u64 = 1u64 << 23;
-pub const MASK_PMULL: u64 = 1u64 << 26;
-pub const MASK_A64_ALL: u64 = MASK_NEON | MASK_FP16 | MASK_DOTPROD | MASK_BF16 | MASK_SVE | MASK_SVE2 | MASK_PMULL;
-
-// Bit 63 in `runtime.cpu.WORD`: set when `STAVE_DISPATCH_TRACE` is enabled.
-pub const TRACE_BIT: u64 = 1u64 << 63;
-
-// Downward implication closures for AArch64 features (`runtime/cpu.stv` CLOSURE[17..=22], [26]).
-pub const CLOSURE_NEON: u64 = MASK_NEON;
-pub const CLOSURE_FP16: u64 = MASK_NEON | MASK_FP16;
-pub const CLOSURE_DOTPROD: u64 = MASK_NEON | MASK_DOTPROD;
-pub const CLOSURE_BF16: u64 = MASK_NEON | MASK_BF16;
-pub const CLOSURE_SVE: u64 = MASK_NEON | MASK_FP16 | MASK_SVE;
-pub const CLOSURE_SVE2: u64 = MASK_NEON | MASK_FP16 | MASK_SVE | MASK_SVE2;
-pub const CLOSURE_PMULL: u64 = MASK_NEON | MASK_PMULL;
 
 // Baseline vector / frame limits.
 pub const MAX_VEC_BITS: u32 = 128;
@@ -241,33 +217,6 @@ impl Feats {
 
 pub fn supports_float_arith(bits: u32) -> bool {
     return bits == 32 || bits == 64;
-}
-
-// Runtime CPU feature word view (`runtime.cpu.WORD`); methods live in `dispatch.stv`.
-pub struct CpuMask {
-    pub bits: u64,
-}
-
-impl Copy for CpuMask {}
-
-// One arm of an AArch64 `dispatch` function.
-pub struct DispatchArm {
-    pub mask: u64,
-    pub fn_id: u32,
-    pub is_wild: bool,
-}
-
-impl Copy for DispatchArm {}
-
-// Dispatch stub metadata for an AArch64 module (`runtime.cpu` integration); methods live in
-// `dispatch.stv`.
-pub struct DispatchStub {
-    pub cpu_word_sym: u32,
-    pub cpu_init_sym: u32,
-    pub cpu_trace_sym: u32,
-    pub baseline_mask: u64,
-    pub arms: vec.Vec<DispatchArm>,
-    pub fallback_fn: u32,
 }
 
 // A codegen failure with kind, message bytes, and optional `FuncId` (`NONE` outside a fn).

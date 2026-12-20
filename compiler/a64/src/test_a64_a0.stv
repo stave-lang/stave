@@ -1,6 +1,6 @@
 // Unit tests for the stage1/a64 skeleton: register wrappers, little-endian u32 word emission,
 // line rows, logical/fp8 immediates, label fixup patching and range checks, AArch64 ELF
-// relocations against `stage1/obj`, feature profiles, and dispatch masks.
+// relocations against `stage1/obj`, and feature profiles.
 import asm;
 import profile;
 import ir.features;
@@ -385,38 +385,4 @@ test fn profiles_capabilities_and_fault_texts() {
     let l = a.new_label();
     let _ = a.bind(l);
     debug.assert(fault_err_text(profile.ck(a.bind(l)), 2, "aarch64 encoder in fn #2: label 0 bound twice"), "encoder fault text");
-}
-
-test fn dispatch_masks_and_intrinsics() {
-    debug.assert(profile.MASK_NEON == (1u64 << 17) && profile.MASK_SVE == (1u64 << 21) && profile.MASK_SVE2 == (1u64 << 22), "feature bit masks");
-    debug.assert(profile.TRACE_BIT == (1u64 << 63), "TRACE_BIT = bit 63");
-
-    // Downward closure requires implied bits to be present in raw mask.
-    debug.assert(profile.CpuMask.from_raw(profile.MASK_SVE).bits == 0, "raw SVE without FP16/NEON closes to 0");
-    debug.assert(profile.CpuMask.from_raw(profile.MASK_NEON | profile.MASK_FP16 | profile.MASK_SVE).bits == profile.CLOSURE_SVE, "SVE closure preserved");
-    debug.assert(profile.CpuMask.from_raw(profile.MASK_NEON | profile.MASK_FP16 | profile.MASK_SVE | profile.MASK_SVE2).bits == profile.CLOSURE_SVE2, "SVE2 closure preserved");
-
-    let mask_sve = profile.CpuMask.from_closed(profile.MASK_SVE).with_trace(true);
-    debug.assert(mask_sve.has_trace(), "trace bit set");
-    debug.assert(mask_sve.matches(profile.CLOSURE_SVE) && mask_sve.matches(profile.MASK_FP16) && !mask_sve.matches(profile.MASK_SVE2), "mask matching");
-    debug.assert(mask_sve.covers_target(profile.Profile.Sve.baseline()) && !mask_sve.covers_target(profile.Profile.Sve2.baseline()), "target coverage");
-
-    let mut stub = profile.DispatchStub.new(profile.Profile.Base.baseline(), 99);
-    stub.push_arm(profile.MASK_SVE2, 10);
-    stub.push_arm(profile.MASK_SVE, 11);
-    stub.push_arm(profile.MASK_DOTPROD, 12);
-    debug.assert(stub.resolve_static(0).is_none(), "base target cannot resolve sve2 statically");
-    debug.assert(stub.resolve_static(profile.MASK_SVE2).unwrap() == 10, "caller sve2 resolves arm 0 statically");
-    debug.assert(stub.select_runtime(mask_sve.bits) == 11, "runtime picks sve arm");
-    debug.assert(stub.select_runtime(profile.MASK_NEON | profile.TRACE_BIT) == 99, "runtime falls back to _ arm");
-
-    let mut stub_sve = profile.DispatchStub.new(profile.Profile.Sve.baseline(), 50);
-    debug.assert(stub_sve.cpu_init_required(), "+sve baseline requires cpu_init");
-    stub_sve.push_arm(profile.MASK_SVE, 11);
-    debug.assert(stub_sve.resolve_static(0).unwrap() == 11, "+sve target resolves sve arm statically");
-
-    debug.assert(profile.Feats.check_intrinsic_support(mem.str_bytes("cpu_init")).is_ok(), "cpu_init ok");
-    debug.assert(fault_err_text(profile.Feats.check_intrinsic_support(mem.str_bytes("cpuid")), profile.NONE, "aarch64 backend: unsupported: intrinsic.cpuid is x86-64 only"), "cpuid rejected");
-    debug.assert(fault_err_text(profile.Feats.check_intrinsic_support(mem.str_bytes("xgetbv")), profile.NONE, "aarch64 backend: unsupported: intrinsic.xgetbv is x86-64 only"), "xgetbv rejected");
-    debug.assert(fault_err_text(profile.Feats.check_intrinsic_support(mem.str_bytes("ptx")), profile.NONE, "aarch64 backend: unsupported: intrinsic.ptx"), "ptx rejected");
 }
