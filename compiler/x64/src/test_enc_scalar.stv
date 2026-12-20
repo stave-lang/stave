@@ -1,8 +1,6 @@
-// Tests of the scalar instruction encoders against stage0's golden bytes. A case line (written by
-// stage0's ignored test `write_scalar_goldens`, crates/stave-codegen-x64/tests/enc_gold.rs, whose
-// head comment defines the format) is `STEPS => RESULT`; `run_case` replays the steps on a fresh
-// `Asm` and writes the result the same way. `golden` reads the file STAVE_X64ENC_GOLD names (the
-// gate tools/ci-step/be-gate/x64enc.sh makes it), else the cases of `SAMPLE`; with
+// Tests of the scalar instruction encoders against recorded bytes. A case line is
+// `STEPS => RESULT`; `run_case` replays the steps on a fresh `Asm` and writes the result the same
+// way. `golden` reads the file STAVE_X64ENC_GOLD names, else the cases of `SAMPLE`; with
 // STAVE_X64ENC_OUT it writes a report there: `compared N equal M`, a line `fn NAME N M` per
 // encoder (`v:` before a VEX-scalar case's), and `diff CASE` / `got RESULT` per difference. The
 // players of other encoder units reuse this one: `play` with their `Steps`.
@@ -797,7 +795,7 @@ pub fn play<S: Steps>(ext: &S, gold: &str, out: &str, sample: vec.Vec<u8>) {
     if n != same {
         let _ = io.write_all(1, report.as_slice());
     }
-    debug.assert(n > 0 && n == same, "encodings differ from stage0's");
+    debug.assert(n > 0 && n == same, "encodings differ from the recorded ones");
 }
 
 test fn golden() {

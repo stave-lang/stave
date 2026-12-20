@@ -1,11 +1,9 @@
-// Tests of the EVEX and mask-register encoders against stage0's golden bytes. A case line (written
-// by stage0's ignored test `write_evex_goldens`, crates/stave-codegen-x64/tests/enc_gold_evex.rs,
-// whose head comment defines the words) has the form of the scalar cases (test_enc_scalar.stv,
-// whose player `sc.play` replays them with the steps of `EvexSteps` added): `STEPS => RESULT`. A
-// step `try STEP` runs STEP and goes on after its error, so what a rejected instruction leaves
-// behind is compared too. `golden` reads the file STAVE_X64EVEX_GOLD names (the gate
-// tools/ci-step/be-gate/x64evex.sh makes it), else the cases of `sample`; with STAVE_X64EVEX_OUT
-// it writes a report there in the scalar gate's format.
+// Tests of the EVEX and mask-register encoders against recorded bytes. A case line has the form
+// of the scalar cases (test_enc_scalar.stv, whose player `sc.play` replays them with the steps of
+// `EvexSteps` added): `STEPS => RESULT`. A step `try STEP` runs STEP and goes on after its error,
+// so what a rejected instruction leaves behind is compared too. `golden` reads the file
+// STAVE_X64EVEX_GOLD names, else the cases of `sample`; with STAVE_X64EVEX_OUT it writes a report
+// there in the scalar gate's format.
 import asm;
 import evex;
 import ir.bytes;

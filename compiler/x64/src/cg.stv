@@ -19,9 +19,9 @@
 // symbol).
 //
 // A lowering that fails returns a `Fault`: `FK_UNSUPPORTED` (valid IR the back end does not
-// lower: stage0 refuses the program the same way), `FK_MALFORMED` (IR the verifier should have
-// refused, or a broken invariant), `FK_ENCODE` (the assembler refused an instruction), and
-// `FK_NOT_BUILT`: the entry is not ported yet. The message of the last names the entry
+// lower), `FK_MALFORMED` (IR the verifier should have refused, or a broken invariant),
+// `FK_ENCODE` (the assembler refused an instruction), and `FK_NOT_BUILT`: the entry is not
+// ported yet. The message of the last names the entry
 // (`ops.int_bin`); a fn whose compilation ends in it has no code, never some bytes.
 import abi;
 import analysis;
@@ -98,7 +98,7 @@ pub fn ck(r: Result<(), asm.EncError>) -> Result<(), Fault> {
     }
 }
 
-// The fault's text as stage0 prints it. The fn is the fault's own when it has one, else `f`
+// The fault's text. The fn is the fault's own when it has one, else `f`
 // (`NONE`: outside a fn).
 pub fn push_fault(buf: &mut vec.Vec<u8>, e: &Fault, f: u32) {
     if e.kind == FK_OBJ {
