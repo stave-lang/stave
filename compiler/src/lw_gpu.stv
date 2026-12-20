@@ -3,6 +3,7 @@ import ast;
 import bkinds;
 import callgraph;
 import captures;
+import cg_drops;
 import decls;
 import files;
 import gpu_reach;
@@ -271,6 +272,17 @@ fn push_msg(out: &mut vec.Vec<u8>, s: &str) {
     bytes.push_str(out, s);
 }
 
+fn verify_kernel(m: &mut model.Module, kname: &[u8]) -> Result<(), vec.Vec<u8>> {
+    let why = cg_drops.verify_msg(m);
+    if why.len() == 0 { return Result.Ok(()); }
+    let mut e = vec.Vec::<u8>.new();
+    push_msg(&mut e, "kernel ");
+    e.extend_from_slice(kname);
+    push_msg(&mut e, ": ");
+    e.extend_from_slice(why.as_slice());
+    return Result.Err(e);
+}
+
 // Lowers all launched kernels into PTX and extracts their metadata and site tables.
 // Caller must keep `sg.cx.tab` and `tc.tq` adopted into `lo` across this call.
 pub fn compile_all(
@@ -349,6 +361,13 @@ pub fn compile_all(
         if entry_f < r1.len() && r1.as_slice()[entry_f] != NONE { entry_f = r1.as_slice()[entry_f] as usize; }
 
         devirtualize(&mut km);
+        match verify_kernel(&mut km, kname) {
+            Result.Ok(()) => {}
+            Result.Err(e) => {
+                lo.kernel_only = false;
+                return Result.Err(e);
+            }
+        }
         match bfindings.remove_proven_checks(&mut km, true) {
             Result.Ok(rem) => {
                 if entry_f < rem.remap.len() && rem.remap.as_slice()[entry_f] != NONE {
@@ -400,6 +419,13 @@ pub fn compile_all(
             push_msg(&mut e, ": unresolved device call after inlining");
             lo.kernel_only = false;
             return Result.Err(e);
+        }
+        match verify_kernel(&mut km, kname) {
+            Result.Ok(()) => {}
+            Result.Err(e) => {
+                lo.kernel_only = false;
+                return Result.Err(e);
+            }
         }
 
         for f in 0..km.fns() {
