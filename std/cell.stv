@@ -6,7 +6,7 @@
 //   Cell<T: Copy>  get / set / replace by value; never hands out a reference into itself.
 // Neither is Sync (shared across threads, use std.sync.Mutex): the checker never treats
 // UnsafeCell<T> as Sync (Send iff T is), and the structural rule carries that to every type
-// containing it unless it has an explicit `unsafe(..) impl Sync` (stave-sema kinds).
+// containing it unless it has an explicit `unsafe(..) impl Sync`.
 // No type here checks borrows at run time.
 
 pub struct UnsafeCell<T> {
