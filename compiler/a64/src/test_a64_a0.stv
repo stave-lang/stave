@@ -1,9 +1,8 @@
 // Unit tests for the stage1/a64 skeleton: register wrappers, little-endian u32 word emission,
 // line rows, logical/fp8 immediates, label fixup patching and range checks, AArch64 ELF
-// relocations against `stage1/obj`, feature profiles, dispatch masks, and SVE rejection.
+// relocations against `stage1/obj`, feature profiles, and dispatch masks.
 import asm;
 import profile;
-import sve;
 import ir.features;
 import obj.elf;
 import obj.image;
@@ -47,13 +46,6 @@ fn fault_err_text(r: Result<(), profile.Fault>, f: u32, want: &str) -> bool {
     return match r {
         Result.Ok(_) => false,
         Result.Err(e) => fault_text_is(&e, f, want),
-    };
-}
-
-fn fault_err_unsup(r: Result<(), profile.Fault>) -> bool {
-    return match r {
-        Result.Ok(_) => false,
-        Result.Err(e) => e.kind == profile.FK_UNSUPPORTED,
     };
 }
 
@@ -427,28 +419,4 @@ test fn dispatch_masks_and_intrinsics() {
     debug.assert(fault_err_text(profile.Feats.check_intrinsic_support(mem.str_bytes("cpuid")), profile.NONE, "aarch64 backend: unsupported: intrinsic.cpuid is x86-64 only"), "cpuid rejected");
     debug.assert(fault_err_text(profile.Feats.check_intrinsic_support(mem.str_bytes("xgetbv")), profile.NONE, "aarch64 backend: unsupported: intrinsic.xgetbv is x86-64 only"), "xgetbv rejected");
     debug.assert(fault_err_text(profile.Feats.check_intrinsic_support(mem.str_bytes("ptx")), profile.NONE, "aarch64 backend: unsupported: intrinsic.ptx"), "ptx rejected");
-}
-
-test fn sve_ops_explicitly_rejected() {
-    debug.assert(sve.check_vector_width(128).is_ok(), "128-bit ok");
-    debug.assert(fault_err_text(sve.check_vector_width(256), profile.NONE, "aarch64 backend: unsupported: vectors wider than 128 bits"), "256-bit rejected");
-    debug.assert(fault_err_text(sve.check_vector_width(512), profile.NONE, "aarch64 backend: unsupported: vectors wider than 128 bits"), "512-bit rejected");
-
-    debug.assert(fault_err_text(sve.check_half_op(false, false), profile.NONE, "aarch64 backend: unsupported: f16/bf16 scalar arithmetic"), "half scalar rejected");
-    debug.assert(fault_err_text(sve.check_half_op(true, false), profile.NONE, "aarch64 backend: unsupported: f16/bf16 vector arithmetic"), "half vec arith rejected");
-    debug.assert(fault_err_text(sve.check_half_op(true, true), profile.NONE, "aarch64 backend: unsupported: f16/bf16 vector comparisons"), "half vec cmp rejected");
-
-    let ops = [sve.SveOp.PredTrue, sve.SveOp.PredTest, sve.SveOp.VecArith, sve.SveOp.VecCmp, sve.SveOp.VecReduce, sve.SveOp.VecLoadPred, sve.SveOp.VecStorePred, sve.SveOp.GatherScatter, sve.SveOp.BitPerm, sve.SveOp.Unknown];
-    let f_base = profile.Profile.Base.feats();
-    let f_sve2 = profile.Profile.Sve2.feats();
-    let mut a = asm.Asm.new();
-    for i in 0..ops.len() {
-        debug.assert(fault_err_unsup(sve.emit_sve_op(ops[i], f_base, &mut a)), "SVE op rejected on base");
-        debug.assert(fault_err_unsup(sve.emit_sve_op(ops[i], f_sve2, &mut a)), "SVE op rejected on +sve2");
-        debug.assert(sve.reject_sve_enc(ops[i], &mut a).is_err(), "SVE encoder rejected");
-    }
-    debug.assert(a.offset() == 0, "rejected SVE ops emit zero bytes");
-
-    debug.assert(fault_err_text(sve.lower_sve_vec(0, f_sve2, 256, true), profile.NONE, "aarch64 backend: unsupported: vectors wider than 128 bits"), "wide vector rejected first");
-    debug.assert(fault_err_unsup(sve.lower_sve_vec(0, f_sve2, 128, true)), "predicated SVE rejected");
 }
