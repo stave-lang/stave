@@ -324,9 +324,31 @@ type, `bool`, or `char`; `bits` is R's width, 64 for `int s|u size` on every cur
 This is checked-ir.md "Ops" applied to constants; stave-ir `arith` computes the same. Floats,
 vectors, masks, aggregates, `mul.wide`, `cast.round`, `cast.try`, and `check.bounds` never fold
 to a constant.
-[N: a fold never turns a constant back into a value, and a forwarded `get` reads an operand of a
-`make` that C2 never deletes, so the set of folded instructions is the least set closed under
-"every operand is a constant or a folded result"; the order of folds cannot change it.]
+
+*Identities.* An instruction with two operands, one of them an int constant `k` and the other
+any operand `x`, whose result type R is an int type or `bool`, is deleted when a row below names
+its op and the pair, and every use of its result reads `x` (column *x*) or `k` (column *k*).
+`ones` is R's all-ones value: -1 when R is signed, 2^bits - 1 when it is unsigned, 1 for `bool`.
+
+| Op | *x* | *k* |
+|---|---|---|
+| `add add.wrap add.sat xor` | `x 0`, `0 x` | |
+| `or` | `x 0`, `0 x` | `x ones`, `ones x` |
+| `sub sub.wrap sub.sat shl shr shl.wrap rotl rotr` | `x 0` | |
+| `mul mul.wrap mul.sat` | `x 1`, `1 x` | `x 0`, `0 x` |
+| `div` | `x 1` | |
+| `and` | `x ones`, `ones x` | `x 0`, `0 x` |
+
+None of them traps: `x + 0`, `x - 0`, `x * 1`, `x * 0`, `x / 1`, and a shift by 0 are in R's
+range for every `x`, so I1 holds. A `select c x y` whose `x` and `y` are the same operand is
+deleted and its result reads `x`. `slice.ptr` and `slice.len` of a `slice.make` are not
+forwarded: the post-opt bounds audit ties a guard to a slice through its `slice.len`.
+[N: a fold never turns a constant back into a value, a forwarded `get` reads an operand of a
+`make` that C2 never deletes, and an identity
+reads an operand of its own instruction, whose value is the instruction's on every input, so the
+set of folded instructions is the least set closed under "every operand is a constant or a
+folded result, or a row above names the op and its operands"; the order of folds cannot change
+it, and an instruction that several rules fold gets one value.]
 
 **C3. Branch folding.** `cbr k T F` with an int constant `k` becomes `br T` when `k = 1`, `br F`
 when `k = 0`. `switch k ..` with an int constant `k` becomes `br` of the first case whose value is
@@ -1503,6 +1525,36 @@ fn @2 size 10 closed 20 slots 0 level 1
 site @2 b0 0 @1 9 budget
 site @2 b0 1 @0 8 inline
 site @2 b0 2 @0 8 inline
+```
+
+### 10.11 Identities (C2)
+
+`t0` is `int u 64`. In one sweep `%1` reads `%0` (`x 0` of `add`), `%2` reads `%1`, so `%0`
+(`1 x` of `mul`), `%3` reads `%0` (`x ones`, `ones` = 2^64 - 1), `%4` reads the constant `0`
+(`x 0` of `mul`, column *k*), and `%6 = add t0 0 %5` then reads `%5`. `sub t0 0 %3` stays: `0 x`
+is no row of `sub`, and it traps for every `%0` above 0.
+
+```
+fn @0 m.f(t0) -> t0 {
+b0(%0: t0):
+  %1 = add t0 %0 0
+  %2 = mul t0 1 %1
+  %3 = and t0 %2 18446744073709551615
+  %4 = mul t0 %3 0
+  %5 = sub t0 0 %3
+  %6 = add t0 %4 %5
+  ret %6
+}
+```
+
+After `C*` (one round changes the body):
+
+```
+fn @0 m.f(t0) -> t0 {
+b0(%0: t0):
+  %1 = sub t0 0 %0
+  ret %1
+}
 ```
 
 ## 11. Memory passes (planned)

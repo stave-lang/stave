@@ -46,3 +46,18 @@
 (mul.wrap x (const pow2 k))  => (shl.wrap x (const k))
 (sub.wrap x x)               => (const 0)
 (and x (const all_ones))     => x
+
+# C2 identities (opt-passes.md C2 "Identities"), on an int or `bool` result type; each is
+# trap-free on every input, so the trapping forms may go. `ones` is the type's all-ones value.
+(add x (const 0))            => x
+(sub x (const 0))            => x
+(xor x (const 0))            => x
+(or x (const 0))             => x
+(or x (const all_ones))      => (const all_ones)
+(shl x (const 0))            => x
+(shr x (const 0))            => x
+(mul x (const 1))            => x
+(mul x (const 0))            => (const 0)
+(div x (const 1))            => x
+(and x (const 0))            => (const 0)
+(select c x x)               => x

@@ -32,6 +32,26 @@ const ONES: u64 = 0xffff_ffff_ffff_ffff;
 // `rk` of a value without a replacement.
 const NO_REP: u8 = 255;
 
+// C2 identities, per op of `ID_OPS` (an int or `bool` result type R): which int constant operand
+// makes the result the other operand, and which makes it that constant. `ones` is R's all-ones
+// value (-1 when R is signed, 2^bits - 1 when unsigned, 1 for `bool`).
+const ID_R0: u8 = 1;     // `x op 0` is x
+const ID_L0: u8 = 2;     // `0 op x` is x
+const ID_1: u8 = 4;      // `x op 1` and `1 op x` are x
+const ID_R1: u8 = 8;     // `x op 1` is x
+const ID_ONES: u8 = 16;  // `x op ones` and `ones op x` are x
+const ID_Z0: u8 = 32;    // `x op 0` and `0 op x` are 0
+const ID_ZONES: u8 = 64; // `x op ones` and `ones op x` are ones
+const ID_OPS: [u16; 19] = [term.IR_T_KW_ADD, term.IR_T_ADD_DOT_WRAP, term.IR_T_ADD_DOT_SAT, term.IR_T_KW_SUB, term.IR_T_SUB_DOT_WRAP, term.IR_T_SUB_DOT_SAT, term.IR_T_KW_OR, term.IR_T_KW_XOR, term.IR_T_KW_SHL, term.IR_T_KW_SHR, term.IR_T_SHL_DOT_WRAP, term.IR_T_KW_ROTL, term.IR_T_KW_ROTR, term.IR_T_KW_MUL, term.IR_T_MUL_DOT_WRAP, term.IR_T_MUL_DOT_SAT, term.IR_T_KW_DIV, term.IR_T_KW_AND, term.IR_T_KW_SELECT];
+const ID_FLAGS: [u8; 19] = [ID_R0 | ID_L0, ID_R0 | ID_L0, ID_R0 | ID_L0, ID_R0, ID_R0, ID_R0, ID_R0 | ID_L0 | ID_ZONES, ID_R0 | ID_L0, ID_R0, ID_R0, ID_R0, ID_R0, ID_R0, ID_1 | ID_Z0, ID_1 | ID_Z0, ID_1 | ID_Z0, ID_R1, ID_ONES | ID_Z0, 0];
+
+fn id_flags(op: u16) -> u8 {
+    for k in 0..ID_OPS.len() {
+        if ID_OPS[k] == op { return ID_FLAGS[k]; }
+    }
+    return 0;
+}
+
 // K2 per op: its `removable` class (a `lanes` row resolved to yes or no) and its `fold` class, by
 // terminal id and by row of the module's intrinsic table.
 struct Classes {
@@ -428,6 +448,39 @@ impl Body {
         return (true, rk, ri);
     }
 
+    // C2 identities of instruction i (op `op`, `n` operands from row lo): the operand its result
+    // is, by `ID_FLAGS`; a `select` whose two arms are the same operand is that operand.
+    fn identity(&self, m: &model.Module, op: u16, i: usize, lo: usize, n: usize) -> (bool, u8, u32) {
+        let fl = id_flags(op);
+        if op == term.IR_T_KW_SELECT {
+            if n != 3 || !self.same_operand(lo + 1, lo + 2) { return (false, 0, 0); }
+            return (true, self.ok.as_slice()[lo + 1], self.oi.as_slice()[lo + 1]);
+        }
+        if fl == 0 || n != 2 { return (false, 0, 0); }
+        let c = vtypes.classify(m, self.i_ty.as_slice()[i]);
+        let mut ones = arith.I128.{ hi: 0, lo: 1 };
+        if c.k == vtypes.K_INT {
+            ones = if c.signed then arith.I128.{ hi: ONES, lo: ONES } else arith.I128.{ hi: 0, lo: if c.bits >= 64 then ONES else (1u64 << c.bits as u64) - 1 };
+        } else if c.k != vtypes.K_BOOL {
+            return (false, 0, 0);
+        }
+        for s in 0usize..2 {
+            // operand row k is the constant, row x the other operand
+            let k = lo + s;
+            let x = lo + 1 - s;
+            let (is, hi, v) = self.int_const(m, k);
+            if !is { continue; }
+            let zero = hi == 0 && v == 0;
+            let one = hi == 0 && v == 1;
+            let all = hi == ones.hi && v == ones.lo;
+            let left = s == 0;
+            let to_x = (zero && (fl & (if left then ID_L0 else ID_R0)) != 0) || (one && ((fl & ID_1) != 0 || (!left && (fl & ID_R1) != 0))) || (all && (fl & ID_ONES) != 0);
+            if to_x { return (true, self.ok.as_slice()[x], self.oi.as_slice()[x]); }
+            if (zero && (fl & ID_Z0) != 0) || (all && (fl & ID_ZONES) != 0) { return (true, self.ok.as_slice()[k], self.oi.as_slice()[k]); }
+        }
+        return (false, 0, 0);
+    }
+
     // Whether instruction i folds (C2), and the operand its result becomes.
     fn fold(&mut self, m: &mut model.Module, cl: &Classes, def: &[u32], i: usize) -> (bool, u8, u32) {
         let op = self.i_op.as_slice()[i];
@@ -438,7 +491,7 @@ impl Body {
         if f == opt_table.FOLD_COND {
             if n != 3 { return (false, 0, 0); }
             let (c, hi, v) = self.int_const(&*m, lo);
-            if !c || hi != 0 || v > 1 { return (false, 0, 0); }
+            if !c || hi != 0 || v > 1 { return self.identity(&*m, op, i, lo, n); }
             let x = if v == 1 then lo + 1 else lo + 2;
             return (true, self.ok.as_slice()[x], self.oi.as_slice()[x]);
         }
@@ -451,7 +504,7 @@ impl Body {
             cb = c;
             b = arith.I128.{ hi: bh, lo: bl };
         }
-        if !ca || !cb { return (false, 0, 0); }
+        if !ca || !cb { return self.identity(&*m, op, i, lo, n); }
         let r = evaluate(&*m, op, self.i_ty.as_slice()[i], arith.I128.{ hi: ah, lo: al }, b, n);
         let (ok, v) = match r {
             Option.Some(x) => (true, x),
