@@ -36,11 +36,11 @@
 #
 # If-conversion (opt-passes.md C3b): the optimizer turns a value `if` (a diamond or a triangle
 # that joins values) whose arms are pure (removable: no store, no load, no call, no trap, no
-# element access the bounds audit reads) and weigh at most IF_ARM into `select`s, at most
-# IF_SELECT of them, on int, `bool`, `char`, and thin pointer joins. One trapping op may stay
-# in an arm when it accumulates: `x op y` passed where the other edge passes x, with op one of
-# add sub mul or xor (any form) becomes `x op (select c y e)`, e the identity of op, which traps
-# exactly when the arm's op did. The value is the same either way, so only timing can tell;
+# element access the bounds audit reads) into `select`s on int, `bool`, `char`, and thin
+# pointer joins, within the IF_ARM, IF_PLAIN, and IF_SELECT limits. An op may stay in an arm,
+# trapping or not, when it accumulates: `x op y` passed where the other edge passes x, with op
+# one of add sub mul or xor (any form) becomes `x op (select c y e)`, e the identity of op,
+# which traps exactly when the arm's op did. The value is the same either way, so only timing can tell;
 # whether a given `if` becomes a `select` is not promised. Never the reverse, and this is
 # promised: no rule rewrites a `select`, user-written or produced, into a branch, so a written
 # `select` stays branch-free. An `if` with an arm that can trap otherwise, store, or call a fn

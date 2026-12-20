@@ -85,8 +85,9 @@ phase module and the output may hold one.
 | `SLOT_CALLEE` | `limits.slot_callee` | 64 | largest closed slot bytes `SB` of an inlined callee |
 | `SLOT_CALLER` | `limits.slot_caller` | 1024 | most slot bytes one caller gains in a round |
 | `ROUNDS` | `limits.rounds` | 1 | rounds of rule P1 (`stage1 ir opt --limit NAME=N` overrides a limit for one run) |
-| `IF_ARM` | `limits.if_arm` | 3 | the most weight of moved instructions per arm of an if-conversion (C3b) |
-| `IF_SELECT` | `limits.if_select` | 2 | the most selects one if-conversion adds (C3b) |
+| `IF_ARM` | `limits.if_arm` | 3 | the most weight of moved instructions of an arm that accumulates (C3b) |
+| `IF_PLAIN` | `limits.if_plain` | 0 | the most weight of moved instructions of an arm that does not (C3b) |
+| `IF_SELECT` | `limits.if_select` | 1 | the most plain selects of one if-conversion (C3b) |
 | `CHEAP` | `limits.cheap` | 2 | a candidate with `SB(g) = 0` and `S(g) <= W_CALL + CHEAP` is accepted whatever the budget (D4) |
 | `w(term)` | `term.*` | `cbr` 1, `switch` 2, `br` `ret` `unreachable` 0 | terminator weights |
 | `w(op)`, `removable`, `fold` | `[[op]]` | per op | instruction weight; rules C2, C6, B5 |
@@ -102,7 +103,7 @@ root and the constant `addr.field` steps up to it, at most `DEPTH - 1` = 7 of th
 with more has no reload.
 
 A limit override `NAME=N` (`stage1 ir opt --limit`, a golden's `limits` file) names a key of
-`[limits]` other than `if_arm`, `if_select`, and `cheap`, which only the table sets (`threshold`,
+`[limits]` other than `if_arm`, `if_plain`, `if_select`, and `cheap`, which only the table sets (`threshold`,
 `loop_scale`, `cap`, `call_saved`, `slot_callee`, `slot_caller`, `rounds`) and gives a decimal integer `N` without sign. The ranges: `threshold`, `cap`,
 `slot_callee`, `slot_caller` `N >= 0`; `call_saved` `0 <= N <= w(call)` (K3); `loop_scale`,
 `rounds` `N >= 1`. An unknown `NAME` or an `N` outside its range is an error, never replaced by the
@@ -415,21 +416,22 @@ is 1 reaches a block `J` directly or through an arm, and the other edge reaches 
 directly or through an arm, `J` other than `b0` and `H` (a diamond: two arms; a triangle: one; no
 arm: `cbr c J(a..) J(b..)`), and:
 
-- every instruction of an arm is *moved* (removable by K2, and none of `addr.elem get set
-  slice.ptr slice.len`, the accesses the post-opt bounds audit ties to their guards) or
-  *accumulating*: `r = op x y` with `op` one of `add add.wrap add.sat or xor mul mul.wrap mul.sat`
-  (`x` either operand) or `sub sub.wrap sub.sat` (`x` operand 0), an int result type, and `r`
-  read by nothing but the argument at one position `j` of the arm's `br`, where the other edge
-  passes `x` (the same operand);
-- the moved instructions of each arm weigh at most `IF_ARM` (K1);
+- every instruction of an arm is *accumulating*, `r = op x y` with `op` one of `add add.wrap
+  add.sat or xor mul mul.wrap mul.sat` (`x` either operand) or `sub sub.wrap sub.sat` (`x`
+  operand 0), an int result type, and `r` read by nothing but the argument at one position `j`
+  of the arm's `br`, where the other edge passes `x` (the same operand), the first such of the
+  arm for `j`; or else *moved*: removable by K2, no intrinsic, and none of `addr.elem get set
+  slice.ptr slice.len`, the accesses the post-opt bounds audit ties to their guards;
+- the moved instructions of an arm weigh (K1) at most `IF_ARM` when the arm holds an
+  accumulating op, else at most `IF_PLAIN`;
 - per position `j` of `J`'s params, with `a` the argument on `T`'s side and `b` on `F`'s: `a` and
-  `b` are the same operand, or one of them is an accumulating `r` as above, or neither is the
-  result of an accumulating op; the positions where `a` and `b` differ number 1 to `IF_SELECT`,
-  and their params have an int, `bool`, `char`, or thin pointer type.
+  `b` are the same operand, or one is an accumulating `r` as above, or else *plain*; some
+  position is not the first kind, at most `IF_SELECT` are plain, and the params at the positions
+  of the last two kinds have an int, `bool`, `char`, or thin pointer type.
 
 Then `H` keeps its instructions, takes the moved instructions of `T`'s arm and then of `F`'s in
-their order, and then, per differing position `j` in order: `%s = select t c a b` (`t` the
-param's type, no site); or, when `a` is `T`'s accumulating `r = op x y`, `%s = select t c y e`
+their order, and then, per position `j` not of the first kind, in order: when plain, `%s = select
+t c a b` (`t` the param's type, no site); or, when `a` is `T`'s accumulating `r = op x y`, `%s = select t c y e`
 followed by the op itself on `(x, %s)` in its operand order (its result, type, and site kept);
 when `b` is `F`'s, `%s = select t c e y` and the op. `e` is the int constant with `x op e = x`: 1
 for the three `mul`s, else 0. `H` ends `br J(..)` with, per position, the operand both edges
@@ -441,7 +443,10 @@ order, and all of them run before the op, which could trap only where it ran bef
 is never turned back into a branch (opt-rules.txt "If-conversion"). [A: a fixed sequential
 procedure in stored order; a conversion deletes arms and removes a `cbr`, and a later block of
 the order reads the edge counts and uses of the round's start, which only ever overcount, so
-it converts less, never wrongly.]
+it converts less, never wrongly. The limits follow the x86-64 lowering: a `select` there is a
+`cmov` after its condition is set, which pays for itself where the branch is hard to predict,
+as in a loop that counts or sums under a data-dependent test; moving instructions out of an
+arm that does not accumulate makes every path run them.]
 
 **C4. Unreachable blocks.** Blocks not reachable from `b0` are deleted with their instructions and
 edges; the others keep their order. A reachable block uses no value of a deleted one: a

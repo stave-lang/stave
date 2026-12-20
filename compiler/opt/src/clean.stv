@@ -971,37 +971,50 @@ impl Body {
         return x != 0 && x != h && self.live.as_slice()[x] && off[x + 1] == off[x] + 1 && self.p_n.as_slice()[x] == 0 && self.tk.as_slice()[x] == model.TM_BR && self.g_n.as_slice()[x] == 1;
     }
 
-    // C3b on arm x of a `cbr` whose join takes the argument rows alo .. alo + pn: its instructions
-    // in order, each moved (removable, no audited access, weights summed into the result) or an
-    // accumulating op whose result only the argument at its position reads (acc[j] = the
-    // instruction, NONE: none); (qualifies, weight).
-    fn arm_plan(&self, m: &model.Module, cl: &Classes, uses: &[u32], x: usize, alo: usize, pn: usize, acc: &mut vec.Vec<u32>) -> (bool, u64) {
+    // C3b: the position j at which instruction i of an arm accumulates, the arm passing the
+    // argument rows alo .. alo + pn and the other edge olo .. olo + pn: i is an ACC_OPS op of two
+    // operands and an int result that only the argument at j reads, and one of its operands, by
+    // acc_x, is the other edge's argument at j; NONE when there is none.
+    fn acc_at(&self, m: &model.Module, uses: &[u32], i: usize, alo: usize, olo: usize, pn: usize) -> u32 {
+        let r = self.i_res.as_slice()[i];
+        if r == NONE || acc_row(self.i_op.as_slice()[i]) == NONE || self.i_n.as_slice()[i] != 2 || r as usize >= uses.len() || uses[r as usize] != 1 { return NONE; }
+        if vtypes.classify(m, self.i_ty.as_slice()[i]).k != vtypes.K_INT { return NONE; }
+        for k in 0..pn {
+            let (ka, ia) = self.resolve(self.ok.as_slice()[alo + k], self.oi.as_slice()[alo + k]);
+            if ka != model.O_VALUE || ia != r { continue; }
+            let (kb, ib) = self.resolve(self.ok.as_slice()[olo + k], self.oi.as_slice()[olo + k]);
+            return if self.acc_x(i, kb, ib) != NONE then k as% u32 else NONE;
+        }
+        return NONE;
+    }
+
+    // C3b on arm x of a `cbr` (argument rows as acc_at): its instructions in order, each
+    // accumulating (acc[j] = the instruction at position j) or else moved (removable, no audited
+    // access, no intrinsic; their weights summed); (qualifies, weight, holds an accumulating op).
+    fn arm_plan(&self, m: &model.Module, cl: &Classes, uses: &[u32], x: usize, alo: usize, olo: usize, pn: usize, acc: &mut vec.Vec<u32>) -> (bool, u64, bool) {
         acc.clear();
         for _ in 0..pn {
             acc.push(NONE);
         }
         let mut w: u64 = 0;
+        let mut any = false;
         let lo = self.l_lo.as_slice()[x] as usize;
         for j in lo..lo + self.l_n.as_slice()[x] as usize {
             let i = self.il.as_slice()[j] as usize;
             if !self.i_live.as_slice()[i] { continue; }
-            let op = self.i_op.as_slice()[i];
-            if self.removable(m, cl, i) && !audited(op) && op != term.IR_T_INTR {
-                let iw = if (op as usize) < cl.w.len() then cl.w.as_slice()[op as usize] else NONE;
-                if iw == NONE { return (false, 0); }
-                w = w + iw as u64;
+            let at = self.acc_at(m, uses, i, alo, olo, pn);
+            if at != NONE && acc.as_slice()[at as usize] == NONE {
+                acc.as_mut_slice()[at as usize] = i as% u32;
+                any = true;
                 continue;
             }
-            let r = self.i_res.as_slice()[i];
-            if r == NONE || acc_row(op) == NONE || self.i_n.as_slice()[i] != 2 || uses[r as usize] != 1 || vtypes.classify(m, self.i_ty.as_slice()[i]).k != vtypes.K_INT { return (false, 0); }
-            let mut at = NONE;
-            for k in 0..pn {
-                if self.ok.as_slice()[alo + k] == model.O_VALUE && self.oi.as_slice()[alo + k] == r { at = k as% u32; }
-            }
-            if at == NONE { return (false, 0); }
-            acc.as_mut_slice()[at as usize] = i as% u32;
+            let op = self.i_op.as_slice()[i];
+            if !self.removable(m, cl, i) || audited(op) || op == term.IR_T_INTR { return (false, 0, false); }
+            let iw = if (op as usize) < cl.w.len() then cl.w.as_slice()[op as usize] else NONE;
+            if iw == NONE { return (false, 0, false); }
+            w = w + iw as u64;
         }
-        return (true, w);
+        return (true, w, any);
     }
 
     // The operand position of accumulating instruction i whose other operand is `x` (resolved
@@ -1061,11 +1074,15 @@ impl Body {
                 acc_t.push(NONE);
                 acc_f.push(NONE);
             }
-            let (okt, wt) = if at then self.arm_plan(&*m, cl, uses.as_slice(), xt, alo, pn, &mut acc_t) else (true, 0u64);
-            let (okf, wf) = if af then self.arm_plan(&*m, cl, uses.as_slice(), xf, blo, pn, &mut acc_f) else (true, 0u64);
-            if !okt || !okf || wt > opt_table.OPT_IF_ARM as u64 || wf > opt_table.OPT_IF_ARM as u64 { continue; }
+            let (okt, wt, ct) = if at then self.arm_plan(&*m, cl, uses.as_slice(), xt, alo, blo, pn, &mut acc_t) else (true, 0u64, false);
+            let (okf, wf, cf) = if af then self.arm_plan(&*m, cl, uses.as_slice(), xf, blo, alo, pn, &mut acc_f) else (true, 0u64, false);
+            let lt = if ct then opt_table.OPT_IF_ARM else opt_table.OPT_IF_PLAIN;
+            let lf = if cf then opt_table.OPT_IF_ARM else opt_table.OPT_IF_PLAIN;
+            if !okt || !okf || wt > lt as u64 || wf > lf as u64 { continue; }
             how.clear();
+            // plain selects, and accumulating ops
             let mut sel: u32 = 0;
+            let mut nacc: u32 = 0;
             let mut ok = true;
             for k in 0..pn {
                 let (ka, ia) = self.resolve(self.ok.as_slice()[alo + k], self.oi.as_slice()[alo + k]);
@@ -1078,20 +1095,22 @@ impl Body {
                     how.push(0);
                     continue;
                 }
-                sel = sel + 1;
                 if !word { ok = false; }
-                if ta != NONE && tb == NONE && self.acc_x(ta as usize, kb, ib) != NONE {
+                if ta != NONE && tb == NONE {
                     how.push(2);
-                } else if tb != NONE && ta == NONE && self.acc_x(tb as usize, ka, ia) != NONE {
+                    nacc = nacc + 1;
+                } else if tb != NONE && ta == NONE {
                     how.push(3);
+                    nacc = nacc + 1;
                 } else if ta == NONE && tb == NONE {
                     how.push(1);
+                    sel = sel + 1;
                 } else {
                     ok = false;
                     how.push(0);
                 }
             }
-            if !ok || sel == 0 || sel > opt_table.OPT_IF_SELECT { continue; }
+            if !ok || sel + nacc == 0 || sel > opt_table.OPT_IF_SELECT { continue; }
             // h's instructions, the arms', then the selects and the accumulating ops
             let c = self.top.as_slice()[h] as usize;
             let cond = self.resolve(self.ok.as_slice()[c], self.oi.as_slice()[c]);

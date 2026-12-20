@@ -48,6 +48,7 @@ pub struct Limits {
     pub slot_caller: u64,
     pub rounds: u32,
     pub if_arm: u32,
+    pub if_plain: u32,
     pub if_select: u32,
     pub cheap: u32,
 }
@@ -165,6 +166,7 @@ pub fn emit_stave(t: &Table) -> String {
     let _ = writeln!(o, "pub const OPT_SLOT_CALLER: u64 = {};", l.slot_caller);
     let _ = writeln!(o, "pub const OPT_ROUNDS: u32 = {};", l.rounds);
     let _ = writeln!(o, "pub const OPT_IF_ARM: u32 = {};", l.if_arm);
+    let _ = writeln!(o, "pub const OPT_IF_PLAIN: u32 = {};", l.if_plain);
     let _ = writeln!(o, "pub const OPT_IF_SELECT: u32 = {};", l.if_select);
     let _ = writeln!(o, "pub const OPT_CHEAP: u32 = {};", l.cheap);
     o += "\n";
@@ -232,7 +234,8 @@ slot_callee = 64
 slot_caller = 1024
 rounds = 1
 if_arm = 3
-if_select = 2
+if_plain = 0
+if_select = 1
 cheap = 2
 
 [term]
