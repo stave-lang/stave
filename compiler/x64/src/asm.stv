@@ -1,8 +1,9 @@
 // The assembler core: the code buffer of one fn with its labels, fixups, relocations, line rows,
 // and feature record; the operand types; and the writers every encoding shares (the REX and VEX
 // prefixes, ModRM, SIB, displacement). A jump to a label (`jcc`, `jmp`) is written rel32 and
-// `finish` makes it rel8 when its displacement fits, moving the code after it: offsets read
-// before `finish` (`offset`, `label_offset`) are those of the rel32 forms. Every other label
+// `finish` makes it rel8 when its displacement fits, or drops it when it goes to the next
+// instruction, moving the code after it: offsets read before `finish` (`offset`,
+// `label_offset`) are those of the rel32 forms. Every other label
 // field (RIP-relative operands, `call`) stays rel32. Operand order is Intel: destination first.
 // Every operand combination the hardware rejects is an `EncError`, never some bytes.
 import ir.bytes;
@@ -734,7 +735,7 @@ impl Asm {
         let lay = Layout.relax(js, pads.as_slice(), ls);
         let mut code = buf;
         if lay.item.len() > 0 {
-            let moved = lay.rewrite(code.as_slice(), js, pads.as_slice(), ls)?;
+            let moved = lay.rewrite(code.as_slice(), js, pads.as_slice())?;
             code = moved;
             if code.len() > MAX_CODE { return Result.Err(EncError.TooLarge); }
         }
@@ -753,7 +754,8 @@ impl Asm {
             let r = rs.as_slice()[k];
             rs.as_mut_slice()[k] = Reloc.{ offset: lay.map(r.offset) as% u32, kind: r.kind, sym: r.sym, addend: r.addend };
         }
-        // rows whose code all went (a pad that shrank to nothing) give way to the next one
+        // a row whose code all went (a dropped jump, a pad that shrank to nothing) gives way to
+        // the next one
         let mut rows = vec.Vec::<LineRow>.with_capacity(lines.len());
         for k in 0..lines.len() {
             let r = lines.as_slice()[k];
@@ -912,8 +914,9 @@ fn bound(ls: &[Option<u32>], l: Label) -> u32 {
     };
 }
 
-// Where `finish` places the code: the jumps and pads merged in buffer order, the form of each
-// jump, and after each item the shift (new offset minus old) of the code that follows it.
+// Where `finish` places the code: the jumps and pads merged in buffer order, the target and
+// form of each jump, and after each item the shift (new offset minus old) of the code that
+// follows it.
 struct Layout {
     item: vec.Vec<u32>,
     // Per item: 2 * offset + 1 for a jump, 2 * offset for a pad. An old offset o lies after the
@@ -921,22 +924,31 @@ struct Layout {
     // or before it (what is bound where a pad starts goes after the pad).
     key: vec.Vec<u64>,
     shift: vec.Vec<i64>,
-    // per jump: rel32 (else rel8)
-    long: vec.Vec<bool>,
+    // per jump: the old offset it goes to, and its bytes: 0 (none), rel8, or rel32
+    to: vec.Vec<u32>,
+    len: vec.Vec<i64>,
 }
 
 impl Layout {
-    // Every jump starts rel8. A pass places the items and widens to rel32 each rel8 jump whose
-    // displacement does not fit; passes repeat until one widens none. A jump only ever grows, so
-    // this ends after at most one pass per jump, and the result depends on the code alone.
+    // A jump to the offset right after it is dropped: only pads (nops) can come between them.
+    // Every other jump starts rel8. A pass places the items and widens to rel32 each rel8 jump
+    // whose displacement does not fit; passes repeat until one widens none. A jump only ever
+    // grows, so this ends after at most one pass per jump, and the result depends on the code
+    // alone.
     fn relax(js: &[Jump], ps: &[Pad], ls: &[Option<u32>]) -> Layout {
         let n = js.len() + ps.len();
         let mut lay = Layout.{
             item: vec.Vec::<u32>.with_capacity(n),
             key: vec.Vec::<u64>.with_capacity(n),
             shift: vec.Vec::<i64>.filled(n, 0),
-            long: vec.Vec::<bool>.filled(js.len(), false),
+            to: vec.Vec::<u32>.with_capacity(js.len()),
+            len: vec.Vec::<i64>.with_capacity(js.len()),
         };
+        for k in 0..js.len() {
+            let t = bound(ls, js[k].label);
+            lay.to.push(t);
+            lay.len.push(if (t as i64) == (js[k].at as i64) + long_len(js[k].cc) then 0i64 else SHORT_LEN);
+        }
         let mut a: usize = 0;
         let mut b: usize = 0;
         while a < js.len() || b < ps.len() {
@@ -957,11 +969,11 @@ impl Layout {
             let mut grew = false;
             for i in 0..n {
                 let it = lay.item.as_slice()[i];
-                if it & PAD != 0 || lay.long.as_slice()[it as usize] { continue; }
+                if it & PAD != 0 || lay.len.as_slice()[it as usize] != SHORT_LEN { continue; }
                 let j = js[it as usize];
                 let at = lay.start(i, j.at);
-                if !fits_i8(lay.map(bound(ls, j.label)) - (at + SHORT_LEN)) {
-                    lay.long.as_mut_slice()[it as usize] = true;
+                if !fits_i8(lay.map(lay.to.as_slice()[it as usize]) - (at + SHORT_LEN)) {
+                    lay.len.as_mut_slice()[it as usize] = long_len(j.cc);
                     grew = true;
                 }
             }
@@ -980,9 +992,7 @@ impl Layout {
                 let at = (p.at as i64) + d;
                 d = d + (to - at % to) % to - (p.n as i64);
             } else {
-                let j = js[it as usize];
-                let len = if self.long.as_slice()[it as usize] then long_len(j.cc) else SHORT_LEN;
-                d = d + len - long_len(j.cc);
+                d = d + self.len.as_slice()[it as usize] - long_len(js[it as usize].cc);
             }
             self.shift.as_mut_slice()[i] = d;
         }
@@ -1011,7 +1021,7 @@ impl Layout {
     }
 
     // The code of `old` in this layout: each jump in its form, each pad redone.
-    fn rewrite(&self, old: &[u8], js: &[Jump], ps: &[Pad], ls: &[Option<u32>]) -> Result<vec.Vec<u8>, EncError> {
+    fn rewrite(&self, old: &[u8], js: &[Jump], ps: &[Pad]) -> Result<vec.Vec<u8>, EncError> {
         let n = self.item.len();
         let end = (old.len() as% i64) + (if n == 0 then 0i64 else self.shift.as_slice()[n - 1]);
         let mut out = vec.Vec::<u8>.with_capacity(end as% usize);
@@ -1030,8 +1040,9 @@ impl Layout {
             let j = js[it as usize];
             out.extend_from_slice(&old[src..(j.at as usize)]);
             let at = out.len() as% i64;
-            let t = self.map(bound(ls, j.label));
-            if self.long.as_slice()[it as usize] {
+            let t = self.map(self.to.as_slice()[it as usize]);
+            let len = self.len.as_slice()[it as usize];
+            if len == long_len(j.cc) {
                 if j.cc == JMP {
                     out.push(0xe9);
                 } else {
@@ -1043,7 +1054,7 @@ impl Layout {
                 for k in 0..4i64 {
                     out.push((v >> (k * 8)) as% u8);
                 }
-            } else {
+            } else if len == SHORT_LEN {
                 out.push(if j.cc == JMP then 0xebu8 else 0x70u8 + j.cc);
                 out.push((t - (at + SHORT_LEN)) as% u8);
             }
