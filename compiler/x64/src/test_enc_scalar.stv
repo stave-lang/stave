@@ -978,6 +978,36 @@ test fn backward_fixup_is_negative() {
     debug.assert(same_bytes(&b, &[0x90u8, 0xeb, 0xfd]), "jmp back");
 }
 
+test fn align_at_counts_from_the_base() {
+    // 5 bytes into the fn: the jmp shortens to rel8, and the pad after it grows to reach 16
+    let mut a = asm.Asm.new();
+    let l = a.new_label();
+    let _ = a.jmp(l);
+    let _ = a.align_at(16, 5);
+    let _ = a.bind(l);
+    a.put(0xab);
+    let mut want = vec.Vec::<u8>.new();
+    want.push(0xeb);
+    want.push(9);
+    for _k in 0..9u32 {
+        want.push(0x90);
+    }
+    want.push(0xab);
+    debug.assert(same_bytes(&enc_bytes(a), want.as_slice()), "a jmp, then nops up to 16 bytes past the base 5");
+    // only the base modulo the alignment counts
+    let mut c = asm.Asm.new();
+    c.put(0x11);
+    let _ = c.align_at(32, 37);
+    c.put(0xab);
+    let mut want_c = vec.Vec::<u8>.new();
+    want_c.push(0x11);
+    for _k in 0..26u32 {
+        want_c.push(0x90);
+    }
+    want_c.push(0xab);
+    debug.assert(same_bytes(&enc_bytes(c), want_c.as_slice()), "26 nops: 37 + 1 + 26 is a multiple of 32");
+}
+
 test fn decimal_text_of_extremes() {
     let mut t = vec.Vec::<u8>.new();
     asm.push_i64(&mut t, -0x8000_0000_0000_0000);

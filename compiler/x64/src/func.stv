@@ -2032,6 +2032,25 @@ impl cg.Cg {
         return Result.Ok(());
     }
 
+    // The fn's constants after its code, the body starting `shift` bytes into the fn: those of
+    // 32 bytes or more first, each at a multiple of 32 from the fn's start, then those of 16 to
+    // 31 bytes at multiples of 16, then the rest, unaligned. A fn's slot is 16-aligned
+    // (`func_align`), so an entry of 16 bytes or more may be the memory operand of a legacy SSE
+    // instruction; one of 32 is 32-aligned in memory where its fn's slot is.
+    fn emit_pool(&mut self, shift: u32) -> Result<(), cg.Fault> {
+        for c in 0..3u32 {
+            for k in 0..self.vpool_label.len() {
+                let n = self.vpool_bytes.row(k).len();
+                let cls = if n >= 32 then 0u32 else if n >= 16 then 1u32 else 2u32;
+                if cls != c { continue; }
+                if c < 2 { cg.ck(self.a.align_at(if c == 0 then 32u32 else 16u32, shift))?; }
+                cg.ck(self.a.bind(self.vpool_label[k]))?;
+                self.a.raw(self.vpool_bytes.row(k));
+            }
+        }
+        return Result.Ok(());
+    }
+
     // The epilogue, the trap stubs, the constants, and the prologue in front of it all: the
     // fn's code and what it takes of the stack. `fn_site`: the site of the fn's name token.
     pub fn finish(&mut self, fn_site: u32) -> Result<Compiled, cg.Fault> {
@@ -2069,13 +2088,7 @@ impl cg.Cg {
             self.a.call_sym(cx.trap_sym);
             self.a.ud2();
         }
-        for k in 0..self.vpool_label.len() {
-            cg.ck(self.a.bind(self.vpool_label[k]))?;
-            self.a.raw(self.vpool_bytes.row(k));
-        }
-        self.check_features(0)?;
-        let body = finished(mem.replace(&mut self.a, asm.Asm.new()).finish())?;
-
+        // The prologue goes in front of the body: the pool is aligned from the fn's start.
         let mut p = asm.Asm.new();
         if (fn_site as usize) < cx.line_file.len() && cx.line_file[fn_site as usize] != cg.NONE {
             p.line(cx.line_file[fn_site as usize], cx.line_line[fn_site as usize], cx.line_col[fn_site as usize]);
@@ -2122,13 +2135,16 @@ impl cg.Cg {
             cg.ck(p.mov_mr(asm.Size.Q, asm.Mem.base(asm.RBP, off), saved[k]))?;
         }
         let pro = finished(p.finish())?;
+        let shift = pro.code.len() as% u32;
+        self.emit_pool(shift)?;
+        self.check_features(0)?;
+        let body = finished(mem.replace(&mut self.a, asm.Asm.new()).finish())?;
         // Return address and saved `rbp`, the frame, the realignment gap (at most the alignment:
         // `rsp` is 16-aligned after the push), and what goes below the frame.
         let realigned = if self.realign then self.frame_align else 0u32;
         let stack = cg.StackUse.{ frame: 16u32 +| total +| realigned +| self.below, traps: ntraps > 0 };
         let asm.FuncCode.{ code: pcode, relocs: prelocs, lines: plines } = pro;
         let asm.FuncCode.{ code: bcode, relocs: brelocs, lines: blines } = body;
-        let shift = pcode.len() as% u32;
         let mut code = pcode;
         code.extend_from_slice(bcode.as_slice());
         let mut relocs = prelocs;
