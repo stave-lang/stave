@@ -116,7 +116,7 @@ case "$step" in
   # stage1's IR library: round trip of every dumped IR text, mutant verdicts.
   # K/N: only shard K of N of the corpus roots; the N shards together cover every root.
   stage1-ir-gate) sh tools/ci-step/stage1-ir-gate.sh "$@" ;;
-  # The IR text mutator in Stave (`stage1/irmut`): its unit tests, and the SHA manifest of its
+  # The IR text mutator in Stave (`compiler/irmut`): its unit tests, and the SHA manifest of its
   # mutants of the reader fuzz corpus (not in `check`: `stage1-ir-gate` takes the verdicts on the
   # mutants of its own inputs).
   stage1-irmut) sh tools/ci-step/stage1-irmut.sh ;;

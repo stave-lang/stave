@@ -13,7 +13,7 @@
 # run wrote a text or not.
 #
 # Mutants: STAVE_IR_MUTANTS (default 4000) mutants of the round trip's texts of at most 128 KiB,
-# written by `stage1/irmut`; `stage1 ir check` on each must give a verdict: accepted, refused in
+# written by `compiler/irmut`; `stage1 ir check` on each must give a verdict: accepted, refused in
 # lines or structure (an `error:` line), or refused by the verifier or the bounds audit (a
 # `verify:` line); a crash or no verdict fails the gate. The mutants golden has one line per input,
 # `ROOT:TARGET-MODE/LEVEL`, a tab, and a letter per mutant of that input (a accepted, v verify,
