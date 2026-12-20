@@ -20,7 +20,6 @@ import std.debug;
 import std.io;
 import std.mem;
 import std.string;
-import std.time;
 import std.vec;
 
 const CORE: &str = "pub enum Option<T> { Some(T), None }\npub enum Result<T, E> { Ok(T), Err(E) }\npub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\n";
@@ -1652,8 +1651,7 @@ fn cleanup_embed_tc_tmp(dir: &str) {
 }
 
 test fn embed_bytes_typeck_and_static_slice_diagnostics() {
-    let ns = time.now_ns();
-    let tmp = f"/tmp/stave-test-embed-tc-{ns}";
+    let tmp = test_kit.scratch_dir("embed-tc");
     let sub_dir = f"{tmp}/sub";
     let d_path = f"{tmp}/d.bin";
     let in_path = f"{tmp}/sub/in.bin";

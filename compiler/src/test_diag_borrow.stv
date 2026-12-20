@@ -24,7 +24,6 @@ import prims.col;
 import std.debug;
 import std.io;
 import std.mem;
-import std.time;
 import std.vec;
 
 const CORE: &str = "pub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub trait Flat {}\npub trait Frozen {}\npub enum Option<T: view> { None, Some(T) }\nimpl<T: Copy + view> Copy for Option<T> {}\n";
@@ -222,8 +221,7 @@ fn cleanup_embed_borrow_tmp(dir: &str, raw: &str) {
 }
 
 test fn embed_bytes_and_static_u8_slice_carry_no_loans() {
-    let ns = time.now_ns();
-    let dir = f"/tmp/stave-test-embed-borrow-a-{ns}";
+    let dir = test_kit.scratch_dir("embed-borrow-a");
     let raw = f"{dir}/raw.bin";
     debug.assert(io.create_dir_all(dir.as_str()).is_ok(), "create embed borrow tmp dir");
     debug.assert(io.write_file(raw.as_str(), &[0u8, 255u8, 128u8]).is_ok(), "write raw.bin");
@@ -260,8 +258,7 @@ test fn embed_bytes_and_static_u8_slice_carry_no_loans() {
 }
 
 test fn static_view_aggregates_carry_no_loans() {
-    let ns = time.now_ns();
-    let dir = f"/tmp/stave-test-embed-borrow-b-{ns}";
+    let dir = test_kit.scratch_dir("embed-borrow-b");
     let raw = f"{dir}/raw.bin";
     debug.assert(io.create_dir_all(dir.as_str()).is_ok(), "create embed borrow tmp dir");
     debug.assert(io.write_file(raw.as_str(), &[0u8, 255u8, 128u8]).is_ok(), "write raw.bin");

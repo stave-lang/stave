@@ -40,7 +40,6 @@ import prims.xxhash;
 import std.debug;
 import std.io;
 import std.mem;
-import std.time;
 import std.vec;
 
 const NONE: u32 = lw.NONE;
@@ -1196,8 +1195,7 @@ fn cleanup_embed_lw_emit_tmp(dir: &str, raw: &str, empty: &str) {
 }
 
 test fn embed_bytes_rodata_dedup_static_relocs_and_ir_roundtrip() {
-    let ns = time.now_ns();
-    let dir = f"/tmp/stave-test-embed-lw-emit-a-{ns}";
+    let dir = test_kit.scratch_dir("embed-lw-emit-a");
     let raw_path = f"{dir}/raw.bin";
     let empty_path = f"{dir}/empty.bin";
     debug.assert(io.create_dir_all(dir.as_str()).is_ok(), "create embed lw_emit tmp dir");
@@ -1258,8 +1256,7 @@ test fn embed_bytes_rodata_dedup_static_relocs_and_ir_roundtrip() {
 }
 
 test fn static_and_const_view_aggregates_rodata_no_stack_copy() {
-    let ns = time.now_ns();
-    let dir = f"/tmp/stave-test-embed-lw-emit-b-{ns}";
+    let dir = test_kit.scratch_dir("embed-lw-emit-b");
     let raw_path = f"{dir}/raw.bin";
     let empty_path = f"{dir}/empty.bin";
     debug.assert(io.create_dir_all(dir.as_str()).is_ok(), "create embed lw_emit tmp dir");

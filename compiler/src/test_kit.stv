@@ -9,14 +9,17 @@ import items;
 import lex;
 import modules;
 import parse;
+import paths;
 import resdiag;
 import resolve;
 import source;
 import ast;
 import text;
 import std.debug;
+import std.io;
 import std.mem;
 import std.string;
+import std.time;
 import std.vec;
 
 // A stand-in `runtime.panic`: the fns lowering calls for contract checks, call sites and
@@ -240,4 +243,61 @@ pub fn has(hay: &[u8], needle: &str) -> bool {
 pub fn repo(rel: &str) -> string.String {
     let prefix = if files.is_file("std/core.stv") then "" else "../";
     return f"{prefix}{rel}";
+}
+
+// A scratch directory of tag older than this (by its last change) is left over.
+const SCRATCH_STALE_NS: u64 = 3_600_000_000_000;
+
+// A new directory `/tmp/stave-test-<tag>-<ns>` for one test fn call. Those of tag left over (a
+// test fn that fails stops before its own cleanup) are removed first.
+pub fn scratch_dir(tag: &str) -> string.String {
+    let ns = time.now_ns();
+    let dir = f"/tmp/stave-test-{tag}-{ns}";
+    debug.assert(io.create_dir_all(dir.as_str()).is_ok(), "create the scratch directory");
+    // the clock of file times is not time.now_ns's: the new directory's time is now
+    let now = match io.metadata(dir.as_str()) {
+        Result.Ok(m) => m.mtime_ns,
+        Result.Err(_) => 0,
+    };
+    let prefix = f"stave-test-{tag}-";
+    let pb = prefix.as_bytes();
+    match io.read_dir("/tmp") {
+        Result.Ok(ents) => {
+            for k in 0..ents.len() {
+                let e = &ents.as_slice()[k];
+                let nm = e.name.as_slice();
+                if !e.kind.is_dir() || nm.len() == pb.len() || !text.starts_with(nm, pb) || !all_digits(&nm[pb.len()..nm.len()]) { continue; }
+                let path = paths.join("/tmp", text.string_of(nm).as_str());
+                match io.metadata_nofollow(path.as_str()) {
+                    Result.Ok(m) => {
+                        if m.kind.is_dir() && m.mtime_ns + SCRATCH_STALE_NS < now { remove_tree(path.as_str()); }
+                    }
+                    Result.Err(_) => {}
+                }
+            }
+        }
+        Result.Err(_) => {}
+    }
+    return dir;
+}
+
+fn all_digits(b: &[u8]) -> bool {
+    for i in 0..b.len() {
+        if b[i] < 48 || b[i] > 57 { return false; }
+    }
+    return true;
+}
+
+// Removes dir and what is below it (a symlink itself, not its target).
+pub rec fn remove_tree(dir: &str) {
+    match io.read_dir(dir) {
+        Result.Ok(ents) => {
+            for k in 0..ents.len() {
+                let f = paths.join(dir, text.string_of(ents.as_slice()[k].name.as_slice()).as_str());
+                if ents.as_slice()[k].kind.is_dir() { remove_tree(f.as_str()); } else { let _ = io.remove_file(f.as_str()); }
+            }
+        }
+        Result.Err(_) => {}
+    }
+    let _ = io.remove_dir(dir);
 }

@@ -23,7 +23,6 @@ import std.idx;
 import std.io;
 import std.mem;
 import std.string;
-import std.time;
 import std.vec;
 
 const NONE: u32 = idx.NONE;
@@ -623,8 +622,7 @@ test fn embed_bytes_resolution_reads_and_errors() {
     debug.assert(mem.str_bytes(consteval.embed_reason(consteval.EM_NUL)).eq(mem.str_bytes("contains a NUL byte")), "nul reason");
 
     // 2. Real binary file reading (all 256 byte values, NULs, invalid UTF-8, empty file, subdirs, caching).
-    let ns = time.now_ns();
-    let dir = f"/tmp/stave-test-embed-consteval-{ns}";
+    let dir = test_kit.scratch_dir("embed-consteval");
     let sub_dir = f"{dir}/sub";
     let raw_path = f"{dir}/raw.bin";
     let empty_path = f"{dir}/empty.bin";

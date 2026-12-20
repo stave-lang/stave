@@ -2,6 +2,7 @@
 // directories and symlinks, `files.dir_key` on the real one, and `paths.cmp`, the order of keys.
 import files;
 import paths;
+import test_kit;
 import text;
 import std.debug;
 import std.io;
@@ -217,8 +218,7 @@ test fn order_relative() {
 }
 
 test fn discover_orders_same_named_packages_by_components() {
-    let ns = time.now_ns();
-    let base = f"/tmp/stave-test-files-d3-{ns}";
+    let base = test_kit.scratch_dir("files-d3");
     let root = f"{base}/root";
     let pq_slash = f"{base}/libs/p/q";
     let pq_dash = f"{base}/libs/p-q";
