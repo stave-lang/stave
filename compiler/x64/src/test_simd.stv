@@ -6,6 +6,7 @@ import func;
 import inst;
 import roles;
 import simd;
+import test_release;
 import vex_ops;
 import ir.bytes;
 import ir.features;
@@ -682,8 +683,7 @@ test fn gather_scatter_index_check_is_one_vector_test() {
         "}",
     ];
     let ld = open_ir("x86_64-linux-v2", true, &lines);
-    // no lane-by-lane `cmp; jae` (0F 83): one test and one branch per vector
-    let jae_rel32: [u8; 2] = [0x0f, 0x83];
+    // no lane-by-lane `cmp; jae` (cc 3): one test and one branch per vector
     // the length 2048 seen through `slice.len` of a `slice.make`: one vpgatherdd (opc 0x90)
     // after `vptest` (VEX.256 66 0F38 17) against the bits from 2^11 up; the scatter into a
     // length of 1000 compares with vpmaxud (0F38 3F)
@@ -693,19 +693,20 @@ test fn gather_scatter_index_check_is_one_vector_test() {
     let vptest_y: [u8; 2] = [0x7d, 0x17];
     let hi_bits: [u8; 8] = [0x00, 0xf8, 0xff, 0xff, 0x00, 0xf8, 0xff, 0xff];
     let le_999: [u8; 8] = [0xe7, 0x03, 0x00, 0x00, 0xe7, 0x03, 0x00, 0x00];
-    debug.assert(has_bytes(b1, &p_90) && has_bytes(b1, &vptest_y) && has_bytes(b1, &hi_bits) && has_bytes(b1, &le_999) && !has_bytes(b1, &jae_rel32) && c1.stack.traps, "a fixed-length gather and scatter check their indices with one vector test each");
-    // a run-time length: len - 1 (`jb` on 0: 0F 82) clamped with cmova (0F 47), broadcast
+    debug.assert(has_bytes(b1, &p_90) && has_bytes(b1, &vptest_y) && has_bytes(b1, &hi_bits) && has_bytes(b1, &le_999) && test_release.jcc_after_compare(b1, 3) == 0 && c1.stack.traps, "a fixed-length gather and scatter check their indices with one vector test each");
+    // a run-time length: len - 1 (`sub r11, 1`, then `jb` on 0, cc 2) clamped with cmova (0F 47),
+    // broadcast
     let c2 = compile_ok(&ld, 2);
     let b2 = c2.code.code.as_slice();
-    let jb_rel32: [u8; 2] = [0x0f, 0x82];
+    let sub_s0_1: [u8; 4] = [0x49, 0x83, 0xeb, 0x01];
     let cmova: [u8; 2] = [0x0f, 0x47];
-    debug.assert(has_bytes(b2, &jb_rel32) && has_bytes(b2, &cmova) && !has_bytes(b2, &jae_rel32), "a run-time length gather check is one vector compare");
+    debug.assert(jcc_after(b2, &sub_s0_1, 2) && has_bytes(b2, &cmova) && test_release.jcc_after_compare(b2, 3) == 0, "a run-time length gather check is one vector compare");
     // SSE: pmaxud (0F 38 3F) and ptest (0F 38 17)
     let c3 = compile_ok(&ld, 3);
     let b3 = c3.code.code.as_slice();
     let pmaxud: [u8; 3] = [0x0f, 0x38, 0x3f];
     let ptest: [u8; 3] = [0x0f, 0x38, 0x17];
-    debug.assert(has_bytes(b3, &pmaxud) && has_bytes(b3, &ptest) && !has_bytes(b3, &jae_rel32), "an SSE scatter checks its indices with pmaxud and ptest");
+    debug.assert(has_bytes(b3, &pmaxud) && has_bytes(b3, &ptest) && test_release.jcc_after_compare(b3, 3) == 0, "an SSE scatter checks its indices with pmaxud and ptest");
 }
 
 // Whether `op`, a register-form ModRM byte, then `imm` appear in code.
