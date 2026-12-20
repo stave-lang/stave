@@ -679,3 +679,108 @@ test fn gather_scatter_index_check_is_one_vector_test() {
     let ptest: [u8; 3] = [0x0f, 0x38, 0x17];
     debug.assert(has_bytes(b3, &pmaxud) && has_bytes(b3, &ptest) && !has_bytes(b3, &jae_rel32), "an SSE scatter checks its indices with pmaxud and ptest");
 }
+
+// Whether `op`, a register-form ModRM byte, then `imm` appear in code.
+fn has_op_imm(code: &[u8], op: &[u8], imm: u8) -> bool {
+    let n = op.len() + 2;
+    if code.len() < n { return false; }
+    for i in 0..(code.len() - n + 1) {
+        if code[i..i + op.len()].eq(op) && code[i + op.len()] >= 0xc0 && code[i + n - 1] == imm { return true; }
+    }
+    return false;
+}
+
+test fn permute_immediate_forms() {
+    let lines = [
+        "type t0 int u 32",
+        "type t1 int s 32",
+        "type t2 float 32",
+        "type t3 int u 64",
+        "type t4 int u 16",
+        "type t5 vec t2 4",
+        "type t6 vec t2 8",
+        "type t7 vec t3 4",
+        "type t8 vec t0 4",
+        "type t9 vec t4 8",
+        "type t10 vec t3 2",
+        "type t11 int u 8",
+        "type t12 vec t11 16",
+        "main @0",
+        "fn @0 t.main() -> t1 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @1 t.splat_lane1(t5) -> t5 {",
+        "b0(%0: t5):",
+        "  %1 = vec.permute t5 %0 1 1 1 1",
+        "  ret %1",
+        "}",
+        "fn @2 t.halves(t6) -> t6 needs(avx2) {",
+        "b0(%0: t6):",
+        "  %1 = vec.permute t6 %0 0 0 0 0 4 4 4 4",
+        "  ret %1",
+        "}",
+        "fn @3 t.qwords(t7) -> t7 needs(avx2) {",
+        "b0(%0: t7):",
+        "  %1 = vec.permute t7 %0 3 2 1 0",
+        "  ret %1",
+        "}",
+        "fn @4 t.splat0(t8) -> t8 needs(avx2) {",
+        "b0(%0: t8):",
+        "  %1 = vec.permute t8 %0 0 0 0 0",
+        "  ret %1",
+        "}",
+        "fn @5 t.words(t9) -> t9 {",
+        "b0(%0: t9):",
+        "  %1 = vec.permute t9 %0 1 0 3 2 4 5 6 7",
+        "  %2 = vec.permute t9 %1 0 1 2 3 7 6 5 4",
+        "  ret %2",
+        "}",
+        "fn @6 t.swap_qwords(t10) -> t10 {",
+        "b0(%0: t10):",
+        "  %1 = vec.permute t10 %0 1 0",
+        "  ret %1",
+        "}",
+        "fn @7 t.bytes(t12) -> t12 {",
+        "b0(%0: t12):",
+        "  %1 = vec.permute t12 %0 15 14 13 12 11 10 9 8 7 6 5 4 3 2 1 0",
+        "  ret %1",
+        "}",
+    ];
+    let ld = open_ir("x86_64-linux-v2", true, &lines);
+    let pshufb: [u8; 3] = [0x0f, 0x38, 0x00];
+    let vpermd: [u8; 1] = [0x36];
+    // pshufd (66 0F 70) with 0x55: lane 1 in every lane
+    let c1 = compile_ok(&ld, 1);
+    let b1 = c1.code.code.as_slice();
+    let pshufd: [u8; 3] = [0x66, 0x0f, 0x70];
+    debug.assert(has_op_imm(b1, &pshufd, 0x55) && !has_bytes(b1, &pshufb), "a dword pattern is pshufd by an immediate");
+    // vpermilps ymm (VEX.256 66 0F3A 04, W0: 7D 04) with 0x00 for the pattern of both halves
+    let c2 = compile_ok(&ld, 2);
+    let b2 = c2.code.code.as_slice();
+    let vpermilps_y: [u8; 2] = [0x7d, 0x04];
+    debug.assert(has_op_imm(b2, &vpermilps_y, 0x00) && !has_bytes(b2, &vpermd), "a float pattern repeated in both halves is vpermilps by an immediate");
+    // vpermq (VEX.256 66 0F3A 00, W1: FD 00) with 0x1b
+    let c3 = compile_ok(&ld, 3);
+    let b3 = c3.code.code.as_slice();
+    let vpermq: [u8; 2] = [0xfd, 0x00];
+    debug.assert(has_op_imm(b3, &vpermq, 0x1b) && !has_bytes(b3, &vpermd), "a qword pattern is vpermq by an immediate");
+    // vpbroadcastd (VEX.128 66 0F38 58: 79 58)
+    let c4 = compile_ok(&ld, 4);
+    let b4 = c4.code.code.as_slice();
+    let vpbroadcastd: [u8; 2] = [0x79, 0x58];
+    debug.assert(has_bytes(b4, &vpbroadcastd) && !has_bytes(b4, &pshufb), "a lane-0 splat is vpbroadcastd");
+    // pshuflw (F2 0F 70) 0xb1, then pshufhw (F3 0F 70) 0x1b
+    let c5 = compile_ok(&ld, 5);
+    let b5 = c5.code.code.as_slice();
+    let pshuflw: [u8; 3] = [0xf2, 0x0f, 0x70];
+    let pshufhw: [u8; 3] = [0xf3, 0x0f, 0x70];
+    debug.assert(has_op_imm(b5, &pshuflw, 0xb1) && has_op_imm(b5, &pshufhw, 0x1b) && !has_bytes(b5, &pshufb), "word patterns within quads are pshuflw / pshufhw");
+    // two qwords swapped: pshufd 0x4e
+    let c6 = compile_ok(&ld, 6);
+    let b6 = c6.code.code.as_slice();
+    debug.assert(has_op_imm(b6, &pshufd, 0x4e) && !has_bytes(b6, &pshufb), "a qword swap is pshufd 0x4e");
+    // bytes keep the generic pshufb
+    let c7 = compile_ok(&ld, 7);
+    debug.assert(has_bytes(c7.code.code.as_slice(), &pshufb), "a byte pattern stays pshufb");
+}

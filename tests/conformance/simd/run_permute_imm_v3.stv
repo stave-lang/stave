@@ -1,0 +1,81 @@
+//~ TARGET x86_64-linux-v3
+//~ ARGS --release
+//~ STDOUT run_permute_imm_v3.stdout
+// The 256-bit `permute` patterns x86-64 takes as one shuffle by an immediate (the same dword
+// pattern in both halves, any qword pattern, words within quads, a lane-0 splat) give the
+// lanes the pattern names, like the patterns that cross the halves.
+import std.io;
+
+fn f8(v: f32x8) -> f32x8 { return v.permute::<[2, 2, 2, 2, 6, 6, 6, 6]>(); }
+fn f8b(v: f32x8) -> f32x8 { return v.permute::<[3, 1, 0, 2, 7, 5, 4, 6]>(); }
+fn f8x(v: f32x8) -> f32x8 { return v.permute::<[7, 7, 7, 7, 7, 7, 7, 7]>(); }
+fn u8i(v: u32x8) -> u32x8 { return v.permute::<[1, 0, 3, 2, 5, 4, 7, 6]>(); }
+fn u8s(v: u32x8) -> u32x8 { return v.permute::<[0, 0, 0, 0, 0, 0, 0, 0]>(); }
+fn q4(v: u64x4) -> u64x4 { return v.permute::<[3, 0, 2, 1]>(); }
+fn d4(v: f64x4) -> f64x4 { return v.permute::<[2, 2, 0, 3]>(); }
+fn d4s(v: f64x4) -> f64x4 { return v.permute::<[0, 0, 0, 0]>(); }
+fn w16(v: u16x16) -> u16x16 { return v.permute::<[1, 0, 3, 2, 4, 5, 7, 6, 9, 8, 11, 10, 12, 13, 15, 14]>(); }
+fn f4s(v: f32x4) -> f32x4 { return v.permute::<[0, 0, 0, 0]>(); }
+fn f4(v: f32x4) -> f32x4 { return v.permute::<[3, 2, 1, 0]>(); }
+
+fn main() -> i32 {
+    // inputs written at run time, so that no permute folds
+    let mut fa: [f32; 8] = [0.0; 8];
+    let mut ua: [u32; 8] = [0; 8];
+    let mut qa: [u64; 4] = [0; 4];
+    let mut da: [f64; 4] = [0.0; 4];
+    let mut wa: [u16; 16] = [0; 16];
+    for k in 0usize..16 {
+        let x = k as% u32;
+        if k < 8 {
+            fa[k] = (x as~ f32) * 1.25 - 3.0;
+            ua[k] = x *% 10 +% 10;
+        }
+        if k < 4 {
+            qa[k] = (x as u64) *% 0x2222_0000_0001 +% 0xffff_ffff_0000_0000;
+            da[k] = (x as~ f64) * -8.5 + 0.5;
+        }
+        wa[k] = (x + 1) as% u16;
+    }
+    let mut fo: [f32; 32] = [0.0; 32];
+    f8(f32x8.load(&fa, 0)).store(&mut fo, 0);
+    f8b(f32x8.load(&fa, 0)).store(&mut fo, 8);
+    f8x(f32x8.load(&fa, 0)).store(&mut fo, 16);
+    f4s(f32x4.load(&fa, 4)).store(&mut fo, 24);
+    f4(f32x4.load(&fa, 4)).store(&mut fo, 28);
+    let mut uo: [u32; 16] = [0; 16];
+    u8i(u32x8.load(&ua, 0)).store(&mut uo, 0);
+    u8s(u32x8.load(&ua, 0)).store(&mut uo, 8);
+    let mut qo: [u64; 4] = [0; 4];
+    q4(u64x4.load(&qa, 0)).store(&mut qo, 0);
+    let mut dout: [f64; 8] = [0.0; 8];
+    d4(f64x4.load(&da, 0)).store(&mut dout, 0);
+    d4s(f64x4.load(&da, 0)).store(&mut dout, 4);
+    let mut wo: [u16; 16] = [0; 16];
+    w16(u16x16.load(&wa, 0)).store(&mut wo, 0);
+    for k in 0usize..32 {
+        let x = fo[k];
+        io.print(f" {x}");
+    }
+    io.print("\n");
+    for k in 0usize..16 {
+        let x = uo[k];
+        io.print(f" {x}");
+    }
+    io.print("\n");
+    for k in 0usize..4 {
+        let x = qo[k];
+        io.print(f" {x}");
+    }
+    for k in 0usize..8 {
+        let x = dout[k];
+        io.print(f" {x}");
+    }
+    io.print("\n");
+    for k in 0usize..16 {
+        let x = wo[k];
+        io.print(f" {x}");
+    }
+    io.print("\n");
+    return 0;
+}

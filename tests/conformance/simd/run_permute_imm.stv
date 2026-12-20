@@ -1,0 +1,79 @@
+//~ TARGET x86_64-linux
+//~ ARGS --release
+//~ STDOUT run_permute_imm.stdout
+// `permute` patterns that x86-64 takes as one shuffle by an immediate (dword lanes, qword lanes,
+// words within each quad) give the lanes the pattern names, like any other pattern.
+import std.io;
+
+fn f4(v: f32x4) -> f32x4 { return v.permute::<[1, 1, 1, 1]>(); }
+fn f4b(v: f32x4) -> f32x4 { return v.permute::<[3, 0, 2, 1]>(); }
+fn u4(v: u32x4) -> u32x4 { return v.permute::<[0, 0, 0, 0]>(); }
+fn u4b(v: u32x4) -> u32x4 { return v.permute::<[2, 3, 0, 1]>(); }
+fn q2(v: u64x2) -> u64x2 { return v.permute::<[1, 0]>(); }
+fn d2(v: f64x2) -> f64x2 { return v.permute::<[1, 1]>(); }
+fn w8lo(v: u16x8) -> u16x8 { return v.permute::<[1, 0, 3, 2, 4, 5, 6, 7]>(); }
+fn w8hi(v: u16x8) -> u16x8 { return v.permute::<[0, 1, 2, 3, 7, 6, 5, 4]>(); }
+fn w8both(v: u16x8) -> u16x8 { return v.permute::<[3, 3, 0, 1, 5, 4, 7, 7]>(); }
+fn w8cross(v: u16x8) -> u16x8 { return v.permute::<[4, 0, 1, 2, 3, 5, 6, 7]>(); }
+fn b16(v: u8x16) -> u8x16 { return v.permute::<[15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]>(); }
+
+fn main() -> i32 {
+    // inputs written at run time, so that no permute folds
+    let mut fa: [f32; 4] = [0.0; 4];
+    let mut ua: [u32; 4] = [0; 4];
+    let mut wa: [u16; 8] = [0; 8];
+    let mut ba: [u8; 16] = [0; 16];
+    for k in 0usize..16 {
+        let x = k as% u32;
+        if k < 4 {
+            fa[k] = (x as~ f32) * 1.5 - 2.0;
+            ua[k] = x *% 10 +% 10;
+        }
+        if k < 8 { wa[k] = (x + 1) as% u16; }
+        ba[k] = (x *% 7) as% u8;
+    }
+    let qa: [u64; 2] = [(ua[0] as u64) * 0x1111_2222_3333, (ua[3] as u64) * 0x5555_6666_7777];
+    let da: [f64; 2] = [(fa[1] as f64) * 0.25, (fa[3] as f64) - 8.0];
+    let mut fo: [f32; 8] = [0.0; 8];
+    f4(f32x4.load(&fa, 0)).store(&mut fo, 0);
+    f4b(f32x4.load(&fa, 0)).store(&mut fo, 4);
+    let mut uo: [u32; 8] = [0; 8];
+    u4(u32x4.load(&ua, 0)).store(&mut uo, 0);
+    u4b(u32x4.load(&ua, 0)).store(&mut uo, 4);
+    let mut qo: [u64; 2] = [0; 2];
+    q2(u64x2.load(&qa, 0)).store(&mut qo, 0);
+    let mut dout: [f64; 2] = [0.0; 2];
+    d2(f64x2.load(&da, 0)).store(&mut dout, 0);
+    let mut wo: [u16; 32] = [0; 32];
+    w8lo(u16x8.load(&wa, 0)).store(&mut wo, 0);
+    w8hi(u16x8.load(&wa, 0)).store(&mut wo, 8);
+    w8both(u16x8.load(&wa, 0)).store(&mut wo, 16);
+    w8cross(u16x8.load(&wa, 0)).store(&mut wo, 24);
+    let mut bo: [u8; 16] = [0; 16];
+    b16(u8x16.load(&ba, 0)).store(&mut bo, 0);
+    for k in 0usize..8 {
+        let x = fo[k];
+        io.print(f" {x}");
+    }
+    io.print("\n");
+    for k in 0usize..8 {
+        let x = uo[k];
+        io.print(f" {x}");
+    }
+    let q0 = qo[0];
+    let q1 = qo[1];
+    let d0 = dout[0];
+    let d1 = dout[1];
+    io.print(f"\n{q0} {q1} {d0} {d1}\n");
+    for k in 0usize..32 {
+        let x = wo[k];
+        io.print(f" {x}");
+    }
+    io.print("\n");
+    for k in 0usize..16 {
+        let x = bo[k];
+        io.print(f" {x}");
+    }
+    io.print("\n");
+    return 0;
+}
