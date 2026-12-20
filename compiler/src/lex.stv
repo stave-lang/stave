@@ -58,6 +58,15 @@ const C_WS: u8 = 8;
 // starts no token: not whitespace, an identifier or digit byte, a quote, or punctuation
 const C_BAD: u8 = 16;
 
+// The 16-byte skips classify each byte by its two nibbles: NIB_HI[b >> 4] & NIB_LO[b & 15] has a
+// bit of N_ID iff b is an identifier byte `[0-9A-Za-z_]` (C_IDCONT), of N_WS iff b is whitespace
+// (C_WS). Bits: 1 `0-9`; 2 `A-O a-o`; 4 `P-Z p-z`; 8 `_`; 16 ` `; 32 `\t \n \r`. No byte from 0x80
+// up has a bit (its high nibble's entry is 0).
+const NIB_HI: [u8; 16] = [0x20u8, 0, 0x10, 0x01, 0x02, 0x0c, 0x02, 0x04, 0, 0, 0, 0, 0, 0, 0, 0];
+const NIB_LO: [u8; 16] = [0x15u8, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x27, 0x26, 0x02, 0x02, 0x22, 0x02, 0x0a];
+const N_ID: u8 = 0x0f;
+const N_WS: u8 = 0x30;
+
 // A keyword slot several fixed words hash to: those words are found by `keyword_scan`. No
 // terminal id is this value (NTERM < KW_MANY < NO_KIND).
 const KW_MANY: u8 = 254;
@@ -350,9 +359,40 @@ impl Lexer {
     }
 
     fn skip_idcont(&self, src: &[u8], j0: usize) -> usize {
+        return self.skip_class(src, j0, N_ID, C_IDCONT);
+    }
+
+    // The first offset at or after j0 whose byte is not of class c (C_IDCONT or C_WS, whose
+    // nibble bits are nb), else src.len(): 16 bytes a step while a whole block lies inside src
+    // (the nibble tables, one compare, the lowest bit of the mask), then byte by byte.
+    fn skip_class(&self, src: &[u8], j0: usize, nb: u8, c: u8) -> usize {
+        let n = src.len();
         let mut j = j0;
-        while j < src.len() && self.class[src[j] as usize] & C_IDCONT != 0 { j = j + 1; }
+        if j + 16 <= n {
+            let hi = u8x16.load(&NIB_HI, 0);
+            let lo = u8x16.load(&NIB_LO, 0);
+            let low = u8x16.splat(15);
+            let want = u8x16.splat(nb);
+            let zero = u8x16.splat(0);
+            while j + 16 <= n {
+                let v = u8x16.load(src, j);
+                let other = ((hi.lookup(v >> 4) & lo.lookup(v & low) & want) == zero).to_bits();
+                if other != 0 { return j + (other.ctz() as usize); }
+                j = j + 16;
+            }
+        }
+        while j < n && self.class[src[j] as usize] & c != 0 { j = j + 1; }
         return j;
+    }
+
+    // The offset of the first non-whitespace byte at or after j0, else src.len().
+    pub fn skip_ws(&self, src: &[u8], j0: usize) -> usize {
+        return self.skip_class(src, j0, N_WS, C_WS);
+    }
+
+    // The end of the identifier bytes from j0 (`[0-9A-Za-z_]*`).
+    pub fn idcont_end(&self, src: &[u8], j0: usize) -> usize {
+        return self.skip_idcont(src, j0);
     }
 
     // The terminal of fixed spelling s (nonempty, its first byte an identifier start), or
@@ -417,7 +457,8 @@ impl Lexer {
         while i < limit {
             let c = src[i];
             if self.class[c as usize] & C_WS != 0 {
-                i = i + 1;
+                // the byte at limit starts an invalid sequence, so no whitespace run passes it
+                i = self.skip_ws(src, i + 1);
                 continue;
             }
             if c == B_SLASH && at(src, i + 1) == B_SLASH {
@@ -479,7 +520,7 @@ impl Lexer {
         while i < n {
             let c = text[i];
             if self.class[c as usize] & C_WS != 0 {
-                i = i + 1;
+                i = self.skip_ws(text, i + 1);
                 continue;
             }
             if c == B_SLASH && at(text, i + 1) == B_SLASH {
