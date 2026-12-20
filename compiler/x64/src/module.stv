@@ -26,7 +26,13 @@ import obj.image;
 import obj.stub;
 import prims.ragged;
 import std.mem;
+import std.thread;
 import std.vec;
+
+// Below this many fns in a chunk, `emit` compiles them on the calling thread.
+pub const MIN_PAR_FNS: usize = 32;
+// The fns `emit` compiles at once: their code is held until each is defined, in text order.
+pub const PAR_CHUNK: usize = 2048;
 
 // What `emit` defined.
 pub struct Emitted {
@@ -165,6 +171,14 @@ pub fn site_files(m: &model.Module) -> vec.Vec<u32> {
 // the reserve-table slot the fn's entry probes (`cg.NONE`, and every fn past the end: none). A
 // fault of a fn carries the fn.
 pub fn emit(m: &model.Module, release: bool, baseline: u64, reserve_slots: &[u32], img: &mut image.Image) -> Result<Emitted, cg.Fault> {
+    return emit_split(m, release, baseline, reserve_slots, img, MIN_PAR_FNS, PAR_CHUNK);
+}
+
+// `emit`, compiling the fns `chunk` at a time, those of a chunk of at least `min_par` on
+// `thread.par_for_mut`. `func.compile` reads only m and the context, so the code, the faults,
+// and the pending fns do not depend on min_par, chunk, or the worker count: each chunk is
+// consumed in text order, as one thread compiles it.
+pub fn emit_split(m: &model.Module, release: bool, baseline: u64, reserve_slots: &[u32], img: &mut image.Image, min_par: usize, chunk: usize) -> Result<Emitted, cg.Fault> {
     if img.machine != image.M_X86_64 { return Result.Err(cg.unsup("image machine is not x86-64")); }
     let nf = m.fns();
     // fns with bodies, in text order
@@ -216,8 +230,8 @@ pub fn emit(m: &model.Module, release: bool, baseline: u64, reserve_slots: &[u32
     }
     let signal = known_sym(m, &cx.known, "runtime.panic.on_signal", func_sym.as_slice());
     if signal != cg.NONE { cx.signal_sym = stubs.tail_stub(img, stubs.SIGNAL, signal, true)?; }
-    let thread = known_sym(m, &cx.known, "runtime.thread.entry", func_sym.as_slice());
-    if thread != cg.NONE { cx.thread_sym = stubs.tail_stub(img, stubs.THREAD, thread, false)?; }
+    let thread_entry = known_sym(m, &cx.known, "runtime.thread.entry", func_sym.as_slice());
+    if thread_entry != cg.NONE { cx.thread_sym = stubs.tail_stub(img, stubs.THREAD, thread_entry, false)?; }
     // the site table: files in first-use order, each split into line-table directory and name
     let file_of = site_files(m);
     let mut file_ids = vec.Vec::<u32>.new();
@@ -272,24 +286,46 @@ pub fn emit(m: &model.Module, release: bool, baseline: u64, reserve_slots: &[u32
     }
     let mut pending = vec.Vec::<u32>.new();
     let mut pending_entry = ragged.Ragged::<u8>.new();
-    for k in 0..order.len() {
-        let f = order.as_slice()[k];
-        match func.compile(m, &cx, f) {
-            Result.Ok(c) => {
-                stack.as_mut_slice()[f as usize] = c.stack;
-                stubs.define_code(img, func_sym.as_slice()[f as usize], &c.code)?;
-            }
-            Result.Err(e) => {
-                if e.kind != cg.FK_NOT_BUILT {
-                    return Result.Err(e);
+    let ord = order.as_slice();
+    let step = if chunk == 0 then 1 else chunk;
+    let mut built = vec.Vec::<Option<Result<func.Compiled, cg.Fault>>>.new();
+    let mut k0: usize = 0;
+    while k0 < ord.len() {
+        let k1 = if ord.len() - k0 > step then k0 + step else ord.len();
+        built.clear();
+        for _k in k0..k1 {
+            built.push(Option.None);
+        }
+        if k1 - k0 >= min_par {
+            let part = &ord[k0..k1];
+            thread.par_for_mut(built.as_mut_slice(), fn(i: usize, r: &mut Option<Result<func.Compiled, cg.Fault>>) {
+                *r = Option.Some(func.compile(m, &cx, part[i]));
+            });
+        }
+        for k in k0..k1 {
+            let f = ord[k];
+            let res = match mem.replace(&mut built.as_mut_slice()[k - k0], Option.None) {
+                Option.Some(r) => r,
+                Option.None => func.compile(m, &cx, f),
+            };
+            match res {
+                Result.Ok(c) => {
+                    stack.as_mut_slice()[f as usize] = c.stack;
+                    stubs.define_code(img, func_sym.as_slice()[f as usize], &c.code)?;
                 }
-                // the definition the code would get fails whatever the code is
-                let s = func_sym.as_slice()[f as usize];
-                if img.kind(s as usize) != image.S_UNDEF { stubs.defined(img, image.DEF_TWICE, s)?; }
-                pending.push(f);
-                pending_entry.push_row(e.msg.as_slice());
+                Result.Err(e) => {
+                    if e.kind != cg.FK_NOT_BUILT {
+                        return Result.Err(e);
+                    }
+                    // the definition the code would get fails whatever the code is
+                    let s = func_sym.as_slice()[f as usize];
+                    if img.kind(s as usize) != image.S_UNDEF { stubs.defined(img, image.DEF_TWICE, s)?; }
+                    pending.push(f);
+                    pending_entry.push_row(e.msg.as_slice());
+                }
             }
         }
+        k0 = k1;
     }
     let entry = known_sym(m, &cx.known, "runtime.start.entry", func_sym.as_slice());
     if entry != cg.NONE {

@@ -1,6 +1,7 @@
 // Tests of the module level what no IR text reaches through `betool emit`: an image of another
 // machine, reserve slots, stack and reserve tables the caller defined, the image's refusal texts,
-// and the site-table path of a file.
+// the site-table path of a file, and code that does not depend on how the fns are split across
+// threads.
 import asm;
 import cg;
 import module;
@@ -9,6 +10,7 @@ import test_release;
 import ir.bytes;
 import ir.features;
 import ir.load;
+import ir.model;
 import ir.read;
 import obj.elf;
 import obj.image;
@@ -445,4 +447,55 @@ test fn module_without_dl_open_stays_static_and_zeroes_dl_sym_error() {
     let ue = module.emit(&uld.m, false, features.baseline(uld.m.target), &none, &mut uimg).unwrap();
     module.finish(&mut uimg, &ue).unwrap();
     debug.assert(uimg.needed_count() == 0 && uimg.lookup(mem.str_bytes("dlopen")) == image.NONE, "unreachable dl_open keeps image static");
+}
+
+// A module of `runtime.start.entry`, an `i32` `main`, and n fns `app.fK` returning K.
+fn many(n: usize) -> read.Loaded {
+    let head = ["stave.ir 4 \"x86_64-linux-v2\" debug checked", "type t0 int u size", "type t1 ptr const t0", "type t2 int s 32", "main @1", "fn @0 runtime.start.entry(t1) known {", "b0(%0: t1):", "  %1 = call t2 @1", "  unreachable", "}", "fn @1 main.main() -> t2 {", "b0():", "  ret 0", "}"];
+    let mut o = vec.Vec::<u8>.new();
+    for i in 0..head.len() {
+        bytes.push_str(&mut o, head[i]);
+        o.push(10);
+    }
+    for k in 0..n {
+        bytes.push_str(&mut o, "fn @");
+        bytes.push_u64(&mut o, (k + 2) as u64);
+        bytes.push_str(&mut o, " app.f");
+        bytes.push_u64(&mut o, k as u64);
+        bytes.push_str(&mut o, "() -> t2 {\nb0():\n  ret ");
+        bytes.push_u64(&mut o, k as u64);
+        bytes.push_str(&mut o, "\n}\n");
+    }
+    let ld = read.read(o.as_slice());
+    debug.assert(ld.ok(), "the text reads");
+    return ld;
+}
+
+// The linked image of m, its fns compiled `chunk` at a time, on threads from `min_par` fns.
+fn split_elf(m: &model.Module, release: bool, min_par: usize, chunk: usize) -> vec.Vec<u8> {
+    let mut img = image.Image.new(image.M_X86_64, image.Options.debug(image.M_X86_64));
+    let none = [0u32; 0];
+    match module.emit_split(m, release, features.baseline(m.target), &none, &mut img, min_par, chunk) {
+        Result.Ok(e) => {
+            debug.assert(e.pending.len() == 0, "every fn is built");
+            match module.finish(&mut img, &e) {
+                Result.Ok(u) => {}
+                Result.Err(f) => { debug.assert(false, "finish"); }
+            }
+        }
+        Result.Err(f) => { debug.assert(false, "the module emits"); }
+    }
+    return elf.link(&img).unwrap();
+}
+
+test fn code_does_not_depend_on_the_thread_split() {
+    let ld = many(75);
+    let rel = [false, true];
+    for r in 0..rel.len() {
+        let one = split_elf(&ld.m, rel[r], 1000000, module.PAR_CHUNK);
+        let par = split_elf(&ld.m, rel[r], 1, 7);
+        let whole = split_elf(&ld.m, rel[r], 1, module.PAR_CHUNK);
+        debug.assert(one.as_slice().eq(par.as_slice()), "chunks of 7 on threads give the one-thread image");
+        debug.assert(one.as_slice().eq(whole.as_slice()), "one chunk on threads gives the one-thread image");
+    }
 }
