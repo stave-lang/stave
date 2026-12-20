@@ -23,9 +23,13 @@
 // `STAVE_TEST_VERIFY_LINK=1` every test is also linked alone and the two compared, exit 3 on a
 // difference). Their processes run first, on up to `-j N` threads (`--jobs N`; default
 // `STAVE_JOBS`, else the CPU count; never more than the CPU count); then the other `test fn`s
-// are built and run one at a time. The report and stderr follow selection order whatever N is.
-// `--shard K/N` (a package only, not with `--input`) runs only the selected `test fn`s at
-// selection indexes i with i mod N = K - 1, and the summary counts those.
+// are built and run one at a time. The report and stderr follow selection order whatever N is,
+// and a shared test that timed out beside other test processes runs again alone, that run being
+// its outcome (a time limit is wall time, which the others stretch). `--shard K/N` (a package
+// only, not with `--input`) runs only the selected `test fn`s at selection indexes i with
+// i mod N = K - 1, and the summary counts those. `STAVE_TEST_TIMES=1` adds a stderr line per
+// `test fn` in selection order: the wall time of its process (when not shared, of its build and
+// process).
 //
 // Not here (exit 2): an AArch64 `--target` (an AArch64 `TARGET` annotation is the test's
 // `needs codegen` verdict), `--runner` on non-wasm32 targets, `--target gpu-sm86` (`GPU_TARGET_REFUSAL`),
@@ -57,6 +61,7 @@ import std.num;
 import std.process;
 import std.string;
 import std.thread;
+import std.time;
 import std.vec;
 
 const USAGE: &str = "usage: stave test [PATH] [--release] [--target T] [--filter S [--exact]] [--runner CMD] [--input N] [--timeout S] [-j N] [--shard K/N]\n";
@@ -527,10 +532,8 @@ pub fn run_test_set(cli: &TestCli, target: &files.Target, runnable: bool, limit_
             }
         }
     }
-    let verify = match env.var("STAVE_TEST_VERIFY_LINK") {
-        Option.Some(v) => text.eq_str(v.as_bytes(), "1"),
-        Option.None => false,
-    };
+    let verify = env_on("STAVE_TEST_VERIFY_LINK");
+    let times = env_on("STAVE_TEST_TIMES");
     for j in 0..picked.len() {
         let k = picked.as_slice()[j];
         let mut field = vec.Vec::<u8>.new();
@@ -556,12 +559,14 @@ pub fn run_test_set(cli: &TestCli, target: &files.Target, runnable: bool, limit_
         io.eprint(f"stave: test fns: {nv} shared executables equal their own links\n");
     }
     let mut ran = vec.Vec::<Option<Result<process.Ran, string.String>>>.with_capacity(shared.len());
+    let mut ran_ns = vec.Vec::<u64>.with_capacity(shared.len());
     for _i in 0..shared.len() {
         ran.push(Option.None);
+        ran_ns.push(0);
     }
     if runnable && shared.len() > 0 {
         match &mut se {
-            Option.Some(e) => { run_shared(&mut e.linked, shared.as_slice(), &p, jobs_of(cli), &mut ran); }
+            Option.Some(e) => { run_shared(&mut e.linked, shared.as_slice(), &p, jobs_of(cli), &mut ran, &mut ran_ns); }
             Option.None => {}
         }
     }
@@ -569,10 +574,12 @@ pub fn run_test_set(cli: &TestCli, target: &files.Target, runnable: bool, limit_
         let k = picked.as_slice()[j];
         let si = shared_of.as_slice()[j];
         if si == NO_IDX {
+            let t0 = time.now_ns();
             match run_test(&mut module, &ts.gpu, &p, k, ts.names.row(k), ts.fns.as_slice()[k], &ts.doms.as_slice()[k], rep) {
                 Result.Ok(_) => {}
                 Result.Err(code) => { return code; }
             }
+            if times { print_time(ts.names.row(k), time.now_ns() - t0); }
             continue;
         }
         if !runnable {
@@ -583,8 +590,22 @@ pub fn run_test_set(cli: &TestCli, target: &files.Target, runnable: bool, limit_
             Option.Some(r) => { record_built_outcome(p.root.as_str(), p.release, p.target.as_str(), ts.names.row(k), r, p.timeout_secs, rep); }
             Option.None => { return fmt_cmd.internal_error("test fns: a shared test did not run"); }
         }
+        if times { print_time(ts.names.row(k), ran_ns.as_slice()[si]); }
     }
     return if rep.failed() == 0 then fmt_cmd.EXIT_OK else fmt_cmd.EXIT_USER;
+}
+
+fn env_on(name: &str) -> bool {
+    return match env.var(name) {
+        Option.Some(v) => text.eq_str(v.as_bytes(), "1"),
+        Option.None => false,
+    };
+}
+
+fn print_time(name: &[u8], ns: u64) {
+    let nm = text.string_of(name);
+    let ms = ns / 1_000_000;
+    io.eprint(f"stave: test fns: {nm}: {ms} ms\n");
 }
 
 // A selected `test fn` of the shared executable: its index, and its call field.
@@ -594,11 +615,12 @@ struct SharedTest {
 }
 
 // A thread of `run_shared`: its copy of the executable, and per test it ran, the test's index in
-// the shared list and the outcome.
+// the shared list, the outcome, and the wall time of the process.
 struct Lane {
     file: vec.Vec<u8>,
     done: vec.Vec<usize>,
     res: vec.Vec<Result<process.Ran, string.String>>,
+    ns: vec.Vec<u64>,
 }
 
 // Links test fn f on its own (`link`) and compares that file with the shared one for f's call
@@ -624,8 +646,8 @@ fn verify_shared(m: &mut model.Module, gpu: &lw_gpu.GpuData, p: &Plan, se: &Opti
 }
 
 // Runs the shared tests on up to `jobs` threads, each test in a copy of `lk.file` with its call
-// field written, its outcome into ran[i] (tests claimed in list order).
-fn run_shared(lk: &mut elf.Retargetable, tests: &[SharedTest], p: &Plan, jobs: usize, ran: &mut vec.Vec<Option<Result<process.Ran, string.String>>>) {
+// field written, its outcome into ran[i] and its time into ran_ns[i] (tests claimed in list order).
+fn run_shared(lk: &mut elf.Retargetable, tests: &[SharedTest], p: &Plan, jobs: usize, ran: &mut vec.Vec<Option<Result<process.Ran, string.String>>>, ran_ns: &mut vec.Vec<u64>) {
     let at = lk.at();
     let mut n = if jobs < tests.len() then jobs else tests.len();
     if n == 0 { n = 1; }
@@ -633,7 +655,7 @@ fn run_shared(lk: &mut elf.Retargetable, tests: &[SharedTest], p: &Plan, jobs: u
     for li in 0..n {
         let mut file = vec.Vec::<u8>.new();
         if li + 1 < n { file.extend_from_slice(lk.file.as_slice()); } else { file = mem.replace(&mut lk.file, vec.Vec::<u8>.new()); }
-        lanes.push(Lane.{ file: file, done: vec.Vec::<usize>.new(), res: vec.Vec::<Result<process.Ran, string.String>>.new() });
+        lanes.push(Lane.{ file: file, done: vec.Vec::<usize>.new(), res: vec.Vec::<Result<process.Ran, string.String>>.new(), ns: vec.Vec::<u64>.new() });
     }
     let next = atomic.Usize.new(0);
     if n == 1 {
@@ -651,25 +673,46 @@ fn run_shared(lk: &mut elf.Retargetable, tests: &[SharedTest], p: &Plan, jobs: u
                 Option.Some(r) => {
                     let i = lane.done.pop().unwrap();
                     ran.as_mut_slice()[i] = Option.Some(r);
+                    ran_ns.as_mut_slice()[i] = lane.ns.pop().unwrap();
                 }
                 Option.None => { break; }
             }
         }
     }
+    if n == 1 { return; }
+    // a test that timed out beside others runs again alone
+    for i in 0..tests.len() {
+        let timed_out = match &ran.as_slice()[i] {
+            Option.Some(Result.Ok(r)) => r.timed_out,
+            _ => false,
+        };
+        if !timed_out { continue; }
+        let (r, ns) = run_in(&mut ls[0].file, at, &tests[i], p);
+        ran.as_mut_slice()[i] = Option.Some(r);
+        ran_ns.as_mut_slice()[i] = ns;
+    }
 }
 
-// Claims tests from next until none is left and runs each in lane.file.
+// Writes t's call field into the shared file and runs it: the outcome, and the wall time of the
+// process.
+fn run_in(file: &mut vec.Vec<u8>, at: usize, t: &SharedTest, p: &Plan) -> (Result<process.Ran, string.String>, u64) {
+    let fd = t.field.as_slice();
+    let buf = file.as_mut_slice();
+    for b in 0..fd.len() {
+        buf[at + b] = fd[b];
+    }
+    let t0 = time.now_ns();
+    let r = run_test_bin(p, t.k, file.as_slice());
+    return (r, time.now_ns() - t0);
+}
+
+// Claims tests from next until none is left and runs each in lane.file (`run_in`).
 fn run_lane(lane: &mut Lane, at: usize, tests: &[SharedTest], p: &Plan, next: &atomic.Usize) {
     loop {
         let i = next.fetch_add(1);
         if i >= tests.len() { break; }
-        let t = &tests[i];
-        let fd = t.field.as_slice();
-        let buf = lane.file.as_mut_slice();
-        for b in 0..fd.len() {
-            buf[at + b] = fd[b];
-        }
-        let r = run_test_bin(p, t.k, lane.file.as_slice());
+        let (r, ns) = run_in(&mut lane.file, at, &tests[i], p);
+        lane.ns.push(ns);
         lane.done.push(i);
         lane.res.push(r);
     }
