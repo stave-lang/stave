@@ -837,6 +837,26 @@ pub fn emit_and_link_with(rm: &model.Module, gpu: &lw_gpu.GpuData, wasm_init: Op
     if bytes.is_gpu_target(rm.target) {
         return emit_and_link_gpu_target(rm, &gpu_opts, t_start, err, out);
     }
+    let (img, _) = emit_x86(rm, gpu, release, t_start, err, out)?;
+    let t_emitted = t_start + out.codegen_ns;
+    match elf.link(&img) {
+        Result.Ok(b) => {
+            out.link_ns = time.now_ns() - t_emitted;
+            return Result.Ok(b);
+        }
+        Result.Err(msg) => {
+            bytes.push_str(err, "stave: internal compiler error: link failed: ");
+            err.extend_from_slice(msg.as_slice());
+            err.push(10);
+            return Result.Err(EXIT_BUG);
+        }
+    }
+}
+
+// The finished x86-64 image of `rm` (code, stack tables, `.stave.gpu` payload) and the image
+// symbol of each FuncId (`cg.NONE`: no code). Sets `out.codegen_ns` (from `t_start`), `out.rep`,
+// and `out.graph`; Err: the exit status, its message in `err`.
+fn emit_x86(rm: &model.Module, gpu: &lw_gpu.GpuData, release: bool, t_start: u64, err: &mut vec.Vec<u8>, out: &mut Emit) -> Result<(image.Image, vec.Vec<u32>), i32> {
     let mut graph: Option<stack.Graph> = Option.None;
     let mut reserve_slots = vec.Vec::<u32>.new();
     if rm.has_stack {
@@ -931,18 +951,65 @@ pub fn emit_and_link_with(rm: &model.Module, gpu: &lw_gpu.GpuData, wasm_init: Op
             return Result.Err(code);
         }
     }
-    match elf.link(&img) {
-        Result.Ok(b) => {
-            out.link_ns = time.now_ns() - t_emitted;
-            return Result.Ok(b);
-        }
-        Result.Err(msg) => {
-            bytes.push_str(err, "stave: internal compiler error: link failed: ");
-            err.extend_from_slice(msg.as_slice());
-            err.push(10);
-            return Result.Err(EXIT_BUG);
-        }
+    let syms = mem.replace(&mut emitted.func_syms, vec.Vec::<u32>.new());
+    return Result.Ok((img, syms));
+}
+
+// The x86-64 executable of a module for many entry fns, linked once. Only `__stave_main` depends
+// on the entry (`module.emit` reads `m.main` there alone, without a stack section): its code by
+// `stubs.main_unit` and its one relocation, the call. So for an entry f of the same `main_unit`,
+// the executable `emit_and_link_full` links with `m.main = f` is `linked.file` with the call
+// field replaced (`entry_field`).
+pub struct SharedEntry {
+    pub linked: elf.Retargetable,
+    func_syms: vec.Vec<u32>,
+    unit: bool,
+}
+
+// Links rm (x86-64, no stack section) with `rm.main = main` for `entry_field`. None: rm is no
+// such module, or emitting or linking it fails; then each entry is linked on its own, which
+// reports the failure.
+pub fn link_shared_entry(rm: &mut model.Module, gpu: &lw_gpu.GpuData, main: u32) -> Option<SharedEntry> {
+    if bytes.is_wasm_target(rm.target) || bytes.is_gpu_target(rm.target) || rm.has_stack { return Option.None; }
+    if (main as usize) >= rm.fns() || !rm.has_body(main as usize) { return Option.None; }
+    let mut unit = true;
+    match stubs.main_unit(&*rm, main) {
+        Result.Ok(u) => { unit = u; }
+        Result.Err(_) => { return Option.None; }
     }
+    rm.main = main;
+    let mut err = vec.Vec::<u8>.new();
+    let mut out = Emit.new();
+    let release = rm.mode == model.MODE_RELEASE;
+    match emit_x86(&*rm, gpu, release, time.now_ns(), &mut err, &mut out) {
+        Result.Ok((img, syms)) => {
+            let id = img.lookup(mem.str_bytes(stubs.MAIN));
+            if id == image.NONE { return Option.None; }
+            match elf.link_retargetable(&img, id) {
+                Result.Ok(lk) => { return Option.Some(SharedEntry.{ linked: lk, func_syms: syms, unit: unit }); }
+                Result.Err(_) => { return Option.None; }
+            }
+        }
+        Result.Err(_) => { return Option.None; }
+    }
+}
+
+// The call field of `__stave_main` for entry fn f of the module `se` was linked from, into out;
+// false: the executable for f is not `se.linked.file` with that field replaced (link it on its
+// own).
+pub fn entry_field(se: &SharedEntry, rm: &model.Module, f: u32, out: &mut vec.Vec<u8>) -> bool {
+    out.clear();
+    let i = f as usize;
+    if i >= rm.fns() || i >= se.func_syms.len() || !rm.has_body(i) { return false; }
+    let sym = se.func_syms.as_slice()[i];
+    if sym == cg.NONE { return false; }
+    match stubs.main_unit(rm, f) {
+        Result.Ok(u) => {
+            if u != se.unit { return false; }
+        }
+        Result.Err(_) => { return false; }
+    }
+    return se.linked.field(sym, out);
 }
 
 fn has_symbol_export(m: &model.Module) -> bool {
