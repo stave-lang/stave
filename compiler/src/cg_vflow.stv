@@ -121,6 +121,9 @@ pub struct Fl {
     pub tbad: bool,
     pub cast: bool,
     pub unit_open: bool,
+    // the key of `fn()` once looked up (`unit_fn_key`)
+    pub unit_key: u32,
+    pub unit_keyed: bool,
     // unmade ADTs from pointer casts, un-substituted cast types, and nodes hitting `layout.TALL`
     pub cast_adts: vec.Vec<u32>,
     pub cast_sub_ty: vec.Vec<u32>,
@@ -179,6 +182,8 @@ pub fn flow_new() -> Fl {
         tbad: false,
         cast: false,
         unit_open: false,
+        unit_key: NONE,
+        unit_keyed: false,
         cast_adts: vec.Vec::<u32>.new(),
         cast_sub_ty: vec.Vec::<u32>.new(),
         cast_sub_lo: col.filled(1, 0u32),
@@ -335,7 +340,10 @@ pub fn member(fl: &mut Fl, k: u32, v: u32, site: u32) {
     fl.m_site.push(site);
 }
 
+// The key of `fn()`, the type of a `spawn` body. The table does not change while one flow is
+// built, so the first answer stands and later calls skip the scan of the table.
 pub fn unit_fn_key(tab: &types.Table, fl: &mut Fl) -> u32 {
+    if fl.unit_keyed { return fl.unit_key; }
     let mut unit_ty = NONE;
     for i in 0..tab.len() {
         let t = i as% u32;
@@ -350,7 +358,10 @@ pub fn unit_fn_key(tab: &types.Table, fl: &mut Fl) -> u32 {
             }
         }
     }
-    return fn_key(tab, fl, unit_ty);
+    let k = fn_key(tab, fl, unit_ty);
+    fl.unit_key = k;
+    fl.unit_keyed = true;
+    return k;
 }
 
 // Collects local fn-valued bindings whose AST uses are not plain copy reads or assignment targets.
