@@ -1,0 +1,177 @@
+// C2's float folds (contracts/opt-passes.md C2 "Floats") on `f32` and `f64` constants, given by
+// their IEEE bits. An op is computed in its operands' format with IEEE round to nearest even, so
+// an `f32` op is an `f32` op here too; the int to float conversions and the float to int
+// saturation are exact integer code, not the host's conversions. A NaN result is never folded:
+// the callers get `false` for it.
+import ir.arith;
+import ir.generated.ir_text_terminals as term;
+import std.mem;
+
+const ONES: u64 = 0xffff_ffff_ffff_ffff;
+const F64_SIGN: u64 = 0x8000_0000_0000_0000;
+const F32_SIGN: u64 = 0x8000_0000;
+
+// Whether bits b of the format (`f32` when `single`) are a NaN.
+pub fn is_nan(single: bool, b: u64) -> bool {
+    if single { return (b & 0x7f80_0000) == 0x7f80_0000 && (b & 0x007f_ffff) != 0; }
+    return (b & 0x7ff0_0000_0000_0000) == 0x7ff0_0000_0000_0000 && (b & 0x000f_ffff_ffff_ffff) != 0;
+}
+
+fn is_zero(single: bool, b: u64) -> bool {
+    return (b & (if single then F32_SIGN - 1 else F64_SIGN - 1)) == 0;
+}
+
+fn negative(single: bool, b: u64) -> bool {
+    return (b & (if single then F32_SIGN else F64_SIGN)) != 0;
+}
+
+fn f32_of(b: u64) -> f32 {
+    return mem.f32_from_bits(b as% u32);
+}
+
+fn bits32(x: f32) -> u64 {
+    return mem.f32_bits(x) as u64;
+}
+
+// `x < y` on two values that are no NaN, -0.0 below +0.0 (the order of `min` and `max`).
+fn below(single: bool, a: u64, b: u64) -> bool {
+    if is_zero(single, a) && is_zero(single, b) { return negative(single, a) && !negative(single, b); }
+    if single { return f32_of(a) < f32_of(b); }
+    return mem.f64_from_bits(a) < mem.f64_from_bits(b);
+}
+
+// `add sub mul div min max` of a and b: (folds, bits).
+pub fn binary(op: u16, single: bool, a: u64, b: u64) -> (bool, u64) {
+    if is_nan(single, a) || is_nan(single, b) { return (false, 0); }
+    let mut r: u64 = 0;
+    if op == term.IR_T_KW_MIN {
+        r = if below(single, b, a) then b else a;
+    } else if op == term.IR_T_KW_MAX {
+        r = if below(single, a, b) then b else a;
+    } else if single {
+        let x = f32_of(a);
+        let y = f32_of(b);
+        if op == term.IR_T_KW_ADD {
+            r = bits32(x + y);
+        } else if op == term.IR_T_KW_SUB {
+            r = bits32(x - y);
+        } else if op == term.IR_T_KW_MUL {
+            r = bits32(x * y);
+        } else if op == term.IR_T_KW_DIV {
+            r = bits32(x / y);
+        } else {
+            return (false, 0);
+        }
+    } else {
+        let x = mem.f64_from_bits(a);
+        let y = mem.f64_from_bits(b);
+        if op == term.IR_T_KW_ADD {
+            r = mem.f64_bits(x + y);
+        } else if op == term.IR_T_KW_SUB {
+            r = mem.f64_bits(x - y);
+        } else if op == term.IR_T_KW_MUL {
+            r = mem.f64_bits(x * y);
+        } else if op == term.IR_T_KW_DIV {
+            r = mem.f64_bits(x / y);
+        } else {
+            return (false, 0);
+        }
+    }
+    if is_nan(single, r) { return (false, 0); }
+    return (true, r);
+}
+
+// `neg abs` of a: the sign bit flipped or cleared.
+pub fn unary(op: u16, single: bool, a: u64) -> (bool, u64) {
+    if is_nan(single, a) { return (false, 0); }
+    let s = if single then F32_SIGN else F64_SIGN;
+    if op == term.IR_T_KW_NEG { return (true, a ^ s); }
+    if op == term.IR_T_KW_ABS { return (true, a & (s - 1)); }
+    return (false, 0);
+}
+
+// `eq ne lt le gt ge` of a and b, IEEE: with a NaN operand only `ne` is true; -0.0 equals +0.0.
+pub fn compare(op: u16, single: bool, a: u64, b: u64) -> (bool, u64) {
+    let un = is_nan(single, a) || is_nan(single, b);
+    let eq = !un && (a == b || (is_zero(single, a) && is_zero(single, b)));
+    let lt = !un && !eq && below(single, a, b);
+    let gt = !un && !eq && !lt;
+    let mut r = false;
+    if op == term.IR_T_KW_EQ {
+        r = eq;
+    } else if op == term.IR_T_KW_NE {
+        r = !eq;
+    } else if op == term.IR_T_KW_LT {
+        r = lt;
+    } else if op == term.IR_T_KW_LE {
+        r = lt || eq;
+    } else if op == term.IR_T_KW_GT {
+        r = gt;
+    } else if op == term.IR_T_KW_GE {
+        r = gt || eq;
+    } else {
+        return (false, 0);
+    }
+    return (true, if r then 1u64 else 0u64);
+}
+
+// The float of format `single` nearest to the integer (-1)^neg * mag, ties to even.
+pub fn from_int(single: bool, neg: bool, mag: u64) -> u64 {
+    let sign = if neg && mag != 0 then (if single then F32_SIGN else F64_SIGN) else 0u64;
+    if mag == 0 { return 0; }
+    let digits: u64 = if single then 24 else 53;
+    let bias: u64 = if single then 127 else 1023;
+    let n = 64 - mag.clz();
+    let mut keep = mag;
+    let mut shift: u64 = 0;
+    if n > digits {
+        shift = n - digits;
+        keep = mag >> shift;
+        let rem = mag & ((1u64 << shift) - 1);
+        let half = 1u64 << (shift - 1);
+        if rem > half || (rem == half && (keep & 1) == 1) { keep = keep + 1; }
+        if keep == (1u64 << digits) {
+            keep = keep >> 1;
+            shift = shift + 1;
+        }
+    } else {
+        keep = mag << (digits - n);
+    }
+    // keep is in 2^(digits-1) .. 2^digits: the value is keep * 2^(shift + n - digits) when n is
+    // at most digits, else keep * 2^shift
+    let e = if n > digits then shift + digits - 1 else n - 1;
+    return sign | ((e + bias) << (digits - 1)) | (keep & ((1u64 << (digits - 1)) - 1));
+}
+
+// The int of type t that `cast.sat` makes of float bits a: NaN 0, else the value truncated toward
+// zero and clamped to t's range.
+pub fn to_int_sat(single: bool, a: u64, t: arith.IntTy) -> arith.I128 {
+    if is_nan(single, a) { return arith.I128_ZERO; }
+    let d = if single then mem.f64_bits(f32_of(a) as f64) else a;
+    let neg = (d >> 63) == 1;
+    let exp = ((d >> 52) & 0x7ff) as% i64 - 1023;
+    let frac = d & 0x000f_ffff_ffff_ffff;
+    // the magnitude's integer part, or `big` when it is 2^64 or more
+    let mut mag: u64 = 0;
+    let mut big = false;
+    if exp >= 64 {
+        big = true;
+    } else if exp >= 52 {
+        mag = (frac | (1u64 << 52)) << ((exp - 52) as% u64);
+    } else if exp >= 0 {
+        mag = (frac | (1u64 << 52)) >> ((52 - exp) as% u64);
+    }
+    let (min, max) = arith.i128_int_range(t.bits, t.signed);
+    if big { return if neg then min else max; }
+    let v = if neg then arith.I128.{ hi: if mag == 0 then 0u64 else ONES, lo: 0u64 -% mag } else arith.I128.{ hi: 0, lo: mag };
+    if arith.i128_lt(v, min) { return min; }
+    if arith.i128_lt(max, v) { return max; }
+    return v;
+}
+
+// `cast` of f32 bits a to f64 (exact), or `cast.round` of f64 bits a to f32 (nearest even).
+pub fn convert(to_single: bool, a: u64) -> (bool, u64) {
+    if is_nan(!to_single, a) { return (false, 0); }
+    if to_single { return (true, bits32(mem.f64_from_bits(a) as~ f32)); }
+    return (true, mem.f64_bits(f32_of(a) as f64));
+}

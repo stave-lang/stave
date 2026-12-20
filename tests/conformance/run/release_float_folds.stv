@@ -1,0 +1,157 @@
+//~ ARGS --release
+//~ STDOUT release_float_folds.stdout
+//~ EXIT 0
+//~ TARGET x86_64-linux
+//~ TARGET aarch64-linux
+// Float ops on constants, which the release optimizer folds once the small fns below are inlined
+// (contracts/opt-passes.md C2 "Floats"), against the same ops at run time on operands loaded
+// from a Vec, which no fold sees. Each line prints the bits of the folded result and whether the
+// run-time result has the same bits: ties to even in `f32` and `f64`, overflow to inf, results
+// below the smallest subnormal, signed zeros in `add`, `min`, `max`, `neg`, and `abs`, compares
+// with a NaN, int to float rounding, and saturating float to int casts. A NaN result is never
+// folded; its line prints only that both results are NaNs, as targets differ in its sign.
+import std.io;
+import std.mem;
+import std.vec;
+
+fn o64(x: f64) -> f64 {
+    let mut v = vec.Vec::<f64>.new();
+    v.push(x);
+    return v.as_slice()[0];
+}
+
+fn o32(x: f32) -> f32 {
+    let mut v = vec.Vec::<f32>.new();
+    v.push(x);
+    return v.as_slice()[0];
+}
+
+fn ou32(x: u32) -> u32 {
+    let mut v = vec.Vec::<u32>.new();
+    v.push(x);
+    return v.as_slice()[0];
+}
+
+fn ou64(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    return v.as_slice()[0];
+}
+
+fn oi64(x: i64) -> i64 {
+    let mut v = vec.Vec::<i64>.new();
+    v.push(x);
+    return v.as_slice()[0];
+}
+
+fn add64(x: f64, y: f64) -> f64 { return x + y; }
+fn sub64(x: f64, y: f64) -> f64 { return x - y; }
+fn mul64(x: f64, y: f64) -> f64 { return x * y; }
+fn div64(x: f64, y: f64) -> f64 { return x / y; }
+fn min64(x: f64, y: f64) -> f64 { return x.min(y); }
+fn max64(x: f64, y: f64) -> f64 { return x.max(y); }
+fn neg64(x: f64) -> f64 { return -x; }
+fn abs64(x: f64) -> f64 { return x.abs(); }
+fn add32(x: f32, y: f32) -> f32 { return x + y; }
+fn sub32(x: f32, y: f32) -> f32 { return x - y; }
+fn mul32(x: f32, y: f32) -> f32 { return x * y; }
+fn div32(x: f32, y: f32) -> f32 { return x / y; }
+fn min32(x: f32, y: f32) -> f32 { return x.min(y); }
+fn max32(x: f32, y: f32) -> f32 { return x.max(y); }
+fn lt64(x: f64, y: f64) -> bool { return x < y; }
+fn le64(x: f64, y: f64) -> bool { return x <= y; }
+fn eq64(x: f64, y: f64) -> bool { return x == y; }
+fn ne64(x: f64, y: f64) -> bool { return x != y; }
+fn gt32(x: f32, y: f32) -> bool { return x > y; }
+fn ge32(x: f32, y: f32) -> bool { return x >= y; }
+fn sat_i32(x: f64) -> i32 { return x as| i32; }
+fn sat_u8(x: f64) -> u8 { return x as| u8; }
+fn sat_i64(x: f64) -> i64 { return x as| i64; }
+fn sat_u64(x: f64) -> u64 { return x as| u64; }
+fn sat_i8_32(x: f32) -> i8 { return x as| i8; }
+fn f32_of_u32(x: u32) -> f32 { return x as~ f32; }
+fn f32_of_u64(x: u64) -> f32 { return x as~ f32; }
+fn f64_of_u64(x: u64) -> f64 { return x as~ f64; }
+fn f64_of_i64(x: i64) -> f64 { return x as~ f64; }
+fn f32_of_f64(x: f64) -> f32 { return x as~ f32; }
+fn f64_of_f32(x: f32) -> f64 { return x as f64; }
+
+fn b64(x: f64) -> u64 { return mem.f64_bits(x); }
+fn b32(x: f32) -> u64 { return mem.f32_bits(x) as u64; }
+fn bb(x: bool) -> u64 { return if x then 1u64 else 0u64; }
+fn nan64(x: f64) -> u64 { return if x != x then 1u64 else 0u64; }
+
+fn line(name: &str, a: u64, b: u64) {
+    if a == b {
+        io.print(f"{name} {a} same\n");
+    } else {
+        io.print(f"{name} {a} differs {b}\n");
+    }
+}
+
+fn main() -> i32 {
+    line("add64 0.1 0.2", b64(add64(0.1, 0.2)), b64(add64(o64(0.1), o64(0.2))));
+    line("add64 2^53 1", b64(add64(9007199254740992.0, 1.0)), b64(add64(o64(9007199254740992.0), o64(1.0))));
+    line("add64 2^53 3", b64(add64(9007199254740992.0, 3.0)), b64(add64(o64(9007199254740992.0), o64(3.0))));
+    line("add64 -0 0", b64(add64(-0.0, 0.0)), b64(add64(o64(-0.0), o64(0.0))));
+    line("sub64 -0 0", b64(sub64(-0.0, 0.0)), b64(sub64(o64(-0.0), o64(0.0))));
+    line("mul64 1e308 10", b64(mul64(1.0e308, 10.0)), b64(mul64(o64(1.0e308), o64(10.0))));
+    line("mul64 5e-324 0.5", b64(mul64(5.0e-324, 0.5)), b64(mul64(o64(5.0e-324), o64(0.5))));
+    line("mul64 1e-310 1e-10", b64(mul64(1.0e-310, 1.0e-10)), b64(mul64(o64(1.0e-310), o64(1.0e-10))));
+    line("div64 1 3", b64(div64(1.0, 3.0)), b64(div64(o64(1.0), o64(3.0))));
+    line("div64 -1 0", b64(div64(-1.0, 0.0)), b64(div64(o64(-1.0), o64(0.0))));
+    line("div64 0 0 nan", nan64(div64(0.0, 0.0)), nan64(div64(o64(0.0), o64(0.0))));
+    line("min64 -0 0", b64(min64(-0.0, 0.0)), b64(min64(o64(-0.0), o64(0.0))));
+    line("max64 -0 0", b64(max64(-0.0, 0.0)), b64(max64(o64(-0.0), o64(0.0))));
+    line("min64 0 -0", b64(min64(0.0, -0.0)), b64(min64(o64(0.0), o64(-0.0))));
+    line("max64 1.5 -2", b64(max64(1.5, -2.0)), b64(max64(o64(1.5), o64(-2.0))));
+    line("neg64 0", b64(neg64(0.0)), b64(neg64(o64(0.0))));
+    line("abs64 -0", b64(abs64(-0.0)), b64(abs64(o64(-0.0))));
+    line("abs64 -2.5", b64(abs64(-2.5)), b64(abs64(o64(-2.5))));
+    line("add32 2^24 1", b32(add32(16777216.0f32, 1.0f32)), b32(add32(o32(16777216.0f32), o32(1.0f32))));
+    line("add32 2^24 3", b32(add32(16777216.0f32, 3.0f32)), b32(add32(o32(16777216.0f32), o32(3.0f32))));
+    line("add32 0.1 0.2", b32(add32(0.1f32, 0.2f32)), b32(add32(o32(0.1f32), o32(0.2f32))));
+    line("add32 1 2^-24", b32(add32(1.0f32, 0.000000059604644775390625f32)), b32(add32(o32(1.0f32), o32(0.000000059604644775390625f32))));
+    line("sub32 1 2^-25", b32(sub32(1.0f32, 0.0000000298023223876953125f32)), b32(sub32(o32(1.0f32), o32(0.0000000298023223876953125f32))));
+    line("mul32 3e38 10", b32(mul32(3.0e38f32, 10.0f32)), b32(mul32(o32(3.0e38f32), o32(10.0f32))));
+    line("mul32 1e-45 0.5", b32(mul32(1.0e-45f32, 0.5f32)), b32(mul32(o32(1.0e-45f32), o32(0.5f32))));
+    line("div32 1 3", b32(div32(1.0f32, 3.0f32)), b32(div32(o32(1.0f32), o32(3.0f32))));
+    line("div32 2 7", b32(div32(2.0f32, 7.0f32)), b32(div32(o32(2.0f32), o32(7.0f32))));
+    line("min32 -0 0", b32(min32(-0.0f32, 0.0f32)), b32(min32(o32(-0.0f32), o32(0.0f32))));
+    line("max32 0 -0", b32(max32(0.0f32, -0.0f32)), b32(max32(o32(0.0f32), o32(-0.0f32))));
+    let nan = div64(0.0, 0.0);
+    line("lt64 nan 1", bb(lt64(nan, 1.0)), bb(lt64(o64(nan), o64(1.0))));
+    line("le64 1 nan", bb(le64(1.0, nan)), bb(le64(o64(1.0), o64(nan))));
+    line("eq64 -0 0", bb(eq64(-0.0, 0.0)), bb(eq64(o64(-0.0), o64(0.0))));
+    line("ne64 nan nan", bb(ne64(nan, nan)), bb(ne64(o64(nan), o64(nan))));
+    line("lt64 -0 0", bb(lt64(-0.0, 0.0)), bb(lt64(o64(-0.0), o64(0.0))));
+    line("gt32 2 1", bb(gt32(2.0f32, 1.0f32)), bb(gt32(o32(2.0f32), o32(1.0f32))));
+    line("ge32 1 2", bb(ge32(1.0f32, 2.0f32)), bb(ge32(o32(1.0f32), o32(2.0f32))));
+    line("sat_i32 1e20", sat_i32(1.0e20) as% u64, sat_i32(o64(1.0e20)) as% u64);
+    line("sat_i32 -1e20", sat_i32(-1.0e20) as% u64, sat_i32(o64(-1.0e20)) as% u64);
+    line("sat_i32 -2.9", sat_i32(-2.9) as% u64, sat_i32(o64(-2.9)) as% u64);
+    line("sat_i32 nan", sat_i32(nan) as% u64, sat_i32(o64(nan)) as% u64);
+    line("sat_u8 -0.9", sat_u8(-0.9) as u64, sat_u8(o64(-0.9)) as u64);
+    line("sat_u8 255.9", sat_u8(255.9) as u64, sat_u8(o64(255.9)) as u64);
+    line("sat_u8 256", sat_u8(256.0) as u64, sat_u8(o64(256.0)) as u64);
+    line("sat_i64 2^63", sat_i64(9223372036854775808.0) as% u64, sat_i64(o64(9223372036854775808.0)) as% u64);
+    line("sat_i64 -2^63", sat_i64(-9223372036854775808.0) as% u64, sat_i64(o64(-9223372036854775808.0)) as% u64);
+    line("sat_u64 inf", sat_u64(div64(1.0, 0.0)), sat_u64(o64(div64(1.0, 0.0))));
+    line("sat_u64 1.8e19", sat_u64(18000000000000000000.0), sat_u64(o64(18000000000000000000.0)));
+    line("sat_i8_32 -128.5", sat_i8_32(-128.5f32) as% u64, sat_i8_32(o32(-128.5f32)) as% u64);
+    line("f32_of_u32 2^24+1", b32(f32_of_u32(16777217)), b32(f32_of_u32(ou32(16777217))));
+    line("f32_of_u32 2^24+3", b32(f32_of_u32(16777219)), b32(f32_of_u32(ou32(16777219))));
+    line("f32_of_u32 max", b32(f32_of_u32(4294967295)), b32(f32_of_u32(ou32(4294967295))));
+    line("f32_of_u64 max", b32(f32_of_u64(18446744073709551615)), b32(f32_of_u64(ou64(18446744073709551615))));
+    line("f32_of_u64 2^63+2^39", b32(f32_of_u64(9223372586610589696)), b32(f32_of_u64(ou64(9223372586610589696))));
+    line("f32_of_u64 2^63+2^39+1", b32(f32_of_u64(9223372586610589697)), b32(f32_of_u64(ou64(9223372586610589697))));
+    line("f64_of_u64 max", b64(f64_of_u64(18446744073709551615)), b64(f64_of_u64(ou64(18446744073709551615))));
+    line("f64_of_u64 2^53+1", b64(f64_of_u64(9007199254740993)), b64(f64_of_u64(ou64(9007199254740993))));
+    line("f64_of_i64 min", b64(f64_of_i64(-9223372036854775808)), b64(f64_of_i64(oi64(-9223372036854775808))));
+    line("f64_of_i64 -(2^53+3)", b64(f64_of_i64(-9007199254740995)), b64(f64_of_i64(oi64(-9007199254740995))));
+    line("f32_of_f64 1+2^-24", b32(f32_of_f64(1.000000059604644775390625)), b32(f32_of_f64(o64(1.000000059604644775390625))));
+    line("f32_of_f64 1e39", b32(f32_of_f64(1.0e39)), b32(f32_of_f64(o64(1.0e39))));
+    line("f32_of_f64 1e-46", b32(f32_of_f64(1.0e-46)), b32(f32_of_f64(o64(1.0e-46))));
+    line("f64_of_f32 0.1", b64(f64_of_f32(0.1f32)), b64(f64_of_f32(o32(0.1f32))));
+    return 0;
+}

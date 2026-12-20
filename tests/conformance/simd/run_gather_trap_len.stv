@@ -1,0 +1,27 @@
+//~ TARGET x86_64-linux-v3
+//~ ARGS --release
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Bounds at run_gather_trap_len.stv:12:"
+// A gather from a slice of run-time length traps `Bounds` when one index lane is the length:
+// the vector check compares every lane with the length minus one at once.
+import std.io;
+
+fn get(xs: &[u32], idx: u16x8) -> u32 {
+    let mut r: u32 = 0;
+    emulate {
+        r = u32x8.gather(xs, idx).reduce_add_wrap();
+    }
+    return r;
+}
+
+fn main() -> i32 {
+    let xs: [u32; 64] = [5; 64];
+    let n = 37 + (xs[0] as usize) - 5;
+    let ok: [u16; 8] = [36, 0, 1, 2, 3, 4, 5, 36];
+    let g = get(&xs[0..n], u16x8.load(&ok, 0));
+    io.print(f"in range: {g}\n");
+    let bad: [u16; 8] = [0, 1, 2, 37, 4, 5, 6, 7];
+    let h = get(&xs[0..n], u16x8.load(&bad, 0));
+    io.print(f"not reached: {h}\n");
+    return 0;
+}

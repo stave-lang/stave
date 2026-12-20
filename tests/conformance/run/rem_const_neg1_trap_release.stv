@@ -1,0 +1,18 @@
+//~ ARGS --release
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Overflow at rem_const_neg1_trap_release.stv:7:14"
+// `MIN % -1` by the constant -1 traps with Overflow in the release build too, like `MIN / -1`; the
+// dividend counts down to MIN.
+fn rem1(a: i32) -> i32 {
+    return a % -1i32;
+}
+
+fn main() -> i32 {
+    let mut m: i32 = -2147483646;
+    let mut acc: i32 = 0;
+    for i in 0u32..3 {
+        acc = acc + rem1(m);
+        m = m - 1;
+    }
+    return acc;
+}

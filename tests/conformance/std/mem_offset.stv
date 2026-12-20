@@ -1,0 +1,53 @@
+//~ STDOUT mem_offset.stdout
+//~ EXIT 0
+// `mem.offset` / `mem.offset_mut` give the address `mem.add` / `mem.add_mut` give for every
+// in-bounds index (and one past the end), for element sizes 1, 4, 16 and 24, and reads through
+// them see the elements.
+import std.io;
+import std.mem;
+import std.vec;
+
+struct Rec {
+    a: u64,
+    b: u32,
+    c: u64,
+}
+
+impl Copy for Rec {}
+
+fn check<T: Copy>(v: &mut vec.Vec<T>, what: &str) {
+    let n = v.len();
+    let p = mem.slice_ptr(v.as_slice());
+    let q = mem.slice_ptr_mut(v.as_mut_slice());
+    let mut bad: u64 = 0;
+    for i in 0..n + 1 {
+        let a = unsafe("i <= len: inside the buffer or one past it") mem.offset(p, i);
+        let b = unsafe("i <= len: inside the buffer or one past it") mem.offset_mut(q, i);
+        if (a as usize) != (mem.add(p, i) as usize) || (b as usize) != (mem.add_mut(q, i) as usize) { bad = bad + 1; }
+    }
+    io.print(f"{what}: {n} elements, {bad} wrong\n");
+}
+
+fn main() -> i32 {
+    let mut v1 = vec.Vec::<u8>.new();
+    let mut v4 = vec.Vec::<u32>.new();
+    let mut v16 = vec.Vec::<u64x2>.new();
+    let mut v24 = vec.Vec::<Rec>.new();
+    for i in 0u32..100 {
+        v1.push((i & 255) as% u8);
+        v4.push(i);
+        v16.push(u64x2.splat(i as u64));
+        v24.push(Rec.{ a: i as u64, b: i, c: (i as u64) * 3 });
+    }
+    check(&mut v1, "u8");
+    check(&mut v4, "u32");
+    check(&mut v16, "u64x2");
+    check(&mut v24, "Rec");
+    let p = mem.slice_ptr(v24.as_slice());
+    let r = unsafe("57 < len: an initialized element") *mem.offset(p, 57);
+    let a = r.a;
+    let b = r.b;
+    let c = r.c;
+    io.print(f"Rec 57: {a} {b} {c}\n");
+    return 0;
+}

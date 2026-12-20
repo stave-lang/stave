@@ -32,45 +32,49 @@ static DIGIT_PAIRS: [u8; 200] = [
     57, 48, 57, 49, 57, 50, 57, 51, 57, 52, 57, 53, 57, 54, 57, 55, 57, 56, 57, 57,
 ];
 
+// Every step below is bounded, so it wraps instead of checking: i counts down from 20 by at most
+// 20 digits; every r and u in a pair step is below 1e9, so `* 0x51eb_851f` stays below 2^61;
+// x / 1e9 is (x >> 9) / 1953125, and for y < 2^55 that is mul_hi(y, ceil(2^75 / 1953125)) >> 11
+// (the constant is 399807 / 2^75 above 1 / 1953125: the error stays below 1 / 1953125).
 pub fn write_u64<W: core.Write>(w: &mut W, v: u64) {
     let mut buf: [u8; 20] = [0u8; 20];
     let mut i: usize = 20;
     let mut x = v;
     while x >= 1_000_000_000 {
-        let q = x / 1_000_000_000;
-        let mut r = x - q * 1_000_000_000;
+        let q = (x >> 9).mul_hi(0x44_B82F_A09B_5A53) >> 11;
+        let mut r = x -% q *% 1_000_000_000;
         x = q;
         for _ in 0usize..4 {
-            let rq = (r * 0x51eb_851f) >> 37;
-            let d2 = ((r - rq * 100) as usize) * 2;
-            i = i - 2;
+            let rq = (r *% 0x51eb_851f) >> 37;
+            let d2 = ((r -% rq *% 100) as usize) <<% 1;
+            i = i -% 2;
             buf[i] = DIGIT_PAIRS[d2];
             buf[i + 1] = DIGIT_PAIRS[d2 + 1];
             r = rq;
         }
-        i = i - 1;
-        buf[i] = 48 + (r as% u8);
+        i = i -% 1;
+        buf[i] = 48 +% (r as% u8);
     }
     let mut u = x;
     while u >= 100 {
-        let q = (u * 0x51eb_851f) >> 37;
-        let d2 = ((u - q * 100) as usize) * 2;
-        i = i - 2;
+        let q = (u *% 0x51eb_851f) >> 37;
+        let d2 = ((u -% q *% 100) as usize) <<% 1;
+        i = i -% 2;
         buf[i] = DIGIT_PAIRS[d2];
         buf[i + 1] = DIGIT_PAIRS[d2 + 1];
         u = q;
     }
     if u >= 10 {
-        let d2 = (u as usize) * 2;
-        i = i - 2;
+        let d2 = (u as usize) <<% 1;
+        i = i -% 2;
         buf[i] = DIGIT_PAIRS[d2];
         buf[i + 1] = DIGIT_PAIRS[d2 + 1];
     } else {
-        i = i - 1;
-        buf[i] = 48 + (u as% u8);
+        i = i -% 1;
+        buf[i] = 48 +% (u as% u8);
     }
     let p = &buf as *const [u8; 20] as *const u8;
-    let s = unsafe("buf[i..20] are ASCII digits, alive while s is used") mem.str_from(&buf, mem.add(p, i), 20 - i);
+    let s = unsafe("buf[i..20] are ASCII digits, alive while s is used") mem.str_from(&buf, mem.offset(p, i), 20 -% i);
     w.write_str(s);
 }
 

@@ -5982,7 +5982,7 @@ neg_generic_needs.stv:47:29: error[E0704]: `main.swap_via` at type argument `f32
   fix: add `needs(avx2)` to the caller, or reach `main.swap_via` through a `dispatch` function
 neg_generic_needs.stv:48:30: error[E0704]: `std.vec.Vec.new` at type argument `f32x8` needs `avx2`, which the caller does not have
   neg_generic_needs.stv:48:30: this use needs `avx2`
-  <ROOT>/std/vec.stv:107:12: declared here: at `f32x8` it drops a vector by value, so it inherits `avx2`
+  <ROOT>/std/vec.stv:121:12: declared here: at `f32x8` it drops a vector by value, so it inherits `avx2`
   fix: add `needs(avx2)` to the caller, or reach `std.vec.Vec.new` through a `dispatch` function
 neg_generic_needs.stv:55:24: error[E0704]: `main.id` at type argument `f32x16` needs `avx512bw, avx512vl, avx512dq, avx512cd`, which the caller does not have
   neg_generic_needs.stv:55:24: this use needs `avx512bw, avx512vl, avx512dq, avx512cd`
@@ -6420,7 +6420,7 @@ alloc_drop_neg.stv:9:4: main.main: alloc trap
 -- stderr --
 alloc_drop_neg.stv:6:31: error[E1401]: `main.g` denies `alloc`, but it reaches `runtime.alloc.free`, which frees memory
   alloc_drop_neg.stv:6:31: `main.g` must not have `alloc`
-  <ROOT>/std/vec.stv:462:23: call on the way
+  <ROOT>/std/vec.stv:497:23: call on the way
   alloc_drop_neg.stv:6:6: drop on the way
   alloc_drop_neg.stv:6:6: drop on the way
   fix: remove `alloc` from the deny clause, or change the calls so that `runtime.alloc.free` is not reached
@@ -6433,10 +6433,10 @@ alloc_neg.stv:10:36: error[E1401]: `main.g` denies `alloc`, but it reaches `runt
   alloc_neg.stv:10:36: `main.g` must not have `alloc`
   alloc_neg.stv:11:5: call on the way
   alloc_neg.stv:7:7: call on the way
-  <ROOT>/std/vec.stv:164:40: call on the way
-  <ROOT>/std/vec.stv:139:17: call on the way
-  <ROOT>/std/vec.stv:148:54: call on the way
-  <ROOT>/std/vec.stv:156:45: call on the way
+  <ROOT>/std/vec.stv:199:40: call on the way
+  <ROOT>/std/vec.stv:160:17: call on the way
+  <ROOT>/std/vec.stv:174:54: call on the way
+  <ROOT>/std/vec.stv:191:45: call on the way
   fix: remove `alloc` from the deny clause, or change the calls so that `runtime.alloc.try_alloc` is not reached
 === conformance/effects/alloc_neg_rec_vec.stv exit 1
 alloc_neg_rec_vec.stv:6:4: main.h: alloc trap
@@ -6448,10 +6448,10 @@ alloc_neg_rec_vec.stv:10:36: error[E1401]: `main.g` denies `alloc`, but it reach
   alloc_neg_rec_vec.stv:10:36: `main.g` must not have `alloc`
   alloc_neg_rec_vec.stv:11:5: call on the way
   alloc_neg_rec_vec.stv:7:7: call on the way
-  <ROOT>/std/vec.stv:164:40: call on the way
-  <ROOT>/std/vec.stv:139:17: call on the way
-  <ROOT>/std/vec.stv:148:54: call on the way
-  <ROOT>/std/vec.stv:156:45: call on the way
+  <ROOT>/std/vec.stv:199:40: call on the way
+  <ROOT>/std/vec.stv:160:17: call on the way
+  <ROOT>/std/vec.stv:174:54: call on the way
+  <ROOT>/std/vec.stv:191:45: call on the way
   fix: remove `alloc` from the deny clause, or change the calls so that `runtime.alloc.try_alloc` is not reached
 === conformance/effects/alloc_ok.stv exit 0
 alloc_ok.stv:3:4: main.h: none
@@ -6686,8 +6686,8 @@ const_cond_not_constant_neg.stv:52:48: error[E1401]: `main.by_and` denies `trap`
 const_cond_not_constant_neg.stv:59:58: error[E1401]: `main.clear_strings` denies `trap`, but it reaches `std.vec.Vec.truncate<String>`, which may trap
   const_cond_not_constant_neg.stv:59:58: `main.clear_strings` must not have `trap`
   const_cond_not_constant_neg.stv:60:7: call on the way
-  <ROOT>/std/vec.stv:221:14: call on the way
-  <ROOT>/std/vec.stv:230:37: `std.vec.Vec.truncate<String>` may trap here
+  <ROOT>/std/vec.stv:256:14: call on the way
+  <ROOT>/std/vec.stv:265:37: `std.vec.Vec.truncate<String>` may trap here
   fix: remove `trap` from the deny clause, or change the calls so that `std.vec.Vec.truncate<String>` is not reached
 === conformance/effects/contract_always_fails.stv exit 1
 contract_always_fails.stv:9:4: main.contradict: none
@@ -7128,10 +7128,10 @@ dead_closure_neg.stv:41:60: error[E1401]: `main.dead_alloc` denies `alloc`, but 
   dead_closure_neg.stv:47:12: call on the way
   dead_closure_neg.stv:44:9: call on the way
   dead_closure_neg.stv:17:7: call on the way
-  <ROOT>/std/vec.stv:164:40: call on the way
-  <ROOT>/std/vec.stv:139:17: call on the way
-  <ROOT>/std/vec.stv:148:54: call on the way
-  <ROOT>/std/vec.stv:156:45: call on the way
+  <ROOT>/std/vec.stv:199:40: call on the way
+  <ROOT>/std/vec.stv:160:17: call on the way
+  <ROOT>/std/vec.stv:174:54: call on the way
+  <ROOT>/std/vec.stv:191:45: call on the way
   fix: remove `alloc` from the deny clause, or change the calls so that `runtime.alloc.try_alloc` is not reached
 dead_closure_neg.stv:50:38: error[E1401]: `main.dead_block` denies `block`, but it reaches `runtime.thread.join`, which waits for other threads
   dead_closure_neg.stv:50:38: `main.dead_block` must not have `block`
@@ -7182,8 +7182,8 @@ dead_closure_ok.stv:52:4: main.main: none
 -- stderr --
 drop_impl_clears_kids.stv:11:19: error[E1402]: recursive call cycle `main.N.drop -> std.vec.Vec.clear<N> -> std.vec.Vec.truncate<N> -> drop of N -> main.N.drop`: `main.N.drop` is not a `rec fn`
   drop_impl_clears_kids.stv:11:19: `main.N.drop` calls the next fn of the cycle here
-  <ROOT>/std/vec.stv:221:14: next call of the cycle
-  <ROOT>/std/vec.stv:232:21: next call of the cycle
+  <ROOT>/std/vec.stv:256:14: next call of the cycle
+  <ROOT>/std/vec.stv:267:21: next call of the cycle
   drop_impl_clears_kids.stv:16:9: next call of the cycle
   fix: mark every fn of the recursion `rec fn` (its depth then has no static bound), or rewrite it as a loop
 === conformance/effects/drop_cycles/drop_impl_clears_kids_rec.stv exit 0
@@ -7209,15 +7209,15 @@ drop_impl_remakes_rec.stv:18:4: main.main: trap rec io block
 -- stderr --
 drop_impl_std_instances.stv:13:19: error[E1402]: recursive call cycle `main.T.drop -> std.vec.Vec.truncate<T> -> drop of T -> main.T.drop`: `main.T.drop` is not a `rec fn`
   drop_impl_std_instances.stv:13:19: `main.T.drop` calls the next fn of the cycle here
-  <ROOT>/std/vec.stv:232:21: next call of the cycle
+  <ROOT>/std/vec.stv:267:21: next call of the cycle
   drop_impl_std_instances.stv:28:9: next call of the cycle
   fix: mark every fn of the recursion `rec fn` (its depth then has no static bound), or rewrite it as a loop
 drop_impl_std_instances.stv:23:13: error[E1402]: recursive call cycle `main.M.drop -> drop of Vec<M> -> std.vec.Vec.drop<M> -> std.vec.Vec.clear<M> -> std.vec.Vec.truncate<M> -> drop of M -> main.M.drop`: `main.M.drop` is not a `rec fn`
   drop_impl_std_instances.stv:23:13: `main.M.drop` calls the next fn of the cycle here
   drop_impl_std_instances.stv:30:36: next call of the cycle
-  <ROOT>/std/vec.stv:458:14: next call of the cycle
-  <ROOT>/std/vec.stv:221:14: next call of the cycle
-  <ROOT>/std/vec.stv:232:21: next call of the cycle
+  <ROOT>/std/vec.stv:493:14: next call of the cycle
+  <ROOT>/std/vec.stv:256:14: next call of the cycle
+  <ROOT>/std/vec.stv:267:21: next call of the cycle
   drop_impl_std_instances.stv:30:9: next call of the cycle
   fix: mark every fn of the recursion `rec fn` (its depth then has no static bound), or rewrite it as a loop
 === conformance/effects/drop_cycles/drop_recursive_type.stv exit 0
@@ -7310,9 +7310,9 @@ fn_value_arms_made.stv:38:41: error[E1403]: `main.noisy` cannot be used as a fn 
   fix: remove `io` from the fn type, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 fn_value_arms_made.stv:40:21: error[E1403]: `main.grow` cannot be used as a fn value that denies `alloc`: it reaches `runtime.alloc.free`, which frees memory
   fn_value_arms_made.stv:40:21: coerced here
-  <ROOT>/std/vec.stv:462:23: call on the way
+  <ROOT>/std/vec.stv:497:23: call on the way
   fn_value_arms_made.stv:16:9: drop on the way
-  <ROOT>/std/vec.stv:84:13: drop on the way
+  <ROOT>/std/vec.stv:98:13: drop on the way
   fix: remove `alloc` from the fn type, or change the calls so that `runtime.alloc.free` is not reached
 fn_value_arms_made.stv:44:17: error[E1403]: `main.noisy` cannot be used as a fn value that denies `io`: it reaches `runtime_x86_64.sys.sc3`, which makes a system call
   fn_value_arms_made.stv:44:17: coerced here
@@ -7568,7 +7568,7 @@ generic_trait_caller_effects.stv:63:25: error[E1401]: `main.deny_alloc` denies `
   generic_trait_caller_effects.stv:64:5: call on the way
   generic_trait_caller_effects.stv:25:7: call on the way
   generic_trait_caller_effects.stv:16:9: call on the way
-  <ROOT>/std/vec.stv:462:23: call on the way
+  <ROOT>/std/vec.stv:497:23: call on the way
   generic_trait_caller_effects.stv:31:9: drop on the way
   generic_trait_caller_effects.stv:31:9: drop on the way
   fix: remove `alloc` from the deny clause, or change the calls so that `runtime.alloc.free` is not reached
@@ -7690,7 +7690,7 @@ helper_ptr_store.stv:16:28: error[E1401]: `main.work` denies `alloc`, but it rea
   helper_ptr_store.stv:16:28: `main.work` must not have `alloc`
   helper_ptr_store.stv:19:12: call on the way
   helper_ptr_store.stv:14:38: call on the way
-  <ROOT>/std/vec.stv:462:23: call on the way
+  <ROOT>/std/vec.stv:497:23: call on the way
   helper_ptr_store.stv:8:9: drop on the way
   helper_ptr_store.stv:8:9: drop on the way
   fix: remove `alloc` from the deny clause, or change the calls so that `runtime.alloc.free` is not reached
@@ -7961,7 +7961,7 @@ ptr_store_alloc.stv:14:28: error[E1401]: `main.work` denies `alloc`, but it reac
   ptr_store_alloc.stv:14:28: `main.work` must not have `alloc`
   ptr_store_alloc.stv:18:12: call on the way
   ptr_store_alloc.stv:17:10: call on the way
-  <ROOT>/std/vec.stv:462:23: call on the way
+  <ROOT>/std/vec.stv:497:23: call on the way
   ptr_store_alloc.stv:8:9: drop on the way
   ptr_store_alloc.stv:8:9: drop on the way
   fix: remove `alloc` from the deny clause, or change the calls so that `runtime.alloc.free` is not reached
@@ -8065,7 +8065,7 @@ replace_alloc.stv:15:28: error[E1401]: `main.work` denies `alloc`, but it reache
   replace_alloc.stv:15:28: `main.work` must not have `alloc`
   replace_alloc.stv:18:12: call on the way
   replace_alloc.stv:17:35: call on the way
-  <ROOT>/std/vec.stv:462:23: call on the way
+  <ROOT>/std/vec.stv:497:23: call on the way
   replace_alloc.stv:9:9: drop on the way
   replace_alloc.stv:9:9: drop on the way
   fix: remove `alloc` from the deny clause, or change the calls so that `runtime.alloc.free` is not reached
@@ -8089,7 +8089,7 @@ replace_swap_io.stv:15:24: error[E1401]: `main.quiet` denies `alloc`, but it rea
   replace_swap_io.stv:15:24: `main.quiet` must not have `alloc`
   replace_swap_io.stv:21:5: call on the way
   replace_swap_io.stv:19:35: call on the way
-  <ROOT>/std/vec.stv:462:23: call on the way
+  <ROOT>/std/vec.stv:497:23: call on the way
   replace_swap_io.stv:10:9: drop on the way
   replace_swap_io.stv:10:9: drop on the way
   fix: remove `alloc` from the deny clause, or change the calls so that `runtime.alloc.free` is not reached
@@ -8103,7 +8103,7 @@ replace_work_alloc.stv:15:28: error[E1401]: `main.work` denies `alloc`, but it r
   replace_work_alloc.stv:15:28: `main.work` must not have `alloc`
   replace_work_alloc.stv:18:12: call on the way
   replace_work_alloc.stv:17:35: call on the way
-  <ROOT>/std/vec.stv:462:23: call on the way
+  <ROOT>/std/vec.stv:497:23: call on the way
   replace_work_alloc.stv:9:9: drop on the way
   replace_work_alloc.stv:9:9: drop on the way
   fix: remove `alloc` from the deny clause, or change the calls so that `runtime.alloc.free` is not reached
@@ -8160,7 +8160,7 @@ spec_set_once_ptr.stv:16:28: error[E1401]: `main.work` denies `alloc`, but it re
   spec_set_once_ptr.stv:22:12: call on the way
   spec_set_once_ptr.stv:14:46: call on the way
   spec_set_once_ptr.stv:20:14: call on the way
-  <ROOT>/std/vec.stv:462:23: call on the way
+  <ROOT>/std/vec.stv:497:23: call on the way
   spec_set_once_ptr.stv:8:9: drop on the way
   spec_set_once_ptr.stv:8:9: drop on the way
   fix: remove `alloc` from the deny clause, or change the calls so that `runtime.alloc.free` is not reached
@@ -8179,7 +8179,7 @@ swap_alloc.stv:15:28: error[E1401]: `main.work` denies `alloc`, but it reaches `
   swap_alloc.stv:15:28: `main.work` must not have `alloc`
   swap_alloc.stv:19:12: call on the way
   swap_alloc.stv:17:32: call on the way
-  <ROOT>/std/vec.stv:462:23: call on the way
+  <ROOT>/std/vec.stv:497:23: call on the way
   swap_alloc.stv:9:9: drop on the way
   swap_alloc.stv:9:9: drop on the way
   fix: remove `alloc` from the deny clause, or change the calls so that `runtime.alloc.free` is not reached
@@ -8194,7 +8194,7 @@ generic_instance.stv:40:13: error[E1401]: `main.total<Grow>` denies `alloc`, but
   generic_instance.stv:40:13: `main.total<Grow>` must not have `alloc`
   generic_instance.stv:32:43: `alloc` denied here
   generic_instance.stv:33:14: call on the way
-  <ROOT>/std/vec.stv:462:23: call on the way
+  <ROOT>/std/vec.stv:497:23: call on the way
   generic_instance.stv:26:13: drop on the way
   generic_instance.stv:26:13: drop on the way
   fix: remove `alloc` from the deny clause, or change the calls so that `runtime.alloc.free` is not reached
@@ -9322,6 +9322,31 @@ dispatch_v4_scale.stv:8:4: main.scale_v4: trap
 dispatch_v4_scale.stv:33:4: main.scale_v3: trap
 dispatch_v4_scale.stv:58:4: main.scale_base: none
 dispatch_v4_scale.stv:78:4: main.main: trap io block
+=== conformance/run/div_const.stv exit 0
+div_const.stv:12:4: main.mix: none
+div_const.stv:16:4: main.fold_u8: none
+div_const.stv:33:4: main.fold_i8: trap
+div_const.stv:55:4: main.fold_u16: none
+div_const.stv:71:4: main.fold_i16: trap
+div_const.stv:94:4: main.fold_u32: none
+div_const.stv:111:4: main.fold_i32: trap
+div_const.stv:135:4: main.fold_u64: none
+div_const.stv:153:4: main.fold_i64: trap
+div_const.stv:177:4: main.main: alloc trap io block
+=== conformance/run/div_const_neg1_trap.stv exit 0
+div_const_neg1_trap.stv:4:4: main.quot: trap
+div_const_neg1_trap.stv:8:4: main.main: trap
+=== conformance/run/div_const_release.stv exit 0
+div_const_release.stv:14:4: main.mix: none
+div_const_release.stv:18:4: main.fold_u8: none
+div_const_release.stv:35:4: main.fold_i8: trap
+div_const_release.stv:57:4: main.fold_u16: none
+div_const_release.stv:73:4: main.fold_i16: trap
+div_const_release.stv:96:4: main.fold_u32: none
+div_const_release.stv:113:4: main.fold_i32: trap
+div_const_release.stv:137:4: main.fold_u64: none
+div_const_release.stv:155:4: main.fold_i64: trap
+div_const_release.stv:179:4: main.main: alloc trap io block
 === conformance/run/doubling_fn_type.stv exit 0
 doubling_fn_type.stv:50:4: main.hold: none
 doubling_fn_type.stv:60:4: main.main: trap io block
@@ -11388,6 +11413,16 @@ let_else_run.stv:61:4: main.loop_ctrl: trap
 let_else_run.stv:77:4: main.diverge_forever: none
 let_else_run.stv:82:4: main.call_never: none
 let_else_run.stv:89:4: main.main: alloc trap io block
+=== conformance/run/load_fold_overflow_release.stv exit 0
+load_fold_overflow_release.stv:6:4: main.sum: trap
+load_fold_overflow_release.stv:15:4: main.main: trap
+=== conformance/run/load_fold_release.stv exit 0
+load_fold_release.stv:14:4: main.mix: none
+load_fold_release.stv:18:4: main.ints: trap
+load_fold_release.stv:42:4: main.floats: none
+load_fold_release.stv:54:4: main.swap_in: none
+load_fold_release.stv:60:4: main.sum: trap
+load_fold_release.stv:68:4: main.main: alloc trap io block
 === conformance/run/local_part_stores.stv exit 0
 local_part_stores.stv:25:8: main.D.drop: alloc trap io block
 local_part_stores.stv:35:4: main.show: alloc trap io block
@@ -11716,6 +11751,49 @@ release_elem_ref_across_call.stv:13:8: main.put: trap rec
 release_elem_ref_across_call.stv:24:8: main.put2: trap rec
 release_elem_ref_across_call.stv:36:8: main.get: trap rec
 release_elem_ref_across_call.stv:45:4: main.main: alloc trap rec io block
+=== conformance/run/release_float_folds.stv exit 0
+release_float_folds.stv:17:4: main.o64: alloc trap
+release_float_folds.stv:23:4: main.o32: alloc trap
+release_float_folds.stv:29:4: main.ou32: alloc trap
+release_float_folds.stv:35:4: main.ou64: alloc trap
+release_float_folds.stv:41:4: main.oi64: alloc trap
+release_float_folds.stv:47:4: main.add64: none
+release_float_folds.stv:48:4: main.sub64: none
+release_float_folds.stv:49:4: main.mul64: none
+release_float_folds.stv:50:4: main.div64: none
+release_float_folds.stv:51:4: main.min64: none
+release_float_folds.stv:52:4: main.max64: none
+release_float_folds.stv:53:4: main.neg64: none
+release_float_folds.stv:54:4: main.abs64: none
+release_float_folds.stv:55:4: main.add32: none
+release_float_folds.stv:56:4: main.sub32: none
+release_float_folds.stv:57:4: main.mul32: none
+release_float_folds.stv:58:4: main.div32: none
+release_float_folds.stv:59:4: main.min32: none
+release_float_folds.stv:60:4: main.max32: none
+release_float_folds.stv:61:4: main.lt64: none
+release_float_folds.stv:62:4: main.le64: none
+release_float_folds.stv:63:4: main.eq64: none
+release_float_folds.stv:64:4: main.ne64: none
+release_float_folds.stv:65:4: main.gt32: none
+release_float_folds.stv:66:4: main.ge32: none
+release_float_folds.stv:67:4: main.sat_i32: none
+release_float_folds.stv:68:4: main.sat_u8: none
+release_float_folds.stv:69:4: main.sat_i64: none
+release_float_folds.stv:70:4: main.sat_u64: none
+release_float_folds.stv:71:4: main.sat_i8_32: none
+release_float_folds.stv:72:4: main.f32_of_u32: none
+release_float_folds.stv:73:4: main.f32_of_u64: none
+release_float_folds.stv:74:4: main.f64_of_u64: none
+release_float_folds.stv:75:4: main.f64_of_i64: none
+release_float_folds.stv:76:4: main.f32_of_f64: none
+release_float_folds.stv:77:4: main.f64_of_f32: none
+release_float_folds.stv:79:4: main.b64: none
+release_float_folds.stv:80:4: main.b32: none
+release_float_folds.stv:81:4: main.bb: none
+release_float_folds.stv:82:4: main.nan64: none
+release_float_folds.stv:84:4: main.line: alloc trap io block
+release_float_folds.stv:92:4: main.main: alloc trap io block
 === conformance/run/release_mask_across_call_v4.stv exit 1
 -- stderr --
 release_mask_across_call_v4.stv:14:8: warning[E1411]: `rec fn main.mk` is on no call cycle
@@ -11761,7 +11839,7 @@ reload_in_loop_release.stv:127:4: main.read_mid: alloc trap
 reload_in_loop_release.stv:137:4: main.mid_into_other: alloc trap
 reload_in_loop_release.stv:146:4: main.main: alloc trap io block
 === conformance/run/reload_write_alias_release.stv exit 0
-reload_write_alias_release.stv:11:4: main.drop_last: trap
+reload_write_alias_release.stv:11:4: main.drop_last: none
 reload_write_alias_release.stv:15:4: main.sum_shrink: trap
 reload_write_alias_release.stv:26:4: main.main: alloc trap io block
 === conformance/run/reload_write_between_release.stv exit 0
@@ -11775,6 +11853,9 @@ reload_write_other_release.stv:49:4: main.push_small: alloc trap
 reload_write_other_release.stv:57:4: main.count_looped: trap
 reload_write_other_release.stv:68:4: main.filled: alloc trap
 reload_write_other_release.stv:74:4: main.main: alloc trap io block
+=== conformance/run/rem_const_neg1_trap_release.stv exit 0
+rem_const_neg1_trap_release.stv:6:4: main.rem1: trap
+rem_const_neg1_trap_release.stv:10:4: main.main: trap
 === conformance/run/run_wasm_int_bitops.stv exit 0
 run_wasm_int_bitops.stv:14:4: main.id_u8: none
 run_wasm_int_bitops.stv:15:4: main.id_i8: none
@@ -11859,6 +11940,15 @@ run_wasm_int_methods.stv:777:4: main.run_u64: alloc trap io block
 run_wasm_int_methods.stv:837:4: main.run_isize: alloc trap io block
 run_wasm_int_methods.stv:939:4: main.run_usize: alloc trap io block
 run_wasm_int_methods.stv:999:4: main.main: alloc trap io block
+=== conformance/run/runtime_alloc_classes.stv exit 0
+runtime_alloc_classes.stv:19:4: main.lowbit: none
+runtime_alloc_classes.stv:24:4: main.class_size: none
+runtime_alloc_classes.stv:33:4: main.block_u8: alloc trap
+runtime_alloc_classes.stv:38:4: main.block_x16: alloc trap
+runtime_alloc_classes.stv:43:4: main.check_u8: alloc trap
+runtime_alloc_classes.stv:56:4: main.check_x16: alloc trap
+runtime_alloc_classes.stv:69:4: main.check_growth: alloc trap
+runtime_alloc_classes.stv:87:4: main.main: alloc trap io block
 === conformance/run/runtime_alloc_tls_cache.stv exit 0
 runtime_alloc_tls_cache.stv:14:4: main.build_vec: alloc trap
 runtime_alloc_tls_cache.stv:22:4: main.verify_and_sum: trap
@@ -13006,8 +13096,113 @@ run_extract_upper.stv:81:13: error[E0702]: `f64x4` is 256 bits wide, the target'
 === conformance/simd/run_float.stv exit 0
 run_float.stv:7:4: main.bits: none
 run_float.stv:11:4: main.main: alloc trap io block
+=== conformance/simd/run_gather_index_vector.stv exit 1
+-- stderr --
+run_gather_index_vector.stv:15:24: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
+  run_gather_index_vector.stv:15:24: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_gather_index_vector.stv:16:12: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
+  run_gather_index_vector.stv:16:12: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_gather_index_vector.stv:16:18: error[E0700]: `vec.gather` on `u32x8` is not available on target `x86_64-linux-v2`
+  run_gather_index_vector.stv:16:18: class U on `x86_64-linux-v2`
+  fix: wrap the code in `emulate { ... }`, or move it to a function with `needs(...)` called through `dispatch` (`stave lowering --target x86_64-linux-v2 --op vec.gather`)
+run_gather_index_vector.stv:22:13: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
+  run_gather_index_vector.stv:22:13: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_gather_index_vector.stv:30:13: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
+  run_gather_index_vector.stv:30:13: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_gather_index_vector.stv:36:18: error[E0700]: `vec.gather` on `u32x4` is not available on target `x86_64-linux-v2`
+  run_gather_index_vector.stv:36:18: class U on `x86_64-linux-v2`
+  fix: wrap the code in `emulate { ... }`, or move it to a function with `needs(...)` called through `dispatch` (`stave lowering --target x86_64-linux-v2 --op vec.gather`)
+run_gather_index_vector.stv:40:12: error[E0702]: `f64x4` is 256 bits wide, the target's vector registers have 128
+  run_gather_index_vector.stv:40:12: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_gather_index_vector.stv:40:18: error[E0700]: `vec.gather` on `f64x4` is not available on target `x86_64-linux-v2`
+  run_gather_index_vector.stv:40:18: class U on `x86_64-linux-v2`
+  fix: wrap the code in `emulate { ... }`, or move it to a function with `needs(...)` called through `dispatch` (`stave lowering --target x86_64-linux-v2 --op vec.gather`)
+run_gather_index_vector.stv:43:23: error[E0702]: `u64x4` is 256 bits wide, the target's vector registers have 128
+  run_gather_index_vector.stv:43:23: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_gather_index_vector.stv:44:12: error[E0702]: `u64x4` is 256 bits wide, the target's vector registers have 128
+  run_gather_index_vector.stv:44:12: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_gather_index_vector.stv:44:18: error[E0700]: `vec.gather` on `u64x4` is not available on target `x86_64-linux-v2`
+  run_gather_index_vector.stv:44:18: class U on `x86_64-linux-v2`
+  fix: wrap the code in `emulate { ... }`, or move it to a function with `needs(...)` called through `dispatch` (`stave lowering --target x86_64-linux-v2 --op vec.gather`)
+run_gather_index_vector.stv:47:28: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
+  run_gather_index_vector.stv:47:28: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_gather_index_vector.stv:47:38: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
+  run_gather_index_vector.stv:47:38: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_gather_index_vector.stv:53:40: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
+  run_gather_index_vector.stv:53:40: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_gather_index_vector.stv:65:14: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
+  run_gather_index_vector.stv:65:14: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_gather_index_vector.stv:67:14: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
+  run_gather_index_vector.stv:67:14: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_gather_index_vector.stv:68:13: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
+  run_gather_index_vector.stv:68:13: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_gather_index_vector.stv:68:19: error[E0700]: `vec.gather` on `u32x8` is not available on target `x86_64-linux-v2`
+  run_gather_index_vector.stv:68:19: class U on `x86_64-linux-v2`
+  fix: wrap the code in `emulate { ... }`, or move it to a function with `needs(...)` called through `dispatch` (`stave lowering --target x86_64-linux-v2 --op vec.gather`)
+run_gather_index_vector.stv:69:13: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
+  run_gather_index_vector.stv:69:13: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_gather_index_vector.stv:69:19: error[E0700]: `vec.gather` on `u32x8` is not available on target `x86_64-linux-v2`
+  run_gather_index_vector.stv:69:19: class U on `x86_64-linux-v2`
+  fix: wrap the code in `emulate { ... }`, or move it to a function with `needs(...)` called through `dispatch` (`stave lowering --target x86_64-linux-v2 --op vec.gather`)
+run_gather_index_vector.stv:92:21: error[E0702]: `u64x4` is 256 bits wide, the target's vector registers have 128
+  run_gather_index_vector.stv:92:21: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_gather_index_vector.stv:92:58: error[E0702]: `u64x4` is 256 bits wide, the target's vector registers have 128
+  run_gather_index_vector.stv:92:58: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_gather_index_vector.stv:92:97: error[E0702]: `u64x4` is 256 bits wide, the target's vector registers have 128
+  run_gather_index_vector.stv:92:97: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_gather_index_vector.stv:93:16: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
+  run_gather_index_vector.stv:93:16: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
 === conformance/simd/run_gather_trap.stv exit 0
 run_gather_trap.stv:6:4: main.main: alloc trap io block
+=== conformance/simd/run_gather_trap_empty.stv exit 0
+run_gather_trap_empty.stv:7:4: main.get: trap
+run_gather_trap_empty.stv:15:4: main.main: alloc trap io block
+=== conformance/simd/run_gather_trap_len.stv exit 1
+-- stderr --
+run_gather_trap_len.stv:12:13: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
+  run_gather_trap_len.stv:12:13: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+=== conformance/simd/run_gather_trap_pow2.stv exit 1
+-- stderr --
+run_gather_trap_pow2.stv:9:31: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
+  run_gather_trap_pow2.stv:9:31: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_gather_trap_pow2.stv:10:12: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
+  run_gather_trap_pow2.stv:10:12: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_gather_trap_pow2.stv:10:18: error[E0700]: `vec.gather` on `u32x8` is not available on target `x86_64-linux-v2`
+  run_gather_trap_pow2.stv:10:18: class U on `x86_64-linux-v2`
+  fix: wrap the code in `emulate { ... }`, or move it to a function with `needs(...)` called through `dispatch` (`stave lowering --target x86_64-linux-v2 --op vec.gather`)
+run_gather_trap_pow2.stv:16:22: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
+  run_gather_trap_pow2.stv:16:22: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_gather_trap_pow2.stv:19:13: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
+  run_gather_trap_pow2.stv:19:13: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_gather_trap_pow2.stv:20:13: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
+  run_gather_trap_pow2.stv:20:13: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_gather_trap_pow2.stv:20:19: error[E0700]: `vec.gather` on `u32x8` is not available on target `x86_64-linux-v2`
+  run_gather_trap_pow2.stv:20:19: class U on `x86_64-linux-v2`
+  fix: wrap the code in `emulate { ... }`, or move it to a function with `needs(...)` called through `dispatch` (`stave lowering --target x86_64-linux-v2 --op vec.gather`)
 === conformance/simd/run_generic_element_loop.stv exit 0
 run_generic_element_loop.stv:8:4: main.count<u32>: trap
 run_generic_element_loop.stv:8:4: main.count<u32x4>: trap
@@ -13023,6 +13218,19 @@ run_generic_element_loop.stv:53:4: main.main: alloc trap io block
 === conformance/simd/run_int.stv exit 0
 run_int.stv:7:4: main.show: alloc trap io block
 run_int.stv:17:4: main.main: alloc trap io block
+=== conformance/simd/run_load_masked_page.stv exit 1
+-- stderr --
+run_load_masked_page.stv:34:20: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
+  run_load_masked_page.stv:34:20: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_load_masked_page.stv:34:58: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
+  run_load_masked_page.stv:34:58: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_load_masked_page.stv:35:17: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
+  run_load_masked_page.stv:35:17: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+=== conformance/simd/run_load_masked_page_sse.stv exit 0
+run_load_masked_page_sse.stv:9:4: main.main: alloc trap io block
 === conformance/simd/run_load_trap.stv exit 0
 run_load_trap.stv:6:4: main.main: alloc trap io block
 === conformance/simd/run_lookup16_extract.stv exit 0
@@ -13099,6 +13307,113 @@ run_mask_many.stv:50:4: main.main: alloc trap io block
 run_min_num_snan.stv:8:4: main.show32: alloc trap io block
 run_min_num_snan.stv:23:4: main.show64: alloc trap io block
 run_min_num_snan.stv:38:4: main.main: alloc trap io block
+=== conformance/simd/run_permute_imm.stv exit 0
+run_permute_imm.stv:8:4: main.f4: none
+run_permute_imm.stv:9:4: main.f4b: none
+run_permute_imm.stv:10:4: main.u4: none
+run_permute_imm.stv:11:4: main.u4b: none
+run_permute_imm.stv:12:4: main.q2: none
+run_permute_imm.stv:13:4: main.d2: none
+run_permute_imm.stv:14:4: main.w8lo: none
+run_permute_imm.stv:15:4: main.w8hi: none
+run_permute_imm.stv:16:4: main.w8both: none
+run_permute_imm.stv:17:4: main.w8cross: none
+run_permute_imm.stv:18:4: main.b16: none
+run_permute_imm.stv:20:4: main.main: alloc trap io block
+=== conformance/simd/run_permute_imm_v3.stv exit 1
+-- stderr --
+run_permute_imm_v3.stv:9:10: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
+  run_permute_imm_v3.stv:9:10: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_permute_imm_v3.stv:9:20: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
+  run_permute_imm_v3.stv:9:20: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_permute_imm_v3.stv:10:11: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
+  run_permute_imm_v3.stv:10:11: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_permute_imm_v3.stv:10:21: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
+  run_permute_imm_v3.stv:10:21: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_permute_imm_v3.stv:11:11: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
+  run_permute_imm_v3.stv:11:11: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_permute_imm_v3.stv:11:21: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
+  run_permute_imm_v3.stv:11:21: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_permute_imm_v3.stv:12:11: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
+  run_permute_imm_v3.stv:12:11: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_permute_imm_v3.stv:12:21: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
+  run_permute_imm_v3.stv:12:21: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_permute_imm_v3.stv:13:11: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
+  run_permute_imm_v3.stv:13:11: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_permute_imm_v3.stv:13:21: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
+  run_permute_imm_v3.stv:13:21: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_permute_imm_v3.stv:14:10: error[E0702]: `u64x4` is 256 bits wide, the target's vector registers have 128
+  run_permute_imm_v3.stv:14:10: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_permute_imm_v3.stv:14:20: error[E0702]: `u64x4` is 256 bits wide, the target's vector registers have 128
+  run_permute_imm_v3.stv:14:20: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_permute_imm_v3.stv:15:10: error[E0702]: `f64x4` is 256 bits wide, the target's vector registers have 128
+  run_permute_imm_v3.stv:15:10: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_permute_imm_v3.stv:15:20: error[E0702]: `f64x4` is 256 bits wide, the target's vector registers have 128
+  run_permute_imm_v3.stv:15:20: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_permute_imm_v3.stv:16:11: error[E0702]: `f64x4` is 256 bits wide, the target's vector registers have 128
+  run_permute_imm_v3.stv:16:11: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_permute_imm_v3.stv:16:21: error[E0702]: `f64x4` is 256 bits wide, the target's vector registers have 128
+  run_permute_imm_v3.stv:16:21: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_permute_imm_v3.stv:17:11: error[E0702]: `u16x16` is 256 bits wide, the target's vector registers have 128
+  run_permute_imm_v3.stv:17:11: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_permute_imm_v3.stv:17:22: error[E0702]: `u16x16` is 256 bits wide, the target's vector registers have 128
+  run_permute_imm_v3.stv:17:22: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_permute_imm_v3.stv:41:8: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
+  run_permute_imm_v3.stv:41:8: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_permute_imm_v3.stv:42:9: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
+  run_permute_imm_v3.stv:42:9: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_permute_imm_v3.stv:43:9: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
+  run_permute_imm_v3.stv:43:9: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_permute_imm_v3.stv:47:9: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
+  run_permute_imm_v3.stv:47:9: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_permute_imm_v3.stv:48:9: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
+  run_permute_imm_v3.stv:48:9: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_permute_imm_v3.stv:50:8: error[E0702]: `u64x4` is 256 bits wide, the target's vector registers have 128
+  run_permute_imm_v3.stv:50:8: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_permute_imm_v3.stv:52:8: error[E0702]: `f64x4` is 256 bits wide, the target's vector registers have 128
+  run_permute_imm_v3.stv:52:8: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_permute_imm_v3.stv:53:9: error[E0702]: `f64x4` is 256 bits wide, the target's vector registers have 128
+  run_permute_imm_v3.stv:53:9: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_permute_imm_v3.stv:55:9: error[E0702]: `u16x16` is 256 bits wide, the target's vector registers have 128
+  run_permute_imm_v3.stv:55:9: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+=== conformance/simd/run_scatter_trap_const.stv exit 1
+-- stderr --
+run_scatter_trap_const.stv:13:13: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
+  run_scatter_trap_const.stv:13:13: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_scatter_trap_const.stv:15:37: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
+  run_scatter_trap_const.stv:15:37: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_scatter_trap_const.stv:19:37: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
+  run_scatter_trap_const.stv:19:37: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
 === conformance/simd/run_split_fold16.stv exit 0
 run_split_fold16.stv:9:4: main.halves16: none
 run_split_fold16.stv:14:4: main.hi_minus_lo: none
@@ -13201,6 +13516,11 @@ errtrace_io_env.stv:47:4: main.main: alloc trap io block
 === conformance/std/fmt_num_edges.stv exit 0
 fmt_num_edges.stv:10:4: main.check_roundtrip: alloc trap
 fmt_num_edges.stv:18:4: main.main: alloc trap io block
+=== conformance/std/fmt_u64_digits.stv exit 0
+fmt_u64_digits.stv:10:4: main.reference: alloc trap
+fmt_u64_digits.stv:26:4: main.check: alloc trap
+fmt_u64_digits.stv:32:4: main.check_i: alloc trap
+fmt_u64_digits.stv:41:4: main.main: alloc trap io block
 === conformance/std/hash_bytes_edges.stv exit 0
 hash_bytes_edges.stv:9:4: main.hash_slice: trap
 hash_bytes_edges.stv:15:4: main.main: alloc trap io block
@@ -13302,6 +13622,16 @@ math_transcendentals.stv:31:4: main.check_special_cases: trap
 math_transcendentals.stv:91:4: main.check_accuracy_f64: trap
 math_transcendentals.stv:155:4: main.check_f32_transcendentals: trap
 math_transcendentals.stv:173:4: main.main: trap io block
+=== conformance/std/mem_offset.stv exit 0
+mem_offset.stv:18:4: main.check<Rec>: alloc trap unsafe io block
+mem_offset.stv:18:4: main.check<u32>: alloc trap unsafe io block
+mem_offset.stv:18:4: main.check<u64x2>: alloc trap unsafe io block
+mem_offset.stv:18:4: main.check<u8>: alloc trap unsafe io block
+mem_offset.stv:31:4: main.main: alloc trap unsafe io block
+=== conformance/std/mem_slice_parts.stv exit 0
+mem_slice_parts.stv:13:4: main.bytes_sum: trap
+mem_slice_parts.stv:21:4: main.first_word: trap
+mem_slice_parts.stv:30:4: main.main: alloc trap unsafe io block
 === conformance/std/neg_core_expect_unwrap_borrow.stv exit 1
 -- stderr --
 neg_core_expect_unwrap_borrow.stv:9:12: error[E0512]: returned value borrows local `x`
@@ -13386,6 +13716,10 @@ path_ops.stv:215:4: main.main: alloc trap io block
 === conformance/std/run_wasm_endian.stv exit 0
 run_wasm_endian.stv:13:4: main.swapped: none
 run_wasm_endian.stv:20:4: main.main: alloc trap io block
+=== conformance/std/slice_copy_eq_sizes.stv exit 0
+slice_copy_eq_sizes.stv:10:4: main.pat: none
+slice_copy_eq_sizes.stv:14:4: main.check_len: alloc trap
+slice_copy_eq_sizes.stv:37:4: main.main: alloc trap io block
 === conformance/std/slice_sort.stv exit 0
 slice_sort.stv:19:4: main.lt_i32: none
 slice_sort.stv:23:4: main.lt_str: trap
@@ -13449,6 +13783,10 @@ vec_ergo.stv:31:4: main.main: alloc trap io block
 vec_permute_len.stv:7:4: main.main: alloc trap
 === conformance/std/vec_permute_range.stv exit 0
 vec_permute_range.stv:7:4: main.main: alloc trap
+=== conformance/std/vec_reserve_room.stv exit 0
+vec_reserve_room.stv:16:4: main.lowbit: none
+vec_reserve_room.stv:20:4: main.addr: none
+vec_reserve_room.stv:24:4: main.main: alloc trap io block
 === conformance/std/vec_soa_reorder.stv exit 0
 vec_soa_reorder.stv:20:8: main.Loud.drop: none
 vec_soa_reorder.stv:41:4: main.drops: none
@@ -14900,7 +15238,7 @@ data_size_tuples.stv:67:17: error[E0904]: compile-time data of type `([u8; 67108
   fix: fill the array at run time (a `[e; n]` in a fn body has no size limit), or use a heap buffer (`vec.Vec`)
 === conformance/types/data_total_limit.stv exit 1
 -- stderr --
-data_total_limit.stv:9:8: error[E0904]: the `static`s and `const`s of the program take 1149289184 bytes together, more than 1,073,741,824
+data_total_limit.stv:9:8: error[E0904]: the `static`s and `const`s of the program take 1149289344 bytes together, more than 1,073,741,824
   data_total_limit.stv:9:8: `S0` is the largest of the program's own
   data_total_limit.stv:10:8: another of the largest
   data_total_limit.stv:11:8: another of the largest
@@ -22252,7 +22590,7 @@ neg_e0414_impl_params.stv:67:5: error[E0901]: `Slot<&u32>` does not implement `M
   fix: implement `Merge` for `Slot<&u32>`, or pass a type that implements it
 neg_e0414_impl_params.stv:70:16: error[E0414]: `&u32` is a view, but parameter `T` of `std.slice.impl` has no `view` bound
   neg_e0414_impl_params.stv:70:16: view type argument
-  <ROOT>/std/slice.stv:3076:6: `T` declared here
+  <ROOT>/std/slice.stv:3124:6: `T` declared here
   fix: add the bound `T: view` to `std.slice.impl`, or pass an owned type
 neg_e0414_impl_params.stv:71:20: error[E0206]: operator `+` is not defined for `Slot<&u32>`
   neg_e0414_impl_params.stv:71:20: `+` on `Slot<&u32>`
@@ -22474,7 +22812,7 @@ neg_e0901_view_alias_bound.stv:31:30: error[E0414]: `&u32` is a view, but parame
   fix: add the bound `T: view` to `main.A`, or pass an owned type
 neg_e0901_view_alias_bound.stv:34:26: error[E0414]: `T` is a view, and the impl of `std.vec.Vec` used here does not accept views: its parameter `T` has no `view` bound
   neg_e0901_view_alias_bound.stv:34:26: view type argument
-  <ROOT>/std/vec.stv:391:6: `T` declared here
+  <ROOT>/std/vec.stv:426:6: `T` declared here
   fix: pass an owned type for `T`: this impl of `std.vec.Vec` applies to no view
 === conformance/views/neg_e0901_view_breaks_bound.stv exit 1
 -- stderr --
@@ -22488,7 +22826,7 @@ neg_e0901_view_breaks_bound.stv:16:18: error[E0414]: `&u32` is a view, but param
   fix: add the bound `T: view` to `main.copied`, or pass an owned type
 neg_e0901_view_breaks_bound.stv:22:29: error[E0901]: `&u32` does not implement `Zeroable`
   neg_e0901_view_breaks_bound.stv:22:29: required by a bound here
-  <ROOT>/std/vec.stv:391:6: the bound's parameter is declared here
+  <ROOT>/std/vec.stv:426:6: the bound's parameter is declared here
   fix: pass an owned type that implements `Zeroable`: `&u32` is a view, and the parameter takes no view (it has no `view` bound), so an impl of `Zeroable` for it would not help
 === conformance/views/neg_e0905_view_operator_from.stv exit 1
 -- stderr --
@@ -22759,7 +23097,7 @@ vec_neg_bound_sites.stv:62:5: error[E0901]: `Vec<&str>` does not implement `Merg
   fix: implement `Merge` for `Vec<&str>`, or pass a type that implements it
 vec_neg_bound_sites.stv:63:25: error[E0414]: `&str` is a view, but parameter `T` of `std.slice.impl` has no `view` bound
   vec_neg_bound_sites.stv:63:25: view type argument
-  <ROOT>/std/slice.stv:3076:6: `T` declared here
+  <ROOT>/std/slice.stv:3124:6: `T` declared here
   fix: add the bound `T: view` to `std.slice.impl`, or pass an owned type
 vec_neg_bound_sites.stv:64:11: error[E0414]: `&str` is a view, but parameter `T` of `main.push` has no `view` bound
   vec_neg_bound_sites.stv:64:11: view type argument

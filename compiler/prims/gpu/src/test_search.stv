@@ -16,6 +16,8 @@ fn check_sorted(xs: &[u64], qs: &[u64], what: &str) {
         if ub > 0 { debug.assert(xs[ub - 1] <= q, what); }
         if ub < n { debug.assert(xs[ub] > q, what); }
         debug.assert(search.contains(xs, q) == (lb < ub), what);
+        let (a, b) = search.equal_range(xs, q);
+        debug.assert(a == lb && b == ub, what);
     }
     let batch = search.lower_bounds(xs, qs);
     debug.assert(batch.len() == qs.len(), what);
@@ -43,6 +45,19 @@ test fn duplicates() {
     let xs = [1u64, 4, 4, 4, 9, 9, 20];
     debug.assert(search.lower_bound(&xs, 4) == 1 && search.upper_bound(&xs, 4) == 4, "run of 4s");
     debug.assert(search.lower_bound(&xs, 9) == 4 && search.upper_bound(&xs, 9) == 6, "run of 9s");
+}
+
+// Runs of every length from 0 to 40 inside a column: equal_range's scan and doubling steps.
+test fn long_runs() {
+    for len in 0..41usize {
+        let mut v = vec.Vec::<u64>.new();
+        v.push(1);
+        for _ in 0..len { v.push(7); }
+        v.push(9);
+        check_sorted(v.as_slice(), &[0u64, 1, 6, 7, 8, 9, 10], "run");
+        let (a, b) = search.equal_range(v.as_slice(), 7);
+        debug.assert(a == 1 && b == 1 + len, "run bounds");
+    }
 }
 
 test fn extreme_values() {

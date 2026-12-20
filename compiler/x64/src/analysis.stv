@@ -21,6 +21,10 @@ pub struct Analysis {
     pub escapes: vec.Vec<bool>,
     // Used anywhere reachable.
     pub used: vec.Vec<bool>,
+    // Release, per block: the owned registers (`regs.rbit`) of the values live-in at it, and
+    // at any of its successors; empty otherwise.
+    pub own_in: vec.Vec<u64>,
+    pub own_out: vec.Vec<u64>,
 }
 
 // Records a use of operand row k in block bi.
@@ -86,5 +90,5 @@ pub fn analyze(m: &model.Module, f: u32) -> Analysis {
             }
         }
     }
-    return Analysis.{ rpo: rpo, loop_depth: loop_depth, def_block: def_block, escapes: escapes, used: used };
+    return Analysis.{ rpo: rpo, loop_depth: loop_depth, def_block: def_block, escapes: escapes, used: used, own_in: vec.Vec::<u64>.new(), own_out: vec.Vec::<u64>.new() };
 }

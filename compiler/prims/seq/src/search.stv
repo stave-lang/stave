@@ -6,34 +6,60 @@ import word;
 import std.vec;
 
 // The number of elements less than x: the first position whose element is not below x
-// (xs.len() when all are).
+// (xs.len() when all are). The answer stays in base..=base + n, n halving each step, and each
+// step picks the next base by a select, not a branch: a search over a column the branch
+// predictor cannot guess costs no mispredictions. base + n <= xs.len() throughout, so no index or
+// sum below wraps.
 pub fn lower_bound<T: word.Word + Copy>(xs: &[T], x: T) -> usize {
+    let mut n = xs.len();
+    if n == 0 { return 0; }
+    let mut base: usize = 0;
+    while n > 1 {
+        let half = n >> 1;
+        let m = base +% half;
+        base = xs[m].less(x).select(m, base);
+        n = n -% half;
+    }
+    return base +% xs[base].less(x).select(1usize, 0usize);
+}
+
+// The number of elements not above x: the first position whose element is above x. Halves
+// lo..hi; lo < hi <= xs.len() inside the loop, so mid < hi and no sum wraps.
+pub fn upper_bound<T: word.Word + Copy>(xs: &[T], x: T) -> usize {
     let mut lo: usize = 0;
     let mut hi = xs.len();
     while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if xs[mid].less(x) {
-            lo = mid + 1;
-        } else {
+        let mid = lo +% ((hi -% lo) >> 1);
+        if x.less(xs[mid]) {
             hi = mid;
+        } else {
+            lo = mid +% 1;
         }
     }
     return lo;
 }
 
-// The number of elements not above x: the first position whose element is above x.
-pub fn upper_bound<T: word.Word + Copy>(xs: &[T], x: T) -> usize {
-    let mut lo: usize = 0;
-    let mut hi = xs.len();
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if x.less(xs[mid]) {
-            hi = mid;
-        } else {
-            lo = mid + 1;
-        }
+// The equal run longer than this is bounded by doubling steps, not one by one.
+const GALLOP: usize = 8;
+
+// The positions of the elements equal to x: (lower_bound, upper_bound) from one search. The run
+// is scanned forward from its start, GALLOP elements one by one, then in doubling steps whose
+// last one is halved; runs of the compiler's tables are 0-2 rows.
+pub fn equal_range<T: word.Word + Copy>(xs: &[T], x: T) -> (usize, usize) {
+    let lo = lower_bound(xs, x);
+    let n = xs.len();
+    let stop = if n - lo < GALLOP then n else lo + GALLOP;
+    let mut a = lo;
+    while a < stop && xs[a].same(x) { a = a + 1; }
+    if a < stop || a == n { return (lo, a); }
+    // xs[a - 1] is x, a < n: find the run's end in a..b, b - a doubling
+    let mut step = GALLOP;
+    loop {
+        let b = if n - a <= step then n else a + step;
+        if b == n || !xs[b - 1].same(x) { return (lo, a + upper_bound(&xs[a..b], x)); }
+        a = b;
+        step = step * 2;
     }
-    return lo;
 }
 
 // Whether x is an element of xs.

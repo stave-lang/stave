@@ -1,0 +1,73 @@
+//~ STDOUT fmt_u64_digits.stdout
+//~ EXIT 0
+// `Display` of u64 and i64 against a digit-by-digit reference: the edges 0, 9, 10, 99, 100,
+// 1e9 - 1, 1e9, 1e9 + 1, every power of ten and its neighbours, u64 max, i64 min and max, and
+// 200000 pseudo-random values spread over every magnitude (the 1e9 split and the pair steps).
+import std.io;
+import std.string;
+import std.vec;
+
+fn reference(v: u64) -> vec.Vec<u8> {
+    let mut rev = vec.Vec::<u8>.new();
+    let mut x = v;
+    loop {
+        rev.push(48 + ((x % 10) as% u8));
+        x = x / 10;
+        if x == 0 { break; }
+    }
+    let mut out = vec.Vec::<u8>.new();
+    let n = rev.len();
+    for i in 0..n {
+        out.push(rev[n - 1 - i]);
+    }
+    return out;
+}
+
+fn check(v: u64) -> u64 {
+    let s = f"{v}";
+    let want = reference(v);
+    return if s.as_bytes().eq(want.as_slice()) then 0u64 else 1u64;
+}
+
+fn check_i(v: i64) -> u64 {
+    let s = f"{v}";
+    let mut want = vec.Vec::<u8>.new();
+    if v < 0 { want.push(45); }
+    let mag = if v < 0 then (~(v as% u64)) +% 1 else v as% u64;
+    want.extend_from_slice(reference(mag).as_slice());
+    return if s.as_bytes().eq(want.as_slice()) then 0u64 else 1u64;
+}
+
+fn main() -> i32 {
+    let mut bad: u64 = 0;
+    let mut n: u64 = 0;
+    let edges: [u64; 9] = [0, 9, 10, 99, 100, 999_999_999, 1_000_000_000, 1_000_000_001, 0xFFFF_FFFF_FFFF_FFFF];
+    for i in 0usize..9 {
+        bad = bad + check(edges[i]);
+        n = n + 1;
+    }
+    let mut p: u64 = 1;
+    for _ in 0u32..19 {
+        bad = bad + check(p - 1) + check(p) + check(p + 1);
+        n = n + 3;
+        p = p * 10;
+    }
+    bad = bad + check(p) + check(p - 1);
+    n = n + 2;
+    let mut s: u64 = 88172645463325252;
+    for k in 0u32..200000 {
+        s = s ^ (s << 13);
+        s = s ^ (s >> 7);
+        s = s ^ (s << 17);
+        let v = s >> ((k % 64) as u64);
+        bad = bad + check(v) + check_i(v as% i64);
+        n = n + 2;
+    }
+    bad = bad + check_i(-9223372036854775807 - 1) + check_i(9223372036854775807) + check_i(-1) + check_i(0);
+    n = n + 4;
+    let a: u64 = 1_000_000_000;
+    let b: i64 = -1_000_000_000;
+    let m: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+    io.print(f"{n} values, {bad} wrong: {a} {b} {m}\n");
+    return 0;
+}

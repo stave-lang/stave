@@ -109,7 +109,7 @@ pub fn collect_witness_captures(
     bk: &bkinds.BKinds,
 ) -> vec.Vec<u32> {
     let mut err = vec.Vec::<u32>.new();
-    if !sg.gpu.gt.present() { return err; }
+    if !sg.gpu.gt.checked() { return err; }
     let gt = &sg.gpu.gt;
     let tab = &sg.cx.tab;
     for decl in 0..ds.decls() {
@@ -798,7 +798,7 @@ pub fn collect_mir_rules(
     bk: &bkinds.BKinds,
 ) -> vec.Vec<u32> {
     let mut err = vec.Vec::<u32>.new();
-    if !sg.gpu.gt.present() { return err; }
+    if !sg.gpu.gt.checked() { return err; }
     let bsrc = diag_borrow_sub.Src.{ m: m, md: dg, ek: ek, ds: ds, nm: nm, tab: &sg.cx.tab, mem_k: tc.tq.mem_k.as_slice(), mem_d: tc.tq.mem_d.as_slice(), tree: tree, t: t, mate: cut.mate.as_slice(), lx: lx, set: set };
     for b in 0..m.bodies() {
         if m.state.as_slice()[b] != mir.S_OK { continue; }
@@ -1147,7 +1147,7 @@ pub fn collect_tiles(
     set: &source.SourceSet,
 ) -> vec.Vec<u32> {
     let mut err = vec.Vec::<u32>.new();
-    if !sg.gpu.gt.present() { return err; }
+    if !sg.gpu.gt.checked() { return err; }
     let has_coll = build_decl_has_collective(cg, kr, sg, ds, tc);
     let bsrc = diag_borrow_sub.Src.{ m: m, md: dg, ek: ek, ds: ds, nm: nm, tab: &sg.cx.tab, mem_k: tc.tq.mem_k.as_slice(), mem_d: tc.tq.mem_d.as_slice(), tree: tree, t: t, mate: cut.mate.as_slice(), lx: lx, set: set };
     for b in 0..m.bodies() {

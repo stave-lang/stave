@@ -263,7 +263,7 @@ case "$step" in
            if [ -n "${STAVE_STAGE1_BIN:-}" ]; then _s1="$STAVE_STAGE1_BIN"; else stage1_run_bin; _s1="$s1_run"; fi
            STAVE_STD_DIR="$PWD" target/release/agent-eval --stave "$_s1" --out target/agent-eval/result.json \
              --work target/agent-eval/work "$@" ;;
-  bench)   sh bench/run.sh "$@" ;;
+  bench)   ensure_stage1_bin; sh bench/run.sh "$@" ;;
   cargo)   cargo "$@" ;;
   *)       usage ;;
 esac

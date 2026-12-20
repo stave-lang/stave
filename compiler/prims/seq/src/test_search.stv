@@ -1,10 +1,12 @@
-// lower_bound / upper_bound against a count over the whole column; contains against a scan.
+// lower_bound / upper_bound / equal_range against a count over the whole column; contains against
+// a scan.
 import search;
 import sort;
 import perm;
 import test_util;
 import word;
 import std.debug;
+import std.vec;
 
 fn check<T: word.Word + Copy>(xs: &[T], x: T, what: &str) {
     let mut below: usize = 0;
@@ -16,6 +18,8 @@ fn check<T: word.Word + Copy>(xs: &[T], x: T, what: &str) {
     debug.assert(search.lower_bound(xs, x) == below, what);
     debug.assert(search.upper_bound(xs, x) == not_above, what);
     debug.assert(search.contains(xs, x) == (not_above > below), what);
+    let (a, b) = search.equal_range(xs, x);
+    debug.assert(a == below && b == not_above, what);
 }
 
 test fn empty_and_single() {
@@ -44,6 +48,47 @@ test fn duplicates() {
     debug.assert(search.lower_bound(&xs, 4) == 4 && search.upper_bound(&xs, 4) == 4, "absent between");
     let eq = [7u64, 7, 7, 7, 7];
     debug.assert(search.lower_bound(&eq, 7) == 0 && search.upper_bound(&eq, 7) == 5, "all equal");
+}
+
+test fn equal_ranges() {
+    let e = [0u32; 0];
+    let (ea, eb) = search.equal_range(&e, 3);
+    debug.assert(ea == 0 && eb == 0, "empty");
+    let xs = [1u32, 3, 3, 3, 5, 5, 8];
+    let (a3, b3) = search.equal_range(&xs, 3);
+    debug.assert(a3 == 1 && b3 == 4, "run of 3");
+    let (a0, b0) = search.equal_range(&xs, 0);
+    debug.assert(a0 == 0 && b0 == 0, "below all");
+    let (a9, b9) = search.equal_range(&xs, 9);
+    debug.assert(a9 == 7 && b9 == 7, "above all");
+    let (a4, b4) = search.equal_range(&xs, 4);
+    debug.assert(a4 == 4 && b4 == 4, "absent between");
+    let (a8, b8) = search.equal_range(&xs, 8);
+    debug.assert(a8 == 6 && b8 == 7, "last element");
+    let eq = [7u64, 7, 7, 7, 7];
+    let (ae, be) = search.equal_range(&eq, 7);
+    debug.assert(ae == 0 && be == 5, "all equal");
+}
+
+// Runs of every length from 0 to 70 at the start, middle, and end of a column: the scan, the
+// doubling steps, and the halved last step each end a run.
+test fn long_runs() {
+    for len in 0..71usize {
+        for at in 0..3usize {
+            let mut v = vec.Vec::<u32>.new();
+            let before: usize = if at == 0 then 0 else 5;
+            let after: usize = if at == 2 then 0 else 4;
+            for i in 0..before { v.push(i as% u32); }
+            for _ in 0..len { v.push(10); }
+            for i in 0..after { v.push(20 + i as% u32); }
+            let xs = v.as_slice();
+            check(xs, 10, "run");
+            check(xs, 9, "below the run");
+            check(xs, 11, "above the run");
+            let (a, b) = search.equal_range(xs, 10);
+            debug.assert(a == before && b == before + len, "run bounds");
+        }
+    }
 }
 
 test fn extreme_values() {

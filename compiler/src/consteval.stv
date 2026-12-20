@@ -111,7 +111,9 @@ const K_BOUND: u8 = node_kinds.KIND_BOUND;
 const K_BLOCK: u8 = node_kinds.KIND_BLOCK;
 
 // The resolutions of every use, by (item, key node), then offset: `resolve`'s rows with a
-// search key.
+// search key. `item_lo`: the rows of item i are item_lo[i]..item_lo[i + 1], for every item up
+// to the last row's (empty: the rows are searched whole). `node_at`, `node_lo`: per item, the
+// rows at each key node (`node_starts`).
 pub struct Uses {
     pub key: vec.Vec<u64>,
     pub off: vec.Vec<u32>,
@@ -119,6 +121,65 @@ pub struct Uses {
     pub target: vec.Vec<u32>,
     pub unres: vec.Vec<u64>,
     pub lost: vec.Vec<u64>,
+    pub item_lo: vec.Vec<u32>,
+    pub node_at: vec.Vec<u32>,
+    pub node_lo: vec.Vec<u32>,
+}
+
+// An item's rows are indexed by key node when its last row's node is below this many nodes per
+// row past NODES_MIN; sparser items are searched.
+const NODES_PER_ROW: usize = 16;
+const NODES_MIN: usize = 256;
+
+// The first row of each item of keys sorted by (item, node), from item 0 to the last row's, then
+// the row count.
+fn item_starts(key: &[u64]) -> vec.Vec<u32> {
+    let n = key.len();
+    let ni = if n == 0 then 0 else (key[n - 1] >> 32) as usize + 1;
+    let mut out = col.filled(ni + 1, n as% u32);
+    {
+        let o = out.as_mut_slice();
+        // items below i have their start
+        let mut i: usize = 0;
+        for r in 0..n {
+            let it = (key[r] >> 32) as usize;
+            while i <= it {
+                o[i] = r as% u32;
+                i = i + 1;
+            }
+        }
+    }
+    return out;
+}
+
+// Per item i of item_lo whose rows are dense in key nodes: the first row of the item at each
+// node t, for t from 0 to the last row's node + 1 (the item's end), at node_lo[node_at[i] + t].
+// Other items, without rows or sparse, have no entries (node_at[i] == node_at[i + 1]).
+fn node_starts(key: &[u64], item_lo: &[u32]) -> (vec.Vec<u32>, vec.Vec<u32>) {
+    let mut at = vec.Vec::<u32>.new();
+    let mut lo = vec.Vec::<u32>.new();
+    if item_lo.len() == 0 { return (at, lo); }
+    let ni = item_lo.len() - 1;
+    for i in 0..ni {
+        at.push(lo.len() as% u32);
+        let a = item_lo[i] as usize;
+        let b = item_lo[i + 1] as usize;
+        if a >= b { continue; }
+        let m = (key[b - 1] & 0xffff_ffff) as usize + 1;
+        if m > NODES_PER_ROW * (b - a) + NODES_MIN || lo.len() + m >= 0xffff_0000 { continue; }
+        // nodes below t have their first row
+        let mut t: usize = 0;
+        for r in a..b {
+            let k = (key[r] & 0xffff_ffff) as usize;
+            while t <= k {
+                lo.push(r as% u32);
+                t = t + 1;
+            }
+        }
+        lo.push(b as% u32);
+    }
+    at.push(lo.len() as% u32);
+    return (at, lo);
 }
 
 impl Uses {
@@ -138,14 +199,40 @@ impl Uses {
         unres.extend_from_slice(r.unres.as_slice());
         let mut lost = vec.Vec::<u64>.new();
         lost.extend_from_slice(r.lost.as_slice());
-        return Uses.{ key: key, off: off, tag: tag, target: target, unres: unres, lost: lost };
+        let item_lo = item_starts(key.as_slice());
+        let (node_at, node_lo) = node_starts(key.as_slice(), item_lo.as_slice());
+        return Uses.{ key: key, off: off, tag: tag, target: target, unres: unres, lost: lost, item_lo: item_lo, node_at: node_at, node_lo: node_lo };
     }
 
+    // The rows of item i: a..b.
+    pub fn window(&self, i: u32) -> (usize, usize) {
+        let w = self.item_lo.as_slice();
+        let n = self.key.len();
+        if w.len() == 0 { return (0, n); }
+        let k = i as usize;
+        if k + 1 >= w.len() { return (n, n); }
+        return (w[k] as usize, w[k + 1] as usize);
+    }
+
+    // The rows of item i at key node n (empty: where they would be): two reads of the item's
+    // node starts, else a search of its rows.
     pub fn range(&self, i: u32, n: u32) -> (usize, usize) {
-        let k = search.pair(i, n);
-        let lo = search.lower_bound(self.key.as_slice(), k);
-        let hi = search.upper_bound(self.key.as_slice(), k);
-        return (lo, hi);
+        let at = self.node_at.as_slice();
+        let k = i as usize;
+        if k + 1 < at.len() {
+            let base = at[k] as usize;
+            let end = at[k + 1] as usize;
+            if base < end {
+                let lo = self.node_lo.as_slice();
+                let t = base + n as usize;
+                if t + 1 < end { return (lo[t] as usize, lo[t + 1] as usize); }
+                let b = lo[end - 1] as usize;
+                return (b, b);
+            }
+        }
+        let (a, b) = self.window(i);
+        let (lo, hi) = search.equal_range(&self.key.as_slice()[a..b], search.pair(i, n));
+        return (a + lo, a + hi);
     }
 
     pub fn at_end(&self, i: u32, n: u32, off: u32) -> u32 {
@@ -1155,9 +1242,11 @@ pub fn kind(tree: &ast.Ast, g: usize) -> u8 {
     return tree.kind.as_slice()[g];
 }
 
+// The kind of token tok, 0xff past the last.
 pub fn tk(t: &lex.Tokens, tok: u32) -> u8 {
-    if tok as usize >= t.kind.len() { return 0xffu8; }
-    return t.kind.as_slice()[tok as usize];
+    let k = t.kind.as_slice();
+    let i = tok as usize;
+    return if i < k.len() then k[i] else 0xffu8;
 }
 
 pub fn child(tree: &ast.Ast, base: usize, g: usize, k: u8) -> u32 {
@@ -1213,20 +1302,14 @@ fn lit_text(t: &lex.Tokens, set: &source.SourceSet, cut: &items.Items, it: u32, 
     let f = cut.file.as_slice()[it as usize] as usize;
     let src = set.file(f);
     let s = t.start.as_slice()[tok as usize] as usize;
-    let mut e = s;
-    while e < src.len() {
-        let c = src[e];
-        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
-        if !ok { break; }
-        e = e + 1;
-    }
-    return (s, e);
+    return (s, lex.ident_end(src, s));
 }
 
 pub fn tok_text(t: &lex.Tokens, set: &source.SourceSet, cut: &items.Items, it: u32, tok: u32, float: bool) -> &[u8] from set {
     let f = cut.file.as_slice()[it as usize] as usize;
     let src = set.file(f);
     let s = t.start.as_slice()[tok as usize] as usize;
+    if !float { return &src[s..lex.ident_end(src, s)]; }
     let mut e = s;
     let mut dotted = false;
     while e < src.len() {

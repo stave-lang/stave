@@ -1,0 +1,76 @@
+//~ TARGET x86_64-linux
+//~ ARGS --release
+//~ STDOUT run_load_masked_page_sse.stdout
+// Without masked load instructions (SSE4.2), a masked load of lanes of each width reads its
+// active lanes only, at every offset of a buffer that spans page boundaries.
+import std.io;
+import std.vec;
+
+fn main() -> i32 {
+    let n: usize = 9000;
+    let mut v8 = vec.Vec::<u8>.with_capacity(n);
+    let mut v16 = vec.Vec::<u16>.with_capacity(n);
+    let mut v32 = vec.Vec::<u32>.with_capacity(n);
+    let mut v64 = vec.Vec::<u64>.with_capacity(n);
+    for k in 0..n {
+        let z = (k as u64) *% 0x9e37_79b9_7f4a_7c15;
+        v8.push((z >> 40) as% u8);
+        v16.push((z >> 32) as% u16);
+        v32.push((z >> 16) as% u32);
+        v64.push(z);
+    }
+    let b8 = v8.as_slice();
+    let b16 = v16.as_slice();
+    let b32 = v32.as_slice();
+    let b64 = v64.as_slice();
+    let mut bad: u64 = 0;
+    let mut h: u64 = 0;
+    let mut o8: [u8; 16] = [0; 16];
+    let mut o16: [u16; 8] = [0; 8];
+    let mut o32: [u32; 4] = [0; 4];
+    let mut o64: [u64; 2] = [0; 2];
+    for i in 0..(n - 16) {
+        let j = (i *% 7) % (n - 16);
+        let m8 = u8x16.load(b8, j) < u8x16.splat(120);
+        let m16 = u16x8.load(b16, j) < u16x8.splat(30000);
+        let m32 = u32x4.load(b32, j) < u32x4.splat(2000000000);
+        let m64 = u64x2.load(b64, j) < u64x2.splat(0x8000_0000_0000_0000);
+        u8x16.load_masked(b8, i, m8).store(&mut o8, 0);
+        u16x8.load_masked(b16, i, m16).store(&mut o16, 0);
+        u32x4.load_masked(b32, i, m32).store(&mut o32, 0);
+        u64x2.load_masked(b64, i, m64).store(&mut o64, 0);
+        let k8 = m8.to_bits();
+        for l in 0usize..16 {
+            let want = if ((k8 >> (l as% u16)) & 1) == 1 then b8[i + l] else 0u8;
+            if o8[l] != want { bad = bad + 1; }
+            h = (h ^ (o8[l] as u64)) *% 1099511628211;
+        }
+        let k16 = m16.to_bits();
+        for l in 0usize..8 {
+            let want = if ((k16 >> (l as% u8)) & 1) == 1 then b16[i + l] else 0u16;
+            if o16[l] != want { bad = bad + 1; }
+            h = (h ^ (o16[l] as u64)) *% 1099511628211;
+        }
+        let k32 = m32.to_bits();
+        for l in 0usize..4 {
+            let want = if ((k32 >> (l as% u8)) & 1) == 1 then b32[i + l] else 0u32;
+            if o32[l] != want { bad = bad + 1; }
+            h = (h ^ (o32[l] as u64)) *% 1099511628211;
+        }
+        let k64 = m64.to_bits();
+        for l in 0usize..2 {
+            let want = if ((k64 >> (l as% u8)) & 1) == 1 then b64[i + l] else 0u64;
+            if o64[l] != want { bad = bad + 1; }
+            h = (h ^ o64[l]) *% 1099511628211;
+        }
+    }
+    // the last lanes: those past the end are inactive
+    for i in (n - 2)..n {
+        u64x2.load_masked(b64, i, mask64x2.first_n(n - i)).store(&mut o64, 0);
+        if o64[0] != b64[i] { bad = bad + 1; }
+        if i + 1 < n && o64[1] != b64[i + 1] { bad = bad + 1; }
+        if i + 1 == n && o64[1] != 0 { bad = bad + 1; }
+    }
+    io.print(f"bad {bad} hash {h}\n");
+    return 0;
+}

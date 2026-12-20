@@ -14,6 +14,7 @@ import prims.scan;
 import prims.search;
 import print;
 import std.idx;
+import std.thread;
 import std.vec;
 import types;
 import vtypes;
@@ -2166,16 +2167,105 @@ pub fn arg_root(m: &model.Module, bm: &bfacts_fold.BodyMap, o: bfacts_fold.Opnd)
     return (true, j, k.nsteps);
 }
 
+// Below this many fns, the per-fn passes over a module (`audit_module`,
+// `bprove.analyze_module`, `verify.verify`) run on the calling thread.
+pub const MIN_PAR_FNS: usize = 64;
+// The runs of fns per worker those passes split a module into.
+pub const RUNS_PER_WORKER: usize = 8;
+
+// The bounds of about `n` runs of consecutive fns of m with about equal instruction counts:
+// run k is the fns `cuts[k]..cuts[k + 1]`, the first cut is 0 and the last `m.fns()`.
+pub fn fn_runs(m: &model.Module, n: usize) -> vec.Vec<usize> {
+    let nf = m.fns();
+    let want = if n == 0 then 1 else n;
+    // every fn counts one more than its instructions
+    let total = m.ins_op.len() + nf;
+    let mut cuts = vec.Vec::<usize>.with_capacity(want + 1);
+    cuts.push(0);
+    let mut acc: usize = 0;
+    let mut k: usize = 1;
+    for f in 0..nf {
+        acc = acc + fn_insts(m, f) + 1;
+        if f + 1 < nf && acc * want >= total * k {
+            cuts.push(f + 1);
+            k = k + 1;
+        }
+    }
+    cuts.push(nf);
+    return cuts;
+}
+
+fn fn_insts(m: &model.Module, f: usize) -> usize {
+    if !m.has_body(f) { return 0; }
+    let blo = m.fn_blk_lo.as_slice()[f] as usize;
+    let mut n: usize = 0;
+    for b in blo..blo + m.fn_blk_n.as_slice()[f] as usize {
+        n = n + m.blk_ins_n.as_slice()[b] as usize;
+    }
+    return n;
+}
+
+pub fn append_unguardeds(to: &mut Unguardeds, more: &Unguardeds) {
+    to.func.extend_from_slice(more.func.as_slice());
+    to.inst.extend_from_slice(more.inst.as_slice());
+    to.kind.extend_from_slice(more.kind.as_slice());
+}
+
+fn append_accesses(to: &mut Accesses, more: &Accesses) {
+    to.func.extend_from_slice(more.func.as_slice());
+    to.inst.extend_from_slice(more.inst.as_slice());
+    to.kind.extend_from_slice(more.kind.as_slice());
+    to.guard_kind.extend_from_slice(more.guard_kind.as_slice());
+    to.guard_val.extend_from_slice(more.guard_val.as_slice());
+    to.pkind.extend_from_slice(more.pkind.as_slice());
+    to.pa.extend_from_slice(more.pa.as_slice());
+    to.pb.extend_from_slice(more.pb.as_slice());
+    to.phas_base.extend_from_slice(more.phas_base.as_slice());
+    to.pbase.extend_from_slice(more.pbase.as_slice());
+}
+
+// The audit of the fns `lo..hi` of one module.
+struct AuditRun {
+    lo: usize,
+    hi: usize,
+    ok: Accesses,
+    bad: Unguardeds,
+}
+
+// The rows are in fn order whatever the thread count: each run of fns is audited on its own
+// (the callee cache only memoizes) and the runs are appended in order.
 pub fn audit_module(m: &model.Module, cl: &witness.Claims) -> (Accesses, Unguardeds) {
     let mut ok = accesses_new();
     let mut bad = unguardeds_new();
+    let nf = m.fns();
+    if nf < MIN_PAR_FNS {
+        audit_fns(m, cl, 0, nf, &mut ok, &mut bad);
+        return (ok, bad);
+    }
+    let cuts = fn_runs(m, thread.workers() * RUNS_PER_WORKER);
+    let cs = cuts.as_slice();
+    let mut runs = vec.Vec::<AuditRun>.with_capacity(cs.len() - 1);
+    for k in 0..cs.len() - 1 {
+        runs.push(AuditRun.{ lo: cs[k], hi: cs[k + 1], ok: accesses_new(), bad: unguardeds_new() });
+    }
+    thread.par_for_mut(runs.as_mut_slice(), fn(_k: usize, r: &mut AuditRun) {
+        audit_fns(m, cl, r.lo, r.hi, &mut r.ok, &mut r.bad);
+    });
+    for k in 0..runs.len() {
+        let r = &runs.as_slice()[k];
+        append_accesses(&mut ok, &r.ok);
+        append_unguardeds(&mut bad, &r.bad);
+    }
+    return (ok, bad);
+}
+
+fn audit_fns(m: &model.Module, cl: &witness.Claims, lo: usize, hi: usize, ok: &mut Accesses, bad: &mut Unguardeds) {
     let mut ca = bfacts.cache_new();
-    for f in 0..m.fns() {
+    for f in lo..hi {
         if !m.has_body(f) || !has_access(m, f) { continue; }
         let g = cfg.of(m, f);
         let bm = bfacts_fold.body_map(m, f);
         let fg = bfacts.build(m, &bm, &g, cl, &mut ca);
-        audit_func_with_bm(m, &bm, &g, &fg, &mut ok, &mut bad);
+        audit_func_with_bm(m, &bm, &g, &fg, ok, bad);
     }
-    return (ok, bad);
 }

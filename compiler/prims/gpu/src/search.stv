@@ -45,6 +45,29 @@ pub fn upper_bound<T: word.Word + Copy>(xs: &[T], x: T) -> usize {
     return bound_pos(xs, x, true);
 }
 
+// The equal run longer than this is bounded by doubling steps, not one by one.
+const GALLOP: usize = 8;
+
+// The positions of the elements equal to x: (lower_bound, upper_bound) from one search. The run
+// is scanned forward from its start, GALLOP elements one by one, then in doubling steps whose
+// last one is halved.
+pub fn equal_range<T: word.Word + Copy>(xs: &[T], x: T) -> (usize, usize) {
+    let lo = lower_bound(xs, x);
+    let n = xs.len();
+    let stop = if n - lo < GALLOP then n else lo + GALLOP;
+    let mut a = lo;
+    while a < stop && xs[a].same(x) { a = a + 1; }
+    if a < stop || a == n { return (lo, a); }
+    // xs[a - 1] is x, a < n: find the run's end in a..b, b - a doubling
+    let mut step = GALLOP;
+    loop {
+        let b = if n - a <= step then n else a + step;
+        if b == n || !xs[b - 1].same(x) { return (lo, a + upper_bound(&xs[a..b], x)); }
+        a = b;
+        step = step * 2;
+    }
+}
+
 // Whether x is an element of xs.
 pub fn contains<T: word.Word + Copy>(xs: &[T], x: T) -> bool {
     let k = lower_bound(xs, x);

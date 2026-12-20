@@ -1,0 +1,171 @@
+// The lexer's tables against the scans they replace: the keyword slots (one word each) against
+// the scan of a first byte's spellings, the packed punctuation match against the longest-match
+// scan, and the 16-byte identifier and whitespace skips against a byte loop, over every
+// spelling and its near misses, every byte value, buffers of every length to 48 (the scalar
+// tail), and a stretch of Stave source.
+import lex;
+import generated.terminals;
+import std.debug;
+import std.mem;
+import std.vec;
+
+fn is_id(b: u8) -> bool {
+    return (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95;
+}
+
+fn is_ws(b: u8) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 13;
+}
+
+// The first offset at or after j0 whose byte is not an identifier byte (ws: not whitespace).
+fn end_by_bytes(src: &[u8], j0: usize, ws: bool) -> usize {
+    let mut j = j0;
+    while j < src.len() && (if ws then is_ws(src[j]) else is_id(src[j])) { j = j + 1; }
+    return j;
+}
+
+fn check_skips(lx: &lex.Lexer, src: &[u8], what: &str) {
+    for j in 0..src.len() + 1 {
+        debug.assert(lx.idcont_end(src, j) == end_by_bytes(src, j, false) && lex.ident_end(src, j) == end_by_bytes(src, j, false), what);
+        debug.assert(lx.skip_ws(src, j) == end_by_bytes(src, j, true), what);
+    }
+}
+
+fn check_word(lx: &lex.Lexer, w: &[u8]) {
+    if w.len() == 0 || !(is_id(w[0]) && !(w[0] >= 48 && w[0] <= 57)) { return; }
+    debug.assert(lx.keyword(w) == lx.keyword_scan(w), "keyword slot against the scan");
+}
+
+fn check_punct(lx: &lex.Lexer, src: &[u8]) {
+    for i in 0..src.len() {
+        let (a, ae) = lx.scan_punct(src, i);
+        let (b, be) = lx.punct_scan(src, i);
+        debug.assert(a == b && ae == be, "punctuation against the longest-match scan");
+    }
+}
+
+// xorshift bytes drawn from `alphabet`.
+fn random_bytes(seed: u64, n: usize, alphabet: &[u8]) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.with_capacity(n);
+    let mut x = seed;
+    for _ in 0..n {
+        x = x ^ (x << 13);
+        x = x ^ (x >> 7);
+        x = x ^ (x << 17);
+        out.push(alphabet[(x % (alphabet.len() as u64)) as usize]);
+    }
+    return out;
+}
+
+test fn keyword_slots_hold_one_word() {
+    let lx = lex.Lexer.new();
+    debug.assert(lx.keyword_slots_shared() == 0, "no two fixed words share a slot");
+}
+
+test fn keywords_and_near_misses() {
+    let lx = lex.Lexer.new();
+    for id in 0..terminals.NTERM {
+        let sp = lx.spelling(id);
+        check_word(&lx, sp);
+        let mut w = vec.Vec::<u8>.new();
+        w.extend_from_slice(sp);
+        w.push(120);
+        check_word(&lx, w.as_slice());
+        for k in 1..sp.len() {
+            check_word(&lx, &sp[0..k]);
+            let mut v = vec.Vec::<u8>.new();
+            v.extend_from_slice(sp);
+            v.as_mut_slice()[k] = 95;
+            check_word(&lx, v.as_slice());
+        }
+    }
+    debug.assert(lx.keyword(&[115u8, 116, 114, 105, 99, 116]) == terminals.T_KW_STRICT, "strict");
+    debug.assert(lx.keyword(&[115u8, 116, 114, 117, 99, 116]) == terminals.T_KW_STRUCT, "struct");
+    debug.assert(lx.keyword(&[116u8, 114, 117, 101]) == terminals.T_KW_TRUE && lx.keyword(&[116u8, 121, 112, 101]) == terminals.T_KW_TYPE, "true, type");
+    debug.assert(lx.keyword(&[97u8, 115, 37]) == terminals.T_AS_PERCENT && lx.keyword(&[97u8, 115, 43]) == lex.NO_KIND, "as%, not as+");
+    debug.assert(lx.keyword(&[115u8, 116, 114, 117, 99, 116, 115]) == lex.NO_KIND && lx.keyword(&[120u8]) == lex.NO_KIND, "not keywords");
+    let letters = "abcdefghijklmnopqrstuvwxyz_ACSE";
+    let ab = mem.str_bytes(letters);
+    for n in 1..11usize {
+        let r = random_bytes(0x1234_5678 + n as u64, 400 * n, ab);
+        for k in 0..400usize {
+            check_word(&lx, &r.as_slice()[k * n..k * n + n]);
+        }
+    }
+}
+
+test fn punctuation_rows() {
+    let lx = lex.Lexer.new();
+    let all = "! != % %= & && &= ( ) * *% *%= *= *| *|= + +% +%= += +| +|= , - -% -%= -= -> -| -|= . .. ... ..= .{ / /= : :: ; < << <<% <<%= <<= <= = == => > >= >> >>= ? [ ] ^ ^= { | |= || } ~ _ @ # $ ` \\";
+    check_punct(&lx, mem.str_bytes(all));
+    let packed = "<<%=<<=>>=..=...*%=+|=-|=->=>!=&&||::.{";
+    check_punct(&lx, mem.str_bytes(packed));
+    for k in 0..8usize {
+        let r = random_bytes(0xabcd + k as u64, 600, mem.str_bytes("!%&()*+,-./:;<=>?[]^{|}~_a0 "));
+        check_punct(&lx, r.as_slice());
+        // a spelling cut by the end of the buffer
+        for m in 1..6usize {
+            check_punct(&lx, &r.as_slice()[0..m]);
+        }
+    }
+    let (k, e) = lx.scan_punct(mem.str_bytes("<<%"), 0);
+    debug.assert(k == terminals.T_LT_LT_PERCENT && e == 3, "`<<%` at the end");
+    let (k2, e2) = lx.scan_punct(mem.str_bytes("<<%="), 0);
+    debug.assert(k2 == terminals.T_LT_LT_PERCENT_EQ && e2 == 4, "`<<%=`");
+}
+
+test fn skips_every_byte_and_length() {
+    let lx = lex.Lexer.new();
+    for b in 0usize..256 {
+        let mut v = vec.Vec::<u8>.new();
+        for _ in 0..20usize { v.push(97); }
+        v.push(b as% u8);
+        for _ in 0..20usize { v.push(32); }
+        v.push(b as% u8);
+        for _ in 0..20usize { v.push(10); }
+        check_skips(&lx, v.as_slice(), "one byte between runs");
+    }
+    let mut all = vec.Vec::<u8>.new();
+    for b in 0usize..256 { all.push(b as% u8); }
+    check_skips(&lx, all.as_slice(), "every byte value");
+    let alpha = [97u8, 90, 48, 57, 95, 32, 9, 10, 13, 46, 40, 0, 128, 255, 64, 91, 96, 123, 47, 58, 11, 12];
+    for n in 0..49usize {
+        for s in 0..6u64 {
+            let r = random_bytes(0x5151 + s * 64 + n as u64, n, &alpha);
+            check_skips(&lx, r.as_slice(), "random bytes");
+        }
+        let mut ids = vec.Vec::<u8>.new();
+        for i in 0..n { ids.push(if i % 3 == 0 then 95u8 else 107u8); }
+        check_skips(&lx, ids.as_slice(), "an identifier filling the buffer");
+        let mut spaces = vec.Vec::<u8>.new();
+        for _ in 0..n { spaces.push(32); }
+        check_skips(&lx, spaces.as_slice(), "spaces filling the buffer");
+    }
+}
+
+// A stretch of Stave as the lexer meets it: indentation, long and short names, keywords,
+// operators, literals, a comment.
+const SAMPLE: &str = "// The rows of item i: a..b.\npub fn window(&self, i: u32) -> (usize, usize) {\n    let w = self.item_lo.as_slice();\n    if w.len() == 0 { return (0, n); }\n\tlet k = i as usize; let s = \"a\\\"b\";\r\n    x <<%= 3; y >>= 1; z = a.b..=c && d || !e; q = 'c' as~ f32;\n    return (w[k] as usize, w[k + 1] as usize) | very_long_identifier_name_beyond_sixteen_bytes_9;\n}\n";
+
+test fn stave_sample() {
+    let lx = lex.Lexer.new();
+    let src = mem.str_bytes(SAMPLE);
+    check_skips(&lx, src, "a Stave sample");
+    check_punct(&lx, src);
+    let mut i: usize = 0;
+    while i < src.len() {
+        if is_id(src[i]) {
+            let j = end_by_bytes(src, i, false);
+            check_word(&lx, &src[i..j]);
+            i = j;
+        } else {
+            i = i + 1;
+        }
+    }
+    let mut kinds = vec.Vec::<u8>.new();
+    let mut starts = vec.Vec::<u32>.new();
+    lx.lex_kinds(mem.str_bytes("if x <<%= y { return as%; }"), false, &mut kinds, &mut starts);
+    let want = [terminals.T_KW_IF, terminals.T_IDENT, terminals.T_LT_LT_PERCENT_EQ, terminals.T_IDENT, terminals.T_L_BRACE, terminals.T_KW_RETURN, terminals.T_AS_PERCENT, terminals.T_SEMI, terminals.T_R_BRACE];
+    let at = [0u32, 3, 5, 10, 12, 14, 21, 24, 26];
+    debug.assert(kinds.as_slice().eq(&want) && starts.as_slice().eq(&at), "the tokens of a line");
+}

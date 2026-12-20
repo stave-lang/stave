@@ -15,76 +15,95 @@ fn mix(k: u64) -> u64 {
     return x ^ (x >> 33);
 }
 
+// One slot: used iff its `gen` is the map's, so `reset` empties every slot by taking a new
+// generation, and a probe reads one 16-byte slot per step.
+struct Slot {
+    key: u64,
+    val: u32,
+    gen: u32,
+}
+
+impl Copy for Slot {}
+
+// A table of cap slots, none used in any generation from 1 on.
+fn table(cap: usize) -> vec.Vec<Slot> {
+    return col.filled(cap, Slot.{ key: 0, val: NONE, gen: 0 });
+}
+
 pub struct Map {
-    keys: vec.Vec<u64>,
-    vals: vec.Vec<u32>,
-    used: vec.Vec<u8>,
+    slots: vec.Vec<Slot>,
+    gen: u32,
     n: usize,
 }
 
 impl Map {
     pub fn new() -> Map {
-        return Map.{ keys: col.filled(16, 0u64), vals: col.filled(16, NONE), used: col.filled(16, 0u8), n: 0 };
+        return Map.{ slots: table(16), gen: 1, n: 0 };
     }
 
     pub fn reset(&mut self) {
         if self.n == 0 { return; }
-        if self.used.len() > 4096 {
-            self.keys = col.filled(16, 0u64);
-            self.vals = col.filled(16, NONE);
-            self.used = col.filled(16, 0u8);
+        if self.slots.len() > 4096 {
+            self.slots = table(16);
+            self.gen = 1;
+        } else if self.gen == 0xffff_ffff {
+            self.slots = table(self.slots.len());
+            self.gen = 1;
         } else {
-            self.used.as_mut_slice().fill(0u8);
+            self.gen = self.gen + 1;
         }
         self.n = 0;
     }
 
+    // The table is never full (`insert` grows it at half), so every probe ends.
     pub fn get(&self, k: u64) -> u32 {
-        let mask = self.used.len() - 1;
+        let s = self.slots.as_slice();
+        let g = self.gen;
+        let mask = s.len() - 1;
         let mut at = (mix(k) as usize) & mask;
-        loop {
-            if self.used.as_slice()[at] == 0 { return NONE; }
-            if self.keys.as_slice()[at] == k { return self.vals.as_slice()[at]; }
-            at = (at + 1) & mask;
+        while s[at].gen == g {
+            if s[at].key == k { return s[at].val; }
+            at = (at +% 1) & mask;
         }
+        return NONE;
     }
 
     // Sets k to v when k is absent; returns the value k has after (the earlier one if present).
     pub fn insert(&mut self, k: u64, v: u32) -> u32 {
-        let mask = self.used.len() - 1;
-        let mut at = (mix(k) as usize) & mask;
-        loop {
-            if self.used.as_slice()[at] == 0 { break; }
-            if self.keys.as_slice()[at] == k { return self.vals.as_slice()[at]; }
-            at = (at + 1) & mask;
+        let g = self.gen;
+        let mut at: usize = 0;
+        {
+            let s = self.slots.as_slice();
+            let mask = s.len() - 1;
+            at = (mix(k) as usize) & mask;
+            while s[at].gen == g {
+                if s[at].key == k { return s[at].val; }
+                at = (at +% 1) & mask;
+            }
         }
-        self.used.as_mut_slice()[at] = 1u8;
-        self.keys.as_mut_slice()[at] = k;
-        self.vals.as_mut_slice()[at] = v;
+        self.slots.as_mut_slice()[at] = Slot.{ key: k, val: v, gen: g };
         self.n = self.n + 1;
-        if self.n * 2 > self.used.len() { self.grow(); }
+        if self.n * 2 > self.slots.len() { self.grow(); }
         return v;
     }
 
     fn grow(&mut self) {
-        let cap = self.used.len() * 2;
+        let cap = self.slots.len() * 2;
         let mask = cap - 1;
-        let mut keys = col.filled(cap, 0u64);
-        let mut vals = col.filled(cap, NONE);
-        let mut used = col.filled(cap, 0u8);
-        for i in 0..self.used.len() {
-            if self.used.as_slice()[i] == 0 { continue; }
-            let k = self.keys.as_slice()[i];
-            let mut at = (mix(k) as usize) & mask;
-            while used.as_slice()[at] != 0 {
-                at = (at + 1) & mask;
+        let g = self.gen;
+        let mut t = table(cap);
+        {
+            let o = self.slots.as_slice();
+            let d = t.as_mut_slice();
+            for i in 0..o.len() {
+                if o[i].gen != g { continue; }
+                let mut at = (mix(o[i].key) as usize) & mask;
+                while d[at].gen == g {
+                    at = (at +% 1) & mask;
+                }
+                d[at] = o[i];
             }
-            used.as_mut_slice()[at] = 1u8;
-            keys.as_mut_slice()[at] = k;
-            vals.as_mut_slice()[at] = self.vals.as_slice()[i];
         }
-        self.keys = keys;
-        self.vals = vals;
-        self.used = used;
+        self.slots = t;
     }
 }

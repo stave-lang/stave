@@ -305,17 +305,19 @@ impl cg.Cg {
                 cg.ck(self.a.mov_mr(simd.size_of(to.w), dm, r))?;
             } else if fsh.lane.k == vtypes.K_FLOAT && to.lane.k == vtypes.K_INT {
                 let t = self.vint(to)?;
-                // the lane as f64 in cg.xs0()
-                match self.vprec(fsh)? {
-                    inst.Prec.F64 => { cg.ck(self.a.movs(inst.Prec.F64, cg.xs0(), asm.XRm.M(sm)))?; }
-                    inst.Prec.F32 => { cg.ck(self.a.cvts2s(inst.Prec.F32, cg.xs0(), asm.XRm.M(sm)))?; }
-                }
+                let p = self.vprec(fsh)?;
                 if kind == vtypes.C_TRY {
+                    // the lane as f64 in cg.xs0()
+                    match p {
+                        inst.Prec.F64 => { cg.ck(self.a.movs(inst.Prec.F64, cg.xs0(), asm.XRm.M(sm)))?; }
+                        inst.Prec.F32 => { cg.ck(self.a.cvts2s(inst.Prec.F32, cg.xs0(), asm.XRm.M(sm)))?; }
+                    }
                     let some_lbl = self.a.new_label();
                     self.float_try_int(r, t, fail, some_lbl)?;
                     cg.ck(self.a.bind(some_lbl))?;
                 } else {
-                    self.f64_to_int_sat(r, t)?;
+                    cg.ck(self.a.movs(p, cg.xs0(), asm.XRm.M(sm)))?;
+                    self.float_to_int_sat(p, cg.xs0(), r, t)?;
                 }
                 cg.ck(self.a.mov_mr(simd.size_of(to.w), dm, r))?;
             } else if fsh.lane.k == vtypes.K_INT && to.lane.k == vtypes.K_FLOAT {
@@ -566,6 +568,98 @@ impl cg.Cg {
         return self.vput(rv, x, to.size);
     }
 
+    // `vec.permute` with lane indices ks as one shuffle by an immediate, where the pattern has
+    // one: into a fresh register, the operand read where it is. Whether it applied.
+    fn vpermute_imm(&mut self, a: cg.Opnd, fsh: simd.Sh, to: simd.Sh, ks: &[usize], rv: u32) -> Result<bool, cg.Fault> {
+        let n = ks.len();
+        let wide = to.wide();
+        let float = fsh.float().is_some();
+        let mut splat0 = true;
+        for j in 0..n {
+            if ks[j] != 0 { splat0 = false; }
+        }
+        if splat0 && self.fx.avx2 && to.size >= 16 {
+            let op = simd.by_w(to.w, [vex_ops.VUn.Pbroadcastb, vex_ops.VUn.Pbroadcastw, vex_ops.VUn.Pbroadcastd, vex_ops.VUn.Pbroadcastq]);
+            let s = self.vread(a, fsh.size)?;
+            let d = self.alloc_x()?;
+            self.vu_x(op, wide, d, s)?;
+            self.vput(rv, d, to.size)?;
+            return Result.Ok(true);
+        }
+        if fsh.size != to.size || to.size < 16 { return Result.Ok(false); }
+        // the pattern of the low four lanes (two bits each), and whether every 128-bit half
+        // repeats it with its own lanes
+        let q = if to.w == 8 then 2usize else 4usize;
+        let per = if to.w == 8 then 2usize else if to.w == 4 then 4usize else 8usize;
+        let mut same_halves = true;
+        for j in per..n {
+            if ks[j] != ks[j - per] + per { same_halves = false; }
+        }
+        if to.w == 4 && same_halves && (!wide || self.fx.avx) {
+            let mut imm: u8 = 0;
+            for j in 0..q {
+                if ks[j] >= 4 { return Result.Ok(false); }
+                imm = imm | ((ks[j] as% u8) << ((2 * j) as% u8));
+            }
+            // `vpermilps` keeps float lanes in the float domain and has a 256-bit AVX form
+            let op = if self.vex() && (float || (wide && !self.fx.avx2)) then vex_ops.VUnI.Permilps else vex_ops.VUnI.Pshufd;
+            return self.vperm_one(op, wide, a, fsh, imm, rv, to.size);
+        }
+        if to.w == 8 && !wide {
+            // two qword lanes: their dword pairs
+            let mut imm: u8 = 0;
+            for j in 0..2usize {
+                let k = ks[j] as% u8;
+                imm = imm | ((2 * k) << ((4 * j) as% u8)) | ((2 * k + 1) << ((4 * j + 2) as% u8));
+            }
+            return self.vperm_one(vex_ops.VUnI.Pshufd, false, a, fsh, imm, rv, to.size);
+        }
+        if to.w == 8 && self.fx.avx2 {
+            let mut imm: u8 = 0;
+            for j in 0..4usize {
+                imm = imm | ((ks[j] as% u8) << ((2 * j) as% u8));
+            }
+            let op = if float then vex_ops.VUnI.Permpd else vex_ops.VUnI.Permq;
+            return self.vperm_one(op, true, a, fsh, imm, rv, to.size);
+        }
+        if to.w == 2 && same_halves && (!wide || self.fx.avx2) {
+            // words within each quad of a half: `pshuflw` / `pshufhw`
+            let mut lo: u8 = 0;
+            let mut hi: u8 = 0;
+            let mut lo_id = true;
+            let mut hi_id = true;
+            for j in 0..4usize {
+                if ks[j] >= 4 || ks[j + 4] < 4 || ks[j + 4] >= 8 { return Result.Ok(false); }
+                lo = lo | ((ks[j] as% u8) << ((2 * j) as% u8));
+                hi = hi | (((ks[j + 4] - 4) as% u8) << ((2 * j) as% u8));
+                if ks[j] != j { lo_id = false; }
+                if ks[j + 4] != j + 4 { hi_id = false; }
+            }
+            let s = self.vread(a, fsh.size)?;
+            let d = self.alloc_x()?;
+            if hi_id {
+                self.vui(vex_ops.VUnI.Pshuflw, wide, d, s, lo)?;
+            } else if lo_id {
+                self.vui(vex_ops.VUnI.Pshufhw, wide, d, s, hi)?;
+            } else {
+                self.vui(vex_ops.VUnI.Pshuflw, wide, d, s, lo)?;
+                self.vui(vex_ops.VUnI.Pshufhw, wide, d, d, hi)?;
+            }
+            self.vput(rv, d, to.size)?;
+            return Result.Ok(true);
+        }
+        return Result.Ok(false);
+    }
+
+    // rv = `op a, imm` into a fresh register.
+    fn vperm_one(&mut self, op: vex_ops.VUnI, wide: bool, a: cg.Opnd, fsh: simd.Sh, imm: u8, rv: u32, size: u32) -> Result<bool, cg.Fault> {
+        let s = self.vread(a, fsh.size)?;
+        let d = self.alloc_x()?;
+        self.vui(op, wide, d, s, imm)?;
+        self.vput(rv, d, size)?;
+        return Result.Ok(true);
+    }
+
     // `vec.permute`: `args` are the vector, then the lane indices.
     pub fn v_permute(&mut self, args: cg.Args, rt: u32, rv: u32) -> Result<(), cg.Fault> {
         let to = self.vshape(rt)?;
@@ -586,6 +680,7 @@ impl cg.Cg {
         }
         let ksa = ks.as_slice();
         if ksa.len() != (to.n as usize) || fsh.w != to.w { return Result.Err(cg.bad("permute shape")); }
+        if self.vpermute_imm(a, fsh, to, ksa, rv)? { return Result.Ok(()); }
         // the source byte of each result byte
         let mut has_src = [false; 32];
         let mut src_b = [0u8; 32];
@@ -914,7 +1009,6 @@ impl cg.Cg {
         let wide = sh.wide();
         let g = self.read_g(k)?;
         let x = self.alloc_x()?;
-        let iota = self.alloc_x()?;
         cg.ck(self.a.mov_ri(asm.Size.D, cg.S0, sh.n as i64))?;
         self.a.alu_rr(inst.AluOp.Cmp, asm.Size.Q, g, cg.S0);
         cg.ck(self.a.cmov(asm.Cond.B, asm.Size.Q, cg.S0, asm.Rm.R(g)))?;
@@ -928,24 +1022,27 @@ impl cg.Cg {
             }
         }
         if wide && !self.fx.avx2 {
-            // no 256-bit integer compare without AVX2: each half against its lane numbers
+            // no 256-bit integer compare without AVX2: each half against its lane numbers, VEX
+            // memory operands
             let gt = simd.by_w(sh.w, simd.PCMPGT);
             self.vbroadcast(sh.w, false, x)?;
             self.vmov(false, cg.xs1(), x)?;
-            self.vconst(iota, false, &bytes[0..16])?;
-            self.vb(gt, false, x, iota)?;
-            self.vconst(iota, false, &bytes[16..32])?;
-            self.vb(gt, false, cg.xs1(), iota)?;
+            let lo = self.vconst_mem(false, &bytes[0..16])?;
+            self.vb_rm(gt, false, x, simd.VSrc.M(lo))?;
+            let hi = self.vconst_mem(false, &bytes[16..32])?;
+            self.vb_rm(gt, false, cg.xs1(), simd.VSrc.M(hi))?;
             self.vset_high(x, cg.xs1())?;
             return self.vput(rv, x, sh.size);
         }
         self.vbroadcast(sh.w, wide, x)?;
-        if wide {
-            self.vconst(iota, true, &bytes[0..32])?;
+        let iota = self.vconst_mem(wide, &bytes[0..(if wide then 32usize else 16usize)])?;
+        if self.vex() {
+            self.vb_rm(simd.by_w(sh.w, simd.PCMPGT), wide, x, simd.VSrc.M(iota))?;
         } else {
-            self.vconst(iota, false, &bytes[0..16])?;
+            // legacy SSE memory operands must be aligned; pool entries need not be
+            self.vload(cg.xs1(), iota, 16)?;
+            self.vb(simd.by_w(sh.w, simd.PCMPGT), false, x, cg.xs1())?;
         }
-        self.vb(simd.by_w(sh.w, simd.PCMPGT), wide, x, iota)?;
         return self.vput(rv, x, sh.size);
     }
 

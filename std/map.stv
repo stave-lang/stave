@@ -39,9 +39,11 @@ fn align_up(x: usize, al: usize) -> Option<usize> {
     return Option.Some((x + mask) & ~mask);
 }
 
+// x rounded up to a multiple of al (a power of two) where a checked layout (`table_layout`,
+// `node_layout`) showed the result fits in usize: no step wraps.
 fn align_up_unchecked(x: usize, al: usize) -> usize {
-    let mask = al - 1;
-    return (x + mask) & ~mask;
+    let mask = al -% 1;
+    return (x +% mask) & ~mask;
 }
 
 // ---- HashMap ----
@@ -66,7 +68,7 @@ unsafe("&HashMap gives only &K and &V; every mutation needs &mut HashMap")
 impl<K: core.Sync + view, V: core.Sync + view> core.Sync for HashMap<K, V> {}
 
 fn max_load(cap: usize) -> usize {
-    return cap - cap / 4;
+    return cap -% (cap >> 2);
 }
 
 fn norm_hash(h: u64) -> u64 {
@@ -102,15 +104,16 @@ fn free_table<K: view, V: view>(buf: *mut u8, cap: usize) {
 }
 
 fn table_entries<K: view, V: view>(buf: *mut u8, cap: usize) -> *mut Entry<K, V> {
-    let off = align_up_unchecked(cap * 8, mem.type_align::<Entry<K, V>>());
-    return ((buf as usize) + off) as *mut Entry<K, V>;
+    // table_layout(cap) held when buf was allocated: the entries start inside the buffer
+    let off = align_up_unchecked(cap *% 8, mem.type_align::<Entry<K, V>>());
+    return ((buf as usize) +% off) as *mut Entry<K, V>;
 }
 
 // Compute `&(*ep).val` by C struct offset rather than `&mut (*ep).val`, which would assert an
 // exclusive write tag inside `&self` lookups over `UnsafeCell` values.
 fn entry_val_ptr<K: view, V: view>(ep: *const Entry<K, V>) -> *mut V {
     let off = align_up_unchecked(mem.type_size::<K>(), mem.type_align::<V>());
-    return ((ep as usize) + off) as *mut V;
+    return ((ep as usize) +% off) as *mut V;
 }
 
 impl<K: view, V: view> HashMap<K, V> {
@@ -168,7 +171,7 @@ impl<K: view, V: view> HashMap<K, V> {
         let new_hashes = p as *mut u64;
         for i in 0..new_cap {
             unsafe("i < new_cap: hash slot is inside fresh buffer") {
-                mem.add_mut(new_hashes, i).write(0u64);
+                mem.offset_mut(new_hashes, i).write(0u64);
             }
         }
         if self.cap != 0 {
@@ -177,17 +180,17 @@ impl<K: view, V: view> HashMap<K, V> {
             let old_entries = table_entries::<K, V>(self.buf as *mut u8, self.cap) as *const Entry<K, V>;
             let new_mask = new_cap - 1;
             for i in 0..self.cap {
-                let h = unsafe("i < self.cap: initialized hash slot") mem.add(old_hashes, i).read();
+                let h = unsafe("i < self.cap: initialized hash slot") mem.offset(old_hashes, i).read();
                 if h != 0 {
                     let mut pos = (h as usize) & new_mask;
                     loop {
-                        let slot_h = unsafe("pos < new_cap: initialized hash slot") mem.add(new_hashes as *const u64, pos).read();
+                        let slot_h = unsafe("pos < new_cap: initialized hash slot") mem.offset(new_hashes as *const u64, pos).read();
                         if slot_h == 0 { break; }
                         pos = (pos + 1) & new_mask;
                     }
                     unsafe("old slot i is occupied and new slot pos is empty") {
-                        mem.add_mut(new_hashes, pos).write(h);
-                        mem.add_mut(new_entries, pos).write(mem.add(old_entries, i).read());
+                        mem.offset_mut(new_hashes, pos).write(h);
+                        mem.offset_mut(new_entries, pos).write(mem.offset(old_entries, i).read());
                     }
                 }
             }
@@ -199,21 +202,21 @@ impl<K: view, V: view> HashMap<K, V> {
     }
 
     fn hash_at(&self, i: usize) -> u64 {
-        return unsafe("i < self.cap: hash slot initialized") mem.add(self.buf as *const u64, i).read();
+        return unsafe("i < self.cap: hash slot initialized") mem.offset(self.buf as *const u64, i).read();
     }
 
     fn set_hash(&mut self, i: usize, h: u64) {
         unsafe("i < self.cap: hash slot inside buffer") {
-            mem.add_mut(self.buf as *mut u64, i).write(h);
+            mem.offset_mut(self.buf as *mut u64, i).write(h);
         }
     }
 
     fn entry_ptr(&self, i: usize) -> *const Entry<K, V> {
-        return mem.add(table_entries::<K, V>(self.buf as *mut u8, self.cap) as *const Entry<K, V>, i);
+        return unsafe("i < self.cap (callers): entry slot i lies in the table") mem.offset(table_entries::<K, V>(self.buf as *mut u8, self.cap) as *const Entry<K, V>, i);
     }
 
     fn entry_ptr_mut(&mut self, i: usize) -> *mut Entry<K, V> {
-        return mem.add_mut(table_entries::<K, V>(self.buf as *mut u8, self.cap), i);
+        return unsafe("i < self.cap (callers): entry slot i lies in the table") mem.offset_mut(table_entries::<K, V>(self.buf as *mut u8, self.cap), i);
     }
 
     fn find_empty(&self, h: u64) -> usize {
@@ -419,7 +422,10 @@ impl<K: hash.Hash + cmp.Eq + view, V: view> HashMap<K, V> {
 
 impl<K: view, V: view> core.Drop for HashMap<K, V> {
     fn drop(&mut self) {
-        self.clear();
+        // entries without drop glue need no walk: the table is freed whole
+        if needs_drop::<Entry<K, V>>() {
+            self.clear();
+        }
         if self.cap != 0 {
             free_table::<K, V>(self.buf as *mut u8, self.cap);
         }

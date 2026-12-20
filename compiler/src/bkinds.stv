@@ -48,6 +48,7 @@ import traits;
 import ir.types;
 import ir.umap;
 import prims.col;
+import prims.hindex;
 import prims.search;
 import prims.sort;
 import std.idx;
@@ -84,6 +85,8 @@ pub struct BKinds {
     // rows: key `search.pair(environment, T)`, sorted, each once; their bits
     pub key: vec.Vec<u64>,
     pub bits: vec.Vec<u16>,
+    // the row of each key of `key` (made with it)
+    ix: hindex.HashIndex,
     // the rows `extend` adds to a bk that has rows, unsorted, found by key through `more`; they
     // are numbered after the sorted rows. Merging each into the sorted rows would move every
     // row above it, once per new type.
@@ -95,7 +98,8 @@ pub struct BKinds {
 impl BKinds {
     // The rows env, key and bits (key sorted, each once).
     pub fn of(env: vec.Vec<u32>, key: vec.Vec<u64>, bits: vec.Vec<u16>) -> BKinds {
-        return BKinds.{ env: env, key: key, bits: bits, more_key: vec.Vec::<u64>.new(), more_bits: vec.Vec::<u16>.new(), more: umap.Map.new() };
+        let ix = hindex.HashIndex.build(key.as_slice());
+        return BKinds.{ env: env, key: key, bits: bits, ix: ix, more_key: vec.Vec::<u64>.new(), more_bits: vec.Vec::<u16>.new(), more: umap.Map.new() };
     }
 
     pub fn empty() -> BKinds {
@@ -136,8 +140,8 @@ impl BKinds {
     // The row of (e, t), or NONE.
     pub fn row(&self, e: u32, t: u32) -> u32 {
         let k = search.pair(e, t);
-        let i = search.lower_bound(self.key.as_slice(), k);
-        if i < self.key.len() && self.key.as_slice()[i] == k { return i as% u32; }
+        let i = self.ix.probe(k);
+        if i != NONE { return i; }
         if self.more_key.len() == 0 { return NONE; }
         let j = self.more.get(k);
         if j == NONE { return NONE; }
@@ -568,6 +572,7 @@ fn add_rows(bk: &mut BKinds, tq: &mut tc_traits.Tq, sg: &sigs.Sigs, tab: &mut ty
         bits.push(bk.bits.as_slice()[o]);
         o = o + 1;
     }
+    bk.ix = hindex.HashIndex.build(key.as_slice());
     bk.key = key;
     bk.bits = bits;
 }

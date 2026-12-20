@@ -17,6 +17,7 @@ import tc_rows;
 import test_kit;
 import typeck;
 import ir.types;
+import prims.search;
 import std.debug;
 import std.mem;
 import std.vec;
@@ -558,6 +559,34 @@ test fn unknown_and_duplicates() {
     let (lo3, hi3) = f.at(12);
     debug.assert(hi3 == lo3 + 2, "the holes of an f-string: one row each");
     debug.assert(tc_facts.for_kind(&types.Table.new(), types.ERR, false, false, tc_facts.NONE) == tc_facts.FK_NONE, "no source: no kind");
+}
+
+// `at` reads the rows of a token from the per-token starts `finish` builds: the same rows a
+// search of the sorted token column finds, for every token, those past the last row's included.
+test fn rows_by_token_index() {
+    let mut f = tc_facts.new(4, 2);
+    let toks = [5u32, 0, 9, 5, 2, 9, 9, 14, 3];
+    for i in 0..toks.len() {
+        let _ = f.target(toks[i], 0, 1, tc_facts.T_DISPLAY, NONE, i as% u32, 0, 0, NONE, NONE);
+    }
+    let mut last = vec.Vec::<u32>.new();
+    last.push(1);
+    last.push(1);
+    f.finish(last.as_slice());
+    for t in 0..20u32 {
+        let (lo, hi) = f.at(t);
+        let (a, b) = search.equal_range(f.tok.as_slice(), t);
+        debug.assert(lo == a && hi == b, "the rows at a token");
+    }
+    let (n0, n1) = f.at(NONE);
+    debug.assert(n0 == f.rows() && n1 == f.rows(), "no rows at NONE");
+    let (l9, h9) = f.at(9);
+    debug.assert(h9 == l9 + 3, "three f-string rows at one token");
+    debug.assert(f.find(14) != NONE && f.find(9) == NONE && f.find(1) == NONE, "find: one row only");
+    let mut e = tc_facts.new(0, 0);
+    e.finish(&[0u32; 0]);
+    let (e0, e1) = e.at(0);
+    debug.assert(e0 == 0 && e1 == 0, "no rows");
 }
 
 const ASSOC_VALUES: &str = "struct S {\n    n: u32,\n}\nimpl S {\n    pub fn h<T>(x: T) -> T {\n        return x;\n    }\n}\nfn f() {\n    let c: fn(u32) -> u32 = S.h;\n    let z: u32 = true;\n}\nfn main() {}\n";

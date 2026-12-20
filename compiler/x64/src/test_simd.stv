@@ -6,6 +6,7 @@ import func;
 import inst;
 import roles;
 import simd;
+import test_release;
 import vex_ops;
 import ir.bytes;
 import ir.features;
@@ -51,6 +52,29 @@ fn has_ordered(code: &[u8], first: &[u8], second: &[u8]) -> bool {
         Option.Some(i) => has_bytes(&code[i + first.len()..code.len()], second),
         Option.None => false,
     };
+}
+
+// Whether `anchor` is followed by a `jcc` of condition code cc, rel8 (`70+cc`) or rel32
+// (`0F 80+cc`): `asm.Asm.finish` picks the form by distance.
+fn jcc_after(code: &[u8], anchor: &[u8], cc: u8) -> bool {
+    let n = anchor.len();
+    for i in 0..code.len() {
+        if i + n + 2 > code.len() || !code[i..i + n].eq(anchor) { continue; }
+        let j = i + n;
+        if code[j] == 0x70 + cc || (code[j] == 0x0f && code[j + 1] == 0x80 + cc) { return true; }
+    }
+    return false;
+}
+
+// A `test r, r` and a `je` (rel8 `74`, rel32 `0F 84`: `asm.Asm.finish` picks), then a `bsr`.
+fn je_before_bsr(code: &[u8]) -> bool {
+    let bsr_opc: [u8; 2] = [0x0f, 0xbd];
+    for i in 0..code.len() {
+        if i + 4 > code.len() || code[i] != 0x85 || code[i + 1] < 0xc0 { continue; }
+        let n = if code[i + 2] == 0x74 then 4usize else if code[i + 2] == 0x0f && code[i + 3] == 0x84 then 8usize else 0usize;
+        if n > 0 && i + n <= code.len() && has_bytes(&code[i + n..code.len()], &bsr_opc) { return true; }
+    }
+    return false;
 }
 
 fn compile_ok(ld: &read.Loaded, f: u32) -> func.Compiled {
@@ -412,9 +436,7 @@ test fn masked_and_gather_avx_vs_avx2_paths() {
     let has_vpmaskmovd_st = has_bytes(c2.code.code.as_slice(), &p_8e);
     debug.assert(has_vpmaskmovd_ld && has_vpmaskmovd_st, "avx2 int masked load/store emits vpmaskmovd");
     debug.assert(!c1.code.code.as_slice().eq(c2.code.code.as_slice()), "avx-only masked int lowers differently from avx2");
-    let je_rel32: [u8; 2] = [0x0f, 0x84];
-    let bsr_opc: [u8; 2] = [0x0f, 0xbd];
-    debug.assert(has_ordered(c1.code.code.as_slice(), &je_rel32, &bsr_opc) && has_ordered(c2.code.code.as_slice(), &je_rel32, &bsr_opc), "masked_check emits empty-mask je bypass before bsr");
+    debug.assert(je_before_bsr(c1.code.code.as_slice()) && je_before_bsr(c2.code.code.as_slice()), "masked_check emits empty-mask je bypass before bsr");
 
     let c3 = compile_ok(&ld, 3);
     // Array of len 16 uses short gather (vpgatherdd, opc 0x90) AND slice uses split two vpgatherqd (opc 0x91) + vinserti128 ..., 1
@@ -529,10 +551,9 @@ test fn casts_shapes_permute_lookup_and_masks() {
     let c1 = compile_ok(&ld, 1);
     // Verify u32->f32 casts float constant 65536.0f32 (0x47800000 in LE: 00 00 80 47) and int->float cast.try jae
     let c_65536: [u8; 4] = [0x00, 0x00, 0x80, 0x47];
-    let cast_try_ae: [u8; 6] = [0x49, 0x83, 0xfa, 0x18, 0x0f, 0x83];
-    let cast_try_a: [u8; 6] = [0x49, 0x83, 0xfa, 0x18, 0x0f, 0x87];
+    let cmp_r10_24: [u8; 4] = [0x49, 0x83, 0xfa, 0x18];
     debug.assert(has_bytes(c1.code.code.as_slice(), &c_65536), "u32->f32 cast embeds 65536.0f32 splat");
-    debug.assert(has_bytes(c1.code.code.as_slice(), &cast_try_ae) && !has_bytes(c1.code.code.as_slice(), &cast_try_a), "int->float cast.try uses jae (not ja) for span >= 24");
+    debug.assert(jcc_after(c1.code.code.as_slice(), &cmp_r10_24, 3) && !jcc_after(c1.code.code.as_slice(), &cmp_r10_24, 7), "int->float cast.try uses jae (not ja) for span >= 24");
 
     let c2 = compile_ok(&ld, 2);
     let c3 = compile_ok(&ld, 3);
@@ -548,6 +569,14 @@ test fn casts_shapes_permute_lookup_and_masks() {
     let mask_even: [u8; 4] = [0xaa, 0xaa, 0xaa, 0xaa];
     debug.assert(!has_bytes(c4.code.code.as_slice(), &mask_even), "non-bmi2 16-bit mask.to_bits uses packsswb instead of pext");
     debug.assert(has_bytes(c5.code.code.as_slice(), &mask_even), "bmi2 16-bit mask.to_bits uses 0xaaaaaaaa pext");
+    // mask.first_n compares against the pooled lane numbers in place: `vpcmpgtd ymm, ymm,
+    // [rip + d]` (C5 with L = 1 and pp = 66, opcode 66, ModRM mod 00 rm 101)
+    let b4 = c4.code.code.as_slice();
+    let mut cmp_pool = false;
+    for k in 0..(if b4.len() >= 4 then b4.len() - 3 else 0usize) {
+        if b4[k] == 0xc5 && (b4[k + 1] & 0x07) == 0x05 && b4[k + 2] == 0x66 && (b4[k + 3] & 0xc7) == 0x05 { cmp_pool = true; }
+    }
+    debug.assert(cmp_pool, "mask.first_n compares against its pool constant in place");
 
     let c6 = compile_ok(&ld, 6);
     let flip_10: [u8; 32] = [0x10u8; 32];
@@ -614,4 +643,213 @@ test fn simd_malformed_and_unsupported_error_arms() {
         Result.Err(e) => { debug.assert(e.kind == cg.FK_MALFORMED, "ptr to vec vbase rejected"); }
         Result.Ok(_) => { debug.assert(false, "vbase requires slice or array ref/ptr"); }
     }
+}
+
+test fn gather_scatter_index_check_is_one_vector_test() {
+    let lines = [
+        "type t0 int u 32",
+        "type t1 int s 32",
+        "type t2 int u size",
+        "type t3 slice t0",
+        "type t4 ref mut t3",
+        "type t5 ref mut t0",
+        "type t6 vec t0 8",
+        "type t7 vec t0 4",
+        "site 0 \"src/m.stv\" 1 1 m.main",
+        "main @0",
+        "fn @0 m.main() -> t1 site 0 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @1 m.gather_fixed_len(t5, t6) -> t6 needs(avx2) site 0 {",
+        "b0(%0: t5, %1: t6):",
+        "  %2 = slice.make t4 %0 2048",
+        "  %3 = slice.len t2 %2",
+        "  %4 = slice.make t4 %0 %3",
+        "  %5 = vec.gather t6 %4 %1 !0",
+        "  %6 = slice.make t4 %0 1000",
+        "  vec.scatter () %6 %1 %5 !0",
+        "  ret %5",
+        "}",
+        "fn @2 m.gather_run_time_len(t4, t6) -> t6 needs(avx2) site 0 {",
+        "b0(%0: t4, %1: t6):",
+        "  %2 = vec.gather t6 %0 %1 !0",
+        "  ret %2",
+        "}",
+        "fn @3 m.scatter_sse(t4, t7, t7) site 0 {",
+        "b0(%0: t4, %1: t7, %2: t7):",
+        "  vec.scatter () %0 %1 %2 !0",
+        "  ret",
+        "}",
+    ];
+    let ld = open_ir("x86_64-linux-v2", true, &lines);
+    // no lane-by-lane `cmp; jae` (cc 3): one test and one branch per vector
+    // the length 2048 seen through `slice.len` of a `slice.make`: one vpgatherdd (opc 0x90)
+    // after `vptest` (VEX.256 66 0F38 17) against the bits from 2^11 up; the scatter into a
+    // length of 1000 compares with vpmaxud (0F38 3F)
+    let c1 = compile_ok(&ld, 1);
+    let b1 = c1.code.code.as_slice();
+    let p_90: [u8; 1] = [0x90u8];
+    let vptest_y: [u8; 2] = [0x7d, 0x17];
+    let hi_bits: [u8; 8] = [0x00, 0xf8, 0xff, 0xff, 0x00, 0xf8, 0xff, 0xff];
+    let le_999: [u8; 8] = [0xe7, 0x03, 0x00, 0x00, 0xe7, 0x03, 0x00, 0x00];
+    debug.assert(has_bytes(b1, &p_90) && has_bytes(b1, &vptest_y) && has_bytes(b1, &hi_bits) && has_bytes(b1, &le_999) && test_release.jcc_after_compare(b1, 3) == 0 && c1.stack.traps, "a fixed-length gather and scatter check their indices with one vector test each");
+    // a run-time length: len - 1 (`sub r11, 1`, then `jb` on 0, cc 2) clamped with cmova (0F 47),
+    // broadcast
+    let c2 = compile_ok(&ld, 2);
+    let b2 = c2.code.code.as_slice();
+    let sub_s0_1: [u8; 4] = [0x49, 0x83, 0xeb, 0x01];
+    let cmova: [u8; 2] = [0x0f, 0x47];
+    debug.assert(jcc_after(b2, &sub_s0_1, 2) && has_bytes(b2, &cmova) && test_release.jcc_after_compare(b2, 3) == 0, "a run-time length gather check is one vector compare");
+    // SSE: pmaxud (0F 38 3F) and ptest (0F 38 17)
+    let c3 = compile_ok(&ld, 3);
+    let b3 = c3.code.code.as_slice();
+    let pmaxud: [u8; 3] = [0x0f, 0x38, 0x3f];
+    let ptest: [u8; 3] = [0x0f, 0x38, 0x17];
+    debug.assert(has_bytes(b3, &pmaxud) && has_bytes(b3, &ptest) && test_release.jcc_after_compare(b3, 3) == 0, "an SSE scatter checks its indices with pmaxud and ptest");
+}
+
+// Whether `op`, a register-form ModRM byte, then `imm` appear in code.
+fn has_op_imm(code: &[u8], op: &[u8], imm: u8) -> bool {
+    let n = op.len() + 2;
+    if code.len() < n { return false; }
+    for i in 0..(code.len() - n + 1) {
+        if code[i..i + op.len()].eq(op) && code[i + op.len()] >= 0xc0 && code[i + n - 1] == imm { return true; }
+    }
+    return false;
+}
+
+test fn permute_immediate_forms() {
+    let lines = [
+        "type t0 int u 32",
+        "type t1 int s 32",
+        "type t2 float 32",
+        "type t3 int u 64",
+        "type t4 int u 16",
+        "type t5 vec t2 4",
+        "type t6 vec t2 8",
+        "type t7 vec t3 4",
+        "type t8 vec t0 4",
+        "type t9 vec t4 8",
+        "type t10 vec t3 2",
+        "type t11 int u 8",
+        "type t12 vec t11 16",
+        "main @0",
+        "fn @0 t.main() -> t1 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @1 t.splat_lane1(t5) -> t5 {",
+        "b0(%0: t5):",
+        "  %1 = vec.permute t5 %0 1 1 1 1",
+        "  ret %1",
+        "}",
+        "fn @2 t.halves(t6) -> t6 needs(avx2) {",
+        "b0(%0: t6):",
+        "  %1 = vec.permute t6 %0 0 0 0 0 4 4 4 4",
+        "  ret %1",
+        "}",
+        "fn @3 t.qwords(t7) -> t7 needs(avx2) {",
+        "b0(%0: t7):",
+        "  %1 = vec.permute t7 %0 3 2 1 0",
+        "  ret %1",
+        "}",
+        "fn @4 t.splat0(t8) -> t8 needs(avx2) {",
+        "b0(%0: t8):",
+        "  %1 = vec.permute t8 %0 0 0 0 0",
+        "  ret %1",
+        "}",
+        "fn @5 t.words(t9) -> t9 {",
+        "b0(%0: t9):",
+        "  %1 = vec.permute t9 %0 1 0 3 2 4 5 6 7",
+        "  %2 = vec.permute t9 %1 0 1 2 3 7 6 5 4",
+        "  ret %2",
+        "}",
+        "fn @6 t.swap_qwords(t10) -> t10 {",
+        "b0(%0: t10):",
+        "  %1 = vec.permute t10 %0 1 0",
+        "  ret %1",
+        "}",
+        "fn @7 t.bytes(t12) -> t12 {",
+        "b0(%0: t12):",
+        "  %1 = vec.permute t12 %0 15 14 13 12 11 10 9 8 7 6 5 4 3 2 1 0",
+        "  ret %1",
+        "}",
+    ];
+    let ld = open_ir("x86_64-linux-v2", true, &lines);
+    let pshufb: [u8; 3] = [0x0f, 0x38, 0x00];
+    let vpermd: [u8; 1] = [0x36];
+    // pshufd (66 0F 70) with 0x55: lane 1 in every lane
+    let c1 = compile_ok(&ld, 1);
+    let b1 = c1.code.code.as_slice();
+    let pshufd: [u8; 3] = [0x66, 0x0f, 0x70];
+    debug.assert(has_op_imm(b1, &pshufd, 0x55) && !has_bytes(b1, &pshufb), "a dword pattern is pshufd by an immediate");
+    // vpermilps ymm (VEX.256 66 0F3A 04, W0: 7D 04) with 0x00 for the pattern of both halves
+    let c2 = compile_ok(&ld, 2);
+    let b2 = c2.code.code.as_slice();
+    let vpermilps_y: [u8; 2] = [0x7d, 0x04];
+    debug.assert(has_op_imm(b2, &vpermilps_y, 0x00) && !has_bytes(b2, &vpermd), "a float pattern repeated in both halves is vpermilps by an immediate");
+    // vpermq (VEX.256 66 0F3A 00, W1: FD 00) with 0x1b
+    let c3 = compile_ok(&ld, 3);
+    let b3 = c3.code.code.as_slice();
+    let vpermq: [u8; 2] = [0xfd, 0x00];
+    debug.assert(has_op_imm(b3, &vpermq, 0x1b) && !has_bytes(b3, &vpermd), "a qword pattern is vpermq by an immediate");
+    // vpbroadcastd (VEX.128 66 0F38 58: 79 58)
+    let c4 = compile_ok(&ld, 4);
+    let b4 = c4.code.code.as_slice();
+    let vpbroadcastd: [u8; 2] = [0x79, 0x58];
+    debug.assert(has_bytes(b4, &vpbroadcastd) && !has_bytes(b4, &pshufb), "a lane-0 splat is vpbroadcastd");
+    // pshuflw (F2 0F 70) 0xb1, then pshufhw (F3 0F 70) 0x1b
+    let c5 = compile_ok(&ld, 5);
+    let b5 = c5.code.code.as_slice();
+    let pshuflw: [u8; 3] = [0xf2, 0x0f, 0x70];
+    let pshufhw: [u8; 3] = [0xf3, 0x0f, 0x70];
+    debug.assert(has_op_imm(b5, &pshuflw, 0xb1) && has_op_imm(b5, &pshufhw, 0x1b) && !has_bytes(b5, &pshufb), "word patterns within quads are pshuflw / pshufhw");
+    // two qwords swapped: pshufd 0x4e
+    let c6 = compile_ok(&ld, 6);
+    let b6 = c6.code.code.as_slice();
+    debug.assert(has_op_imm(b6, &pshufd, 0x4e) && !has_bytes(b6, &pshufb), "a qword swap is pshufd 0x4e");
+    // bytes keep the generic pshufb
+    let c7 = compile_ok(&ld, 7);
+    debug.assert(has_bytes(c7.code.code.as_slice(), &pshufb), "a byte pattern stays pshufb");
+}
+
+test fn masked_byte_load_in_one_page_is_one_load() {
+    let lines = [
+        "type t0 int u 8",
+        "type t1 int s 32",
+        "type t2 int u size",
+        "type t3 slice t0",
+        "type t4 ref mut t3",
+        "type t5 vec t0 16",
+        "type t6 mask 8 16",
+        "main @0",
+        "fn @0 t.main() -> t1 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @1 t.load(t4, t2, t6) -> t5 {",
+        "b0(%0: t4, %1: t2, %2: t6):",
+        "  %3 = vec.load_masked t5 %0 %1 %2",
+        "  ret %3",
+        "}",
+        "fn @2 t.store(t4, t2, t5, t6) {",
+        "b0(%0: t4, %1: t2, %2: t5, %3: t6):",
+        "  vec.store_masked () %0 %1 %2 %3",
+        "  ret",
+        "}",
+    ];
+    let ld = open_ir("x86_64-linux-v2", true, &lines);
+    // `and r11d, 4095` (41 81 E3 imm32), `cmp r11d, 4080` (41 81 FB imm32), then pcmpgtb
+    // (66 0F 64) for the lanes' sign masks and pand (66 0F DB)
+    let and_page: [u8; 6] = [0x81, 0xe3, 0xff, 0x0f, 0x00, 0x00];
+    let cmp_room: [u8; 6] = [0x81, 0xfb, 0xf0, 0x0f, 0x00, 0x00];
+    let pcmpgtb: [u8; 2] = [0x0f, 0x64];
+    let pand: [u8; 2] = [0x0f, 0xdb];
+    let c1 = compile_ok(&ld, 1);
+    let b1 = c1.code.code.as_slice();
+    debug.assert(has_bytes(b1, &and_page) && has_bytes(b1, &cmp_room) && has_bytes(b1, &pcmpgtb) && has_bytes(b1, &pand), "a masked byte load in one page is one load and a pand");
+    // a masked store never touches the bytes of inactive lanes
+    let c2 = compile_ok(&ld, 2);
+    debug.assert(!has_bytes(c2.code.code.as_slice(), &and_page), "a masked store has no whole-vector path");
 }

@@ -9,11 +9,13 @@
 //    from each use up to the defining block. Its blocks are those and the defining block.
 // 2. Assignment by priority, at block granularity: the values in falling weight (uses and the
 //    definition, each counted with its block's estimated frequency, `blocks.frequencies`; then by
-//    the defining block's position in the order, then by value) each take the first register of
-//    their kind that no value taken before holds in one of their blocks, else none (the value
-//    stays in memory). Two values share a register only if they have no block in common, so
-//    inside one block a register assigned here has one owner, and a back end may write a value's
-//    register anywhere in the defining block before the definition. A value that is not live in
+//    the defining block's position in the order, then by value) each take a register of their
+//    kind that no value taken before holds in one of their blocks (which one: below), else none
+//    (the value stays in memory). Two values share a register only if they have no block in
+//    common, so inside one block a register assigned here has one owner, and a back end may write
+//    a value's register anywhere in the defining block before the definition, and anywhere in a
+//    block after the value's last read there when no value holding the register is live into a
+//    successor of the block (`Assignment.live_in`). A value that is not live in
 //    a block holds nothing there: the outer value of a loop that an inner loop carries under
 //    another name, or a value read again only on an error path emitted at the end, leaves its
 //    register to others in between. No value gives up a register it took.
@@ -28,9 +30,12 @@
 // failing that, when it is no operand of a clobbering instruction and its crossings (each counted
 // with its block's frequency) weigh at most half its weight, a scratch register proper
 // (not a float register that keeps floats but not vectors), which the back end stores before each
-// crossing and loads after (`Assignment.saves_at`). Among free registers the lowest index is
-// taken: an unclobbered value tries the scratch registers first (no save in the prologue), a
-// clobbered float the saved registers that keep no vector first.
+// crossing and loads after (`Assignment.saves_at`). A value tied by an edge to one that has a
+// register (a param and each argument a branch passes it, either way) takes the lowest such
+// register that is free in all its blocks and keeps it (unclobbered: any of its class's pool;
+// clobbered: a saved one), so the branch moves nothing. Otherwise the lowest free index is taken:
+// an unclobbered value tries the scratch registers first (no save in the prologue), a clobbered
+// float the saved registers that keep no vector first.
 //
 // Vector values (CLASS_VEC) take the float registers: a vector register and the float register of
 // the same number are one register, so the two classes share one pool and differ only in which of
@@ -79,7 +84,9 @@ impl Copy for Pools {}
 // `float_used`: register i of the int / float pool is some value's (a float's or a vector's
 // alike). Per clobbering instruction (its index in the body, ascending) each value of a scratch
 // register live across it, `saves_v[k]` at `saves_at[k]`, ascending values per instruction: the
-// back end stores the value to its home before the instruction and loads it back after.
+// back end stores the value to its home before the instruction and loads it back after. Per
+// block (empty when no value has a register) the registers of the values live-in at it: bit r
+// for register r of the int pool, bit 32 + r for the float pool.
 pub struct Assignment {
     pub reg: vec.Vec<u8>,
     pub first: vec.Vec<u32>,
@@ -88,6 +95,7 @@ pub struct Assignment {
     pub float_used: u32,
     pub saves_at: vec.Vec<u32>,
     pub saves_v: vec.Vec<u32>,
+    pub live_in: vec.Vec<u64>,
 }
 
 impl Assignment {
@@ -157,7 +165,7 @@ pub fn assign(m: &model.Module, f: usize, order: &[u32], class: &[u8], clobbers:
     let bd = blocks.body(m, f);
     let nb = bd.nb;
     let nv = bd.nv;
-    let mut out = Assignment.{ reg: col.filled(nv, NO_REG), first: col.filled(nv, 0u32), last: col.filled(nv, 0u32), int_used: 0, float_used: 0, saves_at: vec.Vec::<u32>.new(), saves_v: vec.Vec::<u32>.new() };
+    let mut out = Assignment.{ reg: col.filled(nv, NO_REG), first: col.filled(nv, 0u32), last: col.filled(nv, 0u32), int_used: 0, float_used: 0, saves_at: vec.Vec::<u32>.new(), saves_v: vec.Vec::<u32>.new(), live_in: vec.Vec::<u64>.new() };
     if !bd.contiguous(m) { return out; }
     let ints = pools.int_saved as usize + pools.int_scratch as usize;
     let floats = pools.float_saved as usize + pools.float_scratch as usize;
@@ -393,6 +401,52 @@ pub fn assign(m: &model.Module, f: usize, order: &[u32], class: &[u8], clobbers:
     }
     let by_w = sort.sort_perm(light.as_slice());
 
+    // Ties by value: a param and each argument a branch passes it, both ways, in the order of
+    // the blocks and their targets: `tie_v[tie_start[v]..tie_start[v + 1]]`.
+    let mut tie_start = col.filled(nv + 1, 0u32);
+    let mut tie_a = vec.Vec::<u32>.new();
+    let mut tie_b = vec.Vec::<u32>.new();
+    for b in 0..nb {
+        if !g.reach.as_slice()[b] { continue; }
+        let (tl, th) = bd.targets(m, b);
+        for t in tl..th {
+            let tb = m.tgt_blk.as_slice()[t] as usize;
+            if tb >= nb { continue; }
+            let (p0, pn) = bd.params(m, tb);
+            let ol = m.tgt_opnd_lo.as_slice()[t] as usize;
+            let on = m.tgt_opnd_n.as_slice()[t];
+            let n = if on < pn then on else pn;
+            for k in 0..n {
+                let a = blocks.value_of(m, ol + k as usize);
+                let p = p0 + k;
+                if a == NONE || a == p || (a as usize) >= nv || (p as usize) >= nv { continue; }
+                if class[a as usize] == CLASS_NONE || class[p as usize] == CLASS_NONE { continue; }
+                tie_a.push(p);
+                tie_b.push(a);
+                tie_a.push(a);
+                tie_b.push(p);
+            }
+        }
+    }
+    for k in 0..tie_a.len() {
+        let v = tie_a.as_slice()[k] as usize;
+        let n = tie_start.as_slice()[v + 1] + 1;
+        tie_start.as_mut_slice()[v + 1] = n;
+    }
+    for v in 0..nv {
+        let n = tie_start.as_slice()[v + 1] + tie_start.as_slice()[v];
+        tie_start.as_mut_slice()[v + 1] = n;
+    }
+    let mut tie_fill = vec.Vec::<u32>.with_capacity(nv + 1);
+    tie_fill.extend_from_slice(tie_start.as_slice());
+    let mut tie_v = col.filled(tie_a.len(), 0u32);
+    for k in 0..tie_a.len() {
+        let v = tie_a.as_slice()[k] as usize;
+        let at = tie_fill.as_slice()[v];
+        tie_v.as_mut_slice()[at as usize] = tie_b.as_slice()[k];
+        tie_fill.as_mut_slice()[v] = at + 1;
+    }
+
     // `held[(pool * 32 + reg) * npos + p]`: the interval holding the register at position p of the
     // order; pool 0 is the int registers, pool 1 the float registers.
     let npos = order.len();
@@ -423,8 +477,20 @@ pub fn assign(m: &model.Module, f: usize, order: &[u32], class: &[u8], clobbers:
             let vs = pools.vec_saved as usize;
             vsaved = if vs < saved then vs else saved;
         }
+        // the lowest register of a tied value that is free here and keeps this value: a saved one
+        // for a clobbered value
+        let vv = iv_value.as_slice()[i] as usize;
+        let keep = if clobbered then saved else total;
         let mut r = NONE;
-        if clobbered {
+        for k in tie_start.as_slice()[vv] as usize..tie_start.as_slice()[vv + 1] as usize {
+            let u = tie_v.as_slice()[k] as usize;
+            let ru = out.reg.as_slice()[u];
+            if ru == NO_REG || (class[u] != CLASS_INT) != (cls != CLASS_INT) { continue; }
+            let rt = ru as u32;
+            if (rt as usize) >= keep || (r != NONE && rt >= r) { continue; }
+            if free_in(held.as_slice(), npos, base, rt as usize, rt as usize + 1, at) != NONE { r = rt; }
+        }
+        if r == NONE && clobbered {
             r = free_in(held.as_slice(), npos, base, vsaved, saved, at);
             if r == NONE { r = free_in(held.as_slice(), npos, base, 0, vsaved, at); }
             if r == NONE && iv_save.as_slice()[i] {
@@ -432,9 +498,9 @@ pub fn assign(m: &model.Module, f: usize, order: &[u32], class: &[u8], clobbers:
                 // float but not a vector, and has no save
                 let scr = if cls == CLASS_INT then saved else pools.float_saved as usize;
                 r = free_in(held.as_slice(), npos, base, scr, total, at);
-                if r != NONE { saving.as_mut_slice()[iv_value.as_slice()[i] as usize] = true; }
+                if r != NONE { saving.as_mut_slice()[vv] = true; }
             }
-        } else {
+        } else if r == NONE {
             r = free_in(held.as_slice(), npos, base, pushed, total, at);
             if r == NONE { r = free_in(held.as_slice(), npos, base, 0, pushed, at); }
         }
@@ -443,7 +509,7 @@ pub fn assign(m: &model.Module, f: usize, order: &[u32], class: &[u8], clobbers:
             for j in 0..at.len() {
                 held.as_mut_slice()[row + at[j] as usize] = i as% u32;
             }
-            out.reg.as_mut_slice()[iv_value.as_slice()[i] as usize] = r as% u8;
+            out.reg.as_mut_slice()[vv] = r as% u8;
         }
     }
     for i in 0..iv_value.len() {
@@ -468,6 +534,16 @@ pub fn assign(m: &model.Module, f: usize, order: &[u32], class: &[u8], clobbers:
                 out.int_used = out.int_used | (1u32 << (r as u32));
             } else {
                 out.float_used = out.float_used | (1u32 << (r as u32));
+            }
+            // the interval's positions after the first are the blocks the value is live-in at
+            if out.live_in.len() == 0 { out.live_in = col.filled(nb, 0u64); }
+            let bit = 1u64 << ((base + r as usize) as u64);
+            let a0 = iv_start.as_slice()[i] as usize + 1;
+            let a1 = iv_start.as_slice()[i + 1] as usize;
+            for a in a0..a1 {
+                let x = order[iv_at.as_slice()[a] as usize] as usize;
+                let n = out.live_in.as_slice()[x] | bit;
+                out.live_in.as_mut_slice()[x] = n;
             }
         }
     }

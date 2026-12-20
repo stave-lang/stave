@@ -1,0 +1,104 @@
+//~ TARGET x86_64-linux-v3
+//~ ARGS --release
+//~ STDOUT run_gather_index_vector.stdout
+// Gathers and scatters check all their index lanes against the length in one vector test: an
+// array or a sub-slice of constant length (a power of two or not), slices of run-time length,
+// index lanes of 8, 16, 32 and 64 bits, up to the last valid index in every lane.
+import std.io;
+
+fn fill(xs: &mut [u32]) {
+    for i in 0..xs.len() {
+        xs[i] = (i as% u32) *% 2654435761;
+    }
+}
+
+fn g32(s: &[u32], idx: u32x8) -> u32 {
+    return u32x8.gather(s, idx).reduce_add_wrap();
+}
+
+fn g16(s: &[u32], idx: u16x8) -> u32 {
+    let mut r: u32 = 0;
+    emulate {
+        r = u32x8.gather(s, idx).reduce_add_wrap();
+    }
+    return r;
+}
+
+fn g8(s: &[u32], idx: u8x8) -> u32 {
+    let mut r: u32 = 0;
+    emulate {
+        r = u32x8.gather(s, idx).reduce_add_wrap();
+    }
+    return r;
+}
+
+fn g4(s: &[u32], idx: u32x4) -> u32 {
+    return u32x4.gather(s, idx).reduce_add_wrap();
+}
+
+fn gf(s: &[f64], idx: u32x4) -> f64 {
+    return f64x4.gather(s, idx).reduce_add();
+}
+
+fn gq(s: &[u64], idx: u64x4) -> u64 {
+    return u64x4.gather(s, idx).reduce_add_wrap();
+}
+
+fn put(s: &mut [u32], idx: u32x8, v: u32x8) {
+    emulate {
+        v.scatter(s, idx);
+    }
+}
+
+fn put16(s: &mut [u32], idx: u16x8, v: u32x8) {
+    emulate {
+        v.scatter(s, idx);
+    }
+}
+
+fn main() -> i32 {
+    let mut big: [u32; 2048] = [0; 2048];
+    fill(&mut big[0..2048]);
+    // a length the optimizer cannot know: big[0] is 0
+    let n = 1000 + (big[0] as usize);
+    let ia: [u32; 8] = [0, 2047, 5, 1024, 2046, 7, 1, 2047];
+    let i0 = u32x8.load(&ia, 0);
+    let ib: [u32; 8] = [999, 0, 500, 998, 3, 999, 250, 1];
+    let i1 = u32x8.load(&ib, 0);
+    let a = u32x8.gather(&big, i0).reduce_add_wrap();
+    let b = u32x8.gather(&big[0..1000], i1).reduce_add_wrap();
+    let c = g32(&big[0..n], i1) +% g32(&big, i0);
+    let i16s: [u16; 8] = [999, 0, 500, 998, 3, 999, 250, 1];
+    let d = g16(&big[0..n], u16x8.load(&i16s, 0)) +% g16(&big[0..1000], u16x8.load(&i16s, 0));
+    let i8s: [u8; 8] = [255, 0, 17, 254, 3, 255, 128, 1];
+    let e = g8(&big[0..256], u8x8.load(&i8s, 0)) +% g8(&big[0..n], u8x8.load(&i8s, 0)) +% g8(&big, u8x8.load(&i8s, 0));
+    let i4: [u32; 4] = [999, 0, 998, 2];
+    let f = g4(&big[0..n], u32x4.load(&i4, 0)) +% g4(&big[0..1000], u32x4.load(&i4, 0));
+    let mut fl: [f64; 64] = [0.0; 64];
+    for k in 0usize..64 {
+        fl[k] = (k as% u32) as~ f64;
+    }
+    let fi: [u32; 4] = [63, 0, 62, 1];
+    let m = 60 + (big[0] as usize);
+    let fi2: [u32; 4] = [59, 0, 58, 1];
+    let g = gf(&fl, u32x4.load(&fi, 0)) + gf(&fl[0..m], u32x4.load(&fi2, 0));
+    let mut ql: [u64; 32] = [0; 32];
+    for k in 0usize..32 {
+        ql[k] = (k as u64) *% 0x9e37_79b9_7f4a_7c15;
+    }
+    let qi: [u64; 4] = [31, 0, 30, 16];
+    let q = 20 + (big[0] as usize);
+    let qi2: [u64; 4] = [19, 0, 18, 1];
+    let h = gq(&ql, u64x4.load(&qi, 0)) +% gq(&ql[0..q], u64x4.load(&qi2, 0)) +% gq(&ql[0..20], u64x4.load(&qi2, 0));
+    let ones = u32x8.splat(1);
+    put(&mut big, i0, ones);
+    put(&mut big[0..1000], i1, ones +% ones);
+    put(&mut big[0..n], i1, ones +% ones +% ones);
+    put16(&mut big[0..n], u16x8.load(&i16s, 0), ones +% ones +% ones +% ones);
+    let mut s: u32 = 0;
+    for k in 0usize..2048 {
+        s = s *% 31 +% big[k];
+    }
+    io.print(f"{a} {b} {c} {d} {e} {f} {g} {h} {s}\n");
+    return 0;
+}

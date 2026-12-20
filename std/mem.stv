@@ -64,6 +64,7 @@ pub fn dangling<T: view>() -> *mut T {
     return type_align::<T>() as *mut T;
 }
 
+// p + i elements; an address past usize traps `Overflow`.
 pub fn add<T: view>(p: *const T, i: usize) -> *const T {
     return ((p as usize) + i * type_size::<T>()) as *const T;
 }
@@ -72,7 +73,22 @@ pub fn add_mut<T: view>(p: *mut T, i: usize) -> *mut T {
     return ((p as usize) + i * type_size::<T>()) as *mut T;
 }
 
-// (data, len) of a slice and of a str (A3).
+// p + i elements without the overflow checks of `add`: an allocation never reaches past usize,
+// so an offset inside one cannot wrap.
+pub unsafe("p + i * size_of::<T>() stays inside the allocation p points into, or one past its end")
+fn offset<T: view>(p: *const T, i: usize) -> *const T {
+    return ((p as usize) +% i *% type_size::<T>()) as *const T;
+}
+
+pub unsafe("p + i * size_of::<T>() stays inside the allocation p points into, or one past its end")
+fn offset_mut<T: view>(p: *mut T, i: usize) -> *mut T {
+    return ((p as usize) +% i *% type_size::<T>()) as *mut T;
+}
+
+// (data, len) of a slice and of a str (A3). The compiler lowers a call of `slice_ptr`,
+// `slice_ptr_mut`, `str_ptr`, `slice`, `slice_mut`, `str_from`, and `str_bytes` of a string
+// literal as the IR slice ops these bodies stand for, with no call and no stack slot
+// (contracts/intrinsics.md "Paths fixed by the compiler"); the bodies give the same results.
 pub fn slice_ptr<T: view>(xs: &[T]) -> *const T {
     let parts = unsafe("a slice reference is (data pointer, length)") *(&xs as *const &[T] as *const [usize; 2]);
     return parts[0] as *const T;

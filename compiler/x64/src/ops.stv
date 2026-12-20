@@ -14,6 +14,7 @@ import inst;
 import lay;
 import vex;
 import vex_ops;
+import be.divmagic;
 import be.layout;
 import be.opfam as be_opfam;
 import ir.arith;
@@ -49,6 +50,28 @@ fn int_max(t: arith.IntTy) -> i64 {
     return t.max().lo as% i64;
 }
 
+fn is_zero(k: Option<arith.I128>) -> bool {
+    match k {
+        Option.Some(c) => { return c.hi == 0 && c.lo == 0; }
+        Option.None => { return false; }
+    }
+}
+
+// Whether `bits` of precision p are a NaN.
+fn is_nan_bits(p: inst.Prec, bits: u64) -> bool {
+    match p {
+        inst.Prec.F32 => { return (bits & 0x7f80_0000) == 0x7f80_0000 && (bits & 0x007f_ffff) != 0; }
+        inst.Prec.F64 => { return (bits & 0x7ff0_0000_0000_0000) == 0x7ff0_0000_0000_0000 && (bits & 0x000f_ffff_ffff_ffff) != 0; }
+    }
+}
+
+fn is_one(k: Option<arith.I128>) -> bool {
+    match k {
+        Option.Some(c) => { return c.hi == 0 && c.lo == 1; }
+        Option.None => { return false; }
+    }
+}
+
 fn fits_i32(v: i64) -> bool {
     return v >= -0x8000_0000 && v <= 0x7fff_ffff;
 }
@@ -70,6 +93,12 @@ fn const_elem(k: Option<arith.I128>, len: u64) -> Option<u64> {
         }
         Option.None => { return Option.None; }
     }
+}
+
+// The int ops whose operands `int_bin` may trade: CF and OF of `add`, and the product and OF of
+// `imul`, do not depend on the order, nor do the saturated results.
+pub fn int_commutes(op: u16) -> bool {
+    return op == tk.IR_T_KW_ADD || op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_ADD_DOT_SAT || op == tk.IR_T_KW_MUL || op == tk.IR_T_MUL_DOT_WRAP || op == tk.IR_T_MUL_DOT_SAT || op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR;
 }
 
 fn bin_alu(op: u16) -> Result<inst.AluOp, cg.Fault> {
@@ -125,6 +154,237 @@ enum AddrForm {
 }
 
 impl Copy for AddrForm {}
+
+// The registers of a division by a constant: the dividend (only read), the result, a scratch,
+// and `rax` / `rdx` of the one-operand multiply; `DR_NONE` marks an operand a step has not.
+pub const DR_X: u8 = 0;
+pub const DR_Q: u8 = 1;
+pub const DR_T: u8 = 2;
+pub const DR_A: u8 = 3;
+pub const DR_D: u8 = 4;
+pub const DR_NONE: u8 = 255;
+
+// The steps of a division by a constant, on 64-bit registers; `k` is an immediate of any size.
+// `d = s`
+pub const DS_MOV: u8 = 0;
+// `d = k`
+pub const DS_MOVI: u8 = 1;
+// `d = d >> k`, logical
+pub const DS_SHR: u8 = 2;
+// `d = d >> k`, arithmetic
+pub const DS_SAR: u8 = 3;
+// `d = d & k`
+pub const DS_ANDI: u8 = 4;
+// `d = d + s`
+pub const DS_ADD: u8 = 5;
+// `d = d - s`
+pub const DS_SUB: u8 = 6;
+// `d = -d`
+pub const DS_NEG: u8 = 7;
+// `d = s * k`, the low 64 bits
+pub const DS_IMULI: u8 = 8;
+// `rdx` = the high 64 bits of `rax * s`, unsigned (`k` 0) or signed (`k` 1); `rax` is lost
+pub const DS_MULHI: u8 = 9;
+// `d = 1` if `s >= k` unsigned, else 0 (`d` is not `s`)
+pub const DS_GE: u8 = 10;
+// `d = s - k` if `s >= k` unsigned, else `s` (`d` is not `s`)
+pub const DS_REMGE: u8 = 11;
+// traps `Overflow` if `s == k`
+pub const DS_TRAPEQ: u8 = 12;
+
+pub struct DStep {
+    pub op: u8,
+    pub d: u8,
+    pub s: u8,
+    pub k: i64,
+}
+
+impl Copy for DStep {}
+
+// A division by a constant: its steps and the register of the result.
+pub struct DSeq {
+    pub steps: vec.Vec<DStep>,
+    pub res: u8,
+}
+
+fn dstep(out: &mut vec.Vec<DStep>, op: u8, d: u8, s: u8, k: i64) {
+    out.push(DStep.{ op: op, d: d, s: s, k: k });
+}
+
+// `x / d`, or `x % d` with `rem`, for a constant divisor d (its normalized bits, not 0) of the
+// int type t (8, 16, 32, or 64 bits), on the normalized 64-bit image of x, by the plan of
+// `be.divmagic`: for 64-bit lanes, or for narrower types for 32-bit lanes, whose multiplier
+// and dividend have an exact 64-bit product (the high half is a shift of it). The quotient is
+// normalized as it is exact; a remainder is `x - q * d`. A signed divisor of -1 traps
+// `Overflow` for MIN, in `div` and `rem` alike.
+pub fn div_seq(t: arith.IntTy, d: i64, rem: bool) -> DSeq {
+    let mut s = vec.Vec::<DStep>.new();
+    let n = t.bits as u32;
+    let wide = n == 64;
+    let prec = if t.signed then n - 1 else n;
+    let plan = divmagic.div_plan(d, if wide then 64u32 else 32u32, prec, t.signed);
+    let mut res = DR_Q;
+    match plan {
+        divmagic.DivPlan.Copy.{ neg } => {
+            if neg { dstep(&mut s, DS_TRAPEQ, DR_NONE, DR_X, int_min(t)); }
+            if rem {
+                dstep(&mut s, DS_MOVI, DR_Q, DR_NONE, 0);
+            } else {
+                dstep(&mut s, DS_MOV, DR_Q, DR_X, 0);
+                if neg { dstep(&mut s, DS_NEG, DR_Q, DR_NONE, 0); }
+            }
+            return DSeq.{ steps: s, res: DR_Q };
+        }
+        divmagic.DivPlan.Shr(k) => {
+            dstep(&mut s, DS_MOV, DR_Q, DR_X, 0);
+            if rem {
+                dstep(&mut s, DS_ANDI, DR_Q, DR_NONE, ((1u64 << (k as u64)) - 1) as% i64);
+            } else {
+                dstep(&mut s, DS_SHR, DR_Q, DR_NONE, k as i64);
+            }
+            return DSeq.{ steps: s, res: DR_Q };
+        }
+        divmagic.DivPlan.Ge(dv) => {
+            dstep(&mut s, if rem then DS_REMGE else DS_GE, DR_Q, DR_X, dv as% i64);
+            return DSeq.{ steps: s, res: DR_Q };
+        }
+        divmagic.DivPlan.Mul.{ m, s: sh } => {
+            if wide {
+                dstep(&mut s, DS_MOVI, DR_A, DR_NONE, m as% i64);
+                dstep(&mut s, DS_MULHI, DR_NONE, DR_X, 0);
+                if sh > 0 { dstep(&mut s, DS_SHR, DR_D, DR_NONE, sh as i64); }
+                res = DR_D;
+            } else {
+                dstep(&mut s, DS_IMULI, DR_Q, DR_X, m as% i64);
+                dstep(&mut s, DS_SHR, DR_Q, DR_NONE, (32 + sh) as i64);
+            }
+        }
+        divmagic.DivPlan.MulAdd.{ m, s: sh } => {
+            if wide {
+                // `(h + ((x - h) >> 1)) >> sh`: the sum `h + x` may not fit
+                dstep(&mut s, DS_MOVI, DR_A, DR_NONE, m as% i64);
+                dstep(&mut s, DS_MULHI, DR_NONE, DR_X, 0);
+                dstep(&mut s, DS_MOV, DR_Q, DR_X, 0);
+                dstep(&mut s, DS_SUB, DR_Q, DR_D, 0);
+                dstep(&mut s, DS_SHR, DR_Q, DR_NONE, 1);
+                dstep(&mut s, DS_ADD, DR_Q, DR_D, 0);
+                if sh > 0 { dstep(&mut s, DS_SHR, DR_Q, DR_NONE, sh as i64); }
+            } else if n < 32 {
+                // the full multiplier `2^32 + m` times x below 2^16 fits 64 bits
+                dstep(&mut s, DS_IMULI, DR_Q, DR_X, ((1u64 << 32) + m) as% i64);
+                dstep(&mut s, DS_SHR, DR_Q, DR_NONE, (33 + sh) as i64);
+            } else {
+                // `(h + x) >> (sh + 1)`, with `h + x` below 2^33
+                dstep(&mut s, DS_IMULI, DR_Q, DR_X, m as% i64);
+                dstep(&mut s, DS_SHR, DR_Q, DR_NONE, 32);
+                dstep(&mut s, DS_ADD, DR_Q, DR_X, 0);
+                dstep(&mut s, DS_SHR, DR_Q, DR_NONE, (sh + 1) as i64);
+            }
+        }
+        divmagic.DivPlan.Pow.{ l, neg } => {
+            // a negative x gains `2^l - 1` (the sign, shifted down), so the shift rounds toward
+            // zero; the remainder is x less that sum rounded down to a multiple of `2^l`
+            let r = if rem then DR_T else DR_Q;
+            dstep(&mut s, DS_MOV, r, DR_X, 0);
+            if l > 1 { dstep(&mut s, DS_SAR, r, DR_NONE, 63); }
+            dstep(&mut s, DS_SHR, r, DR_NONE, (64 - l) as i64);
+            dstep(&mut s, DS_ADD, r, DR_X, 0);
+            if rem {
+                dstep(&mut s, DS_ANDI, DR_T, DR_NONE, (0u64 -% (1u64 << (l as u64))) as% i64);
+                dstep(&mut s, DS_MOV, DR_Q, DR_X, 0);
+                dstep(&mut s, DS_SUB, DR_Q, DR_T, 0);
+            } else {
+                dstep(&mut s, DS_SAR, DR_Q, DR_NONE, l as i64);
+                if neg { dstep(&mut s, DS_NEG, DR_Q, DR_NONE, 0); }
+            }
+            return DSeq.{ steps: s, res: DR_Q };
+        }
+        divmagic.DivPlan.SMul.{ m, s: sh, add, neg } => {
+            if wide {
+                dstep(&mut s, DS_MOVI, DR_A, DR_NONE, m);
+                dstep(&mut s, DS_MULHI, DR_NONE, DR_X, 1);
+                if add { dstep(&mut s, DS_ADD, DR_D, DR_X, 0); }
+                if sh > 0 { dstep(&mut s, DS_SAR, DR_D, DR_NONE, sh as i64); }
+                dstep(&mut s, DS_MOV, DR_Q, DR_X, 0);
+                dstep(&mut s, DS_SHR, DR_Q, DR_NONE, 63);
+                dstep(&mut s, DS_ADD, DR_Q, DR_D, 0);
+            } else {
+                // `h + x` of the 32-bit plan is the high half of x times `2^32 + m`, below 2^32
+                let mm = if add then m +% 0x1_0000_0000 else m;
+                dstep(&mut s, DS_IMULI, DR_Q, DR_X, mm);
+                dstep(&mut s, DS_SAR, DR_Q, DR_NONE, (32 + sh) as i64);
+                dstep(&mut s, DS_MOV, DR_T, DR_X, 0);
+                dstep(&mut s, DS_SHR, DR_T, DR_NONE, 63);
+                dstep(&mut s, DS_ADD, DR_Q, DR_T, 0);
+            }
+            // a negative x gains 1; a negative divisor negates the quotient
+            if neg { dstep(&mut s, DS_NEG, DR_Q, DR_NONE, 0); }
+        }
+    }
+    if rem {
+        dstep(&mut s, DS_IMULI, res, res, 0i64 -% d);
+        dstep(&mut s, DS_ADD, res, DR_X, 0);
+    }
+    return DSeq.{ steps: s, res: res };
+}
+
+// The value `div_seq` steps leave for the dividend x (its normalized 64-bit image), or the
+// trap kind of `ir.arith`.
+pub fn run_div(seq: &DSeq, x: u64) -> Result<u64, u8> {
+    let mut r: [u64; 5] = [0; 5];
+    r[DR_X as usize] = x;
+    let st = seq.steps.as_slice();
+    for i in 0..st.len() {
+        let p = st[i];
+        let di = p.d as usize;
+        let k = p.k as% u64;
+        let sv = if p.s == DR_NONE then 0u64 else r[p.s as usize];
+        if p.op == DS_MOV {
+            r[di] = sv;
+        } else if p.op == DS_MOVI {
+            r[di] = k;
+        } else if p.op == DS_SHR {
+            r[di] = r[di] >> k;
+        } else if p.op == DS_SAR {
+            r[di] = ((r[di] as% i64) >> (k as% i64)) as% u64;
+        } else if p.op == DS_ANDI {
+            r[di] = r[di] & k;
+        } else if p.op == DS_ADD {
+            r[di] = r[di] +% sv;
+        } else if p.op == DS_SUB {
+            r[di] = r[di] -% sv;
+        } else if p.op == DS_NEG {
+            r[di] = 0u64 -% r[di];
+        } else if p.op == DS_IMULI {
+            r[di] = sv *% k;
+        } else if p.op == DS_MULHI {
+            let a = r[DR_A as usize];
+            let (hi, lo) = a.mul_wide(sv);
+            let mut h = hi;
+            if k == 1 {
+                if (a >> 63) == 1 { h = h -% sv; }
+                if (sv >> 63) == 1 { h = h -% a; }
+            }
+            r[DR_D as usize] = h;
+            r[DR_A as usize] = lo;
+        } else if p.op == DS_GE {
+            r[di] = if sv >= k then 1u64 else 0u64;
+        } else if p.op == DS_REMGE {
+            r[di] = if sv >= k then sv -% k else sv;
+        } else if p.op == DS_TRAPEQ {
+            if sv == k { return Result.Err(arith.E_OVERFLOW); }
+        }
+    }
+    return Result.Ok(r[seq.res as usize]);
+}
+
+fn dreg(r: u8, x: asm.Gpr, q: asm.Gpr) -> asm.Gpr {
+    if r == DR_X { return x; }
+    if r == DR_Q { return q; }
+    if r == DR_T { return cg.S0; }
+    if r == DR_A { return asm.RAX; }
+    return asm.RDX;
+}
 
 impl cg.Cg {
     // ---- helpers
@@ -241,6 +501,8 @@ impl cg.Cg {
         if op == tk.IR_T_KW_CAST {
             return Result.Ok(v != cg.NONE && (v as usize) < self.folded.len() && self.folded[v as usize] != cg.NONE);
         }
+        if op == tk.IR_T_KW_AND { return self.fold_and(i, ih); }
+        if op == tk.IR_T_KW_LOAD { return self.fold_load(i, ih); }
         let int_addr = op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_SUB_DOT_WRAP;
         if !int_addr && op != tk.IR_T_ADDR_DOT_ELEM && op != tk.IR_T_ADDR_DOT_FIELD && op != tk.IR_T_ADDR_DOT_ENUM_FIELD {
             return Result.Ok(false);
@@ -323,6 +585,185 @@ impl cg.Cg {
             return Result.Ok(true);
         }
         return Result.Ok(false);
+    }
+
+    // Folds the int `%v = and x y` into its one use, an `eq` / `ne` of %v and 0 later in the
+    // block (within 4 instructions, or the compare its branch emits), which then tests `x & y`
+    // itself; x and y are read there, so their uses extend to it. Never past a clobbering
+    // instruction.
+    fn fold_and(&mut self, i: u32, ih: u32) -> Result<bool, cg.Fault> {
+        let window: u32 = 4;
+        let v = self.ins_res(i);
+        if v == cg.NONE || (v as usize) >= self.uses.len() || self.uses[v as usize] != 1 { return Result.Ok(false); }
+        match self.sk(self.ins_ty(i)) {
+            Option.Some(s) => {
+                match s {
+                    cg.Sk.Int(_) => {}
+                    _ => { return Result.Ok(false); }
+                }
+            }
+            Option.None => { return Result.Ok(false); }
+        }
+        let a = self.args(i);
+        if a.n != 2 { return Result.Ok(false); }
+        let x = self.arg(a, 0)?;
+        let y = self.arg(a, 1)?;
+        if x.kind != model.O_VALUE && y.kind != model.O_VALUE { return Result.Ok(false); }
+        let mut k = cg.NONE;
+        for j in (i + 1)..ih {
+            if self.reads_value(j, v) {
+                k = j;
+                break;
+            }
+        }
+        if k == cg.NONE || !self.zero_test(k, v)? { return Result.Ok(false); }
+        let mut end = k;
+        if k == self.fused {
+            end = ih;
+        } else if k >= i + 1 + window {
+            return Result.Ok(false);
+        }
+        if self.clobber_in(i + 1, end) { return Result.Ok(false); }
+        let at = self.pos + (end - i);
+        self.extend_use(x, at);
+        self.extend_use(y, at);
+        self.folded[v as usize] = i;
+        return Result.Ok(true);
+    }
+
+    // Folds the scalar `%v = load p` into its one use, the very next instruction, which reads
+    // it as its memory operand: an operand of a 64-bit int `add sub add.wrap sub.wrap and or
+    // xor` or compare, or of an `f32` / `f64` `add sub mul div`; the first one only where the
+    // op commutes (a compare mirrors) and the other operand is a value. Nothing runs between
+    // the load and its use, so memory is unchanged; p, and the base and index of a folded p,
+    // are read there.
+    fn fold_load(&mut self, i: u32, ih: u32) -> Result<bool, cg.Fault> {
+        let v = self.ins_res(i);
+        if v == cg.NONE || (v as usize) >= self.uses.len() || (v as usize) >= self.folded.len() || self.uses[v as usize] != 1 { return Result.Ok(false); }
+        let k = i + 1;
+        if k >= ih || k == self.fused { return Result.Ok(false); }
+        let a = self.args(i);
+        if a.n != 1 { return Result.Ok(false); }
+        let p = self.arg(a, 0)?;
+        if p.kind != model.O_VALUE { return Result.Ok(false); }
+        let mut int64 = false;
+        let mut flt = false;
+        let mut lf: u32 = 0;
+        match self.sk(self.ins_ty(i)) {
+            Option.Some(sk) => {
+                match sk {
+                    cg.Sk.Int(t) => { int64 = t.bits == 64; }
+                    cg.Sk.Float(f) => {
+                        flt = f == vtypes.F32 || f == vtypes.F64;
+                        lf = f;
+                    }
+                    _ => {}
+                }
+            }
+            Option.None => {}
+        }
+        if !int64 && !flt { return Result.Ok(false); }
+        let kop = self.op(k);
+        let ka = self.args(k);
+        if ka.n != 2 { return Result.Ok(false); }
+        let x = self.arg(ka, 0)?;
+        let y = self.arg(ka, 1)?;
+        let vx = x.kind == model.O_VALUE && x.id == v;
+        let vy = y.kind == model.O_VALUE && y.id == v;
+        if vx == vy { return Result.Ok(false); }
+        let cmp = !flt && (kop == tk.IR_T_KW_EQ || kop == tk.IR_T_KW_NE || kop == tk.IR_T_KW_LT || kop == tk.IR_T_KW_LE || kop == tk.IR_T_KW_GT || kop == tk.IR_T_KW_GE);
+        let comm = if flt then kop == tk.IR_T_KW_ADD || kop == tk.IR_T_KW_MUL else kop == tk.IR_T_KW_ADD || kop == tk.IR_T_ADD_DOT_WRAP || kop == tk.IR_T_KW_AND || kop == tk.IR_T_KW_OR || kop == tk.IR_T_KW_XOR;
+        let arith = if flt then comm || kop == tk.IR_T_KW_SUB || kop == tk.IR_T_KW_DIV else comm || kop == tk.IR_T_KW_SUB || kop == tk.IR_T_SUB_DOT_WRAP;
+        if !cmp && !arith { return Result.Ok(false); }
+        if vx && !((comm || cmp) && y.kind == model.O_VALUE) { return Result.Ok(false); }
+        // the other operand of a folded compare is a register
+        if vy && cmp && x.kind != model.O_VALUE { return Result.Ok(false); }
+        let kv = self.ins_res(k);
+        if kop == tk.IR_T_KW_AND && kv != cg.NONE && (kv as usize) < self.uses.len() && self.uses[kv as usize] == 1 {
+            // `fold_and` may fold it, and it reads its operands from registers
+            return Result.Ok(false);
+        }
+        if kop == tk.IR_T_ADD_DOT_WRAP || kop == tk.IR_T_SUB_DOT_WRAP {
+            // `fold_addr` may fold an integer address, which reads its operands from registers
+            let lim = if k + 5 < ih then k + 5 else ih;
+            if kv == cg.NONE || self.ptr_cast_of(kv, k + 1, lim)? != cg.NONE { return Result.Ok(false); }
+        }
+        if !cmp {
+            // the op is of the loaded type
+            match self.sk(self.ins_ty(k)) {
+                Option.Some(sk) => {
+                    match sk {
+                        cg.Sk.Int(t) => {
+                            if !int64 || t.bits != 64 { return Result.Ok(false); }
+                        }
+                        cg.Sk.Float(f) => {
+                            if !flt || f != lf { return Result.Ok(false); }
+                        }
+                        _ => { return Result.Ok(false); }
+                    }
+                }
+                Option.None => { return Result.Ok(false); }
+            }
+        }
+        let at = self.pos + 1;
+        self.extend_use(p, at);
+        if (p.id as usize) < self.folded.len() {
+            let j = self.folded[p.id as usize];
+            if j != cg.NONE {
+                let ja = self.args(j);
+                for n in 0..ja.n {
+                    self.extend_use(self.arg(ja, n)?, at);
+                }
+            }
+        }
+        self.folded[v as usize] = i;
+        return Result.Ok(true);
+    }
+
+    // o is a load `fold_load` folded into the instruction being compiled.
+    fn is_folded_load(&self, o: cg.Opnd) -> bool {
+        if o.kind != model.O_VALUE || (o.id as usize) >= self.folded.len() { return false; }
+        let i = self.folded[o.id as usize];
+        return i != cg.NONE && self.op(i) == tk.IR_T_KW_LOAD;
+    }
+
+    // The memory a folded load o reads.
+    fn folded_load_mem(&mut self, o: cg.Opnd) -> Result<asm.Mem, cg.Fault> {
+        let i = self.folded[o.id as usize];
+        let a = self.args(i);
+        return self.ptr_mem(self.arg(a, 0)?);
+    }
+
+    fn reads_value(&self, j: u32, v: u32) -> bool {
+        let ka = self.args(j);
+        for n in 0..ka.n {
+            let at = (ka.lo + n) as usize;
+            if self.m.opnd_kind.as_slice()[at] == model.O_VALUE && self.m.opnd_id.as_slice()[at] == v { return true; }
+        }
+        return false;
+    }
+
+    // Instruction k is `eq` / `ne` of v and the constant 0, either way round.
+    fn zero_test(&self, k: u32, v: u32) -> Result<bool, cg.Fault> {
+        let op = self.op(k);
+        if op != tk.IR_T_KW_EQ && op != tk.IR_T_KW_NE { return Result.Ok(false); }
+        let ka = self.args(k);
+        if ka.n != 2 { return Result.Ok(false); }
+        let p = self.arg(ka, 0)?;
+        let q = self.arg(ka, 1)?;
+        let first = p.kind == model.O_VALUE && p.id == v;
+        let other = if first then q else p;
+        let mine = if first then p else q;
+        if mine.kind != model.O_VALUE || mine.id != v { return Result.Ok(false); }
+        return Result.Ok(is_zero(self.int_const(other)));
+    }
+
+    // The `and` a zero test of o reads in place (`fold_and`), else NONE.
+    fn folded_and(&self, o: cg.Opnd) -> u32 {
+        if o.kind != model.O_VALUE || (o.id as usize) >= self.folded.len() { return cg.NONE; }
+        let i = self.folded[o.id as usize];
+        if i == cg.NONE || self.op(i) != tk.IR_T_KW_AND { return cg.NONE; }
+        return i;
     }
 
     // `[p]` for a thin pointer operand (a slot address or a folded address needs no register).
@@ -471,12 +912,36 @@ impl cg.Cg {
     // ---- integer arithmetic
 
     // `add sub mul` and their wrapping and saturating forms, `and or xor`, on ints of type t.
-    pub fn int_bin(&mut self, op: u16, t: arith.IntTy, a: cg.Opnd, b: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+    pub fn int_bin(&mut self, op: u16, t: arith.IntTy, a0: cg.Opnd, b0: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        if self.is_folded_load(a0) || self.is_folded_load(b0) {
+            // `fold_load`: the load is second, or first of an op that commutes
+            let first = self.is_folded_load(a0);
+            let m = self.folded_load_mem(if first then a0 else b0)?;
+            let r = self.take_g(if first then b0 else a0)?;
+            cg.ck(self.a.alu_rm(bin_alu(op)?, asm.Size.Q, r, m))?;
+            if op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_SUB { self.jtrap(if t.signed then asm.Cond.O else asm.Cond.B, cg.PK_OVERFLOW)?; }
+            return self.bind_g(v, r);
+        }
+        let mut a = a0;
+        let mut b = b0;
+        if int_commutes(op) && self.swap_operands(a0, b0) {
+            a = b0;
+            b = a0;
+        }
         if t.bits == 64 && !t.signed && (op == tk.IR_T_KW_MUL || op == tk.IR_T_MUL_DOT_SAT) {
+            if op == tk.IR_T_KW_MUL {
+                match self.int_const(b) {
+                    Option.Some(c) => {
+                        if c.lo < 0x8000_0000 || (c.lo & (c.lo - 1)) == 0 { return self.mul_u64_const(c.lo, a, v); }
+                    }
+                    Option.None => {}
+                }
+            }
             return self.mul_u64(op, a, b, v);
         }
         let sat64 = t.bits == 64 && (op == tk.IR_T_ADD_DOT_SAT || op == tk.IR_T_SUB_DOT_SAT || op == tk.IR_T_MUL_DOT_SAT);
         let bo = self.read_gi(b)?;
+        if !sat64 && self.int_bin_fresh(op, t, a, bo, v)? { return Result.Ok(()); }
         let r = if sat64 then self.new_g(a)? else self.take_g(a)?;
         // a 32-bit instruction zero-extends its result: the `u32` value is normalized
         let zx32 = t.bits == 32 && !t.signed;
@@ -557,6 +1022,161 @@ impl cg.Cg {
         return self.bind_g(v, r);
     }
 
+    // Whether `a op b` of a commutative op runs as `b op a`: a constant goes second, and a value
+    // whose register the op may take becomes the destination.
+    fn swap_operands(&self, a: cg.Opnd, b: cg.Opnd) -> bool {
+        if b.kind == model.O_CONST { return false; }
+        if a.kind == model.O_CONST { return true; }
+        return !self.in_own_reg(a) && self.in_own_reg(b);
+    }
+
+    // o is a value in a register `take_g` hands over without a copy: its last use, or a value
+    // in the register the result is to own (the copy into it is no move).
+    fn in_own_reg(&self, o: cg.Opnd) -> bool {
+        if o.kind != model.O_VALUE { return false; }
+        match self.vreg_g(o.id) {
+            Option.Some(g) => {
+                if self.takeable(o.id) { return true; }
+                match self.hint {
+                    Option.Some(h) => {
+                        match h {
+                            cg.R.G(x) => { return x.num() == g.num() && !self.locked(h); }
+                            _ => { return false; }
+                        }
+                    }
+                    Option.None => { return false; }
+                }
+            }
+            Option.None => { return false; }
+        }
+    }
+
+    // The forms of `int_bin` that write their result to a register other than a's, so a stays
+    // where it is: `lea` for wrapping adds and subtracts of an immediate and wrapping adds of
+    // two registers when a's register is not free, `lea` or `shl` for a wrapping multiply by 3,
+    // 5, 9 or a power of two, and the three-operand `imul` for a multiply by an immediate (it
+    // sets OF as the two-operand form does). False when none applies.
+    fn int_bin_fresh(&mut self, op: u16, t: arith.IntTy, a: cg.Opnd, bo: cg.GI, v: u32) -> Result<bool, cg.Fault> {
+        let zx32 = t.bits == 32 && !t.signed;
+        let s = if zx32 then asm.Size.D else asm.Size.Q;
+        let own = self.in_own_reg(a);
+        let mut k: i64 = 0;
+        let mut is_imm = false;
+        match bo {
+            cg.GI.I(i) => {
+                k = i as i64;
+                is_imm = true;
+            }
+            cg.GI.R(_) => {}
+        }
+        if op == tk.IR_T_MUL_DOT_WRAP && is_imm && (k == 3 || k == 5 || k == 9) {
+            let ar = if own then self.take_g(a)? else self.read_g(a)?;
+            let r = if own then ar else self.alloc_g()?;
+            let sc = if k == 3 then asm.Scale.S2 else if k == 5 then asm.Scale.S4 else asm.Scale.S8;
+            cg.ck(self.a.lea(s, r, asm.Mem.index(ar, ar, sc, 0)))?;
+            if !zx32 { self.norm(r, t)?; }
+            self.bind_g(v, r)?;
+            return Result.Ok(true);
+        }
+        if op == tk.IR_T_MUL_DOT_WRAP && is_imm && k > 1 && (k & (k - 1)) == 0 {
+            let r = self.take_g(a)?;
+            cg.ck(self.a.shift_ri(inst.ShiftOp.Shl, s, asm.Rm.R(r), k.ctz() as% u8))?;
+            if !zx32 { self.norm(r, t)?; }
+            self.bind_g(v, r)?;
+            return Result.Ok(true);
+        }
+        if own { return Result.Ok(false); }
+        if op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_SUB_DOT_WRAP {
+            let mut m = asm.Mem.base(asm.RAX, 0);
+            if is_imm {
+                let disp = if op == tk.IR_T_ADD_DOT_WRAP then k else 0 - k;
+                if !fits_i32(disp) { return Result.Ok(false); }
+                let ar = self.read_g(a)?;
+                m = asm.Mem.base(ar, disp as% i32);
+            } else {
+                if op == tk.IR_T_SUB_DOT_WRAP { return Result.Ok(false); }
+                let mut x = asm.RAX;
+                match bo {
+                    cg.GI.R(g) => { x = g; }
+                    cg.GI.I(_) => {}
+                }
+                let ar = self.read_g(a)?;
+                m = asm.Mem.index(ar, x, asm.Scale.S1, 0);
+            }
+            let r = self.alloc_g()?;
+            cg.ck(self.a.lea(s, r, m))?;
+            if !zx32 { self.norm(r, t)?; }
+            self.bind_g(v, r)?;
+            return Result.Ok(true);
+        }
+        if !is_imm { return Result.Ok(false); }
+        if op == tk.IR_T_MUL_DOT_WRAP {
+            let ar = self.read_g(a)?;
+            let r = self.alloc_g()?;
+            cg.ck(self.a.imul_rri(s, r, asm.Rm.R(ar), k))?;
+            if !zx32 { self.norm(r, t)?; }
+            self.bind_g(v, r)?;
+            return Result.Ok(true);
+        }
+        if op == tk.IR_T_KW_MUL {
+            let ar = self.read_g(a)?;
+            let r = self.alloc_g()?;
+            if t.signed && t.bits >= 32 {
+                cg.ck(self.a.imul_rri(if t.bits == 64 then asm.Size.Q else asm.Size.D, r, asm.Rm.R(ar), k))?;
+                self.jtrap(asm.Cond.O, cg.PK_OVERFLOW)?;
+                self.norm(r, t)?;
+            } else {
+                // |a|, |b| < 2^32: the 64-bit product is exact (as unsigned for u32)
+                cg.ck(self.a.imul_rri(asm.Size.Q, r, asm.Rm.R(ar), k))?;
+                self.fits_check(r, t)?;
+            }
+            self.bind_g(v, r)?;
+            return Result.Ok(true);
+        }
+        return Result.Ok(false);
+    }
+
+    // Trapping `u64` `mul` by the constant c (below 2^31, or a power of two): the overflow test
+    // compares a with the largest factor that does not overflow, or tests the bits a shift
+    // drops, before the product.
+    fn mul_u64_const(&mut self, c: u64, a: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        if c == 0 {
+            let r = self.alloc_g()?;
+            self.a.alu_rr(inst.AluOp.Xor, asm.Size.D, r, r);
+            return self.bind_g(v, r);
+        }
+        let w = asm.Size.Q;
+        if (c & (c - 1)) != 0 && !self.in_own_reg(a) {
+            let ar = self.read_g(a)?;
+            let r = self.alloc_g()?;
+            cg.ck(self.a.mov_ri(w, cg.S0, (0xffff_ffff_ffff_ffffu64 / c) as% i64))?;
+            self.a.alu_rr(inst.AluOp.Cmp, w, ar, cg.S0);
+            self.jtrap(asm.Cond.A, cg.PK_OVERFLOW)?;
+            cg.ck(self.a.imul_rri(w, r, asm.Rm.R(ar), c as% i64))?;
+            return self.bind_g(v, r);
+        }
+        let r = self.take_g(a)?;
+        if c == 1 { return self.bind_g(v, r); }
+        if (c & (c - 1)) == 0 {
+            let k = c.ctz() as% u8;
+            if k == 1 {
+                self.a.alu_rr(inst.AluOp.Add, w, r, r);
+                self.jtrap(asm.Cond.B, cg.PK_OVERFLOW)?;
+            } else {
+                self.a.mov_rr(w, cg.S0, r);
+                cg.ck(self.a.shift_ri(inst.ShiftOp.Shr, w, asm.Rm.R(cg.S0), 64 - k))?;
+                self.jtrap(asm.Cond.Ne, cg.PK_OVERFLOW)?;
+                cg.ck(self.a.shift_ri(inst.ShiftOp.Shl, w, asm.Rm.R(r), k))?;
+            }
+            return self.bind_g(v, r);
+        }
+        cg.ck(self.a.mov_ri(w, cg.S0, (0xffff_ffff_ffff_ffffu64 / c) as% i64))?;
+        self.a.alu_rr(inst.AluOp.Cmp, w, r, cg.S0);
+        self.jtrap(asm.Cond.A, cg.PK_OVERFLOW)?;
+        cg.ck(self.a.imul_rri(w, r, asm.Rm.R(r), c as% i64))?;
+        return self.bind_g(v, r);
+    }
+
     // `u64` `mul` / `mul.sat` through `rdx:rax`.
     fn mul_u64(&mut self, op: u16, a: cg.Opnd, b: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
         self.reserve_g(asm.RAX)?;
@@ -575,7 +1195,13 @@ impl cg.Cg {
 
     // `checked_add checked_sub checked_mul` of a and b into the `Option` value v of type rt: the
     // operation and overflow test of the trapping op, whose jump goes to the `None` store.
-    pub fn checked_arith(&mut self, op: u16, a: cg.Opnd, b: cg.Opnd, rt: u32, v: u32) -> Result<(), cg.Fault> {
+    pub fn checked_arith(&mut self, op: u16, a0: cg.Opnd, b0: cg.Opnd, rt: u32, v: u32) -> Result<(), cg.Fault> {
+        let mut a = a0;
+        let mut b = b0;
+        if op != tk.IR_T_KW_CHECKED_SUB && self.swap_operands(a0, b0) {
+            a = b0;
+            b = a0;
+        }
         let (none, some, pty) = self.option_shape(rt)?;
         let mut t = arith.IntTy.new(64, false);
         let mut is_int = false;
@@ -670,6 +1296,13 @@ impl cg.Cg {
             let r = self.alloc_g()?;
             return self.bind_g(v, r);
         }
+        let std_width = t.bits == 8 || t.bits == 16 || t.bits == 32 || t.bits == 64;
+        match bc {
+            Option.Some(c) => {
+                if std_width { return self.div_const(op, t, t.norm(c.lo) as% i64, a, v); }
+            }
+            Option.None => {}
+        }
         self.reserve_g(asm.RAX)?;
         self.reserve_g(asm.RDX)?;
         let br = self.read_g(b)?;
@@ -694,15 +1327,126 @@ impl cg.Cg {
             self.jtrap(asm.Cond.E, cg.PK_OVERFLOW)?;
             cg.ck(self.a.bind(ok))?;
         }
-        self.a.mov_rr(asm.Size.Q, asm.RAX, ar);
+        // types of 32 bits or fewer divide their low doublewords (`MIN / -1` has trapped): an
+        // unsigned result is zero-extended, a signed one sign-extended from 32 bits
+        let s = if t.bits <= 32 then asm.Size.D else asm.Size.Q;
+        self.a.mov_rr(s, asm.RAX, ar);
         if t.signed {
-            self.a.cqo();
-            cg.ck(self.a.unary(inst.UnaryOp.Idiv, asm.Size.Q, asm.Rm.R(br)))?;
+            if t.bits <= 32 { self.a.cdq(); } else { self.a.cqo(); }
+            cg.ck(self.a.unary(inst.UnaryOp.Idiv, s, asm.Rm.R(br)))?;
         } else {
             self.a.alu_rr(inst.AluOp.Xor, asm.Size.D, asm.RDX, asm.RDX);
-            cg.ck(self.a.unary(inst.UnaryOp.Div, asm.Size.Q, asm.Rm.R(br)))?;
+            cg.ck(self.a.unary(inst.UnaryOp.Div, s, asm.Rm.R(br)))?;
         }
-        return self.bind_g(v, if op == tk.IR_T_KW_DIV then asm.RAX else asm.RDX);
+        let r = if op == tk.IR_T_KW_DIV then asm.RAX else asm.RDX;
+        if t.signed && t.bits <= 32 { cg.ck(self.a.movsx(asm.Size.Q, r, asm.Size.D, asm.Rm.R(r)))?; }
+        return self.bind_g(v, r);
+    }
+
+    // `div rem` by the constant d (normalized bits, not 0) on ints of 8, 16, 32, or 64 bits:
+    // the steps of `div_seq`. When the dividend is read only by the first step, a copy into the
+    // result, the result takes its register.
+    fn div_const(&mut self, op: u16, t: arith.IntTy, d: i64, a: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        let seq = div_seq(t, d, op == tk.IR_T_KW_REM);
+        let st = seq.steps.as_slice();
+        let mut mul = false;
+        let mut x_late = false;
+        let mut uses_q = seq.res == DR_Q;
+        for i in 0..st.len() {
+            if st[i].op == DS_MULHI { mul = true; }
+            if i > 0 && st[i].s == DR_X { x_late = true; }
+            if st[i].d == DR_Q { uses_q = true; }
+        }
+        if mul {
+            self.reserve_g(asm.RAX)?;
+            self.reserve_g(asm.RDX)?;
+        }
+        let mut first: usize = 0;
+        let mut x = asm.RAX;
+        let mut q = asm.RAX;
+        if st.len() > 0 && st[0].op == DS_MOV && st[0].d == DR_Q && st[0].s == DR_X && !x_late {
+            q = self.take_g(a)?;
+            first = 1;
+        } else {
+            x = self.read_g(a)?;
+            if uses_q { q = self.alloc_g()?; }
+        }
+        for i in first..st.len() {
+            self.div_step(st[i], x, q)?;
+        }
+        return self.bind_g(v, dreg(seq.res, x, q));
+    }
+
+    fn div_step(&mut self, p: DStep, x: asm.Gpr, q: asm.Gpr) -> Result<(), cg.Fault> {
+        let w = asm.Size.Q;
+        let d = dreg(p.d, x, q);
+        let s = dreg(p.s, x, q);
+        let k = p.k;
+        if p.op == DS_MOV {
+            if d.num() != s.num() { self.a.mov_rr(w, d, s); }
+        } else if p.op == DS_MOVI {
+            if k == 0 {
+                self.a.alu_rr(inst.AluOp.Xor, asm.Size.D, d, d);
+            } else {
+                cg.ck(self.a.mov_ri(w, d, k))?;
+            }
+        } else if p.op == DS_SHR || p.op == DS_SAR {
+            cg.ck(self.a.shift_ri(if p.op == DS_SHR then inst.ShiftOp.Shr else inst.ShiftOp.Sar, w, asm.Rm.R(d), k as% u8))?;
+        } else if p.op == DS_ANDI {
+            if fits_i32(k) {
+                cg.ck(self.a.alu_ri(inst.AluOp.And, w, d, k))?;
+            } else if k == 0xffff_ffff {
+                self.a.mov_rr(asm.Size.D, d, d);
+            } else {
+                cg.ck(self.a.mov_ri(w, cg.S1, k))?;
+                self.a.alu_rr(inst.AluOp.And, w, d, cg.S1);
+            }
+        } else if p.op == DS_ADD || p.op == DS_SUB {
+            self.a.alu_rr(if p.op == DS_ADD then inst.AluOp.Add else inst.AluOp.Sub, w, d, s);
+        } else if p.op == DS_NEG {
+            cg.ck(self.a.unary(inst.UnaryOp.Neg, w, asm.Rm.R(d)))?;
+        } else if p.op == DS_IMULI {
+            if k == 3 || k == 5 || k == 9 {
+                let sc = if k == 3 then asm.Scale.S2 else if k == 5 then asm.Scale.S4 else asm.Scale.S8;
+                cg.ck(self.a.lea(w, d, asm.Mem.index(s, s, sc, 0)))?;
+            } else if fits_i32(k) {
+                cg.ck(self.a.imul_rri(w, d, asm.Rm.R(s), k))?;
+            } else if d.num() != s.num() {
+                cg.ck(self.a.mov_ri(w, d, k))?;
+                cg.ck(self.a.imul_rr(w, d, asm.Rm.R(s)))?;
+            } else {
+                cg.ck(self.a.mov_ri(w, cg.S1, k))?;
+                cg.ck(self.a.imul_rr(w, d, asm.Rm.R(cg.S1)))?;
+            }
+        } else if p.op == DS_MULHI {
+            cg.ck(self.a.unary(if k == 0 then inst.UnaryOp.Mul else inst.UnaryOp.Imul, w, asm.Rm.R(s)))?;
+        } else if p.op == DS_GE || p.op == DS_REMGE || p.op == DS_TRAPEQ {
+            let imm = fits_i32(k);
+            if !imm { cg.ck(self.a.mov_ri(w, cg.S1, k))?; }
+            if p.op == DS_GE { self.a.alu_rr(inst.AluOp.Xor, asm.Size.D, d, d); }
+            if p.op == DS_REMGE {
+                self.a.mov_rr(w, d, s);
+                if imm {
+                    cg.ck(self.a.alu_ri(inst.AluOp.Sub, w, d, k))?;
+                } else {
+                    self.a.alu_rr(inst.AluOp.Sub, w, d, cg.S1);
+                }
+                return cg.ck(self.a.cmov(asm.Cond.B, w, d, asm.Rm.R(s)));
+            }
+            if imm {
+                cg.ck(self.a.alu_ri(inst.AluOp.Cmp, w, s, k))?;
+            } else {
+                self.a.alu_rr(inst.AluOp.Cmp, w, s, cg.S1);
+            }
+            if p.op == DS_GE {
+                self.a.setcc(asm.Cond.Ae, d);
+            } else {
+                self.jtrap(asm.Cond.E, cg.PK_OVERFLOW)?;
+            }
+        } else {
+            return Result.Err(cg.bad("internal: unknown division step"));
+        }
+        return Result.Ok(());
     }
 
     pub fn int_neg(&mut self, t: arith.IntTy, a: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
@@ -745,7 +1489,7 @@ impl cg.Cg {
         self.copy_to_g(n, asm.RCX)?;
         if op == tk.IR_T_SHL_DOT_WRAP {
             cg.ck(self.a.alu_ri(inst.AluOp.And, asm.Size.D, asm.RCX, (bits - 1) as% i64))?;
-        } else {
+        } else if !self.masked_below(n, bits)? {
             cg.ck(self.a.alu_ri(inst.AluOp.Cmp, asm.Size.Q, asm.RCX, bits as% i64))?;
             self.jtrap(asm.Cond.Ae, cg.PK_OVERFLOW)?;
         }
@@ -753,6 +1497,31 @@ impl cg.Cg {
         cg.ck(self.a.shift_cl(sop, asm.Size.Q, asm.Rm.R(r)))?;
         if is_shl { self.norm(r, t)?; }
         return self.bind_g(v, r);
+    }
+
+    // Whether the int operand o is defined earlier in this block by `and x c` with a constant c
+    // below `lim`: its value is below `lim` too.
+    fn masked_below(&self, o: cg.Opnd, lim: u64) -> Result<bool, cg.Fault> {
+        if o.kind != model.O_VALUE || self.pos > self.cur_inst { return Result.Ok(false); }
+        let lo = self.cur_inst - self.pos;
+        let mut i = self.cur_inst;
+        while i > lo {
+            i = i - 1;
+            if self.ins_res(i) != o.id { continue; }
+            if self.op(i) != tk.IR_T_KW_AND { return Result.Ok(false); }
+            let a = self.args(i);
+            if a.n != 2 { return Result.Ok(false); }
+            for k in 0..2u32 {
+                match self.int_const(self.arg(a, k)?) {
+                    Option.Some(c) => {
+                        if c.hi == 0 && c.lo < lim { return Result.Ok(true); }
+                    }
+                    Option.None => {}
+                }
+            }
+            return Result.Ok(false);
+        }
+        return Result.Ok(false);
     }
 
     // `popcount clz ctz`.
@@ -910,11 +1679,7 @@ impl cg.Cg {
     pub fn float_op(&mut self, op: u16, p: inst.Prec, args: cg.Args, v: u32) -> Result<(), cg.Fault> {
         if op == tk.IR_T_KW_NEG {
             let r = self.take_x(self.arg(args, 0)?, p)?;
-            match p {
-                inst.Prec.F32 => { cg.ck(self.a.mov_ri(asm.Size.D, cg.S0, 0x8000_0000))?; }
-                inst.Prec.F64 => { cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, MIN64))?; }
-            }
-            cg.ck(self.a.mov_xg(asm.Size.Q, cg.xs0(), cg.S0))?;
+            self.load_mask(p, true)?;
             cg.ck(self.a.logic_p(inst.PLogic.Xor, p, r, asm.XRm.X(cg.xs0())))?;
             return self.bind(v, cg.R.X(r));
         }
@@ -931,10 +1696,102 @@ impl cg.Cg {
         } else {
             return Result.Err(cg.bad("not a float binary op"));
         }
-        let bx = self.read_x(self.arg(args, 1)?, p)?;
-        let r = self.take_x(self.arg(args, 0)?, p)?;
-        cg.ck(self.a.sse(sop, p, r, asm.XRm.X(bx)))?;
+        let mut a = self.arg(args, 0)?;
+        let mut b = self.arg(args, 1)?;
+        // `add` and `mul` commute: only the sign and payload of a NaN result may change, and
+        // those are unspecified
+        if (op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_MUL) && self.swap_float(a, b) {
+            a = self.arg(args, 1)?;
+            b = self.arg(args, 0)?;
+        }
+        if self.is_folded_load(a) {
+            // `fold_load` folds a first operand only into `add` / `mul`
+            let t = a;
+            a = b;
+            b = t;
+        }
+        let bm = if self.is_folded_load(b) then asm.XRm.M(self.folded_load_mem(b)?) else self.float_rm(b, p)?;
+        let r = self.float_take(a, p)?;
+        cg.ck(self.a.sse(sop, p, r, bm))?;
         return self.bind(v, cg.R.X(r));
+    }
+
+    // Whether a float `a op b` of a commutative op runs as `b op a`: a constant goes second (a
+    // memory operand), and a value whose register the op may take becomes the destination.
+    fn swap_float(&self, a: cg.Opnd, b: cg.Opnd) -> bool {
+        if b.kind == model.O_CONST { return false; }
+        if a.kind == model.O_CONST { return true; }
+        return !self.in_own_xreg(a) && self.in_own_xreg(b);
+    }
+
+    fn in_own_xreg(&self, o: cg.Opnd) -> bool {
+        if o.kind != model.O_VALUE { return false; }
+        match self.vreg_x(o.id) {
+            Option.Some(x) => {
+                if self.takeable(o.id) { return true; }
+                match self.hint {
+                    Option.Some(h) => {
+                        match h {
+                            cg.R.X(y) => { return y.num() == x.num() && !self.locked(h); }
+                            _ => { return false; }
+                        }
+                    }
+                    Option.None => { return false; }
+                }
+            }
+            Option.None => { return false; }
+        }
+    }
+
+    // The bits of a float constant operand, if it is one.
+    fn float_bits(&self, o: cg.Opnd) -> Option<u64> {
+        if o.kind != model.O_CONST { return Option.None; }
+        match self.const_bits(o) {
+            Option.Some(x) => { return Option.Some(x as% u64); }
+            Option.None => { return Option.None; }
+        }
+    }
+
+    // A float operand as the source of an SSE op: a constant other than +0.0 (which `xorps`
+    // makes) from the pool, else a register.
+    fn float_rm(&mut self, o: cg.Opnd, p: inst.Prec) -> Result<asm.XRm, cg.Fault> {
+        match self.float_bits(o) {
+            Option.Some(bits) => {
+                if bits != 0 { return Result.Ok(asm.XRm.M(self.fpool_bits(p, bits))); }
+            }
+            Option.None => {}
+        }
+        return Result.Ok(asm.XRm.X(self.read_x(o, p)?));
+    }
+
+    // A float operand in a register: a constant other than +0.0 is one load from the pool.
+    fn float_reg(&mut self, o: cg.Opnd, p: inst.Prec, take: bool) -> Result<asm.Xmm, cg.Fault> {
+        match self.float_bits(o) {
+            Option.Some(bits) => {
+                if bits != 0 {
+                    let m = self.fpool_bits(p, bits);
+                    let x = self.alloc_x()?;
+                    cg.ck(self.a.movs(p, x, asm.XRm.M(m)))?;
+                    return Result.Ok(x);
+                }
+            }
+            Option.None => {}
+        }
+        return if take then self.take_x(o, p) else self.read_x(o, p);
+    }
+
+    fn float_take(&mut self, o: cg.Opnd, p: inst.Prec) -> Result<asm.Xmm, cg.Fault> {
+        return self.float_reg(o, p, true);
+    }
+
+    // xs0 = the sign mask (`sign`) or the magnitude mask of precision p, from the pool.
+    fn load_mask(&mut self, p: inst.Prec, sign: bool) -> Result<(), cg.Fault> {
+        let bits = match p {
+            inst.Prec.F32 => (if sign then 0x8000_0000u64 else 0x7fff_ffffu64),
+            inst.Prec.F64 => (if sign then 0x8000_0000_0000_0000u64 else 0x7fff_ffff_ffff_ffffu64),
+        };
+        let m = self.fpool_bits(p, bits);
+        return cg.ck(self.a.movs(p, cg.xs0(), asm.XRm.M(m)));
     }
 
     // Scalar `f32` / `f64` math ops: `abs sqrt floor ceil round trunc copysign min max min_num
@@ -946,12 +1803,7 @@ impl cg.Cg {
         };
         if op == tk.IR_T_KW_ABS {
             let r = self.take_x(self.arg(args, 0)?, p)?;
-            if is32 {
-                cg.ck(self.a.mov_ri(asm.Size.D, cg.S0, 0x7fff_ffff))?;
-            } else {
-                cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, MAX64))?;
-            }
-            cg.ck(self.a.mov_xg(asm.Size.Q, cg.xs0(), cg.S0))?;
+            self.load_mask(p, false)?;
             cg.ck(self.a.logic_p(inst.PLogic.And, p, r, asm.XRm.X(cg.xs0())))?;
             return self.bind(v, cg.R.X(r));
         }
@@ -971,19 +1823,9 @@ impl cg.Cg {
         if op == tk.IR_T_KW_COPYSIGN {
             let bx = self.read_x(self.arg(args, 1)?, p)?;
             let r = self.new_x(self.arg(args, 0)?, p)?;
-            if is32 {
-                cg.ck(self.a.mov_ri(asm.Size.D, cg.S0, 0x7fff_ffff))?;
-            } else {
-                cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, MAX64))?;
-            }
-            cg.ck(self.a.mov_xg(asm.Size.Q, cg.xs0(), cg.S0))?;
+            self.load_mask(p, false)?;
             cg.ck(self.a.logic_p(inst.PLogic.And, p, r, asm.XRm.X(cg.xs0())))?;
-            if is32 {
-                cg.ck(self.a.mov_ri(asm.Size.D, cg.S0, 0x8000_0000))?;
-            } else {
-                cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, MIN64))?;
-            }
-            cg.ck(self.a.mov_xg(asm.Size.Q, cg.xs0(), cg.S0))?;
+            self.load_mask(p, true)?;
             cg.ck(self.a.logic_p(inst.PLogic.And, p, cg.xs0(), asm.XRm.X(bx)))?;
             cg.ck(self.a.logic_p(inst.PLogic.Or, p, r, asm.XRm.X(cg.xs0())))?;
             return self.bind(v, cg.R.X(r));
@@ -994,28 +1836,46 @@ impl cg.Cg {
         return self.float_minmax(op, p, self.arg(args, 0)?, self.arg(args, 1)?, v);
     }
 
-    fn float_minmax(&mut self, op: u16, p: inst.Prec, a: cg.Opnd, b: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+    // min and max compute both operand orders, so they are symmetric (a NaN result's sign and
+    // payload are unspecified): a constant goes second, a memory operand from the pool. A
+    // constant that is not NaN needs no NaN test.
+    fn float_minmax(&mut self, op: u16, p: inst.Prec, a0: cg.Opnd, b0: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
         let min = op == tk.IR_T_KW_MIN || op == tk.IR_T_KW_MIN_NUM;
         let num = op == tk.IR_T_KW_MIN_NUM || op == tk.IR_T_KW_MAX_NUM;
         let sop = if min then inst.SseOp.Min else inst.SseOp.Max;
         let lop = if min then inst.PLogic.Or else inst.PLogic.And;
+        let swap = a0.kind == model.O_CONST && b0.kind != model.O_CONST;
+        let a = if swap then b0 else a0;
+        let b = if swap then a0 else b0;
+        let mut b_num = false;
+        match self.float_bits(b) {
+            Option.Some(bits) => { b_num = !is_nan_bits(p, bits); }
+            Option.None => {}
+        }
         let ax = self.read_x(a, p)?;
-        let bx = self.read_x(b, p)?;
+        let mut bx = ax;
+        let mut bm = asm.XRm.X(ax);
+        if b_num {
+            bm = self.float_rm(b, p)?;
+        } else {
+            bx = self.read_x(b, p)?;
+            bm = asm.XRm.X(bx);
+        }
         let r = self.alloc_x()?;
         let done = self.a.new_label();
         if !num {
             let unord = self.a.new_label();
-            cg.ck(self.a.ucomis(p, ax, asm.XRm.X(bx)))?;
+            cg.ck(self.a.ucomis(p, ax, bm))?;
             cg.ck(self.a.jcc(asm.Cond.P, unord))?;
             cg.ck(self.a.movs(p, r, asm.XRm.X(ax)))?;
-            cg.ck(self.a.sse(sop, p, r, asm.XRm.X(bx)))?;
-            cg.ck(self.a.movs(p, cg.xs0(), asm.XRm.X(bx)))?;
+            cg.ck(self.a.sse(sop, p, r, bm))?;
+            cg.ck(self.a.movs(p, cg.xs0(), bm))?;
             cg.ck(self.a.sse(sop, p, cg.xs0(), asm.XRm.X(ax)))?;
             cg.ck(self.a.logic_p(lop, p, r, asm.XRm.X(cg.xs0())))?;
             cg.ck(self.a.jmp(done))?;
             cg.ck(self.a.bind(unord))?;
             cg.ck(self.a.movs(p, r, asm.XRm.X(ax)))?;
-            cg.ck(self.a.sse(inst.SseOp.Add, p, r, asm.XRm.X(bx)))?;
+            cg.ck(self.a.sse(inst.SseOp.Add, p, r, bm))?;
             cg.ck(self.a.bind(done))?;
             return self.bind(v, cg.R.X(r));
         }
@@ -1024,25 +1884,31 @@ impl cg.Cg {
         let both_nan = self.a.new_label();
         cg.ck(self.a.ucomis(p, ax, asm.XRm.X(ax)))?;
         cg.ck(self.a.jcc(asm.Cond.P, a_nan))?;
-        cg.ck(self.a.ucomis(p, bx, asm.XRm.X(bx)))?;
-        cg.ck(self.a.jcc(asm.Cond.P, b_nan))?;
+        if !b_num {
+            cg.ck(self.a.ucomis(p, bx, bm))?;
+            cg.ck(self.a.jcc(asm.Cond.P, b_nan))?;
+        }
         cg.ck(self.a.movs(p, r, asm.XRm.X(ax)))?;
-        cg.ck(self.a.sse(sop, p, r, asm.XRm.X(bx)))?;
-        cg.ck(self.a.movs(p, cg.xs0(), asm.XRm.X(bx)))?;
+        cg.ck(self.a.sse(sop, p, r, bm))?;
+        cg.ck(self.a.movs(p, cg.xs0(), bm))?;
         cg.ck(self.a.sse(sop, p, cg.xs0(), asm.XRm.X(ax)))?;
         cg.ck(self.a.logic_p(lop, p, r, asm.XRm.X(cg.xs0())))?;
         cg.ck(self.a.jmp(done))?;
         cg.ck(self.a.bind(a_nan))?;
-        cg.ck(self.a.ucomis(p, bx, asm.XRm.X(bx)))?;
-        cg.ck(self.a.jcc(asm.Cond.P, both_nan))?;
-        cg.ck(self.a.movs(p, r, asm.XRm.X(bx)))?;
+        if !b_num {
+            cg.ck(self.a.ucomis(p, bx, bm))?;
+            cg.ck(self.a.jcc(asm.Cond.P, both_nan))?;
+        }
+        cg.ck(self.a.movs(p, r, bm))?;
         cg.ck(self.a.jmp(done))?;
-        cg.ck(self.a.bind(b_nan))?;
-        cg.ck(self.a.movs(p, r, asm.XRm.X(ax)))?;
-        cg.ck(self.a.jmp(done))?;
-        cg.ck(self.a.bind(both_nan))?;
-        cg.ck(self.a.movs(p, r, asm.XRm.X(ax)))?;
-        cg.ck(self.a.sse(inst.SseOp.Add, p, r, asm.XRm.X(bx)))?;
+        if !b_num {
+            cg.ck(self.a.bind(b_nan))?;
+            cg.ck(self.a.movs(p, r, asm.XRm.X(ax)))?;
+            cg.ck(self.a.jmp(done))?;
+            cg.ck(self.a.bind(both_nan))?;
+            cg.ck(self.a.movs(p, r, asm.XRm.X(ax)))?;
+            cg.ck(self.a.sse(inst.SseOp.Add, p, r, bm))?;
+        }
         cg.ck(self.a.bind(done))?;
         return self.bind(v, cg.R.X(r));
     }
@@ -1200,6 +2066,15 @@ impl cg.Cg {
     // Compares integer-class operands, allocating a result register before `cmp` when `dst` is true
     // so register-cache spills precede flag setting, and leaves the result in flags.
     fn int_compare(&mut self, op: u16, signed: bool, a: cg.Opnd, b: cg.Opnd, dst: bool) -> Result<(asm.Cond, asm.Gpr), cg.Fault> {
+        if self.is_folded_load(a) || self.is_folded_load(b) {
+            // `fold_load`: `cmp r, [m]`, mirrored when the load is first
+            let first = self.is_folded_load(a);
+            let m = self.folded_load_mem(if first then a else b)?;
+            let ar = self.read_g(if first then b else a)?;
+            let r = if dst then self.alloc_g()? else cg.S0;
+            cg.ck(self.a.alu_rm(inst.AluOp.Cmp, asm.Size.Q, ar, m))?;
+            return Result.Ok((cmp_cond(if first then be_opfam.mirror_cmp(op) else op, signed)?, r));
+        }
         let mut lhs = a;
         let mut rhs = b;
         let mut cop = op;
@@ -1208,11 +2083,39 @@ impl cg.Cg {
             rhs = a;
             cop = be_opfam.mirror_cmp(op);
         }
+        let c = cmp_cond(cop, signed)?;
+        let zero = is_zero(self.int_const(rhs));
+        let j = if zero then self.folded_and(lhs) else cg.NONE;
+        if j != cg.NONE {
+            // `(x & y) == 0`: `test x, y`
+            let ja = self.args(j);
+            let mut x = self.arg(ja, 0)?;
+            let mut y = self.arg(ja, 1)?;
+            if x.kind == model.O_CONST {
+                x = self.arg(ja, 1)?;
+                y = self.arg(ja, 0)?;
+            }
+            let xr = self.read_g(x)?;
+            let yo = self.read_gi(y)?;
+            let r = if dst then self.alloc_g()? else cg.S0;
+            match yo {
+                cg.GI.R(g) => { self.a.test_rr(asm.Size.Q, xr, g); }
+                cg.GI.I(k) => {
+                    let s = if k >= 0 && k <= 0xff then asm.Size.B else if k >= 0 then asm.Size.D else asm.Size.Q;
+                    cg.ck(self.a.test_ri(s, asm.Rm.R(xr), k as i64))?;
+                }
+            }
+            return Result.Ok((c, r));
+        }
         let ar = self.read_g(lhs)?;
         let bo = self.read_gi(rhs)?;
         let r = if dst then self.alloc_g()? else cg.S0;
-        self.alu_gi(inst.AluOp.Cmp, asm.Size.Q, ar, bo)?;
-        let c = cmp_cond(cop, signed)?;
+        // a compare with 0 sets the flags of `test r, r`: CF and OF clear
+        if zero {
+            self.a.test_rr(asm.Size.Q, ar, ar);
+        } else {
+            self.alu_gi(inst.AluOp.Cmp, asm.Size.Q, ar, bo)?;
+        }
         return Result.Ok((c, r));
     }
 
@@ -1229,17 +2132,13 @@ impl cg.Cg {
                 match sk {
                     cg.Sk.Float(f) => {
                         let p = if f == vtypes.F32 then inst.Prec.F32 else inst.Prec.F64;
-                        let ax = self.read_x(a, p)?;
-                        let bx = self.read_x(b, p)?;
+                        self.ucomis_of(op, p, a, b)?;
                         if op == tk.IR_T_KW_EQ || op == tk.IR_T_KW_NE {
-                            cg.ck(self.a.ucomis(p, ax, asm.XRm.X(bx)))?;
                             return Result.Ok(if op == tk.IR_T_KW_EQ then cg.Jc.FloatEq else cg.Jc.FloatNe);
                         }
                         if op == tk.IR_T_KW_LT || op == tk.IR_T_KW_LE {
-                            cg.ck(self.a.ucomis(p, bx, asm.XRm.X(ax)))?;
                             return Result.Ok(cg.Jc.Flag(if op == tk.IR_T_KW_LT then asm.Cond.A else asm.Cond.Ae));
                         }
-                        cg.ck(self.a.ucomis(p, ax, asm.XRm.X(bx)))?;
                         return Result.Ok(cg.Jc.Flag(if op == tk.IR_T_KW_GT then asm.Cond.A else asm.Cond.Ae));
                     }
                     _ => {
@@ -1253,6 +2152,21 @@ impl cg.Cg {
                 }
             }
         }
+    }
+
+    // `ucomiss` / `ucomisd` of an `f32` / `f64` compare `a op b`: `b, a` for `lt le` (so an
+    // unordered pair fails `a` / `ae`), else `a, b`. The second operand may be a constant from
+    // the pool, the first is loaded from it.
+    fn ucomis_of(&mut self, op: u16, p: inst.Prec, a: cg.Opnd, b: cg.Opnd) -> Result<(), cg.Fault> {
+        let lt = op == tk.IR_T_KW_LT || op == tk.IR_T_KW_LE;
+        if op != tk.IR_T_KW_EQ && op != tk.IR_T_KW_NE && !lt && op != tk.IR_T_KW_GT && op != tk.IR_T_KW_GE {
+            return Result.Err(cg.bad("not a compare op"));
+        }
+        let first = if lt then b else a;
+        let second = if lt then a else b;
+        let fx = self.float_reg(first, p, false)?;
+        let sm = self.float_rm(second, p)?;
+        return cg.ck(self.a.ucomis(p, fx, sm));
     }
 
     // `eq ne lt le gt ge` on any scalar kind: the bool result.
@@ -1301,11 +2215,22 @@ impl cg.Cg {
             Option.Some(sk) => {
                 match sk {
                     cg.Sk.Float(f) => {
-                        let (ax, p) = self.float_in(a, f)?;
-                        let (bx, _) = self.float_in(b, f)?;
+                        let mut p = inst.Prec.F32;
+                        if f == vtypes.F32 || f == vtypes.F64 {
+                            p = if f == vtypes.F32 then inst.Prec.F32 else inst.Prec.F64;
+                            self.ucomis_of(op, p, a, b)?;
+                        } else {
+                            let (ax, ap) = self.float_in(a, f)?;
+                            let (bx, _) = self.float_in(b, f)?;
+                            p = ap;
+                            if op == tk.IR_T_KW_LT || op == tk.IR_T_KW_LE {
+                                cg.ck(self.a.ucomis(p, bx, asm.XRm.X(ax)))?;
+                            } else {
+                                cg.ck(self.a.ucomis(p, ax, asm.XRm.X(bx)))?;
+                            }
+                        }
                         let r = self.alloc_g()?;
                         if op == tk.IR_T_KW_EQ || op == tk.IR_T_KW_NE {
-                            cg.ck(self.a.ucomis(p, ax, asm.XRm.X(bx)))?;
                             let c1 = if op == tk.IR_T_KW_EQ then asm.Cond.E else asm.Cond.Ne;
                             let c2 = if op == tk.IR_T_KW_EQ then asm.Cond.Np else asm.Cond.P;
                             let lop = if op == tk.IR_T_KW_EQ then inst.AluOp.And else inst.AluOp.Or;
@@ -1313,10 +2238,8 @@ impl cg.Cg {
                             self.a.setcc(c2, cg.S0);
                             self.a.alu_rr(lop, asm.Size.B, r, cg.S0);
                         } else if op == tk.IR_T_KW_LT || op == tk.IR_T_KW_LE {
-                            cg.ck(self.a.ucomis(p, bx, asm.XRm.X(ax)))?;
                             self.a.setcc(if op == tk.IR_T_KW_LT then asm.Cond.A else asm.Cond.Ae, r);
                         } else if op == tk.IR_T_KW_GT || op == tk.IR_T_KW_GE {
-                            cg.ck(self.a.ucomis(p, ax, asm.XRm.X(bx)))?;
                             self.a.setcc(if op == tk.IR_T_KW_GT then asm.Cond.A else asm.Cond.Ae, r);
                         } else {
                             return Result.Err(cg.bad("not a compare op"));
@@ -1378,6 +2301,15 @@ impl cg.Cg {
         }
         match cls {
             abi.VCls.G.{ bytes: _, signed: _ } => {
+                // a bool is 0 or 1: `select c 1 0` is c, `select c 0 1` is `c ^ 1`
+                let ka = self.int_const(a);
+                let kb = self.int_const(b);
+                let one_zero = is_one(ka) && is_zero(kb);
+                if one_zero || (is_zero(ka) && is_one(kb)) {
+                    let r = self.take_g(c)?;
+                    if !one_zero { cg.ck(self.a.alu_ri(inst.AluOp.Xor, asm.Size.D, r, 1))?; }
+                    return self.bind_g(v, r);
+                }
                 let cr = self.read_g(c)?;
                 let ar = self.read_g(a)?;
                 let r = self.new_g(b)?;

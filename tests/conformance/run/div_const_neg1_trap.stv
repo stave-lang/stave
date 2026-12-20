@@ -1,0 +1,15 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Overflow at div_const_neg1_trap.stv:5:14 in main.quot (thread 0)"
+// `MIN / -1` by the constant -1 traps with Overflow (the quotient 2^63 is not an i64).
+fn quot(a: i64) -> i64 {
+    return a / -1i64;
+}
+
+fn main() -> i32 {
+    let mut m: i64 = -9223372036854775807;
+    for i in 0u32..2 {
+        let q = quot(m);
+        m = m - 1;
+    }
+    return 0;
+}

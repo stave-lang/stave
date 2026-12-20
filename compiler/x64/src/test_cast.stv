@@ -37,6 +37,18 @@ fn has_bytes(code: &[u8], pat: &[u8]) -> bool {
     return false;
 }
 
+// The number of `jcc`s of condition code cc (rel8 or rel32) right after a `ucomis` / `comis` of
+// a rip-relative pool operand (`0F 2E /r`, `0F 2F /r`, mod 00 r/m 101, disp32).
+fn jcc_after_pool_compare(code: &[u8], cc: u8) -> usize {
+    let mut n: usize = 0;
+    for i in 0..code.len() {
+        if i + 8 > code.len() || code[i] != 0x0f || (code[i + 1] != 0x2e && code[i + 1] != 0x2f) || (code[i + 2] & 0xc7) != 0x05 { continue; }
+        let j = i + 7;
+        if code[j] == 0x70 + cc || (j + 1 < code.len() && code[j] == 0x0f && code[j + 1] == 0x80 + cc) { n = n + 1; }
+    }
+    return n;
+}
+
 fn compile_ok(ld: &read.Loaded, f: u32, release: bool) -> func.Compiled {
     let cx = roles.ctx(&ld.m, release, features.baseline(ld.m.target));
     match func.compile(&ld.m, &cx, f) {
@@ -143,28 +155,27 @@ test fn scalar_casts_sat_round_and_try() {
     debug.assert(has_bytes(c2.code.code.as_slice(), &cvtsi2sd) && has_bytes(c2.code.code.as_slice(), &or_s0_s1) && has_bytes(c2.code.code.as_slice(), &addsd_self), "u64->f64 uses halving path with sticky bit");
 
     let c3 = compile_ok(&ld, 3, false);
-    // F64_2P64 bits 0x43f0000000000000 in LE: 00 00 00 00 00 00 F0 43
+    // F64_2P64 bits 0x43f0000000000000 in LE (a pool constant): 00 00 00 00 00 00 F0 43
     let f64_2p64: [u8; 8] = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf0, 0x43];
-    // cvttsd2si r64, xmm14 (cg.xs0()) carries REX.W|B (0x49)
-    let cvttsd2si: [u8; 4] = [0xf2, 0x49, 0x0f, 0x2c];
-    // -1.0 check uses `jbe` (0x0f 0x86), never `jb` (0x0f 0x82)
-    let jbe_pat: [u8; 2] = [0x0f, 0x86];
-    let jb_pat: [u8; 2] = [0x0f, 0x82];
-    debug.assert(has_bytes(c3.code.code.as_slice(), &f64_2p64) && has_bytes(c3.code.code.as_slice(), &cvttsd2si) && has_bytes(c3.code.code.as_slice(), &jbe_pat) && !has_bytes(c3.code.code.as_slice(), &jb_pat), "f64->u64 sat checks 2^64 boundary and -1.0 via jbe");
+    // cvttsd2si (F2 REX.W 0F 2C)
+    let cvttsd2si: [u8; 2] = [0x0f, 0x2c];
+    // the common path is the conversion and `test r, r; jns done` (cc 9); x < 2^63 after a
+    // negative result saturates to 0 via a `jb` (cc 2) after the compare with the pool's 2^63
+    let c3c = c3.code.code.as_slice();
+    debug.assert(has_bytes(c3c, &f64_2p64) && has_bytes(c3c, &cvttsd2si) && test_release.jcc_after_compare(c3c, 9) > 0 && jcc_after_pool_compare(c3c, 2) > 0, "f64->u64 sat converts first and checks 2^63 and 2^64 off the common path");
 
     let c4 = compile_ok(&ld, 4, false);
-    // `range_jump` compares against i64::MAX and uses unsigned `ja` (0x0F 0x87), never signed `jg` (0x0F 0x8F)
+    // `range_jump` compares against i64::MAX and uses unsigned `ja` (cc 7), never signed `jg` (cc 15)
     let i64_max_le: [u8; 8] = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f];
-    let ja_pat: [u8; 2] = [0x0f, 0x87];
-    let jg_pat: [u8; 2] = [0x0f, 0x8f];
-    debug.assert(has_bytes(c4.code.code.as_slice(), &i64_max_le) && has_bytes(c4.code.code.as_slice(), &ja_pat) && !has_bytes(c4.code.code.as_slice(), &jg_pat), "u64->i64 try uses unsigned ja against i64::MAX");
+    let c4c = c4.code.code.as_slice();
+    debug.assert(has_bytes(c4c, &i64_max_le) && test_release.jcc_after_compare(c4c, 7) > 0 && test_release.jcc_after_compare(c4c, 15) == 0, "u64->i64 try uses unsigned ja against i64::MAX");
 
     let c5 = compile_ok(&ld, 5, false);
-    // `bsr S1 (r10), S0 (r11)` encodes REX 0x4D 0F BD; `bsf t2, S0 (r11)` encodes REX 0x49 0F BC; precision check uses `jae` (0x0f 0x83), never `ja` (0x0f 0x87)
+    // `bsr S1 (r10), S0 (r11)` encodes REX 0x4D 0F BD; `bsf t2, S0 (r11)` encodes REX 0x49 0F BC; precision check uses `jae` (cc 3), never `ja` (cc 7)
     let bsr_rex: [u8; 3] = [0x4d, 0x0f, 0xbd];
     let bsf_rex: [u8; 3] = [0x49, 0x0f, 0xbc];
-    let jae_pat: [u8; 2] = [0x0f, 0x83];
-    debug.assert(has_bytes(c5.code.code.as_slice(), &bsr_rex) && has_bytes(c5.code.code.as_slice(), &bsf_rex) && has_bytes(c5.code.code.as_slice(), &jae_pat) && !has_bytes(c5.code.code.as_slice(), &ja_pat), "int->f32 try checks bsr - bsf < 24 via jae");
+    let c5c = c5.code.code.as_slice();
+    debug.assert(has_bytes(c5c, &bsr_rex) && has_bytes(c5c, &bsf_rex) && test_release.jcc_after_compare(c5c, 3) > 0 && test_release.jcc_after_compare(c5c, 7) == 0, "int->f32 try checks bsr - bsf < 24 via jae");
 
     let c6 = compile_ok(&ld, 6, false);
     // `0x10ffff` upper limit in LE: ff ff 10 00; surrogate lea `[r - 0xd800]` disp32 LE: 00 28 ff ff
@@ -174,8 +185,7 @@ test fn scalar_casts_sat_round_and_try() {
 
     let c7 = compile_ok(&ld, 7, false);
     let f64_m2p63: [u8; 8] = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe0, 0xc3];
-    let jne_pat: [u8; 2] = [0x0f, 0x85];
-    debug.assert(has_bytes(c7.code.code.as_slice(), &f64_m2p63) && has_bytes(c7.code.code.as_slice(), &jne_pat), "float->int try checks -2^63 boundary and exactness via jne");
+    debug.assert(has_bytes(c7.code.code.as_slice(), &f64_m2p63) && test_release.jcc_after_compare(c7.code.code.as_slice(), 5) > 0, "float->int try checks -2^63 boundary and exactness via jne");
 
     let c8 = compile_ok(&ld, 8, false);
     debug.assert(has_bytes(c8.code.code.as_slice(), &cvtsi2sd) && !has_bytes(c8.code.code.as_slice(), &or_s0_s1) && !has_bytes(c8.code.code.as_slice(), &addsd_self), "i64->f64 uses direct signed cvtsi2sd without u64 halving");
@@ -532,9 +542,10 @@ test fn intrinsics_bytes_relocs_and_release_stack() {
     debug.assert(has_bytes(c9.code.code.as_slice(), &spill_rcx_prefix), "syscall evicts live RCX before syscall");
 
     let c10 = compile_ok(&ld, 10, false);
-    // Dirty caller-saved %3 in R8 is spilled (`4c 89 45 <disp8>`) before `push rbx; mov rbx, rsp`
-    let spill_r8_prefix: [u8; 3] = [0x4c, 0x89, 0x45];
-    debug.assert(has_bytes(c10.code.code.as_slice(), &spill_r8_prefix), "call_on_stack spills dirty caller-saved register");
+    // Dirty caller-saved %3 in RSI (the sum takes %1's register) is spilled (`48 89 75 <disp8>`)
+    // before `push rbx; mov rbx, rsp`
+    let spill_rsi_prefix: [u8; 3] = [0x48, 0x89, 0x75];
+    debug.assert(has_bytes(c10.code.code.as_slice(), &spill_rsi_prefix), "call_on_stack spills dirty caller-saved register");
 
     // Verify dirty-YMM release delegation in thread_clone (`vzeroupper`) and call_on_stack (`vclean`)
     let rel_lines = [
@@ -1048,4 +1059,211 @@ test fn fill_bytes_calls_fill_raw() {
     ];
     let ld_m = open_ir(true, &missing);
     debug.assert(compile_err(&ld_m, 1, cg.FK_MALFORMED, "without `std.slice.fill_raw`"), "missing fill_raw malformed");
+}
+
+test fn sat_float_to_narrow_int_is_branch_free() {
+    let lines = [
+        "type t0 int u 8",
+        "type t1 int u 32",
+        "type t2 int s 32",
+        "type t3 int s 16",
+        "type t4 float 32",
+        "type t5 float 64",
+        "main @0",
+        "fn @0 t.main() -> t2 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @1 t.f64_to_u32(t5) -> t1 {",
+        "b0(%0: t5):",
+        "  %1 = cast.sat t1 %0",
+        "  ret %1",
+        "}",
+        "fn @2 t.f64_to_i32(t5) -> t2 {",
+        "b0(%0: t5):",
+        "  %1 = cast.sat t2 %0",
+        "  ret %1",
+        "}",
+        "fn @3 t.f32_to_u8(t4) -> t0 {",
+        "b0(%0: t4):",
+        "  %1 = cast.sat t0 %0",
+        "  ret %1",
+        "}",
+        "fn @4 t.f32_to_i16(t4) -> t3 {",
+        "b0(%0: t4):",
+        "  %1 = cast.sat t3 %0",
+        "  ret %1",
+        "}",
+    ];
+    let ld = open_ir(true, &lines);
+    // maxsd / maxss (0F 5F), minsd / minss (0F 5D), cmovp (0F 4A), cvtss2sd (F3 0F 5A)
+    let max_op: [u8; 2] = [0x0f, 0x5f];
+    let min_op: [u8; 2] = [0x0f, 0x5d];
+    let cmovp: [u8; 2] = [0x0f, 0x4a];
+    let cvtss2sd: [u8; 3] = [0xf3, 0x0f, 0x5a];
+    // the old range check against 2^63 (pool or immediate): 00 .. 00 E0 43
+    let f64_2p63: [u8; 8] = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe0, 0x43];
+    // 2^32 - 1 and -2^31 as f64 pool constants
+    let f64_umax32: [u8; 8] = [0x00, 0x00, 0xe0, 0xff, 0xff, 0xff, 0xef, 0x41];
+    let f64_m2p31: [u8; 8] = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe0, 0xc1];
+    // 255.0 and -32768.0 as f32 pool constants
+    let f32_255: [u8; 4] = [0x00, 0x00, 0x7f, 0x43];
+    let f32_m32768: [u8; 4] = [0x00, 0x00, 0x00, 0xc7];
+    let c1 = compile_ok(&ld, 1, false);
+    let b1 = c1.code.code.as_slice();
+    debug.assert(has_bytes(b1, &max_op) && has_bytes(b1, &min_op) && has_bytes(b1, &f64_umax32) && !has_bytes(b1, &cmovp) && !has_bytes(b1, &f64_2p63), "f64 -> u32 sat is maxsd 0, minsd 2^32-1, cvttsd2si");
+    let c2 = compile_ok(&ld, 2, false);
+    let b2 = c2.code.code.as_slice();
+    debug.assert(has_bytes(b2, &max_op) && has_bytes(b2, &min_op) && has_bytes(b2, &cmovp) && has_bytes(b2, &f64_m2p31) && !has_bytes(b2, &f64_2p63), "f64 -> i32 sat clamps with minsd / maxsd and maps NaN to 0 with cmovp");
+    let c3 = compile_ok(&ld, 3, false);
+    let b3 = c3.code.code.as_slice();
+    debug.assert(has_bytes(b3, &max_op) && has_bytes(b3, &min_op) && has_bytes(b3, &f32_255) && !has_bytes(b3, &cvtss2sd), "f32 -> u8 sat stays single precision");
+    let c4 = compile_ok(&ld, 4, false);
+    let b4 = c4.code.code.as_slice();
+    debug.assert(has_bytes(b4, &cmovp) && has_bytes(b4, &f32_m32768) && !has_bytes(b4, &cvtss2sd), "f32 -> i16 sat stays single precision");
+}
+
+// The magnitude of the integer part of x (not NaN) from its bits; 2^64 - 1 from 2^64 up.
+fn trunc_mag(x: f64) -> u64 {
+    let b = mem.f64_bits(x);
+    let e = (((b >> 52) & 0x7ff) as% i64) - 1023;
+    if e < 0 { return 0; }
+    if e >= 64 { return 0xffff_ffff_ffff_ffff; }
+    let m = (b & 0xf_ffff_ffff_ffff) | (1u64 << 52);
+    if e <= 52 { return m >> ((52 - e) as% u64); }
+    return m << ((e - 52) as% u64);
+}
+
+// `x as| T` by comparisons and the bits of x (no float conversion): T has `bits` bits, and the
+// result is its value sign- or zero-extended to 64 bits.
+fn ref_sat(x: f64, bits: u64, signed: bool) -> u64 {
+    if x != x { return 0; }
+    let neg = (mem.f64_bits(x) >> 63) == 1;
+    let mag = trunc_mag(x);
+    if signed {
+        let lim = 1u64 << (bits - 1);
+        if neg {
+            if mag >= lim { return 0u64 -% lim; }
+            return 0u64 -% mag;
+        }
+        if mag >= lim { return lim - 1; }
+        return mag;
+    }
+    if neg { return 0; }
+    let max = if bits == 64 then 0xffff_ffff_ffff_ffffu64 else (1u64 << bits) - 1;
+    if mag >= max { return max; }
+    return mag;
+}
+
+fn sat_f64(x: f64, c: u64) -> u64 {
+    if c == 0 { return (x as| u8) as u64; }
+    if c == 1 { return (x as| u16) as u64; }
+    if c == 2 { return (x as| u32) as u64; }
+    if c == 3 { return ((x as| i8) as i64) as% u64; }
+    if c == 4 { return ((x as| i16) as i64) as% u64; }
+    if c == 5 { return ((x as| i32) as i64) as% u64; }
+    if c == 6 { return (x as| i64) as% u64; }
+    return x as| u64;
+}
+
+fn sat_f32(x: f32, c: u64) -> u64 {
+    if c == 0 { return (x as| u8) as u64; }
+    if c == 1 { return (x as| u16) as u64; }
+    if c == 2 { return (x as| u32) as u64; }
+    if c == 3 { return ((x as| i8) as i64) as% u64; }
+    if c == 4 { return ((x as| i16) as i64) as% u64; }
+    if c == 5 { return ((x as| i32) as i64) as% u64; }
+    if c == 6 { return (x as| i64) as% u64; }
+    return x as| u64;
+}
+
+test fn sat_float_to_int_matches_the_reference() {
+    // NaN (quiet, signalling, both signs), infinities, zeros, halves, the bounds of every
+    // target width and their neighbours, denormals
+    let f64s: [u64; 55] = [
+        0x7ff8_0000_0000_0000, 0xfff8_0000_0000_0000, 0x7ff0_0000_0000_0001, 0xfff0_0000_0000_0001, 0x7ff4_0000_0000_0000,
+        0x7ff0_0000_0000_0000, 0xfff0_0000_0000_0000, 0x0000_0000_0000_0000, 0x8000_0000_0000_0000, 0x3fe0_0000_0000_0000,
+        0xbfe0_0000_0000_0000, 0xbfec_cccc_cccc_cccd, 0x3ff0_0000_0000_0000, 0xbff0_0000_0000_0000, 0x4059_0000_0000_0000,
+        0xc059_0000_0000_0000, 0x405f_c000_0000_0000, 0x405f_e000_0000_0000, 0x4060_0000_0000_0000, 0xc060_0000_0000_0000,
+        0xc060_1000_0000_0000, 0xc060_2000_0000_0000, 0x406f_e000_0000_0000, 0x406f_f000_0000_0000, 0x4070_0000_0000_0000,
+        0x40df_ffe0_0000_0000, 0x40e0_0000_0000_0000, 0xc0e0_0000_0000_0000, 0xc0e0_0010_0000_0000, 0xc0e0_0020_0000_0000,
+        0x40ef_ffe0_0000_0000, 0x40ef_fffc_cccc_cccd, 0x40f0_0000_0000_0000, 0x41df_ffff_ffc0_0000, 0x41df_ffff_ffa0_0000,
+        0x41df_ffff_ffe0_0000, 0x41e0_0000_0000_0000, 0xc1e0_0000_0000_0000, 0xc1e0_0000_0010_0000, 0xc1e0_0000_0020_0000,
+        0x41ef_ffff_ffe0_0000, 0x41ef_ffff_ffd0_0000, 0x41ef_ffff_fff0_0000, 0x41f0_0000_0000_0000, 0x43e0_0000_0000_0000,
+        0x43df_ffff_ffff_ffff, 0xc3e0_0000_0000_0000, 0xc3e0_0000_0000_0001, 0x43f0_0000_0000_0000, 0x43ef_ffff_ffff_ffff,
+        0x7fef_ffff_ffff_ffff, 0xffef_ffff_ffff_ffff, 0x0000_0000_0000_0001, 0x8000_0000_0000_0001, 0x000f_ffff_ffff_ffff,
+    ];
+    // f32-only bit patterns: NaN, the largest f32 below 2^31 and 2^32, denormals
+    let f32s: [u32; 10] = [0x7fc0_0000, 0xffc0_0000, 0x7f80_0001, 0xff80_0001, 0x4eff_ffff, 0x4f7f_ffff, 0x0000_0001, 0x8000_0001, 0x5eff_ffff, 0x5f7f_ffff];
+    let widths: [u64; 8] = [8, 16, 32, 8, 16, 32, 64, 64];
+    let mut bad: u32 = 0;
+    for i in 0..f64s.len() {
+        let x = mem.f64_from_bits(f64s[i]);
+        let xf = x as~ f32;
+        for c in 0..8u64 {
+            let signed = c >= 3 && c != 7;
+            if sat_f64(x, c) != ref_sat(x, widths[c as usize], signed) { bad = bad + 1; }
+            if sat_f32(xf, c) != ref_sat(xf as f64, widths[c as usize], signed) { bad = bad + 1; }
+        }
+    }
+    for i in 0..f32s.len() {
+        let xf = mem.f32_from_bits(f32s[i]);
+        for c in 0..8u64 {
+            let signed = c >= 3 && c != 7;
+            if sat_f32(xf, c) != ref_sat(xf as f64, widths[c as usize], signed) { bad = bad + 1; }
+        }
+    }
+    debug.assert(bad == 0, "every saturating float -> int cast matches the reference");
+}
+
+test fn wrap_int_casts_take_one_move() {
+    let lines = [
+        "type t0 int u 32",
+        "type t1 int u 64",
+        "type t2 int s 32",
+        "type t3 int u 8",
+        "main @0",
+        "fn @0 t.main() -> t2 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @1 t.trunc_keep(t1) -> t1 {",
+        "b0(%0: t1):",
+        "  %1 = cast.wrap t0 %0",
+        "  %2 = cast t1 %1",
+        "  %3 = add.wrap t1 %2 %0",
+        "  ret %3",
+        "}",
+        "fn @2 t.trunc_last(t1) -> t0 {",
+        "b0(%0: t1):",
+        "  %1 = cast.wrap t0 %0",
+        "  ret %1",
+        "}",
+        "fn @3 t.trunc_home(t1) -> t1 {",
+        "b0(%0: t1):",
+        "  br b1()",
+        "b1():",
+        "  %1 = cast.wrap t3 %0",
+        "  %2 = cast t1 %1",
+        "  %3 = add.wrap t1 %2 %0",
+        "  ret %3",
+        "}",
+    ];
+    let ld = open_ir(true, &lines);
+    // %0 in rdi lives on: `mov esi, edi` (89 FE) into a fresh register, never `mov rsi, rdi`
+    // (48 89 FE) then `mov esi, esi` (89 F6)
+    let c1 = compile_ok(&ld, 1, false);
+    let b1 = c1.code.code.as_slice();
+    let mov_esi_edi: [u8; 2] = [0x89, 0xfe];
+    let mov_rsi_rdi: [u8; 3] = [0x48, 0x89, 0xfe];
+    let mov_esi_esi: [u8; 2] = [0x89, 0xf6];
+    debug.assert(has_bytes(b1, &mov_esi_edi) && !has_bytes(b1, &mov_rsi_rdi) && !has_bytes(b1, &mov_esi_esi), "a truncation of a live value is one 32-bit move");
+    // the last use truncates in place: `mov edi, edi` (89 FF)
+    let c2 = compile_ok(&ld, 2, false);
+    let mov_edi_edi: [u8; 2] = [0x89, 0xff];
+    debug.assert(has_bytes(c2.code.code.as_slice(), &mov_edi_edi), "a truncation of a dying value is in place");
+    // %0 only in its home: `movzx esi, byte [rbp - 8]` (0F B6 75 F8)
+    let c3 = compile_ok(&ld, 3, false);
+    let movzx_home: [u8; 4] = [0x0f, 0xb6, 0x75, 0xf8];
+    debug.assert(has_bytes(c3.code.code.as_slice(), &movzx_home), "a truncation of a value in its home is one load");
 }

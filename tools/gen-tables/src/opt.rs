@@ -27,7 +27,7 @@ pub const REMOVABLE: [(&str, &str); 5] =
     [("no", "No"), ("yes", "Yes"), ("float", "Float"), ("const-index", "ConstIndex"), ("lanes", "Lanes")];
 
 /// `fold` values: table spelling (the Stave code is the index).
-pub const FOLD: [(&str, &str); 3] = [("no", "No"), ("int", "Int"), ("cond", "Cond")];
+pub const FOLD: [(&str, &str); 4] = [("no", "No"), ("int", "Int"), ("cond", "Cond"), ("num", "Num")];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,6 +47,10 @@ pub struct Limits {
     pub slot_callee: u64,
     pub slot_caller: u64,
     pub rounds: u32,
+    pub if_arm: u32,
+    pub if_plain: u32,
+    pub if_select: u32,
+    pub cheap: u32,
 }
 
 #[derive(Deserialize)]
@@ -161,6 +165,10 @@ pub fn emit_stave(t: &Table) -> String {
     let _ = writeln!(o, "pub const OPT_SLOT_CALLEE: u64 = {};", l.slot_callee);
     let _ = writeln!(o, "pub const OPT_SLOT_CALLER: u64 = {};", l.slot_caller);
     let _ = writeln!(o, "pub const OPT_ROUNDS: u32 = {};", l.rounds);
+    let _ = writeln!(o, "pub const OPT_IF_ARM: u32 = {};", l.if_arm);
+    let _ = writeln!(o, "pub const OPT_IF_PLAIN: u32 = {};", l.if_plain);
+    let _ = writeln!(o, "pub const OPT_IF_SELECT: u32 = {};", l.if_select);
+    let _ = writeln!(o, "pub const OPT_CHEAP: u32 = {};", l.cheap);
     o += "\n";
     for (name, w) in TERMS.iter().zip(t.term) {
         let _ = writeln!(o, "pub const OPT_TERM_{}: u32 = {w};", name.to_ascii_uppercase());
@@ -225,6 +233,10 @@ call_saved = 3
 slot_callee = 64
 slot_caller = 1024
 rounds = 1
+if_arm = 3
+if_plain = 0
+if_select = 1
+cheap = 2
 
 [term]
 br = 0

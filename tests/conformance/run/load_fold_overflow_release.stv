@@ -1,0 +1,19 @@
+//~ ARGS --release
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Overflow at load_fold_overflow_release.stv:10:15 in main.sum"
+// A checked `add` that reads its load as a memory operand still traps on overflow.
+
+fn sum(xs: &[u64]) -> u64 {
+    let mut s: u64 = 0;
+    for i in 0..xs.len() {
+        // the last element overflows the sum
+        s = s + xs[i];
+    }
+    return s;
+}
+
+fn main() -> i32 {
+    let xs: [u64; 3] = [1, 0xffff_ffff_ffff_fff0, 0x20];
+    let s = sum(&xs);
+    return s as% i32;
+}

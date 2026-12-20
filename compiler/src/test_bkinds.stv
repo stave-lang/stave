@@ -2,7 +2,8 @@
 // generic, Copy-bounded, and view-bounded fns (one generic param type answered in three
 // environments), drop glue and destructors reaching references, fn values through fields,
 // auto-ref types, types only a body names, substituted fields, conditional `Copy` and `Drop`
-// impls (const arguments too), and a type whose field did not lower (unknown).
+// impls (const arguments too), a type whose field did not lower (unknown), and each row found by
+// its key.
 import bkinds;
 import dump;
 import kinds;
@@ -123,6 +124,11 @@ test fn reached_and_auto_ref_types() {
     for j in 1..bk.rows() {
         debug.assert(bk.key.as_slice()[j - 1] < bk.key.as_slice()[j], "rows sorted, each once");
     }
+    for j in 0..bk.key.len() {
+        let k = bk.key.as_slice()[j];
+        debug.assert(bk.row((k >> 32) as% u32, k as% u32) == j as% u32, "each row found by its key");
+    }
+    debug.assert(bk.row(0xffff_0000, rp) == NONE, "a pair without a row");
 }
 
 const IMPLS: &str = "struct R { fd: i32 }\nimpl Drop for R {\n    fn drop(&mut self) {}\n}\nstruct W<T: view> { v: T }\nimpl<T: Copy> Copy for W<T> {}\nstruct D<T: view> { v: T }\nimpl Drop for D<u32> {\n    fn drop(&mut self) {}\n}\nstruct Ph<T: view> { x: u32 }\nstruct CB<const N: usize> { x: u32 }\nimpl Drop for CB<3> {\n    fn drop(&mut self) {}\n}\nstruct M1 { p: *const M2 }\nstruct M2 { p: *const M1 }\nimpl Copy for M1 {}\nimpl Copy for M2 {}\nfn conc(a: W<u8>, b: W<R>, c: W<&u32>, d: D<u32>, e: D<u8>, f: Ph<R>, g: Ph<fn()>, h: CB<3>, i: CB<4>, j: M1) {}\nfn gen<T>(a: W<T>, b: D<T>, c: Ph<T>) {}\nfn gen_copy<T: Copy>(a: W<T>, b: D<T>) {}\nfn cgen<const N: usize>(a: CB<N>, b: [R; N]) {}\nfn main() {}\n";

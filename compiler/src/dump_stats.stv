@@ -29,6 +29,13 @@ pub const S_CODEGEN: usize = 9;
 pub const S_LINK: usize = 10;
 // finding, or building, the host shim of a `gpu-sm86` executable (before its `link`)
 pub const S_SHIM: usize = 11;
+// the passes between `borrowck` and `lower`, and promotion through the optimizer (proof, removal
+// of proven checks, verifier, and under `--release` the optimizer): `--timings` lines only
+pub const S_CALLGRAPH: usize = 12;
+pub const S_INHERITED: usize = 13;
+pub const S_EFFECTS: usize = 14;
+pub const S_RANKS: usize = 15;
+pub const S_OPT: usize = 16;
 
 // The stderr notes of a `stats` dump without a line stage0 writes.
 pub const NO_BORROWCK: &str = "stave: dump `stats`: no `borrowck` line: the type error state of a body is not decided\n";
@@ -48,6 +55,11 @@ fn stage_name(s: usize) -> &str {
         9 => "codegen",
         10 => "link",
         11 => "shim",
+        12 => "callgraph",
+        13 => "inherited",
+        14 => "effects",
+        15 => "ranks",
+        16 => "opt",
         _ => "?",
     };
 }
@@ -127,6 +139,14 @@ impl Stats {
     pub fn mark(&mut self, s: usize, t: &mut u64, items: u64) {
         let now = time.now_ns();
         self.add(s, now - *t, items);
+        *t = now;
+    }
+
+    // Adds a line for `s` that only `--timings` prints, of the time since `*t`, and restarts the
+    // clock at `*t`.
+    pub fn mark_timed(&mut self, s: usize, t: &mut u64, items: u64) {
+        let now = time.now_ns();
+        self.add_timed(s, now - *t, items);
         *t = now;
     }
 

@@ -1,6 +1,6 @@
 // The base passes `B` (contracts/opt-passes.md section 6) on every body of a canonical module, in
 // the contract's order: B1 slice lengths, B2 element addresses, B2' element pointers (only when
-// B2 changed the body), B3 chunk bounds, B4 repeated loop steps, B5 dead instructions. B6, the
+// B2 changed the body), B3 chunk bounds, B4 repeated values, B5 dead instructions. B6, the
 // `canon` after them, is the caller's (rule P1, P3).
 //
 // - Bodies are independent: a body's passes read only that body, the type table, and the op
@@ -28,16 +28,13 @@ import std.vec;
 
 const NONE: u32 = idx.NONE;
 
-// The blocks B4's reach search marks before it answers no.
-const REACH_LIMIT: usize = 4096;
-
 // The parts B1, B2', and B3 group.
 const PART_LEN: u8 = 0;
 const PART_PTR: u8 = 1;
 const PART_CHUNK: u8 = 2;
 
 // B4's candidate ops.
-const CANDIDATES: [u16; 16] = [term.IR_T_KW_ADD, term.IR_T_KW_SUB, term.IR_T_KW_MUL, term.IR_T_KW_NEG, term.IR_T_ADD_DOT_WRAP, term.IR_T_SUB_DOT_WRAP, term.IR_T_MUL_DOT_WRAP, term.IR_T_SHL_DOT_WRAP, term.IR_T_ADD_DOT_SAT, term.IR_T_SUB_DOT_SAT, term.IR_T_MUL_DOT_SAT, term.IR_T_KW_SHL, term.IR_T_KW_SHR, term.IR_T_KW_AND, term.IR_T_KW_OR, term.IR_T_KW_XOR];
+const CANDIDATES: [u16; 22] = [term.IR_T_KW_ADD, term.IR_T_KW_SUB, term.IR_T_KW_MUL, term.IR_T_KW_NEG, term.IR_T_ADD_DOT_WRAP, term.IR_T_SUB_DOT_WRAP, term.IR_T_MUL_DOT_WRAP, term.IR_T_SHL_DOT_WRAP, term.IR_T_ADD_DOT_SAT, term.IR_T_SUB_DOT_SAT, term.IR_T_MUL_DOT_SAT, term.IR_T_KW_SHL, term.IR_T_KW_SHR, term.IR_T_KW_AND, term.IR_T_KW_OR, term.IR_T_KW_XOR, term.IR_T_KW_EQ, term.IR_T_KW_NE, term.IR_T_KW_LT, term.IR_T_KW_LE, term.IR_T_KW_GT, term.IR_T_KW_GE];
 
 const SIGN: u64 = 0x8000_0000_0000_0000;
 
@@ -381,42 +378,17 @@ fn arg_key(m: &model.Module, f: usize, olo: usize, on: usize, j: usize) -> u64 {
     return ((8 + kind as u64) << 32) | id;
 }
 
-// B4's scope on the dominator-tree walk: per key class the result and the block that added it
-// (NONE: not in scope), the classes the open blocks added, and the reach search's marks.
+// B4's scope on the dominator-tree walk: per key class the result in scope (NONE: none), and the
+// classes the open blocks added.
 struct Scope {
     val: vec.Vec<u32>,
-    blk: vec.Vec<u32>,
     added: vec.Vec<u32>,
-    seen: vec.Vec<u32>,
-    stamp: u32,
-    work: vec.Vec<u32>,
 }
 
 impl Scope {
-    // Whether block `to` is found from the successors of block x (B4 "Reached").
-    fn reaches(&mut self, g: &cfg.Cfg, x: usize, to: u32) -> bool {
-        self.stamp = self.stamp + 1;
-        let st = self.stamp;
-        self.work.clear();
-        self.work.extend_from_slice(g.succs(x));
-        let mut marked: usize = 0;
-        while self.work.len() > 0 {
-            let top = self.work.len() - 1;
-            let y = self.work.as_slice()[top];
-            self.work.truncate(top);
-            if y == to { return true; }
-            if self.seen.as_slice()[y as usize] == st { continue; }
-            self.seen.as_mut_slice()[y as usize] = st;
-            marked = marked + 1;
-            if marked > REACH_LIMIT { return false; }
-            self.work.extend_from_slice(g.succs(y as usize));
-        }
-        return false;
-    }
-
     // The candidates of block b in order: cls[k] is local instruction k's key class (NONE: no
-    // candidate), edge[v] whether only edge arguments read value v.
-    fn visit(&mut self, m: &model.Module, g: &cfg.Cfg, e: &mut edits.Edit, b: usize, cls: &[u32], edge: &[bool]) {
+    // candidate).
+    fn visit(&mut self, m: &model.Module, e: &mut edits.Edit, b: usize, cls: &[u32]) {
         for k in e.first.as_slice()[b] as usize..e.first.as_slice()[b + 1] as usize {
             let c = cls[k] as usize;
             if cls[k] == NONE { continue; }
@@ -424,15 +396,11 @@ impl Scope {
             let p = self.val.as_slice()[c];
             if p == NONE {
                 self.val.as_mut_slice()[c] = v;
-                self.blk.as_mut_slice()[c] = b as% u32;
                 self.added.push(c as% u32);
                 continue;
             }
-            let a = self.blk.as_slice()[c];
-            if edge[v as usize] && self.reaches(g, b, a) {
-                e.remove(k);
-                e.replace(v, p);
-            }
+            e.remove(k);
+            e.replace(v, p);
         }
     }
 }
@@ -440,24 +408,8 @@ impl Scope {
 // B4: per body, the candidates' key classes, then the preorder walk of the dominator tree.
 fn repeats(m: &mut model.Module, f: usize, g: &cfg.Cfg, o: &Ops) -> bool {
     let mut e = edits.Edit.new(&*m, f);
-    let nv = e.nv as usize;
     let n = e.len();
     if g.nb == 0 { return false; }
-    let mut edge = col.filled(nv, true);
-    for k in 0..n {
-        let r = e.row.as_slice()[k] as usize;
-        let ol = m.ins_opnd_lo.as_slice()[r] as usize;
-        for x in ol..ol + m.ins_opnd_n.as_slice()[r] as usize {
-            let v = m.opnd_id.as_slice()[x] as usize;
-            if m.opnd_kind.as_slice()[x] == model.O_VALUE && v < nv { edge.as_mut_slice()[v] = false; }
-        }
-    }
-    for b in e.blo..e.blo + e.nb {
-        let x = m.blk_topnd.as_slice()[b];
-        if x == NONE || m.opnd_kind.as_slice()[x as usize] != model.O_VALUE { continue; }
-        let v = m.opnd_id.as_slice()[x as usize] as usize;
-        if v < nv { edge.as_mut_slice()[v] = false; }
-    }
     let mut ck = vec.Vec::<u32>.new();
     let mut w0 = vec.Vec::<u64>.new();
     let mut w1 = vec.Vec::<u64>.new();
@@ -467,7 +419,9 @@ fn repeats(m: &mut model.Module, f: usize, g: &cfg.Cfg, o: &Ops) -> bool {
         let t = m.ins_ty.as_slice()[r];
         let op = m.ins_op.as_slice()[r];
         let on = m.ins_opnd_n.as_slice()[r] as usize;
-        if m.ins_res.as_slice()[r] == NONE || t == NONE || !o.candidate(op) || m.types.tag_of(t) != types.TK_INT || on > 2 { continue; }
+        if m.ins_res.as_slice()[r] == NONE || t == NONE || !o.candidate(op) || on > 2 { continue; }
+        let tag = m.types.tag_of(t);
+        if tag != types.TK_INT && tag != types.TK_BOOL { continue; }
         let ol = m.ins_opnd_lo.as_slice()[r] as usize;
         ck.push(k as% u32);
         w0.push(((op as u64) << 32) | (t as u64));
@@ -480,12 +434,11 @@ fn repeats(m: &mut model.Module, f: usize, g: &cfg.Cfg, o: &Ops) -> bool {
     order = by(order, w2.as_slice());
     order = by(order, w1.as_slice());
     order = by(order, w0.as_slice());
-    // equal keys share a class; only a class of two or more with a repeat can change the body
+    // equal keys share a class; only a class of two or more can change the body
     let mut cls = col.filled(n, NONE);
     let mut ncls: u32 = 0;
     let mut useful = false;
     let mut size: usize = 0;
-    let mut rep = false;
     let os = order.as_slice();
     for j in 0..nc {
         let a = os[j] as usize;
@@ -493,16 +446,14 @@ fn repeats(m: &mut model.Module, f: usize, g: &cfg.Cfg, o: &Ops) -> bool {
         if fresh {
             ncls = ncls + 1;
             size = 0;
-            rep = false;
         }
         let k = ck.as_slice()[a] as usize;
         cls.as_mut_slice()[k] = ncls - 1;
         size = size + 1;
-        if edge.as_slice()[m.ins_res.as_slice()[e.row.as_slice()[k] as usize] as usize] { rep = true; }
-        if size >= 2 && rep { useful = true; }
+        if size >= 2 { useful = true; }
     }
     if !useful { return false; }
-    let mut sc = Scope.{ val: col.filled(ncls as usize, NONE), blk: col.filled(ncls as usize, NONE), added: vec.Vec::<u32>.new(), seen: col.filled(g.nb, 0u32), stamp: 0, work: vec.Vec::<u32>.new() };
+    let mut sc = Scope.{ val: col.filled(ncls as usize, NONE), added: vec.Vec::<u32>.new() };
     // the walk's stack: block, next child row, the length of `added` when it was entered
     let mut sb = vec.Vec::<u32>.new();
     let mut sk = vec.Vec::<u32>.new();
@@ -510,7 +461,7 @@ fn repeats(m: &mut model.Module, f: usize, g: &cfg.Cfg, o: &Ops) -> bool {
     sb.push(0);
     sk.push(g.kid_off.as_slice()[0]);
     sa.push(0);
-    sc.visit(&*m, g, &mut e, 0, cls.as_slice(), edge.as_slice());
+    sc.visit(&*m, &mut e, 0, cls.as_slice());
     while sb.len() > 0 {
         let top = sb.len() - 1;
         let b = sb.as_slice()[top] as usize;
@@ -521,7 +472,7 @@ fn repeats(m: &mut model.Module, f: usize, g: &cfg.Cfg, o: &Ops) -> bool {
             sb.push(c);
             sk.push(g.kid_off.as_slice()[c as usize]);
             sa.push(col.ids(sc.added.len()));
-            sc.visit(&*m, g, &mut e, c as usize, cls.as_slice(), edge.as_slice());
+            sc.visit(&*m, &mut e, c as usize, cls.as_slice());
             continue;
         }
         let open = sa.as_slice()[top] as usize;

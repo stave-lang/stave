@@ -51,8 +51,8 @@ test fn a_fn_without_values_has_no_frame() {
     let cx = roles.ctx(&ld.m, false, features.baseline(ld.m.target));
     match func.compile(&ld.m, &cx, 0) {
         Result.Ok(c) => {
-            // push rbp; mov rbp, rsp; jmp epilogue; leave; ret
-            debug.assert(is_code(c.code.code.as_slice(), "554889e5e900000000c9c3"), "no `sub rsp`");
+            // push rbp; mov rbp, rsp; leave; ret (the jump to the epilogue right after it dropped)
+            debug.assert(is_code(c.code.code.as_slice(), "554889e5c9c3"), "no `sub rsp`");
             debug.assert(c.stack.frame == 16 && !c.stack.traps, "the return address and the saved rbp");
             debug.assert(c.code.relocs.len() == 0 && c.code.lines.len() == 0, "no relocation, no line row");
         }
@@ -156,7 +156,7 @@ test fn a_fn_with_a_reserve_slot_probes_at_entry() {
     let mut none = roles.ctx(&ld.m, false, features.baseline(ld.m.target));
     none.reserve_slots.push(cg.NONE);
     match func.compile(&ld.m, &none, 0) {
-        Result.Ok(c) => { debug.assert(c.code.code.len() == 11, "no slot, no probe"); }
+        Result.Ok(c) => { debug.assert(c.code.code.len() == 6, "no slot, no probe"); }
         Result.Err(e) => { debug.assert(false, "it compiles"); }
     }
 }

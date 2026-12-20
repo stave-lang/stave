@@ -90,10 +90,43 @@ impl cg.Cg {
         }
         let fat = self.vmem(s)?;
         let base = self.alloc_g()?;
-        let len = self.alloc_g()?;
         cg.ck(self.a.mov_rm(asm.Size.Q, base, fat))?;
+        match self.fixed_slice_len(s) {
+            Option.Some(n) => { return Result.Ok((base, VLen.K(n))); }
+            Option.None => {}
+        }
+        let len = self.alloc_g()?;
         cg.ck(self.a.mov_rm(asm.Size.Q, len, cg.disp(fat, 8)?))?;
         return Result.Ok((base, VLen.R(len)));
+    }
+
+    // The length of the slice s when its definition fixes it: a `slice.make` with a constant
+    // length, or with the `slice.len` of such a slice.
+    fn fixed_slice_len(&mut self, s: cg.Opnd) -> Option<u64> {
+        let mut cur = s;
+        let mut depth: u32 = 0;
+        while depth < 4 && cur.kind == model.O_VALUE {
+            depth = depth + 1;
+            let i = self.def_of(cur.id);
+            if i == cg.NONE || self.op(i) != tk.IR_T_SLICE_DOT_MAKE { return Option.None; }
+            let a = self.args(i);
+            if a.n != 2 { return Option.None; }
+            let n = cg.Opnd.{ kind: self.m.opnd_kind.as_slice()[(a.lo + 1) as usize], id: self.m.opnd_id.as_slice()[(a.lo + 1) as usize] };
+            match self.int_const(n) {
+                Option.Some(k) => {
+                    if k.hi != 0 { return Option.None; }
+                    return Option.Some(k.lo);
+                }
+                Option.None => {}
+            }
+            if n.kind != model.O_VALUE { return Option.None; }
+            let j = self.def_of(n.id);
+            if j == cg.NONE || self.op(j) != tk.IR_T_SLICE_DOT_LEN { return Option.None; }
+            let aj = self.args(j);
+            if aj.n != 1 { return Option.None; }
+            cur = cg.Opnd.{ kind: self.m.opnd_kind.as_slice()[aj.lo as usize], id: self.m.opnd_id.as_slice()[aj.lo as usize] };
+        }
+        return Option.None;
     }
 
     // Traps `Bounds` when an active lane of the mask bits `bits` at index i is at or past
@@ -219,6 +252,32 @@ impl cg.Cg {
             return self.vput(rv, x, sh.size);
         }
         let d = self.def_mem(rv)?;
+        let wide = sh.wide();
+        let done = self.a.new_label();
+        if !wide || self.fx.avx2 {
+            // An active lane passed the bounds check, so its page is mapped: a whole-vector
+            // load that stays in that page cannot fault, and the lanes' sign masks zero the
+            // inactive ones. An empty mask loads nothing.
+            let lzero = self.a.new_label();
+            let lslow = self.a.new_label();
+            self.a.test_rr(asm.Size.D, bits, bits);
+            cg.ck(self.a.jcc(asm.Cond.E, lzero))?;
+            cg.ck(self.a.lea(asm.Size.Q, cg.S0, mem))?;
+            cg.ck(self.a.alu_ri(inst.AluOp.And, asm.Size.D, cg.S0, 4095))?;
+            cg.ck(self.a.alu_ri(inst.AluOp.Cmp, asm.Size.D, cg.S0, (4096 - sh.size) as i64))?;
+            cg.ck(self.a.jcc(asm.Cond.A, lslow))?;
+            self.vzero(cg.xs1())?;
+            self.vb(simd.by_w(sh.w, simd.PCMPGT), wide, cg.xs1(), x)?;
+            self.vload(cg.xs0(), mem, sh.size)?;
+            self.vb(vex_ops.VBin.Pand, wide, cg.xs0(), cg.xs1())?;
+            self.vstore(d, cg.xs0(), sh.size)?;
+            cg.ck(self.a.jmp(done))?;
+            cg.ck(self.a.bind(lzero))?;
+            self.zero_mem(d, sh.size)?;
+            cg.ck(self.a.jmp(done))?;
+            cg.ck(self.a.bind(lslow))?;
+        }
+        // lane by lane (a load that crosses a page)
         self.zero_mem(d, sh.size)?;
         for k in 0..sh.n {
             let skip = self.a.new_label();
@@ -228,7 +287,7 @@ impl cg.Cg {
             cg.ck(self.a.mov_mr(simd.size_of(sh.w), simd.lane(d, k, sh.w)?, cg.S0))?;
             cg.ck(self.a.bind(skip))?;
         }
-        return Result.Ok(());
+        return cg.ck(self.a.bind(done));
     }
 
     // Active lanes only: the memory of inactive lanes is not touched. Without a masked store
@@ -309,6 +368,80 @@ impl cg.Cg {
         return Result.Ok(());
     }
 
+    // Whether `vindex_check_x` checks index lanes of shape ish against `len`: no 256-bit
+    // integer ops without `avx2`, and no unsigned 64-bit max.
+    fn vindex_vector(&self, ish: simd.Sh, len: VLen) -> bool {
+        if ish.size > 16 && !self.fx.avx2 { return false; }
+        if ish.w < 8 { return true; }
+        return match len {
+            VLen.K(n) => (n & (n -% 1)) == 0,
+            VLen.R(_) => false,
+        };
+    }
+
+    // Traps `Bounds` unless every index lane of xi (shape ish, zero above its bytes) is below
+    // `len`: the verdict and the trap of the lane-by-lane check, in one test. Clobbers
+    // `cg.xs0()`, `cg.xs1()`, `cg.S0`, `cg.S1`; xi is kept.
+    fn vindex_check_x(&mut self, xi: asm.Xmm, ish: simd.Sh, len: VLen) -> Result<(), cg.Fault> {
+        let wide = ish.size > 16;
+        let bits = (8 * ish.w) as u64;
+        let lane_max = if bits == 64 then 0xffff_ffff_ffff_ffffu64 else (1u64 << bits) - 1;
+        match len {
+            VLen.K(n) => {
+                if n > lane_max { return Result.Ok(()); }
+                if n == 0 { return self.trap_now(cg.PK_BOUNDS); }
+                if (n & (n - 1)) == 0 {
+                    // below 2^k: no lane has a bit from k up
+                    let m = self.vsplat_mem(wide, ish.w, lane_max & ~(n - 1))?;
+                    self.vptest_m(wide, xi, m, cg.xs1())?;
+                    return self.jtrap(asm.Cond.Ne, cg.PK_BOUNDS);
+                }
+                self.vsplat(cg.xs1(), wide, ish.w, n - 1)?;
+            }
+            VLen.R(l) => {
+                // every lane of xs1 = len - 1, at most the lane maximum; length 0 traps
+                self.a.mov_rr(asm.Size.Q, cg.S0, l);
+                cg.ck(self.a.alu_ri(inst.AluOp.Sub, asm.Size.Q, cg.S0, 1))?;
+                self.jtrap(asm.Cond.B, cg.PK_BOUNDS)?;
+                cg.ck(self.a.mov_ri(asm.Size.Q, cg.S1, lane_max as% i64))?;
+                self.a.alu_rr(inst.AluOp.Cmp, asm.Size.Q, cg.S0, cg.S1);
+                cg.ck(self.a.cmov(asm.Cond.A, asm.Size.Q, cg.S0, asm.Rm.R(cg.S1)))?;
+                self.vmovd_xg(asm.Size.D, cg.xs1(), cg.S0)?;
+                self.vbroadcast(ish.w, wide, cg.xs1())?;
+            }
+        }
+        // a lane is at most xs1 iff the unsigned max of the two is xs1
+        let maxu = if ish.w == 1 then vex_ops.VBin.Pmaxub else if ish.w == 2 then vex_ops.VBin.Pmaxuw else vex_ops.VBin.Pmaxud;
+        if self.vex() {
+            self.vb3(maxu, wide, cg.xs0(), xi, cg.xs1())?;
+        } else {
+            self.vmov(wide, cg.xs0(), xi)?;
+            self.vb(maxu, wide, cg.xs0(), cg.xs1())?;
+        }
+        self.vb(vex_ops.VBin.Pxor, wide, cg.xs0(), cg.xs1())?;
+        self.vptest(wide, cg.xs0(), cg.xs0())?;
+        return self.jtrap(asm.Cond.Ne, cg.PK_BOUNDS);
+    }
+
+    // The bounds check of the index vector idx (shape ish, its bytes at mi) against `len`.
+    // Clobbers `cg.xs0()`, `cg.xs1()`, `cg.S0`, `cg.S1`.
+    fn vindex_check_any(&mut self, mi: asm.Mem, ish: simd.Sh, len: VLen) -> Result<(), cg.Fault> {
+        if !self.vindex_vector(ish, len) { return self.vindex_check(mi, ish, len); }
+        let xc = self.alloc_x()?;
+        self.vload(xc, mi, ish.size)?;
+        return self.vindex_check_x(xc, ish, len);
+    }
+
+    // A register the gather may overwrite holding the index vector idx (shape ish), zero above
+    // its bytes.
+    fn vindex_reg(&mut self, idx: cg.Opnd, ish: simd.Sh) -> Result<asm.Xmm, cg.Fault> {
+        if ish.size >= 16 { return self.vget(idx, ish.size); }
+        let mi = self.vmem(idx)?;
+        let x = self.alloc_x()?;
+        self.vload(x, mi, ish.size)?;
+        return Result.Ok(x);
+    }
+
     // `cg.xs0()` = the mask of a gather into a vector of shape sh: all ones in its lanes.
     fn vgather_mask(&mut self, sh: simd.Sh) -> Result<(), cg.Fault> {
         self.vones(sh.wide(), cg.xs0())?;
@@ -332,7 +465,7 @@ impl cg.Cg {
     // The instruction sign-extends its index lanes: 32-bit ones serve only where no index can
     // reach 2^31 (narrower index lanes, or a constant length up to 2^31); other indices are
     // zero-extended to 64 bits.
-    fn vgather_packed(&mut self, sh: simd.Sh, ish: simd.Sh, mi: asm.Mem, base: asm.Gpr, len: VLen, rv: u32) -> Result<(), cg.Fault> {
+    fn vgather_packed(&mut self, sh: simd.Sh, ish: simd.Sh, idx: cg.Opnd, base: asm.Gpr, len: VLen, rv: u32) -> Result<(), cg.Fault> {
         let mut short = ish.w < 4;
         if !short && ish.w == 4 {
             match len {
@@ -342,13 +475,17 @@ impl cg.Cg {
         }
         // eight 32-bit lanes through 64-bit indices: two gathers of four
         let split = !short && sh.n > 4;
-        let xi = self.alloc_x()?;
+        let vcheck = self.vindex_vector(ish, len);
+        if !vcheck {
+            let mi = self.vmem(idx)?;
+            self.vindex_check(mi, ish, len)?;
+        }
+        // only narrower index lanes are widened in place
+        let xi = if short && ish.w == 4 && ish.size >= 16 then self.vread(idx, ish.size)? else self.vindex_reg(idx, ish)?;
         let x = self.alloc_x()?;
         let mut x2 = cg.xs0();
         if split { x2 = self.alloc_x()?; }
-        let d = self.def_mem(rv)?;
-        self.vindex_check(mi, ish, len)?;
-        self.vload(xi, mi, ish.size)?;
+        if vcheck { self.vindex_check_x(xi, ish, len)?; }
         let wide = sh.wide();
         if short {
             let yi = sh.w == 4 && wide;
@@ -374,17 +511,20 @@ impl cg.Cg {
             let op = if sh.w == 4 then vex_ops.VGather.Pgatherqd else vex_ops.VGather.Pgatherqq;
             self.vgather(op, x, base, xi, sh.w, wide, yi)?;
         }
-        return self.vstore(d, x, sh.size);
+        return self.vput(rv, x, sh.size);
     }
 
     pub fn v_gather(&mut self, s: cg.Opnd, idx: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
         let sh = self.vshape(rt)?;
         let ish = self.voshape(idx)?;
+        if self.fx.avx2 && sh.w >= 4 {
+            let (base, len) = self.vbase(s)?;
+            return self.vgather_packed(sh, ish, idx, base, len, rv);
+        }
         let mi = self.vmem(idx)?;
         let (base, len) = self.vbase(s)?;
-        if self.fx.avx2 && sh.w >= 4 { return self.vgather_packed(sh, ish, mi, base, len, rv); }
         let d = self.def_mem(rv)?;
-        self.vindex_check(mi, ish, len)?;
+        self.vindex_check_any(mi, ish, len)?;
         for j in 0..sh.n {
             self.sized_load(cg.S0, simd.lane(mi, j, ish.w)?, ish.w as% u8, false)?;
             self.sized_load(cg.S1, asm.Mem.index(base, cg.S0, simd.scale_of(sh.w), 0), sh.w as% u8, false)?;
@@ -401,7 +541,7 @@ impl cg.Cg {
         let mi = self.vmem(idx)?;
         let mv = self.vmem(v)?;
         let (base, len) = self.vbase(s)?;
-        self.vindex_check(mi, ish, len)?;
+        self.vindex_check_any(mi, ish, len)?;
         for j in 0..sh.n {
             self.sized_load(cg.S0, simd.lane(mi, j, ish.w)?, ish.w as% u8, false)?;
             self.sized_load(cg.S1, simd.lane(mv, j, sh.w)?, sh.w as% u8, false)?;

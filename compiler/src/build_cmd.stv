@@ -44,6 +44,7 @@ import generated.version;
 import gpu_borrow;
 import gpu_reach;
 import gpu_space;
+import gpu_types;
 import gpu_uniform;
 import harness;
 import holds;
@@ -1112,11 +1113,13 @@ fn lower_and_emit(
     let mut fn_nodes = lw_stack.collect_fn_nodes(&lo, &module, cg);
     let run_opt = (cli.is_build && !cli.emit) || cli.tests || cli.wants(D_OPT);
     let mut half_hint = vec.Vec::<u8>.new();
+    let t_opt = time.now_ns();
     let rc = ir_build.promote_and_opt(&cli.root, &mut module, &mut fn_nodes, cli.release, run_opt, ir_cmd.full_pass, cli.wants(D_LIR), lir_out, cli.wants(D_IR), ir_out, cli.wants(D_OPT), opt_out, if cli.is_build && !cli.emit then Option.Some(&mut half_hint) else Option.None, ir_err);
     if rc != fmt_cmd.EXIT_OK {
         *ir_err_code = rc;
         return;
     }
+    stats.add_timed(dump_stats.S_OPT, time.now_ns() - t_opt, module.fns() as u64);
     if !cli.is_build && !cli.tests { return; }
     let is_wasm = bytes.is_wasm_target(target_row);
     let is_gpu = bytes.is_gpu_target(target_row);
@@ -1561,6 +1564,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     diag_names.names(&mut d, &rows, &md, &ds, &nm, set);
     stats.mark(dump_stats.S_RESOLVE, &mut clock, dump_stats.fns(&ds));
     let mut sg = sigs.build(fl, &md, &ds, &nm, set, &toks, &cut, &tree, &res);
+    sg.gpu.gt.used = gpu_types.used_in(&sg.gpu.gt, &md, &ds, bytes.is_gpu_target(target_row));
     let past = holds.holds_itself(&mut d, &mut sg, &ds, &md, &nm, &lx, set, &toks, &cut, &tree);
     let over = past != holds.OVER_NONE;
     if !over {
@@ -1763,6 +1767,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             }
             let (fx, rec_short, lone_short) = recursion.check_all_except(&mut d, &cg, &sg, &ds, &md, &nm, &lx, set, &toks, kr.in_device.as_slice());
             rec_fx = fx;
+            stats.mark_timed(dump_stats.S_CALLGRAPH, &mut clock, cg.nodes() as u64);
             // stage0 may report a recursion error this run does not word
             if rec_short {
                 short.add("recursion", mem.str_bytes(recursion.REFUSAL));
@@ -1771,6 +1776,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             let mut bk_opt: Option<bkinds.BKinds> = Option.Some(bk);
             let base = sigs.baseline(target.name.as_bytes());
             let inh_short = inherited.check(&mut d, &mut bk_opt, &cg, &mut sg, &ds, fl, &md, &nm, &lx, set, &toks, &cut, &tree, c, &st, &cp, &m, x86, target_row, base);
+            stats.mark_timed(dump_stats.S_INHERITED, &mut clock, cg.nodes() as u64);
             let pre_main = d.order(ft.rank.as_slice());
             if cli.is_build && !d.has_errors(pre_main.as_slice()) { emit_no_main(&mut d, fl, &md, &ds, &sg, &nm, is_wasm); }
             let so_far = d.order(ft.rank.as_slice());
@@ -1811,6 +1817,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
                     lir_stage = string.String.from_str(fx_stage);
                     lir_msg = msg_fx;
                 }
+                stats.mark_timed(dump_stats.S_EFFECTS, &mut clock, cg.nodes() as u64);
             }
             let after_fx = d.order(ft.rank.as_slice());
             let mut rank_lost = ranks.LOST_NONE;
@@ -1824,6 +1831,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
                         }
                     }
                 }
+                stats.mark_timed(dump_stats.S_RANKS, &mut clock, cg.nodes() as u64);
             }
             let after_ranks = d.order(ft.rank.as_slice());
             // a lock-rank diagnostic left out for a note at a site not known, or every one

@@ -7,6 +7,7 @@
 // and terminator; with none of those, every intrinsic is one the header's target builds. A fault
 // is reported at the line it is about: an instruction's, a block's
 // terminator (the entry params: the block header), a fn's header, a `type` or `static` line.
+import baudit;
 import bytes;
 import cfg;
 import errs;
@@ -26,6 +27,7 @@ import generated.ir_text_terminals;
 import generated.known_items;
 import std.idx;
 import std.mem;
+import std.thread;
 import std.vec;
 
 // The `pclmul` and `pmull` bits of `features`: a fn with `clmul` / `clmul_hi` needs one of them,
@@ -180,11 +182,52 @@ pub fn verify(ld: &mut read.Loaded) {
         er.add(errs.K_VERIFY, me.line.as_slice()[k], 0, me.msg.row(k));
     }
     // every fn
-    for f in 0..m.fns() {
-        if er.full() { break; }
-        v.func(m, f, er, ld.fn_line.as_slice(), ld.blk_line.as_slice(), ld.blk_tline.as_slice(), ld.ins_line.as_slice());
+    let ln_f = ld.fn_line.as_slice();
+    let ln_b = ld.blk_line.as_slice();
+    let ln_t = ld.blk_tline.as_slice();
+    let ln_i = ld.ins_line.as_slice();
+    let nf = m.fns();
+    if nf < baudit.MIN_PAR_FNS {
+        for f in 0..nf {
+            if er.full() { break; }
+            v.func(m, f, er, ln_f, ln_b, ln_t, ln_i);
+        }
+    } else {
+        let cuts = baudit.fn_runs(m, thread.workers() * VERIFY_RUNS_PER_WORKER);
+        let cs = cuts.as_slice();
+        let mut runs = vec.Vec::<VerifyRun>.with_capacity(cs.len() - 1);
+        for k in 0..cs.len() - 1 {
+            runs.push(VerifyRun.{ lo: cs[k], hi: cs[k + 1], v: v.fork(), er: errs.Errs.new() });
+        }
+        thread.par_for_mut(runs.as_mut_slice(), fn(_k: usize, r: &mut VerifyRun) {
+            for f in r.lo..r.hi {
+                if r.er.full() { break; }
+                r.v.func(m, f, &mut r.er, ln_f, ln_b, ln_t, ln_i);
+            }
+        });
+        for k in 0..runs.len() {
+            let re = &runs.as_slice()[k].er;
+            for x in 0..re.len() {
+                er.add(re.kind.as_slice()[x], re.line.as_slice()[x], re.col.as_slice()[x], re.msg.row(x));
+            }
+        }
     }
-    if er.len() == 0 { v.target(m, er, ld.ins_line.as_slice()); }
+    if er.len() == 0 { v.target(m, er, ln_i); }
+}
+
+// The runs of fns per worker `verify` splits a module into: each run copies the verifier's
+// tables.
+const VERIFY_RUNS_PER_WORKER: usize = 2;
+
+// The fns `lo..hi` of one module, their verifier, and their faults. The faults are those one
+// thread checking every fn in order keeps: `V.func` reads only the module and the verifier's
+// tables, a fault of a fn does not depend on the faults before it, and `Errs.add` drops every
+// fault past `errs.MAX` when the runs are appended in order.
+struct VerifyRun {
+    lo: usize,
+    hi: usize,
+    v: V,
+    er: errs.Errs,
 }
 
 // The first type that is a component of itself or nests deeper than `MAX_DEPTH` (true), or
@@ -339,6 +382,27 @@ fn lanes(m: &model.Module, ty_line: &[u32], me: &mut errs.Errs) {
 }
 
 impl V {
+    // A verifier with the tables of self and its own scratch rows.
+    fn fork(&self) -> V {
+        return V.{
+            sh: vec.Vec::<u32>.from_slice(self.sh.as_slice()),
+            lay: vtypes.Layouts.{ size: vec.Vec::<u64>.from_slice(self.lay.size.as_slice()), aln: vec.Vec::<u64>.from_slice(self.lay.aln.as_slice()), err: vec.Vec::<u8>.from_slice(self.lay.err.as_slice()) },
+            kt: known.Table.new(),
+            kn_req: self.kn_req,
+            kn_ens: self.kn_ens,
+            ity_off: vec.Vec::<u32>.from_slice(self.ity_off.as_slice()),
+            ity: vec.Vec::<u8>.from_slice(self.ity.as_slice()),
+            msg: vec.Vec::<u8>.new(),
+            tmp: vec.Vec::<u32>.new(),
+            tmp2: vec.Vec::<u32>.new(),
+            case_seen: umap.Map.new(),
+            vlo: 0,
+            clo: 0,
+            blo: 0,
+            f: 0,
+        };
+    }
+
     // The part that needs the header's target: every `intrinsic.<name>` is built for its arch
     // (`ARCH_BOTH` for CPU targets `x86-64` and `AArch64` only, and `ARCH_X86`, `ARCH_A64`, or
     // `ARCH_PTX` for that arch alone), and every carry-less multiply has the arch's feature.

@@ -10,8 +10,13 @@
 //   loop and one out of it) rotated: the header moves after the loop's last block when that
 //   block branches back to it. The header then comes after blocks it dominates, so a value it
 //   defines and another block reads must stay in a register for its whole life: a loop is left
-//   as it is when one such value fails `in_register`, or when a block between the header and the
-//   loop's end has params (their registers would cost a copy per iteration).
+//   as it is when one such value fails `in_register`, when the header's target in the loop has
+//   params, or when the loop holds another loop's header. Target params would put that edge's
+//   copies on a taken branch back into the loop: a copy and a jump per iteration (copies on the
+//   other edges run as often in either order: an edge between blocks of the loop stays as it is,
+//   and the exit runs once per loop). An outer loop's test runs once per pass of its inner loops,
+//   but its header's values would hold registers across them: a backend that finds one without
+//   a register drops every rotation of the fn, the inner loops' with it.
 //
 // The control flow (`Edges`): per reachable block the targets of its terminator in order (`then`,
 // `else`; the cases, then the default), one per edge, a target outside the body none; per block
@@ -502,16 +507,22 @@ pub fn rotated_order(m: &model.Module, f: usize, in_register: &[bool]) -> vec.Ve
     }
     // `stamp[x] == k + 1`: block x is in loop k
     let mut stamp = col.filled(nb, 0u32);
+    let mut heads = col.filled(nb, false);
+    for k in 0..loops.hdr.len() {
+        heads.as_mut_slice()[loops.hdr.as_slice()[k] as usize] = true;
+    }
     let mut outside = vec.Vec::<bool>.new();
     let mut have_outside = false;
     for k in 0..loops.hdr.len() {
         let id = k as% u32 + 1;
         let row = loops.blocks.row(k);
+        let h = loops.hdr.as_slice()[k] as usize;
+        let mut outer = false;
         for j in 0..row.len() {
             stamp.as_mut_slice()[row[j] as usize] = id;
+            if row[j] as usize != h && heads.as_slice()[row[j] as usize] { outer = true; }
         }
-        let h = loops.hdr.as_slice()[k] as usize;
-        if h == 0 { continue; }
+        if h == 0 || outer { continue; }
         if m.blk_tkind.as_slice()[bd.blo + h] != model.TM_CBR { continue; }
         let (tl, _) = bd.targets(m, h);
         let t = m.tgt_blk.as_slice()[tl] as usize;
@@ -530,12 +541,9 @@ pub fn rotated_order(m: &model.Module, f: usize, in_register: &[bool]) -> vec.Ve
         if m.blk_tkind.as_slice()[bd.blo + last] != model.TM_BR { continue; }
         let (ll, _) = bd.targets(m, last);
         if m.tgt_blk.as_slice()[ll] as usize != h { continue; }
-        let mut with_params = false;
-        for q in p + 1..end {
-            let (_, pn) = bd.params(m, ord.as_slice()[q] as usize);
-            if pn > 0 { with_params = true; }
-        }
-        if with_params { continue; }
+        // `tin != ein`: one target is in the loop, and so below nb
+        let (_, inner_pn) = bd.params(m, if tin then t else e);
+        if inner_pn > 0 { continue; }
         if !have_outside {
             outside = used_outside_def(m, &bd);
             have_outside = true;

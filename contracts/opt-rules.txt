@@ -34,15 +34,49 @@
 # it, `x - x` is in no allocation, `mul` and `shl` give one word). No rule can change what is
 # exposed: an op that only computes exposes nothing (M20), which is also why a dead one may go.
 #
-# If-conversion: the optimizer may turn a value `if` (a diamond that joins one value) whose two
-# arms are pure (no store, no call with an effect) and trap-free into a `select`, by a per-target
-# cost rule (a rule family here, with an integer cost limit). The value is the same either way,
-# so only timing can tell; whether a given `if` becomes a `select` is not promised. Never the
-# reverse, and this is promised: no rule rewrites a `select`, user-written or produced, into a
-# branch, so a written `select` stays branch-free. An `if` with an arm that can trap, store, or
-# call a fn with an effect stays a branch.
+# If-conversion (opt-passes.md C3b): the optimizer turns a value `if` (a diamond or a triangle
+# that joins values) whose arms are pure (removable: no store, no load, no call, no trap, no
+# element access the bounds audit reads) into `select`s on int, `bool`, `char`, and thin
+# pointer joins, within the IF_ARM, IF_PLAIN, and IF_SELECT limits. An op may stay in an arm,
+# trapping or not, when it accumulates: `x op y` passed where the other edge passes x, with op
+# one of add sub mul or xor (any form) becomes `x op (select c y e)`, e the identity of op,
+# which traps exactly when the arm's op did. The value is the same either way, so only timing can tell;
+# whether a given `if` becomes a `select` is not promised. Never the reverse, and this is
+# promised: no rule rewrites a `select`, user-written or produced, into a branch, so a written
+# `select` stays branch-free. An `if` with an arm that can trap otherwise, store, or call a fn
+# with an effect stays a branch.
 
 (add.wrap x (const 0))       => x
 (mul.wrap x (const pow2 k))  => (shl.wrap x (const k))
 (sub.wrap x x)               => (const 0)
 (and x (const all_ones))     => x
+
+# C2 identities (opt-passes.md C2 "Identities"), on an int or `bool` result type; each is
+# trap-free on every input, so the trapping forms may go. `ones` is the type's all-ones value.
+(add x (const 0))            => x
+(sub x (const 0))            => x
+(xor x (const 0))            => x
+(or x (const 0))             => x
+(or x (const all_ones))      => (const all_ones)
+(shl x (const 0))            => x
+(shr x (const 0))            => x
+(mul x (const 1))            => x
+(mul x (const 0))            => (const 0)
+(div x (const 1))            => x
+(and x (const 0))            => (const 0)
+(select c x x)               => x
+
+# C2 negated compares and the C3 swap (opt-passes.md C2, C3); `lt le gt ge` only on operands
+# that are no floats (a NaN makes `lt` and `ge` both false).
+(not (eq a b))               => (ne a b)
+(not (ne a b))               => (eq a b)
+(not (lt a b))               => (ge a b)
+(not (le a b))               => (gt a b)
+(not (gt a b))               => (le a b)
+(not (ge a b))               => (lt a b)
+(cbr (not c) t f)            => (cbr c f t)
+
+# C2 floats (opt-passes.md C2 "Floats") are folds of constants, not rules of this file: each
+# computes the IEEE result in the operands' format and is refused when that result is a NaN.
+(select c (const 1) (const 0)) => (cast c)    # an int result; `bool`: c
+(select c (const 0) (const 1)) => (not c)     # a `bool` result

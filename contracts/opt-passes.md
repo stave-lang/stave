@@ -85,6 +85,10 @@ phase module and the output may hold one.
 | `SLOT_CALLEE` | `limits.slot_callee` | 64 | largest closed slot bytes `SB` of an inlined callee |
 | `SLOT_CALLER` | `limits.slot_caller` | 1024 | most slot bytes one caller gains in a round |
 | `ROUNDS` | `limits.rounds` | 1 | rounds of rule P1 (`stage1 ir opt --limit NAME=N` overrides a limit for one run) |
+| `IF_ARM` | `limits.if_arm` | 3 | the most weight of moved instructions of an arm that accumulates (C3b) |
+| `IF_PLAIN` | `limits.if_plain` | 0 | the most weight of moved instructions of an arm that does not (C3b) |
+| `IF_SELECT` | `limits.if_select` | 1 | the most plain selects of one if-conversion (C3b) |
+| `CHEAP` | `limits.cheap` | 2 | a candidate with `SB(g) = 0` and `S(g) <= W_CALL + CHEAP` is accepted whatever the budget (D4) |
 | `w(term)` | `term.*` | `cbr` 1, `switch` 2, `br` `ret` `unreachable` 0 | terminator weights |
 | `w(op)`, `removable`, `fold` | `[[op]]` | per op | instruction weight; rules C2, C6, B5 |
 | inlined known items | `inline` column of `known.toml` | `SetUserSite` (`runtime.panic.set_user_site`) | rule F8 |
@@ -99,8 +103,8 @@ root and the constant `addr.field` steps up to it, at most `DEPTH - 1` = 7 of th
 with more has no reload.
 
 A limit override `NAME=N` (`stage1 ir opt --limit`, a golden's `limits` file) names a key of
-`[limits]` (`threshold`, `loop_scale`, `cap`, `call_saved`, `slot_callee`, `slot_caller`,
-`rounds`) and gives a decimal integer `N` without sign. The ranges: `threshold`, `cap`,
+`[limits]` other than `if_arm`, `if_plain`, `if_select`, and `cheap`, which only the table sets (`threshold`,
+`loop_scale`, `cap`, `call_saved`, `slot_callee`, `slot_caller`, `rounds`) and gives a decimal integer `N` without sign. The ranges: `threshold`, `cap`,
 `slot_callee`, `slot_caller` `N >= 0`; `call_saved` `0 <= N <= w(call)` (K3); `loop_scale`,
 `rounds` `N >= 1`. An unknown `NAME` or an `N` outside its range is an error, never replaced by the
 table's value.
@@ -213,11 +217,13 @@ the audit refuses: its call stays.
 **D3. Order.** Candidates sort by the key `(S(g), b, k)` ascending. The key is total: `(b, k)`
 names one instruction of `f`. [A.]
 
-**D4. Budget cut.** For the j-th candidate in that order let `a_j = max(S(g_j) - W_CALL, 0)` and
-`z_j = SB(g_j)`. Candidate j is accepted iff `a_1 + .. + a_j <= max(CAP - size0(f), 0)` and
-`z_1 + .. + z_j <= SLOT_CALLER`. Both sums grow with j, so `A(f)` is a prefix of the sorted list:
-every candidate after the first one not accepted is not accepted, whatever its own `a_j` and
-`z_j`. [A: a prefix of a sorted list.]
+**D4. Budget cut.** A candidate is *cheap* when `SB(g) = 0` and `S(g) <= W_CALL + CHEAP`: it is
+accepted, and counts in no sum below. A call costs about `W_CALL` whatever the caller's size, so
+a cheap copy adds at most `CHEAP` to it. For the j-th of the other candidates in that order let
+`a_j = max(S(g_j) - W_CALL, 0)` and `z_j = SB(g_j)`. Candidate j is accepted iff `a_1 + .. + a_j
+<= max(CAP - size0(f), 0)` and `z_1 + .. + z_j <= SLOT_CALLER`. Both sums grow with j, so the
+accepted ones are a prefix of that list: every candidate after the first one not accepted is not
+accepted, whatever its own `a_j` and `z_j`. [A: the cheap ones and a prefix of a sorted list.]
 
 **D5. Schedule.** Fns decide by level, ascending; all fns of one level may decide at once. A
 callee that passes F8 is not `cyclic`, so it lies in another component and, `G` having an edge
@@ -276,16 +282,32 @@ X2-X7 fix every block's place and every instruction's place; the numbering of `F
 body; fns are independent. Every block of the body is reachable at the start of a round (X keeps
 reachability, C4 restores it).
 
-**C0. Rounds.** One clean-up round is C1, C2, C3, C4, C5, C6 in this order, each run to its own
-normal form or fixpoint. Rounds repeat until a round changes nothing. Every change lowers
-`edges + blocks + instructions + block params + cbr and switch terminators` and none raises it,
-so the loop ends. [N: iterating a function to its fixpoint is a function.]
+**C0. Rounds.** One clean-up round is C1, C1b, C2, C3, C3b, C4, C5, C6 in this order, each run to
+its own normal form or fixpoint, C3b once. Rounds repeat until a round changes nothing. Every
+change lowers, in lexicographic order, `(cbr and switch terminators, edges + blocks + instructions
++ block params, selects, cbr terminators whose condition is a not's result)` and none raises it,
+so the loop ends: C3b removes a `cbr` and adds no terminator. [N: iterating a function to its
+fixpoint is a function.]
 
 **C1. Single-edge params.** Every block other than `b0` with exactly one incoming edge loses its
 params: each is replaced everywhere by that edge's argument at its position, and the edge's
 arguments are dropped. All such blocks at once; when an argument is itself a replaced param, the
 replacement is followed to its end (no chain is a cycle: a cycle of single-edge blocks is not
 reachable). [N: one simultaneous substitution.]
+
+**C1b. Params with one argument.** Then, until no param qualifies: a param `p` of a block `X`
+other than `b0` with two or more incoming edges, whose arguments at `p`'s position on all of them
+(followed through the replacements so far), those that are `p` itself left out, are one operand
+`a`, is replaced everywhere by `a`, and deleted with the argument at its position on every edge
+into `X`; the other params keep their order. `a` dominates `X`: every edge into `X` from a block
+that `X` does not dominate passes `a`, and an edge from a block that `X` dominates passes `a` or
+`p`, so every path from `b0` to `X` passes `a`'s definition, and `p` is `a` on every execution.
+In the loop `b1(%1: t0, %2: t0)` entered by `br b1(0, 5)` and continued by `br b1(%7, %2)`, `%2`
+is replaced by 5 and `b1` keeps `(%1: t0)`; C2 then folds `add.wrap t0 %2 8993` and the compare
+that reads it, and C3, C4 delete the loop body when the compare was its test (section 10.12).
+[N: replacing a param only makes two operands one, so a param that qualifies keeps qualifying
+until it is replaced, and the set of replaced params and their operands is the same in every
+order.]
 
 **C2. Constant folding.** An instruction whose op's `fold` is `int`, whose operands are all int
 constants, and whose result below is defined, is deleted, and every use of its result reads the
@@ -321,18 +343,115 @@ type, `bool`, or `char`; `bits` is R's width, 64 for `int s|u size` on every cur
   gives it a type); the verifier admits one only in -2^63 ..= 2^64 - 1, and for `cast` only one
   that R holds.
 
-This is checked-ir.md "Ops" applied to constants; stave-ir `arith` computes the same. Floats,
-vectors, masks, aggregates, `mul.wide`, `cast.round`, `cast.try`, and `check.bounds` never fold
-to a constant.
-[N: a fold never turns a constant back into a value, and a forwarded `get` reads an operand of a
-`make` that C2 never deletes, so the set of folded instructions is the least set closed under
-"every operand is a constant or a folded result"; the order of folds cannot change it.]
+This is checked-ir.md "Ops" applied to constants; stave-ir `arith` computes the same.
+
+*Floats.* An instruction whose op's `fold` is `num` also folds when its operands are `f32` or
+`f64` constants (by their IEEE bits) as below, and every use of its result reads the result
+constant. Each result is the IEEE one, rounded to nearest even in the operands' format (an `f32`
+op is computed in `f32`, never in `f64` and then narrowed), and is never folded when it is a NaN:
+the NaN bits a target makes are not fixed (checked-ir.md "Ops"), so a NaN stays an instruction.
+
+- `add sub mul div` of two constants of the result's format; `neg` (the sign bit flipped) and
+  `abs` (cleared) of one; `min max` of two, -0.0 below +0.0, none of them a NaN.
+- `eq ne lt le gt ge` of two constants of one format, result `bool`: IEEE, -0.0 equal to +0.0,
+  with a NaN operand only `ne` true.
+- `cast` of an `f32` constant to `f64` (exact); `cast.round` of an `f64` constant to `f32`
+  (nearest even), of an `f32` constant to `f64`, or of a constant to its own format (its bits);
+  `cast` and `cast.round` of an int constant to `f32` or `f64` (the nearest float, ties to even;
+  `cast` takes only one that converts exactly, so it never rounds).
+- `cast.sat` of an `f32` or `f64` constant to an int type: NaN is 0, any other value truncated
+  toward zero and clamped to the type's range (checked-ir.md "Casts").
+
+A float op never traps, so I1 holds. Vectors, masks, aggregates, `f16` and `bf16`, `rem` of
+floats, `mul.wide`, `cast.try`, and `check.bounds` never fold to a constant.
+
+*Identities.* An instruction with two operands, one of them an int constant `k` and the other
+any operand `x`, whose result type R is an int type or `bool`, is deleted when a row below names
+its op and the pair, and every use of its result reads `x` (column *x*) or `k` (column *k*).
+`ones` is R's all-ones value: -1 when R is signed, 2^bits - 1 when it is unsigned, 1 for `bool`.
+
+| Op | *x* | *k* |
+|---|---|---|
+| `add add.wrap add.sat xor` | `x 0`, `0 x` | |
+| `or` | `x 0`, `0 x` | `x ones`, `ones x` |
+| `sub sub.wrap sub.sat shl shr shl.wrap rotl rotr` | `x 0` | |
+| `mul mul.wrap mul.sat` | `x 1`, `1 x` | `x 0`, `0 x` |
+| `div` | `x 1` | |
+| `and` | `x ones`, `ones x` | `x 0`, `0 x` |
+
+None of them traps: `x + 0`, `x - 0`, `x * 1`, `x * 0`, `x / 1`, and a shift by 0 are in R's
+range for every `x`, so I1 holds. A `select c x y` whose `x` and `y` are the same operand is
+deleted and its result reads `x`; a `select c 1 0` of result type `bool` reads `c`. In place, a
+`select c 1 0` of an int result type R becomes `cast R c`, and a `select c 0 1` of result type
+`bool` becomes `not c`. `slice.ptr` and `slice.len` of a `slice.make` are not
+forwarded: the post-opt bounds audit ties a guard to a slice through its `slice.len`.
+[N: a fold never turns a constant back into a value, a forwarded `get` reads an operand of a
+`make` that C2 never deletes, and an identity
+reads an operand of its own instruction, whose value is the instruction's on every input, so the
+set of folded instructions is the least set closed under "every operand is a constant or a
+folded result, or a row above names the op and its operands"; the order of folds cannot change
+it, and an instruction that several rules fold gets one value.]
+
+*Negated compares.* Then, on the body the folds left: a `not x` whose `x` is the result of a
+compare `eq ne lt le gt ge` that no other operand reads (an instruction's, a terminator's, or an
+edge argument's, counted over the live blocks) is deleted, the compare's op becomes its inverse,
+and every use of the `not`'s result reads `x`. The inverse of `eq` is `ne` and of `ne` is `eq` on
+any operands; of `lt` `ge`, `ge` `lt`, `le` `gt`, `gt` `le` when neither operand is a float (a
+float constant, or a value of a float type): with a NaN operand `lt` and `ge` are both false, so
+`not (a < b)` is not `a >= b`, and the IR has no unordered compare. [N: pointwise; each compare
+has one reader.]
 
 **C3. Branch folding.** `cbr k T F` with an int constant `k` becomes `br T` when `k = 1`, `br F`
 when `k = 0`. `switch k ..` with an int constant `k` becomes `br` of the first case whose value is
 `k`, else of the default. `cbr c X(a1..) X(b1..)` whose two targets name one block with the same
-operands, position by position, becomes `br X(a1..)`. Targets keep their arguments. [N:
-pointwise; a `br` is not rewritten again.]
+operands, position by position, becomes `br X(a1..)`. Targets keep their arguments. Before
+those, a `cbr c T F` whose `c` is the result of a `not x` becomes `cbr x F T`, again while its
+condition is a `not`'s result. [N: pointwise; a `br` is not rewritten again, and a chain of
+`not`s ends at a value no `not` defines.]
+
+**C3b. If-conversion.** Then, per block `H` in stored order whose terminator is `cbr c T(..)
+F(..)` with `c` a value: an *arm* is a target block other than `b0` and `H` with one incoming
+edge (that one), no params, and a `br` terminator. `H` converts when the edge it takes when `c`
+is 1 reaches a block `J` directly or through an arm, and the other edge reaches the same `J`
+directly or through an arm, `J` other than `b0` and `H` (a diamond: two arms; a triangle: one; no
+arm: `cbr c J(a..) J(b..)`), and:
+
+- every instruction of an arm is *accumulating*, `r = op x y` with `op` one of `add add.wrap
+  add.sat or xor mul mul.wrap mul.sat` (`x` either operand) or `sub sub.wrap sub.sat` (`x`
+  operand 0), an int result type, and `r` read by nothing but the argument at one position `j`
+  of the arm's `br`, where the other edge passes `x` (the same operand), the first such of the
+  arm for `j`; or else *moved*: removable by K2, no intrinsic, and none of `addr.elem get set
+  slice.ptr slice.len`, the accesses the post-opt bounds audit ties to their guards;
+- the moved instructions of an arm weigh (K1) at most `IF_ARM` when the arm holds an
+  accumulating op, else at most `IF_PLAIN`;
+- per position `j` of `J`'s params, with `a` the argument on `T`'s side and `b` on `F`'s: `a` and
+  `b` are the same operand, or one is an accumulating `r` as above, or else *plain*; some
+  position is not the first kind, at most `IF_SELECT` are plain, and the params at the positions
+  of the last two kinds have an int, `bool`, `char`, or thin pointer type;
+- no param at a position of the last two kinds is an *index source*: a value a live `addr.elem`,
+  `get`, or `set` reads, or one a live `cast add sub add.wrap sub.wrap` reads whose result is an
+  index source, or an argument an edge passes to a block param that is an index source. [N: the
+  post-opt bounds audit proves an index that is a join's param from each edge into the join; a
+  select has no edges.]
+
+Then `H` keeps its instructions, takes the moved instructions of `T`'s arm and then of `F`'s in
+their order, and then, per position `j` not of the first kind, in order: when plain, `%s = select
+t c a b` (`t` the param's type, no site); or, when `a` is `T`'s accumulating `r = op x y`, `%s = select t c y e`
+followed by the op itself on `(x, %s)` in its operand order (its result, type, and site kept);
+when `b` is `F`'s, `%s = select t c e y` and the op. `e` is the int constant with `x op e = x`: 1
+for the three `mul`s, else 0. `H` ends `br J(..)` with, per position, the operand both edges
+passed, the select's result, or the op's. The arms are deleted.
+
+Nothing moved traps or touches memory, so it may run on either path; an accumulating op traps
+exactly when it did, as `x op e` never traps and is `x`; the moved instructions keep their
+order, and all of them run before the op, which could trap only where it ran before. A `select`
+is never turned back into a branch (opt-rules.txt "If-conversion"). [A: a fixed sequential
+procedure in stored order; a conversion deletes arms and removes a `cbr`, and a later block of
+the order reads the edge counts and uses of the round's start, which only ever overcount, so
+it converts less, never wrongly. The limits follow the x86-64 lowering: a `select` there is a
+`cmov` after its condition is set, which pays for itself where the branch is hard to predict,
+as in a loop that counts or sums under a data-dependent test; moving instructions out of an
+arm that does not accumulate makes every path run them.]
 
 **C4. Unreachable blocks.** Blocks not reachable from `b0` are deleted with their instructions and
 edges; the others keep their order. A reachable block uses no value of a deleted one: a
@@ -387,23 +506,18 @@ type table when the module lacks them. [N: pointwise.]
 **B3. Chunk bounds.** B1 with the parts `%v = sub.sat t n k`, `n` a value and `k` an int constant,
 grouped by `(n, t, k)`.
 
-**B4. Repeated loop steps.** A *candidate* is an instruction whose op is one of `add sub mul neg
-add.wrap sub.wrap mul.wrap shl.wrap add.sat sub.sat mul.sat shl shr and or xor`, whose result type
-is an int type, and which has at most two operands. Its *key* is `(op, result type, operands)`,
-an int constant compared by value, a value by identity, any other operand as the same operand
-(section 0). A candidate is a *repeat* when every use of its result, in B4's input, is an edge
-argument. The walk visits the dominator tree of the body in preorder from `b0`, a block's
-children in ascending block number, and keeps a scope: the keys added by the blocks on the
-current path. At each candidate `i` of the visited block `x`, in order: if its key is in scope
-with result `p` added by block `a`, and `i` is a repeat, and `a` is reached from `x` (below), `i`
-is deleted and its result replaced by `p`; if its key is in scope otherwise, nothing happens; if
-its key is not in scope, it enters the scope with `i`'s result and block `x`. *Reached*: a search
-starts with the successors of `x` on a stack (targets in terminator order: `then`, `else`; the
-cases in order, then the default; one entry per edge), pops the last entry `y`, answers yes when
-`y = a`, skips `y` when already marked, else marks it, answers no once more than 4096 blocks are
-marked, and pushes `y`'s successors the same way; an empty stack answers no. [A: among equal keys
-in scope the survivor is the first in dominator preorder and instruction order; the search is a
-fixed sequential procedure on one body.]
+**B4. Repeated values.** A *candidate* is an instruction whose op is one of `add sub mul neg
+add.wrap sub.wrap mul.wrap shl.wrap add.sat sub.sat mul.sat shl shr and or xor eq ne lt le gt
+ge`, whose result type is an int type or `bool`, and which has at most two operands. Its *key* is
+`(op, result type, operands)`, an int constant compared by value, a value by identity (as in
+B4's input), any other operand as the same operand (section 0). The walk visits the dominator
+tree of the body in preorder from `b0`, a block's children in ascending block number, and keeps a
+scope: the keys added by the blocks on the current path. At each candidate `i` of the visited
+block `x`, in order: if its key is in scope with result `p`, `i` is deleted and its result
+replaced by `p`; else it enters the scope with `i`'s result. The instruction that added `p`
+dominates `i` and ran on the same operands; it computed the same result, or trapped first, so
+`i` never traps. [A: among equal keys in scope the survivor is the first in dominator preorder
+and instruction order; a fixed sequential procedure on one body.]
 
 **B5. Dead instructions.** The live values are the least set that holds: every operand of an
 instruction that is not removable (K2); every operand of every terminator (condition, scrutinee,
@@ -738,7 +852,8 @@ b9(%8: t0):
 }
 ```
 
-Clean-up of `main`, round 1: C1 nothing (`b3`, `b6`, `b9` have two edges); C2 folds `mul 5 3` =
+Clean-up of `main`, round 1: C1 nothing (`b3`, `b6`, `b9` have two edges), C1b nothing (each
+edge pair passes two operands); C2 folds `mul 5 3` =
 15, `add 5 1` = 6, `mul 7 3` = 21, `add 7 1` = 8; C3 makes `b0` `br b1()`, `b3` `br b5()`, `b6`
 `br b8()`; C4 deletes `b2`, `b4`, `b7`; C5 merges `b1` into `b0`, `b5` into `b3`, `b8` into `b6`,
 leaving `b0: br b3(15)`, `b3(%2): %4 = add t0 %2 1 !2; br b6(%4)`, `b6(%5): br b9(8)`,
@@ -1364,8 +1479,7 @@ operand gets `slice.ptr` of the new type `ptr const t0` (`%0` is a shared slice)
 its one part is at depth 1, so it moves to the same place as `%4` and goes before it (an earlier
 step's insertion). B3: `%5`,
 `%6` form one group and move to directly after `%4`; `%6` reads `%5`. B4: in `b2`, `%16` has the
-key of `%14`, only branch arguments read it, and the search from `b2` pops `b1`, `b3`, then `b2`:
-it reads `%14`. B5 deletes `%15` and `%3`. Output, whole:
+key of `%14`, which dominates it: it reads `%14`. B5 deletes `%15` and `%3`. Output, whole:
 
 ```
 stave.ir 4 "x86_64-linux-v2" release opt
@@ -1432,7 +1546,8 @@ b0(%0: t1, %1: t1):
 }
 ```
 
-Output (`B4` keeps both `add.wrap`: an instruction, not a branch argument, reads each):
+Output (B4: the second `add.wrap` of the parts has the key of the first, which dominates it, and
+reads it):
 
 ```
 fn @0 main.f(t1, t1) -> t0 {
@@ -1441,11 +1556,10 @@ b0(%0: t1, %1: t1):
   %3 = slice.len t0 %0
   %4 = slice.len t0 %1
   %5 = add.wrap t0 %4 %3
-  %6 = add.wrap t0 %4 %3
-  %7 = add.wrap t0 %5 %6
-  store () %2 %7
-  %8 = load t0 %2
-  ret %8
+  %6 = add.wrap t0 %5 %5
+  store () %2 %6
+  %7 = load t0 %2
+  ret %7
 }
 ```
 
@@ -1504,6 +1618,280 @@ site @2 b0 0 @1 9 budget
 site @2 b0 1 @0 8 inline
 site @2 b0 2 @0 8 inline
 ```
+
+### 10.11 Identities (C2)
+
+`t0` is `int u 64`. In one sweep `%1` reads `%0` (`x 0` of `add`), `%2` reads `%1`, so `%0`
+(`1 x` of `mul`), `%3` reads `%0` (`x ones`, `ones` = 2^64 - 1), `%4` reads the constant `0`
+(`x 0` of `mul`, column *k*), and `%6 = add t0 0 %5` then reads `%5`. `sub t0 0 %3` stays: `0 x`
+is no row of `sub`, and it traps for every `%0` above 0.
+
+```
+fn @0 m.f(t0) -> t0 {
+b0(%0: t0):
+  %1 = add t0 %0 0
+  %2 = mul t0 1 %1
+  %3 = and t0 %2 18446744073709551615
+  %4 = mul t0 %3 0
+  %5 = sub t0 0 %3
+  %6 = add t0 %4 %5
+  ret %6
+}
+```
+
+After `C*` (one round changes the body):
+
+```
+fn @0 m.f(t0) -> t0 {
+b0(%0: t0):
+  %1 = sub t0 0 %0
+  ret %1
+}
+```
+
+### 10.12 A param with one argument besides itself (C1b)
+
+`t0` is `int u 64`, `t1` `bool`. `b1`'s `%2` gets 5 from `b0` and itself from `b3`.
+
+```
+fn @0 m.g(t0) -> t0 {
+b0(%0: t0):
+  br b1(0, 5, %0)
+b1(%1: t0, %2: t0, %3: t0):
+  %4 = lt t1 %1 4
+  cbr %4 b2() b4(%3)
+b2():
+  %5 = add.wrap t0 %2 8993
+  %6 = lt t1 %5 %2
+  cbr %6 b3() b4(%3)
+b3():
+  %7 = add t0 %1 1
+  %8 = mul.wrap t0 %3 31
+  br b1(%7, %2, %8)
+b4(%9: t0):
+  ret %9
+}
+```
+
+Round 1: C1 nothing (`b1` and `b4` have two edges); C1b replaces `%2` by 5 and `%9` by `%3`
+(both edges into `b4` pass `%3`) and drops them with their arguments; C2 folds `%5` = 8998 and
+`%6 = lt t1 8998 5` = 0; C3 makes `b2` `br b4()`; C4 deletes `b3`, the only block besides `b0`
+with an edge into `b1`. Round 2: C1 replaces `%1` by 0 and `%3` by `%0`; C2 folds `lt t1 0 4` = 1;
+C3 makes `b1` `br b2()`; C5 merges `b1`, `b2`, `b4` into `b0`, which ends `ret %0`. Round 3
+changes nothing. After `C*`:
+
+```
+fn @0 m.g(t0) -> t0 {
+b0(%0: t0):
+  ret %0
+}
+```
+
+### 10.13 Negated compares and branches (C2, C3)
+
+`t0` is `int u 64`, `t1` `float 64`, `t2` `bool`. In `f` the `le` has one reader, the `not`: C2
+makes it `gt` and the `cbr` reads it. In `g` the `lt` has two readers, so its `not` stays for C3,
+which makes the `cbr` test `%2` with its targets swapped; C6 then deletes the `not`. In `h` the
+float `lt` keeps its `not`; the float `eq` becomes `ne`.
+
+```
+fn @0 m.f(t0, t0) -> t0 {
+b0(%0: t0, %1: t0):
+  %2 = le t2 %0 %1
+  %3 = not t2 %2
+  cbr %3 b1() b2()
+b1():
+  ret 1
+b2():
+  ret 2
+}
+fn @1 m.g(t0, t0) -> t0 {
+b0(%0: t0, %1: t0):
+  %2 = lt t2 %0 %1
+  %3 = not t2 %2
+  %4 = select t0 %2 5 6
+  cbr %3 b1() b2()
+b1():
+  ret %4
+b2():
+  ret 2
+}
+fn @2 m.h(t1, t1) -> t2 {
+b0(%0: t1, %1: t1):
+  %2 = lt t2 %0 %1
+  %3 = not t2 %2
+  %4 = eq t2 %0 %1
+  %5 = not t2 %4
+  %6 = and t2 %3 %5
+  ret %6
+}
+```
+
+After `C*` (one round changes each body):
+
+```
+fn @0 m.f(t0, t0) -> t0 {
+b0(%0: t0, %1: t0):
+  %2 = gt t2 %0 %1
+  cbr %2 b1() b2()
+b1():
+  ret 1
+b2():
+  ret 2
+}
+fn @1 m.g(t0, t0) -> t0 {
+b0(%0: t0, %1: t0):
+  %2 = lt t2 %0 %1
+  %3 = select t0 %2 5 6
+  cbr %2 b2() b1()
+b1():
+  ret %3
+b2():
+  ret 2
+}
+fn @2 m.h(t1, t1) -> t2 {
+b0(%0: t1, %1: t1):
+  %2 = lt t2 %0 %1
+  %3 = not t2 %2
+  %4 = ne t2 %0 %1
+  %5 = and t2 %3 %4
+  ret %5
+}
+```
+
+### 10.14 Floats (C2)
+
+`t0` is `float 32`, `t1` `float 64`, `t2` `int s 8`, `t3` `bool`. `%1` rounds in `f32`: 1 +
+2^-24 is a tie between 1.0 and its successor, and goes to the even 1.0 (`0x3f800000`). `%2` of
+`-0.0` and `+0.0` is `-0.0`. `%3` is +inf. `%4` is a NaN and stays. `%5` clamps -1000.0 to -128,
+`%6` sends a NaN to 0. `%7` compares a NaN: false. `%8` is the tie 2^24 + 1 between 2^24 and
+2^24 + 2, rounded to the even 2^24.
+
+```
+fn @0 m.f(t1) -> t1 {
+b0(%0: t1):
+  %1 = add t0 0x3f800000 0x33800000
+  %2 = min t1 0x8000000000000000 0x0000000000000000
+  %3 = div t1 0x3ff0000000000000 0x0000000000000000
+  %4 = div t1 0x0000000000000000 0x0000000000000000
+  %5 = cast.sat t2 0xc08f400000000000
+  %6 = cast.sat t2 0x7ff8000000000000
+  %7 = lt t3 0x7ff8000000000000 0x3ff0000000000000
+  %8 = cast.round t0 16777217
+  %9 = cast t1 %1
+  %10 = cast t1 %8
+  %11 = add t1 %9 %10
+  %12 = add t1 %11 %2
+  %13 = select t1 %7 %4 %12
+  %14 = cast t1 %5
+  %15 = add t1 %13 %14
+  %16 = add t1 %15 %3
+  %17 = add t1 %16 %0
+  ret %17
+}
+```
+
+C2 folds every float op on constants in one sweep: `%9` = 1.0, `%10` = 2^24, `%11` = 16777217.0,
+`%12` the same (`+ -0.0`), the `select` on false reads `%12`, `%14 = cast t1 -128` = -128.0,
+`%15` = 16777089.0, `%16` = +inf; `%4` stays (its result is a NaN) and goes in C6 with `%6`,
+both unread. `canon` keeps one type, `float 64`, now `t0`:
+
+```
+fn @0 m.f(t0) -> t0 {
+b0(%0: t0):
+  %1 = add t0 0x7ff0000000000000 %0
+  ret %1
+}
+```
+
+### 10.15 If-conversion (C3b)
+
+`t0` is `int u 64`, `t1` `bool`. `pick` is a diamond with empty arms; `count`'s inner `cbr` is a
+triangle whose arm adds 1 to the counter `%3` that the other edge passes unchanged; `sum`'s arm
+on the `else` side moves a `mul.wrap` and subtracts.
+
+```
+fn @0 m.pick(t1, t0) -> t0 {
+b0(%0: t1, %1: t0):
+  cbr %0 b1() b2()
+b1():
+  br b3(%1)
+b2():
+  br b3(9297)
+b3(%2: t0):
+  %3 = or t0 9791 %2
+  ret %3
+}
+fn @1 m.count(t0, t0) -> t0 {
+b0(%0: t0, %1: t0):
+  br b1(0, 0)
+b1(%2: t0, %3: t0):
+  %4 = lt t1 %2 %0
+  cbr %4 b2() b3()
+b2():
+  %5 = and t0 %2 %1
+  %6 = eq t1 %5 0
+  cbr %6 b4() b5(%3)
+b3():
+  ret %3
+b4():
+  %7 = add t0 %3 1
+  br b5(%7)
+b5(%8: t0):
+  %9 = add.wrap t0 %2 1
+  br b1(%9, %8)
+}
+fn @2 m.sum(t0, t1, t0) -> t0 {
+b0(%0: t0, %1: t1, %2: t0):
+  cbr %1 b2(%2) b1()
+b1():
+  %3 = mul.wrap t0 %0 3
+  %4 = sub t0 %2 %3
+  br b2(%4)
+b2(%5: t0):
+  ret %5
+}
+```
+
+Round 1, C3b: `pick`'s `b0` gets `%s = select t0 %0 %1 9297` and ends `br b3(%s)`; `count`'s
+`b2` gets `%s = select t0 %6 1 0`, then `%7 = add t0 %3 %s`, and ends `br b5(%7)`: when `%6` is 0
+the add is `%3 + 0`, which cannot overflow; `sum`'s `b0` gets the `mul.wrap`, `%s = select t0 %1
+0 %3`, and `%4 = sub t0 %2 %s`. Round 2: C1 drops the joins' params, C2 makes `select t0 %6 1 0`
+`cast t0 %6`, C5 merges each join into the block that branched. After `C*`:
+
+```
+fn @0 m.pick(t1, t0) -> t0 {
+b0(%0: t1, %1: t0):
+  %2 = select t0 %0 %1 9297
+  %3 = or t0 9791 %2
+  ret %3
+}
+fn @1 m.count(t0, t0) -> t0 {
+b0(%0: t0, %1: t0):
+  br b1(0, 0)
+b1(%2: t0, %3: t0):
+  %4 = lt t1 %2 %0
+  cbr %4 b2() b3()
+b2():
+  %5 = and t0 %2 %1
+  %6 = eq t1 %5 0
+  %7 = cast t0 %6
+  %8 = add t0 %3 %7
+  %9 = add.wrap t0 %2 1
+  br b1(%9, %8)
+b3():
+  ret %3
+}
+fn @2 m.sum(t0, t1, t0) -> t0 {
+b0(%0: t0, %1: t1, %2: t0):
+  %3 = mul.wrap t0 %0 3
+  %4 = select t0 %1 0 %3
+  %5 = sub t0 %2 %4
+  ret %5
+}
+```
+
+The loop test of `count` stays a branch: its `else` edge leaves the loop for a `ret`.
 
 ## 11. Memory passes (planned)
 

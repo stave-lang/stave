@@ -94,3 +94,19 @@ test fn many_keys() {
         debug.assert(h.probe(i * 4096 + 1) == idx.NONE, "off-by-one keys are absent");
     }
 }
+
+// A long run of one key among distinct ones (the placeholder hash of rows without text): every
+// id of the run in order, by probe_after from each of them and from ids of other keys.
+test fn long_run_of_one_key() {
+    let mut ks = vec.Vec::<u64>.new();
+    for i in 0..3000u64 {
+        ks.push(if i % 3 == 0 then 0u64 else i * 7919);
+    }
+    let h = hindex.HashIndex.build(ks.as_slice());
+    let mut probes = vec.Vec::<u64>.new();
+    probes.push(0);
+    for i in 0..200u64 { probes.push(i * 7919); }
+    check(ks.as_slice(), probes.as_slice(), "a run of zeros");
+    debug.assert(h.probe_after(0, 1) == 3 && h.probe_after(0, 2999) == idx.NONE && h.probe_after(0, 2997) == idx.NONE, "after ids of other keys");
+    debug.assert(h.probe_after(7919, 0) == 1 && h.probe_after(7919, 1) == idx.NONE, "a distinct key after a zero");
+}

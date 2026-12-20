@@ -15,6 +15,8 @@ import prims.col;
 import prims.perm;
 import prims.sort;
 import std.idx;
+import std.mem;
+import std.thread;
 import std.vec;
 import witness;
 
@@ -911,16 +913,53 @@ pub fn analyze_func(m: &model.Module, f: usize, cl: &witness.Claims, bad: &mut b
     return run_func(m, f, cl, pids.req_fail, pids.ens_fail, &mut ca, true, bad);
 }
 
+// The proofs and the unguarded accesses of the fns `lo..hi` of one module.
+struct ProveRun {
+    lo: usize,
+    hi: usize,
+    out: vec.Vec<Proved>,
+    bad: baudit.Unguardeds,
+}
+
+// The proofs and the rows are in fn order whatever the thread count: each run of fns is
+// analyzed on its own (the callee cache only memoizes) and the runs are appended in order.
 pub fn analyze_module(m: &model.Module) -> (vec.Vec<Proved>, baudit.Unguardeds) {
     let kt = known.Table.new();
     let pids = known.panic_ids(&kt);
-    let cl = bsummary.claims_from_module(m, pids.req_fail, pids.ens_fail);
-    let mut ca = bfacts.cache_new();
+    let kr = pids.req_fail;
+    let ke = pids.ens_fail;
+    let cl = bsummary.claims_from_module(m, kr, ke);
     let mut out = vec.Vec::<Proved>.new();
     let mut bad = baudit.unguardeds_new();
-    for f in 0..m.fns() {
-        let (ok, p) = run_func(m, f, &cl, pids.req_fail, pids.ens_fail, &mut ca, true, &mut bad);
-        if ok { out.push(p); }
+    let nf = m.fns();
+    if nf < baudit.MIN_PAR_FNS {
+        analyze_fns(m, &cl, kr, ke, 0, nf, &mut out, &mut bad);
+        return (out, bad);
+    }
+    let cuts = baudit.fn_runs(m, thread.workers() * baudit.RUNS_PER_WORKER);
+    let cs = cuts.as_slice();
+    let mut runs = vec.Vec::<ProveRun>.with_capacity(cs.len() - 1);
+    for k in 0..cs.len() - 1 {
+        runs.push(ProveRun.{ lo: cs[k], hi: cs[k + 1], out: vec.Vec::<Proved>.new(), bad: baudit.unguardeds_new() });
+    }
+    let clr = &cl;
+    thread.par_for_mut(runs.as_mut_slice(), fn(_k: usize, r: &mut ProveRun) {
+        analyze_fns(m, clr, kr, ke, r.lo, r.hi, &mut r.out, &mut r.bad);
+    });
+    for k in 0..runs.len() {
+        let r = &mut runs.as_mut_slice()[k];
+        for i in 0..r.out.len() {
+            out.push(mem.replace(&mut r.out.as_mut_slice()[i], empty_proved(0)));
+        }
+        baudit.append_unguardeds(&mut bad, &r.bad);
     }
     return (out, bad);
+}
+
+fn analyze_fns(m: &model.Module, cl: &witness.Claims, kr: u32, ke: u32, lo: usize, hi: usize, out: &mut vec.Vec<Proved>, bad: &mut baudit.Unguardeds) {
+    let mut ca = bfacts.cache_new();
+    for f in lo..hi {
+        let (ok, p) = run_func(m, f, cl, kr, ke, &mut ca, true, bad);
+        if ok { out.push(p); }
+    }
 }
