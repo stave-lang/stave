@@ -192,17 +192,14 @@ fn partial_from(lo: &lw.Lower) -> SubLower {
     return empty_result(SUB_UNSUPPORTED, lw.U_FORM, NONE, mem.str_bytes("partial lowering"));
 }
 
-// Whether `NK_FN` node `fn_n` in `cg` has a checked source body eligible to be lowered as a root.
+// `node_has_body_for` on x86-64 (`x86`) or AArch64.
 pub fn node_has_body(cg: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, tc: &tc_rows.Typeck, fn_n: u32, x86: bool) -> bool {
-    return node_has_body_in(cg, sg, ds, tree, tc, fn_n, x86, 0, false);
+    return node_has_body_for(cg, sg, ds, tree, tc, fn_n, if x86 then 0u32 else 3u32);
 }
 
-// `node_has_body` for target row `target` (`ir.bytes.TARGETS`).
+// Whether `NK_FN` node `fn_n` in `cg` has a checked source body eligible to be lowered as a root
+// for target row `target` (`ir.bytes.TARGETS`).
 pub fn node_has_body_for(cg: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, tc: &tc_rows.Typeck, fn_n: u32, target: u32) -> bool {
-    return node_has_body_in(cg, sg, ds, tree, tc, fn_n, target < 3, target, true);
-}
-
-fn node_has_body_in(cg: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, tc: &tc_rows.Typeck, fn_n: u32, x86: bool, target: u32, has_target: bool) -> bool {
     let d = cg.decl.as_slice()[fn_n as usize] as usize;
     if d >= ds.decls() { return false; }
     let dk = ds.kind.as_slice()[d];
@@ -213,7 +210,7 @@ fn node_has_body_in(cg: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, tree
     if it == NONE || ds.node.as_slice()[d] == NONE || !tree.ok(it as usize) { return false; }
     let bfl = tc.fx.body.as_slice()[d];
     if (bfl & tc_facts.B_CHECKED) == 0 || (bfl & tc_facts.B_ERROR) != 0 { return false; }
-    return if has_target then typeck.is_body_for(sg, ds, tree, d, target) else typeck.is_body(sg, ds, tree, d, x86);
+    return typeck.is_body_for(sg, ds, tree, d, target);
 }
 
 fn build_fn_nodes(lo: &lw.Lower, m: &model.Module, cg: &callgraph.Graph) -> ragged.Ragged<u32> {
@@ -418,7 +415,7 @@ pub fn lower_nodes(lo: &mut lw.Lower, module: &mut model.Module, cg: &callgraph.
         for i in 0..nodes.len() {
             let fn_n = cg_ext.fn_of(cg, nodes[i]);
             if fn_n == NONE { continue; }
-            if !node_has_body(cg, sg, ds, tree, tc, fn_n, x86) { continue; }
+            if !node_has_body_for(cg, sg, ds, tree, tc, fn_n, target) { continue; }
             let d = cg.decl.as_slice()[fn_n as usize];
             let _ = lo.inst_job(d, cg.args(fn_n), NONE);
         }
@@ -476,7 +473,7 @@ pub fn lower_nodes(lo: &mut lw.Lower, module: &mut model.Module, cg: &callgraph.
         let uk = cg.kind.as_slice()[u];
         if uk == callgraph.NK_GLUE || uk == callgraph.NK_TABLE { continue; }
         if uk == callgraph.NK_FN {
-            if !node_has_body(cg, sg, ds, tree, tc, u as% u32, x86) { continue; }
+            if !node_has_body_for(cg, sg, ds, tree, tc, u as% u32, target) { continue; }
             return empty_result(SUB_INTERNAL, 0, NONE, mem.str_bytes("no lowered function for requested node"));
         }
         let p = cg.up.as_slice()[u] as usize;
