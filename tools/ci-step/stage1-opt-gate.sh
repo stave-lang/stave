@@ -24,7 +24,8 @@
 # (default 120). Prints the instruction totals (body lines that are not terminators) before and
 # after, and the inlined rows of the `inline` dump.
 #
-# Times (no threshold): the normal stage1 (built by stage0), stage0's `--release` build of stage1,
+# Times (no threshold; only with STAVE_OPT_TIMES=1, as nothing is judged and it costs six builds
+# of the compiler): the normal stage1 (built by stage0), stage0's `--release` build of stage1,
 # and stage1-fast, each on `build --dump=tokens,items,ast` of the stage1 sources, best of three.
 #   STAVE_GOLDEN=off|write|check|measure  check (default) hashes the compiled ELFs into the
 #     manifest dir as opt/elf.sha (golden-lib.sh; non-off modes skip stage0 and AArch64 targets,
@@ -58,7 +59,7 @@ if [ "$STAVE_GOLDEN" != off ] && [ -n "${STAVE_STAGE1_BIN:-}" ]; then
 fi
 FAST="$OUT/stave-fast"
 LIMIT="${STAVE_OPT_GATE_LIMIT:-120}"
-JOBS="${STAVE_OPT_GATE_JOBS:-6}"
+JOBS="${STAVE_OPT_GATE_JOBS:-${STAVE_JOBS:-$(nproc)}}"
 CONF="$ROOT/tests/conformance"
 export STAVE_STD_DIR="$ROOT"
 
@@ -370,6 +371,14 @@ if [ "$STAVE_GOLDEN" != off ]; then
 fi
 
 # Times.
+if [ "${STAVE_OPT_TIMES:-}" != 1 ]; then
+  if [ "$fail" != 0 ]; then
+    echo "stage1-opt-gate: FAILED" >&2
+    exit 1
+  fi
+  echo "stage1-opt-gate: ok (STAVE_OPT_TIMES=1 adds the build times)"
+  exit 0
+fi
 SRCS="$ROOT/compiler"
 best() {
   b=""
