@@ -59,6 +59,12 @@ pub fn forget<T>(x: T) {
     unsafe("p came from alloc with this size and alignment; its bytes are discarded, never read or dropped") { alloc.free(p as *mut u8, size, al); }
 }
 
+// The bytes of the block the global allocator gives a request of size bytes at alignment (a
+// power of two): its size class, or size in whole pages past the classes; 0 for size 0.
+pub fn usable_size(size: usize, alignment: usize) -> usize {
+    return alloc.usable_size(size, alignment);
+}
+
 // A non-null, aligned pointer for empty buffers; never dereferenced.
 pub fn dangling<T: view>() -> *mut T {
     return type_align::<T>() as *mut T;

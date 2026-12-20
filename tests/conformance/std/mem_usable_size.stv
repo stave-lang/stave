@@ -1,0 +1,79 @@
+//~ STDOUT mem_usable_size.stdout
+//~ EXIT 0
+// runtime.alloc's size classes. `mem.usable_size` of every size up to 32 KiB, at every alignment
+// 1..4096, is the class the rule picks, computed here by its definition: the smallest class >=
+// size whose block alignment min(lowbit(class), 4096) covers the alignment. Past 32 KiB it is
+// the size in whole pages. `Vec` growth, which reallocates between classes and on to large blocks,
+// keeps the elements and their alignment.
+import std.io;
+import std.mem;
+import std.vec;
+
+const CLASS: [usize; 23] = [
+    16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144,
+    8192, 12288, 16384, 24576, 32768,
+];
+
+fn lowbit(x: usize) -> usize {
+    return x & ((~x) +% 1);
+}
+
+// The class size the rule gives (0: none, a large block).
+fn class_size(size: usize, alignment: usize) -> usize {
+    if alignment > 4096 { return 0; }
+    for c in 0usize..23 {
+        let a = lowbit(CLASS[c]);
+        let blk = if a < 4096 then a else 4096;
+        if CLASS[c] >= size && blk >= alignment { return CLASS[c]; }
+    }
+    return 0;
+}
+
+fn check_classes() {
+    let mut bad: u64 = 0;
+    let mut n: u64 = 0;
+    for k in 0usize..13 {
+        let al = 1usize << k;
+        for size in 1usize..32769 {
+            let want = class_size(size, al);
+            let got = mem.usable_size(size, al);
+            if want != 0 && got != want { bad = bad + 1; }
+            if want == 0 && (got < size || got % 4096 != 0) { bad = bad + 1; }
+            n = n + 1;
+        }
+    }
+    io.print(f"classes: {n} requests, {bad} wrong\n");
+    let mut large_bad: u64 = 0;
+    let large: [usize; 4] = [32769, 40000, 65536, 1000000];
+    for i in 0usize..4 {
+        let s = large[i];
+        let u = mem.usable_size(s, 8);
+        if u < s || u % 4096 != 0 || u - s >= 65536 { large_bad = large_bad + 1; }
+    }
+    let zero = mem.usable_size(0, 8);
+    io.print(f"large: {large_bad} wrong, size 0: {zero}\n");
+}
+
+fn check_alignment() {
+    let mut bad: u64 = 0;
+    let mut v1 = vec.Vec::<u8>.new();
+    let mut v8 = vec.Vec::<u64>.new();
+    let mut v16 = vec.Vec::<u64x2>.new();
+    for i in 0usize..5000 {
+        v1.push((i & 255) as% u8);
+        v8.push(i as u64);
+        v16.push(u64x2.splat(i as u64));
+        if (mem.slice_ptr(v8.as_slice()) as usize) % 8 != 0 { bad = bad + 1; }
+        if (mem.slice_ptr(v16.as_slice()) as usize) % 16 != 0 { bad = bad + 1; }
+    }
+    for i in 0usize..5000 {
+        if v1[i] != (i & 255) as% u8 || v8[i] != i as u64 || v16[i].extract::<1>() != i as u64 { bad = bad + 1; }
+    }
+    io.print(f"growth: {bad} wrong\n");
+}
+
+fn main() -> i32 {
+    check_classes();
+    check_alignment();
+    return 0;
+}

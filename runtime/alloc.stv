@@ -5,6 +5,7 @@
 //   try_realloc(p, old_size, alignment, new_size)      null on failure, p then left as it was
 //   free(p, size, alignment)                           size and alignment as passed to alloc/realloc
 // Derived, never replaced: alloc and realloc, the same calls with an `OutOfMemory` panic on null.
+// usable_size(size, alignment): the bytes of the block such a request gets (std.mem, tests).
 // `alignment` is a power of two. size 0 returns `alignment` itself as a dangling, aligned, non-null
 // pointer that is never dereferenced; freeing it is a no-op. The caller passes the size back
 // (sized deallocation), so blocks carry no header.
@@ -22,10 +23,13 @@
 // A size whose page rounding overflows usize is OutOfMemory too, never an Overflow panic.
 //
 // Threads: small allocations and frees first hit the calling thread's local bin cache in
-// `state.Block` (`tls_bins`, `tls_counts`, guarded by `use_tls_cache` and `state.tls_ready`)
-// without taking `state.alloc_lock`. An empty local bin takes `alloc_lock` once to pop one block
-// and refill a bounded batch of already-carved blocks; a full local bin flushes half its blocks
-// back under `alloc_lock`, and spawned threads drain all remaining cached blocks before exit.
+// `state.Block` (`tls_bins`, `tls_counts`) without taking `state.alloc_lock`. The block's
+// `use_tls_cache` alone gates it: runtime.start (main) and runtime.thread (every other thread)
+// install the block as the thread pointer before the thread runs any code that allocates, and
+// flush_thread_cache clears the flag before the thread exits. An empty local bin takes
+// `alloc_lock` once to pop one block and refill a bounded batch of already-carved blocks; a full
+// local bin flushes half its blocks back under `alloc_lock`, and spawned threads drain all
+// remaining cached blocks before exit.
 // The shared lists, the arena, and the mapped-byte counters are guarded by one futex lock
 // (`state.alloc_lock`, runtime.atomic), held only inside small_alloc's refill, small_free's flush/
 // fallback, flush_thread_cache, add_large, and sub_large (never across a call that locks again).
@@ -34,6 +38,12 @@ import runtime.os;
 import runtime.state;
 import runtime.panic;
 import runtime.atomic;
+
+extern "stave-intrinsic" {
+    // The one byte copy (contracts/intrinsics.md "Untyped copy"): std.slice.copy_raw's vector
+    // moves on the CPU targets. An IR call, not an import: std imports runtime.alloc.
+    fn copy_bytes(dst: *mut u8, src: *const u8, n: usize);
+}
 
 pub const NCLASS: usize = state.NCLASS;
 pub const MAX_SMALL: usize = 32768;
@@ -128,7 +138,7 @@ pub fn mapped() -> (usize, usize) {
 }
 
 fn check_align(alignment: usize) {
-    if alignment == 0 || (alignment & (alignment - 1)) != 0 {
+    if alignment == 0 || (alignment & (alignment -% 1)) != 0 {
         panic.abort(panic.str_bytes("runtime.alloc: alignment is not a power of two"));
     }
 }
@@ -158,16 +168,31 @@ fn lowbit(x: usize) -> usize {
     return x & ((~x) +% 1);
 }
 
-// Smallest class >= size whose block alignment covers alignment; NCLASS = large. Every alloc,
-// realloc and free asks it, so floor(log2(size - 1)) is one `clz`, not a shift loop.
+// The class of a request of 1 to 1024 bytes with alignment <= 8, by (size + 7) / 8: every class
+// up to 1024 is a multiple of 8, so rounding size up to one never skips a class, and every class
+// block is 8-aligned.
+static CLASS_BY8: [u8; 129] = [
+    0, 0, 0, 1, 2, 3, 3, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8,
+    9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10,
+    10, 10, 10, 10, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11,
+    11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+];
+
+// Smallest class >= size (size >= 1) whose block alignment covers alignment; NCLASS = large.
+// Every alloc, realloc and free asks it: the common request is one table load; above 1024 bytes,
+// floor(log2(size - 1)) is one `clz`, and only an alignment above 8 walks the classes.
 fn class_of(size: usize, alignment: usize) -> usize {
+    if size <= 1024 && alignment <= 8 { return CLASS_BY8[(size +% 7) >> 3] as usize; }
     if size > MAX_SMALL || alignment > SMALL_ALIGN_MAX { return NCLASS; }
     let mut c: usize = 0;
     if size > 16 {
-        let p = 63 - (size - 1).clz();
-        let base: usize = 1usize << p;
-        c = 2 * (p - 4) + (if size <= base + base / 2 then 1 else 2);
+        // 17 <= size <= 32768: 4 <= p <= 14, so no step below wraps
+        let p = 63 -% (size -% 1).clz();
+        let base: usize = 1usize <<% p;
+        c = ((p -% 4) <<% 1) +% (if size <= base +% (base >> 1) then 1 else 2);
     }
+    if alignment <= 8 { return c; }
     while c < NCLASS {
         let a = lowbit(CLASS[c]);
         let blk = if a < SMALL_ALIGN_MAX then a else SMALL_ALIGN_MAX;
@@ -177,40 +202,66 @@ fn class_of(size: usize, alignment: usize) -> usize {
     return NCLASS;
 }
 
+// The bytes of the block a request of size and alignment gets: its class size, or size rounded
+// up to whole pages for a large one (0 for size 0, and when the page rounding overflows usize).
+pub fn usable_size(size: usize, alignment: usize) -> usize {
+    check_align(alignment);
+    if size == 0 { return 0; }
+    let c = class_of(size, alignment);
+    if c < NCLASS { return CLASS[c]; }
+    let page = state.page_size();
+    if !rounds_up(size, page) { return 0; }
+    return round_up(size, page);
+}
+
 fn alloc_lock() -> *mut u32 {
     let st = state.get();
     return unsafe("st is runtime.state.STATE; only the field address is taken") &mut (*st).alloc_lock as *mut u32;
 }
 
+// Per class: the blocks one refill moves into a thread's cache, and twice that is the most it
+// keeps before a free flushes half back (big classes cache few blocks).
+static TLS_BATCH: [u8; NCLASS] = [8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 4, 4, 2, 2, 1, 1];
+
 fn tls_batch(c: usize) -> u8 {
-    if c <= 16 { return 8; }
-    if c <= 18 { return 4; }
-    if c <= 20 { return 2; }
-    return 1;
+    return TLS_BATCH[c];
 }
 
 fn tls_max(c: usize) -> u8 {
-    return tls_batch(c) * 2;
+    let n = TLS_BATCH[c];
+    return n +% n;
 }
 
-unsafe("b is this thread's block; only this thread uses it")
-fn tls_pop(b: *mut state.Block, c: usize) -> *mut u8 {
-    let head = unsafe("b is this thread's block; only this thread uses it") (*b).tls_bins[c];
-    if head == 0 { return null(); }
-    let next = unsafe("head is a free block of class c in this thread's cache: its first word links the list") *(head as *const usize);
-    unsafe("b is this thread's block; only this thread uses it") {
-        (*b).tls_bins[c] = next;
-        (*b).tls_counts[c] = (*b).tls_counts[c] -| 1;
+// The calling thread's block while its allocator cache is on (file head), else null.
+// Allocation runs only after the thread pointer is installed, so state.block() is valid here.
+fn cache_block() -> *mut state.Block {
+    let b = state.block();
+    if unsafe("b is this thread's block; only this thread uses it") (*b).use_tls_cache == 0 {
+        return null() as *mut state.Block;
     }
-    return head as *mut u8;
+    return b;
 }
 
 fn small_alloc(c: usize) -> *mut u8 {
-    let b = state.this_thread();
-    if (b as usize) != 0 {
-        let p = unsafe("b is this thread's block; only this thread uses it") tls_pop(b, c);
-        if (p as usize) != 0 { return p; }
+    let b = cache_block();
+    if c < NCLASS {
+        if (b as usize) != 0 {
+            let head = unsafe("b is this thread's block; only this thread uses it") (*b).tls_bins[c];
+            if head != 0 {
+                let next = unsafe("head is a free block of class c in this thread's cache: its first word links the list") *(head as *const usize);
+                unsafe("b is this thread's block; only this thread uses it") {
+                    (*b).tls_bins[c] = next;
+                    (*b).tls_counts[c] = (*b).tls_counts[c] -| 1;
+                }
+                return head as *mut u8;
+            }
+        }
     }
+    return small_alloc_shared(b, c);
+}
+
+// The shared lists: one block of class c, and a refill of b's cache (null b: none).
+fn small_alloc_shared(b: *mut state.Block, c: usize) -> *mut u8 {
     let w = alloc_lock();
     unsafe("w is the allocator lock word in the state block") { atomic.lock(w); }
     let p = unsafe("this thread holds the allocator lock (above)") small_alloc_locked(c);
@@ -227,30 +278,36 @@ fn small_alloc(c: usize) -> *mut u8 {
 }
 
 unsafe("p is a block of class c that nothing else uses") fn small_free(p: *mut u8, c: usize) {
-    let b = state.this_thread();
-    if (b as usize) != 0 {
-        let addr = p as usize;
-        let mut cnt: u8 = 0;
-        unsafe("b is this thread's block; only this thread uses it; p is a dead block of class c (caller)") {
-            *(p as *mut usize) = (*b).tls_bins[c];
-            (*b).tls_bins[c] = addr;
-            cnt = (*b).tls_counts[c] +| 1;
-            (*b).tls_counts[c] = cnt;
+    let b = cache_block();
+    if c < NCLASS {
+        if (b as usize) != 0 {
+            let mut cnt: u8 = 0;
+            unsafe("b is this thread's block; only this thread uses it; p is a dead block of class c (caller)") {
+                *(p as *mut usize) = (*b).tls_bins[c];
+                (*b).tls_bins[c] = p as usize;
+                cnt = (*b).tls_counts[c] +| 1;
+                (*b).tls_counts[c] = cnt;
+            }
+            let keep = TLS_BATCH[c];
+            if cnt >= keep +% keep {
+                unsafe("b is this thread's block") { flush_tls_bin(b, c, keep); }
+            }
+            return;
         }
-        let max = tls_max(c);
-        if cnt < max { return; }
-        let keep = tls_batch(c);
-        let w = alloc_lock();
-        unsafe("w is the allocator lock word in the state block") { atomic.lock(w); }
-        unsafe("this thread holds the allocator lock; b is this thread's block") {
-            flush_tls_bin_locked(b, c, keep);
-        }
-        unsafe("this thread holds the allocator lock") { atomic.unlock(w); }
-        return;
     }
     let w = alloc_lock();
     unsafe("w is the allocator lock word in the state block") { atomic.lock(w); }
     unsafe("p is a block of class c that nothing else uses (this fn's obligation) and the allocator lock is held") { small_free_locked(p, c); }
+    unsafe("this thread holds the allocator lock") { atomic.unlock(w); }
+}
+
+// Moves the blocks of b's class-c cache past `keep` back to the shared list.
+unsafe("b is this thread's block") fn flush_tls_bin(b: *mut state.Block, c: usize, keep: u8) {
+    let w = alloc_lock();
+    unsafe("w is the allocator lock word in the state block") { atomic.lock(w); }
+    unsafe("this thread holds the allocator lock; b is this thread's block (this fn's obligation)") {
+        flush_tls_bin_locked(b, c, keep);
+    }
     unsafe("this thread holds the allocator lock") { atomic.unlock(w); }
 }
 
@@ -428,23 +485,5 @@ fn sub_large(n: usize) {
         atomic.lock(w);
         (*st).large_mapped = (*st).large_mapped - n;
         atomic.unlock(w);
-    }
-}
-
-// Copies n bytes; 8 bytes at a time when both pointers are 8-byte aligned.
-pub unsafe("dst..dst+n is writable, src..src+n readable, and they do not overlap")
-fn copy_bytes(dst: *mut u8, src: *const u8, n: usize) {
-    let d = dst as usize;
-    let s = src as usize;
-    let mut i: usize = 0;
-    if ((d | s) & 7) == 0 {
-        while i + 8 <= n {
-            unsafe("i + 8 <= n: inside both ranges (caller)") { *((d + i) as *mut u64) = *((s + i) as *const u64); }
-            i = i + 8;
-        }
-    }
-    while i < n {
-        unsafe("i < n: inside both ranges (caller)") { *((d + i) as *mut u8) = *((s + i) as *const u8); }
-        i = i + 1;
     }
 }
