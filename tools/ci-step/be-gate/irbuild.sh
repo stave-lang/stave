@@ -46,7 +46,7 @@ ib_t0=$(date +%s)
   printf 'compiler %s/compiler\n' "$ROOT"
 } | awk '!seen[$2]++' > "$ib_dir/extra-roots.txt"
 
-ROOT="$ROOT" STAVE_GOLDEN="$STAVE_GOLDEN" IB_S0="$ib_gen" IB_S1="$STAGE1" IB_EDIR="$ib_dir/extras" xargs -P "$(nproc)" -L 1 sh -c '
+ROOT="$ROOT" STAVE_GOLDEN="$STAVE_GOLDEN" IB_S0="$ib_gen" IB_S1="$STAGE1" IB_EDIR="$ib_dir/extras" xargs -P "${STAVE_JOBS:-$(nproc)}" -L 1 sh -c '
   . "$ROOT/tools/ci-step/corpus-lib.sh"
   id="$1"; root="$2"
   d="$IB_EDIR/$id"
@@ -84,7 +84,7 @@ ROOT="$ROOT" STAVE_GOLDEN="$STAVE_GOLDEN" IB_S0="$ib_gen" IB_S1="$STAGE1" IB_EDI
 
 ib_t1=$(date +%s)
 if [ "$STAVE_GOLDEN" = off ]; then
-IB_S0="$S0" IB_S1="$STAGE1" IB_RDIR="$ib_dir/run" xargs -P "$(nproc)" -L 1 sh -c '
+IB_S0="$S0" IB_S1="$STAGE1" IB_RDIR="$ib_dir/run" xargs -P "${STAVE_JOBS:-$(nproc)}" -L 1 sh -c '
   id="$1"; tag="$2"; f="$3"
   d="$IB_RDIR/$id"
   mkdir -p "$d"
@@ -112,7 +112,7 @@ IB_S0="$S0" IB_S1="$STAGE1" IB_RDIR="$ib_dir/run" xargs -P "$(nproc)" -L 1 sh -c
   printf "%s\n" "$res"
 ' _ < "$ib_dir/inputs.txt" > "$ib_dir/results.txt"
 else
-IB_S1="$STAGE1" IB_RDIR="$ib_dir/run" xargs -P "$(nproc)" -L 1 sh -c '
+IB_S1="$STAGE1" IB_RDIR="$ib_dir/run" xargs -P "${STAVE_JOBS:-$(nproc)}" -L 1 sh -c '
   id="$1"; tag="$2"; f="$3"
   d="$IB_RDIR/$id"
   mkdir -p "$d"

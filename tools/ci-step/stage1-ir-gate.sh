@@ -325,7 +325,7 @@ awk -v k="$K" -v n="$N" -v heavy="$ROOT/compiler" -v hw=250 '
 # the later stages find their inputs below w/: nothing of an earlier run may be left there
 rm -rf "$OUT/w"
 start=$(date +%s)
-xargs -P "$(nproc)" -L 1 sh "$0" --one < "$LIST" > "$OUT/result.txt"
+xargs -P "${STAVE_JOBS:-$(nproc)}" -L 1 sh "$0" --one < "$LIST" > "$OUT/result.txt"
 end=$(date +%s)
 runs=$(wc -l < "$LIST")
 for t in x86_64-linux aarch64-linux; do
@@ -387,7 +387,7 @@ fi
 # stage0's `ir.txt` dump beside it, `stage1 ir elide` exits 0 and equals `ir.txt` byte for byte.
 find "$OUT/w" -name 'lir.txt' -size +0 | LC_ALL=C sort > "$OUT/elide-inputs.txt"
 elide_t0=$(date +%s)
-xargs -P "$(nproc)" -I '{}' sh -c '
+xargs -P "${STAVE_JOBS:-$(nproc)}" -I '{}' sh -c '
   d="$(dirname "$2")"
   ir="$d/ir.txt"
   [ -s "$ir" ] || exit 0
@@ -428,7 +428,7 @@ if grep -v '^SAME' "$OUT/elide.txt"; then fail=1; fi
 # byte; on every tests/opt case with a `passes` file it equals the case's `output.ir`.
 find "$OUT/w" -path '*-release/ir.txt' -size +0 | LC_ALL=C sort > "$OUT/base-inputs.txt"
 if [ "$STAVE_GOLDEN" = off ]; then
-  xargs -P "$(nproc)" -I '{}' sh -c '
+  xargs -P "${STAVE_JOBS:-$(nproc)}" -I '{}' sh -c '
     o="$(dirname "$2")/opt.txt"
     [ -s "$o" ] || exit 0
     t=$(basename "$(dirname "$2")" | sed "s/-release\$//")
@@ -438,7 +438,7 @@ if [ "$STAVE_GOLDEN" = off ]; then
       echo "FAIL $t $2 ($(head -c 300 "$2.base.err"))"
     fi' sh "$S1" '{}' < "$OUT/base-inputs.txt" > "$OUT/base.txt"
 else
-  xargs -P "$(nproc)" -I '{}' sh -c '
+  xargs -P "${STAVE_JOBS:-$(nproc)}" -I '{}' sh -c '
     t=$(basename "$(dirname "$2")" | sed "s/-release\$//")
     if "$1" ir opt --passes=base "$2" > "$2.base" 2> "$2.base.err"; then
       echo "SAME $t $(wc -c < "$2") $2"
@@ -510,7 +510,7 @@ for set in table "rounds=3 threshold=100 cap=20000"; do
       fi
     fi
     start=$(date +%s)
-    xargs -P "$(nproc)" -I '{}' sh -c '
+    xargs -P "${STAVE_JOBS:-$(nproc)}" -I '{}' sh -c '
       o="$2.pipe"
       # shellcheck disable=SC2086
       if "$1" ir opt $4 "$2" > "$o" 2> "$o.err" && { [ "$5" != off ] || "$3" ir check "$o" 2>> "$o.err"; }; then
@@ -558,7 +558,7 @@ if [ "$STAVE_GOLDEN" = off ]; then
 else
   "$OUT/irmut" "$OUT/mutant-inputs.txt" "$M1" "$MUTANTS" 2>"$OUT/irmut.log" || { cat "$OUT/irmut.log"; exit 1; }
 fi
-seq 0 $((MUTANTS - 1)) | xargs -P "$(nproc)" -I K sh -c '
+seq 0 $((MUTANTS - 1)) | xargs -P "${STAVE_JOBS:-$(nproc)}" -I K sh -c '
   if "$1" ir check "$2/K.ir" >/dev/null 2>"$2/K.err"; then v=accept
   elif grep -q ": verify: " "$2/K.err"; then v=verify
   elif grep -q ": error: " "$2/K.err"; then v=error

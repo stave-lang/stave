@@ -17,7 +17,7 @@ for obj_t in $TARGETS; do
 done
 if [ "$STAVE_GOLDEN" = off ]; then
 # stage0's ELF and the exit of `ir build`, per text
-xargs -P "$(nproc)" -n 1 sh -c '
+xargs -P "${STAVE_JOBS:-$(nproc)}" -n 1 sh -c '
   b="${1%.txt}"
   rm -f "$b.elf" "$b.objin" "$b.s1.elf" "$b.rt.objin" "$b.link.err"
   s=0
@@ -31,7 +31,7 @@ if ! STAVE_OBJIN_LIST="$obj_dir/dump.txt" cargo test -q --locked -p stave-driver
   tail -n 20 "$obj_dir/dump.log"
   fail=1
 fi
-cut -d' ' -f2 "$obj_dir/dump.txt" | xargs -P "$(nproc)" -n 1 sh -c '
+cut -d' ' -f2 "$obj_dir/dump.txt" | xargs -P "${STAVE_JOBS:-$(nproc)}" -n 1 sh -c '
   b="${1%.objin}"
   [ -f "$1" ] || exit 0
   timeout 300 "$0" link "$1" -o "$b.s1.elf" 2>"$b.link.err" || true
@@ -97,7 +97,7 @@ for obj_t in $TARGETS; do
 done
 echo "stage1-be-gate: obj: $obj_all compared, $obj_all_eq equal"
 else
-xargs -P "$(nproc)" -n 1 sh -c '
+xargs -P "${STAVE_JOBS:-$(nproc)}" -n 1 sh -c '
   b="${1%.txt}"
   rm -f "$b.elf" "$b.objin" "$b.s1.elf" "$b.rt.objin" "$b.link.err" "$b.build.err" "$b.build.exit" "$b.link.exit" "$b.objin.exit"
   s=0

@@ -163,7 +163,7 @@ EOF
 
 xm_s1=$(date +%s)
 # per input: betool's text; stage0's refusal where it wrote no link input; else the comparison
-cut -d' ' -f2 "$xm_dir/inputs.txt" | XM_S0="$S0" XM_CMP="$xm_dir/cmp.awk" xargs -P "$(nproc)" -n 1 sh -c '
+cut -d' ' -f2 "$xm_dir/inputs.txt" | XM_S0="$S0" XM_CMP="$xm_dir/cmp.awk" xargs -P "${STAVE_JOBS:-$(nproc)}" -n 1 sh -c '
   b="${1%.*}"
   rm -f "$b.s1.objin" "$b.s1.err" "$b.s1.exit" "$b.xm0.exit" "$b.xm0.err" "$b.xm.cmp"
   s=0
@@ -314,7 +314,7 @@ BEGIN {
 { print "R " kind($0) " 1" }
 EOF
 xm_s1=$(date +%s)
-cut -d' ' -f2 "$xm_dir/inputs.txt" | XM_CNT="$xm_dir/count.awk" xargs -P "$(nproc)" -n 1 sh -c '
+cut -d' ' -f2 "$xm_dir/inputs.txt" | XM_CNT="$xm_dir/count.awk" xargs -P "${STAVE_JOBS:-$(nproc)}" -n 1 sh -c '
   b="${1%.*}"
   rm -f "$b.s1.objin" "$b.s1.err" "$b.s1.exit" "$b.xm.cmp"
   s=0

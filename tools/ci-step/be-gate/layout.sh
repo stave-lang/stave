@@ -70,7 +70,7 @@ else
   lay_s1=$lay_s0
 fi
 lay_s2=$(date +%s)
-xargs -P "$(nproc)" -n 1 sh -c '
+xargs -P "${STAVE_JOBS:-$(nproc)}" -n 1 sh -c '
   b="${1%.*}"
   s=0
   timeout 300 "$0" layout "$1" > "$b.layout1" 2> "$b.layout1.err" || s=$?
