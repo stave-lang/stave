@@ -628,11 +628,18 @@ impl Facts {
 fn tok_starts(tok: &[u32]) -> vec.Vec<u32> {
     let n = tok.len();
     let nt = if n == 0 then 0 else tok[n - 1] as usize + 1;
-    let mut out = vec.Vec::<u32>.with_capacity(nt + 1);
-    let mut r: usize = 0;
-    for t in 0..nt + 1 {
-        while r < n && (tok[r] as usize) < t { r = r + 1; }
-        out.push(r as% u32);
+    let mut out = col.filled(nt + 1, n as% u32);
+    {
+        let o = out.as_mut_slice();
+        // tokens below t have their start
+        let mut t: usize = 0;
+        for r in 0..n {
+            let k = tok[r] as usize;
+            while t <= k {
+                o[t] = r as% u32;
+                t = t + 1;
+            }
+        }
     }
     return out;
 }
