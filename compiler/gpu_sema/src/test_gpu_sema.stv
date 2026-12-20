@@ -931,7 +931,8 @@ test fn ptypeck_parallel_batch_intern_same_depth_refs_arrays_chunk_parity() {
     }
 }
 
-test fn ptypeck_stress_batch_intern_multi_round_large() {
+// A stress AST of > 2500 nodes and the slot its 320-step chain ends in.
+fn stress_ast() -> (ptypeck.ExprAst, u32) {
     let mut bd = ptypeck.ExprBuilder.new();
     let mut env_ref = ptypeck.TypeTable.new();
     let base_types = [env_ref.t_u8, env_ref.t_u16, env_ref.t_u32, env_ref.t_u64, env_ref.t_i32, env_ref.t_i64, env_ref.t_f32, env_ref.t_f64];
@@ -975,21 +976,31 @@ test fn ptypeck_stress_batch_intern_multi_round_large() {
     let _root = bd.push_node(ptypeck.NK_BLOCK, 0, 0, 0, stmts.as_slice(), 0, 99999);
     let ast = bd.finish();
     debug.assert(ast.len() > 2500, "stress AST has > 2500 nodes");
+    return (ast, prev_slot);
+}
 
+// Chunk size 1 gives the expected diagnostics and a converged chain, and chunk size `split` gives the
+// same rounds, results and type ids. One split per test fn keeps each below the per-test time limit.
+fn stress_parity(split: usize) {
+    let (ast, prev_slot) = stress_ast();
     let mut env1 = ptypeck.TypeTable.new();
     let res1 = ptypeck.check_chunked(&ast, &mut env1, 1);
     let (e201, e202, e204) = res1.diags.counts();
     debug.assert(e201 == 0 && e202 == 5 && e204 == 0, "expected stress E0202 count");
     debug.assert(res1.local_ty.as_slice()[prev_slot as usize] == env1.t_u32, "320-step chain converged");
+    let mut env_s = ptypeck.TypeTable.new();
+    let got = ptypeck.check_chunked(&ast, &mut env_s, split);
+    debug.assert(got.rounds == res1.rounds, "stress rounds identical across chunk sizes");
+    assert_typeck_eq(&res1, &got, "stress batch interning chunk parity");
+    assert_typetable_eq(&env1, &env_s, "stress TypeTable IDs identical across chunk sizes");
+}
 
-    let splits = [4usize, 64];
-    for s in 0..splits.len() {
-        let mut env_s = ptypeck.TypeTable.new();
-        let got = ptypeck.check_chunked(&ast, &mut env_s, splits[s]);
-        debug.assert(got.rounds == res1.rounds, "stress rounds identical across chunk sizes");
-        assert_typeck_eq(&res1, &got, "stress batch interning chunk parity");
-        assert_typetable_eq(&env1, &env_s, "stress TypeTable IDs identical across chunk sizes");
-    }
+test fn ptypeck_stress_batch_intern_multi_round_large_chunk_4() {
+    stress_parity(4);
+}
+
+test fn ptypeck_stress_batch_intern_multi_round_large_chunk_64() {
+    stress_parity(64);
 }
 
 test fn presolve_large_scale_parallel_prep_parity() {
