@@ -1,13 +1,13 @@
 // A lookup-only hash index: built once from a column of u64 keys, id i is the position of key i;
-// `probe` returns the id of a key or `idx.NONE`. Open addressing with linear probing, no
-// deletion, no growth. The table has at least twice as many slots as keys, so a probe always
-// reaches an empty slot.
+// `probe` returns the id of a key or `idx.NONE`. Open addressing with linear probing over the
+// distinct keys, no deletion, no growth. The table has at least twice as many slots as keys, so
+// a probe always reaches an empty slot.
 //
 // Keys need not be distinct. `probe` returns the lowest id holding the key and `probe_after`
 // the next higher one, so a caller whose key is a hash can compare the real values of each
-// candidate. Both are functions of the key column alone: equal keys sit on one probe path and
-// the build places them in id order, so the order along the path is the order of ids, and a
-// build in any other order (a parallel one) answers the same.
+// candidate. A slot holds one key, as the lowest id holding it; the ids of equal keys chain in
+// ascending order (`next`). So a run of equal keys takes one slot, never a cluster that every
+// probe passing it walks, and both answers are functions of the key column alone.
 import col;
 import std.debug;
 import std.idx;
@@ -15,7 +15,10 @@ import std.vec;
 
 pub struct HashIndex {
     keys: vec.Vec<u64>,
+    // per slot: the lowest id of its key, NONE when empty
     slots: vec.Vec<u32>,
+    // per id: the next higher id holding its key, NONE after the last
+    next: vec.Vec<u32>,
     mask: usize,
 }
 
@@ -40,19 +43,36 @@ impl HashIndex {
         }
         let mask = cap - 1;
         let mut slots = col.filled(cap, idx.NONE);
+        let mut next = col.filled(n, idx.NONE);
+        // per id that heads its key's chain: the chain's last id so far
+        let mut last = col.filled(n, idx.NONE);
         let mut own = vec.Vec::<u64>.with_capacity(n);
         own.extend_from_slice(keys);
         {
             let s = slots.as_mut_slice();
+            let nx = next.as_mut_slice();
+            let ls = last.as_mut_slice();
             for i in 0..n {
-                let mut at = (mix(keys[i]) as usize) & mask;
-                while s[at] != idx.NONE {
+                let k = keys[i];
+                let id = i as% u32;
+                let mut at = (mix(k) as usize) & mask;
+                loop {
+                    let h = s[at];
+                    if h == idx.NONE {
+                        s[at] = id;
+                        ls[i] = id;
+                        break;
+                    }
+                    if keys[h as usize] == k {
+                        nx[ls[h as usize] as usize] = id;
+                        ls[h as usize] = id;
+                        break;
+                    }
                     at = (at +% 1) & mask;
                 }
-                s[at] = i as% u32;
             }
         }
-        return HashIndex.{ keys: own, slots: slots, mask: mask };
+        return HashIndex.{ keys: own, slots: slots, next: next, mask: mask };
     }
 
     // The number of keys.
@@ -65,22 +85,30 @@ impl HashIndex {
         return self.find(key, 0);
     }
 
-    // The lowest id above `after` whose key is `key`, else `idx.NONE`.
+    // The lowest id above `after` whose key is `key`, else `idx.NONE`. One step along the chain
+    // when `after` holds the key.
     pub fn probe_after(&self, key: u64, after: u32) -> u32 {
         if after == idx.NONE { return idx.NONE; }
+        let a = after as usize;
+        if a < self.keys.len() && self.keys.as_slice()[a] == key { return self.next.as_slice()[a]; }
         return self.find(key, after + 1);
     }
 
-    // The first id >= lo on the probe path of `key` whose key is `key`.
+    // The first id >= lo whose key is `key`: the chain of the key's slot, from its lowest id.
     fn find(&self, key: u64, lo: u32) -> u32 {
         let s = self.slots.as_slice();
         let ks = self.keys.as_slice();
         let mut at = (mix(key) as usize) & self.mask;
-        while s[at] != idx.NONE {
-            let id = s[at];
-            if id >= lo && ks[id as usize] == key { return id; }
+        loop {
+            let h = s[at];
+            if h == idx.NONE { return idx.NONE; }
+            if ks[h as usize] == key {
+                let nx = self.next.as_slice();
+                let mut id = h;
+                while id != idx.NONE && id < lo { id = nx[id as usize]; }
+                return id;
+            }
             at = (at +% 1) & self.mask;
         }
-        return idx.NONE;
     }
 }
