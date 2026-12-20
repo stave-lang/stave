@@ -443,6 +443,8 @@ impl In {
         if st.args.len() == 0 || t == NONE || t == UNK || t == ERR { return t; }
         if t as usize >= tab.len() { return NONE; }
         if !tab.holds_param(t) { return t; }
+        let m = st.memo(t);
+        if m != NONE { return if m == NF then NONE else m; }
         let mut stk = vec.Vec::<u32>.new();
         let mut kids = vec.Vec::<u32>.new();
         let mut xs = vec.Vec::<u32>.new();
