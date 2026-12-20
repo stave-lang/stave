@@ -15,6 +15,7 @@ import leb;
 import simd;
 import be.blocks;
 import be.layout;
+import be.opfam;
 import ir.cfg as ir_cfg;
 import ir.model;
 import ir.types;
@@ -293,7 +294,7 @@ fn inline_eff(cx: &mut isel.Cx, i: usize, use_vec: bool) -> u8 {
 
     if use_vec {
         if !cx.has_simd128 || vr.kind != abi.RK_V128 { return 0; }
-        if !simd.is_vec_op(op) { return 0; }
+        if !opfam.is_vec(op) { return 0; }
         // An inlined op skips `select_vec_body`: one wasm32 refuses on f16/bf16 lanes stays there.
         if !simd.half_lanes_lower(cx, i) { return 0; }
         if op == tk.IR_T_VEC_DOT_LOAD || op == tk.IR_T_VEC_DOT_LOAD_ALIGNED {
@@ -495,7 +496,7 @@ fn first_direct_pushed_val(cx: &isel.Cx, bd: &blocks.Body, bi: usize, i: usize, 
     let on = m.ins_opnd_n.as_slice()[i] as usize;
 
     if want_vec {
-        if !simd.is_vec_op(op) { return NONE; }
+        if !opfam.is_vec(op) { return NONE; }
         if op == tk.IR_T_VEC_DOT_AND || op == tk.IR_T_VEC_DOT_OR || op == tk.IR_T_VEC_DOT_XOR || op == tk.IR_T_VEC_DOT_ANDNOT || op == tk.IR_T_VEC_DOT_NOT || op == tk.IR_T_VEC_DOT_ADD_DOT_WRAP || op == tk.IR_T_VEC_DOT_SUB_DOT_WRAP || op == tk.IR_T_VEC_DOT_MUL_DOT_WRAP || op == tk.IR_T_VEC_DOT_ADD_DOT_SAT || op == tk.IR_T_VEC_DOT_SUB_DOT_SAT || op == tk.IR_T_VEC_DOT_ADD || op == tk.IR_T_VEC_DOT_SUB || op == tk.IR_T_VEC_DOT_MUL || op == tk.IR_T_VEC_DOT_DIV || op == tk.IR_T_VEC_DOT_COPYSIGN || op == tk.IR_T_VEC_DOT_ABS || op == tk.IR_T_VEC_DOT_ABS_WRAP || op == tk.IR_T_VEC_DOT_NEG || op == tk.IR_T_VEC_DOT_SQRT || op == tk.IR_T_VEC_DOT_FLOOR || op == tk.IR_T_VEC_DOT_CEIL || op == tk.IR_T_VEC_DOT_ROUND || op == tk.IR_T_VEC_DOT_TRUNC || op == tk.IR_T_VEC_DOT_POPCOUNT || op == tk.IR_T_VEC_DOT_BITCAST || op == tk.IR_T_VEC_DOT_CAST || op == tk.IR_T_VEC_DOT_CAST_DOT_WRAP || op == tk.IR_T_VEC_DOT_CAST_DOT_SAT || op == tk.IR_T_VEC_DOT_EQ || op == tk.IR_T_VEC_DOT_NE || op == tk.IR_T_VEC_DOT_LT || op == tk.IR_T_VEC_DOT_LE || op == tk.IR_T_VEC_DOT_GT || op == tk.IR_T_VEC_DOT_GE || op == tk.IR_T_MASK_DOT_NOT || op == tk.IR_T_MASK_DOT_AND || op == tk.IR_T_MASK_DOT_OR || op == tk.IR_T_MASK_DOT_XOR || op == tk.IR_T_MASK_DOT_TO_VEC {
             if on > 0 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
                 let v = m.opnd_id.as_slice()[ol];
@@ -1106,7 +1107,7 @@ fn analyze_and_alloc_locals(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32], p0:
                 continue;
             }
             let op = m.ins_op.as_slice()[i];
-            let use_vec = simd.is_vec_op(op);
+            let use_vec = opfam.is_vec(op);
             let mut eff = inline_eff(cx, i, use_vec);
             if eff == 0 { continue; }
 
@@ -1149,7 +1150,7 @@ fn analyze_and_alloc_locals(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32], p0:
                     }
                 }
                 if found_pos != (NONE as usize) {
-                    if use_vec && !simd.is_vec_op(m.ins_op.as_slice()[u]) { break; }
+                    if use_vec && !opfam.is_vec(m.ins_op.as_slice()[u]) { break; }
                     if eff == 2 {
                         if !can_consumer_inline_read(cx, u, found_pos) { break; }
                         let mut read_order_ok = true;
@@ -1213,12 +1214,12 @@ fn analyze_and_alloc_locals(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32], p0:
             if op_prev == tk.IR_T_VEC_DOT_REDUCE_ADD || op_prev == tk.IR_T_VEC_DOT_REDUCE_ADD_ORDERED || op_prev == tk.IR_T_VEC_DOT_REDUCE_ADD_WRAP || op_prev == tk.IR_T_VEC_DOT_REDUCE_MIN || op_prev == tk.IR_T_VEC_DOT_REDUCE_MAX || op_prev == tk.IR_T_VEC_DOT_REDUCE_AND || op_prev == tk.IR_T_VEC_DOT_REDUCE_OR || op_prev == tk.IR_T_VEC_DOT_CHECKED_ADD || op_prev == tk.IR_T_VEC_DOT_CHECKED_SUB || op_prev == tk.IR_T_VEC_DOT_CHECKED_MUL || op_prev == tk.IR_T_VEC_DOT_DIV_LANES || op_prev == tk.IR_T_VEC_DOT_DIV_CONST || op_prev == tk.IR_T_VEC_DOT_SCAN_ADD || op_prev == tk.IR_T_VEC_DOT_SCAN_ADD_WRAP || op_prev == tk.IR_T_VEC_DOT_WIDEN_LO || op_prev == tk.IR_T_VEC_DOT_WIDEN_HI || op_prev == tk.IR_T_VEC_DOT_NARROW_WRAP || op_prev == tk.IR_T_VEC_DOT_NARROW_SAT || op_prev == tk.IR_T_VEC_DOT_SPLIT || op_prev == tk.IR_T_VEC_DOT_JOIN || op_prev == tk.IR_T_VEC_DOT_PERMUTE || op_prev == tk.IR_T_VEC_DOT_LOOKUP || op_prev == tk.IR_T_VEC_DOT_COMPRESS || op_prev == tk.IR_T_VEC_DOT_EXPAND || op_prev == tk.IR_T_VEC_DOT_GATHER || op_prev == tk.IR_T_VEC_DOT_FMA {
                 continue;
             }
-            if r.kind == abi.RK_V128 && simd.is_vec_op(op_prev) {
+            if r.kind == abi.RK_V128 && opfam.is_vec(op_prev) {
                 let (vok, _, _, vk) = vtypes.vec_shape(m, m.ins_ty.as_slice()[i_prev]);
                 let _ = vk;
                 if vok && cx.repr(m.ins_ty.as_slice()[i_prev]).kind != abi.RK_V128 { continue; }
             }
-            let want_vec = r.kind == abi.RK_V128 && simd.is_vec_op(op_prev);
+            let want_vec = r.kind == abi.RK_V128 && opfam.is_vec(op_prev);
             let next_first = if k + 1 < emitted.len() then first_direct_pushed_val(cx, bd, bi, emitted.as_slice()[k + 1] as usize, want_vec) else if !want_vec then first_term_pushed_val(cx, bd, bi) else NONE;
             if next_first == res {
                 if cx.use_count.as_slice()[ru] == 1 && !used_outside.as_slice()[ru] && !in_edge_use.as_slice()[ru] {
@@ -1530,7 +1531,7 @@ fn analyze_and_alloc_locals(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32], p0:
             let pk = vt_pool_idx(cx, v);
             let ins_i = def_ins.as_slice()[v] as usize;
             let dop = m.ins_op.as_slice()[ins_i];
-            let can_same_pos = pk != 4 && pk != 5 && !simd.is_vec_op(dop);
+            let can_same_pos = pk != 4 && pk != 5 && !opfam.is_vec(dop);
             let plen = p2_pools.as_slice()[pk].len();
             let mut slot = NONE;
             {
@@ -2506,7 +2507,7 @@ fn emit_block(cx: &mut isel.Cx, bd: &blocks.Body, ec: &mut EmitCtrl, bi: usize) 
     let (il, ih) = bd.insts(cx.m, bi);
     for i in il..ih {
         let op = cx.m.ins_op.as_slice()[i];
-        if simd.is_vec_op(op) {
+        if opfam.is_vec(op) {
             simd.select_vec(cx, i);
         } else {
             isel.select(cx, i);
