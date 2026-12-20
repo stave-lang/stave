@@ -1009,7 +1009,6 @@ impl cg.Cg {
         let wide = sh.wide();
         let g = self.read_g(k)?;
         let x = self.alloc_x()?;
-        let iota = self.alloc_x()?;
         cg.ck(self.a.mov_ri(asm.Size.D, cg.S0, sh.n as i64))?;
         self.a.alu_rr(inst.AluOp.Cmp, asm.Size.Q, g, cg.S0);
         cg.ck(self.a.cmov(asm.Cond.B, asm.Size.Q, cg.S0, asm.Rm.R(g)))?;
@@ -1023,24 +1022,27 @@ impl cg.Cg {
             }
         }
         if wide && !self.fx.avx2 {
-            // no 256-bit integer compare without AVX2: each half against its lane numbers
+            // no 256-bit integer compare without AVX2: each half against its lane numbers, VEX
+            // memory operands
             let gt = simd.by_w(sh.w, simd.PCMPGT);
             self.vbroadcast(sh.w, false, x)?;
             self.vmov(false, cg.xs1(), x)?;
-            self.vconst(iota, false, &bytes[0..16])?;
-            self.vb(gt, false, x, iota)?;
-            self.vconst(iota, false, &bytes[16..32])?;
-            self.vb(gt, false, cg.xs1(), iota)?;
+            let lo = self.vconst_mem(false, &bytes[0..16])?;
+            self.vb_rm(gt, false, x, simd.VSrc.M(lo))?;
+            let hi = self.vconst_mem(false, &bytes[16..32])?;
+            self.vb_rm(gt, false, cg.xs1(), simd.VSrc.M(hi))?;
             self.vset_high(x, cg.xs1())?;
             return self.vput(rv, x, sh.size);
         }
         self.vbroadcast(sh.w, wide, x)?;
-        if wide {
-            self.vconst(iota, true, &bytes[0..32])?;
+        let iota = self.vconst_mem(wide, &bytes[0..(if wide then 32usize else 16usize)])?;
+        if self.vex() {
+            self.vb_rm(simd.by_w(sh.w, simd.PCMPGT), wide, x, simd.VSrc.M(iota))?;
         } else {
-            self.vconst(iota, false, &bytes[0..16])?;
+            // legacy SSE memory operands must be aligned; pool entries need not be
+            self.vload(cg.xs1(), iota, 16)?;
+            self.vb(simd.by_w(sh.w, simd.PCMPGT), false, x, cg.xs1())?;
         }
-        self.vb(simd.by_w(sh.w, simd.PCMPGT), wide, x, iota)?;
         return self.vput(rv, x, sh.size);
     }
 

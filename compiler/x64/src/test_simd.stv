@@ -548,6 +548,14 @@ test fn casts_shapes_permute_lookup_and_masks() {
     let mask_even: [u8; 4] = [0xaa, 0xaa, 0xaa, 0xaa];
     debug.assert(!has_bytes(c4.code.code.as_slice(), &mask_even), "non-bmi2 16-bit mask.to_bits uses packsswb instead of pext");
     debug.assert(has_bytes(c5.code.code.as_slice(), &mask_even), "bmi2 16-bit mask.to_bits uses 0xaaaaaaaa pext");
+    // mask.first_n compares against the pooled lane numbers in place: `vpcmpgtd ymm, ymm,
+    // [rip + d]` (C5 with L = 1 and pp = 66, opcode 66, ModRM mod 00 rm 101)
+    let b4 = c4.code.code.as_slice();
+    let mut cmp_pool = false;
+    for k in 0..(if b4.len() >= 4 then b4.len() - 3 else 0usize) {
+        if b4[k] == 0xc5 && (b4[k + 1] & 0x07) == 0x05 && b4[k + 2] == 0x66 && (b4[k + 3] & 0xc7) == 0x05 { cmp_pool = true; }
+    }
+    debug.assert(cmp_pool, "mask.first_n compares against its pool constant in place");
 
     let c6 = compile_ok(&ld, 6);
     let flip_10: [u8; 32] = [0x10u8; 32];
