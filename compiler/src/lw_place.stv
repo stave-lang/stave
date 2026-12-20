@@ -130,8 +130,8 @@ impl lw.Lower {
         return self.dummy(x, lt);
     }
 
-    // Runs the bounds checks of place e's index steps in order, as a read of e does, for a
-    // use that needs no value of e: memory gets the addresses of the steps and no load; an
+    // Runs the bounds checks of place e's index steps that did not run them where they were
+    // made, in order, as a read of e does, for a use that needs no value of e: memory gets the addresses of the steps and no load; an
     // SSA value a `check.bounds` of each index against its array's length, which the bounds
     // prover can remove, and no `get` and no value of its base. False when e cannot be reached.
     pub fn check_steps(&mut self, x: &lw.In, e: usize) -> bool {
@@ -148,7 +148,7 @@ impl lw.Lower {
         let mut cur_t = self.e_bty.as_slice()[e];
         if base == lw.B_LOCAL { cur_t = self.l_ty.as_slice()[self.e_bop.as_slice()[e] as usize]; }
         for r in lo..lo + n {
-            if self.pj_kind.as_slice()[r] == lw.PJ_ELEM {
+            if self.pj_kind.as_slice()[r] == lw.PJ_ELEM && self.pj_a.as_slice()[r] != lw.PJ_CHECKED {
                 // an SSA value is never a slice: each index step is into an array of static length
                 let mut len: u64 = 0;
                 let mut known = false;
