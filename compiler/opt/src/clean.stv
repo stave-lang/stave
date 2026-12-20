@@ -431,6 +431,71 @@ impl Body {
         return changed;
     }
 
+    // Whether resolved operands (k, i) and (l, j) are the same operand (section 0).
+    fn same_ki(&self, k: u8, i: u32, l: u8, j: u32) -> bool {
+        if k != l { return false; }
+        if k != model.O_CONST { return i == j; }
+        return self.ck.as_slice()[i as usize] == self.ck.as_slice()[j as usize] && self.cb.as_slice()[i as usize] == self.cb.as_slice()[j as usize];
+    }
+
+    // C1b: a param of a block other than b0 with two or more edges in, whose arguments on those
+    // edges, the param itself left out, are one operand, is replaced by that operand and deleted
+    // with its argument on every edge in; until no param qualifies. A replaced param never
+    // stops another from qualifying, so the order of the blocks cannot change the result.
+    fn same_arg_params(&mut self) -> bool {
+        let mut changed = false;
+        let mut keep = vec.Vec::<bool>.new();
+        loop {
+            let (off, rows) = self.edges_into();
+            let mut more = false;
+            for x in 1..self.live.len() {
+                let pn = self.p_n.as_slice()[x] as usize;
+                let e0 = off.as_slice()[x] as usize;
+                let e1 = off.as_slice()[x + 1] as usize;
+                if !self.live.as_slice()[x] || pn == 0 || e1 < e0 + 2 { continue; }
+                let plo = self.p_lo.as_slice()[x] as usize;
+                keep.clear();
+                let mut any = false;
+                for j in 0..pn {
+                    let p = self.pv.as_slice()[plo + j];
+                    let mut fk = NO_REP;
+                    let mut fi: u32 = 0;
+                    let mut one = true;
+                    for e in e0..e1 {
+                        let a = self.t_lo.as_slice()[rows.as_slice()[e] as usize] as usize + j;
+                        let (k, i) = self.resolve(self.ok.as_slice()[a], self.oi.as_slice()[a]);
+                        if k == model.O_VALUE && i == p { continue; }
+                        if fk == NO_REP {
+                            fk = k;
+                            fi = i;
+                        } else if !self.same_ki(fk, fi, k, i) {
+                            one = false;
+                            break;
+                        }
+                    }
+                    let goes = one && fk != NO_REP;
+                    if goes { self.replace(p, fk, fi); }
+                    keep.push(!goes);
+                    any = any || goes;
+                }
+                if !any { continue; }
+                let n = self.compact(plo, pn, keep.as_slice(), true);
+                self.p_n.as_mut_slice()[x] = n;
+                for e in e0..e1 {
+                    let g = rows.as_slice()[e] as usize;
+                    let alo = self.t_lo.as_slice()[g] as usize;
+                    let k = self.compact(alo, pn, keep.as_slice(), false);
+                    self.t_n.as_mut_slice()[g] = k;
+                }
+                more = true;
+            }
+            if !more { break; }
+            changed = true;
+        }
+        if changed { self.rewrite_all(); }
+        return changed;
+    }
+
     // C2 `get` of a `make`: instruction i is `get` of the result of the live `make` def[v] at an
     // int constant index below that `make`'s operand count; its result becomes that operand. An
     // array `make` has one operand per element, so the index is in range and nothing traps.
@@ -943,7 +1008,9 @@ pub fn run(m: &mut model.Module) -> u32 {
         let one = nb == 1;
         let mut rounds: u32 = 0;
         loop {
-            let c1 = if one then false else b.single_edge_params();
+            let c1a = if one then false else b.single_edge_params();
+            let c1b = if one then false else b.same_arg_params();
+            let c1 = c1a || c1b;
             let c2 = b.fold_constants(m, &cl);
             let c3 = b.fold_branches(&*m);
             let c4 = if one then false else b.drop_unreachable();

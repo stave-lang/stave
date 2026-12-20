@@ -276,7 +276,7 @@ X2-X7 fix every block's place and every instruction's place; the numbering of `F
 body; fns are independent. Every block of the body is reachable at the start of a round (X keeps
 reachability, C4 restores it).
 
-**C0. Rounds.** One clean-up round is C1, C2, C3, C4, C5, C6 in this order, each run to its own
+**C0. Rounds.** One clean-up round is C1, C1b, C2, C3, C4, C5, C6 in this order, each run to its own
 normal form or fixpoint. Rounds repeat until a round changes nothing. Every change lowers
 `edges + blocks + instructions + block params + cbr and switch terminators` and none raises it,
 so the loop ends. [N: iterating a function to its fixpoint is a function.]
@@ -286,6 +286,20 @@ params: each is replaced everywhere by that edge's argument at its position, and
 arguments are dropped. All such blocks at once; when an argument is itself a replaced param, the
 replacement is followed to its end (no chain is a cycle: a cycle of single-edge blocks is not
 reachable). [N: one simultaneous substitution.]
+
+**C1b. Params with one argument.** Then, until no param qualifies: a param `p` of a block `X`
+other than `b0` with two or more incoming edges, whose arguments at `p`'s position on all of them
+(followed through the replacements so far), those that are `p` itself left out, are one operand
+`a`, is replaced everywhere by `a`, and deleted with the argument at its position on every edge
+into `X`; the other params keep their order. `a` dominates `X`: every edge into `X` from a block
+that `X` does not dominate passes `a`, and an edge from a block that `X` dominates passes `a` or
+`p`, so every path from `b0` to `X` passes `a`'s definition, and `p` is `a` on every execution.
+In the loop `b1(%1: t0, %2: t0)` entered by `br b1(0, 5)` and continued by `br b1(%7, %2)`, `%2`
+is replaced by 5 and `b1` keeps `(%1: t0)`; C2 then folds `add.wrap t0 %2 8993` and the compare
+that reads it, and C3, C4 delete the loop body when the compare was its test (section 10.12).
+[N: replacing a param only makes two operands one, so a param that qualifies keeps qualifying
+until it is replaced, and the set of replaced params and their operands is the same in every
+order.]
 
 **C2. Constant folding.** An instruction whose op's `fold` is `int`, whose operands are all int
 constants, and whose result below is defined, is deleted, and every use of its result reads the
@@ -760,7 +774,8 @@ b9(%8: t0):
 }
 ```
 
-Clean-up of `main`, round 1: C1 nothing (`b3`, `b6`, `b9` have two edges); C2 folds `mul 5 3` =
+Clean-up of `main`, round 1: C1 nothing (`b3`, `b6`, `b9` have two edges), C1b nothing (each
+edge pair passes two operands); C2 folds `mul 5 3` =
 15, `add 5 1` = 6, `mul 7 3` = 21, `add 7 1` = 8; C3 makes `b0` `br b1()`, `b3` `br b5()`, `b6`
 `br b8()`; C4 deletes `b2`, `b4`, `b7`; C5 merges `b1` into `b0`, `b5` into `b3`, `b8` into `b6`,
 leaving `b0: br b3(15)`, `b3(%2): %4 = add t0 %2 1 !2; br b6(%4)`, `b6(%5): br b9(8)`,
@@ -1554,6 +1569,44 @@ fn @0 m.f(t0) -> t0 {
 b0(%0: t0):
   %1 = sub t0 0 %0
   ret %1
+}
+```
+
+### 10.12 A param with one argument besides itself (C1b)
+
+`t0` is `int u 64`, `t1` `bool`. `b1`'s `%2` gets 5 from `b0` and itself from `b3`.
+
+```
+fn @0 m.g(t0) -> t0 {
+b0(%0: t0):
+  br b1(0, 5, %0)
+b1(%1: t0, %2: t0, %3: t0):
+  %4 = lt t1 %1 4
+  cbr %4 b2() b4(%3)
+b2():
+  %5 = add.wrap t0 %2 8993
+  %6 = lt t1 %5 %2
+  cbr %6 b3() b4(%3)
+b3():
+  %7 = add t0 %1 1
+  %8 = mul.wrap t0 %3 31
+  br b1(%7, %2, %8)
+b4(%9: t0):
+  ret %9
+}
+```
+
+Round 1: C1 nothing (`b1` and `b4` have two edges); C1b replaces `%2` by 5 and `%9` by `%3`
+(both edges into `b4` pass `%3`) and drops them with their arguments; C2 folds `%5` = 8998 and
+`%6 = lt t1 8998 5` = 0; C3 makes `b2` `br b4()`; C4 deletes `b3`, the only block besides `b0`
+with an edge into `b1`. Round 2: C1 replaces `%1` by 0 and `%3` by `%0`; C2 folds `lt t1 0 4` = 1;
+C3 makes `b1` `br b2()`; C5 merges `b1`, `b2`, `b4` into `b0`, which ends `ret %0`. Round 3
+changes nothing. After `C*`:
+
+```
+fn @0 m.g(t0) -> t0 {
+b0(%0: t0):
+  ret %0
 }
 ```
 
