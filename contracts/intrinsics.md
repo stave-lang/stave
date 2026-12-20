@@ -366,6 +366,13 @@ list):
   E0709) and std's calls go to `runtime.alloc`;
   `std.slice.copy_raw(dst: *mut u8, src: *const u8, n: usize)`, the native code of
   `copy_bytes`; `std.slice.fill_raw(dst: *mut u8, val: u8, n: usize)`, that of `fill_bytes`;
+- the slice parts of `std.mem`, whose calls lowering emits as the IR ops their bodies stand
+  for (no call, no slot, no site): `slice`, `slice_mut`, `str_from` (`owner, p, len`) as
+  `slice.make p len`; `slice_ptr`, `slice_ptr_mut`, `str_ptr` as `slice.ptr`, an exact `cast` to
+  `usize` and one to the raw pointer type (the int cast is the element pointer's use the bounds
+  audit accepts, checked-ir.md "Audit"); `str_bytes` of a string constant as `slice.make` of that
+  pointer and the constant length (of any other `&str` it stays a call). A program whose std lacks
+  one calls the fn;
 - compiler-emitted symbols: `_start`, `__stave_main`, `__stave_signal`, `__stave_thread_start`,
   `__stave_site_table`, `__stave_pc_table`, `__stave_stack_table` (and `__stave_rt` on PTX);
 - `std.cell.UnsafeCell`, the only interior-mutability type: `&T` is readonly for the optimizer

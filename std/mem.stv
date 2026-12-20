@@ -91,7 +91,10 @@ fn offset_mut<T: view>(p: *mut T, i: usize) -> *mut T {
     return ((p as usize) +% i *% type_size::<T>()) as *mut T;
 }
 
-// (data, len) of a slice and of a str (A3).
+// (data, len) of a slice and of a str (A3). The compiler lowers a call of `slice_ptr`,
+// `slice_ptr_mut`, `str_ptr`, `slice`, `slice_mut`, `str_from`, and `str_bytes` of a string
+// literal as the IR slice ops these bodies stand for, with no call and no stack slot
+// (contracts/intrinsics.md "Paths fixed by the compiler"); the bodies give the same results.
 pub fn slice_ptr<T: view>(xs: &[T]) -> *const T {
     let parts = unsafe("a slice reference is (data pointer, length)") *(&xs as *const &[T] as *const [usize; 2]);
     return parts[0] as *const T;

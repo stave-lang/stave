@@ -20,6 +20,7 @@ import ir.generated.intrinsic_table;
 import ir.generated.ir_text_terminals;
 import ir.intrinsics;
 import ir.model;
+import ir.types;
 import prims.xxhash;
 import std.mem;
 import std.vec;
@@ -172,6 +173,7 @@ impl lw.Lower {
             self.never_value();
             return;
         }
+        if self.mem_part(x, decl, opnds, ret) { return; }
         if self.kernel_only {
             if decl == x.kn.panic_user_site && decl != NONE {
                 let z = self.int(0);
@@ -220,6 +222,57 @@ impl lw.Lower {
             self.f.last_site = NONE;
         }
         self.call_result(x, r, ret);
+    }
+
+    // A call of a `std.mem` slice-part fn (`lw_known` `mem_*`) as the IR ops its body stands
+    // for, with no call and no site (none of them can trap): whether it was lowered so (then the
+    // result is pushed). A `slice.ptr` reaches a raw pointer through an int cast, the one escape
+    // of an element pointer the bounds audit accepts (checked-ir.md step 5); `slice.make` of a
+    // raw pointer and a length is the form unsafe code emits.
+    fn mem_part(&mut self, x: &lw.In, decl: u32, opnds: &[u64], ret: u32) -> bool {
+        if decl == NONE { return false; }
+        let k = &x.kn;
+        let make = decl == k.mem_slice || decl == k.mem_slice_mut || decl == k.mem_str_from;
+        let ptr = decl == k.mem_slice_ptr || decl == k.mem_slice_ptr_mut || decl == k.mem_str_ptr;
+        let bytes = decl == k.mem_str_bytes;
+        if !make && !ptr && !bytes { return false; }
+        let rt = self.ret_of(ret);
+        if rt == NONE || opnds.len() != (if make then 3usize else 1usize) { return false; }
+        let (inner, mutable, raw) = self.pointee(rt);
+        if inner == NONE { return false; }
+        if make {
+            let r = self.op2(ir_text_terminals.IR_T_SLICE_DOT_MAKE, rt, opnds[1], opnds[2]);
+            self.value(r, ret);
+            return true;
+        }
+        let us = self.t_usize();
+        if ptr {
+            if !raw { return false; }
+            let ep = self.t_ref(mutable, inner);
+            let p = self.op1(ir_text_terminals.IR_T_SLICE_DOT_PTR, ep, opnds[0]);
+            let a = self.op1(ir_text_terminals.IR_T_KW_CAST, us, p);
+            let r = self.op1(ir_text_terminals.IR_T_KW_CAST, rt, a);
+            self.value(r, ret);
+            return true;
+        }
+        // `str_bytes` of a string constant only: its length is the constant, and the pointer goes
+        // through an int. Of any other str it stays a call, whose result the bounds facts take
+        // as opaque: a `slice.len` of the str would reach them as the `slice.len` of a constant
+        // once the release passes put a literal argument in, which they cannot fold.
+        let s = opnds[0];
+        if lw.o_kind(s) != model.O_STR || self.f.pruned > 0 { return false; }
+        let lo = self.jobs.str_lo.as_slice()[self.jobs.str_lo.len() - 1] as usize;
+        let len = self.jobs.str_of(lo + lw.o_id(s) as usize).len();
+        let u8t = self.t_int(false, types.W_8);
+        let ep = self.t_ref(false, u8t);
+        let rp = self.t_ptr(false, u8t);
+        let p = self.op1(ir_text_terminals.IR_T_SLICE_DOT_PTR, ep, s);
+        let a = self.op1(ir_text_terminals.IR_T_KW_CAST, us, p);
+        let q = self.op1(ir_text_terminals.IR_T_KW_CAST, rp, a);
+        let n = self.int(len as u64);
+        let r = self.op2(ir_text_terminals.IR_T_SLICE_DOT_MAKE, rt, q, n);
+        self.value(r, ret);
+        return true;
     }
 
     // Pushes the value of a call that returned r (`NO`: nothing) for a callee returning

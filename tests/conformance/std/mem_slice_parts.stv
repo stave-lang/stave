@@ -1,0 +1,71 @@
+//~ STDOUT mem_slice_parts.stdout
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Bounds at mem_slice_parts.stv:68:"
+// The `std.mem` slice parts, which the compiler lowers as the IR ops they stand for: `slice`,
+// `slice_mut` and `str_from` rebuild what `slice_ptr`, `slice_ptr_mut` and `str_ptr` take apart,
+// `str_bytes` of a literal and of a str value give the same bytes, and the results index,
+// sub-slice and bounds-check like any slice (an index past the length still traps: the last
+// line of main).
+import std.io;
+import std.mem;
+import std.vec;
+
+fn bytes_sum(b: &[u8]) -> u64 {
+    let mut s: u64 = 0;
+    for i in 0..b.len() {
+        s = s + (b[i] as u64);
+    }
+    return s;
+}
+
+fn first_word(s: &str) -> u64 {
+    let b = mem.str_bytes(s);
+    let mut i: usize = 0;
+    while i < b.len() && b[i] != 32 {
+        i = i + 1;
+    }
+    return bytes_sum(&b[0..i]);
+}
+
+fn main() -> i32 {
+    let mut v = vec.Vec::<u32>.new();
+    for i in 0u32..10 {
+        v.push(i * 3);
+    }
+    let p = mem.slice_ptr(v.as_slice());
+    let s = unsafe("p..p+10 are the elements of v, alive and unchanged while s is used") mem.slice(&v, p, 10);
+    let s4 = s[4];
+    let n = s.len();
+    io.print(f"slice: len {n}, s[4] {s4}\n");
+    let q = mem.slice_ptr_mut(v.as_mut_slice());
+    {
+        let m = unsafe("q..q+10 are the elements of v, lent exclusively while m is used") mem.slice_mut(&mut v, q, 10);
+        m[9] = 1000;
+        let end3 = &m[7..10];
+        let t0 = end3[0];
+        let tl = end3.len();
+        io.print(f"slice_mut: tail len {tl}, tail[0] {t0}\n");
+    }
+    let last = v[9];
+    io.print(f"written through slice_mut: {last}\n");
+    let text = "hello stave world";
+    let b = mem.str_bytes(text);
+    let lit = mem.str_bytes("hello stave world");
+    let same = b.eq(lit) && (mem.str_ptr(text) as usize) == (mem.slice_ptr(b) as usize);
+    let bl = b.len();
+    io.print(f"str_bytes: len {bl}, literal equal {same}\n");
+    let w1 = first_word(text);
+    let w2 = first_word("hello");
+    io.print(f"first word sums: {w1} {w2}\n");
+    let sp = mem.str_ptr(text);
+    let anchor: u32 = 0;
+    let mid = unsafe("bytes 6..11 of text are the ASCII word stave in static program data, valid UTF-8 that outlives anchor") mem.str_from(&anchor, ((sp as usize) + 6) as *const u8, 5);
+    let ml = mid.len();
+    io.print(f"str_from: {mid} ({ml} bytes)\n");
+    let p2 = mem.slice_ptr(v.as_slice());
+    let s2 = unsafe("p2..p2+10 are the elements of v, alive and unchanged while s2 is used") mem.slice(&v, p2, 10);
+    let k: usize = 10 + (last as usize) / 1000;
+    let bad = s2[k];
+    io.print(f"unreachable {bad}\n");
+    return 0;
+}

@@ -73,6 +73,17 @@ pub struct Known {
     pub panic_abort: u32,
     pub gpu_rt_launch: u32,
     pub gpu_available: u32,
+    // the `std.mem` slice parts, lowered as the IR ops they are, not called (`lw_call`):
+    // `slice`, `slice_mut`, `str_from` (`slice.make`), `slice_ptr`, `slice_ptr_mut`, `str_ptr`
+    // (`slice.ptr` through an int), `str_bytes` of a string constant (`slice.make` of its
+    // pointer and length)
+    pub mem_slice: u32,
+    pub mem_slice_mut: u32,
+    pub mem_str_from: u32,
+    pub mem_slice_ptr: u32,
+    pub mem_slice_ptr_mut: u32,
+    pub mem_str_ptr: u32,
+    pub mem_str_bytes: u32,
 }
 
 fn lookup_builtin_item(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned, mod_name: &str, item_name: &str) -> u32 {
@@ -150,6 +161,13 @@ pub fn build(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &i
         panic_abort: NONE,
         gpu_rt_launch: NONE,
         gpu_available: NONE,
+        mem_slice: NONE,
+        mem_slice_mut: NONE,
+        mem_str_from: NONE,
+        mem_slice_ptr: NONE,
+        mem_slice_ptr_mut: NONE,
+        mem_str_ptr: NONE,
+        mem_str_bytes: NONE,
     };
     kn.t_option = kn.find("std.core.Option");
     kn.t_result = kn.find("std.core.Result");
@@ -193,5 +211,12 @@ pub fn build(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &i
     kn.panic_abort = kn.find("runtime.panic.abort");
     kn.gpu_rt_launch = lookup_builtin_item(fl, md, ds, nm, "std.gpu", "rt_launch");
     kn.gpu_available = lookup_builtin_item(fl, md, ds, nm, "runtime.gpu_probe", "available");
+    kn.mem_slice = lookup_builtin_item(fl, md, ds, nm, "std.mem", "slice");
+    kn.mem_slice_mut = lookup_builtin_item(fl, md, ds, nm, "std.mem", "slice_mut");
+    kn.mem_str_from = lookup_builtin_item(fl, md, ds, nm, "std.mem", "str_from");
+    kn.mem_slice_ptr = lookup_builtin_item(fl, md, ds, nm, "std.mem", "slice_ptr");
+    kn.mem_slice_ptr_mut = lookup_builtin_item(fl, md, ds, nm, "std.mem", "slice_ptr_mut");
+    kn.mem_str_ptr = lookup_builtin_item(fl, md, ds, nm, "std.mem", "str_ptr");
+    kn.mem_str_bytes = lookup_builtin_item(fl, md, ds, nm, "std.mem", "str_bytes");
     return kn;
 }
