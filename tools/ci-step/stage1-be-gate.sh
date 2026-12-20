@@ -39,6 +39,8 @@
 #     golden-lib.sh); off compares against stage0; write/measure record/measure them.
 #   STAVE_STAGE1_BIN=PATH                 pre-built stage1 binary (skips cargo/stage0 build
 #     when STAVE_GOLDEN is non-off; builds $BETOOL and supplies $STAGE1).
+#   STAVE_BETOOL_BIN=PATH                 with STAVE_STAGE1_BIN: absolute path of a betool that
+#     compiler built, used instead of building one.
 # Internal: stage1-be-gate.sh --one N TARGET MODE ROOT makes one text of root N (run in parallel
 # by xargs).
 set -eu
@@ -135,7 +137,8 @@ fi
 mkdir -p "$OUT"
 be_stage1_built=0
 if [ "$STAVE_GOLDEN" != off ] && [ -n "${STAVE_STAGE1_BIN:-}" ]; then
-  "$STAGE1" build "$ROOT/compiler/betool" -o "$BETOOL" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
+  if [ -x "${STAVE_BETOOL_BIN:-}" ]; then cp "$STAVE_BETOOL_BIN" "$BETOOL"
+  else "$STAGE1" build "$ROOT/compiler/betool" -o "$BETOOL" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }; fi
   be_stage1_built=1
 elif [ "$STAVE_GOLDEN" != off ] && [ ! -d "$ROOT/crates/stave-cli" ]; then
   seed=$(sh "$ROOT/tools/ci-step/seed.sh" fetch) || exit 1

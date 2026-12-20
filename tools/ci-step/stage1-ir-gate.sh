@@ -50,6 +50,7 @@
 #     tests/golden/ir/; the round trip hashes (roundtrip*.sha) go to the manifest dir
 #     (golden-lib.sh). `off` is refused: there is no stage0 to compare against.
 #   STAVE_STAGE1_BIN=PATH                 pre-built stage1 binary (skips the seed build).
+#   STAVE_IRMUT_BIN=PATH                  absolute path of a pre-built irmut (skips its build).
 #   tools/ci-step/run.sh stage1-ir-gate [K/N]
 # Internal: stage1-ir-gate.sh --one N ROOT compares one root (run in parallel by xargs).
 set -eu
@@ -132,7 +133,8 @@ if [ -z "${STAVE_STAGE1_BIN:-}" ]; then
   seed=$(sh "$ROOT/tools/ci-step/seed.sh" fetch) || exit 1
   PATH="/bin:/usr/bin" STAVE_STD_DIR="$ROOT" timeout 1800 "$seed" build "$ROOT/compiler" -o "$S1" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
 fi
-"$S1" build "$ROOT/compiler/irmut" -o "$OUT/irmut" >"$OUT/irmut-build.log" 2>&1 || { cat "$OUT/irmut-build.log"; exit 1; }
+if [ -x "${STAVE_IRMUT_BIN:-}" ]; then cp "$STAVE_IRMUT_BIN" "$OUT/irmut"
+else "$S1" build "$ROOT/compiler/irmut" -o "$OUT/irmut" >"$OUT/irmut-build.log" 2>&1 || { cat "$OUT/irmut-build.log"; exit 1; }; fi
 
 # Optimizer goldens (opt-passes.md "Gates").
 fail=0
