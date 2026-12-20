@@ -50,6 +50,16 @@ pub fn kbit(k: u8) -> u8 {
     return 1u8 <<% (k & 7);
 }
 
+// The bit of register r in a set of registers of all files: general registers from bit 0, vector
+// registers from bit 16, mask registers from bit 32.
+pub fn rbit(r: cg.R) -> u64 {
+    return match r {
+        cg.R.G(g) => 1u64 << (g.num() as u64),
+        cg.R.X(x) => 1u64 << (16 + (x.num() & 15) as u64),
+        cg.R.K(k) => 1u64 << (32 + (k & 7) as u64),
+    };
+}
+
 pub fn same_reg(a: cg.R, b: cg.R) -> bool {
     match a {
         cg.R.G(x) => {

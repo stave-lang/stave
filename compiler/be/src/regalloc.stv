@@ -79,7 +79,9 @@ impl Copy for Pools {}
 // `float_used`: register i of the int / float pool is some value's (a float's or a vector's
 // alike). Per clobbering instruction (its index in the body, ascending) each value of a scratch
 // register live across it, `saves_v[k]` at `saves_at[k]`, ascending values per instruction: the
-// back end stores the value to its home before the instruction and loads it back after.
+// back end stores the value to its home before the instruction and loads it back after. Per
+// block (empty when no value has a register) the registers of the values live-in at it: bit r
+// for register r of the int pool, bit 32 + r for the float pool.
 pub struct Assignment {
     pub reg: vec.Vec<u8>,
     pub first: vec.Vec<u32>,
@@ -88,6 +90,7 @@ pub struct Assignment {
     pub float_used: u32,
     pub saves_at: vec.Vec<u32>,
     pub saves_v: vec.Vec<u32>,
+    pub live_in: vec.Vec<u64>,
 }
 
 impl Assignment {
@@ -157,7 +160,7 @@ pub fn assign(m: &model.Module, f: usize, order: &[u32], class: &[u8], clobbers:
     let bd = blocks.body(m, f);
     let nb = bd.nb;
     let nv = bd.nv;
-    let mut out = Assignment.{ reg: col.filled(nv, NO_REG), first: col.filled(nv, 0u32), last: col.filled(nv, 0u32), int_used: 0, float_used: 0, saves_at: vec.Vec::<u32>.new(), saves_v: vec.Vec::<u32>.new() };
+    let mut out = Assignment.{ reg: col.filled(nv, NO_REG), first: col.filled(nv, 0u32), last: col.filled(nv, 0u32), int_used: 0, float_used: 0, saves_at: vec.Vec::<u32>.new(), saves_v: vec.Vec::<u32>.new(), live_in: vec.Vec::<u64>.new() };
     if !bd.contiguous(m) { return out; }
     let ints = pools.int_saved as usize + pools.int_scratch as usize;
     let floats = pools.float_saved as usize + pools.float_scratch as usize;
@@ -468,6 +471,16 @@ pub fn assign(m: &model.Module, f: usize, order: &[u32], class: &[u8], clobbers:
                 out.int_used = out.int_used | (1u32 << (r as u32));
             } else {
                 out.float_used = out.float_used | (1u32 << (r as u32));
+            }
+            // the interval's positions after the first are the blocks the value is live-in at
+            if out.live_in.len() == 0 { out.live_in = col.filled(nb, 0u64); }
+            let bit = 1u64 << ((base + r as usize) as u64);
+            let a0 = iv_start.as_slice()[i] as usize + 1;
+            let a1 = iv_start.as_slice()[i + 1] as usize;
+            for a in a0..a1 {
+                let x = order[iv_at.as_slice()[a] as usize] as usize;
+                let n = out.live_in.as_slice()[x] | bit;
+                out.live_in.as_mut_slice()[x] = n;
             }
         }
     }

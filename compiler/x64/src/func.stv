@@ -124,6 +124,8 @@ struct Owned {
     last: vec.Vec<u32>,
     saves_at: vec.Vec<u32>,
     saves_v: vec.Vec<u32>,
+    // per block the owned registers of the values live-in at it (`regs.rbit`)
+    live_in: vec.Vec<u64>,
 }
 
 fn has_cpuid(m: &model.Module, fi: usize) -> bool {
@@ -273,7 +275,7 @@ fn ownership(m: &model.Module, fi: usize, order: &[u32], class: &[u8], clobbers:
     }
     let cls_pass1 = if pred then plain.as_slice() else class;
     let asg = regalloc.assign(m, fi, order, cls_pass1, clobbers, pools);
-    let regalloc.Assignment.{ reg: asg_reg, first: mut first, last: mut last, int_used: _, float_used: _, saves_at: mut saves_at, saves_v: mut saves_v } = asg;
+    let regalloc.Assignment.{ reg: asg_reg, first: mut first, last: mut last, int_used: _, float_used: _, saves_at: mut saves_at, saves_v: mut saves_v, live_in: pool_in } = asg;
     let mut gown: u16 = 0;
     let mut xown: u16 = 0;
     let mut reg = vec.Vec::<Option<cg.R>>.with_capacity(asg_reg.len());
@@ -282,14 +284,24 @@ fn ownership(m: &model.Module, fi: usize, order: &[u32], class: &[u8], clobbers:
         if r == regalloc.NO_REG {
             reg.push(Option.None);
         } else if cls_pass1[v] != regalloc.CLASS_INT {
-            let x = asm.Xmm.of_low(regs.OWN_X_FIRST + (r % regs.OWN_X_COUNT));
-            xown = xown | regs.xbit(x);
-            reg.push(Option.Some(cg.R.X(x)));
+            reg.push(Option.Some(cg.R.X(pool_xmm(r))));
+            xown = xown | regs.xbit(pool_xmm(r));
         } else {
-            let g = if r < saved then regs.CALLEE_SAVED[r as usize] else regs.OWN_G_SCRATCH[((r - saved) as usize) % regs.OWN_G_SCRATCH.len()];
-            gown = gown | regs.bit(g);
-            reg.push(Option.Some(cg.R.G(g)));
+            reg.push(Option.Some(cg.R.G(pool_gpr(r))));
+            gown = gown | regs.bit(pool_gpr(r));
         }
+    }
+    let nb = m.fn_blk_n.as_slice()[fi] as usize;
+    let mut live_in = col.filled(nb, 0u64);
+    for b in 0..pool_in.len() {
+        if b >= nb { break; }
+        let w = pool_in.as_slice()[b];
+        let mut phys: u64 = 0;
+        for r in 0..32u8 {
+            if r < saved + (regs.OWN_G_SCRATCH.len() as% u8) && ((w >> (r as u64)) & 1) != 0 { phys = phys | regs.rbit(cg.R.G(pool_gpr(r))); }
+            if r < regs.OWN_X_COUNT && ((w >> (32 + r as u64)) & 1) != 0 { phys = phys | regs.rbit(cg.R.X(pool_xmm(r))); }
+        }
+        live_in.as_mut_slice()[b] = phys;
     }
     let mut kown: u8 = 0;
     if pred {
@@ -299,6 +311,16 @@ fn ownership(m: &model.Module, fi: usize, order: &[u32], class: &[u8], clobbers:
         }
         let mpools = regalloc.Pools.{ int_saved: 0, int_scratch: regs.OWN_K_COUNT, float_saved: 0, float_scratch: 0, vec_saved: 0 };
         let masg = regalloc.assign(m, fi, order, masks.as_slice(), clobbers, mpools);
+        for b in 0..masg.live_in.len() {
+            let w = masg.live_in.as_slice()[b];
+            if b >= live_in.len() { break; }
+            for r in 0..regs.OWN_K_COUNT {
+                if ((w >> (r as u64)) & 1) != 0 {
+                    let n = live_in.as_slice()[b] | regs.rbit(cg.R.K(regs.OWN_K_FIRST + r));
+                    live_in.as_mut_slice()[b] = n;
+                }
+            }
+        }
         for v in 0..masg.reg.len() {
             let r = masg.reg.as_slice()[v];
             if r == regalloc.NO_REG { continue; }
@@ -323,7 +345,18 @@ fn ownership(m: &model.Module, fi: usize, order: &[u32], class: &[u8], clobbers:
             saves_v = vs;
         }
     }
-    return Owned.{ reg: reg, gown: gown, xown: xown, kown: kown, first: first, last: last, saves_at: saves_at, saves_v: saves_v };
+    return Owned.{ reg: reg, gown: gown, xown: xown, kown: kown, first: first, last: last, saves_at: saves_at, saves_v: saves_v, live_in: live_in };
+}
+
+// The general register of int pool index r.
+fn pool_gpr(r: u8) -> asm.Gpr {
+    let saved = regs.CALLEE_SAVED.len() as% u8;
+    return if r < saved then regs.CALLEE_SAVED[r as usize] else regs.OWN_G_SCRATCH[((r - saved) as usize) % regs.OWN_G_SCRATCH.len()];
+}
+
+// The vector register of float pool index r.
+fn pool_xmm(r: u8) -> asm.Xmm {
+    return asm.Xmm.of_low(regs.OWN_X_FIRST + (r % regs.OWN_X_COUNT));
 }
 
 // Per value: read in a block emitted before the block that defines it.
@@ -387,7 +420,17 @@ fn is_hint_op(op: u16) -> bool {
     if op == tk.IR_T_VEC_DOT_EQ || op == tk.IR_T_VEC_DOT_NE || op == tk.IR_T_VEC_DOT_LT || op == tk.IR_T_VEC_DOT_LE || op == tk.IR_T_VEC_DOT_GT || op == tk.IR_T_VEC_DOT_GE { return true; }
     if op == tk.IR_T_VEC_DOT_LOAD || op == tk.IR_T_VEC_DOT_LOAD_ALIGNED { return true; }
     if op == tk.IR_T_VEC_DOT_REDUCE_ADD || op == tk.IR_T_VEC_DOT_REDUCE_ADD_WRAP || op == tk.IR_T_VEC_DOT_REDUCE_MIN || op == tk.IR_T_VEC_DOT_REDUCE_MAX || op == tk.IR_T_VEC_DOT_REDUCE_AND || op == tk.IR_T_VEC_DOT_REDUCE_OR { return true; }
+    if op == tk.IR_T_VEC_DOT_PERMUTE || op == tk.IR_T_VEC_DOT_WIDEN_LO || op == tk.IR_T_VEC_DOT_WIDEN_HI || op == tk.IR_T_KW_SELECT { return true; }
     return op == tk.IR_T_MASK_DOT_TO_BITS;
+}
+
+// Whether the two operands of op may trade places.
+fn is_commutative(op: u16) -> bool {
+    if op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_MUL || op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_MUL_DOT_WRAP { return true; }
+    if op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR { return true; }
+    if op == tk.IR_T_VEC_DOT_ADD || op == tk.IR_T_VEC_DOT_MUL || op == tk.IR_T_VEC_DOT_ADD_DOT_WRAP || op == tk.IR_T_VEC_DOT_MUL_DOT_WRAP { return true; }
+    if op == tk.IR_T_VEC_DOT_AND || op == tk.IR_T_VEC_DOT_OR || op == tk.IR_T_VEC_DOT_XOR || op == tk.IR_T_VEC_DOT_EQ || op == tk.IR_T_VEC_DOT_NE { return true; }
+    return op == tk.IR_T_MASK_DOT_AND || op == tk.IR_T_MASK_DOT_OR || op == tk.IR_T_MASK_DOT_XOR;
 }
 
 fn compile_with(m: &model.Module, cx: &cg.Ctx, f: u32, release: bool) -> Result<Compiled, cg.Fault> {
@@ -426,7 +469,21 @@ fn compile_with(m: &model.Module, cx: &cg.Ctx, f: u32, release: bool) -> Result<
             early = vec.Vec::<bool>.new();
             fin = ownership(m, fi, g.an.rpo.as_slice(), class.as_slice(), clobbers.as_slice());
         }
-        let Owned.{ reg: own_reg, gown: own_g, xown: own_x, kown: own_k, first: own_first, last: own_last, saves_at: own_saves_at, saves_v: own_saves_v } = fin;
+        let Owned.{ reg: own_reg, gown: own_g, xown: own_x, kown: own_k, first: own_first, last: own_last, saves_at: own_saves_at, saves_v: own_saves_v, live_in: own_in } = fin;
+        let mut own_out = col.filled(own_in.len(), 0u64);
+        for b in 0..own_in.len() {
+            let row = g.blk_lo as usize + b;
+            let tl = m.blk_tgt_lo.as_slice()[row] as usize;
+            let tn = m.blk_tgt_n.as_slice()[row] as usize;
+            let mut w: u64 = 0;
+            for t in tl..tl + tn {
+                let s = m.tgt_blk.as_slice()[t] as usize;
+                if s < own_in.len() { w = w | own_in.as_slice()[s]; }
+            }
+            own_out.as_mut_slice()[b] = w;
+        }
+        g.an.own_in = own_in;
+        g.an.own_out = own_out;
         g.own = own_reg;
         g.gown = own_g;
         g.xown = own_x;
@@ -753,42 +810,78 @@ impl cg.Cg {
         return self.put_home(v, r, m);
     }
 
-    // The owned register of a param of the block's only successor, when instruction i's result
-    // is nothing but that param's next value.
+    // The owned register R of the param that instruction i's result is the next value of: the
+    // result's one use is an argument of block row b's `br`, or of one target of its `cbr` when
+    // no value holding R is live into the other target. R must be free to write at i: no other
+    // value holds it in the block and the param is read no later than i, or its one holder in the
+    // block is an operand of the result's type that i reads before writing its result (operand
+    // 0, either operand of a commutative op), whose last read is i, and that is live into no
+    // successor.
     fn edge_hint(&self, b: usize, i: u32) -> Option<cg.R> {
         let v = self.ins_res(i);
         if v == cg.NONE || (v as usize) >= self.uses.len() || self.uses[v as usize] != 1 { return Option.None; }
+        let op = self.op(i);
+        if !is_hint_op(op) { return Option.None; }
         let m = self.m;
-        if m.blk_tkind.as_slice()[b] != model.TM_BR { return Option.None; }
-        let t = m.blk_tgt_lo.as_slice()[b] as usize;
-        let tb = m.tgt_blk.as_slice()[t];
+        let kind = m.blk_tkind.as_slice()[b];
+        if kind != model.TM_BR && kind != model.TM_CBR { return Option.None; }
+        let tl = m.blk_tgt_lo.as_slice()[b] as usize;
+        let tn: usize = if kind == model.TM_BR then 1usize else 2usize;
+        if (m.blk_tgt_n.as_slice()[b] as usize) != tn { return Option.None; }
+        let mut t = tn;
+        let mut j: u32 = cg.NONE;
+        for k in 0..tn {
+            let ol = m.tgt_opnd_lo.as_slice()[tl + k];
+            for a in 0..m.tgt_opnd_n.as_slice()[tl + k] {
+                let o = self.opnd(ol + a);
+                if o.kind == model.O_VALUE && o.id == v {
+                    t = k;
+                    j = a;
+                    break;
+                }
+            }
+            if j != cg.NONE { break; }
+        }
+        if j == cg.NONE { return Option.None; }
+        let tb = m.tgt_blk.as_slice()[tl + t];
         if (tb as usize) >= self.labels.len() { return Option.None; }
         let tb_row = (self.blk_lo + tb) as usize;
-        let p0 = m.blk_val_lo.as_slice()[tb_row];
-        let pn = m.blk_param_n.as_slice()[tb_row];
-        let ol = m.tgt_opnd_lo.as_slice()[t];
-        let on = m.tgt_opnd_n.as_slice()[t];
-        let mut j: u32 = cg.NONE;
-        for k in 0..on {
-            let o = self.opnd(ol + k);
-            if o.kind == model.O_VALUE && o.id == v {
-                j = k;
-                break;
-            }
-        }
-        if j == cg.NONE || j >= pn { return Option.None; }
-        let p = p0 + j;
+        if j >= m.blk_param_n.as_slice()[tb_row] { return Option.None; }
+        let p = m.blk_val_lo.as_slice()[tb_row] + j;
         let mut rp = cg.R.K(0);
         match self.owned(p) {
             Option.Some(r) => { rp = r; }
             Option.None => { return Option.None; }
         }
+        let bit = regs.rbit(rp);
+        if kind == model.TM_CBR {
+            let eb = m.tgt_blk.as_slice()[tl + 1 - t] as usize;
+            if eb == (tb as usize) || eb >= self.an.own_in.len() || (self.an.own_in[eb] & bit) != 0 { return Option.None; }
+        }
         let pi = p as usize;
         if pi >= self.first.len() || pi >= self.last.len() { return Option.None; }
-        if self.cur_at < self.first[pi] || self.cur_at > self.last[pi] { return Option.None; }
-        let lu = if pi < self.last_use.len() then self.last_use[pi] else cg.NONE;
-        if lu != cg.NONE && lu > self.pos { return Option.None; }
-        if is_hint_op(self.op(i)) { return Option.Some(rp); }
+        if self.cur_at >= self.first[pi] && self.cur_at <= self.last[pi] {
+            let lu = if pi < self.last_use.len() then self.last_use[pi] else cg.NONE;
+            if lu != cg.NONE && lu > self.pos { return Option.None; }
+            return Option.Some(rp);
+        }
+        // R has one owner in the block: if it is the holder, R is dead after i
+        let bi = (b as% u32) - self.blk_lo;
+        if (bi as usize) >= self.an.own_out.len() || (self.an.own_out[bi as usize] & bit) != 0 { return Option.None; }
+        let a = self.args(i);
+        let n: u32 = if is_commutative(op) then 2u32 else 1u32;
+        for k in 0..n {
+            if k >= a.n { break; }
+            let o = self.opnd(a.lo + k);
+            if o.kind != model.O_VALUE || (o.id as usize) >= self.last_use.len() || self.last_use[o.id as usize] != self.pos { continue; }
+            if m.val_ty.as_slice()[(self.val_lo + o.id) as usize] != m.val_ty.as_slice()[(self.val_lo + v) as usize] { continue; }
+            match self.owned(o.id) {
+                Option.Some(r) => {
+                    if regs.same_reg(r, rp) { return Option.Some(rp); }
+                }
+                Option.None => {}
+            }
+        }
         return Option.None;
     }
 
