@@ -177,9 +177,6 @@ fn key_hash(c: u32, w: &[u32]) -> u64 {
 // given only this cannot read the instance `St` is in: the impl of a type, a unification, a
 // layout answer alike whichever instance was entered last.
 struct Tables {
-    // per type: 0 not asked, 1 no generic param or `Self` in it, 2 one; as long as the table of
-    // types was when `has_params` last ran
-    hp: vec.Vec<u8>,
     // pair(trait, impl) of each impl of a trait, sorted; an impl's methods by pair(impl, name)
     ti_keys: vec.Vec<u64>,
     imeth: umap.Map,
@@ -206,15 +203,15 @@ pub struct St {
 }
 
 impl St {
-    // The scratch for a table of ntypes types (it may grow), with the impls of each trait and the
-    // methods of each impl of ds read.
+    // The scratch, with the impls of each trait and the methods of each impl of ds read. Whether
+    // a type holds a param is the table's own fact (`types.Table.holds_param`): `ntypes` sizes
+    // nothing.
     pub fn new(ntypes: usize, ds: &decls.Decls) -> St {
         let mut st = St.{
             args: vec.Vec::<u32>.new(),
             sm: umap.Map.new(),
             sv: vec.Vec::<u32>.new(),
             tb: Tables.{
-                hp: col.filled(ntypes, 0u8),
                 ti_keys: vec.Vec::<u64>.new(),
                 imeth: umap.Map.new(),
                 lay: umap.Map.new(),
@@ -324,55 +321,6 @@ pub fn drop_words(ds: &decls.Decls, tc: &tc_rows.Typeck) -> (u32, u32) {
     return (lang_drop, drop_name);
 }
 
-// Whether type t holds a generic param (type or const) or `Self`. Each type is answered once
-// its components are, in postorder on a stack.
-fn has_params_at(tab: &types.Table, tb: &mut Tables, t: u32) -> bool {
-    if t as usize >= tab.len() { return false; }
-    while tb.hp.len() < tab.len() {
-        tb.hp.push(0);
-    }
-    if tb.hp.as_slice()[t as usize] != 0 { return tb.hp.as_slice()[t as usize] == 2; }
-    let mut stk = vec.Vec::<u32>.new();
-    let mut kids = vec.Vec::<u32>.new();
-    stk.push(t);
-    while stk.len() > 0 {
-        let u = stk.as_slice()[stk.len() - 1];
-        if tb.hp.as_slice()[u as usize] != 0 {
-            stk.truncate(stk.len() - 1);
-            continue;
-        }
-        let tag = tab.tag_of(u);
-        let mut p = tag == types.TK_PARAM || tag == types.TK_CONSTPARAM || tag == types.TK_SELF;
-        if !p && (tag == types.TK_ADT || tag == types.TK_ARRAY) {
-            let xs = tab.x(u);
-            let mut k: usize = 0;
-            while k + 2 < xs.len() {
-                if xs[k] == types.GA_PARAM { p = true; }
-                k = k + 3;
-            }
-        }
-        let mut pending = false;
-        if !p {
-            tab.kids(u, &mut kids);
-            for j in 0..kids.len() {
-                let c = kids.as_slice()[j];
-                if c as usize >= tab.len() { continue; }
-                let m = tb.hp.as_slice()[c as usize];
-                if m == 0 {
-                    stk.push(c);
-                    pending = true;
-                } else if m == 2 {
-                    p = true;
-                }
-            }
-        }
-        if pending { continue; }
-        tb.hp.as_mut_slice()[u as usize] = if p then 2u8 else 1u8;
-        stk.truncate(stk.len() - 1);
-    }
-    return tb.hp.as_slice()[t as usize] == 2;
-}
-
 // Whether the generic params of type pat (of an impl's self type, or of an argument of its
 // trait) take arguments that make it the concrete type t: each param's argument into out (3
 // words at 3 times its index; NONE in the first word: none yet).
@@ -402,7 +350,7 @@ fn unify_at(tab: &types.Table, tb: &mut Tables, pat: u32, t: u32, out: &mut vec.
             }
             continue;
         }
-        if !has_params_at(tab, tb, p) || tag != tab.tag_of(q) { return false; }
+        if !tab.holds_param(p) || tag != tab.tag_of(q) { return false; }
         let elem = tag == types.TK_ARRAY || tag == types.TK_SLICE || tag == types.TK_VECTOR || tag == types.TK_RANGE;
         if !elem && tab.a_of(p) != tab.a_of(q) { return false; }
         let xp = tab.x(p);
@@ -483,10 +431,9 @@ impl In {
         return if m == NONE then tok else m;
     }
 
-    // Whether type t holds a generic param (type or const) or `Self`; a type the table gained
-    // since the last question is answered as any other.
+    // Whether type t holds a generic param (type or const) or `Self`.
     pub fn has_params(&self, tab: &types.Table, st: &mut St, t: u32) -> bool {
-        return has_params_at(tab, &mut st.tb, t);
+        return tab.holds_param(t);
     }
 
     // Type t of the body being read in its instance (`St.args`): the table's type with the
@@ -495,7 +442,7 @@ impl In {
     pub fn sub(&self, tab: &types.Table, st: &mut St, t: u32) -> u32 {
         if st.args.len() == 0 || t == NONE || t == UNK || t == ERR { return t; }
         if t as usize >= tab.len() { return NONE; }
-        if !has_params_at(tab, &mut st.tb, t) { return t; }
+        if !tab.holds_param(t) { return t; }
         let mut stk = vec.Vec::<u32>.new();
         let mut kids = vec.Vec::<u32>.new();
         let mut xs = vec.Vec::<u32>.new();
@@ -516,7 +463,7 @@ impl In {
                 let mut pending = false;
                 for j in 0..kids.len() {
                     let c = kids.as_slice()[j];
-                    if (c as usize) < tab.len() && has_params_at(tab, &mut st.tb, c) && st.memo(c) == NONE {
+                    if (c as usize) < tab.len() && tab.holds_param(c) && st.memo(c) == NONE {
                         stk.push(c);
                         pending = true;
                     }
@@ -572,7 +519,7 @@ impl In {
     // Component c of a type `sub` is making: itself without params, else its substitution (NONE:
     // none in the table).
     fn subbed(&self, tab: &types.Table, st: &mut St, c: u32) -> u32 {
-        if !has_params_at(tab, &mut st.tb, c) { return c; }
+        if !tab.holds_param(c) { return c; }
         let m = st.memo(c);
         return if m == NF || m == NONE then NONE else m;
     }
@@ -584,12 +531,12 @@ impl In {
     pub fn sub_in(&self, tab: &mut types.Table, st: &mut St, t: u32) -> u32 {
         if t == NONE || t == UNK || t == ERR { return t; }
         if t as usize >= tab.len() { return NONE; }
-        if !has_params_at(tab, &mut st.tb, t) { return t; }
+        if !tab.holds_param(t) { return t; }
         if st.args.len() == 0 { return NONE; }
         let m = st.memo(t);
         if m != NONE && m != NF { return m; }
         let r = tab.subst(t, st.args.as_slice());
-        let ok = r != ERR && !has_params_at(tab, &mut st.tb, r);
+        let ok = r != ERR && !tab.holds_param(r);
         st.put(t, if ok then r else NF);
         return if ok then r else NONE;
     }
@@ -787,7 +734,7 @@ fn concrete(tab: &types.Table, st: &mut St) -> bool {
         let w = st.cargs.as_slice()[k];
         let a = st.cargs.as_slice()[k + 1];
         if w == types.GA_TYPE {
-            if a as usize >= tab.len() || has_params_at(tab, &mut st.tb, a) { return false; }
+            if a as usize >= tab.len() || tab.holds_param(a) { return false; }
         } else if w != types.GA_VALUE && w != types.GA_WIDE {
             return false;
         }
