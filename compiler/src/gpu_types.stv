@@ -100,6 +100,8 @@ pub struct GpuTypes {
     pub warp_all: u32,
     pub barrier: u32,
     pub shfl_sync: u32,
+    // whether the GPU rules may have something to check (`checked`); `sigs` sets it true
+    pub used: bool,
 }
 
 impl Copy for GpuTypes {}
@@ -204,6 +206,7 @@ pub fn empty() -> GpuTypes {
         warp_all: NONE,
         barrier: NONE,
         shfl_sync: NONE,
+        used: true,
     };
 }
 
@@ -323,9 +326,39 @@ pub fn from_sigs(gpu_mod: u32, ds: &decls.Decls, nm: &intern.Interned, tab: &typ
     return g;
 }
 
+// Whether the GPU rules may have something to check in a program of `md` and `ds`: `std.gpu`
+// is present and the target is a GPU, a fn is a `kernel fn`, or a module other than `std.gpu`
+// imports `std.gpu` or an item of it. There are no re-exports, so every use of a `std.gpu`
+// item (named, through an alias, a generic instance, or a signature type) starts in a module
+// that imports it.
+pub fn used_in(gt: &GpuTypes, md: &modules.Modules, ds: &decls.Decls, gpu_target: bool) -> bool {
+    let g = gt.gpu_mod;
+    if g == NONE { return false; }
+    if gpu_target { return true; }
+    for d in 0..ds.decls() {
+        if (ds.flags.as_slice()[d] & decls.F_KERNEL) != 0 { return true; }
+    }
+    for k in 0..md.imp_mod.len() {
+        if md.imp_mod.as_slice()[k] == g { continue; }
+        if md.imp_target.as_slice()[k] == g { return true; }
+        let lo = md.seg_off.as_slice()[k] as usize;
+        let hi = md.seg_off.as_slice()[k + 1] as usize;
+        for s in lo..hi {
+            if s < md.seg_mod.len() && md.seg_mod.as_slice()[s] == g { return true; }
+        }
+    }
+    return false;
+}
+
 impl GpuTypes {
     pub fn present(&self) -> bool {
         return self.gpu_mod != NONE;
+    }
+
+    // `std.gpu` is present and the program may use it (`used_in`): the GPU rules check bodies
+    // only then.
+    pub fn checked(&self) -> bool {
+        return self.gpu_mod != NONE && self.used;
     }
 
     pub fn is_mod_decl(&self, ds: &decls.Decls, d: u32) -> bool {

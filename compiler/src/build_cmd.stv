@@ -44,6 +44,7 @@ import generated.version;
 import gpu_borrow;
 import gpu_reach;
 import gpu_space;
+import gpu_types;
 import gpu_uniform;
 import harness;
 import holds;
@@ -1563,6 +1564,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     diag_names.names(&mut d, &rows, &md, &ds, &nm, set);
     stats.mark(dump_stats.S_RESOLVE, &mut clock, dump_stats.fns(&ds));
     let mut sg = sigs.build(fl, &md, &ds, &nm, set, &toks, &cut, &tree, &res);
+    sg.gpu.gt.used = gpu_types.used_in(&sg.gpu.gt, &md, &ds, bytes.is_gpu_target(target_row));
     let past = holds.holds_itself(&mut d, &mut sg, &ds, &md, &nm, &lx, set, &toks, &cut, &tree);
     let over = past != holds.OVER_NONE;
     if !over {

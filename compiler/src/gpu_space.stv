@@ -712,7 +712,7 @@ pub fn collect(
     tree: &ast.Ast,
 ) -> vec.Vec<u32> {
     let mut err = vec.Vec::<u32>.new();
-    if !sg.gpu.gt.present() { return err; }
+    if !sg.gpu.gt.checked() { return err; }
     for dd in 0..ds.decls() {
         let b = unsafety.body_of(tc, ds, tree, dd as% u32);
         if b.d == NONE { continue; }
@@ -753,7 +753,7 @@ pub fn collect_shared_limit(
     t: &lex.Tokens,
 ) -> vec.Vec<u32> {
     let mut err = vec.Vec::<u32>.new();
-    if !sg.gpu.gt.present() { return err; }
+    if !sg.gpu.gt.checked() { return err; }
     let mut buf = vec.Vec::<u8>.new();
     let mut lim = vec.Vec::<u8>.new();
     bytes.push_u64(&mut lim, LIMIT_SHARED_BYTES);
