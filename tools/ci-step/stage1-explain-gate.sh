@@ -7,7 +7,10 @@
 # registry code exits 0 with an empty stderr, its text form starts `EXXXX: `, its `--json` form is
 # one line of valid JSON with the contract's keys in order, and an unregistered code exits 2 with
 # an empty stdout. The stdout, stderr, and exit status of every command line are then compared
-# with tests/golden/explain/. Fails on any difference, listing the command lines.
+# with tests/golden/explain/: cases.rc holds every command line's exit status, cases.out and
+# cases.err its stdout and stderr where not empty, each under a header of its arguments alone,
+# so a code added to the registry adds its own lines and moves no other. Fails on any
+# difference, listing the command lines.
 # Env:
 #   STAVE_GOLDEN=write|check|measure  check (default) compares against tests/golden/explain/;
 #     write rewrites it.
@@ -90,17 +93,13 @@ chk() {
   rc1=0
   timeout 60 "$S1" explain "$@" >"$OUT/c.1.out" 2>"$OUT/c.1.err" || rc1=$?
   _desc=$(fmt_args "$@")
-  _out_bytes=$(wc -c <"$OUT/c.1.out")
-  _out_bytes=$((_out_bytes))
-  _err_bytes=$(wc -c <"$OUT/c.1.err")
-  _err_bytes=$((_err_bytes))
-  printf '%03d rc=%s | %s\n' "$n" "$rc1" "$_desc" >>"$OUT/cases.rc"
-  printf '=== CASE %03d (%sB) | %s ===\n' "$n" "$_out_bytes" "$_desc" >>"$OUT/cases.out"
-  cat "$OUT/c.1.out" >>"$OUT/cases.out"
-  printf '\n' >>"$OUT/cases.out"
-  printf '=== CASE %03d (%sB) | %s ===\n' "$n" "$_err_bytes" "$_desc" >>"$OUT/cases.err"
-  cat "$OUT/c.1.err" >>"$OUT/cases.err"
-  printf '\n' >>"$OUT/cases.err"
+  printf 'rc=%s | explain%s\n' "$rc1" "${_desc:+ $_desc}" >>"$OUT/cases.rc"
+  for _x in out err; do
+    [ -s "$OUT/c.1.$_x" ] || continue
+    printf '=== explain%s ===\n' "${_desc:+ $_desc}" >>"$OUT/cases.$_x"
+    cat "$OUT/c.1.$_x" >>"$OUT/cases.$_x"
+    printf '\n' >>"$OUT/cases.$_x"
+  done
 }
 
 broken() {
