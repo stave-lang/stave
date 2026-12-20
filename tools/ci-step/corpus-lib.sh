@@ -15,7 +15,7 @@ corpus_roots() {
     BEGIN { while ((getline p < pk) > 0) pkgs[++n] = p }
     { inside = 0; for (i = 1; i <= n; i++) if (index($0, pkgs[i] "/") == 1) { inside = 1; break }
       if (!inside) print }'
-  # byte order whatever the locale: the order numbers the roots (stack.sh samples by that number)
+  # byte order whatever the locale: the order numbers the roots
   for _b in $(printf '%s\n' "$ROOT"/bench/kernels/* "$ROOT"/bench/simd/* | LC_ALL=C sort); do
     if [ -f "$_b/stave.toml" ] || { [ -f "$_b" ] && [ "${_b%.stv}" != "$_b" ]; }; then echo "$_b"; fi
   done

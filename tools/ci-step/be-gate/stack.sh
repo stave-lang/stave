@@ -26,6 +26,11 @@ if [ -z "${STAVE_GOLDEN:-}" ] || ! command -v golden_manifest_init >/dev/null 2>
 stk_dir="$OUT/stack"
 stk_w="$stk_dir/w"
 mkdir -p "$stk_dir"
+# stk_sample: an awk function (run under LC_ALL=C), sampled(REL) is 1 for about a quarter of the
+# roots, REL a root's path below ROOT: the roots whose release emit text is hashed. It hashes the
+# name, so adding or removing a root leaves every other root in or out of the sample.
+stk_sample='function sampled(s,  i, h) { h = 0; for (i = 1; i <= length(s); i++) h = (h * 31 + ord[substr(s, i, 1)]) % 1000003; return h % 4 == 0 }
+  BEGIN { for (i = 1; i < 256; i++) ord[sprintf("%c", i)] = i }'
 be_stage1
 stk_c0=$(date +%s)
 if [ "${STAVE_STACK_CORPUS:-}" = keep ] && [ -d "$stk_w" ] && [ -f "$stk_dir/result.txt" ] && [ -f "$stk_dir/jobs.txt" ]; then
@@ -79,25 +84,27 @@ printf '%s\n' 'stave.ir 4 "x86_64-linux-v2" release opt' 'main @0' 'fn @0 main.m
   > "$stk_w/fixed-nostack/x86_64-linux-release/opt.txt"
 
 stk_keys="$stk_dir/keys.txt"
-# Build key table: FILE TARGET MODE STACK_KEY EMIT_KEY JOB_NO
-awk -v root="$ROOT/" -v w="$stk_w" '
+# Key table: FILE TARGET MODE STACK_KEY EMIT_KEY, EMIT_KEY `-` for a text whose emit form is not
+# hashed (a fixed text, a release text outside the sample)
+LC_ALL=C awk -v root="$ROOT/" -v w="$stk_w" "$stk_sample"'
   {
     n = $1; t = $2; m = $3;
     r = $4; if (index(r, root) == 1) r = substr(r, length(root) + 1);
     lvl = (m == "debug") ? "ir" : "opt";
-    printf "%s/%s/%s-%s/%s.txt %s %s %s/%s/%s/%s %s/%s/%s/emit %s\n", w, n, t, m, lvl, t, m, t, m, r, lvl, t, m, r, n
+    e = (m == "debug" || sampled(r)) ? t "/" m "/" r "/emit" : "-";
+    printf "%s/%s/%s-%s/%s.txt %s %s %s/%s/%s/%s %s\n", w, n, t, m, lvl, t, m, t, m, r, lvl, e
   }' "$stk_dir/jobs.txt" > "$stk_dir/all_keys.txt"
 for stk_syn in fixed-nomain fixed-nostack; do
-  printf '%s/x86_64-linux-debug/ir.txt x86_64-linux debug x86_64-linux/debug/%s/ir - 0\n' "$stk_w/$stk_syn" "$stk_syn"
-  printf '%s/x86_64-linux-release/opt.txt x86_64-linux release x86_64-linux/release/%s/opt - 0\n' "$stk_w/$stk_syn" "$stk_syn"
+  printf '%s/x86_64-linux-debug/ir.txt x86_64-linux debug x86_64-linux/debug/%s/ir -\n' "$stk_w/$stk_syn" "$stk_syn"
+  printf '%s/x86_64-linux-release/opt.txt x86_64-linux release x86_64-linux/release/%s/opt -\n' "$stk_w/$stk_syn" "$stk_syn"
 done >> "$stk_dir/all_keys.txt"
 : > "$stk_keys"
 : > "$stk_dir/texts.txt"
-while read -r stk_f stk_t stk_m stk_key stk_ekey stk_nr; do
+while read -r stk_f stk_t stk_m stk_key stk_ekey; do
   [ -s "$stk_f" ] || continue
   rm -f "${stk_f%.txt}.stack1" "${stk_f%.txt}.stack1.exit" "${stk_f%.txt}.stack1.err"
   printf '%s\n' "$stk_f" >> "$stk_dir/texts.txt"
-  printf '%s %s %s %s %s %s\n' "$stk_f" "$stk_t" "$stk_m" "$stk_key" "$stk_ekey" "$stk_nr" >> "$stk_keys"
+  printf '%s %s %s %s %s\n' "$stk_f" "$stk_t" "$stk_m" "$stk_key" "$stk_ekey" >> "$stk_keys"
 done < "$stk_dir/all_keys.txt"
 
 stk_s2=$(date +%s)
@@ -114,18 +121,17 @@ stk_all=0
 stk_ref=0
 stk_cg=0
 stk_arch=0
-emt_release_every=4
 emt_n=0
 : > "$stk_dir/compared.txt"
-while read -r stk_f stk_t stk_m stk_key stk_ekey stk_nr; do
+while read -r stk_f stk_t stk_m stk_key stk_ekey; do
   stk_d=$(dirname "$stk_f")
   stk_b="${stk_f%.txt}"
   stk_x=$(cat "$stk_b.stack1.exit" 2>/dev/null || echo none)
-  if [ "$stk_nr" != 0 ] && [ "$stk_ekey" != "-" ]; then
+  if [ "$stk_ekey" != "-" ]; then
     if [ "$stk_m" = debug ]; then
       emt_n=$((emt_n + 1))
       golden_manifest_add "$stk_manifest" "$stk_ekey" "$stk_d/ir.txt" || fail=1
-    elif [ $((stk_nr % emt_release_every)) = 0 ] && [ -s "$stk_d/emit.txt" ]; then
+    elif [ -s "$stk_d/emit.txt" ]; then
       emt_n=$((emt_n + 1))
       golden_manifest_add "$stk_manifest" "$stk_ekey" "$stk_d/emit.txt" || fail=1
     fi
