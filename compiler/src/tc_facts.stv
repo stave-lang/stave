@@ -53,9 +53,11 @@ import std.vec;
 pub const NONE: u32 = idx.NONE;
 const UNK: u32 = tc_builtins.UNK;
 const ERR: u32 = types.ERR;
-// A const binding in a bindings pool (`tc_rows.CB`): `CB | k`, its argument three words of the
-// body's const arguments from word 3k.
-const CB: u32 = 0x4000_0000;
+// A binding of a const generic param in a bindings pool: `CB | k`, its argument the three words
+// from the body's const arguments at word 3k (a value, a const param of the body, or a value
+// unknown after an error). A type id never has bit 30 set, every other mark has bit 31: the two
+// never meet.
+pub const CB: u32 = 0x4000_0000;
 
 // Target kinds and their columns:
 // - `T_FN` (a call, or a fn item made a value): decl the fn, or the method named through its
