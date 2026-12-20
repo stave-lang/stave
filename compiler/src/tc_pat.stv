@@ -343,7 +343,7 @@ impl tc_rows.Typeck {
         let (pk, px, py) = sigs.prim_of(consteval.tok_text(t, set, cut, self.it, a, false));
         let step = a + 2;
         if pk >= 1 && pk <= 3 && consteval.tk(t, a + 1) == terminals.T_DOT && consteval.tk(t, step) == terminals.T_IDENT {
-            let ty = prim_ty(&mut sg.cx.tab, pk, px, py);
+            let ty = sigs.prim_ty(&mut sg.cx.tab, pk, px, py);
             self.report_rel_pat(sg, ds, nm, set, t, cut, n, step, ty);
             return;
         }
@@ -1279,16 +1279,6 @@ fn peel(tab: &types.Table, ty: u32, m: u8) -> (u32, u8) {
         x = tab.b_of(x);
     }
     return (x, mode);
-}
-
-// The scalar (pk 1), vector (2), or mask (3) type `sigs.prim_of` returned.
-fn prim_ty(tab: &mut types.Table, pk: u8, px: u32, py: u32) -> u32 {
-    if pk == 1 { return sigs.scalar_ty(tab, px); }
-    if pk == 2 {
-        let l = sigs.scalar_ty(tab, px);
-        return tab.key(types.TK_VECTOR, l, py);
-    }
-    return tab.key(types.TK_MASK, px, py);
 }
 
 // Whether type ty has the built-in `==` a pattern tests: ints, floats, `bool`, `char`, raw
