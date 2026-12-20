@@ -33,6 +33,13 @@ written as a place: every index is evaluated, then bounds are checked root outwa
 | `Examples.Reject` | programs the core typing rejects |
 | `Print` | printer to Stave tokens, parser back, round trip |
 
+Two libraries build on the core:
+
+| Library | Content |
+|---|---|
+| `Oracle` | a decidable typing checker, a seeded generator of core programs biased to edge cases, a coverage tracer, trap sites; exe `oracle` (`gen`, `selftest`) |
+| `Checked` | the check-removal witness checker (`compiler/ir/src/wcheck.stv`) over a fragment of the checked IR: a mirror of its acceptance rules, a small-step semantics with traps, soundness of removing checks |
+
 ## Theorems
 
 Safety:
@@ -102,6 +109,27 @@ Printer:
 - `printExpr_injective`, `printStmts_injective`, `printProg_injective`: distinct ASTs print to
   distinct tokens.
 
+Oracle:
+
+- `checkProg_sound`, `checkProg_complete`, `checkProg_iff`: `checkProg` decides `ProgTy`, so
+  well-typedness is decidable.
+- `checkProg_run_safe`: a program `checkProg` accepts never ends `stuck`.
+
+Witness checker (`Checked`), for a well-formed body (`WF`: not empty, no edge into block 0,
+unique definitions that dominate their uses) and any behaviour of the callees:
+
+- `checkFunc_sound`: a check the checker removes never fires; a check it refutes always fails
+  when it is reached.
+- `checkFunc_entry_sound`: entry rows never fire, given the pre rows.
+- `checkFunc_delete`: replacing the removed checks by `nop` keeps every reachable state.
+- `checkFunc_retarget`: so does rewriting each proved contract's `cbr` to `br`, when every `cbr`
+  condition is a `bool` (the verifier's typing).
+- `Checked/Examples`: accepted and rejected witnesses by `decide`, and runs that reach each
+  removed check. `wR_accepted`, `wR_run`, `wR_unsound`, `wR_not_wf`: on a body with an edge
+  into block 0, which fails only `WF`, the checker alone accepts a post row that the run from
+  argument 5 breaks. The IR verifier rejects such bodies; the GPU kernel path runs the checker
+  without it.
+
 ## Trusted
 
 - The Lean kernel.
@@ -114,6 +142,15 @@ Printer:
   carries its AST payload. The step from tokens to text (`render`) and Stave's own lexer and
   parser are not covered; `scripts/syntax` compiles 12 rendered samples and compares their
   results with the model.
+- Oracle: the expected results come from `run`. The generator and the tracer are not trusted:
+  every program is re-checked by `checkProg`, and the tracer is compared with `run`. A program's
+  text is `render` of its AST under a fixed `import std.env;` header, with `main`'s `0u64`
+  argument replaced by `((env.count() as% u64) -% 1u64)`, which is `0` when the binary runs
+  without arguments and which the optimizer cannot fold. The map from trap sites to lines
+  (`Oracle/Site`) is tested against the printer's tokens, not proved.
+- `Checked`: the mirror follows `wcheck.stv` one function per function, by hand; this
+  correspondence is not proved or differentially tested. Its sort is trusted to be a
+  permutation.
 
 ## Checking
 
@@ -131,6 +168,16 @@ programs. `#print axioms` on any theorem lists at most `propext`, `Quot.sound` a
 `scripts/syntax/check.sh` (after `lake env lean --run scripts/syntax/samples.lean`) needs a
 built `stave` compiler; it writes into `target/`.
 
+```
+lake exe oracle selftest
+lake exe oracle gen --seed S --n N --out DIR
+```
+
+checks `checkProg` on the corpus, then writes `N` programs, each with the model's result.
+`scripts/oracle/check.sh STAVE STD_DIR DIR [JOBS]` (Linux) builds each one in debug and release
+and compares exit code, output and trap site with the model; it fails on any difference and
+when nothing was checked. Run several seeds: rare shapes are thin in one batch.
+
 ## Not covered
 
 - The compiler itself: front end, lowering, optimizer, backends, the machine.
@@ -139,7 +186,14 @@ built `stave` compiler; it writes into `target/`.
 - `.len()` of an indexed operand: the compiled `g[i].len()` returns the static length without
   checking `i`, so the core typing excludes it.
 - Removed checks: the compiler drops bounds and contract checks it proves never fail. The
-  model keeps every check; `callFn_reqs_ok` covers dropping `requires` checks that hold.
+  model keeps every check; `callFn_reqs_ok` covers dropping `requires` checks that hold, and
+  `Checked` proves the witness checker's removals sound on its IR fragment. Outside it: the
+  ASSERT, GETTER, ENSURES and ARG sources, safe and post rows, call rows and summaries across
+  calls, `check_module`, the compiler's block dropping and renumbering, and the `wremove` pass.
+- Compiler divergences the oracle finds; `oracle gen` leaves them out unless `--keep-known`:
+  `requires(!(v0 == 1u8))` stops the compiler with an internal error; an index known at
+  compile time to be out of range traps before the rest of its place runs; `let _ = a[i];`
+  does not check `i`.
 - Programs the compiler rejects although they are well typed here: a literal shift amount
   outside the width, a `requires` that provably fails, a call cycle without `rec` marks
   (E1402). Such programs run in the model.

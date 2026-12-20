@@ -1,0 +1,25 @@
+-- Root of the checked-IR model and the witness checker soundness proof.
+import Checked.W128
+import Checked.Util
+import Checked.IR
+import Checked.Witness
+import Checked.Check
+import Checked.Sem
+import Checked.Cfg
+import Checked.WF
+import Checked.WFDec
+import Checked.Inv
+import Checked.Dfs
+import Checked.Bridge
+import Checked.Facts
+import Checked.Operand
+import Checked.Cond
+import Checked.OpSem
+import Checked.Sources
+import Checked.Spans
+import Checked.Proves
+import Checked.Rows
+import Checked.Main
+import Checked.Delete
+import Checked.Retarget
+import Checked.Examples
