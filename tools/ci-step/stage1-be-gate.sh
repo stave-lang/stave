@@ -5,7 +5,7 @@
 # Builds stage0 (the debug build `test` leaves, or STAVE_GATE_PROFILE=release) and `betool` with
 # it, makes the IR text corpus, then runs the gate of each unit named on the command line (none:
 # all). The corpus is the roots of the stage1 IR gate (tools/ci-step/corpus-lib.sh), per target
-# in STAVE_BE_TARGETS (default `x86_64-linux aarch64-linux`) and mode:
+# in STAVE_BE_TARGETS (default: the targets the named units read) and mode, one job each:
 #   $OUT/w/N/TARGET-debug/ir.txt        `check --dump=ir`
 #   $OUT/w/N/TARGET-release/opt.txt     `check --release --dump=opt`
 # with OUT = target/stage1-be-gate and N the number of the root in the list. A root with error
@@ -32,13 +32,15 @@
 # stay valid until their source compiler, std, or a root changes). A gate run leaves it unset.
 #   STAVE_BE_CORPUS_SRC=stage0|stage1 (default stage1 when STAVE_GOLDEN != off, else stage0)
 #   selects which compiler dumps `$OUT/w` (`stage1` builds `$STAGE1` first when needed;
-#   `$OUT/corpus.src` records the source so `keep` never mixes corpora).
+#   `$OUT/corpus.src` and `$OUT/corpus.targets` record the source and the targets, so `keep`
+#   never mixes corpora or runs a unit without its target's texts).
 #   STAVE_GOLDEN=off|write|check|measure  check (default) compares the encoder reports against
 #     tests/golden/be/ and hashes the other units' outputs into the manifest dir (be/UNIT.sha,
 #     golden-lib.sh); off compares against stage0; write/measure record/measure them.
 #   STAVE_STAGE1_BIN=PATH                 pre-built stage1 binary (skips cargo/stage0 build
 #     when STAVE_GOLDEN is non-off; builds $BETOOL and supplies $STAGE1).
-# Internal: stage1-be-gate.sh --one N ROOT makes the texts of one root (run in parallel by xargs).
+# Internal: stage1-be-gate.sh --one N TARGET MODE ROOT makes one text of root N (run in parallel
+# by xargs).
 set -eu
 CALLER="$PWD"
 cd "$(dirname "$0")/../.."
@@ -58,7 +60,6 @@ if [ "$STAVE_GOLDEN" != off ] && [ -n "${STAVE_STAGE1_BIN:-}" ]; then
   export STAVE_STAGE1_BIN="$STAGE1"
 fi
 BETOOL="$OUT/betool"
-TARGETS="${STAVE_BE_TARGETS:-x86_64-linux aarch64-linux}"
 UNITS="obj objdyn layout plan stack x64enc x64vex x64evex a64enc a64simd x64mod x64fn a64mod a64fn irbuild"
 # units whose gate reads no text of this corpus (`stack` makes texts of its own)
 NO_CORPUS="x64enc x64vex x64evex a64enc a64simd stack objdyn"
@@ -81,19 +82,21 @@ export STAVE_STD_DIR="$ROOT"
 . "$ROOT/tools/ci-step/corpus-lib.sh"
 
 if [ "${1:-}" = "--one" ]; then
-  d="$OUT/w/$2"
-  root="$3"
+  d="$OUT/w/$2/$3-$4"
+  root="$5"
   if [ "$CORPUS_SRC" = stage1 ]; then
     corpus_bin="$STAGE1"
   else
     corpus_bin="$S0"
   fi
-  for t in $TARGETS; do
-    mkdir -p "$d/$t-debug" "$d/$t-release"
-    rm -f "$d/$t-debug/ir.txt" "$d/$t-release/opt.txt"
-    corpus_dump_as "$CORPUS_SRC" "$corpus_bin" "$root" "$d/$t-debug" "$t" debug --dump=ir
-    corpus_dump_as "$CORPUS_SRC" "$corpus_bin" "$root" "$d/$t-release" "$t" release --release --dump=opt
-  done
+  mkdir -p "$d"
+  if [ "$4" = debug ]; then
+    rm -f "$d/ir.txt"
+    corpus_dump_as "$CORPUS_SRC" "$corpus_bin" "$root" "$d" "$3" debug --dump=ir
+  else
+    rm -f "$d/opt.txt"
+    corpus_dump_as "$CORPUS_SRC" "$corpus_bin" "$root" "$d" "$3" release --release --dump=opt
+  fi
   exit 0
 fi
 
@@ -107,6 +110,27 @@ for u in $run_units; do
       ;;
   esac
 done
+if [ -n "${STAVE_BE_TARGETS:-}" ]; then
+  TARGETS="$STAVE_BE_TARGETS"
+else
+  be_x86=0
+  be_a64=0
+  for u in $run_units; do
+    case "$u" in
+      obj | layout | stack) be_x86=1; be_a64=1 ;;
+      plan | x64fn | x64mod | irbuild) be_x86=1 ;;
+      a64mod | a64fn) be_a64=1 ;;
+      objdyn | x64enc | x64vex | x64evex | a64enc | a64simd) ;;
+      *)
+        echo "stage1-be-gate: unit \`$u\` names no targets it reads" >&2
+        exit 2
+        ;;
+    esac
+  done
+  TARGETS=""
+  if [ "$be_x86" = 1 ]; then TARGETS="x86_64-linux"; fi
+  if [ "$be_a64" = 1 ]; then TARGETS="${TARGETS:+$TARGETS }aarch64-linux"; fi
+fi
 
 mkdir -p "$OUT"
 be_stage1_built=0
@@ -159,15 +183,33 @@ if [ "$need_corpus" = 1 ]; then
       echo "stage1-be-gate: kept corpus in $OUT/w is from \`$kept_src\`, cannot reuse for STAVE_BE_CORPUS_SRC=\`$CORPUS_SRC\`" >&2
       exit 2
     fi
+    kept_targets=""
+    if [ -f "$OUT/corpus.targets" ]; then
+      kept_targets=$(cat "$OUT/corpus.targets")
+    fi
+    for t in $TARGETS; do
+      case " $kept_targets " in
+        *" $t "*) ;;
+        *)
+          echo "stage1-be-gate: kept corpus in $OUT/w has no texts for $t (its targets: ${kept_targets:-none recorded})" >&2
+          exit 2
+          ;;
+      esac
+    done
     echo "stage1-be-gate: corpus of an earlier run kept (source: $CORPUS_SRC)"
   else
     if [ "$CORPUS_SRC" = stage1 ]; then
       be_stage1
     fi
     # the units find their inputs below w/: nothing of an earlier run may be left there
-    rm -rf "$OUT/w" "$OUT/corpus.src"
-    xargs -P "$(nproc)" -L 1 sh "$0" --one < "$LIST" > "$OUT/result.txt"
+    rm -rf "$OUT/w" "$OUT/corpus.src" "$OUT/corpus.targets"
+    awk -v ts="$TARGETS" '{ n = split(ts, t, " "); for (i = 1; i <= n; i++) {
+      print $1, t[i], "debug", $2; print $1, t[i], "release", $2 } }' "$LIST" > "$OUT/jobs.txt"
+    # the stage1 package's jobs run for minutes: started first, the other roots run beside them
+    { awk -v heavy="$ROOT/compiler" '$4 == heavy' "$OUT/jobs.txt"; awk -v heavy="$ROOT/compiler" '$4 != heavy' "$OUT/jobs.txt"; } |
+      xargs -P "${STAVE_JOBS:-$(nproc)}" -L 1 sh "$0" --one > "$OUT/result.txt"
     printf '%s\n' "$CORPUS_SRC" > "$OUT/corpus.src"
+    printf '%s\n' "$TARGETS" > "$OUT/corpus.targets"
   fi
   end=$(date +%s)
   ices=$(grep -c '^ICE' "$OUT/result.txt" || true)
