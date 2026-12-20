@@ -1,5 +1,5 @@
-// Package discovery: the source files of a build, numbered like stage0's (F = rank of (package
-// name, path in the package, package rank); package rank = rank of (name, directory)).
+// Package discovery: the source files of a build, numbered F = rank of (package name, path in
+// the package, package rank); package rank = rank of (name, directory).
 //
 // - The root is a `.stv` file (one package `main` of one file) or a package directory: its
 //   modules are every `.stv` file under `src/`. The built-in packages `std` and `runtime` hold
@@ -17,10 +17,10 @@
 //   whose directory has no `stave.toml`, and a non-built-in package's dependency on a built-in
 //   one bind nothing; every non-built-in package binds `std` to the built-in `std`, and `std`
 //   binds `runtime`.
-// - A package's directory key is its real path (absolute, `.`, `..` and symlinks resolved, as
-//   stage0's canonical path), or its lexical normalization when it cannot be resolved: two
-//   spellings of one directory are one package, and packages of one name rank by this key,
-//   compared component by component (`paths.cmp`), not byte by byte.
+// - A package's directory key is its real path (absolute, `.`, `..` and symlinks resolved), or
+//   its lexical normalization when it cannot be resolved: two spellings of one directory are one
+//   package, and packages of one name rank by this key, compared component by component
+//   (`paths.cmp`), not byte by byte.
 import manifest;
 import manifest_check;
 import paths;
@@ -241,7 +241,7 @@ fn working_dir() -> string.String {
 }
 
 // The identity of the package directory (or single root file) p: its real path, else its
-// lexical normalization (stage0's key and its fallback). cwd is working_dir().
+// lexical normalization. cwd is working_dir().
 pub fn dir_key(p: &str, cwd: &str) -> string.String {
     return match real_path(p, cwd, io.read_link) {
         Option.Some(k) => k,
@@ -281,7 +281,7 @@ fn push_walk(stack: &mut vec.Vec<WalkFrame>, dir: vec.Vec<u8>, prefix: string.St
         Result.Err(_) => vec.Vec::<io.DirEntry>.new(),
     };
     if entries.len() == 0 { return; }
-    // names that are not UTF-8 are left out (stage0 reads them lossily)
+    // names that are not UTF-8 are left out
     let mut names = vec.Vec::<string.String>.new();
     let mut kinds = vec.Vec::<io.Kind>.new();
     for k in 0..entries.len() {

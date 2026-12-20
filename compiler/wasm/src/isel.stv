@@ -7,6 +7,7 @@
 import abi;
 import leb;
 import be.layout;
+import be.opfam;
 import ir.arith;
 import ir.bytes;
 import ir.generated.ir_text_terminals as tk;
@@ -1766,7 +1767,7 @@ fn select_body(cx: &mut Cx, i: usize) {
         emit_select(cx, ty, res, ol);
         return;
     }
-    if op == tk.IR_T_KW_CAST || op == tk.IR_T_CAST_DOT_WRAP || op == tk.IR_T_CAST_DOT_SAT || op == tk.IR_T_CAST_DOT_ROUND || op == tk.IR_T_CAST_DOT_TRY {
+    if opfam.is_cast(op) {
         emit_cast(cx, op, ty, res, ol);
         return;
     }

@@ -275,8 +275,7 @@ impl Layouts {
         return self.kind[t as usize];
     }
 
-    // The field offsets of a `SH_FIELDS` type, in field order; None for any other t (a stage0
-    // caller's `Shape::Fields` arm not taken).
+    // The field offsets of a `SH_FIELDS` type, in field order; None for any other t.
     pub fn field_offs(&self, t: u32) -> Option<&[u64]> from self {
         if self.shape(t) != SH_FIELDS { return Option.None; }
         let lo = self.fld_lo[t as usize];
@@ -303,8 +302,7 @@ impl Layouts {
     }
 
     // The field offsets of variant v of enum t, from the value's address (the first is at 4 or
-    // above); None when t is not a `SH_ENUM` type or v is not below `variants(t)` (a stage0
-    // caller's `vs.get(v)` = None).
+    // above); None when t is not a `SH_ENUM` type or v is not below `variants(t)`.
     pub fn variant_offs(&self, t: u32, v: u32) -> Option<&[u64]> from self {
         if v >= self.variants(t) { return Option.None; }
         let (a, b) = self.var_rows(t, v);

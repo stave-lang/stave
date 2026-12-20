@@ -481,8 +481,9 @@ fn in_guard(addr: usize) -> bool {
     return false;
 }
 
-fn round_up(x: usize, page: usize) -> usize {
-    return (x + page - 1) / page * page;
+// x rounded up to a multiple of a (a >= 1).
+pub fn round_up(x: usize, a: usize) -> usize {
+    return (x + a - 1) / a * a;
 }
 
 // Called by the compiler's `__stave_signal(sig, info, uctx)` stub on the alternate stack.

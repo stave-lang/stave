@@ -22,6 +22,7 @@
 // a header, an ADT's fields) is in: a part not written leaves the module unassembled.
 import consteval;
 import decls;
+import files;
 import lw;
 import lw_job_st;
 import modules;
@@ -41,6 +42,7 @@ import prims.search;
 import prims.sort;
 import prims.xxhash;
 import std.mem;
+import std.string;
 import std.vec;
 
 const NONE: u32 = lw.NONE;
@@ -370,7 +372,7 @@ impl lw.Lower {
         }
         let str_map = string_table(m, &self.jobs, x, self.st_decl.as_slice());
         let intr_map = intrinsic_rows(m, &self.jobs);
-        let names = file_names(x);
+        let names = file_names(x.fl);
         // the fns, in columns of their own until they replace the raw fns
         let mut o = model.Module.new();
         self.jobs.m_job.clear();
@@ -1232,14 +1234,11 @@ fn intrinsic_rows(m: &mut model.Module, jobs: &lw_job_st.Jobs) -> vec.Vec<u32> {
     return map;
 }
 
-// The name of each file in the site table: `<package>/<path in package>` for a built-in
-// package's file, so a binary does not depend on where the library is installed; else its
-// path as diagnostics show it (from the root package's directory).
-fn file_names(x: &lw.In) -> ragged.Ragged<u8> {
-    let fl = x.fl;
-    let n = fl.abs_path.len();
+// The directory of the root package: the absolute path of its first file less the file's path
+// in the package (empty when the two do not end alike).
+pub fn root_dir(fl: &files.FileList) -> string.String {
     let mut root = vec.Vec::<u8>.new();
-    for f in 0..n {
+    for f in 0..fl.abs_path.len() {
         let p = fl.file_pkg.as_slice()[f] as usize;
         if !fl.pkg_root.as_slice()[p] { continue; }
         let abs = fl.abs_path.get_ref(f).as_bytes();
@@ -1251,7 +1250,15 @@ fn file_names(x: &lw.In) -> ragged.Ragged<u8> {
         }
         break;
     }
-    let rs = text.string_of(root.as_slice());
+    return text.string_of(root.as_slice());
+}
+
+// The name of each file in the site table: `<package>/<path in package>` for a built-in
+// package's file, so a binary does not depend on where the library is installed; else its
+// path as diagnostics show it (from the root package's directory).
+pub fn file_names(fl: &files.FileList) -> ragged.Ragged<u8> {
+    let n = fl.abs_path.len();
+    let rs = root_dir(fl);
     let mut out = ragged.Ragged::<u8>.new();
     for f in 0..n {
         let p = fl.file_pkg.as_slice()[f] as usize;

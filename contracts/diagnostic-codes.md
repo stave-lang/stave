@@ -10,10 +10,10 @@ code stays listed as "retired".
 
 Each code's message, related labels, and fix text are **templates** kept in the machine-readable
 registry [diagnostics.toml](diagnostics.toml) (format in its header). `tools/diaggen` reads that
-file and generates the stage0 (Rust) and stage1 (Stave) tables. diaggen fails unless every code of
+file and generates the compiler's table (`compiler/src/generated/`). diaggen fails unless every code of
 the three tables, retired ones included, has exactly one entry there, and vice versa. Holes
-take only canonical data (names, canonically printed types, token kinds), so both compilers print
-the same bytes. Location-less (NOLOC) codes, with no primary span, are exactly E1001,
+take only canonical data (names, canonically printed types, token kinds), so the CPU and GPU
+compilers print the same bytes. Location-less (NOLOC) codes, with no primary span, are exactly E1001,
 E1301, E1302, E1303. CI fails if a generated table is stale. E0004's expected set is printed in the
 terminal order of the generated parse table (`tools/ll1gen`).
 

@@ -305,6 +305,10 @@ test fn test_pparse_item_recovery_and_syn_diags() {
     assert_syn_case(&t, &d, "fn bad_bang() -> ! {}", 27, pparse.CASE_RET);
     assert_syn_case(&t, &d, "fn bad_impl(x: impl Copy) {}", 28, pparse.CASE_NONE);
     assert_syn_case(&t, &d, "fn bad_ret_fn() -> fn() needs(avx2) {}", 30, pparse.CASE_NONE);
+    assert_syn_case(&t, &d, "fn open_end(a: usize) { let r = a..; }", 31, pparse.CASE_NONE);
+    let sub = mem.str_bytes("fn suffix(xs: &[u32], a: usize) -> &[u32] from xs { return &xs[a..]; }\n");
+    let po_sub = pparse.parse_with(&t, sub, &plex.lex_with(&d, sub, 2), pparse.default_opts());
+    debug.assert(po_sub.items() == 1 && po_sub.item_ok(0) && po_sub.diags.len() == 0, "an open range is a sub-slice index");
     assert_syn_case(&t, &d, "fn cast_then_err(x: u32) { let a = x as Vec<u32>; let b = ; }", 4, pparse.CASE_NONE);
     assert_syn_case(&t, &d, "fn nested_cast_then_err(x: u32) { let a = x as Vec<Vec<u32>>; let b = ; }", 4, pparse.CASE_NONE);
 

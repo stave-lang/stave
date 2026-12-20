@@ -30,7 +30,7 @@ import std.vec;
 
 const NONE: u32 = lw.NONE;
 
-pub fn has_dl_open(m: &model.Module) -> bool {
+fn has_dl_open(m: &model.Module) -> bool {
     let dl = mem.str_bytes("dl_open");
     for i in 0..m.ins_op.len() {
         if m.ins_op.as_slice()[i] != ir_text_terminals.IR_T_INTR { continue; }
@@ -74,22 +74,28 @@ impl lw.Lower {
     // (`self.state`, `self.err_msg`), and m is not a module.
     pub fn lower_all(&mut self, x: &lw.In, m: &mut model.Module) -> bool {
         self.link_dyn = false;
+        for pass in 0u32..2u32 {
+            if !self.lower_all_pass(x, m) { return false; }
+            if pass == 0u32 && self.again_linked(x, m) { continue; }
+            return true;
+        }
+        return true;
+    }
+
+    // After the first pass built m: whether the pass runs again with `link_dynamic()` nonzero,
+    // since m opens a library on x86-64 (`dl_open`); then self and m are reset for it (m keeps
+    // its target, mode, and level).
+    pub fn again_linked(&mut self, x: &lw.In, m: &mut model.Module) -> bool {
+        if !x.x86 || !has_dl_open(&*m) { return false; }
         let target = m.target;
         let mode = m.mode;
         let level = m.level;
-        for pass in 0u32..2u32 {
-            if !self.lower_all_pass(x, m) { return false; }
-            if pass == 0u32 && x.x86 && has_dl_open(&*m) {
-                self.reset_pass(x.ds.decls());
-                self.link_dyn = true;
-                *m = model.Module.new();
-                m.target = target;
-                m.mode = mode;
-                m.level = level;
-                continue;
-            }
-            return true;
-        }
+        self.reset_pass(x.ds.decls());
+        self.link_dyn = true;
+        *m = model.Module.new();
+        m.target = target;
+        m.mode = mode;
+        m.level = level;
         return true;
     }
 
@@ -101,6 +107,12 @@ impl lw.Lower {
         self.roots(x);
         self.static_list(x);
         if !self.end_assembly() { return false; }
+        return self.lower_jobs(x, m);
+    }
+
+    // Lowers every job in index order, each followed by the look-up of its requests, then
+    // assembles m. False as for `lower_all`.
+    pub fn lower_jobs(&mut self, x: &lw.In, m: &mut model.Module) -> bool {
         let mut j: usize = 0;
         while j < self.jobs.len() {
             if !self.lower_job(x, m, j) { return false; }

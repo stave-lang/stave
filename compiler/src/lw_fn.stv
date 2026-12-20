@@ -317,9 +317,9 @@ impl lw.Lower {
         let _ = self.jobs.add_fn(self.f.k, self.f.params.as_slice(), rt, body, self.f.site_consts.as_slice(), tok);
     }
 
-    // Packs `self.f.b` into `self.s_emit` with module-local offsets, interning wide
-    // integers and switch cases into `m.wide` in raw order.
-    fn pack_emit(&mut self, m: &mut model.Module) {
+    // Packs `self.f.b` into `self.s_emit` laid out by block (`lw_build.finish`), interning
+    // wide integers and switch cases into `m.wide` in raw order.
+    pub fn pack_emit(&mut self, m: &mut model.Module) {
         self.s_emit.clear_body();
         let b = &self.f.b;
         let nb = b.blocks();
@@ -471,7 +471,7 @@ impl lw.Lower {
     }
 
     // Appends the finalized body in `self.s_emit` once as a new fn row of `m`.
-    fn flush_emit(&self, m: &mut model.Module) -> u32 {
+    pub fn flush_emit(&self, m: &mut model.Module) -> u32 {
         let f = m.fns();
         let e = &self.s_emit;
         let nb = e.blocks();

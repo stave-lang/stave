@@ -39,7 +39,6 @@ const STD_CELL: &str = "pub struct UnsafeCell<T> { value: T }\nimpl<T> UnsafeCel
 const RT_ALLOC: &str = "import runtime.atomic;\nimport runtime.os;\npub fn alloc(n: usize) -> usize {\n    atomic.lock();\n    let _ = os.write();\n    return n;\n}\n";
 const RT_ATOMIC: &str = "import runtime.os;\npub fn lock() {}\nrec fn try_helper(n: usize) -> bool { if n > 10 { let _ = os.read(); } if n == 0 { return true; } return try_lock(); }\npub rec fn try_lock() -> bool { return try_helper(0); }\n";
 const RT_OS: &str = "pub fn read() -> i32 { return 0; }\npub fn write() -> i32 { return 0; }\n";
-const RT_PANIC: &str = "pub fn set_user_site(site: u32) {}\npub fn requires_failed(clause: &str) -> never { loop {} }\npub fn ensures_failed(site: u32, clause: &str) -> never { loop {} }\npub fn test_input() {}\npub fn test_skip() {}\n";
 const RT_THREAD: &str = "pub unsafe(\"ok\") fn entry(t: usize) -> usize { return t; }\npub unsafe(\"ok\") fn scope_spawn(list: &mut usize, f: fn()) {}\npub unsafe(\"ok\") fn scope_join(list: &mut usize) {}\npub fn start() {}\npub fn join() {}\n";
 
 struct FxRun {
@@ -75,7 +74,7 @@ fn run_fx_with(main_src: &str, x86: bool, all: bool, json: bool) -> FxRun {
     k.file(r, "alloc", RT_ALLOC);
     k.file(r, "atomic", RT_ATOMIC);
     k.file(r, "os", RT_OS);
-    k.file(r, "panic", RT_PANIC);
+    k.file(r, "panic", test_kit.RT_PANIC);
     k.file(r, "thread", RT_THREAD);
     k.file(s, "cell", STD_CELL);
     k.file(s, "core", STD_CORE);

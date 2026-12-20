@@ -6,11 +6,11 @@
 //   unsupported NAME ENTRY
 // with NAME the fn's symbol and ENTRY the entry that is not built (`ops.int_bin`), both quoted
 // as the text quotes names; such a text is no link input, and `betool link` refuses it.
-// Exit 0 printed; 1 the IR text or the module refused, with stage0's message after `betool: `
-// (or its `FILE:1: error: ..` line); 2 usage, an unreadable FILE, or a text the back end has no
-// part for yet (another arch, level `lowered`, a release text before the release passes, a stack
-// section, an entry not built outside a fn body): `betool: emit: not built: ..`; 3 a broken
-// invariant (a fn without code whose symbol holds a definition).
+// Exit 0 printed; 1 the IR text or the module refused, with `stave ir build`'s message after
+// `betool: ` (or its `FILE:1: error: ..` line); 2 usage, an unreadable FILE, or a text the back
+// end has no part for yet (another arch, level `lowered`, a release text before the release
+// passes, a stack section, an entry not built outside a fn body): `betool: emit: not built: ..`;
+// 3 a broken invariant (a fn without code whose symbol holds a definition).
 import cmd_objin;
 import a64.cg as a64_cg;
 import a64.module as a64_module;
@@ -43,7 +43,7 @@ fn push_not_built(err: &mut vec.Vec<u8>, what: &[u8]) -> i32 {
     return 2;
 }
 
-// The fault on stderr as stage0's `stave ir build` prints it after `stave: `, for a fault of
+// The fault on stderr as `stave ir build` prints it after `stave: `, for a fault of
 // stage `stage` (`codegen`: `emit`; `link`: `finish`).
 fn emit_fault(kind: u8, msg: &[u8], detail: &[u8], stage: &str, err: &mut vec.Vec<u8>) -> i32 {
     if kind == x64_cg.FK_NOT_BUILT { return push_not_built(err, msg); }
@@ -116,10 +116,11 @@ pub fn emit_src(file: &[u8], src: &[u8], out: &mut vec.Vec<u8>, err: &mut vec.Ve
         err.extend_from_slice(msg.as_slice());
         return 1;
     }
-    // the canonical module, as stage0 builds from: ids of a text that is not canonical differ
+    // the canonical module, as `stave ir build` builds from: a text that is not canonical has
+    // other ids
     canon.canon(&mut ld.m);
     let m = &ld.m;
-    // stage0 checks `main` before it looks at the level, the stack section, or the arch
+    // `main` first, as `stave ir build` checks it: before the level, the stack section, or the arch
     if m.main == model.NONE {
         err.extend_from_slice(file);
         bytes.push_str(err, ":1: error: the file has no `main` line: nothing to build\n");

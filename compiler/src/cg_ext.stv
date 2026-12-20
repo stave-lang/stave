@@ -608,31 +608,7 @@ pub fn build_ext(g: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, fl: &fil
     let mut st = inst.St.new(sg.cx.tab.len(), ds);
     let kn = lw_known.build(fl, md, ds, nm, tc);
     let string_ty = cg_whole.string_adt_ty(sg, kn.string_new);
-
-    let nd = ds.decls();
-    let mut rlo = col.filled(nd + 1, 0u32);
-    for i in 0..tc.fx.d.len() {
-        let d = tc.fx.d.as_slice()[i] as usize;
-        if d < nd {
-            let c = rlo.as_slice()[d + 1] + 1;
-            rlo.as_mut_slice()[d + 1] = c;
-        }
-    }
-    for d in 0..nd {
-        let c = rlo.as_slice()[d + 1] + rlo.as_slice()[d];
-        rlo.as_mut_slice()[d + 1] = c;
-    }
-    let mut fill = col.filled(nd, 0u32);
-    let mut rows = col.filled(tc.fx.d.len(), 0u32);
-    for i in 0..tc.fx.d.len() {
-        let d = tc.fx.d.as_slice()[i] as usize;
-        if d < nd {
-            let at = rlo.as_slice()[d] + fill.as_slice()[d];
-            rows.as_mut_slice()[at as usize] = i as% u32;
-            let c = fill.as_slice()[d] + 1;
-            fill.as_mut_slice()[d] = c;
-        }
-    }
+    let (rlo, rows) = callgraph.rows_by_decl(&tc.fx, ds.decls());
 
     let nn = g.nodes();
     let (cl_lo, cl_by_up) = group_closures(g);

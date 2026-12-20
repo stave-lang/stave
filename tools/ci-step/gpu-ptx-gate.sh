@@ -50,21 +50,13 @@ if [ "$has_ir" = 1 ]; then
         echo "ptx-gate: STAVE_STAGE1_BIN is not executable: $STAVE_STAGE1_BIN" >&2
         exit 2
       fi
-    elif [ ! -d "$ROOT/crates/stave-cli" ]; then
+    else
       S1="$OUT/stave"
       seed=$(sh "$ROOT/tools/ci-step/seed.sh" fetch) || exit 1
       PATH="/bin:/usr/bin" STAVE_STD_DIR="$ROOT" timeout 1800 "$seed" build "$ROOT/compiler" -o "$S1" > "$OUT/stave.log" 2>&1 || {
         cat "$OUT/stave.log" >&2
         exit 1
       }
-    else
-      PROFILE="${STAVE_GATE_PROFILE:-debug}"
-      S1="$ROOT/target/$PROFILE/stave"
-      if [ "$PROFILE" = release ]; then
-        cargo build -q --locked --release -p stave-cli
-      else
-        cargo build -q --locked -p stave-cli
-      fi
     fi
     timeout 1800 "$S1" build "$ROOT/compiler/betool" -o "$BETOOL_BIN" > "$OUT/betool.log" 2>&1 || {
       cat "$OUT/betool.log" >&2

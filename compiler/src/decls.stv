@@ -1,5 +1,4 @@
-// Declarations: the decl table, the module scopes, members, impl heads, and method tables, as
-// stage0 builds them.
+// Declarations: the decl table, the module scopes, members, impl heads, and method tables.
 //
 // - One decl per module, item (fn, struct, enum, trait, const, static, type alias, impl), and
 //   member (field, variant, method, trait method). A name declared only by a dropped item, and
@@ -291,12 +290,6 @@ fn child(tree: &ast.Ast, base: usize, g: usize, k: u8) -> u32 {
 
 fn kind_at(t: &lex.Tokens, g: usize) -> u8 {
     return if g < t.kind.len() then t.kind.as_slice()[g] else 255u8;
-}
-
-// The per-file token facts collection needs.
-struct Toks {
-    lo: usize,
-    hi: usize,
 }
 
 // One file's collection: the decls of its ok items, its dropped names, and its impls.

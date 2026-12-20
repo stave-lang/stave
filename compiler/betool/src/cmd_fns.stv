@@ -160,7 +160,8 @@ pub fn fns_src(file: &[u8], src: &[u8], out: &mut vec.Vec<u8>, err: &mut vec.Vec
         err.extend_from_slice(msg.as_slice());
         return 1;
     }
-    // the canonical module, as stage0 builds from: ids of a text that is not canonical differ
+    // the canonical module, as `stave ir build` builds from: a text that is not canonical has
+    // other ids
     canon.canon(&mut ld.m);
     let is_a64 = a64_profile.is_a64_target(ld.m.target);
     if ld.m.target > 2 && !is_a64 {

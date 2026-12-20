@@ -129,13 +129,8 @@ pub fn mapped() -> (usize, usize) {
 
 fn check_align(alignment: usize) {
     if alignment == 0 || (alignment & (alignment - 1)) != 0 {
-        panic.abort(panic_str("runtime.alloc: alignment is not a power of two"));
+        panic.abort(panic.str_bytes("runtime.alloc: alignment is not a power of two"));
     }
-}
-
-// A string literal's bytes for runtime.panic (no std.mem in the runtime package).
-fn panic_str(s: &str) -> &[u8] from s {
-    return unsafe("&str and &[u8] are both (data pointer, byte length)") *(&s as *const &str as *const &[u8]);
 }
 
 fn oom() -> never {
@@ -163,22 +158,13 @@ fn lowbit(x: usize) -> usize {
     return x & ((~x) +% 1);
 }
 
-fn floor_log2(x: usize) -> usize {
-    let mut n: usize = 0;
-    let mut v = x;
-    while v > 1 {
-        v = v >> 1;
-        n = n + 1;
-    }
-    return n;
-}
-
-// Smallest class >= size whose block alignment covers alignment; NCLASS = large.
+// Smallest class >= size whose block alignment covers alignment; NCLASS = large. Every alloc,
+// realloc and free asks it, so floor(log2(size - 1)) is one `clz`, not a shift loop.
 fn class_of(size: usize, alignment: usize) -> usize {
     if size > MAX_SMALL || alignment > SMALL_ALIGN_MAX { return NCLASS; }
     let mut c: usize = 0;
     if size > 16 {
-        let p = floor_log2(size - 1);
+        let p = 63 - (size - 1).clz();
         let base: usize = 1usize << p;
         c = 2 * (p - 4) + (if size <= base + base / 2 then 1 else 2);
     }

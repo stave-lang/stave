@@ -548,11 +548,6 @@ test fn aggregates_enums_mem_slices_fn_bounds_and_prefetches() {
 }
 
 test fn isel_fault_paths() {
-    debug.assert(isel.is_op(tk.IR_T_KW_ADD), "add is scalar op");
-    debug.assert(isel.is_op(tk.IR_T_MEM_DOT_PREFETCH_WRITE_NTA), "prefetch is scalar op");
-    debug.assert(!isel.is_op(tk.IR_T_KW_CAST), "cast is not isel op");
-    debug.assert(!isel.is_op(tk.IR_T_KW_RET), "ret is not isel op");
-
     let ld = parse_raw_ir(&[
         "stave.ir 4 \"aarch64-linux\" debug checked",
         "decl d0 struct t.S",

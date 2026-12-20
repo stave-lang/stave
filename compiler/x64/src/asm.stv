@@ -292,7 +292,7 @@ pub view enum EncError {
     TooLarge,
 }
 
-// The error's text, as stage0 prints it.
+// The error's text.
 pub fn push_error(buf: &mut vec.Vec<u8>, e: &EncError) {
     match e {
         EncError.Invalid(w) => {
@@ -540,7 +540,10 @@ impl Asm {
 
     // Records feature bit f (of `ir.features`).
     pub fn note(&mut self, f: usize) {
-        self.used = features.closure(self.used | (1u64 << f as u64));
+        let bit = 1u64 << f as u64;
+        // `used` is closed: a bit it holds adds nothing
+        if self.used & bit != 0 { return; }
+        self.used = features.closure(self.used | bit);
     }
 
     pub fn offset(&self) -> u32 {

@@ -24,10 +24,13 @@
 // `ARGS` takes `--release` and `--compiler cpu|auto` (the runner is the compiler, so it selects
 // none); another flag fails the test.
 //
-// A directory of tests runs one child process per test, sequentially in name order: this
-// executable (read from `/proc/self/exe`, started with this process's argv[0], environment,
-// and working directory) as `stage1 test PATH --case NAME`, which runs that one test and prints
-// its result lines and a `conformance:` line; the runner keeps the lines and adds up the counts.
+// A directory of tests runs one child process per test, at most one per worker of
+// `std.thread.par_for` at once, at most `STAVE_JOBS` when that is a count above 0, and one at a
+// time while GPU device execution is enabled: this executable (read from `/proc/self/exe`,
+// started with this process's argv[0], environment, and working directory) as `stage1 test PATH
+// --case NAME`, which runs that one test and prints its result lines and a `conformance:` line;
+// the runner keeps the lines in name order, whatever order the children end in, and adds up the
+// counts.
 import build_cmd;
 import conf_annot;
 import conf_spec;
@@ -39,11 +42,14 @@ import run_cmd;
 import text;
 import wasm_runner;
 import ir.bytes;
+import std.atomic;
 import std.env;
 import std.io;
 import std.mem;
+import std.num;
 import std.process;
 import std.string;
+import std.thread;
 import std.vec;
 
 pub const O_PASSED: u8 = 0;
@@ -936,52 +942,153 @@ fn absorb(name: &[u8], r: &process.Ran, rep: &mut Report) {
     }
 }
 
+// How run_children runs a selected test.
+const SEL_HERE: u8 = 0;
+const SEL_CHILD: u8 = 1;
+const SEL_MALFORMED: u8 = 2;
+
+// A selected test of run_children: cases[at], run as `how` says; `errs`: the errors of a
+// malformed spec.
+struct Selected {
+    at: usize,
+    how: u8,
+    errs: vec.Vec<string.String>,
+}
+
+// The child runs of one worker of run_jobs: job indices and their results, in run order.
+struct Lane {
+    jobs: vec.Vec<usize>,
+    ran: vec.Vec<Result<process.Ran, io.Error>>,
+}
+
+// A job's run: none only before run_jobs has made it.
+struct Slot {
+    ran: Option<Result<process.Ran, io.Error>>,
+}
+
+// How many children run_children runs at once: one per worker of std.thread.par_for, or
+// STAVE_JOBS when that is a smaller count above 0 (par_for never runs more lanes at once). One
+// while GPU device execution is enabled: device tests share one device's memory and run under a
+// per-test timeout.
+fn child_jobs() -> usize {
+    if gpu_run_enabled() { return 1; }
+    let w = thread.workers();
+    match env.var("STAVE_JOBS") {
+        Option.Some(s) => {
+            match num.parse_u64(s.as_str()) {
+                Option.Some(n) => {
+                    if n > 0 && n < w as u64 { return n as usize; }
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    return w;
+}
+
+// Runs this executable (image, started as argv0) once per entry of jobs, with that entry as its
+// arguments, at most width at once. Entry k of the result is job k's run; a job takes the next
+// free worker, so a slow test holds up only its own.
+fn run_jobs(argv0: &str, image: &[u8], jobs: &vec.Vec<vec.Vec<string.String>>, width: usize) -> vec.Vec<Slot> {
+    let n = jobs.len();
+    let w = if width < n then width else n;
+    let mut lanes = vec.Vec::<Lane>.new();
+    for _ in 0..w { lanes.push(Lane.{ jobs: vec.Vec::<usize>.new(), ran: vec.Vec::<Result<process.Ran, io.Error>>.new() }); }
+    let next = atomic.Usize.new(0);
+    thread.par_for_mut(lanes.as_mut_slice(), fn(_l: usize, lane: &mut Lane) {
+        loop {
+            let k = next.fetch_add(1);
+            if k >= n { break; }
+            let r = process.run_image(argv0, image, jobs.as_slice()[k].as_slice(), "", true, 0);
+            lane.jobs.push(k);
+            lane.ran.push(r);
+        }
+    });
+    let mut out = vec.Vec::<Slot>.new();
+    for _ in 0..n { out.push(Slot.{ ran: Option.None }); }
+    for l in 0..lanes.len() {
+        let lane = lanes.get_mut(l);
+        loop {
+            match lane.ran.pop() {
+                Option.Some(r) => {
+                    let slot = out.get_mut(lane.jobs.pop().unwrap());
+                    slot.ran = Option.Some(r);
+                }
+                Option.None => { break; }
+            }
+        }
+    }
+    return out;
+}
+
 // Runs the selected tests of cases, each in a child process (`stage1 test PATH --case NAME`
-// followed by extra), into rep, or in-process when the path is not UTF-8. Err: this executable
-// cannot be read.
+// followed by extra), into rep in name order, or in-process when the path is not UTF-8. Err:
+// this executable cannot be read.
 pub fn run_children(cases: &vec.Vec<conf_spec.Case>, filter: &Option<string.String>, whole: bool, cli_target: &str, limit_ms: u64, extra: &[string.String], rep: &mut Report) -> Result<(), string.String> {
-    let argv0 = loops_cmd.arg_or_empty(0);
-    let mut image = vec.Vec::<u8>.new();
+    let mut sel = vec.Vec::<Selected>.new();
+    let mut jobs = vec.Vec::<vec.Vec<string.String>>.new();
     for k in 0..cases.len() {
         let c = &cases.as_slice()[k];
         if !selects(filter, whole, c.name.as_bytes()) { continue; }
         if !c.utf8 {
+            sel.push(Selected.{ at: k, how: SEL_HERE, errs: vec.Vec::<string.String>.new() });
+            continue;
+        }
+        match conf_spec.load_spec(c) {
+            Result.Ok(ts) => {
+                if ts.negative() { rep.negative = rep.negative + 1; } else { rep.positive = rep.positive + 1; }
+                rep.count_gpu(case_gpu_kind(c));
+                let mut args = vec.Vec::<string.String>.new();
+                args.push(string.String.from_str("test"));
+                args.push(text.string_of(c.path.as_bytes()));
+                args.push(string.String.from_str("--case"));
+                args.push(text.string_of(c.name.as_bytes()));
+                for j in 0..extra.len() { args.push(text.string_of(extra[j].as_bytes())); }
+                jobs.push(args);
+                sel.push(Selected.{ at: k, how: SEL_CHILD, errs: vec.Vec::<string.String>.new() });
+            }
+            Result.Err(errs) => { sel.push(Selected.{ at: k, how: SEL_MALFORMED, errs: errs }); }
+        }
+    }
+    let mut ran = vec.Vec::<Slot>.new();
+    if jobs.len() > 0 {
+        let mut image = vec.Vec::<u8>.new();
+        match io.read_file("/proc/self/exe") {
+            Result.Ok(b) => { image = b; }
+            Result.Err(e) => {
+                let m = fmt_cmd.os_message(e);
+                return Result.Err(f"cannot read its own executable /proc/self/exe: {m}");
+            }
+        }
+        let argv0 = loops_cmd.arg_or_empty(0);
+        ran = run_jobs(argv0.as_str(), image.as_slice(), &jobs, child_jobs());
+    }
+    let mut j: usize = 0;
+    for s in 0..sel.len() {
+        let one = &sel.as_slice()[s];
+        let c = &cases.as_slice()[one.at];
+        if one.how == SEL_HERE {
             run_here(c, cli_target, limit_ms, rep);
             continue;
         }
-        let loaded = conf_spec.load_spec(c);
-        match &loaded {
-            Result.Ok(_) => {}
-            Result.Err(errs) => {
-                rep.push(c.name.as_bytes(), O_MALFORMED, errs.as_slice());
-                continue;
-            }
+        if one.how == SEL_MALFORMED {
+            rep.push(c.name.as_bytes(), O_MALFORMED, one.errs.as_slice());
+            continue;
         }
-        let ts = loaded.unwrap();
-        if ts.negative() { rep.negative = rep.negative + 1; } else { rep.positive = rep.positive + 1; }
-        rep.count_gpu(case_gpu_kind(c));
-        if image.len() == 0 {
-            match io.read_file("/proc/self/exe") {
-                Result.Ok(b) => { image = b; }
-                Result.Err(e) => {
-                    let m = fmt_cmd.os_message(e);
-                    return Result.Err(f"cannot read its own executable /proc/self/exe: {m}");
+        match &ran.as_slice()[j].ran {
+            Option.Some(res) => {
+                match res {
+                    Result.Ok(r) => { absorb(c.name.as_bytes(), r, rep); }
+                    Result.Err(e) => {
+                        let m = fmt_cmd.os_message(*e);
+                        rep.push(c.name.as_bytes(), O_FAILED, &[f"harness: cannot start stave: {m}"]);
+                    }
                 }
             }
+            Option.None => { rep.push(c.name.as_bytes(), O_FAILED, &[string.String.from_str("harness: the child process of this test never ran")]); }
         }
-        let mut args = vec.Vec::<string.String>.new();
-        args.push(string.String.from_str("test"));
-        args.push(text.string_of(c.path.as_bytes()));
-        args.push(string.String.from_str("--case"));
-        args.push(text.string_of(c.name.as_bytes()));
-        for j in 0..extra.len() { args.push(text.string_of(extra[j].as_bytes())); }
-        match process.run_image(argv0.as_str(), image.as_slice(), args.as_slice(), "", true, 0) {
-            Result.Ok(r) => { absorb(c.name.as_bytes(), &r, rep); }
-            Result.Err(e) => {
-                let m = fmt_cmd.os_message(e);
-                rep.push(c.name.as_bytes(), O_FAILED, &[f"harness: cannot start stave: {m}"]);
-            }
-        }
+        j = j + 1;
     }
     return Result.Ok(());
 }

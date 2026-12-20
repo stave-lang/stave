@@ -2,7 +2,7 @@
 // detection").
 //
 // A feature word is a u64 with bit i set for feature i of the compiler's closed feature list
-// (crates/stave-target/src/features.rs; a test checks every constant below against it). The
+// (compiler/ir/src/features.stv `NAMES`, `IMPLIES`; the constants below copy it by hand). The
 // word is closed downward: a feature is set only if everything it implies is set, so testing one
 // mask is sound. The probe itself is per arch (`arch.cpu`: cpuid/xgetbv on x86-64, AT_HWCAP and
 // AT_HWCAP2 on AArch64); this module applies the implication closure.
@@ -70,7 +70,7 @@ pub const NFEATURES: usize = 27;
 pub const NO_CUDA: u64 = 1 << 62;
 pub const TRACE: u64 = 1 << 63;
 
-// The feature names in bit order, one space apart (a test checks them against the compiler).
+// The feature names in bit order, one space apart: compiler/ir/src/features.stv `NAMES`.
 const NAMES: &str = "sse42 avx avx2 fma bmi2 f16c avx512f avx512bw avx512vl avx512dq avx512cd avx512vbmi avx512vbmi2 avx512vpopcntdq avx512bitalg avx512fp16 avx512bf16 neon fp16 dotprod bf16 sve sve2 cuda simd128 pclmul pmull";
 
 const MSG_CAP: usize = 512;
@@ -220,7 +220,7 @@ fn implying(i: usize) -> u64 {
 
 // The feature named by the n bytes at address s; NFEATURES if none.
 unsafe("s..s+n lies inside one NUL-terminated environment string") fn lookup(s: usize, n: usize) -> usize {
-    let x = str_bytes(NAMES);
+    let x = panic.str_bytes(NAMES);
     for i in 0..NFEATURES {
         let (a, e) = word(i);
         if e - a == n {
@@ -234,7 +234,7 @@ unsafe("s..s+n lies inside one NUL-terminated environment string") fn lookup(s: 
 
 // [start, end) of feature i's name in NAMES.
 fn word(i: usize) -> (usize, usize) {
-    let x = str_bytes(NAMES);
+    let x = panic.str_bytes(NAMES);
     let mut a: usize = 0;
     let mut k: usize = 0;
     while a < x.len() {
@@ -264,7 +264,7 @@ unsafe("s..s+n lies inside one NUL-terminated environment string") fn unknown(s:
 
 // Address of the value of environment variable `name` (the byte after `name=`), 0 if unset.
 fn env(name: &str) -> usize {
-    let x = str_bytes(name);
+    let x = panic.str_bytes(name);
     let st = state.get();
     let mut p = unsafe("st is runtime.state.STATE; envp is written only by runtime.start before main") (*st).envp;
     if p == 0 { return 0; }
@@ -282,11 +282,6 @@ fn env(name: &str) -> usize {
 // The byte at address a of an environment string.
 unsafe("a lies inside a NUL-terminated environment string on the initial stack, at or before its NUL") fn at(a: usize) -> u8 {
     return unsafe("a lies inside a NUL-terminated environment string on the initial stack (this fn's obligation), which stays mapped") *(a as *const u8);
-}
-
-// &str -> its UTF-8 bytes (`&str` and `&[u8]` share the (data, len) representation).
-fn str_bytes(s: &str) -> &[u8] from s {
-    return unsafe("&str and &[u8] are both (data pointer, byte length); str holds UTF-8 bytes") *(&s as *const &str as *const &[u8]);
 }
 
 // A message line built without allocation (start code, before main).
@@ -308,12 +303,12 @@ impl Msg {
     }
 
     fn lit(&mut self, s: &str) {
-        let x = str_bytes(s);
+        let x = panic.str_bytes(s);
         for i in 0..x.len() { self.byte(x[i]); }
     }
 
     fn name(&mut self, i: usize) {
-        let x = str_bytes(NAMES);
+        let x = panic.str_bytes(NAMES);
         let (a, e) = word(i);
         for k in a..e { self.byte(x[k]); }
     }

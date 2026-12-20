@@ -21,6 +21,7 @@ import cx;
 import regs;
 import simd;
 import be.layout;
+import be.opfam;
 import ir.bytes;
 import ir.generated.ir_text_terminals;
 import ir.model;
@@ -37,7 +38,7 @@ pub fn select(s: &mut cx.Cx, i: usize) {
     let on = m.ins_opnd_n.as_slice()[i] as usize;
     let ty = m.ins_ty.as_slice()[i];
     let res = m.ins_res.as_slice()[i];
-    if simd.is_vec_op(op) {
+    if opfam.is_vec(op) {
         simd.select(s, i);
         return;
     }

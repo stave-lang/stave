@@ -33,15 +33,6 @@ struct VShape {
 
 impl Copy for VShape {}
 
-fn is_mask_op(op: u16) -> bool {
-    return op >= tk.IR_T_MASK_DOT_ALL && op <= tk.IR_T_MASK_DOT_XOR;
-}
-
-pub fn is_vec_op(op: u16) -> bool {
-    if is_mask_op(op) { return true; }
-    return op >= tk.IR_T_VEC_DOT_ABS && op <= tk.IR_T_VEC_DOT_XOR;
-}
-
 fn shape_of(s: &mut cx.Cx, ty: u32) -> (bool, VShape) {
     let m = s.m;
     let empty = VShape.{

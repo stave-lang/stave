@@ -13,8 +13,8 @@ import intern;
 import items;
 import lex;
 import lw;
+import lw_asm;
 import lw_job_st;
-import lw_jobs;
 import lw_known;
 import mir;
 import modules;
@@ -34,7 +34,6 @@ import prims.search;
 import prims.sort;
 import std.idx;
 import std.mem;
-import std.string;
 import std.vec;
 
 pub const NONE: u32 = idx.NONE;
@@ -72,24 +71,6 @@ fn empty_result(status: u8, why: u8, tok: u32, msg: &[u8]) -> SubLower {
     };
 }
 
-fn root_dir_of(fl: &files.FileList) -> string.String {
-    let nfiles = fl.abs_path.len();
-    let mut root = vec.Vec::<u8>.new();
-    for f in 0..nfiles {
-        let p = fl.file_pkg.as_slice()[f] as usize;
-        if !fl.pkg_root.as_slice()[p] { continue; }
-        let abs = fl.abs_path.get_ref(f).as_bytes();
-        let rel = fl.rel_path.get_ref(f).as_bytes();
-        if abs.len() >= rel.len() && text.ends_with(abs, rel) {
-            let mut e = abs.len() - rel.len();
-            if e > 1 && abs[e - 1] == 47 { e = e - 1; }
-            root.extend_from_slice(&abs[0..e]);
-        }
-        break;
-    }
-    return text.string_of(root.as_slice());
-}
-
 // Formats a lowering failure (`S_REFUSED` or `S_INTERNAL`) as stage0's `LowerError`:
 // `<file>:<line>:<col>: in <func>: <msg>` (`?` when no source location is available).
 pub fn format_err(lo: &mut lw.Lower, sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items) -> vec.Vec<u8> {
@@ -114,7 +95,7 @@ pub fn format_err(lo: &mut lw.Lower, sg: &sigs.Sigs, ds: &decls.Decls, fl: &file
         }
     }
     if has_loc && (file as usize) < fl.abs_path.len() && (file as usize) < set.files() {
-        let rs = root_dir_of(fl);
+        let rs = lw_asm.root_dir(fl);
         let disp = paths.display(rs.as_str(), fl.abs_path.get_ref(file as usize).as_str());
         let (llo, lhi) = lo.s_emit.lines(file as usize, set.files(), set.file(file as usize));
         let starts = &lo.s_emit.ln.as_slice()[llo..lhi];
@@ -192,17 +173,14 @@ fn partial_from(lo: &lw.Lower) -> SubLower {
     return empty_result(SUB_UNSUPPORTED, lw.U_FORM, NONE, mem.str_bytes("partial lowering"));
 }
 
-// Whether `NK_FN` node `fn_n` in `cg` has a checked source body eligible to be lowered as a root.
+// `node_has_body_for` on x86-64 (`x86`) or AArch64.
 pub fn node_has_body(cg: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, tc: &tc_rows.Typeck, fn_n: u32, x86: bool) -> bool {
-    return node_has_body_in(cg, sg, ds, tree, tc, fn_n, x86, 0, false);
+    return node_has_body_for(cg, sg, ds, tree, tc, fn_n, if x86 then 0u32 else 3u32);
 }
 
-// `node_has_body` for target row `target` (`ir.bytes.TARGETS`).
+// Whether `NK_FN` node `fn_n` in `cg` has a checked source body eligible to be lowered as a root
+// for target row `target` (`ir.bytes.TARGETS`).
 pub fn node_has_body_for(cg: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, tc: &tc_rows.Typeck, fn_n: u32, target: u32) -> bool {
-    return node_has_body_in(cg, sg, ds, tree, tc, fn_n, target < 3, target, true);
-}
-
-fn node_has_body_in(cg: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, tc: &tc_rows.Typeck, fn_n: u32, x86: bool, target: u32, has_target: bool) -> bool {
     let d = cg.decl.as_slice()[fn_n as usize] as usize;
     if d >= ds.decls() { return false; }
     let dk = ds.kind.as_slice()[d];
@@ -213,7 +191,7 @@ fn node_has_body_in(cg: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, tree
     if it == NONE || ds.node.as_slice()[d] == NONE || !tree.ok(it as usize) { return false; }
     let bfl = tc.fx.body.as_slice()[d];
     if (bfl & tc_facts.B_CHECKED) == 0 || (bfl & tc_facts.B_ERROR) != 0 { return false; }
-    return if has_target then typeck.is_body_for(sg, ds, tree, d, target) else typeck.is_body(sg, ds, tree, d, x86);
+    return typeck.is_body_for(sg, ds, tree, d, target);
 }
 
 fn build_fn_nodes(lo: &lw.Lower, m: &model.Module, cg: &callgraph.Graph) -> ragged.Ragged<u32> {
@@ -302,23 +280,7 @@ fn build_fn_nodes(lo: &lw.Lower, m: &model.Module, cg: &callgraph.Graph) -> ragg
 
 fn resolve_sites(lo: &mut lw.Lower, m: &model.Module, fl: &files.FileList, set: &source.SourceSet) -> (vec.Vec<u32>, vec.Vec<u32>) {
     let nfiles = fl.abs_path.len();
-    let rs = root_dir_of(fl);
-    let mut disp = ragged.Ragged::<u8>.new();
-    for f in 0..nfiles {
-        let p = fl.file_pkg.as_slice()[f] as usize;
-        if fl.pkg_builtin.as_slice()[p] {
-            let pn = fl.pkg_name.get_ref(p).as_bytes();
-            let rel = fl.rel_path.get_ref(f).as_bytes();
-            for q in 0..pn.len() { disp.push(pn[q]); }
-            disp.push(47);
-            for q in 0..rel.len() { disp.push(rel[q]); }
-            disp.end_row();
-        } else {
-            let s = paths.display(rs.as_str(), fl.abs_path.get_ref(f).as_str());
-            disp.push_row(s.as_bytes());
-        }
-    }
-
+    let disp = lw_asm.file_names(fl);
     let ns = m.site_line.len();
     let mut fids = vec.Vec::<u32>.with_capacity(ns);
     let mut offs = vec.Vec::<u32>.with_capacity(ns);
@@ -418,7 +380,7 @@ pub fn lower_nodes(lo: &mut lw.Lower, module: &mut model.Module, cg: &callgraph.
         for i in 0..nodes.len() {
             let fn_n = cg_ext.fn_of(cg, nodes[i]);
             if fn_n == NONE { continue; }
-            if !node_has_body(cg, sg, ds, tree, tc, fn_n, x86) { continue; }
+            if !node_has_body_for(cg, sg, ds, tree, tc, fn_n, target) { continue; }
             let d = cg.decl.as_slice()[fn_n as usize];
             let _ = lo.inst_job(d, cg.args(fn_n), NONE);
         }
@@ -427,35 +389,13 @@ pub fn lower_nodes(lo: &mut lw.Lower, module: &mut model.Module, cg: &callgraph.
             return failed_from(lo, &x);
         }
 
-        let mut j: usize = 0;
-        while j < lo.jobs.len() {
-            if !lo.lower_job(&x, module, j) {
-                return failed_from(lo, &x);
-            }
-            lo.look_up(&x, j);
-            if lo.state == lw.S_INTERNAL {
-                return failed_from(lo, &x);
-            }
-            j = j + 1;
-        }
-
-        lo.begin_assembly();
-        lo.assemble(&x, module);
-        if !lo.end_assembly() {
+        if !lo.lower_jobs(&x, module) {
             return failed_from(lo, &x);
         }
         if dump_lir.partial(lo) {
             return partial_from(lo);
         }
-        if pass == 0u32 && x86 && lw_jobs.has_dl_open(&*module) {
-            lo.reset_pass(ds.decls());
-            lo.link_dyn = true;
-            *module = model.Module.new();
-            module.target = target;
-            module.mode = model.MODE_DEBUG;
-            module.level = model.LEVEL_LOWERED;
-            continue;
-        }
+        if pass == 0u32 && lo.again_linked(&x, module) { continue; }
         break;
     }
 
@@ -476,7 +416,7 @@ pub fn lower_nodes(lo: &mut lw.Lower, module: &mut model.Module, cg: &callgraph.
         let uk = cg.kind.as_slice()[u];
         if uk == callgraph.NK_GLUE || uk == callgraph.NK_TABLE { continue; }
         if uk == callgraph.NK_FN {
-            if !node_has_body(cg, sg, ds, tree, tc, u as% u32, x86) { continue; }
+            if !node_has_body_for(cg, sg, ds, tree, tc, u as% u32, target) { continue; }
             return empty_result(SUB_INTERNAL, 0, NONE, mem.str_bytes("no lowered function for requested node"));
         }
         let p = cg.up.as_slice()[u] as usize;

@@ -6,6 +6,8 @@
 # 2. Build `stage1_1` with `stage1_0` (`PATH="/bin:/usr/bin" timeout 1800`).
 # 3. Build `stage1_2` with `stage1_1` (`PATH="/bin:/usr/bin" timeout 1800`).
 # 4. Require `cmp -s stage1_1 stage1_2` byte identity.
+# Steps 2-4 of `--release` are skipped when STAVE_STAGE1_BIN is the B that `seed verify release`
+# proved a fixed point of this tree (`B.verified` beside it): stage1_1 is then a copy of it.
 #
 # Then spot-check `stage1_1` (under `PATH="/bin:/usr/bin" timeout 300`):
 # - `fmt --check` and `check` on `stage1/prims/seq` (plus `build` lib refusal exit 2, and `test`
@@ -61,6 +63,16 @@ else
   fi
 fi
 
+# `seed verify release` leaves `B.verified` (key and sha256 of B) beside B: B of this tree's key
+# was built from itself to the same bytes, so the release self-build below would only repeat it.
+VERIFIED_B=0
+if [ -n "${_s1_bin:-}" ] && [ -f "$_s1_bin.verified" ]; then
+  read -r _vkey _vsha <"$_s1_bin.verified" || true
+  if [ "${_vkey:-}" = "$(sh "$ROOT/tools/ci-step/stage1-key.sh")" ] && [ "${_vsha:-}" = "$(sha256sum "$_s1_bin" | cut -d' ' -f1)" ]; then
+    VERIFIED_B=1
+  fi
+fi
+
 rm -rf "$OUT"
 mkdir -p "$OUT/debug" "$OUT/release" "$OUT/spot"
 if [ -n "$PREBUILT" ]; then
@@ -95,6 +107,11 @@ for mode in debug release; do
       cat "$d/b0.log" >&2
       exit 1
     }
+  fi
+  if [ "$mode" = release ] && [ "$VERIFIED_B" = 1 ]; then
+    cp "$s1_0" "$d/stage1_1"
+    echo "stage1-selfhost-gate: [release] fixed point ok (stage1_0 is the verified B, B == C)"
+    continue
   fi
   echo "stage1-selfhost-gate: [$mode] stage1_0 -> stage1_1"
   run_s1_t 1800 "$s1_0" build $flag "$ROOT/compiler" -o "$d/stage1_1" >"$d/b1.log" 2>&1 || {

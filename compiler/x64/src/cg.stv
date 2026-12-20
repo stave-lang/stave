@@ -19,9 +19,9 @@
 // symbol).
 //
 // A lowering that fails returns a `Fault`: `FK_UNSUPPORTED` (valid IR the back end does not
-// lower: stage0 refuses the program the same way), `FK_MALFORMED` (IR the verifier should have
-// refused, or a broken invariant), `FK_ENCODE` (the assembler refused an instruction), and
-// `FK_NOT_BUILT`: the entry is not ported yet. The message of the last names the entry
+// lower), `FK_MALFORMED` (IR the verifier should have refused, or a broken invariant),
+// `FK_ENCODE` (the assembler refused an instruction), and `FK_NOT_BUILT`: the entry is not
+// ported yet. The message of the last names the entry
 // (`ops.int_bin`); a fn whose compilation ends in it has no code, never some bytes.
 import abi;
 import analysis;
@@ -98,7 +98,7 @@ pub fn ck(r: Result<(), asm.EncError>) -> Result<(), Fault> {
     }
 }
 
-// The fault's text as stage0 prints it. The fn is the fault's own when it has one, else `f`
+// The fault's text. The fn is the fault's own when it has one, else `f`
 // (`NONE`: outside a fn).
 pub fn push_fault(buf: &mut vec.Vec<u8>, e: &Fault, f: u32) {
     if e.kind == FK_OBJ {
@@ -552,6 +552,8 @@ pub view struct Cg {
     pub frame: u32,
     pub labels: vec.Vec<asm.Label>,
     pub traps: vec.Vec<Trap>,
+    // Per trap stub its row of `traps`, keyed by site and kind.
+    trap_at: umap.Map,
     pub epilogue: asm.Label,
     pub sret_home: Option<i32>,
     pub fscratch_off: Option<i32>,
@@ -706,6 +708,7 @@ impl Cg {
             frame: 0,
             labels: labels,
             traps: vec.Vec::<Trap>.new(),
+            trap_at: umap.Map.new(),
             epilogue: epilogue,
             sret_home: Option.None,
             fscratch_off: Option.None,
@@ -1091,9 +1094,11 @@ impl Cg {
     // instruction being compiled: one stub per (kind, site).
     pub fn trap_label(&mut self, k: u8) -> asm.Label {
         let site = self.cur_site;
-        for j in 0..self.traps.len() {
-            let t = self.traps[j];
-            if t.kind == k && t.site == site { return t.label; }
+        let n = self.traps.len() as% u32;
+        let j = self.trap_at.insert(((site as u64) << 8) | (k as u64), n);
+        if j != n {
+            let t = self.traps[j as usize];
+            return t.label;
         }
         let l = self.a.new_label();
         self.traps.push(Trap.{ kind: k, site: site, label: l });

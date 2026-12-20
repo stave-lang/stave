@@ -34,7 +34,7 @@ import std.time;
 import std.vec;
 
 const RT_START: &str = "pub fn entry(sp: *const usize) {}\n";
-const RT_PANIC: &str = "pub fn set_user_site(site: u32) {}\npub fn requires_failed(clause: &str) -> never { loop {} }\npub fn ensures_failed(site: u32, clause: &str) -> never { loop {} }\npub fn test_input() {}\npub fn test_skip() {}\n";
+const RT_WASM_PANIC: &str = "pub fn set_user_site(site: u32) {}\npub fn requires_failed(clause: &str) -> never { loop {} }\npub fn ensures_failed(site: u32, clause: &str) -> never { loop {} }\npub fn test_input() {}\npub fn test_skip() {}\npub extern \"C\" fn stave_last_panic_ptr() -> usize { return 0; }\npub extern \"C\" fn stave_last_panic_len() -> usize { return 0; }\n";
 const RT_THREAD: &str = "pub unsafe(\"ok\") fn entry(t: usize) {}\npub unsafe(\"ok\") fn start(f: fn()) -> usize { return 0; }\npub unsafe(\"ok\") fn join(h: usize) {}\npub unsafe(\"ok\") fn scope_spawn(list: &mut usize, f: fn()) {}\npub unsafe(\"ok\") fn scope_join(list: &mut usize) {}\npub fn run_queued() {}\n";
 const STD_CORE: &str = "pub trait Copy {}\npub trait Drop { fn drop(&mut self); }\npub trait Send {}\npub trait Sync {}\npub trait Flat {}\npub trait Frozen {}\npub enum Option<T: view> { None, Some(T) }\n";
 const STD_CELL: &str = "pub struct UnsafeCell<T> { value: T }\nimpl<T> UnsafeCell<T> {\n    pub fn new(v: T) -> UnsafeCell<T> { return UnsafeCell::<T>.{ value: v }; }\n    pub fn get(&self) -> *mut T { return self as *const UnsafeCell<T> as *mut T; }\n}\n";
@@ -94,7 +94,7 @@ fn run_cli(pkg_name: &str, is_lib: bool, manifest_txt: &str, sub_src: &str, main
     k.dep(r, "std", s);
     if mem.str_bytes(sub_src).len() > 0 { k.file(m, "sub", sub_src); }
     k.file(m, if is_lib then "lib" else "main", main_src);
-    k.file(r, "panic", RT_PANIC);
+    k.file(r, "panic", test_kit.RT_PANIC);
     k.file(r, "start", RT_START);
     k.file(r, "thread", RT_THREAD);
     k.file(s, "cell", STD_CELL);
@@ -490,10 +490,9 @@ fn run_root(rel: &str, is_build: bool) -> build_cmd.BuildOut {
 
 // As `run_root`; effects: `stage1 effects`.
 fn run_root_in(rel: &str, is_build: bool, effects: bool) -> build_cmd.BuildOut {
-    let prefix = if files.is_file("std/core.stv") then "" else "../";
-    let std_p = f"{prefix}std";
-    let rt_p = f"{prefix}runtime";
-    let path = f"{prefix}{rel}";
+    let std_p = test_kit.repo("std");
+    let rt_p = test_kit.repo("runtime");
+    let path = test_kit.repo(rel);
     let tgt = loops_cmd.target_of("x86_64-linux").unwrap();
     let fl = files.discover(path.as_str(), std_p.as_str(), rt_p.as_str(), &tgt);
     let set = source.read_all(&fl);
@@ -824,10 +823,9 @@ fn take_stats(dir: &str) -> vec.Vec<u8> {
 
 test fn stats_dump_names_the_line_it_leaves_out() {
     // a program with the real std where the type error state of a body is not decided here
-    let prefix = if files.is_file("std/core.stv") then "" else "../";
-    let std_p = f"{prefix}std";
-    let rt_p = f"{prefix}runtime";
-    let path = f"{prefix}tests/conformance/run/soa_generic_scalar.stv";
+    let std_p = test_kit.repo("std");
+    let rt_p = test_kit.repo("runtime");
+    let path = test_kit.repo("tests/conformance/run/soa_generic_scalar.stv");
     let tgt = loops_cmd.target_of("x86_64-linux").unwrap();
     let fl = files.discover(path.as_str(), std_p.as_str(), rt_p.as_str(), &tgt);
     let set = source.read_all(&fl);
@@ -872,10 +870,9 @@ fn run_disk_as(src: &str, effects: bool, json: bool, is_build: bool) -> build_cm
 }
 
 // `src` as the root file of an on-disk run of `cli` (its root is set).
-fn run_disk_cli(src: &str, cli: &mut build_cmd.Cli) -> build_cmd.BuildOut {
-    let prefix = if files.is_file("std/core.stv") then "" else "../";
-    let std_p = f"{prefix}std";
-    let rt_p = f"{prefix}runtime";
+pub fn run_disk_cli(src: &str, cli: &mut build_cmd.Cli) -> build_cmd.BuildOut {
+    let std_p = test_kit.repo("std");
+    let rt_p = test_kit.repo("runtime");
     let dir = scratch_dir();
     let _ = io.create_dir_all(dir.as_str());
     let path = f"{dir}/main.stv";
@@ -1610,7 +1607,7 @@ test fn import_ambiguous_cascade_not_refused() {
     k.file(app, "a", "pub fn x() -> u32 {\n    return 1;\n}\n");
     k.file(app, "main", "import a;\nfn main() -> i32 {\n    let _ = a.x();\n    return 0;\n}\n");
     k.file(geo, "lib", "pub fn g() -> u32 {\n    return 2;\n}\n");
-    k.file(rt, "panic", RT_PANIC);
+    k.file(rt, "panic", test_kit.RT_PANIC);
     k.file(rt, "start", RT_START);
     k.file(rt, "thread", RT_THREAD);
     k.file(st, "cell", STD_CELL);
@@ -1798,7 +1795,6 @@ test fn wasm32_targets_reactor_roots_and_emit() {
     debug.assert(manifest.known_target(mem.str_bytes("wasm32")) && manifest.known_target(mem.str_bytes("wasm32+simd128")), "manifest known_target accepts wasm32");
 
     let rt_wasm_start = "pub fn entry_wasm() {}\n";
-    let rt_wasm_panic = "pub fn set_user_site(site: u32) {}\npub fn requires_failed(clause: &str) -> never { loop {} }\npub fn ensures_failed(site: u32, clause: &str) -> never { loop {} }\npub fn test_input() {}\npub fn test_skip() {}\npub extern \"C\" fn stave_last_panic_ptr() -> usize { return 0; }\npub extern \"C\" fn stave_last_panic_len() -> usize { return 0; }\n";
     let reactor_src = "pub extern \"C\" fn add(a: i32, b: i32) -> i32 {\n    return a + b;\n}\n";
 
     let mut k = test_kit.kit();
@@ -1809,7 +1805,7 @@ test fn wasm32_targets_reactor_roots_and_emit() {
     k.dep(m, "std", s);
     k.dep(r, "std", s);
     k.file(m, "main", reactor_src);
-    k.file(r, "panic", rt_wasm_panic);
+    k.file(r, "panic", RT_WASM_PANIC);
     k.file(r, "start", rt_wasm_start);
     k.file(r, "thread", RT_THREAD);
     k.file(s, "cell", STD_CELL);
@@ -1891,7 +1887,6 @@ test fn wasm_manifest_memory_limits_and_release_site_table() {
 
     let wt = loops_cmd.target_of("wasm32").unwrap();
     let rt_wasm_start = "pub fn entry_wasm() {}\n";
-    let rt_wasm_panic = "pub fn set_user_site(site: u32) {}\npub fn requires_failed(clause: &str) -> never { loop {} }\npub fn ensures_failed(site: u32, clause: &str) -> never { loop {} }\npub fn test_input() {}\npub fn test_skip() {}\npub extern \"C\" fn stave_last_panic_ptr() -> usize { return 0; }\npub extern \"C\" fn stave_last_panic_len() -> usize { return 0; }\n";
 
     let build_with_man = fn(man: &str, release: bool) -> build_cmd.BuildOut {
         let mut k = test_kit.kit();
@@ -1902,7 +1897,7 @@ test fn wasm_manifest_memory_limits_and_release_site_table() {
         k.dep(m, "std", s);
         k.dep(r, "std", s);
         k.file(m, "main", src);
-        k.file(r, "panic", rt_wasm_panic);
+        k.file(r, "panic", RT_WASM_PANIC);
         k.file(r, "start", rt_wasm_start);
         k.file(r, "thread", RT_THREAD);
         k.file(s, "cell", STD_CELL);

@@ -1,5 +1,4 @@
-// The lexer: token kinds and start offsets of every file, token for token those of stage0's
-// reference scanner (the same rules, the same error tokens, the same stop points).
+// The lexer: token kinds and start offsets of every file.
 //
 // - The lexical grammar is regular and no state crosses a newline (string, f-string, and char
 //   literals end at a raw newline, E0015), so every newline is a restart point; this pass is the
@@ -66,7 +65,6 @@ const B_SPACE: u8 = 32;
 const B_BANG: u8 = 33;
 const B_DQUOTE: u8 = 34;
 const B_HASH: u8 = 35;
-const B_PERCENT: u8 = 37;
 const B_QUOTE: u8 = 39;
 const B_STAR: u8 = 42;
 const B_PLUS: u8 = 43;
@@ -75,7 +73,6 @@ const B_DOT: u8 = 46;
 const B_SLASH: u8 = 47;
 const B_0: u8 = 48;
 const B_9: u8 = 57;
-const B_QUESTION: u8 = 63;
 const B_UPPER_E: u8 = 69;
 const B_BACKSLASH: u8 = 92;
 const B_UNDERSCORE: u8 = 95;
@@ -87,9 +84,7 @@ const B_O: u8 = 111;
 const B_S: u8 = 115;
 const B_X: u8 = 120;
 const B_LBRACE: u8 = 123;
-const B_PIPE: u8 = 124;
 const B_RBRACE: u8 = 125;
-const B_TILDE: u8 = 126;
 
 // The tokens of every file, file after file (file order = F), as columns. File F's tokens are
 // `file_tok[F]..file_tok[F + 1]`; the last one is its `EOF` token. `start` is the offset of the
@@ -173,14 +168,8 @@ pub struct Lexer {
     is_class: vec.Vec<bool>,
 }
 
-fn is_punct(b: u8) -> bool {
-    return match b {
-        33 | 37 | 38 | 40 | 41 | 42 | 43 | 44 | 45 | 46 | 47 | 58 | 59 | 60 | 61 | 62 | 63 | 91 | 93 | 94 | 123 | 124 | 125 | 126 => true,
-        _ => false,
-    };
-}
-
-fn class_table() -> [u8; 256] {
+// The class of every byte; `fixed[b]`: some fixed spelling starts with byte b.
+fn class_table(fixed: &[bool]) -> [u8; 256] {
     let mut t = [0u8; 256];
     for i in 0usize..256 {
         let b = i as% u8;
@@ -188,7 +177,7 @@ fn class_table() -> [u8; 256] {
         if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == B_UNDERSCORE { c = c | C_IDSTART | C_IDCONT; }
         if b >= B_0 && b <= B_9 { c = c | C_DIGIT | C_IDCONT; }
         if b == B_SPACE || b == B_TAB || b == B_CR || b == B_NL { c = c | C_WS; }
-        if c == 0 && !is_punct(b) && b != B_DQUOTE && b != B_QUOTE { c = c | C_BAD; }
+        if c == 0 && !fixed[i] && b != B_DQUOTE && b != B_QUOTE { c = c | C_BAD; }
         t[i] = c;
     }
     return t;
@@ -246,13 +235,15 @@ impl Lexer {
         cls.extend_from_slice(&terminals.TERM_IS_CLASS);
         let mut lo = [0u16; 256];
         let mut hi = [0u16; 256];
+        let mut fixed = [false; 256];
         for id in 0..terminals.NTERM {
             let a = off.as_slice()[id] as usize;
             let f = text.as_slice()[a] as usize;
             if hi[f] == 0 { lo[f] = id as% u16; }
             hi[f] = (id + 1) as% u16;
+            if !cls.as_slice()[id] { fixed[f] = true; }
         }
-        return Lexer.{ class: class_table(), first_lo: lo, first_hi: hi, text: text, text_off: off, is_class: cls };
+        return Lexer.{ class: class_table(&fixed), first_lo: lo, first_hi: hi, text: text, text_off: off, is_class: cls };
     }
 
     // The fixed spelling (or class name) of terminal id.
@@ -287,7 +278,8 @@ impl Lexer {
         return j;
     }
 
-    // The keyword terminal spelled s, or NO_KIND (`_` is not a keyword; s is a nonempty word).
+    // The terminal of fixed spelling s (nonempty), or NO_KIND: for a word its keyword, for `as`
+    // and the byte after it an `as` operator.
     fn keyword(&self, s: &[u8]) -> u8 {
         let f = s[0] as usize;
         let cls = self.is_class.as_slice();
@@ -436,14 +428,8 @@ impl Lexer {
     fn scan_word(&self, src: &[u8], i: usize) -> (u8, usize) {
         let j = self.skip_idcont(src, i + 1);
         if j == i + 1 && src[i] == B_UNDERSCORE { return (terminals.T_UNDERSCORE, j); }
-        if j == i + 2 && src[i] == B_A && src[i + 1] == B_S {
-            let op = match at(src, j) {
-                37 => terminals.T_AS_PERCENT,
-                124 => terminals.T_AS_PIPE,
-                63 => terminals.T_AS_QUESTION,
-                126 => terminals.T_AS_TILDE,
-                _ => NO_KIND,
-            };
+        if j == i + 2 && j < src.len() && src[i] == B_A && src[i + 1] == B_S {
+            let op = self.keyword(&src[i..j + 1]);
             if op != NO_KIND { return (op, j + 1); }
         }
         let k = self.keyword(&src[i..j]);

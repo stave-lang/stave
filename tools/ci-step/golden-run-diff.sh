@@ -1,7 +1,7 @@
 #!/bin/sh
 # Cross-version run differential guard: builds and runs unchanged conformance run programs
-# with BASE_BIN and HEAD_BIN, compares exit status/stdout/stderr, and requires a
-# `Golden-Change: run/behavior` trailer in BASE..HEAD if any unchanged program differs.
+# with BASE_BIN and HEAD_BIN, compares exit status/stdout/stderr, and fails (exit 1) when an
+# unchanged program differs: a program BASE..HEAD edits is skipped.
 #   tools/ci-step/golden-run-diff.sh --base-bin PATH --head-bin PATH [--base REV] [--head REV] [--dir DIR] [--timeout SEC] [--self-test]
 set -eu
 
@@ -51,20 +51,18 @@ run_with_timeout() {
 
 run_diff() {
   _grd_repo="$1"
-  _grd_lib="$2"
-  _grd_base_bin="$3"
-  _grd_head_bin="$4"
-  _grd_base="$5"
-  _grd_head="$6"
-  _grd_dir="$7"
-  _grd_timeout="$8"
+  _grd_base_bin="$2"
+  _grd_head_bin="$3"
+  _grd_base="$4"
+  _grd_head="$5"
+  _grd_dir="$6"
+  _grd_timeout="$7"
 
   [ -x "$_grd_base_bin" ] || { echo "golden-run-diff: --base-bin is not executable: $_grd_base_bin" >&2; exit 2; }
   [ -x "$_grd_head_bin" ] || { echo "golden-run-diff: --head-bin is not executable: $_grd_head_bin" >&2; exit 2; }
 
   (
     cd "$_grd_repo"
-    . "$_grd_lib"
     [ -d "$_grd_dir" ] || { echo "golden-run-diff: directory not found: $_grd_dir" >&2; exit 2; }
 
     _grd_tmp=$(mktemp -d)
@@ -99,11 +97,8 @@ run_diff() {
     done < "$_grd_tmp/all.txt"
 
     if [ "$_grd_diff" -gt 0 ]; then
-      if ! golden_check_trailer "$_grd_base..$_grd_head" "run/behavior"; then
-        echo "golden-run-diff: $_grd_diff unchanged program(s) differed without Golden-Change: run/behavior" >&2
-        exit 1
-      fi
-      echo "golden-run-diff: $_grd_diff diff(s) declared by Golden-Change trailer ($_grd_checked checked, $_grd_skipped modified skipped)"
+      echo "golden-run-diff: $_grd_diff unchanged program(s) differed ($_grd_checked checked, $_grd_skipped modified skipped)" >&2
+      exit 1
     else
       echo "golden-run-diff: ok ($_grd_checked checked, $_grd_skipped modified skipped)"
     fi
@@ -159,13 +154,13 @@ EOF
 
   # 1. Identical stdout/exit -> exit 0.
   git -C "$_st" checkout -q -b case1 main
-  run_diff "$_st" "$SCRIPT_DIR/golden-lib.sh" "$_st/base.sh" "$_st/head_same.sh" main HEAD tests/conformance/run 10 >/dev/null || {
+  run_diff "$_st" "$_st/base.sh" "$_st/head_same.sh" main HEAD tests/conformance/run 10 >/dev/null || {
     echo "self-test 1 failed" >&2; exit 1
   }
 
-  # 2. Differing stdout on unchanged a.stv without trailer -> exit 1 naming a.stv.
+  # 2. Differing stdout on unchanged a.stv -> exit 1 naming a.stv.
   _out=""
-  if _out=$(run_diff "$_st" "$SCRIPT_DIR/golden-lib.sh" "$_st/base.sh" "$_st/head_diff_a.sh" main HEAD tests/conformance/run 10 2>&1); then
+  if _out=$(run_diff "$_st" "$_st/base.sh" "$_st/head_diff_a.sh" main HEAD tests/conformance/run 10 2>&1); then
     echo "self-test 2 failed: expected exit 1: $_out" >&2; exit 1
   fi
   printf '%s\n' "$_out" | grep -q 'tests/conformance/run/a.stv' || {
@@ -177,15 +172,17 @@ EOF
   printf '//~ EXIT 0\n// edited\nfn main() {}\n' > "$_st/tests/conformance/run/a.stv"
   git -C "$_st" add tests/conformance/run/a.stv
   git -C "$_st" commit -q -m "edit a.stv"
-  run_diff "$_st" "$SCRIPT_DIR/golden-lib.sh" "$_st/base.sh" "$_st/head_diff_a.sh" main HEAD tests/conformance/run 10 >/dev/null || {
+  run_diff "$_st" "$_st/base.sh" "$_st/head_diff_a.sh" main HEAD tests/conformance/run 10 >/dev/null || {
     echo "self-test 3 failed" >&2; exit 1
   }
 
-  # 4. Differing stdout on unchanged b.stv with Golden-Change: run/behavior -> exit 0.
+  # 4. Differing exit and stdout on unchanged b.stv -> exit 1 naming b.stv.
   git -C "$_st" checkout -q -b case4 main
-  git -C "$_st" commit -q --allow-empty -m "intentional runtime change" -m "Golden-Change: run/behavior"
-  run_diff "$_st" "$SCRIPT_DIR/golden-lib.sh" "$_st/base.sh" "$_st/head_diff_b.sh" main HEAD tests/conformance/run 10 >/dev/null || {
-    echo "self-test 4 failed" >&2; exit 1
+  if _out=$(run_diff "$_st" "$_st/base.sh" "$_st/head_diff_b.sh" main HEAD tests/conformance/run 10 2>&1); then
+    echo "self-test 4 failed: expected exit 1: $_out" >&2; exit 1
+  fi
+  printf '%s\n' "$_out" | grep -q 'tests/conformance/run/b.stv (exit 0 -> 1)' || {
+    echo "self-test 4 missing b.stv: $_out" >&2; exit 1
   }
 
   echo "golden-run-diff: self-test passed (4/4)"
@@ -195,4 +192,4 @@ fi
 [ -n "$BASE_BIN" ] && [ -n "$HEAD_BIN" ] || usage
 BASE_ABS=$(abs_path "$BASE_BIN" "$CALLER")
 HEAD_ABS=$(abs_path "$HEAD_BIN" "$CALLER")
-run_diff "$REPO_ROOT" "$SCRIPT_DIR/golden-lib.sh" "$BASE_ABS" "$HEAD_ABS" "$BASE_REV" "$HEAD_REV" "$TEST_DIR" "$TIMEOUT_SEC"
+run_diff "$REPO_ROOT" "$BASE_ABS" "$HEAD_ABS" "$BASE_REV" "$HEAD_REV" "$TEST_DIR" "$TIMEOUT_SEC"

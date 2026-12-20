@@ -1,7 +1,7 @@
 # Contract: parse-error codes and the E0004 report (v0.3)
 
 At an item's first syntax error, the parser reports E0004 unless one rule below matches.
-stage0 and stage1 implement exactly this table, so they pick the same code and span. The rules are
+Every parser of the compiler implements exactly this table, so all pick the same code and span. The rules are
 evaluated once, after the error, in the order listed; the first match wins. The item is dropped as
 for E0004.
 

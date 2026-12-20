@@ -138,34 +138,6 @@ struct Am {
 
 impl core.Copy for Am {}
 
-fn clz64(x0: u64) -> u32 {
-    if x0 == 0 { return 64; }
-    let mut x = x0;
-    let mut n: u32 = 0;
-    if x & 0xFFFF_FFFF_0000_0000 == 0 {
-        n = n + 32;
-        x = x << 32;
-    }
-    if x & 0xFFFF_0000_0000_0000 == 0 {
-        n = n + 16;
-        x = x << 16;
-    }
-    if x & 0xFF00_0000_0000_0000 == 0 {
-        n = n + 8;
-        x = x << 8;
-    }
-    if x & 0xF000_0000_0000_0000 == 0 {
-        n = n + 4;
-        x = x << 4;
-    }
-    if x & 0xC000_0000_0000_0000 == 0 {
-        n = n + 2;
-        x = x << 2;
-    }
-    if x & 0x8000_0000_0000_0000 == 0 { n = n + 1; }
-    return n;
-}
-
 // floor(log2(10^q)) + 63
 fn power(q: i32) -> i32 {
     return ((217706 * q) >> 16) + 63;
@@ -190,7 +162,7 @@ fn product_approx(q: i32, w: u64, bitprec: u32) -> (u64, u64) {
 fn compute_float(f: &FloatFormat, q: i32, w0: u64) -> Am {
     if w0 == 0 || q < f.small10 { return Am.{ mant: 0, pow2: 0 }; }
     if q > f.large10 { return Am.{ mant: 0, pow2: f.inf_pow }; }
-    let lz = clz64(w0);
+    let lz = w0.clz() as% u32;
     let w = w0 << (lz as u64);
     let (phi, plo) = product_approx(q, w, f.mbits + 3);
     let upper = (phi >> 63) as% i32;

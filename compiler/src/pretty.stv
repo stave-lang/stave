@@ -1,7 +1,6 @@
-// The pretty-printer of `stage1 fmt`: stage0's (crates/stave-syntax print.rs), rule for rule.
-// Tokens and comments are never added, removed, or reordered: only the whitespace between them
-// is chosen. On a line the spacing is fixed (`style`), indentation is 4 spaces, and no line is
-// ever wrapped by width. Where lines break:
+// The pretty-printer of `stave fmt`. Tokens and comments are never added, removed, or
+// reordered: only the whitespace between them is chosen. On a line the spacing is fixed
+// (`style`), indentation is 4 spaces, and no line is ever wrapped by width. Where lines break:
 //
 // - Every item starts a line.
 // - A block (fn body, statement block, `match` statement, trait / impl / extern body) holds one
@@ -531,6 +530,8 @@ impl Printer {
         if p.refused() { return REFUSED; }
         let fallbacks = self.print_file(p, out);
         if fallbacks != 0 { return INTERNAL_LAYOUT; }
+        // a result equal to the source parses to p itself: nothing to check
+        if text.eq(out.as_slice(), p.set.file(0)) { return OK; }
         let q = self.parse(out.as_slice());
         if q.refused() { return INTERNAL_DIAGS; }
         let src = p.set.file(0);

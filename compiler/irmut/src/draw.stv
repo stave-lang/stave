@@ -27,6 +27,34 @@ impl Draw for Rng {
     }
 }
 
+// splitmix64's finalizer: every input bit reaches every output bit.
+fn mix(x: u64) -> u64 {
+    let mut z = x +% 0x9e37_79b9_7f4a_7c15;
+    z = (z ^ (z >> 30)) *% 0xbf58_476d_1ce4_e5b9;
+    z = (z ^ (z >> 27)) *% 0x94d0_49bb_1331_11eb;
+    return z ^ (z >> 31);
+}
+
+// The state of the generator for mutant `ordinal` of the input named `key`: a function of the
+// three alone, so one input's mutants do not depend on any other input. Never 0, which `Rng` keeps.
+pub fn stream_seed(seed: u64, key: &[u8], ordinal: u64) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for i in 0..key.len() {
+        h = (h ^ (key[i] as u64)) *% 0x0000_0100_0000_01b3;
+    }
+    let s = mix(mix(seed ^ h) +% ordinal);
+    return if s == 0 then 1 else s;
+}
+
+// The kind of mutant `ordinal` of the input named `key`, 0 to 3: the ordinals of one input cycle
+// through the kinds from a per-key start, so an input with a single mutant still has a uniform
+// chance of each kind, as the many inputs of a list make the kinds even. The start comes from the
+// stream of ordinal 2^64-1, which no real mutant reaches, so it is independent of every draw.
+pub fn kind_of(seed: u64, key: &[u8], ordinal: u64) -> u64 {
+    let start = stream_seed(seed, key, 0xffff_ffff_ffff_ffff) >> 62;
+    return (start +% ordinal) % 4;
+}
+
 // The next word modulo n; 0 when n is 0, and then nothing is drawn.
 pub fn below<R: Draw>(r: &mut R, n: usize) -> usize {
     if n == 0 { return 0; }

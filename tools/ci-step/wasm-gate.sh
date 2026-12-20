@@ -1,7 +1,8 @@
 #!/bin/sh
 # End-to-end WebAssembly (`wasm32`, `wasm32+simd128`) gate:
 #   - builds `stage1` and `betool` (using `STAVE_GATE_PROFILE`, default `debug`), or uses
-#     `STAVE_STAGE1_BIN=PATH` / the pinned seed when `crates/stave-cli` is absent
+#     `STAVE_STAGE1_BIN=PATH` / the pinned seed when `crates/stave-cli` is absent; with
+#     `STAVE_STAGE1_BIN`, an executable absolute `STAVE_BETOOL_BIN` is used as betool
 #   - compiles and executes standalone `.wasm` binaries in Node.js with zero host imports `{ env: {} }`:
 #     1) `fn main()` program mode (debug + `--release`), plus `stage1 check`, `ir emit`, `ir build`,
 #        and `betool wasm`; and the conformance run cases `tests/conformance/*/run_wasm_*.stv`
@@ -52,10 +53,11 @@ if [ -n "${STAVE_STAGE1_BIN:-}" ]; then
     echo "wasm-gate: STAVE_STAGE1_BIN is not executable: $STAVE_STAGE1_BIN" >&2
     exit 2
   fi
-  timeout 1800 "$S1" build "$ROOT/compiler/betool" -o "$BETOOL" > "$OUT/build-betool.log" 2>&1 || {
+  if [ -x "${STAVE_BETOOL_BIN:-}" ]; then cp "$STAVE_BETOOL_BIN" "$BETOOL"
+  else timeout 1800 "$S1" build "$ROOT/compiler/betool" -o "$BETOOL" > "$OUT/build-betool.log" 2>&1 || {
     cat "$OUT/build-betool.log" >&2
     exit 1
-  }
+  }; fi
 elif [ ! -d "$ROOT/crates/stave-cli" ]; then
   seed=$(sh "$ROOT/tools/ci-step/seed.sh" fetch) || exit 1
   PATH="/bin:/usr/bin" STAVE_STD_DIR="$ROOT" timeout 1800 "$seed" build "$ROOT/compiler" -o "$S1" > "$OUT/build-stage1.log" 2>&1 || {

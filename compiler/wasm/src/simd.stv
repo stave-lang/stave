@@ -9,6 +9,7 @@ import isel;
 import leb;
 import be.blocks;
 import be.layout;
+import be.opfam;
 import ir.arith;
 import ir.generated.ir_text_terminals as tk;
 import ir.model;
@@ -268,10 +269,6 @@ struct VShape {
 
 impl Copy for VShape {}
 
-pub fn is_vec_op(op: u16) -> bool {
-    return (op >= tk.IR_T_MASK_DOT_ALL && op <= tk.IR_T_MASK_DOT_XOR) || (op >= tk.IR_T_VEC_DOT_ABS && op <= tk.IR_T_VEC_DOT_XOR);
-}
-
 const VM_ELEM: u8 = 0;
 const VM_SLICE_VAL: u8 = 1;
 const VM_SLICE_SCR: u8 = 2;
@@ -329,7 +326,7 @@ pub fn fn_needs_vec_scratch(m: &model.Module, l: &layout.Layouts, f: usize, bd: 
         let (il, ih) = bd.insts(m, bi);
         for i in il..ih {
             let op = m.ins_op.as_slice()[i];
-            if !is_vec_op(op) { continue; }
+            if !opfam.is_vec(op) { continue; }
             if !has_v { return true; }
             let ty = m.ins_ty.as_slice()[i];
             if ty != NONE {
@@ -664,7 +661,7 @@ fn push_v128(cx: &mut isel.Cx, o: usize, ty: u32) {
         }
         let vu = v as usize;
         let inl = if vu < cx.inline_src.len() then cx.inline_src.as_slice()[vu] else NONE;
-        if inl == NONE || !is_vec_op(cx.m.ins_op.as_slice()[inl as usize]) {
+        if inl == NONE || !opfam.is_vec(cx.m.ins_op.as_slice()[inl as usize]) {
             cx.push_scalar(o, ty);
             return;
         }
@@ -706,7 +703,7 @@ fn push_v128(cx: &mut isel.Cx, o: usize, ty: u32) {
             }
             let vu = v as usize;
             let inl = if vu < cx.inline_src.len() then cx.inline_src.as_slice()[vu] else NONE;
-            if inl == NONE || !is_vec_op(cx.m.ins_op.as_slice()[inl as usize]) {
+            if inl == NONE || !opfam.is_vec(cx.m.ins_op.as_slice()[inl as usize]) {
                 cx.push_scalar_val(v, faux);
                 continue;
             }
@@ -1371,7 +1368,7 @@ pub fn half_lane_refusal(m: &model.Module) -> vec.Vec<u8> {
             let ilo = m.blk_ins_lo.as_slice()[b] as usize;
             let inn = m.blk_ins_n.as_slice()[b] as usize;
             for i in ilo..ilo + inn {
-                if !is_vec_op(m.ins_op.as_slice()[i]) || half_lanes_lower_in(m, vlo, i) { continue; }
+                if !opfam.is_vec(m.ins_op.as_slice()[i]) || half_lanes_lower_in(m, vlo, i) { continue; }
                 let site = if i < m.ins_site.len() then m.ins_site.as_slice()[i] else NONE;
                 isel.refusal_at(m, f, site, HALF_REFUSAL, &mut out);
                 return out;

@@ -135,7 +135,7 @@ BEGIN {
 EOF
 
 am_s1=$(date +%s)
-cut -d' ' -f2 "$am_dir/inputs.txt" | AM_S0="$S0" AM_CMP="$am_dir/cmp.awk" xargs -P "$(nproc)" -n 1 sh -c '
+cut -d' ' -f2 "$am_dir/inputs.txt" | AM_S0="$S0" AM_CMP="$am_dir/cmp.awk" xargs -P "${STAVE_JOBS:-$(nproc)}" -n 1 sh -c '
   b="${1%.*}"
   rm -f "$b.s1.objin" "$b.s1.err" "$b.s1.exit" "$b.am0.exit" "$b.am0.err" "$b.am.cmp"
   s=0
@@ -284,7 +284,7 @@ BEGIN {
 { print "R " kind($0) " 1" }
 EOF
 am_s1=$(date +%s)
-cut -d' ' -f2 "$am_dir/inputs.txt" | AM_CNT="$am_dir/count.awk" xargs -P "$(nproc)" -n 1 sh -c '
+cut -d' ' -f2 "$am_dir/inputs.txt" | AM_CNT="$am_dir/count.awk" xargs -P "${STAVE_JOBS:-$(nproc)}" -n 1 sh -c '
   b="${1%.*}"
   rm -f "$b.s1.objin" "$b.s1.err" "$b.s1.exit" "$b.am.cmp"
   s=0

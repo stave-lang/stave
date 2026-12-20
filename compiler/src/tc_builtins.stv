@@ -517,11 +517,7 @@ impl Builtins {
     // use resolves), or `UNK`. Only vector and mask types have type-relative built-ins.
     pub fn type_head(&self, tab: &mut types.Table, name: &[u8]) -> u32 {
         let (pk, px, py) = sigs.prim_of(name);
-        if pk == 2 {
-            let l = sigs.scalar_ty(tab, px);
-            return tab.key(types.TK_VECTOR, l, py);
-        }
-        if pk == 3 { return tab.key(types.TK_MASK, px, py); }
+        if pk == 2 || pk == 3 { return sigs.prim_ty(tab, pk, px, py); }
         return UNK;
     }
 

@@ -469,46 +469,6 @@ golden_manifest_compare() {
   sh "$ROOT/tools/ci-step/golden-compare.sh" "$1" "$2"
 }
 
-# golden_check_trailer RANGE CHANGED_KINDS: verifies Golden-Change trailers in RANGE cover every
-# <gate>/<kind> token in CHANGED_KINDS (newline- or space-separated).
-golden_check_trailer() {
-  _golden_range="${1:-}"
-  _golden_kinds="${2:-}"
-  if [ -z "$_golden_range" ]; then
-    printf 'golden_check_trailer: RANGE is required\n' >&2
-    return 1
-  fi
-  _golden_vals=$(git log --format='%(trailers:key=Golden-Change,valueonly)' "$_golden_range") || return 1
-  _golden_missing=$(GOLDEN_TRAILER_VALS="$_golden_vals" GOLDEN_TRAILER_KINDS="$_golden_kinds" LC_ALL=C awk '
-    BEGIN {
-      vals = ENVIRON["GOLDEN_TRAILER_VALS"]
-      kinds = ENVIRON["GOLDEN_TRAILER_KINDS"]
-      nl = split(vals, lines, "\n")
-      for (li = 1; li <= nl; li++) {
-        line = lines[li]
-        sub(/:.*/, "", line)
-        gsub(/,/, " ", line)
-        n = split(line, a)
-        for (i = 1; i <= n; i++) {
-          if (a[i] != "") covered[a[i]] = 1
-        }
-      }
-      m = split(kinds, b)
-      for (i = 1; i <= m; i++) {
-        if (b[i] != "" && !(b[i] in covered)) {
-          miss = (miss == "" ? b[i] : miss " " b[i])
-        }
-      }
-      if (miss != "") print miss
-    }
-  ')
-  if [ -n "$_golden_missing" ]; then
-    printf 'golden_check_trailer: missing Golden-Change trailer for: %s\n' "$_golden_missing" >&2
-    return 1
-  fi
-  return 0
-}
-
 # golden_measure_setup DEFAULT_LOG: initializes GOLDEN_MEASURE_LOG in measure mode.
 # Preserves an externally set GOLDEN_MEASURE_LOG so multiple gates can append to one log.
 golden_measure_setup() {

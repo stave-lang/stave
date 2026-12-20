@@ -1,7 +1,6 @@
 #!/bin/sh
-# The file-based guards of the Rust compiler's own tests, held to stage1 alone (no stage0 run in
-# the checks): the rules below hold for stage1's output against files in the repository, so they
-# outlive `crates/`. Sections (default: all; `stage1-guards.sh SECTION...` runs the named ones):
+# File-based guards of the compiler: the rules below hold for its output against files in the
+# repository. Sections (default: all; `stage1-guards.sh SECTION...` runs the named ones):
 #   borrowcheck  tests/borrowcheck/*.stv and std/*.stv are accepted by `check` (exit 0); every
 #                tests/borrowcheck/holes/*.stv is rejected (exit 1, an error code on stderr); every
 #                file's first line is a `//~ BORROWCHECK` header.
@@ -18,19 +17,17 @@
 #                are their `.expected.json` files; the human form of loops_forms lists ten rows
 #                and a `loops:` summary whose counts sum to the rows; errors and usage as for
 #                `effects`.
-#   dup          `dup` on the planted package (tests/dup/report, or crates/stave-cli/tests/dup/
-#                report while that tree exists) prints expected.txt for 1, 7, and the default
-#                thread count; `--write-baseline` writes baseline.txt; the baseline passes its
-#                own tree; a planted duplicate fails (exit 1) naming the fn to call; a class that
-#                goes away passes with a note; bad baselines and flags exit 2.
+#   dup          `dup` on the planted package tests/dup/report prints expected.txt for 1, 7, and
+#                the default thread count; `--write-baseline` writes baseline.txt; the baseline
+#                passes its own tree; a planted duplicate fails (exit 1) naming the fn to call; a
+#                class that goes away passes with a note; bad baselines and flags exit 2.
 #   schema       Every `check --diagnostics json` line of every tests/conformance/*/neg_*.stv
 #                validates against contracts/diagnostics.schema.json and the rules beyond it
 #                (tools/ci-step/guards/diag-schema.pl: needs perl with JSON::PP).
 #   limits       A source file over 4 GiB is one E0002; bracket depth 10,000 is accepted and
 #                10,001 is E0006 then E0005 only; an unbalanced and too deep file is E0016 only;
 #                a 100,000-long unary chain and else-if chain format (`fmt`, twice: equal).
-# stage1 is STAVE_STAGE1_BIN=PATH (or STAGE1=PATH), else built from this tree by stage0 (the debug build `test` leaves, or
-# STAVE_GATE_PROFILE=release) while crates/stave-cli exists, else by the pinned seed
+# stage1 is STAVE_STAGE1_BIN=PATH (or STAGE1=PATH), else built from this tree by the pinned seed
 # (tools/ci-step/seed.sh fetch). Every compiler run is under `timeout 300`.
 # Prints one line per section and `stage1-guards: ok (...)`; any failure prints a `FAIL` line.
 #   tools/ci-step/run.sh stage1-guards [SECTION...]
@@ -39,11 +36,9 @@ CALLER="$PWD"
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
 OUT="$ROOT/target/stage1-guards"
-PROFILE="${STAVE_GATE_PROFILE:-debug}"
-S0="$ROOT/target/$PROFILE/stave"
 CONF="$ROOT/tests/conformance"
 PINNED="$CONF/dumps/_lib"
-if [ -d "$ROOT/tests/dup" ]; then DUP="$ROOT/tests/dup"; else DUP="$ROOT/crates/stave-cli/tests/dup"; fi
+DUP="$ROOT/tests/dup"
 ALL="borrowcheck langmd effects loops dup schema limits"
 sections="${*:-$ALL}"
 
@@ -68,19 +63,11 @@ rm -rf "$OUT"
 mkdir -p "$OUT"
 if [ -z "$S1_BIN" ]; then
   S1="$OUT/stage1"
-  if [ -d "$ROOT/crates/stave-cli" ]; then
-    if [ "$PROFILE" = release ]; then cargo build -q --locked --release -p stave-cli; else cargo build -q --locked -p stave-cli; fi
-    STAVE_STD_DIR="$ROOT" timeout 1800 "$S0" build "$ROOT/compiler" -o "$S1" >"$OUT/build.log" 2>&1 || {
-      cat "$OUT/build.log" >&2
-      exit 1
-    }
-  else
-    seed=$(sh "$ROOT/tools/ci-step/seed.sh" fetch) || exit 1
-    PATH="/bin:/usr/bin" STAVE_STD_DIR="$ROOT" timeout 1800 "$seed" build "$ROOT/compiler" -o "$S1" >"$OUT/build.log" 2>&1 || {
-      cat "$OUT/build.log" >&2
-      exit 1
-    }
-  fi
+  seed=$(sh "$ROOT/tools/ci-step/seed.sh" fetch) || exit 1
+  PATH="/bin:/usr/bin" STAVE_STD_DIR="$ROOT" timeout 1800 "$seed" build "$ROOT/compiler" -o "$S1" >"$OUT/build.log" 2>&1 || {
+    cat "$OUT/build.log" >&2
+    exit 1
+  }
 fi
 
 fail=0
@@ -102,6 +89,28 @@ s1() {
   # shellcheck disable=SC2086
   env -u STAVE_THREADS -u STAVE_SEMA_SHUFFLE ${S1_THREADS:+STAVE_THREADS=$S1_THREADS} STAVE_STD_DIR="$s1_lib" \
     timeout 300 "$S1" "$@" >"$OUT/o" 2>"$OUT/e" </dev/null || rc=$?
+}
+# s1_par LIB LIST ARGS...: `s1 LIB check FILE ARGS...` for every FILE of LIST (one path per line,
+# no blanks in a path or an arg), in parallel: line N's stdout, stderr, and exit status in
+# $OUT/par/N.o, N.e, N.rc. s1_at N then holds run N as s1 holds its own.
+s1_par() {
+  sp_lib="$1"
+  sp_list="$2"
+  shift 2
+  rm -rf "$OUT/par"
+  mkdir -p "$OUT/par"
+  awk '{ print NR, $0 }' "$sp_list" | SP_LIB="$sp_lib" SP_DIR="$OUT/par" SP_S1="$S1" SP_ARGS="$*" \
+    xargs -P "$(nproc)" -L 1 sh -c '
+      rc=0
+      # shellcheck disable=SC2086
+      env -u STAVE_THREADS -u STAVE_SEMA_SHUFFLE STAVE_STD_DIR="$SP_LIB" \
+        timeout 300 "$SP_S1" check "$2" $SP_ARGS >"$SP_DIR/$1.o" 2>"$SP_DIR/$1.e" </dev/null || rc=$?
+      echo "$rc" >"$SP_DIR/$1.rc"' sh
+}
+s1_at() {
+  cp "$OUT/par/$1.o" "$OUT/o"
+  cp "$OUT/par/$1.e" "$OUT/e"
+  rc=$(cat "$OUT/par/$1.rc")
 }
 # expect_rc NAME WANT: the last s1 run exited WANT; status 1 if not.
 expect_rc() {
@@ -146,27 +155,33 @@ rep() { head -c "$2" /dev/zero | tr '\0' "$1"; }
 codes() { grep -o '"code":"E[0-9]*"' "$OUT/e" | cut -d'"' -f4 || true; }
 
 sec_borrowcheck() {
+  for f in "$ROOT"/tests/borrowcheck/*.stv "$ROOT"/tests/borrowcheck/std/*.stv "$ROOT"/tests/borrowcheck/holes/*.stv; do
+    [ -f "$f" ] || continue
+    printf '%s\n' "$f"
+  done >"$OUT/borrowcheck.list"
+  s1_par "$ROOT" "$OUT/borrowcheck.list"
   acc=0
   rej=0
-  for f in "$ROOT"/tests/borrowcheck/*.stv "$ROOT"/tests/borrowcheck/std/*.stv; do
-    [ -f "$f" ] || continue
+  n=0
+  while IFS= read -r f; do
+    n=$((n + 1))
     name="${f#"$ROOT"/}"
-    acc=$((acc + 1))
     head -n 1 "$f" | grep -Eq '^//~ BORROWCHECK (ok|gap|exit [0-9]+|[a-z0-9_-]+ [0-9]+ [0-9]+)$' || bad "$name: no \`//~ BORROWCHECK\` header on line 1"
-    s1 "$ROOT" check "$f"
-    if expect_rc "$name accepted" 0; then no_out "$name accepted"; fi
-  done
-  for f in "$ROOT"/tests/borrowcheck/holes/*.stv; do
-    [ -f "$f" ] || continue
-    name="${f#"$ROOT"/}"
-    rej=$((rej + 1))
-    head -n 1 "$f" | grep -Eq '^//~ BORROWCHECK (ok|gap|exit [0-9]+|[a-z0-9_-]+ [0-9]+ [0-9]+)$' || bad "$name: no \`//~ BORROWCHECK\` header on line 1"
-    s1 "$ROOT" check "$f"
-    if expect_rc "$name rejected" 1; then
-      checks=$((checks + 1))
-      grep -Eq 'E[0-9]{4}' "$OUT/e" || bad "$name rejected: no error code on stderr"
-    fi
-  done
+    s1_at "$n"
+    case "$f" in
+      "$ROOT"/tests/borrowcheck/holes/*)
+        rej=$((rej + 1))
+        if expect_rc "$name rejected" 1; then
+          checks=$((checks + 1))
+          grep -Eq 'E[0-9]{4}' "$OUT/e" || bad "$name rejected: no error code on stderr"
+        fi
+        ;;
+      *)
+        acc=$((acc + 1))
+        if expect_rc "$name accepted" 0; then no_out "$name accepted"; fi
+        ;;
+    esac
+  done <"$OUT/borrowcheck.list"
   [ "$acc" -ge 50 ] || bad "only $acc accepted programs: discovery is broken"
   [ "$rej" -ge 100 ] || bad "only $rej holes: discovery is broken"
   echo "stage1-guards: borrowcheck: $acc accepted, $rej rejected"
@@ -390,11 +405,11 @@ sec_schema() {
   fi
   : >"$OUT/diag-lines.jsonl"
   find "$CONF" -mindepth 2 -maxdepth 2 -name 'neg_*.stv' | LC_ALL=C sort >"$OUT/neg.list"
+  s1_par "$ROOT" "$OUT/neg.list" --diagnostics json
   n=0
   while IFS= read -r f; do
-    [ -n "$f" ] || continue
     n=$((n + 1))
-    s1 "$ROOT" check "$f" --diagnostics json
+    s1_at "$n"
     if [ "$rc" -gt 2 ]; then bad "check $f: exit $rc ($(head -c 200 "$OUT/e" | tr '\n' ' '))"; fi
     grep '^{' "$OUT/e" >>"$OUT/diag-lines.jsonl" || true
   done <"$OUT/neg.list"

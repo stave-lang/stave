@@ -34,16 +34,6 @@ fn run(src: &str, target: &str) -> vec.Vec<u8> {
     return out;
 }
 
-fn count(hay: &[u8], needle: &str) -> usize {
-    let n = mem.str_bytes(needle);
-    let mut k: usize = 0;
-    if n.len() > hay.len() { return 0; }
-    for i in 0..hay.len() - n.len() + 1 {
-        if hay[i..i + n.len()].eq(n) { k = k + 1; }
-    }
-    return k;
-}
-
 const ARMS: &str = "fn b(x: u32) -> u32 { return x; }\nfn w(x: u32) -> u32 needs(avx2) { return x; }\ndispatch fn d(x: u32) -> u32 { v3 => w, avx2 + nope => w, _ => b, }\nfn main() -> i32 { return 0; }\n";
 
 test fn arms_closed_unknown_and_default() {
@@ -76,15 +66,15 @@ test fn wrong_type_shapes() {
     debug.assert(test_kit.has(out.as_slice(), "E0705 dispatch arm names `dispatch fn` `main.inner`"), "case `dispatch`");
     debug.assert(test_kit.has(out.as_slice(), "E0705 dispatch arm has type `main.P`, expected `fn(u32) -> u32`"), "a type: its path");
     debug.assert(test_kit.has(out.as_slice(), "E0705 dispatch arm has type `u32`, expected `fn(u32) -> u32`"), "no decl: the name as written");
-    debug.assert(count(out.as_slice(), "E0") == 5, "one diagnostic per wrong arm");
+    debug.assert(test_kit.count(out.as_slice(), "E0") == 5, "one diagnostic per wrong arm");
 }
 
 test fn default_against_needs_and_baseline() {
     let src = "fn f(x: u32) -> u32 needs(fma) { return x; }\nfn v(x: u32) -> u32 needs(v3) { return x; }\ndispatch fn a(x: u32) -> u32 { _ => f, }\ndispatch fn b(x: u32) -> u32 needs(fma) { _ => f, }\ndispatch fn c(x: u32) -> u32 { _ => v, }\nfn main() -> i32 { return 0; }\n";
     let v2 = run(src, "x86_64-linux");
-    debug.assert(count(v2.as_slice(), "E0706 the `_` arm of `dispatch` needs `fma`") == 1, "`fma` is neither the dispatch's nor the baseline's");
-    debug.assert(count(v2.as_slice(), "E0706 the `_` arm of `dispatch` needs `avx2`") == 1, "the first maximal feature of the excess");
-    debug.assert(count(v2.as_slice(), "E0") == 2, "a dispatch needing `fma` may end in a fn needing it");
+    debug.assert(test_kit.count(v2.as_slice(), "E0706 the `_` arm of `dispatch` needs `fma`") == 1, "`fma` is neither the dispatch's nor the baseline's");
+    debug.assert(test_kit.count(v2.as_slice(), "E0706 the `_` arm of `dispatch` needs `avx2`") == 1, "the first maximal feature of the excess");
+    debug.assert(test_kit.count(v2.as_slice(), "E0") == 2, "a dispatch needing `fma` may end in a fn needing it");
     let v3 = run(src, "x86_64-linux-v3");
     debug.assert(v3.len() == 0, "the v3 baseline has them all");
 }
@@ -93,7 +83,7 @@ test fn shadowed_on_every_target() {
     let src = "fn b(x: u32) -> u32 { return x; }\nfn w(x: u32) -> u32 needs(avx2) { return x; }\nfn f(x: u32) -> u32 needs(avx512f) { return x; }\nfn s(x: u32) -> u32 needs(sve) { return x; }\nfn s2(x: u32) -> u32 needs(sve2) { return x; }\ndispatch fn d(x: u32) -> u32 { avx2 => w, avx512f => f, sve => s, sve2 => s2, _ => b, }\nfn main() -> i32 { return 0; }\n";
     let x = run(src, "x86_64-linux");
     let a = run(src, "aarch64-linux");
-    debug.assert(count(x.as_slice(), "E0718 ") == 2 && count(a.as_slice(), "E0718 ") == 2, "implied features count, on arms of either arch");
+    debug.assert(test_kit.count(x.as_slice(), "E0718 ") == 2 && test_kit.count(a.as_slice(), "E0718 ") == 2, "implied features count, on arms of either arch");
     debug.assert(x.as_slice().eq(a.as_slice()), "the same on both arches");
 }
 
@@ -103,7 +93,7 @@ test fn arm_refusals_by_kind() {
     debug.assert(test_kit.has(out.as_slice(), "E0705 dispatch arm `main.below` is an `unsafe` fn of a safe dispatch"), "an `unsafe` arm of a safe dispatch is case `unsafe`");
     debug.assert(test_kit.has(out.as_slice(), "E0807 `extern \"C\"` export `main.exported` cannot become a fn value"), "case `extern`");
     debug.assert(test_kit.has(out.as_slice(), "E0705 dispatch arm `main.imported` is an extern import"), "an extern import of the dispatch's type is case `no-body`");
-    debug.assert(count(out.as_slice(), "E0") == 3, "one report per refused arm; the dispatch keeps a parameter `from` clause");
+    debug.assert(test_kit.count(out.as_slice(), "E0") == 3, "one report per refused arm; the dispatch keeps a parameter `from` clause");
 }
 
 test fn shadowing_arm_and_same_shape_helpers() {

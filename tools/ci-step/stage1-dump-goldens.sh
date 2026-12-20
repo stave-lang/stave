@@ -1,10 +1,9 @@
 #!/bin/sh
-# stage1 against the dump goldens of tests/conformance/dumps (crates/stave-driver/tests/dump_goldens.rs
-# compares stage0 to the same files). Builds stage0 (the debug build `test` leaves, or
-# STAVE_GATE_PROFILE=release) and stage1 with it, then runs `stage1 check` on each case's `input`
-# against the stand-in library the test uses (`_lib_kinds` for the `kinds_`, `mir_`, and `flow_`
-# cases and `ir_drop_flags`, else `_lib`; `STAVE_STD_DIR`), with `--target x86_64-linux`, in
-# three runs per case, each for the golden files the case has:
+# stage1 against the dump goldens of tests/conformance/dumps: runs `stage1 check` on each case's
+# `input` against the stand-in library the test uses (`_lib_kinds` for the `kinds_`, `mir_`, and
+# `flow_` cases and `ir_drop_flags`, else `_lib`; `STAVE_STD_DIR`), with `--target x86_64-linux`,
+# in three runs per case, each for the golden files the case has (STAVE_JOBS cases at once,
+# default nproc):
 #   check:    tokens items ast strings names sigs kinds types mir flow borrow diags (`.txt`)
 #   debug:    ir.txt, lir.txt                       (`--dump=ir,lir`)
 #   release:  ir.release.txt, opt.release.txt       (`--release --dump=ir`; opt: see `group`)
@@ -15,20 +14,20 @@
 # than its `cap`, on any dump that differs or is missing without a refusal, and on any exit above
 # 2. The list only shrinks: STAVE_BLESS=1 rewrites it (never past its `cap`, never while a dump
 # differs). Prints a table of the files: equal, refused, different.
-# STAGE1=PATH or STAVE_STAGE1_BIN=PATH uses that stage1 binary instead of building one; when
-# neither is set and crates/stave-cli is absent, builds stage1 with the pinned seed.
+# STAGE1=PATH or STAVE_STAGE1_BIN=PATH uses that stage1 binary instead of building one with the
+# pinned seed.
 # STAVE_GOLDEN=off|write|check|measure: off/check/write run the check (write notes that
 # tests/conformance/dumps/ goldens are existing hand-maintained files); measure also prints the
 # golden .txt file count and total byte size.
 #   tools/ci-step/run.sh stage1-dump-goldens
+# Internal: stage1-dump-goldens.sh --case NAME runs the groups of one case into its records file
+# (run in parallel by xargs).
 set -eu
 CALLER="$PWD"
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
 . "$ROOT/tools/ci-step/golden-lib.sh"
 OUT="$ROOT/target/stage1-dump-goldens"
-PROFILE="${STAVE_GATE_PROFILE:-debug}"
-S0="$ROOT/target/$PROFILE/stave"
 S1_BIN="${STAVE_STAGE1_BIN:-${STAGE1:-}}"
 if [ -n "$S1_BIN" ]; then
   case "$S1_BIN" in /*) S1="$S1_BIN" ;; *) S1="$CALLER/$S1_BIN" ;; esac
@@ -36,6 +35,7 @@ if [ -n "$S1_BIN" ]; then
     echo "stage1-dump-goldens: STAVE_STAGE1_BIN is not executable: $S1" >&2
     exit 2
   fi
+  export STAVE_STAGE1_BIN="$S1"
 else
   S1="$OUT/stage1"
 fi
@@ -44,39 +44,7 @@ KNOWN="$ROOT/tools/ci-step/stage1-dump-goldens-known.txt"
 CASES_MIN=39
 KINDS="tokens.txt items.txt ast.txt strings.txt names.txt sigs.txt kinds.txt types.txt mir.txt flow.txt borrow.txt diags.txt lir.txt ir.txt ir.release.txt opt.release.txt"
 
-cap=$(sed -n 's/^cap //p' "$KNOWN")
-case "$cap" in
-  '' | *[!0-9]*)
-    echo "stage1-dump-goldens: $KNOWN has no \`cap N\` line" >&2
-    exit 1
-    ;;
-esac
-
-rm -rf "$OUT/w"
-mkdir -p "$OUT/w"
-if [ -z "$S1_BIN" ]; then
-  if [ -d "$ROOT/crates/stave-cli" ]; then
-    if [ "$PROFILE" = release ]; then cargo build -q --locked --release -p stave-cli; else cargo build -q --locked -p stave-cli; fi
-    STAVE_STD_DIR="$ROOT" timeout 1800 "$S0" build "$ROOT/compiler" -o "$S1" >"$OUT/build.log" 2>&1 || {
-      cat "$OUT/build.log" >&2
-      exit 1
-    }
-  else
-    seed=$(sh "$ROOT/tools/ci-step/seed.sh" fetch) || exit 1
-    PATH="/bin:/usr/bin" STAVE_STD_DIR="$ROOT" timeout 1800 "$seed" build "$ROOT/compiler" -o "$S1" >"$OUT/build.log" 2>&1 || {
-      cat "$OUT/build.log" >&2
-      exit 1
-    }
-  fi
-fi
-
-if [ "$STAVE_GOLDEN" = write ]; then
-  echo "stage1-dump-goldens: note: tests/conformance/dumps/ goldens are existing hand-maintained files; running check"
-fi
-
-rec="$OUT/records.txt"
-: >"$rec"
-# note CASE FILE STATUS TEXT: one result, tab separated.
+# note CASE FILE STATUS TEXT: one result, tab separated, into $rec.
 note() { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" >>"$rec"; }
 
 # group CASE TAG FLAG GOLDEN:WRITTEN...: one `stage1 check` run for the named golden files of CASE,
@@ -137,11 +105,11 @@ group() {
   done
 }
 
-cases=0
-for c in "$DUMPS"/*/; do
-  name=$(basename "$c")
-  [ -d "$c/input" ] || continue
-  cases=$((cases + 1))
+if [ "${1:-}" = "--case" ]; then
+  name=$2
+  c="$DUMPS/$name/"
+  rec="$OUT/w/$name.rec"
+  : >"$rec"
   case "$name" in
     kinds_* | mir_* | flow_* | ir_drop_flags) std="$DUMPS/_lib_kinds" ;;
     *) std="$DUMPS/_lib" ;;
@@ -163,7 +131,43 @@ for c in "$DUMPS"/*/; do
     [ -z "$debug" ] || group "$name" debug "" $debug
     [ -z "$release" ] || group "$name" release --release $release
   }
-done
+  exit 0
+fi
+
+cap=$(sed -n 's/^cap //p' "$KNOWN")
+case "$cap" in
+  '' | *[!0-9]*)
+    echo "stage1-dump-goldens: $KNOWN has no \`cap N\` line" >&2
+    exit 1
+    ;;
+esac
+
+rm -rf "$OUT/w"
+mkdir -p "$OUT/w"
+if [ -z "$S1_BIN" ]; then
+  seed=$(sh "$ROOT/tools/ci-step/seed.sh" fetch) || exit 1
+  PATH="/bin:/usr/bin" STAVE_STD_DIR="$ROOT" timeout 1800 "$seed" build "$ROOT/compiler" -o "$S1" >"$OUT/build.log" 2>&1 || {
+    cat "$OUT/build.log" >&2
+    exit 1
+  }
+fi
+
+if [ "$STAVE_GOLDEN" = write ]; then
+  echo "stage1-dump-goldens: note: tests/conformance/dumps/ goldens are existing hand-maintained files; running check"
+fi
+
+for c in "$DUMPS"/*/; do
+  [ -d "$c/input" ] || continue
+  basename "$c"
+done >"$OUT/cases.txt"
+cases=$(wc -l <"$OUT/cases.txt")
+cases=$((cases))
+xargs -P "${STAVE_JOBS:-$(nproc)}" -n 1 sh "$0" --case <"$OUT/cases.txt"
+rec="$OUT/records.txt"
+: >"$rec"
+while read -r name; do
+  cat "$OUT/w/$name.rec" >>"$rec"
+done <"$OUT/cases.txt"
 if [ "$cases" -lt "$CASES_MIN" ]; then
   echo "stage1-dump-goldens: $cases cases below tests/conformance/dumps, at least $CASES_MIN expected"
   exit 1

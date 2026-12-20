@@ -8,6 +8,7 @@
 // is reported at the line it is about: an instruction's, a block's
 // terminator (the entry params: the block header), a fn's header, a `type` or `static` line.
 import bytes;
+import cfg;
 import errs;
 import intrinsics;
 import known;
@@ -724,126 +725,10 @@ impl V {
     }
 
     // Every use of a value is dominated by its definition: in its block, after it; else in a
-    // block its definition's block dominates (Cooper, Harvey, Kennedy over the blocks reachable
-    // from b0).
+    // block its definition's block dominates (`cfg`: over the blocks reachable from b0).
     fn dominance(&mut self, m: &model.Module, nb: usize, er: &mut errs.Errs, ln_t: &[u32], ln_i: &[u32]) {
         let blo = self.blo;
-        // postorder from b0
-        let mut post = vec.Vec::<u32>.new();
-        let mut seen = vec.Vec::<bool>.with_capacity(nb);
-        for _ in 0..nb {
-            seen.push(false);
-        }
-        let mut stk = vec.Vec::<u32>.new();
-        let mut idx = vec.Vec::<u32>.new();
-        if nb > 0 {
-            seen.as_mut_slice()[0] = true;
-            stk.push(0);
-            idx.push(0);
-        }
-        while stk.len() > 0 {
-            let top = stk.len() - 1;
-            let x = stk.as_slice()[top] as usize;
-            let k = idx.as_slice()[top] as usize;
-            let tl = m.blk_tgt_lo.as_slice()[blo + x] as usize;
-            if k < m.blk_tgt_n.as_slice()[blo + x] as usize {
-                idx.as_mut_slice()[top] = (k + 1) as% u32;
-                let s = m.tgt_blk.as_slice()[tl + k] as usize;
-                if s < nb && !seen.as_slice()[s] {
-                    seen.as_mut_slice()[s] = true;
-                    stk.push(s as% u32);
-                    idx.push(0);
-                }
-            } else {
-                post.push(x as% u32);
-                stk.truncate(top);
-                idx.truncate(top);
-            }
-        }
-        let mut po = vec.Vec::<u32>.with_capacity(nb);
-        for _ in 0..nb {
-            po.push(NONE);
-        }
-        for i in 0..post.len() {
-            po.as_mut_slice()[post.as_slice()[i] as usize] = i as% u32;
-        }
-        // predecessors (reachable ones), as a CSR
-        let mut pcount = vec.Vec::<u32>.with_capacity(nb + 1);
-        for _ in 0..nb + 1 {
-            pcount.push(0);
-        }
-        for x in 0..nb {
-            if !seen.as_slice()[x] { continue; }
-            let tl = m.blk_tgt_lo.as_slice()[blo + x] as usize;
-            for g in tl..tl + m.blk_tgt_n.as_slice()[blo + x] as usize {
-                let s = m.tgt_blk.as_slice()[g] as usize;
-                if s < nb {
-                    let c = pcount.as_slice()[s + 1] + 1;
-                    pcount.as_mut_slice()[s + 1] = c;
-                }
-            }
-        }
-        for x in 0..nb {
-            let c = pcount.as_slice()[x + 1] + pcount.as_slice()[x];
-            pcount.as_mut_slice()[x + 1] = c;
-        }
-        let mut fill = vec.Vec::<u32>.new();
-        fill.extend_from_slice(pcount.as_slice());
-        let mut preds = vec.Vec::<u32>.with_capacity(pcount.as_slice()[nb] as usize);
-        for _ in 0..pcount.as_slice()[nb] {
-            preds.push(0);
-        }
-        for x in 0..nb {
-            if !seen.as_slice()[x] { continue; }
-            let tl = m.blk_tgt_lo.as_slice()[blo + x] as usize;
-            for g in tl..tl + m.blk_tgt_n.as_slice()[blo + x] as usize {
-                let s = m.tgt_blk.as_slice()[g] as usize;
-                if s < nb {
-                    let at = fill.as_slice()[s];
-                    preds.as_mut_slice()[at as usize] = x as% u32;
-                    fill.as_mut_slice()[s] = at + 1;
-                }
-            }
-        }
-        let mut idom = vec.Vec::<u32>.with_capacity(nb);
-        for _ in 0..nb {
-            idom.push(NONE);
-        }
-        if nb > 0 { idom.as_mut_slice()[0] = 0; }
-        let mut changed = true;
-        while changed {
-            changed = false;
-            let mut r = post.len();
-            while r > 0 {
-                r = r - 1;
-                let bk = post.as_slice()[r] as usize;
-                if bk == 0 { continue; }
-                let mut new = NONE;
-                for q in pcount.as_slice()[bk] as usize..pcount.as_slice()[bk + 1] as usize {
-                    let p = preds.as_slice()[q];
-                    if idom.as_slice()[p as usize] == NONE { continue; }
-                    if new == NONE {
-                        new = p;
-                    } else {
-                        let mut a = p;
-                        let mut b = new;
-                        while a != b {
-                            while po.as_slice()[a as usize] < po.as_slice()[b as usize] {
-                                a = idom.as_slice()[a as usize];
-                            }
-                            while po.as_slice()[b as usize] < po.as_slice()[a as usize] {
-                                b = idom.as_slice()[b as usize];
-                            }
-                        }
-                        new = a;
-                    }
-                }
-                if new != NONE && idom.as_slice()[bk] != new {
-                    idom.as_mut_slice()[bk] = new;
-                    changed = true;
-                }
-            }
-        }
+        let cg = cfg.of(m, self.f);
         // definition position of each value: (block, 0 for params, k + 1 for instruction k)
         let nv = m.fn_val_n.as_slice()[self.f] as usize;
         let mut dblk = vec.Vec::<u32>.with_capacity(nv);
@@ -868,28 +753,28 @@ impl V {
             }
         }
         for x in 0..nb {
-            if idom.as_slice()[x] == NONE { continue; }
+            if !cg.reach.as_slice()[x] { continue; }
             let b = blo + x;
             let il = m.blk_ins_lo.as_slice()[b] as usize;
             let ni = m.blk_ins_n.as_slice()[b] as usize;
             for i in il..il + ni {
                 let ol = m.ins_opnd_lo.as_slice()[i] as usize;
                 for o in ol..ol + m.ins_opnd_n.as_slice()[i] as usize {
-                    if !self.dominated(m, o, x, (i - il + 1) as% u32, dblk.as_slice(), dpos.as_slice(), idom.as_slice()) {
+                    if !self.dominated(m, o, x, (i - il + 1) as% u32, dblk.as_slice(), dpos.as_slice(), &cg) {
                         er.add(errs.K_VERIFY, ln_i[i], 0, self.msg.as_slice());
                     }
                 }
             }
             let end = (ni + 1) as% u32;
             let top = m.blk_topnd.as_slice()[b];
-            if top != NONE && !self.dominated(m, top as usize, x, end, dblk.as_slice(), dpos.as_slice(), idom.as_slice()) {
+            if top != NONE && !self.dominated(m, top as usize, x, end, dblk.as_slice(), dpos.as_slice(), &cg) {
                 er.add(errs.K_VERIFY, ln_t[b], 0, self.msg.as_slice());
             }
             let tl = m.blk_tgt_lo.as_slice()[b] as usize;
             for g in tl..tl + m.blk_tgt_n.as_slice()[b] as usize {
                 let ol = m.tgt_opnd_lo.as_slice()[g] as usize;
                 for o in ol..ol + m.tgt_opnd_n.as_slice()[g] as usize {
-                    if !self.dominated(m, o, x, end, dblk.as_slice(), dpos.as_slice(), idom.as_slice()) {
+                    if !self.dominated(m, o, x, end, dblk.as_slice(), dpos.as_slice(), &cg) {
                         er.add(errs.K_VERIFY, ln_t[b], 0, self.msg.as_slice());
                     }
                 }
@@ -897,28 +782,13 @@ impl V {
         }
     }
 
-    // Whether operand o, used in block x at position `at`, is dominated by its definition.
-    fn dominated(&mut self, m: &model.Module, o: usize, x: usize, at: u32, dblk: &[u32], dpos: &[u32], idom: &[u32]) -> bool {
+    // Whether operand o, used in reachable block x at position `at`, is dominated by its
+    // definition.
+    fn dominated(&mut self, m: &model.Module, o: usize, x: usize, at: u32, dblk: &[u32], dpos: &[u32], cg: &cfg.Cfg) -> bool {
         if m.opnd_kind.as_slice()[o] != model.O_VALUE { return true; }
         let v = m.opnd_id.as_slice()[o] as usize;
         let db = dblk[v] as usize;
-        let mut ok = false;
-        if db == x {
-            ok = dpos[v] < at;
-        } else {
-            // walk up the dominator tree from x
-            let mut y = x;
-            let mut steps: usize = 0;
-            while y != 0 && steps <= idom.len() {
-                y = idom[y] as usize;
-                if y == db {
-                    ok = true;
-                    break;
-                }
-                steps = steps + 1;
-            }
-            if db == 0 { ok = true; }
-        }
+        let ok = if db == x then dpos[v] < at else cg.dominates(db, x);
         if ok { return true; }
         let mut e = vec.Vec::<u8>.new();
         bytes.push_str(&mut e, "use of %");

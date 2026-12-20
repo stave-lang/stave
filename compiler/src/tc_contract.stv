@@ -24,6 +24,7 @@ import sigs;
 import tc_facts;
 import tc_rows;
 import tc_traits;
+import traits;
 import ir.types;
 import std.mem;
 
@@ -136,7 +137,7 @@ impl tc_rows.Typeck {
         if et == ERR || consteval.has_error(tab, et) { return (tc_traits.A_YES, et); }
         let tag = tab.tag_of(et);
         if tag == types.TK_REF { return (if tab.a_of(et) == 0 then tc_traits.A_YES else tc_traits.A_NO, et); }
-        if tag == types.TK_NEVER || tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR || tag == types.TK_VECTOR || tag == types.TK_MASK || tag == types.TK_PTR { return (tc_traits.A_YES, et); }
+        if tag == types.TK_NEVER || traits.copy_by_form(tag) { return (tc_traits.A_YES, et); }
         let cp = self.tq.tr.lang.copy_tr;
         if cp == NONE { return (tc_traits.A_WAIT, et); }
         let env = self.tq.env_of(sg, self.sc);

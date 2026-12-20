@@ -19,8 +19,7 @@ Rules:
   call (`ccallN`, `call_on_stack`, `cpu_init`, `copy_bytes`, `fill_bytes`).
 - An intrinsic whose arch column does not match the target is not compiled, like any function
   needing another arch's features. Calling it on the wrong arch is E0704.
-- Both compilers (stage0 and stage1) implement exactly this table. The checked IR
-  prints an intrinsic call as `intrinsic.<name>` (checked-ir.md).
+- The checked IR prints an intrinsic call as `intrinsic.<name>` (checked-ir.md).
 
 | Intrinsic | Arch | Lowering |
 |---|---|---|

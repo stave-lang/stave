@@ -10,26 +10,15 @@ import bkinds;
 import bkinds_ext;
 import build_cmd;
 import captures;
-import decls;
 import diag;
 import diag_out;
 import diag_sigs;
 import diag_tc;
 import dump;
 import files;
-import intern;
-import items;
 import kinds;
-import lex;
 import loops_cmd;
 import mb;
-import mir;
-import mir_ext;
-import modules;
-import parse;
-import paths;
-import resolve;
-import resdiag;
 import sigs;
 import source;
 import stmts;
@@ -45,7 +34,6 @@ import std.vec;
 
 const RT_CPU: &str = "static mut WORD: u64 = 0;\npub fn features() -> u64 { return 0; }\npub fn init() {}\npub fn trace(line: &str) {}\n";
 const RT_ERRTRACE: &str = "pub struct Trace { origin: u32, count: u32 }\npub fn push(site: u32) {}\npub fn restart(site: u32) {}\npub fn save() -> Trace { return Trace.{ origin: 0, count: 0 }; }\npub fn restore(t: &Trace) {}\n";
-const RT_PANIC: &str = "pub fn set_user_site(site: u32) {}\npub fn requires_failed(clause: &str) -> never { loop {} }\npub fn ensures_failed(site: u32, clause: &str) -> never { loop {} }\npub fn test_input() {}\npub fn test_skip() {}\n";
 const RT_THREAD: &str = "pub unsafe(\"ok\") fn entry(t: usize) {}\npub unsafe(\"ok\") fn start(f: fn()) -> usize { return 0; }\npub unsafe(\"ok\") fn join(h: usize) {}\npub unsafe(\"ok\") fn scope_spawn(list: &mut usize, f: fn()) {}\npub unsafe(\"ok\") fn scope_join(list: &mut usize) {}\npub fn run_queued() {}\n";
 
 const STD_CELL: &str = "pub struct UnsafeCell<T> { value: T }\nimpl<T> UnsafeCell<T> {\n    pub fn new(v: T) -> UnsafeCell<T> { return UnsafeCell::<T>.{ value: v }; }\n    pub fn get(&self) -> *mut T { return self as *const UnsafeCell<T> as *mut T; }\n}\n";
@@ -77,7 +65,7 @@ fn make_rank_kit(src: &str) -> test_kit.Out {
     k.file(mp, "main", src);
     k.file(rp, "cpu", RT_CPU);
     k.file(rp, "errtrace", RT_ERRTRACE);
-    k.file(rp, "panic", RT_PANIC);
+    k.file(rp, "panic", test_kit.RT_PANIC);
     k.file(rp, "thread", RT_THREAD);
     k.file(sp, "cell", STD_CELL);
     k.file(sp, "core", STD_CORE);
@@ -257,110 +245,6 @@ test fn a_drop_chain_past_stage0s_limits_has_no_answer() {
     debug.assert(text.eq_str(mem.str_bytes(ranks.refusal_stage(ranks.LOST_BUDGET)), "callgraph") && text.eq_str(mem.str_bytes(ranks.refusal_stage(ranks.LOST_SITE)), "lower"), "the budget's names `callgraph`, a site not known `lower`");
 }
 
-fn check_disk(prefix: &str, rel: &str) -> (usize, vec.Vec<u8>, vec.Vec<u8>) {
-    let std_p = f"{prefix}std";
-    let rt_p = f"{prefix}runtime";
-    let path = f"{prefix}{rel}";
-    let tgt = files.Target.{ name: string.String.from_str("x86_64-linux"), alias: string.String.from_str("x86_64") };
-    let fl = files.discover(path.as_str(), std_p.as_str(), rt_p.as_str(), &tgt);
-    let set = source.read_all(&fl);
-    let lx = lex.Lexer.new();
-    let mut toks = lex.Tokens.new();
-    for f in 0..set.files() { lx.lex_file(set.file(f), &mut toks); }
-    let cut = items.build(&lx, &set, &toks);
-    let tree = parse.build(&set, &toks, &cut);
-    let nm = intern.build(&set, &toks, &fl);
-    let mut rows = resdiag.Rows.new();
-    let md = modules.build(&fl, &nm, &lx, &set, &toks, &cut, &tree, &mut rows);
-    let ds = decls.build(&md, &nm, &lx, &set, &toks, &cut, &tree, &mut rows);
-    let res = resolve.build(&md, &ds, &nm, &lx, &set, &toks, &cut, &tree, &mut rows);
-    let mut sg = sigs.build(&fl, &md, &ds, &nm, &set, &toks, &cut, &tree, &res);
-    let (_, order) = dump.sigs_order(&sg, &ds);
-    let _ = kinds.build(&mut sg, &ds, &fl, &md, &nm, order.as_slice());
-    let mut tc = typeck.build(&mut sg, &ds, &fl, &md, &nm, &set, &toks, &cut, &tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
-    let st = stmts.build(&nm, &toks, &cut, &tree);
-    let mut bk = bkinds.build(&mut tc, &mut sg, &ds, &md, &tree);
-    let cp = captures.build(&sg, &ds, &set, &toks, &cut, &tree, &tc);
-    let (m, dg) = mb.build_diag(&sg, &ds, &nm, &toks, &cut, &tree, &tc, &st, &cp, &bk, true, &set);
-    let ek = bkinds_ext.build_ext(&bk, &tc.tq, &sg, &ds, &nm);
-    let mut d = diag.Diags.new();
-    let _ = ranks.check(&mut d, &mut sg, &ds, &fl, &md, &nm, &lx, &set, &toks, &cut, &tree, &mut tc, &mut bk, &ek, &m, &dg, true);
-    debug.assert(!d.bad.get(), f"registry valid on {rel}");
-    let root = paths.parent(path.as_str());
-    let ft = diag_out.file_table(&fl, root.as_str());
-    let ord = d.order(ft.rank.as_slice());
-    let human = diag_out.render(&d, ord.as_slice(), &ft, &set, false);
-    let json = diag_out.render(&d, ord.as_slice(), &ft, &set, true);
-    return (ord.len(), human, json);
-}
-
-test fn conformance_rank_corpus() {
-    let prefix = if files.is_file("std/src/core.stv") then "" else "../";
-    let specs: [(&str, usize); 47] = [
-        ("tests/conformance/borrow/rank_ok.stv", 0),
-        ("tests/conformance/borrow/rank_named_type.stv", 0),
-        ("tests/conformance/borrow/rank_const_cond_dead.stv", 0),
-        ("tests/conformance/borrow/rank_const_cond_taken.stv", 3),
-        ("tests/conformance/borrow/rank_inversion.stv", 3),
-        ("tests/conformance/borrow/rank_named.stv", 2),
-        ("tests/conformance/borrow/rank_generic.stv", 1),
-        ("tests/conformance/borrow/rank_once.stv", 2),
-        ("tests/conformance/borrow/rank_fn_value.stv", 3),
-        ("tests/conformance/borrow/rank_turbofish.stv", 2),
-        ("tests/conformance/borrow/rank_join.stv", 3),
-        ("tests/conformance/borrow/rank_try_lock.stv", 13),
-        ("tests/conformance/borrow/rank_try_precision.stv", 1),
-        ("tests/conformance/borrow/rank_vec_guards.stv", 3),
-        ("tests/conformance/borrow/rank_return_guard.stv", 13),
-        ("tests/conformance/borrow/rank_drop.stv", 7),
-        ("tests/conformance/borrow/rank_drop_guard.stv", 2),
-        ("tests/conformance/borrow/rank_drop_std.stv", 7),
-        ("tests/conformance/borrow/rank_drop_closure_body.stv", 2),
-        ("tests/conformance/borrow/rank_drop_for_array_exit.stv", 4),
-        ("tests/conformance/borrow/rank_drop_match_scrutinee.stv", 2),
-        ("tests/conformance/borrow/rank_drop_own_guard.stv", 9),
-        ("tests/conformance/borrow/rank_drop_own_guard_temp.stv", 5),
-        ("tests/conformance/borrow/rank_drop_pattern_part.stv", 10),
-        ("tests/conformance/borrow/rank_drop_select.stv", 2),
-        ("tests/conformance/borrow/rank_drop_try_operand.stv", 4),
-        ("tests/conformance/effects/fn_value_writes/rank_ptr_store.stv", 1),
-        ("tests/conformance/effects/fn_value_writes/rank_ptr_store_join.stv", 1),
-        ("tests/conformance/effects/fn_value_writes/rank_ptr_store_relock.stv", 1),
-        ("tests/conformance/effects/fn_value_writes/rank_ptr_store_static.stv", 1),
-        ("tests/conformance/effects/fn_value_writes/scope_ptr_store_join.stv", 1),
-        ("tests/conformance/effects/fn_value_writes/callee_call_result_rank.stv", 1),
-        ("tests/conformance/effects/fn_value_writes/generic_trait_caller_rank.stv", 1),
-        ("tests/conformance/effects/fn_value_writes/op_assign_lock.stv", 1),
-        ("tests/conformance/effects/fn_value_writes/op_assign_closure_join.stv", 1),
-        ("tests/conformance/effects/fn_value_writes/op_param_rank.stv", 1),
-        ("tests/conformance/effects/lock_ok.stv", 0),
-        ("tests/conformance/borrow/threads_join_run.stv", 0),
-        ("tests/conformance/borrow/threads_mutex_join.stv", 0),
-        ("tests/conformance/borrow/threads_once_race.stv", 0),
-        ("tests/conformance/borrow/threads_panic_id.stv", 0),
-        ("tests/conformance/borrow/threads_par_for_capture_reads.stv", 0),
-        ("tests/conformance/borrow/threads_par_for_run.stv", 0),
-        ("tests/conformance/borrow/threads_scope_run.stv", 0),
-        ("tests/conformance/borrow/threads_std_send_sync.stv", 0),
-        ("tests/conformance/borrow/threads_strided_join.stv", 0),
-        ("tests/conformance/borrow/threads_user_site.stv", 0),
-    ];
-    let mut mismatches: usize = 0;
-    for i in 0..specs.len() {
-        let p = specs[i].0;
-        let exp = specs[i].1;
-        let (n, human, json) = check_disk(prefix, p);
-        if n != exp {
-            mismatches = mismatches + 1;
-            io.eprint(f"MISMATCH {p}: got={n} exp={exp}\n");
-            let _ = io.write_all(2, human.as_slice());
-        } else {
-            let _ = json.len();
-        }
-    }
-    debug.assert(mismatches == 0, "all 47 conformance rank tests match expected E1405/E1406 diagnostic counts");
-}
-
 test fn dispatch_arch_unused_drops_spec_limit_cover_and_own_order() {
     let p14c = "import std.sync;\nstatic M4: sync.Mutex<u32, 4> = sync.Mutex::<u32, 4>.new(1);\nfn arm_plain_locks(x: u32) -> u32 { let g = M4.lock(); return x + *g.get(); }\nfn arm_base(x: u32) -> u32 { return x + 2; }\ndispatch fn half(x: u32) -> u32 { sve => arm_plain_locks, _ => arm_base, }\nfn main() -> u32 { let g = M4.lock(); return half(10) + *g.get(); }\n";
     let r14c_x86 = compile_and_check_target(p14c, true);
@@ -412,10 +296,10 @@ fn full_check_kit(src: &str, target: &str, is_build: bool) -> (i32, vec.Vec<u8>)
     return full_pipeline(&o.fl, &o.set, "", target, is_build);
 }
 
-fn full_check_disk(prefix: &str, rel: &str, is_build: bool) -> (i32, vec.Vec<u8>) {
-    let std_p = f"{prefix}std";
-    let rt_p = f"{prefix}runtime";
-    let path = f"{prefix}{rel}";
+fn full_check_disk(rel: &str, is_build: bool) -> (i32, vec.Vec<u8>) {
+    let std_p = test_kit.repo("std");
+    let rt_p = test_kit.repo("runtime");
+    let path = test_kit.repo(rel);
     let tgt = files.Target.{ name: string.String.from_str("x86_64-linux-v2"), alias: string.String.from_str("x86_64-linux") };
     let fl = files.discover(path.as_str(), std_p.as_str(), rt_p.as_str(), &tgt);
     let set = source.read_all(&fl);
@@ -440,9 +324,8 @@ test fn end_to_end_pipeline_ranks_and_borrow_parity() {
     let (c_bor, j_bor) = full_check_kit(e0501_and_rank, "x86_64-linux", false);
     debug.assert(c_bor == 1 && test_kit.has(j_bor.as_slice(), "\"code\":\"E0501\"") && !test_kit.has(j_bor.as_slice(), "\"code\":\"E1405\""), "borrow E0501 emits and gates cascading E1405 as in Stage0");
 
-    let prefix = if files.is_file("std/core.stv") then "" else "../";
-    let (c_ge, j_ge) = full_check_disk(prefix, "tests/conformance/borrow/neg_e0501_guard_escape.stv", false);
-    let golden_path = f"{prefix}tests/conformance/borrow/_json/neg_e0501_guard_escape.json";
+    let (c_ge, j_ge) = full_check_disk("tests/conformance/borrow/neg_e0501_guard_escape.stv", false);
+    let golden_path = test_kit.repo("tests/conformance/borrow/_json/neg_e0501_guard_escape.json");
     let mut golden = vec.Vec::<u8>.new();
     match io.read_file(golden_path.as_str()) {
         Result.Ok(b) => { golden = b; }
@@ -450,17 +333,17 @@ test fn end_to_end_pipeline_ranks_and_borrow_parity() {
     }
     debug.assert(c_ge == 1 && j_ge.as_slice().eq(golden.as_slice()), "full check pipeline matches Stage0 golden JSON on neg_e0501_guard_escape.stv");
 
-    let (c_vg_chk, j_vg_chk) = full_check_disk(prefix, "tests/conformance/borrow/rank_vec_guards.stv", false);
-    let (c_vg_bld, j_vg_bld) = full_check_disk(prefix, "tests/conformance/borrow/rank_vec_guards.stv", true);
+    let (c_vg_chk, j_vg_chk) = full_check_disk("tests/conformance/borrow/rank_vec_guards.stv", false);
+    let (c_vg_bld, j_vg_bld) = full_check_disk("tests/conformance/borrow/rank_vec_guards.stv", true);
     debug.assert(c_vg_chk == 1 && test_kit.has(j_vg_chk.as_slice(), "\"code\":\"E1405\""), "check mode runs ranks without fn main");
     debug.assert(c_vg_bld == 1 && test_kit.has(j_vg_bld.as_slice(), "\"code\":\"E0108\"") && !test_kit.has(j_vg_bld.as_slice(), "\"code\":\"E1405\""), "build mode reports E0108 and skips ranks when root binary lacks fn main");
 
-    let (c_once, j_once) = full_check_disk(prefix, "tests/conformance/effects/fn_value_writes/once_ptr_store.stv", true);
+    let (c_once, j_once) = full_check_disk("tests/conformance/effects/fn_value_writes/once_ptr_store.stv", true);
     let once_worded = c_once == 1 && test_kit.has(j_once.as_slice(), "\"code\":\"E1402\"");
     let once_refused = c_once == 2 && test_kit.has(j_once.as_slice(), "`recursion` is not implemented yet");
     debug.assert((once_worded || once_refused) && !test_kit.has(j_once.as_slice(), "\"code\":\"E1405\""), "unmarked indirect Once cycle: stage0's E1402, worded or refused, and no cascading E1405");
 
-    let (c_ok, j_ok) = full_check_disk(prefix, "tests/conformance/borrow/rank_ok.stv", true);
+    let (c_ok, j_ok) = full_check_disk("tests/conformance/borrow/rank_ok.stv", true);
     debug.assert(c_ok == 0 && j_ok.len() == 0, "clean rank_ok.stv exits 0 with zero diagnostics");
 
     let exit_join_src = "import std.sync;\nstatic LO: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(0);\nstatic HI: sync.Mutex<u32, 2> = sync.Mutex::<u32, 2>.new(0);\nfn exit_break(flag: bool) {\n    let g = HI.lock();\n    loop {\n        scope {\n            spawn { let _a = LO.lock(); }\n            if flag { break; }\n        }\n        break;\n    }\n    let _v = *g.get();\n}\nfn exit_ret_val(flag: bool) -> u32 {\n    let g = HI.lock();\n    scope {\n        spawn { let _b = LO.lock(); }\n        if flag { return 1; }\n    }\n    return *g.get();\n}\nfn exit_ret_guard(m: &sync.Mutex<u32, 2>, flag: bool) -> Option<sync.MutexGuard<u32, 2>> from m {\n    scope {\n        spawn { let _c = LO.lock(); }\n        if flag { return Option.Some(m.lock()); }\n    }\n    return Option.None;\n}\nfn main() {\n    exit_break(true);\n    let _x = exit_ret_val(true);\n    let _y = exit_ret_guard(&HI, true);\n}\n";

@@ -45,6 +45,7 @@ pub const DROP_SYNTAX: u8 = 4;
 pub const DROP_EMPTY_OBLIGATION: u8 = 5;
 pub const DROP_EMPTY: u8 = 6;
 pub const DROP_RET_FN_CLAUSE: u8 = 7;
+pub const DROP_OPEN_RANGE: u8 = 8;
 
 pub const CASE_NONE: u8 = 0;
 pub const CASE_UNMATCHED: u8 = 1;
@@ -1469,6 +1470,23 @@ fn ret_fn_clause(ks: &TokSlice, nk: &[u8], ntok: &[u32], nsize: &[u32], lo: usiz
     return best;
 }
 
+// The `..` token of the first range with no end (`a..`) among item nodes `nk` (postorder) that is
+// not the index of a sub-slice (`xs[a..]`: a direct child of a `Postfix` right after its `[`), or
+// `NONE`.
+fn open_range(ks: &TokSlice, nk: &[u8], ntok: &[u32], nsize: &[u32]) -> u32 {
+    for n in 0..nk.len() {
+        if nk[n] != tbl.KIND_RANGE_OPEN { continue; }
+        // the open end is the last child of its range
+        let r = n + 1;
+        let mut p = r + 1;
+        while p < nk.len() && p - (nsize[p] as usize) > r { p = p + 1; }
+        let first = ntok[r] as usize;
+        let index = p < nk.len() && nk[p] == tbl.KIND_POSTFIX && first > 0 && ks.get(first - 1) == (tbl.T_L_BRACKET as u16);
+        if !index { return ntok[n] - 1; }
+    }
+    return NONE;
+}
+
 fn node_degree(sz: &[u32], v: usize) -> u32 {
     let lo = v - (sz[v] as usize);
     let mut c = v;
@@ -1586,7 +1604,7 @@ fn stitch_item(
     }
 }
 
-// Diagnostic classification helpers matching stage1/src/diag_syn.stv.
+// Diagnostic classification helpers matching `compiler/src/diag_syn.stv`.
 fn tok_word(src: &[u8], ks: &TokSlice, starts: &[u32], ends: &[u32], lo: i64, hi: i64, j: i64, w: &str) -> bool {
     if j < lo || j >= hi { return false; }
     let ju = j as% usize;
@@ -1895,6 +1913,19 @@ fn build_batch_diags(
                     span_len: sp_l,
                     role_start: open_s,
                     role_len: close_e,
+                    fail: fl,
+                };
+            } else if st == DROP_OPEN_RANGE {
+                let (sp_s, sp_l) = tok_span_in(src_f.len(), tok_start, tok_end, f_tok_lo, f_tok_hi, fl.tok as i64, 0);
+                dg = SynDiag.{
+                    code: 31,
+                    case_id: CASE_NONE,
+                    item: r as% u32,
+                    tok: fl.tok,
+                    span_start: sp_s,
+                    span_len: sp_l,
+                    role_start: 0,
+                    role_len: 0,
                     fail: fl,
                 };
             } else {
@@ -2632,7 +2663,7 @@ fn parse_items_core(
     }
 
     let mut final_counts = col.filled(ni, 0u32);
-    let mut ret_drop = col.filled(ni, false);
+    let mut ret_drop = col.filled(ni, ITEM_OK);
     let mut ret_fail = col.filled(ni, no_fail());
     let ret_any = atomic.Bool.new(false);
     let fc_base = mem.slice_ptr_mut(final_counts.as_mut_slice()) as usize;
@@ -2647,13 +2678,20 @@ fn parse_items_core(
         let b = to_s[r + 1] as usize;
         if a == b || ist_s[r] != ITEM_OK { return; }
         let (kw, fn_tok, close_tok) = ret_fn_clause(ks, &nk_ro[a..b], &nt_ro[a..b], &ns_ro[a..b], itl_s[r] as usize, ith_s[r] as usize);
-        if kw != NONE {
+        let dots = if kw == NONE then open_range(ks, &nk_ro[a..b], &nt_ro[a..b], &ns_ro[a..b]) else NONE;
+        if kw != NONE || dots != NONE {
             let mut f = no_fail();
-            f.tok = kw;
-            f.open_tok = fn_tok;
-            f.top = close_tok;
+            let mut st = DROP_OPEN_RANGE;
+            if kw != NONE {
+                f.tok = kw;
+                f.open_tok = fn_tok;
+                f.top = close_tok;
+                st = DROP_RET_FN_CLAUSE;
+            } else {
+                f.tok = dots;
+            }
             unsafe("item r exclusively owns ret_drop[r] and ret_fail[r]") {
-                mem.add_mut(rd_base as *mut bool, r).write(true);
+                mem.add_mut(rd_base as *mut u8, r).write(st);
                 mem.add_mut(rf_base as *mut Fail, r).write(f);
             }
             ret_any.store(true);
@@ -2667,8 +2705,8 @@ fn parse_items_core(
     let mut item_node = tent_off;
     if ret_any.load() {
         for r in 0..ni {
-            if ret_drop.as_slice()[r] {
-                item_status.as_mut_slice()[r] = DROP_RET_FN_CLAUSE;
+            if ret_drop.as_slice()[r] != ITEM_OK {
+                item_status.as_mut_slice()[r] = ret_drop.as_slice()[r];
                 item_fail.as_mut_slice()[r] = ret_fail.as_slice()[r];
             }
         }

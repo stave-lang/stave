@@ -54,7 +54,7 @@ if ! STAVE_PLAN_LIST="$plan_dir/dump.txt" timeout 900 cargo test -q --locked -p 
   fail=1
 fi
 plan_t1=$(date +%s)
-cut -d' ' -f2 "$plan_dir/dump.txt" | xargs -P "$(nproc)" -n 1 sh -c '
+cut -d' ' -f2 "$plan_dir/dump.txt" | xargs -P "${STAVE_JOBS:-$(nproc)}" -n 1 sh -c '
   b="${1%.plan}"
   [ -s "$1" ] || exit 0
   grep -v "^out " "$1" > "$1.in"
@@ -112,7 +112,7 @@ fi
 echo "stage1-be-gate: plan: $plan_n compared, $plan_eq equal"
 else
 plan_t1=$(date +%s)
-xargs -P "$(nproc)" -n 1 sh -c '
+xargs -P "${STAVE_JOBS:-$(nproc)}" -n 1 sh -c '
   b="${1%.txt}"
   rm -f "$b.s1.plan" "$b.plan.err" "$b.plan.exit"
   s=0

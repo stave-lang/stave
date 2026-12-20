@@ -1222,7 +1222,7 @@ test fn rejecting_error_and_unbuilt_arms() {
 
     let dc_nr = find_decl(&ec, decls.DK_CONST, decls.DK_CONST, "C_NEST_REP");
     loc.const_use(&xc, dc_nr, 0);
-    debug.assert(loc.state == lw.S_OK && loc.values() == 1 && lo.e_kind.len() >= 0, "tuple holding >16-element repeat fills slot and loads operand");
+    debug.assert(loc.state == lw.S_OK && loc.values() == 1, "a tuple const holding a >16-element repeat lowers to one value");
     loc.pop_value();
 
     let dc_f16 = find_decl(&ec, decls.DK_CONST, decls.DK_CONST, "C_F16");

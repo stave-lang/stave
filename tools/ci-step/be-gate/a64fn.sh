@@ -41,7 +41,7 @@ if ! STAVE_FNS_LIST="$a64fn_dir/dump.txt" cargo test -q --locked -p stave-driver
   echo "stage1-be-gate: a64fn: stage0's dump did not run"
   fail=1
 fi
-xargs -P "$(nproc)" -L 1 sh -c '
+xargs -P "${STAVE_JOBS:-$(nproc)}" -L 1 sh -c '
   [ -f "$4" ] || exit 0
   timeout 300 "$0" fns "$3" > "$5" 2> "$5.err" || true
   awk -f "$1" "$2" "$4" "$5" > "$5.cmp" 2>&1 || echo "diff $4: the comparison failed" >> "$5.cmp"' \
@@ -83,7 +83,7 @@ if [ "$a64fn_have" -lt "$a64fn_floor_corpus" ] || [ "$a64fn_have_set" -lt "$a64f
   fail=1
 fi
 else
-xargs -P "$(nproc)" -L 1 sh -c '
+xargs -P "${STAVE_JOBS:-$(nproc)}" -L 1 sh -c '
   s=0
   timeout 300 "$0" fns "$1" > "$3" 2> "$3.err" || s=$?
   echo "$s" > "$3.exit"' "$BETOOL" < "$a64fn_dir/texts.txt"

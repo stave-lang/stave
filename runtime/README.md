@@ -168,6 +168,6 @@ and `realloc` as roots; std's calls still go to `runtime.alloc`.
   runtime.thread stores and rebuilds one through `*const [usize; 2]`.
 - **Layouts used by pointer casts**: `&str`/`&[u8]` = (data, len) words; kernel structs are
   written as `u64` arrays (sigaction 4 words, stack_t 3 words, sigset 1 word, timespec `[i64; 2]`).
-- Imports inside `runtime` are package-qualified (`import runtime.os;`), matching the module
-  rules in crates/stave-sema `package.rs` / `modules.rs`; the arch package is reached through its
-  dependency name (`import arch.sys;`).
+- Imports inside `runtime` are package-qualified (`import runtime.os;`: LANG.md lets the first
+  segment name the own package); the arch package is reached through its dependency name
+  (`import arch.sys;`).

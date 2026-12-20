@@ -209,7 +209,7 @@ fn reg_classes(g: &cg.Cg, cls: &[Option<abi.VCls>]) -> (vec.Vec<u8>, vec.Vec<boo
                     abi.VCls.X(_) => regalloc.CLASS_FLOAT,
                     abi.VCls.V.{ size: _ } => regalloc.CLASS_VEC,
                     abi.VCls.K.{ n: _, w: _ } => CLASS_PRED,
-                    _ => regalloc.CLASS_NONE,
+                    abi.VCls.M.{ size: _, al: _ } => regalloc.CLASS_NONE,
                 };
             }
             Option.None => {}
