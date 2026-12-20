@@ -108,9 +108,9 @@ Contracts:
 
 Programs:
 
-- `p01_run` .. `p41_run`: each program's result, checked in the kernel by `decide`; it equals
+- `p01_run` .. `p42_run`: each program's result, checked in the kernel by `decide`; it equals
   what the compiled program does.
-- `p01_ty` .. `p41_ty`: each is well typed, so `run_safe` applies to it.
+- `p01_ty` .. `p42_ty`: each is well typed, so `run_safe` applies to it.
 - `nNN_not_ty` for n01-n05, n07, n08, n12, n13, n14: the core typing rejects these programs,
   as the compiler does, except `n14` (`<` on `bool`), which the compiler accepts.
 
