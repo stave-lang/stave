@@ -288,16 +288,29 @@ fn all_digits(b: &[u8]) -> bool {
     return true;
 }
 
-// Removes dir and what is below it (a symlink itself, not its target).
-pub rec fn remove_tree(dir: &str) {
-    match io.read_dir(dir) {
-        Result.Ok(ents) => {
-            for k in 0..ents.len() {
-                let f = paths.join(dir, text.string_of(ents.as_slice()[k].name.as_slice()).as_str());
-                if ents.as_slice()[k].kind.is_dir() { remove_tree(f.as_str()); } else { let _ = io.remove_file(f.as_str()); }
+// Removes dir and what is below it (a symlink itself, not its target). Directories are walked
+// with an explicit stack; one is listed before the ones below it, so they go in reverse order.
+pub fn remove_tree(dir: &str) {
+    let mut todo = vec.Vec::<string.String>.new();
+    let mut walked = vec.Vec::<string.String>.new();
+    todo.push(string.String.from_str(dir));
+    while todo.len() > 0 {
+        let d = todo.pop().unwrap();
+        match io.read_dir(d.as_str()) {
+            Result.Ok(ents) => {
+                for k in 0..ents.len() {
+                    let e = &ents.as_slice()[k];
+                    let f = paths.join(d.as_str(), text.string_of(e.name.as_slice()).as_str());
+                    if e.kind.is_dir() { todo.push(f); } else { let _ = io.remove_file(f.as_str()); }
+                }
             }
+            Result.Err(_) => {}
         }
-        Result.Err(_) => {}
+        walked.push(d);
     }
-    let _ = io.remove_dir(dir);
+    let mut k = walked.len();
+    while k > 0 {
+        k -= 1;
+        let _ = io.remove_dir(walked.as_slice()[k].as_str());
+    }
 }
