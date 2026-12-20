@@ -784,3 +784,43 @@ test fn permute_immediate_forms() {
     let c7 = compile_ok(&ld, 7);
     debug.assert(has_bytes(c7.code.code.as_slice(), &pshufb), "a byte pattern stays pshufb");
 }
+
+test fn masked_byte_load_in_one_page_is_one_load() {
+    let lines = [
+        "type t0 int u 8",
+        "type t1 int s 32",
+        "type t2 int u size",
+        "type t3 slice t0",
+        "type t4 ref mut t3",
+        "type t5 vec t0 16",
+        "type t6 mask 8 16",
+        "main @0",
+        "fn @0 t.main() -> t1 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @1 t.load(t4, t2, t6) -> t5 {",
+        "b0(%0: t4, %1: t2, %2: t6):",
+        "  %3 = vec.load_masked t5 %0 %1 %2",
+        "  ret %3",
+        "}",
+        "fn @2 t.store(t4, t2, t5, t6) {",
+        "b0(%0: t4, %1: t2, %2: t5, %3: t6):",
+        "  vec.store_masked () %0 %1 %2 %3",
+        "  ret",
+        "}",
+    ];
+    let ld = open_ir("x86_64-linux-v2", true, &lines);
+    // `and r11d, 4095` (41 81 E3 imm32), `cmp r11d, 4080` (41 81 FB imm32), then pcmpgtb
+    // (66 0F 64) for the lanes' sign masks and pand (66 0F DB)
+    let and_page: [u8; 6] = [0x81, 0xe3, 0xff, 0x0f, 0x00, 0x00];
+    let cmp_room: [u8; 6] = [0x81, 0xfb, 0xf0, 0x0f, 0x00, 0x00];
+    let pcmpgtb: [u8; 2] = [0x0f, 0x64];
+    let pand: [u8; 2] = [0x0f, 0xdb];
+    let c1 = compile_ok(&ld, 1);
+    let b1 = c1.code.code.as_slice();
+    debug.assert(has_bytes(b1, &and_page) && has_bytes(b1, &cmp_room) && has_bytes(b1, &pcmpgtb) && has_bytes(b1, &pand), "a masked byte load in one page is one load and a pand");
+    // a masked store never touches the bytes of inactive lanes
+    let c2 = compile_ok(&ld, 2);
+    debug.assert(!has_bytes(c2.code.code.as_slice(), &and_page), "a masked store has no whole-vector path");
+}

@@ -252,6 +252,32 @@ impl cg.Cg {
             return self.vput(rv, x, sh.size);
         }
         let d = self.def_mem(rv)?;
+        let wide = sh.wide();
+        let done = self.a.new_label();
+        if !wide || self.fx.avx2 {
+            // An active lane passed the bounds check, so its page is mapped: a whole-vector
+            // load that stays in that page cannot fault, and the lanes' sign masks zero the
+            // inactive ones. An empty mask loads nothing.
+            let lzero = self.a.new_label();
+            let lslow = self.a.new_label();
+            self.a.test_rr(asm.Size.D, bits, bits);
+            cg.ck(self.a.jcc(asm.Cond.E, lzero))?;
+            cg.ck(self.a.lea(asm.Size.Q, cg.S0, mem))?;
+            cg.ck(self.a.alu_ri(inst.AluOp.And, asm.Size.D, cg.S0, 4095))?;
+            cg.ck(self.a.alu_ri(inst.AluOp.Cmp, asm.Size.D, cg.S0, (4096 - sh.size) as i64))?;
+            cg.ck(self.a.jcc(asm.Cond.A, lslow))?;
+            self.vzero(cg.xs1())?;
+            self.vb(simd.by_w(sh.w, simd.PCMPGT), wide, cg.xs1(), x)?;
+            self.vload(cg.xs0(), mem, sh.size)?;
+            self.vb(vex_ops.VBin.Pand, wide, cg.xs0(), cg.xs1())?;
+            self.vstore(d, cg.xs0(), sh.size)?;
+            cg.ck(self.a.jmp(done))?;
+            cg.ck(self.a.bind(lzero))?;
+            self.zero_mem(d, sh.size)?;
+            cg.ck(self.a.jmp(done))?;
+            cg.ck(self.a.bind(lslow))?;
+        }
+        // lane by lane (a load that crosses a page)
         self.zero_mem(d, sh.size)?;
         for k in 0..sh.n {
             let skip = self.a.new_label();
@@ -261,7 +287,7 @@ impl cg.Cg {
             cg.ck(self.a.mov_mr(simd.size_of(sh.w), simd.lane(d, k, sh.w)?, cg.S0))?;
             cg.ck(self.a.bind(skip))?;
         }
-        return Result.Ok(());
+        return cg.ck(self.a.bind(done));
     }
 
     // Active lanes only: the memory of inactive lanes is not touched. Without a masked store

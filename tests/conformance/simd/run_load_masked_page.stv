@@ -1,0 +1,80 @@
+//~ TARGET x86_64-linux-v3
+//~ ARGS --release
+//~ STDOUT run_load_masked_page.stdout
+// A masked load of byte or word lanes reads its active lanes only, at every offset of a buffer
+// that spans page boundaries: within a page as one whole-vector load whose inactive lanes the
+// mask zeroes, across a page lane by lane. An empty mask reads nothing, even past an empty
+// slice.
+import std.io;
+import std.vec;
+
+fn main() -> i32 {
+    let n: usize = 12288;
+    let mut v = vec.Vec::<u8>.with_capacity(n);
+    for k in 0..n {
+        v.push(((k *% 131) >> 3) as% u8);
+    }
+    let xs = v.as_slice();
+    let mut w = vec.Vec::<u16>.with_capacity(n);
+    for k in 0..n {
+        w.push((k *% 40503) as% u16);
+    }
+    let ws = w.as_slice();
+    let mut bad: u64 = 0;
+    let mut h: u64 = 0;
+    let mut o16: [u8; 16] = [0; 16];
+    let mut o32: [u8; 32] = [0; 32];
+    let mut ow: [u16; 8] = [0; 8];
+    for i in 0..(n - 32) {
+        let k = i % 19;
+        // lanes with holes: where the bytes 64 on are below 128
+        let holes = u8x16.load(xs, (i + 64) % (n - 32)) < u8x16.splat(128);
+        let a = u8x16.load_masked(xs, i, mask8x16.first_n(k));
+        let b = u8x16.load_masked(xs, i, holes);
+        let wide = u8x32.load(xs, (i + 96) % (n - 32)) < u8x32.splat(100);
+        let c = u8x32.load_masked(xs, i, wide);
+        let hw = u16x8.load(ws, (i + 7) % (n - 32)) < u16x8.splat(30000);
+        let d = u16x8.load_masked(ws, i, hw);
+        a.store(&mut o16, 0);
+        for j in 0usize..16 {
+            let want = if j < k then xs[i + j] else 0u8;
+            if o16[j] != want { bad = bad + 1; }
+        }
+        let hb = holes.to_bits();
+        b.store(&mut o16, 0);
+        for j in 0usize..16 {
+            let want = if ((hb >> (j as% u16)) & 1) == 1 then xs[i + j] else 0u8;
+            if o16[j] != want { bad = bad + 1; }
+            h = (h ^ (o16[j] as u64)) *% 1099511628211;
+        }
+        let cb = wide.to_bits();
+        c.store(&mut o32, 0);
+        for j in 0usize..32 {
+            let want = if ((cb >> (j as% u32)) & 1) == 1 then xs[i + j] else 0u8;
+            if o32[j] != want { bad = bad + 1; }
+        }
+        let db = hw.to_bits();
+        d.store(&mut ow, 0);
+        for j in 0usize..8 {
+            let want = if ((db >> (j as% u8)) & 1) == 1 then ws[i + j] else 0u16;
+            if ow[j] != want { bad = bad + 1; }
+            h = (h ^ (ow[j] as u64)) *% 1099511628211;
+        }
+    }
+    // the last lanes of the slice: the lanes past its end are inactive
+    for i in (n - 16)..n {
+        let a = u8x16.load_masked(xs, i, mask8x16.first_n(n - i));
+        a.store(&mut o16, 0);
+        for j in 0usize..16 {
+            let want = if i + j < n then xs[i + j] else 0u8;
+            if o16[j] != want { bad = bad + 1; }
+        }
+    }
+    let e = u8x16.load_masked(&xs[0..0], 5, mask8x16.none());
+    e.store(&mut o16, 0);
+    for j in 0usize..16 {
+        if o16[j] != 0 { bad = bad + 1; }
+    }
+    io.print(f"bad {bad} hash {h}\n");
+    return 0;
+}
