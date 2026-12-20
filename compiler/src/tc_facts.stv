@@ -294,6 +294,9 @@ pub struct Facts {
     pub op_d: vec.Vec<u32>,
     pub op_pass: vec.Vec<u32>,
     pub op_why: vec.Vec<u8>,
+    // after `finish`: the rows at token t are tok_lo[t]..tok_lo[t + 1], for every t up to the
+    // last row's token (empty before `finish`)
+    tok_lo: vec.Vec<u32>,
 }
 
 // The facts of a program of n node rows and nd decls, none recorded.
@@ -330,6 +333,7 @@ pub fn new(n: usize, nd: usize) -> Facts {
         op_d: vec.Vec::<u32>.new(),
         op_pass: vec.Vec::<u32>.new(),
         op_why: vec.Vec::<u8>.new(),
+        tok_lo: vec.Vec::<u32>.new(),
     };
 }
 
@@ -541,6 +545,7 @@ impl Facts {
         mem.swap(&mut self.ty, &mut f.ty);
         mem.swap(&mut self.val, &mut f.val);
         mem.swap(&mut self.meth, &mut f.meth);
+        self.tok_lo = tok_starts(self.tok.as_slice());
     }
 
     // Whether row r (its bindings row blo, as words of `bw`) says what row k of f says.
@@ -550,9 +555,14 @@ impl Facts {
 
     // The rows at token tok (after `finish`): lo..hi.
     pub fn at(&self, tok: u32) -> (usize, usize) {
-        let lo = search.lower_bound(self.tok.as_slice(), tok);
-        let hi = search.upper_bound(self.tok.as_slice(), tok);
-        return (lo, hi);
+        let w = self.tok_lo.as_slice();
+        if w.len() == 0 { return search.equal_range(self.tok.as_slice(), tok); }
+        let t = tok as usize;
+        if t + 1 >= w.len() {
+            let n = self.tok.len();
+            return (n, n);
+        }
+        return (w[t] as usize, w[t + 1] as usize);
     }
 
     // The one row at token tok (after `finish`), NONE when none or several.
@@ -611,6 +621,20 @@ impl Facts {
             if t != NONE && t != UNK && t != ERR { out.push(t); }
         }
     }
+}
+
+// The first row of each token of a column sorted by token, from token 0 to the last one's, then
+// the row count: rows of token t are out[t]..out[t + 1].
+fn tok_starts(tok: &[u32]) -> vec.Vec<u32> {
+    let n = tok.len();
+    let nt = if n == 0 then 0 else tok[n - 1] as usize + 1;
+    let mut out = vec.Vec::<u32>.with_capacity(nt + 1);
+    let mut r: usize = 0;
+    for t in 0..nt + 1 {
+        while r < n && (tok[r] as usize) < t { r = r + 1; }
+        out.push(r as% u32);
+    }
+    return out;
 }
 
 // The coercion stage0's `coercible` names from type v to want, both decided and different, of
