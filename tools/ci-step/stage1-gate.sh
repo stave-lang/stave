@@ -32,6 +32,7 @@
 #   STAVE_STAGE1_BIN=PATH: a pre-built compiler binary (else the seed builds compiler/).
 #   STAVE_GATE_TWICE=N (default 16): the determinism sample above; 0: none.
 #   STAVE_GATE_KEEP=1: keeps every dump (else `mir`, `flow`, `borrow`, and `lir` go once hashed).
+#   STAVE_JOBS=N (default: nproc): runs at once.
 # Internal: stage1-gate.sh --one N ROOT [TARGET] and --a64 N ROOT check one root (run in parallel
 # by xargs).
 set -eu
@@ -287,15 +288,19 @@ find "$CONF" -path "$CONF/gpu" -prune -o -name stave.toml -print | sed 's|/stave
   echo "$ROOT/compiler aarch64-linux"
 } | awk '{ print NR, $0 }' > "$LIST"
 
-start=$(date +%s)
-xargs -P "$(nproc)" -L 1 sh "$0" --one < "$LIST" > "$OUT/result.txt"
-end=$(date +%s)
 awk -v c="$CONF" 'NF == 2 && (index($2, c "/simd/") == 1 || index($2, c "/dispatch/") == 1)' "$LIST" > "$OUT/a64-roots.txt"
-xargs -P "$(nproc)" -L 1 sh "$0" --a64 < "$OUT/a64-roots.txt" > "$OUT/a64.txt"
-a64end=$(date +%s)
+# One pool for every run, the compiler package's first: they take longest by far, and started
+# last they would run alone at the end.
+{
+  awk -v r="$ROOT/compiler" '$2 == r { print "--one", $0 }' "$LIST"
+  awk -v r="$ROOT/compiler" '$2 != r { print "--one", $0 }' "$LIST"
+  awk '{ print "--a64", $0 }' "$OUT/a64-roots.txt"
+} > "$OUT/jobs.txt"
+start=$(date +%s)
+xargs -P "${STAVE_JOBS:-$(nproc)}" -L 1 sh "$0" < "$OUT/jobs.txt" > "$OUT/result.txt"
+end=$(date +%s)
 gfail=0
 if grep -v '^SAME' "$OUT/result.txt"; then gfail=1; fi
-if grep -v '^SAME' "$OUT/a64.txt"; then gfail=1; fi
 if [ "$gfail" != 0 ]; then
   echo "stage1-gate: FAILED ($STAVE_GOLDEN mode)" >&2
   exit 1
@@ -348,5 +353,5 @@ if [ "$gfail" != 0 ]; then
   echo "stage1-gate: FAILED ($STAVE_GOLDEN mode)" >&2
   exit 1
 fi
-echo "stage1-gate: golden $STAVE_GOLDEN ok ($runs roots, $a64runs a64 roots, $((a64end - start)) s)"
+echo "stage1-gate: golden $STAVE_GOLDEN ok ($runs roots, $a64runs a64 roots, $((end - start)) s)"
 exit 0
