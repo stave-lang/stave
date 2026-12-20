@@ -2,7 +2,7 @@
 // signature building, body type lowering, `div_const`, const items, and statics. One evaluator:
 // every caller reads the same decided facts.
 //
-// An evaluation runs in two passes over the expression's nodes, as stage0's does. `decide`
+// An evaluation runs in two passes over the expression's nodes. `decide`
 // gives every node its type top-down with an explicit stack: an unsuffixed literal joins a group
 // that takes the type of the other operand of its operator, of the expected type, or of the
 // chain it is in (`200 + 100 - 100u8` is `u8` throughout); the expected type fixes a group when
@@ -1471,8 +1471,7 @@ fn float_mag_fits(mag: u64, fk: u32) -> bool {
 }
 
 // Whether float literal text b (its number part and suffix) is finite in the float type of kind
-// fk (0 `f16`, 1 `f32`, 2 `f64`, 3 `bf16`), as stage0's `float_fits`. A number part no float reads
-// fits.
+// fk (0 `f16`, 1 `f32`, 2 `f64`, 3 `bf16`). A number part no float reads fits.
 pub fn float_fits(b: &[u8], fk: u32) -> bool {
     let suf = float_lit_suffix(b);
     let f32_suffix = suf.len() > 0 && float_suffix(suf) == 1;
@@ -1919,7 +1918,7 @@ impl Ev {
     }
 
     // E0904 at node n for a form no const-expr has (`W_*`): reported where it is met, whatever
-    // else the initializer has, as stage0's evaluator does; a typing-only pass reports nothing.
+    // else the initializer has; a typing-only pass reports nothing.
     fn form(&mut self, cx: &mut Cx, tree: &ast.Ast, n: usize, what: u32) {
         self.own(cx, tree, EV_FORM, n, what);
     }
@@ -3584,7 +3583,7 @@ fn is_thin_ptr(tab: &types.Table, t: u32) -> bool {
     return it != types.TK_SLICE && it != types.TK_STR;
 }
 
-// stage0's cast table for `as`, `as%`, `as|`, `as~`, `as?`: whether `src op dst` is allowed; the
+// The cast table for `as`, `as%`, `as|`, `as~`, `as?`: whether `src op dst` is allowed; the
 // result type is `dst` (`Option<dst>` for `as?`).
 pub fn cast_ok(tab: &types.Table, op: u8, src: u32, dst: u32) -> bool {
     let fk = tab.tag_of(src);
@@ -3780,8 +3779,8 @@ fn plan_head_path(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Inter
 
 // The arguments of a generic ADT that neither the wanted type nor a turbofish decide (since
 // report r0 nothing reported): E0904 "an expression outside the const-expr forms" deferred at
-// the call, struct literal, or unit variant path `at`, as stage0's evaluator leaves its innermost
-// node without a value (`at` NONE: it just fails).
+// the call, struct literal, or unit variant path `at`, the innermost node left without a value
+// (`at` NONE: it just fails).
 fn args_undecided(cx: &mut Cx, tree: &ast.Ast, ce: &CeCache, ev: &mut Ev, r0: usize, at: usize) {
     if ce.pend {
         ev.fail(CV_CE_EXPR);
@@ -4779,8 +4778,8 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
                 if cur == NONE { return (NONE, 0, 0); }
             }
             if cx.tab.tag_of(cur) != types.TK_ARRAY {
-                // a value of another type indexed: no value, nothing reported (stage0's
-                // evaluator leaves the chain as its innermost node without one)
+                // a value of another type indexed has no value: E0904 deferred at the chain,
+                // nothing when that type has an error
                 if has_error(&cx.tab, cur) {
                     ev.fail(CV_FAIL);
                 } else {
@@ -4838,7 +4837,7 @@ pub fn eval(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, s
 
 // The reports of a const-expr nested in a type (an array length, a const argument) that a child
 // evaluation decided, from row `rep0` on, and the deferred diagnostic `dfr0` of the evaluation
-// around it: kept with the child's own deferred diagnostic when it reported none, as stage0's
+// around it: kept with the child's own deferred diagnostic when it reported none, as a type's
 // lowering reports such an expression itself (`eval_u64`); all dropped when the evaluation
 // around it only types (`keep` false).
 fn child_reports(cx: &mut Cx, rep0: usize, dfr0: Defer, keep: bool) {
@@ -6033,8 +6032,8 @@ fn settle(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, set: &source.SourceSet, c
             let fm = cx.tab.a_of(rt as% u32);
             let tok = ev.lmag.as_slice()[x] as% u32;
             let txt = tok_text(t, set, cut, ev.it, tok, true);
-            // an int literal with a float suffix (`5f32`) is checked as stage0 does: its value
-            // rounded to an `f64`, then tested in the type
+            // an int literal with a float suffix (`5f32`): its value rounded to an `f64`, then
+            // tested in the type
             let fits = if tk(t, tok) == terminals.T_INT_LIT then int_float_fits(txt, fm) else float_fits(txt, fm);
             if !fits {
                 ev.defer(cx, tree, EV_FLOAT, row, rt as% u32, NONE);
@@ -6075,7 +6074,7 @@ fn settle(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, set: &source.SourceSet, c
             if ot & LIT != 0 || (!scalar_ty(&cx.tab, bt) && !enum_eq) { bad = tree.tok.as_slice()[ev.base + tree.kids.row(row)[1] as usize]; }
         }
         if bad != NONE {
-            // stage0's E0206 at the operator (a user type's operator is a call, E0904; the error
+            // E0206 at the operator (a user type's operator is a call, E0904; the error
             // type's was reported where it was made)
             if cx.dfr.code == 0 && !has_error(&cx.tab, bt) {
                 let adt = k != K_CMP && cx.tab.tag_of(bt) == types.TK_ADT;
