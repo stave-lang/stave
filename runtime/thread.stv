@@ -73,10 +73,6 @@ pub struct Thread {
     pub blk: state.Block,
 }
 
-fn round_up(x: usize, a: usize) -> usize {
-    return (x + a - 1) / a * a;
-}
-
 // A fn value's two words (ASSUMPTION A5, runtime/README.md: a fn value is (code, environment)).
 fn fn_words(f: fn()) -> [usize; 2] {
     return unsafe("a fn value is two words, code then environment") *(&f as *const fn() as *const [usize; 2]);
@@ -87,11 +83,11 @@ fn fn_words(f: fn()) -> [usize; 2] {
 fn alloc_record(f: fn(), reserve: usize, min_stack: usize) -> *mut Thread {
     let page = state.page_size();
     let w = fn_words(f);
-    let guard = round_up(config.GUARD, page);
+    let guard = panic.round_up(config.GUARD, page);
     let raw_stack = config.thread_stack(w[0]);
     let padded = raw_stack + reserve;
     let wanted = if padded < min_stack then min_stack else padded;
-    let size = round_up(wanted, page);
+    let size = panic.round_up(wanted, page);
     let alt = panic.alt_len(page);
     let len = guard + size + alt + page;
     let prot = os.PROT_READ | os.PROT_WRITE;
@@ -127,7 +123,7 @@ fn alloc_record(f: fn(), reserve: usize, min_stack: usize) -> *mut Thread {
             stack_base: base + guard,
             stack_size: size,
             alt: panic.signal_base(base + guard + size, page),
-            alt_len: round_up(config.ALTSTACK, page),
+            alt_len: panic.round_up(config.ALTSTACK, page),
             pt: 0,
             entry: e,
             next: 0,
@@ -140,7 +136,7 @@ fn alloc_record(f: fn(), reserve: usize, min_stack: usize) -> *mut Thread {
                 count: 0,
                 ring: [0u32; state.NRING],
                 alt_top: panic.report_top(base + guard + size, page),
-                alt_size: round_up(config.REPORT_STACK, page),
+                alt_size: panic.round_up(config.REPORT_STACK, page),
                 in_signal: 0,
                 use_tls_cache: 1,
                 tls_bins: [0usize; state.NCLASS],
@@ -200,19 +196,16 @@ unsafe("th is a live record whose fn value's captures are valid (start's obligat
 // The panic of a thread whose signal stack the kernel refused (kind Assert at the user site that
 // started it, message on the next line).
 fn cannot_install() -> never {
-    let msg = "cannot install the thread's signal stack";
-    panic.abort(unsafe("&str and &[u8] are both (data pointer, byte length)") *(&msg as *const &str as *const &[u8]));
+    panic.abort(panic.str_bytes("cannot install the thread's signal stack"));
 }
 
 // The panic of a failed thread creation (kind Assert at the user site, message on the next line).
 fn cannot_create() -> never {
-    let msg = "cannot create thread";
-    panic.abort(unsafe("&str and &[u8] are both (data pointer, byte length)") *(&msg as *const &str as *const &[u8]));
+    panic.abort(panic.str_bytes("cannot create thread"));
 }
 
 fn cannot_join() -> never {
-    let msg = "cannot join thread";
-    panic.abort(unsafe("&str and &[u8] are both (data pointer, byte length)") *(&msg as *const &str as *const &[u8]));
+    panic.abort(panic.str_bytes("cannot join thread"));
 }
 
 // Waits until the thread of handle h has exited (or runs its queued fn value here), then frees

@@ -129,13 +129,8 @@ pub fn mapped() -> (usize, usize) {
 
 fn check_align(alignment: usize) {
     if alignment == 0 || (alignment & (alignment - 1)) != 0 {
-        panic.abort(panic_str("runtime.alloc: alignment is not a power of two"));
+        panic.abort(panic.str_bytes("runtime.alloc: alignment is not a power of two"));
     }
-}
-
-// A string literal's bytes for runtime.panic (no std.mem in the runtime package).
-fn panic_str(s: &str) -> &[u8] from s {
-    return unsafe("&str and &[u8] are both (data pointer, byte length)") *(&s as *const &str as *const &[u8]);
 }
 
 fn oom() -> never {

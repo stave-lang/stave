@@ -220,7 +220,7 @@ fn implying(i: usize) -> u64 {
 
 // The feature named by the n bytes at address s; NFEATURES if none.
 unsafe("s..s+n lies inside one NUL-terminated environment string") fn lookup(s: usize, n: usize) -> usize {
-    let x = str_bytes(NAMES);
+    let x = panic.str_bytes(NAMES);
     for i in 0..NFEATURES {
         let (a, e) = word(i);
         if e - a == n {
@@ -234,7 +234,7 @@ unsafe("s..s+n lies inside one NUL-terminated environment string") fn lookup(s: 
 
 // [start, end) of feature i's name in NAMES.
 fn word(i: usize) -> (usize, usize) {
-    let x = str_bytes(NAMES);
+    let x = panic.str_bytes(NAMES);
     let mut a: usize = 0;
     let mut k: usize = 0;
     while a < x.len() {
@@ -264,7 +264,7 @@ unsafe("s..s+n lies inside one NUL-terminated environment string") fn unknown(s:
 
 // Address of the value of environment variable `name` (the byte after `name=`), 0 if unset.
 fn env(name: &str) -> usize {
-    let x = str_bytes(name);
+    let x = panic.str_bytes(name);
     let st = state.get();
     let mut p = unsafe("st is runtime.state.STATE; envp is written only by runtime.start before main") (*st).envp;
     if p == 0 { return 0; }
@@ -282,11 +282,6 @@ fn env(name: &str) -> usize {
 // The byte at address a of an environment string.
 unsafe("a lies inside a NUL-terminated environment string on the initial stack, at or before its NUL") fn at(a: usize) -> u8 {
     return unsafe("a lies inside a NUL-terminated environment string on the initial stack (this fn's obligation), which stays mapped") *(a as *const u8);
-}
-
-// &str -> its UTF-8 bytes (`&str` and `&[u8]` share the (data, len) representation).
-fn str_bytes(s: &str) -> &[u8] from s {
-    return unsafe("&str and &[u8] are both (data pointer, byte length); str holds UTF-8 bytes") *(&s as *const &str as *const &[u8]);
 }
 
 // A message line built without allocation (start code, before main).
@@ -308,12 +303,12 @@ impl Msg {
     }
 
     fn lit(&mut self, s: &str) {
-        let x = str_bytes(s);
+        let x = panic.str_bytes(s);
         for i in 0..x.len() { self.byte(x[i]); }
     }
 
     fn name(&mut self, i: usize) {
-        let x = str_bytes(NAMES);
+        let x = panic.str_bytes(NAMES);
         let (a, e) = word(i);
         for k in a..e { self.byte(x[k]); }
     }
