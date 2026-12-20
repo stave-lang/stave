@@ -144,7 +144,7 @@ theorem definedSpan_spec (H : Here M w cx σ0 blk inst i σ) {q v : Nat} {I : In
 
 /-! ## ARITH -/
 
-theorem arith_x_c (H : Here M w cx σ0 blk inst i σ) {I : Inst} {v : Nat} {o0 o1 : Opnd} {xo : ValOff} {cy : W128}
+theorem arith_x_c (_H : Here M w cx σ0 blk inst i σ) {I : Inst} {v : Nat} {o0 o1 : Opnd} {xo : ValOff} {cy : W128}
     {t : Bool × Nat} {lo hi : Int} (hpf : PostFact cx.prog I σ) (hres : I.res = some v) (ha : I.args = [o0, o1])
     (hrt : resInt cx.M cx.fn I = some t) (hk : cx.kst o1 = some cy) (hxo : Denotes cx.fn σ o0 xo lo hi)
     (hop : I.op = .add ∨ I.op = .sub) :
@@ -162,7 +162,7 @@ theorem arith_x_c (H : Here M w cx σ0 blk inst i σ) {I : Inst} {v : Nat} {o0 o
     rw [nodeInt_val σ (hpf.valIte hxs hres hs), hop]
     simp only [beq_self_eq_true, ↓reduceIte]; omega
 
-theorem arith_c_y (H : Here M w cx σ0 blk inst i σ) {I : Inst} {v : Nat} {o0 o1 : Opnd} {yo : ValOff} {c0 : W128}
+theorem arith_c_y (_H : Here M w cx σ0 blk inst i σ) {I : Inst} {v : Nat} {o0 o1 : Opnd} {yo : ValOff} {c0 : W128}
     {t : Bool × Nat} {lo hi : Int} (hpf : PostFact cx.prog I σ) (hres : I.res = some v) (ha : I.args = [o0, o1])
     (hrt : resInt cx.M cx.fn I = some t) (hk : cx.kst o0 = some c0) (hyo : Denotes cx.fn σ o1 yo lo hi)
     (hop : I.op = .add) :

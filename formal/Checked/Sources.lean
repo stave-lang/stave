@@ -203,7 +203,7 @@ theorem stCheck_sound (H : Here M w cx σ0 blk inst i σ) {q : Nat} {st : List T
 /-! ## RANGE -/
 
 theorem range_fact {σ : Env} {z lo hi : Int} {r : W128 × W128} (h1 : r.1.toInt = lo) (h2 : r.2.toInt = hi)
-    (hlo : -(2 ^ 63 : Int) ≤ lo) (hhi : hi ≤ 2 ^ 64 - 1) (hz : lo ≤ z ∧ z ≤ hi) {v : Nat}
+    (hlo : -(2 ^ 63 : Int) ≤ lo) (_hhi : hi ≤ 2 ^ 64 - 1) (hz : lo ≤ z ∧ z ≤ hi) {v : Nat}
     (hv : nodeInt σ (nodeVal v) = z) :
     StOk σ (push (push [] NZERO (nodeVal v) (negRaw r.1)) (nodeVal v) NZERO r.2) := by
   have hn : (negRaw r.1).toInt = -lo := by rw [negRaw_exact _ (by omega), h1]

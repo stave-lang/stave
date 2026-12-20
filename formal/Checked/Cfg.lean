@@ -53,7 +53,7 @@ theorem PathTo.reachable_of_mem {b x : Nat} {p : List Nat} (h : PathTo bs b p) (
   obtain ⟨_, q, _, hq, _⟩ := h.suffix hx
   exact ⟨q, hq⟩
 
-theorem Reachable.zero (hne : bs ≠ []) : Reachable bs 0 := ⟨[0], .start⟩
+theorem Reachable.zero (_hne : bs ≠ []) : Reachable bs 0 := ⟨[0], .start⟩
 
 theorem Reachable.step {u v : Nat} (h : Reachable bs u) (he : Edge bs u v) : Reachable bs v := by
   obtain ⟨p, hp⟩ := h; exact ⟨_, .step hp he⟩

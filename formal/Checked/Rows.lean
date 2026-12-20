@@ -273,7 +273,7 @@ theorem here_of (hok : CxOk M w cx) (hwf : WF cx.bs) (hpre : cx.assume = true �
     {inst : Nat} (hpt : ∀ q j I, cx.fl[q]? = some (b, j, I) → q < inst → j < i) : Here M w cx σ0 b inst i σ :=
   ⟨hok, hwf, inv_reach hwf h0 hr, hpt, hpre⟩
 
-theorem cond_avail (hok : CxOk M w cx) (hwf : WF cx.bs) {C : CallRel} {args : List Val} (h0 : Init cx.prog args σ0)
+theorem cond_avail (_hok : CxOk M w cx) (hwf : WF cx.bs) {C : CallRel} {args : List Val} (h0 : Init cx.prog args σ0)
     {p : Nat} {σ : Env} (hr : Reach cx.prog C σ0 (.run p (blockAt cx.bs p).insts.length σ)) {cond : Opnd} {t : Nat}
     {ta : List Opnd} {fb : Nat} {fa : List Opnd} (ht : (blockAt cx.bs p).term = .cbr cond t ta fb fa) :
     ∀ v, cond = .val v → AvailV cx.prog v p (blockAt cx.bs p).insts.length := by

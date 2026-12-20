@@ -397,7 +397,7 @@ theorem subsat_lhs_fact {pyk nnk c : W128} {σ : Env} {nnn pyn : Node} {z0 : Int
   omega
 
 theorem subsat_rhs_fact {pxk nnk c : W128} {σ : Env} {nnn pxn : Node} {z0 : Int} {t : Bool × Nat}
-    (hkx : B64 pxk.toInt) (hnk : B64 nnk.toInt) (hcb : B64 c.toInt) (hc0 : 0 ≤ c.toInt)
+    (hkx : B64 pxk.toInt) (hnk : B64 nnk.toInt) (hcb : B64 c.toInt) (_hc0 : 0 ≤ c.toInt)
     (hz0 : z0 = nodeInt σ nnn + nnk.toInt) (hlo : loZ t.1 t.2 = 0) {m1 : W128} (hm1 : m1.toInt = -1)
     (h : 0 ≤ nodeInt σ pxn + pxk.toInt ∧ nodeInt σ pxn + pxk.toInt < clamp t (z0 - c.toInt)) :
     TripleHolds σ (pxn, nnn, addRaw (subRaw (subRaw nnk c) pxk) m1) := by
