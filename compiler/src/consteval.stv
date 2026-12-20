@@ -1242,9 +1242,11 @@ pub fn kind(tree: &ast.Ast, g: usize) -> u8 {
     return tree.kind.as_slice()[g];
 }
 
+// The kind of token tok, 0xff past the last.
 pub fn tk(t: &lex.Tokens, tok: u32) -> u8 {
-    if tok as usize >= t.kind.len() { return 0xffu8; }
-    return t.kind.as_slice()[tok as usize];
+    let k = t.kind.as_slice();
+    let i = tok as usize;
+    return if i < k.len() then k[i] else 0xffu8;
 }
 
 pub fn child(tree: &ast.Ast, base: usize, g: usize, k: u8) -> u32 {
