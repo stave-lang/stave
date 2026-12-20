@@ -112,7 +112,7 @@ impl<T: view> Vec<T> {
 
     pub fn with_capacity(n: usize) -> Vec<T> {
         let mut v: Vec<T> = Self.new();
-        v.reserve(n);
+        if n != 0 { v.grow(n); }
         return v;
     }
 
@@ -134,14 +134,21 @@ impl<T: view> Vec<T> {
         return self.cap;
     }
 
-    // Ensures room for `extra` more elements.
+    // Ensures room for `extra` more elements. (len <= cap always holds, so `cap -% len` is the
+    // spare room.)
     pub fn reserve(&mut self, extra: usize) {
+        if self.cap -% self.len >= extra { return; }
+        self.grow(extra);
+    }
+
+    // The growth step of reserve and push, out of their inline path.
+    fn grow(&mut self, extra: usize) {
         if self.try_reserve(extra).is_err() { oom(); }
     }
 
     pub fn try_reserve(&mut self, extra: usize) -> Result<(), AllocError> {
-        if extra > USIZE_MAX - self.len { return Result.Err(alloc_error()); }
-        let need = self.len + extra;
+        if extra > USIZE_MAX -% self.len { return Result.Err(alloc_error()); }
+        let need = self.len +% extra;
         if need <= self.cap { return Result.Ok(()); }
         let mut c = if self.cap < 4 then 4 else self.cap *| 2;
         if c < need { c = need; }
@@ -161,10 +168,10 @@ impl<T: view> Vec<T> {
     }
 
     pub fn push(&mut self from x, x: T) {
-        if self.len == self.cap { self.reserve(1); }
+        if self.len == self.cap { self.grow(1); }
         let slot = unsafe("len < cap: slot len lies in the buffer") mem.offset_mut(self.ptr, self.len);
         unsafe("len < cap: slot is inside the buffer and uninitialized") { slot.write(x); }
-        self.len = self.len + 1;
+        self.len = self.len +% 1;
     }
 
     // On failure x comes back in the `Err`, so nothing is dropped behind the caller's back.
@@ -172,13 +179,13 @@ impl<T: view> Vec<T> {
         if self.len == self.cap && self.try_reserve(1).is_err() { return Result.Err(x); }
         let slot = unsafe("len < cap: slot len lies in the buffer") mem.offset_mut(self.ptr, self.len);
         unsafe("len < cap: slot is inside the buffer and uninitialized") { slot.write(x); }
-        self.len = self.len + 1;
+        self.len = self.len +% 1;
         return Result.Ok(());
     }
 
     pub fn pop(&mut self) -> Option<T> from copy self {
         if self.len == 0 { return Option.None; }
-        self.len = self.len - 1;
+        self.len = self.len -% 1;
         let slot = unsafe("the old len - 1 < cap: slot len lies in the buffer") mem.offset(self.ptr as *const T, self.len);
         return Option.Some(unsafe("slot was element len - 1, initialized; len no longer covers it") slot.read());
     }
@@ -308,14 +315,14 @@ impl<T: view> Vec<T> {
 // A Copy T is copied by its bytes (`copy_bytes`), padding included.
 impl<T: Copy + view> Vec<T> {
     pub fn extend_from_slice(&mut self from copy xs, xs: &[T]) {
-        self.reserve(xs.len());
         let n = xs.len();
+        if self.cap -% self.len < n { self.grow(n); }
         let d = unsafe("len <= cap: one past the elements is in the buffer or at its end") mem.offset_mut(self.ptr, self.len) as *mut u8;
         let s = mem.slice_ptr(xs) as *const u8;
         unsafe("room for n elements is reserved: d..d+n*size is spare capacity, which xs (a shared borrow while self is exclusive) does not reach; T is Copy") {
-            copy_bytes(d, s, n * mem.type_size::<T>());
+            copy_bytes(d, s, n *% mem.type_size::<T>());
         }
-        self.len = self.len + n;
+        self.len = self.len +% n;
     }
 
     pub fn try_extend_from_slice(&mut self from copy xs, xs: &[T]) -> Result<(), AllocError> {
