@@ -1199,7 +1199,8 @@ impl lw.Lower {
         }
     }
 
-    fn keep_body_val(&self, t: u32, all: bool, unk: &mut bool, vals: &mut vec.Vec<u32>) {
+    // `seen`: the types in vals.
+    fn keep_body_val(&self, t: u32, all: bool, unk: &mut bool, seen: &mut umap.Map, vals: &mut vec.Vec<u32>) {
         if t == NONE || t == ERR { return; }
         if t == tc_rows.UNK || (t as usize) >= self.tab.len() {
             *unk = true;
@@ -1208,7 +1209,9 @@ impl lw.Lower {
         if !all && !self.tab.holds_param(t) { return; }
         let tag = self.tab.tag_of(t);
         if tag == types.TK_REF || tag == types.TK_PTR || tag == types.TK_FN { return; }
-        push_unique_u32(vals, t);
+        if seen.get(t as u64) != NONE { return; }
+        let _ = seen.insert(t as u64, 0);
+        vals.push(t);
     }
 
     // The types fn decl's body holds by value (`inherit::held_values`) into vals, each once: all
@@ -1216,12 +1219,16 @@ impl lw.Lower {
     // fn type.
     fn walk_body_values(&mut self, x: &lw.In, decl: u32, all: bool, unk: &mut bool, vals: &mut vec.Vec<u32>) {
         let du = decl as usize;
+        let mut seen = umap.Map.new();
+        for i in 0..vals.len() {
+            let _ = seen.insert(vals.as_slice()[i] as u64, 0);
+        }
         if is_checked_fn(x, decl) {
             let ps = x.sg.params.row(du);
             for j in 0..ps.len() {
-                self.keep_body_val(ps[j], all, unk, vals);
+                self.keep_body_val(ps[j], all, unk, &mut seen, vals);
             }
-            self.keep_body_val(x.sg.cx.ty.as_slice()[du], all, unk, vals);
+            self.keep_body_val(x.sg.cx.ty.as_slice()[du], all, unk, &mut seen, vals);
             let it = x.ds.item.as_slice()[du] as usize;
             let base = x.tree.item_node.as_slice()[it] as usize;
             let g = base + x.ds.node.as_slice()[du] as usize;
@@ -1241,20 +1248,20 @@ impl lw.Lower {
             let mut ml = vec.Vec::<u32>.new();
             for r in lo..g + 1 {
                 if is_local_bind(x, r) {
-                    self.keep_body_val(x.loc[r], all, unk, vals);
+                    self.keep_body_val(x.loc[r], all, unk, &mut seen, vals);
                 }
                 if !consteval.is_expr_kind(kind[r]) { continue; }
                 let u = use_of_expr(x, up.as_slice(), lo, base, r);
                 if u == USE_PLACE { continue; }
                 let nt = x.nty[r];
                 if u == USE_READ {
-                    self.keep_body_val(nt, all, unk, vals);
+                    self.keep_body_val(nt, all, unk, &mut seen, vals);
                 } else if nt == tc_rows.UNK {
                     *unk = true;
                 } else if nt != NONE && nt != ERR {
                     self.match_loads_of(x, nt, unk, &mut ml);
                     for j in 0..ml.len() {
-                        self.keep_body_val(ml.as_slice()[j], all, unk, vals);
+                        self.keep_body_val(ml.as_slice()[j], all, unk, &mut seen, vals);
                     }
                 }
             }
@@ -1272,11 +1279,11 @@ impl lw.Lower {
                         *unk = true;
                     } else if recv != NONE && recv != ERR && (recv as usize) < self.tab.len() {
                         let rt = self.tab.tag_of(recv);
-                        if rt == types.TK_VECTOR || rt == types.TK_MASK { self.keep_body_val(recv, all, unk, vals); }
+                        if rt == types.TK_VECTOR || rt == types.TK_MASK { self.keep_body_val(recv, all, unk, &mut seen, vals); }
                     }
-                    self.keep_body_val(x.fx.val.as_slice()[r], all, unk, vals);
+                    self.keep_body_val(x.fx.val.as_slice()[r], all, unk, &mut seen, vals);
                 } else if fk == tc_facts.T_STRUCT || fk == tc_facts.T_VARIANT {
-                    self.keep_body_val(x.fx.val.as_slice()[r], all, unk, vals);
+                    self.keep_body_val(x.fx.val.as_slice()[r], all, unk, &mut seen, vals);
                 } else if fk == tc_facts.T_FN_VALUE {
                     let ft = x.fx.ty.as_slice()[r];
                     if ft == tc_rows.UNK {
@@ -1286,16 +1293,16 @@ impl lw.Lower {
                             let np = self.tab.a_of(ft) as usize;
                             let fxs = self.tab.x(ft);
                             if np < fxs.len() {
-                                self.keep_body_val(fxs[np], all, unk, vals);
+                                self.keep_body_val(fxs[np], all, unk, &mut seen, vals);
                             } else {
                                 *unk = true;
                             }
                         } else {
-                            self.keep_body_val(ft, all, unk, vals);
+                            self.keep_body_val(ft, all, unk, &mut seen, vals);
                         }
                     }
                 } else if fk == tc_facts.T_TRY {
-                    self.keep_body_val(x.fx.ty.as_slice()[r], all, unk, vals);
+                    self.keep_body_val(x.fx.ty.as_slice()[r], all, unk, &mut seen, vals);
                 }
             }
         }
