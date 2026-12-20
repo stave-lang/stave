@@ -171,7 +171,7 @@ impl Refusal {
     fn mend(&self) -> &str {
         return match self {
             Refusal.Symlink => "replace it with a directory",
-            _ => "fix its owner or mode",
+            Refusal.Unavailable | Refusal.NotOwned | Refusal.SharedWrite => "fix its owner or mode",
         };
     }
 
