@@ -172,13 +172,6 @@ fn same(r: &Loops, name: &str, want: &str) -> bool {
     return text.eq(lines_of(r, name).as_slice(), w.as_slice());
 }
 
-// Whether fn `name` is refused for reason q: unknown, its section the header alone.
-pub fn refused_for(r: &Loops, name: &str, q: u8) -> bool {
-    let b = r.m.of_decl.as_slice()[decl_of(r, name) as usize] as usize;
-    let alone = text.eq_str(lines_of(r, name).as_slice(), "?\n");
-    return alone && r.m.state.as_slice()[b] == mir.S_UNKNOWN && r.m.why.as_slice()[b] == q;
-}
-
 test fn range_loops() {
     let r = build_loops(SRC);
     debug.assert(same(&r, "r_range", X_R_RANGE), "a range: read once, a fresh value per iteration");

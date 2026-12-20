@@ -20,9 +20,7 @@ import prims.col;
 import prims.sort;
 import prims.test_util;
 import std.debug;
-import std.io;
 import std.mem;
-import std.time;
 import std.vec;
 
 const NONE: u32 = mir_set.NONE;
@@ -347,17 +345,8 @@ test fn mir_live_unknown_statement_kind() {
 pub struct Stats {
     pub bodies: u32,
     pub unknown: u32,
-    pub blocks: u64,
-    pub reached: u64,
-    pub locals: u64,
     pub tracked: u64,
     pub ins: u64,
-    pub outs: u64,
-    // the most locals live at one block entry, atoms of one body, rounds of one body
-    pub widest: u32,
-    pub atoms: u32,
-    pub rounds: u32,
-    pub visits: u64,
     pub bad_order: u32,
     pub bad_ref: u32,
     pub bad_use: u32,
@@ -365,16 +354,10 @@ pub struct Stats {
     pub bad_pred: u32,
     pub bad_eq: u32,
     pub bad_unreached: u32,
-    // per role (`mir.R_*`): locals live at a body's entry
-    pub entry_role: [u32; 9],
-    // per class of reached block count (1, 2-7, 8-63, 64 and more): bodies and the pass's time
-    pub n_class: [u32; 4],
-    pub ns_class: [u64; 4],
-    pub ns_max: u64,
 }
 
 pub fn stats() -> Stats {
-    return Stats.{ bodies: 0, unknown: 0, blocks: 0, reached: 0, locals: 0, tracked: 0, ins: 0, outs: 0, widest: 0, atoms: 0, rounds: 0, visits: 0, bad_order: 0, bad_ref: 0, bad_use: 0, bad_entry: 0, bad_pred: 0, bad_eq: 0, bad_unreached: 0, entry_role: [0u32; 9], n_class: [0u32; 4], ns_class: [0u64; 4], ns_max: 0 };
+    return Stats.{ bodies: 0, unknown: 0, tracked: 0, ins: 0, bad_order: 0, bad_ref: 0, bad_use: 0, bad_entry: 0, bad_pred: 0, bad_eq: 0, bad_unreached: 0 };
 }
 
 // The failed checks except the entry rule.
@@ -485,12 +468,10 @@ fn solves(xs: &[u32], u: &[u32], a: &[u32], d: &[u32]) -> bool {
 
 // The self-check of body b of m with tracked locals trk, added to st (seed: the shuffled order).
 pub fn check_body(m: &mir.Mir, b: usize, trk: &[u32], seed: u64, st: &mut Stats) {
-    let t0 = time.now_ns();
     let r = mir_live.live(m, b, trk);
-    let ns = time.now_ns() - t0;
     match r {
         Option.Some(lv) => {
-            check_live(m, b, trk, seed, st, &lv, ns);
+            check_live(m, b, trk, seed, st, &lv);
         }
         Option.None => {
             st.unknown = st.unknown + 1;
@@ -498,11 +479,11 @@ pub fn check_body(m: &mir.Mir, b: usize, trk: &[u32], seed: u64, st: &mut Stats)
     }
 }
 
-fn check_live(m: &mir.Mir, b: usize, trk: &[u32], seed: u64, st: &mut Stats, lv: &mir_live.Live, ns: u64) {
+fn check_live(m: &mir.Mir, b: usize, trk: &[u32], seed: u64, st: &mut Stats, lv: &mir_live.Live) {
     let c = mir_set.of_body(m, b);
     match mir_live.uses_of(m, b, trk) {
         Option.Some(u) => {
-            check_uses(m, b, trk, seed, st, lv, ns, &c, &u);
+            check_uses(m, b, trk, seed, st, lv, &c, &u);
         }
         Option.None => {
             st.bad_eq = st.bad_eq + 1;
@@ -510,26 +491,13 @@ fn check_live(m: &mir.Mir, b: usize, trk: &[u32], seed: u64, st: &mut Stats, lv:
     }
 }
 
-fn check_uses(m: &mir.Mir, b: usize, trk: &[u32], seed: u64, st: &mut Stats, lv: &mir_live.Live, ns: u64, c: &mir_set.Cfg, u: &mir_live.Uses) {
+fn check_uses(m: &mir.Mir, b: usize, trk: &[u32], seed: u64, st: &mut Stats, lv: &mir_live.Live, c: &mir_set.Cfg, u: &mir_live.Uses) {
     let nb = c.blocks();
-    let nr = c.order.len();
     st.bodies = st.bodies + 1;
-    st.blocks = st.blocks + nb as u64;
-    st.reached = st.reached + nr as u64;
-    st.locals = st.locals + trk.len() as u64;
     for l in 0..trk.len() {
         if trk[l] != NONE { st.tracked = st.tracked + 1; }
     }
     st.ins = st.ins + lv.ins.len() as u64;
-    st.outs = st.outs + lv.outs.len() as u64;
-    st.visits = st.visits + lv.visits as u64;
-    if lv.rounds > st.rounds { st.rounds = lv.rounds; }
-    let at = mir_set.atoms_of(m, b, trk);
-    if at.n > st.atoms { st.atoms = at.n; }
-    let cl = if nr <= 1 then 0usize else if nr < 8 then 1usize else if nr < 64 then 2usize else 3usize;
-    st.n_class[cl] = st.n_class[cl] + 1;
-    st.ns_class[cl] = st.ns_class[cl] + ns;
-    if ns > st.ns_max { st.ns_max = ns; }
     // the same tables in reverse postorder, postorder, and a shuffled order
     let fwd = mir_live.solve(c, u, c.order.as_slice());
     let mut sh = vec.Vec::<u32>.new();
@@ -548,7 +516,6 @@ fn check_uses(m: &mir.Mir, b: usize, trk: &[u32], seed: u64, st: &mut Stats, lv:
         let bx = x as% u32;
         let li = lv.ins.of(bx);
         let lo = lv.outs.of(bx);
-        if li.len() > st.widest as usize { st.widest = li.len() as% u32; }
         if !c.reached(bx) {
             if li.len() != 0 || lo.len() != 0 { st.bad_unreached = st.bad_unreached + 1; }
             continue;
@@ -572,7 +539,6 @@ fn check_uses(m: &mir.Mir, b: usize, trk: &[u32], seed: u64, st: &mut Stats, lv:
         if x == 0 {
             for i in 0..li.len() {
                 let role = m.l_role.as_slice()[l0 + li[i] as usize];
-                if (role as usize) < 9 { st.entry_role[role as usize] = st.entry_role[role as usize] + 1; }
                 if role != mir.R_PARAM && role != mir.R_CAPTURE && role != mir.R_ENV && role != mir.R_STATIC { st.bad_entry = st.bad_entry + 1; }
             }
         }
@@ -605,51 +571,6 @@ pub fn check_all(m: &mir.Mir, bk: &bkinds.BKinds, refs: &mut Stats, all: &mut St
         let every = col.iota(n);
         check_body(m, b, every.as_slice(), 23 + b as u64, all);
     }
-}
-
-// The counts of st on stderr, one line.
-pub fn print(name: &str, st: &Stats) {
-    let a = st.bodies;
-    let u = st.unknown;
-    let bl = st.blocks;
-    let re = st.reached;
-    let lc = st.locals;
-    let tr = st.tracked;
-    let i = st.ins;
-    let o = st.outs;
-    let w = st.widest;
-    let at = st.atoms;
-    let r = st.rounds;
-    let v = st.visits;
-    io.eprint(f"live {name}: bodies {a} unknown {u} blocks {bl} reached {re} locals {lc} tracked {tr} in-pairs {i} out-pairs {o} widest {w} atoms-max {at} rounds-max {r} visits {v}\n");
-    let b1 = st.bad_order;
-    let b2 = st.bad_ref;
-    let b3 = st.bad_use;
-    let b4 = st.bad_entry;
-    let b5 = st.bad_pred;
-    let b6 = st.bad_eq;
-    let b7 = st.bad_unreached;
-    io.eprint(f"live {name}: bad order {b1} reference {b2} use {b3} entry {b4} pred {b5} equation {b6} unreached {b7}\n");
-    let p = st.entry_role[0];
-    let cp = st.entry_role[1];
-    let bd = st.entry_role[2];
-    let tm = st.entry_role[3];
-    let ev = st.entry_role[4];
-    let jn = st.entry_role[5];
-    let sc = st.entry_role[6];
-    let rs = st.entry_role[7];
-    let an = st.entry_role[8];
-    io.eprint(f"live {name}: entry param {p} capture {cp} bind {bd} temp {tm} env {ev} join {jn} static {sc} result {rs} anon {an}\n");
-    let n0 = st.n_class[0];
-    let n1 = st.n_class[1];
-    let n2 = st.n_class[2];
-    let n3 = st.n_class[3];
-    let t0 = st.ns_class[0];
-    let t1 = st.ns_class[1];
-    let t2 = st.ns_class[2];
-    let t3 = st.ns_class[3];
-    let mx = st.ns_max;
-    io.eprint(f"live {name}: class 1 block {n0} bodies {t0} ns; 2-7 {n1} bodies {t1} ns; 8-63 {n2} bodies {t2} ns; 64+ {n3} bodies {t3} ns; slowest body {mx} ns\n");
 }
 
 const CORE: &str = "pub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\n";
