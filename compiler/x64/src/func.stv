@@ -14,6 +14,7 @@ import cg;
 import inst;
 import intrin;
 import lay;
+import ops;
 import regs;
 import be.blocks;
 import be.inplace;
@@ -424,15 +425,6 @@ fn is_hint_op(op: u16) -> bool {
     return op == tk.IR_T_MASK_DOT_TO_BITS;
 }
 
-// Whether the two operands of op may trade places.
-fn is_commutative(op: u16) -> bool {
-    if op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_MUL || op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_MUL_DOT_WRAP { return true; }
-    if op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR { return true; }
-    if op == tk.IR_T_VEC_DOT_ADD || op == tk.IR_T_VEC_DOT_MUL || op == tk.IR_T_VEC_DOT_ADD_DOT_WRAP || op == tk.IR_T_VEC_DOT_MUL_DOT_WRAP { return true; }
-    if op == tk.IR_T_VEC_DOT_AND || op == tk.IR_T_VEC_DOT_OR || op == tk.IR_T_VEC_DOT_XOR || op == tk.IR_T_VEC_DOT_EQ || op == tk.IR_T_VEC_DOT_NE { return true; }
-    return op == tk.IR_T_MASK_DOT_AND || op == tk.IR_T_MASK_DOT_OR || op == tk.IR_T_MASK_DOT_XOR;
-}
-
 fn compile_with(m: &model.Module, cx: &cg.Ctx, f: u32, release: bool) -> Result<Compiled, cg.Fault> {
     let mut g = cg.Cg.new(m, cx, f);
     let fi = f as usize;
@@ -815,8 +807,8 @@ impl cg.Cg {
     // no value holding R is live into the other target. R must be free to write at i: no other
     // value holds it in the block and the param is read no later than i, or its one holder in the
     // block is an operand of the result's type that i reads before writing its result (operand
-    // 0, either operand of a commutative op), whose last read is i, and that is live into no
-    // successor.
+    // 0, either operand of an int op `int_bin` commutes), whose last read is i, and that is live
+    // into no successor.
     fn edge_hint(&self, b: usize, i: u32) -> Option<cg.R> {
         let v = self.ins_res(i);
         if v == cg.NONE || (v as usize) >= self.uses.len() || self.uses[v as usize] != 1 { return Option.None; }
@@ -869,7 +861,11 @@ impl cg.Cg {
         let bi = (b as% u32) - self.blk_lo;
         if (bi as usize) >= self.an.own_out.len() || (self.an.own_out[bi as usize] & bit) != 0 { return Option.None; }
         let a = self.args(i);
-        let n: u32 = if is_commutative(op) then 2u32 else 1u32;
+        let gpr = match rp {
+            cg.R.G(_) => true,
+            _ => false,
+        };
+        let n: u32 = if gpr && ops.int_commutes(op) then 2u32 else 1u32;
         for k in 0..n {
             if k >= a.n { break; }
             let o = self.opnd(a.lo + k);

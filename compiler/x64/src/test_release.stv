@@ -1,9 +1,10 @@
-// Unit tests of x86-64 release code generation: callee-saved top-of-frame layout, realigned
-// saves, inline vs shared epilogues, loop rotation and early-use fallback, call save/drop and
-// argument parallel moves, move cycle breaking across register files, compare fusion, edge hints,
-// address and vector load folding, scalar VEX selection, register-exhaustion fallbacks, branches
-// threaded through a `bool` join, immediate vector shifts, 32-bit wrapping ops, in-place vector
-// accumulators, and mask registers saved across a call.
+// Unit tests of x86-64 release code generation: callee-saved top-of-frame layout, realigned saves,
+// inline vs shared epilogues, loop rotation and early-use fallback, call save/drop and argument
+// parallel moves, move cycle breaking across register files, compare fusion, edge hints,
+// commutative int ops computed in their dying operand, address and vector load folding, scalar VEX
+// selection, register-exhaustion fallbacks, branches threaded through a `bool` join, immediate
+// vector shifts, 32-bit wrapping ops, in-place vector accumulators, and mask registers saved across
+// a call.
 import abi;
 import asm;
 import cg;
@@ -1399,6 +1400,40 @@ test fn a_cbr_argument_takes_its_param_register_unless_the_other_target_reads_it
     let dead = rel_code(&ld, 0);
     let live = rel_code(&ld, 1);
     debug.assert(reg_moves(dead.as_slice()) < reg_moves(live.as_slice()), "the argument is computed in its param's register when the other target does not read it");
+}
+
+test fn a_join_argument_is_computed_in_the_register_of_its_dying_operand() {
+    // %2 and the join param %5 share a register (no block in common); b1 reads %2 last at the
+    // op making %5's argument: operand 0 of an add, operand 1 of an add (it commutes), operand 1
+    // of a sub (it does not: the result moves into %5's register).
+    let mut lines = vec.Vec::<&str>.new();
+    lines.push("type t0 int u 64");
+    lines.push("type t1 bool");
+    let b1 = ["  %3 = add.wrap t0 %2 5", "  %3 = add.wrap t0 5 %2", "  %3 = sub.wrap t0 5 %2"];
+    let names = ["fn @0 rel.add_op0(t0, t1) -> t0 {", "fn @1 rel.add_op1(t0, t1) -> t0 {", "fn @2 rel.sub_op1(t0, t1) -> t0 {"];
+    for k in 0..3usize {
+        lines.push(names[k]);
+        lines.push("b0(%0: t0, %1: t1):");
+        lines.push("  %2 = mul.wrap t0 %0 %0");
+        lines.push("  cbr %1 b1() b2()");
+        lines.push("b1():");
+        lines.push(b1[k]);
+        lines.push("  br b3(%3)");
+        lines.push("b2():");
+        lines.push("  %4 = xor t0 %2 9");
+        lines.push("  br b3(%4)");
+        lines.push("b3(%5: t0):");
+        lines.push("  %6 = mul.wrap t0 %5 %5");
+        lines.push("  ret %6");
+        lines.push("}");
+    }
+    let ld = load_rel("x86_64-linux-v2", "release opt", lines.as_slice());
+    let add0 = rel_code(&ld, 0);
+    let add1 = rel_code(&ld, 1);
+    let sub1 = rel_code(&ld, 2);
+    let n = reg_moves(add0.as_slice());
+    debug.assert(reg_moves(add1.as_slice()) == n, "an add computes in its operand 1's register when only that one dies");
+    debug.assert(reg_moves(sub1.as_slice()) == n + 1, "a sub computes elsewhere and moves its result into the join param's register");
 }
 
 test fn a_float_constant_loads_from_the_pool() {

@@ -95,9 +95,9 @@ fn const_elem(k: Option<arith.I128>, len: u64) -> Option<u64> {
     }
 }
 
-// The int ops whose operands may be swapped: CF and OF of `add`, and the product and OF of
+// The int ops whose operands `int_bin` may trade: CF and OF of `add`, and the product and OF of
 // `imul`, do not depend on the order, nor do the saturated results.
-fn commutes(op: u16) -> bool {
+pub fn int_commutes(op: u16) -> bool {
     return op == tk.IR_T_KW_ADD || op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_ADD_DOT_SAT || op == tk.IR_T_KW_MUL || op == tk.IR_T_MUL_DOT_WRAP || op == tk.IR_T_MUL_DOT_SAT || op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR;
 }
 
@@ -924,7 +924,7 @@ impl cg.Cg {
         }
         let mut a = a0;
         let mut b = b0;
-        if commutes(op) && self.swap_operands(a0, b0) {
+        if int_commutes(op) && self.swap_operands(a0, b0) {
             a = b0;
             b = a0;
         }
