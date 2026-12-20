@@ -1,41 +1,17 @@
 // Tests of GPU memory-space checks (`E1106`, `E1103`, `E0803` on safe `gpu.Shared` reads),
 // kernel parameter `Flat` checks (`E1407`), and constant block/shared limits (`E1109`).
 import build_cmd;
-import files;
 import fmt_cmd;
 import harness;
-import loops_cmd;
-import source;
+import test_build_cmd;
 import test_kit;
 import std.debug;
-import std.env;
-import std.io;
-import std.mem;
 import std.string;
-import std.time;
 
 fn run_src(src: &str, emit_ir: bool) -> build_cmd.BuildOut {
-    let std_p = test_kit.repo("std");
-    let rt_p = test_kit.repo("runtime");
-    let base = match env.var("TMPDIR") {
-        Option.Some(t) => t,
-        Option.None => string.String.from_str("/tmp"),
-    };
-    let bstr = base.as_str();
-    let ns = time.now_ns();
-    let dir = f"{bstr}/stave-gpu-space-{ns}";
-    let _ = io.create_dir_all(dir.as_str());
-    let path = f"{dir}/main.stv";
-    let _ = io.write_file(path.as_str(), mem.str_bytes(src));
     let mut cli = build_cmd.Cli.defaults(emit_ir);
     if emit_ir { cli.emit = true; }
-    cli.root = string.String.from_str(path.as_str());
-    let tgt = loops_cmd.target_of(cli.target.as_str()).unwrap();
-    let fl = files.discover(path.as_str(), std_p.as_str(), rt_p.as_str(), &tgt);
-    let set = source.read_all(&fl);
-    let _ = io.remove_file(path.as_str());
-    let _ = io.remove_dir(dir.as_str());
-    return build_cmd.execute_set(&cli, &fl, &set, &tgt);
+    return test_build_cmd.run_disk_cli(src, &mut cli);
 }
 
 pub fn check_src(src: &str) -> build_cmd.BuildOut {
