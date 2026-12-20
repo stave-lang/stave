@@ -119,6 +119,12 @@ pub fn builtin_op(tab: &types.Table, k: usize, t: u32) -> bool {
     return int;
 }
 
+// Whether a type of tag `tag` is Copy whatever its parts are: a scalar, vector, mask, or raw
+// pointer. The Copy rule adds fn types, `never`, and shared references.
+pub fn copy_by_form(tag: u8) -> bool {
+    return tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR || tag == types.TK_VECTOR || tag == types.TK_MASK || tag == types.TK_PTR;
+}
+
 fn is_scalar(tag: u8) -> bool {
     return tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR || tag == types.TK_STR;
 }
@@ -1121,7 +1127,7 @@ impl Traits {
         }
         let l_copy = self.lang.copy_tr;
         if tr == l_copy {
-            if tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR || tag == types.TK_PTR || tag == types.TK_FN || tag == types.TK_NEVER || tag == types.TK_VECTOR || tag == types.TK_MASK || (tag == types.TK_REF && a == 0) {
+            if copy_by_form(tag) || tag == types.TK_FN || tag == types.TK_NEVER || (tag == types.TK_REF && a == 0) {
                 self.clause(&empty);
             } else if tag == types.TK_ARRAY || tag == types.TK_RANGE {
                 let ts = [a];

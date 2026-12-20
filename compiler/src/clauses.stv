@@ -39,6 +39,7 @@ import tc_facts;
 import tc_chain;
 import tc_rows;
 import tc_traits;
+import traits;
 import unsafety;
 import ir.types;
 import ir.umap;
@@ -323,7 +324,7 @@ fn value_ok(tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ps: &mut Pass, cx: Cx, v: u
     if v == ERR || consteval.has_error(tab, v) { return OK; }
     let tag = tab.tag_of(v);
     if tag == types.TK_REF { return if mut_ref || tab.a_of(v) == 0 then OK else BAD; }
-    if tag == types.TK_NEVER || tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR || tag == types.TK_VECTOR || tag == types.TK_MASK || tag == types.TK_PTR { return OK; }
+    if tag == types.TK_NEVER || traits.copy_by_form(tag) { return OK; }
     if ps.copy_tr == NONE { return OPEN; }
     let cp = ps.copy_tr;
     return answer(tc, sg, ps, cx, v, cp);
