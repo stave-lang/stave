@@ -812,11 +812,33 @@ impl cg.Cg {
         return Result.Ok(x);
     }
 
-    // The value's register may be overwritten: this is its last use in the block, its home holds
-    // it or nothing outside the block reads it, and it owns no register across blocks.
+    // The value's register may be overwritten: this is its last use in the block, and its home
+    // holds it or nothing outside the block reads it. An owned register has one owner in the
+    // block, so it is dead after the owner's last use when no value holding it is live into a
+    // successor.
     pub fn takeable(&self, v: u32) -> bool {
         let vi = v as usize;
-        return self.last_use[vi] == self.pos && (self.in_home[vi] || !self.an.escapes[vi]) && !self.is_owned(v);
+        if self.last_use[vi] != self.pos { return false; }
+        match self.owned(v) {
+            Option.Some(r) => { return self.dead_out(r); }
+            Option.None => { return self.in_home[vi] || !self.an.escapes[vi]; }
+        }
+    }
+
+    // Release: no value holding owned register r is live into a successor of the block being
+    // compiled.
+    pub fn dead_out(&self, r: cg.R) -> bool {
+        if (self.cur_at as usize) >= self.an.rpo.len() { return false; }
+        let b = self.an.rpo[self.cur_at as usize] as usize;
+        return b < self.an.own_out.len() && (self.an.own_out[b] & rbit(r)) == 0;
+    }
+
+    // Gives operand v's register r, `takeable`, to the instruction as a temporary. An owned value
+    // keeps its binding: it is dead here, and the blocks that read it later find it in r.
+    fn take_reg(&mut self, v: u32, r: cg.R) {
+        if !self.is_owned(v) { self.vreg[v as usize] = Option.None; }
+        self.set_occ(r, cg.OCC_TEMP);
+        self.lock(r);
     }
 
     pub fn single_arg(&self, o: cg.Opnd) -> bool {
@@ -836,9 +858,7 @@ impl cg.Cg {
             match self.vreg_g(o.id) {
                 Option.Some(g) => {
                     if self.takeable(o.id) {
-                        self.vreg[o.id as usize] = Option.None;
-                        self.set_occ(cg.R.G(g), cg.OCC_TEMP);
-                        self.lock(cg.R.G(g));
+                        self.take_reg(o.id, cg.R.G(g));
                         return Result.Ok(g);
                     }
                 }
@@ -853,9 +873,7 @@ impl cg.Cg {
             match self.vreg_x(o.id) {
                 Option.Some(x) => {
                     if self.takeable(o.id) {
-                        self.vreg[o.id as usize] = Option.None;
-                        self.set_occ(cg.R.X(x), cg.OCC_TEMP);
-                        self.lock(cg.R.X(x));
+                        self.take_reg(o.id, cg.R.X(x));
                         return Result.Ok(x);
                     }
                 }
@@ -875,13 +893,10 @@ impl cg.Cg {
     // overwrite, one it only reads, and a result bound to the register that computed it.
     pub fn vec_take(&mut self, o: cg.Opnd) -> Result<asm.Xmm, cg.Fault> {
         let v = self.vec_value(o)?;
-        let vi = v as usize;
         match self.vreg_x(v) {
             Option.Some(x) => {
                 if self.takeable(v) && !self.locked(cg.R.X(x)) && self.single_arg(o) {
-                    self.vreg[vi] = Option.None;
-                    self.set_occ(cg.R.X(x), cg.OCC_TEMP);
-                    self.lock(cg.R.X(x));
+                    self.take_reg(v, cg.R.X(x));
                     return Result.Ok(x);
                 }
             }

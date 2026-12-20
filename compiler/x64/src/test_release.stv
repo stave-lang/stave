@@ -916,11 +916,15 @@ test fn vec_take_single_arg_edge_hint_cpuid_and_out_of_g_fallback() {
     }
     debug.assert(picked.num() != xa.num(), "vec_take allocates fresh register when operand appears twice in same instruction");
 
-    // Owned register is never overwritten by `take_g` even at its last block use.
+    // An owned register is not taken at its owner's last use in the block while a value holding
+    // it is live into a successor (`own_out` of block 0 names RBX).
     let mut go = cg.Cg.new(&ld.m, &cx, 1);
     go.rel = true;
     go.own.push(Option.Some(cg.R.G(asm.RBX)));
     go.own.push(Option.None);
+    for _ in 0..4usize {
+        go.an.own_out.push(regs.rbit(cg.R.G(asm.RBX)));
+    }
     go.vreg[0] = Option.Some(cg.R.G(asm.RBX));
     go.set_occ(cg.R.G(asm.RBX), 0);
     go.pos = 0;
@@ -932,6 +936,28 @@ test fn vec_take_single_arg_edge_hint_cpuid_and_out_of_g_fallback() {
         Result.Err(_) => { debug.assert(false, "take_g succeeds"); }
     }
     debug.assert(taken.num() != asm.RBX.num(), "take_g allocates fresh register instead of clobbering owned RBX");
+
+    // Dead out of the block, the owned register is taken in place and the owner keeps its binding
+    // for the blocks that read it later.
+    let mut gd = cg.Cg.new(&ld.m, &cx, 1);
+    gd.rel = true;
+    gd.own.push(Option.Some(cg.R.G(asm.RBX)));
+    gd.own.push(Option.None);
+    for _ in 0..4usize {
+        gd.an.own_out.push(0u64);
+    }
+    gd.vreg[0] = Option.Some(cg.R.G(asm.RBX));
+    gd.pos = 0;
+    gd.cur_inst = gd.m.blk_ins_lo.as_slice()[gd.blk_lo as usize];
+    gd.last_use[0] = 0;
+    let mut in_place = asm.RAX;
+    match gd.take_g(cg.Opnd.{ kind: model.O_VALUE, id: 0 }) {
+        Result.Ok(g0) => { in_place = g0; }
+        Result.Err(_) => { debug.assert(false, "take_g succeeds"); }
+    }
+    debug.assert(in_place.num() == asm.RBX.num() && gd.vreg[0].is_some(), "take_g computes in a dead owned register");
+    gd.last_use[0] = 1;
+    debug.assert(!gd.takeable(0), "an owned value read later in the block is not takeable");
 
     // `end_inst` preserves an owned operand even when `last_use` equals `pos`.
     go.last_use[0] = 0;

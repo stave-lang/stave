@@ -13,7 +13,9 @@
 //    their kind that no value taken before holds in one of their blocks, else none (the value
 //    stays in memory). Two values share a register only if they have no block in common, so
 //    inside one block a register assigned here has one owner, and a back end may write a value's
-//    register anywhere in the defining block before the definition. A value that is not live in
+//    register anywhere in the defining block before the definition, and anywhere in a block after
+//    the value's last read there when no value holding the register is live into a successor of
+//    the block (`Assignment.live_in`). A value that is not live in
 //    a block holds nothing there: the outer value of a loop that an inner loop carries under
 //    another name, or a value read again only on an error path emitted at the end, leaves its
 //    register to others in between. No value gives up a register it took.
