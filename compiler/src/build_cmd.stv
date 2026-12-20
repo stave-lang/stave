@@ -10,6 +10,7 @@ import build_summary;
 import callgraph;
 import callrules;
 import captures;
+import cg_drops;
 import cg_ext;
 import cg_sizes;
 import checker_diags;
@@ -1083,15 +1084,18 @@ fn lower_and_emit(
             if cli.release { module.mode = model.MODE_RELEASE; }
             canon.canon(&mut module);
         }
-        let txt = dump_lir.lir_txt(&module, &lo);
-        let (why, msg) = if part then partial_refusal(&lo, true) else (lw.U_ERROR, ir_build.verify_why(txt.as_slice()));
+        // printed and read back only for the `lir` dump; else the verifier runs on the module, as
+        // `promote_and_opt` does for a build
+        let want_txt = cli.wants(D_LIR);
+        let txt = if want_txt then dump_lir.lir_txt(&module, &lo) else vec.Vec::<u8>.new();
+        let (why, msg) = if part then partial_refusal(&lo, true) else if want_txt then (lw.U_ERROR, ir_build.verify_why(txt.as_slice())) else (lw.U_ERROR, cg_drops.verify_msg(&mut module));
         if msg.len() > 0 {
             *lir_state = lw.S_REFUSED;
             *lir_stage = string.String.from_str(if part then lw.why_stage(why) else lw.VERIFY_STAGE);
             *lir_msg = msg;
             return;
         }
-        if cli.wants(D_LIR) { *lir_out = Option.Some(txt); }
+        if want_txt { *lir_out = Option.Some(txt); }
         return;
     }
     if part {
