@@ -1,0 +1,207 @@
+// Unit tests of scalar division by a constant (`ops.div_seq`): the steps against `ir.arith`
+// for 8-, 16-, 32-, and 64-bit types, signed and unsigned: every divisor and dividend of 8 bits,
+// every dividend of 16 bits, edge, near-multiple, and random dividends of 32 and 64 bits; and
+// the immediates of the steps the encoder takes.
+import ops;
+import ir.arith;
+import ir.generated.ir_text_terminals as tk;
+import std.debug;
+import std.io;
+import std.vec;
+
+// xorshift64* (the state is never 0).
+fn next_rng(s: &mut u64) -> u64 {
+    let mut x = *s;
+    x = x ^ (x >> 12);
+    x = x ^ (x << 25);
+    x = x ^ (x >> 27);
+    *s = x;
+    return x *% 0x2545_f491_4f6c_dd1d;
+}
+
+fn same(got: Result<u64, u8>, want: Result<u64, u8>) -> bool {
+    match want {
+        Result.Ok(w) => {
+            match got {
+                Result.Ok(g) => { return g == w; }
+                Result.Err(_) => { return false; }
+            }
+        }
+        Result.Err(e) => {
+            match got {
+                Result.Ok(_) => { return false; }
+                Result.Err(g) => { return g == e; }
+            }
+        }
+    }
+}
+
+// Shift counts below 64, and the result in a register the steps write.
+fn well_formed(seq: &ops.DSeq) -> bool {
+    let st = seq.steps.as_slice();
+    for i in 0..st.len() {
+        let p = st[i];
+        if (p.op == ops.DS_SHR || p.op == ops.DS_SAR) && (p.k < 0 || p.k > 63) { return false; }
+        if (p.op == ops.DS_GE || p.op == ops.DS_REMGE) && p.d == p.s { return false; }
+        if p.d == ops.DR_X { return false; }
+    }
+    return seq.res != ops.DR_X && seq.res != ops.DR_T;
+}
+
+// Checks `x / d` and `x % d` for every dividend of xs (normalized first); d is normalized bits.
+fn check(t: arith.IntTy, d: u64, xs: &[u64]) {
+    let qs = ops.div_seq(t, d as% i64, false);
+    let rs = ops.div_seq(t, d as% i64, true);
+    debug.assert(well_formed(&qs) && well_formed(&rs), "division steps are well formed");
+    for i in 0..xs.len() {
+        let x = t.norm(xs[i]);
+        let q_ok = same(ops.run_div(&qs, x), arith.int_binary(tk.IR_T_KW_DIV, t, x, d));
+        let r_ok = same(ops.run_div(&rs, x), arith.int_binary(tk.IR_T_KW_REM, t, x, d));
+        if !q_ok || !r_ok {
+            let bits = t.bits;
+            let sg = t.signed;
+            io.print(f"division by a constant: bits {bits} signed {sg} d {d} x {x}\n");
+        }
+        debug.assert(q_ok, "division steps give the quotient of ir.arith");
+        debug.assert(r_ok, "division steps give the remainder of ir.arith");
+    }
+}
+
+// The divisors: 1 to `small`, powers of two and their negations, near-powers (every `step`-th
+// exponent), the type's MIN and MAX, and some odd constants, normalized to t (zero dropped).
+fn divisors(t: arith.IntTy, small: u64, step: u64) -> vec.Vec<u64> {
+    let mut c = vec.Vec::<u64>.new();
+    for d in 1..(small + 1) {
+        c.push(d);
+    }
+    let extra: [u64; 10] = [641, 0xcd9, 1000, 3333, 6700417, 10_000_000, 0x7fff_ffff, 0x8000_0001, 0xffff_fffb, 0x8000_0000_0000_0001];
+    for i in 0..10usize {
+        c.push(extra[i]);
+    }
+    for k in 1..64u64 {
+        let p = 1u64 << k;
+        c.push(p);
+        c.push(0u64 -% p);
+        if k % step == 0 {
+            c.push(p - 1);
+            c.push(p + 1);
+            c.push(0u64 -% (p - 1));
+            c.push(0u64 -% (p + 1));
+        }
+    }
+    c.push(0xffff_ffff_ffff_ffff);
+    c.push(t.min().lo);
+    c.push(t.max().lo);
+    c.push(t.max().lo -% 1);
+    let mut out = vec.Vec::<u64>.new();
+    let cs = c.as_slice();
+    for i in 0..cs.len() {
+        let d = t.norm(cs[i]);
+        if d == 0 { continue; }
+        let mut dup = false;
+        let os = out.as_slice();
+        for j in 0..os.len() {
+            if os[j] == d {
+                dup = true;
+                break;
+            }
+        }
+        if !dup { out.push(d); }
+    }
+    return out;
+}
+
+fn all_values(bits: u64) -> vec.Vec<u64> {
+    let mut xs = vec.Vec::<u64>.new();
+    for x in 0..(1u64 << bits) {
+        xs.push(x);
+    }
+    return xs;
+}
+
+test fn div_const_8_every_divisor_and_dividend() {
+    let xs = all_values(8);
+    for sg in 0..2u32 {
+        let t = arith.IntTy.new(8, sg == 1);
+        for d in 1..256u64 {
+            check(t, t.norm(d), xs.as_slice());
+        }
+    }
+}
+
+test fn div_const_16_every_dividend() {
+    let xs = all_values(16);
+    for sg in 0..2u32 {
+        let t = arith.IntTy.new(16, sg == 1);
+        let ds = divisors(t, 16, 4);
+        let dl = ds.as_slice();
+        for i in 0..dl.len() {
+            check(t, dl[i], xs.as_slice());
+        }
+    }
+}
+
+test fn div_const_32_64_edges_and_random() {
+    let mut seed: u64 = 0x5eed_d1f0;
+    let widths: [u8; 2] = [32, 64];
+    for wi in 0..2usize {
+        for sg in 0..2u32 {
+            let t = arith.IntTy.new(widths[wi], sg == 1);
+            let ds = divisors(t, 100, 1);
+            let dl = ds.as_slice();
+            let mut base = vec.Vec::<u64>.new();
+            let edges: [u64; 4] = [0, 1, 2, 3];
+            for i in 0..4usize {
+                base.push(edges[i]);
+                base.push(0u64 -% edges[i]);
+                base.push(t.min().lo +% edges[i]);
+                base.push(t.max().lo -% edges[i]);
+            }
+            for i in 0..2000usize {
+                let r = next_rng(&mut seed);
+                base.push(r);
+                // small magnitudes, where most quotients are 0 or 1
+                base.push(r >> (r & 63));
+            }
+            for i in 0..dl.len() {
+                let d = dl[i];
+                let mut xs = vec.Vec::<u64>.new();
+                xs.extend_from_slice(base.as_slice());
+                // around multiples of d, where a quotient off by one shows
+                for m in 1..4u64 {
+                    let p = d *% m;
+                    xs.push(p);
+                    xs.push(p -% 1);
+                    xs.push(p +% 1);
+                    xs.push(0u64 -% p);
+                    xs.push(0u64 -% (p -% 1));
+                }
+                let r = next_rng(&mut seed);
+                xs.push(d *% (r >> 40));
+                xs.push((d *% (r >> 40)) -% 1);
+                check(t, d, xs.as_slice());
+            }
+        }
+    }
+}
+
+test fn div_const_steps_avoid_div() {
+    // u64 `/ 10`: a high product and a shift
+    let t = arith.IntTy.new(64, false);
+    let q = ops.div_seq(t, 10, false);
+    let st = q.steps.as_slice();
+    debug.assert(st.len() == 3 && st[1].op == ops.DS_MULHI && st[2].op == ops.DS_SHR, "u64 / 10 is mul and shr");
+    // u32 `/ 2`: one shift of a copy
+    let h = ops.div_seq(arith.IntTy.new(32, false), 2, false);
+    let hs = h.steps.as_slice();
+    debug.assert(hs.len() == 2 && hs[0].op == ops.DS_MOV && hs[1].op == ops.DS_SHR && hs[1].k == 1, "u32 / 2 is a shift");
+    // i32 `/ 7`: one 64-bit product, no `rax` / `rdx`
+    let s = ops.div_seq(arith.IntTy.new(32, true), 7, false);
+    let ss = s.steps.as_slice();
+    for i in 0..ss.len() {
+        debug.assert(ss[i].op != ops.DS_MULHI, "i32 / 7 multiplies in one 64-bit register");
+    }
+    // i64 `/ -1` traps for MIN, `% -1` too
+    let n = ops.div_seq(arith.IntTy.new(64, true), -1, true);
+    debug.assert(n.steps.as_slice()[0].op == ops.DS_TRAPEQ, "i64 % -1 checks MIN");
+}

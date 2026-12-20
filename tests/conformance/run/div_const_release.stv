@@ -1,0 +1,249 @@
+//~ ARGS --release
+//~ STDOUT div_const.stdout
+// The release build of `div_const`.
+// Division and remainder by constants in every int type, signed and unsigned: powers of two,
+// small and large odd divisors, -1, MIN, and MAX, over edge and pseudo-random dividends. Each
+// line folds the quotients and remainders of one type; a few single results follow.
+import std.io;
+
+const MIN_I8: i8 = -128i8;
+const MIN_I16: i16 = -32768i16;
+const MIN_I32: i32 = -2147483648i32;
+const MIN_I64: i64 = -9223372036854775808i64;
+
+fn mix(h: u64, v: u64) -> u64 {
+    return (h ^ v) *% 0x100_0000_01b3;
+}
+
+fn fold_u8(x: u8) -> u64 {
+    let mut h: u64 = 0;
+    h = mix(mix(h, (x / 1u8) as% u64), (x % 1u8) as% u64);
+    h = mix(mix(h, (x / 2u8) as% u64), (x % 2u8) as% u64);
+    h = mix(mix(h, (x / 3u8) as% u64), (x % 3u8) as% u64);
+    h = mix(mix(h, (x / 7u8) as% u64), (x % 7u8) as% u64);
+    h = mix(mix(h, (x / 10u8) as% u64), (x % 10u8) as% u64);
+    h = mix(mix(h, (x / 5u8) as% u64), (x % 5u8) as% u64);
+    h = mix(mix(h, (x / 6u8) as% u64), (x % 6u8) as% u64);
+    h = mix(mix(h, (x / 9u8) as% u64), (x % 9u8) as% u64);
+    h = mix(mix(h, (x / 100u8) as% u64), (x % 100u8) as% u64);
+    h = mix(mix(h, (x / 128u8) as% u64), (x % 128u8) as% u64);
+    h = mix(mix(h, (x / 254u8) as% u64), (x % 254u8) as% u64);
+    h = mix(mix(h, (x / 255u8) as% u64), (x % 255u8) as% u64);
+    return h;
+}
+
+fn fold_i8(x: i8) -> u64 {
+    let mut h: u64 = 0;
+    h = mix(mix(h, (x / 1i8) as% u64), (x % 1i8) as% u64);
+    h = mix(mix(h, (x / 2i8) as% u64), (x % 2i8) as% u64);
+    h = mix(mix(h, (x / 3i8) as% u64), (x % 3i8) as% u64);
+    h = mix(mix(h, (x / 7i8) as% u64), (x % 7i8) as% u64);
+    h = mix(mix(h, (x / 10i8) as% u64), (x % 10i8) as% u64);
+    h = mix(mix(h, (x / 100i8) as% u64), (x % 100i8) as% u64);
+    h = mix(mix(h, (x / 127i8) as% u64), (x % 127i8) as% u64);
+    h = mix(mix(h, (x / 64i8) as% u64), (x % 64i8) as% u64);
+    if x != MIN_I8 {
+        h = mix(mix(h, (x / -1i8) as% u64), (x % -1i8) as% u64);
+    }
+    h = mix(mix(h, (x / -2i8) as% u64), (x % -2i8) as% u64);
+    h = mix(mix(h, (x / -3i8) as% u64), (x % -3i8) as% u64);
+    h = mix(mix(h, (x / -7i8) as% u64), (x % -7i8) as% u64);
+    h = mix(mix(h, (x / -64i8) as% u64), (x % -64i8) as% u64);
+    h = mix(mix(h, (x / -100i8) as% u64), (x % -100i8) as% u64);
+    h = mix(mix(h, (x / -128i8) as% u64), (x % -128i8) as% u64);
+    return h;
+}
+
+fn fold_u16(x: u16) -> u64 {
+    let mut h: u64 = 0;
+    h = mix(mix(h, (x / 1u16) as% u64), (x % 1u16) as% u64);
+    h = mix(mix(h, (x / 2u16) as% u64), (x % 2u16) as% u64);
+    h = mix(mix(h, (x / 3u16) as% u64), (x % 3u16) as% u64);
+    h = mix(mix(h, (x / 7u16) as% u64), (x % 7u16) as% u64);
+    h = mix(mix(h, (x / 10u16) as% u64), (x % 10u16) as% u64);
+    h = mix(mix(h, (x / 641u16) as% u64), (x % 641u16) as% u64);
+    h = mix(mix(h, (x / 3289u16) as% u64), (x % 3289u16) as% u64);
+    h = mix(mix(h, (x / 1024u16) as% u64), (x % 1024u16) as% u64);
+    h = mix(mix(h, (x / 60000u16) as% u64), (x % 60000u16) as% u64);
+    h = mix(mix(h, (x / 65534u16) as% u64), (x % 65534u16) as% u64);
+    h = mix(mix(h, (x / 65535u16) as% u64), (x % 65535u16) as% u64);
+    return h;
+}
+
+fn fold_i16(x: i16) -> u64 {
+    let mut h: u64 = 0;
+    h = mix(mix(h, (x / 1i16) as% u64), (x % 1i16) as% u64);
+    h = mix(mix(h, (x / 2i16) as% u64), (x % 2i16) as% u64);
+    h = mix(mix(h, (x / 3i16) as% u64), (x % 3i16) as% u64);
+    h = mix(mix(h, (x / 7i16) as% u64), (x % 7i16) as% u64);
+    h = mix(mix(h, (x / 10i16) as% u64), (x % 10i16) as% u64);
+    h = mix(mix(h, (x / 641i16) as% u64), (x % 641i16) as% u64);
+    h = mix(mix(h, (x / 3289i16) as% u64), (x % 3289i16) as% u64);
+    h = mix(mix(h, (x / 1024i16) as% u64), (x % 1024i16) as% u64);
+    h = mix(mix(h, (x / 32767i16) as% u64), (x % 32767i16) as% u64);
+    if x != MIN_I16 {
+        h = mix(mix(h, (x / -1i16) as% u64), (x % -1i16) as% u64);
+    }
+    h = mix(mix(h, (x / -2i16) as% u64), (x % -2i16) as% u64);
+    h = mix(mix(h, (x / -3i16) as% u64), (x % -3i16) as% u64);
+    h = mix(mix(h, (x / -7i16) as% u64), (x % -7i16) as% u64);
+    h = mix(mix(h, (x / -641i16) as% u64), (x % -641i16) as% u64);
+    h = mix(mix(h, (x / -1024i16) as% u64), (x % -1024i16) as% u64);
+    h = mix(mix(h, (x / -32768i16) as% u64), (x % -32768i16) as% u64);
+    return h;
+}
+
+fn fold_u32(x: u32) -> u64 {
+    let mut h: u64 = 0;
+    h = mix(mix(h, (x / 1u32) as% u64), (x % 1u32) as% u64);
+    h = mix(mix(h, (x / 2u32) as% u64), (x % 2u32) as% u64);
+    h = mix(mix(h, (x / 3u32) as% u64), (x % 3u32) as% u64);
+    h = mix(mix(h, (x / 7u32) as% u64), (x % 7u32) as% u64);
+    h = mix(mix(h, (x / 10u32) as% u64), (x % 10u32) as% u64);
+    h = mix(mix(h, (x / 641u32) as% u64), (x % 641u32) as% u64);
+    h = mix(mix(h, (x / 3289u32) as% u64), (x % 3289u32) as% u64);
+    h = mix(mix(h, (x / 1048576u32) as% u64), (x % 1048576u32) as% u64);
+    h = mix(mix(h, (x / 2147483649u32) as% u64), (x % 2147483649u32) as% u64);
+    h = mix(mix(h, (x / 3000000000u32) as% u64), (x % 3000000000u32) as% u64);
+    h = mix(mix(h, (x / 4294967294u32) as% u64), (x % 4294967294u32) as% u64);
+    h = mix(mix(h, (x / 4294967295u32) as% u64), (x % 4294967295u32) as% u64);
+    return h;
+}
+
+fn fold_i32(x: i32) -> u64 {
+    let mut h: u64 = 0;
+    h = mix(mix(h, (x / 1i32) as% u64), (x % 1i32) as% u64);
+    h = mix(mix(h, (x / 2i32) as% u64), (x % 2i32) as% u64);
+    h = mix(mix(h, (x / 3i32) as% u64), (x % 3i32) as% u64);
+    h = mix(mix(h, (x / 7i32) as% u64), (x % 7i32) as% u64);
+    h = mix(mix(h, (x / 10i32) as% u64), (x % 10i32) as% u64);
+    h = mix(mix(h, (x / 641i32) as% u64), (x % 641i32) as% u64);
+    h = mix(mix(h, (x / 3289i32) as% u64), (x % 3289i32) as% u64);
+    h = mix(mix(h, (x / 65536i32) as% u64), (x % 65536i32) as% u64);
+    h = mix(mix(h, (x / 1000000007i32) as% u64), (x % 1000000007i32) as% u64);
+    h = mix(mix(h, (x / 2147483647i32) as% u64), (x % 2147483647i32) as% u64);
+    if x != MIN_I32 {
+        h = mix(mix(h, (x / -1i32) as% u64), (x % -1i32) as% u64);
+    }
+    h = mix(mix(h, (x / -2i32) as% u64), (x % -2i32) as% u64);
+    h = mix(mix(h, (x / -3i32) as% u64), (x % -3i32) as% u64);
+    h = mix(mix(h, (x / -7i32) as% u64), (x % -7i32) as% u64);
+    h = mix(mix(h, (x / -641i32) as% u64), (x % -641i32) as% u64);
+    h = mix(mix(h, (x / -65536i32) as% u64), (x % -65536i32) as% u64);
+    h = mix(mix(h, (x / -2147483648i32) as% u64), (x % -2147483648i32) as% u64);
+    return h;
+}
+
+fn fold_u64(x: u64) -> u64 {
+    let mut h: u64 = 0;
+    h = mix(mix(h, (x / 1u64) as% u64), (x % 1u64) as% u64);
+    h = mix(mix(h, (x / 2u64) as% u64), (x % 2u64) as% u64);
+    h = mix(mix(h, (x / 3u64) as% u64), (x % 3u64) as% u64);
+    h = mix(mix(h, (x / 7u64) as% u64), (x % 7u64) as% u64);
+    h = mix(mix(h, (x / 10u64) as% u64), (x % 10u64) as% u64);
+    h = mix(mix(h, (x / 641u64) as% u64), (x % 641u64) as% u64);
+    h = mix(mix(h, (x / 3289u64) as% u64), (x % 3289u64) as% u64);
+    h = mix(mix(h, (x / 1099511627776u64) as% u64), (x % 1099511627776u64) as% u64);
+    h = mix(mix(h, (x / 1000000000000000000u64) as% u64), (x % 1000000000000000000u64) as% u64);
+    h = mix(mix(h, (x / 9223372036854775808u64) as% u64), (x % 9223372036854775808u64) as% u64);
+    h = mix(mix(h, (x / 9223372036854775809u64) as% u64), (x % 9223372036854775809u64) as% u64);
+    h = mix(mix(h, (x / 18446744073709551614u64) as% u64), (x % 18446744073709551614u64) as% u64);
+    h = mix(mix(h, (x / 18446744073709551615u64) as% u64), (x % 18446744073709551615u64) as% u64);
+    return h;
+}
+
+fn fold_i64(x: i64) -> u64 {
+    let mut h: u64 = 0;
+    h = mix(mix(h, (x / 1i64) as% u64), (x % 1i64) as% u64);
+    h = mix(mix(h, (x / 2i64) as% u64), (x % 2i64) as% u64);
+    h = mix(mix(h, (x / 3i64) as% u64), (x % 3i64) as% u64);
+    h = mix(mix(h, (x / 7i64) as% u64), (x % 7i64) as% u64);
+    h = mix(mix(h, (x / 10i64) as% u64), (x % 10i64) as% u64);
+    h = mix(mix(h, (x / 641i64) as% u64), (x % 641i64) as% u64);
+    h = mix(mix(h, (x / 3289i64) as% u64), (x % 3289i64) as% u64);
+    h = mix(mix(h, (x / 1099511627776i64) as% u64), (x % 1099511627776i64) as% u64);
+    h = mix(mix(h, (x / 1000000000000000009i64) as% u64), (x % 1000000000000000009i64) as% u64);
+    h = mix(mix(h, (x / 9223372036854775807i64) as% u64), (x % 9223372036854775807i64) as% u64);
+    if x != MIN_I64 {
+        h = mix(mix(h, (x / -1i64) as% u64), (x % -1i64) as% u64);
+    }
+    h = mix(mix(h, (x / -2i64) as% u64), (x % -2i64) as% u64);
+    h = mix(mix(h, (x / -3i64) as% u64), (x % -3i64) as% u64);
+    h = mix(mix(h, (x / -7i64) as% u64), (x % -7i64) as% u64);
+    h = mix(mix(h, (x / -641i64) as% u64), (x % -641i64) as% u64);
+    h = mix(mix(h, (x / -1099511627776i64) as% u64), (x % -1099511627776i64) as% u64);
+    h = mix(mix(h, (x / -9223372036854775808i64) as% u64), (x % -9223372036854775808i64) as% u64);
+    return h;
+}
+
+fn main() -> i32 {
+    let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+    let edges: [u64; 12] = [0, 1, 2, 3, 100, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_fff9, 0x7f, 0x80, 0x7fff, 0x8000, 0x7fff_ffff];
+    let mut xs: [u64; 268] = [0; 268];
+    for i in 0..12usize {
+        xs[i] = edges[i];
+    }
+    xs[12] = 0x8000_0000;
+    xs[13] = 0xffff_ffff;
+    xs[14] = 0x7fff_ffff_ffff_ffff;
+    xs[15] = 0x8000_0000_0000_0000;
+    for i in 16..268usize {
+        seed = seed *% 6364136223846793005 +% 1442695040888963407;
+        xs[i] = seed >> (seed & 63);
+        if (i & 1) == 0 { xs[i] = seed; }
+    }
+    let mut h_u8: u64 = 0;
+    let mut h_i8: u64 = 0;
+    let mut h_u16: u64 = 0;
+    let mut h_i16: u64 = 0;
+    let mut h_u32: u64 = 0;
+    let mut h_i32: u64 = 0;
+    let mut h_u64: u64 = 0;
+    let mut h_i64: u64 = 0;
+    for i in 0..268usize {
+        h_u8 = mix(h_u8, fold_u8(xs[i] as% u8));
+    }
+    io.print(f"u8 {h_u8}\n");
+    for i in 0..268usize {
+        h_i8 = mix(h_i8, fold_i8((xs[i] as% u8) as% i8));
+    }
+    io.print(f"i8 {h_i8}\n");
+    for i in 0..268usize {
+        h_u16 = mix(h_u16, fold_u16(xs[i] as% u16));
+    }
+    io.print(f"u16 {h_u16}\n");
+    for i in 0..268usize {
+        h_i16 = mix(h_i16, fold_i16((xs[i] as% u16) as% i16));
+    }
+    io.print(f"i16 {h_i16}\n");
+    for i in 0..268usize {
+        h_u32 = mix(h_u32, fold_u32(xs[i] as% u32));
+    }
+    io.print(f"u32 {h_u32}\n");
+    for i in 0..268usize {
+        h_i32 = mix(h_i32, fold_i32((xs[i] as% u32) as% i32));
+    }
+    io.print(f"i32 {h_i32}\n");
+    for i in 0..268usize {
+        h_u64 = mix(h_u64, fold_u64(xs[i]));
+    }
+    io.print(f"u64 {h_u64}\n");
+    for i in 0..268usize {
+        h_i64 = mix(h_i64, fold_i64((xs[i] as% u64) as% i64));
+    }
+    io.print(f"i64 {h_i64}\n");
+    let a: i32 = -7;
+    let b: i64 = -9223372036854775807;
+    let c: u64 = 18446744073709551615;
+    let e: u8 = 200;
+    let qa = a / 2;
+    let ra = a % 2;
+    let qb = b / -2;
+    let rb = b % 1000;
+    let qc = c / 10;
+    let rc = c % 7;
+    let qe = e / 3;
+    let re = e % 7;
+    io.print(f"{qa} {ra} {qb} {rb} {qc} {rc} {qe} {re}\n");
+    return 0;
+}

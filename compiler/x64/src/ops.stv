@@ -14,6 +14,7 @@ import inst;
 import lay;
 import vex;
 import vex_ops;
+import be.divmagic;
 import be.layout;
 import be.opfam as be_opfam;
 import ir.arith;
@@ -125,6 +126,237 @@ enum AddrForm {
 }
 
 impl Copy for AddrForm {}
+
+// The registers of a division by a constant: the dividend (only read), the result, a scratch,
+// and `rax` / `rdx` of the one-operand multiply; `DR_NONE` marks an operand a step has not.
+pub const DR_X: u8 = 0;
+pub const DR_Q: u8 = 1;
+pub const DR_T: u8 = 2;
+pub const DR_A: u8 = 3;
+pub const DR_D: u8 = 4;
+pub const DR_NONE: u8 = 255;
+
+// The steps of a division by a constant, on 64-bit registers; `k` is an immediate of any size.
+// `d = s`
+pub const DS_MOV: u8 = 0;
+// `d = k`
+pub const DS_MOVI: u8 = 1;
+// `d = d >> k`, logical
+pub const DS_SHR: u8 = 2;
+// `d = d >> k`, arithmetic
+pub const DS_SAR: u8 = 3;
+// `d = d & k`
+pub const DS_ANDI: u8 = 4;
+// `d = d + s`
+pub const DS_ADD: u8 = 5;
+// `d = d - s`
+pub const DS_SUB: u8 = 6;
+// `d = -d`
+pub const DS_NEG: u8 = 7;
+// `d = s * k`, the low 64 bits
+pub const DS_IMULI: u8 = 8;
+// `rdx` = the high 64 bits of `rax * s`, unsigned (`k` 0) or signed (`k` 1); `rax` is lost
+pub const DS_MULHI: u8 = 9;
+// `d = 1` if `s >= k` unsigned, else 0 (`d` is not `s`)
+pub const DS_GE: u8 = 10;
+// `d = s - k` if `s >= k` unsigned, else `s` (`d` is not `s`)
+pub const DS_REMGE: u8 = 11;
+// traps `Overflow` if `s == k`
+pub const DS_TRAPEQ: u8 = 12;
+
+pub struct DStep {
+    pub op: u8,
+    pub d: u8,
+    pub s: u8,
+    pub k: i64,
+}
+
+impl Copy for DStep {}
+
+// A division by a constant: its steps and the register of the result.
+pub struct DSeq {
+    pub steps: vec.Vec<DStep>,
+    pub res: u8,
+}
+
+fn dstep(out: &mut vec.Vec<DStep>, op: u8, d: u8, s: u8, k: i64) {
+    out.push(DStep.{ op: op, d: d, s: s, k: k });
+}
+
+// `x / d`, or `x % d` with `rem`, for a constant divisor d (its normalized bits, not 0) of the
+// int type t (8, 16, 32, or 64 bits), on the normalized 64-bit image of x, by the plan of
+// `be.divmagic`: for 64-bit lanes, or for narrower types for 32-bit lanes, whose multiplier
+// and dividend have an exact 64-bit product (the high half is a shift of it). The quotient is
+// normalized as it is exact; a remainder is `x - q * d`. A signed divisor of -1 traps
+// `Overflow` for MIN, in `div` and `rem` alike.
+pub fn div_seq(t: arith.IntTy, d: i64, rem: bool) -> DSeq {
+    let mut s = vec.Vec::<DStep>.new();
+    let n = t.bits as u32;
+    let wide = n == 64;
+    let prec = if t.signed then n - 1 else n;
+    let plan = divmagic.div_plan(d, if wide then 64u32 else 32u32, prec, t.signed);
+    let mut res = DR_Q;
+    match plan {
+        divmagic.DivPlan.Copy.{ neg } => {
+            if neg { dstep(&mut s, DS_TRAPEQ, DR_NONE, DR_X, int_min(t)); }
+            if rem {
+                dstep(&mut s, DS_MOVI, DR_Q, DR_NONE, 0);
+            } else {
+                dstep(&mut s, DS_MOV, DR_Q, DR_X, 0);
+                if neg { dstep(&mut s, DS_NEG, DR_Q, DR_NONE, 0); }
+            }
+            return DSeq.{ steps: s, res: DR_Q };
+        }
+        divmagic.DivPlan.Shr(k) => {
+            dstep(&mut s, DS_MOV, DR_Q, DR_X, 0);
+            if rem {
+                dstep(&mut s, DS_ANDI, DR_Q, DR_NONE, ((1u64 << (k as u64)) - 1) as% i64);
+            } else {
+                dstep(&mut s, DS_SHR, DR_Q, DR_NONE, k as i64);
+            }
+            return DSeq.{ steps: s, res: DR_Q };
+        }
+        divmagic.DivPlan.Ge(dv) => {
+            dstep(&mut s, if rem then DS_REMGE else DS_GE, DR_Q, DR_X, dv as% i64);
+            return DSeq.{ steps: s, res: DR_Q };
+        }
+        divmagic.DivPlan.Mul.{ m, s: sh } => {
+            if wide {
+                dstep(&mut s, DS_MOVI, DR_A, DR_NONE, m as% i64);
+                dstep(&mut s, DS_MULHI, DR_NONE, DR_X, 0);
+                if sh > 0 { dstep(&mut s, DS_SHR, DR_D, DR_NONE, sh as i64); }
+                res = DR_D;
+            } else {
+                dstep(&mut s, DS_IMULI, DR_Q, DR_X, m as% i64);
+                dstep(&mut s, DS_SHR, DR_Q, DR_NONE, (32 + sh) as i64);
+            }
+        }
+        divmagic.DivPlan.MulAdd.{ m, s: sh } => {
+            if wide {
+                // `(h + ((x - h) >> 1)) >> sh`: the sum `h + x` may not fit
+                dstep(&mut s, DS_MOVI, DR_A, DR_NONE, m as% i64);
+                dstep(&mut s, DS_MULHI, DR_NONE, DR_X, 0);
+                dstep(&mut s, DS_MOV, DR_Q, DR_X, 0);
+                dstep(&mut s, DS_SUB, DR_Q, DR_D, 0);
+                dstep(&mut s, DS_SHR, DR_Q, DR_NONE, 1);
+                dstep(&mut s, DS_ADD, DR_Q, DR_D, 0);
+                if sh > 0 { dstep(&mut s, DS_SHR, DR_Q, DR_NONE, sh as i64); }
+            } else if n < 32 {
+                // the full multiplier `2^32 + m` times x below 2^16 fits 64 bits
+                dstep(&mut s, DS_IMULI, DR_Q, DR_X, ((1u64 << 32) + m) as% i64);
+                dstep(&mut s, DS_SHR, DR_Q, DR_NONE, (33 + sh) as i64);
+            } else {
+                // `(h + x) >> (sh + 1)`, with `h + x` below 2^33
+                dstep(&mut s, DS_IMULI, DR_Q, DR_X, m as% i64);
+                dstep(&mut s, DS_SHR, DR_Q, DR_NONE, 32);
+                dstep(&mut s, DS_ADD, DR_Q, DR_X, 0);
+                dstep(&mut s, DS_SHR, DR_Q, DR_NONE, (sh + 1) as i64);
+            }
+        }
+        divmagic.DivPlan.Pow.{ l, neg } => {
+            // a negative x gains `2^l - 1` (the sign, shifted down), so the shift rounds toward
+            // zero; the remainder is x less that sum rounded down to a multiple of `2^l`
+            let r = if rem then DR_T else DR_Q;
+            dstep(&mut s, DS_MOV, r, DR_X, 0);
+            if l > 1 { dstep(&mut s, DS_SAR, r, DR_NONE, 63); }
+            dstep(&mut s, DS_SHR, r, DR_NONE, (64 - l) as i64);
+            dstep(&mut s, DS_ADD, r, DR_X, 0);
+            if rem {
+                dstep(&mut s, DS_ANDI, DR_T, DR_NONE, (0u64 -% (1u64 << (l as u64))) as% i64);
+                dstep(&mut s, DS_MOV, DR_Q, DR_X, 0);
+                dstep(&mut s, DS_SUB, DR_Q, DR_T, 0);
+            } else {
+                dstep(&mut s, DS_SAR, DR_Q, DR_NONE, l as i64);
+                if neg { dstep(&mut s, DS_NEG, DR_Q, DR_NONE, 0); }
+            }
+            return DSeq.{ steps: s, res: DR_Q };
+        }
+        divmagic.DivPlan.SMul.{ m, s: sh, add, neg } => {
+            if wide {
+                dstep(&mut s, DS_MOVI, DR_A, DR_NONE, m);
+                dstep(&mut s, DS_MULHI, DR_NONE, DR_X, 1);
+                if add { dstep(&mut s, DS_ADD, DR_D, DR_X, 0); }
+                if sh > 0 { dstep(&mut s, DS_SAR, DR_D, DR_NONE, sh as i64); }
+                dstep(&mut s, DS_MOV, DR_Q, DR_X, 0);
+                dstep(&mut s, DS_SHR, DR_Q, DR_NONE, 63);
+                dstep(&mut s, DS_ADD, DR_Q, DR_D, 0);
+            } else {
+                // `h + x` of the 32-bit plan is the high half of x times `2^32 + m`, below 2^32
+                let mm = if add then m +% 0x1_0000_0000 else m;
+                dstep(&mut s, DS_IMULI, DR_Q, DR_X, mm);
+                dstep(&mut s, DS_SAR, DR_Q, DR_NONE, (32 + sh) as i64);
+                dstep(&mut s, DS_MOV, DR_T, DR_X, 0);
+                dstep(&mut s, DS_SHR, DR_T, DR_NONE, 63);
+                dstep(&mut s, DS_ADD, DR_Q, DR_T, 0);
+            }
+            // a negative x gains 1; a negative divisor negates the quotient
+            if neg { dstep(&mut s, DS_NEG, DR_Q, DR_NONE, 0); }
+        }
+    }
+    if rem {
+        dstep(&mut s, DS_IMULI, res, res, 0i64 -% d);
+        dstep(&mut s, DS_ADD, res, DR_X, 0);
+    }
+    return DSeq.{ steps: s, res: res };
+}
+
+// The value `div_seq` steps leave for the dividend x (its normalized 64-bit image), or the
+// trap kind of `ir.arith`.
+pub fn run_div(seq: &DSeq, x: u64) -> Result<u64, u8> {
+    let mut r: [u64; 5] = [0; 5];
+    r[DR_X as usize] = x;
+    let st = seq.steps.as_slice();
+    for i in 0..st.len() {
+        let p = st[i];
+        let di = p.d as usize;
+        let k = p.k as% u64;
+        let sv = if p.s == DR_NONE then 0u64 else r[p.s as usize];
+        if p.op == DS_MOV {
+            r[di] = sv;
+        } else if p.op == DS_MOVI {
+            r[di] = k;
+        } else if p.op == DS_SHR {
+            r[di] = r[di] >> k;
+        } else if p.op == DS_SAR {
+            r[di] = ((r[di] as% i64) >> (k as% i64)) as% u64;
+        } else if p.op == DS_ANDI {
+            r[di] = r[di] & k;
+        } else if p.op == DS_ADD {
+            r[di] = r[di] +% sv;
+        } else if p.op == DS_SUB {
+            r[di] = r[di] -% sv;
+        } else if p.op == DS_NEG {
+            r[di] = 0u64 -% r[di];
+        } else if p.op == DS_IMULI {
+            r[di] = sv *% k;
+        } else if p.op == DS_MULHI {
+            let a = r[DR_A as usize];
+            let (hi, lo) = a.mul_wide(sv);
+            let mut h = hi;
+            if k == 1 {
+                if (a >> 63) == 1 { h = h -% sv; }
+                if (sv >> 63) == 1 { h = h -% a; }
+            }
+            r[DR_D as usize] = h;
+            r[DR_A as usize] = lo;
+        } else if p.op == DS_GE {
+            r[di] = if sv >= k then 1u64 else 0u64;
+        } else if p.op == DS_REMGE {
+            r[di] = if sv >= k then sv -% k else sv;
+        } else if p.op == DS_TRAPEQ {
+            if sv == k { return Result.Err(arith.E_OVERFLOW); }
+        }
+    }
+    return Result.Ok(r[seq.res as usize]);
+}
+
+fn dreg(r: u8, x: asm.Gpr, q: asm.Gpr) -> asm.Gpr {
+    if r == DR_X { return x; }
+    if r == DR_Q { return q; }
+    if r == DR_T { return cg.S0; }
+    if r == DR_A { return asm.RAX; }
+    return asm.RDX;
+}
 
 impl cg.Cg {
     // ---- helpers
@@ -670,6 +902,13 @@ impl cg.Cg {
             let r = self.alloc_g()?;
             return self.bind_g(v, r);
         }
+        let std_width = t.bits == 8 || t.bits == 16 || t.bits == 32 || t.bits == 64;
+        match bc {
+            Option.Some(c) => {
+                if std_width { return self.div_const(op, t, t.norm(c.lo) as% i64, a, v); }
+            }
+            Option.None => {}
+        }
         self.reserve_g(asm.RAX)?;
         self.reserve_g(asm.RDX)?;
         let br = self.read_g(b)?;
@@ -694,15 +933,126 @@ impl cg.Cg {
             self.jtrap(asm.Cond.E, cg.PK_OVERFLOW)?;
             cg.ck(self.a.bind(ok))?;
         }
-        self.a.mov_rr(asm.Size.Q, asm.RAX, ar);
+        // types of 32 bits or fewer divide their low doublewords (`MIN / -1` has trapped): an
+        // unsigned result is zero-extended, a signed one sign-extended from 32 bits
+        let s = if t.bits <= 32 then asm.Size.D else asm.Size.Q;
+        self.a.mov_rr(s, asm.RAX, ar);
         if t.signed {
-            self.a.cqo();
-            cg.ck(self.a.unary(inst.UnaryOp.Idiv, asm.Size.Q, asm.Rm.R(br)))?;
+            if t.bits <= 32 { self.a.cdq(); } else { self.a.cqo(); }
+            cg.ck(self.a.unary(inst.UnaryOp.Idiv, s, asm.Rm.R(br)))?;
         } else {
             self.a.alu_rr(inst.AluOp.Xor, asm.Size.D, asm.RDX, asm.RDX);
-            cg.ck(self.a.unary(inst.UnaryOp.Div, asm.Size.Q, asm.Rm.R(br)))?;
+            cg.ck(self.a.unary(inst.UnaryOp.Div, s, asm.Rm.R(br)))?;
         }
-        return self.bind_g(v, if op == tk.IR_T_KW_DIV then asm.RAX else asm.RDX);
+        let r = if op == tk.IR_T_KW_DIV then asm.RAX else asm.RDX;
+        if t.signed && t.bits <= 32 { cg.ck(self.a.movsx(asm.Size.Q, r, asm.Size.D, asm.Rm.R(r)))?; }
+        return self.bind_g(v, r);
+    }
+
+    // `div rem` by the constant d (normalized bits, not 0) on ints of 8, 16, 32, or 64 bits:
+    // the steps of `div_seq`. When the dividend is read only by the first step, a copy into the
+    // result, the result takes its register.
+    fn div_const(&mut self, op: u16, t: arith.IntTy, d: i64, a: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        let seq = div_seq(t, d, op == tk.IR_T_KW_REM);
+        let st = seq.steps.as_slice();
+        let mut mul = false;
+        let mut x_late = false;
+        let mut uses_q = seq.res == DR_Q;
+        for i in 0..st.len() {
+            if st[i].op == DS_MULHI { mul = true; }
+            if i > 0 && st[i].s == DR_X { x_late = true; }
+            if st[i].d == DR_Q { uses_q = true; }
+        }
+        if mul {
+            self.reserve_g(asm.RAX)?;
+            self.reserve_g(asm.RDX)?;
+        }
+        let mut first: usize = 0;
+        let mut x = asm.RAX;
+        let mut q = asm.RAX;
+        if st.len() > 0 && st[0].op == DS_MOV && st[0].d == DR_Q && st[0].s == DR_X && !x_late {
+            q = self.take_g(a)?;
+            first = 1;
+        } else {
+            x = self.read_g(a)?;
+            if uses_q { q = self.alloc_g()?; }
+        }
+        for i in first..st.len() {
+            self.div_step(st[i], x, q)?;
+        }
+        return self.bind_g(v, dreg(seq.res, x, q));
+    }
+
+    fn div_step(&mut self, p: DStep, x: asm.Gpr, q: asm.Gpr) -> Result<(), cg.Fault> {
+        let w = asm.Size.Q;
+        let d = dreg(p.d, x, q);
+        let s = dreg(p.s, x, q);
+        let k = p.k;
+        if p.op == DS_MOV {
+            if d.num() != s.num() { self.a.mov_rr(w, d, s); }
+        } else if p.op == DS_MOVI {
+            if k == 0 {
+                self.a.alu_rr(inst.AluOp.Xor, asm.Size.D, d, d);
+            } else {
+                cg.ck(self.a.mov_ri(w, d, k))?;
+            }
+        } else if p.op == DS_SHR || p.op == DS_SAR {
+            cg.ck(self.a.shift_ri(if p.op == DS_SHR then inst.ShiftOp.Shr else inst.ShiftOp.Sar, w, asm.Rm.R(d), k as% u8))?;
+        } else if p.op == DS_ANDI {
+            if fits_i32(k) {
+                cg.ck(self.a.alu_ri(inst.AluOp.And, w, d, k))?;
+            } else if k == 0xffff_ffff {
+                self.a.mov_rr(asm.Size.D, d, d);
+            } else {
+                cg.ck(self.a.mov_ri(w, cg.S1, k))?;
+                self.a.alu_rr(inst.AluOp.And, w, d, cg.S1);
+            }
+        } else if p.op == DS_ADD || p.op == DS_SUB {
+            self.a.alu_rr(if p.op == DS_ADD then inst.AluOp.Add else inst.AluOp.Sub, w, d, s);
+        } else if p.op == DS_NEG {
+            cg.ck(self.a.unary(inst.UnaryOp.Neg, w, asm.Rm.R(d)))?;
+        } else if p.op == DS_IMULI {
+            if k == 3 || k == 5 || k == 9 {
+                let sc = if k == 3 then asm.Scale.S2 else if k == 5 then asm.Scale.S4 else asm.Scale.S8;
+                cg.ck(self.a.lea(w, d, asm.Mem.index(s, s, sc, 0)))?;
+            } else if fits_i32(k) {
+                cg.ck(self.a.imul_rri(w, d, asm.Rm.R(s), k))?;
+            } else if d.num() != s.num() {
+                cg.ck(self.a.mov_ri(w, d, k))?;
+                cg.ck(self.a.imul_rr(w, d, asm.Rm.R(s)))?;
+            } else {
+                cg.ck(self.a.mov_ri(w, cg.S1, k))?;
+                cg.ck(self.a.imul_rr(w, d, asm.Rm.R(cg.S1)))?;
+            }
+        } else if p.op == DS_MULHI {
+            cg.ck(self.a.unary(if k == 0 then inst.UnaryOp.Mul else inst.UnaryOp.Imul, w, asm.Rm.R(s)))?;
+        } else if p.op == DS_GE || p.op == DS_REMGE || p.op == DS_TRAPEQ {
+            let imm = fits_i32(k);
+            if !imm { cg.ck(self.a.mov_ri(w, cg.S1, k))?; }
+            if p.op == DS_GE { self.a.alu_rr(inst.AluOp.Xor, asm.Size.D, d, d); }
+            if p.op == DS_REMGE {
+                self.a.mov_rr(w, d, s);
+                if imm {
+                    cg.ck(self.a.alu_ri(inst.AluOp.Sub, w, d, k))?;
+                } else {
+                    self.a.alu_rr(inst.AluOp.Sub, w, d, cg.S1);
+                }
+                return cg.ck(self.a.cmov(asm.Cond.B, w, d, asm.Rm.R(s)));
+            }
+            if imm {
+                cg.ck(self.a.alu_ri(inst.AluOp.Cmp, w, s, k))?;
+            } else {
+                self.a.alu_rr(inst.AluOp.Cmp, w, s, cg.S1);
+            }
+            if p.op == DS_GE {
+                self.a.setcc(asm.Cond.Ae, d);
+            } else {
+                self.jtrap(asm.Cond.E, cg.PK_OVERFLOW)?;
+            }
+        } else {
+            return Result.Err(cg.bad("internal: unknown division step"));
+        }
+        return Result.Ok(());
     }
 
     pub fn int_neg(&mut self, t: arith.IntTy, a: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
