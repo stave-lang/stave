@@ -45,6 +45,20 @@ const ID_ZONES: u8 = 64; // `x op ones` and `ones op x` are ones
 const ID_OPS: [u16; 19] = [term.IR_T_KW_ADD, term.IR_T_ADD_DOT_WRAP, term.IR_T_ADD_DOT_SAT, term.IR_T_KW_SUB, term.IR_T_SUB_DOT_WRAP, term.IR_T_SUB_DOT_SAT, term.IR_T_KW_OR, term.IR_T_KW_XOR, term.IR_T_KW_SHL, term.IR_T_KW_SHR, term.IR_T_SHL_DOT_WRAP, term.IR_T_KW_ROTL, term.IR_T_KW_ROTR, term.IR_T_KW_MUL, term.IR_T_MUL_DOT_WRAP, term.IR_T_MUL_DOT_SAT, term.IR_T_KW_DIV, term.IR_T_KW_AND, term.IR_T_KW_SELECT];
 const ID_FLAGS: [u8; 19] = [ID_R0 | ID_L0, ID_R0 | ID_L0, ID_R0 | ID_L0, ID_R0, ID_R0, ID_R0, ID_R0 | ID_L0 | ID_ZONES, ID_R0 | ID_L0, ID_R0, ID_R0, ID_R0, ID_R0, ID_R0, ID_1 | ID_Z0, ID_1 | ID_Z0, ID_1 | ID_Z0, ID_R1, ID_ONES | ID_Z0, 0];
 
+// The compare that is false exactly when compare `op` is true: `eq ne` on any operands, `lt ge`
+// and `le gt` on operands that are no floats (a float compare with a NaN operand is false both
+// ways but for `ne`); 0: none.
+fn inverse(op: u16, float: bool) -> u16 {
+    if op == term.IR_T_KW_EQ { return term.IR_T_KW_NE; }
+    if op == term.IR_T_KW_NE { return term.IR_T_KW_EQ; }
+    if float { return 0; }
+    if op == term.IR_T_KW_LT { return term.IR_T_KW_GE; }
+    if op == term.IR_T_KW_GE { return term.IR_T_KW_LT; }
+    if op == term.IR_T_KW_LE { return term.IR_T_KW_GT; }
+    if op == term.IR_T_KW_GT { return term.IR_T_KW_LE; }
+    return 0;
+}
+
 fn id_flags(op: u16) -> u8 {
     for k in 0..ID_OPS.len() {
         if ID_OPS[k] == op { return ID_FLAGS[k]; }
@@ -615,6 +629,84 @@ impl Body {
             changed = true;
         }
         if changed { self.rewrite_all(); }
+        let inv = self.invert_compares(&*m);
+        return changed || inv;
+    }
+
+    // Counts, per value, the reads among operand rows lo .. lo + n.
+    fn count_reads(&self, lo: usize, n: usize, uses: &mut [u32]) {
+        for x in lo..lo + n {
+            let v = self.oi.as_slice()[x] as usize;
+            if self.ok.as_slice()[x] == model.O_VALUE && v < uses.len() { uses[v] = uses[v] + 1; }
+        }
+    }
+
+    // Per value, its reads by the live instructions and the terminators of the live blocks.
+    fn use_counts(&self) -> vec.Vec<u32> {
+        let mut uses = col.filled(self.rk.len(), 0u32);
+        for b in 0..self.live.len() {
+            if !self.live.as_slice()[b] { continue; }
+            let lo = self.l_lo.as_slice()[b] as usize;
+            for j in lo..lo + self.l_n.as_slice()[b] as usize {
+                let i = self.il.as_slice()[j] as usize;
+                if self.i_live.as_slice()[i] { self.count_reads(self.i_lo.as_slice()[i] as usize, self.i_n.as_slice()[i] as usize, uses.as_mut_slice()); }
+            }
+            let top = self.top.as_slice()[b];
+            if top != NONE { self.count_reads(top as usize, 1, uses.as_mut_slice()); }
+            let glo = self.g_lo.as_slice()[b] as usize;
+            for g in glo..glo + self.g_n.as_slice()[b] as usize {
+                self.count_reads(self.t_lo.as_slice()[g] as usize, self.t_n.as_slice()[g] as usize, uses.as_mut_slice());
+            }
+        }
+        return uses;
+    }
+
+    // Whether operand row x is a float: a float constant, or a value of a float type.
+    fn is_float(&self, m: &model.Module, x: usize) -> bool {
+        let k = self.ok.as_slice()[x];
+        let i = self.oi.as_slice()[x] as usize;
+        if k == model.O_CONST { return self.ck.as_slice()[i] != model.C_INT; }
+        return k == model.O_VALUE && vtypes.classify(m, m.val_ty.as_slice()[self.vlo + i]).k == vtypes.K_FLOAT;
+    }
+
+    // C2 negated compares, after the folds: a `not` of the result of a live compare that nothing
+    // else reads goes, the compare becomes its inverse, and the not's uses read the compare.
+    fn invert_compares(&mut self, m: &model.Module) -> bool {
+        let uses = self.use_counts();
+        let mut def = col.filled(self.rk.len(), NONE);
+        for b in 0..self.live.len() {
+            if !self.live.as_slice()[b] { continue; }
+            let lo = self.l_lo.as_slice()[b] as usize;
+            for j in lo..lo + self.l_n.as_slice()[b] as usize {
+                let i = self.il.as_slice()[j] as usize;
+                let r = self.i_res.as_slice()[i];
+                if self.i_live.as_slice()[i] && r != NONE { def.as_mut_slice()[r as usize] = i as% u32; }
+            }
+        }
+        let mut changed = false;
+        for b in 0..self.live.len() {
+            if !self.live.as_slice()[b] { continue; }
+            let lo = self.l_lo.as_slice()[b] as usize;
+            for j in lo..lo + self.l_n.as_slice()[b] as usize {
+                let i = self.il.as_slice()[j] as usize;
+                let x = self.i_lo.as_slice()[i] as usize;
+                let r = self.i_res.as_slice()[i];
+                if !self.i_live.as_slice()[i] || self.i_op.as_slice()[i] != term.IR_T_KW_NOT || self.i_n.as_slice()[i] != 1 || r == NONE || self.ok.as_slice()[x] != model.O_VALUE { continue; }
+                let v = self.oi.as_slice()[x];
+                let d = def.as_slice()[v as usize];
+                if d == NONE || uses.as_slice()[v as usize] != 1 { continue; }
+                let d = d as usize;
+                let dlo = self.i_lo.as_slice()[d] as usize;
+                if !vtypes.is_compare(self.i_op.as_slice()[d]) || self.i_n.as_slice()[d] != 2 { continue; }
+                let inv = inverse(self.i_op.as_slice()[d], self.is_float(m, dlo) || self.is_float(m, dlo + 1));
+                if inv == 0 { continue; }
+                self.i_op.as_mut_slice()[d] = inv;
+                self.i_live.as_mut_slice()[i] = false;
+                self.replace(r, model.O_VALUE, v);
+                changed = true;
+            }
+        }
+        if changed { self.rewrite_all(); }
         return changed;
     }
 
@@ -645,16 +737,46 @@ impl Body {
         return true;
     }
 
+    // Swaps target rows g and h.
+    fn swap_targets(&mut self, g: usize, h: usize) {
+        self.t_blk.swap(g, h);
+        self.t_lo.swap(g, h);
+        self.t_n.swap(g, h);
+        self.t_case.swap(g, h);
+    }
+
     // C3: a `cbr` on an int constant, a `switch` on one, and a `cbr` with two equal targets become
-    // a `br`; the target keeps its arguments.
+    // a `br`; the target keeps its arguments. A `cbr` on the result of a live `not x` tests x with
+    // its targets swapped.
     fn fold_branches(&mut self, m: &model.Module) -> bool {
         let mut changed = false;
+        let mut nots = col.filled(self.rk.len(), NONE);
+        for i in 0..self.i_res.len() {
+            let r = self.i_res.as_slice()[i];
+            if r != NONE && self.i_live.as_slice()[i] && self.i_op.as_slice()[i] == term.IR_T_KW_NOT && self.i_n.as_slice()[i] == 1 { nots.as_mut_slice()[r as usize] = i as% u32; }
+        }
         for b in 0..self.live.len() {
             if !self.live.as_slice()[b] { continue; }
             let k = self.tk.as_slice()[b];
             let glo = self.g_lo.as_slice()[b] as usize;
             let gn = self.g_n.as_slice()[b] as usize;
             let top = self.top.as_slice()[b];
+            if k == model.TM_CBR && gn == 2 && top != NONE {
+                let t = top as usize;
+                // a chain of nots is acyclic (each operand is defined before its use); one longer
+                // than the values is cut there
+                let mut steps: usize = 0;
+                while self.ok.as_slice()[t] == model.O_VALUE && nots.as_slice()[self.oi.as_slice()[t] as usize] != NONE && steps <= nots.len() {
+                    steps = steps + 1;
+                    let n = nots.as_slice()[self.oi.as_slice()[t] as usize] as usize;
+                    let x = self.i_lo.as_slice()[n] as usize;
+                    let (rk, ri) = self.resolve(self.ok.as_slice()[x], self.oi.as_slice()[x]);
+                    self.ok.as_mut_slice()[t] = rk;
+                    self.oi.as_mut_slice()[t] = ri;
+                    self.swap_targets(glo, glo + 1);
+                    changed = true;
+                }
+            }
             let mut to = NONE;
             if k == model.TM_CBR && gn == 2 && top != NONE {
                 let (c, hi, lo) = self.int_const(m, top as usize);

@@ -61,3 +61,13 @@
 (div x (const 1))            => x
 (and x (const 0))            => (const 0)
 (select c x x)               => x
+
+# C2 negated compares and the C3 swap (opt-passes.md C2, C3); `lt le gt ge` only on operands
+# that are no floats (a NaN makes `lt` and `ge` both false).
+(not (eq a b))               => (ne a b)
+(not (ne a b))               => (eq a b)
+(not (lt a b))               => (ge a b)
+(not (le a b))               => (gt a b)
+(not (gt a b))               => (le a b)
+(not (ge a b))               => (lt a b)
+(cbr (not c) t f)            => (cbr c f t)

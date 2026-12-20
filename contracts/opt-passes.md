@@ -277,9 +277,9 @@ body; fns are independent. Every block of the body is reachable at the start of 
 reachability, C4 restores it).
 
 **C0. Rounds.** One clean-up round is C1, C1b, C2, C3, C4, C5, C6 in this order, each run to its own
-normal form or fixpoint. Rounds repeat until a round changes nothing. Every change lowers
-`edges + blocks + instructions + block params + cbr and switch terminators` and none raises it,
-so the loop ends. [N: iterating a function to its fixpoint is a function.]
+normal form or fixpoint. Rounds repeat until a round changes nothing. Every change lowers, in
+lexicographic order, `(cbr and switch terminators, edges + blocks + instructions + block params,
+cbr terminators whose condition is a not's result)` and none raises it, so the loop ends. [N: iterating a function to its fixpoint is a function.]
 
 **C1. Single-edge params.** Every block other than `b0` with exactly one incoming edge loses its
 params: each is replaced everywhere by that edge's argument at its position, and the edge's
@@ -364,11 +364,22 @@ set of folded instructions is the least set closed under "every operand is a con
 folded result, or a row above names the op and its operands"; the order of folds cannot change
 it, and an instruction that several rules fold gets one value.]
 
+*Negated compares.* Then, on the body the folds left: a `not x` whose `x` is the result of a
+compare `eq ne lt le gt ge` that no other operand reads (an instruction's, a terminator's, or an
+edge argument's, counted over the live blocks) is deleted, the compare's op becomes its inverse,
+and every use of the `not`'s result reads `x`. The inverse of `eq` is `ne` and of `ne` is `eq` on
+any operands; of `lt` `ge`, `ge` `lt`, `le` `gt`, `gt` `le` when neither operand is a float (a
+float constant, or a value of a float type): with a NaN operand `lt` and `ge` are both false, so
+`not (a < b)` is not `a >= b`, and the IR has no unordered compare. [N: pointwise; each compare
+has one reader.]
+
 **C3. Branch folding.** `cbr k T F` with an int constant `k` becomes `br T` when `k = 1`, `br F`
 when `k = 0`. `switch k ..` with an int constant `k` becomes `br` of the first case whose value is
 `k`, else of the default. `cbr c X(a1..) X(b1..)` whose two targets name one block with the same
-operands, position by position, becomes `br X(a1..)`. Targets keep their arguments. [N:
-pointwise; a `br` is not rewritten again.]
+operands, position by position, becomes `br X(a1..)`. Targets keep their arguments. Before
+those, a `cbr c T F` whose `c` is the result of a `not x` becomes `cbr x F T`, again while its
+condition is a `not`'s result. [N: pointwise; a `br` is not rewritten again, and a chain of
+`not`s ends at a value no `not` defines.]
 
 **C4. Unreachable blocks.** Blocks not reachable from `b0` are deleted with their instructions and
 edges; the others keep their order. A reachable block uses no value of a deleted one: a
@@ -1607,6 +1618,78 @@ changes nothing. After `C*`:
 fn @0 m.g(t0) -> t0 {
 b0(%0: t0):
   ret %0
+}
+```
+
+### 10.13 Negated compares and branches (C2, C3)
+
+`t0` is `int u 64`, `t1` `float 64`, `t2` `bool`. In `f` the `le` has one reader, the `not`: C2
+makes it `gt` and the `cbr` reads it. In `g` the `lt` has two readers, so its `not` stays for C3,
+which makes the `cbr` test `%2` with its targets swapped; C6 then deletes the `not`. In `h` the
+float `lt` keeps its `not`; the float `eq` becomes `ne`.
+
+```
+fn @0 m.f(t0, t0) -> t0 {
+b0(%0: t0, %1: t0):
+  %2 = le t2 %0 %1
+  %3 = not t2 %2
+  cbr %3 b1() b2()
+b1():
+  ret 1
+b2():
+  ret 2
+}
+fn @1 m.g(t0, t0) -> t0 {
+b0(%0: t0, %1: t0):
+  %2 = lt t2 %0 %1
+  %3 = not t2 %2
+  %4 = select t0 %2 5 6
+  cbr %3 b1() b2()
+b1():
+  ret %4
+b2():
+  ret 2
+}
+fn @2 m.h(t1, t1) -> t2 {
+b0(%0: t1, %1: t1):
+  %2 = lt t2 %0 %1
+  %3 = not t2 %2
+  %4 = eq t2 %0 %1
+  %5 = not t2 %4
+  %6 = and t2 %3 %5
+  ret %6
+}
+```
+
+After `C*` (one round changes each body):
+
+```
+fn @0 m.f(t0, t0) -> t0 {
+b0(%0: t0, %1: t0):
+  %2 = gt t2 %0 %1
+  cbr %2 b1() b2()
+b1():
+  ret 1
+b2():
+  ret 2
+}
+fn @1 m.g(t0, t0) -> t0 {
+b0(%0: t0, %1: t0):
+  %2 = lt t2 %0 %1
+  %3 = select t0 %2 5 6
+  cbr %2 b2() b1()
+b1():
+  ret %3
+b2():
+  ret 2
+}
+fn @2 m.h(t1, t1) -> t2 {
+b0(%0: t1, %1: t1):
+  %2 = lt t2 %0 %1
+  %3 = not t2 %2
+  %4 = ne t2 %0 %1
+  %5 = and t2 %3 %4
+  ret %5
 }
 ```
 
