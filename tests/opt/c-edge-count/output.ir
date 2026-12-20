@@ -6,12 +6,7 @@ b0(%0: t0):
   switch %0 0:b1(%0) _:b1(5)
 b1(%1: t0):
   %2 = eq t1 %1 0
-  cbr %2 b2() b3()
-b2():
-  br b4(%1)
-b3():
-  %3 = add.wrap t0 %1 1
-  br b4(%3)
-b4(%4: t0):
+  %3 = select t0 %2 0 1
+  %4 = add.wrap t0 %1 %3
   ret %4
 }
