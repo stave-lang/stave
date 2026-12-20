@@ -35,27 +35,35 @@ fn col_of(xs: &[u32]) -> vec.Vec<u32> {
     return v;
 }
 
-// `Uses.range` searches the rows of one item: the rows a search of the whole key column finds,
-// for items with rows, without, and past the last one.
+// `Uses.range` reads the rows of one item at a key node: the rows a search of the whole key
+// column finds, for items with rows (indexed by node, or searched when their nodes are sparse),
+// without, and past the last one.
 test fn use_ranges_by_item() {
-    let items = [0u32, 0, 0, 2, 2, 5, 5, 5, 5];
-    let nodes = [1u32, 1, 4, 0, 3, 2, 2, 2, 9];
-    let offs = [3u32, 8, 2, 1, 6, 0, 4, 7, 5];
+    let items = [0u32, 0, 0, 2, 2, 5, 5, 5, 5, 6, 6];
+    let nodes = [1u32, 1, 4, 0, 3, 2, 2, 2, 9, 5, 100000];
+    let offs = [3u32, 8, 2, 1, 6, 0, 4, 7, 5, 9, 10];
     let mut tag = vec.Vec::<u8>.new();
     for _ in 0..items.len() { tag.push(0); }
     let r = resolve.Names.{ item: col_of(&items), node: col_of(&nodes), off: col_of(&offs), tag: tag, target: col_of(&nodes), unres: vec.Vec::<u64>.new(), lost: vec.Vec::<u64>.new() };
     let u = consteval.Uses.new(&r);
-    for i in 0..8u32 {
-        for n in 0..11u32 {
+    let far = [99999u32, 100000, 100001, 0xffff_fffe, NONE];
+    for i in 0..9u32 {
+        for n in 0..16u32 {
             let k = search.pair(i, n);
             let (lo, hi) = u.range(i, n);
             debug.assert(lo == search.lower_bound(u.key.as_slice(), k) && hi == search.upper_bound(u.key.as_slice(), k), "the rows at (item, node)");
         }
+        for j in 0..far.len() {
+            let k = search.pair(i, far[j]);
+            let (lo, hi) = u.range(i, far[j]);
+            debug.assert(lo == search.lower_bound(u.key.as_slice(), k) && hi == search.upper_bound(u.key.as_slice(), k), "the rows at a far node");
+        }
     }
+    debug.assert(u.node_at.as_slice()[6] == u.node_at.as_slice()[7] && u.node_at.as_slice()[5] < u.node_at.as_slice()[6], "a sparse item is searched, a dense one indexed");
     let (a1, b1) = u.window(1);
     debug.assert(a1 == 3 && b1 == 3, "an item without rows");
     let (a7, b7) = u.window(7);
-    debug.assert(a7 == 9 && b7 == 9, "past the last item");
+    debug.assert(a7 == 11 && b7 == 11, "past the last item");
     debug.assert(u.at_end(5, 2, 7) == 7 && u.at_end(5, 2, 4) == NONE && u.last(0, 1) == 1, "a chain's last row");
     debug.assert(u.at_end(1, 0, 0) == NONE && u.last(9, 0) == NONE, "no rows");
 }
