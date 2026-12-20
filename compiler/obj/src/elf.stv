@@ -437,6 +437,12 @@ fn ref_addr(p: &Plan, id: usize) -> u64 {
     return p.addr.as_slice()[id];
 }
 
+// The address a relocation of kind k to symbol id resolves to: the symbol's own address for
+// `R_ABS64_BODY`, else `ref_addr`.
+fn reloc_target(p: &Plan, k: u8, id: usize) -> u64 {
+    return if k == image.R_ABS64_BODY then p.addr.as_slice()[id] else ref_addr(p, id);
+}
+
 // Applies the relocations of symbol id.
 fn relocate(img: &image.Image, p: &Plan, out: &mut [u8], id: usize) -> vec.Vec<u8> {
     let base = p.addr.as_slice()[id];
@@ -445,7 +451,7 @@ fn relocate(img: &image.Image, p: &Plan, out: &mut [u8], id: usize) -> vec.Vec<u
     for r in lo..hi {
         let k = img.reloc_kind(r);
         let sym = img.reloc_sym(r) as usize;
-        let s = if k == image.R_ABS64_BODY then p.addr.as_slice()[sym] else ref_addr(p, sym);
+        let s = reloc_target(p, k, sym);
         let off = img.reloc_off(r) as u64;
         let st = reloc.apply(k, out, (fo + off) as usize, base + off, s, img.reloc_addend(r));
         if st == reloc.FAIL_BOUNDS {
@@ -499,6 +505,65 @@ fn pad_to(out: &mut vec.Vec<u8>, n: u64) {
 
 // Links img: the ELF file, or the fault that stops it.
 pub fn link(img: &image.Image) -> Result<vec.Vec<u8>, vec.Vec<u8>> {
+    let (out, _) = link_planned(img)?;
+    return Result.Ok(out);
+}
+
+// A linked file whose one relocation of one function can name another symbol
+// (`link_retargetable`). No address or offset of the plan depends on the symbol a relocation
+// names, and nothing but `relocate` writes the field, so the file `link` makes when that
+// relocation names symbol s is `file` with the field replaced by `field(s)`.
+pub struct Retargetable {
+    pub file: vec.Vec<u8>,
+    kind: u8,
+    // the field: its file offset, its address, the addend, and its bytes in the function's body
+    at: usize,
+    place: u64,
+    addend: i64,
+    body: vec.Vec<u8>,
+    // per symbol: what a relocation of `kind` to it resolves to
+    target: vec.Vec<u64>,
+}
+
+impl Retargetable {
+    // The file offset of the field.
+    pub fn at(&self) -> usize {
+        return self.at;
+    }
+
+    // The field's bytes when the relocation names symbol s, into out; false: s is no symbol, or
+    // the relocation to it is out of range (`link` fails then).
+    pub fn field(&self, s: u32, out: &mut vec.Vec<u8>) -> bool {
+        out.clear();
+        if (s as usize) >= self.target.len() { return false; }
+        out.extend_from_slice(self.body.as_slice());
+        return reloc.apply(self.kind, out.as_mut_slice(), 0, self.place, self.target.as_slice()[s as usize], self.addend) == reloc.OK;
+    }
+}
+
+// `link` of img, and the field of the one relocation of function id (Err also when id is no
+// function or has another number of relocations).
+pub fn link_retargetable(img: &image.Image, id: u32) -> Result<Retargetable, vec.Vec<u8>> {
+    let i = id as usize;
+    if i >= img.len() || img.kind(i) != image.S_FUNC { return Result.Err(fault("retarget: not a function")); }
+    let (lo, hi) = img.relocs(i);
+    if hi != lo + 1 { return Result.Err(fault_at(img, "retarget: not exactly one relocation in ", i)); }
+    let (out, p) = link_planned(img)?;
+    let k = img.reloc_kind(lo);
+    let off = img.reloc_off(lo) as usize;
+    let fn_addr = p.addr.as_slice()[i];
+    let n = img.len();
+    let mut target = vec.Vec::<u64>.with_capacity(n);
+    for s in 0..n {
+        target.push(reloc_target(&p, k, s));
+    }
+    let mut body = vec.Vec::<u8>.new();
+    body.extend_from_slice(&img.body(i)[off..off + reloc.width(k)]);
+    let at = (file_off(&p, img.opts.base_addr, fn_addr) as usize) + off;
+    return Result.Ok(Retargetable.{ file: out, kind: k, at: at, place: fn_addr + (off as u64), addend: img.reloc_addend(lo), body: body, target: target });
+}
+
+fn link_planned(img: &image.Image) -> Result<(vec.Vec<u8>, Plan), vec.Vec<u8>> {
     let e = check_opts(img);
     if e.len() > 0 { return Result.Err(e); }
     if img.entry == NONE { return Result.Err(fault("no entry point")); }
@@ -571,7 +636,7 @@ pub fn link(img: &image.Image) -> Result<vec.Vec<u8>, vec.Vec<u8>> {
         if p.dy { write_dynamic(img, &p, b); }
     }
     write_tail(img, &p, order.as_slice(), &mut out);
-    return Result.Ok(out);
+    return Result.Ok((out, p));
 }
 
 // The contents of the dynamic sections (the GOT stays zero until the loader fills it).

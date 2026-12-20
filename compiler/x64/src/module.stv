@@ -207,6 +207,9 @@ pub fn emit(m: &model.Module, release: bool, baseline: u64, reserve_slots: &[u32
     }
     let trap = known_sym(m, &cx.known, "runtime.panic.trap", func_sym.as_slice());
     cx.trap_sym = if trap != cg.NONE then trap else stubs.panic_fallback(img)?;
+    // the one read of m.main here: a test runner links one image for many entry fns and rewrites
+    // only this stub's call per entry (`elf.link_retargetable`), so no other code or data may
+    // depend on m.main
     let main = m.main;
     if main != cg.NONE && (main as usize) < nf && m.has_body(main as usize) {
         cx.main_sym = stubs.stave_main(m, img, main, func_sym.as_slice()[main as usize])?;

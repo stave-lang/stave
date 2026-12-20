@@ -7,6 +7,7 @@ import conf_spec;
 import files;
 import fmt_cmd;
 import harness;
+import ir_build;
 import loops_cmd;
 import run_cmd;
 import source;
@@ -451,4 +452,145 @@ test fn lib_package_checks_without_check_only_and_runs_test_fns() {
         let _ = io.remove_dir(pdir.as_str());
     }
     let _ = io.remove_dir(work.as_str());
+}
+
+test fn test_jobs_and_shard_flags() {
+    let a = test_kit.arg_vec(&["pkg", "-j", "3", "--shard", "2/5"]);
+    let c = test_cmd.parse_args(a.as_slice(), 2).unwrap();
+    debug.assert(c.jobs.unwrap() == 3 && c.shard_k == 2 && c.shard_n == 5, "-j N and --shard K/N read");
+    let b = test_cmd.parse_args(test_kit.arg_vec(&["-j7", "pkg"]).as_slice(), 2).unwrap();
+    debug.assert(b.jobs.unwrap() == 7 && text.eq_str(b.root.as_bytes(), "pkg") && b.shard_n == 0, "-jN before the path");
+    let l = test_cmd.parse_args(test_kit.arg_vec(&["pkg", "--jobs=2", "--shard=1/1"]).as_slice(), 2).unwrap();
+    debug.assert(l.jobs.unwrap() == 2 && l.shard_k == 1 && l.shard_n == 1, "--jobs= and --shard= values");
+    let e = test_cmd.parse_args(test_kit.arg_vec(&["-j=4", "pkg"]).as_slice(), 2).unwrap();
+    debug.assert(e.jobs.unwrap() == 4, "-j=N");
+    let d = test_cmd.parse_args(test_kit.arg_vec(&["pkg"]).as_slice(), 2).unwrap();
+    debug.assert(d.jobs.is_none() && d.shard_n == 0, "no -j and no shard by default");
+    test_err(&["pkg", "-j"], "-j needs a value");
+    test_err(&["pkg", "-j", "0"], "-j takes a count from 1 to 4096, not `0`");
+    test_err(&["pkg", "-jx"], "-j takes a count from 1 to 4096, not `x`");
+    test_err(&["pkg", "--jobs", "4097"], "--jobs takes a count from 1 to 4096");
+    test_err(&["pkg", "-j=", "2"], "-j takes a count from 1 to 4096, not ``");
+    test_err(&["pkg", "-j", "2", "--jobs", "3"], "--jobs given twice");
+    test_err(&["pkg", "--jobs", "2", "-j3"], "-j given twice");
+    test_err(&["pkg", "--shard", "1/4097"], "--shard takes K/N");
+    test_err(&["pkg", "--shard", "0/3"], "--shard takes K/N with 1 <= K <= N, not `0/3`");
+    test_err(&["pkg", "--shard", "4/3"], "--shard takes K/N");
+    test_err(&["pkg", "--shard", "3"], "--shard takes K/N");
+    test_err(&["pkg", "--shard", "1/2", "--shard", "2/2"], "--shard given twice");
+    test_err(&["pkg", "--shard", "1/2", "--input", "0"], "--shard cannot be combined with --input");
+}
+
+// The test build of the package in dir (std and runtime from std_dir and rt_dir).
+fn shared_link_build(dir: &str, std_dir: &str, rt_dir: &str, tgt: &files.Target) -> build_cmd.BuildOut {
+    let fl = files.discover(dir, std_dir, rt_dir, tgt);
+    let set = source.read_all(&fl);
+    let mut tbuild = build_cmd.Cli.defaults(false);
+    tbuild.tests = true;
+    tbuild.root = text.string_of(mem.str_bytes(dir));
+    return build_cmd.execute_set(&tbuild, &fl, &set, tgt);
+}
+
+// The report of `stave test dir` with the extra arguments xs and a time limit of limit_ms per
+// test process, and its exit status.
+fn shared_link_report(dir: &str, xs: &[&str], limit_ms: u64, std_dir: &str, rt_dir: &str, tgt: &files.Target) -> (string.String, i32) {
+    let mut built = shared_link_build(dir, std_dir, rt_dir, tgt);
+    debug.assert(built.code == fmt_cmd.EXIT_OK, "the shared-link package builds");
+    let mut args = vec.Vec::<Option<string.String>>.with_capacity(xs.len() + 1);
+    args.push(Option.Some(string.String.from_str(dir)));
+    for i in 0..xs.len() {
+        args.push(Option.Some(string.String.from_str(xs[i])));
+    }
+    let tcli = test_cmd.parse_args(args.as_slice(), 2).unwrap();
+    let mut rep = harness.TestFnReport.new();
+    let rc = test_cmd.run_test_set(&tcli, tgt, true, limit_ms, &mut built, &mut rep);
+    return (rep.render(), rc);
+}
+
+// A package `shared` in dir with src/lib.stv holding src.
+fn shared_link_package(dir: &str, src: &str) {
+    let sdir = f"{dir}/src";
+    io.create_dir_all(sdir.as_str()).unwrap();
+    io.write_file(f"{dir}/stave.toml".as_str(), mem.str_bytes("name = \"shared\"\nkind = \"lib\"\n")).unwrap();
+    io.write_file(f"{sdir}/lib.stv".as_str(), mem.str_bytes(src)).unwrap();
+}
+
+test fn shared_test_executables_are_their_own_links_and_reports_do_not_depend_on_jobs() {
+    let prefix = if files.is_file("std/core.stv") then "" else "../";
+    let std_dir = f"{prefix}std";
+    let rt_dir = f"{prefix}runtime";
+    if !files.is_dir(std_dir.as_str()) || !files.is_dir(rt_dir.as_str()) { return; }
+    let tgt = loops_cmd.target_of("x86_64-linux").unwrap();
+    let pdir_abs = test_kit.scratch_dir("shared-link");
+    let pdir = f"{pdir_abs}/main";
+    shared_link_package(pdir.as_str(), "import std.debug;\nimport std.io;\n\npub fn add(a: i32, b: i32) -> i32 {\n    return a + b;\n}\n\ntest fn a_pass() {\n    debug.assert(add(2, 3) == 5, \"add\");\n}\n\ntest fn b_fail() {\n    io.print(\"b out\\n\");\n    debug.assert(add(1, 1) == 3, \"shared boom\");\n}\n\ntest fn c_print() {\n    io.print(\"c out\\n\");\n}\n\ntest fn d_param(x: u8) requires(x < 3) {\n    debug.assert(add(x as i32, 1) > 0, \"param\");\n}\n\ntest fn e_pass() {\n    debug.assert(add(0, 0) == 0, \"zero\");\n}\n");
+    let spin = f"{pdir_abs}/spin";
+    shared_link_package(spin.as_str(), "test fn f_spin() {\n    let mut n: u64 = 0;\n    loop {\n        n = n +% 1;\n    }\n}\n\ntest fn g_pass() {}\n");
+
+    // Every test fn without parameters: the shared file with its call field is its own link.
+    let mut built = shared_link_build(pdir.as_str(), std_dir.as_str(), rt_dir.as_str(), &tgt);
+    debug.assert(built.code == fmt_cmd.EXIT_OK, "the shared-link package builds");
+    let mut m = mem.replace(&mut built.tests.module, Option.None).unwrap();
+    let ts = &built.tests;
+    debug.assert(ts.len() == 5, "five test fns");
+    let mut first: u32 = 0;
+    for k in 0..ts.len() {
+        if ts.doms.as_slice()[k].is_none() {
+            first = ts.fns.as_slice()[k];
+            break;
+        }
+    }
+    let se = ir_build.link_shared_entry(&mut m, &ts.gpu, first).unwrap();
+    let at = se.linked.at();
+    let mut equal: usize = 0;
+    let mut fields = vec.Vec::<vec.Vec<u8>>.new();
+    for k in 0..ts.len() {
+        let f = ts.fns.as_slice()[k];
+        let mut field = vec.Vec::<u8>.new();
+        let ok = ir_build.entry_field(&se, &m, f, &mut field);
+        if ts.doms.as_slice()[k].is_some() {
+            debug.assert(!ok, "a test fn with parameters has no call field");
+            continue;
+        }
+        debug.assert(ok && field.len() == 4, "a test fn without parameters has a 4-byte call field");
+        let mut shared = vec.Vec::<u8>.new();
+        shared.extend_from_slice(se.linked.file.as_slice());
+        for b in 0..field.len() {
+            shared.as_mut_slice()[at + b] = field.as_slice()[b];
+        }
+        m.main = f;
+        let mut err = vec.Vec::<u8>.new();
+        let mut em = ir_build.Emit.new();
+        let own = ir_build.emit_and_link_full(&m, &ts.gpu, Option.None, Option.None, &mut err, &mut em).unwrap();
+        if own.as_slice().eq(shared.as_slice()) { equal = equal + 1; }
+        for q in 0..fields.len() {
+            debug.assert(!fields.as_slice()[q].as_slice().eq(field.as_slice()), "distinct entries have distinct call fields");
+        }
+        fields.push(field);
+    }
+    debug.assert(equal == 4, "each shared executable is byte for byte its own link");
+
+    // One thread or several, one report; the shards partition the selection.
+    let (r1, c1) = shared_link_report(pdir.as_str(), &["-j", "1"], 60000, std_dir.as_str(), rt_dir.as_str(), &tgt);
+    let (r3, c3) = shared_link_report(pdir.as_str(), &["-j=3"], 60000, std_dir.as_str(), rt_dir.as_str(), &tgt);
+    debug.assert(c1 == fmt_cmd.EXIT_USER && c3 == c1, "failing test fns, every job count");
+    debug.assert(r3.as_bytes().eq(r1.as_bytes()), "the report does not depend on -j");
+    debug.assert(test_kit.has(r1.as_bytes(), "FAILED    test lib.b_fail (exit 101)\n") && test_kit.has(r1.as_bytes(), "    stdout: b out\n") && test_kit.has(r1.as_bytes(), "shared boom"), "the failing shared test's row");
+    debug.assert(test_kit.has(r1.as_bytes(), "ok        test lib.d_param: 3 inputs run, 0 skipped\n") && test_kit.has(r1.as_bytes(), "ok        test lib.e_pass\n") && test_kit.has(r1.as_bytes(), "test fns: 4 passed, 1 failed, 0 not run\n"), "the parameterized test fn and the shared ones");
+    let (s1, _) = shared_link_report(pdir.as_str(), &["--shard", "1/2", "-j", "2"], 60000, std_dir.as_str(), rt_dir.as_str(), &tgt);
+    let (s2, _) = shared_link_report(pdir.as_str(), &["--shard", "2/2", "-j", "1"], 60000, std_dir.as_str(), rt_dir.as_str(), &tgt);
+    let names = ["lib.a_pass", "lib.b_fail", "lib.c_print", "lib.d_param", "lib.e_pass"];
+    let mut in1: usize = 0;
+    for i in 0..names.len() {
+        let a = test_kit.has(s1.as_bytes(), names[i]);
+        debug.assert(a != test_kit.has(s2.as_bytes(), names[i]), "each test fn is in one shard");
+        if a { in1 = in1 + 1; }
+    }
+    debug.assert(in1 == 3, "the first of two shards of five test fns holds three");
+
+    // The spinning test times out beside the other, and again alone.
+    let (rs, cs) = shared_link_report(spin.as_str(), &["-j", "2"], 1000, std_dir.as_str(), rt_dir.as_str(), &tgt);
+    debug.assert(cs == fmt_cmd.EXIT_USER && test_kit.has(rs.as_bytes(), "TIMEOUT   test lib.f_spin after 1 s\n"), "the spinning test times out");
+
+    test_kit.remove_tree(pdir_abs.as_str());
 }

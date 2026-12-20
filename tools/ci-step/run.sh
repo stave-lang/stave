@@ -146,8 +146,83 @@ case "$step" in
   # The pinned stage1 seed (tools/seed/SEED): `seed fetch`, `seed verify [release] [debug]`,
   # `seed tools`, `seed make --tag TAG [--from stage0|FILE] [--ddc]`, `seed verify-rotation` (not in `check`).
   seed) sh tools/ci-step/seed.sh "$@" ;;
-  # The unit tests of the stage1 library packages and of stage1 itself.
-  stage1-test) run_stave test compiler/prims/seq && run_stave test compiler/prims/gpu && run_stave test compiler/ir && run_stave test compiler/opt && run_stave test compiler/obj && run_stave test compiler/be && run_stave test compiler/x64 && run_stave test compiler/ptx && run_stave test compiler/wasm && run_stave test compiler/a64 && run_stave test compiler/betool && run_stave test compiler/irmut && run_stave test compiler/gpu_front && run_stave test compiler/gpu_sema && run_stave test compiler/gpu_opt && run_stave test compiler/daemon && run_stave test compiler ;;
+  # The unit tests of the stage1 library packages and of stage1 itself (`stage1-test [--release]
+  # PKG...`: those packages, one after another). `compiler` runs with `STAVE_JOBS` test processes
+  # at once, else as many as there are CPUs for this process: `nproc` (the affinity mask) capped
+  # by the cgroup v2 `cpu.max` quota of its cgroup and of each ancestor, which is how the stave
+  # runtime counts them. Beside it the other packages run, a quarter of that many at once, each
+  # with one test process at a time (their time is their build, and the CPUs stay with
+  # `compiler`'s tests). Each package's output goes to target/stage1-test/<pkg>.log; a
+  # `stage1-test: done PKG: exit E, S s` line is printed as each package ends, then the logs in
+  # package order, then a `stage1-test: PKG: exit E, S s` line each. compiler/prims/seq runs debug
+  # and --release with STAVE_TEST_VERIFY_LINK=1: each of its shared `test fn` executables is also
+  # linked alone and compared, and both runs must report that. Exit: the status of the first
+  # failing package in that order, else 1 if a verification is missing. On exit or a signal the
+  # step stops the `compiler` run (its own session).
+  stage1-test)
+           _rel=
+           if [ "${1:-}" = --release ]; then _rel=--release; shift; fi
+           if [ $# -gt 0 ]; then
+             for _p in "$@"; do run_stave test $_rel "$_p" || exit $?; done
+             exit 0
+           fi
+           if [ -n "$_rel" ]; then echo "run.sh: stage1-test --release needs packages" >&2; exit 2; fi
+           _subs="compiler/prims/seq compiler/prims/gpu compiler/ir compiler/opt compiler/obj compiler/be compiler/x64 compiler/ptx compiler/wasm compiler/a64 compiler/betool compiler/irmut compiler/gpu_front compiler/gpu_sema compiler/gpu_opt compiler/daemon"
+           _d="$PWD/target/stage1-test"
+           _self="$PWD/tools/ci-step/run.sh"
+           mkdir -p "$_d"
+           for _p in $_subs compiler; do rm -f "$_d/$(echo "$_p" | tr / _).log" "$_d/$(echo "$_p" | tr / _).rc"; done
+           # the stage1 binary exists before the packages share it
+           run_stave -V >/dev/null
+           _j="${STAVE_JOBS:-}"
+           if [ -z "$_j" ]; then
+             _j=$(nproc)
+             _g="/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup 2>/dev/null)"
+             while :; do
+               _q=; _per=
+               if [ -r "$_g/cpu.max" ]; then read -r _q _per _rest <"$_g/cpu.max" || :; fi
+               case "$_q/$_per" in
+                 [0-9]*/[1-9]*)
+                   case "$_q$_per" in
+                     *[!0-9]*) ;;
+                     *) _c=$(( (_q + _per - 1) / _per )); if [ "$_c" -ge 1 ] && [ "$_c" -lt "$_j" ]; then _j=$_c; fi ;;
+                   esac ;;
+               esac
+               case "$_g" in /sys/fs/cgroup|/sys/fs/cgroup/|"") break ;; esac
+               _g=${_g%/*}
+             done
+           fi
+           _sp=$(( _j / 4 ))
+           [ "$_sp" -ge 1 ] || _sp=1
+           _one='n=$(echo "$3" | tr / _); v=; [ "$3" = compiler/prims/seq ] && v=1; t0=$(date +%s); { STAVE_TEST_VERIFY_LINK=$v sh "$1" stage1-test "$3" && if [ -n "$v" ]; then STAVE_TEST_VERIFY_LINK=1 sh "$1" stage1-test --release "$3"; fi; } >"$2/$n.log" 2>&1; rc=$?; s=$(( $(date +%s) - t0 )); echo "$rc $s" >"$2/$n.rc"; echo "stage1-test: done $3: exit $rc, $s s"'
+           _cpid=
+           trap '[ -z "$_cpid" ] || kill -TERM -"$_cpid" 2>/dev/null || :' EXIT
+           trap 'exit 129' HUP
+           trap 'exit 130' INT
+           trap 'exit 143' TERM
+           # a session of its own: its process group is $_cpid, and a terminal's signals reach it
+           # only through the traps above
+           STAVE_JOBS="$_j" setsid -w sh -c "$_one" sh "$_self" "$_d" compiler &
+           _cpid=$!
+           printf '%s\n' $_subs | STAVE_JOBS=1 xargs -n 1 -P "$_sp" sh -c "$_one" sh "$_self" "$_d"
+           wait "$_cpid"
+           _cpid=
+           _rc=0
+           for _p in $_subs compiler; do cat "$_d/$(echo "$_p" | tr / _).log"; done
+           for _p in $_subs compiler; do
+             _e=; _s=
+             _f="$_d/$(echo "$_p" | tr / _).rc"
+             if [ -r "$_f" ]; then read -r _e _s <"$_f" || :; fi
+             if [ -z "$_e" ]; then _e=1; _s=?; fi
+             echo "stage1-test: $_p: exit $_e, $_s s"
+             if [ "$_rc" = 0 ] && [ "$_e" != 0 ]; then _rc=$_e; fi
+           done
+           _nv=$(grep -c '^stave: test fns: [1-9][0-9]* shared executables equal their own links$' "$_d/compiler_prims_seq.log" || :)
+           if [ "$_nv" != 2 ]; then
+             echo "stage1-test: compiler/prims/seq: its shared test fn executables were not verified in debug and --release" >&2
+             if [ "$_rc" = 0 ]; then _rc=1; fi
+           fi
+           exit "$_rc" ;;
   # LANG.md is at most 18000 tokens, ceil(bytes / 4) (no build).
   lang-budget) sh tools/ci-step/lang-budget.sh LANG.md 18000 ;;
   # No new class of fns with the same code in the shipped trees (stage1 with ir, prims, std, runtime

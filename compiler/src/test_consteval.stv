@@ -588,12 +588,12 @@ test fn repeat_array_over_type_depth_limit_does_not_panic() {
     debug.assert(e0005 > 0, "E0005 reported for depth-exceeding repeat array const");
 }
 
-fn cleanup_embed_consteval_tmp() {
-    let _ = io.remove_file("/tmp/stave-test-embed-consteval/sub/nested.bin");
-    let _ = io.remove_dir("/tmp/stave-test-embed-consteval/sub");
-    let _ = io.remove_file("/tmp/stave-test-embed-consteval/raw.bin");
-    let _ = io.remove_file("/tmp/stave-test-embed-consteval/empty.bin");
-    let _ = io.remove_dir("/tmp/stave-test-embed-consteval");
+fn cleanup_embed_consteval_tmp(dir: &str) {
+    let _ = io.remove_file(f"{dir}/sub/nested.bin".as_str());
+    let _ = io.remove_dir(f"{dir}/sub".as_str());
+    let _ = io.remove_file(f"{dir}/raw.bin".as_str());
+    let _ = io.remove_file(f"{dir}/empty.bin".as_str());
+    let _ = io.remove_dir(dir);
 }
 
 test fn embed_bytes_resolution_reads_and_errors() {
@@ -622,21 +622,25 @@ test fn embed_bytes_resolution_reads_and_errors() {
     debug.assert(mem.str_bytes(consteval.embed_reason(consteval.EM_NUL)).eq(mem.str_bytes("contains a NUL byte")), "nul reason");
 
     // 2. Real binary file reading (all 256 byte values, NULs, invalid UTF-8, empty file, subdirs, caching).
-    cleanup_embed_consteval_tmp();
-    debug.assert(io.create_dir_all("/tmp/stave-test-embed-consteval/sub").is_ok(), "create embed consteval tmp dir");
+    let dir = test_kit.scratch_dir("embed-consteval");
+    let sub_dir = f"{dir}/sub";
+    let raw_path = f"{dir}/raw.bin";
+    let empty_path = f"{dir}/empty.bin";
+    let nested_path = f"{dir}/sub/nested.bin";
+    debug.assert(io.create_dir_all(sub_dir.as_str()).is_ok(), "create embed consteval tmp dir");
     let mut raw = vec.Vec::<u8>.with_capacity(260);
     for i in 0..256u32 { raw.push(i as% u8); }
     raw.push(0xff);
     raw.push(0x00);
     raw.push(0xfe);
     raw.push(0x80);
-    debug.assert(io.write_file("/tmp/stave-test-embed-consteval/raw.bin", raw.as_slice()).is_ok(), "write raw.bin");
+    debug.assert(io.write_file(raw_path.as_str(), raw.as_slice()).is_ok(), "write raw.bin");
     let empty_bytes = vec.Vec::<u8>.new();
-    debug.assert(io.write_file("/tmp/stave-test-embed-consteval/empty.bin", empty_bytes.as_slice()).is_ok(), "write empty.bin");
-    debug.assert(io.write_file("/tmp/stave-test-embed-consteval/sub/nested.bin", &[0xdeu8, 0xadu8, 0xbeu8, 0xefu8]).is_ok(), "write nested.bin");
+    debug.assert(io.write_file(empty_path.as_str(), empty_bytes.as_slice()).is_ok(), "write empty.bin");
+    debug.assert(io.write_file(nested_path.as_str(), &[0xdeu8, 0xadu8, 0xbeu8, 0xefu8]).is_ok(), "write nested.bin");
 
     let mut k = test_kit.kit();
-    let pm = k.package_at("main", mem.str_bytes("/tmp/stave-test-embed-consteval"), false, true, false);
+    let pm = k.package_at("main", dir.as_bytes(), false, true, false);
     k.file(pm, "main", "import sub.mod;\npub enum Option<T: view> { None, Some(T) }\nview struct Entry { pub tag: &str, pub data: &[u8], pub code: u32 }\nview enum Tok { Empty, Str(&str), Bytes(&[u8]) }\nconst RAW: &[u8] = embed_bytes(\"raw.bin\");\nconst ALIAS: &[u8] = RAW;\nconst NAMES: [&str; 2] = [\"alpha\", \"beta\"];\nconst TABLE: [(&str, u32); 2] = [(\"a\", 1), (\"b\", 2)];\nconst FONTS: [&[u8]; 2] = [RAW, embed_bytes(\"empty.bin\")];\nconst OPT_S: Option<&str> = Option.Some(\"hi\");\nconst OPT_B: Option<&[u8]> = Option.Some(embed_bytes(\"raw.bin\"));\nconst ENT: Entry = Entry.{ tag: \"e\", data: ALIAS, code: 7 };\nconst TOK_B: Tok = Tok.Bytes(embed_bytes(\"raw.bin\"));\nconst REP_B: [&[u8]; 3] = [embed_bytes(\"raw.bin\"); 3];\nconst IF_B: &[u8] = if true then embed_bytes(\"raw.bin\") else embed_bytes(\"empty.bin\");\nstatic S_RAW: &[u8] = ALIAS;\nstatic S_EMPTY: &[u8] = embed_bytes(\"empty.bin\");\nstatic S_NAMES: [&str; 2] = NAMES;\nstatic S_FONTS: [&[u8]; 2] = FONTS;\nfn main() -> i32 { return 0; }\n");
     k.file(pm, "sub/mod", "pub const UP: &[u8] = embed_bytes(\"../raw.bin\");\npub const HERE: &[u8] = embed_bytes(\"nested.bin\");\n");
     let o = k.run();
@@ -680,7 +684,7 @@ test fn embed_bytes_resolution_reads_and_errors() {
 
     // 3. Error cases in const contexts emit E1004 (typeck promotes deferred const embed errors).
     let mut kb = test_kit.kit();
-    let pmb = kb.package_at("main", mem.str_bytes("/tmp/stave-test-embed-consteval"), false, true, false);
+    let pmb = kb.package_at("main", dir.as_bytes(), false, true, false);
     let psb = kb.package("std", true, false, false);
     kb.dep(pmb, "std", psb);
     kb.file(pmb, "main", "const MISS: &[u8] = embed_bytes(\"nope.bin\");\nconst DIR: &[u8] = embed_bytes(\"sub\");\nconst ABS: &[u8] = embed_bytes(\"/etc/hosts\");\nconst ESC: &[u8] = embed_bytes(\"../nope.bin\");\nconst BS: &[u8] = embed_bytes(\"a\\\\\\\\b\");\nconst NUL: &[u8] = embed_bytes(\"a\\\\0b\");\nconst EMP: &[u8] = embed_bytes(\"\");\nfn main() -> i32 { return 0; }\n");
@@ -698,7 +702,7 @@ test fn embed_bytes_resolution_reads_and_errors() {
     for i in 0..db.len() {
         debug.assert(db.code.as_slice()[i] == 1004, "each const embed error is E1004");
     }
-    cleanup_embed_consteval_tmp();
+    cleanup_embed_consteval_tmp(dir.as_str());
 }
 
 test fn sk_index_nested_deep_and_ctor_resume() {

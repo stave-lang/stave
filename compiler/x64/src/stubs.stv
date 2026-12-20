@@ -119,23 +119,12 @@ pub fn finish(a: asm.Asm) -> Result<asm.FuncCode, cg.Fault> {
 }
 
 // `__stave_main(arg: usize) -> usize` (C ABI): calls `main` (fn `f`, symbol `sym`) and returns
-// its status sign-extended, 0 for a unit `main`.
+// its status sign-extended, 0 for a unit `main`. Its code depends on `f` only through `main_unit`
+// and the one relocation of the call to `sym`.
 pub fn stave_main(m: &model.Module, img: &mut image.Image, f: u32, sym: u32) -> Result<u32, cg.Fault> {
     if (f as usize) >= m.fns() { return Result.Err(cg.bad("main out of range")); }
     if sym == cg.NONE { return Result.Err(cg.bad("main has no symbol")); }
-    if m.fn_params.row_len(f as usize) != 0 { return Result.Err(cg.unsup("`main` with parameters")); }
-    let ret = m.fn_ret.as_slice()[f as usize];
-    let mut unit = true;
-    if ret != cg.NONE {
-        let tag = m.types.tag_of(ret);
-        if tag == types.TK_TUPLE && m.types.x(ret).len() == 0 {
-            unit = true;
-        } else if tag == types.TK_INT {
-            unit = false;
-        } else {
-            return Result.Err(cg.unsup("`main` must return unit or an integer"));
-        }
-    }
+    let unit = main_unit(m, f)?;
     let mut a = asm.Asm.new();
     a.push(asm.RBP);
     a.mov_rr(asm.Size.Q, asm.RBP, asm.RSP);
@@ -145,6 +134,18 @@ pub fn stave_main(m: &model.Module, img: &mut image.Image, f: u32, sym: u32) -> 
     a.ret();
     let code = finish(a)?;
     return func(img, mem.str_bytes(MAIN), &code);
+}
+
+// Whether `main` fn f (in range) returns unit (true) or an integer status (false); Err: f cannot
+// be `main`.
+pub fn main_unit(m: &model.Module, f: u32) -> Result<bool, cg.Fault> {
+    if m.fn_params.row_len(f as usize) != 0 { return Result.Err(cg.unsup("`main` with parameters")); }
+    let ret = m.fn_ret.as_slice()[f as usize];
+    if ret == cg.NONE { return Result.Ok(true); }
+    let tag = m.types.tag_of(ret);
+    if tag == types.TK_TUPLE && m.types.x(ret).len() == 0 { return Result.Ok(true); }
+    if tag == types.TK_INT { return Result.Ok(false); }
+    return Result.Err(cg.unsup("`main` must return unit or an integer"));
 }
 
 // A C-ABI stub `name` that tail-jumps to the Stave fn `target` with the same register
