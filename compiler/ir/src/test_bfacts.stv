@@ -855,3 +855,42 @@ test fn non_dominating_zero_edges_do_not_consume_step_budget() {
     push_test_fg_edge(&mut fg_dom65, bfacts_fold.ZERO, bfacts_fold.val_node(999), 0);
     debug.assert(bfacts.prove_at(&fg_dom65, &g, 1, NONE, s_zero, e_999, false, &mut dummy).kind == bfacts.PR_NONE, "65 dominating ND_ZERO edges still fail BOUNDS_STEP_LIMIT=64");
 }
+
+fn val_opnd(v: u32) -> bfacts_fold.Opnd { return bfacts_fold.Opnd.{ kind: model.O_VALUE, id: v }; }
+
+fn is_val(o: bfacts_fold.Opnd, v: u32) -> bool { return o.kind == model.O_VALUE && o.id == v; }
+
+test fn goals_of_negated_compares() {
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" release checked",
+        "type t0 int u 8",
+        "type t1 bool",
+        "fn @0 a.conds(t0, t0) {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = eq t1 %0 %1",
+        "  %3 = not t1 %2",
+        "  %4 = not t1 %3",
+        "  %5 = ne t1 %0 %1",
+        "  %6 = not t1 %5",
+        "  %7 = lt t1 %0 %1",
+        "  %8 = not t1 %7",
+        "  %9 = not t1 %8",
+        "  %10 = not t1 %4",
+        "  ret",
+        "}",
+    ];
+    let m = parse_lines(&lines);
+    let bm = bfacts_fold.body_map(&m, 0);
+    // A negated `eq` is a `ne`: no goal, like `ne` itself (three `not`s too).
+    debug.assert(bfacts_fold.goals_of(&m, &bm, val_opnd(3)).n == 0, "!(a == b) has no goal");
+    debug.assert(bfacts_fold.goals_of(&m, &bm, val_opnd(5)).n == 0, "a != b has no goal");
+    debug.assert(bfacts_fold.goals_of(&m, &bm, val_opnd(10)).n == 0, "!!!(a == b) has no goal");
+    let eq2 = bfacts_fold.goals_of(&m, &bm, val_opnd(4));
+    debug.assert(eq2.n == 2 && is_val(eq2.g0.lo, 0) && is_val(eq2.g0.hi, 1) && is_val(eq2.g1.lo, 1) && is_val(eq2.g1.hi, 0) && !eq2.g0.is_lt && !eq2.g1.is_lt, "!!(a == b): a <= b and b <= a");
+    let ne1 = bfacts_fold.goals_of(&m, &bm, val_opnd(6));
+    debug.assert(ne1.n == 2 && is_val(ne1.g0.lo, 0) && is_val(ne1.g0.hi, 1) && is_val(ne1.g1.lo, 1) && is_val(ne1.g1.hi, 0), "!(a != b): a <= b and b <= a");
+    let ge = bfacts_fold.goals_of(&m, &bm, val_opnd(8));
+    debug.assert(ge.n == 1 && is_val(ge.g0.lo, 1) && is_val(ge.g0.hi, 0) && !ge.g0.is_lt, "!(a < b): b <= a");
+    let lt = bfacts_fold.goals_of(&m, &bm, val_opnd(9));
+    debug.assert(lt.n == 1 && is_val(lt.g0.lo, 0) && is_val(lt.g0.hi, 1) && lt.g0.is_lt, "!!(a < b): a < b");
+}
