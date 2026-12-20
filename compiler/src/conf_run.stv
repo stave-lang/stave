@@ -24,12 +24,12 @@
 // `ARGS` takes `--release` and `--compiler cpu|auto` (the runner is the compiler, so it selects
 // none); another flag fails the test.
 //
-// A directory of tests runs one child process per test, `STAVE_JOBS` of them at once (a count
-// above 0; else one per worker of `std.thread.par_for`): this executable (read from
-// `/proc/self/exe`, started with this process's argv[0], environment, and working directory) as
-// `stage1 test PATH --case NAME`, which runs that one test and prints its result lines and a
-// `conformance:` line; the runner keeps the lines in name order, whatever order the children end
-// in, and adds up the counts.
+// A directory of tests runs one child process per test, at most one per worker of
+// `std.thread.par_for` at once, and at most `STAVE_JOBS` when that is a count above 0: this
+// executable (read from `/proc/self/exe`, started with this process's argv[0], environment, and
+// working directory) as `stage1 test PATH --case NAME`, which runs that one test and prints its
+// result lines and a `conformance:` line; the runner keeps the lines in name order, whatever
+// order the children end in, and adds up the counts.
 import build_cmd;
 import conf_annot;
 import conf_spec;
@@ -965,21 +965,22 @@ struct Slot {
     ran: Option<Result<process.Ran, io.Error>>,
 }
 
-// How many children run_children runs at once: STAVE_JOBS when it is a count above 0, else one
-// per worker of std.thread.par_for.
+// How many children run_children runs at once: one per worker of std.thread.par_for, or
+// STAVE_JOBS when that is a smaller count above 0 (par_for never runs more lanes at once).
 fn child_jobs() -> usize {
+    let w = thread.workers();
     match env.var("STAVE_JOBS") {
         Option.Some(s) => {
             match num.parse_u64(s.as_str()) {
                 Option.Some(n) => {
-                    if n > 0 { return n as usize; }
+                    if n > 0 && n < w as u64 { return n as usize; }
                 }
                 Option.None => {}
             }
         }
         Option.None => {}
     }
-    return thread.workers();
+    return w;
 }
 
 // Runs this executable (image, started as argv0) once per entry of jobs, with that entry as its
@@ -991,7 +992,7 @@ fn run_jobs(argv0: &str, image: &[u8], jobs: &vec.Vec<vec.Vec<string.String>>, w
     let mut lanes = vec.Vec::<Lane>.new();
     for _ in 0..w { lanes.push(Lane.{ jobs: vec.Vec::<usize>.new(), ran: vec.Vec::<Result<process.Ran, io.Error>>.new() }); }
     let next = atomic.Usize.new(0);
-    thread.par_for_mut(lanes.as_mut_slice(), fn(l: usize, lane: &mut Lane) {
+    thread.par_for_mut(lanes.as_mut_slice(), fn(_l: usize, lane: &mut Lane) {
         loop {
             let k = next.fetch_add(1);
             if k >= n { break; }
