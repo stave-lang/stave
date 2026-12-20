@@ -1,7 +1,8 @@
 //! `ll1gen`: LL(1) table generator. A [`Profile`] names one grammar and everything specific to it:
 //! the grammar file, start rule, lexical classes, pass-through rules, listed overrides, output
-//! directory and file / symbol prefixes. [`LANGUAGE`] (`contracts/grammar.ebnf`) drives the stage1
-//! GPU parser; [`IR_TEXT`] (`contracts/ir-text.ebnf`) drives the IR text reader.
+//! directory and file / symbol prefixes. [`LANGUAGE`] (`contracts/grammar.ebnf`) drives the
+//! compiler's parser and, through its bundle, the data-parallel parser of `compiler/gpu_front`;
+//! [`IR_TEXT`] (`contracts/ir-text.ebnf`) drives the IR text reader.
 //!
 //! Pipeline: [`ebnf::parse`] → [`lower::lower`] → terminal interning → [`analyze::analyze`] →
 //! `AnyWord` expansion → conflict resolution by the profile's listed greedy overrides →
@@ -260,6 +261,9 @@ pub struct Profile {
     pub class_examples: [&'static str; 2],
     /// The type of the terminal ids in the Stave constants.
     pub terminal_ids: TerminalIds,
+    /// One more file, relative to the repository root, holding the terminals, node kinds and
+    /// parse table together, for a package that cannot import `stave_dir`.
+    pub bundle: Option<&'static str>,
 }
 
 /// Path of the language grammar's generated files, relative to the repository root.
@@ -276,6 +280,7 @@ pub const LANGUAGE: Profile = Profile {
     order_note: ", which is the E0004 expected-set order",
     class_examples: ["Ident", "IntLit"],
     terminal_ids: TerminalIds::U8,
+    bundle: Some("compiler/gpu_front/src/tables.stv"),
 };
 
 /// `contracts/ir-text.ebnf`: the grammar of one line of the IR text.
@@ -316,6 +321,7 @@ pub const IR_TEXT: Profile = Profile {
     order_note: "",
     class_examples: ["Val", "TId"],
     terminal_ids: TerminalIds::U16,
+    bundle: None,
 };
 
 /// Every profile `gen` runs, language first.

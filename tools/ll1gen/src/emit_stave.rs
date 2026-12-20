@@ -242,12 +242,32 @@ fn ll1_table_stave(t: &Tables, names: &Names, header: &str, prof: &Profile) -> S
     o
 }
 
+/// The profile's bundle: one header, then the terminals, node kinds and parse table, each as its
+/// own file has it after its header line, a blank line before each.
+fn bundle_stave(header: &str, prof: &Profile, parts: [&str; 3]) -> String {
+    let (dir, p) = (prof.stave_dir, prof.file_prefix);
+    let mut o = format!("// {header}\n");
+    let _ = writeln!(o, "// {dir}/{p}terminals.stv, {p}node_kinds.stv and {p}ll1_table.stv in one file,");
+    o += "// for a package that cannot import that directory.\n";
+    for part in parts {
+        o.push('\n');
+        o += part.split_once('\n').map_or("", |(_, body)| body);
+    }
+    o
+}
+
 pub fn emit(t: &Tables, names: &Names, header: &str, prof: &Profile) -> Vec<Output> {
     let (dir, p) = (prof.stave_dir, prof.file_prefix);
     let out = |file: &str, content: String| Output { path: format!("{dir}/{file}"), content };
-    vec![
+    let mut files = vec![
         out(&format!("{p}ll1_table.stv"), ll1_table_stave(t, names, header, prof)),
         out(&format!("{p}terminals.stv"), terminals_stave(t, names, header, prof)),
         out(&format!("{p}node_kinds.stv"), node_kinds_stave(t, names, header, prof)),
-    ]
+    ];
+    if let Some(path) = prof.bundle {
+        let parts = [files[1].content.as_str(), files[2].content.as_str(), files[0].content.as_str()];
+        let content = bundle_stave(header, prof, parts);
+        files.push(Output { path: path.to_string(), content });
+    }
+    files
 }
