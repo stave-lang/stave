@@ -691,15 +691,25 @@ impl cg.Cg {
         return Result.Err(cg.bad("type operand used as a value"));
     }
 
-    // Copies a float operand into dst (no cache change).
+    // Copies a float operand into dst (no cache change). A nonzero constant loads from the fn's
+    // constant pool.
     pub fn copy_to_x(&mut self, o: cg.Opnd, p: inst.Prec, dst: asm.Xmm) -> Result<(), cg.Fault> {
         if o.kind == model.O_VALUE { return self.load_val(o.id, cg.R.X(dst)); }
         if o.kind == model.O_CONST {
             match self.const_bits(o) {
                 Option.Some(x) => {
                     if x == 0 { return cg.ck(self.a.logic_p(inst.PLogic.Xor, p, dst, asm.XRm.X(dst))); }
-                    cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, x))?;
-                    return cg.ck(self.a.mov_xg(asm.Size.Q, dst, cg.S0));
+                    let n: usize = match p {
+                        inst.Prec.F32 => 4,
+                        inst.Prec.F64 => 8,
+                    };
+                    let u = x as% u64;
+                    let mut b = [0u8; 8];
+                    for k in 0..n {
+                        b[k] = (u >> ((8 * k) as u64)) as% u8;
+                    }
+                    let m = self.vpool_mem(&b[0..n]);
+                    return cg.ck(self.a.movs(p, dst, asm.XRm.M(m)));
                 }
                 Option.None => { return Result.Err(cg.bad("constant")); }
             }

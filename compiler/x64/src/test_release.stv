@@ -1400,3 +1400,28 @@ test fn a_cbr_argument_takes_its_param_register_unless_the_other_target_reads_it
     let live = rel_code(&ld, 1);
     debug.assert(reg_moves(dead.as_slice()) < reg_moves(live.as_slice()), "the argument is computed in its param's register when the other target does not read it");
 }
+
+test fn a_float_constant_loads_from_the_pool() {
+    let lines = [
+        "type t0 float 64",
+        "type t1 float 32",
+        "fn @0 rel.f64_const(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = add t0 %0 0x3ff8000000000000",
+        "  ret %1",
+        "}",
+        "fn @1 rel.f32_const(t1) -> t1 {",
+        "b0(%0: t1):",
+        "  %1 = mul t1 %0 0x3fc00000",
+        "  ret %1",
+        "}",
+    ];
+    let ld = load_rel("x86_64-linux-v2", "release opt", &lines);
+    let c0 = rel_code(&ld, 0);
+    let c1 = rel_code(&ld, 1);
+    // `movsd` / `movss xmm0..7, [rip + d]`, and the constant's bytes after the code
+    debug.assert(has_pat(c0.as_slice(), &[0xf2u8, 0x0f, 0x10]) && has_pat(c0.as_slice(), &[0x00u8, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0x3f]), "an f64 constant is a `movsd` from the pool");
+    debug.assert(has_pat(c1.as_slice(), &[0xf3u8, 0x0f, 0x10]) && has_pat(c1.as_slice(), &[0x00u8, 0x00, 0xc0, 0x3f]), "an f32 constant is a `movss` from the pool");
+    // no `movq xmm, r11` of an immediate
+    debug.assert(!has_pat(c0.as_slice(), &[0x66u8, 0x49, 0x0f, 0x6e]) && !has_pat(c1.as_slice(), &[0x66u8, 0x49, 0x0f, 0x6e]), "no immediate goes through `r11`");
+}
