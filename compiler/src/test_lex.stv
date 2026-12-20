@@ -26,7 +26,7 @@ fn end_by_bytes(src: &[u8], j0: usize, ws: bool) -> usize {
 
 fn check_skips(lx: &lex.Lexer, src: &[u8], what: &str) {
     for j in 0..src.len() + 1 {
-        debug.assert(lx.idcont_end(src, j) == end_by_bytes(src, j, false), what);
+        debug.assert(lx.idcont_end(src, j) == end_by_bytes(src, j, false) && lex.ident_end(src, j) == end_by_bytes(src, j, false), what);
         debug.assert(lx.skip_ws(src, j) == end_by_bytes(src, j, true), what);
     }
 }

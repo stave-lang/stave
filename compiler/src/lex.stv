@@ -255,6 +255,32 @@ fn block_comment_end(src: &[u8], i: usize) -> usize {
     return e;
 }
 
+// The end of the identifier bytes `[0-9A-Za-z_]*` from j0 in src, for a reader without a `Lexer`:
+// the 16-byte step of `Lexer.skip_class`, then a byte test.
+pub fn ident_end(src: &[u8], j0: usize) -> usize {
+    let n = src.len();
+    let mut j = j0;
+    if j + 16 <= n {
+        let hi = u8x16.load(&NIB_HI, 0);
+        let lo = u8x16.load(&NIB_LO, 0);
+        let low = u8x16.splat(15);
+        let want = u8x16.splat(N_ID);
+        let zero = u8x16.splat(0);
+        while j + 16 <= n {
+            let v = u8x16.load(src, j);
+            let other = ((hi.lookup(v >> 4) & lo.lookup(v & low) & want) == zero).to_bits();
+            if other != 0 { return j + (other.ctz() as usize); }
+            j = j + 16;
+        }
+    }
+    while j < n {
+        let c = src[j];
+        if !((c >= B_0 && c <= B_9) || (c >= 65 && c <= 90) || (c >= B_A && c <= 122) || c == B_UNDERSCORE) { break; }
+        j = j + 1;
+    }
+    return j;
+}
+
 // The keyword slot of word s (nonempty, at most the longest fixed word), from its first, middle,
 // and last byte and its length: one slot per fixed word of the grammar (a test checks it; words
 // sharing a slot are found by `keyword_scan`). The first and last byte and the length alone do
