@@ -5,7 +5,7 @@
 // turbofish and chained projections, unit/tuple/record enum variants (plain and generic), all seven
 // compiler-known const constructors (`UnsafeCell.new`, `atomic.{U32,U64,Usize,Bool}.new`,
 // `sync.{Mutex,Once}.new`), DAG value sharing, `MAX_DATA_BYTES` enforcement, and E0904 for the
-// forms outside the const-expr list and for const cycles.
+// forms outside the const-expr list and for const cycles; `Uses` row ranges by item window.
 import consteval;
 import diag;
 import diag_sigs;
@@ -14,10 +14,12 @@ import dump;
 import files;
 import generated.terminals;
 import kinds;
+import resolve;
 import sigs;
 import test_kit;
 import typeck;
 import ir.types;
+import prims.search;
 import std.debug;
 import std.idx;
 import std.io;
@@ -26,6 +28,37 @@ import std.string;
 import std.vec;
 
 const NONE: u32 = idx.NONE;
+
+fn col_of(xs: &[u32]) -> vec.Vec<u32> {
+    let mut v = vec.Vec::<u32>.new();
+    v.extend_from_slice(xs);
+    return v;
+}
+
+// `Uses.range` searches the rows of one item: the rows a search of the whole key column finds,
+// for items with rows, without, and past the last one.
+test fn use_ranges_by_item() {
+    let items = [0u32, 0, 0, 2, 2, 5, 5, 5, 5];
+    let nodes = [1u32, 1, 4, 0, 3, 2, 2, 2, 9];
+    let offs = [3u32, 8, 2, 1, 6, 0, 4, 7, 5];
+    let mut tag = vec.Vec::<u8>.new();
+    for _ in 0..items.len() { tag.push(0); }
+    let r = resolve.Names.{ item: col_of(&items), node: col_of(&nodes), off: col_of(&offs), tag: tag, target: col_of(&nodes), unres: vec.Vec::<u64>.new(), lost: vec.Vec::<u64>.new() };
+    let u = consteval.Uses.new(&r);
+    for i in 0..8u32 {
+        for n in 0..11u32 {
+            let k = search.pair(i, n);
+            let (lo, hi) = u.range(i, n);
+            debug.assert(lo == search.lower_bound(u.key.as_slice(), k) && hi == search.upper_bound(u.key.as_slice(), k), "the rows at (item, node)");
+        }
+    }
+    let (a1, b1) = u.window(1);
+    debug.assert(a1 == 3 && b1 == 3, "an item without rows");
+    let (a7, b7) = u.window(7);
+    debug.assert(a7 == 9 && b7 == 9, "past the last item");
+    debug.assert(u.at_end(5, 2, 7) == 7 && u.at_end(5, 2, 4) == NONE && u.last(0, 1) == 1, "a chain's last row");
+    debug.assert(u.at_end(1, 0, 0) == NONE && u.last(9, 0) == NONE, "no rows");
+}
 
 fn build_single(src: &str) -> (test_kit.Out, sigs.Sigs) {
     let o = test_kit.single(src);

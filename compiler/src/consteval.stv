@@ -111,7 +111,8 @@ const K_BOUND: u8 = node_kinds.KIND_BOUND;
 const K_BLOCK: u8 = node_kinds.KIND_BLOCK;
 
 // The resolutions of every use, by (item, key node), then offset: `resolve`'s rows with a
-// search key.
+// search key. `item_lo`: the rows of item i are item_lo[i]..item_lo[i + 1], for every item up
+// to the last row's (empty: the rows are searched whole).
 pub struct Uses {
     pub key: vec.Vec<u64>,
     pub off: vec.Vec<u32>,
@@ -119,6 +120,21 @@ pub struct Uses {
     pub target: vec.Vec<u32>,
     pub unres: vec.Vec<u64>,
     pub lost: vec.Vec<u64>,
+    pub item_lo: vec.Vec<u32>,
+}
+
+// The first row of each item of keys sorted by (item, node), from item 0 to the last row's, then
+// the row count.
+fn item_starts(key: &[u64]) -> vec.Vec<u32> {
+    let n = key.len();
+    let ni = if n == 0 then 0 else (key[n - 1] >> 32) as usize + 1;
+    let mut out = vec.Vec::<u32>.with_capacity(ni + 1);
+    let mut r: usize = 0;
+    for i in 0..ni + 1 {
+        while r < n && ((key[r] >> 32) as usize) < i { r = r + 1; }
+        out.push(r as% u32);
+    }
+    return out;
 }
 
 impl Uses {
@@ -138,14 +154,25 @@ impl Uses {
         unres.extend_from_slice(r.unres.as_slice());
         let mut lost = vec.Vec::<u64>.new();
         lost.extend_from_slice(r.lost.as_slice());
-        return Uses.{ key: key, off: off, tag: tag, target: target, unres: unres, lost: lost };
+        let item_lo = item_starts(key.as_slice());
+        return Uses.{ key: key, off: off, tag: tag, target: target, unres: unres, lost: lost, item_lo: item_lo };
     }
 
+    // The rows of item i: a..b.
+    pub fn window(&self, i: u32) -> (usize, usize) {
+        let w = self.item_lo.as_slice();
+        let n = self.key.len();
+        if w.len() == 0 { return (0, n); }
+        let k = i as usize;
+        if k + 1 >= w.len() { return (n, n); }
+        return (w[k] as usize, w[k + 1] as usize);
+    }
+
+    // The rows of item i at key node n.
     pub fn range(&self, i: u32, n: u32) -> (usize, usize) {
-        let k = search.pair(i, n);
-        let lo = search.lower_bound(self.key.as_slice(), k);
-        let hi = search.upper_bound(self.key.as_slice(), k);
-        return (lo, hi);
+        let (a, b) = self.window(i);
+        let (lo, hi) = search.equal_range(&self.key.as_slice()[a..b], search.pair(i, n));
+        return (a + lo, a + hi);
     }
 
     pub fn at_end(&self, i: u32, n: u32, off: u32) -> u32 {
