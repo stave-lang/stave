@@ -1874,12 +1874,6 @@ test fn alias_assoc_fn_value_and_method_recv() {
     debug.assert(test_kit.has(out_v.as_slice(), "ret @"), "Alias.triple lowers to fn item reference");
 }
 
-fn cleanup_embed_lw_chain_tmp(dir: &str, raw: &str, empty: &str) {
-    let _ = io.remove_file(raw);
-    let _ = io.remove_file(empty);
-    let _ = io.remove_dir(dir);
-}
-
 test fn embed_bytes_direct_and_const_lowering() {
     let ns = time.now_ns();
     let dir = f"/tmp/stave-test-embed-lw-chain-{ns}";
@@ -1928,5 +1922,7 @@ test fn embed_bytes_direct_and_const_lowering() {
     }
     // Three jobs lower direct embed_bytes, const C (sharing raw.bin bytes), and empty.bin.
     debug.assert(lo.jobs.st_lo.len() == 3 && lo.jobs.str_of(0).eq(lo.jobs.str_of(1)), "direct and const C emit identical raw.bin bytes and empty.bin emits separate entry");
-    cleanup_embed_lw_chain_tmp(dir.as_str(), raw_path.as_str(), empty_path.as_str());
+    let _ = io.remove_file(raw_path.as_str());
+    let _ = io.remove_file(empty_path.as_str());
+    let _ = io.remove_dir(dir.as_str());
 }
