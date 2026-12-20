@@ -3090,8 +3090,8 @@ const SORT_INSERTION_MAX: usize = 16;
 fn swap_at<T: view>(xs: &mut [T], i: usize, j: usize) {
     if i == j { return; }
     let p = mem.slice_ptr_mut(xs);
-    let a = mem.add_mut(p, i);
-    let b = mem.add_mut(p, j);
+    let a = unsafe("i < xs.len() (callers): element i of xs") mem.offset_mut(p, i);
+    let b = unsafe("j < xs.len() (callers): element j of xs") mem.offset_mut(p, j);
     unsafe("i != j, both < xs.len(): two distinct initialized elements of xs, moved out and refilled; swapping within xs stores no foreign borrow") {
         let tmp = a.read();
         a.write(b.read());

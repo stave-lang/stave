@@ -70,12 +70,25 @@ pub fn dangling<T: view>() -> *mut T {
     return type_align::<T>() as *mut T;
 }
 
+// p + i elements; an address past usize traps `Overflow`.
 pub fn add<T: view>(p: *const T, i: usize) -> *const T {
     return ((p as usize) + i * type_size::<T>()) as *const T;
 }
 
 pub fn add_mut<T: view>(p: *mut T, i: usize) -> *mut T {
     return ((p as usize) + i * type_size::<T>()) as *mut T;
+}
+
+// p + i elements without the overflow checks of `add`: an allocation never reaches past usize,
+// so an offset inside one cannot wrap.
+pub unsafe("p + i * size_of::<T>() stays inside the allocation p points into, or one past its end")
+fn offset<T: view>(p: *const T, i: usize) -> *const T {
+    return ((p as usize) +% i *% type_size::<T>()) as *const T;
+}
+
+pub unsafe("p + i * size_of::<T>() stays inside the allocation p points into, or one past its end")
+fn offset_mut<T: view>(p: *mut T, i: usize) -> *mut T {
+    return ((p as usize) +% i *% type_size::<T>()) as *mut T;
 }
 
 // (data, len) of a slice and of a str (A3).
