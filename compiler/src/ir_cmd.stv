@@ -210,26 +210,10 @@ fn finish_phase(file: &string.String, ph: &str, m: &mut model.Module, want_out: 
 }
 
 fn optimize_direct(file: &string.String, m: &mut model.Module, lim: &decide.Limits, n: u64, show: u8, verify: bool, want_text: bool, out: &mut vec.Vec<u8>, err: &mut vec.Vec<u8>) -> i32 {
-    canon.canon(m);
-    let mut r: u64 = 1;
-    while r <= n {
-        let last = r == n;
-        if expand_step(m, lim, r, last, show, out) { return 0; }
-        let want_in = last && show == SHOW_INLINE && want_text;
-        let rc_in = finish_phase(file, "inline", m, want_in, verify, out, err);
-        if rc_in != 0 { return rc_in; }
-        if want_in { return 0; }
-        clean_step(m);
-        let rc_cl = finish_phase(file, "clean", m, last && show == SHOW_CLEAN && want_text, verify, out, err);
-        if rc_cl != 0 { return rc_cl; }
-        r = r + 1;
-    }
-    if show == SHOW_OUTPUT {
-        base_step(m);
-        return finish_phase(file, "base", m, want_text, true, out, err);
-    }
-    return 0;
+    return optimize_in(file, m, lim, n, show, verify, want_text, no_after, out, err);
 }
+
+fn no_after(_m: &mut model.Module, _r: u64, _ph: u8) {}
 
 // `ir opt` on the loaded `release checked` module m of FILE: canonical, then n rounds of rule P1,
 // then (show SHOW_OUTPUT) the base passes and `canon` at level `opt`. Exit 0 with what `show`
@@ -238,26 +222,31 @@ fn optimize_direct(file: &string.String, m: &mut model.Module, lim: &decide.Limi
 // every phase of every round (P4). `after(m, r, ph)` runs on the canonical module after phase ph
 // (SHOW_INLINE, SHOW_CLEAN, SHOW_OUTPUT) of round r (0 for B) before it is checked.
 pub fn optimize(file: &string.String, m: &mut model.Module, lim: &decide.Limits, n: u64, show: u8, verify: bool, after: fn(&mut model.Module, u64, u8), out: &mut vec.Vec<u8>, err: &mut vec.Vec<u8>) -> i32 {
+    return optimize_in(file, m, lim, n, show, verify, true, after, out, err);
+}
+
+// `optimize`; without `want_text` nothing is printed into out (the module is still checked).
+fn optimize_in(file: &string.String, m: &mut model.Module, lim: &decide.Limits, n: u64, show: u8, verify: bool, want_text: bool, after: fn(&mut model.Module, u64, u8), out: &mut vec.Vec<u8>, err: &mut vec.Vec<u8>) -> i32 {
     canon.canon(m);
     let mut r: u64 = 1;
     while r <= n {
         let last = r == n;
         if expand_step(m, lim, r, last, show, out) { return 0; }
         after(m, r, SHOW_INLINE);
-        let want_in = last && show == SHOW_INLINE;
+        let want_in = last && show == SHOW_INLINE && want_text;
         let rc_in = finish_phase(file, "inline", m, want_in, verify, out, err);
         if rc_in != 0 { return rc_in; }
         if want_in { return 0; }
         clean_step(m);
         after(m, r, SHOW_CLEAN);
-        let rc_cl = finish_phase(file, "clean", m, last && show == SHOW_CLEAN, verify, out, err);
+        let rc_cl = finish_phase(file, "clean", m, last && show == SHOW_CLEAN && want_text, verify, out, err);
         if rc_cl != 0 { return rc_cl; }
         r = r + 1;
     }
     if show == SHOW_OUTPUT {
         base_step(m);
         after(m, 0, SHOW_OUTPUT);
-        return finish_phase(file, "base", m, true, true, out, err);
+        return finish_phase(file, "base", m, want_text, true, out, err);
     }
     return 0;
 }
