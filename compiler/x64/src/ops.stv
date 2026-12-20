@@ -57,6 +57,14 @@ fn is_zero(k: Option<arith.I128>) -> bool {
     }
 }
 
+// Whether `bits` of precision p are a NaN.
+fn is_nan_bits(p: inst.Prec, bits: u64) -> bool {
+    match p {
+        inst.Prec.F32 => { return (bits & 0x7f80_0000) == 0x7f80_0000 && (bits & 0x007f_ffff) != 0; }
+        inst.Prec.F64 => { return (bits & 0x7ff0_0000_0000_0000) == 0x7ff0_0000_0000_0000 && (bits & 0x000f_ffff_ffff_ffff) != 0; }
+    }
+}
+
 fn fits_i32(v: i64) -> bool {
     return v >= -0x8000_0000 && v <= 0x7fff_ffff;
 }
@@ -1526,11 +1534,7 @@ impl cg.Cg {
     pub fn float_op(&mut self, op: u16, p: inst.Prec, args: cg.Args, v: u32) -> Result<(), cg.Fault> {
         if op == tk.IR_T_KW_NEG {
             let r = self.take_x(self.arg(args, 0)?, p)?;
-            match p {
-                inst.Prec.F32 => { cg.ck(self.a.mov_ri(asm.Size.D, cg.S0, 0x8000_0000))?; }
-                inst.Prec.F64 => { cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, MIN64))?; }
-            }
-            cg.ck(self.a.mov_xg(asm.Size.Q, cg.xs0(), cg.S0))?;
+            self.load_mask(p, true)?;
             cg.ck(self.a.logic_p(inst.PLogic.Xor, p, r, asm.XRm.X(cg.xs0())))?;
             return self.bind(v, cg.R.X(r));
         }
@@ -1547,10 +1551,109 @@ impl cg.Cg {
         } else {
             return Result.Err(cg.bad("not a float binary op"));
         }
-        let bx = self.read_x(self.arg(args, 1)?, p)?;
-        let r = self.take_x(self.arg(args, 0)?, p)?;
-        cg.ck(self.a.sse(sop, p, r, asm.XRm.X(bx)))?;
+        let mut a = self.arg(args, 0)?;
+        let mut b = self.arg(args, 1)?;
+        // `add` and `mul` commute: only the sign and payload of a NaN result may change, and
+        // those are unspecified
+        if (op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_MUL) && self.swap_float(a, b) {
+            a = self.arg(args, 1)?;
+            b = self.arg(args, 0)?;
+        }
+        let bm = self.float_rm(b, p)?;
+        let r = self.float_take(a, p)?;
+        cg.ck(self.a.sse(sop, p, r, bm))?;
         return self.bind(v, cg.R.X(r));
+    }
+
+    // Whether a float `a op b` of a commutative op runs as `b op a`: a constant goes second (a
+    // memory operand), and a value whose register the op may take becomes the destination.
+    fn swap_float(&self, a: cg.Opnd, b: cg.Opnd) -> bool {
+        if b.kind == model.O_CONST { return false; }
+        if a.kind == model.O_CONST { return true; }
+        return !self.in_own_xreg(a) && self.in_own_xreg(b);
+    }
+
+    fn in_own_xreg(&self, o: cg.Opnd) -> bool {
+        if o.kind != model.O_VALUE { return false; }
+        match self.vreg_x(o.id) {
+            Option.Some(x) => {
+                if self.takeable(o.id) { return true; }
+                match self.hint {
+                    Option.Some(h) => {
+                        match h {
+                            cg.R.X(y) => { return y.num() == x.num() && !self.locked(h); }
+                            _ => { return false; }
+                        }
+                    }
+                    Option.None => { return false; }
+                }
+            }
+            Option.None => { return false; }
+        }
+    }
+
+    // The bits of a float constant operand, if it is one.
+    fn float_bits(&self, o: cg.Opnd) -> Option<u64> {
+        if o.kind != model.O_CONST { return Option.None; }
+        match self.const_bits(o) {
+            Option.Some(x) => { return Option.Some(x as% u64); }
+            Option.None => { return Option.None; }
+        }
+    }
+
+    // The constant `bits` of precision p in the fn's pool (scalar operands need no alignment).
+    fn pool_scalar(&mut self, p: inst.Prec, bits: u64) -> asm.Mem {
+        let n: usize = match p {
+            inst.Prec.F32 => 4,
+            inst.Prec.F64 => 8,
+        };
+        let mut b: [u8; 8] = [0; 8];
+        for i in 0..8usize {
+            b[i] = (bits >> ((i * 8) as u64)) as% u8;
+        }
+        return self.vpool_mem(&b[0..n]);
+    }
+
+    // A float operand as the source of an SSE op: a constant other than +0.0 (which `xorps`
+    // makes) from the pool, else a register.
+    fn float_rm(&mut self, o: cg.Opnd, p: inst.Prec) -> Result<asm.XRm, cg.Fault> {
+        match self.float_bits(o) {
+            Option.Some(bits) => {
+                if bits != 0 { return Result.Ok(asm.XRm.M(self.pool_scalar(p, bits))); }
+            }
+            Option.None => {}
+        }
+        return Result.Ok(asm.XRm.X(self.read_x(o, p)?));
+    }
+
+    // A float operand in a register: a constant other than +0.0 is one load from the pool.
+    fn float_reg(&mut self, o: cg.Opnd, p: inst.Prec, take: bool) -> Result<asm.Xmm, cg.Fault> {
+        match self.float_bits(o) {
+            Option.Some(bits) => {
+                if bits != 0 {
+                    let m = self.pool_scalar(p, bits);
+                    let x = self.alloc_x()?;
+                    cg.ck(self.a.movs(p, x, asm.XRm.M(m)))?;
+                    return Result.Ok(x);
+                }
+            }
+            Option.None => {}
+        }
+        return if take then self.take_x(o, p) else self.read_x(o, p);
+    }
+
+    fn float_take(&mut self, o: cg.Opnd, p: inst.Prec) -> Result<asm.Xmm, cg.Fault> {
+        return self.float_reg(o, p, true);
+    }
+
+    // xs0 = the sign mask (`sign`) or the magnitude mask of precision p, from the pool.
+    fn load_mask(&mut self, p: inst.Prec, sign: bool) -> Result<(), cg.Fault> {
+        let bits = match p {
+            inst.Prec.F32 => (if sign then 0x8000_0000u64 else 0x7fff_ffffu64),
+            inst.Prec.F64 => (if sign then 0x8000_0000_0000_0000u64 else 0x7fff_ffff_ffff_ffffu64),
+        };
+        let m = self.pool_scalar(p, bits);
+        return cg.ck(self.a.movs(p, cg.xs0(), asm.XRm.M(m)));
     }
 
     // Scalar `f32` / `f64` math ops: `abs sqrt floor ceil round trunc copysign min max min_num
@@ -1562,12 +1665,7 @@ impl cg.Cg {
         };
         if op == tk.IR_T_KW_ABS {
             let r = self.take_x(self.arg(args, 0)?, p)?;
-            if is32 {
-                cg.ck(self.a.mov_ri(asm.Size.D, cg.S0, 0x7fff_ffff))?;
-            } else {
-                cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, MAX64))?;
-            }
-            cg.ck(self.a.mov_xg(asm.Size.Q, cg.xs0(), cg.S0))?;
+            self.load_mask(p, false)?;
             cg.ck(self.a.logic_p(inst.PLogic.And, p, r, asm.XRm.X(cg.xs0())))?;
             return self.bind(v, cg.R.X(r));
         }
@@ -1587,19 +1685,9 @@ impl cg.Cg {
         if op == tk.IR_T_KW_COPYSIGN {
             let bx = self.read_x(self.arg(args, 1)?, p)?;
             let r = self.new_x(self.arg(args, 0)?, p)?;
-            if is32 {
-                cg.ck(self.a.mov_ri(asm.Size.D, cg.S0, 0x7fff_ffff))?;
-            } else {
-                cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, MAX64))?;
-            }
-            cg.ck(self.a.mov_xg(asm.Size.Q, cg.xs0(), cg.S0))?;
+            self.load_mask(p, false)?;
             cg.ck(self.a.logic_p(inst.PLogic.And, p, r, asm.XRm.X(cg.xs0())))?;
-            if is32 {
-                cg.ck(self.a.mov_ri(asm.Size.D, cg.S0, 0x8000_0000))?;
-            } else {
-                cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, MIN64))?;
-            }
-            cg.ck(self.a.mov_xg(asm.Size.Q, cg.xs0(), cg.S0))?;
+            self.load_mask(p, true)?;
             cg.ck(self.a.logic_p(inst.PLogic.And, p, cg.xs0(), asm.XRm.X(bx)))?;
             cg.ck(self.a.logic_p(inst.PLogic.Or, p, r, asm.XRm.X(cg.xs0())))?;
             return self.bind(v, cg.R.X(r));
@@ -1610,28 +1698,46 @@ impl cg.Cg {
         return self.float_minmax(op, p, self.arg(args, 0)?, self.arg(args, 1)?, v);
     }
 
-    fn float_minmax(&mut self, op: u16, p: inst.Prec, a: cg.Opnd, b: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+    // min and max compute both operand orders, so they are symmetric (a NaN result's sign and
+    // payload are unspecified): a constant goes second, a memory operand from the pool. A
+    // constant that is not NaN needs no NaN test.
+    fn float_minmax(&mut self, op: u16, p: inst.Prec, a0: cg.Opnd, b0: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
         let min = op == tk.IR_T_KW_MIN || op == tk.IR_T_KW_MIN_NUM;
         let num = op == tk.IR_T_KW_MIN_NUM || op == tk.IR_T_KW_MAX_NUM;
         let sop = if min then inst.SseOp.Min else inst.SseOp.Max;
         let lop = if min then inst.PLogic.Or else inst.PLogic.And;
+        let swap = a0.kind == model.O_CONST && b0.kind != model.O_CONST;
+        let a = if swap then b0 else a0;
+        let b = if swap then a0 else b0;
+        let mut b_num = false;
+        match self.float_bits(b) {
+            Option.Some(bits) => { b_num = !is_nan_bits(p, bits); }
+            Option.None => {}
+        }
         let ax = self.read_x(a, p)?;
-        let bx = self.read_x(b, p)?;
+        let mut bx = ax;
+        let mut bm = asm.XRm.X(ax);
+        if b_num {
+            bm = self.float_rm(b, p)?;
+        } else {
+            bx = self.read_x(b, p)?;
+            bm = asm.XRm.X(bx);
+        }
         let r = self.alloc_x()?;
         let done = self.a.new_label();
         if !num {
             let unord = self.a.new_label();
-            cg.ck(self.a.ucomis(p, ax, asm.XRm.X(bx)))?;
+            cg.ck(self.a.ucomis(p, ax, bm))?;
             cg.ck(self.a.jcc(asm.Cond.P, unord))?;
             cg.ck(self.a.movs(p, r, asm.XRm.X(ax)))?;
-            cg.ck(self.a.sse(sop, p, r, asm.XRm.X(bx)))?;
-            cg.ck(self.a.movs(p, cg.xs0(), asm.XRm.X(bx)))?;
+            cg.ck(self.a.sse(sop, p, r, bm))?;
+            cg.ck(self.a.movs(p, cg.xs0(), bm))?;
             cg.ck(self.a.sse(sop, p, cg.xs0(), asm.XRm.X(ax)))?;
             cg.ck(self.a.logic_p(lop, p, r, asm.XRm.X(cg.xs0())))?;
             cg.ck(self.a.jmp(done))?;
             cg.ck(self.a.bind(unord))?;
             cg.ck(self.a.movs(p, r, asm.XRm.X(ax)))?;
-            cg.ck(self.a.sse(inst.SseOp.Add, p, r, asm.XRm.X(bx)))?;
+            cg.ck(self.a.sse(inst.SseOp.Add, p, r, bm))?;
             cg.ck(self.a.bind(done))?;
             return self.bind(v, cg.R.X(r));
         }
@@ -1640,25 +1746,31 @@ impl cg.Cg {
         let both_nan = self.a.new_label();
         cg.ck(self.a.ucomis(p, ax, asm.XRm.X(ax)))?;
         cg.ck(self.a.jcc(asm.Cond.P, a_nan))?;
-        cg.ck(self.a.ucomis(p, bx, asm.XRm.X(bx)))?;
-        cg.ck(self.a.jcc(asm.Cond.P, b_nan))?;
+        if !b_num {
+            cg.ck(self.a.ucomis(p, bx, bm))?;
+            cg.ck(self.a.jcc(asm.Cond.P, b_nan))?;
+        }
         cg.ck(self.a.movs(p, r, asm.XRm.X(ax)))?;
-        cg.ck(self.a.sse(sop, p, r, asm.XRm.X(bx)))?;
-        cg.ck(self.a.movs(p, cg.xs0(), asm.XRm.X(bx)))?;
+        cg.ck(self.a.sse(sop, p, r, bm))?;
+        cg.ck(self.a.movs(p, cg.xs0(), bm))?;
         cg.ck(self.a.sse(sop, p, cg.xs0(), asm.XRm.X(ax)))?;
         cg.ck(self.a.logic_p(lop, p, r, asm.XRm.X(cg.xs0())))?;
         cg.ck(self.a.jmp(done))?;
         cg.ck(self.a.bind(a_nan))?;
-        cg.ck(self.a.ucomis(p, bx, asm.XRm.X(bx)))?;
-        cg.ck(self.a.jcc(asm.Cond.P, both_nan))?;
-        cg.ck(self.a.movs(p, r, asm.XRm.X(bx)))?;
+        if !b_num {
+            cg.ck(self.a.ucomis(p, bx, bm))?;
+            cg.ck(self.a.jcc(asm.Cond.P, both_nan))?;
+        }
+        cg.ck(self.a.movs(p, r, bm))?;
         cg.ck(self.a.jmp(done))?;
-        cg.ck(self.a.bind(b_nan))?;
-        cg.ck(self.a.movs(p, r, asm.XRm.X(ax)))?;
-        cg.ck(self.a.jmp(done))?;
-        cg.ck(self.a.bind(both_nan))?;
-        cg.ck(self.a.movs(p, r, asm.XRm.X(ax)))?;
-        cg.ck(self.a.sse(inst.SseOp.Add, p, r, asm.XRm.X(bx)))?;
+        if !b_num {
+            cg.ck(self.a.bind(b_nan))?;
+            cg.ck(self.a.movs(p, r, asm.XRm.X(ax)))?;
+            cg.ck(self.a.jmp(done))?;
+            cg.ck(self.a.bind(both_nan))?;
+            cg.ck(self.a.movs(p, r, asm.XRm.X(ax)))?;
+            cg.ck(self.a.sse(inst.SseOp.Add, p, r, bm))?;
+        }
         cg.ck(self.a.bind(done))?;
         return self.bind(v, cg.R.X(r));
     }
@@ -1873,17 +1985,13 @@ impl cg.Cg {
                 match sk {
                     cg.Sk.Float(f) => {
                         let p = if f == vtypes.F32 then inst.Prec.F32 else inst.Prec.F64;
-                        let ax = self.read_x(a, p)?;
-                        let bx = self.read_x(b, p)?;
+                        self.ucomis_of(op, p, a, b)?;
                         if op == tk.IR_T_KW_EQ || op == tk.IR_T_KW_NE {
-                            cg.ck(self.a.ucomis(p, ax, asm.XRm.X(bx)))?;
                             return Result.Ok(if op == tk.IR_T_KW_EQ then cg.Jc.FloatEq else cg.Jc.FloatNe);
                         }
                         if op == tk.IR_T_KW_LT || op == tk.IR_T_KW_LE {
-                            cg.ck(self.a.ucomis(p, bx, asm.XRm.X(ax)))?;
                             return Result.Ok(cg.Jc.Flag(if op == tk.IR_T_KW_LT then asm.Cond.A else asm.Cond.Ae));
                         }
-                        cg.ck(self.a.ucomis(p, ax, asm.XRm.X(bx)))?;
                         return Result.Ok(cg.Jc.Flag(if op == tk.IR_T_KW_GT then asm.Cond.A else asm.Cond.Ae));
                     }
                     _ => {
@@ -1897,6 +2005,21 @@ impl cg.Cg {
                 }
             }
         }
+    }
+
+    // `ucomiss` / `ucomisd` of an `f32` / `f64` compare `a op b`: `b, a` for `lt le` (so an
+    // unordered pair fails `a` / `ae`), else `a, b`. The second operand may be a constant from
+    // the pool, the first is loaded from it.
+    fn ucomis_of(&mut self, op: u16, p: inst.Prec, a: cg.Opnd, b: cg.Opnd) -> Result<(), cg.Fault> {
+        let lt = op == tk.IR_T_KW_LT || op == tk.IR_T_KW_LE;
+        if op != tk.IR_T_KW_EQ && op != tk.IR_T_KW_NE && !lt && op != tk.IR_T_KW_GT && op != tk.IR_T_KW_GE {
+            return Result.Err(cg.bad("not a compare op"));
+        }
+        let first = if lt then b else a;
+        let second = if lt then a else b;
+        let fx = self.float_reg(first, p, false)?;
+        let sm = self.float_rm(second, p)?;
+        return cg.ck(self.a.ucomis(p, fx, sm));
     }
 
     // `eq ne lt le gt ge` on any scalar kind: the bool result.
@@ -1945,11 +2068,22 @@ impl cg.Cg {
             Option.Some(sk) => {
                 match sk {
                     cg.Sk.Float(f) => {
-                        let (ax, p) = self.float_in(a, f)?;
-                        let (bx, _) = self.float_in(b, f)?;
+                        let mut p = inst.Prec.F32;
+                        if f == vtypes.F32 || f == vtypes.F64 {
+                            p = if f == vtypes.F32 then inst.Prec.F32 else inst.Prec.F64;
+                            self.ucomis_of(op, p, a, b)?;
+                        } else {
+                            let (ax, ap) = self.float_in(a, f)?;
+                            let (bx, _) = self.float_in(b, f)?;
+                            p = ap;
+                            if op == tk.IR_T_KW_LT || op == tk.IR_T_KW_LE {
+                                cg.ck(self.a.ucomis(p, bx, asm.XRm.X(ax)))?;
+                            } else {
+                                cg.ck(self.a.ucomis(p, ax, asm.XRm.X(bx)))?;
+                            }
+                        }
                         let r = self.alloc_g()?;
                         if op == tk.IR_T_KW_EQ || op == tk.IR_T_KW_NE {
-                            cg.ck(self.a.ucomis(p, ax, asm.XRm.X(bx)))?;
                             let c1 = if op == tk.IR_T_KW_EQ then asm.Cond.E else asm.Cond.Ne;
                             let c2 = if op == tk.IR_T_KW_EQ then asm.Cond.Np else asm.Cond.P;
                             let lop = if op == tk.IR_T_KW_EQ then inst.AluOp.And else inst.AluOp.Or;
@@ -1957,10 +2091,8 @@ impl cg.Cg {
                             self.a.setcc(c2, cg.S0);
                             self.a.alu_rr(lop, asm.Size.B, r, cg.S0);
                         } else if op == tk.IR_T_KW_LT || op == tk.IR_T_KW_LE {
-                            cg.ck(self.a.ucomis(p, bx, asm.XRm.X(ax)))?;
                             self.a.setcc(if op == tk.IR_T_KW_LT then asm.Cond.A else asm.Cond.Ae, r);
                         } else if op == tk.IR_T_KW_GT || op == tk.IR_T_KW_GE {
-                            cg.ck(self.a.ucomis(p, ax, asm.XRm.X(bx)))?;
                             self.a.setcc(if op == tk.IR_T_KW_GT then asm.Cond.A else asm.Cond.Ae, r);
                         } else {
                             return Result.Err(cg.bad("not a compare op"));
