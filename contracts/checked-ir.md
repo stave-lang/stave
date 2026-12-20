@@ -722,11 +722,11 @@ the **Slots** rule still holds.
   up to the goal (stave-ir `witness`; mostly chains, every multiplier 1); an
   independent checker validates every witness, and every refutation of a contract check, before
   the check is deleted or the error reported, and a witness it refuses is a compiler bug (exit
-  3). The checker refuses on its own a body with a branch to `b0` from any block (also refused by
-  the IR verifier, which not every caller runs first): its facts read the params of `b0` as the
-  fn's arguments everywhere in the body and take `b0` to dominate every block. Release passes
-  remove no check an execution would reach (opt-passes.md "Order and invariants of level
-  `opt`"); the IR verifier runs again on their output.
+  3). The checker refuses on its own a body with a branch to `b0` from any block (the IR verifier
+  refuses it too), and a callee with one asserts none of its params: its facts read the params of
+  `b0` as the fn's arguments everywhere in the body and take `b0` to dominate every block.
+  Release passes remove no check an execution would reach (opt-passes.md "Order and invariants
+  of level `opt`"); the IR verifier runs again on their output.
   Compiler-made accesses (`for` over an array or slice, drop loops, array → slice coercion
   `addr.elem p 0` + `slice.make`) index below a length the generated code compares against.
 - **Memory hints**: `s.prefetch_<rw>_<loc>(i)` is `slice.ptr s` and the prefetch of it with `i`;

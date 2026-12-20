@@ -876,6 +876,21 @@ test fn goals_of_negated_compares() {
         "  %8 = not t1 %7",
         "  %9 = not t1 %8",
         "  %10 = not t1 %4",
+        "  %11 = le t1 %0 %1",
+        "  %12 = not t1 %11",
+        "  %13 = gt t1 %0 %1",
+        "  %14 = not t1 %13",
+        "  %15 = ge t1 %0 %1",
+        "  %16 = not t1 %15",
+        "  %17 = not t1 %7",
+        "  %18 = not t1 %17",
+        "  %19 = not t1 %18",
+        "  %20 = not t1 %19",
+        "  %21 = not t1 %20",
+        "  %22 = not t1 %21",
+        "  %23 = not t1 %22",
+        "  %24 = not t1 %23",
+        "  %25 = not t1 %24",
         "  ret",
         "}",
     ];
@@ -893,4 +908,14 @@ test fn goals_of_negated_compares() {
     debug.assert(ge.n == 1 && is_val(ge.g0.lo, 1) && is_val(ge.g0.hi, 0) && !ge.g0.is_lt, "!(a < b): b <= a");
     let lt = bfacts_fold.goals_of(&m, &bm, val_opnd(9));
     debug.assert(lt.n == 1 && is_val(lt.g0.lo, 0) && is_val(lt.g0.hi, 1) && lt.g0.is_lt, "!!(a < b): a < b");
+    let gt = bfacts_fold.goals_of(&m, &bm, val_opnd(12));
+    debug.assert(gt.n == 1 && is_val(gt.g0.lo, 1) && is_val(gt.g0.hi, 0) && gt.g0.is_lt, "!(a <= b): b < a");
+    let le = bfacts_fold.goals_of(&m, &bm, val_opnd(14));
+    debug.assert(le.n == 1 && is_val(le.g0.lo, 0) && is_val(le.g0.hi, 1) && !le.g0.is_lt, "!(a > b): a <= b");
+    let lt1 = bfacts_fold.goals_of(&m, &bm, val_opnd(16));
+    debug.assert(lt1.n == 1 && is_val(lt1.g0.lo, 0) && is_val(lt1.g0.hi, 1) && lt1.g0.is_lt, "!(a >= b): a < b");
+    // `witness.NOT_DEPTH` (8) `not`s are read through, one more is not.
+    let lt8 = bfacts_fold.goals_of(&m, &bm, val_opnd(24));
+    debug.assert(lt8.n == 1 && is_val(lt8.g0.lo, 0) && is_val(lt8.g0.hi, 1) && lt8.g0.is_lt, "8 nots over a < b: a < b");
+    debug.assert(bfacts_fold.goals_of(&m, &bm, val_opnd(25)).n == 0, "9 nots: no goal");
 }
