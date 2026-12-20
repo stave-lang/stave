@@ -1,0 +1,53 @@
+//~ STDOUT subslice_fixed_len_fresh.stdout
+// `&xs[a..b]` has a constant length only when `b` adds a constant to the very value the start
+// read: a start changed before the end is computed, a field read twice, and a `let mut` updated
+// between sub-slices in a loop each take the length `b - a` of the values read.
+import std.io;
+
+struct P {
+    n: usize,
+}
+
+fn bump(p: &mut usize) -> usize {
+    *p = *p + 1;
+    return *p;
+}
+
+fn mut_start(xs: &[u8]) -> usize {
+    let mut a: usize = 2;
+    let w = &xs[a..bump(&mut a) + 4];
+    let s = w[0];
+    let n = w.len();
+    io.print(f"bump {n} {s}\n");
+    return n;
+}
+
+fn field(xs: &[u8], p: &mut P) -> usize {
+    let w = &xs[p.n..p.n + 4];
+    return w.len();
+}
+
+fn main() -> i32 {
+    let b: [u8; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    let _ = mut_start(&b);
+    let mut p = P.{ n: 1 };
+    let f = field(&b, &mut p);
+    io.print(f"field {f}\n");
+    let mut a: usize = 0;
+    let mut l0: usize = 0;
+    let mut l1: usize = 0;
+    let mut l2: usize = 0;
+    for i in 0usize..3 {
+        let w = &b[a..a + 4];
+        if i == 0 {
+            l0 = w.len();
+        } else if i == 1 {
+            l1 = w.len();
+        } else {
+            l2 = w.len();
+        }
+        a = a + 2;
+    }
+    io.print(f"loop {l0} {l1} {l2}\n");
+    return 0;
+}

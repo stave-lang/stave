@@ -1,0 +1,18 @@
+//~ CHECK-ONLY
+// A const generic argument whose path the resolver left unresolved is its E0101 (or E0103)
+// alone, whatever its head: a step after a built-in type (`vec`, `never`, `u32`), `vec.Vec`
+// without its import, or a head no decl takes. No E0201 `const-arg` beside it.
+fn k<const N: usize>() -> usize {
+    return N;
+}
+
+fn main() -> i32 {
+    let a = k::<vec.Thing>(); //~ ERROR E0101
+    let b = k::<never.Thing>(); //~ ERROR E0101
+    let c = k::<vec.Vec>(); //~ ERROR E0101
+    let d = k::<u32.Thing>(); //~ ERROR E0101
+    let e = k::<mask.Thing>(); //~ ERROR E0101
+    let f = k::<Nope>(); //~ ERROR E0101
+    let g = k::<u32>(); //~ ERROR E0201
+    return 0;
+}

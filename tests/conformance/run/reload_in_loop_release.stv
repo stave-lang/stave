@@ -1,0 +1,156 @@
+//~ ARGS --release
+//~ STDOUT reload_in_loop_release.stdout
+// Helpers that test `i < v.len()` on a `&Vec` and then index it, called in loops that also write
+// memory: before the call (`push` to the same or another `Vec`, a print) or after it. The release
+// build inlines them; the bounds audit after the optimizer proves the index again from the reread
+// length, as no write lies on a path from the first read to the second that does not pass the
+// first again.
+import std.io;
+import std.vec;
+
+fn small_a(v: &vec.Vec<u64>, i: usize) -> u64 {
+    if i < v.len() { return v[i]; }
+    return 0;
+}
+
+fn small_b(v: &vec.Vec<u64>, i: usize) -> u64 {
+    if i < v.len() { return v[i]; }
+    return 0;
+}
+
+fn mid_a(v: &vec.Vec<u64>, i: usize) -> u64 {
+    if i < v.len() {
+        let a = v[i];
+        let c = a *% 31 +% 7;
+        let d = c ^ (c >> 7);
+        let e = d +% (a << 2);
+        let f = e *% 17 +% (a ^ 0x55);
+        let g = f ^ (f >> 3);
+        let h = g +% (g << 5) +% a;
+        return h ^ (h >> 9);
+    }
+    return 0;
+}
+
+fn mid_b(v: &vec.Vec<u64>, i: usize) -> u64 {
+    if i < v.len() {
+        let a = v[i];
+        let c = a *% 29 +% 5;
+        let d = c ^ (c >> 6);
+        let e = d +% (a << 3);
+        let f = e *% 13 +% (a ^ 0x33);
+        let g = f ^ (f >> 4);
+        let h = g +% (g << 7) +% a;
+        return h ^ (h >> 11);
+    }
+    return 0;
+}
+
+fn mid_c(v: &vec.Vec<u64>, i: usize) -> u64 {
+    if i < v.len() {
+        let a = v[i];
+        let c = a *% 37 +% 3;
+        let d = c ^ (c >> 5);
+        let e = d +% (a << 1);
+        let f = e *% 19 +% (a ^ 0x17);
+        let g = f ^ (f >> 2);
+        let h = g +% (g << 6) +% a;
+        return h ^ (h >> 10);
+    }
+    return 0;
+}
+
+fn mid_d(v: &vec.Vec<u64>, i: usize) -> u64 {
+    if i < v.len() {
+        let a = v[i];
+        let c = a *% 41 +% 11;
+        let d = c ^ (c >> 9);
+        let e = d +% (a << 4);
+        let f = e *% 23 +% (a ^ 0x71);
+        let g = f ^ (f >> 5);
+        let h = g +% (g << 3) +% a;
+        return h ^ (h >> 13);
+    }
+    return 0;
+}
+
+fn filled(n: usize) -> vec.Vec<u64> {
+    let mut v = vec.Vec::<u64>.new();
+    for i in 0..n { v.push(i as u64 *% 3 +% 1); }
+    return v;
+}
+
+// A small helper after a push to the same `Vec` in each iteration.
+fn push_then_small() -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    let mut acc: u64 = 0;
+    for i in 0..40usize {
+        v.push(i as u64);
+        acc = acc +% small_a(&v, i / 2);
+    }
+    return acc;
+}
+
+// A small helper in a loop that only reads.
+fn read_small() -> u64 {
+    let v = filled(40);
+    let mut acc: u64 = 0;
+    for i in 0..40usize {
+        acc = acc +% small_b(&v, i / 2);
+    }
+    return acc;
+}
+
+// A mid-size helper after a push to the same `Vec`.
+fn push_then_mid() -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    let mut acc: u64 = 0;
+    for i in 0..40usize {
+        v.push(i as u64);
+        acc = acc +% mid_a(&v, i / 2);
+    }
+    return acc;
+}
+
+// A mid-size helper with a print after the call in each iteration.
+fn mid_then_print() -> u64 {
+    let v = filled(8);
+    let mut acc: u64 = 0;
+    for i in 0..10usize {
+        acc = acc +% mid_b(&v, i);
+        io.print(f"  step {i}: {acc}\n");
+    }
+    return acc;
+}
+
+// A mid-size helper in a loop that only reads.
+fn read_mid() -> u64 {
+    let v = filled(40);
+    let mut acc: u64 = 0;
+    for i in 0..60usize {
+        acc = acc +% mid_c(&v, i);
+    }
+    return acc;
+}
+
+// A mid-size helper whose result is pushed to another `Vec`.
+fn mid_into_other() -> u64 {
+    let v = filled(40);
+    let mut w = vec.Vec::<u64>.new();
+    for i in 0..40usize { w.push(mid_d(&v, i / 2)); }
+    let mut acc: u64 = 0;
+    for i in 0..w.len() { acc = acc +% w[i]; }
+    return acc;
+}
+
+fn main() -> i32 {
+    let a = push_then_small();
+    let b = read_small();
+    let c = push_then_mid();
+    let d = mid_then_print();
+    let e = read_mid();
+    let f = mid_into_other();
+    io.print(f"push_then_small {a}\nread_small {b}\npush_then_mid {c}\n");
+    io.print(f"mid_then_print {d}\nread_mid {e}\nmid_into_other {f}\n");
+    return 0;
+}

@@ -714,6 +714,12 @@ impl asm.Asm {
         return self.simd_emit(0x0e00_0800 | arr.q() | (arr.size() << 22) | (op.opcode() << 12) | rrr(vd, vn, vm));
     }
 
+    // `pmull vd.1q, vn.1d, vm.1d`: the 128-bit carry-less product of the low doublewords
+    // (FEAT_PMULL).
+    pub fn pmull_1q(&mut self, vd: asm.VReg, vn: asm.VReg, vm: asm.VReg) -> Result<(), asm.EncError> {
+        return self.simd_emit(0x0ee0_e000 | rrr(vd, vn, vm));
+    }
+
     // `tbl/tbx vd.T, {vn.16b, ...}, vm.T` with `n` (1..=4) consecutive table registers from
     // `first` (numbers wrap from `v31` to `v0`); `8b` or `16b`.
     pub fn vtbl(&mut self, op: Tbl, arr: Arr, vd: asm.VReg, first: asm.VReg, n: u8, vm: asm.VReg) -> Result<(), asm.EncError> {

@@ -1,0 +1,49 @@
+//~ EXIT 101
+//~ STDOUT subslice_open_len.stdout
+//~ STDERR-CONTAINS "panic: Bounds at subslice_open_len.stv:16:13 in main.vec_from (thread 0)"
+// `xs[a..]` with `a` known at run time only: `a == len` is empty on a slice, a `vec.Vec`, and a
+// `&[T; N]` (its length from the type), and `a > len` traps `Bounds` at the `[`. The base is
+// evaluated once: a call with a side effect runs once per sub-slice.
+import std.io;
+import std.vec;
+
+fn slice_from(xs: &[u32], a: usize) -> usize {
+    return xs[a..].len();
+}
+
+fn vec_from(v: &vec.Vec<u32>, a: usize) -> usize {
+    let k: usize = 0;
+    return v[a..].len() + k;
+}
+
+fn arr_ref(a: &[u32; 4], i: usize) -> usize {
+    return a[i..].len();
+}
+
+fn pick(c: &mut u32, xs: &[u32]) -> &[u32] from xs {
+    *c += 1;
+    return xs;
+}
+
+fn main() -> i32 {
+    let arr: [u32; 3] = [1, 2, 3];
+    let s0 = slice_from(&arr, 3);
+    let mut v = vec.Vec::<u32>.new();
+    v.push(1);
+    v.push(2);
+    let v0 = vec_from(&v, 2);
+    let x: [u32; 4] = [0; 4];
+    let r0 = arr_ref(&x, 4);
+    let r = arr_ref(&x, 1);
+    io.print(f"s0 {s0} v0 {v0} r0 {r0} r {r}\n");
+    let mut c: u32 = 0;
+    let w = &pick(&mut c, &arr)[1..];
+    let n = w.len();
+    let f = w[0];
+    io.print(f"calls {c} len {n} first {f}\n");
+    let e = pick(&mut c, &arr)[3..].len();
+    io.print(f"calls {c} len {e}\n");
+    let bad = vec_from(&v, 3);
+    io.print(f"not reached {bad}\n");
+    return 0;
+}

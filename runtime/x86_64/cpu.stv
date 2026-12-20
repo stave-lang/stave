@@ -25,6 +25,7 @@ const AVX512VPOPCNTDQ: u64 = 1 << 13;
 const AVX512BITALG: u64 = 1 << 14;
 const AVX512FP16: u64 = 1 << 15;
 const AVX512BF16: u64 = 1 << 16;
+const PCLMUL: u64 = 1 << 25;
 
 // XCR0 state components the OS must enable: SSE and YMM (bits 1, 2) for VEX-encoded code, plus
 // opmask, ZMM_Hi256, Hi16_ZMM (bits 5, 6, 7) for EVEX-encoded code.
@@ -57,7 +58,7 @@ pub fn probe(hwcap: u64, hwcap2: u64) -> u64 {
     if max_leaf < 1 { return 0; }
     let (_, _, ecx1, _) = query(1, 0);
     let mut w: u64 = 0;
-    w = w | bit(ecx1, 20, SSE42) | bit(ecx1, 28, AVX) | bit(ecx1, 12, FMA) | bit(ecx1, 29, F16C);
+    w = w | bit(ecx1, 20, SSE42) | bit(ecx1, 28, AVX) | bit(ecx1, 12, FMA) | bit(ecx1, 29, F16C) | bit(ecx1, 1, PCLMUL);
     if max_leaf >= 7 {
         let (max_sub7, ebx7, ecx7, edx7) = query(7, 0);
         w = w | bit(ebx7, 5, AVX2);

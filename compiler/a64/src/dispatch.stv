@@ -10,10 +10,10 @@ import std.vec;
 // Applies `runtime.cpu.close` semantics to raw AArch64/CUDA bits: a feature stays iff every
 // feature it implies is also present in `raw`.
 fn close_raw_bits(raw: u64) -> u64 {
-    let cls = [profile.CLOSURE_NEON, profile.CLOSURE_FP16, profile.CLOSURE_DOTPROD, profile.CLOSURE_BF16, profile.CLOSURE_SVE, profile.CLOSURE_SVE2, profile.MASK_CUDA];
-    let bits = [profile.MASK_NEON, profile.MASK_FP16, profile.MASK_DOTPROD, profile.MASK_BF16, profile.MASK_SVE, profile.MASK_SVE2, profile.MASK_CUDA];
+    let cls = [profile.CLOSURE_NEON, profile.CLOSURE_FP16, profile.CLOSURE_DOTPROD, profile.CLOSURE_BF16, profile.CLOSURE_SVE, profile.CLOSURE_SVE2, profile.MASK_CUDA, profile.CLOSURE_PMULL];
+    let bits = [profile.MASK_NEON, profile.MASK_FP16, profile.MASK_DOTPROD, profile.MASK_BF16, profile.MASK_SVE, profile.MASK_SVE2, profile.MASK_CUDA, profile.MASK_PMULL];
     let mut out: u64 = 0;
-    for i in 0..7usize {
+    for i in 0..8usize {
         if (raw & cls[i]) == cls[i] { out = out | bits[i]; }
     }
     return out;

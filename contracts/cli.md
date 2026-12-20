@@ -307,15 +307,16 @@ Outputs and statuses of the code-generating commands:
   `text-literal` hole: `, one of "a", "b"`), then per shape a blank line, `base shape` or
   `case <name>`, and indented `message:`, `label at <role>:`, `fix (<applicability>):`,
   `edit at <role>:` (the replacement quoted), and `help:` lines. In these templates a hole is written
-  `<name>` and braces are literal. A retired code prints `<code>: retired` and its rule. `--json`:
+  `<name>` and braces are literal. A retired code prints `<code>: retired` and `rule:` with its rule less the `retired: ` lead. `--json`:
   one object,
   `{"code","retired","rule","severity","area","located","holes":[{"name","kind","choices"}],
   "shapes":[{"case","message","labels":[{"at","text"}],"fix":{"description","applicability",
   "edits":[{"at","replacement"}]},"help"}]}` on one line, templates as the registry writes them
   (`{name}` a hole, `{{` and `}}` literal braces), `fix` and `help` absent for a shape without
   one, and a retired code only `code`, `retired`, `rule`. `--compiler auto|cpu|gpu` is accepted
-  (changes nothing); `-h`/`--help` prints usage and exits 0; an unregistered or malformed code is
-  exit 2.
+  (changes nothing); `-h`/`--help` prints the line `usage: stave explain EXXXX [--json] [--compiler auto|cpu|gpu]` and
+  exits 0; an unregistered or malformed code is a usage error (exit 2, nothing on stdout, also
+  with `--json`): ``stave: `E9999` is not a registered diagnostic code`` and the usage hint line.
 
 - `stave fmt [PKG_DIR | FILE...] [--check]`: rewrites each source file in the canonical layout
   (`compiler/src/pretty.stv`). Only `--check` and `-h`/`--help` are accepted. Only whitespace
@@ -361,8 +362,12 @@ past array length (traps `Bounds`, opt-passes.md P4); a loop bound (`cbr` condit
 `not` to `k < n`, `n > k`, or `k <= m < n` / `k < m <= n` / `k < m == n`) whose index is `u64`
 constant `k` or proved below `m` and `n` is a slice length; a reload index from the same field path
 (through no `UnsafeCell`) from a `slot` or `&T` param with a dominating earlier `load` and no
-intervening potentially writing op; and a block-param + constant index when length is fixed above
-and every incoming edge proves `arg + const < len`.
+potentially writing op on a path from that `load` to the reload that does not pass it again; and a
+block-param + constant index when length is fixed above and every incoming edge proves
+`arg + const < len`. An access needs no guard when it never runs: a trapping int op (`add`,
+`sub`, `mul`, `div`, `rem`, `shl`, `shr`, `neg`) on int constants that traps precedes it in its
+block, or no path from the entry reaches its block without passing such an op or along an edge of
+a `cbr` whose condition, a compare of two int operands that fold to constants, never takes it.
 
 Planned commands (exit codes as above):
 

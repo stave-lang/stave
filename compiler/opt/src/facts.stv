@@ -1,6 +1,6 @@
-// The facts of the inlining decision (contracts/opt-passes.md F1-F9): tables over the round's
+// The facts of the inlining decision (contracts/opt-passes.md F1-F10): tables over the round's
 // canonical input module, each computed once. The decision and the `inline` dump read these
-// tables, never the bodies again.
+// tables, never the bodies again; F10 is computed per fn, for the fns whose rows need it.
 //
 // Ids: fns by FuncId (instance-id rank); blocks and instructions by their module-wide rows of the
 // model. A site row's `b` and `k` are the block's index in its fn and the instruction's index in
@@ -12,10 +12,12 @@
 //   connected components (Tarjan): a component is complete only after every component it has an
 //   edge to, so its level is final when the component is found.
 // - E (F8) per fn: the first callee test it fails. L (F9) per row: the first caller test.
+// - F10 `in_loop` per row of one fn: its block's loop depth (B7) is at least 1.
 //
 // A verdict is a `V_*` code; the codes ascend in the test order of D6, so the first test a row
 // fails is the smallest failing code of E and L.
 import ir.bytes;
+import ir.cfg;
 import ir.features;
 import ir.generated.intrinsic_table;
 import ir.generated.ir_text_terminals;
@@ -48,7 +50,8 @@ pub const V_FEATURES: u8 = 9;
 pub const V_COLD: u8 = 10;
 pub const V_SIZE: u8 = 11;
 pub const V_SLOTS: u8 = 12;
-pub const V_BUDGET: u8 = 13;
+pub const V_AUDIT: u8 = 13;
+pub const V_BUDGET: u8 = 14;
 
 pub struct Facts {
     // F1: caller, block in the caller, index in the block, callee; the rows of fn f are
@@ -413,6 +416,19 @@ impl Facts {
             self.caller.push(v);
         }
     }
+}
+
+// F10: per site row of fn f (rows `site_off[f] .. site_off[f + 1]`), whether its block has loop
+// depth (B7) at least 1. The decision asks it only of a fn with a row that needs it.
+pub fn in_loop(m: &model.Module, fx: &Facts, f: usize) -> vec.Vec<bool> {
+    let g = cfg.of(m, f);
+    let lo = fx.site_off.as_slice()[f] as usize;
+    let hi = fx.site_off.as_slice()[f + 1] as usize;
+    let mut o = vec.Vec::<bool>.with_capacity(hi - lo);
+    for r in lo..hi {
+        o.push(g.depth.as_slice()[fx.site_b.as_slice()[r] as usize] > 0);
+    }
+    return o;
 }
 
 // F4: per block of the module, whether it reaches a block that ends in `ret`: from those blocks

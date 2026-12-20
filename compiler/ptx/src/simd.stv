@@ -1895,6 +1895,96 @@ fn emit_vec_permute_lookup(s: &mut cx.Cx, op: u16, ty: u32, res: u32, ol: usize)
     }
 }
 
+// `vec.lookup16`, lane by lane: an index from 128 on (bit 7 set) gives 0, any other reads the
+// table at its low four bits within the lane's 16-byte block.
+fn emit_vec_lookup16(s: &mut cx.Cx, ty: u32, res: u32, ol: usize) {
+    let (ok, ds) = shape_of(s, ty);
+    if !ok { return; }
+    let dst_id = s.agg_local(res);
+    if dst_id == cx.NONE { return; }
+    let (ok_tbl, tbl_id) = src_local_or_zero(s, ol);
+    let (ok_idx, idx_id) = src_local_or_zero(s, ol + 1);
+    if !ok_tbl || !ok_idx { return; }
+    let bc = raw_cls(1);
+    let brc = raw_rc(1);
+    let u64c = u64_cls();
+    for j in 0..ds.k {
+        let val = s.r.fresh(brc);
+        s.emit_zero_reg(brc, val);
+        if tbl_id != cx.NONE {
+            let ri = load_local_lane(s, idx_id, j as u64, bc, brc);
+            let i64_r = s.r.fresh(regs.B64);
+            s.convert("cvt", u64c, bc, true, regs.B64, i64_r, brc, ri);
+            let p_skip = s.r.fresh(regs.PRED);
+            s.op("setp.ge.u64 ");
+            s.emit_reg(regs.PRED, p_skip);
+            s.sep();
+            s.emit_reg(regs.B64, i64_r);
+            s.sep();
+            cx.push_int(&mut s.out, u64c, 128);
+            s.end();
+            let lid = s.out.len();
+            s.out.push(9);
+            s.out.push(64);
+            s.emit_reg(regs.PRED, p_skip);
+            bytes.push_str(&mut s.out, " bra $L__LKP_");
+            bytes.push_u64(&mut s.out, lid as u64);
+            s.end();
+            let low = s.r.fresh(regs.B64);
+            s.op("and.b64 ");
+            s.emit_reg(regs.B64, low);
+            s.sep();
+            s.emit_reg(regs.B64, i64_r);
+            s.sep();
+            cx.push_int(&mut s.out, u64c, 15);
+            s.end();
+            let p_base = s.r.fresh(regs.B64);
+            s.op("mov.u64 ");
+            s.emit_reg(regs.B64, p_base);
+            s.sep();
+            regs.push_local(&mut s.out, tbl_id);
+            s.end();
+            let p_elem = s.r.fresh(regs.B64);
+            s.op("add.u64 ");
+            s.emit_reg(regs.B64, p_elem);
+            s.sep();
+            s.emit_reg(regs.B64, low);
+            s.sep();
+            s.emit_reg(regs.B64, p_base);
+            s.end();
+            s.ld_space(".local", bc, brc, val, p_elem, (j - j % 16) as u64);
+            s.emit_space_label("$L__LKP_", lid);
+        }
+        store_local_lane(s, dst_id, j as u64, bc, brc, val);
+    }
+}
+
+// `vec.extract`: lane k of the vector's local.
+fn emit_vec_extract(s: &mut cx.Cx, res: u32, ol: usize) {
+    let vt = s.oty(ol);
+    let (ok, sh) = shape_of(s, vt);
+    if !ok { return; }
+    if sh.is_half {
+        s.fail("f16/bf16 lane extract has no PTX lowering");
+        return;
+    }
+    let (ok_src, src_id) = src_local_or_zero(s, ol);
+    if !ok_src { return; }
+    let (_, _, k) = s.konst_i128(ol + 1);
+    let lc = lane_cls(sh);
+    let lrc = lane_rc(sh);
+    let d = s.r.num.as_slice()[res as usize];
+    let r = load_local_lane(s, src_id, k * (sh.w as u64), lc, lrc);
+    s.op("mov");
+    bytes.push_str(&mut s.out, regs.reg_type(lrc));
+    s.out.push(32);
+    s.emit_reg(lrc, d);
+    s.sep();
+    s.emit_reg(lrc, r);
+    s.end();
+    s.renorm(lc, d);
+}
+
 fn emit_vec_compress_expand(s: &mut cx.Cx, compress: bool, ty: u32, res: u32, ol: usize) {
     let (ok1, sh) = shape_of(s, ty);
     let mt = s.oty(ol + 1);
@@ -2566,6 +2656,14 @@ pub fn select(s: &mut cx.Cx, i: usize) {
     }
     if op == tk.IR_T_VEC_DOT_PERMUTE || op == tk.IR_T_VEC_DOT_LOOKUP {
         emit_vec_permute_lookup(s, op, ty, res, ol);
+        return;
+    }
+    if op == tk.IR_T_VEC_DOT_LOOKUP16 {
+        emit_vec_lookup16(s, ty, res, ol);
+        return;
+    }
+    if op == tk.IR_T_VEC_DOT_EXTRACT {
+        emit_vec_extract(s, res, ol);
         return;
     }
     if op == tk.IR_T_VEC_DOT_COMPRESS || op == tk.IR_T_VEC_DOT_EXPAND {

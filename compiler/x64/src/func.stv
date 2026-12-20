@@ -122,6 +122,8 @@ struct Owned {
     kown: u8,
     first: vec.Vec<u32>,
     last: vec.Vec<u32>,
+    saves_at: vec.Vec<u32>,
+    saves_v: vec.Vec<u32>,
 }
 
 fn has_cpuid(m: &model.Module, fi: usize) -> bool {
@@ -223,7 +225,7 @@ fn reg_classes(g: &cg.Cg, cls: &[Option<abi.VCls>]) -> (vec.Vec<u8>, vec.Vec<boo
             let iu = row as% u32;
             let op = g.op(iu);
             let res = g.ins_res(iu);
-            if op == tk.IR_T_KW_CALL || op == tk.IR_T_CALL_DOT_IND || (op == tk.IR_T_INTR && intr_clobbers(m, row)) || ((op == tk.IR_T_VEC_DOT_FMA || op == tk.IR_T_KW_FMA) && !g.fx.fma) {
+            if g.clobbering(iu) {
                 if idx < clobbers.len() { clobbers.as_mut_slice()[idx] = true; }
             } else if op == tk.IR_T_KW_SLOT {
                 if res != cg.NONE && (res as usize) < nv { frame_addr.as_mut_slice()[res as usize] = true; }
@@ -271,7 +273,7 @@ fn ownership(m: &model.Module, fi: usize, order: &[u32], class: &[u8], clobbers:
     }
     let cls_pass1 = if pred then plain.as_slice() else class;
     let asg = regalloc.assign(m, fi, order, cls_pass1, clobbers, pools);
-    let regalloc.Assignment.{ reg: asg_reg, first: mut first, last: mut last, int_used: _, float_used: _ } = asg;
+    let regalloc.Assignment.{ reg: asg_reg, first: mut first, last: mut last, int_used: _, float_used: _, saves_at: mut saves_at, saves_v: mut saves_v } = asg;
     let mut gown: u16 = 0;
     let mut xown: u16 = 0;
     let mut reg = vec.Vec::<Option<cg.R>>.with_capacity(asg_reg.len());
@@ -306,8 +308,22 @@ fn ownership(m: &model.Module, fi: usize, order: &[u32], class: &[u8], clobbers:
             if v < first.len() { first.as_mut_slice()[v] = masg.first.as_slice()[v]; }
             if v < last.len() { last.as_mut_slice()[v] = masg.last.as_slice()[v]; }
         }
+        if masg.saves_at.len() > 0 {
+            // one list by instruction: the passes' lists are each by instruction
+            saves_at.extend_from_slice(masg.saves_at.as_slice());
+            saves_v.extend_from_slice(masg.saves_v.as_slice());
+            let by = sort.sort_perm(saves_at.as_slice());
+            let mut at = vec.Vec::<u32>.with_capacity(by.len());
+            let mut vs = vec.Vec::<u32>.with_capacity(by.len());
+            for k in 0..by.len() {
+                at.push(saves_at.as_slice()[by.as_slice()[k] as usize]);
+                vs.push(saves_v.as_slice()[by.as_slice()[k] as usize]);
+            }
+            saves_at = at;
+            saves_v = vs;
+        }
     }
-    return Owned.{ reg: reg, gown: gown, xown: xown, kown: kown, first: first, last: last };
+    return Owned.{ reg: reg, gown: gown, xown: xown, kown: kown, first: first, last: last, saves_at: saves_at, saves_v: saves_v };
 }
 
 // Per value: read in a block emitted before the block that defines it.
@@ -410,13 +426,16 @@ fn compile_with(m: &model.Module, cx: &cg.Ctx, f: u32, release: bool) -> Result<
             early = vec.Vec::<bool>.new();
             fin = ownership(m, fi, g.an.rpo.as_slice(), class.as_slice(), clobbers.as_slice());
         }
-        let Owned.{ reg: own_reg, gown: own_g, xown: own_x, kown: own_k, first: own_first, last: own_last } = fin;
+        let Owned.{ reg: own_reg, gown: own_g, xown: own_x, kown: own_k, first: own_first, last: own_last, saves_at: own_saves_at, saves_v: own_saves_v } = fin;
         g.own = own_reg;
         g.gown = own_g;
         g.xown = own_x;
         g.kown = own_k;
         g.first = own_first;
         g.last = own_last;
+        g.saves_at = own_saves_at;
+        g.saves_v = own_saves_v;
+        g.saved_in = col.filled(nv, cg.NONE);
         g.early = early;
         g.uses = use_counts(m, fi);
         g.folded = col.filled(nv, cg.NONE);
@@ -508,9 +527,29 @@ fn compile_with(m: &model.Module, cx: &cg.Ctx, f: u32, release: bool) -> Result<
 }
 
 impl cg.Cg {
+    // Whether instruction row i destroys the call-clobbered registers: a call, an intrinsic that
+    // counts as one, an `fma` emulated by a call. The register plan sees each value read where the
+    // IR reads it, so no transform may move a read past such an instruction: a value it does not
+    // cross may sit in a call-clobbered register.
+    pub fn clobbering(&self, i: u32) -> bool {
+        let op = self.op(i);
+        if op == tk.IR_T_KW_CALL || op == tk.IR_T_CALL_DOT_IND { return true; }
+        if op == tk.IR_T_INTR { return intr_clobbers(self.m, i as usize); }
+        return (op == tk.IR_T_VEC_DOT_FMA || op == tk.IR_T_KW_FMA) && !self.fx.fma;
+    }
+
+    // Whether a row in lo..hi is `clobbering`.
+    pub fn clobber_in(&self, lo: u32, hi: u32) -> bool {
+        for i in lo..hi {
+            if self.clobbering(i) { return true; }
+        }
+        return false;
+    }
+
     // ---- blocks
 
-    // The compare instruction of block row b that its `cbr` can emit itself.
+    // The compare instruction of block row b that its `cbr` can emit itself: none when a
+    // clobbering instruction lies between them (the compare would read its operands after it).
     fn fusable(&self, b: usize) -> u32 {
         let m = self.m;
         let kind = m.blk_tkind.as_slice()[b];
@@ -538,7 +577,7 @@ impl cg.Cg {
                 break;
             }
         }
-        if j == cg.NONE { return cg.NONE; }
+        if j == cg.NONE || self.clobber_in(j + 1, ih) { return cg.NONE; }
         let op = self.op(j);
         if op != tk.IR_T_KW_EQ && op != tk.IR_T_KW_NE && op != tk.IR_T_KW_LT && op != tk.IR_T_KW_LE && op != tk.IR_T_KW_GT && op != tk.IR_T_KW_GE {
             return cg.NONE;
@@ -675,6 +714,43 @@ impl cg.Cg {
 
     fn is_dead(&self, b: u32) -> bool {
         return (b as usize) < self.dead.len() && self.dead[b as usize];
+    }
+
+    // The entries `saves_at[s0..s1]` of instruction row i.
+    fn saves_of(&self, i: u32) -> (usize, usize) {
+        let n = self.saves_at.len();
+        if n == 0 { return (0, 0); }
+        let ilo = self.m.blk_ins_lo.as_slice()[self.blk_lo as usize];
+        if i < ilo { return (0, 0); }
+        let at = i - ilo;
+        let mut lo: usize = 0;
+        let mut hi = n;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.saves_at[mid] < at { lo = mid + 1; } else { hi = mid; }
+        }
+        let mut end = lo;
+        while end < n && self.saves_at[end] == at {
+            end = end + 1;
+        }
+        return (lo, end);
+    }
+
+    // Before (`out`) a clobbering instruction owned value v is live across: its register to its
+    // home, unless this block stored it already; after it: back. The home is not marked: the
+    // register stays where v is read.
+    fn cross_save(&mut self, v: u32, out: bool) -> Result<(), cg.Fault> {
+        let mut r = cg.R.K(0);
+        match self.owned(v) {
+            Option.Some(o) => { r = o; }
+            Option.None => { return Result.Err(cg.bad("internal: a saved value without a register")); }
+        }
+        let vi = v as usize;
+        if out && vi < self.saved_in.len() && self.saved_in[vi] == self.cur_at { return Result.Ok(()); }
+        let m = self.hmem(v)?;
+        if !out { return self.get_home(v, r, m); }
+        if vi < self.saved_in.len() { self.saved_in[vi] = self.cur_at; }
+        return self.put_home(v, r, m);
     }
 
     // The owned register of a param of the block's only successor, when instruction i's result
@@ -910,10 +986,17 @@ impl cg.Cg {
                 }
                 let mut folded = false;
                 if self.rel {
-                    if self.fold_addr(i, ih)? { folded = true; } else if self.fold_vload(i, ih)? { folded = true; }
+                    if self.fold_addr(i, ih)? { folded = true; } else if self.fold_vload(i, ih)? { folded = true; } else if self.fold_split(i, ih)? { folded = true; }
+                }
+                let (s0, s1) = self.saves_of(i);
+                for k in s0..s1 {
+                    self.cross_save(self.saves_v[k], true)?;
                 }
                 if i != self.fused && !folded { self.inst(i)?; }
                 self.end_inst(i)?;
+                for k in s0..s1 {
+                    self.cross_save(self.saves_v[k], false)?;
+                }
             }
             self.pos = n;
             self.term(b, next)?;

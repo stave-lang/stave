@@ -1097,14 +1097,14 @@ test fn or_pattern_bindings() {
 }
 
 test fn pattern_errors() {
-    let (d, _) = check("enum Tok { Plus, Num(u32) }\nstruct S { a: u32, b: bool, c: u8 }\nfn h() -> u32 {\n    return 0;\n}\nfn f(t: Tok, x: u32, s: S) -> u32 {\n    let a = match t {\n        Tok.Num(a, b) => 1,\n        Tok.Plus(z) => 2,\n        _ => 3,\n    };\n    let (p, q) = x;\n    let Tok.Plus = s;\n    let c = match x {\n        300 => 1,\n        0x => 2,\n        main.h => 3,\n        _ => 4,\n    };\n    let S.{ a } = s;\n    let S.{ a: _, a: y, b: _, c: _ } = s;\n    return 0;\n}\nfn main() {}\n");
+    let (d, _) = check("enum Tok { Plus, Num(u32) }\nstruct S { a: u32, b: bool, c: u8 }\nimpl S {\n    fn h() -> u32 {\n        return 0;\n    }\n}\nfn f(t: Tok, x: u32, s: S) -> u32 {\n    let a = match t {\n        Tok.Num(a, b) => 1,\n        Tok.Plus(z) => 2,\n        _ => 3,\n    };\n    let (p, q) = x;\n    let Tok.Plus = s;\n    let c = match x {\n        300 => 1,\n        0x => 2,\n        S.h => 3,\n        _ => 4,\n    };\n    let S.{ a } = s;\n    let S.{ a: _, a: y, b: _, c: _ } = s;\n    return 0;\n}\nfn main() {}\n");
     let m = messages(&d);
     let ms = m.as_slice();
     debug.assert(test_kit.has(ms, "`Tok.Num(a, b)` takes 1 arguments, found 2\n"), "a payload of another arity");
     debug.assert(test_kit.has(ms, "`Tok.Plus(z)` takes 0 arguments, found 1\n"), "a payload on a unit variant");
     debug.assert(test_kit.has(ms, "mismatched types: expected `u32`, found `(T1000, T1001)`\n"), "a tuple pattern for an int");
     debug.assert(test_kit.has(ms, "mismatched types: expected `S`, found `Tok`\n"), "a variant pattern for a struct");
-    debug.assert(test_kit.has(ms, "`main.h` is not a value\n"), "a path naming a fn");
+    debug.assert(test_kit.has(ms, "`S.h` is not a value\n"), "a path naming a fn");
     debug.assert(test_kit.has(ms, "literal `0x` is malformed\n"), "a malformed literal");
     debug.assert(test_kit.has(ms, "literal `300` is out of range for `u32`\n") == false, "300 fits a `u32`");
     debug.assert(test_kit.has(ms, "a pattern of `S` leaves fields out: `b, c`\n"), "a record pattern naming one of three fields");

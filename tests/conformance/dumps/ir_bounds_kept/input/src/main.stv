@@ -2,7 +2,9 @@
 // Every build, debug or release, keeps a bounds check it has no proof for, so both trap at the
 // same place. `n` is not known to be the length of `xs` (`first_n`: its check passes here), and
 // `i + 1` is one past what `i < xs.len()` covers (`pairs`: `xs[i]` is proven and loses its
-// check, `xs[i + 1]` traps in the last iteration).
+// check, `xs[i + 1]` traps in the last iteration). `&xs[a..b]` has a constant length K only when
+// `b` adds K to the very value of `a`: not for `a..=a + K` (`put_incl`), nor for a start computed
+// twice (`put_cast`); and an index K of it keeps its check (`put_over`).
 fn first_n(xs: &[u32], n: usize) -> u32 {
     let mut s: u32 = 0;
     for i in 0..n {
@@ -19,7 +21,31 @@ fn pairs(xs: &[u32]) -> u32 {
     return s;
 }
 
+fn put_incl(out: &mut [u8], n: usize) {
+    let w = &mut out[n..=n + 63];
+    w[63] = 6;
+}
+
+fn put_over(out: &mut [u8], n: usize, go: bool) {
+    let w = &mut out[n..n + 64];
+    if go {
+        w[64] = 7;
+    }
+}
+
+fn put_cast(out: &mut [u8], n: u32) {
+    let w = &mut out[n as usize..n as usize + 64];
+    w[63] = 8;
+}
+
 fn main() -> i32 {
+    let mut m: [u8; 200] = [0; 200];
+    put_incl(&mut m, 0);
+    put_over(&mut m, 0, false);
+    put_cast(&mut m, 100);
+    if m[63] != 6 || m[163] != 8 {
+        return 4;
+    }
     let a: [u32; 3] = [7, 8, 9];
     if first_n(&a, 3) != 24 {
         return 1;

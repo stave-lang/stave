@@ -1,0 +1,63 @@
+//~ STDOUT run_lookup16_extract.stdout
+//~ TARGET x86_64-linux-v2
+//~ TARGET x86_64-linux-v3
+//~ TARGET aarch64-linux
+// `tbl.lookup16(idx)` (0 where bit 7 of the index is set, else the table at its low four bits),
+// `v.extract::<K>()` on every lane type, and `split` / `join` of 16 bytes.
+import std.io;
+
+fn show(v: u8x16) {
+    let mut out: [u8; 16] = [0; 16];
+    v.store(&mut out, 0);
+    for j in 0usize..16 {
+        let x = out[j];
+        io.print(f"{x} ");
+    }
+    io.print(f"\n");
+}
+
+fn main() -> i32 {
+    let mut tb: [u8; 16] = [0; 16];
+    for j in 0usize..16 {
+        tb[j] = (100 + j) as% u8;
+    }
+    let ib: [u8; 16] = [0, 15, 16, 31, 0x80, 0x8f, 0xff, 7, 0x70, 0x7f, 1, 2, 3, 0x40, 0x41, 0x0f];
+    let t = u8x16.load(&tb, 0);
+    let i = u8x16.load(&ib, 0);
+    show(t.lookup16(i));
+    let ts = t.bitcast::<i8x16>();
+    let is = i.bitcast::<i8x16>();
+    show(ts.lookup16(is).bitcast::<u8x16>());
+
+    let sb: [i8; 16] = [1, -2, 3, -4, 5, -6, 7, -8, 9, -10, 11, -12, 13, -14, 15, -128];
+    let s = i8x16.load(&sb, 0);
+    let (e0, e5, e15) = (s.extract::<0>(), s.extract::<5>(), s.extract::<15>());
+    let u5 = i.extract::<5>();
+    io.print(f"i8 {e0} {e5} {e15} u8 {u5}\n");
+    let w = s.bitcast::<i16x8>();
+    let (w0, w7) = (w.extract::<0>(), w.extract::<7>());
+    let uw = s.bitcast::<u16x8>().extract::<7>();
+    io.print(f"i16 {w0} {w7} u16 {uw}\n");
+    let d = s.bitcast::<i32x4>();
+    let (d0, d3) = (d.extract::<0>(), d.extract::<3>());
+    let ud = s.bitcast::<u32x4>().extract::<3>();
+    io.print(f"i32 {d0} {d3} u32 {ud}\n");
+    let q = s.bitcast::<i64x2>();
+    let (q0, q1) = (q.extract::<0>(), q.extract::<1>());
+    let uq = s.bitcast::<u64x2>().extract::<1>();
+    io.print(f"i64 {q0} {q1} u64 {uq}\n");
+    let fb: [f32; 4] = [1.5, -2.25, 3.125, 4.0];
+    let f = f32x4.load(&fb, 0);
+    let (f0, f2, f3) = (f.extract::<0>(), f.extract::<2>(), f.extract::<3>());
+    let gb: [f64; 2] = [0.5, -7.75];
+    let g = f64x2.load(&gb, 0);
+    let (g0, g1) = (g.extract::<0>(), g.extract::<1>());
+    io.print(f"f32 {f0} {f2} {f3} f64 {g0} {g1}\n");
+
+    let (lo, hi) = t.split();
+    show(u8x16.join(hi, lo));
+    let l3 = lo.extract::<3>();
+    let h7 = hi.extract::<7>();
+    io.print(f"halves {l3} {h7}\n");
+    return 0;
+}

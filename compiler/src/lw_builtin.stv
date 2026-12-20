@@ -7,6 +7,7 @@ import lw;
 import lw_chain_st;
 import modules;
 import tc_facts;
+import ir.bytes;
 import ir.generated.ir_text_terminals as irt;
 import ir.model;
 import ir.types;
@@ -27,6 +28,12 @@ const BL_FLOAT_OP: u8 = lw_chain_st.BL_FLOAT_OP;
 const BL_FLOAT_CLAMP: u8 = lw_chain_st.BL_FLOAT_CLAMP;
 const BL_ROTATE: u8 = lw_chain_st.BL_ROTATE;
 const BL_INT_OP: u8 = lw_chain_st.BL_INT_OP;
+const BL_CLMUL: u8 = lw_chain_st.BL_CLMUL;
+
+// The features with a native carry-less multiply (`ir.features` bits): x86-64 `pclmul`, AArch64
+// `pmull`.
+const F_PCLMUL: u64 = 1u64 << 25;
+const F_PMULL: u64 = 1u64 << 26;
 
 // The scalar int methods with arguments, as `BL_INT_OP`'s sub-kind.
 const IM_MIN: u16 = 0;
@@ -131,6 +138,8 @@ impl lw.Lower {
             }
         } else if kind == BL_MUL_HI {
             self.finish_mul_hi(x, tok, ty, op0, aux, vs.as_slice());
+        } else if kind == BL_CLMUL {
+            self.finish_clmul(x, tok, ty, op0, aux, vs.as_slice());
         } else if kind == BL_WRITE || kind == BL_WRITE_STREAM {
             if vs.len() < 1 {
                 self.internal(tok, "write");
@@ -336,6 +345,109 @@ impl lw.Lower {
             return;
         }
         let r = self.op1(irt.IR_T_CAST_DOT_WRAP, t, hi);
+        self.value(r, t);
+    }
+
+    // Whether this fn's features (the target baseline and its `needs`) have the native
+    // carry-less multiply of the target's arch: then `clmul` / `clmul_hi` are IR ops, else the
+    // portable sequence (contracts/simd-ops.md "Carry-less multiply").
+    fn native_clmul(&self, x: &lw.In) -> bool {
+        // the target first: GPU kernels are lowered with the host's `x86`
+        if bytes.is_wasm_target(x.target) || bytes.is_gpu_target(x.target) { return false; }
+        let f = x.base | self.feats;
+        if x.x86 { return (f & F_PCLMUL) != 0; }
+        return (f & F_PMULL) != 0;
+    }
+
+    // The low 64 bits of the carry-less product of u64 values a and b (type u64t) by wrapping
+    // multiplies of every fourth bit: each kept bit below bit 60 gathers at most 15 product
+    // terms, so no carry reaches the next kept bit, and bit 64 and up are dropped.
+    fn soft_clmul(&mut self, u64t: u32, a: u64, b: u64) -> u64 {
+        let ms = [0x1111_1111_1111_1111u64, 0x2222_2222_2222_2222u64, 0x4444_4444_4444_4444u64, 0x8888_8888_8888_8888u64];
+        let mut xa = [lw.NO; 4];
+        let mut xb = [lw.NO; 4];
+        for k in 0..4usize {
+            let m = self.int(ms[k]);
+            xa[k] = self.op2(irt.IR_T_KW_AND, u64t, a, m);
+            xb[k] = self.op2(irt.IR_T_KW_AND, u64t, b, m);
+        }
+        let mut r = lw.NO;
+        for k in 0..4usize {
+            let mut z = lw.NO;
+            for i in 0..4usize {
+                let p = self.op2(irt.IR_T_MUL_DOT_WRAP, u64t, xa[i], xb[(k + 4 - i) % 4]);
+                z = if z == lw.NO then p else self.op2(irt.IR_T_KW_XOR, u64t, z, p);
+            }
+            let m = self.int(ms[k]);
+            let kept = self.op2(irt.IR_T_KW_AND, u64t, z, m);
+            r = if r == lw.NO then kept else self.op2(irt.IR_T_KW_OR, u64t, r, kept);
+        }
+        return r;
+    }
+
+    // `a.clmul(b)` (`clmul_hi`: bit 8 of aux) on an unsigned int of aux's low byte bits, type t.
+    pub fn finish_clmul(&mut self, x: &lw.In, tok: u32, t: u32, a: u64, aux: u32, vs: &[u64]) {
+        if vs.len() < 1 {
+            self.internal(tok, "clmul");
+            self.never_value();
+            return;
+        }
+        let b = vs[0];
+        let hi = (aux & 0x100) != 0;
+        let bits = aux & 0xff;
+        let native = self.native_clmul(x);
+        let u64t = self.t_int(false, types.W_64);
+        if bits == 64 {
+            if native {
+                let r = self.op2(if hi then irt.IR_T_KW_CLMUL_HI else irt.IR_T_KW_CLMUL, t, a, b);
+                self.value(r, t);
+                return;
+            }
+            if !hi {
+                let r = self.soft_clmul(t, a, b);
+                self.value(r, t);
+                return;
+            }
+            // From 32-bit halves (a = a1·2^32 ^ a0), whose products have degree at most 62 and
+            // so are exact in the low half: hi = a1b1 ^ ((a1b0 ^ a0b1) >> 32). No `reverse_bits`,
+            // which not every target lowers.
+            let m32 = self.int(0xffff_ffffu64);
+            let k32 = self.int(32);
+            let a0 = self.op2(irt.IR_T_KW_AND, t, a, m32);
+            let b0 = self.op2(irt.IR_T_KW_AND, t, b, m32);
+            let a1 = self.trapping(x, tok, irt.IR_T_KW_SHR, t, &[a, k32]);
+            let b1 = self.trapping(x, tok, irt.IR_T_KW_SHR, t, &[b, k32]);
+            if a1 == lw.NO || b1 == lw.NO {
+                self.never_value();
+                return;
+            }
+            let hh = self.soft_clmul(t, a1, b1);
+            let m1 = self.soft_clmul(t, a1, b0);
+            let m0 = self.soft_clmul(t, a0, b1);
+            let mid = self.op2(irt.IR_T_KW_XOR, t, m1, m0);
+            let ms = self.trapping(x, tok, irt.IR_T_KW_SHR, t, &[mid, k32]);
+            if ms == lw.NO {
+                self.never_value();
+                return;
+            }
+            let r = self.op2(irt.IR_T_KW_XOR, t, hh, ms);
+            self.value(r, t);
+            return;
+        }
+        // a narrower product of degree below 63 fits the low 64 bits
+        let wa = self.op1(irt.IR_T_KW_CAST, u64t, a);
+        let wb = self.op1(irt.IR_T_KW_CAST, u64t, b);
+        let p = if native then self.op2(irt.IR_T_KW_CLMUL, u64t, wa, wb) else self.soft_clmul(u64t, wa, wb);
+        let mut part = p;
+        if hi {
+            let k = self.int(bits as u64);
+            part = self.trapping(x, tok, irt.IR_T_KW_SHR, u64t, &[p, k]);
+            if part == lw.NO {
+                self.never_value();
+                return;
+            }
+        }
+        let r = self.op1(irt.IR_T_CAST_DOT_WRAP, t, part);
         self.value(r, t);
     }
 
@@ -643,6 +755,26 @@ impl lw.Lower {
             self.sig.push(pty);
             let aux = (if signed then 0x100u32 else 0u32) | bits;
             let bid = self.alloc_builtin(BL_MUL_HI, tok, pty, a, aux, 0);
+            self.frame3(lw_chain_st.OP_BUILTIN, NONE, bid as% u32, 0, 0);
+            self.push_args(args_node);
+            return;
+        }
+        if name.eq(mem.str_bytes("clmul")) || name.eq(mem.str_bytes("clmul_hi")) {
+            if self.tab.tag_of(pty) != types.TK_INT {
+                self.internal(tok, "clmul");
+                return;
+            }
+            let bits = self.tab.int_bits(pty);
+            let a = self.read(x, e);
+            self.pop_value();
+            if a == lw.NO {
+                self.never_value();
+                return;
+            }
+            self.sig.clear();
+            self.sig.push(pty);
+            let aux = (if name.eq(mem.str_bytes("clmul_hi")) then 0x100u32 else 0u32) | bits;
+            let bid = self.alloc_builtin(BL_CLMUL, tok, pty, a, aux, 0);
             self.frame3(lw_chain_st.OP_BUILTIN, NONE, bid as% u32, 0, 0);
             self.push_args(args_node);
             return;

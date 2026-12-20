@@ -1,0 +1,29 @@
+//~ EXIT 101
+//~ STDOUT subslice_fixed_len_wrap.stdout
+//~ STDERR-CONTAINS "panic: Bounds at subslice_fixed_len_wrap.stv:11:16 in main.win (thread 0)"
+// `&xs[a..a +% K]` (or `K +% a`) has length K only when it does not trap: an end that wraps is
+// below the start, which traps `Bounds` at the sub-slice even though the end is within the
+// length.
+import std.io;
+
+fn win(xs: &[u8], a: usize) -> usize {
+    let k: usize = 0;
+    let w = &xs[a..a +% 4];
+    return w.len() + k;
+}
+
+fn win_rev(xs: &[u8], a: usize) -> usize {
+    let w = &xs[a..4 +% a];
+    return w.len();
+}
+
+fn main() -> i32 {
+    let b: [u8; 8] = [0; 8];
+    let x = win(&b, 1);
+    let y = win_rev(&b, 2);
+    io.print(f"ok {x} {y}\n");
+    let m: usize = 0;
+    let bad = win(&b, m -% 2);
+    io.print(f"not reached {bad}\n");
+    return 0;
+}

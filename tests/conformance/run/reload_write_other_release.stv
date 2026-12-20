@@ -1,0 +1,98 @@
+//~ ARGS --release
+//~ STDOUT reload_write_other_release.stdout
+// Helpers that test `i < v.len()` on a `&Vec` param and write another object before they index
+// `v` (a `push` to a `&mut Vec` param, a store through a `&mut u64` param), called in loops. In its
+// own call nothing writes the bytes of `v` (a `&` param), so the index needs no check there; a copy
+// in the caller would lose that fact, so the release build keeps these calls (verdict `audit`)
+// and builds like the debug one.
+import std.io;
+import std.vec;
+
+fn push_mid(v: &vec.Vec<u64>, w: &mut vec.Vec<u64>, i: usize) -> u64 {
+    if i < v.len() {
+        w.push(i as u64);
+        let a = v[i];
+        let c = a *% 31 +% 7;
+        let d = c ^ (c >> 7);
+        let e = d +% (a << 2);
+        let f = e *% 17 +% (a ^ 0x55);
+        let g = f ^ (f >> 3);
+        let h = g +% (g << 5) +% a;
+        return h ^ (h >> 9);
+    }
+    return 0;
+}
+
+fn count_mid(v: &vec.Vec<u64>, cnt: &mut u64, i: usize) -> u64 {
+    if i < v.len() {
+        *cnt = *cnt + 1;
+        let a = v[i];
+        let c = a *% 29 +% 5;
+        let d = c ^ (c >> 6);
+        let e = d +% (a << 3);
+        let f = e *% 13 +% (a ^ 0x33);
+        let g = f ^ (f >> 4);
+        let h = g +% (g << 7) +% a;
+        return h ^ (h >> 11);
+    }
+    return 0;
+}
+
+fn count_small(v: &vec.Vec<u64>, cnt: &mut u64, i: usize) -> u64 {
+    if i < v.len() {
+        *cnt = *cnt + 1;
+        return v[i];
+    }
+    return 0;
+}
+
+fn push_small(v: &vec.Vec<u64>, w: &mut vec.Vec<u64>, i: usize) -> u64 {
+    if i < v.len() {
+        w.push(i as u64);
+        return v[i];
+    }
+    return 0;
+}
+
+fn count_looped(v: &vec.Vec<u64>, cnt: &mut u64, n: usize) -> u64 {
+    let mut s: u64 = 0;
+    for k in 0..n {
+        if k < v.len() {
+            *cnt = *cnt + 1;
+            s = s +% v[k];
+        }
+    }
+    return s;
+}
+
+fn filled(n: usize) -> vec.Vec<u64> {
+    let mut v = vec.Vec::<u64>.new();
+    for i in 0..n { v.push(i as u64 *% 3); }
+    return v;
+}
+
+fn main() -> i32 {
+    let mut v = filled(30);
+    let mut w = vec.Vec::<u64>.new();
+    let mut cnt: u64 = 0;
+    let mut a: u64 = 0;
+    for r in 0..50usize { a = a +% push_mid(&v, &mut w, r % 33); }
+    let mut b: u64 = 0;
+    for r in 0..50usize { b = b +% count_mid(&v, &mut cnt, r % 33); }
+    let mut c: u64 = 0;
+    for r in 0..50usize { c = c +% count_small(&v, &mut cnt, r % 33); }
+    let mut d: u64 = 0;
+    for r in 0..50usize {
+        d = d +% push_small(&v, &mut w, r % 33);
+        if r % 4 == 0 { let _ = v.pop(); }
+    }
+    let mut e: u64 = 0;
+    for r in 0..50usize {
+        e = e +% count_looped(&v, &mut cnt, r % 33);
+        v.push(r as u64);
+    }
+    let n = w.len();
+    io.print(f"push_mid {a}\ncount_mid {b}\ncount_small {c}\npush_small {d}\ncount_looped {e}\n");
+    io.print(f"pushed {n}, counted {cnt}\n");
+    return 0;
+}

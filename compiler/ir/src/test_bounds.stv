@@ -4,6 +4,7 @@
 // call proving/refuting, dead_end suppression, end-to-end prove->wcheck->wremove->restore->baudit,
 // and the audit's level-`opt` rules with the shapes each still refuses.
 import baudit;
+import bfacts;
 import bfacts_fold;
 import bprove;
 import bsummary;
@@ -1000,7 +1001,7 @@ test fn opt_level_get_and_constant_loop_bound() {
     assert_opt_guard(ok.as_slice(), baudit.GK_PROOF, baudit.PK_LOOP_BOUND, "a constant index below the tested length");
     debug.assert(opt_unguarded(CHECKED_LEVEL, ok.as_slice()) == 1, "below opt a constant index has no loop bound");
     debug.assert(opt_unguarded(OPT_LEVEL, const_body("lt", "%1").as_slice()) == 1, "a constant tested against another slice's length");
-    debug.assert(opt_unguarded(OPT_LEVEL, const_body("le", "%2").as_slice()) == 1, "a constant at most the length");
+    debug.assert(opt_unguarded(OPT_LEVEL, const_body("le", "%2").as_slice()) == 0, "9 <= 4 folds to false: the read past the length never runs");
     let two_consts = text_of(&["fn @0 app.f(t4) -> t1 {", "b0(%0: t4):", "  %1 = lt t2 9223372036854775808 4", "  cbr %1 b1() b2()", "b1():", "  %2 = addr.elem t5 %0 9223372036854775808", "  %3 = load t1 %2", "  ret %3", "b2():", "  ret 0", "}"]);
     debug.assert(opt_unguarded(OPT_LEVEL, two_consts.as_slice()) == 1, "a constant past an array's length behind a test of two constants");
 }
@@ -1066,8 +1067,8 @@ test fn opt_level_loop_bound_negated_and_const_forms() {
     assert_opt_guard(mask_bounded.as_slice(), baudit.GK_PROOF, baudit.PK_LOOP_BOUND, "symbolic index proved below tested constant against slice length");
 
     debug.assert(opt_unguarded(OPT_LEVEL, const_cond_body("ge", "9", "%3", false, false, "9").as_slice()) == 1, "ge on then branch proves >=, not <");
-    debug.assert(opt_unguarded(OPT_LEVEL, const_cond_body("eq", "%3", "9", false, false, "9").as_slice()) == 1, "eq 9 does not prove 9 < len");
-    debug.assert(opt_unguarded(OPT_LEVEL, const_cond_body("le", "9", "%3", false, false, "10").as_slice()) == 1, "9 <= len does not prove 10 < len");
+    debug.assert(opt_unguarded(OPT_LEVEL, const_cond_body("eq", "%3", "9", false, false, "9").as_slice()) == 0, "4 == 9 folds to false: the read never runs");
+    debug.assert(opt_unguarded(OPT_LEVEL, const_cond_body("le", "9", "%3", false, false, "10").as_slice()) == 0, "9 <= 4 folds to false: the read never runs");
     let two_consts_ge = text_of(&["fn @0 app.f(t4) -> t1 {", "b0(%0: t4):", "  %1 = ge t2 9223372036854775808 4", "  cbr %1 b1() b2()", "b1():", "  ret 0", "b2():", "  %2 = addr.elem t5 %0 9223372036854775808", "  %3 = load t1 %2", "  ret %3", "}"]);
     debug.assert(opt_unguarded(OPT_LEVEL, two_consts_ge.as_slice()) == 1, "negated two constants on array stays rejected");
 }
@@ -1177,6 +1178,36 @@ fn more_unguarded(body: &[u8], cell: bool) -> usize {
     debug.assert(ld.ok(), "opt test IR must load");
     let cl = claims_of(&ld.m);
     return baudit.audit_module(&ld.m, &cl).1.inst.len();
+}
+
+// The unguarded accesses of `fn @0 app.f(t8, t0) -> t1` with the blocks `parts` at level `opt`.
+fn dead_unguarded(parts: &[&str]) -> usize {
+    let mut b = vec.Vec::<u8>.new();
+    bytes.push_str(&mut b, "fn @0 app.f(t8, t0) -> t1 {\nb0(%0: t8, %1: t0):\n");
+    for p in parts { bytes.push_str(&mut b, *p); }
+    bytes.push_str(&mut b, "}\n");
+    return more_unguarded(b.as_slice(), true);
+}
+
+test fn opt_level_access_behind_a_trap_that_always_fires() {
+    let acc = "  %3 = slice.make t7 %0 8\n  %4 = slice.ptr t8 %3\n  %5 = addr.elem t5 %4 %1\n  %6 = load t1 %5\n  ret %6\n";
+    debug.assert(dead_unguarded(&["  %2 = add t0 18446744073709551615 4\n", acc]) == 0, "an add of constants that overflows before the access: it never runs");
+    debug.assert(dead_unguarded(&["  %2 = div t0 7 0\n  br b1()\nb1():\n", acc]) == 0, "a division by a constant zero in a block before the access");
+    debug.assert(dead_unguarded(&["  %2 = slice.make t7 %0 8\n  %3 = slice.ptr t8 %2\n  %4 = addr.elem t5 %3 %1\n  %5 = load t1 %4\n  %6 = add t0 18446744073709551615 4\n  ret %5\n"]) == 1, "the trap after the access");
+    debug.assert(dead_unguarded(&["  %2 = add t0 18446744073709551614 1\n", acc]) == 1, "an add of constants that fits");
+    debug.assert(dead_unguarded(&["  %2 = add.wrap t0 18446744073709551615 4\n", acc]) == 1, "a wrapping add never traps");
+    debug.assert(dead_unguarded(&["  %2 = add t0 %1 4\n", acc]) == 1, "an add that traps only for some arguments");
+    debug.assert(dead_unguarded(&["  %2 = eq t2 %1 0\n  cbr %2 b1() b2()\nb1():\n  %3 = add t0 18446744073709551615 4\n  br b2()\nb2():\n  %4 = slice.make t7 %0 8\n  %5 = slice.ptr t8 %4\n  %6 = addr.elem t5 %5 %1\n  %7 = load t1 %6\n  ret %7\n"]) == 1, "a trap on one path to the access only");
+    let cut = "  %2 = slice.make t7 %0 5\n  %3 = slice.len t0 %2\n";
+    let rest = "b1():\n  ret 0\nb2():\n  %5 = slice.ptr t8 %2\n  %6 = addr.elem t5 %5 %1\n  %7 = load t1 %6\n  ret %7\n";
+    debug.assert(dead_unguarded(&[cut, "  %4 = gt t2 6 %3\n  cbr %4 b1() b2()\n", rest]) == 0, "a `cbr` whose condition folds to true never takes its false edge");
+    debug.assert(dead_unguarded(&[cut, "  %4 = gt t2 4 %3\n  cbr %4 b1() b2()\n", rest]) == 1, "a condition that folds to false takes the edge to the access");
+    debug.assert(dead_unguarded(&[cut, "  %4 = gt t2 %1 %3\n  cbr %4 b1() b2()\n", rest]) == 1, "a condition on an argument may take either edge");
+    let open = "  %2 = slice.make t7 %0 %1\n  %3 = slice.len t0 %2\n";
+    let at9 = "b1():\n  %5 = slice.ptr t8 %2\n  %6 = addr.elem t5 %5 9\n  %7 = load t1 %6\n  ret %7\nb2():\n  ret 0\n";
+    debug.assert(dead_unguarded(&[open, "  %4 = le t2 9 %3\n  cbr %4 b1() b2()\n", at9]) == 1, "a constant at most a length the run decides");
+    debug.assert(dead_unguarded(&[open, "  %4 = eq t2 %3 9\n  cbr %4 b1() b2()\n", at9]) == 1, "eq 9 does not prove 9 < len");
+    debug.assert(dead_unguarded(&[open, "  %4 = le t2 9 %3\n  cbr %4 b1() b2()\nb1():\n  %5 = slice.ptr t8 %2\n  %6 = addr.elem t5 %5 10\n  %7 = load t1 %6\n  ret %7\nb2():\n  ret 0\n"]) == 1, "9 <= len does not prove 10 < len");
 }
 
 test fn opt_level_get_set_past_length_but_no_addr_elem() {
@@ -1509,9 +1540,15 @@ fn depth_reload_ir(depth: usize) -> vec.Vec<u8> {
     return b;
 }
 
-fn same_blk_cyc_body(mid_write: bool) -> vec.Vec<u8> {
+// Two reads of `s.n` in one block of a loop; `between` stores the length between them, `mid_write`
+// stores it on the way back to the block.
+fn same_blk_cyc_body(between: bool, mid_write: bool) -> vec.Vec<u8> {
     let mut b = vec.Vec::<u8>.new();
-    bytes.push_str(&mut b, "fn @0 app.f(t8, t0, t0, t2) -> t1 {\nb0(%0: t8, %1: t0, %2: t0, %3: t2):\n  %4 = slot t11\n  %5 = make t9 %0 %1\n  store () %4 %5\n  %6 = cast t10 %4\n  br b1()\nb1():\n  %7 = addr.field t12 %6 1\n  %8 = load t0 %7\n  %9 = addr.field t12 %6 1\n  %10 = load t0 %9\n  %11 = lt t2 %2 %8\n  cbr %11 b2() b3()\nb2():\n");
+    bytes.push_str(&mut b, "fn @0 app.f(t8, t0, t0, t2) -> t1 {\nb0(%0: t8, %1: t0, %2: t0, %3: t2):\n  %4 = slot t11\n  %5 = make t9 %0 %1\n  store () %4 %5\n  %6 = cast t10 %4\n  br b1()\nb1():\n  %7 = addr.field t12 %6 1\n  %8 = load t0 %7\n");
+    if between {
+        bytes.push_str(&mut b, "  %18 = addr.field t16 %4 1\n  store () %18 %2\n");
+    }
+    bytes.push_str(&mut b, "  %9 = addr.field t12 %6 1\n  %10 = load t0 %9\n  %11 = lt t2 %2 %8\n  cbr %11 b2() b3()\nb2():\n");
     if mid_write {
         bytes.push_str(&mut b, "  %12 = addr.field t16 %4 1\n  store () %12 %2\n");
     }
@@ -1553,8 +1590,9 @@ test fn opt_level_reload_scc_non_rpo_and_depth_limit() {
     ]);
     debug.assert(more_unguarded(non_rpo.as_slice(), true) == 0, "dominating block with higher qi reloads in dominated block");
 
-    debug.assert(more_unguarded(same_blk_cyc_body(false).as_slice(), true) == 0, "same-block loads inside write-free SCC can reload");
-    debug.assert(more_unguarded(same_blk_cyc_body(true).as_slice(), true) == 1, "same-block loads inside write-containing SCC cannot reload");
+    debug.assert(more_unguarded(same_blk_cyc_body(false, false).as_slice(), true) == 0, "same-block loads inside a write-free loop reload");
+    debug.assert(more_unguarded(same_blk_cyc_body(false, true).as_slice(), true) == 0, "a write on the way back enters the block above both loads");
+    debug.assert(more_unguarded(same_blk_cyc_body(true, false).as_slice(), true) == 1, "a store between the two loads of one block");
 
     // 6 nested layers + 1 field hop = 7 addr.field hops (passes DEPTH=8), 7 + 1 = 8 hops (fails DEPTH=8).
     let d7 = depth_reload_ir(6);
@@ -1568,4 +1606,162 @@ test fn opt_level_reload_scc_non_rpo_and_depth_limit() {
     debug.assert(ld8.ok(), "depth 8 loads");
     let cl8 = claims_of(&ld8.m);
     debug.assert(baudit.audit_module(&ld8.m, &cl8).1.inst.len() == 1, "8 addr.field hops exceeds DEPTH=8");
+}
+
+// A loop over `i < k` whose body writes `pre`, reads `s.n` (`l1`), tests `i < s.n`, and on the true
+// edge runs `mid`, reads `s.n` again (`l2`) for the slice it indexes, then `last`. With `arm` the
+// true edge first splits into two arms, the first running `arm`, that join before `l2`.
+fn loop_reload_body(pre: &str, arm: &str, mid: &str, last: &str, split: bool) -> vec.Vec<u8> {
+    let mut b = vec.Vec::<u8>.new();
+    bytes.push_str(&mut b, "fn @0 app.f(t8, t0, t0, t2) -> t1 {\nb0(%0: t8, %1: t0, %2: t0, %3: t2):\n  %4 = slot t11\n  %5 = make t9 %0 %1\n  store () %4 %5\n  %6 = cast t10 %4\n  br b1(0, 0)\nb1(%7: t0, %8: t1):\n  %9 = lt t2 %7 %2\n  cbr %9 b2() b5()\nb2():\n");
+    bytes.push_str(&mut b, pre);
+    bytes.push_str(&mut b, "  %10 = addr.field t12 %6 1\n  %11 = load t0 %10\n  %12 = lt t2 %7 %11\n  cbr %12 b3() b4(0)\nb3():\n");
+    if split {
+        bytes.push_str(&mut b, "  cbr %3 b6() b7()\nb6():\n");
+        bytes.push_str(&mut b, arm);
+        bytes.push_str(&mut b, "  br b8()\nb7():\n  br b8()\nb8():\n");
+    }
+    bytes.push_str(&mut b, mid);
+    bytes.push_str(&mut b, "  %13 = addr.field t12 %6 1\n  %14 = load t0 %13\n  %15 = slice.make t7 %0 %14\n  %16 = slice.ptr t8 %15\n  %17 = addr.elem t5 %16 %7\n  %18 = load t1 %17\n");
+    bytes.push_str(&mut b, last);
+    bytes.push_str(&mut b, "  br b4(%18)\nb4(%19: t1):\n  %20 = add.wrap t1 %8 %19\n  %21 = add.wrap t0 %7 1\n  br b1(%21, %20)\nb5():\n  ret %8\n}\nfn @1 app.g() {\nb0():\n  ret\n}\n");
+    return b;
+}
+
+// An outer loop that stores `s.n` and then reads it (`l1`) before an inner loop over `j < s.n`
+// whose body reads `s.n` again (`l2`) for the slice it indexes, then runs `inner`.
+fn nested_reload_body(inner: &str) -> vec.Vec<u8> {
+    let mut b = vec.Vec::<u8>.new();
+    bytes.push_str(&mut b, "fn @0 app.f(t8, t0, t0) -> t1 {\nb0(%0: t8, %1: t0, %2: t0):\n  %3 = slot t11\n  %4 = make t9 %0 %1\n  store () %3 %4\n  %5 = cast t10 %3\n  br b1(0, 0)\nb1(%6: t0, %7: t1):\n  %8 = lt t2 %6 %2\n  cbr %8 b2() b6()\nb2():\n  %9 = addr.field t16 %3 1\n  store () %9 %1\n  %10 = addr.field t12 %5 1\n  %11 = load t0 %10\n  br b3(0, %7)\nb3(%12: t0, %13: t1):\n  %14 = lt t2 %12 %11\n  cbr %14 b4() b5()\nb4():\n  %15 = addr.field t12 %5 1\n  %16 = load t0 %15\n  %17 = slice.make t7 %0 %16\n  %18 = slice.ptr t8 %17\n  %19 = addr.elem t5 %18 %12\n  %20 = load t1 %19\n  %21 = add.wrap t1 %13 %20\n  %22 = add.wrap t0 %12 1\n");
+    bytes.push_str(&mut b, inner);
+    bytes.push_str(&mut b, "  br b3(%22, %21)\nb5():\n  %23 = add.wrap t0 %6 1\n  br b1(%23, %13)\nb6():\n  ret %7\n}\nfn @1 app.g() {\nb0():\n  ret\n}\n");
+    return b;
+}
+
+test fn opt_level_reload_in_a_loop_with_writes() {
+    let st = "  %30 = addr.field t16 %4 1\n  store () %30 %7\n";
+    let call = "  call () @1\n";
+    debug.assert(more_unguarded(loop_reload_body("", "", "", "", false).as_slice(), true) == 0, "a write-free loop");
+    debug.assert(more_unguarded(loop_reload_body(st, "", "", "", false).as_slice(), true) == 0, "a store to the length before the first read of the iteration");
+    debug.assert(more_unguarded(loop_reload_body(call, "", "", "", false).as_slice(), true) == 0, "a call before the first read of the iteration");
+    debug.assert(more_unguarded(loop_reload_body("", "", "", st, false).as_slice(), true) == 0, "a store after the access returns only through the first read");
+    debug.assert(more_unguarded(loop_reload_body(st, "", "", call, true).as_slice(), true) == 0, "writes before and after, arms without one");
+    debug.assert(more_unguarded(loop_reload_body("", "", st, "", false).as_slice(), true) == 1, "a store to the length between the reads");
+    debug.assert(more_unguarded(loop_reload_body("", "", call, "", false).as_slice(), true) == 1, "a call between the reads");
+    let st_arm = "  %31 = addr.field t16 %4 1\n  store () %31 %7\n";
+    debug.assert(more_unguarded(loop_reload_body(st, st_arm, "", "", true).as_slice(), true) == 1, "a store in one arm between the reads");
+    debug.assert(more_unguarded(loop_reload_body("", call, "", "", true).as_slice(), true) == 1, "a call in one arm between the reads");
+    let st2 = "  %30 = addr.field t16 %3 1\n  store () %30 %12\n";
+    debug.assert(more_unguarded(nested_reload_body("").as_slice(), true) == 0, "an outer loop writes before the read above a write-free inner loop");
+    debug.assert(more_unguarded(nested_reload_body(st2).as_slice(), true) == 1, "an inner store reaches the inner reread over the inner back edge");
+    debug.assert(more_unguarded(nested_reload_body("  call () @1\n").as_slice(), true) == 1, "an inner call reaches the inner reread over the inner back edge");
+}
+
+// The loop of `loop_reload_body` from block b1 on, given as `parts` after its b0 (slot `%4`, the
+// view `%6`): the unguarded accesses at level `opt`.
+fn reload_cfg_unguarded(parts: &[&str]) -> usize {
+    let mut b = vec.Vec::<u8>.new();
+    bytes.push_str(&mut b, "fn @0 app.f(t8, t0, t0, t2) -> t1 {\nb0(%0: t8, %1: t0, %2: t0, %3: t2):\n  %4 = slot t11\n  %5 = make t9 %0 %1\n  store () %4 %5\n  %6 = cast t10 %4\n  br b1(0)\n");
+    for p in parts { bytes.push_str(&mut b, *p); }
+    bytes.push_str(&mut b, "}\nfn @1 app.g() {\nb0():\n  ret\n}\n");
+    return more_unguarded(b.as_slice(), true);
+}
+
+test fn reload_paths_through_irregular_cfgs() {
+    debug.assert(reload_cfg_unguarded(&["b1(%7: t0):\n  %8 = lt t2 %7 %2\n  cbr %8 b2() b7()\nb2():\n  %9 = addr.field t12 %6 1\n  %10 = load t0 %9\n  %11 = lt t2 %7 %10\n  cbr %11 b3() b6()\nb3():\n  cbr %3 b4() b5()\nb4():\n  %12 = addr.field t12 %6 1\n  %13 = load t0 %12\n  %14 = slice.make t7 %0 %13\n  %15 = slice.ptr t8 %14\n  %16 = addr.elem t5 %15 %7\n  %17 = load t1 %16\n  cbr %3 b5() b6()\nb5():\n  %18 = addr.field t16 %4 1\n  store () %18 %7\n  cbr %3 b4() b6()\nb6():\n  %19 = add.wrap t0 %7 1\n  br b1(%19)\nb7():\n  ret 0\n"]) == 1, "an irreducible pair below the test, a store in the other node");
+    debug.assert(reload_cfg_unguarded(&["b1(%7: t0):\n  %8 = lt t2 %7 %2\n  cbr %8 b2() b7()\nb2():\n  %9 = addr.field t12 %6 1\n  %10 = load t0 %9\n  %11 = lt t2 %7 %10\n  cbr %11 b3() b6()\nb3():\n  cbr %3 b4() b5()\nb4():\n  %12 = addr.field t12 %6 1\n  %13 = load t0 %12\n  %14 = slice.make t7 %0 %13\n  %15 = slice.ptr t8 %14\n  %16 = addr.elem t5 %15 %7\n  %17 = load t1 %16\n  %18 = addr.field t16 %4 1\n  store () %18 %7\n  cbr %3 b5() b6()\nb5():\n  cbr %3 b4() b6()\nb6():\n  %19 = add.wrap t0 %7 1\n  br b1(%19)\nb7():\n  ret 0\n"]) == 1, "an irreducible pair, a store after the access returns through the clean node");
+    debug.assert(reload_cfg_unguarded(&["b1(%7: t0):\n  %8 = lt t2 %7 %2\n  cbr %8 b2() b7()\nb2():\n  %9 = addr.field t12 %6 1\n  %10 = load t0 %9\n  %11 = lt t2 %7 %10\n  cbr %11 b3() b6()\nb3():\n  cbr %3 b4() b5()\nb4():\n  %12 = addr.field t12 %6 1\n  %13 = load t0 %12\n  %14 = slice.make t7 %0 %13\n  %15 = slice.ptr t8 %14\n  %16 = addr.elem t5 %15 %7\n  %17 = load t1 %16\n  cbr %3 b5() b6()\nb5():\n  cbr %3 b4() b6()\nb6():\n  %18 = add.wrap t0 %7 1\n  br b1(%18)\nb7():\n  ret 0\n"]) == 0, "an irreducible pair without a write");
+    debug.assert(reload_cfg_unguarded(&["b1(%7: t0):\n  %8 = lt t2 %7 %2\n  cbr %8 b2() b7()\nb2():\n  %9 = addr.field t12 %6 1\n  %10 = load t0 %9\n  %11 = lt t2 %7 %10\n  cbr %11 b3() b6()\nb3():\n  cbr %3 b4() b5()\nb4():\n  %12 = addr.field t12 %6 1\n  %13 = load t0 %12\n  %14 = slice.make t7 %0 %13\n  %15 = slice.ptr t8 %14\n  %16 = addr.elem t5 %15 %7\n  %17 = load t1 %16\n  cbr %3 b5() b6()\nb5():\n  call () @1\n  cbr %3 b4() b6()\nb6():\n  %18 = add.wrap t0 %7 1\n  br b1(%18)\nb7():\n  ret 0\n"]) == 1, "an irreducible pair, a call in the other node");
+    debug.assert(reload_cfg_unguarded(&["b1(%7: t0):\n  %8 = lt t2 %7 %2\n  cbr %8 b2() b9()\nb2():\n  %9 = addr.field t12 %6 1\n  %10 = load t0 %9\n  %11 = lt t2 %7 %10\n  cbr %11 b3() b8()\nb3():\n  switch %7 0:b5() 1:b6() _:b7()\nb4():\n  %12 = addr.field t12 %6 1\n  %13 = load t0 %12\n  %14 = slice.make t7 %0 %13\n  %15 = slice.ptr t8 %14\n  %16 = addr.elem t5 %15 %7\n  %17 = load t1 %16\n  br b8()\nb5():\n  br b4()\nb6():\n  %18 = addr.field t16 %4 1\n  store () %18 %7\n  br b4()\nb7():\n  br b4()\nb8():\n  %19 = add.wrap t0 %7 1\n  br b1(%19)\nb9():\n  ret 0\n"]) == 1, "a switch join, a store in one arm");
+    debug.assert(reload_cfg_unguarded(&["b1(%7: t0):\n  %8 = lt t2 %7 %2\n  cbr %8 b2() b9()\nb2():\n  %9 = addr.field t12 %6 1\n  %10 = load t0 %9\n  %11 = lt t2 %7 %10\n  cbr %11 b3() b8()\nb3():\n  switch %7 0:b5() 1:b6() _:b7()\nb4():\n  %12 = addr.field t12 %6 1\n  %13 = load t0 %12\n  %14 = slice.make t7 %0 %13\n  %15 = slice.ptr t8 %14\n  %16 = addr.elem t5 %15 %7\n  %17 = load t1 %16\n  br b8()\nb5():\n  br b4()\nb6():\n  br b4()\nb7():\n  call () @1\n  br b4()\nb8():\n  %18 = add.wrap t0 %7 1\n  br b1(%18)\nb9():\n  ret 0\n"]) == 1, "a switch join, a call in the default arm");
+    debug.assert(reload_cfg_unguarded(&["b1(%7: t0):\n  %8 = lt t2 %7 %2\n  cbr %8 b2() b9()\nb2():\n  %9 = addr.field t12 %6 1\n  %10 = load t0 %9\n  %11 = lt t2 %7 %10\n  cbr %11 b3() b8()\nb3():\n  switch %7 0:b5() 1:b6() _:b7()\nb4():\n  %12 = addr.field t12 %6 1\n  %13 = load t0 %12\n  %14 = slice.make t7 %0 %13\n  %15 = slice.ptr t8 %14\n  %16 = addr.elem t5 %15 %7\n  %17 = load t1 %16\n  br b8()\nb5():\n  br b4()\nb6():\n  br b4()\nb7():\n  br b4()\nb8():\n  %18 = add.wrap t0 %7 1\n  br b1(%18)\nb9():\n  ret 0\n"]) == 0, "a switch join with clean arms");
+    debug.assert(reload_cfg_unguarded(&["b1(%7: t0):\n  %8 = lt t2 %7 %2\n  cbr %8 b2() b8()\nb2():\n  %9 = addr.field t12 %6 1\n  %10 = load t0 %9\n  %11 = lt t2 %7 %10\n  cbr %11 b3() b7()\nb3():\n  br b4()\nb4():\n  cbr %3 b5() b7()\nb5():\n  %12 = addr.field t12 %6 1\n  %13 = load t0 %12\n  %14 = slice.make t7 %0 %13\n  %15 = slice.ptr t8 %14\n  %16 = addr.elem t5 %15 %7\n  %17 = load t1 %16\n  br b6()\nb6():\n  %18 = addr.field t16 %4 1\n  store () %18 %7\n  br b4()\nb7():\n  %19 = add.wrap t0 %7 1\n  br b1(%19)\nb8():\n  ret 0\n"]) == 1, "an inner loop between test and access, a store on its latch");
+    debug.assert(reload_cfg_unguarded(&["b1(%7: t0):\n  %8 = lt t2 %7 %2\n  cbr %8 b2() b7()\nb2():\n  %9 = addr.field t12 %6 1\n  %10 = load t0 %9\n  %11 = lt t2 %7 %10\n  cbr %11 b3() b6()\nb3():\n  br b4()\nb4():\n  cbr %3 b5() b6()\nb5():\n  %12 = addr.field t12 %6 1\n  %13 = load t0 %12\n  %14 = slice.make t7 %0 %13\n  %15 = slice.ptr t8 %14\n  %16 = addr.elem t5 %15 %7\n  %17 = load t1 %16\n  %18 = addr.field t16 %4 1\n  store () %18 %7\n  br b4()\nb6():\n  %19 = add.wrap t0 %7 1\n  br b1(%19)\nb7():\n  ret 0\n"]) == 1, "an inner loop between test and access, a store after the access");
+    debug.assert(reload_cfg_unguarded(&["b1(%7: t0):\n  %8 = lt t2 %7 %2\n  cbr %8 b2() b8()\nb2():\n  %9 = addr.field t12 %6 1\n  %10 = load t0 %9\n  %11 = lt t2 %7 %10\n  cbr %11 b3() b7()\nb3():\n  br b4()\nb4():\n  cbr %3 b5() b7()\nb5():\n  %12 = addr.field t12 %6 1\n  %13 = load t0 %12\n  %14 = slice.make t7 %0 %13\n  %15 = slice.ptr t8 %14\n  %16 = addr.elem t5 %15 %7\n  %17 = load t1 %16\n  br b6()\nb6():\n  br b4()\nb7():\n  %18 = add.wrap t0 %7 1\n  br b1(%18)\nb8():\n  ret 0\n"]) == 0, "an inner loop between test and access without a write");
+    debug.assert(reload_cfg_unguarded(&["b1(%7: t0):\n  %8 = lt t2 %7 %2\n  cbr %8 b2() b6()\nb2():\n  %9 = addr.field t12 %6 1\n  %10 = load t0 %9\n  %11 = lt t2 %7 %10\n  cbr %11 b3() b5()\nb3():\n  br b4()\nb4():\n  %12 = addr.field t12 %6 1\n  %13 = load t0 %12\n  %14 = slice.make t7 %0 %13\n  %15 = slice.ptr t8 %14\n  %16 = addr.elem t5 %15 %7\n  %17 = load t1 %16\n  %18 = addr.field t16 %4 1\n  store () %18 %7\n  cbr %3 b4() b5()\nb5():\n  %19 = add.wrap t0 %7 1\n  br b1(%19)\nb6():\n  ret 0\n"]) == 1, "a self loop on the access block with a store after the access");
+    debug.assert(reload_cfg_unguarded(&["b1(%7: t0):\n  %8 = lt t2 %7 %2\n  cbr %8 b2() b6()\nb2():\n  %9 = addr.field t12 %6 1\n  %10 = load t0 %9\n  %11 = lt t2 %7 %10\n  cbr %11 b3() b5()\nb3():\n  br b4()\nb4():\n  %12 = addr.field t12 %6 1\n  %13 = load t0 %12\n  %14 = slice.make t7 %0 %13\n  %15 = slice.ptr t8 %14\n  %16 = addr.elem t5 %15 %7\n  %17 = load t1 %16\n  cbr %3 b4() b5()\nb5():\n  %18 = add.wrap t0 %7 1\n  br b1(%18)\nb6():\n  ret 0\n"]) == 0, "a self loop on the access block without a write");
+    debug.assert(reload_cfg_unguarded(&["b1(%7: t0):\n  %8 = lt t2 %7 %2\n  cbr %8 b2() b6()\nb2():\n  %9 = addr.field t12 %6 1\n  %10 = load t0 %9\n  %11 = lt t2 %7 %10\n  cbr %11 b3() b5()\nb3():\n  %12 = addr.field t16 %4 1\n  store () %12 %7\n  br b4()\nb4():\n  %13 = addr.field t12 %6 1\n  %14 = load t0 %13\n  %15 = slice.make t7 %0 %14\n  %16 = slice.ptr t8 %15\n  %17 = addr.elem t5 %16 %7\n  %18 = load t1 %17\n  br b5()\nb5():\n  %19 = add.wrap t0 %7 1\n  br b1(%19)\nb6():\n  ret 0\n"]) == 1, "a store in a dominator between the test and the access");
+    debug.assert(reload_cfg_unguarded(&["b1(%7: t0):\n  %8 = lt t2 %7 %2\n  cbr %8 b2() b6()\nb2():\n  %9 = addr.field t12 %6 1\n  %10 = load t0 %9\n  %11 = lt t2 %7 %10\n  cbr %11 b3() b5()\nb3():\n  call () @1\n  br b4()\nb4():\n  %12 = addr.field t12 %6 1\n  %13 = load t0 %12\n  %14 = slice.make t7 %0 %13\n  %15 = slice.ptr t8 %14\n  %16 = addr.elem t5 %15 %7\n  %17 = load t1 %16\n  br b5()\nb5():\n  %18 = add.wrap t0 %7 1\n  br b1(%18)\nb6():\n  ret 0\n"]) == 1, "a call in a dominator between the test and the access");
+    debug.assert(reload_cfg_unguarded(&["b1(%7: t0):\n  %8 = lt t2 %7 %2\n  cbr %8 b2() b5()\nb2():\n  %9 = addr.field t12 %6 1\n  %10 = load t0 %9\n  %11 = lt t2 %7 %10\n  %12 = addr.field t16 %4 1\n  store () %12 %7\n  cbr %11 b3() b4()\nb3():\n  %13 = addr.field t12 %6 1\n  %14 = load t0 %13\n  %15 = slice.make t7 %0 %14\n  %16 = slice.ptr t8 %15\n  %17 = addr.elem t5 %16 %7\n  %18 = load t1 %17\n  br b4()\nb4():\n  %19 = add.wrap t0 %7 1\n  br b1(%19)\nb5():\n  ret 0\n"]) == 1, "a store after the first read in its block");
+    debug.assert(reload_cfg_unguarded(&["b1(%7: t0):\n  %8 = lt t2 %7 %2\n  cbr %8 b2() b5()\nb2():\n  %9 = addr.field t16 %4 1\n  store () %9 %7\n  %10 = addr.field t12 %6 1\n  %11 = load t0 %10\n  %12 = lt t2 %7 %11\n  cbr %12 b3() b4()\nb3():\n  %13 = addr.field t12 %6 1\n  %14 = load t0 %13\n  %15 = slice.make t7 %0 %14\n  %16 = slice.ptr t8 %15\n  %17 = addr.elem t5 %16 %7\n  %18 = load t1 %17\n  br b4()\nb4():\n  %19 = add.wrap t0 %7 1\n  br b1(%19)\nb5():\n  ret 0\n"]) == 0, "a store before the first read in its block");
+    debug.assert(reload_cfg_unguarded(&["b1(%7: t0):\n  %8 = lt t2 %7 %2\n  cbr %8 b2() b5()\nb2():\n  %9 = addr.field t16 %4 1\n  store () %9 %7\n  %10 = addr.field t12 %6 1\n  %11 = load t0 %10\n  %12 = lt t2 %7 %11\n  cbr %12 b3() b2()\nb3():\n  %13 = addr.field t12 %6 1\n  %14 = load t0 %13\n  %15 = slice.make t7 %0 %14\n  %16 = slice.ptr t8 %15\n  %17 = addr.elem t5 %16 %7\n  %18 = load t1 %17\n  br b4()\nb4():\n  %19 = add.wrap t0 %7 1\n  br b1(%19)\nb5():\n  ret 0\n"]) == 0, "the first read's block loops on itself and writes before the read");
+    debug.assert(reload_cfg_unguarded(&["b1(%7: t0):\n  %8 = lt t2 %7 %2\n  cbr %8 b2() b5()\nb2():\n  %9 = addr.field t12 %6 1\n  %10 = load t0 %9\n  %11 = lt t2 %7 %10\n  %12 = addr.field t16 %4 1\n  store () %12 %7\n  cbr %11 b3() b2()\nb3():\n  %13 = addr.field t12 %6 1\n  %14 = load t0 %13\n  %15 = slice.make t7 %0 %14\n  %16 = slice.ptr t8 %15\n  %17 = addr.elem t5 %16 %7\n  %18 = load t1 %17\n  br b4()\nb4():\n  %19 = add.wrap t0 %7 1\n  br b1(%19)\nb5():\n  ret 0\n"]) == 1, "the first read's block loops on itself and writes after the read");
+    debug.assert(reload_cfg_unguarded(&["b1(%7: t0):\n  %8 = lt t2 %7 %2\n  cbr %8 b2() b8()\nb2():\n  %9 = addr.field t12 %6 1\n  %10 = load t0 %9\n  %11 = lt t2 %7 %10\n  cbr %11 b3() b7()\nb3():\n  br b4()\nb4():\n  %12 = addr.field t12 %6 1\n  %13 = load t0 %12\n  %14 = slice.make t7 %0 %13\n  %15 = slice.ptr t8 %14\n  %16 = addr.elem t5 %15 %7\n  %17 = load t1 %16\n  br b5()\nb5():\n  %18 = addr.field t16 %4 1\n  store () %18 %7\n  cbr %3 b6() b7()\nb6():\n  br b3()\nb7():\n  %19 = add.wrap t0 %7 1\n  br b1(%19)\nb8():\n  ret 0\n"]) == 1, "a back edge from below the access to the test's target carries a store");
+    debug.assert(reload_cfg_unguarded(&["b1(%7: t0):\n  %8 = lt t2 %7 %2\n  cbr %8 b2() b5()\nb2():\n  %9 = addr.field t12 %6 1\n  %10 = load t0 %9\n  %11 = lt t2 %7 %10\n  cbr %11 b3() b4()\nb3():\n  %12 = addr.field t12 %6 1\n  %13 = load t0 %12\n  %14 = slice.make t7 %0 %13\n  %15 = slice.ptr t8 %14\n  %16 = addr.elem t5 %15 %7\n  %17 = load t1 %16\n  %18 = addr.field t16 %4 1\n  store () %18 %7\n  %19 = addr.field t12 %6 1\n  %20 = load t0 %19\n  %21 = slice.make t7 %0 %20\n  %22 = slice.ptr t8 %21\n  %23 = addr.elem t5 %22 %7\n  %24 = load t1 %23\n  br b4()\nb4():\n  %25 = add.wrap t0 %7 1\n  br b1(%25)\nb5():\n  ret 0\n"]) == 1, "a second access after a store in the same block");
+    debug.assert(reload_cfg_unguarded(&["b1(%7: t0):\n  %8 = lt t2 %7 %2\n  cbr %8 b2() b9()\nb2():\n  %9 = addr.field t12 %6 1\n  %10 = load t0 %9\n  %11 = lt t2 %7 %10\n  cbr %11 b3() b8()\nb3():\n  br b4()\nb4():\n  cbr %3 b5() b8()\nb5():\n  br b6()\nb6():\n  br b7()\nb7():\n  %12 = addr.field t12 %6 1\n  %13 = load t0 %12\n  %14 = slice.make t7 %0 %13\n  %15 = slice.ptr t8 %14\n  %16 = addr.elem t5 %15 %7\n  %17 = load t1 %16\n  cbr %3 b10() b4()\nb8():\n  %18 = add.wrap t0 %7 1\n  br b1(%18)\nb9():\n  ret 0\nb10():\n  call () @1\n  br b4()\n"]) == 1, "a dirty block four dominators up, a call on a far latch");
+    debug.assert(reload_cfg_unguarded(&["b1(%7: t0):\n  %8 = lt t2 %7 %2\n  cbr %8 b2() b9()\nb2():\n  %9 = addr.field t12 %6 1\n  %10 = load t0 %9\n  %11 = lt t2 %7 %10\n  cbr %11 b3() b8()\nb3():\n  br b4()\nb4():\n  cbr %3 b5() b6()\nb5():\n  %12 = addr.field t12 %6 1\n  %13 = load t0 %12\n  %14 = slice.make t7 %0 %13\n  %15 = slice.ptr t8 %14\n  %16 = addr.elem t5 %15 %7\n  %17 = load t1 %16\n  br b7()\nb6():\n  %18 = addr.field t12 %6 1\n  %19 = load t0 %18\n  %20 = slice.make t7 %0 %19\n  %21 = slice.ptr t8 %20\n  %22 = addr.elem t5 %21 %7\n  %23 = load t1 %22\n  br b7()\nb7():\n  cbr %3 b10() b8()\nb8():\n  %24 = add.wrap t0 %7 1\n  br b1(%24)\nb9():\n  ret 0\nb10():\n  %25 = addr.field t16 %4 1\n  store () %25 %7\n  br b4()\n"]) == 2, "two sibling accesses below one dirty loop");
+    debug.assert(reload_cfg_unguarded(&["b1(%7: t0):\n  %8 = lt t2 %7 %2\n  cbr %8 b2() b8()\nb2():\n  %9 = addr.field t12 %6 1\n  %10 = load t0 %9\n  %11 = lt t2 %7 %10\n  cbr %11 b3() b7()\nb3():\n  br b4()\nb4():\n  cbr %3 b5() b6()\nb5():\n  %12 = addr.field t12 %6 1\n  %13 = load t0 %12\n  %14 = slice.make t7 %0 %13\n  %15 = slice.ptr t8 %14\n  %16 = addr.elem t5 %15 %7\n  %17 = load t1 %16\n  %18 = addr.field t16 %4 1\n  store () %18 %7\n  br b4()\nb6():\n  %19 = addr.field t12 %6 1\n  %20 = load t0 %19\n  %21 = slice.make t7 %0 %20\n  %22 = slice.ptr t8 %21\n  %23 = addr.elem t5 %22 %7\n  %24 = load t1 %23\n  br b7()\nb7():\n  %25 = add.wrap t0 %7 1\n  br b1(%25)\nb8():\n  ret 0\n"]) == 2, "an access in a dirty loop and one after it");
+    debug.assert(reload_cfg_unguarded(&["b1(%7: t0):\n  %8 = lt t2 %7 %2\n  cbr %8 b2() b5()\nb2():\n  %9 = addr.field t12 %6 1\n  %10 = load t0 %9\n  %11 = lt t2 %7 %10\n  cbr %11 b3() b4()\nb3():\n  %12 = addr.field t12 %6 1\n  %13 = load t0 %12\n  %14 = slice.make t7 %0 %13\n  %15 = slice.ptr t8 %14\n  %16 = addr.elem t5 %15 %7\n  %17 = load t1 %16\n  cbr %3 b4() b6()\nb4():\n  %18 = add.wrap t0 %7 1\n  br b1(%18)\nb5():\n  ret 0\nb6():\n  %19 = addr.field t16 %4 1\n  store () %19 %7\n  ret 0\n"]) == 0, "a write only on a path that returns");
+}
+
+// Getter `len` (@0) of field 1 of `&S`, and `at` (@1): `i < s.len()`, then `mid`, then index the
+// slice of `s`'s fields: a `&` param field read twice; `%12` a local `S`; @2 a fn to call.
+fn kept_text(mid: &str) -> vec.Vec<u8> {
+    let mut b = vec.Vec::<u8>.new();
+    bytes.push_str(&mut b, CHECKED_LEVEL);
+    bytes.push_str(&mut b, MORE_DECLS);
+    bytes.push_str(&mut b, CELL_LINE);
+    bytes.push_str(&mut b, "fn @0 app.len(t10) -> t0 {\nb0(%0: t10):\n  %1 = addr.field t12 %0 1\n  %2 = load t0 %1\n  ret %2\n}\n");
+    bytes.push_str(&mut b, "fn @1 app.at(t10, t0) -> t1 {\nb0(%0: t10, %1: t0):\n  %12 = slot t11\n  %2 = call t0 @0 %0\n  %3 = lt t2 %1 %2\n  cbr %3 b1() b2()\nb1():\n");
+    bytes.push_str(&mut b, mid);
+    bytes.push_str(&mut b, "  %4 = addr.field t17 %0 0\n  %5 = load t8 %4\n  %6 = addr.field t12 %0 1\n  %7 = load t0 %6\n  %8 = slice.make t7 %5 %7\n  %9 = slice.ptr t8 %8\n  %10 = addr.elem t5 %9 %1\n  %11 = load t1 %10\n  ret %11\nb2():\n  ret 0\n}\nfn @2 app.g() {\nb0():\n  ret\n}\n");
+    return b;
+}
+
+// F11 of fn `f` of `m` with the call at instruction `q` of its body expanded as `e`
+// (`q == NONE`: every call stays a call).
+fn kept_with(m: &model.Module, f: usize, q: u32, e: u8) -> (bool, vec.Vec<u8>, bool) {
+    let cl = claims_of(m);
+    let mut ca = bfacts.cache_new();
+    let mut bm = baudit.inlined_map(m, f);
+    if q != NONE { bm.exp.as_mut_slice()[q as usize] = e; }
+    return baudit.kept_inlined(m, &bm, &cl, &mut ca);
+}
+
+test fn kept_inlined_drops_the_param_field_facts() {
+    let ok = load.load_no_audit(kept_text("").as_slice());
+    debug.assert(ok.ok(), "loads");
+    let cl = claims_of(&ok.m);
+    debug.assert(baudit.audit_module(&ok.m, &cl).1.inst.len() == 0, "in its own call the param's field is one value");
+    let (k1, s1, w1) = kept_with(&ok.m, 1, 1, bfacts_fold.EXP_PURE);
+    debug.assert(k1 && s1.len() == 2 && s1.as_slice()[0] == 1 && s1.as_slice()[1] == baudit.NO_STEPS, "copied, the expanded getter's read reloads: one field step through param 0");
+    debug.assert(!w1, "a slot, loads and an expanded getter write nothing");
+    debug.assert(!kept_with(&ok.m, 1, NONE, 0).0, "copied, a getter call that stays a call reads nothing the audit keys");
+    let (k0, s0, w0) = kept_with(&ok.m, 0, NONE, 0);
+    debug.assert(k0 && s0.as_slice()[0] == baudit.NO_STEPS && !w0, "a body without an access is kept");
+    let (_, _, w2) = kept_with(&ok.m, 2, NONE, 0);
+    debug.assert(!w2, "an empty body writes nothing");
+    let call = load.load_no_audit(kept_text("  call () @2\n").as_slice());
+    debug.assert(call.ok(), "loads with a call");
+    let clc = claims_of(&call.m);
+    debug.assert(baudit.audit_module(&call.m, &clc).1.inst.len() == 0, "in its own call a call between does not write the `&` param's bytes");
+    let mut cb = bfacts.cache_new();
+    let mut bm = baudit.inlined_map(&call.m, 1);
+    bm.exp.as_mut_slice()[1] = bfacts_fold.EXP_PURE;
+    debug.assert(!baudit.kept_inlined(&call.m, &bm, &clc, &mut cb).0, "copied, a call between the reads may write them");
+    bm.exp.as_mut_slice()[3] = bfacts_fold.EXP_WRITES;
+    debug.assert(!baudit.kept_inlined(&call.m, &bm, &clc, &mut cb).0, "and so may its expanded body when that writes");
+    bm.exp.as_mut_slice()[3] = bfacts_fold.EXP_PURE;
+    let (kp, _, wp) = baudit.kept_inlined(&call.m, &bm, &clc, &mut cb);
+    debug.assert(kp && !wp, "an expanded callee that writes nothing is no write");
+    let st = load.load_no_audit(kept_text("  %13 = addr.field t16 %12 1\n  store () %13 %1\n").as_slice());
+    debug.assert(st.ok(), "loads with a store");
+    let (ks, _, ws) = kept_with(&st.m, 1, 1, bfacts_fold.EXP_PURE);
+    debug.assert(!ks && ws, "a store between the reads, even to a local");
+}
+
+test fn kept_inlined_counts_only_the_reloads_a_proof_reads() {
+    let mut b = vec.Vec::<u8>.new();
+    bytes.push_str(&mut b, CHECKED_LEVEL);
+    bytes.push_str(&mut b, MORE_DECLS);
+    bytes.push_str(&mut b, CELL_LINE);
+    bytes.push_str(&mut b, "fn @0 app.two(t10, t10, t0) -> t1 {\nb0(%0: t10, %1: t10, %2: t0):\n  %3 = addr.field t12 %1 1\n  %4 = load t0 %3\n  %5 = addr.field t12 %1 1\n  %6 = load t0 %5\n");
+    bytes.push_str(&mut b, "  %7 = addr.field t12 %0 1\n  %8 = load t0 %7\n  %9 = lt t2 %2 %8\n  cbr %9 b1() b2()\nb1():\n  %10 = addr.field t17 %0 0\n  %11 = load t8 %10\n  %12 = addr.field t12 %0 1\n  %13 = load t0 %12\n");
+    bytes.push_str(&mut b, "  %14 = slice.make t7 %11 %13\n  %15 = slice.ptr t8 %14\n  %16 = addr.elem t5 %15 %2\n  %17 = load t1 %16\n  ret %17\nb2():\n  ret 0\n}\n");
+    let ld = load.load_no_audit(b.as_slice());
+    debug.assert(ld.ok(), "loads");
+    let (k, s, _) = kept_with(&ld.m, 0, NONE, 0);
+    debug.assert(k && s.len() == 3, "kept");
+    debug.assert(s.as_slice()[0] == 1, "the index's proof reads a reload through param 0");
+    debug.assert(s.as_slice()[1] == baudit.NO_STEPS, "no proof reads the second load of param 1's field");
 }

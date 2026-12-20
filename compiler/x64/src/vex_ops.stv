@@ -5,11 +5,12 @@
 // form, the CPUID feature it needs (a bit of `ir.features`).
 import asm;
 
-// The bits of `avx2`, `fma`, `bmi2`, `f16c` in `ir.features` (`avx` is `asm.F_AVX`).
+// The bits of `avx2`, `fma`, `bmi2`, `f16c`, `pclmul` in `ir.features` (`avx` is `asm.F_AVX`).
 pub const F_AVX2: usize = 2;
 pub const F_FMA: usize = 3;
 pub const F_BMI2: usize = 4;
 pub const F_F16C: usize = 5;
+pub const F_PCLMUL: usize = 25;
 
 // Operand-class flags of a table entry.
 // VEX only: no legacy SSE encoding.
@@ -685,12 +686,13 @@ pub enum VBinI {
     Perm2i128,
     Insertf128,
     Inserti128,
+    Pclmulqdq,
 }
 
 impl Copy for VBinI {}
 
 // Every variant, in declaration order.
-pub const V_BIN_I_ALL: [VBinI; 16] = [
+pub const V_BIN_I_ALL: [VBinI; 17] = [
     VBinI.Cmpps,
     VBinI.Cmppd,
     VBinI.Shufps,
@@ -707,6 +709,7 @@ pub const V_BIN_I_ALL: [VBinI; 16] = [
     VBinI.Perm2i128,
     VBinI.Insertf128,
     VBinI.Inserti128,
+    VBinI.Pclmulqdq,
 ];
 
 impl VBinI {
@@ -728,6 +731,7 @@ impl VBinI {
             VBinI.Perm2i128 => desc(asm.Pp.P66, asm.Map.M0F3A, 0x46, V | Y),
             VBinI.Insertf128 => desc(asm.Pp.P66, asm.Map.M0F3A, 0x18, V | Y | RX),
             VBinI.Inserti128 => desc(asm.Pp.P66, asm.Map.M0F3A, 0x38, V | Y | RX),
+            VBinI.Pclmulqdq => desc(asm.Pp.P66, asm.Map.M0F3A, 0x44, X),
         };
     }
 }
@@ -1031,6 +1035,16 @@ impl VBinI {
             VBinI.Cmpps | VBinI.Cmppd | VBinI.Shufps | VBinI.Shufpd | VBinI.Blendps | VBinI.Blendpd | VBinI.Insertps | VBinI.Roundss | VBinI.Roundsd | VBinI.Perm2f128 | VBinI.Insertf128 => asm.F_AVX,
             VBinI.Pblendd | VBinI.Perm2i128 | VBinI.Inserti128 => F_AVX2,
             VBinI.Pblendw | VBinI.Palignr => int_feature(wide),
+            VBinI.Pclmulqdq => asm.F_AVX,
+        };
+    }
+
+    // A CPUID feature beyond SSE4.2 the instruction needs in every encoding (`pclmulqdq`), else
+    // none.
+    pub fn extra_feature(self) -> Option<usize> {
+        return match self {
+            VBinI.Pclmulqdq => Option.Some(F_PCLMUL),
+            _ => Option.None,
         };
     }
 }

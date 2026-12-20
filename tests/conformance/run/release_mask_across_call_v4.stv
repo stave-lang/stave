@@ -1,0 +1,32 @@
+//~ ARGS --release
+//~ TARGET x86_64-linux-v4
+//~ STDOUT release_mask_across_call_v4.stdout
+// Two masks live across a call in a rarely taken branch of a loop: every mask register is
+// call-clobbered, so the masks are stored before the call and reloaded after it. The fns are
+// recursive only so that they are not inlined.
+import std.io;
+
+rec fn h(x: u64, k: u32) -> u64 {
+    if k > 0 { return h(x, k - 1); }
+    return x *% 3 +% 1;
+}
+
+rec fn mk(xs: &[i32], n: u32, k: u32) -> u64 {
+    if k > 0 { return mk(xs, n, k - 1); }
+    let a = i32x8.load(xs, 0);
+    let b = i32x8.load(xs, 8);
+    let m1 = a < b;
+    let m2 = a == b;
+    let mut acc: u64 = 0;
+    for i in 0u32..n {
+        if (i & 7) == 3 { acc = acc +% h(i as u64, 1); }
+        acc = acc +% ((m1.to_bits() ^ m2.to_bits()) as u64) +% (i as u64);
+    }
+    return acc;
+}
+
+fn main() {
+    let xs: [i32; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 7, 1, 5, 3, 3, 2, 6, 0];
+    let r = mk(&xs, 40, 1);
+    io.print(f"{r}\n");
+}

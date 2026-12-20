@@ -154,6 +154,7 @@ pub const KS0: u8 = 0;
 pub const F_AVX2: usize = 2;
 pub const F_FMA: usize = 3;
 pub const F_BMI2: usize = 4;
+pub const F_PCLMUL: usize = 25;
 // `avx512f`, `avx512bw`, `avx512vl`, `avx512dq`, `avx512cd`: the set of the AVX-512 mode.
 pub const V4_SET: u64 = 0x7c0;
 
@@ -167,6 +168,8 @@ pub struct Feats {
     pub avx2: bool,
     pub fma: bool,
     pub bmi2: bool,
+    // `pclmulqdq`: scalar `clmul` / `clmul_hi`.
+    pub pclmul: bool,
     // The AVX-512 mode: masks live in mask registers, vector ops are EVEX-encoded, and 512-bit
     // vectors exist.
     pub v4: bool,
@@ -182,6 +185,7 @@ impl Feats {
             avx2: ((set >> (F_AVX2 as u64)) & 1) == 1,
             fma: ((set >> (F_FMA as u64)) & 1) == 1,
             bmi2: ((set >> (F_BMI2 as u64)) & 1) == 1,
+            pclmul: ((set >> (F_PCLMUL as u64)) & 1) == 1,
             v4: (set & V4_SET) == V4_SET,
         };
     }
@@ -574,6 +578,15 @@ pub view struct Cg {
     // Release: per owned value, the first and last block (emission index) of its interval.
     pub first: vec.Vec<u32>,
     pub last: vec.Vec<u32>,
+    // Release: per clobbering instruction (its index in the body, ascending) each owned value of
+    // a call-clobbered register live across it, `saves_v[k]` at `saves_at[k]`: stored to its home
+    // before the instruction, loaded back after.
+    pub saves_at: vec.Vec<u32>,
+    pub saves_v: vec.Vec<u32>,
+    // Release, per value: the `cur_at` of the block whose code last stored its register for a
+    // clobbering instruction. Within a block nothing writes an owned register after its value's
+    // definition, so a later store there would write the same bits.
+    pub saved_in: vec.Vec<u32>,
     // Emission index of the block being compiled.
     pub cur_at: u32,
     // The register the result of the instruction being compiled should end up in: the next
@@ -710,6 +723,9 @@ impl Cg {
             epilogue_bound: false,
             first: vec.Vec::<u32>.new(),
             last: vec.Vec::<u32>.new(),
+            saves_at: vec.Vec::<u32>.new(),
+            saves_v: vec.Vec::<u32>.new(),
+            saved_in: vec.Vec::<u32>.new(),
             cur_at: 0,
             hint: Option.None,
             uses: vec.Vec::<u8>.new(),

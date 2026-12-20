@@ -1,4 +1,4 @@
-// Tests of `explain_cmd`: stage0's argument checks and its text and JSON forms of a registry entry.
+// Tests of `explain_cmd`: the argument checks and the text and JSON forms of a registry entry.
 import explain_cmd;
 import test_kit;
 import test_loops;
@@ -40,7 +40,7 @@ test fn the_code_and_json_flag_are_read() {
     debug.assert(text.eq_str(code.as_bytes(), "E0201") && json, "code and flag");
 }
 
-test fn help_stops_the_scan_where_stage0_stops() {
+test fn help_wins_over_later_args() {
     let a = test_loops.vec_strs(&["-h"]);
     let mut code = string.String.new();
     let mut json = false;
@@ -51,7 +51,7 @@ test fn help_stops_the_scan_where_stage0_stops() {
     rejects(&["--bogus", "--help"], "unknown flag `--bogus`");
 }
 
-test fn argument_errors_are_stage0_s() {
+test fn argument_errors() {
     let none: [&str; 0] = [];
     rejects(&none, "needs a diagnostic code EXXXX");
     rejects(&["--json"], "needs a diagnostic code EXXXX");
@@ -91,8 +91,9 @@ test fn a_text_literal_hole_lists_its_choices() {
 
 test fn a_retired_code_prints_its_rule_only() {
     let out = shown("E0411", false);
-    debug.assert(starts(out.as_slice(), "E0411: retired\nrule: retired: "), "retired");
-    debug.assert(out.as_slice()[out.len() - 1] == 10, "one line end");
+    debug.assert(starts(out.as_slice(), "E0411: retired\nrule: "), "retired");
+    debug.assert(!test_kit.has(out.as_slice(), "retired: "), "the lead is said once");
+    debug.assert(out.as_slice()[out.len() - 1] == 10, "ends with a line end");
     let j = shown("E0411", true);
     debug.assert(starts(j.as_slice(), "{\"code\":\"E0411\",\"retired\":true,\"rule\":\"retired: "), "json");
     debug.assert(!test_kit.has(j.as_slice(), "\"shapes\""), "no shapes");
@@ -120,11 +121,50 @@ test fn an_unregistered_code_prints_nothing() {
     debug.assert(out.len() == 0, "untouched");
 }
 
-test fn usage_text_is_stage0_s() {
+test fn usage_is_one_line() {
     let mut u = vec.Vec::<u8>.new();
     explain_cmd.usage_text(&mut u);
-    let b = u.as_slice();
-    debug.assert(starts(b, "usage: stave <command> [args]\n\ncommands:\n"), "head");
-    debug.assert(test_kit.has(b, "\n  explain EXXXX [--json]\n"), "explain line");
-    debug.assert(test_kit.has(b, "exit status: 0 ok, 1 diagnostics, 2 usage error, 3 internal compiler error (a bug)\n"), "tail");
+    debug.assert(text.eq_str(u.as_slice(), "usage: stave explain EXXXX [--json] [--compiler auto|cpu|gpu]\n"), "usage");
+}
+
+test fn a_code_without_a_location_says_so() {
+    let out = shown("E1001", false);
+    debug.assert(test_kit.has(out.as_slice(), "\nlocation: none\nhole <target>: text-literal"), "location none");
+    let j = shown("E1001", true);
+    debug.assert(test_kit.has(j.as_slice(), "\"located\":false"), "located false");
+}
+
+test fn labels_and_help_are_printed() {
+    let out = shown("E0201", false);
+    let b = out.as_slice();
+    debug.assert(test_kit.has(b, "\n  label at primary: "), "label");
+    debug.assert(test_kit.has(b, "\n  label at expected: "), "role label");
+    debug.assert(test_kit.has(b, "\n  help: `<callee>` is declared `<signature>`\n"), "help");
+    let j = shown("E0201", true);
+    debug.assert(test_kit.has(j.as_slice(), "\"labels\":[{\"at\":\"primary\",\"text\":"), "json labels");
+    debug.assert(test_kit.has(j.as_slice(), ",\"help\":\"`{callee}` is declared `{signature}`\""), "json help");
+}
+
+test fn a_code_without_holes_and_a_fix_without_edits() {
+    let j = shown("E0001", true);
+    debug.assert(test_kit.has(j.as_slice(), ",\"holes\":[],\"shapes\":["), "no holes");
+    debug.assert(test_kit.has(j.as_slice(), "\"applicability\":\"placeholder\",\"edits\":[]}"), "no edits");
+    let out = shown("E0001", false);
+    debug.assert(test_kit.has(out.as_slice(), "\n  fix (placeholder): "), "fix");
+    debug.assert(!test_kit.has(out.as_slice(), "\n  edit at "), "no edit line");
+    debug.assert(!test_kit.has(out.as_slice(), "\nhole <"), "no hole line");
+}
+
+test fn a_warning_is_named() {
+    let out = shown("E0216", false);
+    debug.assert(starts(out.as_slice(), "E0216: warning (types)\nrule: "), "warning");
+    let j = shown("E0216", true);
+    debug.assert(test_kit.has(j.as_slice(), "\"severity\":\"warning\""), "json warning");
+}
+
+test fn a_malformed_code_prints_nothing() {
+    let mut out = vec.Vec::<u8>.new();
+    debug.assert(!explain_cmd.render(mem.str_bytes("e0201"), false, &mut out), "lower case");
+    debug.assert(!explain_cmd.render(mem.str_bytes("E201"), true, &mut out), "short");
+    debug.assert(out.len() == 0, "untouched");
 }

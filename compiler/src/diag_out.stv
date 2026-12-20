@@ -17,6 +17,7 @@ import prims.search;
 import prims.select;
 import source;
 import text;
+import std.debug;
 import std.idx;
 import std.mem;
 import std.vec;
@@ -284,7 +285,9 @@ fn spans_at(d: &diag.Diags, i: usize, at: &[u8]) -> vec.Vec<(u32, u32, u32)> {
 }
 
 pub fn severity_name(s: u8) -> &str {
-    return if s == 0 then "error" else "warning";
+    if s == 0 { return "error"; }
+    debug.assert(s == 1, "diagnostic severity byte out of range");
+    return "warning";
 }
 
 struct Printer {

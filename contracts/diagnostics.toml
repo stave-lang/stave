@@ -3,8 +3,7 @@
 # The registry is the union of three human tables: diagnostic-codes.md (E00xx-E10xx, E13xx),
 # gpu-diagnostics.md (E11xx, GPU kernels), and gpu-program-diagnostics.md (E12xx, `gpu-sm86`). They
 # hold the rule text; this file holds one entry per code of that union, with its templates.
-# tools/diaggen reads it and generates crates/stave-diag/src/generated/templates.rs (stage0) and
-# stage1/src/generated/diag_templates.stv (stage1). diaggen fails if:
+# tools/diaggen reads it and generates compiler/src/generated/diag_templates.stv. diaggen fails if:
 #   - a code of diagnostic-codes.md, gpu-diagnostics.md (E11xx) or gpu-program-diagnostics.md
 #     (E12xx), retired ones included, has no entry here, or an entry has no row there, or a code
 #     appears twice, or the entries are not sorted by code;
@@ -21,7 +20,8 @@
 #   area      range name of diagnostic-codes.md: "lex-parse" "resolve" "types" "patterns" "kinds"
 #             "borrow" "simd" "features" "threads-unsafe-ffi" "generics" "driver" "gpu-kernel"
 #             "gpu-program" "gpu-compiler" "effects"
-#   rule      one line, same meaning as the diagnostic-codes.md row
+#   rule      one line summarizing the diagnostic-codes.md row (the row is the full rule);
+#             a retired code's rule starts "retired: "
 #   retired   true for a retired code (then only code, rule, retired)
 #   located   false for codes with no primary span (they sort first); default true. Exactly
 #             E1001, E1301, E1302, E1303 are location-less
@@ -54,7 +54,7 @@
 #   Codes whose rule ends "(planned)" are registered before the compiler emits them.
 #   help      optional template: one advisory line, a fix hint or the signature the program has
 #             to match. It prints only when the compiler supplies every hole it names. No dump
-#             holds the line, so the stage1 gate does not compare it. It never replaces
+#             holds the line, so no dump gate compares it. It never replaces
 #             `message` or `fix`
 #   cases     optional { case-name = { message, labels, fix, help } } for a code with several
 #             shapes; the compiler picks the case, keys not given in a case come from the entry
@@ -369,6 +369,15 @@ labels = [{ at = "primary", text = "the returned fn type's `{kw}`, or the fn's o
 fix = { description = "write `-> (fn(..) {kw}(..))` for the returned fn type's clause (the edits), or `-> (fn(..)) {kw}(..)` for the clause of the fn that `->` belongs to", applicability = "maybe", edits = [{ at = "open", replacement = "(" }, { at = "close", replacement = ")" }] }
 
 [[diag]]
+code = "E0031"
+severity = "error"
+area = "lex-parse"
+rule = "a range with no end (`a..`) that is not the index of a sub-slice (`&xs[a..]`, `xs[a..]`): ranges elsewhere (`for`, values, parenthesized, `..=`) write both ends; at the `..` of the item's first such range, the item is dropped"
+message = "a range with no end is only a sub-slice index"
+labels = [{ at = "primary", text = "`..` with no end" }]
+fix = { description = "write the end (`a..n`), or index a slice with it: `&xs[a..]`" }
+
+[[diag]]
 code = "E0101"
 severity = "error"
 area = "resolve"
@@ -539,6 +548,12 @@ help = ""
 message = "`{operand}` is not a const generic argument"
 labels = [{ at = "primary", text = "expected an int literal, a const, or `{{ const-expr }}`" }]
 fix = { description = "pass a const-expr, braced when it is not a literal or a name: `{{N + 1}}`" }
+help = ""
+
+[diag.cases.lane-index]
+message = "`{operand}` is not a lane index"
+labels = [{ at = "primary", text = "expected an unsigned int literal" }]
+fix = { description = "write the lane as an int literal, unsuffixed or with an unsigned suffix: `extract::<0>()`" }
 help = ""
 
 [diag.cases.const-param-type]
@@ -1637,7 +1652,7 @@ fix = { description = "divide by a nonzero constant" }
 code = "E0608"
 severity = "error"
 area = "simd"
-rule = "permute or table index out of range at compile time"
+rule = "permute, table, or `extract` lane index out of range at compile time"
 holes = { index = "int", lanes = "int" }
 message = "index {index} out of range for {lanes} lanes"
 labels = [{ at = "primary", text = "index {index}" }]
@@ -1749,8 +1764,9 @@ fix = { description = "add `needs({feature})` to the caller, or make the call in
 code = "E0705"
 severity = "error"
 area = "features"
-rule = "dispatch arm signature differs from the dispatch signature, or the arm target is not a fn with a body. Case `dispatch`: the target is a `dispatch fn`. Case `known`: the target is a fn the compiler knows by path, whose calls it checks by that path"
-holes = { expected = "type", found = "type", target = "path" }
+rule = "dispatch arm signature differs from the dispatch signature, or the arm target is not a fn with a body. Case `dispatch`: the target is a `dispatch fn`. Case `known`: the target is a fn the compiler knows by path, whose calls it checks by that path. Case `no-body`: the target is a fn without a body (an extern import, a trait method). Case `unsafe`: the target is an `unsafe` fn and the dispatch is not, or the reverse (a call of an `unsafe` dispatch states the obligation of the arm it runs)"
+holes = { expected = "type", found = "type", target = "path", which = "text-literal" }
+choices = { which = ["an `unsafe` fn of a safe dispatch", "a safe fn of an `unsafe` dispatch", "an extern import", "a trait method"] }
 message = "dispatch arm has type `{found}`, expected `{expected}`"
 labels = [{ at = "primary", text = "this arm's function" }, { at = "dispatch", text = "dispatch signature" }]
 fix = { description = "give the arm's function the type `{expected}` (the dispatch signature, with needs = dispatch needs + the arm's features)" }
@@ -1759,6 +1775,16 @@ fix = { description = "give the arm's function the type `{expected}` (the dispat
 message = "dispatch arm names `dispatch fn` `{target}`: an arm target is a fn with a body"
 labels = [{ at = "primary", text = "a `dispatch fn`" }, { at = "dispatch", text = "this dispatch" }]
 fix = { description = "name the arms of `{target}` in this dispatch directly, each fn that has the features of its arm" }
+
+[diag.cases.no-body]
+message = "dispatch arm `{target}` is {which}: an arm target is a fn with a body"
+labels = [{ at = "primary", text = "a fn without a body" }, { at = "dispatch", text = "this dispatch" }]
+fix = { description = "name a fn with a body of the dispatch's signature that calls `{target}`" }
+
+[diag.cases.unsafe]
+message = "dispatch arm `{target}` is {which}: an arm has the dispatch's signature, `unsafe` included"
+labels = [{ at = "primary", text = "this arm's function" }, { at = "dispatch", text = "this dispatch" }]
+fix = { description = "mark the dispatch and every arm `unsafe(\"..\")`, or none of them: a call of an `unsafe` dispatch states the obligation for the arm it runs" }
 
 [diag.cases.known]
 message = "dispatch arm names `{target}`, a fn the compiler checks at each call by its path: a call of the dispatch would skip those checks"

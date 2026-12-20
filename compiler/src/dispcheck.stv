@@ -1,7 +1,9 @@
 // The arm checks of every `dispatch fn`, on the signatures (stage0's `dispatch` module):
 // - E0705: an arm target that is not a fn with a body (case `dispatch`: a `dispatch fn`; case
-//   `known`: a fn the compiler knows by path), or whose type is not the dispatch's signature with
-//   needs = the dispatch's needs plus the arm's features (the `_` arm: plus nothing);
+//   `known`: a fn the compiler knows by path; case `no-body`: an extern import, a trait
+//   signature), or whose type is not the dispatch's signature with needs = the dispatch's needs
+//   plus the arm's features (the `_` arm: plus nothing); case `unsafe`: one of the target and the
+//   dispatch is `unsafe`, the other not;
 // - E0706 case `extra-needs`: a `_` target needing a feature neither the dispatch nor the target
 //   baseline has;
 // - E0718: an arm never picked, because its features (implied ones counted, with the dispatch's)
@@ -276,6 +278,25 @@ fn check_arm(d: &mut diag.Diags, sg: &mut sigs.Sigs, s: &Src, rf: &Refused, base
         return;
     }
     let body = (xk == decls.DK_FN || xk == decls.DK_METHOD) && xf & decls.F_EXTERN_IMPORT == 0;
+    // a fn without a body (an extern import, a trait signature) is no arm target, whatever its type
+    if is_fn && !body {
+        if !recursion.fn_path(&mut buf, sg, ds, s.md, s.nm, x) { decls.decl_path(&mut buf, ds, s.md, s.nm, x); }
+        d.begin(705, "no-body");
+        d.arg("target", buf.as_slice());
+        d.arg("which", mem.str_bytes(if xk == decls.DK_TRAIT_METHOD then "a trait method" else "an extern import"));
+        close_at_arm(d, s, dp, n);
+        return;
+    }
+    let x_unsafe = is_fn && sg.sflags.as_slice()[x as usize] & sigs.SF_UNSAFE != 0;
+    let d_unsafe = sg.sflags.as_slice()[dp as usize] & sigs.SF_UNSAFE != 0;
+    if body && x_unsafe != d_unsafe {
+        if !recursion.fn_path(&mut buf, sg, ds, s.md, s.nm, x) { decls.decl_path(&mut buf, ds, s.md, s.nm, x); }
+        d.begin(705, "unsafe");
+        d.arg("target", buf.as_slice());
+        d.arg("which", mem.str_bytes(if x_unsafe then "an `unsafe` fn of a safe dispatch" else "a safe fn of an `unsafe` dispatch"));
+        close_at_arm(d, s, dp, n);
+        return;
+    }
     let have = if is_fn then sg.feats.as_slice()[x as usize] else 0u64;
     if !body || !same_shape(sg, ds, dp, x) || (!wild && have != want) {
         if is_fn { fn_type_text(&mut buf, sg, ds, s.nm, x, have); } else { decls.decl_path(&mut buf, ds, s.md, s.nm, x); }

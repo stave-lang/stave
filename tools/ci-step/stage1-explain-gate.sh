@@ -1,51 +1,78 @@
 #!/bin/sh
-# stage1 `explain` equivalence gate: builds stage0 (the debug build `test` leaves, or
-# STAVE_GATE_PROFILE=release) and stage1 with it, then runs `stave explain` and `stage1 explain`
-# on every code of the registry (contracts/diagnostics.toml, live and retired) in the text and the
-# `--json` form, on codes the registry does not hold, and on a table of command lines that are
-# not a plain `explain EXXXX [--json]` (no code, a malformed or extra code, every flag stage0
-# knows, `-h`, `--`, empty arguments). For each, stdout, stderr, and the exit status must be
-# equal; stage0's lines that start `stave: ` are compared as `stage1: ` (each compiler names
-# itself). Fails on any difference, listing the command lines. Run time without the builds:
-# a few seconds.
+# `stave explain` gate: runs the compiler built from compiler/ on every code of the registry
+# (contracts/diagnostics.toml, live and retired) in the text and the `--json` form, on codes the
+# registry does not hold, and on a table of command lines that are not a plain
+# `explain EXXXX [--json]` (no code, a malformed or extra code, every flag the CLI knows, `-h`,
+# `--`, empty arguments). Each output is held to the contract whatever the golden says: a
+# registry code exits 0 with an empty stderr, its text form starts `EXXXX: `, its `--json` form is
+# one line of valid JSON with the contract's keys in order, and an unregistered code exits 2 with
+# an empty stdout. The stdout, stderr, and exit status of every command line are then compared
+# with tests/golden/explain/. Fails on any difference, listing the command lines.
 # Env:
-#   STAVE_GOLDEN=off|write|check|measure  check (default) compares against tests/golden/explain/;
-#     off compares against stage0.
-#   STAVE_STAGE1_BIN=PATH                 pre-built stage1 binary (skips stage0/stage1 build
-#     when STAVE_GOLDEN is non-off).
+#   STAVE_GOLDEN=write|check|measure  check (default) compares against tests/golden/explain/;
+#     write rewrites it.
+#   STAVE_STAGE1_BIN=PATH             pre-built compiler binary (skips the build).
 #   tools/ci-step/run.sh stage1-explain-gate
 set -eu
 CALLER="$PWD"
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
 STAVE_GOLDEN="${STAVE_GOLDEN:-check}"
+if [ "$STAVE_GOLDEN" = off ]; then
+  echo "stage1-explain-gate: STAVE_GOLDEN=off is not a mode (check, write, or measure)" >&2
+  exit 2
+fi
 . "$ROOT/tools/ci-step/golden-lib.sh"
 OUT="$ROOT/target/stage1-explain-gate"
-PROFILE="${STAVE_GATE_PROFILE:-debug}"
-S0="$ROOT/target/$PROFILE/stave"
 S1="$OUT/stage1"
 export STAVE_STD_DIR="$ROOT"
 
 mkdir -p "$OUT"
-if [ "$STAVE_GOLDEN" != off ] && [ -n "${STAVE_STAGE1_BIN:-}" ]; then
+if [ -n "${STAVE_STAGE1_BIN:-}" ]; then
   case "$STAVE_STAGE1_BIN" in /*) S1="$STAVE_STAGE1_BIN" ;; *) S1="$CALLER/$STAVE_STAGE1_BIN" ;; esac
   if [ ! -x "$S1" ]; then
     echo "stage1-explain-gate: STAVE_STAGE1_BIN is not executable: $STAVE_STAGE1_BIN" >&2
     exit 2
   fi
-elif [ "$STAVE_GOLDEN" != off ] && [ ! -d "$ROOT/crates/stave-cli" ]; then
+else
   seed=$(sh "$ROOT/tools/ci-step/seed.sh" fetch) || exit 1
   PATH="/bin:/usr/bin" STAVE_STD_DIR="$ROOT" timeout 1800 "$seed" build "$ROOT/compiler" -o "$S1" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
-else
-  if [ "$PROFILE" = release ]; then cargo build -q --locked --release -p stave-cli; else cargo build -q --locked -p stave-cli; fi
-  "$S0" build "$ROOT/compiler" -o "$S1" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
 fi
 rm -f "$OUT"/c.* "$OUT"/cases.*
-if [ "$STAVE_GOLDEN" != off ]; then
-  : >"$OUT/cases.rc"
-  : >"$OUT/cases.out"
-  : >"$OUT/cases.err"
-fi
+: >"$OUT/cases.rc"
+: >"$OUT/cases.out"
+: >"$OUT/cases.err"
+
+# The shape of a `--json` entry: the contract's keys, in order.
+cat >"$OUT/json-shape.py" <<'PY'
+import json, sys
+
+path, code = sys.argv[1], sys.argv[2]
+o = json.load(open(path))
+assert o["code"] == code
+if o["retired"]:
+    assert list(o) == ["code", "retired", "rule"]
+    sys.exit(0)
+assert list(o) == ["code", "retired", "rule", "severity", "area", "located", "holes", "shapes"]
+assert o["severity"] in ("error", "warning")
+for h in o["holes"]:
+    assert list(h) == ["name", "kind", "choices"]
+    assert (h["kind"] == "text-literal") == bool(h["choices"])
+assert o["shapes"] and o["shapes"][0]["case"] == ""
+for s in o["shapes"]:
+    keys = list(s)
+    assert keys[:3] == ["case", "message", "labels"]
+    assert keys[3:] in ([], ["fix"], ["help"], ["fix", "help"])
+    for l in s["labels"]:
+        assert list(l) == ["at", "text"]
+    if "fix" in s:
+        f = s["fix"]
+        assert list(f) == ["description", "applicability", "edits"]
+        assert f["applicability"] in ("exact", "maybe", "placeholder")
+        for e in f["edits"]:
+            assert list(e) == ["at", "replacement"]
+    assert s.get("help", "x") != ""
+PY
 
 fmt_args() {
   _fa=""
@@ -57,50 +84,76 @@ fmt_args() {
 
 n=0
 bad=0
-# chk ARGS..: both compilers on `explain ARGS...` (or stage1 alone in golden modes).
+# chk ARGS..: `explain ARGS...`, recorded for the golden; rc1 is its exit status.
 chk() {
   n=$((n + 1))
-  if [ "$STAVE_GOLDEN" = off ]; then
-    rc0=0
-    rc1=0
-    timeout 60 "$S0" explain "$@" >"$OUT/c.0.out" 2>"$OUT/c.0.err" || rc0=$?
-    timeout 60 "$S1" explain "$@" >"$OUT/c.1.out" 2>"$OUT/c.1.err" || rc1=$?
-    sed 's/^stave: /stage1: /' "$OUT/c.0.err" >"$OUT/c.0.errn"
-    if [ "$rc0" != "$rc1" ] || ! cmp -s "$OUT/c.0.out" "$OUT/c.1.out" || ! cmp -s "$OUT/c.0.errn" "$OUT/c.1.err"; then
-      bad=$((bad + 1))
-      echo "DIFF explain $* (exit $rc0 / $rc1)"
+  rc1=0
+  timeout 60 "$S1" explain "$@" >"$OUT/c.1.out" 2>"$OUT/c.1.err" || rc1=$?
+  _desc=$(fmt_args "$@")
+  _out_bytes=$(wc -c <"$OUT/c.1.out")
+  _out_bytes=$((_out_bytes))
+  _err_bytes=$(wc -c <"$OUT/c.1.err")
+  _err_bytes=$((_err_bytes))
+  printf '%03d rc=%s | %s\n' "$n" "$rc1" "$_desc" >>"$OUT/cases.rc"
+  printf '=== CASE %03d (%sB) | %s ===\n' "$n" "$_out_bytes" "$_desc" >>"$OUT/cases.out"
+  cat "$OUT/c.1.out" >>"$OUT/cases.out"
+  printf '\n' >>"$OUT/cases.out"
+  printf '=== CASE %03d (%sB) | %s ===\n' "$n" "$_err_bytes" "$_desc" >>"$OUT/cases.err"
+  cat "$OUT/c.1.err" >>"$OUT/cases.err"
+  printf '\n' >>"$OUT/cases.err"
+}
+
+broken() {
+  bad=$((bad + 1))
+  echo "BROKEN $*"
+}
+
+# After chk on a registry code: exit 0, empty stderr, and the form's shape.
+registered() {
+  _form=$2
+  if [ "$rc1" != 0 ] || [ -s "$OUT/c.1.err" ]; then
+    broken "explain $1 $_form: exit $rc1, stderr $(head -c 120 "$OUT/c.1.err")"
+  elif [ "$_form" = --json ]; then
+    if [ "$(wc -l <"$OUT/c.1.out")" -ne 1 ] || ! python3 -I "$OUT/json-shape.py" "$OUT/c.1.out" "$1" 2>"$OUT/c.1.py"; then
+      broken "explain $1 --json: not one JSON line of the contract's shape $(tail -1 "$OUT/c.1.py" 2>/dev/null)"
     fi
-  else
-    rc1=0
-    timeout 60 "$S1" explain "$@" >"$OUT/c.1.out" 2>"$OUT/c.1.err" || rc1=$?
-    _desc=$(fmt_args "$@")
-    _out_bytes=$(wc -c <"$OUT/c.1.out")
-    _out_bytes=$((_out_bytes))
-    _err_bytes=$(wc -c <"$OUT/c.1.err")
-    _err_bytes=$((_err_bytes))
-    printf '%03d rc=%s | %s\n' "$n" "$rc1" "$_desc" >>"$OUT/cases.rc"
-    printf '=== CASE %03d (%sB) | %s ===\n' "$n" "$_out_bytes" "$_desc" >>"$OUT/cases.out"
-    cat "$OUT/c.1.out" >>"$OUT/cases.out"
-    printf '\n' >>"$OUT/cases.out"
-    printf '=== CASE %03d (%sB) | %s ===\n' "$n" "$_err_bytes" "$_desc" >>"$OUT/cases.err"
-    cat "$OUT/c.1.err" >>"$OUT/cases.err"
-    printf '\n' >>"$OUT/cases.err"
+  elif ! head -1 "$OUT/c.1.out" | grep -q "^$1: "; then
+    broken "explain $1: the first line does not start \`$1: \`"
+  fi
+}
+
+# After chk on a code the registry does not hold: exit 2, nothing on stdout.
+unregistered() {
+  if [ "$rc1" != 2 ] || [ -s "$OUT/c.1.out" ]; then
+    broken "explain $1 $2: exit $rc1 (want 2), stdout $(wc -c <"$OUT/c.1.out") bytes (want 0)"
   fi
 }
 
 codes=$(grep -o '^code = "E[0-9][0-9][0-9][0-9]"' contracts/diagnostics.toml | cut -d'"' -f2)
 [ -n "$codes" ] || { echo "FAIL no registry codes found"; exit 1; }
-live=0
+ncodes=0
 for c in $codes; do
-  live=$((live + 1))
+  ncodes=$((ncodes + 1))
   chk "$c"
+  registered "$c" text
   chk "$c" --json
+  registered "$c" --json
 done
+want=$(sed -n 's/^pub const DIAG_NUMBER: \[u16; \([0-9]*\)\].*/\1/p' compiler/src/generated/diag_templates.stv)
+if [ "$ncodes" != "$want" ]; then
+  echo "FAIL contracts/diagnostics.toml lists $ncodes codes, the generated registry holds ${want:-none}"
+  exit 1
+fi
 # not in the registry
 for c in E0000 E0200 E9999 E1999; do
-  grep -q "^code = \"$c\"" contracts/diagnostics.toml && continue
+  if grep -q "^code = \"$c\"" contracts/diagnostics.toml; then
+    echo "FAIL $c is registered: pick another code for the unregistered cases"
+    exit 1
+  fi
   chk "$c"
+  unregistered "$c" text
   chk "$c" --json
+  unregistered "$c" --json
 done
 # the command line
 chk
@@ -173,11 +226,24 @@ chk E0201 E0202 -h
 chk E201 -h
 chk --json --json -h
 
-if [ "$STAVE_GOLDEN" != off ]; then
-  for x in rc out err; do
-    golden_text explain "cases.$x" "$OUT/cases.$x" || bad=$((bad + 1))
-  done
+# An argument that is not UTF-8 (no golden: the golden files are text).
+_bad_arg=$(printf '\377')
+_rc=0
+timeout 60 "$S1" explain "$_bad_arg" >"$OUT/c.1.out" 2>"$OUT/c.1.err" || _rc=$?
+printf 'stave: argument 2 is not valid UTF-8\nrun `stave --help` for usage\n' >"$OUT/c.1.want"
+if [ "$_rc" != 2 ] || [ -s "$OUT/c.1.out" ] || ! cmp -s "$OUT/c.1.err" "$OUT/c.1.want"; then
+  broken "explain with a non-UTF-8 argument: exit $_rc (want 2), or output differs"
+fi
+_rc=0
+timeout 60 "$S1" explain E0201 "$_bad_arg" >"$OUT/c.1.out" 2>"$OUT/c.1.err" || _rc=$?
+printf 'stave: argument 3 is not valid UTF-8\nrun `stave --help` for usage\n' >"$OUT/c.1.want"
+if [ "$_rc" != 2 ] || [ -s "$OUT/c.1.out" ] || ! cmp -s "$OUT/c.1.err" "$OUT/c.1.want"; then
+  broken "explain E0201 with a non-UTF-8 argument: exit $_rc (want 2), or output differs"
 fi
 
-echo "stage1-explain-gate: $n command lines ($live codes in two forms), $bad differ"
+for x in rc out err; do
+  golden_text explain "cases.$x" "$OUT/cases.$x" || bad=$((bad + 1))
+done
+
+echo "stage1-explain-gate: $n command lines ($ncodes codes in two forms), $bad differ"
 [ "$bad" -eq 0 ]

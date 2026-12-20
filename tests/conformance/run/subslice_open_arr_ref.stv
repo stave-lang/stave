@@ -1,0 +1,15 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Bounds at subslice_open_arr_ref.stv:7:13 in main.arr_ref (thread 0)"
+// `a[i..]` on a `&[T; N]` takes its length from the type: `i > N` traps `Bounds` at the `[`.
+import std.io;
+
+fn arr_ref(a: &[u32; 4], i: usize) -> usize {
+    return a[i..].len();
+}
+
+fn main() -> i32 {
+    let x: [u32; 4] = [0; 4];
+    let r = arr_ref(&x, 5);
+    io.print(f"not reached {r}\n");
+    return 0;
+}

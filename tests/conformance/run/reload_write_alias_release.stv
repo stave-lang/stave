@@ -1,0 +1,34 @@
+//~ ARGS --release
+//~ EXIT 101
+//~ STDOUT reload_write_alias_release.stdout
+//~ STDERR-CONTAINS "panic: Bounds at reload_write_alias_release.stv:20:23 in main.sum_shrink"
+// A looped helper on a `&mut Vec` param that tests `k < v.len()`, shrinks the same `Vec` through
+// another fn, then indexes it: the write reaches the indexed `Vec`, so the bounds check stays in
+// the release build, and it traps once the shrunk `Vec` is no longer longer than `k`.
+import std.io;
+import std.vec;
+
+fn drop_last(v: &mut vec.Vec<u64>) {
+    let _ = v.pop();
+}
+
+fn sum_shrink(v: &mut vec.Vec<u64>, n: usize) -> u64 {
+    let mut s: u64 = 0;
+    for k in 0..n {
+        if k < v.len() {
+            drop_last(v);
+            s = s +% v[k];
+        }
+    }
+    return s;
+}
+
+fn main() -> i32 {
+    let mut v = vec.Vec::<u64>.new();
+    for i in 0..12usize { v.push(i as u64 *% 5); }
+    for r in 0..4usize {
+        let s = sum_shrink(&mut v, 3);
+        io.print(f"{r}: {s}\n");
+    }
+    return 0;
+}

@@ -1,0 +1,76 @@
+//~ STDOUT run_path_steps_accepted.stdout
+//~ TARGET x86_64-linux-v2
+// The path steps every position keeps: a variant, struct, or alias variant in a pattern; a fn
+// or method as a dispatch arm; a const or const param as a const argument; a trait in an impl
+// and a bound; a field or method step after a const or a local in an expression and an
+// f-string hole.
+import std.io;
+
+enum En { A, B(u32), R { v: u32 } }
+
+type Al = En;
+
+struct P { n: u32 }
+
+trait Get { fn get(&self) -> u32; }
+
+impl Get for P {
+    fn get(&self) -> u32 { return self.n; }
+}
+
+impl P {
+    fn mk(x: u32) -> u32 { return x + 1; }
+}
+
+const Q: P = P.{ n: 3 };
+
+const N1: usize = 2;
+
+fn base(x: u32) -> u32 { return x + 2; }
+
+dispatch fn d_fn(x: u32) -> u32 {
+    _ => base,
+}
+
+dispatch fn d_method(x: u32) -> u32 {
+    _ => P.mk,
+}
+
+fn k<const N: usize>() -> usize {
+    return N;
+}
+
+fn fwd<const M: usize>() -> usize {
+    return k::<M>();
+}
+
+fn by_bound<T: Get>(x: &T) -> u32 {
+    return x.get();
+}
+
+fn pats(x: Option<u32>, e: En, p: P) -> u32 {
+    let a = match x {
+        Option.Some(v) => v,
+        Option.None => 0,
+    };
+    let b = match e {
+        Al.A => 0,
+        En.B(v) => v,
+        Al.R.{ v } => v,
+    };
+    let P.{ n } = p;
+    return a + b + n;
+}
+
+fn main() -> i32 {
+    let p = P.{ n: 4 };
+    let s = pats(Option.Some(1u32), En.B(2), P.{ n: 5 }) + pats(Option.None, Al.R.{ v: 6 }, P.{ n: 0 });
+    let t = k::<N1>() + k::<3>() + fwd::<4>();
+    let g = Q.get();
+    let h = by_bound(&p);
+    io.print(f"{Q.n} {p.n} {g} {h} {s} {t}\n");
+    let i = d_fn(1);
+    let j = d_method(1);
+    io.print(f"{i} {j}\n");
+    return 0;
+}

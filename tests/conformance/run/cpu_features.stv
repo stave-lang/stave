@@ -30,7 +30,7 @@ dispatch fn baseline_ok() -> bool {
 }
 
 fn main() -> i32 {
-    let bits: [u64; 23] = [
+    let bits: [u64; 25] = [
         cpu.SSE42,
         cpu.AVX,
         cpu.AVX2,
@@ -54,6 +54,8 @@ fn main() -> i32 {
         cpu.BF16,
         cpu.SVE,
         cpu.SVE2,
+        cpu.PCLMUL,
+        cpu.PMULL,
     ];
     let mut union: u64 = 0;
     let mut ok = true;
@@ -62,7 +64,7 @@ fn main() -> i32 {
         ok = ok && b != 0 && (b & (b - 1)) == 0 && (union & b) == 0;
         union = union | b;
     }
-    ok = ok && union == (1u64 << 23) - 1;
+    ok = ok && union == ((1u64 << 23) - 1) | cpu.PCLMUL | cpu.PMULL;
 
     let w = cpu.features();
     ok = ok && w == cpu.features();
@@ -72,11 +74,13 @@ fn main() -> i32 {
     let x86_mask = cpu.SSE42 | cpu.AVX | cpu.AVX2 | cpu.FMA | cpu.BMI2 | cpu.F16C
         | cpu.AVX512F | cpu.AVX512BW | cpu.AVX512VL | cpu.AVX512DQ | cpu.AVX512CD
         | cpu.AVX512VBMI | cpu.AVX512VBMI2 | cpu.AVX512VPOPCNTDQ | cpu.AVX512BITALG
-        | cpu.AVX512FP16 | cpu.AVX512BF16;
-    let a64_mask = cpu.NEON | cpu.FP16 | cpu.DOTPROD | cpu.BF16 | cpu.SVE | cpu.SVE2;
+        | cpu.AVX512FP16 | cpu.AVX512BF16 | cpu.PCLMUL;
+    let a64_mask = cpu.NEON | cpu.FP16 | cpu.DOTPROD | cpu.BF16 | cpu.SVE | cpu.SVE2 | cpu.PMULL;
     ok = ok && (x86_mask & a64_mask == 0) && ((w & x86_mask) == 0 || (w & a64_mask) == 0);
 
     ok = ok && implies(w, cpu.AVX, cpu.SSE42);
+    ok = ok && implies(w, cpu.PCLMUL, cpu.SSE42);
+    ok = ok && implies(w, cpu.PMULL, cpu.NEON);
     ok = ok && implies(w, cpu.AVX2, cpu.AVX | cpu.SSE42);
     ok = ok && implies(w, cpu.FMA, cpu.AVX | cpu.SSE42);
     ok = ok && implies(w, cpu.F16C, cpu.AVX | cpu.SSE42);

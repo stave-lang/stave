@@ -104,6 +104,45 @@ fn stave_table_is_const_items_only() {
     assert!(!in_array, "unterminated array");
 }
 
+#[test]
+fn hole_kind_and_applicability_ids_come_from_one_table() {
+    let reg = load(&root()).unwrap_or_else(|e| panic!("{e}"));
+    let stave = &generate(&root(), &reg).unwrap()[0].1;
+    let ints = |name: &str| -> Vec<usize> {
+        let head = format!("pub const {name}: [");
+        let at = stave.find(&head).unwrap_or_else(|| panic!("{name} is not generated"));
+        stave[at..]
+            .lines()
+            .skip(1)
+            .take_while(|l| l.trim() != "];")
+            .filter(|l| !l.trim().starts_with("//"))
+            .flat_map(|l| l.split(',').filter(|x| !x.trim().is_empty()))
+            .map(|x| x.trim().parse().unwrap())
+            .collect()
+    };
+    let table = |prefix: &str| -> Vec<String> {
+        let off = ints(&format!("{prefix}_OFF"));
+        let pool: Vec<u8> = ints(prefix).into_iter().map(|b| b as u8).collect();
+        off.windows(2).map(|w| String::from_utf8(pool[w[0]..w[1]].to_vec()).unwrap()).collect()
+    };
+    let kinds = table("HOLE_KIND_NAME");
+    assert_eq!(kinds, HOLE_KINDS.to_vec());
+    let mut distinct = kinds.clone();
+    distinct.sort();
+    distinct.dedup();
+    assert_eq!(distinct.len(), HOLE_KINDS.len(), "every kind has its own id");
+    let apps = table("APPLICABILITY_NAME");
+    let want: Vec<&str> = diaggen::registry::Applicability::ALL.iter().map(|a| a.as_str()).collect();
+    assert_eq!(apps, want);
+    let konst = |name: &str| -> usize {
+        let head = format!("pub const {name}: u8 = ");
+        let at = stave.find(&head).unwrap_or_else(|| panic!("{name} is not generated"));
+        stave[at + head.len()..].split(';').next().unwrap().parse().unwrap()
+    };
+    assert_eq!(kinds[konst("KIND_SOURCE")], "source");
+    assert_eq!(apps[konst("APPLICABILITY_PLACEHOLDER")], "placeholder");
+}
+
 // ---------- fixtures ----------
 
 const MD: &str = "\
@@ -320,15 +359,22 @@ fn brace_escapes() {
 #[test]
 fn retired_codes_stay_listed() {
     let md = MD.replace("| second |", "| retired (was: second) |");
-    let retired = "rule = \"second\"\nretired = true";
+    let retired = "rule = \"retired: second\"\nretired = true";
     check(&two(retired), &[("codes.md", &md)]).unwrap_or_else(|e| panic!("{e}"));
     // Retired in the table, absent or active in the registry: both fail.
     let missing = check(&entry("E0001", OK1), &[("codes.md", &md)]).map_err(|e| e.to_string());
     assert!(missing.is_err_and(|e| e.contains("E0002: row in codes.md has no entry")));
     let active = check(&two(OK2), &[("codes.md", &md)]).map_err(|e| e.to_string());
     assert!(active.is_err_and(|e| e.contains("retired is false")));
+    fails_with(&two("rule = \"second\"\nretired = true"), "starts with \"retired: \"");
     // A retired entry holds only code, rule, retired.
     fails_with(&two(&format!("{retired}\nmessage = \"m\"")), "retired entry has `message`");
+}
+
+#[test]
+fn area_must_be_the_one_of_the_code_range() {
+    fails_with(&two(&OK2.replace("\"lex-parse\"", "\"types\"")), "the code's range is \"lex-parse\"");
+    fails_with(&two(&OK2.replace("area = \"lex-parse\"\n", "")), "the code's range is \"lex-parse\"");
 }
 
 #[test]

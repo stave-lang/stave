@@ -1,0 +1,69 @@
+//~ STDOUT run_clmul.stdout
+//~ TARGET x86_64-linux-v2
+//~ TARGET x86_64-linux-v3
+//~ TARGET aarch64-linux
+// Scalar `clmul` / `clmul_hi` at every width: the `pclmul` / `pmull` arms (one `pclmulqdq` /
+// `pmull`) against the portable sequence of the `_` arm, then sums of both over 64 inputs and
+// edge values.
+import std.debug;
+import std.io;
+
+fn all_pclmul(a: u64, b: u64) -> [u64; 8] needs(pclmul) {
+    let (a32, b32) = (a as% u32, b as% u32);
+    let (a16, b16) = (a as% u16, b as% u16);
+    let (a8, b8) = (a as% u8, b as% u8);
+    return [a.clmul(b), a.clmul_hi(b), a32.clmul(b32) as u64, a32.clmul_hi(b32) as u64, a16.clmul(b16) as u64, a16.clmul_hi(b16) as u64, a8.clmul(b8) as u64, a8.clmul_hi(b8) as u64];
+}
+
+fn all_pmull(a: u64, b: u64) -> [u64; 8] needs(pmull) {
+    let (a32, b32) = (a as% u32, b as% u32);
+    let (a16, b16) = (a as% u16, b as% u16);
+    let (a8, b8) = (a as% u8, b as% u8);
+    return [a.clmul(b), a.clmul_hi(b), a32.clmul(b32) as u64, a32.clmul_hi(b32) as u64, a16.clmul(b16) as u64, a16.clmul_hi(b16) as u64, a8.clmul(b8) as u64, a8.clmul_hi(b8) as u64];
+}
+
+fn all_soft(a: u64, b: u64) -> [u64; 8] {
+    let (a32, b32) = (a as% u32, b as% u32);
+    let (a16, b16) = (a as% u16, b as% u16);
+    let (a8, b8) = (a as% u8, b as% u8);
+    return [a.clmul(b), a.clmul_hi(b), a32.clmul(b32) as u64, a32.clmul_hi(b32) as u64, a16.clmul(b16) as u64, a16.clmul_hi(b16) as u64, a8.clmul(b8) as u64, a8.clmul_hi(b8) as u64];
+}
+
+dispatch fn all(a: u64, b: u64) -> [u64; 8] {
+    pclmul => all_pclmul,
+    pmull => all_pmull,
+    _ => all_soft,
+}
+
+fn show(r: [u64; 8]) {
+    for k in 0usize..8 {
+        let v = r[k];
+        io.print(f"{v} ");
+    }
+    io.print(f"\n");
+}
+
+fn main() -> i32 {
+    let mut a: u64 = 0x0123_4567_89ab_cdef;
+    let mut b: u64 = 0xfedc_ba98_7654_3210;
+    let mut acc: [u64; 8] = [0; 8];
+    for i in 0u32..64 {
+        let d = all(a, b);
+        let s = all_soft(a, b);
+        for k in 0usize..8 {
+            debug.assert(d[k] == s[k], "the native carry-less product equals the portable one");
+            acc[k] = acc[k] ^ d[k].rotl(i);
+        }
+        a = a *% 6364136223846793005 +% 1442695040888963407;
+        b = b *% 2862933555777941757 +% 3037000493;
+    }
+    for k in 0usize..8 {
+        let v = acc[k];
+        io.print(f"{v}\n");
+    }
+    let m = 0xffff_ffff_ffff_ffffu64;
+    show(all(m, m));
+    show(all(1 << 63, 1 << 63));
+    show(all(3, 3));
+    return 0;
+}

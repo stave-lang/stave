@@ -1,0 +1,15 @@
+//~ CHECK-ONLY
+// `v.extract::<K>()`: K is one integer literal (else E0201) below the lane count (else E0608).
+const K: usize = 1;
+
+fn f(a: u32x4, b: f64x2) -> u32 {
+    let x = a.extract::<4>(); //~ ERROR E0608
+    let y = b.extract::<2>(); //~ ERROR E0608
+    let z = a.extract::<K>(); //~ ERROR E0201
+    let w = a.extract::<[1]>(); //~ ERROR E0201
+    return a.extract::<3>();
+}
+
+fn main() -> i32 {
+    return 0;
+}

@@ -27,6 +27,7 @@ pub fn is_op(op: u16) -> bool {
     if op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR || op == tk.IR_T_SHL_DOT_WRAP { return true; }
     if op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR || op == tk.IR_T_KW_NOT { return true; }
     if op == tk.IR_T_KW_POPCOUNT || op == tk.IR_T_KW_CLZ || op == tk.IR_T_KW_CTZ || op == tk.IR_T_MUL_DOT_WIDE { return true; }
+    if op == tk.IR_T_KW_CLMUL || op == tk.IR_T_KW_CLMUL_HI { return true; }
     if op == tk.IR_T_KW_ROTL || op == tk.IR_T_KW_ROTR || op == tk.IR_T_KW_BSWAP || op == tk.IR_T_KW_REVERSE_BITS { return true; }
     if op == tk.IR_T_KW_EQ || op == tk.IR_T_KW_NE || op == tk.IR_T_KW_LT || op == tk.IR_T_KW_LE || op == tk.IR_T_KW_GT || op == tk.IR_T_KW_GE { return true; }
     if op == tk.IR_T_KW_SELECT || op == tk.IR_T_KW_MAKE || op == tk.IR_T_KW_GET || op == tk.IR_T_KW_SET { return true; }
@@ -593,6 +594,21 @@ fn reorder(g: &mut cg.Cg, op: u16, s: abi.Sc, a: cg.Opnd, v: u32) -> Result<(), 
     cg.ck(g.a.rbit(cg.W, rd, ra))?;
     if bits < 32 { cg.ck(g.a.shift_imm(inst.Shift.Lsr, cg.W, rd, rd, 32u32 - (bits as u32)))?; }
     return cast.norm(g, rd, s);
+}
+
+// The low (`hi` false) or high doubleword of the carry-less product of the `u64`s a and b: `pmull`
+// of the operands moved to `d` registers.
+fn clmul(g: &mut cg.Cg, hi: bool, a: cg.Opnd, b: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+    if !g.fn_feats().pmull { return Result.Err(cg.unsup("clmul without `pmull`")); }
+    let ra = g.use_g(a)?;
+    let rb = g.use_g(b)?;
+    let fa = g.tmp_f()?;
+    let fb = g.tmp_f()?;
+    cg.ck(g.a.fmov_from_gpr(asm.Fp.D, fa, ra))?;
+    cg.ck(g.a.fmov_from_gpr(asm.Fp.D, fb, rb))?;
+    cg.ck(g.a.pmull_1q(fa, fa, fb))?;
+    let rd = g.def_g(v)?;
+    return cg.ck(g.a.umov(enc.Lane.D, rd, fa, if hi then 1u32 else 0u32));
 }
 
 fn mul_wide(g: &mut cg.Cg, i: u32, a: cg.Opnd, bo: cg.Opnd) -> Result<(), cg.Fault> {
@@ -1414,6 +1430,12 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
         let a0 = g.arg(args, 0)?;
         let a1 = g.arg(args, 1)?;
         return mul_wide(g, i, a0, a1);
+    }
+    if op == tk.IR_T_KW_CLMUL || op == tk.IR_T_KW_CLMUL_HI {
+        let v = res_of(g, i)?;
+        let a0 = g.arg(args, 0)?;
+        let a1 = g.arg(args, 1)?;
+        return clmul(g, op == tk.IR_T_KW_CLMUL_HI, a0, a1, v);
     }
     if op == tk.IR_T_KW_CHECKED_ADD || op == tk.IR_T_KW_CHECKED_SUB || op == tk.IR_T_KW_CHECKED_MUL {
         if ty == cg.NONE { return Result.Err(cg.bad("checked op type")); }

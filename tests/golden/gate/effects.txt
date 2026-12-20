@@ -92,15 +92,22 @@ src/main.stv:3:4: main.between: none
 src/main.stv:7:4: main.outside: none
 src/main.stv:11:4: main.main: none
 === conformance/dumps/ir_bounds_kept/input exit 0
-src/main.stv:6:4: main.first_n: trap
-src/main.stv:14:4: main.pairs: trap
-src/main.stv:22:4: main.main: trap
+src/main.stv:8:4: main.first_n: trap
+src/main.stv:16:4: main.pairs: trap
+src/main.stv:24:4: main.put_incl: trap
+src/main.stv:29:4: main.put_over: trap
+src/main.stv:36:4: main.put_cast: trap
+src/main.stv:41:4: main.main: trap
 === conformance/dumps/ir_bounds_removed/input exit 0
-src/main.stv:5:4: main.sum: trap
-src/main.stv:13:4: main.dot: trap
-src/main.stv:24:4: main.rises: trap
-src/main.stv:32:4: main.pair_sum: trap
-src/main.stv:42:4: main.main: trap
+src/main.stv:6:4: main.sum: trap
+src/main.stv:14:4: main.dot: trap
+src/main.stv:25:4: main.rises: trap
+src/main.stv:33:4: main.pair_sum: trap
+src/main.stv:45:4: main.put: trap
+src/main.stv:51:4: main.put_rev: trap
+src/main.stv:56:4: main.put_wrap: trap
+src/main.stv:61:4: main.put_const: trap
+src/main.stv:66:4: main.main: trap
 === conformance/dumps/ir_closure/input exit 0
 src/main.stv:6:4: main.twice: trap
 src/main.stv:10:4: main.apply: trap
@@ -241,9 +248,6 @@ src/main.stv:27:1: error[E0421]: impl param `T` does not occur in the self type 
   src/main.stv:27:1: impl here
   src/main.stv:27:6: `T` declared here
   fix: use `T` in the self type, move it to the methods that need it (`fn m<T>(..)`), or remove it
-src/main.stv:33:1: error[E0420]: inherent `impl u16` outside the package that declares `u16`
-  src/main.stv:33:1: only the package of a struct or enum adds inherent methods to it
-  fix: declare a trait in this package and implement it for `u16`, or give a struct of this package a field of type `u16` and its methods
 src/main.stv:33:6: error[E0101]: cannot find `Missing` in this scope
   src/main.stv:33:6: not found
   fix: declare `Missing`, import the module that defines it, or correct the spelling
@@ -5763,10 +5767,10 @@ neg_dispatch_arm_kinds.stv:40:10: error[E0705]: dispatch arm has type `std.io`, 
   neg_dispatch_arm_kinds.stv:40:10: this arm's function
   neg_dispatch_arm_kinds.stv:39:13: dispatch signature
   fix: give the arm's function the type `fn(u32) -> u32` (the dispatch signature, with needs = dispatch needs + the arm's features)
-neg_dispatch_arm_kinds.stv:44:10: error[E0705]: dispatch arm has type `fn(u32) -> u32`, expected `fn(u32) -> u32`
-  neg_dispatch_arm_kinds.stv:44:10: this arm's function
-  neg_dispatch_arm_kinds.stv:43:13: dispatch signature
-  fix: give the arm's function the type `fn(u32) -> u32` (the dispatch signature, with needs = dispatch needs + the arm's features)
+neg_dispatch_arm_kinds.stv:44:10: error[E0705]: dispatch arm `main.T.t` is a trait method: an arm target is a fn with a body
+  neg_dispatch_arm_kinds.stv:44:10: a fn without a body
+  neg_dispatch_arm_kinds.stv:43:13: this dispatch
+  fix: name a fn with a body of the dispatch's signature that calls `main.T.t`
 neg_dispatch_arm_kinds.stv:48:10: error[E0705]: dispatch arm has type `fn(u32) -> u32`, expected `fn(u32) -> u32`
   neg_dispatch_arm_kinds.stv:48:10: this arm's function
   neg_dispatch_arm_kinds.stv:47:13: dispatch signature
@@ -5807,47 +5811,66 @@ neg_dispatch_arm_known.stv:24:10: error[E0807]: `std.thread.par_for` cannot beco
 neg_dispatch_arm_known.stv:29:10: error[E0807]: `std.thread.par_for` cannot become a fn value: its calls check the captures of their closure arguments
   neg_dispatch_arm_known.stv:29:10: thread fn used as a fn value
   fix: call `std.thread.par_for` directly with a closure literal or fn item
+=== conformance/dispatch/neg_dispatch_arm_step.stv exit 1
+-- stderr --
+neg_dispatch_arm_step.stv:17:15: error[E0101]: cannot find `junk` in this scope
+  neg_dispatch_arm_step.stv:17:15: not found
+  fix: declare `junk`, import the module that defines it, or correct the spelling
+neg_dispatch_arm_step.stv:21:15: error[E0101]: cannot find `junk` in this scope
+  neg_dispatch_arm_step.stv:21:15: not found
+  fix: declare `junk`, import the module that defines it, or correct the spelling
+neg_dispatch_arm_step.stv:25:12: error[E0101]: cannot find `junk` in this scope
+  neg_dispatch_arm_step.stv:25:12: not found
+  fix: declare `junk`, import the module that defines it, or correct the spelling
+neg_dispatch_arm_step.stv:29:14: error[E0101]: cannot find `junk` in this scope
+  neg_dispatch_arm_step.stv:29:14: not found
+  fix: declare `junk`, import the module that defines it, or correct the spelling
+neg_dispatch_arm_step.stv:33:10: error[E0705]: dispatch arm has type `u32`, expected `fn(u32) -> u32`
+  neg_dispatch_arm_step.stv:33:10: this arm's function
+  neg_dispatch_arm_step.stv:32:13: dispatch signature
+  fix: give the arm's function the type `fn(u32) -> u32` (the dispatch signature, with needs = dispatch needs + the arm's features)
 === conformance/dispatch/neg_dispatch_arm_value.stv exit 1
 -- stderr --
-neg_dispatch_arm_value.stv:33:10: error[E0909]: `drop` cannot be called explicitly
-  neg_dispatch_arm_value.stv:33:10: explicit `drop` call
+neg_dispatch_arm_value.stv:34:10: error[E0909]: `drop` cannot be called explicitly
+  neg_dispatch_arm_value.stv:34:10: explicit `drop` call
   fix: remove the call: the value is dropped when it goes out of scope or is overwritten; to end its life early, move it into `std.mem.drop(x)`
-neg_dispatch_arm_value.stv:37:10: error[E0909]: `drop` cannot be called explicitly
-  neg_dispatch_arm_value.stv:37:10: explicit `drop` call
+neg_dispatch_arm_value.stv:38:10: error[E0909]: `drop` cannot be called explicitly
+  neg_dispatch_arm_value.stv:38:10: explicit `drop` call
   fix: remove the call: the value is dropped when it goes out of scope or is overwritten; to end its life early, move it into `std.mem.drop(x)`
-neg_dispatch_arm_value.stv:42:10: error[E0909]: `drop` cannot be called explicitly
-  neg_dispatch_arm_value.stv:42:10: explicit `drop` call
+neg_dispatch_arm_value.stv:43:10: error[E0909]: `drop` cannot be called explicitly
+  neg_dispatch_arm_value.stv:43:10: explicit `drop` call
   fix: remove the call: the value is dropped when it goes out of scope or is overwritten; to end its life early, move it into `std.mem.drop(x)`
-neg_dispatch_arm_value.stv:48:10: error[E0807]: unsafe fn `main.below` cannot become a fn value
-  neg_dispatch_arm_value.stv:48:10: unsafe fn used as a fn value
-  fix: wrap the call in a safe fn or closure with its own `unsafe("..")`
-neg_dispatch_arm_value.stv:52:10: error[E0807]: `extern "C"` export `main.exported` cannot become a fn value
-  neg_dispatch_arm_value.stv:52:10: C-ABI fn used as a fn value
+neg_dispatch_arm_value.stv:49:10: error[E0705]: dispatch arm `main.below` is an `unsafe` fn of a safe dispatch: an arm has the dispatch's signature, `unsafe` included
+  neg_dispatch_arm_value.stv:49:10: this arm's function
+  neg_dispatch_arm_value.stv:48:13: this dispatch
+  fix: mark the dispatch and every arm `unsafe("..")`, or none of them: a call of an `unsafe` dispatch states the obligation for the arm it runs
+neg_dispatch_arm_value.stv:53:10: error[E0807]: `extern "C"` export `main.exported` cannot become a fn value
+  neg_dispatch_arm_value.stv:53:10: C-ABI fn used as a fn value
   fix: call `main.exported` directly, or wrap the call in a closure
-neg_dispatch_arm_value.stv:56:10: error[E0807]: `std.thread.par_for` cannot become a fn value: its calls check the captures of their closure arguments
-  neg_dispatch_arm_value.stv:56:10: thread fn used as a fn value
+neg_dispatch_arm_value.stv:57:10: error[E0807]: `std.thread.par_for` cannot become a fn value: its calls check the captures of their closure arguments
+  neg_dispatch_arm_value.stv:57:10: thread fn used as a fn value
   fix: call `std.thread.par_for` directly with a closure literal or fn item
-neg_dispatch_arm_value.stv:60:10: error[E0705]: dispatch arm has type `fn(&mut Pick, &u32)`, expected `fn(&mut Pick, &u32)`
-  neg_dispatch_arm_value.stv:60:10: this arm's function
-  neg_dispatch_arm_value.stv:59:13: dispatch signature
+neg_dispatch_arm_value.stv:61:10: error[E0705]: dispatch arm has type `fn(&mut Pick, &u32)`, expected `fn(&mut Pick, &u32)`
+  neg_dispatch_arm_value.stv:61:10: this arm's function
+  neg_dispatch_arm_value.stv:60:13: dispatch signature
   fix: give the arm's function the type `fn(&mut Pick, &u32)` (the dispatch signature, with needs = dispatch needs + the arm's features)
-neg_dispatch_arm_value.stv:68:13: error[E0909]: `drop` cannot be called explicitly
-  neg_dispatch_arm_value.stv:68:13: explicit `drop` call
-  fix: remove the call: the value is dropped when it goes out of scope or is overwritten; to end its life early, move it into `std.mem.drop(x)`
 neg_dispatch_arm_value.stv:69:13: error[E0909]: `drop` cannot be called explicitly
   neg_dispatch_arm_value.stv:69:13: explicit `drop` call
   fix: remove the call: the value is dropped when it goes out of scope or is overwritten; to end its life early, move it into `std.mem.drop(x)`
-neg_dispatch_arm_value.stv:70:13: error[E0807]: unsafe fn `main.below` cannot become a fn value
-  neg_dispatch_arm_value.stv:70:13: unsafe fn used as a fn value
+neg_dispatch_arm_value.stv:70:13: error[E0909]: `drop` cannot be called explicitly
+  neg_dispatch_arm_value.stv:70:13: explicit `drop` call
+  fix: remove the call: the value is dropped when it goes out of scope or is overwritten; to end its life early, move it into `std.mem.drop(x)`
+neg_dispatch_arm_value.stv:71:13: error[E0807]: unsafe fn `main.below` cannot become a fn value
+  neg_dispatch_arm_value.stv:71:13: unsafe fn used as a fn value
   fix: wrap the call in a safe fn or closure with its own `unsafe("..")`
-neg_dispatch_arm_value.stv:71:13: error[E0807]: `extern "C"` export `main.exported` cannot become a fn value
-  neg_dispatch_arm_value.stv:71:13: C-ABI fn used as a fn value
+neg_dispatch_arm_value.stv:72:13: error[E0807]: `extern "C"` export `main.exported` cannot become a fn value
+  neg_dispatch_arm_value.stv:72:13: C-ABI fn used as a fn value
   fix: call `main.exported` directly, or wrap the call in a closure
-neg_dispatch_arm_value.stv:72:13: error[E0807]: `std.thread.par_for` cannot become a fn value: its calls check the captures of their closure arguments
-  neg_dispatch_arm_value.stv:72:13: thread fn used as a fn value
+neg_dispatch_arm_value.stv:73:13: error[E0807]: `std.thread.par_for` cannot become a fn value: its calls check the captures of their closure arguments
+  neg_dispatch_arm_value.stv:73:13: thread fn used as a fn value
   fix: call `std.thread.par_for` directly with a closure literal or fn item
-neg_dispatch_arm_value.stv:73:13: error[E0807]: `main.put_base` cannot become a fn value: a parameter of it has a `from` clause, and a call through a fn value stores nothing
-  neg_dispatch_arm_value.stv:73:13: fn with a parameter `from` used as a fn value
+neg_dispatch_arm_value.stv:74:13: error[E0807]: `main.put_base` cannot become a fn value: a parameter of it has a `from` clause, and a call through a fn value stores nothing
+  neg_dispatch_arm_value.stv:74:13: fn with a parameter `from` used as a fn value
   fix: call `main.put_base` directly, or pass a fn that returns the value and store it at the call site
 === conformance/dispatch/neg_dispatch_default.stv exit 1
 -- stderr --
@@ -6014,6 +6037,55 @@ neg_test_fn_needs.stv:9:29: error[E0709]: a `test fn` cannot declare `needs`
 neg_test_fn_needs.stv:12:31: error[E0709]: a `test fn` cannot declare `needs`
   neg_test_fn_needs.stv:12:31: `needs` here: the harness runs this test on any CPU
   fix: remove `needs(...)`: move the body to a fn with `needs(...)` and call it through a `dispatch` fn whose `_` arm returns without it (the test then passes on a CPU without the features)
+=== conformance/dispatch/neg_unsafe_dispatch.stv exit 1
+-- stderr --
+neg_unsafe_dispatch.stv:24:10: error[E0705]: dispatch arm `main.plain` is a safe fn of an `unsafe` dispatch: an arm has the dispatch's signature, `unsafe` included
+  neg_unsafe_dispatch.stv:24:10: this arm's function
+  neg_unsafe_dispatch.stv:23:37: this dispatch
+  fix: mark the dispatch and every arm `unsafe("..")`, or none of them: a call of an `unsafe` dispatch states the obligation for the arm it runs
+neg_unsafe_dispatch.stv:28:10: error[E0705]: dispatch arm `main.below` is an `unsafe` fn of a safe dispatch: an arm has the dispatch's signature, `unsafe` included
+  neg_unsafe_dispatch.stv:28:10: this arm's function
+  neg_unsafe_dispatch.stv:27:13: this dispatch
+  fix: mark the dispatch and every arm `unsafe("..")`, or none of them: a call of an `unsafe` dispatch states the obligation for the arm it runs
+neg_unsafe_dispatch.stv:32:13: error[E0803]: unsafe operation outside `unsafe(..)`
+  neg_unsafe_dispatch.stv:32:13: unsafe operation
+  fix: wrap it in `unsafe("<obligation>") { ... }`, or `unsafe("<obligation>") expr` in a value position
+neg_unsafe_dispatch.stv:34:13: error[E0807]: unsafe fn `main.run_below` cannot become a fn value
+  neg_unsafe_dispatch.stv:34:13: unsafe fn used as a fn value
+  fix: wrap the call in a safe fn or closure with its own `unsafe("..")`
+=== conformance/dispatch/neg_unsafe_dispatch_arms.stv exit 1
+-- stderr --
+neg_unsafe_dispatch_arms.stv:39:13: error[E0705]: dispatch arm `main.s_v3` is a safe fn of an `unsafe` dispatch: an arm has the dispatch's signature, `unsafe` included
+  neg_unsafe_dispatch_arms.stv:39:13: this arm's function
+  neg_unsafe_dispatch_arms.stv:38:30: this dispatch
+  fix: mark the dispatch and every arm `unsafe("..")`, or none of them: a call of an `unsafe` dispatch states the obligation for the arm it runs
+neg_unsafe_dispatch_arms.stv:44:13: error[E0705]: dispatch arm `main.u_v3` is an `unsafe` fn of a safe dispatch: an arm has the dispatch's signature, `unsafe` included
+  neg_unsafe_dispatch_arms.stv:44:13: this arm's function
+  neg_unsafe_dispatch_arms.stv:43:13: this dispatch
+  fix: mark the dispatch and every arm `unsafe("..")`, or none of them: a call of an `unsafe` dispatch states the obligation for the arm it runs
+neg_unsafe_dispatch_arms.stv:49:10: error[E0705]: dispatch arm has type `fn(u64) -> u32`, expected `fn(u32) -> u32`
+  neg_unsafe_dispatch_arms.stv:49:10: this arm's function
+  neg_unsafe_dispatch_arms.stv:48:30: dispatch signature
+  fix: give the arm's function the type `fn(u32) -> u32` (the dispatch signature, with needs = dispatch needs + the arm's features)
+neg_unsafe_dispatch_arms.stv:53:13: error[E0705]: dispatch arm has type `fn(u32) -> u32`, expected `fn(u32) -> u32 needs(avx2)`
+  neg_unsafe_dispatch_arms.stv:53:13: this arm's function
+  neg_unsafe_dispatch_arms.stv:52:30: dispatch signature
+  fix: give the arm's function the type `fn(u32) -> u32 needs(avx2)` (the dispatch signature, with needs = dispatch needs + the arm's features)
+neg_unsafe_dispatch_arms.stv:58:10: error[E0705]: dispatch arm `main.u_wide` is an `unsafe` fn of a safe dispatch: an arm has the dispatch's signature, `unsafe` included
+  neg_unsafe_dispatch_arms.stv:58:10: this arm's function
+  neg_unsafe_dispatch_arms.stv:57:13: this dispatch
+  fix: mark the dispatch and every arm `unsafe("..")`, or none of them: a call of an `unsafe` dispatch states the obligation for the arm it runs
+neg_unsafe_dispatch_arms.stv:62:10: error[E0705]: dispatch arm `main.c_read` is an extern import: an arm target is a fn with a body
+  neg_unsafe_dispatch_arms.stv:62:10: a fn without a body
+  neg_unsafe_dispatch_arms.stv:61:31: this dispatch
+  fix: name a fn with a body of the dispatch's signature that calls `main.c_read`
+neg_unsafe_dispatch_arms.stv:66:10: error[E0705]: dispatch arm names `dispatch fn` `main.d1`: an arm target is a fn with a body
+  neg_unsafe_dispatch_arms.stv:66:10: a `dispatch fn`
+  neg_unsafe_dispatch_arms.stv:65:30: this dispatch
+  fix: name the arms of `main.d1` in this dispatch directly, each fn that has the features of its arm
+neg_unsafe_dispatch_arms.stv:70:12: error[E0803]: unsafe operation outside `unsafe(..)`
+  neg_unsafe_dispatch_arms.stv:70:12: unsafe operation
+  fix: wrap it in `unsafe("<obligation>") { ... }`, or `unsafe("<obligation>") expr` in a value position
 === conformance/dispatch/neg_vector_sig.stv exit 1
 -- stderr --
 neg_vector_sig.stv:6:14: error[E0703]: `f32x8` in this signature needs `avx2`, which the function's `needs` does not list
@@ -6238,6 +6310,11 @@ run_test_fn_dispatch.stv:11:4: main.no_sum: none
 run_test_fn_dispatch.stv:20:4: main.sum_ok: trap
 run_test_fn_dispatch.stv:28:9: main.wide: trap
 run_test_fn_dispatch.stv:32:4: main.main: trap io block
+=== conformance/dispatch/run_unsafe_dispatch.stv exit 0
+run_unsafe_dispatch.stv:9:35: main.first_v3: trap unsafe
+run_unsafe_dispatch.stv:13:35: main.first_base: unsafe
+run_unsafe_dispatch.stv:22:4: main.arm_name: none
+run_unsafe_dispatch.stv:26:4: main.main: alloc trap unsafe io block
 === conformance/dispatch/run_vector_arms.stv exit 0
 run_vector_arms.stv:26:4: main.out_f: none
 run_vector_arms.stv:31:4: main.fsum_v3: trap
@@ -8567,6 +8644,58 @@ generics_self.stv:15:8: main.Wrap.new<Tri>: none
 generics_self.stv:16:8: main.Wrap.count<Tri>: none
 generics_self.stv:23:4: main.sum<2>: trap
 generics_self.stv:31:4: main.main: trap
+=== conformance/resolve/pattern_step_after_value.stv exit 1
+-- stderr --
+pattern_step_after_value.stv:26:21: error[E0101]: cannot find `x` in this scope
+  pattern_step_after_value.stv:26:21: not found
+  fix: declare `x`, import the module that defines it, or correct the spelling
+pattern_step_after_value.stv:33:21: error[E0101]: cannot find `a` in this scope
+  pattern_step_after_value.stv:33:21: not found
+  fix: declare `a`, import the module that defines it, or correct the spelling
+pattern_step_after_value.stv:40:14: error[E0101]: cannot find `B` in this scope
+  pattern_step_after_value.stv:40:14: not found
+  fix: declare `B`, import the module that defines it, or correct the spelling
+pattern_step_after_value.stv:47:14: error[E0101]: cannot find `x` in this scope
+  pattern_step_after_value.stv:47:14: not found
+  fix: declare `x`, import the module that defines it, or correct the spelling
+pattern_step_after_value.stv:54:11: error[E0101]: cannot find `x` in this scope
+  pattern_step_after_value.stv:54:11: not found
+  fix: declare `x`, import the module that defines it, or correct the spelling
+pattern_step_after_value.stv:61:11: error[E0101]: cannot find `x` in this scope
+  pattern_step_after_value.stv:61:11: not found
+  fix: declare `x`, import the module that defines it, or correct the spelling
+pattern_step_after_value.stv:68:14: error[E0101]: cannot find `x` in this scope
+  pattern_step_after_value.stv:68:14: not found
+  fix: declare `x`, import the module that defines it, or correct the spelling
+pattern_step_after_value.stv:74:21: error[E0101]: cannot find `x` in this scope
+  pattern_step_after_value.stv:74:21: not found
+  fix: declare `x`, import the module that defines it, or correct the spelling
+pattern_step_after_value.stv:80:12: error[E0908]: method `m` of `Sx` is ambiguous: both `main.T2` and `main.T1` supply it
+  pattern_step_after_value.stv:80:12: ambiguous call
+  pattern_step_after_value.stv:12:15: `main.T2.m` declared here
+  pattern_step_after_value.stv:10:15: `main.T1.m` declared here
+  fix: call it qualified, with the receiver as first argument (`&x` for `&self`, `&mut x` for `&mut self`): `T2.m(x)` or `T1.m(x)`
+pattern_step_after_value.stv:86:12: error[E0908]: method `m` of `Sx` is ambiguous: both `main.T2` and `main.T1` supply it
+  pattern_step_after_value.stv:86:12: ambiguous call
+  pattern_step_after_value.stv:12:15: `main.T2.m` declared here
+  pattern_step_after_value.stv:10:15: `main.T1.m` declared here
+  fix: call it qualified, with the receiver as first argument (`&x` for `&self`, `&mut x` for `&mut self`): `T2.m(x)` or `T1.m(x)`
+=== conformance/resolve/pattern_step_after_value_build.stv exit 1
+-- stderr --
+pattern_step_after_value_build.stv:8:21: error[E0101]: cannot find `junk` in this scope
+  pattern_step_after_value_build.stv:8:21: not found
+  fix: declare `junk`, import the module that defines it, or correct the spelling
+=== conformance/resolve/run_path_steps_accepted.stv exit 0
+run_path_steps_accepted.stv:18:8: main.P.get: none
+run_path_steps_accepted.stv:22:8: main.P.mk: trap
+run_path_steps_accepted.stv:29:4: main.base: trap
+run_path_steps_accepted.stv:39:4: main.k<2>: none
+run_path_steps_accepted.stv:39:4: main.k<3>: none
+run_path_steps_accepted.stv:39:4: main.k<4>: none
+run_path_steps_accepted.stv:43:4: main.fwd<4>: none
+run_path_steps_accepted.stv:47:4: main.by_bound<P>: none
+run_path_steps_accepted.stv:51:4: main.pats: trap
+run_path_steps_accepted.stv:65:4: main.main: alloc trap io block
 === conformance/resolve/shadowing.stv exit 1
 -- stderr --
 shadowing.stv:14:18: error[E0101]: cannot find `z` in this scope
@@ -11565,6 +11694,87 @@ rank_threads.stv:37:33: main.main.3: none
 rank_threads.stv:38:33: main.main.4: none
 rank_threads.stv:39:25: main.main.5: none
 rank_threads.stv:40:25: main.main.6: none
+=== conformance/run/release_compare_after_call.stv exit 0
+release_compare_after_call.stv:8:8: main.mix6: trap rec
+release_compare_after_call.stv:13:8: main.fmix: trap rec
+release_compare_after_call.stv:36:4: main.int_cmp: trap rec
+release_compare_after_call.stv:46:4: main.int_cmp_eq: trap rec
+release_compare_after_call.stv:56:4: main.flt_cmp: trap rec
+release_compare_after_call.stv:66:4: main.loop_cmp: trap rec
+release_compare_after_call.stv:79:4: main.main: alloc trap rec io block
+=== conformance/run/release_compare_after_call_min.stv exit 0
+release_compare_after_call_min.stv:7:8: main.six: trap rec
+release_compare_after_call_min.stv:12:8: main.pick: trap rec
+release_compare_after_call_min.stv:23:4: main.main: alloc trap rec io block
+=== conformance/run/release_compare_through_join.stv exit 0
+release_compare_through_join.stv:8:8: main.six: trap rec
+release_compare_through_join.stv:13:8: main.thr: trap rec
+release_compare_through_join.stv:28:4: main.main: alloc trap rec io block
+=== conformance/run/release_elem_ref_across_call.stv exit 0
+release_elem_ref_across_call.stv:8:8: main.mix6: trap rec
+release_elem_ref_across_call.stv:13:8: main.put: trap rec
+release_elem_ref_across_call.stv:24:8: main.put2: trap rec
+release_elem_ref_across_call.stv:36:8: main.get: trap rec
+release_elem_ref_across_call.stv:45:4: main.main: alloc trap rec io block
+=== conformance/run/release_mask_across_call_v4.stv exit 1
+-- stderr --
+release_mask_across_call_v4.stv:14:8: warning[E1411]: `rec fn main.mk` is on no call cycle
+  release_mask_across_call_v4.stv:14:8: no instance of this fn recurses
+  fix: remove `rec`: the fn is not recursive
+release_mask_across_call_v4.stv:16:13: error[E0702]: `i32x8` is 256 bits wide, the target's vector registers have 128
+  release_mask_across_call_v4.stv:16:13: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+release_mask_across_call_v4.stv:17:13: error[E0702]: `i32x8` is 256 bits wide, the target's vector registers have 128
+  release_mask_across_call_v4.stv:17:13: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+=== conformance/run/reload_cold_getter_release.stv exit 0
+reload_cold_getter_release.stv:13:4: main.die: trap
+reload_cold_getter_release.stv:18:4: main.pick: trap
+reload_cold_getter_release.stv:26:4: main.pick_mid: trap
+reload_cold_getter_release.stv:41:4: main.main: alloc trap io block
+=== conformance/run/reload_dead_after_trap_release.stv exit 0
+reload_dead_after_trap_release.stv:11:4: main.win: trap
+reload_dead_after_trap_release.stv:16:4: main.sum_from: trap
+reload_dead_after_trap_release.stv:25:4: main.main: alloc trap io block
+=== conformance/run/reload_depth_release.stv exit 0
+reload_depth_release.stv:21:4: main.at: none
+reload_depth_release.stv:26:4: main.via5: none
+reload_depth_release.stv:30:4: main.via6: none
+reload_depth_release.stv:34:4: main.mix: none
+reload_depth_release.stv:38:4: main.at_mix: none
+reload_depth_release.stv:48:4: main.h: none
+reload_depth_release.stv:54:4: main.f: none
+reload_depth_release.stv:60:4: main.main: alloc trap io block
+=== conformance/run/reload_in_loop_release.stv exit 0
+reload_in_loop_release.stv:11:4: main.small_a: none
+reload_in_loop_release.stv:16:4: main.small_b: none
+reload_in_loop_release.stv:21:4: main.mid_a: none
+reload_in_loop_release.stv:35:4: main.mid_b: none
+reload_in_loop_release.stv:49:4: main.mid_c: none
+reload_in_loop_release.stv:63:4: main.mid_d: none
+reload_in_loop_release.stv:77:4: main.filled: alloc trap
+reload_in_loop_release.stv:84:4: main.push_then_small: alloc trap
+reload_in_loop_release.stv:95:4: main.read_small: alloc trap
+reload_in_loop_release.stv:105:4: main.push_then_mid: alloc trap
+reload_in_loop_release.stv:116:4: main.mid_then_print: alloc trap io block
+reload_in_loop_release.stv:127:4: main.read_mid: alloc trap
+reload_in_loop_release.stv:137:4: main.mid_into_other: alloc trap
+reload_in_loop_release.stv:146:4: main.main: alloc trap io block
+=== conformance/run/reload_write_alias_release.stv exit 0
+reload_write_alias_release.stv:11:4: main.drop_last: trap
+reload_write_alias_release.stv:15:4: main.sum_shrink: trap
+reload_write_alias_release.stv:26:4: main.main: alloc trap io block
+=== conformance/run/reload_write_between_release.stv exit 0
+reload_write_between_release.stv:11:4: main.pop_then_at: trap
+reload_write_between_release.stv:19:4: main.main: alloc trap io block
+=== conformance/run/reload_write_other_release.stv exit 0
+reload_write_other_release.stv:11:4: main.push_mid: alloc trap
+reload_write_other_release.stv:26:4: main.count_mid: trap
+reload_write_other_release.stv:41:4: main.count_small: trap
+reload_write_other_release.stv:49:4: main.push_small: alloc trap
+reload_write_other_release.stv:57:4: main.count_looped: trap
+reload_write_other_release.stv:68:4: main.filled: alloc trap
+reload_write_other_release.stv:74:4: main.main: alloc trap io block
 === conformance/run/run_wasm_int_bitops.stv exit 0
 run_wasm_int_bitops.stv:14:4: main.id_u8: none
 run_wasm_int_bitops.stv:15:4: main.id_i8: none
@@ -11841,6 +12051,41 @@ subslice.stv:20:4: main.mid: trap
 subslice.stv:24:4: main.bump_tail: trap
 subslice.stv:30:4: main.main: alloc trap io block
 subslice.stv:60:15: main.main.0: none
+=== conformance/run/subslice_fixed_len.stv exit 0
+subslice_fixed_len.stv:8:4: main.put: alloc trap io block
+subslice_fixed_len.stv:18:4: main.main: alloc trap io block
+=== conformance/run/subslice_fixed_len_end.stv exit 0
+subslice_fixed_len_end.stv:8:4: main.win: trap
+subslice_fixed_len_end.stv:13:4: main.main: alloc trap io block
+=== conformance/run/subslice_fixed_len_fresh.stv exit 0
+subslice_fixed_len_fresh.stv:11:4: main.bump: trap
+subslice_fixed_len_fresh.stv:16:4: main.mut_start: alloc trap io block
+subslice_fixed_len_fresh.stv:25:4: main.field: trap
+subslice_fixed_len_fresh.stv:30:4: main.main: alloc trap io block
+=== conformance/run/subslice_fixed_len_overflow.stv exit 0
+subslice_fixed_len_overflow.stv:7:4: main.win: trap
+subslice_fixed_len_overflow.stv:13:4: main.main: alloc trap io block
+=== conformance/run/subslice_fixed_len_wrap.stv exit 0
+subslice_fixed_len_wrap.stv:9:4: main.win: trap
+subslice_fixed_len_wrap.stv:15:4: main.win_rev: trap
+subslice_fixed_len_wrap.stv:20:4: main.main: alloc trap io block
+=== conformance/run/subslice_open.stv exit 0
+subslice_open.stv:10:4: main.sum_from: trap
+subslice_open.stv:19:4: main.fill_from: trap
+subslice_open.stv:26:4: main.bump: trap
+subslice_open.stv:33:4: main.main: alloc trap io block
+=== conformance/run/subslice_open_arr_ref.stv exit 0
+subslice_open_arr_ref.stv:6:4: main.arr_ref: trap
+subslice_open_arr_ref.stv:10:4: main.main: alloc trap io block
+=== conformance/run/subslice_open_const.stv exit 0
+subslice_open_const.stv:10:4: main.past: trap
+subslice_open_const.stv:16:4: main.main: alloc trap io block
+=== conformance/run/subslice_open_len.stv exit 0
+subslice_open_len.stv:10:4: main.slice_from: trap
+subslice_open_len.stv:14:4: main.vec_from: trap
+subslice_open_len.stv:19:4: main.arr_ref: trap
+subslice_open_len.stv:23:4: main.pick: trap
+subslice_open_len.stv:28:4: main.main: alloc trap io block
 === conformance/run/subslice_trap_const.stv exit 0
 subslice_trap_const.stv:8:4: main.main: alloc trap io block
 === conformance/run/subslice_trap_end.stv exit 0
@@ -12232,6 +12477,43 @@ neg_e0609_lane_type.stv:12:9: error[E0609]: `vec<usize, 2>` has the lane type `u
 neg_e0609_lane_type.stv:15:9: error[E0609]: `vec<char, 8>` has the lane type `char`, which no vector has
   neg_e0609_lane_type.stv:15:9: lanes are `i8`..`i64`, `u8`..`u64`, `f16`, `bf16`, `f32`, `f64`
   fix: use an array `[char; 8]`, or a vector of a lane type such as `u32x8` (a mask such as `mask32x8` for `bool` lanes)
+=== conformance/simd/neg_extract_lane.stv exit 1
+-- stderr --
+neg_extract_lane.stv:6:25: error[E0608]: index 4 out of range for 4 lanes
+  neg_extract_lane.stv:6:25: index 4
+  fix: use lane indices from 0 to 4 - 1
+neg_extract_lane.stv:7:25: error[E0608]: index 2 out of range for 2 lanes
+  neg_extract_lane.stv:7:25: index 2
+  fix: use lane indices from 0 to 2 - 1
+neg_extract_lane.stv:8:24: error[E0201]: `<K>` is not a lane index
+  neg_extract_lane.stv:8:24: expected an unsigned int literal
+  fix: write the lane as an int literal, unsuffixed or with an unsigned suffix: `extract::<0>()`
+neg_extract_lane.stv:9:24: error[E0201]: `<[1]>` is not a lane index
+  neg_extract_lane.stv:9:24: expected an unsigned int literal
+  fix: write the lane as an int literal, unsuffixed or with an unsigned suffix: `extract::<0>()`
+=== conformance/simd/neg_extract_lane_forms.stv exit 1
+-- stderr --
+neg_extract_lane_forms.stv:8:24: error[E0201]: `<2i8>` is not a lane index
+  neg_extract_lane_forms.stv:8:24: expected an unsigned int literal
+  fix: write the lane as an int literal, unsuffixed or with an unsigned suffix: `extract::<0>()`
+neg_extract_lane_forms.stv:9:24: error[E0201]: `<0i64>` is not a lane index
+  neg_extract_lane_forms.stv:9:24: expected an unsigned int literal
+  fix: write the lane as an int literal, unsuffixed or with an unsigned suffix: `extract::<0>()`
+neg_extract_lane_forms.stv:10:24: error[E0201]: `<1isize>` is not a lane index
+  neg_extract_lane_forms.stv:10:24: expected an unsigned int literal
+  fix: write the lane as an int literal, unsuffixed or with an unsigned suffix: `extract::<0>()`
+neg_extract_lane_forms.stv:11:24: error[E0201]: `<1f32>` is not a lane index
+  neg_extract_lane_forms.stv:11:24: expected an unsigned int literal
+  fix: write the lane as an int literal, unsuffixed or with an unsigned suffix: `extract::<0>()`
+neg_extract_lane_forms.stv:12:24: error[E0201]: `<{ K + 1 }>` is not a lane index
+  neg_extract_lane_forms.stv:12:24: expected an unsigned int literal
+  fix: write the lane as an int literal, unsuffixed or with an unsigned suffix: `extract::<0>()`
+neg_extract_lane_forms.stv:13:15: error[E0208]: no method or field `extract` on type `f16x8`
+  neg_extract_lane_forms.stv:13:15: `f16x8` has no `extract`
+  fix: correct the spelling, or convert the value to a type that has `extract` (`stave explain E0208`)
+neg_extract_lane_forms.stv:14:15: error[E0208]: no method or field `extract` on type `bf16x8`
+  neg_extract_lane_forms.stv:14:15: `bf16x8` has no `extract`
+  fix: correct the spelling, or convert the value to a type that has `extract` (`stave explain E0208`)
 === conformance/simd/neg_gate_needs.stv exit 1
 -- stderr --
 neg_gate_needs.stv:7:15: error[E0700]: `vec.fma` on `f32x8` is not available with `needs(avx2)` on target `x86_64-linux-v2`
@@ -12279,6 +12561,17 @@ neg_gate_strict.stv:21:23: error[E0701]: `vec.mul.wrap` on `i64x2` is class M on
   neg_gate_strict.stv:21:23: class M operation
   neg_gate_strict.stv:20:9: `strict` block here
   fix: move `vec.mul.wrap` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op vec.mul.wrap`)
+=== conformance/simd/neg_gate_strict_lookup16.stv exit 1
+-- stderr --
+neg_gate_strict_lookup16.stv:6:9: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
+  neg_gate_strict_lookup16.stv:6:9: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+neg_gate_strict_lookup16.stv:6:19: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
+  neg_gate_strict_lookup16.stv:6:19: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+neg_gate_strict_lookup16.stv:6:29: error[E0702]: `u64x4` is 256 bits wide, the target's vector registers have 128
+  neg_gate_strict_lookup16.stv:6:29: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
 === conformance/simd/neg_gate_unavailable_a64.stv exit 1
 -- stderr --
 neg_gate_unavailable_a64.stv:5:15: error[E0700]: `vec.fma` on `f32x4` is not available on target `x86_64-linux-v2`
@@ -12477,6 +12770,23 @@ neg_load_first_fault.stv:8:18: error[E0208]: `f32x4.load_first_fault` is reserve
 neg_load_first_fault.stv:14:23: error[E0208]: `u8x16.load_first_fault` is reserved: first-fault loads are not available yet
   neg_load_first_fault.stv:14:23: reserved name
   fix: load the lanes in bounds with a masked load: `u8x16.load_masked(s, i, mask8x16.first_n(s.len() -| i))` (inactive lanes read 0)
+=== conformance/simd/neg_lookup16_clmul.stv exit 1
+-- stderr --
+neg_lookup16_clmul.stv:5:15: error[E0208]: no method or field `lookup16` on type `u16x8`
+  neg_lookup16_clmul.stv:5:15: `u16x8` has no `lookup16`
+  fix: correct the spelling, or convert the value to a type that has `lookup16` (`stave explain E0208`)
+neg_lookup16_clmul.stv:6:15: error[E0208]: no method or field `lookup16` on type `u8x8`
+  neg_lookup16_clmul.stv:6:15: `u8x8` has no `lookup16`
+  fix: correct the spelling, or convert the value to a type that has `lookup16` (`stave explain E0208`)
+neg_lookup16_clmul.stv:7:15: error[E0208]: no method or field `lookup16` on type `f32x4`
+  neg_lookup16_clmul.stv:7:15: `f32x4` has no `lookup16`
+  fix: correct the spelling, or convert the value to a type that has `lookup16` (`stave explain E0208`)
+neg_lookup16_clmul.stv:12:15: error[E0208]: no method or field `clmul` on type `i32`
+  neg_lookup16_clmul.stv:12:15: `i32` has no `clmul`
+  fix: correct the spelling, or convert the value to a type that has `clmul` (`stave explain E0208`)
+neg_lookup16_clmul.stv:13:15: error[E0208]: no method or field `clmul_hi` on type `usize`
+  neg_lookup16_clmul.stv:13:15: `usize` has no `clmul_hi`
+  fix: correct the spelling, or convert the value to a type that has `clmul_hi` (`stave explain E0208`)
 === conformance/simd/neg_mask_mismatch.stv exit 1
 -- stderr --
 neg_mask_mismatch.stv:5:22: error[E0605]: mask `mask16x8` does not match vector `f32x4`
@@ -12643,6 +12953,11 @@ run_chunk_tails.stv:40:4: main.scale: trap
 run_chunk_tails.stv:49:4: main.first_big: trap
 run_chunk_tails.stv:63:4: main.mark: trap
 run_chunk_tails.stv:73:4: main.main: alloc trap io block
+=== conformance/simd/run_clmul.stv exit 0
+run_clmul.stv:11:4: main.all_pclmul: none
+run_clmul.stv:25:4: main.all_soft: none
+run_clmul.stv:38:4: main.show: alloc trap io block
+run_clmul.stv:46:4: main.main: alloc trap io block
 === conformance/simd/run_div_const.stv exit 0
 run_div_const.stv:13:4: main.show: alloc trap io block
 run_div_const.stv:26:4: main.i8s: alloc trap io block
@@ -12656,6 +12971,38 @@ run_div_const.stv:104:4: main.u64s: alloc trap io block
 run_div_const.stv:110:4: main.main: alloc trap io block
 === conformance/simd/run_div_const_trap.stv exit 0
 run_div_const_trap.stv:6:4: main.main: alloc trap io block
+=== conformance/simd/run_extract_upper.stv exit 1
+-- stderr --
+run_extract_upper.stv:16:15: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
+  run_extract_upper.stv:16:15: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_extract_upper.stv:24:29: error[E0702]: `i8x32` is 256 bits wide, the target's vector registers have 128
+  run_extract_upper.stv:24:29: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_extract_upper.stv:33:30: error[E0702]: `u16x16` is 256 bits wide, the target's vector registers have 128
+  run_extract_upper.stv:33:30: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_extract_upper.stv:41:30: error[E0702]: `i16x16` is 256 bits wide, the target's vector registers have 128
+  run_extract_upper.stv:41:30: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_extract_upper.stv:47:30: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
+  run_extract_upper.stv:47:30: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_extract_upper.stv:55:30: error[E0702]: `i32x8` is 256 bits wide, the target's vector registers have 128
+  run_extract_upper.stv:55:30: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_extract_upper.stv:62:30: error[E0702]: `u64x4` is 256 bits wide, the target's vector registers have 128
+  run_extract_upper.stv:62:30: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_extract_upper.stv:68:30: error[E0702]: `i64x4` is 256 bits wide, the target's vector registers have 128
+  run_extract_upper.stv:68:30: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_extract_upper.stv:75:13: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
+  run_extract_upper.stv:75:13: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_extract_upper.stv:81:13: error[E0702]: `f64x4` is 256 bits wide, the target's vector registers have 128
+  run_extract_upper.stv:81:13: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
 === conformance/simd/run_float.stv exit 0
 run_float.stv:7:4: main.bits: none
 run_float.stv:11:4: main.main: alloc trap io block
@@ -12678,6 +13025,65 @@ run_int.stv:7:4: main.show: alloc trap io block
 run_int.stv:17:4: main.main: alloc trap io block
 === conformance/simd/run_load_trap.stv exit 0
 run_load_trap.stv:6:4: main.main: alloc trap io block
+=== conformance/simd/run_lookup16_extract.stv exit 0
+run_lookup16_extract.stv:9:4: main.show: alloc trap io block
+run_lookup16_extract.stv:19:4: main.main: alloc trap io block
+=== conformance/simd/run_lookup16_wide.stv exit 1
+-- stderr --
+run_lookup16_wide.stv:9:12: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
+  run_lookup16_wide.stv:9:12: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_lookup16_wide.stv:20:16: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
+  run_lookup16_wide.stv:20:16: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_lookup16_wide.stv:20:29: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
+  run_lookup16_wide.stv:20:29: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_lookup16_wide.stv:20:42: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
+  run_lookup16_wide.stv:20:42: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_lookup16_wide.stv:20:52: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
+  run_lookup16_wide.stv:20:52: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_lookup16_wide.stv:21:18: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
+  run_lookup16_wide.stv:21:18: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_lookup16_wide.stv:22:25: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
+  run_lookup16_wide.stv:22:25: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_lookup16_wide.stv:26:14: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
+  run_lookup16_wide.stv:26:14: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_lookup16_wide.stv:38:13: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
+  run_lookup16_wide.stv:38:13: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_lookup16_wide.stv:39:13: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
+  run_lookup16_wide.stv:39:13: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_lookup16_wide.stv:44:13: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
+  run_lookup16_wide.stv:44:13: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_lookup16_wide.stv:52:22: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
+  run_lookup16_wide.stv:52:22: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_lookup16_wide.stv:52:42: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
+  run_lookup16_wide.stv:52:42: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_lookup16_wide.stv:55:25: error[E0702]: `u64x4` is 256 bits wide, the target's vector registers have 128
+  run_lookup16_wide.stv:55:25: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_lookup16_wide.stv:57:25: error[E0702]: `i16x16` is 256 bits wide, the target's vector registers have 128
+  run_lookup16_wide.stv:57:25: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_lookup16_wide.stv:60:13: error[E0702]: `f64x4` is 256 bits wide, the target's vector registers have 128
+  run_lookup16_wide.stv:60:13: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_lookup16_wide.stv:63:13: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
+  run_lookup16_wide.stv:63:13: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+run_lookup16_wide.stv:72:10: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
+  run_lookup16_wide.stv:72:10: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
 === conformance/simd/run_mask_bits.stv exit 0
 run_mask_bits.stv:9:4: main.show: alloc trap io block
 run_mask_bits.stv:18:4: main.lanes: unsafe
@@ -12693,12 +13099,31 @@ run_mask_many.stv:50:4: main.main: alloc trap io block
 run_min_num_snan.stv:8:4: main.show32: alloc trap io block
 run_min_num_snan.stv:23:4: main.show64: alloc trap io block
 run_min_num_snan.stv:38:4: main.main: alloc trap io block
+=== conformance/simd/run_split_fold16.stv exit 0
+run_split_fold16.stv:9:4: main.halves16: none
+run_split_fold16.stv:14:4: main.hi_minus_lo: none
+run_split_fold16.stv:19:4: main.swap16: none
+run_split_fold16.stv:24:4: main.show8: alloc trap io block
+run_split_fold16.stv:34:4: main.show16: alloc trap io block
+run_split_fold16.stv:44:4: main.main: alloc trap io block
+=== conformance/simd/run_split_held.stv exit 1
+-- stderr --
+run_split_held.stv:33:13: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
+  run_split_held.stv:33:13: too wide for this target
+  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
 === conformance/simd/run_store_masked_trap.stv exit 0
 run_store_masked_trap.stv:7:4: main.show: alloc trap io block
 run_store_masked_trap.stv:15:4: main.main: alloc trap io block
 === conformance/simd/run_tail_exact_trap.stv exit 0
 run_tail_exact_trap.stv:7:4: main.total: trap
 run_tail_exact_trap.stv:15:4: main.main: alloc trap io block
+=== conformance/simd/run_wasm_lookup16_extract_clmul.stv exit 0
+run_wasm_lookup16_extract_clmul.stv:7:4: main.ref_lo: trap
+run_wasm_lookup16_extract_clmul.stv:15:4: main.ref_hi: trap
+run_wasm_lookup16_extract_clmul.stv:23:4: main.check_lookup: trap
+run_wasm_lookup16_extract_clmul.stv:44:4: main.check_extract: trap
+run_wasm_lookup16_extract_clmul.stv:76:4: main.check_clmul: trap
+run_wasm_lookup16_extract_clmul.stv:93:4: main.main: trap
 === conformance/simd/run_wasm_spill_handoff.stv exit 0
 run_wasm_spill_handoff.stv:9:4: main.avg_row: trap
 run_wasm_spill_handoff.stv:24:4: main.paeth_row: trap
@@ -13289,6 +13714,29 @@ parse_neg_fn_type_from.stv:4:37: error[E0004]: unexpected from, expected one of:
 parse_neg_fn_type_from.stv:7:29: error[E0004]: unexpected from, expected one of: ;, =
   parse_neg_fn_type_from.stv:7:29: unexpected from
   fix: write one of ;, = here, or remove from
+=== conformance/syntax/parse_neg_open_range.stv exit 1
+-- stderr --
+parse_neg_open_range.stv:6:15: error[E0031]: a range with no end is only a sub-slice index
+  parse_neg_open_range.stv:6:15: `..` with no end
+  fix: write the end (`a..n`), or index a slice with it: `&xs[a..]`
+parse_neg_open_range.stv:10:14: error[E0031]: a range with no end is only a sub-slice index
+  parse_neg_open_range.stv:10:14: `..` with no end
+  fix: write the end (`a..n`), or index a slice with it: `&xs[a..]`
+parse_neg_open_range.stv:14:17: error[E0031]: a range with no end is only a sub-slice index
+  parse_neg_open_range.stv:14:17: `..` with no end
+  fix: write the end (`a..n`), or index a slice with it: `&xs[a..]`
+parse_neg_open_range.stv:18:15: error[E0031]: a range with no end is only a sub-slice index
+  parse_neg_open_range.stv:18:15: `..` with no end
+  fix: write the end (`a..n`), or index a slice with it: `&xs[a..]`
+parse_neg_open_range.stv:22:11: error[E0031]: a range with no end is only a sub-slice index
+  parse_neg_open_range.stv:22:11: `..` with no end
+  fix: write the end (`a..n`), or index a slice with it: `&xs[a..]`
+parse_neg_open_range.stv:26:15: error[E0004]: unexpected .., expected one of: !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~
+  parse_neg_open_range.stv:26:15: unexpected ..
+  fix: write one of !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~ here, or remove ..
+parse_neg_open_range.stv:30:19: error[E0004]: unexpected ], expected one of: !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, self, true, unsafe, ~
+  parse_neg_open_range.stv:30:19: unexpected ]
+  fix: write one of !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, self, true, unsafe, ~ here, or remove ]
 === conformance/syntax/parse_neg_rec_without.stv exit 1
 -- stderr --
 parse_neg_rec_without.stv:5:5: error[E0004]: unexpected rec, expected one of: fn
@@ -13410,6 +13858,14 @@ parse_neg_ret_fn_clause.stv:34:44: error[E0101]: cannot find `fs` in this scope
 -- stderr --
 parse_neg_unsafe.stv:3:5: error[E0013]: `unsafe` needs an obligation string
   parse_neg_unsafe.stv:3:5: `unsafe` without `("...")`
+  fix: state why the code is sound: write `unsafe("<obligation>")` before the block, expression, or item
+=== conformance/syntax/parse_neg_unsafe_dispatch.stv exit 1
+-- stderr --
+parse_neg_unsafe_dispatch.stv:8:1: error[E0013]: `unsafe` has an empty obligation string
+  parse_neg_unsafe_dispatch.stv:8:1: empty obligation
+  fix: state why the code is sound in the string: `unsafe("<obligation>")`
+parse_neg_unsafe_dispatch.stv:12:1: error[E0013]: `unsafe` needs an obligation string
+  parse_neg_unsafe_dispatch.stv:12:1: `unsafe` without `("...")`
   fix: state why the code is sound: write `unsafe("<obligation>")` before the block, expression, or item
 === conformance/syntax/parse_patterns.stv exit 1
 -- stderr --
@@ -14444,7 +14900,7 @@ data_size_tuples.stv:67:17: error[E0904]: compile-time data of type `([u8; 67108
   fix: fill the array at run time (a `[e; n]` in a fn body has no size limit), or use a heap buffer (`vec.Vec`)
 === conformance/types/data_total_limit.stv exit 1
 -- stderr --
-data_total_limit.stv:9:8: error[E0904]: the `static`s and `const`s of the program take 1149289112 bytes together, more than 1,073,741,824
+data_total_limit.stv:9:8: error[E0904]: the `static`s and `const`s of the program take 1149289184 bytes together, more than 1,073,741,824
   data_total_limit.stv:9:8: `S0` is the largest of the program's own
   data_total_limit.stv:10:8: another of the largest
   data_total_limit.stv:11:8: another of the largest
@@ -15930,6 +16386,29 @@ neg_alias_adt_bounds.stv:104:15: error[E0414]: `&u32` is a view, but parameter `
 neg_alias_adt_bounds.stv:105:15: error[E0910]: `u32` cannot be the row type of `soa.Soa`: it is not a struct
   neg_alias_adt_bounds.stv:105:15: a struct is required here
   fix: use a struct with one field per column, e.g. `struct Row { pub v: u32 }` and `soa.Soa<Row>`
+=== conformance/types/neg_const_arg_builtin_head.stv exit 1
+-- stderr --
+neg_const_arg_builtin_head.stv:10:21: error[E0101]: cannot find `Thing` in this scope
+  neg_const_arg_builtin_head.stv:10:21: not found
+  fix: declare `Thing`, import the module that defines it, or correct the spelling
+neg_const_arg_builtin_head.stv:11:23: error[E0101]: cannot find `Thing` in this scope
+  neg_const_arg_builtin_head.stv:11:23: not found
+  fix: declare `Thing`, import the module that defines it, or correct the spelling
+neg_const_arg_builtin_head.stv:12:21: error[E0101]: cannot find `Vec` in this scope: `vec` here is the built-in type, not the module `std.vec`
+  neg_const_arg_builtin_head.stv:12:21: not found
+  fix: add `import std.vec;`
+neg_const_arg_builtin_head.stv:13:21: error[E0101]: cannot find `Thing` in this scope
+  neg_const_arg_builtin_head.stv:13:21: not found
+  fix: declare `Thing`, import the module that defines it, or correct the spelling
+neg_const_arg_builtin_head.stv:14:22: error[E0101]: cannot find `Thing` in this scope
+  neg_const_arg_builtin_head.stv:14:22: not found
+  fix: declare `Thing`, import the module that defines it, or correct the spelling
+neg_const_arg_builtin_head.stv:15:17: error[E0101]: cannot find `Nope` in this scope
+  neg_const_arg_builtin_head.stv:15:17: not found
+  fix: declare `Nope`, import the module that defines it, or correct the spelling
+neg_const_arg_builtin_head.stv:16:17: error[E0201]: `u32` is not a const generic argument
+  neg_const_arg_builtin_head.stv:16:17: expected an int literal, a const, or `{ const-expr }`
+  fix: pass a const-expr, braced when it is not a literal or a name: `{N + 1}`
 === conformance/types/neg_const_arg_unresolved_step.stv exit 1
 -- stderr --
 neg_const_arg_unresolved_step.stv:18:20: error[E0101]: cannot find `X` in this scope
@@ -18527,15 +19006,59 @@ neg_identity_cast.stv:24:27: error[E0204]: `as` from `P` to `P` can lose informa
   fix: name the lossy conversion: `as%` wraps or truncates, `as|` saturates, `as?` returns `Option`, `as~` rounds to a float type
 === conformance/types/neg_impl_no_trait_lookup.stv exit 1
 -- stderr --
-neg_impl_no_trait_lookup.stv:29:6: error[E0101]: cannot find `NoTrait` in this scope
-  neg_impl_no_trait_lookup.stv:29:6: not found
+neg_impl_no_trait_lookup.stv:30:6: error[E0101]: cannot find `NoTrait` in this scope
+  neg_impl_no_trait_lookup.stv:30:6: not found
   fix: declare `NoTrait`, import the module that defines it, or correct the spelling
-neg_impl_no_trait_lookup.stv:41:1: error[E0420]: inherent `impl u32` outside the package that declares `u32`
-  neg_impl_no_trait_lookup.stv:41:1: only the package of a struct or enum adds inherent methods to it
-  fix: declare a trait in this package and implement it for `u32`, or give a struct of this package a field of type `u32` and its methods
-neg_impl_no_trait_lookup.stv:41:6: error[E0101]: cannot find `NoTrait` in this scope
-  neg_impl_no_trait_lookup.stv:41:6: not found
+neg_impl_no_trait_lookup.stv:42:6: error[E0101]: cannot find `NoTrait` in this scope
+  neg_impl_no_trait_lookup.stv:42:6: not found
   fix: declare `NoTrait`, import the module that defines it, or correct the spelling
+=== conformance/types/neg_impl_trait_not_trait.stv exit 1
+-- stderr --
+neg_impl_trait_not_trait.stv:9:6: error[E0101]: cannot find `Nope` in this scope
+  neg_impl_trait_not_trait.stv:9:6: not found
+  fix: declare `Nope`, import the module that defines it, or correct the spelling
+neg_impl_trait_not_trait.stv:13:6: error[E0101]: cannot find `sync` in this scope
+  neg_impl_trait_not_trait.stv:13:6: not found
+  fix: declare `sync`, import the module that defines it, or correct the spelling
+neg_impl_trait_not_trait.stv:16:11: error[E0101]: cannot find `Nope` in this scope
+  neg_impl_trait_not_trait.stv:16:11: not found
+  fix: declare `Nope`, import the module that defines it, or correct the spelling
+neg_impl_trait_not_trait.stv:19:6: error[E0101]: `u32` is not a trait
+  neg_impl_trait_not_trait.stv:19:6: expected a trait here
+  fix: name a trait in the bound or after `impl`
+neg_impl_trait_not_trait.stv:22:6: error[E0101]: `vec` is not a trait
+  neg_impl_trait_not_trait.stv:22:6: expected a trait here
+  fix: name a trait in the bound or after `impl`
+neg_impl_trait_not_trait.stv:25:6: error[E0101]: `Pair` is not a trait
+  neg_impl_trait_not_trait.stv:25:6: expected a trait here
+  fix: name a trait in the bound or after `impl`
+neg_impl_trait_not_trait.stv:28:6: error[E0101]: `u32` is not a trait
+  neg_impl_trait_not_trait.stv:28:6: expected a trait here
+  fix: name a trait in the bound or after `impl`
+neg_impl_trait_not_trait.stv:31:9: error[E0101]: `T` is not a trait
+  neg_impl_trait_not_trait.stv:31:9: expected a trait here
+  fix: name a trait in the bound or after `impl`
+neg_impl_trait_not_trait.stv:34:6: error[E0101]: `&Pair` is not a trait
+  neg_impl_trait_not_trait.stv:34:6: expected a trait here
+  fix: name a trait in the bound or after `impl`
+neg_impl_trait_not_trait.stv:37:7: error[E0101]: cannot find `Nope` in this scope
+  neg_impl_trait_not_trait.stv:37:7: not found
+  fix: declare `Nope`, import the module that defines it, or correct the spelling
+neg_impl_trait_not_trait.stv:40:10: error[E0101]: `u32` is not a trait
+  neg_impl_trait_not_trait.stv:40:10: expected a trait here
+  fix: name a trait in the bound or after `impl`
+neg_impl_trait_not_trait.stv:42:10: error[E0101]: `never` is not a trait
+  neg_impl_trait_not_trait.stv:42:10: expected a trait here
+  fix: name a trait in the bound or after `impl`
+neg_impl_trait_not_trait.stv:44:13: error[E0101]: `U` is not a trait
+  neg_impl_trait_not_trait.stv:44:13: expected a trait here
+  fix: name a trait in the bound or after `impl`
+neg_impl_trait_not_trait.stv:46:10: error[E0101]: `Pair` is not a trait
+  neg_impl_trait_not_trait.stv:46:10: expected a trait here
+  fix: name a trait in the bound or after `impl`
+neg_impl_trait_not_trait.stv:48:10: error[E0101]: cannot find `Nope` in this scope
+  neg_impl_trait_not_trait.stv:48:10: not found
+  fix: declare `Nope`, import the module that defines it, or correct the spelling
 === conformance/types/neg_instances_alias_family.stv exit 1
 -- stderr --
 neg_instances_alias_family.stv:25:6: error[E0902]: type instance limit exceeded at `main.A21`

@@ -27,6 +27,12 @@ import std.idx;
 import std.mem;
 import std.vec;
 
+// The `pclmul` and `pmull` bits of `features`: a fn with `clmul` / `clmul_hi` needs one of them,
+// the one of the target's arch.
+const F_PCLMUL: u64 = 1u64 << 25;
+const F_PMULL: u64 = 1u64 << 26;
+const CLMUL_FEATS: u64 = F_PCLMUL | F_PMULL;
+
 const NONE: u32 = idx.NONE;
 const MAX_STATIC_BYTES: u64 = 1073741824;
 
@@ -334,7 +340,7 @@ fn lanes(m: &model.Module, ty_line: &[u32], me: &mut errs.Errs) {
 impl V {
     // The part that needs the header's target: every `intrinsic.<name>` is built for its arch
     // (`ARCH_BOTH` for CPU targets `x86-64` and `AArch64` only, and `ARCH_X86`, `ARCH_A64`, or
-    // `ARCH_PTX` for that arch alone).
+    // `ARCH_PTX` for that arch alone), and every carry-less multiply has the arch's feature.
     fn target(&mut self, m: &model.Module, er: &mut errs.Errs, ln_i: &[u32]) {
         let arch = intrinsics.target_arch(m.target);
         let name = if arch == intrinsic_table.ARCH_X86 then "x86-64" else if arch == intrinsic_table.ARCH_A64 then "AArch64" else if arch == intrinsics.ARCH_WASM then "wasm32" else "gpu-sm86";
@@ -351,6 +357,21 @@ impl V {
             bytes.push_str(&mut e, "` is not built for the target arch ");
             bytes.push_str(&mut e, name);
             er.add(errs.K_VERIFY, ln_i[i], 0, e.as_slice());
+        }
+        // `clmul` / `clmul_hi` need the target arch's own bit: `pclmul` on x86-64, `pmull` on
+        // AArch64; no other arch has the op.
+        let own: u64 = if arch == intrinsic_table.ARCH_X86 then F_PCLMUL else if arch == intrinsic_table.ARCH_A64 then F_PMULL else 0u64;
+        let why = if arch == intrinsic_table.ARCH_X86 then "carry-less multiply in a fn without `pclmul`" else if arch == intrinsic_table.ARCH_A64 then "carry-less multiply in a fn without `pmull`" else "carry-less multiply is not built for the target arch";
+        for f in 0..m.fns() {
+            if (m.fn_feat.as_slice()[f] & own) != 0 { continue; }
+            let bl = m.fn_blk_lo.as_slice()[f] as usize;
+            for b in bl..bl + m.fn_blk_n.as_slice()[f] as usize {
+                let il = m.blk_ins_lo.as_slice()[b] as usize;
+                for i in il..il + m.blk_ins_n.as_slice()[b] as usize {
+                    let op = m.ins_op.as_slice()[i];
+                    if op == ir_text_terminals.IR_T_KW_CLMUL || op == ir_text_terminals.IR_T_KW_CLMUL_HI { er.add_str(errs.K_VERIFY, ln_i[i], 0, why); }
+                }
+            }
         }
     }
 
@@ -1138,6 +1159,13 @@ impl V {
             if vtypes.classify(m, ty).k != vtypes.K_INT { return self.fail_t(m, "rotate of ", ty); }
             return self.args2(m, ol, ty);
         }
+        if op == ir_text_terminals.IR_T_KW_CLMUL || op == ir_text_terminals.IR_T_KW_CLMUL_HI {
+            if !self.arity(n, 2) || !self.res(ty) { return false; }
+            let c = vtypes.classify(m, ty);
+            if c.k != vtypes.K_INT || c.bits != 64 || c.signed { return self.fail_t(m, "carry-less multiply of ", ty); }
+            if m.fn_feat.as_slice()[self.f] & CLMUL_FEATS == 0 { return self.fail("carry-less multiply in a fn without `pclmul` or `pmull`"); }
+            return self.args2(m, ol, ty);
+        }
         if op == ir_text_terminals.IR_T_MUL_DOT_WIDE {
             if !self.arity(n, 2) || !self.res(ty) { return false; }
             let xs = m.types.x(ty);
@@ -1907,6 +1935,26 @@ impl V {
                 let (c, hi, lo) = self.int_const(m, j);
                 if !c || hi != 0 || lo >= k0 as u64 { return self.fail("permute index must be a constant below the lane count"); }
             }
+            return true;
+        }
+        if op == ir_text_terminals.IR_T_VEC_DOT_LOOKUP16 {
+            if !self.arity(n, 2) || !self.res(ty) { return false; }
+            let (ok, lc, k) = self.int_lanes(m, ty);
+            if !ok { return false; }
+            if lc.bits != 8 || k % 16 != 0 { return self.fail_t(m, "lookup16 of other than a multiple of 16 8-bit lanes: ", ty); }
+            return self.args2(m, ol, ty);
+        }
+        if op == ir_text_terminals.IR_T_VEC_DOT_EXTRACT {
+            if !self.arity(n, 2) || !self.res(ty) { return false; }
+            let vt = self.value_ty(m, ol);
+            if vt == NONE { return false; }
+            let (ok, lane, _, k) = self.vshape(m, vt);
+            if !ok { return false; }
+            if ty != lane { return self.fail_t(m, "extract result is not the lane type: ", ty); }
+            let lc = vtypes.classify(m, lane);
+            if lc.k == vtypes.K_FLOAT && lc.fmt != vtypes.F32 && lc.fmt != vtypes.F64 { return self.fail_t(m, "extract of a half-precision lane: ", vt); }
+            let (c, hi, lo) = self.int_const(m, ol + 1);
+            if !c || hi != 0 || lo >= k as u64 { return self.fail("extract lane must be a constant below the lane count"); }
             return true;
         }
         if op == ir_text_terminals.IR_T_VEC_DOT_LOOKUP {

@@ -1,0 +1,19 @@
+//~ CHECK-ONLY
+//~ TARGET x86_64-linux-v3
+// `strict` on v3: `lookup16` (one `vpshufb`) and a 64-bit `extract` are class N; a byte `extract`
+// (a lane of the upper block takes a `vextracti128` first) and the cross-block `lookup` are not
+// (E0701).
+fn f(t: u8x32, i: u8x32, w: u64x4) -> u64 {
+    let mut r: u64 = 0;
+    strict {
+        let a = t.lookup16(i);
+        r = w.extract::<3>();
+        let b = t.extract::<20>(); //~ ERROR E0701
+        let c = t.lookup(i); //~ ERROR E0701
+    }
+    return r;
+}
+
+fn main() -> i32 {
+    return 0;
+}

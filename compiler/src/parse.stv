@@ -708,6 +708,26 @@ fn ret_fn_clause(kinds: &[u8], out: &ast.Ast, base: usize, lo: usize, hi: usize)
     return best;
 }
 
+// The `..` token of the first range with no end (`a..`) among nodes base.. (the current item's,
+// postorder) that is not the index of a sub-slice (`xs[a..]`: a direct child of a `Postfix` right
+// after its `[`), or `ast.NONE`.
+fn open_range(kinds: &[u8], out: &ast.Ast, base: usize) -> u32 {
+    let kind = out.kind.as_slice();
+    let tok = out.tok.as_slice();
+    let size = out.size.as_slice();
+    for n in base..kind.len() {
+        if kind[n] != node_kinds.KIND_RANGE_OPEN { continue; }
+        // the open end is the last child of its range
+        let r = n + 1;
+        let mut p = r + 1;
+        while p < kind.len() && p - (size[p] as usize) > r { p = p + 1; }
+        let first = tok[r] as usize;
+        let index = p < kind.len() && kind[p] == node_kinds.KIND_POSTFIX && first > 0 && kinds[first - 1] == terminals.T_L_BRACKET;
+        if !index { return tok[n] - 1; }
+    }
+    return ast.NONE;
+}
+
 // Parses item r of the cut and appends its nodes (none when it is dropped) and verdict to out.
 fn parse_item(t: &Tables, s: &mut Scratch, set: &source.SourceSet, toks: &lex.Tokens, cut: &items.Items, r: usize, out: &mut ast.Ast, tr: &mut Trace) {
     let kinds = toks.kind.as_slice();
@@ -754,6 +774,13 @@ fn parse_item(t: &Tables, s: &mut Scratch, set: &source.SourceSet, toks: &lex.To
         f.open_tok = fn_tok;
         f.top = close;
         out.end_item(ast.DROP_RET_FN_CLAUSE, f);
+        return;
+    }
+    let dots = open_range(kinds, &*out, base);
+    if dots != ast.NONE {
+        out.truncate(base);
+        f.tok = dots;
+        out.end_item(ast.DROP_OPEN_RANGE, f);
         return;
     }
     out.add_kids(base, &mut s.kids);

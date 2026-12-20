@@ -8,7 +8,8 @@
 // - `NV_EXTERN`: an `extern "C"` export: it has the C convention, a fn value the Stave one (E0807
 //   case `extern`);
 // - `NV_UNSAFE`: an `unsafe` fn: fn types carry no `unsafe` marker, so a call through the value
-//   would skip E0803 (E0807);
+//   would skip E0803 (E0807). A `dispatch` arm keeps it: the arm check requires the dispatch to
+//   be `unsafe` too, so each call of the dispatch states the obligation;
 // - `NV_THREAD`: `thread.join`, `par_for`, `par_for_mut`: their calls check the captures of their
 //   closure arguments (E0807 case `thread`);
 // - `NV_PARAM_FROM`: a fn with a parameter `from` clause: fn types carry none, so the caller would
@@ -36,7 +37,7 @@ pub fn first(sg: &sigs.Sigs, ds: &decls.Decls, lang: &traits.Lang, x: u32, arm: 
     let xu = x as usize;
     if is_drop_method(ds, lang.drop, x) { return NV_DROP; }
     if ds.flags.as_slice()[xu] & decls.F_EXTERN_EXPORT != 0 { return NV_EXTERN; }
-    if sg.sflags.as_slice()[xu] & sigs.SF_UNSAFE != 0 { return NV_UNSAFE; }
+    if !arm && sg.sflags.as_slice()[xu] & sigs.SF_UNSAFE != 0 { return NV_UNSAFE; }
     if x == lang.thread_join || x == lang.par_for || x == lang.par_for_mut { return NV_THREAD; }
     if !arm && sg.pfrom.row(xu).len() > 0 { return NV_PARAM_FROM; }
     return NV_NONE;

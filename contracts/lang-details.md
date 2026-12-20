@@ -805,9 +805,9 @@ with no way out. Whether a marker param should stop counting is open.
 
 ## §4 Feature names
 
-Each architecture owns its feature names (contracts/simd-ops.md "Features"): `sse42` to `avx512bf16`
-and the groups `v3` / `v4` belong to x86-64, `neon`, `fp16`, `dotprod`, `bf16`, `sve`, and `sve2` to
-AArch64, and `cuda` to every target. The set of names is the target's, not the language's: another
+Each architecture owns its feature names (contracts/simd-ops.md "Features"): `sse42` to `avx512bf16`,
+`pclmul`, and the groups `v3` / `v4` belong to x86-64, `neon`, `fp16`, `dotprod`, `bf16`, `sve`,
+`sve2`, and `pmull` to AArch64, and `cuda` to every target. The set of names is the target's, not the language's: another
 target may bring its own. A fn whose `needs` names a feature the target's architecture does not own
 is not built for that target: its body is not checked, a `dispatch` arm that names it is dropped
 from the arm chain, and no call of it runs there. A name no target has is E0708. Code that must
@@ -895,14 +895,18 @@ test fn wide() {
 ```
 
 A dispatch arm target is a fn or method with a body: not a `dispatch fn` (E0705 case `dispatch`;
-name its arms in the outer dispatch instead), an extern import, or a trait signature. A call of
-the dispatch runs the arm without naming it, as a call through a fn value does, so a fn that may
-not be a fn value is no arm target, by the same check and with the same diagnostic: a `Drop` impl
-method (E0909), an `unsafe` fn, an `extern "C"` export, `thread.join` / `par_for` /
-`par_for_mut` (E0807). A parameter `from` clause is the one exception: the dispatch must have the
-arm's clauses (E0705), so its calls are checked against them. Nor is a fn the compiler knows by
-path an arm target (contracts/intrinsics.md "Paths fixed by the compiler"; E0705 case `known`):
-a check keyed on such a path sees a call of the dispatch, which names the dispatch.
+name its arms in the outer dispatch instead), an extern import, or a trait signature (E0705 case
+`no-body`). A call of the dispatch runs the arm without naming it, as a call through a fn value
+does, so a fn that may not be a fn value is no arm target, by the same check and with the same
+diagnostic: a `Drop` impl method (E0909), an `extern "C"` export, `thread.join` / `par_for` /
+`par_for_mut` (E0807). Two refusals are kept by the dispatch's own signature instead, so its calls
+are checked against them: a parameter `from` clause (the dispatch must have the arm's clauses,
+E0705), and `unsafe`: an `unsafe("..") dispatch fn` has `unsafe` arms only, a safe one safe arms
+only (E0705 case `unsafe`); a call of it needs `unsafe` (E0803) and states the obligation for the
+arm it runs (the obligation strings of the dispatch and its arms are not compared), and it is no fn
+value (E0807). Nor is a fn the compiler knows by path an arm target (contracts/intrinsics.md
+"Paths fixed by the compiler"; E0705 case `known`): a check keyed on such a path sees a call of
+the dispatch, which names the dispatch.
 
 A fn or dispatch needing another arch's features is not built, but code the target builds may
 make and pass on a fn value of it: every call of it or through its type needs those features

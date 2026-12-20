@@ -1,0 +1,34 @@
+//~ ARGS --release
+//~ STDOUT release_compare_through_join.stdout
+// A compare whose block ends in a `br` into a block that only branches on the joined value, with
+// a call between the compare and that branch: the compare's operands, read nowhere else, must
+// still hold their values at the branch. The fns are recursive only so that they are not inlined.
+import std.io;
+
+rec fn six(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, n: u32) -> u64 {
+    if n == 0 { return a +% b +% c +% d +% e +% f; }
+    return six(a, b, c, d, e, f, n - 1);
+}
+
+rec fn thr(x: u64, y: u64, k: u32, out: &mut [u64]) -> u64 {
+    if k > 5 { return thr(x, y, k - 1, out); }
+    let a = x +% 1;
+    let b = y +% 1;
+    if k == 0 { return 0; }
+    let mut z = false;
+    if k > 1 {
+        let c = a < b;
+        out[0] = six(0, 0, 0, 0, 100, 200, k);
+        z = c;
+    }
+    if z { return out[0] +% 1; }
+    return out[0];
+}
+
+fn main() {
+    let mut o: [u64; 1] = [0];
+    let p = thr(1, 2, 2, &mut o);
+    let q = thr(2, 1, 2, &mut o);
+    let r = thr(1, 2, 1, &mut o);
+    io.print(f"{p} {q} {r}\n");
+}

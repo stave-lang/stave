@@ -977,7 +977,9 @@ fn check(d: &mut diag.Diags, tab: &mut types.Table, sg: &sigs.Sigs, ds: &decls.D
         }
         let tr = im.trait_of.as_slice()[x];
         if tr == NONE {
-            if incoherent(tab, sg, ds, md, &lang, i, NONE) {
+            // an impl that writes a trait is never inherent: one whose trait has no `bounds` row
+            // has that error reported
+            if ds.impl_trait_ty.as_slice()[x] == NONE && incoherent(tab, sg, ds, md, &lang, i, NONE) {
                 d.begin(420, "inherent");
                 d.arg("type", self_text);
                 d.end(f, s, z);

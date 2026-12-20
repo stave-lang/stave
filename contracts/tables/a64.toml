@@ -992,6 +992,24 @@ ty = ["int8"]
 neon = { class = "N", recipe = "tbl" }
 sve = { class = "N", recipe = "tbl", note = "NEON tbl for a 16-byte table" }
 
+[[op]]
+op = "vec.lookup16"
+ty = ["int8"]
+neon = { class = "N", recipe = "and; tbl", note = "the and keeps bit 7 and the low four bits of each index" }
+sve = { class = "N", recipe = "and; tbl", note = "NEON" }
+
+[[op]]
+op = "vec.extract"
+ty = ["int"]
+neon = { class = "N", recipe = "?mov" }
+sve = { class = "N", recipe = "?mov", note = "NEON" }
+
+[[op]]
+op = "vec.extract"
+ty = ["f32", "f64"]
+neon = { class = "N", recipe = "dup" }
+sve = { class = "N", recipe = "dup", note = "NEON" }
+
 # wider lanes: the table is spilled to the work area, each lane loads its entry
 
 [[op]]

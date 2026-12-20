@@ -1,0 +1,52 @@
+//~ CHECK-ONLY
+// The trait of an impl and a bound name a trait. A name the resolver leaves unresolved is its
+// E0101 alone; any other name or type there (a built-in type, a type param, a struct) is E0101
+// `not-trait`. Either way the impl is no inherent impl: no E0420 beside it.
+struct Pair { a: u32 }
+
+struct W<T> { a: T }
+
+impl Nope for u8 { //~ ERROR E0101
+    fn k(&self) -> u32 { return 0; }
+}
+
+impl sync.Nope for u16 { //~ ERROR E0101
+}
+
+impl Pair.Nope for i8 { //~ ERROR E0101
+}
+
+impl u32 for i16 { //~ ERROR E0101
+}
+
+impl vec for i32 { //~ ERROR E0101
+}
+
+impl Pair for u32 { //~ ERROR E0101
+}
+
+impl u32 for Pair { //~ ERROR E0101
+}
+
+impl<T> T for W<T> { //~ ERROR E0101
+}
+
+impl &Pair for W<u8> { //~ ERROR E0101
+}
+
+impl &Nope for W<u16> { //~ ERROR E0101
+}
+
+fn b1<T: u32>(x: T) -> u32 { return 0; } //~ ERROR E0101
+
+fn b2<T: never>(x: T) -> u32 { return 0; } //~ ERROR E0101
+
+fn b3<U, T: U>(x: T) -> u32 { return 0; } //~ ERROR E0101
+
+fn b4<T: Pair>(x: T) -> u32 { return 0; } //~ ERROR E0101
+
+fn b5<T: Nope>(x: T) -> u32 { return 0; } //~ ERROR E0101
+
+fn main() -> i32 {
+    return 0;
+}

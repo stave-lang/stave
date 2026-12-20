@@ -1,0 +1,52 @@
+//~ STDOUT run_split_held.stdout
+//~ TARGET x86_64-linux-v3
+// A `split` pair held in a local and read after calls: the 32-byte halves are stored from the
+// register (vextracti128 to memory), the 16-byte ones copied; a half read twice, once after a
+// second call.
+import std.io;
+
+fn show8(v: u8x8) {
+    let mut out: [u8; 8] = [0; 8];
+    v.store(&mut out, 0);
+    for j in 0usize..8 {
+        let x = out[j];
+        io.print(f"{x} ");
+    }
+    io.print(f"\n");
+}
+
+fn show16(v: u8x16) {
+    let mut out: [u8; 16] = [0; 16];
+    v.store(&mut out, 0);
+    for j in 0usize..16 {
+        let x = out[j];
+        io.print(f"{x} ");
+    }
+    io.print(f"\n");
+}
+
+fn main() -> i32 {
+    let mut tb: [u8; 32] = [0; 32];
+    for j in 0usize..32 {
+        tb[j] = (j * 7 + 1) as% u8;
+    }
+    let t = u8x32.load(&tb, 0);
+    let p = t.split();
+    io.print(f"call between split and get\n");
+    let hi = p.1;
+    let lo = p.0;
+    show16(hi);
+    show16(lo);
+
+    let s = u8x16.load(&tb, 8);
+    let q = s.split();
+    io.print(f"again\n");
+    let a = q.0;
+    let b = q.1;
+    io.print(f"and again\n");
+    let a2 = q.0;
+    show8(b);
+    show8(a);
+    show8(a2 +% b);
+    return 0;
+}

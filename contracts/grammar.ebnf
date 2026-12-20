@@ -98,8 +98,8 @@ Keywords     = "fn" "let" "mut" "const" "struct" "enum" "trait" "impl" "for" "in
 File         = Import* Item* EOF ;                     (* imports precede items: a later `import` is E0004 *)
 Import       = "import" Ident ("." Ident)* ("as" Ident)? ";" ;
 Item         = "pub"? ItemBody | "test" FnDecl ;      (* FIRST sets: pub/unsafe/fn/... vs "test" *)      (* test fns: run by `stave test` *)
-ItemBody     = Unsafe? (FnDecl | TraitDecl | ImplDecl | ExternItem)   (* left-factored: one `unsafe` prefix *)
-             | AdtDecl | ConstDecl | StaticDecl | DispatchDecl | TypeAlias
+ItemBody     = Unsafe? (FnDecl | TraitDecl | ImplDecl | ExternItem | DispatchDecl)   (* left-factored: one `unsafe` prefix *)
+             | AdtDecl | ConstDecl | StaticDecl | TypeAlias
              | AllocatorDecl | KernelDecl ;
 KernelDecl   = "kernel" "fn" Ident "(" Params? ")" Block ;   (* GPU kernel, rules in contracts/gpu-lang.md *)
 Unsafe       = "unsafe" "(" StrLit ")" ;              (* the stated obligation, mandatory:
@@ -157,8 +157,9 @@ ExternFn     = "fn" Ident "(" XParams? ")" ("->" Type)? Without? ";" ;
 XParams      = "..." | Param ("," XParams?)? ;   (* "..." only last; LL(1) form of Params ("," "...")? *)
 
 (* Runtime CPU dispatch. Arms are tried top to bottom. `_` is required and last.
-   Each arm target has the dispatch's signature with needs = the dispatch's needs plus the arm's
-   features. On a target whose arch does not own an arm's features, that arm is dropped. *)
+   Each arm target has the dispatch's signature, `unsafe` included, with needs = the dispatch's
+   needs plus the arm's features. On a target whose arch does not own an arm's features, that arm
+   is dropped. *)
 DispatchDecl = "dispatch" "fn" Ident "(" Params? ")" RetClause? Needs? "{" DispArm* "_" "=>" Name ","? "}" ;
 DispArm      = Feature ("+" Feature)* "=>" Name "," ;
 Name         = Ident ("." Ident)* ;
@@ -222,7 +223,10 @@ Expr         = IfExpr | MatchExpr | RangeExpr ;
 IfExpr       = "if" Expr "then" Expr "else" Expr ;   (* the value-producing form *)
 MatchExpr    = "match" Expr "{" ExprArm ("," ExprArm)* ","? "}" ;
 ExprArm      = ArmPattern ("if" Expr)? "=>" Expr ;
-RangeExpr    = OrExpr ((".." | "..=") OrExpr)? ;      (* non-associative; both ends required *)
+RangeExpr    = OrExpr (".." (OrExpr | RangeOpen) | "..=" OrExpr)? ;
+               (* non-associative. `a..` (RangeOpen: no end) is a sub-slice index only, `xs[a..]`:
+                  anywhere else the item is dropped with E0031 (contracts/parse-errors.md) *)
+RangeOpen    = ;                                       (* the missing end of `a..`: a node of no token *)
 OrExpr       = AndExpr ("||" AndExpr)* ;
 AndExpr      = CmpExpr ("&&" CmpExpr)* ;
 CmpExpr      = BitOr (CmpOp BitOr)? ;                  (* non-associative: a < b < c is E0012 *)

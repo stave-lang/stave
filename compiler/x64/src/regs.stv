@@ -195,6 +195,13 @@ impl cg.Cg {
     // Writes v, held in r, to its home.
     pub fn store_home(&mut self, v: u32, r: cg.R) -> Result<(), cg.Fault> {
         let m = self.hmem(v)?;
+        self.put_home(v, r, m)?;
+        self.in_home[v as usize] = true;
+        return Result.Ok(());
+    }
+
+    // The value v of register r to memory m, by v's class.
+    pub fn put_home(&mut self, v: u32, r: cg.R, m: asm.Mem) -> Result<(), cg.Fault> {
         match r {
             cg.R.G(g) => { cg.ck(self.a.mov_mr(asm.Size.Q, m, g))?; }
             cg.R.X(x) => {
@@ -206,7 +213,22 @@ impl cg.Cg {
             }
             cg.R.K(k) => { self.kmov_mk(m, k)?; }
         }
-        self.in_home[v as usize] = true;
+        return Result.Ok(());
+    }
+
+    // Register r = the value v at memory m, by v's class.
+    pub fn get_home(&mut self, v: u32, r: cg.R, m: asm.Mem) -> Result<(), cg.Fault> {
+        match r {
+            cg.R.G(d) => { cg.ck(self.a.mov_rm(asm.Size.Q, d, m))?; }
+            cg.R.K(d) => { self.kmov_km(d, m)?; }
+            cg.R.X(d) => {
+                match self.vcls(self.vty(v)?)? {
+                    abi.VCls.X(p) => { cg.ck(self.a.movs(p, d, asm.XRm.M(m)))?; }
+                    abi.VCls.V.{ size } => { self.vload(d, m, size)?; }
+                    _ => { cg.ck(self.a.movs(inst.Prec.F64, d, asm.XRm.M(m)))?; }
+                }
+            }
+        }
         return Result.Ok(());
     }
 
@@ -633,18 +655,7 @@ impl cg.Cg {
                 _ => { return Result.Err(cg.bad("slot address in a vector register")); }
             }
         }
-        match dst {
-            cg.R.G(d) => { cg.ck(self.a.mov_rm(asm.Size.Q, d, m))?; }
-            cg.R.K(d) => { self.kmov_km(d, m)?; }
-            cg.R.X(d) => {
-                match self.vcls(self.vty(v)?)? {
-                    abi.VCls.X(p) => { cg.ck(self.a.movs(p, d, asm.XRm.M(m)))?; }
-                    abi.VCls.V.{ size } => { self.vload(d, m, size)?; }
-                    _ => { cg.ck(self.a.movs(inst.Prec.F64, d, asm.XRm.M(m)))?; }
-                }
-            }
-        }
-        return Result.Ok(());
+        return self.get_home(v, dst, m);
     }
 
     // Copies an integer-class operand into dst (no cache change).
@@ -793,12 +804,12 @@ impl cg.Cg {
 
     // The value's register may be overwritten: this is its last use in the block, its home holds
     // it or nothing outside the block reads it, and it owns no register across blocks.
-    fn takeable(&self, v: u32) -> bool {
+    pub fn takeable(&self, v: u32) -> bool {
         let vi = v as usize;
         return self.last_use[vi] == self.pos && (self.in_home[vi] || !self.an.escapes[vi]) && !self.is_owned(v);
     }
 
-    fn single_arg(&self, o: cg.Opnd) -> bool {
+    pub fn single_arg(&self, o: cg.Opnd) -> bool {
         let a = self.args(self.cur_inst);
         let mut n: u32 = 0;
         for k in 0..a.n {

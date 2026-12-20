@@ -1,0 +1,30 @@
+//~ EXIT 101
+//~ STDOUT subslice_open_const.stdout
+//~ STDERR-CONTAINS "panic: Bounds at subslice_open_const.stv:13:15 in main.past (thread 0)"
+// `xs[a..]` of a `const` array, read in place and through a local copy, and `&mut` of a copy. A
+// constant start past a constant length traps `Bounds` at the `[` when it runs.
+import std.io;
+
+const T: [u8; 4] = [1, 2, 3, 4];
+
+fn past() -> usize {
+    let arr: [u32; 5] = [1, 2, 3, 4, 5];
+    let k: usize = 0;
+    return arr[6..].len() + k;
+}
+
+fn main() -> i32 {
+    let t = T;
+    let s = &t[1..];
+    let n = s.len() + T[1..].len() - T[1..4].len();
+    let f = T[1..][0];
+    let mut c = T;
+    let w = &mut c[2..];
+    w[0] = 9;
+    let c2 = c[2];
+    let c3 = c[3];
+    io.print(f"{n} {f} {c2} {c3}\n");
+    let p = past();
+    io.print(f"not reached {p}\n");
+    return 0;
+}

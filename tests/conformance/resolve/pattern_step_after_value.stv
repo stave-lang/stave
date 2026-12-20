@@ -1,0 +1,93 @@
+//~ CHECK-ONLY
+// E0101: a pattern path has no step after a value (a variant, a const, a static, a fn), so such
+// a step names nothing: one E0101 at the first such step, and the pattern is not checked as the
+// path before it. A step after a struct that two traits supply is looked up on the scrutinee's
+// type as in an expression (E0908).
+enum En { A, B(u32) }
+
+struct Sx { a: u32 }
+
+trait T1 { fn m(x: u32) -> u32; }
+
+trait T2 { fn m(x: u32) -> u32; }
+
+impl T1 for Sx { fn m(x: u32) -> u32 { return x; } }
+
+impl T2 for Sx { fn m(x: u32) -> u32 { return x; } }
+
+const C: u32 = 1;
+
+static S: u32 = 1;
+
+fn base(x: u32) -> u32 { return x; }
+
+fn variant_tuple(x: Option<u32>) -> u32 {
+    return match x {
+        Option.Some.x(a) => a, //~ ERROR E0101
+        _ => 0,
+    };
+}
+
+fn variant_two_steps(x: Option<u32>) -> u32 {
+    return match x {
+        Option.Some.a.b(v) => v, //~ ERROR E0101
+        _ => 1,
+    };
+}
+
+fn variant_unit(x: En) -> u32 {
+    return match x {
+        En.A.B => 0, //~ ERROR E0101
+        _ => 1,
+    };
+}
+
+fn variant_record(x: En) -> u32 {
+    return match x {
+        En.B.x.{ a } => a, //~ ERROR E0101
+        _ => 1,
+    };
+}
+
+fn const_step(x: u32) -> u32 {
+    return match x {
+        C.x => 0, //~ ERROR E0101
+        _ => 1,
+    };
+}
+
+fn static_step(x: u32) -> u32 {
+    return match x {
+        S.x => 0, //~ ERROR E0101
+        _ => 1,
+    };
+}
+
+fn fn_step(x: u32) -> u32 {
+    return match x {
+        base.x => 0, //~ ERROR E0101
+        _ => 1,
+    };
+}
+
+fn let_step(x: Option<u32>) -> u32 {
+    let Option.Some.x(a) = x else { return 0; }; //~ ERROR E0101
+    return a;
+}
+
+fn ambiguous_record(s: Sx) -> u32 {
+    return match s {
+        Sx.m.{ a } => a, //~ ERROR E0908
+    };
+}
+
+fn ambiguous_unit(s: Sx) -> u32 {
+    return match s {
+        Sx.m => 0, //~ ERROR E0908
+        _ => 1,
+    };
+}
+
+fn main() -> i32 {
+    return 0;
+}

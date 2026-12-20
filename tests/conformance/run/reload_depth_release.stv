@@ -1,0 +1,88 @@
+//~ ARGS --release
+//~ STDOUT reload_depth_release.stdout
+// Reload helpers on a `&Vec` param, inlined through nested struct fields. A copy keys the reloaded
+// length by its root and at most 7 field steps, counted through every inlined level: `at` inlines
+// into `via5` (6 steps to the `Vec`, 1 to its length) but not into `via6` (8), and `via5`'s calls
+// in `main` (1 more step from the local) and `at` 7 fields deep in `main` keep their calls. A
+// pure call between the test and the index (`mix`) is no write once expanded, and a field read
+// twice that no proof uses (`s.n` in `h`) puts no bound on the argument of `h`. Every build runs
+// like the debug one.
+import std.io;
+import std.vec;
+
+struct L0 { v: vec.Vec<u64> }
+struct L1 { a: L0 }
+struct L2 { a: L1 }
+struct L3 { a: L2 }
+struct L4 { a: L3 }
+struct L5 { a: L4 }
+struct L6 { a: L5 }
+
+fn at(v: &vec.Vec<u64>, i: usize) -> u64 {
+    if i < v.len() { return v[i]; }
+    return 0;
+}
+
+fn via5(s: &L5, i: usize) -> u64 {
+    return at(&s.a.a.a.a.a.v, i);
+}
+
+fn via6(s: &L6, i: usize) -> u64 {
+    return at(&s.a.a.a.a.a.a.v, i);
+}
+
+fn mix(x: u64) -> u64 {
+    return (x *% 31) ^ (x >> 3);
+}
+
+fn at_mix(v: &vec.Vec<u64>, i: usize) -> u64 {
+    if i < v.len() {
+        let h = mix(i as u64);
+        return v[i] +% h;
+    }
+    return 0;
+}
+
+struct S { n: u64, k: u64 }
+
+fn h(v: &vec.Vec<u64>, s: &S, i: usize) -> u64 {
+    let t = s.n +% s.k +% s.n;
+    if i < v.len() { return v[i] +% t; }
+    return t;
+}
+
+fn f(v: &vec.Vec<u64>, s: &mut S, i: usize) -> u64 {
+    let r = h(v, s, i);
+    s.n = s.n +% 1;
+    return r;
+}
+
+fn main() -> i32 {
+    let mut v = vec.Vec::<u64>.new();
+    for k in 0..30usize { v.push(k as u64 *% 5); }
+    let mut w = vec.Vec::<u64>.new();
+    for k in 0..20usize { w.push(k as u64 *% 9); }
+    let x6 = L6.{ a: L5.{ a: L4.{ a: L3.{ a: L2.{ a: L1.{ a: L0.{ v: v } } } } } } };
+    let y1 = L1.{ a: L0.{ v: w } };
+    let mut s: u64 = 0;
+    for r in 0..100usize {
+        s = s +% via5(&x6.a, r % 33);
+        s = s +% via6(&x6, r % 31);
+        s = s +% at(&x6.a.a.a.a.a.a.v, r % 35);
+        s = s +% at(&y1.a.v, r % 23);
+    }
+    io.print(f"{s}\n");
+    let mut u = vec.Vec::<u64>.new();
+    for k in 0..30usize { u.push(k as u64 *% 7); }
+    let mut m: u64 = 0;
+    for r in 0..100usize { m = m +% at_mix(&u, r % 33); }
+    io.print(f"{m}\n");
+    let mut z = vec.Vec::<u64>.new();
+    for k in 0..10usize { z.push(k as u64 *% 3); }
+    let mut st = S.{ n: 1, k: 2 };
+    let mut t: u64 = 0;
+    for r in 0..20usize { t = t +% f(&z, &mut st, r % 12); }
+    let n = st.n;
+    io.print(f"{t} {n}\n");
+    return 0;
+}

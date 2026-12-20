@@ -1,0 +1,14 @@
+//~ PARSE-ONLY
+// `unsafe` before `dispatch` takes a non-empty obligation string, as before `fn` (E0013 at the
+// `unsafe`).
+fn base(x: u32) -> u32 {
+    return x;
+}
+
+unsafe("") dispatch fn d_empty(x: u32) -> u32 { //~ ERROR E0013
+    _ => base,
+}
+
+unsafe dispatch fn d_missing(x: u32) -> u32 { //~ ERROR E0013
+    _ => base,
+}

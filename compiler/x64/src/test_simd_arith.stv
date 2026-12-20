@@ -454,3 +454,60 @@ test fn targeted_lowering_encodings() {
     check_code_seq(c10.code.code.as_slice(), &fma_ps, true, "hw fma emits vfmadd213ps with bx in vvvv and cx in rm");
     check_code_seq(c10.code.code.as_slice(), &fma_ps_swapped, false, "hw fma f32x8 does not swap bx and cx");
 }
+
+test fn clmul_lookup16_extract_encodings() {
+    let lines = [
+        "type t0 int u 8",
+        "type t1 int u 64",
+        "type t2 int s 32",
+        "type t3 vec t0 16",
+        "type t4 vec t1 2",
+        "main @0",
+        "fn @0 t.main() -> t2 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @1 t.clmul(t1, t1) -> t1 needs(pclmul) {",
+        "b0(%0: t1, %1: t1):",
+        "  %2 = clmul t1 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @2 t.clmul_hi(t1, t1) -> t1 needs(pclmul) {",
+        "b0(%0: t1, %1: t1):",
+        "  %2 = clmul_hi t1 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @3 t.lookup16(t3, t3) -> t3 {",
+        "b0(%0: t3, %1: t3):",
+        "  %2 = vec.lookup16 t3 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @4 t.extract(t4) -> t1 {",
+        "b0(%0: t4):",
+        "  %1 = vec.extract t1 %0 1",
+        "  ret %1",
+        "}",
+    ];
+    let ld = load_module(true, &lines);
+
+    // pclmulqdq xmm15, xmm14, 0 on the operands moved from their registers
+    let pclmul_lo: [u8; 7] = [0x66u8, 0x45u8, 0x0fu8, 0x3au8, 0x44u8, 0xfeu8, 0x00u8];
+    let c1 = build_fn(&ld.m, 1);
+    check_code_seq(c1.code.code.as_slice(), &pclmul_lo, true, "clmul is one pclmulqdq of the low quadwords");
+    // the high quadword leaves by pextrq r, xmm15, 1
+    let c2 = build_fn(&ld.m, 2);
+    check_code_seq(c2.code.code.as_slice(), &pclmul_lo, true, "clmul_hi is one pclmulqdq of the low quadwords");
+    let pextrq_hi: [u8; 3] = [0x0fu8, 0x3au8, 0x16u8];
+    check_code_seq(c2.code.code.as_slice(), &pextrq_hi, true, "clmul_hi takes the high quadword by pextrq");
+
+    // one pshufb and no index bias (paddusb)
+    let c3 = build_fn(&ld.m, 3);
+    let pshufb: [u8; 3] = [0x0fu8, 0x38u8, 0x00u8];
+    let paddusb: [u8; 2] = [0x0fu8, 0xdcu8];
+    check_code_seq(c3.code.code.as_slice(), &pshufb, true, "lookup16 is pshufb");
+    check_code_seq(c3.code.code.as_slice(), &paddusb, false, "lookup16 adds no index bias");
+
+    // a 64-bit lane leaves by pextrq, not through memory lane by lane
+    let c4 = build_fn(&ld.m, 4);
+    check_code_seq(c4.code.code.as_slice(), &pextrq_hi, true, "extract of lane 1 of u64x2 is pextrq");
+}

@@ -242,6 +242,53 @@ impl cg.Cg {
         };
     }
 
+    // `d = a op s`, the second operand a register or unaligned memory (VEX only); without VEX `d`
+    // must be `a`.
+    pub fn vb3_rm(&mut self, op: vex_ops.VBin, wide: bool, d: asm.Xmm, a: asm.Xmm, s: VSrc) -> Result<(), cg.Fault> {
+        if d.num() == a.num() { return self.vb_rm(op, wide, d, s); }
+        let mut rm = vex.VRm.M(asm.Mem.base(asm.RBP, 0));
+        match s {
+            VSrc.R(r) => { rm = vex.VRm.R(if wide then vex.VReg.Y(y(r)) else vex.VReg.X(r)); }
+            VSrc.M(m) => { rm = vex.VRm.M(m); }
+        }
+        return match self.vform(wide)? {
+            Form.Sse => Result.Err(cg.bad("internal: a three-operand vector op without avx")),
+            Form.X => cg.ck(self.a.vex_bin(op, d, a, rm)),
+            Form.Y => cg.ck(self.a.vex_bin(self.yop(op), y(d), y(a), rm)),
+        };
+    }
+
+    // The registers of `d = a op ..` for an op whose two-operand form overwrites `a`: `a`'s own
+    // register for both when the op may take it or `a` is not in a register (`vget`); with VEX
+    // and `a` still needed in its register, a fresh `d` and `a`'s register, so `a` is not copied.
+    pub fn vget3(&mut self, o: cg.Opnd, size: u32) -> Result<(asm.Xmm, asm.Xmm), cg.Fault> {
+        if self.rel && self.vex() {
+            let v = self.vec_value(o)?;
+            match self.vreg_x(v) {
+                Option.Some(x) => {
+                    // A hint of `a`'s own register comes only from the result taking it over
+                    // after `a`'s last read (a loop param's next value): write it in place.
+                    let own = match self.hint {
+                        Option.Some(h) => match h {
+                            cg.R.X(hx) => hx.num() == x.num(),
+                            _ => false,
+                        },
+                        Option.None => false,
+                    };
+                    let free = !self.locked(cg.R.X(x)) && self.single_arg(o);
+                    if !(free && (own || self.takeable(v))) {
+                        let a = self.vec_read(o)?;
+                        let d = self.alloc_x()?;
+                        return Result.Ok((d, a));
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        let x = self.vget(o, size)?;
+        return Result.Ok((x, x));
+    }
+
     // `d = d op s`, the second operand a register or unaligned memory (VEX only).
     pub fn vb_rm(&mut self, op: vex_ops.VBin, wide: bool, d: asm.Xmm, s: VSrc) -> Result<(), cg.Fault> {
         let mut m = asm.Mem.base(asm.RBP, 0);
@@ -381,6 +428,26 @@ impl cg.Cg {
     pub fn vmovd_gx(&mut self, s: asm.Size, g: asm.Gpr, x: asm.Xmm) -> Result<(), cg.Fault> {
         if self.vex() { return cg.ck(self.a.vex_movd_r(s, asm.Rm.R(g), x)); }
         return cg.ck(self.a.sse_movd_r(s, asm.Rm.R(g), x));
+    }
+
+    // The low (`hi` false) or high 64 bits of the carry-less product of the `u64`s a and b.
+    pub fn clmul(&mut self, hi: bool, a: cg.Opnd, b: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        if !self.fx.pclmul { return Result.Err(cg.unsup("clmul without `pclmul`")); }
+        let ga = self.read_g(a)?;
+        let gb = self.read_g(b)?;
+        let (x, t) = (cg.xs0(), cg.xs1());
+        self.vmovd_xg(asm.Size.Q, x, ga)?;
+        self.vmovd_xg(asm.Size.Q, t, gb)?;
+        self.vbi(vex_ops.VBinI.Pclmulqdq, false, x, t, 0)?;
+        let g = self.alloc_g()?;
+        if !hi {
+            self.vmovd_gx(asm.Size.Q, g, x)?;
+        } else if self.vex() {
+            cg.ck(self.a.vex_pextr(vex_ops.PExtr.Pextrq, asm.Rm.R(g), x, 1))?;
+        } else {
+            cg.ck(self.a.sse_pextr(vex_ops.PExtr.Pextrq, asm.Rm.R(g), x, 1))?;
+        }
+        return self.bind_g(v, g);
     }
 
     // The flags of `ptest a, b`.

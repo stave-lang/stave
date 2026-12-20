@@ -1,8 +1,9 @@
 // Tests of the release plan on shapes the corpus lacks or holds rarely: an empty body, a loop
 // whose test rotates, a back edge into the entry, critical edges, more values than registers in
-// each class, values across calls with every clobber set, loads read in place, two back edges of
-// one header around an inner loop, and a call's own result. Expected values follow stage0's
-// `inplace`, `layout`, and `regalloc` on the same bodies and columns.
+// each class, a rare call in a loop, values across calls with every clobber set, loads read in
+// place, two back edges of one header around an inner loop, a call's own result, and how often a
+// loop's exit runs. Expected values follow the rules of `inplace`, `blocks`, and `regalloc` on the
+// same bodies and columns.
 import blocks;
 import inplace;
 import regalloc;
@@ -124,7 +125,8 @@ test fn a_testing_header_moves_after_the_loop_body() {
     debug.assert(blocks.rotated_order(m, 1, bits("1101").as_slice()).as_slice().eq(&[0u32, 2, 1, 3]), "%2 is read in the header only");
     let a = regalloc.assign(m, 1, rot.as_slice(), digits("1111").as_slice(), bits("00").as_slice(), x64());
     debug.assert(a.reg.as_slice().eq(regs(4, &[1u8, 5]).as_slice()), "the loop param: the first scratch register");
-    debug.assert(a.first.as_slice()[1] == 1 && a.last.as_slice()[1] == 3 && a.int_used == 32 && a.float_used == 0, "interval and masks");
+    // no other value holds r9 in any block: its run is the whole order
+    debug.assert(a.first.as_slice()[1] == 0 && a.last.as_slice()[1] == 3 && a.int_used == 32 && a.float_used == 0, "run and masks");
 }
 
 test fn a_back_edge_into_the_entry() {
@@ -150,8 +152,9 @@ test fn critical_edges() {
     let o = blocks.order(m, 2);
     debug.assert(o.as_slice().eq(&[0u32, 1, 3, 2]), "b2 is visited first from b1: b3 follows b1");
     let a = regalloc.assign(m, 2, o.as_slice(), digits("1111111").as_slice(), bits("0000").as_slice(), x64());
-    debug.assert(a.reg.as_slice().eq(regs(7, &[0u8, 5, 1, 6, 5, 5]).as_slice()), "%0 and the join param %5 share r5: their intervals are disjoint");
-    debug.assert(a.first.as_slice().eq(&[0u32, 0, 0, 0, 0, 3, 0]) && a.last.as_slice().eq(&[1u32, 3, 0, 0, 0, 3, 0]), "intervals");
+    debug.assert(a.reg.as_slice().eq(regs(7, &[0u8, 5, 1, 6, 5, 5]).as_slice()), "%0 and the join param %5 share r5: they have no block in common");
+    // r5: %0 in b0 and b1 (positions 0, 1), free in b3 (2), %5 in b2 (3)
+    debug.assert(a.first.as_slice().eq(&[0u32, 0, 0, 0, 0, 2, 0]) && a.last.as_slice().eq(&[2u32, 3, 0, 0, 0, 3, 0]), "runs");
     debug.assert(a.int_used == 96, "r5, r6");
 }
 
@@ -165,12 +168,37 @@ test fn more_values_than_registers() {
     let none = bits("000000000000000000000000000000000000000000000");
     // 7 int registers for 11 int intervals, 8 float registers for 6 floats and 4 vectors
     let a = regalloc.assign(m, 0, o.as_slice(), class.as_slice(), none.as_slice(), x64());
-    let want = regs(48, &[2u8, 5, 3, 6, 4, 0, 5, 1, 8, 4, 10, 2, 11, 0, 12, 1, 14, 3, 15, 4, 17, 6, 18, 7, 21, 3, 30, 5, 32, 2]);
-    debug.assert(a.reg.as_slice().eq(want.as_slice()), "the heaviest keep a register; a later lighter one gives it up");
+    // by weight: the loop's reads count eight times; %7..%9 (one read after the loop) go without
+    let want = regs(48, &[2u8, 1, 3, 6, 4, 2, 5, 5, 6, 4, 10, 3, 11, 2, 12, 0, 13, 6, 14, 7, 17, 3, 18, 1, 21, 0, 30, 4, 32, 5]);
+    debug.assert(a.reg.as_slice().eq(want.as_slice()), "the heaviest take registers first");
     debug.assert(a.int_used == 127 && a.float_used == 255, "every register used");
     let b = regalloc.assign(m, 0, o.as_slice(), class.as_slice(), none.as_slice(), tight());
-    debug.assert(b.reg.as_slice().eq(regs(48, &[3u8, 0, 5, 1, 11, 2, 12, 0, 18, 1]).as_slice()), "tight pools");
+    debug.assert(b.reg.as_slice().eq(regs(48, &[3u8, 0, 5, 1, 11, 1, 12, 2, 18, 0]).as_slice()), "tight pools");
     debug.assert(b.int_used == 3 && b.float_used == 7, "tight masks");
+}
+
+test fn a_rare_call_in_a_loop() {
+    // %3 is read on every trip and lives across the call of the rarely taken b3; the call reads
+    // %2 (in the second body) or only a constant (in the first)
+    let lines = ["fn @0 t.callee(t0) -> t0 {", "b0(%0: t0):", "  ret %0", "}", "fn @1 t.rare(t0) -> t0 {", "b0(%0: t0):", "  br b1(%0)", "b1(%1: t0):", "  %2 = add.wrap t0 %1 1", "  %3 = lt t1 %2 100", "  cbr %3 b2() b5()", "b2():", "  %4 = eq t1 %2 50", "  cbr %4 b3() b4()", "b3():", "  %5 = call t0 @0 7", "  br b4()", "b4():", "  br b1(%2)", "b5():", "  ret %2", "}", "fn @2 t.rare_arg(t0) -> t0 {", "b0(%0: t0):", "  br b1(%0)", "b1(%1: t0):", "  %2 = add.wrap t0 %1 1", "  %3 = lt t1 %2 100", "  cbr %3 b2() b5()", "b2():", "  %4 = eq t1 %2 50", "  cbr %4 b3() b4()", "b3():", "  %5 = call t0 @0 %2", "  br b4()", "b4():", "  br b1(%2)", "b5():", "  ret %2", "}"];
+    let ld = loaded(&lines);
+    let m = &ld.m;
+    let class = digits("111111");
+    let clob = bits("0001");
+    for f in 1..3usize {
+        let o = blocks.order(m, f);
+        let a = regalloc.assign(m, f, o.as_slice(), class.as_slice(), clob.as_slice(), x64());
+        debug.assert(a.reg.as_slice().eq(regs(6, &[1u8, 5, 2, 0]).as_slice()) && a.saves_at.len() == 0, "a saved register across the call");
+        let b = regalloc.assign(m, f, o.as_slice(), class.as_slice(), clob.as_slice(), pools(0, 2, 0, 8, 0));
+        if f == 1 {
+            // the call costs less than the loop's reads: a scratch register, stored and loaded around it
+            debug.assert(b.reg.as_slice().eq(regs(6, &[1u8, 1, 2, 0]).as_slice()), "a scratch register across the call");
+            debug.assert(b.saves_at.as_slice().eq(&[3u32]) && b.saves_v.as_slice().eq(&[2u32]), "saved around the call");
+        } else {
+            // the call's own operand is never saved around it
+            debug.assert(b.reg.as_slice().eq(regs(6, &[1u8, 0]).as_slice()) && b.saves_at.len() == 0, "no register for an operand of the call");
+        }
+    }
 }
 
 test fn values_across_calls() {
@@ -266,4 +294,17 @@ test fn a_call_result_is_not_clobbered_by_its_call() {
     let a = regalloc.assign(m, 3, o.as_slice(), digits("1111").as_slice(), bits("100").as_slice(), x64());
     debug.assert(a.reg.as_slice().eq(regs(4, &[1u8, 5, 2, 6]).as_slice()), "the result and a later value take scratch registers");
     debug.assert(a.first.as_slice()[1] == 0 && a.last.as_slice()[1] == 1 && a.int_used == 96, "interval and mask");
+}
+
+test fn a_loop_exit_runs_once_per_loop_entry() {
+    // the loop of b1-b2 is entered on half of the entries of the fn: its exit b3 gets that half,
+    // not the cap of its depth
+    let lines = ["fn @0 t.loop_in_branch(t0) -> t0 {", "b0(%0: t0):", "  %1 = lt t1 %0 5", "  cbr %1 b1(%0) b4()", "b1(%2: t0):", "  %3 = lt t1 %2 10", "  cbr %3 b2() b3()", "b2():", "  %4 = add.wrap t0 %2 1", "  br b1(%4)", "b3():", "  br b5(%2)", "b4():", "  br b5(%0)", "b5(%5: t0):", "  %6 = lt t1 %5 7", "  cbr %6 b6() b7()", "b6():", "  ret %5", "b7():", "  ret %0", "}"];
+    let ld = loaded(&lines);
+    let m = &ld.m;
+    let g = blocks.edges(m, 0);
+    let f = blocks.frequencies(m, 0, &g);
+    let one = blocks.FREQ_ONE;
+    let half = one / 2;
+    debug.assert(f.as_slice().eq(&[one, 8 * half, 4 * half, half, half, one, half, half]), "per block runs per entry");
 }

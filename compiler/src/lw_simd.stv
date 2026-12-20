@@ -63,6 +63,7 @@ fn binary_vec_op(name: &[u8]) -> u16 {
     if name.eq(mem.str_bytes("andnot")) { return irt.IR_T_VEC_DOT_ANDNOT; }
     if name.eq(mem.str_bytes("div_lanes")) { return irt.IR_T_VEC_DOT_DIV_LANES; }
     if name.eq(mem.str_bytes("lookup")) { return irt.IR_T_VEC_DOT_LOOKUP; }
+    if name.eq(mem.str_bytes("lookup16")) { return irt.IR_T_VEC_DOT_LOOKUP16; }
     if name.eq(mem.str_bytes("narrow_wrap")) { return irt.IR_T_VEC_DOT_NARROW_WRAP; }
     if name.eq(mem.str_bytes("narrow_sat")) { return irt.IR_T_VEC_DOT_NARROW_SAT; }
     if name.eq(mem.str_bytes("checked_add")) { return irt.IR_T_VEC_DOT_CHECKED_ADD; }
@@ -320,6 +321,17 @@ impl lw.Lower {
             if r == lw.NO { self.never_value(); } else { self.value(r, rt); }
             return;
         }
+        if name.eq(mem.str_bytes("extract")) {
+            let k = self.extract_lane(x, tok, lanes);
+            if k == NONE {
+                self.never_value();
+                return;
+            }
+            let kv = self.int(k as u64);
+            let r = self.vop(x, tok, irt.IR_T_VEC_DOT_EXTRACT, rt, &[recv, kv]);
+            if r == lw.NO { self.never_value(); } else { self.value(r, rt); }
+            return;
+        }
         if name.eq(mem.str_bytes("permute")) {
             let mut ops = vec.Vec::<u64>.with_capacity(1 + lanes as usize);
             ops.push(recv);
@@ -512,6 +524,30 @@ impl lw.Lower {
         ops.extend_from_slice(args.as_slice());
         let r = self.vop(x, tok, vop_code, rt, ops.as_slice());
         if r == lw.NO { self.never_value(); } else { self.value(r, rt); }
+    }
+
+    // The lane index of `extract::<K>` at name token seg, which the checker found to be one int
+    // literal below `lanes`; NONE after an internal error.
+    fn extract_lane(&mut self, x: &lw.In, seg: u32, lanes: u32) -> u32 {
+        let cur = self.f.cur;
+        if cur == NONE {
+            self.internal(seg, "extract lane index");
+            return NONE;
+        }
+        let ks = x.tree.kids.row(cur as usize);
+        for j in 0..ks.len() {
+            let c = self.base + ks[j] as usize;
+            if x.tree.kind.as_slice()[c] != node_kinds.KIND_GENERIC_ARGS || x.tree.tok.as_slice()[c] != seg + 2 { continue; }
+            let gs = x.tree.kids.row(c);
+            if gs.len() != 1 { break; }
+            let a = x.tree.tok.as_slice()[self.base + gs[0] as usize];
+            if consteval.tk(x.t, a) != terminals.T_INT_LIT { break; }
+            let (v, big, _) = consteval.parse_int(consteval.tok_text(x.t, x.set, x.cut, self.it, a, false));
+            if big || v >= lanes as u64 { break; }
+            return v as% u32;
+        }
+        self.internal(seg, "extract lane index");
+        return NONE;
     }
 
     fn collect_permute(&mut self, x: &lw.In, seg: u32, lanes: u32, ops: &mut vec.Vec<u64>) -> bool {

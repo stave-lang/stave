@@ -9,12 +9,14 @@
 # columns are semantics, not tunables.
 #
 # [limits] (names as in opt-passes.md "Constants"):
-#   threshold    T: the largest closed size of a callee that is inlined
-#   cap          CAP: the closed size up to which a caller still grows
-#   call_saved   W_CALL: the weight an inlined call removes
-#   slot_callee  SLOT_CALLEE: the most closed slot bytes of a callee that is inlined
-#   slot_caller  SLOT_CALLER: the most slot bytes a caller gains
-#   rounds       ROUNDS: how many times decision, expansion and clean-up run
+#   threshold       T: the largest closed size of a callee that is inlined
+#   loop_scale      LOOP_SCALE: a call in a loop (loop depth at least 1) takes callees up to
+#                   threshold * loop_scale
+#   cap             CAP: the closed size up to which a caller still grows
+#   call_saved      W_CALL: the weight an inlined call removes
+#   slot_callee     SLOT_CALLEE: the most closed slot bytes of a callee that is inlined
+#   slot_caller     SLOT_CALLER: the most slot bytes a caller gains
+#   rounds          ROUNDS: how many times decision, expansion and clean-up run
 #
 # [term]: the weight of each terminator.
 #
@@ -31,6 +33,7 @@
 
 [limits]
 threshold = 32
+loop_scale = 2
 cap = 2000
 call_saved = 3
 slot_callee = 64
@@ -292,6 +295,18 @@ fold = "int"
 
 [[op]]
 name = "mul.wide"
+weight = 1
+removable = "yes"
+fold = "no"
+
+[[op]]
+name = "clmul"
+weight = 1
+removable = "yes"
+fold = "no"
+
+[[op]]
+name = "clmul_hi"
 weight = 1
 removable = "yes"
 fold = "no"

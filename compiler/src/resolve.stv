@@ -1310,10 +1310,14 @@ fn follow(v: &UseV, bnode: &[u32], ds: &decls.Decls, md: &modules.Modules, nm: &
         let slen = v.seg_len[q];
         if st == ST_STOP { break; }
         if st == ST_VALUE || st == ST_TYPE_REL {
+            // A type path has no step after a value, a built-in type, an alias, or a type param,
+            // and a pattern or a dispatch arm name none after a value: the step finds nothing.
+            // Elsewhere the checker looks the step up: a field or method of a value, or a member
+            // of a built-in type, an alias, or a type param.
             if r == R_PRIM && unimported(ds, md, nm, m, hs, s) {
                 rows.add(resdiag.E0101, file, soff, slen, s, resdiag.NOT_FOUND_UNIMPORTED, md.vec_mod);
                 out.unres.push(search.pair(item, node));
-            } else if ns == NS_TYPE || (st == ST_TYPE_REL && r == R_PRIM && memberless(nm, hs)) {
+            } else if ns == NS_TYPE || (ns == NS_GLOBAL && st == ST_VALUE) || (st == ST_TYPE_REL && r == R_PRIM && memberless(nm, hs)) {
                 rows.add(resdiag.E0101, file, soff, slen, s, 0, NONE);
                 out.unres.push(search.pair(item, node));
             }

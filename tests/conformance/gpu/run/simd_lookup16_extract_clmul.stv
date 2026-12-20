@@ -1,0 +1,117 @@
+//~ STDOUT simd_lookup16_extract_clmul.stdout
+// `lookup16` (bit-7 test, per-block table) and `extract` lowered for a kernel, and the portable
+// `clmul` / `clmul_hi` sequence (no back end sees the IR op on the device), against the CPU results
+// of the same function. The u64 `clmul_hi` row pins a high half that needs no `reverse_bits`.
+import std.debug;
+import std.gpu;
+import std.io;
+
+const N: usize = 40;
+
+fn fail_err(ctx: &str, e: gpu.Error) -> never {
+    let msg = f"{ctx}: {e}";
+    io.eprint(f"{msg}\n");
+    debug.assert(false, msg.as_str());
+    loop {}
+}
+
+// Value k of the probe, from input bytes x (32 of them) and words y (2 of them).
+fn value(x: &[u8], y: &[u64], k: usize) -> u64 {
+    let mut tb: [u8; 16] = [0; 16];
+    let mut ib: [u8; 16] = [0; 16];
+    for j in 0usize..16 {
+        tb[j] = x[j];
+        ib[j] = x[16 + j];
+    }
+    let t = u8x16.load(&tb, 0);
+    let i = u8x16.load(&ib, 0);
+    if k < 16 {
+        let mut out: [u8; 16] = [0; 16];
+        t.lookup16(i).store(&mut out, 0);
+        return out[k] as u64;
+    }
+    if k < 32 {
+        let mut out: [i8; 16] = [0; 16];
+        t.bitcast::<i8x16>().lookup16(i.bitcast::<i8x16>()).store(&mut out, 0);
+        return (out[k - 16] as i64) as% u64;
+    }
+    let (a, b) = (y[0], y[1]);
+    if k == 32 { return a.clmul(b); }
+    if k == 33 { return a.clmul_hi(b); }
+    if k == 34 { return ((a as% u32).clmul_hi(b as% u32)) as u64; }
+    if k == 35 { return ((a as% u8).clmul(b as% u8)) as u64; }
+    let s = t.bitcast::<i8x16>();
+    if k == 36 { return (s.extract::<15>() as i64) as% u64; }
+    if k == 37 { return (s.bitcast::<i16x8>().extract::<7>() as i64) as% u64; }
+    if k == 38 { return t.bitcast::<u64x2>().extract::<1>(); }
+    let fb: [f32; 4] = [1.5, -2.25, 8.75, 4.0];
+    let f = f32x4.load(&fb, 0).extract::<2>();
+    return (f * 4.0) as| u64;
+}
+
+kernel fn probe(t: gpu.Thread1, x: gpu.In<u8>, y: gpu.In<u64>, z: gpu.Out<u64>) {
+    let k = t.global();
+    if k < N {
+        let mut xb: [u8; 32] = [0; 32];
+        for j in 0usize..32 { xb[j] = x.get(j); }
+        let yb: [u64; 2] = [y.get(0), y.get(1)];
+        let r = value(&xb, &yb, k);
+        match z.at(t) {
+            Option.Some(dst) => { *dst = r; }
+            Option.None => {}
+        }
+    }
+}
+
+fn main() -> i32 {
+    let dev = match gpu.Device.open(0) {
+        Result.Ok(d) => d,
+        Result.Err(e) => fail_err("Device.open(0)", e),
+    };
+    let s = match dev.stream() {
+        Result.Ok(st) => st,
+        Result.Err(e) => fail_err("dev.stream()", e),
+    };
+    let mut hx: [u8; 32] = [0; 32];
+    for j in 0usize..16 {
+        hx[j] = (100 + j * 9) as% u8;
+    }
+    let ib: [u8; 16] = [0, 15, 16, 31, 0x80, 0x8f, 0xff, 7, 0x70, 0x7f, 1, 2, 3, 0x40, 0x41, 0x0f];
+    for j in 0usize..16 {
+        hx[16 + j] = ib[j];
+    }
+    let hy: [u64; 2] = [0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210];
+    let mut hz: [u64; 40] = [0; 40];
+    let dx = match dev.alloc_copy(&hx) {
+        Result.Ok(b) => b,
+        Result.Err(e) => fail_err("alloc_copy x", e),
+    };
+    let dy = match dev.alloc_copy(&hy) {
+        Result.Ok(b) => b,
+        Result.Err(e) => fail_err("alloc_copy y", e),
+    };
+    let mut dz = match dev.alloc_copy(&hz) {
+        Result.Ok(b) => b,
+        Result.Err(e) => fail_err("alloc_copy z", e),
+    };
+    let l = match probe.launch(&s, gpu.Grid1.cover(40, 32), &dx, &dy, &mut dz) {
+        Result.Ok(v) => v,
+        Result.Err(e) => fail_err("launch probe", e),
+    };
+    match l.wait() {
+        Result.Ok(_) => {}
+        Result.Err(e) => { fail_err("wait probe", e); }
+    }
+    match dz.to_host(&mut hz) {
+        Result.Ok(_) => {}
+        Result.Err(e) => { fail_err("to_host z", e); }
+    }
+    let mut bad: u32 = 0;
+    for k in 0usize..N {
+        let got = hz[k];
+        if got != value(&hx, &hy, k) { bad = bad + 1; }
+        io.print(f"{got} ");
+    }
+    io.print(f"\nbad {bad}\n");
+    return 0;
+}

@@ -32,6 +32,9 @@ const PH_CHECK_VAL: u8 = lw_chain_st.PH_CHECK_VAL;
 const PH_INDEX: u8 = lw_chain_st.PH_INDEX;
 const PH_SLICE_L: u8 = lw_chain_st.PH_SLICE_L;
 const PH_SLICE_R: u8 = lw_chain_st.PH_SLICE_R;
+// `ch_aux` of a sub-slice step: the range's form.
+const SLICE_INCL: u32 = 1;
+const SLICE_OPEN: u32 = 2;
 const PH_TRY_ENS: u8 = lw_chain_st.PH_TRY_ENS;
 
 // Signed 128-bit comparison of two's-complement pairs (h1, l1) vs (h2, l2).
@@ -994,7 +997,8 @@ impl lw.Lower {
         }
         let l_node = (self.base + rks[0] as usize) as% u32;
         let r_node = (self.base + rks[1] as usize) as% u32;
-        self.s_chain.ch_aux.as_mut_slice()[cid] = if inclusive then 1u32 else 0u32;
+        let open = consteval.kind(x.tree, r_node as usize) == node_kinds.KIND_RANGE_OPEN;
+        self.s_chain.ch_aux.as_mut_slice()[cid] = if open then SLICE_OPEN else if inclusive then SLICE_INCL else 0u32;
         self.s_chain.ch_ie.as_mut_slice()[cid] = r_node;
         self.phase(top, PH_SLICE_L as u32);
         self.push_expr(l_node, us);
@@ -1043,24 +1047,42 @@ impl lw.Lower {
             return;
         }
         self.s_chain.ch_a.as_mut_slice()[cid] = a;
+        if self.s_chain.ch_aux.as_slice()[cid] == SLICE_OPEN {
+            if self.finish_slice_r(x, top, cid) && self.going() {
+                self.phase(top, PH_STEP as u32);
+                self.chain_loop(x, top, cid);
+            } else if self.going() {
+                self.finish_chain_never(top, cid);
+            }
+            return;
+        }
         let r_node = self.s_chain.ch_ie.as_slice()[cid];
         let us = self.t_usize();
         self.phase(top, PH_SLICE_R as u32);
         self.push_expr(r_node, us);
     }
 
+    // The end popped from the value stack, or for an open end (`xs[a..]`) the length: `xs[a..]`
+    // lowers as `xs[a..xs.len()]` with the base evaluated once.
     pub fn finish_slice_r(&mut self, x: &lw.In, top: usize, cid: usize) -> bool {
         let e = self.f_vb.as_slice()[top] as usize;
-        if self.values() <= e + 1 { return false; }
-        let b = self.operand_of(x, e + 1);
-        self.pop_value();
-        if b == lw.NO { return false; }
+        let aux = self.s_chain.ch_aux.as_slice()[cid];
+        let open = aux == SLICE_OPEN;
+        let has_len = self.s_chain.ch_has_len.as_slice()[cid];
+        let len = self.s_chain.ch_len.as_slice()[cid];
+        let mut b = lw.NO;
+        if open {
+            if has_len { b = self.int(len); }
+        } else {
+            if self.values() <= e + 1 { return false; }
+            b = self.operand_of(x, e + 1);
+            self.pop_value();
+            if b == lw.NO { return false; }
+        }
         let a = self.s_chain.ch_a.as_slice()[cid];
         let tok = self.s_chain.ch_step_tok.as_slice()[cid];
         let elem = self.s_chain.ch_elem.as_slice()[cid];
-        let has_len = self.s_chain.ch_has_len.as_slice()[cid];
-        let len = self.s_chain.ch_len.as_slice()[cid];
-        let inclusive = self.s_chain.ch_aux.as_slice()[cid] != 0;
+        let inclusive = aux == SLICE_INCL;
         let (ka_ok, ka_hi, ka_lo) = self.kval(a);
         let (kb_ok, kb_hi, kb_lo) = self.kval(b);
         let mut ke_hi = kb_hi;
@@ -1089,7 +1111,7 @@ impl lw.Lower {
         if bp == lw.NO { return false; }
         let us = self.t_usize();
         let n_op = if has_len then self.int(len) else self.op1(irt.IR_T_SLICE_DOT_LEN, us, bp);
-        let mut end_op = b;
+        let mut end_op = if open && !has_len then n_op else b;
         if inclusive {
             if !kb_ok || !has_len { self.trap_if(x, irt.IR_T_KW_GE, b, n_op, tok); }
             if kb_ok {
@@ -1099,12 +1121,16 @@ impl lw.Lower {
                 end_op = self.trapping(x, tok, irt.IR_T_KW_ADD, us, &[b, one]);
                 if end_op == lw.NO { return false; }
             }
-        } else {
-            if !kb_ok || !has_len { self.trap_if(x, irt.IR_T_KW_GT, b, n_op, tok); }
+        } else if !open && (!kb_ok || !has_len) {
+            self.trap_if(x, irt.IR_T_KW_GT, b, n_op, tok);
         }
+        // `xs[a..a + K]`: the length `(a + K) -% a` is K whatever a is
+        let (plus, k) = if !inclusive && !open && !ka_ok && !kb_ok then self.plus_const(a, b) else (false, 0u64);
         if !ka_ok || !kb_ok { self.trap_if(x, irt.IR_T_KW_GT, a, end_op, tok); }
         let mut res_n = end_op;
-        if !(ka_ok && ka_hi == 0 && ka_lo == 0) {
+        if plus {
+            res_n = self.int(k);
+        } else if !(ka_ok && ka_hi == 0 && ka_lo == 0) {
             if ka_ok && kb_ok {
                 let (dh, dl) = sub_i128(ke_hi, ke_lo, ka_hi, ka_lo);
                 res_n = self.int_wide(dh, dl);
@@ -1117,6 +1143,27 @@ impl lw.Lower {
         }
         self.sub_slice(e, bp, bt, elem, a, res_n, const_base && !need_copy);
         return true;
+    }
+
+    // Whether value b is made by `a + K` or `a +% K` (either operand order) of value a and a
+    // constant K that fits 64 bits; K.
+    fn plus_const(&mut self, a: u64, b: u64) -> (bool, u64) {
+        if lw.o_kind(a) != model.O_VALUE || lw.o_kind(b) != model.O_VALUE { return (false, 0); }
+        let v = lw.o_id(b) as usize;
+        if v >= self.f.b.v_ins.len() { return (false, 0); }
+        let i = self.f.b.v_ins.as_slice()[v];
+        if i == NONE { return (false, 0); }
+        let op = self.f.b.i_op.as_slice()[i as usize];
+        if op != irt.IR_T_KW_ADD && op != irt.IR_T_ADD_DOT_WRAP { return (false, 0); }
+        if self.f.b.i_arg_n.as_slice()[i as usize] != 2 { return (false, 0); }
+        let lo = self.f.b.i_arg_lo.as_slice()[i as usize] as usize;
+        let x0 = self.f.b.args.as_slice()[lo];
+        let x1 = self.f.b.args.as_slice()[lo + 1];
+        let c = if x0 == a then x1 else if x1 == a then x0 else lw.NO;
+        if c == lw.NO { return (false, 0); }
+        let (k_ok, k_hi, k_lo) = self.kval(c);
+        if !k_ok || k_hi != 0 { return (false, 0); }
+        return (true, k_lo);
     }
 
     fn sub_slice(&mut self, e: usize, bp: u64, bt: u32, elem: u32, a: u64, n_op: u64, const_mem: bool) {

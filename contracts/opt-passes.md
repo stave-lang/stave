@@ -79,6 +79,7 @@ phase module and the output may hold one.
 | Name | Table key | Value | Meaning |
 |---|---|---|---|
 | `T` | `limits.threshold` | 32 | largest closed size `S` of an inlined callee |
+| `LOOP_SCALE` | `limits.loop_scale` | 2 | a row whose block is in a loop (F10) takes `S(g) <= T_LOOP = T * LOOP_SCALE` |
 | `CAP` | `limits.cap` | 2000 | the closed size up to which a caller still grows |
 | `W_CALL` | `limits.call_saved` | 3 | the weight an inlined call removes |
 | `SLOT_CALLEE` | `limits.slot_callee` | 64 | largest closed slot bytes `SB` of an inlined callee |
@@ -89,13 +90,20 @@ phase module and the output may hold one.
 | inlined known items | `inline` column of `known.toml` | `SetUserSite` (`runtime.panic.set_user_site`) | rule F8 |
 
 Op weights: `slot` 0; `call`, `call.ind` 3; `intrinsic.*` 2; every other op 1. The weights,
-`T`, `CAP`, and the slot limits are tunable data: changing them changes no rule, within K3.
+`T`, `LOOP_SCALE`, `CAP`, and the slot limits are tunable data: changing them changes no rule,
+within K3. `T_LOOP` (saturating product) is never below `T`, and `T = 0` inlines nothing in a loop
+either.
+
+`DEPTH` = 8 is not a table key: the post-opt bounds audit (cli.md) keys a reloaded address by its
+root and the constant `addr.field` steps up to it, at most `DEPTH - 1` = 7 of them; an address
+with more has no reload.
 
 A limit override `NAME=N` (`stage1 ir opt --limit`, a golden's `limits` file) names a key of
-`[limits]` (`threshold`, `cap`, `call_saved`, `slot_callee`, `slot_caller`, `rounds`) and gives a
-decimal integer `N` without sign. The ranges: `threshold`, `cap`, `slot_callee`, `slot_caller`
-`N >= 0`; `call_saved` `0 <= N <= w(call)` (K3); `rounds` `N >= 1`. An unknown `NAME` or an `N`
-outside its range is an error, never replaced by the table's value.
+`[limits]` (`threshold`, `loop_scale`, `cap`, `call_saved`, `slot_callee`, `slot_caller`,
+`rounds`) and gives a decimal integer `N` without sign. The ranges: `threshold`, `cap`,
+`slot_callee`, `slot_caller` `N >= 0`; `call_saved` `0 <= N <= w(call)` (K3); `loop_scale`,
+`rounds` `N >= 1`. An unknown `NAME` or an `N` outside its range is an error, never replaced by the
+table's value.
 
 **K2.** An op row's `removable`: `yes`; `no`; `float` (yes iff the result type is a float type);
 `const-index` (yes iff operand 1 is an int constant that fixes the element: any field index of a
@@ -168,6 +176,22 @@ a panic report entry, which is never marked `inline`, so it fails `noret` or `kn
 
 [N: pointwise.]
 
+**F10. `loop(f, b)`**: block `b` of `f` has loop depth (B7) at least 1. Only rows whose callee
+has `T < S(g) <= T_LOOP` read it. [F: as B7.]
+
+**F11. `kept(g)`, `RS(g, i)`, `writes(g)`**: for a fn `g` with `S(g) <= T_LOOP`, whether every
+access of its body keeps a guard under the post-opt bounds audit (cli.md) when the body is read
+as a copy in a caller, its rows `A(g)` expanded (D4). Each param stands for an argument, so no
+field of a `&` param is one value (fact O1 of borrow-model.md holds only while `g`'s own call
+runs). A call of a row in `A(g)` whose callee is a getter on a plain address is the load the
+getter's body makes; a call of any other row stays a call. A call of a row in `A(g)` whose callee
+`h` has `writes(h)` false writes nothing; any other call may write. `writes(g)`: some op of `g`'s
+body may write memory, under that rule for its calls; a fn without F11 counts as writing.
+`RS(g, i)` is the most field steps of the address of a load that a guard of `F(g)` reads as a
+reload, rooted at param `i` of `g`'s entry block: in `g`'s body, or through an accepted row's
+argument rooted at param `i` (D4). The audit decides all three, on the body of `M'` and the
+verdicts of `g`'s rows. [F: one audit of the body per fn, in level order, after D4 of `g`.]
+
 **D1. Closed size and slots.** For a fn `f` with a body, with `A(f)` its accepted rows (D4):
 
     S(f)  = size0(f) + sum over (f, b, k, g) in A(f) of (S(g) - W_CALL)
@@ -175,11 +199,16 @@ a panic report entry, which is never marked `inline`, so it fails `noret` or `kn
 
 `SB(f)` is the slot bytes of the expanded body `F(f)` of rule X1. `S(f)` is its weight when
 `W_CALL` equals `w(call)` (with K3's `w(br) = w(ret)`); under K3 it is never negative. Both are
-defined by recursion on `level`: an accepted
-callee lies in a lower level (D5). [N: sums over a well-founded recursion.]
+defined by recursion on `level`: an accepted callee lies in a lower level (D5). [N: sums over a
+well-founded recursion.]
 
-**D2. Candidates** of `f`: its rows that pass F8 and F9 and whose callee has `S(g) <= T` and
-`SB(g) <= SLOT_CALLEE`.
+**D2. Candidates** of `f`: its rows that pass F8 and F9 and whose callee has `S(g) <= T`, or
+`S(g) <= T_LOOP` with `loop(f, b)`, and `SB(g) <= SLOT_CALLEE`, and that pass `audit`: `kept(g)`,
+and for every param `i` with `RS(g, i)` the row's argument `a_i` is rooted, as the audit roots a
+reload address, at a `slot`, a cast of one, or a shared `&` param of `f` whose pointee is not an
+`UnsafeCell` (never a `&mut` param), in `s` field steps with `RS(g, i) + s <= DEPTH - 1`. A call in a loop runs once per iteration, and the registers it
+clobbers hold no value live across it. A copy of a callee that fails `audit` would leave an access
+the audit refuses: its call stays.
 
 **D3. Order.** Candidates sort by the key `(S(g), b, k)` ascending. The key is total: `(b, k)`
 names one instruction of `f`. [A.]
@@ -198,8 +227,9 @@ cyclic component decide like other callers; their callees inside the component f
 
 **D6. Verdict** of a row: the name of the first test it fails, in the order `nobody`, `noret`,
 `cyclic`, `altstack` (caller), `symbol`, `known`, `indirect`, `gpu`, `features`, `cold`, then
-**`size`** (`S(g) > T`), **`slots`** (`SB(g) > SLOT_CALLEE`), **`budget`** (a candidate D4 does
-not accept); else **`inline`**. [N: the first failing test of a fixed list.]
+**`size`** (`S(g) > T`, unless `S(g) <= T_LOOP` and `loop(f, b)`), **`slots`**
+(`SB(g) > SLOT_CALLEE`), **`audit`** (D2), **`budget`** (a candidate D4 does not accept); else
+**`inline`**. [N: the first failing test of a fixed list.]
 
 **D7. Decisions read the input only.** No fact is read from an expanded or cleaned body: `S` is
 arithmetic on the tables of `M'`.
@@ -260,7 +290,10 @@ reachable). [N: one simultaneous substitution.]
 **C2. Constant folding.** An instruction whose op's `fold` is `int`, whose operands are all int
 constants, and whose result below is defined, is deleted, and every use of its result reads the
 result constant. A `select` (`fold` `cond`) whose operand 0 is an int constant is deleted, and its
-result is replaced by operand 1 when the constant is 1, by operand 2 when it is 0. Repeat until no
+result is replaced by operand 1 when the constant is 1, by operand 2 when it is 0. A `get` whose
+operand 0 is the result of a `make` and whose index is an int constant `k` below the `make`'s
+operand count is deleted, and its result is replaced by operand `k` of the `make` (an array `make`
+has one operand per element, so `k` is in range and nothing traps). Repeat until no
 instruction qualifies. Results, with `x`, `y` the operand values and the result type R (an int
 type, `bool`, or `char`; `bits` is R's width, 64 for `int s|u size` on every current target):
 
@@ -289,10 +322,11 @@ type, `bool`, or `char`; `bits` is R's width, 64 for `int s|u size` on every cur
   that R holds.
 
 This is checked-ir.md "Ops" applied to constants; stave-ir `arith` computes the same. Floats,
-vectors, masks, aggregates, `mul.wide`, `cast.round`, `cast.try`, and `check.bounds` never fold.
-[N: a fold never turns a constant back into a value, so the set of folded instructions is the
-least set closed under "every operand is a constant or a folded result"; the order of folds
-cannot change it.]
+vectors, masks, aggregates, `mul.wide`, `cast.round`, `cast.try`, and `check.bounds` never fold
+to a constant.
+[N: a fold never turns a constant back into a value, and a forwarded `get` reads an operand of a
+`make` that C2 never deletes, so the set of folded instructions is the least set closed under
+"every operand is a constant or a folded result"; the order of folds cannot change it.]
 
 **C3. Branch folding.** `cbr k T F` with an int constant `k` becomes `br T` when `k = 1`, `br F`
 when `k = 0`. `switch k ..` with an int constant `k` becomes `br` of the first case whose value is

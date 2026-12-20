@@ -111,6 +111,7 @@ fn push_list(o: &mut vec.Vec<u8>, what: &str, xs: &[u32]) {
     o.push(10);
 }
 
+// The `out assign` line of pass k over order `name`, then its `out saves` line when it saves any.
 fn push_assign(o: &mut vec.Vec<u8>, k: usize, name: &str, a: &regalloc.Assignment) {
     bytes.push_str(o, "out assign ");
     bytes.push_u64(o, k as u64);
@@ -131,6 +132,18 @@ fn push_assign(o: &mut vec.Vec<u8>, k: usize, name: &str, a: &regalloc.Assignmen
         bytes.push_u32(o, a.first.as_slice()[v]);
         o.push(58);
         bytes.push_u32(o, a.last.as_slice()[v]);
+    }
+    o.push(10);
+    if a.saves_at.len() == 0 { return; }
+    bytes.push_str(o, "out saves ");
+    bytes.push_u64(o, k as u64);
+    o.push(32);
+    bytes.push_str(o, name);
+    for s in 0..a.saves_at.len() {
+        o.push(32);
+        bytes.push_u32(o, a.saves_at.as_slice()[s]);
+        o.push(58);
+        bytes.push_u32(o, a.saves_v.as_slice()[s]);
     }
     o.push(10);
 }

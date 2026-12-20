@@ -19,14 +19,14 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
 - **x86-64**: `sse42` ⊂ `avx` ⊂ `avx2`, plus `fma`, `bmi2`, `f16c` (target `v3` = avx2+fma+bmi2+f16c),
   then `avx512f` ⊂ {`avx512bw`, `avx512vl`, `avx512dq`, `avx512cd`} (target `v4` = all five).
   Named extras: `avx512vbmi`, `avx512vbmi2`, `avx512vpopcntdq`, `avx512bitalg`, `avx512fp16`,
-  `avx512bf16`.
+  `avx512bf16`; `pclmul` (`pclmulqdq`, in no group: the x86-64 psABI levels leave it out).
 - **AArch64**: `neon` (baseline, includes fp16 arithmetic on ARMv8.2+ via `fp16`), `dotprod`, then
-  `sve` ⊂ `sve2`, plus `bf16`.
+  `sve` ⊂ `sve2`, plus `bf16` and `pmull` (the 64-bit `pmull` / `pmull2`, `FEAT_PMULL`).
 - **Implications** beyond the chains above (they follow the hardware): `fma` ⇒ `avx`, `f16c` ⇒
   `avx` (VEX encoding); `avx512f` ⇒ `avx2` + `fma` + `f16c`; every AVX-512 extra ⇒ `avx512f`
   (`avx512vbmi`, `avx512vbmi2`, `avx512bitalg`, `avx512bf16` ⇒ `avx512bw`; `avx512fp16` ⇒
   `avx512bw` + `avx512vl` + `avx512dq`; `avx512vpopcntdq` ⇒ `avx512f`); every AArch64 extra
-  (`fp16`, `dotprod`, `bf16`, `sve`, `sve2`) ⇒ `neon`; `sve` ⇒ `fp16`.
+  (`fp16`, `dotprod`, `bf16`, `sve`, `sve2`, `pmull`) ⇒ `neon`; `sve` ⇒ `fp16`; `pclmul` ⇒ `sse42`.
 - **Groups** (x86-64): `v3` = `avx2` + `fma` + `bmi2` + `f16c`; `v4` = `v3` + `avx512f` +
   `avx512bw` + `avx512vl` + `avx512dq` + `avx512cd`. A group name is accepted wherever source
   code names a feature (`needs(..)`, fn types, `dispatch` arms, `a + b` arms) and stands for the
@@ -47,6 +47,9 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
     from a register, per-lane shift counts, gathers, integer masked moves).
   - `fma`, `bmi2`, `f16c`: their instructions; without them the baseline sequence (software
     `fma`). `bmi2` also covers BMI1 and LZCNT (`tzcnt`, `lzcnt` for scalar `ctz`, `clz`).
+  - `pclmul`: `pclmulqdq` (VEX-encoded with `avx`) for scalar `clmul` / `clmul_hi`. Without it
+    (and on AArch64 without `pmull`, on wasm32 and the GPU) lowering emits the portable sequence
+    of "Carry-less multiply" below instead of the op, so no back end sees it.
 - A function never contains an instruction outside F. An op with no lowering under F (a 256-bit
   integer op with `avx` alone) is a code generation error, never another instruction. Which cell
   of the generated table describes a function: "Lowering class of a function" below.
@@ -210,6 +213,29 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
   of 2^j·B elements (one j for all pieces) and combining the pieces' sums by the block tree is
   legal; any other cut (inside a block, or between nodes the tree does not have, e.g. 8 blocks
   as 0..2 and 3..7) is not.
+- `tbl.lookup16(idx)` (8-bit int lanes, a multiple of 16 of them, `idx` of `tbl`'s type; `pshufb`
+  semantics): lane j of the result is 0 when bit 7 of `idx[j]` is set, else
+  `tbl[b + (idx[j] & 15)]` with b = j - j % 16, the first lane of j's 16-byte block. x86-64 emits
+  one `pshufb` / `vpshufb`; AArch64 and wasm32 first keep bit 7 and the low four bits of each
+  index (`and` with 0x8f: a table index ≥ 16 reads 0 there), then one `tbl` / `swizzle` per 16
+  bytes.
+- `v.extract::<K>()`: lane K of `v` as a scalar of the lane type (f16 / bf16 lanes: none), K one
+  int literal, unsuffixed or with an unsigned suffix (else E0201 case `lane-index`), in 0..N
+  (else E0608).
+- Scalar `a.clmul(b)` / `a.clmul_hi(b)` on `u8 u16 u32 u64` (`usize`: none): the low / high W
+  bits of the carry-less product of the two W-bit values (W the width; for W ≤ 32 the product
+  fits 64 bits, the low half is its low W bits, the high half the bits W.. up). Not gated by
+  `emulate` / `strict`. **Carry-less multiply** lowering, decided once per fn from its features:
+  with `pclmul` (x86-64) or `pmull` (AArch64) the IR ops `clmul` / `clmul_hi` on `u64` (one
+  `pclmulqdq` / `pmull` with GPR moves); otherwise, and on every other target, the portable
+  sequence: a narrower W is zero-extended to 64 bits and its product truncated or shifted; the
+  low 64 bits of x·y are, with the masks m_k = 0x1111_1111_1111_1111 << k and x_k = x & m_k,
+  y_k = y & m_k, z_k = XOR of (x_i *% y_j) over i + j ≡ k (mod 4), result OR of (z_k & m_k) (each
+  wrapping product has at most 15 terms per kept bit below bit 60, so no carry reaches the next
+  kept bit); with the 32-bit halves x = x1·2^32 ⊕ x0 (likewise y), whose products have degree at
+  most 62 and so are exact in that low half, the high 64 bits are
+  `low(x1, y1) ^ ((low(x1, y0) ^ low(x0, y1)) >> 32)` (no `reverse_bits`, which GPU kernels
+  lack).
 - Integer vector arithmetic needs a mode (`+%`, `+|`, `checked_add`). Plain `+ - *` is E0604.
 - Shifts: per-lane amounts ≥ bits trap (`<<`, `>>`) or are masked (`<<%`), as for scalars.
   A constant out-of-range amount is E0205.
@@ -307,6 +333,8 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
 | prefix scan add | `v.scan_add()`, `v.scan_add_wrap()` (int) | N i64/u64, M | M | M | N i64/u64, M | N i64/u64, M |
 | permute (const indices) | `v.permute::<[i0, …]>()` | N | M 8/16, N | M 8, N | N | N |
 | table lookup bytes (out-of-range → 0) | `tbl.lookup(idx)` | N (16 B) | M | N (+avx512vbmi), M | N | N |
+| in-block table lookup bytes | `tbl.lookup16(idx)` | N | N | N | N | N |
+| lane extract (constant lane) | `v.extract::<K>()` | N | N 64/float, M | N 64/float, M | N | N |
 | popcount | `v.popcount()` | M | M | N 32/64 (+avx512vpopcntdq), N 8/16 (+avx512bitalg), else M | N 8/16, M | N |
 | rotate (per-lane counts) | `v.rotl(n)`, `v.rotr(n)` | M | M | M | M | M |
 | byte swap | `v.bswap()` | N | N | N 8, M | N | N |

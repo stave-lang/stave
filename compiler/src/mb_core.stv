@@ -158,6 +158,10 @@ fn cast_chain_info(x: &mb.In, base: usize, it: u32, n: usize, ty: u32) -> (bool,
     return (true, first_ptr, any_mut);
 }
 
+fn is_no_operand(k: u8) -> bool {
+    return k == K_CMP_OP || k == node_kinds.KIND_RANGE_OPEN;
+}
+
 impl mb.Builder {
     pub fn core_frame(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize, op: u8) {
         if op == mb.F_EXPR {
@@ -846,7 +850,8 @@ impl mb.Builder {
             let k = self.f_a.as_slice()[top] + 1;
             self.f_a.as_mut_slice()[top] = k;
         }
-        while i < ks.len() && consteval.kind(x.tree, self.base + ks[i] as usize) == K_CMP_OP {
+        // operator and open-end (`a..`) children hold no operand
+        while i < ks.len() && is_no_operand(consteval.kind(x.tree, self.base + ks[i] as usize)) {
             i = i + 1;
         }
         if i < ks.len() {

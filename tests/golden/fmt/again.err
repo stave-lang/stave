@@ -191,6 +191,27 @@ tests/conformance/syntax/parse_neg_fn_type_from.stv:4:37: error[E0004]: unexpect
 tests/conformance/syntax/parse_neg_fn_type_from.stv:7:29: error[E0004]: unexpected from, expected one of: ;, =
   tests/conformance/syntax/parse_neg_fn_type_from.stv:7:29: unexpected from
   fix: write one of ;, = here, or remove from
+tests/conformance/syntax/parse_neg_open_range.stv:6:15: error[E0031]: a range with no end is only a sub-slice index
+  tests/conformance/syntax/parse_neg_open_range.stv:6:15: `..` with no end
+  fix: write the end (`a..n`), or index a slice with it: `&xs[a..]`
+tests/conformance/syntax/parse_neg_open_range.stv:10:14: error[E0031]: a range with no end is only a sub-slice index
+  tests/conformance/syntax/parse_neg_open_range.stv:10:14: `..` with no end
+  fix: write the end (`a..n`), or index a slice with it: `&xs[a..]`
+tests/conformance/syntax/parse_neg_open_range.stv:14:17: error[E0031]: a range with no end is only a sub-slice index
+  tests/conformance/syntax/parse_neg_open_range.stv:14:17: `..` with no end
+  fix: write the end (`a..n`), or index a slice with it: `&xs[a..]`
+tests/conformance/syntax/parse_neg_open_range.stv:18:15: error[E0031]: a range with no end is only a sub-slice index
+  tests/conformance/syntax/parse_neg_open_range.stv:18:15: `..` with no end
+  fix: write the end (`a..n`), or index a slice with it: `&xs[a..]`
+tests/conformance/syntax/parse_neg_open_range.stv:22:11: error[E0031]: a range with no end is only a sub-slice index
+  tests/conformance/syntax/parse_neg_open_range.stv:22:11: `..` with no end
+  fix: write the end (`a..n`), or index a slice with it: `&xs[a..]`
+tests/conformance/syntax/parse_neg_open_range.stv:26:15: error[E0004]: unexpected .., expected one of: !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~
+  tests/conformance/syntax/parse_neg_open_range.stv:26:15: unexpected ..
+  fix: write one of !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~ here, or remove ..
+tests/conformance/syntax/parse_neg_open_range.stv:30:19: error[E0004]: unexpected ], expected one of: !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, self, true, unsafe, ~
+  tests/conformance/syntax/parse_neg_open_range.stv:30:19: unexpected ]
+  fix: write one of !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, self, true, unsafe, ~ here, or remove ]
 tests/conformance/syntax/parse_neg_rec_without.stv:5:5: error[E0004]: unexpected rec, expected one of: fn
   tests/conformance/syntax/parse_neg_rec_without.stv:5:5: unexpected rec
   fix: write one of fn here, or remove rec
@@ -291,6 +312,12 @@ tests/conformance/syntax/parse_neg_ret_fn_clause.stv:25:25: error[E0030]: `needs
   edit tests/conformance/syntax/parse_neg_ret_fn_clause.stv:25:36 (0 bytes): ")"
 tests/conformance/syntax/parse_neg_unsafe.stv:3:5: error[E0013]: `unsafe` needs an obligation string
   tests/conformance/syntax/parse_neg_unsafe.stv:3:5: `unsafe` without `("...")`
+  fix: state why the code is sound: write `unsafe("<obligation>")` before the block, expression, or item
+tests/conformance/syntax/parse_neg_unsafe_dispatch.stv:8:1: error[E0013]: `unsafe` has an empty obligation string
+  tests/conformance/syntax/parse_neg_unsafe_dispatch.stv:8:1: empty obligation
+  fix: state why the code is sound in the string: `unsafe("<obligation>")`
+tests/conformance/syntax/parse_neg_unsafe_dispatch.stv:12:1: error[E0013]: `unsafe` needs an obligation string
+  tests/conformance/syntax/parse_neg_unsafe_dispatch.stv:12:1: `unsafe` without `("...")`
   fix: state why the code is sound: write `unsafe("<obligation>")` before the block, expression, or item
 tests/conformance/syntax/recover_dot_brace.stv:6:14: error[E0016]: .{ is never closed
   tests/conformance/syntax/recover_dot_brace.stv:6:14: .{ opened here, still open at end of file

@@ -88,8 +88,8 @@ case "$step" in
   # stage1's dumps of tests/conformance/dumps cases against the golden files, byte for byte; the
   # refusals it may have are listed in tools/ci-step/stage1-dump-goldens-known.txt (capped).
   stage1-dump-goldens) sh tools/ci-step/stage1-dump-goldens.sh ;;
-  # stage1 `explain` against stage0's on every registry code (text and --json), unregistered codes,
-  # and the command-line errors and flags.
+  # `stave explain` on every registry code (text and --json), unregistered codes, and the
+  # command-line errors and flags: contract invariants, then tests/golden/explain.
   stage1-explain-gate) sh tools/ci-step/stage1-explain-gate.sh ;;
   # The file-based guards of tests/borrowcheck, the LANG.md blocks, the effects, loops, and dup
   # goldens, the diagnostic JSON schema, and syntax limits (`stage1-guards SECTION...`).

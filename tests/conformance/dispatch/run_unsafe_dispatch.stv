@@ -1,0 +1,41 @@
+//~ STDOUT run_unsafe_dispatch.stdout
+// An `unsafe("..") dispatch fn` states the caller's obligation like an `unsafe` fn: its arms are
+// `unsafe` fns of its signature, and each call of it needs `unsafe` and states the obligation for
+// the arm it runs. The call runs the arm the CPU's features pick, as a safe dispatch does. The
+// output does not depend on the CPU.
+import std.cpu;
+import std.io;
+
+unsafe("p is valid for reads") fn first_v3(p: *const u8) -> u32 needs(avx2) {
+    return unsafe("the caller's obligation") *p as u32 + 300;
+}
+
+unsafe("p is valid for reads") fn first_base(p: *const u8) -> u32 {
+    return unsafe("the caller's obligation") *p as u32;
+}
+
+pub unsafe("p is valid for reads") dispatch fn first(p: *const u8) -> u32 {
+    avx2 => first_v3,
+    _ => first_base,
+}
+
+fn arm_name(off: u32) -> &str {
+    return if off == 300 then "first_v3" else "first_base";
+}
+
+fn main() -> i32 {
+    let x: u8 = 7;
+    let v = unsafe("p points at x") first(&x as *const u8);
+    // the offset of the arm `first` must take on this CPU
+    let want: u32 = if cpu.features() & cpu.AVX2 != 0 then 300 else 0;
+    let ran = v - v % 300;
+    let r = v % 300;
+    if ran == want {
+        io.print(f"first {r}: the arm the CPU picks ran\n");
+    } else {
+        let a = arm_name(ran);
+        let b = arm_name(want);
+        io.print(f"first {r}: arm {a} ran, {b} expected\n");
+    }
+    return 0;
+}

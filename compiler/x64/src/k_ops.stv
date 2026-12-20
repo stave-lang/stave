@@ -195,6 +195,9 @@ impl cg.Cg {
         if op == tk.IR_T_VEC_DOT_LOOKUP {
             return self.k_lookup(self.karg(op, a, 0)?, self.karg(op, a, 1)?, rt, rv);
         }
+        if op == tk.IR_T_VEC_DOT_LOOKUP16 {
+            return self.k_lookup16(self.karg(op, a, 0)?, self.karg(op, a, 1)?, rt, rv);
+        }
         if op == tk.IR_T_VEC_DOT_COMPRESS || op == tk.IR_T_VEC_DOT_EXPAND {
             return self.k_compress(op == tk.IR_T_VEC_DOT_EXPAND, self.karg(op, a, 0)?, self.karg(op, a, 1)?, rt, rv);
         }
@@ -865,6 +868,16 @@ impl cg.Cg {
         self.kb(evex.EOp.Pshufb, sz, t, t, evex.ERm.M(mo))?;
         self.kb(evex.EOp.Porq, sz, r, r, k.rx(t))?;
         return self.vput(rv, r, to.size);
+    }
+
+    // `vec.lookup16`: one `vpshufb` of the table by the indices, per 16-byte block.
+    fn k_lookup16(&mut self, tbl: cg.Opnd, idx: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let sz = self.vshape(rt)?.size;
+        let t = self.vread(tbl, sz)?;
+        let i = self.vread(idx, sz)?;
+        let r = self.alloc_x()?;
+        self.kb(evex.EOp.Pshufb, sz, r, t, k.rx(i))?;
+        return self.vput(rv, r, sz);
     }
 
     // Lane j = tbl[idx[j]], zero for an index outside the table (a negative one too). Index

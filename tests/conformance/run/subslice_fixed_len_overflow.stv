@@ -1,0 +1,19 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Overflow at subslice_fixed_len_overflow.stv:9:22 in main.win (thread 0)"
+// `&xs[a..a + K]` with a trapping `+`: `a + K` past the largest `usize` traps `Overflow` at the
+// `+`, before the sub-slice test.
+import std.io;
+
+fn win(xs: &[u8], a: usize) -> usize {
+    let k: usize = 0;
+    let w = &xs[a..a + 4];
+    return w.len() + k;
+}
+
+fn main() -> i32 {
+    let b: [u8; 8] = [0; 8];
+    let m: usize = 0;
+    let bad = win(&b, m -% 1);
+    io.print(f"not reached {bad}\n");
+    return 0;
+}

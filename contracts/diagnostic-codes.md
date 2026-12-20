@@ -70,6 +70,7 @@ that error arose (a field whose reported error took the layout of a type the con
 | E0028 | `dyn Trait` / `impl Trait` in a type position: use a generic `<T: Trait>` or a fn type. Parse rule 13 |
 | E0029 | block comment: the token `/*` is a lexical error through the first `*/` on its line or the end of the line (newlines stay lexer restart points; `a/*p` must be written `a / *p`); write `//` |
 | E0030 | a type after `->` ends in a fn type's `needs(..)` / `without(..)` outside parentheses (grammar D5): ambiguous to a reader. Write `-> (fn() without(io))` for the returned fn type's clause, `-> (fn()) without(io)` for the fn's own. The item is dropped (contracts/parse-errors.md "Returned fn type clause") |
+| E0031 | a range with no end (`a..`) anywhere but the index of a sub-slice (`&xs[a..]`): write both ends. At the first such `..` of the item; the item is dropped (contracts/parse-errors.md "Open range") |
 | E0101 | unresolved name. Case `unimported`: a path step after the built-in type `vec` that names a `pub` item of `std.vec`, in a module that may import it (`vec.Vec<u8>` without `import std.vec;`); the fix names the import, and nothing else is reported for the path |
 | E0102 | import cycle. One per strongly connected component; the cycle is listed starting at its lexicographically smallest module path, following import order |
 | E0103 | unqualified enum variant in a pattern or expression |
@@ -135,14 +136,14 @@ that error arose (a field whose reported error took the layout of a type the con
 | E0605 | mask width or count does not match the vector (use `m.rewiden::<W>()`) |
 | E0606 | aligned load or store on a slice whose type lacks that alignment (use `align_to`); case `power`: the A of a written `[T align A]` or of `align_to::<A>` is not a power of two; case `max`: that A is a power of two above 2^20 (1048576) |
 | E0607 | vector integer division by a non-constant: `a / b`, or `a.div_const(k)` with `k` not a const-expr (use `div_lanes`). Case `zero`: `a.div_const(k)` with `k` = 0 |
-| E0608 | permute or table index out of range at compile time |
+| E0608 | permute, table, or `extract` lane index out of range at compile time |
 | E0609 | generic vector spelling `vec<T, N>` / `mask<W, N>` with no generic argument. Write `f32x8` / `mask32x8`. Case `lanes`: N or W is not a literal lane count (2..64, a power of two) or mask width (8, 16, 32, 64), e.g. a const param. Case `generic-lane`: T is a generic param (a generic lane type is planned). Case `lane-type`: T is no lane type (`bool`, `usize`, `char`, a struct, ..), so no `TxN` spelling exists |
 | E0700 | operation unavailable (class U) for the function's features (the target baseline plus its `needs`), outside `emulate { }`. Case `needs`: in a function with `needs(..)` |
 | E0701 | class M or U operation inside `strict { }` |
 | E0702 | vector type wider than the target's register; in a fn body, a value (written or inferred type) holding a vector wider than the registers of the fn's `needs` plus the target baseline. Case `inherited`: a generic instance (or a drop) holds such a vector for a type argument, and no feature of the target holds it |
 | E0703 | vector in the signature of a fn, fn type, or closure whose `needs` (plus the target baseline) do not cover its width (`extern "C"` signatures: E0804) |
 | E0704 | callee needs features neither the caller nor the target baseline has. Case `inherited`: a generic instance needs them for a type argument (a vector it holds by value), and a non-generic fn calls it, drops it, or makes a fn value of it. Case `drops`: the same, where the instance only drops a vector through a container. Case `value`: the callee is a fn value whose type has `needs(..)` |
-| E0705 | dispatch arm signature differs from the dispatch signature, or the arm target is not a fn with a body. Case `dispatch`: the target is a `dispatch fn`. Case `known`: the target is a fn the compiler knows by path, whose calls it checks by that path |
+| E0705 | dispatch arm signature differs from the dispatch signature, or the arm target is not a fn with a body. Case `dispatch`: the target is a `dispatch fn`. Case `known`: the target is a fn the compiler knows by path, whose calls it checks by that path. Case `no-body`: the target is a fn without a body (an extern import, a trait method). Case `unsafe`: the target is an `unsafe` fn and the dispatch is not, or the reverse (a call of an `unsafe` dispatch states the obligation of the arm it runs) |
 | E0706 | dispatch without a final `_` arm (the grammar requires it: a syntax error comes first), or a `_` target needing extra features |
 | E0707 | fn value coercion would drop features not proven where it happens (by the `needs` of the enclosing fn or the target baseline) |
 | E0708 | unknown feature name, or a feature not owned by any arch (`cuda` is owned by x86-64, AArch64, and `gpu-sm86`) |

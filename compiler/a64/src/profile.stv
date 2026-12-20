@@ -22,9 +22,10 @@ pub const F_BF16: usize = 20;
 pub const F_SVE: usize = 21;
 pub const F_SVE2: usize = 22;
 pub const F_CUDA: usize = 23;
+pub const F_PMULL: usize = 26;
 
-// Mask of all AArch64-owned features (bits 17..=22).
-pub const A64_FEAT_MASK: u64 = 0x7e_0000;
+// Mask of all AArch64-owned features (bits 17..=22 and 26).
+pub const A64_FEAT_MASK: u64 = 0x47e_0000;
 
 // Feature bit masks matching `runtime/cpu.stv` and `ir.features`.
 pub const MASK_NEON: u64 = 1u64 << 17;
@@ -34,18 +35,20 @@ pub const MASK_BF16: u64 = 1u64 << 20;
 pub const MASK_SVE: u64 = 1u64 << 21;
 pub const MASK_SVE2: u64 = 1u64 << 22;
 pub const MASK_CUDA: u64 = 1u64 << 23;
-pub const MASK_A64_ALL: u64 = MASK_NEON | MASK_FP16 | MASK_DOTPROD | MASK_BF16 | MASK_SVE | MASK_SVE2;
+pub const MASK_PMULL: u64 = 1u64 << 26;
+pub const MASK_A64_ALL: u64 = MASK_NEON | MASK_FP16 | MASK_DOTPROD | MASK_BF16 | MASK_SVE | MASK_SVE2 | MASK_PMULL;
 
 // Bit 63 in `runtime.cpu.WORD`: set when `STAVE_DISPATCH_TRACE` is enabled.
 pub const TRACE_BIT: u64 = 1u64 << 63;
 
-// Downward implication closures for AArch64 features (`runtime/cpu.stv` CLOSURE[17..=22]).
+// Downward implication closures for AArch64 features (`runtime/cpu.stv` CLOSURE[17..=22], [26]).
 pub const CLOSURE_NEON: u64 = MASK_NEON;
 pub const CLOSURE_FP16: u64 = MASK_NEON | MASK_FP16;
 pub const CLOSURE_DOTPROD: u64 = MASK_NEON | MASK_DOTPROD;
 pub const CLOSURE_BF16: u64 = MASK_NEON | MASK_BF16;
 pub const CLOSURE_SVE: u64 = MASK_NEON | MASK_FP16 | MASK_SVE;
 pub const CLOSURE_SVE2: u64 = MASK_NEON | MASK_FP16 | MASK_SVE | MASK_SVE2;
+pub const CLOSURE_PMULL: u64 = MASK_NEON | MASK_PMULL;
 
 // Baseline vector / frame limits.
 pub const MAX_VEC_BITS: u32 = 128;
@@ -174,6 +177,7 @@ pub struct Feats {
     pub bf16: bool,
     pub sve: bool,
     pub sve2: bool,
+    pub pmull: bool,
 }
 
 impl Copy for Feats {}
@@ -195,6 +199,7 @@ impl Feats {
             bf16: has_bit(closed, F_BF16),
             sve: has_bit(closed, F_SVE),
             sve2: has_bit(closed, F_SVE2),
+            pmull: has_bit(closed, F_PMULL),
         };
     }
 

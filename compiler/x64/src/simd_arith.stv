@@ -92,8 +92,8 @@ impl cg.Cg {
             o = ps_pd(p, vex_ops.VBin.Minps, vex_ops.VBin.Minpd);
         }
         let s = self.vsrc(b, sh)?;
-        let x = self.vget(a, sh.size)?;
-        self.vb_rm(o, sh.wide(), x, s)?;
+        let (x, xa) = self.vget3(a, sh.size)?;
+        self.vb3_rm(o, sh.wide(), x, xa, s)?;
         return self.vput(rv, x, sh.size);
     }
 
@@ -366,7 +366,7 @@ impl cg.Cg {
             return self.vput(rv, x, sh.size);
         }
         let s = self.vsrc(b, sh)?;
-        let x = self.vget(a, sh.size)?;
+        let (x, xa) = self.vget3(a, sh.size)?;
         let mut o = vex_ops.VBin.Pxor;
         if op == tk.IR_T_VEC_DOT_ADD_DOT_WRAP {
             o = simd.by_w(sh.w, simd.PADD);
@@ -377,7 +377,7 @@ impl cg.Cg {
         } else if op == tk.IR_T_VEC_DOT_OR || op == tk.IR_T_MASK_DOT_OR {
             o = vex_ops.VBin.Por;
         }
-        self.vb_rm(o, wide, x, s)?;
+        self.vb3_rm(o, wide, x, xa, s)?;
         return self.vput(rv, x, sh.size);
     }
 
@@ -1200,7 +1200,8 @@ impl cg.Cg {
         let l = if swap then b else a;
         let r = if swap then a else b;
         let s = self.vread(r, sh.size)?;
-        let x = self.vget(l, sh.size)?;
+        let eq = sh.int().is_some() && (op == tk.IR_T_VEC_DOT_EQ || op == tk.IR_T_VEC_DOT_NE);
+        let (x, xa) = if eq then self.vget3(l, sh.size)? else (self.vget(l, sh.size)?, cg.xs0());
         match sh.int() {
             Option.None => {
                 let p = self.vprec(sh)?;
@@ -1217,8 +1218,8 @@ impl cg.Cg {
                 self.vbi(cmp, wide, x, s, pred)?;
             }
             Option.Some(t) => {
-                if op == tk.IR_T_VEC_DOT_EQ || op == tk.IR_T_VEC_DOT_NE {
-                    self.vb(simd.by_w(sh.w, simd.PCMPEQ), wide, x, s)?;
+                if eq {
+                    self.vb3_rm(simd.by_w(sh.w, simd.PCMPEQ), wide, x, xa, simd.VSrc.R(s))?;
                 } else {
                     self.vcmp_gt(sh.w, t.signed, wide, x, s)?;
                 }
