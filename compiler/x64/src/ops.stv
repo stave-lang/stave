@@ -73,6 +73,12 @@ fn const_elem(k: Option<arith.I128>, len: u64) -> Option<u64> {
     }
 }
 
+// The int ops whose operands may be swapped: CF and OF of `add`, and the product and OF of
+// `imul`, do not depend on the order, nor do the saturated results.
+fn commutes(op: u16) -> bool {
+    return op == tk.IR_T_KW_ADD || op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_ADD_DOT_SAT || op == tk.IR_T_KW_MUL || op == tk.IR_T_MUL_DOT_WRAP || op == tk.IR_T_MUL_DOT_SAT || op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR;
+}
+
 fn bin_alu(op: u16) -> Result<inst.AluOp, cg.Fault> {
     if op == tk.IR_T_KW_ADD || op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_ADD_DOT_SAT { return Result.Ok(inst.AluOp.Add); }
     if op == tk.IR_T_KW_SUB || op == tk.IR_T_SUB_DOT_WRAP || op == tk.IR_T_SUB_DOT_SAT { return Result.Ok(inst.AluOp.Sub); }
@@ -703,12 +709,27 @@ impl cg.Cg {
     // ---- integer arithmetic
 
     // `add sub mul` and their wrapping and saturating forms, `and or xor`, on ints of type t.
-    pub fn int_bin(&mut self, op: u16, t: arith.IntTy, a: cg.Opnd, b: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+    pub fn int_bin(&mut self, op: u16, t: arith.IntTy, a0: cg.Opnd, b0: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        let mut a = a0;
+        let mut b = b0;
+        if commutes(op) && self.swap_operands(a0, b0) {
+            a = b0;
+            b = a0;
+        }
         if t.bits == 64 && !t.signed && (op == tk.IR_T_KW_MUL || op == tk.IR_T_MUL_DOT_SAT) {
+            if op == tk.IR_T_KW_MUL {
+                match self.int_const(b) {
+                    Option.Some(c) => {
+                        if c.lo < 0x8000_0000 || (c.lo & (c.lo - 1)) == 0 { return self.mul_u64_const(c.lo, a, v); }
+                    }
+                    Option.None => {}
+                }
+            }
             return self.mul_u64(op, a, b, v);
         }
         let sat64 = t.bits == 64 && (op == tk.IR_T_ADD_DOT_SAT || op == tk.IR_T_SUB_DOT_SAT || op == tk.IR_T_MUL_DOT_SAT);
         let bo = self.read_gi(b)?;
+        if !sat64 && self.int_bin_fresh(op, t, a, bo, v)? { return Result.Ok(()); }
         let r = if sat64 then self.new_g(a)? else self.take_g(a)?;
         // a 32-bit instruction zero-extends its result: the `u32` value is normalized
         let zx32 = t.bits == 32 && !t.signed;
@@ -789,6 +810,161 @@ impl cg.Cg {
         return self.bind_g(v, r);
     }
 
+    // Whether `a op b` of a commutative op runs as `b op a`: a constant goes second, and a value
+    // whose register the op may take becomes the destination.
+    fn swap_operands(&self, a: cg.Opnd, b: cg.Opnd) -> bool {
+        if b.kind == model.O_CONST { return false; }
+        if a.kind == model.O_CONST { return true; }
+        return !self.in_own_reg(a) && self.in_own_reg(b);
+    }
+
+    // o is a value in a register `take_g` hands over without a copy: its last use, or a value
+    // in the register the result is to own (the copy into it is no move).
+    fn in_own_reg(&self, o: cg.Opnd) -> bool {
+        if o.kind != model.O_VALUE { return false; }
+        match self.vreg_g(o.id) {
+            Option.Some(g) => {
+                if self.takeable(o.id) { return true; }
+                match self.hint {
+                    Option.Some(h) => {
+                        match h {
+                            cg.R.G(x) => { return x.num() == g.num() && !self.locked(h); }
+                            _ => { return false; }
+                        }
+                    }
+                    Option.None => { return false; }
+                }
+            }
+            Option.None => { return false; }
+        }
+    }
+
+    // The forms of `int_bin` that write their result to a register other than a's, so a stays
+    // where it is: `lea` for wrapping adds and subtracts of an immediate and wrapping adds of
+    // two registers when a's register is not free, `lea` or `shl` for a wrapping multiply by 3,
+    // 5, 9 or a power of two, and the three-operand `imul` for a multiply by an immediate (it
+    // sets OF as the two-operand form does). False when none applies.
+    fn int_bin_fresh(&mut self, op: u16, t: arith.IntTy, a: cg.Opnd, bo: cg.GI, v: u32) -> Result<bool, cg.Fault> {
+        let zx32 = t.bits == 32 && !t.signed;
+        let s = if zx32 then asm.Size.D else asm.Size.Q;
+        let own = self.in_own_reg(a);
+        let mut k: i64 = 0;
+        let mut is_imm = false;
+        match bo {
+            cg.GI.I(i) => {
+                k = i as i64;
+                is_imm = true;
+            }
+            cg.GI.R(_) => {}
+        }
+        if op == tk.IR_T_MUL_DOT_WRAP && is_imm && (k == 3 || k == 5 || k == 9) {
+            let ar = if own then self.take_g(a)? else self.read_g(a)?;
+            let r = if own then ar else self.alloc_g()?;
+            let sc = if k == 3 then asm.Scale.S2 else if k == 5 then asm.Scale.S4 else asm.Scale.S8;
+            cg.ck(self.a.lea(s, r, asm.Mem.index(ar, ar, sc, 0)))?;
+            if !zx32 { self.norm(r, t)?; }
+            self.bind_g(v, r)?;
+            return Result.Ok(true);
+        }
+        if op == tk.IR_T_MUL_DOT_WRAP && is_imm && k > 1 && (k & (k - 1)) == 0 {
+            let r = self.take_g(a)?;
+            cg.ck(self.a.shift_ri(inst.ShiftOp.Shl, s, asm.Rm.R(r), k.ctz() as% u8))?;
+            if !zx32 { self.norm(r, t)?; }
+            self.bind_g(v, r)?;
+            return Result.Ok(true);
+        }
+        if own { return Result.Ok(false); }
+        if op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_SUB_DOT_WRAP {
+            let mut m = asm.Mem.base(asm.RAX, 0);
+            if is_imm {
+                let disp = if op == tk.IR_T_ADD_DOT_WRAP then k else 0 - k;
+                if !fits_i32(disp) { return Result.Ok(false); }
+                let ar = self.read_g(a)?;
+                m = asm.Mem.base(ar, disp as% i32);
+            } else {
+                if op == tk.IR_T_SUB_DOT_WRAP { return Result.Ok(false); }
+                let mut x = asm.RAX;
+                match bo {
+                    cg.GI.R(g) => { x = g; }
+                    cg.GI.I(_) => {}
+                }
+                let ar = self.read_g(a)?;
+                m = asm.Mem.index(ar, x, asm.Scale.S1, 0);
+            }
+            let r = self.alloc_g()?;
+            cg.ck(self.a.lea(s, r, m))?;
+            if !zx32 { self.norm(r, t)?; }
+            self.bind_g(v, r)?;
+            return Result.Ok(true);
+        }
+        if !is_imm { return Result.Ok(false); }
+        if op == tk.IR_T_MUL_DOT_WRAP {
+            let ar = self.read_g(a)?;
+            let r = self.alloc_g()?;
+            cg.ck(self.a.imul_rri(s, r, asm.Rm.R(ar), k))?;
+            if !zx32 { self.norm(r, t)?; }
+            self.bind_g(v, r)?;
+            return Result.Ok(true);
+        }
+        if op == tk.IR_T_KW_MUL {
+            let ar = self.read_g(a)?;
+            let r = self.alloc_g()?;
+            if t.signed && t.bits >= 32 {
+                cg.ck(self.a.imul_rri(if t.bits == 64 then asm.Size.Q else asm.Size.D, r, asm.Rm.R(ar), k))?;
+                self.jtrap(asm.Cond.O, cg.PK_OVERFLOW)?;
+                self.norm(r, t)?;
+            } else {
+                // |a|, |b| < 2^32: the 64-bit product is exact (as unsigned for u32)
+                cg.ck(self.a.imul_rri(asm.Size.Q, r, asm.Rm.R(ar), k))?;
+                self.fits_check(r, t)?;
+            }
+            self.bind_g(v, r)?;
+            return Result.Ok(true);
+        }
+        return Result.Ok(false);
+    }
+
+    // Trapping `u64` `mul` by the constant c (below 2^31, or a power of two): the overflow test
+    // compares a with the largest factor that does not overflow, or tests the bits a shift
+    // drops, before the product.
+    fn mul_u64_const(&mut self, c: u64, a: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        if c == 0 {
+            let r = self.alloc_g()?;
+            self.a.alu_rr(inst.AluOp.Xor, asm.Size.D, r, r);
+            return self.bind_g(v, r);
+        }
+        let w = asm.Size.Q;
+        if (c & (c - 1)) != 0 && !self.in_own_reg(a) {
+            let ar = self.read_g(a)?;
+            let r = self.alloc_g()?;
+            cg.ck(self.a.mov_ri(w, cg.S0, (0xffff_ffff_ffff_ffffu64 / c) as% i64))?;
+            self.a.alu_rr(inst.AluOp.Cmp, w, ar, cg.S0);
+            self.jtrap(asm.Cond.A, cg.PK_OVERFLOW)?;
+            cg.ck(self.a.imul_rri(w, r, asm.Rm.R(ar), c as% i64))?;
+            return self.bind_g(v, r);
+        }
+        let r = self.take_g(a)?;
+        if c == 1 { return self.bind_g(v, r); }
+        if (c & (c - 1)) == 0 {
+            let k = c.ctz() as% u8;
+            if k == 1 {
+                self.a.alu_rr(inst.AluOp.Add, w, r, r);
+                self.jtrap(asm.Cond.B, cg.PK_OVERFLOW)?;
+            } else {
+                self.a.mov_rr(w, cg.S0, r);
+                cg.ck(self.a.shift_ri(inst.ShiftOp.Shr, w, asm.Rm.R(cg.S0), 64 - k))?;
+                self.jtrap(asm.Cond.Ne, cg.PK_OVERFLOW)?;
+                cg.ck(self.a.shift_ri(inst.ShiftOp.Shl, w, asm.Rm.R(r), k))?;
+            }
+            return self.bind_g(v, r);
+        }
+        cg.ck(self.a.mov_ri(w, cg.S0, (0xffff_ffff_ffff_ffffu64 / c) as% i64))?;
+        self.a.alu_rr(inst.AluOp.Cmp, w, r, cg.S0);
+        self.jtrap(asm.Cond.A, cg.PK_OVERFLOW)?;
+        cg.ck(self.a.imul_rri(w, r, asm.Rm.R(r), c as% i64))?;
+        return self.bind_g(v, r);
+    }
+
     // `u64` `mul` / `mul.sat` through `rdx:rax`.
     fn mul_u64(&mut self, op: u16, a: cg.Opnd, b: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
         self.reserve_g(asm.RAX)?;
@@ -807,7 +983,13 @@ impl cg.Cg {
 
     // `checked_add checked_sub checked_mul` of a and b into the `Option` value v of type rt: the
     // operation and overflow test of the trapping op, whose jump goes to the `None` store.
-    pub fn checked_arith(&mut self, op: u16, a: cg.Opnd, b: cg.Opnd, rt: u32, v: u32) -> Result<(), cg.Fault> {
+    pub fn checked_arith(&mut self, op: u16, a0: cg.Opnd, b0: cg.Opnd, rt: u32, v: u32) -> Result<(), cg.Fault> {
+        let mut a = a0;
+        let mut b = b0;
+        if op != tk.IR_T_KW_CHECKED_SUB && self.swap_operands(a0, b0) {
+            a = b0;
+            b = a0;
+        }
         let (none, some, pty) = self.option_shape(rt)?;
         let mut t = arith.IntTy.new(64, false);
         let mut is_int = false;

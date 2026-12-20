@@ -532,9 +532,10 @@ test fn intrinsics_bytes_relocs_and_release_stack() {
     debug.assert(has_bytes(c9.code.code.as_slice(), &spill_rcx_prefix), "syscall evicts live RCX before syscall");
 
     let c10 = compile_ok(&ld, 10, false);
-    // Dirty caller-saved %3 in R8 is spilled (`4c 89 45 <disp8>`) before `push rbx; mov rbx, rsp`
-    let spill_r8_prefix: [u8; 3] = [0x4c, 0x89, 0x45];
-    debug.assert(has_bytes(c10.code.code.as_slice(), &spill_r8_prefix), "call_on_stack spills dirty caller-saved register");
+    // Dirty caller-saved %3 in RSI (the sum takes %1's register) is spilled (`48 89 75 <disp8>`)
+    // before `push rbx; mov rbx, rsp`
+    let spill_rsi_prefix: [u8; 3] = [0x48, 0x89, 0x75];
+    debug.assert(has_bytes(c10.code.code.as_slice(), &spill_rsi_prefix), "call_on_stack spills dirty caller-saved register");
 
     // Verify dirty-YMM release delegation in thread_clone (`vzeroupper`) and call_on_stack (`vclean`)
     let rel_lines = [
