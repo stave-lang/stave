@@ -2,7 +2,8 @@
 //~ EXIT 0
 // `reserve`, `extend_from_slice` and `push` keep the buffer while the spare room covers the
 // request and grow it (keeping the elements) only past it; `with_capacity(0)` allocates nothing
-// and a zero-sized element type never does.
+// and a zero-sized element type never does. A growth into a small block takes its whole size
+// class (16 bytes for 12 bytes of u8 or one [u8; 3]), and `with_capacity` asks for the exact count.
 import std.io;
 import std.mem;
 import std.vec;
@@ -49,5 +50,18 @@ fn main() -> i32 {
     let zc = z.capacity() == 0xFFFF_FFFF_FFFF_FFFF;
     let zl = z.len();
     io.print(f"with_capacity(0): cap {ec}; zero-sized: cap max {zc}, len {zl}\n");
+    let mut b = vec.Vec::<u8>.new();
+    let twelve: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    b.extend_from_slice(&twelve);
+    let bc = b.capacity();
+    let ba = mem.slice_ptr(b.as_slice()) as usize;
+    b.push(13);
+    let bkept = (mem.slice_ptr(b.as_slice()) as usize) == ba && b.len() == 13 && b[12] == 13;
+    let mut t = vec.Vec::<[u8; 3]>.new();
+    t.push([1u8, 2, 3]);
+    let tc = t.capacity();
+    let w = vec.Vec::<u8>.with_capacity(10);
+    let wc = w.capacity();
+    io.print(f"class room: u8 cap {bc} kept {bkept}, [u8; 3] cap {tc}, with_capacity(10) cap {wc}\n");
     return 0;
 }
