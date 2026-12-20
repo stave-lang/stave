@@ -31,12 +31,15 @@ pub struct Limits {
     pub slot_callee: u64,
     pub slot_caller: u64,
     pub rounds: u64,
+    // CHEAP (table only): a candidate without slots and with S(g) <= W_CALL + CHEAP is accepted
+    // whatever the budget (D4)
+    pub cheap: u64,
     pub unbounded: bool,
 }
 
 impl Limits {
     pub fn table() -> Limits {
-        return Limits.{ threshold: opt_table.OPT_THRESHOLD as u64, loop_scale: opt_table.OPT_LOOP_SCALE as u64, cap: opt_table.OPT_CAP as u64, call_saved: opt_table.OPT_CALL_SAVED as u64, slot_callee: opt_table.OPT_SLOT_CALLEE, slot_caller: opt_table.OPT_SLOT_CALLER, rounds: opt_table.OPT_ROUNDS as u64, unbounded: false };
+        return Limits.{ threshold: opt_table.OPT_THRESHOLD as u64, loop_scale: opt_table.OPT_LOOP_SCALE as u64, cap: opt_table.OPT_CAP as u64, call_saved: opt_table.OPT_CALL_SAVED as u64, slot_callee: opt_table.OPT_SLOT_CALLEE, slot_caller: opt_table.OPT_SLOT_CALLER, rounds: opt_table.OPT_ROUNDS as u64, cheap: opt_table.OPT_CHEAP as u64, unbounded: false };
     }
 
     // `--limit NAME=N`: false for a name that is no limit, `rounds` or `loop_scale` 0, or a
@@ -208,9 +211,12 @@ pub fn decide(m: &model.Module, fx: &facts.Facts, lim: &Limits) -> Decision {
             let g = fx.site_g.as_slice()[r] as usize;
             let s = d.closed.as_slice()[g];
             let z = d.slots.as_slice()[g];
-            sum_a = sum_a +| (if s > lim.call_saved then s - lim.call_saved else 0);
-            sum_z = sum_z +| z;
-            if lim.unbounded || (sum_a <= room && sum_z <= lim.slot_caller) {
+            let cheap = z == 0 && s <= lim.call_saved +| lim.cheap;
+            if !cheap {
+                sum_a = sum_a +| (if s > lim.call_saved then s - lim.call_saved else 0);
+                sum_z = sum_z +| z;
+            }
+            if lim.unbounded || cheap || (sum_a <= room && sum_z <= lim.slot_caller) {
                 d.verdict.as_mut_slice()[r] = facts.V_INLINE;
                 grow = grow +| s;
                 calls = calls + 1;

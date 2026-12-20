@@ -87,6 +87,7 @@ phase module and the output may hold one.
 | `ROUNDS` | `limits.rounds` | 1 | rounds of rule P1 (`stage1 ir opt --limit NAME=N` overrides a limit for one run) |
 | `IF_ARM` | `limits.if_arm` | 3 | the most weight of moved instructions per arm of an if-conversion (C3b) |
 | `IF_SELECT` | `limits.if_select` | 2 | the most selects one if-conversion adds (C3b) |
+| `CHEAP` | `limits.cheap` | 2 | a candidate with `SB(g) = 0` and `S(g) <= W_CALL + CHEAP` is accepted whatever the budget (D4) |
 | `w(term)` | `term.*` | `cbr` 1, `switch` 2, `br` `ret` `unreachable` 0 | terminator weights |
 | `w(op)`, `removable`, `fold` | `[[op]]` | per op | instruction weight; rules C2, C6, B5 |
 | inlined known items | `inline` column of `known.toml` | `SetUserSite` (`runtime.panic.set_user_site`) | rule F8 |
@@ -101,7 +102,7 @@ root and the constant `addr.field` steps up to it, at most `DEPTH - 1` = 7 of th
 with more has no reload.
 
 A limit override `NAME=N` (`stage1 ir opt --limit`, a golden's `limits` file) names a key of
-`[limits]` other than `if_arm` and `if_select`, which only the table sets (`threshold`,
+`[limits]` other than `if_arm`, `if_select`, and `cheap`, which only the table sets (`threshold`,
 `loop_scale`, `cap`, `call_saved`, `slot_callee`, `slot_caller`, `rounds`) and gives a decimal integer `N` without sign. The ranges: `threshold`, `cap`,
 `slot_callee`, `slot_caller` `N >= 0`; `call_saved` `0 <= N <= w(call)` (K3); `loop_scale`,
 `rounds` `N >= 1`. An unknown `NAME` or an `N` outside its range is an error, never replaced by the
@@ -215,11 +216,13 @@ the audit refuses: its call stays.
 **D3. Order.** Candidates sort by the key `(S(g), b, k)` ascending. The key is total: `(b, k)`
 names one instruction of `f`. [A.]
 
-**D4. Budget cut.** For the j-th candidate in that order let `a_j = max(S(g_j) - W_CALL, 0)` and
-`z_j = SB(g_j)`. Candidate j is accepted iff `a_1 + .. + a_j <= max(CAP - size0(f), 0)` and
-`z_1 + .. + z_j <= SLOT_CALLER`. Both sums grow with j, so `A(f)` is a prefix of the sorted list:
-every candidate after the first one not accepted is not accepted, whatever its own `a_j` and
-`z_j`. [A: a prefix of a sorted list.]
+**D4. Budget cut.** A candidate is *cheap* when `SB(g) = 0` and `S(g) <= W_CALL + CHEAP`: it is
+accepted, and counts in no sum below. A call costs about `W_CALL` whatever the caller's size, so
+a cheap copy adds at most `CHEAP` to it. For the j-th of the other candidates in that order let
+`a_j = max(S(g_j) - W_CALL, 0)` and `z_j = SB(g_j)`. Candidate j is accepted iff `a_1 + .. + a_j
+<= max(CAP - size0(f), 0)` and `z_1 + .. + z_j <= SLOT_CALLER`. Both sums grow with j, so the
+accepted ones are a prefix of that list: every candidate after the first one not accepted is not
+accepted, whatever its own `a_j` and `z_j`. [A: the cheap ones and a prefix of a sorted list.]
 
 **D5. Schedule.** Fns decide by level, ascending; all fns of one level may decide at once. A
 callee that passes F8 is not `cyclic`, so it lies in another component and, `G` having an edge

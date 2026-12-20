@@ -173,6 +173,7 @@ test fn size_and_the_budget_cut_follow_the_limits() {
     let all = ["round 1", "fn @0 size 5 closed 5 slots 0 level 0", "fn @1 size 9 closed 15 slots 0 level 1", "site @1 b0 0 @0 5 inline", "site @1 b0 1 @0 5 inline", "site @1 b0 2 @0 5 inline"];
     debug.assert(dumps(&lines, &lim, &all), "all inline");
     debug.assert(lim.set(mem.str_bytes("cap"), 13), "cap");
+    lim.cheap = 0;
     let cut = ["round 1", "fn @0 size 5 closed 5 slots 0 level 0", "fn @1 size 9 closed 13 slots 0 level 1", "site @1 b0 0 @0 5 inline", "site @1 b0 1 @0 5 inline", "site @1 b0 2 @0 5 budget"];
     debug.assert(dumps(&lines, &lim, &cut), "CAP - size0 = 4 takes two rows of a = 2, in (b, k) order");
     let mut lt = decide.Limits.table();
@@ -181,8 +182,10 @@ test fn size_and_the_budget_cut_follow_the_limits() {
     debug.assert(dumps(&lines, &lt, &big), "S(g) > T");
     let mut ls = decide.Limits.table();
     debug.assert(ls.set(mem.str_bytes("cap"), 0), "cap 0");
+    debug.assert(dumps(&lines, &ls, &all), "S(g) = 5 <= W_CALL + CHEAP without slots: cheap, inlined above CAP");
+    ls.cheap = 1;
     let none = ["round 1", "fn @0 size 5 closed 5 slots 0 level 0", "fn @1 size 9 closed 9 slots 0 level 1", "site @1 b0 0 @0 5 budget", "site @1 b0 1 @0 5 budget", "site @1 b0 2 @0 5 budget"];
-    debug.assert(dumps(&lines, &ls, &none), "a caller above CAP grows by nothing");
+    debug.assert(dumps(&lines, &ls, &none), "a caller above CAP grows by nothing but cheap copies");
 }
 
 // A callee of closed size 4 called once before a loop and once in it.
@@ -281,6 +284,7 @@ test fn x_without_accepted_rows_changes_only_the_level() {
     let lines = five_adds();
     let mut lim = decide.Limits.table();
     debug.assert(lim.set(mem.str_bytes("cap"), 0), "cap 0");
+    lim.cheap = 0;
     let got = after_x(&lines, &lim);
     let mut w = vec.Vec::<u8>.new();
     bytes.push_str(&mut w, "stave.ir 4 \"x86_64-linux-v2\" release opt\n");

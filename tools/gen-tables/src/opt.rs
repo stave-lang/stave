@@ -49,6 +49,7 @@ pub struct Limits {
     pub rounds: u32,
     pub if_arm: u32,
     pub if_select: u32,
+    pub cheap: u32,
 }
 
 #[derive(Deserialize)]
@@ -165,6 +166,7 @@ pub fn emit_stave(t: &Table) -> String {
     let _ = writeln!(o, "pub const OPT_ROUNDS: u32 = {};", l.rounds);
     let _ = writeln!(o, "pub const OPT_IF_ARM: u32 = {};", l.if_arm);
     let _ = writeln!(o, "pub const OPT_IF_SELECT: u32 = {};", l.if_select);
+    let _ = writeln!(o, "pub const OPT_CHEAP: u32 = {};", l.cheap);
     o += "\n";
     for (name, w) in TERMS.iter().zip(t.term) {
         let _ = writeln!(o, "pub const OPT_TERM_{}: u32 = {w};", name.to_ascii_uppercase());
@@ -231,6 +233,7 @@ slot_caller = 1024
 rounds = 1
 if_arm = 3
 if_select = 2
+cheap = 2
 
 [term]
 br = 0
