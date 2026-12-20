@@ -1,0 +1,25 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Bounds at run_gather_trap_empty.stv:10:"
+// An emulated gather from an empty slice of run-time length traps `Bounds` (128-bit vectors:
+// the check compares every lane with the length minus one, and length 0 traps by itself).
+import std.io;
+
+fn get(xs: &[u32], idx: u32x4) -> u32 {
+    let mut r: u32 = 0;
+    emulate {
+        r = u32x4.gather(xs, idx).reduce_add_wrap();
+    }
+    return r;
+}
+
+fn main() -> i32 {
+    let xs: [u32; 16] = [9; 16];
+    let n = (xs[0] as usize) - 9;
+    let ok: [u32; 4] = [15, 0, 1, 15];
+    let g = get(&xs, u32x4.load(&ok, 0));
+    io.print(f"in range: {g}\n");
+    let zero: [u32; 4] = [0, 0, 0, 0];
+    let h = get(&xs[0..n], u32x4.load(&zero, 0));
+    io.print(f"not reached: {h}\n");
+    return 0;
+}

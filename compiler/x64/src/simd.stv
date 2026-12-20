@@ -455,6 +455,18 @@ impl cg.Cg {
         return self.vu(vex_ops.VUn.Ptest, wide, a, b);
     }
 
+    // The flags of `ptest a, [m]`; legacy SSE (aligned memory operands only) loads m into `t`.
+    pub fn vptest_m(&mut self, wide: bool, a: asm.Xmm, m: asm.Mem, t: asm.Xmm) -> Result<(), cg.Fault> {
+        match self.vform(wide)? {
+            Form.Sse => {
+                self.vload(t, m, 16)?;
+                return self.vu(vex_ops.VUn.Ptest, false, a, t);
+            }
+            Form.X => { return cg.ck(self.a.vex_un(vex_ops.VUn.Ptest, a, vex.VRm.M(m))); }
+            Form.Y => { return cg.ck(self.a.vex_un(vex_ops.VUn.Ptest, y(a), vex.VRm.M(m))); }
+        }
+    }
+
     // d = the upper 128 bits of the `ymm` s.
     pub fn vhigh(&mut self, d: asm.Xmm, s: asm.Xmm) -> Result<(), cg.Fault> {
         let _ = self.vform(true)?;
@@ -606,19 +618,24 @@ impl cg.Cg {
 
     // ---- constants
 
-    // d = `b`: 16 bytes (repeated in the upper half of a `ymm`) or 32.
-    pub fn vconst(&mut self, d: asm.Xmm, wide: bool, b: &[u8]) -> Result<(), cg.Fault> {
+    // The pool address of `b`: 16 bytes (repeated in the upper half of a `ymm`) or 32.
+    pub fn vconst_mem(&mut self, wide: bool, b: &[u8]) -> Result<asm.Mem, cg.Fault> {
         let mut v = vec.Vec::<u8>.new();
         v.extend_from_slice(b);
         if wide && v.len() == 16 { v.extend_from_slice(b); }
         let size: usize = if wide then 32 else 16;
         if v.len() != size { return Result.Err(cg.bad("internal: vector constant size")); }
-        let m = self.vpool_mem(v.as_slice());
-        return self.vload(d, m, size as% u32);
+        return Result.Ok(self.vpool_mem(v.as_slice()));
     }
 
-    // d = `value` in every lane of `w` bytes.
-    pub fn vsplat(&mut self, d: asm.Xmm, wide: bool, w: u32, value: u64) -> Result<(), cg.Fault> {
+    // d = `b`: 16 bytes (repeated in the upper half of a `ymm`) or 32.
+    pub fn vconst(&mut self, d: asm.Xmm, wide: bool, b: &[u8]) -> Result<(), cg.Fault> {
+        let m = self.vconst_mem(wide, b)?;
+        return self.vload(d, m, if wide then 32u32 else 16u32);
+    }
+
+    // The pool address of `value` in every lane of `w` bytes.
+    pub fn vsplat_mem(&mut self, wide: bool, w: u32, value: u64) -> Result<asm.Mem, cg.Fault> {
         let mut lane_bytes = [0u8; 8];
         for k in 0..8usize {
             lane_bytes[k] = (value >> ((k * 8) as u64)) as% u8;
@@ -631,7 +648,13 @@ impl cg.Cg {
                 b[j * wu + k] = lane_bytes[k];
             }
         }
-        return self.vconst(d, wide, &b);
+        return self.vconst_mem(wide, &b);
+    }
+
+    // d = `value` in every lane of `w` bytes.
+    pub fn vsplat(&mut self, d: asm.Xmm, wide: bool, w: u32, value: u64) -> Result<(), cg.Fault> {
+        let m = self.vsplat_mem(wide, w, value)?;
+        return self.vload(d, m, if wide then 32u32 else 16u32);
     }
 
     // Copies lane 0 (`w` bytes) of x into every lane.

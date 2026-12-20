@@ -628,6 +628,9 @@ pub view struct Cg {
     vpool_map: umap.Map,
     vpool_heads: vec.Vec<u32>,
     vpool_next: vec.Vec<u32>,
+    // The instruction defining each value (`NONE`: a block parameter), built on first use by
+    // `def_of`; empty before.
+    vdef: vec.Vec<u32>,
     // Most bytes the code puts below the frame at once.
     pub below: u32,
     // The reserve-table word (symbol, byte offset) of a fn that probes its reserve at entry;
@@ -747,6 +750,7 @@ impl Cg {
             vpool_map: umap.Map.new(),
             vpool_heads: vec.Vec::<u32>.new(),
             vpool_next: vec.Vec::<u32>.new(),
+            vdef: vec.Vec::<u32>.new(),
             below: 0,
             reserve_sym: NONE,
             reserve_off: 0,
@@ -777,6 +781,25 @@ impl Cg {
         if k >= a.n { return Result.Err(bad("missing operand")); }
         let at = (a.lo + k) as usize;
         return Result.Ok(Opnd.{ kind: self.m.opnd_kind.as_slice()[at], id: self.m.opnd_id.as_slice()[at] });
+    }
+
+    // The instruction of this fn that defines value v; `NONE` for a block parameter.
+    pub fn def_of(&mut self, v: u32) -> u32 {
+        let nv = self.vreg.len();
+        if self.vdef.len() != nv {
+            self.vdef = col.filled(nv, NONE);
+            let nb = self.m.fn_blk_n.as_slice()[self.f as usize] as usize;
+            for b in 0..nb {
+                let il = self.m.blk_ins_lo.as_slice()[self.blk_lo as usize + b];
+                let ih = il + self.m.blk_ins_n.as_slice()[self.blk_lo as usize + b];
+                for i in il..ih {
+                    let r = link.ins_res(self.m, i);
+                    if (r as usize) < nv { self.vdef[r as usize] = i; }
+                }
+            }
+        }
+        if (v as usize) >= nv { return NONE; }
+        return self.vdef[v as usize];
     }
 
     // ---- types

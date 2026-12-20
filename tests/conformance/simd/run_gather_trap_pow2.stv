@@ -1,0 +1,23 @@
+//~ TARGET x86_64-linux-v3
+//~ ARGS --release
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Bounds at run_gather_trap_pow2.stv:20:"
+// A gather from an array of a power-of-two length traps `Bounds` when one index lane is the
+// length: the vector check tests the bits from the length up in all lanes at once.
+import std.io;
+
+fn get(xs: &[u32; 2048], idx: u32x8) -> u32 {
+    return u32x8.gather(xs, idx).reduce_add_wrap();
+}
+
+fn main() -> i32 {
+    let xs: [u32; 2048] = [3; 2048];
+    let ok: [u32; 8] = [2047, 0, 1, 2, 3, 4, 5, 2047];
+    let g = get(&xs, u32x8.load(&ok, 0));
+    io.print(f"in range: {g}\n");
+    let bad: [u32; 8] = [0, 1, 2, 3, 4, 5, 6, 2048];
+    let i = u32x8.load(&bad, 0);
+    let h = u32x8.gather(&xs, i).reduce_add_wrap();
+    io.print(f"not reached: {h}\n");
+    return 0;
+}

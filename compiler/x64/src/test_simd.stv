@@ -615,3 +615,67 @@ test fn simd_malformed_and_unsupported_error_arms() {
         Result.Ok(_) => { debug.assert(false, "vbase requires slice or array ref/ptr"); }
     }
 }
+
+test fn gather_scatter_index_check_is_one_vector_test() {
+    let lines = [
+        "type t0 int u 32",
+        "type t1 int s 32",
+        "type t2 int u size",
+        "type t3 slice t0",
+        "type t4 ref mut t3",
+        "type t5 ref mut t0",
+        "type t6 vec t0 8",
+        "type t7 vec t0 4",
+        "site 0 \"src/m.stv\" 1 1 m.main",
+        "main @0",
+        "fn @0 m.main() -> t1 site 0 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @1 m.gather_fixed_len(t5, t6) -> t6 needs(avx2) site 0 {",
+        "b0(%0: t5, %1: t6):",
+        "  %2 = slice.make t4 %0 2048",
+        "  %3 = slice.len t2 %2",
+        "  %4 = slice.make t4 %0 %3",
+        "  %5 = vec.gather t6 %4 %1 !0",
+        "  %6 = slice.make t4 %0 1000",
+        "  vec.scatter () %6 %1 %5 !0",
+        "  ret %5",
+        "}",
+        "fn @2 m.gather_run_time_len(t4, t6) -> t6 needs(avx2) site 0 {",
+        "b0(%0: t4, %1: t6):",
+        "  %2 = vec.gather t6 %0 %1 !0",
+        "  ret %2",
+        "}",
+        "fn @3 m.scatter_sse(t4, t7, t7) site 0 {",
+        "b0(%0: t4, %1: t7, %2: t7):",
+        "  vec.scatter () %0 %1 %2 !0",
+        "  ret",
+        "}",
+    ];
+    let ld = open_ir("x86_64-linux-v2", true, &lines);
+    // no lane-by-lane `cmp; jae` (0F 83): one test and one branch per vector
+    let jae_rel32: [u8; 2] = [0x0f, 0x83];
+    // the length 2048 seen through `slice.len` of a `slice.make`: one vpgatherdd (opc 0x90)
+    // after `vptest` (VEX.256 66 0F38 17) against the bits from 2^11 up; the scatter into a
+    // length of 1000 compares with vpmaxud (0F38 3F)
+    let c1 = compile_ok(&ld, 1);
+    let b1 = c1.code.code.as_slice();
+    let p_90: [u8; 1] = [0x90u8];
+    let vptest_y: [u8; 2] = [0x7d, 0x17];
+    let hi_bits: [u8; 8] = [0x00, 0xf8, 0xff, 0xff, 0x00, 0xf8, 0xff, 0xff];
+    let le_999: [u8; 8] = [0xe7, 0x03, 0x00, 0x00, 0xe7, 0x03, 0x00, 0x00];
+    debug.assert(has_bytes(b1, &p_90) && has_bytes(b1, &vptest_y) && has_bytes(b1, &hi_bits) && has_bytes(b1, &le_999) && !has_bytes(b1, &jae_rel32) && c1.stack.traps, "a fixed-length gather and scatter check their indices with one vector test each");
+    // a run-time length: len - 1 (`jb` on 0: 0F 82) clamped with cmova (0F 47), broadcast
+    let c2 = compile_ok(&ld, 2);
+    let b2 = c2.code.code.as_slice();
+    let jb_rel32: [u8; 2] = [0x0f, 0x82];
+    let cmova: [u8; 2] = [0x0f, 0x47];
+    debug.assert(has_bytes(b2, &jb_rel32) && has_bytes(b2, &cmova) && !has_bytes(b2, &jae_rel32), "a run-time length gather check is one vector compare");
+    // SSE: pmaxud (0F 38 3F) and ptest (0F 38 17)
+    let c3 = compile_ok(&ld, 3);
+    let b3 = c3.code.code.as_slice();
+    let pmaxud: [u8; 3] = [0x0f, 0x38, 0x3f];
+    let ptest: [u8; 3] = [0x0f, 0x38, 0x17];
+    debug.assert(has_bytes(b3, &pmaxud) && has_bytes(b3, &ptest) && !has_bytes(b3, &jae_rel32), "an SSE scatter checks its indices with pmaxud and ptest");
+}

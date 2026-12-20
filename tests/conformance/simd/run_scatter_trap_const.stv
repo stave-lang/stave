@@ -1,0 +1,24 @@
+//~ TARGET x86_64-linux-v3
+//~ ARGS --release
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Bounds at run_scatter_trap_const.stv:19:"
+// A scatter into a sub-slice of constant length that is not a power of two traps `Bounds` when
+// one index lane is the length, before any lane is written.
+import std.io;
+
+fn main() -> i32 {
+    let mut xs: [u32; 2048] = [0; 2048];
+    let ok: [u32; 8] = [999, 0, 1, 2, 3, 4, 5, 998];
+    let bad: [u32; 8] = [0, 1, 2, 3, 4, 5, 6, 1000];
+    let v = u32x8.splat(7);
+    emulate {
+        v.scatter(&mut xs[0..1000], u32x8.load(&ok, 0));
+        let a = xs[999];
+        let b = xs[998];
+        io.print(f"in range: {a} {b}\n");
+        v.scatter(&mut xs[0..1000], u32x8.load(&bad, 0));
+    }
+    let c = xs[0];
+    io.print(f"not reached: {c}\n");
+    return 0;
+}
