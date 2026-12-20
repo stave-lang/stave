@@ -259,9 +259,8 @@ test fn wasm32_test_fns_and_conformance_end_to_end_with_node() {
         Option.Some(p) => { node = p; }
         Option.None => { return; }
     }
-    let prefix = if files.is_file("std/core.stv") then "" else "../";
-    let std_dir = f"{prefix}std";
-    let rt_wasm_dir = f"{prefix}runtime-wasm";
+    let std_dir = test_kit.repo("std");
+    let rt_wasm_dir = test_kit.repo("runtime-wasm");
     if !files.is_dir(std_dir.as_str()) || !files.is_dir(rt_wasm_dir.as_str()) { return; }
 
     let pid = time.now_ns();
@@ -333,9 +332,8 @@ test fn wasm32_test_fns_and_conformance_end_to_end_with_node() {
 }
 
 test fn lib_package_checks_without_check_only_and_runs_test_fns() {
-    let prefix = if files.is_file("std/core.stv") then "" else "../";
-    let std_dir = f"{prefix}std";
-    let rt_dir = f"{prefix}runtime";
+    let std_dir = test_kit.repo("std");
+    let rt_dir = test_kit.repo("runtime");
     if !files.is_dir(std_dir.as_str()) || !files.is_dir(rt_dir.as_str()) { return; }
 
     let tgt = loops_cmd.target_of("x86_64-linux").unwrap();

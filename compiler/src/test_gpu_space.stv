@@ -15,9 +15,8 @@ import std.string;
 import std.time;
 
 fn run_src(src: &str, emit_ir: bool) -> build_cmd.BuildOut {
-    let prefix = if files.is_file("std/core.stv") then "" else "../";
-    let std_p = f"{prefix}std";
-    let rt_p = f"{prefix}runtime";
+    let std_p = test_kit.repo("std");
+    let rt_p = test_kit.repo("runtime");
     let base = match env.var("TMPDIR") {
         Option.Some(t) => t,
         Option.None => string.String.from_str("/tmp"),

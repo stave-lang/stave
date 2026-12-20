@@ -297,10 +297,10 @@ fn full_check_kit(src: &str, target: &str, is_build: bool) -> (i32, vec.Vec<u8>)
     return full_pipeline(&o.fl, &o.set, "", target, is_build);
 }
 
-fn full_check_disk(prefix: &str, rel: &str, is_build: bool) -> (i32, vec.Vec<u8>) {
-    let std_p = f"{prefix}std";
-    let rt_p = f"{prefix}runtime";
-    let path = f"{prefix}{rel}";
+fn full_check_disk(rel: &str, is_build: bool) -> (i32, vec.Vec<u8>) {
+    let std_p = test_kit.repo("std");
+    let rt_p = test_kit.repo("runtime");
+    let path = test_kit.repo(rel);
     let tgt = files.Target.{ name: string.String.from_str("x86_64-linux-v2"), alias: string.String.from_str("x86_64-linux") };
     let fl = files.discover(path.as_str(), std_p.as_str(), rt_p.as_str(), &tgt);
     let set = source.read_all(&fl);
@@ -325,9 +325,8 @@ test fn end_to_end_pipeline_ranks_and_borrow_parity() {
     let (c_bor, j_bor) = full_check_kit(e0501_and_rank, "x86_64-linux", false);
     debug.assert(c_bor == 1 && test_kit.has(j_bor.as_slice(), "\"code\":\"E0501\"") && !test_kit.has(j_bor.as_slice(), "\"code\":\"E1405\""), "borrow E0501 emits and gates cascading E1405 as in Stage0");
 
-    let prefix = if files.is_file("std/core.stv") then "" else "../";
-    let (c_ge, j_ge) = full_check_disk(prefix, "tests/conformance/borrow/neg_e0501_guard_escape.stv", false);
-    let golden_path = f"{prefix}tests/conformance/borrow/_json/neg_e0501_guard_escape.json";
+    let (c_ge, j_ge) = full_check_disk("tests/conformance/borrow/neg_e0501_guard_escape.stv", false);
+    let golden_path = test_kit.repo("tests/conformance/borrow/_json/neg_e0501_guard_escape.json");
     let mut golden = vec.Vec::<u8>.new();
     match io.read_file(golden_path.as_str()) {
         Result.Ok(b) => { golden = b; }
@@ -335,17 +334,17 @@ test fn end_to_end_pipeline_ranks_and_borrow_parity() {
     }
     debug.assert(c_ge == 1 && j_ge.as_slice().eq(golden.as_slice()), "full check pipeline matches Stage0 golden JSON on neg_e0501_guard_escape.stv");
 
-    let (c_vg_chk, j_vg_chk) = full_check_disk(prefix, "tests/conformance/borrow/rank_vec_guards.stv", false);
-    let (c_vg_bld, j_vg_bld) = full_check_disk(prefix, "tests/conformance/borrow/rank_vec_guards.stv", true);
+    let (c_vg_chk, j_vg_chk) = full_check_disk("tests/conformance/borrow/rank_vec_guards.stv", false);
+    let (c_vg_bld, j_vg_bld) = full_check_disk("tests/conformance/borrow/rank_vec_guards.stv", true);
     debug.assert(c_vg_chk == 1 && test_kit.has(j_vg_chk.as_slice(), "\"code\":\"E1405\""), "check mode runs ranks without fn main");
     debug.assert(c_vg_bld == 1 && test_kit.has(j_vg_bld.as_slice(), "\"code\":\"E0108\"") && !test_kit.has(j_vg_bld.as_slice(), "\"code\":\"E1405\""), "build mode reports E0108 and skips ranks when root binary lacks fn main");
 
-    let (c_once, j_once) = full_check_disk(prefix, "tests/conformance/effects/fn_value_writes/once_ptr_store.stv", true);
+    let (c_once, j_once) = full_check_disk("tests/conformance/effects/fn_value_writes/once_ptr_store.stv", true);
     let once_worded = c_once == 1 && test_kit.has(j_once.as_slice(), "\"code\":\"E1402\"");
     let once_refused = c_once == 2 && test_kit.has(j_once.as_slice(), "`recursion` is not implemented yet");
     debug.assert((once_worded || once_refused) && !test_kit.has(j_once.as_slice(), "\"code\":\"E1405\""), "unmarked indirect Once cycle: stage0's E1402, worded or refused, and no cascading E1405");
 
-    let (c_ok, j_ok) = full_check_disk(prefix, "tests/conformance/borrow/rank_ok.stv", true);
+    let (c_ok, j_ok) = full_check_disk("tests/conformance/borrow/rank_ok.stv", true);
     debug.assert(c_ok == 0 && j_ok.len() == 0, "clean rank_ok.stv exits 0 with zero diagnostics");
 
     let exit_join_src = "import std.sync;\nstatic LO: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(0);\nstatic HI: sync.Mutex<u32, 2> = sync.Mutex::<u32, 2>.new(0);\nfn exit_break(flag: bool) {\n    let g = HI.lock();\n    loop {\n        scope {\n            spawn { let _a = LO.lock(); }\n            if flag { break; }\n        }\n        break;\n    }\n    let _v = *g.get();\n}\nfn exit_ret_val(flag: bool) -> u32 {\n    let g = HI.lock();\n    scope {\n        spawn { let _b = LO.lock(); }\n        if flag { return 1; }\n    }\n    return *g.get();\n}\nfn exit_ret_guard(m: &sync.Mutex<u32, 2>, flag: bool) -> Option<sync.MutexGuard<u32, 2>> from m {\n    scope {\n        spawn { let _c = LO.lock(); }\n        if flag { return Option.Some(m.lock()); }\n    }\n    return Option.None;\n}\nfn main() {\n    exit_break(true);\n    let _x = exit_ret_val(true);\n    let _y = exit_ret_guard(&HI, true);\n}\n";

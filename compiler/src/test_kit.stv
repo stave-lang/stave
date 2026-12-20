@@ -206,3 +206,10 @@ pub fn has(hay: &[u8], needle: &str) -> bool {
     }
     return false;
 }
+
+// Path rel of the repository as seen from the working directory, which is the repository root or
+// a package directory one level below it (`stave test compiler` runs in `compiler`).
+pub fn repo(rel: &str) -> string.String {
+    let prefix = if files.is_file("std/core.stv") then "" else "../";
+    return f"{prefix}{rel}";
+}
