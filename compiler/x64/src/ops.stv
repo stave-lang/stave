@@ -1752,25 +1752,12 @@ impl cg.Cg {
         }
     }
 
-    // The constant `bits` of precision p in the fn's pool (scalar operands need no alignment).
-    fn pool_scalar(&mut self, p: inst.Prec, bits: u64) -> asm.Mem {
-        let n: usize = match p {
-            inst.Prec.F32 => 4,
-            inst.Prec.F64 => 8,
-        };
-        let mut b: [u8; 8] = [0; 8];
-        for i in 0..8usize {
-            b[i] = (bits >> ((i * 8) as u64)) as% u8;
-        }
-        return self.vpool_mem(&b[0..n]);
-    }
-
     // A float operand as the source of an SSE op: a constant other than +0.0 (which `xorps`
     // makes) from the pool, else a register.
     fn float_rm(&mut self, o: cg.Opnd, p: inst.Prec) -> Result<asm.XRm, cg.Fault> {
         match self.float_bits(o) {
             Option.Some(bits) => {
-                if bits != 0 { return Result.Ok(asm.XRm.M(self.pool_scalar(p, bits))); }
+                if bits != 0 { return Result.Ok(asm.XRm.M(self.fpool_bits(p, bits))); }
             }
             Option.None => {}
         }
@@ -1782,7 +1769,7 @@ impl cg.Cg {
         match self.float_bits(o) {
             Option.Some(bits) => {
                 if bits != 0 {
-                    let m = self.pool_scalar(p, bits);
+                    let m = self.fpool_bits(p, bits);
                     let x = self.alloc_x()?;
                     cg.ck(self.a.movs(p, x, asm.XRm.M(m)))?;
                     return Result.Ok(x);
@@ -1803,7 +1790,7 @@ impl cg.Cg {
             inst.Prec.F32 => (if sign then 0x8000_0000u64 else 0x7fff_ffffu64),
             inst.Prec.F64 => (if sign then 0x8000_0000_0000_0000u64 else 0x7fff_ffff_ffff_ffffu64),
         };
-        let m = self.pool_scalar(p, bits);
+        let m = self.fpool_bits(p, bits);
         return cg.ck(self.a.movs(p, cg.xs0(), asm.XRm.M(m)));
     }
 

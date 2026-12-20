@@ -1162,6 +1162,20 @@ impl Cg {
         self.vpool_heads.as_mut_slice()[bkt as usize] = id;
         return asm.Mem.rip_label(l, 0);
     }
+
+    // The address of the float constant with bits `bits` (the low 32 for `F32`) in the pool;
+    // scalar operands need no alignment.
+    pub fn fpool_bits(&mut self, p: inst.Prec, bits: u64) -> asm.Mem {
+        let n: usize = match p {
+            inst.Prec.F32 => 4usize,
+            inst.Prec.F64 => 8usize,
+        };
+        let mut b = [0u8; 8];
+        for k in 0..8usize {
+            b[k] = (bits >> ((k * 8) as u64)) as% u8;
+        }
+        return self.vpool_mem(&b[0..n]);
+    }
 }
 
 // Appends the names of the features of `set`, in table order, separated by "`, `".

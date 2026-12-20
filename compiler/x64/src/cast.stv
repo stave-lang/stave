@@ -609,19 +609,6 @@ impl cg.Cg {
         return Result.Ok((cg.xs0(), inst.Prec.F32));
     }
 
-    // The address of the float constant with bits `bits` (the low 32 for `F32`) in the pool.
-    pub fn fpool_bits(&mut self, p: inst.Prec, bits: u64) -> asm.Mem {
-        let n: usize = match p {
-            inst.Prec.F32 => 4usize,
-            inst.Prec.F64 => 8usize,
-        };
-        let mut b = [0u8; 8];
-        for k in 0..8usize {
-            b[k] = (bits >> ((k * 8) as u64)) as% u8;
-        }
-        return self.vpool_mem(&b[0..n]);
-    }
-
     // The address of v as a `p` in the pool; v is a value of that format.
     pub fn fpool(&mut self, p: inst.Prec, v: f64) -> asm.Mem {
         return match p {
