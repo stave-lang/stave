@@ -13,6 +13,7 @@ import prims.sort;
 import std.debug;
 import std.idx;
 import std.vec;
+import umap;
 import witness;
 
 const NONE: u32 = idx.NONE;
@@ -57,13 +58,14 @@ pub struct FuncGraph {
     pub woplo: vec.Vec<u64>,
 }
 
+// The `asserted_params` masks of one module's callees, found by fn id.
 pub struct Cache {
-    pub asserted_fn: vec.Vec<u32>,
-    pub asserted_mask: vec.Vec<u64>,
+    asserted_at: umap.Map,
+    asserted_mask: vec.Vec<u64>,
 }
 
 pub fn cache_new() -> Cache {
-    return Cache.{ asserted_fn: vec.Vec::<u32>.new(), asserted_mask: vec.Vec::<u64>.new() };
+    return Cache.{ asserted_at: umap.Map.new(), asserted_mask: vec.Vec::<u64>.new() };
 }
 
 pub fn asserted_params(m: &model.Module, targ: usize) -> u64 {
@@ -117,11 +119,11 @@ pub fn asserted_params(m: &model.Module, targ: usize) -> u64 {
 }
 
 pub fn asserted(m: &model.Module, ca: &mut Cache, targ: usize) -> u64 {
-    for i in 0..ca.asserted_fn.len() {
-        if ca.asserted_fn.as_slice()[i] as usize == targ { return ca.asserted_mask.as_slice()[i]; }
-    }
+    let at = ca.asserted_at.get(targ as u64);
+    if at != NONE { return ca.asserted_mask.as_slice()[at as usize]; }
     let mask = asserted_params(m, targ);
-    ca.asserted_fn.push(targ as% u32);
+    let row = ca.asserted_mask.len() as% u32;
+    let _ = ca.asserted_at.insert(targ as u64, row);
     ca.asserted_mask.push(mask);
     return mask;
 }
