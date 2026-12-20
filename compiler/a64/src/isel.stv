@@ -7,6 +7,7 @@ import cast;
 import cg;
 import enc;
 import inst;
+import be.divmagic;
 import be.layout;
 import be.opfam;
 import ir.arith;
@@ -192,6 +193,21 @@ fn result_v0(g: &mut cg.Cg, v: u32) -> Result<(), cg.Fault> {
 fn ibin(g: &mut cg.Cg, op: u16, s: abi.Sc, a: cg.Opnd, bo: cg.Opnd, v: u32, site: u32) -> Result<(), cg.Fault> {
     let bits = s.bits();
     let ra = g.use_g(a)?;
+    if op == tk.IR_T_KW_DIV || op == tk.IR_T_KW_REM {
+        let is_int = match s {
+            abi.Sc.Int.{ bits: _, signed: _ } => true,
+            _ => false,
+        };
+        match g.int_const(bo) {
+            Option.Some(c) => {
+                if is_int && (bits == 8 || bits == 16 || bits == 32 || bits == 64) {
+                    let d = arith.IntTy.new(bits, s.signed()).norm(c.lo) as% i64;
+                    if d != 0 { return div_const(g, op == tk.IR_T_KW_REM, s, ra, d, v, site); }
+                }
+            }
+            Option.None => {}
+        }
+    }
     let is_add_sub = op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_SUB;
     let mut has_imm = false;
     let mut imm: u64 = 0;
@@ -279,6 +295,80 @@ fn ibin(g: &mut cg.Cg, op: u16, s: abi.Sc, a: cg.Opnd, bo: cg.Opnd, v: u32, site
         cg.ck(g.a.udiv(cg.X, q, ra, rb))?;
     }
     return cg.ck(g.a.msub(cg.X, rd, q, rb, ra));
+}
+
+// `x / d` (`x % d` when rem) by a constant d other than 0, x in ra normalized to 64 bits: the
+// be.divmagic plan for 64-bit lanes and dividends of the type's precision, so one plan serves
+// every width. Only `MIN / -1` and `MIN % -1` trap.
+fn div_const(g: &mut cg.Cg, rem: bool, s: abi.Sc, ra: asm.Reg, d: i64, v: u32, site: u32) -> Result<(), cg.Fault> {
+    let signed = s.signed();
+    let bits = s.bits() as u32;
+    if signed && d == -1 {
+        let lo = g.trap(cg.PK_OVERFLOW, site);
+        let t = g.tmp_g()?;
+        let (rmin, _) = s.range();
+        cg.ck(g.a.mov_imm(cg.X, t, rmin.lo))?;
+        cg.ck(g.a.cmp(cg.X, ra, t))?;
+        cg.ck(g.a.b_cond(asm.Cond.Eq, lo))?;
+    }
+    let plan = divmagic.div_plan(d, 64, if signed then bits - 1 else bits, signed);
+    let rd = g.def_g(v)?;
+    let unit = match plan {
+        divmagic.DivPlan.Copy.{ neg: _ } => true,
+        _ => false,
+    };
+    if rem && unit { return cg.ck(g.a.mov(cg.X, rd, cg.ZR)); }
+    // rd is written last, by an instruction that may read ra
+    let q = if rem then g.tmp_g()? else rd;
+    match plan {
+        divmagic.DivPlan.Copy.{ neg } => {
+            if neg { cg.ck(g.a.neg(cg.X, q, ra))?; } else { cg.ck(g.a.mov(cg.X, q, ra))?; }
+        }
+        divmagic.DivPlan.Shr(k) => { cg.ck(g.a.shift_imm(inst.Shift.Lsr, cg.X, q, ra, k))?; }
+        divmagic.DivPlan.Ge(dd) => {
+            let t = g.tmp_g()?;
+            cg.ck(g.a.mov_imm(cg.X, t, dd))?;
+            cg.ck(g.a.cmp(cg.X, ra, t))?;
+            cg.ck(g.a.cset(cg.X, q, asm.Cond.Hs))?;
+        }
+        divmagic.DivPlan.Mul.{ m, s: sh } => {
+            let t = g.tmp_g()?;
+            cg.ck(g.a.mov_imm(cg.X, t, m))?;
+            cg.ck(g.a.umulh(t, ra, t))?;
+            cg.ck(g.a.shift_imm(inst.Shift.Lsr, cg.X, q, t, sh))?;
+        }
+        divmagic.DivPlan.MulAdd.{ m, s: sh } => {
+            let t = g.tmp_g()?;
+            let u = g.tmp_g()?;
+            cg.ck(g.a.mov_imm(cg.X, t, m))?;
+            cg.ck(g.a.umulh(t, ra, t))?;
+            cg.ck(g.a.addsub_reg(inst.AddSub.Sub, cg.X, u, ra, t, inst.Shift.Lsl, 0))?;
+            cg.ck(g.a.addsub_reg(inst.AddSub.Add, cg.X, t, t, u, inst.Shift.Lsr, 1))?;
+            cg.ck(g.a.shift_imm(inst.Shift.Lsr, cg.X, q, t, sh))?;
+        }
+        divmagic.DivPlan.Pow.{ l, neg } => {
+            // x + (2^l - 1 when x < 0), shifted right
+            let t = g.tmp_g()?;
+            cg.ck(g.a.shift_imm(inst.Shift.Asr, cg.X, t, ra, 63))?;
+            cg.ck(g.a.addsub_reg(inst.AddSub.Add, cg.X, t, ra, t, inst.Shift.Lsr, 64 - l))?;
+            cg.ck(g.a.shift_imm(inst.Shift.Asr, cg.X, q, t, l))?;
+            if neg { cg.ck(g.a.neg(cg.X, q, q))?; }
+        }
+        divmagic.DivPlan.SMul.{ m, s: sh, add, neg } => {
+            let t = g.tmp_g()?;
+            cg.ck(g.a.mov_imm(cg.X, t, m as% u64))?;
+            cg.ck(g.a.smulh(t, ra, t))?;
+            if add { cg.ck(g.a.addsub_reg(inst.AddSub.Add, cg.X, t, t, ra, inst.Shift.Lsl, 0))?; }
+            cg.ck(g.a.shift_imm(inst.Shift.Asr, cg.X, t, t, sh))?;
+            // a negative x gains 1
+            cg.ck(g.a.addsub_reg(inst.AddSub.Sub, cg.X, q, t, ra, inst.Shift.Asr, 63))?;
+            if neg { cg.ck(g.a.neg(cg.X, q, q))?; }
+        }
+    }
+    if !rem { return Result.Ok(()); }
+    let t = g.tmp_g()?;
+    cg.ck(g.a.mov_imm(cg.X, t, d as% u64))?;
+    return cg.ck(g.a.msub(cg.X, rd, q, t, ra));
 }
 
 // ok = 1 when `r` holds a value of s (`cast.range_check`'s test), else 0.

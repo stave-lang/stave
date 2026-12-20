@@ -4,7 +4,9 @@ import analysis;
 import asm;
 import cg;
 import isel;
+import be.divmagic;
 import be.layout;
+import ir.arith;
 import ir.bytes;
 import ir.features;
 import ir.generated.ir_text_terminals as tk;
@@ -12,6 +14,7 @@ import ir.load;
 import ir.model;
 import ir.read;
 import std.debug;
+import std.io;
 import std.mem;
 import std.vec;
 
@@ -545,6 +548,111 @@ test fn aggregates_enums_mem_slices_fn_bounds_and_prefetches() {
     ]);
     let (_, tr_opt, _) = compile_isel(&ld_opt.m, 0, false).unwrap();
     debug.assert(tr_opt == 1, "constant OOB get at opt level emits bounds trap");
+}
+
+// A 64-bit LCG, its high bits folded into the low ones.
+fn next_rng(s: &mut u64) -> u64 {
+    *s = *s *% 0x5851_f42d_4c95_7f2d +% 0x1405_7b7e_f767_814f;
+    return *s ^ (*s >> 29);
+}
+
+// The plan of a divisor for 64-bit lanes at the precision of a narrower type divides the type's
+// values held normalized in 64 bits, as `isel.div_const` lowers it: every divisor and dividend of
+// 8 bits; small, edge, and random divisors and dividends of 16 and 32 bits.
+test fn div_plans_of_64_bit_lanes_divide_narrow_values() {
+    let widths: [u32; 3] = [8, 16, 32];
+    let mut rng: u64 = 7;
+    for wi in 0..3usize {
+        let bits = widths[wi];
+        let wide = bits > 8;
+        for sg in 0..2u32 {
+            let signed = sg == 1;
+            let t = arith.IntTy.new(bits as% u8, signed);
+            let top = 1u64 << ((bits - 1) as u64);
+            let edges: [u64; 4] = [0, top, top - 1, 0xffff_ffff_ffff_ffff];
+            let nd: u32 = if wide then 300 else 256;
+            for di in 0..nd {
+                let draw = if !wide then di as u64 else if di < 150 then (di as u64) -% 75 else next_rng(&mut rng);
+                let d = t.norm(draw) as% i64;
+                if d == 0 { continue; }
+                let plan = divmagic.div_plan(d, 64, if signed then bits - 1 else bits, signed);
+                let nx: u32 = if wide then 400 else 256;
+                for xi in 0..nx {
+                    let raw = if !wide then xi as u64 else if xi < 4 then edges[xi as usize] else next_rng(&mut rng);
+                    let x = t.norm(raw);
+                    let want = if signed then ((x as% i64) / d) as% u64 else x / (d as% u64);
+                    let got = divmagic.apply(plan, x, 64, signed);
+                    if got != want {
+                        io.print(f"bits {bits} signed {signed} d {d} x {x}: got {got} want {want}\n");
+                        debug.assert(false, "the 64-bit plan divides the narrow value");
+                    }
+                }
+            }
+        }
+    }
+}
+
+test fn div_rem_by_constant_multiply() {
+    let ld = parse_ir(&[
+        "stave.ir 4 \"aarch64-linux\" debug checked",
+        "type t0 int u 64",
+        "type t1 int s 32",
+        "type t2 int s 64",
+        "type t3 int s 16",
+        "type t4 int u 8",
+        "site 0 \"src/a.stv\" 1 1 t.op",
+        "fn @0 t.udiv10(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = div t0 %0 10 !0",
+        "  ret %1",
+        "}",
+        "fn @1 t.srem7(t1) -> t1 {",
+        "b0(%0: t1):",
+        "  %1 = rem t1 %0 7 !0",
+        "  ret %1",
+        "}",
+        "fn @2 t.sdiv_neg1(t2) -> t2 {",
+        "b0(%0: t2):",
+        "  %1 = div t2 %0 -1 !0",
+        "  ret %1",
+        "}",
+        "fn @3 t.udiv_var(t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = div t0 %0 %1 !0",
+        "  ret %2",
+        "}",
+        "fn @4 t.sdiv_pow(t3) -> t3 {",
+        "b0(%0: t3):",
+        "  %1 = div t3 %0 -8 !0",
+        "  ret %1",
+        "}",
+        "fn @5 t.udiv_top(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = div t0 %0 9223372036854775809 !0",
+        "  ret %1",
+        "}",
+        "fn @6 t.urem3(t4) -> t4 {",
+        "b0(%0: t4):",
+        "  %1 = rem t4 %0 3 !0",
+        "  ret %1",
+        "}",
+    ]);
+    let div_mask = 0xffe0_f800u32;
+    let div_x = 0x9ac0_0800u32;
+    for f in 0..7usize {
+        let (c, tr, _) = compile_isel(&ld.m, f, false).unwrap();
+        let divides = has_masked_word(c.code.as_slice(), div_mask, div_x);
+        debug.assert(divides == (f == 3), "only the variable divisor divides");
+        // only `MIN / -1` traps; a variable divisor traps on 0
+        debug.assert(tr == (if f == 2 || f == 3 then 1usize else 0usize), "a constant divisor has no zero trap");
+    }
+    let (c0, _, _) = compile_isel(&ld.m, 0, false).unwrap();
+    debug.assert(has_masked_word(c0.code.as_slice(), 0xffe0_fc00u32, 0x9bc0_7c00u32), "u64 / 10 is umulh");
+    let (c1, _, _) = compile_isel(&ld.m, 1, false).unwrap();
+    debug.assert(has_masked_word(c1.code.as_slice(), 0xffe0_fc00u32, 0x9b40_7c00u32), "i32 % 7 is smulh");
+    debug.assert(has_masked_word(c1.code.as_slice(), 0xffe0_8000u32, 0x9b00_8000u32), "i32 % 7 takes q * 7 off by msub");
+    let (c5, _, _) = compile_isel(&ld.m, 5, false).unwrap();
+    debug.assert(has_masked_word(c5.code.as_slice(), 0xffff_ffe0u32, 0x9a9f_37e0u32), "u64 / (2^63 + 1) is cset hs");
 }
 
 test fn isel_fault_paths() {
