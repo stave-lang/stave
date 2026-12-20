@@ -61,7 +61,7 @@ pub const SCRATCH_G2: u8 = 17;
 pub const SCRATCH_V0: u8 = 30;
 pub const SCRATCH_V1: u8 = 31;
 
-// Fault kinds matching `stage1/x64` and stage0 `ErrorKind`.
+// Fault kinds, numbered as `x64.cg` numbers them.
 pub const FK_UNSUPPORTED: u8 = 0;
 pub const FK_MALFORMED: u8 = 1;
 pub const FK_ENCODE: u8 = 2;
@@ -259,7 +259,8 @@ pub fn ck(r: Result<(), asm.EncError>) -> Result<(), Fault> {
     }
 }
 
-// Appends the fault text matching `crates/stave-codegen-a64` (`Error::fmt`).
+// Appends the fault's text. The fn is the fault's own when it has one, else `f` (`NONE`: outside
+// a fn).
 pub fn push_fault(buf: &mut vec.Vec<u8>, e: &Fault, f: u32) {
     if e.kind == FK_OBJ {
         bytes.push_str(buf, "ELF writer: ");

@@ -376,7 +376,7 @@ test fn profiles_capabilities_and_fault_texts() {
     debug.assert(profile.Feats.is_alloc_fpr(asm.VReg.vn(0)) && profile.Feats.is_alloc_fpr(asm.VReg.vn(29)) && !profile.Feats.is_alloc_fpr(asm.VReg.vn(8)) && !profile.Feats.is_alloc_fpr(asm.VReg.vn(31)), "FPOOL excludes v8..v15 and v30..v31");
     debug.assert(profile.Feats.is_saved_fpr(asm.VReg.vn(8)) && profile.Feats.is_saved_fpr(asm.VReg.vn(15)) && !profile.Feats.is_saved_fpr(asm.VReg.vn(7)), "v8..v15 saved");
 
-    // Fault strings matching stage0 (`crates/stave-codegen-a64`).
+    // Fault texts.
     debug.assert(fault_text_is(&profile.unsup("vectors wider than 128 bits"), 7, "aarch64 backend: unsupported in fn #7: vectors wider than 128 bits"), "unsupported text");
     debug.assert(fault_text_is(&profile.bad("value %3 out of range"), profile.NONE, "aarch64 backend: malformed IR: value %3 out of range"), "malformed text");
     debug.assert(fault_text_is(&profile.not_built("inst.add"), 0, "aarch64 backend: not built in fn #0: inst.add"), "not built text");

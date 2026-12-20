@@ -149,7 +149,7 @@ test fn lru_cache_prefers_scratch_and_evicts_lru() {
             Result.Err(_) => { debug.assert(false, "14 GPRs available"); }
         }
     }
-    // Pinning all 14 exhausts the pool with the stage0 message.
+    // Pinning all 14 exhausts the pool.
     g.gpin = cg.GPOOL;
     match g.alloc_g() {
         Result.Ok(_) => { debug.assert(false, "pool full"); }
