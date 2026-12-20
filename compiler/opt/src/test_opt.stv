@@ -412,23 +412,10 @@ test fn c3b_keeps_the_branch_of_loads_traps_heavy_arms_and_other_types() {
 
 test fn c3b_keeps_a_join_whose_param_is_an_index() {
     // the bounds audit proves `%3 < 4` from each edge into b3; a select would leave it no edge
-    let head = ["stave.ir 4 \"x86_64-linux-v2\" release opt", "type t0 int u 32", "type t1 int u size", "type t2 bool", "type t3 array t0 4", "type t4 ref t3", "type t5 ref t0", "fn @0 m.pick(t4, t0) -> t0 {", "b0(%0: t4, %1: t0):", "  %2 = lt t2 %1 4", "  cbr %2 b1() b2()", "b1():", "  br b3(%1)", "b2():", "  br b3(3)", "b3(%3: t0):"];
-    let mut index = vec.Vec::<&str>.new();
-    let mut plain = vec.Vec::<&str>.new();
-    for k in 0..head.len() {
-        index.push(head[k]);
-        plain.push(head[k]);
-    }
-    let tail_index = ["  %4 = cast t1 %3", "  %5 = addr.elem t5 %0 %4", "  %6 = load t0 %5", "  ret %6", "}"];
-    let tail_plain = ["  %4 = add.wrap t0 %3 1", "  ret %4", "}"];
-    for k in 0..tail_index.len() {
-        index.push(tail_index[k]);
-    }
-    for k in 0..tail_plain.len() {
-        plain.push(tail_plain[k]);
-    }
-    let (kept, _) = cleaned(index.as_slice());
-    let (conv, _) = cleaned(plain.as_slice());
+    let index = ["stave.ir 4 \"x86_64-linux-v2\" release opt", "type t0 int u 32", "type t1 int u size", "type t2 bool", "type t3 array t0 4", "type t4 ref t3", "type t5 ref t0", "fn @0 m.pick(t4, t0) -> t0 {", "b0(%0: t4, %1: t0):", "  %2 = lt t2 %1 4", "  cbr %2 b1() b2()", "b1():", "  br b3(%1)", "b2():", "  br b3(3)", "b3(%3: t0):", "  %4 = cast t1 %3", "  %5 = addr.elem t5 %0 %4", "  %6 = load t0 %5", "  ret %6", "}"];
+    let plain = ["stave.ir 4 \"x86_64-linux-v2\" release opt", "type t0 int u 32", "type t1 int u size", "type t2 bool", "type t3 array t0 4", "type t4 ref t3", "type t5 ref t0", "fn @0 m.pick(t4, t0) -> t0 {", "b0(%0: t4, %1: t0):", "  %2 = lt t2 %1 4", "  cbr %2 b1() b2()", "b1():", "  br b3(%1)", "b2():", "  br b3(3)", "b3(%3: t0):", "  %4 = add.wrap t0 %3 1", "  ret %4", "}"];
+    let (kept, _) = cleaned(&index);
+    let (conv, _) = cleaned(&plain);
     let mut sel = vec.Vec::<u8>.new();
     bytes.push_str(&mut sel, "= select ");
     debug.assert(!kept.as_slice().contains(sel.as_slice()), "C3b: a join whose param reaches an `addr.elem` index through a cast stays a branch");
