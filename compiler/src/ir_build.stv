@@ -289,7 +289,7 @@ pub fn promote_and_opt(
     fn_nodes: &mut ragged.Ragged<u32>,
     release: bool,
     run_opt: bool,
-    full_pass: fn(&string.String, &mut model.Module, &mut vec.Vec<u8>, &mut vec.Vec<u8>) -> i32,
+    full_pass: fn(&string.String, &mut model.Module, bool, &mut vec.Vec<u8>, &mut vec.Vec<u8>) -> i32,
     want_lir: bool,
     lir_out: &mut Option<vec.Vec<u8>>,
     want_ir: bool,
@@ -337,9 +337,10 @@ pub fn promote_and_opt(
                     Option.None => {}
                 }
             }
+            // m is canonical here: `remove_proven_checks` on the whole module ends in `canon.restore`
             if release && run_opt {
                 let mut o_txt = vec.Vec::<u8>.new();
-                let rc = full_pass(file, m, &mut o_txt, err);
+                let rc = full_pass(file, m, want_opt, &mut o_txt, err);
                 if rc != EXIT_OK { return rc; }
                 if !check_audit(&*m, "opt", err) { return EXIT_BUG; }
                 if want_opt { *opt_out = Option.Some(o_txt); }

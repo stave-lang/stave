@@ -89,11 +89,12 @@ pub fn base_pass(file: &string.String, m: &mut model.Module, err: &mut vec.Vec<u
     return optimize_direct(file, m, &lim, 0, SHOW_OUTPUT, false, false, &mut out, err);
 }
 
-// Runs the full release optimizer (`--passes=full`) on `release checked` module `m`, writing the
-// verified canonical `LEVEL_OPT` IR text into `out` (exit 3 on verifier failure).
-pub fn full_pass(file: &string.String, m: &mut model.Module, out: &mut vec.Vec<u8>, err: &mut vec.Vec<u8>) -> i32 {
+// Runs the full release optimizer (`--passes=full`) on canonical `release checked` module `m`,
+// writing the verified canonical `LEVEL_OPT` IR text into `out` when `want_text` (exit 3 on
+// verifier failure; the result is verified either way).
+pub fn full_pass(file: &string.String, m: &mut model.Module, want_text: bool, out: &mut vec.Vec<u8>, err: &mut vec.Vec<u8>) -> i32 {
     let lim = decide.Limits.table();
-    return optimize_direct(file, m, &lim, lim.rounds, SHOW_OUTPUT, false, true, out, err);
+    return optimize_in(file, m, &lim, lim.rounds, SHOW_OUTPUT, false, want_text, true, no_after, out, err);
 }
 
 // What `ir opt` prints: the `inline` dump, the module after X or after C* of the last round, or
@@ -210,7 +211,7 @@ fn finish_phase(file: &string.String, ph: &str, m: &mut model.Module, want_out: 
 }
 
 fn optimize_direct(file: &string.String, m: &mut model.Module, lim: &decide.Limits, n: u64, show: u8, verify: bool, want_text: bool, out: &mut vec.Vec<u8>, err: &mut vec.Vec<u8>) -> i32 {
-    return optimize_in(file, m, lim, n, show, verify, want_text, no_after, out, err);
+    return optimize_in(file, m, lim, n, show, verify, want_text, false, no_after, out, err);
 }
 
 fn no_after(_m: &mut model.Module, _r: u64, _ph: u8) {}
@@ -222,12 +223,13 @@ fn no_after(_m: &mut model.Module, _r: u64, _ph: u8) {}
 // every phase of every round (P4). `after(m, r, ph)` runs on the canonical module after phase ph
 // (SHOW_INLINE, SHOW_CLEAN, SHOW_OUTPUT) of round r (0 for B) before it is checked.
 pub fn optimize(file: &string.String, m: &mut model.Module, lim: &decide.Limits, n: u64, show: u8, verify: bool, after: fn(&mut model.Module, u64, u8), out: &mut vec.Vec<u8>, err: &mut vec.Vec<u8>) -> i32 {
-    return optimize_in(file, m, lim, n, show, verify, true, after, out, err);
+    return optimize_in(file, m, lim, n, show, verify, true, false, after, out, err);
 }
 
-// `optimize`; without `want_text` nothing is printed into out (the module is still checked).
-fn optimize_in(file: &string.String, m: &mut model.Module, lim: &decide.Limits, n: u64, show: u8, verify: bool, want_text: bool, after: fn(&mut model.Module, u64, u8), out: &mut vec.Vec<u8>, err: &mut vec.Vec<u8>) -> i32 {
-    canon.canon(m);
+// `optimize`; without `want_text` nothing is printed into out (the module is still checked). With
+// `canonical` m is canonical already and is not canonicalized first.
+fn optimize_in(file: &string.String, m: &mut model.Module, lim: &decide.Limits, n: u64, show: u8, verify: bool, want_text: bool, canonical: bool, after: fn(&mut model.Module, u64, u8), out: &mut vec.Vec<u8>, err: &mut vec.Vec<u8>) -> i32 {
+    if !canonical { canon.canon(m); }
     let mut r: u64 = 1;
     while r <= n {
         let last = r == n;
