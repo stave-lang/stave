@@ -13,6 +13,7 @@
 // - Fold values are `ir.arith`'s; an outcome it refuses (a trap, an op or a type it does not fold)
 //   keeps the instruction.
 import facts;
+import fconst;
 import ir.arith;
 import ir.generated.ir_text_terminals as term;
 import ir.generated.opt_table;
@@ -527,6 +528,64 @@ impl Body {
         return (true, rk, ri);
     }
 
+    // Operand row x as an `f32` or `f64` constant: (is one, single, bits).
+    fn float_const(&self, x: usize) -> (bool, bool, u64) {
+        if self.ok.as_slice()[x] != model.O_CONST { return (false, false, 0); }
+        let c = self.oi.as_slice()[x] as usize;
+        let k = self.ck.as_slice()[c];
+        if k != model.C_F32 && k != model.C_F64 { return (false, false, 0); }
+        return (true, k == model.C_F32, self.cb.as_slice()[c]);
+    }
+
+    // C2 floats: instruction i (op `op`, `n` operands from row lo) on `f32`/`f64` constants, by
+    // `fconst`: (folds, the result constant's kind, its value: an int's as (hi, lo), a float's
+    // bits in lo).
+    fn float_fold(&self, m: &model.Module, op: u16, i: usize, lo: usize, n: usize) -> (bool, u8, u64, u64) {
+        let r = vtypes.classify(m, self.i_ty.as_slice()[i]);
+        let rf = r.k == vtypes.K_FLOAT && (r.fmt == vtypes.F32 || r.fmt == vtypes.F64);
+        let rs = r.fmt == vtypes.F32;
+        let rk = if rs then model.C_F32 else model.C_F64;
+        let (fa, sa, a) = self.float_const(lo);
+        let ck = vtypes.cast_kind(op);
+        if ck != 255 {
+            if n != 1 { return (false, 0, 0, 0); }
+            if fa {
+                if ck == vtypes.C_SAT && r.k == vtypes.K_INT {
+                    let v = fconst.to_int_sat(sa, a, arith.IntTy.new(r.bits as% u8, r.signed));
+                    return (true, model.C_INT, v.hi, v.lo);
+                }
+                if !rf || (ck != vtypes.C_EXACT && ck != vtypes.C_ROUND) { return (false, 0, 0, 0); }
+                // `cast` widens f32 to f64 only; `cast.round` also narrows, and keeps a format
+                if sa == rs {
+                    if ck != vtypes.C_ROUND || fconst.is_nan(sa, a) { return (false, 0, 0, 0); }
+                    return (true, rk, 0, a);
+                }
+                if ck == vtypes.C_EXACT && rs { return (false, 0, 0, 0); }
+                let (ok, b) = fconst.convert(rs, a);
+                return (ok, rk, 0, b);
+            }
+            let (ci, hi, v) = self.int_const(m, lo);
+            if !ci || !rf || (ck != vtypes.C_EXACT && ck != vtypes.C_ROUND) || !vtypes.fits_word(hi, v) { return (false, 0, 0, 0); }
+            let neg = vtypes.is_neg(hi);
+            return (true, rk, 0, fconst.from_int(rs, neg, if neg then 0u64 -% v else v));
+        }
+        if n == 1 {
+            if !fa || !rf || sa != rs { return (false, 0, 0, 0); }
+            let (ok, b) = fconst.unary(op, rs, a);
+            return (ok, rk, 0, b);
+        }
+        let (fb, sb, b) = self.float_const(lo + 1);
+        if !fa || !fb || sa != sb { return (false, 0, 0, 0); }
+        if vtypes.is_compare(op) {
+            if r.k != vtypes.K_BOOL { return (false, 0, 0, 0); }
+            let (ok, v) = fconst.compare(op, sa, a, b);
+            return (ok, model.C_INT, 0, v);
+        }
+        if !rf || sa != rs { return (false, 0, 0, 0); }
+        let (ok, v) = fconst.binary(op, rs, a, b);
+        return (ok, rk, 0, v);
+    }
+
     // C2 identities of instruction i (op `op`, `n` operands from row lo): the operand its result
     // is, by `ID_FLAGS`; a `select` whose two arms are the same operand is that operand.
     fn identity(&self, m: &model.Module, op: u16, i: usize, lo: usize, n: usize) -> (bool, u8, u32) {
@@ -574,7 +633,16 @@ impl Body {
             let x = if v == 1 then lo + 1 else lo + 2;
             return (true, self.ok.as_slice()[x], self.oi.as_slice()[x]);
         }
-        if f != opt_table.FOLD_INT || n == 0 || n > 2 { return (false, 0, 0); }
+        if (f != opt_table.FOLD_INT && f != opt_table.FOLD_NUM) || n == 0 || n > 2 { return (false, 0, 0); }
+        if f == opt_table.FOLD_NUM {
+            let (fl, k, hi, bits) = self.float_fold(&*m, op, i, lo, n);
+            if fl {
+                let at = col.ids(self.ck.len());
+                self.ck.push(k);
+                self.cb.push(if k == model.C_INT then m.wide.intern(hi, bits) as u64 else bits);
+                return (true, model.O_CONST, at);
+            }
+        }
         let (ca, ah, al) = self.int_const(&*m, lo);
         let mut cb = true;
         let mut b = arith.I128.{ hi: 0, lo: 0 };

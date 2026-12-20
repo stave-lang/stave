@@ -28,8 +28,9 @@
 #              is a constant field index or an array index constant below the length), `lanes`
 #              (the vector or mask op neither traps nor accesses memory)
 #   fold       `int`: folded when every operand is an int constant (a trapping op only when it
-#              does not trap); `cond`: folded when the condition (operand 0) is a constant;
-#              `no`: never folded
+#              does not trap); `num`: as `int`, and also when every operand is an `f32` or `f64`
+#              constant (opt-passes.md C2 "Floats"); `cond`: folded when the condition (operand 0)
+#              is a constant; `no`: never folded
 
 [limits]
 threshold = 32
@@ -51,25 +52,25 @@ unreachable = 0
 name = "add"
 weight = 1
 removable = "float"
-fold = "int"
+fold = "num"
 
 [[op]]
 name = "sub"
 weight = 1
 removable = "float"
-fold = "int"
+fold = "num"
 
 [[op]]
 name = "mul"
 weight = 1
 removable = "float"
-fold = "int"
+fold = "num"
 
 [[op]]
 name = "div"
 weight = 1
 removable = "float"
-fold = "int"
+fold = "num"
 
 [[op]]
 name = "rem"
@@ -81,13 +82,13 @@ fold = "int"
 name = "neg"
 weight = 1
 removable = "float"
-fold = "int"
+fold = "num"
 
 [[op]]
 name = "abs"
 weight = 1
 removable = "float"
-fold = "no"
+fold = "num"
 
 [[op]]
 name = "sqrt"
@@ -129,13 +130,13 @@ fold = "no"
 name = "min"
 weight = 1
 removable = "float"
-fold = "no"
+fold = "num"
 
 [[op]]
 name = "max"
 weight = 1
 removable = "float"
-fold = "no"
+fold = "num"
 
 [[op]]
 name = "min_num"
@@ -315,37 +316,37 @@ fold = "no"
 name = "eq"
 weight = 1
 removable = "yes"
-fold = "int"
+fold = "num"
 
 [[op]]
 name = "ne"
 weight = 1
 removable = "yes"
-fold = "int"
+fold = "num"
 
 [[op]]
 name = "lt"
 weight = 1
 removable = "yes"
-fold = "int"
+fold = "num"
 
 [[op]]
 name = "le"
 weight = 1
 removable = "yes"
-fold = "int"
+fold = "num"
 
 [[op]]
 name = "gt"
 weight = 1
 removable = "yes"
-fold = "int"
+fold = "num"
 
 [[op]]
 name = "ge"
 weight = 1
 removable = "yes"
-fold = "int"
+fold = "num"
 
 [[op]]
 name = "select"
@@ -357,7 +358,7 @@ fold = "cond"
 name = "cast"
 weight = 1
 removable = "yes"
-fold = "int"
+fold = "num"
 
 [[op]]
 name = "cast.wrap"
@@ -369,13 +370,13 @@ fold = "int"
 name = "cast.sat"
 weight = 1
 removable = "yes"
-fold = "int"
+fold = "num"
 
 [[op]]
 name = "cast.round"
 weight = 1
 removable = "yes"
-fold = "no"
+fold = "num"
 
 [[op]]
 name = "cast.try"

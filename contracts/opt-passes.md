@@ -335,9 +335,27 @@ type, `bool`, or `char`; `bits` is R's width, 64 for `int s|u size` on every cur
   gives it a type); the verifier admits one only in -2^63 ..= 2^64 - 1, and for `cast` only one
   that R holds.
 
-This is checked-ir.md "Ops" applied to constants; stave-ir `arith` computes the same. Floats,
-vectors, masks, aggregates, `mul.wide`, `cast.round`, `cast.try`, and `check.bounds` never fold
-to a constant.
+This is checked-ir.md "Ops" applied to constants; stave-ir `arith` computes the same.
+
+*Floats.* An instruction whose op's `fold` is `num` also folds when its operands are `f32` or
+`f64` constants (by their IEEE bits) as below, and every use of its result reads the result
+constant. Each result is the IEEE one, rounded to nearest even in the operands' format (an `f32`
+op is computed in `f32`, never in `f64` and then narrowed), and is never folded when it is a NaN:
+the NaN bits a target makes are not fixed (checked-ir.md "Ops"), so a NaN stays an instruction.
+
+- `add sub mul div` of two constants of the result's format; `neg` (the sign bit flipped) and
+  `abs` (cleared) of one; `min max` of two, -0.0 below +0.0, none of them a NaN.
+- `eq ne lt le gt ge` of two constants of one format, result `bool`: IEEE, -0.0 equal to +0.0,
+  with a NaN operand only `ne` true.
+- `cast` of an `f32` constant to `f64` (exact); `cast.round` of an `f64` constant to `f32`
+  (nearest even), of an `f32` constant to `f64`, or of a constant to its own format (its bits);
+  `cast` and `cast.round` of an int constant to `f32` or `f64` (the nearest float, ties to even;
+  `cast` takes only one that converts exactly, so it never rounds).
+- `cast.sat` of an `f32` or `f64` constant to an int type: NaN is 0, any other value truncated
+  toward zero and clamped to the type's range (checked-ir.md "Casts").
+
+A float op never traps, so I1 holds. Vectors, masks, aggregates, `f16` and `bf16`, `rem` of
+floats, `mul.wide`, `cast.try`, and `check.bounds` never fold to a constant.
 
 *Identities.* An instruction with two operands, one of them an int constant `k` and the other
 any operand `x`, whose result type R is an int type or `bool`, is deleted when a row below names
@@ -1690,6 +1708,51 @@ b0(%0: t1, %1: t1):
   %4 = ne t2 %0 %1
   %5 = and t2 %3 %4
   ret %5
+}
+```
+
+### 10.14 Floats (C2)
+
+`t0` is `float 32`, `t1` `float 64`, `t2` `int s 8`, `t3` `bool`. `%1` rounds in `f32`: 1 +
+2^-24 is a tie between 1.0 and its successor, and goes to the even 1.0 (`0x3f800000`). `%2` of
+`-0.0` and `+0.0` is `-0.0`. `%3` is +inf. `%4` is a NaN and stays. `%5` clamps -1000.0 to -128,
+`%6` sends a NaN to 0. `%7` compares a NaN: false. `%8` is the tie 2^24 + 1 between 2^24 and
+2^24 + 2, rounded to the even 2^24.
+
+```
+fn @0 m.f(t1) -> t1 {
+b0(%0: t1):
+  %1 = add t0 0x3f800000 0x33800000
+  %2 = min t1 0x8000000000000000 0x0000000000000000
+  %3 = div t1 0x3ff0000000000000 0x0000000000000000
+  %4 = div t1 0x0000000000000000 0x0000000000000000
+  %5 = cast.sat t2 0xc08f400000000000
+  %6 = cast.sat t2 0x7ff8000000000000
+  %7 = lt t3 0x7ff8000000000000 0x3ff0000000000000
+  %8 = cast.round t0 16777217
+  %9 = cast t1 %1
+  %10 = cast t1 %8
+  %11 = add t1 %9 %10
+  %12 = add t1 %11 %2
+  %13 = select t1 %7 %4 %12
+  %14 = cast t1 %5
+  %15 = add t1 %13 %14
+  %16 = add t1 %15 %3
+  %17 = add t1 %16 %0
+  ret %17
+}
+```
+
+C2 folds every float op on constants in one sweep: `%9` = 1.0, `%10` = 2^24, `%11` = 16777217.0,
+`%12` the same (`+ -0.0`), the `select` on false reads `%12`, `%14 = cast t1 -128` = -128.0,
+`%15` = 16777089.0, `%16` = +inf; `%4` stays (its result is a NaN) and goes in C6 with `%6`,
+both unread. `canon` keeps one type, `float 64`, now `t0`:
+
+```
+fn @0 m.f(t0) -> t0 {
+b0(%0: t0):
+  %1 = add t0 0x7ff0000000000000 %0
+  ret %1
 }
 ```
 

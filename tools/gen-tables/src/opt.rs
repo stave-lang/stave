@@ -27,7 +27,7 @@ pub const REMOVABLE: [(&str, &str); 5] =
     [("no", "No"), ("yes", "Yes"), ("float", "Float"), ("const-index", "ConstIndex"), ("lanes", "Lanes")];
 
 /// `fold` values: table spelling (the Stave code is the index).
-pub const FOLD: [(&str, &str); 3] = [("no", "No"), ("int", "Int"), ("cond", "Cond")];
+pub const FOLD: [(&str, &str); 4] = [("no", "No"), ("int", "Int"), ("cond", "Cond"), ("num", "Num")];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
