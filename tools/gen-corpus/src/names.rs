@@ -38,80 +38,24 @@ pub fn push_pascal(out: &mut String, w: &str) {
 mod tests {
     use super::*;
 
-    const RESERVED: [&str; 66] = [
-        "fn",
-        "let",
-        "mut",
-        "const",
-        "struct",
-        "enum",
-        "trait",
-        "impl",
-        "for",
-        "in",
-        "while",
-        "loop",
-        "if",
-        "then",
-        "else",
-        "match",
-        "return",
-        "break",
-        "continue",
-        "pub",
-        "import",
-        "as",
-        "from",
-        "needs",
-        "dispatch",
-        "unsafe",
-        "extern",
-        "self",
-        "true",
-        "false",
-        "tail",
-        "masked",
-        "scalar",
-        "exact",
-        "align",
-        "copy",
-        "type",
-        "view",
-        "scope",
-        "spawn",
-        "strict",
-        "emulate",
-        "test",
-        "allocator",
-        "kernel",
-        "static",
-        "requires",
-        "ensures",
-        "rec",
-        "without",
-        "invariant",
-        "decreases",
-        "ghost",
-        "pure",
-        "spec",
-        "forall",
-        "exists",
-        "derive",
-        "async",
-        "await",
-        "yield",
-        "effect",
-        "never",
-        "io",
-        "std",
-        "main",
-    ];
+    /// Words the grammar does not reserve that the vocabulary still avoids.
+    const AVOIDED: [&str; 4] = ["never", "io", "std", "main"];
+
+    /// The words of the grammar's `Keywords` rule.
+    fn keywords() -> Vec<&'static str> {
+        let g = include_str!("../../../contracts/grammar.ebnf");
+        let start = g.find("\nKeywords ").expect("a Keywords rule in contracts/grammar.ebnf") + 1;
+        let end = start + g[start..].find(';').expect("the end of the Keywords rule");
+        g[start..end].split('"').skip(1).step_by(2).collect()
+    }
 
     #[test]
     fn vocabulary_is_clean_and_unique() {
+        let reserved = keywords();
+        assert!(reserved.contains(&"fn") && reserved.contains(&"effect"), "{reserved:?}");
         let mut all: Vec<&str> = NOUNS.iter().chain(VERBS.iter()).copied().collect();
         for w in &all {
-            assert!(!RESERVED.contains(w), "{w}");
+            assert!(!reserved.contains(w) && !AVOIDED.contains(w), "{w}");
             assert!(w.bytes().all(|b| b.is_ascii_lowercase()), "{w}");
         }
         all.sort_unstable();
