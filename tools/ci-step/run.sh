@@ -146,8 +146,37 @@ case "$step" in
   # The pinned stage1 seed (tools/seed/SEED): `seed fetch`, `seed verify [release] [debug]`,
   # `seed tools`, `seed make --tag TAG [--from stage0|FILE] [--ddc]`, `seed verify-rotation` (not in `check`).
   seed) sh tools/ci-step/seed.sh "$@" ;;
-  # The unit tests of the stage1 library packages and of stage1 itself.
-  stage1-test) run_stave test compiler/prims/seq && run_stave test compiler/prims/gpu && run_stave test compiler/ir && run_stave test compiler/opt && run_stave test compiler/obj && run_stave test compiler/be && run_stave test compiler/x64 && run_stave test compiler/ptx && run_stave test compiler/wasm && run_stave test compiler/a64 && run_stave test compiler/betool && run_stave test compiler/irmut && run_stave test compiler/gpu_front && run_stave test compiler/gpu_sema && run_stave test compiler/gpu_opt && run_stave test compiler/daemon && run_stave test compiler ;;
+  # The unit tests of the stage1 library packages and of stage1 itself (`stage1-test PKG...`: those
+  # packages, one after another). The packages run at once, at most `STAVE_JOBS` (else the CPU
+  # count) of them, `compiler` first; each one's output goes to target/stage1-test/<pkg>.log and is
+  # printed in package order afterwards, then one `stage1-test: PKG: exit E, S s` line each.
+  # compiler/prims/seq runs with STAVE_TEST_VERIFY_LINK=1: each of its shared `test fn`
+  # executables is also linked alone and compared, and at least one must be. Exit: the status of
+  # the first failing package in that order, else 1 if none was verified.
+  stage1-test)
+           if [ $# -gt 0 ]; then
+             for _p in "$@"; do run_stave test "$_p" || exit $?; done
+             exit 0
+           fi
+           _pkgs="compiler/prims/seq compiler/prims/gpu compiler/ir compiler/opt compiler/obj compiler/be compiler/x64 compiler/ptx compiler/wasm compiler/a64 compiler/betool compiler/irmut compiler/gpu_front compiler/gpu_sema compiler/gpu_opt compiler/daemon compiler"
+           _d="$PWD/target/stage1-test"
+           mkdir -p "$_d"
+           for _p in $_pkgs; do rm -f "$_d/$(echo "$_p" | tr / _).log" "$_d/$(echo "$_p" | tr / _).rc"; done
+           # the stage1 binary exists before the packages share it
+           run_stave -V >/dev/null
+           printf '%s\n' compiler $_pkgs | awk '!seen[$0]++' | xargs -n 1 -P "${STAVE_JOBS:-$(nproc)}" sh -c 'n=$(echo "$3" | tr / _); v=; [ "$3" = compiler/prims/seq ] && v=1; t0=$(date +%s); STAVE_TEST_VERIFY_LINK=$v sh "$1" stage1-test "$3" >"$2/$n.log" 2>&1; rc=$?; echo "$rc $(( $(date +%s) - t0 ))" >"$2/$n.rc"' sh "$0" "$_d"
+           _rc=0
+           for _p in $_pkgs; do cat "$_d/$(echo "$_p" | tr / _).log"; done
+           for _p in $_pkgs; do
+             read -r _e _s <"$_d/$(echo "$_p" | tr / _).rc"
+             echo "stage1-test: $_p: exit $_e, $_s s"
+             if [ "$_rc" = 0 ] && [ "$_e" != 0 ]; then _rc=$_e; fi
+           done
+           if ! grep -q '^stave: test fns: [1-9][0-9]* shared executables equal their own links$' "$_d/compiler_prims_seq.log"; then
+             echo "stage1-test: compiler/prims/seq: no shared test fn executable was verified" >&2
+             if [ "$_rc" = 0 ]; then _rc=1; fi
+           fi
+           exit "$_rc" ;;
   # LANG.md is at most 18000 tokens, ceil(bytes / 4) (no build).
   lang-budget) sh tools/ci-step/lang-budget.sh LANG.md 18000 ;;
   # No new class of fns with the same code in the shipped trees (stage1 with ir, prims, std, runtime
