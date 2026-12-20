@@ -305,17 +305,19 @@ impl cg.Cg {
                 cg.ck(self.a.mov_mr(simd.size_of(to.w), dm, r))?;
             } else if fsh.lane.k == vtypes.K_FLOAT && to.lane.k == vtypes.K_INT {
                 let t = self.vint(to)?;
-                // the lane as f64 in cg.xs0()
-                match self.vprec(fsh)? {
-                    inst.Prec.F64 => { cg.ck(self.a.movs(inst.Prec.F64, cg.xs0(), asm.XRm.M(sm)))?; }
-                    inst.Prec.F32 => { cg.ck(self.a.cvts2s(inst.Prec.F32, cg.xs0(), asm.XRm.M(sm)))?; }
-                }
+                let p = self.vprec(fsh)?;
                 if kind == vtypes.C_TRY {
+                    // the lane as f64 in cg.xs0()
+                    match p {
+                        inst.Prec.F64 => { cg.ck(self.a.movs(inst.Prec.F64, cg.xs0(), asm.XRm.M(sm)))?; }
+                        inst.Prec.F32 => { cg.ck(self.a.cvts2s(inst.Prec.F32, cg.xs0(), asm.XRm.M(sm)))?; }
+                    }
                     let some_lbl = self.a.new_label();
                     self.float_try_int(r, t, fail, some_lbl)?;
                     cg.ck(self.a.bind(some_lbl))?;
                 } else {
-                    self.f64_to_int_sat(r, t)?;
+                    cg.ck(self.a.movs(p, cg.xs0(), asm.XRm.M(sm)))?;
+                    self.float_to_int_sat(p, cg.xs0(), r, t)?;
                 }
                 cg.ck(self.a.mov_mr(simd.size_of(to.w), dm, r))?;
             } else if fsh.lane.k == vtypes.K_INT && to.lane.k == vtypes.K_FLOAT {

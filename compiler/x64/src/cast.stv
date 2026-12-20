@@ -20,7 +20,6 @@ import std.vec;
 const F64_2P63: i64 = 0x43e0_0000_0000_0000;
 const F64_2P64: i64 = 0x43f0_0000_0000_0000;
 const F64_M2P63: i64 = 0xc3e0_0000_0000_0000u64 as% i64;
-const F64_M1: i64 = 0xbff0_0000_0000_0000u64 as% i64;
 
 fn prec(f: u32) -> Result<inst.Prec, cg.Fault> {
     if f == vtypes.F32 { return Result.Ok(inst.Prec.F32); }
@@ -440,9 +439,9 @@ impl cg.Cg {
                 match to {
                     cg.Sk.Float(tf) => { return self.float_to_float(ff, tf, a, v); }
                     cg.Sk.Int(t) => {
-                        self.f64_work(a, ff)?;
+                        let (x, p) = self.float_work(a, ff)?;
                         let r = self.alloc_g()?;
-                        self.f64_to_int_sat(r, t)?;
+                        self.float_to_int_sat(p, x, r, t)?;
                         return self.bind_g(v, r);
                     }
                     _ => {}
@@ -568,58 +567,120 @@ impl cg.Cg {
         return cg.ck(self.a.cvts2s(inst.Prec.F32, cg.xs0(), asm.XRm.X(cg.xs0())));
     }
 
+    // The float operand a of format f in a register the cast may overwrite, and its precision:
+    // a's own register when this is its last use, else `cg.xs0()`.
+    fn float_work(&mut self, a: cg.Opnd, f: u32) -> Result<(asm.Xmm, inst.Prec), cg.Fault> {
+        if f == vtypes.F64 || f == vtypes.F32 {
+            let p = prec(f)?;
+            if a.kind == model.O_VALUE && self.takeable(a.id) && self.vreg_x(a.id).is_some() {
+                let x = self.take_x(a, p)?;
+                return Result.Ok((x, p));
+            }
+            self.copy_to_x(a, p, cg.xs0())?;
+            return Result.Ok((cg.xs0(), p));
+        }
+        let g = self.read_g(a)?;
+        self.half_to_f32(g, f == vtypes.BF16, cg.xs0())?;
+        return Result.Ok((cg.xs0(), inst.Prec.F32));
+    }
+
+    // The address of the float constant with bits `bits` (the low 32 for `F32`) in the pool.
+    pub fn fpool_bits(&mut self, p: inst.Prec, bits: u64) -> asm.Mem {
+        let n: usize = match p {
+            inst.Prec.F32 => 4usize,
+            inst.Prec.F64 => 8usize,
+        };
+        let mut b = [0u8; 8];
+        for k in 0..8usize {
+            b[k] = (bits >> ((k * 8) as u64)) as% u8;
+        }
+        return self.vpool_mem(&b[0..n]);
+    }
+
+    // The address of v as a `p` in the pool; v is a value of that format.
+    pub fn fpool(&mut self, p: inst.Prec, v: f64) -> asm.Mem {
+        return match p {
+            inst.Prec.F32 => self.fpool_bits(p, mem.f32_bits(v as~ f32) as u64),
+            inst.Prec.F64 => self.fpool_bits(p, mem.f64_bits(v)),
+        };
+    }
+
     pub fn f64_const(&mut self, x: asm.Xmm, bits: i64) -> Result<(), cg.Fault> {
         cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, bits))?;
         return cg.ck(self.a.mov_xg(asm.Size.Q, x, cg.S0));
     }
 
-    // r = the float in `cg.xs0()` as a `t`: saturating, truncating, NaN to 0. Clobbers both
-    // scratch `xmm` registers.
-    pub fn f64_to_int_sat(&mut self, r: asm.Gpr, t: arith.IntTy) -> Result<(), cg.Fault> {
-        let lmax = self.a.new_label();
-        let lzero = self.a.new_label();
+    // r = the float in x (precision p) as a `t`: saturating, truncating, NaN to 0. Overwrites x
+    // and clobbers `cg.S0`.
+    pub fn float_to_int_sat(&mut self, p: inst.Prec, x: asm.Xmm, r: asm.Gpr, t: arith.IntTy) -> Result<(), cg.Fault> {
+        let mut q = p;
+        let single = match p {
+            inst.Prec.F32 => true,
+            inst.Prec.F64 => false,
+        };
+        // 2^31 - 1 and 2^32 - 1 are not f32 values: those bounds and the 64-bit code take the
+        // exact f64 of an f32
+        if single && t.bits >= 32 {
+            cg.ck(self.a.cvts2s(inst.Prec.F32, x, asm.XRm.X(x)))?;
+            q = inst.Prec.F64;
+        }
+        if t.bits <= 32 {
+            let hi = self.fpool(q, (t.max().lo as% i64) as~ f64);
+            let lo = self.fpool(q, (t.min().lo as% i64) as~ f64);
+            if !t.signed {
+                // `max` returns its second operand when either one is NaN and for two zeros:
+                // NaN and -0.0 become +0.0. Then 0 <= x <= max(t) and the truncation is exact.
+                cg.ck(self.a.sse(inst.SseOp.Max, q, x, asm.XRm.M(lo)))?;
+                cg.ck(self.a.sse(inst.SseOp.Min, q, x, asm.XRm.M(hi)))?;
+                return cg.ck(self.a.cvtts2si(q, if t.bits == 32 then asm.Size.Q else asm.Size.D, r, asm.XRm.X(x)));
+            }
+            // PF = x is NaN: the SSE arithmetic between `ucomis` and `cmovp` leaves the flags
+            self.a.alu_rr(inst.AluOp.Xor, asm.Size.D, cg.S0, cg.S0);
+            cg.ck(self.a.ucomis(q, x, asm.XRm.X(x)))?;
+            cg.ck(self.a.sse(inst.SseOp.Min, q, x, asm.XRm.M(hi)))?;
+            cg.ck(self.a.sse(inst.SseOp.Max, q, x, asm.XRm.M(lo)))?;
+            cg.ck(self.a.cvtts2si(q, asm.Size.Q, r, asm.XRm.X(x)))?;
+            return cg.ck(self.a.cmov(asm.Cond.P, asm.Size.Q, r, asm.Rm.R(cg.S0)));
+        }
+        // 64 bits: the conversion is exact below 2^63 in magnitude and gives i64::MIN for NaN
+        // and every value out of its range; the rare cases follow the common path
         let done = self.a.new_label();
-        if !t.signed && t.bits == 64 {
-            let lhigh = self.a.new_label();
-            self.f64_const(cg.xs1(), F64_2P64)?;
-            cg.ck(self.a.ucomis(inst.Prec.F64, cg.xs0(), asm.XRm.X(cg.xs1())))?;
-            cg.ck(self.a.jcc(asm.Cond.Ae, lmax))?;
-            self.f64_const(cg.xs1(), F64_2P63)?;
-            cg.ck(self.a.ucomis(inst.Prec.F64, cg.xs0(), asm.XRm.X(cg.xs1())))?;
-            cg.ck(self.a.jcc(asm.Cond.Ae, lhigh))?;
-            self.f64_const(cg.xs1(), F64_M1)?;
-            cg.ck(self.a.ucomis(inst.Prec.F64, cg.xs0(), asm.XRm.X(cg.xs1())))?;
-            cg.ck(self.a.jcc(asm.Cond.Be, lzero))?;
-            cg.ck(self.a.cvtts2si(inst.Prec.F64, asm.Size.Q, r, asm.XRm.X(cg.xs0())))?;
-            cg.ck(self.a.jmp(done))?;
-            cg.ck(self.a.bind(lhigh))?;
-            cg.ck(self.a.sse(inst.SseOp.Sub, inst.Prec.F64, cg.xs0(), asm.XRm.X(cg.xs1())))?;
-            cg.ck(self.a.cvtts2si(inst.Prec.F64, asm.Size.Q, r, asm.XRm.X(cg.xs0())))?;
-            cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, -0x7fff_ffff_ffff_ffff - 1))?;
-            self.a.alu_rr(inst.AluOp.Xor, asm.Size.Q, r, cg.S0);
-            cg.ck(self.a.jmp(done))?;
-            cg.ck(self.a.bind(lmax))?;
-            cg.ck(self.a.mov_ri(asm.Size.Q, r, -1))?;
-            cg.ck(self.a.jmp(done))?;
-            cg.ck(self.a.bind(lzero))?;
-            self.a.alu_rr(inst.AluOp.Xor, asm.Size.D, r, r);
+        cg.ck(self.a.cvtts2si(inst.Prec.F64, asm.Size.Q, r, asm.XRm.X(x)))?;
+        if t.signed {
+            // `cmp r, 1` overflows only for i64::MIN, which is right for x <= -2^63
+            cg.ck(self.a.alu_ri(inst.AluOp.Cmp, asm.Size.Q, r, 1))?;
+            cg.ck(self.a.jcc(asm.Cond.No, done))?;
+            let zero = self.fpool(inst.Prec.F64, 0.0);
+            cg.ck(self.a.ucomis(inst.Prec.F64, x, asm.XRm.M(zero)))?;
+            // `mov` leaves the flags
+            cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, 0x7fff_ffff_ffff_ffff))?;
+            cg.ck(self.a.cmov(asm.Cond.A, asm.Size.Q, r, asm.Rm.R(cg.S0)))?;
+            cg.ck(self.a.mov_ri(asm.Size.D, cg.S0, 0))?;
+            cg.ck(self.a.cmov(asm.Cond.P, asm.Size.Q, r, asm.Rm.R(cg.S0)))?;
             return cg.ck(self.a.bind(done));
         }
-        self.f64_const(cg.xs1(), F64_2P63)?;
-        cg.ck(self.a.ucomis(inst.Prec.F64, cg.xs0(), asm.XRm.X(cg.xs1())))?;
+        // a non-negative result is exact (-1 < x < 2^63); else x <= -1, NaN, or x >= 2^63
+        let lmax = self.a.new_label();
+        let lzero = self.a.new_label();
+        self.a.test_rr(asm.Size.Q, r, r);
+        cg.ck(self.a.jcc(asm.Cond.Ns, done))?;
+        let p63 = self.fpool_bits(inst.Prec.F64, F64_2P63 as% u64);
+        let p64 = self.fpool_bits(inst.Prec.F64, F64_2P64 as% u64);
+        cg.ck(self.a.ucomis(inst.Prec.F64, x, asm.XRm.M(p63)))?;
+        cg.ck(self.a.jcc(asm.Cond.B, lzero))?;
+        cg.ck(self.a.ucomis(inst.Prec.F64, x, asm.XRm.M(p64)))?;
         cg.ck(self.a.jcc(asm.Cond.Ae, lmax))?;
-        cg.ck(self.a.ucomis(inst.Prec.F64, cg.xs0(), asm.XRm.X(cg.xs0())))?;
-        cg.ck(self.a.jcc(asm.Cond.P, lzero))?;
-        cg.ck(self.a.cvtts2si(inst.Prec.F64, asm.Size.Q, r, asm.XRm.X(cg.xs0())))?;
+        cg.ck(self.a.sse(inst.SseOp.Sub, inst.Prec.F64, x, asm.XRm.M(p63)))?;
+        cg.ck(self.a.cvtts2si(inst.Prec.F64, asm.Size.Q, r, asm.XRm.X(x)))?;
+        cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, -0x7fff_ffff_ffff_ffff - 1))?;
+        self.a.alu_rr(inst.AluOp.Xor, asm.Size.Q, r, cg.S0);
         cg.ck(self.a.jmp(done))?;
         cg.ck(self.a.bind(lmax))?;
-        cg.ck(self.a.mov_ri(asm.Size.Q, r, 0x7fff_ffff_ffff_ffff))?;
+        cg.ck(self.a.mov_ri(asm.Size.Q, r, -1))?;
         cg.ck(self.a.jmp(done))?;
         cg.ck(self.a.bind(lzero))?;
         self.a.alu_rr(inst.AluOp.Xor, asm.Size.D, r, r);
-        cg.ck(self.a.bind(done))?;
-        if t.bits < 64 { return self.clamp(r, t, true, true, true); }
-        return Result.Ok(());
+        return cg.ck(self.a.bind(done));
     }
 
     fn float_to_float(&mut self, ff: u32, tf: u32, a: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
