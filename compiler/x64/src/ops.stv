@@ -1369,7 +1369,7 @@ impl cg.Cg {
         self.copy_to_g(n, asm.RCX)?;
         if op == tk.IR_T_SHL_DOT_WRAP {
             cg.ck(self.a.alu_ri(inst.AluOp.And, asm.Size.D, asm.RCX, (bits - 1) as% i64))?;
-        } else {
+        } else if !self.masked_below(n, bits)? {
             cg.ck(self.a.alu_ri(inst.AluOp.Cmp, asm.Size.Q, asm.RCX, bits as% i64))?;
             self.jtrap(asm.Cond.Ae, cg.PK_OVERFLOW)?;
         }
@@ -1377,6 +1377,31 @@ impl cg.Cg {
         cg.ck(self.a.shift_cl(sop, asm.Size.Q, asm.Rm.R(r)))?;
         if is_shl { self.norm(r, t)?; }
         return self.bind_g(v, r);
+    }
+
+    // Whether the int operand o is defined earlier in this block by `and x c` with a constant c
+    // below `lim`: its value is below `lim` too.
+    fn masked_below(&self, o: cg.Opnd, lim: u64) -> Result<bool, cg.Fault> {
+        if o.kind != model.O_VALUE || self.pos > self.cur_inst { return Result.Ok(false); }
+        let lo = self.cur_inst - self.pos;
+        let mut i = self.cur_inst;
+        while i > lo {
+            i = i - 1;
+            if self.ins_res(i) != o.id { continue; }
+            if self.op(i) != tk.IR_T_KW_AND { return Result.Ok(false); }
+            let a = self.args(i);
+            if a.n != 2 { return Result.Ok(false); }
+            for k in 0..2u32 {
+                match self.int_const(self.arg(a, k)?) {
+                    Option.Some(c) => {
+                        if c.hi == 0 && c.lo < lim { return Result.Ok(true); }
+                    }
+                    Option.None => {}
+                }
+            }
+            return Result.Ok(false);
+        }
+        return Result.Ok(false);
     }
 
     // `popcount clz ctz`.

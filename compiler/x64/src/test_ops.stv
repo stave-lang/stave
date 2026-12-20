@@ -425,6 +425,37 @@ test fn float_constants_are_pool_operands() {
     debug.assert(has_rip_op(c5.code.code.as_slice(), &maxsd), "max_num with a constant reads it from the pool");
 }
 
+test fn masked_shift_amounts_skip_the_range_check() {
+    let lines = [
+        "type t0 int u 64",
+        "type t1 int u 32",
+        "main @0",
+        "fn @0 t.main() -> t1 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @1 t.shl_masked(t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = and t0 %1 63",
+        "  %3 = shl t0 %0 %2",
+        "  ret %3",
+        "}",
+        "fn @2 t.shl_wide_mask(t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = and t0 %1 64",
+        "  %3 = shl t0 %0 %2",
+        "  ret %3",
+        "}",
+    ];
+    let ld = load_ir(&lines);
+    // `cmp rcx, 64` only where the mask lets the amount reach 64
+    let cmp64: [u8; 4] = [0x48, 0x83, 0xf9, 0x40];
+    let c1 = compile_ok(&ld, 1);
+    debug.assert(!has_bytes(c1.code.code.as_slice(), &cmp64) && !c1.stack.traps, "an amount masked to 0..63 needs no range check");
+    let c2 = compile_ok(&ld, 2);
+    debug.assert(has_bytes(c2.code.code.as_slice(), &cmp64) && c2.stack.traps, "an amount masked with 64 is checked");
+}
+
 test fn shifts_counts_and_mul_wide() {
     let lines = [
         "type t0 int s 8",
