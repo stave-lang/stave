@@ -16,8 +16,29 @@ fi
 export PATH="$HOME/.cargo/bin:$PATH"
 step="${1:-}"; [ $# -gt 0 ] && shift
 usage() {
-  echo "usage: run.sh fmt|stave-fmt|clippy|build|test [ARGS]|stage1-rules|stage1-gate|stage1-fmt-gate|stage1-ir-gate [K/N]|stage1-irmut|stage1-opt-gate|stage1-be-gate [UNIT...]|stage1-selfhost-gate|stage1-run-test-gate|stage1-explain-gate|stage1-dump-goldens|stage1-guards [SECTION...]|stage1-conformance|seed fetch|verify|make|verify-rotation|stage1-test|gen|gen-check|gen-stale|lang-budget|dup-gate|check|check-gates|check-gates-rest|golden-guard|unsafe-diff|gpu-ptx-gate|gpu-run|gpu-sanitize|wasm-gate|agent-eval ARGS|bench [ARGS]|cargo ARGS" >&2
+  echo "usage: run.sh fmt|stave-fmt|clippy|build|test [ARGS]|stage1-rules|stage1-gate|stage1-fmt-gate|stage1-ir-gate [K/N]|stage1-irmut|stage1-opt-gate|stage1-be-gate [UNIT...]|stage1-selfhost-gate|stage1-run-test-gate|stage1-explain-gate|stage1-dump-goldens|stage1-guards [SECTION...]|stage1-conformance|seed fetch|verify|tools|cached-b|make|verify-rotation|stage1-test|gen|gen-check|gen-stale|lang-budget|dup-gate|check|check-gates|check-gates-rest|golden-guard|unsafe-diff|gpu-ptx-gate|gpu-run|gpu-sanitize|wasm-gate|agent-eval ARGS|bench [ARGS]|cargo ARGS" >&2
   exit 2
+}
+# Sets s1_run to a stage1 built from this tree's sources. target/stage1-run/stave.key holds the
+# content key (tools/ci-step/stage1-key.sh) of the tree it was built from: a binary of another key
+# is replaced by the cached B of this key, else by a build with the pinned seed.
+stage1_run_bin() {
+  s1_key=$(sh "$PWD/tools/ci-step/stage1-key.sh") || exit 1
+  s1_run="$PWD/target/stage1-run/stave"
+  if [ -x "$s1_run" ] && [ "$(cat "$s1_run.key" 2>/dev/null)" = "$s1_key" ]; then
+    return 0
+  fi
+  mkdir -p "$PWD/target/stage1-run"
+  _new="$s1_run.new.$$"
+  if sh "$PWD/tools/ci-step/seed.sh" cached-b "$s1_key" "$_new" 2>/dev/null; then
+    echo "run.sh: stage1 for tree key $(printf '%.8s' "$s1_key"): cached B" >&2
+  else
+    echo "run.sh: stage1 for tree key $(printf '%.8s' "$s1_key"): building with the seed" >&2
+    _seed=$(sh "$PWD/tools/ci-step/seed.sh" fetch) || exit 1
+    PATH="/bin:/usr/bin" STAVE_STD_DIR="$PWD" timeout 1800 "$_seed" build "$PWD/compiler" -o "$_new" || { rm -f "$_new"; exit 1; }
+  fi
+  mv "$_new" "$s1_run"
+  echo "$s1_key" >"$s1_run.key"
 }
 # Run a stave CLI command via STAVE_STAGE1_BIN or a seed-built stage1. Its caches (the built GPU
 # host shim) go under target/, never under $HOME.
@@ -29,19 +50,44 @@ run_stave() {
     fi
     STAVE_STD_DIR="$PWD" XDG_CACHE_HOME="$PWD/target/stave-cache" "$STAVE_STAGE1_BIN" "$@"
   else
-    _s1="$PWD/target/stage1-run/stave"
-    if [ ! -x "$_s1" ]; then
-      mkdir -p "$PWD/target/stage1-run"
-      _seed=$(sh "$PWD/tools/ci-step/seed.sh" fetch) || exit 1
-      PATH="/bin:/usr/bin" STAVE_STD_DIR="$PWD" timeout 1800 "$_seed" build "$PWD/compiler" -o "$_s1" || exit 1
-    fi
+    stage1_run_bin
+    _s1="$s1_run"
     STAVE_STD_DIR="$PWD" XDG_CACHE_HOME="$PWD/target/stave-cache" "$_s1" "$@"
   fi
+}
+# tstep STEP [ARGS...]: `run.sh STEP ARGS`, its wall time appended to target/check/times.tsv.
+tstep() {
+  _t0=$(date +%s)
+  _rc=0
+  "$0" "$@" 9>&- || _rc=$?
+  mkdir -p "$PWD/target/check"
+  [ -s "$PWD/target/check/times.tsv" ] || printf 'start_epoch\tstep\tseconds\trc\n' >"$PWD/target/check/times.tsv"
+  printf '%s\t%s\t%s\t%s\n' "$_t0" "$1" "$(($(date +%s) - _t0))" "$_rc" >>"$PWD/target/check/times.tsv"
+  return "$_rc"
+}
+# One full `check` at a time per host: the lock is shared by every checkout of the user. A second
+# `check` is refused with the holder's line (STAVE_CHECK_WAIT=1 waits instead). Only this process
+# holds the lock (the steps run with fd 9 closed): it ends with the check, whatever a step left.
+take_check_lock() {
+  command -v flock >/dev/null 2>&1 || { echo "run.sh: flock not found: no check lock" >&2; return 0; }
+  _lock="${XDG_CACHE_HOME:-$HOME/.cache}/stave/check.lock"
+  mkdir -p "${_lock%/*}"
+  exec 9>>"$_lock"
+  if ! flock -n 9; then
+    echo "run.sh: another full check holds $_lock: $(cat "$_lock" 2>/dev/null)" >&2
+    if [ -z "${STAVE_CHECK_WAIT:-}" ]; then
+      echo "run.sh: refusing to start a second check (STAVE_CHECK_WAIT=1 waits for it)" >&2
+      exit 75
+    fi
+    echo "run.sh: waiting for it" >&2
+    flock 9
+  fi
+  printf 'pid %s in %s since %s\n' "$$" "$PWD" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$_lock"
 }
 # Verify the pinned seed fixed point once and share the resulting stage1 binary across `check` steps.
 ensure_stage1_bin() {
   if [ -z "${STAVE_STAGE1_BIN:-}" ] && [ -f "$PWD/tools/seed/SEED" ]; then
-    "$0" seed verify release
+    tstep seed verify release
     STAVE_STAGE1_BIN="$PWD/target/seed/verify/release/B"
     export STAVE_STAGE1_BIN
   fi
@@ -98,7 +144,7 @@ case "$step" in
   # annotation and `expected.*` expectation with stage1.
   stage1-conformance) run_stave test tests/conformance "$@" ;;
   # The pinned stage1 seed (tools/seed/SEED): `seed fetch`, `seed verify [release] [debug]`,
-  # `seed make --tag TAG [--from stage0|FILE] [--ddc]`, `seed verify-rotation` (not in `check`).
+  # `seed tools`, `seed make --tag TAG [--from stage0|FILE] [--ddc]`, `seed verify-rotation` (not in `check`).
   seed) sh tools/ci-step/seed.sh "$@" ;;
   # The unit tests of the stage1 library packages and of stage1 itself.
   stage1-test) run_stave test compiler/prims/seq && run_stave test compiler/prims/gpu && run_stave test compiler/ir && run_stave test compiler/opt && run_stave test compiler/obj && run_stave test compiler/be && run_stave test compiler/x64 && run_stave test compiler/ptx && run_stave test compiler/wasm && run_stave test compiler/a64 && run_stave test compiler/betool && run_stave test compiler/irmut && run_stave test compiler/gpu_front && run_stave test compiler/gpu_sema && run_stave test compiler/gpu_opt && run_stave test compiler/daemon && run_stave test compiler ;;
@@ -120,13 +166,14 @@ case "$step" in
   # `stage1-conformance`, `stage1-gate`, `stage1-test`, `stage1-ir-gate`, `stage1-opt-gate`,
   # `stage1-selfhost-gate`, `stage1-run-test-gate`, `stage1-dump-goldens`, `stage1-be-gate`, and
   # `wasm-gate`.
+  # Each step's wall time is appended to target/check/times.tsv; `check` holds a host-wide lock.
   # No hash manifest under tests/golden/ (they live in target/golden-manifest/; no build).
   golden-guard) ROOT="$PWD" sh -c '. tools/ci-step/golden-lib.sh && golden_hash_guard' ;;
   check-gates-rest)
-           ensure_stage1_bin; "$0" golden-guard; "$0" stage1-rules; "$0" stave-fmt; "$0" stage1-fmt-gate; "$0" stage1-explain-gate; "$0" gen-stale; "$0" lang-budget; "$0" dup-gate ;;
+           ensure_stage1_bin; tstep golden-guard; tstep stage1-rules; tstep stave-fmt; tstep stage1-fmt-gate; tstep stage1-explain-gate; tstep gen-stale; tstep lang-budget; tstep dup-gate ;;
   check-gates)
-           ensure_stage1_bin; "$0" check-gates-rest; "$0" stage1-guards; "$0" stage1-conformance; "$0" stage1-gate; "$0" stage1-test; "$0" stage1-ir-gate; "$0" stage1-opt-gate; "$0" stage1-selfhost-gate; "$0" stage1-run-test-gate; "$0" stage1-dump-goldens; "$0" stage1-be-gate obj objdyn plan layout x64fn x64mod irbuild stack x64enc x64vex x64evex a64enc a64simd a64mod a64fn; "$0" wasm-gate ;;
-  check)   ensure_stage1_bin; "$0" check-gates ;;
+           ensure_stage1_bin; "$0" check-gates-rest; tstep stage1-guards; tstep stage1-conformance; tstep stage1-gate; tstep stage1-test; tstep stage1-ir-gate; tstep stage1-opt-gate; tstep stage1-selfhost-gate; tstep stage1-run-test-gate; tstep stage1-dump-goldens; tstep stage1-be-gate obj objdyn plan layout x64fn x64mod irbuild stack x64enc x64vex x64evex a64enc a64simd a64mod a64fn; tstep wasm-gate ;;
+  check)   take_check_lock; ensure_stage1_bin; "$0" check-gates 9>&- ;;
   unsafe-diff) sh tools/ci-step/unsafe-diff.sh ;;
   gpu-ptx-gate|ptx-gate) sh tools/ci-step/gpu-ptx-gate.sh ;;
   gpu-run) sh tools/ci-step/gpu-run.sh ;;
@@ -138,12 +185,7 @@ case "$step" in
   agent-eval)
            cargo build -q --locked --release -p agent-eval
            ensure_stage1_bin
-           _s1="${STAVE_STAGE1_BIN:-$PWD/target/stage1-run/stave}"
-           if [ ! -x "$_s1" ]; then
-             mkdir -p "$PWD/target/stage1-run"
-             _seed=$(sh "$PWD/tools/ci-step/seed.sh" fetch) || exit 1
-             PATH="/bin:/usr/bin" STAVE_STD_DIR="$PWD" timeout 1800 "$_seed" build "$PWD/compiler" -o "$_s1" || exit 1
-           fi
+           if [ -n "${STAVE_STAGE1_BIN:-}" ]; then _s1="$STAVE_STAGE1_BIN"; else stage1_run_bin; _s1="$s1_run"; fi
            STAVE_STD_DIR="$PWD" target/release/agent-eval --stave "$_s1" --out target/agent-eval/result.json \
              --work target/agent-eval/work "$@" ;;
   bench)   sh bench/run.sh "$@" ;;

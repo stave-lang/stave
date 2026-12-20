@@ -54,11 +54,37 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+      # B is a function of the seed, the packages `compiler` imports, std/ and runtime/: the key
+      # is the hash of those files (tools/ci-step/stage1-key.sh). A cached B was verified when it
+      # was stored, so a hit skips the three builds; a push to main re-verifies anyway.
+      - id: key
+        run: |
+          echo "b=$(sh tools/ci-step/stage1-key.sh)" >> "$GITHUB_OUTPUT"
+          echo "betool=$(sh tools/ci-step/stage1-key.sh tool compiler/betool)" >> "$GITHUB_OUTPUT"
+          echo "irmut=$(sh tools/ci-step/stage1-key.sh tool compiler/irmut)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/stave/b/${{ steps.key.outputs.b }}
+          key: stave-b-${{ steps.key.outputs.b }}
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/stave/tools/${{ steps.key.outputs.betool }}
+            ~/.cache/stave/tools/${{ steps.key.outputs.irmut }}
+          key: stave-tools-${{ steps.key.outputs.betool }}-${{ steps.key.outputs.irmut }}
       - run: sh tools/ci-step/run.sh seed verify release
+        env:
+          STAVE_B_REVERIFY: ${{ github.event_name == 'push' && '1' || '' }}
+      # betool and irmut are built here once; the gate legs download them with B.
+      - run: sh tools/ci-step/run.sh seed tools
       - uses: actions/upload-artifact@v4
         with:
           name: stage1-bin
-          path: target/seed/verify/release/B
+          path: |
+            target/seed/verify/release/B
+            target/seed/verify/release/B.verified
+            target/seed/verify/release/betool
+            target/seed/verify/release/irmut
           retention-days: 1
   # The parts of `run.sh check` run side by side: one after another they are longer than a job
   # may take on a slow runner. The `gates` matrix lists every part, and the shards of one step
@@ -79,10 +105,15 @@ jobs:
         with:
           name: stage1-bin
           path: target/seed-bin
+      # Gates that need betool or irmut read these paths instead of building the tool.
       - if: needs.seed.result == 'success'
         run: |
-          chmod +x target/seed-bin/B
-          echo "STAVE_STAGE1_BIN=$PWD/target/seed-bin/B" >> "$GITHUB_ENV"
+          chmod +x target/seed-bin/B target/seed-bin/betool target/seed-bin/irmut
+          {
+            echo "STAVE_STAGE1_BIN=$PWD/target/seed-bin/B"
+            echo "STAVE_BETOOL_BIN=$PWD/target/seed-bin/betool"
+            echo "STAVE_IRMUT_BIN=$PWD/target/seed-bin/irmut"
+          } >> "$GITHUB_ENV"
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-user binutils-aarch64-linux-gnu
       # Beside each hash manifest the leg writes its item manifest (MANIFEST.items, the item kinds
       # of tools/ci-step/golden-lib.sh), which the report uses to say where a dump changed.

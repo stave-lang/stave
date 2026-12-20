@@ -14,6 +14,17 @@
 #       instead (offline and host runs), held to the same hash and size.
 #   tools/ci-step/run.sh seed verify [release] [debug]
 #       The fixed point above, once per named mode (default: both). Prints the size and sha256 of B.
+#       B is cached by content key (tools/ci-step/stage1-key.sh) under <cache>/stave/b/<key>/B,
+#       where <cache> is $XDG_CACHE_HOME or $HOME/.cache: a hit copies B to target/seed/verify/
+#       release/B and skips the seed and the three builds, since only a verified B is stored.
+#       `B.verified` beside it names the key and sha256 of B: a gate that finds its own tree's
+#       key there may rely on B == C.
+#       STAVE_B_REVERIFY=1 builds anyway and requires the bytes to equal a cached B.
+#   tools/ci-step/run.sh seed tools
+#       betool and irmut, built by the verified release B into target/seed/verify/release/ and
+#       cached under <cache>/stave/tools/<key>/ by their own keys.
+#   tools/ci-step/run.sh seed cached-b KEY OUT
+#       Copies the cached B of KEY to OUT; exit 1 when there is none.
 #   tools/ci-step/run.sh seed make --tag TAG [--from stage0|FILE] [--ddc]
 #       Maker (host): builds the fixed point of the committed tree starting from the pinned seed
 #       (`--from FILE`: another stage1 binary; `--from stage0`: the Rust compiler built from this
@@ -39,7 +50,7 @@
 #   parent HEX64|none        sha256 of the seed that built it (none: built by stage0)
 #   ddc HEX40|none           stage0 commit that rebuilt the same source to the same bytes
 #   ddc-seed HEX64|none      sha256 of the seed that rebuild covered
-# Env: STAVE_SEED, STAVE_SEED_BASE, STAVE_SEED_REPO (default stave-lang/stave: the release host of
+# Env: STAVE_B_REVERIFY, STAVE_SEED, STAVE_SEED_BASE, STAVE_SEED_REPO (default stave-lang/stave: the release host of
 # `make`'s url), STAVE_SEED_SOURCE (40-hex commit SHA when `make` runs without git),
 # XDG_CACHE_HOME. Exit: 0 ok, 1 a check failed, 2 bad command line.
 set -eu
@@ -52,7 +63,7 @@ TMP=""
 trap 'if [ -n "$TMP" ]; then rm -rf "$TMP"; fi' EXIT
 
 usage() {
-  echo "usage: seed.sh fetch|verify [release] [debug]|make --tag TAG [--from stage0|FILE] [--ddc]|verify-rotation" >&2
+  echo "usage: seed.sh fetch|verify [release] [debug]|tools|cached-b KEY OUT|make --tag TAG [--from stage0|FILE] [--ddc]|verify-rotation" >&2
   exit 2
 }
 die() {
@@ -112,17 +123,50 @@ need_host() {
   { [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ]; } || die "the seed is x86_64-linux; this host is $(uname -s) $(uname -m)"
 }
 
+# cache_base: the directory of the stave caches ($XDG_CACHE_HOME/stave, else $HOME/.cache/stave).
+cache_base() {
+  if [ -n "${XDG_CACHE_HOME:-}" ]; then
+    echo "$XDG_CACHE_HOME/stave"
+  elif [ -n "${HOME:-}" ]; then
+    echo "$HOME/.cache/stave"
+  else
+    die "neither XDG_CACHE_HOME nor HOME is set"
+  fi
+}
+
+# cache_get KIND KEY NAME OUT: copies the cached file NAME of KEY to OUT when its sha256 is the
+# recorded one.
+cache_get() {
+  cg_dir="$(cache_base)/$1/$2"
+  [ -f "$cg_dir/$3" ] && [ -f "$cg_dir/$3.sha256" ] || return 1
+  [ "$(sha_of "$cg_dir/$3")" = "$(cat "$cg_dir/$3.sha256")" ] || return 1
+  cp "$cg_dir/$3" "$4" || return 1
+  chmod 0755 "$4"
+}
+
+# cache_put KIND KEY NAME FILE: stores FILE as NAME of KEY unless KEY is there; the entry appears
+# whole or not at all.
+cache_put() {
+  cp_root="$(cache_base)/$1"
+  [ ! -d "$cp_root/$2" ] || return 0
+  mkdir -p "$cp_root"
+  TMP=$(mktemp -d "$cp_root/tmp.XXXXXX")
+  # A cache that cannot be written (disk full, read-only home) costs the next run a rebuild only.
+  if cp "$4" "$TMP/$3" && sha_of "$4" >"$TMP/$3.sha256"; then
+    mv "$TMP" "$cp_root/$2" 2>/dev/null || rm -rf "$TMP"
+  else
+    rm -rf "$TMP"
+  fi
+  TMP=""
+}
+
+key_of() { sh "$ROOT/tools/ci-step/stage1-key.sh" "$@"; }
+
 # fetch_pin PINFILE: the seed of that pin file, from the cache or downloaded; its path in seed_path.
 fetch_pin() {
   load_pin "$1"
   need_host
-  if [ -n "${XDG_CACHE_HOME:-}" ]; then
-    cache="$XDG_CACHE_HOME/stave/seed"
-  elif [ -n "${HOME:-}" ]; then
-    cache="$HOME/.cache/stave/seed"
-  else
-    die "neither XDG_CACHE_HOME nor HOME is set"
-  fi
+  cache="$(cache_base)/seed"
   dest="$cache/$p_sha"
   if [ -f "$dest" ] && check_elf "$dest" 2>/dev/null; then
     seed_path="$dest"
@@ -184,12 +228,28 @@ cmd_verify() {
     case "$m" in release | debug) modes="$modes $m" ;; *) usage ;; esac
   done
   [ -n "$modes" ] || modes=" release debug"
-  use_pin
-  seed="$seed_path"
+  load_pin "$PIN"
+  seed=""
+  key=$(key_of)
   for mode in $modes; do
     d="$OUT/verify/$mode"
     rm -rf "$d"
     mkdir -p "$d"
+    cached=""
+    if [ "$mode" = release ] && cache_get b "$key" B "$d/B"; then
+      cached="$d/B.cached"
+      mv "$d/B" "$cached"
+      if [ -z "${STAVE_B_REVERIFY:-}" ]; then
+        mv "$cached" "$d/B"
+        printf '%s %s\n' "$key" "$(sha_of "$d/B")" >"$d/B.verified"
+        echo "seed: [release] cached B of key $(short "$key") (fixed point verified when stored; $(size_of "$d/B") bytes, sha256 $(sha_of "$d/B"))"
+        continue
+      fi
+    fi
+    if [ -z "$seed" ]; then
+      use_pin
+      seed="$seed_path"
+    fi
     echo "seed: [$mode] seed -> A"
     build_with "$seed" "$mode" "$d/A" "$d/a.log" || die "[$mode] the seed does not build stage1"
     echo "seed: [$mode] A -> B"
@@ -208,8 +268,37 @@ cmd_verify() {
     if [ "$mode" = release ] && cmp -s "$seed" "$d/B"; then
       echo "seed: [release] the seed is this tree's stage1"
     fi
+    if [ "$mode" = release ]; then
+      if [ -n "$cached" ] && ! cmp -s "$cached" "$d/B"; then
+        differ "$cached" "$d/B"
+        die "[release] B differs from the cached B of key $(short "$key"): the build is not deterministic"
+      fi
+      printf '%s %s\n' "$key" "$(sha_of "$d/B")" >"$d/B.verified"
+      cache_put b "$key" B "$d/B"
+    fi
   done
   echo "seed: verify ok (${modes# })"
+}
+
+# cmd_tools: betool and irmut next to the verified release B.
+cmd_tools() {
+  d="$OUT/verify/release"
+  key=$(key_of)
+  [ -f "$d/B.verified" ] && [ "$(cut -d' ' -f1 "$d/B.verified")" = "$key" ] || die "no verified release B for this tree: run \`seed verify release\` first"
+  for t in betool irmut; do
+    tkey=$(key_of tool "compiler/$t")
+    if cache_get tools "$tkey" "$t" "$d/$t"; then
+      echo "seed: $t: cached (key $(short "$tkey"))"
+      continue
+    fi
+    echo "seed: B -> $t"
+    if ! run 1800 "$d/B" build "$ROOT/compiler/$t" -o "$d/$t" >"$d/$t.log" 2>&1; then
+      tail -n 40 "$d/$t.log" >&2
+      die "B does not build $t"
+    fi
+    cache_put tools "$tkey" "$t" "$d/$t"
+  done
+  echo "seed: tools ok"
 }
 
 cmd_make() {
@@ -386,6 +475,15 @@ case "$cmd" in
     echo "$seed_path"
     ;;
   verify) cmd_verify "$@" ;;
+  tools)
+    [ $# -eq 0 ] || usage
+    cmd_tools
+    ;;
+  cached-b)
+    [ $# -eq 2 ] || usage
+    case "$2" in /*) cb_out="$2" ;; *) cb_out="$CALLER/$2" ;; esac
+    cache_get b "$1" B "$cb_out"
+    ;;
   make) cmd_make "$@" ;;
   verify-rotation)
     [ $# -eq 0 ] || usage
