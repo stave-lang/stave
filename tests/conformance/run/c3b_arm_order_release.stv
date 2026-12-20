@@ -1,0 +1,28 @@
+//~ ARGS --release
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Overflow at c3b_arm_order_release.stv:18:15"
+// An `if` whose arm adds into two joined values, the later one first, becomes selects in release:
+// of the two adds that overflow, the first in the arm still traps.
+import std.vec;
+
+fn opaque(x: i32) -> i32 {
+    let mut v = vec.Vec::<i32>.new();
+    v.push(x);
+    return v.as_slice()[0];
+}
+
+fn st(c: bool, s0: i32, t0: i32, a: i32, b: i32) -> i32 {
+    let mut s = s0;
+    let mut t = t0;
+    if c {
+        t = t + b;
+        s = s + a;
+    }
+    return s -% t;
+}
+
+fn main() -> i32 {
+    let m = opaque(2147483647);
+    let one = opaque(1);
+    return st(one == 1, m, m, one, one);
+}

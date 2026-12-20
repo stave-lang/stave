@@ -436,15 +436,18 @@ arm: `cbr c J(a..) J(b..)`), and:
 
 Then `H` keeps its instructions, takes the moved instructions of `T`'s arm and then of `F`'s in
 their order, and then, per position `j` not of the first kind, in order: when plain, `%s = select
-t c a b` (`t` the param's type, no site); or, when `a` is `T`'s accumulating `r = op x y`, `%s = select t c y e`
-followed by the op itself on `(x, %s)` in its operand order (its result, type, and site kept);
-when `b` is `F`'s, `%s = select t c e y` and the op. `e` is the int constant with `x op e = x`: 1
-for the three `mul`s, else 0. `H` ends `br J(..)` with, per position, the operand both edges
-passed, the select's result, or the op's. The arms are deleted.
+t c a b` (`t` the param's type, no site); or, when `a` is an accumulating `r` of `T`'s arm, the
+next of that arm's accumulating ops in the arm's order, `r' = op x y` with `x` what `F`'s edge
+passes at `r'`'s position (the one at `j` when the arm's order and the positions' agree), as
+`%s = select t c y e` followed by the op itself on `(x, %s)` in its operand order (its result,
+type, and site kept); when `b` is `F`'s, likewise with `%s = select t c e y`. So each arm's
+accumulating ops keep their order. `e` is the int constant with `x op e = x`: 1 for the three
+`mul`s, else 0. `H` ends `br J(..)` with, per position, the operand both edges passed, the
+select's result, or the accumulating `r`. The arms are deleted.
 
-Nothing moved traps or touches memory, so it may run on either path; an accumulating op traps
-exactly when it did, as `x op e` never traps and is `x`; the moved instructions keep their
-order, and all of them run before the op, which could trap only where it ran before. A `select`
+Nothing moved traps or touches memory, so it may run on either path. The accumulating ops of an
+arm not taken compute `x op e`, which never traps and is `x`; the taken arm's run in its order
+after the moved instructions: the first to trap is the first that trapped, at its site. A `select`
 is never turned back into a branch (opt-rules.txt "If-conversion"). [A: a fixed sequential
 procedure in stored order; a conversion deletes arms and removes a `cbr`, and a later block of
 the order reads the edge counts and uses of the round's start, which only ever overcount, so
