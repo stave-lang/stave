@@ -496,23 +496,18 @@ type table when the module lacks them. [N: pointwise.]
 **B3. Chunk bounds.** B1 with the parts `%v = sub.sat t n k`, `n` a value and `k` an int constant,
 grouped by `(n, t, k)`.
 
-**B4. Repeated loop steps.** A *candidate* is an instruction whose op is one of `add sub mul neg
-add.wrap sub.wrap mul.wrap shl.wrap add.sat sub.sat mul.sat shl shr and or xor`, whose result type
-is an int type, and which has at most two operands. Its *key* is `(op, result type, operands)`,
-an int constant compared by value, a value by identity, any other operand as the same operand
-(section 0). A candidate is a *repeat* when every use of its result, in B4's input, is an edge
-argument. The walk visits the dominator tree of the body in preorder from `b0`, a block's
-children in ascending block number, and keeps a scope: the keys added by the blocks on the
-current path. At each candidate `i` of the visited block `x`, in order: if its key is in scope
-with result `p` added by block `a`, and `i` is a repeat, and `a` is reached from `x` (below), `i`
-is deleted and its result replaced by `p`; if its key is in scope otherwise, nothing happens; if
-its key is not in scope, it enters the scope with `i`'s result and block `x`. *Reached*: a search
-starts with the successors of `x` on a stack (targets in terminator order: `then`, `else`; the
-cases in order, then the default; one entry per edge), pops the last entry `y`, answers yes when
-`y = a`, skips `y` when already marked, else marks it, answers no once more than 4096 blocks are
-marked, and pushes `y`'s successors the same way; an empty stack answers no. [A: among equal keys
-in scope the survivor is the first in dominator preorder and instruction order; the search is a
-fixed sequential procedure on one body.]
+**B4. Repeated values.** A *candidate* is an instruction whose op is one of `add sub mul neg
+add.wrap sub.wrap mul.wrap shl.wrap add.sat sub.sat mul.sat shl shr and or xor eq ne lt le gt
+ge`, whose result type is an int type or `bool`, and which has at most two operands. Its *key* is
+`(op, result type, operands)`, an int constant compared by value, a value by identity (as in
+B4's input), any other operand as the same operand (section 0). The walk visits the dominator
+tree of the body in preorder from `b0`, a block's children in ascending block number, and keeps a
+scope: the keys added by the blocks on the current path. At each candidate `i` of the visited
+block `x`, in order: if its key is in scope with result `p`, `i` is deleted and its result
+replaced by `p`; else it enters the scope with `i`'s result. The instruction that added `p`
+dominates `i` and ran on the same operands; it computed the same result, or trapped first, so
+`i` never traps. [A: among equal keys in scope the survivor is the first in dominator preorder
+and instruction order; a fixed sequential procedure on one body.]
 
 **B5. Dead instructions.** The live values are the least set that holds: every operand of an
 instruction that is not removable (K2); every operand of every terminator (condition, scrutinee,
@@ -1474,8 +1469,7 @@ operand gets `slice.ptr` of the new type `ptr const t0` (`%0` is a shared slice)
 its one part is at depth 1, so it moves to the same place as `%4` and goes before it (an earlier
 step's insertion). B3: `%5`,
 `%6` form one group and move to directly after `%4`; `%6` reads `%5`. B4: in `b2`, `%16` has the
-key of `%14`, only branch arguments read it, and the search from `b2` pops `b1`, `b3`, then `b2`:
-it reads `%14`. B5 deletes `%15` and `%3`. Output, whole:
+key of `%14`, which dominates it: it reads `%14`. B5 deletes `%15` and `%3`. Output, whole:
 
 ```
 stave.ir 4 "x86_64-linux-v2" release opt
@@ -1542,7 +1536,8 @@ b0(%0: t1, %1: t1):
 }
 ```
 
-Output (`B4` keeps both `add.wrap`: an instruction, not a branch argument, reads each):
+Output (B4: the second `add.wrap` of the parts has the key of the first, which dominates it, and
+reads it):
 
 ```
 fn @0 main.f(t1, t1) -> t0 {
@@ -1551,11 +1546,10 @@ b0(%0: t1, %1: t1):
   %3 = slice.len t0 %0
   %4 = slice.len t0 %1
   %5 = add.wrap t0 %4 %3
-  %6 = add.wrap t0 %4 %3
-  %7 = add.wrap t0 %5 %6
-  store () %2 %7
-  %8 = load t0 %2
-  ret %8
+  %6 = add.wrap t0 %5 %5
+  store () %2 %6
+  %7 = load t0 %2
+  ret %7
 }
 ```
 
