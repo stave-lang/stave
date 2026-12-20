@@ -37,6 +37,18 @@ fn has_bytes(code: &[u8], pat: &[u8]) -> bool {
     return false;
 }
 
+// The number of `jcc`s of condition code cc (rel8 or rel32) right after a `ucomis` / `comis` of
+// a rip-relative pool operand (`0F 2E /r`, `0F 2F /r`, mod 00 r/m 101, disp32).
+fn jcc_after_pool_compare(code: &[u8], cc: u8) -> usize {
+    let mut n: usize = 0;
+    for i in 0..code.len() {
+        if i + 8 > code.len() || code[i] != 0x0f || (code[i + 1] != 0x2e && code[i + 1] != 0x2f) || (code[i + 2] & 0xc7) != 0x05 { continue; }
+        let j = i + 7;
+        if code[j] == 0x70 + cc || (j + 1 < code.len() && code[j] == 0x0f && code[j + 1] == 0x80 + cc) { n = n + 1; }
+    }
+    return n;
+}
+
 fn compile_ok(ld: &read.Loaded, f: u32, release: bool) -> func.Compiled {
     let cx = roles.ctx(&ld.m, release, features.baseline(ld.m.target));
     match func.compile(&ld.m, &cx, f) {
@@ -147,25 +159,23 @@ test fn scalar_casts_sat_round_and_try() {
     let f64_2p64: [u8; 8] = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf0, 0x43];
     // cvttsd2si (F2 REX.W 0F 2C)
     let cvttsd2si: [u8; 2] = [0x0f, 0x2c];
-    // the common path is the conversion and `test r, r; jns done` (0x0f 0x89); x < 2^63 after
-    // a negative result saturates to 0 via `jb` (0x0f 0x82)
-    let jns_pat: [u8; 2] = [0x0f, 0x89];
-    let jb_pat: [u8; 2] = [0x0f, 0x82];
-    debug.assert(has_bytes(c3.code.code.as_slice(), &f64_2p64) && has_bytes(c3.code.code.as_slice(), &cvttsd2si) && has_bytes(c3.code.code.as_slice(), &jns_pat) && has_bytes(c3.code.code.as_slice(), &jb_pat), "f64->u64 sat converts first and checks 2^63 and 2^64 off the common path");
+    // the common path is the conversion and `test r, r; jns done` (cc 9); x < 2^63 after a
+    // negative result saturates to 0 via a `jb` (cc 2) after the compare with the pool's 2^63
+    let c3c = c3.code.code.as_slice();
+    debug.assert(has_bytes(c3c, &f64_2p64) && has_bytes(c3c, &cvttsd2si) && test_release.jcc_after_compare(c3c, 9) > 0 && jcc_after_pool_compare(c3c, 2) > 0, "f64->u64 sat converts first and checks 2^63 and 2^64 off the common path");
 
     let c4 = compile_ok(&ld, 4, false);
-    // `range_jump` compares against i64::MAX and uses unsigned `ja` (0x0F 0x87), never signed `jg` (0x0F 0x8F)
+    // `range_jump` compares against i64::MAX and uses unsigned `ja` (cc 7), never signed `jg` (cc 15)
     let i64_max_le: [u8; 8] = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f];
-    let ja_pat: [u8; 2] = [0x0f, 0x87];
-    let jg_pat: [u8; 2] = [0x0f, 0x8f];
-    debug.assert(has_bytes(c4.code.code.as_slice(), &i64_max_le) && has_bytes(c4.code.code.as_slice(), &ja_pat) && !has_bytes(c4.code.code.as_slice(), &jg_pat), "u64->i64 try uses unsigned ja against i64::MAX");
+    let c4c = c4.code.code.as_slice();
+    debug.assert(has_bytes(c4c, &i64_max_le) && test_release.jcc_after_compare(c4c, 7) > 0 && test_release.jcc_after_compare(c4c, 15) == 0, "u64->i64 try uses unsigned ja against i64::MAX");
 
     let c5 = compile_ok(&ld, 5, false);
-    // `bsr S1 (r10), S0 (r11)` encodes REX 0x4D 0F BD; `bsf t2, S0 (r11)` encodes REX 0x49 0F BC; precision check uses `jae` (0x0f 0x83), never `ja` (0x0f 0x87)
+    // `bsr S1 (r10), S0 (r11)` encodes REX 0x4D 0F BD; `bsf t2, S0 (r11)` encodes REX 0x49 0F BC; precision check uses `jae` (cc 3), never `ja` (cc 7)
     let bsr_rex: [u8; 3] = [0x4d, 0x0f, 0xbd];
     let bsf_rex: [u8; 3] = [0x49, 0x0f, 0xbc];
-    let jae_pat: [u8; 2] = [0x0f, 0x83];
-    debug.assert(has_bytes(c5.code.code.as_slice(), &bsr_rex) && has_bytes(c5.code.code.as_slice(), &bsf_rex) && has_bytes(c5.code.code.as_slice(), &jae_pat) && !has_bytes(c5.code.code.as_slice(), &ja_pat), "int->f32 try checks bsr - bsf < 24 via jae");
+    let c5c = c5.code.code.as_slice();
+    debug.assert(has_bytes(c5c, &bsr_rex) && has_bytes(c5c, &bsf_rex) && test_release.jcc_after_compare(c5c, 3) > 0 && test_release.jcc_after_compare(c5c, 7) == 0, "int->f32 try checks bsr - bsf < 24 via jae");
 
     let c6 = compile_ok(&ld, 6, false);
     // `0x10ffff` upper limit in LE: ff ff 10 00; surrogate lea `[r - 0xd800]` disp32 LE: 00 28 ff ff
@@ -175,8 +185,7 @@ test fn scalar_casts_sat_round_and_try() {
 
     let c7 = compile_ok(&ld, 7, false);
     let f64_m2p63: [u8; 8] = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe0, 0xc3];
-    let jne_pat: [u8; 2] = [0x0f, 0x85];
-    debug.assert(has_bytes(c7.code.code.as_slice(), &f64_m2p63) && has_bytes(c7.code.code.as_slice(), &jne_pat), "float->int try checks -2^63 boundary and exactness via jne");
+    debug.assert(has_bytes(c7.code.code.as_slice(), &f64_m2p63) && test_release.jcc_after_compare(c7.code.code.as_slice(), 5) > 0, "float->int try checks -2^63 boundary and exactness via jne");
 
     let c8 = compile_ok(&ld, 8, false);
     debug.assert(has_bytes(c8.code.code.as_slice(), &cvtsi2sd) && !has_bytes(c8.code.code.as_slice(), &or_s0_s1) && !has_bytes(c8.code.code.as_slice(), &addsd_self), "i64->f64 uses direct signed cvtsi2sd without u64 halving");

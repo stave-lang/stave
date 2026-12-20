@@ -53,6 +53,29 @@ fn has_ordered(code: &[u8], first: &[u8], second: &[u8]) -> bool {
     };
 }
 
+// Whether `anchor` is followed by a `jcc` of condition code cc, rel8 (`70+cc`) or rel32
+// (`0F 80+cc`): `asm.Asm.finish` picks the form by distance.
+fn jcc_after(code: &[u8], anchor: &[u8], cc: u8) -> bool {
+    let n = anchor.len();
+    for i in 0..code.len() {
+        if i + n + 2 > code.len() || !code[i..i + n].eq(anchor) { continue; }
+        let j = i + n;
+        if code[j] == 0x70 + cc || (code[j] == 0x0f && code[j + 1] == 0x80 + cc) { return true; }
+    }
+    return false;
+}
+
+// A `test r, r` and a `je` (rel8 `74`, rel32 `0F 84`: `asm.Asm.finish` picks), then a `bsr`.
+fn je_before_bsr(code: &[u8]) -> bool {
+    let bsr_opc: [u8; 2] = [0x0f, 0xbd];
+    for i in 0..code.len() {
+        if i + 4 > code.len() || code[i] != 0x85 || code[i + 1] < 0xc0 { continue; }
+        let n = if code[i + 2] == 0x74 then 4usize else if code[i + 2] == 0x0f && code[i + 3] == 0x84 then 8usize else 0usize;
+        if n > 0 && i + n <= code.len() && has_bytes(&code[i + n..code.len()], &bsr_opc) { return true; }
+    }
+    return false;
+}
+
 fn compile_ok(ld: &read.Loaded, f: u32) -> func.Compiled {
     let cx = roles.ctx(&ld.m, false, features.baseline(ld.m.target));
     match func.compile(&ld.m, &cx, f) {
@@ -412,9 +435,7 @@ test fn masked_and_gather_avx_vs_avx2_paths() {
     let has_vpmaskmovd_st = has_bytes(c2.code.code.as_slice(), &p_8e);
     debug.assert(has_vpmaskmovd_ld && has_vpmaskmovd_st, "avx2 int masked load/store emits vpmaskmovd");
     debug.assert(!c1.code.code.as_slice().eq(c2.code.code.as_slice()), "avx-only masked int lowers differently from avx2");
-    let je_rel32: [u8; 2] = [0x0f, 0x84];
-    let bsr_opc: [u8; 2] = [0x0f, 0xbd];
-    debug.assert(has_ordered(c1.code.code.as_slice(), &je_rel32, &bsr_opc) && has_ordered(c2.code.code.as_slice(), &je_rel32, &bsr_opc), "masked_check emits empty-mask je bypass before bsr");
+    debug.assert(je_before_bsr(c1.code.code.as_slice()) && je_before_bsr(c2.code.code.as_slice()), "masked_check emits empty-mask je bypass before bsr");
 
     let c3 = compile_ok(&ld, 3);
     // Array of len 16 uses short gather (vpgatherdd, opc 0x90) AND slice uses split two vpgatherqd (opc 0x91) + vinserti128 ..., 1
@@ -529,10 +550,9 @@ test fn casts_shapes_permute_lookup_and_masks() {
     let c1 = compile_ok(&ld, 1);
     // Verify u32->f32 casts float constant 65536.0f32 (0x47800000 in LE: 00 00 80 47) and int->float cast.try jae
     let c_65536: [u8; 4] = [0x00, 0x00, 0x80, 0x47];
-    let cast_try_ae: [u8; 6] = [0x49, 0x83, 0xfa, 0x18, 0x0f, 0x83];
-    let cast_try_a: [u8; 6] = [0x49, 0x83, 0xfa, 0x18, 0x0f, 0x87];
+    let cmp_r10_24: [u8; 4] = [0x49, 0x83, 0xfa, 0x18];
     debug.assert(has_bytes(c1.code.code.as_slice(), &c_65536), "u32->f32 cast embeds 65536.0f32 splat");
-    debug.assert(has_bytes(c1.code.code.as_slice(), &cast_try_ae) && !has_bytes(c1.code.code.as_slice(), &cast_try_a), "int->float cast.try uses jae (not ja) for span >= 24");
+    debug.assert(jcc_after(c1.code.code.as_slice(), &cmp_r10_24, 3) && !jcc_after(c1.code.code.as_slice(), &cmp_r10_24, 7), "int->float cast.try uses jae (not ja) for span >= 24");
 
     let c2 = compile_ok(&ld, 2);
     let c3 = compile_ok(&ld, 3);

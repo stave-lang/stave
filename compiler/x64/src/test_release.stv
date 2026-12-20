@@ -68,6 +68,26 @@ pub fn count_subslice(hay: &[u8], needle: &[u8]) -> usize {
     return n;
 }
 
+// The number of `jcc`s of condition code cc (rel8 or rel32) right after a register compare: `cmp`
+// (`39 /r`, `3B /r`, `83 /7 ib`, `81 /7 id`), `test` (`85 /r`), `ucomis` / `comis` (`0F 2E /r`,
+// `0F 2F /r`). Jumps to labels take either form (`asm.Asm.finish`), so tests find them here.
+pub fn jcc_after_compare(code: &[u8], cc: u8) -> usize {
+    let mut n: usize = 0;
+    for i in 0..code.len() {
+        let c = code[i];
+        let rr = i + 1 < code.len() && code[i + 1] >= 0xc0;
+        let mut len: usize = 0;
+        if (c == 0x39 || c == 0x3b || c == 0x85) && rr { len = 2; }
+        if c == 0x83 && rr && (code[i + 1] & 0x38) == 0x38 { len = 3; }
+        if c == 0x81 && rr && (code[i + 1] & 0x38) == 0x38 { len = 6; }
+        if c == 0x0f && i + 2 < code.len() && (code[i + 1] == 0x2e || code[i + 1] == 0x2f) && code[i + 2] >= 0xc0 { len = 3; }
+        let j = i + len;
+        if len == 0 || j >= code.len() { continue; }
+        if code[j] == 0x70 + cc || (j + 1 < code.len() && code[j] == 0x0f && code[j + 1] == 0x80 + cc) { n = n + 1; }
+    }
+    return n;
+}
+
 test fn callee_saved_top_of_frame_realign_and_epilogue_sharing() {
     // Two live-across-call GPRs (rbx, r12) plus a stack slot and two returning exits:
     // release saves callee-saved registers at the top of the frame ([rbp - 8], [rbp - 16])
@@ -1153,13 +1173,10 @@ test fn branch_threading_shift_imm_u32_and_int_address_folds() {
     // `&&` / `||` (`@1` `@2` `@3`): the second compare branches to the targets of the block that
     // only tests the joined `bool`; nothing materializes it.
     let c1 = rel_code(&ld, 1);
-    let jae: [u8; 2] = [0x0f, 0x83];
-    let jb: [u8; 2] = [0x0f, 0x82];
     debug.assert(!has_pat(c1.as_slice(), &setb) && !has_pat(c1.as_slice(), &test_r9d), "a && b: no setcc, no test of the joined bool");
-    debug.assert(has_pat(c1.as_slice(), &jae) && has_pat(c1.as_slice(), &jb), "a && b: the compares branch");
+    debug.assert(jcc_after_compare(c1.as_slice(), 3) > 0 && jcc_after_compare(c1.as_slice(), 2) > 0, "a && b: the compares branch (jae, jb)");
     let c2 = rel_code(&ld, 2);
-    let je: [u8; 2] = [0x0f, 0x84];
-    debug.assert(!has_pat(c2.as_slice(), &sete) && count_subslice(c2.as_slice(), &je) == 2, "a || b: both compares branch to the then block");
+    debug.assert(!has_pat(c2.as_slice(), &sete) && jcc_after_compare(c2.as_slice(), 4) == 2, "a || b: both compares branch to the then block (je)");
     // a loop condition: the joined `bool` gets no callee-saved register either
     let c3 = rel_code(&ld, 3);
     let save_r12: [u8; 4] = [0x4c, 0x89, 0x65, 0xf0];
