@@ -1,6 +1,6 @@
 // `umap.Map` against a scan: every inserted key reads back its first value, absent keys read
-// NONE, through growth from 16 slots and after `reset` (both the refill and the shrink back to 16
-// slots past 4096).
+// NONE, through growth from 16 slots and after `reset` (a new generation, and the shrink back to
+// 16 slots past 4096).
 import umap;
 import std.debug;
 import std.idx;
@@ -81,4 +81,16 @@ test fn reset_then_reuse() {
     debug.assert(m.get(big.as_slice()[0]) == NONE, "reset past 4096 slots empties");
     let again = keys(50, 29, 40);
     check_map(&mut m, again.as_slice(), "after a large reset");
+}
+
+// Each reset is a new generation: the keys of every earlier one are gone, the same slots reused.
+test fn many_generations() {
+    let mut m = umap.Map.new();
+    for r in 0..300u64 {
+        debug.assert(m.insert(r, r as% u32) == r as% u32 && m.insert(r + 1000, 7) == 7, "new keys after a reset");
+        debug.assert(m.get(r) == r as% u32 && m.get(r + 1000) == 7, "read back");
+        if r > 0 { debug.assert(m.get(r - 1) == NONE && m.get(r + 999) == NONE, "an earlier generation's keys are gone"); }
+        m.reset();
+        debug.assert(m.get(r) == NONE && m.get(r + 1000) == NONE, "reset empties");
+    }
 }
