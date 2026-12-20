@@ -103,7 +103,9 @@ test fn every_8_bit_division() {
     }
 }
 
-test fn sweep_16_bit_divisors_and_dividends() {
+// Every 16-bit divisor in lo..hi against the edge dividends, unsigned and as an i16 bit pattern;
+// the sweep is split so that each part stays far below the per-test time limit on a loaded runner.
+fn sweep_16_bit_divisors(lo: i64, hi: i64) {
     let mut u_edges = vec.Vec::<u64>.new();
     let mut s_edges = vec.Vec::<u64>.new();
     for i in 0..300i64 {
@@ -124,7 +126,7 @@ test fn sweep_16_bit_divisors_and_dividends() {
     }
     let us = u_edges.as_slice();
     let ss = s_edges.as_slice();
-    for d in 1..0x10000i64 {
+    for d in lo..hi {
         let pu = divmagic.div_plan(d, 16, 16, false);
         for i in 0..us.len() {
             check_val(16, 16, false, pu, d, us[i]);
@@ -135,7 +137,41 @@ test fn sweep_16_bit_divisors_and_dividends() {
             check_val(16, 15, true, ps, sd, ss[i]);
         }
     }
-    // Every 16-bit dividend across the key divisor shapes
+}
+
+test fn sweep_16_bit_divisors_part_0() {
+    sweep_16_bit_divisors(1, 0x2000);
+}
+
+test fn sweep_16_bit_divisors_part_1() {
+    sweep_16_bit_divisors(0x2000, 0x4000);
+}
+
+test fn sweep_16_bit_divisors_part_2() {
+    sweep_16_bit_divisors(0x4000, 0x6000);
+}
+
+test fn sweep_16_bit_divisors_part_3() {
+    sweep_16_bit_divisors(0x6000, 0x8000);
+}
+
+test fn sweep_16_bit_divisors_part_4() {
+    sweep_16_bit_divisors(0x8000, 0xa000);
+}
+
+test fn sweep_16_bit_divisors_part_5() {
+    sweep_16_bit_divisors(0xa000, 0xc000);
+}
+
+test fn sweep_16_bit_divisors_part_6() {
+    sweep_16_bit_divisors(0xc000, 0xe000);
+}
+
+test fn sweep_16_bit_divisors_part_7() {
+    sweep_16_bit_divisors(0xe000, 0x10000);
+}
+
+test fn every_16_bit_dividend_across_key_divisors() {
     for si in 0..2usize {
         let signed = si == 1;
         let ds = divisors(16, signed);
