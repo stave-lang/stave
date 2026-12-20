@@ -467,10 +467,9 @@ impl cg.Cg {
                     Option.Some(it) => { s = it; }
                     Option.None => { return Result.Err(cg.bad("cast source")); }
                 }
+                if kind == vtypes.C_WRAP && !wrap_keeps(s, t) { return self.wrap_int(a, t, v); }
                 let r = self.take_g(a)?;
-                if kind == vtypes.C_WRAP {
-                    if !wrap_keeps(s, t) { self.norm(r, t)?; }
-                } else if kind == vtypes.C_SAT {
+                if kind == vtypes.C_SAT {
                     self.sat_clamp(r, s, t)?;
                 }
                 return self.bind_g(v, r);
@@ -493,6 +492,33 @@ impl cg.Cg {
                 }
             }
         }
+    }
+
+    // v = the int a wrapped to t, narrower than 64 bits, in one move: in place when a's register
+    // dies here, else from that register or a's home into a fresh one (a stays where it is).
+    fn wrap_int(&mut self, a: cg.Opnd, t: arith.IntTy, v: u32) -> Result<(), cg.Fault> {
+        if a.kind == model.O_VALUE {
+            let vi = a.id as usize;
+            match self.vreg_g(a.id) {
+                Option.Some(_) if !self.takeable(a.id) => {
+                    let src = self.read_g(a)?;
+                    let r = self.alloc_g()?;
+                    self.norm_into(r, src, t)?;
+                    return self.bind_g(v, r);
+                }
+                Option.None if self.vreg[vi].is_none() && self.in_home[vi] && !self.is_slot[vi] => {
+                    let home = asm.Mem.base(asm.RBP, self.home_off[vi]);
+                    let r = self.alloc_g()?;
+                    // the home holds the 64-bit normalized value; its low bytes are the result
+                    self.sized_load(r, home, t.bits / 8, t.signed)?;
+                    return self.bind_g(v, r);
+                }
+                _ => {}
+            }
+        }
+        let r = self.take_g(a)?;
+        self.norm(r, t)?;
+        return self.bind_g(v, r);
     }
 
     // Clamps the normalized value r of source type s to the range of t.

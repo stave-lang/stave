@@ -1206,3 +1206,55 @@ test fn sat_float_to_int_matches_the_reference() {
     }
     debug.assert(bad == 0, "every saturating float -> int cast matches the reference");
 }
+
+test fn wrap_int_casts_take_one_move() {
+    let lines = [
+        "type t0 int u 32",
+        "type t1 int u 64",
+        "type t2 int s 32",
+        "type t3 int u 8",
+        "main @0",
+        "fn @0 t.main() -> t2 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @1 t.trunc_keep(t1) -> t1 {",
+        "b0(%0: t1):",
+        "  %1 = cast.wrap t0 %0",
+        "  %2 = cast t1 %1",
+        "  %3 = add.wrap t1 %2 %0",
+        "  ret %3",
+        "}",
+        "fn @2 t.trunc_last(t1) -> t0 {",
+        "b0(%0: t1):",
+        "  %1 = cast.wrap t0 %0",
+        "  ret %1",
+        "}",
+        "fn @3 t.trunc_home(t1) -> t1 {",
+        "b0(%0: t1):",
+        "  br b1()",
+        "b1():",
+        "  %1 = cast.wrap t3 %0",
+        "  %2 = cast t1 %1",
+        "  %3 = add.wrap t1 %2 %0",
+        "  ret %3",
+        "}",
+    ];
+    let ld = open_ir(true, &lines);
+    // %0 in rdi lives on: `mov esi, edi` (89 FE) into a fresh register, never `mov rsi, rdi`
+    // (48 89 FE) then `mov esi, esi` (89 F6)
+    let c1 = compile_ok(&ld, 1, false);
+    let b1 = c1.code.code.as_slice();
+    let mov_esi_edi: [u8; 2] = [0x89, 0xfe];
+    let mov_rsi_rdi: [u8; 3] = [0x48, 0x89, 0xfe];
+    let mov_esi_esi: [u8; 2] = [0x89, 0xf6];
+    debug.assert(has_bytes(b1, &mov_esi_edi) && !has_bytes(b1, &mov_rsi_rdi) && !has_bytes(b1, &mov_esi_esi), "a truncation of a live value is one 32-bit move");
+    // the last use truncates in place: `mov edi, edi` (89 FF)
+    let c2 = compile_ok(&ld, 2, false);
+    let mov_edi_edi: [u8; 2] = [0x89, 0xff];
+    debug.assert(has_bytes(c2.code.code.as_slice(), &mov_edi_edi), "a truncation of a dying value is in place");
+    // %0 only in its home: `movzx esi, byte [rbp - 8]` (0F B6 75 F8)
+    let c3 = compile_ok(&ld, 3, false);
+    let movzx_home: [u8; 4] = [0x0f, 0xb6, 0x75, 0xf8];
+    debug.assert(has_bytes(c3.code.code.as_slice(), &movzx_home), "a truncation of a value in its home is one load");
+}
