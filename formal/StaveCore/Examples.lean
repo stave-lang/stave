@@ -512,8 +512,8 @@ def p27 : Prog where
 
 theorem p27_run : run 10000 p27 = .exit 44 := by decide
 
-/-- `a[5] = inc(255u8)` evaluates the right-hand side before the bounds check: panics with
-`Overflow`, not `Bounds`. -/
+/-- `a[5] = inc(255u8)` checks the index before the right-hand side runs: panics with `Bounds`,
+not `Overflow`. -/
 def p28 : Prog where
   main := 0
   fns :=
@@ -528,7 +528,7 @@ def p28 : Prog where
             .assign 2 [.var 1] (.call 1 [.lit .u8 255]),
             .ret (some (.lit .i32 0)) ] } ]
 
-theorem p28_run : run 10000 p28 = .panic .overflow := by decide
+theorem p28_run : run 10000 p28 = .panic .bounds := by decide
 
 /-- The source writes `a[i] += inc(255u8)`. The core has no compound assignment; the AST is
 `a[i] = a[i] + inc(255u8)`, which reads `a[i]` before the right operand runs, as the compiled
@@ -615,8 +615,9 @@ def p33 : Prog where
 
 theorem p33_run : run 10000 p33 = .panic .divByZero := by decide
 
-/-- `g[i][inc(255u8) as usize]` with `i = 5`: a read through an index chain evaluates every
-index before the first bounds check, so `inc` overflows first. Panics with `Overflow`. -/
+/-- `g[i][inc(255u8) as usize]` with `i = 5`: a read through an index chain checks each index
+before the next one runs, so `g[5]` traps before `inc` is called. Panics with `Bounds`, not
+`Overflow`. -/
 def p34 : Prog where
   main := 0
   fns :=
@@ -632,7 +633,7 @@ def p34 : Prog where
               (.index (.index (.var 2) (.var 1)) (.cast .exact (.call 1 [.lit .u8 255]) .usize)),
             .ret (some (.cast .exact (.var 3) .i32)) ] } ]
 
-theorem p34_run : run 10000 p34 = .panic .overflow := by decide
+theorem p34_run : run 10000 p34 = .panic .bounds := by decide
 
 /-- `g[1usize][j]` with `j = 9`: the inner index is out of range. Panics with `Bounds`. -/
 def p35 : Prog where
@@ -678,8 +679,8 @@ def p37 : Prog where
 
 theorem p37_run : run 10000 p37 = .panic .overflow := by decide
 
-/-- `g[i][inc(255u8) as usize] = 1u8` with `i = 5`: an assignment evaluates every index before
-the first bounds check. Panics with `Overflow`. -/
+/-- `g[i][inc(255u8) as usize] = 1u8` with `i = 5`: an assignment checks each index before the
+next one runs. Panics with `Bounds`, not `Overflow`. -/
 def p38 : Prog where
   main := 0
   fns :=
@@ -694,7 +695,7 @@ def p38 : Prog where
             .assign 2 [.var 1, .cast .exact (.call 1 [.lit .u8 255]) .usize] (.lit .u8 1),
             .ret (some (.lit .i32 0)) ] } ]
 
-theorem p38_run : run 10000 p38 = .panic .overflow := by decide
+theorem p38_run : run 10000 p38 = .panic .bounds := by decide
 
 /-- `pick(g, 1, 2) + pick(g, 0, 2)` after `g[1][2] = 40`, where `pick` reads `g[i][j]`: exits
 with 41. -/

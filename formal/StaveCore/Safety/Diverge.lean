@@ -54,7 +54,7 @@ theorem notBrk (P : Prog) : ∀ n : Nat,
         exact okP_bind_any fun _ => okP_ok (by simp)
       | assign x idx e =>
         simp only [execS]
-        exact okP_bind_any fun _ => okP_bind_any fun _ =>
+        exact okP_bind_any fun _ => okP_bind_any fun _ => okP_bind_any fun _ =>
           okP_mono (okP_assignVal _ _ _ _) fun p hp => by rw [hp]; simp
       | expr e =>
         simp only [execS]

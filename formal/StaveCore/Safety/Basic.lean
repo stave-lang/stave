@@ -376,6 +376,23 @@ theorem chain_ty {P : Prog} {Γ : TyEnv} :
   | .ifte _ _ _, τ, h | .call _ _, τ, h | .arrLit _, τ, h | .arrRep _ _, τ, h
   | .len _, τ, h => ⟨τ, h, PlaceTy.nil⟩
 
+/-- The indices of a well-typed place evaluate to `usize` values, one per index. -/
+theorem evalPath_safe {P : Prog} {Γ : TyEnv} {ev : Expr → Res Val}
+    (hev : ∀ {i : Expr}, HasTy P Γ i (.int .usize) → Safe (ev i) (fun k => ValTy k (.int .usize)))
+    {τ0 τ : Ty} {idx : List Expr} (hp : PlaceTy P Γ τ0 idx τ) :
+    ∀ {v : Val}, ValTy v τ0 →
+      Safe (evalPath ev v idx) (fun ks => ValsTy ks (List.replicate idx.length (.int .usize))) := by
+  induction hp with
+  | nil =>
+    intro v _
+    simp only [evalPath, List.length_nil, List.replicate]
+    exact safe_ok ValsTy.nil
+  | cons hi _ ih =>
+    intro v hv
+    simp only [evalPath, List.length_cons, List.replicate]
+    exact safe_bind (hev hi) fun k hk => safe_bind (safe_indexVal hv hk) fun w hw =>
+      safe_bind (ih hw) fun ks hks => safe_ok (ValsTy.cons hk hks)
+
 /-- A read through a well-typed place yields a value of the element type. -/
 theorem readAt_safe {P : Prog} {Γ : TyEnv} {τ0 τ : Ty} {idx : List Expr}
     (hp : PlaceTy P Γ τ0 idx τ) :

@@ -188,15 +188,23 @@ def idxChain : Expr → Expr × List Expr
   | .index a i => ((idxChain a).1, (idxChain a).2 ++ [i])
   | e => (e, [])
 
-/-- Reads the element the index values `ks` reach, outermost first. A chain is read as a place:
-every index has been evaluated before the first bounds check, and bounds are checked root
-outwards. -/
+/-- Evaluates the indices of a place rooted at `v` with `ev`, outermost first, and returns their
+values. Each index is checked against the length of the element it selects before the next one
+is evaluated: the first index out of range traps `bounds`, and the indices after it never run. -/
+def evalPath (ev : Expr → Res Val) : Val → List Expr → Res (List Val)
+  | _, [] => .ok []
+  | v, i :: is =>
+    (ev i).bind fun k => (indexVal v k).bind fun w =>
+      (evalPath ev w is).bind fun ks => .ok (k :: ks)
+
+/-- Reads the element the index values `ks` reach, outermost first. A chain is read as a place,
+after `evalPath` has checked every index. -/
 def readAt : Val → List Val → Res Val
   | v, [] => .ok v
   | v, k :: ks => (indexVal v k).bind fun w => readAt w ks
 
-/-- Writes `w` at the place reached by the index values `ks`, outermost first. Bounds are
-checked root outwards, after every index and the right-hand side have been evaluated. -/
+/-- Writes `w` at the place reached by the index values `ks`, outermost first. An assignment
+calls it after `evalPath` has checked every index and the right-hand side has been evaluated. -/
 def writeAt : Val → List Val → Val → Res Val
   | _, [], w => .ok w
   | .int _ _, _ :: _, _ => .stuck
@@ -268,7 +276,7 @@ def eval (P : Prog) : Nat → Env → Expr → Res Val
   | n + 1, E, .arrRep e k => (eval P n E e).bind fun v => .ok (.arr (List.replicate k v))
   | n + 1, E, .index a i =>
     (eval P n E (idxChain (.index a i)).1).bind fun vb =>
-      (evalArgs P n E (idxChain (.index a i)).2).bind fun ks => readAt vb ks
+      (evalPath (eval P n E) vb (idxChain (.index a i)).2).bind fun ks => readAt vb ks
   | n + 1, E, .len a => (eval P n E a).bind fun va => lenVal va
 
 def evalArgs (P : Prog) : Nat → Env → List Expr → Res (List Val)
@@ -296,7 +304,8 @@ def execS (P : Prog) : Nat → Env → Stmt → Res (Sig × Env)
   | 0, _, _ => .timeout
   | n + 1, E, .letS x _ _ e => (eval P n E e).bind fun v => .ok (.normal, (x, v) :: E)
   | n + 1, E, .assign x idx e =>
-    (evalArgs P n E idx).bind fun ks => (eval P n E e).bind fun v => assignVal E x ks v
+    (varVal E x).bind fun old => (evalPath (eval P n E) old idx).bind fun ks =>
+      (eval P n E e).bind fun v => assignVal E x ks v
   | n + 1, E, .expr e => (eval P n E e).bind fun _ => .ok (.normal, E)
   | n + 1, E, .discard e => (eval P n E e).bind fun _ => .ok (.normal, E)
   | n + 1, E, .ifte c s1 s2 =>

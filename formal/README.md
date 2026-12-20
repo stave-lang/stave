@@ -15,7 +15,8 @@ short-circuit `&& ||`, `as`/`as%`/`as|`, array literals and repeats, bounds-chec
 Evaluation is a fuel-indexed interpreter. Every result is a value, one of four traps
 (`overflow`, `divByZero`, `bounds`, `contract`), `stuck` (no meaning; typing rules it out) or
 `timeout` (fuel ran out). Operands run left to right. An index chain `g[i][j]` is read and
-written as a place: every index is evaluated, then bounds are checked root outwards.
+written as a place, root outwards: each index is evaluated and checked before the next one runs,
+and an assignment evaluates its right-hand side once every index has passed.
 
 | Module | Content |
 |---|---|
@@ -29,6 +30,7 @@ written as a place: every index is evaluated, then bounds are checked root outwa
 | `Exact` | checked arithmetic is exact or traps |
 | `Contract` | `requires` |
 | `Fuel` | more fuel never changes a finished result |
+| `Order` | evaluation order of places: which trap comes first |
 | `Examples` | Stave programs as ASTs, with the result the compiled program shows |
 | `Examples.Reject` | programs the core typing rejects |
 | `Print` | printer to Stave tokens, parser back, round trip |
@@ -76,6 +78,17 @@ Integer operations (`IntOps`):
 - `binOp_error`, `negOp_error`, `evalUn_trap`, `evalBin_trap`, `evalCmp_no_trap`,
   `evalCast_no_trap`, `lenVal_no_trap`, `indexVal_trap`, `readAt_trap`, `writeAt_trap`: which
   operation can raise which trap.
+
+Evaluation order (`Order`):
+
+- `evalPath_bounds`: the first index of a place that is out of range traps `bounds`, and the
+  indices after it are not evaluated.
+- `eval_index_bounds_first`: `g[i][h]` with `i` out of range traps `bounds`, whatever `h`
+  would do, a trap included.
+- `execS_assign_bounds_first`: `x[i]..[..] = e` with `i` out of range traps `bounds`, whatever
+  the later indices and `e` would do.
+- `eval_index_bounds`, `eval_len_index_bounds`, `execS_discard_index_bounds`: `g[i]`,
+  `g[i].len()` and `let _ = g[i];` with `i` out of range trap `bounds`.
 
 Exactness:
 

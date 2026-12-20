@@ -8,6 +8,7 @@ import StaveCore.IntOps
 import StaveCore.Exact
 import StaveCore.Contract
 import StaveCore.Fuel
+import StaveCore.Order
 import StaveCore.Examples
 import StaveCore.Examples.Reject
 import StaveCore.Print
