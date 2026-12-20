@@ -308,8 +308,10 @@ for t in prims/seq obj x64; do
   same "test-$(echo "$t" | tr / _)" "$ROOT" test "compiler/$t"
 done
 P="$OUT/pkg"
-same test-outcomes "$P" test outcomes --timeout 2
-same test-outcomes-release "$P" test outcomes --timeout 2 --release
+# One test process: with more, a test that times out beside another runs again alone and prints
+# its two times on stderr, which depends on the CPU count.
+same test-outcomes "$P" test outcomes --timeout 2 -j 1
+same test-outcomes-release "$P" test outcomes --timeout 2 --release -j 1
 same test-filter "$P" test outcomes --filter inputs
 same test-filter-none "$P" test outcomes --filter nothing_matches
 same test-exact "$P" test outcomes --filter main.passes --exact
