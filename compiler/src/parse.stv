@@ -1,5 +1,5 @@
 // The parser: the table-driven LL(1) machine over `generated/ll1_table`, run once per item, and
-// the item's AST in postorder (stage0's parser, step for step).
+// the item's AST in postorder.
 //
 // - Start: the stack `[EOF, Item]` (`[EOF, Import]` for an import item). The item's tokens are
 //   followed by a virtual EOF, so the item must end exactly at its cut.
@@ -794,7 +794,7 @@ pub fn build(set: &source.SourceSet, toks: &lex.Tokens, cut: &items.Items) -> as
     return build_with(&t, &mut s, set, toks, cut);
 }
 
-// `build` with tables and scratch kept across calls (one parse per file of `stage1 fmt`).
+// `build` with tables and scratch kept across calls (one parse per file of `stave fmt`).
 pub fn build_with(t: &Tables, s: &mut Scratch, set: &source.SourceSet, toks: &lex.Tokens, cut: &items.Items) -> ast.Ast {
     let mut off = Trace.off();
     let mut out = ast.Ast.new();
