@@ -496,12 +496,12 @@ fn shared_link_build(dir: &str, std_dir: &str, rt_dir: &str, tgt: &files.Target)
 fn shared_link_report(dir: &str, xs: &[&str], limit_ms: u64, std_dir: &str, rt_dir: &str, tgt: &files.Target) -> (string.String, i32) {
     let mut built = shared_link_build(dir, std_dir, rt_dir, tgt);
     debug.assert(built.code == fmt_cmd.EXIT_OK, "the shared-link package builds");
-    let mut args = vec.Vec::<&str>.new();
-    args.push(dir);
+    let mut args = vec.Vec::<Option<string.String>>.with_capacity(xs.len() + 1);
+    args.push(Option.Some(string.String.from_str(dir)));
     for i in 0..xs.len() {
-        args.push(xs[i]);
+        args.push(Option.Some(string.String.from_str(xs[i])));
     }
-    let tcli = test_cmd.parse_args(test_kit.arg_vec(args.as_slice()).as_slice(), 2).unwrap();
+    let tcli = test_cmd.parse_args(args.as_slice(), 2).unwrap();
     let mut rep = harness.TestFnReport.new();
     let rc = test_cmd.run_test_set(&tcli, tgt, true, limit_ms, &mut built, &mut rep);
     return (rep.render(), rc);
