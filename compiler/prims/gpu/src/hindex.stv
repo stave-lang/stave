@@ -54,7 +54,7 @@ impl HashIndex {
             for i in 0..n {
                 let mut at = (mix(keys[i]) as usize) & mask;
                 while s[at] != idx.NONE {
-                    at = (at + 1) & mask;
+                    at = (at +% 1) & mask;
                 }
                 s[at] = i as% u32;
             }
@@ -93,10 +93,10 @@ impl HashIndex {
                     } else if own_s[cur as usize] == key && cur_id < cur {
                         if as_s[at].compare_exchange(cur, cur_id).is_ok() {
                             cur_id = cur;
-                            at = (at + 1) & mask;
+                            at = (at +% 1) & mask;
                         }
                     } else {
-                        at = (at + 1) & mask;
+                        at = (at +% 1) & mask;
                     }
                 }
             }
@@ -133,7 +133,7 @@ impl HashIndex {
         while s[at] != idx.NONE {
             let id = s[at];
             if id >= lo && ks[id as usize] == key { return id; }
-            at = (at + 1) & self.mask;
+            at = (at +% 1) & self.mask;
         }
         return idx.NONE;
     }

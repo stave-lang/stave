@@ -1,0 +1,84 @@
+// `umap.Map` against a scan: every inserted key reads back its first value, absent keys read
+// NONE, through growth from 16 slots and after `reset` (both the refill and the shrink back to 16
+// slots past 4096).
+import umap;
+import std.debug;
+import std.idx;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+// A key column with repeats: xorshift words folded into `span` values, scaled so neighbours of
+// a key are absent.
+fn keys(n: usize, seed: u64, span: u64) -> vec.Vec<u64> {
+    let mut out = vec.Vec::<u64>.with_capacity(n);
+    let mut x = seed;
+    for _ in 0..n {
+        x = x ^ (x << 13);
+        x = x ^ (x >> 7);
+        x = x ^ (x << 17);
+        out.push((x % span) * 3 + 1);
+    }
+    return out;
+}
+
+// Inserts ks in order (value: the position) and checks every answer against the first position
+// of each key.
+fn check_map(m: &mut umap.Map, ks: &[u64], what: &str) {
+    for i in 0..ks.len() {
+        let got = m.insert(ks[i], i as% u32);
+        let mut first = i;
+        for j in 0..i {
+            if ks[j] == ks[i] {
+                first = j;
+                break;
+            }
+        }
+        debug.assert(got == first as% u32, what);
+    }
+    for i in 0..ks.len() {
+        let k = ks[i];
+        let v = m.get(k);
+        debug.assert(v != NONE && ks[v as usize] == k && v as usize <= i, what);
+        debug.assert(m.get(k + 1) == NONE && m.get(k - 1) == NONE, what);
+    }
+    debug.assert(m.get(0) == NONE, what);
+}
+
+test fn empty_map() {
+    let m = umap.Map.new();
+    debug.assert(m.get(0) == NONE && m.get(7) == NONE && m.get(0xffff_ffff_ffff_ffff) == NONE, "nothing in a new map");
+}
+
+test fn inserts_grow_and_read_back() {
+    let sizes = [1usize, 7, 8, 9, 31, 200, 1500];
+    for k in 0..sizes.len() {
+        let n = sizes[k];
+        let ks = keys(n, 0x9e37_79b9_7f4a_7c15 + n as u64, (n as u64) / 2 + 1);
+        let mut m = umap.Map.new();
+        check_map(&mut m, ks.as_slice(), "insert and get");
+    }
+}
+
+test fn extreme_keys() {
+    let mut m = umap.Map.new();
+    debug.assert(m.insert(0, 5) == 5 && m.insert(0xffff_ffff_ffff_ffff, 6) == 6, "new keys take their value");
+    debug.assert(m.insert(0, 9) == 5 && m.get(0) == 5 && m.get(0xffff_ffff_ffff_ffff) == 6, "an earlier value stays");
+    debug.assert(m.get(1) == NONE, "absent");
+}
+
+test fn reset_then_reuse() {
+    let mut m = umap.Map.new();
+    let small = keys(100, 17, 60);
+    check_map(&mut m, small.as_slice(), "before reset");
+    m.reset();
+    for i in 0..small.len() {
+        debug.assert(m.get(small.as_slice()[i]) == NONE, "reset empties");
+    }
+    let big = keys(3000, 23, 2500);
+    check_map(&mut m, big.as_slice(), "after a small reset");
+    m.reset();
+    debug.assert(m.get(big.as_slice()[0]) == NONE, "reset past 4096 slots empties");
+    let again = keys(50, 29, 40);
+    check_map(&mut m, again.as_slice(), "after a large reset");
+}
