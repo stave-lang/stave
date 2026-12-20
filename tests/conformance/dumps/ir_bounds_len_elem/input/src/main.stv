@@ -1,0 +1,41 @@
+//~ CHECK-ONLY
+// `.len()` of an element of a local array kept as an SSA value, and a read of a `()` element,
+// check the element's indices with no read of the element. A release build removes each check
+// it has a proof for: `at` keeps its one check, which has no proof, and no fn reads an element.
+fn widths(k: u8) -> usize without(trap) {
+    let g: [[u8; 3]; 4] = [[k; 3]; 4];
+    let mut t: usize = 0;
+    for i in 0..g.len() {
+        t = t +% g[i].len();
+    }
+    return t;
+}
+
+fn wide(k: u64) -> usize without(trap) {
+    let g: [[u64; 512]; 4] = [[k; 512]; 4];
+    let mut t: usize = 0;
+    for i in 0..g.len() {
+        t = t +% g[i].len();
+    }
+    return t;
+}
+
+fn units() -> usize without(trap) {
+    let a: [(); 4] = [(); 4];
+    let mut t: usize = 0;
+    for i in 0..a.len() {
+        let u: () = a[i];
+        t = t +% 1;
+    }
+    return t;
+}
+
+fn at(k: u64, i: usize) -> usize {
+    let g: [[u64; 512]; 4] = [[k; 512]; 4];
+    return g[i].len();
+}
+
+fn main() -> i32 {
+    let n = widths(1u8) + wide(2u64) + units() + at(3u64, 3);
+    return if n == 2576 then 0 else 1;
+}

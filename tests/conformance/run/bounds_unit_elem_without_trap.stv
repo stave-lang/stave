@@ -1,0 +1,34 @@
+//~ STDOUT bounds_unit_elem_without_trap.stdout
+// A read of a `()` element of a local array kept as an SSA value checks the element's indices
+// and reads no value. An index from a loop over the array's own length has a proof, so its
+// check is removed and a `without(trap)` fn may hold the read.
+import std.io;
+
+fn units() -> usize without(trap) {
+    let a: [(); 4] = [(); 4];
+    let mut t: usize = 0;
+    for i in 0..a.len() {
+        let u: () = a[i];
+        t = t +% 1;
+    }
+    return t;
+}
+
+fn grid() -> usize without(trap) {
+    let p: [[(); 2]; 3] = [[(); 2]; 3];
+    let mut t: usize = 0;
+    for i in 0..p.len() {
+        for j in 0..p[i].len() {
+            let u: () = p[i][j];
+            t = t +% 1;
+        }
+    }
+    return t;
+}
+
+fn main() -> i32 {
+    let a = units();
+    let b = grid();
+    io.print(f"{a} {b}\n");
+    return 0;
+}

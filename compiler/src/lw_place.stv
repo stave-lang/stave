@@ -131,8 +131,9 @@ impl lw.Lower {
     }
 
     // Runs the bounds checks of place e's index steps in order, as a read of e does, for a
-    // use that needs no value of e: memory gets the addresses of the steps and no load, an
-    // SSA value the `get`s of the steps and no slot. False when e cannot be reached.
+    // use that needs no value of e: memory gets the addresses of the steps and no load; an
+    // SSA value a `check.bounds` of each index against its array's length, which the bounds
+    // prover can remove, and no `get` and no value of its base. False when e cannot be reached.
     pub fn check_steps(&mut self, x: &lw.In, e: usize) -> bool {
         let lo = self.e_plo.as_slice()[e] as usize;
         let n = self.e_pn.as_slice()[e] as usize;
@@ -143,8 +144,33 @@ impl lw.Lower {
         if !any { return true; }
         let base = self.e_base.as_slice()[e];
         if base == lw.B_MEM || base == lw.B_CONST_MEM { return self.addr(x, e, NONE) != lw.NO; }
-        let v = self.ssa_base(x, e);
-        return self.read_steps(x, v, e) != lw.NO;
+        // the type step r applies to: the base's for the first, the previous step's after it
+        let mut cur_t = self.e_bty.as_slice()[e];
+        if base == lw.B_LOCAL { cur_t = self.l_ty.as_slice()[self.e_bop.as_slice()[e] as usize]; }
+        for r in lo..lo + n {
+            if self.pj_kind.as_slice()[r] == lw.PJ_ELEM {
+                // an SSA value is never a slice: each index step is into an array of static length
+                let mut len: u64 = 0;
+                let mut known = false;
+                if cur_t != NONE && self.tab.tag_of(cur_t) == types.TK_ARRAY {
+                    let xs = self.tab.x(cur_t);
+                    if xs.len() == 3 && xs[0] == types.GA_VALUE {
+                        len = ((xs[1] as u64) << 32) | (xs[2] as u64);
+                        known = true;
+                    }
+                }
+                if !known {
+                    self.internal(NONE, "an index step of an SSA value outside an array of static length");
+                    return false;
+                }
+                let i = self.pj_op.as_slice()[r];
+                let tok = self.pj_tok.as_slice()[r];
+                let lv = self.int(len);
+                let _ = self.trapping(x, tok, ir_text_terminals.IR_T_CHECK_DOT_BOUNDS, NONE, &[i, lv]);
+            }
+            cur_t = self.pj_ty.as_slice()[r];
+        }
+        return true;
     }
 
     // The value of place e's projections applied to value v0.
