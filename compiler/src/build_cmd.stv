@@ -123,6 +123,9 @@ pub const D_STATS: u32 = dump.D_STATS;
 
 const USAGE: &str = "usage: stave build|check [PATH] [--release] [-o OUT] [--target T] [--alloc-check] [--names] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human|json] [--timings]";
 
+// The commands `main` dispatches; the unknown-command message and `stave --help` list them.
+const COMMANDS: &str = "build, check, run, test, fmt, loops, dup, effects, explain, and ir";
+
 // `emit` (with `is_build`): `stage1 ir emit`, a build that stops at the checked module and keeps
 // it, stack section attached, as the emit-form IR text in place of the ELF image.
 pub struct Cli {
@@ -264,7 +267,8 @@ pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Cli
         return Result.Ok(v);
     }
     if !text.eq_str(cmd.as_bytes(), "build") && !text.eq_str(cmd.as_bytes(), "check") {
-        return Result.Err(f"unknown command `{cmd}` (stave runs build, check, run, test, fmt, loops, dup, effects, explain, and ir)");
+        let cs = COMMANDS;
+        return Result.Err(f"unknown command `{cmd}` (stave runs {cs})");
     }
     let mut cli = Cli.defaults(text.eq_str(cmd.as_bytes(), "build"));
     let mut root_set = false;
@@ -2145,6 +2149,12 @@ pub fn run() -> i32 {
         Result.Err(m) => { return usage(m.as_str()); }
     }
     if cli.help {
+        // `stave --help`, not `stave build --help`: the commands first
+        let a0 = opt_text(&args.as_slice()[0]);
+        if !text.eq_str(a0.as_bytes(), "build") && !text.eq_str(a0.as_bytes(), "check") {
+            let cs = COMMANDS;
+            io.print(f"usage: stave COMMAND [ARGS...], COMMAND one of {cs}; `stave COMMAND --help` prints its usage\n");
+        }
         io.print(USAGE);
         io.print("\n");
         return fmt_cmd.EXIT_OK;
