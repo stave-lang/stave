@@ -25,11 +25,12 @@
 // none); another flag fails the test.
 //
 // A directory of tests runs one child process per test, at most one per worker of
-// `std.thread.par_for` at once, and at most `STAVE_JOBS` when that is a count above 0: this
-// executable (read from `/proc/self/exe`, started with this process's argv[0], environment, and
-// working directory) as `stage1 test PATH --case NAME`, which runs that one test and prints its
-// result lines and a `conformance:` line; the runner keeps the lines in name order, whatever
-// order the children end in, and adds up the counts.
+// `std.thread.par_for` at once, at most `STAVE_JOBS` when that is a count above 0, and one at a
+// time while GPU device execution is enabled: this executable (read from `/proc/self/exe`,
+// started with this process's argv[0], environment, and working directory) as `stage1 test PATH
+// --case NAME`, which runs that one test and prints its result lines and a `conformance:` line;
+// the runner keeps the lines in name order, whatever order the children end in, and adds up the
+// counts.
 import build_cmd;
 import conf_annot;
 import conf_spec;
@@ -966,8 +967,11 @@ struct Slot {
 }
 
 // How many children run_children runs at once: one per worker of std.thread.par_for, or
-// STAVE_JOBS when that is a smaller count above 0 (par_for never runs more lanes at once).
+// STAVE_JOBS when that is a smaller count above 0 (par_for never runs more lanes at once). One
+// while GPU device execution is enabled: device tests share one device's memory and run under a
+// per-test timeout.
 fn child_jobs() -> usize {
+    if gpu_run_enabled() { return 1; }
     let w = thread.workers();
     match env.var("STAVE_JOBS") {
         Option.Some(s) => {
