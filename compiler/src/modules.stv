@@ -34,7 +34,6 @@ import prims.rle;
 import prims.scan;
 import prims.search;
 import prims.sort;
-import prims.xxhash;
 import resdiag;
 import source;
 import text;
@@ -131,16 +130,9 @@ impl Modules {
     }
 }
 
-// The id of the interned string b, or NONE: the strings of one hash are a run of ids.
+// The id of the interned string b, or NONE.
 pub fn lookup(tab: &intern.Table, b: &[u8]) -> u32 {
-    let h = xxhash.hash32(b, 0);
-    let hs = tab.str_hash.as_slice();
-    let mut k = search.lower_bound(hs, h);
-    while k < hs.len() && hs[k] == h {
-        if tab.text(k).eq(b) { return k as% u32; }
-        k = k + 1;
-    }
-    return NONE;
+    return intern.find_str(tab, b);
 }
 
 // The file of global token g.
