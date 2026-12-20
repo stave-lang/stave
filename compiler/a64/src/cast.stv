@@ -4,7 +4,6 @@ import asm;
 import cg;
 import inst;
 import be.layout;
-import be.opfam;
 import ir.arith;
 import ir.bytes;
 import ir.model;
@@ -19,10 +18,6 @@ pub enum Payload {
 }
 
 impl Copy for Payload {}
-
-pub fn is_op(op: u16) -> bool {
-    return opfam.is_cast(op);
-}
 
 // IEEE-754 half-precision (`f16` or `bf16`) round-to-nearest-even from `f64`.
 fn f64_to_small(x: f64, is_bf16: bool) -> u64 {
