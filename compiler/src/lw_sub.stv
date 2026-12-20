@@ -14,7 +14,6 @@ import items;
 import lex;
 import lw;
 import lw_job_st;
-import lw_jobs;
 import lw_known;
 import mir;
 import modules;
@@ -424,35 +423,13 @@ pub fn lower_nodes(lo: &mut lw.Lower, module: &mut model.Module, cg: &callgraph.
             return failed_from(lo, &x);
         }
 
-        let mut j: usize = 0;
-        while j < lo.jobs.len() {
-            if !lo.lower_job(&x, module, j) {
-                return failed_from(lo, &x);
-            }
-            lo.look_up(&x, j);
-            if lo.state == lw.S_INTERNAL {
-                return failed_from(lo, &x);
-            }
-            j = j + 1;
-        }
-
-        lo.begin_assembly();
-        lo.assemble(&x, module);
-        if !lo.end_assembly() {
+        if !lo.lower_jobs(&x, module) {
             return failed_from(lo, &x);
         }
         if dump_lir.partial(lo) {
             return partial_from(lo);
         }
-        if pass == 0u32 && x86 && lw_jobs.has_dl_open(&*module) {
-            lo.reset_pass(ds.decls());
-            lo.link_dyn = true;
-            *module = model.Module.new();
-            module.target = target;
-            module.mode = model.MODE_DEBUG;
-            module.level = model.LEVEL_LOWERED;
-            continue;
-        }
+        if pass == 0u32 && lo.again_linked(&x, module) { continue; }
         break;
     }
 
