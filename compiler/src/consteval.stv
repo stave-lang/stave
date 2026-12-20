@@ -1953,7 +1953,7 @@ impl Ev {
         let r = self.resolve(t);
         if r & LIT == 0 {
             if r as% u32 == want { return true; }
-            if is_err(&cx.tab, r as% u32) || is_err(&cx.tab, want) {
+            if has_error(&cx.tab, r as% u32) || has_error(&cx.tab, want) {
                 self.fail(CV_FAIL);
                 return false;
             }
@@ -1962,7 +1962,7 @@ impl Ev {
         }
         let g = (r & 0xffff_ffff) as% u32;
         if self.fix(&cx.tab, g, want) { return true; }
-        if is_err(&cx.tab, want) {
+        if has_error(&cx.tab, want) {
             self.fail(CV_FAIL);
             return false;
         }
@@ -1976,7 +1976,7 @@ impl Ev {
         let y = self.resolve(b);
         if x & LIT == 0 && y & LIT == 0 {
             if x == y { return x; }
-            if is_err(&cx.tab, x as% u32) || is_err(&cx.tab, y as% u32) {
+            if has_error(&cx.tab, x as% u32) || has_error(&cx.tab, y as% u32) {
                 self.fail(CV_FAIL);
             } else {
                 self.defer(cx, tree, EV_MISMATCH, rn, x as% u32, y as% u32);
@@ -1998,7 +1998,7 @@ impl Ev {
         }
         let (g, t) = if x & LIT != 0 then ((x & 0xffff_ffff) as% u32, y as% u32) else ((y & 0xffff_ffff) as% u32, x as% u32);
         if self.fix(&cx.tab, g, t) { return t as u64; }
-        if is_err(&cx.tab, t) {
+        if has_error(&cx.tab, t) {
             self.fail(CV_FAIL);
         } else {
             let lk = self.lit_kind(g);
@@ -3670,10 +3670,6 @@ pub fn has_error(tab: &types.Table, ty: u32) -> bool {
     return tab.has_err(ty);
 }
 
-fn is_err(tab: &types.Table, ty: u32) -> bool {
-    return has_error(tab, ty);
-}
-
 fn is_chain(k: u8) -> bool {
     return k == K_ADD || k == K_MUL || k == K_SHIFT || k == K_BIT_AND || k == K_BIT_OR || k == K_BIT_XOR;
 }
@@ -5155,9 +5151,9 @@ fn lone_literal(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, set: &source.Source
     }
     if suf == 100 { return (CV_NONE, types.ERR, false, 0); }
     let ty = if suf != 0 then suffix_ty(&mut cx.tab, suf) else want;
-    if ty == NONE || is_err(&cx.tab, ty) { return (CV_FAIL, types.ERR, false, 0); }
+    if ty == NONE || has_error(&cx.tab, ty) { return (CV_FAIL, types.ERR, false, 0); }
     if want != NONE && (ty != want || cx.tab.tag_of(ty) != types.TK_INT) {
-        if !is_err(&cx.tab, want) { note(cx, tree, it, EV_MISMATCH, g, want, if suf != 0 then ty else LIT_INT); }
+        if !has_error(&cx.tab, want) { note(cx, tree, it, EV_MISMATCH, g, want, if suf != 0 then ty else LIT_INT); }
         return (CV_FAIL, types.ERR, false, 0);
     }
     if big || !in_range(&cx.tab, ty, false, mag) {
@@ -5321,7 +5317,7 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
                                     continue;
                                 }
                                 let q_ty = if out_g.len() >= 3 && out_g.as_slice()[0] == types.GA_TYPE then out_g.as_slice()[1] else types.ERR;
-                                if is_err(&cx.tab, q_ty) {
+                                if has_error(&cx.tab, q_ty) {
                                     ev.fail(CV_FAIL);
                                     continue;
                                 }
@@ -5896,7 +5892,7 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
                     ev.fail(CV_CE_EXPR);
                     return NO_TY;
                 }
-                if is_err(&cx.tab, src) || is_err(&cx.tab, to) {
+                if has_error(&cx.tab, src) || has_error(&cx.tab, to) {
                     ev.fail(CV_FAIL);
                     return NO_TY;
                 }
@@ -6074,7 +6070,7 @@ fn settle(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, set: &source.SourceSet, c
         if bad != NONE {
             // stage0's E0206 at the operator (a user type's operator is a call, E0904; the error
             // type's was reported where it was made)
-            if cx.dfr.code == 0 && !is_err(&cx.tab, bt) {
+            if cx.dfr.code == 0 && !has_error(&cx.tab, bt) {
                 let adt = k != K_CMP && cx.tab.tag_of(bt) == types.TK_ADT;
                 let (lo, hi) = if adt then (tree.tok.as_slice()[row], tree.tok_end.as_slice()[row] - 1) else (bad, bad);
                 cx.dfr = Defer.{ code: if adt then EV_FORM else EV_NO_OP, it: ev.it, lo: lo, hi: hi, ty: if adt then NONE else bt, x: if adt then W_CALL else NONE, y: 0 };
