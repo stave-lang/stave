@@ -4977,14 +4977,10 @@ fn eval_loop(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, 
                         return (CV_LAYOUT, types.ERR, false, 0);
                     }
                     if fail_st == CV_UNSUP { cx.note_skip(fail_st); }
-                    child_reports(cx, ev.rep0, ev.dfr0, stack.len() > 0 && !stack.as_slice()[stack.len() - 1].saved_typing);
-                    ce.record(ev.it, ev.ce_row, types.GA_ERROR, 0, 0);
-                    match stack.pop() {
+                    ce_answer(cx, ce, &stack, &ev, types.GA_ERROR, 0, 0);
+                    match pop_frame(cx, &mut stack) {
                         Option.Some(pe) => {
                             want = pe.saved_want;
-                            cx.sc = pe.saved_sc;
-                            cx.typing_only = pe.saved_typing;
-                            cx.type_pos = pe.saved_tp;
                             ev = pe;
                         }
                         Option.None => { return (CV_FAIL, types.ERR, false, 0); }
@@ -5048,14 +5044,10 @@ fn eval_loop(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, 
                     return (CV_LAYOUT, types.ERR, false, 0);
                 }
                 if r == CV_UNSUP { cx.note_skip(r); }
-                child_reports(cx, ev.rep0, ev.dfr0, stack.len() > 0 && !stack.as_slice()[stack.len() - 1].saved_typing);
-                ce.record(ev.it, ev.ce_row, types.GA_ERROR, 0, 0);
-                match stack.pop() {
+                ce_answer(cx, ce, &stack, &ev, types.GA_ERROR, 0, 0);
+                match pop_frame(cx, &mut stack) {
                     Option.Some(pe) => {
                         want = pe.saved_want;
-                        cx.sc = pe.saved_sc;
-                        cx.typing_only = pe.saved_typing;
-                        cx.type_pos = pe.saved_tp;
                         ev = pe;
                     }
                     Option.None => { return (CV_FAIL, types.ERR, false, 0); }
@@ -5068,16 +5060,12 @@ fn eval_loop(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, 
         let rx = ev.hi - ev.lo;
         let r_vid = ev.vid.as_slice()[rx];
         if ev.ce_row != NONE {
-            child_reports(cx, ev.rep0, ev.dfr0, stack.len() > 0 && !stack.as_slice()[stack.len() - 1].saved_typing);
             let (neg, mag) = cx.consts.scalar_of(r_vid);
             let (gk, gx, gy) = if neg then (types.GA_ERROR, 0u32, 0u32) else (types.GA_VALUE, (mag >> 32) as% u32, mag as% u32);
-            ce.record(ev.it, ev.ce_row, gk, gx, gy);
-            match stack.pop() {
+            ce_answer(cx, ce, &stack, &ev, gk, gx, gy);
+            match pop_frame(cx, &mut stack) {
                 Option.Some(pe) => {
                     want = pe.saved_want;
-                    cx.sc = pe.saved_sc;
-                    cx.typing_only = pe.saved_typing;
-                    cx.type_pos = pe.saved_tp;
                     ev = pe;
                 }
                 Option.None => { return (CV_FAIL, types.ERR, false, 0); }
@@ -5086,12 +5074,9 @@ fn eval_loop(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, 
             continue;
         }
         if stack.len() > 0 {
-            match stack.pop() {
+            match pop_frame(cx, &mut stack) {
                 Option.Some(pe) => {
                     want = pe.saved_want;
-                    cx.sc = pe.saved_sc;
-                    cx.typing_only = pe.saved_typing;
-                    cx.type_pos = pe.saved_tp;
                     ev = pe;
                     ev.ctor_cur = r_vid;
                 }
@@ -5103,6 +5088,28 @@ fn eval_loop(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, 
         cx.consts.last_val = r_vid;
         let (neg, mag) = cx.consts.scalar_of(r_vid);
         return (CV_OK, ev.nty.as_slice()[rx] as% u32, neg, mag);
+    }
+}
+
+// Ends const-expression evaluation `ev` (`ce_row` set) with the generic argument it gives
+// (`gk`, `gx`, `gy`): its reports are kept when the evaluation it is nested in reports, and the
+// argument is recorded for the type lowering that asked for it.
+fn ce_answer(cx: &mut Cx, ce: &mut CeCache, stack: &vec.Vec<Ev>, ev: &Ev, gk: u32, gx: u32, gy: u32) {
+    child_reports(cx, ev.rep0, ev.dfr0, stack.len() > 0 && !stack.as_slice()[stack.len() - 1].saved_typing);
+    ce.record(ev.it, ev.ce_row, gk, gx, gy);
+}
+
+// The frame on top of `stack`, with the scope and modes it saved restored in `cx`; its expected
+// type is its `saved_want`.
+fn pop_frame(cx: &mut Cx, stack: &mut vec.Vec<Ev>) -> Option<Ev> {
+    match stack.pop() {
+        Option.Some(pe) => {
+            cx.sc = pe.saved_sc;
+            cx.typing_only = pe.saved_typing;
+            cx.type_pos = pe.saved_tp;
+            return Option.Some(pe);
+        }
+        Option.None => { return Option.None; }
     }
 }
 
