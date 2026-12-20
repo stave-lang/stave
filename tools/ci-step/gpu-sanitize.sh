@@ -162,25 +162,11 @@ if [ -n "$S1_BIN" ]; then
   fi
 else
   S1="$OUT/stave"
-  if [ ! -d "$ROOT/crates/stave-cli" ]; then
-    seed=$(sh "$ROOT/tools/ci-step/seed.sh" fetch) || exit 1
-    PATH="/bin:/usr/bin" STAVE_STD_DIR="$ROOT" timeout 1800 "$seed" build "$ROOT/compiler" -o "$S1" > "$OUT/build.log" 2>&1 || {
-      cat "$OUT/build.log" >&2
-      exit 1
-    }
-  else
-    PROFILE="${STAVE_GATE_PROFILE:-debug}"
-    S0="$ROOT/target/$PROFILE/stave"
-    if [ "$PROFILE" = release ]; then
-      cargo build -q --locked --release -p stave-cli
-    else
-      cargo build -q --locked -p stave-cli
-    fi
-    timeout 1800 "$S0" build "$ROOT/compiler" -o "$S1" > "$OUT/build.log" 2>&1 || {
-      cat "$OUT/build.log" >&2
-      exit 1
-    }
-  fi
+  seed=$(sh "$ROOT/tools/ci-step/seed.sh" fetch) || exit 1
+  PATH="/bin:/usr/bin" STAVE_STD_DIR="$ROOT" timeout 1800 "$seed" build "$ROOT/compiler" -o "$S1" > "$OUT/build.log" 2>&1 || {
+    cat "$OUT/build.log" >&2
+    exit 1
+  }
 fi
 
 mkdir -p "$OUT/bin" "$OUT/logs"
