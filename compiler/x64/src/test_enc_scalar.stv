@@ -70,6 +70,10 @@ fn sample(t: &mut vec.Vec<u8>) {
     sample_line(t, "labels 1 ; jmp L0 ; bind L0 ; ret => c3");
     sample_line(t, "labels 1 ; jcc ne L0 ; bind L0 ; ret => c3");
     sample_line(t, "labels 2 ; bind L1 ; line 1 5 1 ; jmp L0 ; bind L0 ; line 1 6 1 ; ret ; jmp L1 => c3ebfd l:0:1:6:1");
+    // a jump to a `jmp` goes where that one goes; a cycle of `jmp`s stays one
+    sample_line(t, "labels 2 ; jcc e L0 ; nop ; bind L0 ; jmp L1 ; nops 2 ; bind L1 ; ret => 740590eb029090c3");
+    sample_line(t, "labels 3 ; jmp L0 ; nop ; bind L0 ; jmp L1 ; nop ; bind L1 ; jmp L2 ; nop ; bind L2 ; ret => eb0790eb0490eb0190c3");
+    sample_line(t, "labels 2 ; bind L0 ; jmp L1 ; bind L1 ; jmp L0 => ebfe");
     // a rotated loop: forward into its test, back to its body
     sample_line(t, "labels 2 ; jmp L1 ; bind L0 ; nops 3 ; bind L1 ; jcc l L0 => eb039090907cfb");
     // the pad after a shortened jump grows to keep its alignment

@@ -1,11 +1,11 @@
 // The assembler core: the code buffer of one fn with its labels, fixups, relocations, line rows,
 // and feature record; the operand types; and the writers every encoding shares (the REX and VEX
 // prefixes, ModRM, SIB, displacement). A jump to a label (`jcc`, `jmp`) is written rel32 and
-// `finish` makes it rel8 when its displacement fits, or drops it when it goes to the next
-// instruction, moving the code after it: offsets read before `finish` (`offset`,
-// `label_offset`) are those of the rel32 forms. Every other label
-// field (RIP-relative operands, `call`) stays rel32. Operand order is Intel: destination first.
-// Every operand combination the hardware rejects is an `EncError`, never some bytes.
+// `finish` sends it past the `jmp`s it lands on, makes it rel8 when its displacement fits, or
+// drops it when it goes to the next instruction, moving the code after it: offsets read before
+// `finish` (`offset`, `label_offset`) are those of the rel32 forms. Every other label field
+// (RIP-relative operands, `call`) stays rel32. Operand order is Intel: destination first. Every
+// operand combination the hardware rejects is an `EncError`, never some bytes.
 import ir.bytes;
 import ir.features;
 import std.vec;
@@ -675,7 +675,7 @@ impl Asm {
     }
 
     // A `jcc` with condition c, or a `jmp` for none, to label l (the caller checks l): written
-    // rel32, made rel8 by `finish` when the displacement fits.
+    // rel32, its final form picked by `finish`.
     pub fn jump_label(&mut self, c: Option<Cond>, l: Label) {
         let at = self.offset();
         match c {
@@ -914,6 +914,24 @@ fn bound(ls: &[Option<u32>], l: Label) -> u32 {
     };
 }
 
+// The most `jmp`s a jump is threaded through.
+const HOPS: u32 = 8;
+
+// The index of the jump that starts at old offset o, `js.len()` for none.
+fn jump_at(js: &[Jump], o: u32) -> usize {
+    let mut lo: usize = 0;
+    let mut hi = js.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if js[mid].at < o {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return if lo < js.len() && js[lo].at == o then lo else js.len();
+}
+
 // Where `finish` places the code: the jumps and pads merged in buffer order, the target and
 // form of each jump, and after each item the shift (new offset minus old) of the code that
 // follows it.
@@ -930,11 +948,12 @@ struct Layout {
 }
 
 impl Layout {
-    // A jump to the offset right after it is dropped: only pads (nops) can come between them.
-    // Every other jump starts rel8. A pass places the items and widens to rel32 each rel8 jump
-    // whose displacement does not fit; passes repeat until one widens none. A jump only ever
-    // grows, so this ends after at most one pass per jump, and the result depends on the code
-    // alone.
+    // A jump to a `jmp` goes where that `jmp` goes, through at most `HOPS` of them (a cycle of
+    // `jmp`s ends there). A jump to the offset right after it, before or after that, is dropped:
+    // only pads (nops) can come between them. Every other jump starts rel8. A pass places the
+    // items and widens to rel32 each rel8 jump whose displacement does not fit; passes repeat
+    // until one widens none. A jump only ever grows, so this ends after at most one pass per
+    // jump, and the result depends on the code alone.
     fn relax(js: &[Jump], ps: &[Pad], ls: &[Option<u32>]) -> Layout {
         let n = js.len() + ps.len();
         let mut lay = Layout.{
@@ -945,9 +964,17 @@ impl Layout {
             len: vec.Vec::<i64>.with_capacity(js.len()),
         };
         for k in 0..js.len() {
-            let t = bound(ls, js[k].label);
+            let end = (js[k].at as i64) + long_len(js[k].cc);
+            let mut t = bound(ls, js[k].label);
+            if (t as i64) != end {
+                for _h in 0..HOPS {
+                    let q = jump_at(js, t);
+                    if q >= js.len() || q == k || js[q].cc != JMP { break; }
+                    t = bound(ls, js[q].label);
+                }
+            }
             lay.to.push(t);
-            lay.len.push(if (t as i64) == (js[k].at as i64) + long_len(js[k].cc) then 0i64 else SHORT_LEN);
+            lay.len.push(if (t as i64) == end then 0i64 else SHORT_LEN);
         }
         let mut a: usize = 0;
         let mut b: usize = 0;
