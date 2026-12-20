@@ -988,6 +988,80 @@ impl Body {
         return NONE;
     }
 
+    // C3b's index sources, per value: an operand of a live `addr.elem get set`, an operand of a
+    // live `cast add sub add.wrap sub.wrap` whose result is one, or an argument passed to a block
+    // param that is one (`off`, `into`: the target rows into each block, as edges_into). The
+    // bounds audit proves an index that is a join's param from each edge into the join; a select
+    // has no edges, so C3b keeps a join whose converted param is an index source.
+    fn index_sources(&self, off: &[u32], into: &[u32]) -> vec.Vec<bool> {
+        let nv = self.rk.len();
+        let mut src = col.filled(nv, false);
+        let mut def = col.filled(nv, NONE);
+        let mut pblk = col.filled(nv, NONE);
+        let mut ppos = col.filled(nv, 0u32);
+        let mut work = vec.Vec::<u32>.new();
+        for b in 0..self.live.len() {
+            if !self.live.as_slice()[b] { continue; }
+            let plo = self.p_lo.as_slice()[b] as usize;
+            for k in 0..self.p_n.as_slice()[b] as usize {
+                let v = self.pv.as_slice()[plo + k] as usize;
+                if v < nv {
+                    pblk.as_mut_slice()[v] = b as% u32;
+                    ppos.as_mut_slice()[v] = k as% u32;
+                }
+            }
+            let lo = self.l_lo.as_slice()[b] as usize;
+            for j in lo..lo + self.l_n.as_slice()[b] as usize {
+                let i = self.il.as_slice()[j] as usize;
+                if !self.i_live.as_slice()[i] { continue; }
+                let r = self.i_res.as_slice()[i];
+                if r != NONE && (r as usize) < nv { def.as_mut_slice()[r as usize] = i as% u32; }
+                let op = self.i_op.as_slice()[i];
+                if op == term.IR_T_ADDR_DOT_ELEM || op == term.IR_T_KW_GET || op == term.IR_T_KW_SET {
+                    self.mark_sources(self.i_lo.as_slice()[i] as usize, self.i_n.as_slice()[i] as usize, src.as_mut_slice(), &mut work);
+                }
+            }
+        }
+        while work.len() > 0 {
+            let v = work.as_slice()[work.len() - 1] as usize;
+            work.truncate(work.len() - 1);
+            let d = def.as_slice()[v];
+            if d != NONE {
+                let op = self.i_op.as_slice()[d as usize];
+                if op == term.IR_T_KW_CAST || op == term.IR_T_KW_ADD || op == term.IR_T_KW_SUB || op == term.IR_T_ADD_DOT_WRAP || op == term.IR_T_SUB_DOT_WRAP {
+                    self.mark_sources(self.i_lo.as_slice()[d as usize] as usize, self.i_n.as_slice()[d as usize] as usize, src.as_mut_slice(), &mut work);
+                }
+                continue;
+            }
+            let b = pblk.as_slice()[v];
+            if b == NONE { continue; }
+            let k = ppos.as_slice()[v];
+            for e in off[b as usize]..off[b as usize + 1] {
+                let g = into[e as usize] as usize;
+                if k < self.t_n.as_slice()[g] { self.mark_sources(self.t_lo.as_slice()[g] as usize + k as usize, 1, src.as_mut_slice(), &mut work); }
+            }
+        }
+        return src;
+    }
+
+    // Marks the values operand rows lo .. lo + n read, as written and as resolved, as index
+    // sources, queueing each new one.
+    fn mark_sources(&self, lo: usize, n: usize, src: &mut [bool], work: &mut vec.Vec<u32>) {
+        for x in lo..lo + n {
+            if self.ok.as_slice()[x] != model.O_VALUE { continue; }
+            let raw = self.oi.as_slice()[x];
+            let (k, v) = self.resolve(model.O_VALUE, raw);
+            if (raw as usize) < src.len() && !src[raw as usize] {
+                src[raw as usize] = true;
+                work.push(raw);
+            }
+            if k == model.O_VALUE && (v as usize) < src.len() && !src[v as usize] {
+                src[v as usize] = true;
+                work.push(v);
+            }
+        }
+    }
+
     // C3b on arm x of a `cbr` (argument rows as acc_at): its instructions in order, each
     // accumulating (acc[j] = the instruction at position j) or else moved (removable, no audited
     // access, no intrinsic; their weights summed); (qualifies, weight, holds an accumulating op).
@@ -1046,8 +1120,9 @@ impl Body {
     // `s = select c y e` and then that op on (x, s) (F's arm: `select c e y`); h ends `br J` with
     // those results and the equal arguments. The arms go.
     fn if_convert(&mut self, m: &mut model.Module, cl: &Classes) -> bool {
-        let (off, _) = self.edges_into();
+        let (off, into) = self.edges_into();
         let uses = self.use_counts();
+        let isrc = self.index_sources(off.as_slice(), into.as_slice());
         let mut changed = false;
         let mut acc_t = vec.Vec::<u32>.new();
         let mut acc_f = vec.Vec::<u32>.new();
@@ -1109,6 +1184,10 @@ impl Body {
                     ok = false;
                     how.push(0);
                 }
+            }
+            for k in 0..pn {
+                let pv = self.pv.as_slice()[self.p_lo.as_slice()[j] as usize + k] as usize;
+                if how.as_slice()[k] != 0 && pv < isrc.len() && isrc.as_slice()[pv] { ok = false; }
             }
             if !ok || sel + nacc == 0 || sel > opt_table.OPT_IF_SELECT { continue; }
             // h's instructions, the arms', then the selects and the accumulating ops

@@ -427,7 +427,12 @@ arm: `cbr c J(a..) J(b..)`), and:
 - per position `j` of `J`'s params, with `a` the argument on `T`'s side and `b` on `F`'s: `a` and
   `b` are the same operand, or one is an accumulating `r` as above, or else *plain*; some
   position is not the first kind, at most `IF_SELECT` are plain, and the params at the positions
-  of the last two kinds have an int, `bool`, `char`, or thin pointer type.
+  of the last two kinds have an int, `bool`, `char`, or thin pointer type;
+- no param at a position of the last two kinds is an *index source*: a value a live `addr.elem`,
+  `get`, or `set` reads, or one a live `cast add sub add.wrap sub.wrap` reads whose result is an
+  index source, or an argument an edge passes to a block param that is an index source. [N: the
+  post-opt bounds audit proves an index that is a join's param from each edge into the join; a
+  select has no edges.]
 
 Then `H` keeps its instructions, takes the moved instructions of `T`'s arm and then of `F`'s in
 their order, and then, per position `j` not of the first kind, in order: when plain, `%s = select
