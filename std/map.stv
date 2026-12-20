@@ -68,7 +68,7 @@ unsafe("&HashMap gives only &K and &V; every mutation needs &mut HashMap")
 impl<K: core.Sync + view, V: core.Sync + view> core.Sync for HashMap<K, V> {}
 
 fn max_load(cap: usize) -> usize {
-    return cap - cap / 4;
+    return cap -% (cap >> 2);
 }
 
 fn norm_hash(h: u64) -> u64 {
@@ -422,7 +422,10 @@ impl<K: hash.Hash + cmp.Eq + view, V: view> HashMap<K, V> {
 
 impl<K: view, V: view> core.Drop for HashMap<K, V> {
     fn drop(&mut self) {
-        self.clear();
+        // entries without drop glue need no walk: the table is freed whole
+        if needs_drop::<Entry<K, V>>() {
+            self.clear();
+        }
         if self.cap != 0 {
             free_table::<K, V>(self.buf as *mut u8, self.cap);
         }
