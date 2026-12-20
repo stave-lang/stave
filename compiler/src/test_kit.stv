@@ -17,6 +17,10 @@ import std.mem;
 import std.string;
 import std.vec;
 
+// A stand-in `runtime.panic`: the fns lowering calls for contract checks, call sites and
+// parameterized tests, with bodies that do nothing.
+pub const RT_PANIC: &str = "pub fn set_user_site(site: u32) {}\npub fn requires_failed(clause: &str) -> never { loop {} }\npub fn ensures_failed(site: u32, clause: &str) -> never { loop {} }\npub fn test_input() {}\npub fn test_skip() {}\n";
+
 pub struct Kit {
     pub fl: files.FileList,
     pub set: source.SourceSet,

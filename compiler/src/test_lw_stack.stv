@@ -509,7 +509,6 @@ test fn dispatch_nested_closure_dead_arms_and_be_stack_bounds() {
 }
 
 test fn inline_unchecked_clone_alignment_across_canon_and_remove_proven_checks() {
-    let rt_panic = "pub fn set_user_site(site: u32) {}\npub fn requires_failed(clause: &str) -> never { loop {} }\npub fn ensures_failed(site: u32, clause: &str) -> never { loop {} }\npub fn test_input() {}\npub fn test_skip() {}\n";
     let m1_src = "pub fn c_guard(b: u32) -> u32 requires(b > 0) { return b; }\n";
     let m2_src = "import main.m1;\npub fn b_caller() -> u32 { return m1.c_guard(4); }\npub fn a_tail(x: u32) -> u32 { return x +% 1; }\n";
     let main_lines = [
@@ -530,7 +529,7 @@ test fn inline_unchecked_clone_alignment_across_canon_and_remove_proven_checks()
     k.file(mp, "main", main_src.as_str());
     k.file(mp, "m1", m1_src);
     k.file(mp, "m2", m2_src);
-    k.file(rp, "panic", rt_panic);
+    k.file(rp, "panic", test_kit.RT_PANIC);
     k.file(sp, "core", CORE_STD);
     let o = k.run();
     let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
@@ -652,7 +651,6 @@ test fn direct_call_beats_indirect_spawn_edges_and_truncated() {
     // `cg.truncated` propagates to `m.truncated` regardless of `cg.whole`.
     let rt_cpu = "static mut WORD: u64 = 0;\npub fn features() -> u64 { return 0; }\npub fn init() {}\npub fn trace(line: &str) {}\n";
     let rt_err = "pub struct Trace { origin: u32, count: u32 }\npub fn push(site: u32) {}\npub fn restart(site: u32) {}\npub fn save() -> Trace { return Trace.{ origin: 0, count: 0 }; }\npub fn restore(t: &Trace) {}\n";
-    let rt_panic = "pub fn set_user_site(site: u32) {}\npub fn requires_failed(clause: &str) -> never { loop {} }\npub fn ensures_failed(site: u32, clause: &str) -> never { loop {} }\npub fn test_input() {}\npub fn test_skip() {}\n";
     let rt_thread = "pub unsafe(\"ok\") fn entry(t: usize) {}\npub unsafe(\"ok\") fn scope_spawn(list: &mut usize, f: fn()) {}\npub unsafe(\"ok\") fn scope_join(list: &mut usize) {}\n";
     let main_lines = [
         "fn work() -> i32 { return 1; }",
@@ -682,7 +680,7 @@ test fn direct_call_beats_indirect_spawn_edges_and_truncated() {
     k.file(mp, "main", main_src.as_str());
     k.file(rp, "cpu", rt_cpu);
     k.file(rp, "errtrace", rt_err);
-    k.file(rp, "panic", rt_panic);
+    k.file(rp, "panic", test_kit.RT_PANIC);
     k.file(rp, "thread", rt_thread);
     k.file(sp, "core", CORE_STD);
     k.file(sp, "string", "pub struct String { n: usize }\n");

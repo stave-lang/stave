@@ -34,7 +34,6 @@ import std.vec;
 
 const RT_CPU: &str = "static mut WORD: u64 = 0;\npub fn features() -> u64 { return 0; }\npub fn init() {}\npub fn trace(line: &str) {}\n";
 const RT_ERRTRACE: &str = "pub struct Trace { origin: u32, count: u32 }\npub fn push(site: u32) {}\npub fn restart(site: u32) {}\npub fn save() -> Trace { return Trace.{ origin: 0, count: 0 }; }\npub fn restore(t: &Trace) {}\n";
-const RT_PANIC: &str = "pub fn set_user_site(site: u32) {}\npub fn requires_failed(clause: &str) -> never { loop {} }\npub fn ensures_failed(site: u32, clause: &str) -> never { loop {} }\npub fn test_input() {}\npub fn test_skip() {}\n";
 const RT_THREAD: &str = "pub unsafe(\"ok\") fn entry(t: usize) {}\npub unsafe(\"ok\") fn start(f: fn()) -> usize { return 0; }\npub unsafe(\"ok\") fn join(h: usize) {}\npub unsafe(\"ok\") fn scope_spawn(list: &mut usize, f: fn()) {}\npub unsafe(\"ok\") fn scope_join(list: &mut usize) {}\npub fn run_queued() {}\n";
 
 const STD_CELL: &str = "pub struct UnsafeCell<T> { value: T }\nimpl<T> UnsafeCell<T> {\n    pub fn new(v: T) -> UnsafeCell<T> { return UnsafeCell::<T>.{ value: v }; }\n    pub fn get(&self) -> *mut T { return self as *const UnsafeCell<T> as *mut T; }\n}\n";
@@ -66,7 +65,7 @@ fn make_rank_kit(src: &str) -> test_kit.Out {
     k.file(mp, "main", src);
     k.file(rp, "cpu", RT_CPU);
     k.file(rp, "errtrace", RT_ERRTRACE);
-    k.file(rp, "panic", RT_PANIC);
+    k.file(rp, "panic", test_kit.RT_PANIC);
     k.file(rp, "thread", RT_THREAD);
     k.file(sp, "cell", STD_CELL);
     k.file(sp, "core", STD_CORE);
