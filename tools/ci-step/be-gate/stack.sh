@@ -9,9 +9,11 @@
 #   $OUT/stack/w/N/TARGET-release/emit.txt  `ir emit ROOT --release --target TARGET`
 #   $OUT/stack/w/N/TARGET-release/opt.txt   `ir opt` of emit.txt (level opt: the module code
 #                                           generation compiles, as `ir build` of that text does)
-# with the exit status of `ir emit` in emit.exit next to them. A root `ir emit` refuses (exit 1 or
-# 2) has no text; any other status of either command fails the gate. STAVE_STACK_CORPUS=keep
-# reuses the texts an earlier run left (valid until stage1, std, or a root changes).
+# with the exit status of `ir emit` in emit.exit next to them. The bound is x86-64 only, so a
+# release job of another target, whose only output is its emit text, runs for the sampled roots
+# alone and without `ir opt`. A root `ir emit` refuses (exit 1 or 2) has no text; any other status
+# of either command fails the gate. STAVE_STACK_CORPUS=keep reuses the texts an earlier run left
+# (valid until stage1, std, or a root changes).
 #
 # For every text T.txt (ir.txt, opt.txt), and the fixed texts without a `main` line or a stack
 # section: `betool stack --self T.txt` (stdout T.stack1, exit status in T.stack1.exit) runs x86-64
@@ -38,9 +40,13 @@ if [ "${STAVE_STACK_CORPUS:-}" = keep ] && [ -d "$stk_w" ] && [ -f "$stk_dir/res
 else
   rm -rf "$stk_w"
   mkdir -p "$stk_w"
-  corpus_roots "$stk_dir" | awk -v ts="$TARGETS" '{ n = split(ts, t, " "); for (i = 1; i <= n; i++) {
-    print NR, t[i], "debug", $0; print NR, t[i], "release", $0 } }' > "$stk_dir/jobs.txt"
-  ROOT="$ROOT" STAVE_GOLDEN="$STAVE_GOLDEN" xargs -P "$(nproc)" -L 1 sh -c '
+  corpus_roots "$stk_dir" | LC_ALL=C awk -v ts="$TARGETS" -v root="$ROOT/" "$stk_sample"'{
+    r = $0; if (index(r, root) == 1) r = substr(r, length(root) + 1)
+    n = split(ts, t, " "); for (i = 1; i <= n; i++) {
+      print NR, t[i], "debug", $0; if (t[i] ~ /^x86_64/ || sampled(r)) print NR, t[i], "release", $0 } }' > "$stk_dir/jobs.txt"
+  # the stage1 package's jobs run for minutes: started first, the other roots run beside them
+  { awk -v heavy="$ROOT/compiler" '$4 == heavy' "$stk_dir/jobs.txt"; awk -v heavy="$ROOT/compiler" '$4 != heavy' "$stk_dir/jobs.txt"; } |
+  ROOT="$ROOT" STAVE_GOLDEN="$STAVE_GOLDEN" xargs -P "${STAVE_JOBS:-$(nproc)}" -L 1 sh -c '
     . "$ROOT/tools/ci-step/corpus-lib.sh"
     s1="$0"; d="$1/$2/$3-$4"; root="$5"
     mkdir -p "$d"
@@ -54,8 +60,12 @@ else
       echo "$s" > "$d/emit.exit"
       if [ "$s" = 0 ]; then
         corpus_norm_root "$d/emit.txt"
-        timeout 300 "$s1" ir opt "$d/emit.txt" > "$d/opt.txt" 2> "$d/opt.err" || s=$?
-        [ "$s" = 0 ] || { rm -f "$d/opt.txt"; echo "OPT $3 $4 $root: ir opt exit $s ($(head -c 300 "$d/opt.err" | tr "\n" " "))"; }
+        case "$3" in
+          x86_64*)
+            timeout 300 "$s1" ir opt "$d/emit.txt" > "$d/opt.txt" 2> "$d/opt.err" || s=$?
+            [ "$s" = 0 ] || { rm -f "$d/opt.txt"; echo "OPT $3 $4 $root: ir opt exit $s ($(head -c 300 "$d/opt.err" | tr "\n" " "))"; }
+            ;;
+        esac
       else
         rm -f "$d/emit.txt"
       fi
@@ -63,7 +73,7 @@ else
     case "$s" in
       0 | 1 | 2) ;;
       *) echo "ICE $3 $4 $root: stage1 exit $s ($(tail -n 3 "$d/emit.err" | tr "\n" " " | head -c 300))" ;;
-    esac' "$STAGE1" "$stk_w" < "$stk_dir/jobs.txt" > "$stk_dir/result.txt"
+    esac' "$STAGE1" "$stk_w" > "$stk_dir/result.txt"
 fi
 stk_c1=$(date +%s)
 stk_bad=$(grep -c '^ICE\|^OPT' "$stk_dir/result.txt" || true)
@@ -84,15 +94,17 @@ printf '%s\n' 'stave.ir 4 "x86_64-linux-v2" release opt' 'main @0' 'fn @0 main.m
   > "$stk_w/fixed-nostack/x86_64-linux-release/opt.txt"
 
 stk_keys="$stk_dir/keys.txt"
-# Key table: FILE TARGET MODE STACK_KEY EMIT_KEY, EMIT_KEY `-` for a text whose emit form is not
-# hashed (a fixed text, a release text outside the sample)
+# Key table: FILE TARGET MODE STACK_KEY EMIT_KEY, STACK_KEY `-` for a release emit text betool
+# does not read, EMIT_KEY `-` for a text whose emit form is not hashed (a fixed text, a release
+# text outside the sample)
 LC_ALL=C awk -v root="$ROOT/" -v w="$stk_w" "$stk_sample"'
   {
     n = $1; t = $2; m = $3;
     r = $4; if (index(r, root) == 1) r = substr(r, length(root) + 1);
-    lvl = (m == "debug") ? "ir" : "opt";
+    if (m == "debug") lvl = "ir"; else if (t ~ /^x86_64/) lvl = "opt"; else lvl = "emit";
+    k = (lvl == "emit") ? "-" : t "/" m "/" r "/" lvl;
     e = (m == "debug" || sampled(r)) ? t "/" m "/" r "/emit" : "-";
-    printf "%s/%s/%s-%s/%s.txt %s %s %s/%s/%s/%s %s\n", w, n, t, m, lvl, t, m, t, m, r, lvl, e
+    printf "%s/%s/%s-%s/%s.txt %s %s %s %s\n", w, n, t, m, lvl, t, m, k, e
   }' "$stk_dir/jobs.txt" > "$stk_dir/all_keys.txt"
 for stk_syn in fixed-nomain fixed-nostack; do
   printf '%s/x86_64-linux-debug/ir.txt x86_64-linux debug x86_64-linux/debug/%s/ir -\n' "$stk_w/$stk_syn" "$stk_syn"
@@ -103,12 +115,12 @@ done >> "$stk_dir/all_keys.txt"
 while read -r stk_f stk_t stk_m stk_key stk_ekey; do
   [ -s "$stk_f" ] || continue
   rm -f "${stk_f%.txt}.stack1" "${stk_f%.txt}.stack1.exit" "${stk_f%.txt}.stack1.err"
-  printf '%s\n' "$stk_f" >> "$stk_dir/texts.txt"
+  [ "$stk_key" = - ] || printf '%s\n' "$stk_f" >> "$stk_dir/texts.txt"
   printf '%s %s %s %s %s\n' "$stk_f" "$stk_t" "$stk_m" "$stk_key" "$stk_ekey" >> "$stk_keys"
 done < "$stk_dir/all_keys.txt"
 
 stk_s2=$(date +%s)
-xargs -P "$(nproc)" -n 1 sh -c '
+xargs -P "${STAVE_JOBS:-$(nproc)}" -n 1 sh -c '
   b="${1%.txt}"
   s=0
   timeout 300 "$0" stack --self "$1" > "$b.stack1" 2> "$b.stack1.err" || s=$?
@@ -136,6 +148,7 @@ while read -r stk_f stk_t stk_m stk_key stk_ekey; do
       golden_manifest_add "$stk_manifest" "$stk_ekey" "$stk_d/emit.txt" || fail=1
     fi
   fi
+  [ "$stk_key" != - ] || continue
   case "$stk_key" in
     */fixed-nomain/* | */fixed-nostack/*)
       case "$stk_key" in
