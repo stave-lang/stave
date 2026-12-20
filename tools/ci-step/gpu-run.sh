@@ -1,5 +1,5 @@
 #!/bin/sh
-# GPU conformance test step: runs tests/conformance/gpu/ through `stage1 test` with GPU device
+# GPU conformance test step: runs tests/conformance/gpu/ through `stave test` with GPU device
 # execution enabled (`STAVE_GPU_RUN=1`) when a GPU device is present. Exits 0 cleanly when
 # tests/conformance/gpu/ has no tests yet.
 #   tools/ci-step/run.sh gpu-run
