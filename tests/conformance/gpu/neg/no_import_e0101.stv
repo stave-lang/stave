@@ -1,0 +1,18 @@
+//~ CHECK-ONLY
+// E0101: without an import no `std.gpu` path resolves, also one written out from `std`: there are
+// no re-exports, so a program that imports no `std.gpu` item uses none, and the GPU rules check
+// none of its bodies.
+fn param(t: std.gpu.Thread1) {} //~ ERROR E0101
+
+fn short(t: gpu.Thread1) {} //~ ERROR E0101
+
+struct Hold {
+    s: std.gpu.Stream, //~ ERROR E0101
+}
+
+fn body(n: usize) -> usize {
+    let g = std.gpu.Grid1.cover(n, 256); //~ ERROR E0101
+    return n;
+}
+
+fn main() {}
