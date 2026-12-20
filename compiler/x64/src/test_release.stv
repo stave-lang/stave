@@ -1436,6 +1436,134 @@ test fn a_join_argument_is_computed_in_the_register_of_its_dying_operand() {
     debug.assert(reg_moves(sub1.as_slice()) == n + 1, "a sub computes elsewhere and moves its result into the join param's register");
 }
 
+// VEX `vmovdqa` / `vmovaps` register-to-register moves of 128 bits in code.
+fn vreg_moves(code: &[u8]) -> u32 {
+    let mut n: u32 = 0;
+    let mut i: usize = 0;
+    while i + 4 <= code.len() {
+        let mut p: u8 = 0;
+        let mut at: usize = 0;
+        if code[i] == 0xc5 {
+            p = code[i + 1];
+            at = i + 2;
+        } else if code[i] == 0xc4 && (code[i + 1] & 0x1f) == 1 {
+            p = code[i + 2];
+            at = i + 3;
+        }
+        if at != 0 && at + 1 < code.len() && code[at + 1] >= 0xc0 {
+            let q = p & 0x7f;
+            let o = code[at];
+            if (q == 0x79 && (o == 0x6f || o == 0x7f)) || (q == 0x78 && (o == 0x28 || o == 0x29)) { n = n + 1; }
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+test fn loop_carried_permute_widen_and_select_are_computed_in_the_param_register() {
+    // Each loop's next value of %3 comes from the invariant %0 or %1, which stays live: the op
+    // computes in %3's register as `vec.not` and `sub` do, and the latch moves nothing.
+    let lines = [
+        "type t0 int u 64",
+        "type t1 bool",
+        "type t2 int u 32",
+        "type t3 vec t2 4",
+        "type t4 vec t0 2",
+        "fn @0 rel.permute(t3, t0) -> t3 {",
+        "b0(%0: t3, %1: t0):",
+        "  br b1(0, %0)",
+        "b1(%2: t0, %3: t3):",
+        "  %4 = lt t1 %2 %1",
+        "  cbr %4 b2() b3()",
+        "b2():",
+        "  %5 = vec.permute t3 %0 1 2 3 0",
+        "  %6 = add.wrap t0 %2 1",
+        "  br b1(%6, %5)",
+        "b3():",
+        "  ret %3",
+        "}",
+        "fn @1 rel.not(t3, t0) -> t3 {",
+        "b0(%0: t3, %1: t0):",
+        "  br b1(0, %0)",
+        "b1(%2: t0, %3: t3):",
+        "  %4 = lt t1 %2 %1",
+        "  cbr %4 b2() b3()",
+        "b2():",
+        "  %5 = vec.not t3 %0",
+        "  %6 = add.wrap t0 %2 1",
+        "  br b1(%6, %5)",
+        "b3():",
+        "  ret %3",
+        "}",
+        "fn @2 rel.widen(t3, t4, t0) -> t4 {",
+        "b0(%0: t3, %1: t4, %7: t0):",
+        "  br b1(0, %1)",
+        "b1(%2: t0, %3: t4):",
+        "  %4 = lt t1 %2 %7",
+        "  cbr %4 b2() b3()",
+        "b2():",
+        "  %5 = vec.widen_lo t4 %0",
+        "  %6 = add.wrap t0 %2 1",
+        "  br b1(%6, %5)",
+        "b3():",
+        "  ret %3",
+        "}",
+        "fn @3 rel.wide_not(t3, t4, t0) -> t4 {",
+        "b0(%0: t3, %1: t4, %7: t0):",
+        "  br b1(0, %1)",
+        "b1(%2: t0, %3: t4):",
+        "  %4 = lt t1 %2 %7",
+        "  cbr %4 b2() b3()",
+        "b2():",
+        "  %5 = vec.not t4 %1",
+        "  %6 = add.wrap t0 %2 1",
+        "  br b1(%6, %5)",
+        "b3():",
+        "  ret %3",
+        "}",
+        "fn @4 rel.select(t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0):",
+        "  br b1(0, %0)",
+        "b1(%2: t0, %3: t0):",
+        "  %4 = lt t1 %2 %1",
+        "  cbr %4 b2() b3()",
+        "b2():",
+        "  %5 = and t0 %2 1",
+        "  %6 = eq t1 %5 0",
+        "  %7 = add.wrap t0 %2 7",
+        "  %8 = select t0 %6 %7 %0",
+        "  %9 = add.wrap t0 %2 1",
+        "  br b1(%9, %8)",
+        "b3():",
+        "  ret %3",
+        "}",
+        "fn @5 rel.sub(t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0):",
+        "  br b1(0, %0)",
+        "b1(%2: t0, %3: t0):",
+        "  %4 = lt t1 %2 %1",
+        "  cbr %4 b2() b3()",
+        "b2():",
+        "  %5 = and t0 %2 1",
+        "  %6 = eq t1 %5 0",
+        "  %7 = add.wrap t0 %2 7",
+        "  %8 = sub.wrap t0 %0 %7",
+        "  %9 = add.wrap t0 %2 1",
+        "  br b1(%9, %8)",
+        "b3():",
+        "  ret %3",
+        "}",
+    ];
+    let ld = load_rel("x86_64-linux-v3", "release opt", &lines);
+    let mut c = vec.Vec::<vec.Vec<u8>>.new();
+    for f in 0..6u32 {
+        c.push(rel_code(&ld, f));
+    }
+    debug.assert(vreg_moves(c[0].as_slice()) == vreg_moves(c[1].as_slice()), "a permute computes in the loop param's register");
+    debug.assert(vreg_moves(c[2].as_slice()) == vreg_moves(c[3].as_slice()), "a widen computes in the loop param's register");
+    debug.assert(reg_moves(c[4].as_slice()) == reg_moves(c[5].as_slice()), "a select computes in the loop param's register");
+}
+
 test fn a_float_constant_loads_from_the_pool() {
     let lines = [
         "type t0 float 64",
