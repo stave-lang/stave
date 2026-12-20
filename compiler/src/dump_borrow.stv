@@ -1,4 +1,5 @@
-// `borrow` dump formatter: prints deduplicated, canonically sorted access verdict lines matching stage0's `dump/borrow.rs`.
+// `borrow` dump (contracts/stage-gates.md): the access verdict lines, deduplicated and canonically
+// sorted.
 import ast;
 import decls;
 import dump_mir;
@@ -105,9 +106,4 @@ pub fn borrow_txt_diag(m: &mir.Mir, md: &mir_ext.MirDiag, out: &[mir_check.Check
         }
     }
     return buf;
-}
-
-pub fn borrow_txt(m: &mir.Mir, out: &[mir_check.CheckOut], ds: &decls.Decls, tree: &ast.Ast, t: &lex.Tokens) -> vec.Vec<u8> {
-    let empty = mir_ext.new();
-    return borrow_txt_diag(m, &empty, out, ds, tree, t);
 }
