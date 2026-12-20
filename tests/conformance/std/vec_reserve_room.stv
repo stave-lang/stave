@@ -3,7 +3,8 @@
 // `reserve`, `extend_from_slice` and `push` keep the buffer while the spare room covers the
 // request and grow it (keeping the elements) only past it; `with_capacity(0)` allocates nothing
 // and a zero-sized element type never does. A growth into a small block takes its whole size
-// class (16 bytes for 12 bytes of u8 or one [u8; 3]), and `with_capacity` asks for the exact count.
+// class (16 bytes for 12 bytes of u8 or one [u8; 3]; for every request up to 1 KiB the
+// capacity is its class: 16, 24, 32, 48, 64, ...), and `with_capacity` asks for the exact count.
 import std.io;
 import std.mem;
 import std.vec;
@@ -11,6 +12,10 @@ import std.vec;
 struct Unit {}
 
 impl Copy for Unit {}
+
+fn lowbit(x: usize) -> usize {
+    return x & ((~x) +% 1);
+}
 
 fn addr(v: &vec.Vec<u32>) -> usize {
     return mem.slice_ptr(v.as_slice()) as usize;
@@ -63,5 +68,17 @@ fn main() -> i32 {
     let w = vec.Vec::<u8>.with_capacity(10);
     let wc = w.capacity();
     io.print(f"class room: u8 cap {bc} kept {bkept}, [u8; 3] cap {tc}, with_capacity(10) cap {wc}\n");
+    let mut differ: u32 = 0;
+    for n in 1usize..1025 {
+        let mut g = vec.Vec::<u8>.new();
+        g.reserve(n);
+        let ask = if n < 4 then 4 else n;
+        let mut want: usize = 16;
+        while want < ask {
+            want = if lowbit(want) == want then want + want / 2 else lowbit(want) * 4;
+        }
+        if g.capacity() != want { differ = differ + 1; }
+    }
+    io.print(f"reserve 1..1024 on an empty Vec<u8>: {differ} capacities differ from its size class\n");
     return 0;
 }

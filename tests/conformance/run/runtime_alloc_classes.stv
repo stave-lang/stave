@@ -1,0 +1,93 @@
+//~ STDOUT runtime_alloc_classes.stdout
+//~ EXIT 0
+// runtime.alloc's size classes, seen through block reuse: a freed small block is the next one
+// its thread's cache hands out for the same class, never for another. For every size up to
+// 32 KiB at alignment 1 (Vec<u8>) and every multiple of 16 at alignment 16 (Vec<u64x2>), a
+// request of the largest size of the class the rule picks gets the block just freed, and one byte
+// more gets another. The rule, computed here by its definition: the smallest class >= size whose
+// block alignment min(lowbit(class), 4096) covers the alignment. `Vec` growth, which reallocates
+// between classes and on to large blocks, keeps the elements and their alignment.
+import std.io;
+import std.mem;
+import std.vec;
+
+const CLASS: [usize; 23] = [
+    16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144,
+    8192, 12288, 16384, 24576, 32768,
+];
+
+fn lowbit(x: usize) -> usize {
+    return x & ((~x) +% 1);
+}
+
+// The class size the rule gives (0: none, a large block).
+fn class_size(size: usize, alignment: usize) -> usize {
+    for c in 0usize..23 {
+        let a = lowbit(CLASS[c]);
+        let blk = if a < 4096 then a else 4096;
+        if CLASS[c] >= size && blk >= alignment { return CLASS[c]; }
+    }
+    return 0;
+}
+
+fn block_u8(bytes: usize) -> usize {
+    let v = vec.Vec::<u8>.with_capacity(bytes);
+    return mem.slice_ptr(v.as_slice()) as usize;
+}
+
+fn block_x16(n: usize) -> usize {
+    let v = vec.Vec::<u64x2>.with_capacity(n);
+    return mem.slice_ptr(v.as_slice()) as usize;
+}
+
+fn check_u8() -> (u64, u64) {
+    let mut bad: u64 = 0;
+    let mut n: u64 = 0;
+    for size in 4usize..32769 {
+        let top = class_size(size, 1);
+        let a = block_u8(size);
+        if block_u8(top) != a { bad = bad + 1; }
+        if top < 32768 && block_u8(top + 1) == a { bad = bad + 1; }
+        n = n + 1;
+    }
+    return (n, bad);
+}
+
+fn check_x16() -> (u64, u64) {
+    let mut bad: u64 = 0;
+    let mut n: u64 = 0;
+    for k in 4usize..2049 {
+        let top = class_size(k * 16, 16);
+        let a = block_x16(k);
+        if a % 16 != 0 || block_x16(top / 16) != a { bad = bad + 1; }
+        if top < 32768 && block_x16(top / 16 + 1) == a { bad = bad + 1; }
+        n = n + 1;
+    }
+    return (n, bad);
+}
+
+fn check_growth() -> u64 {
+    let mut bad: u64 = 0;
+    let mut v1 = vec.Vec::<u8>.new();
+    let mut v8 = vec.Vec::<u64>.new();
+    let mut v16 = vec.Vec::<u64x2>.new();
+    for i in 0usize..5000 {
+        v1.push((i & 255) as% u8);
+        v8.push(i as u64);
+        v16.push(u64x2.splat(i as u64));
+        if (mem.slice_ptr(v8.as_slice()) as usize) % 8 != 0 { bad = bad + 1; }
+        if (mem.slice_ptr(v16.as_slice()) as usize) % 16 != 0 { bad = bad + 1; }
+    }
+    for i in 0usize..5000 {
+        if v1[i] != (i & 255) as% u8 || v8[i] != i as u64 || v16[i].extract::<1>() != i as u64 { bad = bad + 1; }
+    }
+    return bad;
+}
+
+fn main() -> i32 {
+    let (n1, b1) = check_u8();
+    let (n16, b16) = check_x16();
+    let g = check_growth();
+    io.print(f"alignment 1: {n1} sizes, {b1} wrong\nalignment 16: {n16} sizes, {b16} wrong\ngrowth: {g} wrong\n");
+    return 0;
+}

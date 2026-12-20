@@ -48,8 +48,20 @@ unsafe("a Vec uniquely owns its buffer and elements; moving it moves them") impl
 unsafe("&Vec<T> gives only &T and &[T]; every mutation needs &mut Vec<T>") impl<T: core.Sync + view> core.Sync for Vec<T> {}
 
 const USIZE_MAX: usize = 0xFFFF_FFFF_FFFF_FFFF;
-// The largest block grow rounds up to its class (classes of up to this size come from a table).
+// The largest block grow rounds up to its class.
 const SMALL_ROUND: usize = 1024;
+
+// runtime.alloc's size class of b bytes, 0 < b <= SMALL_ROUND, at alignment 8 or less (a more
+// aligned request's class is no smaller): 16, then 1.5 * 2^k and 2^(k+1) for
+// 2^k < b <= 2^(k+1). Only a capacity is chosen from it: growth allocates cap * size exactly, so
+// an allocator whose classes it does not match (a replaced one) loses room, never correctness.
+fn class_bytes(b: usize) -> usize {
+    if b <= 16 { return 16; }
+    // 17 <= b <= 1024: 4 <= k <= 9, so no step below wraps
+    let k = 63 -% (b -% 1).clz();
+    let m = (1usize <<% (k -% 1)) -% 1;
+    return (b +% m) & ~m;
+}
 
 // `fill_slots`: up to this many elements are written one by one; the bytes of the prefix it
 // copies at once (it stays in the L1 cache).
@@ -143,20 +155,23 @@ impl<T: view> Vec<T> {
         self.grow(extra);
     }
 
-    // The growth step of reserve, push, and extend_from_slice, out of their inline path, for
-    // len + extra > cap. As try_reserve, and a block of a small class takes the whole class: the
-    // allocator hands out the class size anyway, and cap * size stays in the same class, so
-    // try_realloc and free find the block as before.
+    // The growth step of reserve, push, and extend_from_slice, out of their inline path.
     fn grow(&mut self, extra: usize) {
-        if extra > USIZE_MAX -% self.len { oom(); }
+        if self.try_grow(extra).is_err() { oom(); }
+    }
+
+    // try_reserve, where a block of a small class takes the whole class: the allocator hands out
+    // the class size anyway, and cap * size stays in the same class, so try_realloc and free find
+    // the block as before.
+    fn try_grow(&mut self, extra: usize) -> Result<(), AllocError> {
+        if extra > USIZE_MAX -% self.len { return Result.Err(alloc_error()); }
         let need = self.len +% extra;
+        if need <= self.cap { return Result.Ok(()); }
         let mut c = if self.cap < 4 then 4 else self.cap *| 2;
         if c < need { c = need; }
         let size = mem.type_size::<T>();
-        if size != 0 && mem.type_align::<T>() <= 8 && c <= SMALL_ROUND / size {
-            c = mem.usable_size(c *% size, mem.type_align::<T>()) / size;
-        }
-        if unsafe("c >= need > cap >= len") self.try_grow_to(c).is_err() { oom(); }
+        if size != 0 && c <= SMALL_ROUND / size { c = class_bytes(c *% size) / size; }
+        return unsafe("c >= need > cap >= len") self.try_grow_to(c);
     }
 
     pub fn try_reserve(&mut self, extra: usize) -> Result<(), AllocError> {

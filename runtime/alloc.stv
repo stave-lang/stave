@@ -5,7 +5,6 @@
 //   try_realloc(p, old_size, alignment, new_size)      null on failure, p then left as it was
 //   free(p, size, alignment)                           size and alignment as passed to alloc/realloc
 // Derived, never replaced: alloc and realloc, the same calls with an `OutOfMemory` panic on null.
-// usable_size(size, alignment): the bytes of the block such a request gets (std.mem, tests).
 // `alignment` is a power of two. size 0 returns `alignment` itself as a dangling, aligned, non-null
 // pointer that is never dereferenced; freeing it is a no-op. The caller passes the size back
 // (sized deallocation), so blocks carry no header.
@@ -200,18 +199,6 @@ fn class_of(size: usize, alignment: usize) -> usize {
         c = c + 1;
     }
     return NCLASS;
-}
-
-// The bytes of the block a request of size and alignment gets: its class size, or size rounded
-// up to whole pages for a large one (0 for size 0, and when the page rounding overflows usize).
-pub fn usable_size(size: usize, alignment: usize) -> usize {
-    check_align(alignment);
-    if size == 0 { return 0; }
-    let c = class_of(size, alignment);
-    if c < NCLASS { return CLASS[c]; }
-    let page = state.page_size();
-    if !rounds_up(size, page) { return 0; }
-    return round_up(size, page);
 }
 
 fn alloc_lock() -> *mut u32 {
