@@ -40,6 +40,7 @@ import prims.xxhash;
 import std.debug;
 import std.io;
 import std.mem;
+import std.time;
 import std.vec;
 
 const NONE: u32 = lw.NONE;
@@ -1188,27 +1189,30 @@ test fn asm_lowers_range_never_strings_intrinsics_and_stops_after_decl_rows() {
     debug.assert(he < hh && m3.strs.rows() == 2 && m3.strs.row(0).eq(mem.str_bytes("")) && m3.strs.row(1).eq(mem.str_bytes("hello")) && m3.ref_to.as_slice()[0] == 0, "static string sorted ahead of job string by xxh32");
 }
 
-fn cleanup_embed_lw_emit_tmp() {
-    let _ = io.remove_file("/tmp/stave-test-embed-lw-emit/raw.bin");
-    let _ = io.remove_file("/tmp/stave-test-embed-lw-emit/empty.bin");
-    let _ = io.remove_dir("/tmp/stave-test-embed-lw-emit");
+fn cleanup_embed_lw_emit_tmp(dir: &str, raw: &str, empty: &str) {
+    let _ = io.remove_file(raw);
+    let _ = io.remove_file(empty);
+    let _ = io.remove_dir(dir);
 }
 
 test fn embed_bytes_rodata_dedup_static_relocs_and_ir_roundtrip() {
-    cleanup_embed_lw_emit_tmp();
-    debug.assert(io.create_dir_all("/tmp/stave-test-embed-lw-emit").is_ok(), "create embed lw_emit tmp dir");
+    let ns = time.now_ns();
+    let dir = f"/tmp/stave-test-embed-lw-emit-a-{ns}";
+    let raw_path = f"{dir}/raw.bin";
+    let empty_path = f"{dir}/empty.bin";
+    debug.assert(io.create_dir_all(dir.as_str()).is_ok(), "create embed lw_emit tmp dir");
     let mut raw = vec.Vec::<u8>.with_capacity(259);
     for i in 0..256u32 { raw.push(i as% u8); }
     raw.push(0xff);
     raw.push(0x00);
     raw.push(0xfe);
-    debug.assert(io.write_file("/tmp/stave-test-embed-lw-emit/raw.bin", raw.as_slice()).is_ok(), "write raw.bin");
+    debug.assert(io.write_file(raw_path.as_str(), raw.as_slice()).is_ok(), "write raw.bin");
     let empty_bytes = vec.Vec::<u8>.new();
-    debug.assert(io.write_file("/tmp/stave-test-embed-lw-emit/empty.bin", empty_bytes.as_slice()).is_ok(), "write empty.bin");
+    debug.assert(io.write_file(empty_path.as_str(), empty_bytes.as_slice()).is_ok(), "write empty.bin");
 
     let src = "const RAW: &[u8] = embed_bytes(\"raw.bin\");\nconst ALIAS: &[u8] = RAW;\nstatic S_RAW: &[u8] = ALIAS;\nstatic S_ALIAS: &[u8] = RAW;\nstatic S_EMPTY: &[u8] = embed_bytes(\"empty.bin\");\nfn sum_lens() -> usize {\n    let d = embed_bytes(\"raw.bin\");\n    let c = RAW;\n    let e = embed_bytes(\"empty.bin\");\n    return d.len() + c.len() + e.len() + S_RAW.len() + S_ALIAS.len() + S_EMPTY.len() + (d[255] as usize);\n}\nfn main() -> i32 {\n    return sum_lens() as% i32;\n}\n";
     let mut k = test_kit.kit();
-    let pm = k.package_at("main", mem.str_bytes("/tmp/stave-test-embed-lw-emit"), false, true, false);
+    let pm = k.package_at("main", dir.as_bytes(), false, true, false);
     k.file(pm, "main", src);
     let o = k.run();
     let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
@@ -1250,20 +1254,23 @@ test fn embed_bytes_rodata_dedup_static_relocs_and_ir_roundtrip() {
         if row.eq(raw.as_slice()) { saw_raw = true; }
     }
     debug.assert(saw_raw && saw_empty, "round-tripped IR preserves 259-byte binary sequence and empty slice losslessly");
-    cleanup_embed_lw_emit_tmp();
+    cleanup_embed_lw_emit_tmp(dir.as_str(), raw_path.as_str(), empty_path.as_str());
 }
 
 test fn static_and_const_view_aggregates_rodata_no_stack_copy() {
-    cleanup_embed_lw_emit_tmp();
-    debug.assert(io.create_dir_all("/tmp/stave-test-embed-lw-emit").is_ok(), "create embed lw_emit tmp dir");
-    debug.assert(io.write_file("/tmp/stave-test-embed-lw-emit/raw.bin", &[0u8, 255u8, 128u8, 1u8]).is_ok(), "write raw.bin");
+    let ns = time.now_ns();
+    let dir = f"/tmp/stave-test-embed-lw-emit-b-{ns}";
+    let raw_path = f"{dir}/raw.bin";
+    let empty_path = f"{dir}/empty.bin";
+    debug.assert(io.create_dir_all(dir.as_str()).is_ok(), "create embed lw_emit tmp dir");
+    debug.assert(io.write_file(raw_path.as_str(), &[0u8, 255u8, 128u8, 1u8]).is_ok(), "write raw.bin");
     let empty_bytes = vec.Vec::<u8>.new();
-    debug.assert(io.write_file("/tmp/stave-test-embed-lw-emit/empty.bin", empty_bytes.as_slice()).is_ok(), "write empty.bin");
+    debug.assert(io.write_file(empty_path.as_str(), empty_bytes.as_slice()).is_ok(), "write empty.bin");
 
     let core = "pub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub enum Option<T: view> { None, Some(T) }\nimpl<T: Copy + view> Copy for Option<T> {}\n";
     let src = "import std.core;\nview struct Entry { pub name: &str, pub bytes: &[u8], pub code: u32 }\nview enum Tok { None, Str(&str), Bytes(&[u8]) }\nconst NAMES: [&str; 2] = [\"alpha\", \"beta\"];\nstatic S_NAMES: [&str; 2] = NAMES;\nconst TABLE: [(&str, u32); 2] = [(\"k0\", 10), (\"k1\", 20)];\nconst FONTS: [&[u8]; 2] = [embed_bytes(\"raw.bin\"), embed_bytes(\"empty.bin\")];\nconst OPT_S: Option<&str> = Option.Some(\"opt\");\nconst OPT_B: Option<&[u8]> = Option.Some(embed_bytes(\"raw.bin\"));\nconst ENTRY: Entry = Entry.{ name: \"ent\", bytes: embed_bytes(\"raw.bin\"), code: 7 };\nconst TOK: Tok = Tok.Bytes(embed_bytes(\"raw.bin\"));\nfn pick_name(i: usize) -> &str {\n    return NAMES[i];\n}\nfn pair_name(i: usize) -> &str {\n    return TABLE[i].0;\n}\nfn font_slice(i: usize) -> &[u8] {\n    return FONTS[i];\n}\nfn entry_name() -> &str {\n    return ENTRY.name;\n}\nfn opt_len() -> usize {\n    match OPT_S {\n        Option.Some(s) => { return s.len(); }\n        Option.None => { return 0; },\n    }\n}\nfn main() -> i32 {\n    return (pick_name(0).len() + S_NAMES[1].len() + pair_name(1).len() + font_slice(0).len() + entry_name().len() + opt_len()) as% i32;\n}\n";
     let mut k = test_kit.kit();
-    let pm = k.package_at("main", mem.str_bytes("/tmp/stave-test-embed-lw-emit"), false, true, false);
+    let pm = k.package_at("main", dir.as_bytes(), false, true, false);
     let ps = k.package("std", true, false, false);
     k.dep(pm, "std", ps);
     k.file(pm, "main", src);
@@ -1295,5 +1302,5 @@ test fn static_and_const_view_aggregates_rodata_no_stack_copy() {
     debug.assert(test_kit.has(txt.as_slice(), "intrinsic.static_addr ") && test_kit.has(txt.as_slice(), "addr.elem "), "const aggregates read directly from .rodata via intrinsic.static_addr + addr.elem");
     let ld = load.load(txt.as_slice());
     debug.assert(ld.ok(), "canonical IR print/load and baudit pass for static and const view aggregates");
-    cleanup_embed_lw_emit_tmp();
+    cleanup_embed_lw_emit_tmp(dir.as_str(), raw_path.as_str(), empty_path.as_str());
 }

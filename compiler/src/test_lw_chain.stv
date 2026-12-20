@@ -40,6 +40,7 @@ import prims.ragged;
 import std.debug;
 import std.io;
 import std.mem;
+import std.time;
 import std.vec;
 
 const NONE: u32 = lw.NONE;
@@ -1873,22 +1874,25 @@ test fn alias_assoc_fn_value_and_method_recv() {
     debug.assert(test_kit.has(out_v.as_slice(), "ret @"), "Alias.triple lowers to fn item reference");
 }
 
-fn cleanup_embed_lw_chain_tmp() {
-    let _ = io.remove_file("/tmp/stave-test-embed-lw-chain/raw.bin");
-    let _ = io.remove_file("/tmp/stave-test-embed-lw-chain/empty.bin");
-    let _ = io.remove_dir("/tmp/stave-test-embed-lw-chain");
+fn cleanup_embed_lw_chain_tmp(dir: &str, raw: &str, empty: &str) {
+    let _ = io.remove_file(raw);
+    let _ = io.remove_file(empty);
+    let _ = io.remove_dir(dir);
 }
 
 test fn embed_bytes_direct_and_const_lowering() {
-    cleanup_embed_lw_chain_tmp();
-    debug.assert(io.create_dir_all("/tmp/stave-test-embed-lw-chain").is_ok(), "create embed lw_chain tmp dir");
-    debug.assert(io.write_file("/tmp/stave-test-embed-lw-chain/raw.bin", &[0u8, 1u8, 0xfeu8, 0xffu8]).is_ok(), "write raw.bin");
+    let ns = time.now_ns();
+    let dir = f"/tmp/stave-test-embed-lw-chain-{ns}";
+    let raw_path = f"{dir}/raw.bin";
+    let empty_path = f"{dir}/empty.bin";
+    debug.assert(io.create_dir_all(dir.as_str()).is_ok(), "create embed lw_chain tmp dir");
+    debug.assert(io.write_file(raw_path.as_str(), &[0u8, 1u8, 0xfeu8, 0xffu8]).is_ok(), "write raw.bin");
     let zero = vec.Vec::<u8>.new();
-    debug.assert(io.write_file("/tmp/stave-test-embed-lw-chain/empty.bin", zero.as_slice()).is_ok(), "write empty.bin");
+    debug.assert(io.write_file(empty_path.as_str(), zero.as_slice()).is_ok(), "write empty.bin");
 
     let src = "const C: &[u8] = embed_bytes(\"raw.bin\");\nfn direct() -> &[u8] {\n    return embed_bytes(\"raw.bin\");\n}\nfn const_use() -> &[u8] {\n    return C;\n}\nfn empty_use() -> &[u8] {\n    return embed_bytes(\"empty.bin\");\n}\nfn main() {}\n";
     let mut k = test_kit.kit();
-    let mp = k.package_at("main", mem.str_bytes("/tmp/stave-test-embed-lw-chain"), false, true, false);
+    let mp = k.package_at("main", dir.as_bytes(), false, true, false);
     k.file(mp, "main", src);
     let (c, mut lo) = build_out(k.run());
 
@@ -1924,5 +1928,5 @@ test fn embed_bytes_direct_and_const_lowering() {
     }
     // Three jobs lower direct embed_bytes, const C (sharing raw.bin bytes), and empty.bin.
     debug.assert(lo.jobs.st_lo.len() == 3 && lo.jobs.str_of(0).eq(lo.jobs.str_of(1)), "direct and const C emit identical raw.bin bytes and empty.bin emits separate entry");
-    cleanup_embed_lw_chain_tmp();
+    cleanup_embed_lw_chain_tmp(dir.as_str(), raw_path.as_str(), empty_path.as_str());
 }

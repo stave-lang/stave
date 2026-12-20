@@ -20,6 +20,7 @@ import std.debug;
 import std.io;
 import std.mem;
 import std.string;
+import std.time;
 import std.vec;
 
 const CORE: &str = "pub enum Option<T> { Some(T), None }\npub enum Result<T, E> { Ok(T), Err(E) }\npub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\n";
@@ -1643,19 +1644,23 @@ fn check_embed_tc(dir: &[u8], src: &str) -> (diag.Diags, vec.Vec<u8>) {
     return (d, ty);
 }
 
-fn cleanup_embed_tc_tmp() {
-    let _ = io.remove_file("/tmp/stave-test-embed-tc/sub/in.bin");
-    let _ = io.remove_dir("/tmp/stave-test-embed-tc/sub");
-    let _ = io.remove_file("/tmp/stave-test-embed-tc/d.bin");
-    let _ = io.remove_dir("/tmp/stave-test-embed-tc");
+fn cleanup_embed_tc_tmp(dir: &str) {
+    let _ = io.remove_file(f"{dir}/sub/in.bin".as_str());
+    let _ = io.remove_dir(f"{dir}/sub".as_str());
+    let _ = io.remove_file(f"{dir}/d.bin".as_str());
+    let _ = io.remove_dir(dir);
 }
 
 test fn embed_bytes_typeck_and_static_slice_diagnostics() {
-    cleanup_embed_tc_tmp();
-    debug.assert(io.create_dir_all("/tmp/stave-test-embed-tc/sub").is_ok(), "create embed tc tmp dir");
-    debug.assert(io.write_file("/tmp/stave-test-embed-tc/d.bin", &[1u8, 2u8, 3u8]).is_ok(), "write d.bin");
-    debug.assert(io.write_file("/tmp/stave-test-embed-tc/sub/in.bin", &[9u8]).is_ok(), "write in.bin");
-    let dir = mem.str_bytes("/tmp/stave-test-embed-tc");
+    let ns = time.now_ns();
+    let tmp = f"/tmp/stave-test-embed-tc-{ns}";
+    let sub_dir = f"{tmp}/sub";
+    let d_path = f"{tmp}/d.bin";
+    let in_path = f"{tmp}/sub/in.bin";
+    debug.assert(io.create_dir_all(sub_dir.as_str()).is_ok(), "create embed tc tmp dir");
+    debug.assert(io.write_file(d_path.as_str(), &[1u8, 2u8, 3u8]).is_ok(), "write d.bin");
+    debug.assert(io.write_file(in_path.as_str(), &[9u8]).is_ok(), "write in.bin");
+    let dir = tmp.as_bytes();
 
     let (d_ok, ty_ok) = check_embed_tc(dir, "view struct Named { pub s: &str, pub b: &[u8], pub n: u32 }\nview enum Tok { None, Str(&str), Bytes(&[u8]) }\nconst C: &[u8] = embed_bytes(\"d.bin\");\nconst A: &[u8] = C;\nconst NAMES: [&str; 2] = [\"a\", \"b\"];\nconst TABLE: [(&str, u32); 2] = [(\"x\", 1), (\"y\", 2)];\nconst FONTS: [&[u8]; 2] = [A, embed_bytes(\"sub/in.bin\")];\nconst OPT_S: Option<&str> = Option.Some(\"hi\");\nconst OPT_B: Option<&[u8]> = Option.Some(embed_bytes(\"d.bin\"));\nconst NAMED: Named = Named.{ s: \"z\", b: C, n: 3 };\nconst TOK: Tok = Tok.Bytes(embed_bytes(\"d.bin\"));\nstatic S: &[u8] = A;\nstatic S2: &[u8] = embed_bytes(\"sub/in.bin\");\nstatic S_NAMES: [&str; 2] = NAMES;\nstatic S_TABLE: [(&str, u32); 2] = TABLE;\nstatic S_FONTS: [&[u8]; 2] = FONTS;\nstatic S_OPT: Option<&str> = OPT_S;\nstatic S_NAMED: Named = NAMED;\nfn take(b: &[u8]) -> usize { return b.len(); }\nfn main() -> i32 {\n    let x: &[u8] = embed_bytes(\"d.bin\");\n    let n = take(S) + x.len() + S2.len() + S_NAMES[0].len() + (S_TABLE[1].1 as usize) + S_FONTS[0].len() + S_NAMED.b.len();\n    return 0;\n}\n");
     debug.assert(d_ok.len() == 0 && decided(ty_ok.as_slice()), "valid embed_bytes and static view aggregates produce 0 diagnostics and decided types");
@@ -1672,5 +1677,5 @@ test fn embed_bytes_typeck_and_static_slice_diagnostics() {
     }
     debug.assert(n1004 == 11, "4 non-literal &str args + 7 bad paths emit 11 E1004 diagnostics");
     debug.assert(n413 >= 11 && n201 >= 5, "non-static borrows/drop/fn/calls in aggregates keep E0413 and arity/turbofish/type/bare-value emit E0201");
-    cleanup_embed_tc_tmp();
+    cleanup_embed_tc_tmp(tmp.as_str());
 }
