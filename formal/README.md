@@ -10,7 +10,7 @@ Ten integer types (`usize`/`isize` distinct from `u64`/`i64`), `bool`, unit, fix
 `while`, `loop`, `break`/`continue`, `return`, calls, `requires`; checked, wrapping and
 saturating `+ - *`, `/ %`, bit operations, `<< >> <<%`, unary `- ~ !`, comparisons,
 short-circuit `&& ||`, `as`/`as%`/`as|`, array literals and repeats, bounds-checked indexing,
-`.len()` of an operand that is not itself indexed.
+`.len()`.
 
 Evaluation is a fuel-indexed interpreter. Every result is a value, one of four traps
 (`overflow`, `divByZero`, `bounds`, `contract`), `stuck` (no meaning; typing rules it out) or
@@ -108,12 +108,11 @@ Contracts:
 
 Programs:
 
-- `p01_run` .. `p39_run`: each program's result, checked in the kernel by `decide`; it equals
+- `p01_run` .. `p41_run`: each program's result, checked in the kernel by `decide`; it equals
   what the compiled program does.
-- `p01_ty` .. `p39_ty`: each is well typed, so `run_safe` applies to it.
+- `p01_ty` .. `p41_ty`: each is well typed, so `run_safe` applies to it.
 - `nNN_not_ty` for n01-n05, n07, n08, n12, n13, n14: the core typing rejects these programs,
   as the compiler does, except `n14` (`<` on `bool`), which the compiler accepts.
-- `x01_not_ty`, `x01_run`, `x02_run`: `.len()` of an indexed operand, outside the core.
 
 Printer:
 
@@ -196,8 +195,6 @@ when nothing was checked. Run several seeds: rare shapes are thin in one batch.
 - The compiler itself: front end, lowering, optimizer, backends, the machine.
 - Stack overflow: a compiled program may trap `StackOverflow` at any call; the model has no
   stack.
-- `.len()` of an indexed operand: the compiled `g[i].len()` returns the static length without
-  checking `i`, so the core typing excludes it.
 - Removed checks: the compiler drops bounds and contract checks it proves never fail. The
   model keeps every check; `callFn_reqs_ok` covers dropping `requires` checks that hold, and
   `Checked` proves the witness checker's removals sound on its IR fragment. Outside it: the

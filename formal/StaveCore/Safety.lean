@@ -303,7 +303,7 @@ theorem allSafe_succ {P : Prog} (hP : ProgTy P) (n : Nat) (ih : AllSafe P n) :
       exact safe_bind (ih.ev h0 hE) fun vb hvb =>
         safe_bind (evalPath_safe (fun hi => ih.ev hi hE) hp hvb) fun ks hks =>
           readAt_safe hp hvb hks
-    | len ha _ =>
+    | len ha =>
       simp only [eval]
       exact safe_bind (ih.ev ha hE) fun va hva => safe_lenVal hva
   args := by

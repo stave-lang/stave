@@ -716,6 +716,38 @@ def p39 : Prog where
 
 theorem p39_run : run 10000 p39 = .exit 41 := by decide
 
+/-- `g[i].len()` with `i = 5`: `.len()` evaluates its operand, so `g[5]` traps. Panics with
+`Bounds`. -/
+def p40 : Prog where
+  main := 0
+  fns :=
+    [ { name := 1, isRec := false, params := [(0, .int .usize)], ret := .int .usize, req := [],
+        body := [.ret (some (.var 0))] },
+      { name := 0, isRec := false, params := [], ret := .int .i32, req := [],
+        body :=
+          [ .letS 1 false (.arr (.arr (.int .u8) 3) 2) (.arrRep (.arrRep (.lit .u8 0) 3) 2),
+            .letS 0 false (.int .usize) (.call 1 [.lit .usize 5]),
+            .letS 2 false (.int .usize) (.len (.index (.var 1) (.var 0))),
+            .ret (some (.cast .wrap (.var 2) .i32)) ] } ]
+
+theorem p40_run : run 10000 p40 = .panic .bounds := by decide
+
+/-- `g[inc(255u8) as usize].len()`: the index operand runs, and `inc` overflows. Panics with
+`Overflow`. -/
+def p41 : Prog where
+  main := 0
+  fns :=
+    [ { name := 1, isRec := false, params := [(0, .int .u8)], ret := .int .u8, req := [],
+        body := [.ret (some (.bin (.arith .add .chk) (.var 0) (.lit .u8 1)))] },
+      { name := 0, isRec := false, params := [], ret := .int .i32, req := [],
+        body :=
+          [ .letS 1 false (.arr (.arr (.int .u8) 3) 2) (.arrRep (.arrRep (.lit .u8 0) 3) 2),
+            .letS 2 false (.int .usize)
+              (.len (.index (.var 1) (.cast .exact (.call 1 [.lit .u8 255]) .usize))),
+            .ret (some (.cast .wrap (.var 2) .i32)) ] } ]
+
+theorem p41_run : run 10000 p41 = .panic .overflow := by decide
+
 /-! ## Typing -/
 
 theorem p01_ty : ProgTy p01 := by prog_ty
@@ -757,5 +789,7 @@ theorem p36_ty : ProgTy p36 := by prog_ty
 theorem p37_ty : ProgTy p37 := by prog_ty
 theorem p38_ty : ProgTy p38 := by prog_ty
 theorem p39_ty : ProgTy p39 := by prog_ty
+theorem p40_ty : ProgTy p40 := by prog_ty
+theorem p41_ty : ProgTy p41 := by prog_ty
 
 end StaveCore
