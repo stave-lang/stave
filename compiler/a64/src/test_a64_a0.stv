@@ -340,27 +340,13 @@ test fn aarch64_relocs_and_elf_link() {
 }
 
 test fn profiles_capabilities_and_fault_texts() {
-    let p_base = profile.Profile.from_name(mem.str_bytes("aarch64-linux")).unwrap();
-    let p_sve = profile.Profile.from_name(mem.str_bytes("aarch64-linux+sve")).unwrap();
-    let p_sve2 = profile.Profile.from_name(mem.str_bytes("aarch64-linux+sve2")).unwrap();
-    debug.assert(profile.Profile.from_name(mem.str_bytes("x86_64-linux-v2")).is_none(), "x86 target rejected");
-    debug.assert(profile.Profile.from_target(6).is_none(), "gpu-sm86 rejected");
-
-    debug.assert(p_base.target_row() == 3 && !p_base.has_sve() && !p_base.has_sve2(), "base profile");
-    debug.assert(p_sve.target_row() == 4 && p_sve.has_sve() && !p_sve.has_sve2(), "+sve profile");
-    debug.assert(p_sve2.target_row() == 5 && p_sve2.has_sve() && p_sve2.has_sve2(), "+sve2 profile");
-    debug.assert(p_base.baseline() == features.baseline(3) && p_sve.baseline() == features.baseline(4) && p_sve2.baseline() == features.baseline(5), "baselines match ir.features");
-
-    let f_base = p_base.feats();
-    let f_sve = p_sve.feats();
-    let f_sve2 = p_sve2.feats();
+    let f_base = profile.Feats.of(features.baseline(3));
+    let f_sve = profile.Feats.of(features.baseline(4));
+    let f_sve2 = profile.Feats.of(features.baseline(5));
     debug.assert(f_base.neon && !f_base.fp16 && !f_base.sve && !f_base.sve2, "base feats");
     debug.assert(f_sve.neon && f_sve.fp16 && f_sve.sve && !f_sve.sve2, "sve implies fp16 and neon");
     debug.assert(f_sve2.neon && f_sve2.fp16 && f_sve2.sve && f_sve2.sve2, "sve2 implies sve, fp16, neon");
     debug.assert(!f_sve2.dotprod && !f_sve2.bf16, "dotprod/bf16 not implied by sve2");
-    debug.assert(f_base.vector_bytes() == 16 && f_sve.vector_bytes() == 16 && f_sve2.vector_bytes() == 16, "128-bit baseline vector_bytes");
-    debug.assert(f_sve2.supports_vector_bits(128) && !f_sve2.supports_vector_bits(256) && !f_base.supports_vector_bits(0), "supports_vector_bits");
-    debug.assert(profile.supports_float_arith(32) && profile.supports_float_arith(64) && !profile.supports_float_arith(16), "f32/f64 float arith only");
 
     let f_dp = profile.Feats.of(1u64 << (profile.F_DOTPROD as u64));
     debug.assert(f_dp.neon && f_dp.dotprod && !f_dp.fp16 && !f_dp.sve, "dotprod implies neon");
@@ -370,11 +356,6 @@ test fn profiles_capabilities_and_fault_texts() {
     debug.assert(profile.INT_SAVED_MASK.popcount() == (profile.INT_SAVED_COUNT as u32), "10 saved GPRs");
     debug.assert(profile.FP_SAVED_MASK.popcount() == (profile.FP_SAVED_COUNT as u32), "8 saved FPRs");
     debug.assert(profile.VEC_SAVED_COUNT == 0, "0 saved 128-bit vectors across calls");
-    debug.assert(profile.Feats.is_alloc_gpr(asm.Reg.xn(0)) && !profile.Feats.is_alloc_gpr(asm.Reg.xn(8)) && !profile.Feats.is_alloc_gpr(asm.Reg.xn(15)), "x8/x15 excluded from GPOOL");
-    debug.assert(!profile.Feats.is_alloc_gpr(asm.SP) && !profile.Feats.is_alloc_gpr(asm.ZR) && !profile.Feats.is_alloc_gpr(asm.FP), "sp/zr/fp excluded from GPOOL");
-    debug.assert(profile.Feats.is_saved_gpr(asm.Reg.xn(19)) && profile.Feats.is_saved_gpr(asm.Reg.xn(28)) && !profile.Feats.is_saved_gpr(asm.Reg.xn(29)), "x19..x28 saved");
-    debug.assert(profile.Feats.is_alloc_fpr(asm.VReg.vn(0)) && profile.Feats.is_alloc_fpr(asm.VReg.vn(29)) && !profile.Feats.is_alloc_fpr(asm.VReg.vn(8)) && !profile.Feats.is_alloc_fpr(asm.VReg.vn(31)), "FPOOL excludes v8..v15 and v30..v31");
-    debug.assert(profile.Feats.is_saved_fpr(asm.VReg.vn(8)) && profile.Feats.is_saved_fpr(asm.VReg.vn(15)) && !profile.Feats.is_saved_fpr(asm.VReg.vn(7)), "v8..v15 saved");
 
     // Fault texts.
     debug.assert(fault_text_is(&profile.unsup("vectors wider than 128 bits"), 7, "aarch64 backend: unsupported in fn #7: vectors wider than 128 bits"), "unsupported text");

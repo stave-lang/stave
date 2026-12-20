@@ -28,11 +28,7 @@ pub const MASK_NEON: u64 = 1u64 << 17;
 
 // Baseline vector / frame limits.
 pub const MAX_VEC_BITS: u32 = 128;
-pub const MAX_VEC_BYTES: u32 = 16;
 pub const MAX_AGG_ALIGN: u32 = 16;
-pub const STACK_ALIGN: u32 = 16;
-pub const PROBE_PAGE: u32 = 4096;
-pub const ELF_PAGE_SIZE: u32 = 0x1_0000;
 pub const FRAME_MAX: u64 = 1u64 << 30;
 
 // Register pool masks and AAPCS64 counts.
@@ -49,10 +45,9 @@ pub const FP_SAVED_COUNT: u8 = 8;
 // Vectors are 128-bit and calls preserve only low 64 bits of v8..v15, so 0 vecs survive calls.
 pub const VEC_SAVED_COUNT: u8 = 0;
 
-// AAPCS64 argument register limits and indirect result register.
+// AAPCS64 argument register limits.
 pub const NGRN_MAX: u8 = 8;
 pub const NSRN_MAX: u8 = 8;
-pub const INDIRECT_RET_REG: u8 = 8;
 
 // Reserved scratch registers, never allocated to values.
 pub const SCRATCH_G0: u8 = 15;
@@ -79,66 +74,6 @@ pub const PK_UNWRAP: u8 = 6;
 pub const PK_UNSUPPORTED_CPU: u8 = 7;
 pub const PK_DEADLOCK: u8 = 8;
 pub const PK_CONTRACT: u8 = 9;
-
-// AArch64 target profile tier.
-pub enum Profile {
-    Base,
-    Sve,
-    Sve2,
-}
-
-impl Copy for Profile {}
-
-impl Profile {
-    pub fn from_target(t: u32) -> Option<Profile> {
-        if t == TARGET_BASE { return Option.Some(Profile.Base); }
-        if t == TARGET_SVE { return Option.Some(Profile.Sve); }
-        if t == TARGET_SVE2 { return Option.Some(Profile.Sve2); }
-        return Option.None;
-    }
-
-    pub fn from_name(name: &[u8]) -> Option<Profile> {
-        return Profile.from_target(bytes.target_row(name));
-    }
-
-    pub fn target_row(self) -> u32 {
-        return match self {
-            Profile.Base => TARGET_BASE,
-            Profile.Sve => TARGET_SVE,
-            Profile.Sve2 => TARGET_SVE2,
-        };
-    }
-
-    pub fn name(self) -> &str {
-        return match self {
-            Profile.Base => "aarch64-linux",
-            Profile.Sve => "aarch64-linux+sve",
-            Profile.Sve2 => "aarch64-linux+sve2",
-        };
-    }
-
-    pub fn baseline(self) -> u64 {
-        return features.baseline(self.target_row());
-    }
-
-    pub fn feats(self) -> Feats {
-        return Feats.of(self.baseline());
-    }
-
-    pub fn has_sve(self) -> bool {
-        return match self {
-            Profile.Base => false,
-            Profile.Sve | Profile.Sve2 => true,
-        };
-    }
-
-    pub fn has_sve2(self) -> bool {
-        return match self {
-            Profile.Sve2 => true,
-            _ => false,
-        };
-    }
-}
 
 pub fn is_a64_target(t: u32) -> bool {
     return t >= TARGET_BASE && t <= TARGET_SVE2;
@@ -178,45 +113,6 @@ impl Feats {
             pmull: has_bit(closed, F_PMULL),
         };
     }
-
-    pub fn from_profile(p: Profile) -> Feats {
-        return Feats.of(p.baseline());
-    }
-
-    // Widest fixed vector width in bytes supported by the baseline AArch64 backend.
-    pub fn vector_bytes(self) -> u32 {
-        return MAX_VEC_BYTES;
-    }
-
-    pub fn supports_vector_bits(self, bits: u32) -> bool {
-        return bits > 0 && bits <= MAX_VEC_BITS;
-    }
-
-    // Whether `reg` is in the caller-saved allocatable GPR pool (`x0..x7`, `x9..x14`).
-    pub fn is_alloc_gpr(r: asm.Reg) -> bool {
-        if !r.is_gpr() { return false; }
-        return ((GPOOL >> (r.num() as u32)) & 1) == 1;
-    }
-
-    // Whether `reg` is a callee-saved GPR (`x19..x28`).
-    pub fn is_saved_gpr(r: asm.Reg) -> bool {
-        if !r.is_gpr() { return false; }
-        return ((INT_SAVED_MASK >> (r.num() as u32)) & 1) == 1;
-    }
-
-    // Whether `vreg` is in the caller-saved allocatable FP/SIMD pool (`v0..v7`, `v16..v29`).
-    pub fn is_alloc_fpr(v: asm.VReg) -> bool {
-        return ((FPOOL >> (v.num() as u32)) & 1) == 1;
-    }
-
-    // Whether `vreg` is a callee-saved FP scalar register (`v8..v15`).
-    pub fn is_saved_fpr(v: asm.VReg) -> bool {
-        return ((FP_SAVED_MASK >> (v.num() as u32)) & 1) == 1;
-    }
-}
-
-pub fn supports_float_arith(bits: u32) -> bool {
-    return bits == 32 || bits == 64;
 }
 
 // A codegen failure with kind, message bytes, and optional `FuncId` (`NONE` outside a fn).
