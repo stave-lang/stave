@@ -312,8 +312,8 @@ fn cleans_to(lines: &[&str], want: &[&str], rounds: u32) -> bool {
 
 // Whether `C*` makes the module of `lines` the text `want`, in any number of rounds.
 fn cleans(lines: &[&str], want: &[&str]) -> bool {
-    let (out, _) = cleaned(lines);
-    return out.as_slice().eq(joined(want).as_slice());
+    let (out, r) = cleaned(lines);
+    return cleans_to(lines, want, r);
 }
 
 test fn c1b_a_param_with_one_argument_besides_itself_goes() {
@@ -388,6 +388,24 @@ test fn c2_c3_a_not_inverts_its_compare_or_swaps_the_branch() {
     debug.assert(cleans_to(&lines, &want, 1), "a not of a compare read once inverts it; a cbr on a not swaps its targets; a float lt keeps its not, a float eq becomes ne");
 }
 
+test fn c3b_if_conversion_diamonds_triangles_and_accumulates() {
+    let lines = ["stave.ir 4 \"x86_64-linux-v2\" release opt", "type t0 int u 64", "type t1 bool", "fn @0 m.pick(t1, t0) -> t0 {", "b0(%0: t1, %1: t0):", "  cbr %0 b1() b2()", "b1():", "  br b3(%1)", "b2():", "  br b3(9297)", "b3(%2: t0):", "  %3 = or t0 9791 %2", "  ret %3", "}", "fn @1 m.count(t0, t0) -> t0 {", "b0(%0: t0, %1: t0):", "  br b1(0, 0)", "b1(%2: t0, %3: t0):", "  %4 = lt t1 %2 %0", "  cbr %4 b2() b3()", "b2():", "  %5 = and t0 %2 %1", "  %6 = eq t1 %5 0", "  cbr %6 b4() b5(%3)", "b3():", "  ret %3", "b4():", "  %7 = add t0 %3 1", "  br b5(%7)", "b5(%8: t0):", "  %9 = add.wrap t0 %2 1", "  br b1(%9, %8)", "}", "fn @2 m.sum(t0, t1, t0) -> t0 {", "b0(%0: t0, %1: t1, %2: t0):", "  cbr %1 b2(%2) b1()", "b1():", "  %3 = mul.wrap t0 %0 3", "  %4 = sub t0 %2 %3", "  br b2(%4)", "b2(%5: t0):", "  ret %5", "}", "fn @3 m.minmax(t0, t0) -> t0 {", "b0(%0: t0, %1: t0):", "  %2 = lt t1 %0 %1", "  cbr %2 b1() b2()", "b1():", "  %3 = xor t0 %0 1", "  br b3(%0, %3)", "b2():", "  br b3(%1, %0)", "b3(%4: t0, %5: t0):", "  %6 = add.wrap t0 %4 %5", "  ret %6", "}"];
+    let want = ["stave.ir 4 \"x86_64-linux-v2\" release opt", "type t0 int u 64", "type t1 bool", "fn @0 m.pick(t1, t0) -> t0 {", "b0(%0: t1, %1: t0):", "  %2 = select t0 %0 %1 9297", "  %3 = or t0 9791 %2", "  ret %3", "}", "fn @1 m.count(t0, t0) -> t0 {", "b0(%0: t0, %1: t0):", "  br b1(0, 0)", "b1(%2: t0, %3: t0):", "  %4 = lt t1 %2 %0", "  cbr %4 b2() b3()", "b2():", "  %5 = and t0 %2 %1", "  %6 = eq t1 %5 0", "  %7 = cast t0 %6", "  %8 = add t0 %3 %7", "  %9 = add.wrap t0 %2 1", "  br b1(%9, %8)", "b3():", "  ret %3", "}", "fn @2 m.sum(t0, t1, t0) -> t0 {", "b0(%0: t0, %1: t1, %2: t0):", "  %3 = mul.wrap t0 %0 3", "  %4 = select t0 %1 0 %3", "  %5 = sub t0 %2 %4", "  ret %5", "}", "fn @3 m.minmax(t0, t0) -> t0 {", "b0(%0: t0, %1: t0):", "  %2 = lt t1 %0 %1", "  %3 = xor t0 %0 1", "  %4 = select t0 %2 %0 %1", "  %5 = select t0 %2 %3 %0", "  %6 = add.wrap t0 %4 %5", "  ret %6", "}"];
+    debug.assert(cleans(&lines, &want), "C3b: empty arms give a select; a conditional add becomes an add of a select (then a cast of the condition); a pure arm moves up; a diamond with two params gives two selects");
+}
+
+test fn c3b_keeps_the_branch_of_loads_traps_heavy_arms_and_other_types() {
+    let lines = ["stave.ir 4 \"x86_64-linux-v2\" release opt", "type t0 int u 64", "type t1 bool", "type t2 float 64", "type t3 ref t0", "fn @0 m.loads(t1, t3, t0) -> t0 {", "b0(%0: t1, %1: t3, %2: t0):", "  cbr %0 b1() b2(%2)", "b1():", "  %3 = load t0 %1", "  br b2(%3)", "b2(%4: t0):", "  ret %4", "}", "fn @1 m.traps(t1, t0, t0) -> t0 {", "b0(%0: t1, %1: t0, %2: t0):", "  cbr %0 b1() b2(%2)", "b1():", "  %3 = sub t0 %1 %2", "  %4 = xor t0 %3 %2", "  br b2(%4)", "b2(%5: t0):", "  ret %5", "}", "fn @2 m.heavy(t1, t0) -> t0 {", "b0(%0: t1, %1: t0):", "  cbr %0 b1() b2(%1)", "b1():", "  %2 = mul.wrap t0 %1 3", "  %3 = xor t0 %2 5", "  %4 = rotl t0 %3 7", "  %5 = add.wrap t0 %4 %1", "  br b2(%5)", "b2(%6: t0):", "  ret %6", "}", "fn @3 m.three(t1, t0, t0, t0) -> t0 {", "b0(%0: t1, %1: t0, %2: t0, %3: t0):", "  cbr %0 b1() b2(%3, %2, %1)", "b1():", "  br b2(%1, %3, %2)", "b2(%4: t0, %5: t0, %6: t0):", "  %7 = add.wrap t0 %4 %5", "  %8 = add.wrap t0 %7 %6", "  ret %8", "}", "fn @4 m.floats(t1, t2, t2) -> t2 {", "b0(%0: t1, %1: t2, %2: t2):", "  cbr %0 b1() b2(%2)", "b1():", "  br b2(%1)", "b2(%3: t2):", "  ret %3", "}"];
+    let (out, _) = cleaned(&lines);
+    let mut want = vec.Vec::<u8>.new();
+    let w = ["stave.ir 4 \"x86_64-linux-v2\" release opt", "type t0 int u 64", "type t1 float 64", "type t2 bool", "type t3 ref t0", "fn @0 m.loads(t2, t3, t0) -> t0 {", "b0(%0: t2, %1: t3, %2: t0):", "  cbr %0 b1() b2(%2)", "b1():", "  %3 = load t0 %1", "  br b2(%3)", "b2(%4: t0):", "  ret %4", "}", "fn @1 m.traps(t2, t0, t0) -> t0 {", "b0(%0: t2, %1: t0, %2: t0):", "  cbr %0 b1() b2(%2)", "b1():", "  %3 = sub t0 %1 %2", "  %4 = xor t0 %3 %2", "  br b2(%4)", "b2(%5: t0):", "  ret %5", "}", "fn @2 m.heavy(t2, t0) -> t0 {", "b0(%0: t2, %1: t0):", "  cbr %0 b1() b2(%1)", "b1():", "  %2 = mul.wrap t0 %1 3", "  %3 = xor t0 %2 5", "  %4 = rotl t0 %3 7", "  %5 = add.wrap t0 %4 %1", "  br b2(%5)", "b2(%6: t0):", "  ret %6", "}", "fn @3 m.three(t2, t0, t0, t0) -> t0 {", "b0(%0: t2, %1: t0, %2: t0, %3: t0):", "  cbr %0 b1() b2(%3, %2, %1)", "b1():", "  br b2(%1, %3, %2)", "b2(%4: t0, %5: t0, %6: t0):", "  %7 = add.wrap t0 %4 %5", "  %8 = add.wrap t0 %7 %6", "  ret %8", "}", "fn @4 m.floats(t2, t1, t1) -> t1 {", "b0(%0: t2, %1: t1, %2: t1):", "  cbr %0 b1() b2(%2)", "b1():", "  br b2(%1)", "b2(%3: t1):", "  ret %3", "}"];
+    for i in 0..w.len() {
+        bytes.push_str(&mut want, w[i]);
+        want.push(10);
+    }
+    debug.assert(out.as_slice().eq(want.as_slice()), "C3b: a load, a trapping op other than an accumulating one, an arm above IF_ARM, three selects, and a float join stay branches");
+}
+
 test fn c3_switch_and_cbr_on_constants_become_br() {
     let lines = ["stave.ir 4 \"x86_64-linux-v2\" release opt", "type t0 int u 64", "fn @0 m.case() -> t0 {", "b0():", "  switch 1 0:b1() 1:b2() _:b3()", "b1():", "  ret 10", "b2():", "  ret 20", "b3():", "  ret 30", "}", "fn @1 m.dflt() -> t0 {", "b0():", "  switch 9 0:b1() 1:b2() _:b3()", "b1():", "  ret 10", "b2():", "  ret 20", "b3():", "  ret 30", "}", "fn @2 m.no() -> t0 {", "b0():", "  cbr 0 b1() b2()", "b1():", "  ret 1", "b2():", "  ret 2", "}"];
     let want = ["stave.ir 4 \"x86_64-linux-v2\" release opt", "type t0 int u 64", "fn @0 m.case() -> t0 {", "b0():", "  ret 20", "}", "fn @1 m.dflt() -> t0 {", "b0():", "  ret 30", "}", "fn @2 m.no() -> t0 {", "b0():", "  ret 2", "}"];
@@ -396,8 +414,8 @@ test fn c3_switch_and_cbr_on_constants_become_br() {
 
 test fn c3_equal_targets_after_c1b() {
     let lines = ["stave.ir 4 \"x86_64-linux-v2\" release opt", "type t0 int u 64", "type t1 bool", "fn @0 m.same(t1, t0) -> t0 {", "b0(%0: t1, %1: t0):", "  cbr %0 b1(%1) b1(%1)", "b1(%2: t0):", "  ret %2", "}", "fn @1 m.differ(t1, t0) -> t0 {", "b0(%0: t1, %1: t0):", "  cbr %0 b1(%1) b1(5)", "b1(%2: t0):", "  ret %2", "}"];
-    let want = ["stave.ir 4 \"x86_64-linux-v2\" release opt", "type t0 int u 64", "type t1 bool", "fn @0 m.same(t1, t0) -> t0 {", "b0(%0: t1, %1: t0):", "  ret %1", "}", "fn @1 m.differ(t1, t0) -> t0 {", "b0(%0: t1, %1: t0):", "  cbr %0 b1(%1) b1(5)", "b1(%2: t0):", "  ret %2", "}"];
-    debug.assert(cleans_to(&lines, &want, 1), "two edges with one argument: C1b replaces the param, C3 and C5 then fold the branch in the same round; different operands stay");
+    let want = ["stave.ir 4 \"x86_64-linux-v2\" release opt", "type t0 int u 64", "type t1 bool", "fn @0 m.same(t1, t0) -> t0 {", "b0(%0: t1, %1: t0):", "  ret %1", "}", "fn @1 m.differ(t1, t0) -> t0 {", "b0(%0: t1, %1: t0):", "  %2 = select t0 %0 %1 5", "  ret %2", "}"];
+    debug.assert(cleans_to(&lines, &want, 2), "two edges with one argument: C1b replaces the param, C3 and C5 then fold the branch in the same round; two operands become a select (C3b), merged in the second round");
 }
 
 test fn c4_dead_blocks_go_with_their_edges() {

@@ -34,13 +34,17 @@
 # it, `x - x` is in no allocation, `mul` and `shl` give one word). No rule can change what is
 # exposed: an op that only computes exposes nothing (M20), which is also why a dead one may go.
 #
-# If-conversion: the optimizer may turn a value `if` (a diamond that joins one value) whose two
-# arms are pure (no store, no call with an effect) and trap-free into a `select`, by a per-target
-# cost rule (a rule family here, with an integer cost limit). The value is the same either way,
-# so only timing can tell; whether a given `if` becomes a `select` is not promised. Never the
-# reverse, and this is promised: no rule rewrites a `select`, user-written or produced, into a
-# branch, so a written `select` stays branch-free. An `if` with an arm that can trap, store, or
-# call a fn with an effect stays a branch.
+# If-conversion (opt-passes.md C3b): the optimizer turns a value `if` (a diamond or a triangle
+# that joins values) whose arms are pure (removable: no store, no load, no call, no trap, no
+# element access the bounds audit reads) and weigh at most IF_ARM into `select`s, at most
+# IF_SELECT of them, on int, `bool`, `char`, and thin pointer joins. One trapping op may stay
+# in an arm when it accumulates: `x op y` passed where the other edge passes x, with op one of
+# add sub mul or xor (any form) becomes `x op (select c y e)`, e the identity of op, which traps
+# exactly when the arm's op did. The value is the same either way, so only timing can tell;
+# whether a given `if` becomes a `select` is not promised. Never the reverse, and this is
+# promised: no rule rewrites a `select`, user-written or produced, into a branch, so a written
+# `select` stays branch-free. An `if` with an arm that can trap otherwise, store, or call a fn
+# with an effect stays a branch.
 
 (add.wrap x (const 0))       => x
 (mul.wrap x (const pow2 k))  => (shl.wrap x (const k))
@@ -74,3 +78,5 @@
 
 # C2 floats (opt-passes.md C2 "Floats") are folds of constants, not rules of this file: each
 # computes the IEEE result in the operands' format and is refused when that result is a NaN.
+(select c (const 1) (const 0)) => (cast c)    # an int result; `bool`: c
+(select c (const 0) (const 1)) => (not c)     # a `bool` result

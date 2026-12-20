@@ -85,6 +85,8 @@ phase module and the output may hold one.
 | `SLOT_CALLEE` | `limits.slot_callee` | 64 | largest closed slot bytes `SB` of an inlined callee |
 | `SLOT_CALLER` | `limits.slot_caller` | 1024 | most slot bytes one caller gains in a round |
 | `ROUNDS` | `limits.rounds` | 1 | rounds of rule P1 (`stage1 ir opt --limit NAME=N` overrides a limit for one run) |
+| `IF_ARM` | `limits.if_arm` | 3 | the most weight of moved instructions per arm of an if-conversion (C3b) |
+| `IF_SELECT` | `limits.if_select` | 2 | the most selects one if-conversion adds (C3b) |
 | `w(term)` | `term.*` | `cbr` 1, `switch` 2, `br` `ret` `unreachable` 0 | terminator weights |
 | `w(op)`, `removable`, `fold` | `[[op]]` | per op | instruction weight; rules C2, C6, B5 |
 | inlined known items | `inline` column of `known.toml` | `SetUserSite` (`runtime.panic.set_user_site`) | rule F8 |
@@ -99,8 +101,8 @@ root and the constant `addr.field` steps up to it, at most `DEPTH - 1` = 7 of th
 with more has no reload.
 
 A limit override `NAME=N` (`stage1 ir opt --limit`, a golden's `limits` file) names a key of
-`[limits]` (`threshold`, `loop_scale`, `cap`, `call_saved`, `slot_callee`, `slot_caller`,
-`rounds`) and gives a decimal integer `N` without sign. The ranges: `threshold`, `cap`,
+`[limits]` other than `if_arm` and `if_select`, which only the table sets (`threshold`,
+`loop_scale`, `cap`, `call_saved`, `slot_callee`, `slot_caller`, `rounds`) and gives a decimal integer `N` without sign. The ranges: `threshold`, `cap`,
 `slot_callee`, `slot_caller` `N >= 0`; `call_saved` `0 <= N <= w(call)` (K3); `loop_scale`,
 `rounds` `N >= 1`. An unknown `NAME` or an `N` outside its range is an error, never replaced by the
 table's value.
@@ -276,10 +278,12 @@ X2-X7 fix every block's place and every instruction's place; the numbering of `F
 body; fns are independent. Every block of the body is reachable at the start of a round (X keeps
 reachability, C4 restores it).
 
-**C0. Rounds.** One clean-up round is C1, C1b, C2, C3, C4, C5, C6 in this order, each run to its own
-normal form or fixpoint. Rounds repeat until a round changes nothing. Every change lowers, in
-lexicographic order, `(cbr and switch terminators, edges + blocks + instructions + block params,
-cbr terminators whose condition is a not's result)` and none raises it, so the loop ends. [N: iterating a function to its fixpoint is a function.]
+**C0. Rounds.** One clean-up round is C1, C1b, C2, C3, C3b, C4, C5, C6 in this order, each run to
+its own normal form or fixpoint, C3b once. Rounds repeat until a round changes nothing. Every
+change lowers, in lexicographic order, `(cbr and switch terminators, edges + blocks + instructions
++ block params, selects, cbr terminators whose condition is a not's result)` and none raises it,
+so the loop ends: C3b removes a `cbr` and adds no terminator. [N: iterating a function to its
+fixpoint is a function.]
 
 **C1. Single-edge params.** Every block other than `b0` with exactly one incoming edge loses its
 params: each is replaced everywhere by that edge's argument at its position, and the edge's
@@ -373,7 +377,9 @@ its op and the pair, and every use of its result reads `x` (column *x*) or `k` (
 
 None of them traps: `x + 0`, `x - 0`, `x * 1`, `x * 0`, `x / 1`, and a shift by 0 are in R's
 range for every `x`, so I1 holds. A `select c x y` whose `x` and `y` are the same operand is
-deleted and its result reads `x`. `slice.ptr` and `slice.len` of a `slice.make` are not
+deleted and its result reads `x`; a `select c 1 0` of result type `bool` reads `c`. In place, a
+`select c 1 0` of an int result type R becomes `cast R c`, and a `select c 0 1` of result type
+`bool` becomes `not c`. `slice.ptr` and `slice.len` of a `slice.make` are not
 forwarded: the post-opt bounds audit ties a guard to a slice through its `slice.len`.
 [N: a fold never turns a constant back into a value, a forwarded `get` reads an operand of a
 `make` that C2 never deletes, and an identity
@@ -398,6 +404,41 @@ operands, position by position, becomes `br X(a1..)`. Targets keep their argumen
 those, a `cbr c T F` whose `c` is the result of a `not x` becomes `cbr x F T`, again while its
 condition is a `not`'s result. [N: pointwise; a `br` is not rewritten again, and a chain of
 `not`s ends at a value no `not` defines.]
+
+**C3b. If-conversion.** Then, per block `H` in stored order whose terminator is `cbr c T(..)
+F(..)` with `c` a value: an *arm* is a target block other than `b0` and `H` with one incoming
+edge (that one), no params, and a `br` terminator. `H` converts when the edge it takes when `c`
+is 1 reaches a block `J` directly or through an arm, and the other edge reaches the same `J`
+directly or through an arm, `J` other than `b0` and `H` (a diamond: two arms; a triangle: one; no
+arm: `cbr c J(a..) J(b..)`), and:
+
+- every instruction of an arm is *moved* (removable by K2, and none of `addr.elem get set
+  slice.ptr slice.len`, the accesses the post-opt bounds audit ties to their guards) or
+  *accumulating*: `r = op x y` with `op` one of `add add.wrap add.sat or xor mul mul.wrap mul.sat`
+  (`x` either operand) or `sub sub.wrap sub.sat` (`x` operand 0), an int result type, and `r`
+  read by nothing but the argument at one position `j` of the arm's `br`, where the other edge
+  passes `x` (the same operand);
+- the moved instructions of each arm weigh at most `IF_ARM` (K1);
+- per position `j` of `J`'s params, with `a` the argument on `T`'s side and `b` on `F`'s: `a` and
+  `b` are the same operand, or one of them is an accumulating `r` as above, or neither is the
+  result of an accumulating op; the positions where `a` and `b` differ number 1 to `IF_SELECT`,
+  and their params have an int, `bool`, `char`, or thin pointer type.
+
+Then `H` keeps its instructions, takes the moved instructions of `T`'s arm and then of `F`'s in
+their order, and then, per differing position `j` in order: `%s = select t c a b` (`t` the
+param's type, no site); or, when `a` is `T`'s accumulating `r = op x y`, `%s = select t c y e`
+followed by the op itself on `(x, %s)` in its operand order (its result, type, and site kept);
+when `b` is `F`'s, `%s = select t c e y` and the op. `e` is the int constant with `x op e = x`: 1
+for the three `mul`s, else 0. `H` ends `br J(..)` with, per position, the operand both edges
+passed, the select's result, or the op's. The arms are deleted.
+
+Nothing moved traps or touches memory, so it may run on either path; an accumulating op traps
+exactly when it did, as `x op e` never traps and is `x`; the moved instructions keep their
+order, and all of them run before the op, which could trap only where it ran before. A `select`
+is never turned back into a branch (opt-rules.txt "If-conversion"). [A: a fixed sequential
+procedure in stored order; a conversion deletes arms and removes a `cbr`, and a later block of
+the order reads the edge counts and uses of the round's start, which only ever overcount, so
+it converts less, never wrongly.]
 
 **C4. Unreachable blocks.** Blocks not reachable from `b0` are deleted with their instructions and
 edges; the others keep their order. A reachable block uses no value of a deleted one: a
@@ -1755,6 +1796,95 @@ b0(%0: t0):
   ret %1
 }
 ```
+
+### 10.15 If-conversion (C3b)
+
+`t0` is `int u 64`, `t1` `bool`. `pick` is a diamond with empty arms; `count`'s inner `cbr` is a
+triangle whose arm adds 1 to the counter `%3` that the other edge passes unchanged; `sum`'s arm
+on the `else` side moves a `mul.wrap` and subtracts.
+
+```
+fn @0 m.pick(t1, t0) -> t0 {
+b0(%0: t1, %1: t0):
+  cbr %0 b1() b2()
+b1():
+  br b3(%1)
+b2():
+  br b3(9297)
+b3(%2: t0):
+  %3 = or t0 9791 %2
+  ret %3
+}
+fn @1 m.count(t0, t0) -> t0 {
+b0(%0: t0, %1: t0):
+  br b1(0, 0)
+b1(%2: t0, %3: t0):
+  %4 = lt t1 %2 %0
+  cbr %4 b2() b3()
+b2():
+  %5 = and t0 %2 %1
+  %6 = eq t1 %5 0
+  cbr %6 b4() b5(%3)
+b3():
+  ret %3
+b4():
+  %7 = add t0 %3 1
+  br b5(%7)
+b5(%8: t0):
+  %9 = add.wrap t0 %2 1
+  br b1(%9, %8)
+}
+fn @2 m.sum(t0, t1, t0) -> t0 {
+b0(%0: t0, %1: t1, %2: t0):
+  cbr %1 b2(%2) b1()
+b1():
+  %3 = mul.wrap t0 %0 3
+  %4 = sub t0 %2 %3
+  br b2(%4)
+b2(%5: t0):
+  ret %5
+}
+```
+
+Round 1, C3b: `pick`'s `b0` gets `%s = select t0 %0 %1 9297` and ends `br b3(%s)`; `count`'s
+`b2` gets `%s = select t0 %6 1 0`, then `%7 = add t0 %3 %s`, and ends `br b5(%7)`: when `%6` is 0
+the add is `%3 + 0`, which cannot overflow; `sum`'s `b0` gets the `mul.wrap`, `%s = select t0 %1
+0 %3`, and `%4 = sub t0 %2 %s`. Round 2: C1 drops the joins' params, C2 makes `select t0 %6 1 0`
+`cast t0 %6`, C5 merges each join into the block that branched. After `C*`:
+
+```
+fn @0 m.pick(t1, t0) -> t0 {
+b0(%0: t1, %1: t0):
+  %2 = select t0 %0 %1 9297
+  %3 = or t0 9791 %2
+  ret %3
+}
+fn @1 m.count(t0, t0) -> t0 {
+b0(%0: t0, %1: t0):
+  br b1(0, 0)
+b1(%2: t0, %3: t0):
+  %4 = lt t1 %2 %0
+  cbr %4 b2() b3()
+b2():
+  %5 = and t0 %2 %1
+  %6 = eq t1 %5 0
+  %7 = cast t0 %6
+  %8 = add t0 %3 %7
+  %9 = add.wrap t0 %2 1
+  br b1(%9, %8)
+b3():
+  ret %3
+}
+fn @2 m.sum(t0, t1, t0) -> t0 {
+b0(%0: t0, %1: t1, %2: t0):
+  %3 = mul.wrap t0 %0 3
+  %4 = select t0 %1 0 %3
+  %5 = sub t0 %2 %4
+  ret %5
+}
+```
+
+The loop test of `count` stays a branch: its `else` edge leaves the loop for a `ret`.
 
 ## 11. Memory passes (planned)
 
