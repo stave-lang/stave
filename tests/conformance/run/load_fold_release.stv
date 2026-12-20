@@ -1,0 +1,85 @@
+//~ ARGS --release
+//~ STDOUT load_fold_release.stdout
+// Loads read once, by the next operation: `add` / `sub` (checked and wrapping), `and or xor`,
+// compares with the load on either side, and `f64` `add sub mul div`, with the load first and
+// second. A load followed by a store to the same place still reads the value from before it.
+import std.io;
+import std.mem;
+
+struct Cell {
+    v: u64,
+    w: i64,
+}
+
+fn mix(h: u64, v: u64) -> u64 {
+    return (h ^ v) *% 0x100_0000_01b3;
+}
+
+fn ints(xs: &[u64], ys: &[i64], x: u64, y: i64) -> u64 {
+    let mut h: u64 = 0;
+    for i in 0..xs.len() {
+        h = mix(h, x -% xs[i]);
+        h = mix(h, xs[i] -% x);
+        h = mix(h, (xs[i] & 0xff_ffff) + (x & 0xff_ffff));
+        h = mix(h, (x | 0x10) ^ xs[i]);
+        h = mix(h, xs[i] & x);
+        h = mix(h, (y -% ys[i]) as% u64);
+        h = mix(h, (ys[i] / 4 + y / 4) as% u64);
+        h = mix(h, (y / 4 - ys[i] / 4) as% u64);
+        let lt = xs[i] < x;
+        let gt = x > xs[i];
+        let le = ys[i] <= y;
+        let ge = y >= ys[i];
+        let eq = xs[i] == x;
+        h = mix(h, (if lt then 1u64 else 0u64) + (if gt then 2u64 else 0u64) + (if le then 4u64 else 0u64) + (if ge then 8u64 else 0u64) + (if eq then 16u64 else 0u64));
+        if ys[i] < y {
+            h = mix(h, 3);
+        }
+    }
+    return h;
+}
+
+fn floats(fs: &[f64], x: f64) -> u64 {
+    let mut h: u64 = 0;
+    for i in 0..fs.len() {
+        h = mix(h, mem.f64_bits(x - fs[i]));
+        h = mix(h, mem.f64_bits(fs[i] - x));
+        h = mix(h, mem.f64_bits(fs[i] / x));
+        h = mix(h, mem.f64_bits(x / fs[i]));
+        h = mix(h, mem.f64_bits(fs[i] * x + x));
+    }
+    return h;
+}
+
+fn swap_in(c: &mut Cell, x: u64) -> u64 {
+    let a = c.v;
+    c.v = x;
+    return a +% x;
+}
+
+fn sum(xs: &[u64]) -> u64 {
+    let mut s: u64 = 0;
+    for i in 0..xs.len() {
+        s = s + xs[i];
+    }
+    return s;
+}
+
+fn main() -> i32 {
+    let xs: [u64; 8] = [0, 1, 7, 0x8000_0000_0000_0000, 0xffff_ffff_ffff_ffff, 12345, 99, 1 << 40];
+    let ys: [i64; 8] = [0, -1, 7, -9223372036854775807, 9223372036854775807, -12345, 99, 1 << 40];
+    let fs: [f64; 6] = [0.5, -3.25, 1.0e300, -0.0, 7.0, 1.0e-300];
+    let ho = ints(&xs, &ys, 99, -5);
+    let hf = floats(&fs, 3.5);
+    let mut c = Cell.{ v: 40, w: 2 };
+    let s1 = swap_in(&mut c, 2);
+    let small: [u64; 4] = [1, 2, 3, 0x7fff_ffff_ffff_0000];
+    let s2 = sum(&small);
+    io.print(f"ints {ho}\n");
+    io.print(f"floats {hf}\n");
+    let cv = c.v;
+    let cw = c.w;
+    io.print(f"swap {s1} {cv} {cw}\n");
+    io.print(f"sum {s2}\n");
+    return 0;
+}

@@ -502,6 +502,7 @@ impl cg.Cg {
             return Result.Ok(v != cg.NONE && (v as usize) < self.folded.len() && self.folded[v as usize] != cg.NONE);
         }
         if op == tk.IR_T_KW_AND { return self.fold_and(i, ih); }
+        if op == tk.IR_T_KW_LOAD { return self.fold_load(i, ih); }
         let int_addr = op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_SUB_DOT_WRAP;
         if !int_addr && op != tk.IR_T_ADDR_DOT_ELEM && op != tk.IR_T_ADDR_DOT_FIELD && op != tk.IR_T_ADDR_DOT_ENUM_FIELD {
             return Result.Ok(false);
@@ -628,6 +629,109 @@ impl cg.Cg {
         self.extend_use(y, at);
         self.folded[v as usize] = i;
         return Result.Ok(true);
+    }
+
+    // Folds the scalar `%v = load p` into its one use, the very next instruction, which reads
+    // it as its memory operand: an operand of a 64-bit int `add sub add.wrap sub.wrap and or
+    // xor` or compare, or of an `f32` / `f64` `add sub mul div`; the first one only where the
+    // op commutes (a compare mirrors) and the other operand is a value. Nothing runs between
+    // the load and its use, so memory is unchanged; p, and the base and index of a folded p,
+    // are read there.
+    fn fold_load(&mut self, i: u32, ih: u32) -> Result<bool, cg.Fault> {
+        let v = self.ins_res(i);
+        if v == cg.NONE || (v as usize) >= self.uses.len() || (v as usize) >= self.folded.len() || self.uses[v as usize] != 1 { return Result.Ok(false); }
+        let k = i + 1;
+        if k >= ih || k == self.fused { return Result.Ok(false); }
+        let a = self.args(i);
+        if a.n != 1 { return Result.Ok(false); }
+        let p = self.arg(a, 0)?;
+        if p.kind != model.O_VALUE { return Result.Ok(false); }
+        let mut int64 = false;
+        let mut flt = false;
+        let mut lf: u32 = 0;
+        match self.sk(self.ins_ty(i)) {
+            Option.Some(sk) => {
+                match sk {
+                    cg.Sk.Int(t) => { int64 = t.bits == 64; }
+                    cg.Sk.Float(f) => {
+                        flt = f == vtypes.F32 || f == vtypes.F64;
+                        lf = f;
+                    }
+                    _ => {}
+                }
+            }
+            Option.None => {}
+        }
+        if !int64 && !flt { return Result.Ok(false); }
+        let kop = self.op(k);
+        let ka = self.args(k);
+        if ka.n != 2 { return Result.Ok(false); }
+        let x = self.arg(ka, 0)?;
+        let y = self.arg(ka, 1)?;
+        let vx = x.kind == model.O_VALUE && x.id == v;
+        let vy = y.kind == model.O_VALUE && y.id == v;
+        if vx == vy { return Result.Ok(false); }
+        let cmp = !flt && (kop == tk.IR_T_KW_EQ || kop == tk.IR_T_KW_NE || kop == tk.IR_T_KW_LT || kop == tk.IR_T_KW_LE || kop == tk.IR_T_KW_GT || kop == tk.IR_T_KW_GE);
+        let comm = if flt then kop == tk.IR_T_KW_ADD || kop == tk.IR_T_KW_MUL else kop == tk.IR_T_KW_ADD || kop == tk.IR_T_ADD_DOT_WRAP || kop == tk.IR_T_KW_AND || kop == tk.IR_T_KW_OR || kop == tk.IR_T_KW_XOR;
+        let arith = if flt then comm || kop == tk.IR_T_KW_SUB || kop == tk.IR_T_KW_DIV else comm || kop == tk.IR_T_KW_SUB || kop == tk.IR_T_SUB_DOT_WRAP;
+        if !cmp && !arith { return Result.Ok(false); }
+        if vx && !((comm || cmp) && y.kind == model.O_VALUE) { return Result.Ok(false); }
+        // the other operand of a folded compare is a register
+        if vy && cmp && x.kind != model.O_VALUE { return Result.Ok(false); }
+        let kv = self.ins_res(k);
+        if kop == tk.IR_T_KW_AND && kv != cg.NONE && (kv as usize) < self.uses.len() && self.uses[kv as usize] == 1 {
+            // `fold_and` may fold it, and it reads its operands from registers
+            return Result.Ok(false);
+        }
+        if kop == tk.IR_T_ADD_DOT_WRAP || kop == tk.IR_T_SUB_DOT_WRAP {
+            // `fold_addr` may fold an integer address, which reads its operands from registers
+            let lim = if k + 5 < ih then k + 5 else ih;
+            if kv == cg.NONE || self.ptr_cast_of(kv, k + 1, lim)? != cg.NONE { return Result.Ok(false); }
+        }
+        if !cmp {
+            // the op is of the loaded type
+            match self.sk(self.ins_ty(k)) {
+                Option.Some(sk) => {
+                    match sk {
+                        cg.Sk.Int(t) => {
+                            if !int64 || t.bits != 64 { return Result.Ok(false); }
+                        }
+                        cg.Sk.Float(f) => {
+                            if !flt || f != lf { return Result.Ok(false); }
+                        }
+                        _ => { return Result.Ok(false); }
+                    }
+                }
+                Option.None => { return Result.Ok(false); }
+            }
+        }
+        let at = self.pos + 1;
+        self.extend_use(p, at);
+        if (p.id as usize) < self.folded.len() {
+            let j = self.folded[p.id as usize];
+            if j != cg.NONE {
+                let ja = self.args(j);
+                for n in 0..ja.n {
+                    self.extend_use(self.arg(ja, n)?, at);
+                }
+            }
+        }
+        self.folded[v as usize] = i;
+        return Result.Ok(true);
+    }
+
+    // o is a load `fold_load` folded into the instruction being compiled.
+    fn is_folded_load(&self, o: cg.Opnd) -> bool {
+        if o.kind != model.O_VALUE || (o.id as usize) >= self.folded.len() { return false; }
+        let i = self.folded[o.id as usize];
+        return i != cg.NONE && self.op(i) == tk.IR_T_KW_LOAD;
+    }
+
+    // The memory a folded load o reads.
+    fn folded_load_mem(&mut self, o: cg.Opnd) -> Result<asm.Mem, cg.Fault> {
+        let i = self.folded[o.id as usize];
+        let a = self.args(i);
+        return self.ptr_mem(self.arg(a, 0)?);
     }
 
     fn reads_value(&self, j: u32, v: u32) -> bool {
@@ -809,6 +913,15 @@ impl cg.Cg {
 
     // `add sub mul` and their wrapping and saturating forms, `and or xor`, on ints of type t.
     pub fn int_bin(&mut self, op: u16, t: arith.IntTy, a0: cg.Opnd, b0: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        if self.is_folded_load(a0) || self.is_folded_load(b0) {
+            // `fold_load`: the load is second, or first of an op that commutes
+            let first = self.is_folded_load(a0);
+            let m = self.folded_load_mem(if first then a0 else b0)?;
+            let r = self.take_g(if first then b0 else a0)?;
+            cg.ck(self.a.alu_rm(bin_alu(op)?, asm.Size.Q, r, m))?;
+            if op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_SUB { self.jtrap(if t.signed then asm.Cond.O else asm.Cond.B, cg.PK_OVERFLOW)?; }
+            return self.bind_g(v, r);
+        }
         let mut a = a0;
         let mut b = b0;
         if commutes(op) && self.swap_operands(a0, b0) {
@@ -1591,7 +1704,13 @@ impl cg.Cg {
             a = self.arg(args, 1)?;
             b = self.arg(args, 0)?;
         }
-        let bm = self.float_rm(b, p)?;
+        if self.is_folded_load(a) {
+            // `fold_load` folds a first operand only into `add` / `mul`
+            let t = a;
+            a = b;
+            b = t;
+        }
+        let bm = if self.is_folded_load(b) then asm.XRm.M(self.folded_load_mem(b)?) else self.float_rm(b, p)?;
         let r = self.float_take(a, p)?;
         cg.ck(self.a.sse(sop, p, r, bm))?;
         return self.bind(v, cg.R.X(r));
@@ -1960,6 +2079,15 @@ impl cg.Cg {
     // Compares integer-class operands, allocating a result register before `cmp` when `dst` is true
     // so register-cache spills precede flag setting, and leaves the result in flags.
     fn int_compare(&mut self, op: u16, signed: bool, a: cg.Opnd, b: cg.Opnd, dst: bool) -> Result<(asm.Cond, asm.Gpr), cg.Fault> {
+        if self.is_folded_load(a) || self.is_folded_load(b) {
+            // `fold_load`: `cmp r, [m]`, mirrored when the load is first
+            let first = self.is_folded_load(a);
+            let m = self.folded_load_mem(if first then a else b)?;
+            let ar = self.read_g(if first then b else a)?;
+            let r = if dst then self.alloc_g()? else cg.S0;
+            cg.ck(self.a.alu_rm(inst.AluOp.Cmp, asm.Size.Q, ar, m))?;
+            return Result.Ok((cmp_cond(if first then be_opfam.mirror_cmp(op) else op, signed)?, r));
+        }
         let mut lhs = a;
         let mut rhs = b;
         let mut cop = op;
