@@ -1,0 +1,38 @@
+//~ EXIT 101
+//~ STDOUT bounds_discard_slice.stdout
+//~ STDERR-CONTAINS "panic: Bounds at bounds_discard_slice.stv:25:14 in main.at (thread 0)"
+// On a slice, `let _ = s[i];` and `match s[i] { _ => .. }` test `i` against the slice's length:
+// the second call traps.
+import std.io;
+import std.vec;
+
+fn f(i: usize) -> usize {
+    io.print("f\n");
+    return i;
+}
+
+fn h(i: usize) -> usize {
+    io.print("h\n");
+    return i;
+}
+
+fn k(v: u8) -> u8 {
+    io.print("k\n");
+    return v;
+}
+
+fn at(s: &[[u8; 3]], i: usize) -> u32 {
+    let _ = s[i];
+    match s[i] {
+        _ => {
+            return 1u32;
+        }
+    }
+}
+
+fn main() -> i32 {
+    let g: [[u8; 3]; 2] = [[0u8; 3]; 2];
+    let a = at(&g, f(1));
+    let b = at(&g, f(2));
+    return (a + b) as% i32;
+}

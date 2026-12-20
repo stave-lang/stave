@@ -349,6 +349,11 @@ outside a pattern (`let x = s.f;`, `f(t.0)`, `mk().a`, `s.v.into_iter()`) is E05
 `part`; Copy parts are read freely, borrows of parts (`&s.f`,
 `&mut s.f`) and assignments to parts (`s.f = v`, which drops the old part) are unchanged.
 
+Every `let` and `match` evaluates its scrutinee before its pattern looks at it, a place
+with the `Bounds` tests of its index steps (§3 Operand order and moves), also when the pattern
+binds and tests nothing: `let _ = g[i];`, `match g[i] { _ => .. }`, `let S.{ a: _, b: _ } =
+g[i];`, and nested patterns of only `_` trap for `i` out of range, as `let x = g[i];` does.
+
 Which patterns move. A `let`, `match` arm, or `for` pattern moves its scrutinee if it binds some
 non-Copy part (at any depth) by value. Every alternative of an or-pattern binds the same names
 with the same modes, so either all of them move or none does. A pattern that binds only Copy
