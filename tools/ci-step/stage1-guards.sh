@@ -1,7 +1,6 @@
 #!/bin/sh
-# The file-based guards of the Rust compiler's own tests, held to stage1 alone (no stage0 run in
-# the checks): the rules below hold for stage1's output against files in the repository, so they
-# outlive `crates/`. Sections (default: all; `stage1-guards.sh SECTION...` runs the named ones):
+# File-based guards of the compiler: the rules below hold for its output against files in the
+# repository. Sections (default: all; `stage1-guards.sh SECTION...` runs the named ones):
 #   borrowcheck  tests/borrowcheck/*.stv and std/*.stv are accepted by `check` (exit 0); every
 #                tests/borrowcheck/holes/*.stv is rejected (exit 1, an error code on stderr); every
 #                file's first line is a `//~ BORROWCHECK` header.
@@ -18,19 +17,17 @@
 #                are their `.expected.json` files; the human form of loops_forms lists ten rows
 #                and a `loops:` summary whose counts sum to the rows; errors and usage as for
 #                `effects`.
-#   dup          `dup` on the planted package (tests/dup/report, or crates/stave-cli/tests/dup/
-#                report while that tree exists) prints expected.txt for 1, 7, and the default
-#                thread count; `--write-baseline` writes baseline.txt; the baseline passes its
-#                own tree; a planted duplicate fails (exit 1) naming the fn to call; a class that
-#                goes away passes with a note; bad baselines and flags exit 2.
+#   dup          `dup` on the planted package tests/dup/report prints expected.txt for 1, 7, and
+#                the default thread count; `--write-baseline` writes baseline.txt; the baseline
+#                passes its own tree; a planted duplicate fails (exit 1) naming the fn to call; a
+#                class that goes away passes with a note; bad baselines and flags exit 2.
 #   schema       Every `check --diagnostics json` line of every tests/conformance/*/neg_*.stv
 #                validates against contracts/diagnostics.schema.json and the rules beyond it
 #                (tools/ci-step/guards/diag-schema.pl: needs perl with JSON::PP).
 #   limits       A source file over 4 GiB is one E0002; bracket depth 10,000 is accepted and
 #                10,001 is E0006 then E0005 only; an unbalanced and too deep file is E0016 only;
 #                a 100,000-long unary chain and else-if chain format (`fmt`, twice: equal).
-# stage1 is STAVE_STAGE1_BIN=PATH (or STAGE1=PATH), else built from this tree by stage0 (the debug build `test` leaves, or
-# STAVE_GATE_PROFILE=release) while crates/stave-cli exists, else by the pinned seed
+# stage1 is STAVE_STAGE1_BIN=PATH (or STAGE1=PATH), else built from this tree by the pinned seed
 # (tools/ci-step/seed.sh fetch). Every compiler run is under `timeout 300`.
 # Prints one line per section and `stage1-guards: ok (...)`; any failure prints a `FAIL` line.
 #   tools/ci-step/run.sh stage1-guards [SECTION...]
@@ -39,11 +36,9 @@ CALLER="$PWD"
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
 OUT="$ROOT/target/stage1-guards"
-PROFILE="${STAVE_GATE_PROFILE:-debug}"
-S0="$ROOT/target/$PROFILE/stave"
 CONF="$ROOT/tests/conformance"
 PINNED="$CONF/dumps/_lib"
-if [ -d "$ROOT/tests/dup" ]; then DUP="$ROOT/tests/dup"; else DUP="$ROOT/crates/stave-cli/tests/dup"; fi
+DUP="$ROOT/tests/dup"
 ALL="borrowcheck langmd effects loops dup schema limits"
 sections="${*:-$ALL}"
 
@@ -68,19 +63,11 @@ rm -rf "$OUT"
 mkdir -p "$OUT"
 if [ -z "$S1_BIN" ]; then
   S1="$OUT/stage1"
-  if [ -d "$ROOT/crates/stave-cli" ]; then
-    if [ "$PROFILE" = release ]; then cargo build -q --locked --release -p stave-cli; else cargo build -q --locked -p stave-cli; fi
-    STAVE_STD_DIR="$ROOT" timeout 1800 "$S0" build "$ROOT/compiler" -o "$S1" >"$OUT/build.log" 2>&1 || {
-      cat "$OUT/build.log" >&2
-      exit 1
-    }
-  else
-    seed=$(sh "$ROOT/tools/ci-step/seed.sh" fetch) || exit 1
-    PATH="/bin:/usr/bin" STAVE_STD_DIR="$ROOT" timeout 1800 "$seed" build "$ROOT/compiler" -o "$S1" >"$OUT/build.log" 2>&1 || {
-      cat "$OUT/build.log" >&2
-      exit 1
-    }
-  fi
+  seed=$(sh "$ROOT/tools/ci-step/seed.sh" fetch) || exit 1
+  PATH="/bin:/usr/bin" STAVE_STD_DIR="$ROOT" timeout 1800 "$seed" build "$ROOT/compiler" -o "$S1" >"$OUT/build.log" 2>&1 || {
+    cat "$OUT/build.log" >&2
+    exit 1
+  }
 fi
 
 fail=0
