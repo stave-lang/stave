@@ -11,8 +11,14 @@ fn root() -> std::path::PathBuf {
 
 #[test]
 fn real_registry_passes() {
-    let reg = load(&root()).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(reg.entries.len(), 174, "156 rows of diagnostic-codes.md + 12 E11xx + 6 E12xx");
+    let r = root();
+    let reg = load(&r).unwrap_or_else(|e| panic!("{e}"));
+    let mut table_codes = std::collections::BTreeSet::new();
+    for t in diaggen::TABLES {
+        let text = std::fs::read_to_string(r.join(t)).expect("table");
+        table_codes.extend(md::rows(t, &text).into_iter().map(|row| row.code));
+    }
+    assert_eq!(reg.entries.len(), table_codes.len(), "one entry per code of the human tables");
     for e in &reg.entries {
         assert!(md::is_code(&e.code), "{}", e.code);
         for h in &e.holes {
