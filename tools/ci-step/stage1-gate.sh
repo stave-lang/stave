@@ -7,9 +7,8 @@
 #   tests/conformance (`_top`: the files directly in it), `gen`, and `compiler`;
 # - effects.txt: `effects ROOT` (stdout, stderr, exit status) of the roots below
 #   tests/conformance, in the runs for the default target;
-# - a64-diags.txt: the S1_CODES diagnostics of the roots below tests/conformance/simd and
-#   dispatch for aarch64-linux (`check --target aarch64-linux --diagnostics json`, no dumps),
-#   sorted;
+# - a64-diags.txt: the diagnostics of the roots below tests/conformance/simd and dispatch for
+#   aarch64-linux (`check --target aarch64-linux --diagnostics json`, no dumps), sorted;
 # - dumps.keys: the root and kind of every dump written.
 # The dump hashes (dumps.sha) and the phase lines of `stats.txt` (`ms` masked: stats.txt) go to
 # the manifest dir (golden-lib.sh); the report shows how they differ from main's, nothing fails
@@ -65,8 +64,6 @@ else
   S1="$OUT/stage1"
 fi
 export STAVE_STD_DIR="$ROOT"
-# The codes of the lines a64-diags.txt holds.
-S1_CODES='E0001|E0002|E0003|E0004|E0006|E0011|E0012|E0013|E0014|E0015|E0016|E0017|E0018|E0019|E0021|E0022|E0023|E0024|E0025|E0026|E0027|E0028|E0029|E0030|E0101|E0102|E0103|E0104|E0105|E0106|E0107|E0108|E0201|E0202|E0203|E0204|E0205|E0206|E0207|E0209|E0210|E0211|E0212|E0213|E0214|E0215|E0216|E0217|E0218|E0219|E0220|E0300|E0301|E0302|E0410|E0412|E0413|E0414|E0415|E0416|E0417|E0418|E0419|E0420|E0421|E0422|E0423|E0501|E0502|E0503|E0504|E0505|E0510|E0512|E0513|E0514|E0515|E0520|E0521|E0601|E0602|E0603|E0604|E0605|E0606|E0607|E0608|E0609|E0700|E0701|E0703|E0704|E0705|E0706|E0707|E0708|E0709|E0718|E0801|E0802|E0803|E0804|E0805|E0806|E0807|E0808|E0809|E0810|E0811|E0812|E0813|E0901|E0903|E0905|E0906|E0907|E0908|E0909|E0910|E1002|E1003|E1004|E1203|E1401|E1403|E1404|E1405|E1406|E1407|E1408|E1410'
 
 # root_key ROOT [TARGET]: deterministic key for ROOT under golden manifests/files.
 root_key() {
@@ -116,16 +113,15 @@ norm_root() {
     }'
 }
 
-# Internal: stage1-gate.sh --a64 N ROOT writes the S1_CODES lines of one root on aarch64-linux
-# for a64-diags.txt.
+# Internal: stage1-gate.sh --a64 N ROOT writes the diagnostics of one root on aarch64-linux for
+# a64-diags.txt.
 if [ "${1:-}" = "--a64" ]; then
   d="$OUT/a64/$2"
   mkdir -p "$d"
   root="$3"
   gkey=$(root_key "$root" "aarch64-linux")
   "$S1" check "$root" --target aarch64-linux --diagnostics json > "$d/1.txt" 2>&1 || true
-  pat="^\{\"kind\":\"diagnostic\",\"code\":\"($S1_CODES)\""
-  { grep -E "$pat" "$d/1.txt" || true; } | norm_root | LC_ALL=C sort > "$d/golden.a64.body"
+  { grep '^{"kind":"diagnostic",' "$d/1.txt" || true; } | norm_root | LC_ALL=C sort > "$d/golden.a64.body"
   {
     echo "=== $gkey"
     cat "$d/golden.a64.body"
