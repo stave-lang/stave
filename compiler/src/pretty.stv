@@ -530,6 +530,8 @@ impl Printer {
         if p.refused() { return REFUSED; }
         let fallbacks = self.print_file(p, out);
         if fallbacks != 0 { return INTERNAL_LAYOUT; }
+        // a result equal to the source parses to p itself: nothing to check
+        if text.eq(out.as_slice(), p.set.file(0)) { return OK; }
         let q = self.parse(out.as_slice());
         if q.refused() { return INTERNAL_DIAGS; }
         let src = p.set.file(0);
