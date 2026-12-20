@@ -77,9 +77,8 @@ vectorized() { # vectorized LEVEL KERNEL
 }
 
 [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] || die "needs Linux on x86-64"
-say "building stave (cargo --release)"
-cargo build -q --release --locked -p stave-cli >&2
-STAVE=target/release/stave
+STAVE="${STAVE_STAGE1_BIN:?set STAVE_STAGE1_BIN, or run tools/ci-step/run.sh bench --simd}"
+export STAVE_STD_DIR="$PWD"
 rm -rf "$WORK"
 mkdir -p "$BIN"
 V3=0
@@ -112,7 +111,7 @@ for k in $KERNELS; do
     set -- $cfg
     s=$(slug "stave $cfg")
     out=$BIN/$k-$s
-    if "$STAVE" build "$d" --compiler cpu --target "$1" ${2:-} -o "$out" 2> "$WORK/err"; then
+    if "$STAVE" build "$d" --target "$1" ${2:-} -o "$out" 2> "$WORK/err"; then
       echo ok > "$out.state"
     elif grep -q 'not implemented yet' "$WORK/err"; then
       why=$(grep -m1 'not implemented yet' "$WORK/err")
@@ -210,7 +209,7 @@ cat <<EOF
 ## SIMD kernels: stave stage0 vs C99 twins
 
 - CPU: $cpu
-- stave: this tree, built with \`cargo build --release\`; targets x86_64-linux (vectors up to 128 bits) and x86_64-linux-v3 (up to 256 bits)
+- stave: \`$STAVE\`, this tree's compiler built by itself; targets x86_64-linux (vectors up to 128 bits) and x86_64-linux-v3 (up to 256 bits)
 - C: \`CC $C_FLAGS -O2|-O3\`; gcc -O3 and clang -O2 are for information
 EOF
 for c in gcc clang; do

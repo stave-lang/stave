@@ -99,12 +99,12 @@ c_strict() {
 
 stave_build() { # stave_build OUT PKG [--release]
   out=$1; pkg=$2; shift 2
-  "$STAVE" build "$pkg" --compiler cpu -o "$out" "$@"
+  "$STAVE" build "$pkg" -o "$out" "$@"
 }
 
 stave_build_1t() { # stave_build_1t OUT PKG [--release]
   out=$1; pkg=$2; shift 2
-  STAVE_THREADS=1 "$STAVE" build "$pkg" --compiler cpu -o "$out" "$@"
+  STAVE_THREADS=1 "$STAVE" build "$pkg" -o "$out" "$@"
 }
 
 c_single() { # c_single CMD OUT SRC
@@ -132,7 +132,7 @@ stages() {
     i=0
     while [ "$i" -lt "$RUNS" ]; do
       t0=$(date +%s%N)
-      STAVE_PROFILE=1 STAVE_THREADS=$t "$STAVE" build "$CORPUS/stave" --compiler cpu -o "$WORK/x" \
+      STAVE_PROFILE=1 STAVE_THREADS=$t "$STAVE" build "$CORPUS/stave" -o "$WORK/x" \
         >/dev/null 2>"$WORK/err" || { cat "$WORK/err" >&2; die "stave build failed on the corpus"; }
       t1=$(date +%s%N)
       sed -n "s/^profile: /$t /p" "$WORK/err" >> "$WORK/prof"
@@ -170,18 +170,9 @@ stages() {
 }
 
 # ---------- build the tools ----------
-say "building gen-corpus (cargo --release) and preparing stage1"
+say "building gen-corpus (cargo --release)"
 cargo build -q --release --locked -p gen-corpus >&2
-if [ -n "${STAVE_STAGE1_BIN:-}" ]; then
-  STAVE="$STAVE_STAGE1_BIN"
-else
-  STAVE=target/stage1-run/stage1
-  if [ ! -x "$STAVE" ]; then
-    mkdir -p target/stage1-run
-    _seed=$(sh tools/ci-step/seed.sh fetch) || die "seed fetch failed"
-    PATH="/bin:/usr/bin" STAVE_STD_DIR="$PWD" timeout 1800 "$_seed" build compiler -o "$STAVE" >&2 || die "stave build failed"
-  fi
-fi
+STAVE="${STAVE_STAGE1_BIN:?set STAVE_STAGE1_BIN, or run tools/ci-step/run.sh bench}"
 export STAVE_STD_DIR="$PWD"
 GEN=target/release/gen-corpus
 rm -rf "$WORK"
@@ -340,7 +331,7 @@ cat <<EOF
 
 - CPU: $cpu, ${cores:-?} cores / $NPROC threads
 - OS: ${os:-unknown}, kernel $(uname -sr)
-- stave: this tree, built by $(rustc --version | cut -d' ' -f1-2) with \`cargo build --release\`
+- stave: \`$STAVE\`, this tree's compiler built by itself (\`seed verify\` B)
 EOF
 for c in gcc clang; do
   v=$(ver "$c" --version)
