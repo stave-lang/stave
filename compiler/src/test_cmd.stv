@@ -1,4 +1,4 @@
-// `stage1 test [PATH] [--release] [--target T] [--filter S [--exact]] [--runner CMD] [--input N] [--timeout S]`:
+// `stage1 test [PATH] [--release] [--target T] [--filter S [--exact]] [--runner CMD] [--input N] [--timeout S] [-j N] [--shard K/N]`:
 // stage0's `stave test` of a directory of tests, a package, or one `.stv` file, with stage1
 // compiling.
 //
@@ -16,6 +16,16 @@
 //
 // `--case NAME` (stage1's own): run PATH, a package or a `.stv` file, as the one test NAME, with
 // no `test fn`s and no `--filter`; the corpus runner starts one such child per test.
+//
+// x86-64 `test fn`s without parameters share one executable (`ir_build.SharedEntry`): the package
+// is linked once, and each test's executable is that file with the call target of `__stave_main`
+// rewritten, byte for byte the file linked for that test alone from the module as built (with
+// `STAVE_TEST_VERIFY_LINK=1` every test is also linked alone and the two compared, exit 3 on a
+// difference). Their processes run first, on up to `-j N` threads (`--jobs N`; default
+// `STAVE_JOBS`, else the CPU count; never more than the CPU count); then the other `test fn`s
+// are built and run one at a time. The report and stderr follow selection order whatever N is.
+// `--shard K/N` (a package only, not with `--input`) runs only the selected `test fn`s at
+// selection indexes i with i mod N = K - 1, and the summary counts those.
 //
 // Not here (exit 2): an AArch64 `--target` (an AArch64 `TARGET` annotation is the test's
 // `needs codegen` verdict), `--runner` on non-wasm32 targets, `--target gpu-sm86` (`GPU_TARGET_REFUSAL`),
@@ -38,18 +48,22 @@ import text;
 import wasm_runner;
 import ir.bytes;
 import ir.model;
+import obj.elf;
+import std.atomic;
 import std.env;
 import std.io;
 import std.mem;
 import std.num;
 import std.process;
 import std.string;
+import std.thread;
 import std.vec;
 
-const USAGE: &str = "usage: stave test [PATH] [--release] [--target T] [--filter S [--exact]] [--runner CMD] [--input N] [--timeout S]\n";
+const USAGE: &str = "usage: stave test [PATH] [--release] [--target T] [--filter S [--exact]] [--runner CMD] [--input N] [--timeout S] [-j N] [--shard K/N]\n";
 const NO_IDX: usize = 0xffff_ffff_ffff_ffff;
 // `--timeout` seconds past this are no limit (std.process keeps limits up to about 300 years)
 const MAX_TIMEOUT_SECS: u64 = 9_000_000_000;
+const MAX_JOBS: u64 = 4096;
 
 pub struct TestCli {
     pub help: bool,
@@ -65,6 +79,11 @@ pub struct TestCli {
     pub timeout: Option<u64>,
     // `--case NAME`: the corpus runner's child, one test named NAME and no `test fn`s
     pub case: Option<string.String>,
+    // `-j N`: at most N test processes at once
+    pub jobs: Option<usize>,
+    // `--shard K/N`: 1 <= K <= N; N 0: no shard
+    pub shard_k: usize,
+    pub shard_n: usize,
 }
 
 // A decimal count as Rust's `str::parse` reads it (one leading `+` allowed).
@@ -82,7 +101,7 @@ pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Tes
             return Result.Err(f"argument {idx_a} is not valid UTF-8");
         }
     }
-    let mut cli = TestCli.{ help: false, release: false, whole: false, root: string.String.from_str("."), target: string.String.from_str("x86_64-linux"), explicit_target: false, runner: Option.None, filter: Option.None, input: Option.None, timeout: Option.None, case: Option.None };
+    let mut cli = TestCli.{ help: false, release: false, whole: false, root: string.String.from_str("."), target: string.String.from_str("x86_64-linux"), explicit_target: false, runner: Option.None, filter: Option.None, input: Option.None, timeout: Option.None, case: Option.None, jobs: Option.None, shard_k: 0, shard_n: 0 };
     let mut root_set = false;
     let mut seen_target = false;
     let mut i: usize = 0;
@@ -94,6 +113,16 @@ pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Tes
         if text.eq_str(ab, "-h") || text.eq_str(ab, "--help") {
             cli.help = true;
             return Result.Ok(cli);
+        }
+        if ab.len() >= 2 && ab[0] == 45 && ab[1] == 106 {
+            let mut jv = text.string_of(&ab[2..ab.len()]);
+            if ab.len() == 2 {
+                if i >= args.len() { return Result.Err(string.String.from_str("-j needs a value")); }
+                jv = build_cmd.opt_text(&args[i]);
+                i = i + 1;
+            }
+            set_jobs(&mut cli, &jv, "-j")?;
+            continue;
         }
         if ab.len() == 0 || ab[0] != 45 || ab.len() == 1 {
             if root_set { return Result.Err(f"unexpected argument `{a}`"); }
@@ -111,7 +140,7 @@ pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Tes
             continue;
         }
         if build_cmd.stage0_only("test", fb) { return Result.Err(f"`stave test` does not take {flag}"); }
-        let valued = text.eq_str(fb, "--target") || text.eq_str(fb, "--runner") || text.eq_str(fb, "--filter") || text.eq_str(fb, "--input") || text.eq_str(fb, "--timeout") || text.eq_str(fb, "--case");
+        let valued = text.eq_str(fb, "--target") || text.eq_str(fb, "--runner") || text.eq_str(fb, "--filter") || text.eq_str(fb, "--input") || text.eq_str(fb, "--timeout") || text.eq_str(fb, "--case") || text.eq_str(fb, "--jobs") || text.eq_str(fb, "--shard");
         if !valued { return Result.Err(f"unknown flag `{flag}`"); }
         let mut value = string.String.new();
         match inline {
@@ -131,6 +160,17 @@ pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Tes
         } else if text.eq_str(fb, "--case") {
             if cli.case.is_some() { return Result.Err(string.String.from_str("--case given twice")); }
             cli.case = Option.Some(value);
+        } else if text.eq_str(fb, "--jobs") {
+            set_jobs(&mut cli, &value, "--jobs")?;
+        } else if text.eq_str(fb, "--shard") {
+            if cli.shard_n != 0 { return Result.Err(string.String.from_str("--shard given twice")); }
+            match shard_of(&value) {
+                Option.Some((k, n)) => {
+                    cli.shard_k = k;
+                    cli.shard_n = n;
+                }
+                Option.None => { return Result.Err(f"--shard takes K/N with 1 <= K <= N, not `{value}`"); }
+            }
         } else if text.eq_str(fb, "--runner") {
             if cli.runner.is_some() { return Result.Err(string.String.from_str("--runner given twice")); }
             cli.runner = Option.Some(value);
@@ -150,7 +190,57 @@ pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Tes
         }
     }
     if cli.whole && cli.filter.is_none() { return Result.Err(string.String.from_str("--exact needs --filter NAME")); }
+    if cli.shard_n != 0 && cli.input.is_some() { return Result.Err(string.String.from_str("--shard cannot be combined with --input")); }
     return Result.Ok(cli);
+}
+
+fn set_jobs(cli: &mut TestCli, v: &string.String, flag: &str) -> Result<(), string.String> {
+    if cli.jobs.is_some() { return Result.Err(string.String.from_str("-j given twice")); }
+    match count_of(v) {
+        Option.Some(n) => {
+            if n == 0 || n > MAX_JOBS { return Result.Err(f"{flag} takes a count from 1 to 4096, not `{v}`"); }
+            cli.jobs = Option.Some(n as usize);
+            return Result.Ok(());
+        }
+        Option.None => { return Result.Err(f"{flag} takes a count from 1 to 4096, not `{v}`"); }
+    }
+}
+
+// `K/N` with 1 <= K <= N as (K, N).
+fn shard_of(v: &string.String) -> Option<(usize, usize)> {
+    let b = v.as_bytes();
+    for i in 0..b.len() {
+        if b[i] != 47 { continue; }
+        let k = count_of(&text.string_of(&b[0..i]));
+        let n = count_of(&text.string_of(&b[i + 1..b.len()]));
+        if k.is_none() || n.is_none() { return Option.None; }
+        let kv = k.unwrap();
+        let nv = n.unwrap();
+        if kv == 0 || kv > nv || nv > MAX_JOBS { return Option.None; }
+        return Option.Some((kv as usize, nv as usize));
+    }
+    return Option.None;
+}
+
+// The number of threads that run test processes: `-j`, else `STAVE_JOBS` (a count from 1 to
+// 4096), else the CPU count.
+fn jobs_of(cli: &TestCli) -> usize {
+    match cli.jobs {
+        Option.Some(n) => { return n; }
+        Option.None => {}
+    }
+    match env.var("STAVE_JOBS") {
+        Option.Some(v) => {
+            match count_of(&v) {
+                Option.Some(n) => {
+                    if n >= 1 && n <= MAX_JOBS { return n as usize; }
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    return thread.workers();
 }
 
 // Exit ranks: a compiler bug beats a failure, which beats a usage error (3 > 1 > 2 > 0).
@@ -402,6 +492,12 @@ pub fn run_test_set(cli: &TestCli, target: &files.Target, runnable: bool, limit_
     for k in 0..ts.len() {
         if conf_run.selects(&cli.filter, cli.whole, ts.names.row(k)) { picked.push(k); }
     }
+    if cli.shard_n != 0 {
+        let all = mem.replace(&mut picked, vec.Vec::<usize>.new());
+        for j in 0..all.len() {
+            if j % cli.shard_n == cli.shard_k - 1 { picked.push(all.as_slice()[j]); }
+        }
+    }
     match cli.input {
         Option.Some(i) => {
             let why = input_misuse(cli, ts, picked.as_slice(), i);
@@ -418,14 +514,165 @@ pub fn run_test_set(cli: &TestCli, target: &files.Target, runnable: bool, limit_
         Option.None => Option.None,
     };
     let p = Plan.{ root: text.string_of(cli.root.as_bytes()), target: text.string_of(target.name.as_bytes()), release: cli.release, runnable: runnable, is_wasm: is_wasm, wasm_init: ts.wasm_init, wasm_max: ts.wasm_max, runner: runner_copy, limit_ms: limit_ms, timeout_secs: if limit_ms == 0 then Option.None else Option.Some(limit_ms / 1000), input: cli.input };
+    // per selected test: its index in `shared`, or NO_IDX (built and run on its own, in order)
+    let mut shared_of = vec.Vec::<usize>.with_capacity(picked.len());
+    let mut shared = vec.Vec::<SharedTest>.new();
+    let mut se: Option<ir_build.SharedEntry> = Option.None;
+    if !is_wasm {
+        for j in 0..picked.len() {
+            let k = picked.as_slice()[j];
+            if ts.doms.as_slice()[k].is_none() {
+                se = ir_build.link_shared_entry(&mut module, &ts.gpu, ts.fns.as_slice()[k]);
+                break;
+            }
+        }
+    }
+    let verify = match env.var("STAVE_TEST_VERIFY_LINK") {
+        Option.Some(v) => text.eq_str(v.as_bytes(), "1"),
+        Option.None => false,
+    };
     for j in 0..picked.len() {
         let k = picked.as_slice()[j];
-        match run_test(&mut module, &ts.gpu, &p, k, ts.names.row(k), ts.fns.as_slice()[k], &ts.doms.as_slice()[k], rep) {
-            Result.Ok(_) => {}
-            Result.Err(code) => { return code; }
+        let mut field = vec.Vec::<u8>.new();
+        let ok = match &se {
+            Option.Some(e) => ts.doms.as_slice()[k].is_none() && ir_build.entry_field(e, &module, ts.fns.as_slice()[k], &mut field),
+            Option.None => false,
+        };
+        if !ok {
+            shared_of.push(NO_IDX);
+            continue;
+        }
+        if verify {
+            match verify_shared(&mut module, &ts.gpu, &p, &se, ts.fns.as_slice()[k], field.as_slice(), ts.names.row(k)) {
+                Result.Ok(_) => {}
+                Result.Err(code) => { return code; }
+            }
+        }
+        shared_of.push(shared.len());
+        shared.push(SharedTest.{ k: k, field: field });
+    }
+    if verify {
+        let nv = shared.len();
+        io.eprint(f"stave: test fns: {nv} shared executables equal their own links\n");
+    }
+    let mut ran = vec.Vec::<Option<Result<process.Ran, string.String>>>.with_capacity(shared.len());
+    for _i in 0..shared.len() {
+        ran.push(Option.None);
+    }
+    if runnable && shared.len() > 0 {
+        match &mut se {
+            Option.Some(e) => { run_shared(&mut e.linked, shared.as_slice(), &p, jobs_of(cli), &mut ran); }
+            Option.None => {}
+        }
+    }
+    for j in 0..picked.len() {
+        let k = picked.as_slice()[j];
+        let si = shared_of.as_slice()[j];
+        if si == NO_IDX {
+            match run_test(&mut module, &ts.gpu, &p, k, ts.names.row(k), ts.fns.as_slice()[k], &ts.doms.as_slice()[k], rep) {
+                Result.Ok(_) => {}
+                Result.Err(code) => { return code; }
+            }
+            continue;
+        }
+        if !runnable {
+            rep.push_simple(ts.names.row(k), harness.OUT_NOT_RUN, 0, &[0u8][0..0], &[0u8][0..0], &[0u8][0..0]);
+            continue;
+        }
+        match mem.replace(&mut ran.as_mut_slice()[si], Option.None) {
+            Option.Some(r) => { record_built_outcome(p.root.as_str(), p.release, p.target.as_str(), ts.names.row(k), r, p.timeout_secs, rep); }
+            Option.None => { return fmt_cmd.internal_error("test fns: a shared test did not run"); }
         }
     }
     return if rep.failed() == 0 then fmt_cmd.EXIT_OK else fmt_cmd.EXIT_USER;
+}
+
+// A selected `test fn` of the shared executable: its index, and its call field.
+struct SharedTest {
+    k: usize,
+    field: vec.Vec<u8>,
+}
+
+// A thread of `run_shared`: its copy of the executable, and per test it ran, the test's index in
+// the shared list and the outcome.
+struct Lane {
+    file: vec.Vec<u8>,
+    done: vec.Vec<usize>,
+    res: vec.Vec<Result<process.Ran, string.String>>,
+}
+
+// Links test fn f on its own (`link`) and compares that file with the shared one for f's call
+// field. Err: the exit status (its message printed).
+fn verify_shared(m: &mut model.Module, gpu: &lw_gpu.GpuData, p: &Plan, se: &Option<ir_build.SharedEntry>, f: u32, field: &[u8], name: &[u8]) -> Result<(), i32> {
+    let own = link(m, gpu, p, f)?;
+    let mut shared = vec.Vec::<u8>.new();
+    match se {
+        Option.Some(e) => {
+            shared.extend_from_slice(e.linked.file.as_slice());
+            let at = e.linked.at();
+            let buf = shared.as_mut_slice();
+            for b in 0..field.len() {
+                buf[at + b] = field[b];
+            }
+        }
+        Option.None => {}
+    }
+    if own.as_slice().eq(shared.as_slice()) { return Result.Ok(()); }
+    let nm = text.string_of(name);
+    let what = f"test fns: the shared executable of test {nm} is not its own link";
+    return Result.Err(fmt_cmd.internal_error(what.as_str()));
+}
+
+// Runs the shared tests on up to `jobs` threads, each test in a copy of `lk.file` with its call
+// field written, its outcome into ran[i] (tests claimed in list order).
+fn run_shared(lk: &mut elf.Retargetable, tests: &[SharedTest], p: &Plan, jobs: usize, ran: &mut vec.Vec<Option<Result<process.Ran, string.String>>>) {
+    let at = lk.at();
+    let mut n = if jobs < tests.len() then jobs else tests.len();
+    if n == 0 { n = 1; }
+    let mut lanes = vec.Vec::<Lane>.with_capacity(n);
+    for li in 0..n {
+        let mut file = vec.Vec::<u8>.new();
+        if li + 1 < n { file.extend_from_slice(lk.file.as_slice()); } else { file = mem.replace(&mut lk.file, vec.Vec::<u8>.new()); }
+        lanes.push(Lane.{ file: file, done: vec.Vec::<usize>.new(), res: vec.Vec::<Result<process.Ran, string.String>>.new() });
+    }
+    let next = atomic.Usize.new(0);
+    if n == 1 {
+        run_lane(&mut lanes.as_mut_slice()[0], at, tests, p, &next);
+    } else {
+        thread.par_for_mut(lanes.as_mut_slice(), fn(_li: usize, lane: &mut Lane) {
+            run_lane(lane, at, tests, p, &next);
+        });
+    }
+    let ls = lanes.as_mut_slice();
+    for li in 0..ls.len() {
+        let lane = &mut ls[li];
+        loop {
+            match lane.res.pop() {
+                Option.Some(r) => {
+                    let i = lane.done.pop().unwrap();
+                    ran.as_mut_slice()[i] = Option.Some(r);
+                }
+                Option.None => { break; }
+            }
+        }
+    }
+}
+
+// Claims tests from next until none is left and runs each in lane.file.
+fn run_lane(lane: &mut Lane, at: usize, tests: &[SharedTest], p: &Plan, next: &atomic.Usize) {
+    loop {
+        let i = next.fetch_add(1);
+        if i >= tests.len() { break; }
+        let t = &tests[i];
+        let fd = t.field.as_slice();
+        let buf = lane.file.as_mut_slice();
+        for b in 0..fd.len() {
+            buf[at + b] = fd[b];
+        }
+        let r = run_test_bin(p, t.k, lane.file.as_slice());
+        lane.done.push(i);
+        lane.res.push(r);
+    }
 }
 
 // The `test fn` part of a package; writes its report to stdout. Returns the exit status.
@@ -456,7 +703,7 @@ pub fn run() -> i32 {
     let n = env.count();
     let mut args = vec.Vec::<Option<string.String>>.new();
     for i in 2..n { args.push(env.arg(i)); }
-    let mut cli = TestCli.{ help: false, release: false, whole: false, root: string.String.new(), target: string.String.new(), explicit_target: false, runner: Option.None, filter: Option.None, input: Option.None, timeout: Option.None, case: Option.None };
+    let mut cli = TestCli.{ help: false, release: false, whole: false, root: string.String.new(), target: string.String.new(), explicit_target: false, runner: Option.None, filter: Option.None, input: Option.None, timeout: Option.None, case: Option.None, jobs: Option.None, shard_k: 0, shard_n: 0 };
     match parse_args(args.as_slice(), 2) {
         Result.Ok(c) => { cli = c; }
         Result.Err(m) => { return build_cmd.usage(m.as_str()); }
@@ -494,6 +741,7 @@ pub fn run() -> i32 {
         }
     }
     if corpus && cli.case.is_some() { return build_cmd.usage(f"--case needs a .stv file or package directory, not the directory {root}"); }
+    if cli.shard_n != 0 && !package { return build_cmd.usage(f"--shard needs a package directory, not {root}"); }
     let is_wasm = bytes.is_wasm_target(bytes.target_row(target.name.as_bytes()));
     let tr_rc = check_target_runner(&cli, &target);
     if tr_rc != fmt_cmd.EXIT_OK { return tr_rc; }
