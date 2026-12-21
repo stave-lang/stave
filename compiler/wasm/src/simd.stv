@@ -294,6 +294,7 @@ const VM_ARRAY: u8 = 3;
 const VP_OPND: u8 = 0;
 const VP_VAL: u8 = 1;
 const VP_FINISH: u8 = 2;
+const VP_EXTMUL_CONST: u8 = 3;
 
 // Audited allowlist of 16-byte `v128`-native ops guaranteed never to touch `vec_scratch`.
 fn is_native_v128_no_scratch(m: &model.Module, l: &layout.Layouts, i: usize, vlo: usize) -> bool {
@@ -843,6 +844,22 @@ fn push_v128(cx: &mut isel.Cx, o: usize, ty: u32) {
                 saux.push(vt);
                 continue;
             }
+            if op == tk.IR_T_VEC_DOT_MUL_DOT_WRAP {
+                let (ok_m, sh) = shape_of(cx, nty);
+                if !ok_m { return; }
+                let (matched, _, wi, si, _, _) = match_widen_mul_const(cx, nty, ol, sh);
+                if matched {
+                    let wi_ol = cx.m.ins_opnd_lo.as_slice()[wi as usize] as usize;
+                    let wi_st = cx.oty(wi_ol);
+                    sk.push(VP_EXTMUL_CONST);
+                    sid.push(wi);
+                    saux.push(si);
+                    sk.push(VP_OPND);
+                    sid.push(wi_ol as% u32);
+                    saux.push(wi_st);
+                    continue;
+                }
+            }
             // Binary pure vector/mask ops.
             sk.push(VP_FINISH);
             sid.push(i as% u32);
@@ -853,6 +870,23 @@ fn push_v128(cx: &mut isel.Cx, o: usize, ty: u32) {
             sk.push(VP_OPND);
             sid.push(ol as% u32);
             saux.push(nty);
+            continue;
+        }
+        if fk == VP_EXTMUL_CONST {
+            let wi = fid as usize;
+            let si = faux as usize;
+            let wop = cx.m.ins_op.as_slice()[wi];
+            let wi_ol = cx.m.ins_opnd_lo.as_slice()[wi] as usize;
+            let wi_st = cx.oty(wi_ol);
+            let (_, ss) = shape_of(cx, wi_st);
+            let dty = cx.m.ins_ty.as_slice()[si];
+            let (_, ds) = shape_of(cx, dty);
+            let si_ol = cx.m.ins_opnd_lo.as_slice()[si] as usize;
+            let (_, chi, clo) = cx.int_const(si_ol);
+            let dst_it = arith.IntTy.new(ds.bits as% u8, ss.signed);
+            let val = dst_it.wrap(arith.I128.{ hi: chi, lo: clo });
+            emit_v128_splat_u64(cx, ss.w, val);
+            cx.op_fd(extmul_sub(ss.w, wop == tk.IR_T_VEC_DOT_WIDEN_HI, ss.signed));
             continue;
         }
         if fk == VP_FINISH {
@@ -2274,9 +2308,10 @@ fn emit_v128_div_lanes_scalar(cx: &mut isel.Cx, ty: u32, sh: VShape, res: u32, o
     cx.store_result(res);
 }
 
-// Fuses `widen_lo/hi(a) *% splat(c)` (either operand order) into `extmul` when `c` fits in the narrow lane.
-fn try_emit_widen_mul_const(cx: &mut isel.Cx, ty: u32, res: u32, ol: usize, sh: VShape) -> bool {
-    if !sh.native || sh.w < 2 || sh.is_float || sh.is_half { return false; }
+// Matches `widen_lo/hi(a) *% splat(c)` (either operand order) when `c` fits in the narrow lane.
+// Returns `(matched, side, wi, si, src_w, val)` with `wi` = widen inst and `si` = const splat inst.
+fn match_widen_mul_const(cx: &mut isel.Cx, ty: u32, ol: usize, sh: VShape) -> (bool, usize, u32, u32, u32, u64) {
+    if !sh.native || sh.w < 2 || sh.is_float || sh.is_half { return (false, 0, NONE, NONE, 0, 0); }
     for side in 0usize..2usize {
         let wid_o = ol + side;
         let spl_o = ol + (1 - side);
@@ -2303,17 +2338,28 @@ fn try_emit_widen_mul_const(cx: &mut isel.Cx, ty: u32, res: u32, ol: usize, sh: 
         let src_it = arith.IntTy.new(ss.bits as% u8, ss.signed);
         let val = dst_it.wrap(arith.I128.{ hi: chi, lo: clo });
         if !src_it.fits(dst_it.value(val)) { continue; }
-        if side == 1 && cx.m.opnd_kind.as_slice()[ol] == model.O_VALUE && cx.m.opnd_id.as_slice()[ol] == cx.stack_val {
-            cx.take_handed_vec();
-            cx.op(isel.OP_DROP);
-        }
-        push_v128(cx, wi_ol, wi_st);
-        emit_v128_splat_u64(cx, ss.w, val);
-        cx.op_fd(extmul_sub(ss.w, wop == tk.IR_T_VEC_DOT_WIDEN_HI, ss.signed));
-        cx.store_result(res);
-        return true;
+        return (true, side, wi, si, ss.w, val);
     }
-    return false;
+    return (false, 0, NONE, NONE, 0, 0);
+}
+
+// Fuses `widen_lo/hi(a) *% splat(c)` (either operand order) into `extmul` when `c` fits in the narrow lane.
+fn try_emit_widen_mul_const(cx: &mut isel.Cx, ty: u32, res: u32, ol: usize, sh: VShape) -> bool {
+    let (matched, side, wi, _, src_w, val) = match_widen_mul_const(cx, ty, ol, sh);
+    if !matched { return false; }
+    let wop = cx.m.ins_op.as_slice()[wi as usize];
+    let wi_ol = cx.m.ins_opnd_lo.as_slice()[wi as usize] as usize;
+    let wi_st = cx.oty(wi_ol);
+    let (_, ss) = shape_of(cx, wi_st);
+    if side == 1 && cx.m.opnd_kind.as_slice()[ol] == model.O_VALUE && cx.m.opnd_id.as_slice()[ol] == cx.stack_val {
+        cx.take_handed_vec();
+        cx.op(isel.OP_DROP);
+    }
+    push_v128(cx, wi_ol, wi_st);
+    emit_v128_splat_u64(cx, src_w, val);
+    cx.op_fd(extmul_sub(src_w, wop == tk.IR_T_VEC_DOT_WIDEN_HI, ss.signed));
+    cx.store_result(res);
+    return true;
 }
 
 fn emit_v128_popcount(cx: &mut isel.Cx, sh: VShape) {
