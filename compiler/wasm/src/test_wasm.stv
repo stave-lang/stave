@@ -15,6 +15,7 @@ import ir.generated.ir_text_terminals as tk;
 import ir.load;
 import ir.model;
 import ir.read;
+import ir.wremove;
 import std.debug;
 import std.io;
 import std.mem;
@@ -112,13 +113,6 @@ fn body_fd_ops(wasm: &[u8], body_idx: usize) -> (vec.Vec<u32>, bool) {
     debug.assert(cp == bend, "exact decoded body end");
     debug.assert(bend <= ce, "body within code section");
     return (fds, saw_drop);
-}
-
-fn has_fd_sub(ops: &[u32], sub: u32) -> bool {
-    for i in 0..ops.len() {
-        if ops[i] == sub { return true; }
-    }
-    return false;
 }
 
 fn code_body_count(wasm: &[u8]) -> usize {
@@ -2128,17 +2122,17 @@ test fn simd128_reduce_tree_and_wide_vectors_no_scratch() {
     let (fd1, _) = body_fd_ops(w.as_slice(), 1);
     let (fd2, _) = body_fd_ops(w.as_slice(), 2);
     let (fd3, _) = body_fd_ops(w.as_slice(), 3);
-    debug.assert(has_fd_sub(fd0.as_slice(), simd.FD_I8X16_SHUFFLE), "red_f32 uses i8x16.shuffle");
-    debug.assert(has_fd_sub(fd0.as_slice(), simd.FD_F32X4_ADD), "red_f32 uses f32x4.add");
-    debug.assert(has_fd_sub(fd1.as_slice(), simd.FD_I16X8_EXTADD_PAIRWISE_I8X16_U), "u8x16 reduce_add_wrap uses extadd_pairwise");
-    debug.assert(has_fd_sub(fd1.as_slice(), simd.FD_I32X4_EXTADD_PAIRWISE_I16X8_U), "u16x8 reduce_add_wrap uses extadd_pairwise");
-    debug.assert(has_fd_sub(fd1.as_slice(), simd.FD_I64X2_EXTRACT), "u64x2 reduce uses i64x2.extract_lane");
-    debug.assert(has_fd_sub(fd2.as_slice(), simd.FD_F64X2_EXTRACT), "f64x2 reduce uses f64x2.extract_lane");
-    debug.assert(has_fd_sub(fd3.as_slice(), simd.FD_F32X4_ADD), "f32x8 reduce folds 16B halves with f32x4.add");
-    debug.assert(has_fd_sub(fd3.as_slice(), simd.FD_I8X16_ADD), "u8x32 reduce_add_wrap folds 16B halves with i8x16.add");
-    debug.assert(has_fd_sub(fd3.as_slice(), simd.FD_I16X8_EXTADD_PAIRWISE_I8X16_U), "u8x32 reduce_add_wrap finishes via extadd_pairwise");
-    debug.assert(has_fd_sub(fd3.as_slice(), simd.FD_F64X2_ADD) && has_fd_sub(fd3.as_slice(), simd.FD_F64X2_EXTRACT), "f64x4 reduce folds halves then extracts");
-    debug.assert(has_fd_sub(fd3.as_slice(), simd.FD_I64X2_LT_S) && has_fd_sub(fd3.as_slice(), simd.FD_V128_BITSELECT) && has_fd_sub(fd3.as_slice(), simd.FD_I64X2_EXTRACT), "u64x4 reduce_min folds unsigned halves then extracts");
+    debug.assert(wremove.contains_u32(fd0.as_slice(), simd.FD_I8X16_SHUFFLE), "red_f32 uses i8x16.shuffle");
+    debug.assert(wremove.contains_u32(fd0.as_slice(), simd.FD_F32X4_ADD), "red_f32 uses f32x4.add");
+    debug.assert(wremove.contains_u32(fd1.as_slice(), simd.FD_I16X8_EXTADD_PAIRWISE_I8X16_U), "u8x16 reduce_add_wrap uses extadd_pairwise");
+    debug.assert(wremove.contains_u32(fd1.as_slice(), simd.FD_I32X4_EXTADD_PAIRWISE_I16X8_U), "u16x8 reduce_add_wrap uses extadd_pairwise");
+    debug.assert(wremove.contains_u32(fd1.as_slice(), simd.FD_I64X2_EXTRACT), "u64x2 reduce uses i64x2.extract_lane");
+    debug.assert(wremove.contains_u32(fd2.as_slice(), simd.FD_F64X2_EXTRACT), "f64x2 reduce uses f64x2.extract_lane");
+    debug.assert(wremove.contains_u32(fd3.as_slice(), simd.FD_F32X4_ADD), "f32x8 reduce folds 16B halves with f32x4.add");
+    debug.assert(wremove.contains_u32(fd3.as_slice(), simd.FD_I8X16_ADD), "u8x32 reduce_add_wrap folds 16B halves with i8x16.add");
+    debug.assert(wremove.contains_u32(fd3.as_slice(), simd.FD_I16X8_EXTADD_PAIRWISE_I8X16_U), "u8x32 reduce_add_wrap finishes via extadd_pairwise");
+    debug.assert(wremove.contains_u32(fd3.as_slice(), simd.FD_F64X2_ADD) && wremove.contains_u32(fd3.as_slice(), simd.FD_F64X2_EXTRACT), "f64x4 reduce folds halves then extracts");
+    debug.assert(wremove.contains_u32(fd3.as_slice(), simd.FD_I64X2_LT_S) && wremove.contains_u32(fd3.as_slice(), simd.FD_V128_BITSELECT) && wremove.contains_u32(fd3.as_slice(), simd.FD_I64X2_EXTRACT), "u64x4 reduce_min folds unsigned halves then extracts");
 
     let w0 = emit_ir_target(&lines, false, 7);
     assert_valid_local_indices(w0.as_slice());
@@ -2256,13 +2250,22 @@ test fn simd128_extmul_popcnt_rot_checked_and_mulhi_divconst_sat() {
         "  %20 = vec.reduce_add_wrap t2 %19",
         "  ret %20",
         "}",
+        "fn @7 app.widen_extmul_drop(t1) -> t3 symbol \"widen_extmul_drop\" {",
+        "b0(%0: t1):",
+        "  %1 = vec.widen_hi t3 %0",
+        "  %2 = vec.splat t3 22553",
+        "  %3 = vec.mul.wrap t3 %2 %1",
+        "  %4 = vec.xor t3 %3 %2",
+        "  %5 = vec.add.wrap t3 %3 %4",
+        "  ret %5",
+        "}",
     ];
     let src = ir_bytes(&lines);
     let mut ld = read.read(src.as_slice());
     debug.assert(ld.ok(), "w1 test IR loads");
     ld.m.target = 8;
     let l = layout.Layouts.compute(&ld.m);
-    for f in [0usize, 1usize, 2usize, 3usize, 5usize] {
+    for f in [0usize, 1usize, 2usize, 3usize, 5usize, 7usize] {
         let bd = blocks.body(&ld.m, f);
         let ord = blocks.order(&ld.m, f);
         debug.assert(!simd.fn_needs_vec_scratch(&ld.m, &l, f, &bd, ord.as_slice()), "w1 16B ops omit vec_scratch");
@@ -2270,29 +2273,30 @@ test fn simd128_extmul_popcnt_rot_checked_and_mulhi_divconst_sat() {
     let w = emit_ir_target(&lines, false, 8);
     assert_valid_local_indices(w.as_slice());
     assert_v128_store_values_are_v128(w.as_slice());
-    let (fd0, drop0) = body_fd_ops(w.as_slice(), 0);
+    let (fd0, _) = body_fd_ops(w.as_slice(), 0);
     let (fd1, _) = body_fd_ops(w.as_slice(), 1);
     let (fd2, _) = body_fd_ops(w.as_slice(), 2);
     let (fd3, _) = body_fd_ops(w.as_slice(), 3);
     let (fd4, _) = body_fd_ops(w.as_slice(), 4);
     let (fd5, _) = body_fd_ops(w.as_slice(), 5);
-    debug.assert(has_fd_sub(fd0.as_slice(), simd.FD_I32X4_EXTMUL_HIGH_I16X8_S), "widen_hi *% const uses extmul_high_i16x8_s");
-    debug.assert(has_fd_sub(fd0.as_slice(), simd.FD_I32X4_EXTMUL_LOW_I16X8_S), "widen_lo *% const uses extmul_low_i16x8_s");
-    debug.assert(drop0, "side == 1 handed const splat drops handed stack_val");
-    debug.assert(has_fd_sub(fd1.as_slice(), simd.FD_I8X16_POPCNT), "popcount uses i8x16.popcnt");
-    debug.assert(has_fd_sub(fd1.as_slice(), simd.FD_I16X8_EXTADD_PAIRWISE_I8X16_U), "popcount uses extadd_pairwise_i8x16_u");
-    debug.assert(has_fd_sub(fd1.as_slice(), simd.FD_I32X4_EXTADD_PAIRWISE_I16X8_U), "popcount uses extadd_pairwise_i16x8_u");
-    debug.assert(has_fd_sub(fd1.as_slice(), simd.FD_I64X2_SHR_U) && has_fd_sub(fd1.as_slice(), simd.FD_I64X2_ADD), "u64x2 popcount folds 32-bit counts");
-    debug.assert(has_fd_sub(fd2.as_slice(), simd.FD_I32X4_BITMASK), "signed checked_add uses i32x4.bitmask");
-    debug.assert(has_fd_sub(fd3.as_slice(), simd.FD_I64X2_LT_S) && has_fd_sub(fd3.as_slice(), simd.FD_V128_ANY_TRUE), "u64x2 checked_sub uses i64x2.lt_s and any_true");
-    debug.assert(has_fd_sub(fd4.as_slice(), simd.FD_I32X4_SHL) && has_fd_sub(fd4.as_slice(), simd.FD_I32X4_SHR_U) && has_fd_sub(fd4.as_slice(), simd.FD_V128_OR), "const rotl/rotr uses shl/shr_u/or");
-    debug.assert(has_fd_sub(fd5.as_slice(), simd.FD_I16X8_EXTMUL_LOW_I8X16_U), "u8x16 mul_hi/mul_sat uses extmul_low_i8x16_u");
-    debug.assert(has_fd_sub(fd5.as_slice(), simd.FD_I64X2_EXTMUL_LOW_I32X4_S), "i32x4 mul_hi/mul_sat uses extmul_low_i32x4_s");
-    debug.assert(has_fd_sub(fd5.as_slice(), simd.FD_I32X4_EQ) && has_fd_sub(fd5.as_slice(), simd.FD_V128_ANY_TRUE), "div_const(-1) checks MIN via i32x4.eq and any_true");
-    debug.assert(has_fd_sub(fd5.as_slice(), simd.FD_I16X8_MIN_U) && has_fd_sub(fd5.as_slice(), simd.FD_I8X16_NARROW_I16X8_U), "u8x16 mul_sat clamps with min_u before narrow_u");
-    debug.assert(has_fd_sub(fd5.as_slice(), simd.FD_V128_BITSELECT), "sat add/sub 32/64 uses bitselect");
-    debug.assert(has_fd_sub(fd5.as_slice(), simd.FD_I32X4_LT_U) && has_fd_sub(fd5.as_slice(), simd.FD_I64X2_LT_S), "u32x4 and u64x2 sat add use unsigned/sign-flipped compares");
-    debug.assert(has_fd_sub(fd5.as_slice(), simd.FD_I8X16_SHUFFLE), "mul_hi / i32 mul_sat uses i8x16.shuffle");
+    let (fd7, drop7) = body_fd_ops(w.as_slice(), 7);
+    debug.assert(wremove.contains_u32(fd0.as_slice(), simd.FD_I32X4_EXTMUL_HIGH_I16X8_S), "widen_hi *% const uses extmul_high_i16x8_s");
+    debug.assert(wremove.contains_u32(fd0.as_slice(), simd.FD_I32X4_EXTMUL_LOW_I16X8_S), "widen_lo *% const uses extmul_low_i16x8_s");
+    debug.assert(wremove.contains_u32(fd7.as_slice(), simd.FD_I32X4_EXTMUL_HIGH_I16X8_S) && drop7, "side == 1 handed const splat drops handed stack_val");
+    debug.assert(wremove.contains_u32(fd1.as_slice(), simd.FD_I8X16_POPCNT), "popcount uses i8x16.popcnt");
+    debug.assert(wremove.contains_u32(fd1.as_slice(), simd.FD_I16X8_EXTADD_PAIRWISE_I8X16_U), "popcount uses extadd_pairwise_i8x16_u");
+    debug.assert(wremove.contains_u32(fd1.as_slice(), simd.FD_I32X4_EXTADD_PAIRWISE_I16X8_U), "popcount uses extadd_pairwise_i16x8_u");
+    debug.assert(wremove.contains_u32(fd1.as_slice(), simd.FD_I64X2_SHR_U) && wremove.contains_u32(fd1.as_slice(), simd.FD_I64X2_ADD), "u64x2 popcount folds 32-bit counts");
+    debug.assert(wremove.contains_u32(fd2.as_slice(), simd.FD_I32X4_BITMASK), "signed checked_add uses i32x4.bitmask");
+    debug.assert(wremove.contains_u32(fd3.as_slice(), simd.FD_I64X2_LT_S) && wremove.contains_u32(fd3.as_slice(), simd.FD_V128_ANY_TRUE), "u64x2 checked_sub uses i64x2.lt_s and any_true");
+    debug.assert(wremove.contains_u32(fd4.as_slice(), simd.FD_I32X4_SHL) && wremove.contains_u32(fd4.as_slice(), simd.FD_I32X4_SHR_U) && wremove.contains_u32(fd4.as_slice(), simd.FD_V128_OR), "const rotl/rotr uses shl/shr_u/or");
+    debug.assert(wremove.contains_u32(fd5.as_slice(), simd.FD_I16X8_EXTMUL_LOW_I8X16_U), "u8x16 mul_hi/mul_sat uses extmul_low_i8x16_u");
+    debug.assert(wremove.contains_u32(fd5.as_slice(), simd.FD_I64X2_EXTMUL_LOW_I32X4_S), "i32x4 mul_hi/mul_sat uses extmul_low_i32x4_s");
+    debug.assert(wremove.contains_u32(fd5.as_slice(), simd.FD_I32X4_EQ) && wremove.contains_u32(fd5.as_slice(), simd.FD_V128_ANY_TRUE), "div_const(-1) checks MIN via i32x4.eq and any_true");
+    debug.assert(wremove.contains_u32(fd5.as_slice(), simd.FD_I16X8_MIN_U) && wremove.contains_u32(fd5.as_slice(), simd.FD_I8X16_NARROW_I16X8_U), "u8x16 mul_sat clamps with min_u before narrow_u");
+    debug.assert(wremove.contains_u32(fd5.as_slice(), simd.FD_V128_BITSELECT), "sat add/sub 32/64 uses bitselect");
+    debug.assert(wremove.contains_u32(fd5.as_slice(), simd.FD_I32X4_LT_U) && wremove.contains_u32(fd5.as_slice(), simd.FD_I64X2_LT_S), "u32x4 and u64x2 sat add use unsigned/sign-flipped compares");
+    debug.assert(wremove.contains_u32(fd5.as_slice(), simd.FD_I8X16_SHUFFLE), "mul_hi / i32 mul_sat uses i8x16.shuffle");
 
     let w0 = emit_ir_target(&lines, false, 7);
     assert_valid_local_indices(w0.as_slice());
