@@ -97,7 +97,7 @@ def konst (consts : List Const) (o : Opnd) : Option W128 :=
 def reachStep (acc : (Nat → Bool) × List Nat) (v : Nat) : (Nat → Bool) × List Nat :=
   if acc.1 v then acc else (upd acc.1 v true, v :: acc.2)
 
-/-- The worklist of `new_cx` (lines 226-250). A target out of range rejects. -/
+/-- The worklist of `new_cx` (lines 226-251). A target out of range rejects. -/
 def reachWl (succ : Nat → List Nat) (nb : Nat) : Nat → List Nat → (Nat → Bool) → E (Nat → Bool)
   | _, [], r => .ok r
   | 0, _ :: _, _ => .error RJ_CFG
@@ -113,7 +113,7 @@ def inEdges (bs : List Block) (reach : Nat → Bool) (v : Nat) : List (Nat × Bo
   (List.range bs.length).flatMap (fun u =>
     if reach u then (((blockAt bs u).term.succsThen).filter (·.1 == v)).map (fun p => (u, p.2)) else [])
 
-/-- The DFS of `new_cx` (lines 262-283) over the child lists of the `dom` forest. `seen` lists
+/-- The DFS of `new_cx` (lines 263-283) over the child lists of the `dom` forest. `seen` lists
 the visited blocks; the test `d ∈ seen` never holds on a forest and bounds the walk. -/
 structure Dfs where
   clock : Nat
@@ -772,7 +772,7 @@ namespace Cx
 
 variable (cx : Cx)
 
-/-- The edge loop of `proves` (lines 693-710): multipliers, the weighted sum, each edge. -/
+/-- The edge loop of `proves` (lines 692-710): multipliers, the weighted sum, each edge. -/
 def provesLoop (w : FnWitness) (blk inst : Nat) : List Nat → W128 → List CTerm → E (W128 × List CTerm)
   | [], sum, ts => .ok (sum, ts)
   | ei :: rest, sum, ts =>
