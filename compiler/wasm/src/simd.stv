@@ -325,6 +325,17 @@ fn is_native_v128_no_scratch(m: &model.Module, l: &layout.Layouts, i: usize, vlo
     if op == tk.IR_T_VEC_DOT_REDUCE_ADD || op == tk.IR_T_VEC_DOT_REDUCE_ADD_ORDERED || op == tk.IR_T_VEC_DOT_REDUCE_ADD_WRAP || op == tk.IR_T_VEC_DOT_REDUCE_MIN || op == tk.IR_T_VEC_DOT_REDUCE_MAX || op == tk.IR_T_VEC_DOT_REDUCE_AND || op == tk.IR_T_VEC_DOT_REDUCE_OR {
         return true;
     }
+    if op == tk.IR_T_VEC_DOT_WIDEN_LO || op == tk.IR_T_VEC_DOT_WIDEN_HI {
+        let st = oty_in(m, vlo, ol);
+        if st == NONE { return false; }
+        let (sok, _, slc, _) = vtypes.vec_shape(m, st);
+        let (dok, _, dlc, _) = vtypes.vec_shape(m, ty);
+        if !sok || !dok { return false; }
+        let shalf = slc.k == vtypes.K_FLOAT && (slc.fmt == vtypes.F16 || slc.fmt == vtypes.BF16);
+        let dhalf = dlc.k == vtypes.K_FLOAT && (dlc.fmt == vtypes.F16 || dlc.fmt == vtypes.BF16);
+        if shalf || dhalf { return false; }
+        return slc.k == dlc.k;
+    }
     if op == tk.IR_T_VEC_DOT_SHL || op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP {
         let is_val = m.opnd_kind.as_slice()[ol + 1] == model.O_VALUE;
         let at = if is_val then m.val_ty.as_slice()[vlo + (m.opnd_id.as_slice()[ol + 1] as usize)] else NONE;
@@ -3028,7 +3039,7 @@ fn emit_vec_checked(cx: &mut isel.Cx, op: u16, rt: u32, res: u32, ol: usize) {
                 cx.local_get(sa);
                 cx.local_get(sb);
                 cx.op(if kind == 0 then isel.OP_I64_ADD else isel.OP_I64_SUB);
-                cx.local_tee(sr);
+                cx.local_set(sr);
                 if sh.signed {
                     cx.local_get(sa);
                     if kind == 0 {
@@ -3049,9 +3060,9 @@ fn emit_vec_checked(cx: &mut isel.Cx, op: u16, rt: u32, res: u32, ol: usize) {
                     cx.op(isel.OP_I64_LT_S);
                 } else {
                     if kind == 0 {
+                        cx.local_get(sr);
                         cx.local_get(sa);
                     } else {
-                        cx.op(isel.OP_DROP);
                         cx.local_get(sa);
                         cx.local_get(sb);
                     }
