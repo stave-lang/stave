@@ -1,0 +1,16 @@
+//~ ARGS --suggest
+// E1411 in a library: a `pub` fn, or one taking a fn value, may be on a cycle a caller outside
+// the library closes (`rec fn step(x) { return walk.apply(step, x); }`), so its `rec` stays and
+// the warning has no fix (case `lib`). A private fn without a fn value keeps the exact fix.
+pub rec fn apply(f: fn(u32) -> u32, x: u32) -> u32 { //~ WARNING E1411
+    if x == 0u32 { return 0u32; }
+    return f(x);
+}
+
+pub rec fn twice(x: u32) -> u32 { //~ WARNING E1411
+    return inner(x) +% x;
+}
+
+rec fn inner(x: u32) -> u32 { //~ WARNING E1411
+    return x;
+}

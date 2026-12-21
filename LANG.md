@@ -400,7 +400,7 @@ fn double_all(xs: &mut [u64]) {
 
 - Package: `stave.toml` (`name` required, `kind = "bin" | "lib"`, `version`, path-only `[dependencies]`, per-target `[target.<name>.dependencies]` merged over them, no `cfg`; contracts/cli.md) plus `src/main.stv` or `src/lib.stv`. Bad manifest, or a package or dependency named like a built-in package (`std`), = E1002.
 - `stave check` (fast, no codegen), `stave build [--release] [--target x86_64-linux-v3|wasm32+simd128]`, `stave run`, `stave test [--filter S [--exact]] [--runner CMD] [--input N]`, `stave effects` (each fn's effects), `stave fmt [--check]` (the one layout), `stave explain E0601`, `stave fix [--dry-run]` (applies `exact` fixes, re-checks). Planned (contracts/cli.md): `stave unsafe-report`, `stave lowering --target T [--op OP]` (the lowering table), `stave grammar --format lark|gbnf|ebnf` (constrained decoding), `stave caps-report` (OS capabilities each package reaches).
-- `--diagnostics json` emits one JSON diagnostic per line, each with a fix and its `applicability` (`exact`, `maybe`, `placeholder`). Exit codes: 0 ok, 1 diagnostics, 2 usage, 3 compiler bug.
+- `--diagnostics json` emits one JSON diagnostic per line, each with a fix, its `applicability` (`exact`, `maybe`, `placeholder`), and, when stated, `preserves` (the runs it keeps: `all`, `non-trapping`, `none`). `stave check --suggest[=SEL]` adds suggestions (severity `suggestion`, E15xx): edits a proved fact allows (contracts/suggestions.md); `stave fix --suggest` applies the exact ones. Exit codes: 0 ok, 1 diagnostics, 2 usage, 3 compiler bug.
 - The default target is the baseline (v2 / neon), never auto-upgraded.
 - No warnings in v1 for unused imports, variables, `mut`, or private fns. Lint: E1411 (§2 `rec`).
 

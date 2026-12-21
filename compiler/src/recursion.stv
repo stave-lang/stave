@@ -581,16 +581,25 @@ fn lone_recs(d: &mut diag.Diags, g: &callgraph.Graph, cx: &Cx, nms: &Names, skip
             continue;
         }
         let (f, s, z) = decls.span(ds, nms.md, nms.lx, nms.set, nms.t, dd);
-        d.begin(1411, "");
+        let lib = api_rec(ds, nms.md, nms.t, dd);
+        d.begin(1411, if lib then "lib" else "");
         d.arg("name", buf.as_slice());
         // a generic fn keeps its marker: an instance the program does not make yet may recurse
-        if g.args(v).len() == 0 {
+        if g.args(v).len() == 0 && !lib {
             let (cf, cs, cz) = fix_spans.rec_cut(nms.lx, nms.set, nms.t, ds, nms.md, dd);
             if cz > 0 { d.role("cut", cf, cs, cz); }
         }
         d.end(f, s, z);
     }
     return short;
+}
+
+// Whether `rec fn` decl d is one a library's callers may recurse through (E1411 case `lib`, no
+// fix): in a library package, `pub` or taking a fn value, so a cycle may close outside it.
+fn api_rec(ds: &decls.Decls, md: &modules.Modules, t: &lex.Tokens, d: u32) -> bool {
+    let pk = md.mod_pkg.as_slice()[ds.module.as_slice()[d as usize] as usize] as usize;
+    if pk >= md.pkg_lib.len() || !md.pkg_lib.as_slice()[pk] { return false; }
+    return ds.flags.as_slice()[d as usize] & decls.F_PUB != 0 || fix_spans.takes_fn_value(t, ds, md, d);
 }
 
 // Whether stage0 reports E1402 or E1409 for the component holding cycle members ms, whatever

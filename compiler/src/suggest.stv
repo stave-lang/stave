@@ -15,9 +15,11 @@ import intern;
 import lex;
 import modules;
 import recursion;
+import resolve;
 import sigs;
 import source;
 import text;
+import generated.terminals;
 import prims.col;
 import prims.search;
 import std.idx;
@@ -112,9 +114,49 @@ fn promisable(ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, d: us
     return pk < fl.pkg_root.len() && fl.pkg_root.as_slice()[pk] && !fl.pkg_builtin.as_slice()[pk];
 }
 
-// E1508: a fn none of whose nodes has `alloc` or `trap`. A fn with an instance of type arguments
-// (a generic fn, a method of a generic impl) or a device-only node is skipped; a fn specialized on
-// fn values is the union of its nodes.
+// Per decl: whether a path names it other than as the callee of a call (`f(..)`, `f::<T>(..)`),
+// anywhere in the program (a `test fn` and a body no call reaches included): a fn value, whose
+// type a clause would change, and with it every type inferred from it.
+fn valued(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, t: &lex.Tokens) -> vec.Vec<bool> {
+    let mut out = col.filled(ds.decls(), false);
+    let uses = &sg.cx.uses;
+    let kinds = t.kind.as_slice();
+    for u in 0..uses.tag.len() {
+        let dd = uses.target.as_slice()[u];
+        if uses.tag.as_slice()[u] != resolve.TAG_DECL || dd == NONE || (dd as usize) >= ds.decls() || out.as_slice()[dd as usize] { continue; }
+        let key = uses.key.as_slice()[u];
+        let it = (key >> 32) as% usize;
+        let row = tree.item_node.as_slice()[it] as usize + (key & 0xffff_ffff) as% usize;
+        let (lo, hi) = (tree.tok.as_slice()[row] as usize, tree.tok_end.as_slice()[row] as usize);
+        let g = lo + search.lower_bound(&t.start.as_slice()[lo..hi], uses.off.as_slice()[u]);
+        let mut call = false;
+        if g < hi && t.start.as_slice()[g] == uses.off.as_slice()[u] && g + 1 < kinds.len() {
+            if kinds[g + 1] == terminals.T_L_PAREN {
+                call = true;
+            } else if kinds[g + 1] == terminals.T_COLON_COLON && g + 2 < kinds.len() && kinds[g + 2] == terminals.T_LT {
+                let (e, split) = resolve.angle_end(kinds, g + 2);
+                call = !split && e < kinds.len() && kinds[e] == terminals.T_L_PAREN;
+            }
+        }
+        if !call { out.as_mut_slice()[dd as usize] = true; }
+    }
+    return out;
+}
+
+// Whether decl d is the program's entry: `main` in its package's root module.
+fn is_main(ds: &decls.Decls, md: &modules.Modules, set: &source.SourceSet, t: &lex.Tokens, lx: &lex.Lexer, d: u32) -> bool {
+    let m = ds.module.as_slice()[d as usize];
+    let pk = md.mod_pkg.as_slice()[m as usize] as usize;
+    if ds.kind.as_slice()[d as usize] != decls.DK_FN || md.pkg_root_mod.as_slice()[pk] != m { return false; }
+    let (f, s, z) = modules.tok_span(lx, set, t, decls.name_tok(ds, md, t, d));
+    return text.eq_str(&set.file(f as usize)[s as usize..(s + z) as usize], "main");
+}
+
+// E1508: a fn none of whose nodes has `alloc` or `trap`. Skipped: a fn with an instance of type
+// arguments (a generic fn, a method of a generic impl) or a device-only node; one with a fn-typed
+// parameter (specialized per fn value, and not checked before it has an instance); one named as a
+// value anywhere (`valued`); the entry `main`. A return type that is a bare fn type is
+// parenthesized (cases `fn-ret`, `lib-fn-ret`).
 fn promises(d: &mut diag.Diags, cg: &callgraph.Graph, sets: &effects.EffectSets, sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast) {
     if !sets.trap_from_ir { return; }
     let nd = ds.decls();
@@ -134,17 +176,28 @@ fn promises(d: &mut diag.Diags, cg: &callgraph.Graph, sets: &effects.EffectSets,
         let had = fx.as_slice()[dd as usize];
         fx.as_mut_slice()[dd as usize] = had | sets.set.as_slice()[i];
     }
+    let vals = valued(sg, ds, tree, t);
     let mut name = vec.Vec::<u8>.new();
     for dd in 0..nd {
-        if seen.as_slice()[dd] != 1 || fx.as_slice()[dd] & (effects.E_ALLOC | effects.E_TRAP) != 0 || !promisable(ds, fl, md, dd) { continue; }
-        let at = fix_spans.without_point(ds, tree, dd as% u32);
+        if seen.as_slice()[dd] != 1 || fx.as_slice()[dd] & (effects.E_ALLOC | effects.E_TRAP) != 0 || !promisable(ds, fl, md, dd) || vals.as_slice()[dd] { continue; }
+        let x = dd as% u32;
+        if fix_spans.takes_fn_value(t, ds, md, x) || is_main(ds, md, set, t, lx, x) { continue; }
+        let at = fix_spans.without_point(ds, tree, x);
         name.clear();
-        if at == NONE || !recursion.fn_path(&mut name, sg, ds, md, nm, dd as% u32) { continue; }
-        let (f, s, z) = decls.span(ds, md, lx, set, t, dd as% u32);
+        if at == NONE || !recursion.fn_path(&mut name, sg, ds, md, nm, x) { continue; }
+        let ret = fix_spans.ret_fn_type(t, ds, md, x, at);
+        if ret == fix_spans.RET_SKIP { continue; }
+        let (f, s, z) = decls.span(ds, md, lx, set, t, x);
         let (cf, cs, cz) = fix_spans.after(lx, set, t, at);
         let pk = md.mod_pkg.as_slice()[ds.module.as_slice()[dd] as usize] as usize;
-        d.begin(1508, if fl.pkg_lib.as_slice()[pk] then "lib" else "");
+        let lib = fl.pkg_lib.as_slice()[pk];
+        let case = if ret == fix_spans.RET_PLAIN then (if lib then "lib" else "") else (if lib then "lib-fn-ret" else "fn-ret");
+        d.begin(1508, case);
         d.arg("fn", name.as_slice());
+        if ret != fix_spans.RET_PLAIN {
+            let (of, os, oz) = fix_spans.before(lx, set, t, ret);
+            d.role("open", of, os, oz);
+        }
         d.role("clause", cf, cs, cz);
         d.end(f, s, z);
     }

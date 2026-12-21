@@ -1,0 +1,65 @@
+//~ CHECK-ONLY
+//~ ARGS --suggest=promises
+// E1508 is not suggested for a fn a path names as a value: the clause would change the fn's type,
+// and with it the type inferred for the value and every place it flows. Each of `bound`, `put`,
+// `listed`, `chosen`, `matched`, `passed`, and `tested` is named once other than as a callee;
+// `called` is only called, so it may promise. Neither is the entry `main`.
+import std.vec;
+
+pub fn bound(a: u32) -> u32 {
+    return a;
+}
+
+pub fn put(a: u32) -> u32 {
+    return a +% 1u32;
+}
+
+pub fn listed(a: u32) -> u32 {
+    return a +% 2u32;
+}
+
+pub fn chosen(a: u32) -> u32 {
+    return a +% 3u32;
+}
+
+pub fn matched(a: u32) -> u32 {
+    return a +% 4u32;
+}
+
+pub fn passed(a: u32) -> u32 {
+    return a +% 5u32;
+}
+
+pub fn tested(a: u32) -> u32 {
+    return a +% 6u32;
+}
+
+pub fn called(a: u32) -> u32 without(alloc, trap) { //~ SUGGEST E1508
+    return a +% 7u32;
+}
+
+fn grow(a: u32) -> u32 {
+    let mut v = vec.Vec::<u32>.new();
+    v.push(a);
+    return v.len() as% u32;
+}
+
+fn take(f: fn(u32) -> u32, a: u32) -> u32 {
+    return f(a);
+}
+
+test fn picks() {
+    let mut f = tested;
+    f = grow;
+    let _ = f(1u32);
+}
+
+pub fn main() -> i32 {
+    let mut f = bound;
+    f = put;
+    let fs = [listed, grow];
+    let g = if called(1u32) == 8u32 then chosen else grow;
+    let h = match f(1u32) { 0 => matched, _ => grow };
+    let r = f(1u32) +% fs[1](2u32) +% g(3u32) +% h(4u32) +% take(passed, 5u32);
+    return r as% i32;
+}

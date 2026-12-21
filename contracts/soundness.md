@@ -591,16 +591,24 @@ rules above, never of an optimization level. E1508 (`without(alloc, trap)` on a 
 effect set on the whole-program graph has neither effect ("Effects and `without(..)`" above).
 E0216 (cut a `requires` conjunct): the clauses before it imply it, so its check was proved and
 removed ("Removed checks" above). E1411 (cut `rec`): the fn is on no call cycle of any instance
-the program makes, and it is not generic. **Guarantees.** The edited program checks, lowers to
-the same code, and every run has the same output, exit status, and traps: a deny clause only adds
-a check that the same sets pass and changes no lowering; a removed check is no instruction to
-remove; a `rec` marker on no cycle changes no edge, effect, or stack bound. A fn type only gains
-a deny set, which converts to every type the old one did. `stave fix` checks the edited program
-and stops (exit 3) if a round makes an error in a program that had none. **What would break
+the program makes, it is not generic, and no caller outside the program can reach it (not a
+library's `pub` fn, nor one taking a fn value). **Guarantees.** The edited program checks, lowers
+to the same instructions, and every run has the same output, exit status, and trap kind; only
+the source text and positions a trap or contract-failure message prints may change (the edit
+moves the bytes after it, and a cut conjunct leaves the `requires(..)` text). A deny clause only
+adds a check that the same sets pass and changes no lowering; a removed check is no instruction
+to remove; a `rec` marker on no cycle changes no edge, effect, or stack bound. A deny clause also
+changes the fn's type. E1508 is not reported for a fn whose type the program observes: one a
+path names other than as the callee of a call (the value's inferred type, and every type that
+flows from it, would change), or one with a fn-typed parameter (specialized per fn value, so a
+value without an instance yet is unchecked). A direct call reads only the callee's effects, which
+stay the same. `stave fix` checks the edited program after each round and stops (exit 3) if the
+round adds an error (code, file, and span) the program did not have before. **What would break
 it.** A trigger read from an opt-level fact or from one instance of a generic fn; an effect set
 computed on a partial graph (a refusal or a reported recursion, both of which give no
 suggestion); a `requires` whose own operands trap, so cutting it would move a trap (E0216 is not
-reported then); a new rule under which a deny clause changes lowering.
+reported then); a use of a fn's type that is not a path to it (a rule that infers from a callee's
+signature); a new rule under which a deny clause changes lowering.
 
 ## Contract purity: a clause changes nothing the program can observe
 

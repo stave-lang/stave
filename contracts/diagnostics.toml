@@ -17,7 +17,8 @@
 #
 # Entry format, one [[diag]] table per code, sorted by code:
 #   code      "E0000"                               required
-#   severity  "error" | "warning" | "suggestion"    required. A suggestion (E15xx) is printed only
+#   severity  "error" | "warning" | "suggestion"    required. "suggestion" is exactly area
+#             "suggest" (E15xx). A suggestion is printed only
 #             by `stave check --suggest` and applied only by `stave fix --suggest`; it never
 #             changes an exit status (suggestions.md)
 #   area      range name of diagnostic-codes.md: "lex-parse" "resolve" "types" "patterns" "kinds"
@@ -56,8 +57,10 @@
 #             whose edit roles the compiler does not supply carries no edits and is "placeholder".
 #             An edit at a role may be an insertion: the compiler supplies a span of length 0.
 #             preserves (optional; required for a suggestion): the runs the applied edits keep
-#             unchanged: "all" (every run), "non-trapping" (every run that does not trap; one
-#             that traps still traps), "none" (advisory: behavior or API may change)
+#             unchanged: "all" (every run: the same output, exit status, and trap kind; only the
+#             source text and positions a trap or contract-failure message prints may change),
+#             "non-trapping" (every run that does not trap; one that traps still traps),
+#             "none" (advisory: behavior or API may change)
 #   Codes whose rule ends "(planned)" are registered before the compiler emits them.
 #   help      optional template: one advisory line, a fix hint or the signature the program has
 #             to match. It prints only when the compiler supplies every hole it names. No dump
@@ -2838,17 +2841,20 @@ fix = { description = "nest the type less deeply" }
 code = "E1411"
 severity = "warning"
 area = "effects"
-rule = "a `rec fn` none of whose instances is on a call cycle (not reported when the call graph is truncated, nor for a generic never instantiated): the marker names nothing, and the stack bound ignores it; the exact fix cuts `rec` and the blanks after it (role `cut`), except in a generic fn"
+rule = "a `rec fn` none of whose instances is on a call cycle (not reported when the call graph is truncated, nor for a generic never instantiated): the marker names nothing, and the stack bound ignores it; the exact fix cuts `rec` and the blanks after it (role `cut`), except in a generic fn; case `lib`: a fn of a library package that is `pub` or takes a fn value, which a caller outside the library may recurse through: no fix"
 holes = { name = "path" }
 message = "`rec fn {name}` is on no call cycle"
 labels = [{ at = "primary", text = "no instance of this fn recurses" }]
 fix = { description = "remove `rec`: the fn is not recursive", applicability = "exact", preserves = "all", edits = [{ at = "cut", replacement = "" }] }
 
+[diag.cases.lib]
+fix = { description = "keep `rec` while a caller outside the library may recurse through `{name}`" }
+
 [[diag]]
 code = "E1508"
 severity = "suggestion"
 area = "suggest"
-rule = "a non-generic `pub` fn of the root package (not `std` or `runtime`) with no `needs` or `without` clause whose effect set has neither `alloc` nor `trap`: promise it with `without(alloc, trap)` (`--suggest=promises`); case `lib`: the root package is a library, so the promise is advisory (it fixes its API)"
+rule = "a non-generic `pub` fn of the root package (not `std` or `runtime`, not the entry `main`) with no `needs` or `without` clause, no fn-typed parameter, and no use as a fn value anywhere, whose effect set has neither `alloc` nor `trap`: promise it with `without(alloc, trap)` (`--suggest=promises`); cases `fn-ret`, `lib-fn-ret`: the return type is a bare fn type, which the edit parenthesizes (role `open`); cases `lib`, `lib-fn-ret`: the root package is a library, so the promise is advisory (it fixes its API)"
 holes = { fn = "path" }
 message = "`{fn}` neither allocates nor traps: promise it with `without(alloc, trap)`"
 labels = [{ at = "primary", text = "no `alloc` or `trap` on any path" }]
@@ -2856,3 +2862,9 @@ fix = { description = "add `without(alloc, trap)`", applicability = "exact", pre
 
 [diag.cases.lib]
 fix = { description = "add `without(alloc, trap)` if the library promises it to every caller", applicability = "maybe", preserves = "none", edits = [{ at = "clause", replacement = " without(alloc, trap)" }] }
+
+[diag.cases.fn-ret]
+fix = { description = "add `without(alloc, trap)` after the parenthesized return type", applicability = "exact", preserves = "all", edits = [{ at = "open", replacement = "(" }, { at = "clause", replacement = ") without(alloc, trap)" }] }
+
+[diag.cases.lib-fn-ret]
+fix = { description = "add `without(alloc, trap)` after the parenthesized return type if the library promises it to every caller", applicability = "maybe", preserves = "none", edits = [{ at = "open", replacement = "(" }, { at = "clause", replacement = ") without(alloc, trap)" }] }
