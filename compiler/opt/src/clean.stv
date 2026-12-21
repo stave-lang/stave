@@ -1063,10 +1063,12 @@ impl Body {
     }
 
     // C3b on arm x of a `cbr` (argument rows as acc_at): its instructions in order, each
-    // accumulating (acc[j] = the instruction at position j) or else moved (removable, no audited
-    // access, no intrinsic; their weights summed); (qualifies, weight, holds an accumulating op).
-    fn arm_plan(&self, m: &model.Module, cl: &Classes, uses: &[u32], x: usize, alo: usize, olo: usize, pn: usize, acc: &mut vec.Vec<u32>) -> (bool, u64, bool) {
+    // accumulating (acc[j] = the instruction at position j; ord lists those j in the arm's
+    // order) or else moved (removable, no audited access, no intrinsic; their weights summed);
+    // (qualifies, weight, holds an accumulating op).
+    fn arm_plan(&self, m: &model.Module, cl: &Classes, uses: &[u32], x: usize, alo: usize, olo: usize, pn: usize, acc: &mut vec.Vec<u32>, ord: &mut vec.Vec<u32>) -> (bool, u64, bool) {
         acc.clear();
+        ord.clear();
         for _ in 0..pn {
             acc.push(NONE);
         }
@@ -1079,6 +1081,7 @@ impl Body {
             let at = self.acc_at(m, uses, i, alo, olo, pn);
             if at != NONE && acc.as_slice()[at as usize] == NONE {
                 acc.as_mut_slice()[at as usize] = i as% u32;
+                ord.push(at);
                 any = true;
                 continue;
             }
@@ -1116,9 +1119,10 @@ impl Body {
     // both edges, directly or through an arm (arm_shape) whose instructions arm_plan moves, at
     // most IF_ARM weight per arm and IF_SELECT selects: h takes the arms' instructions (T's, then
     // F's), then per param j of J whose two arguments a (T's edge) and b (F's edge) differ, in
-    // order, `select c a b`, or for an accumulating op `r = op x y` of T's arm with b = x,
-    // `s = select c y e` and then that op on (x, s) (F's arm: `select c e y`); h ends `br J` with
-    // those results and the equal arguments. The arms go.
+    // order, `select c a b`, or where T's arm accumulates, T's next accumulating op in the arm's
+    // order, `r = op x y` with x the F edge's argument at r's position: `s = select c y e` and
+    // then that op on (x, s) (F's arm: `select c e y`); h ends `br J` with those results and the
+    // equal arguments. The arms go.
     fn if_convert(&mut self, m: &mut model.Module, cl: &Classes) -> bool {
         let (off, into) = self.edges_into();
         let uses = self.use_counts();
@@ -1126,6 +1130,8 @@ impl Body {
         let mut changed = false;
         let mut acc_t = vec.Vec::<u32>.new();
         let mut acc_f = vec.Vec::<u32>.new();
+        let mut ord_t = vec.Vec::<u32>.new();
+        let mut ord_f = vec.Vec::<u32>.new();
         // per param: 0 equal, 1 select, 2 T's accumulating op, 3 F's
         let mut how = vec.Vec::<u8>.new();
         for h in 0..self.live.len() {
@@ -1145,12 +1151,14 @@ impl Body {
             if self.t_n.as_slice()[gt] as usize != pn || self.t_n.as_slice()[gf] as usize != pn { continue; }
             acc_t.clear();
             acc_f.clear();
+            ord_t.clear();
+            ord_f.clear();
             for _ in 0..pn {
                 acc_t.push(NONE);
                 acc_f.push(NONE);
             }
-            let (okt, wt, ct) = if at then self.arm_plan(&*m, cl, uses.as_slice(), xt, alo, blo, pn, &mut acc_t) else (true, 0u64, false);
-            let (okf, wf, cf) = if af then self.arm_plan(&*m, cl, uses.as_slice(), xf, blo, alo, pn, &mut acc_f) else (true, 0u64, false);
+            let (okt, wt, ct) = if at then self.arm_plan(&*m, cl, uses.as_slice(), xt, alo, blo, pn, &mut acc_t, &mut ord_t) else (true, 0u64, false);
+            let (okf, wf, cf) = if af then self.arm_plan(&*m, cl, uses.as_slice(), xf, blo, alo, pn, &mut acc_f, &mut ord_f) else (true, 0u64, false);
             let lt = if ct then opt_table.OPT_IF_ARM else opt_table.OPT_IF_PLAIN;
             let lf = if cf then opt_table.OPT_IF_ARM else opt_table.OPT_IF_PLAIN;
             if !okt || !okf || wt > lt as u64 || wf > lf as u64 { continue; }
@@ -1195,7 +1203,7 @@ impl Body {
             let cond = self.resolve(self.ok.as_slice()[c], self.oi.as_slice()[c]);
             let start = self.il.len();
             self.append_ins(h);
-            // the accumulating ops come after the selects they read, not in their arms' order
+            // the accumulating ops come after the moved instructions, each after its select
             for k in 0..pn {
                 let ta = acc_t.as_slice()[k];
                 let tb = acc_f.as_slice()[k];
@@ -1215,6 +1223,8 @@ impl Body {
                 let a = self.resolve(self.ok.as_slice()[alo + k], self.oi.as_slice()[alo + k]);
                 let _ = self.push_row(a.0, a.1);
             }
+            let mut nt: usize = 0;
+            let mut nf: usize = 0;
             for k in 0..pn {
                 let hw = how.as_slice()[k];
                 if hw == 0 { continue; }
@@ -1229,13 +1239,18 @@ impl Body {
                     self.ok.as_mut_slice()[nlo as usize + k] = model.O_VALUE;
                     continue;
                 }
-                // the accumulating op i of one arm, x the other edge's argument
-                let i = if hw == 2 then acc_t.as_slice()[k] as usize else acc_f.as_slice()[k] as usize;
-                let x = if hw == 2 then b else a;
                 if hw == 3 {
                     self.ok.as_mut_slice()[nlo as usize + k] = b.0;
                     self.oi.as_mut_slice()[nlo as usize + k] = b.1;
                 }
+                // the arm's next accumulating op i in the arm's order, at position q, x the other
+                // edge's argument at q: only the arm that ran can trap (the other's ops are
+                // `x op e`), so its ops keep their order and the first to trap is the same
+                let q = if hw == 2 then ord_t.as_slice()[nt] as usize else ord_f.as_slice()[nf] as usize;
+                if hw == 2 { nt = nt + 1; } else { nf = nf + 1; }
+                let i = if hw == 2 then acc_t.as_slice()[q] as usize else acc_f.as_slice()[q] as usize;
+                let xo = if hw == 2 then blo + q else alo + q;
+                let x = self.resolve(self.ok.as_slice()[xo], self.oi.as_slice()[xo]);
                 let p = self.acc_x(i, x.0, x.1) as usize;
                 let ylo = self.i_lo.as_slice()[i] as usize + 1 - p;
                 let y = self.resolve(self.ok.as_slice()[ylo], self.oi.as_slice()[ylo]);

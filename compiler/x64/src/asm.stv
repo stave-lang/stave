@@ -402,11 +402,13 @@ fn long_len(cc: u8) -> i64 {
 
 const SHORT_LEN: i64 = 2;
 
-// The `n` nops `align_to` wrote at `at` to align the offset after them to `to`.
+// The `n` nops `align_at` wrote at `at` to make `base` plus the offset after them a multiple of
+// `to` (`base` below `to`).
 struct Pad {
     at: u32,
     n: u32,
     to: u32,
+    base: u32,
 }
 
 impl Copy for Pad {}
@@ -650,15 +652,22 @@ impl Asm {
 
     // Pads with `nop`s (0x90) to a multiple of `n`, a power of two up to 4096.
     pub fn align_to(&mut self, n: u32) -> Result<(), EncError> {
+        return self.align_at(n, 0);
+    }
+
+    // Pads with `nop`s (0x90) until `base` plus the offset is a multiple of `n`, a power of two up
+    // to 4096: the alignment in a fn's code of a buffer that goes there after `base` bytes.
+    pub fn align_at(&mut self, n: u32, base: u32) -> Result<(), EncError> {
         if n.popcount() != 1 || n > 4096 {
             return Result.Err(EncError.Invalid("alignment must be a power of two ≤ 4096"));
         }
         let at = self.offset();
-        while self.buf.len() % (n as usize) != 0 {
+        let b = base % n;
+        while ((b as usize) + self.buf.len()) % (n as usize) != 0 {
             self.buf.push(0x90);
         }
         // `finish` redoes the padding where shorter jumps before it move it
-        if n > 1 { self.pads.push(Pad.{ at: at, n: self.offset() - at, to: n }); }
+        if n > 1 { self.pads.push(Pad.{ at: at, n: self.offset() - at, to: n, base: b }); }
         return Result.Ok(());
     }
 
@@ -1016,7 +1025,7 @@ impl Layout {
             if it & PAD != 0 {
                 let p = ps[(it & ~PAD) as usize];
                 let to = p.to as i64;
-                let at = (p.at as i64) + d;
+                let at = (p.at as i64) + d + (p.base as i64);
                 d = d + (to - at % to) % to - (p.n as i64);
             } else {
                 d = d + self.len.as_slice()[it as usize] - long_len(js[it as usize].cc);
@@ -1058,7 +1067,7 @@ impl Layout {
             if it & PAD != 0 {
                 let p = ps[(it & ~PAD) as usize];
                 out.extend_from_slice(&old[src..(p.at as usize)]);
-                while out.len() % (p.to as usize) != 0 {
+                while ((p.base as usize) + out.len()) % (p.to as usize) != 0 {
                     out.push(0x90);
                 }
                 src = (p.at + p.n) as usize;

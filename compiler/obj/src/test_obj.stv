@@ -237,7 +237,8 @@ test fn the_link_refuses_what_the_text_may_hold() {
     let out = text(16, "reloc 14 x86_pc32 \"t\" -4");
     let row = text(17, "row 16 0 7 3");
     let file = text(17, "row 4 1 7 3");
-    let srcs = [undef, wrong, out, row, file];
+    let small = text(5, "func_align 8");
+    let srcs = [undef, wrong, out, row, file, small];
     for i in 0..srcs.len() {
         match objin.read(srcs[i].as_slice()) {
             Result.Ok(img) => {

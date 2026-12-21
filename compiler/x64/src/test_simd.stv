@@ -694,6 +694,10 @@ test fn gather_scatter_index_check_is_one_vector_test() {
     let hi_bits: [u8; 8] = [0x00, 0xf8, 0xff, 0xff, 0x00, 0xf8, 0xff, 0xff];
     let le_999: [u8; 8] = [0xe7, 0x03, 0x00, 0x00, 0xe7, 0x03, 0x00, 0x00];
     debug.assert(has_bytes(b1, &p_90) && has_bytes(b1, &vptest_y) && has_bytes(b1, &hi_bits) && has_bytes(b1, &le_999) && test_release.jcc_after_compare(b1, 3) == 0 && c1.stack.traps, "a fixed-length gather and scatter check their indices with one vector test each");
+    // both 32-byte constants sit at multiples of 32 from the fn's first byte
+    let at_hi = find_pat(b1, &hi_bits).unwrap_or(1);
+    let at_le = find_pat(b1, &le_999).unwrap_or(1);
+    debug.assert(at_hi % 32 == 0 && at_le % 32 == 0, "the pool aligns its 32-byte constants to 32 in the fn");
     // a run-time length: len - 1 (`sub r11, 1`, then `jb` on 0, cc 2) clamped with cmova (0F 47),
     // broadcast
     let c2 = compile_ok(&ld, 2);
