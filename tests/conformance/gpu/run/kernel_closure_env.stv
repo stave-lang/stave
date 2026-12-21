@@ -1,0 +1,56 @@
+//~ STDOUT kernel_closure_env.stdout
+// A closure with captures, called in a kernel: the direct call that replaces the call through
+// its fn value passes the captured environment as the last argument.
+import std.debug;
+import std.gpu;
+import std.io;
+
+fn fail_err(ctx: &str, e: gpu.Error) -> never {
+    let msg = f"{ctx}: {e}";
+    io.eprint(f"{msg}\n");
+    debug.assert(false, msg.as_str());
+    loop {}
+}
+
+kernel fn cap(t: gpu.Thread1, n: u32, y: gpu.Out<u32>) {
+    let c: u32 = n;
+    let d: u32 = 10;
+    let f = fn(x: u32) -> u32 { return x + c + d; };
+    match y.at(t) {
+        Option.Some(dst) => { *dst = f(1u32); }
+        Option.None => {}
+    }
+}
+
+fn main() -> i32 {
+    let dev = match gpu.Device.open(0) {
+        Result.Ok(d) => d,
+        Result.Err(e) => fail_err("Device.open(0)", e),
+    };
+    let s = match dev.stream() {
+        Result.Ok(st) => st,
+        Result.Err(e) => fail_err("dev.stream()", e),
+    };
+    let mut dy = match dev.alloc::<u32>(32) {
+        Result.Ok(b) => b,
+        Result.Err(e) => fail_err("alloc y", e),
+    };
+    let l = match cap.launch(&s, gpu.Grid1.cover(32, 32), 3u32, &mut dy) {
+        Result.Ok(v) => v,
+        Result.Err(e) => fail_err("launch cap", e),
+    };
+    match l.wait() {
+        Result.Ok(_) => {}
+        Result.Err(e) => { fail_err("wait cap", e); }
+    }
+    let mut hy: [u32; 32] = [0u32; 32];
+    match dy.to_host(&mut hy) {
+        Result.Ok(_) => {}
+        Result.Err(e) => { fail_err("to_host y", e); }
+    }
+    for i in 0usize..32 {
+        debug.assert(hy[i] == 14, "closure result");
+    }
+    io.print("ok\n");
+    return 0;
+}
