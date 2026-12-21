@@ -1,0 +1,14 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Bounds at bounds_len_elem.stv:12:21 in main.main (thread 0)"
+// `g[i].len()` is the length of the element type, but `g[i]` is still checked: a dynamic index
+// past the end traps at its `[`, as a read of `g[i]` does.
+fn idx(i: usize) -> usize {
+    return i;
+}
+
+fn main() -> i32 {
+    let g: [[u8; 3]; 2] = [[0u8; 3]; 2];
+    let i: usize = idx(5);
+    let n: usize = g[i].len();
+    return n as% i32;
+}

@@ -1,0 +1,8 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Bounds at bounds_len_elem_const.stv:6:21 in main.main (thread 0)"
+// A constant index past the end of an array traps where it stands, also under `.len()`.
+fn main() -> i32 {
+    let g: [[u8; 3]; 2] = [[0u8; 3]; 2];
+    let n: usize = g[5].len();
+    return n as% i32;
+}

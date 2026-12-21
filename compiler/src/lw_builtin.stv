@@ -704,7 +704,13 @@ impl lw.Lower {
             if tag == types.TK_ARRAY {
                 let xs = self.tab.x(pty);
                 let len = if xs.len() == 3 && xs[0] == types.GA_VALUE then ((xs[1] as u64) << 32) | (xs[2] as u64) else 0u64;
+                // the length is the type's, but the receiver's indices are still checked
+                let ok = self.check_steps(x, e);
                 self.pop_value();
+                if !ok {
+                    self.never_value();
+                    return;
+                }
                 let iv = self.int(len);
                 self.value(iv, us);
                 return;

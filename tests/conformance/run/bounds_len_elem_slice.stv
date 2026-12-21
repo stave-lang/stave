@@ -1,0 +1,15 @@
+//~ ARGS --release
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Bounds at bounds_len_elem_slice.stv:7:13 in main.width (thread 0)"
+// `s[i].len()` on a slice of arrays checks `i` against the slice's length first, in every build,
+// also once the call is inlined and the index is a constant.
+fn width(s: &[[u8; 3]], i: usize) -> usize {
+    return s[i].len();
+}
+
+fn main() -> i32 {
+    let g: [[u8; 3]; 2] = [[0u8; 3]; 2];
+    let a = width(&g, 1);
+    let b = width(&g, 2);
+    return (a + b) as% i32;
+}

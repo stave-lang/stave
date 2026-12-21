@@ -1,0 +1,45 @@
+//~ STDOUT bounds_len_elem_ok.stdout
+// In range, `.len()` of an array element is the element type's length: of a local, a slice
+// element, a field, a nested element, a `std.vec.Vec` element, through a reference, of a
+// call's result, of a `const`.
+import std.io;
+import std.vec;
+
+const C: [[u64; 2]; 3] = [[0u64; 2]; 3];
+
+struct S {
+    n: u32,
+    a: [[u16; 4]; 3],
+}
+
+fn idx(i: usize) -> usize {
+    return i;
+}
+
+fn mk() -> [[u32; 5]; 2] {
+    return [[0u32; 5]; 2];
+}
+
+fn width(s: &[[u8; 3]], i: usize) -> usize {
+    return s[i].len();
+}
+
+fn main() -> i32 {
+    let g: [[u8; 3]; 2] = [[0u8; 3]; 2];
+    let st = S.{ n: 1, a: [[0u16; 4]; 3] };
+    let deep: [[[u8; 6]; 3]; 2] = [[[0u8; 6]; 3]; 2];
+    let mut v = vec.Vec::<[u8; 7]>.new();
+    v.push([0u8; 7]);
+    let r = &g;
+    let i = idx(1);
+    let a = g[i].len();
+    let b = width(&g, i);
+    let c = st.a[i].len();
+    let d = deep[i][idx(2)].len();
+    let e = v[idx(0)].len();
+    let h = r[i].len();
+    let k = mk()[i].len();
+    let m = C[i].len();
+    io.print(f"{a} {b} {c} {d} {e} {h} {k} {m}\n");
+    return 0;
+}

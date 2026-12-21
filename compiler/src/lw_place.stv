@@ -93,7 +93,11 @@ impl lw.Lower {
     // Reads place e without moving out of it.
     pub fn peek(&mut self, x: &lw.In, e: usize) -> u64 {
         let t = self.e_ty.as_slice()[e];
-        if self.is_unit(t) { return self.unit_val(); }
+        if self.is_unit(t) {
+            // a unit value has no bytes to read, but its place's indices are checked
+            if !self.check_steps(x, e) { return lw.NO; }
+            return self.unit_val();
+        }
         let base = self.e_base.as_slice()[e];
         if base == lw.B_MEM || base == lw.B_CONST_MEM {
             if !mb_core.is_ty(t) || self.tab.tag_of(t) == types.TK_SLICE || self.tab.tag_of(t) == types.TK_STR {
@@ -104,16 +108,36 @@ impl lw.Lower {
             if a == lw.NO { return lw.NO; }
             return self.op1(ir_text_terminals.IR_T_KW_LOAD, t, a);
         }
-        let mut v = self.e_bop.as_slice()[e];
-        if base == lw.B_LOCAL {
-            let l = v as usize;
-            v = self.f.vals.as_slice()[l];
-            if v == lw.NO {
-                let lt = self.l_ty.as_slice()[l];
-                v = self.dummy(x, lt);
-            }
-        }
+        let v = self.ssa_base(x, e);
         return self.read_steps(x, v, e);
+    }
+
+    // The value of the base of place e, an rvalue or a local kept as an SSA value.
+    fn ssa_base(&mut self, x: &lw.In, e: usize) -> u64 {
+        let v = self.e_bop.as_slice()[e];
+        if self.e_base.as_slice()[e] != lw.B_LOCAL { return v; }
+        let l = v as usize;
+        let lv = self.f.vals.as_slice()[l];
+        if lv != lw.NO { return lv; }
+        let lt = self.l_ty.as_slice()[l];
+        return self.dummy(x, lt);
+    }
+
+    // Runs the bounds checks of place e's index steps in order, as a read of e does, for a
+    // use that needs no value of e: memory gets the addresses of the steps and no load, an
+    // SSA value the `get`s of the steps and no slot. False when e cannot be reached.
+    pub fn check_steps(&mut self, x: &lw.In, e: usize) -> bool {
+        let lo = self.e_plo.as_slice()[e] as usize;
+        let n = self.e_pn.as_slice()[e] as usize;
+        let mut any = false;
+        for r in lo..lo + n {
+            if self.pj_kind.as_slice()[r] == lw.PJ_ELEM { any = true; }
+        }
+        if !any { return true; }
+        let base = self.e_base.as_slice()[e];
+        if base == lw.B_MEM || base == lw.B_CONST_MEM { return self.addr(x, e, NONE) != lw.NO; }
+        let v = self.ssa_base(x, e);
+        return self.read_steps(x, v, e) != lw.NO;
     }
 
     // The value of place e's projections applied to value v0.
