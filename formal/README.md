@@ -190,6 +190,11 @@ checks `checkProg` on the corpus, then writes `N` programs, each with the model'
 and compares exit code, output and trap site with the model; it fails on any difference and
 when nothing was checked. Run several seeds: rare shapes are thin in one batch.
 
+The `formal` job in `.github/workflows/check.yml` runs `lake build` and `lake exe oracle selftest`
+on non-docs-only changes, and when `seed` builds `stage1-bin`, also `scripts/syntax/samples.lean`
+with `scripts/syntax/check.sh` and `lake exe oracle gen` with `scripts/oracle/check.sh` (seeds 1, 2
+and 3, 50 programs each) against that compiler.
+
 ## Not covered
 
 - The compiler itself: front end, lowering, optimizer, backends, the machine.
