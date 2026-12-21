@@ -35,11 +35,20 @@ fn check_i8_bin(a: [i8; 16], b: [i8; 16]) {
     let vb = i8x16.load(&b, 0);
     let mut mh: [i8; 16] = [0; 16];
     let mut ms: [i8; 16] = [0; 16];
+    let mut dl: [i8; 16] = [0; 16];
     va.mul_hi(vb).store(&mut mh, 0);
     (va *| vb).store(&mut ms, 0);
+    let mut nz: [i8; 16] = [1; 16];
+    for j in 0usize..16 {
+        nz[j] = if b[j] == 0 || (a[j] == I8_MIN && b[j] == -1) then 1i8 else b[j];
+    }
+    emulate {
+        va.div_lanes(i8x16.load(&nz, 0)).store(&mut dl, 0);
+    }
     for j in 0usize..16 {
         debug.assert(mh[j] == a[j].mul_hi(b[j]), "i8x16 mul_hi");
         debug.assert(ms[j] == (a[j] *| b[j]), "i8x16 mul_sat");
+        debug.assert(dl[j] == a[j] / nz[j], "i8x16 div_lanes");
     }
 }
 
@@ -48,11 +57,20 @@ fn check_u16_bin(a: [u16; 8], b: [u16; 8]) {
     let vb = u16x8.load(&b, 0);
     let mut mh: [u16; 8] = [0; 8];
     let mut ms: [u16; 8] = [0; 8];
+    let mut dl: [u16; 8] = [0; 8];
     va.mul_hi(vb).store(&mut mh, 0);
     (va *| vb).store(&mut ms, 0);
+    let mut nz: [u16; 8] = [1; 8];
+    for j in 0usize..8 {
+        nz[j] = if b[j] == 0 then 1u16 else b[j];
+    }
+    emulate {
+        va.div_lanes(u16x8.load(&nz, 0)).store(&mut dl, 0);
+    }
     for j in 0usize..8 {
         debug.assert(mh[j] == a[j].mul_hi(b[j]), "u16x8 mul_hi");
         debug.assert(ms[j] == (a[j] *| b[j]), "u16x8 mul_sat");
+        debug.assert(dl[j] == a[j] / nz[j], "u16x8 div_lanes");
     }
 }
 
@@ -61,11 +79,20 @@ fn check_i16_bin(a: [i16; 8], b: [i16; 8]) {
     let vb = i16x8.load(&b, 0);
     let mut mh: [i16; 8] = [0; 8];
     let mut ms: [i16; 8] = [0; 8];
+    let mut dl: [i16; 8] = [0; 8];
     va.mul_hi(vb).store(&mut mh, 0);
     (va *| vb).store(&mut ms, 0);
+    let mut nz: [i16; 8] = [1; 8];
+    for j in 0usize..8 {
+        nz[j] = if b[j] == 0 || (a[j] == I16_MIN && b[j] == -1) then 1i16 else b[j];
+    }
+    emulate {
+        va.div_lanes(i16x8.load(&nz, 0)).store(&mut dl, 0);
+    }
     for j in 0usize..8 {
         debug.assert(mh[j] == a[j].mul_hi(b[j]), "i16x8 mul_hi");
         debug.assert(ms[j] == (a[j] *| b[j]), "i16x8 mul_sat");
+        debug.assert(dl[j] == a[j] / nz[j], "i16x8 div_lanes");
     }
 }
 
@@ -104,15 +131,24 @@ fn check_i32_bin(a: [i32; 4], b: [i32; 4]) {
     let mut sa: [i32; 4] = [0; 4];
     let mut ss: [i32; 4] = [0; 4];
     let mut ms: [i32; 4] = [0; 4];
+    let mut dl: [i32; 4] = [0; 4];
     va.mul_hi(vb).store(&mut mh, 0);
     (va +| vb).store(&mut sa, 0);
     (va -| vb).store(&mut ss, 0);
     (va *| vb).store(&mut ms, 0);
+    let mut nz: [i32; 4] = [1; 4];
+    for j in 0usize..4 {
+        nz[j] = if b[j] == 0 || (a[j] == I32_MIN && b[j] == -1) then 1i32 else b[j];
+    }
+    emulate {
+        va.div_lanes(i32x4.load(&nz, 0)).store(&mut dl, 0);
+    }
     for j in 0usize..4 {
         debug.assert(mh[j] == a[j].mul_hi(b[j]), "i32x4 mul_hi");
         debug.assert(sa[j] == (a[j] +| b[j]), "i32x4 add_sat");
         debug.assert(ss[j] == (a[j] -| b[j]), "i32x4 sub_sat");
         debug.assert(ms[j] == (a[j] *| b[j]), "i32x4 mul_sat");
+        debug.assert(dl[j] == a[j] / nz[j], "i32x4 div_lanes");
     }
 }
 
@@ -123,15 +159,21 @@ fn check_i64_bin(a: [i64; 2], b: [i64; 2]) {
     let mut sa: [i64; 2] = [0; 2];
     let mut ss: [i64; 2] = [0; 2];
     let mut ms: [i64; 2] = [0; 2];
+    let mut dl: [i64; 2] = [0; 2];
     va.mul_hi(vb).store(&mut mh, 0);
     (va +| vb).store(&mut sa, 0);
     (va -| vb).store(&mut ss, 0);
     (va *| vb).store(&mut ms, 0);
+    let nz = [if b[0] == 0 || (a[0] == I64_MIN && b[0] == -1) then 1i64 else b[0], if b[1] == 0 || (a[1] == I64_MIN && b[1] == -1) then 1i64 else b[1]];
+    emulate {
+        va.div_lanes(i64x2.load(&nz, 0)).store(&mut dl, 0);
+    }
     for j in 0usize..2 {
         debug.assert(mh[j] == a[j].mul_hi(b[j]), "i64x2 mul_hi");
         debug.assert(sa[j] == (a[j] +| b[j]), "i64x2 add_sat");
         debug.assert(ss[j] == (a[j] -| b[j]), "i64x2 sub_sat");
         debug.assert(ms[j] == (a[j] *| b[j]), "i64x2 mul_sat");
+        debug.assert(dl[j] == a[j] / nz[j], "i64x2 div_lanes");
     }
 }
 
@@ -206,6 +248,14 @@ fn check_div_u32(a: [u32; 4], o: u32x4, d: u32) {
     for j in 0usize..4 {
         debug.assert(got[j] == a[j] / d, "u32x4 div_const");
     }
+}
+
+fn check_div_i64(a: [i64; 2], o: i64x2, d: i64) {
+    debug.assert(o.extract::<0>() == a[0] / d && o.extract::<1>() == a[1] / d, "i64x2 div_const");
+}
+
+fn check_div_u64(a: [u64; 2], o: u64x2, d: u64) {
+    debug.assert(o.extract::<0>() == a[0] / d && o.extract::<1>() == a[1] / d, "u64x2 div_const");
 }
 
 fn main() {
@@ -310,10 +360,32 @@ fn main() {
     check_div_u32(u32e, u32v.div_const(641), 641);
     check_div_u32(u32e, u32v.div_const(0xffff_ffff), 0xffff_ffff);
 
-    let i64_out = i64x2.load(&i64e, 0).div_const(-641);
-    debug.assert(i64_out.extract::<0>() == i64e[0] / -641 && i64_out.extract::<1>() == i64e[1] / -641, "i64x2 div_const");
-    let u64_out = u64x2.load(&u64e, 0).div_const(641);
-    debug.assert(u64_out.extract::<0>() == u64e[0] / 641 && u64_out.extract::<1>() == u64e[1] / 641, "u64x2 div_const");
+    let i64v = i64x2.load(&i64e, 0);
+    let i64_safe: [i64; 2] = [-9223372036854775807, 9223372036854775807];
+    check_div_i64(i64e, i64v.div_const(1), 1);
+    check_div_i64(i64_safe, i64x2.load(&i64_safe, 0).div_const(-1), -1);
+    check_div_i64([-1, 0], i64x2.load(&[-1i64, 0], 0).div_const(-1), -1);
+    check_div_i64(i64e, i64v.div_const(2), 2);
+    check_div_i64(i64e, i64v.div_const(-2), -2);
+    check_div_i64(i64e, i64v.div_const(4), 4);
+    check_div_i64(i64e, i64v.div_const(3), 3);
+    check_div_i64(i64e, i64v.div_const(-7), -7);
+    check_div_i64(i64e, i64v.div_const(10), 10);
+    check_div_i64(i64e, i64v.div_const(-641), -641);
+    check_div_i64(i64e, i64v.div_const(9223372036854775807), 9223372036854775807);
+    check_div_i64(i64e, i64v.div_const(I64_MIN), I64_MIN);
+    check_div_i64([-1, 0], i64x2.load(&[-1i64, 0], 0).div_const(I64_MIN), I64_MIN);
+
+    let u64v = u64x2.load(&u64e, 0);
+    check_div_u64(u64e, u64v.div_const(1), 1);
+    check_div_u64(u64e, u64v.div_const(2), 2);
+    check_div_u64(u64e, u64v.div_const(0x8000_0000_0000_0000), 0x8000_0000_0000_0000);
+    check_div_u64(u64e, u64v.div_const(3), 3);
+    check_div_u64(u64e, u64v.div_const(7), 7);
+    check_div_u64(u64e, u64v.div_const(10), 10);
+    check_div_u64(u64e, u64v.div_const(641), 641);
+    check_div_u64(u64e, u64v.div_const(0xffff_ffff_ffff_ffff), 0xffff_ffff_ffff_ffff);
+    check_div_u64([0x8000_0000_0000_0000, 0xffff_ffff_ffff_fffe], u64x2.load(&[0x8000_0000_0000_0000u64, 0xffff_ffff_ffff_fffe], 0).div_const(0xffff_ffff_ffff_ffff), 0xffff_ffff_ffff_ffff);
 
     // Pseudo-random sweep across 16 rounds.
     let mut s: u64 = 0x9e37_79b9_7f4a_7c15;

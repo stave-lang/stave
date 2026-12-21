@@ -6,13 +6,14 @@ import std.debug;
 fn check_widen_mul() {
     let s16: [i16; 8] = [-32768, -1000, -1, 0, 1, 100, 1000, 32767];
     let v16 = i16x8.load(&s16, 0);
-    let kf = i32x4.splat(22553);
-    let kn = i32x4.splat(-32768);
-    let kb = i32x4.splat(46802);
     let mut lo: [i32; 4] = [0; 4];
     let mut hi: [i32; 4] = [0; 4];
-    (v16.widen_lo() *% kf).store(&mut lo, 0);
+    // Immediate use of multi-use const splat on the right-hand widen operand exercises side == 1 handoff drop.
+    let kf = i32x4.splat(22553);
     (kf *% v16.widen_hi()).store(&mut hi, 0);
+    (v16.widen_lo() *% kf).store(&mut lo, 0);
+    let kn = i32x4.splat(-32768);
+    let kb = i32x4.splat(46802);
     for j in 0usize..4 {
         debug.assert(lo[j] == (s16[j] as i32) *% 22553, "i16 widen_lo *% fit");
         debug.assert(hi[j] == 22553 *% (s16[j + 4] as i32), "fit *% i16 widen_hi");
@@ -91,6 +92,60 @@ fn check_checked() {
         Option.None => { debug.assert(false, "u64 checked_sub expected Some"); }
     }
 
+    let i64_min: i64 = -9223372036854775807 - 1;
+    let i64_max: i64 = 9223372036854775807;
+    match i64x2.load(&[i64_max, i64_min], 0).checked_add(i64x2.load(&[0i64, 0], 0)) {
+        Option.Some(v) => { debug.assert(v.extract::<0>() == i64_max && v.extract::<1>() == i64_min, "i64 checked_add Some"); }
+        Option.None => { debug.assert(false, "i64 checked_add expected Some"); }
+    }
+    debug.assert(i64x2.load(&[i64_max, 0], 0).checked_add(i64x2.load(&[1i64, 0], 0)).is_none(), "i64 checked_add max+1");
+    debug.assert(i64x2.load(&[0, i64_min], 0).checked_add(i64x2.load(&[0i64, -1], 0)).is_none(), "i64 checked_add min-1");
+    match i64x2.load(&[i64_max, i64_min], 0).checked_sub(i64x2.load(&[0i64, 0], 0)) {
+        Option.Some(v) => { debug.assert(v.extract::<0>() == i64_max && v.extract::<1>() == i64_min, "i64 checked_sub Some"); }
+        Option.None => { debug.assert(false, "i64 checked_sub expected Some"); }
+    }
+    debug.assert(i64x2.load(&[i64_min, 0], 0).checked_sub(i64x2.load(&[1i64, 0], 0)).is_none(), "i64 checked_sub min-1");
+    debug.assert(i64x2.load(&[0, i64_max], 0).checked_sub(i64x2.load(&[0i64, -1], 0)).is_none(), "i64 checked_sub max--1");
+
+    let u32_max: u32 = 0xffff_ffff;
+    match u32x4.load(&[u32_max, 10, 0, 100], 0).checked_add(u32x4.load(&[0u32, 20, 0, 55], 0)) {
+        Option.Some(v) => { debug.assert(v.extract::<0>() == u32_max && v.extract::<1>() == 30 && v.extract::<3>() == 155, "u32 checked_add Some"); }
+        Option.None => { debug.assert(false, "u32 checked_add expected Some"); }
+    }
+    debug.assert(u32x4.load(&[0, 0, 0, u32_max], 0).checked_add(u32x4.load(&[0u32, 0, 0, 1], 0)).is_none(), "u32 checked_add ovf");
+    match u32x4.load(&[u32_max, 5, 0, 10], 0).checked_sub(u32x4.load(&[0u32, 5, 0, 3], 0)) {
+        Option.Some(v) => { debug.assert(v.extract::<0>() == u32_max && v.extract::<1>() == 0 && v.extract::<3>() == 7, "u32 checked_sub Some"); }
+        Option.None => { debug.assert(false, "u32 checked_sub expected Some"); }
+    }
+    debug.assert(u32x4.load(&[0u32, 0, 5, 0], 0).checked_sub(u32x4.load(&[0u32, 1, 5, 0], 0)).is_none(), "u32 checked_sub unf");
+
+    let i16_min: i16 = -32768;
+    let i16_max: i16 = 32767;
+    match i16x8.splat(i16_max).checked_add(i16x8.splat(0)) {
+        Option.Some(v) => { debug.assert(v.extract::<0>() == i16_max && v.extract::<7>() == i16_max, "i16 checked_add Some"); }
+        Option.None => { debug.assert(false, "i16 checked_add expected Some"); }
+    }
+    debug.assert(i16x8.load(&[0, 0, 0, 0, 0, 0, 0, i16_max], 0).checked_add(i16x8.load(&[0i16, 0, 0, 0, 0, 0, 0, 1], 0)).is_none(), "i16 checked_add max+1");
+    debug.assert(i16x8.splat(i16_min).checked_add(i16x8.splat(-1)).is_none(), "i16 checked_add min-1");
+    match i16x8.splat(i16_min).checked_sub(i16x8.splat(0)) {
+        Option.Some(v) => { debug.assert(v.extract::<0>() == i16_min && v.extract::<7>() == i16_min, "i16 checked_sub Some"); }
+        Option.None => { debug.assert(false, "i16 checked_sub expected Some"); }
+    }
+    debug.assert(i16x8.splat(i16_min).checked_sub(i16x8.splat(1)).is_none(), "i16 checked_sub min-1");
+    debug.assert(i16x8.splat(i16_max).checked_sub(i16x8.splat(-1)).is_none(), "i16 checked_sub max--1");
+
+    let u16_max: u16 = 65535;
+    match u16x8.splat(u16_max).checked_add(u16x8.splat(0)) {
+        Option.Some(v) => { debug.assert(v.extract::<0>() == u16_max && v.extract::<7>() == u16_max, "u16 checked_add Some"); }
+        Option.None => { debug.assert(false, "u16 checked_add expected Some"); }
+    }
+    debug.assert(u16x8.splat(u16_max).checked_add(u16x8.splat(1)).is_none(), "u16 checked_add ovf");
+    match u16x8.splat(u16_max).checked_sub(u16x8.splat(1)) {
+        Option.Some(v) => { debug.assert(v.extract::<0>() == 65534 && v.extract::<7>() == 65534, "u16 checked_sub Some"); }
+        Option.None => { debug.assert(false, "u16 checked_sub expected Some"); }
+    }
+    debug.assert(u16x8.load(&[0u16, 0, 0, 0, 0, 0, 0, 0], 0).checked_sub(u16x8.load(&[0u16, 0, 0, 0, 0, 0, 0, 1], 0)).is_none(), "u16 checked_sub unf");
+
     debug.assert(u8x4.load(&[255u8, 0, 0, 0], 0).checked_add(u8x4.load(&[1u8, 0, 0, 0], 0)).is_none(), "u8x4 checked_add ovf");
     debug.assert(i8x16.splat(-128).checked_sub(i8x16.splat(1)).is_none(), "i8x16 checked_sub ovf");
     match u8x4.load(&[200u8, 10, 0, 255], 0).checked_add(u8x4.load(&[55u8, 20, 0, 0], 0)) {
@@ -120,11 +175,26 @@ fn check_rot() {
         debug.assert(l32[j] == a32[j].rotl(7), "i32x4 rotl 7");
         debug.assert(r32[j] == a32[j].rotr(7), "i32x4 rotr 7");
     }
-    // Shift by 0 and by width (mod width == 0).
+    // Shift by 0, width (mod width == 0), and negative const splats.
     let mut z32: [i32; 4] = [0; 4];
     v32.rotl(i32x4.splat(32)).store(&mut z32, 0);
     for j in 0usize..4 {
         debug.assert(z32[j] == a32[j], "i32x4 rotl 32");
+    }
+    v32.rotl(i32x4.splat(-7)).store(&mut l32, 0);
+    v32.rotr(i32x4.splat(-7)).store(&mut r32, 0);
+    for j in 0usize..4 {
+        debug.assert(l32[j] == a32[j].rotl(25), "i32x4 rotl -7");
+        debug.assert(r32[j] == a32[j].rotr(25), "i32x4 rotr -7");
+    }
+    let si8 = v8.bitcast::<i8x16>();
+    let mut nl8: [i8; 16] = [0; 16];
+    let mut nr8: [i8; 16] = [0; 16];
+    si8.rotl(i8x16.splat(-3)).store(&mut nl8, 0);
+    si8.rotr(i8x16.splat(-3)).store(&mut nr8, 0);
+    for j in 0usize..16 {
+        debug.assert(nl8[j] == (a8[j] as% i8).rotl(5), "i8x16 rotl -3");
+        debug.assert(nr8[j] == (a8[j] as% i8).rotr(5), "i8x16 rotr -3");
     }
     let a64: [u64; 2] = [0x0123_4567_89ab_cdef, 0x8000_0000_0000_0001];
     let v64 = u64x2.load(&a64, 0);
@@ -135,6 +205,15 @@ fn check_rot() {
     for j in 0usize..2 {
         debug.assert(l64[j] == a64[j].rotl(63), "u64x2 rotl 63");
         debug.assert(r64[j] == a64[j].rotr(13), "u64x2 rotr 13");
+    }
+    let si64 = v64.bitcast::<i64x2>();
+    let mut nl64: [i64; 2] = [0; 2];
+    let mut nr64: [i64; 2] = [0; 2];
+    si64.rotl(i64x2.splat(-13)).store(&mut nl64, 0);
+    si64.rotr(i64x2.splat(-13)).store(&mut nr64, 0);
+    for j in 0usize..2 {
+        debug.assert(nl64[j] == (a64[j] as% i64).rotl(51), "i64x2 rotl -13");
+        debug.assert(nr64[j] == (a64[j] as% i64).rotr(51), "i64x2 rotr -13");
     }
     // Non-const per-lane rotation still uses the lane fallback.
     let n32 = [1u32, 5, 16, 31];
