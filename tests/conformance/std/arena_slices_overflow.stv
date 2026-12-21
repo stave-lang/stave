@@ -1,0 +1,13 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: OutOfMemory at arena_slices_overflow.stv:11:"
+//~ STDERR-CONTAINS "in main.main (thread 0)"
+// `alloc_slice` reports `n * size_of::<T>()` overflow as `OutOfMemory`, never as an arithmetic
+// wrap or `Overflow`.
+import std.arena;
+
+fn main() -> i32 {
+    let ar = arena.Arena.new(64);
+    let n: usize = (1usize << 62) + 1;
+    let _ = ar.alloc_slice::<u64>(n, 0);
+    return 0;
+}
