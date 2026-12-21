@@ -132,9 +132,11 @@ fn check_opts(img: &image.Image) -> vec.Vec<u8> {
     if o.base_addr % o.page_size != 0 || o.base_addr > 0x4000_0000_0000 {
         return fault("invalid option: base_addr must be page aligned and below 2^46");
     }
-    let min_align: u32 = if img.machine == image.M_AARCH64 then 4 else 1;
+    // x86-64 code puts 16-byte constants at multiples of 16 from its fn's start and reads them
+    // with legacy SSE operands, which fault unless the slot is 16-aligned.
+    let min_align: u32 = if img.machine == image.M_AARCH64 then 4 else 16;
     if !image.is_pow2(o.func_align as u64) || o.func_align < min_align || (o.func_align as u64) > o.page_size {
-        return fault("invalid option: func_align must be a power of two (at least 4 on AArch64)");
+        return fault("invalid option: func_align must be a power of two (at least 4 on AArch64, 16 on x86-64)");
     }
     return vec.Vec::<u8>.new();
 }

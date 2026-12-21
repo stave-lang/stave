@@ -51,10 +51,10 @@ end
 
 The option lines are the fields of `stave_obj::Options` in its declaration order: `base_addr`
 (virtual address of the ELF header), `page_size` (segment alignment), `func_align` (alignment of a
-function slot), `slack` (`none`, or the slot padding `min percent`), `jump_table`, `text_reserve`,
-`debug_info`, `symtab`, `cu_name`, `comp_dir`. stage0 writes the preset of the build
-(`Options::debug` or `Options::release` of the machine); the text carries every field, so a reader
-never infers one from the mode.
+function slot: a power of two, at least 16 on x86-64 and 4 on AArch64, at most `page_size`), `slack`
+(`none`, or the slot padding `min percent`), `jump_table`, `text_reserve`, `debug_info`, `symtab`,
+`cu_name`, `comp_dir`. stage0 writes the preset of the build (`Options::debug` or `Options::release`
+of the machine); the text carries every field, so a reader never infers one from the mode.
 
 `file DIR NAME`: the source files of the line table in `FileId` order (`FileId(n)` is the n-th
 `file` line, from 0). No two `file` lines are equal (the builder adds a file once).
