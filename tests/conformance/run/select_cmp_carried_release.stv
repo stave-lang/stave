@@ -1,0 +1,85 @@
+//~ ARGS --release
+//~ STDOUT select_cmp_carried_release.stdout
+// A compare read by the select right after it, of a value the select then replaces: a loop
+// variable compared on either side and given the select's result, the other arm a param, a
+// constant or a sum, of u8, i32, u32, u64; and a value that dies at the compare in straight-line
+// code. The compare reads the old value, never the arm moved into its register.
+import std.io;
+
+fn g(n: u32, p1: u32, start: u32) -> u32 {
+    let mut v0: u32 = start;
+    for i in 0u32..n {
+        v0 = if v0 >= p1 then i else p1;
+    }
+    return v0;
+}
+
+fn g2(n: u64, p1: u64, start: u64) -> u64 {
+    let mut v0: u64 = start;
+    let mut i: u64 = 0;
+    while i < n {
+        v0 = if v0 < p1 then i else p1;
+        i = i + 1;
+    }
+    return v0;
+}
+
+// compared on the right
+fn l2(n: u64, p: u64, s: u64) -> u64 {
+    let mut v = s;
+    for i in 0u64..n {
+        v = if p > v then i else p +% 1;
+    }
+    return v;
+}
+
+// the other arm a constant
+fn l3(n: i32, p: i32, s: i32) -> i32 {
+    let mut v = s;
+    for i in 0i32..n {
+        v = if v < p then i else -7;
+    }
+    return v;
+}
+
+// the constant first, u8
+fn l4(n: u8, p: u8, s: u8) -> u8 {
+    let mut v = s;
+    let mut i: u8 = 0;
+    while i < n {
+        v = if v != p then 200u8 else i;
+        i = i + 1;
+    }
+    return v;
+}
+
+fn s1(x: u64, y: u64, a: u64) -> u64 {
+    let v1 = x *% 3;
+    let v2 = if v1 < y then a else 99;
+    return v2 +% 1;
+}
+
+fn s2(x: u32, y: u32, a: u32) -> u32 {
+    let mut h = x ^ 0x55;
+    h = if (h +% 5) != h then a else 1560u32;
+    h = if h > y then 3 else h;
+    return h;
+}
+
+fn main() -> i32 {
+    for k in 0u32..6u32 {
+        let a = g(k, 100u32 + k, 7u32 * k);
+        let b = g(k + 3, 3u32, 1000u32);
+        let c = g2((k as u64) + 2, 50u64, 10u64 * (k as u64));
+        io.print(f"{k} {a} {b} {c}\n");
+    }
+    for k in 0u64..6u64 {
+        let b = l2(k + 1, 10, 3 * k);
+        let c = l3((k as% i32) + 1, 2, (k as% i32) - 3);
+        let d = l4((k as% u8) + 1, 3, (k as% u8) + 1);
+        let e = s1(k, 7, 1000 + k);
+        let f = s2(k as% u32, 50, 70);
+        io.print(f"{k} {b} {c} {d} {e} {f}\n");
+    }
+    return 0;
+}

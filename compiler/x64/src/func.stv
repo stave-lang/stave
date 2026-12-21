@@ -488,6 +488,7 @@ fn compile_with(m: &model.Module, cx: &cg.Ctx, f: u32, release: bool) -> Result<
         g.early = early;
         g.uses = use_counts(m, fi);
         g.folded = col.filled(nv, cg.NONE);
+        g.in_make = inplace.in_place_makes(m, fi);
     }
     // a param of a block other than the entry is rewritten by every branch into the block
     let nb = m.fn_blk_n.as_slice()[fi] as usize;
@@ -1081,7 +1082,7 @@ impl cg.Cg {
                 for k in s0..s1 {
                     self.cross_save(self.saves_v[k], true)?;
                 }
-                if i != self.fused && !folded { self.inst(i)?; }
+                if i != self.fused && !folded && i != self.skip_store { self.inst(i)?; }
                 self.end_inst(i)?;
                 for k in s0..s1 {
                     self.cross_save(self.saves_v[k], false)?;
@@ -1191,8 +1192,14 @@ impl cg.Cg {
                         based = true;
                     }
                     let d = self.def_mem(p)?;
-                    let at = stack_arg_disp(off)?;
-                    self.copy_mem(d, cg.MSrc.Mem(asm.Mem.base(asm.RAX, at)), size)?;
+                    let src = asm.Mem.base(asm.RAX, stack_arg_disp(off)?);
+                    if size < 16 {
+                        self.copy_mem(d, cg.MSrc.Mem(src), size)?;
+                    } else {
+                        // 16-byte steps: a `vzeroupper` after 32-byte ones would clear the upper
+                        // parts of the vector params still in their registers
+                        self.agg_steps(d, Option.Some(src), size, false)?;
+                    }
                     return Result.Ok(based);
                 }
                 self.home_off[pi] = stack_arg_disp(off)?;
@@ -1291,7 +1298,7 @@ impl cg.Cg {
             }
             let src = asm.Mem.base(asm.RBP, saved[j as usize]);
             match c {
-                abi.VCls.M.{ size, al: _ } => { self.copy_mem(dst, cg.MSrc.Mem(src), size)?; }
+                abi.VCls.M.{ size, al: _ } => { self.copy_agg(dst, cg.MSrc.Mem(src), size)?; }
                 abi.VCls.V.{ size } => { self.copy_mem(dst, cg.MSrc.Mem(src), size)?; }
                 _ => {
                     cg.ck(self.a.mov_rm(asm.Size.Q, cg.S0, src))?;
@@ -1316,7 +1323,7 @@ impl cg.Cg {
                     abi.VCls.M.{ size, al: _ } => {
                         tmp = self.alloc_frame((size + 7) / 8 * 8, 16)?;
                         let src = self.msrc(o)?;
-                        self.copy_mem(asm.Mem.base(asm.RBP, tmp), src, size)?;
+                        self.copy_agg(asm.Mem.base(asm.RBP, tmp), src, size)?;
                         sv = true;
                     }
                     _ => {}
@@ -1335,7 +1342,7 @@ impl cg.Cg {
                 abi.VCls.M.{ size, al: _ } => {
                     let dst = self.hmem(p)?;
                     let src = if is_saved[j as usize] then cg.MSrc.Mem(asm.Mem.base(asm.RBP, saved[j as usize])) else self.msrc(o)?;
-                    self.copy_mem(dst, src, size)?;
+                    self.copy_agg(dst, src, size)?;
                 }
                 _ => {
                     let dst = match self.owned(p) {
@@ -1667,7 +1674,7 @@ impl cg.Cg {
             }
             abi.VCls.M.{ size, al: _ } => {
                 let s = self.msrc(o)?;
-                return self.copy_mem(dst, s, size);
+                return self.copy_agg(dst, s, size);
             }
             abi.VCls.V.{ size } => {
                 let s = self.msrc(o)?;
@@ -1992,9 +1999,11 @@ impl cg.Cg {
                     abi.VCls.M.{ size: n, al: _ } => { size = n; }
                     _ => { return Result.Err(cg.bad("sret of a non-aggregate")); }
                 }
-                let s = self.msrc(o)?;
                 cg.ck(self.a.mov_rm(asm.Size.Q, asm.RAX, asm.Mem.base(asm.RBP, h)))?;
-                return self.copy_mem(asm.Mem.base(asm.RAX, 0), s, size);
+                // the `make` of o wrote the buffer itself
+                if o.kind == model.O_VALUE && o.id == self.sret_made { return Result.Ok(()); }
+                let s = self.msrc(o)?;
+                return self.copy_agg(asm.Mem.base(asm.RAX, 0), s, size);
             }
         }
     }

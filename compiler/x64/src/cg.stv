@@ -535,6 +535,13 @@ pub view struct Cg {
     pub stable: vec.Vec<bool>,
     // Per value: the slot a load reads in place (`NONE`: none).
     pub in_place: vec.Vec<u32>,
+    // Release, per value: where a `make` / `enum.make` may write its parts
+    // (`be.inplace.in_place_makes`); empty otherwise.
+    pub in_make: vec.Vec<u32>,
+    // The `store` a `make` built in place made redundant (`NONE`: none), and the value a `make`
+    // built in the sret buffer (`NONE`: none).
+    pub skip_store: u32,
+    pub sret_made: u32,
     // Per value: its last use in the block being compiled, and the values that have one.
     pub last_use: vec.Vec<u32>,
     pub touched: vec.Vec<u32>,
@@ -699,6 +706,9 @@ impl Cg {
             is_slot: col.filled(nv, false),
             stable: col.filled(nv, true),
             in_place: col.filled(nv, NONE),
+            in_make: vec.Vec::<u32>.new(),
+            skip_store: NONE,
+            sret_made: NONE,
             last_use: col.filled(nv, NONE),
             touched: vec.Vec::<u32>.new(),
             gocc: [OCC_FREE; 16],

@@ -176,7 +176,8 @@ impl cg.Cg {
 
     // Release: whether the `vec.load` i of a whole xmm/ymm is left to the vector op right after
     // it, its only reader, as that op's second operand (VEX only: legacy SSE memory operands must
-    // be aligned).
+    // be aligned). The op computes that operand (`vsrc`) before its result's register, and its
+    // hint is a vector register, never the one the slice or the index is in.
     pub fn fold_vload(&mut self, i: u32, ih: u32) -> Result<bool, cg.Fault> {
         if self.op(i) != tk.IR_T_VEC_DOT_LOAD || !self.vex() || i + 1 >= ih { return Result.Ok(false); }
         let v = self.ins_res(i);

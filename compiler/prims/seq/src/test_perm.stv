@@ -72,3 +72,29 @@ test fn filled_and_iota() {
     debug.assert(col.iota(4).as_slice().eq(&[0u32, 1, 2, 3]), "iota");
     debug.assert(col.iota(0).len() == 0, "iota zero");
 }
+
+struct Span3 {
+    pub a: u8,
+    pub b: u32,
+}
+
+impl Copy for Span3 {}
+
+// Every length around the typed-write limit and the doubling copies, of 1-, 4- and 8-byte
+// elements and of a struct with padding: n elements, each x.
+test fn filled_of_every_length() {
+    let ns = [0usize, 1, 2, 15, 16, 17, 31, 63, 64, 65, 100, 1023, 1024, 1025, 5000];
+    for q in 0..ns.len() {
+        let n = ns[q];
+        let a = col.filled(n, 7u8);
+        let b = col.filled(n, 0xdead_beefu32);
+        let c = col.filled(n, idx.NONE as u64 + 3);
+        let d = col.filled(n, Span3.{ a: 5, b: 9 });
+        let e = col.filled(n, true);
+        debug.assert(a.len() == n && b.len() == n && c.len() == n && d.len() == n && e.len() == n, "lengths");
+        for i in 0..n {
+            debug.assert(a[i] == 7 && b[i] == 0xdead_beef && c[i] == 0xffff_ffff + 3, "int elements");
+            debug.assert(d[i].a == 5 && d[i].b == 9 && e[i], "struct and bool elements");
+        }
+    }
+}

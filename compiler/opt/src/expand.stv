@@ -6,7 +6,9 @@
 // body column, and places each input block, each accepted row's continuation, its fresh values,
 // and its copied constant pool inside `F(f)`. An exclusive scan of the counts gives every fn its
 // segment of the output columns; each fn then writes its segment alone, reading the input module
-// only, so fns are independent of each other and of the order they are written in.
+// only, so fns are independent of each other and of the order they are written in. Runs of
+// consecutive fns are written at once, each into a module of its own whose segments start at 0;
+// the runs' modules are appended in fn order (runs.stv).
 //
 // A fn is written by walking the tree of the copies it holds: `F(g)` inside `F(f)` is `g`'s input
 // body walked under a context, its accepted rows walked in turn, and the result is the copy of
@@ -23,6 +25,7 @@
 // the block the copy's blocks other than its entry and the continuation.
 import facts;
 import decide;
+import runs;
 import ir.canon;
 import ir.generated.ir_text_terminals;
 import ir.model;
@@ -31,6 +34,8 @@ import prims.scan;
 import prims.sort;
 import std.debug;
 import std.idx;
+import std.mem;
+import std.thread;
 import std.vec;
 
 const NONE: u32 = idx.NONE;
@@ -196,11 +201,12 @@ struct Ctx {
 
 impl Copy for Ctx {}
 
-// The output body columns sized by the plan, the segment starts of every fn (an exclusive scan
-// of the counts), the cursors of the fn being written (absolute rows), and the argument stack of
-// its open copies.
+// The output body columns of fns f0.. sized by the plan, the segment starts of each of them (an
+// exclusive scan of the counts; fn f is entry f - f0), the cursors of the fn being written
+// (absolute rows), and the argument stack of its open copies.
 struct Writer {
     o: model.Module,
+    f0: usize,
     io: vec.Vec<u32>,
     oo: vec.Vec<u32>,
     to: vec.Vec<u32>,
@@ -215,12 +221,13 @@ struct Writer {
     ai: vec.Vec<u32>,
 }
 
-fn writer(p: &Plan) -> Writer {
-    let nf = p.nb.len();
-    let bo = scan.offsets(p.nb.as_slice());
-    let vo = scan.offsets(p.nv.as_slice());
-    let co = scan.offsets(p.nc.as_slice());
-    let mut w = Writer.{ o: model.Module.new(), io: scan.offsets(p.ni.as_slice()), oo: scan.offsets(p.no.as_slice()), to: scan.offsets(p.nt.as_slice()), vlo: 0, clo: 0, blo: 0, cb: 0, ci: 0, co: 0, ct: 0, ak: vec.Vec::<u8>.new(), ai: vec.Vec::<u32>.new() };
+// The writer of fns lo..hi.
+fn writer(p: &Plan, lo: usize, hi: usize) -> Writer {
+    let nf = hi - lo;
+    let bo = scan.offsets(&p.nb.as_slice()[lo..hi]);
+    let vo = scan.offsets(&p.nv.as_slice()[lo..hi]);
+    let co = scan.offsets(&p.nc.as_slice()[lo..hi]);
+    let mut w = Writer.{ o: model.Module.new(), f0: lo, io: scan.offsets(&p.ni.as_slice()[lo..hi]), oo: scan.offsets(&p.no.as_slice()[lo..hi]), to: scan.offsets(&p.nt.as_slice()[lo..hi]), vlo: 0, clo: 0, blo: 0, cb: 0, ci: 0, co: 0, ct: 0, ak: vec.Vec::<u8>.new(), ai: vec.Vec::<u32>.new() };
     let nb = bo.as_slice()[nf] as usize;
     let nv = vo.as_slice()[nf] as usize;
     let nc = co.as_slice()[nf] as usize;
@@ -229,11 +236,11 @@ fn writer(p: &Plan) -> Writer {
     let nt = w.to.as_slice()[nf] as usize;
     let o = &mut w.o;
     o.fn_blk_lo.extend_from_slice(&bo.as_slice()[0..nf]);
-    o.fn_blk_n.extend_from_slice(p.nb.as_slice());
+    o.fn_blk_n.extend_from_slice(&p.nb.as_slice()[lo..hi]);
     o.fn_val_lo.extend_from_slice(&vo.as_slice()[0..nf]);
-    o.fn_val_n.extend_from_slice(p.nv.as_slice());
+    o.fn_val_n.extend_from_slice(&p.nv.as_slice()[lo..hi]);
     o.fn_const_lo.extend_from_slice(&co.as_slice()[0..nf]);
-    o.fn_const_n.extend_from_slice(p.nc.as_slice());
+    o.fn_const_n.extend_from_slice(&p.nc.as_slice()[lo..hi]);
     o.blk_val_lo = col.filled(nb, 0u32);
     o.blk_param_n = col.filled(nb, 0u32);
     o.blk_ins_lo = col.filled(nb, 0u32);
@@ -265,13 +272,14 @@ impl Writer {
     // Writes `F(f)` into f's segments: the entry with its params, the slots of the fn and of
     // every copy (X7), then the walk; every segment comes out exactly full.
     fn body(&mut self, m: &model.Module, p: &Plan, f: usize) {
-        self.blo = self.o.fn_blk_lo.as_slice()[f] as usize;
-        self.vlo = self.o.fn_val_lo.as_slice()[f] as usize;
-        self.clo = self.o.fn_const_lo.as_slice()[f] as usize;
+        let x = f - self.f0;
+        self.blo = self.o.fn_blk_lo.as_slice()[x] as usize;
+        self.vlo = self.o.fn_val_lo.as_slice()[x] as usize;
+        self.clo = self.o.fn_const_lo.as_slice()[x] as usize;
         self.cb = self.blo;
-        self.ci = self.io.as_slice()[f] as usize;
-        self.co = self.oo.as_slice()[f] as usize;
-        self.ct = self.to.as_slice()[f] as usize;
+        self.ci = self.io.as_slice()[x] as usize;
+        self.co = self.oo.as_slice()[x] as usize;
+        self.ct = self.to.as_slice()[x] as usize;
         self.ak.clear();
         self.ai.clear();
         let top = Ctx.{ g: f as% u32, np: 0, args_lo: 0, vb: 0, cb: 0, bb: 1, k: NONE, kres: NONE };
@@ -281,9 +289,9 @@ impl Writer {
         self.slots(m, p, top);
         self.walk(m, p, top);
         debug.assert(self.cb == self.blo + p.nb.as_slice()[f] as usize, "the blocks of F(f) are as counted");
-        debug.assert(self.ci == self.io.as_slice()[f + 1] as usize, "the instructions of F(f) are as counted");
-        debug.assert(self.co == self.oo.as_slice()[f + 1] as usize, "the operands of F(f) are as counted");
-        debug.assert(self.ct == self.to.as_slice()[f + 1] as usize, "the targets of F(f) are as counted");
+        debug.assert(self.ci == self.io.as_slice()[x + 1] as usize, "the instructions of F(f) are as counted");
+        debug.assert(self.co == self.oo.as_slice()[x + 1] as usize, "the operands of F(f) are as counted");
+        debug.assert(self.ct == self.to.as_slice()[x + 1] as usize, "the targets of F(f) are as counted");
     }
 
     // The constant pool of c's fn, at c's pool start.
@@ -534,11 +542,53 @@ impl Writer {
 // X on m under the decision d on its facts fx: every body becomes its expanded body `F(f)`, and
 // the module is at level `opt`. The result is not canonical: `canon` numbers it (P1).
 pub fn run(m: &mut model.Module, fx: &facts.Facts, d: &decide.Decision) {
+    let n = runs.count(&*m);
+    run_in(m, fx, d, n);
+}
+
+// X with the fns split into about n runs of about equal expanded instruction counts, written at
+// once.
+pub fn run_in(m: &mut model.Module, fx: &facts.Facts, d: &decide.Decision, n: usize) {
     let p = plan(&*m, fx, d);
-    let mut w = writer(&p);
-    for f in 0..m.fns() {
-        if m.has_body(f) { w.body(&*m, &p, f); }
+    let cuts = runs.cuts_by(p.ni.as_slice(), n);
+    let cs = cuts.as_slice();
+    let mut rs = vec.Vec::<ExpandRun>.with_capacity(cs.len() - 1);
+    for k in 0..cs.len() - 1 {
+        rs.push(ExpandRun.{ lo: cs[k], hi: cs[k + 1], o: model.Module.new() });
     }
-    canon.take_bodies(m, &mut w.o);
+    expand_runs(&*m, &p, rs.as_mut_slice());
+    // The first run's rows start at row 0 in the concatenation too: its module is taken whole.
+    let mut o = model.Module.new();
+    mem.swap(&mut o, &mut rs.as_mut_slice()[0].o);
+    for k in 1..rs.len() {
+        runs.append(&mut o, &rs.as_slice()[k].o);
+        rs.as_mut_slice()[k].o = model.Module.new();
+    }
+    canon.take_bodies(m, &mut o);
     m.level = model.LEVEL_OPT;
+}
+
+// The expanded bodies of fns lo..hi, in a module of their own (fn k is fn lo + k).
+struct ExpandRun {
+    lo: usize,
+    hi: usize,
+    o: model.Module,
+}
+
+fn expand_runs(m: &model.Module, p: &Plan, rs: &mut [ExpandRun]) {
+    if rs.len() == 1 {
+        expand_run(m, p, &mut rs[0]);
+        return;
+    }
+    thread.par_for_mut(rs, fn(_k: usize, r: &mut ExpandRun) {
+        expand_run(m, p, r);
+    });
+}
+
+fn expand_run(m: &model.Module, p: &Plan, r: &mut ExpandRun) {
+    let mut w = writer(p, r.lo, r.hi);
+    for f in r.lo..r.hi {
+        if m.has_body(f) { w.body(m, p, f); }
+    }
+    mem.swap(&mut r.o, &mut w.o);
 }

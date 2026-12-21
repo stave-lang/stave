@@ -1,17 +1,22 @@
 // Memory moves of the code generator: sized loads and normalization of integers, block copies
-// and zeroing through the scratch registers, and the store and load of a value of any class
-// (`store_cls`, `load_cls`), with the normalization of mask lanes read from memory.
+// and zeroing through the scratch registers (aggregates in vector steps), and the store and load
+// of a value of any class (`store_cls`, `load_cls`), with the normalization of mask lanes read
+// from memory.
 import abi;
 import asm;
 import cg;
 import inst;
 import regs;
+import vex_ops;
 import be.layout;
 import ir.arith;
 import ir.model;
 import ir.types;
 import ir.vtypes;
 import std.vec;
+
+// The most vector steps an aggregate move writes out; a longer one loops.
+const AGG_UNROLL: u32 = 16;
 
 fn same_gpr(a: Option<asm.Gpr>, b: Option<asm.Gpr>) -> bool {
     match a {
@@ -249,6 +254,90 @@ impl cg.Cg {
         return Result.Ok(());
     }
 
+    // Copies the `size` bytes of an aggregate (`copy_mem` below 16 bytes or for a literal) in
+    // vector steps through `cg.xs0` (`agg_steps`). dst and a memory src are `[base + disp]`
+    // with a base other than the scratch registers. `xs0` holds nothing across it: only the
+    // moves of aggregate-class values call it.
+    pub fn copy_agg(&mut self, dst: asm.Mem, src: cg.MSrc, size: u32) -> Result<(), cg.Fault> {
+        match src {
+            cg.MSrc.Mem(sm) => {
+                if size < 16 || same_place(sm, dst) { return self.copy_mem(dst, src, size); }
+                return self.agg_steps(dst, Option.Some(sm), size, true);
+            }
+            _ => { return self.copy_mem(dst, src, size); }
+        }
+    }
+
+    // Zeroes the `size` bytes of an aggregate at dst (`zero_mem` below 16 bytes) from a zeroed
+    // `cg.xs0`, as `copy_agg`.
+    pub fn zero_agg(&mut self, dst: asm.Mem, size: u32) -> Result<(), cg.Fault> {
+        if size < 16 { return self.zero_mem(dst, size); }
+        // the VEX form zeroes the upper half too, for the 32-byte steps
+        self.vb(vex_ops.VBin.Pxor, false, cg.xs0(), cg.xs0())?;
+        return self.agg_steps(dst, Option.None, size, true);
+    }
+
+    // Writes `size` bytes (at least 16) at dst: those of src, or (none) the bytes of `xs0`
+    // repeated, whose period divides 16. A step is 16 bytes, 32 on an AVX fn from 64 bytes on
+    // when `wide` (then the `ymm` upper halves are cleaned after it, as after a vector op); the
+    // last step ends at the end, over bytes an earlier one wrote. Up to `AGG_UNROLL` steps are
+    // written out, more run as a loop on `cg.S1`.
+    pub fn agg_steps(&mut self, dst: asm.Mem, src: Option<asm.Mem>, size: u32, wide: bool) -> Result<(), cg.Fault> {
+        let step: u32 = if wide && self.fx.avx && size >= 64 then 32u32 else 16u32;
+        let n = size / step;
+        let mut off: u32 = 0;
+        if n <= AGG_UNROLL {
+            for _k in 0..n {
+                self.agg_step(dst, src, off as i64, step)?;
+                off = off + step;
+            }
+        } else {
+            let (db, dd) = block_base(dst)?;
+            let mut sb = db;
+            let mut sd: i32 = 0;
+            match src {
+                Option.Some(m) => {
+                    let (b, d) = block_base(m)?;
+                    sb = b;
+                    sd = d;
+                }
+                Option.None => {}
+            }
+            if sb.num() == cg.S1.num() || db.num() == cg.S1.num() {
+                return Result.Err(cg.bad("internal: block copy base is a scratch register"));
+            }
+            if sd < -0x7fff_ff00 || dd < -0x7fff_ff00 { return Result.Err(cg.unsup("disp")); }
+            let s = step as% i32;
+            // S1: the byte offset past the next step, from the whole steps' end down to `step`
+            cg.ck(self.a.mov_ri(asm.Size.Q, cg.S1, (n as i64) * (step as i64)))?;
+            let top = self.a.new_label();
+            cg.ck(self.a.bind(top))?;
+            match src {
+                Option.Some(_) => { self.vload(cg.xs0(), asm.Mem.index(sb, cg.S1, asm.Scale.S1, sd - s), step)?; }
+                Option.None => {}
+            }
+            self.vstore(asm.Mem.index(db, cg.S1, asm.Scale.S1, dd - s), cg.xs0(), step)?;
+            cg.ck(self.a.alu_ri(inst.AluOp.Sub, asm.Size.Q, cg.S1, step as i64))?;
+            cg.ck(self.a.jcc(asm.Cond.Ne, top))?;
+            off = n * step;
+        }
+        if off < size {
+            let last = if size - off > 16 then step else 16u32;
+            self.agg_step(dst, src, (size - last) as i64, last)?;
+        }
+        if step == 32 && !(self.rel && self.ywide) { self.vclean()?; }
+        return Result.Ok(());
+    }
+
+    // One step of `agg_steps`: `size` bytes at offset off.
+    fn agg_step(&mut self, dst: asm.Mem, src: Option<asm.Mem>, off: i64, size: u32) -> Result<(), cg.Fault> {
+        match src {
+            Option.Some(m) => { self.vload(cg.xs0(), cg.disp(m, off)?, size)?; }
+            Option.None => {}
+        }
+        return self.vstore(cg.disp(dst, off)?, cg.xs0(), size);
+    }
+
     // Stores the low `nbytes` bytes of the immediate x at dst.
     pub fn store_imm(&mut self, dst: asm.Mem, nbytes: u8, x: i64) -> Result<(), cg.Fault> {
         let s = cg.size_of_bytes(nbytes);
@@ -303,7 +392,7 @@ impl cg.Cg {
             }
             abi.VCls.M.{ size, al: _ } => {
                 let s = self.msrc(o)?;
-                return self.copy_mem(dst, s, size);
+                return self.copy_agg(dst, s, size);
             }
         }
     }
@@ -394,7 +483,7 @@ impl cg.Cg {
             }
             abi.VCls.M.{ size, al: _ } => {
                 let d = self.def_mem(res)?;
-                return self.copy_mem(d, cg.MSrc.Mem(src), size);
+                return self.copy_agg(d, cg.MSrc.Mem(src), size);
             }
         }
     }

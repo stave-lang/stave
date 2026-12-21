@@ -1,0 +1,135 @@
+// The wide-int rows clean-up reads and adds while runs of bodies are cleaned at once. The
+// module's rows are shared and never written then. A run adds each value the module lacks to a
+// pool of its own, row `base + k` for its k-th new value in the order the run first interns
+// them; one value has one row within a run, so the run compares constants as one thread would.
+// Committing the pools into the module run by run in fn order makes the rows one thread interning
+// in fn order makes.
+import ir.model;
+import prims.col;
+import std.idx;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+fn mix(k: u64) -> u64 {
+    let mut x = k;
+    x = x ^ (x >> 33);
+    x = x *% 0xff51afd7ed558ccd;
+    x = x ^ (x >> 33);
+    x = x *% 0xc4ceb9fe1a85ec53;
+    return x ^ (x >> 33);
+}
+
+fn hash(hi: u64, lo: u64) -> usize {
+    return mix(hi ^ mix(lo)) as usize;
+}
+
+// Open addressing over rows `(hi[r], lo[r])` by value, at most half full.
+struct Slots {
+    s: vec.Vec<u32>,
+}
+
+// Slots for n rows.
+fn slots_for(n: usize) -> Slots {
+    let mut cap: usize = 16;
+    while cap < 2 * n + 2 {
+        cap = cap * 2;
+    }
+    return Slots.{ s: col.filled(cap, NONE) };
+}
+
+impl Slots {
+    // The row of value (h, l), or NONE.
+    fn find(&self, hi: &[u64], lo: &[u64], h: u64, l: u64) -> u32 {
+        let mask = self.s.len() - 1;
+        let mut at = hash(h, l) & mask;
+        loop {
+            let r = self.s.as_slice()[at];
+            if r == NONE { return NONE; }
+            if hi[r as usize] == h && lo[r as usize] == l { return r; }
+            at = (at + 1) & mask;
+        }
+    }
+
+    // Adds row r, whose value no row has yet; the slots stay at most half full.
+    fn add(&mut self, hi: &[u64], lo: &[u64], r: u32) {
+        let mask = self.s.len() - 1;
+        let mut at = hash(hi[r as usize], lo[r as usize]) & mask;
+        while self.s.as_slice()[at] != NONE {
+            at = (at + 1) & mask;
+        }
+        self.s.as_mut_slice()[at] = r;
+    }
+}
+
+// The module's rows by value.
+pub struct Index {
+    slots: Slots,
+}
+
+pub fn index(w: &model.Wide) -> Index {
+    let n = w.hi.len();
+    let mut s = slots_for(n);
+    for r in 0..n {
+        if s.find(w.hi.as_slice(), w.lo.as_slice(), w.hi.as_slice()[r], w.lo.as_slice()[r]) == NONE { s.add(w.hi.as_slice(), w.lo.as_slice(), r as% u32); }
+    }
+    return Index.{ slots: s };
+}
+
+// The rows one run adds: row `base + k` is `(hi[k], lo[k])`.
+pub struct Pool {
+    base: u32,
+    hi: vec.Vec<u64>,
+    lo: vec.Vec<u64>,
+    slots: Slots,
+}
+
+// An empty pool for a module of `base` rows.
+pub fn pool(base: usize) -> Pool {
+    return Pool.{ base: col.ids(base), hi: vec.Vec::<u64>.new(), lo: vec.Vec::<u64>.new(), slots: slots_for(0) };
+}
+
+impl Pool {
+    // The row of value (hi, lo): the module's row when w has one, else the pool's.
+    pub fn intern(&mut self, w: &model.Wide, ix: &Index, hi: u64, lo: u64) -> u32 {
+        let r = ix.slots.find(w.hi.as_slice(), w.lo.as_slice(), hi, lo);
+        if r != NONE { return r; }
+        let k = self.slots.find(self.hi.as_slice(), self.lo.as_slice(), hi, lo);
+        if k != NONE { return self.base + k; }
+        let n = self.hi.len();
+        self.hi.push(hi);
+        self.lo.push(lo);
+        if 2 * (n + 1) > self.slots.s.len() {
+            let mut s = slots_for(2 * (n + 1));
+            for j in 0..n {
+                s.add(self.hi.as_slice(), self.lo.as_slice(), j as% u32);
+            }
+            self.slots = s;
+        }
+        let at = col.ids(n);
+        let hs = self.hi.as_slice();
+        let ls = self.lo.as_slice();
+        self.slots.add(hs, ls, at);
+        return self.base + at;
+    }
+
+    // The value of row r, the module's or the pool's.
+    pub fn value(&self, w: &model.Wide, r: u32) -> (u64, u64) {
+        if r < self.base { return (w.hi.as_slice()[r as usize], w.lo.as_slice()[r as usize]); }
+        let k = (r - self.base) as usize;
+        return (self.hi.as_slice()[k], self.lo.as_slice()[k]);
+    }
+
+    // Interns the pool's values into w in pool order; entry k is the row of `base + k`.
+    pub fn commit(&self, w: &mut model.Wide) -> vec.Vec<u32> {
+        let mut to = vec.Vec::<u32>.with_capacity(self.hi.len());
+        for k in 0..self.hi.len() {
+            to.push(w.intern(self.hi.as_slice()[k], self.lo.as_slice()[k]));
+        }
+        return to;
+    }
+
+    pub fn rows_from(&self) -> u32 {
+        return self.base;
+    }
+}

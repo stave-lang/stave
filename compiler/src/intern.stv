@@ -319,15 +319,6 @@ pub fn build(set: &source.SourceSet, t: &lex.Tokens, fl: &files.FileList) -> Int
     let kind = t.kind.as_slice();
     let start = t.start.as_slice();
     let ft = t.file_tok.as_slice();
-    // identifier bytes by value: a table read, not a call per byte
-    let mut idc_c = col.filled(256, false);
-    {
-        let idc = idc_c.as_mut_slice();
-        for b in 0usize..256 {
-            idc[b] = is_idcont(b as% u8);
-        }
-    }
-    let idc = idc_c.as_slice();
     // the identifier count and bytes, and the f-string hole segments; then the identifier
     // candidates are written in place, each identifier read again (cheaper than a length column
     // per token). The holes follow them: a candidate's id does not depend on its position.
@@ -339,10 +330,8 @@ pub fn build(set: &source.SourceSet, t: &lex.Tokens, fl: &files.FileList) -> Int
         for i in ft[f] as usize..ft[f + 1] as usize {
             if kind[i] == terminals.T_IDENT {
                 let s = start[i] as usize;
-                let mut e = s;
-                while e < src.len() && idc[src[e] as usize] { e = e + 1; }
                 nid = nid + 1;
-                nbytes = nbytes + (e - s);
+                nbytes = nbytes + (lex.ident_end(src, s) - s);
             } else if kind[i] == terminals.T_FMT_LIT {
                 fmt_holes(src, start[i] as usize, i as% u32, &mut holes);
             }
@@ -362,11 +351,18 @@ pub fn build(set: &source.SourceSet, t: &lex.Tokens, fl: &files.FileList) -> Int
             let src = set.file(f);
             for i in ft[f] as usize..ft[f + 1] as usize {
                 if kind[i] != terminals.T_IDENT { continue; }
-                let mut e = start[i] as usize;
-                while e < src.len() && idc[src[e] as usize] {
-                    bs[o] = src[e];
-                    o = o + 1;
-                    e = e + 1;
+                let s = start[i] as usize;
+                let e = lex.ident_end(src, s);
+                // a name of at most 16 bytes is one 16-byte move: the bytes it writes past the
+                // name lie below nbytes, at the places of the next names, which are written later
+                if e - s <= 16 && s + 16 <= src.len() && o + 16 <= bs.len() {
+                    u8x16.load(src, s).store(bs, o);
+                    o = o + (e - s);
+                } else {
+                    for q in s..e {
+                        bs[o] = src[q];
+                        o = o + 1;
+                    }
                 }
                 ts[k] = i as% u32;
                 k = k + 1;

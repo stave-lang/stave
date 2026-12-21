@@ -15,6 +15,7 @@ import lay;
 import vex;
 import vex_ops;
 import be.divmagic;
+import be.inplace;
 import be.layout;
 import be.opfam as be_opfam;
 import ir.arith;
@@ -147,6 +148,30 @@ fn is_scratch_gpr(g: asm.Gpr) -> bool {
     return g.num() == cg.S0.num() || g.num() == cg.S1.num();
 }
 
+// Consecutive parts of a `make` that are constant zero: how many, and the bytes lo..hi they span;
+// `top`: the end of the highest part handled so far. A part joins the run only at or past `top`,
+// so the fill never covers a part already stored (a tuple's parts need not ascend).
+struct ZeroRun {
+    n: u32,
+    lo: u64,
+    hi: u64,
+    top: u64,
+}
+
+impl Copy for ZeroRun {}
+
+// The bytes of an integer or float class value, else 0.
+fn scalar_bytes(c: abi.VCls) -> u32 {
+    return match c {
+        abi.VCls.G.{ bytes, signed: _ } => bytes as u32,
+        abi.VCls.X(p) => match p {
+            inst.Prec.F32 => 4u32,
+            inst.Prec.F64 => 8u32,
+        },
+        _ => 0u32,
+    };
+}
+
 enum AddrForm {
     None,
     Scale(asm.Scale),
@@ -154,6 +179,24 @@ enum AddrForm {
 }
 
 impl Copy for AddrForm {}
+
+// A plain int compare with its operands read (`cmp_read`): the test that holds iff the compare
+// does, the left register, and the right operand; `zero`: the right one is 0 (`test l, l`).
+struct CmpRead {
+    c: asm.Cond,
+    l: asm.Gpr,
+    r: cg.GI,
+    zero: bool,
+}
+
+impl Copy for CmpRead {}
+
+// The compare `a op b` with a constant left side moved right: the left operand, the right one,
+// and op mirrored to match.
+fn const_right(op: u16, a: cg.Opnd, b: cg.Opnd) -> (cg.Opnd, cg.Opnd, u16) {
+    if a.kind == model.O_CONST && b.kind != model.O_CONST { return (b, a, be_opfam.mirror_cmp(op)); }
+    return (a, b, op);
+}
 
 // The registers of a division by a constant: the dividend (only read), the result, a scratch,
 // and `rax` / `rdx` of the one-operand multiply; `DR_NONE` marks an operand a step has not.
@@ -503,6 +546,7 @@ impl cg.Cg {
         }
         if op == tk.IR_T_KW_AND { return self.fold_and(i, ih); }
         if op == tk.IR_T_KW_LOAD { return self.fold_load(i, ih); }
+        if vtypes.is_compare(op) { return self.fold_cmp(i, ih); }
         let int_addr = op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_SUB_DOT_WRAP;
         if !int_addr && op != tk.IR_T_ADDR_DOT_ELEM && op != tk.IR_T_ADDR_DOT_FIELD && op != tk.IR_T_ADDR_DOT_ENUM_FIELD {
             return Result.Ok(false);
@@ -514,7 +558,10 @@ impl cg.Cg {
         if a.n < 2 { return Result.Ok(false); }
         let base = self.arg(a, 0)?;
         let index = self.arg(a, 1)?;
-        if base.kind != model.O_VALUE || self.slot_off(base).is_some() { return Result.Ok(false); }
+        // a slot base at a constant offset is a frame address already (`addr_plus`); at a
+        // dynamic index it is `[rbp + index * scale + slot]`
+        let slot_base = self.slot_off(base).is_some();
+        if base.kind != model.O_VALUE || (slot_base && (int_addr || op != tk.IR_T_ADDR_DOT_ELEM)) { return Result.Ok(false); }
         let lim = if i + 1 + window < ih then i + 1 + window else ih;
         // the value the load or store reads as its address, and where its reader may be
         let mut av = v;
@@ -542,7 +589,9 @@ impl cg.Cg {
         match form {
             AddrForm.None => { return Result.Ok(false); }
             AddrForm.Scale(_) => { scaled = true; }
-            AddrForm.Disp(_) => {}
+            AddrForm.Disp(_) => {
+                if slot_base { return Result.Ok(false); }
+            }
         }
         for k in start..lim {
             let ka = self.args(k);
@@ -575,7 +624,9 @@ impl cg.Cg {
                 };
                 if bad_cls { return Result.Ok(false); }
             }
-            // the load or store reads base and index: never past a clobbering instruction
+            // the load or store reads base and index: never past a clobbering instruction, and
+            // as its memory operand (`ptr_mem`), which it computes before any allocation of its
+            // own (`extend_use`)
             if self.clobber_in(i + 1, k) { return Result.Ok(false); }
             let at = self.pos + (k - i);
             self.extend_use(base, at);
@@ -587,10 +638,67 @@ impl cg.Cg {
         return Result.Ok(false);
     }
 
+    // Folds the scalar int compare `%v = op x y` into its one use, the `select` right after it
+    // whose condition it is and whose value has an integer class (not `select v 1 0` or
+    // `select v 0 1`, which are v or its negation): the select compares and picks with one
+    // `cmovcc`. x and y are read there, before the select allocates its arms' register
+    // (`cmp_read`). A compare that reads a folded load or `and` keeps its own instruction (their
+    // operands live only up to it).
+    fn fold_cmp(&mut self, i: u32, ih: u32) -> Result<bool, cg.Fault> {
+        let v = self.ins_res(i);
+        if v == cg.NONE || (v as usize) >= self.uses.len() || self.uses[v as usize] != 1 || i == self.fused || i + 1 >= ih { return Result.Ok(false); }
+        let k = i + 1;
+        if self.op(k) != tk.IR_T_KW_SELECT || k == self.fused { return Result.Ok(false); }
+        let ka = self.args(k);
+        if ka.n != 3 { return Result.Ok(false); }
+        let c = self.arg(ka, 0)?;
+        if c.kind != model.O_VALUE || c.id != v { return Result.Ok(false); }
+        let ta = self.int_const(self.arg(ka, 1)?);
+        let tb = self.int_const(self.arg(ka, 2)?);
+        if (is_one(ta) && is_zero(tb)) || (is_zero(ta) && is_one(tb)) { return Result.Ok(false); }
+        let rt = self.ins_ty(k);
+        if rt == cg.NONE { return Result.Ok(false); }
+        match self.vcls(rt)? {
+            abi.VCls.G.{ bytes: _, signed: _ } => {}
+            _ => { return Result.Ok(false); }
+        }
+        let a = self.args(i);
+        if a.n != 2 { return Result.Ok(false); }
+        let x = self.arg(a, 0)?;
+        let y = self.arg(a, 1)?;
+        if self.is_fn_operand(x) || self.is_fn_operand(y) || self.is_folded_load(x) || self.is_folded_load(y) { return Result.Ok(false); }
+        if self.folded_and(x) != cg.NONE || self.folded_and(y) != cg.NONE { return Result.Ok(false); }
+        let sk = match self.osk(x) {
+            Option.Some(s) => Option.Some(s),
+            Option.None => self.osk(y),
+        };
+        match sk {
+            Option.Some(s) => {
+                match s {
+                    cg.Sk.Float(_) => { return Result.Ok(false); }
+                    _ => {}
+                }
+            }
+            Option.None => { return Result.Ok(false); }
+        }
+        self.extend_use(x, self.pos + 1);
+        self.extend_use(y, self.pos + 1);
+        self.folded[v as usize] = i;
+        return Result.Ok(true);
+    }
+
+    // The compare `fold_cmp` left to the select reading o, else NONE.
+    fn folded_cmp(&self, o: cg.Opnd) -> u32 {
+        if o.kind != model.O_VALUE || (o.id as usize) >= self.folded.len() { return cg.NONE; }
+        let i = self.folded[o.id as usize];
+        if i == cg.NONE || !vtypes.is_compare(self.op(i)) { return cg.NONE; }
+        return i;
+    }
+
     // Folds the int `%v = and x y` into its one use, an `eq` / `ne` of %v and 0 later in the
     // block (within 4 instructions, or the compare its branch emits), which then tests `x & y`
-    // itself; x and y are read there, so their uses extend to it. Never past a clobbering
-    // instruction.
+    // itself; x and y are read there, so their uses extend to it, before the compare allocates
+    // its result (`int_compare`). Never past a clobbering instruction.
     fn fold_and(&mut self, i: u32, ih: u32) -> Result<bool, cg.Fault> {
         let window: u32 = 4;
         let v = self.ins_res(i);
@@ -636,7 +744,8 @@ impl cg.Cg {
     // xor` or compare, or of an `f32` / `f64` `add sub mul div`; the first one only where the
     // op commutes (a compare mirrors) and the other operand is a value. Nothing runs between
     // the load and its use, so memory is unchanged; p, and the base and index of a folded p,
-    // are read there.
+    // are read there, by the memory operand the op computes before any allocation of its own
+    // (`folded_load_mem`).
     fn fold_load(&mut self, i: u32, ih: u32) -> Result<bool, cg.Fault> {
         let v = self.ins_res(i);
         if v == cg.NONE || (v as usize) >= self.uses.len() || (v as usize) >= self.folded.len() || self.uses[v as usize] != 1 { return Result.Ok(false); }
@@ -777,6 +886,18 @@ impl cg.Cg {
             if i != cg.NONE {
                 let a = self.args(i);
                 if a.n < 2 { return Result.Err(cg.bad("internal: folded address")); }
+                match self.slot_off(self.arg(a, 0)?) {
+                    Option.Some(off) => {
+                        match self.addr_form(i)? {
+                            AddrForm.Scale(scale) => {
+                                let idx = self.read_g(self.arg(a, 1)?)?;
+                                return Result.Ok(asm.Mem.index(asm.RBP, idx, scale, off));
+                            }
+                            _ => { return Result.Err(cg.bad("internal: folded slot address")); }
+                        }
+                    }
+                    Option.None => {}
+                }
                 let base = self.read_g(self.arg(a, 0)?)?;
                 match self.addr_form(i)? {
                     AddrForm.Scale(scale) => {
@@ -2075,14 +2196,7 @@ impl cg.Cg {
             cg.ck(self.a.alu_rm(inst.AluOp.Cmp, asm.Size.Q, ar, m))?;
             return Result.Ok((cmp_cond(if first then be_opfam.mirror_cmp(op) else op, signed)?, r));
         }
-        let mut lhs = a;
-        let mut rhs = b;
-        let mut cop = op;
-        if a.kind == model.O_CONST && b.kind != model.O_CONST {
-            lhs = b;
-            rhs = a;
-            cop = be_opfam.mirror_cmp(op);
-        }
+        let (lhs, rhs, cop) = const_right(op, a, b);
         let c = cmp_cond(cop, signed)?;
         let zero = is_zero(self.int_const(rhs));
         let j = if zero then self.folded_and(lhs) else cg.NONE;
@@ -2107,16 +2221,31 @@ impl cg.Cg {
             }
             return Result.Ok((c, r));
         }
-        let ar = self.read_g(lhs)?;
-        let bo = self.read_gi(rhs)?;
+        let k = self.cmp_read(op, signed, a, b)?;
         let r = if dst then self.alloc_g()? else cg.S0;
-        // a compare with 0 sets the flags of `test r, r`: CF and OF clear
-        if zero {
-            self.a.test_rr(asm.Size.Q, ar, ar);
-        } else {
-            self.alu_gi(inst.AluOp.Cmp, asm.Size.Q, ar, bo)?;
-        }
+        self.cmp_emit(k)?;
         return Result.Ok((c, r));
+    }
+
+    // Reads the operands of the plain int compare `a op b` (no folded load or `and`) into
+    // registers, locked until the instruction ends, the constant one right as an immediate when
+    // it fits; emits nothing. Locked, they are never a hint's register, so a user that allocates
+    // its result between this and `cmp_emit` never writes an operand before the compare reads it.
+    fn cmp_read(&mut self, op: u16, signed: bool, a: cg.Opnd, b: cg.Opnd) -> Result<CmpRead, cg.Fault> {
+        let (lhs, rhs, cop) = const_right(op, a, b);
+        let l = self.read_g(lhs)?;
+        let r = self.read_gi(rhs)?;
+        return Result.Ok(CmpRead.{ c: cmp_cond(cop, signed)?, l: l, r: r, zero: is_zero(self.int_const(rhs)) });
+    }
+
+    // The compare `cmp_read` read; a compare with 0 sets the flags of `test l, l`: CF and OF
+    // clear.
+    fn cmp_emit(&mut self, k: CmpRead) -> Result<(), cg.Fault> {
+        if k.zero {
+            self.a.test_rr(asm.Size.Q, k.l, k.l);
+            return Result.Ok(());
+        }
+        return self.alu_gi(inst.AluOp.Cmp, asm.Size.Q, k.l, k.r);
     }
 
     // Compares two scalars (ints, pointers, `bool`, `char`, `f32`, `f64`) and leaves the result
@@ -2288,7 +2417,7 @@ impl cg.Cg {
                     abi.VCls.M.{ size, al: _ } => {
                         let s = self.msrc(o)?;
                         let d = self.def_mem(v)?;
-                        return self.copy_mem(d, s, size);
+                        return self.copy_agg(d, s, size);
                     }
                     abi.VCls.V.{ size } => {
                         let s = self.msrc(o)?;
@@ -2308,6 +2437,33 @@ impl cg.Cg {
                 if one_zero || (is_zero(ka) && is_one(kb)) {
                     let r = self.take_g(c)?;
                     if !one_zero { cg.ck(self.a.alu_ri(inst.AluOp.Xor, asm.Size.D, r, 1))?; }
+                    return self.bind_g(v, r);
+                }
+                let j = self.folded_cmp(c);
+                if j != cg.NONE {
+                    // The compare's operands are read first: a hint may name the register of
+                    // one whose last read is this select (`extend_use`), and locked it is
+                    // refused, so the moves of the arms never overwrite one. The compare comes
+                    // after the moves, which keep the flags it sets.
+                    let ja = self.args(j);
+                    let x = self.arg(ja, 0)?;
+                    let y = self.arg(ja, 1)?;
+                    let sk = match self.osk(x) {
+                        Option.Some(s) => Option.Some(s),
+                        Option.None => self.osk(y),
+                    };
+                    let signed = match sk {
+                        Option.Some(s) => match s {
+                            cg.Sk.Int(t) => t.signed,
+                            _ => false,
+                        },
+                        Option.None => false,
+                    };
+                    let k = self.cmp_read(self.op(j), signed, x, y)?;
+                    let ar = self.read_g(a)?;
+                    let r = self.new_g(b)?;
+                    self.cmp_emit(k)?;
+                    cg.ck(self.a.cmov(k.c, asm.Size.Q, r, asm.Rm.R(ar)))?;
                     return self.bind_g(v, r);
                 }
                 let cr = self.read_g(c)?;
@@ -2490,22 +2646,26 @@ impl cg.Cg {
     // ---- aggregates and enums
 
     // `make`: `args` are the fields or elements.
+    // Writes each part at its offset; parts that are constant zero, next to each other, are one
+    // zero fill (`ZeroRun`), and an array of one repeated constant scalar of 32 bytes or more is
+    // its 16-byte pattern stored in vector steps.
     pub fn make(&mut self, args: cg.Args, rt: u32, v: u32) -> Result<(), cg.Fault> {
         self.layout_of(rt)?;
-        let d = self.def_mem(v)?;
-        let (_, _, _, sh) = lay.of(&self.cx.layouts, rt);
+        let (_, lsize, _, sh) = lay.of(&self.cx.layouts, rt);
         if sh == layout.SH_FIELDS {
             let nf = lay.fields(&self.cx.layouts, rt);
             if nf != (args.n as usize) {
                 return Result.Err(cg.bad("make: operand count differs from the field count"));
             }
+            let d = self.make_place(args, v)?;
+            let mut run = ZeroRun.{ n: 0, lo: 0, hi: 0, top: 0 };
             for k in 0..nf {
                 let (_, off, ft) = lay.field(&self.cx.layouts, rt, k);
                 let c = self.vcls(ft)?;
                 let o = self.arg(args, k as% u32)?;
-                self.store_cls(o, c, cg.disp(d, off as% i64)?)?;
+                run = self.make_part(d, run, off, c, o)?;
             }
-            return Result.Ok(());
+            return self.zero_run(d, run);
         }
         if sh == layout.SH_ARRAY {
             let (_, elem, stride, len) = lay.array(&self.cx.layouts, self.m, rt);
@@ -2513,17 +2673,119 @@ impl cg.Cg {
                 return Result.Err(cg.bad("make: operand count differs from the array length"));
             }
             let c = self.vcls(elem)?;
+            let d = self.make_place(args, v)?;
+            if lsize >= 32 && lsize <= 0xffff_ffff && self.make_repeat(d, args, c, stride, lsize as% u32)? { return Result.Ok(()); }
+            let mut run = ZeroRun.{ n: 0, lo: 0, hi: 0, top: 0 };
             for k in 0..args.n {
-                let mut off: i64 = 0;
                 match checked_mul_i64(k as u64, stride) {
-                    Option.Some(o) => { off = o; }
+                    Option.Some(_) => {}
                     Option.None => { return Result.Err(cg.unsup("displacement out of range")); }
                 }
-                self.store_cls(self.arg(args, k)?, c, cg.disp(d, off)?)?;
+                run = self.make_part(d, run, (k as u64) * stride, c, self.arg(args, k)?)?;
             }
-            return Result.Ok(());
+            return self.zero_run(d, run);
         }
         return Result.Err(cg.bad("make of a non-aggregate type"));
+    }
+
+    // Where `make` / `enum.make` v writes its parts: `[p]` or the caller's result buffer when the
+    // plan builds it in place (`be.inplace.in_place_makes`; the `store` of it is then skipped, or
+    // the `ret` only passes the buffer's address), else v's own home. An operand that is a load
+    // read in place keeps v in its home: its bytes may be the ones the parts overwrite.
+    fn make_place(&mut self, args: cg.Args, v: u32) -> Result<asm.Mem, cg.Fault> {
+        let vi = v as usize;
+        if vi >= self.in_make.len() || self.in_make[vi] == cg.NONE { return self.def_mem(v); }
+        for k in 0..args.n {
+            let o = self.arg(args, k)?;
+            if o.kind == model.O_VALUE && (o.id as usize) < self.in_place.len() && self.in_place[o.id as usize] != cg.NONE { return self.def_mem(v); }
+        }
+        let p = self.in_make[vi];
+        if p == inplace.MAKE_RET {
+            match self.sret_home {
+                Option.Some(h) => {
+                    let r = self.alloc_g()?;
+                    cg.ck(self.a.mov_rm(asm.Size.Q, r, asm.Mem.base(asm.RBP, h)))?;
+                    self.sret_made = v;
+                    return Result.Ok(asm.Mem.base(r, 0));
+                }
+                Option.None => { return self.def_mem(v); }
+            }
+        }
+        let m = self.ptr_mem(cg.Opnd.{ kind: model.O_VALUE, id: p })?;
+        self.skip_store = self.cur_inst + 1;
+        return Result.Ok(m);
+    }
+
+    // The bytes of part o of class c when it is a constant zero scalar, else 0.
+    fn zero_part(&self, o: cg.Opnd, c: abi.VCls) -> u32 {
+        if o.kind != model.O_CONST { return 0; }
+        let size = scalar_bytes(c);
+        match self.const_bits(o) {
+            Option.Some(x) => { return if x == 0 then size else 0u32; }
+            Option.None => { return 0; }
+        }
+    }
+
+    // Part o (class c) at offset off of d: added to the run of zero parts, or stored after the
+    // run before it is written.
+    fn make_part(&mut self, d: asm.Mem, run: ZeroRun, off: u64, c: abi.VCls, o: cg.Opnd) -> Result<ZeroRun, cg.Fault> {
+        let z = self.zero_part(o, c) as u64;
+        if z != 0 && off >= run.top {
+            if run.n == 0 { return Result.Ok(ZeroRun.{ n: 1, lo: off, hi: off + z, top: off + z }); }
+            return Result.Ok(ZeroRun.{ n: run.n + 1, lo: run.lo, hi: off + z, top: off + z });
+        }
+        self.zero_run(d, run)?;
+        if off > 0x7fff_ffff { return Result.Err(cg.unsup("displacement out of range")); }
+        self.store_cls(o, c, cg.disp(d, off as% i64)?)?;
+        let (hs, _) = c.home();
+        let sb = scalar_bytes(c);
+        let end = off + (if sb != 0 then sb as u64 else hs as u64);
+        return Result.Ok(ZeroRun.{ n: 0, lo: 0, hi: 0, top: if end > run.top then end else run.top });
+    }
+
+    // Zeroes the bytes of a run of zero parts (with the padding between them, which belongs to
+    // the aggregate too): one part as its own store, more as one fill.
+    fn zero_run(&mut self, d: asm.Mem, run: ZeroRun) -> Result<(), cg.Fault> {
+        if run.n == 0 { return Result.Ok(()); }
+        if run.hi > 0x7fff_ffff { return Result.Err(cg.unsup("displacement out of range")); }
+        let at = cg.disp(d, run.lo as% i64)?;
+        let size = (run.hi - run.lo) as% u32;
+        if run.n == 1 { return self.zero_mem(at, size); }
+        return self.zero_agg(at, size);
+    }
+
+    // An array of `size` bytes (at least 32) whose elements are all one constant other than zero,
+    // of an integer or float class without padding (stride 1, 2, 4, or 8): its 16-byte pattern
+    // from the pool, stored in 16-byte steps. False: another form.
+    fn make_repeat(&mut self, d: asm.Mem, args: cg.Args, c: abi.VCls, stride: u64, size: u32) -> Result<bool, cg.Fault> {
+        let w = scalar_bytes(c) as u64;
+        if w == 0 || w != stride || args.n == 0 { return Result.Ok(false); }
+        let first = self.arg(args, 0)?;
+        if first.kind != model.O_CONST { return Result.Ok(false); }
+        let mut bits: i64 = 0;
+        match self.const_bits(first) {
+            Option.Some(x) => { bits = x; }
+            Option.None => { return Result.Ok(false); }
+        }
+        if bits == 0 { return Result.Ok(false); }
+        for k in 1..args.n {
+            let o = self.arg(args, k)?;
+            if o.kind != model.O_CONST { return Result.Ok(false); }
+            match self.const_bits(o) {
+                Option.Some(x) => {
+                    if x != bits { return Result.Ok(false); }
+                }
+                Option.None => { return Result.Ok(false); }
+            }
+        }
+        let mut pat = vec.Vec::<u8>.with_capacity(16);
+        for k in 0..16u64 {
+            pat.push((bits >> (((k % w) * 8) as% i64)) as% u8);
+        }
+        let m = self.vpool_mem(pat.as_slice());
+        self.vload(cg.xs0(), m, 16)?;
+        self.agg_steps(d, Option.None, size, false)?;
+        return Result.Ok(true);
     }
 
     // Bounds-checks a dynamic array index and returns the element address in a fresh register.
@@ -2602,7 +2864,7 @@ impl cg.Cg {
             match const_elem(self.int_const(k), len) {
                 Option.Some(kc) => {
                     let d = self.def_mem(v)?;
-                    self.copy_mem(d, src, size)?;
+                    self.copy_agg(d, src, size)?;
                     let mut off: i64 = 0;
                     // Zero-sized elements stay at offset 0 even when the constant index exceeds `i64::MAX`.
                     if stride != 0 {
@@ -2615,7 +2877,7 @@ impl cg.Cg {
                 }
                 Option.None => {
                     let d = self.def_mem(v)?;
-                    self.copy_mem(d, src, size)?;
+                    self.copy_agg(d, src, size)?;
                     dst = self.elem_ptr(d, k, stride, len)?;
                 }
             }
@@ -2624,7 +2886,7 @@ impl cg.Cg {
         }
         let (off, ft) = self.field(rt, k)?;
         let d = self.def_mem(v)?;
-        self.copy_mem(d, src, size)?;
+        self.copy_agg(d, src, size)?;
         let dst = cg.disp(d, off)?;
         let c = self.vcls(ft)?;
         return self.store_cls(val, c, dst);
@@ -2649,8 +2911,8 @@ impl cg.Cg {
             return Result.Err(cg.bad("enum.make: operand count differs from the variant's fields"));
         }
         if lsize > 0xffff_ffff { return Result.Err(cg.unsup("enum too large")); }
-        let d = self.def_mem(v)?;
-        self.zero_mem(d, lsize as% u32)?;
+        let d = self.make_place(args, v)?;
+        self.zero_agg(d, lsize as% u32)?;
         self.store_imm(d, 4, tag as i64)?;
         for k in 0..nf {
             let (_, off, ft) = lay.variant_field(&self.cx.layouts, rt, tag, k);

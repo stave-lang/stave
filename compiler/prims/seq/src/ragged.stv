@@ -3,7 +3,15 @@
 //
 // Built by appending: `push` adds to the open row, `end_row` closes it. The rows read back are
 // the closed ones; elements of the open row are in `data()` but in no row.
+//
+// Invariant: off starts as [0] and only `end_row` appends to it, each time data.len() (`col.ids`
+// traps past u32::MAX, so the offset never wraps), and data only grows (`push`, `push_row`); no
+// other code writes either field. So off is never empty, its entries never decrease, and the last
+// is at most data.len(): once i + 1 < off.len() holds, off[i] <= off[i + 1] <= data.len(), so
+// `row_len` subtracts without a check and `row` takes data[off[i]..off[i + 1]] without the range
+// checks of a sub-slice.
 import col;
+import std.mem;
 import std.vec;
 
 pub struct Ragged<T> {
@@ -18,9 +26,9 @@ impl<T> Ragged<T> {
         return Ragged.{ off: off, data: vec.Vec::<T>.new() };
     }
 
-    // The number of closed rows.
+    // The number of closed rows (off is never empty).
     pub fn rows(&self) -> usize {
-        return self.off.len() - 1;
+        return self.off.len() -% 1;
     }
 
     // Appends x to the open row.
@@ -48,17 +56,22 @@ impl<T> Ragged<T> {
         return self.off.as_slice()[i] as usize;
     }
 
+    // The length of row i (traps unless i < rows(), as `row`).
     pub fn row_len(&self, i: usize) -> usize {
         let o = self.off.as_slice();
-        return (o[i + 1] - o[i]) as usize;
+        let b = o[i + 1];
+        return (b -% o[i]) as usize;
     }
 
-    // Row i (`Bounds` unless i < rows()).
+    // Row i (`Bounds` unless i < rows(); `Overflow` for i = usize max). The index i + 1 is tested
+    // first, so i < off.len() holds at the read of off[i], and data[a..b] is in range by the
+    // invariant (file head).
     pub fn row(&self, i: usize) -> &[T] from self {
         let o = self.off.as_slice();
-        let a = o[i] as usize;
         let b = o[i + 1] as usize;
-        return &self.data.as_slice()[a..b];
+        let a = o[i] as usize;
+        let d = mem.slice_ptr(self.data.as_slice());
+        return unsafe("off[i] <= off[i + 1] <= data.len() (file head): the a..b elements of data, initialized and owned by self") mem.slice(self, mem.offset(d, a), b -% a);
     }
 }
 

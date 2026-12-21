@@ -5,7 +5,9 @@
 // A body is taken out of the module into a `Body` (ids local to the fn: blocks in stored order,
 // values and constant rows as the model numbers them), cleaned, and written back as new segments
 // of the module's columns when a round changed it. The rows it held before are then referenced by
-// nothing; `canon`, which runs after `C*` (P1), rebuilds the columns without them.
+// nothing; `canon`, which runs after `C*` (P1), rebuilds the columns without them. Runs of
+// consecutive fns are cleaned at once, each into a module of its own (runs.stv) with wide-int rows
+// of its own (wides.stv), and copied back in fn order.
 //
 // - C1 and C2 replace a value by an operand through one replacement per value, followed to its
 //   end when operands are rewritten, so a substitution of all blocks at once is one rewrite.
@@ -15,7 +17,10 @@
 //   keeps the instruction.
 import facts;
 import fconst;
+import runs;
+import wides;
 import ir.arith;
+import ir.baudit;
 import ir.generated.ir_text_terminals as term;
 import ir.generated.opt_table;
 import ir.grammar;
@@ -26,6 +31,7 @@ import prims.scan;
 import std.debug;
 import std.idx;
 import std.mem;
+import std.thread;
 import std.vec;
 
 const NONE: u32 = idx.NONE;
@@ -144,7 +150,7 @@ impl Classes {
 }
 
 // One body under clean-up.
-struct Body {
+view struct Body {
     // operand rows: kind and id (a value of the fn, a row of `ck`/`cb`, or the model's id)
     ok: vec.Vec<u8>,
     oi: vec.Vec<u32>,
@@ -187,10 +193,12 @@ struct Body {
     vlo: usize,
     nv0: usize,
     xty: vec.Vec<u32>,
+    // the wide-int rows of the run that cleans the body
+    w: &mut wides.Pool,
 }
 
-// The body of fn f.
-fn take(m: &model.Module, f: usize) -> Body {
+// The body of fn f; its constants' new wide-int rows go to w.
+fn take(m: &model.Module, f: usize, w: &mut wides.Pool) -> Body from w {
     let nv = m.fn_val_n.as_slice()[f] as usize;
     let clo = m.fn_const_lo.as_slice()[f] as usize;
     let nc = m.fn_const_n.as_slice()[f] as usize;
@@ -227,6 +235,7 @@ fn take(m: &model.Module, f: usize) -> Body {
         vlo: m.fn_val_lo.as_slice()[f] as usize,
         nv0: nv,
         xty: vec.Vec::<u32>.new(),
+        w: w,
     };
     b.ck.extend_from_slice(&m.const_kind.as_slice()[clo..clo + nc]);
     b.cb.extend_from_slice(&m.const_bits.as_slice()[clo..clo + nc]);
@@ -444,8 +453,9 @@ impl Body {
     // Operand row x as an int constant: (is one, hi, lo).
     fn int_const(&self, m: &model.Module, x: usize) -> (bool, u64, u64) {
         if !self.is_int_const(x) { return (false, 0, 0); }
-        let w = self.cb.as_slice()[self.oi.as_slice()[x] as usize] as usize;
-        return (true, m.wide.hi.as_slice()[w], m.wide.lo.as_slice()[w]);
+        let w = self.cb.as_slice()[self.oi.as_slice()[x] as usize] as% u32;
+        let (hi, lo) = self.w.value(&m.wide, w);
+        return (true, hi, lo);
     }
 
     // The same operand (opt-passes.md section 0) in rows x and y.
@@ -711,7 +721,7 @@ impl Body {
     }
 
     // Whether instruction i folds (C2), and the operand its result becomes.
-    fn fold(&mut self, m: &mut model.Module, cl: &Classes, def: &[u32], i: usize) -> (bool, u8, u32) {
+    fn fold(&mut self, m: &model.Module, cl: &Classes, ix: &wides.Index, def: &[u32], i: usize) -> (bool, u8, u32) {
         let op = self.i_op.as_slice()[i];
         if op == term.IR_T_KW_GET { return self.forward_get(&*m, def, i); }
         let f = cl.fold_of(op, self.i_intr.as_slice()[i]);
@@ -729,8 +739,9 @@ impl Body {
             let (fl, k, hi, bits) = self.float_fold(&*m, op, i, lo, n);
             if fl {
                 let at = col.ids(self.ck.len());
+                let cbits = if k == model.C_INT then self.w.intern(&m.wide, ix, hi, bits) as u64 else bits;
                 self.ck.push(k);
-                self.cb.push(if k == model.C_INT then m.wide.intern(hi, bits) as u64 else bits);
+                self.cb.push(cbits);
                 return (true, model.O_CONST, at);
             }
         }
@@ -749,7 +760,7 @@ impl Body {
             Option.None => (false, b),
         };
         if !ok { return (false, 0, 0); }
-        let w = m.wide.intern(v.hi, v.lo);
+        let w = self.w.intern(&m.wide, ix, v.hi, v.lo);
         let at = col.ids(self.ck.len());
         self.ck.push(model.C_INT);
         self.cb.push(w as u64);
@@ -758,7 +769,7 @@ impl Body {
 
     // C2: folds until no instruction folds; each sweep reads operands through the replacements
     // so far.
-    fn fold_constants(&mut self, m: &mut model.Module, cl: &Classes) -> bool {
+    fn fold_constants(&mut self, m: &model.Module, cl: &Classes, ix: &wides.Index) -> bool {
         let mut def = col.filled(self.rk.len(), NONE);
         for i in 0..self.i_res.len() {
             let r = self.i_res.as_slice()[i];
@@ -777,7 +788,7 @@ impl Body {
                     let olo = self.i_lo.as_slice()[i] as usize;
                     let on = self.i_n.as_slice()[i] as usize;
                     self.rewrite(olo, on);
-                    let (folds, k, id) = self.fold(m, cl, def.as_slice(), i);
+                    let (folds, k, id) = self.fold(m, cl, ix, def.as_slice(), i);
                     if !folds {
                         if self.select_bits(&*m, i) {
                             more = true;
@@ -882,8 +893,9 @@ impl Body {
             let w = self.t_case.as_slice()[g];
             if w == NONE {
                 dflt = g as% u32;
-            } else if m.wide.hi.as_slice()[w as usize] == hi && m.wide.lo.as_slice()[w as usize] == lo {
-                return g as% u32;
+            } else {
+                let (h, l) = self.w.value(&m.wide, w);
+                if h == hi && l == lo { return g as% u32; }
             }
         }
         return dflt;
@@ -1123,7 +1135,7 @@ impl Body {
     // order, `r = op x y` with x the F edge's argument at r's position: `s = select c y e` and
     // then that op on (x, s) (F's arm: `select c e y`); h ends `br J` with those results and the
     // equal arguments. The arms go.
-    fn if_convert(&mut self, m: &mut model.Module, cl: &Classes) -> bool {
+    fn if_convert(&mut self, m: &model.Module, cl: &Classes, ix: &wides.Index) -> bool {
         let (off, into) = self.edges_into();
         let uses = self.use_counts();
         let isrc = self.index_sources(off.as_slice(), into.as_slice());
@@ -1256,7 +1268,8 @@ impl Body {
                 let y = self.resolve(self.ok.as_slice()[ylo], self.oi.as_slice()[ylo]);
                 let ec = col.ids(self.ck.len());
                 self.ck.push(model.C_INT);
-                self.cb.push(m.wide.intern(0, ACC_E[acc_row(self.i_op.as_slice()[i]) as usize]) as u64);
+                let ew = self.w.intern(&m.wide, ix, 0, ACC_E[acc_row(self.i_op.as_slice()[i]) as usize]);
+                self.cb.push(ew as u64);
                 let e = (model.O_CONST, ec);
                 let ty = self.i_ty.as_slice()[i];
                 let v = self.new_value(ty);
@@ -1509,12 +1522,12 @@ impl Body {
         return at;
     }
 
-    // Writes the body as fn f's new segments of m's columns: the live blocks in order, their live
+    // Writes the body as fn g's new segments of m's columns: the live blocks in order, their live
     // instructions, values numbered per block (params, then results), the constant pool as it
-    // stands.
-    fn put(&self, m: &mut model.Module, f: usize) {
+    // stands. The types of the values the body was taken with are those of src.
+    fn put(&self, src: &model.Module, m: &mut model.Module, g: usize) {
         let nb = self.live.len();
-        let vlo = m.fn_val_lo.as_slice()[f] as usize;
+        let vlo = self.vlo;
         let val0 = m.val_ty.len();
         let mut bnum = col.filled(nb, NONE);
         let mut vnum = col.filled(self.rk.len(), NONE);
@@ -1531,7 +1544,7 @@ impl Body {
                 let v = self.pv.as_slice()[j] as usize;
                 vnum.as_mut_slice()[v] = next;
                 next = next + 1;
-                let t = if v < self.nv0 then m.val_ty.as_slice()[vlo + v] else self.xty.as_slice()[v - self.nv0];
+                let t = if v < self.nv0 then src.val_ty.as_slice()[vlo + v] else self.xty.as_slice()[v - self.nv0];
                 m.val_ty.push(t);
             }
             let lo = self.l_lo.as_slice()[b] as usize;
@@ -1541,7 +1554,7 @@ impl Body {
                 if !self.i_live.as_slice()[i] || r == NONE { continue; }
                 vnum.as_mut_slice()[r as usize] = next;
                 next = next + 1;
-                let t = if (r as usize) < self.nv0 then m.val_ty.as_slice()[vlo + r as usize] else self.xty.as_slice()[r as usize - self.nv0];
+                let t = if (r as usize) < self.nv0 then src.val_ty.as_slice()[vlo + r as usize] else self.xty.as_slice()[r as usize - self.nv0];
                 m.val_ty.push(t);
             }
         }
@@ -1577,57 +1590,113 @@ impl Body {
             m.blk_topnd.push(t);
             m.blk_tgt_lo.push(col.ids(m.tgt_blk.len()));
             let glo = self.g_lo.as_slice()[b] as usize;
-            for g in glo..glo + self.g_n.as_slice()[b] as usize {
-                let olo = self.put_operands(m, vnum.as_slice(), self.t_lo.as_slice()[g], self.t_n.as_slice()[g]);
-                m.tgt_blk.push(bnum.as_slice()[self.t_blk.as_slice()[g] as usize]);
+            for x in glo..glo + self.g_n.as_slice()[b] as usize {
+                let olo = self.put_operands(m, vnum.as_slice(), self.t_lo.as_slice()[x], self.t_n.as_slice()[x]);
+                m.tgt_blk.push(bnum.as_slice()[self.t_blk.as_slice()[x] as usize]);
                 m.tgt_opnd_lo.push(olo);
-                m.tgt_opnd_n.push(self.t_n.as_slice()[g]);
-                m.tgt_case.push(self.t_case.as_slice()[g]);
+                m.tgt_opnd_n.push(self.t_n.as_slice()[x]);
+                m.tgt_case.push(self.t_case.as_slice()[x]);
             }
             m.blk_tgt_n.push(self.g_n.as_slice()[b]);
         }
-        m.fn_blk_lo.as_mut_slice()[f] = blk0;
-        m.fn_blk_n.as_mut_slice()[f] = kept;
-        m.fn_val_lo.as_mut_slice()[f] = col.ids(val0);
-        m.fn_val_n.as_mut_slice()[f] = next;
-        m.fn_const_lo.as_mut_slice()[f] = c0;
-        m.fn_const_n.as_mut_slice()[f] = col.ids(self.ck.len());
+        m.fn_blk_lo.as_mut_slice()[g] = blk0;
+        m.fn_blk_n.as_mut_slice()[g] = kept;
+        m.fn_val_lo.as_mut_slice()[g] = col.ids(val0);
+        m.fn_val_n.as_mut_slice()[g] = next;
+        m.fn_const_lo.as_mut_slice()[g] = c0;
+        m.fn_const_n.as_mut_slice()[g] = col.ids(self.ck.len());
     }
 }
 
 // C*: cleans up every body of m, in rounds of C1-C6 until a round changes nothing (C0). Returns
 // the most rounds that changed one body.
 pub fn run(m: &mut model.Module) -> u32 {
+    let n = runs.count(&*m);
+    return run_in(m, n);
+}
+
+// C* over about n runs of consecutive fns at once. A body's rules read only the body, m, and the
+// wide-int rows of its run (wides.stv), so each run cleans its fns into a module of its own; the
+// runs' rows are then interned and the bodies a round changed copied into m, in fn order.
+pub fn run_in(m: &mut model.Module, n: usize) -> u32 {
     let cl = classes(&*m);
+    let ix = wides.index(&m.wide);
+    let cuts = baudit.fn_runs(&*m, n);
+    let cs = cuts.as_slice();
+    let nw = m.wide.hi.len();
+    let mut rs = vec.Vec::<CleanRun>.with_capacity(cs.len() - 1);
+    for k in 0..cs.len() - 1 {
+        rs.push(CleanRun.{ lo: cs[k], hi: cs[k + 1], out: runs.with_fns(cs[k + 1] - cs[k]), put: col.filled(cs[k + 1] - cs[k], false), w: wides.pool(nw), most: 0 });
+    }
+    clean_runs(&*m, &cl, &ix, rs.as_mut_slice());
     let mut most: u32 = 0;
-    for f in 0..m.fns() {
-        if !m.has_body(f) { continue; }
-        let nb = m.fn_blk_n.as_slice()[f];
-        if nb == 0 { continue; }
-        let blo = m.fn_blk_lo.as_slice()[f] as usize;
-        if nb == 1 && m.blk_ins_n.as_slice()[blo] == 0 {
-            let tk = m.blk_tkind.as_slice()[blo];
-            if tk != model.TM_CBR && tk != model.TM_SWITCH { continue; }
+    for k in 0..rs.len() {
+        let r = &rs.as_slice()[k];
+        let to = r.w.commit(&mut m.wide);
+        let wbase = r.w.rows_from() as u64;
+        for f in r.lo..r.hi {
+            if r.put.as_slice()[f - r.lo] { runs.copy_body(&r.out, f - r.lo, m, f, wbase, to.as_slice()); }
         }
-        let mut b = take(&*m, f);
-        let one = nb == 1;
-        let mut rounds: u32 = 0;
-        loop {
-            let c1a = if one then false else b.single_edge_params();
-            let c1b = if one then false else b.same_arg_params();
-            let c1 = c1a || c1b;
-            let c2 = b.fold_constants(m, &cl);
-            let c3a = b.fold_branches(&*m);
-            let c3b = if one then false else b.if_convert(m, &cl);
-            let c3 = c3a || c3b;
-            let c4 = if one then false else b.drop_unreachable();
-            let c5 = if one then false else b.merge_blocks();
-            let c6 = b.drop_dead(&*m, &cl);
-            if !(c1 || c2 || c3 || c4 || c5 || c6) { break; }
-            rounds = rounds + 1;
-        }
-        if rounds > 0 { b.put(m, f); }
-        if rounds > most { most = rounds; }
+        if r.most > most { most = r.most; }
+        rs.as_mut_slice()[k].out = model.Module.new();
     }
     return most;
+}
+
+fn clean_runs(m: &model.Module, cl: &Classes, ix: &wides.Index, rs: &mut [CleanRun]) {
+    if rs.len() == 1 {
+        rs[0].clean(m, cl, ix);
+        return;
+    }
+    thread.par_for_mut(rs, fn(_k: usize, r: &mut CleanRun) {
+        r.clean(m, cl, ix);
+    });
+}
+
+// The fns lo..hi under clean-up: the bodies a round changed (`put`) in out, the run's wide-int
+// rows, and the most rounds that changed one body.
+struct CleanRun {
+    lo: usize,
+    hi: usize,
+    out: model.Module,
+    put: vec.Vec<bool>,
+    w: wides.Pool,
+    most: u32,
+}
+
+impl CleanRun {
+    fn clean(&mut self, m: &model.Module, cl: &Classes, ix: &wides.Index) {
+        for f in self.lo..self.hi {
+            if !m.has_body(f) { continue; }
+            let nb = m.fn_blk_n.as_slice()[f];
+            if nb == 0 { continue; }
+            let blo = m.fn_blk_lo.as_slice()[f] as usize;
+            if nb == 1 && m.blk_ins_n.as_slice()[blo] == 0 {
+                let tk = m.blk_tkind.as_slice()[blo];
+                if tk != model.TM_CBR && tk != model.TM_SWITCH { continue; }
+            }
+            let mut b = take(m, f, &mut self.w);
+            let one = nb == 1;
+            let mut rounds: u32 = 0;
+            loop {
+                let c1a = if one then false else b.single_edge_params();
+                let c1b = if one then false else b.same_arg_params();
+                let c1 = c1a || c1b;
+                let c2 = b.fold_constants(m, cl, ix);
+                let c3a = b.fold_branches(m);
+                let c3b = if one then false else b.if_convert(m, cl, ix);
+                let c3 = c3a || c3b;
+                let c4 = if one then false else b.drop_unreachable();
+                let c5 = if one then false else b.merge_blocks();
+                let c6 = b.drop_dead(m, cl);
+                if !(c1 || c2 || c3 || c4 || c5 || c6) { break; }
+                rounds = rounds + 1;
+            }
+            if rounds > 0 {
+                b.put(m, &mut self.out, f - self.lo);
+                self.put.as_mut_slice()[f - self.lo] = true;
+            }
+            if rounds > self.most { self.most = rounds; }
+        }
+    }
 }

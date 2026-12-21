@@ -3,24 +3,29 @@
 // the result is the position the search ends at, unspecified but never out of range.
 import col;
 import word;
+import std.mem;
 import std.vec;
 
 // The number of elements less than x: the first position whose element is not below x
 // (xs.len() when all are). The answer stays in base..=base + n, n halving each step, and each
 // step picks the next base by a select, not a branch: a search over a column the branch
 // predictor cannot guess costs no mispredictions. base + n <= xs.len() throughout, so no index or
-// sum below wraps.
+// sum below wraps, and every element read (m < base + n, then base < base + 1) is in bounds: the
+// reads take no bounds test.
 pub fn lower_bound<T: word.Word + Copy>(xs: &[T], x: T) -> usize {
     let mut n = xs.len();
     if n == 0 { return 0; }
+    let p = mem.slice_ptr(xs);
     let mut base: usize = 0;
     while n > 1 {
         let half = n >> 1;
         let m = base +% half;
-        base = xs[m].less(x).select(m, base);
+        let y = unsafe("m < base + n <= xs.len(): an element of xs") mem.offset(p, m).read();
+        base = y.less(x).select(m, base);
         n = n -% half;
     }
-    return base +% xs[base].less(x).select(1usize, 0usize);
+    let y = unsafe("n == 1: base < base + n <= xs.len(), an element of xs") mem.offset(p, base).read();
+    return base +% y.less(x).select(1usize, 0usize);
 }
 
 // The number of elements not above x: the first position whose element is above x. Halves

@@ -3,15 +3,21 @@
 // B2 changed the body), B3 chunk bounds, B4 repeated values, B5 dead instructions. B6, the
 // `canon` after them, is the caller's (rule P1, P3).
 //
-// - Bodies are independent: a body's passes read only that body, the type table, and the op
-//   table, and write only that body. The `ptr const T` and `ptr mut T` types B2 reads are interned
-//   before any body, both per slice type of the table, in type order, so no body writes the table
-//   (a type B2 adds comes after every input type).
+// - Bodies are independent: a body's passes read only that body, the type table, the wide-int
+//   rows, and the op table, and write only that body. The `ptr const T` and `ptr mut T` types B2
+//   reads are interned before any body, both per slice type of the table, in type order, so no
+//   body writes the table (a type B2 adds comes after every input type).
+// - So runs of consecutive fns go at once (runs.stv): each run copies its bodies one at a time
+//   into a module of its own (`m` below; `sh` is the whole module, for the type table and the
+//   wide-int rows) and keeps only those a pass changed, which are copied back in fn order. One
+//   run edits the bodies where they lie.
 // - The control flow (`ir.cfg`) is computed once per body: B moves no terminator.
 // - Each pass reads the body the one before wrote (edits.stv): values by their ids in B's input,
 //   new values after them; instructions in print order.
 import edits;
 import facts;
+import runs;
+import ir.baudit;
 import ir.cfg;
 import ir.generated.ir_text_terminals as term;
 import ir.generated.opt_table;
@@ -24,6 +30,7 @@ import prims.perm;
 import prims.sort;
 import std.idx;
 import std.mem;
+import std.thread;
 import std.vec;
 
 const NONE: u32 = idx.NONE;
@@ -78,7 +85,7 @@ impl Ops {
     }
 
     // K2 on instruction row r of fn f.
-    fn removable(&self, m: &model.Module, f: usize, r: usize) -> bool {
+    fn removable(&self, sh: &model.Module, m: &model.Module, f: usize, r: usize) -> bool {
         let op = m.ins_op.as_slice()[r];
         let mut c = opt_table.REMOVABLE_NO;
         if op == term.IR_T_INTR {
@@ -88,11 +95,11 @@ impl Ops {
             c = self.rm.as_slice()[op as usize];
         }
         if c == opt_table.REMOVABLE_YES { return true; }
-        if c == opt_table.REMOVABLE_FLOAT { return m.types.tag_of(m.ins_ty.as_slice()[r]) == types.TK_FLOAT; }
+        if c == opt_table.REMOVABLE_FLOAT { return sh.types.tag_of(m.ins_ty.as_slice()[r]) == types.TK_FLOAT; }
         if c != opt_table.REMOVABLE_CONST_INDEX || m.ins_opnd_n.as_slice()[r] < 2 { return false; }
         let ol = m.ins_opnd_lo.as_slice()[r] as usize;
-        let (k, hi, lo) = int_const(m, f, ol + 1);
-        return vtypes.fixed_index(m, value_ty(m, f, ol), k, hi, lo);
+        let (k, hi, lo) = int_const(sh, m, f, ol + 1);
+        return vtypes.fixed_index(sh, value_ty(m, f, ol), k, hi, lo);
     }
 }
 
@@ -105,14 +112,14 @@ fn value_ty(m: &model.Module, f: usize, x: usize) -> u32 {
 }
 
 // Whether operand row x of fn f is an int constant, and its value as two's-complement (hi, lo).
-fn int_const(m: &model.Module, f: usize, x: usize) -> (bool, u64, u64) {
+fn int_const(sh: &model.Module, m: &model.Module, f: usize, x: usize) -> (bool, u64, u64) {
     if x >= m.opnd_kind.len() || m.opnd_kind.as_slice()[x] != model.O_CONST { return (false, 0, 0); }
     let id = m.opnd_id.as_slice()[x];
     if id >= m.fn_const_n.as_slice()[f] { return (false, 0, 0); }
     let c = m.fn_const_lo.as_slice()[f] as usize + id as usize;
     if m.const_kind.as_slice()[c] != model.C_INT { return (false, 0, 0); }
     let w = m.const_bits.as_slice()[c] as usize;
-    return (true, m.wide.hi.as_slice()[w], m.wide.lo.as_slice()[w]);
+    return (true, sh.wide.hi.as_slice()[w], sh.wide.lo.as_slice()[w]);
 }
 
 // Interns `ptr const T` and `ptr mut T` for the element T of every slice type, in type order.
@@ -128,17 +135,82 @@ fn elem_pointers(m: &mut model.Module) {
 }
 
 pub fn run(m: &mut model.Module) {
+    let n = runs.count(&*m);
+    run_in(m, n);
+}
+
+// B over about n runs of consecutive fns at once.
+pub fn run_in(m: &mut model.Module, n: usize) {
     elem_pointers(m);
     let o = ops(&*m);
-    for f in 0..m.fns() {
-        if m.has_body(f) { body(m, f, &o); }
+    let cuts = baudit.fn_runs(&*m, n);
+    let cs = cuts.as_slice();
+    if cs.len() <= 2 {
+        in_place(m, &o);
+        return;
+    }
+    let mut rs = vec.Vec::<BaseRun>.with_capacity(cs.len() - 1);
+    for k in 0..cs.len() - 1 {
+        rs.push(BaseRun.{ lo: cs[k], hi: cs[k + 1], m: model.Module.new(), changed: col.filled(cs[k + 1] - cs[k], false) });
+    }
+    base_runs(&*m, &o, rs.as_mut_slice());
+    for k in 0..rs.len() {
+        let r = &rs.as_slice()[k];
+        for f in r.lo..r.hi {
+            if r.changed.as_slice()[f - r.lo] { runs.copy_body(&r.m, f - r.lo, m, f, runs.NO_REMAP, vec.Vec::<u32>.new().as_slice()); }
+        }
+        rs.as_mut_slice()[k].m = model.Module.new();
     }
 }
 
-// All of `B` on fn f.
-fn body(m: &mut model.Module, f: usize, o: &Ops) {
+// The fns lo..hi under `B`: which ones a pass changed, and their bodies in m (fn k is fn lo + k).
+struct BaseRun {
+    lo: usize,
+    hi: usize,
+    m: model.Module,
+    changed: vec.Vec<bool>,
+}
+
+// One run: B edits the bodies of m where they lie. The passes read the type table and the
+// wide-int rows through `sh` only, so both move into a module of their own meanwhile.
+fn in_place(m: &mut model.Module, o: &Ops) {
+    let mut sh = model.Module.new();
+    mem.swap(&mut sh.types, &mut m.types);
+    mem.swap(&mut sh.wide, &mut m.wide);
+    for f in 0..m.fns() {
+        if m.has_body(f) { let _ = body(&sh, m, f, o); }
+    }
+    mem.swap(&mut sh.types, &mut m.types);
+    mem.swap(&mut sh.wide, &mut m.wide);
+}
+
+fn base_runs(sh: &model.Module, o: &Ops, rs: &mut [BaseRun]) {
+    thread.par_for_mut(rs, fn(_k: usize, r: &mut BaseRun) {
+        base_run(sh, o, r);
+    });
+}
+
+// Each body of the run is copied into r.m on its own and dropped again when no pass changed it,
+// so r.m holds only the bodies merged back.
+fn base_run(sh: &model.Module, o: &Ops, r: &mut BaseRun) {
+    r.m = runs.with_fns(r.hi - r.lo);
+    let none = vec.Vec::<u32>.new();
+    for k in 0..r.hi - r.lo {
+        if !sh.has_body(r.lo + k) { continue; }
+        let at = runs.mark(&r.m);
+        runs.copy_body(sh, r.lo + k, &mut r.m, k, runs.NO_REMAP, none.as_slice());
+        if body(sh, &mut r.m, k, o) {
+            r.changed.as_mut_slice()[k] = true;
+        } else {
+            runs.drop_from(&mut r.m, k, &at);
+        }
+    }
+}
+
+// All of `B` on fn f of m; whether a pass changed it.
+fn body(sh: &model.Module, m: &mut model.Module, f: usize, o: &Ops) -> bool {
     let nb = m.fn_blk_n.as_slice()[f] as usize;
-    if nb == 0 { return; }
+    if nb == 0 { return false; }
     let blo = m.fn_blk_lo.as_slice()[f] as usize;
     let mut n_ins: usize = 0;
     let mut n_len: usize = 0;
@@ -157,7 +229,7 @@ fn body(m: &mut model.Module, f: usize, o: &Ops) {
             let t = m.ins_ty.as_slice()[r];
             if has_res && t != NONE {
                 if op == term.IR_T_SLICE_DOT_LEN && on == 1 { n_len = n_len + 1; } else if op == term.IR_T_SUB_DOT_SAT && on == 2 { n_chunk = n_chunk + 1; }
-                if o.candidate(op) && on <= 2 && m.types.tag_of(t) == types.TK_INT { n_rep = n_rep + 1; }
+                if o.candidate(op) && on <= 2 && sh.types.tag_of(t) == types.TK_INT { n_rep = n_rep + 1; }
             }
             if op == term.IR_T_ADDR_DOT_ELEM && on == 2 {
                 has_elem = true;
@@ -166,29 +238,31 @@ fn body(m: &mut model.Module, f: usize, o: &Ops) {
             } else if op == term.IR_T_VEC_DOT_STORE && on == 3 {
                 has_elem = true;
             }
-            if !has_rm && has_res && o.removable(m, f, r) { has_rm = true; }
+            if !has_rm && has_res && o.removable(sh, &*m, f, r) { has_rm = true; }
         }
     }
-    if n_ins == 0 { return; }
+    if n_ins == 0 { return false; }
     let min_unify: usize = if nb == 1 then 2 else 1;
     let mut elem_changed = false;
+    let mut changed = false;
     if n_len >= min_unify || n_chunk >= min_unify || n_rep >= 2 {
         let g = cfg.of(&*m, f);
-        if n_len >= min_unify { let _ = unify(m, f, &g, PART_LEN); }
-        if has_elem && elem_addrs(m, f) {
+        if n_len >= min_unify && unify(sh, m, f, &g, PART_LEN) { changed = true; }
+        if has_elem && elem_addrs(sh, m, f) {
             elem_changed = true;
-            let _ = unify(m, f, &g, PART_PTR);
+            let _ = unify(sh, m, f, &g, PART_PTR);
         }
-        if n_chunk >= min_unify { let _ = unify(m, f, &g, PART_CHUNK); }
-        if n_rep >= 2 { let _ = repeats(m, f, &g, o); }
+        if n_chunk >= min_unify && unify(sh, m, f, &g, PART_CHUNK) { changed = true; }
+        if n_rep >= 2 && repeats(sh, m, f, &g, o) { changed = true; }
     } else if has_elem {
-        if elem_addrs(m, f) {
+        if elem_addrs(sh, m, f) {
             elem_changed = true;
             let g = cfg.of(&*m, f);
-            let _ = unify(m, f, &g, PART_PTR);
+            let _ = unify(sh, m, f, &g, PART_PTR);
         }
     }
-    if has_rm || elem_changed { let _ = dead(m, f, o); }
+    if (has_rm || elem_changed) && dead(sh, m, f, o) { changed = true; }
+    return changed || elem_changed;
 }
 
 // `order` stably sorted by keys[order[i]].
@@ -238,7 +312,7 @@ struct Parts {
     lo: vec.Vec<u64>,
 }
 
-fn parts(m: &model.Module, f: usize, e: &edits.Edit, kind: u8) -> Parts {
+fn parts(sh: &model.Module, m: &model.Module, f: usize, e: &edits.Edit, kind: u8) -> Parts {
     let want = if kind == PART_LEN then term.IR_T_SLICE_DOT_LEN else if kind == PART_PTR then term.IR_T_SLICE_DOT_PTR else term.IR_T_SUB_DOT_SAT;
     let arity: u32 = if kind == PART_CHUNK then 2 else 1;
     let mut p = Parts.{ k: vec.Vec::<u32>.new(), s: vec.Vec::<u32>.new(), key: vec.Vec::<u64>.new(), hi: vec.Vec::<u64>.new(), lo: vec.Vec::<u64>.new() };
@@ -252,7 +326,7 @@ fn parts(m: &model.Module, f: usize, e: &edits.Edit, kind: u8) -> Parts {
         let mut hi: u64 = 0;
         let mut lo: u64 = 0;
         if kind == PART_CHUNK {
-            let (ok, h, l) = int_const(m, f, x + 1);
+            let (ok, h, l) = int_const(sh, m, f, x + 1);
             if !ok { continue; }
             hi = h ^ SIGN;
             lo = l;
@@ -270,9 +344,9 @@ fn parts(m: &model.Module, f: usize, e: &edits.Edit, kind: u8) -> Parts {
 // B1 (and B2', B3): every group of parts with one (s, t, k) that moves becomes its first part at
 // the place of s, the others reading its result. Groups go in ascending (s, t, k) order, so at
 // one place in that order.
-fn unify(m: &mut model.Module, f: usize, g: &cfg.Cfg, kind: u8) -> bool {
+fn unify(sh: &model.Module, m: &mut model.Module, f: usize, g: &cfg.Cfg, kind: u8) -> bool {
     let mut e = edits.Edit.new(&*m, f);
-    let p = parts(&*m, f, &e, kind);
+    let p = parts(sh, &*m, f, &e, kind);
     let n = p.k.len();
     if n == 0 { return false; }
     let mut order = col.iota(n);
@@ -324,19 +398,19 @@ fn unify(m: &mut model.Module, f: usize, g: &cfg.Cfg, kind: u8) -> bool {
 // The element pointer of a value of type t that B2 rewrites (a `ref` or `ptr` to `slice T`, T
 // neither an array nor a slice), else NONE: `ptr mut T` when t is mutable, else `ptr const T`, the
 // mutability the verifier requires of a pointer made from t.
-fn elem_ptr(m: &model.Module, t: u32) -> u32 {
-    let tag = m.types.tag_of(t);
+fn elem_ptr(sh: &model.Module, t: u32) -> u32 {
+    let tag = sh.types.tag_of(t);
     if tag != types.TK_REF && tag != types.TK_PTR { return NONE; }
-    let inner = m.types.b_of(t);
-    if m.types.tag_of(inner) != types.TK_SLICE { return NONE; }
-    let el = m.types.a_of(inner);
-    let et = m.types.tag_of(el);
+    let inner = sh.types.b_of(t);
+    if sh.types.tag_of(inner) != types.TK_SLICE { return NONE; }
+    let el = sh.types.a_of(inner);
+    let et = sh.types.tag_of(el);
     if et == types.TK_ARRAY || et == types.TK_SLICE { return NONE; }
-    return m.types.find(types.TK_PTR, m.types.a_of(t), el, vec.Vec::<u32>.new().as_slice());
+    return sh.types.find(types.TK_PTR, sh.types.a_of(t), el, vec.Vec::<u32>.new().as_slice());
 }
 
 // B2: `slice.ptr` before every element access through a slice reference, which then reads it.
-fn elem_addrs(m: &mut model.Module, f: usize) -> bool {
+fn elem_addrs(sh: &model.Module, m: &mut model.Module, f: usize) -> bool {
     let mut e = edits.Edit.new(&*m, f);
     let vlo = m.fn_val_lo.as_slice()[f] as usize;
     for k in 0..e.len() {
@@ -348,7 +422,7 @@ fn elem_addrs(m: &mut model.Module, f: usize) -> bool {
         if m.opnd_kind.as_slice()[x] != model.O_VALUE { continue; }
         let s = m.opnd_id.as_slice()[x];
         if s >= e.nv { continue; }
-        let pt = elem_ptr(&*m, m.val_ty.as_slice()[vlo + s as usize]);
+        let pt = elem_ptr(sh, m.val_ty.as_slice()[vlo + s as usize]);
         if pt == NONE { continue; }
         let pv = e.value(pt);
         let olo = edits.value_operand(m, s);
@@ -364,13 +438,13 @@ fn elem_addrs(m: &mut model.Module, f: usize) -> bool {
 
 // Operand j of the operand rows olo..olo + on of fn f as a key word: none, a value by id, an int
 // constant by value (its wide-int row), any other operand by kind and id.
-fn arg_key(m: &model.Module, f: usize, olo: usize, on: usize, j: usize) -> u64 {
+fn arg_key(sh: &model.Module, m: &model.Module, f: usize, olo: usize, on: usize, j: usize) -> u64 {
     if j >= on { return 0; }
     let x = olo + j;
     let kind = m.opnd_kind.as_slice()[x];
     let id = m.opnd_id.as_slice()[x] as u64;
     if kind == model.O_VALUE { return (1u64 << 32) | id; }
-    let (ok, _, _) = int_const(m, f, x);
+    let (ok, _, _) = int_const(sh, m, f, x);
     if ok {
         let c = m.fn_const_lo.as_slice()[f] as usize + id as usize;
         return (2u64 << 32) | m.const_bits.as_slice()[c];
@@ -406,7 +480,7 @@ impl Scope {
 }
 
 // B4: per body, the candidates' key classes, then the preorder walk of the dominator tree.
-fn repeats(m: &mut model.Module, f: usize, g: &cfg.Cfg, o: &Ops) -> bool {
+fn repeats(sh: &model.Module, m: &mut model.Module, f: usize, g: &cfg.Cfg, o: &Ops) -> bool {
     let mut e = edits.Edit.new(&*m, f);
     let n = e.len();
     if g.nb == 0 { return false; }
@@ -420,13 +494,13 @@ fn repeats(m: &mut model.Module, f: usize, g: &cfg.Cfg, o: &Ops) -> bool {
         let op = m.ins_op.as_slice()[r];
         let on = m.ins_opnd_n.as_slice()[r] as usize;
         if m.ins_res.as_slice()[r] == NONE || t == NONE || !o.candidate(op) || on > 2 { continue; }
-        let tag = m.types.tag_of(t);
+        let tag = sh.types.tag_of(t);
         if tag != types.TK_INT && tag != types.TK_BOOL { continue; }
         let ol = m.ins_opnd_lo.as_slice()[r] as usize;
         ck.push(k as% u32);
         w0.push(((op as u64) << 32) | (t as u64));
-        w1.push(arg_key(&*m, f, ol, on, 0));
-        w2.push(arg_key(&*m, f, ol, on, 1));
+        w1.push(arg_key(sh, &*m, f, ol, on, 0));
+        w2.push(arg_key(sh, &*m, f, ol, on, 1));
     }
     let nc = ck.len();
     if nc < 2 { return false; }
@@ -491,7 +565,7 @@ fn repeats(m: &mut model.Module, f: usize, g: &cfg.Cfg, o: &Ops) -> bool {
 }
 
 // B5: the removable instructions whose result nothing live reads go, transitively.
-fn dead(m: &mut model.Module, f: usize, o: &Ops) -> bool {
+fn dead(sh: &model.Module, m: &mut model.Module, f: usize, o: &Ops) -> bool {
     let mut e = edits.Edit.new(&*m, f);
     let nv = e.nv as usize;
     let n = e.len();
@@ -519,7 +593,7 @@ fn dead(m: &mut model.Module, f: usize, o: &Ops) -> bool {
         let r = e.row.as_slice()[k] as usize;
         let v = m.ins_res.as_slice()[r];
         if v == NONE || v as usize >= nv || uses.as_slice()[v as usize] != 0 { continue; }
-        if o.removable(&*m, f, r) { work.push(k as% u32); }
+        if o.removable(sh, &*m, f, r) { work.push(k as% u32); }
     }
     while work.len() > 0 {
         let top = work.len() - 1;
@@ -537,7 +611,7 @@ fn dead(m: &mut model.Module, f: usize, o: &Ops) -> bool {
             if c == 0 { continue; }
             uses.as_mut_slice()[v] = c - 1;
             let d = def.as_slice()[v];
-            if c == 1 && d != NONE && o.removable(&*m, f, e.row.as_slice()[d as usize] as usize) { work.push(d); }
+            if c == 1 && d != NONE && o.removable(sh, &*m, f, e.row.as_slice()[d as usize] as usize) { work.push(d); }
         }
     }
     let changed = e.changed();

@@ -88,15 +88,17 @@ phase module and the output may hold one.
 | `IF_ARM` | `limits.if_arm` | 3 | the most weight of moved instructions of an arm that accumulates (C3b) |
 | `IF_PLAIN` | `limits.if_plain` | 0 | the most weight of moved instructions of an arm that does not (C3b) |
 | `IF_SELECT` | `limits.if_select` | 1 | the most plain selects of one if-conversion (C3b) |
-| `CHEAP` | `limits.cheap` | 2 | a candidate with `SB(g) = 0` and `S(g) <= W_CALL + CHEAP` is accepted whatever the budget (D4) |
+| `CHEAP` | `limits.cheap` | 3 | a candidate with `SB(g) = 0` and `S(g) <= W_CALL + CHEAP` is accepted whatever the budget (D4) |
 | `w(term)` | `term.*` | `cbr` 1, `switch` 2, `br` `ret` `unreachable` 0 | terminator weights |
 | `w(op)`, `removable`, `fold` | `[[op]]` | per op | instruction weight; rules C2, C6, B5 |
 | inlined known items | `inline` column of `known.toml` | `SetUserSite` (`runtime.panic.set_user_site`) | rule F8 |
 
 Op weights: `slot` 0; `call`, `call.ind` 3; `intrinsic.*` 2; every other op 1. The weights,
-`T`, `LOOP_SCALE`, `CAP`, and the slot limits are tunable data: changing them changes no rule,
-within K3. `T_LOOP` (saturating product) is never below `T`, and `T = 0` inlines nothing in a loop
-either.
+`T`, `LOOP_SCALE`, `CAP`, `CHEAP`, and the slot limits are tunable data: changing them changes no
+rule, within K3. With the table's `W_CALL` = 3, `W_CALL + CHEAP` = 6 is the weight of a getter
+that builds a slice from two fields of its param (two `addr.field`, two `load`, a pointer `cast`,
+`slice.make`), so such a getter is cheap in every caller. `T_LOOP` (saturating product) is never
+below `T`, and `T = 0` inlines nothing in a loop either.
 
 `DEPTH` = 8 is not a table key: the post-opt bounds audit (cli.md) keys a reloaded address by its
 root and the constant `addr.field` steps up to it, at most `DEPTH - 1` = 7 of them; an address

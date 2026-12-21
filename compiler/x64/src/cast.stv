@@ -467,7 +467,14 @@ impl cg.Cg {
                     Option.Some(it) => { s = it; }
                     Option.None => { return Result.Err(cg.bad("cast source")); }
                 }
-                if kind == vtypes.C_WRAP && !wrap_keeps(s, t) { return self.wrap_int(a, t, v); }
+                if kind == vtypes.C_WRAP && !wrap_keeps(s, t) {
+                    if self.stored_next_at(v, (t.bits / 8) as u32)? {
+                        // the store writes the low bytes alone: they are the result already
+                        let r = self.take_g(a)?;
+                        return self.bind_g(v, r);
+                    }
+                    return self.wrap_int(a, t, v);
+                }
                 let r = self.take_g(a)?;
                 if kind == vtypes.C_SAT {
                     self.sat_clamp(r, s, t)?;
@@ -491,6 +498,29 @@ impl cg.Cg {
                     _ => { return Result.Err(unsup_pair("cast ", fk, to)); }
                 }
             }
+        }
+    }
+
+    // Release: v's one use is the stored value of the next instruction of the block, a `store`
+    // of `nbytes` bytes (an integer class), so a register holding v is read for its low bytes
+    // alone.
+    fn stored_next_at(&self, v: u32, nbytes: u32) -> Result<bool, cg.Fault> {
+        if !self.rel || (v as usize) >= self.uses.len() || self.uses[v as usize] != 1 { return Result.Ok(false); }
+        if (self.cur_at as usize) >= self.an.rpo.len() { return Result.Ok(false); }
+        let b = (self.blk_lo + self.an.rpo[self.cur_at as usize]) as usize;
+        if self.pos + 1 >= self.m.blk_ins_n.as_slice()[b] { return Result.Ok(false); }
+        let k = self.cur_inst + 1;
+        if self.op(k) != tk.IR_T_KW_STORE || k == self.skip_store { return Result.Ok(false); }
+        let a = self.args(k);
+        if a.n != 2 { return Result.Ok(false); }
+        let p = self.arg(a, 0)?;
+        let x = self.arg(a, 1)?;
+        if x.kind != model.O_VALUE || x.id != v || (p.kind == model.O_VALUE && p.id == v) { return Result.Ok(false); }
+        let pt = self.oty(p);
+        if pt == cg.NONE { return Result.Ok(false); }
+        match self.vcls(self.pointee(pt)?)? {
+            abi.VCls.G.{ bytes, signed: _ } => { return Result.Ok((bytes as u32) == nbytes); }
+            _ => { return Result.Ok(false); }
         }
     }
 

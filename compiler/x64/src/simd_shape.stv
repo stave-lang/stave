@@ -421,7 +421,8 @@ impl cg.Cg {
 
     // Release: whether the `vec.split` i of a 16- or 32-byte vector is left to the `get`s of its
     // pair, which must be all its readers and in its block: each `get` then takes its half from
-    // the vector's register, and the pair is never made.
+    // the vector's register, read before the half's register is allocated (`split_half`), and
+    // the pair is never made.
     pub fn fold_split(&mut self, i: u32, ih: u32) -> Result<bool, cg.Fault> {
         if self.op(i) != tk.IR_T_VEC_DOT_SPLIT || self.fx.v4 { return Result.Ok(false); }
         let p = self.ins_res(i);

@@ -754,18 +754,21 @@ impl tc_rows.Typeck {
             }
         }
         let lo = g - tree.size.as_slice()[g] as usize;
-        let mut work = vec.Vec::<u32>.new();
-        for r in lo..g + 1 {
-            work.push(self.nty.as_slice()[r]);
-            work.push(self.loc.as_slice()[r]);
-        }
         let half = types.MAX_HEIGHT / 2;
+        // most bodies hold no type at least half the limit tall: the rows are tested in place
+        // before the list is built
+        let nty = &self.nty.as_slice()[lo..g + 1];
+        let loc = &self.loc.as_slice()[lo..g + 1];
         let mut big = false;
-        for q in 0..work.len() {
-            let ty = work.as_slice()[q];
-            if kinds_real(&sg.cx.tab, ty) && sg.cx.tab.height.as_slice()[ty as usize] >= half { big = true; }
+        for r in 0..nty.len() {
+            if tall(&sg.cx.tab, nty[r], half) || tall(&sg.cx.tab, loc[r], half) { big = true; }
         }
         if !big { return false; }
+        let mut work = vec.Vec::<u32>.with_capacity(2 * nty.len());
+        for r in 0..nty.len() {
+            work.push(nty[r]);
+            work.push(loc[r]);
+        }
         let mut pa = layout.Parts.new();
         let mut kids = vec.Vec::<u32>.new();
         while work.len() > 0 {
@@ -2974,4 +2977,9 @@ fn is_lit(v: u32) -> bool {
 // Whether ty is a type of the table (not the error, unknown, or no type).
 fn kinds_real(tab: &types.Table, ty: u32) -> bool {
     return ty != NONE && ty != ERR && ty != UNK && (ty as usize) < tab.len();
+}
+
+// Whether ty is a type of the table at least h tall.
+fn tall(tab: &types.Table, ty: u32, h: u32) -> bool {
+    return kinds_real(tab, ty) && tab.height.as_slice()[ty as usize] >= h;
 }

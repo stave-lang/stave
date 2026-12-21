@@ -1,0 +1,80 @@
+//~ ARGS --release
+//~ STDOUT agg_sret_release.stdout
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: DivByZero at agg_sret_release.stv:51:"
+// Large struct and enum results built for the return: zero and non-zero fields, a drop that runs
+// after the build, a call between the build and the return, and a trap between them, which
+// still traps at its own site after the output before it.
+import std.io;
+
+struct Big {
+    pub a: u64,
+    pub b: u64,
+    pub c: u32,
+    pub d: u64,
+    pub e: u64,
+}
+
+enum Res {
+    Empty,
+    Four(u64, u64, u64, u64),
+    Pair(Big, u64),
+}
+
+struct Noisy {
+    pub id: u64,
+}
+
+impl Drop for Noisy {
+    fn drop(&mut self) {
+        io.print(f"drop {self.id}\n");
+    }
+}
+
+fn big(x: u64) -> Big {
+    let n = Noisy.{ id: x };
+    return Big.{ a: x, b: 0, c: 0, d: x + 1, e: 0 };
+}
+
+fn four(x: u64) -> Res {
+    let r = Res.Four(x, 0, x * 2, 0);
+    io.print(f"built {x}\n");
+    return r;
+}
+
+fn pair(x: u64) -> Res {
+    return Res.Pair(big(x), x + 7);
+}
+
+fn risky(x: u64, d: u64) -> Res {
+    let r = Res.Four(x, x + 1, x + 2, x + 3);
+    let q = 100u64 / d;
+    io.print(f"q {q}\n");
+    return r;
+}
+
+fn show(r: &Res) {
+    match r {
+        Res.Empty => { io.print("empty\n"); }
+        Res.Four(a, b, c, d) => {
+            let s = *a + *b + *c + *d;
+            io.print(f"four {s}\n");
+        }
+        Res.Pair(g, k) => {
+            let s = g.a + g.b + (g.c as u64) + g.d + g.e + *k;
+            io.print(f"pair {s}\n");
+        }
+    }
+}
+
+fn main() -> i32 {
+    let g = big(10);
+    let s = g.a + g.b + (g.c as u64) + g.d + g.e;
+    io.print(f"big {s}\n");
+    show(&four(5));
+    show(&pair(20));
+    show(&Res.Empty);
+    show(&risky(1, 4));
+    show(&risky(1, 0));
+    return 0;
+}

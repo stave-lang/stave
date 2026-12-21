@@ -80,3 +80,52 @@ test fn struct_rows() {
     r.end_row();
     debug.assert(r.row(0)[1].lo == 3 && r.row(0)[0].hi == 2, "struct elements");
 }
+
+// Every row and row length against the offsets, with empty rows first and last and an open row
+// after them: the open row's elements are in no row.
+test fn rows_match_offsets_with_an_open_row() {
+    let mut r = ragged.Ragged::<u16>.new();
+    r.end_row();
+    for i in 0..9usize {
+        for j in 0..(i * 7) % 5 {
+            r.push((i * 10 + j) as% u16);
+        }
+        r.end_row();
+    }
+    r.end_row();
+    r.push(77);
+    r.push(78);
+    let o = r.offsets();
+    debug.assert(r.rows() == 11 && o.len() == 12 && r.data().len() == o[11] as usize + 2, "sizes");
+    for i in 0..r.rows() {
+        let a = o[i] as usize;
+        let b = o[i + 1] as usize;
+        debug.assert(r.row_len(i) == b - a && r.start(i) == a, "row length and start");
+        debug.assert(r.row(i).eq(&r.data()[a..b]), "row elements");
+    }
+    debug.assert(r.row(0).len() == 0 && r.row(10).len() == 0, "empty first and last rows");
+    debug.assert(r.row(2).eq(&[10u16, 11]), "row 2");
+}
+
+// The invariant `row` reads without range checks, after every close of whole rows, pushed rows,
+// and empty rows: offsets start at 0, never decrease, and the last is data.len().
+test fn offsets_never_decrease_and_end_at_the_data() {
+    let mut r = ragged.Ragged::<u16>.new();
+    let xs = [1u16, 2, 3, 4, 5];
+    for i in 0..40usize {
+        if i % 3 == 0 {
+            r.push_row(&xs[0..i % 6]);
+        } else {
+            for j in 0..i % 4 {
+                r.push(j as% u16);
+            }
+            r.end_row();
+        }
+        let o = r.offsets();
+        debug.assert(o[0] == 0 && o[o.len() - 1] as usize == r.data().len(), "last offset is data.len()");
+        for k in 1..o.len() {
+            debug.assert(o[k - 1] <= o[k], "offsets never decrease");
+        }
+    }
+    debug.assert(r.rows() == 40, "one row per close");
+}
