@@ -206,9 +206,7 @@ and 3, 50 programs each) against that compiler.
   ASSERT, GETTER, ENSURES and ARG sources, safe and post rows, call rows and summaries across
   calls, `check_module`, the compiler's block dropping and renumbering, and the `wremove` pass.
 - Compiler divergences the oracle finds; `oracle gen` leaves them out unless `--keep-known`:
-  `requires(!(v0 == 1u8))` stops the compiler with an internal error; an index known at
-  compile time to be out of range traps before the rest of its place runs; `let _ = a[i];`
-  does not check `i`.
+  `requires(!(v0 == 1u8))` stops the compiler with an internal error.
 - Programs the compiler rejects although they are well typed here: a literal shift amount
   outside the width, a `requires` that provably fails, a call cycle without `rec` marks
   (E1402). Such programs run in the model.

@@ -262,15 +262,12 @@ def genIndexExpr (rec : Ty → G Expr) (τ : Ty) : G Expr := do
   let base ← rec (.arr τ n)
   return .index base (← genIdx rec n)
 
-/-- `.len()` of an operand that is not itself indexed. -/
+/-- `.len()` of an array operand. -/
 def genLenOf (rec : Ty → G Expr) : G Expr := do
   let arrs := (visible (← get).env).filter fun v => arrDepth v.τ > 0
   if !arrs.isEmpty && (← chance 50) then return .len (.var (← pick arrs).x)
   let τ ← genArrTy 1
-  let a ← rec τ
-  match a with
-  | .index _ _ => return .len (.ifte (.blit true) a a)
-  | _ => return .len a
+  return .len (← rec τ)
 
 def inShiftRange (t : IntTy) (z : Int) : Bool := decide (0 ≤ z) && decide (z < (bits t : Int))
 
@@ -924,8 +921,7 @@ def probeCast : G (List Stmt) := do
     let (s1, ea) ← operand s (← edgeOf s) true
     bindFold (.int t) s1 (.cast k ea t)
 
-/-- An index whose own evaluation traps, to observe that every index of a place runs before
-the first bounds check. -/
+/-- An index whose own evaluation traps, to observe place evaluation order. -/
 def trappingIdx : G Expr := do
   match ← rnd 3 with
   | 0 => return .cast .wrap (.bin (.arith .add .chk) (.lit .u8 255) (.lit .u8 1)) .usize
@@ -1087,18 +1083,8 @@ structure GenCfg where
   targeted : Nat := 22
   keepTargetTrap : Nat := 45
   /-- Leave out what the compiler gets wrong: a `requires` conjunct `!(a == b)` over variables
-  and literals crashes its lowering; an index it may know to be out of range traps `Bounds`
-  before the later operands of the place run (`order.after-oob`); `let _ = a[i];` with `i` out
-  of range and not a literal does not trap (`discard.index.oob`). The same shapes with only
-  run-time indices (`order.after-oob.rt`) or literal ones (`discard.index.oob.lit`) are kept:
-  the compiler gets those right. -/
+  and literals crashes its lowering. -/
   avoidKnown : Bool := true
-
-/-- Whether a program meets a divergence that `avoidKnown` leaves out. -/
-def knownBug (cfg : GenCfg) (P : Prog) : Bool :=
-  cfg.avoidKnown &&
-    let c := (traceRun cfg.fuel P).counts
-    c.getD "order.after-oob" 0 + c.getD "discard.index.oob" 0 > 0
 
 def keepPct (cfg : GenCfg) : Trap → Nat
   | .overflow => cfg.keepTrap
@@ -1180,7 +1166,7 @@ def genProg (cfg : GenCfg) : G Prog := do
     let roll ← rnd 100
     let r := run cfg.fuel P
     let cfg' := if targeted then { cfg with keepTrap := cfg.keepTargetTrap } else cfg
-    if checkProg P && shiftLitsOk P && resultOk cfg' roll r && !knownBug cfg P then
+    if checkProg P && shiftLitsOk P && resultOk cfg' roll r then
       acc := acc ++ pr
       kept := kept + 1
       match r with
@@ -1191,10 +1177,10 @@ def genProg (cfg : GenCfg) : G Prog := do
       set { saved with rng := s.rng }
   return markRec (mkProg fns bodyFirst unitMain b input (acc ++ fin))
 
-/-- Whether `P` may be written: well typed, no literal shift amount the compiler rejects, no
-divergence `avoidKnown` leaves out, and a result the compiled program can show. -/
-def acceptable (cfg : GenCfg) (P : Prog) (r : Obs) : Bool :=
-  checkProg P && shiftLitsOk P && !knownBug cfg P &&
+/-- Whether `P` may be written: well typed, no literal shift amount the compiler rejects, and a
+result the compiled program can show. -/
+def acceptable (_cfg : GenCfg) (P : Prog) (r : Obs) : Bool :=
+  checkProg P && shiftLitsOk P &&
     match r with
     | .exit _ | .panic _ => true
     | _ => false

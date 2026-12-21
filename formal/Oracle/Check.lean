@@ -81,7 +81,7 @@ def inferE (P : Prog) (Γ : TyEnv) : Expr → Option Ty
     | _ => none
   | .len a =>
     match inferE P Γ a with
-    | some (.arr _ _) => if a.isIndex = true then none else some (.int .usize)
+    | some (.arr _ _) => some (.int .usize)
     | _ => none
 
 /-- The type of the first element; an array literal takes its element type from it. -/
@@ -245,11 +245,8 @@ theorem inferE_sound (P : Prog) (Γ : TyEnv) :
     simp only [inferE] at h
     split at h
     · rename_i σ n ha
-      split at h
-      · cases h
-      · rename_i hx
-        cases h
-        exact HasTy.len (inferE_sound P Γ a _ ha) (by simpa using hx)
+      cases h
+      exact HasTy.len (inferE_sound P Γ a _ ha)
     · cases h
 
 theorem checkEs_sound (P : Prog) (Γ : TyEnv) :
@@ -565,7 +562,7 @@ theorem inferE_complete (P : Prog) (Γ : TyEnv) :
     | index ha hi => simp [inferE, inferE_complete P Γ a _ ha, inferE_complete P Γ i _ hi]
   | .len a, τ, h => by
     cases h with
-    | len ha hx => simp [inferE, inferE_complete P Γ a _ ha, hx]
+    | len ha => simp [inferE, inferE_complete P Γ a _ ha]
 
 theorem checkEs_complete (P : Prog) (Γ : TyEnv) :
     ∀ (es : List Expr) (τs : List Ty), HasTys P Γ es τs → checkEs P Γ es τs = true
