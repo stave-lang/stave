@@ -1,0 +1,17 @@
+//~ ARGS --suggest=promises
+// No E1508 on a method named as a value: through its type (`util.Acc.get`, the enum method
+// `util.Tag.code`) or through a `pub type` alias in another module (`util.B.get2`). The `bad` ones
+// trap.
+import util;
+
+fn main() -> i32 {
+    let a = util.Acc.{ n: 2 };
+    let mut g = util.Acc.get;
+    g = util.Acc.bad;
+    let e = util.Tag.A;
+    let mut h = util.Tag.code;
+    h = util.Tag.bad;
+    let mut k = util.B.get2;
+    k = util.B.bad2;
+    return (g(&a) +% h(&e) +% k(&a)) as% i32;
+}

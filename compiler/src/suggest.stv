@@ -19,6 +19,7 @@ import recursion;
 import resolve;
 import sigs;
 import source;
+import tc_facts;
 import text;
 import generated.terminals;
 import prims.col;
@@ -93,8 +94,8 @@ pub fn parse_selection(sel: &[u8], out: &mut vec.Vec<u16>) -> Result<(), string.
 }
 
 // Runs the selected classes into d.
-pub fn run(d: &mut diag.Diags, codes: &[u16], cg: &callgraph.Graph, sets: &effects.EffectSets, sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast) {
-    if search.contains(codes, 1508u16) { promises(d, cg, sets, sg, ds, fl, md, nm, lx, set, t, tree); }
+pub fn run(d: &mut diag.Diags, codes: &[u16], cg: &callgraph.Graph, sets: &effects.EffectSets, sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, fx: &tc_facts.Facts) {
+    if search.contains(codes, 1508u16) { promises(d, cg, sets, sg, ds, fl, md, nm, lx, set, t, tree, fx); }
 }
 
 // Whether decl d is a fn E1508 may promise for: a `pub` fn or inherent method of the root package,
@@ -115,25 +116,33 @@ fn promisable(ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, d: us
     return pk < fl.pkg_root.len() && fl.pkg_root.as_slice()[pk] && !fl.pkg_builtin.as_slice()[pk];
 }
 
-// Per decl: whether a path names it other than as the callee of a call (`f(..)`, `f::<T>(..)`,
-// `util.f(..)`, `Type.m(&x)`) or a `dispatch` arm's target, anywhere in the program (a `test fn`
-// and a body no call reaches included): a fn value, whose type a clause would change, and with
-// it every type inferred from it. A use's offset is that of a segment of its path, its key node
-// may hold only the `.` before it; the callee is the path's last segment, which must spell the
-// decl's name.
-fn valued(sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, tree: &ast.Ast, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens) -> vec.Vec<bool> {
+// Per decl: whether the program names it other than as the callee of a call (`f(..)`,
+// `f::<T>(..)`, `util.f(..)`, `Type.m(&x)`) or a `dispatch` arm's target: a fn value, whose type a
+// clause would change, and with it every type inferred from it. Read from the checker's facts (a
+// fn item made a value, in every body it checked) and from resolve's uses (anywhere, a `test fn`
+// and a body no call reaches included). A use's offset is that of a segment of its path, its key
+// node may hold only the `.` before it; the callee is the path's last segment, which must spell
+// the decl's name. A path through a type whose last segment is no decl resolve found (a method
+// through a type alias) names a method resolve did not: every method of that name counts.
+fn valued(sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, tree: &ast.Ast, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, fx: &tc_facts.Facts) -> vec.Vec<bool> {
     let mut out = col.filled(ds.decls(), false);
+    let kinds = t.kind.as_slice();
+    let n = kinds.len();
+    for r in 0..fx.rows() {
+        let tok = fx.tok.as_slice()[r] as usize;
+        let c = fx.decl.as_slice()[r];
+        if fx.kind.as_slice()[r] == tc_facts.T_FN && tok < n && kinds[tok] != terminals.T_L_PAREN && c != NONE && (c as usize) < ds.decls() { out.as_mut_slice()[c as usize] = true; }
+    }
     // the items of `dispatch` fns: a fn use in one is an arm's target
     let mut arms = col.filled(tree.item_node.len(), false);
     for d in 0..ds.decls() {
         if ds.flags.as_slice()[d] & decls.F_DISPATCH != 0 { arms.as_mut_slice()[ds.item.as_slice()[d] as usize] = true; }
     }
+    let mut members = vec.Vec::<u32>.new();
     let uses = &sg.cx.uses;
-    let kinds = t.kind.as_slice();
-    let n = kinds.len();
     for u in 0..uses.tag.len() {
         let dd = uses.target.as_slice()[u];
-        if uses.tag.as_slice()[u] != resolve.TAG_DECL || dd == NONE || (dd as usize) >= ds.decls() || out.as_slice()[dd as usize] { continue; }
+        if uses.tag.as_slice()[u] != resolve.TAG_DECL || dd == NONE || (dd as usize) >= ds.decls() { continue; }
         let key = uses.key.as_slice()[u];
         let it = (key >> 32) as% usize;
         if arms.as_slice()[it] { continue; }
@@ -144,18 +153,42 @@ fn valued(sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, tree: &ast.Ast
         let mut call = false;
         if at < hi && t.start.as_slice()[at] == uses.off.as_slice()[u] {
             let g = consteval.path_end(t, at as% u32) as usize;
-            if g + 1 < n && same_name(lx, set, t, g as% u32, decls.name_tok(ds, md, t, dd)) {
-                if kinds[g + 1] == terminals.T_L_PAREN {
-                    call = true;
-                } else if kinds[g + 1] == terminals.T_COLON_COLON && g + 2 < n && kinds[g + 2] == terminals.T_LT {
-                    let (e, split) = resolve.angle_end(kinds, g + 2);
-                    call = !split && e < n && kinds[e] == terminals.T_L_PAREN;
-                }
+            if same_name(lx, set, t, g as% u32, decls.name_tok(ds, md, t, dd)) {
+                call = called(kinds, g);
+            } else if g > at && is_type(ds.kind.as_slice()[dd as usize]) && !called(kinds, g) {
+                members.push(g as% u32);
             }
         }
         if !call { out.as_mut_slice()[dd as usize] = true; }
     }
+    if members.len() == 0 { return out; }
+    for m in 0..ds.decls() {
+        if ds.kind.as_slice()[m] != decls.DK_METHOD || out.as_slice()[m] { continue; }
+        let name = nm.tab.text(ds.name.as_slice()[m] as usize);
+        for k in 0..members.len() {
+            let (f, a, z) = modules.tok_span(lx, set, t, members.as_slice()[k]);
+            if text.eq(name, &set.file(f as usize)[a as usize..(a + z) as usize]) {
+                out.as_mut_slice()[m] = true;
+                break;
+            }
+        }
+    }
     return out;
+}
+
+// Whether the path ending at token g is a call's callee: `(` or `::<..>(` follows.
+fn called(kinds: &[u8], g: usize) -> bool {
+    let n = kinds.len();
+    if g + 1 >= n { return false; }
+    if kinds[g + 1] == terminals.T_L_PAREN { return true; }
+    if kinds[g + 1] != terminals.T_COLON_COLON || g + 2 >= n || kinds[g + 2] != terminals.T_LT { return false; }
+    let (e, split) = resolve.angle_end(kinds, g + 2);
+    return !split && e < n && kinds[e] == terminals.T_L_PAREN;
+}
+
+// Whether a decl of kind k is a type a path may name a method through.
+fn is_type(k: u8) -> bool {
+    return k == decls.DK_TYPE_ALIAS || k == decls.DK_STRUCT || k == decls.DK_ENUM || k == decls.DK_TRAIT;
 }
 
 // Whether global tokens a and b spell the same bytes.
@@ -179,7 +212,7 @@ fn is_main(ds: &decls.Decls, md: &modules.Modules, set: &source.SourceSet, t: &l
 // parameter (specialized per fn value, and not checked before it has an instance); one named as a
 // value anywhere (`valued`); the entry `main`. A return type that is a bare fn type is
 // parenthesized (cases `fn-ret`, `lib-fn-ret`).
-fn promises(d: &mut diag.Diags, cg: &callgraph.Graph, sets: &effects.EffectSets, sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast) {
+fn promises(d: &mut diag.Diags, cg: &callgraph.Graph, sets: &effects.EffectSets, sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, facts: &tc_facts.Facts) {
     if !sets.trap_from_ir { return; }
     let nd = ds.decls();
     let dev = callgraph.device_only(cg, ds);
@@ -198,7 +231,7 @@ fn promises(d: &mut diag.Diags, cg: &callgraph.Graph, sets: &effects.EffectSets,
         let had = fx.as_slice()[dd as usize];
         fx.as_mut_slice()[dd as usize] = had | sets.set.as_slice()[i];
     }
-    let vals = valued(sg, ds, md, tree, lx, set, t);
+    let vals = valued(sg, ds, md, nm, tree, lx, set, t, facts);
     let mut name = vec.Vec::<u8>.new();
     for dd in 0..nd {
         if seen.as_slice()[dd] != 1 || fx.as_slice()[dd] & (effects.E_ALLOC | effects.E_TRAP) != 0 || !promisable(ds, fl, md, dd) || vals.as_slice()[dd] { continue; }

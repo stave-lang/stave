@@ -1,0 +1,33 @@
+pub struct Acc { pub n: u32 }
+
+pub enum Tag { A, B }
+
+impl Acc {
+    pub fn get(&self) -> u32 {
+        return self.n;
+    }
+
+    pub fn bad(&self) -> u32 {
+        return self.n - 1u32;
+    }
+
+    pub fn get2(&self) -> u32 {
+        return self.n +% 2u32;
+    }
+
+    pub fn bad2(&self) -> u32 {
+        return self.n - 2u32;
+    }
+}
+
+impl Tag {
+    pub fn code(&self) -> u32 {
+        return match self { Tag.A => 1u32, Tag.B => 2u32 };
+    }
+
+    pub fn bad(&self) -> u32 {
+        return self.code() - 1u32;
+    }
+}
+
+pub type B = Acc;
