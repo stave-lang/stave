@@ -996,13 +996,15 @@ test fn the_clause_and_cut_reasons_are_said_once_after_the_errors() {
 
 test fn a_rec_fn_on_no_cycle_warns_as_stage0() {
     // a `rec fn` on no cycle that reaches an open node (the f-string's formatting): stage0's
-    // E1411, alone (exit 0) or before an error elsewhere (exit 1); `effects` prints its report
-    // without an error and stage0's diagnostics with one
+    // E1411, alone (exit 0) or before an error elsewhere (exit 1, case `errors`); `effects` prints
+    // its report without an error and stage0's diagnostics with one
     let src = "import std.io;\nrec fn lone(n: u32) -> u32 {\n    io.print(f\"{n}\\n\");\n    return n;\n}\nfn main() {\n    let r = lone(2u32);\n}\n";
     let bad = "import std.io;\nrec fn lone(n: u32) -> u32 {\n    io.print(f\"{n}\\n\");\n    return n;\n}\nfn oops() {\n    let b: u32 = 1u8;\n}\nfn main() {\n    let r = lone(2u32);\n}\n";
     let warn = ":2:8: warning[E1411]: `rec fn main.lone` is on no call cycle\n  :2:8: no instance of this fn recurses\n  fix: remove `rec`: the fn is not recursive\n  :2:1 (4 bytes): \"\"\n";
     let mismatch = ":7:18: error[E0201]: mismatched types: expected `u32`, found `u8`\n  :7:18: this is `u8`\n  :7:12: `u32` required by this\n  fix: convert explicitly: `1u8 as u32` (or `as%`, `as|`, `as?`, `as~` when lossy)\n  :7:18 (3 bytes): \"1u8 as u32\"\n";
-    let want_bad = f"{warn}{mismatch}";
+    // with an error the cut is not offered: a body with an error has no calls in the graph
+    let warn_errs = ":2:8: warning[E1411]: `rec fn main.lone` is on no call cycle\n  :2:8: no instance of this fn recurses\n  fix: keep `rec` until the errors are fixed: a body with an error has no calls in the call graph\n";
+    let want_bad = f"{warn_errs}{mismatch}";
     let c = run_disk(src, false);
     debug.assert(c.code == fmt_cmd.EXIT_OK && text.eq_str(without_path(c.err.as_slice()).as_slice(), warn), "check prints stage0's warning, exit 0");
     let e = run_disk(src, true);

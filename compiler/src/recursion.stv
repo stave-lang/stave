@@ -29,6 +29,7 @@
 import callgraph;
 import decls;
 import diag;
+import diag_reg;
 import diag_sigs;
 import fix_spans;
 import intern;
@@ -436,6 +437,9 @@ pub fn check_all(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs, ds: &d
 pub fn check_all_except(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, skip: &[bool]) -> (u8, bool, bool) {
     let nms = Names.{ sg: sg, ds: ds, md: md, nm: nm, lx: lx, set: set, t: t };
     if !g.whole && (g.unresolved || g.capped) { return (FX_REPORT, false, false); }
+    // an error of a stage before the graph: a body with one has no edges
+    let mut errs = g.err_fns.len() > 0;
+    for i in 0..d.len() { errs = errs || d.severity(i) == diag_reg.SEV_ERROR; }
     let n = g.nodes();
     let mut comb = callgraph.device_only(g, ds);
     if skip.len() == n {
@@ -447,7 +451,7 @@ pub fn check_all_except(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs,
     let cx = context(g);
     if !g.whole {
         let fx = partial_fx(g, ds, &cx, skip_s);
-        let lone_short = lone_recs(d, g, &cx, &nms, skip_s);
+        let lone_short = lone_recs(d, g, &cx, &nms, skip_s, errs);
         return (fx, fx != FX_REPORT, lone_short);
     }
     let count = cx.m_lo.len() - 1;
@@ -497,7 +501,7 @@ pub fn check_all_except(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs,
         if !search.contains(said_sorted.as_slice(), search.pair(msg.code.as_slice()[c] as u32, msg.prim.as_slice()[c])) { short = true; }
     }
     let fx = if stop then FX_STOP else if undecided then FX_UNDECIDED else FX_REPORT;
-    let lone_short = lone_recs(d, g, &cx, &nms, skip_s);
+    let lone_short = lone_recs(d, g, &cx, &nms, skip_s, errs);
     return (fx, short, lone_short);
 }
 
@@ -510,8 +514,9 @@ pub fn check_all_except(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs,
 // missing edge). A fn whose body has an error (`err_fns`) has a node in stage0's graph only where
 // an edge reaches it: with none here, it gets no E1411, and true where an edge may lack, as for a
 // generic one (`unplaced`, or not whole with an open node), or a body stage0 may walk takes its
-// value (`err_unsure`).
-fn lone_recs(d: &mut diag.Diags, g: &callgraph.Graph, cx: &Cx, nms: &Names, skip: &[bool]) -> bool {
+// value (`err_unsure`). With `errs` (an error before the graph) the warning has no fix (case
+// `errors`): a cycle through a body with an error is not in g.
+fn lone_recs(d: &mut diag.Diags, g: &callgraph.Graph, cx: &Cx, nms: &Names, skip: &[bool], errs: bool) -> bool {
     let ds = nms.ds;
     let n = g.nodes();
     let nd = ds.decls();
@@ -582,10 +587,10 @@ fn lone_recs(d: &mut diag.Diags, g: &callgraph.Graph, cx: &Cx, nms: &Names, skip
         }
         let (f, s, z) = decls.span(ds, nms.md, nms.lx, nms.set, nms.t, dd);
         let lib = api_rec(g, ds, nms.md, nms.t, v);
-        d.begin(1411, if lib then "lib" else "");
+        d.begin(1411, if lib then "lib" else if errs then "errors" else "");
         d.arg("name", buf.as_slice());
         // a generic fn keeps its marker: an instance the program does not make yet may recurse
-        if g.args(v).len() == 0 && !lib {
+        if g.args(v).len() == 0 && !lib && !errs {
             let (cf, cs, cz) = fix_spans.rec_cut(nms.lx, nms.set, nms.t, ds, nms.md, dd);
             if cz > 0 { d.role("cut", cf, cs, cz); }
         }

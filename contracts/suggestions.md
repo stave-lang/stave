@@ -94,7 +94,8 @@ apply without `--suggest`:
   generic fn, where an instance the program does not make yet may recurse, and in a library's fn
   that is `pub`, takes a fn value, or reaches a call through a fn value of any origin (a param, a
   field, a capture) (case `lib`, no fix): a caller outside the library may close a cycle through
-  it, by a fn it passes in or stores.
+  it, by a fn it passes in or stores. In a program with an error there is no fix either (case
+  `errors`): a body with an error has no calls in the graph, so a cycle through it is not seen.
 
 Neither cut deletes a comment: a cut whose bytes hold one carries no edit, and its fix is a
 placeholder.
