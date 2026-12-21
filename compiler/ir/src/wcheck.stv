@@ -82,6 +82,7 @@ pub fn reject_text(why: u8) -> &str {
     if why == witness.RJ_SUMMARY { return "the summary does not fit the function"; }
     if why == witness.RJ_CALL { return "not a call of a function with an unchecked entry"; }
     if why == witness.RJ_REPEATED { return "not one witness per function"; }
+    if why == witness.RJ_ENTRY { return "a branch targets the entry block"; }
     return "invalid witness";
 }
 fn append_u32(buf: &mut vec.Vec<u8>, v0: u32) {
@@ -193,6 +194,12 @@ fn new_cx(m: &model.Module, w: &witness.FnWitness) -> Result<Cx, Rejected> {
     let nb = if f < m.fns() && m.has_body(f) then m.fn_blk_n.as_slice()[f] as usize else 0usize;
     if nb == 0 || w.dom.len() != nb { return Result.Err(one_rejected(w.func, NONE, NONE, witness.RJ_CFG)); }
     let blo = m.fn_blk_lo.as_slice()[f] as usize;
+    // The entry has no predecessor: its params are the arguments everywhere in the body, and it
+    // dominates every block. Checked on every block, reachable or not, as the IR verifier does.
+    for bi in 0..nb {
+        let (tl, th) = term_tgt_end(m, blo + bi);
+        for t in tl..th { if m.tgt_blk.as_slice()[t] == 0 { return Result.Err(one_rejected(w.func, NONE, NONE, witness.RJ_ENTRY)); } }
+    }
     let nv = m.fn_val_n.as_slice()[f] as usize;
     let mut inst_row = vec.Vec::<u32>.new();
     let mut block_of = vec.Vec::<u32>.new();
@@ -976,8 +983,10 @@ fn asserting_params(m: &model.Module, targ: usize) -> u64 {
             for t in tl..th {
                 let v = m.tgt_blk.as_slice()[t] as usize;
                 if v >= nb { continue; }
+                // An edge into b0 rebinds its params: the call's arguments may no longer hold.
+                if v == 0 { return 0; }
                 let tested = if !is_vc then 0u64 else if t == tl then (if cv >= pv0 && cv < pv0 + limit then 1u64 << ((cv - pv0) as u64) else 0u64) else if (cv as usize) < nv then not_bit.as_slice()[cv as usize] else 0u64;
-                let nw = if v == 0 then 0u64 else known_m.as_slice()[v] & (known_m.as_slice()[u] | tested);
+                let nw = known_m.as_slice()[v] & (known_m.as_slice()[u] | tested);
                 if nw == known_m.as_slice()[v] && reach.as_slice()[v] { continue; }
                 known_m.as_mut_slice()[v] = nw;
                 reach.as_mut_slice()[v] = true;

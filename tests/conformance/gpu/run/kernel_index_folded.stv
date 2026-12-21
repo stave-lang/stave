@@ -1,0 +1,74 @@
+//~ STDOUT kernel_index_folded.stdout
+// Kernels without a call whose array index the release clean-up folds to a constant: past the
+// end, the read traps `Bounds` on the device where it stands; in range, the kernel runs.
+import std.debug;
+import std.gpu;
+import std.io;
+
+fn fail_err(ctx: &str, e: gpu.Error) -> never {
+    let msg = f"{ctx}: {e}";
+    io.eprint(f"{msg}\n");
+    debug.assert(false, msg.as_str());
+    loop {}
+}
+
+// The compare folds, then the branch, and the join's param becomes the constant 4.
+kernel fn past_branch(t: gpu.Thread1, n: u32) {
+    let a: [u32; 4] = [1, 2, 3, 4];
+    let i: usize = if 3u32 > 2u32 then 4 else 0;
+    let _ = a[i] + n;
+}
+
+// `k + 2` folds to 4.
+kernel fn past_sum(t: gpu.Thread1, n: u32) {
+    let a: [u32; 4] = [1, 2, 3, 4];
+    let k: usize = 2;
+    let i = k + 2;
+    let _ = a[i] + n;
+}
+
+// The index folds to 3, and the read to the element.
+kernel fn in_range(t: gpu.Thread1, n: u32) {
+    let a: [u32; 4] = [1, 2, 3, 4];
+    let i: usize = if 3u32 > 2u32 then 3 else 0;
+    let _ = a[i] + n;
+}
+
+fn report(name: &str, r: Result<(), gpu.Error>) {
+    match r {
+        Result.Ok(_) => { io.print(f"{name}: ok\n"); }
+        Result.Err(gpu.Error.KernelError.{ kernel_name: _, span, kind, block: _, thread: _ }) => {
+            let line = span.line;
+            io.print(f"{name}: {kind} at line {line}\n");
+        }
+        Result.Err(e) => { fail_err(name, e); }
+    }
+}
+
+fn main() -> i32 {
+    let dev = match gpu.Device.open(0) {
+        Result.Ok(d) => d,
+        Result.Err(e) => fail_err("Device.open(0)", e),
+    };
+    let s = match dev.stream() {
+        Result.Ok(st) => st,
+        Result.Err(e) => fail_err("dev.stream()", e),
+    };
+    let g = gpu.Grid1.cover(32, 32);
+    let lb = match past_branch.launch(&s, g, 3u32) {
+        Result.Ok(v) => v,
+        Result.Err(e) => fail_err("launch past_branch", e),
+    };
+    report("past_branch", lb.wait());
+    let ls = match past_sum.launch(&s, g, 3u32) {
+        Result.Ok(v) => v,
+        Result.Err(e) => fail_err("launch past_sum", e),
+    };
+    report("past_sum", ls.wait());
+    let li = match in_range.launch(&s, g, 3u32) {
+        Result.Ok(v) => v,
+        Result.Err(e) => fail_err("launch in_range", e),
+    };
+    report("in_range", li.wait());
+    return 0;
+}

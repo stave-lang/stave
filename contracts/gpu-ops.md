@@ -127,6 +127,14 @@ A kernel module is one function: the kernel, with every device fn it reaches inl
 module with another function body. IR `unreachable` lowers to `exit` (PTX `trap` is never emitted; no path reaches
 it after a failed check, which ends in the error record and `exit`).
 
+The IR verifier ([checked-ir.md](checked-ir.md)) checks each kernel module right after lowering, again after the
+kernel rewrites, before the removal of proven checks, and again after the release passes, which leave the module at
+level `opt` whether or not they inlined a call. The kernel rewrites replace the thread witness param by its `make`,
+and make a `call.ind` direct when its callee is `@f` or the result of a `fn.make` in the same body; the latter
+passes the `fn.make`'s environment as the last argument. Only a rejection of
+the module as lowering wrote it is a refusal, as for a CPU module (exit 2, stage `typeck`); a rejection by any later
+verify is a compiler bug (exit 3).
+
 Rows `std.gpu` needs beyond the intrinsics.md PTX table; each lands, with signature and lowering, when first
 lowered: `ld_global_nc_{b32,b64,b128}(p: usize)`, `atom_{min,max}_gpu_{s32,s64}`, `atom_add_gpu_f32`,
 `red_add_gpu_{u32,u64,f32}`, `shfl_{up,down,bfly}_u32(mask, v, d)`, `vote_any(mask, pred: u32) -> u32`,

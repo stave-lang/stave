@@ -426,10 +426,10 @@ theorem wC_weak_rejected : checkFunc MC3 wC = .error RJ_WEAK := errEq_spec (by d
 
 /-! ## An edge into the entry block
 
-The checker does not reject a back edge into block 0, but the summary treats block 0's params
-as the entry arguments throughout the body. A loop that rebinds them makes an accepted post row
-false. `WF.noEntryPred` excludes such bodies from the theorems above; the IR verifier rejects
-them on the CPU path before check removal. -/
+The checker here does not reject a back edge into block 0, but the summary treats block 0's
+params as the entry arguments throughout the body. A loop that rebinds them makes an accepted
+post row false. `WF.noEntryPred` excludes such bodies from the theorems above; wcheck's `new_cx`
+rejects them (RJ_ENTRY), and so does the IR verifier, which runs before check removal. -/
 
 /-- `fn(p: u64) -> u64 { b0(p): if p == 0 { return p } else { b0(0) } }`: always returns 0. -/
 def bR0 : Block := ⟨[0], [⟨.eq, [.val 0, .const 0], some 1, none⟩], .cbr (.val 1) 1 [] 2 []⟩

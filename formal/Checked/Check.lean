@@ -22,6 +22,10 @@ reject code. Differences, all on the side of rejecting more:
 - `sortTerms` is an insertion sort where wcheck uses a gap insertion sort. Soundness holds for
   every order of the terms (`runsOk_lin`), so it needs only that wcheck's sort permutes its
   input; that is read off its code (it only moves elements), not proved.
+
+One difference goes the other way: `new_cx` also rejects a body with a branch to block 0 from
+any block (RJ_ENTRY), and `newCx` does not. The theorems assume `WF.noEntryPred` instead, so they
+speak only of bodies that pass that test.
 -/
 
 namespace Checked
@@ -93,7 +97,7 @@ def konst (consts : List Const) (o : Opnd) : Option W128 :=
 def reachStep (acc : (Nat → Bool) × List Nat) (v : Nat) : (Nat → Bool) × List Nat :=
   if acc.1 v then acc else (upd acc.1 v true, v :: acc.2)
 
-/-- The worklist of `new_cx` (lines 219-243). A target out of range rejects. -/
+/-- The worklist of `new_cx` (lines 226-251). A target out of range rejects. -/
 def reachWl (succ : Nat → List Nat) (nb : Nat) : Nat → List Nat → (Nat → Bool) → E (Nat → Bool)
   | _, [], r => .ok r
   | 0, _ :: _, _ => .error RJ_CFG
@@ -109,7 +113,7 @@ def inEdges (bs : List Block) (reach : Nat → Bool) (v : Nat) : List (Nat × Bo
   (List.range bs.length).flatMap (fun u =>
     if reach u then (((blockAt bs u).term.succsThen).filter (·.1 == v)).map (fun p => (u, p.2)) else [])
 
-/-- The DFS of `new_cx` (lines 255-276) over the child lists of the `dom` forest. `seen` lists
+/-- The DFS of `new_cx` (lines 263-283) over the child lists of the `dom` forest. `seen` lists
 the visited blocks; the test `d ∈ seen` never holds on a forest and bounds the walk. -/
 structure Dfs where
   clock : Nat
@@ -157,7 +161,7 @@ def defBlkOf (bs : List Block) (nv v : Nat) : Option Nat :=
   if v < nv then (List.range bs.length).find? (fun b => v ∈ (blockAt bs b).params) else none
 
 /-- `def_inst`: the first instruction with result `v`, unless a block up to its own has `v`
-as a param (lines 202-217). -/
+as a param (lines 209-224). -/
 def defInstOf (bs : List Block) (nv v : Nat) : Option Nat :=
   if v < nv then
     (flat bs).findIdx? (fun x => x.2.2.res == some v && !(List.range (x.1 + 1)).any (fun b => v ∈ (blockAt bs b).params))
@@ -542,7 +546,7 @@ def preGoal (s : FnWitness) (isCall : Bool) (targ : Nat) (args : List Opnd) (k :
 def fieldNode (v p fidx : Nat) : E (List Triple) :=
   if !(cx.intTyOf v).1 then .error RJ_OPERAND else .ok (pushPairEq [] (nodeVal v) ⟨ND_FIELD, p, fidx⟩)
 
-/-! The sources of `edge` (lines 558-675), one function each. -/
+/-! The sources of `edge` (lines 565-682), one function each. -/
 
 -- BRANCH: the condition of the only `cbr` into block `t`, which encloses the point
 def stBranch (t blk : Nat) : E (List Triple) :=
@@ -704,7 +708,7 @@ def stFieldLoad (v : Nat) (I : Inst) : E (List Triple) :=
     | none => .error RJ_SOURCE
   | _ => .error RJ_SOURCE
 
-/-- The triples source `e` states at point `(blk, inst)` (`edge`, lines 558-675). -/
+/-- The triples source `e` states at point `(blk, inst)` (`edge`, lines 565-682). -/
 def stated (w : FnWitness) (e : WEdge) (blk inst : Nat) : E (List Triple) :=
   let sk := e.sk
   let sa := e.sa
@@ -768,7 +772,7 @@ namespace Cx
 
 variable (cx : Cx)
 
-/-- The edge loop of `proves` (lines 686-703): multipliers, the weighted sum, each edge. -/
+/-- The edge loop of `proves` (lines 692-710): multipliers, the weighted sum, each edge. -/
 def provesLoop (w : FnWitness) (blk inst : Nat) : List Nat → W128 → List CTerm → E (W128 × List CTerm)
   | [], sum, ts => .ok (sum, ts)
   | ei :: rest, sum, ts =>
@@ -820,7 +824,7 @@ def checkRefuted (w : FnWitness) (r : RfRow) (prev : Option Nat) : E Unit := do
 
 end Cx
 
-/-- The test loop of `exact_entry` (lines 789-795): every edge is the one REQUIRES of the
+/-- The test loop of `exact_entry` (lines 796-802): every edge is the one REQUIRES of the
 clause or an exact equality, with multiplier 1. -/
 def exactLoop (w : FnWitness) (clause : Nat) : List Nat → W128 → Nat → E (W128 × Nat)
   | [], sum, cited => .ok (sum, cited)
@@ -918,7 +922,7 @@ def retOpnd (r : Nat) : Option Opnd :=
   | .ret o => o
   | _ => none
 
-/-- Post rows: one span per row and reachable return, rows outer (lines 841-857). -/
+/-- Post rows: one span per row and reachable return, rows outer (lines 848-864). -/
 def postRows (w : FnWitness) (rets : List Nat) : List (Nat × SumRow) → E Unit
   | [] => .ok ()
   | (k, row) :: rest => do

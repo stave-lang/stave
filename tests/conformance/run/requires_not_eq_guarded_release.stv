@@ -1,0 +1,17 @@
+//~ ARGS --release
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Contract at requires_not_eq_guarded_release.stv:14:32 in main.main (thread 0)\nrequires(!(v0 == 1u8))\n"
+// A `requires` of a negated `==` keeps its check at a call whose dominating test states
+// `1 <= i`: no goal is read from the `!(==)`, so nothing proves the call, and `i = 1` panics
+// `Contract`.
+fn f1(v0: u8) -> u8 requires(!(v0 == 1u8)) {
+    return v0;
+}
+
+fn main() -> i32 {
+    let mut s: u32 = 0;
+    for i in 0u8..3u8 {
+        if i >= 1u8 { s = s + (f1(i) as u32); }
+    }
+    return 0;
+}

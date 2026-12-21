@@ -578,6 +578,174 @@ test fn reject_cfg_not_a_check_goal_region_chain_weak_overflow() {
     debug.assert(err_why(&ld_w.m, &w_wk) == witness.RJ_WEAK, "x <= n too weak for check.bounds x n");
 }
 
+fn result_at_least_param(nb: usize, ret_blk: u32) -> witness.FnWitness {
+    let mut w = empty_witness(0, nb);
+    w.post_ak.push(witness.TM_PARAM);
+    w.post_ai.push(0);
+    w.post_bk.push(witness.TM_RESULT);
+    w.post_bi.push(0);
+    w.post_whi.push(0);
+    w.post_wlo.push(0);
+    w.pa_row.push(0);
+    w.pa_blk.push(ret_blk);
+    w.pa_elo.push(0);
+    w.pa_en.push(0);
+    return w;
+}
+
+test fn reject_edge_into_entry_block() {
+    // The post row `p - result <= 0` reads p as b0's param at the `ret`. With an edge into b0 that
+    // param is no longer the argument: `f(5)` loops once and returns 0.
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" release checked",
+        "type t0 int u 64",
+        "type t1 bool",
+        "fn @0 app.f(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = eq t1 %0 0",
+        "  cbr %1 b1() b2()",
+        "b1():",
+        "  ret %0",
+        "b2():",
+        "  br b1()",
+        "}",
+    ];
+    let ld_ok = loaded_ok(&lines);
+    debug.assert(wcheck.check_func(&ld_ok.m, &result_at_least_param(3, 1)).is_ok(), "f returns its argument: result >= p accepted");
+    let loop_lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" release checked",
+        "type t0 int u 64",
+        "type t1 bool",
+        "fn @0 app.f(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = eq t1 %0 0",
+        "  cbr %1 b1() b2()",
+        "b1():",
+        "  ret %0",
+        "b2():",
+        "  br b3(0)",
+        "b3(%2: t0):",
+        "  ret %2",
+        "}",
+    ];
+    let mut ld = loaded_ok(&loop_lines);
+    // b2: `br b0(0)`, which the IR verifier refuses and the checker must refuse by itself; b3 is
+    // left unreachable.
+    let b2 = (ld.m.fn_blk_lo.as_slice()[0] as usize) + 2;
+    let t2 = ld.m.blk_tgt_lo.as_slice()[b2] as usize;
+    ld.m.tgt_blk.as_mut_slice()[t2] = 0;
+    debug.assert(err_why(&ld.m, &result_at_least_param(4, 1)) == witness.RJ_ENTRY, "edge into b0 rejected");
+    debug.assert(err_why(&ld.m, &empty_witness(0, 4)) == witness.RJ_ENTRY, "edge into b0 rejected without rows");
+    // Each terminator kind and target slot, and a block nothing reaches.
+    let cbr_lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" release checked",
+        "type t0 int u 64",
+        "type t1 bool",
+        "fn @0 app.f(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = eq t1 %0 0",
+        "  cbr %1 b1() b2()",
+        "b1():",
+        "  ret %0",
+        "b2():",
+        "  cbr %1 b1() b3()",
+        "b3():",
+        "  ret 1",
+        "}",
+    ];
+    debug.assert(entry_edge_why(&cbr_lines, 2, 0, false, 4) == witness.RJ_ENTRY, "cbr then-target b0 rejected");
+    debug.assert(entry_edge_why(&cbr_lines, 2, 1, false, 4) == witness.RJ_ENTRY, "cbr else-target b0 rejected");
+    debug.assert(entry_edge_why(&cbr_lines, 2, 0, true, 4) == witness.RJ_ENTRY, "unreachable block's edge into b0 rejected");
+    let sw_lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" release checked",
+        "type t0 int u 64",
+        "fn @0 app.f(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  br b1()",
+        "b1():",
+        "  switch %0 0:b2() 1:b3() _:b4()",
+        "b2():",
+        "  ret 10",
+        "b3():",
+        "  ret 20",
+        "b4():",
+        "  ret 30",
+        "}",
+    ];
+    debug.assert(entry_edge_why(&sw_lines, 1, 0, false, 5) == witness.RJ_ENTRY, "switch case target b0 rejected");
+    debug.assert(entry_edge_why(&sw_lines, 1, 2, false, 5) == witness.RJ_ENTRY, "switch default target b0 rejected");
+}
+
+// Loads `lines`, points target row `k` of block `b` of fn 0 at b0 (with `unreach`, first turns
+// b0's `cbr b1() b2()` into `br b1()`, which leaves b2 unreachable), and checks an empty witness.
+fn entry_edge_why(lines: &[&str], b: usize, k: usize, unreach: bool, nb: usize) -> u8 {
+    let mut ld = loaded_ok(lines);
+    if unreach { make_unreach_b1(&mut ld.m, 0, 0); }
+    let blk = (ld.m.fn_blk_lo.as_slice()[0] as usize) + b;
+    let t = (ld.m.blk_tgt_lo.as_slice()[blk] as usize) + k;
+    ld.m.tgt_blk.as_mut_slice()[t] = 0;
+    return err_why(&ld.m, &empty_witness(0, nb));
+}
+
+test fn callee_branching_to_entry_asserts_nothing() {
+    // `g` returns only when its param is true, so `call @0 %2` asserts `%0 < %1` and the check
+    // goes. A branch back to b0 rebinds the param: `g(false)` returns, so `g` asserts nothing.
+    let ok_lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" release checked",
+        "type t0 int u size",
+        "type t1 bool",
+        "fn @0 app.g(t1) {",
+        "b0(%0: t1):",
+        "  cbr %0 b1() b2()",
+        "b1():",
+        "  ret",
+        "b2():",
+        "  unreachable",
+        "}",
+        "fn @1 app.h(t0, t0) {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = lt t1 %0 %1",
+        "  call () @0 %2",
+        "  check.bounds () %0 %1",
+        "  ret",
+        "}",
+    ];
+    let mut w = empty_witness(1, 1);
+    push_rm(&mut w, 2, 0, 1, 0, 0);
+    push_edge(&mut w, witness.ND_VAL, 0, 0, witness.ND_VAL, 1, 0, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, witness.SRC_ASSERT, 1, 0, 1);
+    let ld_ok = loaded_ok(&ok_lines);
+    debug.assert(wcheck.check_func(&ld_ok.m, &w).is_ok(), "an asserting callee proves the check");
+    let loop_lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" release checked",
+        "type t0 int u size",
+        "type t1 bool",
+        "fn @0 app.g(t1) {",
+        "b0(%0: t1):",
+        "  cbr %0 b1() b2()",
+        "b1():",
+        "  ret",
+        "b2():",
+        "  br b3(1)",
+        "b3(%1: t1):",
+        "  unreachable",
+        "}",
+        "fn @1 app.h(t0, t0) {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = lt t1 %0 %1",
+        "  call () @0 %2",
+        "  check.bounds () %0 %1",
+        "  ret",
+        "}",
+    ];
+    let mut ld = loaded_ok(&loop_lines);
+    debug.assert(wcheck.check_func(&ld.m, &w).is_ok(), "the callee still asserts before the edit");
+    // g's b2: `br b0(1)`; b3 is left unreachable.
+    let b2 = (ld.m.fn_blk_lo.as_slice()[0] as usize) + 2;
+    let t2 = ld.m.blk_tgt_lo.as_slice()[b2] as usize;
+    ld.m.tgt_blk.as_mut_slice()[t2] = 0;
+    debug.assert(err_why(&ld.m, &w) == witness.RJ_SOURCE, "a callee with an edge into b0 asserts no params");
+}
+
 test fn contracts_constant_bool_diverging_and_repeated() {
     // 1. Constant requires(false) / requires(true), RJ_REPEATED, and diverging exact/refuted checks
     let lines = [

@@ -3,6 +3,7 @@ import ast;
 import bkinds;
 import callgraph;
 import captures;
+import cg_drops;
 import decls;
 import files;
 import gpu_reach;
@@ -187,6 +188,31 @@ fn rewrite_witness_param(m: &mut model.Module, f: usize, is_2d: bool) -> bool {
     return true;
 }
 
+// Rewrites `call.ind %v args` at row i, whose `%v` is `fn.make @g %env` with operands at mk_ol,
+// into `call @g args %env`: `call.ind` passes the environment as a trailing argument, and the code
+// of a `fn.make` takes it as its last param. The call's operands move to new rows at the end.
+fn call_with_env(m: &mut model.Module, i: usize, mk_ol: usize) {
+    let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+    let on = m.ins_opnd_n.as_slice()[i] as usize;
+    let g = m.opnd_id.as_slice()[mk_ol];
+    let lo = col.ids(m.opnd_kind.len());
+    m.opnd_kind.push(model.O_FUNC);
+    m.opnd_id.push(g);
+    for x in ol + 1..ol + on {
+        let k = m.opnd_kind.as_slice()[x];
+        let id = m.opnd_id.as_slice()[x];
+        m.opnd_kind.push(k);
+        m.opnd_id.push(id);
+    }
+    let ek = m.opnd_kind.as_slice()[mk_ol + 1];
+    let eid = m.opnd_id.as_slice()[mk_ol + 1];
+    m.opnd_kind.push(ek);
+    m.opnd_id.push(eid);
+    m.ins_opnd_lo.as_mut_slice()[i] = lo;
+    m.ins_opnd_n.as_mut_slice()[i] = (on + 1) as% u32;
+    m.ins_op.as_mut_slice()[i] = irt.IR_T_KW_CALL;
+}
+
 fn devirtualize(m: &mut model.Module) {
     for f in 0..m.fns() {
         if !m.has_body(f) { continue; }
@@ -209,13 +235,10 @@ fn devirtualize(m: &mut model.Module) {
                     let v = m.opnd_id.as_slice()[ol] as usize;
                     if v < nv {
                         let di = def_ins.as_slice()[v];
-                        if di != NONE && m.ins_op.as_slice()[di as usize] == irt.IR_T_FN_DOT_MAKE && m.ins_opnd_n.as_slice()[di as usize] >= 1 {
+                        if di != NONE && m.ins_op.as_slice()[di as usize] == irt.IR_T_FN_DOT_MAKE && m.ins_opnd_n.as_slice()[di as usize] == 2 {
                             let fn_ol = m.ins_opnd_lo.as_slice()[di as usize] as usize;
                             if m.opnd_kind.as_slice()[fn_ol] == model.O_FUNC {
-                                let fn_id = m.opnd_id.as_slice()[fn_ol];
-                                m.opnd_kind.as_mut_slice()[ol] = model.O_FUNC;
-                                m.opnd_id.as_mut_slice()[ol] = fn_id;
-                                m.ins_op.as_mut_slice()[i] = irt.IR_T_KW_CALL;
+                                call_with_env(m, i, fn_ol);
                             }
                         }
                     }
@@ -271,8 +294,22 @@ fn push_msg(out: &mut vec.Vec<u8>, s: &str) {
     bytes.push_str(out, s);
 }
 
+fn verify_kernel(m: &mut model.Module, kname: &[u8]) -> Result<(), vec.Vec<u8>> {
+    let why = cg_drops.verify_msg(m);
+    if why.len() == 0 { return Result.Ok(()); }
+    let mut e = vec.Vec::<u8>.new();
+    push_msg(&mut e, "kernel ");
+    e.extend_from_slice(kname);
+    push_msg(&mut e, ": ");
+    e.extend_from_slice(why.as_slice());
+    return Result.Err(e);
+}
+
 // Lowers all launched kernels into PTX and extracts their metadata and site tables.
-// Caller must keep `sg.cx.tab` and `tc.tq` adopted into `lo` across this call.
+// Caller must keep `sg.cx.tab` and `tc.tq` adopted into `lo` across this call. On an error,
+// `refused` is set when the IR verifier rejects a kernel module as lowering wrote it: a refusal,
+// as for a CPU module the verifier rejects. Every other error, a verify after a compiler rewrite
+// included, is a compiler bug.
 pub fn compile_all(
     lo: &mut lw.Lower,
     kernels: &[u32],
@@ -293,6 +330,7 @@ pub fn compile_all(
     mr: &mir.Mir,
     kn: &lw_known.Known,
     x86: bool,
+    refused: &mut bool,
 ) -> Result<GpuData, vec.Vec<u8>> {
     let mut data = GpuData.empty();
     if kernels.len() == 0 { return Result.Ok(data); }
@@ -336,6 +374,14 @@ pub fn compile_all(
         let mut entry_f = find_entry_fn(&sub.fn_nodes, &km, cnode);
         let r0 = canon.canon_remap(&mut km);
         if entry_f < r0.len() && r0.as_slice()[entry_f] != NONE { entry_f = r0.as_slice()[entry_f] as usize; }
+        match verify_kernel(&mut km, kname) {
+            Result.Ok(()) => {}
+            Result.Err(e) => {
+                lo.kernel_only = false;
+                *refused = true;
+                return Result.Err(e);
+            }
+        }
 
         if !rewrite_witness_param(&mut km, entry_f, is_2d) {
             let mut e = vec.Vec::<u8>.new();
@@ -349,6 +395,13 @@ pub fn compile_all(
         if entry_f < r1.len() && r1.as_slice()[entry_f] != NONE { entry_f = r1.as_slice()[entry_f] as usize; }
 
         devirtualize(&mut km);
+        match verify_kernel(&mut km, kname) {
+            Result.Ok(()) => {}
+            Result.Err(e) => {
+                lo.kernel_only = false;
+                return Result.Err(e);
+            }
+        }
         match bfindings.remove_proven_checks(&mut km, true) {
             Result.Ok(rem) => {
                 if entry_f < rem.remap.len() && rem.remap.as_slice()[entry_f] != NONE {
@@ -365,7 +418,10 @@ pub fn compile_all(
                 return Result.Err(e);
             }
         }
+        // Level `opt` from here on, also when no call is left to inline: the clean-up alone can fold
+        // an array index to a constant past the end, which only that level admits.
         km.mode = model.MODE_RELEASE;
+        km.level = model.LEVEL_OPT;
         km.main = model.NONE;
 
         let mut lim = decide.Limits.table();
@@ -400,6 +456,13 @@ pub fn compile_all(
             push_msg(&mut e, ": unresolved device call after inlining");
             lo.kernel_only = false;
             return Result.Err(e);
+        }
+        match verify_kernel(&mut km, kname) {
+            Result.Ok(()) => {}
+            Result.Err(e) => {
+                lo.kernel_only = false;
+                return Result.Err(e);
+            }
         }
 
         for f in 0..km.fns() {

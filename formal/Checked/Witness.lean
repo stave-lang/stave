@@ -57,6 +57,7 @@ def RJ_OVERFLOW : Nat := 9
 def RJ_SUMMARY : Nat := 10
 def RJ_CALL : Nat := 11
 def RJ_REPEATED : Nat := 12
+def RJ_ENTRY : Nat := 13
 
 def NOT_DEPTH : Nat := 8
 def MAX_MUL : Nat := 65536
