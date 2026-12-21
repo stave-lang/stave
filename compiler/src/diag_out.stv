@@ -460,8 +460,8 @@ fn render_with(d: &diag.Diags, rows: &[u32], ft: &FileTable, set: &source.Source
 
 // The edits of the exact fixes among the listed rows, a group per diagnostic in row order: group
 // g, of code `code[g]`, is edits `lo[g]..lo[g + 1]`, each a (file, start, size, replacement). And
-// the errors among the rows, each a (code, file, start, size), file `NONE` for one without a
-// location: what a fix must not add.
+// the errors among the rows, each a (code, file, start, size, stage), file `NONE` for one without
+// a location, stage the one that reported it (`diag.AT_*`): what a fix must not add.
 pub struct Fixes {
     pub code: vec.Vec<u16>,
     pub lo: vec.Vec<u32>,
@@ -473,13 +473,14 @@ pub struct Fixes {
     pub err_file: vec.Vec<u32>,
     pub err_start: vec.Vec<u32>,
     pub err_size: vec.Vec<u32>,
+    pub err_stage: vec.Vec<u8>,
 }
 
 impl Fixes {
     pub fn new() -> Fixes {
         let mut lo = vec.Vec::<u32>.new();
         lo.push(0);
-        return Fixes.{ code: vec.Vec::<u16>.new(), lo: lo, file: vec.Vec::<u32>.new(), start: vec.Vec::<u32>.new(), size: vec.Vec::<u32>.new(), text: diag_reg.Strs.new(), err_code: vec.Vec::<u16>.new(), err_file: vec.Vec::<u32>.new(), err_start: vec.Vec::<u32>.new(), err_size: vec.Vec::<u32>.new() };
+        return Fixes.{ code: vec.Vec::<u16>.new(), lo: lo, file: vec.Vec::<u32>.new(), start: vec.Vec::<u32>.new(), size: vec.Vec::<u32>.new(), text: diag_reg.Strs.new(), err_code: vec.Vec::<u16>.new(), err_file: vec.Vec::<u32>.new(), err_start: vec.Vec::<u32>.new(), err_size: vec.Vec::<u32>.new(), err_stage: vec.Vec::<u8>.new() };
     }
 
     pub fn groups(&self) -> usize {
@@ -497,6 +498,7 @@ pub fn exact_fixes(d: &diag.Diags, rows: &[u32]) -> Fixes {
             out.err_file.push(d.file.as_slice()[i]);
             out.err_start.push(d.start.as_slice()[i]);
             out.err_size.push(d.size.as_slice()[i]);
+            out.err_stage.push(if i < d.stage.len() then d.stage.as_slice()[i] else diag.AT_LATE);
         }
         p.fill(d, i, false);
         // a fix that keeps less than every run is for its author to apply

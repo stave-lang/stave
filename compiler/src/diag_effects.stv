@@ -685,12 +685,21 @@ pub fn run_pass(
 ) -> (u8, u8, vec.Vec<u8>, Option<effects.EffectSets>) {
     let mut has_ce = false;
     let mut ce = cg_ext.empty_for(cg);
+    // a run before this one may have moved the kinds into the lowering
     match bk_opt {
         Option.Some(b) => {
             ce = cg_ext.build_ext(cg, sg, ds, fl, md, nm, t, cut, tree, tc, b);
             has_ce = true;
         }
-        Option.None => {}
+        Option.None => {
+            match lo_opt {
+                Option.Some(lo) => {
+                    ce = cg_ext.build_ext(cg, sg, ds, fl, md, nm, t, cut, tree, tc, &lo.bk);
+                    has_ce = true;
+                }
+                Option.None => {}
+            }
+        }
     }
     if !has_ce { return (effects_ir.ST_INTERNAL, 0, vec.Vec::<u8>.new(), Option.None); }
     let dev = callgraph.device_only(cg, ds);

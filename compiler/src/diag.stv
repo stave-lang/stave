@@ -46,7 +46,23 @@ pub struct Diags {
     pub bad: cell.Cell<bool>,
     // The target a suggestion's facts hold for, its JSON `target` (empty: none given).
     pub target: vec.Vec<u8>,
+    // per row, once a stage boundary after it is closed (`close_stage`): the stage that reported
+    // it (`AT_*`)
+    pub stage: vec.Vec<u8>,
 }
+
+// The stages of a check in pipeline order, each a boundary `close_stage` marks: a row belongs to
+// the first boundary closed after it. A stage whose boundary a check never closes did not run.
+pub const AT_ITEMS: u8 = 1;
+pub const AT_PARSE: u8 = 2;
+pub const AT_RESOLVE: u8 = 3;
+pub const AT_TYPECK: u8 = 4;
+pub const AT_BORROWCK: u8 = 5;
+pub const AT_CALLGRAPH: u8 = 6;
+pub const AT_INHERITED: u8 = 7;
+pub const AT_EFFECTS: u8 = 8;
+pub const AT_RANKS: u8 = 9;
+pub const AT_LATE: u8 = 10;
 
 // The `find_arg` result for a hole that was not given.
 pub const NO_ARG: usize = 0xffff_ffff;
@@ -246,7 +262,13 @@ impl Diags {
             rel_size: vec.Vec::<u32>.new(),
             bad: cell.Cell::<bool>.new(false),
             target: vec.Vec::<u8>.new(),
+            stage: vec.Vec::<u8>.new(),
         };
+    }
+
+    // Closes the boundary of stage `at`: every row since the last boundary belongs to it.
+    pub fn close_stage(&mut self, at: u8) {
+        while self.stage.len() < self.code.len() { self.stage.push(at); }
     }
 
     pub fn len(&self) -> usize {

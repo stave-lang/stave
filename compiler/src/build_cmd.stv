@@ -170,17 +170,20 @@ pub struct Cli {
     // gpu-sm86: the host shim cache directory to use instead of the environment's
     // (`shim_cache.dir`)
     pub shim_cache_dir: Option<string.String>,
-    // `check --suggest`: the effect pass computes every fn's set, and the classes of
-    // `suggest_codes` run when there is no error
+    // `check --suggest`: with a class in `suggest_codes`, the effect pass computes every fn's
+    // set, and the classes run when there is no error
     pub suggest: bool,
     pub suggest_codes: vec.Vec<u16>,
     // `stave fix`: `BuildOut.fixes` holds the edits of the exact fixes
     pub fix: bool,
+    // tests only: the whole-program effect route of `--suggest` counts as refused once it has
+    // run, so the plain route runs again
+    pub refuse_wide: bool,
 }
 
 impl Cli {
     pub fn defaults(is_build: bool) -> Cli {
-        return Cli.{ is_build: is_build, tests: false, conformance: false, parse_only: false, emit: false, help: false, version: false, release: false, root: string.String.from_str("."), raw_root: vec.Vec::<u8>.new(), out: Option.None, dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, dumps: 0, effects: false, read_ns: 0, timings: false, alloc_check: false, names: false, gpu_image_only: false, summary: false, shim_cache_dir: Option.None, suggest: false, suggest_codes: vec.Vec::<u16>.new(), fix: false };
+        return Cli.{ is_build: is_build, tests: false, conformance: false, parse_only: false, emit: false, help: false, version: false, release: false, root: string.String.from_str("."), raw_root: vec.Vec::<u8>.new(), out: Option.None, dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, dumps: 0, effects: false, read_ns: 0, timings: false, alloc_check: false, names: false, gpu_image_only: false, summary: false, shim_cache_dir: Option.None, suggest: false, suggest_codes: vec.Vec::<u16>.new(), fix: false, refuse_wide: false };
     }
 
     pub fn wants(&self, bit: u32) -> bool {
@@ -1579,10 +1582,12 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     diag_lex.lexical(&mut d, &toks, set);
     let cut = items.build(&lx, set, &toks);
     stats.mark(dump_stats.S_ITEMS, &mut clock, cut.len() as u64);
+    d.close_stage(diag.AT_ITEMS);
     let tree = parse.build(set, &toks, &cut);
     diag_syn.syntactic(&mut d, &lx, set, &toks, &cut, &tree);
     if cli.parse_only { return parsed(cli, fl, set, &d); }
     stats.mark(dump_stats.S_PARSE, &mut clock, lines);
+    d.close_stage(diag.AT_PARSE);
     let nm = intern.build(set, &toks, fl);
     stats.mark(dump_stats.S_INTERN, &mut clock, nm.tab.len() as u64);
     let mut rows = resdiag.Rows.new();
@@ -1591,6 +1596,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     let res = resolve.build(&md, &ds, &nm, &lx, set, &toks, &cut, &tree, &mut rows);
     diag_names.names(&mut d, &rows, &md, &ds, &nm, set);
     stats.mark(dump_stats.S_RESOLVE, &mut clock, dump_stats.fns(&ds));
+    d.close_stage(diag.AT_RESOLVE);
     let mut sg = sigs.build(fl, &md, &ds, &nm, set, &toks, &cut, &tree, &res);
     sg.gpu.gt.used = gpu_types.used_in(&sg.gpu.gt, &md, &ds, bytes.is_gpu_target(target_row));
     let past = holds.holds_itself(&mut d, &mut sg, &ds, &md, &nm, &lx, set, &toks, &cut, &tree);
@@ -1633,9 +1639,13 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
         doms = testgen.test_domains(&mut d, &mut c, &mut sg, &ds, &md, &nm, &lx, set, &toks, &cut, &tree);
         typing = holds.typing_errors(&c, &ds, &tree);
         stats.mark(dump_stats.S_TYPECK, &mut clock, dump_stats.bodies_for(&sg, &ds, &tree, target_row));
+        d.close_stage(diag.AT_TYPECK);
         tc = Option.Some(c);
     }
-    if over { stats.mark(dump_stats.S_TYPECK, &mut clock, 0); }
+    if over {
+        stats.mark(dump_stats.S_TYPECK, &mut clock, 0);
+        d.close_stage(diag.AT_TYPECK);
+    }
     if !over {
         holds.alias_and_layout(&mut d, &mut sg, &ds, &md, &nm, &lx, set, &toks, &cut, &tree, typing.as_slice());
         diag_sigs.eval_diags_in(&mut d, &sg, &ds, &md, &nm, &lx, set, &toks, &cut);
@@ -1711,6 +1721,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             gpu_err.extend_from_slice(gpu_borrow.collect_mir_rules(&mut d, &m, &dg, &ek, &sg, &ds, &nm, c, &tree, &toks, &cut, &lx, set, &bk).as_slice());
             let held = held_clean(&d, c, &ds, &tree, &lx, set, &toks);
             let (n_checked, checked_known) = dump_stats.checked_for(&sg, &ds, &tree, c, target_row, held.as_slice());
+            d.close_stage(diag.AT_BORROWCK);
             if checked_known {
                 stats.mark(dump_stats.S_BORROWCK, &mut clock, n_checked);
             } else {
@@ -1796,6 +1807,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             let (fx, rec_short, lone_short) = recursion.check_all_except(&mut d, &cg, &sg, &ds, &md, &nm, &lx, set, &toks, kr.in_device.as_slice());
             rec_fx = fx;
             stats.mark_timed(dump_stats.S_CALLGRAPH, &mut clock, cg.nodes() as u64);
+            d.close_stage(diag.AT_CALLGRAPH);
             // stage0 may report a recursion error this run does not word
             if rec_short {
                 short.add("recursion", mem.str_bytes(recursion.REFUSAL));
@@ -1805,6 +1817,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             let base = sigs.baseline(target.name.as_bytes());
             let inh_short = inherited.check(&mut d, &mut bk_opt, &cg, &mut sg, &ds, fl, &md, &nm, &lx, set, &toks, &cut, &tree, c, &st, &cp, &m, x86, target_row, base);
             stats.mark_timed(dump_stats.S_INHERITED, &mut clock, cg.nodes() as u64);
+            d.close_stage(diag.AT_INHERITED);
             let pre_main = d.order(ft.rank.as_slice());
             if cli.is_build && !d.has_errors(pre_main.as_slice()) { emit_no_main(&mut d, fl, &md, &ds, &sg, &nm, is_wasm); }
             let so_far = d.order(ft.rank.as_slice());
@@ -1817,10 +1830,12 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
                 // a selected suggestion class needs the effect set of every fn (the `stave effects`
                 // route); a refusal of that route alone runs the plain one again, so suggestions
                 // never refuse a program `check` accepts
-                let wide = cli.suggest && cli.suggest_codes.len() > 0 && !cli.effects;
+                let mut wide = cli.suggest && cli.suggest_codes.len() > 0 && !cli.effects;
                 let before_fx = d.len();
                 let (mut st_fx, mut why_fx, mut msg_fx, mut sets_fx) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn0, &cg, &mut sg, &ds, fl, &md, &nm, set, &lx, &toks, &cut, &tree, c, &st, &cp, &m, x86, target_row, base, rec_fx != recursion.FX_STOP, cli.effects || wide);
+                if wide && cli.refuse_wide && d.len() == before_fx { st_fx = effects_ir.ST_UNSUPPORTED; }
                 if wide && st_fx != effects_ir.ST_OK && d.len() == before_fx {
+                    wide = false;
                     let (s2, w2, m2, x2) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn0, &cg, &mut sg, &ds, fl, &md, &nm, set, &lx, &toks, &cut, &tree, c, &st, &cp, &m, x86, target_row, base, rec_fx != recursion.FX_STOP, false);
                     st_fx = s2;
                     why_fx = w2;
@@ -1863,6 +1878,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
                     lir_msg = msg_fx;
                 }
                 stats.mark_timed(dump_stats.S_EFFECTS, &mut clock, cg.nodes() as u64);
+                d.close_stage(diag.AT_EFFECTS);
             }
             let after_fx = d.order(ft.rank.as_slice());
             let mut rank_lost = ranks.LOST_NONE;
@@ -1877,6 +1893,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
                     }
                 }
                 stats.mark_timed(dump_stats.S_RANKS, &mut clock, cg.nodes() as u64);
+                d.close_stage(diag.AT_RANKS);
             }
             let after_ranks = d.order(ft.rank.as_slice());
             // a lock-rank diagnostic left out for a note at a site not known, or every one
@@ -1934,6 +1951,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             }
             if over {
                 stats.mark(dump_stats.S_BORROWCK, &mut clock, 0);
+                d.close_stage(diag.AT_BORROWCK);
                 if cli.wants(D_FLOW) { flow_out = Option.Some(vec.Vec::<u8>.new()); }
                 if cli.wants(D_BORROW) { borrow_out = Option.Some(vec.Vec::<u8>.new()); }
             }
@@ -1994,6 +2012,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     }
     // a refused run (or one that stopped on a bug) gives no report
     let effects_said = if final_code == fmt_cmd.EXIT_OK || final_code == fmt_cmd.EXIT_USER then effects_out else Option.None;
+    d.close_stage(diag.AT_LATE);
     let fixes = if cli.fix then diag_out.exact_fixes(&d, rows.as_slice()) else diag_out.Fixes.new();
     return BuildOut.{ code: final_code, err: err_buf, has_elf: final_code == fmt_cmd.EXIT_OK && has_elf, elf: elf_bytes, out_path: out_path, lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: effects_said, lines: lines_out, stats: stats, shown: n_shown, observed: observed, tests: tests, fixes: fixes };
 }

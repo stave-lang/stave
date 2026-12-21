@@ -442,8 +442,9 @@ out_has() {
 }
 
 # `stave fix` and the conformance `.fixed` rule: a dry run prints the diagnostics of the files on
-# disk, and the runner fails a test whose exact suggestion has no `.fixed` file and a `.fixed` no
-# rule compares.
+# disk; a symlink's target is written; a read-only or hard-linked file is refused; errors a fix
+# uncovers are listed; the runner fails a test whose exact suggestion has no `.fixed` file and a
+# `.fixed` no rule compares.
 sec_fix() {
   w="$OUT/fix"
   mkdir -p "$w/conf/suggest/pkg/src"
@@ -455,6 +456,41 @@ sec_fix() {
     err_has "fix --dry-run: the summary names the target" "stave: would apply 1 fix to 1 file in 1 round for " || true
     checks=$((checks + 1))
     cmp -s "$w/dry.stv" "$w/dry.orig" || bad "fix --dry-run wrote the file"
+  fi
+  # a symlinked source file: its target is written, and the link stays a link
+  mkdir -p "$w/real" "$w/lpkg/src"
+  printf '%s\n' 'rec fn lone(n: u32) -> u32 {' '    return n +% 1u32;' '}' '' 'fn main() -> i32 {' '    return lone(1u32) as% i32;' '}' >"$w/real/main.stv"
+  printf '%s\n' 'name = "lpkg"' >"$w/lpkg/stave.toml"
+  ln -s ../../real/main.stv "$w/lpkg/src/main.stv"
+  s1 "$ROOT" fix "$w/lpkg"
+  if expect_rc "fix through a symlink" 0; then
+    checks=$((checks + 1))
+    [ -L "$w/lpkg/src/main.stv" ] || bad "fix through a symlink replaced the link"
+    checks=$((checks + 1))
+    [ "$(head -n 1 "$w/real/main.stv")" = 'fn lone(n: u32) -> u32 {' ] || bad "fix through a symlink did not write its target"
+  fi
+  # a read-only file and one with another hard link are refused before anything is written
+  cp "$w/dry.orig" "$w/ro.stv"
+  chmod 0444 "$w/ro.stv"
+  s1 "$ROOT" fix "$w/ro.stv"
+  if expect_rc "fix of a read-only file" 2; then
+    err_has "fix of a read-only file" "cannot fix ro.stv: it is read-only; no file was changed" || true
+    checks=$((checks + 1))
+    cmp -s "$w/ro.stv" "$w/dry.orig" || bad "fix of a read-only file wrote it"
+  fi
+  cp "$w/dry.orig" "$w/hard.stv"
+  ln "$w/hard.stv" "$w/hard2.stv"
+  s1 "$ROOT" fix "$w/hard.stv"
+  if expect_rc "fix of a hard-linked file" 2; then
+    err_has "fix of a hard-linked file" "cannot fix hard.stv: it has other hard links; no file was changed" || true
+  fi
+  # a fix that lets a later stage run: the fix is written and the errors it uncovers are listed
+  printf '%s\n' 'fn get() -> u32 {' '    return 1u32;' '}' '' 'fn main() -> i32 {' '    get();' '    let mut a: u32 = 1u32;' '    let r = &mut a;' '    let s = &mut a;' '    *r = 2u32;' '    *s = 3u32;' '    return a as% i32;' '}' >"$w/uncover.stv"
+  s1 "$ROOT" fix "$w/uncover.stv"
+  if expect_rc "fix that uncovers errors" 1; then
+    err_has "fix that uncovers errors" "stave: the fixes uncovered errors a stage the first check did not reach reports: E0501 at uncover.stv:" || true
+    checks=$((checks + 1))
+    grep -q '^    let _ = get();$' "$w/uncover.stv" || bad "fix that uncovers errors did not write the fix"
   fi
   printf '%s\n' '//~ CHECK-ONLY' '//~ ARGS --suggest=promises' 'pub fn sum(a: u32, b: u32) -> u32 { //~ SUGGEST E1508' '    return a +% b;' '}' '' 'fn main() -> i32 {' '    return sum(1u32, 2u32) as% i32;' '}' >"$w/conf/suggest/sum.stv"
   printf '%s\n' '//~ PARSE-ONLY' 'fn main() {}' >"$w/conf/suggest/parse.stv"
