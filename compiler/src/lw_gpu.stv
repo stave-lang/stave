@@ -307,8 +307,9 @@ fn verify_kernel(m: &mut model.Module, kname: &[u8]) -> Result<(), vec.Vec<u8>> 
 
 // Lowers all launched kernels into PTX and extracts their metadata and site tables.
 // Caller must keep `sg.cx.tab` and `tc.tq` adopted into `lo` across this call. On an error,
-// `refused` is set when the IR verifier rejects a kernel module before the check removal: a
-// refusal, as for a CPU module the verifier rejects. Every other error is a compiler bug.
+// `refused` is set when the IR verifier rejects a kernel module as lowering wrote it: a refusal,
+// as for a CPU module the verifier rejects. Every other error, a verify after a compiler rewrite
+// included, is a compiler bug.
 pub fn compile_all(
     lo: &mut lw.Lower,
     kernels: &[u32],
@@ -373,6 +374,14 @@ pub fn compile_all(
         let mut entry_f = find_entry_fn(&sub.fn_nodes, &km, cnode);
         let r0 = canon.canon_remap(&mut km);
         if entry_f < r0.len() && r0.as_slice()[entry_f] != NONE { entry_f = r0.as_slice()[entry_f] as usize; }
+        match verify_kernel(&mut km, kname) {
+            Result.Ok(()) => {}
+            Result.Err(e) => {
+                lo.kernel_only = false;
+                *refused = true;
+                return Result.Err(e);
+            }
+        }
 
         if !rewrite_witness_param(&mut km, entry_f, is_2d) {
             let mut e = vec.Vec::<u8>.new();
@@ -390,7 +399,6 @@ pub fn compile_all(
             Result.Ok(()) => {}
             Result.Err(e) => {
                 lo.kernel_only = false;
-                *refused = true;
                 return Result.Err(e);
             }
         }
