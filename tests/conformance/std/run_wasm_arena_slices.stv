@@ -15,6 +15,14 @@ struct Pair {
 
 impl Copy for Pair {}
 
+enum Color {
+    Red,
+    Green,
+    Blue,
+}
+
+impl Copy for Color {}
+
 fn main() -> i32 {
     let zero_ar = arena.Arena.new(0);
     let e0 = zero_ar.alloc_slice::<u64>(0, 99);
@@ -58,5 +66,31 @@ fn main() -> i32 {
     ar.reset();
     let r = ar.alloc_copy(&[1u16, 2, 3]);
     debug.assert(r.len() == 3 && r[0] == 1 && r[1] == 2 && r[2] == 3 && ar.used() == 6, "after reset");
+
+    let zmax = zero_ar.alloc_slice::<Empty>(~0usize, Empty.{});
+    debug.assert(zmax.len() == ~0usize && zero_ar.used() == 0, "zst max len");
+
+    debug.assert(size_of::<bool>() == 1 && size_of::<i8>() == 1 && size_of::<Color>() == 4 && size_of::<[u8; 3]>() == 3, "edge sizes");
+    let ear = arena.Arena.new(64);
+    let fls = ear.alloc_slice::<bool>(5, true);
+    fls[2] = false;
+    let sbs = ear.alloc_slice::<i8>(5, -3);
+    sbs[3] = 7;
+    let cls = ear.alloc_slice::<Color>(5, Color.Blue);
+    cls[4] = Color.Red;
+    let odds = ear.alloc_slice::<[u8; 3]>(5, [1u8, 2, 3]);
+    odds[4][1] = 8;
+    let one_pair = ear.alloc_slice::<Pair>(1, Pair.{ tag: 9, val: 42 });
+    debug.assert(fls[0] && !fls[2] && fls[4], "bool fill");
+    debug.assert(sbs[0] == -3 && sbs[3] == 7 && sbs[4] == -3, "i8 fill");
+    debug.assert(cls[0] == Color.Blue && cls[3] == Color.Blue && cls[4] == Color.Red, "fieldless enum fill");
+    debug.assert(odds[0][2] == 3 && odds[4][1] == 8 && odds[4][2] == 3, "odd element size fill");
+    debug.assert(one_pair[0].tag == 9 && one_pair[0].val == 42 && ear.used() == 64, "n==1 multi-byte and exact cap");
+
+    let pad_ar = arena.Arena.new(14);
+    let _ = pad_ar.alloc_slice::<u8>(9, 1);
+    debug.assert(pad_ar.try_alloc_slice::<u64>(1, 99).is_err() && pad_ar.used() == 9, "padding-only oom");
+    let pad_empty = pad_ar.alloc_slice::<u64>(0, 99);
+    debug.assert(pad_empty.len() == 0 && pad_ar.used() == 9, "empty alloc on pad-full arena");
     return 0;
 }

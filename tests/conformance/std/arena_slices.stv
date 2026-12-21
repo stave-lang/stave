@@ -18,6 +18,14 @@ struct Pair {
 
 impl Copy for Pair {}
 
+enum Color {
+    Red,
+    Green,
+    Blue,
+}
+
+impl Copy for Color {}
+
 fn main() -> i32 {
     let zero_ar = arena.Arena.new(0);
     let e0 = zero_ar.alloc_slice::<u64>(0, 99);
@@ -99,5 +107,42 @@ fn main() -> i32 {
     let r2 = after_reset[2];
     let ru = ar.used();
     io.print(f"reset {r0} {r2} used {ru}\n");
+
+    let zmax = zero_ar.alloc_slice::<Empty>(~0usize, Empty.{});
+    let zmax_ok = zmax.len() == ~0usize;
+    let zmax_used = zero_ar.used();
+
+    let ear = arena.Arena.new(64);
+    let fls = ear.alloc_slice::<bool>(5, true);
+    fls[2] = false;
+    let sbs = ear.alloc_slice::<i8>(5, -3);
+    sbs[3] = 7;
+    let cls = ear.alloc_slice::<Color>(5, Color.Blue);
+    cls[4] = Color.Red;
+    let odds = ear.alloc_slice::<[u8; 3]>(5, [1u8, 2, 3]);
+    odds[4][1] = 8;
+    let one_pair = ear.alloc_slice::<Pair>(1, Pair.{ tag: 9, val: 42 });
+    let fl_ok = fls[0] && !fls[2] && fls[4];
+    let sb_ok = sbs[0] == -3 && sbs[3] == 7 && sbs[4] == -3;
+    let cl_ok = cls[0] == Color.Blue && cls[3] == Color.Blue && cls[4] == Color.Red;
+    let op_tag = one_pair[0].tag;
+    let op_val = one_pair[0].val;
+    let od0 = odds[0][2];
+    let od4 = odds[4][1];
+    let od42 = odds[4][2];
+    let ear_used = ear.used();
+    io.print(f"edges {zmax_ok} {zmax_used} {fl_ok} {sb_ok} {cl_ok} {op_tag} {op_val} {od0} {od4} {od42} used {ear_used}\n");
+
+    let pad_ar = arena.Arena.new(14);
+    let _ = pad_ar.alloc_slice::<u8>(9, 1);
+    let pad_before = pad_ar.used();
+    match pad_ar.try_alloc_slice::<u64>(1, 99) {
+        Result.Ok(_) => { io.print("pad oom: ok\n"); }
+        Result.Err(e) => { io.print(f"pad oom: {e}\n"); }
+    }
+    let pad_empty = pad_ar.alloc_slice::<u64>(0, 99);
+    let pad_empty_len = pad_empty.len();
+    let pad_after = pad_ar.used();
+    io.print(f"pad {pad_before} {pad_after} {pad_empty_len}\n");
     return 0;
 }
