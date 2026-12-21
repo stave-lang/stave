@@ -128,9 +128,10 @@ module with another function body. IR `unreachable` lowers to `exit` (PTX `trap`
 it after a failed check, which ends in the error record and `exit`).
 
 The IR verifier ([checked-ir.md](checked-ir.md)) checks each kernel module right after lowering, again after the
-kernel rewrites (the thread witness param replaced by its `make`, calls of fn values that resolve to one fn made
-direct, a closure's environment passed as the last argument), before the removal of proven checks, and again after
-the release passes, which leave the module at level `opt` whether or not they inlined a call. Only a rejection of
+kernel rewrites, before the removal of proven checks, and again after the release passes, which leave the module at
+level `opt` whether or not they inlined a call. The kernel rewrites replace the thread witness param by its `make`,
+and make a `call.ind` direct when its callee is `@f` or the result of a `fn.make` in the same body; the latter
+passes the `fn.make`'s environment as the last argument. Only a rejection of
 the module as lowering wrote it is a refusal, as for a CPU module (exit 2, stage `typeck`); a rejection by any later
 verify is a compiler bug (exit 3).
 
