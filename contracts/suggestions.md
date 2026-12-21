@@ -68,7 +68,7 @@ since a promise binds every later version of the fn.
   type, before the first `requires`, `ensures`, or the body. A return type that is a fn type
   behind nothing but `&`, `*`, `mut`, `const` (`-> fn(u32) -> u32`) would take the clause as its
   own (E0030): the edit parenthesizes it, `-> (fn(u32) -> u32) without(alloc, trap)` (cases
-  `fn-ret`, `lib-fn-ret`). With a `from` in the return type there is no suggestion.
+  `fn-ret`, `lib-fn-ret`). With a `from` in a fn-type return type there is no suggestion.
 - **Preserves.** `all`: a deny clause only adds a check, which the effect sets above already pass
   ("Suggestions and exact fixes" in [soundness.md](soundness.md)); the instructions and every run
   stay the same. The clause changes the fn's type, so a fn whose type the program observes is not
@@ -92,8 +92,9 @@ apply without `--suggest`:
   proved and removed already, so the code is the same.
 - E1411 (`rec fn` on no call cycle): the edit cuts `rec` and the blanks after it, except in a
   generic fn, where an instance the program does not make yet may recurse, and in a library's fn
-  that is `pub` or takes a fn value (case `lib`, no fix): a caller outside the library may close
-  a cycle through it.
+  that is `pub`, takes a fn value, or reaches a call through a fn value of any origin (a param, a
+  field, a capture) (case `lib`, no fix): a caller outside the library may close a cycle through
+  it, by a fn it passes in or stores.
 
 Neither cut deletes a comment: a cut whose bytes hold one carries no edit, and its fix is a
 placeholder.

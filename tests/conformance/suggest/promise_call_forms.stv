@@ -1,0 +1,32 @@
+//~ CHECK-ONLY
+//~ ARGS --suggest=promises
+// E1508 on a method called through its type's path (`Acc.counted(&a)`) and on a `dispatch`
+// arm's target (`sum_base`): both are direct calls. `Acc.get` is named as a value, so it gets
+// none, though `a.get()` calls it too.
+pub struct Acc { pub n: u32 }
+
+impl Acc {
+    pub fn get(&self) -> u32 {
+        return self.n;
+    }
+
+    pub fn counted(&self) -> u32 { //~ SUGGEST E1508
+        return self.n +% 1u32;
+    }
+}
+
+fn sum_v3(a: u32, b: u32) -> u32 needs(avx2) {
+    return a +% b;
+}
+
+pub fn sum_base(a: u32, b: u32) -> u32 { //~ SUGGEST E1508
+    return a +% b;
+}
+
+dispatch fn sum(a: u32, b: u32) -> u32 { avx2 => sum_v3, _ => sum_base, }
+
+fn main() -> i32 {
+    let a = Acc.{ n: 2 };
+    let g = Acc.get;
+    return (a.get() +% g(&a) +% Acc.counted(&a) +% sum(1u32, 2u32)) as% i32;
+}

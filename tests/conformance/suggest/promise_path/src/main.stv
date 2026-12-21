@@ -1,0 +1,9 @@
+//~ ARGS --suggest=promises
+// E1508 on fns called through a module path (`util.qual(..)`): the callee is the path's last
+// segment. `util.kept` is named as a value, so it gets none.
+import util;
+
+fn main() -> i32 {
+    let f = util.kept;
+    return (util.qual(3u32) +% util.entry(1u32) +% f(2u32)) as% i32;
+}
