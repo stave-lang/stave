@@ -434,6 +434,16 @@ fn inline_eff(cx: &mut isel.Cx, i: usize, use_vec: bool) -> u8 {
             if c1.k != vtypes.K_FLOAT && c2.k != vtypes.K_FLOAT && cx.l.size(lane1) == cx.l.size(lane2) && op == tk.IR_T_VEC_DOT_CAST_DOT_WRAP { return 1; }
             return 0;
         }
+        if op == tk.IR_T_VEC_DOT_WIDEN_LO || op == tk.IR_T_VEC_DOT_WIDEN_HI {
+            let st = cx.oty(ol);
+            if st == NONE || cx.repr(st).kind != abi.RK_V128 { return 0; }
+            let (ok1, lane1, c1, _) = vtypes.vec_shape(m, st);
+            let (ok2, _, c2, _) = vtypes.vec_shape(m, ty);
+            if ok1 && ok2 && c1.k == vtypes.K_INT && c2.k == vtypes.K_INT && cx.l.size(lane1) < 8 {
+                return 1;
+            }
+            return 0;
+        }
         if op == tk.IR_T_VEC_DOT_EQ || op == tk.IR_T_VEC_DOT_NE || op == tk.IR_T_VEC_DOT_LT || op == tk.IR_T_VEC_DOT_LE || op == tk.IR_T_VEC_DOT_GT || op == tk.IR_T_VEC_DOT_GE {
             let vt = cx.oty(ol);
             if vt == NONE || cx.repr(vt).kind != abi.RK_V128 { return 0; }
@@ -1181,10 +1191,15 @@ fn analyze_and_alloc_locals(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32], p0:
             let res = m.ins_res.as_slice()[i];
             if res == NONE { continue; }
             let ru = res as usize;
+            let op = m.ins_op.as_slice()[i];
+            if op == tk.IR_T_VEC_DOT_SPLAT && cx.repr(m.ins_ty.as_slice()[i]).kind == abi.RK_V128 {
+                let sol = m.ins_opnd_lo.as_slice()[i] as usize;
+                let (kc, _, _) = cx.int_const(sol);
+                if kc { cx.vec_splat_const_i.as_mut_slice()[ru] = i as% u32; }
+            }
             if cx.dead_skip_res.as_slice()[ru] || cx.use_count.as_slice()[ru] != 1 || used_outside.as_slice()[ru] || in_edge_use.as_slice()[ru] {
                 continue;
             }
-            let op = m.ins_op.as_slice()[i];
             let use_vec = opfam.is_vec(op);
             let mut eff = inline_eff(cx, i, use_vec);
             if eff == 0 { continue; }
