@@ -25,6 +25,7 @@ import prims.col;
 import prims.ragged;
 import prims.scan;
 import prims.sort;
+import std.debug;
 import std.mem;
 import std.vec;
 
@@ -93,8 +94,10 @@ impl FallbackCounts {
             self.loop_nesting = self.loop_nesting + 1;
         } else if st.reason == FB_STRUCT_DEPTH {
             self.struct_depth = self.struct_depth + 1;
-        } else {
+        } else if st.reason == FB_LAYOUT {
             self.layout = self.layout + 1;
+        } else {
+            debug.assert(false, "invalid wasm cfg fallback reason");
         }
     }
 }

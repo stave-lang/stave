@@ -657,4 +657,9 @@ test fn func_stats_and_fallback_counts() {
     debug.assert(counts.irreducible == 1, "one irreducible fallback");
     debug.assert(counts.struct_depth == 1, "one struct-depth fallback");
     debug.assert(counts.loop_nesting == 0 && counts.layout == 0, "no nesting or layout fallback");
+
+    let mut manual = cfg.FallbackCounts.new();
+    manual.record(cfg.FuncStats.{ single_fast: false, pc_fallback: true, reason: cfg.FB_LAYOUT });
+    debug.assert(manual.total_funcs == 1 && manual.pc_fallbacks == 1 && manual.layout == 1, "FB_LAYOUT counted explicitly");
+    debug.assert(manual.irreducible == 0 && manual.loop_nesting == 0 && manual.struct_depth == 0, "FB_LAYOUT leaves other counts zero");
 }
