@@ -15,6 +15,7 @@ const NO_IDX: usize = 0xffff_ffff_ffff_ffff;
 
 pub const SEV_ERROR: u8 = 0;
 pub const SEV_WARNING: u8 = 1;
+pub const SEV_SUGGEST: u8 = 2;
 
 // What an annotation is: a diagnostic, or a directive.
 pub const A_DIAG: u8 = 0;
@@ -288,8 +289,8 @@ fn parse(rest: &[u8], line_no: u32, toml: bool) -> Result<One, string.String> {
     let hs = text.string_of(hats.as_slice());
     let k = text.string_of(kw);
     let mut o = one(A_DIAG);
-    if text.eq_str(kw, "ERROR") || text.eq_str(kw, "WARNING") {
-        o.sev = if text.eq_str(kw, "ERROR") then SEV_ERROR else SEV_WARNING;
+    if text.eq_str(kw, "ERROR") || text.eq_str(kw, "WARNING") || text.eq_str(kw, "SUGGEST") {
+        o.sev = if text.eq_str(kw, "ERROR") then SEV_ERROR else if text.eq_str(kw, "WARNING") then SEV_WARNING else SEV_SUGGEST;
         o.code = one_code(args)?;
         if shifted == 0 { return Result.Err(f"`{hs}` shifts above line 1"); }
         o.line = shifted;
@@ -318,7 +319,7 @@ fn parse(rest: &[u8], line_no: u32, toml: bool) -> Result<One, string.String> {
         if carets > 0 { return Result.Err(f"`^` applies only to located annotations, not {k}"); }
         o = directive(w, kw, args)?;
     }
-    if toml && (o.what != A_DIAG || o.line == 0) { return Result.Err(string.String.from_str("stave.toml takes only `#~ ERROR EXXXX` and `#~ WARNING EXXXX`")); }
+    if toml && (o.what != A_DIAG || o.line == 0 || o.sev == SEV_SUGGEST) { return Result.Err(string.String.from_str("stave.toml takes only `#~ ERROR EXXXX` and `#~ WARNING EXXXX`")); }
     return Result.Ok(o);
 }
 

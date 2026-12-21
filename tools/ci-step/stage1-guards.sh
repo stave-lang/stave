@@ -417,6 +417,11 @@ sec_schema() {
   if expect_rc "check --timings --diagnostics json" 0; then
     grep '^{' "$OUT/e" >>"$OUT/diag-lines.jsonl" || true
   fi
+  s1 "$ROOT" check "$CONF/suggest/promise.stv" --suggest=all --diagnostics json
+  if expect_rc "check --suggest=all --diagnostics json" 0; then
+    grep -q '"severity":"suggestion"' "$OUT/e" || bad "check --suggest=all printed no suggestion"
+    grep '^{' "$OUT/e" >>"$OUT/diag-lines.jsonl" || true
+  fi
   [ "$n" -ge 100 ] || bad "only $n negative programs: discovery is broken"
   dlines=$(wc -l <"$OUT/diag-lines.jsonl" | tr -d ' \t')
   [ "$dlines" -ge 100 ] || bad "only $dlines JSON diagnostic lines: discovery or --diagnostics json is broken"

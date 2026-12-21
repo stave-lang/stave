@@ -1,0 +1,10 @@
+//~ CHECK-ONLY
+// A bare `--suggest` (every test here gets it) selects no promise: `sum` could promise
+// `without(alloc, trap)`, but E1508 comes only with `--suggest=promises` or `all`.
+pub fn sum(a: u32, b: u32) -> u32 {
+    return a +% b;
+}
+
+fn main() {
+    let _ = sum(1, 2);
+}

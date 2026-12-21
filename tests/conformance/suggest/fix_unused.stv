@@ -1,0 +1,13 @@
+//~ CHECK-ONLY
+// E0210's exact fix discards the value with `let _ = `; `stave fix` applies it to each statement.
+import std.vec;
+
+fn popped(v: &mut vec.Vec<u32>) {
+    v.pop(); //~ ERROR E0210
+    v.len(); //~ ERROR E0210
+}
+
+fn main() {
+    let mut v = vec.Vec::<u32>.new();
+    popped(&mut v);
+}

@@ -1,0 +1,11 @@
+//~ CHECK-ONLY
+//~ ARGS --suggest=all
+// No suggestion beside an error: `sum` could promise `without(alloc, trap)`, but the program has
+// E0210.
+pub fn sum(a: u32, b: u32) -> u32 {
+    return a +% b;
+}
+
+fn main() {
+    sum(1, 2); //~ ERROR E0210
+}

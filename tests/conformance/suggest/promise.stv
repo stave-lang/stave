@@ -1,0 +1,53 @@
+//~ CHECK-ONLY
+//~ ARGS --suggest=promises
+// E1508: `sum`, `first`, `unused` (never called), and `Acc.get` neither allocate nor trap on any
+// path, so each may promise `without(alloc, trap)`; the fix puts the clause before `requires`. None
+// for a private fn, a fn that allocates or traps, one that already promises, or a generic fn.
+import std.vec;
+
+pub struct Acc { pub n: u32 }
+
+impl Acc {
+    pub fn get(&self) -> u32 { //~ SUGGEST E1508
+        return self.n;
+    }
+}
+
+pub fn sum(a: u32, b: u32) -> u32 { //~ SUGGEST E1508
+    return a +% b;
+}
+
+pub fn first(xs: &[u32], i: usize) -> u32 requires(i < xs.len()) { //~ SUGGEST E1508
+    return xs[i];
+}
+
+pub fn unused(a: u32) -> u32 { //~ SUGGEST E1508
+    return a ^ 3;
+}
+
+fn quiet(a: u32) -> u32 {
+    return a ^ 1;
+}
+
+pub fn grows(v: &mut vec.Vec<u32>) {
+    v.push(1u32);
+}
+
+pub fn adds(a: u32, b: u32) -> u32 {
+    return a + b;
+}
+
+pub fn kept(a: u32) -> u32 without(alloc, trap) {
+    return a | 1;
+}
+
+pub fn pick<T>(a: T) -> T {
+    return a;
+}
+
+fn main() {
+    let mut v = vec.Vec::<u32>.new();
+    grows(&mut v);
+    let acc = Acc.{ n: 2 };
+    let _ = sum(1, 2) +% quiet(3) +% adds(4, 5) +% kept(6) +% pick::<u32>(7) +% first(v.as_slice(), 0) +% acc.get();
+}
