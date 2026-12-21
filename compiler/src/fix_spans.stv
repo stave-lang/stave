@@ -1,0 +1,117 @@
+// The spans the exact fixes of E0216, E1411, and E1508 edit (contracts/suggestions.md). A fact
+// reaches a token (a site, a decl's name); the edit needs the node: the fn's declaration node holds
+// its clauses as children, so a token is mapped to the clause and the `&&` operand around it.
+// Every span is a (file, start, size); size 0 with start `NONE` is no span, and the diagnostic then
+// carries no edit (its fix is a placeholder).
+import ast;
+import consteval;
+import decls;
+import diag_lex;
+import lex;
+import modules;
+import source;
+import generated.node_kinds;
+import generated.terminals;
+import prims.search;
+import std.idx;
+
+const NONE: u32 = idx.NONE;
+
+pub fn no_span() -> (u32, u32, u32) {
+    return (NONE, NONE, 0);
+}
+
+// The global token of file f that starts at byte off, `NONE` for none.
+pub fn tok_at(t: &lex.Tokens, f: u32, off: u32) -> u32 {
+    if (f as usize) + 1 >= t.file_tok.len() { return NONE; }
+    let lo = t.file_tok.as_slice()[f as usize] as usize;
+    let hi = t.file_tok.as_slice()[f as usize + 1] as usize;
+    let starts = &t.start.as_slice()[lo..hi];
+    let k = search.lower_bound(starts, off);
+    return if k < starts.len() && starts[k] == off then (lo + k) as% u32 else NONE;
+}
+
+// The global row of decl d's declaration node and its item's first row; `NONE` for a decl
+// without one.
+fn decl_node(ds: &decls.Decls, tree: &ast.Ast, d: u32) -> (u32, usize) {
+    let it = ds.item.as_slice()[d as usize];
+    let n = ds.node.as_slice()[d as usize];
+    if it == NONE || n == NONE || (it as usize) >= tree.items() || !tree.ok(it as usize) { return (NONE, 0); }
+    let base = tree.item_node.as_slice()[it as usize] as usize;
+    return ((base + n as usize) as% u32, base);
+}
+
+fn covers(tree: &ast.Ast, row: usize, g: u32) -> bool {
+    return tree.tok.as_slice()[row] <= g && g < tree.tok_end.as_slice()[row];
+}
+
+// E0216: the `&&` operand of a `requires` of fn decl d that holds the token starting at (f, off),
+// with the `&&` before it (after it, for the first operand); the whole clause with the blanks
+// before it when the clause has one operand.
+pub fn conjunct_cut(lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, ds: &decls.Decls, tree: &ast.Ast, d: u32, f: u32, off: u32) -> (u32, u32, u32) {
+    let at = tok_at(t, f, off);
+    let (g, base) = decl_node(ds, tree, d);
+    if at == NONE || g == NONE { return no_span(); }
+    let ks = tree.kids.row(g as usize);
+    for j in 0..ks.len() {
+        let c = base + ks[j] as usize;
+        if tree.kind.as_slice()[c] != node_kinds.KIND_REQUIRES || !covers(tree, c, at) { continue; }
+        let cs = tree.kids.row(c);
+        if cs.len() != 1 { return no_span(); }
+        let e = base + cs[0] as usize;
+        let last = tree.tok_end.as_slice()[c] - 1;
+        if tree.kind.as_slice()[e] != node_kinds.KIND_AND_EXPR {
+            let lo = modules.tok_end(lx, set, t, tree.tok.as_slice()[c] - 1);
+            return (f, lo, modules.tok_end(lx, set, t, last) - lo);
+        }
+        let os = tree.kids.row(e);
+        for k in 0..os.len() {
+            let o = base + os[k] as usize;
+            if !covers(tree, o, at) { continue; }
+            if k == 0 {
+                let s = t.start.as_slice()[tree.tok.as_slice()[o] as usize];
+                let next = t.start.as_slice()[tree.tok.as_slice()[base + os[1] as usize] as usize];
+                return (f, s, next - s);
+            }
+            let lo = modules.tok_end(lx, set, t, tree.tok_end.as_slice()[base + os[k - 1] as usize] - 1);
+            return (f, lo, modules.tok_end(lx, set, t, tree.tok_end.as_slice()[o] - 1) - lo);
+        }
+        return no_span();
+    }
+    return no_span();
+}
+
+// E1411: the `rec` of fn decl d and the blanks up to its `fn`.
+pub fn rec_cut(lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, ds: &decls.Decls, md: &modules.Modules, d: u32) -> (u32, u32, u32) {
+    let nt = decls.name_tok(ds, md, t, d);
+    if nt < 2 || consteval.tk(t, nt - 1) != terminals.T_KW_FN || consteval.tk(t, nt - 2) != terminals.T_KW_REC { return no_span(); }
+    let (f, s, z) = modules.tok_span(lx, set, t, nt - 2);
+    let next = t.start.as_slice()[(nt - 1) as usize];
+    let src = set.file(f as usize);
+    for k in (s + z)..next {
+        if !diag_lex.is_blank(src[k as usize]) { return (f, s, z); }
+    }
+    return (f, s, next - s);
+}
+
+// E1508: where decl d's `without` goes: just past the token before its first `requires`,
+// `ensures`, or body, so the clause order `needs`, `without`, `requires`, `ensures` holds. `NONE`
+// when d has a `needs` or `without` clause or no declaration node.
+pub fn without_point(ds: &decls.Decls, tree: &ast.Ast, d: u32) -> u32 {
+    let (g, base) = decl_node(ds, tree, d);
+    if g == NONE || tree.kind.as_slice()[g as usize] != node_kinds.KIND_FN_DECL { return NONE; }
+    let ks = tree.kids.row(g as usize);
+    for j in 0..ks.len() {
+        let c = base + ks[j] as usize;
+        let k = tree.kind.as_slice()[c];
+        if k == node_kinds.KIND_NEEDS || k == node_kinds.KIND_WITHOUT { return NONE; }
+        if k == node_kinds.KIND_REQUIRES || k == node_kinds.KIND_ENSURES || k == node_kinds.KIND_BLOCK { return tree.tok.as_slice()[c] - 1; }
+    }
+    return NONE;
+}
+
+// The insertion span just past global token g.
+pub fn after(lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, g: u32) -> (u32, u32, u32) {
+    let (f, s, z) = modules.tok_span(lx, set, t, g);
+    return (f, s + z, 0);
+}

@@ -285,8 +285,9 @@ fn spans_at(d: &diag.Diags, i: usize, at: &[u8]) -> vec.Vec<(u32, u32, u32)> {
 }
 
 pub fn severity_name(s: u8) -> &str {
-    if s == 0 { return "error"; }
-    debug.assert(s == 1, "diagnostic severity byte out of range");
+    if s == diag_reg.SEV_ERROR { return "error"; }
+    if s == diag_reg.SEV_SUGGESTION { return "suggestion"; }
+    debug.assert(s == diag_reg.SEV_WARNING, "diagnostic severity byte out of range");
     return "warning";
 }
 
@@ -396,6 +397,11 @@ impl Printer {
             let a = p.applicability;
             let name = if a == 0 then "exact" else if a == 1 then "maybe" else "placeholder";
             push_json_string(out, mem.str_bytes(name));
+            let keeps = d.reg.shape_preserves.as_slice()[d.shape.as_slice()[i] as usize];
+            if keeps != diag_reg.PRESERVES_UNSAID {
+                push_str(out, ",\"preserves\":");
+                push_json_string(out, mem.str_bytes(diag_reg.preserves_name(keeps)));
+            }
             push_str(out, ",\"edits\":[");
             for k in 0..p.ed_file.len() {
                 if k > 0 { out.push(44); }
@@ -410,6 +416,17 @@ impl Printer {
         if p.has_help {
             push_str(out, ",\"help\":");
             push_json_string(out, p.help_text.as_slice());
+        }
+        if d.severity(i) == diag_reg.SEV_SUGGESTION {
+            let k = d.lookup_arg(i, mem.str_bytes("fn"));
+            if k != diag.NO_ARG {
+                push_str(out, ",\"fn\":");
+                push_json_string(out, d.arg_value(k));
+            }
+            if d.target.len() > 0 {
+                push_str(out, ",\"target\":");
+                push_json_string(out, d.target.as_slice());
+            }
         }
         push_str(out, "}\n");
     }

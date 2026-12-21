@@ -44,10 +44,12 @@ pub struct Diags {
     // does not fit the code, a template hole it never gave, a newline in one-line text): the
     // rows are then not rendered and the build is an internal error.
     pub bad: cell.Cell<bool>,
+    // The target a suggestion's facts hold for, its JSON `target` (empty: none given).
+    pub target: vec.Vec<u8>,
 }
 
 // The `find_arg` result for a hole that was not given.
-const NO_ARG: usize = 0xffff_ffff;
+pub const NO_ARG: usize = 0xffff_ffff;
 
 // Whitespace of a `source` hole in one-line text.
 fn is_collapsed_space(c: u8) -> bool {
@@ -243,6 +245,7 @@ impl Diags {
             rel_start: vec.Vec::<u32>.new(),
             rel_size: vec.Vec::<u32>.new(),
             bad: cell.Cell::<bool>.new(false),
+            target: vec.Vec::<u8>.new(),
         };
     }
 
@@ -314,7 +317,7 @@ impl Diags {
     }
 
     // The argument entry of diagnostic i that fills the hole `name`, `NO_ARG` for none.
-    fn lookup_arg(&self, i: usize, name: &[u8]) -> usize {
+    pub fn lookup_arg(&self, i: usize, name: &[u8]) -> usize {
         let lo = self.arg_lo.as_slice()[i] as usize;
         let hi = self.arg_hi.as_slice()[i] as usize;
         for k in lo..hi {
@@ -330,7 +333,7 @@ impl Diags {
         return k;
     }
 
-    // 0 error, 1 warning.
+    // 0 error, 1 warning, 2 suggestion (`diag_reg.SEV_*`).
     pub fn severity(&self, i: usize) -> u8 {
         return self.reg.severity.as_slice()[self.reg.row(self.code.as_slice()[i])];
     }

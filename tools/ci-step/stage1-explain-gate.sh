@@ -57,7 +57,7 @@ if o["retired"]:
     assert list(o) == ["code", "retired", "rule"]
     sys.exit(0)
 assert list(o) == ["code", "retired", "rule", "severity", "area", "located", "holes", "shapes"]
-assert o["severity"] in ("error", "warning")
+assert o["severity"] in ("error", "warning", "suggestion")
 for h in o["holes"]:
     assert list(h) == ["name", "kind", "choices"]
     assert (h["kind"] == "text-literal") == bool(h["choices"])
@@ -70,8 +70,10 @@ for s in o["shapes"]:
         assert list(l) == ["at", "text"]
     if "fix" in s:
         f = s["fix"]
-        assert list(f) == ["description", "applicability", "edits"]
+        assert list(f) in (["description", "applicability", "edits"], ["description", "applicability", "preserves", "edits"])
         assert f["applicability"] in ("exact", "maybe", "placeholder")
+        assert f.get("preserves", "all") in ("all", "non-trapping", "none")
+        assert o["severity"] != "suggestion" or ("preserves" in f and f["edits"])
         for e in f["edits"]:
             assert list(e) == ["at", "replacement"]
     assert s.get("help", "x") != ""

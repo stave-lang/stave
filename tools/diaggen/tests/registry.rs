@@ -214,7 +214,7 @@ fn errors_need_message_and_fix() {
         &two("severity = \"error\"\narea = \"lex-parse\"\nrule = \"r\"\nfix = { description = \"d\" }"),
         "`message` missing",
     );
-    fails_with(&two(&OK2.replace("warning", "fatal")), "is not \"error\" or \"warning\"");
+    fails_with(&two(&OK2.replace("warning", "fatal")), "is not \"error\", \"warning\", or \"suggestion\"");
     fails_with(&two(&OK2.replace("lex-parse", "types")), "the code's range is \"lex-parse\"");
     fails_with(&two(&OK2.replace("message = \"w\"", "message = \"w.\"")), "ends with a period");
 }
@@ -294,7 +294,10 @@ fn exact_fixes_of_the_registry() {
             ("E0026", "unit"),
             ("E0027", "ret"),
             ("E0210", ""),
+            ("E0216", ""),
             ("E0907", ""),
+            ("E1411", ""),
+            ("E1508", ""),
         ],
         "an exact fix is applied unreviewed by `stave fix`: extend this list on purpose"
     );
@@ -389,6 +392,38 @@ fn severity_column_is_checked() {
         "| Code | Severity | Rule |\n|---|---|---|\n| E0001 | error | first |\n| E0002 | error | second |\n";
     let r = check(&two(OK2), &[("codes.md", md)]).map_err(|e| e.to_string());
     assert!(r.is_err_and(|e| e.contains("severity warning in diagnostics.toml, error in codes.md")));
+}
+
+#[test]
+fn suggestions_state_their_edits_and_what_they_keep() {
+    use diaggen::registry::{Preserves, Severity};
+    let md = "| Code | Rule |\n|---|---|\n| E0001 | first |\n| E1501 | s |\n";
+    let sug = |fix: &str| {
+        entry("E0001", OK1)
+            + &entry(
+                "E1501",
+                &format!("severity = \"suggestion\"\narea = \"suggest\"\nrule = \"s\"\nmessage = \"m\"\n{fix}"),
+            )
+    };
+    let run_md = |toml: &str| check(toml, &[("codes.md", md)]).map_err(|e| e.to_string());
+    let edits = "edits = [{ at = \"primary\", replacement = \"x\" }]";
+    let reg = run_md(&sug(&format!(
+        "fix = {{ description = \"d\", applicability = \"exact\", preserves = \"all\", {edits} }}\n\
+         [diag.cases.lib]\nfix = {{ description = \"d\", preserves = \"none\", {edits} }}"
+    )))
+    .unwrap_or_else(|e| panic!("{e}"));
+    let e = &reg.entries[1];
+    assert_eq!(e.severity, Severity::Suggestion);
+    let kept: Vec<_> = e.shapes.iter().map(|s| s.fix.as_ref().and_then(|f| f.preserves)).collect();
+    assert_eq!(kept, [Some(Preserves::All), Some(Preserves::Advisory)]);
+    let no_keep = sug(&format!("fix = {{ description = \"d\", {edits} }}"));
+    assert!(run_md(&no_keep).is_err_and(|e| e.contains("a suggestion's fix has edits and states `preserves`")));
+    let no_edit = sug("fix = { description = \"d\", preserves = \"all\" }");
+    assert!(run_md(&no_edit).is_err_and(|e| e.contains("a suggestion's fix has edits")));
+    let bad = sug(&format!("fix = {{ description = \"d\", preserves = \"most\", {edits} }}"));
+    assert!(run_md(&bad).is_err_and(|e| e.contains("preserves \"most\" is not")));
+    let wrong_area = sug("").replace("\"suggest\"", "\"effects\"");
+    assert!(run_md(&wrong_area).is_err_and(|e| e.contains("the code's range is \"suggest\"")));
 }
 
 #[test]

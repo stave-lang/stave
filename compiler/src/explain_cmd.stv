@@ -158,6 +158,11 @@ fn push_shape(reg: &diag_reg.Registry, ex: &diag_reg.Explain, k: usize, out: &mu
     if reg.shape_has_fix.as_slice()[k] {
         diag_out.push_str(out, "  fix (");
         out.extend_from_slice(ex.applicability_name.get(reg.shape_applicability.as_slice()[k] as usize));
+        let keeps = reg.shape_preserves.as_slice()[k];
+        if keeps != diag_reg.PRESERVES_UNSAID {
+            diag_out.push_str(out, ", preserves ");
+            diag_out.push_str(out, diag_reg.preserves_name(keeps));
+        }
         diag_out.push_str(out, "): ");
         outline(reg.shape_fix.get(k), out);
         out.push(10);
@@ -232,6 +237,11 @@ fn json_shape(reg: &diag_reg.Registry, ex: &diag_reg.Explain, k: usize, out: &mu
         diag_out.push_json_string(out, reg.shape_fix.get(k));
         diag_out.push_str(out, ",\"applicability\":");
         diag_out.push_json_string(out, ex.applicability_name.get(reg.shape_applicability.as_slice()[k] as usize));
+        let keeps = reg.shape_preserves.as_slice()[k];
+        if keeps != diag_reg.PRESERVES_UNSAID {
+            diag_out.push_str(out, ",\"preserves\":");
+            diag_out.push_json_string(out, mem.str_bytes(diag_reg.preserves_name(keeps)));
+        }
         diag_out.push_str(out, ",\"edits\":[");
         let e0 = reg.edit_first.as_slice()[k] as usize;
         for e in e0..(reg.edit_first.as_slice()[k + 1] as usize) {

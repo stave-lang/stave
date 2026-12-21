@@ -6,7 +6,7 @@
 # keywords the schema uses and fails on any other, so the subset cannot grow unnoticed. Rules
 # beyond the schema: a message is not empty and has no trailing period; an error carries a fix
 # with a one-line description; a fix without edits is a `placeholder`; `exact` fixes belong to
-# E0017 E0023 E0024 E0026 E0027 E0210 E0907 only; `primary` is absent exactly for E1001 E1301
+# E0017 E0023 E0024 E0026 E0027 E0210 E0216 E0907 E1411 E1508 only; `primary` is absent exactly for E1001 E1301
 # E1302 E1303. First the validator itself runs on lines it must reject and lines it must accept.
 # Prints `diag-schema: N lines checked`; exits 1 on any failure, 2 on bad input.
 use strict;
@@ -178,7 +178,7 @@ sub problems {
         my $edits = exists $fix->{edits} ? scalar @{ $fix->{edits}{v} } : 0;
         push @errs, 'fix description spans lines' if $fix->{description}{v} =~ /\n/;
         push @errs, 'a fix without edits is not a placeholder' if $edits == 0 && $appl ne 'placeholder';
-        my %exact = map { $_ => 1 } qw(E0017 E0023 E0024 E0026 E0027 E0210 E0907);
+        my %exact = map { $_ => 1 } qw(E0017 E0023 E0024 E0026 E0027 E0210 E0216 E0907 E1411 E1508);
         push @errs, "an exact fix on $code" if $appl eq 'exact' && !$exact{$code};
     }
     return @errs;
@@ -195,12 +195,16 @@ my @bad = (
     '{"kind":"diagnostic","code":"E1205","severity":"warning","message":"m","case":"","primary":{"file":"a","line":1,"col":0,"len":0,"offset":0}}',
     '{"kind":"diagnostic","code":"E1205","severity":"warning","message":"m","case":"","primary":{"file":"a","line":1,"col":1,"len":0}}',
     '{"kind":"diagnostic","code":"E1205","severity":"warning","message":"m","case":"","primary":{"file":"a","line":"1","col":1,"len":0,"offset":0}}',
+    '{"kind":"diagnostic","code":"E1508","severity":"suggestion","message":"m","case":"","fn":"main.f","fix":{"description":"d","applicability":"exact","edits":[]}}',
+    '{"kind":"diagnostic","code":"E1508","severity":"suggestion","message":"m","case":"","fix":{"description":"d","applicability":"exact","preserves":"all","edits":[]}}',
+    '{"kind":"diagnostic","code":"E1508","severity":"suggestion","message":"m","case":"","fn":"main.f","fix":{"description":"d","applicability":"exact","preserves":"most","edits":[]}}',
 );
 my @good = (
     '{"kind":"diagnostic","code":"E1205","severity":"warning","message":"m","case":""}',
     '{"kind":"diagnostic","code":"E1205","severity":"warning","message":"m","case":"","primary":{"file":"a","line":1,"col":1,"len":0,"offset":0}}',
     '{"kind":"diagnostic","code":"E0101","severity":"error","message":"m","case":"","primary":{"file":"a","line":1,"col":1,"len":0,"offset":0},"fix":{"description":"d","applicability":"placeholder","edits":[]}}',
     '{"kind":"timings","stages":[{"stage":"lex","ms":1.5,"items":10}]}',
+    '{"kind":"diagnostic","code":"E1508","severity":"suggestion","message":"m","case":"","fn":"main.f","target":"x86_64-linux","fix":{"description":"d","applicability":"exact","preserves":"all","edits":[]},"payoff":{"metric":"effects","scope":"fn","before":2,"after":0}}',
 );
 for my $l (@bad) {
     my ($v, $e) = parse_line($l);

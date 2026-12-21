@@ -151,6 +151,12 @@ pub fn tok_span(lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, g: u32) 
     return (f, start, (end as% u32) - start);
 }
 
+// The byte just past global token g.
+pub fn tok_end(lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, g: u32) -> u32 {
+    let (_, s, z) = tok_span(lx, set, t, g);
+    return s + z;
+}
+
 // The identifier chain `Ident ("." Ident)*` at global token g (empty unless g is an Ident).
 pub fn ident_chain(kind: &[u8], g: usize, out: &mut vec.Vec<u32>) {
     out.clear();

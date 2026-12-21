@@ -30,6 +30,7 @@ import callgraph;
 import decls;
 import diag;
 import diag_sigs;
+import fix_spans;
 import intern;
 import lex;
 import modules;
@@ -582,6 +583,11 @@ fn lone_recs(d: &mut diag.Diags, g: &callgraph.Graph, cx: &Cx, nms: &Names, skip
         let (f, s, z) = decls.span(ds, nms.md, nms.lx, nms.set, nms.t, dd);
         d.begin(1411, "");
         d.arg("name", buf.as_slice());
+        // a generic fn keeps its marker: an instance the program does not make yet may recurse
+        if g.args(v).len() == 0 {
+            let (cf, cs, cz) = fix_spans.rec_cut(nms.lx, nms.set, nms.t, ds, nms.md, dd);
+            if cz > 0 { d.role("cut", cf, cs, cz); }
+        }
         d.end(f, s, z);
     }
     return short;

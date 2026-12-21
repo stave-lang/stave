@@ -1000,7 +1000,7 @@ test fn a_rec_fn_on_no_cycle_warns_as_stage0() {
     // without an error and stage0's diagnostics with one
     let src = "import std.io;\nrec fn lone(n: u32) -> u32 {\n    io.print(f\"{n}\\n\");\n    return n;\n}\nfn main() {\n    let r = lone(2u32);\n}\n";
     let bad = "import std.io;\nrec fn lone(n: u32) -> u32 {\n    io.print(f\"{n}\\n\");\n    return n;\n}\nfn oops() {\n    let b: u32 = 1u8;\n}\nfn main() {\n    let r = lone(2u32);\n}\n";
-    let warn = ":2:8: warning[E1411]: `rec fn main.lone` is on no call cycle\n  :2:8: no instance of this fn recurses\n  fix: remove `rec`: the fn is not recursive\n";
+    let warn = ":2:8: warning[E1411]: `rec fn main.lone` is on no call cycle\n  :2:8: no instance of this fn recurses\n  fix: remove `rec`: the fn is not recursive\n  :2:1 (4 bytes): \"\"\n";
     let mismatch = ":7:18: error[E0201]: mismatched types: expected `u32`, found `u8`\n  :7:18: this is `u8`\n  :7:12: `u32` required by this\n  fix: convert explicitly: `1u8 as u32` (or `as%`, `as|`, `as?`, `as~` when lossy)\n  :7:18 (3 bytes): \"1u8 as u32\"\n";
     let want_bad = f"{warn}{mismatch}";
     let c = run_disk(src, false);

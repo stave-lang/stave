@@ -16,7 +16,7 @@ pub const HOLE_KINDS: [&str; 9] =
 pub const RETIRED_PREFIX: &str = "retired: ";
 
 /// Code range prefix (first three characters) → area name.
-pub const AREAS: [(&str, &str); 15] = [
+pub const AREAS: [(&str, &str); 16] = [
     ("E00", "lex-parse"),
     ("E01", "resolve"),
     ("E02", "types"),
@@ -32,6 +32,7 @@ pub const AREAS: [(&str, &str); 15] = [
     ("E12", "gpu-program"),
     ("E13", "gpu-compiler"),
     ("E14", "effects"),
+    ("E15", "suggest"),
 ];
 
 #[derive(Deserialize)]
@@ -71,6 +72,7 @@ struct RawLabel {
 struct RawFix {
     description: String,
     applicability: Option<String>,
+    preserves: Option<String>,
     #[serde(default)]
     edits: Vec<RawEdit>,
 }
@@ -95,6 +97,19 @@ struct RawCase {
 pub enum Severity {
     Error,
     Warning,
+    /// Never printed by a plain `check`, never an exit status: `check --suggest` and `stave fix`.
+    Suggestion,
+}
+
+impl Severity {
+    /// The registry spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+            Severity::Suggestion => "suggestion",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -139,11 +154,34 @@ impl Applicability {
     }
 }
 
+/// Which runs an applied fix keeps as they were (`all`, `non-trapping`, or `none`: advisory, the
+/// behavior or the API may change); a fix may leave it unsaid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Preserves {
+    All,
+    NonTrapping,
+    Advisory,
+}
+
+impl Preserves {
+    /// In stream id order, from 1: an absent `preserves` is id 0.
+    pub const ALL: [Preserves; 3] = [Preserves::All, Preserves::NonTrapping, Preserves::Advisory];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Preserves::All => "all",
+            Preserves::NonTrapping => "non-trapping",
+            Preserves::Advisory => "none",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fix {
     pub description: String,
     /// Stated or defaulted; `Placeholder` whenever `edits` is empty.
     pub applicability: Applicability,
+    pub preserves: Option<Preserves>,
     pub edits: Vec<Edit>,
 }
 
@@ -320,9 +358,18 @@ fn convert_fix(f: &RawFix, case: &str, c: &mut Checker) -> Fix {
         c.err(if case.is_empty() { format!("fix: {e}") } else { format!("case {case}: fix: {e}") });
         if f.edits.is_empty() { Applicability::Placeholder } else { Applicability::Maybe }
     });
+    let preserves = f.preserves.as_deref().and_then(|p| {
+        let found = Preserves::ALL.into_iter().find(|x| x.as_str() == p);
+        if found.is_none() {
+            let at = if case.is_empty() { String::new() } else { format!("case {case}: ") };
+            c.err(format!("{at}fix: preserves {p:?} is not \"all\", \"non-trapping\", or \"none\""));
+        }
+        found
+    });
     Fix {
         description: f.description.clone(),
         applicability,
+        preserves,
         edits: f
             .edits
             .iter()
@@ -382,8 +429,9 @@ fn check_entry(raw: RawEntry, errs: &mut Vec<String>) -> Option<Entry> {
     let severity = match raw.severity.as_deref() {
         Some("error") => Severity::Error,
         Some("warning") => Severity::Warning,
+        Some("suggestion") => Severity::Suggestion,
         Some(s) => {
-            c.err(format!("severity {s:?} is not \"error\" or \"warning\""));
+            c.err(format!("severity {s:?} is not \"error\", \"warning\", or \"suggestion\""));
             Severity::Error
         }
         None => {
@@ -471,6 +519,18 @@ fn check_entry(raw: RawEntry, errs: &mut Vec<String>) -> Option<Entry> {
         c.shape(name, &shape, located, &declared, &mut used);
         shapes.push(shape);
     }
+    if severity == Severity::Suggestion {
+        if !located {
+            c.err("a suggestion is located".to_string());
+        }
+        for s in &shapes {
+            let ok = s.fix.as_ref().is_some_and(|f| !f.edits.is_empty() && f.preserves.is_some());
+            if !ok {
+                let at = if s.case.is_empty() { String::new() } else { format!("case {}: ", s.case) };
+                c.err(format!("{at}a suggestion's fix has edits and states `preserves`"));
+            }
+        }
+    }
     for name in declared.keys() {
         if !used.contains(name) {
             c.err(format!("hole {name} is declared but used by no template of the entry or its cases"));
@@ -542,10 +602,7 @@ pub fn check(toml_text: &str, tables: &[(&str, &str)]) -> Result<Registry, Error
                     ));
                 }
                 if let Some(sev) = &row.severity {
-                    let want = match e.severity {
-                        Severity::Error => "error",
-                        Severity::Warning => "warning",
-                    };
+                    let want = e.severity.as_str();
                     if !e.retired && sev != want {
                         errs.push(format!(
                             "{}: severity {want} in diagnostics.toml, {sev} in {}",
