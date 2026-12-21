@@ -1,7 +1,9 @@
 // Unit tests of `stave fix` and `stave check --suggest` (`fix_cmd`, `suggest`, `build_cmd`): the
-// argument rules, the selection of `--suggest`, the rounds over a scratch file, and the unified
-// diff of `--dry-run`.
+// argument rules, the selection of `--suggest`, the rounds over a scratch file or package (a
+// layout kept, an error before the fixes, a library's `rec`), the writes, and the unified diff of
+// `--dry-run`.
 import build_cmd;
+import diag_out;
 import files;
 import fix_cmd;
 import fmt_cmd;
@@ -38,6 +40,7 @@ test fn fix_args_refused() {
     bad_fix(&["--bogus"], "unknown flag `--bogus`");
     bad_fix(&["--class", "E9999"], "--class takes registered codes, not `E9999`");
     bad_fix(&["--class"], "--class needs a value");
+    bad_fix(&["--class", "E1411,E0001"], "--class: `E0001` has no exact fix to apply");
     bad_fix(&["--suggest=traps"], "--suggest takes promises, all, or suggestion codes (E15xx), not `traps`");
     bad_fix(&["--suggest=E0216"], "not `E0216`");
     bad_fix(&["--suggest="], "--suggest= needs a value");
@@ -122,4 +125,86 @@ test fn fix_rounds_on_a_file() {
         if fl.pkg_root.as_slice()[fl.file_pkg.as_slice()[f] as usize] { got.extend_from_slice(fx.set.file(f)); }
     }
     debug.assert(text.eq_str(got.as_slice(), FIXED), text.lossy_str(got.as_slice()).as_str());
+}
+
+// The rounds of fix_cmd over the package or file at path for the host target; the root
+// package's text after them, its files in order.
+fn fix_at(path: &str) -> (fix_cmd.Fixed, vec.Vec<u8>) {
+    let tgt = loops_cmd.target_of("x86_64-linux").unwrap();
+    let fl = files.discover(path, test_kit.repo("std").as_str(), test_kit.repo("runtime").as_str(), &tgt);
+    let set = source.read_all(&fl);
+    let mut cli = build_cmd.Cli.defaults(false);
+    cli.root = string.String.from_str(path);
+    let fx = fix_cmd.fix_set(&mut cli, &fl, &set, &tgt, false, &[0u16][0..0]);
+    let mut got = vec.Vec::<u8>.new();
+    for f in 0..fx.set.files() {
+        if fl.pkg_root.as_slice()[fl.file_pkg.as_slice()[f] as usize] { got.extend_from_slice(fx.set.file(f)); }
+    }
+    return (fx, got);
+}
+
+test fn fix_keeps_a_file_layout() {
+    let dir = test_kit.scratch_dir("fix-layout");
+    let path = f"{dir}/main.stv";
+    let src = "rec fn lone(n: u32) -> u32 {\r\n    return n +% 1u32;\r\n}\r\n\r\nfn   other( x : u32 )->u32{ return x; }\r\n\r\nfn main() -> i32 {\r\n    return (lone(1u32) +% other(2u32)) as% i32;\r\n}\r\n";
+    debug.assert(io.write_file(path.as_str(), mem.str_bytes(src)).is_ok(), "write the scratch file");
+    let (fx, got) = fix_at(path.as_str());
+    test_kit.remove_tree(dir.as_str());
+    debug.assert(fx.converged && fx.bug.len() == 0 && fx.applied == 1, text.lossy_str(fx.res.err.as_slice()).as_str());
+    debug.assert(text.eq(got.as_slice(), &mem.str_bytes(src)[4..src.len()]), "only `rec ` cut: CRLF and the unformatted line kept");
+}
+
+test fn fix_with_an_error_before() {
+    let dir = test_kit.scratch_dir("fix-error");
+    let path = f"{dir}/main.stv";
+    let src = "rec fn lone(n: u32) -> u32 {\n    return n +% 1u32;\n}\n\nfn main() -> i32 {\n    return lone(1u32) as% i32;\n}\n\nstruct S(u32);\n";
+    debug.assert(io.write_file(path.as_str(), mem.str_bytes(src)).is_ok(), "write the scratch file");
+    let (fx, got) = fix_at(path.as_str());
+    test_kit.remove_tree(dir.as_str());
+    // the error after the cut moves with it: the same error, not a new one
+    debug.assert(fx.converged && fx.bug.len() == 0 && fx.res.code == fmt_cmd.EXIT_USER && fx.first_code == fmt_cmd.EXIT_USER, fx.bug.as_str());
+    debug.assert(fx.applied == 1 && text.eq(got.as_slice(), &mem.str_bytes(src)[4..src.len()]), text.lossy_str(got.as_slice()).as_str());
+}
+
+test fn a_library_keeps_the_rec_of_its_api() {
+    let dir = test_kit.scratch_dir("fix-lib");
+    debug.assert(io.create_dir_all(f"{dir}/src".as_str()).is_ok(), "make src");
+    debug.assert(io.write_file(f"{dir}/stave.toml".as_str(), mem.str_bytes("name = \"walk\"\nkind = \"lib\"\n")).is_ok(), "write the manifest");
+    let src = "pub rec fn apply(f: fn(u32) -> u32, x: u32) -> u32 {\n    return f(x);\n}\n\npub rec fn twice(x: u32) -> u32 {\n    return inner(x) +% x;\n}\n\nrec fn inner(x: u32) -> u32 {\n    return x;\n}\n";
+    debug.assert(io.write_file(f"{dir}/src/lib.stv".as_str(), mem.str_bytes(src)).is_ok(), "write lib.stv");
+    let (fx, got) = fix_at(dir.as_str());
+    test_kit.remove_tree(dir.as_str());
+    let want = "pub rec fn apply(f: fn(u32) -> u32, x: u32) -> u32 {\n    return f(x);\n}\n\npub rec fn twice(x: u32) -> u32 {\n    return inner(x) +% x;\n}\n\nfn inner(x: u32) -> u32 {\n    return x;\n}\n";
+    debug.assert(fx.converged && fx.bug.len() == 0 && fx.applied == 1, text.lossy_str(fx.res.err.as_slice()).as_str());
+    debug.assert(text.eq_str(got.as_slice(), want), text.lossy_str(got.as_slice()).as_str());
+}
+
+test fn a_failed_write_changes_no_file() {
+    let dir = test_kit.scratch_dir("fix-write");
+    debug.assert(io.create_dir_all(f"{dir}/src".as_str()).is_ok(), "make src");
+    debug.assert(io.write_file(f"{dir}/stave.toml".as_str(), mem.str_bytes("name = \"two\"\n")).is_ok(), "write the manifest");
+    let (a, b) = ("fn main() {}\n", "pub fn one() -> u32 { return 1; }\n");
+    debug.assert(io.write_file(f"{dir}/src/main.stv".as_str(), mem.str_bytes(a)).is_ok(), "write main.stv");
+    debug.assert(io.write_file(f"{dir}/src/util.stv".as_str(), mem.str_bytes(b)).is_ok(), "write util.stv");
+    let tgt = loops_cmd.target_of("x86_64-linux").unwrap();
+    let fl = files.discover(dir.as_str(), test_kit.repo("std").as_str(), test_kit.repo("runtime").as_str(), &tgt);
+    let set = source.read_all(&fl);
+    let ft = diag_out.file_table(&fl, dir.as_str());
+    let mut changed = vec.Vec::<u32>.new();
+    let mut gone = string.String.new();
+    for f in 0..set.files() {
+        if !fl.pkg_root.as_slice()[fl.file_pkg.as_slice()[f] as usize] { continue; }
+        changed.push(f as% u32);
+        let p = fl.abs_path.get_ref(f).as_str();
+        if text.ends_with(mem.str_bytes(p), mem.str_bytes("util.stv")) { gone = string.String.from_str(p); }
+    }
+    // the texts are those read; util.stv is gone before the write, so its write fails
+    debug.assert(changed.len() == 2 && gone.len() > 0 && io.remove_file(gone.as_str()).is_ok(), "two root files, util.stv removed");
+    let main_at = f"{dir}/src/main.stv";
+    let ino = io.metadata(main_at.as_str()).unwrap().ino;
+    let ok = fix_cmd.write_all(&fl, &ft, &set, changed.as_slice());
+    let left = io.read_dir(f"{dir}/src".as_str()).unwrap();
+    let same = io.metadata(main_at.as_str()).unwrap().ino == ino;
+    test_kit.remove_tree(dir.as_str());
+    debug.assert(!ok && left.len() == 1 && same, "no temporary file left, main.stv not replaced");
 }

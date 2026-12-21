@@ -2,12 +2,14 @@
 // human|json]` (contracts/cli.md): checks the program as `stave check` does and applies the exact
 // fixes of its diagnostics (with `--suggest`, of the selected suggestions too) in rounds, in
 // memory: each round applies the fixes whose edits overlap no fix taken before it (diagnostic
-// order), formats the files it changed, and checks again. Only files of the root package change.
-// The rounds end at a check with no exact fix left; one still left after `ROUNDS` rounds is a fix
-// that does not remove its diagnostic, an internal error. Then the files are written, or, with
-// `--dry-run`, printed as a unified diff on stdout.
+// order) and checks again. Only files of the root package change. The rounds end at a check with
+// no exact fix left; one still left after `ROUNDS` rounds is a fix that does not remove its
+// diagnostic, an internal error, as is a round that adds an error. Then the changed files that
+// were formatted are formatted again, and the files are written, or, with `--dry-run`, printed as
+// a unified diff on stdout.
 import build_cmd;
 import conf_annot;
+import conf_spec;
 import diag_out;
 import diag_reg;
 import dup_cmd;
@@ -22,12 +24,15 @@ import text;
 import prims.col;
 import prims.search;
 import std.env;
+import std.idx;
 import std.io;
 import std.mem;
 import std.string;
 import std.vec;
 
 pub const ROUNDS: u32 = 8;
+
+const NONE: u32 = idx.NONE;
 
 const USAGE: &str = "usage: stave fix [PKG_DIR] [--dry-run] [--suggest[=SEL]] [--class CODES] [--target T] [--diagnostics human|json]";
 
@@ -47,7 +52,18 @@ pub fn opts() -> Opts {
     return Opts.{ root: string.String.from_str("."), dry_run: false, suggest: false, codes: vec.Vec::<u16>.new(), has_class: false, class: vec.Vec::<u16>.new(), target: string.String.from_str(dup_cmd.host_target_name()), json: false };
 }
 
-// The codes of `--class`: registered codes, comma-separated.
+// Whether a shape of registry row r has a fix `stave fix` applies: `exact`, with edits, keeping
+// every run.
+fn has_exact_fix(reg: &diag_reg.Registry, r: usize) -> bool {
+    for sh in (reg.shape_first.as_slice()[r] as usize)..(reg.shape_first.as_slice()[r + 1] as usize) {
+        let keeps = reg.shape_preserves.as_slice()[sh];
+        let edits = reg.edit_first.as_slice()[sh] < reg.edit_first.as_slice()[sh + 1];
+        if reg.shape_has_fix.as_slice()[sh] && reg.shape_applicability.as_slice()[sh] == 0 && edits && (keeps == diag_reg.PRESERVES_UNSAID || keeps == diag_reg.PRESERVES_ALL) { return true; }
+    }
+    return false;
+}
+
+// The codes of `--class`: registered codes with a fix `stave fix` applies, comma-separated.
 fn parse_class(v: &[u8], o: &mut Opts) -> Result<(), string.String> {
     let reg = diag_reg.Registry.load();
     let mut lo: usize = 0;
@@ -62,6 +78,10 @@ fn parse_class(v: &[u8], o: &mut Opts) -> Result<(), string.String> {
         if !reg.has_code(n) {
             let s = text.string_of(w);
             return Result.Err(f"--class takes registered codes, not `{s}`");
+        }
+        if !has_exact_fix(&reg, reg.row(n)) {
+            let s = text.string_of(w);
+            return Result.Err(f"--class: `{s}` has no exact fix to apply");
         }
         o.class.push(n);
         if reg.severity.as_slice()[reg.row(n)] == diag_reg.SEV_SUGGESTION {
@@ -143,16 +163,19 @@ pub fn parse_fix_args(args: &[string.String], o: &mut Opts) -> Result<bool, stri
     return Result.Ok(false);
 }
 
-// The rounds' result: the final text, the last check, and what was applied.
+// The rounds' result: the final text, the first and the last check, and what was applied.
 pub struct Fixed {
     pub set: source.SourceSet,
     pub res: build_cmd.BuildOut,
+    // the check of the sources as given: its exit status and stderr
+    pub first_code: i32,
+    pub first_err: vec.Vec<u8>,
     pub applied: u32,
     pub rounds: u32,
     // the last check had no exact fix left to apply, or exited 2 or 3
     pub converged: bool,
     // the internal error that stopped the rounds (empty: none): a printer self-check failure on a
-    // changed file, or a round that made an error in a program without one
+    // changed file, or a round that made an error the program did not have
     pub bug: string.String,
 }
 
@@ -174,61 +197,132 @@ fn overlaps(fx: &diag_out.Fixes, e: usize, taken: &[u32]) -> bool {
 }
 
 // The edits of the fixes one round takes: every group in diagnostic order whose code applies and
-// whose edits are all in editable files and overlap none taken before.
+// whose edits are all in editable files and overlap none taken before, its own included.
 fn pick(fx: &diag_out.Fixes, fl: &files.FileList, set: &source.SourceSet, has_class: bool, class: &[u16], groups: &mut u32) -> vec.Vec<u32> {
     let mut taken = vec.Vec::<u32>.new();
     for g in 0..fx.groups() {
         if has_class && !search.contains(class, fx.code.as_slice()[g]) { continue; }
         let (lo, hi) = (fx.lo.as_slice()[g] as usize, fx.lo.as_slice()[g + 1] as usize);
+        let before = taken.len();
         let mut ok = true;
         for e in lo..hi {
             ok = ok && editable(fl, set, fx.file.as_slice()[e]) && !overlaps(fx, e, taken.as_slice());
+            taken.push(e as% u32);
         }
-        if !ok { continue; }
-        *groups = *groups + 1;
-        for e in lo..hi { taken.push(e as% u32); }
+        if ok {
+            *groups = *groups + 1;
+        } else {
+            taken.truncate(before);
+        }
     }
     return taken;
 }
 
-// The sources with the taken edits applied, each changed file formatted; Err: a printer
-// self-check failure.
-fn apply(set: &source.SourceSet, fx: &diag_out.Fixes, taken: &[u32], pr: &mut pretty.Printer) -> Result<source.SourceSet, string.String> {
+// The sources with the taken edits applied (no two overlap, so their order by start is total).
+fn apply(set: &source.SourceSet, fx: &diag_out.Fixes, taken: &[u32]) -> source.SourceSet {
     let mut out = source.SourceSet.{ bytes: vec.Vec::<u8>.new(), file_off: vec.Vec::<u64>.new(), read_err: vec.Vec::<u8>.new() };
     out.file_off.push(0);
-    let mut buf = vec.Vec::<u8>.new();
-    let mut fmt = vec.Vec::<u8>.new();
     let order = text.sorted(taken.len(), fn(a: u32, b: u32) -> bool { return fx.start.as_slice()[taken[a as usize] as usize] < fx.start.as_slice()[taken[b as usize] as usize]; });
     for f in 0..set.files() {
         let src = set.file(f);
-        buf.clear();
         let mut at: usize = 0;
-        let mut touched = false;
         for k in 0..order.len() {
             let e = taken[order.as_slice()[k] as usize] as usize;
             if fx.file.as_slice()[e] as usize != f { continue; }
             let s = fx.start.as_slice()[e] as usize;
-            buf.extend_from_slice(&src[at..s]);
-            buf.extend_from_slice(fx.text.get(e));
+            out.bytes.extend_from_slice(&src[at..s]);
+            out.bytes.extend_from_slice(fx.text.get(e));
             at = s + fx.size.as_slice()[e] as usize;
-            touched = true;
         }
-        if !touched {
-            out.bytes.extend_from_slice(src);
-        } else {
-            buf.extend_from_slice(&src[at..src.len()]);
-            let p = pr.parse(buf.as_slice());
-            let r = pr.format(&p, &mut fmt);
-            if r != pretty.OK && r != pretty.REFUSED {
-                let what = pretty.internal_what(r);
-                return Result.Err(f"fix: {what}");
-            }
-            out.bytes.extend_from_slice(if r == pretty.OK then fmt.as_slice() else buf.as_slice());
-        }
+        out.bytes.extend_from_slice(&src[at..src.len()]);
         out.read_err.push(set.read_err.as_slice()[f]);
         out.file_off.push(out.bytes.len() as u64);
     }
-    return Result.Ok(out);
+    return out;
+}
+
+// Where offset p of file f is after the taken edits: an edit wholly before it shifts it, one
+// around it maps it to the end of the replacement. An insertion at a span's end (`end`) is after
+// the span.
+fn moved(fx: &diag_out.Fixes, taken: &[u32], f: u32, p: u32, end: bool) -> u32 {
+    let mut q = p as i64;
+    for k in 0..taken.len() {
+        let e = taken[k] as usize;
+        if fx.file.as_slice()[e] != f { continue; }
+        let (s, z, n) = (fx.start.as_slice()[e] as i64, fx.size.as_slice()[e] as i64, fx.text.get(e).len() as% i64);
+        let at = p as i64;
+        if s + z <= at && (!end || s < at) {
+            q = q + n - z;
+        } else if s < at && at < s + z {
+            q = q + s + n - at;
+        }
+    }
+    return q as% u32;
+}
+
+// The errors of fx as the taken edits move them: (code, file, start, size) per error.
+struct Errs {
+    code: vec.Vec<u16>,
+    file: vec.Vec<u32>,
+    start: vec.Vec<u32>,
+    size: vec.Vec<u32>,
+}
+
+fn errs_after(fx: &diag_out.Fixes, taken: &[u32]) -> Errs {
+    let mut out = Errs.{ code: vec.Vec::<u16>.new(), file: vec.Vec::<u32>.new(), start: vec.Vec::<u32>.new(), size: vec.Vec::<u32>.new() };
+    for k in 0..fx.err_code.len() {
+        let (f, s, z) = (fx.err_file.as_slice()[k], fx.err_start.as_slice()[k], fx.err_size.as_slice()[k]);
+        out.code.push(fx.err_code.as_slice()[k]);
+        out.file.push(f);
+        if f == NONE {
+            out.start.push(s);
+            out.size.push(z);
+            continue;
+        }
+        let a = moved(fx, taken, f, s, false);
+        out.start.push(a);
+        out.size.push(moved(fx, taken, f, s + z, true) - a);
+    }
+    return out;
+}
+
+// The errors of fx that `was` does not hold, as `E0000 at path:line:col` (the multiset
+// difference: an error that repeats needs as many old ones).
+fn new_errors(fx: &diag_out.Fixes, was: &Errs, set: &source.SourceSet, ft: &diag_out.FileTable) -> string.String {
+    let mut used = col.filled(was.code.len(), false);
+    let mut need = col.filled(ft.rank.len(), false);
+    let mut fresh = vec.Vec::<u32>.new();
+    for k in 0..fx.err_code.len() {
+        let (c, f, s, z) = (fx.err_code.as_slice()[k], fx.err_file.as_slice()[k], fx.err_start.as_slice()[k], fx.err_size.as_slice()[k]);
+        let mut hit = false;
+        for j in 0..was.code.len() {
+            if used.as_slice()[j] || was.code.as_slice()[j] != c || was.file.as_slice()[j] != f || was.start.as_slice()[j] != s || was.size.as_slice()[j] != z { continue; }
+            used.as_mut_slice()[j] = true;
+            hit = true;
+            break;
+        }
+        if hit { continue; }
+        fresh.push(k as% u32);
+        if f != NONE { need.as_mut_slice()[f as usize] = true; }
+    }
+    let lines = diag_out.Lines.of_needed(set, ft, need.as_slice());
+    let mut out = vec.Vec::<u8>.new();
+    for k in 0..fresh.len() {
+        let i = fresh.as_slice()[k] as usize;
+        if k > 0 { diag_out.push_str(&mut out, ", "); }
+        let c = conf_spec.code_text(fx.err_code.as_slice()[i]);
+        out.extend_from_slice(c.as_bytes());
+        let f = fx.err_file.as_slice()[i];
+        if f == NONE { continue; }
+        let (ln, cl) = lines.line_col(f as usize, fx.err_start.as_slice()[i]);
+        diag_out.push_str(&mut out, " at ");
+        out.extend_from_slice(ft.path.get(f as usize));
+        out.push(58);
+        text.push_u64(&mut out, ln);
+        out.push(58);
+        text.push_u64(&mut out, cl);
+    }
+    return text.string_of(out.as_slice());
 }
 
 fn copy_set(set: &source.SourceSet) -> source.SourceSet {
@@ -239,31 +333,89 @@ fn copy_set(set: &source.SourceSet) -> source.SourceSet {
     return s;
 }
 
-// Runs the rounds on sources `set0` of `fl` with check options `cli` (its `fix` set here).
+// cur with each file the rounds changed (from set0) formatted as `stave fmt` does, when its text
+// in set0 was already formatted: a file in another layout keeps it. Err: a printer self-check
+// failure. The bool: some file changed.
+fn reformat(set0: &source.SourceSet, cur: &source.SourceSet) -> Result<(source.SourceSet, bool), string.String> {
+    let mut pr = pretty.printer();
+    let mut out = source.SourceSet.{ bytes: vec.Vec::<u8>.new(), file_off: vec.Vec::<u64>.new(), read_err: vec.Vec::<u8>.new() };
+    out.file_off.push(0);
+    let mut fmt = vec.Vec::<u8>.new();
+    let mut any = false;
+    for f in 0..cur.files() {
+        let (old, now) = (set0.file(f), cur.file(f));
+        let mut keep = true;
+        if !text.eq(old, now) {
+            let p0 = pr.parse(old);
+            fmt.clear();
+            let r0 = pr.format(&p0, &mut fmt);
+            if r0 == pretty.OK && text.eq(fmt.as_slice(), old) {
+                let p = pr.parse(now);
+                fmt.clear();
+                let r = pr.format(&p, &mut fmt);
+                if r != pretty.OK && r != pretty.REFUSED {
+                    let what = pretty.internal_what(r);
+                    return Result.Err(f"fix: {what}");
+                }
+                if r == pretty.OK && !text.eq(fmt.as_slice(), now) {
+                    out.bytes.extend_from_slice(fmt.as_slice());
+                    keep = false;
+                    any = true;
+                }
+            }
+        }
+        if keep { out.bytes.extend_from_slice(now); }
+        out.read_err.push(cur.read_err.as_slice()[f]);
+        out.file_off.push(out.bytes.len() as u64);
+    }
+    return Result.Ok((out, any));
+}
+
+fn fixed(set: source.SourceSet, res: build_cmd.BuildOut, first_code: i32, first_err: vec.Vec<u8>, applied: u32, rounds: u32, converged: bool, bug: string.String) -> Fixed {
+    return Fixed.{ set: set, res: res, first_code: first_code, first_err: first_err, applied: applied, rounds: rounds, converged: converged, bug: bug };
+}
+
+// Runs the rounds on sources `set0` of `fl` with check options `cli` (its `fix` set here). A round
+// applies its edits to the text as it is; the files it changed are formatted once, after the last
+// round, and checked again. After each round the errors must be those before it, as its edits
+// move them (code, file, and span): one it adds stops the rounds.
 pub fn fix_set(cli: &mut build_cmd.Cli, fl: &files.FileList, set0: &source.SourceSet, target: &files.Target, has_class: bool, class: &[u16]) -> Fixed {
     cli.fix = true;
-    let mut pr = pretty.printer();
+    let ft = diag_out.file_table(fl, loops_cmd.root_dir(cli.root.as_str()).as_str());
     let mut cur = copy_set(set0);
     let mut applied: u32 = 0;
     let mut rounds: u32 = 0;
-    let mut clean = false;
+    let mut first_code: i32 = 0;
+    let mut first_err = vec.Vec::<u8>.new();
+    let mut was = errs_after(&diag_out.Fixes.new(), &[0u32][0..0]);
     loop {
         let res = build_cmd.execute_set(cli, fl, &cur, target);
-        // an exact fix never makes an error; with one before, a fix may uncover later ones
-        if clean && res.code == fmt_cmd.EXIT_USER {
-            return Fixed.{ set: cur, res: res, applied: applied, rounds: rounds, converged: false, bug: string.String.from_str("fix: exact fixes made an error in a program without one") };
+        if rounds == 0 {
+            first_code = res.code;
+            first_err.extend_from_slice(res.err.as_slice());
+        } else if res.code != fmt_cmd.EXIT_USAGE && res.code != fmt_cmd.EXIT_BUG {
+            let fresh = new_errors(&res.fixes, &was, &cur, &ft);
+            if fresh.len() > 0 {
+                let m = f"fix: round {rounds} of exact fixes made errors the program did not have: {fresh} (positions in the text after that round); nothing is written";
+                return fixed(cur, res, first_code, first_err, applied, rounds, false, m);
+            }
         }
-        clean = res.code == fmt_cmd.EXIT_OK;
         let mut groups: u32 = 0;
         let taken = pick(&res.fixes, fl, &cur, has_class, class, &mut groups);
         let stop = res.code == fmt_cmd.EXIT_USAGE || res.code == fmt_cmd.EXIT_BUG;
         if stop || taken.len() == 0 || rounds == ROUNDS {
-            return Fixed.{ set: cur, res: res, applied: applied, rounds: rounds, converged: stop || taken.len() == 0, bug: string.String.new() };
+            if stop || taken.len() > 0 || rounds == 0 { return fixed(cur, res, first_code, first_err, applied, rounds, stop || taken.len() == 0, string.String.new()); }
+            match reformat(set0, &cur) {
+                Result.Ok((next, any)) => {
+                    if !any { return fixed(cur, res, first_code, first_err, applied, rounds, true, string.String.new()); }
+                    let again = build_cmd.execute_set(cli, fl, &next, target);
+                    return fixed(next, again, first_code, first_err, applied, rounds, true, string.String.new());
+                }
+                Result.Err(m) => { return fixed(cur, res, first_code, first_err, applied, rounds, false, m); }
+            }
         }
-        match apply(&cur, &res.fixes, taken.as_slice(), &mut pr) {
-            Result.Ok(next) => { cur = next; }
-            Result.Err(m) => { return Fixed.{ set: cur, res: res, applied: applied, rounds: rounds, converged: false, bug: m }; }
-        }
+        was = errs_after(&res.fixes, taken.as_slice());
+        cur = apply(&cur, &res.fixes, taken.as_slice());
         applied = applied + groups;
         rounds = rounds + 1;
     }
@@ -468,39 +620,89 @@ pub fn run() -> i32 {
     cli.suggest = o.suggest;
     cli.suggest_codes.extend_from_slice(o.codes.as_slice());
     let fx = fix_set(&mut cli, &fl, &set0, &target, o.has_class, o.class.as_slice());
-    let _ = io.write_all(2, fx.res.err.as_slice());
+    if fx.res.code == fmt_cmd.EXIT_USAGE || fx.res.code == fmt_cmd.EXIT_BUG {
+        let _ = io.write_all(2, fx.res.err.as_slice());
+        return fx.res.code;
+    }
+    // what is printed is what is on disk: the first check unless the fixes are written
+    let written = fx.bug.len() == 0 && fx.converged && !o.dry_run;
+    let _ = io.write_all(2, if written then fx.res.err.as_slice() else fx.first_err.as_slice());
     if fx.bug.len() > 0 { return fmt_cmd.internal_error(fx.bug.as_str()); }
-    if fx.res.code == fmt_cmd.EXIT_USAGE || fx.res.code == fmt_cmd.EXIT_BUG { return fx.res.code; }
     if !fx.converged {
         let n = ROUNDS;
-        let m = f"fix: exact fixes still apply after {n} rounds";
+        let m = f"fix: exact fixes still apply after {n} rounds; nothing is written";
         return fmt_cmd.internal_error(m.as_str());
     }
     let ft = diag_out.file_table(&fl, loops_cmd.root_dir(o.root.as_str()).as_str());
-    let mut diff = vec.Vec::<u8>.new();
-    let mut files_n: u32 = 0;
+    let mut changed = vec.Vec::<u32>.new();
     for f in 0..set0.files() {
-        if text.eq(set0.file(f), fx.set.file(f)) { continue; }
-        files_n = files_n + 1;
-        if o.dry_run {
+        if !text.eq(set0.file(f), fx.set.file(f)) { changed.push(f as% u32); }
+    }
+    if o.dry_run {
+        let mut diff = vec.Vec::<u8>.new();
+        for k in 0..changed.len() {
+            let f = changed.as_slice()[k] as usize;
             unified(&mut diff, ft.path.get(f), set0.file(f), fx.set.file(f));
-            continue;
         }
+        let _ = io.write_all(1, diff.as_slice());
+    } else if !write_all(&fl, &ft, &fx.set, changed.as_slice()) {
+        return fmt_cmd.EXIT_USAGE;
+    }
+    if !o.json {
+        let verb = if o.dry_run then "would apply" else "applied";
+        let (n, fs, r) = (plural(fx.applied, "fix", "fixes"), plural(changed.len() as% u32, "file", "files"), plural(fx.rounds, "round", "rounds"));
+        let tn = target.name.as_str();
+        io.eprint(f"stave: {verb} {n} to {fs} in {r} for {tn}\n");
+    }
+    return if o.dry_run then fx.first_code else fx.res.code;
+}
+
+// Writes the changed files of set: each to a temporary file beside it first, with the file's
+// mode, and only when every one is written renames them over the originals, so a write that fails
+// changes no file. A rename that fails names the files already replaced.
+pub fn write_all(fl: &files.FileList, ft: &diag_out.FileTable, set: &source.SourceSet, changed: &[u32]) -> bool {
+    let mut tmps = vec.Vec::<string.String>.new();
+    for k in 0..changed.len() {
+        let f = changed[k] as usize;
         let path = fl.abs_path.get_ref(f).as_str();
-        match io.write_file(path, fx.set.file(f)) {
-            Result.Ok(_) => {}
+        let made = match io.metadata(path) {
+            Result.Ok(m) => io.write_temp(path, set.file(f), m.perm),
+            Result.Err(e) => Result.Err(e),
+        };
+        match made {
+            Result.Ok(t) => { tmps.push(t); }
             Result.Err(e) => {
+                drop_temps(tmps.as_slice());
                 let m = fmt_cmd.os_message(e);
-                io.eprint(f"stave: cannot write {path}: {m}\n");
-                return fmt_cmd.EXIT_USAGE;
+                io.eprint(f"stave: cannot write {path}: {m}; no file was changed\n");
+                return false;
             }
         }
     }
-    let _ = io.write_all(1, diff.as_slice());
-    if !o.json {
-        let verb = if o.dry_run then "would apply" else "applied";
-        let (n, fs, r) = (plural(fx.applied, "fix", "fixes"), plural(files_n, "file", "files"), plural(fx.rounds, "round", "rounds"));
-        io.eprint(f"stave: {verb} {n} to {fs} in {r}\n");
+    for k in 0..changed.len() {
+        let path = fl.abs_path.get_ref(changed[k] as usize).as_str();
+        match io.rename(tmps.get_ref(k).as_str(), path) {
+            Result.Ok(_) => {}
+            Result.Err(e) => {
+                drop_temps(&tmps.as_slice()[k..tmps.len()]);
+                let m = fmt_cmd.os_message(e);
+                io.eprint(f"stave: cannot replace {path}: {m}\n");
+                let mut done = vec.Vec::<u8>.new();
+                for j in 0..k {
+                    if j > 0 { diag_out.push_str(&mut done, ", "); }
+                    done.extend_from_slice(ft.path.get(changed[j] as usize));
+                }
+                let list = text.string_of(done.as_slice());
+                if k == 0 { io.eprint("stave: no file was changed\n"); } else { io.eprint(f"stave: changed before the failure: {list}\n"); }
+                return false;
+            }
+        }
     }
-    return fx.res.code;
+    return true;
+}
+
+fn drop_temps(tmps: &[string.String]) {
+    for k in 0..tmps.len() {
+        let _ = io.remove_file(tmps[k].as_str());
+    }
 }

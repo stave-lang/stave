@@ -1814,7 +1814,19 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             let mut kn_opt: Option<lw_known.Known> = Option.None;
             if !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && !err_now && !body_err && !cg.capped {
                 let kn0 = lw_known.build(fl, &md, &ds, &nm, c);
-                let (st_fx, why_fx, msg_fx, sets_fx) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn0, &cg, &mut sg, &ds, fl, &md, &nm, set, &lx, &toks, &cut, &tree, c, &st, &cp, &m, x86, target_row, base, rec_fx != recursion.FX_STOP, cli.effects || cli.suggest);
+                // a selected suggestion class needs the effect set of every fn (the `stave effects`
+                // route); a refusal of that route alone runs the plain one again, so suggestions
+                // never refuse a program `check` accepts
+                let wide = cli.suggest && cli.suggest_codes.len() > 0 && !cli.effects;
+                let before_fx = d.len();
+                let (mut st_fx, mut why_fx, mut msg_fx, mut sets_fx) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn0, &cg, &mut sg, &ds, fl, &md, &nm, set, &lx, &toks, &cut, &tree, c, &st, &cp, &m, x86, target_row, base, rec_fx != recursion.FX_STOP, cli.effects || wide);
+                if wide && st_fx != effects_ir.ST_OK && d.len() == before_fx {
+                    let (s2, w2, m2, x2) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn0, &cg, &mut sg, &ds, fl, &md, &nm, set, &lx, &toks, &cut, &tree, c, &st, &cp, &m, x86, target_row, base, rec_fx != recursion.FX_STOP, false);
+                    st_fx = s2;
+                    why_fx = w2;
+                    msg_fx = m2;
+                    sets_fx = x2;
+                }
                 match &sets_fx {
                     Option.Some(sx) => {
                         if cli.effects {
@@ -1832,7 +1844,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
                             }
                         }
                         // the sets are those of every fn only for a whole graph (`stave effects`)
-                        if cli.suggest && rec_fx == recursion.FX_REPORT && effects_report.refusal(&cg).len() == 0 {
+                        if wide && rec_fx == recursion.FX_REPORT && effects_report.refusal(&cg).len() == 0 {
                             let now = d.order(ft.rank.as_slice());
                             if !d.has_errors(now.as_slice()) { suggest.run(&mut d, cli.suggest_codes.as_slice(), &cg, sx, &sg, &ds, fl, &md, &nm, &lx, set, &toks, &tree); }
                         }

@@ -324,29 +324,38 @@ Outputs and statuses of the code-generating commands:
   other diagnostics; with an error, none is printed. `SEL` is a comma list of `promises`, `all`,
   and suggestion codes (`E15xx`); a bare `--suggest` selects every suggestion but the promises
   (edits to what a fn promises its callers: E1508), which come only by name, with `promises`, or
-  with `all`. Suggestions never change the exit status. The value is given inline only
+  with `all`. Suggestions never change the exit status, and a selection without a class (a bare
+  `--suggest` today) costs nothing. The value is given inline only
   (`--suggest=promises`); another word is a usage error, as is `--suggest` on `build`. A
   suggestion's facts come from the `stave effects` route: a program that route refuses, or with
-  a recursion it reports, gets none.
+  a recursion it reports, gets none, and is checked as without `--suggest`.
 
 - `stave fix [PKG_DIR] [--dry-run] [--suggest[=SEL]] [--class CODES] [--target T]
   [--diagnostics human|json]`: checks the program as `stave check` does (with `--suggest[=SEL]`,
   with those suggestions) and applies the fixes whose applicability is `exact` and whose
   `preserves` is unsaid or `all`, in rounds, in memory. A round takes the diagnostics in their
   printed order and applies each one's edits together, unless one of them is outside the root
-  package's files or overlaps an edit taken before it in the round (same start, or intersecting
-  ranges): those wait for a later round. The files a round changes are formatted as `stave fmt`
-  does (a file that does not parse keeps the edited text), and the program is checked again.
-  `--class CODES` (comma-separated registered codes) applies only the fixes of those codes; a
-  suggestion code in it turns its suggestions on. The rounds stop at a check with no fix left to
-  apply; one still left after 8 rounds is an internal error (exit 3: a fix that does not remove
-  its diagnostic). Then each changed file is written, or with `--dry-run` nothing is written and
-  stdout gets a unified diff per changed file (`--- a/<path>`, `+++ b/<path>`, hunks with three
-  lines of context; paths as in diagnostics). stderr: the diagnostics of the last check as
-  `stave check` prints them, then (human) `stave: applied <n> fixes to <m> files in <k> rounds`
-  (`would apply` with `--dry-run`). Exit status: that of the last check (0 or 1); 2 for a usage
-  or I/O error; 3 for a printer self-check failure, no convergence, or a round that makes an
-  error in a program that had none (nothing is written then).
+  package's files or overlaps an edit taken before it in the round, its own fix's included (same
+  start, or intersecting ranges): those wait for a later round. The program is checked again
+  after each round, and its errors (code, file, and span, the spans moved by the round's edits)
+  must be among those before it: a round that adds one is an internal error that names the new
+  errors. `--class CODES` (comma-separated registered codes, each with an exact fix; another is a
+  usage error) applies only the fixes of those codes; a suggestion code in it turns its
+  suggestions on. The rounds stop at a check with no fix left to apply; one still left after 8
+  rounds is an internal error (a fix that does not remove its diagnostic). Then each changed
+  file whose text was in the `stave fmt` layout before is formatted again (another keeps its
+  layout and line endings), and the program is checked once more if that changed a file. The
+  changed files are written each to a temporary file beside it, with its mode, and renamed over
+  it only when all are written: a write that fails changes no file, and a rename that fails
+  names the files already replaced. With `--dry-run` nothing is written and stdout gets a unified
+  diff per changed file (`--- a/<path>`, `+++ b/<path>`, hunks with three lines of context; paths
+  as in diagnostics). stderr: the diagnostics of the files on disk, so of the last check when the
+  fixes are written and of the first one otherwise (`--dry-run`, an internal error), as `stave
+  check` prints them, then (human) `stave: applied <n> fixes to <m> files in <k> rounds for
+  <target>` (`would apply` with `--dry-run`): the facts the fixes rest on are those of that
+  target. Exit status: that of the check whose diagnostics are printed (0 or 1); 2 for a usage
+  or I/O error; 3 for a printer self-check failure, no convergence, or a round that adds an error
+  (nothing is written then).
 
 - `stave fmt [PKG_DIR | FILE...] [--check]`: rewrites each source file in the canonical layout
   (`compiler/src/pretty.stv`). Only `--check` and `-h`/`--help` are accepted. Only whitespace

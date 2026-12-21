@@ -377,6 +377,17 @@ pub fn write_file_atomic_synced(path: &str, bytes: &[u8], mode: u32) -> Result<(
 
 fn atomic_write(path: &str, bytes: &[u8], mode: u32, sync: bool) -> Result<(), Error> {
     let dst_z = c_path(path)?;
+    let tmp = temp_z(path, bytes, mode, sync)?;
+    let res = rename_z(tmp.as_slice(), dst_z.as_slice());
+    if res.is_err() {
+        let _ = unsafe("tmp is NUL-terminated and alive during the call") unlinkat_retry(os.AT_FDCWD, mem.slice_ptr(tmp.as_slice()), 0);
+    }
+    return res;
+}
+
+// Writes `bytes` as a fresh temporary `.NAME.tmp.PID.SEQ` in `path`'s directory and returns its
+// NUL-terminated path; the temporary is removed on error.
+fn temp_z(path: &str, bytes: &[u8], mode: u32, sync: bool) -> Result<vec.Vec<u8>, Error> {
     let (dir_hi, name_lo, name_hi) = atomic_parts(path)?;
     let pb = mem.str_bytes(path);
     let dir = if dir_hi == 0 then mem.str_bytes(".") else &pb[0..dir_hi];
@@ -405,14 +416,26 @@ fn atomic_write(path: &str, bytes: &[u8], mode: u32, sync: bool) -> Result<(), E
         fd = r as% i32;
         break;
     }
-    let mut res = write_fd_and_close(fd, bytes, mode, true, sync);
-    if res.is_ok() {
-        res = rename_z(tmp.as_slice(), dst_z.as_slice());
+    match write_fd_and_close(fd, bytes, mode, true, sync) {
+        Result.Ok(_) => {}
+        Result.Err(e) => {
+            let _ = unsafe("tmp is NUL-terminated and alive during the call") unlinkat_retry(os.AT_FDCWD, mem.slice_ptr(tmp.as_slice()), 0);
+            return Result.Err(e);
+        }
     }
-    if res.is_err() {
-        let _ = unsafe("tmp is NUL-terminated and alive during the call") unlinkat_retry(os.AT_FDCWD, mem.slice_ptr(tmp.as_slice()), 0);
-    }
-    return res;
+    return Result.Ok(tmp);
+}
+
+// The first half of `write_file_atomic`: writes `bytes` with `mode` as a fresh temporary file in
+// `path`'s directory and returns its path, for the caller to `rename` over `path` or
+// `remove_file`, so several files can be replaced only once all of them are written.
+pub fn write_temp(path: &str, bytes: &[u8], mode: u32) -> Result<string.String, Error> {
+    let mut tmp = temp_z(path, bytes, mode, false)?;
+    let _ = tmp.pop();
+    return match string.String.from_utf8(tmp) {
+        Result.Ok(t) => Result.Ok(t),
+        Result.Err(_) => Result.Err(made(Error.InvalidInput)),
+    };
 }
 
 pub enum Kind {

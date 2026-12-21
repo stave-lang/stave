@@ -459,7 +459,9 @@ fn render_with(d: &diag.Diags, rows: &[u32], ft: &FileTable, set: &source.Source
 }
 
 // The edits of the exact fixes among the listed rows, a group per diagnostic in row order: group
-// g, of code `code[g]`, is edits `lo[g]..lo[g + 1]`, each a (file, start, size, replacement).
+// g, of code `code[g]`, is edits `lo[g]..lo[g + 1]`, each a (file, start, size, replacement). And
+// the errors among the rows, each a (code, file, start, size), file `NONE` for one without a
+// location: what a fix must not add.
 pub struct Fixes {
     pub code: vec.Vec<u16>,
     pub lo: vec.Vec<u32>,
@@ -467,13 +469,17 @@ pub struct Fixes {
     pub start: vec.Vec<u32>,
     pub size: vec.Vec<u32>,
     pub text: diag_reg.Strs,
+    pub err_code: vec.Vec<u16>,
+    pub err_file: vec.Vec<u32>,
+    pub err_start: vec.Vec<u32>,
+    pub err_size: vec.Vec<u32>,
 }
 
 impl Fixes {
     pub fn new() -> Fixes {
         let mut lo = vec.Vec::<u32>.new();
         lo.push(0);
-        return Fixes.{ code: vec.Vec::<u16>.new(), lo: lo, file: vec.Vec::<u32>.new(), start: vec.Vec::<u32>.new(), size: vec.Vec::<u32>.new(), text: diag_reg.Strs.new() };
+        return Fixes.{ code: vec.Vec::<u16>.new(), lo: lo, file: vec.Vec::<u32>.new(), start: vec.Vec::<u32>.new(), size: vec.Vec::<u32>.new(), text: diag_reg.Strs.new(), err_code: vec.Vec::<u16>.new(), err_file: vec.Vec::<u32>.new(), err_start: vec.Vec::<u32>.new(), err_size: vec.Vec::<u32>.new() };
     }
 
     pub fn groups(&self) -> usize {
@@ -486,6 +492,12 @@ pub fn exact_fixes(d: &diag.Diags, rows: &[u32]) -> Fixes {
     let mut p = Parts.new();
     for k in 0..rows.len() {
         let i = rows[k] as usize;
+        if d.severity(i) == diag_reg.SEV_ERROR {
+            out.err_code.push(d.code.as_slice()[i]);
+            out.err_file.push(d.file.as_slice()[i]);
+            out.err_start.push(d.start.as_slice()[i]);
+            out.err_size.push(d.size.as_slice()[i]);
+        }
         p.fill(d, i, false);
         // a fix that keeps less than every run is for its author to apply
         let keeps = d.reg.shape_preserves.as_slice()[d.shape.as_slice()[i] as usize];
