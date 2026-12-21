@@ -53,11 +53,11 @@ b0(%0: t0):
   store () %1 %4
   %5 = addr.field t4 %1 1
   store () %5 %0
+  check.bounds () 2 4 !1
   %6 = addr.field t4 %1 1
   %7 = load t0 %6
   %8 = add t0 %7 1 !2
   %9 = addr.field t6 %1 0
-  check.bounds () 2 4 !1
   %10 = addr.elem t4 %9 2
   store () %10 %8
   %11 = make t11 0 0
@@ -65,18 +65,18 @@ b0(%0: t0):
   store () %2 %12
   %13 = addr.field t4 %2 0
   store () %13 5
+  check.bounds () 1 2 !3
   %14 = addr.field t4 %2 0
   %15 = load t0 %14
   %16 = addr.field t5 %2 1
-  check.bounds () 1 2 !3
   %17 = addr.elem t4 %16 1
   store () %17 %15
-  %18 = addr.field t6 %1 0
   check.bounds () 2 4 !4
+  %18 = addr.field t6 %1 0
   %19 = addr.elem t4 %18 2
   %20 = load t0 %19
-  %21 = addr.field t5 %2 1
   check.bounds () 1 2 !6
+  %21 = addr.field t5 %2 1
   %22 = addr.elem t4 %21 1
   %23 = load t0 %22
   %24 = add t0 %20 %23 !5
@@ -114,8 +114,8 @@ b1(%3: t1):
   %4 = lt t3 %3 8
   cbr %4 b2() b3()
 b2():
-  %5 = cast.wrap t0 %3
   check.bounds () %3 8 !11
+  %5 = cast.wrap t0 %3
   %6 = addr.elem t4 %1 %3
   store () %6 %5
   %7 = add t1 %3 1 !12
@@ -126,7 +126,6 @@ b3():
   %9 = addr.elem t4 %1 %8
   %10 = load t0 %9
   %11 = add t0 %10 1 !15
-  check.bounds () %8 8 !13
   %12 = addr.elem t4 %1 %8
   store () %12 %11
   %13 = rem t1 %0 8 !17
