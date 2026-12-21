@@ -196,6 +196,8 @@ pub struct Meta {
     pub kind: Kind,
     // the owner's user id
     pub uid: u32,
+    // the number of hard links
+    pub nlink: u64,
     // the permission bits (`st_mode & 0o7777`)
     pub perm: u32,
     pub dev: u64,
@@ -233,6 +235,7 @@ fn fstat_meta(fd: i32) -> Result<Meta, Error> {
     return Result.Ok(Meta.{
         kind: kind_of_mode(mode),
         uid: stat_field(&st, os.STAT_UID_OFF, 4) as% u32,
+        nlink: stat_field(&st, os.STAT_NLINK_OFF, os.STAT_NLINK_LEN),
         perm: mode & 4095,
         dev: stat_field(&st, os.STAT_DEV_OFF, 8),
         ino: stat_field(&st, os.STAT_INO_OFF, 8),
@@ -432,10 +435,15 @@ fn temp_z(path: &str, bytes: &[u8], mode: u32, sync: bool) -> Result<vec.Vec<u8>
 pub fn write_temp(path: &str, bytes: &[u8], mode: u32) -> Result<string.String, Error> {
     let mut tmp = temp_z(path, bytes, mode, false)?;
     let _ = tmp.pop();
-    return match string.String.from_utf8(tmp) {
-        Result.Ok(t) => Result.Ok(t),
-        Result.Err(_) => Result.Err(made(Error.InvalidInput)),
-    };
+    match string.String.from_utf8(tmp) {
+        Result.Ok(t) => { return Result.Ok(t); }
+        Result.Err(raw) => {
+            let mut z = raw;
+            z.push(0);
+            let _ = unsafe("z is NUL-terminated and alive during the call") unlinkat_retry(os.AT_FDCWD, mem.slice_ptr(z.as_slice()), 0);
+            return Result.Err(made(Error.InvalidInput));
+        }
+    }
 }
 
 pub enum Kind {

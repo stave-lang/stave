@@ -3,7 +3,8 @@
 // std has no way to make a symlink) with and without following it; a no-follow read that refuses
 // a symlink and a directory; an atomic write that sets its mode, replaces the file with a new
 // inode, and leaves no temporary file; a touch that moves the modification time forward, of a file,
-// a directory, and a symlink itself (made by /bin/ln) while its target keeps its own.
+// a directory, and a symlink itself (made by /bin/ln) while its target keeps its own; a temporary
+// write that leaves the file as it was until it is renamed over it; a file's link count.
 import std.debug;
 import std.env;
 import std.io;
@@ -162,6 +163,31 @@ fn main() -> i32 {
     say("atomic nul", io.write_file_atomic_synced("x\0y", mem.str_bytes("x"), 420));
     let n2 = names(d.as_str());
     io.print(f"entries after failures {n2}\n");
+    match io.write_temp(a.as_str(), mem.str_bytes("third"), 384) {
+        Result.Ok(t) => {
+            let n3 = names(d.as_str());
+            io.print(f"temp written, entries {n3}\n");
+            match io.read_to_string(a.as_str()) {
+                Result.Ok(s) => { io.print(f"before the rename {s}\n"); }
+                Result.Err(e) => { say_err(e); }
+            }
+            say("temp rename", io.rename(t.as_str(), a.as_str()));
+        }
+        Result.Err(e) => { say_err(e); }
+    }
+    match io.read_to_string(a.as_str()) {
+        Result.Ok(s) => { io.print(f"after the rename {s}\n"); }
+        Result.Err(e) => { say_err(e); }
+    }
+    show("temp meta", io.metadata_nofollow(a.as_str()));
+    io.print("temp missing dir: ");
+    match io.write_temp(f"{d}/no/x", mem.str_bytes("x"), 420) {
+        Result.Ok(_) => { io.print("ok\n"); }
+        Result.Err(e) => { say_err(e); }
+    }
+    let links = io.metadata(a.as_str()).unwrap().nlink;
+    let n4 = names(d.as_str());
+    io.print(f"links {links} entries {n4}\n");
 
     let before = io.metadata(f.as_str()).unwrap().mtime_ns;
     wait_50ms();
