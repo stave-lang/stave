@@ -384,7 +384,10 @@ pub fn compile_all(
                 return Result.Err(e);
             }
         }
+        // Level `opt` from here on, also when no call is left to inline: the clean-up alone can fold
+        // an array index to a constant past the end, which only that level admits.
         km.mode = model.MODE_RELEASE;
+        km.level = model.LEVEL_OPT;
         km.main = model.NONE;
 
         let mut lim = decide.Limits.table();
