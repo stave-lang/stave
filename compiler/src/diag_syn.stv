@@ -415,9 +415,9 @@ pub fn syntactic(d: &mut diag.Diags, lx: &lex.Lexer, set: &source.SourceSet, tok
 
 // The text the parser did not read, per item it dropped: after the token it stopped at (a syntax
 // error; it reports one per item), or after the first token of an item it did not parse (a
-// pre-item token, a late `import`), to the start of the next item's first token or the file's
-// end. Spans as (file, start, end) in file bytes; an error found there by a later parse was not
-// seen.
+// pre-item token, a late `import`), to the start of the next item's first token or past the
+// file's end (an error at the end of the file is at its length). Spans as (file, start, end) in
+// file bytes, end exclusive; an error found there by a later parse was not seen.
 pub fn skipped(lx: &lex.Lexer, set: &source.SourceSet, toks: &lex.Tokens, cut: &items.Items, tree: &ast.Ast) -> (vec.Vec<u32>, vec.Vec<u32>, vec.Vec<u32>) {
     let mut file = vec.Vec::<u32>.new();
     let mut lo = vec.Vec::<u32>.new();
@@ -434,7 +434,8 @@ pub fn skipped(lx: &lex.Lexer, set: &source.SourceSet, toks: &lex.Tokens, cut: &
         let after = lx.token_end(src, &toks.kind.as_slice()[base..top], &toks.start.as_slice()[base..top], tok as usize - base);
         file.push(f as% u32);
         lo.push(after as% u32);
-        hi.push(if (end as usize) < top then toks.start.as_slice()[end as usize] else src.len() as% u32);
+        // the file's last token is its EOF, which starts at its length
+        hi.push(if (end as usize) + 1 < top then toks.start.as_slice()[end as usize] else src.len() as% u32 + 1);
     }
     return (file, lo, hi);
 }

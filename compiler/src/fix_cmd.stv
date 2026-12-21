@@ -322,17 +322,34 @@ pub struct Skips {
     pub hi: vec.Vec<u32>,
 }
 
-// The skips of fx as the taken edits move them: text an edit inserts or replaces at a span's
-// start is the edit's, not skipped; text inserted at its end is after it.
-fn moved_skips(fx: &diag_out.Fixes, taken: &[u32]) -> Skips {
+// The skips of fx as the taken edits move them, cut around each edit in them: the text an edit
+// inserts or replaces is the edit's, never skipped, wherever it lands.
+pub fn moved_skips(fx: &diag_out.Fixes, taken: &[u32]) -> Skips {
     let mut out = Skips.{ file: vec.Vec::<u32>.new(), lo: vec.Vec::<u32>.new(), hi: vec.Vec::<u32>.new() };
+    let order = text.sorted(taken.len(), fn(a: u32, b: u32) -> bool { return fx.start.as_slice()[taken[a as usize] as usize] < fx.start.as_slice()[taken[b as usize] as usize]; });
     for k in 0..fx.skip_file.len() {
-        let f = fx.skip_file.as_slice()[k];
-        out.file.push(f);
-        out.lo.push(moved(fx, taken, f, fx.skip_lo.as_slice()[k], false));
-        out.hi.push(moved(fx, taken, f, fx.skip_hi.as_slice()[k], true));
+        let (f, lo, hi) = (fx.skip_file.as_slice()[k], fx.skip_lo.as_slice()[k], fx.skip_hi.as_slice()[k]);
+        // the start of the part of the span after the edits so far
+        let mut c = lo;
+        for j in 0..order.len() {
+            let e = taken[order.as_slice()[j] as usize] as usize;
+            if fx.file.as_slice()[e] != f { continue; }
+            let (s, z) = (fx.start.as_slice()[e], fx.size.as_slice()[e]);
+            if s >= hi { break; }
+            if s > c { push_skip(&mut out, fx, taken, f, c, s); }
+            if s + z > c { c = s + z; }
+        }
+        if c < hi { push_skip(&mut out, fx, taken, f, c, hi); }
     }
     return out;
+}
+
+// Adds the part [a, b) of a skip of file f, as the taken edits move it: an edit ending at a or
+// inserting there comes before it, one starting at b after it.
+fn push_skip(out: &mut Skips, fx: &diag_out.Fixes, taken: &[u32], f: u32, a: u32, b: u32) {
+    out.file.push(f);
+    out.lo.push(moved(fx, taken, f, a, false));
+    out.hi.push(moved(fx, taken, f, b, true));
 }
 
 // The errors `added` of now that a round made, judged by the check whose fixes it took: its

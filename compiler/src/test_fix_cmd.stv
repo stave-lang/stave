@@ -319,3 +319,56 @@ test fn a_made_parse_error_is_told_from_a_skipped_one() {
     let made = fix_cmd.made_of(&now, &[0u32, 1, 2, 3], diag.AT_PARSE, &skip);
     debug.assert(made.len() == 2 && made.as_slice()[0] == 0 && made.as_slice()[1] == 2, "made: the parse error before the skipped text and the cut error in it");
 }
+
+// A syntax error at the end of the file, in the text the parser did not read after a `::` in the
+// file's last item, is uncovered by the fix of that `::`: with a trailing newline or without one.
+test fn an_error_at_the_end_of_the_file_is_uncovered() {
+    let dir = test_kit.scratch_dir("fix-eof");
+    let path = f"{dir}/main.stv";
+    let srcs = ["fn main() -> i32 {\n    return 0;\n}\n\nconst C: Option<u32> = Option::None", "fn main() -> i32 {\n    return 0;\n}\n\nconst C: Option<u32> = Option::None\n"];
+    for k in 0..srcs.len() {
+        debug.assert(io.write_file(path.as_str(), mem.str_bytes(srcs[k])).is_ok(), "write the scratch file");
+        let (fx, got) = fix_at(path.as_str());
+        debug.assert(fx.converged && fx.bug.len() == 0 && fx.res.code == fmt_cmd.EXIT_USER && test_kit.has(fx.uncovered.as_bytes(), "E0004 at "), fx.bug.as_str());
+        debug.assert(test_kit.has(got.as_slice(), "= Option.None"), text.lossy_str(got.as_slice()).as_str());
+    }
+    test_kit.remove_tree(dir.as_str());
+}
+
+// Every edit owns the text it puts in a skipped span, wherever it lands: a replacement inside
+// [10, 40) and an insertion further in cut the span, and an error in either text is made.
+test fn an_edit_in_skipped_text_owns_its_text() {
+    let mut fx = diag_out.Fixes.new();
+    fx.code.push(23);
+    fx.error.push(true);
+    fx.file.push(0);
+    fx.start.push(20);
+    fx.size.push(2);
+    fx.text.push(mem.str_bytes("xyz"));
+    fx.file.push(0);
+    fx.start.push(30);
+    fx.size.push(0);
+    fx.text.push(mem.str_bytes("ab"));
+    fx.lo.push(2);
+    fx.skip_file.push(0);
+    fx.skip_lo.push(10);
+    fx.skip_hi.push(40);
+    let sk = fix_cmd.moved_skips(&fx, &[1u32, 0]);
+    let want = [(10u32, 20u32), (23u32, 31u32), (33u32, 43u32)];
+    debug.assert(sk.file.len() == want.len(), "three parts");
+    for k in 0..want.len() {
+        let (a, b) = want[k];
+        debug.assert(sk.file.as_slice()[k] == 0 && sk.lo.as_slice()[k] == a && sk.hi.as_slice()[k] == b, "a part around the edits");
+    }
+    let mut now = fix_cmd.Errs.{ code: vec.Vec::<u16>.new(), file: vec.Vec::<u32>.new(), start: vec.Vec::<u32>.new(), size: vec.Vec::<u32>.new(), stage: vec.Vec::<u8>.new() };
+    let at = [21u32, 32u32, 25u32];
+    for k in 0..at.len() {
+        now.code.push(4);
+        now.file.push(0);
+        now.start.push(at[k]);
+        now.size.push(1);
+        now.stage.push(diag.AT_PARSE);
+    }
+    let made = fix_cmd.made_of(&now, &[0u32, 1, 2], diag.AT_PARSE, &sk);
+    debug.assert(made.len() == 2 && made.as_slice()[0] == 0 && made.as_slice()[1] == 1, "made: the errors in the replacement and in the insertion");
+}
