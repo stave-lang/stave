@@ -701,7 +701,8 @@ the **Slots** rule still holds.
   array SSA value is `get`, which checks a dynamic index itself: the step's `check.bounds i n`
   stands after the index operand too, and is left out when the `get`s of the read follow it
   with no instruction between (the `get`s check the same indices in the same order at the same
-  sites); a constant index below the length of an array SSA value has no check. A constant
+  sites); a constant index below the length of an array SSA value or rvalue (even if the rvalue is
+  later spilled to a `slot` for `&`) has no check. A constant
   index ≥ a constant array length is `panic.bounds ()` + `unreachable` (the trap is kept;
   sub-slices fold the same way; the code after it is lowered into a block nothing reaches,
   which the post-pass deletes).
