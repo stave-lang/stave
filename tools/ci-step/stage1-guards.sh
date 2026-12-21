@@ -39,11 +39,11 @@ OUT="$ROOT/target/stage1-guards"
 CONF="$ROOT/tests/conformance"
 PINNED="$CONF/dumps/_lib"
 DUP="$ROOT/tests/dup"
-ALL="borrowcheck langmd effects loops dup schema limits"
+ALL="borrowcheck langmd effects loops dup schema fix limits"
 sections="${*:-$ALL}"
 
 usage() {
-  echo "usage: stage1-guards.sh [borrowcheck|langmd|effects|loops|dup|schema|limits]..." >&2
+  echo "usage: stage1-guards.sh [borrowcheck|langmd|effects|loops|dup|schema|fix|limits]..." >&2
   exit 2
 }
 for s in $sections; do
@@ -431,6 +431,44 @@ sec_schema() {
     bad "diagnostic lines break the schema or its rules ($(wc -l <"$OUT/diag-schema.out" | tr -d ' ') output lines, first 20 above)"
   fi
   echo "stage1-guards: schema: $n programs, $(tail -n 1 "$OUT/diag-schema.out")"
+}
+
+# out_has NAME TEXT: the last stdout or stderr contains TEXT.
+out_has() {
+  checks=$((checks + 1))
+  if ! cat "$OUT/o" "$OUT/e" | grep -qF -e "$2"; then
+    bad "$1: no output holds \`$2\` ($(cat "$OUT/o" "$OUT/e" | head -c 300 | tr '\n' ' '))"
+  fi
+}
+
+# `stave fix` and the conformance `.fixed` rule: a dry run prints the diagnostics of the files on
+# disk, and the runner fails a test whose exact suggestion has no `.fixed` file and a `.fixed` no
+# rule compares.
+sec_fix() {
+  w="$OUT/fix"
+  mkdir -p "$w/conf/suggest/pkg/src"
+  printf '%s\n' 'fn a() -> u32 { return 1u32; } rec fn b() -> u32 { return 1u32; }' '' 'rec fn g<T: Copy>(x: T) -> T {' '    return x;' '}' '' 'fn main() -> i32 {' '    return (a() +% b() +% g::<u32>(1u32)) as% i32;' '}' >"$w/dry.stv"
+  cp "$w/dry.stv" "$w/dry.orig"
+  s1 "$ROOT" fix "$w/dry.stv" --dry-run
+  if expect_rc "fix --dry-run" 0; then
+    err_has "fix --dry-run: the positions on disk" "dry.stv:3:8: warning[E1411]" || true
+    err_has "fix --dry-run: the summary names the target" "stave: would apply 1 fix to 1 file in 1 round for " || true
+    checks=$((checks + 1))
+    cmp -s "$w/dry.stv" "$w/dry.orig" || bad "fix --dry-run wrote the file"
+  fi
+  printf '%s\n' '//~ CHECK-ONLY' '//~ ARGS --suggest=promises' 'pub fn sum(a: u32, b: u32) -> u32 { //~ SUGGEST E1508' '    return a +% b;' '}' '' 'fn main() -> i32 {' '    return sum(1u32, 2u32) as% i32;' '}' >"$w/conf/suggest/sum.stv"
+  printf '%s\n' '//~ PARSE-ONLY' 'fn main() {}' >"$w/conf/suggest/parse.stv"
+  echo x >"$w/conf/suggest/parse.stv.fixed"
+  printf '%s\n' 'name = "pkg"' >"$w/conf/suggest/pkg/stave.toml"
+  printf '%s\n' '//~ CHECK-ONLY' 'fn main() {}' >"$w/conf/suggest/pkg/src/main.stv"
+  echo x >"$w/conf/suggest/pkg/src/main.stv.fixed"
+  s1 "$ROOT" test "$w/conf"
+  if expect_rc ".fixed rule" 1; then
+    out_has ".fixed rule: an exact suggestion needs one" "fix: a suggestion has an exact fix, and the test has no \`.fixed\` file"
+    out_has ".fixed rule: one beside a PARSE-ONLY or package test" "fix: a \`.fixed\` file beside a PARSE-ONLY or package test is never compared"
+    out_has ".fixed rule: three failures" "0 passed, 3 failed"
+  fi
+  echo "stage1-guards: fix: done"
 }
 
 sec_limits() {

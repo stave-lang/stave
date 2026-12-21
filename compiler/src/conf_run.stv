@@ -34,6 +34,8 @@
 import build_cmd;
 import conf_annot;
 import conf_spec;
+import diag_out;
+import diag_reg;
 import files;
 import fix_cmd;
 import fmt_cmd;
@@ -815,6 +817,7 @@ fn run_one(c: &conf_spec.Case, ts: &conf_spec.Spec, tname: &str, runner: &Option
     b.raw_root.extend_from_slice(c.raw());
     b.target = text.string_of(target.name.as_bytes());
     b.out = Option.Some(string.String.from_str("."));
+    b.fix = true;
     match suggest_args(c, ts.args.as_slice(), &mut b) {
         Result.Ok(_) => {}
         Result.Err(m) => { return verdict(O_FAILED, f"harness: {m}"); }
@@ -829,8 +832,8 @@ fn run_one(c: &conf_spec.Case, ts: &conf_spec.Spec, tname: &str, runner: &Option
     let obs = pick(&res.observed, &[0u8][0..0], P_ALL);
     if !front && !ts.parse_only { return judge_parsed_only(ts, tname, res.code, status, &obs); }
     let v = judge_build(ts, res.code, status, &obs);
-    if v.o == O_PASSED && front && !ts.parse_only && !c.package {
-        let fv = judge_fixed(c, &b, &target);
+    if v.o == O_PASSED {
+        let fv = judge_fixed(c, ts, &b, &target, front, suggests_exactly(&res.fixes));
         if fv.o != O_PASSED { return fv; }
     }
     if v.o != O_PASSED || ts.negative() || check_only || ts.parse_only { return v; }
@@ -862,7 +865,8 @@ fn run_one(c: &conf_spec.Case, ts: &conf_spec.Spec, tname: &str, runner: &Option
     return judge_run(c, ts, res.elf.as_slice(), limit_ms);
 }
 
-// Whether a segment of path is `suggest` with more after it.
+// Whether a segment of path (a test's name, relative to the conformance root) is `suggest` with
+// more after it.
 fn in_suggest_dir(path: &[u8]) -> bool {
     let mut lo: usize = 0;
     for k in 0..path.len() {
@@ -876,7 +880,7 @@ fn in_suggest_dir(path: &[u8]) -> bool {
 // The suggestions of a test: in a `suggest/` directory the runner checks with `--suggest`, and an
 // `ARGS --suggest=SEL` (anywhere) selects the codes.
 fn suggest_args(c: &conf_spec.Case, args: &[string.String], b: &mut build_cmd.Cli) -> Result<(), string.String> {
-    b.suggest = in_suggest_dir(c.raw());
+    b.suggest = in_suggest_dir(c.name.as_bytes());
     let mut sel = string.String.new();
     for k in 0..args.len() {
         let a = args[k].as_bytes();
@@ -902,16 +906,59 @@ fn first_diff_line(a: &[u8], b: &[u8]) -> u32 {
     return line;
 }
 
-// A single-file test with `<file>.fixed` beside it: `stave fix` of the file, with the test's
-// suggestions, gives the bytes of `.fixed` and ends at a check with no exact fix left.
-fn judge_fixed(c: &conf_spec.Case, b: &build_cmd.Cli, target: &files.Target) -> Verdict {
+// Whether fixes holds an exact fix of a suggestion.
+fn suggests_exactly(fx: &diag_out.Fixes) -> bool {
+    let reg = diag_reg.Registry.load();
+    for g in 0..fx.groups() {
+        if reg.severity.as_slice()[reg.row(fx.code.as_slice()[g])] == diag_reg.SEV_SUGGESTION { return true; }
+    }
+    return false;
+}
+
+// Whether a file named `*.fixed` is below directory dir (hidden directories skipped).
+fn holds_fixed(dir: &[u8]) -> bool {
+    let mut todo = vec.Vec::<vec.Vec<u8>>.new();
+    todo.push(diag_reg.column(dir));
+    while todo.len() > 0 {
+        let d = todo.pop().unwrap();
+        let es = match io.read_dir_bytes(d.as_slice()) {
+            Result.Ok(v) => v,
+            Result.Err(_) => vec.Vec::<io.DirEntry>.new(),
+        };
+        for k in 0..es.len() {
+            let n = es.as_slice()[k].name.as_slice();
+            if es.as_slice()[k].kind.is_dir() && n.len() > 0 && n[0] != 46 { todo.push(paths.join_bytes(d.as_slice(), n)); }
+            if es.as_slice()[k].kind.is_file() && text.ends_with(n, mem.str_bytes(".fixed")) { return true; }
+        }
+    }
+    return false;
+}
+
+// The `.fixed` rule: a single-file test checked by a front end with `<file>.fixed` beside it is
+// fixed in memory as `stave fix` does, with the test's suggestions, and must give the bytes of
+// `.fixed` and end at a check with no exact fix left. One whose suggestions hold an exact fix
+// (`wants`) must have one. A `.fixed` that no rule compares (beside a `PARSE-ONLY` or package test,
+// or in a package) fails.
+fn judge_fixed(c: &conf_spec.Case, ts: &conf_spec.Spec, b: &build_cmd.Cli, target: &files.Target, front: bool, wants: bool) -> Verdict {
     let mut want_at = vec.Vec::<u8>.new();
     want_at.extend_from_slice(c.raw());
     bytes.push_str(&mut want_at, ".fixed");
     let mut want = vec.Vec::<u8>.new();
+    let mut has = false;
     match io.read_file_bytes(want_at.as_slice()) {
-        Result.Ok(w) => { want = w; }
-        Result.Err(_) => { return verdict(O_PASSED, string.String.new()); }
+        Result.Ok(w) => {
+            want = w;
+            has = true;
+        }
+        Result.Err(_) => {}
+    }
+    if (has || (c.package && holds_fixed(c.raw()))) && (ts.parse_only || c.package) {
+        return verdict(O_FAILED, string.String.from_str("fix: a `.fixed` file beside a PARSE-ONLY or package test is never compared"));
+    }
+    if !front || ts.parse_only || c.package { return verdict(O_PASSED, string.String.new()); }
+    if !has {
+        if wants { return verdict(O_FAILED, string.String.from_str("fix: a suggestion has an exact fix, and the test has no `.fixed` file")); }
+        return verdict(O_PASSED, string.String.new());
     }
     let mut lib = string.String.new();
     match loops_cmd.library_dir() {
