@@ -1,6 +1,7 @@
 //~ STDOUT kernel_closure_env.stdout
-// A closure with captures, called in a kernel: the direct call that replaces the call through
-// its fn value passes the captured environment as the last argument.
+// Closures with captures, called in kernels: the direct call that replaces the call through a fn
+// value passes the captured environment as the last argument. Shapes: two `&` captures; a `&mut`
+// capture with a unit result, called twice; a closure made and called inside another one.
 import std.debug;
 import std.gpu;
 import std.io;
@@ -20,6 +21,44 @@ kernel fn cap(t: gpu.Thread1, n: u32, y: gpu.Out<u32>) {
         Option.Some(dst) => { *dst = f(1u32); }
         Option.None => {}
     }
+}
+
+kernel fn acc(t: gpu.Thread1, n: u32, y: gpu.Out<u32>) {
+    let mut a: u32 = 0;
+    {
+        let add = fn(x: u32) { a = a + x; };
+        add(n);
+        add(4u32);
+    }
+    match y.at(t) {
+        Option.Some(dst) => { *dst = a; }
+        Option.None => {}
+    }
+}
+
+kernel fn nest(t: gpu.Thread1, n: u32, y: gpu.Out<u32>) {
+    let c: u32 = n;
+    let outer = fn(x: u32) -> u32 {
+        let inner = fn(z: u32) -> u32 { return z + c + x; };
+        return inner(1u32) * 2u32;
+    };
+    match y.at(t) {
+        Option.Some(dst) => { *dst = outer(10u32); }
+        Option.None => {}
+    }
+}
+
+// Every one of the 32 results is `want`.
+fn check_all(name: &str, dy: &gpu.Buf<u32>, want: u32) {
+    let mut hy: [u32; 32] = [0u32; 32];
+    match dy.to_host(&mut hy) {
+        Result.Ok(_) => {}
+        Result.Err(e) => { fail_err("to_host y", e); }
+    }
+    for i in 0usize..32 {
+        debug.assert(hy[i] == want, "closure result");
+    }
+    io.print(f"{name} ok\n");
 }
 
 fn main() -> i32 {
@@ -43,14 +82,24 @@ fn main() -> i32 {
         Result.Ok(_) => {}
         Result.Err(e) => { fail_err("wait cap", e); }
     }
-    let mut hy: [u32; 32] = [0u32; 32];
-    match dy.to_host(&mut hy) {
+    check_all("cap", &dy, 14);
+    let la = match acc.launch(&s, gpu.Grid1.cover(32, 32), 3u32, &mut dy) {
+        Result.Ok(v) => v,
+        Result.Err(e) => fail_err("launch acc", e),
+    };
+    match la.wait() {
         Result.Ok(_) => {}
-        Result.Err(e) => { fail_err("to_host y", e); }
+        Result.Err(e) => { fail_err("wait acc", e); }
     }
-    for i in 0usize..32 {
-        debug.assert(hy[i] == 14, "closure result");
+    check_all("acc", &dy, 7);
+    let ln = match nest.launch(&s, gpu.Grid1.cover(32, 32), 3u32, &mut dy) {
+        Result.Ok(v) => v,
+        Result.Err(e) => fail_err("launch nest", e),
+    };
+    match ln.wait() {
+        Result.Ok(_) => {}
+        Result.Err(e) => { fail_err("wait nest", e); }
     }
-    io.print("ok\n");
+    check_all("nest", &dy, 28);
     return 0;
 }
