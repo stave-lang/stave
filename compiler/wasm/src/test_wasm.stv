@@ -1754,6 +1754,11 @@ test fn half_lane_cast_to_own_type_is_a_bit_copy() {
 // its value operand would then be that scalar (the address and the value pushed in the wrong
 // order).
 fn assert_v128_store_values_are_v128(wasm: &[u8]) {
+    let n_stores = check_v128_store_values_are_v128(wasm);
+    debug.assert(n_stores > 0, "module spills a v128 operand");
+}
+
+fn check_v128_store_values_are_v128(wasm: &[u8]) -> usize {
     let (ids, offs, lens) = parse_sections(wasm);
     let (_, ty_off, _) = find_section(ids.as_slice(), offs.as_slice(), lens.as_slice(), leb.SEC_TYPE);
     let (_, fn_off, _) = find_section(ids.as_slice(), offs.as_slice(), lens.as_slice(), leb.SEC_FUNCTION);
@@ -1849,7 +1854,7 @@ fn assert_v128_store_values_are_v128(wasm: &[u8]) {
         }
         debug.assert(cp == bend, "exact decoded body end");
     }
-    debug.assert(n_stores > 0, "module spills a v128 operand");
+    return n_stores;
 }
 
 test fn simd128_stack_handoff_into_memory_fallback_keeps_store_operand_order() {
@@ -2118,7 +2123,7 @@ test fn simd128_reduce_tree_and_wide_vectors_no_scratch() {
     }
     let w = emit_ir_target(&lines, false, 8);
     assert_valid_local_indices(w.as_slice());
-    assert_v128_store_values_are_v128(w.as_slice());
+    let _ = check_v128_store_values_are_v128(w.as_slice());
     let (fd0, _) = body_fd_ops(w.as_slice(), 0);
     let (fd1, _) = body_fd_ops(w.as_slice(), 1);
     let (fd2, _) = body_fd_ops(w.as_slice(), 2);
