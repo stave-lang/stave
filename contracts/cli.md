@@ -336,32 +336,36 @@ Outputs and statuses of the code-generating commands:
   `preserves` is unsaid or `all`, in rounds, in memory. A round takes the diagnostics in their
   printed order and applies each one's edits together, unless one of them is outside the root
   package's files or overlaps an edit taken before it in the round, its own fix's included (same
-  start, or intersecting ranges): those wait for a later round. The program is checked again
-  after each round, and its errors (code, file, span, the spans moved by the round's edits, and
-  the stage that reports each) must be among those before it, unless they come from a stage after
-  the first one the original program's errors came from (a later stage skips a body with an
-  error, or does not run): a round that adds one from that stage or an earlier one is an internal
-  error that names the new errors; those from a later stage are uncovered, not made. `--class
-  CODES` (comma-separated registered codes, each with an exact fix; another is a
-  usage error) applies only the fixes of those codes; a suggestion code in it turns its
+  start, or intersecting ranges): those wait for a later round. A round whose check has an
+  error takes only the fixes of errors: a warning's or a suggestion's rests on facts of the whole
+  program, which a later stage decides without the bodies that have errors. The program is
+  checked again after each round, and its errors (code, file, span, the spans moved by the
+  round's edits, and the stage that reports each) must be among those before it, unless they come
+  from a stage after the earliest error of the check before the round (that stage skipped the
+  bodies with errors): a round that adds one from that stage or an earlier one (any stage, after
+  a check without errors) is an internal error that names the new errors; those from a later
+  stage are uncovered, not made. `--class CODES` (comma-separated registered codes, each with an
+  exact fix; another is a usage error) applies only the fixes of those codes; a suggestion code in it turns its
   suggestions on. The rounds stop at a check with no fix left to apply; one still left after 8
   rounds is an internal error (a fix that does not remove its diagnostic). Then each changed
   file whose text was in the `stave fmt` layout before is formatted again (another keeps its
   layout and line endings), and the program is checked once more if that changed a file (unless
   the fixes uncovered errors: then the files keep the rounds' text). Before anything is written,
   each changed file (a symlink's target, the link left as it is) is checked: one that is
-  read-only, has other hard links, or another user owns is refused, exit 2, naming it, and no
+  read-only, has other hard links, another user owns, or another loaded path also names (a
+  symlink to it: its text in that module was not checked) is refused, exit 2, naming it, and no
   file is written. The changed files are written each to a temporary file beside it, with its
-  mode, and renamed over it only when all are written: a write that fails changes no file, and a
-  rename that fails names the files already replaced. With `--dry-run` nothing is written and stdout gets a unified
+  mode, and renamed over it only when all are written and each has the group of the file it
+  replaces (else exit 2, no file changed): a write that fails changes no file, and a rename that
+  fails names the files already replaced. Messages name files by their paths in diagnostics. With `--dry-run` nothing is written and stdout gets a unified
   diff per changed file (`--- a/<path>`, `+++ b/<path>`, hunks with three lines of context; paths
   as in diagnostics). stderr: the diagnostics of the files on disk, so of the last check when the
   fixes are written and of the first one otherwise (`--dry-run`, an internal error), as `stave
   check` prints them, then (human) `stave: applied <n> fixes to <m> files in <k> rounds for
   <target>` (`would apply` with `--dry-run`): the facts the fixes rest on are those of that
-  target; then, when the fixes uncovered errors, `stave: the fixes uncovered errors a stage the
-  first check did not reach reports: E0000 at path:line:col, ...` (with `--dry-run`, positions
-  in the fixed text). Exit status: that of the check whose diagnostics are printed (0 or 1); 2 for a usage
+  target; then, when the fixes uncovered errors, `stave: the fixes uncovered errors an earlier
+  error kept from being checked: E0000 at path:line:col, ...` (with `--dry-run`, positions in
+  the fixed text). Exit status: that of the check whose diagnostics are printed (0 or 1); 2 for a usage
   or I/O error; 3 for a printer self-check failure, no convergence, or a round that adds an error
   (nothing is written then).
 

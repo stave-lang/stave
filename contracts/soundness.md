@@ -593,7 +593,8 @@ E0216 (cut a `requires` conjunct): the clauses before it imply it, so its check 
 removed ("Removed checks" above). E1411 (cut `rec`): the fn is on no call cycle of any instance
 the program makes, it is not generic, and no caller outside the program can close a cycle
 through it (not a library's `pub` fn, one taking a fn value, or one from which a call through a
-fn value is reachable: a fn the library did not make may be behind it). **Guarantees.** The edited program checks, lowers
+fn value is reachable: a fn the library did not make may be behind it); the program has no error
+(a body with one has no calls in the graph: case `errors`, no fix). **Guarantees.** The edited program checks, lowers
 to the same instructions, and every run has the same output, exit status, and trap kind; only
 the source text and positions a trap or contract-failure message prints may change (the edit
 moves the bytes after it, and a cut conjunct leaves the `requires(..)` text). A deny clause only
@@ -603,13 +604,16 @@ changes the fn's type. E1508 is not reported for a fn whose type the program obs
 path names other than as the callee of a call (the value's inferred type, and every type that
 flows from it, would change), or one with a fn-typed parameter (specialized per fn value, so a
 value without an instance yet is unchecked). A direct call reads only the callee's effects, which
-stay the same. `stave fix` checks the edited program after each round and stops (exit 3) if the
-round adds an error (code, file, and span) the program did not have before. **What would break
-it.** A trigger read from an opt-level fact or from one instance of a generic fn; an effect set
+stay the same. `stave fix` takes these fixes only in a round whose check has no error (with an
+error, only the fixes of errors, which claim nothing about a run), checks the edited program
+after each round, and stops (exit 3) if the round adds an error (code, file, and span) from a
+stage no later than the earliest error of the check before it, any stage for a clean one: those
+stages saw every body. A new error from a later stage is in a body that stage skipped for an
+error; it is listed, not stopped on. **What would break it.** A trigger read from an opt-level fact or from one instance of a generic fn; an effect set
 computed on a partial graph (a refusal or a reported recursion, both of which give no
 suggestion); a `requires` whose own operands trap, so cutting it would move a trap (E0216 is not
-reported then); a use of a fn's type that is not a path to it (a rule that infers from a callee's
-signature); a new rule under which a deny clause changes lowering.
+reported then); a use of a fn's type that is not a path to it and that neither resolve's uses nor the
+checker's fn-item facts record (a rule that infers from a callee's signature); a new rule under which a deny clause changes lowering.
 
 ## Contract purity: a clause changes nothing the program can observe
 

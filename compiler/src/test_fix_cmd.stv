@@ -157,13 +157,14 @@ test fn fix_keeps_a_file_layout() {
 test fn fix_with_an_error_before() {
     let dir = test_kit.scratch_dir("fix-error");
     let path = f"{dir}/main.stv";
-    let src = "rec fn lone(n: u32) -> u32 {\n    return n +% 1u32;\n}\n\nfn main() -> i32 {\n    return lone(1u32) as% i32;\n}\n\nstruct S(u32);\n";
+    let src = "fn get() -> u32 {\n    return 1u32;\n}\n\nfn main() -> i32 {\n    get();\n    return 0;\n}\n\nstruct S(u32);\n";
     debug.assert(io.write_file(path.as_str(), mem.str_bytes(src)).is_ok(), "write the scratch file");
     let (fx, got) = fix_at(path.as_str());
     test_kit.remove_tree(dir.as_str());
-    // the error after the cut moves with it: the same error, not a new one
-    debug.assert(fx.converged && fx.bug.len() == 0 && fx.res.code == fmt_cmd.EXIT_USER && fx.first_code == fmt_cmd.EXIT_USER, fx.bug.as_str());
-    debug.assert(fx.applied == 1 && text.eq(got.as_slice(), &mem.str_bytes(src)[4..src.len()]), text.lossy_str(got.as_slice()).as_str());
+    // the error after the insertion moves with it: the same error, not a new one
+    debug.assert(fx.converged && fx.bug.len() == 0 && fx.uncovered.len() == 0 && fx.res.code == fmt_cmd.EXIT_USER && fx.first_code == fmt_cmd.EXIT_USER, fx.bug.as_str());
+    let want = "fn get() -> u32 {\n    return 1u32;\n}\n\nfn main() -> i32 {\n    let _ = get();\n    return 0;\n}\n\nstruct S(u32);\n";
+    debug.assert(fx.applied == 1 && text.eq_str(got.as_slice(), want), text.lossy_str(got.as_slice()).as_str());
 }
 
 test fn a_library_keeps_the_rec_of_its_api() {
@@ -243,4 +244,35 @@ test fn a_refused_suggestion_route_checks_as_plain() {
     test_kit.remove_tree(dir.as_str());
     debug.assert(wide.code == fmt_cmd.EXIT_OK && test_kit.has(wide.err.as_slice(), "suggestion[E1508]"), text.lossy_str(wide.err.as_slice()).as_str());
     debug.assert(plain.code == fmt_cmd.EXIT_OK && !test_kit.has(plain.err.as_slice(), "E1508"), text.lossy_str(plain.err.as_slice()).as_str());
+}
+
+// A round whose check has an error takes only the fixes of errors: with a body cut out of the call
+// graph, `a` and `b` look like they are on no cycle, and cutting their `rec` with the `let _ =`
+// fix would make E1402 once the body is back. The next round's check is clean and has no E1411.
+test fn a_round_with_errors_takes_only_the_fixes_of_errors() {
+    let dir = test_kit.scratch_dir("fix-errors-only");
+    let path = f"{dir}/main.stv";
+    let src = "fn get() -> u32 {\n    return 1u32;\n}\n\nrec fn a(x: u32) -> u32 {\n    if x == 0u32 { return 0u32; }\n    get();\n    return b(x - 1u32);\n}\n\nrec fn b(x: u32) -> u32 {\n    return a(x);\n}\n\nfn main() -> i32 {\n    return a(3u32) as% i32;\n}\n";
+    debug.assert(io.write_file(path.as_str(), mem.str_bytes(src)).is_ok(), "write the scratch file");
+    let (fx, got) = fix_at(path.as_str());
+    test_kit.remove_tree(dir.as_str());
+    debug.assert(fx.converged && fx.bug.len() == 0 && fx.uncovered.len() == 0 && fx.res.code == fmt_cmd.EXIT_OK && fx.applied == 1, fx.bug.as_str());
+    let want = "fn get() -> u32 {\n    return 1u32;\n}\n\nrec fn a(x: u32) -> u32 {\n    if x == 0u32 { return 0u32; }\n    let _ = get();\n    return b(x - 1u32);\n}\n\nrec fn b(x: u32) -> u32 {\n    return a(x);\n}\n\nfn main() -> i32 {\n    return a(3u32) as% i32;\n}\n";
+    debug.assert(text.eq_str(got.as_slice(), want), text.lossy_str(got.as_slice()).as_str());
+}
+
+// E1411 on a program with an error has no fix (case `errors`): the body with the error has no
+// calls in the graph, so the cycle through it is not seen. A type error in the cycle, and a
+// resolve error in a third fn on it.
+test fn rec_stays_while_the_program_has_errors() {
+    let dir = test_kit.scratch_dir("fix-rec-errors");
+    let srcs = ["rec fn a(x: u32) -> u32 {\n    if x == 0u32 { return 0u32; }\n    let y: bool = 1u32;\n    return b(x - 1u32);\n}\n\nrec fn b(x: u32) -> u32 {\n    return a(x);\n}\n\nfn main() -> i32 {\n    return a(3u32) as% i32;\n}\n", "rec fn a(x: u32) -> u32 {\n    if x == 0u32 { return 0u32; }\n    return c(x - 1u32);\n}\n\nfn c(x: u32) -> u32 {\n    let y = nothing_here;\n    return a(x);\n}\n\nfn main() -> i32 {\n    return a(3u32) as% i32;\n}\n"];
+    for k in 0..srcs.len() {
+        let path = f"{dir}/main{k}.stv";
+        debug.assert(io.write_file(path.as_str(), mem.str_bytes(srcs[k])).is_ok(), "write the scratch file");
+        let (fx, got) = fix_at(path.as_str());
+        debug.assert(fx.bug.len() == 0 && fx.applied == 0 && fx.res.code == fmt_cmd.EXIT_USER && text.eq_str(got.as_slice(), srcs[k]), fx.bug.as_str());
+        debug.assert(test_kit.has(fx.first_err.as_slice(), "keep `rec` until the errors are fixed"), text.lossy_str(fx.first_err.as_slice()).as_str());
+    }
+    test_kit.remove_tree(dir.as_str());
 }

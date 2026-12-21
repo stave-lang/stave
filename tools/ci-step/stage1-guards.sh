@@ -442,8 +442,9 @@ out_has() {
 }
 
 # `stave fix` and the conformance `.fixed` rule: a dry run prints the diagnostics of the files on
-# disk; a symlink's target is written; a read-only or hard-linked file is refused; errors a fix
-# uncovers are listed; the runner fails a test whose exact suggestion has no `.fixed` file and a
+# disk; a symlink's target is written; a read-only or hard-linked file, one loaded twice, and one
+# whose rewrite would change its group are refused; errors a fix uncovers are listed (not in a
+# JSON stream); the runner fails a test whose exact suggestion has no `.fixed` file and a
 # `.fixed` no rule compares.
 sec_fix() {
   w="$OUT/fix"
@@ -486,11 +487,55 @@ sec_fix() {
   fi
   # a fix that lets a later stage run: the fix is written and the errors it uncovers are listed
   printf '%s\n' 'fn get() -> u32 {' '    return 1u32;' '}' '' 'fn main() -> i32 {' '    get();' '    let mut a: u32 = 1u32;' '    let r = &mut a;' '    let s = &mut a;' '    *r = 2u32;' '    *s = 3u32;' '    return a as% i32;' '}' >"$w/uncover.stv"
+  cp "$w/uncover.stv" "$w/uncover.orig"
   s1 "$ROOT" fix "$w/uncover.stv"
   if expect_rc "fix that uncovers errors" 1; then
-    err_has "fix that uncovers errors" "stave: the fixes uncovered errors a stage the first check did not reach reports: E0501 at uncover.stv:" || true
+    err_has "fix that uncovers errors" "stave: the fixes uncovered errors an earlier error kept from being checked: E0501 at uncover.stv:" || true
     checks=$((checks + 1))
     grep -q '^    let _ = get();$' "$w/uncover.stv" || bad "fix that uncovers errors did not write the fix"
+  fi
+  # the uncovered line is human output: a JSON stream has only the records
+  cp "$w/uncover.orig" "$w/uncover.stv"
+  s1 "$ROOT" fix --diagnostics json "$w/uncover.stv"
+  if expect_rc "fix --diagnostics json that uncovers errors" 1; then
+    checks=$((checks + 1))
+    ! grep -q 'stave: the fixes uncovered' "$OUT/e" || bad "fix --diagnostics json printed the uncovered line"
+  fi
+  # one file loaded as two modules (a symlink to it): the edit in one was never checked in the other
+  mkdir -p "$w/twice/src"
+  printf '%s\n' 'name = "tw"' 'kind = "bin"' >"$w/twice/stave.toml"
+  printf '%s\n' 'pub fn f(x: u32) -> u32 {' '    return x +% 1u32;' '}' '' 'pub fn t(x: u32) -> u32 {' '    return x - 1u32;' '}' >"$w/twice/src/a.stv"
+  ln -s a.stv "$w/twice/src/b.stv"
+  printf '%s\n' 'import a;' 'import b;' '' 'fn main() -> i32 {' '    let mut g = a.f;' '    g = a.t;' '    return (g(1u32) +% b.f(2u32)) as% i32;' '}' >"$w/twice/src/main.stv"
+  cp "$w/twice/src/a.stv" "$w/twice.orig"
+  s1 "$ROOT" fix --suggest=promises "$w/twice"
+  if expect_rc "fix of a file loaded twice" 2; then
+    err_has "fix of a file loaded twice" "cannot fix src/b.stv: it is the same file as src/a.stv; no file was changed" || true
+    checks=$((checks + 1))
+    cmp -s "$w/twice/src/a.stv" "$w/twice.orig" || bad "fix of a file loaded twice wrote it"
+  fi
+  # a write that fails names the file as diagnostics do
+  mkdir -p "$w/rodir/src"
+  printf '%s\n' 'name = "rodir"' >"$w/rodir/stave.toml"
+  cp "$w/real/main.stv" "$w/rodir/src/main.stv"
+  sed -i 's/^fn lone/rec fn lone/' "$w/rodir/src/main.stv"
+  chmod 0555 "$w/rodir/src"
+  s1 "$ROOT" fix "$w/rodir"
+  chmod 0755 "$w/rodir/src"
+  if expect_rc "fix in a read-only directory" 2; then
+    err_has "fix in a read-only directory" "cannot write src/main.stv: " || true
+  fi
+  # a rewrite that would give the file the caller's group instead of its own is refused
+  grp=$(id -Gn | tr ' ' '\n' | grep -vx "$(id -gn)" | head -n 1)
+  if [ -n "$grp" ]; then
+    cp "$w/dry.orig" "$w/grp.stv"
+    chgrp "$grp" "$w/grp.stv" && chmod 0640 "$w/grp.stv"
+    s1 "$ROOT" fix "$w/grp.stv"
+    if expect_rc "fix of a file of another group" 2; then
+      err_has "fix of a file of another group" "cannot fix grp.stv: its rewrite would have another group; no file was changed" || true
+      checks=$((checks + 1))
+      [ "$(stat -c %G "$w/grp.stv")" = "$grp" ] || bad "fix of a file of another group changed its group"
+    fi
   fi
   printf '%s\n' '//~ CHECK-ONLY' '//~ ARGS --suggest=promises' 'pub fn sum(a: u32, b: u32) -> u32 { //~ SUGGEST E1508' '    return a +% b;' '}' '' 'fn main() -> i32 {' '    return sum(1u32, 2u32) as% i32;' '}' >"$w/conf/suggest/sum.stv"
   printf '%s\n' '//~ PARSE-ONLY' 'fn main() {}' >"$w/conf/suggest/parse.stv"

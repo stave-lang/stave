@@ -464,6 +464,8 @@ fn render_with(d: &diag.Diags, rows: &[u32], ft: &FileTable, set: &source.Source
 // a location, stage the one that reported it (`diag.AT_*`): what a fix must not add.
 pub struct Fixes {
     pub code: vec.Vec<u16>,
+    // per group: its diagnostic is an error
+    pub error: vec.Vec<bool>,
     pub lo: vec.Vec<u32>,
     pub file: vec.Vec<u32>,
     pub start: vec.Vec<u32>,
@@ -480,7 +482,7 @@ impl Fixes {
     pub fn new() -> Fixes {
         let mut lo = vec.Vec::<u32>.new();
         lo.push(0);
-        return Fixes.{ code: vec.Vec::<u16>.new(), lo: lo, file: vec.Vec::<u32>.new(), start: vec.Vec::<u32>.new(), size: vec.Vec::<u32>.new(), text: diag_reg.Strs.new(), err_code: vec.Vec::<u16>.new(), err_file: vec.Vec::<u32>.new(), err_start: vec.Vec::<u32>.new(), err_size: vec.Vec::<u32>.new(), err_stage: vec.Vec::<u8>.new() };
+        return Fixes.{ code: vec.Vec::<u16>.new(), error: vec.Vec::<bool>.new(), lo: lo, file: vec.Vec::<u32>.new(), start: vec.Vec::<u32>.new(), size: vec.Vec::<u32>.new(), text: diag_reg.Strs.new(), err_code: vec.Vec::<u16>.new(), err_file: vec.Vec::<u32>.new(), err_start: vec.Vec::<u32>.new(), err_size: vec.Vec::<u32>.new(), err_stage: vec.Vec::<u8>.new() };
     }
 
     pub fn groups(&self) -> usize {
@@ -505,6 +507,7 @@ pub fn exact_fixes(d: &diag.Diags, rows: &[u32]) -> Fixes {
         let keeps = d.reg.shape_preserves.as_slice()[d.shape.as_slice()[i] as usize];
         if !p.has_fix || p.applicability != 0 || p.ed_file.len() == 0 || (keeps != diag_reg.PRESERVES_UNSAID && keeps != diag_reg.PRESERVES_ALL) { continue; }
         out.code.push(d.code.as_slice()[i]);
+        out.error.push(d.severity(i) == diag_reg.SEV_ERROR);
         for e in 0..p.ed_file.len() {
             out.file.push(p.ed_file.as_slice()[e]);
             out.start.push(p.ed_start.as_slice()[e]);

@@ -201,11 +201,15 @@ fn overlaps(fx: &diag_out.Fixes, e: usize, taken: &[u32]) -> bool {
 }
 
 // The edits of the fixes one round takes: every group in diagnostic order whose code applies and
-// whose edits are all in editable files and overlap none taken before, its own included.
+// whose edits are all in editable files and overlap none taken before, its own included. With an
+// error in the check, only the fixes of errors: a warning's or a suggestion's fix rests on facts
+// of the whole program, and a later stage skips the bodies with errors.
 fn pick(fx: &diag_out.Fixes, fl: &files.FileList, set: &source.SourceSet, has_class: bool, class: &[u16], groups: &mut u32) -> vec.Vec<u32> {
     let mut taken = vec.Vec::<u32>.new();
+    let errors_only = fx.err_code.len() > 0;
     for g in 0..fx.groups() {
         if has_class && !search.contains(class, fx.code.as_slice()[g]) { continue; }
+        if errors_only && !fx.error.as_slice()[g] { continue; }
         let (lo, hi) = (fx.lo.as_slice()[g] as usize, fx.lo.as_slice()[g + 1] as usize);
         let before = taken.len();
         let mut ok = true;
@@ -411,11 +415,12 @@ fn fixed(set: source.SourceSet, res: build_cmd.BuildOut, first_code: i32, first_
 
 // Runs the rounds on sources `set0` of `fl` with check options `cli` (its `fix` set here). A round
 // applies its edits to the text as it is; the files it changed are formatted once, after the last
-// round, and checked again. After each round the errors are compared with those before it, as its
-// edits move them (code, file, span, and the stage that reported each). One it adds is made by the
-// round, and stops the rounds, if its stage comes no later than the first stage the original
-// errors came from (all of them for a program without one); a later stage either did not run or
-// skipped the body of an error, so its new errors are uncovered, and are listed (`uncovered`).
+// round, and checked again. After each round the errors are compared with those of the check
+// before it, as its edits move them (code, file, span, and the stage that reported each). A new
+// one from a stage no later than the earliest error of that check (any stage, for a check without
+// one) is made by the round and stops the rounds: those stages saw every body. A new one from a
+// later stage is uncovered, and listed (`uncovered`): that stage skipped the bodies with errors,
+// and the round took only fixes of errors (`pick`), none whose claim rests on what it decided.
 pub fn fix_set(cli: &mut build_cmd.Cli, fl: &files.FileList, set0: &source.SourceSet, target: &files.Target, has_class: bool, class: &[u16]) -> Fixed {
     cli.fix = true;
     let ft = diag_out.file_table(fl, loops_cmd.root_dir(cli.root.as_str()).as_str());
@@ -424,6 +429,7 @@ pub fn fix_set(cli: &mut build_cmd.Cli, fl: &files.FileList, set0: &source.Sourc
     let mut rounds: u32 = 0;
     let mut first_code: i32 = 0;
     let mut first_err = vec.Vec::<u8>.new();
+    // the earliest error stage of the check whose fixes the last round took
     let mut reached: u8 = 0;
     let mut was = errs_of(&diag_out.Fixes.new());
     // the first check's errors, moved by every round since
@@ -435,7 +441,6 @@ pub fn fix_set(cli: &mut build_cmd.Cli, fl: &files.FileList, set0: &source.Sourc
         if rounds == 0 {
             first_code = res.code;
             first_err.extend_from_slice(res.err.as_slice());
-            reached = first_stage(&now);
             base = errs_of(&res.fixes);
         } else if checked {
             let added = fresh(&now, &was, true);
@@ -472,6 +477,7 @@ pub fn fix_set(cli: &mut build_cmd.Cli, fl: &files.FileList, set0: &source.Sourc
                 Result.Err(m) => { return fixed(cur, res, first_code, first_err, applied, rounds, false, m); }
             }
         }
+        reached = first_stage(&now);
         was = moved_errs(&now, &res.fixes, taken.as_slice());
         base = moved_errs(&base, &res.fixes, taken.as_slice());
         cur = apply(&cur, &res.fixes, taken.as_slice());
@@ -722,10 +728,10 @@ pub fn run() -> i32 {
         let tn = target.name.as_str();
         io.eprint(f"stave: {verb} {n} to {fs} in {r} for {tn}\n");
     }
-    if fx.uncovered.len() > 0 {
+    if fx.uncovered.len() > 0 && !o.json {
         let at = if o.dry_run then " (positions in the fixed text)" else "";
         let u = fx.uncovered.as_str();
-        io.eprint(f"stave: the fixes uncovered errors a stage the first check did not reach reports: {u}{at}\n");
+        io.eprint(f"stave: the fixes uncovered errors an earlier error kept from being checked: {u}{at}\n");
     }
     return if o.dry_run then fx.first_code else fx.res.code;
 }
@@ -773,13 +779,38 @@ fn refusal(path: &str, uid: Option<u32>) -> string.String {
     }
 }
 
+// Per loaded file: the (dev, ino) its path names, symlinks followed ((0, 0): not known).
+fn file_ids(fl: &files.FileList, set: &source.SourceSet) -> vec.Vec<(u64, u64)> {
+    let mut out = vec.Vec::<(u64, u64)>.with_capacity(set.files());
+    for j in 0..set.files() {
+        match io.metadata(fl.abs_path.get_ref(j).as_str()) {
+            Result.Ok(m) => { out.push((m.dev, m.ino)); }
+            Result.Err(_) => { out.push((0u64, 0u64)); }
+        }
+    }
+    return out;
+}
+
+// The loaded file other than f that is the file (dev, ino) (NONE: none).
+fn same_file(ids: &[(u64, u64)], f: usize, dev: u64, ino: u64) -> u32 {
+    for j in 0..ids.len() {
+        let (dj, ij) = ids[j];
+        if j != f && dj == dev && ij == ino { return j as% u32; }
+    }
+    return NONE;
+}
+
 // Writes the changed files of set (a symlink's target, not the link): first checks that each may
-// be replaced (`refusal`), then writes each to a temporary file beside it, with the file's mode,
-// and only when every one is written renames them over the files. A check or a write that fails
-// changes no file; a rename that fails names the files already replaced. Err: the message.
+// be replaced (`refusal`) and is loaded once (two paths to one file would get one text no check
+// saw), then writes each to a temporary file beside it, with the file's mode, and only when every
+// one is written, with the file's group, renames them over the files. A check or a write that
+// fails changes no file; a rename that fails names the files already replaced. Err: the message,
+// which names files by their paths in diagnostics.
 pub fn write_all(fl: &files.FileList, ft: &diag_out.FileTable, set: &source.SourceSet, changed: &[u32]) -> Result<(), string.String> {
     let uid = shim_cache.euid();
+    let ids = file_ids(fl, set);
     let mut dst = vec.Vec::<string.String>.new();
+    let mut gid = vec.Vec::<u32>.new();
     for k in 0..changed.len() {
         let f = changed[k] as usize;
         let shown = text.lossy_str(ft.path.get(f));
@@ -790,11 +821,26 @@ pub fn write_all(fl: &files.FileList, ft: &diag_out.FileTable, set: &source.Sour
         }
         let why = refusal(real.as_str(), uid);
         if why.len() > 0 { return Result.Err(f"cannot fix {shown}: {why}; no file was changed"); }
+        match io.metadata(real.as_str()) {
+            Result.Ok(m) => {
+                let j = same_file(ids.as_slice(), f, m.dev, m.ino);
+                if j != NONE {
+                    let other = text.lossy_str(ft.path.get(j as usize));
+                    return Result.Err(f"cannot fix {shown}: it is the same file as {other}; no file was changed");
+                }
+                gid.push(m.gid);
+            }
+            Result.Err(e) => {
+                let m = fmt_cmd.os_message(e);
+                return Result.Err(f"cannot fix {shown}: {m}; no file was changed");
+            }
+        }
         dst.push(real);
     }
     let mut tmps = vec.Vec::<string.String>.new();
     for k in 0..changed.len() {
         let path = dst.get_ref(k).as_str();
+        let shown = text.lossy_str(ft.path.get(changed[k] as usize));
         let made = match io.metadata(path) {
             Result.Ok(m) => io.write_temp(path, set.file(changed[k] as usize), m.perm),
             Result.Err(e) => Result.Err(e),
@@ -804,25 +850,37 @@ pub fn write_all(fl: &files.FileList, ft: &diag_out.FileTable, set: &source.Sour
             Result.Err(e) => {
                 drop_temps(tmps.as_slice());
                 let m = fmt_cmd.os_message(e);
-                return Result.Err(f"cannot write {path}: {m}; no file was changed");
+                return Result.Err(f"cannot write {shown}: {m}; no file was changed");
             }
+        }
+        // the new file's group is the one the system gives it: one that differs would change who
+        // may read the file
+        let mut group_kept = false;
+        match io.metadata(tmps.get_ref(k).as_str()) {
+            Result.Ok(m) => { group_kept = m.gid == gid.as_slice()[k]; }
+            Result.Err(_) => {}
+        }
+        if !group_kept {
+            drop_temps(tmps.as_slice());
+            return Result.Err(f"cannot fix {shown}: its rewrite would have another group; no file was changed");
         }
     }
     for k in 0..changed.len() {
         let path = dst.get_ref(k).as_str();
+        let shown = text.lossy_str(ft.path.get(changed[k] as usize));
         match io.rename(tmps.get_ref(k).as_str(), path) {
             Result.Ok(_) => {}
             Result.Err(e) => {
                 drop_temps(&tmps.as_slice()[k..tmps.len()]);
                 let m = fmt_cmd.os_message(e);
-                if k == 0 { return Result.Err(f"cannot replace {path}: {m}; no file was changed"); }
+                if k == 0 { return Result.Err(f"cannot replace {shown}: {m}; no file was changed"); }
                 let mut done = vec.Vec::<u8>.new();
                 for j in 0..k {
                     if j > 0 { diag_out.push_str(&mut done, ", "); }
                     done.extend_from_slice(ft.path.get(changed[j] as usize));
                 }
                 let list = text.string_of(done.as_slice());
-                return Result.Err(f"cannot replace {path}: {m}; changed before the failure: {list}");
+                return Result.Err(f"cannot replace {shown}: {m}; changed before the failure: {list}");
             }
         }
     }
