@@ -1,13 +1,13 @@
-// std.arena: Arena, a bump allocator of fixed capacity for Copy values.
+// std.arena: Arena, a bump allocator of fixed capacity for Copy values and slices.
 //
 // The capacity (bytes) is fixed when the arena is made: one buffer from the global allocator,
-// never grown or moved. `alloc` and `try_alloc` take `&self`, so many allocations are live at
-// once, each a borrow of the arena. `reset` takes `&mut self`, so the borrow checker rejects it
-// while any allocation is still used (E0501); afterwards the whole buffer is free again.
-// Values must be Copy: nothing in an arena needs dropping, and dropping the arena only frees its
-// buffer. A value that does not fit (alignment padding counts) makes `alloc` panic
-// `OutOfMemory` at the caller; `try_alloc` returns `Result.Err(vec.AllocError)` instead and
-// takes nothing.
+// never grown or moved. The `alloc*` and `try_alloc*` methods take `&self`, so many allocations
+// are live at once, each a borrow of the arena. `reset` takes `&mut self`, so the borrow checker
+// rejects it while any allocation is still used (E0501); afterwards the whole buffer is free
+// again. Values must be Copy: nothing in an arena needs dropping, and dropping the arena only
+// frees its buffer. A request that does not fit (alignment padding counts) or whose byte size
+// overflows `usize` makes `alloc*` panic `OutOfMemory` at the caller; `try_alloc*` returns
+// `Result.Err(vec.AllocError)` instead and takes nothing.
 // Send: an Arena owns its buffer, and moving it ends every borrow of its values. Not Sync: the
 // bump offset is a Cell.
 
@@ -17,7 +17,12 @@ import runtime.panic;
 import std.cell;
 import std.core;
 import std.mem;
+import std.slice;
 import std.vec;
+
+extern "stave-intrinsic" {
+    fn copy_bytes(dst: *mut u8, src: *const u8, n: usize);
+}
 
 // Alignment of the buffer; a value aligned more strictly is padded inside it.
 const BUF_ALIGN: usize = 16;
@@ -76,6 +81,49 @@ impl Arena {
         return Result.Ok(unsafe("p was just written; until reset, which needs &mut self, only this reference reaches it") &mut *p);
     }
 
+    // Allocates n copies of v in contiguous aligned slots.
+    pub fn alloc_slice<T: Copy>(&self, n: usize, v: T) -> &mut [T] from self {
+        match self.try_alloc_slice(n, v) {
+            Result.Ok(s) => { return s; }
+            Result.Err(_) => { oom(); }
+        }
+    }
+
+    pub fn try_alloc_slice<T: Copy>(&self, n: usize, v: T) -> Result<&mut [T], vec.AllocError> from self {
+        let size = mem.type_size::<T>();
+        if n == 0 || size == 0 {
+            return Result.Ok(unsafe("empty or zero-sized slice holds no bytes; dangling is non-null and aligned for T") arena_slice_mut(self, mem.dangling::<T>(), n));
+        }
+        let p = self.take_n::<T>(n);
+        if (p as usize) == 0 { return Result.Err(alloc_error()); }
+        unsafe("p..p+n are fresh, aligned slots inside the buffer") { fill_arena_slots(p, n, v); }
+        return Result.Ok(unsafe("p..p+n was just written; until reset, which needs &mut self, only this slice reaches it") arena_slice_mut(self, p, n));
+    }
+
+    // Copies the elements of xs into fresh contiguous aligned slots.
+    pub fn alloc_copy<T: Copy>(&self, xs: &[T]) -> &mut [T] from self {
+        match self.try_alloc_copy(xs) {
+            Result.Ok(s) => { return s; }
+            Result.Err(_) => { oom(); }
+        }
+    }
+
+    pub fn try_alloc_copy<T: Copy>(&self, xs: &[T]) -> Result<&mut [T], vec.AllocError> from self {
+        let n = xs.len();
+        let size = mem.type_size::<T>();
+        if n == 0 || size == 0 {
+            return Result.Ok(unsafe("empty or zero-sized slice holds no bytes; dangling is non-null and aligned for T") arena_slice_mut(self, mem.dangling::<T>(), n));
+        }
+        let p = self.take_n::<T>(n);
+        if (p as usize) == 0 { return Result.Err(alloc_error()); }
+        let d = p as *mut u8;
+        let s = mem.slice_ptr(xs) as *const u8;
+        unsafe("p..p+n are fresh, aligned slots disjoint from xs; T is Copy") {
+            copy_bytes(d, s, n * size);
+        }
+        return Result.Ok(unsafe("p..p+n was just copied; until reset, which needs &mut self, only this slice reaches it") arena_slice_mut(self, p, n));
+    }
+
     // Frees every allocation at once.
     pub fn reset(&mut self) {
         self.used.set(0);
@@ -83,14 +131,53 @@ impl Arena {
 
     // Takes the next slot for one T, or returns null (taking nothing) if it does not fit.
     fn take<T>(&self) -> *mut T {
+        return self.take_n::<T>(1);
+    }
+
+    // Takes the next n contiguous slots for T, or returns null (taking nothing) if n * size
+    // overflows usize or the aligned range does not fit.
+    fn take_n<T>(&self, n: usize) -> *mut T {
+        let size = mem.type_size::<T>();
+        if n == 0 || size == 0 { return mem.dangling::<T>(); }
+        let Option.Some(total) = n.checked_mul(size) else { return 0usize as *mut T; };
         let used = self.used.get();
+        let avail = self.cap - used;
         let al = mem.type_align::<T>();
         let start = (self.base as usize) + used;
         let pad = (al - start % al) % al;
-        let size = mem.type_size::<T>();
-        if pad > self.cap - used || size > self.cap - used - pad { return 0usize as *mut T; }
-        self.used.set(used + pad + size);
+        if pad > avail || total > avail - pad { return 0usize as *mut T; }
+        self.used.set(used + pad + total);
         return (start + pad) as *mut T;
+    }
+}
+
+// Builds `&mut [T]` from (p, len) borrowed from a shared `&Arena` (same word layout as `std.mem.slice_mut`).
+unsafe("p..p+len holds initialized T inside owner's buffer, unreset and reached only through the result while it lives")
+fn arena_slice_mut<T>(owner: &Arena, p: *mut T, len: usize) -> &mut [T] from owner {
+    let mut parts: [usize; 2] = [p as usize, len];
+    let q = &mut parts as *mut [usize; 2] as *mut &mut [T];
+    return unsafe("a slice reference is (data pointer, length); q points to parts, held exclusively here") q.read();
+}
+
+// Writes n copies of val into uninitialized slots p..p+n (n > 0, size > 0, n * size does not overflow).
+unsafe("p..p+n are fresh, aligned slots inside one allocation, reached by no other pointer")
+fn fill_arena_slots<T: Copy>(p: *mut T, n: usize, val: T) {
+    let size = mem.type_size::<T>();
+    if size == 1 {
+        let b = unsafe("val is a live local; a 1-byte value has its byte set and every byte is a valid u8") *(&val as *const T as *const u8);
+        unsafe("p..p+n are the n one-byte slots (caller)") { slice.fill_raw(p as *mut u8, b, n); }
+        return;
+    }
+    unsafe("slot 0 is one of the slots (caller)") { p.write(val); }
+    let d = p as *mut u8;
+    let total = n * size;
+    let mut done = size;
+    while done < total {
+        let k = if done < total - done then done else total - done;
+        unsafe("k <= done: d..d+k (filled) and d+done..d+done+k lie in the slots (caller) and do not overlap; T is Copy") {
+            copy_bytes(mem.offset_mut(d, done), d as *const u8, k);
+        }
+        done = done + k;
     }
 }
 

@@ -1,0 +1,62 @@
+//~ EXIT 0
+// `std.arena` slice methods checked by debug.assert natively and in tools/ci-step/wasm-gate.sh
+// (wasm32+simd128 debug/release and wasm32 debug).
+import std.arena;
+import std.debug;
+
+struct Empty {}
+
+impl Copy for Empty {}
+
+struct Pair {
+    pub tag: u8,
+    pub val: u64,
+}
+
+impl Copy for Pair {}
+
+fn main() -> i32 {
+    let zero_ar = arena.Arena.new(0);
+    let e0 = zero_ar.alloc_slice::<u64>(0, 99);
+    let empty_u32: [u32; 0] = [];
+    let c0 = zero_ar.alloc_copy(&empty_u32);
+    let z0 = zero_ar.alloc_slice::<Empty>(4, Empty.{});
+    debug.assert(e0.len() == 0 && c0.len() == 0 && z0.len() == 4 && zero_ar.used() == 0, "empty and zst");
+
+    let mut ar = arena.Arena.new(512);
+    let bs = ar.alloc_slice::<u8>(19, 0x5a);
+    bs[0] = 0x11;
+    bs[18] = 0x22;
+    debug.assert(ar.used() == 19, "u8 slice used");
+    debug.assert(bs[0] == 0x11 && bs[1] == 0x5a && bs[17] == 0x5a && bs[18] == 0x22, "u8 slice values");
+
+    let ws = ar.alloc_slice::<u32>(37, 0x1234_5678);
+    debug.assert(ar.used() == 168, "u32 slice aligned used");
+    for i in 0..37usize {
+        debug.assert(ws[i] == 0x1234_5678, "u32 slice value");
+    }
+
+    let ps = ar.alloc_slice::<Pair>(3, Pair.{ tag: 7, val: 9001 });
+    ps[1].val = 9002;
+    debug.assert(ps[0].tag == 7 && ps[0].val == 9001 && ps[1].val == 9002 && ps[2].val == 9001, "pair slice");
+
+    let src = [10u32, 20, 30, 40];
+    let cp1 = ar.alloc_copy(&src);
+    cp1[2] = 33;
+    let cp2 = ar.alloc_copy(cp1);
+    cp2[0] = 11;
+    debug.assert(src[2] == 30 && cp1[0] == 10 && cp1[2] == 33 && cp2[0] == 11 && cp2[2] == 33, "copy slices");
+
+    let before = ar.used();
+    let big: usize = (1usize << 62) + 1;
+    debug.assert(ar.try_alloc_slice::<u64>(big, 0).is_err(), "overflow is err");
+    debug.assert(ar.used() == before, "overflow keeps used");
+    let extra: [u64; 64] = [3; 64];
+    debug.assert(ar.try_alloc_copy(&extra).is_err(), "full copy is err");
+    debug.assert(ar.used() == before, "full copy keeps used");
+
+    ar.reset();
+    let r = ar.alloc_copy(&[1u16, 2, 3]);
+    debug.assert(r.len() == 3 && r[0] == 1 && r[1] == 2 && r[2] == 3 && ar.used() == 6, "after reset");
+    return 0;
+}
