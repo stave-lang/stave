@@ -476,13 +476,17 @@ pub struct Fixes {
     pub err_start: vec.Vec<u32>,
     pub err_size: vec.Vec<u32>,
     pub err_stage: vec.Vec<u8>,
+    // the text the parser did not read (`diag_syn.skipped`): file, start, end
+    pub skip_file: vec.Vec<u32>,
+    pub skip_lo: vec.Vec<u32>,
+    pub skip_hi: vec.Vec<u32>,
 }
 
 impl Fixes {
     pub fn new() -> Fixes {
         let mut lo = vec.Vec::<u32>.new();
         lo.push(0);
-        return Fixes.{ code: vec.Vec::<u16>.new(), error: vec.Vec::<bool>.new(), lo: lo, file: vec.Vec::<u32>.new(), start: vec.Vec::<u32>.new(), size: vec.Vec::<u32>.new(), text: diag_reg.Strs.new(), err_code: vec.Vec::<u16>.new(), err_file: vec.Vec::<u32>.new(), err_start: vec.Vec::<u32>.new(), err_size: vec.Vec::<u32>.new(), err_stage: vec.Vec::<u8>.new() };
+        return Fixes.{ code: vec.Vec::<u16>.new(), error: vec.Vec::<bool>.new(), lo: lo, file: vec.Vec::<u32>.new(), start: vec.Vec::<u32>.new(), size: vec.Vec::<u32>.new(), text: diag_reg.Strs.new(), err_code: vec.Vec::<u16>.new(), err_file: vec.Vec::<u32>.new(), err_start: vec.Vec::<u32>.new(), err_size: vec.Vec::<u32>.new(), err_stage: vec.Vec::<u8>.new(), skip_file: vec.Vec::<u32>.new(), skip_lo: vec.Vec::<u32>.new(), skip_hi: vec.Vec::<u32>.new() };
     }
 
     pub fn groups(&self) -> usize {

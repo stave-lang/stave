@@ -200,6 +200,44 @@ fn overlaps(fx: &diag_out.Fixes, e: usize, taken: &[u32]) -> bool {
     return false;
 }
 
+// The fixes of a check with an error that `pick` held back (of the codes in `class`, when there
+// is one; in editable files): per code, `E0000` or `E0000 (n fixes)`, comma-separated; empty for
+// none.
+fn held_back(fx: &diag_out.Fixes, fl: &files.FileList, set: &source.SourceSet, has_class: bool, class: &[u16]) -> string.String {
+    let mut out = vec.Vec::<u8>.new();
+    if fx.err_code.len() == 0 { return text.string_of(out.as_slice()); }
+    let mut codes = vec.Vec::<u16>.new();
+    let mut count = vec.Vec::<u32>.new();
+    for g in 0..fx.groups() {
+        let c = fx.code.as_slice()[g];
+        if fx.error.as_slice()[g] || (has_class && !search.contains(class, c)) { continue; }
+        let mut ours = true;
+        for e in (fx.lo.as_slice()[g] as usize)..(fx.lo.as_slice()[g + 1] as usize) { ours = ours && editable(fl, set, fx.file.as_slice()[e]); }
+        if !ours { continue; }
+        let mut at = codes.len();
+        for k in 0..codes.len() {
+            if codes.as_slice()[k] == c { at = k; }
+        }
+        if at == codes.len() {
+            codes.push(c);
+            count.push(0);
+        }
+        let was = count.as_slice()[at];
+        count.as_mut_slice()[at] = was + 1;
+    }
+    for k in 0..codes.len() {
+        if k > 0 { diag_out.push_str(&mut out, ", "); }
+        out.extend_from_slice(conf_spec.code_text(codes.as_slice()[k]).as_bytes());
+        let n = count.as_slice()[k];
+        if n > 1 {
+            diag_out.push_str(&mut out, " (");
+            text.push_u64(&mut out, n as u64);
+            diag_out.push_str(&mut out, " fixes)");
+        }
+    }
+    return text.string_of(out.as_slice());
+}
+
 // The edits of the fixes one round takes: every group in diagnostic order whose code applies and
 // whose edits are all in editable files and overlap none taken before, its own included. With an
 // error in the check, only the fixes of errors: a warning's or a suggestion's fix rests on facts
@@ -269,12 +307,53 @@ fn moved(fx: &diag_out.Fixes, taken: &[u32], f: u32, p: u32, end: bool) -> u32 {
 }
 
 // Errors as the guard compares them: (code, file, start, size) and the stage that reported each.
-struct Errs {
-    code: vec.Vec<u16>,
-    file: vec.Vec<u32>,
-    start: vec.Vec<u32>,
-    size: vec.Vec<u32>,
-    stage: vec.Vec<u8>,
+pub struct Errs {
+    pub code: vec.Vec<u16>,
+    pub file: vec.Vec<u32>,
+    pub start: vec.Vec<u32>,
+    pub size: vec.Vec<u32>,
+    pub stage: vec.Vec<u8>,
+}
+
+// The text a check's parser did not read (`diag_syn.skipped`), as (file, start, end).
+pub struct Skips {
+    pub file: vec.Vec<u32>,
+    pub lo: vec.Vec<u32>,
+    pub hi: vec.Vec<u32>,
+}
+
+// The skips of fx as the taken edits move them: text an edit inserts or replaces at a span's
+// start is the edit's, not skipped; text inserted at its end is after it.
+fn moved_skips(fx: &diag_out.Fixes, taken: &[u32]) -> Skips {
+    let mut out = Skips.{ file: vec.Vec::<u32>.new(), lo: vec.Vec::<u32>.new(), hi: vec.Vec::<u32>.new() };
+    for k in 0..fx.skip_file.len() {
+        let f = fx.skip_file.as_slice()[k];
+        out.file.push(f);
+        out.lo.push(moved(fx, taken, f, fx.skip_lo.as_slice()[k], false));
+        out.hi.push(moved(fx, taken, f, fx.skip_hi.as_slice()[k], true));
+    }
+    return out;
+}
+
+// The errors `added` of now that a round made, judged by the check whose fixes it took: its
+// earliest error stage `reached` (`first_stage`) and the text its parser did not read (`skip`).
+// One from a stage no later than `reached` is made, unless it is from the parse or later and
+// starts in that text: the parser stops at an item's first syntax error, so the errors after it
+// were not seen. One from a later stage is not made: that stage skipped the bodies with errors.
+pub fn made_of(now: &Errs, added: &[u32], reached: u8, skip: &Skips) -> vec.Vec<u32> {
+    let mut out = vec.Vec::<u32>.new();
+    for k in 0..added.len() {
+        let i = added[k] as usize;
+        let st = now.stage.as_slice()[i];
+        if st > reached { continue; }
+        let (f, at) = (now.file.as_slice()[i], now.start.as_slice()[i]);
+        let mut hidden = false;
+        for j in 0..skip.file.len() {
+            hidden = hidden || (st >= diag.AT_PARSE && skip.file.as_slice()[j] == f && skip.lo.as_slice()[j] <= at && at < skip.hi.as_slice()[j]);
+        }
+        if !hidden { out.push(added[k]); }
+    }
+    return out;
 }
 
 fn errs_of(fx: &diag_out.Fixes) -> Errs {
@@ -417,10 +496,9 @@ fn fixed(set: source.SourceSet, res: build_cmd.BuildOut, first_code: i32, first_
 // applies its edits to the text as it is; the files it changed are formatted once, after the last
 // round, and checked again. After each round the errors are compared with those of the check
 // before it, as its edits move them (code, file, span, and the stage that reported each). A new
-// one from a stage no later than the earliest error of that check (any stage, for a check without
-// one) is made by the round and stops the rounds: those stages saw every body. A new one from a
-// later stage is uncovered, and listed (`uncovered`): that stage skipped the bodies with errors,
-// and the round took only fixes of errors (`pick`), none whose claim rests on what it decided.
+// one the round made (`made_of`) stops the rounds. Any other new one is uncovered, and listed
+// (`uncovered`): it is in text that check did not read, and the round took only fixes of errors
+// (`pick`), none whose claim rests on what a later stage decided.
 pub fn fix_set(cli: &mut build_cmd.Cli, fl: &files.FileList, set0: &source.SourceSet, target: &files.Target, has_class: bool, class: &[u16]) -> Fixed {
     cli.fix = true;
     let ft = diag_out.file_table(fl, loops_cmd.root_dir(cli.root.as_str()).as_str());
@@ -429,8 +507,10 @@ pub fn fix_set(cli: &mut build_cmd.Cli, fl: &files.FileList, set0: &source.Sourc
     let mut rounds: u32 = 0;
     let mut first_code: i32 = 0;
     let mut first_err = vec.Vec::<u8>.new();
-    // the earliest error stage of the check whose fixes the last round took
+    // the earliest error stage of the check whose fixes the last round took, and the text its
+    // parser did not read
     let mut reached: u8 = 0;
+    let mut skip = moved_skips(&diag_out.Fixes.new(), &[0u32][0..0]);
     let mut was = errs_of(&diag_out.Fixes.new());
     // the first check's errors, moved by every round since
     let mut base = errs_of(&diag_out.Fixes.new());
@@ -444,10 +524,7 @@ pub fn fix_set(cli: &mut build_cmd.Cli, fl: &files.FileList, set0: &source.Sourc
             base = errs_of(&res.fixes);
         } else if checked {
             let added = fresh(&now, &was, true);
-            let mut made = vec.Vec::<u32>.new();
-            for k in 0..added.len() {
-                if now.stage.as_slice()[added.as_slice()[k] as usize] <= reached { made.push(added.as_slice()[k]); }
-            }
+            let made = made_of(&now, added.as_slice(), reached, &skip);
             if made.len() > 0 {
                 let list = named(&now, made.as_slice(), &cur, &ft);
                 let m = f"fix: round {rounds} of exact fixes made errors the program did not have: {list} (positions in the text after that round); nothing is written";
@@ -478,6 +555,7 @@ pub fn fix_set(cli: &mut build_cmd.Cli, fl: &files.FileList, set0: &source.Sourc
             }
         }
         reached = first_stage(&now);
+        skip = moved_skips(&res.fixes, taken.as_slice());
         was = moved_errs(&now, &res.fixes, taken.as_slice());
         base = moved_errs(&base, &res.fixes, taken.as_slice());
         cur = apply(&cur, &res.fixes, taken.as_slice());
@@ -727,6 +805,11 @@ pub fn run() -> i32 {
         let (n, fs, r) = (plural(fx.applied, "fix", "fixes"), plural(changed.len() as% u32, "file", "files"), plural(fx.rounds, "round", "rounds"));
         let tn = target.name.as_str();
         io.eprint(f"stave: {verb} {n} to {fs} in {r} for {tn}\n");
+    }
+    let held = held_back(&fx.res.fixes, &fl, &fx.set, o.has_class, o.class.as_slice());
+    if held.len() > 0 && !o.json {
+        let h = held.as_str();
+        io.eprint(f"stave: not applied while the program has errors: {h}; a warning's or a suggestion's fix rests on facts of the whole program\n");
     }
     if fx.uncovered.len() > 0 && !o.json {
         let at = if o.dry_run then " (positions in the fixed text)" else "";

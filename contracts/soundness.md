@@ -608,8 +608,9 @@ stay the same. `stave fix` takes these fixes only in a round whose check has no 
 error, only the fixes of errors, which claim nothing about a run), checks the edited program
 after each round, and stops (exit 3) if the round adds an error (code, file, and span) from a
 stage no later than the earliest error of the check before it, any stage for a clean one: those
-stages saw every body. A new error from a later stage is in a body that stage skipped for an
-error; it is listed, not stopped on. **What would break it.** A trigger read from an opt-level fact or from one instance of a generic fn; an effect set
+stages read every body, except the text the parser did not read after an item's first syntax
+error (it stops there) or in an item it did not parse. A new error there, or from a later stage
+(in a body that stage skipped for an error), is listed, not stopped on. **What would break it.** A trigger read from an opt-level fact or from one instance of a generic fn; an effect set
 computed on a partial graph (a refusal or a reported recursion, both of which give no
 suggestion); a `requires` whose own operands trap, so cutting it would move a trap (E0216 is not
 reported then); a use of a fn's type that is not a path to it and that neither resolve's uses nor the

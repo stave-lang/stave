@@ -3,6 +3,7 @@
 // layout kept, an error before the fixes, a library's `rec`), the writes, and the unified diff of
 // `--dry-run`.
 import build_cmd;
+import diag;
 import diag_out;
 import files;
 import fix_cmd;
@@ -275,4 +276,46 @@ test fn rec_stays_while_the_program_has_errors() {
         debug.assert(test_kit.has(fx.first_err.as_slice(), "keep `rec` until the errors are fixed"), text.lossy_str(fx.first_err.as_slice()).as_str());
     }
     test_kit.remove_tree(dir.as_str());
+}
+
+// The parser stops at an item's first syntax error: the errors after it are uncovered by the fix
+// of that one, not made. Several `::` in two items take a round each; an E0004 in the next
+// statement is listed and written.
+test fn errors_the_parser_skipped_are_uncovered() {
+    let dir = test_kit.scratch_dir("fix-skipped");
+    let path = f"{dir}/main.stv";
+    let src = "fn pick(o: Option<u32>) -> u32 {\n    match o {\n        Option::Some(v) => { return v; }\n        Option::None => { return 0u32; }\n    }\n}\n\nfn main() -> i32 {\n    let a = Option::Some(1u32);\n    let b = Option::Some(Option::Some(2u32));\n    return pick(a) as% i32;\n}\n";
+    debug.assert(io.write_file(path.as_str(), mem.str_bytes(src)).is_ok(), "write the scratch file");
+    let (fx, got) = fix_at(path.as_str());
+    debug.assert(fx.converged && fx.bug.len() == 0 && fx.uncovered.len() == 0 && fx.res.code == fmt_cmd.EXIT_OK, fx.bug.as_str());
+    debug.assert(!test_kit.has(got.as_slice(), "::") && test_kit.has(got.as_slice(), "Option.Some(Option.Some(2u32))"), text.lossy_str(got.as_slice()).as_str());
+    let src2 = "fn main() -> i32 {\n    let a = Option::Some(1u32) ;\n    let b = 1u32 + + 2u32;\n    return 0;\n}\n";
+    debug.assert(io.write_file(path.as_str(), mem.str_bytes(src2)).is_ok(), "write the scratch file");
+    let (fx2, got2) = fix_at(path.as_str());
+    test_kit.remove_tree(dir.as_str());
+    debug.assert(fx2.converged && fx2.bug.len() == 0 && fx2.res.code == fmt_cmd.EXIT_USER && test_kit.has(fx2.uncovered.as_bytes(), "E0004 at "), fx2.bug.as_str());
+    debug.assert(test_kit.has(got2.as_slice(), "    let a = Option.Some(1u32) ;\n"), text.lossy_str(got2.as_slice()).as_str());
+}
+
+// No exact fix makes a parse error, so the rule is checked on its own: of new errors judged by a
+// check whose earliest error is a parse error, one from the parse before the text the parser did
+// not read is made, one in that text is not, an item cut error there is (the cut reads every
+// item), and one from a later stage is not.
+test fn a_made_parse_error_is_told_from_a_skipped_one() {
+    let mut now = fix_cmd.Errs.{ code: vec.Vec::<u16>.new(), file: vec.Vec::<u32>.new(), start: vec.Vec::<u32>.new(), size: vec.Vec::<u32>.new(), stage: vec.Vec::<u8>.new() };
+    let rows = [(diag.AT_PARSE, 10u32), (diag.AT_PARSE, 20u32), (diag.AT_ITEMS, 20u32), (diag.AT_RESOLVE, 5u32)];
+    for k in 0..rows.len() {
+        let (st, at) = rows[k];
+        now.code.push(23);
+        now.file.push(0);
+        now.start.push(at);
+        now.size.push(1);
+        now.stage.push(st);
+    }
+    let mut skip = fix_cmd.Skips.{ file: vec.Vec::<u32>.new(), lo: vec.Vec::<u32>.new(), hi: vec.Vec::<u32>.new() };
+    skip.file.push(0);
+    skip.lo.push(12);
+    skip.hi.push(40);
+    let made = fix_cmd.made_of(&now, &[0u32, 1, 2, 3], diag.AT_PARSE, &skip);
+    debug.assert(made.len() == 2 && made.as_slice()[0] == 0 && made.as_slice()[1] == 2, "made: the parse error before the skipped text and the cut error in it");
 }

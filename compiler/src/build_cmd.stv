@@ -2013,7 +2013,13 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     // a refused run (or one that stopped on a bug) gives no report
     let effects_said = if final_code == fmt_cmd.EXIT_OK || final_code == fmt_cmd.EXIT_USER then effects_out else Option.None;
     d.close_stage(diag.AT_LATE);
-    let fixes = if cli.fix then diag_out.exact_fixes(&d, rows.as_slice()) else diag_out.Fixes.new();
+    let mut fixes = if cli.fix then diag_out.exact_fixes(&d, rows.as_slice()) else diag_out.Fixes.new();
+    if cli.fix {
+        let (sf, sl, sh) = diag_syn.skipped(&lx, set, &toks, &cut, &tree);
+        fixes.skip_file = sf;
+        fixes.skip_lo = sl;
+        fixes.skip_hi = sh;
+    }
     return BuildOut.{ code: final_code, err: err_buf, has_elf: final_code == fmt_cmd.EXIT_OK && has_elf, elf: elf_bytes, out_path: out_path, lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: effects_said, lines: lines_out, stats: stats, shown: n_shown, observed: observed, tests: tests, fixes: fixes };
 }
 

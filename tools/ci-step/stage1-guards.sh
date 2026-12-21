@@ -444,7 +444,7 @@ out_has() {
 # `stave fix` and the conformance `.fixed` rule: a dry run prints the diagnostics of the files on
 # disk; a symlink's target is written; a read-only or hard-linked file, one loaded twice, and one
 # whose rewrite would change its group are refused; errors a fix uncovers are listed (not in a
-# JSON stream); the runner fails a test whose exact suggestion has no `.fixed` file and a
+# JSON stream); fixes an error holds back are named; the runner fails a test whose exact suggestion has no `.fixed` file and a
 # `.fixed` no rule compares.
 sec_fix() {
   w="$OUT/fix"
@@ -500,6 +500,12 @@ sec_fix() {
   if expect_rc "fix --diagnostics json that uncovers errors" 1; then
     checks=$((checks + 1))
     ! grep -q 'stave: the fixes uncovered' "$OUT/e" || bad "fix --diagnostics json printed the uncovered line"
+  fi
+  # a warning's fix held back while the program has an error is named
+  printf '%s\n' 'fn a(x: u32) -> u32 {' '    if x == 0u32 { return 0u32; }' '    return b(x - 1u32);' '}' '' 'fn b(x: u32) -> u32 {' '    return a(x);' '}' '' 'rec fn lone(x: u32) -> u32 {' '    return x;' '}' '' 'fn main() -> i32 {' '    return (a(3u32) +% lone(1u32)) as% i32;' '}' >"$w/held.stv"
+  s1 "$ROOT" fix --class E1411 "$w/held.stv"
+  if expect_rc "fix --class of a fix held back by an error" 1; then
+    err_has "fix --class of a fix held back by an error" "stave: not applied while the program has errors: E1411; " || true
   fi
   # one file loaded as two modules (a symlink to it): the edit in one was never checked in the other
   mkdir -p "$w/twice/src"

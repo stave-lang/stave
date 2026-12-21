@@ -342,11 +342,15 @@ Outputs and statuses of the code-generating commands:
   checked again after each round, and its errors (code, file, span, the spans moved by the
   round's edits, and the stage that reports each) must be among those before it, unless they come
   from a stage after the earliest error of the check before the round (that stage skipped the
-  bodies with errors): a round that adds one from that stage or an earlier one (any stage, after
-  a check without errors) is an internal error that names the new errors; those from a later
-  stage are uncovered, not made. `--class CODES` (comma-separated registered codes, each with an
-  exact fix; another is a usage error) applies only the fixes of those codes; a suggestion code in it turns its
-  suggestions on. The rounds stop at a check with no fix left to apply; one still left after 8
+  bodies with errors), or from the parse or later and start in text that check's parser did not
+  read (after the token an item's syntax error stopped it at, to the item's end; an item it did
+  not parse after its first token): a round that adds another one (any stage, after a check
+  without errors) is an internal error that names the new errors; the others are uncovered, not
+  made. `--class CODES` (comma-separated registered codes, each with an exact fix; another is a
+  usage error) applies only the fixes of those codes; a suggestion code in it turns its
+  suggestions on. When the last check has errors and fixes of warnings or suggestions (of those
+  codes) wait for a check without them, stderr says so (human): `stave: not applied while the
+  program has errors: E1411 (2 fixes), ...`. The rounds stop at a check with no fix left to apply; one still left after 8
   rounds is an internal error (a fix that does not remove its diagnostic). Then each changed
   file whose text was in the `stave fmt` layout before is formatted again (another keeps its
   layout and line endings), and the program is checked once more if that changed a file (unless
