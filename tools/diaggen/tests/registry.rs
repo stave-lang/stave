@@ -298,6 +298,7 @@ fn exact_fixes_of_the_registry() {
             ("E0907", ""),
             ("E1411", ""),
             ("E1508", ""),
+            ("E1508", "fn-ret"),
         ],
         "an exact fix is applied unreviewed by `stave fix`: extend this list on purpose"
     );
@@ -424,6 +425,8 @@ fn suggestions_state_their_edits_and_what_they_keep() {
     assert!(run_md(&bad).is_err_and(|e| e.contains("preserves \"most\" is not")));
     let wrong_area = sug("").replace("\"suggest\"", "\"effects\"");
     assert!(run_md(&wrong_area).is_err_and(|e| e.contains("the code's range is \"suggest\"")));
+    let warned = sug(&format!("fix = {{ description = \"d\", preserves = \"all\", {edits} }}")).replace("\"suggestion\"", "\"warning\"");
+    assert!(run_md(&warned).is_err_and(|e| e.contains("a suggestion is exactly area \"suggest\"")));
 }
 
 #[test]

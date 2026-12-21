@@ -445,6 +445,9 @@ fn check_entry(raw: RawEntry, errs: &mut Vec<String>) -> Option<Entry> {
         Some((_, want)) if *want != area => c.err(format!("area {area:?}, the code's range is {want:?}")),
         Some(_) => {}
     }
+    if (severity == Severity::Suggestion) != (area == "suggest") {
+        c.err(format!("severity {}, area {area:?}: a suggestion is exactly area \"suggest\"", severity.as_str()));
+    }
     let located = raw.located.unwrap_or(true);
     let declared = raw.holes.clone().unwrap_or_default();
     for (name, kind) in &declared {
