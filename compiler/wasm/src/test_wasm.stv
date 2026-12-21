@@ -40,11 +40,91 @@ fn has_bytes(hay: &[u8], needle: &[u8]) -> bool {
     return false;
 }
 
-fn has_fd(hay: &[u8], sub: u32) -> bool {
-    let mut needle = vec.Vec::<u8>.new();
-    needle.push(isel.OP_PREFIX_FD);
-    leb.push_u32(&mut needle, sub);
-    return has_bytes(hay, needle.as_slice());
+// Decodes instruction boundaries for code body `body_idx`, returning its `0xFD` sub-opcodes and
+// whether `OP_DROP` appeared.
+fn body_fd_ops(wasm: &[u8], body_idx: usize) -> (vec.Vec<u32>, bool) {
+    let (cs, ce) = code_section(wasm);
+    let mut cp = cs;
+    let n_bodies = read_uleb(wasm, &mut cp) as usize;
+    debug.assert(body_idx < n_bodies, "body index within code section");
+    let mut bend = cp;
+    for fi in 0..n_bodies {
+        let bsz = read_uleb(wasm, &mut cp) as usize;
+        bend = cp + bsz;
+        if fi == body_idx { break; }
+        cp = bend;
+    }
+    let n_decls = read_uleb(wasm, &mut cp) as usize;
+    for _ in 0..n_decls {
+        skip_leb(wasm, &mut cp);
+        cp = cp + 1;
+    }
+    let mut fds = vec.Vec::<u32>.new();
+    let mut saw_drop = false;
+    while cp < bend {
+        let op = wasm[cp];
+        cp = cp + 1;
+        if op == isel.OP_DROP {
+            saw_drop = true;
+        } else if op == isel.OP_BLOCK || op == isel.OP_LOOP || op == isel.OP_IF {
+            let bt = wasm[cp];
+            cp = cp + 1;
+            if (bt & 0x80) != 0 && bt != abi.VT_VOID && bt < 0x70 { skip_leb(wasm, &mut cp); }
+        } else if op == isel.OP_BR || op == isel.OP_BR_IF || op == isel.OP_CALL || op == isel.OP_GLOBAL_GET || op == isel.OP_GLOBAL_SET || op == isel.OP_MEM_SIZE || op == isel.OP_MEM_GROW {
+            skip_leb(wasm, &mut cp);
+        } else if op == isel.OP_LOCAL_GET || op == isel.OP_LOCAL_SET || op == isel.OP_LOCAL_TEE {
+            skip_leb(wasm, &mut cp);
+        } else if op == isel.OP_BR_TABLE {
+            let n = read_uleb(wasm, &mut cp) as usize;
+            for _ in 0..n + 1 { skip_leb(wasm, &mut cp); }
+        } else if op == isel.OP_CALL_INDIRECT {
+            skip_leb(wasm, &mut cp);
+            skip_leb(wasm, &mut cp);
+        } else if op >= isel.OP_I32_LOAD && op <= isel.OP_I32_STORE16 {
+            skip_leb(wasm, &mut cp);
+            skip_leb(wasm, &mut cp);
+        } else if op == isel.OP_I32_CONST || op == isel.OP_I64_CONST {
+            skip_leb(wasm, &mut cp);
+        } else if op == isel.OP_F32_CONST {
+            cp = cp + 4;
+        } else if op == isel.OP_F64_CONST {
+            cp = cp + 8;
+        } else if op == isel.OP_PREFIX_FC {
+            let sub = read_uleb(wasm, &mut cp);
+            if sub == isel.FC_MEMORY_COPY as u64 { cp = cp + 2; } else if sub == isel.FC_MEMORY_FILL as u64 { cp = cp + 1; }
+        } else if op == isel.OP_PREFIX_FD {
+            let sub = read_uleb(wasm, &mut cp) as% u32;
+            fds.push(sub);
+            if sub <= simd.FD_V128_STORE || sub == simd.FD_V128_LOAD32_ZERO || sub == simd.FD_V128_LOAD64_ZERO {
+                skip_leb(wasm, &mut cp);
+                skip_leb(wasm, &mut cp);
+            } else if sub >= simd.FD_V128_LOAD8_LANE && sub <= simd.FD_V128_STORE64_LANE {
+                skip_leb(wasm, &mut cp);
+                skip_leb(wasm, &mut cp);
+                cp = cp + 1;
+            } else if sub == simd.FD_V128_CONST || sub == simd.FD_I8X16_SHUFFLE {
+                cp = cp + 16;
+            } else if sub >= simd.FD_I8X16_EXTRACT_S && sub <= simd.FD_F64X2_REPLACE {
+                cp = cp + 1;
+            }
+        }
+    }
+    debug.assert(cp == bend, "exact decoded body end");
+    debug.assert(bend <= ce, "body within code section");
+    return (fds, saw_drop);
+}
+
+fn has_fd_sub(ops: &[u32], sub: u32) -> bool {
+    for i in 0..ops.len() {
+        if ops[i] == sub { return true; }
+    }
+    return false;
+}
+
+fn code_body_count(wasm: &[u8]) -> usize {
+    let (cs, _) = code_section(wasm);
+    let mut cp = cs;
+    return read_uleb(wasm, &mut cp) as usize;
 }
 
 fn ir_bytes(lines: &[&str]) -> vec.Vec<u8> {
@@ -1952,6 +2032,8 @@ test fn simd128_reduce_tree_and_wide_vectors_no_scratch() {
         "type t11 vec t5 2",
         "type t12 vec t0 8",
         "type t13 vec t2 32",
+        "type t14 vec t1 4",
+        "type t15 vec t5 4",
         "fn @0 app.red_f32(t6, t0) -> t0 {",
         "b0(%0: t6, %1: t0):",
         "  %2 = vec.reduce_add t0 %0",
@@ -1986,13 +2068,19 @@ test fn simd128_reduce_tree_and_wide_vectors_no_scratch() {
         "  %1 = vec.reduce_add t1 %0",
         "  ret %1",
         "}",
-        "fn @3 app.red_wide(t12, t13) -> t0 {",
-        "b0(%0: t12, %1: t13):",
-        "  %2 = vec.reduce_add t0 %0",
-        "  %3 = vec.reduce_add_wrap t2 %1",
-        "  %4 = cast t0 %3",
-        "  %5 = add t0 %2 %4",
-        "  ret %5",
+        "fn @3 app.red_wide(t12, t13, t14, t15) -> t0 {",
+        "b0(%0: t12, %1: t13, %2: t14, %3: t15):",
+        "  %4 = vec.reduce_add t0 %0",
+        "  %5 = vec.reduce_add_wrap t2 %1",
+        "  %6 = vec.reduce_add t1 %2",
+        "  %7 = vec.reduce_min t5 %3",
+        "  %8 = cast t0 %5",
+        "  %9 = cast.round t0 %6",
+        "  %10 = cast.round t0 %7",
+        "  %11 = add t0 %4 %8",
+        "  %12 = add t0 %9 %10",
+        "  %13 = add t0 %11 %12",
+        "  ret %13",
         "}",
         "fn @4 app.red_entry(t0, t1, t2, t3, t4, t5) -> t0 symbol \"red_entry\" {",
         "b0(%0: t0, %1: t1, %2: t2, %3: t3, %4: t4, %5: t5):",
@@ -2004,16 +2092,18 @@ test fn simd128_reduce_tree_and_wide_vectors_no_scratch() {
         "  %11 = vec.splat t11 %5",
         "  %12 = vec.splat t12 %0",
         "  %13 = vec.splat t13 %2",
-        "  %14 = call t0 @0 %6 %0",
-        "  %15 = call t5 @1 %8 %9 %10 %11",
-        "  %16 = call t1 @2 %7",
-        "  %17 = call t0 @3 %12 %13",
-        "  %18 = add t0 %14 %17",
-        "  %19 = cast t0 %16",
-        "  %20 = add t0 %18 %19",
-        "  %21 = cast t0 %15",
+        "  %14 = vec.splat t14 %1",
+        "  %15 = vec.splat t15 %5",
+        "  %16 = call t0 @0 %6 %0",
+        "  %17 = call t5 @1 %8 %9 %10 %11",
+        "  %18 = call t1 @2 %7",
+        "  %19 = call t0 @3 %12 %13 %14 %15",
+        "  %20 = add t0 %16 %19",
+        "  %21 = cast.round t0 %18",
         "  %22 = add t0 %20 %21",
-        "  ret %22",
+        "  %23 = cast.round t0 %17",
+        "  %24 = add t0 %22 %23",
+        "  ret %24",
         "}",
     ];
     let src = ir_bytes(&lines);
@@ -2029,18 +2119,29 @@ test fn simd128_reduce_tree_and_wide_vectors_no_scratch() {
     let w = emit_ir_target(&lines, false, 8);
     assert_valid_local_indices(w.as_slice());
     assert_v128_store_values_are_v128(w.as_slice());
-    let (cs, ce) = code_section(w.as_slice());
-    let cd = &w.as_slice()[cs..ce];
-    debug.assert(has_fd(cd, simd.FD_I8X16_SHUFFLE), "reduce tree uses i8x16.shuffle");
-    debug.assert(has_fd(cd, simd.FD_F32X4_ADD), "f32x4 reduce uses f32x4.add");
-    debug.assert(has_fd(cd, simd.FD_I16X8_EXTADD_PAIRWISE_I8X16_U), "u8x16 reduce_add_wrap uses extadd_pairwise");
-    debug.assert(has_fd(cd, simd.FD_I32X4_EXTADD_PAIRWISE_I16X8_U), "u16x8 reduce_add_wrap uses extadd_pairwise");
-    debug.assert(has_fd(cd, simd.FD_I64X2_EXTRACT), "u64x2 reduce uses i64x2.extract_lane");
+    let (fd0, _) = body_fd_ops(w.as_slice(), 0);
+    let (fd1, _) = body_fd_ops(w.as_slice(), 1);
+    let (fd2, _) = body_fd_ops(w.as_slice(), 2);
+    let (fd3, _) = body_fd_ops(w.as_slice(), 3);
+    debug.assert(has_fd_sub(fd0.as_slice(), simd.FD_I8X16_SHUFFLE), "red_f32 uses i8x16.shuffle");
+    debug.assert(has_fd_sub(fd0.as_slice(), simd.FD_F32X4_ADD), "red_f32 uses f32x4.add");
+    debug.assert(has_fd_sub(fd1.as_slice(), simd.FD_I16X8_EXTADD_PAIRWISE_I8X16_U), "u8x16 reduce_add_wrap uses extadd_pairwise");
+    debug.assert(has_fd_sub(fd1.as_slice(), simd.FD_I32X4_EXTADD_PAIRWISE_I16X8_U), "u16x8 reduce_add_wrap uses extadd_pairwise");
+    debug.assert(has_fd_sub(fd1.as_slice(), simd.FD_I64X2_EXTRACT), "u64x2 reduce uses i64x2.extract_lane");
+    debug.assert(has_fd_sub(fd2.as_slice(), simd.FD_F64X2_EXTRACT), "f64x2 reduce uses f64x2.extract_lane");
+    debug.assert(has_fd_sub(fd3.as_slice(), simd.FD_F32X4_ADD), "f32x8 reduce folds 16B halves with f32x4.add");
+    debug.assert(has_fd_sub(fd3.as_slice(), simd.FD_I8X16_ADD), "u8x32 reduce_add_wrap folds 16B halves with i8x16.add");
+    debug.assert(has_fd_sub(fd3.as_slice(), simd.FD_I16X8_EXTADD_PAIRWISE_I8X16_U), "u8x32 reduce_add_wrap finishes via extadd_pairwise");
+    debug.assert(has_fd_sub(fd3.as_slice(), simd.FD_F64X2_ADD) && has_fd_sub(fd3.as_slice(), simd.FD_F64X2_EXTRACT), "f64x4 reduce folds halves then extracts");
+    debug.assert(has_fd_sub(fd3.as_slice(), simd.FD_I64X2_LT_S) && has_fd_sub(fd3.as_slice(), simd.FD_V128_BITSELECT) && has_fd_sub(fd3.as_slice(), simd.FD_I64X2_EXTRACT), "u64x4 reduce_min folds unsigned halves then extracts");
 
     let w0 = emit_ir_target(&lines, false, 7);
     assert_valid_local_indices(w0.as_slice());
-    let (cs0, ce0) = code_section(w0.as_slice());
-    debug.assert(!has_bytes(&w0.as_slice()[cs0..ce0], &[isel.OP_PREFIX_FD]), "plain wasm32 reduce emits zero 0xFD");
+    let nb0 = code_body_count(w0.as_slice());
+    for fi in 0..nb0 {
+        let (fds0, _) = body_fd_ops(w0.as_slice(), fi);
+        debug.assert(fds0.len() == 0, "plain wasm32 reduce emits zero 0xFD");
+    }
 }
 
 test fn simd128_extmul_popcnt_rot_checked_and_mulhi_divconst_sat() {
@@ -2066,11 +2167,11 @@ test fn simd128_extmul_popcnt_rot_checked_and_mulhi_divconst_sat() {
         "shape t15 enum | | t11",
         "fn @0 app.widen_extmul(t1) -> t3 {",
         "b0(%0: t1):",
-        "  %1 = vec.widen_lo t3 %0",
+        "  %1 = vec.widen_hi t3 %0",
         "  %2 = vec.splat t3 22553",
-        "  %3 = vec.mul.wrap t3 %1 %2",
-        "  %4 = vec.widen_hi t3 %0",
-        "  %5 = vec.mul.wrap t3 %2 %4",
+        "  %3 = vec.mul.wrap t3 %2 %1",
+        "  %4 = vec.widen_lo t3 %0",
+        "  %5 = vec.mul.wrap t3 %4 %2",
         "  %6 = vec.add.wrap t3 %3 %5",
         "  ret %6",
         "}",
@@ -2118,18 +2219,19 @@ test fn simd128_extmul_popcnt_rot_checked_and_mulhi_divconst_sat() {
         "  %17 = vec.div_const t1 %11 -7",
         "  %18 = vec.div_const t3 %13 -1",
         "  %19 = vec.div_const t11 %15 10",
-        "  %20 = vec.div_lanes t9 %3 %3",
-        "  %21 = vec.bitcast t3 %16",
-        "  %22 = vec.bitcast t3 %17",
-        "  %23 = vec.bitcast t3 %19",
-        "  %24 = vec.bitcast t3 %20",
-        "  %25 = vec.bitcast t3 %14",
-        "  %26 = vec.xor t3 %18 %21",
-        "  %27 = vec.xor t3 %26 %22",
+        "  %20 = vec.add.sat t9 %3 %3",
+        "  %21 = vec.div_lanes t9 %20 %3",
+        "  %22 = vec.bitcast t3 %16",
+        "  %23 = vec.bitcast t3 %17",
+        "  %24 = vec.bitcast t3 %19",
+        "  %25 = vec.bitcast t3 %21",
+        "  %26 = vec.bitcast t3 %14",
+        "  %27 = vec.xor t3 %18 %22",
         "  %28 = vec.xor t3 %27 %23",
         "  %29 = vec.xor t3 %28 %24",
         "  %30 = vec.xor t3 %29 %25",
-        "  ret %30",
+        "  %31 = vec.xor t3 %30 %26",
+        "  ret %31",
         "}",
         "fn @6 app.w1_entry(t0, t2, t4, t6, t8, t10, t12) -> t2 symbol \"w1_entry\" {",
         "b0(%0: t0, %1: t2, %2: t4, %3: t6, %4: t8, %5: t10, %6: t12):",
@@ -2163,27 +2265,35 @@ test fn simd128_extmul_popcnt_rot_checked_and_mulhi_divconst_sat() {
     let w = emit_ir_target(&lines, false, 8);
     assert_valid_local_indices(w.as_slice());
     assert_v128_store_values_are_v128(w.as_slice());
-    let (cs, ce) = code_section(w.as_slice());
-    let cd = &w.as_slice()[cs..ce];
-    debug.assert(has_fd(cd, simd.FD_I32X4_EXTMUL_LOW_I16X8_S), "widen_lo *% const uses extmul_low_i16x8_s");
-    debug.assert(has_fd(cd, simd.FD_I32X4_EXTMUL_HIGH_I16X8_S), "widen_hi *% const uses extmul_high_i16x8_s");
-    debug.assert(has_fd(cd, simd.FD_I16X8_EXTMUL_LOW_I8X16_U), "u8x16 mul_hi/mul_sat uses extmul_low_i8x16_u");
-    debug.assert(has_fd(cd, simd.FD_I64X2_EXTMUL_LOW_I32X4_S), "i32x4 mul_hi/mul_sat uses extmul_low_i32x4_s");
-    debug.assert(has_fd(cd, simd.FD_I8X16_POPCNT), "popcount uses i8x16.popcnt");
-    debug.assert(has_fd(cd, simd.FD_I16X8_EXTADD_PAIRWISE_I8X16_U), "popcount uses extadd_pairwise_i8x16_u");
-    debug.assert(has_fd(cd, simd.FD_I32X4_EXTADD_PAIRWISE_I16X8_U), "popcount uses extadd_pairwise_i16x8_u");
-    debug.assert(has_fd(cd, simd.FD_I32X4_BITMASK), "signed checked_add uses i32x4.bitmask");
-    debug.assert(has_fd(cd, simd.FD_I32X4_EQ), "div_const(-1) checks MIN via i32x4.eq");
-    debug.assert(has_fd(cd, simd.FD_V128_ANY_TRUE), "unsigned checked_sub and div_const(-1) use v128.any_true");
-    debug.assert(has_fd(cd, simd.FD_I64X2_LT_S), "u64x2 checked_sub/sat uses i64x2.lt_s");
-    debug.assert(has_fd(cd, simd.FD_I32X4_SHL) && has_fd(cd, simd.FD_I32X4_SHR_U) && has_fd(cd, simd.FD_V128_OR), "const rotl/rotr uses shl/shr_u/or");
-    debug.assert(has_fd(cd, simd.FD_I16X8_MIN_U) && has_fd(cd, simd.FD_I8X16_NARROW_I16X8_U), "u8x16 mul_sat clamps with min_u before narrow_u");
-    debug.assert(has_fd(cd, simd.FD_V128_BITSELECT), "sat add/sub 32/64 uses bitselect");
-    debug.assert(has_fd(cd, simd.FD_I32X4_LT_U) || has_fd(cd, simd.FD_I64X2_LT_S), "unsigned sat uses compare");
-    debug.assert(has_fd(cd, simd.FD_I8X16_SHUFFLE), "mul_hi / i32 mul_sat uses i8x16.shuffle");
+    let (fd0, drop0) = body_fd_ops(w.as_slice(), 0);
+    let (fd1, _) = body_fd_ops(w.as_slice(), 1);
+    let (fd2, _) = body_fd_ops(w.as_slice(), 2);
+    let (fd3, _) = body_fd_ops(w.as_slice(), 3);
+    let (fd4, _) = body_fd_ops(w.as_slice(), 4);
+    let (fd5, _) = body_fd_ops(w.as_slice(), 5);
+    debug.assert(has_fd_sub(fd0.as_slice(), simd.FD_I32X4_EXTMUL_HIGH_I16X8_S), "widen_hi *% const uses extmul_high_i16x8_s");
+    debug.assert(has_fd_sub(fd0.as_slice(), simd.FD_I32X4_EXTMUL_LOW_I16X8_S), "widen_lo *% const uses extmul_low_i16x8_s");
+    debug.assert(drop0, "side == 1 handed const splat drops handed stack_val");
+    debug.assert(has_fd_sub(fd1.as_slice(), simd.FD_I8X16_POPCNT), "popcount uses i8x16.popcnt");
+    debug.assert(has_fd_sub(fd1.as_slice(), simd.FD_I16X8_EXTADD_PAIRWISE_I8X16_U), "popcount uses extadd_pairwise_i8x16_u");
+    debug.assert(has_fd_sub(fd1.as_slice(), simd.FD_I32X4_EXTADD_PAIRWISE_I16X8_U), "popcount uses extadd_pairwise_i16x8_u");
+    debug.assert(has_fd_sub(fd1.as_slice(), simd.FD_I64X2_SHR_U) && has_fd_sub(fd1.as_slice(), simd.FD_I64X2_ADD), "u64x2 popcount folds 32-bit counts");
+    debug.assert(has_fd_sub(fd2.as_slice(), simd.FD_I32X4_BITMASK), "signed checked_add uses i32x4.bitmask");
+    debug.assert(has_fd_sub(fd3.as_slice(), simd.FD_I64X2_LT_S) && has_fd_sub(fd3.as_slice(), simd.FD_V128_ANY_TRUE), "u64x2 checked_sub uses i64x2.lt_s and any_true");
+    debug.assert(has_fd_sub(fd4.as_slice(), simd.FD_I32X4_SHL) && has_fd_sub(fd4.as_slice(), simd.FD_I32X4_SHR_U) && has_fd_sub(fd4.as_slice(), simd.FD_V128_OR), "const rotl/rotr uses shl/shr_u/or");
+    debug.assert(has_fd_sub(fd5.as_slice(), simd.FD_I16X8_EXTMUL_LOW_I8X16_U), "u8x16 mul_hi/mul_sat uses extmul_low_i8x16_u");
+    debug.assert(has_fd_sub(fd5.as_slice(), simd.FD_I64X2_EXTMUL_LOW_I32X4_S), "i32x4 mul_hi/mul_sat uses extmul_low_i32x4_s");
+    debug.assert(has_fd_sub(fd5.as_slice(), simd.FD_I32X4_EQ) && has_fd_sub(fd5.as_slice(), simd.FD_V128_ANY_TRUE), "div_const(-1) checks MIN via i32x4.eq and any_true");
+    debug.assert(has_fd_sub(fd5.as_slice(), simd.FD_I16X8_MIN_U) && has_fd_sub(fd5.as_slice(), simd.FD_I8X16_NARROW_I16X8_U), "u8x16 mul_sat clamps with min_u before narrow_u");
+    debug.assert(has_fd_sub(fd5.as_slice(), simd.FD_V128_BITSELECT), "sat add/sub 32/64 uses bitselect");
+    debug.assert(has_fd_sub(fd5.as_slice(), simd.FD_I32X4_LT_U) && has_fd_sub(fd5.as_slice(), simd.FD_I64X2_LT_S), "u32x4 and u64x2 sat add use unsigned/sign-flipped compares");
+    debug.assert(has_fd_sub(fd5.as_slice(), simd.FD_I8X16_SHUFFLE), "mul_hi / i32 mul_sat uses i8x16.shuffle");
 
     let w0 = emit_ir_target(&lines, false, 7);
     assert_valid_local_indices(w0.as_slice());
-    let (cs0, ce0) = code_section(w0.as_slice());
-    debug.assert(!has_bytes(&w0.as_slice()[cs0..ce0], &[isel.OP_PREFIX_FD]), "plain wasm32 w1 ops emit zero 0xFD");
+    let nb0 = code_body_count(w0.as_slice());
+    for fi in 0..nb0 {
+        let (fds0, _) = body_fd_ops(w0.as_slice(), fi);
+        debug.assert(fds0.len() == 0, "plain wasm32 w1 ops emit zero 0xFD");
+    }
 }
