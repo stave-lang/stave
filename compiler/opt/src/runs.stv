@@ -1,0 +1,237 @@
+// Runs of consecutive fns for the passes that work on bodies on `thread.par_for_mut`, and the
+// copies of bodies between modules those passes need.
+//
+// A run reads the shared input module only and writes a module of its own whose fn k is fn
+// lo + k of the input: its own bodies, in its own body columns. The runs are then merged back in
+// fn order. A body is the same rows whichever module holds it: values, blocks, and constant
+// rows are local to their fn, and every other operand id names something of the shared module,
+// so the merged module is the one a single run makes, and `canon` makes it the same text.
+import ir.baudit;
+import ir.model;
+import prims.col;
+import std.idx;
+import std.thread;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+// The `wbase` of `copy_body` that moves no wide-int row.
+pub const NO_REMAP: u64 = 0xffff_ffff_ffff_ffff;
+
+// The runs a pass over every body of m splits it into: one for a module of fewer than
+// `baudit.MIN_PAR_FNS` fns, else `baudit.RUNS_PER_WORKER` per worker.
+pub fn count(m: &model.Module) -> usize {
+    if m.fns() < baudit.MIN_PAR_FNS { return 1; }
+    return thread.workers() * baudit.RUNS_PER_WORKER;
+}
+
+// The bounds of about n runs of consecutive items with about equal sums of `w[i] + 1`, as
+// `baudit.fn_runs`: run k is `cuts[k]..cuts[k + 1]`, the first cut is 0 and the last `w.len()`.
+pub fn cuts_by(w: &[u32], n: usize) -> vec.Vec<usize> {
+    let ni = w.len();
+    let want = if n == 0 then 1 else n;
+    let mut total: usize = ni;
+    for i in 0..ni {
+        total = total + w[i] as usize;
+    }
+    let mut cuts = vec.Vec::<usize>.with_capacity(want + 1);
+    cuts.push(0);
+    let mut acc: usize = 0;
+    let mut k: usize = 1;
+    for i in 0..ni {
+        acc = acc + w[i] as usize + 1;
+        if i + 1 < ni && acc * want >= total * k {
+            cuts.push(i + 1);
+            k = k + 1;
+        }
+    }
+    cuts.push(ni);
+    return cuts;
+}
+
+// A module that holds nothing but n fns without rows: their segment columns, all empty.
+pub fn with_fns(n: usize) -> model.Module {
+    let mut o = model.Module.new();
+    o.fn_blk_lo = col.filled(n, 0u32);
+    o.fn_blk_n = col.filled(n, 0u32);
+    o.fn_val_lo = col.filled(n, 0u32);
+    o.fn_val_n = col.filled(n, 0u32);
+    o.fn_const_lo = col.filled(n, 0u32);
+    o.fn_const_n = col.filled(n, 0u32);
+    return o;
+}
+
+// The row counts of the body columns of a module: where the next body copied into it starts.
+pub struct Mark {
+    blk: usize,
+    val: usize,
+    cst: usize,
+    ins: usize,
+    opnd: usize,
+    tgt: usize,
+}
+
+pub fn mark(m: &model.Module) -> Mark {
+    return Mark.{ blk: m.blk_tkind.len(), val: m.val_ty.len(), cst: m.const_kind.len(), ins: m.ins_op.len(), opnd: m.opnd_kind.len(), tgt: m.tgt_blk.len() };
+}
+
+// Drops every body row of m from `at` on and empties the segments of fn f. Only for the body of f
+// copied in at `at` (`copy_body`) and the rows its edits appended since: no other fn's segment
+// reaches past `at`.
+pub fn drop_from(m: &mut model.Module, f: usize, at: &Mark) {
+    m.fn_blk_lo.as_mut_slice()[f] = 0;
+    m.fn_blk_n.as_mut_slice()[f] = 0;
+    m.fn_val_lo.as_mut_slice()[f] = 0;
+    m.fn_val_n.as_mut_slice()[f] = 0;
+    m.fn_const_lo.as_mut_slice()[f] = 0;
+    m.fn_const_n.as_mut_slice()[f] = 0;
+    m.blk_val_lo.truncate(at.blk);
+    m.blk_param_n.truncate(at.blk);
+    m.blk_ins_lo.truncate(at.blk);
+    m.blk_ins_n.truncate(at.blk);
+    m.blk_tkind.truncate(at.blk);
+    m.blk_topnd.truncate(at.blk);
+    m.blk_tgt_lo.truncate(at.blk);
+    m.blk_tgt_n.truncate(at.blk);
+    m.val_ty.truncate(at.val);
+    m.const_kind.truncate(at.cst);
+    m.const_bits.truncate(at.cst);
+    m.ins_op.truncate(at.ins);
+    m.ins_intr.truncate(at.ins);
+    m.ins_ty.truncate(at.ins);
+    m.ins_res.truncate(at.ins);
+    m.ins_opnd_lo.truncate(at.ins);
+    m.ins_opnd_n.truncate(at.ins);
+    m.ins_site.truncate(at.ins);
+    m.opnd_kind.truncate(at.opnd);
+    m.opnd_id.truncate(at.opnd);
+    m.tgt_blk.truncate(at.tgt);
+    m.tgt_opnd_lo.truncate(at.tgt);
+    m.tgt_opnd_n.truncate(at.tgt);
+    m.tgt_case.truncate(at.tgt);
+}
+
+// Appends the body of fn sf of src to the body columns of dst as the segments of dst's fn df:
+// per block its instructions with their operand rows, its terminator's operand row, then its
+// targets with theirs. An int constant whose wide-int row is wbase or above gets row
+// `wmap[row - wbase]`.
+pub fn copy_body(src: &model.Module, sf: usize, dst: &mut model.Module, df: usize, wbase: u64, wmap: &[u32]) {
+    let blo = src.fn_blk_lo.as_slice()[sf] as usize;
+    let nb = src.fn_blk_n.as_slice()[sf] as usize;
+    let vlo = src.fn_val_lo.as_slice()[sf] as usize;
+    let nv = src.fn_val_n.as_slice()[sf] as usize;
+    let clo = src.fn_const_lo.as_slice()[sf] as usize;
+    let nc = src.fn_const_n.as_slice()[sf] as usize;
+    let b0 = col.ids(dst.blk_tkind.len());
+    let v0 = col.ids(dst.val_ty.len());
+    let c0 = col.ids(dst.const_kind.len());
+    dst.fn_blk_lo.as_mut_slice()[df] = b0;
+    dst.fn_blk_n.as_mut_slice()[df] = col.ids(nb);
+    dst.fn_val_lo.as_mut_slice()[df] = v0;
+    dst.fn_val_n.as_mut_slice()[df] = col.ids(nv);
+    dst.fn_const_lo.as_mut_slice()[df] = c0;
+    dst.fn_const_n.as_mut_slice()[df] = col.ids(nc);
+    dst.val_ty.extend_from_slice(&src.val_ty.as_slice()[vlo..vlo + nv]);
+    for c in clo..clo + nc {
+        let k = src.const_kind.as_slice()[c];
+        let mut bits = src.const_bits.as_slice()[c];
+        if k == model.C_INT && bits >= wbase { bits = wmap[(bits - wbase) as usize] as u64; }
+        dst.const_kind.push(k);
+        dst.const_bits.push(bits);
+    }
+    for b in blo..blo + nb {
+        dst.blk_val_lo.push(src.blk_val_lo.as_slice()[b]);
+        dst.blk_param_n.push(src.blk_param_n.as_slice()[b]);
+        dst.blk_ins_lo.push(col.ids(dst.ins_op.len()));
+        let il = src.blk_ins_lo.as_slice()[b] as usize;
+        let inn = src.blk_ins_n.as_slice()[b];
+        dst.blk_ins_n.push(inn);
+        for i in il..il + inn as usize {
+            let on = src.ins_opnd_n.as_slice()[i];
+            let olo = copy_operands(src, src.ins_opnd_lo.as_slice()[i], on, dst);
+            dst.ins_op.push(src.ins_op.as_slice()[i]);
+            dst.ins_intr.push(src.ins_intr.as_slice()[i]);
+            dst.ins_ty.push(src.ins_ty.as_slice()[i]);
+            dst.ins_res.push(src.ins_res.as_slice()[i]);
+            dst.ins_opnd_lo.push(olo);
+            dst.ins_opnd_n.push(on);
+            dst.ins_site.push(src.ins_site.as_slice()[i]);
+        }
+        dst.blk_tkind.push(src.blk_tkind.as_slice()[b]);
+        let top = src.blk_topnd.as_slice()[b];
+        let t = if top == NONE then NONE else copy_operands(src, top, 1, dst);
+        dst.blk_topnd.push(t);
+        dst.blk_tgt_lo.push(col.ids(dst.tgt_blk.len()));
+        let tl = src.blk_tgt_lo.as_slice()[b] as usize;
+        let tn = src.blk_tgt_n.as_slice()[b];
+        dst.blk_tgt_n.push(tn);
+        for g in tl..tl + tn as usize {
+            let an = src.tgt_opnd_n.as_slice()[g];
+            let olo = copy_operands(src, src.tgt_opnd_lo.as_slice()[g], an, dst);
+            dst.tgt_blk.push(src.tgt_blk.as_slice()[g]);
+            dst.tgt_opnd_lo.push(olo);
+            dst.tgt_opnd_n.push(an);
+            dst.tgt_case.push(src.tgt_case.as_slice()[g]);
+        }
+    }
+}
+
+// Appends operand rows lo..lo + n of src to dst; returns where they start.
+fn copy_operands(src: &model.Module, lo: u32, n: u32, dst: &mut model.Module) -> u32 {
+    let at = col.ids(dst.opnd_kind.len());
+    let a = lo as usize;
+    dst.opnd_kind.extend_from_slice(&src.opnd_kind.as_slice()[a..a + n as usize]);
+    dst.opnd_id.extend_from_slice(&src.opnd_id.as_slice()[a..a + n as usize]);
+    return at;
+}
+
+// Appends every fn and every body row of src to dst, src's rows after dst's. Every row of src
+// belongs to one of its fns' segments (no row is left over from an edit), so the rows that
+// index other rows move by the counts dst held before.
+pub fn append(dst: &mut model.Module, src: &model.Module) {
+    let b0 = col.ids(dst.blk_tkind.len());
+    let v0 = col.ids(dst.val_ty.len());
+    let c0 = col.ids(dst.const_kind.len());
+    let i0 = col.ids(dst.ins_op.len());
+    let o0 = col.ids(dst.opnd_kind.len());
+    let t0 = col.ids(dst.tgt_blk.len());
+    shifted(&mut dst.fn_blk_lo, src.fn_blk_lo.as_slice(), b0);
+    dst.fn_blk_n.extend_from_slice(src.fn_blk_n.as_slice());
+    shifted(&mut dst.fn_val_lo, src.fn_val_lo.as_slice(), v0);
+    dst.fn_val_n.extend_from_slice(src.fn_val_n.as_slice());
+    shifted(&mut dst.fn_const_lo, src.fn_const_lo.as_slice(), c0);
+    dst.fn_const_n.extend_from_slice(src.fn_const_n.as_slice());
+    dst.blk_val_lo.extend_from_slice(src.blk_val_lo.as_slice());
+    dst.blk_param_n.extend_from_slice(src.blk_param_n.as_slice());
+    shifted(&mut dst.blk_ins_lo, src.blk_ins_lo.as_slice(), i0);
+    dst.blk_ins_n.extend_from_slice(src.blk_ins_n.as_slice());
+    dst.blk_tkind.extend_from_slice(src.blk_tkind.as_slice());
+    shifted(&mut dst.blk_topnd, src.blk_topnd.as_slice(), o0);
+    shifted(&mut dst.blk_tgt_lo, src.blk_tgt_lo.as_slice(), t0);
+    dst.blk_tgt_n.extend_from_slice(src.blk_tgt_n.as_slice());
+    dst.val_ty.extend_from_slice(src.val_ty.as_slice());
+    dst.ins_op.extend_from_slice(src.ins_op.as_slice());
+    dst.ins_intr.extend_from_slice(src.ins_intr.as_slice());
+    dst.ins_ty.extend_from_slice(src.ins_ty.as_slice());
+    dst.ins_res.extend_from_slice(src.ins_res.as_slice());
+    shifted(&mut dst.ins_opnd_lo, src.ins_opnd_lo.as_slice(), o0);
+    dst.ins_opnd_n.extend_from_slice(src.ins_opnd_n.as_slice());
+    dst.ins_site.extend_from_slice(src.ins_site.as_slice());
+    dst.opnd_kind.extend_from_slice(src.opnd_kind.as_slice());
+    dst.opnd_id.extend_from_slice(src.opnd_id.as_slice());
+    dst.tgt_blk.extend_from_slice(src.tgt_blk.as_slice());
+    shifted(&mut dst.tgt_opnd_lo, src.tgt_opnd_lo.as_slice(), o0);
+    dst.tgt_opnd_n.extend_from_slice(src.tgt_opnd_n.as_slice());
+    dst.tgt_case.extend_from_slice(src.tgt_case.as_slice());
+    dst.const_kind.extend_from_slice(src.const_kind.as_slice());
+    dst.const_bits.extend_from_slice(src.const_bits.as_slice());
+}
+
+// Appends xs to v, each moved by d; NONE stays NONE.
+fn shifted(v: &mut vec.Vec<u32>, xs: &[u32], d: u32) {
+    v.reserve(xs.len());
+    for k in 0..xs.len() {
+        let x = xs[k];
+        v.push(if x == NONE then NONE else x + d);
+    }
+}

@@ -5,18 +5,10 @@ import std.vec;
 
 static IOTA4: [u32; 4] = [0, 1, 2, 3];
 
-// A column of n copies of x, appended a block at a time (a call per element costs more than the
-// copy).
+// A column of n copies of x: one allocation of n, filled in place by `vec.Vec.filled` (a few
+// typed writes, then doubling copies of the filled prefix), with no block of copies on the stack.
 pub fn filled<T: Copy>(n: usize, x: T) -> vec.Vec<T> {
-    let mut v = vec.Vec::<T>.with_capacity(n);
-    let blk = [x; 64];
-    let mut k = n;
-    while k >= 64 {
-        v.extend_from_slice(&blk);
-        k = k - 64;
-    }
-    v.extend_from_slice(&blk[0..k]);
-    return v;
+    return vec.Vec::<T>.filled(n, x);
 }
 
 // The ids 0..n in order.

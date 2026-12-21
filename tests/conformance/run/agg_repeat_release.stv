@@ -1,0 +1,112 @@
+//~ ARGS --release
+//~ STDOUT agg_repeat_release.stdout
+// Repeat arrays of many lengths, elements of 1 to 16 bytes: all zero (one fill), one constant
+// (a vector pattern), and a run-time value, each built in a local, one element then changed at
+// a run-time index. Every element reads back as written one by one.
+import std.io;
+
+struct P {
+    pub a: u64,
+    pub b: u64,
+}
+
+impl Copy for P {}
+
+fn rep8<const N: usize>(x: u8, k: usize) -> u64 {
+    let mut a: [u8; N] = [0u8; N];
+    let b: [u8; N] = [7u8; N];
+    let c: [u8; N] = [x; N];
+    let n = a.len();
+    a[k % n] = x;
+    let mut s: u64 = 0;
+    for i in 0..n {
+        s = s + (a[i] as u64) + (b[i] as u64) * 100 + (c[i] as u64) * 10000;
+    }
+    return s;
+}
+
+fn rep16<const N: usize>(x: u16, k: usize) -> u64 {
+    let mut a: [u16; N] = [0u16; N];
+    let b: [u16; N] = [700u16; N];
+    let c: [u16; N] = [x; N];
+    let n = a.len();
+    a[k % n] = x;
+    let mut s: u64 = 0;
+    for i in 0..n {
+        s = s + (a[i] as u64) + (b[i] as u64) * 100 + (c[i] as u64) * 10000;
+    }
+    return s;
+}
+
+fn rep32<const N: usize>(x: u32, k: usize) -> u64 {
+    let mut a: [u32; N] = [0u32; N];
+    let b: [u32; N] = [100000u32; N];
+    let c: [u32; N] = [x; N];
+    let n = a.len();
+    a[k % n] = x;
+    let mut s: u64 = 0;
+    for i in 0..n {
+        s = s + (a[i] as u64) + (b[i] as u64) * 100 + (c[i] as u64) * 10000;
+    }
+    return s;
+}
+
+fn rep64<const N: usize>(x: u64, k: usize) -> u64 {
+    let mut a: [u64; N] = [0u64; N];
+    let b: [u64; N] = [3u64; N];
+    let c: [u64; N] = [x; N];
+    let n = a.len();
+    a[k % n] = x;
+    let mut s: u64 = 0;
+    for i in 0..n {
+        s = s + a[i] + b[i] * 100 + c[i] * 10000;
+    }
+    return s;
+}
+
+fn repp<const N: usize>(x: P, k: usize) -> u64 {
+    let mut a: [P; N] = [P.{ a: 0, b: 0 }; N];
+    let b: [P; N] = [P.{ a: 1, b: 2 }; N];
+    let c: [P; N] = [x; N];
+    let n = a.len();
+    a[k % n] = x;
+    let mut s: u64 = 0;
+    for i in 0..n {
+        s = s + a[i].a + a[i].b + (b[i].a + b[i].b) * 100 + (c[i].a + c[i].b) * 10000;
+    }
+    return s;
+}
+
+fn all8(x: u8, k: usize) -> u64 {
+    return rep8::<1>(x, k) + rep8::<2>(x, k) + rep8::<3>(x, k) + rep8::<4>(x, k) + rep8::<5>(x, k) + rep8::<7>(x, k) + rep8::<8>(x, k) + rep8::<9>(x, k) + rep8::<12>(x, k) + rep8::<15>(x, k) + rep8::<16>(x, k) + rep8::<17>(x, k) + rep8::<20>(x, k);
+}
+
+fn all16(x: u16, k: usize) -> u64 {
+    return rep16::<1>(x, k) + rep16::<2>(x, k) + rep16::<3>(x, k) + rep16::<4>(x, k) + rep16::<5>(x, k) + rep16::<7>(x, k) + rep16::<8>(x, k) + rep16::<9>(x, k) + rep16::<12>(x, k) + rep16::<15>(x, k) + rep16::<16>(x, k) + rep16::<17>(x, k) + rep16::<20>(x, k);
+}
+
+fn all32(x: u32, k: usize) -> u64 {
+    return rep32::<1>(x, k) + rep32::<2>(x, k) + rep32::<3>(x, k) + rep32::<4>(x, k) + rep32::<5>(x, k) + rep32::<7>(x, k) + rep32::<8>(x, k) + rep32::<9>(x, k) + rep32::<12>(x, k) + rep32::<15>(x, k) + rep32::<16>(x, k) + rep32::<17>(x, k) + rep32::<20>(x, k);
+}
+
+fn all64(x: u64, k: usize) -> u64 {
+    return rep64::<1>(x, k) + rep64::<2>(x, k) + rep64::<3>(x, k) + rep64::<4>(x, k) + rep64::<5>(x, k) + rep64::<7>(x, k) + rep64::<8>(x, k) + rep64::<9>(x, k) + rep64::<12>(x, k) + rep64::<15>(x, k) + rep64::<16>(x, k) + rep64::<17>(x, k) + rep64::<20>(x, k);
+}
+
+fn allp(x: P, k: usize) -> u64 {
+    return repp::<1>(x, k) + repp::<2>(x, k) + repp::<3>(x, k) + repp::<4>(x, k) + repp::<5>(x, k) + repp::<7>(x, k) + repp::<8>(x, k) + repp::<9>(x, k) + repp::<12>(x, k) + repp::<15>(x, k) + repp::<16>(x, k) + repp::<17>(x, k) + repp::<20>(x, k);
+}
+
+fn main() -> i32 {
+    let t8 = all8(3, 5);
+    let t16 = all16(300, 5);
+    let t32 = all32(70000, 5);
+    let t64 = all64(5000000000, 5);
+    let tp = allp(P.{ a: 4, b: 5 }, 5);
+    io.print(f"u8 {t8}\n");
+    io.print(f"u16 {t16}\n");
+    io.print(f"u32 {t32}\n");
+    io.print(f"u64 {t64}\n");
+    io.print(f"p {tp}\n");
+    return 0;
+}

@@ -23,7 +23,9 @@
 #   if_select       IF_SELECT: the most plain selects (not counting accumulates) of one C3b
 #                   conversion
 #   cheap           CHEAP: a callee without slots and of closed size at most call_saved + cheap
-#                   is inlined whatever the caller's budget
+#                   is inlined whatever the caller's budget; with call_saved 3, 3 takes a getter
+#                   that builds a slice from two fields (two `addr.field`, two `load`, a pointer
+#                   `cast`, `slice.make`: weight 6), as `Vec.as_slice`
 #
 # [term]: the weight of each terminator.
 #
@@ -50,7 +52,7 @@ rounds = 1
 if_arm = 3
 if_plain = 0
 if_select = 1
-cheap = 2
+cheap = 3
 
 [term]
 br = 0

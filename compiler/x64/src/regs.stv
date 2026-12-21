@@ -179,7 +179,9 @@ impl cg.Cg {
     }
 
     // Keeps the operand alive up to position `at` of the block being compiled (a later
-    // instruction reads it though it is not one of its operands).
+    // instruction reads it though it is not one of its operands). The instruction at `at` reads
+    // it into a locked register before any allocation that could take its hint, which may name
+    // the register the operand is in (`take_hint`).
     pub fn extend_use(&mut self, o: cg.Opnd, at: u32) {
         if o.kind != model.O_VALUE || (o.id as usize) >= self.last_use.len() { return; }
         let lu = self.last_use[o.id as usize];
@@ -302,7 +304,11 @@ impl cg.Cg {
         }
     }
 
-    // The hinted register as a temporary, when it is idle and of the wanted file.
+    // The hinted register as a temporary, when it is idle and of the wanted file. An owned
+    // register reads as idle, and `edge_hint` may name the one a value is in whose last read is
+    // the instruction being compiled. When a fold moved that read there (`extend_use`), the
+    // instruction makes it before any allocation that could take the hint: locked, the value's
+    // register is refused here.
     fn take_hint(&mut self, want: u8) -> Option<cg.R> {
         let mut h = cg.R.K(0);
         match self.hint {

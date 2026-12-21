@@ -1,9 +1,9 @@
 // Tests of the release plan on shapes the corpus lacks or holds rarely: an empty body, a loop
 // whose test rotates, a back edge into the entry, critical edges, more values than registers in
 // each class, a rare call in a loop, values across calls with every clobber set, loads read in
-// place, two back edges of one header around an inner loop, a call's own result, and how often a
-// loop's exit runs. Expected values follow the rules of `inplace`, `blocks`, and `regalloc` on the
-// same bodies and columns.
+// place, makes built in place, two back edges of one header around an inner loop, a call's own
+// result, and how often a loop's exit runs. Expected values follow the rules of `inplace`,
+// `blocks`, and `regalloc` on the same bodies and columns.
 import blocks;
 import inplace;
 import regalloc;
@@ -261,6 +261,15 @@ test fn a_header_passing_arguments_into_its_loop_is_not_rotated() {
     debug.assert(blocks.rotated_order(m, 5, bits("1111111").as_slice()).as_slice().eq(&[0u32, 2, 3, 4, 1, 5]), "a join with params in the body: rotated");
     // %1 is defined in the header and read in b2, b3, b5: without a register no rotation
     debug.assert(blocks.rotated_order(m, 5, bits("1011111").as_slice()).as_slice().eq(&[0u32, 1, 2, 3, 4, 5]), "kept");
+}
+
+test fn a_make_stored_next_or_returned_is_built_in_place() {
+    let lines = ["type t7 tuple t0 t0 t0", "type t8 ref mut t7", "fn @0 t.mk(t0) -> t7 {", "b0(%0: t0):", "  %1 = slot t8", "  %2 = make t7 %0 0 %0", "  store () %1 %2", "  %3 = make t7 1 1 1", "  %4 = add.wrap t0 %0 1", "  store () %1 %3", "  %5 = make t7 %4 %4 %4", "  store () %1 %5", "  store () %1 %5", "  %6 = make t7 %0 %0 %0", "  %7 = add.wrap t0 %4 1", "  store () %1 %3", "  ret %6", "}"];
+    let ld = loaded(&lines);
+    // stored by the next instruction, returned (with instructions before the `ret`); not: stored
+    // after another instruction, two uses
+    let got = inplace.in_place_makes(&ld.m, 0);
+    debug.assert(got.as_slice().eq(&[NONE, NONE, 1u32, NONE, NONE, NONE, inplace.MAKE_RET, NONE]), "the makes built in place");
 }
 
 test fn a_load_with_two_uses_or_called_is_no_in_place_load() {

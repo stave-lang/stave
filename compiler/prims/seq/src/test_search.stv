@@ -134,3 +134,18 @@ test fn pair_keys_sort_by_hi_then_lo() {
     debug.assert(search.lower_bound(&table, search.pair(1, 9)) == 2, "pair lookup");
     debug.assert(search.lower_bound(&table, search.pair(1, 3)) == 2, "pair between");
 }
+
+// Every prefix of a column with pairs of equal values, at every query from below the first to
+// above the last: each read position of the halving steps lies inside the prefix.
+test fn every_prefix_and_query() {
+    let mut xs = vec.Vec::<u16>.new();
+    for i in 0..40usize {
+        xs.push((2 * (i / 2) + 1) as% u16);
+    }
+    for n in 0..41usize {
+        let col = &xs.as_slice()[0..n];
+        for q in 0..42u16 {
+            check(col, q, "prefix and query");
+        }
+    }
+}

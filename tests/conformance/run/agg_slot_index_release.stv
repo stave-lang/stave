@@ -1,0 +1,37 @@
+//~ ARGS --release
+//~ STDOUT agg_slot_index_release.stdout
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Bounds at agg_slot_index_release.stv:24:"
+// Elements of a local array at run-time indices, read and written as one operand on the frame:
+// a masked index, a loop index, and an index past the end, which traps `Bounds` before the
+// store.
+import std.io;
+
+fn hist(xs: &[u32]) -> u64 {
+    let mut a: [u64; 16] = [0u64; 16];
+    for i in 0..xs.len() {
+        a[(xs[i] & 15u32) as usize] = a[(xs[i] & 15u32) as usize] + 1;
+    }
+    let mut s: u64 = 0;
+    for i in 0..16usize {
+        s = s + a[i] * (i as u64);
+    }
+    return s;
+}
+
+fn put(k: usize) -> u64 {
+    let mut a: [u64; 16] = [0u64; 16];
+    a[k] = 9;
+    return a[0] + a[15] + a[7];
+}
+
+fn main() -> i32 {
+    let xs: [u32; 6] = [1, 17, 2, 33, 15, 31];
+    let h = hist(&xs);
+    io.print(f"hist {h}\n");
+    let p = put(15);
+    io.print(f"put {p}\n");
+    let q = put(16);
+    io.print(f"late {q}\n");
+    return 0;
+}

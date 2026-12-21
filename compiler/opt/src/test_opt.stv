@@ -6,6 +6,7 @@ import clean;
 import decide;
 import expand;
 import facts;
+import runs;
 import ir.bytes;
 import ir.canon;
 import ir.cfg;
@@ -186,6 +187,26 @@ test fn size_and_the_budget_cut_follow_the_limits() {
     ls.cheap = 1;
     let none = ["round 1", "fn @0 size 5 closed 5 slots 0 level 0", "fn @1 size 9 closed 9 slots 0 level 1", "site @1 b0 0 @0 5 budget", "site @1 b0 1 @0 5 budget", "site @1 b0 2 @0 5 budget"];
     debug.assert(dumps(&lines, &ls, &none), "a caller above CAP grows by nothing but cheap copies");
+}
+
+// A body dropped from a run module takes every row it brought, and the body before it stays.
+test fn a_body_dropped_from_a_run_takes_only_its_rows() {
+    let lines = five_adds();
+    let ld = loaded(&lines);
+    let none = vec.Vec::<u32>.new();
+    let mut r = runs.with_fns(2);
+    runs.copy_body(&ld.m, 0, &mut r, 0, runs.NO_REMAP, none.as_slice());
+    let nb = r.blk_tkind.len();
+    let nv = r.val_ty.len();
+    let ni = r.ins_op.len();
+    let nx = r.opnd_kind.len();
+    let at = runs.mark(&r);
+    runs.copy_body(&ld.m, 1, &mut r, 1, runs.NO_REMAP, none.as_slice());
+    debug.assert(r.ins_op.len() > ni && r.fn_blk_n.as_slice()[1] == 1, "the body of fn 1 is copied in");
+    runs.drop_from(&mut r, 1, &at);
+    debug.assert(r.blk_tkind.len() == nb && r.blk_ins_lo.len() == nb && r.val_ty.len() == nv && r.ins_op.len() == ni && r.ins_site.len() == ni && r.opnd_kind.len() == nx && r.opnd_id.len() == nx, "its rows are gone");
+    debug.assert(r.fn_blk_n.as_slice()[1] == 0 && r.fn_val_n.as_slice()[1] == 0 && r.fn_const_n.as_slice()[1] == 0, "fn 1 has no rows");
+    debug.assert(r.fn_blk_n.as_slice()[0] == 1 && r.fn_val_n.as_slice()[0] == ld.m.fn_val_n.as_slice()[0] && r.blk_ins_n.as_slice()[0] == ld.m.blk_ins_n.as_slice()[ld.m.fn_blk_lo.as_slice()[0] as usize], "fn 0 is as copied");
 }
 
 // A callee of closed size 4 called once before a loop and once in it.
@@ -776,4 +797,79 @@ test fn a_callee_whose_proof_needs_its_own_call_is_not_inlined() {
     }
     debug.assert(at_v == facts.V_INLINE, "a copy of `at` reloads the length: inline");
     debug.assert(bad_v == facts.V_AUDIT, "a copy of `bad` has a store between the reads: audit");
+}
+
+// Six leaves (a fold to a value the text lacks), six callers of one leaf each (a fold per caller
+// to its own new value, one to a value the text has), and six bodies with repeated values; two
+// levels, so the runs of D, X, C*, and B split them several ways.
+fn par_text() -> vec.Vec<u8> {
+    let mut o = vec.Vec::<u8>.new();
+    bytes.push_str(&mut o, "stave.ir 4 \"x86_64-linux-v2\" release checked\ntype t0 int u 64\ntype t1 bool\n");
+    let mut k: u32 = 0;
+    while k < 6 {
+        bytes.push_str(&mut o, "fn @");
+        bytes.push_u32(&mut o, 3 * k);
+        bytes.push_str(&mut o, " m.leaf");
+        bytes.push_u32(&mut o, k);
+        bytes.push_str(&mut o, "(t0) -> t0 {\nb0(%0: t0):\n  %1 = add t0 40 2\n  %2 = add.wrap t0 %0 %1\n  ret %2\n}\n");
+        bytes.push_str(&mut o, "fn @");
+        bytes.push_u32(&mut o, 3 * k + 1);
+        bytes.push_str(&mut o, " m.top");
+        bytes.push_u32(&mut o, k);
+        bytes.push_str(&mut o, "(t0) -> t0 {\nb0(%0: t0):\n  %1 = call t0 @");
+        bytes.push_u32(&mut o, 3 * k);
+        bytes.push_str(&mut o, " %0\n  %2 = mul.wrap t0 %1 3\n  %3 = eq t1 %2 126\n  cbr %3 b1() b2()\nb1():\n  ret %2\nb2():\n  %4 = add t0 1000 ");
+        bytes.push_u32(&mut o, k);
+        bytes.push_str(&mut o, "\n  ret %4\n}\n");
+        bytes.push_str(&mut o, "fn @");
+        bytes.push_u32(&mut o, 3 * k + 2);
+        bytes.push_str(&mut o, " m.rep");
+        bytes.push_u32(&mut o, k);
+        bytes.push_str(&mut o, "(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  %2 = add.wrap t0 %0 1\n  %3 = add.wrap t0 %0 1\n  %4 = lt t1 %0 %1\n  cbr %4 b1(%2) b1(%3)\nb1(%5: t0):\n  %6 = add.wrap t0 %5 1\n  %7 = add.wrap t0 %5 1\n  %8 = lt t1 %6 %1\n  cbr %8 b1(%7) b2()\nb2():\n  ret %6\n}\n");
+        k = k + 1;
+    }
+    return o;
+}
+
+// The `inline` dump of par_text, then the module after X, the rounds of C*, the wide-int rows,
+// the module after C*, and the module after B, each phase run on the fns in about n runs.
+fn par_in_runs(n: usize) -> vec.Vec<u8> {
+    let mut ld = load.load(par_text().as_slice());
+    debug.assert(ld.ok(), "the module loads");
+    canon.canon(&mut ld.m);
+    let lim = decide.Limits.table();
+    let fx = facts.build(&ld.m);
+    let d = decide.decide_in(&ld.m, &fx, &lim, n, 1);
+    let mut t = vec.Vec::<u8>.new();
+    decide.dump(&ld.m, &fx, &d, 1, &mut t);
+    expand.run_in(&mut ld.m, &fx, &d, n);
+    canon.canon(&mut ld.m);
+    t.extend_from_slice(print.print(&ld.m).as_slice());
+    let r = clean.run_in(&mut ld.m, n);
+    bytes.push_u32(&mut t, r);
+    for w in 0..ld.m.wide.hi.len() {
+        t.push(32);
+        bytes.push_u64(&mut t, ld.m.wide.hi.as_slice()[w]);
+        t.push(58);
+        bytes.push_u64(&mut t, ld.m.wide.lo.as_slice()[w]);
+    }
+    t.push(10);
+    canon.canon(&mut ld.m);
+    t.extend_from_slice(print.print(&ld.m).as_slice());
+    base.run_in(&mut ld.m, n);
+    canon.canon(&mut ld.m);
+    t.extend_from_slice(print.print(&ld.m).as_slice());
+    return t;
+}
+
+test fn runs_of_fns_make_what_one_run_makes() {
+    let one = par_in_runs(1);
+    let s = one.as_slice();
+    // the leaves are inlined, the callers fold, 42 gets a row
+    let want = ["@0 2 inline", "ret 1005", " 0:42"];
+    for k in 0..want.len() {
+        debug.assert(bytes.find_bytes(s, mem.str_bytes(want[k])) < s.len(), want[k]);
+    }
+    debug.assert(one.as_slice().eq(par_in_runs(3).as_slice()), "three runs");
+    debug.assert(one.as_slice().eq(par_in_runs(64).as_slice()), "more runs than fns");
 }

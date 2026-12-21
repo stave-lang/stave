@@ -2107,13 +2107,11 @@ fn compute_body_pos(x: &In, st: &mut St, fw: &mut cg_vflow.Fl, lo: usize, top: u
 }
 
 // Marks row m, the wrappers below it, and the inside of parentheses around one expression.
+// One row at a time: a step goes on to at most one row (the inside of the parentheses).
 fn mark(x: &In, base: usize, lo: usize, pos: &mut [u8], m: usize, v: u8) {
     let tree = x.tree;
-    let mut work = vec.Vec::<u32>.new();
-    work.push(m as% u32);
-    while work.len() > 0 {
-        let mut c = work.as_slice()[work.len() - 1] as usize;
-        work.truncate(work.len() - 1);
+    let mut c = m;
+    loop {
         loop {
             if c >= lo && c - lo < pos.len() { pos[c - lo] = pos[c - lo] | v; }
             let k = tree.kind.as_slice()[c];
@@ -2123,10 +2121,10 @@ fn mark(x: &In, base: usize, lo: usize, pos: &mut [u8], m: usize, v: u8) {
             c = base + ks[0] as usize;
         }
         let a = tree.tok.as_slice()[c];
-        if tree.kind.as_slice()[c] == node_kinds.KIND_PRIMARY && x.tk(a) == terminals.T_L_PAREN {
-            let ks = tree.kids.row(c);
-            if ks.len() == 1 && x.tk(x.mate(a) - 1) != terminals.T_COMMA { work.push((base + ks[0] as usize) as% u32); }
-        }
+        if tree.kind.as_slice()[c] != node_kinds.KIND_PRIMARY || x.tk(a) != terminals.T_L_PAREN { return; }
+        let ks = tree.kids.row(c);
+        if ks.len() != 1 || x.tk(x.mate(a) - 1) == terminals.T_COMMA { return; }
+        c = base + ks[0] as usize;
     }
 }
 

@@ -11,8 +11,11 @@
 import col;
 import std.debug;
 import std.idx;
+import std.mem;
 import std.vec;
 
+// Only `build` writes the fields: slots.len() == mask + 1, and every id in slots and next is
+// below keys.len() == next.len() (or NONE), so `find` reads slots and keys unchecked.
 pub struct HashIndex {
     keys: vec.Vec<u64>,
     // per slot: the lowest id of its key, NONE when empty
@@ -96,13 +99,14 @@ impl HashIndex {
 
     // The first id >= lo whose key is `key`: the chain of the key's slot, from its lowest id.
     fn find(&self, key: u64, lo: u32) -> u32 {
-        let s = self.slots.as_slice();
-        let ks = self.keys.as_slice();
+        let s = mem.slice_ptr(self.slots.as_slice());
+        let ks = mem.slice_ptr(self.keys.as_slice());
         let mut at = (mix(key) as usize) & self.mask;
         loop {
-            let h = s[at];
+            let h = unsafe("at <= mask < slots.len() (struct head)") mem.offset(s, at).read();
             if h == idx.NONE { return idx.NONE; }
-            if ks[h as usize] == key {
+            let kh = unsafe("h is an id: h < keys.len() (struct head)") mem.offset(ks, h as usize).read();
+            if kh == key {
                 let nx = self.next.as_slice();
                 let mut id = h;
                 while id != idx.NONE && id < lo { id = nx[id as usize]; }

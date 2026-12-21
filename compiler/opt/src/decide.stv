@@ -5,8 +5,10 @@
 // and L (its own), then `size` and `slots` on the callee's closed size and slots, which a callee
 // that passed E has final (it lies in a lower level). The rest are the candidates, sorted by
 // (S(g), b, k) (a stable sort by S(g) of rows already in (b, k) order), and accepted as the
-// prefix the budget cut allows; their sums give the caller's closed size and slots.
+// prefix the budget cut allows; their sums give the caller's closed size and slots. The fns of
+// one level decide at once in runs (D5), their results stored in fn order.
 import facts;
+import runs;
 import ir.baudit;
 import ir.bfacts;
 import ir.bfacts_fold;
@@ -16,10 +18,12 @@ import ir.generated.opt_table;
 import ir.known;
 import ir.model;
 import ir.print;
+import ir.witness;
 import prims.col;
 import prims.sort;
 import std.debug;
 import std.mem;
+import std.thread;
 import std.vec;
 
 // The limits of opt.toml `[limits]` (K1) for one run.
@@ -128,32 +132,125 @@ fn audit_row(m: &model.Module, fx: &facts.Facts, kp: &Kept, bm: &bfacts_fold.Bod
 }
 
 pub fn decide(m: &model.Module, fx: &facts.Facts, lim: &Limits) -> Decision {
+    return decide_in(m, fx, lim, runs.count(m), baudit.MIN_PAR_FNS);
+}
+
+// The decision with the fns of each level split into about n runs that decide at once (D5); a
+// level of fewer than min_par fns is one run. A fn reads its own rows and what its callees, all
+// in lower levels, have in d and kp, so a level's runs only read d and kp. Their results go into
+// d and kp in fn order once the level is decided, as one thread deciding in that order stores
+// them.
+pub fn decide_in(m: &model.Module, fx: &facts.Facts, lim: &Limits, n: usize, min_par: usize) -> Decision {
     let nf = m.fns();
     let mut d = Decision.{ closed: col.filled(nf, 0u64), slots: col.filled(nf, 0u64), verdict: col.filled(fx.site_f.len(), facts.V_INLINE) };
     let order = sort.sort_perm(fx.level.as_slice());
-    let mut cand = vec.Vec::<u32>.new();
-    let mut key = vec.Vec::<u64>.new();
-    let t_loop = lim.threshold *| lim.loop_scale;
     let kt = known.Table.new();
     let pids = known.panic_ids(&kt);
     let cl = bsummary.claims_from_module(m, pids.req_fail, pids.ens_fail);
-    let mut ca = bfacts.cache_new();
     let mut kp = Kept.{ kept: col.filled(nf, KEPT_UNKNOWN), lo: col.filled(nf, 0u32), n: col.filled(nf, 0u32), steps: vec.Vec::<u8>.new(), writes: col.filled(nf, true) };
-    let mut cand_lo = vec.Vec::<u32>.new();
-    let mut cand_j = vec.Vec::<u32>.new();
-    let mut cand_s = vec.Vec::<u8>.new();
-    let mut own_j = vec.Vec::<u32>.new();
-    let mut own_s = vec.Vec::<u8>.new();
-    for j in 0..nf {
-        let f = order.as_slice()[j] as usize;
-        if !m.has_body(f) { continue; }
-        cand.clear();
-        key.clear();
-        cand_lo.clear();
-        cand_j.clear();
-        cand_s.clear();
+    let os = order.as_slice();
+    // the caches of `asserted_params`, kept from level to level by run position: a cache only
+    // saves work
+    let mut caches = vec.Vec::<bfacts.Cache>.new();
+    let mut j0: usize = 0;
+    while j0 < nf {
+        let lv = fx.level.as_slice()[os[j0] as usize];
+        let mut j1 = j0 + 1;
+        while j1 < nf && fx.level.as_slice()[os[j1] as usize] == lv {
+            j1 = j1 + 1;
+        }
+        // a fn's work grows with its body: its weight, capped so the sums stay small
+        let fs = &os[j0..j1];
+        let mut w = vec.Vec::<u32>.with_capacity(fs.len());
+        for x in 0..fs.len() {
+            let s0 = fx.size0.as_slice()[fs[x] as usize];
+            w.push(if s0 > RUN_WEIGHT_MAX then RUN_WEIGHT_MAX as% u32 else s0 as% u32);
+        }
+        let k = if fs.len() < min_par then 1 else n;
+        let cuts = runs.cuts_by(w.as_slice(), k);
+        let cs = cuts.as_slice();
+        let mut rs = vec.Vec::<DecideRun>.with_capacity(cs.len() - 1);
+        for r in 0..cs.len() - 1 {
+            if r == caches.len() { caches.push(bfacts.cache_new()); }
+            rs.push(decide_run(cs[r], cs[r + 1], mem.replace(&mut caches.as_mut_slice()[r], bfacts.cache_new())));
+        }
+        decide_runs(m, fx, lim, &d, &kp, &cl, fs, rs.as_mut_slice());
+        for r in 0..rs.len() {
+            rs.as_slice()[r].store(m, fx, fs, &mut d, &mut kp);
+            caches.as_mut_slice()[r] = mem.replace(&mut rs.as_mut_slice()[r].ca, bfacts.cache_new());
+        }
+        j0 = j1;
+    }
+    return d;
+}
+
+const RUN_WEIGHT_MAX: u64 = 0x00ff_ffff;
+
+// The fns `fs[lo..hi]` of one level, and per fn in that order what its decision stores: the
+// verdicts of its rows (fns with a body only), S and SB, F11 (`kept` KEPT_UNKNOWN: not built),
+// whether it may write, and its `steps_n` steps; then the run's cache and scratch columns.
+struct DecideRun {
+    lo: usize,
+    hi: usize,
+    verdict: vec.Vec<u8>,
+    closed: vec.Vec<u64>,
+    slots: vec.Vec<u64>,
+    kept: vec.Vec<u8>,
+    writes: vec.Vec<bool>,
+    steps: vec.Vec<u8>,
+    steps_n: vec.Vec<u32>,
+    ca: bfacts.Cache,
+    cand: vec.Vec<u32>,
+    key: vec.Vec<u64>,
+    cand_lo: vec.Vec<u32>,
+    cand_j: vec.Vec<u32>,
+    cand_s: vec.Vec<u8>,
+    own_j: vec.Vec<u32>,
+    own_s: vec.Vec<u8>,
+}
+
+fn decide_run(lo: usize, hi: usize, ca: bfacts.Cache) -> DecideRun {
+    return DecideRun.{ lo: lo, hi: hi, verdict: vec.Vec::<u8>.new(), closed: vec.Vec::<u64>.new(), slots: vec.Vec::<u64>.new(), kept: vec.Vec::<u8>.new(), writes: vec.Vec::<bool>.new(), steps: vec.Vec::<u8>.new(), steps_n: vec.Vec::<u32>.new(), ca: ca, cand: vec.Vec::<u32>.new(), key: vec.Vec::<u64>.new(), cand_lo: vec.Vec::<u32>.new(), cand_j: vec.Vec::<u32>.new(), cand_s: vec.Vec::<u8>.new(), own_j: vec.Vec::<u32>.new(), own_s: vec.Vec::<u8>.new() };
+}
+
+fn decide_runs(m: &model.Module, fx: &facts.Facts, lim: &Limits, d: &Decision, kp: &Kept, cl: &witness.Claims, fs: &[u32], rs: &mut [DecideRun]) {
+    if rs.len() == 1 {
+        rs[0].decide_all(m, fx, lim, d, kp, cl, fs);
+        return;
+    }
+    thread.par_for_mut(rs, fn(_k: usize, r: &mut DecideRun) {
+        r.decide_all(m, fx, lim, d, kp, cl, fs);
+    });
+}
+
+impl DecideRun {
+    fn decide_all(&mut self, m: &model.Module, fx: &facts.Facts, lim: &Limits, d: &Decision, kp: &Kept, cl: &witness.Claims, fs: &[u32]) {
+        for x in self.lo..self.hi {
+            let f = fs[x] as usize;
+            if m.has_body(f) {
+                self.decide_fn(m, fx, lim, d, kp, cl, f);
+            } else {
+                self.closed.push(0);
+                self.slots.push(0);
+                self.kept.push(KEPT_UNKNOWN);
+                self.writes.push(true);
+                self.steps_n.push(0);
+            }
+        }
+    }
+
+    // D1-D6 for the rows of fn f, its S and SB, and F11 of f when S(f) <= T_LOOP.
+    fn decide_fn(&mut self, m: &model.Module, fx: &facts.Facts, lim: &Limits, d: &Decision, kp: &Kept, cl: &witness.Claims, f: usize) {
+        let nf = m.fns();
+        let t_loop = lim.threshold *| lim.loop_scale;
+        self.cand.clear();
+        self.key.clear();
+        self.cand_lo.clear();
+        self.cand_j.clear();
+        self.cand_s.clear();
         let lo = fx.site_off.as_slice()[f] as usize;
         let hi = fx.site_off.as_slice()[f + 1] as usize;
+        let vb = self.verdict.len();
         let mut in_loop = vec.Vec::<bool>.new();
         let mut asked = false;
         let mut bm = bfacts_fold.body_map(m, nf);
@@ -181,19 +278,19 @@ pub fn decide(m: &model.Module, fx: &facts.Facts, lim: &Limits) -> Decision {
                         bm = bfacts_fold.body_map(m, f);
                         have_bm = true;
                     }
-                    let at = cand_j.len() as% u32;
-                    if !lim.unbounded && !audit_row(m, fx, &kp, &bm, f, r, g, &mut cand_j, &mut cand_s) {
-                        cand_j.truncate(at as usize);
-                        cand_s.truncate(at as usize);
+                    let at = self.cand_j.len() as% u32;
+                    if !lim.unbounded && !audit_row(m, fx, kp, &bm, f, r, g, &mut self.cand_j, &mut self.cand_s) {
+                        self.cand_j.truncate(at as usize);
+                        self.cand_s.truncate(at as usize);
                         v = facts.V_AUDIT;
                     } else {
-                        cand.push(r as% u32);
-                        key.push(d.closed.as_slice()[g]);
-                        cand_lo.push(at);
+                        self.cand.push(r as% u32);
+                        self.key.push(d.closed.as_slice()[g]);
+                        self.cand_lo.push(at);
                     }
                 }
             }
-            d.verdict.as_mut_slice()[r] = v;
+            self.verdict.push(v);
         }
         let size0 = fx.size0.as_slice()[f];
         let room = if !lim.unbounded && lim.cap > size0 then lim.cap - size0 else 0;
@@ -202,12 +299,12 @@ pub fn decide(m: &model.Module, fx: &facts.Facts, lim: &Limits) -> Decision {
         let mut grow: u64 = 0;
         let mut calls: u64 = 0;
         let mut sb = fx.slot0.as_slice()[f];
-        own_j.clear();
-        own_s.clear();
-        let p = sort.sort_perm(key.as_slice());
-        for c in 0..cand.len() {
+        self.own_j.clear();
+        self.own_s.clear();
+        let p = sort.sort_perm(self.key.as_slice());
+        for c in 0..self.cand.len() {
             let ci = p.as_slice()[c] as usize;
-            let r = cand.as_slice()[ci] as usize;
+            let r = self.cand.as_slice()[ci] as usize;
             let g = fx.site_g.as_slice()[r] as usize;
             let s = d.closed.as_slice()[g];
             let z = d.slots.as_slice()[g];
@@ -217,45 +314,78 @@ pub fn decide(m: &model.Module, fx: &facts.Facts, lim: &Limits) -> Decision {
                 sum_z = sum_z +| z;
             }
             if lim.unbounded || cheap || (sum_a <= room && sum_z <= lim.slot_caller) {
-                d.verdict.as_mut_slice()[r] = facts.V_INLINE;
+                self.verdict.as_mut_slice()[vb + r - lo] = facts.V_INLINE;
                 grow = grow +| s;
                 calls = calls + 1;
                 sb = sb +| z;
-                let clo = cand_lo.as_slice()[ci] as usize;
-                let chi = if ci + 1 < cand_lo.len() then cand_lo.as_slice()[ci + 1] as usize else cand_j.len();
-                own_j.extend_from_slice(&cand_j.as_slice()[clo..chi]);
-                own_s.extend_from_slice(&cand_s.as_slice()[clo..chi]);
+                let clo = self.cand_lo.as_slice()[ci] as usize;
+                let chi = if ci + 1 < self.cand_lo.len() then self.cand_lo.as_slice()[ci + 1] as usize else self.cand_j.len();
+                for e in clo..chi {
+                    self.own_j.push(self.cand_j.as_slice()[e]);
+                    self.own_s.push(self.cand_s.as_slice()[e]);
+                }
             } else {
-                d.verdict.as_mut_slice()[r] = facts.V_BUDGET;
+                self.verdict.as_mut_slice()[vb + r - lo] = facts.V_BUDGET;
             }
         }
         let up = size0 +| grow;
         debug.assert(up >= calls * lim.call_saved, "a closed size is never negative (K3)");
-        d.closed.as_mut_slice()[f] = up - calls * lim.call_saved;
-        d.slots.as_mut_slice()[f] = sb;
-        if !lim.unbounded && d.closed.as_slice()[f] <= t_loop {
-            let mut kb = baudit.inlined_map(m, f);
-            for r in lo..hi {
-                if d.verdict.as_slice()[r] != facts.V_INLINE { continue; }
-                let q = kb.blk_ilo.as_slice()[fx.site_b.as_slice()[r] as usize] as usize + fx.site_k.as_slice()[r] as usize;
-                kb.exp.as_mut_slice()[q] = if kp.writes.as_slice()[fx.site_g.as_slice()[r] as usize] then bfacts_fold.EXP_WRITES else bfacts_fold.EXP_PURE;
-            }
-            let (ok, steps0, wr) = baudit.kept_inlined(m, &kb, &cl, &mut ca);
-            kp.kept.as_mut_slice()[f] = if ok then KEPT_YES else KEPT_NO;
-            kp.writes.as_mut_slice()[f] = wr;
-            kp.lo.as_mut_slice()[f] = kp.steps.len() as% u32;
-            kp.n.as_mut_slice()[f] = steps0.len() as% u32;
-            let base = kp.steps.len();
-            kp.steps.extend_from_slice(steps0.as_slice());
-            for e in 0..own_j.len() {
-                let at = base + own_j.as_slice()[e] as usize;
-                let cur = kp.steps.as_slice()[at];
-                let sv = own_s.as_slice()[e];
-                if cur == baudit.NO_STEPS || sv > cur { kp.steps.as_mut_slice()[at] = sv; }
-            }
+        let closed = up - calls * lim.call_saved;
+        self.closed.push(closed);
+        self.slots.push(sb);
+        if lim.unbounded || closed > t_loop {
+            self.kept.push(KEPT_UNKNOWN);
+            self.writes.push(true);
+            self.steps_n.push(0);
+            return;
+        }
+        let mut kb = baudit.inlined_map(m, f);
+        for r in lo..hi {
+            if self.verdict.as_slice()[vb + r - lo] != facts.V_INLINE { continue; }
+            let q = kb.blk_ilo.as_slice()[fx.site_b.as_slice()[r] as usize] as usize + fx.site_k.as_slice()[r] as usize;
+            kb.exp.as_mut_slice()[q] = if kp.writes.as_slice()[fx.site_g.as_slice()[r] as usize] then bfacts_fold.EXP_WRITES else bfacts_fold.EXP_PURE;
+        }
+        let (ok, steps0, wr) = baudit.kept_inlined(m, &kb, cl, &mut self.ca);
+        self.kept.push(if ok then KEPT_YES else KEPT_NO);
+        self.writes.push(wr);
+        self.steps_n.push(col.ids(steps0.len()));
+        let base = self.steps.len();
+        self.steps.extend_from_slice(steps0.as_slice());
+        for e in 0..self.own_j.len() {
+            let at = base + self.own_j.as_slice()[e] as usize;
+            let cur = self.steps.as_slice()[at];
+            let sv = self.own_s.as_slice()[e];
+            if cur == baudit.NO_STEPS || sv > cur { self.steps.as_mut_slice()[at] = sv; }
         }
     }
-    return d;
+
+    // Stores the run's results into d and kp, fn by fn in order.
+    fn store(&self, m: &model.Module, fx: &facts.Facts, fs: &[u32], d: &mut Decision, kp: &mut Kept) {
+        let mut vat: usize = 0;
+        let mut sat: usize = 0;
+        for x in self.lo..self.hi {
+            let f = fs[x] as usize;
+            let i = x - self.lo;
+            if !m.has_body(f) { continue; }
+            let lo = fx.site_off.as_slice()[f] as usize;
+            let hi = fx.site_off.as_slice()[f + 1] as usize;
+            for r in lo..hi {
+                d.verdict.as_mut_slice()[r] = self.verdict.as_slice()[vat];
+                vat = vat + 1;
+            }
+            d.closed.as_mut_slice()[f] = self.closed.as_slice()[i];
+            d.slots.as_mut_slice()[f] = self.slots.as_slice()[i];
+            let k = self.kept.as_slice()[i];
+            if k == KEPT_UNKNOWN { continue; }
+            let n = self.steps_n.as_slice()[i] as usize;
+            kp.kept.as_mut_slice()[f] = k;
+            kp.writes.as_mut_slice()[f] = self.writes.as_slice()[i];
+            kp.lo.as_mut_slice()[f] = col.ids(kp.steps.len());
+            kp.n.as_mut_slice()[f] = col.ids(n);
+            kp.steps.extend_from_slice(&self.steps.as_slice()[sat..sat + n]);
+            sat = sat + n;
+        }
+    }
 }
 
 fn push_verdict(o: &mut vec.Vec<u8>, v: u8) {

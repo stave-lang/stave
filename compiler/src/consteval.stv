@@ -1251,9 +1251,10 @@ pub fn tk(t: &lex.Tokens, tok: u32) -> u8 {
 
 pub fn child(tree: &ast.Ast, base: usize, g: usize, k: u8) -> u32 {
     let ks = tree.kids.row(g);
+    let kinds = tree.kind.as_slice();
     for j in 0..ks.len() {
         let c = base + ks[j] as usize;
-        if tree.kind.as_slice()[c] == k { return c as% u32; }
+        if kinds[c] == k { return c as% u32; }
     }
     return NONE;
 }

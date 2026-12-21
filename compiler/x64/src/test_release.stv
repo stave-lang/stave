@@ -22,7 +22,7 @@ import std.debug;
 import std.mem;
 import std.vec;
 
-fn load_rel(target: &str, mode: &str, lines: &[&str]) -> read.Loaded {
+pub fn load_rel(target: &str, mode: &str, lines: &[&str]) -> read.Loaded {
     let mut src = vec.Vec::<u8>.new();
     bytes.push_str(&mut src, "stave.ir 4 \"");
     bytes.push_str(&mut src, target);
@@ -38,7 +38,7 @@ fn load_rel(target: &str, mode: &str, lines: &[&str]) -> read.Loaded {
     return ld;
 }
 
-fn compile_rel(m: &model.Module, release: bool, f: u32) -> func.Compiled {
+pub fn compile_rel(m: &model.Module, release: bool, f: u32) -> func.Compiled {
     let cx = roles.ctx(m, release, features.baseline(m.target));
     match func.compile(m, &cx, f) {
         Result.Ok(c) => { return c; }
