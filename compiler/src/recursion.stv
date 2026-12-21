@@ -581,7 +581,7 @@ fn lone_recs(d: &mut diag.Diags, g: &callgraph.Graph, cx: &Cx, nms: &Names, skip
             continue;
         }
         let (f, s, z) = decls.span(ds, nms.md, nms.lx, nms.set, nms.t, dd);
-        let lib = api_rec(ds, nms.md, nms.t, dd);
+        let lib = api_rec(g, ds, nms.md, nms.t, v);
         d.begin(1411, if lib then "lib" else "");
         d.arg("name", buf.as_slice());
         // a generic fn keeps its marker: an instance the program does not make yet may recurse
@@ -594,12 +594,33 @@ fn lone_recs(d: &mut diag.Diags, g: &callgraph.Graph, cx: &Cx, nms: &Names, skip
     return short;
 }
 
-// Whether `rec fn` decl d is one a library's callers may recurse through (E1411 case `lib`, no
-// fix): in a library package, `pub` or taking a fn value, so a cycle may close outside it.
-fn api_rec(ds: &decls.Decls, md: &modules.Modules, t: &lex.Tokens, d: u32) -> bool {
+// Whether the `rec fn` of node v is one a library's callers may recurse through (E1411 case
+// `lib`, no fix): in a library package, `pub`, taking a fn value, or reaching a call through a fn
+// value (a param, a field, a capture: a caller's fn may be behind it), so a cycle may close
+// outside the library.
+fn api_rec(g: &callgraph.Graph, ds: &decls.Decls, md: &modules.Modules, t: &lex.Tokens, v: u32) -> bool {
+    let d = g.decl.as_slice()[v as usize];
     let pk = md.mod_pkg.as_slice()[ds.module.as_slice()[d as usize] as usize] as usize;
     if pk >= md.pkg_lib.len() || !md.pkg_lib.as_slice()[pk] { return false; }
-    return ds.flags.as_slice()[d as usize] & decls.F_PUB != 0 || fix_spans.takes_fn_value(t, ds, md, d);
+    if ds.flags.as_slice()[d as usize] & decls.F_PUB != 0 || fix_spans.takes_fn_value(t, ds, md, d) { return true; }
+    let n = g.nodes();
+    let mut site = col.filled(n, false);
+    for k in 0..g.value_sites.len() { site.as_mut_slice()[g.value_sites.as_slice()[k] as usize] = true; }
+    let mut seen = col.filled(n, false);
+    let mut todo = vec.Vec::<u32>.new();
+    todo.push(v);
+    seen.as_mut_slice()[v as usize] = true;
+    while todo.len() > 0 {
+        let x = todo.pop().unwrap() as usize;
+        if site.as_slice()[x] { return true; }
+        for e in (g.lo.as_slice()[x] as usize)..(g.lo.as_slice()[x + 1] as usize) {
+            let y = g.to.as_slice()[e] as usize;
+            if seen.as_slice()[y] { continue; }
+            seen.as_mut_slice()[y] = true;
+            todo.push(y as% u32);
+        }
+    }
+    return false;
 }
 
 // Whether stage0 reports E1402 or E1409 for the component holding cycle members ms, whatever

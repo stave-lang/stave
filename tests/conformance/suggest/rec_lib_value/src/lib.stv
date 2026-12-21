@@ -1,0 +1,19 @@
+//~ ARGS --suggest
+// E1411 in a library on fns that reach a call through a fn value: `held` calls the fn a caller
+// stored in `H`, and `via` reaches `held`. A caller outside the library can close a cycle
+// through them (`rec fn step(x) { return hold.run(&H.{ f: step }, x); }`), so their `rec` stays
+// and the warning has no fix (case `lib`), private as they are.
+pub view struct H { pub f: fn(u32) -> u32 }
+
+rec fn held(h: &H, x: u32) -> u32 { //~ WARNING E1411
+    if x == 0u32 { return 0u32; }
+    return (h.f)(x);
+}
+
+rec fn via(h: &H, x: u32) -> u32 { //~ WARNING E1411
+    return held(h, x);
+}
+
+pub fn run(h: &H, x: u32) -> u32 {
+    return via(h, x);
+}

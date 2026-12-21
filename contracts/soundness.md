@@ -591,8 +591,9 @@ rules above, never of an optimization level. E1508 (`without(alloc, trap)` on a 
 effect set on the whole-program graph has neither effect ("Effects and `without(..)`" above).
 E0216 (cut a `requires` conjunct): the clauses before it imply it, so its check was proved and
 removed ("Removed checks" above). E1411 (cut `rec`): the fn is on no call cycle of any instance
-the program makes, it is not generic, and no caller outside the program can reach it (not a
-library's `pub` fn, nor one taking a fn value). **Guarantees.** The edited program checks, lowers
+the program makes, it is not generic, and no caller outside the program can close a cycle
+through it (not a library's `pub` fn, one taking a fn value, or one from which a call through a
+fn value is reachable: a fn the library did not make may be behind it). **Guarantees.** The edited program checks, lowers
 to the same instructions, and every run has the same output, exit status, and trap kind; only
 the source text and positions a trap or contract-failure message prints may change (the edit
 moves the bytes after it, and a cut conjunct leaves the `requires(..)` text). A deny clause only
