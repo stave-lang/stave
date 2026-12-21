@@ -1,0 +1,374 @@
+// Unit tests of `stave fix` and `stave check --suggest` (`fix_cmd`, `suggest`, `build_cmd`): the
+// argument rules, the selection of `--suggest`, the rounds over a scratch file or package (a
+// layout kept, an error before the fixes, a library's `rec`), the writes, and the unified diff of
+// `--dry-run`.
+import build_cmd;
+import diag;
+import diag_out;
+import files;
+import fix_cmd;
+import fmt_cmd;
+import loops_cmd;
+import source;
+import suggest;
+import test_kit;
+import text;
+import prims.search;
+import std.debug;
+import std.io;
+import std.mem;
+import std.string;
+import std.vec;
+
+fn words(xs: &[&str]) -> vec.Vec<string.String> {
+    let mut v = vec.Vec::<string.String>.new();
+    for k in 0..xs.len() { v.push(string.String.from_str(xs[k])); }
+    return v;
+}
+
+fn bad_fix(xs: &[&str], part: &str) {
+    let mut o = fix_cmd.opts();
+    match fix_cmd.parse_fix_args(words(xs).as_slice(), &mut o) {
+        Result.Err(m) => { debug.assert(test_kit.has(m.as_bytes(), part), m.as_str()); }
+        Result.Ok(_) => { debug.assert(false, part); }
+    }
+}
+
+test fn fix_args_refused() {
+    bad_fix(&["--dry-run", "--dry-run"], "--dry-run given twice");
+    bad_fix(&["--dry-run=1"], "--dry-run takes no value");
+    bad_fix(&["--release"], "`stave fix` does not take --release");
+    bad_fix(&["--bogus"], "unknown flag `--bogus`");
+    bad_fix(&["--class", "E9999"], "--class takes registered codes, not `E9999`");
+    bad_fix(&["--class"], "--class needs a value");
+    bad_fix(&["--class", "E1411,E0001"], "--class: `E0001` has no exact fix to apply");
+    bad_fix(&["--suggest=traps"], "--suggest takes promises, all, or suggestion codes (E15xx), not `traps`");
+    bad_fix(&["--suggest=E0216"], "not `E0216`");
+    bad_fix(&["--suggest="], "--suggest= needs a value");
+    bad_fix(&["--diagnostics", "xml"], "--diagnostics takes human or json, not `xml`");
+    bad_fix(&["a", "b"], "unexpected argument `b`");
+}
+
+test fn fix_args_taken() {
+    let mut o = fix_cmd.opts();
+    let help = fix_cmd.parse_fix_args(words(&["pkg", "--dry-run", "--suggest=promises", "--class=E1411,E1508", "--target", "aarch64-linux", "--diagnostics=json"]).as_slice(), &mut o).unwrap();
+    debug.assert(!help, "no usage line asked");
+    debug.assert(text.eq_str(o.root.as_bytes(), "pkg") && o.dry_run && o.json && o.suggest, "root, --dry-run, json, suggestions");
+    debug.assert(text.eq_str(o.target.as_bytes(), "aarch64-linux"), "--target");
+    debug.assert(o.has_class && o.class.len() == 2 && search.contains(o.class.as_slice(), 1411), "--class codes");
+    debug.assert(o.codes.len() == 1 && search.contains(o.codes.as_slice(), 1508), "E1508 once");
+    let mut h = fix_cmd.opts();
+    debug.assert(fix_cmd.parse_fix_args(words(&["-h"]).as_slice(), &mut h).unwrap(), "-h asks for the usage line");
+    let mut c = fix_cmd.opts();
+    let _ = fix_cmd.parse_fix_args(words(&["--class", "E1508"]).as_slice(), &mut c).unwrap();
+    debug.assert(c.suggest && search.contains(c.codes.as_slice(), 1508), "a suggestion code in --class turns its suggestions on");
+}
+
+test fn suggest_selection() {
+    let mut bare = vec.Vec::<u16>.new();
+    suggest.parse_selection(&[0u8][0..0], &mut bare).unwrap();
+    debug.assert(!search.contains(bare.as_slice(), 1508), "a bare --suggest leaves the promises out");
+    let mut all = vec.Vec::<u16>.new();
+    suggest.parse_selection(mem.str_bytes("all,promises,E1508"), &mut all).unwrap();
+    debug.assert(all.len() >= 1 && search.contains(all.as_slice(), 1508), "all takes the promises, each code once");
+    let mut n: usize = 0;
+    for k in 0..all.len() {
+        if all.as_slice()[k] == 1508 { n = n + 1; }
+    }
+    debug.assert(n == 1, "E1508 once");
+}
+
+fn bad_check(xs: &[&str], part: &str) {
+    match build_cmd.parse_args(test_kit.arg_vec(xs).as_slice(), 1) {
+        Result.Err(m) => { debug.assert(test_kit.has(m.as_bytes(), part), m.as_str()); }
+        Result.Ok(_) => { debug.assert(false, part); }
+    }
+}
+
+test fn check_suggest_args() {
+    bad_check(&["build", "--suggest"], "`stave build` does not take --suggest");
+    bad_check(&["check", "--suggest", "--suggest"], "--suggest given twice");
+    bad_check(&["check", "--suggest=nope"], "not `nope`");
+    bad_check(&["check", "--suggest", "--compiler", "gpu"], "`stave check` does not take --compiler");
+    let c = build_cmd.parse_args(test_kit.arg_vec(&["check", "--suggest=promises"]).as_slice(), 1).unwrap();
+    debug.assert(c.suggest && search.contains(c.suggest_codes.as_slice(), 1508), "check takes --suggest=promises");
+}
+
+test fn unified_diff_of_one_change() {
+    let mut out = vec.Vec::<u8>.new();
+    fix_cmd.unified(&mut out, mem.str_bytes("m.stv"), mem.str_bytes("a\nb\nc\nd\ne\nf\ng\nh\n"), mem.str_bytes("a\nb\nc\nd\nE\nf\ng\nh\n"));
+    let want = "--- a/m.stv\n+++ b/m.stv\n@@ -2,7 +2,7 @@\n b\n c\n d\n-e\n+E\n f\n g\n h\n";
+    debug.assert(text.eq_str(out.as_slice(), want), text.lossy_str(out.as_slice()).as_str());
+    out.clear();
+    fix_cmd.unified(&mut out, mem.str_bytes("m.stv"), mem.str_bytes("x"), mem.str_bytes("x\ny\n"));
+    let hunk = "@@ -1,1 +1,2 @@\n-x\n\\ No newline at end of file\n+x\n+y\n";
+    debug.assert(test_kit.has(out.as_slice(), hunk), text.lossy_str(out.as_slice()).as_str());
+}
+
+const UNFIXED: &str = "rec fn calm(n: u16) -> u16 {\n    return n;\n}\n\nfn f(xs: &[u32], i: usize) -> u32 requires(i < xs.len()) requires(xs.len() > 0) {\n    return xs[0];\n}\n\nfn main() {\n    let a: [u32; 2] = [1, 2];\n    let _ = f(&a[0..2], 1) + calm(1) as u32;\n}\n";
+const FIXED: &str = "fn calm(n: u16) -> u16 {\n    return n;\n}\n\nfn f(xs: &[u32], i: usize) -> u32 requires(i < xs.len()) {\n    return xs[0];\n}\n\nfn main() {\n    let a: [u32; 2] = [1, 2];\n    let _ = f(&a[0..2], 1) + calm(1) as u32;\n}\n";
+
+test fn fix_rounds_on_a_file() {
+    let dir = test_kit.scratch_dir("fix");
+    let path = f"{dir}/main.stv";
+    debug.assert(io.write_file(path.as_str(), mem.str_bytes(UNFIXED)).is_ok(), "write the scratch file");
+    let tgt = loops_cmd.target_of("x86_64-linux").unwrap();
+    let fl = files.discover(path.as_str(), test_kit.repo("std").as_str(), test_kit.repo("runtime").as_str(), &tgt);
+    let set = source.read_all(&fl);
+    let mut cli = build_cmd.Cli.defaults(false);
+    cli.root = string.String.from_str(path.as_str());
+    let fx = fix_cmd.fix_set(&mut cli, &fl, &set, &tgt, false, &[0u16][0..0]);
+    test_kit.remove_tree(dir.as_str());
+    debug.assert(fx.converged && fx.bug.len() == 0 && fx.res.code == fmt_cmd.EXIT_OK, text.lossy_str(fx.res.err.as_slice()).as_str());
+    debug.assert(fx.applied == 2 && fx.rounds == 1, "E1411 and E0216 in one round");
+    let mut got = vec.Vec::<u8>.new();
+    for f in 0..fx.set.files() {
+        if fl.pkg_root.as_slice()[fl.file_pkg.as_slice()[f] as usize] { got.extend_from_slice(fx.set.file(f)); }
+    }
+    debug.assert(text.eq_str(got.as_slice(), FIXED), text.lossy_str(got.as_slice()).as_str());
+}
+
+// The rounds of fix_cmd over the package or file at path for the host target; the root
+// package's text after them, its files in order.
+fn fix_at(path: &str) -> (fix_cmd.Fixed, vec.Vec<u8>) {
+    let tgt = loops_cmd.target_of("x86_64-linux").unwrap();
+    let fl = files.discover(path, test_kit.repo("std").as_str(), test_kit.repo("runtime").as_str(), &tgt);
+    let set = source.read_all(&fl);
+    let mut cli = build_cmd.Cli.defaults(false);
+    cli.root = string.String.from_str(path);
+    let fx = fix_cmd.fix_set(&mut cli, &fl, &set, &tgt, false, &[0u16][0..0]);
+    let mut got = vec.Vec::<u8>.new();
+    for f in 0..fx.set.files() {
+        if fl.pkg_root.as_slice()[fl.file_pkg.as_slice()[f] as usize] { got.extend_from_slice(fx.set.file(f)); }
+    }
+    return (fx, got);
+}
+
+test fn fix_keeps_a_file_layout() {
+    let dir = test_kit.scratch_dir("fix-layout");
+    let path = f"{dir}/main.stv";
+    let src = "rec fn lone(n: u32) -> u32 {\r\n    return n +% 1u32;\r\n}\r\n\r\nfn   other( x : u32 )->u32{ return x; }\r\n\r\nfn main() -> i32 {\r\n    return (lone(1u32) +% other(2u32)) as% i32;\r\n}\r\n";
+    debug.assert(io.write_file(path.as_str(), mem.str_bytes(src)).is_ok(), "write the scratch file");
+    let (fx, got) = fix_at(path.as_str());
+    test_kit.remove_tree(dir.as_str());
+    debug.assert(fx.converged && fx.bug.len() == 0 && fx.applied == 1, text.lossy_str(fx.res.err.as_slice()).as_str());
+    debug.assert(text.eq(got.as_slice(), &mem.str_bytes(src)[4..src.len()]), "only `rec ` cut: CRLF and the unformatted line kept");
+}
+
+test fn fix_with_an_error_before() {
+    let dir = test_kit.scratch_dir("fix-error");
+    let path = f"{dir}/main.stv";
+    let src = "fn get() -> u32 {\n    return 1u32;\n}\n\nfn main() -> i32 {\n    get();\n    return 0;\n}\n\nstruct S(u32);\n";
+    debug.assert(io.write_file(path.as_str(), mem.str_bytes(src)).is_ok(), "write the scratch file");
+    let (fx, got) = fix_at(path.as_str());
+    test_kit.remove_tree(dir.as_str());
+    // the error after the insertion moves with it: the same error, not a new one
+    debug.assert(fx.converged && fx.bug.len() == 0 && fx.uncovered.len() == 0 && fx.res.code == fmt_cmd.EXIT_USER && fx.first_code == fmt_cmd.EXIT_USER, fx.bug.as_str());
+    let want = "fn get() -> u32 {\n    return 1u32;\n}\n\nfn main() -> i32 {\n    let _ = get();\n    return 0;\n}\n\nstruct S(u32);\n";
+    debug.assert(fx.applied == 1 && text.eq_str(got.as_slice(), want), text.lossy_str(got.as_slice()).as_str());
+}
+
+test fn a_library_keeps_the_rec_of_its_api() {
+    let dir = test_kit.scratch_dir("fix-lib");
+    debug.assert(io.create_dir_all(f"{dir}/src".as_str()).is_ok(), "make src");
+    debug.assert(io.write_file(f"{dir}/stave.toml".as_str(), mem.str_bytes("name = \"walk\"\nkind = \"lib\"\n")).is_ok(), "write the manifest");
+    let src = "pub rec fn apply(f: fn(u32) -> u32, x: u32) -> u32 {\n    return f(x);\n}\n\npub rec fn twice(x: u32) -> u32 {\n    return inner(x) +% x;\n}\n\nrec fn inner(x: u32) -> u32 {\n    return x;\n}\n\npub view struct H { pub f: fn(u32) -> u32 }\n\nrec fn held(h: &H, x: u32) -> u32 {\n    return (h.f)(x);\n}\n\nrec fn via(h: &H, x: u32) -> u32 {\n    return held(h, x);\n}\n\npub fn run(h: &H, x: u32) -> u32 {\n    return via(h, x);\n}\n";
+    debug.assert(io.write_file(f"{dir}/src/lib.stv".as_str(), mem.str_bytes(src)).is_ok(), "write lib.stv");
+    let (fx, got) = fix_at(dir.as_str());
+    test_kit.remove_tree(dir.as_str());
+    let want = "pub rec fn apply(f: fn(u32) -> u32, x: u32) -> u32 {\n    return f(x);\n}\n\npub rec fn twice(x: u32) -> u32 {\n    return inner(x) +% x;\n}\n\nfn inner(x: u32) -> u32 {\n    return x;\n}\n\npub view struct H { pub f: fn(u32) -> u32 }\n\nrec fn held(h: &H, x: u32) -> u32 {\n    return (h.f)(x);\n}\n\nrec fn via(h: &H, x: u32) -> u32 {\n    return held(h, x);\n}\n\npub fn run(h: &H, x: u32) -> u32 {\n    return via(h, x);\n}\n";
+    debug.assert(fx.converged && fx.bug.len() == 0 && fx.applied == 1, text.lossy_str(fx.res.err.as_slice()).as_str());
+    debug.assert(text.eq_str(got.as_slice(), want), text.lossy_str(got.as_slice()).as_str());
+}
+
+test fn a_failed_write_changes_no_file() {
+    let dir = test_kit.scratch_dir("fix-write");
+    debug.assert(io.create_dir_all(f"{dir}/src".as_str()).is_ok(), "make src");
+    debug.assert(io.write_file(f"{dir}/stave.toml".as_str(), mem.str_bytes("name = \"two\"\n")).is_ok(), "write the manifest");
+    let (a, b) = ("fn main() {}\n", "pub fn one() -> u32 { return 1; }\n");
+    debug.assert(io.write_file(f"{dir}/src/main.stv".as_str(), mem.str_bytes(a)).is_ok(), "write main.stv");
+    debug.assert(io.write_file(f"{dir}/src/util.stv".as_str(), mem.str_bytes(b)).is_ok(), "write util.stv");
+    let tgt = loops_cmd.target_of("x86_64-linux").unwrap();
+    let fl = files.discover(dir.as_str(), test_kit.repo("std").as_str(), test_kit.repo("runtime").as_str(), &tgt);
+    let set = source.read_all(&fl);
+    let ft = diag_out.file_table(&fl, dir.as_str());
+    let mut changed = vec.Vec::<u32>.new();
+    let mut gone = string.String.new();
+    for f in 0..set.files() {
+        if !fl.pkg_root.as_slice()[fl.file_pkg.as_slice()[f] as usize] { continue; }
+        changed.push(f as% u32);
+        let p = fl.abs_path.get_ref(f).as_str();
+        if text.ends_with(mem.str_bytes(p), mem.str_bytes("util.stv")) { gone = string.String.from_str(p); }
+    }
+    // the texts are those read; util.stv is gone before the write, so its write fails
+    debug.assert(changed.len() == 2 && gone.len() > 0 && io.remove_file(gone.as_str()).is_ok(), "two root files, util.stv removed");
+    let main_at = f"{dir}/src/main.stv";
+    let ino = io.metadata(main_at.as_str()).unwrap().ino;
+    let ok = fix_cmd.write_all(&fl, &ft, &set, changed.as_slice()).is_ok();
+    let left = io.read_dir(f"{dir}/src".as_str()).unwrap();
+    let same = io.metadata(main_at.as_str()).unwrap().ino == ino;
+    test_kit.remove_tree(dir.as_str());
+    debug.assert(!ok && left.len() == 1 && same, "no temporary file left, main.stv not replaced");
+}
+
+// The round's fix lets a later stage run: its errors are uncovered, not made by the fix. The
+// fixes are applied and the new errors listed.
+test fn errors_a_fix_uncovers_are_listed() {
+    let dir = test_kit.scratch_dir("fix-uncover");
+    let path = f"{dir}/main.stv";
+    let src = "import std.vec;\n\nfn get() -> u32 {\n    return 1u32;\n}\n\nfn grows() -> usize without(alloc) {\n    let mut v = vec.Vec::<u32>.new();\n    v.push(1u32);\n    return v.len();\n}\n\nfn main() -> i32 {\n    get();\n    let mut a: u32 = 1u32;\n    let r = &mut a;\n    let s = &mut a;\n    *r = 2u32;\n    *s = 3u32;\n    return (grows() as% u32 +% a) as% i32;\n}\n";
+    debug.assert(io.write_file(path.as_str(), mem.str_bytes(src)).is_ok(), "write the scratch file");
+    let (fx, got) = fix_at(path.as_str());
+    test_kit.remove_tree(dir.as_str());
+    debug.assert(fx.converged && fx.bug.len() == 0 && fx.applied == 1 && fx.res.code == fmt_cmd.EXIT_USER, fx.bug.as_str());
+    debug.assert(test_kit.has(got.as_slice(), "    let _ = get();\n"), text.lossy_str(got.as_slice()).as_str());
+    debug.assert(test_kit.has(fx.uncovered.as_bytes(), "E0501 at ") || test_kit.has(fx.uncovered.as_bytes(), "E1401 at "), fx.uncovered.as_str());
+}
+
+// `--suggest`'s whole-program effect route refused: the plain route runs again, as a check
+// without `--suggest` does, and there is no suggestion and no internal error.
+test fn a_refused_suggestion_route_checks_as_plain() {
+    let dir = test_kit.scratch_dir("fix-wide");
+    let path = f"{dir}/main.stv";
+    let src = "pub fn sum(a: u32, b: u32) -> u32 {\n    return a +% b;\n}\n\nfn main() -> i32 {\n    return sum(1u32, 2u32) as% i32;\n}\n";
+    debug.assert(io.write_file(path.as_str(), mem.str_bytes(src)).is_ok(), "write the scratch file");
+    let tgt = loops_cmd.target_of("x86_64-linux").unwrap();
+    let fl = files.discover(path.as_str(), test_kit.repo("std").as_str(), test_kit.repo("runtime").as_str(), &tgt);
+    let set = source.read_all(&fl);
+    let mut cli = build_cmd.Cli.defaults(false);
+    cli.root = string.String.from_str(path.as_str());
+    cli.suggest = true;
+    cli.suggest_codes.push(1508);
+    let wide = build_cmd.execute_set(&cli, &fl, &set, &tgt);
+    cli.refuse_wide = true;
+    let plain = build_cmd.execute_set(&cli, &fl, &set, &tgt);
+    test_kit.remove_tree(dir.as_str());
+    debug.assert(wide.code == fmt_cmd.EXIT_OK && test_kit.has(wide.err.as_slice(), "suggestion[E1508]"), text.lossy_str(wide.err.as_slice()).as_str());
+    debug.assert(plain.code == fmt_cmd.EXIT_OK && !test_kit.has(plain.err.as_slice(), "E1508"), text.lossy_str(plain.err.as_slice()).as_str());
+}
+
+// A round whose check has an error takes only the fixes of errors: with a body cut out of the call
+// graph, `a` and `b` look like they are on no cycle, and cutting their `rec` with the `let _ =`
+// fix would make E1402 once the body is back. The next round's check is clean and has no E1411.
+test fn a_round_with_errors_takes_only_the_fixes_of_errors() {
+    let dir = test_kit.scratch_dir("fix-errors-only");
+    let path = f"{dir}/main.stv";
+    let src = "fn get() -> u32 {\n    return 1u32;\n}\n\nrec fn a(x: u32) -> u32 {\n    if x == 0u32 { return 0u32; }\n    get();\n    return b(x - 1u32);\n}\n\nrec fn b(x: u32) -> u32 {\n    return a(x);\n}\n\nfn main() -> i32 {\n    return a(3u32) as% i32;\n}\n";
+    debug.assert(io.write_file(path.as_str(), mem.str_bytes(src)).is_ok(), "write the scratch file");
+    let (fx, got) = fix_at(path.as_str());
+    test_kit.remove_tree(dir.as_str());
+    debug.assert(fx.converged && fx.bug.len() == 0 && fx.uncovered.len() == 0 && fx.res.code == fmt_cmd.EXIT_OK && fx.applied == 1, fx.bug.as_str());
+    let want = "fn get() -> u32 {\n    return 1u32;\n}\n\nrec fn a(x: u32) -> u32 {\n    if x == 0u32 { return 0u32; }\n    let _ = get();\n    return b(x - 1u32);\n}\n\nrec fn b(x: u32) -> u32 {\n    return a(x);\n}\n\nfn main() -> i32 {\n    return a(3u32) as% i32;\n}\n";
+    debug.assert(text.eq_str(got.as_slice(), want), text.lossy_str(got.as_slice()).as_str());
+}
+
+// E1411 on a program with an error has no fix (case `errors`): the body with the error has no
+// calls in the graph, so the cycle through it is not seen. A type error in the cycle, and a
+// resolve error in a third fn on it.
+test fn rec_stays_while_the_program_has_errors() {
+    let dir = test_kit.scratch_dir("fix-rec-errors");
+    let srcs = ["rec fn a(x: u32) -> u32 {\n    if x == 0u32 { return 0u32; }\n    let y: bool = 1u32;\n    return b(x - 1u32);\n}\n\nrec fn b(x: u32) -> u32 {\n    return a(x);\n}\n\nfn main() -> i32 {\n    return a(3u32) as% i32;\n}\n", "rec fn a(x: u32) -> u32 {\n    if x == 0u32 { return 0u32; }\n    return c(x - 1u32);\n}\n\nfn c(x: u32) -> u32 {\n    let y = nothing_here;\n    return a(x);\n}\n\nfn main() -> i32 {\n    return a(3u32) as% i32;\n}\n"];
+    for k in 0..srcs.len() {
+        let path = f"{dir}/main{k}.stv";
+        debug.assert(io.write_file(path.as_str(), mem.str_bytes(srcs[k])).is_ok(), "write the scratch file");
+        let (fx, got) = fix_at(path.as_str());
+        debug.assert(fx.bug.len() == 0 && fx.applied == 0 && fx.res.code == fmt_cmd.EXIT_USER && text.eq_str(got.as_slice(), srcs[k]), fx.bug.as_str());
+        debug.assert(test_kit.has(fx.first_err.as_slice(), "keep `rec` until the errors are fixed"), text.lossy_str(fx.first_err.as_slice()).as_str());
+    }
+    test_kit.remove_tree(dir.as_str());
+}
+
+// The parser stops at an item's first syntax error: the errors after it are uncovered by the fix
+// of that one, not made. Several `::` in two items take a round each; an E0004 in the next
+// statement is listed and written.
+test fn errors_the_parser_skipped_are_uncovered() {
+    let dir = test_kit.scratch_dir("fix-skipped");
+    let path = f"{dir}/main.stv";
+    let src = "fn pick(o: Option<u32>) -> u32 {\n    match o {\n        Option::Some(v) => { return v; }\n        Option::None => { return 0u32; }\n    }\n}\n\nfn main() -> i32 {\n    let a = Option::Some(1u32);\n    let b = Option::Some(Option::Some(2u32));\n    return pick(a) as% i32;\n}\n";
+    debug.assert(io.write_file(path.as_str(), mem.str_bytes(src)).is_ok(), "write the scratch file");
+    let (fx, got) = fix_at(path.as_str());
+    debug.assert(fx.converged && fx.bug.len() == 0 && fx.uncovered.len() == 0 && fx.res.code == fmt_cmd.EXIT_OK, fx.bug.as_str());
+    debug.assert(!test_kit.has(got.as_slice(), "::") && test_kit.has(got.as_slice(), "Option.Some(Option.Some(2u32))"), text.lossy_str(got.as_slice()).as_str());
+    let src2 = "fn main() -> i32 {\n    let a = Option::Some(1u32) ;\n    let b = 1u32 + + 2u32;\n    return 0;\n}\n";
+    debug.assert(io.write_file(path.as_str(), mem.str_bytes(src2)).is_ok(), "write the scratch file");
+    let (fx2, got2) = fix_at(path.as_str());
+    test_kit.remove_tree(dir.as_str());
+    debug.assert(fx2.converged && fx2.bug.len() == 0 && fx2.res.code == fmt_cmd.EXIT_USER && test_kit.has(fx2.uncovered.as_bytes(), "E0004 at "), fx2.bug.as_str());
+    debug.assert(test_kit.has(got2.as_slice(), "    let a = Option.Some(1u32) ;\n"), text.lossy_str(got2.as_slice()).as_str());
+}
+
+// No exact fix makes a parse error, so the rule is checked on its own: of new errors judged by a
+// check whose earliest error is a parse error, one from the parse before the text the parser did
+// not read is made, one in that text is not, an item cut error there is (the cut reads every
+// item), and one from a later stage is not.
+test fn a_made_parse_error_is_told_from_a_skipped_one() {
+    let mut now = fix_cmd.Errs.{ code: vec.Vec::<u16>.new(), file: vec.Vec::<u32>.new(), start: vec.Vec::<u32>.new(), size: vec.Vec::<u32>.new(), stage: vec.Vec::<u8>.new() };
+    let rows = [(diag.AT_PARSE, 10u32), (diag.AT_PARSE, 20u32), (diag.AT_ITEMS, 20u32), (diag.AT_RESOLVE, 5u32)];
+    for k in 0..rows.len() {
+        let (st, at) = rows[k];
+        now.code.push(23);
+        now.file.push(0);
+        now.start.push(at);
+        now.size.push(1);
+        now.stage.push(st);
+    }
+    let mut skip = fix_cmd.Skips.{ file: vec.Vec::<u32>.new(), lo: vec.Vec::<u32>.new(), hi: vec.Vec::<u32>.new() };
+    skip.file.push(0);
+    skip.lo.push(12);
+    skip.hi.push(40);
+    let made = fix_cmd.made_of(&now, &[0u32, 1, 2, 3], diag.AT_PARSE, &skip);
+    debug.assert(made.len() == 2 && made.as_slice()[0] == 0 && made.as_slice()[1] == 2, "made: the parse error before the skipped text and the cut error in it");
+}
+
+// A syntax error at the end of the file, in the text the parser did not read after a `::` in the
+// file's last item, is uncovered by the fix of that `::`: with a trailing newline or without one.
+test fn an_error_at_the_end_of_the_file_is_uncovered() {
+    let dir = test_kit.scratch_dir("fix-eof");
+    let path = f"{dir}/main.stv";
+    let srcs = ["fn main() -> i32 {\n    return 0;\n}\n\nconst C: Option<u32> = Option::None", "fn main() -> i32 {\n    return 0;\n}\n\nconst C: Option<u32> = Option::None\n"];
+    for k in 0..srcs.len() {
+        debug.assert(io.write_file(path.as_str(), mem.str_bytes(srcs[k])).is_ok(), "write the scratch file");
+        let (fx, got) = fix_at(path.as_str());
+        debug.assert(fx.converged && fx.bug.len() == 0 && fx.res.code == fmt_cmd.EXIT_USER && test_kit.has(fx.uncovered.as_bytes(), "E0004 at "), fx.bug.as_str());
+        debug.assert(test_kit.has(got.as_slice(), "= Option.None"), text.lossy_str(got.as_slice()).as_str());
+    }
+    test_kit.remove_tree(dir.as_str());
+}
+
+// Every edit owns the text it puts in a skipped span, wherever it lands: a replacement inside
+// [10, 40) and an insertion further in cut the span, and an error in either text is made.
+test fn an_edit_in_skipped_text_owns_its_text() {
+    let mut fx = diag_out.Fixes.new();
+    fx.code.push(23);
+    fx.error.push(true);
+    fx.file.push(0);
+    fx.start.push(20);
+    fx.size.push(2);
+    fx.text.push(mem.str_bytes("xyz"));
+    fx.file.push(0);
+    fx.start.push(30);
+    fx.size.push(0);
+    fx.text.push(mem.str_bytes("ab"));
+    fx.lo.push(2);
+    fx.skip_file.push(0);
+    fx.skip_lo.push(10);
+    fx.skip_hi.push(40);
+    let sk = fix_cmd.moved_skips(&fx, &[1u32, 0]);
+    let want = [(10u32, 20u32), (23u32, 31u32), (33u32, 43u32)];
+    debug.assert(sk.file.len() == want.len(), "three parts");
+    for k in 0..want.len() {
+        let (a, b) = want[k];
+        debug.assert(sk.file.as_slice()[k] == 0 && sk.lo.as_slice()[k] == a && sk.hi.as_slice()[k] == b, "a part around the edits");
+    }
+    let mut now = fix_cmd.Errs.{ code: vec.Vec::<u16>.new(), file: vec.Vec::<u32>.new(), start: vec.Vec::<u32>.new(), size: vec.Vec::<u32>.new(), stage: vec.Vec::<u8>.new() };
+    let at = [21u32, 32u32, 25u32];
+    for k in 0..at.len() {
+        now.code.push(4);
+        now.file.push(0);
+        now.start.push(at[k]);
+        now.size.push(1);
+        now.stage.push(diag.AT_PARSE);
+    }
+    let made = fix_cmd.made_of(&now, &[0u32, 1, 2], diag.AT_PARSE, &sk);
+    debug.assert(made.len() == 2 && made.as_slice()[0] == 0 && made.as_slice()[1] == 1, "made: the errors in the replacement and in the insertion");
+}

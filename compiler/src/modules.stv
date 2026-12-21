@@ -45,9 +45,11 @@ pub const NONE: u32 = idx.NONE;
 const B_DOT: u8 = 46;
 
 pub struct Modules {
-    // per package rank: its name S, its root module (NONE for a built-in package or none)
+    // per package rank: its name S, its root module (NONE for a built-in package or none), and
+    // whether it is a library (`kind = "lib"`)
     pub pkg_sym: vec.Vec<u32>,
     pub pkg_root_mod: vec.Vec<u32>,
+    pub pkg_lib: vec.Vec<bool>,
     // dependency bindings: `dep_key[k]` = pair(package, name S), sorted, bound to `dep_to[k]`
     pub dep_key: vec.Vec<u64>,
     pub dep_to: vec.Vec<u32>,
@@ -149,6 +151,12 @@ pub fn tok_span(lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, g: u32) 
     let start = t.start.as_slice()[g as usize];
     let end = lx.token_end(set.file(f as usize), &t.kind.as_slice()[lo..hi], &t.start.as_slice()[lo..hi], i);
     return (f, start, (end as% u32) - start);
+}
+
+// The byte just past global token g.
+pub fn tok_end(lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, g: u32) -> u32 {
+    let (_, s, z) = tok_span(lx, set, t, g);
+    return s + z;
 }
 
 // The identifier chain `Ident ("." Ident)*` at global token g (empty unless g is an Ident).
@@ -292,6 +300,7 @@ fn module_table(fl: &files.FileList, nm: &intern.Interned) -> Modules {
     let mut md = Modules.{
         pkg_sym: vec.Vec::<u32>.new(),
         pkg_root_mod: col.filled(npkg, NONE),
+        pkg_lib: vec.Vec::<bool>.new(),
         dep_key: perm.gather(dkey.as_slice(), dperm.as_slice()),
         dep_to: perm.gather(dto.as_slice(), dperm.as_slice()),
         file_mod: file_mod,
@@ -325,6 +334,7 @@ fn module_table(fl: &files.FileList, nm: &intern.Interned) -> Modules {
         cycle_comp: vec.Vec::<u32>.new(),
     };
     md.pkg_sym.extend_from_slice(nm.pkg_str.as_slice());
+    md.pkg_lib.extend_from_slice(fl.pkg_lib.as_slice());
     md.path_off.push(0);
     md.text_off.push(0);
     md.seg_off.push(0);

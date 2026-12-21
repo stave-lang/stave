@@ -1,0 +1,22 @@
+//~ CHECK-ONLY
+// E0216's cut never deletes a comment: a cut whose bytes hold one has no edit, so `stave fix`
+// leaves `f` and `g`; `h` has no comment in its cut.
+fn f(x: u32) -> u32 requires(x < 10u32 // bound
+    && x < 20u32) { //~ WARNING E0216
+    return x;
+}
+
+fn g(x: u32) -> u32 requires(x < 10u32) // the bound
+    // keep me
+    requires(x < 20u32) { //~ WARNING E0216
+    return x;
+}
+
+// the bound
+fn h(x: u32) -> u32 requires(x < 10u32 && x < 20u32) { //~ WARNING E0216
+    return x;
+}
+
+fn main() -> i32 {
+    return (f(1u32) +% g(2u32) +% h(3u32)) as% i32;
+}

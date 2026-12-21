@@ -196,6 +196,10 @@ pub struct Meta {
     pub kind: Kind,
     // the owner's user id
     pub uid: u32,
+    // the owner's group id
+    pub gid: u32,
+    // the number of hard links
+    pub nlink: u64,
     // the permission bits (`st_mode & 0o7777`)
     pub perm: u32,
     pub dev: u64,
@@ -233,6 +237,8 @@ fn fstat_meta(fd: i32) -> Result<Meta, Error> {
     return Result.Ok(Meta.{
         kind: kind_of_mode(mode),
         uid: stat_field(&st, os.STAT_UID_OFF, 4) as% u32,
+        gid: stat_field(&st, os.STAT_GID_OFF, 4) as% u32,
+        nlink: stat_field(&st, os.STAT_NLINK_OFF, os.STAT_NLINK_LEN),
         perm: mode & 4095,
         dev: stat_field(&st, os.STAT_DEV_OFF, 8),
         ino: stat_field(&st, os.STAT_INO_OFF, 8),
@@ -377,6 +383,17 @@ pub fn write_file_atomic_synced(path: &str, bytes: &[u8], mode: u32) -> Result<(
 
 fn atomic_write(path: &str, bytes: &[u8], mode: u32, sync: bool) -> Result<(), Error> {
     let dst_z = c_path(path)?;
+    let tmp = temp_z(path, bytes, mode, sync)?;
+    let res = rename_z(tmp.as_slice(), dst_z.as_slice());
+    if res.is_err() {
+        let _ = unsafe("tmp is NUL-terminated and alive during the call") unlinkat_retry(os.AT_FDCWD, mem.slice_ptr(tmp.as_slice()), 0);
+    }
+    return res;
+}
+
+// Writes `bytes` as a fresh temporary `.NAME.tmp.PID.SEQ` in `path`'s directory and returns its
+// NUL-terminated path; the temporary is removed on error.
+fn temp_z(path: &str, bytes: &[u8], mode: u32, sync: bool) -> Result<vec.Vec<u8>, Error> {
     let (dir_hi, name_lo, name_hi) = atomic_parts(path)?;
     let pb = mem.str_bytes(path);
     let dir = if dir_hi == 0 then mem.str_bytes(".") else &pb[0..dir_hi];
@@ -405,14 +422,31 @@ fn atomic_write(path: &str, bytes: &[u8], mode: u32, sync: bool) -> Result<(), E
         fd = r as% i32;
         break;
     }
-    let mut res = write_fd_and_close(fd, bytes, mode, true, sync);
-    if res.is_ok() {
-        res = rename_z(tmp.as_slice(), dst_z.as_slice());
+    match write_fd_and_close(fd, bytes, mode, true, sync) {
+        Result.Ok(_) => {}
+        Result.Err(e) => {
+            let _ = unsafe("tmp is NUL-terminated and alive during the call") unlinkat_retry(os.AT_FDCWD, mem.slice_ptr(tmp.as_slice()), 0);
+            return Result.Err(e);
+        }
     }
-    if res.is_err() {
-        let _ = unsafe("tmp is NUL-terminated and alive during the call") unlinkat_retry(os.AT_FDCWD, mem.slice_ptr(tmp.as_slice()), 0);
+    return Result.Ok(tmp);
+}
+
+// The first half of `write_file_atomic`: writes `bytes` with `mode` as a fresh temporary file in
+// `path`'s directory and returns its path, for the caller to `rename` over `path` or
+// `remove_file`, so several files can be replaced only once all of them are written.
+pub fn write_temp(path: &str, bytes: &[u8], mode: u32) -> Result<string.String, Error> {
+    let mut tmp = temp_z(path, bytes, mode, false)?;
+    let _ = tmp.pop();
+    match string.String.from_utf8(tmp) {
+        Result.Ok(t) => { return Result.Ok(t); }
+        Result.Err(raw) => {
+            let mut z = raw;
+            z.push(0);
+            let _ = unsafe("z is NUL-terminated and alive during the call") unlinkat_retry(os.AT_FDCWD, mem.slice_ptr(z.as_slice()), 0);
+            return Result.Err(made(Error.InvalidInput));
+        }
     }
-    return res;
 }
 
 pub enum Kind {

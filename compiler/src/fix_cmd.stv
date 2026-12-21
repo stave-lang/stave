@@ -1,0 +1,994 @@
+// `stave fix [PKG_DIR] [--dry-run] [--suggest[=SEL]] [--class CODES] [--target T] [--diagnostics
+// human|json]` (contracts/cli.md): checks the program as `stave check` does and applies the exact
+// fixes of its diagnostics (with `--suggest`, of the selected suggestions too) in rounds, in
+// memory: each round applies the fixes whose edits overlap no fix taken before it (diagnostic
+// order) and checks again. Only files of the root package change. The rounds end at a check with
+// no exact fix left; one still left after `ROUNDS` rounds is a fix that does not remove its
+// diagnostic, an internal error, as is a round that adds an error. Then the changed files that
+// were formatted are formatted again, and the files are written, or, with `--dry-run`, printed as
+// a unified diff on stdout.
+import build_cmd;
+import conf_annot;
+import conf_spec;
+import diag;
+import diag_out;
+import diag_reg;
+import dup_cmd;
+import files;
+import fmt_cmd;
+import loops_cmd;
+import paths;
+import pretty;
+import shim_cache;
+import source;
+import suggest;
+import text;
+import prims.col;
+import prims.search;
+import std.env;
+import std.idx;
+import std.io;
+import std.mem;
+import std.string;
+import std.vec;
+
+pub const ROUNDS: u32 = 8;
+
+const NONE: u32 = idx.NONE;
+
+const USAGE: &str = "usage: stave fix [PKG_DIR] [--dry-run] [--suggest[=SEL]] [--class CODES] [--target T] [--diagnostics human|json]";
+
+pub struct Opts {
+    pub root: string.String,
+    pub dry_run: bool,
+    pub suggest: bool,
+    pub codes: vec.Vec<u16>,
+    // with `has_class`, the only codes whose fixes apply
+    pub has_class: bool,
+    pub class: vec.Vec<u16>,
+    pub target: string.String,
+    pub json: bool,
+}
+
+pub fn opts() -> Opts {
+    return Opts.{ root: string.String.from_str("."), dry_run: false, suggest: false, codes: vec.Vec::<u16>.new(), has_class: false, class: vec.Vec::<u16>.new(), target: string.String.from_str(dup_cmd.host_target_name()), json: false };
+}
+
+// Whether a shape of registry row r has a fix `stave fix` applies: `exact`, with edits, keeping
+// every run.
+fn has_exact_fix(reg: &diag_reg.Registry, r: usize) -> bool {
+    for sh in (reg.shape_first.as_slice()[r] as usize)..(reg.shape_first.as_slice()[r + 1] as usize) {
+        let keeps = reg.shape_preserves.as_slice()[sh];
+        let edits = reg.edit_first.as_slice()[sh] < reg.edit_first.as_slice()[sh + 1];
+        if reg.shape_has_fix.as_slice()[sh] && reg.shape_applicability.as_slice()[sh] == 0 && edits && (keeps == diag_reg.PRESERVES_UNSAID || keeps == diag_reg.PRESERVES_ALL) { return true; }
+    }
+    return false;
+}
+
+// The codes of `--class`: registered codes with a fix `stave fix` applies, comma-separated.
+fn parse_class(v: &[u8], o: &mut Opts) -> Result<(), string.String> {
+    let reg = diag_reg.Registry.load();
+    let mut lo: usize = 0;
+    for k in 0..v.len() + 1 {
+        if k < v.len() && v[k] != 44 { continue; }
+        let w = &v[lo..k];
+        lo = k + 1;
+        let n = match conf_annot.code_of(w) {
+            Option.Some(c) => c,
+            Option.None => 0u16,
+        };
+        if !reg.has_code(n) {
+            let s = text.string_of(w);
+            return Result.Err(f"--class takes registered codes, not `{s}`");
+        }
+        if !has_exact_fix(&reg, reg.row(n)) {
+            let s = text.string_of(w);
+            return Result.Err(f"--class: `{s}` has no exact fix to apply");
+        }
+        o.class.push(n);
+        if reg.severity.as_slice()[reg.row(n)] == diag_reg.SEV_SUGGESTION {
+            o.suggest = true;
+            if !search.contains(o.codes.as_slice(), n) { o.codes.push(n); }
+        }
+    }
+    return Result.Ok(());
+}
+
+// Parses the arguments after `fix`. `Ok(true)` requests the usage line.
+pub fn parse_fix_args(args: &[string.String], o: &mut Opts) -> Result<bool, string.String> {
+    let mut root_set = false;
+    let mut seen_suggest = false;
+    let mut seen_target = false;
+    let mut seen_diag = false;
+    let mut i: usize = 0;
+    while i < args.len() {
+        let a = &args[i];
+        i = i + 1;
+        let ab = a.as_bytes();
+        if text.eq_str(ab, "--") { return Result.Err(string.String.from_str("`--` is only accepted by `stave run`, not `stave fix`")); }
+        if text.eq_str(ab, "-h") || text.eq_str(ab, "--help") { return Result.Ok(true); }
+        if ab.len() == 0 || ab[0] != 45 || ab.len() == 1 {
+            if root_set { return Result.Err(f"unexpected argument `{a}`"); }
+            o.root = string.String.from_str(a.as_str());
+            root_set = true;
+            continue;
+        }
+        let (flag, inline) = loops_cmd.split_long_flag(a);
+        let fb = flag.as_bytes();
+        if !fmt_cmd.known_flag(fb) { return Result.Err(f"unknown flag `{flag}`"); }
+        if text.eq_str(fb, "--dry-run") || text.eq_str(fb, "--suggest") {
+            let dry = text.eq_str(fb, "--dry-run");
+            if (dry && o.dry_run) || (!dry && seen_suggest) { return Result.Err(f"{flag} given twice"); }
+            if dry {
+                if inline.is_some() { return Result.Err(f"{flag} takes no value"); }
+                o.dry_run = true;
+                continue;
+            }
+            seen_suggest = true;
+            o.suggest = true;
+            let given = inline.is_some();
+            let sel = match inline {
+                Option.Some(v) => v,
+                Option.None => string.String.new(),
+            };
+            if given && sel.len() == 0 { return Result.Err(string.String.from_str("--suggest= needs a value")); }
+            suggest.parse_selection(sel.as_bytes(), &mut o.codes)?;
+            continue;
+        }
+        let takes = text.eq_str(fb, "--class") || text.eq_str(fb, "--target") || text.eq_str(fb, "--diagnostics");
+        if !takes { return Result.Err(f"`stave fix` does not take {flag}"); }
+        let mut v = string.String.new();
+        match inline {
+            Option.Some(x) => { v = x; }
+            Option.None => {
+                if i >= args.len() { return Result.Err(f"{flag} needs a value"); }
+                v = string.String.from_str(args[i].as_str());
+                i = i + 1;
+            }
+        }
+        if v.len() == 0 { return Result.Err(f"{flag} needs a non-empty value"); }
+        if text.eq_str(fb, "--class") {
+            if o.has_class { return Result.Err(f"{flag} given twice"); }
+            o.has_class = true;
+            parse_class(v.as_bytes(), o)?;
+        } else if text.eq_str(fb, "--target") {
+            if seen_target { return Result.Err(f"{flag} given twice"); }
+            seen_target = true;
+            o.target = v;
+        } else {
+            if seen_diag { return Result.Err(f"{flag} given twice"); }
+            seen_diag = true;
+            o.json = text.eq_str(v.as_bytes(), "json");
+            if !o.json && !text.eq_str(v.as_bytes(), "human") { return Result.Err(f"--diagnostics takes human or json, not `{v}`"); }
+        }
+    }
+    return Result.Ok(false);
+}
+
+// The rounds' result: the final text, the first and the last check, and what was applied.
+pub struct Fixed {
+    pub set: source.SourceSet,
+    pub res: build_cmd.BuildOut,
+    // the check of the sources as given: its exit status and stderr
+    pub first_code: i32,
+    pub first_err: vec.Vec<u8>,
+    pub applied: u32,
+    pub rounds: u32,
+    // the last check had no exact fix left to apply, or exited 2 or 3
+    pub converged: bool,
+    // the internal error that stopped the rounds (empty: none): a printer self-check failure on a
+    // changed file, or a round that made an error the program did not have
+    pub bug: string.String,
+    // the errors the rounds uncovered (`fix_set`), as `E0000 at path:line:col` in the final text
+    pub uncovered: string.String,
+}
+
+fn editable(fl: &files.FileList, set: &source.SourceSet, f: u32) -> bool {
+    if (f as usize) >= set.files() { return false; }
+    let pk = fl.file_pkg.as_slice()[f as usize] as usize;
+    return fl.pkg_root.as_slice()[pk] && !fl.pkg_builtin.as_slice()[pk];
+}
+
+fn overlaps(fx: &diag_out.Fixes, e: usize, taken: &[u32]) -> bool {
+    let (f, a, b) = (fx.file.as_slice()[e], fx.start.as_slice()[e], fx.start.as_slice()[e] + fx.size.as_slice()[e]);
+    for k in 0..taken.len() {
+        let x = taken[k] as usize;
+        if fx.file.as_slice()[x] != f { continue; }
+        let (c, d) = (fx.start.as_slice()[x], fx.start.as_slice()[x] + fx.size.as_slice()[x]);
+        if a == c || (a < d && c < b) { return true; }
+    }
+    return false;
+}
+
+// The fixes of a check with an error that `pick` held back (of the codes in `class`, when there
+// is one; in editable files): per code, `E0000` or `E0000 (n fixes)`, comma-separated; empty for
+// none.
+fn held_back(fx: &diag_out.Fixes, fl: &files.FileList, set: &source.SourceSet, has_class: bool, class: &[u16]) -> string.String {
+    let mut out = vec.Vec::<u8>.new();
+    if fx.err_code.len() == 0 { return text.string_of(out.as_slice()); }
+    let mut codes = vec.Vec::<u16>.new();
+    let mut count = vec.Vec::<u32>.new();
+    for g in 0..fx.groups() {
+        let c = fx.code.as_slice()[g];
+        if fx.error.as_slice()[g] || (has_class && !search.contains(class, c)) { continue; }
+        let mut ours = true;
+        for e in (fx.lo.as_slice()[g] as usize)..(fx.lo.as_slice()[g + 1] as usize) { ours = ours && editable(fl, set, fx.file.as_slice()[e]); }
+        if !ours { continue; }
+        let mut at = codes.len();
+        for k in 0..codes.len() {
+            if codes.as_slice()[k] == c { at = k; }
+        }
+        if at == codes.len() {
+            codes.push(c);
+            count.push(0);
+        }
+        let was = count.as_slice()[at];
+        count.as_mut_slice()[at] = was + 1;
+    }
+    for k in 0..codes.len() {
+        if k > 0 { diag_out.push_str(&mut out, ", "); }
+        out.extend_from_slice(conf_spec.code_text(codes.as_slice()[k]).as_bytes());
+        let n = count.as_slice()[k];
+        if n > 1 {
+            diag_out.push_str(&mut out, " (");
+            text.push_u64(&mut out, n as u64);
+            diag_out.push_str(&mut out, " fixes)");
+        }
+    }
+    return text.string_of(out.as_slice());
+}
+
+// The edits of the fixes one round takes: every group in diagnostic order whose code applies and
+// whose edits are all in editable files and overlap none taken before, its own included. With an
+// error in the check, only the fixes of errors: a warning's or a suggestion's fix rests on facts
+// of the whole program, and a later stage skips the bodies with errors.
+fn pick(fx: &diag_out.Fixes, fl: &files.FileList, set: &source.SourceSet, has_class: bool, class: &[u16], groups: &mut u32) -> vec.Vec<u32> {
+    let mut taken = vec.Vec::<u32>.new();
+    let errors_only = fx.err_code.len() > 0;
+    for g in 0..fx.groups() {
+        if has_class && !search.contains(class, fx.code.as_slice()[g]) { continue; }
+        if errors_only && !fx.error.as_slice()[g] { continue; }
+        let (lo, hi) = (fx.lo.as_slice()[g] as usize, fx.lo.as_slice()[g + 1] as usize);
+        let before = taken.len();
+        let mut ok = true;
+        for e in lo..hi {
+            ok = ok && editable(fl, set, fx.file.as_slice()[e]) && !overlaps(fx, e, taken.as_slice());
+            taken.push(e as% u32);
+        }
+        if ok {
+            *groups = *groups + 1;
+        } else {
+            taken.truncate(before);
+        }
+    }
+    return taken;
+}
+
+// The sources with the taken edits applied (no two overlap, so their order by start is total).
+fn apply(set: &source.SourceSet, fx: &diag_out.Fixes, taken: &[u32]) -> source.SourceSet {
+    let mut out = source.SourceSet.{ bytes: vec.Vec::<u8>.new(), file_off: vec.Vec::<u64>.new(), read_err: vec.Vec::<u8>.new() };
+    out.file_off.push(0);
+    let order = text.sorted(taken.len(), fn(a: u32, b: u32) -> bool { return fx.start.as_slice()[taken[a as usize] as usize] < fx.start.as_slice()[taken[b as usize] as usize]; });
+    for f in 0..set.files() {
+        let src = set.file(f);
+        let mut at: usize = 0;
+        for k in 0..order.len() {
+            let e = taken[order.as_slice()[k] as usize] as usize;
+            if fx.file.as_slice()[e] as usize != f { continue; }
+            let s = fx.start.as_slice()[e] as usize;
+            out.bytes.extend_from_slice(&src[at..s]);
+            out.bytes.extend_from_slice(fx.text.get(e));
+            at = s + fx.size.as_slice()[e] as usize;
+        }
+        out.bytes.extend_from_slice(&src[at..src.len()]);
+        out.read_err.push(set.read_err.as_slice()[f]);
+        out.file_off.push(out.bytes.len() as u64);
+    }
+    return out;
+}
+
+// Where offset p of file f is after the taken edits: an edit wholly before it shifts it, one
+// around it maps it to the end of the replacement. An insertion at a span's end (`end`) is after
+// the span.
+fn moved(fx: &diag_out.Fixes, taken: &[u32], f: u32, p: u32, end: bool) -> u32 {
+    let mut q = p as i64;
+    for k in 0..taken.len() {
+        let e = taken[k] as usize;
+        if fx.file.as_slice()[e] != f { continue; }
+        let (s, z, n) = (fx.start.as_slice()[e] as i64, fx.size.as_slice()[e] as i64, fx.text.get(e).len() as% i64);
+        let at = p as i64;
+        if s + z <= at && (!end || s < at) {
+            q = q + n - z;
+        } else if s < at && at < s + z {
+            q = q + s + n - at;
+        }
+    }
+    return q as% u32;
+}
+
+// Errors as the guard compares them: (code, file, start, size) and the stage that reported each.
+pub struct Errs {
+    pub code: vec.Vec<u16>,
+    pub file: vec.Vec<u32>,
+    pub start: vec.Vec<u32>,
+    pub size: vec.Vec<u32>,
+    pub stage: vec.Vec<u8>,
+}
+
+// The text a check's parser did not read (`diag_syn.skipped`), as (file, start, end).
+pub struct Skips {
+    pub file: vec.Vec<u32>,
+    pub lo: vec.Vec<u32>,
+    pub hi: vec.Vec<u32>,
+}
+
+// The skips of fx as the taken edits move them, cut around each edit in them: the text an edit
+// inserts or replaces is the edit's, never skipped, wherever it lands.
+pub fn moved_skips(fx: &diag_out.Fixes, taken: &[u32]) -> Skips {
+    let mut out = Skips.{ file: vec.Vec::<u32>.new(), lo: vec.Vec::<u32>.new(), hi: vec.Vec::<u32>.new() };
+    let order = text.sorted(taken.len(), fn(a: u32, b: u32) -> bool { return fx.start.as_slice()[taken[a as usize] as usize] < fx.start.as_slice()[taken[b as usize] as usize]; });
+    for k in 0..fx.skip_file.len() {
+        let (f, lo, hi) = (fx.skip_file.as_slice()[k], fx.skip_lo.as_slice()[k], fx.skip_hi.as_slice()[k]);
+        // the start of the part of the span after the edits so far
+        let mut c = lo;
+        for j in 0..order.len() {
+            let e = taken[order.as_slice()[j] as usize] as usize;
+            if fx.file.as_slice()[e] != f { continue; }
+            let (s, z) = (fx.start.as_slice()[e], fx.size.as_slice()[e]);
+            if s >= hi { break; }
+            if s > c { push_skip(&mut out, fx, taken, f, c, s); }
+            if s + z > c { c = s + z; }
+        }
+        if c < hi { push_skip(&mut out, fx, taken, f, c, hi); }
+    }
+    return out;
+}
+
+// Adds the part [a, b) of a skip of file f, as the taken edits move it: an edit ending at a or
+// inserting there comes before it, one starting at b after it.
+fn push_skip(out: &mut Skips, fx: &diag_out.Fixes, taken: &[u32], f: u32, a: u32, b: u32) {
+    out.file.push(f);
+    out.lo.push(moved(fx, taken, f, a, false));
+    out.hi.push(moved(fx, taken, f, b, true));
+}
+
+// The errors `added` of now that a round made, judged by the check whose fixes it took: its
+// earliest error stage `reached` (`first_stage`) and the text its parser did not read (`skip`).
+// One from a stage no later than `reached` is made, unless it is from the parse or later and
+// starts in that text: the parser stops at an item's first syntax error, so the errors after it
+// were not seen. One from a later stage is not made: that stage skipped the bodies with errors.
+pub fn made_of(now: &Errs, added: &[u32], reached: u8, skip: &Skips) -> vec.Vec<u32> {
+    let mut out = vec.Vec::<u32>.new();
+    for k in 0..added.len() {
+        let i = added[k] as usize;
+        let st = now.stage.as_slice()[i];
+        if st > reached { continue; }
+        let (f, at) = (now.file.as_slice()[i], now.start.as_slice()[i]);
+        let mut hidden = false;
+        for j in 0..skip.file.len() {
+            hidden = hidden || (st >= diag.AT_PARSE && skip.file.as_slice()[j] == f && skip.lo.as_slice()[j] <= at && at < skip.hi.as_slice()[j]);
+        }
+        if !hidden { out.push(added[k]); }
+    }
+    return out;
+}
+
+fn errs_of(fx: &diag_out.Fixes) -> Errs {
+    let mut out = Errs.{ code: vec.Vec::<u16>.new(), file: vec.Vec::<u32>.new(), start: vec.Vec::<u32>.new(), size: vec.Vec::<u32>.new(), stage: vec.Vec::<u8>.new() };
+    out.code.extend_from_slice(fx.err_code.as_slice());
+    out.file.extend_from_slice(fx.err_file.as_slice());
+    out.start.extend_from_slice(fx.err_start.as_slice());
+    out.size.extend_from_slice(fx.err_size.as_slice());
+    out.stage.extend_from_slice(fx.err_stage.as_slice());
+    return out;
+}
+
+// The errors e as the taken edits of fx move them.
+fn moved_errs(e: &Errs, fx: &diag_out.Fixes, taken: &[u32]) -> Errs {
+    let mut out = Errs.{ code: vec.Vec::<u16>.new(), file: vec.Vec::<u32>.new(), start: vec.Vec::<u32>.new(), size: vec.Vec::<u32>.new(), stage: vec.Vec::<u8>.new() };
+    out.code.extend_from_slice(e.code.as_slice());
+    out.file.extend_from_slice(e.file.as_slice());
+    out.stage.extend_from_slice(e.stage.as_slice());
+    for k in 0..e.code.len() {
+        let (f, s, z) = (e.file.as_slice()[k], e.start.as_slice()[k], e.size.as_slice()[k]);
+        if f == NONE {
+            out.start.push(s);
+            out.size.push(z);
+            continue;
+        }
+        let a = moved(fx, taken, f, s, false);
+        out.start.push(a);
+        out.size.push(moved(fx, taken, f, s + z, true) - a);
+    }
+    return out;
+}
+
+// The errors of now that was does not hold (the multiset difference: an error that repeats needs
+// as many old ones); with `spans` false only code, file, and stage are compared.
+fn fresh(now: &Errs, was: &Errs, spans: bool) -> vec.Vec<u32> {
+    let mut used = col.filled(was.code.len(), false);
+    let mut out = vec.Vec::<u32>.new();
+    for k in 0..now.code.len() {
+        let mut hit = false;
+        for j in 0..was.code.len() {
+            if used.as_slice()[j] || was.code.as_slice()[j] != now.code.as_slice()[k] || was.file.as_slice()[j] != now.file.as_slice()[k] || was.stage.as_slice()[j] != now.stage.as_slice()[k] { continue; }
+            if spans && (was.start.as_slice()[j] != now.start.as_slice()[k] || was.size.as_slice()[j] != now.size.as_slice()[k]) { continue; }
+            used.as_mut_slice()[j] = true;
+            hit = true;
+            break;
+        }
+        if !hit { out.push(k as% u32); }
+    }
+    return out;
+}
+
+// Errors ks of e as `E0000 at path:line:col`, comma-separated.
+fn named(e: &Errs, ks: &[u32], set: &source.SourceSet, ft: &diag_out.FileTable) -> string.String {
+    let mut need = col.filled(ft.rank.len(), false);
+    for k in 0..ks.len() {
+        let f = e.file.as_slice()[ks[k] as usize];
+        if f != NONE { need.as_mut_slice()[f as usize] = true; }
+    }
+    let lines = diag_out.Lines.of_needed(set, ft, need.as_slice());
+    let mut out = vec.Vec::<u8>.new();
+    for k in 0..ks.len() {
+        let i = ks[k] as usize;
+        if k > 0 { diag_out.push_str(&mut out, ", "); }
+        let c = conf_spec.code_text(e.code.as_slice()[i]);
+        out.extend_from_slice(c.as_bytes());
+        let f = e.file.as_slice()[i];
+        if f == NONE { continue; }
+        let (ln, cl) = lines.line_col(f as usize, e.start.as_slice()[i]);
+        diag_out.push_str(&mut out, " at ");
+        out.extend_from_slice(ft.path.get(f as usize));
+        out.push(58);
+        text.push_u64(&mut out, ln);
+        out.push(58);
+        text.push_u64(&mut out, cl);
+    }
+    return text.string_of(out.as_slice());
+}
+
+// The first stage of the errors e reported (`diag.AT_LATE + 1` for none): a stage after it may not
+// have run, or have skipped a body with one of them.
+fn first_stage(e: &Errs) -> u8 {
+    let mut at = diag.AT_LATE + 1;
+    for k in 0..e.stage.len() {
+        if e.stage.as_slice()[k] < at { at = e.stage.as_slice()[k]; }
+    }
+    return at;
+}
+
+fn copy_set(set: &source.SourceSet) -> source.SourceSet {
+    let mut s = source.SourceSet.{ bytes: vec.Vec::<u8>.new(), file_off: vec.Vec::<u64>.new(), read_err: vec.Vec::<u8>.new() };
+    s.bytes.extend_from_slice(set.bytes.as_slice());
+    s.file_off.extend_from_slice(set.file_off.as_slice());
+    s.read_err.extend_from_slice(set.read_err.as_slice());
+    return s;
+}
+
+// cur with each file the rounds changed (from set0) formatted as `stave fmt` does, when its text
+// in set0 was already formatted: a file in another layout keeps it. Err: a printer self-check
+// failure. The bool: some file changed.
+fn reformat(set0: &source.SourceSet, cur: &source.SourceSet) -> Result<(source.SourceSet, bool), string.String> {
+    let mut pr = pretty.printer();
+    let mut out = source.SourceSet.{ bytes: vec.Vec::<u8>.new(), file_off: vec.Vec::<u64>.new(), read_err: vec.Vec::<u8>.new() };
+    out.file_off.push(0);
+    let mut fmt = vec.Vec::<u8>.new();
+    let mut any = false;
+    for f in 0..cur.files() {
+        let (old, now) = (set0.file(f), cur.file(f));
+        let mut keep = true;
+        if !text.eq(old, now) {
+            let p0 = pr.parse(old);
+            fmt.clear();
+            let r0 = pr.format(&p0, &mut fmt);
+            if r0 == pretty.OK && text.eq(fmt.as_slice(), old) {
+                let p = pr.parse(now);
+                fmt.clear();
+                let r = pr.format(&p, &mut fmt);
+                if r != pretty.OK && r != pretty.REFUSED {
+                    let what = pretty.internal_what(r);
+                    return Result.Err(f"fix: {what}");
+                }
+                if r == pretty.OK && !text.eq(fmt.as_slice(), now) {
+                    out.bytes.extend_from_slice(fmt.as_slice());
+                    keep = false;
+                    any = true;
+                }
+            }
+        }
+        if keep { out.bytes.extend_from_slice(now); }
+        out.read_err.push(cur.read_err.as_slice()[f]);
+        out.file_off.push(out.bytes.len() as u64);
+    }
+    return Result.Ok((out, any));
+}
+
+fn fixed(set: source.SourceSet, res: build_cmd.BuildOut, first_code: i32, first_err: vec.Vec<u8>, applied: u32, rounds: u32, converged: bool, bug: string.String) -> Fixed {
+    return Fixed.{ set: set, res: res, first_code: first_code, first_err: first_err, applied: applied, rounds: rounds, converged: converged, bug: bug, uncovered: string.String.new() };
+}
+
+// Runs the rounds on sources `set0` of `fl` with check options `cli` (its `fix` set here). A round
+// applies its edits to the text as it is; the files it changed are formatted once, after the last
+// round, and checked again. After each round the errors are compared with those of the check
+// before it, as its edits move them (code, file, span, and the stage that reported each). A new
+// one the round made (`made_of`) stops the rounds. Any other new one is uncovered, and listed
+// (`uncovered`): it is in text that check did not read, and the round took only fixes of errors
+// (`pick`), none whose claim rests on what a later stage decided.
+pub fn fix_set(cli: &mut build_cmd.Cli, fl: &files.FileList, set0: &source.SourceSet, target: &files.Target, has_class: bool, class: &[u16]) -> Fixed {
+    cli.fix = true;
+    let ft = diag_out.file_table(fl, loops_cmd.root_dir(cli.root.as_str()).as_str());
+    let mut cur = copy_set(set0);
+    let mut applied: u32 = 0;
+    let mut rounds: u32 = 0;
+    let mut first_code: i32 = 0;
+    let mut first_err = vec.Vec::<u8>.new();
+    // the earliest error stage of the check whose fixes the last round took, and the text its
+    // parser did not read
+    let mut reached: u8 = 0;
+    let mut skip = moved_skips(&diag_out.Fixes.new(), &[0u32][0..0]);
+    let mut was = errs_of(&diag_out.Fixes.new());
+    // the first check's errors, moved by every round since
+    let mut base = errs_of(&diag_out.Fixes.new());
+    loop {
+        let res = build_cmd.execute_set(cli, fl, &cur, target);
+        let now = errs_of(&res.fixes);
+        let checked = res.code != fmt_cmd.EXIT_USAGE && res.code != fmt_cmd.EXIT_BUG;
+        if rounds == 0 {
+            first_code = res.code;
+            first_err.extend_from_slice(res.err.as_slice());
+            base = errs_of(&res.fixes);
+        } else if checked {
+            let added = fresh(&now, &was, true);
+            let made = made_of(&now, added.as_slice(), reached, &skip);
+            if made.len() > 0 {
+                let list = named(&now, made.as_slice(), &cur, &ft);
+                let m = f"fix: round {rounds} of exact fixes made errors the program did not have: {list} (positions in the text after that round); nothing is written";
+                return fixed(cur, res, first_code, first_err, applied, rounds, false, m);
+            }
+        }
+        let mut groups: u32 = 0;
+        let taken = pick(&res.fixes, fl, &cur, has_class, class, &mut groups);
+        if !checked || taken.len() == 0 || rounds == ROUNDS {
+            if !checked || taken.len() > 0 || rounds == 0 { return fixed(cur, res, first_code, first_err, applied, rounds, !checked || taken.len() == 0, string.String.new()); }
+            let new_ones = fresh(&now, &base, true);
+            if new_ones.len() > 0 {
+                // the listed positions are those of the text written: it keeps its layout
+                let mut out = fixed(cur, res, first_code, first_err, applied, rounds, true, string.String.new());
+                out.uncovered = named(&now, new_ones.as_slice(), &out.set, &ft);
+                return out;
+            }
+            match reformat(set0, &cur) {
+                Result.Ok((next, any)) => {
+                    if !any { return fixed(cur, res, first_code, first_err, applied, rounds, true, string.String.new()); }
+                    let again = build_cmd.execute_set(cli, fl, &next, target);
+                    // formatting changes no token: the same errors, at moved spans
+                    let lost = fresh(&errs_of(&again.fixes), &now, false).len() > 0 || fresh(&now, &errs_of(&again.fixes), false).len() > 0;
+                    if lost && again.code != fmt_cmd.EXIT_USAGE && again.code != fmt_cmd.EXIT_BUG { return fixed(next, again, first_code, first_err, applied, rounds, false, string.String.from_str("fix: formatting the fixed files changed their errors; nothing is written")); }
+                    return fixed(next, again, first_code, first_err, applied, rounds, true, string.String.new());
+                }
+                Result.Err(m) => { return fixed(cur, res, first_code, first_err, applied, rounds, false, m); }
+            }
+        }
+        reached = first_stage(&now);
+        skip = moved_skips(&res.fixes, taken.as_slice());
+        was = moved_errs(&now, &res.fixes, taken.as_slice());
+        base = moved_errs(&base, &res.fixes, taken.as_slice());
+        cur = apply(&cur, &res.fixes, taken.as_slice());
+        applied = applied + groups;
+        rounds = rounds + 1;
+    }
+}
+
+fn line_ends(b: &[u8]) -> vec.Vec<usize> {
+    let mut v = vec.Vec::<usize>.new();
+    v.push(0);
+    for k in 0..b.len() {
+        if b[k] == 10 { v.push(k + 1); }
+    }
+    if b.len() > 0 && b[b.len() - 1] != 10 { v.push(b.len()); }
+    return v;
+}
+
+fn line(b: &[u8], ends: &[usize], k: usize) -> &[u8] from b {
+    return &b[ends[k]..ends[k + 1]];
+}
+
+const CONTEXT: usize = 3;
+// The line LCS is quadratic: a larger changed region prints as one replaced block.
+const LCS_CELLS: usize = 1 << 22;
+const OP_SAME: u8 = 0;
+const OP_DEL: u8 = 1;
+const OP_ADD: u8 = 2;
+
+// An edit script over lines: op k keeps, deletes, or adds a line, at line `ai[k]` of a and
+// `bi[k]` of b.
+struct Script {
+    kind: vec.Vec<u8>,
+    ai: vec.Vec<usize>,
+    bi: vec.Vec<usize>,
+}
+
+impl Script {
+    fn op(&mut self, k: u8, i: usize, j: usize) {
+        self.kind.push(k);
+        self.ai.push(i);
+        self.bi.push(j);
+    }
+}
+
+// The edit script of a to b: the common head and tail, and a longest common subsequence of the
+// lines between them.
+fn script(a: &[u8], ea: &[usize], b: &[u8], eb: &[usize]) -> Script {
+    let (na, nb) = (ea.len() - 1, eb.len() - 1);
+    let mut p: usize = 0;
+    while p < na && p < nb && text.eq(line(a, ea, p), line(b, eb, p)) { p = p + 1; }
+    let mut q: usize = 0;
+    while q < na - p && q < nb - p && text.eq(line(a, ea, na - 1 - q), line(b, eb, nb - 1 - q)) { q = q + 1; }
+    let (n, m) = (na - q - p, nb - q - p);
+    let mut s = Script.{ kind: vec.Vec::<u8>.new(), ai: vec.Vec::<usize>.new(), bi: vec.Vec::<usize>.new() };
+    for k in 0..p { s.op(OP_SAME, k, k); }
+    if n * m <= LCS_CELLS {
+        let w = m + 1;
+        let mut t = col.filled((n + 1) * w, 0u32);
+        let tt = t.as_mut_slice();
+        let mut i = n;
+        while i > 0 {
+            i = i - 1;
+            let mut j = m;
+            while j > 0 {
+                j = j - 1;
+                let (down, right) = (tt[(i + 1) * w + j], tt[i * w + j + 1]);
+                tt[i * w + j] = if text.eq(line(a, ea, p + i), line(b, eb, p + j)) then tt[(i + 1) * w + j + 1] + 1 else if down >= right then down else right;
+            }
+        }
+        let mut x: usize = 0;
+        let mut y: usize = 0;
+        while x < n || y < m {
+            if x < n && y < m && text.eq(line(a, ea, p + x), line(b, eb, p + y)) {
+                s.op(OP_SAME, p + x, p + y);
+                x = x + 1;
+                y = y + 1;
+            } else if x < n && (y == m || tt[(x + 1) * w + y] >= tt[x * w + y + 1]) {
+                s.op(OP_DEL, p + x, p + y);
+                x = x + 1;
+            } else {
+                s.op(OP_ADD, p + x, p + y);
+                y = y + 1;
+            }
+        }
+    } else {
+        for i in 0..n { s.op(OP_DEL, p + i, p); }
+        for j in 0..m { s.op(OP_ADD, p + n, p + j); }
+    }
+    for k in 0..q { s.op(OP_SAME, na - q + k, nb - q + k); }
+    return s;
+}
+
+fn push_line(out: &mut vec.Vec<u8>, mark: u8, l: &[u8]) {
+    out.push(mark);
+    out.extend_from_slice(l);
+    if l[l.len() - 1] != 10 { diag_out.push_str(out, "\n\\ No newline at end of file\n"); }
+}
+
+fn push_range(out: &mut vec.Vec<u8>, at: usize, n: usize) {
+    text.push_u64(out, (if n == 0 then at else at + 1) as u64);
+    out.push(44);
+    text.push_u64(out, n as u64);
+}
+
+// The unified diff of a to b under `path`, with three lines of context; nothing when equal.
+pub fn unified(out: &mut vec.Vec<u8>, path: &[u8], a: &[u8], b: &[u8]) {
+    let (ea, eb) = (line_ends(a), line_ends(b));
+    let s = script(a, ea.as_slice(), b, eb.as_slice());
+    let (kind, ai, bi) = (s.kind.as_slice(), s.ai.as_slice(), s.bi.as_slice());
+    let mut k: usize = 0;
+    let mut head = false;
+    while k < kind.len() {
+        if kind[k] == OP_SAME {
+            k = k + 1;
+            continue;
+        }
+        if !head {
+            diag_out.push_str(out, "--- a/");
+            out.extend_from_slice(path);
+            diag_out.push_str(out, "\n+++ b/");
+            out.extend_from_slice(path);
+            out.push(10);
+            head = true;
+        }
+        let lo = if k > CONTEXT then k - CONTEXT else 0;
+        let mut last = k;
+        let mut e = k + 1;
+        while e < kind.len() && (kind[e] != OP_SAME || e - last <= 2 * CONTEXT) {
+            if kind[e] != OP_SAME { last = e; }
+            e = e + 1;
+        }
+        let hi = if last + 1 + CONTEXT < kind.len() then last + 1 + CONTEXT else kind.len();
+        let mut n_a: usize = 0;
+        let mut n_b: usize = 0;
+        for x in lo..hi {
+            if kind[x] != OP_ADD { n_a = n_a + 1; }
+            if kind[x] != OP_DEL { n_b = n_b + 1; }
+        }
+        diag_out.push_str(out, "@@ -");
+        push_range(out, ai[lo], n_a);
+        diag_out.push_str(out, " +");
+        push_range(out, bi[lo], n_b);
+        diag_out.push_str(out, " @@\n");
+        for x in lo..hi {
+            if kind[x] == OP_ADD { push_line(out, 43, line(b, eb.as_slice(), bi[x])); } else { push_line(out, if kind[x] == OP_DEL then 45 else 32, line(a, ea.as_slice(), ai[x])); }
+        }
+        k = hi;
+    }
+}
+
+fn plural(n: u32, one: &str, many: &str) -> string.String {
+    let w = if n == 1 then one else many;
+    return f"{n} {w}";
+}
+
+pub fn run() -> i32 {
+    let mut args = vec.Vec::<string.String>.new();
+    for k in 2..env.count() {
+        match env.arg(k) {
+            Option.Some(s) => { args.push(s); }
+            Option.None => {
+                let m = f"argument {k} is not valid UTF-8";
+                return fmt_cmd.usage_error(m.as_str());
+            }
+        }
+    }
+    let mut o = opts();
+    match parse_fix_args(args.as_slice(), &mut o) {
+        Result.Ok(help) => {
+            if help {
+                io.print(USAGE);
+                io.print("\n");
+                return fmt_cmd.EXIT_OK;
+            }
+        }
+        Result.Err(m) => { return fmt_cmd.usage_error(m.as_str()); }
+    }
+    let mut target = files.Target.{ name: string.String.new(), alias: string.String.new() };
+    match loops_cmd.target_of(o.target.as_str()) {
+        Option.Some(t) => { target = t; }
+        Option.None => {
+            let t = o.target.as_str();
+            let m = f"target {t} is not supported";
+            return fmt_cmd.usage_error(m.as_str());
+        }
+    }
+    match loops_cmd.check_root(o.root.as_str()) {
+        Result.Ok(_) => {}
+        Result.Err(m) => { return fmt_cmd.usage_error(m.as_str()); }
+    }
+    if loops_cmd.check_threads() != fmt_cmd.EXIT_OK { return fmt_cmd.EXIT_USAGE; }
+    let mut lib = string.String.new();
+    match loops_cmd.library_dir() {
+        Result.Ok(d) => { lib = d; }
+        Result.Err(m) => { return fmt_cmd.usage_error(m.as_str()); }
+    }
+    let std_dir = paths.join(lib.as_str(), "std");
+    let fl = files.discover(o.root.as_str(), std_dir.as_str(), loops_cmd.runtime_dir(lib.as_str(), &target).as_str(), &target);
+    let set0 = source.read_all(&fl);
+    let mut cli = build_cmd.Cli.defaults(false);
+    cli.root = string.String.from_str(o.root.as_str());
+    cli.target = string.String.from_str(target.name.as_str());
+    cli.json = o.json;
+    cli.suggest = o.suggest;
+    cli.suggest_codes.extend_from_slice(o.codes.as_slice());
+    let fx = fix_set(&mut cli, &fl, &set0, &target, o.has_class, o.class.as_slice());
+    if fx.res.code == fmt_cmd.EXIT_USAGE || fx.res.code == fmt_cmd.EXIT_BUG {
+        let _ = io.write_all(2, fx.res.err.as_slice());
+        return fx.res.code;
+    }
+    let ft = diag_out.file_table(&fl, loops_cmd.root_dir(o.root.as_str()).as_str());
+    let mut changed = vec.Vec::<u32>.new();
+    for f in 0..set0.files() {
+        if !text.eq(set0.file(f), fx.set.file(f)) { changed.push(f as% u32); }
+    }
+    let mut failed = string.String.new();
+    if fx.bug.len() == 0 && fx.converged && !o.dry_run {
+        match write_all(&fl, &ft, &fx.set, changed.as_slice()) {
+            Result.Ok(_) => {}
+            Result.Err(m) => { failed = m; }
+        }
+    }
+    // what is printed is what is on disk: the first check unless the fixes are written
+    let written = fx.bug.len() == 0 && fx.converged && !o.dry_run && failed.len() == 0;
+    let _ = io.write_all(2, if written then fx.res.err.as_slice() else fx.first_err.as_slice());
+    if fx.bug.len() > 0 { return fmt_cmd.internal_error(fx.bug.as_str()); }
+    if !fx.converged {
+        let n = ROUNDS;
+        let m = f"fix: exact fixes still apply after {n} rounds; nothing is written";
+        return fmt_cmd.internal_error(m.as_str());
+    }
+    if failed.len() > 0 {
+        io.eprint(f"stave: {failed}\n");
+        return fmt_cmd.EXIT_USAGE;
+    }
+    if o.dry_run {
+        let mut diff = vec.Vec::<u8>.new();
+        for k in 0..changed.len() {
+            let f = changed.as_slice()[k] as usize;
+            unified(&mut diff, ft.path.get(f), set0.file(f), fx.set.file(f));
+        }
+        let _ = io.write_all(1, diff.as_slice());
+    }
+    if !o.json {
+        let verb = if o.dry_run then "would apply" else "applied";
+        let (n, fs, r) = (plural(fx.applied, "fix", "fixes"), plural(changed.len() as% u32, "file", "files"), plural(fx.rounds, "round", "rounds"));
+        let tn = target.name.as_str();
+        io.eprint(f"stave: {verb} {n} to {fs} in {r} for {tn}\n");
+    }
+    let held = held_back(&fx.res.fixes, &fl, &fx.set, o.has_class, o.class.as_slice());
+    if held.len() > 0 && !o.json {
+        let h = held.as_str();
+        io.eprint(f"stave: not applied while the program has errors: {h}; a warning's or a suggestion's fix rests on facts of the whole program\n");
+    }
+    if fx.uncovered.len() > 0 && !o.json {
+        let at = if o.dry_run then " (positions in the fixed text)" else "";
+        let u = fx.uncovered.as_str();
+        io.eprint(f"stave: the fixes uncovered errors an earlier error kept from being checked: {u}{at}\n");
+    }
+    return if o.dry_run then fx.first_code else fx.res.code;
+}
+
+// The file a write of path changes: path with each symlink of its last component followed (a
+// relative target is relative to the link's directory).
+fn resolved(path: &str) -> Result<string.String, string.String> {
+    let mut p = string.String.from_str(path);
+    let mut hops: u32 = 0;
+    while hops < LINKS {
+        hops = hops + 1;
+        match io.read_link(p.as_str()) {
+            Result.Ok(Option.None) => { return Result.Ok(p); }
+            Result.Ok(Option.Some(t)) => { p = paths.join(paths.parent(p.as_str()).as_str(), t.as_str()); }
+            Result.Err(e) => {
+                let m = fmt_cmd.os_message(e);
+                return Result.Err(f"cannot read the link {p}: {m}");
+            }
+        }
+    }
+    return Result.Err(f"{path}: more than {LINKS} symbolic links");
+}
+
+const LINKS: u32 = 40;
+const OWNER_WRITE: u32 = 128;
+
+// Why the file at path may not be replaced (empty: it may): a write through a temporary file and
+// a rename gives it a new inode the caller owns, so a read-only file, one with other hard links,
+// and one another user owns are left as they are.
+fn refusal(path: &str, uid: Option<u32>) -> string.String {
+    match io.metadata_nofollow(path) {
+        Result.Ok(m) => {
+            if !m.kind.is_file() { return string.String.from_str("it is not a regular file"); }
+            if m.perm & OWNER_WRITE == 0 { return string.String.from_str("it is read-only"); }
+            if m.nlink > 1 { return string.String.from_str("it has other hard links"); }
+            match uid {
+                Option.Some(u) => {
+                    if m.uid != u { return string.String.from_str("another user owns it"); }
+                }
+                Option.None => { return string.String.from_str("the user id is not known"); }
+            }
+            return string.String.new();
+        }
+        Result.Err(e) => { return fmt_cmd.os_message(e); }
+    }
+}
+
+// Per loaded file: the (dev, ino) its path names, symlinks followed ((0, 0): not known).
+fn file_ids(fl: &files.FileList, set: &source.SourceSet) -> vec.Vec<(u64, u64)> {
+    let mut out = vec.Vec::<(u64, u64)>.with_capacity(set.files());
+    for j in 0..set.files() {
+        match io.metadata(fl.abs_path.get_ref(j).as_str()) {
+            Result.Ok(m) => { out.push((m.dev, m.ino)); }
+            Result.Err(_) => { out.push((0u64, 0u64)); }
+        }
+    }
+    return out;
+}
+
+// The loaded file other than f that is the file (dev, ino) (NONE: none).
+fn same_file(ids: &[(u64, u64)], f: usize, dev: u64, ino: u64) -> u32 {
+    for j in 0..ids.len() {
+        let (dj, ij) = ids[j];
+        if j != f && dj == dev && ij == ino { return j as% u32; }
+    }
+    return NONE;
+}
+
+// Writes the changed files of set (a symlink's target, not the link): first checks that each may
+// be replaced (`refusal`) and is loaded once (two paths to one file would get one text no check
+// saw), then writes each to a temporary file beside it, with the file's mode, and only when every
+// one is written, with the file's group, renames them over the files. A check or a write that
+// fails changes no file; a rename that fails names the files already replaced. Err: the message,
+// which names files by their paths in diagnostics.
+pub fn write_all(fl: &files.FileList, ft: &diag_out.FileTable, set: &source.SourceSet, changed: &[u32]) -> Result<(), string.String> {
+    let uid = shim_cache.euid();
+    let ids = file_ids(fl, set);
+    let mut dst = vec.Vec::<string.String>.new();
+    let mut gid = vec.Vec::<u32>.new();
+    for k in 0..changed.len() {
+        let f = changed[k] as usize;
+        let shown = text.lossy_str(ft.path.get(f));
+        let mut real = string.String.new();
+        match resolved(fl.abs_path.get_ref(f).as_str()) {
+            Result.Ok(p) => { real = p; }
+            Result.Err(m) => { return Result.Err(f"cannot fix {shown}: {m}; no file was changed"); }
+        }
+        let why = refusal(real.as_str(), uid);
+        if why.len() > 0 { return Result.Err(f"cannot fix {shown}: {why}; no file was changed"); }
+        match io.metadata(real.as_str()) {
+            Result.Ok(m) => {
+                let j = same_file(ids.as_slice(), f, m.dev, m.ino);
+                if j != NONE {
+                    let other = text.lossy_str(ft.path.get(j as usize));
+                    return Result.Err(f"cannot fix {shown}: it is the same file as {other}; no file was changed");
+                }
+                gid.push(m.gid);
+            }
+            Result.Err(e) => {
+                let m = fmt_cmd.os_message(e);
+                return Result.Err(f"cannot fix {shown}: {m}; no file was changed");
+            }
+        }
+        dst.push(real);
+    }
+    let mut tmps = vec.Vec::<string.String>.new();
+    for k in 0..changed.len() {
+        let path = dst.get_ref(k).as_str();
+        let shown = text.lossy_str(ft.path.get(changed[k] as usize));
+        let made = match io.metadata(path) {
+            Result.Ok(m) => io.write_temp(path, set.file(changed[k] as usize), m.perm),
+            Result.Err(e) => Result.Err(e),
+        };
+        match made {
+            Result.Ok(t) => { tmps.push(t); }
+            Result.Err(e) => {
+                drop_temps(tmps.as_slice());
+                let m = fmt_cmd.os_message(e);
+                return Result.Err(f"cannot write {shown}: {m}; no file was changed");
+            }
+        }
+        // the new file's group is the one the system gives it: one that differs would change who
+        // may read the file
+        let mut group_kept = false;
+        match io.metadata(tmps.get_ref(k).as_str()) {
+            Result.Ok(m) => { group_kept = m.gid == gid.as_slice()[k]; }
+            Result.Err(_) => {}
+        }
+        if !group_kept {
+            drop_temps(tmps.as_slice());
+            return Result.Err(f"cannot fix {shown}: its rewrite would have another group; no file was changed");
+        }
+    }
+    for k in 0..changed.len() {
+        let path = dst.get_ref(k).as_str();
+        let shown = text.lossy_str(ft.path.get(changed[k] as usize));
+        match io.rename(tmps.get_ref(k).as_str(), path) {
+            Result.Ok(_) => {}
+            Result.Err(e) => {
+                drop_temps(&tmps.as_slice()[k..tmps.len()]);
+                let m = fmt_cmd.os_message(e);
+                if k == 0 { return Result.Err(f"cannot replace {shown}: {m}; no file was changed"); }
+                let mut done = vec.Vec::<u8>.new();
+                for j in 0..k {
+                    if j > 0 { diag_out.push_str(&mut done, ", "); }
+                    done.extend_from_slice(ft.path.get(changed[j] as usize));
+                }
+                let list = text.string_of(done.as_slice());
+                return Result.Err(f"cannot replace {shown}: {m}; changed before the failure: {list}");
+            }
+        }
+    }
+    return Result.Ok(());
+}
+
+fn drop_temps(tmps: &[string.String]) {
+    for k in 0..tmps.len() {
+        let _ = io.remove_file(tmps[k].as_str());
+    }
+}

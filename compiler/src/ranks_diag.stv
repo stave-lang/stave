@@ -59,11 +59,6 @@ pub struct DeadSites {
     a_b1: vec.Vec<u32>,
 }
 
-fn tok_end_byte(lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tok: u32) -> u32 {
-    let (_, s, z) = modules.tok_span(lx, set, t, tok);
-    return s + z;
-}
-
 impl DeadSites {
     pub fn empty() -> DeadSites {
         return DeadSites.{
@@ -131,7 +126,7 @@ pub fn build_dead_sites(sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, 
         out.cl_t0.push(t0);
         out.cl_t1.push(t1);
         out.cl_b0.push(t.start.as_slice()[t0 as usize]);
-        out.cl_b1.push(tok_end_byte(lx, set, t, t1));
+        out.cl_b1.push(modules.tok_end(lx, set, t, t1));
     }
     let bk_empty = bkinds.BKinds.empty();
     let ix = inst.In.make(sg, ds, md, fl, tree, t, fx, &bk_empty, nm, cut, NONE, NONE);
@@ -154,7 +149,7 @@ pub fn build_dead_sites(sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, 
         out.a_t0.push(alo);
         out.a_t1.push(ahi);
         out.a_b0.push(t.start.as_slice()[alo as usize]);
-        out.a_b1.push(tok_end_byte(lx, set, t, ahi));
+        out.a_b1.push(modules.tok_end(lx, set, t, ahi));
     }
     return out;
 }

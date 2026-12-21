@@ -1,0 +1,12 @@
+//~ CHECK-ONLY
+//~ ARGS --suggest=promises
+// E1508 is not suggested for a fn with a fn-typed parameter: it is specialized per fn value it
+// is given, and with no instance for a value (here none at all) nothing is known of its effects;
+// a later call with an allocating fn would break the promise.
+pub fn apply(f: fn(u32) -> u32, x: u32) -> u32 {
+    return f(x);
+}
+
+fn main() -> i32 {
+    return 0;
+}

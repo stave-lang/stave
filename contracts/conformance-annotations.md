@@ -1,4 +1,4 @@
-# Contract: conformance test annotations (v0.4)
+# Contract: conformance test annotations (v0.5)
 
 `stave test` runs every `tests/conformance/**.stv` file and every package directory (a directory with
 a `stave.toml`) as one test. Expectations are comments in the sources. The GPU targets and stage1 use
@@ -23,13 +23,14 @@ lines that cannot hold a comment (e.g. E0015, where `//` would be inside the unc
 |---|---|
 | `//~ ERROR E0201` | an `error` diagnostic with this code whose primary span starts on this line of this file |
 | `//~ WARNING E1205` | the same for a `warning` diagnostic |
+| `//~ SUGGEST E1508` | the same for a `suggestion` ([suggestions.md](suggestions.md)); not in `stave.toml` |
 | `//~ NOLOC ERROR E1302` (or `NOLOC WARNING`) | a diagnostic with no primary span (anywhere in the file; by convention at the top) |
 | `#~ ERROR E1002` (or `WARNING`), in `stave.toml` | a diagnostic whose primary span starts on this line of the manifest (E1002, E1203) |
 | `//~ STDOUT <file>` | run test: stdout must equal `<file>` byte for byte (path relative to the directory of the file holding the annotation) |
 | `//~ STDERR-CONTAINS "<text>"` | run test: stderr contains `<text>` (escapes `\\ \" \n \t`). Repeatable; all must match |
 | `//~ EXIT <n>` | run test: the exit status is `n` (default 0) |
 | `//~ TARGET <t>` | build for target `t` (`--target` value). Repeatable: the test runs once per target. Default: the host baseline |
-| `//~ ARGS <flags>` | extra `stave` flags for the build, e.g. `--release`, `--compiler cpu`, `--features avx2` |
+| `//~ ARGS <flags>` | extra `stave` flags for the build, e.g. `--release`, `--compiler cpu`, `--features avx2`, `--suggest=promises` |
 | `//~ CHECK-ONLY` | run `stave check` only (no codegen, no run); implied for library packages without run expectations |
 | `//~ PARSE-ONLY` | only lex and parse: semantic stages do not run, so only lexical and syntax diagnostics are compared. For syntax tests whose items are not (yet) semantically valid (e.g. `kernel fn`, `allocator` naming no module, unresolved names). Stage0 runs `stave-syntax` in process; there is no `stave` command for it |
 | `//~ RESOURCE-LIMIT` | the program fails on a resource limit (heap, stack); `stave test` ignores it, and the cross-target differential tool (CPU vs `gpu-sm86`) compares only the panic kind and exit status |
@@ -47,10 +48,11 @@ number) gets the same meaning as `STDOUT expected.stdout` / `EXIT n`.
   with no run expectations, lex + parse only under `PARSE-ONLY`, whose status is 1 iff there is an
   error diagnostic) with `--diagnostics json`, expects exit 1, and passes iff the multiset of
   (severity, code, file, line) of located diagnostics, plus (severity, code) of locationless ones,
-  equals the annotated multiset exactly. `note` diagnostics are ignored.
+  equals the annotated multiset exactly (suggestions included: a check with an error prints none).
+  `note` diagnostics are ignored.
 - **Positive**: no `ERROR` annotation. The build (or `stave check` under `CHECK-ONLY` or for a
   library package with no run expectations) must exit 0 and emit exactly the annotated
-  `WARNING`s (none if unannotated). With `STDOUT`, `STDERR-CONTAINS`, `EXIT`, or `expected.*`
+  `WARNING`s and `SUGGEST`s (none if unannotated). With `STDOUT`, `STDERR-CONTAINS`, `EXIT`, or `expected.*`
   files it is a **run test**: the binary runs (a library package without `fn main` fails to build)
   and every stated expectation must hold. A run past
   the `stave test` time limit ([cli.md](cli.md) "Time limit") is killed and fails the test.
@@ -62,6 +64,10 @@ number) gets the same meaning as `STDOUT expected.stdout` / `EXIT n`.
   [diagnostic-codes.md](diagnostic-codes.md), [gpu-diagnostics.md](gpu-diagnostics.md) (E11xx),
   and [gpu-program-diagnostics.md](gpu-program-diagnostics.md) (E12xx). Otherwise the test is
   malformed.
+- **Fixed text**: a single-file test `<name>.stv` with a file `<name>.stv.fixed` beside it, once it
+  passes the rules above, also runs `stave fix` on the test's sources in memory (with the test's
+  suggestions): the rounds must converge and end with the root file's bytes equal to
+  `<name>.stv.fixed`. Not for `PARSE-ONLY` tests or package tests.
 - `stave test` reports the counts of negative and positive tests.
 
 ## Runner conventions
@@ -76,6 +82,9 @@ number) gets the same meaning as `STDOUT expected.stdout` / `EXIT n`.
   the diagnostics this build reports in them. Its directives (`CHECK-ONLY` of its own library
   root, ..) and malformed annotations belong to the test of that package alone, and so do its
   `test fn`s.
+- **Suggestions**: a test below a directory named `suggest` is checked with `--suggest`; an
+  `ARGS --suggest=SEL` anywhere selects the classes ([cli.md](cli.md) `stave check --suggest`).
+  Elsewhere a test gets suggestions only from such an `ARGS`.
 - **Paths**: a diagnostic's `file` is compared relative to the package directory (package test)
   or to the directory holding the single file. A `STDOUT <file>` path is relative to the directory
   of the file holding the annotation; an absolute path is malformed.

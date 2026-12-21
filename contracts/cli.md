@@ -9,7 +9,7 @@ compiler's own; a built program's exit codes are in LANG.md §3 (101 on a panic)
 | Command | Purpose |
 |---|---|
 | `stave build [PATH] [--release] [--target T] [--alloc-check] [--names] [-o OUT] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human\|json] [--timings]` | Build a static executable (`PATH` defaults to `.`) |
-| `stave check [PATH] [--release] [--target T] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human\|json] [--timings]` | Parse, resolve, type check, borrow check, and check deny clauses (`without(..)`). No codegen |
+| `stave check [PATH] [--release] [--target T] [--suggest[=SEL]] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human\|json] [--timings]` | Parse, resolve, type check, borrow check, and check deny clauses (`without(..)`). No codegen. `--suggest`: also the suggestions ([suggestions.md](suggestions.md)) |
 | `stave run [PATH [ARGS...]] [--release] [--target T] [--alloc-check] [--diagnostics human\|json] [-- ARGS...]` | Build in memory, then exec. `--target` only runnable host targets or `gpu-sm86`; otherwise E1001 |
 | `stave test [PATH] [--release] [--target T] [--filter S [--exact]] [--runner CMD] [--input N] [--timeout S] [-j N] [--shard K/N]` | Build and run `test fn`s and the conformance files (`--case NAME`: internal single-test child mode). `--filter S` selects those whose name contains `S`; with `--exact`, the one named `S` (`main.sums`; `--exact` without `--filter`: exit 2). `--input N` runs only input N of the selected `test fn`: a selection of no `test fn`, of several, or of one without parameters is exit 2, and so is a PKG_DIR without `stave.toml`. `--runner` wraps wasm32 execution. `--timeout S` limits the run time of each test process (default 60 s; 0: no limit). `-j N` (`--jobs N`, `-jN`, `-j=N`; 1 to 4096; default `STAVE_JOBS` when it is such a count, else the CPU count; never more than the CPU count, which honours the affinity mask and cgroup v2 `cpu.max` quotas) runs at most N `test fn` processes at once: the x86-64 `test fn`s without parameters, which share one linked executable, run first, then the others one at a time. The report does not depend on N: a `test fn` that timed out while another test process ran runs again alone, that run counts, and a stderr line names it with both times. `--shard K/N` (a package only, not with `--input`; 1 ≤ K ≤ N ≤ 4096) runs only the selected `test fn`s whose selection index i has i mod N = K − 1, and the summary counts those; the conformance case of the package runs in every shard. `STAVE_TEST_TIMES=1` adds a stderr line per `test fn` with the wall time of its process; `STAVE_TEST_VERIFY_LINK=1` also links each shared executable on its own, compares the two, and prints `stave: test fns: N shared executables equal their own links` (a difference is an internal error, exit 3). A target the CPU cannot run reports `not run` (E1001), never `ok`; `--target gpu-sm86` is exit 2 (below) |
 | `stave effects [PKG_DIR] [--json]` | List the effect set of each fn of the program's own packages |
@@ -17,13 +17,12 @@ compiler's own; a built program's exit codes are in LANG.md §3 (101 on a panic)
 | `stave dup [PKG_DIR] [--target T] [--all] [--min-size N] [--json \| --baseline FILE \| --write-baseline FILE]` | List the classes of fns with the same code and the re-declared consts; with `--baseline`, fail on a new class |
 | `stave fmt [PKG_DIR \| FILE...] [--check]` | Rewrite sources in the one canonical layout |
 | `stave ir check\|fmt\|elide\|opt\|build FILE ...`, `stave ir emit [ROOT] ...` | Load, check, reprint, elide, optimize, or build IR text ([checked-ir.md](checked-ir.md)); print a program's IR text with its stack section |
+| `stave fix [PKG_DIR] [--dry-run] [--suggest[=SEL]] [--class CODES] [--target T] [--diagnostics human\|json]` | Apply the `exact` fixes of the diagnostics (and, with `--suggest`, of the suggestions) and format the files they change |
 | `stave explain EXXXX [--json]` | Print the registry entry of a diagnostic code: its rule, holes, and the templates of each case (registry: `diagnostic-codes.md` ∪ `gpu-diagnostics.md` ∪ `gpu-program-diagnostics.md`) |
 | `-V` / `--version` | Only as the first argument (anywhere else it is an unknown/unsupported flag, exit 2); arguments after it are ignored, though a non-UTF-8 argument is still exit 2. Prints `stave <version>\n` on stdout, exit 0, nothing on stderr (`<version>` comes from `compiler/src/generated/version.stv`, written by `gen` from root `Cargo.toml`) |
 | `stave unsafe-report [PKG_DIR] [--json]` | Planned: list the unsafe inventory |
-| `stave fix [PKG_DIR] [--dry-run] [--target T] [--diagnostics human\|json]` | Planned: apply `exact` diagnostic fixes |
 | `stave caps-report [PKG_DIR] [--json]` | Planned: per package, the OS capability classes its code can reach |
 | `stave bounds-report [PKG_DIR] [--target T] [--json]` | Planned: every bounds check kept in release code, with the reason |
-| `stave branch-report [PKG_DIR] [--target T] [--json]` | Planned: branches in loops whose condition depends on loaded data, with a suggested fix |
 | `stave lowering --target T [--op OP]` | Planned: print the lowering-class table |
 | `stave grammar [--format ebnf\|lark\|gbnf]` | Planned: print the grammar for constrained decoding |
 | `stave build --watch`, `stave daemon status\|stop\|evict [PKG_DIR]` | Planned: resident GPU compiler daemon ([resident-protocol.md](resident-protocol.md)) |
@@ -305,18 +304,74 @@ Outputs and statuses of the code-generating commands:
   reads no package and needs no library. stdout: `<code>: <severity> (<area>)`, `rule: <rule>`,
   `location: none` for a location-less code, one `hole <name>: <kind>` line per hole (a
   `text-literal` hole: `, one of "a", "b"`), then per shape a blank line, `base shape` or
-  `case <name>`, and indented `message:`, `label at <role>:`, `fix (<applicability>):`,
+  `case <name>`, and indented `message:`, `label at <role>:`, `fix (<applicability>):` (`fix
+  (<applicability>, preserves <p>):` when the shape states `preserves`),
   `edit at <role>:` (the replacement quoted), and `help:` lines. In these templates a hole is written
   `<name>` and braces are literal. A retired code prints `<code>: retired` and `rule:` with its rule less the `retired: ` lead. `--json`:
   one object,
   `{"code","retired","rule","severity","area","located","holes":[{"name","kind","choices"}],
   "shapes":[{"case","message","labels":[{"at","text"}],"fix":{"description","applicability",
-  "edits":[{"at","replacement"}]},"help"}]}` on one line, templates as the registry writes them
+  "preserves","edits":[{"at","replacement"}]},"help"}]}` on one line (`preserves` only when the
+  shape states it), templates as the registry writes them
   (`{name}` a hole, `{{` and `}}` literal braces), `fix` and `help` absent for a shape without
   one, and a retired code only `code`, `retired`, `rule`. `--compiler auto|cpu|gpu` is accepted
   (changes nothing); `-h`/`--help` prints the line `usage: stave explain EXXXX [--json] [--compiler auto|cpu|gpu]` and
   exits 0; an unregistered or malformed code is a usage error (exit 2, nothing on stdout, also
   with `--json`): ``stave: `E9999` is not a registered diagnostic code`` and the usage hint line.
+
+- `stave check --suggest[=SEL]`: after a check with no error, the suggestion classes of `SEL` run
+  and print their suggestions (severity `suggestion`, [suggestions.md](suggestions.md)) after the
+  other diagnostics; with an error, none is printed. `SEL` is a comma list of `promises`, `all`,
+  and suggestion codes (`E15xx`); a bare `--suggest` selects every suggestion but the promises
+  (edits to what a fn promises its callers: E1508), which come only by name, with `promises`, or
+  with `all`. Suggestions never change the exit status, and a selection without a class (a bare
+  `--suggest` today) costs nothing. The value is given inline only
+  (`--suggest=promises`); another word is a usage error, as is `--suggest` on `build`. A
+  suggestion's facts come from the `stave effects` route: a program that route refuses, or with
+  a recursion it reports, gets none, and is checked as without `--suggest`.
+
+- `stave fix [PKG_DIR] [--dry-run] [--suggest[=SEL]] [--class CODES] [--target T]
+  [--diagnostics human|json]`: checks the program as `stave check` does (with `--suggest[=SEL]`,
+  with those suggestions) and applies the fixes whose applicability is `exact` and whose
+  `preserves` is unsaid or `all`, in rounds, in memory. A round takes the diagnostics in their
+  printed order and applies each one's edits together, unless one of them is outside the root
+  package's files or overlaps an edit taken before it in the round, its own fix's included (same
+  start, or intersecting ranges): those wait for a later round. A round whose check has an
+  error takes only the fixes of errors: a warning's or a suggestion's rests on facts of the whole
+  program, which a later stage decides without the bodies that have errors. The program is
+  checked again after each round, and its errors (code, file, span, the spans moved by the
+  round's edits, and the stage that reports each) must be among those before it, unless they come
+  from a stage after the earliest error of the check before the round (that stage skipped the
+  bodies with errors), or from the parse or later and start in text that check's parser did not
+  read (after the token an item's syntax error stopped it at, to the item's end; an item it did
+  not parse after its first token): a round that adds another one (any stage, after a check
+  without errors) is an internal error that names the new errors; the others are uncovered, not
+  made. `--class CODES` (comma-separated registered codes, each with an exact fix; another is a
+  usage error) applies only the fixes of those codes; a suggestion code in it turns its
+  suggestions on. When the last check has errors and fixes of warnings or suggestions (of those
+  codes) wait for a check without them, stderr says so (human): `stave: not applied while the
+  program has errors: E1411 (2 fixes), ...`. The rounds stop at a check with no fix left to apply; one still left after 8
+  rounds is an internal error (a fix that does not remove its diagnostic). Then each changed
+  file whose text was in the `stave fmt` layout before is formatted again (another keeps its
+  layout and line endings), and the program is checked once more if that changed a file (unless
+  the fixes uncovered errors: then the files keep the rounds' text). Before anything is written,
+  each changed file (a symlink's target, the link left as it is) is checked: one that is
+  read-only, has other hard links, another user owns, or another loaded path also names (a
+  symlink to it: its text in that module was not checked) is refused, exit 2, naming it, and no
+  file is written. The changed files are written each to a temporary file beside it, with its
+  mode, and renamed over it only when all are written and each has the group of the file it
+  replaces (else exit 2, no file changed): a write that fails changes no file, and a rename that
+  fails names the files already replaced. Messages name files by their paths in diagnostics. With `--dry-run` nothing is written and stdout gets a unified
+  diff per changed file (`--- a/<path>`, `+++ b/<path>`, hunks with three lines of context; paths
+  as in diagnostics). stderr: the diagnostics of the files on disk, so of the last check when the
+  fixes are written and of the first one otherwise (`--dry-run`, an internal error), as `stave
+  check` prints them, then (human) `stave: applied <n> fixes to <m> files in <k> rounds for
+  <target>` (`would apply` with `--dry-run`): the facts the fixes rest on are those of that
+  target; then, when the fixes uncovered errors, `stave: the fixes uncovered errors an earlier
+  error kept from being checked: E0000 at path:line:col, ...` (with `--dry-run`, positions in
+  the fixed text). Exit status: that of the check whose diagnostics are printed (0 or 1); 2 for a usage
+  or I/O error; 3 for a printer self-check failure, no convergence, or a round that adds an error
+  (nothing is written then).
 
 - `stave fmt [PKG_DIR | FILE...] [--check]`: rewrites each source file in the canonical layout
   (`compiler/src/pretty.stv`). Only `--check` and `-h`/`--help` are accepted. Only whitespace
@@ -373,14 +428,11 @@ Planned commands (exit codes as above):
 
 - `stave unsafe-report [PKG_DIR] [--json]`: list unsafe inventory (human `<file>:<line>:<col>:
   <kind> in <fn>: "<obligation>"`, JSON objects, canonical order).
-- `stave fix [PKG_DIR] [--dry-run] [--target T] [--diagnostics human|json]`: apply `exact` fixes
-  iteratively (up to 8 rounds).
 - `stave grammar [--format ebnf|lark|gbnf]`: print grammar generated by `tools/ll1gen` from
   `contracts/grammar.ebnf`.
 - `stave caps-report [PKG_DIR] [--json]`: reachable OS capability classes per package (`fs mem
   thread proc exec time random signal net`, `ffi`).
 - `stave bounds-report [PKG_DIR] [--target T] [--json]`: release bounds checks kept with reasons.
-- `stave branch-report [PKG_DIR] [--target T] [--json]`: loop branches depending on loaded data.
 - `stave lowering --target T [--op OP]`: print lowering-class table.
 
 Common flags come after the subcommand (`stave build --release`, not `stave --release build`):

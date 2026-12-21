@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "stave/diagnostic-stream/v2",
+  "$id": "stave/diagnostic-stream/v3",
   "title": "stave --diagnostics json stream: one object per line on stderr",
   "oneOf": [
     {
@@ -37,8 +37,10 @@
           "enum": [
             "error",
             "warning",
-            "note"
-          ]
+            "note",
+            "suggestion"
+          ],
+          "description": "suggestion: a proved fact allows a source edit (contracts/suggestions.md); only with `--suggest`, never with an error, after the other diagnostics"
         },
         "message": {
           "type": "string",
@@ -90,6 +92,14 @@
               ],
               "description": "exact = applying the edits removes this diagnostic and changes no other behavior (`stave fix` applies only these); maybe = likely fix, review it; placeholder = the edits or description hold text to fill in, and every fix without edits"
             },
+            "preserves": {
+              "enum": [
+                "all",
+                "non-trapping",
+                "none"
+              ],
+              "description": "the runs whose behavior the edits keep: all (the same output, exit status, and trap kind; only the source text and positions a trap or contract-failure message prints may change); those that do not trap (a trap may move or go); none promised (an edit to what the program promises, for its author to decide). Absent: unsaid (diagnostics before suggestions)"
+            },
             "edits": {
               "type": "array",
               "items": {
@@ -114,6 +124,53 @@
         "help": {
           "type": "string",
           "description": "advisory and optional, one line: a fix hint or the signature the program has to match; it never replaces `fix`. stage0 only: the `diags` dump leaves it out"
+        },
+        "fn": {
+          "type": "string",
+          "description": "a suggestion's fn, by its path (`main.sum`, `main.Acc.get`)"
+        },
+        "target": {
+          "type": "string",
+          "description": "the target the suggestion's facts hold for"
+        },
+        "payoff": {
+          "type": "object",
+          "required": [
+            "metric",
+            "scope",
+            "before",
+            "after"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "metric": {
+              "enum": [
+                "bounds-checks",
+                "contract-checks",
+                "branches",
+                "allocs",
+                "copy-bytes",
+                "scalar-loops",
+                "effects"
+              ]
+            },
+            "scope": {
+              "enum": [
+                "call",
+                "loop",
+                "fn"
+              ]
+            },
+            "before": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "after": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "description": "optional: what the edit saves, counted by the compiler on `target` before and after it"
         }
       },
       "allOf": [
@@ -129,6 +186,29 @@
             "required": [
               "fix"
             ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "severity": {
+                "const": "suggestion"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "fix",
+              "fn"
+            ],
+            "properties": {
+              "fix": {
+                "required": [
+                  "preserves",
+                  "edits"
+                ]
+              }
+            }
           }
         }
       ]

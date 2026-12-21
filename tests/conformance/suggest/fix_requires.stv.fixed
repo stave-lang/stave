@@ -1,0 +1,21 @@
+//~ CHECK-ONLY
+// E0216's exact fix cuts the conjunct the clauses before it imply: a whole `requires(..)`, the
+// last conjunct with the `&&` before it, or the first with the `&&` after it.
+fn whole(xs: &[u32], i: usize) -> u32 requires(i < xs.len()) { //~ WARNING E0216
+    return xs[0];
+}
+
+fn last(xs: &[u32], i: usize) -> u32 requires(i < xs.len()) { //~ WARNING E0216
+    return xs[0];
+}
+
+fn first(xs: &[u32], i: usize) -> u32 requires(i < xs.len()) requires(i < 4) { //~ WARNING E0216
+    return xs[i];
+}
+
+fn main() -> i32 {
+    let a: [u32; 4] = [1, 2, 3, 4];
+    let xs = &a[0..4];
+    let r = whole(xs, 1) + last(xs, 1) + first(xs, 1);
+    return if r == 4 then 0 else 1;
+}

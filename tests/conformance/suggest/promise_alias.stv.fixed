@@ -1,0 +1,40 @@
+//~ CHECK-ONLY
+//~ ARGS --suggest=promises
+// E1508 skips a method named as a value through a type alias, in a body (`A.held`) and in a
+// `test fn` (`A.get`): the path resolves to the alias, the method only later. `A.called(&a)` is a
+// call, so `called` gets one.
+pub struct Acc { pub n: u32 }
+
+impl Acc {
+    pub fn get(&self) -> u32 {
+        return self.n;
+    }
+
+    pub fn bad(&self) -> u32 {
+        return self.n - 1u32;
+    }
+
+    pub fn held(&self) -> u32 {
+        return self.n +% 2u32;
+    }
+
+    pub fn called(&self) -> u32 without(alloc, trap) { //~ SUGGEST E1508
+        return self.n +% 1u32;
+    }
+}
+
+type A = Acc;
+
+fn main() -> i32 {
+    let a = Acc.{ n: 2 };
+    let mut g = A.held;
+    g = A.bad;
+    return (A.called(&a) +% g(&a)) as% i32;
+}
+
+test fn alias_value() {
+    let a = Acc.{ n: 2 };
+    let mut g = A.get;
+    g = A.bad;
+    let r = g(&a);
+}

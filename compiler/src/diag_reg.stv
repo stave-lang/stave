@@ -74,6 +74,22 @@ pub fn column<T: Copy>(xs: &[T]) -> vec.Vec<T> {
 pub const KIND_SOURCE: u8 = diag_templates.KIND_SOURCE;
 pub const APPLICABILITY_PLACEHOLDER: u8 = diag_templates.APPLICABILITY_PLACEHOLDER;
 
+// The severity byte of a code.
+pub const SEV_ERROR: u8 = 0;
+pub const SEV_WARNING: u8 = 1;
+pub const SEV_SUGGESTION: u8 = 2;
+
+// The `preserves` of a fix, as the stream writes it: 0 when the registry leaves it unsaid.
+pub const PRESERVES_UNSAID: u8 = 0;
+pub const PRESERVES_ALL: u8 = 1;
+
+// The registry spelling of a `preserves` id other than `PRESERVES_UNSAID`.
+pub fn preserves_name(p: u8) -> &str {
+    if p == PRESERVES_ALL { return "all"; }
+    if p == 2 { return "non-trapping"; }
+    return "none";
+}
+
 // What `explain` prints besides the shapes: the area and the rule of each code, whether it is
 // retired, the allowed values of the text-literal holes, and the spellings of the hole kind and
 // fix applicability ids. Read apart from `Registry` so a diagnostics run does not copy them.
@@ -137,6 +153,7 @@ pub struct Registry {
     pub shape_has_fix: vec.Vec<bool>,
     pub shape_fix: Strs,
     pub shape_applicability: vec.Vec<u8>,
+    pub shape_preserves: vec.Vec<u8>,
     pub shape_help: Strs,
     pub label_first: vec.Vec<u32>,
     pub label_at: Strs,
@@ -162,6 +179,7 @@ impl Registry {
             shape_has_fix: vec.Vec::<bool>.new(),
             shape_fix: Strs.new(),
             shape_applicability: vec.Vec::<u8>.new(),
+            shape_preserves: vec.Vec::<u8>.new(),
             shape_help: Strs.new(),
             label_first: vec.Vec::<u32>.new(),
             label_at: Strs.new(),
@@ -265,6 +283,7 @@ fn decode(b: &[u8], reg: &mut Registry, ex: &mut Explain, explain: bool) {
             reg.shape_message.push(text(b, &mut pos));
             reg.shape_has_fix.push(flag(b, &mut pos));
             reg.shape_applicability.push(byte(b, &mut pos));
+            reg.shape_preserves.push(byte(b, &mut pos));
             reg.shape_fix.push(text(b, &mut pos));
             reg.shape_help.push(text(b, &mut pos));
             reg.label_first.push(reg.label_at.len() as% u32);

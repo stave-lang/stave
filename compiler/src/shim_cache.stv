@@ -315,7 +315,7 @@ impl Cache {
 
 // The effective user id, from the `Uid:` line (real, effective, saved, filesystem) of
 // `/proc/self/status`.
-fn euid() -> Option<u32> {
+pub fn euid() -> Option<u32> {
     let mut b = vec.Vec::<u8>.new();
     match io.read_file("/proc/self/status") {
         Result.Ok(v) => { b = v; }

@@ -34,11 +34,17 @@
 import build_cmd;
 import conf_annot;
 import conf_spec;
+import diag_out;
+import diag_reg;
 import files;
+import fix_cmd;
 import fmt_cmd;
 import harness;
 import loops_cmd;
+import paths;
 import run_cmd;
+import source;
+import suggest;
 import text;
 import wasm_runner;
 import ir.bytes;
@@ -267,14 +273,14 @@ const P_ALL: u8 = 0;
 const P_FINAL: u8 = 1;
 const P_OPEN: u8 = 2;
 
-// The rows of ob that count (errors and warnings), of those `which` names after a refusal naming
-// stage (`fmt_cmd.is_final`).
+// The rows of ob that count (errors, warnings, and suggestions), of those `which` names after a
+// refusal naming stage (`fmt_cmd.is_final`).
 fn pick(ob: &harness.Observed, stage: &[u8], which: u8) -> harness.Observed {
     let mut out = harness.Observed.new();
     for i in 0..ob.len() {
         let sev = ob.sev.as_slice()[i];
         let code = ob.code.as_slice()[i];
-        if sev > conf_annot.SEV_WARNING { continue; }
+        if sev > conf_annot.SEV_SUGGEST { continue; }
         if which != P_ALL && fmt_cmd.is_final(stage, stage_of(code)) != (which == P_FINAL) { continue; }
         out.sev.push(sev);
         out.code.push(code);
@@ -302,7 +308,8 @@ fn key_cmp(a: &harness.Observed, i: usize, b: &harness.Observed, j: usize) -> i3
 // `SEV CODE at FILE:LINE` / `SEV CODE (no location)` of row i.
 fn key_text(ob: &harness.Observed, i: usize) -> string.String {
     let mut o = vec.Vec::<u8>.new();
-    bytes.push_str(&mut o, if ob.sev.as_slice()[i] == conf_annot.SEV_ERROR then "error " else "warning ");
+    let sev = ob.sev.as_slice()[i];
+    bytes.push_str(&mut o, if sev == conf_annot.SEV_ERROR then "error " else if sev == conf_annot.SEV_WARNING then "warning " else "suggestion ");
     let c = conf_spec.code_text(ob.code.as_slice()[i]);
     o.extend_from_slice(c.as_bytes());
     if ob.has_loc.as_slice()[i] {
@@ -373,6 +380,7 @@ pub fn release_from_args(args: &[string.String]) -> Result<bool, string.String> 
             release = true;
             continue;
         }
+        if text.eq_str(a, "--suggest") || text.starts_with(a, mem.str_bytes("--suggest=")) { continue; }
         let mut val = &a[0..0];
         let mut ok = false;
         if text.eq_str(a, "--compiler") {
@@ -809,6 +817,11 @@ fn run_one(c: &conf_spec.Case, ts: &conf_spec.Spec, tname: &str, runner: &Option
     b.raw_root.extend_from_slice(c.raw());
     b.target = text.string_of(target.name.as_bytes());
     b.out = Option.Some(string.String.from_str("."));
+    b.fix = true;
+    match suggest_args(c, ts.args.as_slice(), &mut b) {
+        Result.Ok(_) => {}
+        Result.Err(m) => { return verdict(O_FAILED, f"harness: {m}"); }
+    }
     let built = build_cmd.build_root(&mut b, &target);
     match &built {
         Result.Ok(_) => {}
@@ -819,6 +832,10 @@ fn run_one(c: &conf_spec.Case, ts: &conf_spec.Spec, tname: &str, runner: &Option
     let obs = pick(&res.observed, &[0u8][0..0], P_ALL);
     if !front && !ts.parse_only { return judge_parsed_only(ts, tname, res.code, status, &obs); }
     let v = judge_build(ts, res.code, status, &obs);
+    if v.o == O_PASSED {
+        let fv = judge_fixed(c, ts, &b, &target, front, suggests_exactly(&res.fixes));
+        if fv.o != O_PASSED { return fv; }
+    }
     if v.o != O_PASSED || ts.negative() || check_only || ts.parse_only { return v; }
     let gpu_kind = case_gpu_kind(c);
     let gated = gate_gpu_run(gpu_kind, gpu_run_enabled(), v);
@@ -846,6 +863,129 @@ fn run_one(c: &conf_spec.Case, ts: &conf_spec.Spec, tname: &str, runner: &Option
         return judge_run_wasm(c, ts, rcmd, res.elf.as_slice(), limit_ms);
     }
     return judge_run(c, ts, res.elf.as_slice(), limit_ms);
+}
+
+// Whether a segment of path (a test's name, relative to the conformance root) is `suggest` with
+// more after it.
+fn in_suggest_dir(path: &[u8]) -> bool {
+    let mut lo: usize = 0;
+    for k in 0..path.len() {
+        if path[k] != 47 { continue; }
+        if text.eq_str(&path[lo..k], "suggest") && k + 1 < path.len() { return true; }
+        lo = k + 1;
+    }
+    return false;
+}
+
+// The suggestions of a test: in a `suggest/` directory the runner checks with `--suggest`, and an
+// `ARGS --suggest=SEL` (anywhere) selects the codes.
+fn suggest_args(c: &conf_spec.Case, args: &[string.String], b: &mut build_cmd.Cli) -> Result<(), string.String> {
+    b.suggest = in_suggest_dir(c.name.as_bytes());
+    let mut sel = string.String.new();
+    for k in 0..args.len() {
+        let a = args[k].as_bytes();
+        if text.eq_str(a, "--suggest") { b.suggest = true; }
+        if text.starts_with(a, mem.str_bytes("--suggest=")) {
+            b.suggest = true;
+            sel = text.string_of(&a[10..a.len()]);
+            if sel.len() == 0 { return Result.Err(string.String.from_str("--suggest= needs a value")); }
+        }
+    }
+    if b.suggest { suggest.parse_selection(sel.as_bytes(), &mut b.suggest_codes)?; }
+    return Result.Ok(());
+}
+
+// The line where a and b first differ, from 1.
+fn first_diff_line(a: &[u8], b: &[u8]) -> u32 {
+    let mut line: u32 = 1;
+    let mut k: usize = 0;
+    while k < a.len() && k < b.len() && a[k] == b[k] {
+        if a[k] == 10 { line = line + 1; }
+        k = k + 1;
+    }
+    return line;
+}
+
+// Whether fixes holds an exact fix of a suggestion.
+fn suggests_exactly(fx: &diag_out.Fixes) -> bool {
+    let reg = diag_reg.Registry.load();
+    for g in 0..fx.groups() {
+        if reg.severity.as_slice()[reg.row(fx.code.as_slice()[g])] == diag_reg.SEV_SUGGESTION { return true; }
+    }
+    return false;
+}
+
+// Whether a file named `*.fixed` is below directory dir (hidden directories skipped).
+fn holds_fixed(dir: &[u8]) -> bool {
+    let mut todo = vec.Vec::<vec.Vec<u8>>.new();
+    todo.push(diag_reg.column(dir));
+    while todo.len() > 0 {
+        let d = todo.pop().unwrap();
+        let es = match io.read_dir_bytes(d.as_slice()) {
+            Result.Ok(v) => v,
+            Result.Err(_) => vec.Vec::<io.DirEntry>.new(),
+        };
+        for k in 0..es.len() {
+            let n = es.as_slice()[k].name.as_slice();
+            if es.as_slice()[k].kind.is_dir() && n.len() > 0 && n[0] != 46 { todo.push(paths.join_bytes(d.as_slice(), n)); }
+            if es.as_slice()[k].kind.is_file() && text.ends_with(n, mem.str_bytes(".fixed")) { return true; }
+        }
+    }
+    return false;
+}
+
+// The `.fixed` rule: a single-file test checked by a front end with `<file>.fixed` beside it is
+// fixed in memory as `stave fix` does, with the test's suggestions, and must give the bytes of
+// `.fixed` and end at a check with no exact fix left. One whose suggestions hold an exact fix
+// (`wants`) must have one. A `.fixed` that no rule compares (beside a `PARSE-ONLY` or package test,
+// or in a package) fails.
+fn judge_fixed(c: &conf_spec.Case, ts: &conf_spec.Spec, b: &build_cmd.Cli, target: &files.Target, front: bool, wants: bool) -> Verdict {
+    let mut want_at = vec.Vec::<u8>.new();
+    want_at.extend_from_slice(c.raw());
+    bytes.push_str(&mut want_at, ".fixed");
+    let mut want = vec.Vec::<u8>.new();
+    let mut has = false;
+    match io.read_file_bytes(want_at.as_slice()) {
+        Result.Ok(w) => {
+            want = w;
+            has = true;
+        }
+        Result.Err(_) => {}
+    }
+    if (has || (c.package && holds_fixed(c.raw()))) && (ts.parse_only || c.package) {
+        return verdict(O_FAILED, string.String.from_str("fix: a `.fixed` file beside a PARSE-ONLY or package test is never compared"));
+    }
+    if !front || ts.parse_only || c.package { return verdict(O_PASSED, string.String.new()); }
+    if !has {
+        if wants { return verdict(O_FAILED, string.String.from_str("fix: a suggestion has an exact fix, and the test has no `.fixed` file")); }
+        return verdict(O_PASSED, string.String.new());
+    }
+    let mut lib = string.String.new();
+    match loops_cmd.library_dir() {
+        Result.Ok(d) => { lib = d; }
+        Result.Err(m) => { return verdict(O_FAILED, f"harness: {m}"); }
+    }
+    let std_dir = paths.join(lib.as_str(), "std");
+    let fl = files.discover_bytes(c.raw(), std_dir.as_str(), loops_cmd.runtime_dir(lib.as_str(), target).as_str(), target);
+    let set = source.read_all(&fl);
+    let mut cli = build_cmd.Cli.defaults(false);
+    cli.conformance = true;
+    cli.root = text.string_of(b.root.as_bytes());
+    cli.raw_root.extend_from_slice(b.raw_root.as_slice());
+    cli.target = text.string_of(b.target.as_bytes());
+    cli.suggest = b.suggest;
+    cli.suggest_codes.extend_from_slice(b.suggest_codes.as_slice());
+    let fx = fix_cmd.fix_set(&mut cli, &fl, &set, target, false, &[0u16][0..0]);
+    if fx.bug.len() > 0 { return verdict(O_FAILED, f"fix: {fx.bug}"); }
+    if !fx.converged { return verdict(O_FAILED, string.String.from_str("fix: exact fixes still apply after the last round")); }
+    for f in 0..set.files() {
+        if !fl.pkg_root.as_slice()[fl.file_pkg.as_slice()[f] as usize] { continue; }
+        let got = fx.set.file(f);
+        if text.eq(got, want.as_slice()) { continue; }
+        let n = first_diff_line(got, want.as_slice());
+        return verdict(O_FAILED, f"fix: the fixed text differs from the `.fixed` file at line {n}");
+    }
+    return verdict(O_PASSED, string.String.new());
 }
 
 // Runs test c of expectations spec once per target into rep. cli_target: `--target` ("": none);

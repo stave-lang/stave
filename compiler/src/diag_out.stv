@@ -285,8 +285,9 @@ fn spans_at(d: &diag.Diags, i: usize, at: &[u8]) -> vec.Vec<(u32, u32, u32)> {
 }
 
 pub fn severity_name(s: u8) -> &str {
-    if s == 0 { return "error"; }
-    debug.assert(s == 1, "diagnostic severity byte out of range");
+    if s == diag_reg.SEV_ERROR { return "error"; }
+    if s == diag_reg.SEV_SUGGESTION { return "suggestion"; }
+    debug.assert(s == diag_reg.SEV_WARNING, "diagnostic severity byte out of range");
     return "warning";
 }
 
@@ -396,6 +397,11 @@ impl Printer {
             let a = p.applicability;
             let name = if a == 0 then "exact" else if a == 1 then "maybe" else "placeholder";
             push_json_string(out, mem.str_bytes(name));
+            let keeps = d.reg.shape_preserves.as_slice()[d.shape.as_slice()[i] as usize];
+            if keeps != diag_reg.PRESERVES_UNSAID {
+                push_str(out, ",\"preserves\":");
+                push_json_string(out, mem.str_bytes(diag_reg.preserves_name(keeps)));
+            }
             push_str(out, ",\"edits\":[");
             for k in 0..p.ed_file.len() {
                 if k > 0 { out.push(44); }
@@ -410,6 +416,17 @@ impl Printer {
         if p.has_help {
             push_str(out, ",\"help\":");
             push_json_string(out, p.help_text.as_slice());
+        }
+        if d.severity(i) == diag_reg.SEV_SUGGESTION {
+            let k = d.lookup_arg(i, mem.str_bytes("fn"));
+            if k != diag.NO_ARG {
+                push_str(out, ",\"fn\":");
+                push_json_string(out, d.arg_value(k));
+            }
+            if d.target.len() > 0 {
+                push_str(out, ",\"target\":");
+                push_json_string(out, d.target.as_slice());
+            }
         }
         push_str(out, "}\n");
     }
@@ -437,6 +454,71 @@ fn render_with(d: &diag.Diags, rows: &[u32], ft: &FileTable, set: &source.Source
         } else {
             pr.human(&mut out, d, ft, i, &p);
         }
+    }
+    return out;
+}
+
+// The edits of the exact fixes among the listed rows, a group per diagnostic in row order: group
+// g, of code `code[g]`, is edits `lo[g]..lo[g + 1]`, each a (file, start, size, replacement). And
+// the errors among the rows, each a (code, file, start, size, stage), file `NONE` for one without
+// a location, stage the one that reported it (`diag.AT_*`): what a fix must not add.
+pub struct Fixes {
+    pub code: vec.Vec<u16>,
+    // per group: its diagnostic is an error
+    pub error: vec.Vec<bool>,
+    pub lo: vec.Vec<u32>,
+    pub file: vec.Vec<u32>,
+    pub start: vec.Vec<u32>,
+    pub size: vec.Vec<u32>,
+    pub text: diag_reg.Strs,
+    pub err_code: vec.Vec<u16>,
+    pub err_file: vec.Vec<u32>,
+    pub err_start: vec.Vec<u32>,
+    pub err_size: vec.Vec<u32>,
+    pub err_stage: vec.Vec<u8>,
+    // the text the parser did not read (`diag_syn.skipped`): file, start, end
+    pub skip_file: vec.Vec<u32>,
+    pub skip_lo: vec.Vec<u32>,
+    pub skip_hi: vec.Vec<u32>,
+}
+
+impl Fixes {
+    pub fn new() -> Fixes {
+        let mut lo = vec.Vec::<u32>.new();
+        lo.push(0);
+        return Fixes.{ code: vec.Vec::<u16>.new(), error: vec.Vec::<bool>.new(), lo: lo, file: vec.Vec::<u32>.new(), start: vec.Vec::<u32>.new(), size: vec.Vec::<u32>.new(), text: diag_reg.Strs.new(), err_code: vec.Vec::<u16>.new(), err_file: vec.Vec::<u32>.new(), err_start: vec.Vec::<u32>.new(), err_size: vec.Vec::<u32>.new(), err_stage: vec.Vec::<u8>.new(), skip_file: vec.Vec::<u32>.new(), skip_lo: vec.Vec::<u32>.new(), skip_hi: vec.Vec::<u32>.new() };
+    }
+
+    pub fn groups(&self) -> usize {
+        return self.code.len();
+    }
+}
+
+pub fn exact_fixes(d: &diag.Diags, rows: &[u32]) -> Fixes {
+    let mut out = Fixes.new();
+    let mut p = Parts.new();
+    for k in 0..rows.len() {
+        let i = rows[k] as usize;
+        if d.severity(i) == diag_reg.SEV_ERROR {
+            out.err_code.push(d.code.as_slice()[i]);
+            out.err_file.push(d.file.as_slice()[i]);
+            out.err_start.push(d.start.as_slice()[i]);
+            out.err_size.push(d.size.as_slice()[i]);
+            out.err_stage.push(if i < d.stage.len() then d.stage.as_slice()[i] else diag.AT_LATE);
+        }
+        p.fill(d, i, false);
+        // a fix that keeps less than every run is for its author to apply
+        let keeps = d.reg.shape_preserves.as_slice()[d.shape.as_slice()[i] as usize];
+        if !p.has_fix || p.applicability != 0 || p.ed_file.len() == 0 || (keeps != diag_reg.PRESERVES_UNSAID && keeps != diag_reg.PRESERVES_ALL) { continue; }
+        out.code.push(d.code.as_slice()[i]);
+        out.error.push(d.severity(i) == diag_reg.SEV_ERROR);
+        for e in 0..p.ed_file.len() {
+            out.file.push(p.ed_file.as_slice()[e]);
+            out.start.push(p.ed_start.as_slice()[e]);
+            out.size.push(p.ed_size.as_slice()[e]);
+            out.text.push(p.ed_text.get(e));
+        }
+        out.lo.push(out.file.len() as% u32);
     }
     return out;
 }

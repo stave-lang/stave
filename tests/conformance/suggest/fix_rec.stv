@@ -1,0 +1,18 @@
+//~ CHECK-ONLY
+// E1411's exact fix: `rec` goes with the blank after it, on a fn and a method.
+pub struct S { pub n: u16 }
+
+impl S {
+    rec fn get(&self) -> u16 { //~ WARNING E1411
+        return self.n;
+    }
+}
+
+rec fn calm(n: u16) -> u16 { //~ WARNING E1411
+    return n;
+}
+
+fn main() {
+    let s = S.{ n: 1 };
+    let _ = calm(1) +% s.get();
+}

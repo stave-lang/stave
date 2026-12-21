@@ -25,7 +25,7 @@ Every error carries a suggested fix.
 | E1109 | A constant launch configuration exceeds the target's limits (threads per block, shared memory) | Shows the limit and a valid configuration |
 | E1110 | retired: a buffer element or kernel parameter type that is not `Flat` is E1407 | |
 | E1111 | A `gpu.Tile` used after the next collective (including another `tile_load` or a call to a device fn that runs one). The collective that ended the tile's borrow is shown as a related span | Use the tile before that collective, or copy the needed elements into locals first; call `gpu.tile_load` again after the collective if the data is still needed |
-| E1112 | Warning. A branch on a thread-varying value inside a loop of a kernel or device fn (threads of a warp diverge each iteration); the non-uniform source is a related span. Uniform branches and branches outside loops are not warned (all are listed by `stave branch-report --target gpu-sm86`). Planned | Use `c.select(a, b)` (lowers to `selp`, no divergence), or hoist the condition out of the loop |
+| E1112 | Warning. A branch on a thread-varying value inside a loop of a kernel or device fn (threads of a warp diverge each iteration); the non-uniform source is a related span. Uniform branches and branches outside loops are not warned. Planned | Use `c.select(a, b)` (lowers to `selp`, no divergence), or hoist the condition out of the loop |
 
 Runtime errors are not diagnostics. They are `gpu.Error` values: probe errors, driver errors (with
 the CUDA error name), out of memory, launch-precondition errors (grid shape, block size, limits),

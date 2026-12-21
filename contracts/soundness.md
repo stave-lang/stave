@@ -583,6 +583,39 @@ checks fewer values than its expression can have (the last arm of a value `if` o
 does more than its row, an import whose `without` is false, and an IR built differently from the one
 that runs.
 
+## Suggestions and exact fixes: an applied edit keeps every run
+
+**Assumes.** The edit is the registry's `exact` fix with `preserves` unsaid or `all`, applied to
+a program the compiler accepted with the same target; the facts it rests on are decisions of the
+rules above, never of an optimization level. E1508 (`without(alloc, trap)` on a fn): the fn's
+effect set on the whole-program graph has neither effect ("Effects and `without(..)`" above).
+E0216 (cut a `requires` conjunct): the clauses before it imply it, so its check was proved and
+removed ("Removed checks" above). E1411 (cut `rec`): the fn is on no call cycle of any instance
+the program makes, it is not generic, and no caller outside the program can close a cycle
+through it (not a library's `pub` fn, one taking a fn value, or one from which a call through a
+fn value is reachable: a fn the library did not make may be behind it); the program has no error
+(a body with one has no calls in the graph: case `errors`, no fix). **Guarantees.** The edited program checks, lowers
+to the same instructions, and every run has the same output, exit status, and trap kind; only
+the source text and positions a trap or contract-failure message prints may change (the edit
+moves the bytes after it, and a cut conjunct leaves the `requires(..)` text). A deny clause only
+adds a check that the same sets pass and changes no lowering; a removed check is no instruction
+to remove; a `rec` marker on no cycle changes no edge, effect, or stack bound. A deny clause also
+changes the fn's type. E1508 is not reported for a fn whose type the program observes: one a
+path names other than as the callee of a call (the value's inferred type, and every type that
+flows from it, would change), or one with a fn-typed parameter (specialized per fn value, so a
+value without an instance yet is unchecked). A direct call reads only the callee's effects, which
+stay the same. `stave fix` takes these fixes only in a round whose check has no error (with an
+error, only the fixes of errors, which claim nothing about a run), checks the edited program
+after each round, and stops (exit 3) if the round adds an error (code, file, and span) from a
+stage no later than the earliest error of the check before it, any stage for a clean one: those
+stages read every body, except the text the parser did not read after an item's first syntax
+error (it stops there) or in an item it did not parse. A new error there, or from a later stage
+(in a body that stage skipped for an error), is listed, not stopped on. **What would break it.** A trigger read from an opt-level fact or from one instance of a generic fn; an effect set
+computed on a partial graph (a refusal or a reported recursion, both of which give no
+suggestion); a `requires` whose own operands trap, so cutting it would move a trap (E0216 is not
+reported then); a use of a fn's type that is not a path to it and that neither resolve's uses nor the
+checker's fn-item facts record (a rule that infers from a callee's signature); a new rule under which a deny clause changes lowering.
+
 ## Contract purity: a clause changes nothing the program can observe
 
 **Assumes.** The operand rules (E0211): no `unsafe`, closure literal, `spawn`, f-string, `?`, `&mut`

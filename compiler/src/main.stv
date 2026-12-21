@@ -1,11 +1,13 @@
 // `stave` CLI dispatcher: `stave ir emit ...` (`ir_emit`), `stave ir ...` (`ir_cmd`), `stave fmt
 // ...` (`fmt_cmd`), `stave loops ...` (`loops_cmd`), `stave dup ...` (`dup_cmd`), `stave run
 // ...` (`run_cmd`), `stave test ...` (`test_cmd`), `stave effects ...` (`effects_cmd`), `stave
-// explain ...` (`explain_cmd`), and `stave build|check ...` (`build_cmd`).
+// explain ...` (`explain_cmd`), `stave fix ...` (`fix_cmd`), and `stave build|check ...`
+// (`build_cmd`).
 import build_cmd;
 import dup_cmd;
 import effects_cmd;
 import explain_cmd;
+import fix_cmd;
 import fmt_cmd;
 import ir_cmd;
 import ir_emit;
@@ -29,6 +31,7 @@ fn main() -> i32 {
         if text.eq_str(cmd.as_bytes(), "test") { return test_cmd.run(); }
         if text.eq_str(cmd.as_bytes(), "effects") { return effects_cmd.run(); }
         if text.eq_str(cmd.as_bytes(), "explain") { return explain_cmd.run(); }
+        if text.eq_str(cmd.as_bytes(), "fix") { return fix_cmd.run(); }
     }
     return build_cmd.run();
 }

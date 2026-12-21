@@ -1,0 +1,17 @@
+//~ CHECK-ONLY
+//~ ARGS --suggest=promises
+// E1508 on a fn whose return type is a fn type: after `-> fn(u32) -> u32` a clause would belong
+// to the returned type (E0030), so the fix parenthesizes the return type and puts the clause
+// after it. `dec` is returned as a value, so it gets none.
+pub fn dec(x: u32) -> u32 {
+    return x -% 1u32;
+}
+
+pub fn mk() -> (fn(u32) -> u32) without(alloc, trap) { //~ SUGGEST E1508
+    return dec;
+}
+
+fn main() -> i32 {
+    let f = mk();
+    return f(3u32) as% i32;
+}

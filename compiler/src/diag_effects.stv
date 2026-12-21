@@ -14,6 +14,7 @@ import diag_sigs;
 import effects;
 import effects_ir;
 import files;
+import fix_spans;
 import generated.node_kinds;
 import intern;
 import items;
@@ -619,7 +620,7 @@ pub fn shared_statics(
 }
 
 // Emits `E0215`, `E0216` (warning), `E0217`, and `E0218` diagnostics collected from IR removal.
-pub fn emit_contracts(d: &mut diag.Diags, cg: &callgraph.Graph, ir: &effects_ir.RunOut, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned) {
+pub fn emit_contracts(d: &mut diag.Diags, cg: &callgraph.Graph, ir: &effects_ir.RunOut, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast) {
     let cd = &ir.cdiags;
     if cd.code.len() == 0 { return; }
     let cl_idx = effects.cl_index_table(cg);
@@ -643,6 +644,10 @@ pub fn emit_contracts(d: &mut diag.Diags, cg: &callgraph.Graph, ir: &effects_ir.
         let fz = cd.fact_z.row(i);
         for k in 0..ff.len() {
             d.role("fact", ff[k], fs[k], fz[k]);
+        }
+        if code == 216 && node != NONE && cg.decl.as_slice()[node as usize] != NONE {
+            let (cf, cs, cz) = fix_spans.conjunct_cut(lx, set, t, ds, tree, cg.decl.as_slice()[node as usize], cd.pf.as_slice()[i], cd.ps.as_slice()[i]);
+            if cz > 0 { d.role("cut", cf, cs, cz); }
         }
         d.end(cd.pf.as_slice()[i], cd.ps.as_slice()[i], cd.pz.as_slice()[i]);
     }
@@ -680,12 +685,21 @@ pub fn run_pass(
 ) -> (u8, u8, vec.Vec<u8>, Option<effects.EffectSets>) {
     let mut has_ce = false;
     let mut ce = cg_ext.empty_for(cg);
+    // a run before this one may have moved the kinds into the lowering
     match bk_opt {
         Option.Some(b) => {
             ce = cg_ext.build_ext(cg, sg, ds, fl, md, nm, t, cut, tree, tc, b);
             has_ce = true;
         }
-        Option.None => {}
+        Option.None => {
+            match lo_opt {
+                Option.Some(lo) => {
+                    ce = cg_ext.build_ext(cg, sg, ds, fl, md, nm, t, cut, tree, tc, &lo.bk);
+                    has_ce = true;
+                }
+                Option.None => {}
+            }
+        }
     }
     if !has_ce { return (effects_ir.ST_INTERNAL, 0, vec.Vec::<u8>.new(), Option.None); }
     let dev = callgraph.device_only(cg, ds);
@@ -713,7 +727,7 @@ pub fn run_pass(
     match &sets_opt {
         Option.Some(sets) => {
             if !report { return (effects_ir.ST_OK, 0, vec.Vec::<u8>.new(), Option.None); }
-            emit_contracts(d, cg, &ir_out, sg, ds, md, nm);
+            emit_contracts(d, cg, &ir_out, sg, ds, md, nm, lx, set, t, tree);
             let lost = check(d, cg, &ce, &pl, sets, sg, ds, md, nm, lx, set, t, tree);
             purity(d, cg, &ce, sets, sg, ds, md, nm, lx, set, t, tree, st);
             shared_statics(d, cg, &ce, sg, ds, md, nm, lx, set, t, tree, st, tc);

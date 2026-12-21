@@ -1,0 +1,273 @@
+// Suggestions (severity `suggestion`, E15xx; contracts/suggestions.md): the codes a
+// `--suggest[=SEL]` selects, and the classes, which turn a fact the checker decided into a source
+// edit. They run only when the program has no error, after the effect pass has the effect set of
+// every fn; a plain `check` runs none.
+import ast;
+import callgraph;
+import conf_annot;
+import consteval;
+import decls;
+import diag;
+import diag_reg;
+import effects;
+import files;
+import fix_spans;
+import intern;
+import lex;
+import modules;
+import recursion;
+import resolve;
+import sigs;
+import source;
+import tc_facts;
+import text;
+import generated.terminals;
+import prims.col;
+import prims.search;
+import std.idx;
+import std.mem;
+import std.string;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+// The codes `promises` selects: edits that fix what a fn promises its callers, so never selected
+// by a bare `--suggest`.
+const PROMISES: [u16; 1] = [1508];
+
+fn is_promise(c: u16) -> bool {
+    for k in 0..PROMISES.len() {
+        if PROMISES[k] == c { return true; }
+    }
+    return false;
+}
+
+fn add(out: &mut vec.Vec<u16>, c: u16) {
+    for k in 0..out.len() {
+        if out.as_slice()[k] == c { return; }
+    }
+    out.push(c);
+}
+
+// The number of a registered, live suggestion code spelled `EXXXX`, else 0.
+pub fn suggestion_code(reg: &diag_reg.Registry, w: &[u8]) -> u16 {
+    let n = match conf_annot.code_of(w) {
+        Option.Some(c) => c,
+        Option.None => 0u16,
+    };
+    if !reg.has_code(n) || reg.severity.as_slice()[reg.row(n)] != diag_reg.SEV_SUGGESTION { return 0; }
+    return n;
+}
+
+// The codes of `--suggest` (`sel` empty) or `--suggest=SEL`: a comma list of `promises`, `all`,
+// and suggestion codes. A bare `--suggest` selects every suggestion code but the promises.
+pub fn parse_selection(sel: &[u8], out: &mut vec.Vec<u16>) -> Result<(), string.String> {
+    let reg = diag_reg.Registry.load();
+    let codes = reg.number.as_slice();
+    if sel.len() == 0 {
+        for r in 0..codes.len() {
+            if reg.severity.as_slice()[r] == diag_reg.SEV_SUGGESTION && !is_promise(codes[r]) { add(out, codes[r]); }
+        }
+        return Result.Ok(());
+    }
+    let mut lo: usize = 0;
+    for k in 0..sel.len() + 1 {
+        if k < sel.len() && sel[k] != 44 { continue; }
+        let w = &sel[lo..k];
+        lo = k + 1;
+        if text.eq_str(w, "promises") {
+            for j in 0..PROMISES.len() { add(out, PROMISES[j]); }
+        } else if text.eq_str(w, "all") {
+            for r in 0..codes.len() {
+                if reg.severity.as_slice()[r] == diag_reg.SEV_SUGGESTION { add(out, codes[r]); }
+            }
+        } else {
+            let c = suggestion_code(&reg, w);
+            if c == 0 {
+                let s = text.string_of(w);
+                return Result.Err(f"--suggest takes promises, all, or suggestion codes (E15xx), not `{s}`");
+            }
+            add(out, c);
+        }
+    }
+    return Result.Ok(());
+}
+
+// Runs the selected classes into d.
+pub fn run(d: &mut diag.Diags, codes: &[u16], cg: &callgraph.Graph, sets: &effects.EffectSets, sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, fx: &tc_facts.Facts) {
+    if search.contains(codes, 1508u16) { promises(d, cg, sets, sg, ds, fl, md, nm, lx, set, t, tree, fx); }
+}
+
+// Whether decl d is a fn E1508 may promise for: a `pub` fn or inherent method of the root package,
+// not `test`, `kernel`, `dispatch`, or `extern`.
+fn promisable(ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, d: usize) -> bool {
+    let k = ds.kind.as_slice()[d];
+    let fs = ds.flags.as_slice()[d];
+    if k != decls.DK_FN && k != decls.DK_METHOD { return false; }
+    let other = decls.F_TEST | decls.F_KERNEL | decls.F_DISPATCH | decls.F_EXTERN_IMPORT | decls.F_EXTERN_EXPORT;
+    if fs & decls.F_PUB == 0 || fs & other != 0 { return false; }
+    if k == decls.DK_METHOD {
+        let p = ds.parent.as_slice()[d];
+        if p == NONE || ds.kind.as_slice()[p as usize] != decls.DK_IMPL || ds.flags.as_slice()[p as usize] & decls.F_TRAIT_IMPL != 0 { return false; }
+    }
+    let m = ds.module.as_slice()[d];
+    if m == NONE || (m as usize) >= md.mod_pkg.len() { return false; }
+    let pk = md.mod_pkg.as_slice()[m as usize] as usize;
+    return pk < fl.pkg_root.len() && fl.pkg_root.as_slice()[pk] && !fl.pkg_builtin.as_slice()[pk];
+}
+
+// Per decl: whether the program names it other than as the callee of a call (`f(..)`,
+// `f::<T>(..)`, `util.f(..)`, `Type.m(&x)`) or a `dispatch` arm's target: a fn value, whose type a
+// clause would change, and with it every type inferred from it. Read from the checker's facts (a
+// fn item made a value, in every body it checked) and from resolve's uses (anywhere, a `test fn`
+// and a body no call reaches included). A use's offset is that of a segment of its path, its key
+// node may hold only the `.` before it; the callee is the path's last segment, which must spell
+// the decl's name. A path through a type whose last segment is no decl resolve found (a method
+// through a type alias) names a method resolve did not: every method of that name counts.
+fn valued(sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, tree: &ast.Ast, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, fx: &tc_facts.Facts) -> vec.Vec<bool> {
+    let mut out = col.filled(ds.decls(), false);
+    let kinds = t.kind.as_slice();
+    let n = kinds.len();
+    for r in 0..fx.rows() {
+        let tok = fx.tok.as_slice()[r] as usize;
+        let c = fx.decl.as_slice()[r];
+        if fx.kind.as_slice()[r] == tc_facts.T_FN && tok < n && kinds[tok] != terminals.T_L_PAREN && c != NONE && (c as usize) < ds.decls() { out.as_mut_slice()[c as usize] = true; }
+    }
+    // the items of `dispatch` fns: a fn use in one is an arm's target
+    let mut arms = col.filled(tree.item_node.len(), false);
+    for d in 0..ds.decls() {
+        if ds.flags.as_slice()[d] & decls.F_DISPATCH != 0 { arms.as_mut_slice()[ds.item.as_slice()[d] as usize] = true; }
+    }
+    let mut members = vec.Vec::<u32>.new();
+    let uses = &sg.cx.uses;
+    for u in 0..uses.tag.len() {
+        let dd = uses.target.as_slice()[u];
+        if uses.tag.as_slice()[u] != resolve.TAG_DECL || dd == NONE || (dd as usize) >= ds.decls() { continue; }
+        let key = uses.key.as_slice()[u];
+        let it = (key >> 32) as% usize;
+        if arms.as_slice()[it] { continue; }
+        let row = tree.item_node.as_slice()[it] as usize + (key & 0xffff_ffff) as% usize;
+        let lo = tree.tok.as_slice()[row] as usize;
+        let hi = t.file_tok.as_slice()[modules.file_of(t, lo as% u32) as usize + 1] as usize;
+        let at = lo + search.lower_bound(&t.start.as_slice()[lo..hi], uses.off.as_slice()[u]);
+        let mut call = false;
+        if at < hi && t.start.as_slice()[at] == uses.off.as_slice()[u] {
+            let g = consteval.path_end(t, at as% u32) as usize;
+            if same_name(lx, set, t, g as% u32, decls.name_tok(ds, md, t, dd)) {
+                call = called(kinds, g);
+            } else if g > at && is_type(ds.kind.as_slice()[dd as usize]) && !called(kinds, g) {
+                members.push(g as% u32);
+            }
+        }
+        if !call { out.as_mut_slice()[dd as usize] = true; }
+    }
+    if members.len() == 0 { return out; }
+    for m in 0..ds.decls() {
+        if ds.kind.as_slice()[m] != decls.DK_METHOD || out.as_slice()[m] { continue; }
+        let name = nm.tab.text(ds.name.as_slice()[m] as usize);
+        for k in 0..members.len() {
+            let (f, a, z) = modules.tok_span(lx, set, t, members.as_slice()[k]);
+            if text.eq(name, &set.file(f as usize)[a as usize..(a + z) as usize]) {
+                out.as_mut_slice()[m] = true;
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+// Whether the path ending at token g is a call's callee: `(` or `::<..>(` follows.
+fn called(kinds: &[u8], g: usize) -> bool {
+    let n = kinds.len();
+    if g + 1 >= n { return false; }
+    if kinds[g + 1] == terminals.T_L_PAREN { return true; }
+    if kinds[g + 1] != terminals.T_COLON_COLON || g + 2 >= n || kinds[g + 2] != terminals.T_LT { return false; }
+    let (e, split) = resolve.angle_end(kinds, g + 2);
+    return !split && e < n && kinds[e] == terminals.T_L_PAREN;
+}
+
+// Whether a decl of kind k is a type a path may name a method through.
+fn is_type(k: u8) -> bool {
+    return k == decls.DK_TYPE_ALIAS || k == decls.DK_STRUCT || k == decls.DK_ENUM || k == decls.DK_TRAIT;
+}
+
+// Whether global tokens a and b spell the same bytes.
+fn same_name(lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, a: u32, b: u32) -> bool {
+    let (fa, sa, za) = modules.tok_span(lx, set, t, a);
+    let (fb, sb, zb) = modules.tok_span(lx, set, t, b);
+    return text.eq(&set.file(fa as usize)[sa as usize..(sa + za) as usize], &set.file(fb as usize)[sb as usize..(sb + zb) as usize]);
+}
+
+// Whether decl d is the program's entry: `main` in its package's root module.
+fn is_main(ds: &decls.Decls, md: &modules.Modules, set: &source.SourceSet, t: &lex.Tokens, lx: &lex.Lexer, d: u32) -> bool {
+    let m = ds.module.as_slice()[d as usize];
+    let pk = md.mod_pkg.as_slice()[m as usize] as usize;
+    if ds.kind.as_slice()[d as usize] != decls.DK_FN || md.pkg_root_mod.as_slice()[pk] != m { return false; }
+    let (f, s, z) = modules.tok_span(lx, set, t, decls.name_tok(ds, md, t, d));
+    return text.eq_str(&set.file(f as usize)[s as usize..(s + z) as usize], "main");
+}
+
+// E1508: a fn none of whose nodes has `alloc` or `trap`. Skipped: a fn with an instance of type
+// arguments (a generic fn, a method of a generic impl) or a device-only node; one with a fn-typed
+// parameter (specialized per fn value, and not checked before it has an instance); one named as a
+// value anywhere (`valued`); the entry `main`. A return type that is a bare fn type is
+// parenthesized (cases `fn-ret`, `lib-fn-ret`).
+fn promises(d: &mut diag.Diags, cg: &callgraph.Graph, sets: &effects.EffectSets, sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, facts: &tc_facts.Facts) {
+    if !sets.trap_from_ir { return; }
+    let nd = ds.decls();
+    let dev = callgraph.device_only(cg, ds);
+    // per decl: 0 no node, 1 a node, 2 skipped
+    let mut seen = col.filled(nd, 0u8);
+    let mut fx = col.filled(nd, effects.E_NONE);
+    for i in 0..cg.nodes() {
+        let dd = cg.decl.as_slice()[i];
+        if cg.kind.as_slice()[i] != callgraph.NK_FN || dd == NONE || !sets.used.as_slice()[i] { continue; }
+        let s = seen.as_mut_slice();
+        if cg.args(i as% u32).len() > 0 || dev.as_slice()[i] {
+            s[dd as usize] = 2;
+            continue;
+        }
+        if s[dd as usize] == 0 { s[dd as usize] = 1; }
+        let had = fx.as_slice()[dd as usize];
+        fx.as_mut_slice()[dd as usize] = had | sets.set.as_slice()[i];
+    }
+    let vals = valued(sg, ds, md, nm, tree, lx, set, t, facts);
+    let mut name = vec.Vec::<u8>.new();
+    for dd in 0..nd {
+        if seen.as_slice()[dd] != 1 || fx.as_slice()[dd] & (effects.E_ALLOC | effects.E_TRAP) != 0 || !promisable(ds, fl, md, dd) || vals.as_slice()[dd] { continue; }
+        let x = dd as% u32;
+        if fix_spans.takes_fn_value(t, ds, md, x) || is_main(ds, md, set, t, lx, x) { continue; }
+        let at = fix_spans.without_point(ds, tree, x);
+        name.clear();
+        if at == NONE || !recursion.fn_path(&mut name, sg, ds, md, nm, x) { continue; }
+        let ret = fix_spans.ret_fn_type(t, ds, md, x, at);
+        if ret == fix_spans.RET_SKIP { continue; }
+        let (f, s, z) = decls.span(ds, md, lx, set, t, x);
+        let (cf, cs, cz) = fix_spans.after(lx, set, t, at);
+        let pk = md.mod_pkg.as_slice()[ds.module.as_slice()[dd] as usize] as usize;
+        let lib = fl.pkg_lib.as_slice()[pk];
+        let case = if ret == fix_spans.RET_PLAIN then (if lib then "lib" else "") else (if lib then "lib-fn-ret" else "fn-ret");
+        d.begin(1508, case);
+        d.arg("fn", name.as_slice());
+        if ret != fix_spans.RET_PLAIN {
+            let (of, os, oz) = fix_spans.before(lx, set, t, ret);
+            d.role("open", of, os, oz);
+        }
+        d.role("clause", cf, cs, cz);
+        d.end(f, s, z);
+    }
+}
+
+// The rows of d to print: the errors and warnings, then the suggestions; none of these when there
+// is an error.
+pub fn shown_rows(d: &diag.Diags, rows: &[u32]) -> vec.Vec<u32> {
+    let mut out = vec.Vec::<u32>.with_capacity(rows.len());
+    let errs = d.has_errors(rows);
+    for pass in 0u32..2 {
+        for k in 0..rows.len() {
+            let sug = d.severity(rows[k] as usize) == diag_reg.SEV_SUGGESTION;
+            if sug == (pass == 1) && !(sug && errs) { out.push(rows[k]); }
+        }
+    }
+    return out;
+}
