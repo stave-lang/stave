@@ -676,8 +676,8 @@ test fn reject_edge_into_entry_block() {
     debug.assert(entry_edge_why(&sw_lines, 1, 2, false, 5) == witness.RJ_ENTRY, "switch default target b0 rejected");
 }
 
-// Loads `lines`, points target row `k` of block `b` of fn 0 at b0 (with `unreach`, first makes
-// block 1 unreachable by turning b0's terminator into `br b1`), and checks an empty witness.
+// Loads `lines`, points target row `k` of block `b` of fn 0 at b0 (with `unreach`, first turns
+// b0's `cbr b1() b2()` into `br b1()`, which leaves b2 unreachable), and checks an empty witness.
 fn entry_edge_why(lines: &[&str], b: usize, k: usize, unreach: bool, nb: usize) -> u8 {
     let mut ld = loaded_ok(lines);
     if unreach { make_unreach_b1(&mut ld.m, 0, 0); }
