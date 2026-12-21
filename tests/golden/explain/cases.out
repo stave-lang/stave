@@ -3665,7 +3665,7 @@ case self
 
 === explain [E1411] ===
 E1411: warning (effects)
-rule: a `rec fn` none of whose instances is on a call cycle (not reported when the call graph is truncated, nor for a generic never instantiated): the marker names nothing, and the stack bound ignores it; the exact fix cuts `rec` and the blanks after it (role `cut`), except in a generic fn; case `lib`: a fn of a library package that is `pub` or takes a fn value, which a caller outside the library may recurse through: no fix
+rule: a `rec fn` none of whose instances is on a call cycle (not reported when the call graph is truncated, nor for a generic never instantiated): the marker names nothing, and the stack bound ignores it; the exact fix cuts `rec` and the blanks after it (role `cut`), except in a generic fn; case `lib`: a fn of a library package that is `pub`, takes a fn value, or reaches a call through a fn value (a param, field, or capture), which a caller outside the library may recurse through: no fix
 hole <name>: path
 
 base shape
@@ -3680,7 +3680,7 @@ case lib
   fix (placeholder): keep `rec` while a caller outside the library may recurse through `<name>`
 
 === explain [E1411] [--json] ===
-{"code":"E1411","retired":false,"rule":"a `rec fn` none of whose instances is on a call cycle (not reported when the call graph is truncated, nor for a generic never instantiated): the marker names nothing, and the stack bound ignores it; the exact fix cuts `rec` and the blanks after it (role `cut`), except in a generic fn; case `lib`: a fn of a library package that is `pub` or takes a fn value, which a caller outside the library may recurse through: no fix","severity":"warning","area":"effects","located":true,"holes":[{"name":"name","kind":"path","choices":[]}],"shapes":[{"case":"","message":"`rec fn {name}` is on no call cycle","labels":[{"at":"primary","text":"no instance of this fn recurses"}],"fix":{"description":"remove `rec`: the fn is not recursive","applicability":"exact","preserves":"all","edits":[{"at":"cut","replacement":""}]}},{"case":"lib","message":"`rec fn {name}` is on no call cycle","labels":[{"at":"primary","text":"no instance of this fn recurses"}],"fix":{"description":"keep `rec` while a caller outside the library may recurse through `{name}`","applicability":"placeholder","edits":[]}}]}
+{"code":"E1411","retired":false,"rule":"a `rec fn` none of whose instances is on a call cycle (not reported when the call graph is truncated, nor for a generic never instantiated): the marker names nothing, and the stack bound ignores it; the exact fix cuts `rec` and the blanks after it (role `cut`), except in a generic fn; case `lib`: a fn of a library package that is `pub`, takes a fn value, or reaches a call through a fn value (a param, field, or capture), which a caller outside the library may recurse through: no fix","severity":"warning","area":"effects","located":true,"holes":[{"name":"name","kind":"path","choices":[]}],"shapes":[{"case":"","message":"`rec fn {name}` is on no call cycle","labels":[{"at":"primary","text":"no instance of this fn recurses"}],"fix":{"description":"remove `rec`: the fn is not recursive","applicability":"exact","preserves":"all","edits":[{"at":"cut","replacement":""}]}},{"case":"lib","message":"`rec fn {name}` is on no call cycle","labels":[{"at":"primary","text":"no instance of this fn recurses"}],"fix":{"description":"keep `rec` while a caller outside the library may recurse through `{name}`","applicability":"placeholder","edits":[]}}]}
 
 === explain [E1508] ===
 E1508: suggestion (suggest)
