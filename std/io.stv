@@ -196,6 +196,8 @@ pub struct Meta {
     pub kind: Kind,
     // the owner's user id
     pub uid: u32,
+    // the owner's group id
+    pub gid: u32,
     // the number of hard links
     pub nlink: u64,
     // the permission bits (`st_mode & 0o7777`)
@@ -235,6 +237,7 @@ fn fstat_meta(fd: i32) -> Result<Meta, Error> {
     return Result.Ok(Meta.{
         kind: kind_of_mode(mode),
         uid: stat_field(&st, os.STAT_UID_OFF, 4) as% u32,
+        gid: stat_field(&st, os.STAT_GID_OFF, 4) as% u32,
         nlink: stat_field(&st, os.STAT_NLINK_OFF, os.STAT_NLINK_LEN),
         perm: mode & 4095,
         dev: stat_field(&st, os.STAT_DEV_OFF, 8),

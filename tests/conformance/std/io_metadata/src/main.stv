@@ -4,7 +4,7 @@
 // a symlink and a directory; an atomic write that sets its mode, replaces the file with a new
 // inode, and leaves no temporary file; a touch that moves the modification time forward, of a file,
 // a directory, and a symlink itself (made by /bin/ln) while its target keeps its own; a temporary
-// write that leaves the file as it was until it is renamed over it; a file's link count.
+// write that leaves the file as it was until it is renamed over it; a file's link count and group.
 import std.debug;
 import std.env;
 import std.io;
@@ -185,9 +185,13 @@ fn main() -> i32 {
         Result.Ok(_) => { io.print("ok\n"); }
         Result.Err(e) => { say_err(e); }
     }
-    let links = io.metadata(a.as_str()).unwrap().nlink;
+    let am = io.metadata(a.as_str()).unwrap();
+    let links = am.nlink;
     let n4 = names(d.as_str());
     io.print(f"links {links} entries {n4}\n");
+    // a file made in a directory the process made has the directory's group
+    let same_group = am.gid == io.metadata(d.as_str()).unwrap().gid;
+    io.print(f"group of its dir {same_group}\n");
 
     let before = io.metadata(f.as_str()).unwrap().mtime_ns;
     wait_50ms();
