@@ -1046,6 +1046,10 @@ test fn index_slice_traps_and_soa_columns() {
     }
     debug.assert(saw_idx_panic, "arr[4] emits panic.bounds");
     debug.assert(lo.e_pn.as_slice()[0] == 1 && lo.pj_kind.as_slice()[lo.e_plo.as_slice()[0] as usize] == lw.PJ_ELEM, "PJ_ELEM appended");
+    let pr = lo.e_plo.as_slice()[0] as usize;
+    debug.assert(lo.pj_a.as_slice()[pr] == lw.PJ_CHECKED && lo.pj_b.as_slice()[pr] == NONE, "const OOB step is already checked");
+    let n_chk0 = lo.f.b.i_op.len();
+    debug.assert(lo.check_steps(&x, 0) && lo.f.b.i_op.len() == n_chk0, "const OOB step emits no dead check.bounds");
 
     // 2. Const OOB slice [3..1] -> panic.bounds + sub_slice(0, 0)
     lo.s_chain.ch_aux.as_mut_slice()[cid] = 0;
