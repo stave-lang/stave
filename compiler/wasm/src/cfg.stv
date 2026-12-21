@@ -32,8 +32,81 @@ const NONE: u32 = model.NONE;
 const MAX_STRUCT_DEPTH: u32 = 128;
 const HEADROOM_DEPTH: u32 = 16;
 
+// Reason a function used the `$pc` `loop` + `br_table` dispatcher instead of structured control.
+pub const FB_NONE: u8 = 0;
+pub const FB_IRREDUCIBLE: u8 = 1;
+pub const FB_LOOP_NESTING: u8 = 2;
+pub const FB_STRUCT_DEPTH: u8 = 3;
+pub const FB_LAYOUT: u8 = 4;
+
+// Control-flow emission classification for one function.
+pub struct FuncStats {
+    pub single_fast: bool,
+    pub pc_fallback: bool,
+    pub reason: u8,
+}
+
+impl Copy for FuncStats {}
+
+// Per-module tally of structured versus `$pc`-dispatcher control-flow emission.
+pub struct FallbackCounts {
+    pub total_funcs: u32,
+    pub single_fast: u32,
+    pub structured: u32,
+    pub pc_fallbacks: u32,
+    pub irreducible: u32,
+    pub loop_nesting: u32,
+    pub struct_depth: u32,
+    pub layout: u32,
+}
+
+impl Copy for FallbackCounts {}
+
+impl FallbackCounts {
+    pub fn new() -> FallbackCounts {
+        return FallbackCounts.{
+            total_funcs: 0,
+            single_fast: 0,
+            structured: 0,
+            pc_fallbacks: 0,
+            irreducible: 0,
+            loop_nesting: 0,
+            struct_depth: 0,
+            layout: 0,
+        };
+    }
+
+    pub fn record(&mut self, st: FuncStats) {
+        self.total_funcs = self.total_funcs + 1;
+        if st.single_fast {
+            self.single_fast = self.single_fast + 1;
+            return;
+        }
+        if !st.pc_fallback {
+            self.structured = self.structured + 1;
+            return;
+        }
+        self.pc_fallbacks = self.pc_fallbacks + 1;
+        if st.reason == FB_IRREDUCIBLE {
+            self.irreducible = self.irreducible + 1;
+        } else if st.reason == FB_LOOP_NESTING {
+            self.loop_nesting = self.loop_nesting + 1;
+        } else if st.reason == FB_STRUCT_DEPTH {
+            self.struct_depth = self.struct_depth + 1;
+        } else {
+            self.layout = self.layout + 1;
+        }
+    }
+}
+
 // Emits function `f` into `out` as a WebAssembly Code section body (local declarations + code + end).
 pub fn emit_func(env: &isel.ModEnv, sigs: &mut abi.SigTable, f: usize, out: &mut vec.Vec<u8>) -> Result<(), vec.Vec<u8>> {
+    let _ = emit_func_with_stats(env, sigs, f, out)?;
+    return Result.Ok(());
+}
+
+// Emits function `f` into `out` and reports whether it fell back to the `$pc` dispatcher and why.
+pub fn emit_func_with_stats(env: &isel.ModEnv, sigs: &mut abi.SigTable, f: usize, out: &mut vec.Vec<u8>) -> Result<FuncStats, vec.Vec<u8>> {
     let mut cx = isel.Cx.new(env, sigs, f);
     let m = cx.m;
     let bd = blocks.body(m, f);
@@ -46,7 +119,7 @@ pub fn emit_func(env: &isel.ModEnv, sigs: &mut abi.SigTable, f: usize, out: &mut
     let b0_tk = m.blk_tkind.as_slice()[bd.blo + b0];
     let single_fast = fallback_ord.len() == 1 && (b0_tk == model.TM_RET || b0_tk == model.TM_UNREACHABLE);
 
-    let mut plan = empty_plan();
+    let mut plan = empty_plan(FB_NONE);
     if !single_fast {
         plan = plan_cfg(&cx, &bd);
     }
@@ -157,7 +230,12 @@ pub fn emit_func(env: &isel.ModEnv, sigs: &mut abi.SigTable, f: usize, out: &mut
     encode_locals(cx.decl_locals.as_slice(), out);
     out.extend_from_slice(cx.out.as_slice());
     out.push(isel.OP_END);
-    return Result.Ok(());
+    let pc_fb = !single_fast && !use_structured;
+    return Result.Ok(FuncStats.{
+        single_fast: single_fast,
+        pc_fallback: pc_fb,
+        reason: if pc_fb then plan.fallback_reason else FB_NONE,
+    });
 }
 
 fn is_ptr_i32_consumer(cx: &isel.Cx, i: usize, pos: usize) -> bool {
@@ -1708,6 +1786,7 @@ impl Copy for ExpandFrame {}
 
 struct CfgPlan {
     use_structured: bool,
+    fallback_reason: u8,
     ord: vec.Vec<u32>,
     pos_of: vec.Vec<u32>,
     loop_hdr: vec.Vec<u32>,
@@ -1728,9 +1807,10 @@ struct EmitCtrl {
     fwd_depth: vec.Vec<u32>,
 }
 
-fn empty_plan() -> CfgPlan {
+fn empty_plan(reason: u8) -> CfgPlan {
     return CfgPlan.{
         use_structured: false,
+        fallback_reason: reason,
         ord: vec.Vec::<u32>.new(),
         pos_of: vec.Vec::<u32>.new(),
         loop_hdr: vec.Vec::<u32>.new(),
@@ -1773,16 +1853,16 @@ fn plan_cfg(cx: &isel.Cx, bd: &blocks.Body) -> CfgPlan {
     let nb = bd.nb;
     let g = ir_cfg.of(m, cx.f);
     let nr = g.rpo.len();
-    if nr == 0 || nb == 0 { return empty_plan(); }
+    if nr == 0 || nb == 0 { return empty_plan(FB_LAYOUT); }
 
     // Verify all branch targets of reachable blocks stay inside `0..nb` and are marked reachable.
     for j in 0..nr {
         let bi = g.rpo.as_slice()[j] as usize;
-        if bi >= nb { return empty_plan(); }
+        if bi >= nb { return empty_plan(FB_LAYOUT); }
         let (tl, th) = bd.targets(m, bi);
         for t in tl..th {
             let tb = m.tgt_blk.as_slice()[t] as usize;
-            if tb >= nb || !g.reach.as_slice()[tb] { return empty_plan(); }
+            if tb >= nb || !g.reach.as_slice()[tb] { return empty_plan(FB_LAYOUT); }
         }
     }
 
@@ -1791,7 +1871,7 @@ fn plan_cfg(cx: &isel.Cx, bd: &blocks.Body) -> CfgPlan {
     for k in 0..nback {
         let u = g.back_from.as_slice()[k] as usize;
         let h = g.back_to.as_slice()[k] as usize;
-        if !g.dominates(h, u) { return empty_plan(); }
+        if !g.dominates(h, u) { return empty_plan(FB_IRREDUCIBLE); }
     }
 
     // Collect merged natural loops by unique header.
@@ -1825,7 +1905,7 @@ fn plan_cfg(cx: &isel.Cx, bd: &blocks.Body) -> CfgPlan {
             while work.len() > 0 {
                 let x = work.pop().unwrap() as usize;
                 if mark.as_slice()[x] == cur_lid { continue; }
-                if !g.dominates(header as usize, x) { return empty_plan(); }
+                if !g.dominates(header as usize, x) { return empty_plan(FB_IRREDUCIBLE); }
                 mark.as_mut_slice()[x] = cur_lid;
                 loop_blks.push(x as% u32);
                 work.extend_from_slice(g.preds(x));
@@ -1854,12 +1934,12 @@ fn plan_cfg(cx: &isel.Cx, bd: &blocks.Body) -> CfgPlan {
             let p = innermost.as_slice()[h];
             parent_loop.as_mut_slice()[k] = p;
             let d = if p == NONE then 1u32 else loop_depth.as_slice()[p as usize] + 1u32;
-            if d + HEADROOM_DEPTH > MAX_STRUCT_DEPTH { return empty_plan(); }
+            if d + HEADROOM_DEPTH > MAX_STRUCT_DEPTH { return empty_plan(FB_STRUCT_DEPTH); }
             loop_depth.as_mut_slice()[k] = d;
             let row = loop_blks.row(k);
             for i in 0..row.len() {
                 let b = row[i] as usize;
-                if innermost.as_slice()[b] != p { return empty_plan(); }
+                if innermost.as_slice()[b] != p { return empty_plan(FB_LOOP_NESTING); }
                 innermost.as_mut_slice()[b] = k as% u32;
             }
         }
@@ -1918,7 +1998,7 @@ fn plan_cfg(cx: &isel.Cx, bd: &blocks.Body) -> CfgPlan {
             let vi = rep_in_scope(v, sv, lca, nb, parent_scope.as_slice());
             if (vi as usize) >= nb {
                 let cl = (vi as usize) - nb;
-                if loop_hdr.as_slice()[cl] as usize != v { return empty_plan(); }
+                if loop_hdr.as_slice()[cl] as usize != v { return empty_plan(FB_IRREDUCIBLE); }
             }
             if ui != vi {
                 let cbit: u64 = if item_cold.as_slice()[vi as usize] then 0u64 else 1u64;
@@ -1965,7 +2045,7 @@ fn plan_cfg(cx: &isel.Cx, bd: &blocks.Body) -> CfgPlan {
                     dfs_state.as_mut_slice()[y as usize] = 1;
                     dfs_stk.push(DfsFrame.{ item: y, edge: item_off.as_slice()[y as usize] });
                 } else if st == 1 {
-                    return empty_plan();
+                    return empty_plan(FB_IRREDUCIBLE);
                 }
             } else {
                 dfs_state.as_mut_slice()[x] = 2;
@@ -1992,7 +2072,7 @@ fn plan_cfg(cx: &isel.Cx, bd: &blocks.Body) -> CfgPlan {
         let fr = estk.as_slice()[top];
         if fr.kind == 1 {
             estk.truncate(top);
-            if ord.len() == 0 { return empty_plan(); }
+            if ord.len() == 0 { return empty_plan(FB_LAYOUT); }
             loop_le.as_mut_slice()[fr.id] = ord.len() - 1;
             continue;
         }
@@ -2013,12 +2093,12 @@ fn plan_cfg(cx: &isel.Cx, bd: &blocks.Body) -> CfgPlan {
         }
     }
 
-    if ord.len() != nr || ord.as_slice()[0] != 0 { return empty_plan(); }
+    if ord.len() != nr || ord.as_slice()[0] != 0 { return empty_plan(FB_LAYOUT); }
     let mut pos_of = col.filled(nb, NONE);
     for p in 0..nr {
         let bi = ord.as_slice()[p] as usize;
         if bi >= nb || !g.reach.as_slice()[bi] || pos_of.as_slice()[bi] != NONE {
-            return empty_plan();
+            return empty_plan(FB_LAYOUT);
         }
         pos_of.as_mut_slice()[bi] = p as% u32;
     }
@@ -2028,19 +2108,19 @@ fn plan_cfg(cx: &isel.Cx, bd: &blocks.Body) -> CfgPlan {
         let lh = loop_lh.as_slice()[k];
         let le = loop_le.as_slice()[k];
         let sz = loop_blks.row_len(k);
-        if lh > le || le >= nr || (le - lh + 1) != sz { return empty_plan(); }
-        if ord.as_slice()[lh] != loop_hdr.as_slice()[k] { return empty_plan(); }
+        if lh > le || le >= nr || (le - lh + 1) != sz { return empty_plan(FB_LOOP_NESTING); }
+        if ord.as_slice()[lh] != loop_hdr.as_slice()[k] { return empty_plan(FB_LOOP_NESTING); }
         let row = loop_blks.row(k);
         for i in 0..row.len() {
             let b = row[i] as usize;
             let pb = pos_of.as_slice()[b] as usize;
-            if pb < lh || pb > le { return empty_plan(); }
+            if pb < lh || pb > le { return empty_plan(FB_LOOP_NESTING); }
         }
         let pl = parent_loop.as_slice()[k];
         if pl != NONE {
             let plh = loop_lh.as_slice()[pl as usize];
             let ple = loop_le.as_slice()[pl as usize];
-            if !(plh < lh && le <= ple) { return empty_plan(); }
+            if !(plh < lh && le <= ple) { return empty_plan(FB_LOOP_NESTING); }
         }
     }
     for pu in 0..nr {
@@ -2051,9 +2131,9 @@ fn plan_cfg(cx: &isel.Cx, bd: &blocks.Body) -> CfgPlan {
             let pv = pos_of.as_slice()[v] as usize;
             if pv <= pu {
                 let kl = hdr_loop.as_slice()[v];
-                if kl == NONE { return empty_plan(); }
+                if kl == NONE { return empty_plan(FB_IRREDUCIBLE); }
                 if pu < loop_lh.as_slice()[kl as usize] || pu > loop_le.as_slice()[kl as usize] {
-                    return empty_plan();
+                    return empty_plan(FB_LOOP_NESTING);
                 }
             } else {
                 let kv = innermost.as_slice()[v];
@@ -2061,7 +2141,7 @@ fn plan_cfg(cx: &isel.Cx, bd: &blocks.Body) -> CfgPlan {
                     let req = if loop_hdr.as_slice()[kv as usize] as usize == v then parent_loop.as_slice()[kv as usize] else kv;
                     if req != NONE {
                         if pu < loop_lh.as_slice()[req as usize] || pu > loop_le.as_slice()[req as usize] {
-                            return empty_plan();
+                            return empty_plan(FB_IRREDUCIBLE);
                         }
                     }
                 }
@@ -2080,7 +2160,7 @@ fn plan_cfg(cx: &isel.Cx, bd: &blocks.Body) -> CfgPlan {
     for j in 1..nr {
         if !need_blk.as_slice()[j] { continue; }
         let mut s = blk_start.as_slice()[j];
-        if s >= j { return empty_plan(); }
+        if s >= j { return empty_plan(FB_LAYOUT); }
         loop {
             let mut k = innermost.as_slice()[ord.as_slice()[s] as usize];
             while k != NONE && j > loop_le.as_slice()[k as usize] {
@@ -2103,6 +2183,7 @@ fn plan_cfg(cx: &isel.Cx, bd: &blocks.Body) -> CfgPlan {
 
     let mut plan = CfgPlan.{
         use_structured: true,
+        fallback_reason: FB_NONE,
         ord: ord,
         pos_of: pos_of,
         loop_hdr: loop_hdr,
@@ -2112,8 +2193,9 @@ fn plan_cfg(cx: &isel.Cx, bd: &blocks.Body) -> CfgPlan {
         need_blk: need_blk,
         blk_start: blk_start,
     };
-    if !verify_ctrl_depth(cx, bd, &plan) {
-        return empty_plan();
+    let vr = verify_ctrl_depth(cx, bd, &plan);
+    if vr != FB_NONE {
+        return empty_plan(vr);
     }
     return plan;
 }
@@ -2272,7 +2354,7 @@ fn switch_term_depth(cx: &isel.Cx, bd: &blocks.Body, bi: usize, p: usize, pos_of
     return needs_done + d;
 }
 
-fn verify_ctrl_depth(cx: &isel.Cx, bd: &blocks.Body, plan: &CfgPlan) -> bool {
+fn verify_ctrl_depth(cx: &isel.Cx, bd: &blocks.Body, plan: &CfgPlan) -> u8 {
     let m = cx.m;
     let nr = plan.ord.len();
     let nl = plan.loop_hdr.len();
@@ -2299,7 +2381,7 @@ fn verify_ctrl_depth(cx: &isel.Cx, bd: &blocks.Body, plan: &CfgPlan) -> bool {
                 let _ = frames.pop();
             }
         }
-        if active_blk.as_slice()[p] { return false; }
+        if active_blk.as_slice()[p] { return FB_LAYOUT; }
 
         let bi = plan.ord.as_slice()[p] as usize;
         let kl = plan.hdr_loop.as_slice()[bi];
@@ -2325,7 +2407,7 @@ fn verify_ctrl_depth(cx: &isel.Cx, bd: &blocks.Body, plan: &CfgPlan) -> bool {
 
         let td = switch_term_depth(cx, bd, bi, p, plan.pos_of.as_slice());
         if (frames.len() as% u32) + td + HEADROOM_DEPTH > MAX_STRUCT_DEPTH {
-            return false;
+            return FB_STRUCT_DEPTH;
         }
 
         // Verify every branch target emitted at block `p` is open on `frames` (or falls through).
@@ -2335,9 +2417,9 @@ fn verify_ctrl_depth(cx: &isel.Cx, bd: &blocks.Body, plan: &CfgPlan) -> bool {
             let tp = plan.pos_of.as_slice()[tb] as usize;
             if tp <= p {
                 let lk = plan.hdr_loop.as_slice()[tb];
-                if lk == NONE || !active_loop.as_slice()[lk as usize] { return false; }
+                if lk == NONE || !active_loop.as_slice()[lk as usize] { return FB_LAYOUT; }
             } else if plan.need_blk.as_slice()[tp] && !active_blk.as_slice()[tp] {
-                return false;
+                return FB_LAYOUT;
             }
         }
     }
@@ -2348,10 +2430,10 @@ fn verify_ctrl_depth(cx: &isel.Cx, bd: &blocks.Body, plan: &CfgPlan) -> bool {
             active_loop.as_mut_slice()[top.id] = false;
             let _ = frames.pop();
         } else {
-            return false;
+            return FB_LAYOUT;
         }
     }
-    return true;
+    return FB_NONE;
 }
 
 fn emit_structured(cx: &mut isel.Cx, bd: &blocks.Body, plan: &CfgPlan) {
