@@ -583,6 +583,25 @@ checks fewer values than its expression can have (the last arm of a value `if` o
 does more than its row, an import whose `without` is false, and an IR built differently from the one
 that runs.
 
+## Suggestions and exact fixes: an applied edit keeps every run
+
+**Assumes.** The edit is the registry's `exact` fix with `preserves` unsaid or `all`, applied to
+a program the compiler accepted with the same target; the facts it rests on are decisions of the
+rules above, never of an optimization level. E1508 (`without(alloc, trap)` on a fn): the fn's
+effect set on the whole-program graph has neither effect ("Effects and `without(..)`" above).
+E0216 (cut a `requires` conjunct): the clauses before it imply it, so its check was proved and
+removed ("Removed checks" above). E1411 (cut `rec`): the fn is on no call cycle of any instance
+the program makes, and it is not generic. **Guarantees.** The edited program checks, lowers to
+the same code, and every run has the same output, exit status, and traps: a deny clause only adds
+a check that the same sets pass and changes no lowering; a removed check is no instruction to
+remove; a `rec` marker on no cycle changes no edge, effect, or stack bound. A fn type only gains
+a deny set, which converts to every type the old one did. `stave fix` checks the edited program
+and stops (exit 3) if a round makes an error in a program that had none. **What would break
+it.** A trigger read from an opt-level fact or from one instance of a generic fn; an effect set
+computed on a partial graph (a refusal or a reported recursion, both of which give no
+suggestion); a `requires` whose own operands trap, so cutting it would move a trap (E0216 is not
+reported then); a new rule under which a deny clause changes lowering.
+
 ## Contract purity: a clause changes nothing the program can observe
 
 **Assumes.** The operand rules (E0211): no `unsafe`, closure literal, `spawn`, f-string, `?`, `&mut`

@@ -59,8 +59,8 @@ since a promise binds every later version of the fn.
 - **Edit.** Insert ` without(alloc, trap)` where the grammar puts the clause: after the return
   type, before the first `requires`, `ensures`, or the body.
 - **Preserves.** `all`: a deny clause only adds a check, which the effect sets above already pass
-  ("Effects and `without(..)`" in [soundness.md](soundness.md)); the code and every run stay the
-  same. Callers can only gain: a `fn(..) without(alloc, trap)` value converts to every weaker fn
+  ("Suggestions and exact fixes" in [soundness.md](soundness.md)); the code and every run stay
+  the same. Callers can only gain: a `fn(..) without(alloc, trap)` value converts to every weaker fn
   type.
 - **Case `lib`.** In a library package (`kind = "lib"`) the clause becomes part of the API every
   downstream caller may rely on: the fix is `maybe` with `preserves = "none"`, and `stave fix`
