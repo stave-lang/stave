@@ -457,3 +457,47 @@ fn render_with(d: &diag.Diags, rows: &[u32], ft: &FileTable, set: &source.Source
     }
     return out;
 }
+
+// The edits of the exact fixes among the listed rows, a group per diagnostic in row order: group
+// g, of code `code[g]`, is edits `lo[g]..lo[g + 1]`, each a (file, start, size, replacement).
+pub struct Fixes {
+    pub code: vec.Vec<u16>,
+    pub lo: vec.Vec<u32>,
+    pub file: vec.Vec<u32>,
+    pub start: vec.Vec<u32>,
+    pub size: vec.Vec<u32>,
+    pub text: diag_reg.Strs,
+}
+
+impl Fixes {
+    pub fn new() -> Fixes {
+        let mut lo = vec.Vec::<u32>.new();
+        lo.push(0);
+        return Fixes.{ code: vec.Vec::<u16>.new(), lo: lo, file: vec.Vec::<u32>.new(), start: vec.Vec::<u32>.new(), size: vec.Vec::<u32>.new(), text: diag_reg.Strs.new() };
+    }
+
+    pub fn groups(&self) -> usize {
+        return self.code.len();
+    }
+}
+
+pub fn exact_fixes(d: &diag.Diags, rows: &[u32]) -> Fixes {
+    let mut out = Fixes.new();
+    let mut p = Parts.new();
+    for k in 0..rows.len() {
+        let i = rows[k] as usize;
+        p.fill(d, i, false);
+        // a fix that keeps less than every run is for its author to apply
+        let keeps = d.reg.shape_preserves.as_slice()[d.shape.as_slice()[i] as usize];
+        if !p.has_fix || p.applicability != 0 || p.ed_file.len() == 0 || (keeps != diag_reg.PRESERVES_UNSAID && keeps != diag_reg.PRESERVES_ALL) { continue; }
+        out.code.push(d.code.as_slice()[i]);
+        for e in 0..p.ed_file.len() {
+            out.file.push(p.ed_file.as_slice()[e]);
+            out.start.push(p.ed_start.as_slice()[e]);
+            out.size.push(p.ed_size.as_slice()[e]);
+            out.text.push(p.ed_text.get(e));
+        }
+        out.lo.push(out.file.len() as% u32);
+    }
+    return out;
+}

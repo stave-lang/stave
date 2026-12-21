@@ -1,0 +1,125 @@
+// Unit tests of `stave fix` and `stave check --suggest` (`fix_cmd`, `suggest`, `build_cmd`): the
+// argument rules, the selection of `--suggest`, the rounds over a scratch file, and the unified
+// diff of `--dry-run`.
+import build_cmd;
+import files;
+import fix_cmd;
+import fmt_cmd;
+import loops_cmd;
+import source;
+import suggest;
+import test_kit;
+import text;
+import prims.search;
+import std.debug;
+import std.io;
+import std.mem;
+import std.string;
+import std.vec;
+
+fn words(xs: &[&str]) -> vec.Vec<string.String> {
+    let mut v = vec.Vec::<string.String>.new();
+    for k in 0..xs.len() { v.push(string.String.from_str(xs[k])); }
+    return v;
+}
+
+fn bad_fix(xs: &[&str], part: &str) {
+    let mut o = fix_cmd.opts();
+    match fix_cmd.parse_fix_args(words(xs).as_slice(), &mut o) {
+        Result.Err(m) => { debug.assert(test_kit.has(m.as_bytes(), part), m.as_str()); }
+        Result.Ok(_) => { debug.assert(false, part); }
+    }
+}
+
+test fn fix_args_refused() {
+    bad_fix(&["--dry-run", "--dry-run"], "--dry-run given twice");
+    bad_fix(&["--dry-run=1"], "--dry-run takes no value");
+    bad_fix(&["--release"], "`stave fix` does not take --release");
+    bad_fix(&["--bogus"], "unknown flag `--bogus`");
+    bad_fix(&["--class", "E9999"], "--class takes registered codes, not `E9999`");
+    bad_fix(&["--class"], "--class needs a value");
+    bad_fix(&["--suggest=traps"], "--suggest takes promises, all, or suggestion codes (E15xx), not `traps`");
+    bad_fix(&["--suggest=E0216"], "not `E0216`");
+    bad_fix(&["--suggest="], "--suggest= needs a value");
+    bad_fix(&["--diagnostics", "xml"], "--diagnostics takes human or json, not `xml`");
+    bad_fix(&["a", "b"], "unexpected argument `b`");
+}
+
+test fn fix_args_taken() {
+    let mut o = fix_cmd.opts();
+    let help = fix_cmd.parse_fix_args(words(&["pkg", "--dry-run", "--suggest=promises", "--class=E1411,E1508", "--target", "aarch64-linux", "--diagnostics=json"]).as_slice(), &mut o).unwrap();
+    debug.assert(!help, "no usage line asked");
+    debug.assert(text.eq_str(o.root.as_bytes(), "pkg") && o.dry_run && o.json && o.suggest, "root, --dry-run, json, suggestions");
+    debug.assert(text.eq_str(o.target.as_bytes(), "aarch64-linux"), "--target");
+    debug.assert(o.has_class && o.class.len() == 2 && search.contains(o.class.as_slice(), 1411), "--class codes");
+    debug.assert(o.codes.len() == 1 && search.contains(o.codes.as_slice(), 1508), "E1508 once");
+    let mut h = fix_cmd.opts();
+    debug.assert(fix_cmd.parse_fix_args(words(&["-h"]).as_slice(), &mut h).unwrap(), "-h asks for the usage line");
+    let mut c = fix_cmd.opts();
+    let _ = fix_cmd.parse_fix_args(words(&["--class", "E1508"]).as_slice(), &mut c).unwrap();
+    debug.assert(c.suggest && search.contains(c.codes.as_slice(), 1508), "a suggestion code in --class turns its suggestions on");
+}
+
+test fn suggest_selection() {
+    let mut bare = vec.Vec::<u16>.new();
+    suggest.parse_selection(&[0u8][0..0], &mut bare).unwrap();
+    debug.assert(!search.contains(bare.as_slice(), 1508), "a bare --suggest leaves the promises out");
+    let mut all = vec.Vec::<u16>.new();
+    suggest.parse_selection(mem.str_bytes("all,promises,E1508"), &mut all).unwrap();
+    debug.assert(all.len() >= 1 && search.contains(all.as_slice(), 1508), "all takes the promises, each code once");
+    let mut n: usize = 0;
+    for k in 0..all.len() {
+        if all.as_slice()[k] == 1508 { n = n + 1; }
+    }
+    debug.assert(n == 1, "E1508 once");
+}
+
+fn bad_check(xs: &[&str], part: &str) {
+    match build_cmd.parse_args(test_kit.arg_vec(xs).as_slice(), 1) {
+        Result.Err(m) => { debug.assert(test_kit.has(m.as_bytes(), part), m.as_str()); }
+        Result.Ok(_) => { debug.assert(false, part); }
+    }
+}
+
+test fn check_suggest_args() {
+    bad_check(&["build", "--suggest"], "`stave build` does not take --suggest");
+    bad_check(&["check", "--suggest", "--suggest"], "--suggest given twice");
+    bad_check(&["check", "--suggest=nope"], "not `nope`");
+    bad_check(&["check", "--suggest", "--compiler", "gpu"], "`stave check` does not take --compiler");
+    let c = build_cmd.parse_args(test_kit.arg_vec(&["check", "--suggest=promises"]).as_slice(), 1).unwrap();
+    debug.assert(c.suggest && search.contains(c.suggest_codes.as_slice(), 1508), "check takes --suggest=promises");
+}
+
+test fn unified_diff_of_one_change() {
+    let mut out = vec.Vec::<u8>.new();
+    fix_cmd.unified(&mut out, mem.str_bytes("m.stv"), mem.str_bytes("a\nb\nc\nd\ne\nf\ng\nh\n"), mem.str_bytes("a\nb\nc\nd\nE\nf\ng\nh\n"));
+    let want = "--- a/m.stv\n+++ b/m.stv\n@@ -2,7 +2,7 @@\n b\n c\n d\n-e\n+E\n f\n g\n h\n";
+    debug.assert(text.eq_str(out.as_slice(), want), text.lossy_str(out.as_slice()).as_str());
+    out.clear();
+    fix_cmd.unified(&mut out, mem.str_bytes("m.stv"), mem.str_bytes("x"), mem.str_bytes("x\ny\n"));
+    let hunk = "@@ -1,1 +1,2 @@\n-x\n\\ No newline at end of file\n+x\n+y\n";
+    debug.assert(test_kit.has(out.as_slice(), hunk), text.lossy_str(out.as_slice()).as_str());
+}
+
+const UNFIXED: &str = "rec fn calm(n: u16) -> u16 {\n    return n;\n}\n\nfn f(xs: &[u32], i: usize) -> u32 requires(i < xs.len()) requires(xs.len() > 0) {\n    return xs[0];\n}\n\nfn main() {\n    let a: [u32; 2] = [1, 2];\n    let _ = f(&a[0..2], 1) + calm(1) as u32;\n}\n";
+const FIXED: &str = "fn calm(n: u16) -> u16 {\n    return n;\n}\n\nfn f(xs: &[u32], i: usize) -> u32 requires(i < xs.len()) {\n    return xs[0];\n}\n\nfn main() {\n    let a: [u32; 2] = [1, 2];\n    let _ = f(&a[0..2], 1) + calm(1) as u32;\n}\n";
+
+test fn fix_rounds_on_a_file() {
+    let dir = test_kit.scratch_dir("fix");
+    let path = f"{dir}/main.stv";
+    debug.assert(io.write_file(path.as_str(), mem.str_bytes(UNFIXED)).is_ok(), "write the scratch file");
+    let tgt = loops_cmd.target_of("x86_64-linux").unwrap();
+    let fl = files.discover(path.as_str(), test_kit.repo("std").as_str(), test_kit.repo("runtime").as_str(), &tgt);
+    let set = source.read_all(&fl);
+    let mut cli = build_cmd.Cli.defaults(false);
+    cli.root = string.String.from_str(path.as_str());
+    let fx = fix_cmd.fix_set(&mut cli, &fl, &set, &tgt, false, &[0u16][0..0]);
+    test_kit.remove_tree(dir.as_str());
+    debug.assert(fx.converged && fx.bug.len() == 0 && fx.res.code == fmt_cmd.EXIT_OK, text.lossy_str(fx.res.err.as_slice()).as_str());
+    debug.assert(fx.applied == 2 && fx.rounds == 1, "E1411 and E0216 in one round");
+    let mut got = vec.Vec::<u8>.new();
+    for f in 0..fx.set.files() {
+        if fl.pkg_root.as_slice()[fl.file_pkg.as_slice()[f] as usize] { got.extend_from_slice(fx.set.file(f)); }
+    }
+    debug.assert(text.eq_str(got.as_slice(), FIXED), text.lossy_str(got.as_slice()).as_str());
+}

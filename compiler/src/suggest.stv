@@ -1,0 +1,165 @@
+// Suggestions (severity `suggestion`, E15xx; contracts/suggestions.md): the codes a
+// `--suggest[=SEL]` selects, and the classes, which turn a fact the checker decided into a source
+// edit. They run only when the program has no error, after the effect pass has the effect set of
+// every fn; a plain `check` runs none.
+import ast;
+import callgraph;
+import conf_annot;
+import decls;
+import diag;
+import diag_reg;
+import effects;
+import files;
+import fix_spans;
+import intern;
+import lex;
+import modules;
+import recursion;
+import sigs;
+import source;
+import text;
+import prims.col;
+import prims.search;
+import std.idx;
+import std.mem;
+import std.string;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+// The codes `promises` selects: edits that fix what a fn promises its callers, so never selected
+// by a bare `--suggest`.
+const PROMISES: [u16; 1] = [1508];
+
+fn is_promise(c: u16) -> bool {
+    for k in 0..PROMISES.len() {
+        if PROMISES[k] == c { return true; }
+    }
+    return false;
+}
+
+fn add(out: &mut vec.Vec<u16>, c: u16) {
+    for k in 0..out.len() {
+        if out.as_slice()[k] == c { return; }
+    }
+    out.push(c);
+}
+
+// The number of a registered, live suggestion code spelled `EXXXX`, else 0.
+pub fn suggestion_code(reg: &diag_reg.Registry, w: &[u8]) -> u16 {
+    let n = match conf_annot.code_of(w) {
+        Option.Some(c) => c,
+        Option.None => 0u16,
+    };
+    if !reg.has_code(n) || reg.severity.as_slice()[reg.row(n)] != diag_reg.SEV_SUGGESTION { return 0; }
+    return n;
+}
+
+// The codes of `--suggest` (`sel` empty) or `--suggest=SEL`: a comma list of `promises`, `all`,
+// and suggestion codes. A bare `--suggest` selects every suggestion code but the promises.
+pub fn parse_selection(sel: &[u8], out: &mut vec.Vec<u16>) -> Result<(), string.String> {
+    let reg = diag_reg.Registry.load();
+    let codes = reg.number.as_slice();
+    if sel.len() == 0 {
+        for r in 0..codes.len() {
+            if reg.severity.as_slice()[r] == diag_reg.SEV_SUGGESTION && !is_promise(codes[r]) { add(out, codes[r]); }
+        }
+        return Result.Ok(());
+    }
+    let mut lo: usize = 0;
+    for k in 0..sel.len() + 1 {
+        if k < sel.len() && sel[k] != 44 { continue; }
+        let w = &sel[lo..k];
+        lo = k + 1;
+        if text.eq_str(w, "promises") {
+            for j in 0..PROMISES.len() { add(out, PROMISES[j]); }
+        } else if text.eq_str(w, "all") {
+            for r in 0..codes.len() {
+                if reg.severity.as_slice()[r] == diag_reg.SEV_SUGGESTION { add(out, codes[r]); }
+            }
+        } else {
+            let c = suggestion_code(&reg, w);
+            if c == 0 {
+                let s = text.string_of(w);
+                return Result.Err(f"--suggest takes promises, all, or suggestion codes (E15xx), not `{s}`");
+            }
+            add(out, c);
+        }
+    }
+    return Result.Ok(());
+}
+
+// Runs the selected classes into d.
+pub fn run(d: &mut diag.Diags, codes: &[u16], cg: &callgraph.Graph, sets: &effects.EffectSets, sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast) {
+    if search.contains(codes, 1508u16) { promises(d, cg, sets, sg, ds, fl, md, nm, lx, set, t, tree); }
+}
+
+// Whether decl d is a fn E1508 may promise for: a `pub` fn or inherent method of the root package,
+// not `test`, `kernel`, `dispatch`, or `extern`.
+fn promisable(ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, d: usize) -> bool {
+    let k = ds.kind.as_slice()[d];
+    let fs = ds.flags.as_slice()[d];
+    if k != decls.DK_FN && k != decls.DK_METHOD { return false; }
+    let other = decls.F_TEST | decls.F_KERNEL | decls.F_DISPATCH | decls.F_EXTERN_IMPORT | decls.F_EXTERN_EXPORT;
+    if fs & decls.F_PUB == 0 || fs & other != 0 { return false; }
+    if k == decls.DK_METHOD {
+        let p = ds.parent.as_slice()[d];
+        if p == NONE || ds.kind.as_slice()[p as usize] != decls.DK_IMPL || ds.flags.as_slice()[p as usize] & decls.F_TRAIT_IMPL != 0 { return false; }
+    }
+    let m = ds.module.as_slice()[d];
+    if m == NONE || (m as usize) >= md.mod_pkg.len() { return false; }
+    let pk = md.mod_pkg.as_slice()[m as usize] as usize;
+    return pk < fl.pkg_root.len() && fl.pkg_root.as_slice()[pk] && !fl.pkg_builtin.as_slice()[pk];
+}
+
+// E1508: a fn none of whose nodes has `alloc` or `trap`. A fn with an instance of type arguments
+// (a generic fn, a method of a generic impl) or a device-only node is skipped; a fn specialized on
+// fn values is the union of its nodes.
+fn promises(d: &mut diag.Diags, cg: &callgraph.Graph, sets: &effects.EffectSets, sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast) {
+    if !sets.trap_from_ir { return; }
+    let nd = ds.decls();
+    let dev = callgraph.device_only(cg, ds);
+    // per decl: 0 no node, 1 a node, 2 skipped
+    let mut seen = col.filled(nd, 0u8);
+    let mut fx = col.filled(nd, effects.E_NONE);
+    for i in 0..cg.nodes() {
+        let dd = cg.decl.as_slice()[i];
+        if cg.kind.as_slice()[i] != callgraph.NK_FN || dd == NONE || !sets.used.as_slice()[i] { continue; }
+        let s = seen.as_mut_slice();
+        if cg.args(i as% u32).len() > 0 || dev.as_slice()[i] {
+            s[dd as usize] = 2;
+            continue;
+        }
+        if s[dd as usize] == 0 { s[dd as usize] = 1; }
+        let had = fx.as_slice()[dd as usize];
+        fx.as_mut_slice()[dd as usize] = had | sets.set.as_slice()[i];
+    }
+    let mut name = vec.Vec::<u8>.new();
+    for dd in 0..nd {
+        if seen.as_slice()[dd] != 1 || fx.as_slice()[dd] & (effects.E_ALLOC | effects.E_TRAP) != 0 || !promisable(ds, fl, md, dd) { continue; }
+        let at = fix_spans.without_point(ds, tree, dd as% u32);
+        name.clear();
+        if at == NONE || !recursion.fn_path(&mut name, sg, ds, md, nm, dd as% u32) { continue; }
+        let (f, s, z) = decls.span(ds, md, lx, set, t, dd as% u32);
+        let (cf, cs, cz) = fix_spans.after(lx, set, t, at);
+        let pk = md.mod_pkg.as_slice()[ds.module.as_slice()[dd] as usize] as usize;
+        d.begin(1508, if fl.pkg_lib.as_slice()[pk] then "lib" else "");
+        d.arg("fn", name.as_slice());
+        d.role("clause", cf, cs, cz);
+        d.end(f, s, z);
+    }
+}
+
+// The rows of d to print: the errors and warnings, then the suggestions; none of these when there
+// is an error.
+pub fn shown_rows(d: &diag.Diags, rows: &[u32]) -> vec.Vec<u32> {
+    let mut out = vec.Vec::<u32>.with_capacity(rows.len());
+    let errs = d.has_errors(rows);
+    for pass in 0u32..2 {
+        for k in 0..rows.len() {
+            let sug = d.severity(rows[k] as usize) == diag_reg.SEV_SUGGESTION;
+            if sug == (pass == 1) && !(sug && errs) { out.push(rows[k]); }
+        }
+    }
+    return out;
+}

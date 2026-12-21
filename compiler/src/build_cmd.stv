@@ -78,6 +78,7 @@ import shim_cache;
 import sigs;
 import source;
 import stmts;
+import suggest;
 import tc_facts;
 import tc_rows;
 import tc_sizes;
@@ -122,10 +123,10 @@ pub const D_OPT: u32 = dump.D_OPT;
 pub const D_DIAGS: u32 = dump.D_DIAGS;
 pub const D_STATS: u32 = dump.D_STATS;
 
-const USAGE: &str = "usage: stave build|check [PATH] [--release] [-o OUT] [--target T] [--alloc-check] [--names] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human|json] [--timings]";
+const USAGE: &str = "usage: stave build|check [PATH] [--release] [-o OUT] [--target T] [--alloc-check] [--names] [--suggest[=SEL]] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human|json] [--timings]";
 
 // The commands `main` dispatches; the unknown-command message and `stave --help` list them.
-const COMMANDS: &str = "build, check, run, test, fmt, loops, dup, effects, explain, and ir";
+const COMMANDS: &str = "build, check, fix, run, test, fmt, loops, dup, effects, explain, and ir";
 
 // `emit` (with `is_build`): `stage1 ir emit`, a build that stops at the checked module and keeps
 // it, stack section attached, as the emit-form IR text in place of the ELF image.
@@ -169,11 +170,17 @@ pub struct Cli {
     // gpu-sm86: the host shim cache directory to use instead of the environment's
     // (`shim_cache.dir`)
     pub shim_cache_dir: Option<string.String>,
+    // `check --suggest`: the effect pass computes every fn's set, and the classes of
+    // `suggest_codes` run when there is no error
+    pub suggest: bool,
+    pub suggest_codes: vec.Vec<u16>,
+    // `stave fix`: `BuildOut.fixes` holds the edits of the exact fixes
+    pub fix: bool,
 }
 
 impl Cli {
     pub fn defaults(is_build: bool) -> Cli {
-        return Cli.{ is_build: is_build, tests: false, conformance: false, parse_only: false, emit: false, help: false, version: false, release: false, root: string.String.from_str("."), raw_root: vec.Vec::<u8>.new(), out: Option.None, dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, dumps: 0, effects: false, read_ns: 0, timings: false, alloc_check: false, names: false, gpu_image_only: false, summary: false, shim_cache_dir: Option.None };
+        return Cli.{ is_build: is_build, tests: false, conformance: false, parse_only: false, emit: false, help: false, version: false, release: false, root: string.String.from_str("."), raw_root: vec.Vec::<u8>.new(), out: Option.None, dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, dumps: 0, effects: false, read_ns: 0, timings: false, alloc_check: false, names: false, gpu_image_only: false, summary: false, shim_cache_dir: Option.None, suggest: false, suggest_codes: vec.Vec::<u16>.new(), fix: false };
     }
 
     pub fn wants(&self, bit: u32) -> bool {
@@ -205,6 +212,7 @@ pub struct BuildOut {
     pub shown: usize,
     pub observed: harness.Observed,
     pub tests: harness.TestSet,
+    pub fixes: diag_out.Fixes,
 }
 
 // What `--version` prints on stdout: stage0's line with its own name in the parentheses. The
@@ -321,6 +329,19 @@ pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Cli
             if inline.is_some() { return Result.Err(string.String.from_str("--names takes no value")); }
             if cli.names { return Result.Err(string.String.from_str("--names given twice")); }
             cli.names = true;
+            continue;
+        }
+        if text.eq_str(fb, "--suggest") {
+            if cli.is_build { return Result.Err(string.String.from_str("`stave build` does not take --suggest")); }
+            if cli.suggest { return Result.Err(string.String.from_str("--suggest given twice")); }
+            cli.suggest = true;
+            let given = inline.is_some();
+            let sel = match inline {
+                Option.Some(v) => v,
+                Option.None => string.String.new(),
+            };
+            if given && sel.len() == 0 { return Result.Err(string.String.from_str("--suggest= needs a value")); }
+            suggest.parse_selection(sel.as_bytes(), &mut cli.suggest_codes)?;
             continue;
         }
         if stage0_only(cmd.as_str(), fb) { return Result.Err(f"`stave {cmd}` does not take {flag}"); }
@@ -1531,7 +1552,7 @@ fn parsed(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, d: &diag.Diags
         bytes.push_str(&mut err_buf, "stave: internal compiler error: a diagnostic could not be built from its registry template\n");
         code = fmt_cmd.EXIT_BUG;
     }
-    return BuildOut.{ code: code, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: Option.None, ir: Option.None, opt: Option.None, diags: Option.None, effects: Option.None, lines: vec.Vec::<u8>.new(), stats: dump_stats.Stats.new(), shown: n_shown, observed: observe(d, rows.as_slice(), &ft, set), tests: harness.TestSet.new() };
+    return BuildOut.{ code: code, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: Option.None, ir: Option.None, opt: Option.None, diags: Option.None, effects: Option.None, lines: vec.Vec::<u8>.new(), stats: dump_stats.Stats.new(), shown: n_shown, observed: observe(d, rows.as_slice(), &ft, set), tests: harness.TestSet.new(), fixes: diag_out.Fixes.new() };
 }
 
 // Executes the compiler pipeline over an already-discovered `FileList` and `SourceSet`.
@@ -1552,6 +1573,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     for f in 0..set.files() { lx.lex_file(set.file(f), &mut toks); }
     stats.mark(dump_stats.S_LEX, &mut clock, lines);
     let mut d = diag.Diags.new();
+    if cli.suggest { d.target.extend_from_slice(target.name.as_bytes()); }
     diag_lex.unreadable(&mut d, set);
     diag_manifest.manifests(&mut d, fl, set.files());
     diag_lex.lexical(&mut d, &toks, set);
@@ -1792,7 +1814,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             let mut kn_opt: Option<lw_known.Known> = Option.None;
             if !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && !err_now && !body_err && !cg.capped {
                 let kn0 = lw_known.build(fl, &md, &ds, &nm, c);
-                let (st_fx, why_fx, msg_fx, sets_fx) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn0, &cg, &mut sg, &ds, fl, &md, &nm, set, &lx, &toks, &cut, &tree, c, &st, &cp, &m, x86, target_row, base, rec_fx != recursion.FX_STOP, cli.effects);
+                let (st_fx, why_fx, msg_fx, sets_fx) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn0, &cg, &mut sg, &ds, fl, &md, &nm, set, &lx, &toks, &cut, &tree, c, &st, &cp, &m, x86, target_row, base, rec_fx != recursion.FX_STOP, cli.effects || cli.suggest);
                 match &sets_fx {
                     Option.Some(sx) => {
                         if cli.effects {
@@ -1808,6 +1830,11 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
                             } else {
                                 effects_out = Option.Some(effects_report.render_for(&cg, sx, &sg, &ds, fl, &md, &nm, &lx, set, &toks, &ft, target_row, cli.json));
                             }
+                        }
+                        // the sets are those of every fn only for a whole graph (`stave effects`)
+                        if cli.suggest && rec_fx == recursion.FX_REPORT && effects_report.refusal(&cg).len() == 0 {
+                            let now = d.order(ft.rank.as_slice());
+                            if !d.has_errors(now.as_slice()) { suggest.run(&mut d, cli.suggest_codes.as_slice(), &cg, sx, &sg, &ds, fl, &md, &nm, &lx, set, &toks, &tree); }
                         }
                     }
                     Option.None => {}
@@ -1900,11 +1927,11 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             }
         }
     }
-    let rows = d.order(ft.rank.as_slice());
+    let rows = suggest.shown_rows(&d, d.order(ft.rank.as_slice()).as_slice());
     let shown = diag_out.render(&d, rows.as_slice(), &ft, set, cli.json);
     if d.bad.get() {
         bytes.push_str(&mut err_buf, "stave: internal compiler error: a diagnostic could not be built from its registry template\n");
-        return BuildOut.{ code: fmt_cmd.EXIT_BUG, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: Option.None, effects: Option.None, lines: vec.Vec::<u8>.new(), stats: stats, shown: 0, observed: harness.Observed.new(), tests: harness.TestSet.new() };
+        return BuildOut.{ code: fmt_cmd.EXIT_BUG, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: Option.None, effects: Option.None, lines: vec.Vec::<u8>.new(), stats: stats, shown: 0, observed: harness.Observed.new(), tests: harness.TestSet.new(), fixes: diag_out.Fixes.new() };
     }
     let has_errs = d.has_errors(rows.as_slice());
     let worded = worded_errors(&d, rows.as_slice());
@@ -1923,7 +1950,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     let stats_dump = if cli.wants(D_STATS) then Option.Some(stats.text()) else Option.None;
     let mut not_run = string.String.new();
     if cli.dump_dir.len() > 0 && !dump.write_dir(cli.dump_dir.as_str(), cli.dumps, past == holds.OVER_SIGS, over, sigs_ok, has_errs || typeck_gap || rec_fx != recursion.FX_REPORT, &lx, &toks, &cut, &tree, &nm, &res, &sg, &ds, &md, &kd, &tc, &mir_out, &flow_out, &borrow_out, &lir_out, &ir_out, &opt_out, &diags_dump, &stats_dump, &mut not_run, &mut err_buf) {
-        return BuildOut.{ code: fmt_cmd.EXIT_USAGE, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: Option.None, lines: vec.Vec::<u8>.new(), stats: stats, shown: n_shown, observed: observed, tests: harness.TestSet.new() };
+        return BuildOut.{ code: fmt_cmd.EXIT_USAGE, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: Option.None, lines: vec.Vec::<u8>.new(), stats: stats, shown: n_shown, observed: observed, tests: harness.TestSet.new(), fixes: diag_out.Fixes.new() };
     }
     let final_code = resolve_status(cli.is_build || cli.tests, cli.conformance, lib_refused, sigs_ok, over, has_errs, worded, borrow_unsolved, mir_ice, mir_unsup, mir_unk, mir_why.as_str(), unk_why.as_str(), typeck_gap, &short, lir_state, lir_stage.as_str(), lir_msg.as_slice(), ir_err_code, ir_err.as_slice(), not_run.as_str(), &mut err_buf);
     // the summary's lines, left out under `--diagnostics json`
@@ -1955,7 +1982,8 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     }
     // a refused run (or one that stopped on a bug) gives no report
     let effects_said = if final_code == fmt_cmd.EXIT_OK || final_code == fmt_cmd.EXIT_USER then effects_out else Option.None;
-    return BuildOut.{ code: final_code, err: err_buf, has_elf: final_code == fmt_cmd.EXIT_OK && has_elf, elf: elf_bytes, out_path: out_path, lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: effects_said, lines: lines_out, stats: stats, shown: n_shown, observed: observed, tests: tests };
+    let fixes = if cli.fix then diag_out.exact_fixes(&d, rows.as_slice()) else diag_out.Fixes.new();
+    return BuildOut.{ code: final_code, err: err_buf, has_elf: final_code == fmt_cmd.EXIT_OK && has_elf, elf: elf_bytes, out_path: out_path, lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: effects_said, lines: lines_out, stats: stats, shown: n_shown, observed: observed, tests: tests, fixes: fixes };
 }
 
 // Discovers the packages and sources of `cli.root` (a checked root) with the library directory's
