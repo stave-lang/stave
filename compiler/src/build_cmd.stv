@@ -1055,13 +1055,19 @@ fn lower_and_emit(
     let mut gpu_data = lw_gpu.GpuData.empty();
     let mut gpu_ok = true;
     if done && (cli.is_build || cli.tests) && !cli.emit && !bytes.is_gpu_target(target_row) && gpu_kernels.len() > 0 {
-        match lw_gpu.compile_all(&mut lo, gpu_kernels.as_slice(), kr, cg, &*sg, ds, fl, md, nm, set, toks, cut, tree, c, st, cp, &*m, &kn, x86) {
+        let mut refused = false;
+        match lw_gpu.compile_all(&mut lo, gpu_kernels.as_slice(), kr, cg, &*sg, ds, fl, md, nm, set, toks, cut, tree, c, st, cp, &*m, &kn, x86, &mut refused) {
             Result.Ok(g) => { gpu_data = g; }
             Result.Err(msg) => {
-                bytes.push_str(ir_err, "stave: gpu compile failed: ");
-                ir_err.extend_from_slice(msg.as_slice());
-                ir_err.push(10);
-                *ir_err_code = fmt_cmd.EXIT_BUG;
+                if refused {
+                    fmt_cmd.push_refusal(ir_err, lw.VERIFY_STAGE, msg.as_slice());
+                    *ir_err_code = fmt_cmd.EXIT_USAGE;
+                } else {
+                    bytes.push_str(ir_err, "stave: gpu compile failed: ");
+                    ir_err.extend_from_slice(msg.as_slice());
+                    ir_err.push(10);
+                    *ir_err_code = fmt_cmd.EXIT_BUG;
+                }
                 gpu_ok = false;
             }
         }

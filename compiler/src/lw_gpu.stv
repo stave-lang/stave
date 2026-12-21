@@ -284,7 +284,9 @@ fn verify_kernel(m: &mut model.Module, kname: &[u8]) -> Result<(), vec.Vec<u8>> 
 }
 
 // Lowers all launched kernels into PTX and extracts their metadata and site tables.
-// Caller must keep `sg.cx.tab` and `tc.tq` adopted into `lo` across this call.
+// Caller must keep `sg.cx.tab` and `tc.tq` adopted into `lo` across this call. On an error,
+// `refused` is set when the IR verifier rejects a kernel module before the check removal: a
+// refusal, as for a CPU module the verifier rejects. Every other error is a compiler bug.
 pub fn compile_all(
     lo: &mut lw.Lower,
     kernels: &[u32],
@@ -305,6 +307,7 @@ pub fn compile_all(
     mr: &mir.Mir,
     kn: &lw_known.Known,
     x86: bool,
+    refused: &mut bool,
 ) -> Result<GpuData, vec.Vec<u8>> {
     let mut data = GpuData.empty();
     if kernels.len() == 0 { return Result.Ok(data); }
@@ -365,6 +368,7 @@ pub fn compile_all(
             Result.Ok(()) => {}
             Result.Err(e) => {
                 lo.kernel_only = false;
+                *refused = true;
                 return Result.Err(e);
             }
         }
