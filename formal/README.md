@@ -191,9 +191,10 @@ and compares exit code, output and trap site with the model; it fails on any dif
 when nothing was checked. Run several seeds: rare shapes are thin in one batch.
 
 The `formal` job in `.github/workflows/check.yml` runs `lake build` and `lake exe oracle selftest`
-on non-docs-only changes, and when `seed` builds `stage1-bin`, also `scripts/syntax/samples.lean`
-with `scripts/syntax/check.sh` and `lake exe oracle gen` with `scripts/oracle/check.sh` (seeds 1, 2
-and 3, 50 programs each) against that compiler.
+on non-docs-only changes after `scope` succeeds (even if `seed` fails or is skipped), and when
+`seed` builds `stage1-bin`, also `scripts/syntax/samples.lean` with `scripts/syntax/check.sh` and
+`lake exe oracle gen` with `scripts/oracle/check.sh` (seeds 1, 2 and 3, 50 programs each) against
+that compiler. The required `check` job does not wait on `formal`.
 
 ## Not covered
 
