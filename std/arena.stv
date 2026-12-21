@@ -139,7 +139,11 @@ impl Arena {
     fn take_n<T>(&self, n: usize) -> *mut T {
         let size = mem.type_size::<T>();
         if n == 0 || size == 0 { return mem.dangling::<T>(); }
-        let Option.Some(total) = n.checked_mul(size) else { return 0usize as *mut T; };
+        let mut total: usize = 0;
+        match n.checked_mul(size) {
+            Option.Some(v) => { total = v; }
+            Option.None => { return 0usize as *mut T; }
+        }
         let used = self.used.get();
         let avail = self.cap - used;
         let al = mem.type_align::<T>();
