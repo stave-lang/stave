@@ -503,12 +503,7 @@ impl cg.Cg {
         return self.copy_mem(cg.disp(d, h as i64)?, cg.MSrc.Mem(mb), h);
     }
 
-    // `vec.widen_lo` (`hi`: `vec.widen_hi`): the low or high half of the lanes, each converted
-    // exactly to the double-width lane.
-    pub fn v_widen(&mut self, hi: bool, a: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
-        let fsh = self.voshape(a)?;
-        let to = self.vshape(rt)?;
-        let x = self.vget(a, fsh.size)?;
+    fn vwiden_half(&mut self, hi: bool, x: asm.Xmm, fsh: simd.Sh, to: simd.Sh) -> Result<(), cg.Fault> {
         if hi {
             if fsh.wide() {
                 self.vhigh(x, x)?;
@@ -517,8 +512,83 @@ impl cg.Cg {
             }
         }
         let op = if fsh.lane.k == vtypes.K_FLOAT then vex_ops.VUn.Cvtps2pd else simd.pmovx(fsh.w, to.w, fsh.lane.signed);
-        self.vu_x(op, to.wide(), x, x)?;
+        return self.vu_x(op, to.wide(), x, x);
+    }
+
+    pub fn v_widen(&mut self, hi: bool, a: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let fsh = self.voshape(a)?;
+        let to = self.vshape(rt)?;
+        let x = self.vget(a, fsh.size)?;
+        self.vwiden_half(hi, x, fsh, to)?;
         return self.vput(rv, x, to.size);
+    }
+
+    pub fn v_mul_wide(&mut self, hi: bool, a: cg.Opnd, b: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let fsh = self.voshape(a)?;
+        let to = self.vshape(rt)?;
+        let t = self.vint(fsh)?;
+        let xa = self.vget(a, fsh.size)?;
+        let xb = self.vget(b, fsh.size)?;
+        self.vwiden_half(hi, xa, fsh, to)?;
+        self.vwiden_half(hi, xb, fsh, to)?;
+        let mul = if to.w == 2 then vex_ops.VBin.Pmullw
+            else if to.w == 4 then vex_ops.VBin.Pmulld
+            else if t.signed then vex_ops.VBin.Pmuldq
+            else vex_ops.VBin.Pmuludq;
+        self.vb(mul, to.wide(), xa, xb)?;
+        return self.vput(rv, xa, to.size);
+    }
+
+    pub fn v_add_pairs(&mut self, a: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let fsh = self.voshape(a)?;
+        let to = self.vshape(rt)?;
+        let t = self.vint(fsh)?;
+        let wide = to.wide();
+        let x = self.vget(a, fsh.size)?;
+        let c = self.alloc_x()?;
+        if fsh.w == 1 {
+            self.vsplat(c, wide, 1, 1)?;
+            if t.signed {
+                self.vb(vex_ops.VBin.Pmaddubsw, wide, c, x)?;
+                return self.vput(rv, c, to.size);
+            }
+            self.vb(vex_ops.VBin.Pmaddubsw, wide, x, c)?;
+            return self.vput(rv, x, to.size);
+        }
+        if fsh.w == 2 && t.signed {
+            self.vsplat(c, wide, 2, 1)?;
+            self.vb(vex_ops.VBin.Pmaddwd, wide, x, c)?;
+            return self.vput(rv, x, to.size);
+        }
+        if fsh.w == 2 || !t.signed {
+            self.vmov(wide, c, x)?;
+            let sh = if fsh.w == 2 then vex_ops.VShiftI.Psrld else vex_ops.VShiftI.Psrlq;
+            let mask = if fsh.w == 2 then 0x0000_ffffu64 else 0xffff_ffffu64;
+            let add = if fsh.w == 2 then vex_ops.VBin.Paddd else vex_ops.VBin.Paddq;
+            self.vsh(sh, wide, c, (fsh.w * 8) as% u8)?;
+            self.vsplat(cg.xs0(), wide, to.w, mask)?;
+            self.vb(vex_ops.VBin.Pand, wide, x, cg.xs0())?;
+            self.vb(add, wide, x, c)?;
+            return self.vput(rv, x, to.size);
+        }
+        self.vmov(wide, c, x)?;
+        self.vsh(vex_ops.VShiftI.Psrad, wide, c, 31)?;
+        self.vui(vex_ops.VUnI.Pshufd, wide, cg.xs0(), c, 0xa0)?;
+        self.vui(vex_ops.VUnI.Pshufd, wide, cg.xs1(), x, 0xf5)?;
+        self.vui(vex_ops.VUnI.Pshufd, wide, c, c, 0xf5)?;
+        self.vbi(vex_ops.VBinI.Pblendw, wide, x, cg.xs0(), 0xcc)?;
+        self.vbi(vex_ops.VBinI.Pblendw, wide, cg.xs1(), c, 0xcc)?;
+        self.vb(vex_ops.VBin.Paddq, wide, x, cg.xs1())?;
+        return self.vput(rv, x, to.size);
+    }
+
+    pub fn v_dot_pairs_wrap(&mut self, a: cg.Opnd, b: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let fsh = self.voshape(a)?;
+        let to = self.vshape(rt)?;
+        let xa = self.vget(a, fsh.size)?;
+        let xb = self.vread(b, fsh.size)?;
+        self.vb(vex_ops.VBin.Pmaddwd, to.wide(), xa, xb)?;
+        return self.vput(rv, xa, to.size);
     }
 
     // `vec.narrow_wrap` (`sat`: `vec.narrow_sat`): the lanes of a then b, truncated or saturated

@@ -1210,6 +1210,15 @@ impl cg.Cg {
         if op == tk.IR_T_VEC_DOT_WIDEN_LO || op == tk.IR_T_VEC_DOT_WIDEN_HI {
             return self.k_widen(op == tk.IR_T_VEC_DOT_WIDEN_HI, self.karg(op, a, 0)?, rt, rv);
         }
+        if op == tk.IR_T_VEC_DOT_MUL_WIDE_LO || op == tk.IR_T_VEC_DOT_MUL_WIDE_HI {
+            return self.k_mul_wide(op == tk.IR_T_VEC_DOT_MUL_WIDE_HI, self.karg(op, a, 0)?, self.karg(op, a, 1)?, rt, rv);
+        }
+        if op == tk.IR_T_VEC_DOT_ADD_PAIRS {
+            return self.k_add_pairs(self.karg(op, a, 0)?, rt, rv);
+        }
+        if op == tk.IR_T_VEC_DOT_DOT_PAIRS_WRAP {
+            return self.k_dot_pairs_wrap(self.karg(op, a, 0)?, self.karg(op, a, 1)?, rt, rv);
+        }
         if op == tk.IR_T_VEC_DOT_NARROW_WRAP || op == tk.IR_T_VEC_DOT_NARROW_SAT {
             return self.k_narrow(op == tk.IR_T_VEC_DOT_NARROW_SAT, self.karg(op, a, 0)?, self.karg(op, a, 1)?, rt, rv);
         }

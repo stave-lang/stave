@@ -1806,6 +1806,114 @@ fn emit_vec_widen_narrow(s: &mut cx.Cx, op: u16, ty: u32, res: u32, ol: usize) {
     }
 }
 
+fn emit_vec_pair_op(s: &mut cx.Cx, op: u16, ty: u32, res: u32, ol: usize) {
+    let st = s.oty(ol);
+    let (ok1, ss) = shape_of(s, st);
+    let (ok2, ds) = shape_of(s, ty);
+    if !ok1 || !ok2 { return; }
+    let dst_id = s.agg_local(res);
+    if dst_id == cx.NONE { return; }
+    let sc = lane_cls(ss);
+    let src_rc = lane_rc(ss);
+    let dc = lane_cls(ds);
+    let dst_rc = lane_rc(ds);
+    let is_mul = op == tk.IR_T_VEC_DOT_MUL_WIDE_LO || op == tk.IR_T_VEC_DOT_MUL_WIDE_HI;
+    let hi = op == tk.IR_T_VEC_DOT_MUL_WIDE_HI;
+    let is_dot = op == tk.IR_T_VEC_DOT_DOT_PAIRS_WRAP;
+    let (ok_a, a_id) = src_local_or_zero(s, ol);
+    if !ok_a { return; }
+    let mut b_id = cx.NONE;
+    if is_mul || is_dot {
+        let (ok_b, bid) = src_local_or_zero(s, ol + 1);
+        if !ok_b { return; }
+        b_id = bid;
+    }
+    for j in 0..ds.k {
+        let rd = s.r.fresh(dst_rc);
+        if is_mul {
+            let off = (((if hi then ds.k else 0u32) + j) as u64) * (ss.w as u64);
+            let ra = load_local_lane(s, a_id, off, sc, src_rc);
+            let rb = load_local_lane(s, b_id, off, sc, src_rc);
+            let wa = s.r.fresh(dst_rc);
+            let wb = s.r.fresh(dst_rc);
+            s.convert("cvt", dc, sc, true, dst_rc, wa, src_rc, ra);
+            s.convert("cvt", dc, sc, true, dst_rc, wb, src_rc, rb);
+            s.op("mul.lo");
+            cx.push_arith(&mut s.out, dc);
+            s.out.push(32);
+            s.emit_reg(dst_rc, rd);
+            s.sep();
+            s.emit_reg(dst_rc, wa);
+            s.sep();
+            s.emit_reg(dst_rc, wb);
+            s.end();
+        } else if is_dot {
+            let o0 = ((2 * j) as u64) * (ss.w as u64);
+            let o1 = ((2 * j + 1) as u64) * (ss.w as u64);
+            let a0 = load_local_lane(s, a_id, o0, sc, src_rc);
+            let b0 = load_local_lane(s, b_id, o0, sc, src_rc);
+            let a1 = load_local_lane(s, a_id, o1, sc, src_rc);
+            let b1 = load_local_lane(s, b_id, o1, sc, src_rc);
+            let wa0 = s.r.fresh(dst_rc);
+            let wb0 = s.r.fresh(dst_rc);
+            let wa1 = s.r.fresh(dst_rc);
+            let wb1 = s.r.fresh(dst_rc);
+            let p0 = s.r.fresh(dst_rc);
+            let p1 = s.r.fresh(dst_rc);
+            s.convert("cvt", dc, sc, true, dst_rc, wa0, src_rc, a0);
+            s.convert("cvt", dc, sc, true, dst_rc, wb0, src_rc, b0);
+            s.convert("cvt", dc, sc, true, dst_rc, wa1, src_rc, a1);
+            s.convert("cvt", dc, sc, true, dst_rc, wb1, src_rc, b1);
+            s.op("mul.lo");
+            cx.push_arith(&mut s.out, dc);
+            s.out.push(32);
+            s.emit_reg(dst_rc, p0);
+            s.sep();
+            s.emit_reg(dst_rc, wa0);
+            s.sep();
+            s.emit_reg(dst_rc, wb0);
+            s.end();
+            s.op("mul.lo");
+            cx.push_arith(&mut s.out, dc);
+            s.out.push(32);
+            s.emit_reg(dst_rc, p1);
+            s.sep();
+            s.emit_reg(dst_rc, wa1);
+            s.sep();
+            s.emit_reg(dst_rc, wb1);
+            s.end();
+            s.op("add");
+            cx.push_arith(&mut s.out, dc);
+            s.out.push(32);
+            s.emit_reg(dst_rc, rd);
+            s.sep();
+            s.emit_reg(dst_rc, p0);
+            s.sep();
+            s.emit_reg(dst_rc, p1);
+            s.end();
+        } else {
+            let o0 = ((2 * j) as u64) * (ss.w as u64);
+            let o1 = ((2 * j + 1) as u64) * (ss.w as u64);
+            let a0 = load_local_lane(s, a_id, o0, sc, src_rc);
+            let a1 = load_local_lane(s, a_id, o1, sc, src_rc);
+            let wa0 = s.r.fresh(dst_rc);
+            let wa1 = s.r.fresh(dst_rc);
+            s.convert("cvt", dc, sc, true, dst_rc, wa0, src_rc, a0);
+            s.convert("cvt", dc, sc, true, dst_rc, wa1, src_rc, a1);
+            s.op("add");
+            cx.push_arith(&mut s.out, dc);
+            s.out.push(32);
+            s.emit_reg(dst_rc, rd);
+            s.sep();
+            s.emit_reg(dst_rc, wa0);
+            s.sep();
+            s.emit_reg(dst_rc, wa1);
+            s.end();
+        }
+        store_local_lane(s, dst_id, (j as u64) * (ds.w as u64), dc, dst_rc, rd);
+    }
+}
+
 fn emit_vec_permute_lookup(s: &mut cx.Cx, op: u16, ty: u32, res: u32, ol: usize) {
     let st = s.oty(ol);
     let (ok1, ss) = shape_of(s, st);
@@ -2643,6 +2751,10 @@ pub fn select(s: &mut cx.Cx, i: usize) {
     }
     if op == tk.IR_T_VEC_DOT_WIDEN_LO || op == tk.IR_T_VEC_DOT_WIDEN_HI || op == tk.IR_T_VEC_DOT_NARROW_WRAP || op == tk.IR_T_VEC_DOT_NARROW_SAT {
         emit_vec_widen_narrow(s, op, ty, res, ol);
+        return;
+    }
+    if op == tk.IR_T_VEC_DOT_MUL_WIDE_LO || op == tk.IR_T_VEC_DOT_MUL_WIDE_HI || op == tk.IR_T_VEC_DOT_ADD_PAIRS || op == tk.IR_T_VEC_DOT_DOT_PAIRS_WRAP {
+        emit_vec_pair_op(s, op, ty, res, ol);
         return;
     }
     if op == tk.IR_T_VEC_DOT_PERMUTE || op == tk.IR_T_VEC_DOT_LOOKUP {
