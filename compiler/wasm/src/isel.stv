@@ -214,6 +214,7 @@ pub const FC_MEMORY_FILL: u32 = 11;
 pub const PTR_SP32: u8 = 0;
 pub const PTR_VAL: u8 = 1;
 pub const PTR_OPND: u8 = 2;
+pub const PTR_CONST32: u8 = 3;
 
 const PF_OPND: u8 = 0;
 const PF_VAL: u8 = 1;
@@ -223,6 +224,7 @@ const PF_FINISH: u8 = 4;
 const PF_SHL_AMT: u8 = 5;
 const PF_EXT_IDX: u8 = 6;
 const PF_ADD64_CONST: u8 = 7;
+const PF_SCALE32: u8 = 8;
 
 // Module-wide addresses and index maps read during function code generation.
 pub view struct ModEnv {
@@ -304,7 +306,9 @@ pub view struct Cx {
     pub ptr_folded: vec.Vec<bool>,
     pub is_slot: vec.Vec<bool>,
     pub ptr_i32_local: vec.Vec<bool>,
+    pub static_idx: vec.Vec<u32>,
     pub ext32_src: vec.Vec<u32>,
+    pub u32_bounded: vec.Vec<bool>,
     pub vec_splat_const_i: vec.Vec<u32>,
     pub need_fp64: bool,
     pub stack_val: u32,
@@ -378,7 +382,9 @@ impl Cx {
             ptr_folded: col.filled(nv, false),
             is_slot: col.filled(nv, false),
             ptr_i32_local: col.filled(nv, false),
+            static_idx: col.filled(nv, NONE),
             ext32_src: col.filled(nv, NONE),
+            u32_bounded: col.filled(nv, false),
             vec_splat_const_i: col.filled(nv, NONE),
             need_fp64: false,
             stack_val: NONE,
@@ -852,6 +858,13 @@ impl Cx {
                 return (PTR_SP32, self.sp32_local, off + d);
             }
         }
+        if ru < self.static_idx.len() && self.static_idx.as_slice()[ru] != NONE {
+            let si = self.static_idx.as_slice()[ru] as usize;
+            let base = self.env.static_addr[si];
+            if d <= 0xffff_ffffu32 - base {
+                return (PTR_CONST32, 0, base + d);
+            }
+        }
         return (PTR_VAL, r, d);
     }
 
@@ -874,11 +887,14 @@ impl Cx {
         self.op(OP_I32_WRAP_I64);
     }
 
-    // Pushes the base `i32` linear-memory address for pointer operand `o` and returns residual `disp`.
     pub fn push_base_addr32(&mut self, o: usize, pt: u32) -> u32 {
         let (kind, base, disp) = self.resolve_ptr_operand(o);
         if kind == PTR_SP32 {
             self.local_get(base);
+            return disp;
+        }
+        if kind == PTR_CONST32 {
+            self.i32_const(0);
             return disp;
         }
         if kind == PTR_VAL {
@@ -890,7 +906,39 @@ impl Cx {
         return 0;
     }
 
-    // Pushes the base `i64` Stave address for pointer operand `o` and returns residual `disp`.
+    pub fn resolve_static_elem_inline(&self, o: usize) -> (bool, usize, u32, u32) {
+        if self.m.opnd_kind.as_slice()[o] != model.O_VALUE { return (false, 0, 0, 0); }
+        let v = self.m.opnd_id.as_slice()[o] as usize;
+        if v >= self.inline_src.len() { return (false, 0, 0, 0); }
+        let di = self.inline_src.as_slice()[v];
+        if di == NONE { return (false, 0, 0, 0); }
+        let i = di as usize;
+        if self.m.ins_op.as_slice()[i] != tk.IR_T_ADDR_DOT_ELEM { return (false, 0, 0, 0); }
+        let dl = self.m.ins_opnd_lo.as_slice()[i] as usize;
+        let pt = self.oty(dl);
+        if pt == NONE { return (false, 0, 0, 0); }
+        let inner = vtypes.pointee(self.m, pt);
+        let itag = self.m.types.tag_of(inner);
+        if itag == types.TK_SLICE { return (false, 0, 0, 0); }
+        let (pkind, _, pdisp) = self.resolve_ptr_operand(dl);
+        if pkind != PTR_CONST32 { return (false, 0, 0, 0); }
+        if self.m.opnd_kind.as_slice()[dl + 1] != model.O_VALUE || !self.is_u32_bounded(dl + 1) { return (false, 0, 0, 0); }
+        let elem = if itag == types.TK_ARRAY then self.m.types.a_of(inner) else inner;
+        let stride = self.l.size(elem);
+        if stride == 0 || stride > 0xffff_ffffu64 { return (false, 0, 0, 0); }
+        return (true, dl + 1, pdisp, stride as% u32);
+    }
+
+    pub fn push_base_memarg32(&mut self, o: usize, pt: u32) -> u32 {
+        let (is_se, idx_o, sdisp, stride) = self.resolve_static_elem_inline(o);
+        if is_se {
+            self.push_i32_idx(idx_o);
+            emit_i32_scale(self, stride);
+            return sdisp;
+        }
+        return self.push_base_addr32(o, pt);
+    }
+
     pub fn push_base_ptr64(&mut self, o: usize, pt: u32) -> u32 {
         let (kind, base, disp) = self.resolve_ptr_operand(o);
         if kind == PTR_SP32 {
@@ -900,6 +948,10 @@ impl Cx {
                 self.op(OP_I32_ADD);
             }
             self.op(OP_I64_EXTEND_I32_U);
+            return 0;
+        }
+        if kind == PTR_CONST32 {
+            self.i64_const(disp as i64);
             return 0;
         }
         if kind == PTR_VAL {
@@ -927,6 +979,10 @@ impl Cx {
             self.op(OP_I64_EXTEND_I32_U);
             return;
         }
+        if kind == PTR_CONST32 {
+            self.i64_const(disp as i64);
+            return;
+        }
         if kind == PTR_VAL {
             if disp > 0 {
                 self.push_frame_step(PF_ADD64_CONST, disp, 0);
@@ -937,22 +993,38 @@ impl Cx {
         self.push_frame_step(PF_OPND, ol as% u32, pt);
     }
 
-    // Pushes the exact `i32` linear-memory address `(base32 + disp)` onto the stack.
     pub fn push_exact_addr32(&mut self, o: usize, pt: u32) {
-        let disp = self.push_base_addr32(o, pt);
+        let (kind, base, disp) = self.resolve_ptr_operand(o);
+        if kind == PTR_CONST32 {
+            self.i32_const(disp as% i32);
+            return;
+        }
+        if kind == PTR_SP32 {
+            self.local_get(base);
+        } else if kind == PTR_VAL {
+            self.push_addr32_of_val(base, pt);
+        } else {
+            self.push_scalar(o, pt);
+            self.op(OP_I32_WRAP_I64);
+            return;
+        }
         if disp > 0 {
             self.i32_const(disp as% i32);
             self.op(OP_I32_ADD);
         }
     }
 
-    // Materializes an `i32` base local `(addr32, disp)` without adding `disp` unless needed.
     pub fn emit_ptr_addr32_disp(&mut self, o: usize, pt: u32) -> (u32, u32) {
         let (kind, base, disp) = self.resolve_ptr_operand(o);
         if kind == PTR_SP32 {
             return (base, disp);
         }
         let addr32 = self.scratch_i32();
+        if kind == PTR_CONST32 {
+            self.i32_const(0);
+            self.local_set(addr32);
+            return (addr32, disp);
+        }
         if kind == PTR_VAL {
             self.push_addr32_of_val(base, pt);
             self.local_set(addr32);
@@ -964,8 +1036,7 @@ impl Cx {
         return (addr32, 0);
     }
 
-    // Returns `true` if `o` is bounded to unsigned 32-bit values and can emit directly in `i32`.
-    pub fn is_u32_bounded(&self, o: usize) -> bool {
+    pub fn is_native_i32_u(&self, o: usize) -> bool {
         let kind = self.m.opnd_kind.as_slice()[o];
         if kind == model.O_CONST {
             let (kc, khi, _) = self.int_const(o);
@@ -980,6 +1051,17 @@ impl Cx {
                 return c.k == vtypes.K_BOOL || c.k == vtypes.K_CHAR || (c.k == vtypes.K_INT && !c.signed);
             }
             if v < self.ext32_src.len() && self.ext32_src.as_slice()[v] != NONE {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn is_u32_bounded(&self, o: usize) -> bool {
+        if self.is_native_i32_u(o) { return true; }
+        if self.m.opnd_kind.as_slice()[o] == model.O_VALUE {
+            let v = self.m.opnd_id.as_slice()[o] as usize;
+            if v < self.u32_bounded.len() && self.u32_bounded.as_slice()[v] {
                 return true;
             }
         }
@@ -1122,6 +1204,10 @@ impl Cx {
                 }
                 continue;
             }
+            if fk == PF_SCALE32 {
+                emit_i32_scale(self, fid);
+                continue;
+            }
             if fk == PF_FINISH {
                 emit_inline_finish(self, fid as usize, faux);
                 if self.failed() { return; }
@@ -1158,10 +1244,34 @@ impl Cx {
             return;
         }
         if op == tk.IR_T_KW_LOAD {
+            let (is_se, idx_o, sdisp, stride) = self.resolve_static_elem_inline(ol);
+            if is_se {
+                self.push_frame_step(PF_FINISH, i as% u32, sdisp);
+                if stride > 1 {
+                    self.push_frame_step(PF_SCALE32, stride, 0);
+                }
+                let iv = self.m.opnd_id.as_slice()[idx_o] as usize;
+                if iv < self.ext32_src.len() && self.ext32_src.as_slice()[iv] != NONE {
+                    let sx = self.ext32_src.as_slice()[iv];
+                    self.push_frame_step(PF_VAL, sx, self.vty(sx));
+                } else {
+                    let it = self.vty(iv as% u32);
+                    if self.repr(it).kind == abi.RK_I64 {
+                        self.push_frame_step(PF_WRAP32, 0, 0);
+                    }
+                    self.push_frame_step(PF_VAL, iv as% u32, it);
+                }
+                return;
+            }
             let pt = self.oty(ol);
             let (kind, base, disp) = self.resolve_ptr_operand(ol);
             if kind == PTR_SP32 {
                 self.local_get(base);
+                emit_inline_load_op(self, ty, disp);
+                return;
+            }
+            if kind == PTR_CONST32 {
+                self.i32_const(0);
                 emit_inline_load_op(self, ty, disp);
                 return;
             }
@@ -1657,7 +1767,7 @@ fn select_body(cx: &mut Cx, i: usize) {
         let vt = vtypes.pointee(m, pt);
         let vr = cx.repr(vt);
         if vr.kind == abi.RK_I32 || vr.kind == abi.RK_I64 || vr.kind == abi.RK_F32 || vr.kind == abi.RK_F64 || vr.kind == abi.RK_V128 {
-            let disp = cx.push_base_addr32(ol, pt);
+            let disp = cx.push_base_memarg32(ol, pt);
             cx.store_opnd_at(NONE, disp, ol + 1, vt);
         } else {
             let (addr32, disp) = cx.emit_ptr_addr32_disp(ol, pt);
@@ -1781,7 +1891,7 @@ fn select_body(cx: &mut Cx, i: usize) {
         }
         let r = cx.repr(ty);
         if r.kind == abi.RK_I32 || r.kind == abi.RK_I64 || r.kind == abi.RK_F32 || r.kind == abi.RK_F64 || r.kind == abi.RK_V128 {
-            let disp = cx.push_base_addr32(ol, pt);
+            let disp = cx.push_base_memarg32(ol, pt);
             cx.emit_load_stack_memarg(ty, disp);
             cx.store_result(res);
             return;
@@ -1885,7 +1995,7 @@ fn emit_bounds_check(cx: &mut Cx, ko: usize, no: usize) {
     let nt = cx.oty(no);
     let k_u32 = cx.is_u32_bounded(ko);
     let n_u32 = cx.is_u32_bounded(no);
-    let wide = !k_u32 || !n_u32;
+    let wide = !k_u32 || !n_u32 || (!cx.is_native_i32_u(ko) && !cx.is_native_i32_u(no));
     if !wide {
         let (kc, _, klo) = cx.int_const(ko);
         let (nc, _, nlo) = cx.int_const(no);
@@ -2210,6 +2320,82 @@ pub fn emit_checked_i32_vals(cx: &mut Cx, kind: u8, bits: u32, signed: bool, sa:
     cx.op(OP_I32_WRAP_I64);
 }
 
+fn i32_pow2_shift(v: u32) -> u32 {
+    if v == 0 || (v & (v - 1)) != 0 { return NONE; }
+    let mut s: u32 = 0;
+    let mut x = v;
+    while x > 1 {
+        x = x >> 1;
+        s = s + 1;
+    }
+    return s;
+}
+
+fn emit_i32_scale(cx: &mut Cx, stride: u32) {
+    if stride == 1 { return; }
+    let sh = i32_pow2_shift(stride);
+    if sh != NONE {
+        cx.i32_const(sh as% i32);
+        cx.op(OP_I32_SHL);
+    } else {
+        cx.i32_const(stride as% i32);
+        cx.op(OP_I32_MUL);
+    }
+}
+
+fn i64_pow2_shift(v: u64) -> u32 {
+    if v == 0 || (v & (v - 1)) != 0 { return NONE; }
+    let mut s: u32 = 0;
+    let mut x = v;
+    while x > 1 {
+        x = x >> 1;
+        s = s + 1;
+    }
+    return s;
+}
+
+fn emit_i64_scale(cx: &mut Cx, stride: u64) {
+    if stride == 1 { return; }
+    let sh = i64_pow2_shift(stride);
+    if sh != NONE {
+        cx.i64_const(sh as i64);
+        cx.op(OP_I64_SHL);
+    } else {
+        cx.i64_const(stride as% i64);
+        cx.op(OP_I64_MUL);
+    }
+}
+
+fn emit_u64_mul_const(cx: &mut Cx, sa: u32, c: u64, trap_ovf: bool) {
+    let limit = 0xffff_ffff_ffff_ffffu64 / c;
+    let sh = i64_pow2_shift(c);
+    cx.local_get(sa);
+    cx.i64_const(limit as% i64);
+    cx.op(OP_I64_GT_U);
+    if trap_ovf {
+        cx.trap_if_nz(PK_OVERFLOW);
+        cx.local_get(sa);
+        emit_i64_scale(cx, c);
+        return;
+    }
+    let sr = cx.scratch_i64();
+    cx.begin_block(OP_IF);
+    cx.i64_const(-1);
+    cx.local_set(sr);
+    cx.emit_else();
+    cx.local_get(sa);
+    if sh != NONE {
+        cx.i64_const(sh as i64);
+        cx.op(OP_I64_SHL);
+    } else {
+        cx.i64_const(c as% i64);
+        cx.op(OP_I64_MUL);
+    }
+    cx.local_set(sr);
+    cx.end_block();
+    cx.local_get(sr);
+}
+
 fn emit_bin_i64(cx: &mut Cx, op: u16, signed: bool, res: u32, ol: usize, ty: u32) {
     if op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_SUB_DOT_WRAP || op == tk.IR_T_MUL_DOT_WRAP {
         cx.push_scalar(ol, ty);
@@ -2228,6 +2414,35 @@ fn emit_bin_i64(cx: &mut Cx, op: u16, signed: bool, res: u32, ol: usize, ty: u32
         emit_div_rem_i64_vals(cx, op == tk.IR_T_KW_DIV, signed, sa, sb);
         cx.store_result(res);
         return;
+    }
+    if !signed && (op == tk.IR_T_KW_MUL || op == tk.IR_T_MUL_DOT_SAT) {
+        let (kc1, khi1, klo1) = cx.int_const(ol + 1);
+        let (kc0, khi0, klo0) = cx.int_const(ol);
+        let c1_ok = kc1 && khi1 == 0;
+        let c0_ok = kc0 && khi0 == 0;
+        if c1_ok || c0_ok {
+            let val_o = if c1_ok then ol else ol + 1;
+            let c = if c1_ok then klo1 else klo0;
+            let trap_ovf = op == tk.IR_T_KW_MUL;
+            if c == 0 {
+                cx.push_scalar(val_o, ty);
+                cx.op(OP_DROP);
+                cx.i64_const(0);
+                cx.store_result(res);
+                return;
+            }
+            if c == 1 {
+                cx.push_scalar(val_o, ty);
+                cx.store_result(res);
+                return;
+            }
+            let sa = cx.scratch_i64();
+            cx.push_scalar(val_o, ty);
+            cx.local_set(sa);
+            emit_u64_mul_const(cx, sa, c, trap_ovf);
+            cx.store_result(res);
+            return;
+        }
     }
     let sa = cx.scratch_i64();
     let sb = cx.scratch_i64();
@@ -3382,11 +3597,7 @@ fn emit_cast(cx: &mut Cx, op: u16, ty: u32, res: u32, ol: usize) {
     if (op == tk.IR_T_KW_CAST || op == tk.IR_T_CAST_DOT_WRAP) && sc.k == vtypes.K_PTR && dc.k == vtypes.K_PTR && cx.repr(st).kind == abi.RK_I64 && cx.repr(ty).kind == abi.RK_I64 {
         let i32_mode = (res as usize) < cx.ptr_i32_local.len() && cx.ptr_i32_local.as_slice()[res as usize];
         if i32_mode {
-            let disp = cx.push_base_addr32(ol, st);
-            if disp > 0 {
-                cx.i32_const(disp as% i32);
-                cx.op(OP_I32_ADD);
-            }
+            cx.push_exact_addr32(ol, st);
         } else {
             let disp = cx.push_base_ptr64(ol, st);
             if disp > 0 {
@@ -3883,10 +4094,7 @@ fn emit_addr_inline_finish(cx: &mut Cx, op: u16, ol: usize, is_const_off: bool) 
         }
         return;
     }
-    if stride != 1 {
-        cx.i64_const(stride as% i64);
-        cx.op(OP_I64_MUL);
-    }
+    emit_i64_scale(cx, stride);
     cx.op(OP_I64_ADD);
 }
 
@@ -3917,11 +4125,16 @@ fn emit_addr(cx: &mut Cx, op: u16, ty: u32, res: u32, ol: usize) {
         }
         let off = offs[k as usize];
         if i32_mode {
-            let disp = cx.push_base_addr32(ol, pt);
-            let total = (off as% u32) +% disp;
-            if total > 0 {
-                cx.i32_const(total as% i32);
-                cx.op(OP_I32_ADD);
+            let (pkind, _, pdisp) = cx.resolve_ptr_operand(ol);
+            if pkind == PTR_CONST32 {
+                cx.i32_const(((off as% u32) +% pdisp) as% i32);
+            } else {
+                let disp = cx.push_base_addr32(ol, pt);
+                let total = (off as% u32) +% disp;
+                if total > 0 {
+                    cx.i32_const(total as% i32);
+                    cx.op(OP_I32_ADD);
+                }
             }
         } else {
             let disp = cx.push_base_ptr64(ol, pt);
@@ -3953,11 +4166,16 @@ fn emit_addr(cx: &mut Cx, op: u16, ty: u32, res: u32, ol: usize) {
         }
         let off = offs[f as usize];
         if i32_mode {
-            let disp = cx.push_base_addr32(ol, pt);
-            let total = (off as% u32) +% disp;
-            if total > 0 {
-                cx.i32_const(total as% i32);
-                cx.op(OP_I32_ADD);
+            let (pkind, _, pdisp) = cx.resolve_ptr_operand(ol);
+            if pkind == PTR_CONST32 {
+                cx.i32_const(((off as% u32) +% pdisp) as% i32);
+            } else {
+                let disp = cx.push_base_addr32(ol, pt);
+                let total = (off as% u32) +% disp;
+                if total > 0 {
+                    cx.i32_const(total as% i32);
+                    cx.op(OP_I32_ADD);
+                }
             }
         } else {
             let disp = cx.push_base_ptr64(ol, pt);
@@ -3970,15 +4188,66 @@ fn emit_addr(cx: &mut Cx, op: u16, ty: u32, res: u32, ol: usize) {
         cx.store_result(res);
         return;
     }
-    // IR_T_ADDR_DOT_ELEM
     let itag = m.types.tag_of(inner);
     let elem = if itag == types.TK_ARRAY || itag == types.TK_SLICE then m.types.a_of(inner) else inner;
     let stride = cx.l.size(elem);
     if i32_mode && itag != types.TK_SLICE {
+        let (pkind, _, pdisp) = cx.resolve_ptr_operand(ol);
+        let (kc, _, k) = cx.int_const(ol + 1);
+        if pkind == PTR_CONST32 {
+            if kc {
+                cx.i32_const((pdisp +% ((k *% stride) as% u32)) as% i32);
+            } else if stride != 0 {
+                cx.push_i32_idx(ol + 1);
+                emit_i32_scale(cx, stride as% u32);
+                if pdisp > 0 {
+                    cx.i32_const(pdisp as% i32);
+                    cx.op(OP_I32_ADD);
+                }
+            } else {
+                cx.i32_const(pdisp as% i32);
+            }
+            cx.store_result(res);
+            return;
+        }
         let disp = cx.push_base_addr32(ol, pt);
         if disp > 0 {
             cx.i32_const(disp as% i32);
             cx.op(OP_I32_ADD);
+        }
+        if kc {
+            let off = (k *% stride) as% u32;
+            if off > 0 {
+                cx.i32_const(off as% i32);
+                cx.op(OP_I32_ADD);
+            }
+            cx.store_result(res);
+            return;
+        }
+        if stride != 0 {
+            cx.push_i32_idx(ol + 1);
+            emit_i32_scale(cx, stride as% u32);
+            cx.op(OP_I32_ADD);
+        }
+        cx.store_result(res);
+        return;
+    }
+    if i32_mode && itag == types.TK_SLICE {
+        let fv = m.opnd_id.as_slice()[ol] as usize;
+        if m.opnd_kind.as_slice()[ol] == model.O_VALUE {
+            cx.local_get(cx.val_local.as_slice()[fv]);
+            cx.op(OP_I32_WRAP_I64);
+        } else if m.opnd_kind.as_slice()[ol] == model.O_STR {
+            let addr = if fv < cx.env.str_addr.len() then cx.env.str_addr[fv] else 0u32;
+            cx.i32_const(addr as% i32);
+        } else {
+            let w0 = cx.scratch_i64();
+            let w1 = cx.scratch_i64();
+            cx.push_fat(ol);
+            cx.local_set(w1);
+            cx.local_set(w0);
+            cx.local_get(w0);
+            cx.op(OP_I32_WRAP_I64);
         }
         let (kc, _, k) = cx.int_const(ol + 1);
         if kc {
@@ -3992,10 +4261,7 @@ fn emit_addr(cx: &mut Cx, op: u16, ty: u32, res: u32, ol: usize) {
         }
         if stride != 0 {
             cx.push_i32_idx(ol + 1);
-            if stride != 1 {
-                cx.i32_const(stride as% i32);
-                cx.op(OP_I32_MUL);
-            }
+            emit_i32_scale(cx, stride as% u32);
             cx.op(OP_I32_ADD);
         }
         cx.store_result(res);
@@ -4036,10 +4302,7 @@ fn emit_addr(cx: &mut Cx, op: u16, ty: u32, res: u32, ol: usize) {
     if kc_cls.bits < 64 {
         cx.op(if kc_cls.signed then OP_I64_EXTEND_I32_S else OP_I64_EXTEND_I32_U);
     }
-    if stride != 1 {
-        cx.i64_const(stride as% i64);
-        cx.op(OP_I64_MUL);
-    }
+    emit_i64_scale(cx, stride);
     cx.op(OP_I64_ADD);
     cx.store_result(res);
 }
@@ -4663,7 +4926,11 @@ fn emit_intrinsic(cx: &mut Cx, i: usize, ol: usize, on: usize, ty: u32, res: u32
             cx.fail("static_addr: index out of range");
             return;
         }
-        cx.i64_const(cx.env.static_addr[klo as usize] as i64);
+        if (res as usize) < cx.ptr_i32_local.len() && cx.ptr_i32_local.as_slice()[res as usize] {
+            cx.i32_const(cx.env.static_addr[klo as usize] as% i32);
+        } else {
+            cx.i64_const(cx.env.static_addr[klo as usize] as i64);
+        }
         cx.store_result(res);
         return;
     }
