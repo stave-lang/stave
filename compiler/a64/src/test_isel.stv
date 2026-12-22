@@ -758,3 +758,48 @@ test fn scalar_float_math_f32_and_f64() {
     let (c1, tr1, _) = compile_isel(&ld.m, 1, false).unwrap();
     debug.assert(tr0 == 0 && tr1 == 0 && c0.relocs.len() == 0 && c1.relocs.len() == 0, "a64 scalar float math emits native instructions with no relocs");
 }
+
+test fn shr_wrap_all_widths_and_aliasing() {
+    let ld = parse_raw_ir(&[
+        "stave.ir 4 \"aarch64-linux\" debug checked",
+        "type t0 int s 8",
+        "type t1 int u 8",
+        "type t2 int s 16",
+        "type t3 int u 16",
+        "type t4 int s 32",
+        "type t5 int u 32",
+        "type t6 int s 64",
+        "type t7 int u 64",
+        "fn @0 t.shr_wrap_all(t0, t1, t2, t3, t4, t5, t6, t7) -> t6 {",
+        "b0(%0: t0, %1: t1, %2: t2, %3: t3, %4: t4, %5: t5, %6: t6, %7: t7):",
+        "  %8 = shr.wrap t0 %0 0",
+        "  %9 = shr.wrap t0 %8 9",
+        "  %10 = shr.wrap t0 %9 %0",
+        "  %11 = shr.wrap t0 %10 %10",
+        "  %12 = shr.wrap t1 %1 9",
+        "  %13 = shr.wrap t1 %12 %1",
+        "  %14 = shr.wrap t1 %13 %13",
+        "  %15 = shr.wrap t2 %2 17",
+        "  %16 = shr.wrap t2 %15 %2",
+        "  %17 = shr.wrap t2 %16 %16",
+        "  %18 = shr.wrap t3 %3 17",
+        "  %19 = shr.wrap t3 %18 %3",
+        "  %20 = shr.wrap t3 %19 %19",
+        "  %21 = shr.wrap t4 %4 33",
+        "  %22 = shr.wrap t4 %21 %4",
+        "  %23 = shr.wrap t4 %22 %22",
+        "  %24 = shr.wrap t5 %5 33",
+        "  %25 = shr.wrap t5 %24 %5",
+        "  %26 = shr.wrap t5 %25 %25",
+        "  %27 = shr.wrap t6 %6 65",
+        "  %28 = shr.wrap t6 %27 %6",
+        "  %29 = shr.wrap t6 %28 %28",
+        "  %30 = shr.wrap t7 %7 65",
+        "  %31 = shr.wrap t7 %30 %7",
+        "  %32 = shr.wrap t7 %31 %31",
+        "  ret %29",
+        "}",
+    ]);
+    let (c0, tr0, _) = compile_isel(&ld.m, 0, false).unwrap();
+    debug.assert(tr0 == 0 && c0.code.len() > 0, "a64 scalar shr.wrap emits no traps");
+}
