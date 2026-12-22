@@ -1,8 +1,4 @@
 #!/bin/sh
-# stage1 IR text gate (contracts/checked-ir.md; stage-gates.md `lir`, `ir`, `opt`): stage1's IR
-# library reads, verifies, and prints the IR texts of the corpus unchanged, and its verdicts on
-# mutated text are the goldens in tests/golden/ir/.
-#
 # Round trip: stage1 (STAVE_STAGE1_BIN, else built from the pinned seed) runs, per root of the
 # corpus and per target (x86_64-linux, aarch64-linux), `stave check --dump=lir,ir` and
 # `stave check --release --dump=lir,ir,opt`, and `stage1 ir fmt` on every text written (a root with
@@ -11,14 +7,6 @@
 # implement; such files are counted apart. A run may exit 0, 1 (error diagnostics), or 2 (not
 # implemented): any other status is a compiler bug (3, or a crash) and fails the gate, whether the
 # run wrote a text or not.
-#
-# Mutants: STAVE_IR_MUTANTS (default 4000) mutants of the round trip's texts of at most 128 KiB,
-# written by `compiler/irmut`; `stage1 ir check` on each must give a verdict: accepted, refused in
-# lines or structure (an `error:` line), or refused by the verifier or the bounds audit (a
-# `verify:` line); a crash or no verdict fails the gate. The mutants golden has one line per input,
-# `ROOT:TARGET-MODE/LEVEL`, a tab, and a letter per mutant of that input (a accepted, v verify,
-# e error), so a corpus change moves only the lines of the inputs it adds, drops, or edits (and
-# the last ordinals the fixed total takes from or gives to the others).
 #
 # Optimizer goldens, each run under the case's `limits` (one `--limit` per line), on `input.ir`
 # and on its `stage1 ir fmt` text, both byte-equal to the expected file: `--dump=inline` against
@@ -46,9 +34,6 @@
 # first, so the other roots run beside it. Each shard runs all the optimizer goldens and command
 # line cases, and its own STAVE_IR_MUTANTS mutants.
 # Env:
-#   STAVE_GOLDEN=write|check|measure      check (default) compares the mutant verdicts against
-#     tests/golden/ir/; the round trip hashes (roundtrip*.sha) go to the manifest dir
-#     (golden-lib.sh). `off` is refused: there is no stage0 to compare against.
 #   STAVE_STAGE1_BIN=PATH                 pre-built stage1 binary (skips the seed build).
 #   STAVE_IRMUT_BIN=PATH                  absolute path of a pre-built irmut (skips its build).
 #   tools/ci-step/run.sh stage1-ir-gate [K/N]
@@ -123,9 +108,11 @@ fi
 if [ "$N" -eq 1 ]; then
   RT_MANIFEST="roundtrip.sha"
   MUT_FILE="mutants.txt"
+  MUT_MANIFEST="mutants.sha"
 else
   RT_MANIFEST="roundtrip-$K-of-$N.sha"
   MUT_FILE="mutants-$K-of-$N.txt"
+  MUT_MANIFEST="mutants-$K-of-$N.sha"
 fi
 
 mkdir -p "$OUT"
@@ -486,20 +473,22 @@ M1="$OUT/mutants-s1"
 rm -rf "$M1"
 "$OUT/irmut" "$OUT/mutant-inputs.txt" "$M1" "$MUTANTS" 2>"$OUT/irmut.log" || { cat "$OUT/irmut.log"; exit 1; }
 seq 0 $((MUTANTS - 1)) | xargs -P "${STAVE_JOBS:-$(nproc)}" -I K sh -c '
-  if "$1" ir check "$2/K.ir" >/dev/null 2>"$2/K.err"; then v=accept
-  elif grep -q ": verify: " "$2/K.err"; then v=verify
-  elif grep -q ": error: " "$2/K.err"; then v=error
+  rc=0
+  timeout -k 5 60 "$1" ir check "$2/K.ir" >/dev/null 2>"$2/K.err" || rc=$?
+  if [ "$rc" = 0 ]; then v=accept
+  elif [ "$rc" = 1 ] && grep -q ": verify: " "$2/K.err"; then v=verify
+  elif [ "$rc" = 1 ] && grep -q ": error: " "$2/K.err"; then v=error
+  elif [ "$rc" = 124 ]; then v="hang"
   else v="crash"; fi
   echo "K $v"' sh "$S1" "$M1" | LC_ALL=C sort > "$MDIR/stage1.txt"
 acc1=$(awk '$2 == "accept"' "$MDIR/stage1.txt" | wc -l)
-crash1=$(awk '$2 == "crash"' "$MDIR/stage1.txt" | wc -l)
+crash1=$(awk '$2 == "crash" || $2 == "hang"' "$MDIR/stage1.txt" | wc -l)
 echo "stage1-ir-gate: mutants $MUTANTS verdicts (accepted: stage1 $acc1, crash: $crash1; $(wc -l < "$OUT/mutant-inputs.txt") inputs)"
 if [ "$crash1" != 0 ]; then
-  awk '$2 == "crash" { print "MUTANT " $1 ".ir stage1 crash" }' "$MDIR/stage1.txt" | head -20
+  awk '$2 == "crash" || $2 == "hang" { print "MUTANT " $1 ".ir stage1 " $2 }' "$MDIR/stage1.txt" | head -20
   fail=1
 else
   # One line per input, `NAME<TAB>V...`, a letter per ordinal in order: a accept, v verify, e error.
-  # A mutant's verdict does not depend on the other inputs, so a corpus change moves only its lines.
   # A mutant with no verdict fails the gate: no line is written.
   if awk '
     FILENAME == ARGV[1] { v[$1] = $2; next }
@@ -510,7 +499,18 @@ else
     END { for (key in s) printf "%s\t%s\n", key, s[key]; exit bad }' \
     "$MDIR/stage1.txt" "$M1/recipes.txt" > "$MDIR/verdicts.tmp"; then
     LC_ALL=C sort "$MDIR/verdicts.tmp" > "$MDIR/verdicts-by-input.txt"
-    golden_text ir "$MUT_FILE" "$MDIR/verdicts-by-input.txt" || fail=1
+    golden_artifact ir "$MUT_FILE" "$MDIR/verdicts-by-input.txt" || fail=1
+    rm -rf "$MDIR/by-input"
+    mkdir -p "$MDIR/by-input"
+    golden_manifest_init "$MDIR/mutants.tmp"
+    tab=$(printf '\t')
+    n=0
+    while IFS="$tab" read -r name letters; do
+      n=$((n + 1))
+      printf '%s\n' "$letters" > "$MDIR/by-input/$n"
+      golden_manifest_add "$MDIR/mutants.tmp" "$name" "$MDIR/by-input/$n" || fail=1
+    done < "$MDIR/verdicts-by-input.txt"
+    golden_manifest_finish ir "$MUT_MANIFEST" "$MDIR/mutants.tmp" - || fail=1
   else
     fail=1
   fi

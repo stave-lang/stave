@@ -37,7 +37,7 @@ collect() {
   : >"$2.i" || return 1
   : >"$2.s" || return 1
   [ -d "$1" ] || return 0
-  find "$1" -type f >"$2.found" || return 1
+  find "$1" -path "$1/bless" -prune -o -type f -print >"$2.found" || return 1
   sort "$2.found" >"$2.files" || return 1
   [ -s "$2.files" ] || return 0
   # Lines are read with getline: file names come from a list, so none is taken for an awk

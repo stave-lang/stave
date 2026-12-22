@@ -18,7 +18,7 @@ usage() {
 
 STAGE1_ARG="${STAVE_STAGE1_BIN:-}"
 LOG_ARG="${GOLDEN_MEASURE_LOG:-}"
-GATES="${STAVE_MEASURE_GATES:-stage1-fmt-gate stage1-explain-gate stage1-run-test-gate stage1-dump-goldens stage1-opt-gate stage1-ir-gate stage1-be-gate stage1-selfhost-gate stage1-gate}"
+GATES="${STAVE_MEASURE_GATES:-stage1-fmt-gate stage1-explain-gate stage1-irmut stage1-run-test-gate stage1-dump-goldens stage1-opt-gate stage1-ir-gate stage1-be-gate stage1-selfhost-gate stage1-gate}"
 SELF_TEST=0
 
 while [ $# -gt 0 ]; do

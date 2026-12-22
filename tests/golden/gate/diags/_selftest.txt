@@ -1,14 +1,31 @@
 # diags _selftest
 === conformance/_selftest/pkg_manifest
-{"kind":"diagnostic","code":"E1002","severity":"error","message":"unknown key `colour` in `stave.toml`","case":"","primary":{"file":"stave.toml","line":4,"col":1,"len":6,"offset":53},"related":[{"span":{"file":"stave.toml","line":4,"col":1,"len":6,"offset":53},"label":"unknown key"}],"fix":{"description":"remove `colour`, or correct its spelling","applicability":"placeholder","edits":[]}}
-{"kind":"diagnostic","code":"E1002","severity":"error","message":"dependency `prims` is not a path dependency","case":"non-path-dependency","primary":{"file":"stave.toml","line":7,"col":1,"len":5,"offset":100},"related":[{"span":{"file":"stave.toml","line":7,"col":1,"len":5,"offset":100},"label":"only path dependencies are supported"}],"fix":{"description":"write `prims = { path = \"<dir>\" }`","applicability":"placeholder","edits":[]}}
+stave.toml:4:1: error[E1002]: unknown key `colour` in `stave.toml`
+  stave.toml:4:1: unknown key
+  fix: remove `colour`, or correct its spelling
+stave.toml:7:1: error[E1002]: dependency `prims` is not a path dependency
+  stave.toml:7:1: only path dependencies are supported
+  fix: write `prims = { path = "<dir>" }`
 === conformance/_selftest/pkg_nested
-{"kind":"diagnostic","code":"E0201","severity":"error","message":"mismatched types: expected `i32`, found `&str`","case":"no-cast","primary":{"file":"inner/src/lib.stv","line":3,"col":12,"len":3,"offset":48},"related":[{"span":{"file":"inner/src/lib.stv","line":3,"col":12,"len":3,"offset":48},"label":"this is `&str`"},{"span":{"file":"inner/src/lib.stv","line":2,"col":17,"len":3,"offset":31},"label":"`i32` required by this"}],"fix":{"description":"write a value of type `i32` here, or change what requires `i32`","applicability":"placeholder","edits":[]}}
+inner/src/lib.stv:3:12: error[E0201]: mismatched types: expected `i32`, found `&str`
+  inner/src/lib.stv:3:12: this is `&str`
+  inner/src/lib.stv:2:17: `i32` required by this
+  fix: write a value of type `i32` here, or change what requires `i32`
 === conformance/_selftest/malformed_unknown.stv
-{"kind":"diagnostic","code":"E0201","severity":"error","message":"mismatched types: expected `i32`, found `i64`","case":"cast-marked","primary":{"file":"malformed_unknown.stv","line":4,"col":17,"len":1,"offset":75},"related":[{"span":{"file":"malformed_unknown.stv","line":4,"col":17,"len":1,"offset":75},"label":"this is `i64`"}],"fix":{"description":"convert explicitly: `b as% i32` (plain `as` from `i64` can lose information, E0204; `as%` wraps or truncates, `as|` saturates, `as~` rounds)","applicability":"maybe","edits":[{"span":{"file":"malformed_unknown.stv","line":4,"col":17,"len":1,"offset":75},"replacement":"b as% i32"}]}}
+malformed_unknown.stv:4:17: error[E0201]: mismatched types: expected `i32`, found `i64`
+  malformed_unknown.stv:4:17: this is `i64`
+  fix: convert explicitly: `b as% i32` (plain `as` from `i64` can lose information, E0204; `as%` wraps or truncates, `as|` saturates, `as~` rounds)
+  edit malformed_unknown.stv:4:17 (1 byte): "b as% i32"
 === conformance/_selftest/neg_basic.stv
-{"kind":"diagnostic","code":"E0201","severity":"error","message":"mismatched types: expected `i32`, found `i64`","case":"cast-marked","primary":{"file":"neg_basic.stv","line":4,"col":17,"len":1,"offset":75},"related":[{"span":{"file":"neg_basic.stv","line":4,"col":17,"len":1,"offset":75},"label":"this is `i64`"}],"fix":{"description":"convert explicitly: `b as% i32` (plain `as` from `i64` can lose information, E0204; `as%` wraps or truncates, `as|` saturates, `as~` rounds)","applicability":"maybe","edits":[{"span":{"file":"neg_basic.stv","line":4,"col":17,"len":1,"offset":75},"replacement":"b as% i32"}]}}
+neg_basic.stv:4:17: error[E0201]: mismatched types: expected `i32`, found `i64`
+  neg_basic.stv:4:17: this is `i64`
+  fix: convert explicitly: `b as% i32` (plain `as` from `i64` can lose information, E0204; `as%` wraps or truncates, `as|` saturates, `as~` rounds)
+  edit neg_basic.stv:4:17 (1 byte): "b as% i32"
 === conformance/_selftest/neg_located.stv
-{"kind":"diagnostic","code":"E0015","severity":"error","message":"raw newline inside a string literal","case":"","primary":{"file":"neg_located.stv","line":7,"col":13,"len":29,"offset":152},"related":[{"span":{"file":"neg_located.stv","line":7,"col":13,"len":29,"offset":152},"label":"string literal starts here; the line ends before its closing quote"}],"fix":{"description":"write `\\n` for the newline and close the string literal on this line","applicability":"placeholder","edits":[]}}
+neg_located.stv:7:13: error[E0015]: raw newline inside a string literal
+  neg_located.stv:7:13: string literal starts here; the line ends before its closing quote
+  fix: write `\n` for the newline and close the string literal on this line
 === conformance/_selftest/run_golden.stv
-{"kind":"diagnostic","code":"E1402","severity":"error","message":"recursive call cycle `main.fib -> main.fib`: `main.fib` is not a `rec fn`","case":"","primary":{"file":"run_golden.stv","line":6,"col":33,"len":3,"offset":112},"related":[{"span":{"file":"run_golden.stv","line":6,"col":33,"len":3,"offset":112},"label":"`main.fib` calls the next fn of the cycle here"}],"fix":{"description":"mark every fn of the recursion `rec fn` (its depth then has no static bound), or rewrite it as a loop","applicability":"placeholder","edits":[]}}
+run_golden.stv:6:33: error[E1402]: recursive call cycle `main.fib -> main.fib`: `main.fib` is not a `rec fn`
+  run_golden.stv:6:33: `main.fib` calls the next fn of the cycle here
+  fix: mark every fn of the recursion `rec fn` (its depth then has no static bound), or rewrite it as a loop

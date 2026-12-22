@@ -116,9 +116,6 @@ case "$step" in
   # stage1's IR library: round trip of every dumped IR text, mutant verdicts.
   # K/N: only shard K of N of the corpus roots; the N shards together cover every root.
   stage1-ir-gate) sh tools/ci-step/stage1-ir-gate.sh "$@" ;;
-  # The IR text mutator in Stave (`compiler/irmut`): its unit tests, and the SHA manifest of its
-  # mutants of the reader fuzz corpus (not in `check`: `stage1-ir-gate` takes the verdicts on the
-  # mutants of its own inputs).
   stage1-irmut) sh tools/ci-step/stage1-irmut.sh ;;
   # stage1 optimizing itself: `ir emit --release`, `stage1 ir opt`, `ir build` make `stage1-fast`; its
   # output is the normal stage1's, and the conformance run programs built through the optimizer behave
@@ -234,13 +231,22 @@ case "$step" in
   # `stage1/betool` (with `be`, `obj`, `x64`, `ptx`, `a64`) beyond tools/ci-step/dup-baseline-be.txt;
   # STAVE_BLESS=1 rewrites both baselines (review the diff: a new line is a new duplicate).
   dup-gate)
+           [ -n "${STAVE_STAGE1_BIN:-}" ] || stage1_run_bin
+           dup_rc=0
            for dup_pkg in compiler:dup-baseline.txt compiler/betool:dup-baseline-be.txt; do
              if [ -n "${STAVE_BLESS:-}" ]; then
                run_stave dup "${dup_pkg%%:*}" --all --target x86_64-linux --write-baseline "tools/ci-step/${dup_pkg#*:}"
              else
-               run_stave dup "${dup_pkg%%:*}" --all --target x86_64-linux --baseline "tools/ci-step/${dup_pkg#*:}"
+               run_stave dup "${dup_pkg%%:*}" --all --target x86_64-linux --baseline "tools/ci-step/${dup_pkg#*:}" || {
+                 dup_rc=$?
+                 mkdir -p target/dup-bless
+                 if run_stave dup "${dup_pkg%%:*}" --all --target x86_64-linux --write-baseline "target/dup-bless/${dup_pkg#*:}"; then
+                   (ROOT="$PWD"; . tools/ci-step/golden-lib.sh && golden_bless "tools/ci-step/${dup_pkg#*:}" "target/dup-bless/${dup_pkg#*:}")
+                 fi
+               }
              fi
-           done ;;
+           done
+           exit "$dup_rc" ;;
   # `check` runs the stage1 gates without `cargo`: `check-gates-rest`, `stage1-guards`,
   # `stage1-conformance`, `stage1-gate`, `stage1-test`, `stage1-ir-gate`, `stage1-opt-gate`,
   # `stage1-selfhost-gate`, `stage1-run-test-gate`, `stage1-dump-goldens`, `stage1-be-gate`,
@@ -249,7 +255,7 @@ case "$step" in
   # No hash manifest under tests/golden/ (they live in target/golden-manifest/; no build).
   golden-guard) ROOT="$PWD" sh -c '. tools/ci-step/golden-lib.sh && golden_hash_guard' ;;
   check-gates-rest)
-           ensure_stage1_bin; tstep golden-guard; tstep stage1-rules; tstep stave-fmt; tstep stage1-fmt-gate; tstep stage1-explain-gate; tstep gen-stale; tstep lang-budget; tstep dup-gate ;;
+           ensure_stage1_bin; tstep golden-guard; tstep stage1-rules; tstep stave-fmt; tstep stage1-fmt-gate; tstep stage1-explain-gate; tstep gen-stale; tstep lang-budget; tstep dup-gate; tstep stage1-irmut ;;
   check-gates)
            ensure_stage1_bin; "$0" check-gates-rest; tstep stage1-guards; tstep stage1-conformance; tstep stage1-gate; tstep stage1-test; tstep stage1-ir-gate; tstep stage1-opt-gate; tstep stage1-selfhost-gate; tstep stage1-run-test-gate; tstep stage1-dump-goldens; tstep stage1-be-gate obj objdyn plan layout x64fn x64mod irbuild stack x64enc x64vex x64evex a64enc a64simd a64mod a64fn a64run; tstep wasm-gate; tstep differential ;;
   check)   take_check_lock; ensure_stage1_bin; "$0" check-gates 9>&- ;;

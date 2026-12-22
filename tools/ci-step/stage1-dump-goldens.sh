@@ -206,7 +206,13 @@ LC_ALL=C comm -23 "$OUT/known.now" "$OUT/known.old" >"$OUT/known.new"
 LC_ALL=C comm -13 "$OUT/known.now" "$OUT/known.old" >"$OUT/known.gone"
 sed 's/^/stage1-dump-goldens: new refusal: /' "$OUT/known.new"
 sed 's/^/stage1-dump-goldens: no longer refused (STAVE_BLESS=1 drops it): /' "$OUT/known.gone"
-if [ -s "$OUT/known.new" ] || [ -s "$OUT/known.gone" ]; then fail=1; fi
+if [ -s "$OUT/known.new" ] || [ -s "$OUT/known.gone" ]; then
+  if [ "$fail" = 0 ] && [ "$now" -le "$cap" ]; then
+    { sed -n '/^#/p' "$KNOWN"; echo "cap $now"; cat "$OUT/known.now"; } >"$OUT/known.blessed"
+    golden_bless "${KNOWN#"$ROOT"/}" "$OUT/known.blessed"
+  fi
+  fail=1
+fi
 if [ "$fail" != 0 ]; then
   echo "stage1-dump-goldens: FAILED" >&2
   exit 1
