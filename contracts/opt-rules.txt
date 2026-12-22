@@ -11,8 +11,8 @@
 #   - cost(rhs) >= cost(lhs) under the integer cost table of the generated optimizer (rules apply
 #     eagerly at node creation with no fixpoint, so only cost-decreasing rules are safe);
 #   - it removes, adds, or moves a trap: trapping ops (`add sub mul div rem shl shr`, checks) only
-#     rewrite to trapping ops at the same site (`mul x 8 => shl` is illegal, the `.wrap` forms are
-#     legal);
+#     rewrite to trapping ops at the same site, unless the lhs traps on no input (`mul x 8 => shl`
+#     is illegal, the `.wrap` forms and the C2 rules below are legal);
 #   - it reassociates or contracts float ops (IEEE, no fast-math);
 #   - it touches memory ops: no rule adds, removes, or moves a load or a store. A memory pass is
 #     not a rule of this file; it adds a load or a store only where contracts/soundness.md
@@ -45,6 +45,11 @@
 # `select` stays branch-free. An `if` with an arm that can trap otherwise, store, or call a fn
 # with an effect stays a branch.
 
+# C2 (opt-passes.md C2 "Identities" and "Same operands, powers of two"). C2 also folds `sub` and
+# `sub.sat` of x x, takes for `mul.wrap` any constant that is 2^k modulo 2^bits (a signed type's
+# minimum too), and does the lane forms. It turns `mul` and `mul.sat` by 2^k into `shl.wrap` only
+# when x's definition bounds the product to the type, so, like the identities, none traps on any
+# input.
 (add.wrap x (const 0))       => x
 (mul.wrap x (const pow2 k))  => (shl.wrap x (const k))
 (sub.wrap x x)               => (const 0)

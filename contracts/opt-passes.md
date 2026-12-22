@@ -287,9 +287,12 @@ reachability, C4 restores it).
 **C0. Rounds.** One clean-up round is C1, C1b, C2, C3, C3b, C4, C5, C6 in this order, each run to
 its own normal form or fixpoint, C3b once. Rounds repeat until a round changes nothing. Every
 change lowers, in lexicographic order, `(cbr and switch terminators, edges + blocks + instructions
-+ block params, selects, cbr terminators whose condition is a not's result)` and none raises it,
-so the loop ends: C3b removes a `cbr` and adds no terminator. [N: iterating a function to its
-fixpoint is a function.]
++ block params, selects, cbr terminators whose condition is a not's result, C2 candidates)` and
+none raises it, so the loop ends: C3b removes a `cbr` and adds no terminator. The C2 candidates
+are the `mul mul.wrap mul.sat` with an int constant operand, the `vec.mul.wrap`, and the
+`vec.sub.wrap vec.sub.sat` of one operand twice; each form C2 makes in place removes one, and a
+change that makes one lowers an earlier component (C3b moves an arm's op). [N: iterating a
+function to its fixpoint is a function.]
 
 **C1. Single-edge params.** Every block other than `b0` with exactly one incoming edge loses its
 params: each is replaced everywhere by that edge's argument at its position, and the edge's
@@ -408,7 +411,10 @@ on unsigned R, `shr` by a constant `t` below the width (`max(R) >> t`), `div` by
 `d ≥ 1` (`max(R) / d`), `rem` by one (`d - 1`). Any other `mul` and `mul.sat` stays.
 [N: a replacement only makes two operands one, so a `sub` that qualifies keeps qualifying and
 the closure above, with "or a `sub` of one operand twice" added, is still order-free; each form
-in place has the instruction's value on every input.]
+in place has the instruction's value on every input. A product that qualifies keeps qualifying:
+no form in place rewrites a definition that bounds `x`, and a fold or identity that deletes one
+leaves a constant, which folds the product, or a bound of `max(R)`, which bounds none; so the set
+of forms in place is the least fixpoint, whatever the order.]
 
 *Negated compares.* Then, on the body the folds left: a `not x` whose `x` is the result of a
 compare `eq ne lt le gt ge` that no other operand reads (an instruction's, a terminator's, or an
