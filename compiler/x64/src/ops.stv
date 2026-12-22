@@ -1599,9 +1599,11 @@ impl cg.Cg {
                 } else {
                     k = c.lo as% u8;
                 }
+                // a 32-bit shift zero-extends its result: the `u32` value is normalized
+                let zx32 = is_shl && t.bits == 32 && !t.signed;
                 let r = self.take_g(a)?;
-                if k != 0 { cg.ck(self.a.shift_ri(sop, asm.Size.Q, asm.Rm.R(r), k))?; }
-                if is_shl { self.norm(r, t)?; }
+                if k != 0 { cg.ck(self.a.shift_ri(sop, if zx32 then asm.Size.D else asm.Size.Q, asm.Rm.R(r), k))?; }
+                if is_shl && !zx32 { self.norm(r, t)?; }
                 return self.bind_g(v, r);
             }
             Option.None => {}
