@@ -1,0 +1,25 @@
+// Tests for `betool plan`: its x86-64 pass allocates as x86-64 release ownership does.
+import cmd_plan;
+import ir.canon;
+import ir.load;
+import ir.test_wcheck;
+import std.debug;
+import std.mem;
+import std.vec;
+
+const PLAN_SAMPLE: &str = "stave.ir 4 \"x86_64-linux-v2\" release opt\ntype t0 int s 64\ntype t1 bool\nfn @0 rel.id(t0) -> t0 {\nb0(%0: t0):\n  ret %0\n}\nfn @1 rel.arg(t0) -> t0 {\nb0(%0: t0):\n  %1 = mul.wrap t0 %0 3\n  %2 = lt t1 %0 10\n  cbr %2 b1() b2()\nb1():\n  %3 = call t0 @0 %1\n  ret %3\nb2():\n  ret %0\n}\n";
+
+test fn plan_pass_0_gives_a_call_argument_from_an_earlier_block_a_scratch_register() {
+    let mut ld = load.load(mem.str_bytes(PLAN_SAMPLE));
+    debug.assert(ld.ok(), "the sample loads");
+    canon.canon(&mut ld.m);
+    let mut o = vec.Vec::<u8>.new();
+    debug.assert(cmd_plan.plan_module(&ld.m, &mut o), "the sample is planned");
+    let s = o.as_slice();
+    // %1 comes from b0 and only the call in b1 reads it. Pass 0 (5 saved and 2 scratch ints) puts
+    // it in scratch index 6 and uses no saved register; the tight pass (1 saved, 1 scratch), where
+    // a call may clobber first, gives it the saved register.
+    debug.assert(test_wcheck.contains_bytes(s, mem.str_bytes("fn 1 rel.arg\n")), "fn 1 planned");
+    debug.assert(test_wcheck.contains_bytes(s, mem.str_bytes("out assign 0 order 96 0 0:5:0:2 1:6:0:2\n")), "pass 0: the call argument in a scratch register");
+    debug.assert(test_wcheck.contains_bytes(s, mem.str_bytes("out assign 2 order 3 0 0:1:0:2 1:0:0:2\n")), "tight pass: the call argument in the saved register");
+}

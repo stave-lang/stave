@@ -1,6 +1,9 @@
 // `betool plan --self TEXT`: the release plan of every fn of the IR text TEXT, computed by `be`
 // from the body and the `in` columns `x64.func.plan_inputs` gives (the format:
-// tools/ci-step/be-gate/plan.sh). Prints `plan 1`, per fn its `fn` line (number and path from
+// tools/ci-step/be-gate/plan.sh). Pass 0 allocates as x86-64 release ownership does, with the
+// column of calls that read their operands first (`regalloc.assign_reads`); the mask pass and the
+// two other pools take the rule that every clobbering instruction may clobber first, as the
+// x86-64 mask pass and AArch64 do. Prints `plan 1`, per fn its `fn` line (number and path from
 // TEXT) and its `out` lines, then `end`. Exit 0 printed; 1 TEXT refused (`FILE:LINE: error:
 // MSG`); 2 usage, or a file that cannot be read.
 import be.blocks;
@@ -80,9 +83,10 @@ fn push_assign(o: &mut vec.Vec<u8>, k: usize, name: &str, a: &regalloc.Assignmen
     o.push(10);
 }
 
-// The `out` lines of fn f from its input columns: `reg` per value, `clobber` per instruction,
-// and per pass its pools and the class column (`class[k * nv..]`).
-fn plan_fn(m: &model.Module, f: usize, reg: &[bool], clobber: &[bool], pools: &[regalloc.Pools], class: &[u8], o: &mut vec.Vec<u8>) {
+// The `out` lines of fn f from its input columns: `reg` per value, `clobber` and `reads` per
+// instruction, and per pass its pools, the class column (`class[k * nv..]`), and whether it takes
+// `reads` (`first[k]`).
+fn plan_fn(m: &model.Module, f: usize, reg: &[bool], clobber: &[bool], reads: &[bool], pools: &[regalloc.Pools], class: &[u8], first: &[bool], o: &mut vec.Vec<u8>) {
     let nv = m.fn_val_n.as_slice()[f] as usize;
     bytes.push_str(o, "fn ");
     bytes.push_u64(o, f as u64);
@@ -106,16 +110,18 @@ fn plan_fn(m: &model.Module, f: usize, reg: &[bool], clobber: &[bool], pools: &[
     push_list(o, "out rotated", rot.as_slice());
     for k in 0..pools.len() {
         let c = &class[k * nv..(k + 1) * nv];
-        let a = regalloc.assign(m, f, ord.as_slice(), c, clobber, pools[k]);
+        let r = if first[k] then reads else &reads[0..0];
+        let a = regalloc.assign_reads(m, f, ord.as_slice(), c, clobber, r, pools[k]);
         push_assign(o, k, "order", &a);
-        let b = regalloc.assign(m, f, rot.as_slice(), c, clobber, pools[k]);
+        let b = regalloc.assign_reads(m, f, rot.as_slice(), c, clobber, r, pools[k]);
         push_assign(o, k, "rotated", &b);
     }
 }
 
-fn append_pass(pools: &mut vec.Vec<regalloc.Pools>, class: &mut vec.Vec<u8>, p: regalloc.Pools, src: &[u8]) {
+fn append_pass(pools: &mut vec.Vec<regalloc.Pools>, class: &mut vec.Vec<u8>, first: &mut vec.Vec<bool>, p: regalloc.Pools, src: &[u8], reads: bool) {
     pools.push(p);
     class.extend_from_slice(src);
+    first.push(reads);
 }
 
 fn run_self(file: &string.String) -> i32 {
@@ -128,7 +134,17 @@ fn run_self(file: &string.String) -> i32 {
         return 1;
     }
     canon.canon(&mut ld.m);
-    let m = &ld.m;
+    let mut o = vec.Vec::<u8>.new();
+    if !plan_module(&ld.m, &mut o) { return refuse(file, 1, "the body's instructions are not in block order"); }
+    match io.write_all(1, o.as_slice()) {
+        Result.Ok(_) => { return 0; }
+        Result.Err(_) => { return 2; }
+    }
+}
+
+// The plan of the canonical module m, `plan 1` to `end`, into o; false when a body's
+// instructions are not in block order.
+pub fn plan_module(m: &model.Module, o: &mut vec.Vec<u8>) -> bool {
     let cx = cg.Ctx.new(m, true, features.baseline(m.target));
     let x64 = regalloc.Pools.{
         int_saved: regs.CALLEE_SAVED.len() as% u8,
@@ -140,18 +156,18 @@ fn run_self(file: &string.String) -> i32 {
     let kpool = regalloc.Pools.{ int_saved: 0, int_scratch: regs.OWN_K_COUNT, float_saved: 0, float_scratch: 0, vec_saved: 0 };
     let a64 = regalloc.Pools.{ int_saved: 10, int_scratch: 0, float_saved: 8, float_scratch: 0, vec_saved: 0 };
     let tight = regalloc.Pools.{ int_saved: 1, int_scratch: 1, float_saved: 2, float_scratch: 1, vec_saved: 1 };
-    let mut o = vec.Vec::<u8>.new();
-    bytes.push_str(&mut o, "plan 1\n");
+    bytes.push_str(o, "plan 1\n");
     let mut reg = vec.Vec::<bool>.new();
     let mut plain = vec.Vec::<u8>.new();
     let mut masks = vec.Vec::<u8>.new();
     let mut pools = vec.Vec::<regalloc.Pools>.new();
     let mut class = vec.Vec::<u8>.new();
+    let mut first = vec.Vec::<bool>.new();
     for f in 0..m.fn_flags.len() {
         if m.fn_flags.as_slice()[f] & model.F_BODY == 0 { continue; }
         let bd = blocks.body(m, f);
-        if !bd.contiguous(m) { return refuse(file, 1, "the body's instructions are not in block order"); }
-        let (cls, clobber) = func.plan_inputs(m, &cx, f as% u32);
+        if !bd.contiguous(m) { return false; }
+        let (cls, clobber, reads) = func.plan_inputs(m, &cx, f as% u32);
         let cs = cls.as_slice();
         reg.clear();
         plain.clear();
@@ -168,23 +184,21 @@ fn run_self(file: &string.String) -> i32 {
         }
         pools.clear();
         class.clear();
-        append_pass(&mut pools, &mut class, x64, plain.as_slice());
+        first.clear();
+        append_pass(&mut pools, &mut class, &mut first, x64, plain.as_slice(), true);
         if has_pred {
             masks.clear();
             for v in 0..cs.len() {
                 masks.push(if cs[v] == func.CLASS_PRED then regalloc.CLASS_INT else regalloc.CLASS_NONE);
             }
-            append_pass(&mut pools, &mut class, kpool, masks.as_slice());
+            append_pass(&mut pools, &mut class, &mut first, kpool, masks.as_slice(), false);
         }
-        append_pass(&mut pools, &mut class, a64, plain.as_slice());
-        append_pass(&mut pools, &mut class, tight, plain.as_slice());
-        plan_fn(m, f, reg.as_slice(), clobber.as_slice(), pools.as_slice(), class.as_slice(), &mut o);
+        append_pass(&mut pools, &mut class, &mut first, a64, plain.as_slice(), false);
+        append_pass(&mut pools, &mut class, &mut first, tight, plain.as_slice(), false);
+        plan_fn(m, f, reg.as_slice(), clobber.as_slice(), reads.as_slice(), pools.as_slice(), class.as_slice(), first.as_slice(), o);
     }
-    bytes.push_str(&mut o, "end\n");
-    match io.write_all(1, o.as_slice()) {
-        Result.Ok(_) => { return 0; }
-        Result.Err(_) => { return 2; }
-    }
+    bytes.push_str(o, "end\n");
+    return true;
 }
 
 pub fn run(args: &[string.String]) -> i32 {
