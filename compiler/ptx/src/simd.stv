@@ -1484,13 +1484,13 @@ fn emit_vec_cast(s: &mut cx.Cx, op: u16, ty: u32, res: u32, ol: usize) {
 
     for j in 0..ds.k {
         let ra = load_local_lane(s, src_id, (j as u64) * (ss.w as u64), sc, src_rc);
+        if ii && ck == vtypes.C_SAT {
+            let sat_r = emit_sat_int_to_int(s, ra, sc, src_rc, dc, dst_rc);
+            store_local_lane(s, dst_id, (j as u64) * (ds.w as u64), dc, dst_rc, sat_r);
+            continue;
+        }
         let rd = s.r.fresh(dst_rc);
         if ii {
-            if ck == vtypes.C_SAT {
-                let sat_r = emit_sat_int_to_int(s, ra, sc, src_rc, dc, dst_rc);
-                store_local_lane(s, dst_id, (j as u64) * (ds.w as u64), dc, dst_rc, sat_r);
-                continue;
-            }
             if src_rc == dst_rc {
                 s.convert("mov", dc, dc, false, dst_rc, rd, src_rc, ra);
             } else {
