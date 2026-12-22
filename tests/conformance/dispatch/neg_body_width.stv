@@ -10,40 +10,40 @@ fn apply(f: fn(usize) -> f32, i: usize) -> f32 {
 }
 
 fn on_avx(xs: &[f32]) -> f32 needs(avx) {
-    let v = f32x8.load(xs, 0); //~ ERROR E0702
+    let v = f32x32.load(xs, 0); //~ ERROR E0702
     return v.reduce_add();
 }
 
 fn on_fma(xs: &[f32]) -> f32 needs(fma) {
-    let v: f32x8 = f32x8.load(xs, 0); //~ ERROR E0702
+    let v: f32x32 = f32x32.load(xs, 0); //~ ERROR E0702
     return v.reduce_add();
 }
 
 fn chain_fma(xs: &[f32]) -> f32 needs(fma) {
-    return f32x8.load(xs, 0).reduce_add(); //~ ERROR E0702
+    return f32x32.load(xs, 0).reduce_add(); //~ ERROR E0702
 }
 
 fn on_avx2(xs: &[f32]) -> f32 needs(avx2) {
-    return f32x16.load(xs, 0).reduce_add(); //~ ERROR E0702
+    return f32x32.load(xs, 0).reduce_add(); //~ ERROR E0702
 }
 
 fn inferred(xs: &[f32]) -> u32 needs(fma) {
-    let a = f32x4.load(xs, 0);
+    let a = f32x16.load(xs, 0);
     let m = (a < a).rewiden::<64>(); //~ ERROR E0702
     return 0;
 }
 
 fn in_closure() -> f32 needs(fma) {
-    return apply(fn(i: usize) -> f32 { return f32x8.splat(1.0).reduce_add(); }, 0); //~ ERROR E0702
+    return apply(fn(i: usize) -> f32 { return f32x32.splat(1.0).reduce_add(); }, 0); //~ ERROR E0702
 }
 
 fn in_array(xs: &[f32]) -> usize needs(fma) {
-    let arr = [f32x8.load(xs, 0); 2]; //~ ERROR E0702
+    let arr = [f32x32.load(xs, 0); 2]; //~ ERROR E0702
     return arr.len();
 }
 
 fn generic_body<T>(x: T) -> T needs(fma) {
-    let v = f32x8.splat(1.0); //~ ERROR E0702
+    let v = f32x32.splat(1.0); //~ ERROR E0702
     return x;
 }
 
@@ -53,7 +53,7 @@ struct P {
 
 impl P {
     pub fn wide(&self) -> f32 needs(fma) {
-        return f32x8.splat(1.0).reduce_add(); //~ ERROR E0702
+        return f32x32.splat(1.0).reduce_add(); //~ ERROR E0702
     }
 }
 

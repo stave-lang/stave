@@ -1,0 +1,22 @@
+//~ CHECK-ONLY
+//~ TARGET aarch64-linux
+struct Padded {
+    a: u8,
+    v: u8x32,
+}
+
+fn exercise(a: u8x32, b: f32x16, c: u8x64, d: i64x8, m: mask32x16) -> i32 {
+    let s1 = a.reduce_add_wrap();
+    let (lo, hi) = a.split();
+    let j = u8x32.join(lo, hi);
+    let lk = c.lookup(c);
+    let pm = b.permute::<[15, 0, 14, 1, 13, 2, 12, 3, 11, 4, 10, 5, 9, 6, 8, 7]>();
+    let sc = b.scan_add();
+    let mb = m.to_bits();
+    let p = Padded.{ a: s1, v: j };
+    return (p.a as i32) + (lk.extract::<0>() as i32) + (pm.extract::<0>() as| i32) + (sc.extract::<15>() as| i32) + (d.reduce_add_wrap() as% i32) + (mb as i32);
+}
+
+fn main() -> i32 {
+    return exercise(u8x32.splat(1), f32x16.splat(2.0), u8x64.splat(3), i64x8.splat(4), mask32x16.first_n(5));
+}

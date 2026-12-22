@@ -1,0 +1,13 @@
+//~ CHECK-ONLY
+//~ TARGET gpu-sm86
+struct S {
+    ok: f32x4,
+    bad: f32x8, //~ ERROR E0702
+}
+
+fn f(a: u8x16) -> u8x16 {
+    let w = u8x32.splat(1); //~ ERROR E0702
+    return a;
+}
+
+fn main() {}
