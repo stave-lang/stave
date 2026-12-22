@@ -172,8 +172,8 @@ pub fn assign(m: &model.Module, f: usize, order: &[u32], class: &[u8], clobbers:
 // `assign`, where `reads_first[i]` says that clobbering instruction i reads all its operands
 // before it destroys a scratch register; an instruction past the column may destroy one first.
 // A value it reads holds its register up to the instruction, as any value whose last read is
-// before a clobber. A value live across a clobbering instruction that is also its operand keeps
-// the stricter rule for stores around crossings: no scratch register with saves.
+// before a clobber. A value that crosses a clobbering instruction and is an operand of any
+// clobbering instruction, reading first or not, still gets no scratch register with saves.
 pub fn assign_reads(m: &model.Module, f: usize, order: &[u32], class: &[u8], clobbers: &[bool], reads_first: &[bool], pools: Pools) -> Assignment {
     let bd = blocks.body(m, f);
     let nb = bd.nb;
