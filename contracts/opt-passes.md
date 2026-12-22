@@ -394,6 +394,22 @@ set of folded instructions is the least set closed under "every operand is a con
 folded result, or a row above names the op and its operands"; the order of folds cannot change
 it, and an instruction that several rules fold gets one value.]
 
+*Same operands, powers of two.* `sub sub.wrap sub.sat` of an int result type whose two operands
+are the same operand is deleted and its uses read 0 (no form traps); never a float one, where
+`x - x` of a NaN or an infinity is a NaN. In place, with `k` an int constant either operand of a
+product: `vec.sub.wrap vec.sub.sat` of int lanes on one operand twice become `vec.splat 0`;
+`mul.wrap x k` whose `k` is 2^s modulo 2^bits, s ≥ 1 (R's minimum included when R is signed),
+becomes `shl.wrap x s`, equal modulo 2^bits; `vec.mul.wrap x y`, `y` the result of a `vec.splat`
+of such a lane constant, becomes `vec.shl.wrap x s`; `mul x k` and `mul.sat x k` with `k = 2^s ≥
+2` become `shl.wrap x s` only when `x`'s definition bounds it to `-(b + 1) ..= b` with `b ≤
+max(R) >> s`, so the product neither traps nor saturates: a `cast` of a narrower int (its
+range), of a `bool` (b = 1) or a `char` (0x10FFFF); an `and` with a constant `c ≥ 0` (b = c);
+on unsigned R, `shr` by a constant `t` below the width (`max(R) >> t`), `div` by a constant
+`d ≥ 1` (`max(R) / d`), `rem` by one (`d - 1`). Any other `mul` and `mul.sat` stays.
+[N: a replacement only makes two operands one, so a `sub` that qualifies keeps qualifying and
+the closure above, with "or a `sub` of one operand twice" added, is still order-free; each form
+in place has the instruction's value on every input.]
+
 *Negated compares.* Then, on the body the folds left: a `not x` whose `x` is the result of a
 compare `eq ne lt le gt ge` that no other operand reads (an instruction's, a terminator's, or an
 edge argument's, counted over the live blocks) is deleted, the compare's op becomes its inverse,
