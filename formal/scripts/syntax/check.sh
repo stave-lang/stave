@@ -3,10 +3,12 @@
 # compares its exit code, or its panic kind (exit 101), with the model's `run` result.
 # Also reports whether `stave fmt --check` accepts the rendered layout (informational).
 # Run from the project root after `lake env lean --run scripts/syntax/samples.lean`.
+# SYNTAX_RUN_TIMEOUT (seconds, default 10) bounds each run.
 set -u
 STAVE=${STAVE:-target/bin/stave}
 STAVE_STD_DIR=${STAVE_STD_DIR:-$PWD/target/stdroot}
 export STAVE_STD_DIR
+TMO=${SYNTAX_RUN_TIMEOUT:-10}
 out=target/gen/out
 mkdir -p "$out"
 fail=0
@@ -23,10 +25,16 @@ while read -r name w1 w2; do
       fail=1
       continue
     fi
-    "$bin" > "$bin.stdout" 2> "$bin.stderr"
-    rc=$?
-    kind=$(sed -n 's/^panic: \([A-Za-z]*\).*/\1/p' "$bin.stderr" | head -1)
-    if [ "$rc" = 101 ] && [ -n "$kind" ]; then got="panic $kind"; else got="exit $rc"; fi
+    # The exit code goes through a file: a program may itself exit with timeout's 124.
+    rm -f "$bin.rc"
+    timeout "$TMO" sh -c '"$1" > "$1.stdout" 2> "$1.stderr"; echo $? > "$1.rc"' sh "$bin"
+    if [ ! -s "$bin.rc" ]; then
+      got="timeout"
+    else
+      rc=$(cat "$bin.rc")
+      kind=$(sed -n 's/^panic: \([A-Za-z]*\).*/\1/p' "$bin.stderr" | head -1)
+      if [ "$rc" = 101 ] && [ -n "$kind" ]; then got="panic $kind"; else got="exit $rc"; fi
+    fi
     if [ "$got" = "$want" ]; then
       echo "ok   $name $mode: $got"
     else
