@@ -1,37 +1,104 @@
 # diags dumps
 === conformance/dumps/ast_all_forms/input
-{"kind":"diagnostic","code":"E0101","severity":"error","message":"cannot find `alloc_arena` in this scope","case":"","primary":{"file":"src/main.stv","line":10,"col":15,"len":11,"offset":478},"related":[{"span":{"file":"src/main.stv","line":10,"col":15,"len":11,"offset":478},"label":"not found"}],"fix":{"description":"declare `alloc_arena`, import the module that defines it, or correct the spelling","applicability":"placeholder","edits":[]}}
-{"kind":"diagnostic","code":"E0809","severity":"error","message":"`static mut HITS` is only allowed in the `std` and `runtime` packages","case":"","primary":{"file":"src/main.stv","line":13,"col":1,"len":10,"offset":539},"related":[{"span":{"file":"src/main.stv","line":13,"col":1,"len":10,"offset":539},"label":"`static mut` here"}],"fix":{"description":"declare `static HITS: T = ..;` with a `Sync` type (`atomic.U64`, `sync.Mutex<T, R>`, `sync.Once<T, R>`)","applicability":"placeholder","edits":[]}}
-{"kind":"diagnostic","code":"E0907","severity":"error","message":"trait impl method `raw` cannot be `pub`","case":"","primary":{"file":"src/main.stv","line":32,"col":5,"len":3,"offset":1065},"related":[{"span":{"file":"src/main.stv","line":32,"col":5,"len":3,"offset":1065},"label":"`pub` here"}],"fix":{"description":"remove `pub`: `raw` is visible wherever its trait is","applicability":"exact","edits":[{"span":{"file":"src/main.stv","line":32,"col":5,"len":4,"offset":1065},"replacement":""}]}}
-{"kind":"diagnostic","code":"E1108","severity":"error","message":"first parameter of kernel `scale` must be the thread witness","case":"","primary":{"file":"src/main.stv","line":35,"col":17,"len":14,"offset":1151},"related":[{"span":{"file":"src/main.stv","line":35,"col":17,"len":14,"offset":1151},"label":"not a thread witness"}],"fix":{"description":"make the first parameter `t: gpu.Thread1` (or `t: gpu.Thread2` for a 2-D grid)","applicability":"placeholder","edits":[]}}
-{"kind":"diagnostic","code":"E0101","severity":"error","message":"`{ N + 1` is not a type","case":"not-type","primary":{"file":"src/main.stv","line":74,"col":12,"len":7,"offset":2144},"related":[{"span":{"file":"src/main.stv","line":74,"col":12,"len":7,"offset":2144},"label":"expected a type here"}],"fix":{"description":"name a struct, enum, type alias, generic parameter, or built-in type","applicability":"placeholder","edits":[]}}
-{"kind":"diagnostic","code":"E0101","severity":"error","message":"`4` is not a type","case":"not-type","primary":{"file":"src/main.stv","line":75,"col":12,"len":1,"offset":2167},"related":[{"span":{"file":"src/main.stv","line":75,"col":12,"len":1,"offset":2167},"label":"expected a type here"}],"fix":{"description":"name a struct, enum, type alias, generic parameter, or built-in type","applicability":"placeholder","edits":[]}}
-{"kind":"diagnostic","code":"E0609","severity":"error","message":"`vec<f32, 8>` has no generic argument: write `f32x8`","case":"","primary":{"file":"src/main.stv","line":76,"col":8,"len":11,"offset":2178},"related":[{"span":{"file":"src/main.stv","line":76,"col":8,"len":11,"offset":2178},"label":"generic spelling of a concrete type"}],"fix":{"description":"write `f32x8`","applicability":"maybe","edits":[{"span":{"file":"src/main.stv","line":76,"col":8,"len":11,"offset":2178},"replacement":"f32x8"}]}}
+src/main.stv:10:15: error[E0101]: cannot find `alloc_arena` in this scope
+  src/main.stv:10:15: not found
+  fix: declare `alloc_arena`, import the module that defines it, or correct the spelling
+src/main.stv:13:1: error[E0809]: `static mut HITS` is only allowed in the `std` and `runtime` packages
+  src/main.stv:13:1: `static mut` here
+  fix: declare `static HITS: T = ..;` with a `Sync` type (`atomic.U64`, `sync.Mutex<T, R>`, `sync.Once<T, R>`)
+src/main.stv:32:5: error[E0907]: trait impl method `raw` cannot be `pub`
+  src/main.stv:32:5: `pub` here
+  fix: remove `pub`: `raw` is visible wherever its trait is
+  edit src/main.stv:32:5 (4 bytes): ""
+src/main.stv:35:17: error[E1108]: first parameter of kernel `scale` must be the thread witness
+  src/main.stv:35:17: not a thread witness
+  fix: make the first parameter `t: gpu.Thread1` (or `t: gpu.Thread2` for a 2-D grid)
+src/main.stv:74:12: error[E0101]: `{ N + 1` is not a type
+  src/main.stv:74:12: expected a type here
+  fix: name a struct, enum, type alias, generic parameter, or built-in type
+src/main.stv:75:12: error[E0101]: `4` is not a type
+  src/main.stv:75:12: expected a type here
+  fix: name a struct, enum, type alias, generic parameter, or built-in type
+src/main.stv:76:8: error[E0609]: `vec<f32, 8>` has no generic argument: write `f32x8`
+  src/main.stv:76:8: generic spelling of a concrete type
+  fix: write `f32x8`
+  edit src/main.stv:76:8 (11 bytes): "f32x8"
 === conformance/dumps/dropped_item/input
-{"kind":"diagnostic","code":"E0004","severity":"error","message":"unexpected =, expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true","case":"","primary":{"file":"src/main.stv","line":8,"col":9,"len":1,"offset":144},"related":[{"span":{"file":"src/main.stv","line":8,"col":9,"len":1,"offset":144},"label":"unexpected ="}],"fix":{"description":"write one of (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true here, or remove =","applicability":"placeholder","edits":[]}}
+src/main.stv:8:9: error[E0004]: unexpected =, expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
+  src/main.stv:8:9: unexpected =
+  fix: write one of (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true here, or remove =
 === conformance/dumps/flow_forms/input
-{"kind":"diagnostic","code":"E0501","severity":"error","message":"cannot assign to `a`: it has a live `&` borrow","case":"","primary":{"file":"src/main.stv","line":105,"col":5,"len":1,"offset":2093},"related":[{"span":{"file":"src/main.stv","line":105,"col":5,"len":1,"offset":2093},"label":"assign to here"},{"span":{"file":"src/main.stv","line":104,"col":19,"len":2,"offset":2085},"label":"`&` borrow of `a` created here"},{"span":{"file":"src/main.stv","line":106,"col":12,"len":2,"offset":2127},"label":"borrow used later here"}],"fix":{"description":"end the borrow before this point: move the later use before it, or copy the value out first","applicability":"placeholder","edits":[]}}
-{"kind":"diagnostic","code":"E0502","severity":"error","message":"use of moved value `p`","case":"","primary":{"file":"src/main.stv","line":112,"col":16,"len":4,"offset":2248},"related":[{"span":{"file":"src/main.stv","line":112,"col":16,"len":4,"offset":2248},"label":"used here after the move"},{"span":{"file":"src/main.stv","line":111,"col":26,"len":1,"offset":2229},"label":"`p` moved here"}],"fix":{"description":"use `p` before it is moved, or pass a reference (`&p`) instead of moving it","applicability":"placeholder","edits":[]}}
+src/main.stv:105:5: error[E0501]: cannot assign to `a`: it has a live `&` borrow
+  src/main.stv:105:5: assign to here
+  src/main.stv:104:19: `&` borrow of `a` created here
+  src/main.stv:106:12: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+src/main.stv:112:16: error[E0502]: use of moved value `p`
+  src/main.stv:112:16: used here after the move
+  src/main.stv:111:26: `p` moved here
+  fix: use `p` before it is moved, or pass a reference (`&p`) instead of moving it
 === conformance/dumps/ir_error/input
-{"kind":"diagnostic","code":"E0201","severity":"error","message":"mismatched types: expected `u32`, found `bool`","case":"","primary":{"file":"src/main.stv","line":4,"col":18,"len":4,"offset":116},"related":[{"span":{"file":"src/main.stv","line":4,"col":18,"len":4,"offset":116},"label":"this is `bool`"},{"span":{"file":"src/main.stv","line":4,"col":12,"len":3,"offset":110},"label":"`u32` required by this"}],"fix":{"description":"convert explicitly: `true as u32` (or `as%`, `as|`, `as?`, `as~` when lossy)","applicability":"maybe","edits":[{"span":{"file":"src/main.stv","line":4,"col":18,"len":4,"offset":116},"replacement":"true as u32"}]}}
+src/main.stv:4:18: error[E0201]: mismatched types: expected `u32`, found `bool`
+  src/main.stv:4:18: this is `bool`
+  src/main.stv:4:12: `u32` required by this
+  fix: convert explicitly: `true as u32` (or `as%`, `as|`, `as?`, `as~` when lossy)
+  edit src/main.stv:4:18 (4 bytes): "true as u32"
 === conformance/dumps/kinds_errors/input
-{"kind":"diagnostic","code":"E0423","severity":"error","message":"`main.Loop` holds itself by value: it has no finite size","case":"","primary":{"file":"src/main.stv","line":7,"col":8,"len":4,"offset":503},"related":[{"span":{"file":"src/main.stv","line":7,"col":8,"len":4,"offset":503},"label":"recursive type without indirection"},{"span":{"file":"src/main.stv","line":7,"col":15,"len":4,"offset":510},"label":"this field leads back to `main.Loop`"}],"fix":{"description":"hold the recursive part behind a raw pointer or in a `vec.Vec`","applicability":"placeholder","edits":[]}}
-{"kind":"diagnostic","code":"E0903","severity":"error","message":"overlapping impls of `main.Area` for `u32`","case":"","primary":{"file":"src/main.stv","line":21,"col":1,"len":4,"offset":692},"related":[{"span":{"file":"src/main.stv","line":21,"col":1,"len":4,"offset":692},"label":"this impl"},{"span":{"file":"src/main.stv","line":15,"col":1,"len":4,"offset":617},"label":"overlapping impl here"}],"fix":{"description":"remove one of the two impls of `main.Area`, or narrow one so that their types differ","applicability":"placeholder","edits":[]}}
-{"kind":"diagnostic","code":"E0421","severity":"error","message":"impl param `T` does not occur in the self type `u8`","case":"","primary":{"file":"src/main.stv","line":27,"col":1,"len":4,"offset":783},"related":[{"span":{"file":"src/main.stv","line":27,"col":1,"len":4,"offset":783},"label":"impl here"},{"span":{"file":"src/main.stv","line":27,"col":6,"len":1,"offset":788},"label":"`T` declared here"}],"fix":{"description":"use `T` in the self type, move it to the methods that need it (`fn m<T>(..)`), or remove it","applicability":"placeholder","edits":[]}}
-{"kind":"diagnostic","code":"E0101","severity":"error","message":"cannot find `Missing` in this scope","case":"","primary":{"file":"src/main.stv","line":33,"col":6,"len":7,"offset":881},"related":[{"span":{"file":"src/main.stv","line":33,"col":6,"len":7,"offset":881},"label":"not found"}],"fix":{"description":"declare `Missing`, import the module that defines it, or correct the spelling","applicability":"placeholder","edits":[]}}
-{"kind":"diagnostic","code":"E0101","severity":"error","message":"cannot find `Nope` in this scope","case":"","primary":{"file":"src/main.stv","line":36,"col":15,"len":4,"offset":932},"related":[{"span":{"file":"src/main.stv","line":36,"col":15,"len":4,"offset":932},"label":"not found"}],"fix":{"description":"declare `Nope`, import the module that defines it, or correct the spelling","applicability":"placeholder","edits":[]}}
+src/main.stv:7:8: error[E0423]: `main.Loop` holds itself by value: it has no finite size
+  src/main.stv:7:8: recursive type without indirection
+  src/main.stv:7:15: this field leads back to `main.Loop`
+  fix: hold the recursive part behind a raw pointer or in a `vec.Vec`
+src/main.stv:21:1: error[E0903]: overlapping impls of `main.Area` for `u32`
+  src/main.stv:21:1: this impl
+  src/main.stv:15:1: overlapping impl here
+  fix: remove one of the two impls of `main.Area`, or narrow one so that their types differ
+src/main.stv:27:1: error[E0421]: impl param `T` does not occur in the self type `u8`
+  src/main.stv:27:1: impl here
+  src/main.stv:27:6: `T` declared here
+  fix: use `T` in the self type, move it to the methods that need it (`fn m<T>(..)`), or remove it
+src/main.stv:33:6: error[E0101]: cannot find `Missing` in this scope
+  src/main.stv:33:6: not found
+  fix: declare `Missing`, import the module that defines it, or correct the spelling
+src/main.stv:36:15: error[E0101]: cannot find `Nope` in this scope
+  src/main.stv:36:15: not found
+  fix: declare `Nope`, import the module that defines it, or correct the spelling
 === conformance/dumps/mir_forms/input
-{"kind":"diagnostic","code":"E0504","severity":"error","message":"cannot move `*r` out of a borrow or an index: its type is not `Copy`","case":"","primary":{"file":"src/main.stv","line":127,"col":12,"len":2,"offset":2459},"related":[{"span":{"file":"src/main.stv","line":127,"col":12,"len":2,"offset":2459},"label":"moved here"}],"fix":{"description":"borrow it instead (`&*r`), or take the value out and leave another in its place with `mem.replace(&mut *r, other)` or `mem.swap` (`import std.mem;`)","applicability":"placeholder","edits":[]}}
-{"kind":"diagnostic","code":"E0505","severity":"error","message":"a match guard only reads: it may not move `other`","case":"move","primary":{"file":"src/main.stv","line":132,"col":19,"len":5,"offset":2557},"related":[{"span":{"file":"src/main.stv","line":132,"col":19,"len":5,"offset":2557},"label":"moved in the guard"}],"fix":{"description":"test in the arm instead: `P => { if cond { .. } else { .. } }` (the `else` branch replaces the later arms), or pass `&other`","applicability":"placeholder","edits":[]}}
-{"kind":"diagnostic","code":"E0503","severity":"error","message":"cannot assign to `mk(1).id`: it is a part of a temporary value, dropped at the end of the statement","case":"temporary","primary":{"file":"src/main.stv","line":142,"col":5,"len":8,"offset":2695},"related":[{"span":{"file":"src/main.stv","line":142,"col":5,"len":8,"offset":2695},"label":"assignment to a temporary"}],"fix":{"description":"bind the value with `let mut` first and assign to the binding (a `const` is a new value at each use)","applicability":"placeholder","edits":[]}}
-{"kind":"diagnostic","code":"E0201","severity":"error","message":"mismatched types: expected `u32`, found `bool`","case":"","primary":{"file":"src/main.stv","line":146,"col":12,"len":4,"offset":2765},"related":[{"span":{"file":"src/main.stv","line":146,"col":12,"len":4,"offset":2765},"label":"this is `bool`"},{"span":{"file":"src/main.stv","line":145,"col":21,"len":3,"offset":2748},"label":"`u32` required by this"}],"fix":{"description":"convert explicitly: `true as u32` (or `as%`, `as|`, `as?`, `as~` when lossy)","applicability":"maybe","edits":[{"span":{"file":"src/main.stv","line":146,"col":12,"len":4,"offset":2765},"replacement":"true as u32"}]}}
-{"kind":"diagnostic","code":"E0505","severity":"error","message":"a match guard only reads: `y` is bound by value before the guard runs, and `T` is not `Frozen`: it is a generic parameter without a `Frozen` bound","case":"binding-self","primary":{"file":"src/main.stv","line":159,"col":9,"len":1,"offset":3082},"related":[{"span":{"file":"src/main.stv","line":159,"col":9,"len":1,"offset":3082},"label":"bound by value in an arm with a guard"}],"fix":{"description":"match on a reference (`match &x { .. }`: the name is then a reference to its part), or test in the arm instead: `P => { if cond { .. } else { .. } }` (the `else` branch replaces the later arms); a generic parameter needs a `Frozen` or `Copy` bound","applicability":"placeholder","edits":[]}}
+src/main.stv:127:12: error[E0504]: cannot move `*r` out of a borrow or an index: its type is not `Copy`
+  src/main.stv:127:12: moved here
+  fix: borrow it instead (`&*r`), or take the value out and leave another in its place with `mem.replace(&mut *r, other)` or `mem.swap` (`import std.mem;`)
+src/main.stv:132:19: error[E0505]: a match guard only reads: it may not move `other`
+  src/main.stv:132:19: moved in the guard
+  fix: test in the arm instead: `P => { if cond { .. } else { .. } }` (the `else` branch replaces the later arms), or pass `&other`
+src/main.stv:142:5: error[E0503]: cannot assign to `mk(1).id`: it is a part of a temporary value, dropped at the end of the statement
+  src/main.stv:142:5: assignment to a temporary
+  fix: bind the value with `let mut` first and assign to the binding (a `const` is a new value at each use)
+src/main.stv:146:12: error[E0201]: mismatched types: expected `u32`, found `bool`
+  src/main.stv:146:12: this is `bool`
+  src/main.stv:145:21: `u32` required by this
+  fix: convert explicitly: `true as u32` (or `as%`, `as|`, `as?`, `as~` when lossy)
+  edit src/main.stv:146:12 (4 bytes): "true as u32"
+src/main.stv:159:9: error[E0505]: a match guard only reads: `y` is bound by value before the guard runs, and `T` is not `Frozen`: it is a generic parameter without a `Frozen` bound
+  src/main.stv:159:9: bound by value in an arm with a guard
+  fix: match on a reference (`match &x { .. }`: the name is then a reference to its part), or test in the arm instead: `P => { if cond { .. } else { .. } }` (the `else` branch replaces the later arms); a generic parameter needs a `Frozen` or `Copy` bound
 === conformance/dumps/multi_file/input
-{"kind":"diagnostic","code":"E0004","severity":"error","message":"unexpected IntLit, expected one of: !=, %, %=, &, &&, &=, (, ), *, *%, *%=, *=, *|, *|=, +, +%, +%=, +=, +|, +|=, ,, -, -%, -%=, -=, -|, -|=, ., .., ..=, .{, /, /=, ;, <, <<, <<%, <<%=, <<=, <=, =, ==, =>, >, >=, >>, >>=, ?, [, ], ^, ^=, as, as%, as?, as|, as~, else, then, {, |, |=, ||, }","case":"","primary":{"file":"src/util/math.stv","line":6,"col":20,"len":1,"offset":72},"related":[{"span":{"file":"src/util/math.stv","line":6,"col":20,"len":1,"offset":72},"label":"unexpected IntLit"}],"fix":{"description":"write one of !=, %, %=, &, &&, &=, (, ), *, *%, *%=, *=, *|, *|=, +, +%, +%=, +=, +|, +|=, ,, -, -%, -%=, -=, -|, -|=, ., .., ..=, .{, /, /=, ;, <, <<, <<%, <<%=, <<=, <=, =, ==, =>, >, >=, >>, >>=, ?, [, ], ^, ^=, as, as%, as?, as|, as~, else, then, {, |, |=, ||, } here, or remove IntLit","applicability":"placeholder","edits":[]}}
+src/util/math.stv:6:20: error[E0004]: unexpected IntLit, expected one of: !=, %, %=, &, &&, &=, (, ), *, *%, *%=, *=, *|, *|=, +, +%, +%=, +=, +|, +|=, ,, -, -%, -%=, -=, -|, -|=, ., .., ..=, .{, /, /=, ;, <, <<, <<%, <<%=, <<=, <=, =, ==, =>, >, >=, >>, >>=, ?, [, ], ^, ^=, as, as%, as?, as|, as~, else, then, {, |, |=, ||, }
+  src/util/math.stv:6:20: unexpected IntLit
+  fix: write one of !=, %, %=, &, &&, &=, (, ), *, *%, *%=, *=, *|, *|=, +, +%, +%=, +=, +|, +|=, ,, -, -%, -%=, -=, -|, -|=, ., .., ..=, .{, /, /=, ;, <, <<, <<%, <<%=, <<=, <=, =, ==, =>, >, >=, >>, >>=, ?, [, ], ^, ^=, as, as%, as?, as|, as~, else, then, {, |, |=, ||, } here, or remove IntLit
 === conformance/dumps/sigs_errors/input
-{"kind":"diagnostic","code":"E0101","severity":"error","message":"cannot find `Missing` in this scope","case":"","primary":{"file":"src/main.stv","line":8,"col":8,"len":7,"offset":338},"related":[{"span":{"file":"src/main.stv","line":8,"col":8,"len":7,"offset":338},"label":"not found"}],"fix":{"description":"declare `Missing`, import the module that defines it, or correct the spelling","applicability":"placeholder","edits":[]}}
-{"kind":"diagnostic","code":"E0203","severity":"error","message":"literal `0 - 1` is out of range for `usize`","case":"","primary":{"file":"src/main.stv","line":9,"col":13,"len":5,"offset":375},"related":[{"span":{"file":"src/main.stv","line":9,"col":13,"len":5,"offset":375},"label":"does not fit in `usize`"}],"fix":{"description":"write a value from 0 to 18446744073709551615, or use a wider type than `usize`","applicability":"placeholder","edits":[]}}
-{"kind":"diagnostic","code":"E0203","severity":"error","message":"literal `300` is out of range for `u8`","case":"","primary":{"file":"src/main.stv","line":10,"col":12,"len":3,"offset":410},"related":[{"span":{"file":"src/main.stv","line":10,"col":12,"len":3,"offset":410},"label":"does not fit in `u8`"}],"fix":{"description":"write a value from 0 to 255, or use a wider type than `u8`","applicability":"placeholder","edits":[]}}
-{"kind":"diagnostic","code":"E0101","severity":"error","message":"cannot find `Missing` in this scope","case":"","primary":{"file":"src/main.stv","line":13,"col":10,"len":7,"offset":444},"related":[{"span":{"file":"src/main.stv","line":13,"col":10,"len":7,"offset":444},"label":"not found"}],"fix":{"description":"declare `Missing`, import the module that defines it, or correct the spelling","applicability":"placeholder","edits":[]}}
+src/main.stv:8:8: error[E0101]: cannot find `Missing` in this scope
+  src/main.stv:8:8: not found
+  fix: declare `Missing`, import the module that defines it, or correct the spelling
+src/main.stv:9:13: error[E0203]: literal `0 - 1` is out of range for `usize`
+  src/main.stv:9:13: does not fit in `usize`
+  fix: write a value from 0 to 18446744073709551615, or use a wider type than `usize`
+src/main.stv:10:12: error[E0203]: literal `300` is out of range for `u8`
+  src/main.stv:10:12: does not fit in `u8`
+  fix: write a value from 0 to 255, or use a wider type than `u8`
+src/main.stv:13:10: error[E0101]: cannot find `Missing` in this scope
+  src/main.stv:13:10: not found
+  fix: declare `Missing`, import the module that defines it, or correct the spelling
 === conformance/dumps/unbalanced/input
-{"kind":"diagnostic","code":"E0016","severity":"error","message":"} closes (","case":"mismatched","primary":{"file":"src/main.stv","line":6,"col":1,"len":1,"offset":156},"related":[{"span":{"file":"src/main.stv","line":6,"col":1,"len":1,"offset":156},"label":"} here"},{"span":{"file":"src/main.stv","line":4,"col":18,"len":1,"offset":134},"label":"( opened here"}],"fix":{"description":"close the inner ( first, or change this }","applicability":"placeholder","edits":[]}}
+src/main.stv:6:1: error[E0016]: } closes (
+  src/main.stv:6:1: } here
+  src/main.stv:4:18: ( opened here
+  fix: close the inner ( first, or change this }
