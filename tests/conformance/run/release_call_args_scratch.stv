@@ -1,0 +1,102 @@
+//~ ARGS --release
+//~ STDOUT release_call_args_scratch.stdout
+// Values from an earlier block that a call reads last may sit in call-clobbered registers until
+// the call moves them into place: ints passed in every argument register and on the stack, also
+// permuted so a register argument comes from another argument register, floats, and next to them
+// values that die before a call and values a call crosses, in straight code and in loops.
+import std.io;
+
+rec fn take8(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, n: u32) -> u64 {
+    if n == 0 { return a ^ (b <<% 1) ^ (c <<% 2) ^ (d <<% 3) ^ (e <<% 4) ^ (f <<% 5) ^ (g <<% 6) ^ (h <<% 7); }
+    return take8(h, a, b, c, d, e, f, g, n - 1) +% 1;
+}
+
+rec fn ftake(a: f64, b: f64, c: f64, n: u32) -> f64 {
+    if n == 0 { return a * 0.5 + b * 0.25 + c; }
+    return ftake(c, a, b, n - 1) + 1.0;
+}
+
+// a..h are read only as arguments (or by the sum when k is 0)
+fn args_only(x: u64, k: u32) -> u64 {
+    let a = x *% 3;
+    let b = x +% 5;
+    let c = x ^ 9;
+    let d = x *% 7;
+    let e = x +% 11;
+    let f = x ^ 13;
+    let g = x *% 17;
+    let h = x +% 19;
+    if k == 0 { return a +% b +% c +% d +% e +% f +% g +% h; }
+    if (k & 1) == 0 { return take8(h, g, f, e, d, c, b, a, k); }
+    return take8(a, b, c, d, e, f, g, h, k);
+}
+
+// one value dies before the call, one is read after it, one only by it
+fn mixed(x: u64, k: u32) -> u64 {
+    let early = x *% 31;
+    let cross = x +% 77;
+    let arg = x ^ 0x5555;
+    let arg2 = x *% 5;
+    if k == 0 { return early +% cross +% arg +% arg2; }
+    let e2 = early +% 1;
+    let r = take8(arg, e2, 2, 3, 4, 5, arg2, 7, k);
+    return r +% cross +% e2;
+}
+
+fn fargs(x: f64, k: u32) -> f64 {
+    let a = x * 1.5;
+    let b = x + 2.25;
+    let c = x - 0.75;
+    if k == 0 { return a + b + c; }
+    if (k & 1) == 0 { return ftake(c, b, a, k); }
+    return ftake(a, b, c, k);
+}
+
+// a call on some trips reads every value live there; the others carry them on
+fn loop_calls(xs: &[u64], k: u32) -> u64 {
+    let mut acc: u64 = 0;
+    let mut alt: u64 = 1;
+    for i in 0usize..xs.len() {
+        let a = xs[i] *% 7;
+        let b = (i as u64) +% acc;
+        let c = a ^ alt;
+        if (i % 4) == 1 {
+            acc = acc +% take8(c, b, a, alt, acc, 6, 7, 8, k);
+        } else {
+            alt = alt +% (a ^ b ^ c);
+        }
+    }
+    return acc ^ alt;
+}
+
+// as loop_calls, with float values next to the ints
+fn loop_floats(xs: &[u64], k: u32) -> f64 {
+    let mut s: f64 = 0.5;
+    let mut t: f64 = 1.0;
+    for i in 0usize..xs.len() {
+        let a = (xs[i] as~ f64) * 0.5;
+        let b = s + a;
+        if (i % 3) == 2 {
+            s = s + ftake(b, a, t, k);
+        } else {
+            t = t + b * 0.125;
+        }
+    }
+    return s + t;
+}
+
+fn main() {
+    for k in 0u32..5 {
+        let r1 = args_only(1000 + (k as u64), k);
+        let r2 = args_only(7, k);
+        let r3 = mixed(12345, k);
+        let r4 = mixed(9, k);
+        let f1 = fargs(3.5, k);
+        let f2 = fargs(-1.25, k);
+        io.print(f"{k} {r1} {r2} {r3} {r4} {f1} {f2}\n");
+    }
+    let xs: [u64; 12] = [5, 1, 9, 3, 8, 2, 7, 4, 6, 0, 11, 10];
+    let l = loop_calls(&xs, 3);
+    let lf = loop_floats(&xs, 2);
+    io.print(f"loop {l} {lf}\n");
+}
