@@ -469,3 +469,26 @@ test fn rotates_and_byte_and_bit_reversal_fold() {
     debug.assert(folds_to(arith.fold_unary(ops.IR_T_KW_REVERSE_BITS, i32t, 1), i32t.norm(0x80000000)), "reverse_bits i32");
     debug.assert(folds_to(arith.fold_unary(ops.IR_T_KW_REVERSE_BITS, u64t, 0x0f), 0xf000000000000000), "reverse_bits u64");
 }
+
+test fn shr_wrap_cases() {
+    let i8t = arith.IntTy.new(8, true);
+    let u8t = arith.IntTy.new(8, false);
+    let i16t = arith.IntTy.new(16, true);
+    let u16t = arith.IntTy.new(16, false);
+    let i32t = arith.IntTy.new(32, true);
+    let u32t = arith.IntTy.new(32, false);
+    let i64t = arith.IntTy.new(64, true);
+    let u64t = arith.IntTy.new(64, false);
+    let sr = ops.IR_T_SHR_DOT_WRAP;
+    debug.assert(folds_to(arith.fold_binary(sr, u8t, 0x80, u8t.value(0)), 0x80), "shr.wrap u8 by 0");
+    debug.assert(folds_to(arith.fold_binary(sr, u8t, 0x80, u8t.value(8)), 0x80), "shr.wrap u8 by 8");
+    debug.assert(folds_to(arith.fold_binary(sr, u8t, 0x80, u8t.value(9)), 0x40), "shr.wrap u8 by 9");
+    debug.assert(folds_to(arith.fold_binary(sr, i8t, i8t.norm(0x80), i8t.value(9)), i8t.norm(0xc0)), "shr.wrap i8 by 9");
+    debug.assert(folds_to(arith.fold_binary(sr, i8t, i8t.norm(0x80), i8t.value(0xff)), i8t.norm(0xff)), "shr.wrap i8 by -1");
+    debug.assert(folds_to(arith.fold_binary(sr, u16t, 0x8000, u16t.value(17)), 0x4000), "shr.wrap u16 by 17");
+    debug.assert(folds_to(arith.fold_binary(sr, i16t, i16t.norm(0x8000), i16t.value(17)), i16t.norm(0xc000)), "shr.wrap i16 by 17");
+    debug.assert(folds_to(arith.fold_binary(sr, u32t, 0x80000000, u32t.value(33)), 0x40000000), "shr.wrap u32 by 33");
+    debug.assert(folds_to(arith.fold_binary(sr, i32t, i32t.norm(0x80000000), i32t.value(0xffffffff)), i32t.norm(0xffffffff)), "shr.wrap i32 by -1");
+    debug.assert(folds_to(arith.fold_binary(sr, u64t, 0x8000000000000000, u64t.value(65)), 0x4000000000000000), "shr.wrap u64 by 65");
+    debug.assert(folds_to(arith.fold_binary(sr, i64t, 0x8000000000000000, i64t.value(65)), 0xc000000000000000), "shr.wrap i64 by 65");
+}
