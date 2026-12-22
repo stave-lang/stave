@@ -1,21 +1,4 @@
 #!/bin/sh
-# Corpus gate: runs the compiler built from compiler/ once per root of the corpus with
-# `check --dump=tokens,items,ast,strings,names,sigs,kinds,types,mir,flow,borrow,diags,stats,lir`
-# and holds what it prints to the text goldens of tests/golden/gate/:
-# - exit.txt: every root's exit status (a status above 2 fails at once);
-# - diags/GROUP.txt: its `diags.txt` ($ROOT written `<ROOT>`), one file per top directory of
-#   tests/conformance (`_top`: the files directly in it), `gen`, and `compiler`;
-# - effects.txt: `effects ROOT` (stdout, stderr, exit status) of the roots below
-#   tests/conformance, in the runs for the default target;
-# - a64-diags.txt: the diagnostics of the roots below tests/conformance/simd and dispatch for
-#   aarch64-linux (`check --target aarch64-linux --diagnostics json`, no dumps), sorted;
-# - dumps.keys: the root and kind of every dump written.
-# The dump hashes (dumps.sha) and the phase lines of `stats.txt` (`ms` masked: stats.txt) go to
-# the manifest dir (golden-lib.sh); the report shows how they differ from main's, nothing fails
-# on them. As the dumps have no golden to differ from, in check mode every STAVE_GATE_TWICE-th
-# root (never the compiler package) runs a second time and must give the same exit status,
-# dumps, and diagnostics.
-#
 # Roots: every package directory (a `stave.toml`, not descending into it) and every other `.stv`
 # file below tests/conformance but gpu/ (fixtures and negative lexical cases included), the
 # compiler package, and the compiler package for aarch64-linux. Manifests the tree cannot hold
@@ -25,15 +8,11 @@
 # (the tree holds none): a dependency reached directly and through a link (one package), two
 # packages of one name ranked by the real directory a link names, and a root reached through a
 # link with a dependency on its real directory (the root package itself). Paths are absolute.
-#   tools/ci-step/run.sh stage1-gate
 # Env:
 #   STAVE_GOLDEN=write|check|measure (default: check): write rewrites tests/golden/gate/.
 #   STAVE_STAGE1_BIN=PATH: a pre-built compiler binary (else the seed builds compiler/).
-#   STAVE_GATE_TWICE=N (default 16): the determinism sample above; 0: none.
 #   STAVE_GATE_KEEP=1: keeps every dump (else `mir`, `flow`, `borrow`, and `lir` go once hashed).
 #   STAVE_JOBS=N (default: nproc): runs at once.
-# Internal: stage1-gate.sh --one N ROOT [TARGET] and --a64 N ROOT check one root (run in parallel
-# by xargs).
 set -eu
 CALLER="$PWD"
 cd "$(dirname "$0")/../.."
@@ -94,38 +73,137 @@ root_group() {
   esac
 }
 
-# norm_root: replaces literal $ROOT prefixes on stdin with <ROOT>.
-norm_root() {
-  LC_ALL=C awk '
-    BEGIN { r = ENVIRON["ROOT"]; n = length(r) }
+diag_text() {
+  LC_ALL=C awk -v m="$1" '
+    function flush() {
+      if (rec != "" && m == "joined") print rec
+      rec = ""
+    }
     {
-      if (n > 0) {
-        out = ""
-        s = $0
-        while ((p = index(s, r)) > 0) {
-          out = out substr(s, 1, p - 1) "<ROOT>"
-          s = substr(s, p + n)
-        }
-        print out s
+      if (inrec && substr($0, 1, 2) == "  ") {
+        if (m == "records") print
+        rec = rec "\037" $0
+        next
+      }
+      flush()
+      inrec = 0
+      if (match($0, /^(error|warning|suggestion)\[E[0-9][0-9][0-9][0-9]\]: /)) {
+        k = substr($0, RSTART, RLENGTH - 2)
+      } else if (match($0, /: (error|warning|suggestion)\[E[0-9][0-9][0-9][0-9]\]: /)) {
+        k = substr($0, RSTART + 2, RLENGTH - 4)
       } else {
-        print
+        if (m == "other") print
+        next
+      }
+      inrec = 1
+      rec = $0
+      if (m == "records") print
+      if (m == "heads") print
+      c = substr(k, index(k, "[") + 1, 5)
+      if (!(c in seen)) { seen[c] = 1; codes[++nc] = c }
+    }
+    END {
+      flush()
+      if (m == "codes" && nc > 0) {
+        for (i = 2; i <= nc; i++) {
+          t = codes[i]
+          for (j = i - 1; j >= 1 && codes[j] > t; j--) codes[j + 1] = codes[j]
+          codes[j + 1] = t
+        }
+        line = "-- codes:"
+        for (i = 1; i <= nc; i++) line = line " " codes[i]
+        print line
       }
     }'
 }
 
-# Internal: stage1-gate.sh --a64 N ROOT writes the diagnostics of one root on aarch64-linux for
-# a64-diags.txt.
+dump_heads() {
+  LC_ALL=C awk '
+    function unescape(s,   out, i, c, n, k) {
+      out = ""
+      while ((i = index(s, "\\")) > 0) {
+        out = out substr(s, 1, i - 1)
+        c = substr(s, i + 1, 1)
+        if (c == "u") {
+          n = 0
+          for (k = 2; k < 6; k++) n = n * 16 + index("123456789abcdef", tolower(substr(s, i + k, 1)))
+          out = out sprintf("%c", n)
+          s = substr(s, i + 6)
+        } else {
+          out = out (c == "n" ? "\n" : c == "t" ? "\t" : c == "r" ? "\r" : c)
+          s = substr(s, i + 2)
+        }
+      }
+      return out s
+    }
+    {
+      if (!match($0, /^[{]"kind":"diagnostic","code":"E[0-9][0-9][0-9][0-9]","severity":"[a-z]*","message":"/)) { print; next }
+      code = substr($0, 30, 5)
+      sev = substr($0, 49)
+      sub(/".*/, "", sev)
+      msg = substr($0, RLENGTH + 1)
+      rest = msg
+      sub(/","case":".*/, "", msg)
+      rest = substr(rest, length(msg) + 1)
+      msg = unescape(msg)
+      loc = ""
+      if (match(rest, /"primary":[{]"file":"[^"]*","line":[^,]*,"col":[^,]*,/)) {
+        loc = substr(rest, RSTART + 19, RLENGTH - 20)
+        sub(/","line":/, ":", loc)
+        sub(/,"col":/, ":", loc)
+        loc = loc ": "
+      }
+      print loc sev "[" code "]: " msg
+    }'
+}
+
+eff_rows() {
+  LC_ALL=C awk '
+    match($0, /^[^:]*:[0-9]+:[0-9]+: /) {
+      path = substr($0, 1, RLENGTH - 2)
+      sub(/:[0-9]+:[0-9]+$/, "", path)
+      rest = substr($0, RLENGTH + 1)
+      i = index(rest, ": ")
+      if (i > 0) { fn = substr(rest, 1, i - 1); tail = substr(rest, i) } else { fn = rest; tail = "" }
+      c = ++seen[path SUBSEP fn]
+      if (c > 1) fn = fn "#" c
+      print path ": " fn tail
+      next
+    }
+    { print }'
+}
+
 if [ "${1:-}" = "--a64" ]; then
   d="$OUT/a64/$2"
   mkdir -p "$d"
   root="$3"
-  gkey=$(root_key "$root" "aarch64-linux")
-  "$S1" check "$root" --target aarch64-linux --diagnostics json > "$d/1.txt" 2>&1 || true
-  { grep '^{"kind":"diagnostic",' "$d/1.txt" || true; } | norm_root | LC_ALL=C sort > "$d/golden.a64.body"
+  rc=0
+  "$S1" check "$root" --target aarch64-linux > "$d/1.txt" 2>&1 || rc=$?
+  if [ "$rc" -gt 2 ]; then
+    echo "FAIL stage1 exit $rc: $root --target aarch64-linux ($(head -c 200 "$d/1.txt"))"
+    exit 0
+  fi
+  golden_norm < "$d/1.txt" | diag_text joined | LC_ALL=C sort > "$d/golden.a64.body"
+  echo "$rc" > "$d/exit"
+  echo "SAME $root"
+  exit 0
+fi
+
+if [ "${1:-}" = "--json" ]; then
+  d="$OUT/json/$2"
+  mkdir -p "$d"
+  root="$3"
+  shift 3
+  rc=0
+  "$S1" check "$root" "$@" --diagnostics json > "$d/1.txt" 2>&1 || rc=$?
+  if [ "$rc" -gt 2 ]; then
+    echo "FAIL stage1 exit $rc: $root${*:+ $*} --diagnostics json ($(head -c 200 "$d/1.txt"))"
+    exit 0
+  fi
   {
-    echo "=== $gkey"
-    cat "$d/golden.a64.body"
-  } > "$d/golden.a64"
+    echo "=== $(root_key "$root" "")${*:+ $*} exit $rc"
+    golden_norm < "$d/1.txt"
+  } > "$d/golden.json"
   echo "SAME $root"
   exit 0
 fi
@@ -160,11 +238,28 @@ if [ "${1:-}" = "--one" ]; then
   fi
   printf '%s %s\n' "$gkey" "$s1" > "$d/golden.exit"
   : > "$d/golden.diags"
-  if [ -s "$d/1/diags.txt" ]; then
+  golden_norm < "$d/stage1.err" > "$d/stage1.norm"
+  diag_text records < "$d/stage1.norm" > "$d/diags.human"
+  if [ -s "$d/diags.human" ]; then
     {
       echo "=== $gkey"
-      norm_root < "$d/1/diags.txt"
+      cat "$d/diags.human"
     } > "$d/golden.diags"
+  fi
+  diag_text joined < "$d/stage1.norm" | LC_ALL=C sort > "$d/golden.diags.joined"
+  diag_text heads < "$d/stage1.norm" > "$d/diags.heads.human"
+  : > "$d/diags.heads.json"
+  if [ -f "$d/1/diags.txt" ]; then
+    golden_norm < "$d/1/diags.txt" | dump_heads | sed -E 's#(<ROOT>/(std|runtime|runtime-wasm|runtime-gpu)/[^ :"]*):[0-9]+:[0-9]+#\1:LL:CC#g' > "$d/diags.heads.json"
+  fi
+  if ! cmp -s "$d/diags.heads.human" "$d/diags.heads.json"; then
+    echo "FAIL stage1 stderr and the diags dump list other diagnostics: $root${*:+ $*} ($(diff "$d/diags.heads.human" "$d/diags.heads.json" | sed -n 2,4p | tr '\n' ' ' | head -c 240))"
+    exit 0
+  fi
+  golden_manifest_init "$d/golden.diags.sha"
+  if [ -s "$d/1/diags.txt" ]; then
+    golden_norm < "$d/1/diags.txt" > "$d/diags.json"
+    golden_manifest_add "$d/golden.diags.sha" "${gkey}:diags" "$d/diags.json"
   fi
   : > "$d/golden.stats"
   if [ -f "$d/1/stats.txt" ]; then
@@ -177,12 +272,20 @@ if [ "${1:-}" = "--one" ]; then
   if [ "$deftgt" = 1 ] && [ "$rel" != "$root" ]; then
     fx1=0
     "$S1" effects "$root" >"$d/eff.o1" 2>"$d/eff.e1" || fx1=$?
+    golden_norm < "$d/eff.e1" > "$d/eff.e1.norm"
+    diag_text other < "$d/eff.e1.norm" > "$d/eff.e1.other"
+    diag_text records < "$d/eff.e1.norm" > "$d/eff.human"
+    if [ -s "$d/eff.human" ] && ! cmp -s "$d/eff.human" "$d/diags.human"; then
+      echo "FAIL effects and check print other diagnostics: $root ($(diff "$d/eff.human" "$d/diags.human" | sed -n 2,4p | tr '\n' ' ' | head -c 240))"
+      exit 0
+    fi
     {
       echo "=== $gkey exit $fx1"
-      norm_root < "$d/eff.o1"
-      if [ -s "$d/eff.e1" ]; then
+      golden_norm < "$d/eff.o1" | eff_rows
+      diag_text codes < "$d/eff.e1.norm"
+      if [ -s "$d/eff.e1.other" ]; then
         echo "-- stderr --"
-        norm_root < "$d/eff.e1"
+        cat "$d/eff.e1.other"
       fi
     } > "$d/golden.eff"
   fi
@@ -209,13 +312,15 @@ if [ "${1:-}" = "--one" ]; then
         cmp -s "$d/1/$kind.txt" "$d/2/$kind.txt" 2>/dev/null || nd="$nd $kind"
       fi
     done
-    rm -rf "$d/2" "$d/stage1.2.err"
+    golden_norm < "$d/stage1.2.err" | diag_text records > "$d/diags.human.2"
+    cmp -s "$d/diags.human" "$d/diags.human.2" || nd="$nd stderr"
+    rm -rf "$d/2" "$d/stage1.2.err" "$d/diags.human.2"
     if [ -n "$nd" ]; then
       echo "DIFF stage1 not deterministic on a second run:$nd: $root${*:+ $*}"
       exit 0
     fi
   fi
-  [ "${STAVE_GATE_KEEP:-}" = 1 ] || rm -f "$d/eff.o1" "$d/eff.e1" "$d/1/mir.txt" "$d/1/flow.txt" "$d/1/borrow.txt" "$d/1/lir.txt"
+  [ "${STAVE_GATE_KEEP:-}" = 1 ] || rm -f "$d/eff.o1" "$d/eff.e1" "$d/eff.e1.norm" "$d/eff.e1.other" "$d/eff.human" "$d/stage1.norm" "$d/diags.json" "$d/1/mir.txt" "$d/1/flow.txt" "$d/1/borrow.txt" "$d/1/lir.txt"
   echo "SAME $gkey"
   exit 0
 fi
@@ -285,12 +390,19 @@ find "$CONF" -path "$CONF/gpu" -prune -o -name stave.toml -print | sed 's|/stave
 } | awk '{ print NR, $0 }' > "$LIST"
 
 awk -v c="$CONF" 'NF == 2 && (index($2, c "/simd/") == 1 || index($2, c "/dispatch/") == 1)' "$LIST" > "$OUT/a64-roots.txt"
+JSON_ROOTS="types/coherence_neg
+suggest/fix_trapping.stv
+suggest/promise.stv --suggest=promises
+types/neg_ffi_variadic_args.stv
+effects/alloc_neg.stv"
+printf '%s\n' "$JSON_ROOTS" | awk -v c="$CONF" '{ print NR, c "/" $0 }' > "$OUT/json-roots.txt"
 # One pool for every run, the compiler package's first: they take longest by far, and started
 # last they would run alone at the end.
 {
   awk -v r="$ROOT/compiler" '$2 == r { print "--one", $0 }' "$LIST"
   awk -v r="$ROOT/compiler" '$2 != r { print "--one", $0 }' "$LIST"
   awk '{ print "--a64", $0 }' "$OUT/a64-roots.txt"
+  awk '{ print "--json", $0 }' "$OUT/json-roots.txt"
 } > "$OUT/jobs.txt"
 start=$(date +%s)
 xargs -P "${STAVE_JOBS:-$(nproc)}" -L 1 sh "$0" < "$OUT/jobs.txt" > "$OUT/result.txt"
@@ -309,13 +421,16 @@ mkdir -p "$GDIR/diags"
 : > "$GDIR/stats.txt"
 : > "$GDIR/effects.txt"
 : > "$GDIR/a64-diags.txt"
+: > "$GDIR/diags-json.txt"
 golden_manifest_init "$GDIR/dumps.sha.raw"
+golden_manifest_init "$GDIR/diags.sha.raw"
 while read -r n nroot; do
   d="$OUT/w/$n"
   [ -f "$d/golden.exit" ] && cat "$d/golden.exit" >> "$GDIR/exit.txt"
   [ -f "$d/golden.stats" ] && cat "$d/golden.stats" >> "$GDIR/stats.txt"
   [ -f "$d/golden.eff" ] && cat "$d/golden.eff" >> "$GDIR/effects.txt"
   [ -f "$d/golden.dumps.sha" ] && cat "$d/golden.dumps.sha" >> "$GDIR/dumps.sha.raw"
+  [ -f "$d/golden.diags.sha" ] && cat "$d/golden.diags.sha" >> "$GDIR/diags.sha.raw"
   [ -f "$d/golden.dumps.sha.items" ] && cat "$d/golden.dumps.sha.items" >> "$GDIR/dumps.sha.raw.items"
   if [ -f "$d/golden.items-failed" ]; then
     golden_warn "stage1-gate: no items for the dumps of $nroot: the split failed"
@@ -326,19 +441,62 @@ while read -r n nroot; do
   fi
   [ -s "$d/golden.diags" ] && cat "$d/golden.diags" >> "$GDIR/diags/${grp}.txt"
 done < "$LIST"
-while read -r n _; do
+while read -r n nroot; do
   d="$OUT/a64/$n"
-  [ -f "$d/golden.a64" ] && cat "$d/golden.a64" >> "$GDIR/a64-diags.txt"
+  LC_ALL=C comm -13 "$OUT/w/$n/golden.diags.joined" "$d/golden.a64.body" > "$d/only.a64"
+  LC_ALL=C comm -23 "$OUT/w/$n/golden.diags.joined" "$d/golden.a64.body" > "$d/only.def"
+  a64rc=$(cat "$d/exit")
+  defrc=$(cat "$OUT/w/$n/golden.exit")
+  defrc="${defrc##* }"
+  if [ -s "$d/only.a64" ] || [ -s "$d/only.def" ] || [ "$a64rc" != "$defrc" ]; then
+    echo "=== $(root_key "$nroot" aarch64-linux)"
+    if [ "$a64rc" != "$defrc" ]; then
+      echo "-- exit $a64rc, $defrc for the default target"
+    fi
+    if [ -s "$d/only.a64" ]; then
+      echo "-- only for aarch64-linux"
+      tr '\037' '\n' < "$d/only.a64"
+    fi
+    if [ -s "$d/only.def" ]; then
+      echo "-- only for the default target"
+      LC_ALL=C awk '{
+        h = $0
+        sub(/\037.*/, "", h)
+        if (match(h, /(error|warning|suggestion)\[E[0-9][0-9][0-9][0-9]\]: /)) {
+          h = substr(h, 1, RSTART - 1) substr(h, RSTART + RLENGTH - 8, 5)
+        }
+        print h
+      }' "$d/only.def"
+    fi
+  fi >> "$GDIR/a64-diags.txt"
 done < "$OUT/a64-roots.txt"
+while read -r n _; do
+  cat "$OUT/json/$n/golden.json" >> "$GDIR/diags-json.txt"
+done < "$OUT/json-roots.txt"
 
 golden_text gate exit.txt "$GDIR/exit.txt" || gfail=1
 golden_artifact gate stats.txt "$GDIR/stats.txt" || gfail=1
 golden_text gate effects.txt "$GDIR/effects.txt" || gfail=1
 golden_text gate a64-diags.txt "$GDIR/a64-diags.txt" || gfail=1
+golden_text gate diags-json.txt "$GDIR/diags-json.txt" || gfail=1
 for gf in $(LC_ALL=C ls "$GDIR/diags"/*.txt 2>/dev/null || true); do
   golden_text gate "diags/$(basename "$gf")" "$gf" || gfail=1
 done
 golden_manifest_finish gate dumps.sha "$GDIR/dumps.sha.raw" || gfail=1
+golden_manifest_finish gate diags.sha "$GDIR/diags.sha.raw" - || gfail=1
+for f in "$ROOT"/tests/golden/gate/* "$ROOT"/tests/golden/gate/diags/*; do
+  [ -f "$f" ] || continue
+  case "${f#"$ROOT/tests/golden/gate/"}" in
+    exit.txt | effects.txt | a64-diags.txt | diags-json.txt | dumps.keys) continue ;;
+    diags/*) [ ! -f "$GDIR/diags/${f##*/}" ] || continue ;;
+  esac
+  if [ "$STAVE_GOLDEN" = write ]; then
+    rm -f "$f"
+  elif [ "$STAVE_GOLDEN" = check ]; then
+    echo "stage1-gate: ${f#"$ROOT/"} is not a golden of this gate; STAVE_GOLDEN=write deletes it" >&2
+    gfail=1
+  fi
+done
 
 runs=$(wc -l < "$LIST")
 a64runs=$(wc -l < "$OUT/a64-roots.txt")

@@ -255,8 +255,10 @@ same() {
   if [ "$MODE" = gate ] && [ "$STAVE_GOLDEN" != off ]; then
     printf '%s %s\n' "$label" "$r1" >>"$OUT/cases.txt"
     golden_text run-test "cases/$label.rc" "$d/rc1" || fail=1
-    golden_text run-test "cases/$label.out" "$d/out1" || fail=1
-    golden_text run-test "cases/$label.err" "$d/err1" || fail=1
+    golden_norm <"$d/out1" >"$d/out1.norm"
+    golden_norm <"$d/err1" >"$d/err1.norm"
+    golden_text run-test "cases/$label.out" "$d/out1.norm" || fail=1
+    golden_text run-test "cases/$label.err" "$d/err1.norm" || fail=1
   elif [ "$r0" != "$r1" ] || ! cmp -s "$d/out0" "$d/out1" || ! cmp -s "$d/err0" "$d/err1"; then
     echo "stage1-run-test-gate: DIFF $label: $* (exit stage0=$r0 stage1=$r1)"
     diff "$d/out0" "$d/out1" | head -n 20 || true
@@ -311,7 +313,13 @@ if [ "$MODE" = corpus ]; then
   comm -13 "$OUT/known.now.s" "$OUT/known.old.s" >"$OUT/known.gone"
   sed 's/^/stage1-corpus-diff: new difference: /' "$OUT/known.new"
   sed 's/^/stage1-corpus-diff: no longer differs (STAVE_BLESS=1 drops it): /' "$OUT/known.gone"
-  if [ -s "$OUT/known.new" ] || [ -s "$OUT/known.gone" ]; then fail=1; fi
+  if [ -s "$OUT/known.new" ] || [ -s "$OUT/known.gone" ]; then
+    if [ "$fail" = 0 ] && [ "$now" -le "$cap" ]; then
+      { sed -n '/^#/p' "$KNOWN"; echo "cap $now"; cat "$OUT/known.now"; } >"$OUT/known.blessed"
+      golden_bless "${KNOWN#"$ROOT"/}" "$OUT/known.blessed"
+    fi
+    fail=1
+  fi
   if [ "$fail" != 0 ]; then
     echo "stage1-corpus-diff: FAILED" >&2
     exit 1

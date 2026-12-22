@@ -239,6 +239,9 @@ jobs:
     if: always() && needs.gates.result != 'skipped' && needs.gates.result != 'cancelled'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -269,6 +272,45 @@ jobs:
         run: |
           p=$(git rev-parse --verify -q HEAD^1) || p=""
           echo "sha=${p:-$BASE}" >> "$GITHUB_OUTPUT"
+      - if: always() && github.event_name == 'pull_request' && hashFiles('target/golden-head/bless/**') != ''
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: target/golden-pr
+          fetch-depth: 0
+      - id: bless
+        if: always() && github.event_name == 'pull_request' && hashFiles('target/golden-head/bless/**') != ''
+        env:
+          BASE: ${{ steps.base.outputs.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sh tools/ci-step/golden-pull.sh --make target/golden-head/bless target/golden-pr target/golden-bless "$BASE"
+          {
+            cat target/golden-bless/summary.md
+            echo
+            if legs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
+              --jq '.jobs[] | select((.name | startswith("gates")) and .conclusion != "success") | "- \(.name): \(.conclusion)"'); then
+              if [ -n "$legs" ]; then
+                echo "Legs that failed or were skipped, whose goldens the patch may hold only in part:"
+                echo
+                echo "$legs"
+              else
+                echo "Every leg that ran passed."
+              fi
+            else
+              echo "The legs could not be listed: the patch may be partial."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+      - if: always() && steps.bless.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: golden-bless
+          path: |
+            target/golden-bless/golden-bless.patch
+            target/golden-bless/head
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 7
       - id: restore
         if: github.event_name == 'pull_request'
         uses: actions/cache/restore@v4

@@ -1,0 +1,27 @@
+name: golden-churn
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+permissions:
+  contents: read
+concurrency:
+  group: golden-churn-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  golden-churn:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+      - env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          GOLDEN_BULK: ${{ contains(github.event.pull_request.labels.*.name, 'golden-bulk') && '1' || '0' }}
+        run: |
+          rc=0
+          sh tools/ci-step/golden-churn.sh "$BASE" > "$RUNNER_TEMP/churn.md" || rc=$?
+          cat "$RUNNER_TEMP/churn.md"
+          cat "$RUNNER_TEMP/churn.md" >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"

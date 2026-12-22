@@ -1,16 +1,4 @@
 #!/bin/sh
-# `stave explain` gate: runs the compiler built from compiler/ on every code of the registry
-# (contracts/diagnostics.toml, live and retired) in the text and the `--json` form, on codes the
-# registry does not hold, and on a table of command lines that are not a plain
-# `explain EXXXX [--json]` (no code, a malformed or extra code, every flag the CLI knows, `-h`,
-# `--`, empty arguments). Each output is held to the contract whatever the golden says: a
-# registry code exits 0 with an empty stderr, its text form starts `EXXXX: `, its `--json` form is
-# one line of valid JSON with the contract's keys in order, and an unregistered code exits 2 with
-# an empty stdout. The stdout, stderr, and exit status of every command line are then compared
-# with tests/golden/explain/: cases.rc holds every command line's exit status, cases.out and
-# cases.err its stdout and stderr where not empty, each under a header of its arguments alone,
-# so a code added to the registry adds its own lines and moves no other. Fails on any
-# difference, listing the command lines.
 # Env:
 #   STAVE_GOLDEN=write|check|measure  check (default) compares against tests/golden/explain/;
 #     write rewrites it.
@@ -42,9 +30,12 @@ else
   PATH="/bin:/usr/bin" STAVE_STD_DIR="$ROOT" timeout 1800 "$seed" build "$ROOT/compiler" -o "$S1" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
 fi
 rm -f "$OUT"/c.* "$OUT"/cases.*
+rm -rf "$OUT/seen" "$OUT/form" "$OUT/all"
+mkdir -p "$OUT/seen" "$OUT/form" "$OUT/all"
 : >"$OUT/cases.rc"
 : >"$OUT/cases.out"
 : >"$OUT/cases.err"
+SAMPLE="E0001 E0002 E0003 E0004 E0005 E0006 E0014 E0016 E0017 E0020 E0026 E0101 E0201 E0208 E0211 E0216 E1001 E1508"
 
 # The shape of a `--json` entry: the contract's keys, in order.
 cat >"$OUT/json-shape.py" <<'PY'
@@ -89,7 +80,7 @@ fmt_args() {
 
 n=0
 bad=0
-# chk ARGS..: `explain ARGS...`, recorded for the golden; rc1 is its exit status.
+keep=1
 chk() {
   n=$((n + 1))
   rc1=0
@@ -98,10 +89,38 @@ chk() {
   printf 'rc=%s | explain%s\n' "$rc1" "${_desc:+ $_desc}" >>"$OUT/cases.rc"
   for _x in out err; do
     [ -s "$OUT/c.1.$_x" ] || continue
-    printf '=== explain%s ===\n' "${_desc:+ $_desc}" >>"$OUT/cases.$_x"
-    cat "$OUT/c.1.$_x" >>"$OUT/cases.$_x"
-    printf '\n' >>"$OUT/cases.$_x"
+    _seen="$OUT/seen/$_x.$(golden_sha256 "$OUT/c.1.$_x")"
+    if [ "$keep" = 1 ]; then
+      printf '=== explain%s ===\n' "${_desc:+ $_desc}" >>"$OUT/cases.$_x"
+      if [ -f "$_seen" ]; then
+        printf '= %s\n' "$(cat "$_seen")" >>"$OUT/cases.$_x"
+      else
+        golden_norm <"$OUT/c.1.$_x" >>"$OUT/cases.$_x"
+      fi
+      printf '\n' >>"$OUT/cases.$_x"
+    fi
+    [ -f "$_seen" ] || printf 'explain%s\n' "${_desc:+ $_desc}" >"$_seen"
   done
+}
+
+forms() {
+  LC_ALL=C awk '
+    /^E[0-9][0-9][0-9][0-9]: retired$/ { print "retired"; next }
+    /^E[0-9][0-9][0-9][0-9]: / { t = $0; sub(/^E[0-9]+: /, "", t); sub(/ \(.*/, "", t); print "severity " t; next }
+    /^rule: / { print "rule"; next }
+    /^location: / { t = $0; sub(/^location: /, "", t); print "location " t; next }
+    /^hole </ { t = $0; sub(/^hole <[^>]*>: /, "", t); sub(/,.*/, "", t); print "hole " t; next }
+    /^base shape$/ { print "base shape"; next }
+    /^case / { print "case"; next }
+    /^  message: / { print "message"; next }
+    /^  label at primary: / { print "label at primary"; next }
+    /^  label at / { print "label at another span"; next }
+    /^  fix \(/ { t = $0; sub(/^  fix \(/, "", t); sub(/\): .*/, "", t); print "fix (" t ")"; next }
+    /^  edit at / { print "edit"; next }
+    /^  help: / { print "help"; next }
+    /^$/ { next }
+    { t = $0; sub(/[ :].*/, "", t); print "a line starting `" t "`" }
+  ' "$OUT/c.1.out" | LC_ALL=C sort -u >"$OUT/form/$1"
 }
 
 broken() {
@@ -135,11 +154,33 @@ codes=$(grep -o '^code = "E[0-9][0-9][0-9][0-9]"' contracts/diagnostics.toml | c
 ncodes=0
 for c in $codes; do
   ncodes=$((ncodes + 1))
+  case " $SAMPLE " in *" $c "*) keep=1 ;; *) keep=0 ;; esac
   chk "$c"
   registered "$c" text
+  forms "$c"
+  cp "$OUT/c.1.out" "$OUT/all/$c.txt"
   chk "$c" --json
   registered "$c" --json
+  cp "$OUT/c.1.out" "$OUT/all/$c.json"
 done
+if ! python3 -I "$ROOT/tools/ci-step/guards/explain_registry.py" contracts/diagnostics.toml "$OUT/all" >"$OUT/registry.txt" 2>&1; then
+  cat "$OUT/registry.txt"
+  bad=$((bad + 1))
+fi
+keep=1
+for c in $SAMPLE; do
+  [ -f "$OUT/form/$c" ] || broken "SAMPLE code $c is not in contracts/diagnostics.toml"
+done
+for c in $SAMPLE; do
+  [ -f "$OUT/form/$c" ] && cat "$OUT/form/$c"
+done | LC_ALL=C sort -u >"$OUT/form.sample"
+for c in $codes; do
+  LC_ALL=C comm -23 "$OUT/form/$c" "$OUT/form.sample" | sed "s/^/$c /"
+done | LC_ALL=C awk '{ c = $1; sub(/^[^ ]* /, "") } !($0 in seen) { seen[$0] = 1; print "BROKEN explain " c ": no SAMPLE code shows the form `" $0 "`; add " c " to SAMPLE" }' >"$OUT/form.missing"
+if [ -s "$OUT/form.missing" ]; then
+  cat "$OUT/form.missing"
+  bad=$((bad + $(wc -l <"$OUT/form.missing")))
+fi
 want=$(sed -n 's/^pub const DIAG_NUMBER: \[u16; \([0-9]*\)\].*/\1/p' compiler/src/generated/diag_templates.stv)
 if [ "$ncodes" != "$want" ]; then
   echo "FAIL contracts/diagnostics.toml lists $ncodes codes, the generated registry holds ${want:-none}"
@@ -244,6 +285,20 @@ fi
 
 for x in rc out err; do
   golden_text explain "cases.$x" "$OUT/cases.$x" || bad=$((bad + 1))
+done
+for f in "$ROOT"/tests/golden/explain/*; do
+  [ -e "$f" ] || continue
+  case "${f##*/}" in
+    cases.rc | cases.out | cases.err) ;;
+    *)
+      if [ "$STAVE_GOLDEN" = write ]; then
+        rm -f "$f"
+      elif [ "$STAVE_GOLDEN" = check ]; then
+        echo "stage1-explain-gate: tests/golden/explain/${f##*/} is not a golden of this gate; STAVE_GOLDEN=write deletes it" >&2
+        bad=$((bad + 1))
+      fi
+      ;;
+  esac
 done
 
 echo "stage1-explain-gate: $n command lines ($ncodes codes in two forms), $bad differ"

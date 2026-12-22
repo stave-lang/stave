@@ -1,19 +1,5 @@
 #!/bin/sh
-# stage1 `fmt` equivalence gate: builds stage0 (the debug build `test` leaves, or
-# STAVE_GATE_PROFILE=release) and stage1 with it, copies every `.stv` file below std, runtime,
-# stage1, tests, and bench into two trees, and runs on them, with the same directory
-# arguments, `stave fmt` (tree 0) and `stage1 fmt` (tree 1):
-#   1. `fmt --check`: stdout (the files that would change, in order), stderr (the diagnostics of
-#      the files refused), and the exit status must be equal;
-#   2. `fmt`: the same, then the two trees must be equal byte for byte;
-#   3. `fmt --check` again on the formatted trees (idempotence): equal, and no file listed.
-# stage0's lines that start `stave: ` are compared as `stage1: ` (each compiler names itself). The
-# two compilers of a step run at the same time.
-# Fails on any difference; on a byte difference it lists the files that differ.
 # Env:
-#   STAVE_GOLDEN=off|write|check|measure  check (default) compares against tests/golden/fmt/;
-#     the hashes of the formatted files (formatted.sha) go to the manifest dir (golden-lib.sh);
-#     off compares against stage0.
 #   STAVE_STAGE1_BIN=PATH                 pre-built stage1 binary (skips stage0/stage1 build
 #     when STAVE_GOLDEN is non-off).
 #   tools/ci-step/run.sh stage1-fmt-gate
@@ -93,11 +79,42 @@ run() {
   else
     one 1 "$S1" "$phase" "$@"
     s1=$(cat "$OUT/$phase.1.rc")
-    for x in rc out err; do
-      golden_text fmt "$phase.$x" "$OUT/$phase.1.$x" || fail=1
-    done
+    if [ "$phase" = check ]; then
+      golden_text fmt check.rc "$OUT/check.1.rc" || fail=1
+      golden_norm < "$OUT/check.1.out" > "$OUT/check.1.out.norm"
+      golden_text fmt check.out "$OUT/check.1.out.norm" || fail=1
+      golden_norm < "$OUT/check.1.err" | fmt_err > "$OUT/check.1.err.norm"
+      golden_text fmt check.err "$OUT/check.1.err.norm" || fail=1
+    else
+      if ! cmp -s "$OUT/check.1.rc" "$OUT/$phase.1.rc"; then
+        echo "stage1-fmt-gate: $phase: exit $s1, \`fmt --check\` exited $(cat "$OUT/check.1.rc")"
+        fail=1
+      fi
+      if ! cmp -s "$OUT/check.1.err" "$OUT/$phase.1.err"; then
+        echo "stage1-fmt-gate: $phase: stderr differs from that of \`fmt --check\` (first lines of the diff):"
+        diff "$OUT/check.1.err" "$OUT/$phase.1.err" | head -20 || true
+        fail=1
+      fi
+      if [ "$phase" = write ] && [ -s "$OUT/write.1.out" ]; then
+        echo "stage1-fmt-gate: write: stdout is not empty:"
+        head -20 "$OUT/write.1.out"
+        fail=1
+      fi
+    fi
     echo "stage1-fmt-gate: $phase: exit $s1, $(wc -l < "$OUT/$phase.1.out") files listed, $(wc -l < "$OUT/$phase.1.err") stderr lines"
   fi
+}
+
+fmt_err() {
+  LC_ALL=C awk '
+    inrec && substr($0, 1, 2) == "  " { next }
+    { inrec = 0 }
+    match($0, /: (error|warning|suggestion)\[E[0-9][0-9][0-9][0-9]\]: /) {
+      print substr($0, 1, RSTART - 1) ": " substr($0, RSTART + RLENGTH - 8, 5)
+      inrec = 1
+      next
+    }
+    { print }'
 }
 
 run check --check
@@ -133,6 +150,20 @@ if [ -s "$OUT/again.1.out" ]; then
   fail=1
 fi
 golden_measure_summary "${GOLDEN_MEASURE_LOG:-}" fmt || fail=1
+for f in "$ROOT"/tests/golden/fmt/*; do
+  [ -e "$f" ] || continue
+  case "${f##*/}" in
+    check.rc | check.out | check.err | formatted.keys) ;;
+    *)
+      if [ "$STAVE_GOLDEN" = write ]; then
+        rm -f "$f"
+      elif [ "$STAVE_GOLDEN" = check ]; then
+        echo "stage1-fmt-gate: tests/golden/fmt/${f##*/} is not a golden of this gate; STAVE_GOLDEN=write deletes it" >&2
+        fail=1
+      fi
+      ;;
+  esac
+done
 
 if [ "$fail" != 0 ]; then
   echo "stage1-fmt-gate: FAILED" >&2

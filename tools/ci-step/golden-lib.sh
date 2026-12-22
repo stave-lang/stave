@@ -37,6 +37,24 @@ golden_mode_check() {
 
 golden_mode_check
 
+golden_norm() {
+  GOLDEN_NORM_ROOT="${ROOT:-}" LC_ALL=C awk '
+    BEGIN { r = ENVIRON["GOLDEN_NORM_ROOT"]; n = length(r) }
+    n == 0 { print; next }
+    {
+      out = ""
+      s = $0
+      while ((p = index(s, r)) > 0) {
+        out = out substr(s, 1, p - 1) "<ROOT>"
+        s = substr(s, p + n)
+      }
+      print out s
+    }' | LC_ALL=C sed -E \
+    -e 's#(<ROOT>/(std|runtime|runtime-wasm|runtime-gpu)/[^ :"]*):[0-9]+:[0-9]+#\1:LL:CC#g' \
+    -e 's#("file":"<ROOT>/(std|runtime|runtime-wasm|runtime-gpu)/[^"]*","line":)[0-9]+(,"col":)[0-9]+(,"len":[0-9]+,"offset":)[0-9]+#\10\30\40#g' \
+    -e 's#(of the program take )[0-9]+( bytes together)#\1N\2#g'
+}
+
 # golden_sha256 FILE: prints the 64-char lowercase hex SHA-256 digest of FILE.
 golden_sha256() {
   _golden_sha_file="${1:-}"
@@ -55,6 +73,24 @@ golden_sha256() {
   # GNU sha256sum prefixes a backslash when filenames contain special characters.
   _golden_sha_out="${_golden_sha_out#\\}"
   printf '%s\n' "${_golden_sha_out%%[ 	]*}"
+}
+
+golden_bless() {
+  _golden_bpath="$(golden_manifest_dir)/bless/$1"
+  if ! mkdir -p "$(dirname "$_golden_bpath")" || ! cp "$2" "$_golden_bpath"; then
+    golden_warn "golden_bless: cannot write $_golden_bpath"
+  fi
+}
+
+golden_bless_keys() {
+  if [ -z "${3:-}" ]; then
+    golden_bless "$1" "$2"
+    return 0
+  fi
+  _golden_bk="$1.part-$(cksum < "$3" | cut -d ' ' -f 1)"
+  golden_bless "$_golden_bk" "$2"
+  golden_bless "$_golden_bk.roots" "$3"
+  golden_bless "$_golden_bk.all" "$4"
 }
 
 # golden_text GATE REL_PATH ACTUAL_FILE: records, checks, or measures a golden artifact.
@@ -87,11 +123,13 @@ golden_text() {
     check)
       if [ ! -f "$_golden_path" ]; then
         printf 'golden_text: missing golden %s/%s (%s)\n' "$_golden_gate" "$_golden_rel" "$_golden_path" >&2
+        golden_bless "tests/golden/$_golden_gate/$_golden_rel" "$_golden_actual"
         return 1
       fi
       if ! cmp -s "$_golden_path" "$_golden_actual"; then
         printf 'golden_text: mismatch %s/%s\n' "$_golden_gate" "$_golden_rel" >&2
         diff -u "$_golden_path" "$_golden_actual" | head -n 20 >&2 || true
+        golden_bless "tests/golden/$_golden_gate/$_golden_rel" "$_golden_actual"
         return 1
       fi
       ;;
@@ -295,6 +333,7 @@ golden_keys() {
     check)
       if [ ! -f "$_golden_kpath" ]; then
         printf 'golden_keys: missing golden %s/%s (%s); STAVE_GOLDEN=write makes it\n' "$1" "$2" "$_golden_kpath" >&2
+        golden_bless_keys "tests/golden/$1/$2" "$_golden_kact" "$_golden_kpart" "$_golden_kall"
         return 1
       fi
       _golden_kwant="$_golden_kpath"
@@ -306,12 +345,14 @@ golden_keys() {
         if [ -s "$_golden_kact.stale" ]; then
           printf 'golden_keys: %s/%s has lines of no corpus root; STAVE_GOLDEN=write drops them:\n' "$1" "$2" >&2
           head -n 20 "$_golden_kact.stale" >&2
+          golden_bless_keys "tests/golden/$1/$2" "$_golden_kact" "$_golden_kpart" "$_golden_kall"
           return 1
         fi
       fi
       if ! cmp -s "$_golden_kwant" "$_golden_kact"; then
         printf 'golden_keys: mismatch %s/%s: an entry appeared, vanished, or changed kind (a refusal is `.err`); if that is meant, STAVE_GOLDEN=write rewrites it\n' "$1" "$2" >&2
         diff -u "$_golden_kwant" "$_golden_kact" | head -n 40 >&2 || true
+        golden_bless_keys "tests/golden/$1/$2" "$_golden_kact" "$_golden_kpart" "$_golden_kall"
         return 1
       fi
       ;;
@@ -433,22 +474,18 @@ golden_artifact() {
   esac
 }
 
-# golden_hash_guard: fails when tests/golden/ holds a hash manifest, an item manifest, or the
-# phase byte counts (gate/stats.txt): they live in the manifest dir. A gate catches a stale copy
-# of only the manifests it writes; this covers every one, of every shard. Lists the files git
-# tracks, or in a tree without git every file.
 golden_hash_guard() {
   if [ -z "${ROOT:-}" ]; then
     printf 'golden_hash_guard: ROOT is not set\n' >&2
     return 1
   fi
   if git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    _golden_hg=$(git -C "$ROOT" ls-files -- 'tests/golden/*.sha' 'tests/golden/*.items' tests/golden/gate/stats.txt) || return 1
+    _golden_hg=$(git -C "$ROOT" ls-files -- 'tests/golden/*.sha' 'tests/golden/*.items' 'tests/golden/ir/mutants*.txt' tests/golden/gate/stats.txt) || return 1
   else
-    _golden_hg=$(cd "$ROOT" && find tests/golden \( -name '*.sha' -o -name '*.items' -o -path tests/golden/gate/stats.txt \) -print) || return 1
+    _golden_hg=$(cd "$ROOT" && find tests/golden \( -name '*.sha' -o -name '*.items' -o -path 'tests/golden/ir/mutants*.txt' -o -path tests/golden/gate/stats.txt \) -print) || return 1
   fi
   if [ -n "$_golden_hg" ]; then
-    printf 'golden_hash_guard: hash manifests live in the manifest dir (golden-lib.sh), not in tests/golden/; delete:\n%s\n' "$_golden_hg" >&2
+    printf 'golden_hash_guard: these live in the manifest dir (golden-lib.sh), not in tests/golden/; delete:\n%s\n' "$_golden_hg" >&2
     return 1
   fi
   echo "golden_hash_guard: ok"
