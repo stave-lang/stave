@@ -1,0 +1,318 @@
+import layout;
+import vsplit;
+import ir.bytes;
+import ir.load;
+import ir.print;
+import ir.read;
+import ir.types;
+import std.debug;
+import std.io;
+import std.mem;
+import std.vec;
+
+const BASE_V2: u64 = 1u64;
+const BASE_V3: u64 = 5u64;
+const BASE_A64: u64 = 1u64 << 17;
+
+fn text(lines: &[&str]) -> vec.Vec<u8> {
+    let mut o = vec.Vec::<u8>.new();
+    for i in 0..lines.len() {
+        bytes.push_str(&mut o, lines[i]);
+        o.push(10);
+    }
+    return o;
+}
+
+fn load_ok(src: &[u8], tag: &str) -> read.Loaded {
+    let ld = load.load_no_audit(src);
+    if !ld.ok() {
+        let msg = ld.errs.render(mem.str_bytes(tag));
+        let _ = io.write_all(2, msg.as_slice());
+    }
+    debug.assert(ld.ok(), tag);
+    return ld;
+}
+
+fn check_split(lines: &[&str], baseline: u64, is_x86: bool) -> (read.Loaded, read.Loaded) {
+    let src = text(lines);
+    let orig = load_ok(src.as_slice(), "orig");
+    let opt = vsplit.legalize(&orig.m, baseline, is_x86);
+    debug.assert(opt.is_some(), "expected split");
+    let lm = opt.unwrap();
+    let printed = print.print(&lm);
+    let out = load_ok(printed.as_slice(), "split");
+    return (orig, out);
+}
+
+fn has_wide(ld: &read.Loaded, vmax: u32) -> bool {
+    for t in 0..ld.m.types.len() {
+        let ty = t as% u32;
+        let tag = ld.m.types.tag_of(ty);
+        if tag == types.TK_VECTOR {
+            let lane = ld.m.types.a_of(ty);
+            let n = ld.m.types.b_of(ty);
+            let ltag = ld.m.types.tag_of(lane);
+            let lb = if ltag == types.TK_INT then ld.m.types.int_bits(lane) else if ld.m.types.a_of(lane) == 2 then 64u32 else if ld.m.types.a_of(lane) == 1 then 32u32 else 16u32;
+            if (lb / 8) * n > vmax { return true; }
+        }
+        if tag == types.TK_MASK {
+            let w = ld.m.types.a_of(ty);
+            let n = ld.m.types.b_of(ty);
+            if (w / 8) * n > vmax { return true; }
+        }
+    }
+    return false;
+}
+
+test fn fast_path_returns_none() {
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" debug checked",
+        "type t0 int u 8",
+        "type t1 vec t0 16",
+        "fn @0 app.id(t1) -> t1 {",
+        "b0(%0: t1):",
+        "  ret %0",
+        "}",
+    ];
+    let orig = load_ok(text(&lines).as_slice(), "narrow_orig");
+    debug.assert(vsplit.legalize(&orig.m, BASE_V2, true).is_none(), "v2 16B stays unsplit");
+    debug.assert(vsplit.legalize(&orig.m, BASE_A64, false).is_none(), "a64 16B stays unsplit");
+    let lines32 = [
+        "stave.ir 4 \"x86_64-linux-v3\" debug checked",
+        "type t0 int u 8",
+        "type t1 vec t0 32",
+        "fn @0 app.id(t1) -> t1 {",
+        "b0(%0: t1):",
+        "  ret %0",
+        "}",
+    ];
+    let orig32 = load_ok(text(&lines32).as_slice(), "v3_32_orig");
+    debug.assert(vsplit.legalize(&orig32.m, BASE_V3, true).is_none(), "v3 32B stays unsplit");
+}
+
+test fn vmax_rules() {
+    debug.assert(vsplit.vmax_of(BASE_V2, true) == 16, "v2");
+    debug.assert(vsplit.vmax_of(3u64, true) == 16, "avx without avx2 stays 16");
+    debug.assert(vsplit.vmax_of(BASE_V3, true) == 32, "v3");
+    debug.assert(vsplit.vmax_of(0x7c5u64, true) == 64, "v4");
+    debug.assert(vsplit.vmax_of(BASE_A64, false) == 16, "neon");
+    debug.assert(vsplit.vmax_of(BASE_A64 | (1u64 << 21), false) == 16, "sve stays 16");
+}
+
+test fn split_vectors_and_masks_across_targets() {
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" debug checked",
+        "type t0 int u 8",
+        "type t1 float f32",
+        "type t2 int s 64",
+        "type t3 vec t0 32",
+        "type t4 vec t1 8",
+        "type t5 vec t1 16",
+        "type t6 vec t0 64",
+        "type t7 vec t2 8",
+        "type t8 mask 8 32",
+        "type t9 mask 32 16",
+        "fn @0 app.f(t3, t4, t5, t6, t7, t8, t9) -> t5 {",
+        "b0(%0: t3, %1: t4, %2: t5, %3: t6, %4: t7, %5: t8, %6: t9):",
+        "  %7 = vec.add.wrap t3 %0 %0",
+        "  %8 = vec.add t4 %1 %1",
+        "  %9 = vec.add t5 %2 %2",
+        "  %10 = vec.add.wrap t6 %3 %3",
+        "  %11 = vec.add.wrap t7 %4 %4",
+        "  %12 = mask.and t8 %5 %5",
+        "  %13 = mask.or t9 %6 %6",
+        "  ret %9",
+        "}",
+    ];
+    let (_, v2) = check_split(&lines, BASE_V2, true);
+    debug.assert(!has_wide(&v2, 16), "v2 has no >16B vector or mask");
+    let (_, a64) = check_split(&lines, BASE_A64, false);
+    debug.assert(!has_wide(&a64, 16), "a64 has no >16B vector or mask");
+
+    let lines_v3 = [
+        "stave.ir 4 \"x86_64-linux-v3\" debug checked",
+        "type t0 int u 8",
+        "type t1 float f32",
+        "type t2 int s 64",
+        "type t3 vec t1 16",
+        "type t4 vec t0 64",
+        "type t5 vec t2 8",
+        "type t6 mask 32 16",
+        "fn @0 app.f(t3, t4, t5, t6) -> t3 {",
+        "b0(%0: t3, %1: t4, %2: t5, %3: t6):",
+        "  %4 = vec.add t3 %0 %0",
+        "  %5 = vec.add.wrap t4 %1 %1",
+        "  %6 = vec.add.wrap t5 %2 %2",
+        "  %7 = mask.xor t6 %3 %3",
+        "  ret %4",
+        "}",
+    ];
+    let (_, v3) = check_split(&lines_v3, BASE_V3, true);
+    debug.assert(!has_wide(&v3, 32), "v3 has no >32B vector or mask");
+}
+
+test fn split_cross_lane_and_shape_ops() {
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" debug checked",
+        "type t0 int u 8",
+        "type t1 int u 32",
+        "type t2 int u 16",
+        "type t3 float f32",
+        "type t4 int s 32",
+        "type t5 vec t0 32",
+        "type t6 vec t0 64",
+        "type t7 vec t1 8",
+        "type t8 vec t3 8",
+        "type t9 vec t2 16",
+        "type t10 mask 8 32",
+        "type t11 mask 32 8",
+        "type t12 vec t0 16",
+        "type t13 tuple t12 t12",
+        "type t14 vec t4 8",
+        "type t15 mask 16 16",
+        "type t16 vec t1 16",
+        "decl d0 enum std.core.Option",
+        "type t17 adt d0 t14",
+        "type t18 adt d0 t8",
+        "type t19 slice t0",
+        "type t20 int u size",
+        "type t21 slice t3",
+        "type t22 slice t0 align 32",
+        "type t23 ref t19",
+        "type t24 ref mut t19",
+        "type t25 ref mut t21",
+        "type t26 ref t22",
+        "type t27 ref mut t22",
+        "shape t13 tuple t12 t12",
+        "shape t17 enum | t14 |",
+        "shape t18 enum | t8 |",
+        "fn @0 app.ops(t5, t6, t7, t8, t10, t11, t23, t26, t24, t25, t27, t20) -> t3 {",
+        "b0(%0: t5, %1: t6, %2: t7, %3: t8, %4: t10, %5: t11, %6: t23, %7: t26, %8: t24, %9: t25, %10: t27, %11: t20):",
+        "  %12 = vec.permute t8 %3 7 0 5 2 6 1 4 3",
+        "  %13 = vec.lookup t5 %0 %0",
+        "  %14 = vec.lookup t6 %1 %1",
+        "  %15 = vec.lookup16 t5 %0 %0",
+        "  %16 = vec.reduce_add t3 %3",
+        "  %17 = vec.reduce_add_ordered t3 %3 %16",
+        "  %18 = vec.reduce_add_wrap t0 %0",
+        "  %19 = vec.reduce_min t3 %3",
+        "  %20 = vec.reduce_max t3 %3",
+        "  %21 = vec.reduce_and t0 %0",
+        "  %22 = vec.reduce_or t0 %0",
+        "  %23 = vec.scan_add t8 %3",
+        "  %24 = vec.scan_add_wrap t5 %0",
+        "  %25 = mask.to_bits t1 %4",
+        "  %26 = mask.first_n t10 %11",
+        "  %27 = mask.rewiden t11 %4",
+        "  %28 = vec.extract t3 %3 5",
+        "  %29 = vec.split t13 %0",
+        "  %30 = get t12 %29 0",
+        "  %31 = get t12 %29 1",
+        "  %32 = vec.join t5 %30 %31",
+        "  %33 = vec.widen_lo t9 %0",
+        "  %34 = vec.widen_hi t9 %0",
+        "  %35 = vec.narrow_wrap t5 %33 %34",
+        "  %36 = vec.narrow_sat t5 %33 %34",
+        "  %37 = vec.compress t8 %3 %5",
+        "  %38 = vec.expand t8 %3 %5",
+        "  %39 = vec.cast.wrap t14 %2",
+        "  %40 = vec.cast.try t17 %3",
+        "  %41 = vec.load t5 %6 %11",
+        "  vec.store %8 %11 %41",
+        "  %42 = vec.load_aligned t5 %7 %11",
+        "  vec.store_aligned %10 %11 %42",
+        "  %43 = vec.load_masked t5 %6 %11 %4",
+        "  vec.store_masked %8 %11 %43 %4",
+        "  %44 = vec.gather t8 %9 %2",
+        "  vec.scatter %9 %2 %44",
+        "  ret %16",
+        "}",
+    ];
+    let (_, v2) = check_split(&lines, BASE_V2, true);
+    debug.assert(!has_wide(&v2, 16), "all cross-lane ops lowered to <=16B");
+}
+
+test fn split_permute_diff_part_lanes() {
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" debug checked",
+        "type t0 int u 8",
+        "type t1 vec t0 32",
+        "type t2 int u 32",
+        "type t3 vec t2 8",
+        "fn @0 app.p(t1) -> t1 {",
+        "b0(%0: t1):",
+        "  %1 = vec.permute t1 %0 31 30 29 28 27 26 25 24 23 22 21 20 19 18 17 16 15 14 13 12 11 10 9 8 7 6 5 4 3 2 1 0",
+        "  ret %1",
+        "}",
+    ];
+    let (_, v2) = check_split(&lines, BASE_V2, true);
+    debug.assert(!has_wide(&v2, 16), "permute lowered cleanly");
+}
+
+test fn split_checked_add_and_aggregates_preserve_layout() {
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" debug checked",
+        "decl d0 struct app.S",
+        "decl d1 enum app.E",
+        "decl d2 enum std.core.Option",
+        "type t0 int u 8",
+        "type t1 vec t0 32",
+        "type t2 adt d0",
+        "type t3 adt d1",
+        "type t4 adt d2 t1",
+        "type t5 tuple t0 t1",
+        "type t6 array t1 2",
+        "type t7 ref mut t2",
+        "type t8 int u 32",
+        "type t9 vec t8 8",
+        "type t10 adt d2 t9",
+        "shape t2 struct t0 t1",
+        "shape t3 enum | | t0 t1",
+        "shape t4 enum | t1 |",
+        "shape t5 tuple t0 t1",
+        "shape t10 enum | t9 |",
+        "fn @0 app.agg(t2, t3, t4, t5, t6, t9) -> t2 {",
+        "b0(%0: t2, %1: t3, %2: t4, %3: t5, %4: t6, %5: t9):",
+        "  %6 = vec.checked_add t10 %5 %5",
+        "  %7 = get t1 %0 1",
+        "  %8 = set t2 %0 1 %7",
+        "  ret %8",
+        "}",
+    ];
+    let (orig, v2) = check_split(&lines, BASE_V2, true);
+    debug.assert(!has_wide(&v2, 16), "aggregate types split");
+    let ol = layout.Layouts.compute(&orig.m);
+    let nl = layout.Layouts.compute(&v2.m);
+    debug.assert(ol.size_of(2).unwrap() == 64 && nl.size_of(2).unwrap() == 64, "struct S keeps size 64");
+    let oo = ol.field_offs(2).unwrap();
+    let no = nl.field_offs(2).unwrap();
+    debug.assert(oo[0] == 0 && oo[1] == 32, "orig offsets");
+    debug.assert(no[0] == 0 && no[no.len() - 1] == 32, "split struct keeps field offset 32");
+    debug.assert(ol.size_of(3).unwrap() == nl.size_of(3).unwrap(), "enum E keeps size");
+    debug.assert(ol.size_of(4).unwrap() == nl.size_of(4).unwrap(), "Option keeps size");
+    debug.assert(ol.size_of(5).unwrap() == nl.size_of(5).unwrap(), "tuple keeps size");
+    debug.assert(ol.size_of(6).unwrap() == nl.size_of(6).unwrap(), "array keeps size");
+}
+
+test fn split_mixed_needs_avx2_and_baseline_on_v2() {
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" debug checked",
+        "type t0 float f32",
+        "type t1 vec t0 8",
+        "type t2 vec t0 16",
+        "fn @0 app.callee_v2(t1, t2) -> t1 {",
+        "b0(%0: t1, %1: t2):",
+        "  %2 = vec.add t1 %0 %0",
+        "  ret %2",
+        "}",
+        "fn @1 app.caller_v3(t1, t2) -> t1 needs(avx2) {",
+        "b0(%0: t1, %1: t2):",
+        "  %2 = vec.add t1 %0 %0",
+        "  %3 = vec.add t2 %1 %1",
+        "  %4 = call t1 @0 %2 %3",
+        "  ret %4",
+        "}",
+    ];
+    let (_, v2) = check_split(&lines, BASE_V2, true);
+    debug.assert(!has_wide(&v2, 32), "v2 module with needs(avx2) has no >32B vector");
+}
