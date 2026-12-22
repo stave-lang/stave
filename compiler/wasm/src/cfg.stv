@@ -323,8 +323,7 @@ fn resolve_consumed_val(cx: &isel.Cx, i: usize, pos: usize, o: usize) -> u32 {
     }
     if op == tk.IR_T_ADDR_DOT_ELEM && pos == 1 {
         let res = m.ins_res.as_slice()[i];
-        let i32_res = (res != NONE && (res as usize) < cx.ptr_i32_local.len() && cx.ptr_i32_local.as_slice()[res as usize]) || is_static_elem_inlineable(cx, i);
-        if i32_res && (v as usize) < cx.ext32_src.len() && cx.ext32_src.as_slice()[v as usize] != NONE {
+        if res != NONE && (res as usize) < cx.ptr_i32_local.len() && cx.ptr_i32_local.as_slice()[res as usize] && (v as usize) < cx.ext32_src.len() && cx.ext32_src.as_slice()[v as usize] != NONE {
             return cx.ext32_src.as_slice()[v as usize];
         }
     }
@@ -367,6 +366,8 @@ fn resolve_consumed_val(cx: &isel.Cx, i: usize, pos: usize, o: usize) -> u32 {
 fn is_static_elem_inlineable(cx: &isel.Cx, i: usize) -> bool {
     let m = cx.m;
     if m.ins_op.as_slice()[i] != tk.IR_T_ADDR_DOT_ELEM || m.ins_opnd_n.as_slice()[i] != 2 { return false; }
+    let res = m.ins_res.as_slice()[i];
+    if res == NONE || (res as usize) >= cx.ptr_i32_local.len() || !cx.ptr_i32_local.as_slice()[res as usize] { return false; }
     let ol = m.ins_opnd_lo.as_slice()[i] as usize;
     let pt = cx.oty(ol);
     if pt == NONE { return false; }

@@ -2402,3 +2402,130 @@ test fn wasm_i32_static_slice_bounds_and_u64_mul_const() {
     debug.assert(has_bytes(b3, &[isel.OP_I64_CONST, 3, isel.OP_I64_SHL]), "u64 mul by 8 shifts left by 3");
     debug.assert(!has_bytes(b3, &[isel.OP_I64_DIV_U]), "u64 mul by const emits no i64.div_u");
 }
+
+test fn wasm_static_elem_escape_and_return() {
+    let lines = [
+        "type t0 int u 32",
+        "type t1 int u size",
+        "type t2 array t0 256",
+        "type t3 ptr const t2",
+        "type t4 ptr const t0",
+        "static 0 t2 app.TBL",
+        "fn @0 app.use_p(t4) -> t0 symbol \"use_p\" {",
+        "b0(%0: t4):",
+        "  %1 = load t0 %0",
+        "  ret %1",
+        "}",
+        "fn @1 app.take(t3) -> t0 symbol \"take\" {",
+        "b0(%0: t3):",
+        "  %1 = addr.elem t4 %0 0",
+        "  %2 = load t0 %1",
+        "  ret %2",
+        "}",
+        "fn @2 app.esc_arg(t0) -> t0 symbol \"esc_arg\" {",
+        "b0(%0: t0):",
+        "  %1 = intrinsic.static_addr t3 0",
+        "  %2 = and t0 %0 255",
+        "  %3 = cast t1 %2",
+        "  %4 = addr.elem t4 %1 %3",
+        "  %5 = call t0 @0 %4",
+        "  ret %5",
+        "}",
+        "fn @3 app.esc_base_two(t0) -> t0 symbol \"esc_base_two\" {",
+        "b0(%0: t0):",
+        "  %1 = intrinsic.static_addr t3 0",
+        "  %2 = call t0 @1 %1",
+        "  %3 = and t0 %0 255",
+        "  %4 = cast t1 %3",
+        "  %5 = addr.elem t4 %1 %4",
+        "  %6 = load t0 %5",
+        "  %7 = load t0 %5",
+        "  %8 = add.wrap t0 %6 %7",
+        "  %9 = add.wrap t0 %8 %2",
+        "  ret %9",
+        "}",
+        "fn @4 app.esc_ret(t0) -> t4 symbol \"esc_ret\" {",
+        "b0(%0: t0):",
+        "  %1 = intrinsic.static_addr t3 0",
+        "  %2 = and t0 %0 255",
+        "  %3 = cast t1 %2",
+        "  %4 = addr.elem t4 %1 %3",
+        "  ret %4",
+        "}",
+    ];
+    let w = emit_ir(&lines, false);
+    assert_valid_local_indices(w.as_slice());
+
+    let (b2s, b2e) = code_body_range(w.as_slice(), 2);
+    let b2 = &w.as_slice()[b2s..b2e];
+    debug.assert(has_bytes(b2, &[isel.OP_I64_ADD]), "escaping static elem arg uses 64-bit path");
+
+    let (b3s, b3e) = code_body_range(w.as_slice(), 3);
+    let b3 = &w.as_slice()[b3s..b3e];
+    debug.assert(has_bytes(b3, &[isel.OP_I64_ADD]), "escaping static base with multi-use elem uses 64-bit path");
+
+    let (b4s, b4e) = code_body_range(w.as_slice(), 4);
+    let b4 = &w.as_slice()[b4s..b4e];
+    debug.assert(has_bytes(b4, &[isel.OP_I64_ADD]), "returned static elem uses 64-bit path");
+}
+
+test fn wasm_loop_guard_u32_bounded() {
+    let lines = [
+        "type t0 int u 32",
+        "type t1 int u size",
+        "type t2 bool",
+        "type t3 array t0 256",
+        "type t4 ptr const t3",
+        "type t5 ptr const t0",
+        "type t6 slice t0",
+        "type t7 ref t6",
+        "static 0 t3 app.TBL",
+        "fn @0 app.loop_len(t7) -> t0 symbol \"loop_len\" {",
+        "b0(%0: t7):",
+        "  %1 = slice.len t1 %0",
+        "  %2 = intrinsic.static_addr t4 0",
+        "  br b1(0, 0)",
+        "b1(%3: t1, %4: t0):",
+        "  %5 = lt t2 %3 %1",
+        "  cbr %5 b2() b3()",
+        "b2():",
+        "  %6 = addr.elem t5 %2 %3",
+        "  %7 = load t0 %6",
+        "  %8 = add.wrap t0 %4 %7",
+        "  %9 = add.wrap t1 %3 1",
+        "  br b1(%9, %8)",
+        "b3():",
+        "  ret %4",
+        "}",
+        "fn @1 app.loop_subsat(t7) -> t0 symbol \"loop_subsat\" {",
+        "b0(%0: t7):",
+        "  %1 = slice.len t1 %0",
+        "  %2 = sub.sat t1 %1 4",
+        "  %3 = intrinsic.static_addr t4 0",
+        "  br b1(0, 0)",
+        "b1(%4: t1, %5: t0):",
+        "  %6 = lt t2 %4 %2",
+        "  cbr %6 b2() b3()",
+        "b2():",
+        "  %7 = addr.elem t5 %3 %4",
+        "  %8 = load t0 %7",
+        "  %9 = add.wrap t0 %5 %8",
+        "  %10 = add.wrap t1 %4 4",
+        "  br b1(%10, %9)",
+        "b3():",
+        "  ret %5",
+        "}",
+    ];
+    let w = emit_ir(&lines, false);
+    assert_valid_local_indices(w.as_slice());
+
+    let (b0s, b0e) = code_body_range(w.as_slice(), 0);
+    let b0 = &w.as_slice()[b0s..b0e];
+    debug.assert(has_bytes(b0, &[isel.OP_I32_CONST, 2, isel.OP_I32_SHL, isel.OP_I32_LOAD, 2]), "slice.len loop guard narrows static elem lookup");
+    debug.assert(!has_bytes(b0, &[isel.OP_I64_MUL]), "slice.len loop guard emits no i64.mul");
+
+    let (b1s, b1e) = code_body_range(w.as_slice(), 1);
+    let b1 = &w.as_slice()[b1s..b1e];
+    debug.assert(has_bytes(b1, &[isel.OP_I32_CONST, 2, isel.OP_I32_SHL, isel.OP_I32_LOAD, 2]), "sub.sat loop guard narrows static elem lookup");
+    debug.assert(!has_bytes(b1, &[isel.OP_I64_MUL]), "sub.sat loop guard emits no i64.mul");
+}
