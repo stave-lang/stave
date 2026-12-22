@@ -1134,6 +1134,62 @@ fn emit_widen(g: &mut cg.Cg, hi: bool, i: u32) -> Result<(), cg.Fault> {
     return set_v(g, v, rd);
 }
 
+fn emit_mul_wide(g: &mut cg.Cg, hi: bool, i: u32) -> Result<(), cg.Fault> {
+    let args = g.args(i);
+    if args.n != 2u32 { return Result.Err(cg.bad("missing operand")); }
+    let v = g.ins_res(i);
+    let a0 = g.arg(args, 0u32)?;
+    let a1 = g.arg(args, 1u32)?;
+    let (a, vt) = use_v(g, a0)?;
+    let (c, _) = use_v(g, a1)?;
+    let rd = g.tmp_f()?;
+    let sign = sign_of(vt.signed());
+    if hi && vt.size == 16 {
+        cg.ck(g.a.vmull(sign, arr_of(vt), rd, a, c))?;
+    } else if hi {
+        let ta = g.tmp_f()?;
+        let tc = g.tmp_f()?;
+        high_half(g, ta, a, vt.size as u32)?;
+        high_half(g, tc, c, vt.size as u32)?;
+        cg.ck(g.a.vmull(sign, half_arr(vt.lane), rd, ta, tc))?;
+    } else {
+        cg.ck(g.a.vmull(sign, half_arr(vt.lane), rd, a, c))?;
+    }
+    return set_v(g, v, rd);
+}
+
+fn emit_add_pairs(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
+    let args = g.args(i);
+    if args.n != 1u32 { return Result.Err(cg.bad("missing operand")); }
+    let v = g.ins_res(i);
+    let a0 = g.arg(args, 0u32)?;
+    let (a, vt) = use_v(g, a0)?;
+    let rd = g.dst_vec(v)?;
+    let src = if vt.size == 16 then full_arr(vt.lane) else half_arr(vt.lane);
+    cg.ck(g.a.vaddlp(sign_of(vt.signed()), src, rd, a))?;
+    return set_v(g, v, rd);
+}
+
+fn emit_dot_pairs_wrap(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
+    let args = g.args(i);
+    if args.n != 2u32 { return Result.Err(cg.bad("missing operand")); }
+    let v = g.ins_res(i);
+    let a0 = g.arg(args, 0u32)?;
+    let a1 = g.arg(args, 1u32)?;
+    let (a, vt) = use_v(g, a0)?;
+    let (c, _) = use_v(g, a1)?;
+    let lo = g.tmp_f()?;
+    cg.ck(g.a.vmull(enc.Sign.Signed, enc.Arr.H4, lo, a, c))?;
+    if vt.size == 16 {
+        let hi = g.tmp_f()?;
+        cg.ck(g.a.vmull(enc.Sign.Signed, enc.Arr.H8, hi, a, c))?;
+        cg.ck(g.a.vbin(enc.VBin.Addp, enc.Arr.S4, lo, lo, hi))?;
+    } else {
+        cg.ck(g.a.vbin(enc.VBin.Addp, enc.Arr.S4, lo, lo, lo))?;
+    }
+    return set_v(g, v, lo);
+}
+
 fn emit_narrow(g: &mut cg.Cg, sat: bool, i: u32) -> Result<(), cg.Fault> {
     let args = g.args(i);
     if args.n != 2u32 { return Result.Err(cg.bad("missing operand")); }
@@ -1849,6 +1905,15 @@ pub fn emit_op(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     if op == tk.IR_T_VEC_DOT_JOIN { return emit_join(g, i); }
     if op == tk.IR_T_VEC_DOT_WIDEN_LO || op == tk.IR_T_VEC_DOT_WIDEN_HI {
         return emit_widen(g, op == tk.IR_T_VEC_DOT_WIDEN_HI, i);
+    }
+    if op == tk.IR_T_VEC_DOT_MUL_WIDE_LO || op == tk.IR_T_VEC_DOT_MUL_WIDE_HI {
+        return emit_mul_wide(g, op == tk.IR_T_VEC_DOT_MUL_WIDE_HI, i);
+    }
+    if op == tk.IR_T_VEC_DOT_ADD_PAIRS {
+        return emit_add_pairs(g, i);
+    }
+    if op == tk.IR_T_VEC_DOT_DOT_PAIRS_WRAP {
+        return emit_dot_pairs_wrap(g, i);
     }
     if op == tk.IR_T_VEC_DOT_NARROW_WRAP || op == tk.IR_T_VEC_DOT_NARROW_SAT {
         return emit_narrow(g, op == tk.IR_T_VEC_DOT_NARROW_SAT, i);

@@ -219,12 +219,14 @@ pub enum VBin {
     Fnmsub231pd,
     Fnmsub231ss,
     Fnmsub231sd,
+    Pmaddwd,
+    Pmaddubsw,
 }
 
 impl Copy for VBin {}
 
 // Every variant, in declaration order.
-pub const V_BIN_ALL: [VBin; 156] = [
+pub const V_BIN_ALL: [VBin; 158] = [
     VBin.Addps,
     VBin.Addpd,
     VBin.Subps,
@@ -381,6 +383,8 @@ pub const V_BIN_ALL: [VBin; 156] = [
     VBin.Fnmsub231pd,
     VBin.Fnmsub231ss,
     VBin.Fnmsub231sd,
+    VBin.Pmaddwd,
+    VBin.Pmaddubsw,
 ];
 
 impl VBin {
@@ -436,6 +440,8 @@ impl VBin {
             VBin.Pmuldq => desc(asm.Pp.P66, asm.Map.M0F38, 0x28, 0),
             VBin.Pmulhw => desc(asm.Pp.P66, asm.Map.M0F, 0xe5, 0),
             VBin.Pmulhuw => desc(asm.Pp.P66, asm.Map.M0F, 0xe4, 0),
+            VBin.Pmaddwd => desc(asm.Pp.P66, asm.Map.M0F, 0xf5, 0),
+            VBin.Pmaddubsw => desc(asm.Pp.P66, asm.Map.M0F38, 0x04, 0),
             VBin.Pminsb => desc(asm.Pp.P66, asm.Map.M0F38, 0x38, 0),
             VBin.Pminsw => desc(asm.Pp.P66, asm.Map.M0F, 0xea, 0),
             VBin.Pminsd => desc(asm.Pp.P66, asm.Map.M0F38, 0x39, 0),

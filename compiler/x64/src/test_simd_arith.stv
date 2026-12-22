@@ -512,6 +512,55 @@ test fn clmul_lookup16_extract_encodings() {
     check_code_seq(c4.code.code.as_slice(), &pextrq_hi, true, "extract of lane 1 of u64x2 is pextrq");
 }
 
+test fn widening_pair_ops_encodings() {
+    let lines = [
+        "type t0 int s 8",
+        "type t1 int u 8",
+        "type t2 int s 16",
+        "type t3 int u 16",
+        "type t4 int s 32",
+        "type t5 vec t0 16",
+        "type t6 vec t1 16",
+        "type t7 vec t2 8",
+        "type t8 vec t3 8",
+        "type t9 vec t4 4",
+        "main @0",
+        "fn @0 t.main() -> t4 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @1 t.mul_wide(t6, t6) -> t8 {",
+        "b0(%0: t6, %1: t6):",
+        "  %2 = vec.mul_wide_lo t8 %0 %1",
+        "  %3 = vec.mul_wide_hi t8 %0 %1",
+        "  %4 = vec.add.wrap t8 %2 %3",
+        "  ret %4",
+        "}",
+        "fn @2 t.add_pairs_b(t5) -> t7 {",
+        "b0(%0: t5):",
+        "  %1 = vec.add_pairs t7 %0",
+        "  ret %1",
+        "}",
+        "fn @3 t.dot_pairs(t7, t7) -> t9 {",
+        "b0(%0: t7, %1: t7):",
+        "  %2 = vec.dot_pairs_wrap t9 %0 %1",
+        "  ret %2",
+        "}",
+    ];
+    let ld = load_module(true, &lines);
+    let c1 = build_fn(&ld.m, 1);
+    let pmovzxbw: [u8; 3] = [0x0fu8, 0x38u8, 0x30u8];
+    let pmullw: [u8; 2] = [0x0fu8, 0xd5u8];
+    check_code_seq(c1.code.code.as_slice(), &pmovzxbw, true, "u8x16 mul_wide uses pmovzxbw");
+    check_code_seq(c1.code.code.as_slice(), &pmullw, true, "u8x16 mul_wide uses pmullw");
+    let c2 = build_fn(&ld.m, 2);
+    let pmaddubsw: [u8; 3] = [0x0fu8, 0x38u8, 0x04u8];
+    check_code_seq(c2.code.code.as_slice(), &pmaddubsw, true, "i8x16 add_pairs uses pmaddubsw");
+    let c3 = build_fn(&ld.m, 3);
+    let pmaddwd: [u8; 2] = [0x0fu8, 0xf5u8];
+    check_code_seq(c3.code.code.as_slice(), &pmaddwd, true, "i16x8 dot_pairs_wrap uses pmaddwd");
+}
+
 // Whether code holds `66 [REX] 0F op /r`; `same`: with ModRM naming one register as both operands.
 fn has_sse_op(code: &[u8], op: u8, same: bool) -> bool {
     for i in 0..code.len() {
