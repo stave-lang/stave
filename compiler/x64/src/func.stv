@@ -19,6 +19,7 @@ import regs;
 import be.blocks;
 import be.inplace;
 import be.regalloc;
+import ir.arith;
 import ir.generated.ir_text_terminals as tk;
 import ir.model;
 import ir.types;
@@ -1121,6 +1122,10 @@ impl cg.Cg {
                                 self.kmov_kg(k, g)?;
                                 self.bind_entry_k(p, k)?;
                             }
+                            abi.VCls.G.{ bytes, signed } => {
+                                if bytes < 8 && self.c_entry() { self.norm(g, arith.IntTy.new(bytes * 8, signed))?; }
+                                self.bind(p, cg.R.G(g))?;
+                            }
                             _ => { self.bind(p, cg.R.G(g))?; }
                         }
                     }
@@ -1195,6 +1200,7 @@ impl cg.Cg {
                     let src = asm.Mem.base(asm.RAX, stack_arg_disp(off)?);
                     if size < 16 {
                         self.copy_mem(d, cg.MSrc.Mem(src), size)?;
+                        self.c_entry_mem(c, d)?;
                     } else {
                         // 16-byte steps: a `vzeroupper` after 32-byte ones would clear the upper
                         // parts of the vector params still in their registers
@@ -1205,9 +1211,32 @@ impl cg.Cg {
                 self.home_off[pi] = stack_arg_disp(off)?;
                 self.has_home[pi] = true;
                 self.in_home[pi] = true;
+                self.c_entry_mem(c, asm.Mem.base(asm.RBP, self.home_off[pi]))?;
                 return Result.Ok(based);
             }
         }
+    }
+
+    // The fn is an `extern "C"` export, entered from C: the System V psABI leaves the bits of a
+    // narrow int argument above its width unspecified (above bit 7 for a `bool`), so its entry
+    // extends each such param to the 64 bits the Stave convention passes.
+    fn c_entry(&self) -> bool {
+        return (self.m.fn_flags.as_slice()[self.f as usize] & model.F_SYMBOL) != 0;
+    }
+
+    // The stack param of class c at m, when it is a narrow int of a `c_entry` fn, rewritten
+    // extended.
+    fn c_entry_mem(&mut self, c: abi.VCls, m: asm.Mem) -> Result<(), cg.Fault> {
+        match c {
+            abi.VCls.G.{ bytes, signed } => {
+                if bytes < 8 && self.c_entry() {
+                    self.sized_load(cg.S0, m, bytes, signed)?;
+                    return cg.ck(self.a.mov_mr(asm.Size.Q, m, cg.S0));
+                }
+            }
+            _ => {}
+        }
+        return Result.Ok(());
     }
 
     // ---- branches
