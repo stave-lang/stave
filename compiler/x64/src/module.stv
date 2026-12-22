@@ -20,6 +20,7 @@ import stubs;
 import be.libstack;
 import be.link;
 import be.stack as be_stack;
+import be.vsplit;
 import ir.bytes;
 import ir.canon;
 import ir.generated.ir_text_terminals as tk;
@@ -194,8 +195,13 @@ pub fn emit_lib(m: &model.Module, lib: cg.Lib, release: bool, baseline: u64, che
     return emit_as(m, lib, release, baseline, check_slots, img, MIN_PAR_FNS, PAR_CHUNK);
 }
 
-fn emit_as(m: &model.Module, lib: cg.Lib, release: bool, baseline: u64, reserve_slots: &[u32], img: &mut image.Image, min_par: usize, chunk: usize) -> Result<Emitted, cg.Fault> {
+fn emit_as(orig: &model.Module, lib: cg.Lib, release: bool, baseline: u64, reserve_slots: &[u32], img: &mut image.Image, min_par: usize, chunk: usize) -> Result<Emitted, cg.Fault> {
     if img.machine != image.M_X86_64 { return Result.Err(cg.unsup("image machine is not x86-64")); }
+    let split_opt = vsplit.legalize(orig, baseline, true);
+    let m = match &split_opt {
+        Option.Some(x) => x,
+        Option.None => orig,
+    };
     let nf = m.fns();
     // fns with bodies, in text order
     let order = link.text_order(m);

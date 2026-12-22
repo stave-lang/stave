@@ -9,6 +9,7 @@ import profile;
 import stubs;
 import be.layout;
 import be.link;
+import be.vsplit;
 import ir.bytes;
 import ir.known;
 import ir.model;
@@ -91,10 +92,15 @@ fn sym_of(syms: &[u32], f: u32) -> u32 {
 }
 
 // Emits `m`'s AArch64 image sections, stubs, tables, and function bodies into `img`.
-pub fn emit(m: &model.Module, release: bool, baseline: u64, reserve_slots: &[u32], img: &mut image.Image) -> Result<Emitted, cg.Fault> {
+pub fn emit(orig: &model.Module, release: bool, baseline: u64, reserve_slots: &[u32], img: &mut image.Image) -> Result<Emitted, cg.Fault> {
     if img.machine != image.M_AARCH64 {
         return Result.Err(cg.unsup("image machine is not aarch64"));
     }
+    let split_opt = vsplit.legalize(orig, baseline, false);
+    let m = match &split_opt {
+        Option.Some(x) => x,
+        Option.None => orig,
+    };
     let order = link.text_order(m);
     let nf = m.fns();
     for idx in 0..order.len() {
