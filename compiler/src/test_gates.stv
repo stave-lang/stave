@@ -55,7 +55,7 @@ test fn written_types_by_target_width() {
     let (nw, mw) = gate_messages(WRITTEN_OVER_512, "x86_64-linux");
     let mws = mw.as_slice();
     debug.assert(nw == 7, "field, alias, param, return, annotation, path head, built-in result");
-    debug.assert(test_kit.has(mws, "`f32x32` is 1024 bits wide, the target's vector registers have 512\n"), "a field");
+    debug.assert(test_kit.has(mws, "`f32x32` is 1024 bits wide, the target allows at most 512\n"), "a field");
     debug.assert(test_kit.has(mws, "`i64x16` is 1024 bits wide"), "an alias target");
     debug.assert(test_kit.has(mws, "`mask64x16` is 1024 bits wide"), "a return type and a built-in's result");
     debug.assert(!test_kit.has(mws, "f32x8") && !test_kit.has(mws, "mask8x16") && !test_kit.has(mws, "mask16x16"), "up to 512 bits fit");
@@ -76,7 +76,7 @@ test fn signatures_with_features() {
     debug.assert(test_kit.has(ms, "`f64x4` in this signature needs `avx2`"), "a fn type in a signature has its own features");
     debug.assert(test_kit.has(ms, "`f32x8` in this signature needs `avx2`"), "`fma` gives no 256-bit vectors");
     debug.assert(test_kit.has(ms, "`i32x8` in this signature needs `avx2`"), "a fn type and a closure in a body with features");
-    debug.assert(test_kit.has(ms, "`f32x32` is 1024 bits wide, the target's vector registers have 512\n"), "no feature is that wide: E0702");
+    debug.assert(test_kit.has(ms, "`f32x32` is 1024 bits wide, the target allows at most 512\n"), "no feature is that wide: E0702");
     debug.assert(!test_kit.has(ms, "u8x32") && !test_kit.has(ms, "f64x8"), "a fn with `needs` holds its features' widths");
     debug.assert(n == 7, "param of narrow, fn type and closure of narrow, closure of wide, fn type of wide, only_f, huge");
 }
