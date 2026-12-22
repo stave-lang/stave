@@ -56,6 +56,7 @@ pub const CASE_WHILE: u8 = 5;
 pub const CASE_UNIT: u8 = 6;
 pub const CASE_RET: u8 = 7;
 pub const CASE_DYN: u8 = 8;
+pub const CASE_RESERVED: u8 = 9;
 
 const W: usize = tbl.NTERM;
 const W_U32: u32 = tbl.NTERM as% u32;
@@ -470,6 +471,7 @@ pub struct Tables {
     named: vec.Vec<bool>,
     pass: vec.Vec<bool>,
     nullable: vec.Vec<bool>,
+    is_kw: vec.Vec<bool>,
     cast_seed: vec.Vec<u32>,
     split_first: vec.Vec<u32>,
     split_rest: vec.Vec<u32>,
@@ -558,6 +560,35 @@ fn copy_bools(xs: &[bool]) -> vec.Vec<bool> {
     return v;
 }
 
+fn build_is_kw() -> vec.Vec<bool> {
+    let cls = copy_bools(&tbl.TERM_IS_CLASS);
+    let mut text = vec.Vec::<u8>.new();
+    text.extend_from_slice(&tbl.TERM_TEXT);
+    let mut toff = vec.Vec::<u32>.new();
+    toff.extend_from_slice(&tbl.TERM_TEXT_OFF);
+    let mut out = vec.Vec::<bool>.with_capacity(W);
+    let ts = text.as_slice();
+    let os = toff.as_slice();
+    let cs = cls.as_slice();
+    for t in 0..W {
+        let mut kw = !cs[t];
+        let a = os[t] as usize;
+        let b = os[t + 1] as usize;
+        if b <= a { kw = false; }
+        if kw {
+            for i in a..b {
+                let c = ts[i];
+                if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) {
+                    kw = false;
+                    break;
+                }
+            }
+        }
+        out.push(kw);
+    }
+    return out;
+}
+
 pub fn tables() -> Tables {
     let nnt = tbl.NNT;
     let nprod = tbl.NPROD;
@@ -642,6 +673,7 @@ pub fn tables() -> Tables {
         named: copy_bools(&tbl.NT_NAMED),
         pass: copy_bools(&tbl.NT_PASS),
         nullable: nullable,
+        is_kw: build_is_kw(),
         cast_seed: cast_seed,
         split_first: split_first,
         split_rest: split_rest,
@@ -1686,6 +1718,17 @@ fn in_header(ks: &TokSlice, lo: i64, li: i64) -> bool {
     return true;
 }
 
+fn is_keyword(t: &Tables, k: u16) -> bool {
+    return (k as usize) < t.is_kw.len() && t.is_kw.as_slice()[k as usize];
+}
+
+fn expects_ident(t: &Tables, sym: u32) -> bool {
+    if sym & NT_BIT == 0 { return (sym as% u16) == (tbl.T_IDENT as u16); }
+    let nt = (sym & ~NT_BIT) as usize;
+    if nt >= tbl.NNT { return false; }
+    return t.table.as_slice()[nt * W + (tbl.T_IDENT as usize)] >= 0;
+}
+
 fn classify_syntax_fail(t: &Tables, src: &[u8], ks: &TokSlice, starts: &[u32], ends: &[u32], f_tok_lo: usize, f_tok_hi: usize, lo: i64, hi: i64, item: u32, f: Fail) -> SynDiag {
     let sym = f.top & SYM_MASK;
     let is_term = sym & NT_BIT == 0;
@@ -1784,6 +1827,10 @@ fn classify_syntax_fail(t: &Tables, src: &[u8], ks: &TokSlice, starts: &[u32], e
                 code = 28;
                 case_id = CASE_DYN;
                 at = li - 1;
+                matched = true;
+            }
+            if !matched && li < hi && is_keyword(t, la) && expects_ident(t, sym) {
+                case_id = CASE_RESERVED;
             }
         }
     }
