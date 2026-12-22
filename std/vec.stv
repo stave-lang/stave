@@ -160,9 +160,9 @@ impl<T: view> Vec<T> {
         if self.try_grow(extra).is_err() { oom(); }
     }
 
-    // try_reserve, where a block of a small class takes the whole class: the allocator hands out
-    // the class size anyway, and cap * size stays in the same class, so try_realloc and free find
-    // the block as before.
+    // The amortized growth of the pushing methods: at least double the capacity, and a block of a
+    // small class takes the whole class: the allocator hands out the class size anyway, and
+    // cap * size stays in the same class, so try_realloc and free find the block as before.
     fn try_grow(&mut self, extra: usize) -> Result<(), AllocError> {
         if extra > USIZE_MAX -% self.len { return Result.Err(alloc_error()); }
         let need = self.len +% extra;
@@ -174,13 +174,15 @@ impl<T: view> Vec<T> {
         return unsafe("c >= need > cap >= len") self.try_grow_to(c);
     }
 
+    // Capacity exactly len + extra when that is more than the current one; `with_capacity` and
+    // `try_with_capacity` rely on it. The growth of the pushing methods is `try_grow`: a
+    // `try_reserve(1)` before each push reallocates every time, a bare `try_push`,
+    // `try_extend_from_slice` or `try_resize` grows by at least a doubling.
     pub fn try_reserve(&mut self, extra: usize) -> Result<(), AllocError> {
         if extra > USIZE_MAX -% self.len { return Result.Err(alloc_error()); }
         let need = self.len +% extra;
         if need <= self.cap { return Result.Ok(()); }
-        let mut c = if self.cap < 4 then 4 else self.cap *| 2;
-        if c < need { c = need; }
-        return unsafe("c >= need > cap >= len") self.try_grow_to(c);
+        return unsafe("need > cap >= len") self.try_grow_to(need);
     }
 
     unsafe("new_cap >= len") fn try_grow_to(&mut self, new_cap: usize) -> Result<(), AllocError> {
@@ -204,7 +206,7 @@ impl<T: view> Vec<T> {
 
     // On failure x comes back in the `Err`, so nothing is dropped behind the caller's back.
     pub fn try_push(&mut self from x, x: T) -> Result<(), T> from x {
-        if self.len == self.cap && self.try_reserve(1).is_err() { return Result.Err(x); }
+        if self.len == self.cap && self.try_grow(1).is_err() { return Result.Err(x); }
         let slot = unsafe("len < cap: slot len lies in the buffer") mem.offset_mut(self.ptr, self.len);
         unsafe("len < cap: slot is inside the buffer and uninitialized") { slot.write(x); }
         self.len = self.len +% 1;
@@ -354,7 +356,7 @@ impl<T: Copy + view> Vec<T> {
     }
 
     pub fn try_extend_from_slice(&mut self from copy xs, xs: &[T]) -> Result<(), AllocError> {
-        self.try_reserve(xs.len())?;
+        self.try_grow(xs.len())?;
         let n = xs.len();
         let d = unsafe("len <= cap: one past the elements is in the buffer or at its end") mem.offset_mut(self.ptr, self.len) as *mut u8;
         let s = mem.slice_ptr(xs) as *const u8;
@@ -392,7 +394,7 @@ impl<T: Copy + view> Vec<T> {
             return Result.Ok(());
         }
         let extra = n - self.len;
-        self.try_reserve(extra)?;
+        self.try_grow(extra)?;
         let p = unsafe("len <= cap: one past the elements is in the buffer or at its end") mem.offset_mut(self.ptr, self.len);
         unsafe("len + extra <= cap: the extra slots after len are inside the buffer, uninitialized, and reached only through self") { fill_slots(p, extra, val); }
         self.len = n;

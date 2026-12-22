@@ -15,6 +15,7 @@ import ir.bytes;
 import ir.model;
 import ir.umap;
 import ir.vtypes;
+import std.cell;
 import std.mem;
 import std.vec;
 import prims.col;
@@ -371,6 +372,14 @@ pub view struct Cg {
     pub has_reserve: bool,
     pub reserve_off: i64,
     pub reserve_below: u64,
+    // The row of the instruction being emitted.
+    pub row: u32,
+    // Values without a home that the cache had to store (`need_home`, once each, marked in
+    // `spilled`), and whether a home was read that the layout does not have and no such store
+    // wrote (`home_miss`). Either way the emitted code is wrong and the fn is laid out again.
+    pub need_home: vec.Vec<u32>,
+    pub spilled: vec.Vec<bool>,
+    pub home_miss: cell.Cell<bool>,
 }
 
 fn bad_v_use(v: u32, k: analysis.Vk, msg_tail: &str) -> Fault {
@@ -440,6 +449,10 @@ impl Cg {
             has_reserve: false,
             reserve_off: 0,
             reserve_below: 0,
+            row: NONE,
+            need_home: vec.Vec::<u32>.new(),
+            spilled: col.filled(nv, false),
+            home_miss: cell.Cell::<bool>.new(false),
         };
     }
 
@@ -508,9 +521,17 @@ impl Cg {
     }
 
     pub fn home(&self, v: u32) -> i64 {
+        let i = v as usize;
+        if !self.has_home(v) && !(i < self.spilled.len() && self.spilled.as_slice()[i]) { self.home_miss.set(true); }
         let hs = self.an.home.as_slice();
-        if (v as usize) < hs.len() { return hs[v as usize] as i64; }
+        if i < hs.len() { return hs[i] as i64; }
         return 0;
+    }
+
+    // False only for a value the layout gave no frame location.
+    pub fn has_home(&self, v: u32) -> bool {
+        let hd = self.an.homed.as_slice();
+        return (v as usize) >= hd.len() || hd[v as usize];
     }
 
     pub fn vkind(&self, v: u32) -> analysis.Vk {
@@ -828,6 +849,14 @@ impl Cg {
     }
 
     fn store_home(&mut self, v: u32, r: u8, fp: bool) -> Result<(), Fault> {
+        if !self.has_home(v) {
+            let i = v as usize;
+            if i < self.spilled.len() && !self.spilled.as_slice()[i] {
+                self.spilled.as_mut_slice()[i] = true;
+                self.need_home.push(v);
+            }
+            return Result.Ok(());
+        }
         let off = self.home(v);
         if fp {
             let vs = match self.vkind(v) {
@@ -1243,6 +1272,41 @@ impl Cg {
         self.fpin = 0;
         self.gtmp = 0;
         self.ftmp = 0;
+    }
+
+    // Stores the dirty cached values read after the instruction at `row`, later in the block or
+    // past it, and keeps every value cached: the caller reads its operands from the cache, then
+    // forgets it. A value is dirty only in the block that defines it.
+    pub fn flush_live_after(&mut self, row: u32) -> Result<(), Fault> {
+        let mut m = self.gdirty & self.gocc;
+        while m != 0 {
+            let r = m.ctz() as% u8;
+            m = m & (m - 1);
+            let v = self.gval[r as usize];
+            if self.live_after(v, row) {
+                self.store_home(v, r, false)?;
+                self.gdirty = self.gdirty & ~(1u32 << (r as u32));
+            }
+        }
+        let mut mf = self.fdirty & self.focc;
+        while mf != 0 {
+            let r = mf.ctz() as% u8;
+            mf = mf & (mf - 1);
+            let v = self.fval[r as usize];
+            if self.live_after(v, row) {
+                self.store_home(v, r, true)?;
+                self.fdirty = self.fdirty & ~(1u32 << (r as u32));
+            }
+        }
+        return Result.Ok(());
+    }
+
+    fn live_after(&self, v: u32, row: u32) -> bool {
+        let i = v as usize;
+        if i >= self.an.end.len() || i >= self.an.last_at.len() { return true; }
+        if self.an.end.as_slice()[i] > self.cur { return true; }
+        let u = self.an.last_at.as_slice()[i];
+        return u != NONE && u > row;
     }
 
     pub fn flush_live_out(&mut self) -> Result<(), Fault> {

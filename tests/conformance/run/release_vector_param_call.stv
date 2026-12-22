@@ -1,0 +1,61 @@
+//~ ARGS --release
+//~ STDOUT release_vector_param_call.stdout
+//~ EXIT 0
+// A vector loop param whose next value is computed before a call keeps all its lanes across the
+// call, while the callee keeps a vector loop param of its own in a register. An AArch64 call
+// keeps only the low 64 bits of v8..v15, so a 128-bit value live across it is in memory there.
+// The argument count keeps the loop counts and the callee's depth unknown to the compiler.
+import std.io;
+import std.env;
+
+rec fn vscr(n: u64, d: u32) -> u64 {
+    if d > 0 { return vscr(n, d - 1); }
+    let mut w = u64x2.splat(n);
+    let mut i: u64 = 0;
+    while i < 3 {
+        w = w *% u64x2.splat(5) +% u64x2.splat(i);
+        i = i + 1;
+    }
+    if w.extract::<1>() == 12345 { return 0; }
+    return n -% 1;
+}
+
+fn vc(n0: u64, d: u32) -> u64 {
+    let mut v = u64x2.splat(3);
+    let mut n = n0;
+    while n != 0 {
+        v = v +% v;
+        n = vscr(n, d);
+    }
+    return v.reduce_add_wrap();
+}
+
+fn fc(n0: u64, d: u32) -> f64 {
+    let mut v = f64x2.splat(1.5);
+    let mut n = n0;
+    while n != 0 {
+        v = v * f64x2.splat(1.25);
+        n = vscr(n, d);
+    }
+    return v.reduce_add();
+}
+
+fn ic(n0: u64, d: u32) -> u32 {
+    let mut v = u32x4.splat(7);
+    let mut n = n0;
+    while n != 0 {
+        v = v *% u32x4.splat(3);
+        n = vscr(n, d);
+    }
+    return v.reduce_add_wrap();
+}
+
+fn main() -> i32 {
+    let k = env.count() as u64;
+    let d = (env.count() as% u32) - 1;
+    let a = vc(10 +% k, d);
+    let b = fc(10 +% k, d);
+    let c = ic(10 +% k, d);
+    io.print(f"vc {a} fc {b} ic {c}\n");
+    return 0;
+}

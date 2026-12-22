@@ -17,7 +17,16 @@ import std.mem;
 import std.vec;
 
 fn load_ir(lines: &[&str]) -> model.Module {
+    return load_ir_after("", lines);
+}
+
+// `lines` after the line `hdr` (none when empty).
+fn load_ir_after(hdr: &str, lines: &[&str]) -> model.Module {
     let mut src = vec.Vec::<u8>.new();
+    if mem.str_bytes(hdr).len() > 0 {
+        bytes.push_str(&mut src, hdr);
+        src.push(10u8);
+    }
     for i in 0..lines.len() {
         bytes.push_str(&mut src, lines[i]);
         src.push(10u8);
@@ -174,6 +183,7 @@ test fn frame_slots_in_place_reuse_and_ccall_vtmp_x8() {
         "  %18 = add.wrap t0 %12 %17",
         "  %19 = load t3 %3",
         "  call () @0 %19",
+        "  %20 = add.wrap t0 %17 %18",
         "  store () %4 %14",
         "  ret %6",
         "}",
@@ -214,7 +224,8 @@ test fn frame_slots_in_place_reuse_and_ccall_vtmp_x8() {
     let ip_raw = inplace.in_place_loads(&m, 1);
     debug.assert(ip_raw.as_slice()[11] == 5, "be.inplace proposes mask-holding load %11 from slot %5");
     debug.assert(!an.in_place.as_slice()[11] && an.home.as_slice()[11] != an.home.as_slice()[5], "mask-holding load must not share slot home");
-    // Dead 8B scalars (%0, %2, %7, %8) end in b0, so b1's 8B homes (%17, %18) recycle from free8.
+    // Dead 8B scalars (%0, %2, %7, %8) end in b0, so b1's 8B homes (%17, %18, read after the call)
+    // recycle from free8; %20 is never read, so it has none.
     let h0 = an.home.as_slice()[0];
     let h2 = an.home.as_slice()[2];
     let h7 = an.home.as_slice()[7];
@@ -224,6 +235,7 @@ test fn frame_slots_in_place_reuse_and_ccall_vtmp_x8() {
     let re17 = h17 == h0 || h17 == h2 || h17 == h7 || h17 == h8;
     let re18 = h18 == h0 || h18 == h2 || h18 == h7 || h18 == h8;
     debug.assert(re17 && re18 && h17 != h18, "free8 recycles dead 8B homes in later block");
+    debug.assert(an.homed.as_slice()[17] && an.homed.as_slice()[18] && !an.homed.as_slice()[20], "only values read after the call get homes");
 
     let an_ret = run_fn(&m, false, 3);
     debug.assert(an_ret.in_place.as_slice()[2] && an_ret.home.as_slice()[2] == an_ret.home.as_slice()[1], "load directly into ret shares slot home");
@@ -559,4 +571,75 @@ test fn malformed_terminators_and_sequential_loops_and_site_dedup() {
     let rs = roles.ctx(&m_sites, false, 0);
     debug.assert(rs.file_count == 3, "three distinct normalized site files");
     debug.assert(rs.line_file.as_slice().eq(&[0u32, 1, 1, 2, 0]), "site file deduplication preserves first-use ids");
+}
+
+test fn homes_only_for_values_that_reach_memory() {
+    let lines = [
+        "type t0 int u 64",
+        "type t1 bool",
+        "type t2 int s size",
+        "fn @0 t.callee(t0, t0) -> t0",
+        "fn @1 t.one(t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = sub.wrap t0 %0 1",
+        "  %3 = mul.wrap t0 %1 31",
+        "  %4 = add.wrap t0 %3 %0",
+        "  %5 = call t0 @0 %2 %4",
+        "  %6 = xor t0 %5 %3",
+        "  ret %6",
+        "}",
+        "fn @2 t.down(t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = eq t1 %0 0",
+        "  cbr %2 b1() b2()",
+        "b1():",
+        "  ret %1",
+        "b2():",
+        "  %3 = sub.wrap t0 %0 1",
+        "  %4 = mul.wrap t0 %1 31",
+        "  %5 = add.wrap t0 %4 %0",
+        "  %6 = call t0 @2 %3 %5",
+        "  %7 = add.wrap t0 %0 %0",
+        "  %8 = xor t0 %6 %7",
+        "  ret %8",
+        "}",
+        "fn @3 t.sys(t0) -> t2 {",
+        "b0(%0: t0):",
+        "  %1 = add.wrap t0 %0 1",
+        "  %2 = intrinsic.syscall1 t2 93 %1",
+        "  ret %2",
+        "}",
+    ];
+    let m = load_ir_after("stave.ir 4 \"aarch64-linux\" debug checked", &lines);
+    let mr = load_ir_after("stave.ir 4 \"aarch64-linux\" release checked", &lines);
+
+    // Params are written to their homes; %3 is read after the call; the arguments %2 and %4 die
+    // at it, and %5, %6 are read before any call.
+    let one = run_fn(&m, false, 1);
+    let h1 = one.homed.as_slice();
+    debug.assert(h1[0] && h1[1] && h1[3], "params and a value read after a call have homes");
+    debug.assert(!h1[2] && !h1[4] && !h1[5] && !h1[6], "values that die at the call or cross none have no home");
+    debug.assert(one.frame == 32, "three 8-byte homes, 16-byte aligned");
+    debug.assert(one.last_at.as_slice()[2] == one.def_inst.as_slice()[5] && one.last_at.as_slice()[6] == analysis.TERM_ROW, "last reads: the call, the terminator");
+
+    // Release: %0 and %1 live past b0, so registers own them and they have no home: %0, read
+    // after the call, a saved one, and %1, which crosses no call, `x18`. The frame is the saved
+    // register, no larger than the debug frame of the two param homes.
+    let down_dbg = run_fn(&m, false, 2);
+    let down_rel = run_fn(&mr, true, 2);
+    debug.assert(down_dbg.frame == 16 && down_dbg.homed.as_slice()[0] && down_dbg.homed.as_slice()[1], "debug homes only the params");
+    debug.assert(down_rel.reg_of(0) >= 19 && down_rel.reg_of(0) <= 28 && down_rel.reg_of(1) == analysis.OWN_G_SCRATCH, "registers own the params");
+    debug.assert(!down_rel.homed.as_slice()[0] && !down_rel.homed.as_slice()[1], "owned values have no home");
+    debug.assert(down_rel.saved.len() == 1 && down_rel.frame == 16 && down_rel.frame <= down_dbg.frame, "release frame is the saved register");
+    let mut down_full = analysis.Analysis.new();
+    down_full.full = true;
+    let mut walk = layout.MaskWalk.new();
+    let lay = layout.Layouts.compute(&mr);
+    let tys = abi.classify_all(&mr, &lay);
+    debug.assert(down_full.run(&mr, &lay, &mut walk, tys.as_slice(), true, 2).is_ok(), "full layout runs");
+    debug.assert(down_full.homed.as_slice()[0] && down_full.homed.as_slice()[3] && down_full.frame > down_rel.frame, "the full layout homes every value");
+
+    // An intrinsic stores every cached value, its operands too.
+    let sys = run_fn(&m, false, 3);
+    debug.assert(sys.homed.as_slice()[1] && !sys.homed.as_slice()[2], "an intrinsic operand has a home, its result none");
 }
