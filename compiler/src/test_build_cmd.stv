@@ -1325,7 +1325,7 @@ test fn body_gate_worded() {
     let e = r.err.as_slice();
     debug.assert(r.code == fmt_cmd.EXIT_USER && !test_kit.has(e, "is not implemented yet"), "rejected, not refused");
     debug.assert(code_lines(e, "E0702\"") == 2, "one E0702 per body");
-    debug.assert(test_kit.has(e, "`f32x32` is 1024 bits wide, the target's vector registers have 512"), "the vector and the legal limit");
+    debug.assert(test_kit.has(e, "`f32x32` is 1024 bits wide, the target allows at most 512"), "the vector and the legal limit");
 }
 
 test fn inherited_glue_of_two_parts() {
@@ -1389,7 +1389,7 @@ test fn inherited_wide_edge_next_to_a_report() {
         let e = r.err.as_slice();
         debug.assert(r.code == fmt_cmd.EXIT_USER && !r.has_elf && !test_kit.has(e, "is not implemented yet"), "rejected, exit 1");
         debug.assert(e0704_lines(e) == 0 && code_lines(e, "E0702\"") == 1, "only the `f32x32` E0702 report");
-        debug.assert(test_kit.has(e, "`main.holds` at type argument `f32x32` holds `f32x32` by value (1024 bits), the target's vector registers have 512"), "E0702 case `inherited` names the vector and the limit");
+        debug.assert(test_kit.has(e, "`main.holds` at type argument `f32x32` holds `f32x32` by value (1024 bits), the target allows at most 512"), "E0702 case `inherited` names the vector and the limit");
     }
 }
 
@@ -1410,7 +1410,7 @@ test fn inherited_wide_on_aarch64() {
     let e = r.err.as_slice();
     debug.assert(r.code == fmt_cmd.EXIT_USER && !test_kit.has(e, "is not implemented yet"), "rejected, exit 1");
     debug.assert(code_lines(e, "E0702\"") == 1 && e0704_lines(e) == 0, "one E0702, no E0704");
-    debug.assert(test_kit.has(e, "`main.id` at type argument `f32x32` holds `f32x32` by value (1024 bits), the target's vector registers have 512"), "case `inherited` names the instance, the vector, and the limit");
+    debug.assert(test_kit.has(e, "`main.id` at type argument `f32x32` holds `f32x32` by value (1024 bits), the target allows at most 512"), "case `inherited` names the instance, the vector, and the limit");
 }
 
 // On aarch64 a program whose user sources spell only 128-bit vectors and no `needs` never runs the
