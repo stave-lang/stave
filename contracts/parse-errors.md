@@ -39,9 +39,17 @@ are not keywords). "The open node" is the innermost named rule being parsed at t
 | 12 | E0027 | la is `!` and top's origin rule is `Type`, `TypeBase`, or `RetClause` (case `ret`: prev is `->`) | la |
 | 13 | E0028 | (a) la is `impl` and top's origin rule is `Type` or `TypeBase`; or (b) prev is Ident `dyn` and la is an `Ident` | the `impl` / `dyn` token |
 
+**Rule 14: reserved word.** Evaluated after rule 13, only when la is a whole token (not the rest of
+a split token).
+
+| # | Code | Condition | Primary span |
+|---|---|---|---|
+| 14 | E0004 (case `reserved`) | la is inside the item (not the virtual `EOF` past its cut), la is a keyword (not a lexical class, spelling pure ASCII letters `[A-Za-z]+`: all terminals of `Keywords` and `Reserved`), and `Ident` is in the expected set | la |
+
 E0024 (`'a`) and E0029 (`/*`) are lexical error tokens (no E0004 in that item, see below). E0024
 is case `ref` when the last byte before the lifetime, skipping spaces, tabs, and line ends, is `&`.
-Each rule has a conformance test `tests/conformance/syntax/rustism_E00xx.stv`. The origin rules
+Each rule has a conformance test `tests/conformance/syntax/rustism_E00xx.stv` (rule 14:
+`tests/conformance/syntax/parse_neg_reserved_word.stv`). The origin rules
 named here are in `REQUIRED_RULES` of `tools/ll1gen` (generation fails if one is missing).
 
 **Empty obligation**: an item that parses without error but

@@ -1675,6 +1675,27 @@ test fn dropped_and_cascade_errors_not_refused() {
     debug.assert(test_kit.has(r.err.as_slice(), "\"code\":\"E0004\""), "E0004 emitted");
 }
 
+test fn reserved_word_e0004_case() {
+    let mut cli = build_cmd.Cli.defaults(false);
+    cli.conformance = true;
+    cli.json = true;
+    let r1 = run_cli("app", false, "", "", "fn f() {\n    let tail = 1;\n}\nfn tail() {}\n", &cli);
+    let e1 = r1.err.as_slice();
+    debug.assert(r1.code == fmt_cmd.EXIT_USER && test_kit.has(e1, "\"code\":\"E0004\"") && test_kit.has(e1, "\"case\":\"reserved\"") && test_kit.has(e1, "`tail` is a reserved word; it cannot be used as a name") && test_kit.has(e1, "\"help\":\"expected one of: "), "tail triggers E0004 reserved with help");
+    let r2 = run_cli("app", false, "", "", "fn f() {\n    let x = 1 2;\n}\n", &cli);
+    debug.assert(r2.code == fmt_cmd.EXIT_USER && test_kit.has(r2.err.as_slice(), "\"code\":\"E0004\"") && test_kit.has(r2.err.as_slice(), "\"case\":\"\""), "non-keyword stays base E0004");
+    let r3 = run_cli("app", false, "", "", "fn\nstruct S {}\n", &cli);
+    debug.assert(r3.code == fmt_cmd.EXIT_USER && test_kit.has(r3.err.as_slice(), "\"code\":\"E0004\"") && test_kit.has(r3.err.as_slice(), "\"case\":\"\""), "truncated item before keyword stays base E0004");
+    let r4 = run_cli("app", false, "", "", "fn f() {\n    if let x = 1 {}\n}\n", &cli);
+    debug.assert(r4.code == fmt_cmd.EXIT_USER && test_kit.has(r4.err.as_slice(), "\"code\":\"E0019\""), "rule 5 precedes rule 14");
+    let r5 = run_cli("app", false, "", "", "fn f(mut x: i32) {}\n", &cli);
+    debug.assert(r5.code == fmt_cmd.EXIT_USER && test_kit.has(r5.err.as_slice(), "\"code\":\"E0025\""), "rule 10 precedes rule 14");
+    let r6 = run_cli("app", false, "", "", "fn f(x: impl T) {}\n", &cli);
+    debug.assert(r6.code == fmt_cmd.EXIT_USER && test_kit.has(r6.err.as_slice(), "\"code\":\"E0028\""), "rule 13 precedes rule 14");
+    let r7 = run_cli("app", false, "", "", "fn f() {\n    let as% = 1;\n}\n", &cli);
+    debug.assert(r7.code == fmt_cmd.EXIT_USER && test_kit.has(r7.err.as_slice(), "\"code\":\"E0004\"") && test_kit.has(r7.err.as_slice(), "\"case\":\"\""), "as% operator stays base E0004");
+}
+
 // Users of an ambiguous import (`E0107`) bind `DK_ERROR` and cascade silently as in stage0, so
 // conformance check accepts them as exit 1.
 test fn import_ambiguous_cascade_not_refused() {

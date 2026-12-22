@@ -203,7 +203,25 @@ fn rust_form(s: &Site, f: ast.Fail, li: i64, open_tok: i64, top_term: u8, top_or
 
 // The code and span position of a failed parse (contracts/parse-errors.md): the rules in order,
 // the first that matches wins.
-fn classify(s: &Site, tb: &Tabs, f: ast.Fail, fbase: i64) -> Verdict {
+fn is_keyword(lx: &lex.Lexer, t: u8) -> bool {
+    if t as usize >= terminals.NTERM || terminals.TERM_IS_CLASS[t as usize] { return false; }
+    let sp = lx.spelling(t as usize);
+    if sp.len() == 0 { return false; }
+    for i in 0..sp.len() {
+        let b = sp[i];
+        if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122)) { return false; }
+    }
+    return true;
+}
+
+fn expects_ident(tb: &Tabs, sym: u32) -> bool {
+    if sym & NT_BIT == 0 { return (sym as% u8) == terminals.T_IDENT; }
+    let nt = (sym & ~NT_BIT) as usize;
+    if nt >= ll1_table.NNT { return false; }
+    return tb.table.as_slice()[nt * W + terminals.T_IDENT as usize] >= 0;
+}
+
+fn classify(lx: &lex.Lexer, s: &Site, tb: &Tabs, f: ast.Fail, fbase: i64) -> Verdict {
     let sym = f.top & SYM_MASK;
     let is_term = sym & NT_BIT == 0;
     let top_term = if is_term then sym as% u8 else lex.NO_KIND;
@@ -234,6 +252,7 @@ fn classify(s: &Site, tb: &Tabs, f: ast.Fail, fbase: i64) -> Verdict {
     if f.shift == 0 {
         let v = rust_form(s, f, li, open_tok, top_term, top_origin, term_origin);
         if v.code != 4 { return v; }
+        if li < s.hi && is_keyword(lx, la) && expects_ident(tb, sym) { return flagged(4, li, true); }
     }
     let mut v = verdict(4, li);
     v.shift = f.shift;
@@ -252,8 +271,8 @@ fn push_row(out: &mut vec.Vec<u8>, lx: &lex.Lexer, tb: &Tabs, nt: usize, skip: u
     }
 }
 
-fn e0004(d: &mut diag.Diags, file: u32, found: &[u8], expected: &[u8], span: (u32, u32)) {
-    d.begin(4, "");
+fn e0004(d: &mut diag.Diags, file: u32, case_name: &str, found: &[u8], expected: &[u8], span: (u32, u32)) {
+    d.begin(4, case_name);
     d.arg("found", found);
     d.arg("expected", expected);
     d.end(file, span.0, span.1);
@@ -261,7 +280,7 @@ fn e0004(d: &mut diag.Diags, file: u32, found: &[u8], expected: &[u8], span: (u3
 
 // The diagnostic of a dropped item whose parse failed.
 fn parse_failure(d: &mut diag.Diags, lx: &lex.Lexer, tb: &Tabs, s: &Site, file: u32, f: ast.Fail, fbase: i64) {
-    let v = classify(s, tb, f, fbase);
+    let v = classify(lx, s, tb, f, fbase);
     let span = s.span(v.at, v.shift);
     let code = v.code;
     if code == 4 {
@@ -274,7 +293,7 @@ fn parse_failure(d: &mut diag.Diags, lx: &lex.Lexer, tb: &Tabs, s: &Site, file: 
         }
         let li = v.at;
         let found = if li < s.hi then lx.spelling(f.la_kind as usize) else lx.kind_name(s.kinds[li as% usize]);
-        e0004(d, file, found, expected.as_slice(), span);
+        e0004(d, file, if v.flag then "reserved" else "", found, expected.as_slice(), span);
     } else if code == 13 {
         d.begin(13, "");
         d.end(file, span.0, span.1);
@@ -408,7 +427,7 @@ pub fn syntactic(d: &mut diag.Diags, lx: &lex.Lexer, set: &source.SourceSet, tok
             let late = status == ast.DROP_LATE_IMPORT;
             push_row(&mut expected, lx, &tb, K_FILE as usize, if late then terminals.T_KW_IMPORT else lex.NO_KIND);
             let found = if late then mem.str_bytes("import") else lx.kind_name(s.kinds[lo as% usize]);
-            e0004(d, f as% u32, found, expected.as_slice(), span);
+            e0004(d, f as% u32, "", found, expected.as_slice(), span);
         }
     }
 }
