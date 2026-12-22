@@ -726,7 +726,10 @@ fn type_table(m: &mut model.Module) {
         if order.as_slice()[k] as usize != k { same = false; }
     }
     if !same { renumber(m, order.as_slice(), shape_of.as_slice()); }
+    prune_decls(m);
+}
 
+pub fn prune_decls(m: &mut model.Module) {
     let mut named = umap.Map.new();
     if m.cell != NONE { let _ = named.insert(m.cell as u64, 0); }
     for t in 0..m.types.len() {
