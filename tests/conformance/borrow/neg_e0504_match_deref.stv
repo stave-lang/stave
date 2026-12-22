@@ -1,0 +1,34 @@
+//~ CHECK-ONLY
+// `match *e` binds by value, so a payload that is not Copy cannot be bound (E0504): a `match` on
+// `&E` binds `&T`, and Copy payloads are bound by value through `*e`.
+import std.vec;
+
+enum E { A(vec.Vec<u32>), B(u32), C }
+
+fn by_value(e: &E) -> usize {
+    match *e {
+        E.A(v) => { return v.len(); } //~ ERROR E0504
+        E.B(n) => { return 1; }
+        E.C => { return 0; }
+    }
+}
+
+fn by_ref(e: &E) -> usize {
+    match e {
+        E.A(v) => { return v.len(); }
+        E.B(n) => { return 1; }
+        E.C => { return 0; }
+    }
+}
+
+fn copy_payload(e: &E) -> u32 {
+    match *e {
+        E.B(n) => { return n; }
+        E.A(_) => { return 0; }
+        E.C => { return 1; }
+    }
+}
+
+fn main() -> i32 {
+    return 0;
+}

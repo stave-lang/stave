@@ -24,6 +24,9 @@ pub const ACC_STORAGE_DEAD: u8 = 9;
 pub const FK_CONFLICT: u8 = 0;
 pub const FK_MOVED: u8 = 1;
 pub const FK_IMMUTABLE: u8 = 2;
+pub const IM_ASSIGN: u32 = 0;
+pub const IM_CAST: u32 = 1;
+pub const IM_BORROW: u32 = 2;
 pub const FK_ESCAPE: u8 = 3;
 pub const FK_UNCOVERED: u8 = 4;
 pub const FK_MOVE_OUT: u8 = 5;
@@ -175,8 +178,9 @@ impl Findings {
         self.finish_ranges(self.conflict_loans.len(), self.clause_adds.len());
     }
 
-    pub fn push_immutable(&mut self, sa: u32, sb: u32, node: u32, loc: u32, plo: u32, pn: u32, ty: u32, blame: u32, why: u8, cast: bool) {
-        self.push_raw(FK_IMMUTABLE, sa, sb, node, loc, plo, pn, ty, blame, why as u32, if cast then 1u32 else 0u32, NONE, NONE, NONE);
+    // `how`: IM_ASSIGN, IM_CAST (a `&mut` reached for a `*mut` cast), or IM_BORROW (any other `&mut`).
+    pub fn push_immutable(&mut self, sa: u32, sb: u32, node: u32, loc: u32, plo: u32, pn: u32, ty: u32, blame: u32, why: u8, how: u32) {
+        self.push_raw(FK_IMMUTABLE, sa, sb, node, loc, plo, pn, ty, blame, why as u32, how, NONE, NONE, NONE);
         self.finish_ranges(self.conflict_loans.len(), self.clause_adds.len());
     }
 
@@ -697,7 +701,8 @@ pub fn append_static_findings(m: &mir.Mir, md: &mir_ext.MirDiag, b: usize, f: &m
         let sb = md.sb_sb.as_slice()[r];
         if seen_span(&mut seen, sa, sb) { continue; }
         let loc = md.sb_local.as_slice()[r];
-        f.push_immutable(sa, sb, md.sb_node.as_slice()[r], loc, md.sb_plo.as_slice()[r], md.sb_pn.as_slice()[r], md.sb_ty.as_slice()[r], loc, mir_ext.FIX_STATIC, false);
+        // assignments and borrows of a static read the same (case `static`): `how` is not read
+        f.push_immutable(sa, sb, md.sb_node.as_slice()[r], loc, md.sb_plo.as_slice()[r], md.sb_pn.as_slice()[r], md.sb_ty.as_slice()[r], loc, mir_ext.FIX_STATIC, IM_BORROW);
     }
 }
 

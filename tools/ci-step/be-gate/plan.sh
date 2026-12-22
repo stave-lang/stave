@@ -12,6 +12,8 @@
 #   in reg BITS                per value 1 when the back end can hold it in a register for its
 #                              whole life (rotated_order's `in_register`); `-` for no values
 #   in clobber BITS            per instruction 1 when it clobbers the scratch registers; `-` for none
+#   in reads BITS              per instruction 1 when it clobbers only after it has read its
+#                              operands (a release call); pass 0 takes it; `-` for none
 #   in assign IS IX FS FX VS CLASSES
 #                              one line per allocation pass (number K from 0): the pools (int saved,
 #                              int scratch, float saved, float scratch, vec saved) and a class digit

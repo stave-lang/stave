@@ -482,10 +482,12 @@ test fn intrinsics_bytes_relocs_and_release_stack() {
     debug.assert(c5.code.relocs.len() == 1, "only copy_bytes reloc when cpu.init absent");
     // the release plan: only the intrinsics that are calls clobber the scratch registers
     let cxr = roles.ctx(&ld.m, true, features.baseline(ld.m.target));
-    let (_, k5) = func.plan_inputs(&ld.m, &cxr, 5);
+    let (_, k5, r5) = func.plan_inputs(&ld.m, &cxr, 5);
     debug.assert(k5.len() >= 9 && (&k5.as_slice()[0..9]).eq(&[false, false, false, false, true, false, true, true, true]), "atomics and thread_block are no calls; xgetbv, cpuid, cpu_init, copy_bytes are");
-    let (_, k7) = func.plan_inputs(&ld.m, &cxr, 7);
+    let (_, k7, r7) = func.plan_inputs(&ld.m, &cxr, 7);
     debug.assert(k7.len() >= 8 && (&k7.as_slice()[0..8]).eq(&[true, false, false, false, false, false, false, false]), "thread_clone is a call; the address intrinsics are not");
+    debug.assert(r5.len() == k5.len() && (&r5.as_slice()[0..9]).eq(&[false, false, false, false, false, false, false, false, false]), "an intrinsic that is a call may clobber before it reads its operands");
+    debug.assert(r7.len() == k7.len() && (&r7.as_slice()[0..8]).eq(&[false, false, false, false, false, false, false, false]), "thread_clone may clobber before it reads its operands");
 
     let c6 = compile_ok(&ld, 6, false);
     // call_on_stack enters with `push rbx; mov rbx, rsp; mov rsp, rax` and exits with `mov rsp, rbx; pop rbx`.
@@ -681,7 +683,8 @@ test fn cast_and_intrinsic_error_arms() {
         "}",
     ];
     let ld = open_ir(false, &lines);
-    debug.assert(compile_err(&ld, 1, cg.FK_UNSUPPORTED, "needs software rounding"), "runtime f16 target unsupported");
+    let c1 = compile_ok(&ld, 1, false);
+    debug.assert(c1.code.code.len() > 0, "a runtime int to f16 cast compiles");
     debug.assert(compile_err(&ld, 2, cg.FK_UNSUPPORTED, "cast Bool -> Bool"), "bool -> bool wrap cast unsupported");
     debug.assert(compile_err(&ld, 3, cg.FK_UNSUPPORTED, "set_thread_block on x86-64"), "a64 intrinsic unsupported");
     debug.assert(compile_err(&ld, 4, cg.FK_UNSUPPORTED, "fence_sc_gpu on x86-64"), "ptx intrinsic unsupported");
@@ -1266,4 +1269,72 @@ test fn wrap_int_casts_take_one_move() {
     let c3 = compile_ok(&ld, 3, false);
     let movzx_home: [u8; 4] = [0x0f, 0xb6, 0x75, 0xf8];
     debug.assert(has_bytes(c3.code.code.as_slice(), &movzx_home), "a truncation of a value in its home is one load");
+}
+
+// `vcvtps2ph xmm/m64, xmm, imm8`: a three-byte VEX (C4, RXB.00011, 0.1111.0.01) then 1D.
+fn has_vcvtps2ph(code: &[u8]) -> bool {
+    if code.len() < 4 { return false; }
+    for i in 0..(code.len() - 3) {
+        if code[i] == 0xc4 && (code[i + 1] & 0x1f) == 0x03 && code[i + 2] == 0x79 && code[i + 3] == 0x1d { return true; }
+    }
+    return false;
+}
+
+// `cvtss2si r, xmm`: F3, an optional REX, then 0F 2D.
+fn has_cvtss2si(code: &[u8]) -> bool {
+    if code.len() < 4 { return false; }
+    for i in 0..(code.len() - 3) {
+        if code[i] != 0xf3 { continue; }
+        if code[i + 1] == 0x0f && code[i + 2] == 0x2d { return true; }
+        if (code[i + 1] & 0xf0) == 0x40 && code[i + 2] == 0x0f && code[i + 3] == 0x2d { return true; }
+    }
+    return false;
+}
+
+// The f16 / bf16 casts of a runtime f32: `vcvtps2ph` where the fn has `f16c`, else
+// the integer rounding, whose subnormal step is one `cvtss2si`; bf16 and an f64 source
+// round in integers on every tier (an f64 through `vcvtps2ph` would round twice).
+test fn half_casts_use_f16c_only_for_one_rounding_from_f32() {
+    let lines = [
+        "type t0 float 32",
+        "type t1 float 16",
+        "type t2 float 64",
+        "type t3 float b16",
+        "type t4 int s 64",
+        "fn @0 t.f32_f16(t0) -> t1 {",
+        "b0(%0: t0):",
+        "  %1 = cast.round t1 %0",
+        "  ret %1",
+        "}",
+        "fn @1 t.f64_f16(t2) -> t1 {",
+        "b0(%0: t2):",
+        "  %1 = cast.round t1 %0",
+        "  ret %1",
+        "}",
+        "fn @2 t.f32_bf16(t0) -> t3 {",
+        "b0(%0: t0):",
+        "  %1 = cast.round t3 %0",
+        "  ret %1",
+        "}",
+        "fn @3 t.i64_bf16(t4) -> t3 {",
+        "b0(%0: t4):",
+        "  %1 = cast.round t3 %0",
+        "  ret %1",
+        "}",
+    ];
+    let modes = [false, true];
+    for k in 0..modes.len() {
+        let rel = modes[k];
+        let mode = if rel then "release opt" else "debug checked";
+        let v2 = test_release.load_rel("x86_64-linux-v2", mode, &lines);
+        let v3 = test_release.load_rel("x86_64-linux-v3", mode, &lines);
+        let b2 = test_release.compile_rel(&v2.m, rel, 0);
+        debug.assert(!has_vcvtps2ph(b2.code.code.as_slice()) && has_cvtss2si(b2.code.code.as_slice()), "f32 to f16 on v2 rounds in integers");
+        let b3 = test_release.compile_rel(&v3.m, rel, 0);
+        debug.assert(has_vcvtps2ph(b3.code.code.as_slice()), "f32 to f16 on v3 is vcvtps2ph");
+        for f in 1..4u32 {
+            let c = test_release.compile_rel(&v3.m, rel, f);
+            debug.assert(!has_vcvtps2ph(c.code.code.as_slice()), "f64 and bf16 targets never use vcvtps2ph");
+        }
+    }
 }

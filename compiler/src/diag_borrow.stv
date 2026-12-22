@@ -368,11 +368,20 @@ fn emit_other(d: &mut diag.Diags, s: &diag_borrow_sub.Src, sg: &sigs.Sigs, b: us
             return;
         }
         diag_borrow_sub.place_text(s, b, loc, plo, pn, &mut buf1);
-        let bsp = diag_borrow_sub.local_span(s, b, f.blk.as_slice()[r]);
-        let cast = f.aux.as_slice()[r] != 0;
-        let kcase = if why == mir_ext.FIX_SHARED then (if cast then "shared-ref-cast" else "shared-ref") else "";
+        let bl = f.blk.as_slice()[r];
+        let bsp = diag_borrow_sub.local_span(s, b, bl);
+        let how = f.aux.as_slice()[r];
+        // A parameter cannot be declared `mut` (E0025), so its cases rebind it with `let mut`.
+        let param = why != mir_ext.FIX_SHARED && diag_borrow_sub.is_param_binding(s, b, bl);
+        let kcase = if why == mir_ext.FIX_SHARED then (if how == mir_check_sub.IM_CAST then "shared-ref-cast" else if how == mir_check_sub.IM_BORROW then "shared-ref-borrow" else "shared-ref") else if how != mir_check_sub.IM_ASSIGN then (if param then "borrow-param" else "borrow") else if param then "param" else "";
         d.begin(503, kcase);
         d.arg("place", buf1.as_slice());
+        if why != mir_ext.FIX_SHARED {
+            diag_borrow_sub.local_name(s, b, bl, &mut buf2);
+            d.arg("binding", buf2.as_slice());
+            // `self` cannot be rebound under its own name.
+            if param { d.arg("local", if text.eq_str(buf2.as_slice(), "self") then mem.str_bytes("this") else buf2.as_slice()); }
+        }
         d.role("binding", bsp.0, bsp.1, bsp.2);
         d.end(sp.0, sp.1, sp.2);
     } else if k == mir_check_sub.FK_TEMP_WRITE {

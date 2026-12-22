@@ -1918,7 +1918,7 @@ fn new_ens(sg: &sigs.Sigs, ds: &decls.Decls, typing: &[u64]) -> Ens {
     let mut at = vec.Vec::<u64>.new();
     for r in 0..sg.cx.rep.len() {
         let c = sg.cx.rep.code.as_slice()[r];
-        if c == consteval.EV_RANGE || c == consteval.EV_FLOAT || c == consteval.EV_NO_OP || c == consteval.EV_INDEX || c == consteval.EV_ALIGN_POWER || c == consteval.EV_ALIGN_MAX || c == consteval.EV_DATA_SIZE || c == consteval.EV_NO_LAYOUT || c == consteval.EV_EMBED || consteval.is_vec_spelling(c) { continue; }
+        if c == consteval.EV_RANGE || c == consteval.EV_FLOAT || c == consteval.EV_NO_OP || c == consteval.EV_INDEX || c == consteval.EV_ALIGN_POWER || c == consteval.EV_ALIGN_MAX || consteval.is_data_size(c) || c == consteval.EV_NO_LAYOUT || c == consteval.EV_EMBED || consteval.is_vec_spelling(c) { continue; }
         at.push(search.pair(sg.cx.rep.item.as_slice()[r], sg.cx.rep.lo.as_slice()[r]));
     }
     at.extend_from_slice(typing);
@@ -2166,13 +2166,7 @@ fn recount_args(e: &mut Ens, sg: &sigs.Sigs, lw: &mut sigs.Lw, tree: &ast.Ast, r
 
 fn restore(cx: &mut consteval.Cx, n_rep: usize, n_lay: usize, hits: u32, skip: u8) {
     cx.rep.truncate(n_rep);
-    cx.lay.row.truncate(n_lay);
-    cx.lay.st.truncate(n_lay);
-    cx.lay.size.truncate(n_lay);
-    cx.lay.aln.truncate(n_lay);
-    cx.lay.it.truncate(n_lay);
-    cx.lay.sc.truncate(n_lay);
-    cx.lay.met.truncate(n_lay);
+    cx.lay.truncate(n_lay);
     cx.hits = hits;
     cx.skip = skip;
 }

@@ -1,0 +1,20 @@
+//~ CHECK-ONLY
+//~ TARGET x86_64-linux-v2
+// E0705 case `from`: an arm has the dispatch's params and return, but other `from` clauses (a
+// fn type has none: the arm's type reads as the dispatch's).
+fn pick_v3(a: &str) -> &str from a needs(avx2) {
+    return a;
+}
+
+fn pick_base(a: &str) -> &str {
+    return "static";
+}
+
+dispatch fn pick(a: &str) -> &str {
+    avx2 => pick_v3, //~ ERROR E0705
+    _ => pick_base,
+}
+
+fn main() -> i32 {
+    return 0;
+}

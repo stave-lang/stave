@@ -171,7 +171,7 @@ struct Acc {
     c_map: umap.Map,
 }
 
-fn scan_fn_body(g: &callgraph.Graph, ix: &inst.In, tc: &tc_rows.Typeck, st: &mut inst.St, kn: &lw_known.Known, string_ty: u32, rlo: &[u32], rows: &[u32], fn_closures: &[u32], n: u32, acc: &mut Acc, ce: &mut CgExt) {
+fn scan_fn_body(g: &callgraph.Graph, ox: &cg_flow.OutKeys, ix: &inst.In, tc: &tc_rows.Typeck, st: &mut inst.St, kn: &lw_known.Known, string_ty: u32, rlo: &[u32], rows: &[u32], fn_closures: &[u32], n: u32, acc: &mut Acc, ce: &mut CgExt) {
     let d = g.decl.as_slice()[n as usize] as usize;
     if d >= ix.ds.decls() { return; }
     let it = ix.ds.item.as_slice()[d];
@@ -350,6 +350,8 @@ fn scan_fn_body(g: &callgraph.Graph, ix: &inst.In, tc: &tc_rows.Typeck, st: &mut
 
     let mut cl_vecs = vec.Vec::<vec.Vec<u32>>.new();
     let scope_spawn_d = kn.find("runtime.thread.scope_spawn");
+    let empty_ga = vec.Vec::<u32>.new();
+    let mut sp_edges = vec.Vec::<u32>.new();
     for j in 0..r_node.len() {
         let cn = r_node.as_slice()[j];
         acc.cl_nodes.push(cn);
@@ -359,20 +361,17 @@ fn scan_fn_body(g: &callgraph.Graph, ix: &inst.In, tc: &tc_rows.Typeck, st: &mut
             let up_j = r_up.as_slice()[j];
             let po = if up_j == NONE then n else r_node.as_slice()[up_j as usize];
             if !cg_flow.is_dead_at(d_owner.as_slice(), d_lo.as_slice(), d_hi.as_slice(), po, ca) {
-                let elo = g.lo.as_slice()[po as usize] as usize;
-                let ehi = g.lo.as_slice()[po as usize + 1] as usize;
-                for ei in elo..ehi {
-                    let to = g.to.as_slice()[ei];
-                    if (to as usize) < g.nodes() && g.kind.as_slice()[to as usize] == callgraph.NK_FN && g.decl.as_slice()[to as usize] == scope_spawn_d {
-                        acc.raw.push_at(po, to, EK_CALL, NONE, 0u8, true, ca);
-                        acc.calls.push((po, ca, to));
-                    }
+                // `scope_spawn` has no generic params: every node of it has no arguments
+                cg_flow.edges_to(g, ox, po, scope_spawn_d, empty_ga.as_slice(), &mut sp_edges);
+                for k in 0..sp_edges.len() {
+                    let to = g.to.as_slice()[sp_edges.as_slice()[k] as usize];
+                    acc.raw.push_at(po, to, EK_CALL, NONE, 0u8, true, ca);
+                    acc.calls.push((po, ca, to));
                 }
             }
         }
     }
 
-    let empty_ga = vec.Vec::<u32>.new();
     for r in lo..top {
         let tok = tree.tok.as_slice()[r];
         let o = cg_flow.owner_at(r_lo.as_slice(), r_hi.as_slice(), r_node.as_slice(), r_up.as_slice(), n, tok);
@@ -380,7 +379,7 @@ fn scan_fn_body(g: &callgraph.Graph, ix: &inst.In, tc: &tc_rows.Typeck, st: &mut
         if dead { continue; }
         let ck = ix.fx.co.as_slice()[r] & tc_facts.C_KIND;
         if ck == tc_facts.C_STRING_STR || ck == tc_facts.C_FMT_STR {
-            let as_n = cg_flow.lookup_edge_or_fn_node(g, o, kn.string_as_str, empty_ga.as_slice());
+            let as_n = cg_flow.lookup_edge_or_fn_node(g, ox, o, kn.string_as_str, empty_ga.as_slice());
             if as_n != NONE {
                 let (ok, _) = cg_flow.edge_slot(g, o, as_n);
                 if ok { acc.raw.push_at(o, as_n, EK_CALL, NONE, 0u8, true, tok); }
@@ -391,7 +390,7 @@ fn scan_fn_body(g: &callgraph.Graph, ix: &inst.In, tc: &tc_rows.Typeck, st: &mut
             let s_decls = [kn.string_new, kn.string_push_str];
             for si in 0..2usize {
                 let sd = s_decls[si];
-                let sn = cg_flow.lookup_edge_or_fn_node(g, o, sd, empty_ga.as_slice());
+                let sn = cg_flow.lookup_edge_or_fn_node(g, ox, o, sd, empty_ga.as_slice());
                 if sn != NONE {
                     let (ok, _) = cg_flow.edge_slot(g, o, sn);
                     if ok { acc.raw.push_at(o, sn, EK_CALL, NONE, 0u8, true, tok); }
@@ -434,7 +433,7 @@ fn scan_fn_body(g: &callgraph.Graph, ix: &inst.In, tc: &tc_rows.Typeck, st: &mut
             continue;
         }
         if rk == tc_facts.T_DISPLAY {
-            let dto = cg_flow.resolve_display_row(g, ix, st, o, r, string_ty);
+            let dto = cg_flow.resolve_display_row(g, ox, ix, st, o, r, string_ty);
             if dto != NONE {
                 let (ok, _) = cg_flow.edge_slot(g, o, dto);
                 if ok { acc.raw.push_at(o, dto, EK_CALL, NONE, 0u8, !dead, tok); }
@@ -442,7 +441,7 @@ fn scan_fn_body(g: &callgraph.Graph, ix: &inst.In, tc: &tc_rows.Typeck, st: &mut
             }
             continue;
         }
-        let (ek, disp, to) = cg_flow.resolve_direct_row_from(g, ix, st, o, r);
+        let (ek, disp, to) = cg_flow.resolve_direct_row_from(g, ox, ix, st, o, r);
         st.enter(g.args(n));
         if ek == EK_DISPATCH && disp != NONE {
             cg_flow.dispatch_arm_nodes(g, ix, disp, &mut tgt_nodes);
@@ -611,6 +610,7 @@ pub fn build_ext(g: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, fl: &fil
     let (rlo, rows) = callgraph.rows_by_decl(&tc.fx, ds.decls());
 
     let nn = g.nodes();
+    let ox = cg_flow.out_keys(g);
     let (cl_lo, cl_by_up) = group_closures(g);
     let mut ce = empty_for(g);
     let mut acc = Acc.{
@@ -635,7 +635,7 @@ pub fn build_ext(g: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, fl: &fil
             acc.cl_stats = ragged.Ragged::<u32>.new();
             let clo_a = cl_lo.as_slice()[u] as usize;
             let clo_b = cl_lo.as_slice()[u + 1] as usize;
-            scan_fn_body(g, &ix, tc, &mut st, &kn, string_ty, rlo.as_slice(), rows.as_slice(), &cl_by_up.as_slice()[clo_a..clo_b], u as% u32, &mut acc, &mut ce);
+            scan_fn_body(g, &ox, &ix, tc, &mut st, &kn, string_ty, rlo.as_slice(), rows.as_slice(), &cl_by_up.as_slice()[clo_a..clo_b], u as% u32, &mut acc, &mut ce);
             stat_vecs.as_mut_slice()[u].extend_from_slice(acc.fn_stats.as_slice());
             for ci in 0..acc.cl_nodes.len() {
                 let cn = acc.cl_nodes.as_slice()[ci] as usize;

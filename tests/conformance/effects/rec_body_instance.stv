@@ -1,0 +1,30 @@
+//~ CHECK-ONLY
+// E1409 and E1402 in bodies that name an instance of a built-in generic type no signature names
+// (`vec.Vec<fn()>`, whose field types are made after it): a closure literal reached again through
+// the fn value it reads from the vector, and a fn calling itself. Each cycle is worded. A closure
+// that reads a fn value of its own type from the vector reaches what was stored there, not itself.
+import std.vec;
+
+fn a() {}
+
+fn closure_vec() {
+    let c = fn() { let mut fs = vec.Vec::<fn()>.new(); fs.push(a); let f = *fs.get_ref(0); f(); };
+    c();
+}
+
+fn closure_vec_cycle(n: u32) {
+    let c = fn() { let mut fs = vec.Vec::<fn(u32)>.new(); fs.push(closure_vec_cycle); let f = *fs.get_ref(0); if n > 0 { f(n - 1); } }; //~ ERROR E1409
+    c();
+}
+
+fn self_vec(n: u32) {
+    let mut fs = vec.Vec::<fn()>.new();
+    fs.push(a);
+    if n > 0 { self_vec(n - 1); } //~ ERROR E1402
+}
+
+fn main() {
+    closure_vec();
+    closure_vec_cycle(1);
+    self_vec(3);
+}

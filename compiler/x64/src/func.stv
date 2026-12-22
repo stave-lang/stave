@@ -19,6 +19,7 @@ import regs;
 import be.blocks;
 import be.inplace;
 import be.regalloc;
+import ir.arith;
 import ir.generated.ir_text_terminals as tk;
 import ir.model;
 import ir.types;
@@ -185,9 +186,10 @@ pub fn compile(m: &model.Module, cx: &cg.Ctx, f: u32) -> Result<Compiled, cg.Fau
     }
 }
 
-// Per value its register class (`CLASS_PRED` for AVX-512 masks) and per instruction whether
-// it clobbers the scratch registers.
-pub fn plan_inputs(m: &model.Module, cx: &cg.Ctx, f: u32) -> (vec.Vec<u8>, vec.Vec<bool>) {
+// Per value its register class (`CLASS_PRED` for AVX-512 masks), per instruction whether it
+// clobbers the scratch registers and whether it reads its operands first: the columns release
+// ownership allocates with.
+pub fn plan_inputs(m: &model.Module, cx: &cg.Ctx, f: u32) -> (vec.Vec<u8>, vec.Vec<bool>, vec.Vec<bool>) {
     let mut g = cg.Cg.new(m, cx, f);
     match g.find_dispatch() {
         Result.Ok(_) => {}
@@ -196,8 +198,15 @@ pub fn plan_inputs(m: &model.Module, cx: &cg.Ctx, f: u32) -> (vec.Vec<u8>, vec.V
     return reg_classes(&g, cx.cls_of(g.fx));
 }
 
-// Per value its register class and per instruction whether it clobbers the scratch registers.
-fn reg_classes(g: &cg.Cg, cls: &[Option<abi.VCls>]) -> (vec.Vec<u8>, vec.Vec<bool>) {
+// Per value its register class; per instruction whether it clobbers the scratch registers, and
+// whether it clobbers only after it has read every operand that has a register class
+// (`regalloc.assign_reads`). In release a `call` or `call.ind` reads its stack arguments, then its
+// register arguments in one parallel move, and only then writes the registers it passes in
+// (`call`), so an argument may sit in a call-clobbered register. What it reads after that move,
+// an aggregate passed in registers and a fn value's code pointer and environment word, is a
+// `VCls.M` value: it has no register class, so it is read from its home. Intrinsics and the
+// software fma may clobber first.
+fn reg_classes(g: &cg.Cg, cls: &[Option<abi.VCls>]) -> (vec.Vec<u8>, vec.Vec<bool>, vec.Vec<bool>) {
     let m = g.m;
     let bd = blocks.body(m, g.f as usize);
     let nv = bd.nv;
@@ -219,6 +228,7 @@ fn reg_classes(g: &cg.Cg, cls: &[Option<abi.VCls>]) -> (vec.Vec<u8>, vec.Vec<boo
         }
     }
     let mut clobbers = col.filled(bd.ni, false);
+    let mut reads = col.filled(bd.ni, false);
     // Frame addresses (a `slot` and constant offsets into one) are rematerialized, not held.
     let mut frame_addr = col.filled(nv, false);
     for b in 0..bd.nb {
@@ -229,7 +239,10 @@ fn reg_classes(g: &cg.Cg, cls: &[Option<abi.VCls>]) -> (vec.Vec<u8>, vec.Vec<boo
             let op = g.op(iu);
             let res = g.ins_res(iu);
             if g.clobbering(iu) {
-                if idx < clobbers.len() { clobbers.as_mut_slice()[idx] = true; }
+                if idx < clobbers.len() {
+                    clobbers.as_mut_slice()[idx] = true;
+                    if op == tk.IR_T_KW_CALL || op == tk.IR_T_CALL_DOT_IND { reads.as_mut_slice()[idx] = true; }
+                }
             } else if op == tk.IR_T_KW_SLOT {
                 if res != cg.NONE && (res as usize) < nv { frame_addr.as_mut_slice()[res as usize] = true; }
             } else if op == tk.IR_T_ADDR_DOT_FIELD || op == tk.IR_T_ADDR_DOT_ENUM_FIELD || op == tk.IR_T_ADDR_DOT_ELEM {
@@ -254,10 +267,10 @@ fn reg_classes(g: &cg.Cg, cls: &[Option<abi.VCls>]) -> (vec.Vec<u8>, vec.Vec<boo
         let p = m.blk_val_lo.as_slice()[(g.blk_lo as usize) + b] as usize;
         if p < nv { class.as_mut_slice()[p] = regalloc.CLASS_NONE; }
     }
-    return (class, clobbers);
+    return (class, clobbers, reads);
 }
 
-fn ownership(m: &model.Module, fi: usize, order: &[u32], class: &[u8], clobbers: &[bool]) -> Owned {
+fn ownership(m: &model.Module, fi: usize, order: &[u32], class: &[u8], clobbers: &[bool], reads: &[bool]) -> Owned {
     let saved = regs.CALLEE_SAVED.len() as% u8;
     let pools = regalloc.Pools.{ int_saved: saved, int_scratch: regs.OWN_G_SCRATCH.len() as% u8, float_saved: 0, float_scratch: regs.OWN_X_COUNT, vec_saved: 0 };
     let mut pred = false;
@@ -275,7 +288,7 @@ fn ownership(m: &model.Module, fi: usize, order: &[u32], class: &[u8], clobbers:
         }
     }
     let cls_pass1 = if pred then plain.as_slice() else class;
-    let asg = regalloc.assign(m, fi, order, cls_pass1, clobbers, pools);
+    let asg = regalloc.assign_reads(m, fi, order, cls_pass1, clobbers, reads, pools);
     let regalloc.Assignment.{ reg: asg_reg, first: mut first, last: mut last, int_used: _, float_used: _, saves_at: mut saves_at, saves_v: mut saves_v, live_in: pool_in } = asg;
     let mut gown: u16 = 0;
     let mut xown: u16 = 0;
@@ -433,7 +446,7 @@ fn compile_with(m: &model.Module, cx: &cg.Ctx, f: u32, release: bool) -> Result<
     g.rel = release;
     if release {
         g.find_dispatch()?;
-        let (class, clobbers) = reg_classes(&g, cls);
+        let (class, clobbers, reads) = reg_classes(&g, cls);
         let mut in_reg = col.filled(nv, false);
         for v in 0..nv {
             if class.as_slice()[v] != regalloc.CLASS_NONE { in_reg.as_mut_slice()[v] = true; }
@@ -441,7 +454,7 @@ fn compile_with(m: &model.Module, cx: &cg.Ctx, f: u32, release: bool) -> Result<
         // A rotated loop's test is emitted after the blocks that use its values: only values
         // with a register for their whole life can be read there before their definition.
         g.an.rpo = blocks.rotated_order(m, fi, in_reg.as_slice());
-        let o = ownership(m, fi, g.an.rpo.as_slice(), class.as_slice(), clobbers.as_slice());
+        let o = ownership(m, fi, g.an.rpo.as_slice(), class.as_slice(), clobbers.as_slice(), reads.as_slice());
         let mut early = early_uses(m, fi, g.an.rpo.as_slice(), g.an.def_block.as_slice());
         let mut ok = true;
         for v in 0..nv {
@@ -459,7 +472,7 @@ fn compile_with(m: &model.Module, cx: &cg.Ctx, f: u32, release: bool) -> Result<
         if !ok {
             g.an.rpo = blocks.order(m, fi);
             early = vec.Vec::<bool>.new();
-            fin = ownership(m, fi, g.an.rpo.as_slice(), class.as_slice(), clobbers.as_slice());
+            fin = ownership(m, fi, g.an.rpo.as_slice(), class.as_slice(), clobbers.as_slice(), reads.as_slice());
         }
         let Owned.{ reg: own_reg, gown: own_g, xown: own_x, kown: own_k, first: own_first, last: own_last, saves_at: own_saves_at, saves_v: own_saves_v, live_in: own_in } = fin;
         let mut own_out = col.filled(own_in.len(), 0u64);
@@ -1121,6 +1134,10 @@ impl cg.Cg {
                                 self.kmov_kg(k, g)?;
                                 self.bind_entry_k(p, k)?;
                             }
+                            abi.VCls.G.{ bytes, signed } => {
+                                if bytes < 8 && self.c_entry() { self.norm(g, arith.IntTy.new(bytes * 8, signed))?; }
+                                self.bind(p, cg.R.G(g))?;
+                            }
                             _ => { self.bind(p, cg.R.G(g))?; }
                         }
                     }
@@ -1195,6 +1212,7 @@ impl cg.Cg {
                     let src = asm.Mem.base(asm.RAX, stack_arg_disp(off)?);
                     if size < 16 {
                         self.copy_mem(d, cg.MSrc.Mem(src), size)?;
+                        self.c_entry_mem(c, d)?;
                     } else {
                         // 16-byte steps: a `vzeroupper` after 32-byte ones would clear the upper
                         // parts of the vector params still in their registers
@@ -1205,9 +1223,32 @@ impl cg.Cg {
                 self.home_off[pi] = stack_arg_disp(off)?;
                 self.has_home[pi] = true;
                 self.in_home[pi] = true;
+                self.c_entry_mem(c, asm.Mem.base(asm.RBP, self.home_off[pi]))?;
                 return Result.Ok(based);
             }
         }
+    }
+
+    // The fn is an `extern "C"` export, entered from C: the System V psABI leaves the bits of a
+    // narrow int argument above its width unspecified (above bit 7 for a `bool`), so its entry
+    // extends each such param to the 64 bits the Stave convention passes.
+    fn c_entry(&self) -> bool {
+        return (self.m.fn_flags.as_slice()[self.f as usize] & model.F_SYMBOL) != 0;
+    }
+
+    // The stack param of class c at m, when it is a narrow int of a `c_entry` fn, rewritten
+    // extended.
+    fn c_entry_mem(&mut self, c: abi.VCls, m: asm.Mem) -> Result<(), cg.Fault> {
+        match c {
+            abi.VCls.G.{ bytes, signed } => {
+                if bytes < 8 && self.c_entry() {
+                    self.sized_load(cg.S0, m, bytes, signed)?;
+                    return cg.ck(self.a.mov_mr(asm.Size.Q, m, cg.S0));
+                }
+            }
+            _ => {}
+        }
+        return Result.Ok(());
     }
 
     // ---- branches

@@ -141,10 +141,18 @@ pub fn gpu_runnable() -> bool {
     };
 }
 
-// E1001 for target t on stderr (human or JSON); exit 1.
+// E1001 case `run` for target t on stderr (human or JSON); exit 1.
 pub fn not_runnable(t: &files.Target, json: bool) -> i32 {
+    let shown = not_runnable_text(t, json);
+    if shown.is_none() { return fmt_cmd.internal_error("a diagnostic could not be built from its registry template"); }
+    let _ = io.write_all(2, shown.unwrap().as_slice());
+    return fmt_cmd.EXIT_USER;
+}
+
+// The rendered E1001 case `run` for target t; None when its registry template does not build.
+pub fn not_runnable_text(t: &files.Target, json: bool) -> Option<vec.Vec<u8>> {
     let mut d = diag.Diags.new();
-    d.begin(1001, "");
+    d.begin(1001, "run");
     d.arg("target", t.name.as_bytes());
     d.end(idx.NONE, 0, 0);
     let ft = diag_out.FileTable.sources();
@@ -153,9 +161,8 @@ pub fn not_runnable(t: &files.Target, json: bool) -> i32 {
     let set = source.SourceSet.{ bytes: vec.Vec::<u8>.new(), file_off: off, read_err: vec.Vec::<u8>.new() };
     let rows = d.order(ft.rank.as_slice());
     let shown = diag_out.render(&d, rows.as_slice(), &ft, &set, json);
-    if d.bad.get() { return fmt_cmd.internal_error("a diagnostic could not be built from its registry template"); }
-    let _ = io.write_all(2, shown.as_slice());
-    return fmt_cmd.EXIT_USER;
+    if d.bad.get() { return Option.None; }
+    return Option.Some(shown);
 }
 
 // The `codegen` refusal of a target stage1 builds no code for; exit 2.

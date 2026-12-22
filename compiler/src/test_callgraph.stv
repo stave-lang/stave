@@ -14,9 +14,12 @@
 // may hold (entries), and std `Drop` impls whose bounds have methods. E0902: the instantiation
 // depth check (the 65th instance of a generic on a chain, once per generic) and the graph's first
 // cut (case `graph`, the 257th instance on a chain; none worded at the graph's own node budget).
+// A fn-value table calls only the values that may reach an untracked place, every value when
+// user code holds `unsafe`.
 import bkinds;
 import callgraph;
 import cg_ext;
+import cg_flow;
 import cg_meta;
 import cg_meta_flow;
 import cg_meta_st;
@@ -38,6 +41,7 @@ import tc_rows;
 import test_kit;
 import typeck;
 import ir.types;
+import prims.ragged;
 import std.debug;
 import std.mem;
 import std.string;
@@ -720,6 +724,35 @@ test fn aligned_bounds() {
     debug.assert(ub.as_slice()[tup as usize] >= 1024, "a tuple: the padding before a wide element is up to its alignment");
 }
 
+test fn bounds_of_parts_made_later() {
+    let mut tab = types.Table.new();
+    let u8t = tab.int(false, types.W_8);
+    // decl 0: `struct H { s: S }`, decl 1: `struct S { s: S }` (a by-value cycle), decl 2:
+    // `struct D { t: (u8, u8) }`, its field's type made after it in the table
+    let h = tab.key(types.TK_ADT, 0, 0);
+    let s = tab.key(types.TK_ADT, 1, 0);
+    let d = tab.key(types.TK_ADT, 2, 0);
+    tab.begin();
+    tab.push(u8t);
+    tab.push(u8t);
+    let tup = tab.intern(types.TK_TUPLE, 0, 0);
+    let mut fields = ragged.Ragged::<u32>.new();
+    fields.push_row(&[s]);
+    fields.push_row(&[s]);
+    fields.push_row(&[tup]);
+    let sh = layout.Shapes.{ kind: vec.Vec::<u8>.from_slice(&[layout.SK_STRUCT, layout.SK_STRUCT, layout.SK_STRUCT]), v_lo: vec.Vec::<u32>.from_slice(&[0u32, 1u32, 2u32, 3u32]), fields: fields, pend: vec.Vec::<bool>.from_slice(&[false, false, false]) };
+    let mut pa = layout.Parts.new();
+    pa.make(&mut tab, &sh, h);
+    pa.make(&mut tab, &sh, s);
+    pa.make(&mut tab, &sh, d);
+    let none = vec.Vec::<u64>.new();
+    let ub = callgraph.byte_bounds(&tab, none.as_slice(), none.as_slice(), &pa);
+    let t_ub = ub.as_slice()[tup as usize];
+    let d_ub = ub.as_slice()[d as usize];
+    debug.assert(t_ub != callgraph.NO_SIZE && d_ub != callgraph.NO_SIZE && d_ub >= t_ub, "a field whose type comes after its struct in the table: bounded first, the struct bounded from it");
+    debug.assert(ub.as_slice()[s as usize] == callgraph.NO_SIZE && ub.as_slice()[h as usize] == callgraph.NO_SIZE, "a by-value cycle has no bound, nor has a struct that holds it and is reached first");
+}
+
 const HOLD3: &str = "pub struct W<T> {\n    v: T,\n}\npub struct Three<T> {\n    v: W<W<W<T>>>,\n}\n";
 
 const HOLD4: &str = "pub struct W<T> {\n    v: T,\n}\npub enum Four<T> {\n    A(W<W<W<W<T>>>>),\n    B,\n}\n";
@@ -858,6 +891,7 @@ test fn node_budget_cuts() {
     debug.assert(!r.g.whole && r.g.capped && r.g.nodes() >= r.g.budget && r.fx == recursion.FX_REPORT && r.d.len() == 0, "an instance past the graph's node budget: cut, nothing worded");
     debug.assert(r.g.nodes() == r.g.budget, "the cut ends the graph: no node past the budget");
     debug.assert(mem.str_bytes(effects_report.refusal_capped(&r.g)).eq(mem.str_bytes("the call graph is not whole: past its node budget")), "the refusal names the budget, not stage0's limits");
+    debug.assert(mem.str_bytes(effects_report.CAPPED_STAGE).eq(mem.str_bytes("typeck")), "the budget is stage0's node limit: a cut there names the stage of E0902");
     let s = run_all(GROWING);
     debug.assert(mem.str_bytes(effects_report.refusal_capped(&s.g)).eq(mem.str_bytes("the call graph is not whole: an instance past stage0's instantiation limits")), "a cut at stage0's limits");
 }
@@ -917,6 +951,15 @@ const LONE_REACHES_OPEN: &str = "fn far() -> u32 {\n    return 0;\n}\nrec fn lon
 test fn lone_rec_reaching_an_open_node() {
     let r = run_with(LONE_REACHES_OPEN, "", true, callgraph.NODE_BUDGET, false, "far", tc_facts.B_ERROR_UNK | tc_facts.B_ROWS_UNK);
     debug.assert(r.g.whole && r.count(1411) == 0 && r.lone && !r.short, "a whole graph, a `rec fn` that reaches an open node: its cycle may lack, so no E1411 and the run is short of a warning");
+}
+
+test fn lacking_graph_near_its_budget() {
+    let r = run_with(LONE_REACHES_OPEN, "", true, 10, false, "far", tc_facts.B_ERROR_UNK | tc_facts.B_ROWS_UNK);
+    debug.assert(r.g.lacks && !r.g.capped && r.g.nodes() > 1 && r.g.near_budget(), "an open node that may lack an edge, past a tenth of the budget: stage0's graph may pass the budget, refused");
+    let s = run_with(LONE_REACHES_OPEN, "", true, 10, false, "", 0u8);
+    debug.assert(!s.g.lacks && !s.g.unplaced && !s.g.capped && !s.g.near_budget(), "every node stage0's has: refused only when cut at the budget");
+    let t = run_with(LONE_REACHES_OPEN, "", true, callgraph.NODE_BUDGET, false, "far", tc_facts.B_ERROR_UNK | tc_facts.B_ROWS_UNK);
+    debug.assert(t.g.lacks && !t.g.near_budget(), "far below the budget: kept");
 }
 
 const GENERIC_REC_LONE: &str = "rec fn deep<X>(x: X, n: u32) -> u32 {\n    return n;\n}\nrec fn down<X>(x: X, n: u32) -> u32 {\n    if n == 0 { return 0; }\n    return down(x, n - 1);\n}\nstruct W<T> {\n    v: T,\n}\nimpl<T> W<T> {\n    rec fn get(&self, n: u32) -> u32 {\n        return n;\n    }\n}\nfn main() {\n    let r = deep(1u8, 3) + deep(1u16, 3) + down(1u8, 2);\n    let w = W.{ v: 1u8 };\n    let k = w.get(1);\n}\n";
@@ -1172,6 +1215,49 @@ test fn closure_cycle_e1409() {
     debug.assert(s.count(1409) == 1 && has(&sm, "recursive call cycle `closure in main.f -> closure in main.f -> main.f -> closure in main.f` goes through a closure literal in `main.f`"), "a `let` in a closure's body set once to a closure: precise, whatever the row order of the two `let`s");
 }
 
+const ESCAPE_NONE: &str = "view enum Slot {\n    Has(fn()),\n    No,\n}\nfn a() {}\nfn main() {\n    let c = fn() {\n        let o = Slot.Has(a);\n        match o {\n            Slot.Has(f) => { f(); }\n            Slot.No => {}\n        }\n    };\n    let d = c;\n    d();\n    c();\n}\n";
+
+const ESCAPE_COPY: &str = "view enum Slot {\n    Has(fn()),\n    No,\n}\nfn again() {\n    let c = fn() { again(); };\n    let d = c;\n    let o = Slot.Has(d);\n    match o {\n        Slot.Has(f) => { f(); }\n        Slot.No => {}\n    }\n}\nfn main() {\n    again();\n}\n";
+
+const ESCAPE_PARAM: &str = "view enum Slot {\n    Has(fn()),\n    No,\n}\nfn wrap(f: fn()) -> Slot from f {\n    return Slot.Has(f);\n}\nfn again() {\n    let c = fn() { again(); };\n    match wrap(c) {\n        Slot.Has(f) => { f(); }\n        Slot.No => {}\n    }\n}\nfn main() {\n    again();\n}\n";
+
+const ESCAPE_REF: &str = "fn again() {\n    let c = fn() { again(); };\n    let r = &c;\n    let f = *r;\n    f();\n}\nfn main() {\n    again();\n}\n";
+
+// Whether a table node of r has an edge to a closure node (to NONE), else to node to.
+fn table_calls(r: &Run, to: u32) -> bool {
+    for v in 0..r.g.nodes() {
+        if r.g.kind.as_slice()[v] != callgraph.NK_TABLE { continue; }
+        for u in 0..r.g.nodes() {
+            let hit = if to == NONE then r.g.kind.as_slice()[u] == callgraph.NK_CLOSURE else u as% u32 == to;
+            if hit && r.edge(v as% u32, u as% u32) { return true; }
+        }
+    }
+    return false;
+}
+
+test fn table_members_escape() {
+    let r = run_all(ESCAPE_NONE);
+    debug.assert(r.count(1409) == 0 && r.count(1402) == 0, "a closure only called and copied between locals: no table reaches it, no cycle");
+    debug.assert(!table_calls(&r, NONE) && table_calls(&r, r.node("a")), "the table of `fn()` calls the fn stored in the enum, not the closure");
+    let s = run_all(ESCAPE_COPY);
+    debug.assert(s.count(1409) == 1 && table_calls(&s, NONE), "stored through a copy of its local: the closure is a member, the cycle worded");
+    let p = run_all(ESCAPE_PARAM);
+    debug.assert(p.count(1409) == 1 && table_calls(&p, NONE), "passed to a fn that stores its param: a member");
+    let q = run_all(ESCAPE_REF);
+    debug.assert(q.count(1409) == 1 && table_calls(&q, NONE), "borrowed and read back through the reference: a member");
+}
+
+const UNSAFE_SAFE: &str = "fn a() {}\nfn main() {\n    let c = fn() {\n        let mut f: fn() = a;\n        f = a;\n        f();\n    };\n    c();\n    let x: u32 = 1;\n    let p = &x as *const u32;\n}\n";
+
+const UNSAFE_READ: &str = "fn a() {}\nfn main() {\n    let c = fn() {\n        let mut f: fn() = a;\n        f = a;\n        f();\n    };\n    c();\n    let x: u32 = 1;\n    let y = unsafe(\"p is x\") *(&x as *const u32);\n}\n";
+
+test fn user_unsafe_calls_tables() {
+    let r = run_all(UNSAFE_SAFE);
+    debug.assert(r.count(1409) == 0 && !table_calls(&r, NONE), "no unsafe in user code, a cast alone: the call through the local reaches its value only");
+    let s = run_all(UNSAFE_READ);
+    debug.assert(s.count(1409) == 1 && table_calls(&s, NONE) && table_calls(&s, s.node("a")), "unsafe in user code: every value is a member and the call through a local it may write reaches the table");
+}
+
 const VALUE_EXIT: &str = "import std.util;\nfn down(n: u64) -> u64 {\n    if n == 0 { return 0; }\n    let x = util.id(1u32);\n    return mk()(n - 1);\n}\nfn mk() -> fn(u64) -> u64 {\n    return down;\n}\nfn main() {\n    let a = down(3u64);\n}\n";
 
 test fn value_cycle_with_std_call() {
@@ -1425,7 +1511,11 @@ test fn graph_limit() {
 test fn graph_budget_cut() {
     let r = run_deep(MADE_ARGS, 3);
     debug.assert(r.g.capped && r.g.cut_decl != NONE && r.g.cut_from != NONE, "an instance past the node budget: the first cut noted with the node asking and its generic");
-    debug.assert(!r.g.cut_is_stage0s() && r.count(902) == 0, "a cut at this graph's own node budget, below stage0's: no E0902 (the program is refused)");
+    debug.assert(!r.g.cut_is_stage0s() && r.count(902) == 0, "a cut at a node budget: no E0902 (the program is refused)");
+}
+
+test fn node_budget_stage0s() {
+    debug.assert(callgraph.NODE_BUDGET == 2097152, "the graph holds as many nodes as stage0's (E0902 case `graph`): no program stage0 accepts is cut");
 }
 
 const CAST_POLY: &str = "enum Opt<T> {\n    None,\n    Some(T),\n}\nstruct P<T> {\n    pub x: T,\n    pub next: Opt<*const P<(T, T)>>,\n}\nfn cast(p: &P<u32>) -> u32 {\n    let q = p as *const P<u32>;\n    let r = q as *const u8;\n    return 0;\n}\nfn gcast<T>(p: &T) -> u32 {\n    let q = p as *const T;\n    let r = q as *const u8;\n    return 0;\n}\nfn main() -> i32 {\n    return 0;\n}\n";
@@ -1533,4 +1623,63 @@ test fn many_fns_closures_and_slot_flow_ext_and_meta() {
     let lo = rg.ag.lo.as_slice()[sink_node as usize] as usize;
     let hi = rg.ag.lo.as_slice()[sink_node as usize + 1] as usize;
     debug.assert(hi - lo == 80, "sink receives all 80 m_i targets through hop0 -> hop1 -> sink");
+}
+
+// The first edge of caller u to a fn node (c, w) by a scan of its edges, NONE.
+fn scan_edge(g: &callgraph.Graph, u: u32, c: u32, w: &[u32]) -> u32 {
+    let lo = g.lo.as_slice()[u as usize] as usize;
+    let hi = g.lo.as_slice()[u as usize + 1] as usize;
+    for e in lo..hi {
+        let to = g.to.as_slice()[e];
+        if g.decl.as_slice()[to as usize] == c && g.args(to).eq(w) { return e as% u32; }
+    }
+    return NONE;
+}
+
+// A caller's edges to fn nodes are found by key (`cg_flow.out_keys`) as a scan of its edges finds
+// them: with two nodes of one key, the first edge in edge order, and every such edge in order; a
+// caller with no such edge falls back to the node of the key.
+test fn out_keys_match_a_scan() {
+    let mut g = callgraph.Graph.empty(4, true);
+    let none = vec.Vec::<u32>.new();
+    let mut w = vec.Vec::<u32>.new();
+    w.push(types.GA_TYPE);
+    w.push(9);
+    w.push(0);
+    // nodes 2 and 3: two nodes of decl 1 without arguments; 4: decl 1 over w; 5: decl 2
+    let decl = [0u32, 3, 1, 1, 1, 2];
+    for v in 0..6usize {
+        g.decl.push(decl[v]);
+        g.kind.push(callgraph.NK_FN);
+        g.keys.add_node();
+        if v == 4 {
+            g.keys.insert(v as% u32, decl[v], w.as_slice());
+        } else {
+            g.keys.insert(v as% u32, decl[v], none.as_slice());
+        }
+    }
+    // 0 calls 2, 3, 4, 5; 1 calls 3 alone; 5 calls 0
+    let to = [2u32, 3, 4, 5, 3, 0];
+    let lo = [0u32, 4, 5, 5, 5, 5, 6];
+    g.to.extend_from_slice(&to);
+    g.lo.extend_from_slice(&lo);
+    let ox = cg_flow.out_keys(&g);
+    debug.assert(cg_flow.lookup_edge_or_fn_node(&g, &ox, 0, 1, none.as_slice()) == 2, "two edges to one key: the first");
+    debug.assert(cg_flow.lookup_edge_or_fn_node(&g, &ox, 1, 1, none.as_slice()) == 3, "the node the caller's edge goes to, not the key's first node");
+    debug.assert(cg_flow.lookup_edge_or_fn_node(&g, &ox, 0, 1, w.as_slice()) == 4, "the arguments are part of the key");
+    let mut es = vec.Vec::<u32>.new();
+    cg_flow.edges_to(&g, &ox, 0, 1, none.as_slice(), &mut es);
+    debug.assert(es.len() == 2 && es.as_slice()[0] == 0 && es.as_slice()[1] == 1, "every edge of the key, in edge order");
+    cg_flow.edges_to(&g, &ox, 2, 1, none.as_slice(), &mut es);
+    debug.assert(es.len() == 0, "a caller without such an edge");
+    for u in 0..6u32 {
+        for c in 0..4u32 {
+            for a in 0..2u32 {
+                let ws = if a == 0 then none.as_slice() else w.as_slice();
+                let e = scan_edge(&g, u, c, ws);
+                let want = if e == NONE then cg_flow.lookup_fn_node(&g, c, ws) else g.to.as_slice()[e as usize];
+                debug.assert(cg_flow.lookup_edge_or_fn_node(&g, &ox, u, c, ws) == want, "the lookup by key is the scan's");
+            }
+        }
+    }
 }

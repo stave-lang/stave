@@ -8,6 +8,7 @@ import cg;
 import func;
 import inst;
 import profile;
+import test_simd;
 import be.layout;
 import ir.bytes;
 import ir.features;
@@ -320,4 +321,443 @@ test fn switch_call_ind_frames_altstack_and_trap_sym() {
     let l_diff_kind = g_trap.trap(cg.PK_BOUNDS, 0);
     debug.assert(l_diff_kind.id() != first_labels.as_slice()[0].id(), "Cg.trap distinguishes kinds at the same site");
     debug.assert(g_trap.traps.len() == 81, "Cg.trap stores one stub per distinct (kind, site)");
+}
+
+// Count of the words of `code` with `w & mask == want` (little-endian 32-bit words).
+fn count_masked(code: &[u8], mask: u32, want: u32) -> usize {
+    let mut n: usize = 0;
+    let mut k: usize = 0;
+    while k + 4 <= code.len() {
+        let w = (code[k] as u32) | ((code[k + 1] as u32) << 8) | ((code[k + 2] as u32) << 16) | ((code[k + 3] as u32) << 24);
+        if (w & mask) == want { n = n + 1; }
+        k = k + 4;
+    }
+    return n;
+}
+
+fn frame_of(ld: &read.Loaded, release: bool, f: u32) -> (u32, usize) {
+    let cx = cg.Ctx.new(&ld.m, release, features.baseline(ld.m.target));
+    match func.compile(&ld.m, &cx, f) {
+        Result.Ok(c) => {
+            // `str xT, [sp, #imm]`
+            return (c.stack.frame, count_masked(c.code.code.as_slice(), 0xffc0_03e0u32, 0xf900_03e0u32));
+        }
+        Result.Err(_) => {
+            debug.assert(false, "fn compiles");
+            return (0u32, 0usize);
+        }
+    }
+}
+
+test fn call_arguments_move_from_registers_and_frames_hold_only_stored_values() {
+    let lines = [
+        "stave.ir 4 \"aarch64-linux\" release opt",
+        "type t0 int u 64",
+        "type t1 bool",
+        "fn @0 t.down(t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = eq t1 %0 0",
+        "  cbr %2 b1() b2()",
+        "b1():",
+        "  ret %1",
+        "b2():",
+        "  %3 = sub.wrap t0 %0 1",
+        "  %4 = mul.wrap t0 %1 31",
+        "  %5 = add.wrap t0 %4 %0",
+        "  %6 = call t0 @0 %3 %5",
+        "  %7 = add.wrap t0 %0 %0",
+        "  %8 = xor t0 %6 %7",
+        "  ret %8",
+        "}",
+        "fn @1 t.wide(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = add.wrap t0 %0 1",
+        "  %2 = add.wrap t0 %0 2",
+        "  %3 = add.wrap t0 %0 3",
+        "  %4 = add.wrap t0 %0 4",
+        "  %5 = add.wrap t0 %0 5",
+        "  %6 = add.wrap t0 %0 6",
+        "  %7 = add.wrap t0 %0 7",
+        "  %8 = add.wrap t0 %0 8",
+        "  %9 = add.wrap t0 %0 9",
+        "  %10 = add.wrap t0 %0 10",
+        "  %11 = add.wrap t0 %0 11",
+        "  %12 = add.wrap t0 %0 12",
+        "  %13 = add.wrap t0 %0 13",
+        "  %14 = add.wrap t0 %0 14",
+        "  %15 = add.wrap t0 %0 15",
+        "  %16 = add.wrap t0 %0 16",
+        "  %17 = add.wrap t0 %1 %2",
+        "  %18 = add.wrap t0 %17 %3",
+        "  %19 = add.wrap t0 %18 %4",
+        "  %20 = add.wrap t0 %19 %5",
+        "  %21 = add.wrap t0 %20 %6",
+        "  %22 = add.wrap t0 %21 %7",
+        "  %23 = add.wrap t0 %22 %8",
+        "  %24 = add.wrap t0 %23 %9",
+        "  %25 = add.wrap t0 %24 %10",
+        "  %26 = add.wrap t0 %25 %11",
+        "  %27 = add.wrap t0 %26 %12",
+        "  %28 = add.wrap t0 %27 %13",
+        "  %29 = add.wrap t0 %28 %14",
+        "  %30 = add.wrap t0 %29 %15",
+        "  %31 = add.wrap t0 %30 %16",
+        "  ret %31",
+        "}",
+    ];
+    let ld = read_ir(&lines);
+    // Release: registers own both params (n, read after the call, a saved one; acc `x18`) and the
+    // arguments go from the cache to x0 and x1, so the frame is fp, lr, and the saved register,
+    // and nothing is stored to it.
+    let (fr_rel, st_rel) = frame_of(&ld, true, 0);
+    debug.assert(fr_rel == 32 && st_rel == 0, "release down: 32-byte frame, no store to sp");
+    // Debug: only the two params have homes.
+    let (fr_dbg, st_dbg) = frame_of(&ld, false, 0);
+    debug.assert(fr_dbg == 32 && st_dbg == 2, "debug down: two param homes");
+    // Sixteen values live at once overflow the 14 cache registers: the evicted ones get homes
+    // when the body is emitted again, far fewer than the layout that homes every value.
+    let (fr_wide, st_wide) = frame_of(&ld, false, 1);
+    let l = layout.Layouts.compute(&ld.m);
+    let tys = abi.classify_all(&ld.m, &l);
+    let mut walk = layout.MaskWalk.new();
+    let mut an_full = analysis.Analysis.new();
+    an_full.full = true;
+    debug.assert(an_full.run(&ld.m, &l, &mut walk, tys.as_slice(), false, 1).is_ok(), "full layout runs");
+    debug.assert(fr_wide > 32 && st_wide > 1 && fr_wide < 16 + an_full.frame, "evicted values get homes, the rest none");
+}
+
+fn code_of(ld: &read.Loaded, release: bool, f: u32) -> (vec.Vec<u32>, u32) {
+    let cx = cg.Ctx.new(&ld.m, release, features.baseline(ld.m.target));
+    match func.compile(&ld.m, &cx, f) {
+        Result.Ok(c) => { return (test_simd.decode_words(c.code.code.as_slice()), c.stack.frame); }
+        Result.Err(_) => {
+            debug.assert(false, "fn compiles");
+            return (vec.Vec::<u32>.new(), 0u32);
+        }
+    }
+}
+
+fn analysis_of(ld: &read.Loaded, release: bool, f: usize) -> analysis.Analysis {
+    let l = layout.Layouts.compute(&ld.m);
+    let tys = abi.classify_all(&ld.m, &l);
+    let mut walk = layout.MaskWalk.new();
+    let mut an = analysis.Analysis.new();
+    debug.assert(an.run(&ld.m, &l, &mut walk, tys.as_slice(), release, f).is_ok(), "analysis runs");
+    return an;
+}
+
+// The index of the first word from `start` on with `w & mask == want`, or `ws.len()`.
+fn find_word(ws: &[u32], start: usize, mask: u32, want: u32) -> usize {
+    for i in start..ws.len() {
+        if (ws[i] & mask) == want { return i; }
+    }
+    return ws.len();
+}
+
+// Runs the words in lo..hi on symbolic registers, register r holding r at lo: `mov` (`orr` with
+// `xzr`), `movz` (a constant), an `add` of the value x0 held at lo and an immediate or a constant
+// register (it gives `sum`), and `str` / `ldr` of a frame word. False on any other word.
+fn run_moves(ws: &[u32], lo: usize, hi: usize, sum: u32, regs: &mut vec.Vec<u32>) -> bool {
+    let konst = 1000u32;
+    regs.clear();
+    for r in 0..32u32 {
+        regs.push(r);
+    }
+    let mut at = vec.Vec::<u32>.new();
+    let mut val = vec.Vec::<u32>.new();
+    for i in lo..hi {
+        let w = ws[i];
+        let d = (w & 31) as usize;
+        let n = regs.as_slice()[((w >> 5) & 31) as usize];
+        let m = regs.as_slice()[((w >> 16) & 31) as usize];
+        if (w & 0xffe0_ffe0u32) == 0xaa00_03e0u32 {
+            regs.as_mut_slice()[d] = m;
+        } else if (w & 0xff80_0000u32) == 0xd280_0000u32 {
+            regs.as_mut_slice()[d] = konst;
+        } else if (w & 0xffc0_0000u32) == 0x9100_0000u32 {
+            if n != 0 { return false; }
+            regs.as_mut_slice()[d] = sum;
+        } else if (w & 0xffe0_fc00u32) == 0x8b00_0000u32 {
+            if !((n == 0 && m == konst) || (n == konst && m == 0)) { return false; }
+            regs.as_mut_slice()[d] = sum;
+        } else if (w & 0xffc0_03e0u32) == 0xf900_03e0u32 {
+            at.push((w >> 10) & 0xfff);
+            val.push(regs.as_slice()[d]);
+        } else if (w & 0xffc0_03e0u32) == 0xf940_03e0u32 {
+            let off = (w >> 10) & 0xfff;
+            let mut found = false;
+            for k in 0..at.len() {
+                if at.as_slice()[k] == off {
+                    regs.as_mut_slice()[d] = val.as_slice()[k];
+                    found = true;
+                }
+            }
+            if !found { return false; }
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+test fn x18_owner_stored_values_and_argument_moves_across_calls() {
+    let lines = [
+        "stave.ir 4 \"aarch64-linux\" release opt",
+        "type t0 int u 64",
+        "type t1 bool",
+        "type t2 vec t0 2",
+        "fn @0 t.even(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = eq t1 %0 0",
+        "  cbr %1 b1() b2()",
+        "b1():",
+        "  ret 1",
+        "b2():",
+        "  %2 = sub.wrap t0 %0 1",
+        "  %3 = call t0 @1 %2",
+        "  ret %3",
+        "}",
+        "fn @1 t.odd(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = eq t1 %0 0",
+        "  cbr %1 b1() b2()",
+        "b1():",
+        "  ret 0",
+        "b2():",
+        "  %2 = sub.wrap t0 %0 1",
+        "  %3 = call t0 @0 %2",
+        "  ret %3",
+        "}",
+        "fn @2 t.g(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  ret %0",
+        "}",
+        "fn @3 t.g2(t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0):",
+        "  ret %1",
+        "}",
+        "fn @4 t.h() -> t0 {",
+        "b0():",
+        "  ret 3",
+        "}",
+        "fn @5 t.cmp_call(t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = eq t1 %1 0",
+        "  cbr %2 b1() b2()",
+        "b1():",
+        "  %3 = lt t1 %0 10",
+        "  %4 = call t0 @2 %1",
+        "  cbr %3 b3() b4()",
+        "b2():",
+        "  ret %0",
+        "b3():",
+        "  ret 5",
+        "b4():",
+        "  ret 7",
+        "}",
+        "fn @6 t.count(t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0):",
+        "  br b1(%0, %1)",
+        "b1(%2: t0, %3: t0):",
+        "  %4 = eq t1 %2 0",
+        "  cbr %4 b3() b2()",
+        "b2():",
+        "  %5 = sub.wrap t0 %2 1",
+        "  %6 = call t0 @2 %3",
+        "  br b1(%5, %6)",
+        "b3():",
+        "  ret %3",
+        "}",
+        "fn @7 t.vcount(t2, t0) -> t0 {",
+        "b0(%0: t2, %1: t0):",
+        "  br b1(%0, %1)",
+        "b1(%2: t2, %3: t0):",
+        "  %4 = eq t1 %3 0",
+        "  cbr %4 b3() b2()",
+        "b2():",
+        "  %5 = vec.add.wrap t2 %2 %2",
+        "  %6 = call t0 @2 %3",
+        "  br b1(%5, %6)",
+        "b3():",
+        "  %7 = vec.reduce_add_wrap t0 %2",
+        "  ret %7",
+        "}",
+        "fn @8 t.keep(t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = mul.wrap t0 %0 3",
+        "  %3 = call t0 @3 %1 %2",
+        "  %4 = add.wrap t0 %3 %2",
+        "  ret %4",
+        "}",
+        "fn @9 t.swap_args() -> t0 {",
+        "b0():",
+        "  %0 = call t0 @4",
+        "  %1 = add.wrap t0 %0 1",
+        "  %2 = call t0 @3 %1 %0",
+        "  ret %2",
+        "}",
+    ];
+    let ld = read_ir(&lines);
+    let bl_mask = 0xfc00_0000u32;
+    let bl = 0x9400_0000u32;
+
+    // Release even / odd: n crosses no call, so `x18` owns it and the frame is fp and lr alone,
+    // the 16 bytes per level of x86-64.
+    for f in 0..2u32 {
+        let an = analysis_of(&ld, true, f as usize);
+        debug.assert(an.reg_of(0) == analysis.OWN_G_SCRATCH && an.saved.is_empty() && an.frame == 0, "x18 owns n, nothing saved");
+        let (ws, fr) = code_of(&ld, true, f);
+        debug.assert(fr == 16 && find_word(ws.as_slice(), 0, 0xffff_ffffu32, 0xaa00_03f2u32) < ws.len(), "16-byte frame, mov x18, x0");
+    }
+
+    // A fused compare would read x in `x18` after the call: it is not fused. The `eq` in b0 has
+    // no call before its `cbr` and is.
+    let an5 = analysis_of(&ld, true, 5);
+    debug.assert(an5.reg_of(0) == analysis.OWN_G_SCRATCH, "x18 owns x");
+    debug.assert(an5.fused.as_slice()[1] == analysis.NONE && an5.fused.as_slice()[0] != analysis.NONE, "no fusion across a call");
+
+    // The decrement passed to the loop counter is computed before a call: in `x18` it would cross
+    // the call in memory, so the counter takes a saved register, the decrement is computed into
+    // it, and nothing is loaded from the frame after the call.
+    let an6 = analysis_of(&ld, true, 6);
+    debug.assert(an6.reg_of(2) >= 19 && an6.reg_of(2) <= 28, "a saved register owns the counter");
+    let (w6, _) = code_of(&ld, true, 6);
+    let b6 = find_word(w6.as_slice(), 0, bl_mask, bl);
+    debug.assert(b6 < w6.len() && find_word(w6.as_slice(), b6, 0xffc0_03e0u32, 0xf940_03e0u32) == w6.len(), "no frame load after the call");
+    // A vector result is not computed into the loop param's `v8`, whose upper half the call
+    // destroys (`add v8.2d, v8.2d, v8.2d`): it is stored across the call and loaded into `v8` at
+    // the branch (`ldr q8, [sp, #imm]`).
+    let an7 = analysis_of(&ld, true, 7);
+    debug.assert(an7.reg_of(2) == 8u8, "v8 owns the vector");
+    let (w7, _) = code_of(&ld, true, 7);
+    let b7 = find_word(w7.as_slice(), 0, bl_mask, bl);
+    debug.assert(b7 < w7.len() && find_word(w7.as_slice(), 0, 0xffff_ffffu32, 0x4ee8_8508u32) > b7, "no v8 result before the call");
+    debug.assert(find_word(w7.as_slice(), b7, 0xffc0_03ffu32, 0x3dc0_03e8u32) < w7.len(), "v8 loaded after the call");
+
+    for mode in 0..2u32 {
+        let release = mode == 1;
+        // t is cached when g is called and read after it: stored to its home before the `bl`
+        // and loaded from it after.
+        let an8 = analysis_of(&ld, release, 8);
+        debug.assert(an8.homed.as_slice()[2], "t has a home");
+        let h = (an8.home.as_slice()[2] / 8) << 10;
+        let (w8, _) = code_of(&ld, release, 8);
+        let b8 = find_word(w8.as_slice(), 0, bl_mask, bl);
+        let st = find_word(w8.as_slice(), 0, 0xffff_ffe0u32, 0xf900_03e0u32 | h);
+        let ld8 = find_word(w8.as_slice(), b8, 0xffff_ffe0u32, 0xf940_03e0u32 | h);
+        debug.assert(b8 < w8.len() && st < b8 && ld8 < w8.len(), "t stored before the call, loaded after");
+
+        // h's result a is in x0 and b = a + 1 elsewhere; the call needs b in x0 and a in x1, so a
+        // moves to x1 before b to x0, or through a park.
+        let (w9, _) = code_of(&ld, release, 9);
+        let c1 = find_word(w9.as_slice(), 0, bl_mask, bl);
+        let c2 = find_word(w9.as_slice(), c1 + 1, bl_mask, bl);
+        let mut regs = vec.Vec::<u32>.new();
+        debug.assert(c2 < w9.len() && run_moves(w9.as_slice(), c1 + 1, c2, 100u32, &mut regs), "only moves stage the arguments");
+        debug.assert(regs.as_slice()[0] == 100u32 && regs.as_slice()[1] == 0u32, "x0 = a + 1, x1 = a");
+    }
+}
+
+// IR text of `t.far(n)`: b0 branches to b1 or b2, each `n` multiplies by distinct 64-bit
+// constants (several words each), whichever comes second is more than `n` multiplies away, and
+// b3, where both meet, holds sixteen values at once, more than the cache's registers.
+fn far_text(n: u32) -> read.Loaded {
+    let mut o = vec.Vec::<u8>.new();
+    let head = [
+        "stave.ir 4 \"aarch64-linux\" debug checked",
+        "type t0 int u 64",
+        "type t1 bool",
+        "fn @0 t.far(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = eq t1 %0 0",
+        "  cbr %1 b1() b2()",
+    ];
+    for i in 0..head.len() {
+        bytes.push_str(&mut o, head[i]);
+        o.push(10);
+    }
+    let mut next: u32 = 2;
+    for blk in 1u32..3 {
+        bytes.push_str(&mut o, "b");
+        bytes.push_u32(&mut o, blk);
+        bytes.push_str(&mut o, "():\n");
+        let mut prev: u32 = 0;
+        for k in 0u32..n {
+            bytes.push_str(&mut o, "  %");
+            bytes.push_u32(&mut o, next);
+            bytes.push_str(&mut o, " = mul.wrap t0 %");
+            bytes.push_u32(&mut o, prev);
+            bytes.push_str(&mut o, " ");
+            bytes.push_u64(&mut o, 0x1234_5678_9abc_def1u64 +% ((k + blk * n) as u64) *% 0x1_0001_0001u64);
+            o.push(10);
+            prev = next;
+            next = next + 1;
+        }
+        bytes.push_str(&mut o, "  br b3(%");
+        bytes.push_u32(&mut o, prev);
+        bytes.push_str(&mut o, ")\n");
+    }
+    let x = next;
+    bytes.push_str(&mut o, "b3(%");
+    bytes.push_u32(&mut o, x);
+    bytes.push_str(&mut o, ": t0):\n");
+    for j in 1u32..17 {
+        bytes.push_str(&mut o, "  %");
+        bytes.push_u32(&mut o, x + j);
+        bytes.push_str(&mut o, " = add.wrap t0 %");
+        bytes.push_u32(&mut o, x);
+        bytes.push_str(&mut o, " ");
+        bytes.push_u32(&mut o, j);
+        o.push(10);
+    }
+    let mut acc = x + 1;
+    for j in 2u32..17 {
+        bytes.push_str(&mut o, "  %");
+        bytes.push_u32(&mut o, x + 15 + j);
+        bytes.push_str(&mut o, " = add.wrap t0 %");
+        bytes.push_u32(&mut o, acc);
+        bytes.push_str(&mut o, " %");
+        bytes.push_u32(&mut o, x + j);
+        o.push(10);
+        acc = x + 15 + j;
+    }
+    bytes.push_str(&mut o, "  ret %");
+    bytes.push_u32(&mut o, acc);
+    bytes.push_str(&mut o, "\n}\n");
+    let ld = read.read(o.as_slice());
+    debug.assert(ld.ok(), "IR text reads");
+    return ld;
+}
+
+// `str xT, [sp, #imm]` words of `ws`.
+fn frame_stores(ws: &[u32]) -> usize {
+    let mut n: usize = 0;
+    for i in 0..ws.len() {
+        if (ws[i] & 0xffc0_03e0u32) == 0xf900_03e0u32 { n = n + 1; }
+    }
+    return n;
+}
+
+test fn veneer_round_keeps_the_homes_of_evicted_values() {
+    // Near: no veneer; the values b3 evicts get homes (the frame holds more than fp, lr and the
+    // param's home).
+    let near = far_text(4u32);
+    let (wn, fr_near) = code_of(&near, false, 0);
+    debug.assert(wn.len() * 4 < 0x8000 && fr_near > 32, "near: evicted values get homes");
+    // Far: b0's branch to the second block is more than 1 MiB away, so the body is emitted again
+    // with veneers (`b.cond`, `cbz` or `cbnz` over the next word, then `b`); that round keeps the
+    // same homes.
+    let far = far_text(56000u32);
+    let (ws, fr) = code_of(&far, false, 0);
+    debug.assert(ws.len() * 4 > 0x20_0000, "more than 2 MiB of code");
+    let mut veneer = false;
+    for i in 0..ws.len() - 1 {
+        let w = ws.as_slice()[i];
+        let cond = (w & 0xff00_0010u32) == 0x5400_0000u32 || (w & 0x7e00_0000u32) == 0x3400_0000u32;
+        if cond && ((w >> 5) & 0x7_ffffu32) == 2u32 && (ws.as_slice()[i + 1] & 0xfc00_0000u32) == 0x1400_0000u32 {
+            veneer = true;
+        }
+    }
+    debug.assert(veneer, "a veneer reaches the second block");
+    debug.assert(fr == fr_near && frame_stores(ws.as_slice()) == frame_stores(wn.as_slice()), "far: the same homes and stores");
 }

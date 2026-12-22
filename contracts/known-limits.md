@@ -15,13 +15,12 @@ Every hole found was fixed and the fix reviewed; holes of the same kinds may rem
 Memory safety is the aim, not a proof: the borrow checker is young, and soundness bugs are
 expected. A safe program that corrupts memory is a compiler bug.
 
-- Unsafe code in `std` and `runtime` was checked against the borrow model by reading it. Thread
-  start (`clone`) and the system-call paths do not run under the interpreter, so their unsafe code
-  was read, not run under borrow tracking or the memory mode.
+- Unsafe code in `std` and `runtime` was checked against the borrow model by reading it; no tool
+  runs it under a memory or borrow tracker.
 - Unsafe code in the built-in packages, and C code, are trusted not to write function values into
   places the compiler tracks. This is an obligation, not a check.
 - Races through raw pointers or `UnsafeCell` are the author's obligation (the undefined-behaviour
-  list of `LANG.md` section 3). Nothing checks them, in the compiler or in the interpreter.
+  list of `LANG.md` section 3). Nothing checks them.
 
 ### Deadlocks
 
@@ -30,8 +29,7 @@ expected. A safe program that corrupts memory is a compiler bug.
 holds, a loop that spins on `try_lock` or an atomic until another thread acts (livelock), and a
 panic report stuck on a full stderr pipe. The table is in [std/README.md](../std/README.md).
 
-Lock-order tracking at run time and an interpreter scheduler are not built. The interpreter runs a
-spawned body on its one thread, at the join, in spawn order (see 2).
+Lock-order tracking at run time is not built.
 
 ### Stack bound
 
@@ -73,8 +71,8 @@ The checker computes a stack size for every thread whose calls cannot reach a ca
   `main`.
 - The `StackOverflow` report covers the stack of `main` and of at most 1,024 spawned threads that
   are started and not yet joined. A thread started past that runs, but an overflow of its stack
-  ends the process by SIGSEGV: no report line, no exit 101. The guard region below the stack still
-  faults. A `par_for` inside a `par_for` body can pass the limit from 33 CPUs on.
+  ends the process by SIGSEGV after the `signal: SIGSEGV` line of any other fault, not the
+  `StackOverflow` report and exit 101. The guard region below the stack still faults. A `par_for` inside a `par_for` body can pass the limit from 33 CPUs on.
 
 ### Allocation failure
 
@@ -105,53 +103,14 @@ program that does not run it.
   `fn f(n: u32) -> u32 without(io) { return n; noisy(); }`; the same after a call to a `-> never`
   fn, after `break` in a loop, and `if false { noisy(); }`. Delete the dead call.
 
-## 2. What the interpreter's checking does not see
-
-The test harness and the fuzzer run programs in the IR interpreter with borrow tracking (a tag per
-reference, a permission per byte) and a memory mode (use after free, double free, out of bounds,
-uninitialised reads). `check` runs the positive conformance programs under it and the fuzzer runs
-generated programs under it: it is the oracle that finds checker holes. `stave run --interp` runs
-a program under it, with the host [cli.md](cli.md) "Interpreter" describes (empty standard input,
-no files). Its limits:
-
-- A verdict covers the run it saw: this input, this schedule. Other inputs and interleavings are
-  not judged. A broken `from` clause is reported only for a call that breaks it, and not through
-  raw pointers.
-- The interpreter runs spawned bodies on one thread, each at its join. There is no data-race
-  detection. A program in which one thread waits for another before the join (a spin on an atomic)
-  never ends there; the gate lists such programs as not runnable.
-- Leaks, destructors that never run, and hangs are reported by neither mode.
-- The memory mode, not the tracker, finds out-of-bounds accesses, reads of bytes never written,
-  and a second `free`. Neither finds a misaligned plain load or store. In every mode the
-  interpreter faults a misaligned atomic, `load_aligned`, `store_aligned` or streaming store, a
-  call through a function value at other params or another return type than it was made at, and
-  a call of words that no function was made into.
-- The captures of a function value are not walked: a function value that is a param, a field or a
-  result is not judged for what it captures, and its captures are not protected by a call. A value
-  with more than 4096 reference words is not judged for a `from` clause.
-- A pointer that lost its tag (integer arithmetic other than `+` and `-`, the bytes of a reference
-  copied one by one, a pointer from `extern "C"` or a system call) acts as the root of its
-  allocation: its accesses can hide conflicts a finer rule would report, and two such pointers
-  never conflict. Accesses made by `extern "C"` code and the kernel are not seen at all.
-- Moves are tracked less exactly than the rules say: the moves of a guarded or-pattern have no row,
-  and a drop of a moved-out place is reported only when the destructor's glue reads it.
-- Programs that contain `unsafe` are not required to run clean in `check`, and the fuzzer's
-  programs come from fixed classes of borrow constructs: a hole outside them is not found by it.
-- The interpreter does not read `[run] stack`. It has two limits of its own, both trap
-  `StackOverflow` (exit 101, the same report line as a native overflow): 20,000 live frames, and
-  8 MiB for the slots of all live frames together. `rec fn depth(n: u64) -> u64` with
-  `depth(30000)` runs natively and exits 101 there; a fn with `let mut a: [u8; 9000000] = [0;
-  9000000];` runs natively and traps there, and so do two nested calls that hold 4,300,000 bytes
-  each.
-
-## 3. Valid programs the checker rejects
+## 2. Valid programs the checker rejects
 
 - `*g.get_mut() = *g.get() + 1;` on a `MutexGuard` is E0501: the left place is borrowed before the
   right side is read. Write `let x = *g.get(); *g.get_mut() = x + 1;`.
 - Lock holding is judged per local type, not per value (E1405). A local whose type can hold a guard
   (`Option<MutexGuard<..>>`, `vec.Vec<MutexGuard<..>>`, an enum with a guard variant) counts as
-  holding one while it is in scope: `g = Option.None;` does not release it; an empty
-  `vec.Vec<MutexGuard<..>>` blocks the lock that is pushed into it; a closure that takes the guard
+  holding one while it is in scope, until an assignment to the whole local drops its old value
+  (`g = Option.None;` releases the guard); an empty `vec.Vec<MutexGuard<..>>` blocks the lock that is pushed into it; a closure that takes the guard
   out of a captured `Option` and drops it leaves its caller holding it; an array
   `[E.G(guard), E.K(l)]` is judged as if the guard could be held while `l` drops, though elements
   drop in index order. Release a guard by moving it: `mem.drop(g)`, or a `match` whose every arm
@@ -185,12 +144,13 @@ no files). Its limits:
   with a `vec.Vec` field); a child type without drop glue (`next: Option<&mut N>`) or `&`
   children (`vec.Vec<&N>`) are accepted. Keep the nodes in one `vec.Vec<N>` and name children by
   index (`kids: vec.Vec<u32>`).
-- `c.select(f, g)` of two function items is a call result, which has the plain fn type: where
-  `fn() without(io)` is expected, `run(c.select(p1, p2))` is E1403 even when neither prints, though
-  `run(p1)` and `run(if c then p1 else p2)` are accepted. Bind each item to a local of the wanted
-  type first (`let a: fn() -> u32 without(io) = p1;`) and select between the locals. A value
-  `if` or `select` that mixes an item with the clause and one without is E0201: convert the one
-  without it alone first.
+- `c.select(f, g)` of two function items is a call result, which has the plain fn type of its
+  operands: where `fn() without(io)` is expected, `run(c.select(p1, p2))` is E1403 even when
+  neither prints, though `run(p1)` and `run(if c then p1 else p2)` are accepted. Items that carry
+  the clause themselves are accepted. Bind each item to a local of the wanted type first (`let a:
+  fn() -> u32 without(io) = p1;`) and select between the locals. A value `if` or `select` that
+  mixes an item with the clause and one without is E0201: convert the one without it alone
+  first.
 - A fn value read out of an array, a tuple or the arms of an `if` is not followed: a call through it
   reaches every function value of its type. Given `fn a() {}` and `fn b() { call(); }`, with `b`
   used as a value somewhere (`let keep: fn() = b;`),
@@ -266,7 +226,7 @@ no files). Its limits:
   then [1; N] else [2; N];` is rejected from N = 140,929,000 and its frame is the sum, 5N + 44
   bytes. Keep a large array in a `vec.Vec`, or in a part of the fn that is split off.
 
-## 4. Rules that are deliberate
+## 3. Rules that are deliberate
 
 These keep the checker small and its rules checkable; each has a rewrite. They reject programs
 that would run.
@@ -300,7 +260,7 @@ that would run.
 - **Each cast of a `&mut` to a raw pointer is a new reborrow.** `m as *mut T` is `&mut *m`, so
   two casts of one `m` are two exclusive borrows: after `let p = m as *mut u32; let q = m as *mut
   u32;`, a write through `q` (or through `m`) makes `p` unusable, and using `p` is undefined
-  behaviour that borrow tracking reports. The compiler accepts it and the native program runs.
+  behaviour (borrow-model.md M4, M7). The compiler accepts it and the native program runs.
   Cast once and copy the pointer: `let q = p;`.
 - **`Drop` impls only on a struct or enum of the same package** (E0419). A `Drop` impl may not
   overlap a `Copy` impl by head (E0416), even if no instance is both. A destructor is no function
@@ -324,7 +284,7 @@ that would run.
 - **A `Drop` impl on a call cycle needs `rec fn drop`** (E1402).
 - **One type depth limit (1,000)**: a type nested deeper is E0005.
 
-## 5. Targets and tooling
+## 4. Targets and tooling
 
 - Linux only.
 - `check` accepts some programs that `build` cannot build; the build exits 2 with a reason:
@@ -337,10 +297,17 @@ that would run.
     `check --target aarch64-linux`, and the AArch64 build fails with "reference to fn `main.w`
     without a body". A written `fn(f32x8) -> f32 needs(avx2)` type is E0702 there. Call `w`
     where the fn has `needs(avx2)`, or use `f32x4` (a value of it builds).
-- stage1 (the compiler written in Stave, not the one `stave` runs) checks a body at most 64 times:
-  each check collects the trait questions it can ask, and the next one starts with their answers. A
-  body that still waits after the 64th leaves the expressions that depend on a missing answer
-  untyped (`?` in the `types` dump), and stage1 reports no diagnostic for them.
+- `stave` checks a body at most 64 times: each check collects the trait questions it can ask, and
+  the next one starts with their answers. A body that still waits after the 64th leaves the
+  expressions that depend on a missing answer untyped (`?` in the `types` dump), and `stave`
+  reports no diagnostic for them.
+- `stave` refuses (exit 2, stage `typeck`) a program whose call graph reaches 2,097,152 nodes,
+  where the registry gives E0902 case `graph`, and one whose graph has more than a tenth of that
+  when the graph may lack some nodes (a body or call it does not decide). Reaching the
+  limit is slow when instances branch: a `Drop` impl of `W<T>` that makes a `W<Option<T>>` and a
+  `W<Option<(T, u8)>>`, and a `main` that makes a `W<u32>` (15 lines), is refused after about
+  75 s and 5 GB: the graph spends about six times as long on each of its nodes as on a plain fn's.
+  Stop the type arguments from growing.
 - `thread.par_for` and `par_for_mut` start their threads at every call and join them before
   returning; there is no pool. A call uses one worker per CPU of the affinity mask, the caller
   included, and at most one per index. A call in a loop pays the thread starts every time, and a
@@ -358,4 +325,10 @@ that would run.
     `add 8` appears once in the code, with 4,500 twice.
 - No C interop yet: `extern "C"` imports check, but a program that reaches one cannot be built
   (there is no C linker step), and `[target.<T>.link]` is reserved ([cli.md](cli.md)).
+- On x86-64 and AArch64 Linux, an `extern "C"` export entered from foreign code runs without the
+  runtime's start-up (`runtime.start.entry`): no thread pointer is set, the CPU feature word is
+  not filled, no signal stack or SIGSEGV handler is installed, and no stack is mapped. Its
+  behaviour is undefined until the C link step exists and defines how foreign code enters a
+  program. On wasm32 the runtime state is statically initialized, so a host may call an export
+  without `_start`.
 - GPU: design only. There is no PTX back end and no kernel checks beyond the front end.

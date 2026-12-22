@@ -1,0 +1,45 @@
+//~ CHECK-ONLY
+// Number literals the lexer takes whole and the checker rejects: a radix prefix is lowercase and
+// is followed by a digit of its radix, an exponent has its digit at once, and the tail after the
+// digits must be a suffix of the literal's rule (E0203 `malformed`).
+fn prefixes() {
+    let upper_hex: u32 = 0X1F; //~ ERROR E0203
+    let upper_bin: u32 = 0B1; //~ ERROR E0203
+    let upper_oct: u32 = 0O7; //~ ERROR E0203
+    let no_hex_digit: u32 = 0x; //~ ERROR E0203
+    let only_separator: u32 = 0x_; //~ ERROR E0203
+    let bin_only_separator: u32 = 0b_; //~ ERROR E0203
+    let bin_not_binary: u32 = 0b2; //~ ERROR E0203
+    let oct_not_octal: u32 = 0o8; //~ ERROR E0203
+    let bin_after_digit: u32 = 0b102; //~ ERROR E0203
+}
+
+fn tails() {
+    let bad_int_suffix: u32 = 5u7; //~ ERROR E0203
+    let radix_float_suffix: f32 = 0b1f32; //~ ERROR E0203
+    let hex_float_suffix: f32 = 0x1u32f32; //~ ERROR E0203
+    let bare_u: u32 = 0b101u; //~ ERROR E0203
+    let exp_no_digit: f64 = 1e; //~ ERROR E0203
+    let exp_separator: f64 = 1e_5; //~ ERROR E0203
+    let frac_exp_no_digit: f64 = 1.5e; //~ ERROR E0203
+    let frac_exp_separator: f64 = 1.5e_5; //~ ERROR E0203
+    let frac_exp_separator_only: f64 = 1.5e_; //~ ERROR E0203
+    let exp_separator_suffix: f32 = 2.0e_f32; //~ ERROR E0203
+    let upper_exp_separator: f64 = 1.5E_5; //~ ERROR E0203
+    let float_int_suffix: f64 = 1.5i32; //~ ERROR E0203
+    let float_u8_suffix: f64 = 1.0u8; //~ ERROR E0203
+}
+
+fn accepted() {
+    let lead: u32 = 007;
+    let twice: u32 = 1__0;
+    let under: u8 = 1_u8;
+    let hex: u8 = 0x_FFu8;
+    let exp: f64 = 1E5;
+    let exp_sign: f64 = 1e+5;
+    let float_suffix: f32 = 1f32;
+}
+
+fn main() -> i32 {
+    return 0;
+}

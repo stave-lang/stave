@@ -1,0 +1,52 @@
+//~ STDOUT static_images_shared_parts.stdout
+//~ EXIT 0
+// The images of statics whose types share parts, laid out after the code asked for some of
+// those layouts: a struct holding another static's type, an array of it, arrays of distinct
+// lengths and an array of arrays, each read back field by field.
+import std.io;
+
+struct P {
+    pub a: u8,
+    pub b: u32,
+}
+
+struct Q {
+    pub p: P,
+    pub c: u16,
+    pub xs: [u8; 3],
+}
+
+static SQ: Q = Q.{ p: P.{ a: 7u8, b: 70000u32 }, c: 513u16, xs: [1u8, 2u8, 3u8] };
+static SP: P = P.{ a: 9u8, b: 5u32 };
+static SPS: [P; 2] = [P.{ a: 1u8, b: 2u32 }, P.{ a: 3u8, b: 4u32 }];
+static A1: [u16; 1] = [21u16];
+static A2: [u16; 2] = [22u16, 23u16];
+static A3: [u32; 3] = [24u32, 25u32, 26u32];
+static A4: [[u8; 2]; 2] = [[27u8, 28u8], [29u8, 30u8]];
+
+fn sizes() -> usize {
+    return size_of::<Q>() + size_of::<[P; 2]>() + size_of::<[u16; 2]>();
+}
+
+fn main() -> i32 {
+    let n = sizes();
+    let q: &Q = &SQ;
+    let qa = q.p.a;
+    let qb = q.p.b;
+    let qc = q.c;
+    let qx = q.xs[0] as u32 + q.xs[1] as u32 + q.xs[2] as u32;
+    io.print(f"{n} {qa} {qb} {qc} {qx}\n");
+    let p: &P = &SP;
+    let pa = p.a;
+    let pb = p.b;
+    let ps: &[P; 2] = &SPS;
+    let s0 = ps[0].a as u32 + ps[0].b;
+    let s1 = ps[1].a as u32 + ps[1].b;
+    io.print(f"{pa} {pb} {s0} {s1}\n");
+    let a1 = A1[0];
+    let a2 = A2[0] + A2[1];
+    let a3 = A3[0] + A3[1] + A3[2];
+    let a4 = A4[0][0] as u32 + A4[0][1] as u32 + A4[1][0] as u32 + A4[1][1] as u32;
+    io.print(f"{a1} {a2} {a3} {a4}\n");
+    return 0;
+}

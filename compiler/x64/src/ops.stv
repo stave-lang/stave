@@ -1599,9 +1599,11 @@ impl cg.Cg {
                 } else {
                     k = c.lo as% u8;
                 }
+                // a 32-bit shift zero-extends its result: the `u32` value is normalized
+                let zx32 = is_shl && t.bits == 32 && !t.signed;
                 let r = self.take_g(a)?;
-                if k != 0 { cg.ck(self.a.shift_ri(sop, asm.Size.Q, asm.Rm.R(r), k))?; }
-                if is_shl { self.norm(r, t)?; }
+                if k != 0 { cg.ck(self.a.shift_ri(sop, if zx32 then asm.Size.D else asm.Size.Q, asm.Rm.R(r), k))?; }
+                if is_shl && !zx32 { self.norm(r, t)?; }
                 return self.bind_g(v, r);
             }
             Option.None => {}
@@ -2103,8 +2105,9 @@ impl cg.Cg {
         return Result.Err(cg.bad("unknown float format"));
     }
 
-    // Converts the f16 (`bf16`: bf16) bits in g to an f32 in x, exactly; a NaN becomes the
-    // canonical quiet NaN with its sign kept.
+    // Converts the f16 (`bf16`: bf16) bits in g to an f32 in x, exactly. An f16 NaN keeps its
+    // payload and is made quiet, as `vcvtph2ps` and AArch64 `fcvt` do; a bf16 NaN becomes the
+    // quiet NaN of its sign, as on AArch64.
     pub fn half_to_f32(&mut self, g: asm.Gpr, bf16: bool, x: asm.Xmm) -> Result<(), cg.Fault> {
         let special = self.a.new_label();
         let sub = self.a.new_label();
@@ -2133,7 +2136,14 @@ impl cg.Cg {
         cg.ck(self.a.bind(special))?;
         cg.ck(self.a.test_ri(asm.Size.D, asm.Rm.R(cg.S0), mmask))?;
         cg.ck(self.a.jcc(asm.Cond.E, inf))?;
-        cg.ck(self.a.mov_ri(asm.Size.D, cg.S1, 0x7fc0_0000))?;
+        if bf16 {
+            cg.ck(self.a.mov_ri(asm.Size.D, cg.S1, 0x7fc0_0000))?;
+        } else {
+            self.a.mov_rr(asm.Size.D, cg.S1, cg.S0);
+            cg.ck(self.a.alu_ri(inst.AluOp.And, asm.Size.D, cg.S1, 0x3ff))?;
+            cg.ck(self.a.shift_ri(inst.ShiftOp.Shl, asm.Size.D, asm.Rm.R(cg.S1), 13))?;
+            cg.ck(self.a.alu_ri(inst.AluOp.Or, asm.Size.D, cg.S1, 0x7fc0_0000))?;
+        }
         cg.ck(self.a.jmp(sign))?;
         cg.ck(self.a.bind(inf))?;
         cg.ck(self.a.mov_ri(asm.Size.D, cg.S1, 0x7f80_0000))?;
@@ -2783,7 +2793,7 @@ impl cg.Cg {
             pat.push((bits >> (((k % w) * 8) as% i64)) as% u8);
         }
         let m = self.vpool_mem(pat.as_slice());
-        self.vload(cg.xs0(), m, 16)?;
+        self.agg_load16(cg.xs0(), m)?;
         self.agg_steps(d, Option.None, size, false)?;
         return Result.Ok(true);
     }

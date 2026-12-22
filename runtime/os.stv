@@ -57,6 +57,8 @@ pub const SYS_DUP3: usize = 42;
 pub const SYS_CHDIR: usize = 43;
 pub const SYS_PPOLL: usize = 44;
 pub const SYS_UTIMENSAT: usize = 45;
+pub const SYS_GETTID: usize = 46;
+pub const SYS_TGKILL: usize = 47;
 
 // ---- Linux ABI constants (identical on x86-64 and AArch64) ----
 pub const EPERM: isize = 1;
@@ -162,6 +164,7 @@ pub const MFD_CLOEXEC: u32 = 1;
 pub const MFD_EXEC: u32 = 16;
 pub const EBADF: isize = 9;
 pub const POLLIN: u16 = 1;
+pub const POLLOUT: u16 = 4;
 pub const POLLERR: u16 = 8;
 pub const POLLHUP: u16 = 16;
 
@@ -238,11 +241,16 @@ fn stat_u64(st: &[u8], off: usize) -> u64 {
 }
 
 // The time at byte `off` of a `struct stat` filled by `fstat` (`STAT_MTIME_OFF`, `STAT_CTIME_OFF`)
-// in nanoseconds since the Unix epoch; 0 for a time before it.
+// in nanoseconds since the Unix epoch; 0 for a time before it, the largest u64 for one past what
+// a u64 of nanoseconds holds (after the year 2554; tmpfs, btrfs and NFS store such times).
 pub fn stat_time_ns(st: &[u8], off: usize) -> u64 {
     let s = stat_u64(st, off) as% i64;
     if s < 0 { return 0; }
-    return (s as% u64) *% 1000000000 +% stat_u64(st, off + 8);
+    let ns = stat_u64(st, off + 8);
+    let max: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+    // s * 1e9 + ns <= max exactly when s <= (max - ns) / 1e9, so the wrapping ops below never wrap
+    if (s as% u64) > (max - ns) / 1000000000 { return max; }
+    return (s as% u64) *% 1000000000 +% ns;
 }
 
 pub fn lseek(fd: i32, off: i64, whence: i32) -> isize {
@@ -387,6 +395,18 @@ pub fn getpid() -> i32 {
 
 pub fn kill(pid: i32, sig: i32) -> isize {
     return unsafe("kill takes no memory and changes none") sys.sc2(SYS_KILL, pid as% usize, sig as% usize);
+}
+
+// The calling thread's kernel id (the process id for the thread running main).
+pub fn gettid() -> i32 {
+    let r = unsafe("gettid takes no memory") sys.sc0(SYS_GETTID);
+    return r as% i32;
+}
+
+// Sends sig to thread tid of process tgid alone: unlike kill, no other thread of the process
+// can take it.
+pub fn tgkill(tgid: i32, tid: i32, sig: i32) -> isize {
+    return unsafe("tgkill takes no memory and changes none") sys.sc3(SYS_TGKILL, tgid as% usize, tid as% usize, sig as% usize);
 }
 
 // A copy of this process: 0 in the child, the child's id in the parent, or -errno. `clone` with

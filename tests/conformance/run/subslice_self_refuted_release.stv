@@ -1,0 +1,44 @@
+//~ ARGS --release
+//~ EXIT 101
+//~ STDOUT subslice_self_refuted.stdout
+//~ STDERR-CONTAINS "panic: Bounds at subslice_self_refuted_release.stv:11:14"
+// The release build of `subslice_self_refuted`: a sub-slice whose range refutes itself builds,
+// and traps `Bounds` where it is reached.
+import std.env;
+import std.io;
+
+fn after(xs: &[u32], a: usize) -> usize {
+    return xs[a + 1..a].len();
+}
+
+fn incl(xs: &[u32], a: usize) -> usize {
+    let s = &xs[a..=xs.len()];
+    return s.len();
+}
+
+fn beyond(xs: &[u32], a: usize) -> usize {
+    return xs[a..xs.len() + 4].len();
+}
+
+fn fixed(xs: &[u32; 8], a: usize) -> usize {
+    return xs[a..xs.len() + 4].len();
+}
+
+fn local(a: usize) -> usize {
+    let arr: [u32; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+    let s = &arr[a..arr.len() + 4];
+    return s.len();
+}
+
+fn main() -> i32 {
+    let arr: [u32; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+    let k = env.count();
+    if k > 100 {
+        let n = incl(&arr, k) + beyond(&arr, k) + fixed(&arr, k) + local(k);
+        io.print(f"{n}\n");
+    }
+    io.print("start\n");
+    let m = after(&arr, 2);
+    io.print("not reached\n");
+    return m as% i32;
+}

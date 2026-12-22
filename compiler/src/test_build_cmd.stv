@@ -5,6 +5,7 @@
 // metadata extraction, and end-to-end debug and `--release` in-memory static ELF64 builds.
 import build_cmd;
 import dump_stats;
+import dup;
 import files;
 import fmt_cmd;
 import generated.version;
@@ -84,7 +85,7 @@ fn run_with(pkg_name: &str, is_lib: bool, manifest_txt: &str, sub_src: &str, mai
 
 // Package pkg_name (main_src its root module, sub_src its `sub` module if any) with a small
 // runtime and std, built as cli says.
-fn run_cli(pkg_name: &str, is_lib: bool, manifest_txt: &str, sub_src: &str, main_src: &str, cli: &build_cmd.Cli) -> build_cmd.BuildOut {
+pub fn run_cli(pkg_name: &str, is_lib: bool, manifest_txt: &str, sub_src: &str, main_src: &str, cli: &build_cmd.Cli) -> build_cmd.BuildOut {
     let mut k = test_kit.kit();
     let m = k.package(pkg_name, false, true, is_lib);
     let r = k.package("runtime", true, false, false);
@@ -119,6 +120,16 @@ fn run_cli(pkg_name: &str, is_lib: bool, manifest_txt: &str, sub_src: &str, main
 
 fn run_pkg(pkg_name: &str, is_lib: bool, manifest_txt: &str, main_src: &str, is_build: bool, release: bool, target_str: &str, out_opt: Option<&str>, dumps: u32, json: bool) -> build_cmd.BuildOut {
     return run_with_dir(pkg_name, is_lib, manifest_txt, "", main_src, is_build, release, target_str, out_opt, dumps, "", json);
+}
+
+// `stave check` (`build_cmd.REPORT_NONE`), or the check of `stave loops` or `stave dup` (`report`),
+// of package `app` with root module src (`run_cli`)
+pub fn run_report(src: &str, report: u8, json: bool) -> build_cmd.BuildOut {
+    let mut cli = build_cmd.Cli.defaults(false);
+    cli.root = string.String.from_str("app");
+    cli.json = json;
+    cli.report = report;
+    return run_cli("app", false, "", "", src, &cli);
 }
 
 test fn cli_parses_build_check_and_rejects_invalid_args() {
@@ -485,11 +496,11 @@ const CYCLE_UNMARKED: &str = "import std.util;\nfn down(n: u64) -> u64 {\n    if
 
 // The root rel of the repository, over the std and runtime on disk.
 fn run_root(rel: &str, is_build: bool) -> build_cmd.BuildOut {
-    return run_root_in(rel, is_build, false);
+    return run_root_in(rel, is_build, false, build_cmd.REPORT_NONE);
 }
 
-// As `run_root`; effects: `stage1 effects`.
-fn run_root_in(rel: &str, is_build: bool, effects: bool) -> build_cmd.BuildOut {
+// As `run_root`; effects: `stave effects`; report: the check of `stave loops` or `stave dup`.
+fn run_root_in(rel: &str, is_build: bool, effects: bool, report: u8) -> build_cmd.BuildOut {
     let std_p = test_kit.repo("std");
     let rt_p = test_kit.repo("runtime");
     let path = test_kit.repo(rel);
@@ -499,6 +510,7 @@ fn run_root_in(rel: &str, is_build: bool, effects: bool) -> build_cmd.BuildOut {
     let mut cli = build_cmd.Cli.defaults(is_build);
     cli.root = string.String.from_str(path.as_str());
     cli.effects = effects;
+    cli.report = report;
     return build_cmd.execute_set(&cli, &fl, &set, &tgt);
 }
 
@@ -1058,14 +1070,54 @@ test fn copies_of_one_fn_repeating_a_cycle_give_one_error() {
     }
 }
 
-test fn a_cycle_through_a_once_fn_value_is_reported() {
-    // a cycle through a fn value a `Once` calls: the graph is whole and every body's error state
-    // decided, so `check` and `effects` print stage0's E1402, no report
-    let want = ":24:12: error[E1402]: recursive call cycle `main.init -> main.init`: `main.init` is not a `rec fn`\n  :24:12: `main.init` calls the next fn of the cycle here\n  fix: mark every fn of the recursion `rec fn` (its depth then has no static bound), or rewrite it as a loop\n";
-    for k in 0u32..2u32 {
-        let r = run_root_in("tests/conformance/effects/fn_value_writes/once_ptr_store.stv", false, k == 1u32);
-        debug.assert(r.code == fmt_cmd.EXIT_USER && r.effects.is_none() && text.eq_str(without_file(r.err.as_slice(), "once_ptr_store.stv").as_slice(), want), "check and effects print stage0's E1402, exit 1");
+test fn a_once_reentered_through_a_fn_value_is_reported() {
+    // a `Once` init calls a fn value written by `*p` that asks the same `Once`: the init is only
+    // passed to `get_or_init`, so no call cycle; `check`, `effects`, `loops`, and `dup` print
+    // E1405 and exit 1, `loops` and `dup` with no report
+    let want = ":29:18: error[E1405]: `main.main` acquires `Once<u32, 1>` (rank 1) while it holds `Once<u32, 1>` (rank 1): locks are taken in increasing rank order\n  :29:18: acquires rank 1 here\n  :25:12: call on the way\n  :14:17: call on the way\n  fix: release the guard before this call, give `Once<u32, 1>` a rank above 1, or take two mutexes of one rank together with `sync.lock_pair`\n";
+    let reports = [build_cmd.REPORT_NONE, build_cmd.REPORT_NONE, build_cmd.REPORT_LOOPS, build_cmd.REPORT_DUP];
+    for k in 0..reports.len() {
+        let r = run_root_in("tests/conformance/effects/fn_value_writes/once_ptr_store.stv", false, k == 1, reports[k]);
+        debug.assert(r.code == fmt_cmd.EXIT_USER && text.eq_str(without_file(r.err.as_slice(), "once_ptr_store.stv").as_slice(), want), "check, effects, loops, and dup print E1405, exit 1");
+        debug.assert(r.loops.is_none() && r.dup.is_none(), "no loop or dup report");
     }
+}
+
+// Programs only the passes after the call graph reject: the effect pass (E1401, E0217) and the
+// rank check (E1405). `loops` and `dup` exit and print as `check` does, with no report; a program
+// the check passes gets the report, and its warnings are printed only next to an error.
+test fn loops_and_dup_reject_what_check_rejects() {
+    let srcs = [
+        "rec fn down(n: u32) -> u32 without(rec) {\n    if n == 0 { return 0; }\n    return down(n - 1);\n}\nfn main() {\n    let _ = down(1);\n}\n",
+        "fn five() -> u32 ensures(result == 5) {\n    return 4;\n}\nfn main() {\n    let _ = five();\n}\n",
+        "import std.sync;\nfn inv() {\n    let a = sync.Mutex::<u32, 2>.new(1);\n    let b = sync.Mutex::<u32, 1>.new(2);\n    let ga = a.lock();\n    let gb = b.lock();\n}\nfn main() {\n    inv();\n}\n",
+    ];
+    let codes = ["E1401", "E0217", "E1405"];
+    for k in 0..srcs.len() {
+        for j in 0u32..2u32 {
+            let chk = run_report(srcs[k], build_cmd.REPORT_NONE, j == 1u32);
+            debug.assert(chk.code == fmt_cmd.EXIT_USER && test_kit.has(chk.err.as_slice(), codes[k]), "check rejects it");
+            let lp = run_report(srcs[k], build_cmd.REPORT_LOOPS, j == 1u32);
+            debug.assert(lp.code == chk.code && lp.err.as_slice().eq(chk.err.as_slice()) && lp.loops.is_none(), "loops rejects it as check does");
+            let dp = run_report(srcs[k], build_cmd.REPORT_DUP, j == 1u32);
+            debug.assert(dp.code == chk.code && dp.err.as_slice().eq(chk.err.as_slice()) && dp.dup.is_none(), "dup rejects it as check does");
+        }
+    }
+    let ok_src = "fn sum(xs: &[u32]) -> u32 {\n    let mut s = 0u32;\n    for i in 0..xs.len() {\n        s +%= xs[i];\n    }\n    return s;\n}\nrec fn one() -> u32 {\n    return 1;\n}\nfn main() {\n    let a = [1u32, 2u32];\n    let _ = sum(&a) + one();\n}\n";
+    let chk = run_report(ok_src, build_cmd.REPORT_NONE, false);
+    debug.assert(chk.code == fmt_cmd.EXIT_OK && test_kit.has(chk.err.as_slice(), "warning[E1411]"), "check passes it with a warning");
+    let lp = run_report(ok_src, build_cmd.REPORT_LOOPS, false);
+    let listed = match &lp.loops {
+        Option.Some(t) => test_kit.has(t.as_slice(), " main.sum range "),
+        Option.None => false,
+    };
+    debug.assert(lp.code == fmt_cmd.EXIT_OK && lp.err.len() == 0 && listed, "loops: the report, no warning");
+    let dp = run_report(ok_src, build_cmd.REPORT_DUP, false);
+    let compared = match &dp.dup {
+        Option.Some(o) => o.status == dup.REP_OK,
+        Option.None => false,
+    };
+    debug.assert(dp.code == fmt_cmd.EXIT_OK && dp.err.len() == 0 && compared, "dup: the report, no warning");
 }
 
 test fn an_instance_past_stage0s_limits_is_rejected() {
@@ -1175,7 +1227,7 @@ test fn an_unresolved_call_refuses_check() {
     // dispatch arms naming no valid declaration: stage0 reports E0705 and stage1 matches it on
     // check, build, and effects without a refusal
     for k in 0u32..3u32 {
-        let r = run_root_in("tests/conformance/dispatch/neg_dispatch_arm_dispatch.stv", k == 1u32, k == 2u32);
+        let r = run_root_in("tests/conformance/dispatch/neg_dispatch_arm_dispatch.stv", k == 1u32, k == 2u32, build_cmd.REPORT_NONE);
         let err = r.err.as_slice();
         debug.assert(r.code == fmt_cmd.EXIT_USER && test_kit.has(err, "error[E0705]") && !test_kit.has(err, "not implemented yet"), "check, build, effects: E0705 with exit 1, no refusal");
     }

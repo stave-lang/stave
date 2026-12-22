@@ -1,0 +1,136 @@
+stave.ir 4 "x86_64-linux-v2" release checked
+type t0 int u 8
+type t1 int u 32
+type t2 int u 64
+type t3 int s 8
+type t4 int s 32
+type t5 int s 16
+type t6 int u size
+type t7 float 64
+type t8 bool
+type t9 char
+type t10 vec t1 4
+type t11 vec t7 2
+type t12 vec t3 16
+fn @0 main.wrap64(t2) -> t2 {
+b0(%0: t2):
+  %1 = mul.wrap t2 %0 8
+  %2 = mul.wrap t2 %0 6
+  %3 = mul.wrap t2 9223372036854775808 %0
+  %4 = xor t2 %1 %2
+  %5 = xor t2 %4 %3
+  ret %5
+}
+fn @1 main.wrap_narrow(t1, t3) -> t1 {
+b0(%0: t1, %1: t3):
+  %2 = mul.wrap t1 16 %0
+  %3 = mul.wrap t3 %1 -128
+  %4 = mul.wrap t3 %1 -64
+  %5 = xor t3 %3 %4
+  %6 = cast.wrap t1 %5
+  %7 = xor t1 %2 %6
+  ret %7
+}
+fn @2 main.bounded(t1, t0, t5, t8, t9) -> t6 {
+b0(%0: t1, %1: t0, %2: t5, %3: t8, %4: t9):
+  %5 = cast t6 %0
+  %6 = mul t6 %5 8
+  %7 = div t1 %0 8
+  %8 = mul t1 %7 8
+  %9 = and t0 %1 15
+  %10 = mul t0 %9 16
+  %11 = cast t4 %2
+  %12 = mul t4 %11 65536
+  %13 = shr t1 %0 3
+  %14 = mul t1 %13 8
+  %15 = rem t1 %0 100
+  %16 = mul t1 4 %15
+  %17 = mul.sat t0 %9 16
+  %18 = cast t2 %3
+  %19 = mul t2 %18 8
+  %20 = cast t1 %4
+  %21 = mul t1 %20 1024
+  %22 = cast t6 %8
+  %23 = xor t6 %6 %22
+  %24 = cast t6 %10
+  %25 = xor t6 %23 %24
+  %26 = cast.wrap t6 %12
+  %27 = xor t6 %25 %26
+  %28 = cast t6 %14
+  %29 = xor t6 %27 %28
+  %30 = cast t6 %16
+  %31 = xor t6 %29 %30
+  %32 = cast t6 %17
+  %33 = xor t6 %31 %32
+  %34 = cast t6 %19
+  %35 = xor t6 %33 %34
+  %36 = cast t6 %21
+  %37 = xor t6 %35 %36
+  ret %37
+}
+fn @3 main.unbounded(t1, t0, t5, t4) -> t6 {
+b0(%0: t1, %1: t0, %2: t5, %3: t4):
+  %4 = mul t1 %0 8
+  %5 = and t0 %1 31
+  %6 = mul t0 %5 16
+  %7 = cast t4 %2
+  %8 = mul t4 %7 131072
+  %9 = mul.sat t0 %1 16
+  %10 = mul t4 %3 4
+  %11 = mul t1 %0 1
+  %12 = cast t6 %4
+  %13 = cast t6 %6
+  %14 = xor t6 %12 %13
+  %15 = cast.wrap t6 %8
+  %16 = xor t6 %14 %15
+  %17 = cast t6 %9
+  %18 = xor t6 %16 %17
+  %19 = cast.wrap t6 %10
+  %20 = xor t6 %18 %19
+  %21 = cast t6 %11
+  %22 = xor t6 %20 %21
+  %23 = cast.wrap t1 %2
+  %24 = mul t1 %23 65536
+  %25 = cast t6 %24
+  %26 = xor t6 %22 %25
+  ret %26
+}
+fn @4 main.same(t2, t1, t7, t4) -> t2 {
+b0(%0: t2, %1: t1, %2: t7, %3: t4):
+  %4 = sub t2 %0 %0
+  %5 = sub.wrap t1 %1 %1
+  %6 = sub.sat t4 %3 %3
+  %7 = sub t7 %2 %2
+  %8 = cast.sat t2 %7
+  %9 = cast t2 %5
+  %10 = cast.wrap t2 %6
+  %11 = add t2 %4 %8
+  %12 = xor t2 %11 %9
+  %13 = xor t2 %12 %10
+  ret %13
+}
+fn @5 main.lanes(t10, t11) -> t10 {
+b0(%0: t10, %1: t11):
+  %2 = vec.splat t10 8
+  %3 = vec.mul.wrap t10 %0 %2
+  %4 = vec.splat t10 6
+  %5 = vec.mul.wrap t10 %4 %0
+  %6 = vec.sub.wrap t10 %0 %0
+  %7 = vec.sub.sat t10 %3 %3
+  %8 = vec.sub t11 %1 %1
+  %9 = vec.bitcast t10 %8
+  %10 = vec.xor t10 %3 %5
+  %11 = vec.xor t10 %10 %6
+  %12 = vec.xor t10 %11 %7
+  %13 = vec.xor t10 %12 %9
+  ret %13
+}
+fn @6 main.lanes8(t12) -> t12 {
+b0(%0: t12):
+  %1 = vec.splat t12 -128
+  %2 = vec.mul.wrap t12 %1 %0
+  %3 = vec.splat t12 -64
+  %4 = vec.mul.wrap t12 %0 %3
+  %5 = vec.xor t12 %2 %4
+  ret %5
+}

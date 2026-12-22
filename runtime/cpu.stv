@@ -152,13 +152,11 @@ pub fn features() -> u64 {
 }
 
 // One dispatch trace line (`dispatch: <fn> -> <arm>\n`, a string literal) in one write, so lines
-// of concurrent threads never interleave.
+// of concurrent threads never interleave; on a full non-blocking stderr it waits for room as a
+// panic report does (panic.write_line).
 pub fn trace(line: &str) {
     let parts = unsafe("a &str is (data pointer, byte length)") *(&line as *const &str as *const [usize; 2]);
-    loop {
-        let r = unsafe("parts is the (data, length) of line, which stays readable during the call") os.write(os.STDERR, parts[0] as *const u8, parts[1]);
-        if r != -os.EINTR { return; }
-    }
+    unsafe("parts is the (data, length) of line, which stays readable during the call") { panic.write_line(os.STDERR, parts[0] as *const u8, parts[1]); }
 }
 
 fn unsupported(missing: u64) -> never {
@@ -316,7 +314,7 @@ impl Msg {
     // Writes the line to the diagnostic channel and exits 101.
     fn fail(&self) -> never {
         let p = &self.b as *const [u8; MSG_CAP] as *const u8;
-        let r = unsafe("p..p+n lies inside self.b") os.write(os.STDERR, p, self.n);
+        unsafe("p..p+n lies inside self.b") { panic.write_line(os.STDERR, p, self.n); }
         os.exit_group(panic.EXIT_PANIC);
     }
 }

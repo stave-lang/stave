@@ -1,0 +1,32 @@
+//~ CHECK-ONLY
+// The iterator value of a `for` is a temporary that ends with the loop: an item that borrows
+// from it and is kept past the loop is E0501 (case `temporary-loop`); the kept item also holds
+// the iterator across iterations, which is the plain case.
+view struct G { pub r: &u32 }
+
+struct Lend { v: u32, n: u32 }
+
+impl Lend {
+    fn next(&mut self) -> Option<G> from self {
+        if self.n == 0 {
+            return Option.None;
+        }
+        self.n = self.n - 1;
+        self.v = self.v + 1;
+        return Option.Some(G.{ r: &self.v });
+    }
+}
+
+fn kept_from_temp() -> u32 {
+    let z: u32 = 0;
+    let mut keep = G.{ r: &z };
+    for g in Lend.{ v: 0, n: 2 } { //~ ERROR E0501
+        //~^ ERROR E0501
+        keep = g;
+    }
+    return *keep.r;
+}
+
+fn main() -> i32 {
+    return 0;
+}

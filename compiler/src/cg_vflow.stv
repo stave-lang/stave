@@ -121,6 +121,9 @@ pub struct Fl {
     pub tbad: bool,
     pub cast: bool,
     pub unit_open: bool,
+    // user code holds `unsafe` (`cg_whole.user_unsafe`): every value is a member, and every
+    // field's slot and every slot of a node not built in is untracked (`widen`)
+    pub wide: bool,
     // the key of `fn()` once looked up (`unit_fn_key`)
     pub unit_key: u32,
     pub unit_keyed: bool,
@@ -130,6 +133,15 @@ pub struct Fl {
     pub cast_sub_lo: vec.Vec<u32>,
     pub cast_sub_args: vec.Vec<u32>,
     pub refused_nodes: vec.Vec<u32>,
+    // escapes (`build_all`): the key of each slot; the tokens of the body being read whose value a
+    // tracked flow takes (`accept`), and the token `classify_raw` last resolved; the values and
+    // slots whose value reaches a place no slot tracks; the nodes whose bodies' events are read
+    pub slot_key: vec.Vec<u64>,
+    pub acc: umap.Map,
+    pub land: u32,
+    pub esc_node: vec.Vec<u32>,
+    pub esc_slot: vec.Vec<u32>,
+    pub read: vec.Vec<u32>,
 }
 
 pub fn flow_new() -> Fl {
@@ -180,6 +192,7 @@ pub fn flow_new() -> Fl {
         thr_started: umap.Map.new(),
         bad: false,
         tbad: false,
+        wide: false,
         cast: false,
         unit_open: false,
         unit_key: NONE,
@@ -189,6 +202,12 @@ pub fn flow_new() -> Fl {
         cast_sub_lo: col.filled(1, 0u32),
         cast_sub_args: vec.Vec::<u32>.new(),
         refused_nodes: vec.Vec::<u32>.new(),
+        slot_key: vec.Vec::<u64>.new(),
+        acc: umap.Map.new(),
+        land: NONE,
+        esc_node: vec.Vec::<u32>.new(),
+        esc_slot: vec.Vec::<u32>.new(),
+        read: vec.Vec::<u32>.new(),
     };
 }
 
@@ -206,8 +225,29 @@ impl Fl {
         if v == n {
             self.top.push(false);
             self.unk.push(unk_new);
+            self.slot_key.push(k);
         }
         return v;
+    }
+
+    // The token `classify_raw` last resolved is taken by a tracked flow.
+    pub fn accept(&mut self) {
+        if self.land != NONE { let _ = self.acc.insert(self.land as u64, 1); }
+    }
+
+    // What source (src, val) holds reaches a place no slot tracks.
+    pub fn escape(&mut self, src: u8, val: u32) {
+        if src == SRC_NODE {
+            self.esc_node.push(val);
+        } else if src == SRC_NODES {
+            let lo = self.cn_lo.as_slice()[val as usize] as usize;
+            let n = self.cn_n.as_slice()[val as usize] as usize;
+            for q in 0..n {
+                self.esc_node.push(self.cn_vals.as_slice()[lo + q]);
+            }
+        } else if src == SRC_LOCAL || src == SRC_FIELD {
+            self.esc_slot.push(val);
+        }
     }
 
     // Stores node list `vals` as a `SRC_NODES` set and returns `(SRC_NODES, set_id)`.
@@ -404,6 +444,7 @@ fn push_const_match(fl: &mut Fl, b: u32) -> (u8, u32) {
 // Returns `(SRC_FN_ITEM, lo)` when `whole_builtins` hits an uncached `C_FN_ITEM` row.
 pub fn classify_raw(x: &In, fl: &mut Fl, r_lo: &[u32], r_node: &[u32], of_decl: &[u32], it: u32, base: usize, e: usize, allow_consts: bool) -> (u8, u32) {
     let tree = x.tree;
+    fl.land = NONE;
     let mut cur = e;
     loop {
         let end = tree.tok_end.as_slice()[cur] - 1;
@@ -415,6 +456,7 @@ pub fn classify_raw(x: &In, fl: &mut Fl, r_lo: &[u32], r_node: &[u32], of_decl: 
             if ck == tc_facts.C_FN_ITEM && (k == node_kinds.KIND_PRIMARY || k == node_kinds.KIND_POSTFIX) {
                 let (lo, hi) = x.fx.at(z);
                 if hi == lo + 1 && x.fx.kind.as_slice()[lo] == tc_facts.T_FN {
+                    fl.land = z;
                     if !x.whole_builtins {
                         let d = x.fx.decl.as_slice()[lo];
                         let to = if d == NONE || d as usize >= of_decl.len() then NONE else of_decl[d as usize];
@@ -428,7 +470,10 @@ pub fn classify_raw(x: &In, fl: &mut Fl, r_lo: &[u32], r_node: &[u32], of_decl: 
             }
             if k == node_kinds.KIND_POSTFIX {
                 let (lo, hi) = x.fx.at(z);
-                if hi == lo + 1 && x.fx.kind.as_slice()[lo] == tc_facts.T_FIELD { return field_src(x, fl, x.fx.decl.as_slice()[lo], x.fx.idx.as_slice()[lo]); }
+                if hi == lo + 1 && x.fx.kind.as_slice()[lo] == tc_facts.T_FIELD {
+                    fl.land = z;
+                    return field_src(x, fl, x.fx.decl.as_slice()[lo], x.fx.idx.as_slice()[lo]);
+                }
             }
             if k != node_kinds.KIND_UNARY && k != node_kinds.KIND_POSTFIX { break; }
             let ks = tree.kids.row(c);
@@ -439,18 +484,23 @@ pub fn classify_raw(x: &In, fl: &mut Fl, r_lo: &[u32], r_node: &[u32], of_decl: 
         if tree.kind.as_slice()[c] != node_kinds.KIND_PRIMARY { return (SRC_TOP, NONE); }
         if x.ix.tk(a) == terminals.T_KW_FN {
             let i = search.lower_bound(r_lo, a);
-            if i < r_lo.len() && r_lo[i] == a { return (SRC_NODE, r_node[i]); }
+            if i < r_lo.len() && r_lo[i] == a {
+                fl.land = a;
+                return (SRC_NODE, r_node[i]);
+            }
             return (SRC_UNSUP, NONE);
         }
         if x.ix.tk(a) == terminals.T_KW_SELF && end == a {
             if !x.whole_builtins { return (SRC_UNSUP, NONE); }
             let b = local_at(x, it, base, c);
             if b == NONE as usize { return (SRC_TOP, NONE); }
+            fl.land = a;
             return if allow_consts then push_const_match(fl, b as% u32) else (SRC_LOCAL, b as% u32);
         }
         if x.ix.tk(a) == terminals.T_IDENT && end == a {
             let b = local_at(x, it, base, c);
             if b == NONE as usize { return (SRC_TOP, NONE); }
+            fl.land = a;
             return if x.whole_builtins && allow_consts then push_const_match(fl, b as% u32) else (SRC_LOCAL, b as% u32);
         }
         if x.ix.tk(a) == terminals.T_L_PAREN && x.ix.mate(a) == end && x.ix.tk(end - 1) != terminals.T_COMMA {
@@ -555,6 +605,7 @@ pub fn body_flow(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, fl: 
             if cg_drops.binds(x.t, tree.kind.as_slice()[pat], pt) && fnish_sub(tab, x.ix, st_ix, x.whole_builtins, x.loc[pat]) {
                 simple.push(pat as% u32);
                 let (s, v) = classify_raw(x, fl, ranges.r_lo.as_slice(), ranges.r_node.as_slice(), of_decl, it, base, init, true);
+                fl.accept();
                 let (s2, v2) = src_slot_for(fl, x, n, s, v);
                 ev_slot.push(src_slot_for(fl, x, n, SRC_LOCAL, pat as% u32).1);
                 ev_src.push(s2);
@@ -567,9 +618,14 @@ pub fn body_flow(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, fl: 
             let rhs = base + ks[2] as usize;
             if !fnish_sub(tab, x.ix, st_ix, x.whole_builtins, x.nty[rhs]) { continue; }
             let (s, v) = classify_raw(x, fl, ranges.r_lo.as_slice(), ranges.r_node.as_slice(), of_decl, it, base, rhs, true);
+            let rhs_land = fl.land;
             let (s2, v2) = src_slot_for(fl, x, n, s, v);
             let (ts, tv) = classify_raw(x, fl, ranges.r_lo.as_slice(), ranges.r_node.as_slice(), of_decl, it, base, lhs, false);
             if ts == SRC_LOCAL || ts == SRC_FIELD {
+                // the target is written, not read
+                fl.accept();
+                fl.land = rhs_land;
+                fl.accept();
                 let (_, slot) = src_slot_for(fl, x, n, ts, tv);
                 ev_slot.push(slot);
                 ev_src.push(s2);
@@ -591,6 +647,7 @@ pub fn body_flow(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, fl: 
                 let (fs, fv) = field_src(x, fl, sd, idx);
                 if fs != SRC_FIELD { continue; }
                 let (s, v) = classify_raw(x, fl, ranges.r_lo.as_slice(), ranges.r_node.as_slice(), of_decl, it, base, e, true);
+                fl.accept();
                 let (s2, v2) = src_slot_for(fl, x, n, s, v);
                 let (_, slot) = src_slot_for(fl, x, n, fs, fv);
                 ev_slot.push(slot);
@@ -698,7 +755,11 @@ pub fn body_flow(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, fl: 
                 fl.unit_open = true;
             } else if !dead && uk != NONE {
                 let i = search.lower_bound(ranges.r_lo.as_slice(), a);
-                if i < ranges.r_lo.len() && ranges.r_lo.as_slice()[i] == a { member(fl, uk, ranges.r_node.as_slice()[i], a); }
+                if i < ranges.r_lo.len() && ranges.r_lo.as_slice()[i] == a {
+                    // std's code runs it through an untracked value
+                    member(fl, uk, ranges.r_node.as_slice()[i], a);
+                    fl.esc_node.push(ranges.r_node.as_slice()[i]);
+                }
             }
             continue;
         }
@@ -751,6 +812,7 @@ pub fn body_flow(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, fl: 
             g_open[fl.s_from.as_slice()[i] as usize] = true;
         }
     }
+    if x.whole_builtins { body_escapes(x, ranges, st_ix, fl, n, it, base, lo, top, rows, ft.as_slice(), fc.as_slice()); }
     for j in 0..ev_slot.len() {
         let s = ev_slot.as_slice()[j];
         if follow {
@@ -759,6 +821,143 @@ pub fn body_flow(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, fl: 
             fl.unk.as_mut_slice()[s as usize] = true;
         }
     }
+}
+
+// The values and slots of node n's body (rows lo..top, target rows `rows`; field steps by token
+// `ft`, called `fc`) that reach a place no slot tracks: each closure literal, fn item made a value,
+// use of a fn-typed binding, and read of a tracked field at a token no tracked flow took (`accept`:
+// a callee, a copy into a slot, an argument delivered to params). Code in a dead arm never runs.
+fn body_escapes(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, fl: &mut Fl, n: u32, it: u32, base: usize, lo: usize, top: usize, rows: &[u32], ft: &[u32], fc: &[bool]) {
+    let tree = x.tree;
+    fl.read.push(n);
+    for r in lo..top {
+        let a = tree.tok.as_slice()[r];
+        if tree.kind.as_slice()[r] != node_kinds.KIND_PRIMARY || x.ix.tk(a) != terminals.T_KW_FN { continue; }
+        if cg_whole.in_dead_arm(ranges, a) || fl.acc.get(a as u64) != NONE { continue; }
+        let i = search.lower_bound(ranges.r_lo.as_slice(), a);
+        if i < ranges.r_lo.len() && ranges.r_lo.as_slice()[i] == a { fl.esc_node.push(ranges.r_node.as_slice()[i]); }
+    }
+    for j in 0..rows.len() {
+        let r = rows[j] as usize;
+        let k = x.fx.kind.as_slice()[r];
+        let tok = x.fx.tok.as_slice()[r];
+        if (k != tc_facts.T_FN && k != tc_facts.T_FIELD) || x.ix.tk(tok) == terminals.T_L_PAREN { continue; }
+        if cg_whole.in_dead_arm(ranges, tok) || fl.acc.get(tok as u64) != NONE { continue; }
+        if k == tc_facts.T_FN {
+            let (hit, flo, fcnt) = fl.cached_fn_item(r as% u32);
+            if !hit { continue; }
+            for fi in 0..fcnt as usize {
+                fl.esc_node.push(fl.fn_item_vals.as_slice()[flo as usize + fi]);
+            }
+            continue;
+        }
+        let (fs, fv) = field_src(x, fl, x.fx.decl.as_slice()[r], x.fx.idx.as_slice()[r]);
+        if fs != SRC_FIELD { continue; }
+        let i = search.lower_bound(ft, tok);
+        if i < ft.len() && ft[i] == tok && fc[i] { continue; }
+        let (_, slot) = src_slot_for(fl, x, n, fs, fv);
+        fl.esc_slot.push(slot);
+    }
+    let ulo = search.lower_bound(x.sg.cx.uses.key.as_slice(), search.pair(it, (lo - base) as% u32));
+    let uhi = search.lower_bound(x.sg.cx.uses.key.as_slice(), search.pair(it, (top + 1 - base) as% u32));
+    for u in ulo..uhi {
+        if x.sg.cx.uses.tag.as_slice()[u] != resolve.TAG_LOCAL { continue; }
+        let b = base + x.sg.cx.uses.target.as_slice()[u] as usize;
+        let bk = tree.kind.as_slice()[b];
+        if bk != node_kinds.KIND_PARAM && bk != node_kinds.KIND_SELF_PARAM && bk != node_kinds.KIND_PATTERN && bk != node_kinds.KIND_FIELD_PAT { continue; }
+        if !fnish_sub(&x.sg.cx.tab, x.ix, st_ix, x.whole_builtins, x.loc[b]) { continue; }
+        let mut un = base + (x.sg.cx.uses.key.as_slice()[u] & 0xffff_ffff) as usize;
+        // a chain's head is keyed at its `Postfix`: the use is its first `Primary`
+        if tree.kind.as_slice()[un] == node_kinds.KIND_POSTFIX && tree.kids.row(un).len() > 0 {
+            let h = base + tree.kids.row(un)[0] as usize;
+            if x.t.start.as_slice()[tree.tok.as_slice()[h] as usize] == x.sg.cx.uses.off.as_slice()[u] { un = h; }
+        }
+        let ua = tree.tok.as_slice()[un];
+        if cg_whole.in_dead_arm(ranges, ua) { continue; }
+        let plain = tree.kind.as_slice()[un] == node_kinds.KIND_PRIMARY && x.t.start.as_slice()[ua as usize] == x.sg.cx.uses.off.as_slice()[u] && tree.tok_end.as_slice()[un] == ua + 1;
+        if plain && fl.acc.get(ua as u64) != NONE { continue; }
+        let (_, slot) = src_slot_for(fl, x, n, SRC_LOCAL, b as% u32);
+        fl.esc_slot.push(slot);
+        // the binding's values read as constants (`push_const_match`)
+        for ci in 0..fl.const_bind.len() {
+            if fl.const_bind.as_slice()[ci] != (b as% u32) { continue; }
+            let clo = fl.const_lo.as_slice()[ci] as usize;
+            let cn = fl.const_n.as_slice()[ci] as usize;
+            for q in clo..clo + cn {
+                fl.esc_node.push(fl.const_vals.as_slice()[q]);
+            }
+        }
+    }
+}
+
+// The values that reach a place no slot tracks, per node of n (`build_all`): those `escape`d, those
+// a slot takes that is untracked, escapes, or belongs to a node whose body's events were not read
+// (a param's: what it does with its argument is not known), and those copied into such a slot.
+pub fn escaped(fl: &Fl, n: usize) -> vec.Vec<bool> {
+    let ns = fl.top.len();
+    let mut leak = col.filled(ns, false);
+    let mut read = col.filled(n, false);
+    for i in 0..fl.read.len() {
+        let v = fl.read.as_slice()[i] as usize;
+        if v < n { read.as_mut_slice()[v] = true; }
+    }
+    let mut work = vec.Vec::<u32>.new();
+    for s in 0..ns {
+        let k = fl.slot_key.as_slice()[s];
+        let owner = (k >> 32) as usize;
+        let unread = k & FIELD_BIT == 0 && (owner >= n || !read.as_slice()[owner]);
+        if fl.top.as_slice()[s] || unread {
+            leak.as_mut_slice()[s] = true;
+            work.push(s as% u32);
+        }
+    }
+    for i in 0..fl.esc_slot.len() {
+        let s = fl.esc_slot.as_slice()[i] as usize;
+        if s < ns && !leak.as_slice()[s] {
+            leak.as_mut_slice()[s] = true;
+            work.push(s as% u32);
+        }
+    }
+    // copies in reverse: a slot copied into a leaking one leaks
+    let mut clo = col.filled(ns + 1, 0u32);
+    for j in 0..fl.p_to.len() {
+        let d = fl.p_to.as_slice()[j] as usize;
+        let c = clo.as_slice()[d + 1] + 1;
+        clo.as_mut_slice()[d + 1] = c;
+    }
+    for i in 0..ns {
+        let c = clo.as_slice()[i + 1] + clo.as_slice()[i];
+        clo.as_mut_slice()[i + 1] = c;
+    }
+    let mut fill = col.filled(ns, 0u32);
+    let mut cfrom = col.filled(fl.p_to.len(), 0u32);
+    for j in 0..fl.p_to.len() {
+        let d = fl.p_to.as_slice()[j] as usize;
+        let at = clo.as_slice()[d] + fill.as_slice()[d];
+        cfrom.as_mut_slice()[at as usize] = fl.p_from.as_slice()[j];
+        let c = fill.as_slice()[d] + 1;
+        fill.as_mut_slice()[d] = c;
+    }
+    while work.len() > 0 {
+        let d = work.as_slice()[work.len() - 1] as usize;
+        work.truncate(work.len() - 1);
+        for e in clo.as_slice()[d]..clo.as_slice()[d + 1] {
+            let s = cfrom.as_slice()[e as usize] as usize;
+            if leak.as_slice()[s] { continue; }
+            leak.as_mut_slice()[s] = true;
+            work.push(s as% u32);
+        }
+    }
+    let mut esc = col.filled(n, false);
+    for i in 0..fl.esc_node.len() {
+        let v = fl.esc_node.as_slice()[i] as usize;
+        if v < n { esc.as_mut_slice()[v] = true; }
+    }
+    for j in 0..fl.c_slot.len() {
+        let v = fl.c_node.as_slice()[j] as usize;
+        if v < n && leak.as_slice()[fl.c_slot.as_slice()[j] as usize] { esc.as_mut_slice()[v] = true; }
+    }
+    return esc;
 }
 
 // The tables a built-in package's bodies add to (fn items made values, closure literals, `spawn`
@@ -823,11 +1022,30 @@ pub fn collect_site_targets(fl: &Fl, sets: &[vec.Vec<u32>], members: &[u64], si:
     }
 }
 
+// Marks untracked the slots from `lo` on that user `unsafe` code may write through an
+// address: a field's (a pointer to any part of a value reaches all of it) and those of a node not
+// built in (`lib` per node: an instance of a built-in package's fn, whose locals no user code
+// holds the address of). The slots so far: the next call's `lo`.
+pub fn widen(fl: &mut Fl, lib: &[bool], lo: usize) -> usize {
+    let ns = fl.slot_key.len();
+    for s in lo..ns {
+        let k = fl.slot_key.as_slice()[s];
+        let n = (k >> 32) as usize;
+        if (k & FIELD_BIT) != 0 || n >= lib.len() || !lib[n] { fl.top.as_mut_slice()[s] = true; }
+    }
+    return ns;
+}
+
 // Sorts and deduplicates `(m_key, m_node)` pairs while keeping the first recording-order `m_site`.
-pub fn prepare_members(fl: &mut Fl) -> vec.Vec<u64> {
+// With escapes (`esc` per node, none: every value), a value is a member only when it escapes or
+// its key's table takes values no event shows (open, or a cast may rewrite its values).
+pub fn prepare_members(fl: &mut Fl, esc: &[bool]) -> vec.Vec<u64> {
     let mut mkeys = vec.Vec::<u64>.with_capacity(fl.m_key.len());
     for j in 0..fl.m_key.len() {
-        mkeys.push(search.pair(fl.m_key.as_slice()[j], fl.m_node.as_slice()[j]));
+        let k = fl.m_key.as_slice()[j];
+        let v = fl.m_node.as_slice()[j] as usize;
+        let keep = esc.len() == 0 || (v < esc.len() && esc[v]) || fl.k_open.as_slice()[k as usize] || fl.k_poison.as_slice()[k as usize];
+        mkeys.push(if keep then search.pair(k, v as% u32) else 0xffff_ffff_ffff_ffff);
     }
     let mp = sort.sort_perm(mkeys.as_slice());
     let mut sorted = vec.Vec::<u64>.with_capacity(mp.len());
@@ -836,7 +1054,7 @@ pub fn prepare_members(fl: &mut Fl) -> vec.Vec<u64> {
     for j in 0..mp.len() {
         let idx = mp.as_slice()[j] as usize;
         let mk = mkeys.as_slice()[idx];
-        if mk == last_mk { continue; }
+        if mk == last_mk || mk == 0xffff_ffff_ffff_ffff { continue; }
         last_mk = mk;
         sorted.push(mk);
         fl.m_site_sorted.push(fl.m_site.as_slice()[idx]);
@@ -985,6 +1203,8 @@ fn postfix_flow(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, fl: &
             if dead || (x.whole_builtins && x.kn_run_queued != NONE && d == x.kn_run_queued) { continue; }
             let fr = inst.row_at(x.ix, lp - 1, tc_facts.T_FIELD);
             let (s, v) = if fr != NONE then field_src(x, fl, x.fx.decl.as_slice()[fr as usize], x.fx.idx.as_slice()[fr as usize]) else if lp - 1 == prim_end then classify_raw(x, fl, ranges.r_lo.as_slice(), ranges.r_node.as_slice(), of_decl, it, base, prim, true) else (SRC_TOP, NONE);
+            // the callee is called, not copied
+            if fr == NONE && lp - 1 == prim_end { fl.accept(); }
             let (s2, v2) = src_slot_for(fl, x, n, s, v);
             let b = x.ix.tk(lp - 1);
             let cname = cg_whole.callee_name(x.ix, lp);
@@ -999,6 +1219,8 @@ fn postfix_flow(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, fl: &
                     let e = base + aks[j] as usize;
                     if !fnish_sub(tab, x.ix, st_ix, x.whole_builtins, x.nty[e]) { continue; }
                     let (as0, av0) = classify_raw(x, fl, ranges.r_lo.as_slice(), ranges.r_node.as_slice(), of_decl, it, base, e, true);
+                    // delivered to the params of each value the callee holds (`flow_edges`)
+                    fl.accept();
                     let (as2, av2) = src_slot_for(fl, x, n, as0, av0);
                     fl.sa_idx.push(j as% u32);
                     fl.sa_src.push(as2);

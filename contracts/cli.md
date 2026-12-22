@@ -10,8 +10,8 @@ compiler's own; a built program's exit codes are in LANG.md §3 (101 on a panic)
 |---|---|
 | `stave build [PATH] [--release] [--target T] [--alloc-check] [--names] [-o OUT] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human\|json] [--timings]` | Build a static executable (`PATH` defaults to `.`) |
 | `stave check [PATH] [--release] [--target T] [--suggest[=SEL]] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human\|json] [--timings]` | Parse, resolve, type check, borrow check, and check deny clauses (`without(..)`). No codegen. `--suggest`: also the suggestions ([suggestions.md](suggestions.md)) |
-| `stave run [PATH [ARGS...]] [--release] [--target T] [--alloc-check] [--diagnostics human\|json] [-- ARGS...]` | Build in memory, then exec. `--target` only runnable host targets or `gpu-sm86`; otherwise E1001 |
-| `stave test [PATH] [--release] [--target T] [--filter S [--exact]] [--runner CMD] [--input N] [--timeout S] [-j N] [--shard K/N]` | Build and run `test fn`s and the conformance files (`--case NAME`: internal single-test child mode). `--filter S` selects those whose name contains `S`; with `--exact`, the one named `S` (`main.sums`; `--exact` without `--filter`: exit 2). `--input N` runs only input N of the selected `test fn`: a selection of no `test fn`, of several, or of one without parameters is exit 2, and so is a PKG_DIR without `stave.toml`. `--runner` wraps wasm32 execution. `--timeout S` limits the run time of each test process (default 60 s; 0: no limit). `-j N` (`--jobs N`, `-jN`, `-j=N`; 1 to 4096; default `STAVE_JOBS` when it is such a count, else the CPU count; never more than the CPU count, which honours the affinity mask and cgroup v2 `cpu.max` quotas) runs at most N `test fn` processes at once: the x86-64 `test fn`s without parameters, which share one linked executable, run first, then the others one at a time. The report does not depend on N: a `test fn` that timed out while another test process ran runs again alone, that run counts, and a stderr line names it with both times. `--shard K/N` (a package only, not with `--input`; 1 ≤ K ≤ N ≤ 4096) runs only the selected `test fn`s whose selection index i has i mod N = K − 1, and the summary counts those; the conformance case of the package runs in every shard. `STAVE_TEST_TIMES=1` adds a stderr line per `test fn` with the wall time of its process; `STAVE_TEST_VERIFY_LINK=1` also links each shared executable on its own, compares the two, and prints `stave: test fns: N shared executables equal their own links` (a difference is an internal error, exit 3). A target the CPU cannot run reports `not run` (E1001), never `ok`; `--target gpu-sm86` is exit 2 (below) |
+| `stave run [PATH [ARGS...]] [--release] [--target T] [--alloc-check] [--diagnostics human\|json] [-- ARGS...]` | Build in memory, then exec. `--target` only a target this CPU can run or `gpu-sm86`: an x86-64 target it cannot run is E1001 (exit 1), any other target is refused at `codegen` (exit 2) |
+| `stave test [PATH] [--release] [--target T] [--filter S [--exact]] [--runner CMD] [--input N] [--timeout S] [-j N] [--shard K/N]` | Build and run `test fn`s and the conformance files (`--case NAME`: internal single-test child mode). `--filter S` selects those whose name contains `S`; with `--exact`, the one named `S` (`main.sums`; `--exact` without `--filter`: exit 2). `--input N` runs only input N of the selected `test fn`: a selection of no `test fn`, of several, or of one without parameters is exit 2, and so is a PKG_DIR without `stave.toml`. `--runner` wraps wasm32 execution. `--timeout S` limits the run time of each test process (default 60 s; 0: no limit). `-j N` (`--jobs N`, `-jN`, `-j=N`; 1 to 4096; default `STAVE_JOBS` when it is such a count, else the CPU count; never more than the CPU count, which honours the affinity mask and cgroup v2 `cpu.max` quotas) runs at most N `test fn` processes at once: the x86-64 `test fn`s without parameters, which share one linked executable, run first, then the others one at a time. The report does not depend on N: a `test fn` that timed out while another test process ran runs again alone, that run counts, and a stderr line names it with both times. `--shard K/N` (a package only, not with `--input`; 1 ≤ K ≤ N ≤ 4096) runs only the selected `test fn`s whose selection index i (the position in the report of an unsharded run) has i mod N = K − 1, and the summary counts those; the conformance case of the package runs in every shard. `STAVE_TEST_TIMES=1` adds a stderr line per `test fn` with the wall time of its process; `STAVE_TEST_VERIFY_LINK=1` also links each shared executable on its own, compares the two, and prints `stave: test fns: N shared executables equal their own links` (a difference is an internal error, exit 3). A target the CPU cannot run reports `not run` (E1001), never `ok`; `--target gpu-sm86` is exit 2 (below) |
 | `stave effects [PKG_DIR] [--json]` | List the effect set of each fn of the program's own packages |
 | `stave loops [PKG_DIR] [--target T] [--json] [--all]` | List the loops of the root package with their form and class |
 | `stave dup [PKG_DIR] [--target T] [--all] [--min-size N] [--json \| --baseline FILE \| --write-baseline FILE]` | List the classes of fns with the same code and the re-declared consts; with `--baseline`, fail on a new class |
@@ -28,10 +28,20 @@ compiler's own; a built program's exit codes are in LANG.md §3 (101 on a panic)
 | `stave build --watch`, `stave daemon status\|stop\|evict [PKG_DIR]` | Planned: resident GPU compiler daemon ([resident-protocol.md](resident-protocol.md)) |
 
 Usage errors print `stave: <msg>\nrun \`stave --help\` for usage\n` on stderr and exit 2. Usage
-messages for unimplemented flags (`--features`, `--compiler`, `--cache`, `--alloc-check` outside `build` and `run`, `--watch`,
-`--dump`, `--dump-dir`, `--interp`, `--timings`, `--runner`, `--diagnostics` per subcommand rules)
+messages for unimplemented flags (`--features`, `--cache`, `--alloc-check` outside `build` and `run`, `--watch`,
+`--dump`, `--dump-dir`, `--timings`, `--runner`, `--diagnostics` per subcommand rules; `--compiler` on every
+command but `explain`, `effects`, and `dup`, which accept it and ignore it, below)
 are exit 2 (`\`stave <cmd>\` does not take <flag>`), and any other flag is an unknown flag. Internal
 errors print `stave: internal compiler error: ...` and exit 3.
+
+Help: `-h` or `--help` after a command prints that command's usage line on stdout and exits 0;
+`stave --help` prints the list of commands and the usage of `build` and `check`; `stave` with no
+argument prints the `build`/`check` usage on stderr and exits 2. `stave ir check|fmt|elide|opt`
+take no `-h`: it is read as a file name (exit 2), while `ir build` and `ir emit` print their usage.
+
+`--compiler auto|cpu|gpu` is accepted by `explain`, `effects`, and `dup` and changes nothing there;
+`effects` and `dup` also refuse a missing or other value and a second `--compiler` (`given twice`).
+Every other command refuses it (`\`stave loops\` does not take --compiler`).
 
 A program construct the compiler does not implement yet is **refused** with exit 2 and last stderr
 line ``stave: `<stage>` is not implemented yet for this program: <reason>``, where `<stage>` is one
@@ -64,9 +74,10 @@ Outputs and statuses of the code-generating commands:
   executes the ELF image from memory (`std.process.run_image`: an anonymous memory file, `execve` of
   `/proc/self/fd/N`) with argv `NAME ARGS...`, this environment, working directory, inherited stdio,
   and no time limit, exiting with the program's status (`128 + n` when killed by signal `n`). `ARGS`
-  are the words after `PATH` that are not flags, plus everything after `--`. A target this CPU
-  cannot run is E1001 (exit 1) before anything is built (`gpu-sm86` too: its executable is
-  x86-64); non-x86-64 targets other than `gpu-sm86` refuse at `codegen` (exit 2). `gpu-sm86`
+  are the words after `PATH` that are not flags, plus everything after `--`. Targets other than `gpu-sm86`
+  are checked for `codegen` first: a non-x86-64 target is refused there (exit 2), whatever the CPU. An
+  x86-64 target this CPU cannot run is E1001 (exit 1) before anything is built (`gpu-sm86` too: its
+  executable is x86-64). `gpu-sm86`
   builds and runs the shim-linked dynamic ELF (below). No summary, `stack:`, or `emulated:` line
   is printed; launch failure is
   `stave: cannot run the program: <OS error>` (exit 2).
@@ -158,10 +169,10 @@ Outputs and statuses of the code-generating commands:
   held in an anonymous memory file (`memfd_create`, close-on-exec) and a child process starts it
   as `/proc/self/fd/N`; `argv[0]` is the program's name. With `--runner CMD` the child runs
   `CMD /dev/fd/N`, and only that child keeps descriptor `N` across its exec. Stdio, working
-  directory, environment, and exit status are those of a run from a file. If the kernel lacks
-  `memfd_create` (ENOSYS, no other error) or the system has no `/proc/self/fd`, the programs of
-  that `stave` process run from files in a fresh private temporary directory instead, and one
-  line on stderr says so.
+  directory, environment, and exit status are those of a run from a file. There is no fallback to
+  a file: if the kernel lacks `memfd_create` or the system has no `/proc/self/fd`, `stave run`
+  prints ``stave: cannot run the program: <OS error>`` and exits 2, and `stave test` reports each
+  case that would run as `FAILED` with ``harness: cannot run <name>: <OS error>``.
 
 - `stave effects [PKG_DIR] [--json]`: checks the program as `stave check` does for the host's
   baseline target (`x86_64-linux` or `aarch64-linux`), computing `trap` from the checked IR of
@@ -180,8 +191,9 @@ Outputs and statuses of the code-generating commands:
 - `stave loops [PKG_DIR] [--target T] [--json] [--all]`: lists loops; it changes no acceptance and
   no build. Checks the program as `stave check` does (`--target` defaults to `x86_64-linux`, selects
   the target's package tables, `needs(...)` availability, and baseline SIMD widths); with error
-  diagnostics they go to stderr (`--json`: as JSON lines), nothing to stdout, exit 1. Otherwise stdout
-  has one line per loop statement of the root package (`--all`: of every package, dependencies, `std`,
+  diagnostics they go to stderr (`--json`: as JSON lines), nothing to stdout, exit 1, and a check
+  that refuses the program prints no list (exit 2); warnings are printed only next to an error.
+  Otherwise stdout has one line per loop statement of the root package (`--all`: of every package, dependencies, `std`,
   and `runtime` included), in canonical (file F, offset) order, then a summary line. A generic fn's
   loops are listed once, whatever its instances; a fn the target does not build has none. Human:
   `<file>:<line>:<col> <fn> <form> <class>[ <reason>][ <detail>]`; `--json`: one object per line,
@@ -252,7 +264,8 @@ Outputs and statuses of the code-generating commands:
 - `stave dup [PKG_DIR] [--target T] [--all] [--min-size N] [--json]`: checks the program as
   `stave check` does (`--target` selects the arch packages and the fns built, default the host
   baseline); with error diagnostics they go to stderr (`--json`: as JSON lines), nothing to stdout,
-  exit 1. Otherwise it lowers every fn instance of the call graph with a checked body at level
+  exit 1, and a check that refuses the program prints no report (exit 2); warnings are printed only
+  next to an error. Otherwise it lowers every fn instance of the call graph with a checked body at level
   `lowered` (before the removal of proven checks and any optimization) and compares their duplicate
   forms (`compiler/ir` `form`): the canonical IR text of the fn with its closures, without its own
   name, instance id, type args, link symbol, and site rows (`!row`, and a site row passed as an
@@ -262,9 +275,9 @@ Outputs and statuses of the code-generating commands:
   equal forms from at least two source fns; a generic fn takes part per instance, and two generic fns
   whose instances differ at a type args tuple both are built with are never in one class. `self`
   classes compare methods up to `Self`: the `Self` type of each (the receiver, else a return type
-  that is the impl's self type) and each type containing it are spelled by their structure with
-  `Self`, a call of a method of the same `Self` type by `@Self.<trait path or ->.<name>` and its own
-  type args; such a class needs two `Self` types.
+  that is the impl's self type) and each type containing it are spelled by an id of their structure
+  with `Self`, a call of a method of the same `Self` type by `@Self.<trait path or ->.<name>` and its
+  own type args; such a class needs two `Self` types.
   Not compared: fns whose size (instructions plus blocks, closures included) is below `N` (default
   5), `test fn`s, drop glue, fns the target does not build. A class is listed when a member is
   outside the built-in packages, or with `--all`. Human: per class, by saving (size times members
@@ -524,6 +537,24 @@ GPU diagnostics range E13xx (`E1301` device memory estimate vs `heap_max`, `E130
 first of: (1) `$STAVE_STD_DIR` when non-empty (must hold `std/core.stv` and `runtime/`, else exit 2);
 (2) `<stave install>/lib/stave/` (parent of the directory holding the `stave` binary); (3) the nearest
 ancestor of the binary's directory holding `Cargo.toml` and `std/core.stv` (repo root).
+
+**Environment**: the variables the compiler and the programs it builds read. A variable not listed
+here is not read.
+
+| Variable | Read by | Effect |
+|---|---|---|
+| `STAVE_STD_DIR` | every command that loads `std` | The library directory (above) |
+| `STAVE_JOBS` | `stave test` | Default of `-j` when it is a count from 1 to 4096; the width of the conformance runner is the smaller of it and the CPU count |
+| `STAVE_TEST_TIMES`, `STAVE_TEST_VERIFY_LINK` | `stave test` | `1` turns on the extra output of `stave test` above |
+| `STAVE_THREADS` | `effects`, `loops`, `fix` | Validated only: a count from 1 to 4096 (or blank) is accepted and has no other effect; any other value is exit 2 |
+| `STAVE_GPU_RUN` | `stave test` (conformance cases under `gpu/run/`) | `1` runs those cases on the device unless `CUDA_VISIBLE_DEVICES` is set and empty; every case of the conformance run then runs one at a time. Otherwise each is reported `not run` |
+| `CUDA_VISIBLE_DEVICES` | `stave test`; every built `gpu-sm86` program | Set and empty: `STAVE_GPU_RUN` is off, and a program finds no device. `gpu/run-nodev/` cases run with it empty |
+| `STAVE_SHIM_DIR`, `STAVE_SHIM_CACHE` | `build`, `run`, `test` for `gpu-sm86` | The host shim directory and the shim cache switch (below) |
+| `XDG_CACHE_HOME`, `HOME` | `build`, `run`, `test` for `gpu-sm86` | The shim cache directory (below); an unset or relative value is skipped |
+| `TMPDIR` | `run`, `test` with a wasm32 `--runner` | The directory of the temporary `.wasm` file handed to the runner (default `/tmp`) |
+| `STAVE_CPU`, `STAVE_DISPATCH_TRACE` | every built program except wasm32, at start | Remove CPU features from the dispatch decision; trace each dispatch pick ([intrinsics.md](intrinsics.md) "CPU feature detection") |
+| `STAVE_GPU_HEAP_MAX`, `STAVE_GPU_TIMINGS` | every built `gpu-sm86` program, at start | The heap cap of one run; run-time timings at exit ([gpu-program.md](gpu-program.md) "Environment") |
+| `STAVE_SHIM_TEST_HW_STACK` | every built `gpu-sm86` program, at start | Test hook: a decimal count of bytes (up to 2^32 - 1) replaces the per-thread hardware stack bound; any other value is ignored |
 
 **Build model**: packages are distributed as source and compiled whole (`stave.toml` + `src/main.stv`
 or `src/lib.stv`, module path = file path). Dependencies `[dependencies]` and `[target.T.dependencies]`

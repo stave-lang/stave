@@ -1,0 +1,38 @@
+//~ ARGS --release
+//~ STDOUT release_deep_recursion.stdout
+//~ EXIT 0
+// Recursion 100,001 calls deep through a fn whose two arguments die at the call and whose first
+// parameter is read after it, and 300,001 calls deep through two fns that call each other, both
+// within the stack of a program that reaches a call cycle: a frame holds only the values that
+// live across its call, so each level takes a few words on every target. A level of even / odd
+// holds no value across its call: 16 bytes on x86-64 and AArch64 alike, and 32 would overflow.
+import std.io;
+import std.vec;
+
+rec fn down(n: u64, acc: u64) -> u64 {
+    if n == 0 { return acc; }
+    let r = down(n - 1, acc *% 31 +% n);
+    return r ^ (n << 1);
+}
+
+rec fn even(n: u64) -> bool {
+    if n == 0 { return true; }
+    return odd(n - 1);
+}
+
+rec fn odd(n: u64) -> bool {
+    if n == 0 { return false; }
+    return even(n - 1);
+}
+
+fn main() -> i32 {
+    // Depths read from a Vec, which no fold sees.
+    let mut depth = vec.Vec::<u64>.new();
+    depth.push(100001);
+    depth.push(300001);
+    let d = down(depth.as_slice()[0], 7);
+    io.print(f"down {d}\n");
+    let e = even(depth.as_slice()[1]);
+    io.print(f"even {e}\n");
+    return 0;
+}

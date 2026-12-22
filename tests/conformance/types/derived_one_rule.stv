@@ -1,0 +1,192 @@
+//~ CHECK-ONLY
+// `Frozen` and `Flat` are one structural rule, read by the trait solver (a bound: E1407, E1410)
+// and by the walk that names a component (the guarded by-value binding: E0505, and each
+// E1407 / E1410 message). Each type here is asked both ways and the answers agree: a guarded
+// arm binding it by value is E0505 exactly where `need::<X>()` is E1410, and a `Flat` bound the
+// solver refuses always names a component (a refusal without one would be accepted silently).
+import std.atomic;
+import std.cell;
+import std.vec;
+
+struct PtrCell { pub p: *const cell.Cell<u32>, pub v: vec.Vec<u32> }
+view struct FnVal { pub f: fn() -> u32, pub v: vec.Vec<u32> }
+view struct RefCell2 { pub r: &cell.Cell<u32>, pub v: vec.Vec<u32> }
+view struct RefU { pub r: &u32, pub v: vec.Vec<u32> }
+struct Ph<T> { pub k: u32, pub v: vec.Vec<u32> }
+struct Lst { pub next: *const Lst, pub v: vec.Vec<u32> }
+struct G<T> { pub a: T, pub v: vec.Vec<u32> }
+struct F<T> { pub a: T }
+enum Two<A, B> { L(A), R(B) }
+
+fn need<T: Frozen + view>() {}
+
+fn need_flat<T: Flat + view>() {}
+
+fn owner(x: vec.Vec<u32>, c: bool) -> u32 {
+    match x {
+        y if c => { return 1; }
+        _ => { return 0; }
+    }
+}
+
+fn ptr_to_cell(x: PtrCell, c: bool) -> u32 {
+    match x {
+        y if c => { return 1; } //~ ERROR E0505
+        _ => { return 0; }
+    }
+}
+
+fn fn_field(x: FnVal, c: bool) -> u32 {
+    match x {
+        y if c => { return 1; } //~ ERROR E0505
+        _ => { return 0; }
+    }
+}
+
+fn ref_to_cell(x: RefCell2, c: bool) -> u32 {
+    match x {
+        y if c => { return 1; } //~ ERROR E0505
+        _ => { return 0; }
+    }
+}
+
+fn ref_to_u32(x: RefU, c: bool) -> u32 {
+    match x {
+        y if c => { return 1; }
+        _ => { return 0; }
+    }
+}
+
+fn type_arg(x: Ph<cell.Cell<u32>>, c: bool) -> u32 {
+    match x {
+        y if c => { return 1; } //~ ERROR E0505
+        _ => { return 0; }
+    }
+}
+
+fn cycle(x: Lst, c: bool) -> u32 {
+    match x {
+        y if c => { return 1; }
+        _ => { return 0; }
+    }
+}
+
+fn mut_str(x: &mut str, c: bool) -> u32 {
+    match x {
+        y if c => { return 1; }
+        _ => { return 0; }
+    }
+}
+
+fn mut_slice(x: &mut [u32], c: bool) -> u32 {
+    match x {
+        y if c => { return 1; }
+        _ => { return 0; }
+    }
+}
+
+fn mut_cells(x: &mut [cell.Cell<u32>], c: bool) -> u32 {
+    match x {
+        y if c => { return 1; } //~ ERROR E0505
+        _ => { return 0; }
+    }
+}
+
+fn tuple_fn(x: (vec.Vec<u32>, fn() -> u32), c: bool) -> u32 {
+    match x {
+        y if c => { return 1; } //~ ERROR E0505
+        _ => { return 0; }
+    }
+}
+
+fn array(x: [vec.Vec<u32>; 2], c: bool) -> u32 {
+    match x {
+        y if c => { return 1; }
+        _ => { return 0; }
+    }
+}
+
+fn payload(x: Option<vec.Vec<atomic.U32>>, c: bool) -> u32 {
+    match x {
+        y if c => { return 1; } //~ ERROR E0505
+        _ => { return 0; }
+    }
+}
+
+fn variant_ptr(x: Two<vec.Vec<u32>, *mut atomic.U64>, c: bool) -> u32 {
+    match x {
+        y if c => { return 1; } //~ ERROR E0505
+        _ => { return 0; }
+    }
+}
+
+fn flat_param<T: Flat>(x: G<T>, c: bool) -> u32 {
+    match x {
+        y if c => { return 1; }
+        _ => { return 0; }
+    }
+}
+
+fn frozen_param<T: Frozen>(x: G<T>, c: bool) -> u32 {
+    match x {
+        y if c => { return 1; }
+        _ => { return 0; }
+    }
+}
+
+fn bare_param<T>(x: G<T>, c: bool) -> u32 {
+    match x {
+        y if c => { return 1; } //~ ERROR E0505
+        _ => { return 0; }
+    }
+}
+
+fn copy_param<T: Copy>(x: G<T>, c: bool) -> u32 {
+    match x {
+        y if c => { return 1; } //~ ERROR E0505
+        _ => { return 0; }
+    }
+}
+
+fn need_flat_param<T: Flat>() {
+    need::<G<T>>();
+}
+
+fn need_frozen_param<T: Frozen>() {
+    need::<G<T>>();
+    need_flat::<F<T>>(); //~ ERROR E1407
+    need_flat::<T>();    //~ ERROR E1407
+}
+
+fn need_bare_param<T>() {
+    need::<G<T>>(); //~ ERROR E1410
+}
+
+fn need_copy_param<T: Copy>() {
+    need::<G<T>>();      //~ ERROR E1410
+    need_flat::<F<T>>(); //~ ERROR E1407
+}
+
+fn main() -> i32 {
+    need::<vec.Vec<u32>>();
+    need::<PtrCell>();  //~ ERROR E1410
+    need::<FnVal>();    //~ ERROR E1410
+    need::<RefCell2>(); //~ ERROR E1410
+    need::<RefU>();
+    need::<Ph<cell.Cell<u32>>>(); //~ ERROR E1410
+    need::<Lst>();
+    need::<&mut str>();
+    need::<&mut [u32]>();
+    need::<&mut [cell.Cell<u32>]>();       //~ ERROR E1410
+    need::<(vec.Vec<u32>, fn() -> u32)>(); //~ ERROR E1410
+    need::<[vec.Vec<u32>; 2]>();
+    need::<Option<vec.Vec<atomic.U32>>>();        //~ ERROR E1410
+    need::<Two<vec.Vec<u32>, *mut atomic.U64>>(); //~ ERROR E1410
+    need_flat::<&str>();                          //~ ERROR E1407
+    need_flat::<Option<&[u32]>>();                //~ ERROR E1407
+    need_flat::<Option<RefU>>();                  //~ ERROR E1407
+    need_flat::<F<vec.Vec<u8>>>();                //~ ERROR E1407
+    need_flat::<F<*const Lst>>();                 //~ ERROR E1407
+    need_flat::<(u32, [u8; 4], F<u64>)>();
+    return 0;
+}

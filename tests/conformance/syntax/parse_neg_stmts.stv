@@ -1,0 +1,35 @@
+//~ PARSE-ONLY
+// Statement and expression shapes the grammar leaves out. A broken item is dropped at its first
+// syntax error, so each case is a fn of its own, one per line.
+fn empty_stmt() { ; } //~ ERROR E0004
+fn semi_after_if_else() { if true { } else { }; } //~ ERROR E0004
+fn semi_after_loop() { loop { break; }; } //~ ERROR E0004
+fn semi_after_match() { match 1 { _ => { } }; } //~ ERROR E0004
+fn semi_after_block() { { }; } //~ ERROR E0004
+fn block_as_value() { let x = { 1 }; } //~ ERROR E0004
+fn chained_assign() { let mut a = 1; let mut b = 2; a = b = 3; } //~ ERROR E0004
+fn break_value() { loop { break 1; } } //~ ERROR E0004
+fn continue_label() { loop { continue 2; } } //~ ERROR E0004
+fn let_mut_tuple() { let t = (1, 2); let mut (a, b) = t; } //~ ERROR E0004
+fn let_empty_type() { let x: = 1; } //~ ERROR E0004
+fn array_two_semis() { let y = [1; 2; 3]; } //~ ERROR E0004
+fn array_no_elem() { let z = [;3]; } //~ ERROR E0004
+fn tuple_comma_only() { let q = (,); } //~ ERROR E0004
+fn call_comma_only() { let w = g(,); } //~ ERROR E0004
+fn index_empty() { let k = a[]; } //~ ERROR E0004
+fn index_two() { let l = a[1, 2]; } //~ ERROR E0004
+fn field_none() { let a = x.; } //~ ERROR E0004
+fn cast_no_type() { let a = x as ; } //~ ERROR E0004
+fn range_twice() { let a = 1..2..3; } //~ ERROR E0004
+fn if_no_else() { let u = if true then 1; } //~ ERROR E0004
+fn match_no_arms() { let m = match 1 { }; } //~ ERROR E0004
+fn tail_alone() { tail; } //~ ERROR E0004
+fn tail_masked_one() { for i in xs { } tail masked (a) { } } //~ ERROR E0004
+fn tail_scalar_two() { for i in xs { } tail scalar (a, b) { } } //~ ERROR E0004
+fn tail_exact_block() { for i in xs { } tail exact { } } //~ ERROR E0004
+fn closure_untyped() { let c = fn(x) { }; } //~ ERROR E0004
+fn struct_lit_shorthand() { let p = S.{ a }; } //~ ERROR E0004
+fn pat_range_open_end() { let r = match v { 0.. => 1, _ => 2 }; } //~ ERROR E0004
+fn pat_range_open_start() { let r = match v { ..=5 => 1, _ => 2 }; } //~ ERROR E0004
+fn pat_ref() { let r = match v { &x => 1, _ => 2 }; } //~ ERROR E0004
+fn pat_path() { let r = match v { A::B => 1, _ => 2 }; } //~ ERROR E0023

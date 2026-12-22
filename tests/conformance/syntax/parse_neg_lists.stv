@@ -1,0 +1,21 @@
+//~ PARSE-ONLY
+// Comma lists take no empty form (`<>`, `needs()`, `{}` of an enum, `()` of a variant) and no
+// doubled or leading comma; a trailing comma is allowed only where the grammar writes `","?`
+// (generic parameters and arguments, `needs`, and `without` take none). One broken item per line.
+fn generics_empty<>() { } //~ ERROR E0004
+fn generics_trailing<T,>(x: T) { } //~ ERROR E0004
+fn generics_const_no_type<const N>() { } //~ ERROR E0004
+fn args_trailing(x: Vec<u8,>) { } //~ ERROR E0004
+fn args_empty(x: Vec<>) { } //~ ERROR E0004
+fn needs_empty() needs() { } //~ ERROR E0004
+fn needs_trailing() needs(avx2,) { } //~ ERROR E0004
+fn without_empty() without() { } //~ ERROR E0004
+fn params_double(a: u32,,) { } //~ ERROR E0004
+fn params_leading(,a: u32) { } //~ ERROR E0004
+struct FieldsDouble { a: u32,, } //~ ERROR E0004
+struct FieldsLeading { , a: u32 } //~ ERROR E0004
+enum VariantsDouble { A, , B } //~ ERROR E0004
+enum VariantsEmpty { } //~ ERROR E0004
+enum VariantTupleEmpty { A() } //~ ERROR E0004
+enum VariantFieldsEmpty { B {} } //~ ERROR E0004
+enum VariantTupleDouble { A(u8,,) } //~ ERROR E0004

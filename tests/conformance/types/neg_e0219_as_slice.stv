@@ -1,0 +1,58 @@
+//~ CHECK-ONLY
+// E0219 `as-slice`: a `&` reference to a container that has an `as_slice` view and is no
+// iterator is no `for` source; the fix names its slice. A `&` reference to an iterator gets
+// `shared-iter` (`next` takes `&mut self`). A generic parameter whose bound has an `as_slice` gets
+// `as-slice` too.
+trait HasSlice {
+    fn as_slice(&self) -> &[u64] from self;
+}
+
+struct Bag {
+    items: [u64; 3],
+}
+
+impl Bag {
+    fn as_slice(&self) -> &[u64] from self {
+        return &self.items;
+    }
+}
+
+struct Count {
+    i: u64,
+}
+
+impl Count {
+    fn next(&mut self) -> Option<u64> {
+        if self.i >= 3 {
+            return Option.None;
+        }
+        self.i = self.i + 1;
+        return Option.Some(self.i);
+    }
+}
+
+fn sum(r: &Bag, c: &Count) -> u64 {
+    let mut s: u64 = 0;
+    for x in r { //~ ERROR E0219
+        s = s + x;
+    }
+    for x in c { //~ ERROR E0219
+        s = s + x;
+    }
+    for x in r.as_slice() {
+        s = s + *x;
+    }
+    return s;
+}
+
+fn generic<T: HasSlice>(c: &T) -> u64 {
+    let mut s: u64 = 0;
+    for x in c { //~ ERROR E0219
+        s = s + x;
+    }
+    return s;
+}
+
+fn main() -> i32 {
+    return 0;
+}

@@ -2,8 +2,8 @@
 // std.slice `dot` on f32 and f64 over prefixes of length 0, below one vector, around the 32-lane
 // (f32) / 16-lane (f64) block, and long enough for the loops behind `dispatch`: each product is
 // rounded, then summed by the logical-lane rule from -0.0 (an empty dot, or one of -0.0
-// products, is -0.0). crates/stave-driver/tests/interp_vs_native.rs runs it in the IR
-// interpreter and natively against combinators_dot.stdout.
+// products, is -0.0). tools/ci-step/run.sh differential simd runs it
+// natively against combinators_dot.stdout.
 import std.io;
 
 const LENS: [usize; 12] = [0, 1, 3, 4, 15, 16, 17, 31, 32, 33, 64, 200];

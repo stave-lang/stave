@@ -1154,7 +1154,6 @@ fn get_set(g: &mut cg.Cg, op: u16, i: u32, site: u32) -> Result<(), cg.Fault> {
     cast.check_layout(g, at)?;
     let size = g.cx.layouts.size(at) as% u32;
     let ha = g.home(agg.id);
-    let hv = g.home(v);
     let shp = g.cx.layouts.shape(at);
     let k = g.int_const(idx);
     let mut off: i64 = 0;
@@ -1204,6 +1203,7 @@ fn get_set(g: &mut cg.Cg, op: u16, i: u32, site: u32) -> Result<(), cg.Fault> {
         Result.Ok(o) => { val = o; }
         Result.Err(_) => { return Result.Err(cg.bad("set value")); }
     }
+    let hv = g.home(v);
     if !dynamic {
         g.memcpy(cg.SP, hv, cg.SP, ha, size)?;
         return g.put(val, ft, cg.SP, hv + off);

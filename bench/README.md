@@ -1,7 +1,8 @@
 # Benchmark
 
-Compile time and run time of the stage0 `stave` compiler against tcc, gcc, and clang, on the same
-program written in both languages. `bench/run.sh` prints a markdown report on stdout.
+Compile time and run time of the `stave` compiler (this tree's, built by itself) against tcc, gcc,
+and clang, on the same program written in both languages, and the cost of an empty `par_for`
+call. `bench/run.sh` prints a markdown report on stdout.
 
 ```sh
 tools/ci-step/run.sh bench                      # or: sh bench/run.sh
@@ -9,14 +10,14 @@ sh bench/run.sh --lines 100000 --seed 1 --runs 5 --reps 500   # the defaults
 sh bench/run.sh --tier quick                    # stave only, small corpus: see Tiers
 ```
 
-Linux only. Needs the Rust toolchain, coreutils, awk, xargs, and any of `tcc`, `gcc`, `clang`; a
-compiler that is not installed is skipped and named in the report. Work files go to
+Linux only. Needs the Rust toolchain (for the corpus generator), coreutils, awk, xargs, and any of
+`tcc`, `gcc`, `clang`; a compiler that is not installed is skipped and named in the report. Work files go to
 `target/bench/` and `target/bench-cache/` and are never checked in.
 
 `sh bench/run.sh --stages` prints only where `stave build` spends its time on the corpus: the
-median wall time of every pipeline step (`STAVE_PROFILE`, `stave_driver::prof`) on 1 thread and on
-all threads. With `--alloc-count` it builds `stave` with a counting allocator and adds allocation
-calls and bytes per step (those times are slower: count and time in separate runs).
+median time of every pipeline step, read from the table `stave build --timings` prints on stderr,
+on 1 thread and on all threads; `process` is the wall time of the whole process and `total` the
+timed part of it.
 
 `sh bench/run.sh --simd [--runs R]` runs `bench/simd.sh` instead: explicit vector kernels built
 by stave for x86_64-linux and x86_64-linux-v3 against their C99 twins (`simd/README.md`).
@@ -60,13 +61,19 @@ Inputs:
 - **kernels** (`bench/kernels/`, hand-written, scalar code): `nbody` (f64 pair loop and energy
   reduction), `hashmix` (u64 hash mixing and an open-addressing table), `sieve` (sieve of
   Eratosthenes over 16M bytes). Each is a Stave package (`src/main.stv`) and its C twin `main.c`.
+- **par_for** (`bench/par-for/`, Stave only): 1,000 calls of
+  `thread.par_for(0, thread.workers(), fn(i: usize) { })`, timed inside the process with
+  `time.now_ns()` (a first untimed call pays for the CPU-count probe), built with `--release`. The
+  report line gives the median over `--runs` of the time per call. Every call creates and joins its
+  workers, so this is what a parallel loop must beat before it pays; it is the figure to read
+  before adding a worker pool. It has no C twin and no output check.
 
 Columns (wall clock of the whole process, median of `--runs`, default 5):
 
 | column | Stave | C |
 |---|---|---|
-| compile, 1 thread | `STAVE_THREADS=1 stave build stave/ --compiler cpu -o OUT [--release]` | `CC -std=c99 [-O0\|-O2] -o OUT single.c` (tcc: no `-O`) |
-| compile, all threads | the same without `STAVE_THREADS` (one worker per hardware thread) | `xargs -P $(nproc) -n 1 CC -std=c99 [-O..] -c < files.txt`, then `CC -o OUT *.o` |
+| compile, 1 thread | `taskset -c N stave build stave/ -o OUT [--release]` (N: the first allowed CPU; the compiler sizes its workers from the affinity mask) | `CC -std=c99 [-O0\|-O2] -o OUT single.c` (tcc: no `-O`) |
+| compile, all threads | the same without `taskset` (one worker per hardware thread) | `xargs -P $(nproc) -n 1 CC -std=c99 [-O..] -c < files.txt`, then `CC -o OUT *.o` |
 | K lines/s | Stave lines / 1-thread time | C lines of `single.c` / 1-thread time |
 | binary bytes | `stave build` output: a static ELF, no libc | the single-file build: dynamically linked against glibc, not stripped |
 | corpus run, kernel runs | the debug or `--release` build | the build with that compiler and `-O` level |
@@ -118,8 +125,8 @@ flags above.
 - Stave binaries are large: statically linked, with the runtime and its panic reports in every
   program. C binaries are dynamically linked, so their sizes exclude libc.
 - The corpus run time measures calls and branches more than arithmetic; the kernels measure
-  loops over arrays. Neither uses SIMD: stage0 cannot build vector code yet, and the C compilers
-  run at their baseline x86-64 target.
+  loops over arrays. Neither uses SIMD (the SIMD kernels are `--simd`), and the C compilers run at
+  their baseline x86-64 target.
 - Times are wall clock of whole processes, including process start. Two runs of the script on an
   otherwise idle machine agree within 1% on compile times and within about 5% on run times,
   except `sieve` built without an optimizer (Stave, tcc, `-O0`), which varies by 10 to 15%

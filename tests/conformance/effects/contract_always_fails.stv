@@ -3,9 +3,10 @@
 // `requires` false whenever the clauses before it hold makes the fn uncallable (E0215), an
 // `ensures` false whenever a return is reached is an error at that return (E0217). Each operand
 // of a top-level `&&` is its own check; type ranges, signed compares, and `+` by a constant are
-// facts. An instance of a generic fn gets no error on its clause: its check stays
-// (`contract_generic_instance`), and a call from outside generic code that always fails it is the
-// error (E0218). A call of a fn that already has E0215 gets no second error.
+// facts, and `v != v` of one int operand is `v < v` (a float one holds for NaN). An instance of a
+// generic fn gets no error on its clause: its check stays (`contract_generic_instance`), and a
+// call from outside generic code that always fails it is the error (E0218). A call of a fn that already has E0215 gets no second error, and its other
+// `requires` get no E0216 (`self_refuted`: `x > 3` follows only through `x < x`).
 fn contradict(x: u32) -> u32 requires(x < 10) requires(x > 20) { //~ ERROR E0215
     return x;
 }
@@ -23,6 +24,18 @@ fn signed(x: i32) -> i32 requires(x < -5) requires(x + 10 > 5) { //~ ERROR E0215
 }
 
 fn const_false() requires(false) {} //~ ERROR E0215
+
+fn self_ne(x: u32) -> u32 requires(x != x) { //~ ERROR E0215
+    return x;
+}
+
+fn nan_ne(x: f64) -> f64 requires(x != x) {
+    return x;
+}
+
+fn ens_self_ne(x: u32) -> u32 ensures(result != result) {
+    return x; //~ ERROR E0217
+}
 
 test fn test_const_false() requires(!true) {} //~ ERROR E0215
 
@@ -47,4 +60,8 @@ fn main() {
     let c = signed(-6) + sign(1);
     let d = generic(1u32, 2); //~ ERROR E0218
     let e = generic(3u64, 4); //~ ERROR E0218
+}
+
+fn self_refuted(x: u32, y: u32) -> u32 requires(x < y) requires(x < x) requires(x > 3) { //~ ERROR E0215
+    return x;
 }

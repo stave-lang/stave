@@ -368,6 +368,11 @@ impl cg.Cg {
 
     fn k_splat(&mut self, a: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
         let sh = self.vshape(rt)?;
+        if self.zero_bits(a) {
+            let x = self.alloc_x()?;
+            self.kb(evex.EOp.Pxord, sh.size, x, x, rx(x))?;
+            return self.vput(rv, x, sh.size);
+        }
         match sh.float() {
             Option.Some(p) => {
                 let s = self.read_x(a, p)?;

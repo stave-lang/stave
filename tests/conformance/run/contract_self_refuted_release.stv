@@ -1,0 +1,104 @@
+//~ ARGS --release
+//~ STDOUT contract_self_refuted.stdout
+// The release build of `contract_self_refuted`: no E0217 or E0218 under a condition that refutes
+// itself or after a call whose `ensures` does.
+import std.io;
+
+fn lt_self(x: u32) -> u32 ensures(result > x) {
+    if x < x {
+        return x;
+    }
+    return x + 1;
+}
+
+fn gt_self(x: i32) -> i32 ensures(result > x) {
+    if x > x {
+        return x;
+    }
+    return x + 1;
+}
+
+fn past_self(x: u32) -> u32 ensures(result > x) {
+    if x + 1 < x {
+        return x;
+    }
+    return x + 1;
+}
+
+fn eq_self(x: u32) -> u32 ensures(result > x) {
+    if x == x + 1 {
+        return x;
+    }
+    return x + 1;
+}
+
+fn ne_self(x: u32) -> u32 ensures(result > x) {
+    if x != x {
+        return x;
+    }
+    return x + 1;
+}
+
+fn lt10(x: u32) -> u32 requires(x < 10) {
+    return x;
+}
+
+fn call_gt(x: u32) -> u32 {
+    if x > x {
+        return lt10(50);
+    }
+    return x + 1;
+}
+
+fn call_ne(x: u32) -> u32 {
+    if x != x {
+        return lt10(50);
+    }
+    return x + 1;
+}
+
+fn ne_sum(x: u32) -> u32 ensures(result > x) {
+    if x + 1 != x + 1 {
+        return x;
+    }
+    return x + 1;
+}
+
+fn call_len_ne(xs: &[u32]) -> u32 {
+    if xs.len() != xs.len() {
+        return lt10(50);
+    }
+    return 7;
+}
+
+fn ens_lt(a: u32, b: u32) -> u32 ensures(a < b) {
+    return 0;
+}
+
+fn call_after_ens(x: u32, go: bool) -> u32 {
+    if go {
+        let r = ens_lt(x, x);
+        return r + lt10(50);
+    }
+    return x + 1;
+}
+
+fn call_after_ens_const(go: bool) -> u32 {
+    if go {
+        let r = ens_lt(5, 3);
+        return r + lt10(50);
+    }
+    return 4;
+}
+
+fn main() -> i32 {
+    let (a, b, c) = (lt_self(5), gt_self(-3), past_self(7));
+    let (d, e) = (eq_self(1), ne_self(2));
+    let (f, g) = (call_gt(9), call_ne(4));
+    io.print(f"{a} {b} {c} {d} {e} {f} {g}\n");
+    let xs: [u32; 2] = [1, 2];
+    let (h, i) = (ne_sum(8), call_len_ne(&xs));
+    let (j, k) = (call_after_ens(2, false), call_after_ens_const(false));
+    io.print(f"{h} {i} {j} {k}\n");
+    return 0;
+}

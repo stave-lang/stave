@@ -87,6 +87,16 @@ fn audited(op: u16) -> bool {
     return op == term.IR_T_ADDR_DOT_ELEM || op == term.IR_T_KW_GET || op == term.IR_T_KW_SET || op == term.IR_T_SLICE_DOT_PTR || op == term.IR_T_SLICE_DOT_LEN;
 }
 
+fn is_sub(op: u16) -> bool {
+    return op == term.IR_T_KW_SUB || op == term.IR_T_SUB_DOT_WRAP || op == term.IR_T_SUB_DOT_SAT;
+}
+
+// The largest value of int class c.
+fn int_max(c: vtypes.Cls) -> u64 {
+    if c.signed { return (1u64 << (c.bits - 1) as u64) - 1; }
+    return if c.bits >= 64 then ONES else (1u64 << c.bits as u64) - 1;
+}
+
 fn id_flags(op: u16) -> u8 {
     for k in 0..ID_OPS.len() {
         if ID_OPS[k] == op { return ID_FLAGS[k]; }
@@ -753,18 +763,156 @@ impl Body {
             cb = c;
             b = arith.I128.{ hi: bh, lo: bl };
         }
-        if !ca || !cb { return self.identity(&*m, op, i, lo, n); }
+        if !ca || !cb {
+            // `x - x` is 0 for every int x, so no form traps; a float NaN or infinity gives a NaN
+            if n == 2 && is_sub(op) && self.same_operand(lo, lo + 1) && vtypes.classify(&*m, self.i_ty.as_slice()[i]).k == vtypes.K_INT {
+                return (true, model.O_CONST, self.new_int(&*m, ix, 0, 0));
+            }
+            return self.identity(&*m, op, i, lo, n);
+        }
         let r = evaluate(&*m, op, self.i_ty.as_slice()[i], arith.I128.{ hi: ah, lo: al }, b, n);
         let (ok, v) = match r {
             Option.Some(x) => (true, x),
             Option.None => (false, b),
         };
         if !ok { return (false, 0, 0); }
-        let w = self.w.intern(&m.wide, ix, v.hi, v.lo);
+        return (true, model.O_CONST, self.new_int(&*m, ix, v.hi, v.lo));
+    }
+
+    // A new int constant (hi, lo) of the pool; returns its row.
+    fn new_int(&mut self, m: &model.Module, ix: &wides.Index, hi: u64, lo: u64) -> u32 {
+        let w = self.w.intern(&m.wide, ix, hi, lo);
         let at = col.ids(self.ck.len());
         self.ck.push(model.C_INT);
         self.cb.push(w as u64);
-        return (true, model.O_CONST, at);
+        return at;
+    }
+
+    // Operand row x becomes the int constant v.
+    fn set_int(&mut self, m: &model.Module, ix: &wides.Index, x: usize, v: u64) {
+        let c = self.new_int(m, ix, 0, v);
+        self.ok.as_mut_slice()[x] = model.O_CONST;
+        self.oi.as_mut_slice()[x] = c;
+    }
+
+    // The live instruction that defines the value of operand row x, by `def`; NONE: none.
+    fn def_of(&self, def: &[u32], x: usize) -> u32 {
+        if self.ok.as_slice()[x] != model.O_VALUE { return NONE; }
+        let v = self.oi.as_slice()[x] as usize;
+        if v >= def.len() || def[v] == NONE || !self.i_live.as_slice()[def[v] as usize] { return NONE; }
+        return def[v];
+    }
+
+    // Operand row x as an int constant whose `bits`-wide two's-complement pattern is 2^s with
+    // s >= 1: (is one, s). A product by it modulo 2^bits is the operand shifted left by s.
+    fn pow2_bits(&self, m: &model.Module, x: usize, bits: u32) -> (bool, u64) {
+        let (c, _, v) = self.int_const(m, x);
+        let p = if bits >= 64 then v else v & ((1u64 << bits as u64) - 1);
+        if !c || p < 2 || (p & (p - 1)) != 0 { return (false, 0); }
+        return (true, p.ctz());
+    }
+
+    // A bound b of operand row x of int type c from its live definition, by `def`: the value lies
+    // in -(b + 1) ..= b, and in 0 ..= b when the definition cannot give a negative one. From a
+    // `cast` of a narrower int, a `bool`, or a `char` (the source's range: `cast` is lossless), an
+    // `and` with a constant c >= 0 (0 ..= c), and on unsigned ints `shr` by a constant s below the
+    // width (max >> s), `div` by a constant d >= 1 (max / d), and `rem` by one (d - 1).
+    fn bound(&mut self, m: &model.Module, def: &[u32], x: usize, c: vtypes.Cls) -> (bool, u64) {
+        let d = self.def_of(def, x);
+        if d == NONE { return (false, 0); }
+        let d = d as usize;
+        let op = self.i_op.as_slice()[d];
+        let lo = self.i_lo.as_slice()[d] as usize;
+        let n = self.i_n.as_slice()[d] as usize;
+        self.rewrite(lo, n);
+        let max = int_max(c);
+        if op == term.IR_T_KW_CAST && n == 1 {
+            if self.ok.as_slice()[lo] != model.O_VALUE { return (false, 0); }
+            let s = vtypes.classify(m, self.vty(m, self.oi.as_slice()[lo]));
+            if s.k == vtypes.K_BOOL { return (true, 1); }
+            if s.k == vtypes.K_CHAR { return (true, 0x10_ffff); }
+            if s.k != vtypes.K_INT || s.bits >= c.bits { return (false, 0); }
+            return (true, int_max(s));
+        }
+        if n != 2 { return (false, 0); }
+        if op == term.IR_T_KW_AND {
+            for j in 0usize..2 {
+                let (k, hi, v) = self.int_const(m, lo + j);
+                if k && hi == 0 && v <= max { return (true, v); }
+            }
+            return (false, 0);
+        }
+        let (k, hi, v) = self.int_const(m, lo + 1);
+        if c.signed || !k || hi != 0 || v == 0 { return (false, 0); }
+        if op == term.IR_T_KW_SHR && v < c.bits as u64 { return (true, max >> v); }
+        if op == term.IR_T_KW_DIV { return (true, max / v); }
+        if op == term.IR_T_KW_REM { return (true, v - 1); }
+        return (false, 0);
+    }
+
+    // C2 in place, on an instruction that neither folds nor is an identity: `vec.sub.wrap` and
+    // `vec.sub.sat` of one int-lane operand twice become `vec.splat 0`; `mul.wrap` by a constant
+    // that is 2^s modulo 2^bits becomes `shl.wrap` by s, the product being the shift for every
+    // operand; `mul` and `mul.sat` by 2^s do when `bound` keeps the product in range, so neither
+    // traps nor saturates; `vec.mul.wrap` by a `vec.splat` of a lane constant 2^s becomes
+    // `vec.shl.wrap` by s. Either operand of a product may be the constant.
+    fn reduce(&mut self, m: &model.Module, ix: &wides.Index, def: &[u32], i: usize) -> bool {
+        let op = self.i_op.as_slice()[i];
+        if self.i_n.as_slice()[i] != 2 { return false; }
+        let lo = self.i_lo.as_slice()[i] as usize;
+        let ty = self.i_ty.as_slice()[i];
+        let vector = op == term.IR_T_VEC_DOT_SUB_DOT_WRAP || op == term.IR_T_VEC_DOT_SUB_DOT_SAT || op == term.IR_T_VEC_DOT_MUL_DOT_WRAP;
+        if !vector && op != term.IR_T_MUL_DOT_WRAP && op != term.IR_T_KW_MUL && op != term.IR_T_MUL_DOT_SAT { return false; }
+        let mut c = vtypes.classify(m, ty);
+        if vector {
+            let (ok, _, lane, _) = vtypes.vec_shape(m, ty);
+            if !ok { return false; }
+            c = lane;
+        }
+        if c.k != vtypes.K_INT { return false; }
+        if op != term.IR_T_VEC_DOT_MUL_DOT_WRAP && vector {
+            if !self.same_operand(lo, lo + 1) { return false; }
+            self.i_op.as_mut_slice()[i] = term.IR_T_VEC_DOT_SPLAT;
+            self.i_n.as_mut_slice()[i] = 1;
+            self.set_int(m, ix, lo, 0);
+            return true;
+        }
+        for j in 0usize..2 {
+            let k = lo + j;
+            let x = lo + 1 - j;
+            let mut s: u64 = 0;
+            let mut ok = false;
+            if op == term.IR_T_VEC_DOT_MUL_DOT_WRAP {
+                let d = self.def_of(def, k);
+                if d != NONE && self.i_op.as_slice()[d as usize] == term.IR_T_VEC_DOT_SPLAT && self.i_n.as_slice()[d as usize] == 1 {
+                    let dlo = self.i_lo.as_slice()[d as usize] as usize;
+                    self.rewrite(dlo, 1);
+                    let (p, ps) = self.pow2_bits(m, dlo, c.bits);
+                    ok = p;
+                    s = ps;
+                }
+            } else if op == term.IR_T_MUL_DOT_WRAP {
+                let (p, ps) = self.pow2_bits(m, k, c.bits);
+                ok = p;
+                s = ps;
+            } else {
+                let (is, hi, v) = self.int_const(m, k);
+                if is && hi == 0 && v >= 2 && (v & (v - 1)) == 0 && v <= int_max(c) {
+                    s = v.ctz();
+                    let (b, bmax) = self.bound(m, def, x, c);
+                    ok = b && bmax <= (int_max(c) >> s);
+                }
+            }
+            if !ok { continue; }
+            let xk = self.ok.as_slice()[x];
+            let xi = self.oi.as_slice()[x];
+            self.ok.as_mut_slice()[lo] = xk;
+            self.oi.as_mut_slice()[lo] = xi;
+            self.set_int(m, ix, lo + 1, s);
+            self.i_op.as_mut_slice()[i] = if vector then term.IR_T_VEC_DOT_SHL_DOT_WRAP else term.IR_T_SHL_DOT_WRAP;
+            return true;
+        }
+        return false;
     }
 
     // C2: folds until no instruction folds; each sweep reads operands through the replacements
@@ -773,7 +921,7 @@ impl Body {
         let mut def = col.filled(self.rk.len(), NONE);
         for i in 0..self.i_res.len() {
             let r = self.i_res.as_slice()[i];
-            if r != NONE && self.i_op.as_slice()[i] == term.IR_T_KW_MAKE { def.as_mut_slice()[r as usize] = i as% u32; }
+            if r != NONE { def.as_mut_slice()[r as usize] = i as% u32; }
         }
         let mut changed = false;
         loop {
@@ -790,7 +938,7 @@ impl Body {
                     self.rewrite(olo, on);
                     let (folds, k, id) = self.fold(m, cl, ix, def.as_slice(), i);
                     if !folds {
-                        if self.select_bits(&*m, i) {
+                        if self.select_bits(&*m, i) || self.reduce(&*m, ix, def.as_slice(), i) {
                             more = true;
                         }
                         continue;

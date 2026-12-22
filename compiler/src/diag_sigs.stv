@@ -394,6 +394,13 @@ fn lit_or_type(buf: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, nm: &int
     }
 }
 
+// The E0203 case of float literal lit out of range of float type ty: `f64` is no wider type to
+// offer for `f64` itself or for a literal `f64` cannot hold either.
+pub fn float_case(tab: &types.Table, ty: u32, lit: &[u8]) -> &str {
+    let wide = tab.tag_of(ty) == types.TK_FLOAT && tab.a_of(ty) == 2;
+    return if wide || !consteval.fits_f64(lit) then "no-wider" else "float";
+}
+
 // The diagnostic code of a const evaluation report of code `code` (a `consteval.EV_*`), 0 for
 // none.
 pub fn eval_code(code: u8) -> u16 {
@@ -404,7 +411,7 @@ pub fn eval_code(code: u8) -> u16 {
     if code == consteval.EV_LOSSY { return 204; }
     if code == consteval.EV_ALIGN_POWER || code == consteval.EV_ALIGN_MAX { return 606; }
     if code == consteval.EV_SHIFT { return 205; }
-    if code == consteval.EV_DATA_SIZE || code == consteval.EV_FORM || code == consteval.EV_DEPTH || code == consteval.EV_GENERIC { return 904; }
+    if code == consteval.EV_DATA_SIZE || code == consteval.EV_DATA_OVER || code == consteval.EV_FORM || code == consteval.EV_DEPTH || code == consteval.EV_GENERIC { return 904; }
     if code == consteval.EV_NO_LAYOUT { return 911; }
     if code == consteval.EV_NOT_TYPE || code == consteval.EV_NOT_TRAIT { return 101; }
     if code == consteval.EV_NEVER { return 209; }
@@ -466,7 +473,7 @@ fn eval_diags_opt(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: Opti
             d.begin(eval_code(code), "malformed");
             d.arg("literal", src);
         } else if code == consteval.EV_FLOAT {
-            d.begin(eval_code(code), "float");
+            d.begin(eval_code(code), float_case(&sg.cx.tab, ty, src));
             d.arg("literal", src);
             buf.clear();
             display(&mut buf, sg, ds, nm, &sc, ty);
@@ -526,18 +533,22 @@ fn eval_diags_opt(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: Opti
             buf.clear();
             text.push_u32(&mut buf, bits - 1);
             d.arg("last", buf.as_slice());
-        } else if code == consteval.EV_DATA_SIZE {
-            d.begin(eval_code(code), "size");
+        } else if consteval.is_data_size(code) {
+            // a size past 64 bits has no count: its report is `EV_DATA_OVER`
+            let over = code == consteval.EV_DATA_OVER;
+            let bytes = ((x as u64) << 32) | (r.y.as_slice()[k] as u64);
+            d.begin(eval_code(code), if over then "size-over" else "size");
             buf.clear();
             display(&mut buf, sg, ds, nm, &sc, ty);
             d.arg("type", buf.as_slice());
-            buf.clear();
-            let y = r.y.as_slice()[k];
-            text.push_u64(&mut buf, ((x as u64) << 32) | (y as u64));
-            d.arg("bytes", buf.as_slice());
+            if !over {
+                buf.clear();
+                text.push_u64(&mut buf, bytes);
+                d.arg("bytes", buf.as_slice());
+            }
         } else if code == consteval.EV_FORM {
             d.begin(eval_code(code), "");
-            d.arg("what", mem.str_bytes(if x == consteval.W_CALL then "a call" else if x == consteval.W_LOOP then "a loop" else if x == consteval.W_OUTSIDE then "an expression outside the const-expr forms" else "a non-const item"));
+            d.arg("what", mem.str_bytes(if x == consteval.W_CALL then "a call" else if x == consteval.W_OUTSIDE then "an expression outside the const-expr forms" else "a non-const item"));
         } else if code == consteval.EV_DEPTH {
             d.begin(eval_code(code), "depth");
         } else if code == consteval.EV_GENERIC {

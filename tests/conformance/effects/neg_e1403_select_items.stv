@@ -1,0 +1,23 @@
+//~ CHECK-ONLY
+// `c.select(f, g)` of two fn items without the clause has the plain fn type, so it cannot be used
+// where `without(io)` is expected, although neither item does io and each is accepted alone. A
+// valid program the checker rejects (known-limits.md section 2): when the limit is lifted, this
+// test changes with it.
+fn p1() -> u32 {
+    return 1;
+}
+
+fn p2() -> u32 {
+    return 2;
+}
+
+fn run(f: fn() -> u32 without(io)) -> u32 without(io) {
+    return f();
+}
+
+fn main() -> i32 {
+    let c = true;
+    let one = run(p1);
+    let v = run(c.select(p1, p2)); //~ ERROR E1403
+    return 0;
+}

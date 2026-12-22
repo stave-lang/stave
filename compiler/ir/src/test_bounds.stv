@@ -980,9 +980,19 @@ fn opt_unguarded(level: &str, body: &[u8]) -> usize {
     return opt_audit(level, body).1.inst.len();
 }
 
+// Every access of `body` at `level` is guarded, and no loop bound is the proof of one.
+fn assert_guarded_without_loop_bound(level: &str, body: &[u8], what: &str) {
+    let (acc, bad) = opt_audit(level, body);
+    debug.assert(bad.inst.len() == 0 && acc.inst.len() >= 1, what);
+    for k in 0..acc.inst.len() {
+        debug.assert(acc.guard_kind.as_slice()[k] != baudit.GK_PROOF || acc.pkind.as_slice()[k] != baudit.PK_LOOP_BOUND, what);
+    }
+}
+
 // `at_or(&xs, 9, d)` once `at_or` and `in_range` are inlined: a read at the constant 9 of the
 // slice `%2` of length 4 made from `%0`, behind a test `9 <op> len(%x)`. The facts fold that test
-// to two constants, so only the loop bound reads it.
+// to two constants: one that fails shows the read dead, and at level opt the loop bound reads the
+// test first.
 fn const_body(op: &str, len_of: &str) -> vec.Vec<u8> {
     let mut b = vec.Vec::<u8>.new();
     bytes.push_str(&mut b, "fn @0 app.f(t8, t7) -> t1 {\nb0(%0: t8, %1: t7):\n  %2 = slice.make t7 %0 4\n  %3 = slice.len t0 ");
@@ -999,10 +1009,10 @@ test fn opt_level_get_and_constant_loop_bound() {
     debug.assert(!opt_text(CHECKED_LEVEL, get_past.as_slice()).ok(), "below opt the verifier refuses a constant past the length");
     let ok = const_body("lt", "%2");
     assert_opt_guard(ok.as_slice(), baudit.GK_PROOF, baudit.PK_LOOP_BOUND, "a constant index below the tested length");
-    debug.assert(opt_unguarded(CHECKED_LEVEL, ok.as_slice()) == 1, "below opt a constant index has no loop bound");
+    assert_guarded_without_loop_bound(CHECKED_LEVEL, ok.as_slice(), "below opt a constant index has no loop bound: 9 < 4 fails, so the read is dead");
     debug.assert(opt_unguarded(OPT_LEVEL, const_body("lt", "%1").as_slice()) == 1, "a constant tested against another slice's length");
     debug.assert(opt_unguarded(OPT_LEVEL, const_body("le", "%2").as_slice()) == 0, "9 <= 4 folds to false: the read past the length never runs");
-    let two_consts = text_of(&["fn @0 app.f(t4) -> t1 {", "b0(%0: t4):", "  %1 = lt t2 9223372036854775808 4", "  cbr %1 b1() b2()", "b1():", "  %2 = addr.elem t5 %0 9223372036854775808", "  %3 = load t1 %2", "  ret %3", "b2():", "  ret 0", "}"]);
+    let two_consts = text_of(&["fn @0 app.f(t4) -> t1 {", "b0(%0: t4):", "  %1 = lt t2 4 9223372036854775808", "  cbr %1 b1() b2()", "b1():", "  %2 = addr.elem t5 %0 9223372036854775808", "  %3 = load t1 %2", "  ret %3", "b2():", "  ret 0", "}"]);
     debug.assert(opt_unguarded(OPT_LEVEL, two_consts.as_slice()) == 1, "a constant past an array's length behind a test of two constants");
 }
 
@@ -1053,7 +1063,7 @@ fn const_cond_body(cmp_op: &str, lhs: &str, rhs: &str, with_not: bool, on_else: 
 test fn opt_level_loop_bound_negated_and_const_forms() {
     let ge_else = const_cond_body("ge", "100", "%3", false, true, "100");
     assert_opt_guard(ge_else.as_slice(), baudit.GK_PROOF, baudit.PK_LOOP_BOUND, "ge on else branch proves constant index < slice length at opt");
-    debug.assert(opt_unguarded(CHECKED_LEVEL, ge_else.as_slice()) == 1, "below opt ge on else branch does not bypass constant bound");
+    assert_guarded_without_loop_bound(CHECKED_LEVEL, ge_else.as_slice(), "below opt ge on else branch has no loop bound: 100 >= 4 holds, so the read is dead");
 
     assert_opt_guard(const_cond_body("gt", "%3", "100", false, false, "100").as_slice(), baudit.GK_PROOF, baudit.PK_LOOP_BOUND, "gt len idx on then branch");
     assert_opt_guard(const_cond_body("le", "%3", "100", false, true, "100").as_slice(), baudit.GK_PROOF, baudit.PK_LOOP_BOUND, "le len idx on else branch");
@@ -1069,7 +1079,7 @@ test fn opt_level_loop_bound_negated_and_const_forms() {
     debug.assert(opt_unguarded(OPT_LEVEL, const_cond_body("ge", "9", "%3", false, false, "9").as_slice()) == 1, "ge on then branch proves >=, not <");
     debug.assert(opt_unguarded(OPT_LEVEL, const_cond_body("eq", "%3", "9", false, false, "9").as_slice()) == 0, "4 == 9 folds to false: the read never runs");
     debug.assert(opt_unguarded(OPT_LEVEL, const_cond_body("le", "9", "%3", false, false, "10").as_slice()) == 0, "9 <= 4 folds to false: the read never runs");
-    let two_consts_ge = text_of(&["fn @0 app.f(t4) -> t1 {", "b0(%0: t4):", "  %1 = ge t2 9223372036854775808 4", "  cbr %1 b1() b2()", "b1():", "  ret 0", "b2():", "  %2 = addr.elem t5 %0 9223372036854775808", "  %3 = load t1 %2", "  ret %3", "}"]);
+    let two_consts_ge = text_of(&["fn @0 app.f(t4) -> t1 {", "b0(%0: t4):", "  %1 = ge t2 4 9223372036854775808", "  cbr %1 b1() b2()", "b1():", "  ret 0", "b2():", "  %2 = addr.elem t5 %0 9223372036854775808", "  %3 = load t1 %2", "  ret %3", "}"]);
     debug.assert(opt_unguarded(OPT_LEVEL, two_consts_ge.as_slice()) == 1, "negated two constants on array stays rejected");
 }
 

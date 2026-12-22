@@ -1,0 +1,36 @@
+//~ CHECK-ONLY
+// `never` is legal only after `->` in a fn signature or a fn type: as a field, a `let` type, a
+// generic argument, a tuple element, a reference target, or an array element it is E0209.
+struct Field {
+    pub f: never, //~ ERROR E0209
+}
+
+fn halt() -> never {
+    loop {}
+}
+
+fn in_let() {
+    let x: never = halt(); //~ ERROR E0209
+}
+
+fn in_generic(o: Option<never>) { //~ ERROR E0209
+}
+
+fn in_tuple(t: (never, u32)) { //~ ERROR E0209
+}
+
+fn in_ref(r: &never) { //~ ERROR E0209
+}
+
+fn in_array(a: [never; 1]) { //~ ERROR E0209
+}
+
+fn fn_type_result(f: fn() -> never) {}
+
+fn returns() -> never {
+    halt();
+}
+
+fn main() -> i32 {
+    return 0;
+}

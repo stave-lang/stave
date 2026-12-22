@@ -513,7 +513,12 @@ impl Cx {
         let (rel, ox, oy) = self.compare(m, cond as usize, true)?;
         let (x, y, _) = self.pair(m, ox, oy)?;
         if rel == 4 { return Result.Ok((p, END, Goals.{ n: 2, g0: le_goal(x, y, WZERO)?, g1: le_goal(y, x, WZERO)? }, p)); }
-        if rel == 5 { return Result.Err(witness.RJ_GOAL); }
+        if rel == 5 {
+            // `v != v` of one operand never holds: its goal is `v < v`, the fact `cmp_stated` states.
+            if m.opnd_kind.as_slice()[ox] != m.opnd_kind.as_slice()[oy] || m.opnd_id.as_slice()[ox] != m.opnd_id.as_slice()[oy] { return Result.Err(witness.RJ_GOAL); }
+            let g = le_goal(x, y, WONE)?;
+            return Result.Ok((p, END, Goals.{ n: 1, g0: g, g1: g }, p));
+        }
         let g = le_goal(if (rel & 1) == 0 then x else y, if (rel & 1) == 0 then y else x, if rel == 0 || rel == 3 then WONE else WZERO)?;
         return Result.Ok((p, END, Goals.{ n: 1, g0: g, g1: g }, p));
     }
@@ -530,6 +535,8 @@ impl Cx {
             self.cmp_stated(m, x, y, false, stated)?;
             return self.cmp_stated(m, y, x, false, stated);
         }
+        // `v != v` of one operand never holds, so `v < v` holds wherever it does.
+        if rel == 5 && m.opnd_kind.as_slice()[x] == m.opnd_kind.as_slice()[y] && m.opnd_id.as_slice()[x] == m.opnd_id.as_slice()[y] { return self.cmp_stated(m, x, y, true, stated); }
         return Result.Ok(());
     }
     fn push_eq_k(&self, a: Node, o: ValOff, c: W128, sub: bool, stated: &mut Stated) {

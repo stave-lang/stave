@@ -1,0 +1,79 @@
+//~ CHECK-ONLY
+// E1409 and E1402 for a fn value that does reach an untracked place: stored into an `Option` or a
+// `vec.Vec` (directly, through a copy, or by a fn it is passed to), borrowed, or returned by a
+// generic fn, then called through the value read back. Each case has a fn type of its own, so its
+// table is its own.
+import std.vec;
+
+fn id<T: view>(x: T) -> T from x {
+    return x;
+}
+
+fn keep(f: fn(u16), fs: &mut vec.Vec<fn(u16)> from f) {
+    fs.push(f);
+}
+
+fn in_option(n: u32) {
+    let c = fn() { in_option(0); }; //~ ERROR E1409
+    let o: Option<fn()> = Option.Some(c);
+    match o {
+        Option.Some(f) => { if n > 0 { f(); } }
+        Option.None => {}
+    }
+}
+
+fn in_vec(n: u32) {
+    let c = fn(k: u8) { in_vec(0); }; //~ ERROR E1409
+    let mut fs = vec.Vec::<fn(u8)>.new();
+    fs.push(c);
+    let f = *fs.get_ref(0);
+    if n > 0 { f(1); }
+}
+
+fn copied(n: u32) {
+    let c = fn(k: u32) { copied(k); }; //~ ERROR E1409
+    let d = c;
+    let o: Option<fn(u32)> = Option.Some(d);
+    match o {
+        Option.Some(f) => { if n > 0 { f(n - 1); } }
+        Option.None => {}
+    }
+}
+
+fn via_param(n: u32) {
+    let c = fn(k: u16) { via_param(0); }; //~ ERROR E1409
+    let mut fs = vec.Vec::<fn(u16)>.new();
+    keep(c, &mut fs);
+    let f = *fs.get_ref(0);
+    if n > 0 { f(1); }
+}
+
+fn by_ref(n: u32) {
+    let c = fn(k: u64) { by_ref(0); }; //~ ERROR E1409
+    let r = &c;
+    let f = *r;
+    if n > 0 { f(1); }
+}
+
+fn through_id(n: u32) {
+    let c = fn(k: i32) { through_id(0); }; //~ ERROR E1409
+    let f = id(c);
+    if n > 0 { f(1); }
+}
+
+fn item_vec(n: i64) {
+    let mut fs = vec.Vec::<fn(i64)>.new();
+    fs.push(item_vec);
+    let f = *fs.get_ref(0);
+    if n > 0 { f(n - 1); } //~ ERROR E1402
+}
+
+fn main() {
+    in_option(1);
+    in_vec(1);
+    copied(1);
+    via_param(1);
+    by_ref(1);
+    through_id(1);
+    item_vec(1);
+}

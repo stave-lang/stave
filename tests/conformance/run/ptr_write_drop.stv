@@ -1,0 +1,28 @@
+//~ STDOUT ptr_write_drop.stdout
+// Through a raw pointer, `*p = v` drops the old pointee, `p.write(v)` does not (the slot is
+// uninitialized), and a non-Copy `p.read()` moves the value out and leaves the slot
+// uninitialized, so the next `p.write(v)` has nothing to drop.
+import std.io;
+
+struct Loud {
+    pub id: u32,
+}
+
+impl Drop for Loud {
+    fn drop(&mut self) {
+        let id = self.id;
+        io.print(f"drop {id}\n");
+    }
+}
+
+fn main() -> i32 {
+    let mut a = Loud.{ id: 1 };
+    let p = &mut a as *mut Loud;
+    unsafe("`p` points to the live, initialized local `a`") { *p = Loud.{ id: 2 }; }
+    io.print("assigned\n");
+    let old = unsafe("`p` points to the live local `a`, which holds a value") p.read();
+    io.print("read\n");
+    unsafe("`p` points to the live local `a`, whose value `read` moved out") { p.write(Loud.{ id: 3 }); }
+    io.print("written\n");
+    return 0;
+}

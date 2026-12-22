@@ -601,6 +601,10 @@ pub view struct Cg {
     // The register the result of the instruction being compiled should end up in: the next
     // temporary an op asks for lands there.
     pub hint: Option<R>,
+    // The value `new_g` / `new_x` copies into the register being allocated (`NONE`: none), and
+    // the registers (`regs.rbit`) the instruction being compiled copied a value out of.
+    pub hint_src: u32,
+    pub rd: u64,
     // Release: uses per value, saturating; empty otherwise.
     pub uses: vec.Vec<u8>,
     // Release: per value, the instruction defining it that its one reader emits as part of
@@ -744,6 +748,8 @@ impl Cg {
             saved_in: vec.Vec::<u32>.new(),
             cur_at: 0,
             hint: Option.None,
+            hint_src: NONE,
+            rd: 0,
             uses: vec.Vec::<u8>.new(),
             folded: vec.Vec::<u32>.new(),
             fused: NONE,
@@ -981,6 +987,12 @@ impl Cg {
         let (k, b) = self.konst(o);
         if k == 255 { return Option.None; }
         return Option.Some(b as% i64);
+    }
+
+    // Whether o is a constant whose register image is all zero bits: an int 0 or a float +0.0.
+    pub fn zero_bits(&self, o: Opnd) -> bool {
+        let (k, b) = self.konst(o);
+        return k != 255 && b == 0;
     }
 
     // The int constant an operand denotes, if it is one.

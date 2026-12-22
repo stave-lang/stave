@@ -1,0 +1,20 @@
+//~ CHECK-ONLY
+// A `select` of one fn item with a deny clause and one without has no common fn type: E0201.
+// Converting the item without the clause alone first, as a local of the type, does not change the
+// other operand's type and is accepted. A valid program the checker rejects (known-limits.md
+// section 2): when the limit is lifted, this test changes with it.
+fn quiet() -> u32 without(io) {
+    return 1;
+}
+
+fn plain() -> u32 {
+    return 2;
+}
+
+fn main() -> i32 {
+    let c = true;
+    let f: fn() -> u32 without(io) = c.select(quiet, plain); //~ ERROR E0201
+    let g: fn() -> u32 without(io) = plain;
+    let h: fn() -> u32 without(io) = c.select(quiet, g);
+    return 0;
+}

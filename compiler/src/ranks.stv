@@ -725,28 +725,6 @@ pub fn check_with(d: &mut diag.Diags, lp: &mir_locks.LockProg, g: &cg_meta_st.Ra
     return seen.lost;
 }
 
-// Whether `g` holds an unmarked call cycle (`E1402`) or closure cycle (`E1409`) that stops
-// the pipeline before the lock-rank pass.
-fn has_cycle_error(g: &cg_meta_st.RankGraph, ds: &decls.Decls) -> bool {
-    for s in 0..g.sd.scc_count() {
-        if !g.sd.is_cycle.as_slice()[s] || g.sd.scc_drop.as_slice()[s] { continue; }
-        let ms = g.sd.scc(s as% u32);
-        let mut glue = false;
-        for j in 0..ms.len() {
-            let k = g.ag.kind.as_slice()[ms[j] as usize];
-            if k == callgraph.NK_CLOSURE { return true; }
-            if k == callgraph.NK_GLUE { glue = true; }
-        }
-        for j in 0..ms.len() {
-            let v = ms[j] as usize;
-            if g.ag.kind.as_slice()[v] != callgraph.NK_FN || (glue && g.ag.lib.as_slice()[v]) { continue; }
-            let d = g.ag.decl.as_slice()[v];
-            if d != NONE && ds.flags.as_slice()[d as usize] & decls.F_REC == 0 { return true; }
-        }
-    }
-    return false;
-}
-
 // What a rank check left out: nothing, a diagnostic for a note at a site not known
 // (`ranks_diag.site_lost`), or every answer (its graph cut at the node budget, or at stage0's
 // limit of instances of one generic on a chain).
@@ -762,12 +740,11 @@ pub fn refusal(lost: u8) -> &str {
     return "the lock-rank graph is not whole: past its node budget";
 }
 
-// The stage a `refusal(lost)` names: an instance past stage0's limits stands for a type-check
-// code stage1 does not word (E0902); a cut at the graph's own node budget, which stage0's graph
-// does not have, leaves out no answer of an earlier stage; a site not known, a lock-rank code.
+// The stage a `refusal(lost)` names: a cut at stage0's limits, an instance past them or the node
+// budget (stage0's node limit), stands for a type-check code stage1 does not word (E0902); a site
+// not known, a lock-rank code.
 pub fn refusal_stage(lost: u8) -> &str {
-    if lost == LOST_LIMIT { return "typeck"; }
-    if lost == LOST_BUDGET { return "callgraph"; }
+    if lost == LOST_LIMIT || lost == LOST_BUDGET { return "typeck"; }
     return "lower";
 }
 
@@ -780,7 +757,9 @@ pub fn check_locks(d: &mut diag.Diags, lp: &mir_locks.LockProg, sg: &mut sigs.Si
 
 fn check_locks_in(d: &mut diag.Diags, lp: &mir_locks.LockProg, g: &cg_meta_st.RankGraph, sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds) -> u8 {
     if g.ag.capped { return if g.ag.nodes() >= g.ag.budget then LOST_BUDGET else LOST_LIMIT; }
-    if has_cycle_error(g, ds) { return LOST_NONE; }
+    // a cycle of this graph is no reason to skip: the pipeline runs this pass only when the
+    // recursion check found no error, and this graph's fn-value tables hold every value of their
+    // type, so it may have cycles that check does not
     return if check_with(d, lp, g, sg, ds, fl, md, nm, lx, set, t, cut, tree, tc, bk) then LOST_SITE else LOST_NONE;
 }
 

@@ -1,0 +1,37 @@
+//~ CHECK-ONLY
+// `align_to` takes one integer literal or braced const-expr of non-generic items as its
+// alignment: a type name, a const generic parameter, or two arguments is E0208 `align-arg` (the
+// method exists). A constant with an error of its own gets that error alone.
+const C: usize = 16;
+
+fn literal(s: &[f32]) -> u32 {
+    let a = s.align_to::<16>();
+    let b = s.align_to::<{C}>();
+    let c = s.align_to::<{8 + 8}>();
+    return 0;
+}
+
+fn generic<const A: usize>(s: &[f32]) -> u32 {
+    let a = s.align_to::<{A}>(); //~ ERROR E0208
+    return 0;
+}
+
+fn a_type(s: &[f32]) -> u32 {
+    let a = s.align_to::<u32>(); //~ ERROR E0208
+    return 0;
+}
+
+fn two(s: &[f32]) -> u32 {
+    let a = s.align_to::<16, 32>(); //~ ERROR E0208
+    return 0;
+}
+
+fn own_error<const A: usize>(s: &[f32]) -> u32 {
+    let a = s.align_to::<16u8>(); //~ ERROR E0201
+    let b = s.align_to::<{A + 0}>(); //~ ERROR E0904
+    return 0;
+}
+
+fn main() -> i32 {
+    return 0;
+}

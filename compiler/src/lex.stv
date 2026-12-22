@@ -461,10 +461,16 @@ impl Lexer {
 
     // Lexes src (file F = out.files()) and appends its tokens, errors, and stop reason to out.
     pub fn lex_file(&self, src: &[u8], out: &mut Tokens) {
+        self.lex_file_within(src, MAX_FILE_LEN, out);
+    }
+
+    // lex_file with the longest source it takes set to max_len (offsets are u32, so at most
+    // MAX_FILE_LEN); a longer one is E0002 before any byte is read.
+    pub fn lex_file_within(&self, src: &[u8], max_len: usize, out: &mut Tokens) {
         let n = src.len();
         let mut errs = Errs.new();
         let mut stop = STOP_NONE;
-        if n > MAX_FILE_LEN {
+        if n > max_len {
             errs.push(E_TOO_LARGE, 0, 0);
             out.push(terminals.T_EOF, 0);
             finish(out, &mut errs, STOP_TOO_LARGE);

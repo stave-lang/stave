@@ -17,6 +17,7 @@ ok        test test_enc_evex.lengths_and_widths
 ok        test test_enc_evex.golden
 ok        test test_enc_evex.feature_bits_match_the_feature_table
 ok        test test_enc_evex.rejected_forms_write_nothing
+ok        test test_k.k_splat_of_zero_bits_is_one_xor
 ok        test test_k.fbits_exact_rounding_and_overflows
 ok        test test_k.k_many_mask_params
 ok        test test_k.k_evex_plumbing_and_masks
@@ -26,6 +27,7 @@ ok        test test_k.k_feature_mode_and_encoding_checks
 ok        test test_func.release_code_generation_compiles_with_inline_epilogue
 ok        test test_func.a_fn_without_values_has_no_frame
 ok        test test_func.callee_saved_registers_the_cache_used_are_saved_below_the_locals
+ok        test test_func.an_export_extends_its_narrow_params_at_entry
 ok        test test_func.switch_with_unsorted_signed_and_unsigned_cases_compiles
 ok        test test_func.a_fn_with_a_reserve_slot_probes_at_entry
 ok        test test_func.a_frame_is_probed_from_one_page_up
@@ -46,12 +48,14 @@ ok        test test_enc_scalar.immediates_sign_extend_from_operand_size
 ok        test test_enc_scalar.rejected_forms_write_nothing
 ok        test test_enc_scalar.decimal_text_of_extremes
 ok        test test_enc_scalar.put_le_truncates_two_complement
+ok        test test_agg.aggregate_moves_of_an_avx_fn_without_wide_values_are_legacy_sse
 ok        test test_agg.a_zero_make_stored_into_a_slot_is_vector_stores
 ok        test test_agg.a_truncation_stored_next_keeps_its_upper_bits
 ok        test test_agg.an_sret_enum_make_writes_the_callers_buffer
 ok        test test_agg.an_entry_copy_keeps_the_upper_lanes_of_the_vector_params_after_it
 ok        test test_agg.a_select_replacing_the_value_it_compares_reads_it_first
 ok        test test_agg.a_compare_picked_by_a_select_is_cmp_then_cmov
+ok        test test_simd_arith.splat_of_zero_bits_is_one_xor
 ok        test test_simd_arith.compress_tables_and_module_emit
 ok        test test_simd_arith.int_arith_checked_div_shift_compare_reduce_scan
 ok        test test_simd_arith.malformed_and_error_arms
@@ -60,6 +64,7 @@ ok        test test_simd_arith.float_arith_fma_and_minmax
 ok        test test_simd_arith.targeted_lowering_encodings
 ok        test test_cast.dynamic_and_static_loader_and_thread_intrinsics
 ok        test test_cast.intrinsics_bytes_relocs_and_release_stack
+ok        test test_cast.half_casts_use_f16c_only_for_one_rounding_from_f32
 ok        test test_cast.sat_float_to_narrow_int_is_branch_free
 ok        test test_cast.sat_float_to_int_matches_the_reference
 ok        test test_cast.wrap_int_casts_take_one_move
@@ -96,6 +101,7 @@ ok        test test_release.fusable_compares_positive_and_negative
 ok        test test_release.masks_live_across_a_rare_call_are_saved_in_k_registers
 ok        test test_release.loop_carried_permute_widen_and_select_are_computed_in_the_param_register
 ok        test test_release.a_cbr_argument_takes_its_param_register_unless_the_other_target_reads_it
+ok        test test_release.a_call_with_aggregate_operands_reads_first
 ok        test test_release.a_bool_join_read_past_its_block_is_not_threaded
 ok        test test_release.a_vector_accumulator_updates_in_place
 ok        test test_release.par_moves_breaks_cycles_across_all_register_files
@@ -107,6 +113,8 @@ ok        test test_release.fold_addr_and_fold_vload_positive_and_negative
 ok        test test_release.owned_msrc_and_out_of_regs_guards
 ok        test test_release.a_float_constant_loads_from_the_pool
 ok        test test_release.a_join_argument_is_computed_in_the_register_of_its_dying_operand
+ok        test test_release.a_call_argument_from_an_earlier_block_takes_a_call_clobbered_register
+ok        test test_release.a_hinted_allocation_over_an_unread_folded_operand_faults
 ok        test test_release.cache_reads_never_steal_result_hint_and_hints_guide_temps
 ok        test test_release.vec_take_single_arg_edge_hint_cpuid_and_out_of_g_fallback
 ok        test test_module.the_first_known_fn_wins
@@ -121,4 +129,4 @@ ok        test test_module.site_file_paths
 ok        test test_module.reserve_slots_and_defined_release_fns
 ok        test test_module.a_release_export_keeps_the_later_symbols_stage0_gives_it
 ok        test test_module.ret_of_bodiless_fn_is_unsupported
-test fns: 121 passed, 0 failed, 0 not run
+test fns: 129 passed, 0 failed, 0 not run

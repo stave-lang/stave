@@ -1,0 +1,29 @@
+//~ PARSE-ONLY
+// Item and type forms that each need a line of their own: `pub` before a named item, trait fns
+// with `unsafe` and `needs`, trailing commas, parenthesized and one-element tuple types, index
+// lists and array types as generic arguments, a type argument list closed by `>=` or `>>=`, and
+// `for mut`.
+pub view struct PubView { s: &[u8] }
+pub unsafe("callers honour the contract") trait PubTrait { }
+pub extern "C" fn pub_export(a: i32) -> i32 { return a; }
+pub dispatch fn pub_dispatch(x: u32) -> u32 { avx2 => with_avx2, _ => fallback, }
+unsafe("a call cycle is bounded by the caller") rec fn unsafe_rec() { }
+static mut COUNTER: u32 = 0;
+allocator std.alloc_arena;
+
+trait Methods {
+    unsafe("the caller passes a valid pointer") fn raw(&self, p: *const u8);
+    fn wide(&self) needs(avx2);
+    fn both<T>(&self, t: T) -> T needs(avx2, fma);
+}
+
+enum Trailing { Pair(u8, u8,), Single(u8,), Named { a: u8, b: u8, } }
+
+fn paren_types(a: (u8), b: (u8,), c: ((u8, u8),), d: ()) { }
+fn index_list(x: Foo<[]>, y: Foo<[3, 1, 2]>) { }
+fn array_arg(x: Foo<[u8]>, y: Foo<[u8; 4]>, z: Foo<[u8 align 16]>) { }
+fn closed_by_ge() { let a: Vec<u8>= x; }
+fn closed_by_shr_eq() { let a: Vec<Vec<u8>>= x; }
+fn closed_by_shr() { let a: Vec<Vec<u8>> = x; }
+fn for_mut(xs: &[u8]) { for mut x in xs { } }
+fn for_typed(xs: &[u8]) { for x: u8 in xs { } }

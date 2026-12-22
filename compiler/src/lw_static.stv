@@ -81,14 +81,12 @@ impl lw.Lower {
     }
 
     fn image_of(&mut self, x: &lw.In, m: &mut model.Module, t: u32, root_vid: u32, image: &mut vec.Vec<u8>, r_off: &mut vec.Vec<u32>, r_to: &mut vec.Vec<u32>) -> bool {
-        let roots = [t];
-        let w = layout.closure(&mut self.tab, &self.tq.sh, &mut self.tq.pa, &roots);
-        let ly = layout.layouts(&self.tab, &self.tq.sh, &self.tq.pa, w.as_slice());
-        if ly.at(t, 0) != layout.LS_OK {
+        // the layer every layout question of the program shares holds the parts of t too
+        let (ok, size, _) = self.tq.layout_of(&mut self.tab, t);
+        if !ok {
             self.internal(NONE, "a static's type has no layout");
             return false;
         }
-        let size = ly.size.as_slice()[t as usize];
         *image = col.filled(size as usize, 0u8);
         if size == 0 { return true; }
         let pool = &x.sg.cx.consts;
@@ -136,7 +134,7 @@ impl lw.Lower {
                 let refs0 = vid as usize;
                 let copies = aux as usize;
                 let elem = self.tab.a_of(u);
-                let stride = ly.size.as_slice()[elem as usize] as usize;
+                let stride = self.tq.lay.ly.size.as_slice()[elem as usize] as usize;
                 let new_refs = r_off.len() - refs0;
                 if copies < 2 || stride == 0 { continue; }
                 let img = image.as_mut_slice();
@@ -173,7 +171,7 @@ impl lw.Lower {
                 }
                 continue;
             }
-            let usz = ly.size.as_slice()[u as usize];
+            let usz = self.tq.lay.ly.size.as_slice()[u as usize];
             if usz == 0 { continue; }
             let vk = pool.kind_of(vid);
             if vk == consteval.VK_NONE {
@@ -245,7 +243,7 @@ impl lw.Lower {
                 let elem = self.tab.a_of(u);
                 let xs = self.tab.x(u);
                 let len = ((xs[1] as u64) << 32) | (xs[2] as u64);
-                let stride = ly.size.as_slice()[elem as usize];
+                let stride = self.tq.lay.ly.size.as_slice()[elem as usize];
                 if vk == consteval.VK_AGG {
                     let kids = pool.agg_kids(vid);
                     if kids.len() as u64 != len {
@@ -315,7 +313,7 @@ impl lw.Lower {
                 s_vid.push(vid);
                 s_off.push(off);
                 s_aux.push(refs0);
-                layout.offsets(&self.tab, &self.tq.sh, &self.tq.pa, &ly, u, &mut offs, &mut counts);
+                layout.offsets(&self.tab, &self.tq.sh, &self.tq.pa, &self.tq.lay.ly, u, &mut offs, &mut counts);
                 let mut k = parts.len();
                 while k > 0 {
                     k = k - 1;
@@ -329,7 +327,7 @@ impl lw.Lower {
             }
             if tag == types.TK_ADT && self.tq.sh.kind_of(self.tab.a_of(u)) == layout.SK_ENUM && vk == consteval.VK_VARIANT {
                 let (vi, kids) = pool.variant_parts(vid);
-                layout.offsets(&self.tab, &self.tq.sh, &self.tq.pa, &ly, u, &mut offs, &mut counts);
+                layout.offsets(&self.tab, &self.tq.sh, &self.tq.pa, &self.tq.lay.ly, u, &mut offs, &mut counts);
                 if (vi as usize) >= counts.len() || kids.len() != counts.as_slice()[vi as usize] as usize {
                     self.internal(NONE, "a const's variant is not one of its type");
                     return false;

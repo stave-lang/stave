@@ -8,7 +8,7 @@
 // A stack whose calls reach no call cycle gets its computed bound (plus the compiler's margin),
 // whatever `[run] stack` says; one whose calls reach a cycle gets `[run] stack` plus the bound
 // outside the cycles (the compiler adds them); a stack without bytes gets `[run] stack`. Without a
-// table (the IR interpreter: address 0) every stack gets RUN_STACK.
+// table (address 0) every stack gets RUN_STACK.
 
 extern "stave-intrinsic" {
     fn stack_table() -> usize;
@@ -44,7 +44,7 @@ fn default_stack() -> usize {
     return d as usize;
 }
 
-// Whether the image has a stack table (every native image; not the IR interpreter's).
+// Whether the image has a stack table (every built image has one).
 pub fn has_stack_table() -> bool {
     return unsafe("intrinsic: address of the compiler-emitted stack table") stack_table() != 0;
 }

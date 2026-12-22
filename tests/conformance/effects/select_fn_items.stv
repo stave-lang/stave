@@ -1,0 +1,36 @@
+//~ EXIT 0
+// `c.select(f, g)` of two fn items has the plain type of the items, so a clause on the expected fn
+// type is met only by items that carry it, or by locals converted to the clause type first.
+// `if c then f else g` converts each arm to the expected type itself.
+fn d() -> u32 without(io) {
+    return 1;
+}
+
+fn e() -> u32 without(io) {
+    return 2;
+}
+
+fn p1() -> u32 {
+    return 10;
+}
+
+fn p2() -> u32 {
+    return 20;
+}
+
+fn run(f: fn() -> u32 without(io)) -> u32 without(io) {
+    return f();
+}
+
+fn main() -> i32 {
+    let c = true;
+    let a = run(c.select(d, e));
+    let x: fn() -> u32 without(io) = p1;
+    let y: fn() -> u32 without(io) = p2;
+    let b = run(c.select(x, y));
+    let k = run(if c then p1 else p2);
+    if a == 1 && b == 10 && k == 10 {
+        return 0;
+    }
+    return 1;
+}

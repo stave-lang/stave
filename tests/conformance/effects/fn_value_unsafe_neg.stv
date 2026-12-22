@@ -1,0 +1,177 @@
+//~ CHECK-ONLY
+// E1409 for a closure whose words user `unsafe` code copies through an address no cast shows
+// as one of a fn value: from a sibling field (stepped by `mem.add`, by `usize` arithmetic, read
+// as a slice of words, a byte at a time, or by helpers that see only a `&u64`), or from the env
+// of a closure that captures it. The words land in an array, a field, or a local, which is then
+// called. With `unsafe` in user code every fn value is in its type's table and every call through
+// one reaches that table. Each case has a fn type of its own, so its table is its own.
+import std.mem;
+
+view struct P8 { a: u64, f: fn(u8), b: u64 }
+view struct H8 { a: u64, fs: [fn(u8); 1], b: u64 }
+view struct P16 { a: u64, f: fn(u16), b: u64 }
+view struct Q16 { a: u64, g: fn(u16), b: u64 }
+view struct P32 { a: u64, f: fn(u32), b: u64 }
+view struct H32 { a: u64, fs: [fn(u32); 1], b: u64 }
+view struct P64 { a: u64, f: fn(u64), b: u64 }
+view struct H64 { a: u64, fs: [fn(u64); 1], b: u64 }
+view struct Pi8 { a: u64, f: fn(i8), b: u64 }
+view struct Hi8 { a: u64, fs: [fn(i8); 1], b: u64 }
+view struct Pi16 { a: u64, f: fn(i16), b: u64 }
+view struct Hi16 { a: u64, fs: [fn(i16); 1], b: u64 }
+
+fn stop8(k: u8) {}
+
+fn stop16(k: u16) {}
+
+fn stop32(k: u32) {}
+
+fn stop64(k: u64) {}
+
+fn stop_i8(k: i8) {}
+
+fn stop_i16(k: i16) {}
+
+fn stop_i32(k: i32) {}
+
+fn stop_i64(k: i64) {}
+
+fn offset_add(n: u8) {
+    let c = fn(k: u8) { offset_add(k); }; //~ ERROR E1409
+    let p = P8.{ a: 0, f: c, b: 0 };
+    let mut h = H8.{ a: 0, fs: [stop8], b: 0 };
+    let pa = &p.a as *const u64;
+    let w0 = unsafe("p.f's first word follows p.a in p") *mem.add::<u64>(pa, 1);
+    let w1 = unsafe("p.f's second word follows it") *mem.add::<u64>(pa, 2);
+    let ha = &mut h.a as *mut u64;
+    unsafe("h.fs follows h.a in h") {
+        *mem.add_mut::<u64>(ha, 1) = w0;
+        *mem.add_mut::<u64>(ha, 2) = w1;
+    }
+    let g = h.fs[0];
+    if n > 0 { g(n - 1); }
+}
+
+fn into_field(n: u16) {
+    let c = fn(k: u16) { into_field(k); }; //~ ERROR E1409
+    let p = P16.{ a: 0, f: c, b: 0 };
+    let mut q = Q16.{ a: 0, g: stop16, b: 0 };
+    let pa = &p.a as *const u64;
+    let w0 = unsafe("p.f's first word follows p.a in p") *mem.add::<u64>(pa, 1);
+    let w1 = unsafe("p.f's second word follows it") *mem.add::<u64>(pa, 2);
+    let qa = &mut q.a as *mut u64;
+    unsafe("q.g follows q.a in q") {
+        *mem.add_mut::<u64>(qa, 1) = w0;
+        *mem.add_mut::<u64>(qa, 2) = w1;
+    }
+    if n > 0 { (q.g)(n - 1); }
+}
+
+fn offset_usize(n: u32) {
+    let c = fn(k: u32) { offset_usize(k); }; //~ ERROR E1409
+    let p = P32.{ a: 0, f: c, b: 0 };
+    let mut h = H32.{ a: 0, fs: [stop32], b: 0 };
+    let pa = &p.a as *const u64 as usize;
+    let sp = (pa + 8) as *const [usize; 2];
+    let w: [usize; 2] = unsafe("p.f follows p.a in p") *sp;
+    let ha = &mut h.a as *mut u64 as usize;
+    let q = (ha + 8) as *mut [usize; 2];
+    unsafe("h.fs follows h.a in h") { *q = w; }
+    let g = h.fs[0];
+    if n > 0 { g(n - 1); }
+}
+
+fn word_slice(n: u64) {
+    let c = fn(k: u64) { word_slice(k); }; //~ ERROR E1409
+    let p = P64.{ a: 0, f: c, b: 0 };
+    let mut h = H64.{ a: 0, fs: [stop64], b: 0 };
+    let wp = &p.a as *const u64 as usize as *const usize;
+    let ws = unsafe("p holds three initialized words, p lives") mem.slice::<P64, usize>(&p, wp, 3);
+    let w0 = ws[1];
+    let w1 = ws[2];
+    let ha = &mut h.a as *mut u64;
+    unsafe("h.fs follows h.a in h") {
+        *mem.add_mut::<u64>(ha, 1) = w0 as u64;
+        *mem.add_mut::<u64>(ha, 2) = w1 as u64;
+    }
+    let g = h.fs[0];
+    if n > 0 { g(n - 1); }
+}
+
+fn after(a: &u64, i: usize) -> u64 {
+    let p = a as *const u64;
+    return unsafe("the caller's a is followed by i words of its struct") *mem.add::<u64>(p, i);
+}
+
+fn put_after(a: &mut u64, i: usize, w: u64) {
+    let p = a as *mut u64;
+    unsafe("the caller's a is followed by i words of its struct") { *mem.add_mut::<u64>(p, i) = w; }
+}
+
+fn helpers(n: i8) {
+    let c = fn(k: i8) { helpers(k); }; //~ ERROR E1409
+    let p = Pi8.{ a: 0, f: c, b: 0 };
+    let mut h = Hi8.{ a: 0, fs: [stop_i8], b: 0 };
+    let w0 = after(&p.a, 1);
+    let w1 = after(&p.a, 2);
+    put_after(&mut h.a, 1, w0);
+    put_after(&mut h.a, 2, w1);
+    let g = h.fs[0];
+    if n > 0 { g(n - 1); }
+}
+
+fn byte_copy(n: i16) {
+    let c = fn(k: i16) { byte_copy(k); }; //~ ERROR E1409
+    let p = Pi16.{ a: 0, f: c, b: 0 };
+    let mut h = Hi16.{ a: 0, fs: [stop_i16], b: 0 };
+    let src = &p.a as *const u64 as *const u8;
+    let dst = &mut h.a as *mut u64 as *mut u8;
+    for i in 8..24usize {
+        let b = unsafe("byte i of p, inside p") *mem.add::<u8>(src, i);
+        unsafe("byte i of h, inside h") { *mem.add_mut::<u8>(dst, i) = b; }
+    }
+    let g = h.fs[0];
+    if n > 0 { g(n - 1); }
+}
+
+fn env_local(n: i32) {
+    let c = fn(k: i32) { env_local(k); }; //~ ERROR E1409
+    let f: fn(i32) = c;
+    let d = fn() { f(0); };
+    let mut g: fn(i32) = stop_i32;
+    let e = fn() { g = stop_i32; };
+    let dw: [usize; 2] = unsafe("d is the two words of a fn value") *(&d as *const fn() as usize as *const [usize; 2]);
+    let ew: [usize; 2] = unsafe("e is the two words of a fn value") *(&e as *const fn() as usize as *const [usize; 2]);
+    let fa: usize = unsafe("d's env starts with the address of f") *(dw[1] as *const usize);
+    let ga: usize = unsafe("e's env starts with the address of g") *(ew[1] as *const usize);
+    let w: [usize; 2] = unsafe("f holds a fn(i32)") *(fa as *const [usize; 2]);
+    unsafe("g holds a fn(i32); e, done, held it by &mut") { *(ga as *mut [usize; 2]) = w; }
+    if n > 0 { g(n - 1); }
+}
+
+fn env_array(n: i64) {
+    let c = fn(k: i64) { env_array(k); }; //~ ERROR E1409
+    let f: fn(i64) = c;
+    let d = fn() { f(0); };
+    let mut fs: [fn(i64); 1] = [stop_i64];
+    let e = fn() { fs[0] = stop_i64; };
+    let dw: [usize; 2] = unsafe("d is the two words of a fn value") *(&d as *const fn() as usize as *const [usize; 2]);
+    let ew: [usize; 2] = unsafe("e is the two words of a fn value") *(&e as *const fn() as usize as *const [usize; 2]);
+    let fa: usize = unsafe("d's env starts with the address of f") *(dw[1] as *const usize);
+    let ga: usize = unsafe("e's env starts with the address of fs") *(ew[1] as *const usize);
+    let w: [usize; 2] = unsafe("f holds a fn(i64)") *(fa as *const [usize; 2]);
+    unsafe("fs holds a fn(i64); e, done, held it by &mut") { *(ga as *mut [usize; 2]) = w; }
+    let g = fs[0];
+    if n > 0 { g(n - 1); }
+}
+
+fn main() {
+    offset_add(1);
+    into_field(1);
+    offset_usize(1);
+    word_slice(1);
+    helpers(1);
+    byte_copy(1);
+    env_local(1);
+    env_array(1);
+}

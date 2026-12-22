@@ -1,0 +1,43 @@
+//~ CHECK-ONLY
+// E0503 for a `&mut` of a place that is not writable: a binding without `mut` (case `borrow`) or a
+// place behind `&` (case `shared-ref-borrow`). An assignment there is the base case and case
+// `shared-ref`. A parameter is never `mut`, so it (or a field of it) takes the cases `borrow-param`
+// and `param`; a pattern binding takes the base case.
+fn through_shared(r: &u32) {
+    let p: &mut u32 = &mut *r; //~ ERROR E0503
+}
+
+fn not_mut() {
+    let x: u32 = 1;
+    let p: &mut u32 = &mut x; //~ ERROR E0503
+}
+
+fn assigned(r: &u32) {
+    let x: u32 = 1;
+    x = 2; //~ ERROR E0503
+}
+
+struct S { pub n: u32 }
+
+fn param_borrowed(v: u32) -> u32 {
+    let p: &mut u32 = &mut v; //~ ERROR E0503
+    return *p;
+}
+
+fn param_assigned(s: S) {
+    s.n = 2; //~ ERROR E0503
+}
+
+fn pattern_assigned(o: Option<u32>) -> u32 {
+    match o {
+        Option.Some(k) => {
+            k = 1; //~ ERROR E0503
+            return k;
+        }
+        Option.None => { return 0; }
+    }
+}
+
+fn main() -> i32 {
+    return 0;
+}

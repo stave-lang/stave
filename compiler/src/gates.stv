@@ -196,19 +196,13 @@ struct Snap {
 }
 
 fn snap(cx: &consteval.Cx) -> Snap {
-    return Snap.{ rep: cx.rep.len(), lay: cx.lay.row.len(), hits: cx.hits, skip: cx.skip, sc: cx.sc };
+    return Snap.{ rep: cx.rep.len(), lay: cx.lay.len(), hits: cx.hits, skip: cx.skip, sc: cx.sc };
 }
 
 fn drop_since(cx: &mut consteval.Cx, s: Snap) {
     let n = s.lay;
     cx.rep.truncate(s.rep);
-    cx.lay.row.truncate(n);
-    cx.lay.st.truncate(n);
-    cx.lay.size.truncate(n);
-    cx.lay.aln.truncate(n);
-    cx.lay.it.truncate(n);
-    cx.lay.sc.truncate(n);
-    cx.lay.met.truncate(n);
+    cx.lay.truncate(n);
     cx.hits = s.hits;
     cx.skip = s.skip;
     cx.sc = s.sc;

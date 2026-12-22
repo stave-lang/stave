@@ -179,14 +179,19 @@ test fn deref_of_no_reference() {
 }
 
 test fn float_literals_out_of_range() {
-    let (d, _, _) = run("fn f() {\n    let a: f32 = 1e39;\n    let b = 1e39f32;\n    let c: f16 = 70000.0;\n    let e: f32 = 3.4e38;\n    let g: f64 = 1.7e308;\n    let h = -1_0e400f64;\n}\nfn main() {}\n");
+    let (d, _, _) = run("fn f() {\n    let a: f32 = 1e39;\n    let b = 1e39f32;\n    let c: f16 = 70000.0;\n    let e: f32 = 3.4e38;\n    let g: f64 = 1.7e308;\n    let h = -1_0e400f64;\n    let i: f32 = 1e400;\n    let j = 1e400f32;\n    let k: f16 = 1e400;\n}\nfn main() {}\n");
     let m = test_kit.messages(&d);
     let ms = m.as_slice();
-    debug.assert(d.len() == 4, "`1e39` twice, `70000.0`, `-1_0e400f64`");
+    debug.assert(d.len() == 7, "`1e39` twice, `70000.0`, `-1_0e400f64`, `1e400` for `f32` and `f16`, `1e400f32`");
     debug.assert(test_kit.has(ms, "literal `1e39` is out of range for `f32`\n"), "an `f32` context");
     debug.assert(test_kit.has(ms, "literal `1e39f32` is out of range for `f32`\n"), "an `f32` suffix");
     debug.assert(test_kit.has(ms, "literal `70000.0` is out of range for `f16`\n"), "an `f16` holds up to 65504");
     debug.assert(test_kit.has(ms, "literal `-1_0e400f64` is out of range for `f64`\n"), "a negated literal");
+    let fx = test_kit.fixes(&d);
+    debug.assert(test_kit.count(fx.as_slice(), "within the finite range of `f32`, or use `f64`\n") == 2, "a narrower float is offered `f64`");
+    debug.assert(test_kit.count(fx.as_slice(), "within the finite range of `f64`\n") == 1, "`f64` has no wider type");
+    debug.assert(test_kit.count(fx.as_slice(), "within the finite range of `f32`\n") == 2, "a literal `f64` cannot hold either is not offered `f64`");
+    debug.assert(test_kit.count(fx.as_slice(), "within the finite range of `f16`\n") == 1, "the same for `f16`");
 }
 
 test fn trait_method_is_no_value() {
@@ -1193,15 +1198,35 @@ test fn slice_alignment() {
 }
 
 test fn not_a_type() {
-    let (d, _) = check("const N: usize = 3;\nstruct W<T> {\n    x: T,\n}\nfn h() {}\nfn a<const K: usize>(x: K) {}\nfn b(x: W<4>, y: W<{ N\n    + 1 }>, z: W<h>) {}\nfn c(s: &[u8]) {\n    let p: N = 1;\n    let q = s.align_to::<N>();\n}\nfn main() {}\n");
+    let (d, _) = check("const N: usize = 3;\nstruct W<T> {\n    x: T,\n}\nfn h() {}\nfn a<const K: usize>(x: K) {}\nfn b(x: W<4>, y: W<{ N\n    + 1 }>, z: W<h>) {}\nfn c(s: &[u8]) {\n    let p: N = 1;\n    let q = s.align_to::<N>();\n}\nfn d<const A: usize>(s: &[u32]) {\n    let r = s.align_to::<{A}>();\n}\nfn main() {}\n");
     let m = test_kit.messages(&d);
     let ms = m.as_slice();
     debug.assert(test_kit.has(ms, "`K` is not a type\n"), "a const generic param");
     debug.assert(test_kit.has(ms, "`4` is not a type\n"), "a literal for a type param");
     debug.assert(test_kit.has(ms, "`{ N + 1` is not a type\n"), "a const-expr, spelled on one line up to its last child");
     debug.assert(test_kit.has(ms, "`h` is not a type\n"), "a fn");
-    debug.assert(test_kit.has(ms, "no method or field `align_to` on type `&[u8]`\n"), "rejected shaped builtin turbofish also reports E0208");
-    debug.assert(d.len() == 7, "six E0101 (including `let` type and turbofish) plus one E0208 on `align_to`");
+    debug.assert(test_kit.has(ms, "the alignment of `align_to` on `&[u8]` is not an integer literal or a braced const-expr\n"), "a type name as the alignment is E0208 `align-arg`");
+    debug.assert(test_kit.has(ms, "the alignment of `align_to` on `&[u32]` is not an integer literal or a braced const-expr\n"), "a const generic parameter as the alignment");
+    debug.assert(!test_kit.has(ms, "no method or field `align_to`"), "the method exists");
+    debug.assert(d.len() == 8, "six E0101 (including `let` type and turbofish) plus two E0208 on `align_to`");
+}
+
+test fn align_to_argument_with_its_own_error() {
+    let (d, _) = check("fn f<const A: usize>(s: &[f32], m: mask32x4) {\n    let a = s.align_to::<16u8>();\n    let b = s.align_to::<{1 / 0}>();\n    let c = s.align_to::<{A + 0}>();\n    let w = m.rewiden::<16u8>();\n}\nfn main() {}\n");
+    let m = test_kit.messages(&d);
+    let ms = m.as_slice();
+    debug.assert(!test_kit.has(ms, "is not an integer literal or a braced const-expr"), "an argument that is a literal or a const-expr is not told it is none");
+    debug.assert(!test_kit.has(ms, "no method or field"), "the method exists: the argument's own error stands alone");
+    debug.assert(test_kit.has(ms, "const-expr contains a non-const item\n"), "a const generic parameter inside braces is the const-expr's error");
+    debug.assert(d.len() == 4, "one error per call, each the argument's own");
+}
+
+test fn align_to_two_arguments() {
+    let (d, _) = check("fn f(s: &[f32]) {\n    let a = s.align_to::<16, 32>();\n}\nfn main() {}\n");
+    let m = test_kit.messages(&d);
+    let ms = m.as_slice();
+    debug.assert(test_kit.has(ms, "the alignment of `align_to` on `&[f32]` is not an integer literal or a braced const-expr\n"), "two arguments are E0208 `align-arg`");
+    debug.assert(d.len() == 1, "one error");
 }
 
 test fn lowering_reports_once() {
@@ -1676,4 +1701,28 @@ test fn embed_bytes_typeck_and_static_slice_diagnostics() {
     debug.assert(n1004 == 11, "4 non-literal &str args + 7 bad paths emit 11 E1004 diagnostics");
     debug.assert(n413 >= 11 && n201 >= 5, "non-static borrows/drop/fn/calls in aggregates keep E0413 and arity/turbofish/type/bare-value emit E0201");
     cleanup_embed_tc_tmp(tmp.as_str());
+}
+
+// A file one byte over the limit of `embed_bytes` is E1004 case `too-large` naming its size, in a
+// const and in a fn body; one at the limit embeds.
+test fn embed_bytes_over_the_limit() {
+    let tmp = test_kit.scratch_dir("embed-large");
+    let big_path = f"{tmp}/big.bin";
+    let edge_path = f"{tmp}/edge.bin";
+    let limit: usize = 67108864;
+    let mut buf = vec.Vec::<u8>.with_capacity(limit + 1);
+    let zeros = [0u8; 4096];
+    for _ in 0..limit / 4096 { buf.extend_from_slice(&zeros); }
+    debug.assert(io.write_file(edge_path.as_str(), buf.as_slice()).is_ok(), "write edge.bin");
+    buf.push(0);
+    debug.assert(io.write_file(big_path.as_str(), buf.as_slice()).is_ok(), "write big.bin");
+    let dir = tmp.as_bytes();
+    let (d, ty) = check_embed_tc(dir, "const BIG: &[u8] = embed_bytes(\"big.bin\");\nconst EDGE: &[u8] = embed_bytes(\"edge.bin\");\nfn f() -> usize {\n    let b = embed_bytes(\"big.bin\");\n    return b.len();\n}\nfn main() {}\n");
+    let m = test_kit.messages(&d);
+    debug.assert(decided(ty.as_slice()), "an embed over the limit avoids UNK types");
+    debug.assert(test_kit.count(m.as_slice(), "is 67108865 bytes, more than 67,108,864\n") == 2, "the const and the body each name the size");
+    debug.assert(d.len() == 2 && d.code.as_slice().eq(&[1004u16, 1004u16]), "nothing else, and the file at the limit embeds");
+    let _ = io.remove_file(big_path.as_str());
+    let _ = io.remove_file(edge_path.as_str());
+    let _ = io.remove_dir(tmp.as_str());
 }

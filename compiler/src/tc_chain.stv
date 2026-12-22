@@ -901,8 +901,11 @@ impl tc_rows.Typeck {
                             let v = self.bt.targs_ret(&mut sg.cx.tab, m, inst, xs.as_slice());
                             if v == NONE || tk(t, q) != terminals.T_L_PAREN {
                                 let bt = if self.chain.as_slice()[r] == S_TYPE then inst else recv;
-                                self.report_span(208, 0, seg, seg, r as% u32, bt, NONE, NONE);
-                                self.set_callee(self.call_ending(r as% u32, seg - 2));
+                                let bad_align = v == NONE && self.bt.is_align_to(m) && self.bt.align_arg_bad(xs.as_slice());
+                                if v != NONE || !self.bt.targs_failed(xs.as_slice()) {
+                                    self.report_span(208, if bad_align then tc_rows.C_ALIGN_ARG else 0u8, seg, seg, r as% u32, bt, NONE, NONE);
+                                    self.set_callee(self.call_ending(r as% u32, seg - 2));
+                                }
                                 self.set_chain(r, S_VAL, ERR);
                                 self.pos.as_mut_slice()[r] = if tk(t, q) == terminals.T_L_PAREN && tk(t, q + 1) == terminals.T_R_PAREN then q + 2 else q;
                                 self.pend.as_mut_slice()[r] = P_TARGS;

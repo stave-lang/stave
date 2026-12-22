@@ -1,6 +1,6 @@
-// `umap.Map` against a scan: every inserted key reads back its first value, absent keys read
-// NONE, through growth from 16 slots and after `reset` (a new generation, and the shrink back to
-// 16 slots past 4096).
+// `umap.Map` against a scan: every inserted key reads back its first value (its last one through
+// `set`), absent keys read NONE, through growth from 16 slots and after `reset` (a new
+// generation, and the shrink back to 16 slots past 4096).
 import umap;
 import std.debug;
 import std.idx;
@@ -93,4 +93,24 @@ test fn many_generations() {
         m.reset();
         debug.assert(m.get(r) == NONE && m.get(r + 1000) == NONE, "reset empties");
     }
+}
+
+// `set` gives a present key its new value and adds an absent one, through growth.
+test fn set_overwrites() {
+    let ks = keys(300, 0x1234_5678_9abc_def1, 120);
+    let mut m = umap.Map.new();
+    for i in 0..ks.len() {
+        m.set(ks.as_slice()[i], i as% u32);
+    }
+    for i in 0..ks.len() {
+        let mut last = i;
+        for j in i..ks.len() {
+            if ks.as_slice()[j] == ks.as_slice()[i] { last = j; }
+        }
+        debug.assert(m.get(ks.as_slice()[i]) == last as% u32, "set: a key reads its last value");
+        debug.assert(m.get(ks.as_slice()[i] + 1) == NONE, "set: an absent key stays absent");
+    }
+    let k0 = ks.as_slice()[0];
+    let v0 = m.get(k0);
+    debug.assert(m.insert(k0, 7) == v0, "insert keeps the value set");
 }

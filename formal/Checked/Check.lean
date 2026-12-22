@@ -426,7 +426,12 @@ def readCheck (q : Nat) : E (Nat × Nat × Goals × Option Nat) :=
             let g0 ← leGoal x y zero
             let g1 ← leGoal y x zero
             .ok (p, END, ⟨2, g0, g1⟩, some p)
-          else if rel == 5 then .error RJ_GOAL
+          -- `v != v` of one operand never holds: its goal is `v < v`.
+          else if rel == 5 then
+            if ox != oy then .error RJ_GOAL
+            else do
+              let g ← leGoal x y one
+              .ok (p, END, ⟨1, g, g⟩, some p)
           else do
             let g ← leGoal (if rel % 2 == 0 then x else y) (if rel % 2 == 0 then y else x)
               (if rel == 0 || rel == 3 then one else zero)
@@ -446,6 +451,8 @@ def cond (c : Opnd) (holds : Bool) (st : List Triple) : E (List Triple) := do
   else if rel == 4 then do
     let st ← cx.cmpStated x y false st
     cx.cmpStated y x false st
+  -- `v != v` of one operand never holds, so `v < v` holds wherever it does.
+  else if rel == 5 && x == y then cx.cmpStated x y true st
   else .ok st
 
 end Cx
@@ -546,7 +553,7 @@ def preGoal (s : FnWitness) (isCall : Bool) (targ : Nat) (args : List Opnd) (k :
 def fieldNode (v p fidx : Nat) : E (List Triple) :=
   if !(cx.intTyOf v).1 then .error RJ_OPERAND else .ok (pushPairEq [] (nodeVal v) ⟨ND_FIELD, p, fidx⟩)
 
-/-! The sources of `edge` (lines 565-682), one function each. -/
+/-! The sources of `edge` (lines 572-689), one function each. -/
 
 -- BRANCH: the condition of the only `cbr` into block `t`, which encloses the point
 def stBranch (t blk : Nat) : E (List Triple) :=
@@ -708,7 +715,7 @@ def stFieldLoad (v : Nat) (I : Inst) : E (List Triple) :=
     | none => .error RJ_SOURCE
   | _ => .error RJ_SOURCE
 
-/-- The triples source `e` states at point `(blk, inst)` (`edge`, lines 565-682). -/
+/-- The triples source `e` states at point `(blk, inst)` (`edge`, lines 572-689). -/
 def stated (w : FnWitness) (e : WEdge) (blk inst : Nat) : E (List Triple) :=
   let sk := e.sk
   let sa := e.sa
@@ -772,7 +779,7 @@ namespace Cx
 
 variable (cx : Cx)
 
-/-- The edge loop of `proves` (lines 692-710): multipliers, the weighted sum, each edge. -/
+/-- The edge loop of `proves` (lines 699-717): multipliers, the weighted sum, each edge. -/
 def provesLoop (w : FnWitness) (blk inst : Nat) : List Nat → W128 → List CTerm → E (W128 × List CTerm)
   | [], sum, ts => .ok (sum, ts)
   | ei :: rest, sum, ts =>
@@ -824,7 +831,7 @@ def checkRefuted (w : FnWitness) (r : RfRow) (prev : Option Nat) : E Unit := do
 
 end Cx
 
-/-- The test loop of `exact_entry` (lines 796-802): every edge is the one REQUIRES of the
+/-- The test loop of `exact_entry` (lines 803-809): every edge is the one REQUIRES of the
 clause or an exact equality, with multiplier 1. -/
 def exactLoop (w : FnWitness) (clause : Nat) : List Nat → W128 → Nat → E (W128 × Nat)
   | [], sum, cited => .ok (sum, cited)
@@ -922,7 +929,7 @@ def retOpnd (r : Nat) : Option Opnd :=
   | .ret o => o
   | _ => none
 
-/-- Post rows: one span per row and reachable return, rows outer (lines 848-864). -/
+/-- Post rows: one span per row and reachable return, rows outer (lines 855-871). -/
 def postRows (w : FnWitness) (rets : List Nat) : List (Nat × SumRow) → E Unit
   | [] => .ok ()
   | (k, row) :: rest => do

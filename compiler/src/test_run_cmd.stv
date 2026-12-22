@@ -67,6 +67,17 @@ test fn run_args_follow_the_path_and_the_dashes() {
     run_err(&["p.stv", "--target", "gpu-sm86", "--alloc-check", "--alloc-check"], "--alloc-check given twice");
 }
 
+// `run` reports E1001 before it builds anything and has no `--runner`, so its text claims neither.
+test fn unrunnable_target_says_nothing_was_built() {
+    let t = loops_cmd.target_of("x86_64-linux-v4").unwrap();
+    let human = run_cmd.not_runnable_text(&t, false).unwrap();
+    debug.assert(test_kit.has(human.as_slice(), "error[E1001]: target `x86_64-linux-v4` cannot run on this host; nothing was built\n"), "human E1001 run case");
+    debug.assert(!test_kit.has(human.as_slice(), "built but not run") && !test_kit.has(human.as_slice(), "--runner"), "no built binary, no --runner");
+    let json = run_cmd.not_runnable_text(&t, true).unwrap();
+    debug.assert(test_kit.has(json.as_slice(), "\"code\":\"E1001\",\"severity\":\"error\",\"message\":\"target `x86_64-linux-v4` cannot run on this host; nothing was built\""), "JSON E1001 run case");
+    debug.assert(!test_kit.has(json.as_slice(), "--runner"), "no --runner in JSON");
+}
+
 test fn test_flags_are_stage0_s_or_refused() {
     let a = test_kit.arg_vec(&["pkg", "--filter=main.t", "--exact", "--input", "+3", "--timeout", "0", "--release", "--runner", "node r.mjs"]);
     let c = test_cmd.parse_args(a.as_slice(), 2).unwrap();

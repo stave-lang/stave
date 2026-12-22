@@ -171,10 +171,6 @@ fn below_frame(m: &model.Module, f: u32) -> u64 {
 }
 
 fn compile_inner(m: &model.Module, cx: &cg.Ctx, f: u32) -> Result<Compiled, cg.Fault> {
-    let mut an = analysis.Analysis.new();
-    let mut walk = layout.MaskWalk.new();
-    an.run(m, &cx.layouts, &mut walk, cx.tys.as_slice(), cx.release, f as usize)?;
-    let frame_locals = an.frame;
     let below = below_frame(m, f);
     let mut has_reserve = false;
     let mut reserve_off: i64 = 0;
@@ -183,40 +179,47 @@ fn compile_inner(m: &model.Module, cx: &cg.Ctx, f: u32) -> Result<Compiled, cg.F
         has_reserve = true;
         reserve_off = (rs[f as usize] as i64) * 8;
     }
-
-    let mut g1 = cg.Cg.with_analysis(m, cx, f, an, false);
-    g1.has_reserve = has_reserve;
-    g1.reserve_off = reserve_off;
-    g1.reserve_below = below;
-    let traps1 = run_body(&mut g1)?;
-    let mut a1 = asm.Asm.new();
-    mem.swap(&mut a1, &mut g1.a);
-    match a1.finish() {
-        Result.Ok(code) => {
-            let total = saturating_add_u32(saturating_add_u32(16u32, frame_locals), below as% u32);
-            return Result.Ok(Compiled.{ code: code, stack: cg.StackUse.{ frame: total, traps: traps1 } });
+    let mut walk = layout.MaskWalk.new();
+    let mut an = analysis.Analysis.new();
+    an.run(m, &cx.layouts, &mut walk, cx.tys.as_slice(), cx.release, f as usize)?;
+    // Long branch veneers start off and turn on once, when a conditional or 14-bit branch is out
+    // of range; that round goes through the same home checks as every other.
+    let mut veneers = false;
+    loop {
+        let frame_locals = an.frame;
+        let mut g = cg.Cg.with_analysis(m, cx, f, mem.replace(&mut an, analysis.Analysis.new()), veneers);
+        g.has_reserve = has_reserve;
+        g.reserve_off = reserve_off;
+        g.reserve_below = below;
+        let traps = run_body(&mut g)?;
+        // A value the cache had to store without a home (evicted under register pressure) gets
+        // one, and the body is emitted again: no choice of the generator reads a home offset or
+        // the frame size, so the same values are stored. A home read that no store wrote, or a
+        // second round, takes the layout that homes every value. Only the frame is laid out
+        // again; the rest of the analysis does not depend on it.
+        if !g.an.full && (g.home_miss.get() || !g.need_home.is_empty()) {
+            mem.swap(&mut an, &mut g.an);
+            if g.home_miss.get() || !an.force.is_empty() {
+                an.full = true;
+            } else {
+                an.force.extend_from_slice(g.need_home.as_slice());
+            }
+            an.relayout(m, &cx.layouts, &mut walk, cx.tys.as_slice(), f as usize)?;
+            continue;
         }
-        Result.Err(e) => {
-            if !is_branch_range(&e) { return Result.Err(enc_to_fault(&e, f)); }
+        let mut a = asm.Asm.new();
+        mem.swap(&mut a, &mut g.a);
+        match a.finish() {
+            Result.Ok(code) => {
+                let total = saturating_add_u32(saturating_add_u32(16u32, frame_locals), below as% u32);
+                return Result.Ok(Compiled.{ code: code, stack: cg.StackUse.{ frame: total, traps: traps } });
+            }
+            Result.Err(e) => {
+                if veneers || !is_branch_range(&e) { return Result.Err(enc_to_fault(&e, f)); }
+                veneers = true;
+                mem.swap(&mut an, &mut g.an);
+            }
         }
-    }
-
-    // Retry once with long branch veneers when any conditional or 14-bit branch overflows range.
-    let mut an2 = analysis.Analysis.new();
-    mem.swap(&mut an2, &mut g1.an);
-    let mut g2 = cg.Cg.with_analysis(m, cx, f, an2, true);
-    g2.has_reserve = has_reserve;
-    g2.reserve_off = reserve_off;
-    g2.reserve_below = below;
-    let traps2 = run_body(&mut g2)?;
-    let mut a2 = asm.Asm.new();
-    mem.swap(&mut a2, &mut g2.a);
-    match a2.finish() {
-        Result.Ok(code) => {
-            let total = saturating_add_u32(saturating_add_u32(16u32, frame_locals), below as% u32);
-            return Result.Ok(Compiled.{ code: code, stack: cg.StackUse.{ frame: total, traps: traps2 } });
-        }
-        Result.Err(e) => { return Result.Err(enc_to_fault(&e, f)); }
     }
 }
 
@@ -249,6 +252,7 @@ pub fn run_body(g: &mut cg.Cg) -> Result<bool, cg.Fault> {
             g.line(s);
             if ku != fused {
                 if g.an.own.len() > 0 { g.hint = edge_hint(g, blk, ku); }
+                g.row = ku;
                 inst_emit(g, ku)?;
                 g.hint = cg.NOREG;
             }
@@ -397,7 +401,6 @@ fn prologue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
         };
         if is_dead { continue; }
         let t = g.vty(p);
-        let h = g.home(p);
         let loc = args.as_slice()[k].loc;
         match g.owned(p) {
             Option.Some(r) => {
@@ -416,6 +419,12 @@ fn prologue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
             }
             Option.None => {}
         }
+        let is_stack = match loc {
+            abi.Loc.Stack(_) => true,
+            _ => false,
+        };
+        if is_stack { continue; }
+        let h = g.home(p);
         match loc {
             abi.Loc.X(n) => {
                 match t {
@@ -448,7 +457,6 @@ fn prologue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
             abi.Loc.Stack(so) => {
                 let src = 16i64 + (so as i64);
                 let t = g.vty(p);
-                let h = g.home(p);
                 match g.owned(p) {
                     Option.Some(r) => {
                         match t {
@@ -466,6 +474,7 @@ fn prologue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
                     }
                     Option.None => {}
                 }
+                let h = g.home(p);
                 match t {
                     abi.Ty.Mem.{ size, al: _ } => {
                         let x9 = cg.xr(9);
@@ -566,14 +575,22 @@ fn edge_hint(g: &cg.Cg, blk: usize, k: u32) -> u8 {
     } else if opfam.is_vec(op) {
         simple = simd.in_place(g, op, k, p);
     }
-    return if simple then rp else cg.NOREG;
+    if !simple { return cg.NOREG; }
+    // A call keeps neither `x18` nor a vector's upper half, so a result defined before a
+    // clobbering instruction of the block does not go to such a register.
+    let kept = match g.vkind(p) {
+        analysis.Vk.Gpr(_) => rp != analysis.OWN_G_SCRATCH,
+        analysis.Vk.Fpr(_) => true,
+        _ => false,
+    };
+    if !kept && g.an.clobber_follows(k) { return cg.NOREG; }
+    return rp;
 }
 
 fn psrc(g: &cg.Cg, o: cg.Opnd) -> Result<PSrc, cg.Fault> {
     if o.kind == model.O_VALUE {
         let v = o.id;
         let k = g.vkind(v);
-        let h = g.home(v);
         match g.cached(v) {
             Option.Some(r) => {
                 return match k {
@@ -584,6 +601,7 @@ fn psrc(g: &cg.Cg, o: cg.Opnd) -> Result<PSrc, cg.Fault> {
             }
             Option.None => {}
         }
+        let h = g.home(v);
         return match k {
             analysis.Vk.Slot => Result.Ok(PSrc.Addr(h)),
             analysis.Vk.Gpr(_) | analysis.Vk.Fpr(_) | analysis.Vk.Mem(abi.Ty.Vec(_)) => Result.Ok(PSrc.Loc(PLoc.M(h))),
@@ -706,7 +724,7 @@ fn edge(g: &mut cg.Cg, t: usize) -> Result<(), cg.Fault> {
         };
         if is_dead { continue; }
         let ty = g.vty(p);
-        let h = g.home(p);
+        let h = if g.owned(p).is_some() then 0i64 else g.home(p);
         if release {
             match ty {
                 abi.Ty.Sc(sc) => {
@@ -1175,6 +1193,72 @@ fn pass_reg_arg(g: &mut cg.Cg, loc: abi.Loc, pt: abi.Ty, o: cg.Opnd) -> Result<(
     }
 }
 
+// The move of a register argument whose value sits in a register of its class (a cached or an
+// owned one), else None: the argument comes from memory, a constant, or a symbol.
+fn reg_arg_move(g: &cg.Cg, loc: abi.Loc, pt: abi.Ty, o: cg.Opnd) -> Option<PMove> {
+    if o.kind != model.O_VALUE { return Option.None; }
+    let mut r: u8 = 0;
+    match g.cached(o.id) {
+        Option.Some(x) => { r = x; }
+        Option.None => { return Option.None; }
+    }
+    let k = g.vkind(o.id);
+    match loc {
+        abi.Loc.X(n) => {
+            return match k {
+                analysis.Vk.Gpr(s) => Option.Some(PMove.{ dst: PLoc.G(n), src: PSrc.Loc(PLoc.G(r)), ty: PTy.Sc(s) }),
+                analysis.Vk.Slot => Option.Some(PMove.{ dst: PLoc.G(n), src: PSrc.Loc(PLoc.G(r)), ty: PTy.Sc(abi.Sc.Ptr) }),
+                _ => Option.None,
+            };
+        }
+        abi.Loc.V(n) => {
+            return match (k, pt) {
+                (analysis.Vk.Fpr(_), abi.Ty.Sc(s)) => Option.Some(PMove.{ dst: PLoc.F(n), src: PSrc.Loc(PLoc.F(r)), ty: PTy.Sc(s) }),
+                (analysis.Vk.Mem(abi.Ty.Vec(_)), abi.Ty.Vec(vt)) => Option.Some(PMove.{ dst: PLoc.F(n), src: PSrc.Loc(PLoc.F(r)), ty: PTy.Vec(vt) }),
+                _ => Option.None,
+            };
+        }
+        _ => { return Option.None; }
+    }
+}
+
+// Writes the arguments of a call: the stack ones, then the register ones whose values are in
+// registers as one parallel copy (a source may be another argument's register), then the rest,
+// which read no register an argument is written to. The cache is forgotten after, as the call
+// clobbers it; the dirty values read after the call were stored before (`flush_live_after`), so
+// an argument that dies at the call is never stored.
+fn pass_args(g: &mut cg.Cg, locs: &[abi.Arg], params: &[u32], args: cg.Args) -> Result<(), cg.Fault> {
+    for k in 0..params.len() {
+        let loc = locs[k].loc;
+        match loc {
+            abi.Loc.Stack(so) => {
+                let pt = g.cx.ty(params[k]);
+                let arg = g.opnd(args.lo + (k as% u32));
+                pass_stack_arg(g, pt, arg, so as i64)?;
+            }
+            _ => {}
+        }
+    }
+    let mut moves = vec.Vec::<PMove>.new();
+    for k in 0..params.len() {
+        let pt = g.cx.ty(params[k]);
+        let arg = g.opnd(args.lo + (k as% u32));
+        match reg_arg_move(g, locs[k].loc, pt, arg) {
+            Option.Some(mv) => { moves.push(mv); }
+            Option.None => {}
+        }
+    }
+    par_moves(g, &mut moves)?;
+    for k in 0..params.len() {
+        let loc = locs[k].loc;
+        let pt = g.cx.ty(params[k]);
+        let arg = g.opnd(args.lo + (k as% u32));
+        if reg_arg_move(g, loc, pt, arg).is_some() { continue; }
+        pass_reg_arg(g, loc, pt, arg)?;
+    }
+    return Result.Ok(());
+}
+
 pub fn call(
     g: &mut cg.Cg,
     sym: u32,
@@ -1185,27 +1269,16 @@ pub fn call(
     args: cg.Args,
     res: u32,
 ) -> Result<(), cg.Fault> {
-    g.flush_all()?;
+    // A callee value is loaded after the arguments, so then every operand comes from memory.
+    if has_sym {
+        g.flush_live_after(g.row)?;
+    } else {
+        g.flush_all()?;
+    }
     if params.len() != (args.n as usize) { return Result.Err(cg.bad("call argument count")); }
     let mut locs = vec.Vec::<abi.Arg>.new();
     let _ = abi.classify_param_ids(g.cx.tys.as_slice(), params, false, &mut locs);
-    for k in 0..params.len() {
-        let loc = locs.as_slice()[k].loc;
-        match loc {
-            abi.Loc.Stack(so) => {
-                let pt = g.cx.ty(params[k]);
-                let arg = g.opnd(args.lo + (k as% u32));
-                pass_stack_arg(g, pt, arg, so as i64)?;
-            }
-            _ => {}
-        }
-    }
-    for k in 0..params.len() {
-        let loc = locs.as_slice()[k].loc;
-        let pt = g.cx.ty(params[k]);
-        let arg = g.opnd(args.lo + (k as% u32));
-        pass_reg_arg(g, loc, pt, arg)?;
-    }
+    pass_args(g, locs.as_slice(), params, args)?;
     let rt: Option<abi.Ty> = if ret_tid == cg.NONE then Option.None else Option.Some(g.cx.ty(ret_tid));
     let rk = abi.ret(rt);
     let is_ind = match rk {
@@ -1222,6 +1295,7 @@ pub fn call(
         load_to_x(g, cg.s16(), callee_val)?;
         cg.ck(g.a.blr(cg.s16()))?;
     }
+    g.forget_all();
     return result_regs(g, rk, res);
 }
 
@@ -1235,7 +1309,8 @@ pub fn call_env(
     args: cg.Args,
     res: u32,
 ) -> Result<(), cg.Fault> {
-    g.flush_all()?;
+    // The callee and its environment come from memory or a symbol.
+    g.flush_live_after(g.row)?;
     if params.len() != (args.n as usize) { return Result.Err(cg.bad("call argument count")); }
     let mut locs = vec.Vec::<abi.Arg>.new();
     let _ = abi.classify_param_ids(g.cx.tys.as_slice(), params, true, &mut locs);
@@ -1261,23 +1336,7 @@ pub fn call_env(
         }
         _ => {}
     }
-    for k in 0..params.len() {
-        let loc = locs.as_slice()[k].loc;
-        match loc {
-            abi.Loc.Stack(so) => {
-                let pt = g.cx.ty(params[k]);
-                let arg = g.opnd(args.lo + (k as% u32));
-                pass_stack_arg(g, pt, arg, so as i64)?;
-            }
-            _ => {}
-        }
-    }
-    for k in 0..params.len() {
-        let loc = locs.as_slice()[k].loc;
-        let pt = g.cx.ty(params[k]);
-        let arg = g.opnd(args.lo + (k as% u32));
-        pass_reg_arg(g, loc, pt, arg)?;
-    }
+    pass_args(g, locs.as_slice(), params, args)?;
     match env_loc {
         abi.Loc.X(n) => {
             if has_env_home {
@@ -1308,6 +1367,7 @@ pub fn call_env(
         }
         cg.ck(g.a.blr(cg.s16()))?;
     }
+    g.forget_all();
     return result_regs(g, rk, res);
 }
 

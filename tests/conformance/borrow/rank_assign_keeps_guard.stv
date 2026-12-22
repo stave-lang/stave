@@ -1,0 +1,21 @@
+//~ CHECK-ONLY
+// An assignment drops the old value of the place, but only what the new value replaces: a guard
+// the local still holds locks the same mutex again as E1405, and so does a new guard assigned
+// while the old one is still in the place (the new lock happens before the old value is dropped).
+import std.sync;
+
+static M: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(0);
+
+fn kept() {
+    let mut g = Option.Some(M.lock());
+    let h = M.lock(); //~ ERROR E1405
+}
+
+fn replaced() {
+    let mut g = Option.Some(M.lock());
+    g = Option.Some(M.lock()); //~ ERROR E1405
+}
+
+fn main() -> i32 {
+    return 0;
+}

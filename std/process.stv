@@ -145,9 +145,9 @@ fn poll_until(pf: &mut [u32; 4], n: usize, deadline: u64) -> isize {
     }
 }
 
-// Reads fd_out into out and fd_err into err until both end or deadline (0: none) passes; true
-// when it passed first.
-fn drain(fd_out: i32, fd_err: i32, deadline: u64, out: &mut vec.Vec<u8>, err: &mut vec.Vec<u8>) -> bool {
+// Reads fd_out into out and fd_err into err until both end or deadline (0: none) passes: true
+// when it passed first, an `Err` when the wait itself fails.
+fn drain(fd_out: i32, fd_err: i32, deadline: u64, out: &mut vec.Vec<u8>, err: &mut vec.Vec<u8>) -> Result<bool, io.Error> {
     let mut open: [i32; 2] = [fd_out, fd_err];
     loop {
         let mut pf: [u32; 4] = [0; 4];
@@ -161,10 +161,11 @@ fn drain(fd_out: i32, fd_err: i32, deadline: u64, out: &mut vec.Vec<u8>, err: &m
                 n = n + 1;
             }
         }
-        if n == 0 { return false; }
+        if n == 0 { return Result.Ok(false); }
         let r = poll_until(&mut pf, n, deadline);
-        if r == 0 { return true; }
-        if r < 0 { return false; }
+        if r == 0 { return Result.Ok(true); }
+        // not "both ended": the caller would then wait for a child that may block on a full pipe
+        if r < 0 { return Result.Err(io.os_error(r)); }
         for j in 0..n {
             if (pf[2 * j + 1] >> 16) != 0 {
                 let k = which[j];
@@ -384,18 +385,31 @@ fn spawn_and_wait(mfd: i32, words: &[u8], offs: &[usize], dir: &[u8], extra_env:
 // Longest limit kept (about 300 years); a longer one is no limit.
 const MAX_LIMIT_MS: u64 = 10_000_000_000_000;
 
+// Ends child pid (SIGKILL) and reaps it, after a failure that leaves its run unobserved.
+fn kill_reap(pid: i32) {
+    let _ = os.kill(pid, os.SIGKILL);
+    let _ = wait_until(pid, 0);
+}
+
 fn collect(pid: i32, ends: [i32; 2], capture: bool, limit_ms: u64) -> Result<Ran, io.Error> {
     let deadline = if limit_ms == 0 || limit_ms > MAX_LIMIT_MS then 0u64 else time.now_ns() + limit_ms * NS_PER_MS;
     let mut ran = Ran.{ exit: 0, stdout: vec.Vec::<u8>.new(), stderr: vec.Vec::<u8>.new(), timed_out: false };
-    if capture && drain(ends[0], ends[1], deadline, &mut ran.stdout, &mut ran.stderr) { ran.timed_out = true; }
+    if capture {
+        match drain(ends[0], ends[1], deadline, &mut ran.stdout, &mut ran.stderr) {
+            Result.Ok(t) => { ran.timed_out = t; }
+            Result.Err(e) => {
+                kill_reap(pid);
+                return Result.Err(e);
+            }
+        }
+    }
     let mut status: i32 = 0;
     if !ran.timed_out {
         match wait_until(pid, deadline) {
             Result.Ok(Option.Some(s)) => { status = s; }
             Result.Ok(Option.None) => { ran.timed_out = true; }
             Result.Err(e) => {
-                let _ = os.kill(pid, os.SIGKILL);
-                let _ = wait_until(pid, 0);
+                kill_reap(pid);
                 return Result.Err(e);
             }
         }

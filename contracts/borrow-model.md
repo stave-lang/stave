@@ -3,8 +3,8 @@
 What a program may do with references and owned values at run time. The rules read one
 execution as a sequence of events. They know no loans, origins, liveness, or signatures: the
 static rules of `LANG.md` §3 exist to make every execution of an accepted program follow this
-text ("Relation to the static rules"). The borrow-tracking mode of the IR interpreter implements
-it and reports each violation.
+text ("Relation to the static rules"). No tool runs the model: it is the reference that the static
+rules, and the author of `unsafe` code, answer to.
 
 A *violation* is an event a rule below forbids. Safe code never reaches one. In `unsafe` code
 it is undefined behaviour (the reference cases of the closed list of `LANG.md` §3 are these
@@ -14,7 +14,7 @@ reference that is never used again conflicts with nothing, except a param while 
 
 This text is the whole definition of the reference cases of undefined behaviour. A compiler
 pass may assume much less: the facts O1 to O7 of "What a pass may assume", and no other rule of
-this file. A rule that no tool checks yet says so: "Not enforced yet" lists them.
+this file. "Not enforced" lists what the model leaves out.
 LANG.md §3 and "Obligations of `unsafe` code" state the rules in plain words and ask for a
 little more in places (a pointee made of atomics may be freed under a `&` param, M23;
 arithmetic may leave an allocation and come back, M20). Where the two differ, the events of
@@ -118,7 +118,7 @@ fn frozen() -> u32 {
 ## Events
 
 References M4 to M7, values M8 to M12, scope M13 and M14, calls M15 to M17 and M23, lane loops
-M25, closures M18 and M19, unsafe code M20 and M21, threads M22. M24 is the oracle's check of
+M25, closures M18 and M19, unsafe code M20 and M21, threads M22. M24 is the check of
 signatures.
 
 - **M4 (borrow).** `&p` and `&mut p` make a tag. Its parent is the tag `p` is reached through:
@@ -234,8 +234,8 @@ fn moved_under() -> u32 {
 - **M10 (array repeat).** `[e; n]` evaluates `e` once; each element takes the value by one
   by-value use of it. For a type that is not Copy the second use reads a moved-out value (M9):
   the literal makes `n` owners of one value. `n = 1` is one move. `n = 0` uses it never.
-  No oracle run shows this rule: such a literal is E0418, a type error, and a program with a
-  type error is not lowered (the oracle lowers past borrow errors only).
+  No execution shows this rule: such a literal is E0418, a type error, and a program with a
+  type error is not lowered.
 ```stave
 fn twice(x: &mut u32) -> u32 {
     let t = [x; 2];         // M10: the second element is a second owner of one `&mut`
@@ -573,10 +573,10 @@ fn interleaved() -> u32 {
 
 ## Signature check
 
-`from` clauses have no run-time rule (M16, M17). The oracle checks them all the same, as a
-fifth report. It is a check of a signature against what one call did, not one of the four
-aliasing classes and not a violation: the execution stays defined, and the reported program may
-have no caller that misuses the reference.
+`from` clauses have no run-time rule (M16, M17). M24 checks them all the same, as a fifth
+report. It is a check of a signature against what one call did, not one of the four aliasing
+classes and not a violation: the execution stays defined, and the reported program may have no
+caller that misuses the reference.
 
 - **M24 (signature).** At the return of a fn item or method. *Reachable from a value*: its
   reference words (of a fn value: its captures) and those in the views they point to, by type.
@@ -620,7 +620,7 @@ the first tag from the accessing tag towards the root whose permission forbids t
 protection violation (M23) has the class its tag and the access give (a `&` written: (a); a
 `&mut` read or written: (b); an end: (c)); its two sites are the call that protects the tag and
 the access. The site of a frame exit as a cause is the last instruction the returning frame
-ran. The entry check of M15 and the reach rule of M20 have no report yet ("Not enforced yet").
+ran. The entry check of M15 and the reach rule of M20 have no report class.
 
 | Class | Violation | Cause | Rules |
 |---|---|---|---|
@@ -662,7 +662,7 @@ hole. The model never reads a static rule to decide.
 | E0514, E0515, E0520, E0521, E0905, E0807: form of clauses, fn values of fns with clauses | none (they keep M24 and the callers' reading of a signature well-defined) |
 | E0410 to E0414: where references and views may be held | M13, heap `free` (a reference where no rule sees its holder) |
 | E0415, E0416: Copy only for types without `&mut` and drop glue | M8, M9 |
-| E0418: array repeat (a type error: no oracle run shows it) | M10 |
+| E0418: array repeat (a type error: no execution shows it) | M10 |
 | E0211: an `ensures` reads no param whose `&mut` the result holds; no clause writes | M1 (the clause's read would freeze the result's tag before the caller writes through it) |
 | E0801, E0808, `scope` / `join` structure | M13, M22 (threads end before the captured locals) |
 | E0802, E0806, E0417, E1405, E1406 | none (data races and deadlocks, not tags) |
@@ -678,7 +678,7 @@ assignment to an immutable binding.
 ## Shapes a checker must reject
 
 Each shape below has an execution with a violation, so a checker that accepts it has a hole.
-The oracle's regression set holds one program per shape. The rule that rejects the execution:
+The programs of `tests/borrowcheck` hold one per shape. The rule that rejects the execution:
 
 | Program shape | Violation | Class |
 |---|---|---|
@@ -814,7 +814,7 @@ The rules in plain words, for the author of `unsafe` code:
 
 Each shape below has an execution with a violation that the static rules do not see, because
 it goes through a raw pointer. A checker may accept it; the author of the `unsafe` code must
-rule the execution out, and the borrow-tracking mode reports it when a run has it.
+rule the execution out.
 
 | Program shape | Violation | Class |
 |---|---|---|
@@ -834,133 +834,17 @@ the `from` clauses of each fn (M24).
 the IR: `load`, `store`, `vec.*` memory ops, and intrinsics that take a pointer are M1 and M2
 (`intrinsic.copy_bytes`: M1 on its source range, then M2 on its destination range;
 `intrinsic.fill_bytes`: M2 on its destination range);
-`addr.*` and casts keep the tag (M20). What the tracking mode gets of this list, and what it
-does without, is in "Side table".
+`addr.*` and casts keep the tag (M20).
 
-## Side table
+## Not enforced
 
-The tracking mode runs a module lowered for it (`Options::borrow_marks` of the driver's
-pipeline, which of the `stave` commands only `stave run --interp` asks for;
-`Options::tracked`, the default under `STAVE_INTERP_CHECK=borrow`, lowers it beside the
-canonical module). That lowering differs from the canonical one in what this section lists, and
-in nothing else. Its module is not the canonical checked IR: it is not dumped, not compared with
-a golden, and not given to a backend.
+No tool runs this model: for safe code the static rules are meant to imply it
+(`known-limits.md` §1), and for `unsafe` code it is the author's obligation. Parts of it that
+also lack a definition or a check even for a tool that would run it:
 
-- **A borrow is a value of its own.** In the canonical IR `&x` is the `slot` value of `x`, and
-  `&*r` is `r`: the same value names the reference and the place, so no table beside the
-  instructions can tell a use of one from a use of the other. Here each borrow expression (`&p`,
-  `&mut p`, the implicit reborrows of M6, `&mut T` given as `&T`, an auto-referenced receiver, a
-  pattern binding by reference) ends in one more instruction: an identity cast for a thin
-  reference; for a fat one the pointer and length taken apart and put together again.
-- **`Body::borrows`**, one row per such value: the value, and `&` or `&mut`. The interpreter
-  makes the tag (M4) when the instruction that defines the value runs: the parent is the tag its
-  address word carries; the range starts at the address and has the size of the pointee of the
-  value's type, for a fat reference its length times the element size. More borrows than the
-  source spells have a row: a `&mut T` place given as a method receiver (M6) or cast to a raw
-  pointer (M11); the capture
-  references of a closure literal, one per captured local, `&` when the body only reads it
-  (M18); the binding of a `for` over a reference to an array or slice, a borrow of its element
-  through that reference; a `&mut` chunk binding, a borrow of the chunk's temporary; the
-  `&mut` a drop glue runs on (M12).
-- **`Body::events`**, one row per event that is no borrow, each on an instruction of its own
-  (an identity cast of the pointer to the place; for *repeat* and *environment* the instruction named there):
-  - *begin*: a local at its declaration, a temporary at each evaluation of its expression
-    (M13, M14). The allocation that was in the slot ends with every tag of it, and the root
-    stands for the new one.
-  - *end*: the locals of a block when it is left by its end, `break`, or `continue`, after
-    their drops; the temporaries of a statement at its end, or where a `break`, `continue`,
-    `return`, or `?` leaves it, after the drops of the ones with drop glue. Each in the order
-    of the exit's drops (contracts/lang-details.md, "Leaving early"). A `return` and a `?` end
-    the locals of every block inside a statement they leave as `break` does, after their drops
-    and before anything outside that block is dropped; they emit none for the locals of the
-    fn's or closure's own body block and its params (the block inside no statement): the return
-    of the frame ends every slot of it. Between its end
-    and its next begin the root of a slot is `Dead`.
-  - *gone*: a by-value use of a place whose type is not Copy, after its read; `p.read()` of
-    such a type; the end of a drop, after the glue (M9, M12). The bytes end through the tag of
-    the pointer and are moved-out until the next write.
-  - *repeat*, on a unit value made where the literal is evaluated, after `e`: `[e; n]`,
-    `n >= 2`, of a type that is not Copy (M10).
-  - *environment*, on `fn.make`: the interpreter copies the environment into a slot of its
-    own in the current frame, so each evaluation of a closure literal holds its own capture
-    references (M18).
-- **A local a value is moved out of lives in a slot**, also when the canonical lowering keeps
-  it as an SSA value: a move is an event on the bytes of its place. A local that is never
-  borrowed, captured, moved out of, or stored into by part (`a[i] = v`), and whose type has no
-  drop glue, stays an SSA value and is no allocation of the run.
-- **Which by-value uses are moves.** Every one of a place whose type is not Copy, but a
-  reference that the path of a place dereferences, a reference an implicit reborrow or a
-  coercion takes (M6, M11), a `&mut T` place cast to a raw pointer (M11), and the reference a
-  `for` loop iterates through.
-- **`Module::cell`**, the declaration of `std.cell.UnsafeCell`. A `&` gets `Cell` on the bytes
-  that the layout of its pointee type puts inside a value of such a type (M21).
-- **`Module::frozen`**, per `static`: it is not `static mut`. Its root is `Frozen`, and `Cell`
-  on its `UnsafeCell` bytes.
-- **`Module::clauses`**, per function: a fn item or method with the `from` clauses of its
-  result and of its params, or a closure body (M24).
-- **Sites.** An instruction without a site of its own has the site of the statement it belongs
-  to, so both sites of a report are source lines.
-
-What the interpreter reads off the module without a row: a call protects the reference words of
-its arguments, found by the types of the params (M23); a load through a raw pointer gives each
-reference word of the loaded value a new tag (M20); a load of a word typed `&mut` through a `&`
-on the access path gives it a new `&` tag (M7; through a raw pointer that tag is the word's new
-tag); the return of a frame ends its locals and
-temporaries, `free` and `try_realloc` end the block (M3); a borrow whose instruction takes a raw
-pointer is a tag made through a raw pointer (M24).
-
-What the tracking mode does not see, or sees later than the rules say:
-
-- A borrow of a temporary used after its statement (E0501 `temporary`) is seen only by a read
-  of the referent's bytes. A read of a zero-size value (`&()`, `&Z.{}`, `&[]` of a `[T; 0]`)
-  touches none, and `len()` of a reference to an array (the type's constant) or of a `&str` / a
-  slice (the reference's own length word) reads none of the referent: neither is reported
-  (`tests/borrowcheck/holes/const_temp_unit.stv`, `temp_len_only.stv`). The iterator value of a
-  `for` ends when the loop ends or is left, with or without drop glue (`for_iter_no_drop.stv`).
-
-- The moves of a `match` arm that has a guard happen when the guard holds (the names are bound
-  before it runs). Of an or-pattern with a guard they have no row: the block the guard runs in
-  has one predecessor per alternative.
-- A drop of a moved-out place (M12) is reported by the first read its glue makes of the place,
-  as a read of a moved-out place; a glue that reads nothing is not reported.
-- *repeat* rows are never reached today: E0418 is a type error, and a program with one is not
-  lowered, with or without the borrow checker.
-- M24 walks the views a value points to by type. It does not see the captures of a fn value
-  that is a param, a field, or a result (a fn type does not show them): when a source of a
-  clause holds a fn value with captures, a reference that derives from no other source is not
-  judged, and a fn value in a result or stored into a view is not judged either. A closure
-  body's own environment it walks. A value with more than 4096 reference words (with the
-  words in the views it reaches) is not judged: a clause whose source it is, and the stores
-  into it, are not; the other clauses of the call are. The report
-  names the param by its index and a closure body as `the closure at <file>:<line>:<col> in
-  <fn>` (the site of its literal; its environment is its last param), and has no site of the
-  store. It does not end the run: a run
-  without a violation fails with its signature reports at its end.
-
-## Not enforced yet
-
-Rules of this file that no tool checks. Until one does, a program that breaks them is
-undefined and nothing says so.
-
-- **Entry (M15).** The tracking mode protects the tag the argument's word holds, by the param's
-  type. It makes no entry tag and checks no range. It therefore accepts: two words of one view
-  param that hold one `&mut` tag; a raw pointer that kept the tag of a moved-in `&mut` and is
-  written through during the call; a `&T` param to no allocation or to an ended local that is
-  never read; a `&mut T` param to an immutable `static`, or made below a `&`, that is never
-  written.
-- **The end of `Cell` bytes (M23).** The tracking mode reports the end of any byte of a
-  protected tag.
-- **Past a `&` (M20 "Reach").** The tracking mode judges an access outside the range of a
-  tag through the ancestor alone: it accepts a write, and a `&mut`, past a `&`.
-- **Tags through arithmetic, reach, exposure (M20).** The tracking mode keeps a tag through `+`
-  and `-` only, and uses an untagged word, and a word whose tag belongs to another allocation,
-  as the root of whatever allocation holds its address, exposed or not.
-- **OS memory.** No mode has mappings as allocations, their access rights, or the writes of the
+- **OS memory.** There are no mappings as allocations, no access rights, and no writes of the
   kernel.
 - **Loop scope (M25).** The form does not exist.
-- **The facts on compiled code.** The tracking mode runs only the module lowered for it ("Side
-  table"). It cannot run a canonical or `opt` module, so it cannot show that the output of a
-  pass still has an execution without a violation. No `prot` row exists.
 - **Placement of statics.** No gate checks that a `static` holding an `UnsafeCell` is in
   writable memory.
 - **Obligations 5 to 7** of "Obligations of `unsafe` code".
@@ -969,8 +853,9 @@ undefined and nothing says so.
 
 - **Data races.** Two threads that use one tag, or two `Cell` permissions, at once are outside
   the model: it orders accesses and judges tags only.
-- **Executions, not programs.** A verdict says nothing about other inputs or interleavings.
-  M24 reports a broken clause only for a call that breaks it, and not through raw pointers.
+- **Executions, not programs.** A verdict on one run says nothing about other inputs or
+  interleavings. M24 judges a broken clause only for a call that breaks it, and not through raw
+  pointers.
 - **Captures.** The captures of a fn value are not protected (M23): a fact about one holds up
   to its last use.
 - **Untagged pointers.** A word that lost its tag (M20: arithmetic that leaves its allocation
@@ -987,8 +872,7 @@ undefined and nothing says so.
   a pointer whose allocation holds the sum. One case is left: a sum of the two that leaves the
   other pointer's allocation on the way is untagged, where a plain number would have kept that
   pointer's tag.
-- **Memory errors.** An access outside every allocation, reads of bytes never written, leaks, and a second
-  `free` are the memory checking mode's, not this model's. Neither mode reports a misaligned
-  plain load or store, though it is undefined behaviour (LANG.md §3). The interpreter itself,
-  in every mode, faults a misaligned atomic, aligned vector access, or streaming store.
+- **Memory errors.** An access outside every allocation, reads of bytes never written, leaks, and a
+  second `free` are not rules of this model. A misaligned plain load or store is undefined
+  behaviour (LANG.md §3) that the model does not report.
 - **Foreign code.** Accesses made by `extern "C"` code and by the kernel are not seen.

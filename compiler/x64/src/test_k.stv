@@ -521,3 +521,48 @@ test fn pack8_masks_releases_k_locks_in_store_cls() {
         debug.assert(c_rel.code.code.len() > 0 && c_dbg.code.code.len() > 0, "pack8 masks compile in both modes");
     }
 }
+
+// Whether code holds an EVEX instruction of opcode map `map` (1: 0F, 2: 0F38), prefix 66, opcode op.
+fn has_evex66_op(code: &[u8], map: u8, op: u8) -> bool {
+    for i in 0..code.len() {
+        if code[i] == 0x62 && i + 4 < code.len() && (code[i + 1] & 3) == map && (code[i + 2] & 7) == 5 && code[i + 4] == op { return true; }
+    }
+    return false;
+}
+
+test fn k_splat_of_zero_bits_is_one_xor() {
+    let lines = [
+        "type t0 int s 32",
+        "type t1 vec t0 16",
+        "type t2 float 32",
+        "type t3 vec t2 4",
+        "main @0",
+        "fn @0 t.main() -> t0 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @1 t.zero() -> t1 needs(avx512bw, avx512vl, avx512dq, avx512cd) {",
+        "b0():",
+        "  %0 = vec.splat t1 0",
+        "  ret %0",
+        "}",
+        "fn @2 t.seven() -> t1 needs(avx512bw, avx512vl, avx512dq, avx512cd) {",
+        "b0():",
+        "  %0 = vec.splat t1 7",
+        "  ret %0",
+        "}",
+        "fn @3 t.fzero() -> t3 needs(avx512bw, avx512vl, avx512dq, avx512cd) {",
+        "b0():",
+        "  %0 = vec.splat t3 0x00000000",
+        "  ret %0",
+        "}",
+    ];
+    let ld = load_k_ir("x86_64-linux-v2", true, &lines);
+    let z = compile_k_fn(&ld.m, 1);
+    debug.assert(has_evex66_op(z.code.code.as_slice(), 1, 0xef), "i32x16 splat of 0 is vpxord");
+    debug.assert(!has_evex66_op(z.code.code.as_slice(), 2, 0x7c), "i32x16 splat of 0 has no vpbroadcastd");
+    let s = compile_k_fn(&ld.m, 2);
+    debug.assert(has_evex66_op(s.code.code.as_slice(), 2, 0x7c), "i32x16 splat of 7 is vpbroadcastd from a gpr");
+    let f = compile_k_fn(&ld.m, 3);
+    debug.assert(has_evex66_op(f.code.code.as_slice(), 1, 0xef), "f32x4 splat of +0.0 is vpxord");
+}

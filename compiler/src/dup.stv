@@ -484,12 +484,13 @@ pub fn report(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, ft: &di
 
     let mut self_map = umap.Map.new();
     let mut views = vec.Vec::<form.SelfTypes>.new();
+    let mut self_keys = form.self_keys();
     for i in 0..u_self.len() {
         let t = u_self.as_slice()[i];
         if t != NONE && self_map.get(t as u64) == NONE {
             let idx = views.len() as% u32;
             let _ = self_map.insert(t as u64, idx);
-            views.push(form.SelfTypes.new(&m, t));
+            views.push(form.SelfTypes.new(&m, t, &mut self_keys));
         }
     }
 

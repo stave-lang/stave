@@ -47,10 +47,24 @@ Ident        = [A-Za-z_] [A-Za-z0-9_]* ;              (* ASCII only; not a keywo
                                                          Any other byte outside literals and comments (`@ $ \ #`,
                                                          backtick, control bytes, DEL, every byte >= 0x80) starts
                                                          no token: E0018, one per run of such bytes *)
-IntLit       = (Dec | "0x" Hex+ | "0b" Bin+ | "0o" Oct+) IntSuffix? ;   (* '_' separators; suffix: 5u8 *)
+IntLit       = Dec (IntSuffix | FSuffix)? | ("0x" HexNum | "0b" Bin | "0o" Oct) IntSuffix? ;
 FloatLit     = Dec "." Dec Exp? FSuffix? | Dec Exp FSuffix? ;
                (* a digit must follow ".", so `0..n` is Int ".." Ident. After a "." token the lexer
                   produces IntLit only, so `t.0.1` is two tuple-field steps *)
+Dec          = [0-9] [0-9_]* ;                         (* leading zeros and any run of "_", also a last one, are
+                                                         accepted: `007`, `1__0`, `1_`, `1_u8` *)
+HexNum       = "_"* Hex [0-9A-Fa-f_]* ;                (* a run takes every hex digit, so `0x1f32` is the number
+                                                         0x1F32 and no suffix; `0x_FFu8` is 255 *)
+Bin          = "_"* [01] [01_]* ;
+Oct          = "_"* [0-7] [0-7_]* ;                    (* a radix literal needs one digit after the prefix: `0x`,
+                                                         `0b_`, `0b2`, `0o8` are E0203 `malformed` *)
+Exp          = ("e" | "E") ("+" | "-")? Dec ;          (* the digit must follow at once: `1e_5` has no exponent *)
+IntSuffix    = "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize" ;
+FSuffix      = "f16" | "f32" | "f64" | "bf16" ;        (* on a decimal integer too: `1f32` is a float value *)
+               (* The lexer ends a number token after the whole run of [A-Za-z0-9_] that follows its digits,
+                  exponent included, and reads that tail as the suffix. A tail that is no suffix of the
+                  literal's rule (`5u7`, `1.0u8`, `0b1f32`, `0b101u`, `1e`) is E0203 case `malformed`, as
+                  is a prefix in capitals: `0X1F` is the decimal `0` with the tail `X1F` *)
 StrLit       = '"' StrChar* '"' ;                     (* StrChar excludes a raw newline: write \n (E0015). Every newline
                                                          is a resynchronisation point for the parallel lexer *)
 StrChar      = ~('"' | "\" | "\n") | Escape ;

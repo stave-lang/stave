@@ -1,0 +1,19 @@
+//~ CHECK-ONLY
+// Copy is judged on the definition: a value of a generic type `T` without a `Copy` bound is
+// not Copy, so a second use after it was passed by value is E0502; with the bound it is a copy.
+fn pair<T>(x: T) -> (T, T) {
+    return (x, x); //~ ERROR E0502
+}
+
+fn twice<T>(x: T) {
+    let a = x;
+    let b = x; //~ ERROR E0502
+}
+
+fn pair_copy<T: Copy>(x: T) -> (T, T) {
+    return (x, x);
+}
+
+fn main() -> i32 {
+    return 0;
+}

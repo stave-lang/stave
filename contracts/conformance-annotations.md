@@ -12,8 +12,8 @@ test fail as malformed. `//~^ ` (or `#~^ `) shifts a located annotation one line
 lines that cannot hold a comment (e.g. E0015, where `//` would be inside the unclosed literal).
 
 - E0003 (a literal reaching end of file) cannot be annotated in a file: any comment after the
-  literal's start is inside it, and nothing follows it. It is covered by unit tests
-  (`crates/stave-syntax/tests/lex.rs`).
+  literal's start is inside it, and nothing follows it. It is covered by the lexer unit tests
+  (`compiler/src/test_lex.stv`).
 - An empty (0-byte) `.stv` test file cannot hold an annotation: it runs as a `PARSE-ONLY`
   positive (it must lex and parse with no diagnostic; a build would need `fn main`, E0108).
 - Test files are read as bytes. A file with invalid UTF-8 (E0001) is decoded lossily for the
@@ -32,9 +32,9 @@ lines that cannot hold a comment (e.g. E0015, where `//` would be inside the unc
 | `//~ TARGET <t>` | build for target `t` (`--target` value). Repeatable: the test runs once per target. Default: the host baseline |
 | `//~ ARGS <flags>` | extra `stave` flags for the build, e.g. `--release`, `--compiler cpu`, `--features avx2`, `--suggest=promises` |
 | `//~ CHECK-ONLY` | run `stave check` only (no codegen, no run); implied for library packages without run expectations |
-| `//~ PARSE-ONLY` | only lex and parse: semantic stages do not run, so only lexical and syntax diagnostics are compared. For syntax tests whose items are not (yet) semantically valid (e.g. `kernel fn`, `allocator` naming no module, unresolved names). Stage0 runs `stave-syntax` in process; there is no `stave` command for it |
+| `//~ PARSE-ONLY` | only lex and parse: semantic stages do not run, so only lexical and syntax diagnostics are compared. For syntax tests whose items are not (yet) semantically valid (e.g. `kernel fn`, `allocator` naming no module, unresolved names). The runner lexes and parses in process; there is no `stave` command for it |
 | `//~ RESOURCE-LIMIT` | the program fails on a resource limit (heap, stack); `stave test` ignores it, and the cross-target differential tool (CPU vs `gpu-sm86`) compares only the panic kind and exit status |
-| `//~ INTERP-REPORT <class>` | run test of a program with unsafe code of its own: run in the reference interpreter with borrow tracking ([cli.md](cli.md) "Borrow tracking"), it ends with a report of this class (`use-after-free`, `write-under-shared`, ...) instead of its run expectations; `stave test` ignores it. A program whose own packages have no unsafe site must run clean there, so the annotation on it is a failure of the interpreter gate |
+| `//~ INTERP-REPORT <class>` | a retired annotation: a report class of a run that tracked borrows. It is checked for form only (one lowercase hyphenated word) and no tool acts on it; `stave test` ignores it |
 
 Package tests: located annotations may appear in any file of the package; the directives
 (`STDOUT STDERR-CONTAINS EXIT TARGET ARGS CHECK-ONLY PARSE-ONLY RESOURCE-LIMIT INTERP-REPORT`) only in the root
@@ -100,7 +100,7 @@ number) gets the same meaning as `STDOUT expected.stdout` / `EXIT n`.
   no test failed and none is malformed; the summary lists passed, failed, malformed, and not-run
   counts.
 - `RESOURCE-LIMIT` has no effect in `stave test` (it is read only by the cross-target differential tool).
-  `INTERP-REPORT` neither (it is read only by the interpreter gate).
+  `INTERP-REPORT` neither (no tool reads it).
 
 Directory conventions of other suites (e.g. the GPU kernel suite's `run-nodev/`, which sets
 `CUDA_VISIBLE_DEVICES=""`) add environment, not annotations.

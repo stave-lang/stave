@@ -46,9 +46,7 @@ loads it directly (one load, no call), `runtime.cpu.features()` returns it.
 `runtime.start.entry` calls `init` through `cpu_init()` (below) right after it stores the auxv
 values, and the program has `init` exactly when it reads the word (a `dispatch fn` body that tests
 an arm, `std.cpu.features`) or its target baseline is above its arch's lowest (`x86_64-linux-v3`,
-`-v4`, `aarch64-linux+sve`, `+sve2`; checked-ir.md "Instance root set"). The IR interpreter's
-`cpu_init` does nothing, so there the word is 0 and every dispatch takes its `_` arm (unless the
-baseline prunes it).
+`-v4`, `aarch64-linux+sve`, `+sve2`; checked-ir.md "Instance root set").
 
 `init`, in order:
 1. **Baseline**: B = `cpu_baseline()`, the `--target` baseline as a closed feature word (a
@@ -156,7 +154,7 @@ a stage0 build that would is refused as an unsupported intrinsic, as a PTX row o
 | `dl_open(path: usize, flags: usize) -> usize` | x86-64 | `dlopen(path, flags)`: `call [rip + GOT(dlopen)]` with the argument, clobber, `eax=0`, and stack-alignment rules of `ccall2`; result the handle, 0 on failure |
 | `dl_sym(handle: usize, name: usize) -> usize` | x86-64 | `dlsym(handle, name)` likewise; result the address, 0 if not found |
 | `dl_error() -> usize` | x86-64 | `dlerror()` likewise; result the address of the message of the last failure, 0 if none |
-| `link_dynamic() -> usize` | x86-64 / AArch64 | the constant 1 in a dynamic binary, 0 in a static one (`mov eax, 1` / `xor eax, eax`; AArch64 `mov x0, #0`); the IR interpreter returns 0 |
+| `link_dynamic() -> usize` | x86-64 / AArch64 | the constant 1 in a dynamic binary, 0 in a static one (`mov eax, 1` / `xor eax, eax`; AArch64 `mov x0, #0`) |
 
 **CPU threads and atomics**. Static binaries create threads with raw `clone3`/`clone`, whose child
 resumes after the system call on a new stack, so the child path is part of the intrinsic. The
@@ -179,8 +177,7 @@ atomics are sequentially consistent; `p` is the address (naturally aligned) as `
 `runtime.start.entry` sets main's first, before any other code: x86-64 with the `arch_prctl`
 system call (`ARCH_SET_FS`), AArch64 with `set_thread_block`. A thread gets its own through
 `CLONE_SETTLS` (`clone_args.tls`, or the `tls` argument of `clone`), so its creation needs no other
-call. The IR interpreter's host keeps one word: `set_thread_block(p)` and `arch_prctl(ARCH_SET_FS,
-p)` store `p`, `thread_block()` returns it (0 before).
+call.
 
 In a dynamic x86-64 binary glibc owns FS and the runtime never writes it: the block is behind GS
 (`arch_prctl(ARCH_SET_GS)`), set by `runtime.start.entry` for main and by `runtime.thread.entry` as
@@ -191,8 +188,7 @@ stay static.
 
 `nr` is the arch's `clone3` (`a1` = `struct clone_args`, `a2` = its size) or `clone` number
 (runtime `sys.stv` passes the arch's argument order); the `exit` system call of the child path is
-in runtime/syscalls.list. `__stave_thread_start` (above) is emitted for static binaries too. The IR
-interpreter returns `-ENOSYS` for `thread_clone` (runtime.thread then queues the body and runs it at the join).
+in runtime/syscalls.list. `__stave_thread_start` (above) is emitted for static binaries too.
 No IR calls `runtime.thread.entry`, so a lowered `thread_clone` or `thread_start_addr` requests
 it, in debug and release alike (checked-ir.md "Instance root set"); a program that lowers neither
 has no `runtime.thread.entry` and no `__stave_thread_start`.
@@ -226,10 +222,6 @@ enum payload `T` has.
   already written with the same values), and `n < 16` is two overlapping 8-, 4- or 2-byte moves
   (one byte for `n = 1`): no masked access. No IR calls it: a lowered `intrinsic.copy_bytes` requests it
   (checked-ir.md "Instance root set"), and the backends call it in place of the intrinsic.
-- **IR interpreter.** Runs the intrinsic itself on its memory (it never runs `copy_raw`'s
-  body). The checking mode keeps the initialization of every byte as above and reports ranges
-  that share a byte as `copy-overlap` (cli.md "Interpreter checking mode"); the tracking mode
-  makes the two accesses and moves the tagged words.
 
 **Byte fill.** memset: what `Vec.zeroed` (and `filled` / `resize` of a 1-byte T) needs.
 
@@ -266,7 +258,7 @@ switch stacks. Each lowers inline (no call except the ones of `call_on_stack` an
 | `signal_handler_addr() -> usize` | x86-64 / AArch64 | address (`lea` / `adrp`+`add`) of the stub `__stave_signal(sig: int, info: *siginfo_t, uctx: *ucontext_t)` (C ABI, SA_SIGINFO handler), which zero-extends `sig` and calls `runtime.panic.on_signal(sig: usize, info: usize, uctx: usize) -> never` |
 | `site_table() -> usize` | x86-64 / AArch64 | address of `__stave_site_table` (`.rodata`, 8-byte aligned), layout below |
 | `pc_table() -> usize` | x86-64 / AArch64 | address of `__stave_pc_table` (`.rodata`, 8-byte aligned), layout below |
-| `stack_table() -> usize` | x86-64 / AArch64 | address of `__stave_stack_table` (`.rodata`, 8-byte aligned), layout below; the IR interpreter returns 0 (no table) |
+| `stack_table() -> usize` | x86-64 / AArch64 | address of `__stave_stack_table` (`.rodata`, 8-byte aligned), layout below |
 
 Table layouts (little-endian; runtime/README.md restates them, this contract is the source of
 truth):
@@ -326,9 +318,12 @@ AArch64: `tpidr_el0`, `x15`-`x17`). A report entry takes no stack arguments (the
 reject one). A trap while one is reported is already there and stays; the SIGSEGV handler
 `on_signal` runs on the signal stack and moves there when it reports. A fault while the thread
 reports (its report past the report stack's guard, or any other) runs `on_signal` on the signal
-stack, which ends the process at once with exit 101 and no second report; so does any second
-entry of `on_signal` on one thread (`Block.in_signal`, set first thing: a fault in the handler
-itself, which would otherwise restart at the signal stack's top and fault again). The runtime writes the
+stack, which ends the process at once with exit 101 and no second report. The handler runs with
+SIGSEGV and SIGBUS blocked (its `sa_mask`; only its final re-raise unblocks one): a sent one
+stays pending, and a fault in the handler or in the StackOverflow report it starts takes the
+default action, which the kernel forces. A second entry of `on_signal` on one thread
+(`Block.in_signal`, set first thing) would restart at the signal stack's top and fault again: it
+ends the process with exit 101. The runtime writes the
 two words before the thread's first user code: main's in `runtime.panic.install`, a thread's in
 `runtime.thread.start` before the clone; a thread whose `sigaltstack` fails panics before its
 body runs. The report's depth (twice the deepest report entry, for a trap during the report) is

@@ -1,0 +1,10 @@
+// main faults at once: a load from address 16, or, given any argument, from a non-canonical
+// address (x86-64: a general-protection fault, which the kernel reports with no address).
+import std.env;
+import std.io;
+
+fn main() {
+    let a: usize = if env.count() > 1 then 0x8000_0000_0000_0000 else 16;
+    let v = unsafe("neither address is ever mapped: the load faults") *(a as *const u64);
+    io.print(f"{v}\n");
+}

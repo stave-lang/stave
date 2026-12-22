@@ -596,8 +596,24 @@ theorem cond_sound (H : Here M w cx σ0 blk inst i σ) {c : Opnd} {holds : Bool}
       ⟨vx, vy, hx, hy, fun a b ea eb => by have := hr' a b ea eb; simp [RelB] at this; simp; omega⟩ hst
     exact cmpStated_sound H h2 hav'
       ⟨vy, vx, hy, hx, fun a b ea eb => by have := hr' b a eb ea; simp [RelB] at this; simp; omega⟩ s1
-  · have h' : (Except.ok st : E (List Triple)) = .ok st' := h
-    cases h'; exact hst
+  · -- `x != x` of one operand: the two values are one, so the compare never holds.
+    by_cases e : x = y
+    · subst y
+      have h0 : (if (5 == 5 && x == x) = true then cx.cmpStated x x true st
+          else (Except.ok st : E (List Triple))) = .ok st' := h
+      have hc : (5 == 5 && x == x) = true := by simp
+      rw [if_pos hc] at h0
+      have hv : vx = vy := Option.some.inj (hx.symm.trans hy)
+      exact cmpStated_sound H h0 havxy ⟨vx, vy, hx, hy, fun a b ea eb => by
+        have hrel := hr' a b ea eb
+        rw [hv, eb] at ea
+        cases ea
+        simp [RelB] at hrel⟩ hst
+    · have h0 : (if (5 == 5 && x == y) = true then cx.cmpStated x y true st
+          else (Except.ok st : E (List Triple))) = .ok st' := h
+      have hc : ¬ ((5 == 5 && x == y) = true) := by simp [e]
+      rw [if_neg hc] at h0
+      cases h0; exact hst
 
 end
 

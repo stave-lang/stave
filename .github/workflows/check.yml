@@ -14,8 +14,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   CI: "1"
-  # A native test leg that cannot run here (CPU feature, qemu-aarch64) fails instead of skipping.
-  STAVE_REQUIRE_LEGS: v2,v3,aarch64
+  # A native test leg that cannot run here (CPU feature, qemu-aarch64, qemu-x86_64) fails instead of skipping.
+  STAVE_REQUIRE_LEGS: v2,v3,aarch64,nehalem
 jobs:
   # A pull request that changes only *.md files skips the build and test jobs. Any other diff,
   # a push, a merge group, an empty diff, or a diff that cannot be computed runs everything.
@@ -97,7 +97,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        step: [check-gates-rest, stage1-guards, stage1-conformance, stage1-gate, stage1-test, stage1-ir-gate 1/2, stage1-ir-gate 2/2, stage1-opt-gate, stage1-selfhost-gate, stage1-run-test-gate, stage1-dump-goldens, stage1-be-gate obj objdyn plan layout x64fn x64mod, stage1-be-gate irbuild, stage1-be-gate stack, stage1-be-gate x64enc x64vex x64evex, stage1-be-gate a64mod a64fn, stage1-be-gate a64enc a64simd, wasm-gate]
+        step: [check-gates-rest, stage1-guards, stage1-conformance, stage1-gate, stage1-test, stage1-ir-gate 1/2, stage1-ir-gate 2/2, stage1-opt-gate, stage1-selfhost-gate, stage1-run-test-gate, stage1-dump-goldens, stage1-be-gate obj objdyn plan layout x64fn x64mod, stage1-be-gate irbuild, stage1-be-gate stack, stage1-be-gate x64enc x64vex x64evex, stage1-be-gate a64mod a64fn a64run, stage1-be-gate a64enc a64simd, wasm-gate, differential]
     steps:
       - uses: actions/checkout@v4
       - if: needs.seed.result == 'success'

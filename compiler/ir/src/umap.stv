@@ -87,6 +87,29 @@ impl Map {
         return v;
     }
 
+    // Sets k to v, present or not.
+    pub fn set(&mut self, k: u64, v: u32) {
+        let g = self.gen;
+        let mut at: usize = 0;
+        let mut fresh = true;
+        {
+            let s = self.slots.as_slice();
+            let mask = s.len() - 1;
+            at = (mix(k) as usize) & mask;
+            while s[at].gen == g && fresh {
+                if s[at].key == k {
+                    fresh = false;
+                } else {
+                    at = (at +% 1) & mask;
+                }
+            }
+        }
+        self.slots.as_mut_slice()[at] = Slot.{ key: k, val: v, gen: g };
+        if !fresh { return; }
+        self.n = self.n + 1;
+        if self.n * 2 > self.slots.len() { self.grow(); }
+    }
+
     fn grow(&mut self) {
         let cap = self.slots.len() * 2;
         let mask = cap - 1;

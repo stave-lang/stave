@@ -37,7 +37,8 @@ Stave is pre-alpha.
 - Memory safety is the aim, not yet a guarantee: the borrow checker is young, and soundness bugs
   are expected. A safe program that corrupts memory is a compiler bug; please report it.
 - The checker is stricter than the rules need: some valid programs are rejected.
-- Generated code is slow next to `-O2`: nothing is inlined, hoisted out of loops, or vectorized.
+- Generated code is slow next to `-O2`: `--release` inlines small functions, but nothing is
+  hoisted out of loops and nothing is vectorized.
 - "Safe code cannot deadlock" covers ranked locks and thread joins only.
 - Linux only. No C interop yet.
 

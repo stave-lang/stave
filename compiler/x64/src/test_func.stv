@@ -10,6 +10,7 @@ import ir.bytes;
 import ir.features;
 import ir.load;
 import ir.read;
+import test_release;
 import std.debug;
 import std.mem;
 import std.vec;
@@ -211,4 +212,66 @@ test fn switch_with_unsorted_signed_and_unsigned_cases_compiles() {
     let cx = roles.ctx(&ld.m, false, features.baseline(ld.m.target));
     debug.assert(func.compile(&ld.m, &cx, 0).is_ok(), "signed unsorted switch with extremes compiles");
     debug.assert(func.compile(&ld.m, &cx, 1).is_ok(), "unsigned unsorted switch with >2^63 cases compiles");
+}
+
+fn has_hex(code: &[u8], want: &str) -> bool {
+    let n = mem.str_bytes(want).len() / 2;
+    if code.len() < n { return false; }
+    for i in 0..(code.len() - n + 1) {
+        if starts_with(&code[i..code.len()], want) { return true; }
+    }
+    return false;
+}
+
+// An `extern "C"` export extends each narrow int and `bool` param at entry, in its argument
+// register or its stack slot, because a C caller leaves the bits above the width unspecified;
+// an `i64` param and every param of a Stave fn are read as they arrive.
+test fn an_export_extends_its_narrow_params_at_entry() {
+    let lines = [
+        "type t0 int s 32",
+        "type t1 bool",
+        "type t2 int u 8",
+        "type t3 int s 64",
+        "fn @0 t.h_many(t0, t1, t3, t2, t0, t0, t2) -> t3 symbol \"h_many\" {",
+        "b0(%0: t0, %1: t1, %2: t3, %3: t2, %4: t0, %5: t0, %6: t2):",
+        "  %7 = cast t3 %6",
+        "  %8 = add t3 %7 %2",
+        "  %9 = cast t3 %0",
+        "  %10 = add t3 %8 %9",
+        "  ret %10",
+        "}",
+        "fn @1 t.many(t0, t1, t3, t2, t0, t0, t2) -> t3 {",
+        "b0(%0: t0, %1: t1, %2: t3, %3: t2, %4: t0, %5: t0, %6: t2):",
+        "  %7 = cast t3 %6",
+        "  %8 = add t3 %7 %2",
+        "  %9 = cast t3 %0",
+        "  %10 = add t3 %8 %9",
+        "  ret %10",
+        "}",
+    ];
+    // movsxd rdi, edi; movzx esi, sil; movzx ecx, cl; movsxd r8, r8d; movsxd r9, r9d; the u8 in
+    // the first stack slot: movzx r11d, byte [rbp + 16]; mov [rbp + 16], r11
+    let ext = ["4863ff", "400fb6f6", "0fb6c9", "4d63c0", "4d63c9", "440fb65d10", "4c895d10"];
+    let modes = [false, true];
+    for k in 0..modes.len() {
+        let rel = modes[k];
+        let ld = test_release.load_rel("x86_64-linux-v2", if rel then "release opt" else "debug checked", &lines);
+        let cx = roles.ctx(&ld.m, rel, features.baseline(ld.m.target));
+        match func.compile(&ld.m, &cx, 0) {
+            Result.Ok(c) => {
+                for e in 0..ext.len() {
+                    debug.assert(has_hex(c.code.code.as_slice(), ext[e]), "the export extends a narrow param");
+                }
+                // no `movsxd rdx, edx`: the i64 param needs nothing
+                debug.assert(!has_hex(c.code.code.as_slice(), "4863d2"), "an i64 param is not extended");
+            }
+            Result.Err(_) => { debug.assert(false, "the export compiles"); }
+        }
+        match func.compile(&ld.m, &cx, 1) {
+            Result.Ok(c) => {
+                debug.assert(!has_hex(c.code.code.as_slice(), "4863ff") && !has_hex(c.code.code.as_slice(), "4c895d10"), "a Stave fn reads its params as they arrive");
+            }
+            Result.Err(_) => { debug.assert(false, "the Stave fn compiles"); }
+        }
+    }
 }

@@ -1,5 +1,6 @@
 // A wrapper whose field is declared generic is untracked: the impl's call of `rhs.f` reaches
-// the whole `fn()` table, `noisy` included though no `G` literal holds it.
+// the `fn()` table, each value of that type that reaches an untracked place: `noisy`, kept in an
+// `Option`, included though no `G` literal holds it.
 import std.core;
 import std.io;
 
@@ -30,7 +31,10 @@ fn quiet() without(io) { //~ ERROR E1401
 }
 
 fn main() {
-    let n: fn() = noisy;
-    n();
+    let n: Option<fn()> = Option.Some(noisy);
+    match n {
+        Option.Some(f) => { f(); }
+        Option.None => {}
+    }
     quiet();
 }

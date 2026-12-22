@@ -71,6 +71,14 @@ pub const EXIT_PANIC: i32 = 101;
 const SITE_ROW: usize = 32;
 const PC_ROW: usize = 16;
 const LINE_CAP: usize = 1024;
+// A full non-blocking fd delays a line by at most FULL_WAITS waits of FULL_WAIT_S seconds each,
+// and a wait that times out ends the waiting on that fd for the whole process (stalled_fds): a
+// reader that never drains delays the process once, not once per line.
+const FULL_WAITS: u32 = 8;
+const FULL_WAIT_S: i64 = 1;
+// si_code of a fault the kernel raised without an address (x86-64: a general-protection fault,
+// such as a load from a non-canonical address); si_addr is 0.
+const SI_KERNEL: i32 = 0x80;
 
 // ---- user site word ----
 // Per thread (runtime.state Block): a report names the last user site of its own thread.
@@ -103,11 +111,13 @@ unsafe("i < REG_LEN") fn reg_word(i: usize) -> usize {
 struct Line {
     b: [u8; LINE_CAP],
     n: usize,
+    // the waits for a full fd this line may still make (wait_writable)
+    waits: u32,
 }
 
 impl Line {
     fn new() -> Line {
-        return Line.{ b: [0u8; LINE_CAP], n: 0 };
+        return Line.{ b: [0u8; LINE_CAP], n: 0, waits: FULL_WAITS };
     }
 
     fn flush(&mut self) {
@@ -116,14 +126,7 @@ impl Line {
 
     fn flush_to(&mut self, fd: i32) {
         let p = &self.b as *const [u8; LINE_CAP] as *const u8;
-        let mut done: usize = 0;
-        while done < self.n {
-            let q = ((p as usize) + done) as *const u8;
-            let r = unsafe("q..q+(n-done) lies inside self.b") os.write(fd, q, self.n - done);
-            if r == -os.EINTR { continue; }
-            if r <= 0 { break; }
-            done = done + (r as% usize);
-        }
+        unsafe("p..p+n lies inside self.b") { write_out(fd, p, self.n, &mut self.waits); }
         self.n = 0;
     }
 
@@ -164,6 +167,78 @@ impl Line {
             self.byte(t[n]);
         }
     }
+
+    // `0x` and v in lowercase hex digits, without leading zeros.
+    fn hex(&mut self, v: u64) {
+        self.lit("0x");
+        let mut sh: u64 = 60;
+        let mut lead = true;
+        loop {
+            let d = ((v >> sh) & 15) as% u8;
+            if d != 0 || sh == 0 { lead = false; }
+            if !lead { self.byte(if d < 10 then 48 + d else 87 + d); }
+            if sh == 0 { break; }
+            sh = sh - 4;
+        }
+    }
+}
+
+// Writes p..p+n to fd, retrying EINTR and short writes. On a full non-blocking fd (a parent can
+// leave a shared pipe or pty so) it waits for room while *waits allows, else drops the rest.
+// No trapping operation, as a trap during a report ends it in begin: the wrapping ones cannot
+// wrap (done < n, and write returns at most n - done).
+unsafe("p..p+n is readable") fn write_out(fd: i32, p: *const u8, n: usize, waits: &mut u32) {
+    let mut done: usize = 0;
+    while done < n {
+        let q = ((p as usize) +% done) as *const u8;
+        let r = unsafe("q..q+(n-done) lies inside p..p+n, which is readable (caller)") os.write(fd, q, n -% done);
+        if r == -os.EINTR { continue; }
+        if r == -os.EAGAIN && wait_writable(fd, waits) { continue; }
+        if r <= 0 { break; }
+        done = done +% (r as% usize);
+    }
+}
+
+// Waits up to FULL_WAIT_S until fd takes bytes again; true if it may. Each wait uses one of
+// *waits; one that times out uses them all and marks fd stalled, which no later line waits for.
+fn wait_writable(fd: i32, waits: &mut u32) -> bool {
+    if *waits == 0 { return false; }
+    let w = stalled_word();
+    let bit = fd_bit(fd);
+    let stalled = unsafe("w is stalled_fds of the state block, 4-byte aligned") atomic.load_u32(w as *const u32);
+    if (stalled & bit) != 0 { return false; }
+    *waits = *waits -% 1;
+    // one struct pollfd: i32 fd, then u16 events and u16 revents in one little-endian word
+    let mut pf: [u32; 2] = [fd as% u32, os.POLLOUT as u32];
+    let ts: [i64; 2] = [FULL_WAIT_S, 0];
+    let r = unsafe("pf is one pollfd record and ts a timespec, both locals") os.ppoll(&mut pf as *mut [u32; 2] as *mut u8, 1, &ts as *const [i64; 2] as *const i64);
+    if r == 0 {
+        *waits = 0;
+        loop {
+            let old = unsafe("w is stalled_fds of the state block, 4-byte aligned") atomic.load_u32(w as *const u32);
+            if (old & bit) == bit { break; }
+            if unsafe("w is stalled_fds of the state block, 4-byte aligned") atomic.cas_u32(w, old, old | bit) == old { break; }
+        }
+    }
+    return r > 0 || r == -os.EINTR;
+}
+
+// fd's bit in stalled_fds; none (0) for an fd past 31, whose every line may wait again.
+fn fd_bit(fd: i32) -> u32 {
+    if fd < 0 || fd > 31 { return 0; }
+    return 1u32 <<% (fd as% u32);
+}
+
+fn stalled_word() -> *mut u32 {
+    let st = state.get();
+    return unsafe("st is runtime.state.STATE; only the field address is taken") &mut (*st).stalled_fds as *mut u32;
+}
+
+// Runtime output that is no report (runtime.cpu's dispatch trace and start-up check): p..p+n on
+// fd, with the waits for a full fd one report line may make.
+pub unsafe("p..p+n is readable") fn write_line(fd: i32, p: *const u8, n: usize) {
+    let mut waits = FULL_WAITS;
+    unsafe("p..p+n is readable (caller)") { write_out(fd, p, n, &mut waits); }
 }
 
 // &str -> its UTF-8 bytes. ASSUMPTION (runtime/README.md): `&str` and `&[u8]` share the
@@ -242,22 +317,37 @@ fn begin() {
     let prev = unsafe("w is the panicking word of the state block, 8-byte aligned") atomic.cas_u64(w, 0, me);
     if prev == 0 { return; }
     if prev == me { os.exit_group(EXIT_PANIC); }
-    // The first report always ends in exit_group and nothing wakes this thread: it sleeps on a
-    // word of its own stack that stays 0, until the process exits. The loop covers EINTR and
-    // spurious returns. os.futex_wait, not os.futex: the latter's syscall-table lookup may trap.
+    wait_for_end();
+}
+
+// The wait of a thread that finds `panicking` owned by another thread, whose report (exit_group)
+// or fault (on_signal's default action) always ends the process. Nothing wakes this thread: it
+// sleeps on a word of its own stack that stays 0, until the process exits. The loop covers EINTR
+// and spurious returns. os.futex_wait, not os.futex: the latter's syscall-table lookup may trap.
+fn wait_for_end() -> never {
     let mut z: u32 = 0;
     loop {
         let r = unsafe("z is a u32 on this thread's stack that lives as long as the loop, which never ends") os.futex_wait(&mut z as *mut u32, 0);
     }
 }
 
+// Before a report writes: a write to a pipe without a reader then fails with EPIPE instead of
+// ending the process by SIGPIPE, so the exit status stays the report's.
+fn block_sigpipe() {
+    mask(os.SIG_BLOCK, os.SIGPIPE_SET);
+}
+
+// Blocks (how: SIG_BLOCK) or unblocks (SIG_UNBLOCK) the signals of sigset word set for the
+// calling thread.
+fn mask(how: i32, set: u64) {
+    let w: [u64; 1] = [set];
+    let none = 0usize as *mut u64;
+    let r = unsafe("w is one sigset word; masking changes no memory") os.rt_sigprocmask(how, &w as *const [u64; 1] as *const u64, none);
+}
+
 // The first line of every report, after begin.
 fn head(l: &mut Line, kind: u32, site: u32) {
-    // a write to a pipe without a reader then fails with EPIPE instead of ending the process by
-    // SIGPIPE: the exit status stays the panic's
-    let set: [u64; 1] = [os.SIGPIPE_SET];
-    let none = 0usize as *mut u64;
-    let r = unsafe("set is one sigset word; blocking SIGPIPE changes no memory") os.rt_sigprocmask(os.SIG_BLOCK, &set as *const [u64; 1] as *const u64, none);
+    block_sigpipe();
     l.lit("panic: ");
     put_kind(l, kind);
     l.lit(" at ");
@@ -366,6 +456,35 @@ pub fn abort(msg: &[u8]) -> never {
     trap_msg(KIND_ASSERT, user_site(), msg);
 }
 
+// A runtime start-up failure (runtime.start.entry before main; runtime.thread.entry of a dynamic
+// binary) where no report can run, as the thread pointer may not address the thread's block
+// yet: the report's lines from fixed parts, then exit 101. `r` is the failed call's -errno.
+//     panic: <Kind> at <unknown>:0:0 in <func> (thread <thread>)
+//     <what> (errno <-r>)
+pub fn start_failed(func: &str, thread: u64, kind: u32, what: &str, r: isize) -> never {
+    block_sigpipe();
+    let mut l = Line.new();
+    l.lit("panic: ");
+    put_kind(&mut l, kind);
+    l.lit(" at <unknown>:0:0 in ");
+    l.lit(func);
+    l.lit(" (thread ");
+    l.dec(thread);
+    l.lit(")\n");
+    l.lit(what);
+    l.lit(" (errno ");
+    l.dec((0 -% r) as% u64);
+    l.lit(")\n");
+    l.flush();
+    os.exit_group(EXIT_PANIC);
+}
+
+// The kind of a start-up failure whose call (a mapping, mprotect, arch_prctl) returned -errno r:
+// OutOfMemory for ENOMEM, else Assert.
+pub fn errno_kind(r: isize) -> u32 {
+    return if r == -os.ENOMEM then KIND_OUT_OF_MEMORY else KIND_ASSERT;
+}
+
 // Site of the fn containing pc (its name token), from the PC table; SITE_NONE if pc precedes
 // every fn.
 pub fn site_for_pc(pc: usize) -> u32 {
@@ -381,6 +500,15 @@ pub fn site_for_pc(pc: usize) -> u32 {
     }
     if lo == 0 { return SITE_NONE; }
     return unsafe("lo - 1 < count: inside the PC table") ld32(t + 8 + (lo - 1) * PC_ROW + 8);
+}
+
+// site_for_pc for a pc in this program's code, else SITE_NONE. The ELF writer puts .text below
+// the writable data that holds runtime.state.STATE (compiler/obj/src/elf.stv), so a pc at or
+// above STATE is other code (the vDSO, a library of a dynamic binary) that the PC table's last
+// row would claim.
+fn code_site(pc: usize) -> u32 {
+    if pc >= (state.get() as usize) { return SITE_NONE; }
+    return site_for_pc(pc);
 }
 
 // ---- signals ----
@@ -402,34 +530,40 @@ pub fn signal_base(base: usize, page: usize) -> usize {
     return report_top(base, page) + page;
 }
 
-// Makes the two guard pages of the region at base PROT_NONE. Returns false if a call failed.
+// Makes the two guard pages of the region at base PROT_NONE. Returns 0, or the -errno of the call
+// that failed.
 pub unsafe("base..base+alt_len(page) is a fresh read-write mapping no object and no thread uses yet")
-fn alt_guards(base: usize, page: usize) -> bool {
+fn alt_guards(base: usize, page: usize) -> isize {
     let a = unsafe("the bottom page of the region holds no object (this fn's obligation)") os.mprotect(base, page, os.PROT_NONE);
-    let b = unsafe("the page below the signal stack holds no object (this fn's obligation)") os.mprotect(report_top(base, page), page, os.PROT_NONE);
-    return a >= 0 && b >= 0;
+    if a < 0 { return a; }
+    return unsafe("the page below the signal stack holds no object (this fn's obligation)") os.mprotect(report_top(base, page), page, os.PROT_NONE);
 }
 
 // Installs main's alternate stacks and the process-wide SIGSEGV/SIGBUS handler. Called by
-// runtime.start.entry before main. Returns false if a call failed.
+// runtime.start.entry before main; a failed call ends the process with the start-up report
+// naming it (start_failed).
 pub unsafe("called before main, while no thread other than the start thread exists")
-fn install() -> bool {
+fn install() {
     let st = state.get();
     let page = state.page_size();
     let len = alt_len(page);
     let prot = os.PROT_READ | os.PROT_WRITE;
     let flags = os.MAP_PRIVATE | os.MAP_ANONYMOUS;
     let p = unsafe("no MAP_FIXED and fd -1: fresh anonymous pages the kernel picks") os.mmap(0, len, prot, flags, -1, 0);
-    if p < 0 { return false; }
+    if p < 0 { install_failed(errno_kind(p), "cannot map the signal stacks", p); }
     let base = p as% usize;
-    if !unsafe("base..base+len is the fresh mapping above") alt_guards(base, page) { return false; }
+    let g = unsafe("base..base+len is the fresh mapping above") alt_guards(base, page);
+    if g < 0 { install_failed(errno_kind(g), "cannot protect the guards of the signal stacks", g); }
     let sig = signal_base(base, page);
     let size = round_up(config.ALTSTACK, page);
     unsafe("st is runtime.state.STATE; no other thread exists yet (this fn's obligation)") {
         (*st).altstack = sig;
         (*st).altstack_size = size;
     }
-    if !unsafe("sig..sig+size is the signal stack of the fresh region above, used for nothing else and never unmapped, with a guard page below it; size is config.ALTSTACK rounded up") set_altstack(sig, size) { return false; }
+    let a = unsafe("sig..sig+size is the signal stack of the fresh region above, used for nothing else and never unmapped, with a guard page below it; size is config.ALTSTACK rounded up") set_altstack(sig, size);
+    // sigaltstack's ENOMEM is a size below the kernel's minimum, which grows with the CPU's
+    // signal frame: no shortage of memory
+    if a < 0 { install_failed(KIND_ASSERT, "cannot set the signal stack", a); }
     unsafe("st is runtime.state.STATE; main_block is the calling thread's, main's, and no other thread exists yet") {
         (*st).main_block.alt_top = report_top(base, page);
         (*st).main_block.alt_size = round_up(config.REPORT_STACK, page);
@@ -437,24 +571,27 @@ fn install() -> bool {
     let none = 0usize as *mut u64;
     let h = unsafe("intrinsic: address of the compiler-emitted __stave_signal stub") signal_handler_addr() as u64;
     // The restorer is never used: the handler either exits or re-raises with the default
-    // action. x86-64 still requires SA_RESTORER and a non-zero address. SA_NODEFER: a fault in
-    // the report the handler starts reaches the handler again (which ends the process) instead
-    // of a blocked SIGSEGV killing it.
-    let act: [u64; 4] = [h, os.SA_SIGINFO | os.SA_ONSTACK | os.SA_RESTORER | os.SA_NODEFER, h, 0];
+    // action. x86-64 still requires SA_RESTORER and a non-zero address. The mask blocks SIGSEGV
+    // and SIGBUS from the handler's entry on (on_signal): a sent one never enters it again.
+    let act: [u64; 4] = [h, os.SA_SIGINFO | os.SA_ONSTACK | os.SA_RESTORER, h, os.FAULT_SET];
     let ap = &act as *const [u64; 4] as *const u64;
     let r1 = unsafe("act is the kernel's four-word struct sigaction; handler and restorer are the compiler's __stave_signal stub, an SA_SIGINFO handler that never returns") os.rt_sigaction(os.SIGSEGV, ap, none);
+    if r1 < 0 { install_failed(KIND_ASSERT, "cannot install the SIGSEGV handler", r1); }
     let r2 = unsafe("act is the kernel's four-word struct sigaction; handler and restorer are the compiler's __stave_signal stub, an SA_SIGINFO handler that never returns") os.rt_sigaction(os.SIGBUS, ap, none);
-    return r1 == 0 && r2 == 0;
+    if r2 < 0 { install_failed(KIND_ASSERT, "cannot install the SIGBUS handler", r2); }
+}
+
+fn install_failed(kind: u32, what: &str, r: isize) -> never {
+    start_failed("runtime.start.entry", 0, kind, what, r);
 }
 
 // The calling thread's alternate signal stack (per thread; runtime.thread calls it for each
-// new thread). Returns false if the call failed.
+// new thread). Returns 0, or the call's -errno.
 pub unsafe("base..base+size is used only as the calling thread's signal stack, stays mapped while it runs, and has a guard page below it; size holds the kernel's signal frame and on_signal's stack use before it moves to the report's stack")
-fn set_altstack(base: usize, size: usize) -> bool {
+fn set_altstack(base: usize, size: usize) -> isize {
     let ss: [u64; 3] = [base as u64, 0, size as u64];
     let none = 0usize as *mut u64;
-    let r = unsafe("ss is three words naming base..base+size: the thread's own signal stack, mapped while it runs, used for nothing else, and large enough (this fn's obligation)") os.sigaltstack(&ss as *const [u64; 3] as *const u64, none);
-    return r >= 0;
+    return unsafe("ss is three words naming base..base+size: the thread's own signal stack, mapped while it runs, used for nothing else, and large enough (this fn's obligation)") os.sigaltstack(&ss as *const [u64; 3] as *const u64, none);
 }
 
 // Whether addr is in a guard region: main's (state), or the bottom [lo, guard_hi) of a
@@ -488,13 +625,17 @@ pub fn round_up(x: usize, a: usize) -> usize {
 
 // Called by the compiler's `__stave_signal(sig, info, uctx)` stub on the alternate stack.
 // A fault inside a guard region is a StackOverflow panic located at the faulting fn's name
-// token (PC table). Any other fault is not a panic: the default action runs.
+// token (PC table). Any other fault is not a panic: its line (fault_line), then the default
+// action.
 pub unsafe("sig, info, uctx are the arguments the kernel passed to an SA_SIGINFO handler")
 fn on_signal(sig: usize, info: usize, uctx: usize) -> never {
-    // Entered again on this thread (SA_NODEFER): a fault in the handler itself or in the report
-    // it started. Running it again would fault again (a handler past its stack restarts at the
-    // top and overruns at the same depth: no end), so the process ends here, before anything
-    // else uses the stack.
+    // The kernel enters it with SIGSEGV and SIGBUS blocked (install's mask), and only the
+    // re-raise below unblocks one. A signal another process sends meanwhile stays pending, so
+    // no wait here (a loser's, or the line's or StackOverflow report's on a full stderr) is cut
+    // short; a fault of the handler or of its report takes the default action, which the kernel
+    // forces on a blocked fault. No second entry on one thread goes past this check: it would
+    // fault again (a handler past its stack restarts at the top and overruns at the same depth:
+    // no end), so it ends the process here, before anything else uses the stack.
     let b = state.block();
     let again = unsafe("b is this thread's block; only this thread uses it") (*b).in_signal;
     if again != 0 { os.exit_group(EXIT_PANIC); }
@@ -502,28 +643,68 @@ fn on_signal(sig: usize, info: usize, uctx: usize) -> never {
     // A fault while this thread reports (its report overran the report stack into the guard,
     // or any other): the report cannot finish, and a second one would start over.
     let st = state.get();
-    let w = unsafe("st is runtime.state.STATE; only the field address is taken") &(*st).panicking as *const u64;
-    let p = unsafe("w is the panicking word of the state block, 8-byte aligned") atomic.load_u64(w);
-    if p == thread_id() +% 1 { os.exit_group(EXIT_PANIC); }
-    // siginfo_t.si_addr is at offset 16 on x86-64 and AArch64
-    let addr = unsafe("info is the kernel's siginfo_t") ld64(info + 16) as usize;
-    if sig == (os.SIGSEGV as% usize) && in_guard(addr) {
-        let pc = unsafe("uctx is the kernel's ucontext_t for this handler") os.signal_pc(uctx);
+    let w = unsafe("st is runtime.state.STATE; only the field address is taken") &mut (*st).panicking as *mut u64;
+    let me = thread_id() +% 1;
+    let p = unsafe("w is the panicking word of the state block, 8-byte aligned") atomic.load_u64(w as *const u64);
+    if p == me { os.exit_group(EXIT_PANIC); }
+    // siginfo_t (x86-64 and AArch64): si_code at offset 8, si_addr at 16. si_code > 0 is a fault
+    // the kernel raised at si_addr; <= 0 (kill, tgkill, sigqueue) a signal a process sent, whose
+    // word at 16 holds the sender's pid and uid: never an overflow.
+    let code = unsafe("info is the kernel's siginfo_t") ld32(info + 8) as% i32;
+    let word = unsafe("info is the kernel's siginfo_t") ld64(info + 16);
+    let pc = unsafe("uctx is the kernel's ucontext_t for this handler") os.signal_pc(uctx);
+    if sig == (os.SIGSEGV as% usize) && code > 0 && in_guard(word as usize) {
         trap(KIND_STACK_OVERFLOW, site_for_pc(pc));
     }
-    // Default action: restore SIG_DFL for both signals, unblock them, raise the signal again.
-    // kill is process-directed: another thread may take it while this one runs on, so this
-    // thread then faults itself (address 0 is never mapped): a fault is delivered to the
-    // faulting thread before its next instruction, so the process ends by a signal, never by
-    // the exit below.
+    // Owning the word makes a panic or fault of another thread wait (begin, here) until the
+    // signal below ends the process. A thread that finds another owner waits the same way and
+    // prints no line: the owner ends the process after its own report or line, which this
+    // thread's default action could cut short, and two writers would interleave.
+    let prev = unsafe("w is the panicking word of the state block, 8-byte aligned") atomic.cas_u64(w, 0, me);
+    if prev != 0 { wait_for_end(); }
+    fault_line(sig, code, word, pc);
+    // Default action: restore SIG_DFL for the signal, unblock it alone and raise it again at
+    // this thread (tgkill: no other thread can take it), so it is delivered as the call returns;
+    // a pending sent one of the same signal ends the process the same way, one of the other stays
+    // blocked. Should the process outlive it (a namespace's init drops a sent signal it has no
+    // handler for), this thread faults itself (address 0 is never mapped): the kernel forces a
+    // fault's default action, also while SIGSEGV is blocked, so the process ends by a signal,
+    // never by the exit below.
     let none = 0usize as *mut u64;
     let dfl: [u64; 4] = [0, 0, 0, 0];
     let sig32 = sig as% i32;
     let r = unsafe("dfl is the kernel's four-word struct sigaction for SIG_DFL") os.rt_sigaction(sig32, &dfl as *const [u64; 4] as *const u64, none);
-    let r1 = unsafe("dfl is the kernel's four-word struct sigaction for SIG_DFL") os.rt_sigaction(os.SIGSEGV, &dfl as *const [u64; 4] as *const u64, none);
-    let set: [u64; 1] = [os.FAULT_SET];
-    let r2 = unsafe("set is one sigset word") os.rt_sigprocmask(os.SIG_UNBLOCK, &set as *const [u64; 1] as *const u64, none);
-    let r3 = os.kill(os.getpid(), sig32);
+    mask(os.SIG_UNBLOCK, 1u64 <<% ((sig as% u64) -% 1));
+    let r3 = os.tgkill(os.getpid(), os.gettid(), sig32);
     let z = unsafe("address 0 is never mapped: the read faults, with SIGSEGV's default action") atomic.load_u64(0usize as *const u64);
     os.exit_group(128 + sig32);
+}
+
+// The line of a fault that is no stack overflow, before its default action (on_signal):
+//     signal: SIGSEGV at <file>:<line>:<col> in <fn> (thread <n>), address 0x<a>, pc 0x<pc>
+// <fn> holds pc (code_site; `<unknown>:0:0 in <unknown>` outside this program's code). A signal
+// a process sent (code <= 0) names the sender, `sent by pid <p>`, instead of an address, and a
+// fault the kernel gives no address for (SI_KERNEL) prints `address unknown`.
+fn fault_line(sig: usize, code: i32, word: u64, pc: usize) {
+    block_sigpipe();
+    let mut l = Line.new();
+    l.lit("signal: ");
+    if sig == (os.SIGBUS as% usize) { l.lit("SIGBUS"); } else { l.lit("SIGSEGV"); }
+    l.lit(" at ");
+    put_site(&mut l, code_site(pc));
+    l.lit(" (thread ");
+    l.dec(thread_id());
+    if code == SI_KERNEL {
+        l.lit("), address unknown");
+    } else if code > 0 {
+        l.lit("), address ");
+        l.hex(word);
+    } else {
+        l.lit("), sent by pid ");
+        l.dec(word & 0xFFFF_FFFF);
+    }
+    l.lit(", pc ");
+    l.hex(pc as u64);
+    l.byte(10);
+    l.flush();
 }

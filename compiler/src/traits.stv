@@ -44,6 +44,7 @@ import prims.hindex;
 import prims.ragged;
 import prims.search;
 import prims.sort;
+import std.debug;
 import std.idx;
 import std.mem;
 import std.vec;
@@ -54,6 +55,70 @@ const ERR: u32 = types.ERR;
 pub const H_NONE: u64 = 0;
 const H_ADT: u64 = 0x4000_0000_0000_0000;
 const H_PRIM: u64 = 0x8000_0000_0000_0000;
+
+// One level of the structural rule of `Flat` and `Frozen` (`derived_step`): the type holds it,
+// holds it when each of its parts does, breaks it, or is an ADT whose fields are not made yet.
+pub const DR_HOLDS: u8 = 0;
+pub const DR_PARTS: u8 = 1;
+pub const DR_BREAKS: u8 = 2;
+pub const DR_UNMADE: u8 = 3;
+
+// Why a type breaks `Frozen` or `Flat`.
+pub const NF_NONE: u8 = 0;
+pub const NF_UNSAFE_CELL: u8 = 1;
+pub const NF_FN_VALUE: u8 = 2;
+pub const NF_PARAM: u8 = 3;
+pub const NF_UNKNOWN: u8 = 4;
+pub const NF_DEPTH: u8 = 5;
+// (`Flat` only)
+pub const NF_REF: u8 = 6;
+pub const NF_PTR: u8 = 7;
+pub const NF_VIEW: u8 = 8;
+pub const NF_DROP: u8 = 9;
+pub const NF_UNSIZED: u8 = 10;
+
+// How a part of `DParts` is reached from its type: the pointee, an element, a range's start, a
+// tuple element (index in `sa`), a struct field (decl in `sd`, field in `sb`), an enum payload
+// field (decl in `sd`, variant in `sa`, field in `sb`), a type argument (decl in `sd`, index in
+// `sb`).
+pub const SEG_DEREF: u8 = 0;
+pub const SEG_ELEM: u8 = 1;
+pub const SEG_START: u8 = 2;
+pub const SEG_INDEX: u8 = 3;
+pub const SEG_FIELD: u8 = 4;
+pub const SEG_VFIELD: u8 = 5;
+pub const SEG_ARG: u8 = 6;
+
+// The parts `derived_step` names, in order: per part its type and how it is reached.
+pub struct DParts {
+    pub ct: vec.Vec<u32>,
+    pub sk: vec.Vec<u8>,
+    pub sd: vec.Vec<u32>,
+    pub sa: vec.Vec<u32>,
+    pub sb: vec.Vec<u32>,
+}
+
+impl DParts {
+    pub fn new() -> DParts {
+        return DParts.{ ct: vec.Vec::<u32>.new(), sk: vec.Vec::<u8>.new(), sd: vec.Vec::<u32>.new(), sa: vec.Vec::<u32>.new(), sb: vec.Vec::<u32>.new() };
+    }
+
+    fn clear(&mut self) {
+        self.ct.clear();
+        self.sk.clear();
+        self.sd.clear();
+        self.sa.clear();
+        self.sb.clear();
+    }
+
+    fn push(&mut self, c: u32, k: u8, d: u32, a: u32, b: u32) {
+        self.ct.push(c);
+        self.sk.push(k);
+        self.sd.push(d);
+        self.sa.push(a);
+        self.sb.push(b);
+    }
+}
 
 // The operator traits of `std.core`, in a fixed order (`builtin_op`).
 const OPS: &str = "Add WrapAdd SatAdd Sub WrapSub SatSub Mul WrapMul SatMul Div Rem Shl WrapShl Shr BitAnd BitOr BitXor Neg Not";
@@ -494,8 +559,8 @@ pub struct Traits {
     cur_env: u32,
     // the goals decided by the `solve`s so far: `0..solved`
     solved: usize,
-    // scratch: a goal key; the lists of `each`, `impl_clauses`, and `applies`, kept between
-    // calls (taken out while in use)
+    // scratch: a goal key; the lists of `each`, `impl_clauses`, `applies`, and `derived`, kept
+    // between calls (taken out while in use)
     w: vec.Vec<u32>,
     s_each: vec.Vec<u32>,
     s_cands: vec.Vec<u32>,
@@ -505,6 +570,7 @@ pub struct Traits {
     s_stack: vec.Vec<u32>,
     s_bargs: vec.Vec<u32>,
     s_ts: vec.Vec<u32>,
+    s_dp: DParts,
     s_env: vec.Vec<u32>,
     s_seen: umap.Map,
     view_mark: vec.Vec<u32>,
@@ -567,6 +633,7 @@ pub fn new(sg: &sigs.Sigs, tab: &types.Table, ds: &decls.Decls, fl: &files.FileL
         s_stack: vec.Vec::<u32>.new(),
         s_bargs: vec.Vec::<u32>.new(),
         s_ts: vec.Vec::<u32>.new(),
+        s_dp: DParts.new(),
         s_env: vec.Vec::<u32>.new(),
         s_seen: umap.Map.new(),
         view_mark: vec.Vec::<u32>.new(),
@@ -1011,54 +1078,109 @@ impl Traits {
         self.s_each = ms;
     }
 
-    // The clause of the structural rule of Flat (`frozen` false) or Frozen over t; none when t
-    // itself breaks it.
-    fn derived(&mut self, tab: &mut types.Table, sh: &layout.Shapes, pa: &mut layout.Parts, t: u32, tr: u32, targs: &[u32], frozen: bool) {
+    // One level of the structural rule of `Flat` (`flat`) or `Frozen` over t in environment e,
+    // the one both the solver and the component walks read. Scalars, SIMD vectors and masks,
+    // `!`, and (`Frozen`) `str` hold it; a fn value, `Self`, a const param, `UnsafeCell`, and a
+    // generic param without the bound (`Flat` also implies `Frozen`) break it; `Flat` also breaks
+    // at a reference, raw pointer, `str`, slice, view ADT, or ADT with `Drop`. Otherwise t holds
+    // it when each part in dp does: the pointee of a reference or raw pointer, the element of an
+    // array, slice, or range, the elements of a tuple, and an ADT's fields then its type
+    // arguments. An ADT whose fields `pa` has not made is DR_UNMADE (make them and ask again);
+    // with `fixed` (a caller that cannot) one without params reads its shape's fields, the same
+    // types, and one with params is an internal error: a walk asks only after the solver's
+    // expansion or `bkinds.build` made, in the same `pa`, the fields of every ADT it reaches, and
+    // the NF_UNKNOWN it would get is passed over by every consumer (an accept). A type outside
+    // the table holds it.
+    pub fn derived_step(&self, tab: &types.Table, sh: &layout.Shapes, pa: &layout.Parts, e: u32, t: u32, flat: bool, fixed: bool, dp: &mut DParts) -> (u8, u8) {
+        dp.clear();
+        if t == ERR || t == NONE || t >= tab.len() as% u32 { return (DR_HOLDS, NF_NONE); }
         let tag = tab.tag_of(t);
         let a = tab.a_of(t);
-        if tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR || tag == types.TK_VECTOR || tag == types.TK_MASK || tag == types.TK_NEVER || (frozen && tag == types.TK_STR) {
-            let empty: [u32; 0] = [];
-            self.clause(&empty);
-            return;
+        if tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR || (tag == types.TK_STR && !flat) || tag == types.TK_VECTOR || tag == types.TK_MASK || tag == types.TK_NEVER {
+            return (DR_HOLDS, NF_NONE);
         }
-        if tag == types.TK_ARRAY || tag == types.TK_RANGE || (frozen && tag == types.TK_SLICE) {
-            let ts = [a];
-            self.each(&ts, tr, targs);
-            return;
+        if tag == types.TK_FN { return (DR_BREAKS, NF_FN_VALUE); }
+        if tag == types.TK_CONSTPARAM || tag == types.TK_SELF { return (DR_BREAKS, NF_PARAM); }
+        if tag == types.TK_PARAM {
+            let holds = if flat then self.env_flat(e, a) else self.env_frozen(e, a);
+            return if holds then (DR_HOLDS, NF_NONE) else (DR_BREAKS, NF_PARAM);
         }
-        if frozen && (tag == types.TK_REF || tag == types.TK_PTR) {
-            let ts = [tab.b_of(t)];
-            self.each(&ts, tr, targs);
-            return;
+        if flat && (tag == types.TK_REF || tag == types.TK_PTR || tag == types.TK_STR || tag == types.TK_SLICE) {
+            return (DR_BREAKS, if tag == types.TK_REF then NF_REF else if tag == types.TK_PTR then NF_PTR else NF_UNSIZED);
+        }
+        if tag == types.TK_REF || tag == types.TK_PTR {
+            dp.push(tab.b_of(t), SEG_DEREF, 0, 0, 0);
+            return (DR_PARTS, NF_NONE);
+        }
+        if tag == types.TK_ARRAY || tag == types.TK_SLICE {
+            dp.push(a, SEG_ELEM, 0, 0, 0);
+            return (DR_PARTS, NF_NONE);
+        }
+        if tag == types.TK_RANGE {
+            dp.push(a, SEG_START, 0, 0, 0);
+            return (DR_PARTS, NF_NONE);
         }
         if tag == types.TK_TUPLE {
-            let mut ts = mem.replace(&mut self.s_ts, vec.Vec::<u32>.new());
-            ts.clear();
-            ts.extend_from_slice(tab.x(t));
-            self.each(ts.as_slice(), tr, targs);
-            self.s_ts = ts;
-            return;
-        }
-        if tag == types.TK_ADT {
-            if a == self.lang.unsafe_cell { return; }
-            if !frozen {
-                if self.adt_view.as_slice()[a as usize] { return; }
-                if self.adt_drop.as_slice()[a as usize] { return; }
-            }
-            if sh.kind_of(a) == layout.SK_NONE { return; }
-            pa.make(tab, sh, t);
-            let mut ts = mem.replace(&mut self.s_ts, vec.Vec::<u32>.new());
-            ts.clear();
-            ts.extend_from_slice(pa.fields(t));
             let xs = tab.x(t);
-            let mut k: usize = 0;
-            while k + 2 < xs.len() {
-                if xs[k] == types.GA_TYPE { ts.push(xs[k + 1]); }
-                k = k + 3;
-            }
-            self.each(ts.as_slice(), tr, targs);
-            self.s_ts = ts;
+            for i in 0..xs.len() { dp.push(xs[i], SEG_INDEX, 0, i as% u32, 0); }
+            return (DR_PARTS, NF_NONE);
         }
+        if tag != types.TK_ADT { return (DR_BREAKS, NF_UNKNOWN); }
+        if self.lang.unsafe_cell != NONE && a == self.lang.unsafe_cell { return (DR_BREAKS, NF_UNSAFE_CELL); }
+        if flat && self.adt_view.as_slice()[a as usize] { return (DR_BREAKS, NF_VIEW); }
+        if flat && self.adt_drop.as_slice()[a as usize] { return (DR_BREAKS, NF_DROP); }
+        if sh.kind_of(a) == layout.SK_NONE { return (DR_BREAKS, NF_UNKNOWN); }
+        let sk = if sh.kind_of(a) == layout.SK_ENUM then SEG_VFIELD else SEG_FIELD;
+        if pa.made(t) {
+            let vs = pa.variants(t);
+            let fs = pa.fields(t);
+            let mut p: usize = 0;
+            for vi in 0..vs.len() {
+                for fi in 0..vs[vi] as usize {
+                    dp.push(fs[p], sk, a, vi as% u32, fi as% u32);
+                    p = p + 1;
+                }
+            }
+        } else if !fixed {
+            return (DR_UNMADE, NF_NONE);
+        } else if tab.x(t).len() == 0 {
+            let vlo = sh.v_lo.as_slice()[a as usize] as usize;
+            let vhi = sh.v_lo.as_slice()[a as usize + 1] as usize;
+            for vi in 0..vhi - vlo {
+                let fs = sh.fields.row(vlo + vi);
+                for fi in 0..fs.len() { dp.push(fs[fi], sk, a, vi as% u32, fi as% u32); }
+            }
+        } else {
+            debug.assert(false, "a component walk met an ADT instance whose fields are not made");
+            return (DR_BREAKS, NF_UNKNOWN);
+        }
+        let xs = tab.x(t);
+        let mut k: usize = 0;
+        let mut ai: u32 = 0;
+        while k + 2 < xs.len() {
+            if xs[k] == types.GA_TYPE { dp.push(xs[k + 1], SEG_ARG, a, 0, ai); }
+            ai = ai + 1;
+            k = k + 3;
+        }
+        return (DR_PARTS, NF_NONE);
+    }
+
+    // The clause of the structural rule of Flat (`frozen` false) or Frozen over t
+    // (`derived_step`); none when t itself breaks it.
+    fn derived(&mut self, tab: &mut types.Table, sh: &layout.Shapes, pa: &mut layout.Parts, t: u32, tr: u32, targs: &[u32], frozen: bool) {
+        let mut dp = mem.replace(&mut self.s_dp, DParts.new());
+        let mut st = self.derived_step(tab, sh, pa, self.cur_env, t, !frozen, false, &mut dp).0;
+        if st == DR_UNMADE {
+            pa.make(tab, sh, t);
+            st = self.derived_step(tab, sh, pa, self.cur_env, t, !frozen, false, &mut dp).0;
+        }
+        if st == DR_HOLDS {
+            let empty: [u32; 0] = [];
+            self.clause(&empty);
+        } else if st == DR_PARTS {
+            self.each(dp.ct.as_slice(), tr, targs);
+        }
+        self.s_dp = dp;
     }
 
     // The structural clause of Send or Sync over t; none when t itself breaks it.

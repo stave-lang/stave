@@ -2,8 +2,14 @@
 // the scan of a first byte's spellings, the packed punctuation match against the longest-match
 // scan, and the 16-byte identifier and whitespace skips against a byte loop, over every
 // spelling and its near misses, every byte value, buffers of every length to 48 (the scalar
-// tail), and a stretch of Stave source.
+// tail), and a stretch of Stave source; then the lexical diagnostics a source annotation
+// cannot test (a literal open at the end of the file, a file over 4 GiB) and E1003.
+import diag;
+import diag_lex;
 import lex;
+import source;
+import test_kit;
+import text;
 import generated.terminals;
 import std.debug;
 import std.mem;
@@ -168,4 +174,90 @@ test fn stave_sample() {
     let want = [terminals.T_KW_IF, terminals.T_IDENT, terminals.T_LT_LT_PERCENT_EQ, terminals.T_IDENT, terminals.T_L_BRACE, terminals.T_KW_RETURN, terminals.T_AS_PERCENT, terminals.T_SEMI, terminals.T_R_BRACE];
     let at = [0u32, 3, 5, 10, 12, 14, 21, 24, 26];
     debug.assert(kinds.as_slice().eq(&want) && starts.as_slice().eq(&at), "the tokens of a line");
+}
+
+// A set of one file holding src, with the read status of the file as given.
+fn one_file(src: &[u8], read_err: u8) -> source.SourceSet {
+    let mut s = source.SourceSet.{ bytes: vec.Vec::<u8>.new(), file_off: vec.Vec::<u64>.new(), read_err: vec.Vec::<u8>.new() };
+    s.file_off.push(0);
+    s.bytes.extend_from_slice(src);
+    s.file_off.push(src.len() as u64);
+    s.read_err.push(read_err);
+    return s;
+}
+
+// The lexical diagnostics of src as (code, start, size) rows and their messages.
+fn lexical(src: &[u8]) -> (vec.Vec<u16>, vec.Vec<u32>, vec.Vec<u32>, vec.Vec<u8>) {
+    let set = one_file(src, source.READ_OK);
+    let lx = lex.Lexer.new();
+    let mut toks = lex.Tokens.new();
+    lx.lex_file(set.file(0), &mut toks);
+    let mut d = diag.Diags.new();
+    diag_lex.lexical(&mut d, &toks, &set);
+    let m = test_kit.messages(&d);
+    return (vec.Vec::<u16>.from_slice(d.code.as_slice()), vec.Vec::<u32>.from_slice(d.start.as_slice()), vec.Vec::<u32>.from_slice(d.size.as_slice()), m);
+}
+
+test fn file_over_the_length_limit() {
+    let src = mem.str_bytes("let a = 1;\n");
+    let lx = lex.Lexer.new();
+    let mut toks = lex.Tokens.new();
+    lx.lex_file_within(src, src.len() - 1, &mut toks);
+    debug.assert(toks.err_code.as_slice().eq(&[2u16]), "E0002, once");
+    debug.assert(toks.err_start.as_slice().eq(&[0u32]) && toks.err_end.as_slice().eq(&[0u32]), "at offset 0");
+    debug.assert(toks.stop.as_slice().eq(&[lex.STOP_TOO_LARGE]), "lexing stops");
+    debug.assert(toks.kind.as_slice().eq(&[terminals.T_EOF]), "only the end of file token is made");
+    let set = one_file(src, source.READ_OK);
+    let mut d = diag.Diags.new();
+    diag_lex.lexical(&mut d, &toks, &set);
+    debug.assert(d.code.as_slice().eq(&[2u16]), "one E0002 row");
+    let m = test_kit.messages(&d);
+    debug.assert(test_kit.has(m.as_slice(), "over the 4 GiB limit"), "the message names the limit");
+    let mut at = lex.Tokens.new();
+    lx.lex_file_within(src, src.len(), &mut at);
+    debug.assert(at.err_code.len() == 0 && at.stop.as_slice().eq(&[lex.STOP_NONE]), "a file at the limit is lexed");
+    let mut whole = lex.Tokens.new();
+    lx.lex_file(src, &mut whole);
+    debug.assert(whole.err_code.len() == 0, "a file within the real limit is lexed");
+}
+
+test fn unreadable_source_files() {
+    let reasons = ["not found", "permission denied", "is a directory", "read error"];
+    let statuses = [source.READ_NOT_FOUND, source.READ_DENIED, source.READ_IS_DIR, source.READ_OTHER];
+    for k in 0..4usize {
+        let set = one_file(&[0u8][0..0], statuses[k]);
+        let mut d = diag.Diags.new();
+        diag_lex.unreadable(&mut d, &set);
+        debug.assert(d.len() == 1 && d.code.as_slice().eq(&[1003u16]), "one E1003 per unreadable file");
+        debug.assert(d.start.as_slice().eq(&[0u32]) && d.size.as_slice().eq(&[0u32]), "at offset 0");
+        let m = test_kit.messages(&d);
+        let why = reasons[k];
+        let want = f"this source file cannot be read: {why}\n";
+        debug.assert(text.eq_str(m.as_slice(), want.as_str()), "the reason of the read status");
+    }
+    let ok = one_file(&[0u8][0..0], source.READ_OK);
+    let mut d = diag.Diags.new();
+    diag_lex.unreadable(&mut d, &ok);
+    debug.assert(d.len() == 0, "a file that was read has none");
+}
+
+// A literal that reaches the end of the file is E0003 over the literal, from its first byte (an
+// f-string's `f`); a raw newline ends it first (E0015) at the same start.
+test fn a_literal_open_at_the_end_of_the_file() {
+    let lits: [&str; 7] = ["\"", "\"abc", "\"abc\\", "f\"", "f\"abc {x}", "'", "'\\n"];
+    let what: [&str; 7] = ["string", "string", "string", "f-string", "f-string", "char", "char"];
+    for k in 0..7usize {
+        let mut src = vec.Vec::<u8>.new();
+        src.extend_from_slice(mem.str_bytes("let s = "));
+        src.extend_from_slice(mem.str_bytes(lits[k]));
+        let (c1, s1, z1, m1) = lexical(src.as_slice());
+        let size = (src.len() - 8) as% u32;
+        debug.assert(c1.as_slice().eq(&[3u16]) && s1.as_slice().eq(&[8u32]) && z1.as_slice().eq(&[size]), "end of file in a literal is E0003 over the literal");
+        let kind = what[k];
+        let want = f"unterminated {kind} literal\n";
+        debug.assert(text.eq_str(m1.as_slice(), want.as_str()), "the message names the literal's kind");
+        src.push(10);
+        let (c2, s2, z2, _) = lexical(src.as_slice());
+        debug.assert(c2.as_slice().eq(&[15u16]) && s2.as_slice().eq(&[8u32]) && z2.as_slice().eq(&[size]), "a raw newline is E0015 up to the newline");
+    }
 }

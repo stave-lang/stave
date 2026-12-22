@@ -8,6 +8,7 @@
 // `F_ALTSTACK` on `fn_flags` for panic-reporting runtime functions.
 import callgraph;
 import cg_ext;
+import cg_whole;
 import decls;
 import lw;
 import lw_job_st;
@@ -27,26 +28,23 @@ import std.vec;
 const NONE: u32 = idx.NONE;
 
 struct NodeIndex {
-    fn_lo: vec.Vec<u32>,
-    fn_list: vec.Vec<u32>,
     cl_lo: vec.Vec<u32>,
     cl_list: vec.Vec<u32>,
+    // `NK_FN` nodes by (decl, generic arguments): the nodes whose keys hash alike are a chain from
+    // `key_head[key_map.get(hash)]` on through `key_next` (one per node)
+    key_map: umap.Map,
+    key_head: vec.Vec<u32>,
+    key_next: vec.Vec<u32>,
 }
 
-// Indexes `NK_FN` nodes by decl and `NK_CLOSURE` nodes by parent node (sorted by token).
+// Indexes `NK_FN` nodes of decls below nd by (decl, generic arguments) and `NK_CLOSURE` nodes
+// by parent node (sorted by token).
 fn index_cg_nodes(cg: &callgraph.Graph, nd: usize) -> NodeIndex {
     let nn = cg.nodes();
-    let mut fn_lo = col.filled(nd + 1, 0u32);
     let mut cl_lo = col.filled(nn + 1, 0u32);
     for u in 0..nn {
         let k = cg.kind.as_slice()[u];
-        if k == callgraph.NK_FN {
-            let d = cg.decl.as_slice()[u] as usize;
-            if d < nd {
-                let c = fn_lo.as_slice()[d + 1] + 1;
-                fn_lo.as_mut_slice()[d + 1] = c;
-            }
-        } else if k == callgraph.NK_CLOSURE {
+        if k == callgraph.NK_CLOSURE {
             let p = cg.up.as_slice()[u] as usize;
             if p < nn {
                 let c = cl_lo.as_slice()[p + 1] + 1;
@@ -55,30 +53,14 @@ fn index_cg_nodes(cg: &callgraph.Graph, nd: usize) -> NodeIndex {
         }
     }
     let mut acc: u32 = 0;
-    for d in 0..nd + 1 {
-        acc = acc + fn_lo.as_slice()[d];
-        fn_lo.as_mut_slice()[d] = acc;
-    }
-    acc = 0;
     for p in 0..nn + 1 {
         acc = acc + cl_lo.as_slice()[p];
         cl_lo.as_mut_slice()[p] = acc;
     }
-    let mut fn_fill = col.filled(nd, 0u32);
-    let mut fn_list = col.filled(fn_lo.as_slice()[nd] as usize, 0u32);
     let mut cl_fill = col.filled(nn, 0u32);
     let mut cl_raw = col.filled(cl_lo.as_slice()[nn] as usize, 0u32);
     for u in 0..nn {
-        let k = cg.kind.as_slice()[u];
-        if k == callgraph.NK_FN {
-            let d = cg.decl.as_slice()[u] as usize;
-            if d < nd {
-                let at = fn_lo.as_slice()[d] + fn_fill.as_slice()[d];
-                fn_list.as_mut_slice()[at as usize] = u as% u32;
-                let c = fn_fill.as_slice()[d] + 1;
-                fn_fill.as_mut_slice()[d] = c;
-            }
-        } else if k == callgraph.NK_CLOSURE {
+        if cg.kind.as_slice()[u] == callgraph.NK_CLOSURE {
             let p = cg.up.as_slice()[u] as usize;
             if p < nn {
                 let at = cl_lo.as_slice()[p] + cl_fill.as_slice()[p];
@@ -108,7 +90,22 @@ fn index_cg_nodes(cg: &callgraph.Graph, nd: usize) -> NodeIndex {
             cl_list.push(cl_raw.as_slice()[a + perm.as_slice()[j] as usize]);
         }
     }
-    return NodeIndex.{ fn_lo: fn_lo, fn_list: fn_list, cl_lo: cl_lo, cl_list: cl_list };
+    let mut key_map = umap.Map.new();
+    let mut key_head = vec.Vec::<u32>.new();
+    let mut key_next = col.filled(nn, NONE);
+    for u in 0..nn {
+        if cg.kind.as_slice()[u] != callgraph.NK_FN || (cg.decl.as_slice()[u] as usize) >= nd { continue; }
+        let un = u as% u32;
+        let fresh = key_head.len() as% u32;
+        let s = key_map.insert(cg_whole.inst_key_hash(cg.decl.as_slice()[u], cg.args(un)), fresh);
+        if s == fresh {
+            key_head.push(un);
+        } else {
+            key_next.as_mut_slice()[u] = key_head.as_slice()[s as usize];
+            key_head.as_mut_slice()[s as usize] = un;
+        }
+    }
+    return NodeIndex.{ cl_lo: cl_lo, cl_list: cl_list, key_map: key_map, key_head: key_head, key_next: key_next };
 }
 
 // Sorts `row` ascending and deduplicates in place, keeping only node ids `< limit`.
@@ -214,13 +211,15 @@ pub fn collect_fn_nodes(lo: &lw.Lower, m: &model.Module, cg: &callgraph.Graph) -
             if lo.jobs.kind.as_slice()[j] == lw_job_st.J_INST {
                 let d = lo.jobs.decl.as_slice()[j] as usize;
                 let ja = lo.keys.args_of(j as% u32);
+                // the nodes of decl d with the job's arguments, in any order: a row is sorted
+                // below (`normalize_nodes`)
                 parents.clear();
                 if d < nd {
-                    let a = ix.fn_lo.as_slice()[d] as usize;
-                    let b = ix.fn_lo.as_slice()[d + 1] as usize;
-                    for p in a..b {
-                        let u = ix.fn_list.as_slice()[p];
-                        if cg.args(u).eq(ja) { parents.push(u); }
+                    let s = ix.key_map.get(cg_whole.inst_key_hash(d as% u32, ja));
+                    let mut u = if s == NONE then NONE else ix.key_head.as_slice()[s as usize];
+                    while u != NONE {
+                        if cg.decl.as_slice()[u as usize] as usize == d && cg.args(u).eq(ja) { parents.push(u); }
+                        u = ix.key_next.as_slice()[u as usize];
                     }
                 }
                 let fk = if fo == NONE then NONE else lo.jobs.fo_k.as_slice()[fo as usize];

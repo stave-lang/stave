@@ -1,0 +1,43 @@
+//~ STDOUT lit_char_escapes.stdout
+// Every escape of a char literal gives its scalar value, and the same escapes in a string give
+// the bytes of that scalar's UTF-8 form.
+import std.io;
+import std.mem;
+
+fn print_bytes(s: &str) {
+    let bs = mem.str_bytes(s);
+    let mut i: usize = 0;
+    while i < bs.len() {
+        let b = bs[i] as u32;
+        io.print(f"{b} ");
+        i += 1;
+    }
+    io.print("\n");
+}
+
+fn main() -> i32 {
+    let simple: [char; 9] = ['\n', '\t', '\r', '\0', '\\', '\'', '\"', '\{', '\}'];
+    let mut i: usize = 0;
+    while i < 9 {
+        let v = simple[i] as u32;
+        io.print(f"{v} ");
+        i += 1;
+    }
+    io.print("\n");
+
+    let hex = '\x41' as u32;
+    let hex_max = '\x7F' as u32;
+    let uni = '\u{e9}' as u32;
+    let wide = '\u{1F600}' as u32;
+    let top = '\u{10ffff}' as u32;
+    let plain = 'é' as u32;
+    io.print(f"{hex} {hex_max} {uni} {wide} {top} {plain}\n");
+
+    let s1: &str = "\n\t\r\0\\\'\"\{\}";
+    let s2: &str = "\x41\u{e9}";
+    let s3: &str = "\u{10ffff}\u{0041}";
+    print_bytes(s1);
+    print_bytes(s2);
+    print_bytes(s3);
+    return 0;
+}

@@ -1,13 +1,13 @@
 #!/bin/sh
-# Compile-time and run-time benchmark: stave (stage0) against tcc, gcc and clang on one generated
-# program written in both languages, plus three hand-written kernels. Prints a markdown report on
-# stdout; progress goes to stderr. Linux only. See bench/README.md.
+# Compile-time and run-time benchmark: stave against tcc, gcc and clang on one generated
+# program written in both languages, plus three hand-written kernels and the cost of an empty
+# par_for call. Prints a markdown report on stdout; progress goes to stderr. Linux only. See
+# bench/README.md.
 #   bench/run.sh [--tier quick|stave|full] [--lines N] [--seed S] [--runs R] [--reps P]
-#   bench/run.sh --stages [--alloc-count] [--lines N] [--seed S] [--runs R]
+#   bench/run.sh --stages [--lines N] [--seed S] [--runs R]
 #   bench/run.sh --simd [--runs R]
-# --stages: only the step profile of `stave build` on the corpus (STAVE_PROFILE, stave_driver::prof):
-# median ms per step on 1 thread and on all threads. --alloc-count builds stave with its counting
-# allocator (in target/alloc-count) and adds allocation calls and bytes; its times are slower.
+# --stages: only the step profile of `stave build --timings` on the corpus: median ms per step on
+# 1 thread and on all threads.
 # --tier: full (default) measures every compiler and caches each C row in target/bench-cache;
 # stave measures stave alone and prints the C rows from that cache; quick is stave alone on 20000
 # lines, 3 runs, no C rows. --simd runs bench/simd.sh (SIMD kernels against C twins) instead. stave and quick check the output against one C build only. After the
@@ -21,9 +21,8 @@ SEED=1
 RUNS=""
 REPS=500
 STAGES=0
-ALLOC_COUNT=0
 usage() {
-  echo "usage: bench/run.sh [--tier quick|stave|full | --stages [--alloc-count]] [--lines N] [--seed S] [--runs R] [--reps P] | --simd [--runs R]" >&2
+  echo "usage: bench/run.sh [--tier quick|stave|full | --stages] [--lines N] [--seed S] [--runs R] [--reps P] | --simd [--runs R]" >&2
   exit 2
 }
 while [ $# -gt 0 ]; do
@@ -34,7 +33,6 @@ while [ $# -gt 0 ]; do
     --runs) RUNS=$2; shift 2 ;;
     --reps) REPS=$2; shift 2 ;;
     --stages) STAGES=1; shift ;;
-    --alloc-count) ALLOC_COUNT=1; shift ;;
     --simd) shift; exec sh bench/simd.sh "$@" ;;
     *) usage ;;
   esac
@@ -62,6 +60,12 @@ die() { echo "bench: error: $*" >&2; exit 1; }
 slug() { echo "$1" | tr -d ' '; }
 
 have() { command -v "$1" >/dev/null 2>&1; }
+
+# The compiler sizes its worker pool from the CPU affinity mask and ignores STAVE_THREADS, so a
+# 1-thread build is pinned to the first CPU this process may use.
+have taskset || die "taskset (util-linux) is needed to pin the 1-thread builds"
+ONE_CPU=$(awk '/^Cpus_allowed_list:/ { sub(/[-,].*/, "", $2); print $2 }' /proc/self/status)
+[ -n "$ONE_CPU" ] || die "cannot read the allowed CPU list from /proc/self/status"
 
 # Median wall time in ms (one decimal) of $RUNS runs of the command; its output is discarded.
 measure() {
@@ -104,7 +108,7 @@ stave_build() { # stave_build OUT PKG [--release]
 
 stave_build_1t() { # stave_build_1t OUT PKG [--release]
   out=$1; pkg=$2; shift 2
-  STAVE_THREADS=1 "$STAVE" build "$pkg" -o "$out" "$@"
+  taskset -c "$ONE_CPU" "$STAVE" build "$pkg" -o "$out" "$@"
 }
 
 c_single() { # c_single CMD OUT SRC
@@ -125,18 +129,20 @@ c_split() { # c_split CMD OUT DIR (OUT relative to the repository root)
 }
 
 # Step profile: per step the median over $RUNS builds, 1 thread and all threads; `process` is the
-# wall time of the whole process, `total` the profiled part of it.
+# wall time of the whole process, `total` the timed part of it.
 stages() {
   : > "$WORK/prof"
   for t in 1 "$NPROC"; do
     i=0
     while [ "$i" -lt "$RUNS" ]; do
       t0=$(date +%s%N)
-      STAVE_PROFILE=1 STAVE_THREADS=$t "$STAVE" build "$CORPUS/stave" -o "$WORK/x" \
+      if [ "$t" = 1 ]; then pin="taskset -c $ONE_CPU"; else pin=; fi
+      $pin "$STAVE" build "$CORPUS/stave" -o "$WORK/x" --timings \
         >/dev/null 2>"$WORK/err" || { cat "$WORK/err" >&2; die "stave build failed on the corpus"; }
       t1=$(date +%s%N)
-      sed -n "s/^profile: /$t /p" "$WORK/err" >> "$WORK/prof"
-      echo "$t process $((t1 - t0))" | awk '{ printf "%s %s %.3f 0 0\n", $1, $2, $3 / 1e6 }' >> "$WORK/prof"
+      # `--timings` prints `  <step>  <ms> ms  <count> <unit>` per step and `  total  <ms> ms`
+      awk -v t="$t" '$3 == "ms" { print t, $1, $2 }' "$WORK/err" >> "$WORK/prof"
+      echo "$t process $((t1 - t0))" | awk '{ printf "%s %s %.3f\n", $1, $2, $3 / 1e6 }' >> "$WORK/prof"
       i=$((i + 1))
     done
   done
@@ -156,14 +162,13 @@ stages() {
       if (!($2 in seen)) { seen[$2] = 1; order[++no] = $2 }
       cnt[$1, $2]++
       v[$1, $2, cnt[$1, $2]] = $3
-      if ($1 == 1) { allocs[$2] = $4; bytes[$2] = $5 }
     }
     END {
       printf "- corpus: %d Stave lines; times: median of %d runs, ms\n\n", lines, runs
-      printf "| step | 1 thread | %d threads | allocations | bytes |\n|---|---:|---:|---:|---:|\n", n
+      printf "| step | 1 thread | %d threads |\n|---|---:|---:|\n", n
       for (i = 1; i <= no; i++) {
         s = order[i]
-        printf "| %s | %.1f | %.1f | %.0f | %.0f |\n", s, med(1, s), med(n, s), allocs[s], bytes[s]
+        printf "| %s | %.1f | %.1f |\n", s, med(1, s), med(n, s)
       }
       printf "\nK lines/s, 1 thread (process): %.0f\n", lines / med(1, "process")
     }' "$WORK/prof"
@@ -267,6 +272,10 @@ for k in $KERNELS; do
 done
 say "kernels: identical output in $CHECKED"
 
+# The program makes the calls and times them itself, so process start is not in the number.
+say "par_for: building bench/par-for"
+stave_build "$BIN/par-for" bench/par-for --release || die "stave build --release failed on bench/par-for"
+
 # ---------- measure ----------
 ROWS=""
 row() { ROWS="$ROWS$1
@@ -294,6 +303,19 @@ tn=$(measure stave_build "$WORK/x" "$CORPUS/stave" --release)
 run=$(measure "$BIN/corpus-stave-release")
 kr=$(kernel_runs stave-release)
 row "| stave --release | $t1 | $tn | $(klps "$S_LINES" "$t1") | $(size_of "$BIN/corpus-stave-release") | $run$kr |"
+
+say "measuring par_for (median of $RUNS)"
+: > "$WORK/pf"
+i=0
+while [ "$i" -lt "$RUNS" ]; do
+  "$BIN/par-for" >> "$WORK/pf" || die "bench/par-for failed"
+  i=$((i + 1))
+done
+PF_WORKERS=$(sed -n 's/^par_for workers=\([0-9]*\) calls=.*/\1/p' "$WORK/pf" | head -1)
+PF_CALLS=$(sed -n 's/^par_for workers=[0-9]* calls=\([0-9]*\) .*/\1/p' "$WORK/pf" | head -1)
+PF_US=$(sed -n 's/.* ns_per_call=\([0-9]*\)$/\1/p' "$WORK/pf" | sort -n | awk '{ a[NR] = $1 }
+  END { if (NR == 0) exit; m = (NR % 2) ? a[(NR + 1) / 2] : (a[NR / 2] + a[NR / 2 + 1]) / 2; printf "%.1f", m / 1e3 }')
+[ -n "$PF_US" ] && [ -n "$PF_WORKERS" ] || die "bench/par-for printed no number"
 
 [ "$TIER" = quick ] && CCS=""
 IFS='|'
@@ -327,7 +349,7 @@ cores=$(sed -n 's/^cpu cores[[:space:]]*: //p' /proc/cpuinfo | head -1)
 os=$(sed -n 's/^PRETTY_NAME="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' /etc/os-release 2>/dev/null | head -1)
 
 cat <<EOF
-## Stave stage0 vs C compilers
+## Stave vs C compilers
 
 - CPU: $cpu, ${cores:-?} cores / $NPROC threads
 - OS: ${os:-unknown}, kernel $(uname -sr)
@@ -352,8 +374,10 @@ cat <<EOF
 | compiler | compile, 1 thread | compile, $NPROC threads | K lines/s, 1 thread | binary bytes | corpus run | nbody run | hashmix run | sieve run |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 $ROWS
-"compile, 1 thread": stave with STAVE_THREADS=1; C as one process on single.c.
+"compile, 1 thread": stave pinned to one CPU with taskset; C as one process on single.c.
 "compile, $NPROC threads": stave with default threads; C as $UNITS+1 files with xargs -P $NPROC, then one link.
+
+par_for: $PF_CALLS calls of \`par_for(0, workers(), fn(i: usize) { })\` (\`--release\`, $PF_WORKERS workers), median of $RUNS runs: $PF_US us per call.
 EOF
 
 # ---------- change since the previous run of this tier ----------

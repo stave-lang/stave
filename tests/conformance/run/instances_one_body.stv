@@ -1,0 +1,41 @@
+//~ STDOUT instances_one_body.stdout
+//~ EXIT 0
+// One body calls many instances of generic fns, some holding a closure: each call runs its own
+// instance, in a fn that promises `without(alloc)` too.
+import std.io;
+
+fn sz<T: Copy>(x: T) -> u64 {
+    return size_of::<T>() as u64;
+}
+
+fn twice<T: Copy>(x: T, k: u64) -> u64 {
+    let add = fn(a: u64) -> u64 { return a + size_of::<T>() as u64; };
+    return add(add(k));
+}
+
+fn many() -> u64 without(alloc) {
+    let mut r: u64 = 0;
+    r = r +% sz::<[u8; 1]>([0u8; 1]);
+    r = r +% sz::<[u8; 2]>([0u8; 2]);
+    r = r +% sz::<[u8; 3]>([0u8; 3]);
+    r = r +% sz::<[u8; 4]>([0u8; 4]);
+    r = r +% sz::<[u8; 5]>([0u8; 5]);
+    r = r +% sz::<[u8; 6]>([0u8; 6]);
+    r = r +% sz::<[u8; 7]>([0u8; 7]);
+    r = r +% sz::<[u8; 8]>([0u8; 8]);
+    r = r +% sz::<[u16; 8]>([0u16; 8]);
+    r = r +% sz::<[u32; 8]>([0u32; 8]);
+    r = r +% twice::<[u8; 1]>([0u8; 1], 1);
+    r = r +% twice::<[u8; 2]>([0u8; 2], 1);
+    r = r +% twice::<[u8; 3]>([0u8; 3], 1);
+    r = r +% twice::<[u16; 3]>([0u16; 3], 1);
+    r = r +% twice::<[u32; 3]>([0u32; 3], 1);
+    return r;
+}
+
+fn main() -> i32 {
+    let a = many();
+    let b = twice::<[u8; 9]>([0u8; 9], 0) +% sz::<[u64; 9]>([0u64; 9]);
+    io.print(f"{a} {b}\n");
+    return 0;
+}

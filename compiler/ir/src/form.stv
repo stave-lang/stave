@@ -14,6 +14,7 @@ import grammar;
 import known;
 import model;
 import print;
+import umap;
 import generated.ir_text_terminals;
 import prims.col;
 import prims.hindex;
@@ -60,7 +61,51 @@ pub struct Form {
     pub size: u32,
 }
 
-// The spelling of every type of a module that contains `self_ty` (`row[t] == NONE`: `t<t>`).
+// The ids of the types that contain a `Self` type, shared by every `SelfTypes` of one module. A
+// type's id is that of its key text over its components' spellings, so two types of two views
+// get one id exactly when they have the same structure with `Self` put for each view's own type,
+// and a spelling stays one key long: the structure spelled out grows with the number of paths
+// through the type DAG, exponentially in its depth (`fn(F, F) -> F` nested).
+pub struct SelfKeys {
+    keys: ragged.Ragged<u8>,
+    // key hash -> the first id with that hash; `next` chains the other ids with the same hash
+    first: umap.Map,
+    next: vec.Vec<u32>,
+}
+
+pub fn self_keys() -> SelfKeys {
+    return SelfKeys.{
+        keys: ragged.Ragged::<u8>.new(),
+        first: umap.Map.new(),
+        next: vec.Vec::<u32>.new(),
+    };
+}
+
+impl SelfKeys {
+    // The id of key text `k`, a new one when no earlier key is `k`.
+    fn id_of(&mut self, k: &[u8]) -> u32 {
+        let h = hash_bytes(k);
+        let head = self.first.get(h);
+        let mut at = head;
+        while at != NONE {
+            if self.keys.row(at as usize).eq(k) { return at; }
+            at = self.next.as_slice()[at as usize];
+        }
+        let id = self.keys.rows() as% u32;
+        self.keys.push_row(k);
+        if head == NONE {
+            let _ = self.first.insert(h, id);
+            self.next.push(NONE);
+        } else {
+            self.next.push(self.next.as_slice()[head as usize]);
+            self.next.as_mut_slice()[head as usize] = id;
+        }
+        return id;
+    }
+}
+
+// The spelling of every type of a module that contains `self_ty` (`row[t] == NONE`: `t<t>`):
+// `Self` for `self_ty`, `(s<k>)` for the others, `k` their id in the views' shared `SelfKeys`.
 pub struct SelfTypes {
     pub self_ty: u32,
     pub row: vec.Vec<u32>,
@@ -69,8 +114,8 @@ pub struct SelfTypes {
 
 impl SelfTypes {
     // Iterative postorder over the key components of `m.types`, building each type's text after
-    // its components'.
-    pub fn new(m: &model.Module, self_ty: u32) -> SelfTypes {
+    // its components'. Forms compare across views only when every view comes from one `keys`.
+    pub fn new(m: &model.Module, self_ty: u32, keys: &mut SelfKeys) -> SelfTypes {
         let n = m.types.len();
         let mut state = col.filled(n, 0u8);
         let mut row = col.filled(n, NONE);
@@ -120,8 +165,11 @@ impl SelfTypes {
                 }
                 if has {
                     buf.clear();
-                    buf.push(40);
                     print.key_text_with(m, t, row.as_slice(), &text, &mut buf);
+                    let id = keys.id_of(buf.as_slice());
+                    buf.clear();
+                    bytes.push_str(&mut buf, "(s");
+                    bytes.push_u32(&mut buf, id);
                     buf.push(41);
                     let r = text.rows() as% u32;
                     text.push_row(buf.as_slice());

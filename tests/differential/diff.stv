@@ -1,15 +1,16 @@
-// Shared part of every differential kernel program (module `diff` of the package the harness
-// assembles around a kernel file). It reads the cases the harness wrote to `cases.bin`, places
-// each input at the requested element offset from a 64-byte boundary, and prints one line per
-// case: the vector kernels' result tokens, ` =`, then the scalar references' tokens.
+// Shared part of every differential kernel program (module `diff` of the package that
+// tools/ci-step/stage1-differential.sh builds around a kernel file). It reads `cases.bin`
+// (written by gen.stv), places each input at the requested element offset from a 64-byte
+// boundary, and prints one line per case: the vector kernels' result tokens, ` =`, then the
+// scalar references' tokens.
 //
 // cases.bin, little endian: u32 count, then per case u32 kind, u32 len, u32 mis, u32 param,
 // followed by the case's arrays (how many and of which element type depends on the kind).
 //
-// Tokens: `u<n>` / `i<n>` exact integers, `f<bits>` an f32, `d<bits>` an f64 (the harness
+// Tokens: `u<n>` / `i<n>` exact integers, `f<bits>` an f32, `d<bits>` an f64 (the gate
 // compares a NaN only for NaN-ness), `h<n>` a hash of an array with every NaN replaced by one
 // canonical NaN first. With any command-line argument, arrays print element by element instead
-// of as a hash (the harness asks for that to show a failing case).
+// of as a hash (run a kernel binary by hand with an argument to see a failing case).
 import std.env;
 import std.fmt;
 import std.io;

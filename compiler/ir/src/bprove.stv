@@ -584,9 +584,10 @@ fn constant_cond(m: &model.Module, bm: &bfacts_fold.BodyMap, cond: bfacts_fold.O
             continue;
         }
         if on != 2 { return (false, false); }
-        let (ok_x, x) = bfacts_fold.int_const(m, bm, bfacts_fold.opnd_at(m, ol));
-        let (ok_y, y) = bfacts_fold.int_const(m, bm, bfacts_fold.opnd_at(m, ol + 1));
-        if !ok_x || !ok_y { return (false, false); }
+        let (ok_cx, cx) = bfacts_fold.int_const(m, bm, bfacts_fold.opnd_at(m, ol));
+        let (ok_cy, cy) = bfacts_fold.int_const(m, bm, bfacts_fold.opnd_at(m, ol + 1));
+        let (ok_k, x, y) = if ok_cx && ok_cy then (true, cx, cy) else same_node_ks(m, bm, ol);
+        if !ok_k { return (false, false); }
         if op == ops.IR_T_KW_LT { return (true, arith.i128_lt(x, y) != flip); }
         if op == ops.IR_T_KW_LE { return (true, arith.i128_le(x, y) != flip); }
         if op == ops.IR_T_KW_GT { return (true, arith.i128_lt(y, x) != flip); }
@@ -596,6 +597,15 @@ fn constant_cond(m: &model.Module, bm: &bfacts_fold.BodyMap, cond: bfacts_fold.O
         return (false, false);
     }
     return (false, false);
+}
+
+// The constants of two compare operands that fold to one node (`x + 1`, `xs.len()` read twice):
+// their compare is that of the constants alone.
+fn same_node_ks(m: &model.Module, bm: &bfacts_fold.BodyMap, ol: usize) -> (bool, arith.I128, arith.I128) {
+    let (ok_x, tx) = bfacts_fold.fold_no_emit(m, bm, bfacts_fold.opnd_at(m, ol));
+    let (ok_y, ty) = bfacts_fold.fold_no_emit(m, bm, bfacts_fold.opnd_at(m, ol + 1));
+    if !ok_x || !ok_y || tx.node != ty.node { return (false, arith.I128_ZERO, arith.I128_ZERO); }
+    return (true, bfacts_fold.term_k(tx), bfacts_fold.term_k(ty));
 }
 
 fn never_returns(m: &model.Module, bm: &bfacts_fold.BodyMap, ca: &mut bfacts.Cache, i: u32) -> bool {

@@ -681,6 +681,16 @@ fn collect_contract_diags(
     let mut ff_tmp = vec.Vec::<u32>.new();
     let mut fs_tmp = vec.Vec::<u32>.new();
     let mut fz_tmp = vec.Vec::<u32>.new();
+    // A fn with an E0215 gets no E0216: a `requires` after the refuted one may be implied only
+    // through it, and cutting that conjunct would lose it once the refuted one is corrected.
+    let mut uncallable = col.filled(orig_fns, false);
+    for i in 0..found.func.len() {
+        if !found.refuted.as_slice()[i] || found.clause.as_slice()[i] != bprove.CL_REQ { continue; }
+        let f = found.func.as_slice()[i] as usize;
+        if f < orig_fns && m.fn_targ.row_len(f) == 0 {
+            uncallable.as_mut_slice()[f] = true;
+        }
+    }
 
     for i in 0..found.func.len() {
         let f = found.func.as_slice()[i] as usize;
@@ -692,7 +702,7 @@ fn collect_contract_diags(
         let mut site_c = NONE;
         if cl == bprove.CL_REQ && refuted {
             code = 215;
-        } else if cl == bprove.CL_REQ && !refuted && !found.traps.as_slice()[i] {
+        } else if cl == bprove.CL_REQ && !refuted && !found.traps.as_slice()[i] && !uncallable.as_slice()[f] {
             code = 216;
         } else if cl == bprove.CL_ENS && refuted {
             code = 217;
@@ -744,14 +754,6 @@ fn collect_contract_diags(
         out.fact_z.push_row(fz_tmp.as_slice());
     }
 
-    let mut uncallable = col.filled(orig_fns, false);
-    for i in 0..found.func.len() {
-        if !found.refuted.as_slice()[i] || found.clause.as_slice()[i] != bprove.CL_REQ { continue; }
-        let f = found.func.as_slice()[i] as usize;
-        if f < orig_fns && m.fn_targ.row_len(f) == 0 {
-            uncallable.as_mut_slice()[f] = true;
-        }
-    }
     let mut generic_ranks = vec.Vec::<u32>.new();
     for f in 0..orig_fns {
         let inst = m.fn_inst.row(f);

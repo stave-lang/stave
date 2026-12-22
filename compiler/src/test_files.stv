@@ -364,3 +364,76 @@ test fn paths_normalize_stacks_dotdot() {
     let d2 = paths.display("..", "../../a.stv");
     debug.assert(text.eq_str(d2.as_bytes(), "../a.stv"), "display keeps extra dotdot beyond root");
 }
+
+// The `.stv` files of the root package of fixture package tests/fixtures/symlink-walk/<name>, as
+// discovered, joined by `,`.
+fn walked(name: &str) -> string.String {
+    let root = test_kit.repo(f"tests/fixtures/symlink-walk/{name}".as_str());
+    let std_dir = test_kit.repo("std");
+    let rt_dir = test_kit.repo("runtime");
+    let t = files.Target.{ name: string.String.from_str("x86_64-linux"), alias: string.String.from_str("x86_64-linux") };
+    let fl = files.discover(root.as_str(), std_dir.as_str(), rt_dir.as_str(), &t);
+    let rp = files.root_pkg_idx(&fl) as% u32;
+    let mut out = string.String.new();
+    for k in 0..fl.rel_path.len() {
+        if *fl.file_pkg.get_ref(k) != rp { continue; }
+        if out.len() > 0 { out.push_str(","); }
+        out.push_str(fl.rel_path.get_ref(k).as_str());
+    }
+    return out;
+}
+
+// A link back to the package's own source directory adds nothing, however many there are.
+test fn walk_skips_self_links() {
+    let one = walked("self");
+    debug.assert(text.eq_str(one.as_bytes(), "src/main.stv"), "one self-link");
+    let two = walked("twice");
+    debug.assert(text.eq_str(two.as_bytes(), "src/main.stv"), "two self-links");
+}
+
+// Links between two directories: each real directory is walked at its own name, and a link to
+// one already walked adds nothing.
+test fn walk_visits_a_real_directory_once_through_mutual_links() {
+    let got = walked("mutual");
+    debug.assert(text.eq_str(got.as_bytes(), "src/main.stv,src/x/f.stv,src/y/g.stv"), "x and y keep their names");
+}
+
+// A link to a sibling directory that is also reached directly: its files are listed once.
+test fn walk_lists_the_files_of_a_linked_sibling_once() {
+    let got = walked("sibling");
+    debug.assert(text.eq_str(got.as_bytes(), "src/main.stv,src/real/r.stv"), "the direct name comes first");
+}
+
+// A link that sorts before its target does not rename the target's modules.
+test fn walk_keeps_the_real_name_when_a_link_sorts_first() {
+    let got = walked("alias");
+    debug.assert(text.eq_str(got.as_bytes(), "src/main.stv,src/real/r.stv"), "real, not a");
+}
+
+// A link inside an earlier directory to a later one leaves the later one under its own name.
+test fn walk_keeps_the_real_name_when_a_link_is_met_earlier() {
+    let got = walked("later");
+    debug.assert(text.eq_str(got.as_bytes(), "src/main.stv,src/util/a.stv"), "util, not app/u");
+}
+
+// Pairs that share a map key are told apart: each is new once and seen after.
+test fn seen_tells_apart_pairs_with_one_key() {
+    let mut s = files.Seen.new();
+    let k = files.pair_key(1, 2);
+    let i3 = k ^ files.pair_key(3, 0);
+    let i5 = k ^ files.pair_key(5, 0);
+    debug.assert(files.pair_key(3, i3) == k && files.pair_key(5, i5) == k, "the three pairs share a key");
+    debug.assert(s.add(1, 2), "the first pair is new");
+    debug.assert(s.add(3, i3), "a second pair with its key is new");
+    debug.assert(s.add(5, i5), "a third pair with its key is new");
+    debug.assert(!s.add(1, 2) && !s.add(3, i3) && !s.add(5, i5), "each is seen after");
+    debug.assert(s.add(1, 3), "another pair is new");
+}
+
+// Many directories on one device: a visit does not scan the ones entered before (a linear scan
+// makes these 400,000 visits take minutes).
+test fn seen_takes_many_directories() {
+    let mut s = files.Seen.new();
+    for i in 0..200000usize { debug.assert(s.add(7, i as u64), "a new pair is new"); }
+    for i in 0..200000usize { debug.assert(!s.add(7, i as u64), "a pair added before is seen"); }
+}

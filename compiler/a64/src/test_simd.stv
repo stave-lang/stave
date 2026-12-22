@@ -33,7 +33,8 @@ fn ir_bytes(lines: &[&str]) -> vec.Vec<u8> {
     return out;
 }
 
-fn decode_words(code: &[u8]) -> vec.Vec<u32> {
+// The little-endian 32-bit words of `code`.
+pub fn decode_words(code: &[u8]) -> vec.Vec<u32> {
     let mut out = vec.Vec::<u32>.new();
     let mut off: usize = 0;
     while off + 4 <= code.len() {

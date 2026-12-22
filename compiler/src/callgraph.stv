@@ -212,8 +212,8 @@ pub struct Graph {
     // are not known, whatever else made the graph not whole
     pub unresolved: bool,
     // `build_all` cut an instance: one more instance of a generic on a discovery chain than
-    // stage0's graph holds (stage0 rejects the program, E0902), or past `budget` nodes (a budget
-    // of this graph only); no answer holds
+    // stage0's graph holds (stage0 rejects the program, E0902), or past `budget` nodes (stage0's
+    // node limit, or a test's own); no answer holds
     pub capped: bool,
     // the most nodes the graph makes (`NODE_BUDGET`; a test's own)
     pub budget: usize,
@@ -248,9 +248,17 @@ pub const W_CALL: u8 = 7;
 // The most instances of one generic on a single discovery chain (`whole_builtins`): stage0's
 // graph cuts there too and rejects the program (E0902).
 const CHAIN_LIMIT: u32 = 256;
-// The most nodes of a graph; stage0's graph holds more (2,097,152). A graph that reaches it is
-// cut where stage0's may not be: the program is refused, its cut never worded (`cut_is_stage0s`).
-pub const NODE_BUDGET: usize = 200000;
+// The most nodes of a graph: stage0's (2,097,152, E0902 case `graph`), so a program whose graph
+// stage0 holds is not cut here. A graph that reaches it is cut and the program refused, its cut
+// never worded (`cut_is_stage0s`).
+pub const NODE_BUDGET: usize = 2097152;
+// A graph not cut that may lack nodes stage0's has (`lacks`, `unplaced`) is refused past this
+// share of its budget (`near_budget`): stage0's graph would need this many times its nodes to
+// pass the budget where this one does not. The nodes an open node leaves out are not counted, so
+// it is a margin, not a bound.
+const LACKS_SHARE: usize = 10;
+// Why no answer holds for a graph `near_budget`.
+pub const NEAR_BUDGET: &str = "the call graph is not whole: near stage0's node limit, with nodes it may lack";
 // The most instances of one generic on a chain `make_wanted` follows from what one read asks for:
 // stage0's instantiation depth, past which a chain of calls is rejected (E0902). A longer chain
 // (through drops, which that depth does not count) is made over more reads, up to `CHAIN_LIMIT`.
@@ -348,13 +356,20 @@ impl Graph {
 
     // Whether the graph's first cut is the one stage0's graph makes first (E0902 case `graph` at
     // the span of `cut_from`): `cut_exact`, no call left unresolved, that span known (a fn's
-    // name, a glue's site), and the node budget not reached (stage0's is larger: past this one
-    // it may hold every instance, and a cut at its own depends on the order nodes are made in).
+    // name, a glue's site), and the node budget not reached (a test's may be smaller than
+    // stage0's, and a cut at stage0's depends on the order nodes are made in).
     pub fn cut_is_stage0s(&self) -> bool {
         if !self.capped || !self.cut_exact || self.unresolved || self.cut_from == NONE || self.nodes() >= self.budget { return false; }
         let k = self.kind.as_slice()[self.cut_from as usize];
         if k == NK_FN { return true; }
         return k == NK_GLUE && self.tok.as_slice()[self.cut_from as usize] != SITE_UNKNOWN;
+    }
+
+    // Whether stage0's graph may pass the node budget where this one, not cut, does not: it may
+    // lack nodes stage0's has and holds more than a `LACKS_SHARE` share of its budget. A graph
+    // with every node stage0's has is refused only when cut (`capped`).
+    pub fn near_budget(&self) -> bool {
+        return !self.capped && (self.lacks || self.unplaced) && self.nodes() > self.budget / LACKS_SHARE;
     }
 
     // The most instance nodes of one decl.
@@ -912,6 +927,9 @@ fn build_all_within_in(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList
             g.cut_exact = false;
             g.lacks = true;
         }
+        // a read cut at the node budget is refused whatever the reads after it make: they only
+        // add types, so their graphs reach the budget as well
+        if g.capped && g.nodes() >= g.budget { return g; }
         let mut tab = mem.replace(&mut sg.cx.tab, types.Table.new());
         let n0 = tab.len();
         let grew_cast = cg_whole.make_cast_adts(
@@ -1765,6 +1783,7 @@ fn expand_fn(x: &In, g: &mut Graph, st: &mut St, fw: &mut cg_vflow.Fl, tc: &tc_r
     st.sure_ctx = sure;
     st.doubt_ctx = defer;
     fw.clear_fn_items();
+    fw.acc.reset();
     let first = g.nodes();
     let (mut pos, f_tok, f_row, f_called) = read_body(x, g, st, fw, n, rows);
     if sure {
@@ -2132,8 +2151,10 @@ fn classify(x: &In, g: &mut Graph, st: &mut St, fw: &mut cg_vflow.Fl, it: u32, b
     let vx = x.vflow_in(st.kn_run_queued);
     let (s, v) = cg_vflow.classify_raw(&vx, fw, st.ranges.r_lo.as_slice(), st.ranges.r_node.as_slice(), g.of_decl.as_slice(), it, base, e, allow_consts);
     if s != cg_vflow.SRC_FN_ITEM { return (s, v); }
+    let land = fw.land;
     let mut fns = vec.Vec::<u32>.new();
     resolve_fn_item_nodes(x, g, st, v as usize, &mut fns);
+    fw.land = land;
     fw.cache_fn_item(v, fns.as_slice());
     if fns.len() == 1 { return (cg_vflow.SRC_NODE, fns.as_slice()[0]); }
     return fw.push_nodes(fns.as_slice());
@@ -2322,11 +2343,16 @@ fn deliver_call_args(x: &In, g: &mut Graph, st: &mut St, fw: &mut cg_vflow.Fl, n
         let ae = base + aks[j] as usize;
         if !fnish_sub(x, st, x.nty[ae]) { continue; }
         let (s, v) = classify(x, g, st, fw, it, base, ae, true);
+        let land = fw.land;
         let (s2, v2) = cg_vflow.src_slot_for(fw, &vx, n, s, v);
+        let mut all = true;
         for ti in 0..tos.len() {
             let ps = param_slot_of(x, g, fw, tos.as_slice()[ti], (j + offset) as% u32);
-            if ps != NONE { fw.take(ps, s2, v2); }
+            if ps != NONE { fw.take(ps, s2, v2); } else { all = false; }
         }
+        // a value every callee's param takes is tracked there
+        fw.land = if all then land else NONE;
+        fw.accept();
     }
 }
 
@@ -2939,9 +2965,15 @@ fn undelivered_node(x: &In, g: &Graph, st: &mut St, fw: &mut cg_vflow.Fl, t: u32
 // Solves the slots (values, untracked, not known: to a fixpoint over the copies) and adds the
 // edges of each call through a fn value, in token order: to the values its callee holds, or to
 // its type's table (a node calling every member) when it is untracked. A site this graph does not
-// decide leaves its node open.
+// decide leaves its node open. With the built-in packages' bodies a table's members are the values
+// of its type that may reach an untracked place (`cg_vflow.escaped`): a value that is only called
+// and copied between slots is in none, so no untracked call reaches it.
 fn flow_edges(x: &In, g: &mut Graph, st: &mut St, fl: &mut cg_vflow.Fl) {
-    let sorted = cg_vflow.prepare_members(fl);
+    // a value's words written through an address land in a slot no event shows a write to
+    fl.wide = x.whole_builtins && cg_whole.user_unsafe(&x.ix);
+    let mut widened: usize = 0;
+    let all = vec.Vec::<bool>.new();
+    let mut sorted = cg_vflow.prepare_members(fl, all.as_slice());
     let mut done_undel = umap.Map.new();
     if x.whole_builtins {
         let mut cov_map = umap.Map.new();
@@ -2978,8 +3010,15 @@ fn flow_edges(x: &In, g: &mut Graph, st: &mut St, fl: &mut cg_vflow.Fl) {
     let mut tgts_tmp = vec.Vec::<u32>.new();
     let mut tmp = vec.Vec::<u32>.new();
     loop {
+        if fl.wide { widened = cg_vflow.widen(fl, g.lib.as_slice(), widened); }
         cg_vflow.propagate_step(fl, &mut sets, &mut done_consts, &mut tmp);
         if !x.whole_builtins { break; }
+        // a table's members are the values that may reach an untracked place: they grow with
+        // the flow, so each step reads them again
+        if !fl.tbad && !fl.bad && !fl.wide {
+            let esc = cg_vflow.escaped(fl, g.nodes());
+            sorted = cg_vflow.prepare_members(fl, esc.as_slice());
+        }
         let mut added = false;
         for si in 0..fl.s_from.len() {
             if !fl.s_full.as_slice()[si] {
@@ -3007,8 +3046,11 @@ fn flow_edges(x: &In, g: &mut Graph, st: &mut St, fl: &mut cg_vflow.Fl) {
                     let ps = param_slot_of(x, g, fl, t, aidx);
                     if ps != NONE {
                         fl.take(ps, asrc, aval);
-                        added = true;
+                    } else {
+                        // no param takes it: where it goes is not known
+                        fl.escape(asrc, aval);
                     }
+                    added = true;
                 }
             }
         }

@@ -365,6 +365,23 @@ test fn contract_findings_and_uncallable_suppression() {
     debug.assert(!test_kit.has(er.rendered.as_slice(), "this call of `main.impossible`"), "E0218 suppressed for uncallable impossible");
 }
 
+test fn one_operand_ne_contract_never_holds() {
+    let lines = [
+        "fn self_ne(x: u32) requires(x != x) {}",
+        "fn call_self_ne() { self_ne(3); }",
+        "fn two_ne(x: u32, y: u32) requires(x != y) {}",
+        "fn nan_ne(x: f32) requires(x != x) {}",
+        "fn ens_ne(x: u32) -> u32 ensures(result != result) { return x; }",
+    ];
+    let r = run_fx(test_cg_scc.join_lines(&lines).as_str());
+    debug.assert(r.st == effects_ir.ST_OK && r.has_err, "contract errors set has_err");
+    // A float `x != x` holds for NaN, so only the int one is refuted.
+    debug.assert(count_code(&r.d, 215) == 1, "E0215 for the int `requires(x != x)` only");
+    debug.assert(test_kit.has(r.rendered.as_slice(), "`main.self_ne` can never be called"), "E0215 names self_ne");
+    debug.assert(count_code(&r.d, 217) == 1, "E0217 for `ensures(result != result)`");
+    debug.assert(count_code(&r.d, 218) == 0, "a call of an uncallable fn gets no E0218");
+}
+
 test fn whole_program_spec_const_cond_and_cast_preservation() {
     let lines = [
         "import runtime.os;",

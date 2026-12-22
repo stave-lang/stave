@@ -1,0 +1,16 @@
+//~ EXIT 139
+//~ INTERP-REPORT out-of-bounds
+//~ STDERR-CONTAINS "signal: SIGSEGV at fault_signal_thread.stv:11:9 in main.main (thread 1), address 0x18, pc 0x"
+// A fault on a spawned thread: its line names that thread and the spawn body (the PC table's row
+// of its code: the `spawn` token in main), and the signal raised again at that thread ends the
+// process by SIGSEGV while main waits in the scope's join.
+import std.io;
+
+fn main() {
+    scope {
+        spawn {
+            let v = unsafe("address 24 is never mapped: the load faults") *(24usize as *const u64);
+            io.print(f"{v}\n");
+        }
+    }
+}

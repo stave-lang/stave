@@ -1,0 +1,18 @@
+//~ PARSE-ONLY
+// An or-pattern (`A | B`) is the whole pattern of a match arm and nothing else: nested in a
+// variant, tuple, or field pattern, in parentheses, or as the pattern of a `let` or `for`, the
+// `|` is a syntax error at the bar.
+enum E { A(u8), B }
+
+fn arm_stmt(x: u8) { match x { 1 | 2 => { } _ => { } } }
+fn arm_expr(x: u8) -> u8 { return match x { 1 | 2 => 3, _ => 4 }; }
+fn arm_variants(e: E) { match e { E.A(1) | E.B => { } _ => { } } }
+fn nested_variant(e: E) { match e { E.A(1 | 2) => { } _ => { } } } //~ ERROR E0004
+fn nested_tuple(t: (u8, u8)) { match t { (1 | 2, _) => { } _ => { } } } //~ ERROR E0004
+fn nested_field(s: S) { match s { S.{ a: 1 | 2 } => { } _ => { } } } //~ ERROR E0004
+fn parenthesized(x: u8) { match x { (1 | 2) => { } _ => { } } } //~ ERROR E0004
+fn nested_expr_arm(e: E) -> u8 { return match e { E.A(1 | 2) => 1, _ => 2 }; } //~ ERROR E0004
+fn in_let(x: u8) { let 1 | 2 = x; } //~ ERROR E0004
+fn in_let_tuple(t: (u8, u8)) { let (a | b, c) = t; } //~ ERROR E0004
+fn in_let_else(x: u8) { let 1 | 2 = x else { return; }; } //~ ERROR E0004
+fn in_for(xs: &[u8]) { for 1 | 2 in xs { } } //~ ERROR E0004

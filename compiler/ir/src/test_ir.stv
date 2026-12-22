@@ -99,6 +99,28 @@ test fn faults_of_lines() {
     }
 }
 
+// Each line alone is one syntax fault, the first, with these words.
+fn all_syntax_faults(cases: &[&str], words: &[&str]) {
+    for k in 0..cases.len() {
+        let one = [cases[k]];
+        let ld = load.load(text(&one).as_slice());
+        debug.assert(!ld.ok() && ld.errs.kind.as_slice()[0] == errs.K_SYNTAX, "a syntax fault");
+        debug.assert(first_has(&ld, words[k]), "the fault's words");
+    }
+}
+
+test fn faults_of_lexical_lines() {
+    let cases = ["type t0 bool\r", "type t0 int s 032", "fn @01 a.f()", "type t0 int s 0x123", "type t0 int s 0xABCDEF01", "type t0 int s -", "type t0 int s 8x", "type t0 int s 32 $", "str s0 \"\\q\"", "str s0 \"\\x4\"", "str s0 \"\\x4A\"", "str s0 \"\x01\"", "data 0 0 x123"];
+    let words = ["carriage return", "no leading zero", "no leading zero", "a float constant is `0x`", "a float constant is `0x`", "begins `->`", "must be followed by a space", "unexpected `$`", "unknown escape", "two lowercase hex digits", "two lowercase hex digits", "in a string is written", "expected bytes"];
+    all_syntax_faults(&cases, &words);
+}
+
+test fn faults_of_line_kinds() {
+    let cases = ["decl d0 union a.S", "type t0 array t1", "shape t0 tuple", "site 0 \"a.stv\" 1", "static 0 t0", "ref 0 0 s0", "claim @0 mid", "node x", "edge 0 1 jump", "fn @0 a.f(t0", "fn 0 a.f()", "main", "cell t0", "runstack x", "truncated 1", "nodes @0", "b0(%0 t0):", "%0 = add t0 %1", "%0 = frob t0 %1 %2", "store () %0", "cbr %0", "stave.ir x \"a\" debug checked", "} x"];
+    let words = ["found `union`", "expected an integer", "found `tuple`", "expected an integer", "expected a path", "expected an integer", "found `mid`", "found `x`", "found `jump`", "expected `)` or `,`", "expected a fn `@N`", "expected a fn `@N`", "expected a decl id", "found `x`", "after a complete line", "expected an integer", "expected `:`", "wrong arity", "unknown op", "wrong arity", "expected a block label", "expected an integer", "after a complete line"];
+    all_syntax_faults(&cases, &words);
+}
+
 test fn faults_of_structure() {
     let hdr = "stave.ir 4 \"x86_64-linux-v2\" debug checked";
     let a = [hdr, "type t1 bool"];

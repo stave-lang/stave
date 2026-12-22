@@ -1,5 +1,18 @@
 // Per-function analysis: RPO, natural loops, TPDE liveness intervals, last uses, frame layout,
-// callee-saved register assignment, and compare-branch fusion.
+// release register ownership, and compare-branch fusion.
+//
+// A frame home is given only to a value that may be written to memory: an aggregate, a debug
+// vector, a block param (edges and the prologue write it), a value live past its defining block,
+// and a value the block-local cache must store at a call or intrinsic: one read after a call, or
+// cached at an intrinsic or a float `rem` (they store every cached value). A value a register
+// owns has none. A value the cache evicts under pressure is found while the body is emitted
+// (`Cg.need_home`), and `full` and `force` lay the frame out again for it (`relayout`).
+//
+// Release ownership: `x19`..`x28` and `v8`..`v15` keep a scalar across a call (the prologue saves
+// the ones used); `x18`, and a vector's register, hold a value that no clobbering instruction
+// crosses or reads, at no save.
+// The register plan sees each value read where the IR reads it, so no read is moved past a
+// clobbering instruction: a compare is fused into its `cbr` only when none lies between them.
 import abi;
 import profile;
 import be.blocks;
@@ -16,14 +29,18 @@ import std.vec;
 
 pub const NONE: u32 = model.NONE;
 pub const NO_REG: u8 = 255;
+// `last_at` of a value read by its block's terminator, or by a compare fused into it.
+pub const TERM_ROW: u32 = 0xffff_fffe;
 
 pub const INTS: u8 = profile.INT_SAVED_COUNT;
 pub const FLOATS: u8 = profile.FP_SAVED_COUNT;
+pub const OWN_G_SCRATCH: u8 = profile.OWN_G_SCRATCH;
 
-pub fn pools() -> regalloc.Pools {
+// The release register pools; `scratch`: with `x18`.
+pub fn pools(scratch: bool) -> regalloc.Pools {
     return regalloc.Pools.{
         int_saved: INTS,
-        int_scratch: 0,
+        int_scratch: if scratch then 1u8 else 0u8,
         float_saved: FLOATS,
         float_scratch: 0,
         vec_saved: profile.VEC_SAVED_COUNT,
@@ -157,6 +174,24 @@ fn ccall_argc(name: &[u8]) -> Option<u8> {
     return Option.None;
 }
 
+// The instruction at `row` clobbers the caller-saved registers: a call, an intrinsic, or a float
+// `rem` (a call of `fmod`).
+fn clobbering(m: &model.Module, bd: &blocks.Body, tys: &[abi.Ty], vlo: usize, row: usize) -> bool {
+    let op = m.ins_op.as_slice()[row];
+    if op == tk.IR_T_KW_CALL || op == tk.IR_T_CALL_DOT_IND || op == tk.IR_T_INTR { return true; }
+    if op != tk.IR_T_KW_REM { return false; }
+    let mut rt = m.ins_ty.as_slice()[row];
+    if rt == NONE {
+        let r = m.ins_res.as_slice()[row];
+        if r != NONE && (r as usize) < bd.nv { rt = m.val_ty.as_slice()[vlo + (r as usize)]; }
+    }
+    if rt == NONE || (rt as usize) >= tys.len() { return false; }
+    return match tys[rt as usize] {
+        abi.Ty.Sc(s) => s.is_fp(),
+        _ => false,
+    };
+}
+
 // Per-function analysis results with reusable internal scratch buffers.
 pub struct Analysis {
     pub rpo: vec.Vec<u32>,
@@ -173,6 +208,12 @@ pub struct Analysis {
     pub unused: vec.Vec<bool>,
     pub kind: vec.Vec<Vk>,
     pub home: vec.Vec<u32>,
+    // Per value: it has a frame location (its own home, a slot, or the slot it is loaded in place
+    // from).
+    pub homed: vec.Vec<bool>,
+    // Per value: the row of the last instruction of its defining block that reads it, TERM_ROW,
+    // or NONE when no instruction of that block reads it.
+    pub last_at: vec.Vec<u32>,
     pub in_place: vec.Vec<bool>,
     pub frame: u32,
     pub scratch_off: u32,
@@ -190,7 +231,14 @@ pub struct Analysis {
     pub loop_end: vec.Vec<u32>,
     pub loop_parent: vec.Vec<u32>,
     pub irreducible: bool,
+    // Frame policy of `run`: `full` gives every value of a register class a home, even one a
+    // register owns; `force` lists values that get one in any case.
+    pub full: bool,
+    pub force: vec.Vec<u32>,
 
+    ins_lo: usize,
+    scratch_need: u64,
+    release: bool,
     tin: vec.Vec<u32>,
     tout: vec.Vec<u32>,
     stack: vec.Vec<DfsFrame>,
@@ -209,6 +257,8 @@ pub struct Analysis {
     pos: vec.Vec<u32>,
     class: vec.Vec<u8>,
     clobbers: vec.Vec<bool>,
+    flush_after: vec.Vec<u32>,
+    want: vec.Vec<bool>,
 }
 
 impl Analysis {
@@ -228,6 +278,8 @@ impl Analysis {
             unused: vec.Vec::<bool>.new(),
             kind: vec.Vec::<Vk>.new(),
             home: vec.Vec::<u32>.new(),
+            homed: vec.Vec::<bool>.new(),
+            last_at: vec.Vec::<u32>.new(),
             in_place: vec.Vec::<bool>.new(),
             frame: 0,
             scratch_off: 0,
@@ -245,6 +297,11 @@ impl Analysis {
             loop_end: vec.Vec::<u32>.new(),
             loop_parent: vec.Vec::<u32>.new(),
             irreducible: false,
+            full: false,
+            force: vec.Vec::<u32>.new(),
+            ins_lo: 0,
+            scratch_need: 0,
+            release: false,
             tin: vec.Vec::<u32>.new(),
             tout: vec.Vec::<u32>.new(),
             stack: vec.Vec::<DfsFrame>.new(),
@@ -263,6 +320,8 @@ impl Analysis {
             pos: vec.Vec::<u32>.new(),
             class: vec.Vec::<u8>.new(),
             clobbers: vec.Vec::<bool>.new(),
+            flush_after: vec.Vec::<u32>.new(),
+            want: vec.Vec::<bool>.new(),
         };
     }
 
@@ -277,6 +336,14 @@ impl Analysis {
     pub fn reg_of(&self, v: usize) -> u8 {
         if v >= self.own.len() { return NO_REG; }
         return self.own.as_slice()[v];
+    }
+
+    // Whether a clobbering instruction follows the instruction at `row` in its block (true for a
+    // row outside the body).
+    pub fn clobber_follows(&self, row: u32) -> bool {
+        let r = row as usize;
+        if r < self.ins_lo || r - self.ins_lo >= self.flush_after.len() { return true; }
+        return self.flush_after.as_slice()[r - self.ins_lo] != NONE;
     }
 
     fn ancestor(&self, a: usize, b: usize) -> bool {
@@ -648,6 +715,7 @@ impl Analysis {
         tys: &[abi.Ty],
         nr: usize,
         scratch_need: u64,
+        release: bool,
     ) -> Result<(), profile.Fault> {
         let vlo = m.fn_val_lo.as_slice()[bd.f] as usize;
         let mut out = 0u32;
@@ -768,10 +836,21 @@ impl Analysis {
                 self.home.as_mut_slice()[v] = shome;
             }
         }
+        resize_fill(&mut self.want, nv, false);
+        for i in 0..self.force.len() {
+            let v = self.force.as_slice()[i] as usize;
+            if v < nv { self.want.as_mut_slice()[v] = self.kind.as_slice()[v].needs_home() && !self.in_place.as_slice()[v]; }
+        }
+        resize_fill(&mut self.homed, nv, false);
+        for v in 0..nv {
+            if !self.want.as_slice()[v] && self.wants_home(m, bd, release, v) { self.want.as_mut_slice()[v] = true; }
+            let located = self.want.as_slice()[v] || self.in_place.as_slice()[v] || self.kind.as_slice()[v].is_slot();
+            self.homed.as_mut_slice()[v] = located;
+        }
         resize_fill(&mut self.bucket_start, nr + 1, 0u32);
         resize_fill(&mut self.bucket_end, nr + 1, 0u32);
         for v in 0..nv {
-            if self.kind.as_slice()[v].needs_home() && !self.in_place.as_slice()[v] {
+            if self.want.as_slice()[v] {
                 let st = self.start.as_slice()[v] as usize;
                 let en = self.end.as_slice()[v] as usize;
                 let bc = self.bucket_start.as_slice()[st + 1];
@@ -796,7 +875,7 @@ impl Analysis {
         self.seen.clear();
         self.seen.extend_from_slice(&self.bucket_end.as_slice()[0..nr]);
         for v in 0..nv {
-            if self.kind.as_slice()[v].needs_home() && !self.in_place.as_slice()[v] {
+            if self.want.as_slice()[v] {
                 let st = self.start.as_slice()[v] as usize;
                 let ws = self.work.as_slice()[st] as usize;
                 self.order.as_mut_slice()[ws] = v as% u32;
@@ -863,9 +942,10 @@ impl Analysis {
                 }
             }
         }
-        let frame64 = align_up64((homes_base as u64) + top, 16);
-        if frame64 > profile.FRAME_MAX { return Result.Err(frame_too_large(bd.f)); }
-        self.frame = frame64 as% u32;
+        // The end of the homes; `run` adds the saved registers and aligns.
+        let end64 = (homes_base as u64) + top;
+        if end64 > profile.FRAME_MAX { return Result.Err(frame_too_large(bd.f)); }
+        self.frame = end64 as% u32;
         return Result.Ok(());
     }
 
@@ -888,24 +968,131 @@ impl Analysis {
             for row in il..ih {
                 let idx = row - bd.ilo;
                 if idx >= self.clobbers.len() { continue; }
-                let op = m.ins_op.as_slice()[row];
-                let mut clob = op == tk.IR_T_KW_CALL || op == tk.IR_T_CALL_DOT_IND || op == tk.IR_T_INTR;
-                if !clob && op == tk.IR_T_KW_REM {
-                    let mut rt = m.ins_ty.as_slice()[row];
-                    if rt == NONE {
-                        let r = m.ins_res.as_slice()[row];
-                        if r != NONE && (r as usize) < bd.nv { rt = m.val_ty.as_slice()[vlo + (r as usize)]; }
-                    }
-                    if rt != NONE && (rt as usize) < tys.len() {
-                        clob = match tys[rt as usize] {
-                            abi.Ty.Sc(s) => s.is_fp(),
-                            _ => false,
-                        };
-                    }
-                }
-                if clob { self.clobbers.as_mut_slice()[idx] = true; }
+                if clobbering(m, bd, tys, vlo, row) { self.clobbers.as_mut_slice()[idx] = true; }
             }
         }
+    }
+
+    // `last_at` of every value.
+    fn last_reads(&mut self, m: &model.Module, bd: &blocks.Body, nr: usize) {
+        resize_fill(&mut self.last_at, bd.nv, NONE);
+        for i in 0..nr {
+            let blk = self.rpo.as_slice()[i] as usize;
+            let bu = blk as% u32;
+            let (il, ih) = bd.insts(m, blk);
+            for k in il..ih {
+                let ol = m.ins_opnd_lo.as_slice()[k] as usize;
+                let on = m.ins_opnd_n.as_slice()[k] as usize;
+                for oi in ol..ol + on {
+                    self.note_read(m, oi, bu, k as% u32);
+                }
+            }
+            let top = m.blk_topnd.as_slice()[bd.blo + blk];
+            if top != NONE { self.note_read(m, top as usize, bu, TERM_ROW); }
+            let (tl, th) = bd.targets(m, blk);
+            for ti in tl..th {
+                let ol = m.tgt_opnd_lo.as_slice()[ti] as usize;
+                let on = m.tgt_opnd_n.as_slice()[ti] as usize;
+                for oi in ol..ol + on {
+                    self.note_read(m, oi, bu, TERM_ROW);
+                }
+            }
+            // A fused compare is emitted with the terminator, so its operands are read there.
+            if blk < self.fused.len() && self.fused.as_slice()[blk] != NONE {
+                let j = self.fused.as_slice()[blk] as usize;
+                let ol = m.ins_opnd_lo.as_slice()[j] as usize;
+                let on = m.ins_opnd_n.as_slice()[j] as usize;
+                for oi in ol..ol + on {
+                    self.note_read(m, oi, bu, TERM_ROW);
+                }
+            }
+        }
+    }
+
+    fn note_read(&mut self, m: &model.Module, oi: usize, blk: u32, row: u32) {
+        if m.opnd_kind.as_slice()[oi] != model.O_VALUE { return; }
+        let v = m.opnd_id.as_slice()[oi] as usize;
+        if v < self.last_at.len() && self.def_blk.as_slice()[v] == blk {
+            self.last_at.as_mut_slice()[v] = row;
+        }
+    }
+
+    // Per row of the body: the first row after it in its block that clobbers, or NONE.
+    fn flush_rows(&mut self, m: &model.Module, bd: &blocks.Body, tys: &[abi.Ty]) {
+        resize_fill(&mut self.flush_after, bd.ni, NONE);
+        let vlo = m.fn_val_lo.as_slice()[bd.f] as usize;
+        for b in 0..bd.nb {
+            let (il, ih) = bd.insts(m, b);
+            let mut nxt = NONE;
+            let mut row = ih;
+            while row > il {
+                row = row - 1;
+                let idx = row - bd.ilo;
+                if idx < self.flush_after.len() { self.flush_after.as_mut_slice()[idx] = nxt; }
+                if clobbering(m, bd, tys, vlo, row) { nxt = row as% u32; }
+            }
+        }
+    }
+
+    // Whether v, which is no slot and not loaded in place, gets a home of its own (module
+    // comment). A call stores only the values read after it, so an argument that dies at the call
+    // needs none; an intrinsic or a float `rem` stores every cached value, its operands too.
+    fn wants_home(&self, m: &model.Module, bd: &blocks.Body, release: bool, v: usize) -> bool {
+        let k = self.kind.as_slice()[v];
+        if !k.needs_home() || self.in_place.as_slice()[v] { return false; }
+        if self.full { return true; }
+        match k {
+            Vk.Mem(abi.Ty.Vec(_)) => {
+                if !release { return true; }
+            }
+            Vk.Mem(_) => { return true; }
+            _ => {}
+        }
+        if v < self.own.len() && self.own.as_slice()[v] != NO_REG { return false; }
+        if self.def_param_idx.as_slice()[v] != NONE || self.start.as_slice()[v] != self.end.as_slice()[v] { return true; }
+        let d = self.def_inst.as_slice()[v];
+        let u = self.last_at.as_slice()[v];
+        if d == NONE || u == NONE || (d as usize) < bd.ilo { return false; }
+        let di = (d as usize) - bd.ilo;
+        let f = if di < self.flush_after.len() then self.flush_after.as_slice()[di] else NONE;
+        if f == NONE || f > u { return false; }
+        if f < u { return true; }
+        let op = m.ins_op.as_slice()[f as usize];
+        return op != tk.IR_T_KW_CALL && op != tk.IR_T_CALL_DOT_IND;
+    }
+
+    // The release plan over `emit`. Without `x18` when a block param would own it and take on an
+    // edge a value that the source block computes before a clobbering instruction: that value
+    // then crosses the call in memory, where a saved register of the param takes it at no store.
+    fn release_plan(&self, m: &model.Module, f: usize, bd: &blocks.Body) -> regalloc.Assignment {
+        let mut asg = regalloc.assign(m, f, self.emit.as_slice(), self.class.as_slice(), self.clobbers.as_slice(), pools(true));
+        if self.scratch_param_stored(m, bd, asg.reg.as_slice()) {
+            asg = regalloc.assign(m, f, self.emit.as_slice(), self.class.as_slice(), self.clobbers.as_slice(), pools(false));
+        }
+        drop_saves(&mut asg);
+        return asg;
+    }
+
+    fn scratch_param_stored(&self, m: &model.Module, bd: &blocks.Body, reg: &[u8]) -> bool {
+        for blk in 0..bd.nb {
+            if m.blk_tkind.as_slice()[bd.blo + blk] != model.TM_BR { continue; }
+            let (tl, th) = bd.targets(m, blk);
+            for ti in tl..th {
+                let (p0, pn) = bd.params(m, m.tgt_blk.as_slice()[ti] as usize);
+                let ol = m.tgt_opnd_lo.as_slice()[ti] as usize;
+                let on = m.tgt_opnd_n.as_slice()[ti] as usize;
+                for j in 0..on {
+                    let p = (p0 as usize) + j;
+                    if j >= (pn as usize) || p >= reg.len() || reg[p] != INTS { continue; }
+                    if m.opnd_kind.as_slice()[ol + j] != model.O_VALUE { continue; }
+                    let a = m.opnd_id.as_slice()[ol + j] as usize;
+                    if a >= reg.len() || reg[a] != regalloc.NO_REG { continue; }
+                    let d = self.def_inst.as_slice()[a];
+                    if d != NONE && self.def_blk.as_slice()[a] == (blk as% u32) && self.clobber_follows(d) { return true; }
+                }
+            }
+        }
+        return false;
     }
 
     fn is_early_opnd(&self, m: &model.Module, reg: &[u8], oi: usize, k: u32) -> bool {
@@ -950,8 +1137,8 @@ impl Analysis {
         return false;
     }
 
-    fn ownership(&mut self, asg: &regalloc.Assignment, f: usize) -> Result<(), profile.Fault> {
-        if asg.is_empty() { return Result.Ok(()); }
+    fn ownership(&mut self, asg: &regalloc.Assignment) {
+        if asg.is_empty() { return; }
         self.own_first.extend_from_slice(asg.first.as_slice());
         self.own_last.extend_from_slice(asg.last.as_slice());
         for v in 0..asg.reg.len() {
@@ -959,7 +1146,7 @@ impl Analysis {
             if r == regalloc.NO_REG {
                 self.own.push(NO_REG);
             } else if v < self.class.len() && self.class.as_slice()[v] == regalloc.CLASS_INT {
-                self.own.push(19u8 + (r % INTS));
+                self.own.push(if r < INTS then 19u8 + r else OWN_G_SCRATCH);
             } else {
                 self.own.push(8u8 + (r % FLOATS));
             }
@@ -974,10 +1161,6 @@ impl Analysis {
                 self.saved.push(SavedReg.{ fp: true, reg: 8u8 + r });
             }
         }
-        let fsz = align_up64((self.frame as u64) + 8u64 * (self.saved.len() as u64), 16);
-        if fsz > profile.FRAME_MAX { return Result.Err(frame_too_large(f)); }
-        self.frame = fsz as% u32;
-        return Result.Ok(());
     }
 
     fn bump_use(&mut self, m: &model.Module, oi: usize) {
@@ -1042,6 +1225,9 @@ impl Analysis {
             }
             let ji = j as usize;
             if !vtypes.is_compare(m.ins_op.as_slice()[ji]) || m.ins_opnd_n.as_slice()[ji] != 2 { continue; }
+            // Fused, the compare reads its operands at the `cbr`: past a clobbering instruction
+            // between them, which may have destroyed `x18`.
+            if self.clobber_follows(j) { continue; }
             let ol = m.ins_opnd_lo.as_slice()[ji] as usize;
             let (ok0, c0) = self.fusible_scalar(m, bd, tys, vlo, ol);
             let (ok1, c1) = self.fusible_scalar(m, bd, tys, vlo, ol + 1);
@@ -1265,7 +1451,8 @@ impl Analysis {
             }
         }
         self.last_uses(m, &bd, nr);
-        self.build_frame(m, &bd, l, walk, tys, nr, scratch_need)?;
+        self.ins_lo = bd.ilo;
+        self.flush_rows(m, &bd, tys);
         self.own.clear();
         self.own_first.clear();
         self.own_last.clear();
@@ -1281,16 +1468,52 @@ impl Analysis {
                 self.in_reg.push(self.class.as_slice()[v] != regalloc.CLASS_NONE);
             }
             self.emit = blocks.rotated_order(m, f, self.in_reg.as_slice());
-            let mut asg = regalloc.assign(m, f, self.emit.as_slice(), self.class.as_slice(), self.clobbers.as_slice(), pools());
+            let mut asg = self.release_plan(m, f, &bd);
             if self.early_without_register(m, &bd, asg.reg.as_slice()) {
                 self.emit = blocks.order(m, f);
-                asg = regalloc.assign(m, f, self.emit.as_slice(), self.class.as_slice(), self.clobbers.as_slice(), pools());
+                asg = self.release_plan(m, f, &bd);
             }
-            self.ownership(&asg, f)?;
+            self.ownership(&asg);
             self.fusion(m, &bd, tys);
         } else {
             self.emit.extend_from_slice(self.rpo.as_slice());
         }
+        self.last_reads(m, &bd, nr);
+        self.scratch_need = scratch_need;
+        self.release = release;
+        return self.lay_out(m, &bd, l, walk, tys);
+    }
+
+    // Lays the homes out again under the current `full` and `force`. The rest of `run`'s results
+    // stay: ownership, fusion, and the emission order do not depend on the layout.
+    pub fn relayout(&mut self, m: &model.Module, l: &layout.Layouts, walk: &mut layout.MaskWalk, tys: &[abi.Ty], f: usize) -> Result<(), profile.Fault> {
+        let bd = blocks.body(m, f);
+        return self.lay_out(m, &bd, l, walk, tys);
+    }
+
+    fn lay_out(&mut self, m: &model.Module, bd: &blocks.Body, l: &layout.Layouts, walk: &mut layout.MaskWalk, tys: &[abi.Ty]) -> Result<(), profile.Fault> {
+        let nr = self.rpo.len();
+        let need = self.scratch_need;
+        let release = self.release;
+        // The homes are laid out once ownership is known: a value a register owns has none.
+        self.build_frame(m, bd, l, walk, tys, nr, need, release)?;
+        // The saved registers sit below `fp` and the homes above `sp`, so the two share the
+        // alignment padding.
+        let fsz = align_up64((self.frame as u64) + 8u64 * (self.saved.len() as u64), 16);
+        if fsz > profile.FRAME_MAX { return Result.Err(frame_too_large(bd.f)); }
+        self.frame = fsz as% u32;
         return Result.Ok(());
     }
+}
+
+// A value in `x18` that a clobbering instruction crosses would need a store before it and a load
+// after it, which the code generator does not make: it gets no register and lives in the cache
+// and its home instead.
+fn drop_saves(asg: &mut regalloc.Assignment) {
+    for k in 0..asg.saves_v.len() {
+        let v = asg.saves_v.as_slice()[k] as usize;
+        if v < asg.reg.len() { asg.reg.as_mut_slice()[v] = regalloc.NO_REG; }
+    }
+    asg.saves_at.clear();
+    asg.saves_v.clear();
 }

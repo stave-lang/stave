@@ -242,7 +242,7 @@ test fn a_drop_chain_past_stage0s_limits_has_no_answer() {
     debug.assert(text.eq_str(mem.str_bytes(ranks.refusal(r.lost)), "the lock-rank graph is not whole: an instance past stage0's instantiation limits"), "the refusal names stage0's limit, not the budget");
     // stage0 says E0902 there, a type-check code: the type checker's codes are not final
     debug.assert(text.eq_str(mem.str_bytes(ranks.refusal_stage(r.lost)), "typeck"), "the limit's refusal names `typeck`");
-    debug.assert(text.eq_str(mem.str_bytes(ranks.refusal_stage(ranks.LOST_BUDGET)), "callgraph") && text.eq_str(mem.str_bytes(ranks.refusal_stage(ranks.LOST_SITE)), "lower"), "the budget's names `callgraph`, a site not known `lower`");
+    debug.assert(text.eq_str(mem.str_bytes(ranks.refusal_stage(ranks.LOST_BUDGET)), "typeck") && text.eq_str(mem.str_bytes(ranks.refusal_stage(ranks.LOST_SITE)), "lower"), "the budget's names `typeck` (stage0's node limit, E0902 case `graph`), a site not known `lower`");
 }
 
 test fn dispatch_arch_unused_drops_spec_limit_cover_and_own_order() {
@@ -339,9 +339,7 @@ test fn end_to_end_pipeline_ranks_and_borrow_parity() {
     debug.assert(c_vg_bld == 1 && test_kit.has(j_vg_bld.as_slice(), "\"code\":\"E0108\"") && !test_kit.has(j_vg_bld.as_slice(), "\"code\":\"E1405\""), "build mode reports E0108 and skips ranks when root binary lacks fn main");
 
     let (c_once, j_once) = full_check_disk("tests/conformance/effects/fn_value_writes/once_ptr_store.stv", true);
-    let once_worded = c_once == 1 && test_kit.has(j_once.as_slice(), "\"code\":\"E1402\"");
-    let once_refused = c_once == 2 && test_kit.has(j_once.as_slice(), "`recursion` is not implemented yet");
-    debug.assert((once_worded || once_refused) && !test_kit.has(j_once.as_slice(), "\"code\":\"E1405\""), "unmarked indirect Once cycle: stage0's E1402, worded or refused, and no cascading E1405");
+    debug.assert(c_once == 1 && test_kit.has(j_once.as_slice(), "\"code\":\"E1405\"") && !test_kit.has(j_once.as_slice(), "\"code\":\"E1402\""), "a Once re-entered through a fn value written by `*p`: no call cycle (the init reaches no untracked place), and E1405 though the rank graph's type-wide table makes one");
 
     let (c_ok, j_ok) = full_check_disk("tests/conformance/borrow/rank_ok.stv", true);
     debug.assert(c_ok == 0 && j_ok.len() == 0, "clean rank_ok.stv exits 0 with zero diagnostics");
