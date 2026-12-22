@@ -226,6 +226,7 @@ fn const_field_idx(m: &model.Module, f: usize, x: usize) -> (bool, u32) {
 
 // Local-slot store/escape/load summary for one function body.
 // `field == FIELD_NONE` denotes the whole slot; `field == FIELD_ANY` denotes an unknown offset.
+// `truncated` is set when any pointer chain exceeded `MAX_RESOLVE_STEPS`.
 struct LocInfo {
     def_ins: vec.Vec<u32>,
     def_blk: vec.Vec<u32>,
@@ -244,6 +245,7 @@ struct LocInfo {
     ld_w: vec.Vec<bool>,
     ld_any_f: vec.Vec<bool>,
     ld_f: umap.Map,
+    truncated: bool,
 }
 
 fn mark_loc(w: &mut [bool], any_f: &mut [bool], f_map: &mut umap.Map, s: u32, fld: u32) -> bool {
@@ -321,25 +323,80 @@ fn base_loc(m: &model.Module, f: usize, def_ins: &[u32], v: u32) -> (u32, u32) {
     return (NONE, FIELD_NONE);
 }
 
+// True when a value of type `t` may hold a `TK_REF` or `TK_PTR` directly or inside an aggregate.
+// `TK_FN` values do not alias local slots through loads because `fn.make` already escapes its env.
+fn type_may_hold_ptr(m: &model.Module, sh: &[u32], t: u32) -> bool {
+    if t == NONE || (t as usize) >= m.types.len() { return true; }
+    let tag0 = m.types.tag_of(t);
+    if tag0 == types.TK_REF || tag0 == types.TK_PTR { return true; }
+    if tag0 == types.TK_INT || tag0 == types.TK_FLOAT || tag0 == types.TK_BOOL || tag0 == types.TK_CHAR || tag0 == types.TK_NEVER || tag0 == types.TK_VECTOR || tag0 == types.TK_MASK || tag0 == types.TK_FN {
+        return false;
+    }
+    let mut stack = vec.Vec::<u32>.new();
+    let mut seen = col.filled(m.types.len(), false);
+    stack.push(t);
+    while stack.len() > 0 {
+        let top = stack.len() - 1;
+        let cur = stack.as_slice()[top];
+        stack.truncate(top);
+        if cur == NONE || (cur as usize) >= m.types.len() { return true; }
+        if seen.as_slice()[cur as usize] { continue; }
+        seen.as_mut_slice()[cur as usize] = true;
+        let tag = m.types.tag_of(cur);
+        if tag == types.TK_REF || tag == types.TK_PTR { return true; }
+        if tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR || tag == types.TK_NEVER || tag == types.TK_VECTOR || tag == types.TK_MASK || tag == types.TK_FN {
+            continue;
+        }
+        if tag == types.TK_ARRAY || tag == types.TK_RANGE {
+            stack.push(m.types.a_of(cur));
+            continue;
+        }
+        if tag == types.TK_TUPLE {
+            let xs = m.types.x(cur);
+            for k in 0..xs.len() {
+                stack.push(xs[k]);
+            }
+            continue;
+        }
+        if tag == types.TK_ADT {
+            if (cur as usize) >= sh.len() { return true; }
+            let s = sh[cur as usize];
+            if s == NONE { return true; }
+            let vars = m.shape_vars.row(s as usize);
+            for v in 0..vars.len() {
+                let fs = m.var_fields.row(vars[v] as usize);
+                for k in 0..fs.len() {
+                    stack.push(fs[k]);
+                }
+            }
+            continue;
+        }
+        return true;
+    }
+    return false;
+}
+
 // Local-slot origin of a pointer, crossing loads of refs/ptrs and sub-place address ops.
-// `precise` is false when the chain crossed a dynamic/element/nested offset.
-fn origin_loc(m: &model.Module, f: usize, def_ins: &[u32], v: u32) -> (u32, u32, bool) {
+// Returns `(slot, field, precise, truncated)`. `precise` is false when the chain crossed a
+// dynamic/element/nested offset or aggregate field projection. `truncated` is true when
+// `MAX_RESOLVE_STEPS` was exceeded before reaching a root.
+fn origin_loc(m: &model.Module, f: usize, sh: &[u32], def_ins: &[u32], v: u32) -> (u32, u32, bool, bool) {
     let mut cur = v;
     let mut precise = true;
     let mut fld = FIELD_NONE;
     let mut depth: u32 = 0;
     let mut steps: u32 = 0;
     while steps < MAX_RESOLVE_STEPS {
-        if cur == NONE || (cur as usize) >= def_ins.len() { return (NONE, FIELD_NONE, false); }
+        if cur == NONE || (cur as usize) >= def_ins.len() { return (NONE, FIELD_NONE, false, false); }
         let di = def_ins[cur as usize];
-        if di == NONE { return (NONE, FIELD_NONE, false); }
+        if di == NONE { return (NONE, FIELD_NONE, false, false); }
         let i = di as usize;
         let op = m.ins_op.as_slice()[i];
         let ol = m.ins_opnd_lo.as_slice()[i] as usize;
         let on = m.ins_opnd_n.as_slice()[i] as usize;
         if op == irt.IR_T_KW_SLOT {
             let out_f = if depth == 0 then FIELD_NONE else if depth == 1 then fld else FIELD_ANY;
-            return (cur, out_f, precise && depth <= 1);
+            return (cur, out_f, precise && depth <= 1, false);
         }
         if op == irt.IR_T_KW_CAST && on == 1 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
             let src = m.opnd_id.as_slice()[ol];
@@ -348,7 +405,7 @@ fn origin_loc(m: &model.Module, f: usize, def_ins: &[u32], v: u32) -> (u32, u32,
                 steps = steps + 1;
                 continue;
             }
-            return (NONE, FIELD_NONE, false);
+            return (NONE, FIELD_NONE, false, false);
         }
         if op == irt.IR_T_ADDR_DOT_FIELD && on == 2 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
             let (ok_idx, fi) = const_field_idx(m, f, ol + 1);
@@ -370,6 +427,17 @@ fn origin_loc(m: &model.Module, f: usize, def_ins: &[u32], v: u32) -> (u32, u32,
             steps = steps + 1;
             continue;
         }
+        if (op == irt.IR_T_KW_GET || op == irt.IR_T_ENUM_DOT_GET) && on >= 1 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
+            let rt = val_ty(m, f, cur);
+            if rt != NONE && type_may_hold_ptr(m, sh, rt) {
+                precise = false;
+                depth = 2;
+                cur = m.opnd_id.as_slice()[ol];
+                steps = steps + 1;
+                continue;
+            }
+            return (NONE, FIELD_NONE, false, false);
+        }
         if op == irt.IR_T_KW_LOAD && on == 1 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
             let rt = val_ty(m, f, cur);
             if rt != NONE && (m.types.tag_of(rt) == types.TK_REF || m.types.tag_of(rt) == types.TK_PTR) {
@@ -379,27 +447,31 @@ fn origin_loc(m: &model.Module, f: usize, def_ins: &[u32], v: u32) -> (u32, u32,
                 steps = steps + 1;
                 continue;
             }
-            return (NONE, FIELD_NONE, false);
+            return (NONE, FIELD_NONE, false, false);
         }
-        return (NONE, FIELD_NONE, false);
+        return (NONE, FIELD_NONE, false, false);
     }
-    return (NONE, FIELD_NONE, false);
+    return (NONE, FIELD_NONE, false, true);
 }
 
-fn mark_opnd_esc(m: &model.Module, f: usize, li: &mut LocInfo, x: usize) {
+fn mark_opnd_esc(m: &model.Module, f: usize, sh: &[u32], li: &mut LocInfo, x: usize) {
     if m.opnd_kind.as_slice()[x] != model.O_VALUE { return; }
-    let (os, of, _) = origin_loc(m, f, li.def_ins.as_slice(), m.opnd_id.as_slice()[x]);
-    if os != NONE { let _ = mark_loc(li.esc_w.as_mut_slice(), li.esc_any_f.as_mut_slice(), &mut li.esc_f, os, of); }
+    let (os, of, _, trunc) = origin_loc(m, f, sh, li.def_ins.as_slice(), m.opnd_id.as_slice()[x]);
+    if trunc {
+        li.truncated = true;
+    } else if os != NONE {
+        let _ = mark_loc(li.esc_w.as_mut_slice(), li.esc_any_f.as_mut_slice(), &mut li.esc_f, os, of);
+    }
 }
 
-fn analyze_locs(m: &model.Module, f: usize, rm: &[bool]) -> LocInfo {
+fn analyze_locs(m: &model.Module, f: usize, sh: &[u32], rm: &[bool]) -> LocInfo {
     let nv = m.fn_val_n.as_slice()[f] as usize;
     let blo = m.fn_blk_lo.as_slice()[f] as usize;
     let nb = m.fn_blk_n.as_slice()[f] as usize;
     let has_rm = rm.len() > 0;
     let mut li = LocInfo.{
         def_ins: col.filled(nv, NONE),
-        def_blk: col.filled(nv, 0u32),
+        def_blk: col.filled(nv, NONE),
         whole_cnt: col.filled(nv, 0u32),
         whole_ins: col.filled(nv, NONE),
         whole_blk: col.filled(nv, 0u32),
@@ -415,11 +487,17 @@ fn analyze_locs(m: &model.Module, f: usize, rm: &[bool]) -> LocInfo {
         ld_w: col.filled(nv, false),
         ld_any_f: col.filled(nv, false),
         ld_f: umap.Map.new(),
+        truncated: false,
     };
 
     let mut k: usize = 0;
     for b in 0..nb {
         let blk = blo + b;
+        let pv_lo = m.blk_val_lo.as_slice()[blk] as usize;
+        let pv_n = m.blk_param_n.as_slice()[blk] as usize;
+        for v in pv_lo..pv_lo + pv_n {
+            if v < nv { li.def_blk.as_mut_slice()[v] = b as% u32; }
+        }
         let il = m.blk_ins_lo.as_slice()[blk] as usize;
         let inn = m.blk_ins_n.as_slice()[blk] as usize;
         for i in il..il + inn {
@@ -457,9 +535,18 @@ fn analyze_locs(m: &model.Module, f: usize, rm: &[bool]) -> LocInfo {
                 if bs != NONE {
                     let _ = mark_loc(li.ld_w.as_mut_slice(), li.ld_any_f.as_mut_slice(), &mut li.ld_f, bs, bf);
                 } else {
-                    let (os, of, _) = origin_loc(m, f, li.def_ins.as_slice(), pv);
-                    if os != NONE {
+                    let (os, of, _, trunc) = origin_loc(m, f, sh, li.def_ins.as_slice(), pv);
+                    if trunc {
+                        li.truncated = true;
+                    } else if os != NONE {
                         let _ = mark_loc(li.ld_w.as_mut_slice(), li.ld_any_f.as_mut_slice(), &mut li.ld_f, os, of);
+                    }
+                }
+                let rt = m.ins_ty.as_slice()[i];
+                if rt != NONE {
+                    let rtag = m.types.tag_of(rt);
+                    if rtag != types.TK_REF && rtag != types.TK_PTR && type_may_hold_ptr(m, sh, rt) {
+                        mark_opnd_esc(m, f, sh, &mut li, ol);
                     }
                 }
                 continue;
@@ -473,8 +560,10 @@ fn analyze_locs(m: &model.Module, f: usize, rm: &[bool]) -> LocInfo {
                     ds = bs;
                     df = bf;
                     if ds == NONE {
-                        let (os, of, _) = origin_loc(m, f, li.def_ins.as_slice(), dv);
-                        if os != NONE {
+                        let (os, of, _, trunc) = origin_loc(m, f, sh, li.def_ins.as_slice(), dv);
+                        if trunc {
+                            li.truncated = true;
+                        } else if os != NONE {
                             let _ = mark_loc(li.esc_w.as_mut_slice(), li.esc_any_f.as_mut_slice(), &mut li.esc_f, os, of);
                         }
                     } else if df == FIELD_ANY {
@@ -505,8 +594,10 @@ fn analyze_locs(m: &model.Module, f: usize, rm: &[bool]) -> LocInfo {
                     }
                 }
                 if m.opnd_kind.as_slice()[ol + 1] == model.O_VALUE {
-                    let (vs, vf, _) = origin_loc(m, f, li.def_ins.as_slice(), m.opnd_id.as_slice()[ol + 1]);
-                    if vs != NONE {
+                    let (vs, vf, _, trunc) = origin_loc(m, f, sh, li.def_ins.as_slice(), m.opnd_id.as_slice()[ol + 1]);
+                    if trunc {
+                        li.truncated = true;
+                    } else if vs != NONE {
                         if ds == NONE || df == FIELD_ANY {
                             let _ = mark_loc(li.esc_w.as_mut_slice(), li.esc_any_f.as_mut_slice(), &mut li.esc_f, vs, vf);
                         } else {
@@ -523,32 +614,32 @@ fn analyze_locs(m: &model.Module, f: usize, rm: &[bool]) -> LocInfo {
                 if is_same_pointee_cast(m, i, val_ty(m, f, m.opnd_id.as_slice()[ol])) { continue; }
             }
             if op == irt.IR_T_ADDR_DOT_FIELD && on == 2 {
-                mark_opnd_esc(m, f, &mut li, ol + 1);
+                mark_opnd_esc(m, f, sh, &mut li, ol + 1);
                 continue;
             }
             if op == irt.IR_T_ADDR_DOT_ELEM && on == 2 {
-                mark_opnd_esc(m, f, &mut li, ol + 1);
+                mark_opnd_esc(m, f, sh, &mut li, ol + 1);
                 continue;
             }
             if op == irt.IR_T_ADDR_DOT_ENUM_FIELD && on >= 1 {
                 for x in ol + 1..ol + on {
-                    mark_opnd_esc(m, f, &mut li, x);
+                    mark_opnd_esc(m, f, sh, &mut li, x);
                 }
                 continue;
             }
             for x in ol..ol + on {
-                mark_opnd_esc(m, f, &mut li, x);
+                mark_opnd_esc(m, f, sh, &mut li, x);
             }
         }
         let top = m.blk_topnd.as_slice()[blk];
-        if top != NONE { mark_opnd_esc(m, f, &mut li, top as usize); }
+        if top != NONE { mark_opnd_esc(m, f, sh, &mut li, top as usize); }
         let tl = m.blk_tgt_lo.as_slice()[blk] as usize;
         let tn = m.blk_tgt_n.as_slice()[blk] as usize;
         for t in tl..tl + tn {
             let tol = m.tgt_opnd_lo.as_slice()[t] as usize;
             let ton = m.tgt_opnd_n.as_slice()[t] as usize;
             for x in tol..tol + ton {
-                mark_opnd_esc(m, f, &mut li, x);
+                mark_opnd_esc(m, f, sh, &mut li, x);
             }
         }
     }
@@ -576,7 +667,9 @@ fn analyze_locs(m: &model.Module, f: usize, rm: &[bool]) -> LocInfo {
     return li;
 }
 
-// Sound iff `si` dominates `li` and `val` cannot be recomputed in a loop iteration that skips `sb`.
+// Sound iff `si` dominates `li_ins` and any forwarded value has a known defining block. Under
+// valid SSA with a unique store to a non-escaping slot, `db` dominates `sb` which dominates `lb`,
+// so no path from `db` to `lb` can bypass `sb`.
 fn dominates_store(g: &cfg.Cfg, sb: usize, si: usize, lb: usize, li_ins: usize, vk: u8, vid: u32, def_blk: &[u32]) -> bool {
     if sb == lb {
         if !g.reach.as_slice()[sb] || si >= li_ins { return false; }
@@ -584,17 +677,14 @@ fn dominates_store(g: &cfg.Cfg, sb: usize, si: usize, lb: usize, li_ins: usize, 
         return false;
     }
     if vk == model.O_VALUE {
-        if (vid as usize) >= def_blk.len() { return false; }
-        let db = def_blk[vid as usize] as usize;
-        if db != sb && db != 0 && (db >= g.depth.len() || g.depth.as_slice()[db] != 0) {
-            return false;
-        }
+        if (vid as usize) >= def_blk.len() || def_blk[vid as usize] == NONE { return false; }
     }
     return true;
 }
 
 // Iterative resolution of a call target through same-pointee ref casts, constant `addr.field`
-// steps, and loads of uniquely stored, non-escaping, dominating local slots or fields.
+// steps, and loads of uniquely stored, non-escaping, dominating local slots, fields, or whole-slot
+// `make` stores.
 fn resolve_val(m: &model.Module, f: usize, li: &LocInfo, g: &cfg.Cfg, k0: u8, id0: u32) -> (u8, u32) {
     let mut k = k0;
     let mut id = id0;
@@ -627,6 +717,7 @@ fn resolve_val(m: &model.Module, f: usize, li: &LocInfo, g: &cfg.Cfg, k0: u8, id
             return if st_blk.len() == 0 then (k, id) else (k0, id0);
         }
         if op == irt.IR_T_KW_LOAD && on == 1 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
+            if li.truncated { return (k0, id0); }
             let lb = li.def_blk.as_slice()[id as usize];
             st_blk.push(lb);
             st_ins.push(di);
@@ -646,6 +737,7 @@ fn resolve_val(m: &model.Module, f: usize, li: &LocInfo, g: &cfg.Cfg, k0: u8, id
             continue;
         }
         if st_blk.len() > 0 && op == irt.IR_T_KW_SLOT {
+            if li.truncated { return (k0, id0); }
             let top = st_blk.len() - 1;
             let lb = st_blk.as_slice()[top] as usize;
             let li_ins = st_ins.as_slice()[top] as usize;
@@ -657,21 +749,44 @@ fn resolve_val(m: &model.Module, f: usize, li: &LocInfo, g: &cfg.Cfg, k0: u8, id
             if is_esc(li, s, fld) || li.any_store.as_slice()[s as usize] { return (k0, id0); }
             let mut si = NONE;
             let mut sb: u32 = 0;
+            let mut vk: u8 = 0;
+            let mut vid: u32 = NONE;
             if fld == FIELD_NONE {
                 if li.whole_cnt.as_slice()[s as usize] != 1 || li.any_field_store.as_slice()[s as usize] { return (k0, id0); }
                 si = li.whole_ins.as_slice()[s as usize];
                 sb = li.whole_blk.as_slice()[s as usize];
-            } else {
-                if li.whole_cnt.as_slice()[s as usize] != 0 { return (k0, id0); }
+                if si == NONE { return (k0, id0); }
+                let sol = m.ins_opnd_lo.as_slice()[si as usize] as usize;
+                vk = m.opnd_kind.as_slice()[sol + 1];
+                vid = m.opnd_id.as_slice()[sol + 1];
+            } else if li.whole_cnt.as_slice()[s as usize] == 0 {
                 let row = li.field_map.get(loc_key(s, fld));
                 if row == NONE || li.f_cnt.as_slice()[row as usize] != 1 { return (k0, id0); }
                 si = li.f_ins.as_slice()[row as usize];
                 sb = li.f_blk.as_slice()[row as usize];
+                if si == NONE { return (k0, id0); }
+                let sol = m.ins_opnd_lo.as_slice()[si as usize] as usize;
+                vk = m.opnd_kind.as_slice()[sol + 1];
+                vid = m.opnd_id.as_slice()[sol + 1];
+            } else if li.whole_cnt.as_slice()[s as usize] == 1 && !li.any_field_store.as_slice()[s as usize] {
+                si = li.whole_ins.as_slice()[s as usize];
+                sb = li.whole_blk.as_slice()[s as usize];
+                if si == NONE { return (k0, id0); }
+                let wsol = m.ins_opnd_lo.as_slice()[si as usize] as usize;
+                let wvk = m.opnd_kind.as_slice()[wsol + 1];
+                let wvid = m.opnd_id.as_slice()[wsol + 1];
+                if wvk != model.O_VALUE || (wvid as usize) >= li.def_ins.len() { return (k0, id0); }
+                if !dominates_store(g, sb as usize, si as usize, lb, li_ins, wvk, wvid, li.def_blk.as_slice()) { return (k0, id0); }
+                let mdi = li.def_ins.as_slice()[wvid as usize];
+                if mdi == NONE || m.ins_op.as_slice()[mdi as usize] != irt.IR_T_KW_MAKE { return (k0, id0); }
+                let mol = m.ins_opnd_lo.as_slice()[mdi as usize] as usize;
+                let mon = m.ins_opnd_n.as_slice()[mdi as usize];
+                if fld >= mon { return (k0, id0); }
+                vk = m.opnd_kind.as_slice()[mol + fld as usize];
+                vid = m.opnd_id.as_slice()[mol + fld as usize];
+            } else {
+                return (k0, id0);
             }
-            if si == NONE { return (k0, id0); }
-            let sol = m.ins_opnd_lo.as_slice()[si as usize] as usize;
-            let vk = m.opnd_kind.as_slice()[sol + 1];
-            let vid = m.opnd_id.as_slice()[sol + 1];
             if !dominates_store(g, sb as usize, si as usize, lb, li_ins, vk, vid, li.def_blk.as_slice()) { return (k0, id0); }
             k = vk;
             id = vid;
@@ -722,10 +837,11 @@ fn has_call_ind(m: &model.Module, f: usize) -> bool {
 }
 
 pub fn devirtualize(m: &mut model.Module) {
+    let sh = vtypes.shape_rows(&*m);
     for f in 0..m.fns() {
         if !m.has_body(f) || !has_call_ind(&*m, f) { continue; }
         let no_rm = vec.Vec::<bool>.new();
-        let li = analyze_locs(&*m, f, no_rm.as_slice());
+        let li = analyze_locs(&*m, f, sh.as_slice(), no_rm.as_slice());
         let g = cfg.of(&*m, f);
         let nv = li.def_ins.len();
         let blo = m.fn_blk_lo.as_slice()[f] as usize;
@@ -782,10 +898,10 @@ fn has_closure_state(m: &model.Module, f: usize) -> bool {
     return false;
 }
 
-// Removes dead closure plumbing (unused ref loads from non-escaping local slots, unused
+// Removes dead closure plumbing (unused ref/ptr loads from non-escaping local slots, unused
 // `fn.make`/casts/field addresses, and stores to never-loaded non-escaping local slots or fields)
 // so devirtualized closures do not leave `fn.make` or `O_FUNC` stores alive for PTX emission.
-fn drop_dead_stores_fn(m: &mut model.Module, f: usize) -> bool {
+fn drop_dead_stores_fn(m: &mut model.Module, sh: &[u32], f: usize) -> bool {
     if !has_closure_state(&*m, f) { return false; }
     let nv = m.fn_val_n.as_slice()[f] as usize;
     let blo = m.fn_blk_lo.as_slice()[f] as usize;
@@ -799,7 +915,8 @@ fn drop_dead_stores_fn(m: &mut model.Module, f: usize) -> bool {
     let mut more = true;
     while more {
         more = false;
-        let li = analyze_locs(&*m, f, rm.as_slice());
+        let li = analyze_locs(&*m, f, sh, rm.as_slice());
+        if li.truncated { break; }
         let mut uses = col.filled(nv, 0u32);
         let mut k: usize = 0;
         for b in blo..blo + nb {
@@ -875,9 +992,9 @@ fn drop_dead_stores_fn(m: &mut model.Module, f: usize) -> bool {
                 } else if unused && op == irt.IR_T_KW_LOAD && on == 1 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
                     let pv = m.opnd_id.as_slice()[ol];
                     let pt = val_ty(&*m, f, pv);
-                    if pt != NONE && m.types.tag_of(pt) == types.TK_REF {
-                        let (os, of, precise) = origin_loc(&*m, f, li.def_ins.as_slice(), pv);
-                        if precise && os != NONE && of != FIELD_ANY && !is_esc(&li, os, of) {
+                    if pt != NONE && (m.types.tag_of(pt) == types.TK_REF || m.types.tag_of(pt) == types.TK_PTR) {
+                        let (os, of, precise, trunc) = origin_loc(&*m, f, sh, li.def_ins.as_slice(), pv);
+                        if !trunc && precise && os != NONE && of != FIELD_ANY && !is_esc(&li, os, of) {
                             rm.as_mut_slice()[idx_k] = true;
                             more = true;
                         }
@@ -903,9 +1020,10 @@ fn drop_dead_stores_fn(m: &mut model.Module, f: usize) -> bool {
 }
 
 pub fn drop_dead_stores(m: &mut model.Module) -> bool {
+    let sh = vtypes.shape_rows(&*m);
     let mut any = false;
     for f in 0..m.fns() {
-        if m.has_body(f) && drop_dead_stores_fn(m, f) { any = true; }
+        if m.has_body(f) && drop_dead_stores_fn(m, sh.as_slice(), f) { any = true; }
     }
     return any;
 }
