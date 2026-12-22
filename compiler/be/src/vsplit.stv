@@ -2407,6 +2407,62 @@ impl FnB {
                 return;
             }
         }
+        if op == tk.IR_T_VEC_DOT_MUL_WIDE_LO || op == tk.IR_T_VEC_DOT_MUL_WIDE_HI {
+            let a_v = orig.opnd_id.as_slice()[ol];
+            let a_ot = self.orig_val_ty.as_slice()[a_v as usize];
+            let (wide, _, _, _, _) = is_wide_vec(orig, a_ot, self.fn_vmax);
+            if wide {
+                let ap = self.get_parts(a_v);
+                let bp = self.get_parts(orig.opnd_id.as_slice()[ol + 1]);
+                let half = ap.len() / 2;
+                let start = if op == tk.IR_T_VEC_DOT_MUL_WIDE_HI then half else 0usize;
+                let (_, part_ty) = part_count_and_ty(lm, orig, orig_rt, tm, self.fn_vmax);
+                let mut out = vec.Vec::<u32>.with_capacity(ap.len());
+                for p in start..start + half {
+                    let ks = [model.O_VALUE, model.O_VALUE];
+                    let ids = [ap.as_slice()[p], bp.as_slice()[p]];
+                    out.push(self.emit(tk.IR_T_VEC_DOT_MUL_WIDE_LO, part_ty, &ks, &ids));
+                    out.push(self.emit(tk.IR_T_VEC_DOT_MUL_WIDE_HI, part_ty, &ks, &ids));
+                }
+                self.bind_parts(orig_rv, out.as_slice());
+                return;
+            }
+        }
+        if op == tk.IR_T_VEC_DOT_ADD_PAIRS {
+            let a_v = orig.opnd_id.as_slice()[ol];
+            let a_ot = self.orig_val_ty.as_slice()[a_v as usize];
+            let (wide, _, _, _, _) = is_wide_vec(orig, a_ot, self.fn_vmax);
+            if wide {
+                let ap = self.get_parts(a_v);
+                let (_, part_ty) = part_count_and_ty(lm, orig, orig_rt, tm, self.fn_vmax);
+                let mut out = vec.Vec::<u32>.with_capacity(ap.len());
+                for p in 0..ap.len() {
+                    let ks = [model.O_VALUE];
+                    let ids = [ap.as_slice()[p]];
+                    out.push(self.emit(tk.IR_T_VEC_DOT_ADD_PAIRS, part_ty, &ks, &ids));
+                }
+                self.bind_parts(orig_rv, out.as_slice());
+                return;
+            }
+        }
+        if op == tk.IR_T_VEC_DOT_DOT_PAIRS_WRAP {
+            let a_v = orig.opnd_id.as_slice()[ol];
+            let a_ot = self.orig_val_ty.as_slice()[a_v as usize];
+            let (wide, _, _, _, _) = is_wide_vec(orig, a_ot, self.fn_vmax);
+            if wide {
+                let ap = self.get_parts(a_v);
+                let bp = self.get_parts(orig.opnd_id.as_slice()[ol + 1]);
+                let (_, part_ty) = part_count_and_ty(lm, orig, orig_rt, tm, self.fn_vmax);
+                let mut out = vec.Vec::<u32>.with_capacity(ap.len());
+                for p in 0..ap.len() {
+                    let ks = [model.O_VALUE, model.O_VALUE];
+                    let ids = [ap.as_slice()[p], bp.as_slice()[p]];
+                    out.push(self.emit(tk.IR_T_VEC_DOT_DOT_PAIRS_WRAP, part_ty, &ks, &ids));
+                }
+                self.bind_parts(orig_rv, out.as_slice());
+                return;
+            }
+        }
         if op == tk.IR_T_VEC_DOT_NARROW_WRAP || op == tk.IR_T_VEC_DOT_NARROW_SAT {
             let (wide, _, _, _, _) = is_wide_vec(orig, orig_rt, self.fn_vmax);
             if wide {
@@ -2668,7 +2724,7 @@ impl FnB {
                 return;
             }
         }
-        if op == tk.IR_T_VEC_DOT_ADD || op == tk.IR_T_VEC_DOT_SUB || op == tk.IR_T_VEC_DOT_MUL || op == tk.IR_T_VEC_DOT_DIV || op == tk.IR_T_VEC_DOT_ADD_DOT_WRAP || op == tk.IR_T_VEC_DOT_SUB_DOT_WRAP || op == tk.IR_T_VEC_DOT_MUL_DOT_WRAP || op == tk.IR_T_VEC_DOT_ADD_DOT_SAT || op == tk.IR_T_VEC_DOT_SUB_DOT_SAT || op == tk.IR_T_VEC_DOT_MUL_DOT_SAT || op == tk.IR_T_VEC_DOT_MUL_HI || op == tk.IR_T_VEC_DOT_AND || op == tk.IR_T_VEC_DOT_OR || op == tk.IR_T_VEC_DOT_XOR || op == tk.IR_T_VEC_DOT_ANDNOT || op == tk.IR_T_VEC_DOT_COPYSIGN || op == tk.IR_T_VEC_DOT_MIN || op == tk.IR_T_VEC_DOT_MAX || op == tk.IR_T_VEC_DOT_MIN_NUM || op == tk.IR_T_VEC_DOT_MAX_NUM || op == tk.IR_T_VEC_DOT_MIN_X86 || op == tk.IR_T_VEC_DOT_MAX_X86 || op == tk.IR_T_VEC_DOT_DIV_CONST || op == tk.IR_T_VEC_DOT_DIV_LANES || op == tk.IR_T_VEC_DOT_SHL || op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP || op == tk.IR_T_VEC_DOT_ROTL || op == tk.IR_T_VEC_DOT_ROTR || op == tk.IR_T_MASK_DOT_AND || op == tk.IR_T_MASK_DOT_OR || op == tk.IR_T_MASK_DOT_XOR {
+        if op == tk.IR_T_VEC_DOT_ADD || op == tk.IR_T_VEC_DOT_SUB || op == tk.IR_T_VEC_DOT_MUL || op == tk.IR_T_VEC_DOT_DIV || op == tk.IR_T_VEC_DOT_ADD_DOT_WRAP || op == tk.IR_T_VEC_DOT_SUB_DOT_WRAP || op == tk.IR_T_VEC_DOT_MUL_DOT_WRAP || op == tk.IR_T_VEC_DOT_ADD_DOT_SAT || op == tk.IR_T_VEC_DOT_SUB_DOT_SAT || op == tk.IR_T_VEC_DOT_MUL_DOT_SAT || op == tk.IR_T_VEC_DOT_MUL_HI || op == tk.IR_T_VEC_DOT_AND || op == tk.IR_T_VEC_DOT_OR || op == tk.IR_T_VEC_DOT_XOR || op == tk.IR_T_VEC_DOT_ANDNOT || op == tk.IR_T_VEC_DOT_COPYSIGN || op == tk.IR_T_VEC_DOT_MIN || op == tk.IR_T_VEC_DOT_MAX || op == tk.IR_T_VEC_DOT_MIN_NUM || op == tk.IR_T_VEC_DOT_MAX_NUM || op == tk.IR_T_VEC_DOT_MIN_X86 || op == tk.IR_T_VEC_DOT_MAX_X86 || op == tk.IR_T_VEC_DOT_DIV_CONST || op == tk.IR_T_VEC_DOT_DIV_LANES || op == tk.IR_T_VEC_DOT_SHL || op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP || op == tk.IR_T_VEC_DOT_SHR_DOT_WRAP || op == tk.IR_T_VEC_DOT_ROTL || op == tk.IR_T_VEC_DOT_ROTR || op == tk.IR_T_MASK_DOT_AND || op == tk.IR_T_MASK_DOT_OR || op == tk.IR_T_MASK_DOT_XOR {
             let (wide, _, _, _, _) = is_wide_vec(orig, orig_rt, self.fn_vmax);
             if wide {
                 let ap = self.get_parts(orig.opnd_id.as_slice()[ol]);

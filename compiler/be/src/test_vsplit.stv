@@ -455,3 +455,42 @@ test fn split_half_compress_and_scatter() {
     debug.assert(!has_wide(&v2, 16), "v2 half compress/scatter split to <=16B");
     debug.assert(!has_half_extract(&v2), "v2 half compress/scatter emits no half-precision vec.extract");
 }
+
+test fn split_shr_wrap_and_widening_pair_ops() {
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" debug checked",
+        "type t0 int u 8",
+        "type t1 int u 16",
+        "type t2 int s 16",
+        "type t3 int s 32",
+        "type t4 int s 64",
+        "type t5 vec t0 32",
+        "type t6 vec t1 16",
+        "type t7 vec t2 16",
+        "type t8 vec t3 8",
+        "type t9 vec t3 16",
+        "type t10 vec t4 8",
+        "fn @0 app.pairs(t5, t5, t7, t7, t9, t9) -> t10 {",
+        "b0(%0: t5, %1: t5, %2: t7, %3: t7, %4: t9, %5: t9):",
+        "  %6 = vec.shr.wrap t5 %0 %1",
+        "  %7 = vec.mul_wide_lo t6 %6 %1",
+        "  %8 = vec.mul_wide_hi t6 %0 %1",
+        "  %9 = vec.add_pairs t6 %6",
+        "  %10 = vec.dot_pairs_wrap t8 %2 %3",
+        "  %11 = vec.shr.wrap t9 %4 3",
+        "  %12 = vec.mul_wide_lo t10 %11 %5",
+        "  %13 = vec.mul_wide_hi t10 %4 %5",
+        "  %14 = vec.add_pairs t10 %11",
+        "  %15 = vec.add.wrap t10 %12 %13",
+        "  %16 = vec.add.wrap t10 %15 %14",
+        "  ret %16",
+        "}",
+    ];
+    let (_, v2) = check_split(&lines, BASE_V2, true);
+    debug.assert(!has_wide(&v2, 16), "v2 shr.wrap and widening pair ops split to <=16B");
+    debug.assert(!fn_has_array_vec_op(&v2, 0, tk.IR_T_VEC_DOT_SHR_DOT_WRAP), "vec.shr.wrap stays vector");
+    debug.assert(!fn_has_array_vec_op(&v2, 0, tk.IR_T_VEC_DOT_MUL_WIDE_LO), "vec.mul_wide_lo stays vector");
+    debug.assert(!fn_has_array_vec_op(&v2, 0, tk.IR_T_VEC_DOT_MUL_WIDE_HI), "vec.mul_wide_hi stays vector");
+    debug.assert(!fn_has_array_vec_op(&v2, 0, tk.IR_T_VEC_DOT_ADD_PAIRS), "vec.add_pairs stays vector");
+    debug.assert(!fn_has_array_vec_op(&v2, 0, tk.IR_T_VEC_DOT_DOT_PAIRS_WRAP), "vec.dot_pairs_wrap stays vector");
+}
