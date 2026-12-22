@@ -339,3 +339,75 @@ test fn shim_embed_static_and_dynamic_elf_deterministic_and_non_alloc() {
     let (s_lo, s_hi) = shim_embed.find_section_range(reloc_out.as_slice(), ".shstrtab").unwrap();
     debug.assert((s_lo & 15) == 0 && s_hi > s_lo, "relocated .shstrtab honors sh_addralign");
 }
+
+test fn shim_embed_rejects_non_power_of_two_shstrtab_align() {
+    let img = make_sample_image();
+    let sec = img.encode().unwrap();
+    let stat = build_static_test_elf();
+    let shoff = gpu_program_image.rd64(stat.as_slice(), 40) as usize;
+    let shstrndx = shim_embed.rd16(stat.as_slice(), 62) as usize;
+    let strhdr = shoff + shstrndx * 64;
+
+    let mut align0 = vec.Vec::<u8>.new();
+    align0.extend_from_slice(stat.as_slice());
+    reloc.wr64(align0.as_mut_slice(), strhdr + 48, 0);
+    debug.assert(shim_embed.check_shim(align0.as_slice()).is_ok(), "sh_addralign = 0 is valid");
+    debug.assert(shim_embed.embed_bytes(align0.as_slice(), sec.as_slice()).is_ok(), "embed accepts sh_addralign = 0");
+
+    let mut align3 = vec.Vec::<u8>.new();
+    align3.extend_from_slice(stat.as_slice());
+    reloc.wr64(align3.as_mut_slice(), strhdr + 48, 3);
+    debug.assert(shim_embed.check_shim(align3.as_slice()).is_err(), "check_shim rejects sh_addralign = 3");
+    debug.assert(shim_embed.embed_bytes(align3.as_slice(), sec.as_slice()).is_err(), "embed_bytes rejects sh_addralign = 3");
+}
+
+test fn shim_embed_preserves_section_in_shstrtab_alignment_gap() {
+    let img = make_sample_image();
+    let sec = img.encode().unwrap();
+
+    // Build a minimal ELF64 LE with `.shstrtab` at [64, 81), a 1-byte `.tiny` section at [81, 82),
+    // and section headers at EOF starting at offset 88 = align_up(81, 8).
+    let mut elf_buf = vec.Vec::<u8>.new();
+    for _ in 0..280usize { elf_buf.push(0); }
+    {
+        let b = elf_buf.as_mut_slice();
+        b[0] = 0x7Fu8;
+        b[1] = 69;
+        b[2] = 76;
+        b[3] = 70;
+        b[4] = 2;
+        b[5] = 1;
+        b[6] = 1;
+        reloc.wr64(b, 40, 88);
+        b[58] = 64;
+        b[60] = 3;
+        b[62] = 2;
+
+        let names = mem.str_bytes("\0.tiny\0.shstrtab\0");
+        for i in 0..names.len() { b[64 + i] = names[i]; }
+        b[81] = 0xA5u8;
+
+        // Section 1 (`.tiny`): SHT_PROGBITS, offset 81, size 1, align 1.
+        let s1: usize = 88 + 64;
+        b[s1] = 1;
+        b[s1 + 4] = 1;
+        reloc.wr64(b, s1 + 24, 81);
+        reloc.wr64(b, s1 + 32, 1);
+        reloc.wr64(b, s1 + 48, 1);
+
+        // Section 2 (`.shstrtab`): SHT_STRTAB, offset 64, size 17, align 1.
+        let s2: usize = 88 + 128;
+        b[s2] = 7;
+        b[s2 + 4] = 3;
+        reloc.wr64(b, s2 + 24, 64);
+        reloc.wr64(b, s2 + 32, 17);
+        reloc.wr64(b, s2 + 48, 1);
+    }
+
+    let out = shim_embed.embed_bytes(elf_buf.as_slice(), sec.as_slice()).unwrap();
+    let ob = out.as_slice();
+    let (t_lo, t_hi) = shim_embed.find_section_range(ob, ".tiny").unwrap();
+    debug.assert(t_lo == 81 && t_hi == 82 && ob[81] == 0xA5u8, ".tiny in the alignment gap stays intact");
+    let (g_lo, g_hi) = shim_embed.find_section_range(ob, gpu_program_image.SECTION_NAME).unwrap();
+    debug.assert(g_hi - g_lo == sec.len() && ob[g_lo..g_hi].eq(sec.as_slice()), ".stave.gpu appended cleanly");
+}

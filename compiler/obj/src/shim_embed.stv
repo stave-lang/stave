@@ -13,6 +13,7 @@ const EHDR_SIZE: usize = 64;
 const SHDR_SIZE: usize = 64;
 const SHT_PROGBITS: u32 = 1;
 const SHT_STRTAB: u32 = 3;
+const SHT_NOBITS: u32 = 8;
 const MODE_EXEC_0755: u32 = 0x1ED;
 const SHN_LORESERVE: u16 = 0xFF00;
 
@@ -92,7 +93,7 @@ fn parse_elf64_shdrs(b: &[u8]) -> Result<ElfShMeta, string.String> {
     if ss_off_u64 > len_u64 || ss_size_u64 > len_u64 - ss_off_u64 {
         return Result.Err(string.String.from_str("shim ELF .shstrtab extends past EOF"));
     }
-    if ss_align_u64 > 65536 {
+    if ss_align_u64 > 65536 || (ss_align_u64 != 0 && (ss_align_u64 & (ss_align_u64 - 1)) != 0) {
         return Result.Err(string.String.from_str("shim ELF .shstrtab has invalid alignment"));
     }
     let shstr_align = if ss_align_u64 > 1 then (ss_align_u64 as usize) else 1usize;
@@ -167,9 +168,25 @@ pub fn embed_bytes(shim_bytes: &[u8], section_bytes: &[u8]) -> Result<vec.Vec<u8
 
     let sh_end = m.shoff + (m.shnum as usize) * SHDR_SIZE;
     let shdrs_at_eof = sh_end == shim_bytes.len();
-    let strtab_before_sh = shdrs_at_eof && align_up_usize(m.shstr_off + m.shstr_size, 8) == m.shoff;
+    let shstr_end = m.shstr_off + m.shstr_size;
+    let mut strtab_before_sh = shdrs_at_eof && align_up_usize(shstr_end, 8) == m.shoff;
+    if strtab_before_sh {
+        let gap_lo = shstr_end as u64;
+        let gap_hi = m.shoff as u64;
+        for idx in 0..(m.shnum as usize) {
+            if idx != (m.shstrndx as usize) {
+                let h = m.shoff + idx * SHDR_SIZE;
+                let sec_type = reloc.rd32(shim_bytes, h + 4);
+                let sec_off = gpu_program_image.rd64(shim_bytes, h + 24);
+                let sec_sz = gpu_program_image.rd64(shim_bytes, h + 32);
+                if sec_type != SHT_NOBITS && sec_sz > 0 && sec_off < gap_hi && (sec_off >= gap_lo || sec_sz > gap_lo - sec_off) {
+                    strtab_before_sh = false;
+                }
+            }
+        }
+    }
 
-    let prefix_end = if strtab_before_sh then (m.shstr_off + m.shstr_size) else if shdrs_at_eof then m.shoff else shim_bytes.len();
+    let prefix_end = if strtab_before_sh then shstr_end else if shdrs_at_eof then m.shoff else shim_bytes.len();
     let extra_cap = m.shstr_align + sec_name.len() + 1 + section_bytes.len() + ((m.shnum as usize) + 1) * SHDR_SIZE + 32;
     let mut out = vec.Vec::<u8>.with_capacity(prefix_end + extra_cap);
     out.extend_from_slice(&shim_bytes[0..prefix_end]);
