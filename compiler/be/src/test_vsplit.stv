@@ -184,6 +184,7 @@ test fn split_cross_lane_and_shape_ops() {
         "type t25 ref mut t21",
         "type t26 ref t22",
         "type t27 ref mut t22",
+        "type t28 mask 16 32",
         "shape t17 enum | t14 |",
         "shape t18 enum | t8 |",
         "fn @0 app.ops(t5, t6, t7, t8, t10, t11, t23, t26, t24, t25, t27, t20) -> t3 {",
@@ -203,7 +204,7 @@ test fn split_cross_lane_and_shape_ops() {
         "  %24 = vec.scan_add_wrap t5 %0",
         "  %25 = mask.to_bits t1 %4",
         "  %26 = mask.first_n t10 %11",
-        "  %27 = mask.rewiden t11 %4",
+        "  %27 = mask.rewiden t28 %4",
         "  %28 = vec.extract t3 %3 5",
         "  %29 = vec.split t13 %0",
         "  %30 = get t12 %29 0",
@@ -282,15 +283,17 @@ test fn split_checked_add_and_aggregates_preserve_layout() {
     debug.assert(!has_wide(&v2, 16), "aggregate types split");
     let ol = layout.Layouts.compute(&orig.m);
     let nl = layout.Layouts.compute(&v2.m);
-    debug.assert(ol.size_of(2).unwrap() == 64 && nl.size_of(2).unwrap() == 64, "struct S keeps size 64");
-    let oo = ol.field_offs(2).unwrap();
-    let no = nl.field_offs(2).unwrap();
+    let op = orig.m.fn_params.row(0);
+    let np = v2.m.fn_params.row(0);
+    debug.assert(ol.size_of(op[0]).unwrap() == 64 && nl.size_of(np[0]).unwrap() == 64, "struct S keeps size 64");
+    let oo = ol.field_offs(op[0]).unwrap();
+    let no = nl.field_offs(np[0]).unwrap();
     debug.assert(oo[0] == 0 && oo[1] == 32, "orig offsets");
     debug.assert(no[0] == 0 && no[no.len() - 1] == 32, "split struct keeps field offset 32");
-    debug.assert(ol.size_of(3).unwrap() == nl.size_of(3).unwrap(), "enum E keeps size");
-    debug.assert(ol.size_of(4).unwrap() == nl.size_of(4).unwrap(), "Option keeps size");
-    debug.assert(ol.size_of(5).unwrap() == nl.size_of(5).unwrap(), "tuple keeps size");
-    debug.assert(ol.size_of(6).unwrap() == nl.size_of(6).unwrap(), "array keeps size");
+    debug.assert(ol.size_of(op[1]).unwrap() == nl.size_of(np[1]).unwrap(), "enum E keeps size");
+    debug.assert(ol.size_of(op[2]).unwrap() == nl.size_of(np[2]).unwrap(), "Option keeps size");
+    debug.assert(ol.size_of(op[3]).unwrap() == nl.size_of(np[3]).unwrap(), "tuple keeps size");
+    debug.assert(ol.size_of(op[4]).unwrap() == nl.size_of(np[4]).unwrap(), "array keeps size");
 }
 
 test fn split_mixed_needs_avx2_and_baseline_on_v2() {
