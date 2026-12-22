@@ -24,11 +24,14 @@
 // calls); indices below the class's saved count are saved. A value crosses a clobbering
 // instruction that lies where it is live: in the defining block after the definition, or in a
 // block where it is live-in, with the value read after the instruction or live out of the block.
-// A value is clobbered when it crosses one or is an operand of one (which may clobber before it
-// reads). Only an unclobbered value takes a scratch register as such: a call in a block the value
-// is dead in (an error return, a trap) costs it nothing. A clobbered value takes a saved register;
-// failing that, when it is no operand of a clobbering instruction and its crossings (each counted
-// with its block's frequency) weigh at most half its weight, a scratch register proper
+// A value is clobbered when it crosses one or is an operand of one that may clobber before it
+// reads (every clobbering instruction, unless the back end names it as one that reads all its
+// operands first: a call that moves its arguments into place before it calls, `assign_reads`).
+// So a value whose last read is an argument of such a call needs no saved register. Only an
+// unclobbered value takes a scratch register as such: a call in a block the value is dead in (an
+// error return, a trap) costs it nothing. A clobbered value takes a saved register; failing that,
+// when it is no operand of a clobbering instruction and its crossings (each counted with its
+// block's frequency) weigh at most half its weight, a scratch register proper
 // (not a float register that keeps floats but not vectors), which the back end stores before each
 // crossing and loads after (`Assignment.saves_at`). A value tied by an edge to one that has a
 // register (a param and each argument a branch passes it, either way) takes the lowest such
@@ -161,7 +164,17 @@ fn blk_end(bd: &blocks.Body, m: &model.Module, b: u32) -> usize {
 //   that class, CLASS_NONE for the rest.
 // - `clobbers`: per instruction, whether it destroys the scratch registers (a call); an
 //   instruction past the column counts as one that does.
+// Every clobbering instruction may destroy them before it reads its operands.
 pub fn assign(m: &model.Module, f: usize, order: &[u32], class: &[u8], clobbers: &[bool], pools: Pools) -> Assignment {
+    return assign_reads(m, f, order, class, clobbers, &clobbers[0..0], pools);
+}
+
+// `assign`, where `reads_first[i]` says that clobbering instruction i reads all its operands
+// before it destroys a scratch register; an instruction past the column may destroy one first.
+// A value it reads holds its register up to the instruction, as any value whose last read is
+// before a clobber. A value live across a clobbering instruction that is also its operand keeps
+// the stricter rule for stores around crossings: no scratch register with saves.
+pub fn assign_reads(m: &model.Module, f: usize, order: &[u32], class: &[u8], clobbers: &[bool], reads_first: &[bool], pools: Pools) -> Assignment {
     let bd = blocks.body(m, f);
     let nb = bd.nb;
     let nv = bd.nv;
@@ -240,15 +253,19 @@ pub fn assign(m: &model.Module, f: usize, order: &[u32], class: &[u8], clobbers:
     let mut last = col.filled(nv, NONE);
     let mut used = col.filled(nv, false);
     let mut def_last = col.filled(nv, NONE);
-    // read by a clobbering instruction, which may clobber before it reads
+    // read by a clobbering instruction; `early_clob`: by one that may clobber before it reads
     let mut operand = col.filled(nv, false);
+    let mut early_clob = col.filled(nv, false);
     for j in 0..use_v.len() {
         let v = use_v.as_slice()[j] as usize;
         let bi = use_b.as_slice()[j];
         if v < nv && def_block.as_slice()[v] != NONE {
             used.as_mut_slice()[v] = true;
             let ui = use_i.as_slice()[j] as usize;
-            if ui < blk_end(&bd, m, bi) && (ui >= clobbers.len() || clobbers[ui]) { operand.as_mut_slice()[v] = true; }
+            if ui < blk_end(&bd, m, bi) && (ui >= clobbers.len() || clobbers[ui]) {
+                operand.as_mut_slice()[v] = true;
+                if ui >= reads_first.len() || !reads_first[ui] { early_clob.as_mut_slice()[v] = true; }
+            }
             let n = weight.as_slice()[v] +| block_weight(freq, bi);
             weight.as_mut_slice()[v] = n;
             if def_block.as_slice()[v] == bi {
@@ -368,7 +385,7 @@ pub fn assign(m: &model.Module, f: usize, order: &[u32], class: &[u8], clobbers:
             let read = if ustamp.as_slice()[x] == vv then uat.as_slice()[x] else NONE;
             cost = cost +| across(&g, x, blk_lo.as_slice()[x], blk_hi.as_slice()[x], read, next_clob.as_slice(), stamp.as_slice(), vv, block_weight(freq, x as% u32), &mut sink);
         }
-        let clob = cost > 0 || operand.as_slice()[v];
+        let clob = cost > 0 || early_clob.as_slice()[v];
         // a scratch register costs a store and a load per crossing, a value in memory a load per read
         let savable = !operand.as_slice()[v] && cost <= weight.as_slice()[v] / 2;
         if clob && savable {

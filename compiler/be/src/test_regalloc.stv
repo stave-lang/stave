@@ -78,3 +78,58 @@ test fn edge_tied_values_share_a_register() {
     let again = regalloc.assign(&ld.m, 0, ord.as_slice(), cls.as_slice(), clob.as_slice(), pools);
     debug.assert(again.reg.as_slice().eq(r), "assignment is deterministic");
 }
+
+// A column of n instructions, set at instruction `at` only.
+fn only(n: usize, at: usize) -> vec.Vec<bool> {
+    let mut v = col.filled(n, false);
+    v.as_mut_slice()[at] = true;
+    return v;
+}
+
+test fn callee_saved_registers_go_to_values_a_call_crosses() {
+    // f: %1 is read before the call, %2 after it, %3 only by it. h: %1 is read by the call and
+    // after it. fl: the float %1 is read only by the call.
+    let ld = load_ir("type t2 float 64\nfn @0 t.g(t0) -> t0 {\nb0(%0: t0):\n  ret %0\n}\nfn @1 t.f(t0) -> t0 {\nb0(%0: t0):\n  %1 = add.wrap t0 %0 1\n  %2 = add.wrap t0 %0 2\n  %3 = add.wrap t0 %0 3\n  br b1()\nb1():\n  %4 = add.wrap t0 %1 %1\n  %5 = call t0 @0 %3\n  %6 = add.wrap t0 %5 %2\n  %7 = add.wrap t0 %6 %4\n  ret %7\n}\nfn @2 t.h(t0) -> t0 {\nb0(%0: t0):\n  %1 = add.wrap t0 %0 1\n  br b1()\nb1():\n  %2 = call t0 @0 %1\n  %3 = add.wrap t0 %2 %1\n  ret %3\n}\nfn @3 t.k(t2) -> t0 {\nb0(%0: t2):\n  %1 = cast.sat t0 %0\n  ret %1\n}\nfn @4 t.fl(t2) -> t0 {\nb0(%0: t2):\n  %1 = add t2 %0 %0\n  br b1()\nb1():\n  %2 = call t0 @3 %1\n  ret %2\n}\n");
+    let m = &ld.m;
+    // 5 saved and 2 scratch ints (indices 5 and 6), 8 scratch floats
+    let pools = regalloc.Pools.{ int_saved: 5, int_scratch: 2, float_saved: 0, float_scratch: 8, vec_saved: 0 };
+    let ord = blocks.order(m, 1);
+    let cls = col.filled(8, regalloc.CLASS_INT);
+    let clob = only(7, 4);
+    let base = regalloc.assign(m, 1, ord.as_slice(), cls.as_slice(), clob.as_slice(), pools);
+    let r = base.reg.as_slice();
+    debug.assert(r[1] == 5, "a value dying before the call takes a scratch register");
+    debug.assert(r[2] == 0, "a value the call crosses takes a saved register");
+    debug.assert(r[3] == 1 && base.int_used == 0x23, "an operand of a call that may clobber first takes a saved register");
+    let reads = regalloc.assign_reads(m, 1, ord.as_slice(), cls.as_slice(), clob.as_slice(), clob.as_slice(), pools);
+    let s = reads.reg.as_slice();
+    debug.assert(s[1] == 5 && s[2] == 0, "the call's reading order moves neither the early nor the crossing value");
+    debug.assert(s[3] == 6 && reads.int_used == 0x61, "an argument of a call that reads it first takes a scratch register: one saved register");
+    let none = col.filled(7, false);
+    let other = regalloc.assign_reads(m, 1, ord.as_slice(), cls.as_slice(), clob.as_slice(), none.as_slice(), pools);
+    debug.assert(other.reg.as_slice().eq(r), "an instruction not named in the column may clobber first");
+    let again = regalloc.assign_reads(m, 1, ord.as_slice(), cls.as_slice(), clob.as_slice(), clob.as_slice(), pools);
+    debug.assert(again.reg.as_slice().eq(s) && again.int_used == reads.int_used, "deterministic");
+
+    // h: the operand the call crosses keeps a saved register; with none, no scratch register
+    // stored around the call
+    let ord2 = blocks.order(m, 2);
+    let cls2 = col.filled(4, regalloc.CLASS_INT);
+    let clob2 = only(3, 1);
+    let h = regalloc.assign_reads(m, 2, ord2.as_slice(), cls2.as_slice(), clob2.as_slice(), clob2.as_slice(), pools);
+    debug.assert(h.reg.as_slice()[1] == 0 && h.saves_at.len() == 0, "a call operand read after the call takes a saved register");
+    let bare = regalloc.Pools.{ int_saved: 0, int_scratch: 2, float_saved: 0, float_scratch: 8, vec_saved: 0 };
+    let hb = regalloc.assign_reads(m, 2, ord2.as_slice(), cls2.as_slice(), clob2.as_slice(), clob2.as_slice(), bare);
+    debug.assert(hb.reg.as_slice()[1] == regalloc.NO_REG && hb.saves_at.len() == 0, "no scratch register stored around a call that reads the value");
+
+    // fl: no float register survives a call; the argument gets one only when the call reads it first
+    let ord4 = blocks.order(m, 4);
+    let mut cls4 = col.filled(3, regalloc.CLASS_INT);
+    cls4.as_mut_slice()[0] = regalloc.CLASS_FLOAT;
+    cls4.as_mut_slice()[1] = regalloc.CLASS_FLOAT;
+    let clob4 = only(2, 1);
+    let fs = regalloc.assign(m, 4, ord4.as_slice(), cls4.as_slice(), clob4.as_slice(), pools);
+    debug.assert(fs.reg.as_slice()[1] == regalloc.NO_REG && fs.float_used == 0, "a float operand of a call that may clobber first stays in memory");
+    let fr = regalloc.assign_reads(m, 4, ord4.as_slice(), cls4.as_slice(), clob4.as_slice(), clob4.as_slice(), pools);
+    debug.assert(fr.reg.as_slice()[1] == 0 && fr.float_used == 1 && fr.saves_at.len() == 0, "a float argument of a call that reads it first takes a scratch register");
+}
