@@ -653,8 +653,9 @@ impl Cx {
                 let pn = self.u_op(m, ol)?;
                 stated.push(pn.n, node_val(v), w_sub_raw(c, pn.k));
             } else if sk == witness.SRC_BITS {
-                let (utop, top) = self.top_of(m, v);
-                if !utop { return Result.Err(witness.RJ_OPERAND); }
+                let (ok_t, sgn, bits) = self.int_ty_of(m, v);
+                if !ok_t || sgn { return Result.Err(witness.RJ_OPERAND); }
+                let (_, top) = int_range(false, bits);
                 if oh - ol != 2 || (op != ops.IR_T_KW_AND && op != ops.IR_T_KW_REM && op != ops.IR_T_KW_SHR) { return Result.Err(witness.RJ_SOURCE); }
                 let px = self.typed_op(m, ol, top)?;
                 stated.push(node_val(v), px.n, px.k);
@@ -662,6 +663,11 @@ impl Cx {
                     let py = self.typed_op(m, ol + 1, top)?;
                     if op == ops.IR_T_KW_REM && py.n.k == witness.ND_ZERO && w_lt(py.k, WONE) { return Result.Err(witness.RJ_SOURCE); }
                     stated.push(node_val(v), py.n, if op == ops.IR_T_KW_AND then py.k else w_add_raw(py.k, WNEG1));
+                } else {
+                    let (is_cy, cy) = self.konst(m, self.clo, self.nc, ol + 1);
+                    if is_cy && cy.hi == 0 && cy.lo < (bits as u64) && top.hi == 0 {
+                        stated.push(node_val(v), NZERO, W128.{ hi: 0, lo: top.lo >> cy.lo });
+                    }
                 }
             } else if sk == witness.SRC_CAST {
                 let (is_x, x) = if oh - ol == 1 && (op == ops.IR_T_KW_CAST || op == ops.IR_T_CAST_DOT_WRAP || op == ops.IR_T_CAST_DOT_SAT) then self.opnd_val(m, ol) else (false, 0);

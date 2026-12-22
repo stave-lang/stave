@@ -1,0 +1,27 @@
+//~ EXIT 0
+fn lut_u8(tbl: &[u32; 16], b: u8) -> u32 without(trap) {
+    return tbl[(b >> 4) as usize];
+}
+
+fn lut_u16(tbl: &[u32; 16], x: u16) -> u32 without(trap) {
+    return tbl[(x >> 12) as usize];
+}
+
+fn lut_u32(tbl: &[u32; 256], x: u32) -> u32 without(trap) {
+    return tbl[(x >> 24) as usize];
+}
+
+fn lut_u64(tbl: &[u32; 512], x: u64) -> u32 without(trap) {
+    return tbl[(x >> 55) as usize];
+}
+
+fn main() -> i32 {
+    let mut t16: [u32; 16] = [0; 16];
+    t16[15] = 11;
+    let mut t256: [u32; 256] = [0; 256];
+    t256[255] = 22;
+    let mut t512: [u32; 512] = [0; 512];
+    t512[511] = 33;
+    let s = lut_u8(&t16, 0xf5u8) + lut_u16(&t16, 0xf123u16) + lut_u32(&t256, 0xff00_1234u32) + lut_u64(&t512, 0xffff_ffff_ffff_ffffu64);
+    return if s == 77 then 0 else 1;
+}

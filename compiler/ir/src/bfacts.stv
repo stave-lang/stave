@@ -387,6 +387,9 @@ pub fn build(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, cl: &witne
         let vs = bfacts_fold.side_val(bfacts_fold.opnd_val(v));
         if op == ops.IR_T_KW_SHR {
             add_le(m, bm, &mut fg, bk, d, witness.SRC_BITS, d, 0, vs, bfacts_fold.side_val(x), arith.I128_ZERO, NONE);
+            if is_cy && cy.hi == 0 && cy.lo > 0 && cy.lo < (bits as u64) && top.hi == 0 {
+                add_le(m, bm, &mut fg, bk, d, witness.SRC_BITS, d, 0, vs, bfacts_fold.side_zero(), arith.i128_from_u64(top.lo >> cy.lo), NONE);
+            }
         } else if ty_ok && (op == ops.IR_T_KW_AND || !(is_cy && arith.i128_eq(cy, arith.I128_ZERO))) {
             add_le(m, bm, &mut fg, bk, d, witness.SRC_BITS, d, 0, vs, bfacts_fold.side_val(x), arith.I128_ZERO, NONE);
             let w2 = if op == ops.IR_T_KW_AND then arith.I128_ZERO else arith.i128_from_i64(-1);
