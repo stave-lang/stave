@@ -475,7 +475,7 @@ if [ "$r1" != 1 ] || [ -s "$OUT/cmp/run-target-v4-json/out1" ] || ! grep -q '^{"
   echo "stage1-run-test-gate: run-target-v4-json: not E1001 on stderr with exit 1"
   fail=1
 fi
-if [ "$rc_human" != 1 ] || [ -s "$OUT/cmp/run-target-v4/out1" ] || ! grep -q '^error\[E1001\]: target `x86_64-linux-v4` cannot run on this host' "$OUT/cmp/run-target-v4/err1"; then
+if [ "$rc_human" != 1 ] || [ -s "$OUT/cmp/run-target-v4/out1" ] || ! grep -q '^error\[E1001\]: target `x86_64-linux-v4` cannot run on this host; nothing was built$' "$OUT/cmp/run-target-v4/err1"; then
   echo "stage1-run-test-gate: run-target-v4: not E1001 on stderr with exit 1"
   fail=1
 fi

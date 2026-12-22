@@ -2342,12 +2342,16 @@ fix = { description = "rename `{name}` in `{trait}`, or call it qualified: `{tna
 code = "E1001"
 severity = "error"
 area = "driver"
-rule = "target not runnable on this host (binary built, tests reported as not run, never as passed); reported by `stave test` and `stave run`; no location"
+rule = "target not runnable on this host; reported by `stave test`, which builds the binary and reports its tests as not run, never as passed, and by `stave run` (case `run`), before anything is built; no location"
 located = false
 holes = { target = "text-literal" }
 choices = { target = ["x86_64-linux", "x86_64-linux-v2", "x86_64-linux-v3", "x86_64-linux-v4", "aarch64-linux", "aarch64-linux+sve", "aarch64-linux+sve2", "gpu-sm86"] }
 message = "target `{target}` cannot run on this host; the binary was built but not run"
 fix = { description = "run on a `{target}` host, or pass `--runner CMD` (e.g. `--runner \"qemu-aarch64 -cpu max\"`)" }
+
+[diag.cases.run]
+message = "target `{target}` cannot run on this host; nothing was built"
+fix = { description = "run on a `{target}` host, or pass a `--target` this host can run" }
 
 [[diag]]
 code = "E1002"
