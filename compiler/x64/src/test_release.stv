@@ -1738,6 +1738,10 @@ test fn a_call_argument_from_an_earlier_block_takes_a_call_clobbered_register() 
         "}",
     ];
     let ld = load_rel("x86_64-linux-v2", "release opt", &lines);
+    // the columns the release plan gate allocates with: the call clobbers and reads first
+    let cx = roles.ctx(&ld.m, true, features.baseline(ld.m.target));
+    let (_, clob, reads) = func.plan_inputs(&ld.m, &cx, 1);
+    debug.assert(clob.as_slice().eq(&[false, false, true]) && reads.as_slice().eq(&[false, false, true]), "only the call clobbers, and it reads its arguments first");
     let a = compile_rel(&ld.m, true, 1);
     let b = compile_rel(&ld.m, true, 2);
     let mut save = asm.Asm.new();

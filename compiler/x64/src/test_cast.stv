@@ -482,10 +482,12 @@ test fn intrinsics_bytes_relocs_and_release_stack() {
     debug.assert(c5.code.relocs.len() == 1, "only copy_bytes reloc when cpu.init absent");
     // the release plan: only the intrinsics that are calls clobber the scratch registers
     let cxr = roles.ctx(&ld.m, true, features.baseline(ld.m.target));
-    let (_, k5) = func.plan_inputs(&ld.m, &cxr, 5);
+    let (_, k5, r5) = func.plan_inputs(&ld.m, &cxr, 5);
     debug.assert(k5.len() >= 9 && (&k5.as_slice()[0..9]).eq(&[false, false, false, false, true, false, true, true, true]), "atomics and thread_block are no calls; xgetbv, cpuid, cpu_init, copy_bytes are");
-    let (_, k7) = func.plan_inputs(&ld.m, &cxr, 7);
+    let (_, k7, r7) = func.plan_inputs(&ld.m, &cxr, 7);
     debug.assert(k7.len() >= 8 && (&k7.as_slice()[0..8]).eq(&[true, false, false, false, false, false, false, false]), "thread_clone is a call; the address intrinsics are not");
+    debug.assert(r5.len() == k5.len() && (&r5.as_slice()[0..9]).eq(&[false, false, false, false, false, false, false, false, false]), "an intrinsic that is a call may clobber before it reads its operands");
+    debug.assert(r7.len() == k7.len() && (&r7.as_slice()[0..8]).eq(&[false, false, false, false, false, false, false, false]), "thread_clone may clobber before it reads its operands");
 
     let c6 = compile_ok(&ld, 6, false);
     // call_on_stack enters with `push rbx; mov rbx, rsp; mov rsp, rax` and exits with `mov rsp, rbx; pop rbx`.

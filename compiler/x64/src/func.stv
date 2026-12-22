@@ -186,9 +186,10 @@ pub fn compile(m: &model.Module, cx: &cg.Ctx, f: u32) -> Result<Compiled, cg.Fau
     }
 }
 
-// Per value its register class (`CLASS_PRED` for AVX-512 masks) and per instruction whether
-// it clobbers the scratch registers.
-pub fn plan_inputs(m: &model.Module, cx: &cg.Ctx, f: u32) -> (vec.Vec<u8>, vec.Vec<bool>) {
+// Per value its register class (`CLASS_PRED` for AVX-512 masks), per instruction whether it
+// clobbers the scratch registers and whether it reads its operands first: the columns release
+// ownership allocates with.
+pub fn plan_inputs(m: &model.Module, cx: &cg.Ctx, f: u32) -> (vec.Vec<u8>, vec.Vec<bool>, vec.Vec<bool>) {
     let mut g = cg.Cg.new(m, cx, f);
     match g.find_dispatch() {
         Result.Ok(_) => {}
@@ -197,12 +198,20 @@ pub fn plan_inputs(m: &model.Module, cx: &cg.Ctx, f: u32) -> (vec.Vec<u8>, vec.V
     return reg_classes(&g, cx.cls_of(g.fx));
 }
 
-// Per value its register class and per instruction whether it clobbers the scratch registers.
-fn reg_classes(g: &cg.Cg, cls: &[Option<abi.VCls>]) -> (vec.Vec<u8>, vec.Vec<bool>) {
+// Per value its register class; per instruction whether it clobbers the scratch registers, and
+// whether it clobbers only after it has read every operand that has a register class
+// (`regalloc.assign_reads`). In release a `call` or `call.ind` reads its stack arguments, then its
+// register arguments in one parallel move, and only then writes the registers it passes in
+// (`call`), so an argument may sit in a call-clobbered register. What it reads after that move,
+// an aggregate passed in registers and a fn value's code pointer and environment word, comes
+// from the value's home: a call with an aggregate operand in a register class may clobber first.
+// Intrinsics and the software fma may clobber first.
+fn reg_classes(g: &cg.Cg, cls: &[Option<abi.VCls>]) -> (vec.Vec<u8>, vec.Vec<bool>, vec.Vec<bool>) {
     let m = g.m;
     let bd = blocks.body(m, g.f as usize);
     let nv = bd.nv;
     let mut class = col.filled(nv, regalloc.CLASS_NONE);
+    let mut agg = col.filled(nv, false);
     for v in 0..nv {
         let t = m.val_ty.as_slice()[(g.val_lo as usize) + v] as usize;
         if t >= cls.len() { continue; }
@@ -215,11 +224,16 @@ fn reg_classes(g: &cg.Cg, cls: &[Option<abi.VCls>]) -> (vec.Vec<u8>, vec.Vec<boo
                     abi.VCls.K.{ n: _, w: _ } => CLASS_PRED,
                     abi.VCls.M.{ size: _, al: _ } => regalloc.CLASS_NONE,
                 };
+                match c {
+                    abi.VCls.M.{ size: _, al: _ } => { agg.as_mut_slice()[v] = true; }
+                    _ => {}
+                }
             }
             Option.None => {}
         }
     }
     let mut clobbers = col.filled(bd.ni, false);
+    let mut reads = col.filled(bd.ni, false);
     // Frame addresses (a `slot` and constant offsets into one) are rematerialized, not held.
     let mut frame_addr = col.filled(nv, false);
     for b in 0..bd.nb {
@@ -230,7 +244,10 @@ fn reg_classes(g: &cg.Cg, cls: &[Option<abi.VCls>]) -> (vec.Vec<u8>, vec.Vec<boo
             let op = g.op(iu);
             let res = g.ins_res(iu);
             if g.clobbering(iu) {
-                if idx < clobbers.len() { clobbers.as_mut_slice()[idx] = true; }
+                if idx < clobbers.len() {
+                    clobbers.as_mut_slice()[idx] = true;
+                    if op == tk.IR_T_KW_CALL || op == tk.IR_T_CALL_DOT_IND { reads.as_mut_slice()[idx] = true; }
+                }
             } else if op == tk.IR_T_KW_SLOT {
                 if res != cg.NONE && (res as usize) < nv { frame_addr.as_mut_slice()[res as usize] = true; }
             } else if op == tk.IR_T_ADDR_DOT_FIELD || op == tk.IR_T_ADDR_DOT_ENUM_FIELD || op == tk.IR_T_ADDR_DOT_ELEM {
@@ -255,25 +272,21 @@ fn reg_classes(g: &cg.Cg, cls: &[Option<abi.VCls>]) -> (vec.Vec<u8>, vec.Vec<boo
         let p = m.blk_val_lo.as_slice()[(g.blk_lo as usize) + b] as usize;
         if p < nv { class.as_mut_slice()[p] = regalloc.CLASS_NONE; }
     }
-    return (class, clobbers);
-}
-
-// Per instruction, whether it clobbers only after it has read all its operands: in release a
-// `call` or `call.ind` reads its stack arguments, then its register arguments in one parallel
-// move, and only then calls (`call`), so an argument may sit in a call-clobbered register.
-// Intrinsics and the software fma keep the rule that a clobber may come first.
-fn reads_first(g: &cg.Cg) -> vec.Vec<bool> {
-    let m = g.m;
-    let bd = blocks.body(m, g.f as usize);
-    let mut out = col.filled(bd.ni, false);
     for b in 0..bd.nb {
         let (il, ih) = bd.insts(m, b);
         for row in il..ih {
-            let op = g.op(row as% u32);
-            if op == tk.IR_T_KW_CALL || op == tk.IR_T_CALL_DOT_IND { out.as_mut_slice()[row - bd.ilo] = true; }
+            let idx = row - bd.ilo;
+            if idx >= reads.len() || !reads.as_slice()[idx] { continue; }
+            let a = g.args(row as% u32);
+            for k in 0..a.n {
+                let p = g.opnd(a.lo + k);
+                if p.kind != model.O_VALUE || (p.id as usize) >= nv { continue; }
+                let v = p.id as usize;
+                if agg.as_slice()[v] && class.as_slice()[v] != regalloc.CLASS_NONE { reads.as_mut_slice()[idx] = false; }
+            }
         }
     }
-    return out;
+    return (class, clobbers, reads);
 }
 
 fn ownership(m: &model.Module, fi: usize, order: &[u32], class: &[u8], clobbers: &[bool], reads: &[bool]) -> Owned {
@@ -452,8 +465,7 @@ fn compile_with(m: &model.Module, cx: &cg.Ctx, f: u32, release: bool) -> Result<
     g.rel = release;
     if release {
         g.find_dispatch()?;
-        let (class, clobbers) = reg_classes(&g, cls);
-        let reads = reads_first(&g);
+        let (class, clobbers, reads) = reg_classes(&g, cls);
         let mut in_reg = col.filled(nv, false);
         for v in 0..nv {
             if class.as_slice()[v] != regalloc.CLASS_NONE { in_reg.as_mut_slice()[v] = true; }
