@@ -1664,8 +1664,10 @@ test fn reserved_word_e0004_case() {
     debug.assert(r1.code == fmt_cmd.EXIT_USER && test_kit.has(e1, "\"code\":\"E0004\"") && test_kit.has(e1, "\"case\":\"reserved\"") && test_kit.has(e1, "`tail` is a reserved word; it cannot be used as a name") && test_kit.has(e1, "\"help\":\"expected one of: "), "tail triggers E0004 reserved with help");
     let r2 = run_cli("app", false, "", "", "fn f() {\n    let x = 1 2;\n}\n", &cli);
     debug.assert(r2.code == fmt_cmd.EXIT_USER && test_kit.has(r2.err.as_slice(), "\"code\":\"E0004\"") && test_kit.has(r2.err.as_slice(), "\"case\":\"\""), "non-keyword stays base E0004");
-    let r3 = run_cli("app", false, "", "", "fn\nstruct S {}\n", &cli);
-    debug.assert(r3.code == fmt_cmd.EXIT_USER && test_kit.has(r3.err.as_slice(), "\"code\":\"E0004\"") && test_kit.has(r3.err.as_slice(), "\"case\":\"\""), "truncated item before keyword stays base E0004");
+    let r3 = run_cli("app", false, "", "", "fn\n", &cli);
+    debug.assert(r3.code == fmt_cmd.EXIT_USER && test_kit.has(r3.err.as_slice(), "\"code\":\"E0004\"") && test_kit.has(r3.err.as_slice(), "\"case\":\"\""), "truncated item at EOF stays base E0004");
+    let r3b = run_cli("app", false, "", "", "fn\nstruct S {}\n", &cli);
+    debug.assert(r3b.code == fmt_cmd.EXIT_USER && test_kit.has(r3b.err.as_slice(), "\"code\":\"E0004\"") && test_kit.has(r3b.err.as_slice(), "\"case\":\"reserved\"") && test_kit.has(r3b.err.as_slice(), "`struct` is a reserved word; it cannot be used as a name"), "unsplit item before struct triggers E0004 reserved");
     let r4 = run_cli("app", false, "", "", "fn f() {\n    if let x = 1 {}\n}\n", &cli);
     debug.assert(r4.code == fmt_cmd.EXIT_USER && test_kit.has(r4.err.as_slice(), "\"code\":\"E0019\""), "rule 5 precedes rule 14");
     let r5 = run_cli("app", false, "", "", "fn f(mut x: i32) {}\n", &cli);
