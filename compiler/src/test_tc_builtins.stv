@@ -12,7 +12,7 @@ const NONE: u32 = idx.NONE;
 // The decl of `Option` the tests give the table.
 const OPT: u32 = 7;
 
-const ALL: &str = "len sqrt abs floor ceil round trunc scan_add copysign min_num max_num min_x86 max_x86 fma min max popcount clz scan_add_wrap andnot div_lanes mul_hi lookup abs_wrap reduce_add reduce_add_wrap reduce_min reduce_max reduce_and reduce_or reduce_add_ordered split widen_lo widen_hi narrow_wrap narrow_sat compress expand store store_masked scatter ctz mul_wide store_stream to_bits read write write_stream prefetch_read_l1 prefetch_read_l2 prefetch_read_l3 prefetch_read_nta prefetch_write_l1 prefetch_write_l2 prefetch_write_l3 prefetch_write_nta splat load load_masked gather join first_n all none select checked_add load_aligned store_aligned permute div_const clamp is_nan is_finite rotl rotr bswap reverse_bits checked_mul div_ceil";
+const ALL: &str = "len sqrt abs floor ceil round trunc scan_add copysign min_num max_num min_x86 max_x86 fma min max popcount clz scan_add_wrap andnot div_lanes mul_hi lookup abs_wrap reduce_add reduce_add_wrap reduce_min reduce_max reduce_and reduce_or reduce_add_ordered split widen_lo widen_hi narrow_wrap narrow_sat compress expand store store_masked scatter ctz mul_wide store_stream to_bits read write write_stream prefetch_read_l1 prefetch_read_l2 prefetch_read_l3 prefetch_read_nta prefetch_write_l1 prefetch_write_l2 prefetch_write_l3 prefetch_write_nta splat load load_masked gather join first_n all none select checked_add load_aligned store_aligned permute div_const clamp is_nan is_finite rotl rotr bswap reverse_bits checked_mul div_ceil mul_wide_lo mul_wide_hi add_pairs dot_pairs_wrap";
 
 // The strings of a program that uses every name of ALL once.
 fn strings() -> intern.Table {
@@ -391,4 +391,48 @@ test fn scalar_float_methods() {
         let (nv, _) = sig(&st, &mut tab, f32_, vec_only[i], &mut a);
         debug.assert(nv == UNK, "vector-only float methods stay rejected on scalar f32");
     }
+}
+
+test fn widening_pair_ops_sigs() {
+    let st = strings();
+    let mut tab = types.Table.new();
+    let mut a = [0u32; 4];
+    let i8_ = tab.int(true, types.W_8);
+    let u8_ = tab.int(false, types.W_8);
+    let i16_ = tab.int(true, types.W_16);
+    let u16_ = tab.int(false, types.W_16);
+    let i32_ = tab.int(true, types.W_32);
+    let u32_ = tab.int(false, types.W_32);
+    let i64_ = tab.int(true, types.W_64);
+    let u64_ = tab.int(false, types.W_64);
+    let f32_ = tab.key(types.TK_FLOAT, 1, 0);
+    let vi8x16 = tab.key(types.TK_VECTOR, i8_, 16);
+    let vi16x8 = tab.key(types.TK_VECTOR, i16_, 8);
+    let vu8x4 = tab.key(types.TK_VECTOR, u8_, 4);
+    let vu16x2 = tab.key(types.TK_VECTOR, u16_, 2);
+    let vu8x2 = tab.key(types.TK_VECTOR, u8_, 2);
+    let vu16x8 = tab.key(types.TK_VECTOR, u16_, 8);
+    let vi32x4 = tab.key(types.TK_VECTOR, i32_, 4);
+    let vu32x4 = tab.key(types.TK_VECTOR, u32_, 4);
+    let vi64x2 = tab.key(types.TK_VECTOR, i64_, 2);
+    let vu64x2 = tab.key(types.TK_VECTOR, u64_, 2);
+    let vf32x4 = tab.key(types.TK_VECTOR, f32_, 4);
+    let (n1, r1) = sig(&st, &mut tab, vi8x16, "mul_wide_lo", &mut a);
+    debug.assert(n1 == 1 && a[0] == vi8x16 && r1 == vi16x8, "i8x16 mul_wide_lo");
+    let (n2, r2) = sig(&st, &mut tab, vu8x4, "mul_wide_hi", &mut a);
+    debug.assert(n2 == 1 && a[0] == vu8x4 && r2 == vu16x2, "u8x4 mul_wide_hi");
+    let (n3, r3) = sig(&st, &mut tab, vu32x4, "add_pairs", &mut a);
+    debug.assert(n3 == 0 && r3 == vu64x2, "u32x4 add_pairs");
+    let (n4, r4) = sig(&st, &mut tab, vi16x8, "dot_pairs_wrap", &mut a);
+    debug.assert(n4 == 1 && a[0] == vi16x8 && r4 == vi32x4, "i16x8 dot_pairs_wrap");
+    let (n5, _) = sig(&st, &mut tab, vi64x2, "mul_wide_lo", &mut a);
+    debug.assert(n5 == UNK, "i64x2 has no mul_wide_lo");
+    let (n6, _) = sig(&st, &mut tab, vu8x2, "add_pairs", &mut a);
+    debug.assert(n6 == UNK, "u8x2 has no add_pairs");
+    let (n7, _) = sig(&st, &mut tab, vf32x4, "add_pairs", &mut a);
+    debug.assert(n7 == UNK, "f32x4 has no add_pairs");
+    let (n8, _) = sig(&st, &mut tab, vu16x8, "dot_pairs_wrap", &mut a);
+    debug.assert(n8 == UNK, "u16x8 has no dot_pairs_wrap");
+    let (n9, _) = sig(&st, &mut tab, vi32x4, "dot_pairs_wrap", &mut a);
+    debug.assert(n9 == UNK, "i32x4 has no dot_pairs_wrap");
 }
