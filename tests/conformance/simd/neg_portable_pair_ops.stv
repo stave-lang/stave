@@ -1,0 +1,18 @@
+//~ CHECK-ONLY
+fn bad(a: i64x2, b: f32x4, c: u8x2, d: u16x8, e: i8x16, f: i32x4, g: i16x8) {
+    let _ = a.mul_wide_lo(a); //~ ERROR E0208
+    let _ = a.mul_wide_hi(a); //~ ERROR E0208
+    let _ = a.add_pairs(); //~ ERROR E0208
+    let _ = b.add_pairs(); //~ ERROR E0208
+    let _ = b.mul_wide_lo(b); //~ ERROR E0208
+    let _ = c.mul_wide_lo(c); //~ ERROR E0208
+    let _ = c.add_pairs(); //~ ERROR E0208
+    let _ = d.dot_pairs_wrap(d); //~ ERROR E0208
+    let _ = e.dot_pairs_wrap(e); //~ ERROR E0208
+    let _ = f.dot_pairs_wrap(f); //~ ERROR E0208
+    let _ = g.mul_wide_lo(d); //~ ERROR E0201
+}
+
+fn main() -> i32 {
+    return 0;
+}
