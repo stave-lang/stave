@@ -4,7 +4,8 @@
 // commutative int ops computed in their dying operand, address and vector load folding, scalar VEX
 // selection, register-exhaustion fallbacks, branches threaded through a `bool` join, immediate
 // vector shifts, 32-bit wrapping ops, in-place vector accumulators, mask registers saved across
-// a call, and call arguments from earlier blocks in call-clobbered registers.
+// a call, call arguments from earlier blocks in call-clobbered registers, and calls with
+// aggregate operands reading first.
 import abi;
 import asm;
 import cg;
@@ -13,6 +14,7 @@ import inst;
 import k;
 import regs;
 import roles;
+import be.regalloc;
 import ir.bytes;
 import ir.features;
 import ir.load;
@@ -1753,4 +1755,35 @@ test fn a_call_argument_from_an_earlier_block_takes_a_call_clobbered_register() 
     let mut r8 = asm.Asm.new();
     r8.mov_rr(asm.Size.Q, asm.RDI, asm.R8);
     debug.assert(has_pat(a.code.code.as_slice(), r9.bytes()) || has_pat(a.code.code.as_slice(), r8.bytes()), "the call moves its argument from `r9` or `r8`");
+}
+
+test fn a_call_with_aggregate_operands_reads_first() {
+    // The pair is passed in two registers and the fn value is called through its code word and
+    // environment word: the call reads them after the parallel move, from their homes, so their
+    // values need no register class and both calls read first.
+    let lines = [
+        "type t0 int s 64",
+        "type t1 tuple t0 t0",
+        "type t2 fntype t0 -> t0",
+        "fn @0 rel.pair(t1, t0) -> t0 {",
+        "b0(%0: t1, %1: t0):",
+        "  ret %1",
+        "}",
+        "fn @1 rel.calls(t1, t2, t0) -> t0 {",
+        "b0(%0: t1, %1: t2, %2: t0):",
+        "  %3 = mul.wrap t0 %2 3",
+        "  %4 = call t0 @0 %0 %3",
+        "  %5 = call.ind t0 %1 %4",
+        "  ret %5",
+        "}",
+    ];
+    let ld = load_rel("x86_64-linux-v2", "release opt", &lines);
+    let cx = roles.ctx(&ld.m, true, features.baseline(ld.m.target));
+    let (class, clob, reads) = func.plan_inputs(&ld.m, &cx, 1);
+    let n = regalloc.CLASS_NONE;
+    let i = regalloc.CLASS_INT;
+    debug.assert(class.as_slice().eq(&[n, n, i, i, i, i]), "the pair and the fn value have no register class, the ints have one");
+    debug.assert(clob.as_slice().eq(&[false, true, true]) && reads.as_slice().eq(&[false, true, true]), "both calls clobber and read their operands first");
+    let c = compile_rel(&ld.m, true, 1);
+    debug.assert(c.code.code.len() > 0, "the fn compiles in release");
 }

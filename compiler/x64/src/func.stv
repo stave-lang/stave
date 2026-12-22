@@ -203,15 +203,14 @@ pub fn plan_inputs(m: &model.Module, cx: &cg.Ctx, f: u32) -> (vec.Vec<u8>, vec.V
 // (`regalloc.assign_reads`). In release a `call` or `call.ind` reads its stack arguments, then its
 // register arguments in one parallel move, and only then writes the registers it passes in
 // (`call`), so an argument may sit in a call-clobbered register. What it reads after that move,
-// an aggregate passed in registers and a fn value's code pointer and environment word, comes
-// from the value's home: a call with an aggregate operand in a register class may clobber first.
-// Intrinsics and the software fma may clobber first.
+// an aggregate passed in registers and a fn value's code pointer and environment word, is a
+// `VCls.M` value: it has no register class, so it is read from its home. Intrinsics and the
+// software fma may clobber first.
 fn reg_classes(g: &cg.Cg, cls: &[Option<abi.VCls>]) -> (vec.Vec<u8>, vec.Vec<bool>, vec.Vec<bool>) {
     let m = g.m;
     let bd = blocks.body(m, g.f as usize);
     let nv = bd.nv;
     let mut class = col.filled(nv, regalloc.CLASS_NONE);
-    let mut agg = col.filled(nv, false);
     for v in 0..nv {
         let t = m.val_ty.as_slice()[(g.val_lo as usize) + v] as usize;
         if t >= cls.len() { continue; }
@@ -224,10 +223,6 @@ fn reg_classes(g: &cg.Cg, cls: &[Option<abi.VCls>]) -> (vec.Vec<u8>, vec.Vec<boo
                     abi.VCls.K.{ n: _, w: _ } => CLASS_PRED,
                     abi.VCls.M.{ size: _, al: _ } => regalloc.CLASS_NONE,
                 };
-                match c {
-                    abi.VCls.M.{ size: _, al: _ } => { agg.as_mut_slice()[v] = true; }
-                    _ => {}
-                }
             }
             Option.None => {}
         }
@@ -271,20 +266,6 @@ fn reg_classes(g: &cg.Cg, cls: &[Option<abi.VCls>]) -> (vec.Vec<u8>, vec.Vec<boo
         if !g.dead[b] { continue; }
         let p = m.blk_val_lo.as_slice()[(g.blk_lo as usize) + b] as usize;
         if p < nv { class.as_mut_slice()[p] = regalloc.CLASS_NONE; }
-    }
-    for b in 0..bd.nb {
-        let (il, ih) = bd.insts(m, b);
-        for row in il..ih {
-            let idx = row - bd.ilo;
-            if idx >= reads.len() || !reads.as_slice()[idx] { continue; }
-            let a = g.args(row as% u32);
-            for k in 0..a.n {
-                let p = g.opnd(a.lo + k);
-                if p.kind != model.O_VALUE || (p.id as usize) >= nv { continue; }
-                let v = p.id as usize;
-                if agg.as_slice()[v] && class.as_slice()[v] != regalloc.CLASS_NONE { reads.as_mut_slice()[idx] = false; }
-            }
-        }
     }
     return (class, clobbers, reads);
 }
