@@ -562,13 +562,15 @@ fn push_fault_line(f: &cg.Fault, stage: &str, err: &mut vec.Vec<u8>) {
 pub struct Emit {
     pub codegen_ns: u64,
     pub link_ns: u64,
+    pub has_fallbacks: bool,
+    pub fallbacks: u64,
     pub rep: Option<stack.Report>,
     pub graph: Option<stack.Graph>,
 }
 
 impl Emit {
     pub fn new() -> Emit {
-        return Emit.{ codegen_ns: 0, link_ns: 0, rep: Option.None, graph: Option.None };
+        return Emit.{ codegen_ns: 0, link_ns: 0, has_fallbacks: false, fallbacks: 0, rep: Option.None, graph: Option.None };
     }
 }
 
@@ -824,9 +826,11 @@ pub fn emit_and_link_with(rm: &model.Module, gpu: &lw_gpu.GpuData, wasm_init: Op
         opts.emit_site_table = !release;
         opts.emit_names = !release || gpu_opts.names;
         let mut wasm_bytes = vec.Vec::<u8>.new();
-        match wasm_module.emit_with_opts(rm, opts, &mut wasm_bytes) {
-            Result.Ok(()) => {
+        match wasm_module.emit_with_opts_stats(rm, opts, &mut wasm_bytes) {
+            Result.Ok(fb) => {
                 out.codegen_ns = time.now_ns() - t_start;
+                out.has_fallbacks = true;
+                out.fallbacks = fb.pc_fallbacks as u64;
                 return Result.Ok(wasm_bytes);
             }
             Result.Err(why) => {

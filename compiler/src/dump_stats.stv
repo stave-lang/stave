@@ -103,11 +103,13 @@ pub struct Stats {
     ns: vec.Vec<u64>,
     items: vec.Vec<u64>,
     shown: vec.Vec<bool>,
+    has_fallbacks: vec.Vec<bool>,
+    fallbacks: vec.Vec<u64>,
 }
 
 impl Stats {
     pub fn new() -> Stats {
-        return Stats.{ stage: vec.Vec::<u8>.new(), ns: vec.Vec::<u64>.new(), items: vec.Vec::<u64>.new(), shown: vec.Vec::<bool>.new() };
+        return Stats.{ stage: vec.Vec::<u8>.new(), ns: vec.Vec::<u64>.new(), items: vec.Vec::<u64>.new(), shown: vec.Vec::<bool>.new(), has_fallbacks: vec.Vec::<bool>.new(), fallbacks: vec.Vec::<u64>.new() };
     }
 
     // Adds a line for `s` that only `--timings` prints.
@@ -115,6 +117,14 @@ impl Stats {
         self.add(s, ns, items);
         let k = self.shown.len() - 1;
         self.shown.as_mut_slice()[k] = false;
+    }
+
+    // Adds a `--timings` line for `s` carrying a fallback count.
+    pub fn add_timed_fallbacks(&mut self, s: usize, ns: u64, items: u64, fallbacks: u64) {
+        self.add_timed(s, ns, items);
+        let k = self.has_fallbacks.len() - 1;
+        self.has_fallbacks.as_mut_slice()[k] = true;
+        self.fallbacks.as_mut_slice()[k] = fallbacks;
     }
 
     // The item count of the last line for `s`, 0 without one.
@@ -133,6 +143,8 @@ impl Stats {
         self.ns.push(ns);
         self.items.push(items);
         self.shown.push(true);
+        self.has_fallbacks.push(false);
+        self.fallbacks.push(0);
     }
 
     // Adds a line for `s` that took the time since `*t`, and restarts the clock at `*t`.
@@ -189,6 +201,10 @@ impl Stats {
                 push_ms(&mut out, (self.ns.as_slice()[i] + 500) / 1000);
                 bytes.push_str(&mut out, ",\"items\":");
                 bytes.push_u64(&mut out, self.items.as_slice()[i]);
+                if self.has_fallbacks.as_slice()[i] {
+                    bytes.push_str(&mut out, ",\"fallbacks\":");
+                    bytes.push_u64(&mut out, self.fallbacks.as_slice()[i]);
+                }
                 out.push(125);
                 continue;
             }
@@ -208,6 +224,11 @@ impl Stats {
             pad_to(&mut out, &cell, 10);
             out.push(32);
             bytes.push_str(&mut out, stage_unit(st));
+            if self.has_fallbacks.as_slice()[i] {
+                bytes.push_str(&mut out, " (");
+                bytes.push_u64(&mut out, self.fallbacks.as_slice()[i]);
+                bytes.push_str(&mut out, " fallbacks)");
+            }
             out.push(10);
         }
         if json {

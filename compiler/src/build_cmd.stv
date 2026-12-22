@@ -1218,7 +1218,11 @@ fn lower_and_emit(
                 Result.Ok(eb) => {
                     *has_elf = true;
                     *elf_bytes = eb;
-                    stats.add_timed(dump_stats.S_CODEGEN, em.codegen_ns, module.fns() as u64);
+                    if em.has_fallbacks {
+                        stats.add_timed_fallbacks(dump_stats.S_CODEGEN, em.codegen_ns, module.fns() as u64, em.fallbacks);
+                    } else {
+                        stats.add_timed(dump_stats.S_CODEGEN, em.codegen_ns, module.fns() as u64);
+                    }
                     // a bare `.stave.gpu` image is linked by `build_root`, which times it
                     if !cli.gpu_image_only { stats.add_timed(dump_stats.S_LINK, em.link_ns, module.fns() as u64); }
                     if cli.summary { stack_summary(stack_out, &em, &module, &fn_nodes, cg, &*sg, ds, fl, md, nm, cli.root.as_str(), lx, set, toks, target_row); }
