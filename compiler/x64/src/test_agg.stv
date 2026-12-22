@@ -121,7 +121,7 @@ test fn aggregate_moves_of_an_avx_fn_without_wide_values_are_legacy_sse() {
             debug.assert(test_release.count_subslice(b, &MOVDQU_ST) == test_release.count_subslice(a, &MOVDQU_ST) && test_release.count_subslice(b, &MOVDQU_ST) > 0, "the -v2 stores");
             debug.assert(test_release.count_subslice(b, &MOVDQU_LD) == test_release.count_subslice(a, &MOVDQU_LD), "the -v2 loads");
             debug.assert(test_release.count_subslice(b, &PXOR15) == test_release.count_subslice(a, &PXOR15), "the -v2 zeroing");
-            for k in 0..4 {
+            for k in 0..4usize {
                 debug.assert(test_release.count_subslice(b, &vex[k]) == 0, "no VEX aggregate move");
             }
         }
