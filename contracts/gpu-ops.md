@@ -138,15 +138,16 @@ a ref or raw pointer conservatively escapes its address, and exceeding the resol
 and dead-store removal for that function). Strictly in the single-entry kernel module's inlining loop, the `V_INDIRECT`
 veto is overridden to `V_INLINE` so helpers and capturing closures containing `call.ind` are inlined (all other inlining
 guards and CPU inlining are unchanged); the loop iterates to convergence up to `MAX_INLINE_ROUNDS` (256) and
-`MAX_KERNEL_INS` (1048576), refusing with exit 2 (stage `typeck`) if the limit is hit before all device calls are
-resolved. On each round and once after the loop before the final base pass, dead-store removal runs on functions holding
+`MAX_KERNEL_INS` (1048576), refusing with exit 2 (stage `typeck`) if either limit is exceeded during inlining. On each round and once after the loop before the final base pass, dead-store removal runs on functions holding
 closure state (`fn.make`, `O_FUNC` stores or `make` operands, or slots whose type may hold a `fn`), dropping unused
 `fn.make`, `make`, constant `addr.field`, same-pointee casts, and unused ref/ptr loads from precise non-escaping local
 origins, forwarding ref/ptr loads from uniquely stored, non-escaping, dominating local slots or fields, dropping stores
 to never-loaded non-escaping local slots or fields, and splitting unique whole-slot `make` stores on
 slots whose whole value is never loaded or escaped into per-field `addr.field` + `store` instructions for only the
 loaded or escaped fields whenever at least one unreferenced field may hold a `fn`, so dead closure plumbing neither
-blocks forwarding nor reaches PTX emission. Only a rejection of the module as lowering wrote it or hitting the device
+blocks forwarding nor reaches PTX emission. Sub-place reads and escapes under a constant outermost slot field (nested
+fields, safe reference element indexing, or enum payloads) keep that outermost field live without marking the whole slot
+loaded; raw-pointer element offsets conservatively mark the whole slot. Only a rejection of the module as lowering wrote it or hitting the device
 inlining limit is a refusal, as for a CPU module (exit 2, stage `typeck`); a rejection by any later verify or an
 unresolved call after convergence is a compiler bug (exit 3).
 
