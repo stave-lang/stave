@@ -258,7 +258,24 @@ fn reg_classes(g: &cg.Cg, cls: &[Option<abi.VCls>]) -> (vec.Vec<u8>, vec.Vec<boo
     return (class, clobbers);
 }
 
-fn ownership(m: &model.Module, fi: usize, order: &[u32], class: &[u8], clobbers: &[bool]) -> Owned {
+// Per instruction, whether it clobbers only after it has read all its operands: in release a
+// `call` or `call.ind` stores the values it keeps and moves its arguments into place in one
+// parallel move before it calls (`call`), so an argument may sit in a call-clobbered register.
+fn reads_first(g: &cg.Cg) -> vec.Vec<bool> {
+    let m = g.m;
+    let bd = blocks.body(m, g.f as usize);
+    let mut out = col.filled(bd.ni, false);
+    for b in 0..bd.nb {
+        let (il, ih) = bd.insts(m, b);
+        for row in il..ih {
+            let op = g.op(row as% u32);
+            if op == tk.IR_T_KW_CALL || op == tk.IR_T_CALL_DOT_IND { out.as_mut_slice()[row - bd.ilo] = true; }
+        }
+    }
+    return out;
+}
+
+fn ownership(m: &model.Module, fi: usize, order: &[u32], class: &[u8], clobbers: &[bool], reads: &[bool]) -> Owned {
     let saved = regs.CALLEE_SAVED.len() as% u8;
     let pools = regalloc.Pools.{ int_saved: saved, int_scratch: regs.OWN_G_SCRATCH.len() as% u8, float_saved: 0, float_scratch: regs.OWN_X_COUNT, vec_saved: 0 };
     let mut pred = false;
@@ -276,7 +293,7 @@ fn ownership(m: &model.Module, fi: usize, order: &[u32], class: &[u8], clobbers:
         }
     }
     let cls_pass1 = if pred then plain.as_slice() else class;
-    let asg = regalloc.assign(m, fi, order, cls_pass1, clobbers, pools);
+    let asg = regalloc.assign_reads(m, fi, order, cls_pass1, clobbers, reads, pools);
     let regalloc.Assignment.{ reg: asg_reg, first: mut first, last: mut last, int_used: _, float_used: _, saves_at: mut saves_at, saves_v: mut saves_v, live_in: pool_in } = asg;
     let mut gown: u16 = 0;
     let mut xown: u16 = 0;
@@ -435,6 +452,7 @@ fn compile_with(m: &model.Module, cx: &cg.Ctx, f: u32, release: bool) -> Result<
     if release {
         g.find_dispatch()?;
         let (class, clobbers) = reg_classes(&g, cls);
+        let reads = reads_first(&g);
         let mut in_reg = col.filled(nv, false);
         for v in 0..nv {
             if class.as_slice()[v] != regalloc.CLASS_NONE { in_reg.as_mut_slice()[v] = true; }
@@ -442,7 +460,7 @@ fn compile_with(m: &model.Module, cx: &cg.Ctx, f: u32, release: bool) -> Result<
         // A rotated loop's test is emitted after the blocks that use its values: only values
         // with a register for their whole life can be read there before their definition.
         g.an.rpo = blocks.rotated_order(m, fi, in_reg.as_slice());
-        let o = ownership(m, fi, g.an.rpo.as_slice(), class.as_slice(), clobbers.as_slice());
+        let o = ownership(m, fi, g.an.rpo.as_slice(), class.as_slice(), clobbers.as_slice(), reads.as_slice());
         let mut early = early_uses(m, fi, g.an.rpo.as_slice(), g.an.def_block.as_slice());
         let mut ok = true;
         for v in 0..nv {
@@ -460,7 +478,7 @@ fn compile_with(m: &model.Module, cx: &cg.Ctx, f: u32, release: bool) -> Result<
         if !ok {
             g.an.rpo = blocks.order(m, fi);
             early = vec.Vec::<bool>.new();
-            fin = ownership(m, fi, g.an.rpo.as_slice(), class.as_slice(), clobbers.as_slice());
+            fin = ownership(m, fi, g.an.rpo.as_slice(), class.as_slice(), clobbers.as_slice(), reads.as_slice());
         }
         let Owned.{ reg: own_reg, gown: own_g, xown: own_x, kown: own_k, first: own_first, last: own_last, saves_at: own_saves_at, saves_v: own_saves_v, live_in: own_in } = fin;
         let mut own_out = col.filled(own_in.len(), 0u64);
