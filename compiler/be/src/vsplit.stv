@@ -185,7 +185,7 @@ fn find_dirty(m: &model.Module, sh: &[u32], base_vmax: u32) -> vec.Vec<bool> {
             let tu = t as% u32;
             let tag = m.types.tag_of(tu);
             let mut d = false;
-            if tag == types.TK_ARRAY || tag == types.TK_SLICE {
+            if tag == types.TK_ARRAY || tag == types.TK_SLICE || tag == types.TK_RANGE {
                 let el = m.types.a_of(tu) as usize;
                 if el < nt && dirty.as_slice()[el] { d = true; }
             } else if tag == types.TK_REF || tag == types.TK_PTR {
@@ -1828,17 +1828,23 @@ impl FnB {
         let dst_arr = mk_array(&mut lm.types, new_lane, if expand then n as u64 else (n + 1) as u64);
         let dst_slot = self.emit_slot(lm, dst_arr);
         if !expand {
+            let src_arr = mk_array(&mut lm.types, new_lane, n as u64);
+            let src_slot = self.emit_slot(lm, src_arr);
             for p in 0..k as usize {
+                self.emit_store_part_to_slot(lm, src_slot, new_lane, (p as u64) * (pn as u64), vparts.as_slice()[p], part_ty);
                 self.emit_store_part_to_slot(lm, dst_slot, new_lane, (p as u64) * (pn as u64), zero_part, part_ty);
             }
             for p in 0..k as usize {
                 let bits = self.emit_to_bits_u64(lm, mparts.as_slice()[p], pn);
                 for j in 0..pn {
                     let cond = self.emit_is_bit_set(lm, bits, j);
-                    let cj = self.const_int(lm, 0, j as u64);
+                    let ck = self.const_int(lm, 0, ((p as u64) * (pn as u64)) + (j as u64));
                     let eks = [model.O_VALUE, model.O_CONST];
-                    let eids = [vparts.as_slice()[p], cj];
-                    let val = self.emit(tk.IR_T_VEC_DOT_EXTRACT, new_lane, &eks, &eids);
+                    let sp_ids = [src_slot, ck];
+                    let sp = self.emit(tk.IR_T_ADDR_DOT_ELEM, p_el, &eks, &sp_ids);
+                    let lks = [model.O_VALUE];
+                    let lids = [sp];
+                    let val = self.emit(tk.IR_T_KW_LOAD, new_lane, &lks, &lids);
                     let n_val = self.emit_usize_const(lm, cn);
                     let sks = [model.O_VALUE, model.O_VALUE, model.O_VALUE];
                     let sids = [cond, pos, n_val];
@@ -2193,20 +2199,34 @@ impl FnB {
             self.emit_bounds_trap(ok);
             idx_vals.push(ivu);
         }
+        let v_arr = mk_array(&mut lm.types, new_vlane, n as u64);
+        let v_slot = self.emit_slot(lm, v_arr);
+        let vpart_ty = self.val_ty.as_slice()[vparts.as_slice()[0] as usize];
+        for p in 0..vk as usize {
+            self.emit_store_part_to_slot(lm, v_slot, new_vlane, (p as u64) * (vpn as u64), vparts.as_slice()[p], vpart_ty);
+        }
+        let p_vl = lm.types.mk_ptr(true, new_vlane);
         let p_el = lm.types.mk_ptr(true, nt_el);
         for j in 0..n {
-            let p = (j / vpn) as usize;
-            let sub = j % vpn;
-            let cs = self.const_int(lm, 0, sub as u64);
+            let cj = self.const_int(lm, 0, j as u64);
             let eks = [model.O_VALUE, model.O_CONST];
-            let eids = [vparts.as_slice()[p], cs];
-            let val = self.emit(tk.IR_T_VEC_DOT_EXTRACT, new_vlane, &eks, &eids);
+            let sp_ids = [v_slot, cj];
+            let sp = self.emit(tk.IR_T_ADDR_DOT_ELEM, p_vl, &eks, &sp_ids);
+            let lks = [model.O_VALUE];
+            let lids = [sp];
+            let val = self.emit(tk.IR_T_KW_LOAD, new_vlane, &lks, &lids);
             let aks = [model.O_VALUE, model.O_VALUE];
             let aids = [base_p, idx_vals.as_slice()[j as usize]];
             let dp = self.emit(tk.IR_T_ADDR_DOT_ELEM, p_el, &aks, &aids);
             let stids = [dp, val];
             let _ = self.emit(tk.IR_T_KW_STORE, NONE, &aks, &stids);
         }
+    }
+
+    fn fn_ty(&self, lm: &mut model.Module, orig: &model.Module, orig_t: u32, tm: &TyMap) -> u32 {
+        let (k, pt) = part_count_and_ty(lm, orig, orig_t, tm, self.fn_vmax);
+        if k == 1 { return pt; }
+        return tm.rep.as_slice()[orig_t as usize];
     }
 
     fn emit_split_ins(&mut self, lm: &mut model.Module, orig: &model.Module, tm: &mut TyMap, i: usize) {
@@ -2929,14 +2949,14 @@ impl FnB {
             let oid = orig.opnd_id.as_slice()[ol + k];
             if ok == model.O_TYPE {
                 ks.push(model.O_TYPE);
-                ids.push(tm.rep.as_slice()[oid as usize]);
+                ids.push(self.fn_ty(lm, orig, oid, tm));
             } else {
                 let (ak, aid) = self.opnd_pair(orig, ol + k);
                 ks.push(ak);
                 ids.push(aid);
             }
         }
-        let new_rt = if orig_rt == NONE then NONE else tm.rep.as_slice()[orig_rt as usize];
+        let new_rt = if orig_rt == NONE then NONE else self.fn_ty(lm, orig, orig_rt, tm);
         let res = if orig_rv == NONE then NONE else self.new_val(new_rt);
         self.emit_raw(op, intr, new_rt, res, ks.as_slice(), ids.as_slice());
         if orig_rv != NONE {

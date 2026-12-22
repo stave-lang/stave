@@ -1,6 +1,7 @@
 import layout;
 import vsplit;
 import ir.bytes;
+import ir.generated.ir_text_terminals as tk;
 import ir.load;
 import ir.print;
 import ir.read;
@@ -315,4 +316,142 @@ test fn split_mixed_needs_avx2_and_baseline_on_v2() {
     ];
     let (_, v2) = check_split(&lines, BASE_V2, true);
     debug.assert(!has_wide(&v2, 32), "v2 module with needs(avx2) has no >32B vector");
+}
+
+fn fn_has_array_vec_op(ld: &read.Loaded, f: usize, op: u16) -> bool {
+    let blo = ld.m.fn_blk_lo.as_slice()[f] as usize;
+    let bn = ld.m.fn_blk_n.as_slice()[f] as usize;
+    for b in blo..blo + bn {
+        let ilo = ld.m.blk_ins_lo.as_slice()[b] as usize;
+        let inn = ld.m.blk_ins_n.as_slice()[b] as usize;
+        for i in ilo..ilo + inn {
+            if ld.m.ins_op.as_slice()[i] == op && ld.m.types.tag_of(ld.m.ins_ty.as_slice()[i]) == types.TK_ARRAY {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn has_half_extract(ld: &read.Loaded) -> bool {
+    for i in 0..ld.m.ins_op.len() {
+        if ld.m.ins_op.as_slice()[i] != tk.IR_T_VEC_DOT_EXTRACT { continue; }
+        let ty = ld.m.ins_ty.as_slice()[i];
+        if (ty as usize) >= ld.m.types.len() { continue; }
+        if ld.m.types.tag_of(ty) == types.TK_FLOAT {
+            let f = ld.m.types.a_of(ty);
+            if f != 1 && f != 2 { return true; }
+        }
+    }
+    return false;
+}
+
+test fn split_mixed_needs_avx2_and_v4_native_ops() {
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" debug checked",
+        "type t0 int u 8",
+        "type t1 int u 16",
+        "type t2 int s 32",
+        "type t3 int u 32",
+        "type t4 float f32",
+        "type t5 vec t0 32",
+        "type t6 vec t1 16",
+        "type t7 vec t2 8",
+        "type t8 vec t3 8",
+        "type t9 vec t4 8",
+        "type t10 mask 8 32",
+        "type t11 mask 32 8",
+        "type t12 mask 16 16",
+        "type t13 vec t0 16",
+        "type t14 vec t4 4",
+        "type t15 slice t4",
+        "type t16 ref t15",
+        "type t17 int u size",
+        "type t18 bool",
+        "type t19 tuple t13 t13",
+        "type t20 vec t4 16",
+        "type t21 mask 8 16",
+        "shape t19 tuple t13 t13",
+        "fn @0 app.v3_ops(t5, t8, t9, t13, t16, t17, t18, t4) -> t9 needs(avx2) {",
+        "b0(%0: t5, %1: t8, %2: t9, %3: t13, %4: t16, %5: t17, %6: t18, %7: t4):",
+        "  %8 = vec.load t9 %4 %5",
+        "  %9 = vec.gather t9 %4 %1",
+        "  %10 = vec.splat t9 %7",
+        "  %11 = mask.all t11",
+        "  %12 = mask.none t11",
+        "  %13 = mask.first_n t11 %5",
+        "  %14 = vec.join t5 %3 %3",
+        "  %15 = vec.widen_lo t6 %0",
+        "  %16 = vec.narrow_wrap t5 %15 %15",
+        "  %17 = vec.bitcast t9 %1",
+        "  %18 = mask.to_vec t7 %11",
+        "  %19 = mask.all t21",
+        "  %20 = mask.rewiden t12 %19",
+        "  %21 = vec.scan_add t9 %2",
+        "  %22 = vec.scan_add_wrap t5 %14",
+        "  %23 = vec.permute t9 %2 7 0 5 2 6 1 4 3",
+        "  %24 = vec.lookup t5 %16 %22",
+        "  %25 = vec.lookup16 t5 %24 %24",
+        "  %26 = vec.compress t9 %2 %13",
+        "  %27 = vec.expand t9 %26 %13",
+        "  %28 = vec.cast.wrap t7 %1",
+        "  %29 = vec.eq t11 %2 %8",
+        "  %30 = vec.add t9 %9 %10",
+        "  %31 = vec.fma t9 %30 %17 %21",
+        "  %32 = mask.select t9 %29 %31 %27",
+        "  %33 = select t9 %6 %32 %23",
+        "  %34 = mask.or t11 %12 %29",
+        "  %35 = mask.select t9 %34 %33 %2",
+        "  ret %35",
+        "}",
+        "fn @1 app.v4_ops(t9, t20) -> t20 needs(v4) {",
+        "b0(%0: t9, %1: t20):",
+        "  %2 = vec.add t9 %0 %0",
+        "  %3 = vec.add t20 %1 %1",
+        "  ret %3",
+        "}",
+    ];
+    let (_, v2) = check_split(&lines, BASE_V2, true);
+    debug.assert(!has_wide(&v2, 64), "v2 module with needs(avx2/v4) has no >64B vector");
+    debug.assert(!fn_has_array_vec_op(&v2, 0, tk.IR_T_VEC_DOT_ADD), "needs(avx2) vec.add stays vector");
+    debug.assert(!fn_has_array_vec_op(&v2, 0, tk.IR_T_VEC_DOT_LOAD), "needs(avx2) vec.load stays vector");
+    debug.assert(!fn_has_array_vec_op(&v2, 0, tk.IR_T_VEC_DOT_SPLAT), "needs(avx2) vec.splat stays vector");
+    debug.assert(!fn_has_array_vec_op(&v2, 0, tk.IR_T_VEC_DOT_JOIN), "needs(avx2) vec.join stays vector");
+    debug.assert(!fn_has_array_vec_op(&v2, 0, tk.IR_T_VEC_DOT_EQ), "needs(avx2) vec.eq stays mask");
+    debug.assert(!fn_has_array_vec_op(&v2, 0, tk.IR_T_MASK_DOT_SELECT), "needs(avx2) mask.select stays vector");
+    debug.assert(!fn_has_array_vec_op(&v2, 0, tk.IR_T_KW_SELECT), "needs(avx2) select stays vector");
+    debug.assert(!fn_has_array_vec_op(&v2, 1, tk.IR_T_VEC_DOT_ADD), "needs(v4) vec.add stays vector");
+}
+
+test fn split_half_compress_and_scatter() {
+    let lines = [
+        "stave.ir 4 \"aarch64-linux\" debug checked",
+        "type t0 float 16",
+        "type t1 float b16",
+        "type t2 int u 16",
+        "type t3 vec t0 16",
+        "type t4 vec t1 16",
+        "type t5 vec t2 16",
+        "type t6 mask 16 16",
+        "type t7 slice t0",
+        "type t8 slice t1",
+        "type t9 ref mut t7",
+        "type t10 ref mut t8",
+        "fn @0 app.half_ops(t3, t4, t6, t9, t10, t5) -> t3 {",
+        "b0(%0: t3, %1: t4, %2: t6, %3: t9, %4: t10, %5: t5):",
+        "  %6 = vec.compress t3 %0 %2",
+        "  %7 = vec.expand t3 %6 %2",
+        "  vec.scatter %3 %5 %7",
+        "  %8 = vec.compress t4 %1 %2",
+        "  %9 = vec.expand t4 %8 %2",
+        "  vec.scatter %4 %5 %9",
+        "  ret %7",
+        "}",
+    ];
+    let (_, a64) = check_split(&lines, BASE_A64, false);
+    debug.assert(!has_wide(&a64, 16), "a64 half compress/scatter split to <=16B");
+    debug.assert(!has_half_extract(&a64), "a64 half compress/scatter emits no half-precision vec.extract");
+    let (_, v2) = check_split(&lines, BASE_V2, true);
+    debug.assert(!has_wide(&v2, 16), "v2 half compress/scatter split to <=16B");
+    debug.assert(!has_half_extract(&v2), "v2 half compress/scatter emits no half-precision vec.extract");
 }
