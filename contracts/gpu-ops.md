@@ -130,10 +130,19 @@ it after a failed check, which ends in the error record and `exit`).
 The IR verifier ([checked-ir.md](checked-ir.md)) checks each kernel module right after lowering, again after the
 kernel rewrites, before the removal of proven checks, and again after the release passes, which leave the module at
 level `opt` whether or not they inlined a call. The kernel rewrites replace the thread witness param by its `make`,
-and make a `call.ind` direct when its callee is `@f` or the result of a `fn.make` in the same body; the latter
-passes the `fn.make`'s environment as the last argument. Only a rejection of
-the module as lowering wrote it is a refusal, as for a CPU module (exit 2, stage `typeck`); a rejection by any later
-verify is a compiler bug (exit 3).
+and devirtualize `call.ind` both before proven-check removal and on every inlining round: a `call.ind` becomes direct
+when its callee resolves to `@f` or a `fn.make` (passing the `fn.make`'s environment as the last argument), following
+same-pointee ref/ptr casts, constant `addr.field` steps, and loads of uniquely stored, non-escaping, dominating local
+slots, fields, or whole-slot `make` stores (loading an aggregate that may hold a ref or raw pointer conservatively
+escapes its address, and exceeding the resolution step limit skips slot forwarding and dead-store removal for that
+function). Strictly in the single-entry kernel module's inlining loop, the `V_INDIRECT` veto is overridden to
+`V_INLINE` so helpers and capturing closures containing `call.ind` are inlined (all other inlining guards and CPU
+inlining are unchanged). On each round and once after the loop before the final base pass, dead-store removal runs on
+functions holding closure state (`fn.make`, `O_FUNC` stores, or `fn`-typed slots), dropping unused `fn.make`, constant
+`addr.field`, same-pointee casts, unused ref/ptr loads from precise non-escaping local origins, and stores to
+never-loaded non-escaping local slots or fields so dead closure plumbing neither blocks forwarding nor reaches PTX
+emission. Only a rejection of the module as lowering wrote it is a refusal, as for a CPU module (exit 2, stage
+`typeck`); a rejection by any later verify is a compiler bug (exit 3).
 
 Rows `std.gpu` needs beyond the intrinsics.md PTX table; each lands, with signature and lowering, when first
 lowered: `ld_global_nc_{b32,b64,b128}(p: usize)`, `atom_{min,max}_gpu_{s32,s64}`, `atom_add_gpu_f32`,
