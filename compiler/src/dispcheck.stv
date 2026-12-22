@@ -3,7 +3,8 @@
 //   `known`: a fn the compiler knows by path; case `no-body`: an extern import, a trait
 //   signature), or whose type is not the dispatch's signature with needs = the dispatch's needs
 //   plus the arm's features (the `_` arm: plus nothing); case `unsafe`: one of the target and the
-//   dispatch is `unsafe`, the other not;
+//   dispatch is `unsafe`, the other not; case `from`: the arm's types are the dispatch's but its
+//   `from` clauses are not;
 // - E0706 case `extra-needs`: a `_` target needing a feature neither the dispatch nor the target
 //   baseline has;
 // - E0718: an arm never picked, because its features (implied ones counted, with the dispatch's)
@@ -127,17 +128,29 @@ fn known_decls(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
     return perm.gather(kd.as_slice(), sort.sort_perm(kd.as_slice()).as_slice());
 }
 
-// Whether fn decl x has dispatch d's signature apart from the features: no generics, the same
-// params, return, `from` clauses, `unsafe`, and not variadic.
-pub fn same_shape(sg: &sigs.Sigs, ds: &decls.Decls, d: u32, x: u32) -> bool {
+// Whether fn decl x has dispatch d's signature apart from the features and the `from` clauses:
+// no generics, the same params, return, `unsafe`, and not variadic.
+fn same_types(sg: &sigs.Sigs, ds: &decls.Decls, d: u32, x: u32) -> bool {
     let sc = sigs.scope_of(&sg.cx, ds, x, NONE);
     if sc.par_hi - sc.par_lo + sc.own_hi - sc.own_lo != 0 { return false; }
     let du = d as usize;
     let xu = x as usize;
     if !sg.params.row(xu).eq(sg.params.row(du)) || sg.cx.ty.as_slice()[xu] != sg.cx.ty.as_slice()[du] { return false; }
-    if !sg.rfrom.row(xu).eq(sg.rfrom.row(du)) || !sg.pfrom.row(xu).eq(sg.pfrom.row(du)) { return false; }
     let xf = sg.sflags.as_slice()[xu];
     return (xf & sigs.SF_UNSAFE) == (sg.sflags.as_slice()[du] & sigs.SF_UNSAFE) && (xf & sigs.SF_VARIADIC) == 0;
+}
+
+// Whether fn decl x has the `from` clauses of dispatch d.
+fn same_from(sg: &sigs.Sigs, d: u32, x: u32) -> bool {
+    let du = d as usize;
+    let xu = x as usize;
+    return sg.rfrom.row(xu).eq(sg.rfrom.row(du)) && sg.pfrom.row(xu).eq(sg.pfrom.row(du));
+}
+
+// Whether fn decl x has dispatch d's signature apart from the features: no generics, the same
+// params, return, `from` clauses, `unsafe`, and not variadic.
+pub fn same_shape(sg: &sigs.Sigs, ds: &decls.Decls, d: u32, x: u32) -> bool {
+    return same_types(sg, ds, d, x) && same_from(sg, d, x);
 }
 
 // The spelling of the fn type of fn decl x's signature with features `feats` (its deny bits as a
@@ -294,6 +307,14 @@ fn check_arm(d: &mut diag.Diags, sg: &mut sigs.Sigs, s: &Src, rf: &Refused, base
         d.begin(705, "unsafe");
         d.arg("target", buf.as_slice());
         d.arg("which", mem.str_bytes(if x_unsafe then "an `unsafe` fn of a safe dispatch" else "a safe fn of an `unsafe` dispatch"));
+        close_at_arm(d, s, dp, n);
+        return;
+    }
+    // a fn type has no `from` clause: the base text could not tell this arm's type from the dispatch's
+    if body && same_types(sg, ds, dp, x) && !same_from(sg, dp, x) {
+        if !recursion.fn_path(&mut buf, sg, ds, s.md, s.nm, x) { decls.decl_path(&mut buf, ds, s.md, s.nm, x); }
+        d.begin(705, "from");
+        d.arg("target", buf.as_slice());
         close_at_arm(d, s, dp, n);
         return;
     }

@@ -1,0 +1,65 @@
+//~ CHECK-ONLY
+// E1401 for a fn denied `io` that reaches `noisy` through words user `unsafe` code copies: from
+// a sibling field into an array, or from a closure's env into a local or an array. With `unsafe`
+// in user code every call through a fn value reaches its type's table.
+import std.io;
+import std.mem;
+
+view struct P { a: u64, f: fn(u32), b: u64 }
+view struct H { a: u64, fs: [fn(u32); 1], b: u64 }
+
+fn stop(k: u32) {}
+
+fn noisy(k: u32) {
+    io.print("noisy\n");
+}
+
+fn offset_add() without(io) { //~ ERROR E1401
+    let p = P.{ a: 0, f: noisy, b: 0 };
+    let mut h = H.{ a: 0, fs: [stop], b: 0 };
+    let pa = &p.a as *const u64;
+    let w0 = unsafe("p.f's first word follows p.a in p") *mem.add::<u64>(pa, 1);
+    let w1 = unsafe("p.f's second word follows it") *mem.add::<u64>(pa, 2);
+    let ha = &mut h.a as *mut u64;
+    unsafe("h.fs follows h.a in h") {
+        *mem.add_mut::<u64>(ha, 1) = w0;
+        *mem.add_mut::<u64>(ha, 2) = w1;
+    }
+    let g = h.fs[0];
+    g(0);
+}
+
+fn env_local() without(io) { //~ ERROR E1401
+    let f: fn(u32) = noisy;
+    let d = fn() { f(0); };
+    let mut g: fn(u32) = stop;
+    let e = fn() { g = stop; };
+    let dw: [usize; 2] = unsafe("d is the two words of a fn value") *(&d as *const fn() as usize as *const [usize; 2]);
+    let ew: [usize; 2] = unsafe("e is the two words of a fn value") *(&e as *const fn() as usize as *const [usize; 2]);
+    let fa: usize = unsafe("d's env starts with the address of f") *(dw[1] as *const usize);
+    let ga: usize = unsafe("e's env starts with the address of g") *(ew[1] as *const usize);
+    let w: [usize; 2] = unsafe("f holds a fn(u32)") *(fa as *const [usize; 2]);
+    unsafe("g holds a fn(u32); e, done, held it by &mut") { *(ga as *mut [usize; 2]) = w; }
+    g(0);
+}
+
+fn env_array() without(io) { //~ ERROR E1401
+    let f: fn(u32) = noisy;
+    let d = fn() { f(0); };
+    let mut fs: [fn(u32); 1] = [stop];
+    let e = fn() { fs[0] = stop; };
+    let dw: [usize; 2] = unsafe("d is the two words of a fn value") *(&d as *const fn() as usize as *const [usize; 2]);
+    let ew: [usize; 2] = unsafe("e is the two words of a fn value") *(&e as *const fn() as usize as *const [usize; 2]);
+    let fa: usize = unsafe("d's env starts with the address of f") *(dw[1] as *const usize);
+    let ga: usize = unsafe("e's env starts with the address of fs") *(ew[1] as *const usize);
+    let w: [usize; 2] = unsafe("f holds a fn(u32)") *(fa as *const [usize; 2]);
+    unsafe("fs holds a fn(u32); e, done, held it by &mut") { *(ga as *mut [usize; 2]) = w; }
+    let g = fs[0];
+    g(0);
+}
+
+fn main() {
+    offset_add();
+    env_local();
+    env_array();
+}

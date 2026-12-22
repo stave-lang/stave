@@ -1756,8 +1756,13 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
                 if dp.answered() && cg.cut_is_stage0s() {
                     inst_depth.report_cut(&mut d, &cg, &ds, &md, &nm, &lx, set, &toks);
                 } else {
-                    short.add(effects_report.capped_stage(&cg), mem.str_bytes(effects_report.refusal_capped(&cg)));
+                    short.add(effects_report.CAPPED_STAGE, mem.str_bytes(effects_report.refusal_capped(&cg)));
                 }
+            }
+            // a graph not cut, near the node budget, that may lack nodes stage0's has: stage0's
+            // may pass the budget (E0902 case `graph`)
+            if !dp.fired() && cg.near_budget() {
+                short.add(effects_report.CAPPED_STAGE, mem.str_bytes(callgraph.NEAR_BUDGET));
             }
             // an instance, a drop glue, or a graph node expansion whose types are too deep
             if !cg.capped && !dp.fired() {
@@ -1926,7 +1931,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             if cg.capped {
                 if lir_state == lw.S_OK && !d.has_errors(after_ranks.as_slice()) {
                     lir_state = lw.S_REFUSED;
-                    lir_stage = string.String.from_str(effects_report.capped_stage(&cg));
+                    lir_stage = string.String.from_str(effects_report.CAPPED_STAGE);
                     lir_msg.extend_from_slice(mem.str_bytes(effects_report.refusal_capped(&cg)));
                 }
             }

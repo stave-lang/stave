@@ -291,7 +291,7 @@ impl tc_rows.Typeck {
                 let mut failed = sg.cx.rep.len() > rep0;
                 if cst != consteval.CV_OK {
                     let dc = sg.cx.dfr.code;
-                    if dc != 0 && dc != consteval.EV_DATA_SIZE {
+                    if dc != 0 && !consteval.is_data_size(dc) {
                         failed = true;
                         if !self.span_reported(tree, diag_sigs.eval_code(dc), sg.cx.dfr.lo, sg.cx.dfr.hi) {
                             let df = sg.cx.dfr;
@@ -2908,7 +2908,7 @@ impl tc_rows.Typeck {
             let ty = sg.cx.ty.as_slice()[d];
             let no_drop = dk == decls.DK_STATIC || (d < sg.const_drop.len() && sg.const_drop.as_slice()[d] == sigs.DROP_NONE);
             let quiet = self.init_quiet.as_slice()[d] && fl & tc_facts.B_UNKNOWN == 0 && ty != ERR && no_drop;
-            if df.code == consteval.EV_DATA_SIZE || (quiet && (df.code == consteval.EV_LOSSY || df.code == consteval.EV_SHIFT || df.code == consteval.EV_FORM || df.code == consteval.EV_EMBED)) {
+            if consteval.is_data_size(df.code) || (quiet && (df.code == consteval.EV_LOSSY || df.code == consteval.EV_SHIFT || df.code == consteval.EV_FORM || df.code == consteval.EV_EMBED)) {
                 sg.cx.rep.add_wide(df.code, df.it, df.lo, df.hi, df.ty, df.x, df.y);
             }
             self.fx.body.as_mut_slice()[d] = fl | tc_facts.B_ERROR | tc_facts.B_RULE_ERR;

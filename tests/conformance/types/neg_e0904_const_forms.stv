@@ -1,8 +1,9 @@
 //~ CHECK-ONLY
 // A form outside the const-expr list is E0904 where const evaluation meets it, in an arm that is
 // not taken too: a call (also of a name with its own error), a static, a fn, a local, a `match`,
-// `&` / `*`, a closure ("a loop"); in a const, a static, an array length, a const argument, and a
-// `[e; n]` count. Evaluation stops there: a later form gets no second report.
+// `&` / `*`, a closure (a `match`, `&` / `*`, and a closure are "an expression outside the
+// const-expr forms"); in a const, a static, an array length, a const argument, and a `[e; n]`
+// count. Evaluation stops there: a later form gets no second report.
 import std.mem;
 
 fn f() -> usize { return 1; }

@@ -671,66 +671,124 @@ pub fn max_part_depth(n: usize, lo: &[u32], to: &[u32], comp: &[u32], count: u32
     return most;
 }
 
-// An upper bound of the bytes of each type of the table.
+// An upper bound of the bytes of each type of the table. A part may come after its type in the
+// table (the fields of an instance of a generic type first named in a body are made after it), so
+// each type is bounded after its parts, depth first. A part on the path to itself (a by-value
+// cycle) has no bound, nor has a type that holds it, in whatever order the types are reached.
 pub fn byte_bounds(tab: &types.Table, sizes: &[u64], aligns: &[u64], parts: &layout.Parts) -> vec.Vec<u64> {
     let n = tab.len();
     let mut ub = col.filled(n, NO_SIZE);
     let mut ua = col.filled(n, NO_SIZE);
+    // 0: not reached, 1: on the path (its parts being bounded), 2: bounded
+    let mut state = col.filled(n, 0u8);
+    // the path: a type, and the index of the next of its parts to reach
+    let mut path = vec.Vec::<u32>.new();
+    let mut next = vec.Vec::<u32>.new();
     for i in 0..n {
-        if i < sizes.len() && sizes[i] != NO_SIZE && i < aligns.len() {
-            ub.as_mut_slice()[i] = sizes[i];
-            ua.as_mut_slice()[i] = aligns[i];
-            continue;
-        }
-        let t = i as% u32;
-        let tag = tab.tag_of(t);
-        let a = tab.a_of(t);
-        let b = tab.b_of(t);
-        let part = if a < t then ub.as_slice()[a as usize] else NO_SIZE;
-        let pa = if a < t then ua.as_slice()[a as usize] else NO_SIZE;
-        let mut v = NO_SIZE;
-        let mut al = NO_SIZE;
-        if tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR {
-            v = 8;
-            al = 8;
-        } else if tag == types.TK_NEVER || tag == types.TK_STR {
-            v = 0;
-            al = 1;
-        } else if tag == types.TK_SLICE {
-            v = 0;
-            al = pa;
-        } else if tag == types.TK_REF || tag == types.TK_PTR || tag == types.TK_FN {
-            v = 16;
-            al = 8;
-        } else if tag == types.TK_MASK {
-            v = (a as u64 / 8 + 1) *| (b as u64);
-            al = v;
-        } else if tag == types.TK_VECTOR && part != NO_SIZE {
-            v = part *| (b as u64);
-            al = v;
-        } else if tag == types.TK_RANGE && part != NO_SIZE && pa != NO_SIZE {
-            v = (part *| 2) +| pa;
-            al = pa;
-        } else if tag == types.TK_ARRAY && part != NO_SIZE && pa != NO_SIZE {
-            let xs = tab.x(t);
-            if xs[0] == types.GA_VALUE { v = part *| (((xs[1] as u64) << 32) | (xs[2] as u64)); }
-            al = pa;
-        } else if tag == types.TK_TUPLE || (tag == types.TK_ADT && parts.made(t)) {
-            let xs = if tag == types.TK_TUPLE then tab.x(t) else parts.fields(t);
-            v = if tag == types.TK_TUPLE then 0u64 else 16u64;
-            al = if tag == types.TK_TUPLE then 1u64 else 8u64;
-            for k in 0..xs.len() {
-                let p = if xs[k] < t then ub.as_slice()[xs[k] as usize] else NO_SIZE;
-                let q = if xs[k] < t then ua.as_slice()[xs[k] as usize] else NO_SIZE;
-                v = if p == NO_SIZE || q == NO_SIZE || v == NO_SIZE then NO_SIZE else v +| (p +| q);
-                if q > al { al = q; }
+        if state.as_slice()[i] != 0 { continue; }
+        state.as_mut_slice()[i] = 1;
+        path.push(i as% u32);
+        next.push(0);
+        while path.len() > 0 {
+            let top = path.len() - 1;
+            let t = path.as_slice()[top];
+            let k = next.as_slice()[top];
+            let (more, p) = bound_part(tab, sizes, aligns, parts, t, k as usize);
+            if more {
+                next.as_mut_slice()[top] = k + 1;
+                if (p as usize) < n && state.as_slice()[p as usize] == 0 {
+                    state.as_mut_slice()[p as usize] = 1;
+                    path.push(p);
+                    next.push(0);
+                }
+                continue;
             }
-            v = if v == NO_SIZE || al == NO_SIZE then NO_SIZE else v +| al;
+            bound_one(tab, sizes, aligns, parts, ub.as_mut_slice(), ua.as_mut_slice(), t);
+            state.as_mut_slice()[t as usize] = 2;
+            path.truncate(top);
+            next.truncate(top);
         }
-        ub.as_mut_slice()[i] = if al == NO_SIZE then NO_SIZE else v;
-        ua.as_mut_slice()[i] = al;
     }
     return ub;
+}
+
+// Whether the size and alignment of type t are given (laid out).
+fn given(sizes: &[u64], aligns: &[u64], t: u32) -> bool {
+    let i = t as usize;
+    return i < sizes.len() && sizes[i] != NO_SIZE && i < aligns.len();
+}
+
+// Part k of type t that its bound reads: (false, _) past the last, and for a type whose size is
+// given.
+fn bound_part(tab: &types.Table, sizes: &[u64], aligns: &[u64], parts: &layout.Parts, t: u32, k: usize) -> (bool, u32) {
+    if given(sizes, aligns, t) { return (false, NONE); }
+    let tag = tab.tag_of(t);
+    if tag == types.TK_SLICE || tag == types.TK_VECTOR || tag == types.TK_RANGE || tag == types.TK_ARRAY {
+        return if k == 0 then (true, tab.a_of(t)) else (false, NONE);
+    }
+    if tag == types.TK_TUPLE || (tag == types.TK_ADT && parts.made(t)) {
+        let xs = if tag == types.TK_TUPLE then tab.x(t) else parts.fields(t);
+        return if k < xs.len() then (true, xs[k]) else (false, NONE);
+    }
+    return (false, NONE);
+}
+
+// The bound of type t into ub (its alignment into ua) from those of its parts (`bound_part`):
+// each bounded already, or on the path to t (no bound).
+fn bound_one(tab: &types.Table, sizes: &[u64], aligns: &[u64], parts: &layout.Parts, ub: &mut [u64], ua: &mut [u64], t: u32) {
+    let i = t as usize;
+    if given(sizes, aligns, t) {
+        ub[i] = sizes[i];
+        ua[i] = aligns[i];
+        return;
+    }
+    let n = ub.len();
+    let tag = tab.tag_of(t);
+    let a = tab.a_of(t);
+    let b = tab.b_of(t);
+    let part = if (a as usize) < n then ub[a as usize] else NO_SIZE;
+    let pa = if (a as usize) < n then ua[a as usize] else NO_SIZE;
+    let mut v = NO_SIZE;
+    let mut al = NO_SIZE;
+    if tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR {
+        v = 8;
+        al = 8;
+    } else if tag == types.TK_NEVER || tag == types.TK_STR {
+        v = 0;
+        al = 1;
+    } else if tag == types.TK_SLICE {
+        v = 0;
+        al = pa;
+    } else if tag == types.TK_REF || tag == types.TK_PTR || tag == types.TK_FN {
+        v = 16;
+        al = 8;
+    } else if tag == types.TK_MASK {
+        v = (a as u64 / 8 + 1) *| (b as u64);
+        al = v;
+    } else if tag == types.TK_VECTOR && part != NO_SIZE {
+        v = part *| (b as u64);
+        al = v;
+    } else if tag == types.TK_RANGE && part != NO_SIZE && pa != NO_SIZE {
+        v = (part *| 2) +| pa;
+        al = pa;
+    } else if tag == types.TK_ARRAY && part != NO_SIZE && pa != NO_SIZE {
+        let xs = tab.x(t);
+        if xs[0] == types.GA_VALUE { v = part *| (((xs[1] as u64) << 32) | (xs[2] as u64)); }
+        al = pa;
+    } else if tag == types.TK_TUPLE || (tag == types.TK_ADT && parts.made(t)) {
+        let xs = if tag == types.TK_TUPLE then tab.x(t) else parts.fields(t);
+        v = if tag == types.TK_TUPLE then 0u64 else 16u64;
+        al = if tag == types.TK_TUPLE then 1u64 else 8u64;
+        for k in 0..xs.len() {
+            let p = if (xs[k] as usize) < n then ub[xs[k] as usize] else NO_SIZE;
+            let q = if (xs[k] as usize) < n then ua[xs[k] as usize] else NO_SIZE;
+            v = if p == NO_SIZE || q == NO_SIZE || v == NO_SIZE then NO_SIZE else v +| (p +| q);
+            if q > al { al = q; }
+        }
+        v = if v == NO_SIZE || al == NO_SIZE then NO_SIZE else v +| al;
+    }
+    ub[i] = if al == NO_SIZE then NO_SIZE else v;
+    ua[i] = al;
 }
 
 // Whether the body of fn decl d stays within stage0's byte limits by bound ub.

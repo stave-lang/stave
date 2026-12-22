@@ -28,6 +28,7 @@ def CondGoals (cx : Cx) (cond : Opnd) (goals : Goals) : Prop :=
     goals = ⟨1, ⟨NZERO, NZERO, if bv then zero else neg1⟩, ⟨NZERO, NZERO, if bv then zero else neg1⟩⟩) ∨
   (∃ rel ox oy x y ut, cx.compare cond true = .ok (rel, ox, oy) ∧ cx.pair ox oy = .ok (x, y, ut) ∧
     ((rel = 4 ∧ ∃ g0 g1, leGoal x y zero = .ok g0 ∧ leGoal y x zero = .ok g1 ∧ goals = ⟨2, g0, g1⟩) ∨
+     (rel = 5 ∧ ox = oy ∧ ∃ g, leGoal x y one = .ok g ∧ goals = ⟨1, g, g⟩) ∨
      (rel ≠ 4 ∧ rel ≠ 5 ∧ ∃ g, leGoal (if rel % 2 == 0 then x else y) (if rel % 2 == 0 then y else x)
         (if rel == 0 || rel == 3 then one else zero) = .ok g ∧ goals = ⟨1, g, g⟩)))
 
@@ -60,13 +61,28 @@ theorem condGoals_iff (H : Here M w cx σ0 blk inst i σ) {cond : Opnd} {goals :
     have hR' := hR a b rfl rfl
     have hβR : β = RelB rel a b := by cases β <;> simpa using hR'.symm
     rw [hβR]
-    rcases hg with ⟨rfl, g0, g1, h0, h1, rfl⟩ | ⟨h4, h5, g, h0, rfl⟩
+    rcases hg with ⟨rfl, g0, g1, h0, h1, rfl⟩ | ⟨rfl, hxy, g, h0, rfl⟩ | ⟨h4, h5, g, h0, rfl⟩
     · unfold GoalsHold
       rw [le_goal_iff h0 ea eb, le_goal_iff h1 eb ea, zero_toInt]
       simp only [RelB, decide_eq_true_eq]
       constructor
       · intro ⟨p, q⟩; have := q trivial; omega
       · intro e; exact ⟨by omega, fun _ => by omega⟩
+    · -- `x != x` of one operand: one value on both sides, so neither the goal nor the compare holds.
+      have hab : a = b := by
+        rw [hxy] at hvx
+        have hv := hvx.symm.trans hvy
+        simp only [Option.some.injEq, Val.int.injEq] at hv
+        exact hv
+      unfold GoalsHold
+      have hne : ¬ ((1 : Nat) = 2) := by decide
+      simp only [hne, false_implies, and_true]
+      rw [le_goal_iff h0 ea eb, one_toInt]
+      subst hab
+      simp only [RelB]
+      constructor
+      · intro h; omega
+      · intro h; simp at h
     · unfold GoalsHold
       have hne : ¬ ((1 : Nat) = 2) := by decide
       simp only [hne, false_implies, and_true]
@@ -139,12 +155,19 @@ theorem readCheck_cases {q blk inst : Nat} {goals : Goals} {jump : Option Nat}
             .inl ⟨by simpa using h4, g0, g1, e0, e1, rfl⟩⟩⟩
         rw [iteF h4] at h
         by_cases h5 : (rel == 5) = true
-        · rw [iteT h5] at h; cases h
+        · rw [iteT h5] at h
+          by_cases hxy : (ox != oy) = true
+          · rw [iteT hxy] at h; cases h
+          rw [iteF hxy] at h
+          obtain ⟨g, e0, h⟩ := E.bind_ok h
+          cases h
+          exact .inr ⟨cond, hct, rfl, rfl, .inr ⟨rel, ox, oy, x, y, ut, hcmp, hp,
+            .inr (.inl ⟨by simpa using h5, by simpa using hxy, g, e0, rfl⟩)⟩⟩
         rw [iteF h5] at h
         obtain ⟨g, e0, h⟩ := E.bind_ok h
         cases h
         exact .inr ⟨cond, hct, rfl, rfl, .inr ⟨rel, ox, oy, x, y, ut, hcmp, hp,
-          .inr ⟨by simpa using h4, by simpa using h5, g, e0, rfl⟩⟩⟩
+          .inr (.inr ⟨by simpa using h4, by simpa using h5, g, e0, rfl⟩)⟩⟩
 
 theorem contract_spec {q p : Nat} {cond : Opnd} (h : cx.contract q = some (p, cond)) :
     ∃ fb j I, cx.fl[q]? = some (fb, j, I) ∧ fb ≠ 0 ∧ cx.inCount fb = 1 ∧ cx.inFrom fb = some p ∧
@@ -362,7 +385,7 @@ theorem checkRefuted_sound (hok : CxOk M w cx) (hwf : WF cx.bs) (hpre : cx.assum
   · rw [iteF e] at hng
     have h2 : goals.n = 2 := by
       have : r.half ≠ 0 := by simpa using e
-      rcases hcg with ⟨_, _, rfl⟩ | ⟨_, _, _, _, _, _, _, _, ⟨_, _, _, _, _, rfl⟩ | ⟨_, _, _, _, rfl⟩⟩ <;>
+      rcases hcg with ⟨_, _, rfl⟩ | ⟨_, _, _, _, _, _, _, _, ⟨_, _, _, _, _, rfl⟩ | ⟨_, _, _, _, rfl⟩ | ⟨_, _, _, _, rfl⟩⟩ <;>
         simp only at hhalf ⊢ <;> omega
     exact hng (hG.2 h2)
 

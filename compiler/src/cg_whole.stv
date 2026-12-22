@@ -104,6 +104,27 @@ pub fn fn_param_binds(ds: &decls.Decls, tree: &ast.Ast, d: u32, out: &mut vec.Ve
     ast_param_binds(tree, base, base + nd as usize, out, has_self);
 }
 
+// Whether an item of a user package (a package not built in) holds `unsafe("..")` (a block, an
+// expression, or an unsafe fn, impl, or extern block; not the effect a deny clause names). Its
+// code may then read or write the words of a fn value through an address (`std` and `runtime`
+// code is trusted not to), which no slot of a value flow tracks.
+pub fn user_unsafe(ix: &inst.In) -> bool {
+    let mut seen = vec.Vec::<bool>.new();
+    for _ in 0..ix.cut.len() { seen.push(false); }
+    for d in 0..ix.ds.decls() {
+        let it = ix.ds.item.as_slice()[d];
+        if it == NONE || (it as usize) >= seen.len() || seen.as_slice()[it as usize] { continue; }
+        seen.as_mut_slice()[it as usize] = true;
+        if ix.pkg_kind(d as% u32) != inst.PK_USER { continue; }
+        let lo = ix.cut.tok_lo.as_slice()[it as usize];
+        let hi = ix.cut.tok_hi.as_slice()[it as usize];
+        for tok in lo..hi {
+            if ix.tk(tok) == terminals.T_KW_UNSAFE && tok + 1 < hi && ix.tk(tok + 1) == terminals.T_L_PAREN { return true; }
+        }
+    }
+    return false;
+}
+
 // Type id of `std.string.String` in `sg.cx.tab` read from `String.new`'s return type, or `NONE`.
 pub fn string_adt_ty(sg: &sigs.Sigs, string_new: u32) -> u32 {
     if string_new == NONE || (string_new as usize) >= sg.cx.ty.len() { return NONE; }

@@ -884,8 +884,13 @@ pub fn goals_of(m: &model.Module, bm: &BodyMap, cond: Opnd) -> Goals {
         let rel: u8 = if op == ops.IR_T_KW_LT then 0u8 else if op == ops.IR_T_KW_GE then 1u8 else if op == ops.IR_T_KW_LE then 2u8 else if op == ops.IR_T_KW_GT then 3u8 else if op == ops.IR_T_KW_EQ then 4u8 else if op == ops.IR_T_KW_NE then 5u8 else 255u8;
         if rel == 255 { return none_g; }
         let eff = if holds then rel else rel ^ 1;
-        // `ne`, also a negated `eq`, is a disjunction: no `<=` goal states it.
-        if eff == 5 { return none_g; }
+        // `ne`, also a negated `eq`, is a disjunction: no `<=` goal states it. `v != v` of one
+        // operand never holds, the same as `v < v`, the fact `cond_facts` states for it.
+        if eff == 5 {
+            if x.kind != y.kind || x.id != y.id { return none_g; }
+            let g = Goal.{ lo: x, hi: y, is_lt: true };
+            return Goals.{ n: 1, g0: g, g1: g };
+        }
         if eff == 4 {
             return Goals.{ n: 2, g0: Goal.{ lo: x, hi: y, is_lt: false }, g1: Goal.{ lo: y, hi: x, is_lt: false } };
         }

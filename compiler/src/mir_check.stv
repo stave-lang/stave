@@ -537,7 +537,7 @@ impl Cx {
                 if rv == mir.RV_REF_MUT && lf & mir.NF_CAPTURE == 0 {
                     let why = mir_ext.mutability(m, self.b, qloc, qplo, qpn);
                     if why != mir_ext.FIX_OK {
-                        self.findings.push_immutable(ssa, ssb, snd, qloc, qplo, qpn, qty, qloc, why, lf & mir.NF_CAST != 0);
+                        self.findings.push_immutable(ssa, ssb, snd, qloc, qplo, qpn, qty, qloc, why, if lf & mir.NF_CAST != 0 then mir_check_sub.IM_CAST else mir_check_sub.IM_BORROW);
                         self.f_blk.push(blk);
                     }
                 }
@@ -584,7 +584,7 @@ impl Cx {
                 self.access_in(m, ek, fl, st, blk, stm_i, ACC_WRITE, dloc, dplo, dpn, dty, ssa, ssb, NONE, 0, snd, NONE, NONE, false);
                 let why = mir_ext.mutability(m, self.b, dloc, dplo, dpn);
                 if why != mir_ext.FIX_OK && !(why == mir_ext.FIX_BINDING && init_assign_ok) {
-                    self.findings.push_immutable(ssa, ssb, snd, dloc, dplo, dpn, dty, dloc, why, false);
+                    self.findings.push_immutable(ssa, ssb, snd, dloc, dplo, dpn, dty, dloc, why, mir_check_sub.IM_ASSIGN);
                     self.f_blk.push(blk);
                 }
             }
@@ -716,7 +716,7 @@ fn check_body_slices(m: &mir.Mir, md: &mir_ext.MirDiag, ek: &bkinds_ext.ExtKinds
                     let (dloc, dplo, dpn, dty) = (m.stm.local.as_slice()[s], m.stm.plo.as_slice()[s], m.stm.pn.as_slice()[s], m.stm.ty.as_slice()[s]);
                     let why = mir_ext.mutability(m, b, dloc, dplo, dpn);
                     if why != mir_ext.FIX_OK {
-                        findings.push_immutable(m.stm.sa.as_slice()[s], m.stm.sb.as_slice()[s], m.stm.node.as_slice()[s], dloc, dplo, dpn, dty, dloc, why, false);
+                        findings.push_immutable(m.stm.sa.as_slice()[s], m.stm.sb.as_slice()[s], m.stm.node.as_slice()[s], dloc, dplo, dpn, dty, dloc, why, mir_check_sub.IM_ASSIGN);
                     }
                 }
             }

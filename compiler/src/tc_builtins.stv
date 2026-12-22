@@ -600,6 +600,25 @@ impl Builtins {
         return is_builtin(b) && b - B_BASE == K_ALIGN_TO;
     }
 
+    // Whether the generic arguments xs of `align_to` (3 words each) are no single alignment
+    // constant: more than one argument, or one that is a type or a const generic parameter.
+    pub fn align_arg_bad(&self, xs: &[u32]) -> bool {
+        return xs.len() > 3 || (xs.len() == 3 && (xs[0] == types.GA_TYPE || xs[0] == types.GA_PARAM));
+    }
+
+    // Whether a constant generic argument in xs (3 words each) failed its own check (a suffix,
+    // its range, a const-expr error): that error is the call's, and the method, which exists,
+    // gets none. A type argument that does not lower keeps the method's error, which says what
+    // the argument should be.
+    pub fn targs_failed(&self, xs: &[u32]) -> bool {
+        let mut k: usize = 0;
+        while k + 3 <= xs.len() {
+            if xs[k] == types.GA_ERROR { return true; }
+            k = k + 3;
+        }
+        return false;
+    }
+
     // The result of built-in b (`shaped_targs`) on c with the generic arguments xs (3 words
     // each), as stage0's `builtin_method_sig`: `bitcast::<U>` a vector U of c's bytes, `to_vec::<L>`
     // the vector of int lane L of the mask's lane bits, `rewiden::<W>` the mask of lane bits W

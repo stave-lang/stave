@@ -1,5 +1,6 @@
-// `init` of a `Once` calls a fn value written by `*p`; its table holds `init` itself (a
-// cycle) and `inner`, which asks the same `Once`.
+// `init` of a `Once` calls a fn value written by `*p`: its table holds `inner`, which asks the
+// same `Once` while `init` runs holding it. `init` itself is only passed to `get_or_init`, which
+// calls it, so it is no member of that table and the call is on no cycle.
 import std.io;
 import std.sync;
 
@@ -21,11 +22,11 @@ fn init() -> u32 {
     let mut f: fn() -> u32 = zero;
     let p = &mut f;
     *p = inner;
-    return f() + 1; //~ ERROR E1402
+    return f() + 1;
 }
 
 fn main() -> i32 {
-    let v = *CFG.get_or_init(init);
+    let v = *CFG.get_or_init(init); //~ ERROR E1405
     io.print(f"{v}\n");
     return 0;
 }

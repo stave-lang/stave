@@ -349,8 +349,9 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
             d.begin(202, if case == tc_rows.C_FLOAT then "float" else if case == tc_rows.C_INFER then "infer" else "");
             d.arg("literal", &set.file(f as usize)[s as usize..(s + z) as usize]);
         } else if code == 203 && case == tc_rows.C_FLOAT_RANGE {
-            d.begin(203, "float");
-            d.arg("literal", &set.file(f as usize)[s as usize..(s + z) as usize]);
+            let lit = &set.file(f as usize)[s as usize..(s + z) as usize];
+            d.begin(203, diag_sigs.float_case(&sg.cx.tab, g.a.as_slice()[k], lit));
+            d.arg("literal", lit);
             ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);
             d.arg("type", buf.as_slice());
         } else if code == 203 && case == tc_rows.C_MALFORMED {
@@ -450,6 +451,10 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
             ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);
             d.arg("type", buf.as_slice());
             diag_help.holes(d, sg, ds, md, nm, lx, set, t, tree, g.callee.as_slice()[k]);
+        } else if code == 208 && case == tc_rows.C_ALIGN_ARG {
+            d.begin(208, "align-arg");
+            ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);
+            d.arg("type", buf.as_slice());
         } else if code == 208 && case == tc_rows.C_MISSING_FIELD {
             d.begin(208, "missing-field");
             d.arg("name", nm.tab.text(ds.name.as_slice()[g.b.as_slice()[k] as usize] as usize));
@@ -639,7 +644,7 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
             d.arg("index", buf.as_slice());
             num_arg(d, &mut buf, "lanes", g.a.as_slice()[k]);
         } else if code == 219 || (code == 503 && case == tc_for.C_SHARED_REF) {
-            d.begin(code, if code == 503 then "shared-ref" else for_case(case));
+            d.begin(code, if code == 503 then "shared-ref-borrow" else for_case(case));
             buf.clear();
             diag.push_collapsed(&mut buf, &set.file(f as usize)[s as usize..(s + z) as usize]);
             d.arg("place", buf.as_slice());

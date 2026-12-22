@@ -1,0 +1,34 @@
+//~ STDOUT fn_value_safe_casts_ok.stdout
+// No `unsafe` in user code: casts of addresses alone read and write nothing, and std's own
+// `unsafe` (`Vec` growth, `thread.join`, `mem.slice_ptr`) is trusted, so a closure that is only
+// called stays in no table and calling a fn value of its type inside it is no cycle.
+import std.io;
+import std.mem;
+import std.thread;
+import std.vec;
+
+view struct P { a: u64, f: fn(), b: u64 }
+
+fn a() {
+    io.print("a\n");
+}
+
+fn main() {
+    let in_vec = fn() {
+        let mut fs = vec.Vec::<fn()>.new();
+        for i in 0..9u32 { fs.push(a); }
+        let f = *fs.get_ref(8);
+        f();
+    };
+    in_vec();
+    let p = P.{ a: 1, f: a, b: 2 };
+    let pa = &p.a as *const u64 as usize;
+    let pf = &p.f as *const fn() as usize;
+    let xs: [u32; 2] = [1, 2];
+    let xp = mem.slice_ptr(&xs) as usize;
+    let (u, v) = thread.join(fn() -> u32 { return 1u32; }, fn() -> u32 { return 2u32; });
+    let s = u + v;
+    let ok: u32 = if pf != pa && xp != 0 then 1 else 0;
+    io.print(f"{s} {ok}\n");
+    (p.f)();
+}

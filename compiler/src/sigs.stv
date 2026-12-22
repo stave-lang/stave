@@ -548,6 +548,10 @@ pub struct Sigs {
     // per decl: whether it failed E0413 as a `const` or `static` with a disallowed view/ref type or initializer
     pub bad_view: vec.Vec<bool>,
     pub gpu: gpu_sig.KernelSig,
+    // the rounds `build` took, and the times its rounds lowered a pending layout request's
+    // argument
+    pub rounds: u32,
+    pub tries: u32,
 }
 
 pub const DROP_UNKNOWN: u8 = 0;
@@ -2305,9 +2309,14 @@ pub fn build(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &i
     // what lowering a request's type argument reports (its own errors and those of the lengths
     // and const args inside it): a later round does not lower it again
     let mut carry = consteval.Reports.new();
+    let mut rounds: u32 = 0;
+    let mut tries: u32 = 0;
     loop {
         lay.new_round();
         let mut sg = build_round(fl, md, ds, nm, set, t, cut, tree, res, lay);
+        rounds = rounds + 1;
+        sg.rounds = rounds;
+        sg.tries = tries;
         if sg.cx.lay.pending() == 0 {
             for k in 0..carry.len() {
                 sg.cx.rep.copy_row(&carry, k);
@@ -2318,6 +2327,7 @@ pub fn build(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &i
         }
         let n0 = sg.cx.rep.len();
         let decided = settle(&mut sg, ds, nm, set, t, cut, tree);
+        tries = sg.tries;
         let r = &sg.cx.rep;
         for k in n0..r.len() {
             // a row naming a type of this round's table (an E0609 `lane-type` of a lane that is no
@@ -2348,58 +2358,265 @@ fn gpu_sig_check(sg: &mut Sigs, fl: &files.FileList, md: &modules.Modules, ds: &
 // lowered in its scope, which reports the argument's own errors; the error type fails, a type
 // with params is `CV_GENERIC` (E0904 `generic` at the call), a type whose layout reaches a
 // waiting struct or enum waits, any other has its layout or fails (E0911). The number decided.
+// A const whose value waited on a request is evaluated again (`retry_const`) once a request of
+// its item is decided or a const its item names has its value, and a request whose argument
+// waited is tried again once a const its item names has its value: a chain of consts each sized
+// through the one before takes one round, not one per link, and each request and const is tried
+// again only when something its item reads has changed.
 fn settle(sg: &mut Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast) -> u32 {
+    let ni = tree.item_node.len();
+    let nd = ds.decls();
+    let mut wk = vec.Vec::<u64>.new();
+    for d in 0..nd {
+        if ds.kind.as_slice()[d] == decls.DK_CONST && sg.cx.consts.state.as_slice()[d] == consteval.CV_LAYOUT { wk.push(search.pair(ds.item.as_slice()[d], d as% u32)); }
+    }
+    let perm = sort.sort_perm(wk.as_slice());
+    let mut waits = vec.Vec::<u64>.with_capacity(wk.len());
+    for j in 0..perm.len() {
+        waits.push(wk.as_slice()[perm.as_slice()[j] as usize]);
+    }
     let sh = layout.shapes(ds, sg.cx.ty.as_slice(), &sg.params, sg.cx.wait.as_slice());
-    let mut lw = Lw.new();
-    let mut decided: u32 = 0;
-    // the requests share one closure and its layouts: each lays out only the types no earlier
-    // one reached
-    let mut pa = layout.Parts.new();
-    let mut seen = vec.Vec::<bool>.new();
-    let mut lr = layout.Layer.new();
-    // a request that lowering an argument here adds (a `size_of` in a length inside it) is
-    // decided in this pass too: no round meets it again
-    let mut r: usize = 0;
-    while r < sg.cx.lay.len() {
-        let q = r;
-        r = r + 1;
-        if sg.cx.lay.st.as_slice()[q] != consteval.CV_LAYOUT || !sg.cx.lay.met.as_slice()[q] { continue; }
-        let it = sg.cx.lay.it.as_slice()[q];
-        let sc = sg.cx.lay.sc.as_slice()[q];
-        let base = tree.item_node.as_slice()[it as usize] as usize;
-        let call = sg.cx.lay.row.as_slice()[q] as usize;
-        let head = base + tree.kids.row(call)[0] as usize;
-        let ga = child(tree, base, head, K_GENERIC_ARGS);
-        let mut st = consteval.CV_FAIL;
-        let mut size: u64 = 0;
-        let mut aln: u64 = 0;
-        if ga != NONE && tree.kids.row(ga as usize).len() == 1 {
-            let h0 = sg.cx.hits;
-            let arg = base + tree.kids.row(ga as usize)[0] as usize;
-            let ty = lower_garg_ty(&mut sg.cx, &mut lw, tree, t, nm, set, cut, ds, it, arg, sc);
-            if sg.cx.hits > h0 { continue; }
-            // the argument's own errors were reported by its lowering; without one, a param
-            // leaves the call no value where it is checked
-            if !consteval.has_error(&sg.cx.tab, ty) && has_params(&sg.cx.tab, ty) { st = consteval.CV_GENERIC; }
-            if !consteval.has_error(&sg.cx.tab, ty) && !has_params(&sg.cx.tab, ty) {
-                let roots = [ty];
-                let w = layout.closure_from(&mut sg.cx.tab, &sh, &mut pa, &roots, &mut seen);
-                lr.add(&sg.cx.tab, &sh, &pa, w.as_slice());
-                let ls = lr.ly.at(ty, 0);
-                if ls == layout.LS_PEND { continue; }
-                if ls == layout.LS_OK {
-                    st = consteval.CV_OK;
-                    size = lr.ly.size.as_slice()[ty as usize];
-                    aln = lr.ly.aln.as_slice()[ty as usize];
-                }
+    let mut st = Settle.{
+        sh: sh,
+        lw: Lw.new(),
+        pa: layout.Parts.new(),
+        seen: vec.Vec::<bool>.new(),
+        lr: layout.Layer.new(),
+        decided: 0,
+        tries: 0,
+        waits: waits,
+        r_head: col.filled(ni, NONE),
+        r_tail: col.filled(ni, NONE),
+        r_next: vec.Vec::<u32>.new(),
+        r_try: vec.Vec::<u32>.new(),
+        visits: 0,
+        u_head: col.filled(nd, NONE),
+        u_last: col.filled(nd, NONE),
+        u_item: vec.Vec::<u32>.new(),
+        u_next: vec.Vec::<u32>.new(),
+        linked: col.filled(ni, false),
+        q: vec.Vec::<u32>.new(),
+        q_at: 0,
+        queued: col.filled(ni, false),
+        woke: col.filled(ni, false),
+    };
+    for j in 0..st.waits.len() {
+        let it = (st.waits.as_slice()[j] >> 32) as% u32;
+        link_uses(&mut st, &sg.cx, ds, it);
+    }
+    // the items of the pending requests in row order first: what the round met before what it
+    // met later
+    take_rows(&mut st, &sg.cx, ds);
+    while st.q_at < st.q.len() {
+        let it = st.q.as_slice()[st.q_at];
+        st.q_at = st.q_at + 1;
+        st.queued.as_mut_slice()[it as usize] = false;
+        visit_item(&mut st, sg, ds, nm, set, t, cut, tree, it);
+    }
+    sg.tries = sg.tries + st.tries;
+    return st.decided;
+}
+
+// The work of `settle`. The requests share one closure and its layouts: each lays out only the
+// types no earlier one reached.
+struct Settle {
+    sh: layout.Shapes,
+    lw: Lw,
+    pa: layout.Parts,
+    seen: vec.Vec<bool>,
+    lr: layout.Layer,
+    decided: u32,
+    // the times an argument was lowered
+    tries: u32,
+    // the consts waiting on a request, sorted pairs (item, decl)
+    waits: vec.Vec<u64>,
+    // per item: its requests (rows of `lay`) in row order, from `r_head` on through `r_next`;
+    // per request: the stamp (`visits`) it was last tried under
+    r_head: vec.Vec<u32>,
+    r_tail: vec.Vec<u32>,
+    r_next: vec.Vec<u32>,
+    r_try: vec.Vec<u32>,
+    visits: u32,
+    // per waiting const: the items whose uses name it, from `u_head` on through `u_next`, and the
+    // last item linked to it; per item: whether its uses are linked
+    u_head: vec.Vec<u32>,
+    u_last: vec.Vec<u32>,
+    u_item: vec.Vec<u32>,
+    u_next: vec.Vec<u32>,
+    linked: vec.Vec<bool>,
+    // the items to visit, in order from `q_at` on; per item: whether it is queued, and whether a
+    // const its uses name got its value since its last visit
+    q: vec.Vec<u32>,
+    q_at: usize,
+    queued: vec.Vec<bool>,
+    woke: vec.Vec<bool>,
+}
+
+fn queue(st: &mut Settle, it: u32) {
+    if st.queued.as_slice()[it as usize] { return; }
+    st.queued.as_mut_slice()[it as usize] = true;
+    st.q.push(it);
+}
+
+// Links item it, once, to each const its uses name that waits: what the item reads may change in
+// `settle` only when one of them gets its value.
+fn link_uses(st: &mut Settle, cx: &consteval.Cx, ds: &decls.Decls, it: u32) {
+    if st.linked.as_slice()[it as usize] { return; }
+    st.linked.as_mut_slice()[it as usize] = true;
+    let keys = cx.uses.key.as_slice();
+    let lo = search.lower_bound(keys, search.pair(it, 0));
+    let hi = search.lower_bound(keys, search.pair(it + 1, 0));
+    for k in lo..hi {
+        if cx.uses.tag.as_slice()[k] != resolve.TAG_DECL { continue; }
+        let c = cx.uses.target.as_slice()[k] as usize;
+        if ds.kind.as_slice()[c] != decls.DK_CONST || cx.consts.state.as_slice()[c] != consteval.CV_LAYOUT || st.u_last.as_slice()[c] == it { continue; }
+        st.u_last.as_mut_slice()[c] = it;
+        let h = st.u_head.as_slice()[c];
+        st.u_item.push(it);
+        st.u_next.push(h);
+        st.u_head.as_mut_slice()[c] = (st.u_item.len() - 1) as% u32;
+    }
+}
+
+// Links the requests added since the last call into their items' lists, and queues the items of
+// the pending ones the round met.
+fn take_rows(st: &mut Settle, cx: &consteval.Cx, ds: &decls.Decls) {
+    while st.r_next.len() < cx.lay.len() {
+        let q = st.r_next.len();
+        let it = cx.lay.it.as_slice()[q];
+        st.r_next.push(NONE);
+        st.r_try.push(0);
+        let tl = st.r_tail.as_slice()[it as usize];
+        if tl == NONE {
+            st.r_head.as_mut_slice()[it as usize] = q as% u32;
+        } else {
+            st.r_next.as_mut_slice()[tl as usize] = q as% u32;
+        }
+        st.r_tail.as_mut_slice()[it as usize] = q as% u32;
+        link_uses(st, cx, ds, it);
+        if cx.lay.st.as_slice()[q] == consteval.CV_LAYOUT && cx.lay.met.as_slice()[q] { queue(st, it); }
+    }
+}
+
+// Queues the items whose uses name const c, which has its value now.
+fn wake(st: &mut Settle, c: u32) {
+    let mut u = st.u_head.as_slice()[c as usize];
+    while u != NONE {
+        let it = st.u_item.as_slice()[u as usize];
+        st.woke.as_mut_slice()[it as usize] = true;
+        queue(st, it);
+        u = st.u_next.as_slice()[u as usize];
+    }
+}
+
+// Tries the pending requests of item it, again after one is decided (a request may read another
+// of its item: a `size_of` in a length inside its argument), then evaluates the item's waiting
+// consts again when a request was decided or a const it names got its value; a request of the
+// item those evaluations meet for the first time in the round is tried in the same visit.
+fn visit_item(st: &mut Settle, sg: &mut Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, it: u32) {
+    let mut retry = st.woke.as_slice()[it as usize];
+    st.woke.as_mut_slice()[it as usize] = false;
+    st.visits = st.visits + 1;
+    loop {
+        // the requests tried under this stamp are not tried again until one is decided
+        let v = st.visits;
+        let mut dec = false;
+        let mut q = st.r_head.as_slice()[it as usize];
+        while q != NONE {
+            let qu = q as usize;
+            if sg.cx.lay.st.as_slice()[qu] == consteval.CV_LAYOUT && sg.cx.lay.met.as_slice()[qu] && st.r_try.as_slice()[qu] != v {
+                st.r_try.as_mut_slice()[qu] = v;
+                if try_request(st, sg, ds, nm, set, t, cut, tree, qu) { dec = true; }
+                // a request that lowering the argument adds (a `size_of` in a length inside it)
+                // is decided in this settle too: no round meets it again
+                take_rows(st, &sg.cx, ds);
+            }
+            q = st.r_next.as_slice()[qu];
+        }
+        if dec {
+            retry = true;
+            st.visits = st.visits + 1;
+            continue;
+        }
+        if !retry { return; }
+        retry = false;
+        let mut j = search.lower_bound(st.waits.as_slice(), search.pair(it, 0));
+        while j < st.waits.len() && (st.waits.as_slice()[j] >> 32) as% u32 == it {
+            let d = (st.waits.as_slice()[j] & 0xffff_ffff) as% u32;
+            if retry_const(sg, ds, nm, set, t, cut, tree, d) { wake(st, d); }
+            take_rows(st, &sg.cx, ds);
+            j = j + 1;
+        }
+    }
+}
+
+// Decides request q as `settle` says; false while its argument reads something that waits or its
+// layout reaches a struct or enum that waits.
+fn try_request(st: &mut Settle, sg: &mut Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, q: usize) -> bool {
+    let it = sg.cx.lay.it.as_slice()[q];
+    let sc = sg.cx.lay.sc.as_slice()[q];
+    let base = tree.item_node.as_slice()[it as usize] as usize;
+    let call = sg.cx.lay.row.as_slice()[q] as usize;
+    let head = base + tree.kids.row(call)[0] as usize;
+    let ga = child(tree, base, head, K_GENERIC_ARGS);
+    let mut res = consteval.CV_FAIL;
+    let mut size: u64 = 0;
+    let mut aln: u64 = 0;
+    if ga != NONE && tree.kids.row(ga as usize).len() == 1 {
+        let h0 = sg.cx.hits;
+        let arg = base + tree.kids.row(ga as usize)[0] as usize;
+        st.tries = st.tries + 1;
+        let ty = lower_garg_ty(&mut sg.cx, &mut st.lw, tree, t, nm, set, cut, ds, it, arg, sc);
+        if sg.cx.hits > h0 { return false; }
+        // the argument's own errors were reported by its lowering; without one, a param
+        // leaves the call no value where it is checked
+        if !consteval.has_error(&sg.cx.tab, ty) && has_params(&sg.cx.tab, ty) { res = consteval.CV_GENERIC; }
+        if !consteval.has_error(&sg.cx.tab, ty) && !has_params(&sg.cx.tab, ty) {
+            let roots = [ty];
+            let w = layout.closure_from(&mut sg.cx.tab, &st.sh, &mut st.pa, &roots, &mut st.seen);
+            st.lr.add(&sg.cx.tab, &st.sh, &st.pa, w.as_slice());
+            let ls = st.lr.ly.at(ty, 0);
+            if ls == layout.LS_PEND { return false; }
+            if ls == layout.LS_OK {
+                res = consteval.CV_OK;
+                size = st.lr.ly.size.as_slice()[ty as usize];
+                aln = st.lr.ly.aln.as_slice()[ty as usize];
             }
         }
-        sg.cx.lay.st.as_mut_slice()[q] = st;
-        sg.cx.lay.size.as_mut_slice()[q] = size;
-        sg.cx.lay.aln.as_mut_slice()[q] = aln;
-        decided = decided + 1;
     }
-    return decided;
+    sg.cx.lay.st.as_mut_slice()[q] = res;
+    sg.cx.lay.size.as_mut_slice()[q] = size;
+    sg.cx.lay.aln.as_mut_slice()[q] = aln;
+    st.decided = st.decided + 1;
+    return true;
+}
+
+// Evaluates const d again while its value waits on a layout request (`CV_LAYOUT`), as the next
+// round would once the requests it meets are decided; whether it has its value now. The round
+// that met the request evaluated d already, and the round after evaluates it again: what this
+// evaluation reports is not kept.
+fn retry_const(sg: &mut Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, d: u32) -> bool {
+    let du = d as usize;
+    if sg.cx.consts.state.as_slice()[du] != consteval.CV_LAYOUT { return false; }
+    let it = ds.item.as_slice()[du];
+    let base = tree.item_node.as_slice()[it as usize] as usize;
+    let e = expr_child(tree, base, base + ds.node.as_slice()[du] as usize);
+    if e == NONE { return false; }
+    let ty = sg.cx.ty.as_slice()[du];
+    let n_rep = sg.cx.rep.len();
+    sg.cx.sc = consteval.no_scope();
+    sg.cx.cur_decl = d;
+    let (st, _, neg, mag, vid) = consteval.eval_keep(&mut sg.cx, tree, t, nm, set, cut, ds, it, e as usize, ty);
+    sg.cx.cur_decl = NONE;
+    sg.cx.rep.truncate(n_rep);
+    if st != consteval.CV_OK { return false; }
+    let c = &mut sg.cx.consts;
+    c.state.as_mut_slice()[du] = st;
+    c.neg.as_mut_slice()[du] = neg;
+    c.mag.as_mut_slice()[du] = mag;
+    c.val.as_mut_slice()[du] = vid;
+    c.dfr.as_mut_slice()[du] = consteval.no_defer();
+    return true;
 }
 
 // Generic argument words xs with the params replaced by `args` (3 words each), into out.
@@ -2746,6 +2963,8 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
         dwalk_at: depth_walk.AT_NONE,
         bad_view: col.filled(n, false),
         gpu: gpu_sig.KernelSig.empty(),
+        rounds: 0,
+        tries: 0,
         rows: Rows.{ code: vec.Vec::<u16>.new(), item: vec.Vec::<u32>.new(), lo: vec.Vec::<u32>.new(), hi: vec.Vec::<u32>.new(), a: vec.Vec::<u32>.new(), b: vec.Vec::<u32>.new(), ty: vec.Vec::<u32>.new(), gscope: vec.Vec::<u32>.new(), pool: vec.Vec::<u32>.new() },
     };
     let mut lw = Lw.new();
@@ -4577,7 +4796,7 @@ fn alias_or_const(sg: &mut Sigs, lw: &mut Lw, ds: &decls.Decls, nm: &intern.Inte
     if st == consteval.CV_LAYOUT {
         sg.cx.hits = sg.cx.hits + 1;
     }
-    let dfr = if st == consteval.CV_FAIL && sg.cx.rep.len() == n_rep && (sg.cx.dfr.code == consteval.EV_DATA_SIZE || sg.cx.dfr.code == consteval.EV_LOSSY || sg.cx.dfr.code == consteval.EV_SHIFT || sg.cx.dfr.code == consteval.EV_FORM || sg.cx.dfr.code == consteval.EV_EMBED) then sg.cx.dfr else consteval.no_defer();
+    let dfr = if st == consteval.CV_FAIL && sg.cx.rep.len() == n_rep && (consteval.is_data_size(sg.cx.dfr.code) || sg.cx.dfr.code == consteval.EV_LOSSY || sg.cx.dfr.code == consteval.EV_SHIFT || sg.cx.dfr.code == consteval.EV_FORM || sg.cx.dfr.code == consteval.EV_EMBED) then sg.cx.dfr else consteval.no_defer();
     let c = &mut sg.cx.consts;
     c.state.as_mut_slice()[du] = st;
     c.neg.as_mut_slice()[du] = neg;

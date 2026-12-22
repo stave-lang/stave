@@ -1,0 +1,82 @@
+//~ CHECK-ONLY
+// E1409 and E1402 for a fn value whose words are copied through an address held as a `usize`:
+// a cast of a pointer to an integer lets later code read or write what it points at as any type,
+// so each fn value held there is in its type's table. The words come from a struct field (made
+// there by a literal, or read by a helper through a `&S`), and go into an array or a struct field
+// whose value is called. Each case has a fn type of its own, so its table is its own.
+view struct S8 { f: fn(u8) }
+view struct S16 { f: fn(u16) }
+view struct S32 { f: fn(u32) }
+view struct S64 { f: fn(u64) }
+
+fn stop8(k: u8) {}
+
+fn stop16(k: u16) {}
+
+fn stop32(k: u32) {}
+
+fn stop64(k: u64) {}
+
+fn words16(s: &S16) -> [usize; 2] {
+    let sa = s as *const S16 as usize;
+    let sp = sa as *const [usize; 2];
+    return unsafe("sp is *s: its two words are s.f") *sp;
+}
+
+fn closure_words(n: u8) {
+    let c = fn(k: u8) { closure_words(k); }; //~ ERROR E1409
+    let s = S8.{ f: c };
+    let sa = &s as *const S8 as usize;
+    let sp = sa as *const [usize; 2];
+    let w: [usize; 2] = unsafe("sp is s: its two words are s.f") *sp;
+    let mut fs: [fn(u8); 1] = [stop8];
+    let qa = &mut fs as *mut [fn(u8); 1] as usize;
+    let q = qa as *mut [usize; 2];
+    unsafe("q is fs: the two words of a fn(u8)") { *q = w; }
+    let g = fs[0];
+    if n > 0 { g(n - 1); }
+}
+
+fn helper_words(n: u16) {
+    let c = fn(k: u16) { helper_words(k); }; //~ ERROR E1409
+    let s = S16.{ f: c };
+    let w = words16(&s);
+    let mut fs: [fn(u16); 1] = [stop16];
+    let qa = &mut fs as *mut [fn(u16); 1] as usize;
+    let q = qa as *mut [usize; 2];
+    unsafe("q is fs: the two words of a fn(u16)") { *q = w; }
+    let g = fs[0];
+    if n > 0 { g(n - 1); }
+}
+
+fn item_words(n: u32) {
+    let s = S32.{ f: item_words };
+    let sa = &s as *const S32 as usize;
+    let sp = sa as *const [usize; 2];
+    let w: [usize; 2] = unsafe("sp is s: its two words are s.f") *sp;
+    let mut fs: [fn(u32); 1] = [stop32];
+    let qa = &mut fs as *mut [fn(u32); 1] as usize;
+    let q = qa as *mut [usize; 2];
+    unsafe("q is fs: the two words of a fn(u32)") { *q = w; }
+    let g = fs[0];
+    if n > 0 { g(n - 1); } //~ ERROR E1402
+}
+
+fn into_field(n: u64) {
+    let f: fn(u64) = into_field;
+    let fa = &f as *const fn(u64) as usize;
+    let fp = fa as *const [usize; 2];
+    let w: [usize; 2] = unsafe("fp is f: the two words of a fn(u64)") *fp;
+    let mut t = S64.{ f: stop64 };
+    let ta = &mut t as *mut S64 as usize;
+    let tp = ta as *mut [usize; 2];
+    unsafe("tp is t: its two words are t.f") { *tp = w; }
+    if n > 0 { (t.f)(n - 1); } //~ ERROR E1402
+}
+
+fn main() {
+    closure_words(1);
+    helper_words(1);
+    item_words(1);
+    into_field(1);
+}

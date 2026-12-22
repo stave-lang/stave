@@ -76,6 +76,9 @@ fn site_targets(s: &cg_meta_st.State, si: usize, sets: &vec.Vec<vec.Vec<u32>>, t
 }
 
 pub fn solve_flow(s: &mut cg_meta_st.State, ix: &inst.In, loc: &[u32], tab: &mut types.Table) {
+    // a value's words written through an address land in a slot no event shows a write to
+    let wide = cg_whole.user_unsafe(ix);
+    let mut widened: usize = 0;
     let nt = s.tables.len();
     let mut members = vec.Vec::<vec.Vec<u32>>.with_capacity(nt);
     for _ in 0..nt { members.push(vec.Vec::<u32>.new()); }
@@ -132,6 +135,7 @@ pub fn solve_flow(s: &mut cg_meta_st.State, ix: &inst.In, loc: &[u32], tab: &mut
     let mut batch_c = vec.Vec::<u32>.new();
     let mut keys_c = vec.Vec::<u64>.new();
     loop {
+        if wide { widened = s.flow.widen(s.ag.lib.as_slice(), widened); }
         let ns = s.flow.s_top.len();
         while sets.len() < ns { sets.push(vec.Vec::<u32>.new()); }
         while top.len() < ns { top.push(false); }

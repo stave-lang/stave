@@ -507,12 +507,12 @@ test fn mir_check_uninit_let_and_immut_reassign() {
 
 test fn mir_check_findings_clear_and_many_loans() {
     let mut f = mir_check_sub.Findings.new();
-    f.push_immutable(1, 2, 3, 0, 0, 0, 0, 0, mir_ext.FIX_BINDING, false);
+    f.push_immutable(1, 2, 3, 0, 0, 0, 0, 0, mir_ext.FIX_BINDING, mir_check_sub.IM_ASSIGN);
     f.push_conflict(4, 5, 6, 0, 0, 0, 0, 0, 0, mir_check.ACC_WRITE, &[1u32, 2u32]);
     debug.assert(f.len() == 2, "two findings recorded");
     f.clear();
     debug.assert(f.len() == 0 && f.conflict_loans.len() == 0 && f.clause_adds.len() == 0, "Findings.clear resets all columns");
-    f.push_immutable(7, 8, 9, 0, 0, 0, 0, 0, mir_ext.FIX_BINDING, false);
+    f.push_immutable(7, 8, 9, 0, 0, 0, 0, 0, mir_ext.FIX_BINDING, mir_check_sub.IM_ASSIGN);
     debug.assert(f.len() == 1 && f.sa.as_slice()[0] == 7, "reusable after clear");
 
     // 20 simultaneous shared borrows of `x` held across a write to `x` exercise >16 loan sort/dedup.

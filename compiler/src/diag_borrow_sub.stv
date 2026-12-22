@@ -152,6 +152,20 @@ pub fn local_name(s: &Src, b: usize, loc: u32, out: &mut vec.Vec<u8>) {
     }
 }
 
+// Whether local loc of body b is a parameter, or a capture of one (a capture's node is its
+// origin's declaration): a binding that cannot be declared `mut` (E0025).
+pub fn is_param_binding(s: &Src, b: usize, loc: u32) -> bool {
+    let l0 = s.m.lo(b, mir.P_LOCAL);
+    if (loc as usize) >= s.m.hi(b, mir.P_LOCAL) - l0 { return false; }
+    let lr = l0 + loc as usize;
+    let role = s.m.l_role.as_slice()[lr];
+    if role == mir.R_PARAM { return true; }
+    let lnode = s.m.l_node.as_slice()[lr];
+    if role != mir.R_CAPTURE || lnode == NONE { return false; }
+    let k = consteval.kind(s.tree, lnode as usize);
+    return k == node_kinds.KIND_PARAM || k == node_kinds.KIND_SELF_PARAM;
+}
+
 pub fn param_name(s: &Src, b: usize, param: u32, out: &mut vec.Vec<u8>) {
     let l0 = s.m.lo(b, mir.P_LOCAL);
     let nl = s.m.hi(b, mir.P_LOCAL) - l0;

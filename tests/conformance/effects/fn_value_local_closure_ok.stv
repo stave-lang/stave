@@ -1,0 +1,48 @@
+// A closure literal that is only called and copied between locals reaches no untracked place, so
+// a call through a fn value read from an `Option`, a `vec.Vec`, or an array of its type reaches
+// the values stored there and not the closure: no call cycle runs through it, also when the
+// closure is nested in another or passed to a fn that only calls it.
+//~ STDOUT fn_value_local_closure_ok.stdout
+import std.io;
+import std.vec;
+
+fn a() {
+    io.print("a\n");
+}
+
+fn b() {
+    io.print("b\n");
+}
+
+fn run(f: fn()) {
+    f();
+}
+
+fn main() {
+    let in_option = fn() {
+        let o: Option<fn()> = Option.Some(a);
+        match o {
+            Option.Some(f) => { f(); }
+            Option.None => {}
+        }
+    };
+    in_option();
+    let in_vec = fn() {
+        let mut fs = vec.Vec::<fn()>.new();
+        fs.push(b);
+        let f = *fs.get_ref(0);
+        f();
+    };
+    let again = in_vec;
+    again();
+    let outer = fn() {
+        let inner = fn() {
+            let fs: [fn(); 2] = [a, b];
+            let f = fs[1];
+            f();
+        };
+        inner();
+    };
+    outer();
+    run(in_option);
+}

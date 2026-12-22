@@ -1,4 +1,5 @@
-// A `Once` init calls a call result that asks the same `Once`.
+// A `Once` init calls a call result that asks the same `Once` while the init holds it. The init
+// is only passed to `get_or_init`, so it is no member of the result's table: no call cycle.
 import std.io;
 import std.sync;
 
@@ -17,10 +18,10 @@ fn mk() -> fn() -> u32 {
 }
 
 fn init() -> u32 {
-    return mk()() + 1; //~ ERROR E1402
+    return mk()() + 1;
 }
 
 fn main() {
-    let v = *CFG.get_or_init(init);
+    let v = *CFG.get_or_init(init); //~ ERROR E1405
     io.print(f"{v}\n");
 }

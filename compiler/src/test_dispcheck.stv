@@ -69,6 +69,15 @@ test fn wrong_type_shapes() {
     debug.assert(test_kit.count(out.as_slice(), "E0") == 5, "one diagnostic per wrong arm");
 }
 
+test fn arm_with_other_from_clauses() {
+    let src = "fn from_a(a: &str) -> &str from a needs(avx2) { return a; }\nfn plain(a: &str) -> &str { return \"static\"; }\nfn other(a: &str) -> &str from a { return a; }\ndispatch fn d1(a: &str) -> &str { avx2 => from_a, _ => plain, }\ndispatch fn d2(a: &str) -> &str from a { _ => other, }\ndispatch fn d3(a: &str) -> &str { _ => other, }\nfn main() -> i32 { return 0; }\n";
+    let out = run(src, "x86_64-linux");
+    debug.assert(test_kit.has(out.as_slice(), "E0705 dispatch arm `main.from_a` has `from` clauses other than the dispatch's"), "a feature arm with a `from` clause the dispatch lacks");
+    debug.assert(test_kit.has(out.as_slice(), "E0705 dispatch arm `main.other` has `from` clauses other than the dispatch's"), "the `_` arm with one the dispatch lacks");
+    debug.assert(!test_kit.has(out.as_slice(), "dispatch arm has type"), "never two identical types");
+    debug.assert(test_kit.count(out.as_slice(), "E0") == 2, "one diagnostic per arm; the dispatch with the same clause is silent");
+}
+
 test fn default_against_needs_and_baseline() {
     let src = "fn f(x: u32) -> u32 needs(fma) { return x; }\nfn v(x: u32) -> u32 needs(v3) { return x; }\ndispatch fn a(x: u32) -> u32 { _ => f, }\ndispatch fn b(x: u32) -> u32 needs(fma) { _ => f, }\ndispatch fn c(x: u32) -> u32 { _ => v, }\nfn main() -> i32 { return 0; }\n";
     let v2 = run(src, "x86_64-linux");

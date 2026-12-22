@@ -510,6 +510,39 @@ test fn type_pos_field_vis_duplicate_fields_and_ctor_projection() {
     debug.assert(test_kit.has(msg.as_slice(), "`value` is private to module `std.cell`\n"), "E0106 std.cell module message");
 }
 
+test fn e0904_forms_name_their_kind() {
+    let src = "const A: u8 = match 3u8 { 3 => 1, _ => 2 };\nconst B: u32 = *&1u32;\nconst C: u32 = (fn() -> u32 { return 1; })();\nstatic S: u32 = 1;\nconst D: u32 = S;\nconst E: usize = f\"x\";\nfn main() -> i32 { return 0; }\n";
+    let (_, _, _, msg) = eval_src(src);
+    debug.assert(test_kit.count(msg.as_slice(), "const-expr contains an expression outside the const-expr forms\n") == 4, "a `match`, a deref, a closure, an f-string");
+    debug.assert(test_kit.count(msg.as_slice(), "const-expr contains a non-const item\n") == 1, "a static");
+}
+
+test fn e0203_float_fix_offers_f64_only_where_it_is_wider() {
+    let src = "const A: f64 = 1.7976931348623159e308;\nconst B: f32 = 1e400;\nconst C: f32 = 1e39;\nfn main() -> i32 { return 0; }\n";
+    // a float literal out of range in a const is reported by the type checker
+    let (_, _, d) = check_diags(src);
+    debug.assert(d.len() == 3, "one E0203 per literal out of range");
+    let fx = test_kit.fixes(&d);
+    debug.assert(test_kit.count(fx.as_slice(), "within the finite range of `f64`\n") == 1, "`f64` has no wider type");
+    debug.assert(test_kit.count(fx.as_slice(), "within the finite range of `f32`\n") == 1, "a literal `f64` cannot hold either");
+    debug.assert(test_kit.count(fx.as_slice(), "within the finite range of `f32`, or use `f64`\n") == 1, "a literal `f64` holds");
+}
+
+test fn e0904_size_past_64_bits() {
+    let src = "const A: [[u64; 4611686018427387904]; 4] = [[0; 4611686018427387904]; 4];\nconst B: [u64; 2305843009213693952] = [0; 2305843009213693952];\nconst C: [u8; 100000000] = [0; 100000000];\nconst D: [u8; 18446744073709551615] = [0; 18446744073709551615];\nfn main() -> i32 { return 0; }\n";
+    // the type checker reports the size of a const's data, once the const's evaluation ends
+    let (_, _, d) = check_diags(src);
+    let mut msg = vec.Vec::<u8>.new();
+    for i in 0..d.len() {
+        d.message(i, &mut msg);
+        msg.push(10);
+    }
+    debug.assert(test_kit.count(msg.as_slice(), "takes 2^64 bytes or more, more than 67,108,864\n") == 2, "a size past 64 bits, exactly 2^64 included");
+    debug.assert(test_kit.count(msg.as_slice(), "takes 100000000 bytes, more than 67,108,864\n") == 1, "a size that fits is printed");
+    debug.assert(test_kit.count(msg.as_slice(), "takes 18446744073709551615 bytes, more than 67,108,864\n") == 1, "the largest size that fits in 64 bits is a size, not an overflow");
+    debug.assert(d.len() == 4, "one report each");
+}
+
 test fn e0904_forms_and_cycles() {
     let src = "fn f() -> u32 { return 1; }\nstatic S: u32 = 1;\nconst A: u32 = if true then 1 else f();\nconst B: u32 = S;\nconst C: u32 = D + 1;\nconst D: u32 = C;\nconst E: u32 = match 1u32 { _ => 2 };\nconst F: u32 = fn() -> u32 { return 1; };\nconst G: u32 = 7;\nfn main() -> i32 { return 0; }\n";
     let (o, sg, d, msg) = eval_src(src);
@@ -519,8 +552,8 @@ test fn e0904_forms_and_cycles() {
     }
     debug.assert(n904 == 5, "one E0904 per form and one per cycle");
     debug.assert(test_kit.has(msg.as_slice(), "const-expr contains a call\n"), "a call in an arm not taken");
-    debug.assert(test_kit.has(msg.as_slice(), "const-expr contains a non-const item\n"), "a static and a `match`");
-    debug.assert(test_kit.has(msg.as_slice(), "const-expr contains a loop\n"), "a closure");
+    debug.assert(test_kit.has(msg.as_slice(), "const-expr contains a non-const item\n"), "a static");
+    debug.assert(test_kit.count(msg.as_slice(), "const-expr contains an expression outside the const-expr forms\n") == 2, "a `match` and a closure");
     debug.assert(test_kit.has(msg.as_slice(), "depends on itself\n"), "the cycle of C and D");
     let m = o.module("main");
     let c = &sg.cx.consts;

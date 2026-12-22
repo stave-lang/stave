@@ -1,0 +1,29 @@
+//~ CHECK-ONLY
+// E1401 for a fn item whose words are copied through an address held as a `usize` and called:
+// `quiet` denies `io` and reaches `noisy`, kept only in a struct field, through those words.
+import std.io;
+
+view struct S { f: fn() }
+
+fn stop() {}
+
+fn noisy() {
+    io.print("noisy\n");
+}
+
+fn quiet() without(io) { //~ ERROR E1401
+    let s = S.{ f: noisy };
+    let sa = &s as *const S as usize;
+    let sp = sa as *const [usize; 2];
+    let w: [usize; 2] = unsafe("sp is s: its two words are s.f") *sp;
+    let mut fs: [fn(); 1] = [stop];
+    let qa = &mut fs as *mut [fn(); 1] as usize;
+    let q = qa as *mut [usize; 2];
+    unsafe("q is fs: the two words of a fn()") { *q = w; }
+    let g = fs[0];
+    g();
+}
+
+fn main() {
+    quiet();
+}

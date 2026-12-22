@@ -1,0 +1,77 @@
+//~ STDOUT size_of_const_chains.stdout
+//~ EXIT 0
+// Consts sized by the const before them: a chain in source order, one in reverse order, one
+// through plain consts between its links (also in reverse order, two plain consts a link), a
+// const that asks two layouts, one whose second request has a request inside its argument, and
+// a struct whose field length ends a chain, with a const over that struct.
+import std.io;
+
+const N0: usize = 1;
+const N1: usize = size_of::<[u8; N0]>() + 1;
+const N2: usize = size_of::<[u16; N1]>() + 1;
+const N3: usize = size_of::<[u8; N2]>() * 2;
+const N4: usize = size_of::<[u32; N3]>() + size_of::<[u8; N1]>();
+const N5: usize = size_of::<[u8; N4]>() - 40;
+const N6: usize = align_of::<[u64; N5]>() + N5;
+
+const R3: usize = size_of::<[u8; R2]>() + 1;
+const R2: usize = size_of::<[u16; R1]>() + 1;
+const R1: usize = size_of::<[u8; R0]>() + 1;
+const R0: usize = 3;
+
+const P0: usize = 2;
+const Q1: usize = size_of::<[u8; P0]>();
+const P1: usize = Q1 + 1;
+const Q2: usize = size_of::<[u16; P1]>();
+const P2: usize = Q2 + 1;
+const Q3: usize = align_of::<[u64; P2]>() + size_of::<[u8; P2]>();
+
+const U3: usize = size_of::<[u16; V3]>();
+const V3: usize = T3 + 1;
+const T3: usize = U2 * 2;
+const U2: usize = size_of::<[u8; V2]>();
+const V2: usize = T2 + 1;
+const T2: usize = U1 + 1;
+const U1: usize = align_of::<[u32; V1]>() + V1;
+const V1: usize = T1 + 1;
+const T1: usize = U0 + 2;
+const U0: usize = 1;
+
+const X: usize = size_of::<u64>() + size_of::<[u8; size_of::<[u16; U1]>()]>();
+
+struct S {
+    pub a: [u8; N3],
+    pub b: u32,
+}
+
+const SS: usize = size_of::<S>();
+const ST: usize = size_of::<[u8; SS]>() + N6;
+
+fn main() -> i32 {
+    let n1 = N1;
+    let n2 = N2;
+    let n3 = N3;
+    let n4 = N4;
+    let n5 = N5;
+    let n6 = N6;
+    io.print(f"{n1} {n2} {n3} {n4} {n5} {n6}\n");
+    let r1 = R1;
+    let r2 = R2;
+    let r3 = R3;
+    io.print(f"{r1} {r2} {r3}\n");
+    let q1 = Q1;
+    let q2 = Q2;
+    let q3 = Q3;
+    io.print(f"{q1} {q2} {q3}\n");
+    let u1 = U1;
+    let u2 = U2;
+    let u3 = U3;
+    let x = X;
+    io.print(f"{u1} {u2} {u3} {x}\n");
+    let ss = SS;
+    let st = ST;
+    let xs: [u8; N4] = [7u8; N4];
+    let l = xs.len();
+    io.print(f"{ss} {st} {l}\n");
+    return 0;
+}

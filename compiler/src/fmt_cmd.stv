@@ -110,10 +110,11 @@ pub const ST_NONE: u8 = 255;
 // `inherited`, `callgraph`, `borrowck`, `mir`, `effects`, `lower`, `codegen`, `link`. A refusal
 // names the stage whose codes its gap may leave out. `typeck` also names a gap found after the
 // checker that stands for a type-check code the compiler does not word: an instance past the
-// instantiation limits (E0902), a call whose callee is not resolved, a body lowering finds marked
-// bad, a module the IR verifier rejects. `callgraph` names a graph cut at its node budget: no
-// recursion answer (E1402) nor any after it. `effects` names a report the effect sets cannot
-// give; `lower`, `codegen`, `link` the back end's own gaps.
+// instantiation limits or a call graph cut at or near stage0's node limit (E0902), a call whose
+// callee is not resolved, a body lowering finds marked bad, a module the IR verifier rejects.
+// `callgraph`, a gap of the call graph's own, ranks with `typeck`: no recursion answer (E1402)
+// nor any after it. `effects` names a report the effect sets cannot give; `lower`, `codegen`,
+// `link` the back end's own gaps.
 //
 // The codes final after a refusal naming stage: those of the stages before the returned one, at
 // most through borrowck (a build stopped at lowering or later is judged on those). Every

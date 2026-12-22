@@ -10,12 +10,14 @@ import diag_reg;
 import diag_sigs;
 import files;
 import holds;
+import layout;
 import sigs;
 import test_kit;
 import text;
 import ir.bytes;
 import ir.features;
 import ir.types;
+import ir.wremove;
 import std.debug;
 import std.idx;
 import std.mem;
@@ -197,6 +199,121 @@ test fn size_of_in_signatures() {
     debug.assert(fails(&oc, &c, "CA") && fails(&oc, &c, "UN"), "a layout on a cycle, or of an unsized type, fails");
     let (_, g) = build("fn f<T>(a: [u8; size_of::<T>()]) {}\nfn main() -> i32 { return 0; }\n");
     debug.assert(g.cx.skip == consteval.CV_NONE, "size_of of a type with params fails without a layout");
+}
+
+fn push_line(src: &mut vec.Vec<u8>, a: &str, i: u32, b: &str, j: u32, c: &str) {
+    src.extend_from_slice(mem.str_bytes(a));
+    text.push_u32(src, i);
+    src.extend_from_slice(mem.str_bytes(b));
+    text.push_u32(src, j);
+    src.extend_from_slice(mem.str_bytes(c));
+}
+
+// Consts N1..Nk, each `size_of::<[u8; Bi]>()` with `Bi = Ai + 1` and `Ai = N(i-1) + 1`: a link
+// reads the one before through two plain consts. Reversed, the last link comes first.
+fn chain_src(k: u32, rev: bool) -> vec.Vec<u8> {
+    let mut src = vec.Vec::<u8>.new();
+    if !rev { src.extend_from_slice(mem.str_bytes("const N0: usize = 1;\n")); }
+    for x in 1..(k + 1) {
+        let i = if rev then k + 1 - x else x;
+        if rev {
+            push_line(&mut src, "const N", i, ": usize = size_of::<[u8; B", i, "]>();\n");
+            push_line(&mut src, "const B", i, ": usize = A", i, " + 1;\n");
+            push_line(&mut src, "const A", i, ": usize = N", i - 1, " + 1;\n");
+        } else {
+            push_line(&mut src, "const A", i, ": usize = N", i - 1, " + 1;\n");
+            push_line(&mut src, "const B", i, ": usize = A", i, " + 1;\n");
+            push_line(&mut src, "const N", i, ": usize = size_of::<[u8; B", i, "]>();\n");
+        }
+    }
+    if rev { src.extend_from_slice(mem.str_bytes("const N0: usize = 1;\n")); }
+    src.extend_from_slice(mem.str_bytes("fn main() -> i32 { return 0; }\n"));
+    return src;
+}
+
+// A chain of size_of consts takes two rounds in either source order, also where each link reads
+// the one before through plain consts (the round that meets the requests, and the one that finds
+// them decided), and the rounds lower each request's argument at most twice.
+test fn size_of_chain_rounds() {
+    let k: u32 = 12;
+    for r in 0..2u32 {
+        let src = chain_src(k, r == 1);
+        let (o, sg) = build(text.string_of(src.as_slice()).as_str());
+        debug.assert(sg.cx.skip == consteval.CV_NONE && value_is(&o, &sg, "N12", false, 25), "N12 = 1 + 2 * 12");
+        debug.assert(sg.rounds == 2, "a chain through plain consts takes two rounds");
+        debug.assert(sg.tries <= 2 * k, "each request's argument is lowered at most twice");
+    }
+    let (o, sg) = build("const W2: usize = size_of::<[u8; W1]>() + W0;\nconst W1: usize = size_of::<[u16; W0]>();\nconst W0: usize = size_of::<[u8; 3]>();\nfn main() -> i32 { return 0; }\n");
+    debug.assert(value_is(&o, &sg, "W2", false, 9) && sg.rounds == 2, "a chain whose links read the one before directly");
+    let (op, sp) = build("const P: usize = size_of::<u64>() + size_of::<[u8; size_of::<u32>()]>();\nfn main() -> i32 { return 0; }\n");
+    debug.assert(value_is(&op, &sp, "P", false, 12) && sp.rounds == 2, "a request inside another's argument is decided in the same settle");
+}
+
+// Layout request rows are found by call node, also after a truncation drops some and a node gets
+// a row again, and among more rows than a first probe table holds.
+test fn layout_rows_by_node() {
+    let sc = consteval.no_scope();
+    let mut l = consteval.Lay.new();
+    l.add(40, 1, sc);
+    l.add(7, 1, sc);
+    l.add(90, 2, sc);
+    debug.assert(l.find(40) == 0 && l.find(7) == 1 && l.find(90) == 2 && l.find(8) == NONE, "each node its row");
+    l.truncate(1);
+    debug.assert(l.find(40) == 0 && l.find(7) == NONE && l.find(90) == NONE, "a dropped row is not found");
+    l.add(90, 2, sc);
+    l.add(7, 3, sc);
+    debug.assert(l.find(90) == 1 && l.find(7) == 2 && l.it.as_slice()[2] == 3, "a node added again has its new row");
+    for g in 100..400u32 {
+        l.add(g * 3, 4, sc);
+    }
+    let mut all = true;
+    for g in 100..400u32 {
+        if l.find(g * 3) != g - 97 || l.find(g * 3 + 1) != NONE { all = false; }
+    }
+    debug.assert(all, "many rows, each found by its node");
+    l.st.as_mut_slice()[1] = consteval.CV_OK;
+    l.st.as_mut_slice()[5] = consteval.CV_OK;
+    let mut c = consteval.Lay.new();
+    c.add(5, 0, sc);
+    c.copy_decided(&l);
+    debug.assert(c.len() == 2 && c.find(90) == 0 && c.find(306) == 1 && c.find(40) == NONE && c.find(5) == NONE, "a copy holds the decided rows, found by node");
+}
+
+// One closure and one layer serve layout questions in turn: a later root's closure holds only the
+// types no earlier one reached, and each answer is the one a fresh closure gives.
+test fn layouts_shared_across_questions() {
+    let (o, mut sg) = build("struct B { z: u16, w: u8 }\nstruct A { x: u32, b: B }\nstruct C { a: A, b: B, n: u64 }\nfn f(a: A, c: C, t: (B, u8)) {}\nfn main() -> i32 { return 0; }\n");
+    let fd = o.item(o.module("main"), "f") as usize;
+    let mut qs = vec.Vec::<u32>.new();
+    qs.extend_from_slice(sg.params.row(fd));
+    debug.assert(qs.len() == 3, "f has three params");
+    let sh = layout.shapes(&o.ds, sg.cx.ty.as_slice(), &sg.params, sg.cx.wait.as_slice());
+    let mut pa = layout.Parts.new();
+    let mut seen = vec.Vec::<bool>.new();
+    let mut lr = layout.Layer.new();
+    let mut news = vec.Vec::<vec.Vec<u32>>.new();
+    for k in 0..qs.len() {
+        let roots = [qs.as_slice()[k]];
+        let w = layout.closure_from(&mut sg.cx.tab, &sh, &mut pa, &roots, &mut seen);
+        lr.add(&sg.cx.tab, &sh, &pa, w.as_slice());
+        news.push(w);
+    }
+    let ta = qs.as_slice()[0];
+    let tc = qs.as_slice()[1];
+    let tt = qs.as_slice()[2];
+    let w1 = news.as_slice()[1].as_slice();
+    debug.assert(wremove.contains_u32(w1, tc) && !wremove.contains_u32(w1, ta), "C's closure holds C, not A, which an earlier question reached");
+    let w2 = news.as_slice()[2].as_slice();
+    debug.assert(w2.len() == 1 && w2[0] == tt, "(B, u8): only the tuple is new");
+    for k in 0..qs.len() {
+        let t = qs.as_slice()[k];
+        let roots = [t];
+        let mut pf = layout.Parts.new();
+        let wf = layout.closure(&mut sg.cx.tab, &sh, &mut pf, &roots);
+        let fresh = layout.layouts(&sg.cx.tab, &sh, &pf, wf.as_slice());
+        debug.assert(lr.ly.at(t, 0) == layout.LS_OK && fresh.at(t, 0) == layout.LS_OK, "every param has a layout");
+        debug.assert(lr.ly.size.as_slice()[t as usize] == fresh.size.as_slice()[t as usize] && lr.ly.aln.as_slice()[t as usize] == fresh.aln.as_slice()[t as usize], "the shared layer's answer is a fresh closure's");
+    }
 }
 
 // The requests of a round share the types they reach: each answer is the one it has alone.

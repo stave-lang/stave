@@ -154,7 +154,7 @@ pub fn empty_graph() -> FuncGraph {
 fn add_sides(m: &model.Module, bm: &bfacts_fold.BodyMap, fg: &mut FuncGraph, blk: u32, after: u32, sk: u8, sa: u32, sb: u32, a: bfacts_fold.Side, b: bfacts_fold.Side, w: arith.I128, eq: u32) {
     let (ok_a, ta) = bfacts_fold.side_term_no_emit(m, bm, a, NONE);
     let (ok_b, tb) = bfacts_fold.side_term_no_emit(m, bm, b, NONE);
-    if !ok_a || !ok_b || ta.node == tb.node { return; }
+    if !ok_a || !ok_b { return; }
     let (ok_wa, _, _, _, ka) = bfacts_fold.side_written(m, bm, a);
     let (ok_wb, _, _, _, kb) = bfacts_fold.side_written(m, bm, b);
     if !ok_wa || !ok_wb { return; }
@@ -163,6 +163,13 @@ fn add_sides(m: &model.Module, bm: &bfacts_fold.BodyMap, fg: &mut FuncGraph, blk
     let (ok_w1, w1) = arith.i128_checked_add(kb, w);
     let (ok_w2, wop) = if ok_w1 then arith.i128_checked_sub(w1, ka) else (false, arith.I128_ZERO);
     if !ok_f2 || !ok_w2 { return; }
+    // Sides on one node state `0 <= folded`. When that holds the fact says nothing. When it fails,
+    // no run reaches the points where the fact holds (past a condition or a check that refutes
+    // itself, or a call whose `ensures` row does, which never returns): its self-edge of negative
+    // weight is the cycle that shows it (`contradiction`) and a step every query there may take.
+    // A call's `requires` row is left out: that call fails its `requires` (E0218), and what follows
+    // it is judged on its own facts.
+    if ta.node == tb.node && (!arith.i128_is_neg(folded) || sk == witness.SRC_ARG) { return; }
     fg.frm.push(ta.node);
     fg.to.push(tb.node);
     fg.whi.push(folded.hi);
@@ -243,6 +250,9 @@ fn cond_facts(m: &model.Module, bm: &bfacts_fold.BodyMap, fg: &mut FuncGraph, c:
     } else if eff == 4 {
         add_le(m, bm, fg, blk, after, sk, sa, sb, bfacts_fold.side_val(x), bfacts_fold.side_val(y), arith.I128_ZERO, d);
         add_le(m, bm, fg, blk, after, sk, sa, sb, bfacts_fold.side_val(y), bfacts_fold.side_val(x), arith.I128_ZERO, d);
+    } else if eff == 5 && x.kind == y.kind && x.id == y.id {
+        // `v != v` never holds: stated as `v < v`, a self-edge (the checker reads it the same way).
+        add_le(m, bm, fg, blk, after, sk, sa, sb, bfacts_fold.side_val(x), bfacts_fold.side_val(y), arith.i128_from_i64(-1), NONE);
     }
 }
 
@@ -418,8 +428,11 @@ pub fn build(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, cl: &witne
     }
     // 6. Range lower for deduped `to != ZERO` start nodes
     let mut leave = vec.Vec::<u32>.new();
+    // A self-edge holds only where no run goes: it gives its node no lower bound for the rest of
+    // the body.
     for fi in 0..fg.frm.len() {
-        if fg.to.as_slice()[fi] != bfacts_fold.ZERO { leave.push(fg.frm.as_slice()[fi]); }
+        let to = fg.to.as_slice()[fi];
+        if to != bfacts_fold.ZERO && to != fg.frm.as_slice()[fi] { leave.push(fg.frm.as_slice()[fi]); }
     }
     if leave.len() > 0 {
         let lord = sort.sort_perm(leave.as_slice());
@@ -560,11 +573,21 @@ impl ProveScratch {
 
 pub fn prove_at_with(fg: &FuncGraph, g: &cfg.Cfg, blk: u32, at: u32, idx: bfacts_fold.Term, n: bfacts_fold.Term, emit_path: bool, ps: &mut ProveScratch, out_facts: &mut vec.Vec<u32>) -> Proof {
     debug.assert(witness.BOUNDS_STEP_LIMIT <= MAX_STEPS as% u32, "step limit fits ProveScratch");
+    let (pr, saw_self) = prove_pass(fg, g, blk, at, idx, n, emit_path, false, ps, out_facts);
+    if pr.kind != PR_NONE || !saw_self { return pr; }
+    // A self-edge on the way shows the point dead, and each turn around it lowers the distance.
+    // The first pass leaves self-edges out: a goal it proves keeps the proof it had without them.
+    return prove_pass(fg, g, blk, at, idx, n, emit_path, true, ps, out_facts).0;
+}
+
+// One bounded search for `idx < n`. Without `use_self` it takes no self-edge, and says whether it
+// passed one that holds.
+fn prove_pass(fg: &FuncGraph, g: &cfg.Cfg, blk: u32, at: u32, idx: bfacts_fold.Term, n: bfacts_fold.Term, emit_path: bool, use_self: bool, ps: &mut ProveScratch, out_facts: &mut vec.Vec<u32>) -> (Proof, bool) {
     let (ok_s, diff) = arith.i128_checked_sub(bfacts_fold.term_k(n), bfacts_fold.term_k(idx));
     let (ok_b, bound) = if ok_s then arith.i128_checked_sub(diff, arith.I128_ONE) else (false, arith.I128_ZERO);
-    if !ok_b { return PROOF_NONE; }
+    if !ok_b { return (PROOF_NONE, false); }
     let offset = Proof.{ kind: PR_OFFSET, cmp: NONE, has_base: idx.root != NONE, base: idx.root, khi: idx.khi, klo: idx.klo };
-    if idx.node == n.node && !arith.i128_is_neg(bound) { return offset; }
+    if idx.node == n.node && !arith.i128_is_neg(bound) { return (offset, false); }
 
     ps.reset();
     ps.insert(idx.node, 0);
@@ -578,6 +601,7 @@ pub fn prove_at_with(fg: &FuncGraph, g: &cfg.Cfg, blk: u32, at: u32, idx: bfacts
 
     let mut head: usize = 0;
     let mut steps: u32 = 0;
+    let mut saw_self = false;
     while head < ps.nwork {
         let u = ps.work[head];
         head = head + 1;
@@ -589,8 +613,12 @@ pub fn prove_at_with(fg: &FuncGraph, g: &cfg.Cfg, blk: u32, at: u32, idx: bfacts
         let fhi = search.upper_bound(fg.frm.as_slice(), u);
         for fi in flo..fhi {
             if !holds(g, fg.blk.as_slice()[fi], fg.after.as_slice()[fi], blk, at) { continue; }
+            if !use_self && fg.to.as_slice()[fi] == u {
+                saw_self = true;
+                continue;
+            }
             steps = steps + 1;
-            if steps > witness.BOUNDS_STEP_LIMIT { return PROOF_NONE; }
+            if steps > witness.BOUNDS_STEP_LIMIT { return (PROOF_NONE, saw_self); }
             let (ok_d, d) = arith.i128_checked_add(du, arith.I128.{ hi: fg.whi.as_slice()[fi], lo: fg.wlo.as_slice()[fi] });
             if !ok_d { continue; }
             let feq = fg.eq.as_slice()[fi];
@@ -613,7 +641,7 @@ pub fn prove_at_with(fg: &FuncGraph, g: &cfg.Cfg, blk: u32, at: u32, idx: bfacts
                         pr = pr - 1;
                     }
                 }
-                return if eq != NONE then Proof.{ kind: PR_LEN_EQ, cmp: eq, has_base: false, base: NONE, khi: 0, klo: 0 } else offset;
+                return (if eq != NONE then Proof.{ kind: PR_LEN_EQ, cmp: eq, has_base: false, base: NONE, khi: 0, klo: 0 } else offset, saw_self);
             }
             let st_to = ps.get(to);
             let better = st_to == NONE || arith.i128_lt(d, arith.I128.{ hi: ps.dist_hi[st_to as usize], lo: ps.dist_lo[st_to as usize] });
@@ -642,7 +670,7 @@ pub fn prove_at_with(fg: &FuncGraph, g: &cfg.Cfg, blk: u32, at: u32, idx: bfacts
             }
         }
     }
-    return PROOF_NONE;
+    return (PROOF_NONE, saw_self);
 }
 
 pub fn prove_at(fg: &FuncGraph, g: &cfg.Cfg, blk: u32, at: u32, idx: bfacts_fold.Term, n: bfacts_fold.Term, emit_path: bool, out_facts: &mut vec.Vec<u32>) -> Proof {
@@ -668,7 +696,7 @@ pub fn contradiction(fg: &FuncGraph, g: &cfg.Cfg, blk: u32, at: u32, seeds: &[u3
     } else {
         for fi in 0..fg.frm.len() {
             let sk = fg.sk.as_slice()[fi];
-            if (sk == witness.SRC_BRANCH || sk == witness.SRC_ASSERT) && holds(g, fg.blk.as_slice()[fi], fg.after.as_slice()[fi], blk, at) {
+            if (sk == witness.SRC_BRANCH || sk == witness.SRC_ASSERT) && fg.to.as_slice()[fi] != fg.frm.as_slice()[fi] && holds(g, fg.blk.as_slice()[fi], fg.after.as_slice()[fi], blk, at) {
                 let u = fg.frm.as_slice()[fi];
                 let mut seen = false;
                 for j in 0..starts.len() {
@@ -689,12 +717,22 @@ pub fn contradiction(fg: &FuncGraph, g: &cfg.Cfg, blk: u32, at: u32, seeds: &[u3
         let u = starts.as_slice()[i];
         let t = bfacts_fold.Term.{ node: u, khi: 0, klo: 0, root: NONE };
         let mark = out_facts.len();
-        let pr = prove_at_with(fg, g, blk, at, t, t, true, &mut ps, out_facts);
+        let pr = prove_pass(fg, g, blk, at, t, t, true, false, &mut ps, out_facts).0;
         if pr.kind != PR_NONE {
             out_nodes.push(u);
             return true;
         }
         out_facts.truncate(mark);
+    }
+    if seeds.len() > 0 { return false; }
+    // A self-edge that holds here is a cycle by itself; the search above leaves self-edges out.
+    for fi in 0..fg.frm.len() {
+        let u = fg.frm.as_slice()[fi];
+        if u == fg.to.as_slice()[fi] && arith.i128_is_neg(arith.I128.{ hi: fg.whi.as_slice()[fi], lo: fg.wlo.as_slice()[fi] }) && holds(g, fg.blk.as_slice()[fi], fg.after.as_slice()[fi], blk, at) {
+            out_nodes.push(u);
+            out_facts.push(fi as% u32);
+            return true;
+        }
     }
     return false;
 }

@@ -1,0 +1,10 @@
+//~ CHECK-ONLY
+// Compile-time data whose size does not fit in 64 bits is E0904 `size-over`, which gives no byte
+// count; data of 2^64 - 1 bytes fits in 64 bits and is E0904 `size` with its count.
+const PAST: [[u64; 4611686018427387904]; 4] = [[0; 4611686018427387904]; 4]; //~ ERROR E0904
+const AT_2_64: [u64; 2305843009213693952] = [0; 2305843009213693952];        //~ ERROR E0904
+const MAX: [u8; 18446744073709551615] = [0; 18446744073709551615];           //~ ERROR E0904
+
+fn main() -> i32 {
+    return 0;
+}

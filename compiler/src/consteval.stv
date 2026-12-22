@@ -702,6 +702,13 @@ pub const EV_NOT_VALUE: u8 = 31;
 // E0201 case `type-args`: a path segment given another number of generic arguments than it
 // takes, at the arguments (none written: at the segment); `ty` the number taken, `x` given.
 pub const EV_TYPE_ARGS: u8 = 32;
+// E0904 case `size-over`: the size of a const's type does not fit in 64 bits, `ty` the type.
+pub const EV_DATA_OVER: u8 = 33;
+
+// Whether report code c is an E0904 for the size of a const's type (`EV_DATA_SIZE`, `EV_DATA_OVER`).
+pub fn is_data_size(c: u8) -> bool {
+    return c == EV_DATA_SIZE || c == EV_DATA_OVER;
+}
 
 pub const EM_OK: u8 = 0;
 pub const EM_NOT_FOUND: u8 = 1;
@@ -994,9 +1001,8 @@ fn push_embed_val(consts: &mut Consts, emb: &EmbedCache, eid: u32) -> u32 {
 
 // The `what` of an E0904 `EV_FORM`.
 pub const W_CALL: u32 = 0;
-pub const W_LOOP: u32 = 1;
-pub const W_NON_CONST: u32 = 2;
-pub const W_OUTSIDE: u32 = 3;
+pub const W_NON_CONST: u32 = 1;
+pub const W_OUTSIDE: u32 = 2;
 
 // A code whose report a later evaluation of the same row repeats (a type lowered again, a body
 // checked again): reported once per span.
@@ -1055,25 +1061,47 @@ pub struct Lay {
     pub it: vec.Vec<u32>,
     pub sc: vec.Vec<Scope>,
     pub met: vec.Vec<bool>,
+    // per call node: the row last added for it. A node has one row at a time (`add` follows a
+    // `find` that missed), and a truncation leaves the entries of the rows it drops: `find`
+    // checks the entry against `row`.
+    at: umap.Map,
 }
 
 impl Lay {
     pub fn new() -> Lay {
-        return Lay.{ row: vec.Vec::<u32>.new(), st: vec.Vec::<u8>.new(), size: vec.Vec::<u64>.new(), aln: vec.Vec::<u64>.new(), it: vec.Vec::<u32>.new(), sc: vec.Vec::<Scope>.new(), met: vec.Vec::<bool>.new() };
+        return Lay.{ row: vec.Vec::<u32>.new(), st: vec.Vec::<u8>.new(), size: vec.Vec::<u64>.new(), aln: vec.Vec::<u64>.new(), it: vec.Vec::<u32>.new(), sc: vec.Vec::<Scope>.new(), met: vec.Vec::<bool>.new(), at: umap.Map.new() };
     }
 
     pub fn len(&self) -> usize {
         return self.row.len();
     }
 
+    // The row of call node g, NONE.
     pub fn find(&self, g: u32) -> u32 {
-        for k in 0..self.row.len() {
-            if self.row.as_slice()[k] == g { return k as% u32; }
-        }
+        let r = self.at.get(g as u64);
+        if r != NONE && (r as usize) < self.row.len() && self.row.as_slice()[r as usize] == g { return r; }
         return NONE;
     }
 
+    // Makes this the rows of src that have a layout (`CV_OK`).
+    pub fn copy_decided(&mut self, src: &Lay) {
+        self.truncate(0);
+        self.at.reset();
+        for k in 0..src.len() {
+            if src.st.as_slice()[k] != CV_OK { continue; }
+            self.at.set(src.row.as_slice()[k] as u64, self.row.len() as% u32);
+            self.row.push(src.row.as_slice()[k]);
+            self.st.push(CV_OK);
+            self.size.push(src.size.as_slice()[k]);
+            self.aln.push(src.aln.as_slice()[k]);
+            self.it.push(src.it.as_slice()[k]);
+            self.sc.push(src.sc.as_slice()[k]);
+            self.met.push(src.met.as_slice()[k]);
+        }
+    }
+
     pub fn add(&mut self, g: u32, it: u32, sc: Scope) {
+        self.at.set(g as u64, self.row.len() as% u32);
         self.row.push(g);
         self.st.push(CV_LAYOUT);
         self.size.push(0);
@@ -1563,6 +1591,14 @@ pub fn float_fits(b: &[u8], fk: u32) -> bool {
     if !read { return true; }
     if f32_suffix { return bits & 0x7fff_ffff < 0x7f80_0000; }
     return float_mag_fits(bits & 0x7fff_ffff_ffff_ffff, fk);
+}
+
+// Whether float or int literal text b (a leading `-` allowed) is finite as an `f64`, whatever its
+// suffix. A number part no float reads fits.
+pub fn fits_f64(b: &[u8]) -> bool {
+    let lo: usize = if b.len() > 0 && b[0] == 45 then 1 else 0;
+    let (read, bits) = float_read(&b[lo..b.len()], false);
+    return !read || float_mag_fits(bits & 0x7fff_ffff_ffff_ffff, 2);
 }
 
 pub fn float_read(b: &[u8], single: bool) -> (bool, u64) {
@@ -2785,10 +2821,16 @@ fn check_size(cx: &mut Cx, tree: &ast.Ast, ds: &decls.Decls, ev: &mut Ev, n: usi
         ev.fail(CV_LAYOUT);
         return false;
     }
-    let bytes = if st == layout.LS_OK then sz else 0xffff_ffff_ffff_ffffu64;
+    // a type without a layout (a cycle, a depth past the limit) has its own error
+    if st != layout.LS_OK && st != layout.LS_OVER {
+        ev.fail(CV_FAIL);
+        return false;
+    }
     if cx.dfr.code == 0 && cx.rep.len() == ev.rep0 {
         let a = tree.tok.as_slice()[n];
-        cx.dfr = Defer.{ code: EV_DATA_SIZE, it: ev.it, lo: a, hi: tree.tok_end.as_slice()[n] - 1, ty: t, x: (bytes >> 32) as% u32, y: bytes as% u32 };
+        let over = st == layout.LS_OVER;
+        let bytes = if over then 0u64 else sz;
+        cx.dfr = Defer.{ code: if over then EV_DATA_OVER else EV_DATA_SIZE, it: ev.it, lo: a, hi: tree.tok_end.as_slice()[n] - 1, ty: t, x: (bytes >> 32) as% u32, y: bytes as% u32 };
     }
     ev.fail(CV_FAIL);
     return false;
@@ -4883,7 +4925,7 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
         }
         // `?` on a value the steps reached is no const form
         if tok_k == terminals.T_QUESTION {
-            ev.form(cx, tree, g, W_NON_CONST);
+            ev.form(cx, tree, g, W_OUTSIDE);
         } else {
             ev.fail(CV_FAIL);
         }
@@ -5333,7 +5375,7 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
             }
             // a range with one operand is that operand (above)
             if k == K_MATCH || k == K_RANGE {
-                ev.form(cx, tree, cur, W_NON_CONST);
+                ev.form(cx, tree, cur, W_OUTSIDE);
                 continue;
             }
             if k == K_UNARY {
@@ -5355,7 +5397,7 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
                     }
                 }
                 if op != terminals.T_MINUS && op != terminals.T_TILDE && op != terminals.T_BANG {
-                    ev.form(cx, tree, cur, W_NON_CONST);
+                    ev.form(cx, tree, cur, W_OUTSIDE);
                     continue;
                 }
                 fr.push(cur, hint, NO_TY);
@@ -5637,13 +5679,12 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
                     hint = ev.sub_want.as_slice()[slo as usize];
                     continue;
                 }
-                if op == terminals.T_FMT_LIT || op == terminals.T_KW_SELF {
+                if op == terminals.T_KW_SELF {
                     ev.form(cx, tree, cur, W_NON_CONST);
                     continue;
                 }
-                // a closure: its body is where loops are
-                if op == terminals.T_KW_FN {
-                    ev.form(cx, tree, cur, W_LOOP);
+                if op == terminals.T_FMT_LIT || op == terminals.T_KW_FN {
+                    ev.form(cx, tree, cur, W_OUTSIDE);
                     continue;
                 }
                 ev.fail(CV_FAIL);

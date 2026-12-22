@@ -919,3 +919,142 @@ test fn goals_of_negated_compares() {
     debug.assert(lt8.n == 1 && is_val(lt8.g0.lo, 0) && is_val(lt8.g0.hi, 1) && lt8.g0.is_lt, "8 nots over a < b: a < b");
     debug.assert(bfacts_fold.goals_of(&m, &bm, val_opnd(25)).n == 0, "9 nots: no goal");
 }
+
+test fn self_refuting_fact_is_a_negative_self_edge() {
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" release checked",
+        "type t0 int u 64",
+        "type t1 bool",
+        "fn @0 a.selfe(t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = add t0 %0 1",
+        "  %3 = gt t1 %2 %0",
+        "  cbr %3 b2() b1()",
+        "b1():",
+        "  %4 = lt t1 %0 %1",
+        "  cbr %4 b3() b2()",
+        "b2():",
+        "  ret 0",
+        "b3():",
+        "  check.bounds () %2 %1",
+        "  %5 = lt t1 %0 %2",
+        "  cbr %5 b4() b2()",
+        "b4():",
+        "  ret %0",
+        "}",
+    ];
+    let m = parse_lines(&lines);
+    let bm = bfacts_fold.body_map(&m, 0);
+    let g = cfg.of(&m, 0);
+    let cl = bsummary.claims_new(1);
+    let mut ca = bfacts.cache_new();
+    let fg = bfacts.build(&m, &bm, &g, &cl, &mut ca);
+    // `!(%0 + 1 > %0)` folds to `%0 <= %0 - 1` (kept, weight -1); `%0 < %0 + 1` to `%0 <= %0`
+    // (always true, dropped).
+    let mut selfs: usize = 0;
+    let mut self_at: usize = 0;
+    for fi in 0..fg.frm.len() {
+        if fg.frm.as_slice()[fi] == fg.to.as_slice()[fi] {
+            selfs = selfs + 1;
+            self_at = fi;
+        }
+    }
+    debug.assert(selfs == 1, "one self-edge: the refuting branch fact");
+    let neg1 = arith.i128_from_i64(-1);
+    debug.assert(fg.frm.as_slice()[self_at] == bfacts_fold.val_node(0) && fg.blk.as_slice()[self_at] == 1 && fg.sk.as_slice()[self_at] == witness.SRC_BRANCH, "self-edge on %0 in b1");
+    debug.assert(fg.whi.as_slice()[self_at] == neg1.hi && fg.wlo.as_slice()[self_at] == neg1.lo, "self-edge weight -1");
+
+    let empty_seeds: [u32; 0] = [];
+    let mut cnodes = vec.Vec::<u32>.new();
+    let mut cfacts = vec.Vec::<u32>.new();
+    debug.assert(!bfacts.contradiction(&fg, &g, 0, NONE, &empty_seeds, &mut cnodes, &mut cfacts), "b0 is live");
+    debug.assert(bfacts.contradiction(&fg, &g, 3, NONE, &empty_seeds, &mut cnodes, &mut cfacts), "b3 is under the refuting fact");
+    debug.assert(cnodes.len() == 1 && cnodes.as_slice()[0] == bfacts_fold.val_node(0) && cfacts.len() == 1 && cfacts.as_slice()[0] as usize == self_at, "the cycle is the one self-edge");
+
+    // `%0 + 1 < %1` takes the self-edge once before `%0 < %1`; the checker accepts the chain.
+    let mut w = bfacts_fold.new_witness(0, &g);
+    let pr = finish_remove_bound(&m, &bm, &fg, &g, 3, &mut w);
+    debug.assert(pr.kind == bfacts.PR_OFFSET, "check under the refuting fact is proven");
+    debug.assert(wcheck.check_func(&m, &w).is_ok(), "self-edge step passes wcheck");
+
+    // `x < x` is a self-edge as written too: the checker re-derives `%0 <= %0 - 1` from the branch.
+    let wr_lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" release checked",
+        "type t0 int u 64",
+        "type t1 bool",
+        "fn @0 a.selfw(t0, t0) {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = le t1 %0 %1",
+        "  cbr %2 b1() b3()",
+        "b1():",
+        "  %3 = lt t1 %0 %0",
+        "  cbr %3 b2() b3()",
+        "b2():",
+        "  check.bounds () %0 %1",
+        "  ret",
+        "b3():",
+        "  ret",
+        "}",
+    ];
+    let mw = parse_lines(&wr_lines);
+    let bmw = bfacts_fold.body_map(&mw, 0);
+    let gw = cfg.of(&mw, 0);
+    let fgw = bfacts.build(&mw, &bmw, &gw, &cl, &mut ca);
+    let mut ww = bfacts_fold.new_witness(0, &gw);
+    let prw = finish_remove_bound(&mw, &bmw, &fgw, &gw, 2, &mut ww);
+    debug.assert(prw.kind == bfacts.PR_OFFSET, "`%0 <= %1` and `%0 < %0` prove `%0 < %1`");
+    let mut wself = false;
+    for e in 0..ww.e_fk.len() {
+        if ww.e_sk.as_slice()[e] == witness.SRC_BRANCH && ww.e_fk.as_slice()[e] == ww.e_tk.as_slice()[e] && ww.e_fa.as_slice()[e] == ww.e_ta.as_slice()[e] { wself = true; }
+    }
+    debug.assert(wself, "the chain holds a written self-edge");
+    debug.assert(wcheck.check_func(&mw, &ww).is_ok(), "written self-edge passes wcheck");
+
+    // `x != x` never holds: its branch states `x < x` in both the prover and the checker.
+    let ne_lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" release checked",
+        "type t0 int u 64",
+        "type t1 bool",
+        "fn @0 a.selfne(t0, t0) {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = le t1 %0 %1",
+        "  cbr %2 b1() b3()",
+        "b1():",
+        "  %3 = ne t1 %0 %0",
+        "  cbr %3 b2() b3()",
+        "b2():",
+        "  check.bounds () %0 %1",
+        "  ret",
+        "b3():",
+        "  ret",
+        "}",
+    ];
+    let mn = parse_lines(&ne_lines);
+    let bmn = bfacts_fold.body_map(&mn, 0);
+    let gn = cfg.of(&mn, 0);
+    let fgn = bfacts.build(&mn, &bmn, &gn, &cl, &mut ca);
+    cnodes.clear();
+    cfacts.clear();
+    debug.assert(bfacts.contradiction(&fgn, &gn, 2, NONE, &empty_seeds, &mut cnodes, &mut cfacts), "`x != x` refutes itself");
+    let mut wn = bfacts_fold.new_witness(0, &gn);
+    let prn = finish_remove_bound(&mn, &bmn, &fgn, &gn, 2, &mut wn);
+    debug.assert(prn.kind == bfacts.PR_OFFSET, "`%0 <= %1` and `%0 != %0` prove `%0 < %1`");
+    debug.assert(wcheck.check_func(&mn, &wn).is_ok(), "`x != x` self-edge passes wcheck");
+
+    // A self-edge on a node past the first `CYCLE_STARTS` start nodes is still a contradiction.
+    let mc = parse_buf(mem.str_bytes("stave.ir 4 \"x86_64-linux-v2\" release checked\nfn @0 a.z() {\nb0():\n  ret\n}\n"));
+    let gc = cfg.of(&mc, 0);
+    let mut fg_many = bfacts.empty_graph();
+    for k in 0u32..(bfacts.CYCLE_STARTS as% u32) {
+        push_test_fg_edge(&mut fg_many, bfacts_fold.val_node(100 + k), bfacts_fold.val_node(200 + k), 0);
+    }
+    push_test_fg_edge(&mut fg_many, bfacts_fold.val_node(999), bfacts_fold.val_node(999), 0);
+    cnodes.clear();
+    cfacts.clear();
+    debug.assert(!bfacts.contradiction(&fg_many, &gc, 0, NONE, &empty_seeds, &mut cnodes, &mut cfacts), "a self-edge of weight 0 is no contradiction");
+    let last = fg_many.frm.len() - 1;
+    fg_many.whi.as_mut_slice()[last] = neg1.hi;
+    fg_many.wlo.as_mut_slice()[last] = neg1.lo;
+    debug.assert(bfacts.contradiction(&fg_many, &gc, 0, NONE, &empty_seeds, &mut cnodes, &mut cfacts), "negative self-edge past the starts found");
+    debug.assert(cnodes.len() == 1 && cnodes.as_slice()[0] == bfacts_fold.val_node(999) && cfacts.len() == 1 && cfacts.as_slice()[0] as usize == last, "the scan reports the self-edge");
+}

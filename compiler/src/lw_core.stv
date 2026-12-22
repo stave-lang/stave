@@ -2138,23 +2138,7 @@ impl lw.Lower {
         ev.ready.extend_from_slice(src.ready.as_slice());
         ev.wait.clear();
         ev.wait.extend_from_slice(src.wait.as_slice());
-        ev.lay.row.clear();
-        ev.lay.st.clear();
-        ev.lay.size.clear();
-        ev.lay.aln.clear();
-        ev.lay.it.clear();
-        ev.lay.sc.clear();
-        ev.lay.met.clear();
-        for k in 0..src.lay.len() {
-            if src.lay.st.as_slice()[k] != consteval.CV_OK { continue; }
-            ev.lay.row.push(src.lay.row.as_slice()[k]);
-            ev.lay.st.push(consteval.CV_OK);
-            ev.lay.size.push(src.lay.size.as_slice()[k]);
-            ev.lay.aln.push(src.lay.aln.as_slice()[k]);
-            ev.lay.it.push(src.lay.it.as_slice()[k]);
-            ev.lay.sc.push(src.lay.sc.as_slice()[k]);
-            ev.lay.met.push(src.lay.met.as_slice()[k]);
-        }
+        ev.lay.copy_decided(&src.lay);
         ev.sf_lo.clear();
         ev.sf_lo.extend_from_slice(src.sf_lo.as_slice());
         ev.sf_n.clear();
@@ -2201,15 +2185,7 @@ impl lw.Lower {
 
     pub fn lt_restore_ev(&mut self, lay0: usize, vk0: usize, kids0: usize, str0: usize) {
         let ev = &mut self.s_core.ev;
-        if ev.lay.len() > lay0 {
-            ev.lay.row.truncate(lay0);
-            ev.lay.st.truncate(lay0);
-            ev.lay.size.truncate(lay0);
-            ev.lay.aln.truncate(lay0);
-            ev.lay.it.truncate(lay0);
-            ev.lay.sc.truncate(lay0);
-            ev.lay.met.truncate(lay0);
-        }
+        ev.lay.truncate(lay0);
         ev.consts.truncate_pool(vk0, kids0, str0);
         ev.consts.last_val = NONE;
     }

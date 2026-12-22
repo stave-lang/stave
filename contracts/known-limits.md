@@ -341,6 +341,13 @@ that would run.
   each check collects the trait questions it can ask, and the next one starts with their answers. A
   body that still waits after the 64th leaves the expressions that depend on a missing answer
   untyped (`?` in the `types` dump), and stage1 reports no diagnostic for them.
+- stage1 refuses (exit 2, stage `typeck`) a program whose call graph reaches 2,097,152 nodes,
+  where stage0 reports E0902 case `graph`, and one whose graph has more than a tenth of that
+  when the graph may lack some of stage0's nodes (a body or call it does not decide). Reaching the
+  limit is slow when instances branch: a `Drop` impl of `W<T>` that makes a `W<Option<T>>` and a
+  `W<Option<(T, u8)>>`, and a `main` that makes a `W<u32>` (15 lines), is refused after about
+  75 s and 5 GB: the graph spends about six times as long on each of its nodes as on a plain fn's.
+  Stop the type arguments from growing.
 - `thread.par_for` and `par_for_mut` start their threads at every call and join them before
   returning; there is no pool. A call uses one worker per CPU of the affinity mask, the caller
   included, and at most one per index. A call in a loop pays the thread starts every time, and a

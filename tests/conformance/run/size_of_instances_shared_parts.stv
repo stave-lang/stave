@@ -1,0 +1,51 @@
+//~ STDOUT size_of_instances_shared_parts.stdout
+//~ EXIT 0
+// `size_of` / `align_of` in generic instances and in plain code, asked for in an order where a
+// later type is part of an earlier one, holds one, or shares parts with one: every answer is the
+// one the type has alone.
+import std.io;
+
+struct In {
+    pub a: u8,
+    pub b: u64,
+}
+
+struct Out {
+    pub i: In,
+    pub c: u16,
+}
+
+struct Wrap<T> {
+    pub v: T,
+    pub tag: u8,
+}
+
+fn sz<T>() -> u64 {
+    return size_of::<T>() as u64;
+}
+
+fn al<T>() -> u64 {
+    return align_of::<T>() as u64;
+}
+
+fn main() -> i32 {
+    let a = sz::<Wrap<Out>>();
+    let b = sz::<Out>();
+    let c = sz::<In>();
+    let d = sz::<(In, Out)>();
+    let e = sz::<[Out; 3]>();
+    let f = sz::<Wrap<Wrap<u16>>>();
+    let g = sz::<Wrap<u16>>();
+    let h = sz::<[Wrap<In>; 2]>();
+    let i = sz::<Wrap<[u8; 5]>>();
+    let j = al::<Wrap<[u8; 5]>>();
+    let k = al::<Wrap<Out>>();
+    let l = al::<Wrap<u16>>();
+    io.print(f"{a} {b} {c} {d} {e} {f} {g} {h} {i} {j} {k} {l}\n");
+    let m = size_of::<Wrap<In>>();
+    let n = size_of::<Out>();
+    let o = align_of::<[Wrap<Wrap<u16>>; 4]>();
+    let p = size_of::<[Wrap<Wrap<u16>>; 4]>();
+    io.print(f"{m} {n} {o} {p}\n");
+    return 0;
+}

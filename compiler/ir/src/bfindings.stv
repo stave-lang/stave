@@ -717,9 +717,18 @@ pub fn finding_code(m: &model.Module, found: &Findings, idx: usize) -> u16 {
     let cl = found.clause.as_slice()[idx];
     let rf = found.refuted.as_slice()[idx];
     if cl == bprove.CL_REQ && rf { return DIAG_E0215; }
-    if cl == bprove.CL_REQ && !rf && !found.traps.as_slice()[idx] { return DIAG_E0216; }
+    if cl == bprove.CL_REQ && !rf && !found.traps.as_slice()[idx] && !has_refuted_requires(found, f as% u32) { return DIAG_E0216; }
     if cl == bprove.CL_ENS && rf { return DIAG_E0217; }
     return DIAG_NONE;
+}
+
+// A fn with an E0215 gets no E0216: a `requires` after the refuted one may be implied only through
+// it, and cutting that conjunct would lose it once the refuted one is corrected.
+fn has_refuted_requires(found: &Findings, f: u32) -> bool {
+    for i in 0..found.func.len() {
+        if found.func.as_slice()[i] == f && found.refuted.as_slice()[i] && found.clause.as_slice()[i] == bprove.CL_REQ { return true; }
+    }
+    return false;
 }
 
 // Per-fn flag of non-generic functions having a refuted `requires` (`E0215`).

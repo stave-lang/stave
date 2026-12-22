@@ -40,9 +40,11 @@ pub struct Tq {
     // the fields and variants of every decl sorted by (parent, index): keys and decls
     pub mem_k: vec.Vec<u64>,
     pub mem_d: vec.Vec<u32>,
-    // the types `has_layout` answered, and the answers
-    lay_t: vec.Vec<u32>,
-    lay_ok: vec.Vec<bool>,
+    // the types laid out so far (`layout_of`), by type: each question lays out only what no
+    // earlier one reached, so a program's layouts cost its types once, not once per question;
+    // `lay.ly` holds the layout of every type a question reached
+    lay_seen: vec.Vec<bool>,
+    pub lay: layout.Layer,
     // the environment of the body being checked, once made
     env_ok: bool,
     env: u32,
@@ -68,8 +70,8 @@ pub fn new(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.M
         pa: layout.Parts.new(),
         mem_k: mem_k,
         mem_d: mem_d,
-        lay_t: vec.Vec::<u32>.new(),
-        lay_ok: vec.Vec::<bool>.new(),
+        lay_seen: vec.Vec::<bool>.new(),
+        lay: layout.Layer.new(),
         env_ok: false,
         env: 0,
         pending: false,
@@ -173,16 +175,18 @@ impl Tq {
 
     // Whether type t (no generic params) has a layout, stage0's `layout_of`.
     pub fn has_layout(&mut self, tab: &mut types.Table, t: u32) -> bool {
-        for k in 0..self.lay_t.len() {
-            if self.lay_t.as_slice()[k] == t { return self.lay_ok.as_slice()[k]; }
-        }
-        let roots = [t];
-        let w = layout.closure(tab, &self.sh, &mut self.pa, &roots);
-        let ly = layout.layouts(tab, &self.sh, &self.pa, w.as_slice());
-        let ok = ly.at(t, 0) == layout.LS_OK;
-        self.lay_t.push(t);
-        self.lay_ok.push(ok);
+        let (ok, _, _) = self.layout_of(tab, t);
         return ok;
+    }
+
+    // Whether type t (no generic params) has a layout, and its size and alignment in bytes. The
+    // table gains the fields' types of what t reaches.
+    pub fn layout_of(&mut self, tab: &mut types.Table, t: u32) -> (bool, u64, u64) {
+        let roots = [t];
+        let w = layout.closure_from(tab, &self.sh, &mut self.pa, &roots, &mut self.lay_seen);
+        self.lay.add(tab, &self.sh, &self.pa, w.as_slice());
+        if self.lay.ly.at(t, 0) != layout.LS_OK { return (false, 0, 0); }
+        return (true, self.lay.ly.size.as_slice()[t as usize], self.lay.ly.aln.as_slice()[t as usize]);
     }
 
     // Expands and decides every goal asked so far.

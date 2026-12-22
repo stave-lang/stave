@@ -1058,13 +1058,13 @@ test fn copies_of_one_fn_repeating_a_cycle_give_one_error() {
     }
 }
 
-test fn a_cycle_through_a_once_fn_value_is_reported() {
-    // a cycle through a fn value a `Once` calls: the graph is whole and every body's error state
-    // decided, so `check` and `effects` print stage0's E1402, no report
-    let want = ":24:12: error[E1402]: recursive call cycle `main.init -> main.init`: `main.init` is not a `rec fn`\n  :24:12: `main.init` calls the next fn of the cycle here\n  fix: mark every fn of the recursion `rec fn` (its depth then has no static bound), or rewrite it as a loop\n";
+test fn a_once_reentered_through_a_fn_value_is_reported() {
+    // a `Once` init calls a fn value written by `*p` that asks the same `Once`: the init is only
+    // passed to `get_or_init`, so no call cycle; `check` and `effects` print E1405, exit 1
+    let want = ":29:18: error[E1405]: `main.main` acquires `Once<u32, 1>` (rank 1) while it holds `Once<u32, 1>` (rank 1): locks are taken in increasing rank order\n  :29:18: acquires rank 1 here\n  :25:12: call on the way\n  :14:17: call on the way\n  fix: release the guard before this call, give `Once<u32, 1>` a rank above 1, or take two mutexes of one rank together with `sync.lock_pair`\n";
     for k in 0u32..2u32 {
         let r = run_root_in("tests/conformance/effects/fn_value_writes/once_ptr_store.stv", false, k == 1u32);
-        debug.assert(r.code == fmt_cmd.EXIT_USER && r.effects.is_none() && text.eq_str(without_file(r.err.as_slice(), "once_ptr_store.stv").as_slice(), want), "check and effects print stage0's E1402, exit 1");
+        debug.assert(r.code == fmt_cmd.EXIT_USER && text.eq_str(without_file(r.err.as_slice(), "once_ptr_store.stv").as_slice(), want), "check and effects print E1405, exit 1");
     }
 }
 

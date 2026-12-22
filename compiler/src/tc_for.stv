@@ -3,7 +3,7 @@
 // a place (`for_place`), and from them E0219 (a source that is none, or a chunk loop over a range
 // or an iterator), E0601 (a chunk loop over an array or sequence without a tail clause, whose
 // length is not a multiple of the lanes; case `element-loop`: a tail clause on a loop that is no
-// chunk loop), and, for a `&mut` chunk binding, E0503 case `shared-ref` (a `&` sequence) or E0219
+// chunk loop), and, for a `&mut` chunk binding, E0503 case `shared-ref-borrow` (a `&` sequence) or E0219
 // case `mut-chunk` (an array value), and E0201 when the lanes' type is not the source's element.
 // Decided once, at the loop's body; the place answer is the loop's kind's too (`for_fact`). A loop
 // whose rules are not decided here (a source or annotation not known, a place not told from a
@@ -68,7 +68,7 @@ pub const W_RESULT: u32 = 3;
 // the shape is the loop's; not decided from the declaration (a result of a param type)
 pub const W_OK: u32 = 4;
 pub const W_OPEN: u32 = 5;
-// E0601 case `element-loop` (n = the tail clause row); E0503 case `shared-ref` (n = the source
+// E0601 case `element-loop` (n = the tail clause row); E0503 case `shared-ref-borrow` (n = the source
 // row).
 pub const C_ELEMENT_LOOP: u8 = 1;
 pub const C_SHARED_REF: u8 = 1;

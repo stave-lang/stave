@@ -1042,12 +1042,7 @@ pub fn layout_in(tab: &mut types.Table, tq: &mut tc_traits.Tq, st: &mut St, t: u
     if t as usize >= tab.len() { return (false, 0, 0); }
     let m = st.tb.lay.get(t as u64);
     if m != NONE { return (st.tb.lay_ok.as_slice()[m as usize], st.tb.lay_size.as_slice()[m as usize], st.tb.lay_aln.as_slice()[m as usize]); }
-    let roots = [t];
-    let w = layout.closure(tab, &tq.sh, &mut tq.pa, &roots);
-    let ly = layout.layouts(tab, &tq.sh, &tq.pa, w.as_slice());
-    let ok = ly.at(t, 0) == layout.LS_OK;
-    let size = if ok then ly.size.as_slice()[t as usize] else 0u64;
-    let aln = if ok then ly.aln.as_slice()[t as usize] else 0u64;
+    let (ok, size, aln) = tq.layout_of(tab, t);
     let _ = st.tb.lay.insert(t as u64, st.tb.lay_ok.len() as% u32);
     st.tb.lay_ok.push(ok);
     st.tb.lay_size.push(size);

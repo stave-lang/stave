@@ -1,0 +1,35 @@
+//~ CHECK-ONLY
+// One body calls many instances of one generic fn: each call site is the edge to its own
+// instance. Only the `String` instance allocates (`needs_drop::<T>()` holds for it alone), so
+// only the fn that calls it breaks its `without(alloc)`.
+import std.string;
+import std.vec;
+
+fn f<T>(x: &T) -> u64 {
+    if needs_drop::<T>() {
+        let mut v = vec.Vec::<u8>.new();
+        v.push(1u8);
+        return v.len() as u64;
+    }
+    return size_of::<T>() as u64;
+}
+
+fn plain(a1: &[u8; 1], a2: &[u8; 2], a3: &[u8; 3], a4: &[u8; 4], a5: &[u8; 5], a6: &[u8; 6]) -> u64 without(alloc) {
+    return f::<[u8; 1]>(a1) +% f::<[u8; 2]>(a2) +% f::<[u8; 3]>(a3) +% f::<[u8; 4]>(a4) +% f::<[u8; 5]>(a5) +% f::<[u8; 6]>(a6);
+}
+
+fn mixed(a1: &[u8; 1], a2: &[u8; 2], s: &string.String, a3: &[u8; 3], a4: &[u8; 4]) -> u64 without(alloc) { //~ ERROR E1401
+    return f::<[u8; 1]>(a1) +% f::<[u8; 2]>(a2) +% f::<string.String>(s) +% f::<[u8; 3]>(a3) +% f::<[u8; 4]>(a4);
+}
+
+fn main() -> i32 {
+    let a1 = [0u8; 1];
+    let a2 = [0u8; 2];
+    let a3 = [0u8; 3];
+    let a4 = [0u8; 4];
+    let a5 = [0u8; 5];
+    let a6 = [0u8; 6];
+    let s = string.String.new();
+    let r = plain(&a1, &a2, &a3, &a4, &a5, &a6) +% mixed(&a1, &a2, &s, &a3, &a4);
+    return (r & 1) as% i32;
+}
