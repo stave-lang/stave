@@ -169,6 +169,139 @@ kernel fn cap_closure_and_acc(t: gpu.Thread1, n: u32, y: gpu.Out<u32>) {
     }
 }
 
+view struct BoxCapCl {
+    f: fn(u32) -> u32,
+    x: u32,
+}
+
+view struct BoxCapH {
+    f: fn(u32) -> u32,
+    x: u32,
+}
+
+view struct BoxNoCapCl {
+    f: fn(u32) -> u32,
+    x: u32,
+}
+
+view struct BoxNoCapH {
+    f: fn(u32) -> u32,
+    x: u32,
+}
+
+view struct BoxDirNoCap {
+    f: fn(u32) -> u32,
+    x: u32,
+}
+
+view struct BoxMutSib {
+    f: fn(u32) -> u32,
+    x: u32,
+}
+
+fn read_cap_h(b: &BoxCapH) -> u32 {
+    return b.x;
+}
+
+fn read_nocap_h(b: &BoxNoCapH) -> u32 {
+    return b.x;
+}
+
+fn read_dir_nocap(b: &BoxDirNoCap) -> u32 {
+    return b.x;
+}
+
+kernel fn whole_make_cap_in_cl(t: gpu.Thread1, n: u32, y: gpu.Out<u32>) {
+    let c = n;
+    let g = fn(x: u32) -> u32 { return x + c; };
+    let bx = BoxCapCl.{ f: g, x: n + 20u32 };
+    let h = fn(x: u32) -> u32 { return (bx.f)(x) + bx.x; };
+    let r = h(5u32);
+    match y.at(t) {
+        Option.Some(dst) => { *dst = r; }
+        Option.None => {}
+    }
+}
+
+kernel fn whole_make_cap_helper(t: gpu.Thread1, n: u32, y: gpu.Out<u32>) {
+    let c = n;
+    let g = fn(x: u32) -> u32 { return x + c; };
+    let bx = BoxCapH.{ f: g, x: n + 20u32 };
+    let r = (bx.f)(5u32) + read_cap_h(&bx);
+    match y.at(t) {
+        Option.Some(dst) => { *dst = r; }
+        Option.None => {}
+    }
+}
+
+kernel fn whole_make_nocap_in_cl(t: gpu.Thread1, n: u32, y: gpu.Out<u32>) {
+    let g = fn(x: u32) -> u32 { return x + 1u32; };
+    let bx = BoxNoCapCl.{ f: g, x: n + 20u32 };
+    let h = fn(x: u32) -> u32 { return (bx.f)(x) + bx.x; };
+    let r = h(5u32);
+    match y.at(t) {
+        Option.Some(dst) => { *dst = r; }
+        Option.None => {}
+    }
+}
+
+kernel fn whole_make_nocap_helper(t: gpu.Thread1, n: u32, y: gpu.Out<u32>) {
+    let g = fn(x: u32) -> u32 { return x + 1u32; };
+    let bx = BoxNoCapH.{ f: g, x: n + 20u32 };
+    let r = (bx.f)(5u32) + read_nocap_h(&bx);
+    match y.at(t) {
+        Option.Some(dst) => { *dst = r; }
+        Option.None => {}
+    }
+}
+
+kernel fn whole_make_direct_nocap(t: gpu.Thread1, n: u32, y: gpu.Out<u32>) {
+    let bx = BoxDirNoCap.{ f: fn(x: u32) -> u32 { return x + 2u32; }, x: n + 20u32 };
+    let r = (bx.f)(5u32) + read_dir_nocap(&bx);
+    match y.at(t) {
+        Option.Some(dst) => { *dst = r; }
+        Option.None => {}
+    }
+}
+
+kernel fn whole_make_mut_sib(t: gpu.Thread1, n: u32, y: gpu.Out<u32>) {
+    let c = n;
+    let g = fn(x: u32) -> u32 { return x + c; };
+    let mut bx = BoxMutSib.{ f: g, x: n + 20u32 };
+    bx.x = 40u32;
+    let r = (bx.f)(5u32) + bx.x;
+    match y.at(t) {
+        Option.Some(dst) => { *dst = r; }
+        Option.None => {}
+    }
+}
+
+kernel fn deep_chain_17(t: gpu.Thread1, n: u32, y: gpu.Out<u32>) {
+    let c = n;
+    let f0 = fn(x: u32) -> u32 { return x + c; };
+    let f1 = fn(x: u32) -> u32 { return f0(x) + 1u32; };
+    let f2 = fn(x: u32) -> u32 { return f1(x) + 1u32; };
+    let f3 = fn(x: u32) -> u32 { return f2(x) + 1u32; };
+    let f4 = fn(x: u32) -> u32 { return f3(x) + 1u32; };
+    let f5 = fn(x: u32) -> u32 { return f4(x) + 1u32; };
+    let f6 = fn(x: u32) -> u32 { return f5(x) + 1u32; };
+    let f7 = fn(x: u32) -> u32 { return f6(x) + 1u32; };
+    let f8 = fn(x: u32) -> u32 { return f7(x) + 1u32; };
+    let f9 = fn(x: u32) -> u32 { return f8(x) + 1u32; };
+    let f10 = fn(x: u32) -> u32 { return f9(x) + 1u32; };
+    let f11 = fn(x: u32) -> u32 { return f10(x) + 1u32; };
+    let f12 = fn(x: u32) -> u32 { return f11(x) + 1u32; };
+    let f13 = fn(x: u32) -> u32 { return f12(x) + 1u32; };
+    let f14 = fn(x: u32) -> u32 { return f13(x) + 1u32; };
+    let f15 = fn(x: u32) -> u32 { return f14(x) + 1u32; };
+    let f16 = fn(x: u32) -> u32 { return f15(x) + 1u32; };
+    let r = f16(5u32);
+    match y.at(t) {
+        Option.Some(dst) => { *dst = r; }
+        Option.None => {}
+    }
+}
+
 fn check_all(name: &str, dy: &gpu.Buf<u32>, want: u32) {
     let mut hy: [u32; 32] = [0u32; 32];
     match dy.to_host(&mut hy) {
@@ -302,5 +435,68 @@ fn main() -> i32 {
         Result.Err(e) => { fail_err("wait cap_closure_and_acc", e); }
     }
     check_all("cap_closure_and_acc", &dy, 15);
+    let l12 = match whole_make_cap_in_cl.launch(&s, gpu.Grid1.cover(32, 32), 3u32, &mut dy) {
+        Result.Ok(v) => v,
+        Result.Err(e) => fail_err("launch whole_make_cap_in_cl", e),
+    };
+    match l12.wait() {
+        Result.Ok(_) => {}
+        Result.Err(e) => { fail_err("wait whole_make_cap_in_cl", e); }
+    }
+    check_all("whole_make_cap_in_cl", &dy, 31);
+    let l13 = match whole_make_cap_helper.launch(&s, gpu.Grid1.cover(32, 32), 3u32, &mut dy) {
+        Result.Ok(v) => v,
+        Result.Err(e) => fail_err("launch whole_make_cap_helper", e),
+    };
+    match l13.wait() {
+        Result.Ok(_) => {}
+        Result.Err(e) => { fail_err("wait whole_make_cap_helper", e); }
+    }
+    check_all("whole_make_cap_helper", &dy, 31);
+    let l14 = match whole_make_nocap_in_cl.launch(&s, gpu.Grid1.cover(32, 32), 3u32, &mut dy) {
+        Result.Ok(v) => v,
+        Result.Err(e) => fail_err("launch whole_make_nocap_in_cl", e),
+    };
+    match l14.wait() {
+        Result.Ok(_) => {}
+        Result.Err(e) => { fail_err("wait whole_make_nocap_in_cl", e); }
+    }
+    check_all("whole_make_nocap_in_cl", &dy, 29);
+    let l15 = match whole_make_nocap_helper.launch(&s, gpu.Grid1.cover(32, 32), 3u32, &mut dy) {
+        Result.Ok(v) => v,
+        Result.Err(e) => fail_err("launch whole_make_nocap_helper", e),
+    };
+    match l15.wait() {
+        Result.Ok(_) => {}
+        Result.Err(e) => { fail_err("wait whole_make_nocap_helper", e); }
+    }
+    check_all("whole_make_nocap_helper", &dy, 29);
+    let l16 = match whole_make_direct_nocap.launch(&s, gpu.Grid1.cover(32, 32), 3u32, &mut dy) {
+        Result.Ok(v) => v,
+        Result.Err(e) => fail_err("launch whole_make_direct_nocap", e),
+    };
+    match l16.wait() {
+        Result.Ok(_) => {}
+        Result.Err(e) => { fail_err("wait whole_make_direct_nocap", e); }
+    }
+    check_all("whole_make_direct_nocap", &dy, 30);
+    let l17 = match whole_make_mut_sib.launch(&s, gpu.Grid1.cover(32, 32), 3u32, &mut dy) {
+        Result.Ok(v) => v,
+        Result.Err(e) => fail_err("launch whole_make_mut_sib", e),
+    };
+    match l17.wait() {
+        Result.Ok(_) => {}
+        Result.Err(e) => { fail_err("wait whole_make_mut_sib", e); }
+    }
+    check_all("whole_make_mut_sib", &dy, 48);
+    let l18 = match deep_chain_17.launch(&s, gpu.Grid1.cover(32, 32), 3u32, &mut dy) {
+        Result.Ok(v) => v,
+        Result.Err(e) => fail_err("launch deep_chain_17", e),
+    };
+    match l18.wait() {
+        Result.Ok(_) => {}
+        Result.Err(e) => { fail_err("wait deep_chain_17", e); }
+    }
+    check_all("deep_chain_17", &dy, 24);
     return 0;
 }

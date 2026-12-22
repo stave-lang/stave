@@ -599,3 +599,278 @@ test fn devirtualize_loop_header_def_when_store_dominates_load() {
     debug.assert(test_bounds.count_op(&m, k, irt.IR_T_KW_CALL) == 1, "direct call emitted");
     debug.assert(cg_drops.verify_msg(&mut m).len() == 0, "rewritten valid");
 }
+
+test fn devirtualize_and_split_whole_make_with_loaded_sibling() {
+    let lines = [
+        "stave.ir 4 \"gpu-sm86\" release checked",
+        "decl d0 struct m.BoxF",
+        "type t0 int u 32",
+        "type t1 ref mut t0",
+        "type t2 fntype t0 -> t0",
+        "type t3 adt d0",
+        "type t4 ref mut t3",
+        "type t5 ref t3",
+        "type t6 ref mut t2",
+        "type t7 ref t0",
+        "shape t3 struct t2 t0",
+        "fn @0 m.cl(t0, t1) -> t0 {",
+        "b0(%0: t0, %1: t1):",
+        "  %2 = load t0 %1",
+        "  %3 = add.wrap t0 %0 %2",
+        "  ret %3",
+        "}",
+        "fn @1 m.k(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = slot t1",
+        "  %2 = slot t4",
+        "  store () %1 %0",
+        "  %3 = fn.make t2 @0 %1",
+        "  %4 = make t3 %3 20",
+        "  store () %2 %4",
+        "  %5 = cast t5 %2",
+        "  %6 = addr.field t6 %2 0",
+        "  %7 = load t2 %6",
+        "  %8 = call.ind t0 %7 5",
+        "  %9 = addr.field t7 %5 1",
+        "  %10 = load t0 %9",
+        "  %11 = add.wrap t0 %8 %10",
+        "  ret %11",
+        "}",
+    ];
+    let mut m = load_ir(&lines);
+    let k = find_fn(&m, "m.k");
+    debug.assert(cg_drops.verify_msg(&mut m).len() == 0, "input valid");
+    lw_gpu.devirtualize(&mut m);
+    debug.assert(test_bounds.count_op(&m, k, irt.IR_T_CALL_DOT_IND) == 0, "whole-make call.ind rewritten");
+    debug.assert(test_bounds.count_op(&m, k, irt.IR_T_KW_CALL) == 1, "direct call emitted");
+    debug.assert(lw_gpu.drop_dead_stores(&mut m), "whole-make store split and fn.make dropped");
+    let _ = canon.canon_remap(&mut m);
+    let k2 = find_fn(&m, "m.k");
+    debug.assert(test_bounds.count_op(&m, k2, irt.IR_T_FN_DOT_MAKE) == 0, "dead fn.make removed");
+    debug.assert(test_bounds.count_op(&m, k2, irt.IR_T_KW_MAKE) == 0, "dead make removed");
+    debug.assert(test_bounds.count_op(&m, k2, irt.IR_T_KW_STORE) == 2, "env and sibling field stores remain");
+    debug.assert(cg_drops.verify_msg(&mut m).len() == 0, "split module valid");
+}
+
+test fn devirtualize_and_split_whole_make_with_nocap_o_func_and_loaded_sibling() {
+    let lines = [
+        "stave.ir 4 \"gpu-sm86\" release checked",
+        "decl d0 struct m.BoxF",
+        "type t0 int u 32",
+        "type t1 fntype t0 -> t0",
+        "type t2 adt d0",
+        "type t3 ref mut t2",
+        "type t4 ref t2",
+        "type t5 ref mut t1",
+        "type t6 ref t0",
+        "shape t2 struct t1 t0",
+        "fn @0 m.g(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = add.wrap t0 %0 1",
+        "  ret %1",
+        "}",
+        "fn @1 m.k(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = slot t3",
+        "  %2 = make t2 @0 20",
+        "  store () %1 %2",
+        "  %3 = cast t4 %1",
+        "  %4 = addr.field t5 %1 0",
+        "  %5 = load t1 %4",
+        "  %6 = call.ind t0 %5 %0",
+        "  %7 = addr.field t6 %3 1",
+        "  %8 = load t0 %7",
+        "  %9 = add.wrap t0 %6 %8",
+        "  ret %9",
+        "}",
+    ];
+    let mut m = load_ir(&lines);
+    let k = find_fn(&m, "m.k");
+    debug.assert(cg_drops.verify_msg(&mut m).len() == 0, "input valid");
+    lw_gpu.devirtualize(&mut m);
+    debug.assert(test_bounds.count_op(&m, k, irt.IR_T_CALL_DOT_IND) == 0, "whole-make O_FUNC call.ind rewritten");
+    debug.assert(test_bounds.count_op(&m, k, irt.IR_T_KW_CALL) == 1, "direct call emitted");
+    debug.assert(lw_gpu.drop_dead_stores(&mut m), "whole-make O_FUNC store split");
+    let _ = canon.canon_remap(&mut m);
+    let k2 = find_fn(&m, "m.k");
+    debug.assert(count_store_of_func(&m, k2) == 0, "dead O_FUNC store removed");
+    debug.assert(test_bounds.count_op(&m, k2, irt.IR_T_KW_MAKE) == 0, "dead make removed");
+    debug.assert(test_bounds.count_op(&m, k2, irt.IR_T_KW_STORE) == 1, "only sibling field store remains");
+    debug.assert(cg_drops.verify_msg(&mut m).len() == 0, "split module valid");
+}
+
+test fn devirtualize_whole_make_with_mutated_sibling_field() {
+    let lines = [
+        "stave.ir 4 \"gpu-sm86\" release checked",
+        "decl d0 struct m.BoxF",
+        "type t0 int u 32",
+        "type t1 ref mut t0",
+        "type t2 fntype t0 -> t0",
+        "type t3 adt d0",
+        "type t4 ref mut t3",
+        "type t5 ref mut t2",
+        "shape t3 struct t2 t0",
+        "fn @0 m.cl(t0, t1) -> t0 {",
+        "b0(%0: t0, %1: t1):",
+        "  %2 = load t0 %1",
+        "  %3 = add.wrap t0 %0 %2",
+        "  ret %3",
+        "}",
+        "fn @1 m.k(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = slot t1",
+        "  %2 = slot t4",
+        "  store () %1 %0",
+        "  %3 = fn.make t2 @0 %1",
+        "  %4 = make t3 %3 20",
+        "  store () %2 %4",
+        "  %5 = addr.field t1 %2 1",
+        "  store () %5 40",
+        "  %6 = addr.field t5 %2 0",
+        "  %7 = load t2 %6",
+        "  %8 = call.ind t0 %7 5",
+        "  %9 = load t0 %5",
+        "  %10 = add.wrap t0 %8 %9",
+        "  ret %10",
+        "}",
+    ];
+    let mut m = load_ir(&lines);
+    let k = find_fn(&m, "m.k");
+    debug.assert(cg_drops.verify_msg(&mut m).len() == 0, "input valid");
+    lw_gpu.devirtualize(&mut m);
+    debug.assert(test_bounds.count_op(&m, k, irt.IR_T_CALL_DOT_IND) == 0, "mutated sibling does not block forwarding");
+    debug.assert(test_bounds.count_op(&m, k, irt.IR_T_KW_CALL) == 1, "direct call emitted");
+    debug.assert(lw_gpu.drop_dead_stores(&mut m), "whole-make split after sibling mutation");
+    let _ = canon.canon_remap(&mut m);
+    let k2 = find_fn(&m, "m.k");
+    debug.assert(test_bounds.count_op(&m, k2, irt.IR_T_FN_DOT_MAKE) == 0, "dead fn.make removed");
+    debug.assert(test_bounds.count_op(&m, k2, irt.IR_T_KW_MAKE) == 0, "dead make removed");
+    debug.assert(test_bounds.count_op(&m, k2, irt.IR_T_KW_STORE) == 3, "env, init sibling, and mut sibling stores remain");
+    debug.assert(cg_drops.verify_msg(&mut m).len() == 0, "split module valid");
+}
+
+test fn devirtualize_whole_make_with_mutated_fn_field_stays_indirect() {
+    let lines = [
+        "stave.ir 4 \"gpu-sm86\" release checked",
+        "decl d0 struct m.BoxF",
+        "type t0 int u 32",
+        "type t1 fntype t0 -> t0",
+        "type t2 adt d0",
+        "type t3 ref mut t2",
+        "type t4 ref mut t1",
+        "shape t2 struct t1 t0",
+        "fn @0 m.f1(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  ret %0",
+        "}",
+        "fn @1 m.f2(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = add.wrap t0 %0 1",
+        "  ret %1",
+        "}",
+        "fn @2 m.k(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = slot t3",
+        "  %2 = make t2 @0 20",
+        "  store () %1 %2",
+        "  %3 = addr.field t4 %1 0",
+        "  store () %3 @1",
+        "  %4 = load t1 %3",
+        "  %5 = call.ind t0 %4 5",
+        "  ret %5",
+        "}",
+    ];
+    let mut m = load_ir(&lines);
+    let k = find_fn(&m, "m.k");
+    debug.assert(cg_drops.verify_msg(&mut m).len() == 0, "input valid");
+    lw_gpu.devirtualize(&mut m);
+    debug.assert(test_bounds.count_op(&m, k, irt.IR_T_CALL_DOT_IND) == 1, "overwritten fn field stays indirect");
+    debug.assert(test_bounds.count_op(&m, k, irt.IR_T_KW_CALL) == 0, "does not forward stale whole-make fn");
+}
+
+test fn drop_dead_stores_splits_whole_make_with_nested_dead_fn_field() {
+    let lines = [
+        "stave.ir 4 \"gpu-sm86\" release checked",
+        "decl d0 struct m.Inner",
+        "decl d1 struct m.Outer",
+        "type t0 int u 32",
+        "type t1 ref mut t0",
+        "type t2 fntype t0 -> t0",
+        "type t3 adt d0",
+        "type t4 adt d1",
+        "type t5 ref mut t4",
+        "shape t3 struct t2",
+        "shape t4 struct t3 t0",
+        "fn @0 m.cl(t0, t1) -> t0 {",
+        "b0(%0: t0, %1: t1):",
+        "  %2 = load t0 %1",
+        "  %3 = add.wrap t0 %0 %2",
+        "  ret %3",
+        "}",
+        "fn @1 m.k(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = slot t1",
+        "  %2 = slot t5",
+        "  store () %1 %0",
+        "  %3 = fn.make t2 @0 %1",
+        "  %4 = make t3 %3",
+        "  %5 = make t4 %4 7",
+        "  store () %2 %5",
+        "  %6 = addr.field t1 %2 1",
+        "  %7 = load t0 %6",
+        "  ret %7",
+        "}",
+    ];
+    let mut m = load_ir(&lines);
+    let k = find_fn(&m, "m.k");
+    debug.assert(cg_drops.verify_msg(&mut m).len() == 0, "input valid");
+    debug.assert(lw_gpu.drop_dead_stores(&mut m), "nested dead fn field split and dropped");
+    let _ = canon.canon_remap(&mut m);
+    let k2 = find_fn(&m, "m.k");
+    debug.assert(test_bounds.count_op(&m, k2, irt.IR_T_FN_DOT_MAKE) == 0, "nested fn.make removed");
+    debug.assert(test_bounds.count_op(&m, k2, irt.IR_T_KW_MAKE) == 0, "nested makes removed");
+    debug.assert(test_bounds.count_op(&m, k2, irt.IR_T_KW_STORE) == 1, "only live sibling field store remains");
+    debug.assert(cg_drops.verify_msg(&mut m).len() == 0, "split module valid");
+}
+
+test fn drop_dead_stores_keeps_escaped_fn_field_in_whole_make() {
+    let lines = [
+        "stave.ir 4 \"gpu-sm86\" release checked",
+        "decl d0 struct m.BoxF",
+        "type t0 int u 32",
+        "type t1 fntype t0 -> t0",
+        "type t2 adt d0",
+        "type t3 ref mut t2",
+        "type t4 ref mut t1",
+        "type t5 ref mut t0",
+        "shape t2 struct t1 t0",
+        "fn @0 m.g(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  ret %0",
+        "}",
+        "fn @1 m.sink(t4) -> t0 {",
+        "b0(%0: t4):",
+        "  %1 = load t1 %0",
+        "  %2 = call.ind t0 %1 5",
+        "  ret %2",
+        "}",
+        "fn @2 m.k(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = slot t3",
+        "  %2 = make t2 @0 9",
+        "  store () %1 %2",
+        "  %3 = addr.field t4 %1 0",
+        "  %4 = call t0 @1 %3",
+        "  %5 = addr.field t5 %1 1",
+        "  %6 = load t0 %5",
+        "  %7 = add.wrap t0 %4 %6",
+        "  ret %7",
+        "}",
+    ];
+    let mut m = load_ir(&lines);
+    let k = find_fn(&m, "m.k");
+    debug.assert(cg_drops.verify_msg(&mut m).len() == 0, "input valid");
+    debug.assert(!lw_gpu.drop_dead_stores(&mut m), "escaped fn field prevents splitting");
+    debug.assert(test_bounds.count_op(&m, k, irt.IR_T_KW_MAKE) == 1, "whole make retained");
+    debug.assert(cg_drops.verify_msg(&mut m).len() == 0, "module stays valid");
+}
