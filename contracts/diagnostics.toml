@@ -120,11 +120,17 @@ fix = { description = "add the closing quote of this {what} literal before the e
 code = "E0004"
 severity = "error"
 area = "lex-parse"
-rule = "unexpected token (the message lists the expected set); only the first per item, the item is dropped"
+rule = "unexpected token (the message lists the expected set); case `reserved`: a reserved word where an identifier is allowed; only the first per item, the item is dropped"
 holes = { found = "token-kinds", expected = "token-kinds" }
 message = "unexpected {found}, expected one of: {expected}"
 labels = [{ at = "primary", text = "unexpected {found}" }]
 fix = { description = "write one of {expected} here, or remove {found}" }
+
+[diag.cases.reserved]
+message = "`{found}` is a reserved word; it cannot be used as a name"
+labels = [{ at = "primary", text = "reserved word `{found}`" }]
+fix = { description = "rename it: `{found}` is a reserved word" }
+help = "expected one of: {expected}"
 
 [[diag]]
 code = "E0005"

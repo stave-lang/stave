@@ -48,7 +48,7 @@ that error arose (a field whose reported error took the layout of a type the con
 | E0001 | source is not valid UTF-8 |
 | E0002 | source file exceeds 4 GiB (u32 offsets); files up to that size are accepted |
 | E0003 | unterminated string, char, or f-string literal: it reaches end of file before its closing quote, with no newline in between (a raw newline first is E0015). At the literal's start |
-| E0004 | unexpected token (the message lists the expected set). Only the first per item; the item is dropped |
+| E0004 | unexpected token (the message lists the expected set). Case `reserved`: a reserved word where an identifier is allowed (parse rule 14, parse-errors.md). Only the first per item; the item is dropped |
 | E0005 | bracket nesting depth over 10,000 (counting `( [ { .{`), at the first opener reaching depth 10,001. One per file; no other parse diagnostics for the file; E0016 takes precedence. Case `expr`: expressions, blocks, and patterns nested deeper than 20,000 levels (nesting without brackets, e.g. a run of unary operators), once per fn body, at the first node over the limit. Case `type`: a type nested deeper than 1,000 levels (a struct or enum is one level above each field; a pointee behind `&`, `*`, a slice, or a fn type is measured on its own), written, from an alias, or built by an instance (one that reaches a type holding itself by value has no depth: E0423); once per type at the first signature, field, alias, value, or call reaching it, and at each expression, statement, or declaration whose checking asks for a type past the limit |
 | E0006 | f-string interpolation is not a name or field path. Case `brace`: the hole starts `{{` (a literal `{` is written `\{`) |
 | E0011 | `<` after a cast type (rule D2). Write `(x as T) < y` |
