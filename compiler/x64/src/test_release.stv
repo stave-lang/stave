@@ -1632,3 +1632,73 @@ test fn a_float_constant_loads_from_the_pool() {
     // no `movq xmm, r11` of an immediate
     debug.assert(!has_pat(c0.as_slice(), &[0x66u8, 0x49, 0x0f, 0x6e]) && !has_pat(c1.as_slice(), &[0x66u8, 0x49, 0x0f, 0x6e]), "no immediate goes through `r11`");
 }
+
+// Cg state at the select of `rel.pick`: %0..%3 own `regs4[k]`, the compare %4 is folded into the
+// select, every operand's last read is the select, and the result's hint is the register %0 is in.
+fn pick_state(ld: &read.Loaded, cx: &cg.Ctx, regs4: &[asm.Gpr]) -> cg.Cg from ld + cx {
+    let mut g = cg.Cg.new(&ld.m, cx, 0);
+    g.rel = true;
+    let nv = g.vreg.len();
+    for _ in 0..nv {
+        g.own.push(Option.None);
+        g.folded.push(cg.NONE);
+        g.uses.push(1);
+    }
+    for k in 0..regs4.len() {
+        g.own[k] = Option.Some(cg.R.G(regs4[k]));
+        g.vreg[k] = Option.Some(cg.R.G(regs4[k]));
+        g.gskip = g.gskip | regs.bit(regs4[k]);
+        g.last_use[k] = 1;
+    }
+    g.last_use[4] = 1;
+    let i0 = g.m.blk_ins_lo.as_slice()[g.blk_lo as usize];
+    g.folded[4] = i0;
+    g.cur_inst = i0 + 1;
+    g.pos = 1;
+    g.hint = Option.Some(cg.R.G(asm.RAX));
+    return g;
+}
+
+// A fold leaves the reads of its operands to the instruction it folds into, which makes them
+// before any allocation that could take the hint (`extend_use`): the hint may be the register of
+// such an operand, as the result's own register where the operand dies. A select that copies an
+// arm into its result register before it reads the operands of its folded compare overwrites one:
+// that allocation faults, naming the fn. `select` itself reads them first and compiles.
+test fn a_hinted_allocation_over_an_unread_folded_operand_faults() {
+    let lines = [
+        "type t0 int s 64",
+        "type t1 bool",
+        "fn @0 rel.pick(t0, t0, t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0, %2: t0, %3: t0):",
+        "  %4 = lt t1 %0 %1",
+        "  %5 = select t0 %4 %2 %3",
+        "  ret %5",
+        "}",
+    ];
+    let ld = load_rel("x86_64-linux-v2", "release opt", &lines);
+    let cx = roles.ctx(&ld.m, true, features.baseline(ld.m.target));
+    let regs4 = [asm.RAX, asm.RSI, asm.RDI, asm.R8];
+    let c = cg.Opnd.{ kind: model.O_VALUE, id: 4 };
+    let a = cg.Opnd.{ kind: model.O_VALUE, id: 2 };
+    let b = cg.Opnd.{ kind: model.O_VALUE, id: 3 };
+    // the broken order: read the arms, copy b into a fresh register (the hinted one, %0's), then
+    // read the compare's operands
+    let mut g = pick_state(&ld, &cx, &regs4);
+    debug.assert(g.read_g(a).is_ok(), "the arm reads");
+    let mut faulted = false;
+    match g.new_g(b) {
+        Result.Ok(_) => {}
+        Result.Err(e) => {
+            let msg = e.msg.as_slice();
+            faulted = e.kind == cg.FK_MALFORMED && count_subslice(msg, mem.str_bytes("`rel.pick`")) == 1 && count_subslice(msg, mem.str_bytes("%0,")) == 1;
+        }
+    }
+    debug.assert(faulted, "a hinted allocation over an unread folded operand faults, naming the fn");
+    // a copy of %0 made first reads it: the register may be taken then
+    let mut gc = pick_state(&ld, &cx, &regs4);
+    debug.assert(gc.copy_to_g(cg.Opnd.{ kind: model.O_VALUE, id: 0 }, cg.S0).is_ok() && gc.new_g(b).is_ok(), "a copied operand is read");
+    let mut s = pick_state(&ld, &cx, &regs4);
+    debug.assert(s.select(c, a, b, 0, 5).is_ok(), "select reads the compare's operands first");
+    let code = compile_rel(&ld.m, true, 0);
+    debug.assert(code.code.code.len() > 0, "the fn compiles in release");
+}

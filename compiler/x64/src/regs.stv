@@ -308,27 +308,85 @@ impl cg.Cg {
     // register reads as idle, and `edge_hint` may name the one a value is in whose last read is
     // the instruction being compiled. When a fold moved that read there (`extend_use`), the
     // instruction makes it before any allocation that could take the hint: locked, the value's
-    // register is refused here.
-    fn take_hint(&mut self, want: u8) -> Option<cg.R> {
+    // register is refused here. Granting the register while such a value is in it unread is a
+    // fault (`unread_fold_operand`).
+    fn take_hint(&mut self, want: u8) -> Result<Option<cg.R>, cg.Fault> {
         let mut h = cg.R.K(0);
         match self.hint {
             Option.Some(r) => { h = r; }
-            Option.None => { return Option.None; }
+            Option.None => { return Result.Ok(Option.None); }
         }
         let file = match h {
             cg.R.G(_) => RF_G,
             cg.R.X(_) => RF_X,
             cg.R.K(_) => RF_K,
         };
-        if file != want || self.locked(h) || self.occ(h) != cg.OCC_FREE { return Option.None; }
+        if file != want || self.locked(h) || self.occ(h) != cg.OCC_FREE { return Result.Ok(Option.None); }
+        let u = self.unread_fold_operand(h);
+        if u != cg.NONE { return Result.Err(self.hint_fault(u)); }
         self.set_occ(h, cg.OCC_TEMP);
         self.lock(h);
-        return Option.Some(h);
+        return Result.Ok(Option.Some(h));
+    }
+
+    // A value in register h that the instruction being compiled has still to read because a
+    // fold left the read to it: an operand of an instruction folded into it, or of one folded
+    // into that (`fold_load` of a `fold_addr` address). `cg.NONE`: none. A value it copied out
+    // of h already (`load_val`), and the one `new_g` / `new_x` copies into h, are read.
+    fn unread_fold_operand(&self, h: cg.R) -> u32 {
+        if self.folded.len() == 0 || self.cur_inst == cg.NONE || (self.rd & rbit(h)) != 0 { return cg.NONE; }
+        let a = self.args(self.cur_inst);
+        for k in 0..a.n {
+            let j = self.fold_of(a.lo + k);
+            if j == cg.NONE { continue; }
+            let ja = self.args(j);
+            for n in 0..ja.n {
+                if self.unread_in(ja.lo + n, h) { return self.m.opnd_id.as_slice()[(ja.lo + n) as usize]; }
+                let j2 = self.fold_of(ja.lo + n);
+                if j2 == cg.NONE { continue; }
+                let ja2 = self.args(j2);
+                for q in 0..ja2.n {
+                    if self.unread_in(ja2.lo + q, h) { return self.m.opnd_id.as_slice()[(ja2.lo + q) as usize]; }
+                }
+            }
+        }
+        return cg.NONE;
+    }
+
+    // The instruction folded into the reader of operand row `at`, a value (`cg.NONE`: none).
+    fn fold_of(&self, at: u32) -> u32 {
+        let k = at as usize;
+        if self.m.opnd_kind.as_slice()[k] != model.O_VALUE { return cg.NONE; }
+        let v = self.m.opnd_id.as_slice()[k] as usize;
+        if v >= self.folded.len() { return cg.NONE; }
+        return self.folded[v];
+    }
+
+    // Operand row `at` is a value still needed that is in register h, other than `hint_src`.
+    fn unread_in(&self, at: u32, h: cg.R) -> bool {
+        let k = at as usize;
+        if self.m.opnd_kind.as_slice()[k] != model.O_VALUE { return false; }
+        let u = self.m.opnd_id.as_slice()[k];
+        if u == self.hint_src || (u as usize) >= self.vreg.len() || !self.needed(u) { return false; }
+        match self.vreg[u as usize] {
+            Option.Some(r) => { return same_reg(r, h); }
+            Option.None => { return false; }
+        }
+    }
+
+    fn hint_fault(&self, u: u32) -> cg.Fault {
+        let mut msg = vec.Vec::<u8>.new();
+        bytes.push_str(&mut msg, "internal: in fn `");
+        msg.extend_from_slice(self.m.fn_path.row(self.f as usize));
+        bytes.push_str(&mut msg, "`, an allocation would take the hinted register while %");
+        bytes.push_u32(&mut msg, u);
+        bytes.push_str(&mut msg, ", an operand a fold left to this instruction, is in it unread");
+        return cg.Fault.{ kind: cg.FK_MALFORMED, msg: msg, func: cg.NONE };
     }
 
     // A general register as a temporary, held until the instruction ends.
     pub fn alloc_g(&mut self) -> Result<asm.Gpr, cg.Fault> {
-        match self.take_hint(RF_G) {
+        match self.take_hint(RF_G)? {
             Option.Some(r) => {
                 match r {
                     cg.R.G(g) => { return Result.Ok(g); }
@@ -358,7 +416,7 @@ impl cg.Cg {
     }
 
     pub fn alloc_x(&mut self) -> Result<asm.Xmm, cg.Fault> {
-        match self.take_hint(RF_X) {
+        match self.take_hint(RF_X)? {
             Option.Some(r) => {
                 match r {
                     cg.R.X(x) => { return Result.Ok(x); }
@@ -390,7 +448,7 @@ impl cg.Cg {
 
     // A mask register `k1`..`k7` as a temporary.
     pub fn alloc_k(&mut self) -> Result<u8, cg.Fault> {
-        match self.take_hint(RF_K) {
+        match self.take_hint(RF_K)? {
             Option.Some(r) => {
                 match r {
                     cg.R.K(k) => { return Result.Ok(k); }
@@ -581,6 +639,7 @@ impl cg.Cg {
         self.glock = 0;
         self.xlock = 0;
         self.klock = 0;
+        self.rd = 0;
     }
 
     // After instruction i: settles an owned result, frees the registers of the values it used
@@ -621,6 +680,7 @@ impl cg.Cg {
         self.glock = 0;
         self.xlock = 0;
         self.klock = 0;
+        self.rd = 0;
         return Result.Ok(());
     }
 
@@ -632,6 +692,7 @@ impl cg.Cg {
         if vi >= self.vreg.len() { return Result.Err(no_location(v)); }
         match self.vreg[vi] {
             Option.Some(r) => {
+                self.rd = self.rd | rbit(r);
                 match r {
                     cg.R.G(s) => {
                         match dst {
@@ -808,13 +869,19 @@ impl cg.Cg {
 
     // A fresh temporary holding a copy of o.
     pub fn new_g(&mut self, o: cg.Opnd) -> Result<asm.Gpr, cg.Fault> {
-        let g = self.alloc_g()?;
+        self.hint_src = if o.kind == model.O_VALUE then o.id else cg.NONE;
+        let ga = self.alloc_g();
+        self.hint_src = cg.NONE;
+        let g = ga?;
         self.copy_to_g(o, g)?;
         return Result.Ok(g);
     }
 
     pub fn new_x(&mut self, o: cg.Opnd, p: inst.Prec) -> Result<asm.Xmm, cg.Fault> {
-        let x = self.alloc_x()?;
+        self.hint_src = if o.kind == model.O_VALUE then o.id else cg.NONE;
+        let xa = self.alloc_x();
+        self.hint_src = cg.NONE;
+        let x = xa?;
         self.copy_to_x(o, p, x)?;
         return Result.Ok(x);
     }
@@ -909,7 +976,10 @@ impl cg.Cg {
             }
             Option.None => {}
         }
-        let x = self.alloc_x()?;
+        self.hint_src = v;
+        let xa = self.alloc_x();
+        self.hint_src = cg.NONE;
+        let x = xa?;
         self.load_val(v, cg.R.X(x))?;
         return Result.Ok(x);
     }
