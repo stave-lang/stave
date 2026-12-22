@@ -61,6 +61,10 @@ impl cg.Cg {
     pub fn v_splat(&mut self, a: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
         let sh = self.vshape(rt)?;
         let x = self.alloc_x()?;
+        if self.zero_bits(a) {
+            self.vb(vex_ops.VBin.Pxor, sh.wide(), x, x)?;
+            return self.vput(rv, x, sh.size);
+        }
         match sh.float() {
             Option.Some(p) => {
                 let s = self.read_x(a, p)?;

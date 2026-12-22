@@ -511,3 +511,83 @@ test fn clmul_lookup16_extract_encodings() {
     let c4 = build_fn(&ld.m, 4);
     check_code_seq(c4.code.code.as_slice(), &pextrq_hi, true, "extract of lane 1 of u64x2 is pextrq");
 }
+
+// Whether code holds `66 [REX] 0F op /r`; `same`: with ModRM naming one register as both operands.
+fn has_sse_op(code: &[u8], op: u8, same: bool) -> bool {
+    for i in 0..code.len() {
+        if code[i] != 0x66 { continue; }
+        let mut j = i + 1;
+        let mut rex: u8 = 0;
+        if j < code.len() && code[j] >= 0x40 && code[j] <= 0x4f {
+            rex = code[j];
+            j = j + 1;
+        }
+        if j + 2 >= code.len() || code[j] != 0x0f || code[j + 1] != op { continue; }
+        let rm = code[j + 2];
+        let r = ((rm >> 3) & 7) | ((rex & 4) << 1);
+        let b = (rm & 7) | ((rex & 1) << 3);
+        if !same || ((rm >> 6) == 3 && r == b) { return true; }
+    }
+    return false;
+}
+
+// Whether code holds a VEX.256.66.0F instruction with opcode op (two- or three-byte prefix).
+fn has_vex256_op(code: &[u8], op: u8) -> bool {
+    for i in 0..code.len() {
+        if code[i] == 0xc5 && i + 2 < code.len() && (code[i + 1] & 7) == 5 && code[i + 2] == op { return true; }
+        if code[i] == 0xc4 && i + 3 < code.len() && (code[i + 1] & 0x1f) == 1 && (code[i + 2] & 7) == 5 && code[i + 3] == op { return true; }
+    }
+    return false;
+}
+
+test fn splat_of_zero_bits_is_one_xor() {
+    let lines = [
+        "type t0 int u 32",
+        "type t1 vec t0 4",
+        "type t2 int s 32",
+        "type t3 float 64",
+        "type t4 vec t3 2",
+        "type t5 vec t0 8",
+        "main @0",
+        "fn @0 t.main() -> t2 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @1 t.zero() -> t1 {",
+        "b0():",
+        "  %0 = vec.splat t1 0",
+        "  ret %0",
+        "}",
+        "fn @2 t.seven() -> t1 {",
+        "b0():",
+        "  %0 = vec.splat t1 7",
+        "  ret %0",
+        "}",
+        "fn @3 t.fzero() -> t4 {",
+        "b0():",
+        "  %0 = vec.splat t4 0x0000000000000000",
+        "  ret %0",
+        "}",
+        "fn @4 t.wide_zero() -> t5 needs(avx2) {",
+        "b0():",
+        "  %0 = vec.splat t5 0",
+        "  ret %0",
+        "}",
+    ];
+    let ld = load_module(true, &lines);
+    let c1 = build_fn(&ld.m, 1);
+    let z = c1.code.code.as_slice();
+    debug.assert(has_sse_op(z, 0xef, true), "u32x4 splat of 0 is pxor of a register with itself");
+    debug.assert(!has_sse_op(z, 0x6e, false) && !has_sse_op(z, 0x70, false), "u32x4 splat of 0 has no movd and no pshufd");
+    let c2 = build_fn(&ld.m, 2);
+    let s = c2.code.code.as_slice();
+    debug.assert(has_sse_op(s, 0x6e, false) && has_sse_op(s, 0x70, false), "u32x4 splat of 7 is movd and pshufd");
+    let c3 = build_fn(&ld.m, 3);
+    let f = c3.code.code.as_slice();
+    debug.assert(has_sse_op(f, 0xef, true) && !has_sse_op(f, 0x6c, false), "f64x2 splat of +0.0 is pxor, no punpcklqdq");
+    let c4 = build_fn(&ld.m, 4);
+    let w = c4.code.code.as_slice();
+    let bcast: [u8; 2] = [0x7du8, 0x58u8];
+    debug.assert(has_vex256_op(w, 0xef), "u32x8 splat of 0 is a 256-bit vpxor");
+    check_code_seq(w, &bcast, false, "u32x8 splat of 0 has no vpbroadcastd");
+}

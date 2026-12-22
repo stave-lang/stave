@@ -989,6 +989,12 @@ impl Cg {
         return Option.Some(b as% i64);
     }
 
+    // Whether o is a constant whose register image is all zero bits: an int 0 or a float +0.0.
+    pub fn zero_bits(&self, o: Opnd) -> bool {
+        let (k, b) = self.konst(o);
+        return k != 255 && b == 0;
+    }
+
     // The int constant an operand denotes, if it is one.
     pub fn int_const(&self, o: Opnd) -> Option<arith.I128> {
         let m = self.m;
