@@ -16,6 +16,8 @@ import ir.types;
 import ir.vtypes;
 import std.mem;
 import std.vec;
+import vex;
+import vex_ops;
 
 const F64_2P63: i64 = 0x43e0_0000_0000_0000;
 const F64_2P64: i64 = 0x43f0_0000_0000_0000;
@@ -24,7 +26,11 @@ const F64_M2P63: i64 = 0xc3e0_0000_0000_0000u64 as% i64;
 fn prec(f: u32) -> Result<inst.Prec, cg.Fault> {
     if f == vtypes.F32 { return Result.Ok(inst.Prec.F32); }
     if f == vtypes.F64 { return Result.Ok(inst.Prec.F64); }
-    return Result.Err(cg.unsup("f16 / bf16 as a cast target (needs software rounding)"));
+    return Result.Err(cg.unsup("an f16 / bf16 operand where an f32 / f64 is expected"));
+}
+
+fn is_half(f: u32) -> bool {
+    return f == vtypes.F16 || f == vtypes.BF16;
 }
 
 // The integer view of an int-like runtime source.
@@ -455,6 +461,7 @@ impl cg.Cg {
                     Option.Some(it) => { s = it; }
                     Option.None => { return Result.Err(cg.bad("cast source")); }
                 }
+                if is_half(tf) { return self.int_to_half(s, tf == vtypes.BF16, a, v); }
                 let p = prec(tf)?;
                 let r = self.read_g(a)?;
                 let x = self.alloc_x()?;
@@ -733,6 +740,25 @@ impl cg.Cg {
             let r = self.take_g(a)?;
             return self.bind_g(v, r);
         }
+        if is_half(tf) {
+            let bf = tf == vtypes.BF16;
+            if is_half(ff) {
+                let g = self.read_g(a)?;
+                let x = self.alloc_x()?;
+                let r = self.alloc_g()?;
+                self.half_to_f32(g, ff == vtypes.BF16, x)?;
+                self.f32_to_half(x, bf, r)?;
+                return self.bind_g(v, r);
+            }
+            let fp = prec(ff)?;
+            let x = self.read_x(a, fp)?;
+            let r = self.alloc_g()?;
+            match fp {
+                inst.Prec.F64 => { self.half_round(x, true, bf, r)?; }
+                inst.Prec.F32 => { self.f32_to_half(x, bf, r)?; }
+            }
+            return self.bind_g(v, r);
+        }
         let tp = prec(tf)?;
         if ff == vtypes.F16 || ff == vtypes.BF16 {
             let g = self.read_g(a)?;
@@ -795,6 +821,38 @@ impl cg.Cg {
                             d = hd;
                             off = hoff;
                             pl = TryPayload.G(r, 2);
+                        } else if is_half(tf) {
+                            let bf = tf == vtypes.BF16;
+                            let half_src = is_half(ff);
+                            let mut g = asm.RAX;
+                            let mut sx = cg.xs0();
+                            let mut sp = inst.Prec.F32;
+                            if half_src {
+                                g = self.read_g(a)?;
+                                sx = self.alloc_x()?;
+                            } else {
+                                sp = prec(ff)?;
+                                sx = self.read_x(a, sp)?;
+                            }
+                            let r = self.alloc_g()?;
+                            let bx = self.alloc_x()?;
+                            let (hd, hoff, _) = self.option_home(rt, some, v)?;
+                            d = hd;
+                            off = hoff;
+                            if half_src { self.half_to_f32(g, ff == vtypes.BF16, sx)?; }
+                            match sp {
+                                inst.Prec.F64 => { self.half_round(sx, true, bf, r)?; }
+                                inst.Prec.F32 => { self.f32_to_half(sx, bf, r)?; }
+                            }
+                            // exact iff the result widens back to the source; a NaN stays one
+                            self.half_to_f32(r, bf, bx)?;
+                            match sp {
+                                inst.Prec.F64 => { cg.ck(self.a.cvts2s(inst.Prec.F32, bx, asm.XRm.X(bx)))?; }
+                                inst.Prec.F32 => {}
+                            }
+                            cg.ck(self.a.ucomis(sp, bx, asm.XRm.X(sx)))?;
+                            cg.ck(self.a.jcc(asm.Cond.Ne, lnone))?;
+                            pl = TryPayload.G(r, 2);
                         } else {
                             let tp = prec(tf)?;
                             let tp_f32 = match tp {
@@ -852,14 +910,21 @@ impl cg.Cg {
                         Option.Some(it) => { s = it; }
                         Option.None => { return Result.Err(cg.bad("cast source")); }
                     }
-                    let p = prec(tf)?;
-                    let digits: i64 = match p {
+                    let half = is_half(tf);
+                    let p = if half then inst.Prec.F32 else prec(tf)?;
+                    let mut digits: i64 = match p {
                         inst.Prec.F32 => 24i64,
                         inst.Prec.F64 => 53i64,
                     };
+                    if tf == vtypes.F16 {
+                        digits = 11;
+                    } else if tf == vtypes.BF16 {
+                        digits = 8;
+                    }
                     let r = self.read_g(a)?;
                     let t2 = self.alloc_g()?;
                     let x = self.alloc_x()?;
+                    let hr = if half then self.alloc_g()? else asm.RAX;
                     let (hd, hoff, _) = self.option_home(rt, some, v)?;
                     d = hd;
                     off = hoff;
@@ -871,6 +936,11 @@ impl cg.Cg {
                         self.a.alu_rr(inst.AluOp.Xor, asm.Size.Q, cg.S0, cg.S1);
                         self.a.alu_rr(inst.AluOp.Sub, asm.Size.Q, cg.S0, cg.S1);
                     }
+                    if tf == vtypes.F16 {
+                        // 2^16 and up exceed the largest finite f16
+                        cg.ck(self.a.alu_ri(inst.AluOp.Cmp, asm.Size.Q, cg.S0, 0x1_0000))?;
+                        cg.ck(self.a.jcc(asm.Cond.Ae, lnone))?;
+                    }
                     self.a.test_rr(asm.Size.Q, cg.S0, cg.S0);
                     cg.ck(self.a.jcc(asm.Cond.E, lexact))?;
                     cg.ck(self.a.bsr(asm.Size.Q, cg.S1, asm.Rm.R(cg.S0)))?;
@@ -880,7 +950,13 @@ impl cg.Cg {
                     cg.ck(self.a.jcc(asm.Cond.Ae, lnone))?;
                     cg.ck(self.a.bind(lexact))?;
                     self.cvt_int(p, x, r, s)?;
-                    pl = TryPayload.X(x, p);
+                    if half {
+                        // exact in f32, so the rounding to the half format changes nothing
+                        self.f32_to_half(x, tf == vtypes.BF16, hr)?;
+                        pl = TryPayload.G(hr, 2);
+                    } else {
+                        pl = TryPayload.X(x, p);
+                    }
                 }
                 cg.Sk.Int(t) => {
                     let mut s = arith.IntTy.new(64, false);
@@ -951,5 +1027,171 @@ impl cg.Cg {
             return cg.ck(self.a.jmp(lsome));
         }
         return cg.ck(self.a.jmp(lnone));
+    }
+
+    // ---- rounding to f16 / bf16
+
+    // The fn may use `vcvtps2ph`.
+    fn has_f16c(&self) -> bool {
+        return self.fx.avx && ((self.fx.set >> (vex_ops.F_F16C as u64)) & 1) == 1;
+    }
+
+    // r = the f16 (`bf16`: bf16) bits, zero-extended, of the f32 in x rounded to nearest even:
+    // `vcvtps2ph` when the fn has `f16c`, else `half_round`. Clobbers `cg.S0`, `cg.S1`,
+    // `cg.xs0()`.
+    fn f32_to_half(&mut self, x: asm.Xmm, bf16: bool, r: asm.Gpr) -> Result<(), cg.Fault> {
+        if !bf16 && self.has_f16c() {
+            cg.ck(self.a.vex_extract(vex_ops.VExtract.Cvtps2ph, asm.XRm.X(cg.xs0()), x, 0))?;
+            return cg.ck(self.a.vex_pextr(vex_ops.PExtr.Pextrw, asm.Rm.R(r), cg.xs0(), 0));
+        }
+        return self.half_round(x, false, bf16, r);
+    }
+
+    // `op r, imm` at size s; an immediate beyond 32 bits goes through `cg.S0`.
+    fn alu_wide(&mut self, op: inst.AluOp, s: asm.Size, r: asm.Gpr, imm: i64) -> Result<(), cg.Fault> {
+        if imm >= -0x8000_0000 && imm <= 0x7fff_ffff { return cg.ck(self.a.alu_ri(op, s, r, imm)); }
+        cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, imm))?;
+        self.a.alu_rr(op, s, r, cg.S0);
+        return Result.Ok(());
+    }
+
+    // r = the f16 (`bf16`: bf16) bits, zero-extended, of the f32 (`src64`: f64) in x, rounded
+    // once to nearest even by integer steps on the magnitude: rebias the exponent, then add half
+    // an ulp less one plus the kept lsb and shift, so a carry moves into the exponent and past
+    // the largest finite value to infinity. A NaN gives the quiet NaN of its sign. A magnitude
+    // below the smallest normal result is scaled exactly to units of the smallest subnormal and
+    // rounded by one `cvtss2si` / `cvtsd2si` (the default rounding mode is nearest even); f32 to
+    // bf16 needs neither that nor an overflow test (same exponent range). Reads x twice, its
+    // sign last; clobbers `cg.S0`, `cg.S1`, `cg.xs0()`; x is not `cg.xs0()`.
+    fn half_round(&mut self, x: asm.Xmm, src64: bool, bf16: bool, r: asm.Gpr) -> Result<(), cg.Fault> {
+        let sz = if src64 then asm.Size.Q else asm.Size.D;
+        let p = if src64 then inst.Prec.F64 else inst.Prec.F32;
+        let mb: i64 = if src64 then 52 else 23;
+        let dm: i64 = if bf16 then 7 else 10;
+        let dmax: i64 = if bf16 then 255 else 31;
+        let sbias: i64 = if src64 then 1023 else 127;
+        let dbias: i64 = if bf16 then 127 else 15;
+        let off = sbias - dbias;
+        let sh = mb - dm;
+        let inf = dmax << dm;
+        let qnan = inf | (1i64 << (dm - 1));
+        let lsign = self.a.new_label();
+        let lspecial = self.a.new_label();
+        let linf = self.a.new_label();
+        let lsub = self.a.new_label();
+        cg.ck(self.a.mov_gx(sz, r, x))?;
+        if src64 {
+            cg.ck(self.a.shift_ri(inst.ShiftOp.Shl, asm.Size.Q, asm.Rm.R(r), 1))?;
+            cg.ck(self.a.shift_ri(inst.ShiftOp.Shr, asm.Size.Q, asm.Rm.R(r), 1))?;
+        } else {
+            cg.ck(self.a.alu_ri(inst.AluOp.And, asm.Size.D, r, 0x7fff_ffff))?;
+        }
+        let emax: i64 = if src64 then 0x7ff else 0xff;
+        self.alu_wide(inst.AluOp.Cmp, sz, r, emax << mb)?;
+        cg.ck(self.a.jcc(asm.Cond.Ae, lspecial))?;
+        let ranged = src64 || !bf16;
+        if ranged {
+            self.alu_wide(inst.AluOp.Cmp, sz, r, (off + dmax) << mb)?;
+            cg.ck(self.a.jcc(asm.Cond.Ae, linf))?;
+            self.alu_wide(inst.AluOp.Cmp, sz, r, (off + 1) << mb)?;
+            cg.ck(self.a.jcc(asm.Cond.B, lsub))?;
+            self.alu_wide(inst.AluOp.Sub, sz, r, off << mb)?;
+        }
+        self.a.mov_rr(sz, cg.S0, r);
+        cg.ck(self.a.shift_ri(inst.ShiftOp.Shr, sz, asm.Rm.R(cg.S0), sh as% u8))?;
+        cg.ck(self.a.alu_ri(inst.AluOp.And, asm.Size.D, cg.S0, 1))?;
+        let half_less = (1i64 << (sh - 1)) - 1;
+        if half_less <= 0x7fff_ffff {
+            cg.ck(self.a.alu_ri(inst.AluOp.Add, sz, cg.S0, half_less))?;
+        } else {
+            cg.ck(self.a.mov_ri(asm.Size.Q, cg.S1, half_less))?;
+            self.a.alu_rr(inst.AluOp.Add, asm.Size.Q, cg.S0, cg.S1);
+        }
+        self.a.alu_rr(inst.AluOp.Add, sz, r, cg.S0);
+        cg.ck(self.a.shift_ri(inst.ShiftOp.Shr, sz, asm.Rm.R(r), sh as% u8))?;
+        cg.ck(self.a.jmp(lsign))?;
+        if ranged {
+            cg.ck(self.a.bind(lsub))?;
+            // 2^(dbias - 1 + dm): the smallest subnormal result is 1
+            let scale = if src64 then (1023 + dbias - 1 + dm) << 52 else (127 + dbias - 1 + dm) << 23;
+            let m = self.fpool_bits(p, scale as% u64);
+            cg.ck(self.a.mov_xg(sz, cg.xs0(), r))?;
+            cg.ck(self.a.sse(inst.SseOp.Mul, p, cg.xs0(), asm.XRm.M(m)))?;
+            cg.ck(self.a.cvts2si(p, asm.Size.D, r, asm.XRm.X(cg.xs0())))?;
+            cg.ck(self.a.jmp(lsign))?;
+        }
+        // the flags of the compare with the infinity pattern: equal for an infinity
+        cg.ck(self.a.bind(lspecial))?;
+        cg.ck(self.a.mov_ri(asm.Size.D, r, qnan))?;
+        cg.ck(self.a.jcc(asm.Cond.Ne, lsign))?;
+        cg.ck(self.a.bind(linf))?;
+        cg.ck(self.a.mov_ri(asm.Size.D, r, inf))?;
+        cg.ck(self.a.bind(lsign))?;
+        cg.ck(self.a.mov_gx(sz, cg.S1, x))?;
+        cg.ck(self.a.shift_ri(inst.ShiftOp.Shr, sz, asm.Rm.R(cg.S1), if src64 then 48u8 else 16u8))?;
+        cg.ck(self.a.alu_ri(inst.AluOp.And, asm.Size.D, cg.S1, 0x8000))?;
+        self.a.alu_rr(inst.AluOp.Or, asm.Size.D, r, cg.S1);
+        return Result.Ok(());
+    }
+
+    // v = the int a (type s) as an f16 (`bf16`: bf16), rounded once to nearest even. Through an
+    // f64: exact below 2^53, and for f16 every int from there rounds to infinity either way. A
+    // 64-bit int to bf16 first gets its bits below bit 11 folded into bit 11 (`wide_int_f64`).
+    fn int_to_half(&mut self, s: arith.IntTy, bf16: bool, a: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        let ra = self.read_g(a)?;
+        let r = self.alloc_g()?;
+        let x = cg.xs1();
+        if !bf16 || s.bits < 64 {
+            self.cvt_int(inst.Prec.F64, x, ra, s)?;
+        } else {
+            self.wide_int_f64(ra, r, s.signed, x)?;
+        }
+        self.half_round(x, true, bf16, r)?;
+        return self.bind_g(v, r);
+    }
+
+    // x = the 64-bit int in ra (signed or not) as an f64, exact: from 2^53 up in magnitude the
+    // bits below bit 11 are first folded into bit 11, which keeps the rounding of every format
+    // of at most 8 significant bits (bf16: its round bit is bit 45 or above). t is a temporary;
+    // clobbers `cg.S0`, `cg.S1`.
+    fn wide_int_f64(&mut self, ra: asm.Gpr, t: asm.Gpr, signed: bool, x: asm.Xmm) -> Result<(), cg.Fault> {
+        let lsmall = self.a.new_label();
+        let lbig = self.a.new_label();
+        let ldone = self.a.new_label();
+        self.a.mov_rr(asm.Size.Q, t, ra);
+        if signed {
+            self.a.mov_rr(asm.Size.Q, cg.S1, t);
+            cg.ck(self.a.shift_ri(inst.ShiftOp.Sar, asm.Size.Q, asm.Rm.R(cg.S1), 63))?;
+            self.a.alu_rr(inst.AluOp.Xor, asm.Size.Q, t, cg.S1);
+            self.a.alu_rr(inst.AluOp.Sub, asm.Size.Q, t, cg.S1);
+        }
+        self.a.mov_rr(asm.Size.Q, cg.S0, t);
+        cg.ck(self.a.shift_ri(inst.ShiftOp.Shr, asm.Size.Q, asm.Rm.R(cg.S0), 53))?;
+        cg.ck(self.a.jcc(asm.Cond.E, lsmall))?;
+        self.a.mov_rr(asm.Size.D, cg.S0, t);
+        cg.ck(self.a.alu_ri(inst.AluOp.And, asm.Size.D, cg.S0, 0x7ff))?;
+        cg.ck(self.a.alu_ri(inst.AluOp.Add, asm.Size.D, cg.S0, 0x7ff))?;
+        cg.ck(self.a.alu_ri(inst.AluOp.And, asm.Size.D, cg.S0, 0x800))?;
+        cg.ck(self.a.alu_ri(inst.AluOp.And, asm.Size.Q, t, -0x800))?;
+        self.a.alu_rr(inst.AluOp.Or, asm.Size.Q, t, cg.S0);
+        cg.ck(self.a.bind(lsmall))?;
+        // the magnitude as a u64: from 2^63 its low bit is clear, so halving it is exact
+        self.a.test_rr(asm.Size.Q, t, t);
+        cg.ck(self.a.jcc(asm.Cond.S, lbig))?;
+        cg.ck(self.a.cvtsi2s(inst.Prec.F64, x, asm.Size.Q, asm.Rm.R(t)))?;
+        cg.ck(self.a.jmp(ldone))?;
+        cg.ck(self.a.bind(lbig))?;
+        self.a.mov_rr(asm.Size.Q, cg.S0, t);
+        cg.ck(self.a.shift_ri(inst.ShiftOp.Shr, asm.Size.Q, asm.Rm.R(cg.S0), 1))?;
+        cg.ck(self.a.cvtsi2s(inst.Prec.F64, x, asm.Size.Q, asm.Rm.R(cg.S0)))?;
+        cg.ck(self.a.sse(inst.SseOp.Add, inst.Prec.F64, x, asm.XRm.X(x)))?;
+        cg.ck(self.a.bind(ldone))?;
+        if signed {
+            cg.ck(self.a.shift_ri(inst.ShiftOp.Shl, asm.Size.Q, asm.Rm.R(cg.S1), 63))?;
+            cg.ck(self.a.mov_gx(asm.Size.Q, cg.S0, x))?;
+            self.a.alu_rr(inst.AluOp.Or, asm.Size.Q, cg.S0, cg.S1);
+            cg.ck(self.a.mov_xg(asm.Size.Q, x, cg.S0))?;
+        }
+        return Result.Ok(());
     }
 }
