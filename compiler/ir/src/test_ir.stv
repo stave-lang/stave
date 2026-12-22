@@ -1027,3 +1027,15 @@ test fn carry_less_multiply_needs_its_feature_and_lane_ops_their_shapes() {
     let other = [hdr, "type t0 int u 64", "fn @0 a.f(t0, t0) -> t0 needs(pmull) {", "b0(%0: t0, %1: t0):", "  %2 = clmul t0 %0 %1", "  ret %2", "}"];
     debug.assert(any_has(&load.load(text(&other).as_slice()), "carry-less multiply in a fn without `pclmul`"), "clmul under the other arch's feature");
 }
+
+test fn widening_pair_ops_verify_shapes() {
+    let hdr = "stave.ir 4 \"x86_64-linux-v2\" debug checked";
+    let ok = [hdr, "type t0 int u 8", "type t1 int u 16", "type t2 int s 16", "type t3 int s 32", "type t4 vec t0 16", "type t5 vec t1 8", "type t6 vec t2 8", "type t7 vec t3 4", "fn @0 a.f(t4, t4, t6, t6) -> t7 {", "b0(%0: t4, %1: t4, %2: t6, %3: t6):", "  %4 = vec.mul_wide_lo t5 %0 %1", "  %5 = vec.mul_wide_hi t5 %0 %1", "  %6 = vec.add_pairs t5 %0", "  %7 = vec.dot_pairs_wrap t7 %2 %3", "  ret %7", "}"];
+    debug.assert(load.load(text(&ok).as_slice()).ok(), "widening pair ops verify");
+    let bad_dot = [hdr, "type t0 int u 16", "type t1 int u 32", "type t2 vec t0 8", "type t3 vec t1 4", "fn @0 a.f(t2, t2) -> t3 {", "b0(%0: t2, %1: t2):", "  %2 = vec.dot_pairs_wrap t3 %0 %1", "  ret %2", "}"];
+    debug.assert(any_has(&load.load(text(&bad_dot).as_slice()), "dot_pairs_wrap requires i16xN"), "unsigned dot_pairs_wrap rejected");
+    let bad_sign = [hdr, "type t0 int s 8", "type t1 int u 16", "type t2 vec t0 16", "type t3 vec t1 8", "fn @0 a.f(t2) -> t3 {", "b0(%0: t2):", "  %1 = vec.add_pairs t3 %0", "  ret %1", "}"];
+    debug.assert(any_has(&load.load(text(&bad_sign).as_slice()), "widening pair op result"), "mismatched signedness add_pairs rejected");
+    let bad_cnt = [hdr, "type t0 int u 8", "type t1 int u 16", "type t2 vec t0 16", "type t3 vec t1 4", "fn @0 a.f(t2, t2) -> t3 {", "b0(%0: t2, %1: t2):", "  %2 = vec.mul_wide_lo t3 %0 %1", "  ret %2", "}"];
+    debug.assert(any_has(&load.load(text(&bad_cnt).as_slice()), "widening pair op result"), "wrong lane count mul_wide_lo rejected");
+}

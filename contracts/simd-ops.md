@@ -229,6 +229,17 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
 - `v.extract::<K>()`: lane K of `v` as a scalar of the lane type (f16 / bf16 lanes: none), K one
   int literal, unsuffixed or with an unsigned suffix (else E0201 case `lane-index`), in 0..N
   (else E0608).
+- Widening pair ops (`N ≥ 4`, result has `N / 2` lanes of twice the lane width, same byte width
+  as the operands):
+  - `a.mul_wide_lo(b)` / `a.mul_wide_hi(b)` (`i8 u8 i16 u16 i32 u32`, `b` of `a`'s type): lane j
+    is the exact double-width product `widen(a[j]) * widen(b[j])` (`mul_wide_lo`) or
+    `widen(a[N / 2 + j]) * widen(b[N / 2 + j])` (`mul_wide_hi`). Never overflows or traps.
+  - `a.add_pairs()` (`i8 u8 i16 u16 i32 u32`): lane j is the exact double-width sum
+    `widen(a[2 * j]) + widen(a[2 * j + 1])`. Never overflows or traps.
+  - `a.dot_pairs_wrap(b)` (`i16`, `b` of `a`'s type, result `i32` lanes): lane j is
+    `(a[2 * j] as i32 * b[2 * j] as i32) +% (a[2 * j + 1] as i32 * b[2 * j + 1] as i32)`,
+    wrapping in `i32` (for example `(-32768) * (-32768) + (-32768) * (-32768)` wraps to
+    `-2147483648`). Never traps.
 - Scalar `a.clmul(b)` / `a.clmul_hi(b)` on `u8 u16 u32 u64` (`usize`: none): the low / high W
   bits of the carry-less product of the two W-bit values (W the width; for W ≤ 32 the product
   fits 64 bits, the low half is its low W bits, the high half the bits W.. up). Not gated by
@@ -348,6 +359,9 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
 | bit reverse | `v.reverse_bits()` | M | M | M | N | N |
 | leading zeros | `v.clz()` | M | M | N 32/64, M 8/16 | N ≤32, M 64 | N |
 | widen | `v.widen_lo()`, `v.widen_hi()` | N | N | N | N | N |
+| widening mul | `a.mul_wide_lo(b)`, `a.mul_wide_hi(b)` | M | M | M | N | N |
+| widening pair sum | `a.add_pairs()` | N 8/i16, M | N 8/i16, M | N 8/i16, M | N | N |
+| widening pair dot (wrapping) | `a.dot_pairs_wrap(b)` (`i16`) | N | N | N | M | M |
 | narrow truncating | `v.narrow_wrap(w)` | N 64, M | N 64, M | M 16, N | M | N |
 | narrow saturating | `v.narrow_sat(w)` | N i16/i32, M | N i16/i32, M | N i16/i32, M | M | M |
 | int widen one step | `v as i32x4`, `v as% i32x4` (from 16-bit lanes) | N | N | N | N | N |
@@ -430,6 +444,9 @@ the 128-byte frame slot only for `size == 16` shapes):
 | reduce add ordered (float) | `v.reduce_add_ordered(init)` | sequential `extract_lane` + `f32.add`/`f64.add` (no scratch) |
 | int mul wrapping i8 | `a *% b` | `i16x8.extmul_low/high_i8x16_u` + `i8x16.shuffle` of low bytes |
 | widen mul by fitting const | `a.widen_lo/hi() *% splat(c)` | `iNxM.extmul_low/high_*_s/u` when `c` fits the narrow lane (either operand order, non-load source) |
+| widening mul | `a.mul_wide_lo(b)`, `a.mul_wide_hi(b)` | `extmul_low/high` (narrow `<16B`: `extmul_low` + lane store 0/1); `>16B`: scalar loop |
+| widening pair sum | `a.add_pairs()` | 8/16-bit: `extadd_pairwise_*_s/u`; 32-bit (`i32x4`/`u32x4`): even/odd `i8x16.shuffle` + `i64x2.extend_low_*` + `i64x2.add`; `>16B`: scalar loop |
+| widening pair dot (wrapping) | `a.dot_pairs_wrap(b)` (`i16`) | `i32x4.dot_i16x8_s` (incl. `i16x4`); `>16B`: scalar loop |
 | int mul high half | `a.mul_hi(b)` | 8/16/32-bit: `extmul_low/high` + `i8x16.shuffle` of high halves; 64-bit: `i64x2.extract_lane` + wide mul + `splat`/`replace_lane` |
 | sat add/sub i32/i64 | `a +| b`, `a -| b` | signed: wrap + overflow mask + `v128.bitselect`; unsigned: `r \| (r <u a)` / `r & (a >=u b)` (i64x2 flips sign bits before `lt_s`/`ge_s`) |
 | int mul saturating | `a *| b` | 8/16-bit: `extmul` + (unsigned `min_u` clamp) + `narrow_*_s/u`; 32-bit: `i64x2.extmul` + clamp + `i8x16.shuffle`; 64-bit: extract/replace scalar sat mul |

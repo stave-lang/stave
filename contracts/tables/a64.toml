@@ -1183,6 +1183,30 @@ neon = { class = "N", recipe = "fcvtl2" }
 sve = { class = "N", recipe = "uunpkhi; fcvt" }
 
 [[op]]
+op = "vec.mul_wide_lo"
+ty = ["int8", "int16", "int32"]
+neon = { class = "N", recipe = "?mull" }
+sve = { class = "N", recipe = "?mullb" }
+
+[[op]]
+op = "vec.mul_wide_hi"
+ty = ["int8", "int16", "int32"]
+neon = { class = "N", recipe = "?mull2" }
+sve = { class = "N", recipe = "?mullt" }
+
+[[op]]
+op = "vec.add_pairs"
+ty = ["int8", "int16", "int32"]
+neon = { class = "N", recipe = "?addlp" }
+sve = { class = "N", recipe = "?addlp", note = "NEON" }
+
+[[op]]
+op = "vec.dot_pairs_wrap"
+ty = ["i16"]
+neon = { class = "M", recipe = "smull; smull2; addp" }
+sve = { class = "M", recipe = "smull; smull2; addp", note = "NEON" }
+
+[[op]]
 op = "vec.narrow_wrap"
 ty = ["int16", "int32", "int64"]
 neon = { class = "M", recipe = "xtn; xtn; ins", note = "the key is the source lane type" }
