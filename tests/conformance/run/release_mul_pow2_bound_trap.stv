@@ -1,0 +1,23 @@
+//~ ARGS --release
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Overflow at release_mul_pow2_bound_trap.stv:17:14 in main.scale"
+// A checked `*` by 2^17 of an `i16` widened to `i32` can overflow (2^14 * 2^17 is 2^31): its
+// operand's bound does not keep the product in range, so the trap stays in release builds.
+import std.vec;
+
+fn load(x: i16) -> i16 {
+    let mut v = vec.Vec::<i16>.new();
+    v.push(x);
+    return v.as_slice()[0];
+}
+
+fn scale(x: i16) -> i32 {
+    // the largest factor that keeps every i16 in range is 2^16
+    let w = x as i32;
+    return w * 131072;
+}
+
+fn main() -> i32 {
+    let r = scale(load(16384));
+    return r;
+}

@@ -1,0 +1,156 @@
+//~ ARGS --release
+//~ STDOUT release_mul_pow2.stdout
+//~ EXIT 0
+//~ TARGET x86_64-linux
+//~ TARGET aarch64-linux
+// Products by a power of two, which the release optimizer turns into shifts where no form can
+// trap or saturate (contracts/opt-passes.md C2 "Same operands, powers of two"), and `x - x`,
+// which it folds to 0 on ints only. The operands are loaded from a Vec, so no constant fold sees
+// them; each line prints results at the edges of the operand's range. `*` and `*|` by 2^s become
+// shifts only for an operand bounded by its definition: a lossless cast, an `and` with a
+// constant, an unsigned `>>`, `/`, or `%` by a constant.
+import std.io;
+import std.vec;
+
+fn o8(x: u8) -> u8 {
+    let mut v = vec.Vec::<u8>.new();
+    v.push(x);
+    return v.as_slice()[0];
+}
+
+fn oi8(x: i8) -> i8 {
+    let mut v = vec.Vec::<i8>.new();
+    v.push(x);
+    return v.as_slice()[0];
+}
+
+fn oi16(x: i16) -> i16 {
+    let mut v = vec.Vec::<i16>.new();
+    v.push(x);
+    return v.as_slice()[0];
+}
+
+fn o32(x: u32) -> u32 {
+    let mut v = vec.Vec::<u32>.new();
+    v.push(x);
+    return v.as_slice()[0];
+}
+
+fn oi32(x: i32) -> i32 {
+    let mut v = vec.Vec::<i32>.new();
+    v.push(x);
+    return v.as_slice()[0];
+}
+
+fn o64(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    return v.as_slice()[0];
+}
+
+fn oi64(x: i64) -> i64 {
+    let mut v = vec.Vec::<i64>.new();
+    v.push(x);
+    return v.as_slice()[0];
+}
+
+fn of64(x: f64) -> f64 {
+    let mut v = vec.Vec::<f64>.new();
+    v.push(x);
+    return v.as_slice()[0];
+}
+
+fn ob(x: bool) -> bool {
+    let mut v = vec.Vec::<bool>.new();
+    v.push(x);
+    return v.as_slice()[0];
+}
+
+fn oc(x: char) -> char {
+    let mut v = vec.Vec::<char>.new();
+    v.push(x);
+    return v.as_slice()[0];
+}
+
+fn wrap_u8(x: u8) -> u8 { return x *% 128; }
+fn wrap_u32(x: u32) -> u32 { return 16 *% x; }
+fn wrap_u64(x: u64) -> u64 { return x *% 0x8000_0000_0000_0000; }
+fn wrap_i8(x: i8) -> i8 { return x *% -128; }
+fn wrap_i8_neg(x: i8) -> i8 { return x *% -64; }
+fn wrap_i64(x: i64) -> i64 { return x *% 4; }
+fn wrap_u64_6(x: u64) -> u64 { return x *% 6; }
+
+fn cast_u32(x: u32) -> usize { return (x as usize) * 8; }
+fn cast_i16(x: i16) -> i32 { return (x as i32) * 65536; }
+fn cast_bool(b: bool) -> u64 { return (b as u64) * 8; }
+fn cast_char(c: char) -> u32 { return (c as u32) * 1024; }
+fn div_u32(x: u32) -> u32 { return (x / 8) * 8; }
+fn and_u8(x: u8) -> u8 { return (x & 15) * 16; }
+fn and_i32(x: i32) -> i32 { return 4 * (x & 0x1fff_ffff); }
+fn shr_u64(x: u64) -> u64 { return (x >> 3) * 8; }
+fn rem_u32(x: u32) -> u32 { return 4 * (x % 100); }
+fn sat_and_u8(x: u8) -> u8 { return (x & 15) *| 16; }
+fn sat_u8(x: u8) -> u8 { return x *| 16; }
+fn sat_i8(x: i8) -> i8 { return x *| 64; }
+
+fn sub_u64(x: u64) -> u64 { return x - x; }
+fn sub_wrap_u32(x: u32) -> u32 { return x -% x; }
+fn sub_sat_i32(x: i32) -> i32 { return x -| x; }
+fn sub_f64(x: f64) -> f64 { return x - x; }
+
+fn nan(x: f64) -> bool { return x != x; }
+
+fn main() -> i32 {
+    let a = wrap_u8(o8(3));
+    let b = wrap_u8(o8(255));
+    io.print(f"wrap_u8 {a} {b}\n");
+    let a = wrap_u32(o32(0x1234_5678));
+    let b = wrap_u32(o32(0xffff_ffff));
+    io.print(f"wrap_u32 {a} {b}\n");
+    let a = wrap_u64(o64(3));
+    let b = wrap_u64(o64(2));
+    io.print(f"wrap_u64 {a} {b}\n");
+    let a = wrap_i8(oi8(1));
+    let b = wrap_i8(oi8(2));
+    let c = wrap_i8(oi8(-1));
+    let d = wrap_i8(oi8(-128));
+    io.print(f"wrap_i8 {a} {b} {c} {d}\n");
+    let a = wrap_i8_neg(oi8(3));
+    let b = wrap_i8_neg(oi8(-3));
+    io.print(f"wrap_i8_neg {a} {b}\n");
+    let a = wrap_i64(oi64(-4611686018427387905));
+    let b = wrap_i64(oi64(9223372036854775807));
+    io.print(f"wrap_i64 {a} {b}\n");
+    let a = wrap_u64_6(o64(0xffff_ffff_ffff_ffff));
+    io.print(f"wrap_u64_6 {a}\n");
+    let a = cast_u32(o32(0xffff_ffff));
+    io.print(f"cast_u32 {a}\n");
+    let a = cast_i16(oi16(-32768));
+    let b = cast_i16(oi16(32767));
+    io.print(f"cast_i16 {a} {b}\n");
+    let a = cast_bool(ob(true));
+    let b = cast_char(oc('z'));
+    io.print(f"cast_bool_char {a} {b}\n");
+    let a = div_u32(o32(0xffff_ffff));
+    let b = and_u8(o8(255));
+    let c = and_i32(oi32(-1));
+    io.print(f"div_and {a} {b} {c}\n");
+    let a = shr_u64(o64(0xffff_ffff_ffff_ffff));
+    let b = rem_u32(o32(99));
+    io.print(f"shr_rem {a} {b}\n");
+    let a = sat_and_u8(o8(255));
+    let b = sat_u8(o8(255));
+    let c = sat_u8(o8(15));
+    let d = sat_i8(oi8(-3));
+    let e = sat_i8(oi8(2));
+    io.print(f"sat {a} {b} {c} {d} {e}\n");
+    let a = sub_u64(o64(0xffff_ffff_ffff_ffff));
+    let b = sub_wrap_u32(o32(7));
+    let c = sub_sat_i32(oi32(-2147483648));
+    io.print(f"sub_same {a} {b} {c}\n");
+    let a = sub_f64(of64(1.5));
+    let b = nan(sub_f64(of64(1.0) / of64(0.0)));
+    let c = nan(sub_f64(of64(0.0) / of64(0.0)));
+    io.print(f"sub_f64 {a} {b} {c}\n");
+    return 0;
+}

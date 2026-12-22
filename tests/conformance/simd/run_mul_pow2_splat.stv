@@ -1,0 +1,72 @@
+//~ STDOUT run_mul_pow2_splat.stdout
+//~ TARGET x86_64-linux-v2
+//~ TARGET x86_64-linux-v3
+//~ ARGS --release
+// Release: an int vector times a splat of a power of two is a lane shift (contracts/opt-passes.md
+// C2 "Same operands, powers of two"), the lane's minimum included for signed lanes, the splat on
+// either side; another factor stays a product. `v -% v` and `v -| v` of int lanes are a splat of
+// 0, and float lanes keep `v - v`, a NaN for an infinite or NaN lane.
+import std.io;
+
+fn by8(v: u32x4) -> u32x4 { return v *% u32x4.splat(8); }
+fn by_min(v: i8x16) -> i8x16 { return i8x16.splat(-128) *% v; }
+fn by_top(v: u64x2) -> u64x2 { return v *% u64x2.splat(0x8000_0000_0000_0000); }
+fn by6(v: u16x8) -> u16x8 { return v *% u16x8.splat(6); }
+fn zero(v: u32x4) -> u32x4 { return v -% v; }
+fn zero_sat(v: i16x8) -> i16x8 { return v -| v; }
+fn fzero(v: f64x2) -> f64x2 { return v - v; }
+
+fn main() -> i32 {
+    let wb: [u32; 4] = [1, 0x1234_5678, 0x2000_0000, 0xffff_ffff];
+    let mut w: [u32; 4] = [0; 4];
+    by8(u32x4.load(&wb, 0)).store(&mut w, 0);
+    let (w0, w1, w2, w3) = (w[0], w[1], w[2], w[3]);
+    io.print(f"by8 {w0} {w1} {w2} {w3}\n");
+    zero(u32x4.load(&wb, 0)).store(&mut w, 0);
+    let (w0, w1, w2, w3) = (w[0], w[1], w[2], w[3]);
+    io.print(f"zero {w0} {w1} {w2} {w3}\n");
+    let mut bb: [i8; 16] = [0; 16];
+    for j in 0usize..16 {
+        bb[j] = (j * 37 + 1) as% i8;
+    }
+    let mut b: [i8; 16] = [0; 16];
+    by_min(i8x16.load(&bb, 0)).store(&mut b, 0);
+    io.print(f"by_min");
+    for j in 0usize..16 {
+        let x = b[j];
+        io.print(f" {x}");
+    }
+    io.print(f"\n");
+    let qb: [u64; 2] = [3, 2];
+    let mut q: [u64; 2] = [0; 2];
+    by_top(u64x2.load(&qb, 0)).store(&mut q, 0);
+    let (q0, q1) = (q[0], q[1]);
+    io.print(f"by_top {q0} {q1}\n");
+    let hb: [u16; 8] = [0, 1, 2, 10000, 10923, 32768, 65535, 7];
+    let mut h: [u16; 8] = [0; 8];
+    by6(u16x8.load(&hb, 0)).store(&mut h, 0);
+    io.print(f"by6");
+    for j in 0usize..8 {
+        let x = h[j];
+        io.print(f" {x}");
+    }
+    io.print(f"\n");
+    let sb: [i16; 8] = [-32768, -1, 0, 1, 2, 3, 32767, 100];
+    let mut s: [i16; 8] = [1; 8];
+    zero_sat(i16x8.load(&sb, 0)).store(&mut s, 0);
+    io.print(f"zero_sat");
+    for j in 0usize..8 {
+        let x = s[j];
+        io.print(f" {x}");
+    }
+    io.print(f"\n");
+    let mut fb: [f64; 2] = [1.5, 0.0];
+    let one: [f64; 1] = [1.0];
+    fb[1] = one[0] / fb[1];
+    let mut f: [f64; 2] = [0.0; 2];
+    fzero(f64x2.load(&fb, 0)).store(&mut f, 0);
+    let f0 = f[0];
+    let f1 = f[1] != f[1];
+    io.print(f"fzero {f0} {f1}\n");
+    return 0;
+}

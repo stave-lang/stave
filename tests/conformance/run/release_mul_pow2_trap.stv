@@ -1,0 +1,23 @@
+//~ ARGS --release
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Overflow at release_mul_pow2_trap.stv:17:14 in main.scale"
+// A checked `*` by a power of two whose operand has no bound from its definition keeps its
+// overflow trap in release builds: it is never turned into a shift.
+import std.vec;
+
+fn load(x: u64) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    v.push(x);
+    return v.as_slice()[0];
+}
+
+fn scale(x: u64) -> u64 {
+    // 2^61 * 8 is 2^64
+    let y = x;
+    return y * 8;
+}
+
+fn main() -> i32 {
+    let r = scale(load(0x2000_0000_0000_0000));
+    return r as% i32;
+}
