@@ -155,6 +155,7 @@ test fn split_vectors_and_masks_across_targets() {
 test fn split_cross_lane_and_shape_ops() {
     let lines = [
         "stave.ir 4 \"x86_64-linux-v2\" debug checked",
+        "decl d0 enum std.core.Option",
         "type t0 int u 8",
         "type t1 int u 32",
         "type t2 int u 16",
@@ -172,7 +173,6 @@ test fn split_cross_lane_and_shape_ops() {
         "type t14 vec t4 8",
         "type t15 mask 16 16",
         "type t16 vec t1 16",
-        "decl d0 enum std.core.Option",
         "type t17 adt d0 t14",
         "type t18 adt d0 t8",
         "type t19 slice t0",
@@ -401,7 +401,7 @@ test fn split_mixed_needs_avx2_and_v4_native_ops() {
         "  %35 = mask.select t9 %34 %33 %2",
         "  ret %35",
         "}",
-        "fn @1 app.v4_ops(t9, t20) -> t20 needs(avx512f, avx512bw, avx512vl, avx512dq, avx512cd) {",
+        "fn @1 app.v4_ops(t9, t20) -> t20 needs(avx512bw, avx512vl, avx512dq, avx512cd) {",
         "b0(%0: t9, %1: t20):",
         "  %2 = vec.add t9 %0 %0",
         "  %3 = vec.add t20 %1 %1",

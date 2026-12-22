@@ -1,4 +1,5 @@
 import layout;
+import ir.canon;
 import ir.cfg;
 import ir.generated.ir_text_terminals as tk;
 import ir.model;
@@ -3336,6 +3337,7 @@ pub fn legalize(m: &model.Module, baseline: u64, is_x86: bool) -> Option<model.M
         }
     }
 
+    canon.prune_decls(&mut lm);
     sort_shapes(&mut lm);
     return Option.Some(lm);
 }
