@@ -263,6 +263,20 @@ neon = { class = "N", recipe = "ushl", note = "no immediate form: the splat of t
 sve = { class = "N", recipe = "lsl" }
 
 [[op]]
+op = "vec.shr.wrap"
+ty = ["uint"]
+form = "const"
+neon = { class = "N", recipe = "ushl" }
+sve = { class = "N", recipe = "lsr" }
+
+[[op]]
+op = "vec.shr.wrap"
+ty = ["sint"]
+form = "const"
+neon = { class = "N", recipe = "sshl" }
+sve = { class = "N", recipe = "asr" }
+
+[[op]]
 op = "vec.shr"
 ty = ["uint"]
 form = "const"
@@ -289,6 +303,20 @@ ty = ["int"]
 form = "vector"
 neon = { class = "N", recipe = "and; ushl" }
 sve = { class = "N", recipe = "and; lsl" }
+
+[[op]]
+op = "vec.shr.wrap"
+ty = ["uint"]
+form = "vector"
+neon = { class = "M", recipe = "and; neg; ushl" }
+sve = { class = "N", recipe = "and; lsr" }
+
+[[op]]
+op = "vec.shr.wrap"
+ty = ["sint"]
+form = "vector"
+neon = { class = "M", recipe = "and; neg; sshl" }
+sve = { class = "N", recipe = "and; asr" }
 
 [[op]]
 op = "vec.shr"

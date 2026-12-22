@@ -683,11 +683,11 @@ rule = "constant shift amount >= bit width; also an amount outside `0..bits` tha
 holes = { amount = "int", bits = "int", type = "type", last = "int" }
 message = "shift amount {amount} is not less than the bit width {bits} of `{type}`"
 labels = [{ at = "primary", text = "shift by {amount}" }]
-fix = { description = "shift by less than {bits}, or use `<<%` to mask the amount of a left shift" }
+fix = { description = "shift by less than {bits}, or use `<<%` / `>>%` to mask the amount of a shift" }
 
 [diag.cases.negative]
 message = "shift amount {amount} is negative"
-fix = { description = "shift `{type}` by 0 to {last}, or use `<<%` to mask the amount of a left shift" }
+fix = { description = "shift `{type}` by 0 to {last}, or use `<<%` / `>>%` to mask the amount of a shift" }
 
 [[diag]]
 code = "E0206"

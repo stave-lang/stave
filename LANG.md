@@ -24,7 +24,7 @@ Read whole file before writing Stave. Assume Rust **only** where this file is si
 | `x as u8` (truncates) | `as` lossless only | Lossy `as` = E0204. Other casts: below table | every lossy conversion is named |
 | `i32 + i64` | `a as i64 + b` | No implicit numeric conversion (E0201) | conversions are always visible |
 | `+` wraps in release | `+ - *` **trap** on overflow, every build | Wrapping/saturating forms: below table. `/` by 0, `MIN / -1`, `MIN % -1` trap. `255u8 + 1` compiles and traps at run time (no folding outside `const`) | debug = release; no silent wrap |
-| `x << 40` on u32 | traps (const amount: E0205) | Amount has the left operand's type (`x << 3`: `3` is u32). `<<%` masks amount by bits-1. `>>` arithmetic if signed, logical if unsigned | CPUs disagree on big shifts; trap is portable |
+| `x << 40` on u32 | traps (const amount: E0205) | Amount has the left operand's type (`x << 3`: `3` is u32). `<<%` `>>%` mask amount by bits-1. `>>` `>>%` arithmetic if signed, logical if unsigned | CPUs disagree on big shifts; trap is portable |
 | `!x` on int | `~x` | `~` = bitwise NOT. `!` = bool NOT | `!` is bool-only: no truthiness |
 | `'a` lifetimes | none (E0024) | References are second-class (§3) | borrow check per function, no lifetime solver |
 | `static mut X: T` | `static X: T = e;`, `const X: T = e;` | A `static` is one immutable global shared by all threads: reads and `&X` are safe, assignment, `&mut X`, and `&mut self` calls are E0503; it is never moved from: a by-value use of a non-Copy static or part is E0504. T must be `Sync` (E0417): plain data, `atomic.U64`, `sync.Mutex<T, R>`, `sync.Once<T, R>` (changed through `&self` methods). `e` is a const-expr; no ref/view types (E0413) except static `&str`, `embed_bytes` `&[u8]`, and aggregates whose only ref/view leaves are those. `static mut` = E0809 (std/runtime only). A `const` is copied at each use: its type has no drop glue (E0413) | shared globals must be Sync |
@@ -50,7 +50,7 @@ Read whole file before writing Stave. Assume Rust **only** where this file is si
 
 Casts and overflow operators (outside the table: they contain `|`):
 - `as` lossless only: int to int of the same sign and no fewer bits, or unsigned to wider signed; `usize`/`isize` are `u64`/`i64` here (`i: usize`: `i as u32`, `i as i32`, `i as i64` are E0204, write `as%` or `as?`; `u32 as usize` is fine). `as%` wraps or truncates. `as|` saturates (float NaN → 0). `as?` returns `Option`. `as~` converts to a float type, rounding to nearest even (int→float, f64→f32, f32→f16 lanes). To its own type (bit copy): scalars, vectors, masks, refs, raw pointers only (else E0204).
-- `+% -% *% <<%` wrap. `+| -| *|` saturate. Compound forms: `+%= -%= *%= <<%= +|= -|= *|=`. Int methods `popcount clz ctz mul_hi mul_wide rotl(n) rotr(n) bswap reverse_bits min max abs clamp div_ceil checked_add/sub/mul` (`None` where `+ - *` trap; rotate `n: u32` mod the width), `clmul(b) clmul_hi(b)` (unsigned fixed width: low / high half of the carry-less product; one instruction with `pclmul` / `pmull`); `abs` (signed), `div_ceil` trap as `-x`, `/`; `clamp(lo, hi)` asserts `lo <= hi`.
+- `+% -% *% <<% >>%` wrap. `+| -| *|` saturate. Compound forms: `+%= -%= *%= <<%= >>%= +|= -|= *|=`. Int methods `popcount clz ctz mul_hi mul_wide rotl(n) rotr(n) bswap reverse_bits min max abs clamp div_ceil checked_add/sub/mul` (`None` where `+ - *` trap; rotate `n: u32` mod the width), `clmul(b) clmul_hi(b)` (unsigned fixed width: low / high half of the carry-less product; one instruction with `pclmul` / `pmull`); `abs` (signed), `div_ceil` trap as `-x`, `/`; `clamp(lo, hi)` asserts `lo <= hi`.
 
 **Not in Stave** (write the right column):
 
@@ -169,7 +169,7 @@ Same as Rust: `fn`, `let`/`let mut` (with `= e`, `= e else { .. };` whose `else`
 **Ops** (method form unless shown):
 - arithmetic: `sqrt abs copysign(s) floor ceil round trunc fma(b, c) min max min_num max_num min_x86 max_x86` (floats; `round` ties to even), `div_lanes(b) div_const(k)` (ints), `mul_hi(b)` (ints: high half of the double-width product, signed iff the lanes are), `abs_wrap` (signed ints), `min max` (both)
   - `min`/`max` propagate NaN. `min_num`/`max_num` treat any NaN (quiet or signaling) as missing; two NaNs give a quiet NaN. `min_x86`/`max_x86` use x86 semantics (`a < b ? a : b`, `a > b ? a : b`); a NaN result has unspecified quiet bit and payload.
-- bitwise: `& | ^ ~ andnot(b)` (`a & ~b`), shifts `<< >> <<%` by a vector or a literal (`v << 3`: a lane value)
+- bitwise: `& | ^ ~ andnot(b)` (`a & ~b`), shifts `<< >> <<% >>%` by a vector or a literal (`v << 3`: a lane value)
 - lane counting: `popcount clz`; bits: `rotl(n) rotr(n)` (per-lane counts mod the width), `bswap reverse_bits` (ints)
 - compare `a < b` → mask. Masks: `& | ^ ~`, `m.select(a, b)` (a where set), `m.to_bits()` → smallest uint, `m.to_vec::<i32>()`, `m.rewiden::<16>()`; constructors `maskWxN.first_n(k)`, `maskWxN.all()`, `maskWxN.none()`. A mask lane is all zeros or all ones; one read from memory (`*p`, `p.read()`, in a loaded aggregate) is set iff any of its bits is
 - reductions (fixed tree): `reduce_add` (floats), `reduce_add_wrap` (ints), `reduce_min reduce_max reduce_and reduce_or`, `reduce_add_ordered(init)` (floats; sequential, init + v[0] + ..)
