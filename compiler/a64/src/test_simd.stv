@@ -1206,10 +1206,10 @@ test fn widening_pair_ops_neon() {
     let v0 = asm.VReg.vn(0u8);
     let mut a1 = asm.Asm.new();
     let _ = a1.vmull(enc.Sign.Unsigned, enc.Arr.B8, v0, v0, v0);
-    debug.assert(has_op(ws, a1, 0xff20_fc00u32), "mul_wide_lo emits umull");
+    debug.assert(has_op(ws, a1, 0xffe0_fc00u32), "mul_wide_lo emits umull");
     let mut a2 = asm.Asm.new();
     let _ = a2.vmull(enc.Sign.Unsigned, enc.Arr.B16, v0, v0, v0);
-    debug.assert(has_op(ws, a2, 0xff20_fc00u32), "mul_wide_hi emits umull2");
+    debug.assert(has_op(ws, a2, 0xffe0_fc00u32), "mul_wide_hi emits umull2");
     let mut a3 = asm.Asm.new();
     let _ = a3.vaddlp(enc.Sign.Unsigned, enc.Arr.B16, v0, v0);
     debug.assert(has_op(ws, a3, 0xffe0_fc00u32), "add_pairs emits uaddlp");
