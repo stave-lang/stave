@@ -116,3 +116,12 @@ test fn width_and_feature_rules() {
     debug.assert(gates.width_features(false, 256) == 0, "no AArch64 feature is wider than 128 bits");
     debug.assert(gates.named_bits(mem.str_bytes("bf16x16")) == 256 && gates.named_bits(mem.str_bytes("mask64x8")) == 512 && gates.named_bits(mem.str_bytes("u32")) == 0, "named widths");
 }
+
+test fn aarch64_needs_allows_split_vectors() {
+    let ok_src = "fn f(v: f32x8) needs(dotprod) {}\nfn main() {}\n";
+    let (n, m) = gate_messages(ok_src, "aarch64-linux");
+    debug.assert(n == 0 && m.len() == 0, "aarch64 needs allows split vectors up to 512 bits");
+    let bad_src = "fn g(v: f32x32) needs(dotprod) {}\nfn main() {}\n";
+    let (nb, mb) = gate_messages(bad_src, "aarch64-linux");
+    debug.assert(nb == 1 && test_kit.has(mb.as_slice(), "`f32x32` is 1024 bits wide"), "aarch64 needs still rejects >512 bits with E0702");
+}

@@ -114,7 +114,8 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
     on CPU targets, or above 128 bits on `gpu-sm86`, is E0702.
   - Native register widths: 128 bits (v2, NEON, SVE), 256 bits (`avx2` / v3), 512 bits (the
     AVX-512 part of `v4`: `avx512f`, `avx512bw`, `avx512vl`, `avx512dq`, `avx512cd`; `avx512f`
-    alone does not). Explicit `needs(...)` signatures still check native width (E0703).
+    alone does not). Explicit `needs(...)` signatures still check native width (E0703) where arch
+    features widen registers (x86-64).
   - f16/bf16 lanes support load/store/convert everywhere (`f16c` on x86 for conversions). For
     arithmetic they are **U** unless `avx512fp16`/`fp16` (f16) or `avx512bf16`/`bf16` (bf16 dot
     products only).
@@ -130,8 +131,10 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
 - Every lane count is a literal: there are no vector-length-agnostic (sizeless) types. `sve` and
   `sve2` select SVE instructions for these fixed-width types (128 bits at most, the vector length
   every SVE CPU has).
-- **ABI rule:** a vector type in a signature with explicit `needs(...)` (fn, fn type, closure)
-  requires features covering its native width, the target baseline counting (E0703). For all CPU
+- **ABI rule:** on targets where arch features widen registers (x86-64), a vector type in a
+  signature with explicit `needs(...)` (fn, fn type, closure) requires features covering its native
+  width, the target baseline counting (E0703). On AArch64 (where no feature exceeds 128 bits),
+  explicit `needs(...)` signatures allow vectors up to 512 bits via splitting. For all CPU
   functions, any vector or mask wider than the module baseline register width crosses function
   boundaries and resides in memory aggregates as `[BasePart; K_base]` so functions with and without
   `needs(...)` (including `dispatch` arms) share one ABI. `extern "C"` signatures may not contain
@@ -378,7 +381,10 @@ requirement (E0704 applies only to explicit `needs(...)`).
 
 **ABI and aggregates.** Every function signature, call boundary, and aggregate containing a vector
 or mask wider than the module baseline width rewrites that type to `[BasePart; K_base]` with
-explicit byte padding where needed to preserve field offsets and total size. Functions with wider
+explicit byte padding where needed to preserve field offsets and total size. Because wide vectors
+are rewritten to `[BasePart; K_base]`, the runtime alignment of split vectors and aggregates
+holding them is capped at the module baseline width (`16` on v2/NEON/SVE, `32` on v3, `64` on v4),
+even though `align_of::<T>()` reports the logical vector alignment. Functions with wider
 `needs(...)` unpack entry parameters to `K_fn` wider parts and repack at call, return, and memory
 boundaries.
 
@@ -395,7 +401,7 @@ with `needs(avx2)` / `needs(v4)` called from baseline code pay pack/unpack moves
 | `reduce_*` (`add`, `add_wrap`, `min`, `max`, `and`, `or`) | Binary tree combining parts into one part, then one part reduction (`K - 1` part ops + 1 reduce) |
 | `reduce_add_ordered` | Sequential accumulator threaded through parts `0..K-1` (`K` ordered part reductions) |
 | `scan_add_wrap` | Part scan plus splatted running sum from previous part (`O(K)` ops) |
-| `scan_add` (float) | Strictly sequential lane order across parts (`O(K)` scans plus boundary carries) |
+| `scan_add` (float) | Strictly sequential scalar `vec.extract` + `add` chain written to an `[Elem; N]` stack slot, then `K` part loads (`O(N)` scalar work, `O(K)` part loads) |
 | `mask.to_bits` | Shift-and-OR of `K` part bitmasks into the smallest uint (`O(K)` ops) |
 | `mask.first_n` / `mask.rewiden` | Per-part offset `first_n` with clamping; `to_vec` + split/join + `ne 0` for `rewiden` (`O(K)` ops) |
 | `vec.extract::<lane>` | Compile-time selection of part `lane / pn`, then constant extract `lane % pn` (`O(1)`) |
