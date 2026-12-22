@@ -524,8 +524,7 @@ test fn direct_dispatch_and_reaches_requires_parity() {
     // `needs(v4)` caller statically bypasses wrapper and calls `fast_v4` directly.
     debug.assert(!has_call_in(sp, "main.call_v4(", "main.choose(") && has_call_in(sp, "main.call_v4(", "main.fast_v4("), "v4 caller statically calls fast_v4 without wrapper");
 
-    // Generic caller inheriting `avx2` from `f32x8` statically resolves `pick2` to `fast`.
-    debug.assert(has_in_fn(sp, "main.call_gen<", "needs(avx2)") && has_call_in(sp, "main.call_gen<", "main.fast(") && !has_call_in(sp, "main.call_gen<", "main.pick2("), "generic caller inheriting avx2 resolves pick2 statically to fast");
+    debug.assert(!has_in_fn(sp, "main.call_gen<", "needs(avx2)") && has_call_in(sp, "main.call_gen<", "main.pick2(") && !has_call_in(sp, "main.call_gen<", "main.fast("), "generic caller holding split f32x8 does not inherit avx2 and calls pick2 wrapper");
 
     // Cross-arch dispatch with no live arm falls back to calling dispatch wrapper (unbuilt trap), not U_DISPATCH.
     debug.assert(has_call_in(sp, "main.use_cross(", "main.cross_arch(") && has_in_fn(sp, "main.cross_arch(", "unreachable"), "cross-arch dispatch calls unbuilt trap wrapper");
