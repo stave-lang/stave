@@ -194,6 +194,14 @@ fn class_of(op: &[u8], key: &[u8], form: u8, lo: usize, hi: usize, tier: u8, fs:
 }
 
 // The worse of two classes (no cell ranks as M; a tie keeps the first).
+fn vec_bits(tab: &types.Table, ty: u32) -> u32 {
+    let tag = tab.tag_of(ty);
+    if tag == types.TK_MASK { return tab.a_of(ty) * tab.b_of(ty); }
+    if tag != types.TK_VECTOR { return 0; }
+    let lb = tc_builtins.lane_bits(tab, tab.a_of(ty));
+    return if lb == 0 then 0u32 else lb * tab.b_of(ty);
+}
+
 fn worse(a: u8, b: u8) -> u8 {
     let ra = if a == C_NONE then C_M else a;
     let rb = if b == C_NONE then C_M else b;
@@ -256,14 +264,28 @@ impl tc_rows.Typeck {
         if em { self.note_emulated(tok, b, ty); } else { self.report_span(700, 0u8, tok, tok, NONE, ty, b, NONE); }
     }
 
-    // Op code b at token tok on vector or mask type ty, keyed by it, with shift form `form`.
-    fn gate(&mut self, tab: &types.Table, tok: u32, b: u32, ty: u32, form: u8) {
+    fn max_native_bits(&self) -> u32 {
+        let fs = self.proven;
+        if self.base_feats & X86_BASE != 0 {
+            if fs & V4_FLOOR == V4_FLOOR { return 512; }
+            if fs & V3_FLOOR != 0 { return 256; }
+        }
+        return 128;
+    }
+
+    fn gate_at(&mut self, tab: &types.Table, tok: u32, b: u32, ty: u32, form: u8, force_m: bool) {
         let (_, hi, _) = self.gate_column();
         if hi == 0 { return; }
         let mut key = vec.Vec::<u8>.new();
         if !key_of(&mut key, tab, ty) { return; }
-        let class = self.gate_cell(tab, b, ty, key.as_slice(), form);
+        let mut class = self.gate_cell(tab, b, ty, key.as_slice(), form);
+        if force_m || vec_bits(tab, ty) > self.max_native_bits() { class = worse(class, C_M); }
         self.gate_class(tok, b, class, ty);
+    }
+
+    // Op code b at token tok on vector or mask type ty, keyed by it, with shift form `form`.
+    fn gate(&mut self, tab: &types.Table, tok: u32, b: u32, ty: u32, form: u8) {
+        self.gate_at(tab, tok, b, ty, form, false);
     }
 
     // Binary operator op (token tok) on operands of vector or mask type ty, shift form `form`.
@@ -297,7 +319,9 @@ impl tc_rows.Typeck {
         if !key_of(&mut key, tab, src) { return; }
         key.push(62);
         if !key_of(&mut key, tab, dst) { return; }
-        let class = self.gate_cell(tab, b, src, key.as_slice(), F_NONE);
+        let mut class = self.gate_cell(tab, b, src, key.as_slice(), F_NONE);
+        let max = self.max_native_bits();
+        if vec_bits(tab, src) > max || vec_bits(tab, dst) > max { class = worse(class, C_M); }
         self.gate_class(tok, b, class, src);
     }
 
@@ -313,7 +337,9 @@ impl tc_rows.Typeck {
         let (_, hi, _) = self.gate_column();
         if hi == 0 { return; }
         let narrow = tc_builtins.lane_bits(tab, tab.a_of(ty)) < 32 || tab.int_bits(il) < 32;
-        let class = if narrow then C_U else worse(self.gate_cell(tab, b, ty, k.as_slice(), F_NONE), self.gate_cell(tab, b, ty, ik.as_slice(), F_NONE));
+        let mut class = if narrow then C_U else worse(self.gate_cell(tab, b, ty, k.as_slice(), F_NONE), self.gate_cell(tab, b, ty, ik.as_slice(), F_NONE));
+        let max = self.max_native_bits();
+        if vec_bits(tab, ty) > max || vec_bits(tab, idx) > max { class = worse(class, C_M); }
         self.gate_class(tok, b, class, ty);
     }
 
@@ -364,7 +390,8 @@ impl tc_rows.Typeck {
             self.gate(tab, tok, OP_MASK_SELECT, v, F_NONE);
             return;
         }
-        self.gate(tab, tok, callee, c, F_NONE);
+        let wide_res = v != NONE && !tc_rows.is_lit(v) && vec_bits(tab, v) > self.max_native_bits();
+        self.gate_at(tab, tok, callee, c, F_NONE, wide_res);
     }
 }
 
