@@ -782,6 +782,15 @@ test fn stats_dump_counts_stages_and_formats_lines() {
     let t = st.text();
     debug.assert(text.eq_str(t.as_slice(), "read 1.235 5 - - -\ntypeck 1.005 0 - - -\nborrowck 12.000 41 - - -\n"), "STAGE ms items - - -");
 
+    let mut ts = dump_stats.Stats.new();
+    ts.add_timed(dump_stats.S_LOWER, 2000000u64, 3u64);
+    ts.add_timed_fallbacks(dump_stats.S_CODEGEN, 5000000u64, 4u64, 2u64);
+    let tj = ts.timings(7000000u64, true, "cpu");
+    debug.assert(text.eq_str(tj.as_slice(), "{\"kind\":\"timings\",\"stages\":[{\"stage\":\"lower\",\"ms\":2.000,\"items\":3},{\"stage\":\"codegen\",\"ms\":5.000,\"items\":4,\"fallbacks\":2}],\"compiler\":\"cpu\"}\n"), "timings json emits fallbacks only when set");
+    let th = ts.timings(7000000u64, false, "cpu");
+    debug.assert(test_kit.has(th.as_slice(), " (2 fallbacks)\n"), "timings human text emits fallbacks when set");
+    debug.assert(ts.text().len() == 0, "timed-only lines stay out of stats.txt");
+
     let dir = scratch_dir();
     let r = run_with_dir("app", false, "", "", src, false, false, "x86_64-linux", Option.None, build_cmd.D_STATS, dir.as_str(), false);
     debug.assert(r.code == fmt_cmd.EXIT_OK, "check with --dump=stats succeeds");

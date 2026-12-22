@@ -68,7 +68,7 @@ fn is_wasm_target(t: u32) -> bool {
     return bytes.N_TARGETS == 7 && (t == 7 || t == 8);
 }
 
-fn fail_msg(s: &str) -> Result<(), vec.Vec<u8>> {
+fn fail_msg(s: &str) -> Result<cfg.FallbackCounts, vec.Vec<u8>> {
     let mut b = vec.Vec::<u8>.new();
     bytes.push_str(&mut b, s);
     return Result.Err(b);
@@ -146,6 +146,13 @@ fn ins_may_trap(m: &model.Module, i: usize) -> bool {
 
 // Emits a standalone `.wasm` binary for `m` with explicit layout/emission options.
 pub fn emit_with_opts(m: &model.Module, opts: EmitOpts, out: &mut vec.Vec<u8>) -> Result<(), vec.Vec<u8>> {
+    let _ = emit_with_opts_stats(m, opts, out)?;
+    return Result.Ok(());
+}
+
+// Emits a standalone `.wasm` binary for `m` with explicit options and reports per-function
+// structured-CFG versus `$pc`-dispatcher fallback counts for live defined functions.
+pub fn emit_with_opts_stats(m: &model.Module, opts: EmitOpts, out: &mut vec.Vec<u8>) -> Result<cfg.FallbackCounts, vec.Vec<u8>> {
     if opts.check_target && !is_wasm_target(m.target) {
         return fail_msg("the module's target is not wasm32");
     }
@@ -649,12 +656,13 @@ pub fn emit_with_opts(m: &model.Module, opts: EmitOpts, out: &mut vec.Vec<u8>) -
         stack_guard: opts.stack_guard,
     };
 
+    let mut fb = cfg.FallbackCounts.new();
     for k in 0..defined_fns.len() {
         let f = defined_fns.as_slice()[k] as usize;
         final_def_sigs.push(def_sigs.as_slice()[k]);
         body_buf.clear();
-        match cfg.emit_func(&env, &mut sigs, f, &mut body_buf) {
-            Result.Ok(()) => {}
+        match cfg.emit_func_with_stats(&env, &mut sigs, f, &mut body_buf) {
+            Result.Ok(st) => { fb.record(st); }
             Result.Err(e) => { return Result.Err(e); }
         }
         bodies.push_row(body_buf.as_slice());
@@ -833,7 +841,7 @@ pub fn emit_with_opts(m: &model.Module, opts: EmitOpts, out: &mut vec.Vec<u8>) -
         push_name_section(m, &fns, &helpers, bodies.rows(), out);
     }
 
-    return Result.Ok(());
+    return Result.Ok(fb);
 }
 
 // The IR fns behind each group of the function index space, in index order.

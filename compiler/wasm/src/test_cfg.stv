@@ -662,4 +662,30 @@ test fn func_stats_and_fallback_counts() {
     manual.record(cfg.FuncStats.{ single_fast: false, pc_fallback: true, reason: cfg.FB_LAYOUT });
     debug.assert(manual.total_funcs == 1 && manual.pc_fallbacks == 1 && manual.layout == 1, "FB_LAYOUT counted explicitly");
     debug.assert(manual.irreducible == 0 && manual.loop_nesting == 0 && manual.struct_depth == 0, "FB_LAYOUT leaves other counts zero");
+
+    let mut ld = read.read(o.as_slice());
+    debug.assert(ld.ok(), "test IR reads for module stats");
+    ld.m.target = 7;
+    let mut out_stats = vec.Vec::<u8>.new();
+    let mut out_plain = vec.Vec::<u8>.new();
+    let mut mcounts = cfg.FallbackCounts.new();
+    match module.emit_with_opts_stats(&ld.m, module.default_opts(), &mut out_stats) {
+        Result.Ok(c) => { mcounts = c; }
+        Result.Err(_) => {
+            debug.assert(false, "emit_with_opts_stats succeeds");
+            return;
+        }
+    }
+    match module.emit_with_opts(&ld.m, module.default_opts(), &mut out_plain) {
+        Result.Ok(()) => {}
+        Result.Err(_) => { debug.assert(false, "emit_with_opts succeeds"); }
+    }
+    debug.assert(mcounts.total_funcs == 4, "module emits four defined functions");
+    debug.assert(mcounts.single_fast == 1, "module counts one single-block fast fn");
+    debug.assert(mcounts.structured == 1, "module counts one structured loop fn");
+    debug.assert(mcounts.pc_fallbacks == 2, "module counts two pc dispatcher fallbacks");
+    debug.assert(mcounts.irreducible == 1, "module counts one irreducible fallback");
+    debug.assert(mcounts.struct_depth == 1, "module counts one struct-depth fallback");
+    debug.assert(mcounts.loop_nesting == 0 && mcounts.layout == 0, "module counts no nesting or layout fallback");
+    debug.assert(out_stats.as_slice().eq(out_plain.as_slice()), "emit_with_opts_stats bytes match emit_with_opts");
 }
