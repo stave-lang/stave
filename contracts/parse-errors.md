@@ -76,7 +76,8 @@ first in postorder. The item is dropped like one with a syntax error.
 ## E0004: expected set and found token
 
 Both parsers print E0004 as `unexpected <found>, expected one of: <expected>` (diagnostics.toml),
-with these inputs:
+or for case `reserved` (rule 14) as `` `<found>` is a reserved word; it cannot be used as a name ``
+with `help: expected one of: <expected>`, with these inputs:
 
 - **Expected set**: if top is a terminal, exactly that terminal. If top is a nonterminal, every
   terminal whose cell in top's table row is not an error, including the ε cells the generator
