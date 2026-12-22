@@ -259,8 +259,9 @@ fn reg_classes(g: &cg.Cg, cls: &[Option<abi.VCls>]) -> (vec.Vec<u8>, vec.Vec<boo
 }
 
 // Per instruction, whether it clobbers only after it has read all its operands: in release a
-// `call` or `call.ind` stores the values it keeps and moves its arguments into place in one
-// parallel move before it calls (`call`), so an argument may sit in a call-clobbered register.
+// `call` or `call.ind` reads its stack arguments, then its register arguments in one parallel
+// move, and only then calls (`call`), so an argument may sit in a call-clobbered register.
+// Intrinsics and the software fma keep the rule that a clobber may come first.
 fn reads_first(g: &cg.Cg) -> vec.Vec<bool> {
     let m = g.m;
     let bd = blocks.body(m, g.f as usize);
