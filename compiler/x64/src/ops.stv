@@ -2783,7 +2783,7 @@ impl cg.Cg {
             pat.push((bits >> (((k % w) * 8) as% i64)) as% u8);
         }
         let m = self.vpool_mem(pat.as_slice());
-        self.vload(cg.xs0(), m, 16)?;
+        self.agg_load16(cg.xs0(), m)?;
         self.agg_steps(d, Option.None, size, false)?;
         return Result.Ok(true);
     }

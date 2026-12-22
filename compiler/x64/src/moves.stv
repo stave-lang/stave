@@ -273,8 +273,26 @@ impl cg.Cg {
     pub fn zero_agg(&mut self, dst: asm.Mem, size: u32) -> Result<(), cg.Fault> {
         if size < 16 { return self.zero_mem(dst, size); }
         // the VEX form zeroes the upper half too, for the 32-byte steps
-        self.vb(vex_ops.VBin.Pxor, false, cg.xs0(), cg.xs0())?;
+        if self.agg_vex() {
+            self.vb(vex_ops.VBin.Pxor, false, cg.xs0(), cg.xs0())?;
+        } else {
+            cg.ck(self.a.sse_bin(vex_ops.VBin.Pxor, cg.xs0(), asm.XRm.X(cg.xs0())))?;
+        }
         return self.agg_steps(dst, Option.None, size, true);
+    }
+
+    // Aggregate moves are VEX-encoded only in a fn with values of 32 bytes or more, which cannot
+    // run without AVX anyway; elsewhere they are legacy SSE, so they add no feature of the
+    // target baseline to a fn whose own code has none. The CPU check runs such code on a CPU
+    // without the baseline (a -v3 program on a CPU without AVX reports UnsupportedCpu).
+    pub fn agg_vex(&self) -> bool {
+        return self.fx.avx && self.ywide;
+    }
+
+    // Loads the 16 bytes at m into x in the form of an aggregate move (`agg_vex`).
+    pub fn agg_load16(&mut self, x: asm.Xmm, m: asm.Mem) -> Result<(), cg.Fault> {
+        if self.agg_vex() { return self.vload(x, m, 16); }
+        return cg.ck(self.a.sse_un(vex_ops.VUn.Movdqu, x, asm.XRm.M(m)));
     }
 
     // Writes `size` bytes (at least 16) at dst: those of src, or (none) the bytes of `xs0`
@@ -283,7 +301,7 @@ impl cg.Cg {
     // last step ends at the end, over bytes an earlier one wrote. Up to `AGG_UNROLL` steps are
     // written out, more run as a loop on `cg.S1`.
     pub fn agg_steps(&mut self, dst: asm.Mem, src: Option<asm.Mem>, size: u32, wide: bool) -> Result<(), cg.Fault> {
-        let step: u32 = if wide && self.fx.avx && size >= 64 then 32u32 else 16u32;
+        let step: u32 = if wide && self.agg_vex() && size >= 64 then 32u32 else 16u32;
         let n = size / step;
         let mut off: u32 = 0;
         if n <= AGG_UNROLL {
@@ -313,10 +331,10 @@ impl cg.Cg {
             let top = self.a.new_label();
             cg.ck(self.a.bind(top))?;
             match src {
-                Option.Some(_) => { self.vload(cg.xs0(), asm.Mem.index(sb, cg.S1, asm.Scale.S1, sd - s), step)?; }
+                Option.Some(_) => { self.agg_load(asm.Mem.index(sb, cg.S1, asm.Scale.S1, sd - s), step)?; }
                 Option.None => {}
             }
-            self.vstore(asm.Mem.index(db, cg.S1, asm.Scale.S1, dd - s), cg.xs0(), step)?;
+            self.agg_store(asm.Mem.index(db, cg.S1, asm.Scale.S1, dd - s), step)?;
             cg.ck(self.a.alu_ri(inst.AluOp.Sub, asm.Size.Q, cg.S1, step as i64))?;
             cg.ck(self.a.jcc(asm.Cond.Ne, top))?;
             off = n * step;
@@ -332,10 +350,22 @@ impl cg.Cg {
     // One step of `agg_steps`: `size` bytes at offset off.
     fn agg_step(&mut self, dst: asm.Mem, src: Option<asm.Mem>, off: i64, size: u32) -> Result<(), cg.Fault> {
         match src {
-            Option.Some(m) => { self.vload(cg.xs0(), cg.disp(m, off)?, size)?; }
+            Option.Some(m) => { self.agg_load(cg.disp(m, off)?, size)?; }
             Option.None => {}
         }
-        return self.vstore(cg.disp(dst, off)?, cg.xs0(), size);
+        return self.agg_store(cg.disp(dst, off)?, size);
+    }
+
+    // `cg.xs0` = the `size` (16 or 32) bytes at m, in the form of an aggregate move.
+    fn agg_load(&mut self, m: asm.Mem, size: u32) -> Result<(), cg.Fault> {
+        if size == 16 { return self.agg_load16(cg.xs0(), m); }
+        return self.vload(cg.xs0(), m, size);
+    }
+
+    // The low `size` (16 or 32) bytes of `cg.xs0` at m, in the form of an aggregate move.
+    fn agg_store(&mut self, m: asm.Mem, size: u32) -> Result<(), cg.Fault> {
+        if size == 16 && !self.agg_vex() { return cg.ck(self.a.sse_store(vex_ops.VStore.Movdqu, m, cg.xs0())); }
+        return self.vstore(m, cg.xs0(), size);
     }
 
     // Stores the low `nbytes` bytes of the immediate x at dst.

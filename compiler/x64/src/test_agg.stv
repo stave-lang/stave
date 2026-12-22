@@ -2,8 +2,8 @@
 // sret `enum.make` written into the caller's buffer, an element at a dynamic index of a slot as
 // one operand, a compare picked by a `select` as `cmp` then `cmov` (also when the select
 // replaces the value it compares), a truncation stored by the next instruction without its
-// normalizing move, and an aggregate param copied at entry with no `vzeroupper` before the vector
-// params after it.
+// normalizing move, an aggregate param copied at entry with no `vzeroupper` before the vector
+// params after it, and the legacy SSE aggregate moves of an AVX fn without 32-byte values.
 import asm;
 import func;
 import test_release;
@@ -16,7 +16,11 @@ const MOVDQU_LD: [u8; 4] = [0xf3, 0x44, 0x0f, 0x6f];
 const PXOR15: [u8; 5] = [0x66, 0x45, 0x0f, 0xef, 0xff];
 
 fn code_of(lines: &[&str], release: bool, f: u32) -> vec.Vec<u8> {
-    let ld = test_release.load_rel("x86_64-linux-v2", "release opt", lines);
+    return code_on("x86_64-linux-v2", lines, release, f);
+}
+
+fn code_on(target: &str, lines: &[&str], release: bool, f: u32) -> vec.Vec<u8> {
+    let ld = test_release.load_rel(target, "release opt", lines);
     let func.Compiled.{ code, stack: _ } = test_release.compile_rel(&ld.m, release, f);
     let asm.FuncCode.{ code: out, relocs: _, lines: _ } = code;
     return out;
@@ -43,6 +47,10 @@ fn movs32(code: &[u8]) -> usize {
 
 // The IR of the four fns the release tests below compile.
 fn agg_code(release: bool, f: u32) -> vec.Vec<u8> {
+    return agg_code_on("x86_64-linux-v2", release, f);
+}
+
+fn agg_code_on(target: &str, release: bool, f: u32) -> vec.Vec<u8> {
     let lines = [
         "decl d0 enum a.R",
         "type t0 int u 64",
@@ -85,7 +93,7 @@ fn agg_code(release: bool, f: u32) -> vec.Vec<u8> {
         "  ret",
         "}",
     ];
-    return code_of(&lines, release, f);
+    return code_on(target, &lines, release, f);
 }
 
 test fn a_zero_make_stored_into_a_slot_is_vector_stores() {
@@ -96,6 +104,28 @@ test fn a_zero_make_stored_into_a_slot_is_vector_stores() {
     debug.assert(test_release.count_subslice(c, &MOVDQU_LD) == 0, "no copy from a home");
     // the dynamic element and the constant one are both operands on rbp
     debug.assert(leas(c) == 0, "no address computed into a register");
+}
+
+test fn aggregate_moves_of_an_avx_fn_without_wide_values_are_legacy_sse() {
+    // On a -v3 target the zero make and the sret enum make hold no 32-byte value: their moves
+    // take the legacy SSE forms of a -v2 build and no VEX one, so the CPU check, which runs such
+    // code on a CPU without AVX, gets to its UnsupportedCpu report.
+    // `vmovdqu [m], xmm15` / `vmovdqu xmm15, [m]` and their 256-bit forms (two-byte VEX, R clear)
+    let vex: [[u8; 3]; 4] = [[0xc5, 0x7a, 0x7f], [0xc5, 0x7a, 0x6f], [0xc5, 0x7e, 0x7f], [0xc5, 0x7e, 0x6f]];
+    for r in 0..2u32 {
+        for f in 0..2u32 {
+            let v2 = agg_code_on("x86_64-linux-v2", r == 1, f);
+            let v3 = agg_code_on("x86_64-linux-v3", r == 1, f);
+            let a = v2.as_slice();
+            let b = v3.as_slice();
+            debug.assert(test_release.count_subslice(b, &MOVDQU_ST) == test_release.count_subslice(a, &MOVDQU_ST) && test_release.count_subslice(b, &MOVDQU_ST) > 0, "the -v2 stores");
+            debug.assert(test_release.count_subslice(b, &MOVDQU_LD) == test_release.count_subslice(a, &MOVDQU_LD), "the -v2 loads");
+            debug.assert(test_release.count_subslice(b, &PXOR15) == test_release.count_subslice(a, &PXOR15), "the -v2 zeroing");
+            for k in 0..4 {
+                debug.assert(test_release.count_subslice(b, &vex[k]) == 0, "no VEX aggregate move");
+            }
+        }
+    }
 }
 
 test fn an_sret_enum_make_writes_the_callers_buffer() {
