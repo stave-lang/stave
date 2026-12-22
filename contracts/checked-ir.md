@@ -706,7 +706,8 @@ the **Slots** rule still holds.
   and `LenEq`/`Offset`: `i + k < n` derived from dominating int compares (signed values read
   as their own mathematical value), asserting calls such as `std.debug.assert`, trapping
   `add`/`sub` of constants, unsigned bit ops (`and x y` is at most `x` and `y`, `rem x y` below
-  `y` and at most `x`, `shr x k` at most `x`), the range of an int type, and
+  `y` and at most `x`, `shr x k` at most `x`, and for a constant `0 <= k < width` at most
+  `MAX >> k`), the range of an int type, and
   `cast`/`cast.wrap`/`cast.sat` to a type holding every value of the source type as the same
   value; a check against `sub.sat n c` (the one to remove, or a dominating one: a vector access's
   check proves a scalar access of its first lanes) or a strict unsigned compare against it reads

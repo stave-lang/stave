@@ -1058,3 +1058,61 @@ test fn self_refuting_fact_is_a_negative_self_edge() {
     debug.assert(bfacts.contradiction(&fg_many, &gc, 0, NONE, &empty_seeds, &mut cnodes, &mut cfacts), "negative self-edge past the starts found");
     debug.assert(cnodes.len() == 1 && cnodes.as_slice()[0] == bfacts_fold.val_node(999) && cfacts.len() == 1 && cfacts.as_slice()[0] as usize == last, "the scan reports the self-edge");
 }
+
+test fn shr_const_upper_bound() {
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" release checked",
+        "type t0 int u 8",
+        "type t1 int u 16",
+        "type t2 int u 32",
+        "type t3 int u 64",
+        "type t4 int s 32",
+        "fn @0 app.shrs(t0, t1, t2, t3, t4, t3) -> t3 {",
+        "b0(%0: t0, %1: t1, %2: t2, %3: t3, %4: t4, %5: t3):",
+        "  %6 = shr t0 %0 4",
+        "  %7 = shr t1 %1 12",
+        "  %8 = shr t2 %2 24",
+        "  %9 = shr t3 %3 55",
+        "  %10 = shr t3 %3 0",
+        "  %11 = shr t3 %3 %5",
+        "  %12 = shr t4 %4 24",
+        "  check.bounds () %6 16",
+        "  check.bounds () %7 16",
+        "  check.bounds () %8 256",
+        "  check.bounds () %9 512",
+        "  check.bounds () %10 512",
+        "  check.bounds () %11 512",
+        "  ret %9",
+        "}",
+    ];
+    let m = parse_lines(&lines);
+    let bm = bfacts_fold.body_map(&m, 0);
+    let g = cfg.of(&m, 0);
+    let cl = bsummary.claims_new(1);
+    let mut ca = bfacts.cache_new();
+    let fg = bfacts.build(&m, &bm, &g, &cl, &mut ca);
+
+    let mut w = bfacts_fold.new_witness(0, &g);
+    let _ = finish_remove_bound(&m, &bm, &fg, &g, 7, &mut w);
+    let _ = finish_remove_bound(&m, &bm, &fg, &g, 8, &mut w);
+    let _ = finish_remove_bound(&m, &bm, &fg, &g, 9, &mut w);
+    let _ = finish_remove_bound(&m, &bm, &fg, &g, 10, &mut w);
+    debug.assert(wcheck.check_func(&m, &w).is_ok(), "shr constant upper bounds accepted by wcheck");
+
+    let mut dummy = vec.Vec::<u32>.new();
+    let c512 = bfacts_fold.term_const(512);
+    let c256 = bfacts_fold.term_const(256);
+    let t10 = bfacts_fold.fold_no_emit(&m, &bm, bfacts_fold.opnd_val(10)).1;
+    let t11 = bfacts_fold.fold_no_emit(&m, &bm, bfacts_fold.opnd_val(11)).1;
+    let t12 = bfacts_fold.fold_no_emit(&m, &bm, bfacts_fold.opnd_val(12)).1;
+    debug.assert(bfacts.prove_lt(&bm, &fg, &g, 11, t10, c512, false, &mut dummy).kind == bfacts.PR_NONE, "shr by 0 gives no tight upper bound");
+    debug.assert(bfacts.prove_lt(&bm, &fg, &g, 12, t11, c512, false, &mut dummy).kind == bfacts.PR_NONE, "variable shr gives no upper bound");
+    debug.assert(bfacts.prove_at(&fg, &g, 0, 12, t12, c256, false, &mut dummy).kind == bfacts.PR_NONE, "signed shr gives no upper bound");
+
+    for fi in 0..fg.frm.len() {
+        let sa = fg.sa.as_slice()[fi];
+        if fg.sk.as_slice()[fi] == witness.SRC_BITS && fg.to.as_slice()[fi] == bfacts_fold.ZERO {
+            debug.assert(sa != 4 && sa != 5 && sa != 6, "no SRC_BITS upper edge for shr 0, var shr, or signed shr");
+        }
+    }
+}

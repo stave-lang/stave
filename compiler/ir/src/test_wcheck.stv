@@ -1282,3 +1282,57 @@ test fn wremove_many_proved_calls_and_entry_checks() {
         debug.assert(ld.m.opnd_id.as_slice()[ol] == 3, "every call retargeted to @1.u");
     }
 }
+
+test fn wcheck_shr_const_bound_mutations() {
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" release checked",
+        "type t0 int u 64",
+        "type t1 int u 8",
+        "type t2 int s 32",
+        "fn @0 app.s(t0, t1, t2) {",
+        "b0(%0: t0, %1: t1, %2: t2):",
+        "  %3 = shr t0 %0 55",
+        "  %4 = shr t1 %1 8",
+        "  %5 = shr t2 %2 24",
+        "  %6 = shr t0 %0 -1",
+        "  %7 = shr t1 300 4",
+        "  check.bounds () %3 512",
+        "  check.bounds () %3 513",
+        "  check.bounds () %4 1",
+        "  check.bounds () %6 512",
+        "  check.bounds () %7 16",
+        "  ret",
+        "}",
+    ];
+    let ld = read.read(txt(&lines).as_slice());
+
+    let mut w_ok = empty_witness(0, 1);
+    push_edge(&mut w_ok, witness.ND_VAL, 3, 0, witness.ND_ZERO, 0, 0, 0, 511, witness.SRC_BITS, 0, 0, 1);
+    push_rm(&mut w_ok, 5, 0, 1, 0, 0);
+    debug.assert(wcheck.check_func(&ld.m, &w_ok).is_ok(), "u64 shr 55 <= 511 accepted");
+
+    let mut w_hi = empty_witness(0, 1);
+    push_edge(&mut w_hi, witness.ND_VAL, 3, 0, witness.ND_ZERO, 0, 0, 0, 512, witness.SRC_BITS, 0, 0, 1);
+    push_rm(&mut w_hi, 6, 0, 1, 0, 0);
+    debug.assert(err_why(&ld.m, &w_hi) == witness.RJ_EDGE, "tampered top >> k + 1 rejected");
+
+    let mut w_eqw = empty_witness(0, 1);
+    push_edge(&mut w_eqw, witness.ND_VAL, 4, 0, witness.ND_ZERO, 0, 0, 0, 0, witness.SRC_BITS, 1, 0, 1);
+    push_rm(&mut w_eqw, 7, 0, 1, 0, 0);
+    debug.assert(err_why(&ld.m, &w_eqw) == witness.RJ_EDGE, "shr with k == bits rejected");
+
+    let mut w_neg = empty_witness(0, 1);
+    push_edge(&mut w_neg, witness.ND_VAL, 6, 0, witness.ND_ZERO, 0, 0, 0, 511, witness.SRC_BITS, 3, 0, 1);
+    push_rm(&mut w_neg, 8, 0, 1, 0, 0);
+    debug.assert(err_why(&ld.m, &w_neg) == witness.RJ_EDGE, "shr with negative k rejected");
+
+    let mut w_sgn = empty_witness(0, 1);
+    push_edge(&mut w_sgn, witness.ND_VAL, 5, 0, witness.ND_ZERO, 0, 0, 0, 255, witness.SRC_BITS, 2, 0, 1);
+    push_rm(&mut w_sgn, 5, 0, 1, 0, 0);
+    debug.assert(err_why(&ld.m, &w_sgn) == witness.RJ_OPERAND, "signed shr rejected");
+
+    let mut w_oob = empty_witness(0, 1);
+    push_edge(&mut w_oob, witness.ND_VAL, 7, 0, witness.ND_ZERO, 0, 0, 0, 15, witness.SRC_BITS, 4, 0, 1);
+    push_rm(&mut w_oob, 9, 0, 1, 0, 0);
+    debug.assert(err_why(&ld.m, &w_oob) == witness.RJ_OPERAND, "shr with const lhs above type max rejected");
+}
