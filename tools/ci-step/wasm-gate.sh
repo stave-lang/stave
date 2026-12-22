@@ -222,7 +222,10 @@ EOF
 
 "$S1" check "$OUT/prog" --target wasm32
 "$S1" build "$OUT/prog" --target wasm32 -o "$OUT/prog-dbg.wasm"
-"$S1" build "$OUT/prog" --target wasm32+simd128 -o "$OUT/prog-simd128.wasm"
+"$S1" build "$OUT/prog" --target wasm32+simd128 --timings --diagnostics json -o "$OUT/prog-simd128.wasm" 2>"$OUT/prog-timings.err" || {
+  cat "$OUT/prog-timings.err" >&2
+  exit 1
+}
 "$S1" build "$OUT/prog" --release --target wasm32 -o "$OUT/prog-rel.wasm"
 "$S1" ir emit "$OUT/prog" --target wasm32 -o "$OUT/prog.ir"
 "$S1" ir build "$OUT/prog.ir" -o "$OUT/prog-ir.wasm"
@@ -461,6 +464,75 @@ pub extern "C" fn rem_i64(a: i64, b: i64) -> i64 {
     return a % b;
 }
 
+pub extern "C" fn trap_div_const_i8(x: i32) -> i32 {
+    let a: [i8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, x as% i8];
+    let mut o: [i8; 16] = [0; 16];
+    i8x16.load(&a, 0).div_const(-1).store(&mut o, 0);
+    return o[15] as i32;
+}
+
+pub extern "C" fn trap_div_const_i16(x: i32) -> i32 {
+    let a: [i16; 8] = [0, 0, 0, 0, 0, 0, 0, x as% i16];
+    let mut o: [i16; 8] = [0; 8];
+    i16x8.load(&a, 0).div_const(-1).store(&mut o, 0);
+    return o[7] as i32;
+}
+
+pub extern "C" fn trap_div_const_i32(x: i32) -> i32 {
+    let a: [i32; 4] = [0, 0, 0, x];
+    let mut o: [i32; 4] = [0; 4];
+    i32x4.load(&a, 0).div_const(-1).store(&mut o, 0);
+    return o[3];
+}
+
+pub extern "C" fn trap_div_const_i64(x: i64) -> i64 {
+    let a: [i64; 2] = [0, x];
+    let mut o: [i64; 2] = [0; 2];
+    i64x2.load(&a, 0).div_const(-1).store(&mut o, 0);
+    return o[1];
+}
+
+pub extern "C" fn trap_div_const_i8x4(x: i32) -> i32 {
+    let a: [i8; 4] = [0, 0, 0, x as% i8];
+    let mut o: [i8; 4] = [0; 4];
+    i8x4.load(&a, 0).div_const(-1).store(&mut o, 0);
+    return o[3] as i32;
+}
+
+pub extern "C" fn trap_div_const_i16x4(x: i32) -> i32 {
+    let a: [i16; 4] = [0, 0, 0, x as% i16];
+    let mut o: [i16; 4] = [0; 4];
+    i16x4.load(&a, 0).div_const(-1).store(&mut o, 0);
+    return o[3] as i32;
+}
+
+pub extern "C" fn trap_div_const_i32x2(x: i32) -> i32 {
+    let a: [i32; 2] = [0, x];
+    let mut o: [i32; 2] = [0; 2];
+    i32x2.load(&a, 0).div_const(-1).store(&mut o, 0);
+    return o[1];
+}
+
+pub extern "C" fn trap_div_lanes_i8(a: i32, b: i32) -> i32 {
+    let va: [i8; 16] = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, a as% i8];
+    let vb: [i8; 16] = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, b as% i8];
+    let mut o: [i8; 16] = [0; 16];
+    emulate {
+        i8x16.load(&va, 0).div_lanes(i8x16.load(&vb, 0)).store(&mut o, 0);
+    }
+    return o[15] as i32;
+}
+
+pub extern "C" fn trap_div_lanes_u32(a: u32, b: u32) -> u32 {
+    let va: [u32; 4] = [1, 1, 1, a];
+    let vb: [u32; 4] = [1, 1, 1, b];
+    let mut o: [u32; 4] = [0; 4];
+    emulate {
+        u32x4.load(&va, 0).div_lanes(u32x4.load(&vb, 0)).store(&mut o, 0);
+    }
+    return o[3];
+}
+
 fn pick_idx(i: usize, n: usize) -> usize
     requires(i < n)
     ensures(result < n)
@@ -555,6 +627,7 @@ EOF
 "$S1" build "$OUT/reactor" --target wasm32 -o "$OUT/reactor-dbg.wasm"
 "$S1" build "$OUT/reactor" --release --target wasm32 -o "$OUT/reactor-rel.wasm"
 "$S1" build "$OUT/reactor" --target wasm32+simd128 -o "$OUT/reactor-simd128.wasm"
+"$S1" build "$OUT/reactor" --release --target wasm32+simd128 -o "$OUT/reactor-simd128-rel.wasm"
 "$S1" ir emit "$OUT/reactor" --target wasm32 -o "$OUT/reactor.ir"
 "$S1" ir build "$OUT/reactor.ir" -o "$OUT/reactor-ir.wasm"
 "$BETOOL" wasm "$OUT/reactor.ir" -o "$OUT/reactor-betool.wasm"
@@ -846,11 +919,12 @@ for (const rName of [
   'reactor-dbg.wasm',
   'reactor-rel.wasm',
   'reactor-simd128.wasm',
+  'reactor-simd128-rel.wasm',
   'reactor-ir.wasm',
   'reactor-betool.wasm',
 ]) {
   const rBytes = fs.readFileSync(`${dir}/${rName}`);
-  if (rName === 'reactor-simd128.wasm') {
+  if (rName === 'reactor-simd128.wasm' || rName === 'reactor-simd128-rel.wasm') {
     assert.equal(hasSimd128InCode(rBytes), true, `${rName}: expected 0xFD SIMD instructions`);
   } else if (rName === 'reactor-dbg.wasm') {
     assert.equal(hasSimd128InCode(rBytes), false, `${rName}: expected zero 0xFD instructions on plain wasm32`);
@@ -872,6 +946,15 @@ for (const rName of [
   assert.equal(ex.add_u32(0xffffffff, 2) >>> 0, 1, `${rName}: add_u32 wrap`);
   assert.equal(ex.div_i64(-42n, 5n), -8n, `${rName}: div_i64(-42, 5)`);
   assert.equal(ex.rem_i64(-42n, 5n), -2n, `${rName}: rem_i64(-42, 5)`);
+  assert.equal(ex.trap_div_const_i8(-127), 127, `${rName}: trap_div_const_i8(-127)`);
+  assert.equal(ex.trap_div_const_i16(-32767), 32767, `${rName}: trap_div_const_i16(-32767)`);
+  assert.equal(ex.trap_div_const_i32(-2147483647), 2147483647, `${rName}: trap_div_const_i32(-2147483647)`);
+  assert.equal(ex.trap_div_const_i64(-9223372036854775807n), 9223372036854775807n, `${rName}: trap_div_const_i64(-MAX)`);
+  assert.equal(ex.trap_div_const_i8x4(-127), 127, `${rName}: trap_div_const_i8x4(-127)`);
+  assert.equal(ex.trap_div_const_i16x4(-32767), 32767, `${rName}: trap_div_const_i16x4(-32767)`);
+  assert.equal(ex.trap_div_const_i32x2(-2147483647), 2147483647, `${rName}: trap_div_const_i32x2(-2147483647)`);
+  assert.equal(ex.trap_div_lanes_i8(-127, -1), 127, `${rName}: trap_div_lanes_i8(-127, -1)`);
+  assert.equal(ex.trap_div_lanes_u32(42, 6) >>> 0, 7, `${rName}: trap_div_lanes_u32(42, 6)`);
   assert.equal(ex.contract_elided(0), 20, `${rName}: contract_elided(0)`);
   assert.equal(ex.contract_elided(3), 140, `${rName}: contract_elided(3)`);
   assert.equal(ex.contract_elided(7), 140, `${rName}: contract_elided(7)`);
@@ -972,6 +1055,27 @@ for (const rName of [
     const msg = readPanic(pInst);
     assert.match(msg, /^panic: Overflow at /, `${rName}: i64 div Overflow panic header: ${msg}`);
   }
+  const hasSite = !rName.includes('-rel.');
+  for (const [fn, args, kind] of [
+    ['trap_div_const_i8', [-128], 'Overflow'],
+    ['trap_div_const_i16', [-32768], 'Overflow'],
+    ['trap_div_const_i32', [-2147483648], 'Overflow'],
+    ['trap_div_const_i64', [-9223372036854775808n], 'Overflow'],
+    ['trap_div_const_i8x4', [-128], 'Overflow'],
+    ['trap_div_const_i16x4', [-32768], 'Overflow'],
+    ['trap_div_const_i32x2', [-2147483648], 'Overflow'],
+    ['trap_div_lanes_i8', [-128, -1], 'Overflow'],
+    ['trap_div_lanes_i8', [10, 0], 'DivByZero'],
+    ['trap_div_lanes_u32', [10, 0], 'DivByZero'],
+  ]) {
+    const pInst = new WebAssembly.Instance(mod, { env: {} });
+    assert.throws(() => pInst.exports[fn](...args), WebAssembly.RuntimeError, `${rName}: ${fn}(${args}) should trap`);
+    const msg = readPanic(pInst);
+    assert.match(msg, new RegExp(`^panic: ${kind} at `), `${rName}: ${fn}(${args}) panic header: ${msg}`);
+    if (hasSite) {
+      assert.match(msg, /src\/lib\.stv:\d+:\d+/, `${rName}: ${fn}(${args}) caller site: ${msg}`);
+    }
+  }
   {
     const pInst = new WebAssembly.Instance(mod, { env: {} });
     assert.throws(() => pInst.exports.contract_requires_trap(4), WebAssembly.RuntimeError);
@@ -1009,6 +1113,17 @@ for (const nName of ['narrow-dbg.wasm', 'narrow-simd128.wasm', 'narrow-simd128-r
     assert.fail(`${nName}: ${e} ${msg}`);
   }
   passed++;
+}
+
+{
+  const lines = fs.readFileSync(`${dir}/prog-timings.err`, 'utf8').trim().split('\n');
+  const timingsLine = lines.find((l) => l.startsWith('{"kind":"timings"'));
+  assert.ok(timingsLine, 'prog-timings.err: missing JSON timings line');
+  const timings = JSON.parse(timingsLine);
+  const cg = timings.stages.find((s) => s.stage === 'codegen');
+  assert.ok(cg, 'prog-timings.err: missing codegen stage');
+  assert.ok(Number.isInteger(cg.fallbacks) && cg.fallbacks >= 0, `prog-timings.err: invalid codegen.fallbacks: ${cg.fallbacks}`);
+  console.log(`wasm-gate: prog-simd128 codegen fallbacks=${cg.fallbacks}`);
 }
 
 console.log(`wasm-gate: ok (${passed} wasm modules validated and executed in node)`);
