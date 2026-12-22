@@ -1,7 +1,4 @@
 //~ STDOUT kernel_closure_pass.stdout
-// Closures passed to device fns, stored in locals, captured inside other closures (capturing and
-// non-capturing, sibling `&mut` captures, three nesting levels, loops, and helpers), and mixed
-// with `&mut` capture closures in the same kernel.
 import std.debug;
 import std.gpu;
 import std.io;
@@ -302,6 +299,83 @@ kernel fn deep_chain_17(t: gpu.Thread1, n: u32, y: gpu.Out<u32>) {
     }
 }
 
+view struct BoxArr {
+    f: fn(u32) -> u32,
+    a: [u32; 4],
+}
+
+view struct InnerNum {
+    u: u32,
+}
+
+view struct BoxNested {
+    f: fn(u32) -> u32,
+    d: InnerNum,
+}
+
+view struct BoxOpt {
+    f: fn(u32) -> u32,
+    o: Option<u32>,
+}
+
+view struct BoxTup {
+    f: fn(u32) -> u32,
+    p: (u32, u32),
+}
+
+kernel fn whole_make_sib_arr_in_cl(t: gpu.Thread1, n: u32, y: gpu.Out<u32>) {
+    let c = n;
+    let g = fn(x: u32) -> u32 { return x + c; };
+    let bx = BoxArr.{ f: g, a: [1u32, n + 4u32, 3u32, 4u32] };
+    let h = fn(x: u32) -> u32 { return (bx.f)(x) + bx.a[1]; };
+    let r = h(5u32);
+    match y.at(t) {
+        Option.Some(dst) => { *dst = r; }
+        Option.None => {}
+    }
+}
+
+kernel fn whole_make_sib_struct_in_cl(t: gpu.Thread1, n: u32, y: gpu.Out<u32>) {
+    let c = n;
+    let g = fn(x: u32) -> u32 { return x + c; };
+    let bx = BoxNested.{ f: g, d: InnerNum.{ u: n + 30u32 } };
+    let h = fn(x: u32) -> u32 { return (bx.f)(x) + bx.d.u; };
+    let r = h(5u32);
+    match y.at(t) {
+        Option.Some(dst) => { *dst = r; }
+        Option.None => {}
+    }
+}
+
+kernel fn whole_make_sib_opt_in_cl(t: gpu.Thread1, n: u32, y: gpu.Out<u32>) {
+    let c = n;
+    let g = fn(x: u32) -> u32 { return x + c; };
+    let bx = BoxOpt.{ f: g, o: Option.Some(n + 15u32) };
+    let h = fn(x: u32) -> u32 {
+        let bonus = match bx.o {
+            Option.Some(v) => v,
+            Option.None => 0u32,
+        };
+        return (bx.f)(x) + bonus;
+    };
+    let r = h(5u32);
+    match y.at(t) {
+        Option.Some(dst) => { *dst = r; }
+        Option.None => {}
+    }
+}
+
+kernel fn whole_make_sib_tup_nocap(t: gpu.Thread1, n: u32, y: gpu.Out<u32>) {
+    let g = fn(x: u32) -> u32 { return x + 2u32; };
+    let bx = BoxTup.{ f: g, p: (n + 10u32, 20u32) };
+    let h = fn(x: u32) -> u32 { return (bx.f)(x) + bx.p.0 + bx.p.1; };
+    let r = h(5u32);
+    match y.at(t) {
+        Option.Some(dst) => { *dst = r; }
+        Option.None => {}
+    }
+}
+
 fn check_all(name: &str, dy: &gpu.Buf<u32>, want: u32) {
     let mut hy: [u32; 32] = [0u32; 32];
     match dy.to_host(&mut hy) {
@@ -498,5 +572,41 @@ fn main() -> i32 {
         Result.Err(e) => { fail_err("wait deep_chain_17", e); }
     }
     check_all("deep_chain_17", &dy, 24);
+    let l19 = match whole_make_sib_arr_in_cl.launch(&s, gpu.Grid1.cover(32, 32), 3u32, &mut dy) {
+        Result.Ok(v) => v,
+        Result.Err(e) => fail_err("launch whole_make_sib_arr_in_cl", e),
+    };
+    match l19.wait() {
+        Result.Ok(_) => {}
+        Result.Err(e) => { fail_err("wait whole_make_sib_arr_in_cl", e); }
+    }
+    check_all("whole_make_sib_arr_in_cl", &dy, 15);
+    let l20 = match whole_make_sib_struct_in_cl.launch(&s, gpu.Grid1.cover(32, 32), 3u32, &mut dy) {
+        Result.Ok(v) => v,
+        Result.Err(e) => fail_err("launch whole_make_sib_struct_in_cl", e),
+    };
+    match l20.wait() {
+        Result.Ok(_) => {}
+        Result.Err(e) => { fail_err("wait whole_make_sib_struct_in_cl", e); }
+    }
+    check_all("whole_make_sib_struct_in_cl", &dy, 41);
+    let l21 = match whole_make_sib_opt_in_cl.launch(&s, gpu.Grid1.cover(32, 32), 3u32, &mut dy) {
+        Result.Ok(v) => v,
+        Result.Err(e) => fail_err("launch whole_make_sib_opt_in_cl", e),
+    };
+    match l21.wait() {
+        Result.Ok(_) => {}
+        Result.Err(e) => { fail_err("wait whole_make_sib_opt_in_cl", e); }
+    }
+    check_all("whole_make_sib_opt_in_cl", &dy, 26);
+    let l22 = match whole_make_sib_tup_nocap.launch(&s, gpu.Grid1.cover(32, 32), 3u32, &mut dy) {
+        Result.Ok(v) => v,
+        Result.Err(e) => fail_err("launch whole_make_sib_tup_nocap", e),
+    };
+    match l22.wait() {
+        Result.Ok(_) => {}
+        Result.Err(e) => { fail_err("wait whole_make_sib_tup_nocap", e); }
+    }
+    check_all("whole_make_sib_tup_nocap", &dy, 40);
     return 0;
 }

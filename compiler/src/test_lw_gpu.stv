@@ -1,4 +1,3 @@
-// Unit tests for `lw_gpu.devirtualize` and `lw_gpu.drop_dead_stores`.
 import cg_drops;
 import lw_gpu;
 import ir.bytes;
@@ -53,8 +52,6 @@ fn find_fn(m: &model.Module, name: &str) -> usize {
 }
 
 test fn devirtualize_local_and_nested_capture_and_drop_plumbing() {
-    // Two-hop capture forwarding (`fn.make` stored in local slot, ref cast into env tuple field 0,
-    // loaded twice, called via `call.ind`), plus dead closure plumbing removal.
     let lines = [
         "stave.ir 4 \"gpu-sm86\" release checked",
         "type t0 int u 32",
@@ -211,7 +208,6 @@ test fn devirtualize_sibling_mut_capture_does_not_escape_closure_field() {
 }
 
 test fn devirtualize_refuses_multi_store_and_escaped_write_and_nondom() {
-    // 1. Two stores to the same slot.
     let multi = [
         "stave.ir 4 \"gpu-sm86\" release checked",
         "type t0 int u 32",
@@ -235,7 +231,6 @@ test fn devirtualize_refuses_multi_store_and_escaped_write_and_nondom() {
     lw_gpu.devirtualize(&mut mm);
     debug.assert(test_bounds.count_op(&mm, find_fn(&mm, "m.k"), irt.IR_T_CALL_DOT_IND) == 1, "multi store stays indirect");
 
-    // 2. Indirect write through a loaded pointer to the same closure field.
     let aliased = [
         "stave.ir 4 \"gpu-sm86\" release checked",
         "type t0 int u 32",
@@ -267,7 +262,6 @@ test fn devirtualize_refuses_multi_store_and_escaped_write_and_nondom() {
     lw_gpu.devirtualize(&mut ma);
     debug.assert(test_bounds.count_op(&ma, find_fn(&ma, "m.k"), irt.IR_T_CALL_DOT_IND) == 1, "aliased write stays indirect");
 
-    // 3. Store in a block that does not dominate the load.
     let nondom = [
         "stave.ir 4 \"gpu-sm86\" release checked",
         "type t0 int u 32",
@@ -295,7 +289,6 @@ test fn devirtualize_refuses_multi_store_and_escaped_write_and_nondom() {
     lw_gpu.devirtualize(&mut mn);
     debug.assert(test_bounds.count_op(&mn, find_fn(&mn, "m.k"), irt.IR_T_CALL_DOT_IND) == 1, "non-dominating store stays indirect");
 
-    // 4. Value defined in a loop header stored in a conditional branch inside the loop.
     let loop_skip = [
         "stave.ir 4 \"gpu-sm86\" release checked",
         "type t0 int u 32",
@@ -415,7 +408,6 @@ test fn devirtualize_aggregate_load_escapes_ref_field() {
 }
 
 test fn devirtualize_and_drop_refuse_truncated_origin_chain() {
-    // 32 chained same-pointee casts exceed MAX_RESOLVE_STEPS.
     let mut lines = vec.Vec::<u8>.new();
     bytes.push_str(&mut lines, "stave.ir 4 \"gpu-sm86\" release checked\n");
     bytes.push_str(&mut lines, "type t0 int u 32\n");
@@ -448,7 +440,6 @@ test fn devirtualize_and_drop_refuse_truncated_origin_chain() {
     lw_gpu.devirtualize(&mut m);
     debug.assert(test_bounds.count_op(&m, k, irt.IR_T_CALL_DOT_IND) == 1, "truncated chain stays indirect");
 
-    // Live store read through a 32-step cast chain in a closure function must not be dropped.
     let mut dl = vec.Vec::<u8>.new();
     bytes.push_str(&mut dl, "stave.ir 4 \"gpu-sm86\" release checked\n");
     bytes.push_str(&mut dl, "type t0 int u 32\n");
@@ -873,4 +864,231 @@ test fn drop_dead_stores_keeps_escaped_fn_field_in_whole_make() {
     debug.assert(!lw_gpu.drop_dead_stores(&mut m), "escaped fn field prevents splitting");
     debug.assert(test_bounds.count_op(&m, k, irt.IR_T_KW_MAKE) == 1, "whole make retained");
     debug.assert(cg_drops.verify_msg(&mut m).len() == 0, "module stays valid");
+}
+
+test fn devirtualize_and_split_whole_make_with_depth2_sibling_reads() {
+    let arr_lines = [
+        "stave.ir 4 \"gpu-sm86\" release checked",
+        "decl d0 struct m.BoxArr",
+        "type t0 int u 32",
+        "type t1 int u size",
+        "type t2 array t0 4",
+        "type t3 fntype t0 -> t0",
+        "type t4 adt d0",
+        "type t5 ref mut t4",
+        "type t6 ref t4",
+        "type t7 ref mut t3",
+        "type t8 ref t2",
+        "type t9 ref t0",
+        "type t10 ref mut t0",
+        "shape t4 struct t3 t2",
+        "fn @0 m.cl(t0, t10) -> t0 {",
+        "b0(%0: t0, %1: t10):",
+        "  %2 = load t0 %1",
+        "  %3 = add.wrap t0 %0 %2",
+        "  ret %3",
+        "}",
+        "fn @1 m.k(t0, t2) -> t0 {",
+        "b0(%0: t0, %1: t2):",
+        "  %2 = slot t10",
+        "  %3 = slot t5",
+        "  store () %2 %0",
+        "  %4 = fn.make t3 @0 %2",
+        "  %5 = make t4 %4 %1",
+        "  store () %3 %5",
+        "  %6 = cast t6 %3",
+        "  %7 = addr.field t7 %3 0",
+        "  %8 = load t3 %7",
+        "  %9 = call.ind t0 %8 5",
+        "  %10 = addr.field t8 %6 1",
+        "  %11 = addr.elem t9 %10 1",
+        "  %12 = load t0 %11",
+        "  %13 = add.wrap t0 %9 %12",
+        "  ret %13",
+        "}",
+    ];
+    let mut ma = load_ir(&arr_lines);
+    let ka = find_fn(&ma, "m.k");
+    debug.assert(cg_drops.verify_msg(&mut ma).len() == 0, "arr input valid");
+    lw_gpu.devirtualize(&mut ma);
+    debug.assert(test_bounds.count_op(&ma, ka, irt.IR_T_CALL_DOT_IND) == 0, "arr call.ind rewritten");
+    debug.assert(lw_gpu.drop_dead_stores(&mut ma), "arr whole-make split");
+    let _ = canon.canon_remap(&mut ma);
+    let ka2 = find_fn(&ma, "m.k");
+    debug.assert(test_bounds.count_op(&ma, ka2, irt.IR_T_FN_DOT_MAKE) == 0, "arr fn.make dropped");
+    debug.assert(test_bounds.count_op(&ma, ka2, irt.IR_T_KW_MAKE) == 0, "arr make dropped");
+    debug.assert(cg_drops.verify_msg(&mut ma).len() == 0, "arr split valid");
+
+    let nest_lines = [
+        "stave.ir 4 \"gpu-sm86\" release checked",
+        "decl d0 struct m.Inner",
+        "decl d1 struct m.BoxN",
+        "type t0 int u 32",
+        "type t1 fntype t0 -> t0",
+        "type t2 adt d0",
+        "type t3 adt d1",
+        "type t4 ref mut t3",
+        "type t5 ref t3",
+        "type t6 ref mut t1",
+        "type t7 ref t2",
+        "type t8 ref t0",
+        "shape t2 struct t0",
+        "shape t3 struct t1 t2",
+        "fn @0 m.g(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  ret %0",
+        "}",
+        "fn @1 m.k(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = slot t4",
+        "  %2 = make t2 %0",
+        "  %3 = make t3 @0 %2",
+        "  store () %1 %3",
+        "  %4 = cast t5 %1",
+        "  %5 = addr.field t6 %1 0",
+        "  %6 = load t1 %5",
+        "  %7 = call.ind t0 %6 5",
+        "  %8 = addr.field t7 %4 1",
+        "  %9 = addr.field t8 %8 0",
+        "  %10 = load t0 %9",
+        "  %11 = add.wrap t0 %7 %10",
+        "  ret %11",
+        "}",
+    ];
+    let mut mn = load_ir(&nest_lines);
+    let kn = find_fn(&mn, "m.k");
+    debug.assert(cg_drops.verify_msg(&mut mn).len() == 0, "nest input valid");
+    lw_gpu.devirtualize(&mut mn);
+    debug.assert(test_bounds.count_op(&mn, kn, irt.IR_T_CALL_DOT_IND) == 0, "nest call.ind rewritten");
+    debug.assert(lw_gpu.drop_dead_stores(&mut mn), "nest whole-make split");
+    let _ = canon.canon_remap(&mut mn);
+    let kn2 = find_fn(&mn, "m.k");
+    debug.assert(count_store_of_func(&mn, kn2) == 0, "nest O_FUNC store dropped");
+    debug.assert(test_bounds.count_op(&mn, kn2, irt.IR_T_KW_STORE) == 1, "nest sibling store kept");
+    debug.assert(cg_drops.verify_msg(&mut mn).len() == 0, "nest split valid");
+
+    let enum_lines = [
+        "stave.ir 4 \"gpu-sm86\" release checked",
+        "decl d0 enum m.Opt",
+        "decl d1 struct m.BoxO",
+        "type t0 int u 32",
+        "type t1 fntype t0 -> t0",
+        "type t2 adt d0",
+        "type t3 adt d1",
+        "type t4 ref mut t3",
+        "type t5 ref t3",
+        "type t6 ref mut t1",
+        "type t7 ref t2",
+        "type t8 ref t0",
+        "shape t2 enum | | t0",
+        "shape t3 struct t1 t2",
+        "fn @0 m.g(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  ret %0",
+        "}",
+        "fn @1 m.k(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = slot t4",
+        "  %2 = enum.make t2 1 %0",
+        "  %3 = make t3 @0 %2",
+        "  store () %1 %3",
+        "  %4 = cast t5 %1",
+        "  %5 = addr.field t6 %1 0",
+        "  %6 = load t1 %5",
+        "  %7 = call.ind t0 %6 5",
+        "  %8 = addr.field t7 %4 1",
+        "  %9 = addr.enum_field t8 %8 1 0",
+        "  %10 = load t0 %9",
+        "  %11 = add.wrap t0 %7 %10",
+        "  ret %11",
+        "}",
+    ];
+    let mut me = load_ir(&enum_lines);
+    let ke = find_fn(&me, "m.k");
+    debug.assert(cg_drops.verify_msg(&mut me).len() == 0, "enum input valid");
+    lw_gpu.devirtualize(&mut me);
+    debug.assert(test_bounds.count_op(&me, ke, irt.IR_T_CALL_DOT_IND) == 0, "enum call.ind rewritten");
+    debug.assert(lw_gpu.drop_dead_stores(&mut me), "enum whole-make split");
+    let _ = canon.canon_remap(&mut me);
+    let ke2 = find_fn(&me, "m.k");
+    debug.assert(count_store_of_func(&me, ke2) == 0, "enum O_FUNC store dropped");
+    debug.assert(test_bounds.count_op(&me, ke2, irt.IR_T_KW_STORE) == 1, "enum sibling store kept");
+    debug.assert(cg_drops.verify_msg(&mut me).len() == 0, "enum split valid");
+
+    let raw_lines = [
+        "stave.ir 4 \"gpu-sm86\" release checked",
+        "decl d0 struct m.BoxRaw",
+        "type t0 int u 32",
+        "type t1 int u size",
+        "type t2 array t0 4",
+        "type t3 fntype t0 -> t0",
+        "type t4 adt d0",
+        "type t5 ref mut t4",
+        "type t6 ptr const t2",
+        "type t7 ref mut t0",
+        "type t8 ref t2",
+        "type t9 ptr const t0",
+        "shape t4 struct t3 t2",
+        "fn @0 m.cl(t0, t7) -> t0 {",
+        "b0(%0: t0, %1: t7):",
+        "  %2 = load t0 %1",
+        "  %3 = add.wrap t0 %0 %2",
+        "  ret %3",
+        "}",
+        "fn @1 m.k(t0, t2) -> t0 {",
+        "b0(%0: t0, %1: t2):",
+        "  %2 = slot t7",
+        "  %3 = slot t5",
+        "  store () %2 %0",
+        "  %4 = fn.make t3 @0 %2",
+        "  %5 = make t4 %4 %1",
+        "  store () %3 %5",
+        "  %6 = addr.field t8 %3 1",
+        "  %7 = cast t6 %6",
+        "  %8 = addr.elem t9 %7 0",
+        "  %9 = load t0 %8",
+        "  ret %9",
+        "}",
+    ];
+    let mut mr = load_ir(&raw_lines);
+    let kr = find_fn(&mr, "m.k");
+    debug.assert(cg_drops.verify_msg(&mut mr).len() == 0, "raw input valid");
+    debug.assert(!lw_gpu.drop_dead_stores(&mut mr), "raw ptr addr.elem blocks whole-make split");
+    debug.assert(test_bounds.count_op(&mr, kr, irt.IR_T_FN_DOT_MAKE) == 1, "raw fn.make retained");
+    debug.assert(cg_drops.verify_msg(&mut mr).len() == 0, "raw module valid");
+}
+
+test fn inline_kernel_bounded_enforces_max_ins_when_last_round_resolves_all_calls() {
+    let mut txt = vec.Vec::<u8>.new();
+    bytes.push_str(&mut txt, "stave.ir 4 \"gpu-sm86\" release checked\n");
+    bytes.push_str(&mut txt, "type t0 int u 32\n");
+    bytes.push_str(&mut txt, "fn @0 m.big(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n");
+    let mut prev: u64 = 0;
+    let mut next: u64 = 2;
+    for step in 0usize..24 {
+        let op = if (step & 1) == 0 then "add.wrap" else "mul.wrap";
+        bytes.push_str(&mut txt, "  %");
+        bytes.push_u64(&mut txt, next);
+        bytes.push_str(&mut txt, " = ");
+        bytes.push_str(&mut txt, op);
+        bytes.push_str(&mut txt, " t0 %");
+        bytes.push_u64(&mut txt, prev);
+        bytes.push_str(&mut txt, " %1\n");
+        prev = next;
+        next = next + 1;
+    }
+    bytes.push_str(&mut txt, "  ret %");
+    bytes.push_u64(&mut txt, prev);
+    bytes.push_str(&mut txt, "\n}\n");
+    bytes.push_str(&mut txt, "fn @1 m.k(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  %2 = call t0 @0 %0 %1\n  ret %2\n}\n");
+    let ld = load.load(txt.as_slice());
+    debug.assert(ld.ok(), "size limit IR loads");
+    let read.Loaded.{ m: loaded_m, errs: _, hdr_line: _, ty_line: _, st_line: _, da_line: _, fn_line: _, blk_line: _, blk_tline: _, ins_line: _ } = ld;
+    let mut m = loaded_m;
+    let _ = canon.canon_remap(&mut m);
+    let k = find_fn(&m, "m.k");
+    debug.assert(cg_drops.verify_msg(&mut m).len() == 0, "size limit IR valid");
+    let (_, hit_limit, unresolved) = lw_gpu.inline_kernel_bounded(&mut m, k, 256, 25);
+    debug.assert(hit_limit, "max_ins enforced when last round finishes all calls");
+    debug.assert(!unresolved, "all calls resolved when limit triggered");
 }

@@ -365,8 +365,6 @@ test fn shim_embed_preserves_section_in_shstrtab_alignment_gap() {
     let img = make_sample_image();
     let sec = img.encode().unwrap();
 
-    // Build a minimal ELF64 LE with `.shstrtab` at [64, 81), a 1-byte `.tiny` section at [81, 82),
-    // and section headers at EOF starting at offset 88 = align_up(81, 8).
     let mut elf_buf = vec.Vec::<u8>.new();
     for _ in 0..280usize { elf_buf.push(0); }
     {
@@ -387,7 +385,6 @@ test fn shim_embed_preserves_section_in_shstrtab_alignment_gap() {
         for i in 0..names.len() { b[64 + i] = names[i]; }
         b[81] = 0xA5u8;
 
-        // Section 1 (`.tiny`): SHT_PROGBITS, offset 81, size 1, align 1.
         let s1: usize = 88 + 64;
         b[s1] = 1;
         b[s1 + 4] = 1;
@@ -395,7 +392,6 @@ test fn shim_embed_preserves_section_in_shstrtab_alignment_gap() {
         reloc.wr64(b, s1 + 32, 1);
         reloc.wr64(b, s1 + 48, 1);
 
-        // Section 2 (`.shstrtab`): SHT_STRTAB, offset 64, size 17, align 1.
         let s2: usize = 88 + 128;
         b[s2] = 7;
         b[s2 + 4] = 3;
