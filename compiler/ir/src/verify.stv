@@ -1843,6 +1843,27 @@ impl V {
             if !wok || !vtypes.same_cls(w, wide) || k * 2 != k0 { return self.fail("widen result must be half as many lanes of the double-width lane"); }
             return true;
         }
+        if op == ir_text_terminals.IR_T_VEC_DOT_MUL_WIDE_LO || op == ir_text_terminals.IR_T_VEC_DOT_MUL_WIDE_HI || op == ir_text_terminals.IR_T_VEC_DOT_ADD_PAIRS || op == ir_text_terminals.IR_T_VEC_DOT_DOT_PAIRS_WRAP {
+            let unary = op == ir_text_terminals.IR_T_VEC_DOT_ADD_PAIRS;
+            if !self.arity(n, if unary then 1usize else 2usize) || !self.res(ty) { return false; }
+            let (ok, wide, k) = self.int_lanes(m, ty);
+            if !ok { return false; }
+            let at = self.value_ty(m, ol);
+            if at == NONE { return false; }
+            let (ok2, lane, k0) = self.int_lanes(m, at);
+            if !ok2 { return false; }
+            if op == ir_text_terminals.IR_T_VEC_DOT_DOT_PAIRS_WRAP {
+                if !lane.signed || lane.bits != 16 || !wide.signed || wide.bits != 32 || k * 2 != k0 {
+                    return self.fail("dot_pairs_wrap requires i16xN -> i32x(N/2)");
+                }
+            } else {
+                let (wok, w) = vtypes.wide_lane(lane);
+                if !wok || !vtypes.same_cls(w, wide) || k * 2 != k0 {
+                    return self.fail("widening pair op result must be half as many lanes of the double-width int lane");
+                }
+            }
+            return if unary then true else self.args2(m, ol, at);
+        }
         if op == ir_text_terminals.IR_T_VEC_DOT_NARROW_WRAP || op == ir_text_terminals.IR_T_VEC_DOT_NARROW_SAT {
             if !self.arity(n, 2) || !self.res(ty) { return false; }
             let (ok, _, lane, k) = self.vshape(m, ty);
