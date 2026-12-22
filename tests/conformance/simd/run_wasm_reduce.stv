@@ -1,0 +1,246 @@
+//~ EXIT 0
+// `reduce_*` across every 128-bit and narrow integer/float lane type, including MIN/MAX, -0.0/+0.0,
+// NaN propagation, exact float tree order, and `reduce_add_ordered`.
+import std.debug;
+
+fn f32_bits(x: f32) -> u32 {
+    return f32x4.splat(x).bitcast::<u32x4>().extract::<0>();
+}
+
+fn f64_bits(x: f64) -> u64 {
+    return f64x2.splat(x).bitcast::<u64x2>().extract::<0>();
+}
+
+fn check_i8(a: [i8; 16]) {
+    let v = i8x16.load(&a, 0);
+    let mut sum: i8 = 0;
+    let mut mn = a[0];
+    let mut mx = a[0];
+    let mut ad = a[0];
+    let mut od = a[0];
+    for j in 0usize..16 {
+        sum = sum +% a[j];
+        if a[j] < mn { mn = a[j]; }
+        if a[j] > mx { mx = a[j]; }
+        ad = ad & a[j];
+        od = od | a[j];
+    }
+    debug.assert(v.reduce_add_wrap() == sum, "i8x16 reduce_add_wrap");
+    debug.assert(v.reduce_min() == mn, "i8x16 reduce_min");
+    debug.assert(v.reduce_max() == mx, "i8x16 reduce_max");
+    debug.assert(v.reduce_and() == ad, "i8x16 reduce_and");
+    debug.assert(v.reduce_or() == od, "i8x16 reduce_or");
+}
+
+fn check_u8(a: [u8; 16]) {
+    let v = u8x16.load(&a, 0);
+    let mut sum: u8 = 0;
+    let mut mn = a[0];
+    let mut mx = a[0];
+    let mut ad = a[0];
+    let mut od = a[0];
+    for j in 0usize..16 {
+        sum = sum +% a[j];
+        if a[j] < mn { mn = a[j]; }
+        if a[j] > mx { mx = a[j]; }
+        ad = ad & a[j];
+        od = od | a[j];
+    }
+    debug.assert(v.reduce_add_wrap() == sum, "u8x16 reduce_add_wrap");
+    debug.assert(v.reduce_min() == mn, "u8x16 reduce_min");
+    debug.assert(v.reduce_max() == mx, "u8x16 reduce_max");
+    debug.assert(v.reduce_and() == ad, "u8x16 reduce_and");
+    debug.assert(v.reduce_or() == od, "u8x16 reduce_or");
+}
+
+fn check_i16(a: [i16; 8]) {
+    let v = i16x8.load(&a, 0);
+    let mut sum: i16 = 0;
+    let mut mn = a[0];
+    let mut mx = a[0];
+    let mut ad = a[0];
+    let mut od = a[0];
+    for j in 0usize..8 {
+        sum = sum +% a[j];
+        if a[j] < mn { mn = a[j]; }
+        if a[j] > mx { mx = a[j]; }
+        ad = ad & a[j];
+        od = od | a[j];
+    }
+    debug.assert(v.reduce_add_wrap() == sum, "i16x8 reduce_add_wrap");
+    debug.assert(v.reduce_min() == mn, "i16x8 reduce_min");
+    debug.assert(v.reduce_max() == mx, "i16x8 reduce_max");
+    debug.assert(v.reduce_and() == ad, "i16x8 reduce_and");
+    debug.assert(v.reduce_or() == od, "i16x8 reduce_or");
+}
+
+fn check_u16(a: [u16; 8]) {
+    let v = u16x8.load(&a, 0);
+    let mut sum: u16 = 0;
+    let mut mn = a[0];
+    let mut mx = a[0];
+    let mut ad = a[0];
+    let mut od = a[0];
+    for j in 0usize..8 {
+        sum = sum +% a[j];
+        if a[j] < mn { mn = a[j]; }
+        if a[j] > mx { mx = a[j]; }
+        ad = ad & a[j];
+        od = od | a[j];
+    }
+    debug.assert(v.reduce_add_wrap() == sum, "u16x8 reduce_add_wrap");
+    debug.assert(v.reduce_min() == mn, "u16x8 reduce_min");
+    debug.assert(v.reduce_max() == mx, "u16x8 reduce_max");
+    debug.assert(v.reduce_and() == ad, "u16x8 reduce_and");
+    debug.assert(v.reduce_or() == od, "u16x8 reduce_or");
+}
+
+fn check_i32(a: [i32; 4]) {
+    let v = i32x4.load(&a, 0);
+    let sum = a[0] +% a[1] +% a[2] +% a[3];
+    let mut mn = a[0];
+    let mut mx = a[0];
+    for j in 1usize..4 {
+        if a[j] < mn { mn = a[j]; }
+        if a[j] > mx { mx = a[j]; }
+    }
+    debug.assert(v.reduce_add_wrap() == sum, "i32x4 reduce_add_wrap");
+    debug.assert(v.reduce_min() == mn, "i32x4 reduce_min");
+    debug.assert(v.reduce_max() == mx, "i32x4 reduce_max");
+    debug.assert(v.reduce_and() == (a[0] & a[1] & a[2] & a[3]), "i32x4 reduce_and");
+    debug.assert(v.reduce_or() == (a[0] | a[1] | a[2] | a[3]), "i32x4 reduce_or");
+}
+
+fn check_u32(a: [u32; 4]) {
+    let v = u32x4.load(&a, 0);
+    let sum = a[0] +% a[1] +% a[2] +% a[3];
+    let mut mn = a[0];
+    let mut mx = a[0];
+    for j in 1usize..4 {
+        if a[j] < mn { mn = a[j]; }
+        if a[j] > mx { mx = a[j]; }
+    }
+    debug.assert(v.reduce_add_wrap() == sum, "u32x4 reduce_add_wrap");
+    debug.assert(v.reduce_min() == mn, "u32x4 reduce_min");
+    debug.assert(v.reduce_max() == mx, "u32x4 reduce_max");
+    debug.assert(v.reduce_and() == (a[0] & a[1] & a[2] & a[3]), "u32x4 reduce_and");
+    debug.assert(v.reduce_or() == (a[0] | a[1] | a[2] | a[3]), "u32x4 reduce_or");
+}
+
+fn check_i64(a: [i64; 2]) {
+    let v = i64x2.load(&a, 0);
+    debug.assert(v.reduce_add_wrap() == (a[0] +% a[1]), "i64x2 reduce_add_wrap");
+    debug.assert(v.reduce_min() == (if a[0] < a[1] then a[0] else a[1]), "i64x2 reduce_min");
+    debug.assert(v.reduce_max() == (if a[0] > a[1] then a[0] else a[1]), "i64x2 reduce_max");
+    debug.assert(v.reduce_and() == (a[0] & a[1]), "i64x2 reduce_and");
+    debug.assert(v.reduce_or() == (a[0] | a[1]), "i64x2 reduce_or");
+}
+
+fn check_u64(a: [u64; 2]) {
+    let v = u64x2.load(&a, 0);
+    debug.assert(v.reduce_add_wrap() == (a[0] +% a[1]), "u64x2 reduce_add_wrap");
+    debug.assert(v.reduce_min() == (if a[0] < a[1] then a[0] else a[1]), "u64x2 reduce_min");
+    debug.assert(v.reduce_max() == (if a[0] > a[1] then a[0] else a[1]), "u64x2 reduce_max");
+    debug.assert(v.reduce_and() == (a[0] & a[1]), "u64x2 reduce_and");
+    debug.assert(v.reduce_or() == (a[0] | a[1]), "u64x2 reduce_or");
+}
+
+fn check_f32_vals(a: [f32; 4], init: f32) {
+    let v = f32x4.load(&a, 0);
+    let tree = (a[0] + a[2]) + (a[1] + a[3]);
+    let seq = (((init + a[0]) + a[1]) + a[2]) + a[3];
+    let got_tree = v.reduce_add();
+    let got_seq = v.reduce_add_ordered(init);
+    if tree.is_nan() {
+        debug.assert(got_tree.is_nan(), "f32x4 reduce_add NaN");
+    } else {
+        debug.assert(f32_bits(got_tree) == f32_bits(tree), "f32x4 reduce_add bits");
+    }
+    if seq.is_nan() {
+        debug.assert(got_seq.is_nan(), "f32x4 reduce_add_ordered NaN");
+    } else {
+        debug.assert(f32_bits(got_seq) == f32_bits(seq), "f32x4 reduce_add_ordered bits");
+    }
+}
+
+fn check_f64_vals(a: [f64; 2], init: f64) {
+    let v = f64x2.load(&a, 0);
+    let tree = a[0] + a[1];
+    let seq = (init + a[0]) + a[1];
+    let got_tree = v.reduce_add();
+    let got_seq = v.reduce_add_ordered(init);
+    if tree.is_nan() {
+        debug.assert(got_tree.is_nan(), "f64x2 reduce_add NaN");
+    } else {
+        debug.assert(f64_bits(got_tree) == f64_bits(tree), "f64x2 reduce_add bits");
+    }
+    if seq.is_nan() {
+        debug.assert(got_seq.is_nan(), "f64x2 reduce_add_ordered NaN");
+    } else {
+        debug.assert(f64_bits(got_seq) == f64_bits(seq), "f64x2 reduce_add_ordered bits");
+    }
+}
+
+fn main() {
+    check_i8([-128, 127, -1, 0, 1, -128, 127, 42, -42, -1, -1, -1, -1, -1, -1, -1]);
+    check_i8([-1; 16]);
+    check_i8([-128; 16]);
+    check_i8([127; 16]);
+    check_u8([0, 255, 1, 128, 127, 254, 17, 3, 200, 100, 50, 25, 12, 6, 3, 1]);
+    check_u8([255; 16]);
+    check_u8([0; 16]);
+
+    check_i16([-32768, 32767, -1, 0, 1, -100, 200, -32768]);
+    check_i16([-1; 8]);
+    check_u16([0, 65535, 32768, 32767, 1, 255, 256, 65534]);
+    check_u16([65535; 8]);
+
+    check_i32([-2147483648, 2147483647, -1, 0]);
+    check_i32([2147483647, 2147483647, 1, 1]);
+    check_u32([0, 4294967295, 2147483648, 2147483647]);
+    check_u32([0xff00_f00fu32, 0x0ff0_ff00u32, 0xffff_0000u32, 0x00ff_ffffu32]);
+
+    let min_i64: i64 = -9223372036854775807 - 1;
+    let max_i64: i64 = 9223372036854775807;
+    check_i64([min_i64, max_i64]);
+    check_i64([max_i64, min_i64]);
+    check_i64([-1, 0]);
+    check_i64([0, -1]);
+    check_u64([0, 0xffff_ffff_ffff_ffff]);
+    check_u64([0x8000_0000_0000_0000, 0x7fff_ffff_ffff_ffff]);
+    check_u64([0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210]);
+
+    // Exact float reduction order: (a0 + a2) + (a1 + a3) differs from (((a0 + a1) + a2) + a3).
+    let big: f32 = 16777216.0;
+    check_f32_vals([big, 1.0, -big, 1.0], -0.0);
+    check_f32_vals([1.0, big, 1.0, -big], 0.0);
+    check_f32_vals([-0.0, -0.0, -0.0, -0.0], -0.0);
+    check_f32_vals([-0.0, 0.0, -0.0, -0.0], -0.0);
+    let qnan32 = u32x4.splat(0x7fc0_0000).bitcast::<f32x4>().extract::<0>();
+    check_f32_vals([1.0, 2.0, qnan32, 4.0], 0.0);
+    debug.assert(f32x4.load(&[-0.0f32, 0.0, -0.0, 0.0], 0).reduce_min().copysign(1.0) == 0.0, "f32x4 min");
+    debug.assert(f32_bits(f32x4.load(&[-0.0f32, 0.0, 0.0, 0.0], 0).reduce_min()) == 0x8000_0000, "f32x4 reduce_min keeps -0.0");
+    debug.assert(f32_bits(f32x4.load(&[-0.0f32, 0.0, -0.0, -0.0], 0).reduce_max()) == 0x0000_0000, "f32x4 reduce_max picks +0.0");
+    debug.assert(f32x4.load(&[1.0f32, qnan32, 3.0, -2.0], 0).reduce_min().is_nan(), "f32x4 reduce_min propagates NaN");
+    debug.assert(f32x4.load(&[1.0f32, qnan32, 3.0, -2.0], 0).reduce_max().is_nan(), "f32x4 reduce_max propagates NaN");
+
+    let big64: f64 = 9007199254740992.0;
+    check_f64_vals([big64, 1.0], -big64);
+    check_f64_vals([-0.0, -0.0], -0.0);
+    check_f64_vals([-0.0, 0.0], -0.0);
+    let qnan64 = u64x2.splat(0x7ff8_0000_0000_0000).bitcast::<f64x2>().extract::<0>();
+    check_f64_vals([1.0, qnan64], 0.0);
+    debug.assert(f64_bits(f64x2.load(&[-0.0f64, 0.0], 0).reduce_min()) == 0x8000_0000_0000_0000, "f64x2 reduce_min keeps -0.0");
+    debug.assert(f64_bits(f64x2.load(&[-0.0f64, 0.0], 0).reduce_max()) == 0, "f64x2 reduce_max picks +0.0");
+    debug.assert(f64x2.load(&[qnan64, 1.0f64], 0).reduce_min().is_nan(), "f64x2 reduce_min propagates NaN");
+    debug.assert(f64x2.load(&[1.0f64, qnan64], 0).reduce_max().is_nan(), "f64x2 reduce_max propagates NaN");
+
+    // Narrow vectors compute in the low lanes without reading zero upper lanes.
+    let nu8 = u8x4.load(&[200u8, 100, 10, 5], 0);
+    debug.assert(nu8.reduce_add_wrap() == 59 && nu8.reduce_min() == 5 && nu8.reduce_max() == 200, "u8x4 reduce");
+    debug.assert(nu8.reduce_and() == (200 & 100 & 10 & 5) && nu8.reduce_or() == (200 | 100 | 10 | 5), "u8x4 bitwise reduce");
+    let ni16 = i16x4.load(&[-10i16, -2, -5, -1], 0);
+    debug.assert(ni16.reduce_min() == -10 && ni16.reduce_max() == -1 && ni16.reduce_add_wrap() == -18, "i16x4 reduce");
+    let nf32 = f32x2.load(&[-0.0f32, 0.0], 0);
+    debug.assert(f32_bits(nf32.reduce_min()) == 0x8000_0000 && f32_bits(nf32.reduce_max()) == 0, "f32x2 reduce");
+}

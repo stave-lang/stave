@@ -361,6 +361,33 @@ between floats) have a class per (source, target) pair: their table entry is the
 (`stave lowering --op vec.cast.sat`). Class N is a recipe of at most 2 instructions, M one of
 more; `tools/gen-tables` rejects a table cell whose class disagrees with its recipe.
 
+## WebAssembly (`wasm32+simd128`) lowering
+
+`wasm32` targets have no declarative `contracts/tables/*.toml` class table and no E0700/E0701
+`strict` / `emulate` gating. Plain `wasm32` lowers all vectors via scalar loops over shadow-stack
+scratch memory with zero `0xFD` bytes. On `wasm32+simd128`, 128-bit vectors and masks lower in
+`v128` locals without scratch where listed below (narrow 2/4/8-byte shapes also avoid touching
+scratch at emission time when loaded into low bytes, while `fn_needs_vec_scratch` currently omits
+the 128-byte frame slot only for `size == 16` shapes):
+
+| Op | Syntax | `wasm32+simd128` lowering |
+|---|---|---|
+| float reduce add (fixed tree) | `v.reduce_add()` | `i8x16.shuffle` halve tree + `f32x4.add` (f64x2: 2 extracts + `f64.add`); >128-bit folds 16B halves in a binary tree first |
+| int reduce add (wrapping) | `v.reduce_add_wrap()` | 8/16-bit (16B or after folding >128-bit 16B halves with `add`): `extadd_pairwise_*_u` chain + `i32x4.add` halve tree; 32-bit and narrow (<16B) 8/16-bit: `i8x16.shuffle` halve tree; 64-bit: 2 extracts + `i64.add` |
+| reduce and/or | `v.reduce_and()`, `v.reduce_or()` | `i8x16.shuffle` halve tree + `v128.and`/`or` (64-bit: 2 extracts + `i64.and`/`or`) |
+| reduce min/max | `v.reduce_min()`, `v.reduce_max()` | halve tree with lane `min`/`max` (64-bit: 2 extracts + scalar `min`/`max` or compare/`select`) |
+| reduce add ordered (float) | `v.reduce_add_ordered(init)` | sequential `extract_lane` + `f32.add`/`f64.add` (no scratch) |
+| int mul wrapping i8 | `a *% b` | `i16x8.extmul_low/high_i8x16_u` + `i8x16.shuffle` of low bytes |
+| widen mul by fitting const | `a.widen_lo/hi() *% splat(c)` | `iNxM.extmul_low/high_*_s/u` when `c` fits the narrow lane (either operand order, non-load source) |
+| int mul high half | `a.mul_hi(b)` | 8/16/32-bit: `extmul_low/high` + `i8x16.shuffle` of high halves; 64-bit: `i64x2.extract_lane` + wide mul + `splat`/`replace_lane` |
+| sat add/sub i32/i64 | `a +| b`, `a -| b` | signed: wrap + overflow mask + `v128.bitselect`; unsigned: `r \| (r <u a)` / `r & (a >=u b)` (i64x2 flips sign bits before `lt_s`/`ge_s`) |
+| int mul saturating | `a *| b` | 8/16-bit: `extmul` + (unsigned `min_u` clamp) + `narrow_*_s/u`; 32-bit: `i64x2.extmul` + clamp + `i8x16.shuffle`; 64-bit: extract/replace scalar sat mul |
+| int div by const splat | `a.div_const(k)` | `be.divmagic.div_plan` over `mul_hi` (8-bit via `Copy`/`Shr` or 16-bit plan; `MIN / -1` traps via `any_true`); 64-bit: extract/replace scalar div |
+| int div by vector | `a.div_lanes(b)` | `extract_lane` + trapping scalar div + `splat`/`replace_lane` (no scratch on 16B) |
+| checked add/sub | `a.checked_add(b)`, `a.checked_sub(b)` | wrap op + overflow mask (`bitmask` for signed, `lt_u`/`any_true` for unsigned; `u64x2` flips sign bits and uses `i64x2.lt_s`), store `Option` directly (no scratch) |
+| popcount | `v.popcount()` | `i8x16.popcnt`, plus `extadd_pairwise_*_u` chain for 16/32-bit and `i64x2` halve-add + `0x7f` mask for 64-bit |
+| rotate by const splat | `v.rotl(splat(k))`, `v.rotr(splat(k))` | 16B (or zero const): `shl \| shr_u` (`k % bits == 0`: copy); narrow (<16B) splat and other counts: lane loop |
+
 ## Memory hints
 
 Prefetch and streaming (non-temporal) stores. Both are hints: the program's results never depend

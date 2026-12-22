@@ -2,12 +2,17 @@
 // checks, loop-contiguous RPO ordering, forward block expansion, direct branch/fallthrough
 // emission, parallel block-parameter swaps, dense/sparse switches, and fallback paths.
 import abi;
+import cfg;
 import isel;
 import leb;
 import module;
+import be.layout;
 import ir.bytes;
 import ir.load;
+import ir.model;
 import ir.read;
+import ir.vtypes;
+import prims.col;
 import std.debug;
 import std.vec;
 
@@ -549,4 +554,138 @@ test fn stackification_dead_omission_and_disjoint_local_reuse() {
         }
     }
     debug.assert(saw_tee, "tee_next emits local.tee");
+}
+
+fn emit_fn_stats(src: &[u8], verify_ir: bool) -> cfg.FallbackCounts {
+    let mut ld = if verify_ir then load.load(src) else read.read(src);
+    debug.assert(ld.ok(), "test IR loads");
+    ld.m.target = 7;
+    let m = &ld.m;
+    let nf = m.fns();
+    let l = layout.Layouts.compute(m);
+    let shape_rows = vtypes.shape_rows(m);
+    let reprs = abi.build_repr_table(m, &l);
+    let func_idx = col.filled(nf, 0u32);
+    let table_idx = col.filled(nf, model.NONE);
+    let thunk_table_idx = col.filled(nf, model.NONE);
+    let str_addr = col.filled(m.strs.rows(), 0u32);
+    let static_addr = col.filled(m.st_ty.len(), 0u32);
+    let env = isel.ModEnv.{
+        m: m,
+        l: &l,
+        shape_rows: shape_rows.as_slice(),
+        reprs: reprs.as_slice(),
+        emit_site_table: false,
+        func_idx: func_idx.as_slice(),
+        table_idx: table_idx.as_slice(),
+        thunk_table_idx: thunk_table_idx.as_slice(),
+        str_addr: str_addr.as_slice(),
+        static_addr: static_addr.as_slice(),
+        site_table_addr: 0,
+        heap_base: module.DATA_START,
+        trap_func: model.NONE,
+        cpu_init_func: model.NONE,
+        fmod32_func: model.NONE,
+        fmod64_func: model.NONE,
+        fma32_func: model.NONE,
+        fma64_func: model.NONE,
+        stack_guard: module.STACK_GUARD,
+    };
+    let mut sigs = abi.SigTable.new();
+    let mut body = vec.Vec::<u8>.new();
+    let mut counts = cfg.FallbackCounts.new();
+    for f in 0..nf {
+        if !m.has_body(f) { continue; }
+        body.clear();
+        match cfg.emit_func_with_stats(&env, &mut sigs, f, &mut body) {
+            Result.Ok(st) => { counts.record(st); }
+            Result.Err(_) => { debug.assert(false, "emit_func_with_stats succeeds"); }
+        }
+    }
+    return counts;
+}
+
+fn push_deep_nested_ir(o: &mut vec.Vec<u8>, depth: usize) {
+    let last_latch = depth * 2 + 1;
+    let exit_blk = last_latch + 1;
+    bytes.push_str(o, "fn @3 app.deep(t0) -> t0 {\nb0(%0: t0):\n  %1 = eq t1 %0 0\n  br b1()\n");
+    for k in 1..=depth {
+        bytes.push_str(o, "b");
+        bytes.push_u64(o, k as u64);
+        bytes.push_str(o, "():\n  cbr %1 b");
+        bytes.push_u64(o, (k + 1) as u64);
+        bytes.push_str(o, "() b");
+        bytes.push_u64(o, (if k == depth then depth + 2 else exit_blk - k) as u64);
+        bytes.push_str(o, "()\n");
+    }
+    bytes.push_str(o, "b");
+    bytes.push_u64(o, (depth + 1) as u64);
+    bytes.push_str(o, "():\n  br b");
+    bytes.push_u64(o, (depth + 2) as u64);
+    bytes.push_str(o, "()\n");
+    let mut k = depth;
+    while k >= 1 {
+        let latch = exit_blk - k;
+        let next_blk = if k == 1 then exit_blk else exit_blk - (k - 1);
+        bytes.push_str(o, "b");
+        bytes.push_u64(o, latch as u64);
+        bytes.push_str(o, "():\n  cbr %1 b");
+        bytes.push_u64(o, k as u64);
+        bytes.push_str(o, "() b");
+        bytes.push_u64(o, next_blk as u64);
+        bytes.push_str(o, "()\n");
+        k = k - 1;
+    }
+    bytes.push_str(o, "b");
+    bytes.push_u64(o, exit_blk as u64);
+    bytes.push_str(o, "():\n  ret %0\n}\n");
+}
+
+test fn func_stats_and_fallback_counts() {
+    let mut o = vec.Vec::<u8>.new();
+    bytes.push_str(&mut o, "stave.ir 4 \"x86_64-linux-v2\" release checked\ntype t0 int u 32\ntype t1 bool\n");
+    bytes.push_str(&mut o, "fn @0 app.fast(t0) -> t0 {\nb0(%0: t0):\n  ret %0\n}\n");
+    bytes.push_str(&mut o, "fn @1 app.loop1(t0) -> t0 {\nb0(%0: t0):\n  br b1(%0)\nb1(%1: t0):\n  %2 = lt t1 %1 10\n  cbr %2 b2() b3()\nb2():\n  %3 = add.wrap t0 %1 1\n  br b1(%3)\nb3():\n  ret %1\n}\n");
+    bytes.push_str(&mut o, "fn @2 app.irred(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  %2 = eq t1 %0 0\n  cbr %2 b1(%1) b2(%1)\nb1(%3: t0):\n  %4 = lt t1 %3 10\n  cbr %4 b2(%3) b3(%3)\nb2(%5: t0):\n  %6 = add.wrap t0 %5 1\n  %7 = lt t1 %6 10\n  cbr %7 b1(%6) b3(%6)\nb3(%8: t0):\n  ret %8\n}\n");
+    // 113 nested loops: 113 + HEADROOM_DEPTH (16) > MAX_STRUCT_DEPTH (128).
+    push_deep_nested_ir(&mut o, 113);
+    let counts = emit_fn_stats(o.as_slice(), true);
+    debug.assert(counts.total_funcs == 4, "four functions counted");
+    debug.assert(counts.single_fast == 1, "one single-block fast fn");
+    debug.assert(counts.structured == 1, "one structured loop fn");
+    debug.assert(counts.pc_fallbacks == 2, "two pc dispatcher fallbacks");
+    debug.assert(counts.irreducible == 1, "one irreducible fallback");
+    debug.assert(counts.struct_depth == 1, "one struct-depth fallback");
+    debug.assert(counts.loop_nesting == 0 && counts.layout == 0, "no nesting or layout fallback");
+
+    let mut manual = cfg.FallbackCounts.new();
+    manual.record(cfg.FuncStats.{ single_fast: false, pc_fallback: true, reason: cfg.FB_LAYOUT });
+    debug.assert(manual.total_funcs == 1 && manual.pc_fallbacks == 1 && manual.layout == 1, "FB_LAYOUT counted explicitly");
+    debug.assert(manual.irreducible == 0 && manual.loop_nesting == 0 && manual.struct_depth == 0, "FB_LAYOUT leaves other counts zero");
+
+    let mut ld = read.read(o.as_slice());
+    debug.assert(ld.ok(), "test IR reads for module stats");
+    ld.m.target = 7;
+    let mut out_stats = vec.Vec::<u8>.new();
+    let mut out_plain = vec.Vec::<u8>.new();
+    let mut mcounts = cfg.FallbackCounts.new();
+    match module.emit_with_opts_stats(&ld.m, module.default_opts(), &mut out_stats) {
+        Result.Ok(c) => { mcounts = c; }
+        Result.Err(_) => {
+            debug.assert(false, "emit_with_opts_stats succeeds");
+            return;
+        }
+    }
+    match module.emit_with_opts(&ld.m, module.default_opts(), &mut out_plain) {
+        Result.Ok(()) => {}
+        Result.Err(_) => { debug.assert(false, "emit_with_opts succeeds"); }
+    }
+    debug.assert(mcounts.total_funcs == 4, "module emits four defined functions");
+    debug.assert(mcounts.single_fast == 1, "module counts one single-block fast fn");
+    debug.assert(mcounts.structured == 1, "module counts one structured loop fn");
+    debug.assert(mcounts.pc_fallbacks == 2, "module counts two pc dispatcher fallbacks");
+    debug.assert(mcounts.irreducible == 1, "module counts one irreducible fallback");
+    debug.assert(mcounts.struct_depth == 1, "module counts one struct-depth fallback");
+    debug.assert(mcounts.loop_nesting == 0 && mcounts.layout == 0, "module counts no nesting or layout fallback");
+    debug.assert(out_stats.as_slice().eq(out_plain.as_slice()), "emit_with_opts_stats bytes match emit_with_opts");
 }
