@@ -359,7 +359,7 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
 | bit reverse | `v.reverse_bits()` | M | M | M | N | N |
 | leading zeros | `v.clz()` | M | M | N 32/64, M 8/16 | N ≤32, M 64 | N |
 | widen | `v.widen_lo()`, `v.widen_hi()` | N | N | N | N | N |
-| widening mul | `a.mul_wide_lo(b)`, `a.mul_wide_hi(b)` | M | M | M | N | N |
+| widening mul | `a.mul_wide_lo(b)`, `a.mul_wide_hi(b)` | M | M | M | N | M |
 | widening pair sum | `a.add_pairs()` | N 8/i16, M | N 8/i16, M | N 8/i16, M | N | N |
 | widening pair dot (wrapping) | `a.dot_pairs_wrap(b)` (`i16`) | N | N | N | M | M |
 | narrow truncating | `v.narrow_wrap(w)` | N 64, M | N 64, M | M 16, N | M | N |
