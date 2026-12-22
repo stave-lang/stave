@@ -1,0 +1,14 @@
+//~ EXIT 0
+// An assignment drops the old value of the place, a guard in it included: after `g = Option.None;`
+// the local holds no guard, so the same mutex is locked again without E1405, and the run does not
+// deadlock.
+import std.sync;
+
+static M: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(0);
+
+fn main() -> i32 {
+    let mut g = Option.Some(M.lock());
+    g = Option.None;
+    let h = M.lock();
+    return 0;
+}

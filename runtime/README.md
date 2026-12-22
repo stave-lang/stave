@@ -155,7 +155,7 @@ and `realloc` as roots; std's calls still go to `runtime.alloc`.
 - **Stack sizes**: main's and each thread's stack size come from the compiler-emitted stack
   table (`stack_table()`, contracts/intrinsics.md): the computed bound, else `[run] stack`;
   `runtime.config.RUN_STACK` (8 MiB) is the default where the manifest sets none or there is no
-  table (the IR interpreter).
+  table.
 - **Threads**: main runs on the start thread, switched onto its own mmap'd stack by
   `call_on_stack` (id 0, not in the registry). Other threads: runtime/thread.stv header. The
   allocator's shared lists are guarded by one futex lock (`state.alloc_lock`); `panicking` is
@@ -163,7 +163,7 @@ and `realloc` as roots; std's calls still go to `runtime.alloc`.
   user site, and error trace are in its own `state.Block`, found through the thread pointer
   (contracts/intrinsics.md "Thread pointer"): main's in `STATE`, set first by `start.entry`; a
   thread's in its record page, set by `CLONE_SETTLS`. If a thread cannot be created (no memory, the
-  guard pages cannot be protected, EAGAIN) the program panics with "cannot create thread"; only in the IR interpreter (clone is ENOSYS and the image has no stack table)
+  guard pages cannot be protected, EAGAIN) the program panics with "cannot create thread"; only in an image with no stack table whose clone is ENOSYS (no built image)
   the body is queued and runs on the joining thread at the join (`join`, `scope_join`), oldest
   first.
 - **A5** a fn value is two words, (code, environment) (contracts/checked-ir.md "Closures");

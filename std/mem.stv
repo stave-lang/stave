@@ -14,6 +14,13 @@
 //   A3  `&[T]`, `&mut [T]`, and `&str` are (data pointer, length) pairs: two words, data first.
 //   A4  A value read through a raw pointer carries no loan, so it satisfies any `from` clause of
 //       the function returning it (the unsafe obligation covers its validity).
+//   A5  Memory is little-endian: std.process reads the `revents` half of a `struct pollfd` packed
+//       as `[u32; 4]`, std.io and runtime.os read `struct stat` fields, and std.hash gives one
+//       hash on its aligned path (native `u64` loads) and its unaligned path (bytes assembled
+//       low first). Every target is little-endian.
+//   A6  A 1-byte `T` has its byte set in every value (std.vec stores it as a byte fill), and a
+//       byte copy of a Copy `T` (`copy_bytes`, `copy_from`, `extend_from_slice`) copies its
+//       padding too.
 
 import runtime.alloc;
 
@@ -50,7 +57,9 @@ pub fn swap<T: view>(a: &mut T from copy b, b: &mut T from copy a) {
 // Ends the ownership of x without running its destructor: x moves into a scratch block by a
 // bitwise write (no drop), and the block is freed as raw bytes, so nothing x owned is released
 // (its heap memory leaks) but the scratch block does not. A view cannot be forgotten (E0412: a
-// guard's destructor always runs).
+// guard's destructor always runs). The scratch block comes from the allocator, whatever T is, so
+// `forget` has the effects `alloc` and `trap` (`OutOfMemory`), and a fn that denies either
+// cannot call it; a large x asks the allocator for its full size.
 pub fn forget<T>(x: T) {
     let size = type_size::<T>();
     let al = type_align::<T>();

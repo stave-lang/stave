@@ -1,0 +1,526 @@
+// Cases for the differential kernels (tests/differential/README.md): every length from 0 to three
+// vectors and one element past them, at two misalignments from a 64-byte boundary (every one with
+// FULL), then random lengths. Each case draws its elements from one palette: a few distinct values,
+// edge values, moderate random values, or raw bits; the float reduction kernels also get all -0.0,
+// cancelling sums, overflowing sums, NaNs and block steps.
+//
+//   gen KERNEL SEED FULL RANDOM OUT
+//
+// writes OUT in the encoding diff.stv reads: little endian u32 case count, then per case u32 kind,
+// len, mis, param and the case's arrays, `len` elements each.
+import std.env;
+import std.io;
+import std.mem;
+import std.num;
+import std.string;
+import std.vec;
+
+const E_F32: u32 = 1;
+const E_F64: u32 = 2;
+const E_I32: u32 = 3;
+const E_U8: u32 = 4;
+const E_UTF8: u32 = 5;
+
+const PR_NONE: u32 = 0;
+const PR_BYTE: u32 = 1;
+const PR_F32: u32 = 2;
+const PR_I32: u32 = 3;
+
+const P_FEW: u32 = 0;
+const P_EDGE: u32 = 1;
+const P_MODERATE: u32 = 2;
+const P_BITS: u32 = 3;
+const P_NEGZERO: u32 = 4;
+const P_CANCEL: u32 = 5;
+const P_HUGE: u32 = 6;
+const P_NAN: u32 = 7;
+const P_STEPS: u32 = 8;
+
+// The block of std's two-level float `sum` and `dot` (`SUM_BLOCK` in std/slice.stv).
+const SUM_BLOCK: usize = 4096;
+const L_F32: usize = 32;
+
+const F32_EDGES: [u32; 22] = [
+    0x00000000, 0x80000000, 0x3f800000, 0xbf800000, 0x3f000000, 0xc0200000, 0x40400000,
+    0x3a83126f, 0x7f7fffff, 0xff7fffff, 0x00800000, 0x00000001, 0x80000001, 0x007fffff,
+    0x7f800000, 0xff800000, 0x7fc00000, 0xffc00001, 0x7f800001, 0x4b800000, 0x7149f2ca,
+    0x4b800001,
+];
+
+const F64_EDGES: [u64; 20] = [
+    0x0000000000000000, 0x8000000000000000, 0x3ff0000000000000, 0xbff0000000000000,
+    0x3fe0000000000000, 0xc004000000000000, 0x4008000000000000, 0x3f50624976f7ced9,
+    0x7fefffffffffffff, 0xffefffffffffffff, 0x0010000000000000, 0x0000000000000001,
+    0x8000000000000001, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000000,
+    0xfff8000000000001, 0x7ff0000000000001, 0x4340000000000000, 0x4340000000000001,
+];
+
+const I32_EDGES: [i32; 12] = [0, 1, -1, 2, -2, -2147483648, 2147483647, -2147483647, 2147483646, 127, 128, -128];
+
+const U8_EDGES: [u8; 9] = [0, 1, 0x7f, 0x80, 0xff, 97, 10, 0xc0, 0x0f];
+
+const CANCEL_EXP: [i32; 5] = [-20, -1, 0, 1, 20];
+
+const HUGE_F32: [u32; 4] = [0x7f7fffff, 0xff7fffff, 0x7eff_ffff, 0xfeff_ffff];
+const ONES_F32: [u32; 2] = [0x3f800000, 0xbf800000];
+const NANS_F32: [u32; 4] = [0x7fc00000, 0xffc00001, 0x7f800001, 0x7fc12345];
+const HUGE_F64: [u64; 4] = [0x7fefffffffffffff, 0xffefffffffffffff, 0x7fdfffffffffffff, 0xffdfffffffffffff];
+const ONES_F64: [u64; 2] = [0x3ff0000000000000, 0xbff0000000000000];
+const NANS_F64: [u64; 4] = [0x7ff8000000000000, 0xfff8000000000001, 0x7ff0000000000001, 0x7ff8001234500000];
+
+// SplitMix64.
+struct Rng {
+    s: u64,
+}
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.s = self.s +% 0x9e3779b97f4a7c15;
+        let mut z = self.s;
+        z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+        z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+        return z ^ (z >> 31);
+    }
+
+    // Uniform in 0..n (n > 0; the modulo bias does not matter here).
+    fn below(&mut self, n: u64) -> u64 {
+        return self.next() % n;
+    }
+
+    fn pick_u32(&mut self, xs: &[u32]) -> u32 {
+        let i = self.below(xs.len() as u64) as usize;
+        return xs[i];
+    }
+
+    fn pick_u64(&mut self, xs: &[u64]) -> u64 {
+        let i = self.below(xs.len() as u64) as usize;
+        return xs[i];
+    }
+
+    fn pick_i32(&mut self, xs: &[i32]) -> i32 {
+        let i = self.below(xs.len() as u64) as usize;
+        return xs[i];
+    }
+
+    fn pick_u8(&mut self, xs: &[u8]) -> u8 {
+        let i = self.below(xs.len() as u64) as usize;
+        return xs[i];
+    }
+}
+
+// FNV-1a of a name: a per-kernel seed offset, so kernels do not share their cases.
+fn name_seed(name: &str) -> u64 {
+    let b = mem.str_bytes(name);
+    let mut h: u64 = 0xcbf29ce484222325;
+    for i in 0..b.len() {
+        h = (h ^ (b[i] as u64)) *% 0x100000001b3;
+    }
+    return h;
+}
+
+// One case shape a kernel program understands: up to two arrays, the widest lane count its
+// kernels use for them, how the case's `param` is drawn, and whether it is a float reduction kind.
+struct Kind {
+    a0: u32,
+    a1: u32,
+    lanes: usize,
+    param: u32,
+    reduce: bool,
+}
+
+impl Copy for Kind {}
+
+fn kind(a0: u32, a1: u32, lanes: usize, param: u32) -> Kind {
+    return Kind.{ a0: a0, a1: a1, lanes: lanes, param: param, reduce: false };
+}
+
+fn rkind(a0: u32, a1: u32, lanes: usize) -> Kind {
+    return Kind.{ a0: a0, a1: a1, lanes: lanes, param: PR_NONE, reduce: true };
+}
+
+fn elem_size(e: u32) -> usize {
+    return if e == E_F64 then 8 else if e == E_F32 || e == E_I32 then 4 else 1;
+}
+
+fn is(name: &str, other: &str) -> bool {
+    return mem.str_bytes(name).eq(mem.str_bytes(other));
+}
+
+// Whether `name` is the kernel `base`, or `base_v3` when `wide`.
+fn named(name: &str, base: &str, wide: bool) -> bool {
+    if !wide { return is(name, base); }
+    let mut s = string.String.from_str(base);
+    s.push_str("_v3");
+    return is(name, s.as_str());
+}
+
+fn ends_with(name: &str, suffix: &str) -> bool {
+    let a = mem.str_bytes(name);
+    let b = mem.str_bytes(suffix);
+    if a.len() < b.len() { return false; }
+    return a[a.len() - b.len()..a.len()].eq(b);
+}
+
+// The case kinds of kernel `name`, in the order its `main` dispatches on them. A `_v3` kernel has
+// the lane counts of 256-bit vectors.
+fn kinds_of(name: &str) -> vec.Vec<Kind> {
+    let mut ks = vec.Vec::<Kind>.new();
+    let wide = ends_with(name, "_v3");
+    let w: usize = if wide then 2 else 1;
+    if named(name, "sum", wide) || named(name, "minmax", wide) || named(name, "stream_copy", wide) {
+        ks.push(kind(E_F32, 0, 4 * w, PR_NONE));
+        ks.push(kind(E_F64, 0, 2 * w, PR_NONE));
+        ks.push(kind(E_I32, 0, 4 * w, PR_NONE));
+        ks.push(kind(E_U8, 0, 16 * w, PR_NONE));
+    } else if named(name, "dot", wide) {
+        ks.push(kind(E_F32, E_F32, 4 * w, PR_NONE));
+        ks.push(kind(E_F64, E_F64, 2 * w, PR_NONE));
+        ks.push(kind(E_I32, E_I32, 4 * w, PR_NONE));
+        ks.push(kind(E_U8, E_U8, 16 * w, PR_NONE));
+    } else if named(name, "filter", wide) {
+        ks.push(kind(E_F32, 0, 4 * w, PR_F32));
+        ks.push(kind(E_I32, 0, 4 * w, PR_I32));
+        ks.push(kind(E_U8, 0, 16 * w, PR_BYTE));
+    } else if named(name, "bytesearch", wide) {
+        ks.push(kind(E_U8, 0, 16 * w, PR_BYTE));
+    } else if named(name, "bytesearch_disp", wide) {
+        ks.push(kind(E_U8, 0, 64, PR_BYTE));
+    } else if named(name, "sum_disp", wide) {
+        ks.push(kind(E_I32, 0, 16, PR_NONE));
+        ks.push(kind(E_U8, 0, 64, PR_NONE));
+    } else if named(name, "prefix", wide) {
+        ks.push(kind(E_F32, 0, 4 * w, PR_NONE));
+        ks.push(kind(E_F64, 0, 2 * w, PR_NONE));
+        ks.push(kind(E_I32, 0, 4 * w, PR_NONE));
+    } else if named(name, "histogram", wide) {
+        ks.push(kind(E_U8, 0, 16 * w, PR_NONE));
+    } else if named(name, "matmul4", wide) {
+        ks.push(kind(E_F32, 0, 4 * w, PR_F32));
+    } else if named(name, "utf8", wide) {
+        ks.push(kind(E_UTF8, 0, 16 * w, PR_NONE));
+    } else if named(name, "mulhi", wide) {
+        ks.push(kind(E_I32, E_I32, 4 * w, PR_NONE));
+    } else if named(name, "divconst", wide) {
+        ks.push(kind(E_I32, 0, 4 * w, PR_NONE));
+    } else if named(name, "combinators", wide) {
+        ks.push(kind(E_F32, 0, 16, PR_F32));
+        ks.push(kind(E_F64, 0, 8, PR_NONE));
+        ks.push(kind(E_I32, 0, 4, PR_I32));
+        ks.push(kind(E_U8, 0, 16, PR_BYTE));
+    } else if named(name, "reduce", wide) || named(name, "reduce_disp", wide) {
+        ks.push(rkind(E_F32, 0, 2 * L_F32));
+        ks.push(rkind(E_F64, 0, L_F32));
+        ks.push(rkind(E_F32, E_F32, 2 * L_F32));
+        ks.push(rkind(E_F64, E_F64, L_F32));
+    }
+    return ks;
+}
+
+fn moderate_f32(r: &mut Rng) -> f32 {
+    let m = (r.below(16777216) as~ f32) / 8388608.0;
+    let e = (r.below(21) as% i32) - 10;
+    let s: f32 = if r.below(2) == 0 then 1.0 else -1.0;
+    return s * m * pow2_f32(e);
+}
+
+fn moderate_f64(r: &mut Rng) -> f64 {
+    let m = (r.below(9007199254740992) as~ f64) / 4503599627370496.0;
+    let e = (r.below(41) as% i32) - 20;
+    let s: f64 = if r.below(2) == 0 then 1.0 else -1.0;
+    return s * m * pow2_f64(e);
+}
+
+fn pow2_f32(e: i32) -> f32 {
+    return mem.f32_from_bits(((e + 127) as% u32) << 23);
+}
+
+fn pow2_f64(e: i32) -> f64 {
+    return mem.f64_from_bits(((e + 1023) as% u64) << 52);
+}
+
+// `at0`: the array's index in the case, `at1`: the element's.
+fn f32_bits(r: &mut Rng, p: u32, param: u32, at0: usize, at1: usize) -> u32 {
+    if p == P_NEGZERO { return if at0 == 0 then 0x80000000 else 0x3f800000; }
+    if p == P_CANCEL {
+        let m = (r.below(16777216) as~ f32) / 8388608.0;
+        let s: f32 = if r.below(2) == 0 then 1.0 else -1.0;
+        let e = r.pick_i32(&CANCEL_EXP);
+        return mem.f32_bits(s * m * pow2_f32(e));
+    }
+    if p == P_HUGE {
+        if at0 == 0 && at1 % 8 == 0 { return r.pick_u32(&HUGE_F32); }
+        return r.pick_u32(&ONES_F32);
+    }
+    if p == P_NAN {
+        if r.below(8) == 0 { return r.pick_u32(&NANS_F32); }
+        return mem.f32_bits(moderate_f32(r));
+    }
+    if p == P_STEPS {
+        if at0 > 0 { return 0x3f800000; }
+        return if at1 < SUM_BLOCK then 0x45800000 else 0x39800000;
+    }
+    if p == P_FEW {
+        let few: [u32; 6] = [0x3f800000, 0xbf800000, 0x3f000000, 0, 0x80000000, param];
+        return r.pick_u32(&few);
+    }
+    if p == P_BITS { return r.next() as% u32; }
+    if p == P_EDGE && r.below(2) == 0 { return r.pick_u32(&F32_EDGES); }
+    if r.below(64) == 0 { return r.pick_u32(&F32_EDGES); }
+    return mem.f32_bits(moderate_f32(r));
+}
+
+fn f64_bits(r: &mut Rng, p: u32, param: u64, at0: usize, at1: usize) -> u64 {
+    if p == P_NEGZERO { return if at0 == 0 then 0x8000000000000000 else 0x3ff0000000000000; }
+    if p == P_CANCEL {
+        let m = (r.below(9007199254740992) as~ f64) / 4503599627370496.0;
+        let s: f64 = if r.below(2) == 0 then 1.0 else -1.0;
+        let e = r.pick_i32(&CANCEL_EXP);
+        return mem.f64_bits(s * m * pow2_f64(e));
+    }
+    if p == P_HUGE {
+        if at0 == 0 && at1 % 8 == 0 { return r.pick_u64(&HUGE_F64); }
+        return r.pick_u64(&ONES_F64);
+    }
+    if p == P_NAN {
+        if r.below(8) == 0 { return r.pick_u64(&NANS_F64); }
+        return mem.f64_bits(moderate_f64(r));
+    }
+    if p == P_STEPS {
+        if at0 > 0 { return 0x3ff0000000000000; }
+        return if at1 < SUM_BLOCK then 0x4280000000000000 else 0x3f30000000000000;
+    }
+    if p == P_FEW {
+        let few: [u64; 5] = [0x3ff0000000000000, 0xbff0000000000000, 0, 0x8000000000000000, param];
+        return r.pick_u64(&few);
+    }
+    if p == P_BITS { return r.next(); }
+    if p == P_EDGE && r.below(2) == 0 { return r.pick_u64(&F64_EDGES); }
+    if r.below(64) == 0 { return r.pick_u64(&F64_EDGES); }
+    return mem.f64_bits(moderate_f64(r));
+}
+
+fn i32_value(r: &mut Rng, p: u32, param: u32) -> i32 {
+    if p == P_FEW {
+        let few: [i32; 6] = [-2, -1, 0, 1, 2, param as% i32];
+        return r.pick_i32(&few);
+    }
+    if p == P_EDGE && r.below(2) == 0 { return r.pick_i32(&I32_EDGES); }
+    if p == P_BITS { return r.next() as% i32; }
+    return (r.below(2001) as% i32) - 1000;
+}
+
+fn u8_value(r: &mut Rng, p: u32, param: u32) -> u8 {
+    if p == P_FEW {
+        let b = param as% u8;
+        let few: [u8; 3] = [b, b ^ 1, 0];
+        return r.pick_u8(&few);
+    }
+    if p == P_EDGE && r.below(2) == 0 { return r.pick_u8(&U8_EDGES); }
+    if p == P_BITS { return r.next() as% u8; }
+    if r.below(16) == 0 { return param as% u8; }
+    return 97 + (r.below(26) as% u8);
+}
+
+// The UTF-8 bytes of scalar value `c` (not a surrogate, at most 0x10FFFF) into `out`.
+fn encode_utf8(c: u32, out: &mut vec.Vec<u8>) {
+    if c < 0x80 {
+        out.push(c as% u8);
+    } else if c < 0x800 {
+        out.push((0xc0 | (c >> 6)) as% u8);
+        out.push((0x80 | (c & 0x3f)) as% u8);
+    } else if c < 0x10000 {
+        out.push((0xe0 | (c >> 12)) as% u8);
+        out.push((0x80 | ((c >> 6) & 0x3f)) as% u8);
+        out.push((0x80 | (c & 0x3f)) as% u8);
+    } else {
+        out.push((0xf0 | (c >> 18)) as% u8);
+        out.push((0x80 | ((c >> 12) & 0x3f)) as% u8);
+        out.push((0x80 | ((c >> 6) & 0x3f)) as% u8);
+        out.push((0x80 | (c & 0x3f)) as% u8);
+    }
+}
+
+// UTF-8 of exactly `len` bytes: random scalar values of every encoded length, then (in about
+// half of the cases) one defect: a stray continuation byte, a cut sequence, an overlong form, a
+// surrogate, a value past U+10FFFF, or a byte that never occurs in UTF-8.
+fn utf8_bytes(r: &mut Rng, len: usize) -> vec.Vec<u8> {
+    let mut v = vec.Vec::<u8>.new();
+    while v.len() < len {
+        let room = len - v.len();
+        let k = r.below(4);
+        let mut c: u32 = 0;
+        if k == 0 {
+            c = r.below(0x80) as% u32;
+        } else if k == 1 {
+            c = 0x80 + (r.below(0x780) as% u32);
+        } else if k == 2 {
+            c = 0x800 + (r.below(0xf800) as% u32);
+        } else {
+            c = 0x10000 + (r.below(0x100000) as% u32);
+        }
+        if c >= 0xd800 && c < 0xe000 { c = 0xfffd; }
+        let mut enc = vec.Vec::<u8>.new();
+        encode_utf8(c, &mut enc);
+        if enc.len() <= room {
+            for i in 0..enc.len() { v.push(enc.as_slice()[i]); }
+        } else {
+            v.push(97 + (r.below(26) as% u8));
+        }
+    }
+    if len > 0 && r.below(2) == 0 {
+        let at = r.below(len as u64) as usize;
+        let which = r.below(7);
+        let mut bad = vec.Vec::<u8>.new();
+        if which == 0 {
+            bad.push(0x80);
+        } else if which == 1 {
+            bad.push(0xe2);
+            bad.push(0x82);
+        } else if which == 2 {
+            bad.push(0xc0);
+            bad.push(0x80);
+        } else if which == 3 {
+            bad.push(0xe0);
+            bad.push(0x80);
+            bad.push(0x80);
+        } else if which == 4 {
+            bad.push(0xed);
+            bad.push(0xa0);
+            bad.push(0x80);
+        } else if which == 5 {
+            bad.push(0xf4);
+            bad.push(0x90);
+            bad.push(0x80);
+            bad.push(0x80);
+        } else {
+            bad.push(0xff);
+        }
+        for k in 0..bad.len() {
+            if at + k < len { v.as_mut_slice()[at + k] = bad.as_slice()[k]; }
+        }
+    }
+    return v;
+}
+
+fn param_of(r: &mut Rng, p: u32) -> u32 {
+    if p == PR_BYTE {
+        if r.below(2) == 0 { return r.pick_u8(&U8_EDGES) as u32; }
+        return 97 + (r.below(26) as% u32);
+    }
+    if p == PR_F32 {
+        if r.below(4) == 0 { return r.pick_u32(&F32_EDGES); }
+        return mem.f32_bits(moderate_f32(r));
+    }
+    if p == PR_I32 { return i32_value(r, P_EDGE, 0) as% u32; }
+    return 0;
+}
+
+fn push_u32(out: &mut vec.Vec<u8>, x: u32) {
+    out.push((x & 0xff) as% u8);
+    out.push(((x >> 8) & 0xff) as% u8);
+    out.push(((x >> 16) & 0xff) as% u8);
+    out.push((x >> 24) as% u8);
+}
+
+fn push_u64(out: &mut vec.Vec<u8>, x: u64) {
+    push_u32(out, (x & 0xffffffff) as% u32);
+    push_u32(out, (x >> 32) as% u32);
+}
+
+fn push_array(r: &mut Rng, out: &mut vec.Vec<u8>, e: u32, p: u32, len: usize, prm: u32, idx: usize) {
+    if e == E_UTF8 {
+        let v = utf8_bytes(r, len);
+        for i in 0..v.len() { out.push(v.as_slice()[i]); }
+        return;
+    }
+    let prm64 = mem.f64_bits(mem.f32_from_bits(prm) as f64);
+    for i in 0..len {
+        if e == E_F32 {
+            push_u32(out, f32_bits(r, p, prm, idx, i));
+        } else if e == E_F64 {
+            push_u64(out, f64_bits(r, p, prm64, idx, i));
+        } else if e == E_I32 {
+            push_u32(out, i32_value(r, p, prm) as% u32);
+        } else {
+            out.push(u8_value(r, p, prm));
+        }
+    }
+}
+
+fn push_case(r: &mut Rng, out: &mut vec.Vec<u8>, kind_idx: usize, k: Kind, len: usize, mis: usize, pal: u32) {
+    let prm = param_of(r, k.param);
+    push_u32(out, kind_idx as% u32);
+    push_u32(out, len as% u32);
+    push_u32(out, mis as% u32);
+    push_u32(out, prm);
+    push_array(r, out, k.a0, pal, len, prm, 0);
+    if k.a1 != 0 { push_array(r, out, k.a1, pal, len, prm, 1); }
+}
+
+// A palette drawn the way the kind's cases do: the float reductions have eight, the rest four.
+fn draw_palette(r: &mut Rng, k: Kind) -> u32 {
+    return r.below(if k.reduce then 8 else 4) as% u32;
+}
+
+fn main() -> i32 {
+    if env.count() != 6 {
+        io.eprint("usage: gen KERNEL SEED FULL RANDOM OUT\n");
+        return 2;
+    }
+    let name = env.arg(1).unwrap();
+    let seed = num.parse_u64(env.arg(2).unwrap().as_str()).unwrap();
+    let full = num.parse_u64(env.arg(3).unwrap().as_str()).unwrap() == 1;
+    let random = num.parse_u64(env.arg(4).unwrap().as_str()).unwrap();
+    let path = env.arg(5).unwrap();
+    let ks = kinds_of(name.as_str());
+    if ks.len() == 0 {
+        io.eprint("gen: unknown kernel\n");
+        return 2;
+    }
+    let mut r = Rng.{ s: seed ^ name_seed(name.as_str()) };
+    let mut body = vec.Vec::<u8>.new();
+    let mut count: u32 = 0;
+    for ki in 0..ks.len() {
+        let k = ks.as_slice()[ki];
+        let slots = 64 / elem_size(k.a0);
+        for len in 0..=3 * k.lanes + 1 {
+            let m2 = (len * 5 + 1) % slots;
+            let nm: usize = if full then slots else if m2 == 0 then 1 else 2;
+            for j in 0..nm {
+                let mis: usize = if full then j else if j == 0 then 0 else m2;
+                let pal = draw_palette(&mut r, k);
+                push_case(&mut r, &mut body, ki, k, len, mis, pal);
+                count = count + 1;
+            }
+        }
+        for ri in 0..random {
+            let len = r.below((3 * k.lanes + 258) as u64) as usize;
+            let mis = r.below(slots as u64) as usize;
+            let pal = draw_palette(&mut r, k);
+            push_case(&mut r, &mut body, ki, k, len, mis, pal);
+            count = count + 1;
+        }
+        if k.reduce {
+            // Lengths at and past one block, from the palettes whose sums round: two blocks, the
+            // second of one element; four blocks, the last short; six blocks, a block count that
+            // is not a power of two.
+            let lens: [usize; 4] = [SUM_BLOCK, SUM_BLOCK + 1, 3 * SUM_BLOCK + 5, 5 * SUM_BLOCK + L_F32 + 3];
+            for li in 0usize..4 {
+                let mis = r.below(slots as u64) as usize;
+                push_case(&mut r, &mut body, ki, k, lens[li], mis, P_CANCEL);
+                push_case(&mut r, &mut body, ki, k, lens[li], mis, P_STEPS);
+                count = count + 2;
+            }
+        }
+    }
+    let mut out = vec.Vec::<u8>.new();
+    push_u32(&mut out, count);
+    for i in 0..body.len() { out.push(body.as_slice()[i]); }
+    match io.write_file(path.as_str(), out.as_slice()) {
+        Result.Ok(_) => { return 0; }
+        Result.Err(_) => {
+            io.eprint("gen: cannot write the cases\n");
+            return 1;
+        }
+    }
+}

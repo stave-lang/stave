@@ -1,0 +1,37 @@
+//~ CHECK-ONLY
+// A chunk loop needs a tail clause, except over an array whose length is a multiple of the
+// lane count: over a slice, or over an array of another length, none is E0601.
+fn over_slice(xs: &[u32]) -> u32 {
+    let mut s = 0u32;
+    for v: u32x4 in xs { s += v.reduce_add_wrap(); } //~ ERROR E0601
+    return s;
+}
+
+fn over_array_ref(xs: &[u32; 6]) -> u32 {
+    let mut s = 0u32;
+    for v: u32x4 in xs { s += v.reduce_add_wrap(); } //~ ERROR E0601
+    return s;
+}
+
+fn over_array_value() -> u32 {
+    let a: [u32; 6] = [1u32; 6];
+    let mut s = 0u32;
+    for v: u32x4 in &a { s += v.reduce_add_wrap(); } //~ ERROR E0601
+    return s;
+}
+
+fn multiple_of_lanes(xs: &[u32; 8]) -> u32 {
+    let mut s = 0u32;
+    for v: u32x4 in xs { s += v.reduce_add_wrap(); }
+    return s;
+}
+
+fn with_tail(xs: &[u32]) -> u32 {
+    let mut s = 0u32;
+    for v: u32x4 in xs { s += v.reduce_add_wrap(); } tail scalar (x) { s += x; }
+    return s;
+}
+
+fn main() -> i32 {
+    return 0;
+}

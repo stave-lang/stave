@@ -1,0 +1,161 @@
+//~ PARSE-ONLY
+// Dump golden (ast): every item, statement, pattern, type, and expression form of the grammar at
+// least once, and every binary operator level with each of its operators. The dump stops after
+// parsing, but the gate also checks the package: only what a form needs stays an error (the
+// allocator path, `kernel fn`, `static mut`, a `pub` trait-impl method, `vec<..>`, tail clauses
+// off a chunk loop).
+import std.io;
+import std.string as text;
+
+allocator std.alloc_arena;
+const LIMIT: usize = 16;
+static COUNT: u32 = 0;
+static mut HITS: u32 = 0;
+type Pair<T> = (T, T);
+
+struct Point { pub x: i32, pub y: i32 }
+view struct Window<T: view> { s: &[T], at: usize }
+enum Shape { Dot, Circle(f64), Rect { w: f64, h: f64, } }
+
+struct Foo<T> { v: T }
+struct Cell<T> { v: T }
+
+trait Area {
+    fn area(&self) -> f64;
+    fn same(&self, o: Self) -> bool;
+    unsafe("the caller passes a valid pointer") fn raw(&self, p: *const u8);
+}
+
+impl Area for Shape {
+    fn area(&self) -> f64 { return 0.0; }
+    fn same(&self, o: Self) -> bool { return true; }
+    pub unsafe("p is valid for reads") fn raw(&self, p: *const u8) { }
+}
+
+kernel fn scale(xs: &mut [f32], k: f32) { }
+
+fn sum_avx2(xs: &[u32]) -> u32 needs(avx2) { return 0; }
+fn sum_bmi(xs: &[u32]) -> u32 needs(avx2, bmi2) { return 0; }
+fn sum_scalar(xs: &[u32]) -> u32 { return 0; }
+
+dispatch fn sum(xs: &[u32]) -> u32 needs(avx2) {
+    avx2 + bmi2 => sum_bmi,
+    avx2 => sum_avx2,
+    _ => sum_scalar,
+}
+
+unsafe("the declarations match stdio.h") extern "C" {
+    fn puts(s: *const u8, ...) -> i32 without(lock);
+    fn getpid() -> i32;
+    fn variadic_only(...);
+    fn trailing(a: i32,);
+}
+
+extern "C" fn export(a: i32) -> i32 requires(a >= 0) ensures(result >= a) { return a; }
+
+test fn checks() { }
+
+rec fn fact(n: u64) -> u64 { return if n == 0 then 1 else n * fact(n - 1); }
+
+fn types<T: Area + view, const N: usize>(
+    a: [T; N],
+    b: [T],
+    c: [T align 16],
+    d: &mut T,
+    e: *const u8,
+    f: *mut u8,
+    g: (u8, u16),
+    h: (u8,),
+    i: (),
+    j: fn(u8) -> u8 needs(avx2) without(io),
+    k: Foo<[]>,
+    l: Foo<[3, 1, 2]>,
+    m: Foo<[u8; 4]>,
+    n: Foo<{ N + 1 }>,
+    o: Foo<4>,
+    p: vec<f32, 8>,
+) -> &T from d { return d; }
+
+fn patterns(s: Shape, t: (i32, i32), n: i32, p: Point) {
+    let _ = n;
+    let mut m = 1i32;
+    let (a, b,) = t;
+    let Point.{ x, y: py } = p;
+    match s {
+        Shape.Dot => { }
+        Shape.Circle(r,) => { }
+        Shape.Rect.{ w, h: _, } => { }
+    }
+    let r = match n {
+        -1 => 1i32,
+        0..=9 => 2,
+        -20..-10 => 3,
+        10 | 11 if n > 0 => 4,
+        mut k => 5,
+    };
+    let u = match t { (0..=3, _) => 1i32, (x, y) => 2 };
+}
+
+fn statements(xs: &mut [f32], n: usize, c: bool) -> Option<i32> {
+    let a: i32 = 1;
+    let x: i32;
+    let Option.Some(v) = Option.Some(1i32) else { return Option.None; };
+    if c { } else if !c { } else { }
+    while c { break; }
+    loop { continue; }
+    for i in 0..n { }
+    for i: usize in 0..=n { }
+    for mut e in xs { }
+    for v: f32x4 in xs { } tail masked (rest, mask) { }
+    for v: f32x4 in xs { } tail scalar (e) { }
+    for v: f32x4 in xs { } tail exact;
+    unsafe("single-threaded") { }
+    strict { }
+    emulate { }
+    scope { spawn { } }
+    { }
+    match n { 0 => { } _ => { } }
+    return Option.Some(1);
+}
+
+fn assignments(b: u32) {
+    let mut a: u32 = 0;
+    a = b; a += b; a -= b; a *= b; a /= b; a %= b;
+    a +%= b; a -%= b; a *%= b; a +|= b; a -|= b; a *|= b;
+    a &= b; a |= b; a ^= b; a <<= b; a >>= b; a <<%= b;
+}
+
+fn parse(a: u32) -> Option<u32> { return Option.Some(a); }
+fn make<T>() -> u32 { return 0; }
+
+fn tries(a: u32) -> Option<u32> {
+    let v = parse(a)?;
+    return Option.Some(v);
+}
+
+fn operators(a: u32, b: u32, p: bool, q: bool, f: fn(u32) -> u32, t: (u32, u32), s: &[u32], raw: *const u32, name: &str) {
+    let n: i32 = 1;
+    let _ = p || q;
+    let _ = p && q;
+    let _ = a == b; let _ = a != b; let _ = a < b; let _ = a <= b; let _ = a > b; let _ = a >= b;
+    let _ = a | b;
+    let _ = a ^ b;
+    let _ = a & b;
+    let _ = a << b; let _ = a >> b; let _ = a <<% b;
+    let _ = a + b; let _ = a - b; let _ = a +% b; let _ = a -% b; let _ = a +| b; let _ = a -| b;
+    let _ = a * b; let _ = a / b; let _ = a % b; let _ = a *% b; let _ = a *| b;
+    let _ = a as u64; let _ = a as% u8; let _ = a as| u8; let _ = a as? u8; let _ = a as~ f32;
+    let _ = -n; let _ = !p; let _ = ~a; let _ = *s; let _ = &a; let mut m = a; let _ = &mut m;
+    let _ = unsafe("the pointer is valid") *raw;
+    let _ = t.0; let _ = s.len(); let _ = f(a); let _ = s[0]; let _ = s[1..];
+    let _ = parse(a); let _ = make::<u32>(); let _ = Point.{ x: 1i32, y: 2i32, }; let _ = Cell::<u32>.{ v: 1u32 };
+    let _ = (a); let _ = (a,); let _ = (a, b); let _ = [a, b,]; let _ = [a; 4]; let _: [u32; 0] = [];
+    let _ = fn(x: u32) -> u32 { return x; };
+    let _ = if p then a else b;
+    let _ = 1u32; let _ = 1.5f64; let _ = "s"; let _ = f"{n} {name}"; let _ = 'c'; let _ = true; let _ = false;
+    let _ = a + b * 2 - (a & b);
+}
+
+view struct Slot { s: &[u8] }
+
+fn stores(out: &mut Slot from copy src, src: &Slot) { }

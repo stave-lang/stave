@@ -1,0 +1,38 @@
+//~ CHECK-ONLY
+// Unary `*` on a value that is no reference or raw pointer is E0206; a type with a method that
+// takes `&self` alone and returns a reference gets the read form of the fix (case
+// `deref-read`), one with a `&mut self` method alone the write form (case `deref-write`).
+struct Reader { v: u64 }
+
+impl Reader {
+    pub fn peek(&self) -> &u64 from self {
+        return &self.v;
+    }
+}
+
+struct Writer { v: u64 }
+
+impl Writer {
+    pub fn edit(&mut self) -> &mut u64 from self {
+        return &mut self.v;
+    }
+}
+
+fn read(r: Reader) -> u64 {
+    return *r; //~ ERROR E0206
+}
+
+fn write(w: Writer) {
+    let x = *w; //~ ERROR E0206
+}
+
+fn fixed(r: Reader, w: Writer) -> u64 {
+    let mut m = w;
+    let e = m.edit();
+    *e = 1;
+    return *r.peek();
+}
+
+fn main() -> i32 {
+    return 0;
+}

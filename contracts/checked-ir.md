@@ -4,7 +4,7 @@ The checked IR is the SSA IR as built by lowering: after type check, borrow chec
 monomorphization. Values carry Stave types (canonical type ids). The back ends lay out the
 checked IR themselves; no other IR lies between it and machine code. Both compilers print it as
 one text and read that text back: its syntax is [ir-text.ebnf](ir-text.ebnf) (the only place
-for syntax), its meaning is this file (the only place for semantics). The stage1 gate compares
+for syntax), its meaning is this file (the only place for semantics). The gates compare
 the printed bytes (stage-gates `lir`, `ir`, `opt`). A dump is printed only for a build with no
 error diagnostics; with errors, its file is not written.
 
@@ -13,7 +13,7 @@ error diagnostics; with errors, its file is not written.
 | Level | The module after | Dump |
 |---|---|---|
 | `lowered` | lowering and the IR verifier, before the removal of proven checks ("Bounds checks"), which reads this canonical module | `lir` |
-| `checked` | the removal of the checks that have a witness, which keeps the module canonical, then the IR verifier: the input of the interpreter and of both back ends | `ir` |
+| `checked` | the removal of the checks that have a witness, which keeps the module canonical, then the IR verifier: the input of the back ends | `ir` |
 | `opt` | the release passes ([opt-passes.md](opt-passes.md)), which keep the module canonical, then the IR verifier on their output; release builds only | `opt` |
 
 Each level is printed from the canonical module of that point ("Canonical module"), so ids of
@@ -242,8 +242,8 @@ except `d<D>`.
   address of a string constant's bytes or of another static, plus an addend of at most that
   target's size. A `&str` in a static initializer is such a word (to the literal's bytes) then
   the length. The image holds the resolved addresses (a static binary: link-time constants, no
-  dynamic relocation); the interpreter writes them before the program starts. A load of such a
-  word is a pointer to read-only program data, like a string operand.
+  dynamic relocation). A load of such a word is a pointer to read-only program data, like a
+  string operand.
 - `%<v>` and `b<N>`: per fn, dense in print order ("Order").
 - `intrinsic.copy_bytes () %dst %src %n` (contracts/intrinsics.md "Untyped copy"): operands
   `*mut u8`, `*const u8`, `usize`, no result. A copy of `n` bytes with their initialization,
@@ -260,7 +260,7 @@ distinct constant, numbered by first use in print order, the module's intrinsic 
 each, sorted by bytes, and the type table holding exactly the P and S sets of that point ("Ids"),
 renumbered (types that removed checks or the release passes left unreached are dropped; types
 the release passes add are ranked like the others), with the decls its `adt` keys and `cell`
-name. The interpreter and the back ends get this module. Then `read(print(m))`
+name. The back ends get this module. Then `read(print(m))`
 equals `m`, and `print(read(t))` equals `t` for every printed `t`.
 
 - Two constants are the same constant when they have the same kind (`int`, `f16`, `bf16`, `f32`,
@@ -277,8 +277,7 @@ equals `m`, and `print(read(t))` equals `t` for every printed `t`.
   `intrinsic.<name>` ops it reads, so a loaded module is canonical in both. The table holds the
   names the bodies use, not the names only removed code used.
 
-The text leaves out what no consumer of a lowered module reads: the borrow side table (only the
-interpreter's tracked lowering has it, which is never printed), the witnesses of removed checks,
+The text leaves out what no consumer of a lowered module reads: the witnesses of removed checks
 and the proofs inside summaries (only their rows are printed). Two modules are equal when what
 their text carries is equal: every section row by row, and of each fn's summary its `claim`
 rows (a `pre` row with its `checked` mark), so a summary without rows equals none. The parts the
@@ -382,8 +381,8 @@ What loading proves depends on the level:
   establish its memory safety.
 - `opt`: well-formedness only. The text is trusted as the output of the release passes; its
   `claim` rows are carried, not read.
-- A claim does nothing else: no step and no later pass (`ir opt`'s release passes, `ir build`,
-  `ir run`) reads a claim to remove a check, retarget a call, or change code; the removal of
+- A claim does nothing else: no step and no later pass (`ir opt`'s release passes, `ir build`)
+  reads a claim to remove a check, retarget a call, or change code; the removal of
   proven checks runs only at level `lowered`.
 
 Building from `checked` or `opt` text is therefore a developer path, not a safety boundary.
@@ -552,10 +551,6 @@ inside an `UnsafeCell`.
 - The fact about an immutable `static` (borrow-model.md O5) needs a `static` line that says
   its decl is not `static mut`; the line does not say so today. Every target places a `static`
   whose type holds an `UnsafeCell` in writable memory: safe code writes it through `&`.
-- With rows, the tracking interpreter can run a loaded `checked` or `opt` text without the
-  side table of borrow-model.md: its tags then come from the rows at each entry, from `slot`,
-  and from the allocator calls. That is what shows that the output of a pass still has an
-  execution without a violation (opt-passes.md "Memory passes").
 
 ## TypeKey text (canonical type-key printer)
 
@@ -723,7 +718,7 @@ the **Slots** rule still holds.
   memory model, not on an earlier event, see soundness.md "Removed checks"). The
   same facts decide the contract checks (above). The pass runs in every build and never looks at
   the build mode: a function keeps the same checks in debug and release, and the checked IR (the
-  `ir` dump, the interpreter's input) is its result. Each removed check has a witness, the proof
+  `ir` dump) is its result. Each removed check has a witness, the proof
   as inequalities that each name their place in the IR and that, times their multipliers, add
   up to the goal (stave-ir `witness`; mostly chains, every multiplier 1); an
   independent checker validates every witness, and every refutation of a contract check, before
@@ -760,7 +755,7 @@ the **Slots** rule still holds.
   back (`vec.store`, in a masked tail `vec.store_masked`) wherever the block is left.
 - **`Range<T>`** values are the tuple `(T, T)` (`type` lines show `tuple t<T> t<T>`).
 - **Fn values**: a fn item bound to an SSA local stays the constant `@<inst>`, so a call through it
-  is `call.ind @<inst> args..` (the rebinding emits nothing). The stage0 verifier accepts an
+  is `call.ind @<inst> args..` (the rebinding emits nothing). The verifier accepts an
   `@<inst>` callee.
 - **Exhaustive match**: a `match` whose arms test a discriminant (enum variant, int, `bool`,
   `char`) lowers its arm tests to one `switch` on the discriminant (`enum.tag` for an enum): a

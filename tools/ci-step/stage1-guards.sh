@@ -3,7 +3,9 @@
 # repository. Sections (default: all; `stage1-guards.sh SECTION...` runs the named ones):
 #   borrowcheck  tests/borrowcheck/*.stv and std/*.stv are accepted by `check` (exit 0); every
 #                tests/borrowcheck/holes/*.stv is rejected (exit 1, an error code on stderr); every
-#                file's first line is a `//~ BORROWCHECK` header.
+#                file's first line is a `// model:` header: the outcome contracts/borrow-model.md
+#                gives for running the program (`ok`, `<class> <line> <col>` of its first
+#                violation, `exit <n>`, `gap`). No tool runs the model: the header is a record.
 #   langmd       The ```stave blocks of LANG.md are, in order, the bodies of
 #                tests/conformance/langmd/block_N.stv under the header tests/conformance/langmd/
 #                manifest.toml implies, with no file for a missing block and no placeholder
@@ -182,7 +184,7 @@ sec_borrowcheck() {
   while IFS= read -r f; do
     n=$((n + 1))
     name="${f#"$ROOT"/}"
-    head -n 1 "$f" | grep -Eq '^//~ BORROWCHECK (ok|gap|exit [0-9]+|[a-z0-9_-]+ [0-9]+ [0-9]+)$' || bad "$name: no \`//~ BORROWCHECK\` header on line 1"
+    head -n 1 "$f" | grep -Eq '^// model: (ok|gap|exit [0-9]+|[a-z0-9_-]+ [0-9]+ [0-9]+)$' || bad "$name: no \`// model:\` header on line 1"
     s1_at "$n"
     case "$f" in
       "$ROOT"/tests/borrowcheck/holes/*)

@@ -151,6 +151,16 @@ test fn saturating_add_and_mul_zero_edges() {
     debug.assert(test_kit.has(msg.as_slice(), "mismatched types"), "BAD_LEN i64 length mismatch without turning positive");
 }
 
+test fn float_literal_exponent_needs_a_digit_at_once() {
+    debug.assert(consteval.float_lit_suffix(mem.str_bytes("1.5e5")).len() == 0, "an exponent is not a suffix");
+    debug.assert(consteval.float_lit_suffix(mem.str_bytes("1e+5_0f32")).len() == 3, "sign, digits and separator, then f32");
+    debug.assert(consteval.float_lit_suffix(mem.str_bytes("1.5e_5")).len() == 3, "a separator after e is no exponent: e_5 is the tail");
+    debug.assert(consteval.float_lit_suffix(mem.str_bytes("1.5E_5")).len() == 3, "the same for E");
+    debug.assert(consteval.float_lit_suffix(mem.str_bytes("2.0e_f32")).len() == 5, "e_f32 is the tail");
+    debug.assert(consteval.float_lit_suffix(mem.str_bytes("1e+_5")).len() == 4, "a separator after the sign is no exponent");
+    debug.assert(consteval.float_lit_suffix(mem.str_bytes("1.5e")).len() == 1, "a bare e is the tail");
+}
+
 test fn float_bounds_and_int_float_consteval() {
     debug.assert(consteval.float_fits(mem.str_bytes("3.3895313892515355e38"), 3), "bf16 max fits");
     debug.assert(consteval.float_fits(mem.str_bytes("3.39e38"), 3), "below RNE cutoff fits bf16");

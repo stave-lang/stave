@@ -149,7 +149,7 @@ lowered: `ld_global_nc_{b32,b64,b128}(p: usize)`, `atom_{min,max}_gpu_{s32,s64}`
   outside `gpu.fast_*`, one `.entry` and no `.func` per kernel module, `.nc` only for `gpu.In` reads), and `ptxas` (CUDA toolkit) on every golden as a validator
   only. No build step runs `ptxas`.
 - A run test computes its expected result on the CPU in Stave, in the same program: scalar loops,
-  and for collectives and sums the fixed orders above. No interpreter executes grids.
+  and for collectives and sums the fixed orders above.
 - Test-only helpers may be C (an early PTX loader, a driver fault shim, `nvcc` baselines). They
   live in `tests/gpu/support/`, are built on the test host only, and are never shipped or linked
   into a Stave program. GPU tests and helpers add no Rust.

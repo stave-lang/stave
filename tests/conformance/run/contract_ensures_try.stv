@@ -1,0 +1,27 @@
+//~ EXIT 101
+//~ STDOUT contract_ensures_try.stdout
+//~ STDERR-CONTAINS "panic: Contract at contract_ensures_try.stv:16:20 in main.run (thread 0)\nensures(result.is_ok())\n"
+// `ensures` is checked at each `?` error return as it is at a `return`: a false clause panics
+// `Contract` located at the `?`, with `result` bound to the error value being returned.
+import std.io;
+
+fn step(x: u32) -> Result<u32, u32> {
+    if x > 5 {
+        return Result.Err(x);
+    }
+    return Result.Ok(x);
+}
+
+fn run(x: u32) -> Result<u32, u32> ensures(result.is_ok()) {
+    let v = step(x)?;
+    return Result.Ok(v + 1);
+}
+
+fn main() -> i32 {
+    let a = run(1);
+    let ok = a.is_ok();
+    io.print(f"{ok}\n");
+    let b = run(9);
+    io.print("not reached\n");
+    return 0;
+}

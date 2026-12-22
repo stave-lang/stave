@@ -1702,3 +1702,27 @@ test fn embed_bytes_typeck_and_static_slice_diagnostics() {
     debug.assert(n413 >= 11 && n201 >= 5, "non-static borrows/drop/fn/calls in aggregates keep E0413 and arity/turbofish/type/bare-value emit E0201");
     cleanup_embed_tc_tmp(tmp.as_str());
 }
+
+// A file one byte over the limit of `embed_bytes` is E1004 case `too-large` naming its size, in a
+// const and in a fn body; one at the limit embeds.
+test fn embed_bytes_over_the_limit() {
+    let tmp = test_kit.scratch_dir("embed-large");
+    let big_path = f"{tmp}/big.bin";
+    let edge_path = f"{tmp}/edge.bin";
+    let limit: usize = 67108864;
+    let mut buf = vec.Vec::<u8>.with_capacity(limit + 1);
+    let zeros = [0u8; 4096];
+    for _ in 0..limit / 4096 { buf.extend_from_slice(&zeros); }
+    debug.assert(io.write_file(edge_path.as_str(), buf.as_slice()).is_ok(), "write edge.bin");
+    buf.push(0);
+    debug.assert(io.write_file(big_path.as_str(), buf.as_slice()).is_ok(), "write big.bin");
+    let dir = tmp.as_bytes();
+    let (d, ty) = check_embed_tc(dir, "const BIG: &[u8] = embed_bytes(\"big.bin\");\nconst EDGE: &[u8] = embed_bytes(\"edge.bin\");\nfn f() -> usize {\n    let b = embed_bytes(\"big.bin\");\n    return b.len();\n}\nfn main() {}\n");
+    let m = test_kit.messages(&d);
+    debug.assert(decided(ty.as_slice()), "an embed over the limit avoids UNK types");
+    debug.assert(test_kit.count(m.as_slice(), "is 67108865 bytes, more than 67,108,864\n") == 2, "the const and the body each name the size");
+    debug.assert(d.len() == 2 && d.code.as_slice().eq(&[1004u16, 1004u16]), "nothing else, and the file at the limit embeds");
+    let _ = io.remove_file(big_path.as_str());
+    let _ = io.remove_file(edge_path.as_str());
+    let _ = io.remove_dir(tmp.as_str());
+}

@@ -56,7 +56,7 @@ composition of functions.]
 string, static, `main`, and `cell` lines and the stack section. Only bodies change, and with them
 the type table and decls that `canon` derives from the bodies.
 
-**P3.** With `--passes=base` (and in stage0) the pipeline is `canon(B(M))`.
+**P3.** With `--passes=base` the pipeline is `canon(B(M))`.
 
 **P4.** After each phase, and always on the output, the module satisfies the IR verifier and the
 invariants of section 7. A violation is a compiler bug. `stave ir opt` checks it on the module it
@@ -74,7 +74,7 @@ phase module and the output may hold one.
 
 ## 2. Constants
 
-**K1.** The table `crates/stave-ir/tables/opt.toml`, and one column of `known.toml`:
+**K1.** The table `contracts/tables/opt.toml`, and one column of `known.toml`:
 
 | Name | Table key | Value | Meaning |
 |---|---|---|---|
@@ -84,7 +84,7 @@ phase module and the output may hold one.
 | `W_CALL` | `limits.call_saved` | 3 | the weight an inlined call removes |
 | `SLOT_CALLEE` | `limits.slot_callee` | 64 | largest closed slot bytes `SB` of an inlined callee |
 | `SLOT_CALLER` | `limits.slot_caller` | 1024 | most slot bytes one caller gains in a round |
-| `ROUNDS` | `limits.rounds` | 1 | rounds of rule P1 (`stage1 ir opt --limit NAME=N` overrides a limit for one run) |
+| `ROUNDS` | `limits.rounds` | 1 | rounds of rule P1 (`stave ir opt --limit NAME=N` overrides a limit for one run) |
 | `IF_ARM` | `limits.if_arm` | 3 | the most weight of moved instructions of an arm that accumulates (C3b) |
 | `IF_PLAIN` | `limits.if_plain` | 0 | the most weight of moved instructions of an arm that does not (C3b) |
 | `IF_SELECT` | `limits.if_select` | 1 | the most plain selects of one if-conversion (C3b) |
@@ -104,7 +104,7 @@ below `T`, and `T = 0` inlines nothing in a loop either.
 root and the constant `addr.field` steps up to it, at most `DEPTH - 1` = 7 of them; an address
 with more has no reload.
 
-A limit override `NAME=N` (`stage1 ir opt --limit`, a golden's `limits` file) names a key of
+A limit override `NAME=N` (`stave ir opt --limit`, a golden's `limits` file) names a key of
 `[limits]` other than `if_arm`, `if_plain`, `if_select`, and `cheap`, which only the table sets (`threshold`,
 `loop_scale`, `cap`, `call_saved`, `slot_callee`, `slot_caller`, `rounds`) and gives a decimal integer `N` without sign. The ranges: `threshold`, `cap`,
 `slot_callee`, `slot_caller` `N >= 0`; `call_saved` `0 <= N <= w(call)` (K3); `loop_scale`,
@@ -122,7 +122,7 @@ covers every op name with that prefix that no other row names; of two `*` rows w
 an op name has, the longer covers it. Every op has exactly one row.
 
 **K3.** The table satisfies `W_CALL <= w(call)` and `w(br) = w(ret)`. `tools/gen-tables` refuses
-a table that does not, and `stage1 ir opt --limit` refuses an override that does not. The first
+a table that does not, and `stave ir opt --limit` refuses an override that does not. The first
 keeps every `S` non-negative (D1); the second keeps `S` exact (D1), since X turns each copied
 `ret` into a `br`.
 
@@ -345,7 +345,7 @@ type, `bool`, or `char`; `bits` is R's width, 64 for `int s|u size` on every cur
   gives it a type); the verifier admits one only in -2^63 ..= 2^64 - 1, and for `cast` only one
   that R holds.
 
-This is checked-ir.md "Ops" applied to constants; stave-ir `arith` computes the same.
+This is checked-ir.md "Ops" applied to constants; `compiler/ir/src/arith.stv` computes the same.
 
 *Floats.* An instruction whose op's `fold` is `num` also folds when its operands are `f32` or
 `f64` constants (by their IEEE bits) as below, and every use of its result reads the result
@@ -480,8 +480,7 @@ params keep their order. [F: a least fixpoint over sets of values.]
 ## 6. Base passes `B`
 
 The base passes run on every body, in this order, on a canonical module (P1) read in its input
-numbering. stage0 implements them in stave-opt (`optimize`); the base gate (section 9) holds the
-two implementations to each other.
+numbering. `compiler/opt` implements them (`base.stv`); the `--passes=base` goldens (section 9) pin them.
 
 **B1. Slice lengths.** The *parts* are the instructions `%v = slice.len t s` whose operand is a
 value `s`. Parts with equal `(s, t)` form a group. A group *moves* when it has two or more parts,
@@ -564,7 +563,7 @@ would trap.
 
 ## 8. The `inline` dump
 
-`stage1 ir opt --dump=inline` prints the decision tables instead of the module text, per round:
+`stave ir opt --dump=inline` prints the decision tables instead of the module text, per round:
 a line `round <r>` (`r` from 1), then per fn with a body, by instance id, its line and then one
 line per site row of the fn in `(b, k)` order:
 
@@ -596,27 +595,30 @@ caller's own level. Each line ends with one `\n`; nothing else is printed.
   when equal to `output.ir`), `output.ir`; and `limits` when it has one. A case run with
   `--passes=base` holds a file `passes` with the one line `base`, and only `input.ir` and
   `output.ir` besides it.
-- **Base**: on every `release` cell of the stage1 IR corpus, `stage1 ir opt --passes=base` equals
-  `stave ir opt` on the same `checked` text, both in the same form (gate or emit).
-- **Verifiers**: stage1's verifier after every phase (`--verify-phases`) and stage0's
-  (`stave ir check`) on every full `opt` output, and on the module after `C*` of every `release`
-  `checked` text of the stage1 IR corpus under the table's limits and under `rounds=3
-  threshold=100 cap=20000`: no fault. A fault put into one phase module of a round before the
-  last is reported for that phase (exit 3).
-- **Behaviour**: `stave ir run` with `STAVE_INTERP_CHECK=1` on the `checked` text and on its full
-  `opt` text: equal stdout, stderr, and exit status, no memory error; the conformance run suite on
-  binaries built by `stave ir emit --release`, `stage1 ir opt`, `stave ir build`, for each target
-  a program names: its expected stdout, and the exit status and stderr of the plain release
-  build.
-- **Determinism**: the same output under one thread and under all threads; `opt(fmt(t)) =
-  opt(t)` and `fmt(opt(t)) = opt(t)`; the same for the `inline` dump.
-- **Folding**: every `fold` op on every int type against the stave-ir interpreter, exhaustive on
-  8 bits, boundary and random values wider, traps included.
-- **Mutants** (at acceptance and on every change of the optimizer, not in every `check`): a fixed
-  list of seeded faults in the optimizer (a swapped argument in `σ`, a dropped slot move, a
-  missing `K` param, an off-by-one block place, a skipped tie-break, a wrong prefix cut, a fold
-  with the wrong signedness, ...), each built and run through the goldens, the verifiers, and the
-  behaviour gate: every mutant is killed.
+- **Base**: a golden case with a `passes` file runs `--passes=base`, and its output is
+  `output.ir` (`stage1-ir-gate`).
+- **Verifiers**: the verifier after every phase (`--verify-phases`) on every golden case without a
+  `passes` file (those with one run `--passes=base` and are compared to `output.ir` only), and on
+  the module after `C*` and on the full `opt` output of every `release` `checked` text of the IR
+  corpus, under the table's limits and under `rounds=3 threshold=100 cap=20000`: no fault
+  (`stage1-ir-gate`). A fault put into one phase module of a round before the last is reported
+  for that phase (exit 3; unit tests of `compiler/src/test_ir_cmd.stv`).
+- **Behaviour**: the conformance run suite on binaries built by `stave ir emit --release`,
+  `stave ir opt`, `stave ir build`, for each target a program names that the gate can run: its
+  expected stdout, and the exit status and stderr of the plain release build (`stage1-opt-gate`).
+  Only the x86-64 baseline and `-v2` / `-v3` targets run: `aarch64-linux`, `-v4`, and SVE targets
+  are skipped.
+- **Determinism**: `opt(fmt(t)) = opt(t)` and `fmt(opt(t)) = opt(t)`; the same for the `inline`
+  dump (the golden runs on `input.ir` and on its `ir fmt` text, and the round trip of the printed
+  texts: `stage1-ir-gate`).
+- **Folding**: every `fold` op on every int type against a reference evaluator, exhaustive on 8
+  bits, boundary and seeded values wider, traps included
+  (`every_int_op_matches_the_reference` in `compiler/ir/src/test_arith.stv`).
+- **Mutants**: a fixed list of seeded faults in the optimizer (a swapped argument in `σ`, a
+  dropped slot move, a missing `K` param, an off-by-one block place, a skipped tie-break, a wrong
+  prefix cut, a fold with the wrong signedness, ...), each built and run through the goldens, the
+  verifiers, and the behaviour gate: every mutant is killed. Not built: no such list exists
+  (`stage1-irmut` mutates IR texts for the reader and the verifier, not the optimizer).
 
 ## 10. Worked examples
 
@@ -1951,12 +1953,10 @@ A summary speaks of the param's own word, not of the words stored where it point
 that may hold a member of a root has none, and a call given its address is an escape.
 
 **A7. Gates.** A memory pass has, besides the gates of section 9:
-- **Premise**: the Behaviour gate runs the `checked` text under the borrow-tracking mode, once
-  that mode has the rules borrow-model.md "Not enforced yet" lists, and a case counts only when
-  that run has no violation: a memory pass is right for executions without undefined behaviour
-  only. The same mode on the `opt` text shows that later passes still have their premise; it
-  cannot show that this pass is right, since a load forwarded wrongly breaks no protection.
-  Equal stdout, stderr, and exit status of the two runs is what does.
+- **Premise**: a memory pass is right for executions without undefined behaviour only, and no
+  tool checks a program against borrow-model.md, so each Behaviour case is free of it by
+  construction. Equal stdout, stderr, and exit status of the programs built with and without the
+  pass is what shows that this pass is right.
 - **Aliasing corpus**: the Behaviour gate's cases include programs that alias on purpose, each
   with a legal twin: two words of one `&mut` tag given to one call; a `&mut` and a raw pointer
   to the same bytes; a param to memory that is not allocated, ended, or not writable; a pointer
@@ -1966,13 +1966,13 @@ that may hold a member of a root has none, and a call given its address is an es
   `static` holding a `Mutex` or an atomic written during a call; a write under a `&` param
   inside and outside `UnsafeCell`; a write past the range of a `&` through a pointer made
   from it; a pointer kept by a callee and used after it returned. The
-  twin with undefined behaviour must be reported by the premise run; the legal twin must give
-  equal output at both levels.
+  twin with undefined behaviour is outside the premise and is not compared; the legal twin must
+  give equal output at both levels.
 - **Mutants**: per memory pass a fixed list of seeded faults, each killed: one per row D1 to
   D10 of the analysis it uses (a row dropped, an escape not recorded, a slot read as holding
   nothing), a missing in-bounds proof, a `prot` row read off a type, a store moved across a
   trap, a load added without O3.
-- **Rows**: both compilers print equal `prot` rows for every case of the stage1 IR corpus.
+- **Rows**: the `prot` rows of every case of the IR corpus are a golden.
 
 **A8. Order.** The first memory pass uses O1 and O3 on `r` params alone: the fact the removal
 of checks already rests on. A pass that uses O2 (a `w` param: stores, bytes kept in a register,

@@ -1,8 +1,8 @@
 # Differential tests of SIMD kernels
 
-Hand-written vector kernels checked against element-by-element scalar references, in the IR
-interpreter and in native builds of every CPU target. Run by `cargo test -p stave-driver --test
-differential` (part of `cargo test --workspace`); Linux, x86-64 host for the native legs.
+Hand-written vector kernels checked against element-by-element scalar references, in native
+builds for x86_64-linux and x86_64-linux-v3. Run by `tools/ci-step/run.sh differential kernels`
+(the `kernels` section of `tools/ci-step/stage1-differential.sh`); Linux, x86-64 host.
 
 ## Files
 
@@ -11,20 +11,20 @@ differential` (part of `cargo test --workspace`); Linux, x86-64 host for the nat
   order (see the file's head comment). `main` reads the cases and prints, per case, the vector
   results, ` =`, then the reference results.
 - `kernels/<k>_v3.stv`: the same kernels with 256-bit vectors, x86_64-linux-v3 only. They call
-  the references of `<k>.stv`, which the harness adds to the package as module `base`.
+  the references of `<k>.stv`, which the script adds to the package as module `base`.
 - `kernels/<k>_disp.stv`: `dispatch fn`s with four arms: `needs(v4)` (512-bit kernels),
   `needs(avx2)` (256-bit kernels), `needs(sve)` (the 128-bit kernels again: the AArch64 backend
   emits the same code under `needs(sve)`, so these arms only give an AArch64 binary a pick at run
-  time) and `_` (the 128-bit kernels of `base`); built for every target. Only kernels whose
-  results do not depend on the vector width qualify (`bytesearch_disp`, the integer sums of
-  `sum_disp`, and `reduce_disp`, whose float sums fix the logical lane count; the float sums
-  of `sum` use the vector's lane count), so every arm must print the same. See "Dispatch runs".
+  time) and `_` (the 128-bit kernels of `base`). Only kernels whose results do not depend on the
+  vector width qualify (`bytesearch_disp`, the integer sums of `sum_disp`, and `reduce_disp`,
+  whose float sums fix the logical lane count; the float sums of `sum` use the vector's lane
+  count), so every arm must print the same. See "Dispatch runs".
 - `diff.stv`: module `diff` of every kernel package: reads `cases.bin`, places each input array
   a given number of elements past a 64-byte boundary with guard elements around it, and prints
   result tokens (`u` / `i` integers, `f` / `d` float bits, `h` array hashes; with any
   command-line argument, arrays element by element).
-- `gen.rs`: the case generator (SplitMix64).
-- `harness.rs`: the test (`[[test]] differential` of `crates/stave-driver`).
+- `gen.stv`: the case generator (SplitMix64): `gen KERNEL SEED FULL RANDOM OUT`. It holds the
+  case kinds of every kernel.
 
 | kernel | what | vector ops it exercises |
 |---|---|---|
@@ -42,6 +42,7 @@ differential` (part of `cargo test --workspace`); Linux, x86-64 host for the nat
 | matmul4 | 4x4 matrix times 4-element points | `permute` broadcasts, `join` (v3), `select` |
 | utf8 | UTF-8 validation (Keiser–Lemire), code points | `lookup`, `>>`, `-|`, `reduce_or` |
 | mulhi | high halves of products on every int lane type (the i32 inputs bitcast), every pair of 8-bit values | `mul_hi`, scalar `mul_hi` and `mul_wide` as references |
+| divconst | division of i32 vectors by constants | `div_const` |
 | combinators | the `std.slice` methods on f32 / f64 / i32 / u8 (no `_v3` file: std picks its loops; these slices are mostly shorter than the 512 B to 1 KiB where its 256-bit loops start, which `tests/conformance/simd/combinators_wide.stv` covers) | `sum min max find find_byte find_any_byte count any all eq fill copy_from` |
 | stream_copy | copies f32 / f64 / i32 / u8 into a misaligned destination | `store_stream` (vector and scalar), `write_stream`, `fence_stream`, prefetches past the end |
 
@@ -56,48 +57,58 @@ misalignment. Each case draws its values from one palette: a few distinct values
 2^-20 to 2^21, ±MAX at every eighth element among ±1 (overflow and inf + -inf depend on the lane
 count), and moderate values with NaNs; their kinds also list lengths at and past one block of
 4096, each from the cancelling palette and from a step palette (2^12 in the first block, 2^-12
-after it) whose block sums round differently in any other block order. `harness.rs` checks
-that their cases tell the rule from L/2 and 2L lanes, the sequential sum, `+0.0` lane starts,
-the one-level rule, half and twice the block, and block sums added left to right, and NaN-ness
-between lane counts.
-`STAVE_DIFF_SEED` (default `0x5eed`) seeds the generator; `STAVE_DIFF_KERNELS=sum,dot` runs
-only those programs.
+after it) whose block sums round differently in any other block order.
+`STAVE_DIFF_SEED` (default 24301, 0x5eed) seeds the generator; `STAVE_DIFF_KERNELS=sum,dot` runs
+only those programs; `STAVE_DIFF_MODES` lists the build modes (default `debug release`).
 
 ## Checks
 
-For every leg (the interpreter, then native debug and release builds for x86_64-linux,
-x86_64-linux-v3 and aarch64-linux; the `_v3` programs for x86_64-linux-v3 only):
+For every leg (native debug and release builds for x86_64-linux and x86_64-linux-v3; the `_v3`
+programs for x86_64-linux-v3 only):
 
 - the program exits 0 with one line per case and nothing on stderr;
 - on every line the vector tokens equal the reference tokens: two NaNs of one float type are
   equal whatever their sign and payload (unspecified, LANG.md §3), every other token compares
   bit for bit (`-0.0` is not `0.0`), and an `h` hash replaces each NaN by one canonical NaN first;
-- every native line equals the interpreter's;
-- for `utf8`, `bytesearch`, `sum_disp` and the `reduce` kernels, the reference tokens equal
-  what the harness computes in Rust;
-- in `reduce_disp` runs on x86-64, std's `sum` / `dot` dispatch fns pick the run's arm too
+- every leg's lines equal those of the first leg;
+- in `reduce_disp` runs, std's `sum` / `dot` dispatch fns pick the run's arm too
   (`std.slice.<f>_v4`, `_v3`, or `_`);
-- outputs keep their guard elements (a flag token).
+- outputs keep their guard elements (a flag token);
+- the reference tokens of `utf8`, `bytesearch`, `sum_disp` and `reduce` kernels equal those
+  `tools/ci-step/guards/differential-check.pl oracle` computes from `cases.bin` (UTF-8 validity,
+  first / last / count of a byte, wrapping sums, and for `reduce` the two-level rule of LANG.md
+  in perl's doubles, rounded to f32 where needed). With the default seed the `reduce` cases also
+  tell the rule from its variants: half or twice the lanes, sequential, lanes from `+0.0`, one
+  level, half or twice the block, block sums left to right, and NaN-ness under other lane counts.
 
-A failing line is shown with the case's head and inputs, and with the program rerun on that case
-alone with element-by-element output. aarch64 runs under `qemu-aarch64`; a leg that cannot run
-here is reported and skipped. A build that stops with "not implemented yet" fails the leg. Legs
-that are known to fail go in `KNOWN` in `harness.rs`, with the reason; they are reported, not
-failed, and an entry that starts passing fails the test until it is removed.
+A leg the host cannot run (x86_64-linux-v3 without AVX2) is a note, or a failure when
+`STAVE_REQUIRE_LEGS` lists `v3` (`v4`: no AVX-512 CPU and no `STAVE_SDE`; `nehalem`: no
+qemu-x86_64). The result line names the legs this host ran. There are no AArch64 legs: stage1
+builds no aarch64-linux program.
 
-Default run: about 8,450 cases over the 28 programs, 206 legs, about 88,000 checked lines, about
-3 min on an 8-core x86-64 host with Intel SDE (most of it the `reduce` cases past one block,
-element by element in the interpreter and under SDE). `STAVE_DIFF_FULL=1 STAVE_DIFF_RANDOM=256` checks
-several hundred thousand lines in several minutes.
+Default run: about 8,450 cases over the 28 programs, 195 runs, a few seconds on a 16-thread host.
 
 ## Dispatch runs
 
 A `_disp` kernel's binary for a target runs several times, with `STAVE_DISPATCH_TRACE=1`: every
 trace line of its dispatch fns must name the arm the run's CPU allows, and the output must equal
-the interpreter's (the `_` arms) and the references. The same x86_64-linux binary runs natively
-(the widest arm of the host CPU), natively with `STAVE_CPU=-avx2` (`_`), on the v4 leg (natively
-on an AVX-512 CPU or under Intel SDE: `v4`), there with `STAVE_CPU` removing the five AVX-512
-names or only `avx512cd` (`avx2`), and under `qemu-x86_64 -cpu Nehalem` (`_`; skipped without
-qemu-x86_64). The x86_64-linux-v3 binary picks `avx2` natively and `v4` on the v4 leg. The
-aarch64-linux binary (the x86-64 arms are left out of it) picks `sve` under
-`qemu-aarch64 -cpu max` and `_` there with `STAVE_CPU=-sve` and under `-cpu cortex-a76`.
+the first leg's. The x86_64-linux binary runs natively (the widest arm of the host CPU),
+natively with `STAVE_CPU=-avx2` (`_`), on an AVX-512 host with `STAVE_CPU` removing the five
+AVX-512 names or only `avx512cd` (`avx2`; without AVX-512 the same under Intel SDE when `STAVE_SDE`
+names its `sde64`, which also runs the v4 arm), and under `qemu-x86_64 -cpu Nehalem` (`_`; skipped
+without qemu-x86_64, or a failure when `STAVE_REQUIRE_LEGS` lists `nehalem`). The x86_64-linux-v3
+binary picks `avx2` natively and `v4` on an AVX-512 host.
+
+## Other sections of the script
+
+- `dispatch`: `tests/conformance/dispatch/run_vector_arms.stv`, `run_generic_needs.stv`,
+  `run_default_arm_baseline.stv` and `run_foreign_fn_value.stv` under `qemu-x86_64 -cpu Nehalem`
+  (the first three also name their arms with an argument: `_` arms only), and the first two
+  natively (the host's arms) and for x86_64-linux-v3 (every line the 256-bit arm, `dot` the
+  `avx2, fma` one, and no dispatch of the program left to run time).
+- `cpu`: `STAVE_CPU` and `STAVE_DISPATCH_TRACE` on a dispatch program (the mask, its errors,
+  the trace), and `UnsupportedCpu` for `-v3` and `-v4` builds under Nehalem (`-v4` on a host CPU
+  without AVX-512 when there is no qemu-x86_64).
+- `simd`: the programs of `tests/conformance/simd` of the default target that have a `.stdout`
+  and are CHECK-ONLY (with `.exit`, `.stderr` files) or `//~ STDOUT` tests, built and run for
+  x86_64-linux (natively and under Nehalem) and x86_64-linux-v3.

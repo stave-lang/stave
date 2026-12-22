@@ -1,0 +1,73 @@
+//~ STDOUT scope_exit_joins.stdout
+// The spawns of a `scope` are joined wherever the scope is left: `break`, `continue`, and `?`
+// as well as `return`. The spawned work is slow and stores a mark, which is visible as soon as
+// the scope is left.
+import std.atomic;
+import std.io;
+import std.thread;
+
+static MARK: atomic.U64 = atomic.U64.new(0);
+
+fn work(v: u64) {
+    let mut i: u64 = 0;
+    while i < 300000 {
+        let _ = MARK.fetch_add(0);
+        i = i + 1;
+    }
+    MARK.store(v);
+}
+
+fn by_break() -> u64 {
+    MARK.store(0);
+    loop {
+        scope {
+            spawn { work(5); }
+            break;
+        }
+    }
+    return MARK.load();
+}
+
+fn by_continue() -> u64 {
+    MARK.store(0);
+    let mut n: u32 = 0;
+    while n < 1 {
+        n = n + 1;
+        scope {
+            spawn { work(6); }
+            continue;
+        }
+    }
+    return MARK.load();
+}
+
+fn by_try_option(x: Option<u64>) -> Option<u64> {
+    scope {
+        spawn { work(7); }
+        let v = x?;
+    }
+    return Option.Some(1);
+}
+
+fn by_try_result(x: Result<u64, u8>) -> Result<u64, u8> {
+    scope {
+        spawn { work(8); }
+        let v = x?;
+    }
+    return Result.Ok(1);
+}
+
+fn main() -> i32 {
+    let a = by_break();
+    let b = by_continue();
+    MARK.store(0);
+    let o = by_try_option(Option.None);
+    let c = MARK.load();
+    MARK.store(0);
+    let r = by_try_result(Result.Err(3u8));
+    let d = MARK.load();
+    let on = o.is_none();
+    let re = r.is_err();
+    io.print(f"{a} {b} {c} {d} {on} {re}\n");
+    return 0;
+}

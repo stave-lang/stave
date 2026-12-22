@@ -171,6 +171,22 @@ test fn bad_utf8_stdout() {
     debug.assert(false, "not UTF-8");
 }
 EOF
+pkg shards bin ""
+cat >"$OUT/pkg/shards/src/main.stv" <<'EOF'
+import std.debug;
+
+fn main() -> i32 {
+    return 0;
+}
+
+test fn t0() { debug.assert(true, "t0"); }
+test fn t1() { debug.assert(true, "t1"); }
+test fn t2() { debug.assert(true, "t2"); }
+test fn t3() { debug.assert(true, "t3"); }
+test fn t4() { debug.assert(true, "t4"); }
+test fn t5() { debug.assert(true, "t5"); }
+test fn t6() { debug.assert(true, "t6"); }
+EOF
 pkg withdep bin '
 [dependencies]
 dep = { path = "dep" }
@@ -323,6 +339,68 @@ if ! grep -q '^ok        test main.uses_dep$' "$OUT/cmp/test-dep/out1"; then
   echo "stage1-run-test-gate: test-dep ran no test fn of the root"
   fail=1
 fi
+# `--shard K/N` runs the selected test fns at selection indexes i with i mod N = K - 1 and counts
+# those; the package's conformance case runs in every shard; the shards together run every test
+# fn once. Shards of a corpus directory are a usage error.
+same test-shard-1-of-3 "$P" test shards --shard 1/3 -j 1
+same test-shard-2-of-3 "$P" test shards --shard 2/3 -j 1
+same test-shard-3-of-3 "$P" test shards --shard 3/3 -j 1
+same test-shard-1-of-1 "$P" test shards --shard 1/1 -j 1
+same test-shard-corpus "$ROOT" test tests/conformance/driver --shard 1/2
+same test-shard-zero "$P" test shards --shard 0/3
+same test-shard-past "$P" test shards --shard 4/3
+same test-shard-input "$P" test shards --shard 1/2 --input 0
+for k in 1 2 3; do
+  for f in "$OUT/cmp/test-shard-$k-of-3/out1" "$OUT/cmp/test-shard-1-of-1/out1"; do
+    if [ "$(grep -c '^ok        shards$' "$f")" != 1 ] || [ "$(grep -c '^conformance: ' "$f")" != 1 ]; then
+      echo "stage1-run-test-gate: test-shard-$k-of-3: the conformance case did not run once in $f"
+      fail=1
+    fi
+  done
+done
+cat "$OUT"/cmp/test-shard-[123]-of-3/out1 | grep '^ok        test main\.' | sort >"$OUT/shards.union"
+grep '^ok        test main\.' "$OUT/cmp/test-shard-1-of-1/out1" | sort >"$OUT/shards.all"
+if [ "$(wc -l <"$OUT/shards.all")" != 7 ] || ! cmp -s "$OUT/shards.union" "$OUT/shards.all"; then
+  echo "stage1-run-test-gate: the three shards do not run the seven test fns once each"
+  fail=1
+fi
+# shard k holds the lines of the unsharded run at positions i with i mod 3 = k - 1 (counted from 0)
+for k in 1 2 3; do
+  grep '^ok        test main\.' "$OUT/cmp/test-shard-1-of-1/out1" | awk -v k="$k" 'NR % 3 == k % 3' >"$OUT/shard.want"
+  grep '^ok        test main\.' "$OUT/cmp/test-shard-$k-of-3/out1" >"$OUT/shard.have"
+  if ! cmp -s "$OUT/shard.want" "$OUT/shard.have"; then
+    echo "stage1-run-test-gate: test-shard-$k-of-3: not the selection indexes i with i mod 3 = $((k - 1))"
+    fail=1
+  fi
+done
+for want in "1 3" "2 2" "3 2"; do
+  k="${want% *}"
+  cnt="${want#* }"
+  if ! grep -q "^test fns: $cnt passed, 0 failed, 0 not run\$" "$OUT/cmp/test-shard-$k-of-3/out1"; then
+    echo "stage1-run-test-gate: test-shard-$k-of-3: its summary does not count $cnt test fns"
+    fail=1
+  fi
+done
+# STAVE_TEST_TIMES=1 adds one stderr line per selected test fn, in selection order, and nothing
+# else changes; without it there is none
+export STAVE_TEST_TIMES=1
+pair test-times "$P" test shards -j 1
+unset STAVE_TEST_TIMES
+pair test-no-times "$P" test shards -j 1
+if [ "$(grep -c '^stave: test fns: main\.t[0-6]: [0-9][0-9]* ms$' "$OUT/cmp/test-times/err1")" != 7 ] || [ "$(wc -l <"$OUT/cmp/test-times/err1")" != 7 ]; then
+  echo "stage1-run-test-gate: test-times: stderr is not one time line per test fn"
+  fail=1
+fi
+sed -n 's/^stave: test fns: \(main\.t[0-6]\): .*/\1/p' "$OUT/cmp/test-times/err1" >"$OUT/times.order"
+grep '^ok        test main\.' "$OUT/cmp/test-no-times/out1" | sed 's/^ok        test //' >"$OUT/times.report"
+if ! cmp -s "$OUT/times.order" "$OUT/times.report" || ! cmp -s "$OUT/cmp/test-times/out1" "$OUT/cmp/test-no-times/out1"; then
+  echo "stage1-run-test-gate: test-times: the lines are not in the report's order, or stdout changed"
+  fail=1
+fi
+if [ -s "$OUT/cmp/test-no-times/err1" ]; then
+  echo "stage1-run-test-gate: test-no-times: stderr is not empty"
+  fail=1
+fi
 # fd 0 closed in the parent: the memory file and pipes must not take the child's standard fds
 CLOSED_STDIN=1 same test-closed-stdin "$P" test outcomes --filter main.passes --exact
 # a test child's stdin is a read-only /dev/null: reading ends at once, writing fails
@@ -382,6 +460,50 @@ for name in bounds_ok arena atomic_ops assign_target_roots bounds_empty arena_fu
   same "run-$name-release" "$R" run "$name.stv" --release
 done
 same run-args "$R" run bounds_ok.stv one "two words" -- --three
+# A target that is not x86-64 is refused at `codegen` (exit 2), in both output forms.
+same run-target-a64 "$R" run bounds_ok.stv --target aarch64-linux
+same run-target-a64-json "$R" run bounds_ok.stv --target aarch64-linux --diagnostics json
+# A target this CPU cannot run is E1001 (exit 1) before anything is built, on stderr in both
+# forms. `x86_64-linux-v4` needs AVX-512; STAVE_CPU takes it from the CPU's features, so the
+# target is unrunnable on every host.
+export STAVE_CPU=-avx512f
+pair run-target-v4 "$R" run bounds_ok.stv --target x86_64-linux-v4
+rc_human="$r1"
+pair run-target-v4-json "$R" run bounds_ok.stv --target x86_64-linux-v4 --diagnostics json
+unset STAVE_CPU
+if [ "$r1" != 1 ] || [ -s "$OUT/cmp/run-target-v4-json/out1" ] || ! grep -q '^{"kind":"diagnostic","code":"E1001","severity":"error","message":"target `x86_64-linux-v4` cannot run on this host' "$OUT/cmp/run-target-v4-json/err1"; then
+  echo "stage1-run-test-gate: run-target-v4-json: not E1001 on stderr with exit 1"
+  fail=1
+fi
+if [ "$rc_human" != 1 ] || [ -s "$OUT/cmp/run-target-v4/out1" ] || ! grep -q '^error\[E1001\]: target `x86_64-linux-v4` cannot run on this host' "$OUT/cmp/run-target-v4/err1"; then
+  echo "stage1-run-test-gate: run-target-v4: not E1001 on stderr with exit 1"
+  fail=1
+fi
+# `build -o OUT` writes mode 0755 whatever the umask (replacing an existing file, too), and
+# leaves no temporary file beside it
+mkdir -p "$OUT/umask"
+for m in 077 0; do
+  rm -f "$OUT/umask/out"
+  (umask "$m"; cd "$OUT/umask" && PATH=/bin:/usr/bin timeout "$LIMIT" "$S1" build "$R/bounds_ok.stv" -o out >/dev/null 2>&1) || {
+    echo "stage1-run-test-gate: build under umask $m failed"
+    fail=1
+  }
+  if [ "$(stat -c %a "$OUT/umask/out")" != 755 ] || [ "$(ls "$OUT/umask")" != out ]; then
+    echo "stage1-run-test-gate: build -o under umask $m: mode $(stat -c %a "$OUT/umask/out"), files: $(ls "$OUT/umask" | tr '\n' ' ')"
+    fail=1
+  fi
+done
+if [ -f "$OUT/umask/out" ]; then
+  chmod 600 "$OUT/umask/out"
+  (umask 077; cd "$OUT/umask" && PATH=/bin:/usr/bin timeout "$LIMIT" "$S1" build "$R/bounds_ok.stv" -o out >/dev/null 2>&1) || fail=1
+  if [ "$(stat -c %a "$OUT/umask/out")" != 755 ] || [ "$(ls "$OUT/umask")" != out ]; then
+    echo "stage1-run-test-gate: build -o over a file of mode 600 left mode $(stat -c %a "$OUT/umask/out"), files: $(ls "$OUT/umask" | tr '\n' ' ')"
+    fail=1
+  fi
+else
+  echo "stage1-run-test-gate: build -o under umask 0 wrote no file"
+  fail=1
+fi
 
 # A directory of conformance tests: the runner's own fixtures (without their AArch64 targets,
 # for which stage1 builds no code: its `needs codegen` verdict where stage0 has E1001) and tests

@@ -1,0 +1,25 @@
+//~ PARSE-ONLY
+// Item shapes the grammar leaves out: a kernel with a result, a dispatch with no `_` arm, a trait
+// fn with a body, items inside an impl other than fns, a const with no type, an alias with no
+// target, prefixes on the wrong item, a fn with no body outside a trait, and import-block and
+// export fns of the wrong shape. One broken item per line.
+kernel fn k_result() -> u32 { return 1; } //~ ERROR E0004
+dispatch fn d_no_default(x: u32) -> u32 { avx2 => f_avx2, } //~ ERROR E0004
+trait TraitBody { fn f(&self) { } } //~ ERROR E0004
+struct Holder { }
+impl Holder { const X: u32 = 1; } //~ ERROR E0004
+impl Holder { type T = u32; } //~ ERROR E0004
+const NO_TYPE = 1; //~ ERROR E0004
+type NoTarget; //~ ERROR E0004
+allocator ; //~ ERROR E0004
+pub test fn pub_test() { } //~ ERROR E0004
+pub pub fn pub_twice() { } //~ ERROR E0004
+view fn view_fn() { } //~ ERROR E0004
+unsafe("x") struct UnsafeStruct { } //~ ERROR E0004
+fn no_body(); //~ ERROR E0004
+impl Foo for { } //~ ERROR E0004
+fn ret_missing() -> { } //~ ERROR E0004
+unsafe("x") extern "C" { fn with_body() { } } //~ ERROR E0004
+unsafe("x") extern "C" { fn variadic_first(..., a: i32); } //~ ERROR E0004
+unsafe("x") extern "C" { fn variadic_twice(a: i32, ..., ...); } //~ ERROR E0004
+extern "C" fn export_variadic(a: i32, ...) -> i32 { return a; } //~ ERROR E0004

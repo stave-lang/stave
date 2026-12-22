@@ -1,0 +1,21 @@
+//~ CHECK-ONLY
+// An operator copies its operands: where the operand type names generic params, it is Copy only
+// under the bounds of its `impl Copy`, so a use without them is E0422 case `operand-args`, as
+// the impl of the operator without those bounds is E0422 itself.
+struct W<T> { pub v: T }
+
+impl<T: Copy> Copy for W<T> {}
+
+impl<T> Sub for W<T> { //~ ERROR E0422
+    fn sub(self, rhs: Self) -> Self {
+        return rhs;
+    }
+}
+
+fn unbounded<T>(a: W<T>, b: W<T>) -> W<T> {
+    return a - b; //~ ERROR E0422
+}
+
+fn main() -> i32 {
+    return 0;
+}

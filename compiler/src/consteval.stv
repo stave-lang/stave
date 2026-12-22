@@ -1647,11 +1647,13 @@ pub fn float_lit_suffix(b: &[u8]) -> &[u8] from b {
         let save = i;
         i = i + 1;
         if i < b.len() && (b[i] == 43 || b[i] == 45) { i = i + 1; }
-        let ds = i;
-        while i < b.len() && ((b[i] >= 48 && b[i] <= 57) || b[i] == 95) {
-            i = i + 1;
+        if i < b.len() && b[i] >= 48 && b[i] <= 57 {
+            while i < b.len() && ((b[i] >= 48 && b[i] <= 57) || b[i] == 95) {
+                i = i + 1;
+            }
+        } else {
+            i = save;
         }
-        if ds == i { i = save; }
     }
     return &b[i..b.len()];
 }

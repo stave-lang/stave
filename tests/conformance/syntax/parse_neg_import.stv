@@ -1,0 +1,15 @@
+//~ PARSE-ONLY
+// Import = "import" Ident ("." Ident)* ("as" Ident)? ";". Each broken import reports its own first
+// syntax error, at the token that cannot continue it.
+import ; //~ ERROR E0004
+import a.; //~ ERROR E0004
+import a as; //~ ERROR E0004
+import a b; //~ ERROR E0004
+import a..b; //~ ERROR E0004
+import a as b as c; //~ ERROR E0004
+import self; //~ ERROR E0004
+import a.self; //~ ERROR E0004
+import pub; //~ ERROR E0004
+import a.b as fn; //~ ERROR E0004
+import a
+import b; //~ ERROR E0004

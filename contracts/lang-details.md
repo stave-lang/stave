@@ -679,7 +679,7 @@ fault during the same thread's panic report ends it with exit 101 (contracts/int
 - Behind a `&`, a cast chain on `p` whose first step targets `*const T` and that has no
   `*mut` step anywhere in the chain reads `p`: the pointer carries the `&` tag of the read
   (M7). A `*const T` stored first and cast to `*mut T` later is accepted by the checker; a
-  write through the pointer made from it is reported by borrow tracking (M7).
+  write through the pointer made from it is undefined behaviour (M7).
 - A cast chain whose first step does not target a raw pointer (`p as &mut T as *const T`)
   evaluates `p` by value (moving `p`, or E0504 behind `&`).
 

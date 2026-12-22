@@ -1,6 +1,6 @@
 # Contract: diagnostic code registry (v0.8)
 
-This is the human-readable table of codes for `crates/stave-diag`, `stave explain`, and
+This is the human-readable table of codes for the registry (`contracts/diagnostics.toml`), `stave explain`, and
 every `//~ ERROR` / `//~ WARNING` expectation in the conformance suite
 ([conformance-annotations.md](conformance-annotations.md)). It holds E00xx–E10xx and E13xx–E15xx; the
 E11xx rows (GPU kernels) live in [gpu-diagnostics.md](gpu-diagnostics.md) and the E12xx rows
@@ -145,7 +145,7 @@ that error arose (a field whose reported error took the layout of a type the con
 | E0703 | vector in the signature of a fn, fn type, or closure whose `needs` (plus the target baseline) do not cover its width (`extern "C"` signatures: E0804) |
 | E0704 | callee needs features neither the caller nor the target baseline has. Case `inherited`: a generic instance needs them for a type argument (a vector it holds by value), and a non-generic fn calls it, drops it, or makes a fn value of it. Case `drops`: the same, where the instance only drops a vector through a container. Case `value`: the callee is a fn value whose type has `needs(..)` |
 | E0705 | dispatch arm signature differs from the dispatch signature, or the arm target is not a fn with a body. Case `dispatch`: the target is a `dispatch fn`. Case `known`: the target is a fn the compiler knows by path, whose calls it checks by that path. Case `no-body`: the target is a fn without a body (an extern import, a trait method). Case `unsafe`: the target is an `unsafe` fn and the dispatch is not, or the reverse (a call of an `unsafe` dispatch states the obligation of the arm it runs). Case `from`: the target has the dispatch's params, return, and `unsafe`, but other `from` clauses |
-| E0706 | dispatch without a final `_` arm (the grammar requires it: a syntax error comes first), or a `_` target needing extra features |
+| E0706 | a `_` target needing features beyond the dispatch's and the target baseline. A dispatch without a final `_` arm is a syntax error (E0004), never this code |
 | E0707 | fn value coercion would drop features not proven where it happens (by the `needs` of the enclosing fn or the target baseline) |
 | E0708 | unknown feature name, or a feature not owned by any arch (`cuda` is owned by x86-64, AArch64, and `gpu-sm86`) |
 | E0709 | an entry point (`main`, a `test fn`, an `extern` export, an allocator fn, a runtime entry fn: code that runs with no typed call site, on any CPU of the target) or a trait method declares `needs`. Case `test`: a `test fn` |

@@ -26,15 +26,15 @@
 // `join` / `scope_spawn` / `scope_join`.
 //
 // If a thread cannot be created (no memory for the mapping, the guard pages cannot be
-// protected, clone failing: EAGAIN) the program panics with "cannot create thread". Exception:
-// the IR interpreter has one thread and makes clone fail with ENOSYS, and its image has no stack
-// table (`config.has_stack_table`; a native image always has one, so a native ENOSYS is the
-// failure above); there `start` keeps the record with the fn value queued (`queued` = 1) and the
-// fn value runs on the joining thread when `join` gets the handle (`scope_join`, std.thread's
-// `join` and `par_for`), oldest spawn first. So the body waits for nothing the joiner holds at the join,
-// which the join rule (E1406) checks. It runs as a task of its own there too: its error trace
-// starts empty and the caller's is restored after it (runtime.errtrace). A handle never joined
-// never runs its fn value on such a target: `start`'s obligation joins every handle, and a panic
+// protected, clone failing: EAGAIN) the program panics with "cannot create thread". Exception: an
+// image with no stack table (`config.has_stack_table`; every built image has one, so a built
+// image's ENOSYS is the failure above) whose clone fails with ENOSYS runs on one thread: there
+// `start` keeps the record with the fn value queued (`queued` = 1) and the fn value runs on the
+// joining thread when `join` gets the handle (`scope_join`, std.thread's `join` and `par_for`),
+// oldest spawn first. So the body waits for nothing the joiner holds at the join, which the join
+// rule (E1406) checks. It runs as a task of its own there too: its error trace starts empty and
+// the caller's is restored after it (runtime.errtrace). A handle never joined never runs its fn
+// value on such a target: `start`'s obligation joins every handle, and a panic
 // ends the process before it.
 
 import runtime.alloc;
@@ -150,8 +150,8 @@ fn alloc_record(f: fn(), reserve: usize, min_stack: usize) -> *mut Thread {
     return th;
 }
 
-// Starts f on a new thread (or queues it when the target creates none, the IR interpreter),
-// returning its handle for `join`.
+// Starts f on a new thread (or queues it in an image that cannot create threads: no stack table,
+// clone ENOSYS), returning its handle for `join`.
 pub unsafe("f and everything it captures stay valid until join(handle) returns")
 fn start(f: fn()) -> usize {
     if unsafe("link_dynamic has no precondition") link_dynamic() != 0 {
@@ -176,7 +176,7 @@ fn start(f: fn()) -> usize {
                 unsafe("the thread was not created: nothing else uses the mapping") { release_record(th); }
                 cannot_create();
             }
-            // the IR interpreter (one thread, no stack table): f runs at the join
+            // no stack table and no clone: f runs at the join
             unsafe("th is the record above; no thread uses it") { (*th).queued = 1; }
         }
         return th as usize;

@@ -1,0 +1,71 @@
+//~ STDOUT lit_radix.stdout
+// Integer and float literal forms: `0x 0b 0o` prefixes (lowercase only), `_` anywhere after the
+// prefix or the first digit, leading zeros, suffixes, exponents in either case, and a decimal
+// integer with a float suffix. A hex number takes every hex digit, so `0x1f32` is a number with
+// no suffix.
+import std.io;
+
+fn flag(c: bool) -> u32 {
+    return if c then 1 else 0;
+}
+
+fn main() -> i32 {
+    let bin: u32 = 0b101;
+    let oct: u32 = 0o17;
+    let hex: u32 = 0xA_f;
+    io.print(f"{bin} {oct} {hex}\n");
+
+    let bin_sep: u32 = 0b1_0;
+    let oct_sep: u32 = 0o1_7;
+    let hex_lead: u32 = 0x_1F;
+    io.print(f"{bin_sep} {oct_sep} {hex_lead}\n");
+
+    let bin_u8 = 0b1111_1111u8;
+    let oct_u64 = 0o777u64;
+    let hex_u8 = 0x_FFu8;
+    io.print(f"{bin_u8} {oct_u64} {hex_u8}\n");
+
+    let hex_max = 0xFFFF_FFFF_FFFF_FFFFu64;
+    let hex_min = -0x8000_0000_0000_0000i64;
+    let bin_min: i8 = -0b1000_0000;
+    io.print(f"{hex_max} {hex_min} {bin_min}\n");
+
+    let hex_f32: u32 = 0x1f32;
+    let hex_bf16: u32 = 0xbf16;
+    let hex_e: u32 = 0x1e5;
+    io.print(f"{hex_f32} {hex_bf16} {hex_e}\n");
+
+    let lead: u32 = 007;
+    let twice: u32 = 1__0;
+    let under_suffix: u8 = 1_u8;
+    let grouped: u16 = 1_000u16;
+    io.print(f"{lead} {twice} {under_suffix} {grouped}\n");
+
+    let trailing: u32 = 1_;
+    let bin_lead: u32 = 0b_1;
+    let oct_lead: u32 = 0o_7;
+    io.print(f"{trailing} {bin_lead} {oct_lead}\n");
+
+    let f_upper: f64 = 1E5;
+    let f_plus: f64 = 1e+5;
+    let f_minus: f64 = 1e-2;
+    let f_sep: f64 = 1_0.5_0;
+    let f_exp_sep: f64 = 1e1_0;
+    let f_single: f32 = 1E5f32;
+    let f_suffix = 2e+3f64;
+    let f_int_suffix: f32 = 3f32;
+    let f_half: f64 = 1.5e-3;
+    let a1 = flag(f_upper == 100000.0);
+    let a2 = flag(f_plus == 100000.0);
+    let a3 = flag(f_minus == 0.01);
+    let b1 = flag(f_sep == 10.5);
+    let b2 = flag(f_exp_sep == 10000000000.0);
+    let b3 = flag(f_single == 100000.0);
+    let c1 = flag(f_suffix == 2000.0);
+    let c2 = flag(f_int_suffix == 3.0);
+    let c3 = flag(f_half == 0.0015);
+    io.print(f"{a1} {a2} {a3}\n");
+    io.print(f"{b1} {b2} {b3}\n");
+    io.print(f"{c1} {c2} {c3}\n");
+    return 0;
+}

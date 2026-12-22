@@ -42,7 +42,7 @@ one value (`Field` nodes, checked-ir.md "Bounds checks"). It holds because nothi
 bytes while the call runs: safe code cannot (a `&mut` to them would conflict with the live `&`,
 E0501; a private field such as `Soa.len` is written only by `&mut self` methods), and such a write
 by unsafe code is undefined behaviour (LANG.md §3, the protected `&` param; borrow-model.md M21,
-M23: the tracking interpreter reports it as `write-under-shared`). This is fact O1 of
+M23). This is fact O1 of
 borrow-model.md "What a pass may assume", which is per byte: T may hold an `UnsafeCell` in
 another field. So the claim holds for every
 execution without undefined behaviour; one with it has no meaning to keep.
@@ -699,9 +699,7 @@ outside the claim. **What would break it.** An acquisition the edges miss (a fn-
 misses: the call is checked against the wrong callee). A guard held where the scan does not look,
 behind a reference: a guard a callee stores through a `&mut` param and keeps is no held lock at the
 callee's own later calls (its caller's slot is counted at the call only because the slot's type
-holds a guard). A target that runs spawned bodies on one thread (the IR interpreter) runs each
-at its join, where the join rule compared what it takes with the locks held; one run earlier
-(at the `spawn`) would wait where no rule looks. A rank changed by a pointer cast (unsafe code).
+holds a guard). A rank changed by a pointer cast (unsafe code).
 
 ## `Once`: `get_or_init` is never re-entered from its own `f`
 
@@ -748,8 +746,8 @@ return type are those of the call's fn type: a call through a value made at anot
 No bound for a node that calls C code, for one with a fn-value call
 but no such edge (or any fn-value call while some function made into a value has no node at all;
 the call in `runtime.thread.run_queued` is
-left out: it runs a queued spawn body at the join only in an image without a stack table, the IR
-interpreter; natively a failed thread creation panics, so no spawn body runs on the joiner's
+left out: it runs a queued spawn body at the join only in an image without a stack table, and
+every built image has one; a failed thread creation panics, so no spawn body runs on the joiner's
 stack), or for one on or above a cycle. The panic report entries (`runtime.panic.trap` and the
 other `-> never` report fns) run on the thread's alternate signal stack: their entry moves the
 stack pointer there before it touches the stack (contracts/intrinsics.md "Alternate stack"), so

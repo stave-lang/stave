@@ -1,0 +1,17 @@
+//~ CHECK-ONLY
+// A non-Copy part taken by value outside a pattern is E0504; when the owner has a private field
+// of another module, no pattern can take it apart (its fields cannot all be named here), so the
+// fix is `mem.replace` (case `part-replace`) where an owner of the same module gets a pattern.
+import inner;
+
+fn eat(d: inner.D) {}
+
+fn take_part(h: inner.Held) {
+    eat(h.d); //~ ERROR E0504
+}
+
+fn main() -> i32 {
+    let h = inner.mk();
+    take_part(h);
+    return 0;
+}

@@ -1,7 +1,6 @@
-# Stave release optimizer rewrite rules (v0.1, PLANNED). Not read by any tool yet. Once the
-# optimizer lands, `tools/rulegen` compiles this file into the stage0 optimizer (Rust,
-# crates/stave-opt) and the stage1 optimizer (Stave, stage1/src/opt), like ll1gen and diaggen, so
-# both compilers apply the same rules by construction.
+# Stave release optimizer rewrite rules (v0.1, PLANNED). Not read by any tool yet. A generator,
+# `tools/rulegen`, is meant to compile this file into the optimizer (Stave, compiler/opt), like
+# ll1gen and diaggen, so that the rules apply by construction.
 #
 # Format: one rule per line, `lhs => rhs`; `#` starts a comment. Terms are s-expressions over
 # checked-IR op names (contracts/checked-ir.md); lower-case names other than op names are pattern
@@ -26,9 +25,9 @@
 #   - on a 64-bit int type its two sides can give words with different tags, for some values and
 #     some tagging of its variables (each untagged or tagged, any two with one tag or with two;
 #     the tag of a result by M20).
-# Each rule is tested against the IR interpreter oracle: exhaustively on 8-bit types, randomly on
-# wider ones. Rule order is the file order (determinism). The oracle compares values and sees no
-# tag: the last two rejections are planned and nothing checks them yet. A tag depends on the
+# Each rule is to be tested by evaluating both sides: exhaustively on 8-bit types, randomly on
+# wider ones. Rule order is the file order (determinism). The evaluation compares values and sees
+# no tag: the last two rejections are planned and nothing checks them yet. A tag depends on the
 # address (M20), so the check is by enumeration like the value check: small words, every place
 # of an allocation among them, every tagging. The four rules below keep the tag (a no-op keeps
 # it, `x - x` is in no allocation, `mul` and `shl` give one word). No rule can change what is

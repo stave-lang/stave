@@ -1,0 +1,22 @@
+//~ CHECK-ONLY
+// E0201 fix forms that name the payload of a `Result` (case `unwrap-result`) and a mutable
+// borrow (case `borrow-mut`), where an `Option` payload and a shared borrow name their own.
+fn unwrap(x: Result<u32, u8>) -> u32 {
+    return x; //~ ERROR E0201
+}
+
+fn take_mut(xs: &mut [u32]) -> usize {
+    return xs.len();
+}
+
+fn take_one(x: &mut u32) {
+    *x = 1;
+}
+
+fn main() -> i32 {
+    let mut a: [u32; 2] = [1u32; 2];
+    let n = take_mut(a); //~ ERROR E0201
+    let mut b: u32 = 0;
+    take_one(b); //~ ERROR E0201
+    return 0;
+}
