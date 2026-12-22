@@ -133,16 +133,22 @@ level `opt` whether or not they inlined a call. The kernel rewrites replace the 
 and devirtualize `call.ind` both before proven-check removal and on every inlining round: a `call.ind` becomes direct
 when its callee resolves to `@f` or a `fn.make` (passing the `fn.make`'s environment as the last argument), following
 same-pointee ref/ptr casts, constant `addr.field` steps, and loads of uniquely stored, non-escaping, dominating local
-slots, fields, or whole-slot `make` stores (loading an aggregate that may hold a ref or raw pointer conservatively
-escapes its address, and exceeding the resolution step limit skips slot forwarding and dead-store removal for that
-function). Strictly in the single-entry kernel module's inlining loop, the `V_INDIRECT` veto is overridden to
-`V_INLINE` so helpers and capturing closures containing `call.ind` are inlined (all other inlining guards and CPU
-inlining are unchanged). On each round and once after the loop before the final base pass, dead-store removal runs on
-functions holding closure state (`fn.make`, `O_FUNC` stores, or `fn`-typed slots), dropping unused `fn.make`, constant
-`addr.field`, same-pointee casts, unused ref/ptr loads from precise non-escaping local origins, and stores to
-never-loaded non-escaping local slots or fields so dead closure plumbing neither blocks forwarding nor reaches PTX
-emission. Only a rejection of the module as lowering wrote it is a refusal, as for a CPU module (exit 2, stage
-`typeck`); a rejection by any later verify is a compiler bug (exit 3).
+slots, fields, or whole-slot `make` stores when no field store writes the target field (loading an aggregate that may hold
+a ref or raw pointer conservatively escapes its address, and exceeding the resolution step limit skips slot forwarding
+and dead-store removal for that function). Strictly in the single-entry kernel module's inlining loop, the `V_INDIRECT`
+veto is overridden to `V_INLINE` so helpers and capturing closures containing `call.ind` are inlined (all other inlining
+guards and CPU inlining are unchanged); the loop iterates to convergence up to `MAX_INLINE_ROUNDS` (256) and
+`MAX_KERNEL_INS` (1048576), refusing with exit 2 (stage `typeck`) if the limit is hit before all device calls are
+resolved. On each round and once after the loop before the final base pass, dead-store removal runs on functions holding
+closure state (`fn.make`, `O_FUNC` stores or `make` operands, or slots whose type may hold a `fn`), dropping unused
+`fn.make`, `make`, constant `addr.field`, same-pointee casts, and unused ref/ptr loads from precise non-escaping local
+origins, forwarding ref/ptr loads from uniquely stored, non-escaping, dominating local slots or fields, dropping stores
+to never-loaded non-escaping local slots or fields, and splitting unique whole-slot `make` stores on
+slots whose whole value is never loaded or escaped into per-field `addr.field` + `store` instructions for only the
+loaded or escaped fields whenever at least one unreferenced field may hold a `fn`, so dead closure plumbing neither
+blocks forwarding nor reaches PTX emission. Only a rejection of the module as lowering wrote it or hitting the device
+inlining limit is a refusal, as for a CPU module (exit 2, stage `typeck`); a rejection by any later verify or an
+unresolved call after convergence is a compiler bug (exit 3).
 
 Rows `std.gpu` needs beyond the intrinsics.md PTX table; each lands, with signature and lowering, when first
 lowered: `ld_global_nc_{b32,b64,b128}(p: usize)`, `atom_{min,max}_gpu_{s32,s64}`, `atom_add_gpu_f32`,
