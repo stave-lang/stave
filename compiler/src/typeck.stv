@@ -1915,7 +1915,7 @@ impl tc_rows.Typeck {
         }
         if is_shift(op) && is_lit(rt) && !is_lit(lt) && lt != NONE && tab.tag_of(lt) == types.TK_VECTOR {
             if !self.fix(tab, rt, tab.a_of(lt)) { return ERR; }
-            if op != terminals.T_LT_LT_PERCENT { self.note_shift(c, lt); }
+            if op != terminals.T_LT_LT_PERCENT && op != terminals.T_GT_GT_PERCENT { self.note_shift(c, lt); }
             return self.op_gated(tab, op, lt, optok, tc_gates.F_CONST);
         }
         let u = self.unify(tab, lt, rt, c as% u32);
@@ -2510,12 +2510,12 @@ const COMPOUND_OP: [u8; 256] = [
     41, 41, 41, 2, 41, 41, 4, 41, 41, 41, 41, 10, 9, 41, 13, 41,
     41, 16, 15, 41, 19, 41, 41, 41, 23, 22, 41, 41, 27, 41, 41, 41,
     41, 41, 41, 34, 41, 41, 41, 41, 41, 41, 41, 40, 41, 41, 41, 41,
-    41, 41, 41, 50, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
-    63, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 51, 50, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 65, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
     41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
     41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
     41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
-    41, 41, 41, 41, 41, 41, 133, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 135, 41, 41, 41, 41, 41, 41, 41,
     41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
     41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
     41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
@@ -2595,7 +2595,7 @@ fn is_plain(op: u8) -> bool {
 }
 
 fn is_wrap_sat(op: u8) -> bool {
-    return op == terminals.T_PLUS_PERCENT || op == terminals.T_MINUS_PERCENT || op == terminals.T_STAR_PERCENT || op == terminals.T_PLUS_PIPE || op == terminals.T_MINUS_PIPE || op == terminals.T_STAR_PIPE || op == terminals.T_LT_LT_PERCENT;
+    return op == terminals.T_PLUS_PERCENT || op == terminals.T_MINUS_PERCENT || op == terminals.T_STAR_PERCENT || op == terminals.T_PLUS_PIPE || op == terminals.T_MINUS_PIPE || op == terminals.T_STAR_PIPE || op == terminals.T_LT_LT_PERCENT || op == terminals.T_GT_GT_PERCENT;
 }
 
 fn is_bit(op: u8) -> bool {
@@ -2603,7 +2603,7 @@ fn is_bit(op: u8) -> bool {
 }
 
 fn is_shift(op: u8) -> bool {
-    return op == terminals.T_LT_LT || op == terminals.T_GT_GT || op == terminals.T_LT_LT_PERCENT;
+    return op == terminals.T_LT_LT || op == terminals.T_GT_GT || op == terminals.T_LT_LT_PERCENT || op == terminals.T_GT_GT_PERCENT;
 }
 
 fn is_body_decl(ds: &decls.Decls, tree: &ast.Ast, d: usize) -> (bool, bool) {

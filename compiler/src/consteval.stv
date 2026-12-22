@@ -6882,16 +6882,16 @@ fn arith(tab: &types.Table, t: u32, op: u8, an: bool, am: u64, bn: bool, bm: u64
         let (rn, rm) = wrap(w, signed, bits);
         return (A_OK, rn, rm);
     }
-    if op == terminals.T_LT_LT || op == terminals.T_LT_LT_PERCENT || op == terminals.T_GT_GT {
+    if op == terminals.T_LT_LT || op == terminals.T_LT_LT_PERCENT || op == terminals.T_GT_GT || op == terminals.T_GT_GT_PERCENT {
         let mut amt_neg = bn && bm != 0;
         let mut amt = bm;
-        if op == terminals.T_LT_LT_PERCENT {
+        if op == terminals.T_LT_LT_PERCENT || op == terminals.T_GT_GT_PERCENT {
             amt = word(bn, bm) & (bits as u64 - 1);
             amt_neg = false;
         }
         if amt_neg || amt >= bits as u64 { return (A_SHIFT, false, 0); }
         let x = word(an, am);
-        if op == terminals.T_GT_GT {
+        if op == terminals.T_GT_GT || op == terminals.T_GT_GT_PERCENT {
             if signed {
                 let (vn, vm) = wrap(x, true, bits);
                 if vn {

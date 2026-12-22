@@ -37,7 +37,6 @@ pub fn find_intrinsic(name: &[u8]) -> u32 {
     return intrinsics.find(name);
 }
 
-// IR instruction and trapping flag for operator trait position `pos` (`traits.OPS` 0..19).
 fn trait_op_info(pos: u32) -> (u16, bool) {
     if pos == 0 { return (irt.IR_T_KW_ADD, true); }
     if pos == 1 { return (irt.IR_T_ADD_DOT_WRAP, false); }
@@ -53,11 +52,12 @@ fn trait_op_info(pos: u32) -> (u16, bool) {
     if pos == 11 { return (irt.IR_T_KW_SHL, true); }
     if pos == 12 { return (irt.IR_T_SHL_DOT_WRAP, false); }
     if pos == 13 { return (irt.IR_T_KW_SHR, true); }
-    if pos == 14 { return (irt.IR_T_KW_AND, false); }
-    if pos == 15 { return (irt.IR_T_KW_OR, false); }
-    if pos == 16 { return (irt.IR_T_KW_XOR, false); }
-    if pos == 17 { return (irt.IR_T_KW_NEG, true); }
-    if pos == 18 { return (irt.IR_T_KW_NOT, false); }
+    if pos == 14 { return (irt.IR_T_SHR_DOT_WRAP, false); }
+    if pos == 15 { return (irt.IR_T_KW_AND, false); }
+    if pos == 16 { return (irt.IR_T_KW_OR, false); }
+    if pos == 17 { return (irt.IR_T_KW_XOR, false); }
+    if pos == 18 { return (irt.IR_T_KW_NEG, true); }
+    if pos == 19 { return (irt.IR_T_KW_NOT, false); }
     return (0xffffu16, false);
 }
 
