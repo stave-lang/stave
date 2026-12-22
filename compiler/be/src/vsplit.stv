@@ -305,29 +305,29 @@ rec fn map_type_rec(m: &model.Module, lm: &mut model.Module, tm: &mut TyMap, t: 
     let a = m.types.a_of(t);
     let b = m.types.b_of(t);
     if tag == types.TK_VECTOR {
-        let (wide, _, lane, n, bytes) = is_wide_vec(m, t, tm.base_vmax);
-        let nl = map_type_rec(m, lm, tm, lane, done);
+        let (wide, _, _, _, bytes) = is_wide_vec(m, t, tm.base_vmax);
+        let nl = map_type_rec(m, lm, tm, a, done);
         let mut out = NONE;
         if wide {
             let kv = bytes / tm.base_vmax;
-            let pv = mk_vec(&mut lm.types, nl, n / kv);
+            let pv = mk_vec(&mut lm.types, nl, b / kv);
             out = mk_array(&mut lm.types, pv, kv as u64);
         } else {
-            out = mk_vec(&mut lm.types, nl, n);
+            out = mk_vec(&mut lm.types, nl, b);
         }
         tm.rep.as_mut_slice()[ti] = out;
         done[ti] = true;
         return out;
     }
     if tag == types.TK_MASK {
-        let (wide, _, w, n, bytes) = is_wide_vec(m, t, tm.base_vmax);
+        let (wide, _, _, _, bytes) = is_wide_vec(m, t, tm.base_vmax);
         let mut out = NONE;
         if wide {
             let kv = bytes / tm.base_vmax;
-            let pm = mk_mask(&mut lm.types, w, n / kv);
+            let pm = mk_mask(&mut lm.types, a, b / kv);
             out = mk_array(&mut lm.types, pm, kv as u64);
         } else {
-            out = mk_mask(&mut lm.types, w, n);
+            out = mk_mask(&mut lm.types, a, b);
         }
         tm.rep.as_mut_slice()[ti] = out;
         done[ti] = true;
