@@ -39,7 +39,17 @@ fn main() -> i32 {
     ix32[16] = 15;
     ix32[17] = 128;
     let l16 = tbl32.lookup16(u8x32.load(&ix32, 0));
-    io.print(f"u8x32 {usum} {e0} {e15} {e16} {e31} {lo.reduce_add_wrap()} {hi.reduce_add_wrap()} {j.extract::<17>()} {wlo.extract::<15>()} {whi.extract::<0>()} {whi.extract::<15>()} {nw.extract::<16>()} {l16.extract::<0>()} {l16.extract::<16>()} {l16.extract::<17>()}\n");
+    let lo_s = lo.reduce_add_wrap();
+    let hi_s = hi.reduce_add_wrap();
+    let j17 = j.extract::<17>();
+    let wl15 = wlo.extract::<15>();
+    let wh0 = whi.extract::<0>();
+    let wh15 = whi.extract::<15>();
+    let nw16 = nw.extract::<16>();
+    let l16_0 = l16.extract::<0>();
+    let l16_16 = l16.extract::<16>();
+    let l16_17 = l16.extract::<17>();
+    io.print(f"u8x32 {usum} {e0} {e15} {e16} {e31} {lo_s} {hi_s} {j17} {wl15} {wh0} {wh15} {nw16} {l16_0} {l16_16} {l16_17}\n");
 
     let mut b64: [u8; 64] = [0; 64];
     for i in 0usize..64 {
@@ -56,7 +66,15 @@ fn main() -> i32 {
     ix64[6] = 48;
     ix64[7] = 255;
     let lk = tbl64.lookup(u8x64.load(&ix64, 0));
-    io.print(f"u8x64 {lk.extract::<0>()} {lk.extract::<1>()} {lk.extract::<2>()} {lk.extract::<3>()} {lk.extract::<4>()} {lk.extract::<5>()} {lk.extract::<6>()} {lk.extract::<7>()}\n");
+    let lk0 = lk.extract::<0>();
+    let lk1 = lk.extract::<1>();
+    let lk2 = lk.extract::<2>();
+    let lk3 = lk.extract::<3>();
+    let lk4 = lk.extract::<4>();
+    let lk5 = lk.extract::<5>();
+    let lk6 = lk.extract::<6>();
+    let lk7 = lk.extract::<7>();
+    io.print(f"u8x64 {lk0} {lk1} {lk2} {lk3} {lk4} {lk5} {lk6} {lk7}\n");
 
     let mut fb: [f32; 8] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
     let fv = f32x8.load(&fb, 0);
@@ -69,18 +87,39 @@ fn main() -> i32 {
     let src8: [f32; 8] = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0];
     let fe = f32x8.load(&src8, 0).expand(fm);
     let f16 = f32x16.splat(2.0);
-    io.print(f"f32x8 {fsum} {ford} {fsc.extract::<4>() as| i32} {fsc.extract::<7>() as| i32} {fpm.extract::<0>() as| i32} {fpm.extract::<1>() as| i32} {fpm.extract::<4>() as| i32} {fpm.extract::<7>() as| i32} {fm.to_bits()} {fc.extract::<0>() as| i32} {fc.extract::<3>() as| i32} {fe.extract::<0>() as| i32} {fe.extract::<4>() as| i32} {fe.extract::<7>() as| i32} {f16.reduce_add() as| i32}\n");
+    let fsc4 = fsc.extract::<4>() as| i32;
+    let fsc7 = fsc.extract::<7>() as| i32;
+    let fpm0 = fpm.extract::<0>() as| i32;
+    let fpm1 = fpm.extract::<1>() as| i32;
+    let fpm4 = fpm.extract::<4>() as| i32;
+    let fpm7 = fpm.extract::<7>() as| i32;
+    let fmb = fm.to_bits();
+    let fc0 = fc.extract::<0>() as| i32;
+    let fc3 = fc.extract::<3>() as| i32;
+    let fe0 = fe.extract::<0>() as| i32;
+    let fe4 = fe.extract::<4>() as| i32;
+    let fe7 = fe.extract::<7>() as| i32;
+    let f16s = f16.reduce_add() as| i32;
+    io.print(f"f32x8 {fsum} {ford} {fsc4} {fsc7} {fpm0} {fpm1} {fpm4} {fpm7} {fmb} {fc0} {fc3} {fe0} {fe4} {fe7} {f16s}\n");
 
     let ivb: [i64; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
     let iv = i64x8.load(&ivb, 0);
     let isc = iv.scan_add_wrap();
-    io.print(f"i64x8 {iv.reduce_add_wrap()} {isc.extract::<6>()} {iv.reduce_and()} {iv.reduce_or()}\n");
+    let isum = iv.reduce_add_wrap();
+    let isc6 = isc.extract::<6>();
+    let iand = iv.reduce_and();
+    let ior = iv.reduce_or();
+    io.print(f"i64x8 {isum} {isc6} {iand} {ior}\n");
 
     let m8 = mask8x32.first_n(19);
     let m32 = mask32x16.first_n(11);
     let rw_n = m32.rewiden::<8>();
     let rw_w = mask8x16.first_n(9).rewiden::<32>();
-    io.print(f"masks {m8.to_bits()} {m32.to_bits()} {rw_n.to_bits()} {rw_w.to_bits()}\n");
+    let m8b = m8.to_bits();
+    let m32b = m32.to_bits();
+    let rwnb = rw_n.to_bits();
+    let rwwb = rw_w.to_bits();
+    io.print(f"masks {m8b} {m32b} {rwnb} {rwwb}\n");
 
     let c_ok = u8x32.splat(100).checked_add(u8x32.splat(100));
     let c_ov = u8x32.splat(200).checked_add(u8x32.splat(100));
@@ -102,7 +141,11 @@ fn main() -> i32 {
     let lm = u8x32.load_masked(&short, 0, m20);
     let mut dst: [u8; 24] = [99; 24];
     u8x32.splat(7).store_masked(&mut dst, 0, m20);
-    io.print(f"masked {lm.extract::<19>()} {lm.extract::<20>()} {dst[19]} {dst[20]}\n");
+    let lm19 = lm.extract::<19>();
+    let lm20 = lm.extract::<20>();
+    let d19 = dst[19];
+    let d20 = dst[20];
+    io.print(f"masked {lm19} {lm20} {d19} {d20}\n");
 
     let p = Padded.{ a: 5, v: u };
     let tg = Tagged.Full(9, u);
@@ -111,6 +154,12 @@ fn main() -> i32 {
     let ov = match opt { Option.Some(v) => v.extract::<30>(), Option.None => 255u8 };
     let tup = (3u8, u);
     let arr = [u, u +% u8x32.splat(1)];
-    io.print(f"agg {size_of::<Padded>()} {p.a} {p.v.extract::<30>()} {tv} {ov} {tup.0} {tup.1.extract::<1>()} {arr[1].extract::<0>()}\n");
+    let psz = size_of::<Padded>();
+    let pa = p.a;
+    let pv30 = p.v.extract::<30>();
+    let t0 = tup.0;
+    let t1_1 = tup.1.extract::<1>();
+    let a1_0 = arr[1].extract::<0>();
+    io.print(f"agg {psz} {pa} {pv30} {tv} {ov} {t0} {t1_1} {a1_0}\n");
     return 0;
 }
