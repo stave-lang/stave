@@ -17,6 +17,7 @@ import func;
 import softfma;
 import stubs;
 import be.link;
+import be.vsplit;
 import ir.bytes;
 import ir.canon;
 import ir.generated.ir_text_terminals as tk;
@@ -178,8 +179,13 @@ pub fn emit(m: &model.Module, release: bool, baseline: u64, reserve_slots: &[u32
 // `thread.par_for_mut`. `func.compile` reads only m and the context, so the code, the faults,
 // and the pending fns do not depend on min_par, chunk, or the worker count: each chunk is
 // consumed in text order, as one thread compiles it.
-pub fn emit_split(m: &model.Module, release: bool, baseline: u64, reserve_slots: &[u32], img: &mut image.Image, min_par: usize, chunk: usize) -> Result<Emitted, cg.Fault> {
+pub fn emit_split(orig: &model.Module, release: bool, baseline: u64, reserve_slots: &[u32], img: &mut image.Image, min_par: usize, chunk: usize) -> Result<Emitted, cg.Fault> {
     if img.machine != image.M_X86_64 { return Result.Err(cg.unsup("image machine is not x86-64")); }
+    let split_opt = vsplit.legalize(orig, baseline, true);
+    let m = match &split_opt {
+        Option.Some(x) => x,
+        Option.None => orig,
+    };
     let nf = m.fns();
     // fns with bodies, in text order
     let order = link.text_order(m);
