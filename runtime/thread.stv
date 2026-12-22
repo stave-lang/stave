@@ -99,7 +99,7 @@ fn alloc_record(f: fn(), reserve: usize, min_stack: usize) -> *mut Thread {
     let base = m as% usize;
     let g = unsafe("the guard pages are part of the fresh mapping and hold no objects") os.mprotect(base, guard, os.PROT_NONE);
     let ag = unsafe("[base + guard + size, + alt) is part of the fresh mapping; no object and no thread uses it") panic.alt_guards(base + guard + size, page);
-    if g < 0 || !ag {
+    if g < 0 || ag < 0 {
         // a thread is never run without its guard
         let u = unsafe("the mapping is fresh: no object and no thread uses it") os.munmap(base, len);
         cannot_create();
@@ -291,13 +291,15 @@ fn entry(arg: usize) -> usize {
         let bp = unsafe("arg is a live Thread record whose block outlives this thread") &(*th).blk as *const state.Block as usize;
         let tp = unsafe("bp is this thread's state.Block, mapped until join") os.set_thread_pointer(bp);
         if tp < 0 {
-            os.exit_group(panic.EXIT_PANIC);
+            // the thread pointer still addresses the creator's block, so no report can run
+            let id = unsafe("arg is a live Thread record (this fn's obligation)") (*th).blk.thread_id;
+            panic.start_failed("runtime.thread.entry", id, panic.errno_kind(tp), "cannot set the thread pointer", tp);
         }
     }
     let alt = unsafe("arg is the record start passed to spawn_thread, mapped until join (this fn's obligation)") (*th).alt;
     let alt_len = unsafe("arg is the record start passed to spawn_thread, mapped until join (this fn's obligation)") (*th).alt_len;
-    let ok = unsafe("[alt, alt + alt_len) is this thread's signal stack, config.ALTSTACK rounded up, with a guard page below it, in the mapping start made; used for nothing else, since entry runs once for its record (this fn's obligation); mapped while the thread runs, since join unmaps only after the kernel's exit-time CLEARTID wake") panic.set_altstack(alt, alt_len);
-    if !ok {
+    let sa = unsafe("[alt, alt + alt_len) is this thread's signal stack, config.ALTSTACK rounded up, with a guard page below it, in the mapping start made; used for nothing else, since entry runs once for its record (this fn's obligation); mapped while the thread runs, since join unmaps only after the kernel's exit-time CLEARTID wake") panic.set_altstack(alt, alt_len);
+    if sa < 0 {
         // a stack overflow would end the thread by a raw SIGSEGV: fail before the body runs
         cannot_install();
     }
@@ -328,11 +330,42 @@ pub fn cpu_count() -> usize {
             if i < 16 { n = n + (mask[i].popcount() as u64); }
         }
     }
+    if r == -os.EINVAL { n = wide_cpu_count(); }
     if n == 0 { n = 1; }
     let q = cgroup_cpus();
     if q != 0 && q < n { n = q; }
     let old = unsafe("np is the CPU count word of the state block") atomic.swap_u64(np, n);
     return n as usize;
+}
+
+// The largest sched_getaffinity buffer wide_cpu_count tries: 8,388,608 CPUs.
+const AFFINITY_MAX: usize = 1048576;
+
+// The CPUs of a sched_getaffinity mask wider than cpu_count's 128 bytes: the call fails with
+// EINVAL while its buffer holds fewer bits than the kernel's possible CPUs (more than 1,024 of
+// them), so it is retried on fresh pages, twice as many each time, up to AFFINITY_MAX bytes.
+// 0 when no call succeeds.
+fn wide_cpu_count() -> u64 {
+    let page = state.page_size();
+    let mut len = page;
+    while len <= AFFINITY_MAX {
+        let m = unsafe("no MAP_FIXED and fd -1: fresh anonymous pages the kernel picks") os.mmap(0, len, os.PROT_READ | os.PROT_WRITE, os.MAP_PRIVATE | os.MAP_ANONYMOUS, -1, 0);
+        if m < 0 { return 0; }
+        let a = m as% usize;
+        let r = unsafe("a..a+len is the fresh mapping above") os.sched_getaffinity(0, len, a as *mut u8);
+        let mut n: u64 = 0;
+        if r > 0 {
+            let words = ((r as% usize) + 7) / 8;
+            for i in 0..words {
+                let w = unsafe("i < words <= len / 8: an aligned word of the mapping, which the call wrote") *((a + i * 8) as *const u64);
+                n = n + (w.popcount() as u64);
+            }
+        }
+        let u = unsafe("a..a+len is the mapping above, which nothing else uses") os.munmap(a, len);
+        if r != -os.EINVAL { return n; }
+        len = len * 2;
+    }
+    return 0;
 }
 
 const CG_FILE: usize = 1024;
@@ -396,7 +429,8 @@ fn quota_cpus(b: &[u8]) -> u64 {
     if i == 0 || i >= b.len() || b[i] != 32 { return 0; }
     let (p, j) = dec_at(b, i + 1);
     if j == i + 1 || p == 0 { return 0; }
-    let c = (q + p - 1) / p;
+    // ceil(q / p) without q + p - 1, which overflows for numbers near the largest dec_at takes
+    let c = q / p + (if q % p != 0 then 1 else 0);
     return if c == 0 then 1 else c;
 }
 

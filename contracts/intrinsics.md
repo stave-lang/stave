@@ -326,9 +326,12 @@ AArch64: `tpidr_el0`, `x15`-`x17`). A report entry takes no stack arguments (the
 reject one). A trap while one is reported is already there and stays; the SIGSEGV handler
 `on_signal` runs on the signal stack and moves there when it reports. A fault while the thread
 reports (its report past the report stack's guard, or any other) runs `on_signal` on the signal
-stack, which ends the process at once with exit 101 and no second report; so does any second
-entry of `on_signal` on one thread (`Block.in_signal`, set first thing: a fault in the handler
-itself, which would otherwise restart at the signal stack's top and fault again). The runtime writes the
+stack, which ends the process at once with exit 101 and no second report. The handler runs with
+SIGSEGV and SIGBUS blocked (its `sa_mask`; only its final re-raise unblocks one): a sent one
+stays pending, and a fault in the handler or in the StackOverflow report it starts takes the
+default action, which the kernel forces. A second entry of `on_signal` on one thread
+(`Block.in_signal`, set first thing) would restart at the signal stack's top and fault again: it
+ends the process with exit 101. The runtime writes the
 two words before the thread's first user code: main's in `runtime.panic.install`, a thread's in
 `runtime.thread.start` before the clone; a thread whose `sigaltstack` fails panics before its
 body runs. The report's depth (twice the deepest report entry, for a trap during the report) is

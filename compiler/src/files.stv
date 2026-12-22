@@ -28,6 +28,7 @@ import prims.col;
 import prims.ragged;
 import prims.scan;
 import text;
+import ir.umap;
 import std.idx;
 import std.io;
 import std.mem;
@@ -274,8 +275,68 @@ struct WalkFrame {
     pos: usize,
 }
 
-fn push_walk(stack: &mut vec.Vec<WalkFrame>, dir: vec.Vec<u8>, prefix: string.String, depth: usize) {
+// The directories a walk has entered, as (device, inode) pairs. `at` maps the key of a pair
+// (pair_key) to the first pair with that key and `next` chains the later ones, so a visit costs
+// the same however many directories were entered, and a hit is an exact compare.
+pub struct Seen {
+    ids: vec.Vec<u64>,
+    next: vec.Vec<u32>,
+    at: umap.Map,
+}
+
+impl Seen {
+    pub fn new() -> Seen {
+        return Seen.{ ids: vec.Vec::<u64>.new(), next: vec.Vec::<u32>.new(), at: umap.Map.new() };
+    }
+
+    // Adds (dev, ino); false when it is there already.
+    pub fn add(&mut self, dev: u64, ino: u64) -> bool {
+        let n = self.next.len() as% u32;
+        let head = self.at.insert(pair_key(dev, ino), n);
+        if head != n {
+            let mut i = head as usize;
+            loop {
+                if self.ids.as_slice()[2 * i] == dev && self.ids.as_slice()[2 * i + 1] == ino { return false; }
+                let after = self.next.as_slice()[i];
+                if after == idx.NONE { break; }
+                i = after as usize;
+            }
+            self.next.as_mut_slice()[i] = n;
+        }
+        self.ids.push(dev);
+        self.ids.push(ino);
+        self.next.push(idx.NONE);
+        return true;
+    }
+}
+
+// The map key of a (device, inode) pair. Pairs may share one: Seen tells them apart.
+pub fn pair_key(dev: u64, ino: u64) -> u64 {
+    return (dev *% 0x9e37_79b9_7f4a_7c15) ^ ino;
+}
+
+// Records the identity of directory dir in seen and tells whether it was new. A directory that
+// cannot be examined counts as seen.
+fn first_visit(seen: &mut Seen, dir: &[u8]) -> bool {
+    let got = io.metadata_bytes(dir);
+    if !got.is_ok() { return false; }
+    let m = got.unwrap();
+    return seen.add(m.dev, m.ino);
+}
+
+// A symlink to a directory found by the walk, entered only after every directory reachable
+// without a link has been walked.
+struct Deferred {
+    dir: vec.Vec<u8>,
+    prefix: string.String,
+    depth: usize,
+}
+
+// Pushes the entries of dir. Symlinks to directories are followed after the direct walk (see
+// `walk`), and each real directory is walked once: a link to one already walked is skipped.
+fn push_walk(stack: &mut vec.Vec<WalkFrame>, seen: &mut Seen, dir: vec.Vec<u8>, prefix: string.String, depth: usize) {
     if depth > MAX_DIR_DEPTH { return; }
+    if !first_visit(seen, dir.as_slice()) { return; }
     let entries = match io.read_dir_bytes(dir.as_slice()) {
         Result.Ok(v) => v,
         Result.Err(_) => vec.Vec::<io.DirEntry>.new(),
@@ -303,7 +364,14 @@ fn push_walk(stack: &mut vec.Vec<WalkFrame>, dir: vec.Vec<u8>, prefix: string.St
     stack.push(WalkFrame.{ dir: dir, prefix: prefix, depth: depth, names: names, kinds: kinds, order: order, pos: 0 });
 }
 
-fn step_walk(f: &mut WalkFrame, out: &mut vec.Vec<string.String>) -> Option<(vec.Vec<u8>, string.String, usize)> {
+fn is_link(path: &[u8]) -> bool {
+    return match io.lkind_bytes(path) {
+        Result.Ok(k) => !k.is_dir(),
+        Result.Err(_) => false,
+    };
+}
+
+fn step_walk(f: &mut WalkFrame, out: &mut vec.Vec<string.String>, later: &mut vec.Vec<Deferred>) -> Option<(vec.Vec<u8>, string.String, usize)> {
     let k = f.pos;
     f.pos = k + 1;
     let i = f.order.as_slice()[k] as usize;
@@ -312,6 +380,10 @@ fn step_walk(f: &mut WalkFrame, out: &mut vec.Vec<string.String>) -> Option<(vec
     let rel = if f.prefix.len() == 0 then dup(name) else paths.join(f.prefix.as_str(), name.as_str());
     if kind.is_dir() {
         let sub = paths.join_bytes(f.dir.as_slice(), name.as_bytes());
+        if is_link(sub.as_slice()) {
+            later.push(Deferred.{ dir: sub, prefix: rel, depth: f.depth + 1 });
+            return Option.None;
+        }
         return Option.Some((sub, rel, f.depth + 1));
     }
     if kind.is_file() && text.ends_with(name.as_bytes(), mem.str_bytes(".stv")) {
@@ -320,25 +392,44 @@ fn step_walk(f: &mut WalkFrame, out: &mut vec.Vec<string.String>) -> Option<(vec
     return Option.None;
 }
 
-fn walk(dir: &[u8], prefix: &str, depth: usize, out: &mut vec.Vec<string.String>) {
-    let mut d = vec.Vec::<u8>.with_capacity(dir.len());
-    d.extend_from_slice(dir);
-    let mut stack = vec.Vec::<WalkFrame>.new();
-    push_walk(&mut stack, d, string.String.from_str(prefix), depth);
+fn drain(stack: &mut vec.Vec<WalkFrame>, seen: &mut Seen, out: &mut vec.Vec<string.String>, later: &mut vec.Vec<Deferred>) {
     while stack.len() > 0 {
         let top = stack.len() - 1;
         if stack.as_slice()[top].pos >= stack.as_slice()[top].order.len() {
             stack.truncate(top);
             continue;
         }
-        let next = step_walk(stack.get_mut(top), out);
+        let next = step_walk(stack.get_mut(top), out, later);
         match next {
             Option.Some(sub) => {
                 let (sd, sp, sdepth) = sub;
-                push_walk(&mut stack, sd, sp, sdepth);
+                push_walk(stack, seen, sd, sp, sdepth);
             }
             Option.None => {}
         }
+    }
+}
+
+// Directories reached without a link keep their own names; a link is followed only to a
+// directory the walk has not entered, in the order the links were met.
+fn walk(dir: &[u8], prefix: &str, depth: usize, out: &mut vec.Vec<string.String>) {
+    let mut d = vec.Vec::<u8>.with_capacity(dir.len());
+    d.extend_from_slice(dir);
+    let mut stack = vec.Vec::<WalkFrame>.new();
+    let mut seen = Seen.new();
+    let mut later = vec.Vec::<Deferred>.new();
+    push_walk(&mut stack, &mut seen, d, string.String.from_str(prefix), depth);
+    drain(&mut stack, &mut seen, out, &mut later);
+    let mut i: usize = 0;
+    while i < later.len() {
+        let l = later.get_ref(i);
+        let mut ld = vec.Vec::<u8>.with_capacity(l.dir.len());
+        ld.extend_from_slice(l.dir.as_slice());
+        let lp = dup(&l.prefix);
+        let ldepth = l.depth;
+        i = i + 1;
+        push_walk(&mut stack, &mut seen, ld, lp, ldepth);
+        drain(&mut stack, &mut seen, out, &mut later);
     }
 }
 

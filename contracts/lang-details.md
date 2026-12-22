@@ -647,6 +647,21 @@ restarts it (std restarts it at the user site where it makes an error: I/O, `All
 task's latest error, not necessarily the unwrapped one. The trace is out of band: `Result` layout
 and fn ABI are unchanged, and it has no effect (`without`).
 
+## §3 Faults that are no trap
+
+A SIGSEGV or SIGBUS that is no stack overflow (unsafe code, or a signal another process sends) is
+no panic: one line on stderr, then the signal's default action, so the process ends by that signal
+(status 128 + 11 or 128 + 7), never with exit 101 (runtime/README.md "Signals"):
+
+    signal: <SIGSEGV|SIGBUS> at <file>:<line>:<col> in <fn> (thread <n>), address 0x<a>, pc 0x<pc>
+
+`<fn>` holds the faulting pc (`<unknown>:0:0 in <unknown>` outside the program's code). A sent
+signal prints `sent by pid <p>` and a fault the kernel gives no address for (x86-64: a
+non-canonical address) `address unknown` in place of `address 0x<a>`. While another thread
+reports a panic or fault, a faulting thread prints nothing and that report ends the process; a
+fault during the same thread's panic report ends it with exit 101 (contracts/intrinsics.md
+"Alternate stack").
+
 ## §3 A `&mut` place cast to a raw pointer
 
 - Any cast chain on a `&mut` place `p` whose first step targets a raw pointer (`p as *mut T`,

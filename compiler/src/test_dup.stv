@@ -1,6 +1,7 @@
 // Unit tests for `dup` and `dup_cmd`: Stage0 golden parity (`expected.txt`, `baseline.txt`),
 // `--all` built-in filtering, `--min-size`, const value formatting and truncation, `--json`
-// rendering, baseline parsing and ratchet verdicts, and CLI flag parsing.
+// rendering, baseline parsing and ratchet verdicts, CLI flag parsing, and methods over a deep fn
+// type DAG of their `Self` type.
 import bkinds;
 import callgraph;
 import captures;
@@ -144,6 +145,31 @@ test fn golden_report_json_and_baseline_parity() {
     let parsed_stale = dup_out.parse_baseline(extra_base.as_slice()).unwrap();
     let v_stale = dup_out.check(&r, &parsed_stale);
     debug.assert(v_stale.new.rows() == 0 && v_stale.stale == 1, "stale baseline class counted");
+}
+
+// Two 40-deep fn type DAGs, `A40` over `Za` and `B40` over `Zb` (`Ai = fn(Ai-1, Ai-1) -> Ai-1`:
+// 3^40 leaves as a tree), and a method of each `Self` type taking the top type.
+fn deep_self_src() -> string.String {
+    let mut s = string.String.from_str("struct Za {\n    v: u32,\n}\n\nstruct Zb {\n    v: u32,\n}\n\ntype A0 = Za;\ntype B0 = Zb;\n");
+    for i in 1u32..41 {
+        let p = i - 1;
+        let one = f"type A{i} = fn(A{p}, A{p}) -> A{p};\ntype B{i} = fn(B{p}, B{p}) -> B{p};\n";
+        s.push_str(one.as_str());
+    }
+    s.push_str("\nimpl Za {\n    pub fn hold(&self, f: A40) -> u32 {\n        let w = self.v *% 3u32;\n        return if w > 50u32 then w -% 50u32 else w +% 1u32;\n    }\n}\n\nimpl Zb {\n    pub fn hold(&self, f: B40) -> u32 {\n        let w = self.v *% 3u32;\n        return if w > 50u32 then w -% 50u32 else w +% 1u32;\n    }\n}\n\nfn main() {\n}\n");
+    return s;
+}
+
+test fn deep_fn_types_over_self_end_to_end() {
+    let mut k = test_kit.kit();
+    let app = k.package("deep", false, true, false);
+    add_standin_lib(&mut k, app, "");
+    let src = deep_self_src();
+    add_file(&mut k, app, "main", "src/main.stv", "/app/src/main.stv", src.as_str());
+    let r = run_dup_kit(k, dup.default_options());
+    let human = dup_out.render_human(&r);
+    let want = "class 1: up to Self, size 10, 2 fns, saves 10\n  src/main.stv:93: main.Za.hold (pub)\n  src/main.stv:100: main.Zb.hold (pub)\ndup: 1 classes (0 exact, 1 up to Self) over ";
+    debug.assert(test_ir_build.contains_str(human.as_slice(), want), "the methods over the two deep DAGs are one class up to Self");
 }
 
 test fn all_flag_const_values_and_cli_parsing() {

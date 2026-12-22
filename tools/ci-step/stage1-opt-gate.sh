@@ -67,6 +67,11 @@ export STAVE_STD_DIR="$ROOT"
 lim() { s="$1"; shift; perl -e 'alarm shift; exec @ARGV' "$s" "$@"; }
 # ins FILE: the body lines that are no terminator.
 ins() { grep '^  ' "$1" | grep -cvE '^  (br|cbr|switch|ret|unreachable)( |$)' || true; }
+# fault_site ERR OUT: ERR with each fault's `signal:` line cut after the signal's name. Its
+# thread id (spawns of other threads race for ids), pc and fn (another build is other code,
+# inlined otherwise) differ between two builds and runs of one program; STDERR-CONTAINS pins
+# the line where a test states it (check_expect).
+fault_site() { sed -E 's/^(signal: [A-Z]+) .*$/\1/' "$1" > "$2"; }
 # check_expect ANN EXP_EXIT BIN_ERR PLAIN_ERR BS PS: verifies expected exit and STDERR-CONTAINS.
 check_expect() {
   perl -e '
@@ -202,7 +207,7 @@ if [ "${1:-}" = "--one" ]; then
       printf '%s\n' "FAIL $name: $msg"
     elif [ "$ps" != "$bs" ]; then
       echo "FAIL $name: exit $bs, plain release build $ps"
-    elif ! cmp -s "$d/plain.errout" "$d/bin.errout"; then
+    elif ! { fault_site "$d/plain.errout" "$d/plain.errsite" && fault_site "$d/bin.errout" "$d/bin.errsite" && cmp -s "$d/plain.errsite" "$d/bin.errsite"; }; then
       echo "FAIL $name: stderr differs from the plain release build's ($(head -c 200 "$d/bin.errout" | tr '\n' ' '))"
     else
       echo "OK $name $inl $(ins "$d/in.ir") $(ins "$d/out.ir")"

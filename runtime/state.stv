@@ -7,7 +7,7 @@
 //
 // Threads (runtime.thread) share this block. Fields written after start-up are guarded:
 // the allocator fields by `alloc_lock`, the thread registry by `reg_lock` (runtime.atomic
-// futex locks); `next_thread`, `ncpu`, and `panicking` change only through atomics.
+// futex locks); `stalled_fds`, `next_thread`, `ncpu`, and `panicking` change only through atomics.
 // `main_block` is main's thread block (below), written only by main.
 //
 // Thread blocks: each thread has one `Block`, reached through the thread pointer (`block()`, the
@@ -100,6 +100,8 @@ pub struct State {
     // threads (runtime.thread, runtime.atomic locks)
     pub alloc_lock: u32,
     pub reg_lock: u32,
+    // bit fd (fd < 32) set once runtime.panic waited for room on fd in vain (wait_writable)
+    pub stalled_fds: u32,
     pub next_thread: u64,
     pub ncpu: u64,
     pub reg: [usize; REG_LEN],
@@ -113,8 +115,8 @@ pub struct State {
 //   with `alloc_lock` held;
 // - registry (`reg`): written only with `reg_lock` held; all four words of an entry are stored by
 //   atomic swaps and read lock-free by the signal handler with atomic loads;
-// - `alloc_lock`, `reg_lock`, `next_thread`, `ncpu`, `panicking`: accessed only through
-//   runtime.atomic;
+// - `alloc_lock`, `reg_lock`, `stalled_fds`, `next_thread`, `ncpu`, `panicking`: accessed only
+//   through runtime.atomic;
 // - `main_block`: read and written only by the main thread.
 // Every access goes through the pointer `get()` returns, in an `unsafe(..)` site that names the
 // rule it relies on.
@@ -158,6 +160,7 @@ static mut STATE: State = State.{
     tls_ready: 0,
     alloc_lock: 0,
     reg_lock: 0,
+    stalled_fds: 0,
     next_thread: 0,
     ncpu: 0,
     reg: [0; REG_LEN],

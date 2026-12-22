@@ -205,7 +205,8 @@ pub struct Meta {
     pub dev: u64,
     pub ino: u64,
     pub size: u64,
-    // last change of the data and of the inode, in nanoseconds since the Unix epoch (0 before it)
+    // last change of the data and of the inode, in nanoseconds since the Unix epoch (0 before it,
+    // the largest u64 after 2554, where u64 nanoseconds end; under gpu-sm86 after 2262)
     pub mtime_ns: u64,
     pub ctime_ns: u64,
 }
@@ -248,8 +249,8 @@ fn fstat_meta(fd: i32) -> Result<Meta, Error> {
     });
 }
 
-fn meta_with(path: &str, flags: u32) -> Result<Meta, Error> {
-    let fd = open_with(path, os.O_PATH | flags, 0)?;
+fn meta_with(path: &[u8], flags: u32) -> Result<Meta, Error> {
+    let fd = open_bytes(path, os.O_PATH | flags, 0)?;
     let m = fstat_meta(fd);
     let c = os.close(fd);
     return m;
@@ -257,13 +258,18 @@ fn meta_with(path: &str, flags: u32) -> Result<Meta, Error> {
 
 // The `Meta` of what path names, following symlinks (a dangling one is `NotFound`).
 pub fn metadata(path: &str) -> Result<Meta, Error> {
+    return meta_with(mem.str_bytes(path), 0);
+}
+
+// The `Meta` of what path bytes name, following symlinks (a dangling one is `NotFound`).
+pub fn metadata_bytes(path: &[u8]) -> Result<Meta, Error> {
     return meta_with(path, 0);
 }
 
 // The `Meta` of what path names without following a symlink in its last component (then the
 // kind is `Other`).
 pub fn metadata_nofollow(path: &str) -> Result<Meta, Error> {
-    return meta_with(path, os.O_NOFOLLOW);
+    return meta_with(mem.str_bytes(path), os.O_NOFOLLOW);
 }
 
 // A whole file and its `Meta`, from one open.

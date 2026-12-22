@@ -77,6 +77,24 @@ test fn stat_wire_88b_offsets_and_marshaling() {
     debug.assert(w.ctime_ns == 300_000_000_750i64, "ctime_ns value");
 }
 
+// The mtime_ns the shim sends for a kernel st_mtim of (sec, nsec).
+fn wire_mtime(sec: u64, nsec: u64) -> i64 {
+    let mut kstat = [0u64; 18];
+    kstat[11] = sec;
+    kstat[12] = nsec;
+    return ops_fs.marshal_stat_wire(&kstat).mtime_ns;
+}
+
+test fn stat_wire_time_saturates() {
+    let max: i64 = 0x7FFF_FFFF_FFFF_FFFF;
+    debug.assert(wire_mtime(9_223_372_036u64, 854_775_807u64) == max, "the latest time an i64 holds");
+    debug.assert(wire_mtime(9_223_372_036u64, 854_775_808u64) == max, "1 ns past it saturates");
+    debug.assert(wire_mtime(10_000_000_000u64, 0u64) == max, "the year 2286 saturates");
+    debug.assert(wire_mtime(20_000_000_000u64, 5u64) == max, "the year 2603 saturates");
+    debug.assert(wire_mtime(0u64 -% 1u64, 500_000_000u64) == -500_000_000i64, "half a second before the epoch");
+    debug.assert(wire_mtime(0u64 -% 20_000_000_000u64, 0u64) == -max - 1, "the year 1336 saturates");
+}
+
 test fn inline_stride_and_recv_inline_in_offset_math() {
     debug.assert(size_of::<chmem.ReplySlot>() == 2560, "ReplySlot is 2560 bytes");
     let rep = chmem.ReplySlot.{

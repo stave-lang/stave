@@ -1,0 +1,10 @@
+// Prints `mtime_ns <n>` of the file its first argument names.
+import std.env;
+import std.io;
+
+fn main() {
+    let p = env.arg(1).unwrap();
+    let m = io.metadata(p.as_str()).unwrap();
+    let t = m.mtime_ns;
+    io.print(f"mtime_ns {t}\n");
+}

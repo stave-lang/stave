@@ -73,8 +73,8 @@ The checker computes a stack size for every thread whose calls cannot reach a ca
   `main`.
 - The `StackOverflow` report covers the stack of `main` and of at most 1,024 spawned threads that
   are started and not yet joined. A thread started past that runs, but an overflow of its stack
-  ends the process by SIGSEGV: no report line, no exit 101. The guard region below the stack still
-  faults. A `par_for` inside a `par_for` body can pass the limit from 33 CPUs on.
+  ends the process by SIGSEGV after the `signal: SIGSEGV` line of any other fault, not the
+  `StackOverflow` report and exit 101. The guard region below the stack still faults. A `par_for` inside a `par_for` body can pass the limit from 33 CPUs on.
 
 ### Allocation failure
 

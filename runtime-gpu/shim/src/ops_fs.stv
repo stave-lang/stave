@@ -36,8 +36,19 @@ fn reply_unit_res(stage: usize, lane: usize, r: isize) {
     }
 }
 
+// A kernel timespec (sec a signed time_t, 0 <= nsec < 1e9) in nanoseconds since the epoch. A
+// time past what an i64 of nanoseconds holds (after the year 2262; tmpfs, btrfs and NFS store
+// such times) saturates to the largest i64, one before it to the smallest, instead of wrapping
+// to a plausible time.
 fn ns_from_sec_nsec(sec: u64, nsec: u64) -> i64 {
-    return (sec as% i64) *% 1_000_000_000 +% (nsec as% i64);
+    let s = sec as% i64;
+    let ns = nsec as% i64;
+    let max: i64 = 0x7FFF_FFFF_FFFF_FFFF;
+    // s * 1e9 + ns <= max exactly when s <= (max - ns) / 1e9, and s * 1e9 >= -max - 1 when
+    // s >= (-max - 1) / 1e9 (rounded toward 0), so the wrapping ops below never wrap
+    if s > (max - ns) / 1_000_000_000 { return max; }
+    if s < (-max - 1) / 1_000_000_000 { return -max - 1; }
+    return s *% 1_000_000_000 +% ns;
 }
 
 // Marshals Linux x86-64 `struct stat` (144 B = [u64; 18]) into the 88 B wire `StatWire`.

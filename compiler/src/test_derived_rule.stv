@@ -1,0 +1,134 @@
+// `Flat` and `Frozen` asked through the trait solver (`Tq.holds`: the bounds, E1407 / E1410) and
+// through the component walk (`bkinds_ext.check_derived_at`: the guarded by-value binding, E0505,
+// and the witness of a refused bound) give one answer per type and environment: concrete types
+// (cells behind pointers, fn values, views, type arguments, payloads, a cycle through a pointer,
+// `Drop`) and generic params with each bound, the walk reading the fields `bkinds.build` made
+// (before the solver asks) or those the solver's expansion made (after it decided). A solver
+// refusal the walk does not share has no diagnostic: a bound reports only a part the walk names,
+// and E0505 asks the walk alone.
+import bkinds;
+import bkinds_ext;
+import dump;
+import kinds;
+import sigs;
+import tc_traits;
+import test_kit;
+import typeck;
+import std.debug;
+import std.mem;
+import std.vec;
+
+const RULE_CORE: &str = "pub enum Option<T: view> { Some(T), None }\npub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub trait Flat {}\npub trait Frozen {}\n";
+
+const RULE_CELL: &str = "pub struct UnsafeCell<T> { pub v: T }\npub struct Cell<T> { v: UnsafeCell<T> }\n";
+
+const RULE_VEC: &str = "pub struct Vec<T: view> { ptr: *mut T, len: usize }\nimpl<T: view> Drop for Vec<T> {\n    fn drop(&mut self) {}\n}\n";
+
+const RULE_ATOMIC: &str = "import std.cell;\npub struct U32 { v: cell.UnsafeCell<u32> }\npub struct U64 { v: cell.UnsafeCell<u64> }\n";
+
+// One fn per group of probe types, its params the types.
+const PROBES: &str = "import std.atomic;\nimport std.cell;\nimport std.vec;\nstruct PtrCell { pub p: *const cell.Cell<u32>, pub v: vec.Vec<u32> }\nview struct FnVal { pub f: fn() -> u32, pub v: vec.Vec<u32> }\nview struct RefCell2 { pub r: &cell.Cell<u32>, pub v: vec.Vec<u32> }\nview struct RefU { pub r: &u32, pub v: vec.Vec<u32> }\nstruct Ph<T> { pub k: u32, pub v: vec.Vec<u32> }\nstruct Lst { pub next: *const Lst, pub v: vec.Vec<u32> }\nstruct G<T> { pub a: T, pub v: vec.Vec<u32> }\nstruct F<T> { pub a: T }\nstruct P { pub a: u32, pub b: (u8, [f32; 2]) }\nstruct D { pub a: u32 }\nimpl Drop for D {\n    fn drop(&mut self) {}\n}\nenum Two<A, B> { L(A), R(B) }\nfn refused(a: PtrCell, b: FnVal, c: RefCell2, d: Ph<cell.Cell<u32>>, e: &mut [cell.Cell<u32>], f: (vec.Vec<u32>, fn() -> u32), g: Option<vec.Vec<atomic.U32>>, h: Two<vec.Vec<u32>, *mut atomic.U64>) {}\nfn frozen_only(a: vec.Vec<u32>, b: RefU, c: Lst, d: &mut str, e: &mut [u32], f: [vec.Vec<u32>; 2], g: &str, h: Option<&[u32]>, i: Option<RefU>, j: F<vec.Vec<u8>>, k: F<*const Lst>, l: D, m: F<D>, n: Ph<u8>) {}\nfn flat_all(a: (u32, [u8; 4], F<u64>), b: P, c: Option<u32>, d: Two<u8, F<i64>>, e: [F<f32>; 3], f: (bool, char, i8)) {}\nfn flat_env<T: Flat>(a: G<T>, b: F<T>, c: T, d: Option<T>) {}\nfn frozen_env<T: Frozen>(a: G<T>, b: F<T>, c: T, d: Option<T>) {}\nfn bare_env<T>(a: G<T>, b: F<T>, c: T, d: Option<T>) {}\nfn copy_env<T: Copy>(a: G<T>, b: F<T>, c: T, d: Option<T>) {}\nfn mixed_env<T: Flat, U: Frozen>(a: (T, U), b: &U, c: *const T, d: F<(T, T)>) {}\nfn main() {}\n";
+
+// How the answers for the params of a probe fn compare: alike and as wanted; alike, one not as
+// wanted; the solver and the walk differ at one; the solver left one undecided; the wanted
+// answers do not cover the params.
+const SAME: u8 = 0;
+const WRONG: u8 = 1;
+const SPLIT: u8 = 2;
+const OPEN: u8 = 3;
+const ARITY: u8 = 4;
+
+// Whether each param of probe fn name holds `Frozen` (frozen: `y` or `n` per param) and `Flat`
+// (flat), asked through the solver and through the walk. With walk_first the walk asks before
+// the solver, over the fields `bkinds.build` made; else after the solver decided, over the fields
+// its expansion made.
+fn compare(name: &str, frozen: &str, flat: &str, walk_first: bool) -> u8 {
+    let mut k = test_kit.kit();
+    let m = k.package("main", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(m, "std", s);
+    k.file(m, "main", PROBES);
+    k.file(s, "core", RULE_CORE);
+    k.file(s, "cell", RULE_CELL);
+    k.file(s, "vec", RULE_VEC);
+    k.file(s, "atomic", RULE_ATOMIC);
+    let o = k.run();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    if walk_first { let _ = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree); }
+    let d = o.item(o.module("main"), name);
+    let st = sigs.self_of(&mut sg.cx, &o.ds, d);
+    let sc = sigs.scope_of(&sg.cx, &o.ds, d, st);
+    let e = tc.tq.tr.env_of(&sg, sc.par_lo, sc.par_hi, sc.own_lo, sc.own_hi);
+    let mut ps = vec.Vec::<u32>.new();
+    ps.extend_from_slice(sg.params.row(d as usize));
+    let want_frozen = mem.str_bytes(frozen);
+    let want_flat = mem.str_bytes(flat);
+    if ps.len() != want_frozen.len() || ps.len() != want_flat.len() { return ARITY; }
+    let yes = mem.str_bytes("y")[0];
+    let trs = [tc.tq.tr.lang.frozen, tc.tq.tr.lang.flat];
+    let mut walk = vec.Vec::<bool>.new();
+    for f in 0..2usize {
+        for i in 0..ps.len() {
+            let t = ps.as_slice()[i];
+            if walk_first { walk.push(bkinds_ext.check_derived_at(&tc.tq, &sg, &o.ds, &o.nm, e, t, f == 1).0); }
+            let _ = tc.tq.holds(&sg, e, t, trs[f]);
+        }
+    }
+    tc.tq.solve(&mut sg);
+    let mut res = SAME;
+    let mut at: usize = 0;
+    for f in 0..2usize {
+        let want = if f == 1 then want_flat else want_frozen;
+        for i in 0..ps.len() {
+            let t = ps.as_slice()[i];
+            let h = tc.tq.holds(&sg, e, t, trs[f]);
+            if !walk_first { walk.push(bkinds_ext.check_derived_at(&tc.tq, &sg, &o.ds, &o.nm, e, t, f == 1).0); }
+            let w = walk.as_slice()[at];
+            at = at + 1;
+            if h != tc_traits.A_YES && h != tc_traits.A_NO { return OPEN; }
+            if (h == tc_traits.A_YES) != w { return SPLIT; }
+            if w != (want[i] == yes) { res = WRONG; }
+        }
+    }
+    return res;
+}
+
+// `compare` with the walk first, then with the solver first: the first answer not SAME.
+fn compare_both(name: &str, frozen: &str, flat: &str) -> u8 {
+    let r = compare(name, frozen, flat, true);
+    if r != SAME { return r; }
+    return compare(name, frozen, flat, false);
+}
+
+test fn concrete_types_one_answer() {
+    let r = compare_both("refused", "nnnnnnnn", "nnnnnnnn");
+    debug.assert(r == SAME || r == WRONG, "a pointer to a cell, a fn value, a view of a cell, a type argument, a slice of cells, a tuple with a fn value, a payload, a variant: the solver and the walk agree");
+    debug.assert(r == SAME, "each breaks `Frozen` and `Flat`");
+    let r2 = compare_both("frozen_only", "yyyyyyyyyyyyyy", "nnnnnnnnnnnnnn");
+    debug.assert(r2 == SAME || r2 == WRONG, "a pointer, a view of `u32`, a cycle through a pointer, `&mut str`, slices, `Option` of a view, `Drop`: the solver and the walk agree");
+    debug.assert(r2 == SAME, "each holds `Frozen`, none `Flat`");
+    let r3 = compare_both("flat_all", "yyyyyy", "yyyyyy");
+    debug.assert(r3 == SAME || r3 == WRONG, "scalars, arrays, tuples, structs, enums of them: the solver and the walk agree");
+    debug.assert(r3 == SAME, "each holds `Frozen` and `Flat`");
+}
+
+test fn params_one_answer() {
+    let r = compare_both("flat_env", "yyyy", "nyyy");
+    debug.assert(r == SAME || r == WRONG, "`T: Flat`: the solver and the walk agree");
+    debug.assert(r == SAME, "`T: Flat` holds `Frozen`; `Flat` breaks only at the `Vec` field");
+    let r2 = compare_both("frozen_env", "yyyy", "nnnn");
+    debug.assert(r2 == SAME || r2 == WRONG, "`T: Frozen`: the solver and the walk agree");
+    debug.assert(r2 == SAME, "`T: Frozen` holds `Frozen`, not `Flat`");
+    let r3 = compare_both("bare_env", "nnnn", "nnnn");
+    debug.assert(r3 == SAME || r3 == WRONG, "a param without bounds: the solver and the walk agree");
+    debug.assert(r3 == SAME, "a param without bounds breaks both");
+    let r4 = compare_both("copy_env", "nnnn", "nnnn");
+    debug.assert(r4 == SAME || r4 == WRONG, "`T: Copy`: the solver and the walk agree");
+    debug.assert(r4 == SAME, "`Copy` implies neither");
+    let r5 = compare_both("mixed_env", "yyyy", "nnny");
+    debug.assert(r5 == SAME || r5 == WRONG, "`T: Flat, U: Frozen` behind a tuple, a reference, a raw pointer: the solver and the walk agree");
+    debug.assert(r5 == SAME, "all hold `Frozen`; `Flat` only `F<(T, T)>`");
+}

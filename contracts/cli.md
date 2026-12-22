@@ -262,9 +262,9 @@ Outputs and statuses of the code-generating commands:
   equal forms from at least two source fns; a generic fn takes part per instance, and two generic fns
   whose instances differ at a type args tuple both are built with are never in one class. `self`
   classes compare methods up to `Self`: the `Self` type of each (the receiver, else a return type
-  that is the impl's self type) and each type containing it are spelled by their structure with
-  `Self`, a call of a method of the same `Self` type by `@Self.<trait path or ->.<name>` and its own
-  type args; such a class needs two `Self` types.
+  that is the impl's self type) and each type containing it are spelled by an id of their structure
+  with `Self`, a call of a method of the same `Self` type by `@Self.<trait path or ->.<name>` and its
+  own type args; such a class needs two `Self` types.
   Not compared: fns whose size (instructions plus blocks, closures included) is below `N` (default
   5), `test fn`s, drop glue, fns the target does not build. A class is listed when a member is
   outside the built-in packages, or with `--all`. Human: per class, by saving (size times members

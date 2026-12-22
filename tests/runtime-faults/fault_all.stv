@@ -1,0 +1,35 @@
+// Eight threads fail at the same moment once all of them run: they load from unmapped
+// addresses, but given any argument the first to arrive unwraps a None instead. The
+// first to own the panicking word prints its line or report and ends the process; the others
+// wait for that without a line of their own.
+import std.atomic;
+import std.env;
+import std.io;
+
+const NT: usize = 8;
+
+static ARRIVED: atomic.U32 = atomic.U32.new(0);
+static PANIC: atomic.Bool = atomic.Bool.new(false);
+
+fn pick(k: usize) -> Option<u64> {
+    if k == 0 && PANIC.load() { return Option.None; }
+    return Option.Some(k as u64 + 2);
+}
+
+fn fail() {
+    let k = ARRIVED.fetch_add(1) as usize;
+    while (ARRIVED.load() as usize) < NT {}
+    let x = pick(k).unwrap();
+    let v = unsafe("addresses below 4096 are never mapped: the load faults") *((x * 8) as usize as *const u64);
+    io.print(f"{v}\n");
+}
+
+fn main() {
+    PANIC.store(env.count() > 1);
+    scope {
+        for _ in 0..NT {
+            spawn { fail(); }
+        }
+    }
+    io.print("unreachable\n");
+}

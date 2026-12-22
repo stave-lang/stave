@@ -88,9 +88,11 @@ takes the error path (before the scope drops and `ensures` checks; site: the `?`
 
 **Signals.** The compiler emits a C-ABI stub `__stave_signal(sig: int, info: *siginfo, uctx: *void)`
 that calls `runtime.panic.on_signal(sig: usize, info: usize, uctx: usize) -> never`; its address is
-the `signal_handler_addr()` intrinsic. A SIGSEGV with `si_addr` in `[guard_lo, guard_hi)` reports
-`StackOverflow` at the faulting fn's name token (PC table); any other SIGSEGV/SIGBUS re-raises with
-the default action. Frames larger than `runtime.config.GUARD` (64 KiB) must be probed page by page
+the `signal_handler_addr()` intrinsic. A SIGSEGV fault (`si_code` > 0) with `si_addr` in
+`[guard_lo, guard_hi)` reports `StackOverflow` at the faulting fn's name token (PC table); any
+other SIGSEGV/SIGBUS prints `signal: <SIGSEGV|SIGBUS> at <file>:<line>:<col> in <fn> (thread <n>),
+address 0x<a>, pc 0x<pc>` (`sent by pid <p>` for a sent one, `address unknown` for `SI_KERNEL`) and re-raises with the default action;
+while another thread owns `panicking` it prints nothing and waits for that thread to end the process. Frames larger than `runtime.config.GUARD` (64 KiB) must be probed page by page
 by the prologue, or an overflow can jump the guard. A fn on a call cycle that calls other code
 off its cycle reads its reserve below its frame at entry every 60 KiB (contracts/intrinsics.md
 "reserve table"), which needs a guard of at least 64 KiB on every stack.
@@ -103,8 +105,8 @@ block's `alt_top` unless it is already in that stack or `alt_size` is 0 (contrac
 trap during the report stays there and exits in `begin`; a fault during the report (one that
 runs past its guard) ends the process in `on_signal` with exit 101, and so does a second entry of
 `on_signal` on one thread (a fault in the handler itself). A fault that is no stack overflow
-gets the default action: SIGSEGV/SIGBUS reset, the signal raised again, then a fault of the
-handler's own thread, so the process is killed by a signal, never a normal exit. The report blocks SIGPIPE, so
+gets the default action: SIGSEGV/SIGBUS reset, the signal raised again at the handler's own
+thread (`tgkill`), then a fault of it, so the process is killed by a signal, never a normal exit. The report blocks SIGPIPE, so
 a write to a closed stderr keeps exit 101. `runtime.panic.install` writes main's two words,
 `runtime.thread.start` a thread's, before any user code runs on it; a thread whose
 `sigaltstack` fails panics in `runtime.thread.entry` before its body.

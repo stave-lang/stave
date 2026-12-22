@@ -1,0 +1,13 @@
+//~ EXIT 139
+//~ INTERP-REPORT out-of-bounds
+//~ STDERR-CONTAINS "signal: SIGSEGV at fault_signal_main.stv:10:4 in main.main (thread 0), address 0x10, pc 0x"
+// A load from an unmapped address is no panic: one line names the signal, the fn holding the
+// faulting instruction (at its name token), the thread, the address and the pc, then SIGSEGV's
+// default action ends the process (status 128 + 11).
+import std.io;
+
+// main itself faults: an inlined callee would be named as main in a release build
+fn main() {
+    let v = unsafe("address 16 is never mapped: the load faults") *(16usize as *const u64);
+    io.print(f"{v}\n");
+}

@@ -1,0 +1,23 @@
+// The cost of one empty `par_for` call: CALLS calls of `par_for(0, workers(), ..)` with a body
+// that does nothing, timed here so that process start is not in the number. Each call creates and
+// joins its workers, so the figure is what a loop must beat before running in parallel pays.
+// Prints `par_for workers=W calls=C total_ns=T ns_per_call=P`; bench/run.sh reads it.
+import std.io;
+import std.thread;
+import std.time;
+
+const CALLS: u64 = 1000;
+
+fn main() -> i32 {
+    let w = thread.workers();
+    // the first call also pays for the cpu_count probe
+    thread.par_for(0, w, fn(i: usize) {});
+    let t0 = time.now_ns();
+    for _ in 0..CALLS {
+        thread.par_for(0, w, fn(i: usize) {});
+    }
+    let total = time.now_ns() - t0;
+    let each = total / CALLS;
+    io.print(f"par_for workers={w} calls={CALLS} total_ns={total} ns_per_call={each}\n");
+    return 0;
+}

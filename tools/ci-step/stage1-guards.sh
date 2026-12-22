@@ -20,13 +20,29 @@
 #   dup          `dup` on the planted package tests/dup/report prints expected.txt for 1, 7, and
 #                the default thread count; `--write-baseline` writes baseline.txt; the baseline
 #                passes its own tree; a planted duplicate fails (exit 1) naming the fn to call; a
-#                class that goes away passes with a note; bad baselines and flags exit 2.
+#                class that goes away passes with a note; a 40-deep fn type DAG over `u8`
+#                (tests/conformance/run/doubling_fn_type.stv) exits 0 with no class; bad baselines
+#                and flags exit 2.
 #   schema       Every `check --diagnostics json` line of every tests/conformance/*/neg_*.stv
 #                validates against contracts/diagnostics.schema.json and the rules beyond it
 #                (tools/ci-step/guards/diag-schema.pl: needs perl with JSON::PP).
 #   limits       A source file over 4 GiB is one E0002; bracket depth 10,000 is accepted and
 #                10,001 is E0006 then E0005 only; an unbalanced and too deep file is E0016 only;
 #                a 100,000-long unary chain and else-if chain format (`fmt`, twice: equal).
+#   faults       Runtime fault handling against another process (x86-64 with python3; skipped
+#                elsewhere): tests/runtime-faults/*.stv built, then run by
+#                tools/ci-step/guards/faults.py. A SIGBUS sent to a spawned thread ends the
+#                process by SIGBUS after its `signal:` line; a sent SIGSEGV whose word lies in
+#                main's guard is no StackOverflow; a panic on a full non-blocking stderr pipe is
+#                written once the pipe drains, and exits 101 in time when it never does; a
+#                refused arch_prctl or sigaltstack (seccomp) prints the start-up lines naming
+#                it; a refused 128-byte sched_getaffinity buffer leaves the worker count
+#                unchanged; threads failing at once end with one whole line or report; a file
+#                time after 2554 (tmpfs) is the largest u64; SIGSEGV and SIGBUS sent while a
+#                fault's line waits on a full stderr (to the waiting thread or to the others)
+#                leave the line whole and the exit by SIGSEGV; dispatch trace lines on a stderr
+#                that never drains wait once in all; a non-canonical load prints `address
+#                unknown`. A check the host cannot set up prints a `skip` line.
 # stage1 is STAVE_STAGE1_BIN=PATH (or STAGE1=PATH), else built from this tree by the pinned seed
 # (tools/ci-step/seed.sh fetch). Every compiler run is under `timeout 300`.
 # Prints one line per section and `stage1-guards: ok (...)`; any failure prints a `FAIL` line.
@@ -39,11 +55,11 @@ OUT="$ROOT/target/stage1-guards"
 CONF="$ROOT/tests/conformance"
 PINNED="$CONF/dumps/_lib"
 DUP="$ROOT/tests/dup"
-ALL="borrowcheck langmd effects loops dup schema fix limits"
+ALL="borrowcheck langmd effects loops dup schema fix limits faults"
 sections="${*:-$ALL}"
 
 usage() {
-  echo "usage: stage1-guards.sh [borrowcheck|langmd|effects|loops|dup|schema|fix|limits]..." >&2
+  echo "usage: stage1-guards.sh [borrowcheck|langmd|effects|loops|dup|schema|fix|limits|faults]..." >&2
   exit 2
 }
 for s in $sections; do
@@ -387,6 +403,13 @@ sec_dup() {
   if expect_rc "dup fewer classes" 0 && no_out "dup fewer classes"; then
     err_has "dup fewer classes" "1 baseline classes no longer occur" || true
   fi
+  # a 40-deep fn type DAG over `u8` (std's methods make it a `Self` type): 3^40 leaves as a tree
+  dd="$OUT/dup-deep"
+  mkdir -p "$dd/src"
+  printf '%s\n' 'name = "deep"' 'kind = "bin"' 'version = "0.1.0"' >"$dd/stave.toml"
+  cp "$CONF/run/doubling_fn_type.stv" "$dd/src/main.stv"
+  s1 "$ROOT" dup "$dd"
+  if expect_rc "dup doubling fn type" 0; then out_has "dup doubling fn type" "dup: 0 classes (0 exact, 0 up to Self) over " || true; fi
   # usage errors
   s1 "$PINNED" dup "$r" --baseline "$r/no-such-baseline.txt"
   expect_rc "dup missing baseline" 2 || true
@@ -612,6 +635,30 @@ sec_limits() {
     fi
   done
   echo "stage1-guards: limits: done"
+}
+
+sec_faults() {
+  w="$OUT/faults"
+  mkdir -p "$w"
+  if [ "$(uname -m)" != x86_64 ] || ! command -v python3 >/dev/null 2>&1; then
+    echo "stage1-guards: faults: skipped (needs python3 on x86-64)"
+    return 0
+  fi
+  for p in ready_loop ready_thread unwrap_none workers fault_all mtime fault_main dispatch_trace; do
+    s1 "$ROOT" build "$ROOT/tests/runtime-faults/$p.stv" -o "$w/$p"
+    expect_rc "build $p" 0 || return 0
+  done
+  timeout 900 python3 -I "$ROOT/tools/ci-step/guards/faults.py" "$w" >"$w/report" 2>&1 || :
+  checks=$((checks + $(grep -vc '^skip ' "$w/report" || :)))
+  while IFS= read -r l; do
+    case "$l" in
+      "ok "*) ;;
+      "skip "*) echo "stage1-guards: faults: $l" ;;
+      *) bad "$l" ;;
+    esac
+  done <"$w/report"
+  grep -q '^ok ' "$w/report" || bad "faults.py reported no check"
+  echo "stage1-guards: faults: done"
 }
 
 for s in $sections; do

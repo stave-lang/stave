@@ -1,0 +1,12 @@
+// A spawned thread prints `ready`, then spins until a signal ends the process; main waits in the
+// scope's join.
+import std.io;
+
+fn main() {
+    scope {
+        spawn {
+            io.print("ready\n");
+            loop {}
+        }
+    }
+}

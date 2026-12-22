@@ -1,0 +1,14 @@
+// Twenty dispatched copies (`copy_from` of 2 KiB): with STAVE_DISPATCH_TRACE set, each writes its
+// dispatch line to stderr. Prints 140.
+import std.io;
+
+fn main() {
+    let src: [u8; 2048] = [7; 2048];
+    let mut h: u64 = 0;
+    for k in 0..20usize {
+        let mut dst: [u8; 2048] = [0; 2048];
+        (&mut dst[0..2048]).copy_from(&src[0..2048]);
+        h = h +% (dst[k] as u64);
+    }
+    io.print(f"{h}\n");
+}

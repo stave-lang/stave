@@ -1,6 +1,7 @@
 // Unit tests for `form`: structural equivalence of canonical SSA bodies, commutative vs
 // non-commutative ops, constants, types (`SelfTypes`), block params, terminators, closures,
 // site-parameter elision, `same_code` fixpoint, and non-equal mutants.
+import bytes;
 import canon;
 import form;
 import model;
@@ -12,7 +13,11 @@ import std.mem;
 import std.vec;
 
 fn load(src: &str) -> model.Module {
-    let ld = read.read(mem.str_bytes(src));
+    return load_bytes(mem.str_bytes(src));
+}
+
+fn load_bytes(src: &[u8]) -> model.Module {
+    let ld = read.read(src);
     debug.assert(ld.errs.len() == 0, "test_form: input rejected");
     let read.Loaded.{ m, errs: _, hdr_line: _, ty_line: _, st_line: _, da_line: _, fn_line: _, blk_line: _, blk_tline: _, ins_line: _ } = ld;
     return m;
@@ -104,12 +109,13 @@ test fn self_types_and_methods_up_to_self() {
     cx.label.push_row(mem.str_bytes("-.get"));
     cx.label.push_row(mem.str_bytes("-.twice"));
     cx.label.push_row(mem.str_bytes("-.other"));
-    let sa = form.SelfTypes.new(&m, 1);
-    let sb = form.SelfTypes.new(&m, 2);
+    let mut keys = form.self_keys();
+    let sa = form.SelfTypes.new(&m, 1, &mut keys);
+    let sb = form.SelfTypes.new(&m, 2, &mut keys);
     let a0 = text_of(&m, 0, &sa, &cx);
     let b0 = text_of(&m, 2, &sb, &cx);
     debug.assert(a0.as_slice().eq(b0.as_slice()), "ref Self methods match");
-    debug.assert(has(a0.as_slice(), "fn((ref Self)) -> t0\n"), "(ref Self) spelled");
+    debug.assert(has(a0.as_slice(), "fn((s0)) -> t0\n"), "ref Self spelled by its shared id");
     let a1 = text_of(&m, 1, &sa, &cx);
     let b1 = text_of(&m, 3, &sb, &cx);
     let b4 = text_of(&m, 4, &sb, &cx);
@@ -133,4 +139,71 @@ test fn same_code_joins_equal_callee_chains() {
     let w4 = text_of(&m, 4, &s, &cx);
     debug.assert(w0.as_slice().eq(w1.as_slice()), "equal after same_code");
     debug.assert(!w0.as_slice().eq(w4.as_slice()), "distinct leaf callee stays distinct");
+}
+
+// `n` nested fn types `fn(P, P) -> P` from `P = t<base>`, numbered from `t<first>`; level `odd`
+// takes one param. Returns the outermost type.
+fn push_chain(o: &mut vec.Vec<u8>, base: u32, first: u32, n: usize, odd: usize) -> u32 {
+    let mut p = base;
+    for i in 0..n {
+        let k = first + (i as% u32);
+        bytes.push_str(o, "type t");
+        bytes.push_u32(o, k);
+        bytes.push_str(o, " fntype t");
+        bytes.push_u32(o, p);
+        if i != odd {
+            bytes.push_str(o, " t");
+            bytes.push_u32(o, p);
+        }
+        bytes.push_str(o, " -> t");
+        bytes.push_u32(o, p);
+        o.push(10);
+        p = k;
+    }
+    return p;
+}
+
+fn push_hold(o: &mut vec.Vec<u8>, f: u32, path: &str, self_ty: u32, arg: u32) {
+    bytes.push_str(o, "fn @");
+    bytes.push_u32(o, f);
+    o.push(32);
+    bytes.push_str(o, path);
+    bytes.push_str(o, "(t");
+    bytes.push_u32(o, self_ty);
+    bytes.push_str(o, ", t");
+    bytes.push_u32(o, arg);
+    bytes.push_str(o, ") -> t0 {\nb0(%0: t");
+    bytes.push_u32(o, self_ty);
+    bytes.push_str(o, ", %1: t");
+    bytes.push_u32(o, arg);
+    bytes.push_str(o, "):\n  ret 0\n}\n");
+}
+
+const DEPTH: usize = 40;
+
+// Spelled out, the type of `hold`'s second param has 3^DEPTH spellings of `Self`.
+test fn deep_self_types_are_spelled_once() {
+    let mut src = vec.Vec::<u8>.new();
+    bytes.push_str(&mut src, "stave.ir 4 \"x86_64-linux-v2\" debug checked\ndecl d0 struct app.A\ndecl d1 struct app.B\ndecl d2 struct app.C\ntype t0 int s 64\ntype t1 adt d0\ntype t2 adt d1\ntype t3 adt d2\n");
+    let n = DEPTH as% u32;
+    let ta = push_chain(&mut src, 1, 4, DEPTH, DEPTH);
+    let tb = push_chain(&mut src, 2, 4 + n, DEPTH, DEPTH);
+    let tc = push_chain(&mut src, 3, 4 + 2 * n, DEPTH, DEPTH / 2);
+    bytes.push_str(&mut src, "shape t1 struct t0\nshape t2 struct t0\nshape t3 struct t0\n");
+    push_hold(&mut src, 0, "app.A.hold", 1, ta);
+    push_hold(&mut src, 1, "app.B.hold", 2, tb);
+    push_hold(&mut src, 2, "app.C.hold", 3, tc);
+    push_hold(&mut src, 3, "app.B.other", 2, ta);
+    let m = load_bytes(src.as_slice());
+    let cx = form.empty_callees();
+    let mut keys = form.self_keys();
+    let sa = form.SelfTypes.new(&m, 1, &mut keys);
+    let sb = form.SelfTypes.new(&m, 2, &mut keys);
+    let sc = form.SelfTypes.new(&m, 3, &mut keys);
+    let a = text_of(&m, 0, &sa, &cx);
+    let b = text_of(&m, 1, &sb, &cx);
+    debug.assert(a.as_slice().eq(b.as_slice()), "same structure over Self matches");
+    debug.assert(a.len() < 256, "a type over Self is spelled by one id");
+    debug.assert(!a.as_slice().eq(text_of(&m, 2, &sc, &cx).as_slice()), "one level apart differs");
+    debug.assert(!b.as_slice().eq(text_of(&m, 3, &sb, &cx).as_slice()), "another type's chain differs");
 }
