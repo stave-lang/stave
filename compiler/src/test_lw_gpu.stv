@@ -7,6 +7,7 @@ import ir.generated.ir_text_terminals as irt;
 import ir.load;
 import ir.model;
 import ir.read;
+import ir.test_bounds;
 import std.debug;
 import std.mem;
 import std.vec;
@@ -23,20 +24,6 @@ fn load_ir(lines: &[&str]) -> model.Module {
     let mut m = loaded_m;
     let _ = canon.canon_remap(&mut m);
     return m;
-}
-
-fn count_op(m: &model.Module, f: usize, op: u16) -> usize {
-    let mut n: usize = 0;
-    let blo = m.fn_blk_lo.as_slice()[f] as usize;
-    let nb = m.fn_blk_n.as_slice()[f] as usize;
-    for b in blo..blo + nb {
-        let il = m.blk_ins_lo.as_slice()[b] as usize;
-        let inn = m.blk_ins_n.as_slice()[b] as usize;
-        for i in il..il + inn {
-            if m.ins_op.as_slice()[i] == op { n = n + 1; }
-        }
-    }
-    return n;
 }
 
 fn count_store_of_func(m: &model.Module, f: usize) -> usize {
@@ -116,13 +103,13 @@ test fn devirtualize_local_and_nested_capture_and_drop_plumbing() {
     let k = find_fn(&m, "m.k");
     debug.assert(cg_drops.verify_msg(&mut m).len() == 0, "input valid");
     lw_gpu.devirtualize(&mut m);
-    debug.assert(count_op(&m, k, irt.IR_T_CALL_DOT_IND) == 0, "two-hop call.ind rewritten");
-    debug.assert(count_op(&m, k, irt.IR_T_KW_CALL) == 1, "direct call emitted");
+    debug.assert(test_bounds.count_op(&m, k, irt.IR_T_CALL_DOT_IND) == 0, "two-hop call.ind rewritten");
+    debug.assert(test_bounds.count_op(&m, k, irt.IR_T_KW_CALL) == 1, "direct call emitted");
     debug.assert(cg_drops.verify_msg(&mut m).len() == 0, "rewritten valid");
     debug.assert(lw_gpu.drop_dead_stores(&mut m), "dead closure plumbing dropped");
     let _ = canon.canon_remap(&mut m);
     let k2 = find_fn(&m, "m.k");
-    debug.assert(count_op(&m, k2, irt.IR_T_FN_DOT_MAKE) == 0, "dead fn.make removed");
+    debug.assert(test_bounds.count_op(&m, k2, irt.IR_T_FN_DOT_MAKE) == 0, "dead fn.make removed");
     debug.assert(cg_drops.verify_msg(&mut m).len() == 0, "cleaned valid");
 }
 
@@ -160,8 +147,8 @@ test fn devirtualize_nested_nocap_o_func_and_drop_store() {
     let k = find_fn(&m, "m.k");
     debug.assert(cg_drops.verify_msg(&mut m).len() == 0, "input valid");
     lw_gpu.devirtualize(&mut m);
-    debug.assert(count_op(&m, k, irt.IR_T_CALL_DOT_IND) == 0, "nested O_FUNC call.ind rewritten");
-    debug.assert(count_op(&m, k, irt.IR_T_KW_CALL) == 1, "direct call emitted");
+    debug.assert(test_bounds.count_op(&m, k, irt.IR_T_CALL_DOT_IND) == 0, "nested O_FUNC call.ind rewritten");
+    debug.assert(test_bounds.count_op(&m, k, irt.IR_T_KW_CALL) == 1, "direct call emitted");
     debug.assert(lw_gpu.drop_dead_stores(&mut m), "dead O_FUNC store dropped");
     let _ = canon.canon_remap(&mut m);
     let k2 = find_fn(&m, "m.k");
@@ -214,8 +201,8 @@ test fn devirtualize_sibling_mut_capture_does_not_escape_closure_field() {
     let k = find_fn(&m, "m.k");
     debug.assert(cg_drops.verify_msg(&mut m).len() == 0, "input valid");
     lw_gpu.devirtualize(&mut m);
-    debug.assert(count_op(&m, k, irt.IR_T_CALL_DOT_IND) == 0, "sibling mut write does not block field 0");
-    debug.assert(count_op(&m, k, irt.IR_T_KW_CALL) == 1, "direct call emitted");
+    debug.assert(test_bounds.count_op(&m, k, irt.IR_T_CALL_DOT_IND) == 0, "sibling mut write does not block field 0");
+    debug.assert(test_bounds.count_op(&m, k, irt.IR_T_KW_CALL) == 1, "direct call emitted");
     debug.assert(lw_gpu.drop_dead_stores(&mut m), "field 0 plumbing dropped");
     let _ = canon.canon_remap(&mut m);
     let k2 = find_fn(&m, "m.k");
@@ -246,7 +233,7 @@ test fn devirtualize_refuses_multi_store_and_escaped_write_and_nondom() {
     ];
     let mut mm = load_ir(&multi);
     lw_gpu.devirtualize(&mut mm);
-    debug.assert(count_op(&mm, find_fn(&mm, "m.k"), irt.IR_T_CALL_DOT_IND) == 1, "multi store stays indirect");
+    debug.assert(test_bounds.count_op(&mm, find_fn(&mm, "m.k"), irt.IR_T_CALL_DOT_IND) == 1, "multi store stays indirect");
 
     // 2. Indirect write through a loaded pointer to the same closure field.
     let aliased = [
@@ -278,7 +265,7 @@ test fn devirtualize_refuses_multi_store_and_escaped_write_and_nondom() {
     ];
     let mut ma = load_ir(&aliased);
     lw_gpu.devirtualize(&mut ma);
-    debug.assert(count_op(&ma, find_fn(&ma, "m.k"), irt.IR_T_CALL_DOT_IND) == 1, "aliased write stays indirect");
+    debug.assert(test_bounds.count_op(&ma, find_fn(&ma, "m.k"), irt.IR_T_CALL_DOT_IND) == 1, "aliased write stays indirect");
 
     // 3. Store in a block that does not dominate the load.
     let nondom = [
@@ -306,7 +293,7 @@ test fn devirtualize_refuses_multi_store_and_escaped_write_and_nondom() {
     ];
     let mut mn = load_ir(&nondom);
     lw_gpu.devirtualize(&mut mn);
-    debug.assert(count_op(&mn, find_fn(&mn, "m.k"), irt.IR_T_CALL_DOT_IND) == 1, "non-dominating store stays indirect");
+    debug.assert(test_bounds.count_op(&mn, find_fn(&mn, "m.k"), irt.IR_T_CALL_DOT_IND) == 1, "non-dominating store stays indirect");
 
     // 4. Value defined in a loop header stored in a conditional branch inside the loop.
     let loop_skip = [
@@ -344,7 +331,7 @@ test fn devirtualize_refuses_multi_store_and_escaped_write_and_nondom() {
     ];
     let mut ml = load_ir(&loop_skip);
     lw_gpu.devirtualize(&mut ml);
-    debug.assert(count_op(&ml, find_fn(&ml, "m.k"), irt.IR_T_CALL_DOT_IND) == 1, "loop-skippable def stays indirect");
+    debug.assert(test_bounds.count_op(&ml, find_fn(&ml, "m.k"), irt.IR_T_CALL_DOT_IND) == 1, "loop-skippable def stays indirect");
 }
 
 test fn devirtualize_cross_block_reversed_layout() {
@@ -375,8 +362,8 @@ test fn devirtualize_cross_block_reversed_layout() {
     let mut m = load_ir(&lines);
     let k = find_fn(&m, "m.k");
     lw_gpu.devirtualize(&mut m);
-    debug.assert(count_op(&m, k, irt.IR_T_CALL_DOT_IND) == 0, "reversed layout call.ind rewritten");
-    debug.assert(count_op(&m, k, irt.IR_T_KW_CALL) == 1, "reversed layout direct call emitted");
+    debug.assert(test_bounds.count_op(&m, k, irt.IR_T_CALL_DOT_IND) == 0, "reversed layout call.ind rewritten");
+    debug.assert(test_bounds.count_op(&m, k, irt.IR_T_KW_CALL) == 1, "reversed layout direct call emitted");
     debug.assert(cg_drops.verify_msg(&mut m).len() == 0, "reversed layout stays valid");
 }
 
@@ -423,8 +410,8 @@ test fn devirtualize_aggregate_load_escapes_ref_field() {
     let k = find_fn(&m, "m.k");
     debug.assert(cg_drops.verify_msg(&mut m).len() == 0, "input valid");
     lw_gpu.devirtualize(&mut m);
-    debug.assert(count_op(&m, k, irt.IR_T_CALL_DOT_IND) == 1, "aggregate load escapes ref field");
-    debug.assert(count_op(&m, k, irt.IR_T_KW_CALL) == 0, "does not miscompile to f1");
+    debug.assert(test_bounds.count_op(&m, k, irt.IR_T_CALL_DOT_IND) == 1, "aggregate load escapes ref field");
+    debug.assert(test_bounds.count_op(&m, k, irt.IR_T_KW_CALL) == 0, "does not miscompile to f1");
 }
 
 test fn devirtualize_and_drop_refuse_truncated_origin_chain() {
@@ -459,7 +446,7 @@ test fn devirtualize_and_drop_refuse_truncated_origin_chain() {
     let k = find_fn(&m, "m.k");
     debug.assert(cg_drops.verify_msg(&mut m).len() == 0, "truncated devirt IR valid");
     lw_gpu.devirtualize(&mut m);
-    debug.assert(count_op(&m, k, irt.IR_T_CALL_DOT_IND) == 1, "truncated chain stays indirect");
+    debug.assert(test_bounds.count_op(&m, k, irt.IR_T_CALL_DOT_IND) == 1, "truncated chain stays indirect");
 
     // Live store read through a 32-step cast chain in a closure function must not be dropped.
     let mut dl = vec.Vec::<u8>.new();
@@ -490,7 +477,7 @@ test fn devirtualize_and_drop_refuse_truncated_origin_chain() {
     let _ = canon.canon_remap(&mut m2);
     debug.assert(cg_drops.verify_msg(&mut m2).len() == 0, "truncated drop IR valid");
     debug.assert(!lw_gpu.drop_dead_stores(&mut m2), "truncated chain skips dead-store removal");
-    debug.assert(count_op(&m2, find_fn(&m2, "m.k"), irt.IR_T_KW_STORE) == 1, "live store retained");
+    debug.assert(test_bounds.count_op(&m2, find_fn(&m2, "m.k"), irt.IR_T_KW_STORE) == 1, "live store retained");
 }
 
 test fn drop_dead_stores_removes_unused_raw_ptr_load_and_func_store() {
@@ -519,8 +506,8 @@ test fn drop_dead_stores_removes_unused_raw_ptr_load_and_func_store() {
     let k = find_fn(&m, "m.k");
     debug.assert(cg_drops.verify_msg(&mut m).len() == 0, "input valid");
     lw_gpu.devirtualize(&mut m);
-    debug.assert(count_op(&m, k, irt.IR_T_CALL_DOT_IND) == 0, "raw ptr call.ind rewritten");
-    debug.assert(count_op(&m, k, irt.IR_T_KW_CALL) == 1, "direct call emitted");
+    debug.assert(test_bounds.count_op(&m, k, irt.IR_T_CALL_DOT_IND) == 0, "raw ptr call.ind rewritten");
+    debug.assert(test_bounds.count_op(&m, k, irt.IR_T_KW_CALL) == 1, "direct call emitted");
     debug.assert(lw_gpu.drop_dead_stores(&mut m), "dead raw ptr load and func store dropped");
     let _ = canon.canon_remap(&mut m);
     let k2 = find_fn(&m, "m.k");
@@ -561,12 +548,12 @@ test fn devirtualize_forwards_whole_make_field_load() {
     let k = find_fn(&m, "m.k");
     debug.assert(cg_drops.verify_msg(&mut m).len() == 0, "input valid");
     lw_gpu.devirtualize(&mut m);
-    debug.assert(count_op(&m, k, irt.IR_T_CALL_DOT_IND) == 0, "whole-make field call.ind rewritten");
-    debug.assert(count_op(&m, k, irt.IR_T_KW_CALL) == 1, "direct call emitted");
+    debug.assert(test_bounds.count_op(&m, k, irt.IR_T_CALL_DOT_IND) == 0, "whole-make field call.ind rewritten");
+    debug.assert(test_bounds.count_op(&m, k, irt.IR_T_KW_CALL) == 1, "direct call emitted");
     debug.assert(lw_gpu.drop_dead_stores(&mut m), "dead whole-make slot store dropped");
     let _ = canon.canon_remap(&mut m);
     let k2 = find_fn(&m, "m.k");
-    debug.assert(count_op(&m, k2, irt.IR_T_KW_STORE) == 1, "only env store remains");
+    debug.assert(test_bounds.count_op(&m, k2, irt.IR_T_KW_STORE) == 1, "only env store remains");
     debug.assert(cg_drops.verify_msg(&mut m).len() == 0, "cleaned valid");
 }
 
@@ -608,7 +595,7 @@ test fn devirtualize_loop_header_def_when_store_dominates_load() {
     let k = find_fn(&m, "m.k");
     debug.assert(cg_drops.verify_msg(&mut m).len() == 0, "input valid");
     lw_gpu.devirtualize(&mut m);
-    debug.assert(count_op(&m, k, irt.IR_T_CALL_DOT_IND) == 0, "dominating store in loop forwards");
-    debug.assert(count_op(&m, k, irt.IR_T_KW_CALL) == 1, "direct call emitted");
+    debug.assert(test_bounds.count_op(&m, k, irt.IR_T_CALL_DOT_IND) == 0, "dominating store in loop forwards");
+    debug.assert(test_bounds.count_op(&m, k, irt.IR_T_KW_CALL) == 1, "direct call emitted");
     debug.assert(cg_drops.verify_msg(&mut m).len() == 0, "rewritten valid");
 }

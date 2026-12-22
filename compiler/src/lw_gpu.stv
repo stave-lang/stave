@@ -39,6 +39,7 @@ import opt.expand;
 import opt.facts;
 import prims.col;
 import prims.ragged;
+import prims.search;
 import ptx.cx;
 import ptx.module;
 import std.idx;
@@ -194,10 +195,6 @@ const FIELD_NONE: u32 = idx.NONE;
 const FIELD_ANY: u32 = 0xffff_fffe;
 const MAX_RESOLVE_STEPS: u32 = 32;
 
-fn loc_key(slot: u32, field: u32) -> u64 {
-    return ((slot as u64) << 32) | (field as u64);
-}
-
 fn val_ty(m: &model.Module, f: usize, v: u32) -> u32 {
     if v == NONE || v >= m.fn_val_n.as_slice()[f] { return NONE; }
     return m.val_ty.as_slice()[m.fn_val_lo.as_slice()[f] as usize + v as usize];
@@ -256,7 +253,7 @@ fn mark_loc(w: &mut [bool], any_f: &mut [bool], f_map: &mut umap.Map, s: u32, fl
         w[su] = true;
         return true;
     }
-    let k = loc_key(s, fld);
+    let k = search.pair(s, fld);
     if f_map.get(k) != NONE { return false; }
     let _ = f_map.insert(k, 1);
     any_f[su] = true;
@@ -268,7 +265,7 @@ fn has_loc(w: &[bool], any_f: &[bool], f_map: &umap.Map, s: u32, fld: u32) -> bo
     let su = s as usize;
     if w[su] { return true; }
     if fld == FIELD_NONE || fld == FIELD_ANY { return any_f[su]; }
-    return f_map.get(loc_key(s, fld)) != NONE;
+    return f_map.get(search.pair(s, fld)) != NONE;
 }
 
 fn is_esc(li: &LocInfo, s: u32, fld: u32) -> bool {
@@ -576,7 +573,7 @@ fn analyze_locs(m: &model.Module, f: usize, sh: &[u32], rm: &[bool]) -> LocInfo 
                         li.whole_blk.as_mut_slice()[ds as usize] = b as% u32;
                     } else {
                         li.any_field_store.as_mut_slice()[ds as usize] = true;
-                        let key = loc_key(ds, df);
+                        let key = search.pair(ds, df);
                         let row = li.field_map.get(key);
                         if row == NONE {
                             let nr = li.f_cnt.len() as% u32;
@@ -760,7 +757,7 @@ fn resolve_val(m: &model.Module, f: usize, li: &LocInfo, g: &cfg.Cfg, k0: u8, id
                 vk = m.opnd_kind.as_slice()[sol + 1];
                 vid = m.opnd_id.as_slice()[sol + 1];
             } else if li.whole_cnt.as_slice()[s as usize] == 0 {
-                let row = li.field_map.get(loc_key(s, fld));
+                let row = li.field_map.get(search.pair(s, fld));
                 if row == NONE || li.f_cnt.as_slice()[row as usize] != 1 { return (k0, id0); }
                 si = li.f_ins.as_slice()[row as usize];
                 sb = li.f_blk.as_slice()[row as usize];
