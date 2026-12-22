@@ -1,7 +1,7 @@
 # Contract: host-service channel (internal ABI v3)
 
 This is the protocol between the device runtime (`runtime-gpu/gpu/channel.stv`) and the host shim
-(`crates/stave-gpu-shim`). It is internal: user code never sees it. It is versioned by
+(`runtime-gpu/shim`). It is internal: user code never sees it. It is versioned by
 `shim_abi_version` in the image, and the shim refuses a mismatch with exit 125. Requests go
 through mapped host memory, replies through device memory.
 
@@ -163,12 +163,14 @@ once. Closing the sink's handle also clears the sink in the shim.
 
 ## Shim and image
 
-- **Install**: release packaging puts the two prebuilt shims at
-  `<stave install>/lib/stave/shim-base-<build id>` and `<stave install>/lib/stave/shim-ptx-<build id>`.
-  `<stave install>` is the parent of the directory that holds the running `stave` executable, and
-  `<build id>` is that compiler's build id, so a compiler only finds the shims built with it.
-  `STAVE_SHIM_DIR` overrides the directory (tests). A missing shim is an internal compiler error
-  (exit 3) naming the path.
+- **Install**: release packaging puts the prebuilt shim at
+  `<stave install>/lib/stave/gpu-shim-<version>`. `<stave install>` is the parent of the directory
+  that holds the running `stave` executable, and `<version>` is that compiler's version, so a
+  compiler only finds the shim built with it. `STAVE_SHIM_DIR` overrides the directory (no
+  fallback). When `STAVE_SHIM_DIR` is unset and no installed shim is found, the compiler builds
+  `gpu-shim-<version>` in process from `runtime-gpu/shim` and caches it ([cli.md](cli.md)). A
+  missing, unreadable, or invalid shim exits 2 naming the path; exit 3 is reserved for a failure
+  when embedding into an already-checked shim.
 - **Embedding**: `stave build` writes a byte copy of the selected shim and appends the GPU image as
   the section `.stave.gpu` (`SHT_PROGBITS`, not `SHF_ALLOC`, so it is never loaded into memory),
   rewriting the section header table at the end of the file. The output is mode 0755 and

@@ -1,10 +1,12 @@
 // Tests of the `gpu-sm86` host shim lookup (`build_cmd.gpu_shim_from`): the tailored errors of
 // each lookup source, the in-process build from the library directory, and its cache.
 import build_cmd;
+import files;
 import fmt_cmd;
 import loops_cmd;
 import paths;
 import shim_cache;
+import source;
 import test_kit;
 import text;
 import obj.shim_embed;
@@ -75,6 +77,32 @@ test fn shim_cache_key_separates_inputs() {
     debug.assert(test_kit.has(na.as_bytes(), "gpu-shim-0.1.0-"), "name names the build id");
     debug.assert(!text.eq(na.as_bytes(), nb.as_bytes()), "input boundaries are part of the key");
     debug.assert(text.eq(na.as_bytes(), nc.as_bytes()), "same inputs, same key");
+}
+
+fn file_list_with_manifests(a: &str, b: &str) -> files.FileList {
+    let mut fl = files.FileList.empty();
+    fl.man_abs.push(string.String.from_str("/p/a/stave.toml"));
+    fl.man_bytes.extend_from_slice(mem.str_bytes(a));
+    fl.man_off.push(fl.man_bytes.len() as u64);
+    fl.man_abs.push(string.String.from_str("/p/b/stave.toml"));
+    fl.man_bytes.extend_from_slice(mem.str_bytes(b));
+    fl.man_off.push(fl.man_bytes.len() as u64);
+    return fl;
+}
+
+test fn shim_cache_key_separates_manifest_boundaries() {
+    let mut off = vec.Vec::<u64>.new();
+    off.push(0);
+    let set = source.SourceSet.{ bytes: vec.Vec::<u8>.new(), file_off: off, read_err: vec.Vec::<u8>.new() };
+    let id = mem.str_bytes("compiler-id");
+    let fl1 = file_list_with_manifests("name = \"a\"\nkind = \"lib\"\n", "name = \"b\"\n");
+    let fl2 = file_list_with_manifests("name = \"a\"\n", "kind = \"lib\"\nname = \"b\"\n");
+    let fl3 = file_list_with_manifests("name = \"a\"\nkind = \"lib\"\n", "name = \"b\"\n");
+    let k1 = build_cmd.shim_entry(id, &fl1, &set, "x86_64-linux");
+    let k2 = build_cmd.shim_entry(id, &fl2, &set, "x86_64-linux");
+    let k3 = build_cmd.shim_entry(id, &fl3, &set, "x86_64-linux");
+    debug.assert(k1.len() > 0 && !text.eq(k1.as_bytes(), k2.as_bytes()), "manifest boundaries are part of the cache key");
+    debug.assert(text.eq(k1.as_bytes(), k3.as_bytes()), "same manifests, same cache key");
 }
 
 // Removes the files in `dir`, then `dir`.

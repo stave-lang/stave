@@ -8,7 +8,7 @@ this contract and must stay within 400 tokens.
 ```text
 stave build --target gpu-sm86 [--release] [--alloc-check] [--timings]
 stave run   --target gpu-sm86 [--release] [--alloc-check] [-- ARGS...]
-stave test  --target gpu-sm86        # E1001 (not run) on a host without a usable GPU
+stave test  --target gpu-sm86        # refused (exit 2); see cli.md
 ```
 
 - The source is the same as for CPU targets. There is no new syntax and no new keyword.

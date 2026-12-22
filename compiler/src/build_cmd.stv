@@ -2255,7 +2255,7 @@ fn build_shim(lib: &str, src: &str, cache_dir: Option<&str>, err: &mut vec.Vec<u
 // The cache entry name of a shim build: the compiler `id`, the target, and every source and
 // manifest (path and text) of the build. Empty (no caching) when a source could not be read: its
 // text is not known, so neither is the build's.
-fn shim_entry(id: &[u8], fl: &files.FileList, set: &source.SourceSet, target: &str) -> string.String {
+pub fn shim_entry(id: &[u8], fl: &files.FileList, set: &source.SourceSet, target: &str) -> string.String {
     for f in 0..set.files() {
         if set.read_err.as_slice()[f] != source.READ_OK { return string.String.new(); }
     }
@@ -2266,8 +2266,12 @@ fn shim_entry(id: &[u8], fl: &files.FileList, set: &source.SourceSet, target: &s
         k.add_str(fl.abs_path.get_ref(f).as_str());
         k.add(set.file(f));
     }
-    for m in 0..fl.man_abs.len() { k.add_str(fl.man_abs.get_ref(m).as_str()); }
-    k.add(fl.man_bytes.as_slice());
+    for m in 0..fl.man_abs.len() {
+        let lo = fl.man_off.as_slice()[m] as usize;
+        let hi = fl.man_off.as_slice()[m + 1] as usize;
+        k.add_str(fl.man_abs.get_ref(m).as_str());
+        k.add(&fl.man_bytes.as_slice()[lo..hi]);
+    }
     return k.name(version.VERSION);
 }
 
