@@ -1063,7 +1063,7 @@ impl V {
             if !(c.k == vtypes.K_FLOAT && (c.fmt == vtypes.F32 || c.fmt == vtypes.F64)) { return self.fail_t(m, "fma on ", ty); }
             return self.check_operand(m, ol, ty) && self.check_operand(m, ol + 1, ty) && self.check_operand(m, ol + 2, ty);
         }
-        if op == ir_text_terminals.IR_T_KW_SHL || op == ir_text_terminals.IR_T_KW_SHR || op == ir_text_terminals.IR_T_SHL_DOT_WRAP {
+        if op == ir_text_terminals.IR_T_KW_SHL || op == ir_text_terminals.IR_T_KW_SHR || op == ir_text_terminals.IR_T_SHL_DOT_WRAP || op == ir_text_terminals.IR_T_SHR_DOT_WRAP {
             if !self.arity(n, 2) || !self.res(ty) { return false; }
             if vtypes.classify(m, ty).k != vtypes.K_INT { return self.fail_t(m, "shift of ", ty); }
             if !self.check_operand(m, ol, ty) { return false; }
@@ -1747,7 +1747,7 @@ impl V {
             if !ok { return false; }
             return self.args2(m, ol, ty);
         }
-        if op == ir_text_terminals.IR_T_VEC_DOT_SHL || op == ir_text_terminals.IR_T_VEC_DOT_SHR || op == ir_text_terminals.IR_T_VEC_DOT_SHL_DOT_WRAP {
+        if op == ir_text_terminals.IR_T_VEC_DOT_SHL || op == ir_text_terminals.IR_T_VEC_DOT_SHR || op == ir_text_terminals.IR_T_VEC_DOT_SHL_DOT_WRAP || op == ir_text_terminals.IR_T_VEC_DOT_SHR_DOT_WRAP {
             if !self.arity(n, 2) || !self.res(ty) { return false; }
             let (ok, _, _) = self.int_lanes(m, ty);
             if !ok || !self.check_operand(m, ol, ty) { return false; }

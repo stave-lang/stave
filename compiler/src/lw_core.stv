@@ -51,7 +51,7 @@ const LT_GARG_T: u8 = 8;
 const LT_GARG_ARR: u8 = 9;
 const LT_VECG: u8 = 10;
 
-static COMPOUND_CS: [u8; 17] = [
+static COMPOUND_CS: [u8; 18] = [
     terminals.T_PLUS_EQ,
     terminals.T_MINUS_EQ,
     terminals.T_STAR_EQ,
@@ -69,8 +69,9 @@ static COMPOUND_CS: [u8; 17] = [
     terminals.T_LT_LT_EQ,
     terminals.T_GT_GT_EQ,
     terminals.T_LT_LT_PERCENT_EQ,
+    terminals.T_GT_GT_PERCENT_EQ,
 ];
-static COMPOUND_BS: [u8; 17] = [
+static COMPOUND_BS: [u8; 18] = [
     terminals.T_PLUS,
     terminals.T_MINUS,
     terminals.T_STAR,
@@ -88,6 +89,7 @@ static COMPOUND_BS: [u8; 17] = [
     terminals.T_LT_LT,
     terminals.T_GT_GT,
     terminals.T_LT_LT_PERCENT,
+    terminals.T_GT_GT_PERCENT,
 ];
 // Effect bit mask for one `without(...)` name; `block` also sets `park` (bit 7).
 fn deny_eff_mask(txt: &[u8]) -> u8 {
@@ -104,7 +106,7 @@ fn deny_eff_mask(txt: &[u8]) -> u8 {
 
 // The binary operator token matching compound assignment token `op`, or 0.
 fn compound_bin(op: u8) -> u8 {
-    for i in 0..17usize {
+    for i in 0..18usize {
         if COMPOUND_CS[i] == op { return COMPOUND_BS[i]; }
     }
     return 0;

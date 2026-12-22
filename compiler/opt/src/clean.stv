@@ -50,8 +50,8 @@ const ID_R1: u8 = 8;     // `x op 1` is x
 const ID_ONES: u8 = 16;  // `x op ones` and `ones op x` are x
 const ID_Z0: u8 = 32;    // `x op 0` and `0 op x` are 0
 const ID_ZONES: u8 = 64; // `x op ones` and `ones op x` are ones
-const ID_OPS: [u16; 19] = [term.IR_T_KW_ADD, term.IR_T_ADD_DOT_WRAP, term.IR_T_ADD_DOT_SAT, term.IR_T_KW_SUB, term.IR_T_SUB_DOT_WRAP, term.IR_T_SUB_DOT_SAT, term.IR_T_KW_OR, term.IR_T_KW_XOR, term.IR_T_KW_SHL, term.IR_T_KW_SHR, term.IR_T_SHL_DOT_WRAP, term.IR_T_KW_ROTL, term.IR_T_KW_ROTR, term.IR_T_KW_MUL, term.IR_T_MUL_DOT_WRAP, term.IR_T_MUL_DOT_SAT, term.IR_T_KW_DIV, term.IR_T_KW_AND, term.IR_T_KW_SELECT];
-const ID_FLAGS: [u8; 19] = [ID_R0 | ID_L0, ID_R0 | ID_L0, ID_R0 | ID_L0, ID_R0, ID_R0, ID_R0, ID_R0 | ID_L0 | ID_ZONES, ID_R0 | ID_L0, ID_R0, ID_R0, ID_R0, ID_R0, ID_R0, ID_1 | ID_Z0, ID_1 | ID_Z0, ID_1 | ID_Z0, ID_R1, ID_ONES | ID_Z0, 0];
+const ID_OPS: [u16; 20] = [term.IR_T_KW_ADD, term.IR_T_ADD_DOT_WRAP, term.IR_T_ADD_DOT_SAT, term.IR_T_KW_SUB, term.IR_T_SUB_DOT_WRAP, term.IR_T_SUB_DOT_SAT, term.IR_T_KW_OR, term.IR_T_KW_XOR, term.IR_T_KW_SHL, term.IR_T_KW_SHR, term.IR_T_SHL_DOT_WRAP, term.IR_T_SHR_DOT_WRAP, term.IR_T_KW_ROTL, term.IR_T_KW_ROTR, term.IR_T_KW_MUL, term.IR_T_MUL_DOT_WRAP, term.IR_T_MUL_DOT_SAT, term.IR_T_KW_DIV, term.IR_T_KW_AND, term.IR_T_KW_SELECT];
+const ID_FLAGS: [u8; 20] = [ID_R0 | ID_L0, ID_R0 | ID_L0, ID_R0 | ID_L0, ID_R0, ID_R0, ID_R0, ID_R0 | ID_L0 | ID_ZONES, ID_R0 | ID_L0, ID_R0, ID_R0, ID_R0, ID_R0, ID_R0, ID_R0, ID_1 | ID_Z0, ID_1 | ID_Z0, ID_1 | ID_Z0, ID_R1, ID_ONES | ID_Z0, 0];
 
 // The compare that is false exactly when compare `op` is true: `eq ne` on any operands, `lt ge`
 // and `le gt` on operands that are no floats (a float compare with a NaN operand is false both
@@ -297,7 +297,7 @@ fn take(m: &model.Module, f: usize, w: &mut wides.Pool) -> Body from w {
 }
 
 fn is_shift(op: u16) -> bool {
-    return op == term.IR_T_KW_SHL || op == term.IR_T_KW_SHR || op == term.IR_T_SHL_DOT_WRAP;
+    return op == term.IR_T_KW_SHL || op == term.IR_T_KW_SHR || op == term.IR_T_SHL_DOT_WRAP || op == term.IR_T_SHR_DOT_WRAP;
 }
 
 fn fits(t: arith.IntTy, v: arith.I128) -> bool {
@@ -845,6 +845,7 @@ impl Body {
         let (k, hi, v) = self.int_const(m, lo + 1);
         if c.signed || !k || hi != 0 || v == 0 { return (false, 0); }
         if op == term.IR_T_KW_SHR && v < c.bits as u64 { return (true, max >> v); }
+        if op == term.IR_T_SHR_DOT_WRAP { return (true, max >> (v & (c.bits as u64 - 1))); }
         if op == term.IR_T_KW_DIV { return (true, max / v); }
         if op == term.IR_T_KW_REM { return (true, v - 1); }
         return (false, 0);
