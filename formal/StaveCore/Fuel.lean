@@ -82,6 +82,16 @@ theorem enterFn_mono {P : Prog} {f : FnId} {vs : List Val} {k k' : Fn → Env �
     | none => intro _; rfl
     | some E => exact hk fd E
 
+theorem evalPath_mono {ev ev' : Expr → Res Val} (hev : ∀ e, ev e ≠ .timeout → ev' e = ev e) :
+    ∀ {v : Val} {is : List Expr}, evalPath ev v is ≠ .timeout →
+      evalPath ev' v is = evalPath ev v is
+  | _, [], _ => rfl
+  | v, i :: is, h => by
+    simp only [evalPath] at h ⊢
+    exact Res.bind_mono h (hev i) fun _ h1 =>
+      Res.bind_mono h1 (fun _ => rfl) fun _ h2 =>
+        Res.bind_mono h2 (evalPath_mono hev) fun _ _ => rfl
+
 /-- All six functions at once, by induction on the smaller fuel `n`. -/
 theorem mono_all (P : Prog) (n : Nat) :
     (∀ m E e, n ≤ m → eval P n E e ≠ .timeout → eval P m E e = eval P n E e) ∧
@@ -135,7 +145,7 @@ theorem mono_all (P : Prog) (n : Nat) :
           exact Res.bind_mono h (IE E e) fun _ _ => rfl
         | index a i =>
           exact Res.bind_mono h (IE E _) fun _ h1 =>
-            Res.bind_mono h1 (IA E _) fun _ _ => rfl
+            Res.bind_mono h1 (evalPath_mono (IE E)) fun _ _ => rfl
         | len a =>
           exact Res.bind_mono h (IE E a) fun _ _ => rfl
     · intro m E es hnm h
@@ -181,8 +191,9 @@ theorem mono_all (P : Prog) (n : Nat) :
         | letS x mu τ e =>
           exact Res.bind_mono h (IE E e) fun _ _ => rfl
         | assign x idx e =>
-          exact Res.bind_mono h (IA E idx) fun _ h1 =>
-            Res.bind_mono h1 (IE E e) fun _ _ => rfl
+          exact Res.bind_mono h (fun _ => rfl) fun _ h1 =>
+            Res.bind_mono h1 (evalPath_mono (IE E)) fun _ h2 =>
+              Res.bind_mono h2 (IE E e) fun _ _ => rfl
         | expr e =>
           exact Res.bind_mono h (IE E e) fun _ _ => rfl
         | discard e =>

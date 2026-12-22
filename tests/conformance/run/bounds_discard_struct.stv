@@ -1,0 +1,35 @@
+//~ EXIT 101
+//~ STDOUT bounds_discard_struct.stdout
+//~ STDERR-CONTAINS "panic: Bounds at bounds_discard_struct.stv:33:30 in main.main (thread 0)"
+// A struct pattern of only `_` evaluates its scrutinee: `let P.{ a: _, b: _ } = ps[f()];` traps
+// at the `[`.
+import std.io;
+import std.vec;
+
+fn f(i: usize) -> usize {
+    io.print("f\n");
+    return i;
+}
+
+fn h(i: usize) -> usize {
+    io.print("h\n");
+    return i;
+}
+
+fn k(v: u8) -> u8 {
+    io.print("k\n");
+    return v;
+}
+
+struct P {
+    a: u8,
+    b: u16,
+}
+
+impl Copy for P {}
+
+fn main() -> i32 {
+    let ps: [P; 2] = [P.{ a: 1, b: 2 }; 2];
+    let P.{ a: _, b: _ } = ps[f(5)];
+    return 7;
+}

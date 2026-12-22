@@ -18,14 +18,6 @@ compiled program reports it.
 
 Statements that only feed the result hash (`scaffoldOf`) are not counted: they would count
 the hash's own `*%`, `>>` and `as%` as coverage.
-
-`order.after-oob` marks a trap raised by an operand of a place (a later index, or the right-hand
-side of an assignment) evaluated after an index of that place that is out of range and may be
-known to the compiler: the model evaluates every operand before the first bounds check, the
-compiler traps `Bounds` first when it knows the index. When every such index is a run-time
-value (`isOpq`) the event is `order.after-oob.rt`. `discard.index.oob` marks `let _ = a[i];`
-out of range with an index that is not a literal, which the compiled program lets pass when
-`i` is only known at run time; with literal indices it is `discard.index.oob.lit`.
 -/
 
 namespace Oracle
@@ -132,49 +124,7 @@ def tickCast (k : CastK) (t : IntTy) : Val → T Unit
   | .bool _ => tick s!"cast.{castName k}.bool.{tyName t}"
   | _ => pure ()
 
-def isBounds {α : Type} : Res α → Bool
-  | .trap .bounds => true
-  | _ => false
-
-/-! ## Run-time values and scaffolding -/
-
-/-- `((x as% T) +% z)` with `x` the input of the body fn: a value no compiler can know. -/
-def isOpq (sh : Option Shape) (cf : FnId) : Expr → Bool
-  | .bin (.arith .add .wrap) (.cast .wrap (.var x) _) (.lit _ _) =>
-    match sh with
-    | some s => s.body == cf && s.input == x
-    | none => false
-  | _ => false
-
-/-- The array lengths along the first elements of `v`, outermost first, `k` levels deep. A
-level under an empty array has no element to look at and is left out. -/
-def levelLens : Nat → Val → List Nat
-  | 0, _ => []
-  | k + 1, .arr vs =>
-    vs.length :: (match vs with
-      | w :: _ => levelLens k w
-      | [] => [])
-  | _ + 1, _ => []
-
-/-- Whether an index among `es`, with values `ks`, into `vb`, is out of range for its level and
-may be known to the compiler (not `isOpq`). A level of unknown length counts as out of range. -/
-def constOob (sh : Option Shape) (cf : FnId) (vb : Val) (ks : List Val) (es : List Expr) :
-    Bool :=
-  let ls := levelLens ks.length vb
-  (List.range ks.length).any fun j =>
-    let oob := match ls[j]?, (ks[j]?).bind Val.asIdx with
-      | some l, some v => decide (l ≤ v)
-      | _, _ => true
-    oob && !(isOpq sh cf (es.getD j (.blit true)))
-
-def tickAfterOob (cf : FnId) (vb : Val) (ks : List Val) (es : List Expr) : T Unit := do
-  let sh := (← get).shape
-  if constOob sh cf vb ks es then tick "order.after-oob"
-  else if isBounds (readAt vb ks) then tick "order.after-oob.rt"
-
-def isLit : Expr → Bool
-  | .lit _ _ => true
-  | _ => false
+/-! ## Scaffolding -/
 
 /-- A statement of the body fn that only feeds the result hash: an assignment to the hash, or
 the final `return (h as% i32)`. -/
@@ -205,6 +155,19 @@ def shapeOf (P : Prog) : Option Shape :=
         | _ => none
       some { body := b, input := x, hash := h }
     | _ => none
+
+/-- `evalPath` in `T`, running `onOob` when an index of this place is out of range (not when an
+index operand raises its own `bounds` trap). -/
+def tEvalPath (onOob : T Unit) (ev : Expr → T (Res Val)) : Val → List Expr → T (Res (List Val))
+  | _, [] => pure (.ok [])
+  | v, i :: is => do
+    rb (← ev i) fun k => do
+      match indexVal v k with
+      | .ok w => rb (← tEvalPath onOob ev w is) fun ks => pure (.ok (k :: ks))
+      | .trap .bounds => do onOob; pure (.trap .bounds)
+      | .trap k => pure (.trap k)
+      | .stuck => pure .stuck
+      | .timeout => pure .timeout
 
 mutual
 
@@ -253,28 +216,12 @@ def tEval (P : Prog) (cf : FnId) : Nat → Env → Expr → T (Res Val)
   | n + 1, E, .index a i => do
     let es := (idxChain (.index a i)).2
     rb (← tEval P cf n E (idxChain (.index a i)).1) fun vb => do
-      rb (← tEvalIdx P cf n E vb [] es es) fun ks => do
-        let r := readAt vb ks
-        tick (s!"index.read.d{ks.length}" ++ (if isBounds r then ".oob" else ""))
-        pure r
+      rb (← tEvalPath (tick s!"index.read.d{es.length}.oob") (tEval P cf n E) vb es) fun ks => do
+        tick s!"index.read.d{ks.length}"
+        pure (readAt vb ks)
   | n + 1, E, .len a => do
     rb (← tEval P cf n E a) fun va => do tick "len"; pure (lenVal va)
   termination_by structural n _ _ => n
-
-/-- `evalArgs` over the indices of a place into `vb`; `pre` holds the index values so far and
-`all` every index expression of the place. -/
-def tEvalIdx (P : Prog) (cf : FnId) :
-    Nat → Env → Val → List Val → List Expr → List Expr → T (Res (List Val))
-  | 0, _, _, _, _, _ => pure .timeout
-  | _ + 1, _, _, _, _, [] => pure (.ok [])
-  | n + 1, E, vb, pre, all, e :: es => do
-    let r ← tEval P cf n E e
-    match r with
-    | .trap _ => tickAfterOob cf vb pre all
-    | _ => pure ()
-    rb r fun v => do
-      rb (← tEvalIdx P cf n E vb (pre ++ [v]) all es) fun vs => pure (.ok (v :: vs))
-  termination_by structural n _ _ _ _ _ => n
 
 def tEvalArgs (P : Prog) (cf : FnId) : Nat → Env → List Expr → T (Res (List Val))
   | 0, _, _ => pure .timeout
@@ -321,26 +268,16 @@ def tExecS (P : Prog) (cf : FnId) : Nat → List Nat → Env → Stmt → T (Res
   | n + 1, here, E, .letS x _ _ e => markAt (.stmt cf here) do
     rb (← tEval P cf n E e) fun v => pure (.ok (.normal, (x, v) :: E))
   | n + 1, here, E, .assign x idx e => markAt (.stmt cf here) do
-    let old := (envGet E x).getD .unit
-    rb (← tEvalIdx P cf n E old [] idx idx) fun ks => do
-      let re ← tEval P cf n E e
-      match re with
-      | .trap _ => tickAfterOob cf old ks idx
-      | _ => pure ()
-      rb re fun v => do
-        let r := assignVal E x ks v
-        if !idx.isEmpty then
-          tick (s!"assign.d{idx.length}" ++ (if isBounds r then ".oob" else ""))
-        pure r
+    rb (varVal E x) fun old => do
+      let onOob := if !idx.isEmpty then tick s!"assign.d{idx.length}.oob" else pure ()
+      rb (← tEvalPath onOob (tEval P cf n E) old idx) fun ks => do
+        rb (← tEval P cf n E e) fun v => do
+          if !idx.isEmpty then tick s!"assign.d{idx.length}"
+          pure (assignVal E x ks v)
   | n + 1, here, E, .expr e => markAt (.stmt cf here) do
     rb (← tEval P cf n E e) fun _ => pure (.ok (.normal, E))
   | n + 1, here, E, .discard e => markAt (.stmt cf here) do
-    let r ← tEval P cf n E e
-    match e, r with
-    | .index _ _, .trap .bounds =>
-      tick (if (idxChain e).2.all isLit then "discard.index.oob.lit" else "discard.index.oob")
-    | _, _ => pure ()
-    rb r fun _ => pure (.ok (.normal, E))
+    rb (← tEval P cf n E e) fun _ => pure (.ok (.normal, E))
   | n + 1, here, E, .ifte c s1 s2 => markAt (.stmt cf here) do
     rb (← tEval P cf n E c) fun v =>
       match v with

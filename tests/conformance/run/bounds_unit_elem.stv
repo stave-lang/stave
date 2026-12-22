@@ -1,0 +1,13 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Bounds at bounds_unit_elem.stv:11:18 in main.main (thread 0)"
+// A `()` element has no bytes to read, but its index is checked, as any element's is.
+fn idx(i: usize) -> usize {
+    return i;
+}
+
+fn main() -> i32 {
+    let a: [(); 4] = [(); 4];
+    let u: () = a[idx(3)];
+    let w: () = a[idx(4)];
+    return 0;
+}

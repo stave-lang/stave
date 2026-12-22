@@ -1,0 +1,18 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Bounds at bounds_len_elem_field.stv:16:24 in main.main (thread 0)"
+// The index of an array field's element is checked before `.len()`: `st.a[i]`.
+struct S {
+    n: u32,
+    a: [[u16; 4]; 3],
+}
+
+fn idx(i: usize) -> usize {
+    return i;
+}
+
+fn main() -> i32 {
+    let st = S.{ n: 1, a: [[0u16; 4]; 3] };
+    let i: usize = idx(3);
+    let k: usize = st.a[i].len();
+    return k as% i32;
+}

@@ -1,0 +1,53 @@
+//~ STDOUT bounds_len_elem_without_trap.stdout
+// `.len()` of an element of a local array kept as an SSA value checks the element's indices
+// with no read of the element. An index from a loop over the array's own length has a proof,
+// so its check is removed and a `without(trap)` fn may hold it: one index, two nested ones,
+// and indices with a field step between them.
+import std.io;
+
+struct S {
+    n: u32,
+    a: [[u16; 4]; 3],
+}
+
+impl Copy for S {}
+
+fn widths(k: u8) -> usize without(trap) {
+    let g: [[u8; 3]; 2] = [[k; 3]; 2];
+    let mut t: usize = 0;
+    for i in 0..g.len() {
+        t = t +% g[i].len();
+    }
+    return t;
+}
+
+fn nested(k: u8) -> usize without(trap) {
+    let d: [[[u8; 2]; 3]; 4] = [[[k; 2]; 3]; 4];
+    let mut t: usize = 0;
+    for i in 0..d.len() {
+        for j in 0..d[i].len() {
+            t = t +% d[i][j].len();
+        }
+    }
+    return t;
+}
+
+fn fields(k: u16) -> usize without(trap) {
+    let s = S.{ n: 1, a: [[k; 4]; 3] };
+    let ss: [S; 2] = [s; 2];
+    let mut t: usize = 0;
+    for i in 0..ss.len() {
+        for j in 0..ss[i].a.len() {
+            t = t +% ss[i].a[j].len();
+        }
+    }
+    return t;
+}
+
+fn main() -> i32 {
+    let a = widths(1u8);
+    let b = nested(2u8);
+    let c = fields(3u16);
+    io.print(f"{a} {b} {c}\n");
+    return 0;
+}

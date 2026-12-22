@@ -7,11 +7,6 @@ import StaveCore.Examples.TyTac
 Same translation rules as `StaveCore.Examples`. Each `nNN` is a program the compiler rejects
 at compile time, and `nNN_not_ty` shows the core typing rejects it too. `n14` is the exception:
 the compiler accepts `<` on `bool`, the core does not, so the core is stricter there.
-
-`x01` and `x02` take `.len()` of an indexed array. The compiled `g[i].len()` yields the static
-length without checking `i` (`x01` exits with 3), where the core would trap `Bounds`
-(`x01_run`), so the core typing leaves these programs out. Index operands are still evaluated
-in both (`x02` panics with `Overflow` compiled and in the model).
 -/
 
 namespace StaveCore
@@ -274,53 +269,5 @@ theorem n14_not_ty : ¬ ProgTy n14 := by
                 cases ha with
                 | var hx => simp [lookupTy] at hx
               | cmpBool _ _ hop => exact absurd hop (by decide)
-
-/-- `g[i].len()` with `i = 5`: the compiled program exits with 3. -/
-def x01 : Prog where
-  main := 0
-  fns :=
-    [ { name := 1, isRec := false, params := [(0, .int .usize)], ret := .int .usize, req := [],
-        body := [.ret (some (.var 0))] },
-      { name := 0, isRec := false, params := [], ret := .int .i32, req := [],
-        body :=
-          [ .letS 1 false (.arr (.arr (.int .u8) 3) 2) (.arrRep (.arrRep (.lit .u8 0) 3) 2),
-            .letS 0 false (.int .usize) (.call 1 [.lit .usize 5]),
-            .letS 2 false (.int .usize) (.len (.index (.var 1) (.var 0))),
-            .ret (some (.cast .wrap (.var 2) .i32)) ] } ]
-
-theorem x01_run : run 10000 x01 = .panic .bounds := by decide
-
-theorem x01_not_ty : ¬ ProgTy x01 := by
-  intro h
-  obtain ⟨_, hb⟩ := (h.fns_ok _ (List.Mem.tail _ (List.Mem.head _))).body_ty
-  cases hb with
-  | cons h1 h2 =>
-    cases h1 with
-    | letS _ _ =>
-      cases h2 with
-      | cons h3 h4 =>
-        cases h3 with
-        | letS _ _ =>
-          cases h4 with
-          | cons h5 _ =>
-            cases h5 with
-            | letS he _ =>
-              cases he with
-              | len _ hi => exact absurd hi (by decide)
-
-/-- `g[inc(255u8) as usize].len()`: panics with `Overflow`, compiled and in the model. -/
-def x02 : Prog where
-  main := 0
-  fns :=
-    [ { name := 1, isRec := false, params := [(0, .int .u8)], ret := .int .u8, req := [],
-        body := [.ret (some (.bin (.arith .add .chk) (.var 0) (.lit .u8 1)))] },
-      { name := 0, isRec := false, params := [], ret := .int .i32, req := [],
-        body :=
-          [ .letS 1 false (.arr (.arr (.int .u8) 3) 2) (.arrRep (.arrRep (.lit .u8 0) 3) 2),
-            .letS 2 false (.int .usize)
-              (.len (.index (.var 1) (.cast .exact (.call 1 [.lit .u8 255]) .usize))),
-            .ret (some (.cast .wrap (.var 2) .i32)) ] } ]
-
-theorem x02_run : run 10000 x02 = .panic .overflow := by decide
 
 end StaveCore

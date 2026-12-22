@@ -1,0 +1,31 @@
+//~ EXIT 101
+//~ STDOUT bounds_order_read_rvalue.stdout
+//~ STDERR-CONTAINS "panic: Bounds at bounds_order_read_rvalue.stv:29:17 in main.main (thread 0)"
+// An index into a call's result is tested before the next index step runs: `mk()[f()][h()]`
+// traps at the first `[` after `f`, before `h` prints.
+import std.io;
+import std.vec;
+
+fn f(i: usize) -> usize {
+    io.print("f\n");
+    return i;
+}
+
+fn h(i: usize) -> usize {
+    io.print("h\n");
+    return i;
+}
+
+fn k(v: u8) -> u8 {
+    io.print("k\n");
+    return v;
+}
+
+fn mk() -> [[u8; 3]; 2] {
+    return [[0u8; 3]; 2];
+}
+
+fn main() -> i32 {
+    let x = mk()[f(5)][h(0)];
+    return x as i32;
+}

@@ -131,6 +131,103 @@ jobs:
           path: target/golden-manifest
           if-no-files-found: ignore
           retention-days: 1
+  # Build the Lean 4 model in formal/ and check its syntax samples and oracle programs against B.
+  formal:
+    needs: [scope, seed]
+    if: "!cancelled() && needs.scope.result == 'success' && needs.scope.outputs.docs_only != 'true'"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore elan cache
+        id: cache-elan
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.elan
+          key: formal-lean-${{ runner.os }}-${{ runner.arch }}-elan-v4.5.0-${{ hashFiles('formal/lean-toolchain') }}
+      - name: Install elan and Lean toolchain
+        id: install-elan
+        run: |
+          if [ ! -x "$HOME/.elan/bin/elan" ]; then
+            elan_url="https://github.com/leanprover/elan/releases/download/v4.5.0/elan-x86_64-unknown-linux-gnu.tar.gz"
+            elan_sha="797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4"
+            tmp=$(mktemp -d)
+            trap 'rm -rf "$tmp"' EXIT
+            curl --proto '=https' --tlsv1.2 -sSfL --retry 3 -o "$tmp/elan.tar.gz" "$elan_url"
+            printf '%s  %s\n' "$elan_sha" "$tmp/elan.tar.gz" | sha256sum -c -
+            tar -xzf "$tmp/elan.tar.gz" -C "$tmp" elan-init
+            chmod u+x "$tmp/elan-init"
+            "$tmp/elan-init" -y --default-toolchain none --no-modify-path
+            rm -rf "$tmp"
+            trap - EXIT
+          fi
+          [ -x "$HOME/.elan/bin/elan" ]
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          toolchain=$(tr -d '[:space:]' < formal/lean-toolchain)
+          if ! "$HOME/.elan/bin/elan" toolchain list | awk -v t="$toolchain" '$1 == t { found = 1 } END { exit !found }'; then
+            "$HOME/.elan/bin/elan" toolchain install "$toolchain"
+          fi
+      # Save each cache right after its producer succeeds so a later sample or oracle failure keeps it.
+      - name: Save elan cache
+        if: steps.cache-elan.outputs.cache-hit != 'true' && steps.install-elan.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.elan
+          key: ${{ steps.cache-elan.outputs.cache-primary-key }}
+      - if: needs.seed.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: stage1-bin
+          path: target/seed-bin
+      - if: needs.seed.result == 'success'
+        run: chmod +x target/seed-bin/B
+      - name: Restore formal/.lake cache
+        id: cache-lake
+        uses: actions/cache/restore@v4
+        with:
+          path: formal/.lake
+          key: formal-lake-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('formal/lean-toolchain', 'formal/lakefile.toml', 'formal/lake-manifest.json') }}-${{ hashFiles('formal/**/*.lean') }}
+          restore-keys: |
+            formal-lake-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('formal/lean-toolchain', 'formal/lakefile.toml', 'formal/lake-manifest.json') }}-
+      - name: Build formal/
+        id: build-formal
+        working-directory: formal
+        run: lake build
+      - name: Save formal/.lake cache
+        if: steps.cache-lake.outputs.cache-hit != 'true' && steps.build-formal.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: formal/.lake
+          key: ${{ steps.cache-lake.outputs.cache-primary-key }}
+      - name: Oracle selftest
+        working-directory: formal
+        run: lake exe oracle selftest
+      - name: Check syntax samples
+        if: needs.seed.result == 'success'
+        working-directory: formal
+        env:
+          STAVE: ${{ github.workspace }}/target/seed-bin/B
+          STAVE_STD_DIR: ${{ github.workspace }}
+        run: |
+          lake env lean --run scripts/syntax/samples.lean
+          sh scripts/syntax/check.sh
+      - name: Check oracle programs
+        if: needs.seed.result == 'success'
+        working-directory: formal
+        run: |
+          jobs=$(nproc)
+          fail=0
+          for seed in 1 2 3; do
+            echo "=== oracle seed $seed ==="
+            dir="target/oracle/seed-$seed"
+            if lake exe oracle gen --seed "$seed" --n 50 --out "$dir"; then
+              sh scripts/oracle/check.sh "$GITHUB_WORKSPACE/target/seed-bin/B" "$GITHUB_WORKSPACE" "$dir" "$jobs" || fail=1
+            else
+              echo "oracle gen failed for seed $seed" >&2
+              fail=1
+            fi
+          done
+          exit "$fail"
   # Merges the legs' hash manifests and reports how they differ from main's in the job summary.
   # It never fails on a difference, and the required `check` job does not wait for it; a report
   # that cannot be made fails this job, with an error annotation. A push to main whose gates all

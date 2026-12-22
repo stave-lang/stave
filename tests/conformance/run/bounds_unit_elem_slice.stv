@@ -1,0 +1,13 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Bounds at bounds_unit_elem_slice.stv:5:18 in main.unit_at (thread 0)"
+// A `()` element of a slice is checked against the slice's length when it is read.
+fn unit_at(a: &[()], i: usize) {
+    let u: () = a[i];
+}
+
+fn main() -> i32 {
+    let a: [(); 4] = [(); 4];
+    unit_at(&a, 3);
+    unit_at(&a, 4);
+    return 0;
+}

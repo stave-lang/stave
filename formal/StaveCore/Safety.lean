@@ -301,8 +301,9 @@ theorem allSafe_succ {P : Prog} (hP : ProgTy P) (n : Nat) (ih : AllSafe P n) :
       obtain ⟨τ0, h0, hp⟩ := chain_ty (HasTy.index ha hi)
       simp only [eval]
       exact safe_bind (ih.ev h0 hE) fun vb hvb =>
-        safe_bind (ih.args (placeTy_idx hp) hE) fun ks hks => readAt_safe hp hvb hks
-    | len ha _ =>
+        safe_bind (evalPath_safe (fun hi => ih.ev hi hE) hp hvb) fun ks hks =>
+          readAt_safe hp hvb hks
+    | len ha =>
       simp only [eval]
       exact safe_bind (ih.ev ha hE) fun va hva => safe_lenVal hva
   args := by
@@ -348,8 +349,9 @@ theorem allSafe_succ {P : Prog} (hP : ProgTy P) (n : Nat) (ih : AllSafe P n) :
       simp only [execS]
       exact safe_bind (ih.ev he hE) fun v hv => safe_ok (stOk_let hE hv)
     | assign hx hp he =>
-      simp only [execS]
-      exact safe_bind (ih.args (placeTy_idx hp) hE) fun ks hks =>
+      obtain ⟨old, hold, holdt⟩ := envTy_get hE hx
+      simp only [execS, varVal, hold, Res.bind_ok]
+      exact safe_bind (evalPath_safe (fun hi => ih.ev hi hE) hp holdt) fun ks hks =>
         safe_bind (ih.ev he hE) fun v hv => safe_assignVal hE hx hp hks hv
     | expr hc =>
       simp only [execS]

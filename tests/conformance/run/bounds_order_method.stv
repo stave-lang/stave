@@ -1,0 +1,38 @@
+//~ EXIT 101
+//~ STDOUT bounds_order_method.stdout
+//~ STDERR-CONTAINS "panic: Bounds at bounds_order_method.stv:36:14 in main.main (thread 0)"
+// A method receiver that is an element tests its index before the arguments run:
+// `g[f()].get(h())` traps at the `[` before `h` prints.
+import std.io;
+import std.vec;
+
+fn f(i: usize) -> usize {
+    io.print("f\n");
+    return i;
+}
+
+fn h(i: usize) -> usize {
+    io.print("h\n");
+    return i;
+}
+
+fn k(v: u8) -> u8 {
+    io.print("k\n");
+    return v;
+}
+
+struct S {
+    n: u8,
+}
+
+impl S {
+    fn get(&self, i: usize) -> u8 {
+        return self.n + (i as% u8);
+    }
+}
+
+fn main() -> i32 {
+    let g: [S; 2] = [S.{ n: 1 }, S.{ n: 2 }];
+    let x = g[f(5)].get(h(0));
+    return x as i32;
+}

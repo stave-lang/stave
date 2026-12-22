@@ -1,0 +1,14 @@
+//~ ARGS --release
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Bounds at bounds_len_elem_nested.stv:6:16 in main.depth (thread 0)"
+// Each index of `g[i][j].len()` is checked; the second (`j`) fails here.
+fn depth(g: &[[[u8; 2]; 3]; 4], i: usize, j: usize) -> usize {
+    return g[i][j].len();
+}
+
+fn main() -> i32 {
+    let g: [[[u8; 2]; 3]; 4] = [[[0u8; 2]; 3]; 4];
+    let a = depth(&g, 3, 2);
+    let b = depth(&g, 1, 3);
+    return (a + b) as% i32;
+}

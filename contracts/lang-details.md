@@ -296,10 +296,21 @@ of an `if`, `while`, or value `if`, each operand of `&&` and `||`, a guard, the 
 counts through. `if *r { .. }` is a use of `r`, and `if s.ok { .. }` after `let t = s;` is
 E0502.
 
-An assignment `p = e` evaluates the operands of the place `p` first (an index `xs[i]`, the call
-a dereference `*pick(&mut a)` or a field `sref(&mut s).f` goes through), then `e`, then makes
-the moves of `e` and writes `p`: `xs[i] = bump(&mut i)` writes the element of the old `i`, and
-`s = make(s, dup(&s.d))` is E0502 at `&s.d`. `p op= e` is `p = p op e`: the value of `p` is a
+An index step of a place evaluates its index (or range) operand and then runs its `Bounds`
+test, before the place's next step and before any later operand: steps go left to right, each
+one evaluated and tested before the next begins, for an array (a local, a field, a temporary,
+behind any `&` / `&mut`), a slice, and a `std.vec.Vec` alike. `g[f()][h()]` runs `f`, the test
+of its result, `h`, the test of its result; with `f()` out of range `h` never runs. The tests
+are part of evaluating the place: a read, write, borrow, method call, `.len()`, sub-slice, or
+vector load of the place runs no test of an index step again, and a place that is evaluated
+and then not used has run them all (`let _ = g[i];`, `match g[i] { _ => .. }`, `g[i].len()`:
+each traps for `i` out of range).
+
+An assignment `p = e` evaluates the operands of the place `p` first (an index `xs[i]` with its
+`Bounds` test, the call a dereference `*pick(&mut a)` or a field `sref(&mut s).f` goes
+through), then `e`, then makes the moves of `e` and writes `p`: `xs[i] = bump(&mut i)` writes
+the element of the old `i`, `xs[f()] = k()` traps before `k` runs when `f()` is out of range,
+and `s = make(s, dup(&s.d))` is E0502 at `&s.d`. `p op= e` is `p = p op e`: the value of `p` is a
 by-value operand evaluated after the place's operands and before `e`. It is a copy (§2
 Operator traits), so `e` may use `p` and may change it: `c += set(&mut c, 4)` adds the old value
 of `c`.
@@ -337,6 +348,11 @@ A non-Copy value moves whole. A by-value use of a non-Copy part of a place or of
 outside a pattern (`let x = s.f;`, `f(t.0)`, `mk().a`, `s.v.into_iter()`) is E0504 case
 `part`; Copy parts are read freely, borrows of parts (`&s.f`,
 `&mut s.f`) and assignments to parts (`s.f = v`, which drops the old part) are unchanged.
+
+Every `let` and `match` evaluates its scrutinee before its pattern looks at it, a place
+with the `Bounds` tests of its index steps (§3 Operand order and moves), also when the pattern
+binds and tests nothing: `let _ = g[i];`, `match g[i] { _ => .. }`, `let S.{ a: _, b: _ } =
+g[i];`, and nested patterns of only `_` trap for `i` out of range, as `let x = g[i];` does.
 
 Which patterns move. A `let`, `match` arm, or `for` pattern moves its scrutinee if it binds some
 non-Copy part (at any depth) by value. Every alternative of an or-pattern binds the same names

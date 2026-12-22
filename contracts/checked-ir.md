@@ -695,11 +695,17 @@ the **Slots** rule still holds.
   whose facts prove the negation of a pre row that reads a check is a compile error (E0218).
   Only the witness checker makes an unchecked entry or a call of one.
 - **Bounds checks** (stave-ir `bounds`): `xs[i]` on a place in memory (a
-  slice, or an array behind a reference or in a `slot`) is `check.bounds i n` immediately before
-  `addr.elem p i` (`n` = `slice.len p`, or the array length as a constant); `a[i]` read from an
-  array SSA value is `get`, which checks a dynamic index itself. A constant index ≥ a constant array
-  length is `panic.bounds ()` + `unreachable` (the trap is kept; sub-slices fold the same way;
-  the code after it is lowered into a block nothing reaches, which the post-pass deletes).
+  slice, or an array behind a reference or in a `slot`) is `check.bounds i n` right after the
+  index operand, before the place's next step and any later operand, and `addr.elem p i` where
+  the place is used (`n` = `slice.len p`, or the array length as a constant); `a[i]` read from an
+  array SSA value is `get`, which checks a dynamic index itself: the step's `check.bounds i n`
+  stands after the index operand too, and is left out when the `get`s of the read follow it
+  with no instruction between (the `get`s check the same indices in the same order at the same
+  sites); a constant index below the length of an array SSA value or rvalue (even if the rvalue is
+  later spilled to a `slot` for `&`) has no check. A constant
+  index ≥ a constant array length is `panic.bounds ()` + `unreachable` (the trap is kept;
+  sub-slices fold the same way; the code after it is lowered into a block nothing reaches,
+  which the post-pass deletes).
   One pass after lowering removes the checks that have a proof (constant index < length, a
   dominating check on the same index and length, a dominating `lt i n` branch,
   and `LenEq`/`Offset`: `i + k < n` derived from dominating int compares (signed values read

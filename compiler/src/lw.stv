@@ -208,10 +208,14 @@ pub const B_VAL: u8 = 2;
 pub const B_CONST_MEM: u8 = 3;
 
 // Projections (stage0's `Proj`): field `pj_a` of a struct or tuple; an element (`pj_op` the
-// index, `pj_tok` the `[`); field `pj_b` of variant `pj_a`. `pj_ty` is the type after the step.
+// index, `pj_tok` the `[`; `pj_a` 1 when the step ran its bounds check where it was made,
+// `pj_b` the row of that `check.bounds`, NONE when there is no `check.bounds` row to fold); field
+// `pj_b` of variant `pj_a`. `pj_ty` is the type after the step.
 pub const PJ_FIELD: u8 = 0;
 pub const PJ_ELEM: u8 = 1;
 pub const PJ_ENUM_FIELD: u8 = 2;
+// `pj_a` of an element whose step ran its bounds check.
+pub const PJ_CHECKED: u32 = 1;
 
 // Where a temporary's value is (stage0's `Home`): a slot (`t_ha`); an SSA value (`t_ha`), put
 // into a slot only where a part of it is dropped; the array of a `for` over an array value in

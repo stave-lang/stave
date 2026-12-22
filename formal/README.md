@@ -10,12 +10,13 @@ Ten integer types (`usize`/`isize` distinct from `u64`/`i64`), `bool`, unit, fix
 `while`, `loop`, `break`/`continue`, `return`, calls, `requires`; checked, wrapping and
 saturating `+ - *`, `/ %`, bit operations, `<< >> <<%`, unary `- ~ !`, comparisons,
 short-circuit `&& ||`, `as`/`as%`/`as|`, array literals and repeats, bounds-checked indexing,
-`.len()` of an operand that is not itself indexed.
+`.len()`.
 
 Evaluation is a fuel-indexed interpreter. Every result is a value, one of four traps
 (`overflow`, `divByZero`, `bounds`, `contract`), `stuck` (no meaning; typing rules it out) or
 `timeout` (fuel ran out). Operands run left to right. An index chain `g[i][j]` is read and
-written as a place: every index is evaluated, then bounds are checked root outwards.
+written as a place, root outwards: each index is evaluated and checked before the next one runs,
+and an assignment evaluates its right-hand side once every index has passed.
 
 | Module | Content |
 |---|---|
@@ -29,6 +30,7 @@ written as a place: every index is evaluated, then bounds are checked root outwa
 | `Exact` | checked arithmetic is exact or traps |
 | `Contract` | `requires` |
 | `Fuel` | more fuel never changes a finished result |
+| `Order` | evaluation order of places: which trap comes first |
 | `Examples` | Stave programs as ASTs, with the result the compiled program shows |
 | `Examples.Reject` | programs the core typing rejects |
 | `Print` | printer to Stave tokens, parser back, round trip |
@@ -77,6 +79,17 @@ Integer operations (`IntOps`):
   `evalCast_no_trap`, `lenVal_no_trap`, `indexVal_trap`, `readAt_trap`, `writeAt_trap`: which
   operation can raise which trap.
 
+Evaluation order (`Order`):
+
+- `evalPath_bounds`: the first index of a place that is out of range traps `bounds`, and the
+  indices after it are not evaluated.
+- `eval_index_bounds_first`: `g[i][h]` with `i` out of range traps `bounds`, whatever `h`
+  would do, a trap included.
+- `execS_assign_bounds_first`: `x[i]..[..] = e` with `i` out of range traps `bounds`, whatever
+  the later indices and `e` would do.
+- `eval_index_bounds`, `eval_len_index_bounds`, `execS_discard_index_bounds`: `g[i]`,
+  `g[i].len()` and `let _ = g[i];` with `i` out of range trap `bounds`.
+
 Exactness:
 
 - `exact_int`, `exact_cmp`: when a well-typed checked integer expression (or a comparison of
@@ -95,12 +108,11 @@ Contracts:
 
 Programs:
 
-- `p01_run` .. `p39_run`: each program's result, checked in the kernel by `decide`; it equals
+- `p01_run` .. `p42_run`: each program's result, checked in the kernel by `decide`; it equals
   what the compiled program does.
-- `p01_ty` .. `p39_ty`: each is well typed, so `run_safe` applies to it.
+- `p01_ty` .. `p42_ty`: each is well typed, so `run_safe` applies to it.
 - `nNN_not_ty` for n01-n05, n07, n08, n12, n13, n14: the core typing rejects these programs,
   as the compiler does, except `n14` (`<` on `bool`), which the compiler accepts.
-- `x01_not_ty`, `x01_run`, `x02_run`: `.len()` of an indexed operand, outside the core.
 
 Printer:
 
@@ -178,22 +190,24 @@ checks `checkProg` on the corpus, then writes `N` programs, each with the model'
 and compares exit code, output and trap site with the model; it fails on any difference and
 when nothing was checked. Run several seeds: rare shapes are thin in one batch.
 
+The `formal` job in `.github/workflows/check.yml` runs `lake build` and `lake exe oracle selftest`
+on non-docs-only changes after `scope` succeeds (even if `seed` fails or is skipped), and when
+`seed` builds `stage1-bin`, also `scripts/syntax/samples.lean` with `scripts/syntax/check.sh` and
+`lake exe oracle gen` with `scripts/oracle/check.sh` (seeds 1, 2 and 3, 50 programs each) against
+that compiler. The required `check` job does not wait on `formal`.
+
 ## Not covered
 
 - The compiler itself: front end, lowering, optimizer, backends, the machine.
 - Stack overflow: a compiled program may trap `StackOverflow` at any call; the model has no
   stack.
-- `.len()` of an indexed operand: the compiled `g[i].len()` returns the static length without
-  checking `i`, so the core typing excludes it.
 - Removed checks: the compiler drops bounds and contract checks it proves never fail. The
   model keeps every check; `callFn_reqs_ok` covers dropping `requires` checks that hold, and
   `Checked` proves the witness checker's removals sound on its IR fragment. Outside it: the
   ASSERT, GETTER, ENSURES and ARG sources, safe and post rows, call rows and summaries across
   calls, `check_module`, the compiler's block dropping and renumbering, and the `wremove` pass.
 - Compiler divergences the oracle finds; `oracle gen` leaves them out unless `--keep-known`:
-  `requires(!(v0 == 1u8))` stops the compiler with an internal error; an index known at
-  compile time to be out of range traps before the rest of its place runs; `let _ = a[i];`
-  does not check `i`.
+  `requires(!(v0 == 1u8))` stops the compiler with an internal error.
 - Programs the compiler rejects although they are well typed here: a literal shift amount
   outside the width, a `requires` that provably fails, a call cycle without `rec` marks
   (E1402). Such programs run in the model.

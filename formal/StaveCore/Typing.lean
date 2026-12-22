@@ -34,12 +34,6 @@ def CmpOp.isEq : CmpOp → Bool
   | .gt => false
   | .ge => false
 
-/-- The compiled `b[i].len()` yields the static length without checking `i`, where the core
-would trap, so `.len` of an indexed operand is outside the core. -/
-def Expr.isIndex : Expr → Bool
-  | .index _ _ => true
-  | _ => false
-
 mutual
 
 /-- `HasTy P Γ e τ`: `e` has type `τ` under `Γ`; calls are typed by the signatures of `P`. -/
@@ -84,7 +78,7 @@ inductive HasTy (P : Prog) : TyEnv → Expr → Ty → Prop where
   | index {Γ : TyEnv} {a i : Expr} {τ : Ty} {n : Nat} :
       HasTy P Γ a (.arr τ n) → HasTy P Γ i (.int .usize) → HasTy P Γ (.index a i) τ
   | len {Γ : TyEnv} {a : Expr} {τ : Ty} {n : Nat} :
-      HasTy P Γ a (.arr τ n) → a.isIndex = false → HasTy P Γ (.len a) (.int .usize)
+      HasTy P Γ a (.arr τ n) → HasTy P Γ (.len a) (.int .usize)
 
 /-- Pointwise `HasTy`. -/
 inductive HasTys (P : Prog) : TyEnv → List Expr → List Ty → Prop where

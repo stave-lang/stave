@@ -1,0 +1,45 @@
+//~ ARGS --release
+//~ EXIT 101
+//~ STDOUT bounds_discard_nested.stdout
+//~ STDERR-CONTAINS "panic: Bounds at bounds_discard_nested.stv:43:45 in main.main (thread 0)"
+// Nested patterns of only `_` evaluate their scrutinee: the tuple pattern passes with its
+// index in range, the struct pattern traps at its `[`.
+import std.io;
+import std.vec;
+
+fn f(i: usize) -> usize {
+    io.print("f\n");
+    return i;
+}
+
+fn h(i: usize) -> usize {
+    io.print("h\n");
+    return i;
+}
+
+fn k(v: u8) -> u8 {
+    io.print("k\n");
+    return v;
+}
+
+struct P {
+    x: u8,
+    y: u8,
+}
+
+impl Copy for P {}
+
+struct W {
+    p: P,
+    q: u16,
+}
+
+impl Copy for W {}
+
+fn main() -> i32 {
+    let t: [((u8, u8), u8); 2] = [((1u8, 2u8), 3u8); 2];
+    let ((_, _), _) = t[f(1)];
+    let ws: [W; 2] = [W.{ p: P.{ x: 1, y: 2 }, q: 3 }; 2];
+    let W.{ p: P.{ x: _, y: _ }, q: _ } = ws[f(5)];
+    return 7;
+}

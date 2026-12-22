@@ -1,0 +1,29 @@
+//~ EXIT 101
+//~ STDOUT bounds_order_read_refs.stdout
+//~ STDERR-CONTAINS "panic: Bounds at bounds_order_read_refs.stv:27:15 in main.main (thread 0)"
+// An element that is a reference is tested before the step through it runs: `rs[f()][h()]` on
+// `[&[u8; 3]; 2]` traps at the first `[` before `h` prints.
+import std.io;
+import std.vec;
+
+fn f(i: usize) -> usize {
+    io.print("f\n");
+    return i;
+}
+
+fn h(i: usize) -> usize {
+    io.print("h\n");
+    return i;
+}
+
+fn k(v: u8) -> u8 {
+    io.print("k\n");
+    return v;
+}
+
+fn main() -> i32 {
+    let a: [u8; 3] = [0u8; 3];
+    let rs: [&[u8; 3]; 2] = [&a, &a];
+    let x = rs[f(5)][h(0)];
+    return x as i32;
+}
