@@ -169,7 +169,7 @@ fn caller_decl_of(cg: &callgraph.Graph, u: u32) -> u32 {
     return cg.decl.as_slice()[fn_n as usize];
 }
 
-fn node_path(out: &mut vec.Vec<u8>, cg: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, u: u32) {
+pub fn node_path(out: &mut vec.Vec<u8>, cg: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, u: u32) {
     out.clear();
     let d = caller_decl_of(cg, u);
     if d == NONE || (d as usize) >= ds.decls() {
@@ -182,7 +182,7 @@ fn node_path(out: &mut vec.Vec<u8>, cg: &callgraph.Graph, sg: &sigs.Sigs, ds: &d
     }
 }
 
-fn site_known(tok: u32, toks: &lex.Tokens) -> bool {
+pub fn site_known(tok: u32, toks: &lex.Tokens) -> bool {
     return tok != NONE && tok != callgraph.SITE_UNKNOWN && (tok as usize) < toks.start.len();
 }
 

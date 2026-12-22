@@ -59,7 +59,7 @@ test fn walk_nested_dfs_and_max_dir_depth() {
 
     let std_dir = if files.is_dir("std") then "std" else "../std";
     let rt_dir = if files.is_dir("runtime") then "runtime" else "../runtime";
-    let t = files.Target.{ name: string.String.from_str("x86_64-linux"), alias: string.String.from_str("x86_64-linux") };
+    let t = files.Target.{ name: string.String.from_str("x86_64-linux"), alias: string.String.from_str("x86_64-linux"), link: files.LINK_EXE };
     let fl = files.discover(base.as_str(), std_dir, rt_dir, &t);
 
     let rp = files.root_pkg_idx(&fl) as% u32;

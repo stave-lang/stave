@@ -1,0 +1,10 @@
+//~ TARGET x86_64-linux
+import std.process;
+import std.string;
+import std.vec;
+
+pub extern "C" fn nl_run() -> bool {
+    let args = vec.Vec::<string.String>.new();
+    let image: [u8; 4] = [0x7f, 69, 76, 70];
+    return process.run_image("t", &image, args.as_slice(), "/", false, 100).is_ok(); //~ ERROR E0814
+}

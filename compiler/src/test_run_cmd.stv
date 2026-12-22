@@ -411,8 +411,9 @@ test fn lib_package_checks_without_check_only_and_runs_test_fns() {
             debug.assert(chk && v.o == conf_run.O_PASSED, "lib_ok passes check without CHECK-ONLY");
             let mut build_only = build_cmd.Cli.defaults(true);
             build_only.root = text.string_of(pdir.as_bytes());
+            build_only.run = true;
             let bout = build_cmd.execute_set(&build_only, &fl, &set, &tgt);
-            debug.assert(bout.code == fmt_cmd.EXIT_USAGE && test_kit.has(bout.err.as_slice(), "kind = \"lib\""), "stave build on lib_ok still exits 2");
+            debug.assert(bout.code == fmt_cmd.EXIT_USAGE && test_kit.has(bout.err.as_slice(), "has no `fn main` to run"), "stave run on lib_ok exits 2");
 
             let mut tbuild = build_cmd.Cli.defaults(false);
             tbuild.tests = true;

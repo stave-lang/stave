@@ -1,0 +1,20 @@
+//~ TARGET x86_64-linux
+import std.io;
+import std.vec;
+
+fn say(n: u32) {
+    if n > 3 { io.print("many\n"); }
+}
+
+pub extern "C" fn nl_say(n: u32) -> u32 { //~ ERROR E1401
+    say(n);
+    return n;
+}
+
+pub extern "C" fn nl_sum(n: u32) -> u64 {
+    let mut xs = vec.Vec::<u32>.new();
+    for i in 0..n { xs.push(i); }
+    let mut s: u64 = 0;
+    for i in 0..xs.len() { s = s + xs.as_slice()[i] as u64; }
+    return s;
+}

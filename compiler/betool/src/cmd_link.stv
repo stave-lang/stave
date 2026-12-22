@@ -1,16 +1,16 @@
-// `betool link OBJIN -o FILE`: reads the link input text OBJIN (contracts/obj-input.md), links it,
-// and writes the ELF to FILE, mode 0755. Exit 0 written; 1 the text or the link refused
-// (`OBJIN:LINE: error: MSG`, or `betool: link: MSG`); 2 usage, or a file that cannot be read or
-// written.
 import cmd_objin;
+import obj.archive;
 import obj.elf;
+import obj.image;
 import obj.objin;
+import obj.relobj;
 import std.io;
 import std.mem;
 import std.string;
 import std.vec;
 
 const MODE_EXEC_0755: u32 = 0x1ED;
+const MODE_PLAIN_0644: u32 = 0x1A4;
 
 // Writes the ELF as a whole file at path with mode 0755 (set with `fchmod`, so the umask does not
 // mask it): an emulator refuses a file without the exec bit.
@@ -18,19 +18,42 @@ pub fn write_elf(path: &str, bytes: &[u8]) -> Result<(), io.Error> {
     return io.write_file_atomic(path, bytes, MODE_EXEC_0755);
 }
 
+pub fn member_name(path: &[u8]) -> vec.Vec<u8> {
+    let mut lo: usize = 0;
+    for i in 0..path.len() {
+        if path[i] == 47 { lo = i + 1; }
+    }
+    let mut hi = path.len();
+    if hi >= lo + 2 && path[hi - 2] == 46 && path[hi - 1] == 97 { hi = hi - 2; }
+    let mut v = vec.Vec::<u8>.new();
+    v.extend_from_slice(&path[lo..hi]);
+    v.extend_from_slice(mem.str_bytes(".o"));
+    return v;
+}
+
+pub fn link_archive(img: &image.Image, path: &[u8]) -> Result<vec.Vec<u8>, vec.Vec<u8>> {
+    let name = member_name(path);
+    let members = [relobj.member(img, name.as_slice())?];
+    return archive.write(&members);
+}
+
 pub fn run(args: &[string.String]) -> i32 {
-    if args.len() != 5 || !args[3].as_bytes().eq(mem.str_bytes("-o")) {
-        io.eprint("betool: usage: betool link OBJIN -o FILE\n");
+    let object = args.len() == 6 && args[5].as_bytes().eq(mem.str_bytes("--object"));
+    let lib = args.len() == 6 && args[5].as_bytes().eq(mem.str_bytes("--archive"));
+    if !(args.len() == 5 || object || lib) || !args[3].as_bytes().eq(mem.str_bytes("-o")) {
+        io.eprint("betool: usage: betool link OBJIN -o FILE [--object | --archive]\n");
         return 2;
     }
     let mut src = vec.Vec::<u8>.new();
     if !cmd_objin.read_input(&args[2], &mut src) { return 2; }
+    let out = &args[4];
     match objin.read(src.as_slice()) {
         Result.Ok(img) => {
-            match elf.link(&img) {
+            let linked = if object then relobj.link_object(&img) else if lib then link_archive(&img, out.as_bytes()) else elf.link(&img);
+            match linked {
                 Result.Ok(b) => {
-                    let out = &args[4];
-                    match write_elf(out.as_str(), b.as_slice()) {
+                    let wrote = if object || lib then io.write_file_atomic(out.as_str(), b.as_slice(), MODE_PLAIN_0644) else write_elf(out.as_str(), b.as_slice());
+                    match wrote {
                         Result.Ok(_) => { return 0; }
                         Result.Err(e) => {
                             io.eprint(f"betool: cannot write {out}: {e}\n");

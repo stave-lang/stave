@@ -114,6 +114,14 @@ pub fn first_equal(r: &ragged.Ragged<u8>, ids: &[u32]) -> vec.Vec<u32> {
 // symbol of an `extern "C"` fn; else its path, or `path@instance` when another fn of `fns` has
 // the same path or the path is reserved.
 pub fn func_symbols(m: &model.Module, fns: &[u32]) -> ragged.Ragged<u8> {
+    return symbols_of(m, fns, false);
+}
+
+pub fn body_symbols(m: &model.Module, fns: &[u32]) -> ragged.Ragged<u8> {
+    return symbols_of(m, fns, true);
+}
+
+fn symbols_of(m: &model.Module, fns: &[u32], bodies: bool) -> ragged.Ragged<u8> {
     let first = first_equal(&m.fn_path, fns);
     let mut count = vec.Vec::<u32>.with_capacity(fns.len());
     for k in 0..fns.len() {
@@ -137,7 +145,7 @@ pub fn func_symbols(m: &model.Module, fns: &[u32]) -> ragged.Ragged<u8> {
         name.clear();
         let k = row_of.as_slice()[f];
         if k != idx.NONE {
-            if m.fn_flags.as_slice()[f] & model.F_SYMBOL != 0 {
+            if !bodies && m.fn_flags.as_slice()[f] & model.F_SYMBOL != 0 {
                 name.extend_from_slice(m.fn_sym.row(f));
             } else {
                 let path = m.fn_path.row(f);

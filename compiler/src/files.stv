@@ -49,6 +49,21 @@ const SLASH: u8 = 47;
 pub struct Target {
     pub name: string.String,
     pub alias: string.String,
+    pub link: u8,
+}
+
+pub const LINK_EXE: u8 = 0;
+pub const LINK_LIB: u8 = 1;
+pub const LINK_HOSTED: u8 = 2;
+pub const LINK_ABORT: u8 = 4;
+pub const LINK_STDERR: u8 = 8;
+
+pub fn switch_bit(name: &[u8]) -> u8 {
+    if text.eq_str(name, "is_lib") { return LINK_LIB; }
+    if text.eq_str(name, "is_hosted") { return LINK_HOSTED; }
+    if text.eq_str(name, "panic_aborts") { return LINK_ABORT; }
+    if text.eq_str(name, "writes_stderr") { return LINK_STDERR; }
+    return 0;
 }
 
 // The files of a build in F order.
@@ -87,6 +102,8 @@ pub struct FileList {
     pub man_gpu: vec.Vec<Option<manifest_check.GpuConfig>>,
     // the E1002 and E1203 rows of the manifests
     pub issues: manifest_check.Issues,
+    pub link: u8,
+    pub lib_stack: u64,
 }
 
 impl FileList {
@@ -117,6 +134,8 @@ impl FileList {
             man_off: moff,
             man_gpu: vec.Vec::<Option<manifest_check.GpuConfig>>.new(),
             issues: manifest_check.Issues.new(),
+            link: LINK_EXE,
+            lib_stack: manifest_check.LibConfig.default().stack,
         };
     }
 }
@@ -147,6 +166,7 @@ struct Loader {
     m_bytes: vec.Vec<u8>,
     m_off: vec.Vec<u64>,
     m_gpu: vec.Vec<Option<manifest_check.GpuConfig>>,
+    root_lib: manifest_check.LibConfig,
     man_of: vec.Vec<u32>,
     name_lo: vec.Vec<u32>,
     name_hi: vec.Vec<u32>,
@@ -464,6 +484,29 @@ fn builtin_files(dir: &str) -> vec.Vec<string.String> {
     return out;
 }
 
+fn overlay(dir: &str, sub: &str, t: &Target, rels: &mut vec.Vec<string.String>, mods: &mut vec.Vec<string.String>, deps: &mut vec.Vec<manifest.Dep>) {
+    let od = paths.join(dir, sub);
+    let fs = builtin_files(od.as_str());
+    for k in 0..fs.len() {
+        let m = module_of(fs.get_ref(k).as_str());
+        let rel = paths.join(sub, fs.get_ref(k).as_str());
+        let mut hit = mods.len();
+        for j in 0..mods.len() {
+            if text.eq(mods.get_ref(j).as_bytes(), m.as_bytes()) { hit = j; }
+        }
+        if hit < mods.len() {
+            *rels.get_mut(hit) = rel;
+        } else {
+            rels.push(rel);
+            mods.push(m);
+        }
+    }
+    match io.read_file_bytes(mem.str_bytes(paths.join(od.as_str(), "stave.toml").as_str())) {
+        Result.Ok(b) => { manifest.overlay_deps(&manifest.parse(b.as_slice()), t.name.as_str(), t.alias.as_str(), sub, deps); }
+        Result.Err(_) => {}
+    }
+}
+
 // The module path of the file `rel` (relative to its source directory): without `.stv`.
 fn module_of(rel: &str) -> string.String {
     let b = mem.str_bytes(rel);
@@ -497,6 +540,7 @@ impl Loader {
             m_bytes: vec.Vec::<u8>.new(),
             m_off: moff,
             m_gpu: vec.Vec::<Option<manifest_check.GpuConfig>>.new(),
+            root_lib: manifest_check.LibConfig.default(),
             man_of: vec.Vec::<u32>.new(),
             name_lo: vec.Vec::<u32>.new(),
             name_hi: vec.Vec::<u32>.new(),
@@ -520,7 +564,7 @@ impl Loader {
 
     // Adds the package in dir, of directory key key: its manifest (required unless built in), its
     // dependency specs, and its module files. Returns its index.
-    fn add_package(&mut self, dir: &[u8], key: string.String, builtin: bool, root: bool, t: &Target) -> u32 {
+    fn add_package(&mut self, dir: &[u8], key: string.String, builtin: bool, root: bool, t: &Target, link: u8) -> u32 {
         let id = self.name.len() as% u32;
         let dir_lossy = text.lossy_str(dir);
         let mpath_b = paths.join_bytes(dir, mem.str_bytes("stave.toml"));
@@ -537,8 +581,9 @@ impl Loader {
                 Result.Ok(b) => {
                     self.m_bytes.extend_from_slice(b.as_slice());
                     self.m_off.push(self.m_bytes.len() as u64);
-                    let (rm, g) = manifest_check.read_full(b.as_slice(), mi, &mut self.iss);
+                    let (rm, g, lib) = manifest_check.read_full(b.as_slice(), mi, &mut self.iss);
                     m = rm;
+                    if root { self.root_lib = lib; }
                     self.m_gpu.push(g);
                 }
                 Result.Err(_) => {
@@ -552,7 +597,7 @@ impl Loader {
         self.man_of.push(mi);
         self.name_lo.push(m.name_lo);
         self.name_hi.push(m.name_hi);
-        self.specs.push(manifest.effective_deps(&m, t.name.as_str(), t.alias.as_str()));
+        let mut deps = manifest.effective_deps(&m, t.name.as_str(), t.alias.as_str());
         let name = match mem.replace(&mut m.name, Option.None) {
             Option.Some(n) => n,
             Option.None => match paths.file_name_bytes(dir) {
@@ -568,7 +613,12 @@ impl Loader {
         self.root.push(root);
         if builtin {
             self.lib.push(false);
-            let fs = builtin_files(dir_lossy.as_str());
+            let mut fs = builtin_files(dir_lossy.as_str());
+            let mut mods = vec.Vec::<string.String>.with_capacity(fs.len());
+            for k in 0..fs.len() { mods.push(module_of(fs.get_ref(k).as_str())); }
+            if link & LINK_LIB != 0 { overlay(dir_lossy.as_str(), "lib", t, &mut fs, &mut mods, &mut deps); }
+            if link & LINK_HOSTED != 0 { overlay(dir_lossy.as_str(), "hosted", t, &mut fs, &mut mods, &mut deps); }
+            self.specs.push(deps);
             for k in 0..fs.len() {
                 let rel = fs.get_ref(k);
                 let abs_b = paths.join_bytes(dir, rel.as_bytes());
@@ -576,10 +626,11 @@ impl Loader {
                 self.f_abs.push(text.lossy_str(abs_b.as_slice()));
                 self.f_abs_raw.push_row(abs_b.as_slice());
                 self.f_rel.push(dup(rel));
-                self.f_mod.push(module_of(rel.as_str()));
+                self.f_mod.push(dup(mods.get_ref(k)));
             }
             return id;
         }
+        self.specs.push(deps);
         let src_b = paths.join_bytes(dir, mem.str_bytes("src"));
         let fs = stave_files_bytes(src_b.as_slice());
         let mut has_lib = false;
@@ -595,6 +646,9 @@ impl Loader {
             let (lo, hi) = if m.kind_lo == manifest.NO_SPAN then (0u32, 0u32) else (m.kind_lo, m.kind_hi);
             let root = if is_lib then "src/lib.stv" else "src/main.stv";
             self.iss.add(mi, 1002, manifest_check.C_MISSING_ROOT, lo, hi, mem.str_bytes(""), mem.str_bytes(root));
+        }
+        if is_lib && m.run_lo != manifest.NO_SPAN {
+            self.iss.add(mi, 1002, manifest_check.C_LIB_RUN, m.run_lo, m.run_hi, mem.str_bytes(""), mem.str_bytes(""));
         }
         for k in 0..fs.len() {
             let rel = fs.get_ref(k);
@@ -621,8 +675,7 @@ pub fn kind_is_lib(m_kind: &Option<string.String>, has_lib: bool, has_main: bool
     return kind == 1 || (kind == 0 && has_lib && !has_main);
 }
 
-// Whether package directory `dir` (raw path bytes) is a library package, matching `discover_bytes`.
-pub fn is_lib_dir_bytes(dir: &[u8]) -> bool {
+pub fn is_plain_lib_dir(dir: &[u8]) -> bool {
     let mpath_b = paths.join_bytes(dir, mem.str_bytes("stave.toml"));
     let m = match io.read_file_bytes(mpath_b.as_slice()) {
         Result.Ok(b) => manifest.parse(b.as_slice()),
@@ -631,7 +684,15 @@ pub fn is_lib_dir_bytes(dir: &[u8]) -> bool {
     let src_b = paths.join_bytes(dir, mem.str_bytes("src"));
     let has_lib = is_file_bytes(paths.join_bytes(src_b.as_slice(), mem.str_bytes("lib.stv")).as_slice());
     let has_main = is_file_bytes(paths.join_bytes(src_b.as_slice(), mem.str_bytes("main.stv")).as_slice());
-    return kind_is_lib(&m.kind, has_lib, has_main);
+    return !m.has_lib && kind_is_lib(&m.kind, has_lib, has_main);
+}
+
+fn link_of(cfg: &manifest_check.LibConfig) -> u8 {
+    let mut v = LINK_LIB;
+    if cfg.hooks { v = v | LINK_HOSTED; }
+    if cfg.abort { v = v | LINK_ABORT; }
+    if cfg.stderr { v = v | LINK_STDERR; }
+    return v;
 }
 
 fn is_builtin_name(n: &str) -> bool {
@@ -674,12 +735,13 @@ pub fn discover_bytes(root: &[u8], std_dir: &str, runtime_dir: &str, t: &Target)
         let std_parent = paths.parent(std_dir);
         let shim_key = dir_key(paths.join(std_parent.as_str(), "runtime-gpu/shim").as_str(), cwd.as_str());
         root_is_shim = text.eq(root_key.as_bytes(), shim_key.as_bytes());
-        queue.push(l.add_package(root, root_key, false, true, t));
+        queue.push(l.add_package(root, root_key, false, true, t, LINK_EXE));
     }
-    let s = l.add_package(mem.str_bytes(std_dir), dir_key(std_dir, cwd.as_str()), true, false, t);
+    let link = if t.link != LINK_EXE && *l.lib.get_ref(0) then link_of(&l.root_lib) else LINK_EXE;
+    let s = l.add_package(mem.str_bytes(std_dir), dir_key(std_dir, cwd.as_str()), true, false, t, LINK_EXE);
     *l.name.get_mut(s as usize) = string.String.from_str("std");
     queue.push(s);
-    let r = l.add_package(mem.str_bytes(runtime_dir), dir_key(runtime_dir, cwd.as_str()), true, false, t);
+    let r = l.add_package(mem.str_bytes(runtime_dir), dir_key(runtime_dir, cwd.as_str()), true, false, t, link);
     *l.name.get_mut(r as usize) = string.String.from_str("runtime");
     queue.push(r);
     l.bind(s, "runtime", r);
@@ -714,7 +776,7 @@ pub fn discover_bytes(root: &[u8], std_dir: &str, runtime_dir: &str, t: &Target)
             let canon = dir_key(dir_s.as_str(), cwd.as_str());
             let mut id = l.find_canonical(canon.as_str());
             if id == NONE {
-                id = l.add_package(dir_b.as_slice(), canon, builtin, false, t);
+                id = l.add_package(dir_b.as_slice(), canon, builtin, false, t, LINK_EXE);
                 queue.push(id);
             }
             if !builtin && *l.builtin.get_ref(id as usize) {
@@ -736,6 +798,8 @@ pub fn discover_bytes(root: &[u8], std_dir: &str, runtime_dir: &str, t: &Target)
         if !*l.builtin.get_ref(p) { l.bind(p as% u32, "std", s); }
     }
     let mut out = ordered(&l);
+    out.link = link;
+    out.lib_stack = l.root_lib.stack;
     if root_is_shim {
         let rp = root_pkg_idx(&out);
         if rp < out.pkg_name.len() { out.shim_intrinsic_pkg = rp as% u32; }

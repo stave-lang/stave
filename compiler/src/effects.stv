@@ -227,7 +227,10 @@ struct FixedTable {
 }
 
 fn add_boundary(ft: &mut FixedTable, kn: &lw_known.Known, path: &str, eff: u8, op_kind: u8) {
-    let d = kn.find(path);
+    add_fixed(ft, kn.find(path), eff, op_kind);
+}
+
+fn add_fixed(ft: &mut FixedTable, d: u32, eff: u8, op_kind: u8) {
     if d == NONE { return; }
     let idx = ft.b_eff.len() as% u32;
     let _ = ft.b_map.insert(d as u64, idx);
@@ -275,6 +278,14 @@ fn build_fixed_table(kn: &lw_known.Known) -> FixedTable {
     add_fd_wait(&mut ft, kn, "runtime.os.openat");
     add_fd_wait(&mut ft, kn, "runtime.os.flock");
     return ft;
+}
+
+fn add_hosted_calls(ft: &mut FixedTable, fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls) {
+    let m = sigs.builtin_module(fl, md, mem.str_bytes("runtime_hosted_x86_64.sys"));
+    if fl.link & files.LINK_HOSTED == 0 || m == NONE { return; }
+    for d in 0..ds.decls() {
+        if ds.kind.as_slice()[d] == decls.DK_FN && ds.module.as_slice()[d] == m && ds.flags.as_slice()[d] & decls.F_EXTERN_IMPORT == 0 { add_fixed(ft, d as% u32, E_IO, OP_SYSCALL); }
+    }
 }
 
 fn intrinsic_effect(name: &[u8]) -> (bool, u8, u8) {
@@ -749,7 +760,8 @@ pub fn solve_with(
 ) -> EffectSets {
     let nn = cg.nodes();
     let dev = callgraph.device_only(cg, ds);
-    let ft = build_fixed_table(kn);
+    let mut ft = build_fixed_table(kn);
+    add_hosted_calls(&mut ft, fl, md, ds);
     let bo = collect_body_ops(cg, sg, ds, fl, md, nm, t, cut, tree, tc, bk);
     let cl_idx = cl_index_table(cg);
 

@@ -153,9 +153,6 @@ fn site_known(tok: u32) -> bool {
     return tok != NONE && tok != callgraph.SITE_UNKNOWN;
 }
 
-// Emits `E1401` (`base`/`self`, plus generic caller primary shift + `"deny"` role) and
-// `E1403` (`made`) into `d`; returns whether one was left out because a site on its path is not
-// known (its notes would not be stage0's).
 pub fn check(
     d: &mut diag.Diags,
     cg: &callgraph.Graph,
@@ -194,7 +191,8 @@ pub fn check(
         let why = pl.why.as_slice()[ci];
         let entry = sets.entry.as_slice()[node as usize];
         let in_set = if why == effects_ir.WHY_VALUE then effects.E_NONE else sets.set.as_slice()[node as usize];
-        let at_entry = if why == effects_ir.WHY_CLAUSE then effects.E_NONE else entry;
+        let of_fn = why == effects_ir.WHY_CLAUSE || why == effects_ir.WHY_HOOKS;
+        let at_entry = if of_fn then effects.E_NONE else entry;
         let have = effects.minimal((in_set | at_entry) & pl.deny.as_slice()[ci]);
         for bit in 0..8usize {
             let e_mask = (1u32 << (bit as% u32)) as% u8;
@@ -216,7 +214,7 @@ pub fn check(
             source_name(&mut fn_path, cg, cl_idx.as_slice(), sg, ds, md, nm, node);
             source_name(&mut at, cg, cl_idx.as_slice(), sg, ds, md, nm, end_node);
 
-            let hs = why != effects_ir.WHY_CLAUSE;
+            let hs = !of_fn;
             let sf = pl.site_f.as_slice()[ci];
             let ss = pl.site_s.as_slice()[ci];
             if check_seen_has(&seen_path, seen_mask.as_slice(), seen_has.as_slice(), seen_sf.as_slice(), seen_ss.as_slice(), fn_path.as_slice(), e_mask, hs, sf, ss) {
@@ -241,7 +239,7 @@ pub fn check(
             let mut pz = 0u32;
             let mut unknown = false;
 
-            if why == effects_ir.WHY_CLAUSE {
+            if of_fn {
                 if cg.kind.as_slice()[node as usize] != callgraph.NK_FN { continue; }
                 let (cd_ok, cf0, cs0, cz0) = find_deny_span(ds, tree, lx, set, t, cg.decl.as_slice()[node as usize], e_mask);
                 let (cf, cs, cz) = if cd_ok then (cf0, cs0, cz0) else effects_ir.node_span(cg, ds, md, lx, set, t, node);
@@ -295,8 +293,9 @@ pub fn check(
                 lost = true;
                 continue;
             }
-            if why == effects_ir.WHY_CLAUSE {
-                d.begin(1401, if edges.len() == 0 then "self" else "");
+            if of_fn {
+                let own = edges.len() == 0;
+                d.begin(1401, if why == effects_ir.WHY_HOOKS then (if own then "hooks-self" else "hooks") else if own then "self" else "");
             } else {
                 d.begin(1403, "made");
             }
@@ -703,7 +702,8 @@ pub fn run_pass(
     }
     if !has_ce { return (effects_ir.ST_INTERNAL, 0, vec.Vec::<u8>.new(), Option.None); }
     let dev = callgraph.device_only(cg, ds);
-    let pl = effects_ir.plan_for(cg, &ce, sg, lx, set, t, dev.as_slice());
+    let mut pl = effects_ir.plan_for(cg, &ce, sg, lx, set, t, dev.as_slice());
+    if fl.link & files.LINK_HOSTED != 0 { pl.deny_exports(cg, sg, ds, effects.E_IO); }
     let ir_out = effects_ir.run(lo_opt, bk_opt, &pl, cg, &ce, sg, ds, fl, md, nm, set, lx, t, cut, tree, tc, st, cp, mr, kn, x86, target_row, baseline, all);
     if ir_out.status != effects_ir.ST_OK {
         let effects_ir.RunOut.{ status, why, err_msg, has_ir: _, ir: _, proved: _, cdiags: _ } = ir_out;

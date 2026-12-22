@@ -29,6 +29,7 @@ const K_EXPR_STMT: u8 = node_kinds.KIND_EXPR_STMT;
 const K_GENERIC_ARGS: u8 = node_kinds.KIND_GENERIC_ARGS;
 const K_GENERIC_PARAM: u8 = node_kinds.KIND_GENERIC_PARAM;
 const K_IF_STMT: u8 = node_kinds.KIND_IF_STMT;
+const PH_SWITCH: u32 = 5;
 const K_NEEDS: u8 = node_kinds.KIND_NEEDS;
 const K_PRIMARY: u8 = node_kinds.KIND_PRIMARY;
 const K_STMT: u8 = node_kinds.KIND_STMT;
@@ -797,7 +798,27 @@ impl lw.Lower {
         let els = if ks.len() > 2 then (self.base + ks[2] as usize) as% u32 else NONE;
         let ph = self.f_ph.as_slice()[top];
         let none64 = vec.Vec::<u64>.new();
+        if ph == PH_SWITCH {
+            self.close_switch(top);
+            self.pop_frame();
+            return;
+        }
         if ph == 0 {
+            let sw = self.const_cond(x, n);
+            if !self.going() {
+                self.pop_frame();
+                return;
+            }
+            if lw.is_switch(sw) {
+                let arm = 3 - lw.dead_arm(sw);
+                if arm >= ks.len() {
+                    self.pop_frame();
+                    return;
+                }
+                self.open_switch(top);
+                self.push_arm((self.base + ks[arm] as usize) as% u32, x);
+                return;
+            }
             let then_blk = self.create_block();
             let eb = if els != NONE then self.create_block() else NONE;
             let none32 = vec.Vec::<u32>.new();
@@ -901,11 +922,7 @@ impl lw.Lower {
                 self.f.pruned = self.f.pruned + pdead2;
                 self.f_b.as_mut_slice()[top] = dead2;
                 self.phase(top, 3);
-                if consteval.kind(x.tree, els as usize) == K_IF_STMT {
-                    self.frame(lw_core_st.FC_IF, els);
-                } else {
-                    self.push_block(els);
-                }
+                self.push_arm(els, x);
                 return;
             }
             self.s_core.words.truncate(wo);
@@ -921,6 +938,34 @@ impl lw.Lower {
         self.s_core.words.truncate(wo);
         self.pop_frame();
         let _ = self.enter_live(x, j);
+    }
+
+    fn push_arm(&mut self, arm: u32, x: &lw.In) {
+        if consteval.kind(x.tree, arm as usize) == K_IF_STMT {
+            self.frame(lw_core_st.FC_IF, arm);
+        } else {
+            self.push_block(arm);
+        }
+    }
+
+    fn open_switch(&mut self, top: usize) {
+        self.f_a.as_mut_slice()[top] = self.s_core.words.len() as% u32;
+        self.save_core_env();
+        self.phase(top, PH_SWITCH);
+    }
+
+    fn close_switch(&mut self, top: usize) {
+        let wo = self.f_a.as_slice()[top] as usize;
+        let shut = !self.open();
+        if self.going() && shut {
+            let b = self.create_block();
+            self.switch_to(b);
+            self.restore_core_env(wo);
+        } else {
+            self.s_core.env_vals.truncate(self.s_core.words.as_slice()[wo] as usize);
+            self.s_core.env_st.truncate(self.s_core.words.as_slice()[wo + 1] as usize);
+        }
+        self.s_core.words.truncate(wo);
     }
 
     // The value `if` at row n. Its frame leaves 1 value.
@@ -943,11 +988,41 @@ impl lw.Lower {
         let b = (self.base + ks[2] as usize) as% u32;
         let ph = self.f_ph.as_slice()[top];
         let none64 = vec.Vec::<u64>.new();
+        if ph == PH_SWITCH {
+            let e = self.values() - 1;
+            let v = self.operand_of(x, e);
+            let ty = self.e_ty.as_slice()[e];
+            self.pop_value();
+            self.end_temps(x);
+            if !self.going() { return; }
+            self.pop_frame();
+            if v == lw.NO {
+                self.never_value();
+            } else {
+                self.value(v, ty);
+            }
+            return;
+        }
         if ph == 0 {
             let ty = self.nty(x, n);
             if !self.going() {
                 self.pop_frame();
                 self.never_value();
+                return;
+            }
+            let sw = self.const_cond(x, n);
+            if !self.going() {
+                self.pop_frame();
+                self.never_value();
+                return;
+            }
+            if lw.is_switch(sw) {
+                let arm = if lw.dead_arm(sw) == 1 then b else a;
+                self.phase(top, PH_SWITCH);
+                self.begin_temps(x, arm);
+                if !self.going() { return; }
+                let want = if ty == NONE || self.is_never(ty) then self.t_unit() else ty;
+                self.push_expr(arm, want);
                 return;
             }
             let then_blk = self.create_block();

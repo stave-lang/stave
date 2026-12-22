@@ -1,0 +1,128 @@
+import build_cmd;
+import files;
+import fmt_cmd;
+import test_build_cmd;
+import test_kit;
+import text;
+import std.debug;
+import std.io;
+import std.mem;
+import std.string;
+import std.vec;
+
+fn built(link: u8, body: &str) -> build_cmd.BuildOut {
+    let src = f"import runtime.link;\nimport std.string;\nfn f(a: u32) -> u32 \{\n    let mut c = a;\n    {body}\n    c = c + 1;\n    return c;\n\}\nfn main() -> i32 \{\n    return f(3) as% i32;\n\}\n";
+    let mut cli = build_cmd.Cli.defaults(true);
+    cli.emit = true;
+    cli.root = string.String.from_str("app");
+    cli.target = string.String.from_str("x86_64-linux");
+    cli.dumps = build_cmd.D_IR;
+    let none: [(&str, &str); 0] = [];
+    return test_build_cmd.run_linked("app", false, "", "", src.as_str(), &cli, Option.Some(link), &none);
+}
+
+fn ir_of(link: u8, body: &str) -> vec.Vec<u8> {
+    let r = built(link, body);
+    debug.assert(r.code == fmt_cmd.EXIT_OK, text.lossy_str(r.err.as_slice()).as_str());
+    let mut out = vec.Vec::<u8>.new();
+    match &r.ir {
+        Option.Some(t) => { out.extend_from_slice(t.as_slice()); }
+        Option.None => {}
+    }
+    return out;
+}
+
+const LIB: u8 = files.LINK_LIB;
+const EXE: u8 = files.LINK_EXE;
+
+test fn a_switch_lowers_its_taken_arm_in_place() {
+    let same = [
+        (EXE, "if link.is_lib() { c = 5; }", ""),
+        (LIB, "if link.is_lib() { c = 5; }", "                   c = 5;  "),
+        (EXE, "if link.is_lib() { let p = &mut c; *p = 5; }", ""),
+        (EXE, "if link.is_lib() { let q = fn() -> u32 { return c; }; c = q(); }", ""),
+        (EXE, "if link.is_lib() { let s = string.String.new(); c = s.as_str().len() as% u32; }", ""),
+        (EXE, "if link.is_lib() { return 7; }", ""),
+        (EXE, "if link.is_lib() { c = 5; } else { c = 6; }", "                                   c = 6;  "),
+        (LIB, "if link.is_lib() { c = 5; } else { c = 6; }", "                   c = 5;                  "),
+        (EXE, "if !link.is_lib() { c = 6; } else { let p = &mut c; *p = 5; }", "                    c = 6;                                   "),
+        (LIB, "if !link.is_lib() { let p = &mut c; *p = 5; } else { c = 6; }", "                                                     c = 6;  "),
+        (EXE, "if link.is_lib() { c = 1; } else if link.is_hosted() { c = 2; } else { c = 3; }", "                                                                       c = 3;  "),
+        (LIB | files.LINK_HOSTED, "if link.is_hosted() { c = 2; } else { c = 3; }", "                      c = 2;                  "),
+        (LIB | files.LINK_ABORT, "if link.panic_aborts() { c = 2; } else { c = 3; }", "                         c = 2;                  "),
+        (LIB | files.LINK_STDERR, "if link.writes_stderr() { c = 2; } else { c = 3; }", "                          c = 2;                  "),
+        (EXE, "c = if link.is_lib() then 5 else c + 2;", "c =                              c + 2;"),
+        (LIB, "c = if link.is_lib() then c + 5 else c + 2;", "c =                       c + 5;"),
+    ];
+    for k in 0..same.len() {
+        let (link, with, plain) = same[k];
+        let a = ir_of(link, with);
+        let b = ir_of(link, plain);
+        debug.assert(a.len() > 0 && text.eq(a.as_slice(), b.as_slice()), with);
+    }
+}
+
+test fn code_after_a_returning_arm_still_lowers() {
+    let a = ir_of(LIB, "let s = string.String.new(); if link.is_lib() { return 7; } c = s.as_str().len() as% u32;");
+    debug.assert(test_kit.has(a.as_slice(), "7u32") || test_kit.has(a.as_slice(), " 7"), "the arm returns 7");
+}
+
+test fn a_switch_outside_an_if_condition_is_refused() {
+    let xs = ["let b = link.is_lib(); if b { c = 5; }", "if link.is_lib() && a == 3 { c = 5; }", "while link.is_lib() { c = 5; }", "let g = link.is_lib; if g() { c = 5; }"];
+    for k in 0..xs.len() {
+        let r = built(EXE, xs[k]);
+        debug.assert(r.code != fmt_cmd.EXIT_OK && !r.has_elf && test_kit.has(r.err.as_slice(), "a link switch read outside an `if` condition"), xs[k]);
+    }
+}
+
+fn put(dir: &str, rel: &str, body: &str) {
+    let p = f"{dir}/{rel}";
+    let b = p.as_bytes();
+    let mut cut = b.len();
+    while cut > 0 && b[cut - 1] != 47 { cut = cut - 1; }
+    let _ = io.create_dir_all(text.lossy_str(&b[0..cut - 1]).as_str());
+    let _ = io.write_file(p.as_str(), mem.str_bytes(body));
+}
+
+fn modules_of(rt: &str, root: &str, link: u8) -> string.String {
+    let t = files.Target.{ name: string.String.from_str("x86_64-linux"), alias: string.String.from_str("x86_64-linux"), link: if link == EXE then EXE else LIB };
+    let fl = files.discover(f"{rt}/../{root}".as_str(), f"{rt}/../std".as_str(), rt, &t);
+    debug.assert(fl.link == link, "the file list keeps the link mode");
+    let mut out = string.String.new();
+    for k in 0..fl.rel_path.len() {
+        let p = *fl.file_pkg.get_ref(k) as usize;
+        if !fl.pkg_builtin.as_slice()[p] { continue; }
+        let (pkg, module, rel) = (fl.pkg_name.get_ref(p), fl.module.get_ref(k), fl.rel_path.get_ref(k));
+        out.push_str(f"{pkg}.{module}={rel} ".as_str());
+    }
+    return out;
+}
+
+test fn overlays_replace_modules_and_dependencies() {
+    let dir = test_kit.scratch_dir("overlay");
+    put(dir.as_str(), "main.stv", "fn main() -> i32 { return 0; }\n");
+    put(dir.as_str(), "plain/stave.toml", "name = \"plain\"\nkind = \"lib\"\n");
+    put(dir.as_str(), "plain/src/lib.stv", "");
+    put(dir.as_str(), "hooks/stave.toml", "name = \"hooks\"\nkind = \"lib\"\n[lib]\nhost = \"hooks\"\npanic = \"abort\"\nstderr = true\n");
+    put(dir.as_str(), "hooks/src/lib.stv", "");
+    put(dir.as_str(), "std/core.stv", "");
+    put(dir.as_str(), "runtime/stave.toml", "name = \"runtime\"\nkind = \"lib\"\n[target.x86_64-linux.dependencies]\narch = { path = \"x86_64\" }\n");
+    put(dir.as_str(), "runtime/os.stv", "");
+    put(dir.as_str(), "runtime/panic.stv", "");
+    put(dir.as_str(), "runtime/x86_64/stave.toml", "name = \"runtime_x86_64\"\nkind = \"lib\"\n");
+    put(dir.as_str(), "runtime/x86_64/sys.stv", "");
+    put(dir.as_str(), "runtime/lib/stave.toml", "name = \"runtime_lib\"\nkind = \"lib\"\n");
+    put(dir.as_str(), "runtime/lib/lib.stv", "");
+    put(dir.as_str(), "runtime/lib/panic.stv", "");
+    put(dir.as_str(), "runtime/hosted/stave.toml", "name = \"runtime_hosted\"\nkind = \"lib\"\n[dependencies]\narch = { path = \"x86_64\" }\n");
+    put(dir.as_str(), "runtime/hosted/x86_64/stave.toml", "name = \"runtime_hosted_x86_64\"\nkind = \"lib\"\n");
+    put(dir.as_str(), "runtime/hosted/x86_64/sys.stv", "");
+    let rt = f"{dir}/runtime";
+    let exe = modules_of(rt.as_str(), "main.stv", EXE);
+    let lib = modules_of(rt.as_str(), "plain", LIB);
+    let hosted = modules_of(rt.as_str(), "hooks", LIB | files.LINK_HOSTED | files.LINK_ABORT | files.LINK_STDERR);
+    test_kit.remove_tree(dir.as_str());
+    debug.assert(text.eq_str(exe.as_bytes(), "runtime.os=os.stv runtime.panic=panic.stv runtime_x86_64.sys=sys.stv std.core=core.stv "), exe.as_str());
+    debug.assert(text.eq_str(lib.as_bytes(), "runtime.lib=lib/lib.stv runtime.panic=lib/panic.stv runtime.os=os.stv runtime_x86_64.sys=sys.stv std.core=core.stv "), lib.as_str());
+    debug.assert(text.eq_str(hosted.as_bytes(), "runtime.lib=lib/lib.stv runtime.panic=lib/panic.stv runtime.os=os.stv runtime_hosted_x86_64.sys=sys.stv std.core=core.stv "), hosted.as_str());
+}

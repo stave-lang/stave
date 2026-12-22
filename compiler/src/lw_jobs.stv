@@ -46,6 +46,7 @@ impl lw.Lower {
     pub fn reset_pass(&mut self, n_decls: usize) {
         let rel = self.s_mono.release;
         let tests = self.s_mono.tests;
+        let entries_only = self.s_mono.entries_only;
         while self.frames() > 0 {
             self.pop_frame();
         }
@@ -64,6 +65,7 @@ impl lw.Lower {
         self.s_mono.reset();
         self.s_mono.release = rel;
         self.s_mono.tests = tests;
+        self.s_mono.entries_only = entries_only;
         self.s_emit.reset();
         self.s_emit.fin.clear();
         self.gpu_kernels.clear();
@@ -142,6 +144,10 @@ impl lw.Lower {
         let k = x.ds.kind.as_slice()[d as usize];
         if k != decls.DK_FN && k != decls.DK_METHOD {
             self.internal(NONE, "a lowering job without its fn");
+            return self.finish_job(j, lw_job_st.D_LOWERED, ref0);
+        }
+        if self.jobs.parent.as_slice()[j] != NONE && lw.inst_in(x, &self.bk).is_link_fn(d) {
+            self.internal(NONE, "a link switch read outside an `if` condition");
             return self.finish_job(j, lw_job_st.D_LOWERED, ref0);
         }
         let name = self.name_token(x, d);

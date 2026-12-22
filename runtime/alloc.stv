@@ -38,6 +38,8 @@ import runtime.os;
 import runtime.state;
 import runtime.panic;
 import runtime.atomic;
+import runtime.host;
+import runtime.link;
 
 extern "stave-intrinsic" {
     // The one byte copy (contracts/intrinsics.md "Untyped copy"): std.slice.copy_raw's vector
@@ -67,6 +69,9 @@ pub fn alloc(size: usize, alignment: usize) -> *mut u8 {
 pub fn try_alloc(size: usize, alignment: usize) -> *mut u8 {
     check_align(alignment);
     if size == 0 { return alignment as *mut u8; }
+    if link.is_lib() {
+        if host.allocates() { return host.alloc(size, alignment); }
+    }
     let c = class_of(size, alignment);
     if c < NCLASS { return small_alloc(c); }
     return large_alloc(size, alignment);
@@ -75,6 +80,12 @@ pub fn try_alloc(size: usize, alignment: usize) -> *mut u8 {
 pub unsafe("p came from alloc/realloc with this size and alignment and is not used afterwards")
 fn free(p: *mut u8, size: usize, alignment: usize) {
     if size == 0 { return; }
+    if link.is_lib() {
+        if host.allocates() {
+            unsafe("p is a block of the host's alloc with this size and alignment, not used afterwards (this fn's obligation)") { host.free(p, size, alignment); }
+            return;
+        }
+    }
     let c = class_of(size, alignment);
     if c < NCLASS {
         unsafe("p is a free block of class c owned by the allocator from now on") { small_free(p, c); }
@@ -100,6 +111,9 @@ fn try_realloc(p: *mut u8, old_size: usize, alignment: usize, new_size: usize) -
     if new_size == 0 {
         unsafe("p came from alloc/realloc with old_size and alignment (this fn's obligation); the result is the dangling alignment address, so p is not used afterwards") { free(p, old_size, alignment); }
         return alignment as *mut u8;
+    }
+    if link.is_lib() {
+        if host.allocates() { return unsafe("p is a block of the host's alloc with old_size and alignment (this fn's obligation)") host.realloc(p, old_size, alignment, new_size); }
     }
     let co = class_of(old_size, alignment);
     let cn = class_of(new_size, alignment);

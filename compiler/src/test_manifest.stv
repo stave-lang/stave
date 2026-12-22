@@ -461,7 +461,7 @@ fn gpu_cfg_from(man_txt: &str, single: bool) -> Option<manifest_check.GpuConfig>
         fl.man_bytes.extend_from_slice(mem.str_bytes(man_txt));
         fl.man_off.push(fl.man_bytes.len() as u64);
         let mut is = manifest_check.Issues.new();
-        let (_, g) = manifest_check.read_full(mem.str_bytes(man_txt), 0, &mut is);
+        let (_, g, _) = manifest_check.read_full(mem.str_bytes(man_txt), 0, &mut is);
         fl.man_gpu.push(g);
     }
     return files.manifest_gpu_config(&fl, single, "app");
@@ -520,4 +520,32 @@ test fn gpu_manifest_table_validation_and_extraction() {
     debug.assert(gpu_cfg_from("name = \"app\"\n[gpu]\nfoo = 1\n", false).is_none(), "unknown key: no configuration");
     debug.assert(gpu_cfg_from("name = \"app\"\ngpu = 5\n", false).is_none(), "non-table gpu: no configuration");
     debug.assert(gpu_cfg_from("name = \"app\"\n[gpu]\nblock = 512\n[gpu]\n", false).is_none(), "parse stopped: no configuration");
+}
+
+fn lib_cfg(src: &str) -> manifest_check.LibConfig {
+    let mut is = manifest_check.Issues.new();
+    let (_, _, cfg) = manifest_check.read_full(mem.str_bytes(src), 0, &mut is);
+    return cfg;
+}
+
+test fn lib_table_keys_and_values() {
+    expect("[lib]\n", "");
+    expect("[lib]\nhost = \"linux\"\npanic = \"return\"\nstderr = false\nstack = \"4KiB\"\n", "");
+    expect("[lib]\nhost = \"hooks\"\npanic = \"abort\"\nstderr = true\nstack = \"1GiB\"\n", "");
+
+    expect("[lib]\nhost = \"windows\"\n", "lib-host|\"windows\"||13-22\n");
+    expect("[lib]\nhost = 1\n", "wrong-type|host|string|13-14\n");
+    expect("[lib]\npanic = \"unwind\"\n", "lib-panic|\"unwind\"||14-22\n");
+    expect("[lib]\nstderr = \"true\"\n", "wrong-type|stderr|boolean|15-21\n");
+    expect("[lib]\nstderr = 1\n", "wrong-type|stderr|boolean|15-16\n");
+    expect("[lib]\nstack = \"4095B\"\n", "lib-stack|\"4095B\"||14-21\n");
+    expect("[lib]\nstack = \"1025MiB\"\n", "lib-stack|\"1025MiB\"||14-23\n");
+    expect("[lib]\nstack = 8\n", "lib-stack|8||14-15\n");
+    expect("[lib]\nframes = 1\n", "|frames||6-12\n");
+    expect("lib = 1\n", "wrong-type|lib|table|6-7\n");
+
+    let d = lib_cfg("name = \"l\"\n");
+    debug.assert(!d.hooks && !d.abort && !d.stderr && d.stack == 8 * 1024 * 1024, "defaults");
+    let c = lib_cfg("name = \"l\"\n[lib]\nhost = \"hooks\"\npanic = \"abort\"\nstderr = true\nstack = \"64KiB\"\n");
+    debug.assert(c.hooks && c.abort && c.stderr && c.stack == 65536, "every key");
 }

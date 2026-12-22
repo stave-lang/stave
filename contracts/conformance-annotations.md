@@ -31,7 +31,7 @@ lines that cannot hold a comment (e.g. E0015, where `//` would be inside the unc
 | `//~ EXIT <n>` | run test: the exit status is `n` (default 0) |
 | `//~ TARGET <t>` | build for target `t` (`--target` value). Repeatable: the test runs once per target. Default: the host baseline |
 | `//~ ARGS <flags>` | extra `stave` flags for the build, e.g. `--release`, `--compiler cpu`, `--features avx2`, `--suggest=promises` |
-| `//~ CHECK-ONLY` | run `stave check` only (no codegen, no run); implied for library packages without run expectations |
+| `//~ CHECK-ONLY` | run `stave check` only (no codegen, no run); implied for library packages without a `[lib]` table and without run expectations |
 | `//~ PARSE-ONLY` | only lex and parse: semantic stages do not run, so only lexical and syntax diagnostics are compared. For syntax tests whose items are not (yet) semantically valid (e.g. `kernel fn`, `allocator` naming no module, unresolved names). The runner lexes and parses in process; there is no `stave` command for it |
 | `//~ RESOURCE-LIMIT` | the program fails on a resource limit (heap, stack); `stave test` ignores it, and the cross-target differential tool (CPU vs `gpu-sm86`) compares only the panic kind and exit status |
 | `//~ INTERP-REPORT <class>` | a retired annotation: a report class of a run that tracked borrows. It is checked for form only (one lowercase hyphenated word) and no tool acts on it; `stave test` ignores it |
@@ -45,13 +45,13 @@ number) gets the same meaning as `STDOUT expected.stdout` / `EXIT n`.
 
 - **Negative**: at least one `ERROR` annotation. The test builds (`stave build`, `stave check` under
   `CHECK-ONLY` or for a library package (`kind = "lib"`, or `src/lib.stv` without `src/main.stv`)
-  with no run expectations, lex + parse only under `PARSE-ONLY`, whose status is 1 iff there is an
+  with no `[lib]` table and no run expectations, lex + parse only under `PARSE-ONLY`, whose status is 1 iff there is an
   error diagnostic) with `--diagnostics json`, expects exit 1, and passes iff the multiset of
   (severity, code, file, line) of located diagnostics, plus (severity, code) of locationless ones,
   equals the annotated multiset exactly (suggestions included: a check with an error prints none).
   `note` diagnostics are ignored.
 - **Positive**: no `ERROR` annotation. The build (or `stave check` under `CHECK-ONLY` or for a
-  library package with no run expectations) must exit 0 and emit exactly the annotated
+  library package with no `[lib]` table and no run expectations) must exit 0 and emit exactly the annotated
   `WARNING`s and `SUGGEST`s (none if unannotated). With `STDOUT`, `STDERR-CONTAINS`, `EXIT`, or `expected.*`
   files it is a **run test**: the binary runs (a library package without `fn main` fails to build)
   and every stated expectation must hold. A run past

@@ -1,0 +1,192 @@
+import build_cmd;
+import files;
+import fmt_cmd;
+import loops_cmd;
+import source;
+import test_build_cmd;
+import test_kit;
+import text;
+import x64.libstubs;
+import std.debug;
+import std.io;
+import std.mem;
+import std.string;
+import std.vec;
+
+const RT_CPU: &str = "static mut WORD: u64 = 0;\npub fn ready() -> bool { return unsafe(\"one word\") WORD != 0; }\n";
+const RT_LIB: &str = "import runtime.cpu;\nextern \"stave-intrinsic\" {\n    fn lib_region() -> usize;\n}\npub fn acquire() -> usize { return unsafe(\"constant\") lib_region(); }\npub fn enter(base: usize) { let _ = cpu.ready(); }\npub fn release(base: usize) {}\npub fn refused() {}\npub fn set_hooks(h: *const u8) -> u32 { return 0; }\npub fn panic_count() -> u64 { return 0; }\npub fn last_panic_copy(buf: *mut u8, cap: usize) -> usize { return 0; }\npub fn last_panic_ptr() -> *const u8 { return 0usize as *const u8; }\npub fn last_panic_len() -> u32 { return 0; }\n";
+const RT_LIB_PANIC: &str = "extern \"stave-intrinsic\" {\n    fn thread_block() -> usize;\n    fn lib_resume(base: usize);\n}\npub fn trap(kind: u32, site: u32) -> never {\n    unsafe(\"on a context\") { lib_resume(thread_block()); }\n    loop {}\n}\npub fn trap_msg(kind: u32, site: u32, msg: &[u8]) -> never { trap(kind, site); }\n";
+const RT_SYS: &str = "extern \"stave-intrinsic\" {\n    fn syscall0(nr: usize) -> isize;\n}\npub fn pid() -> isize { return unsafe(\"getpid\") syscall0(39); }\n";
+const ADD: &str = "pub extern \"C\" fn nl_add(a: u32, b: u32) -> u32 {\n    return a + b;\n}\n";
+
+fn lib_cli(out: &str) -> build_cmd.Cli {
+    let mut cli = build_cmd.Cli.defaults(true);
+    cli.root = string.String.from_str("mylib");
+    cli.summary = true;
+    if mem.str_bytes(out).len() > 0 { cli.out = Option.Some(string.String.from_str(out)); }
+    return cli;
+}
+
+fn build(manifest: &str, bits: u8, src: &str, cli: &build_cmd.Cli) -> build_cmd.BuildOut {
+    let panic = f"{test_kit.RT_PANIC}{RT_LIB_PANIC}";
+    return test_build_cmd.run_linked("mylib", true, manifest, "", src, cli, Option.Some(files.LINK_LIB | bits), &[("cpu", RT_CPU), ("lib", RT_LIB), ("panic", panic.as_str()), ("sys", RT_SYS)]);
+}
+
+fn built(src: &str) -> build_cmd.BuildOut {
+    return build("", 0, src, &lib_cli(""));
+}
+
+fn why(r: &build_cmd.BuildOut) -> string.String {
+    return text.lossy_str(r.err.as_slice());
+}
+
+fn is_object(b: &[u8]) -> bool {
+    return b.len() > 64 && b[0] == 0x7f && b[1] == 69 && b[2] == 76 && b[3] == 70 && b[16] == 1 && b[17] == 0 && b[18] == 62;
+}
+
+test fn a_library_builds_an_object_with_its_exports() {
+    let r = built(ADD);
+    debug.assert(r.code == fmt_cmd.EXIT_OK && r.has_elf, why(&r).as_str());
+    let o = r.elf.as_slice();
+    debug.assert(is_object(o), "a relocatable x86-64 file");
+    debug.assert(text.eq_str(r.out_path.as_bytes(), "mylib.o"), r.out_path.as_str());
+    debug.assert(test_kit.has(o, "\0nl_add\0"), "the export is named");
+    for k in 0..libstubs.RUNTIME_EXPORTS {
+        let (symbol, _) = libstubs.runtime_export(k);
+        debug.assert(test_kit.has(o, symbol), symbol);
+    }
+    debug.assert(!test_kit.has(o, "runtime.start") && !test_kit.has(o, "runtime.panic.on_signal"), "nothing of an executable's start");
+    debug.assert(test_kit.has(r.lines.as_slice(), "stack: export `nl_add`: "), "the summary names the export's bound");
+    let mut rel = lib_cli("");
+    rel.release = true;
+    let a = build("", 0, ADD, &rel);
+    let b = build("", 0, ADD, &rel);
+    debug.assert(a.code == fmt_cmd.EXIT_OK && a.elf.len() > 0 && a.elf.as_slice().eq(b.elf.as_slice()), "the same bytes twice");
+}
+
+test fn an_archive_name_gives_an_archive() {
+    let r = build("", 0, ADD, &lib_cli("out/libmy.a"));
+    debug.assert(r.code == fmt_cmd.EXIT_OK && text.eq_str(r.out_path.as_bytes(), "out/libmy.a"), why(&r).as_str());
+    let a = r.elf.as_slice();
+    debug.assert(text.starts_with(a, mem.str_bytes("!<arch>\n")) && test_kit.has(a, "mylib.o/"), "an archive of one object");
+    let o = build("", 0, ADD, &lib_cli("out/my.obj"));
+    debug.assert(o.code == fmt_cmd.EXIT_OK && is_object(o.elf.as_slice()), "any other name gives the object");
+}
+
+test fn the_exports_of_every_package_are_roots() {
+    let r = built("extern \"C\" fn nl_hidden() -> u32 {\n    return 4;\n}\nfn dead() -> u32 {\n    return 5;\n}\n");
+    debug.assert(r.code == fmt_cmd.EXIT_OK && test_kit.has(r.elf.as_slice(), "nl_hidden"), "an export without `pub` is an export");
+    let mut cli = lib_cli("");
+    cli.dumps = build_cmd.D_LIR;
+    let mut d = build("", 0, "pub extern \"C\" fn nl_one() -> u32 {\n    return one();\n}\nfn one() -> u32 {\n    return 1;\n}\nfn nobody_calls_this() -> u32 {\n    return 5;\n}\n", &cli);
+    let lir = mem.replace(&mut d.lir, Option.None).unwrap();
+    debug.assert(test_kit.has(lir.as_slice(), "nl_one") && !test_kit.has(lir.as_slice(), "nobody_calls_this"), "only what an export reaches is built");
+}
+
+test fn no_export_is_e0108() {
+    let src = "pub fn helper() -> u32 {\n    return 1;\n}\n";
+    let r = built(src);
+    debug.assert(r.code == fmt_cmd.EXIT_USER && !r.has_elf && test_kit.has(r.err.as_slice(), "E0108") && test_kit.has(r.err.as_slice(), "the library exports nothing"), why(&r).as_str());
+    let mut cli = lib_cli("");
+    cli.is_build = false;
+    let c = build("", 0, src, &cli);
+    debug.assert(c.code == fmt_cmd.EXIT_OK && !c.has_elf, "check of a library without exports passes");
+}
+
+const BIG: &str = "pub extern \"C\" fn nl_big(n: u32) -> u32 {\n    let mut a: [u32; 25000] = [0; 25000];\n    a[(n % 25000) as usize] = n;\n    return a[(n / 7 % 25000) as usize];\n}\n";
+
+test fn an_export_must_fit_the_stack_of_a_call() {
+    let small = build("name = \"mylib\"\nkind = \"lib\"\n[lib]\nstack = \"4KiB\"\n", 0, BIG, &lib_cli(""));
+    debug.assert(small.code == fmt_cmd.EXIT_USAGE && !small.has_elf && test_kit.has(small.err.as_slice(), "stave: `nl_big` needs ") && test_kit.has(small.err.as_slice(), "raise `[lib] stack`"), why(&small).as_str());
+    let fits = build("name = \"mylib\"\nkind = \"lib\"\n[lib]\nstack = \"1MiB\"\n", 0, BIG, &lib_cli(""));
+    debug.assert(fits.code == fmt_cmd.EXIT_OK && fits.has_elf, why(&fits).as_str());
+}
+
+test fn a_c_import_is_refused() {
+    let r = built("unsafe(\"libc\") extern \"C\" {\n    fn abs(x: i32) -> i32;\n}\npub extern \"C\" fn nl_abs(x: i32) -> i32 {\n    return unsafe(\"libc\") abs(x);\n}\n");
+    debug.assert(r.code == fmt_cmd.EXIT_USAGE && !r.has_elf && test_kit.has(r.err.as_slice(), "need a C linker"), why(&r).as_str());
+}
+
+test fn a_name_of_the_runtime_is_e0812() {
+    let r = built("pub extern \"C\" fn stave_panic_count() -> u64 {\n    return 1;\n}\n");
+    debug.assert(r.code == fmt_cmd.EXIT_USER && test_kit.has(r.err.as_slice(), "E0812") && test_kit.has(r.err.as_slice(), "runtime's own exports"), why(&r).as_str());
+    let exe = test_build_cmd.run_cli("app", false, "", "", "pub extern \"C\" fn stave_panic_count() -> u64 {\n    return 1;\n}\nfn main() -> i32 {\n    return 0;\n}\n", &lib_cli("app"));
+    debug.assert(exe.code == fmt_cmd.EXIT_OK, "an executable may use the name");
+}
+
+test fn an_export_of_type_never_is_e0815() {
+    let src = "pub extern \"C\" fn nl_stop() -> never {\n    loop {}\n}\n";
+    let r = built(src);
+    debug.assert(r.code == fmt_cmd.EXIT_USER && test_kit.has(r.err.as_slice(), "E0815") && test_kit.has(r.err.as_slice(), "lib:1:19"), why(&r).as_str());
+    let exe = test_build_cmd.run_cli("app", false, "", "", f"{src}fn main() -> i32 \{\n    return 0;\n\}\n".as_str(), &lib_cli("app"));
+    debug.assert(exe.code == fmt_cmd.EXIT_OK, "an executable may export it");
+}
+
+test fn threads_reached_from_an_export_are_e0814() {
+    let threaded = "pub extern \"C\" fn nl_go() -> u32 {\n    go();\n    return 1;\n}\nfn go() {\n    scope {\n        spawn { work(); }\n    }\n}\nfn work() {}\n";
+    let r = built(threaded);
+    debug.assert(r.code == fmt_cmd.EXIT_USER && !r.has_elf && test_kit.has(r.err.as_slice(), "E0814") && test_kit.has(r.err.as_slice(), "a library cannot use threads") && test_kit.has(r.err.as_slice(), "reaches `spawn`"), why(&r).as_str());
+    let unused = f"{ADD}pub fn go() \{\n    scope \{\n        spawn \{ work(); \}\n    \}\n\}\nfn work() \{\}\n";
+    let u = built(unused.as_str());
+    debug.assert(u.code == fmt_cmd.EXIT_OK, why(&u).as_str());
+    let mut cli = lib_cli("");
+    cli.is_build = false;
+    let c = build("", 0, threaded, &cli);
+    debug.assert(c.code == fmt_cmd.EXIT_USER && test_kit.has(c.err.as_slice(), "E0814"), "check reports it");
+}
+
+test fn an_export_of_a_hosted_library_denies_io() {
+    let src = "import runtime.sys;\nfn who() -> u32 {\n    return sys.pid() as% u32;\n}\npub extern \"C\" fn nl_who() -> u32 {\n    return who();\n}\npub extern \"C\" fn nl_one() -> u32 {\n    return 1;\n}\npub fn also() -> u32 {\n    return who();\n}\n";
+    let r = build("", files.LINK_HOSTED, src, &lib_cli(""));
+    let e = r.err.as_slice();
+    debug.assert(r.code == fmt_cmd.EXIT_USER && !r.has_elf, why(&r).as_str());
+    debug.assert(test_kit.has(e, "lib:5:19: error[E1401]: the export `lib.nl_who` reaches `runtime.sys.pid`") && test_kit.has(e, "`host = \"hooks\"` has no `io`"), why(&r).as_str());
+    debug.assert(!test_kit.has(e, "nl_one`") && !test_kit.has(e, "lib.also"), "an export without it, and a fn no host calls");
+    debug.assert(built(src).code == fmt_cmd.EXIT_OK, "a library that makes its own system calls");
+    let quiet = build("", files.LINK_HOSTED, ADD, &lib_cli(""));
+    debug.assert(quiet.code == fmt_cmd.EXIT_OK && is_object(quiet.elf.as_slice()), why(&quiet).as_str());
+    let written = "import runtime.sys;\npub extern \"C\" fn nl_who() -> u32 without(io) {\n    return sys.pid() as% u32;\n}\n";
+    let w = build("", files.LINK_HOSTED, written, &lib_cli(""));
+    debug.assert(w.code == fmt_cmd.EXIT_USER && test_kit.has(w.err.as_slice(), "E1401") && !test_kit.has(w.err.as_slice(), "the export `lib.nl_who`"), why(&w).as_str());
+    let c = build("", files.LINK_HOSTED, "unsafe(\"libc\") extern \"C\" {\n    fn getpid() -> i32;\n}\npub extern \"C\" fn nl_pid() -> i32 {\n    return unsafe(\"libc\") getpid();\n}\n", &lib_cli(""));
+    debug.assert(c.code == fmt_cmd.EXIT_USER && test_kit.has(c.err.as_slice(), "E1401"), why(&c).as_str());
+}
+
+fn asks_for(target: &str, run: bool, tests: bool) -> u8 {
+    let mut cli = build_cmd.Cli.defaults(true);
+    cli.run = run;
+    cli.tests = tests;
+    return build_cmd.lib_target(&cli, &loops_cmd.target_of(target).unwrap()).link;
+}
+
+test fn only_a_build_for_x86_64_asks_for_a_library() {
+    debug.assert(asks_for("x86_64-linux", false, false) == files.LINK_LIB && asks_for("x86_64-linux-v3", false, false) == files.LINK_LIB, "every x86-64 level");
+    debug.assert(asks_for("aarch64-linux", false, false) == files.LINK_EXE && asks_for("wasm32", false, false) == files.LINK_EXE && asks_for("gpu-sm86", false, false) == files.LINK_EXE, "no other target");
+    debug.assert(asks_for("x86_64-linux", true, false) == files.LINK_EXE && asks_for("x86_64-linux", false, true) == files.LINK_EXE, "run and test make executables");
+}
+
+fn put(dir: &str, manifest: &str, src: &str) {
+    io.create_dir_all(f"{dir}/src".as_str()).unwrap();
+    io.write_file(f"{dir}/stave.toml".as_str(), mem.str_bytes(manifest)).unwrap();
+    io.write_file(f"{dir}/src/lib.stv".as_str(), mem.str_bytes(src)).unwrap();
+}
+
+fn built_with(dep: &str) -> build_cmd.BuildOut {
+    let dir = test_kit.scratch_dir("lib-dep");
+    let root = f"{dir}/mylib";
+    put(root.as_str(), "name = \"mylib\"\nkind = \"lib\"\n[dependencies]\ndep = { path = \"../dep\" }\n", "pub fn helper() -> u32 {\n    return 1;\n}\n");
+    put(f"{dir}/dep".as_str(), "name = \"dep\"\nkind = \"lib\"\n", dep);
+    let cli = lib_cli("");
+    let target = build_cmd.lib_target(&cli, &loops_cmd.target_of("x86_64-linux").unwrap());
+    let fl = files.discover(root.as_str(), test_kit.repo("std").as_str(), test_kit.repo("runtime").as_str(), &target);
+    let set = source.read_all(&fl);
+    test_kit.remove_tree(dir.as_str());
+    return build_cmd.execute_set(&cli, &fl, &set, &target);
+}
+
+test fn an_export_of_a_dependency_is_an_export() {
+    let some = built_with(ADD);
+    debug.assert(!test_kit.has(some.err.as_slice(), "error["), why(&some).as_str());
+    let none = built_with("pub fn nobody() -> u32 {\n    return 2;\n}\n");
+    debug.assert(none.code == fmt_cmd.EXIT_USER && test_kit.has(none.err.as_slice(), "E0108"), why(&none).as_str());
+}

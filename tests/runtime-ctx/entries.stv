@@ -1,0 +1,23 @@
+import runtime.host;
+import runtime.lib;
+import std.sync;
+
+static CELL: sync.Mutex<u32, 1> = sync.Mutex.new(1);
+static LAZY: sync.Once<u32, 2> = sync.Once.new();
+
+fn main() -> i32 {
+    let base = lib.acquire();
+    if base == 0 { lib.refused(); }
+    unsafe("this program is checked and lowered, never run") {
+        lib.enter(base);
+        lib.release(base);
+        let late = lib.set_hooks(0);
+        let n = lib.last_panic_copy(base, 0);
+        host.append(base as *const u8, n);
+    }
+    let q = lib.panic_count();
+    let (p, m) = (lib.last_panic_ptr(), lib.last_panic_len());
+    let g = CELL.lock();
+    let v = LAZY.get_or_init(fn() -> u32 { return 2; });
+    return (*g.get() + *v) as% i32;
+}

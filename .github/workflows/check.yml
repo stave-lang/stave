@@ -97,7 +97,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        step: [check-gates-rest, stage1-guards, stage1-conformance, stage1-gate, stage1-test, stage1-ir-gate 1/2, stage1-ir-gate 2/2, stage1-opt-gate, stage1-selfhost-gate, stage1-run-test-gate, stage1-dump-goldens, stage1-be-gate obj objdyn plan layout x64fn x64mod, stage1-be-gate irbuild, stage1-be-gate stack, stage1-be-gate x64enc x64vex x64evex, stage1-be-gate a64mod a64fn a64run, stage1-be-gate a64enc a64simd, wasm-gate, differential]
+        step: [check-gates-rest, stage1-guards, stage1-conformance, stage1-gate, stage1-test, stage1-ir-gate 1/2, stage1-ir-gate 2/2, stage1-opt-gate, stage1-selfhost-gate, stage1-run-test-gate, stage1-dump-goldens, stage1-be-gate obj objdyn plan layout x64fn x64mod, stage1-be-gate irbuild, stage1-be-gate stack, stage1-be-gate x64enc x64vex x64evex, stage1-be-gate a64mod a64fn a64run, stage1-be-gate a64enc a64simd, wasm-gate, native-lib-gate, differential]
     steps:
       - uses: actions/checkout@v4
       - if: needs.seed.result == 'success'
@@ -115,6 +115,10 @@ jobs:
             echo "STAVE_IRMUT_BIN=$PWD/target/seed-bin/irmut"
           } >> "$GITHUB_ENV"
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-user binutils-aarch64-linux-gnu
+      - if: matrix.step == 'native-lib-gate'
+        run: |
+          sudo apt-get install -y --no-install-recommends mold lld qemu-user
+          echo NL_ALL_LINKERS=1 >> "$GITHUB_ENV"
       # Beside each hash manifest the leg writes its item manifest (MANIFEST.items, the item kinds
       # of tools/ci-step/golden-lib.sh), which the report uses to say where a dump changed.
       - run: sh tools/ci-step/run.sh ${{ matrix.step }}

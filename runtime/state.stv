@@ -64,6 +64,25 @@ pub struct Block {
     pub gpu_ctx_id: u64,
 }
 
+pub const NHELD: usize = 16;
+pub const NTEXT: usize = 3512;
+
+pub struct Ctx {
+    pub block: Block,
+    pub host_sp: usize,
+    pub resume_pc: usize,
+    pub pool_next: u64,
+    pub held_n: u32,
+    pub rt_depth: u32,
+    pub held: [usize; NHELD],
+    pub in_report: u32,
+    pub held_lost: u32,
+    pub ssp: usize,
+    pub text_n: u32,
+    pub kind: u32,
+    pub text: [u8; NTEXT],
+}
+
 extern "stave-intrinsic" {
     // The calling thread's thread pointer (contracts/intrinsics.md "Thread pointer").
     fn thread_block() -> usize;
@@ -174,6 +193,15 @@ pub fn get() -> *mut State {
 // which it does before anything else runs.
 pub fn block() -> *mut Block {
     return unsafe("reads the thread pointer register; no memory is touched") thread_block() as *mut Block;
+}
+
+pub fn ctx() -> *mut Ctx {
+    return block() as *mut Ctx;
+}
+
+pub fn deepen(by: u32) {
+    let c = ctx();
+    unsafe("a library's block is the start of the context this call runs in, and only this call uses it") { (*c).rt_depth = (*c).rt_depth +% by; }
 }
 
 // The calling thread's block once TLS is initialized, or null before runtime.start.entry sets it.

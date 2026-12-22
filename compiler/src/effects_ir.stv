@@ -44,6 +44,7 @@ pub const NONE: u32 = idx.NONE;
 pub const WHY_CLAUSE: u8 = 0;
 pub const WHY_MADE: u8 = 1;
 pub const WHY_VALUE: u8 = 2;
+pub const WHY_HOOKS: u8 = 3;
 
 // A run's status: done; refused by lowering for the reason `why` (`lw.U_*`, 0: lowering's own
 // refusal, a stage0 `Unsupported`); an internal error; refused for a module the IR verifier
@@ -108,6 +109,24 @@ pub struct Plan {
 }
 
 impl Plan {
+    fn push(&mut self, node: u32, deny: u8, why: u8, site: (u32, u32, u32)) {
+        self.node.push(node);
+        self.deny.push(deny);
+        self.why.push(why);
+        self.site_f.push(site.0);
+        self.site_s.push(site.1);
+        self.site_z.push(site.2);
+    }
+
+    pub fn deny_exports(&mut self, cg: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, eff: u8) {
+        for i in 0..cg.nodes() {
+            let d = cg.decl.as_slice()[i] as usize;
+            if cg.kind.as_slice()[i] != callgraph.NK_FN || d >= ds.decls() || !sigs.is_c_export(sg, ds, d) { continue; }
+            let deny = eff & ~sg.deny.as_slice()[d];
+            if deny != 0 { self.push(i as% u32, deny, WHY_HOOKS, (0, 0, 0)); }
+        }
+    }
+
     pub fn len(&self) -> usize {
         return self.node.len();
     }
@@ -204,12 +223,7 @@ pub fn plan_for(cg: &callgraph.Graph, ce: &cg_ext.CgExt, sg: &sigs.Sigs, lx: &le
         if d == NONE || (d as usize) >= sg.deny.len() { continue; }
         let deny = sg.deny.as_slice()[d as usize];
         if deny == 0 { continue; }
-        out.node.push(i as% u32);
-        out.deny.push(deny);
-        out.why.push(WHY_CLAUSE);
-        out.site_f.push(0);
-        out.site_s.push(0);
-        out.site_z.push(0);
+        out.push(i as% u32, deny, WHY_CLAUSE, (0, 0, 0));
     }
     let mut tgts = vec.Vec::<u32>.new();
     for i in 0..ce.co_owner.len() {
@@ -218,7 +232,7 @@ pub fn plan_for(cg: &callgraph.Graph, ce: &cg_ext.CgExt, sg: &sigs.Sigs, lx: &le
         let tgt = ce.co_target.as_slice()[i];
         let deny = ce.co_deny.as_slice()[i];
         if tgt == NONE || deny == 0 { continue; }
-        let (f, s, z) = tok_span_range(lx, set, t, ce.co_tok.as_slice()[i], ce.co_tok_end.as_slice()[i]);
+        let site = tok_span_range(lx, set, t, ce.co_tok.as_slice()[i], ce.co_tok_end.as_slice()[i]);
         let why_v = if ce.co_valued.as_slice()[i] then WHY_VALUE else WHY_MADE;
         if (tgt as usize) < nn && cg.kind.as_slice()[tgt as usize] == callgraph.NK_FN {
             let td = cg.decl.as_slice()[tgt as usize];
@@ -242,12 +256,7 @@ pub fn plan_for(cg: &callgraph.Graph, ce: &cg_ext.CgExt, sg: &sigs.Sigs, lx: &le
             tgts.push(tgt);
         }
         for ti in 0..tgts.len() {
-            out.node.push(tgts.as_slice()[ti]);
-            out.deny.push(deny);
-            out.why.push(why_v);
-            out.site_f.push(f);
-            out.site_s.push(s);
-            out.site_z.push(z);
+            out.push(tgts.as_slice()[ti], deny, why_v, site);
         }
     }
     return out;

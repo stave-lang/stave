@@ -60,7 +60,7 @@ test fn only_a_refusal_line_names_a_stage() {
     fmt_cmd.push_refusal(&mut line, "typeck", mem.str_bytes("x"));
     debug.assert(text.eq_str(line.as_slice(), "stave: `typeck` is not implemented yet for this program: x\n"), "the refusal line");
     debug.assert(text.eq_str(fmt_cmd.refused_stage(line.as_slice()).unwrap().as_bytes(), "typeck"), "read back");
-    let others = ["stave: building a library (`kind = \"lib\"`) is not implemented yet\n", "stave: the program has no `fn main` in its root module: nothing to build\n", "stave: not supported: x\n", "stave: borrowck is not implemented yet for this program: x\n", "stave: `typeck` is not implemented yet\n", "", "error: x\nstave: `` is not implemented yet for this program: x\n"];
+    let others = ["stave: building a library for `aarch64-linux` is not implemented yet (x86_64-linux builds an object, wasm32 a module)\n", "stave: a library (`kind = \"lib\"`) has no `fn main` to run\n", "stave: not supported: x\n", "stave: borrowck is not implemented yet for this program: x\n", "stave: `typeck` is not implemented yet\n", "", "error: x\nstave: `` is not implemented yet for this program: x\n"];
     for k in 0..others.len() {
         debug.assert(fmt_cmd.refused_stage(mem.str_bytes(others[k])).is_none(), "no refusal");
     }
@@ -198,8 +198,8 @@ test fn the_inherited_and_recursion_reasons_leave_type_check_codes_open() {
 test fn only_a_refusal_is_a_gap_every_other_exit_2_fails() {
     let none = harness.Observed.new();
     let pos = spec_of(harness.Observed.new());
-    let lib = conf_run.judge_build(&pos, 2, mem.str_bytes("stave: the program has no `fn main` in its root module: nothing to build\n"), &none);
-    debug.assert(lib.o == conf_run.O_FAILED && lines_are(&lib.details, &["compiler: the program has no `fn main` in its root module: nothing to build", "compiler exit 2, expected 0"]), "a library root fails as stage0's");
+    let lib = conf_run.judge_build(&pos, 2, mem.str_bytes("stave: a library (`kind = \"lib\"`) has no `fn main` to run\n"), &none);
+    debug.assert(lib.o == conf_run.O_FAILED && lines_are(&lib.details, &["compiler: a library (`kind = \"lib\"`) has no `fn main` to run", "compiler exit 2, expected 0"]), "a run test of a library fails");
     let unk = conf_run.judge_build(&pos, 2, mem.str_bytes("stave: cannot write x\n"), &none);
     debug.assert(unk.o == conf_run.O_FAILED && lines_are(&unk.details, &["compiler: cannot write x", "compiler exit 2, expected 0"]), "any other exit 2 fails");
     let gap = conf_run.judge_build(&pos, 2, mem.str_bytes("stave: `mir` is not implemented yet for this program: match\n"), &none);
@@ -378,6 +378,8 @@ test fn library_packages_without_run_expectations_default_to_check() {
     let ok8 = !conf_run.is_check_only(&lib_case, &exit_s);
     let ok9 = !conf_run.is_check_only(&lib_case, &stdout_s);
     let ok10 = !conf_run.is_check_only(&lib_case, &stderr_s);
+    io.write_file(f"{lib_dir}/stave.toml".as_str(), mem.str_bytes("name = \"lib_pkg\"\nkind = \"lib\"\n[lib]\n")).unwrap();
+    let ok11 = !conf_run.is_check_only(&lib_case, &plain) && conf_run.is_check_only(&lib_case, &check_s);
 
     let _ = io.remove_file(f"{lib_dir}/src/lib.stv".as_str());
     let _ = io.remove_file(f"{lib_dir}/stave.toml".as_str());
@@ -393,5 +395,5 @@ test fn library_packages_without_run_expectations_default_to_check() {
     let _ = io.remove_dir(bin_dir.as_str());
     let _ = io.remove_dir(base.as_str());
 
-    debug.assert(ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10, "is_check_only rules for libraries, run expectations, and PARSE-ONLY");
+    debug.assert(ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 && ok11, "is_check_only rules for libraries, run expectations, and PARSE-ONLY");
 }

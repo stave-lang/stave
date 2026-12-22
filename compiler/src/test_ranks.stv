@@ -300,7 +300,7 @@ fn full_check_disk(rel: &str, is_build: bool) -> (i32, vec.Vec<u8>) {
     let std_p = test_kit.repo("std");
     let rt_p = test_kit.repo("runtime");
     let path = test_kit.repo(rel);
-    let tgt = files.Target.{ name: string.String.from_str("x86_64-linux-v2"), alias: string.String.from_str("x86_64-linux") };
+    let tgt = files.Target.{ name: string.String.from_str("x86_64-linux-v2"), alias: string.String.from_str("x86_64-linux"), link: files.LINK_EXE };
     let fl = files.discover(path.as_str(), std_p.as_str(), rt_p.as_str(), &tgt);
     let set = source.read_all(&fl);
     return full_pipeline(&fl, &set, path.as_str(), "x86_64-linux", is_build);

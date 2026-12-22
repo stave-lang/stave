@@ -1,5 +1,6 @@
 // Tests for `betool link`: the file it writes.
 import cmd_link;
+import obj.image;
 import std.debug;
 import std.io;
 import std.mem;
@@ -17,4 +18,22 @@ test fn link_output_is_executable_and_replaces_a_plain_file() {
     debug.assert(io.read_file(p.as_str()).unwrap().as_slice().eq(mem.str_bytes("new")), "replaced");
     let _ = io.remove_file(p.as_str());
     let _ = io.remove_dir(d.as_str());
+}
+
+test fn an_archive_member_is_named_after_the_file() {
+    debug.assert(cmd_link.member_name(mem.str_bytes("/tmp/x.y/basic.a")).as_slice().eq(mem.str_bytes("basic.o")), "a path");
+    debug.assert(cmd_link.member_name(mem.str_bytes("basic")).as_slice().eq(mem.str_bytes("basic.o")), "no suffix");
+    debug.assert(cmd_link.member_name(mem.str_bytes("d.a/lib")).as_slice().eq(mem.str_bytes("lib.o")), "a suffix of the directory");
+}
+
+test fn link_archive_holds_one_member() {
+    let mut img = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    let f = img.declare(mem.str_bytes("nl_f"));
+    let ret = [0xc3u8];
+    debug.assert(img.define_func(f, &ret) == image.DEF_OK && img.set_export(f), "nl_f");
+    let a = cmd_link.link_archive(&img, mem.str_bytes("out/basic.a")).unwrap();
+    let b = a.as_slice();
+    debug.assert(b[0..8].eq(mem.str_bytes("!<arch>\n")) && b[76] == 0x6e && b[82..90].eq(mem.str_bytes("basic.o/")), "the index, then the member");
+    let plain = image.Image.new(image.M_X86_64, image.Options.release(image.M_X86_64));
+    debug.assert(cmd_link.link_archive(&plain, mem.str_bytes("x.a")).is_err(), "an image that is no object");
 }

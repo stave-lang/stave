@@ -1,0 +1,214 @@
+import callgraph;
+import decls;
+import diag;
+import effects;
+import files;
+import gpu_reach;
+import intern;
+import lex;
+import modules;
+import sigs;
+import source;
+import text;
+import generated.terminals;
+import prims.col;
+import std.idx;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+const F_NONE: u8 = 0;
+const F_THREADS: u8 = 1;
+const F_PROCESS: u8 = 2;
+const F_GPU: u8 = 3;
+
+pub view struct Src {
+    pub fl: &files.FileList,
+    pub md: &modules.Modules,
+    pub ds: &decls.Decls,
+    pub sg: &sigs.Sigs,
+    pub nm: &intern.Interned,
+    pub lx: &lex.Lexer,
+    pub set: &source.SourceSet,
+    pub toks: &lex.Tokens,
+}
+
+fn feature_name(f: u8) -> &str {
+    if f == F_THREADS { return "threads"; }
+    if f == F_PROCESS { return "child processes"; }
+    return "the GPU";
+}
+
+pub fn has_export(s: &Src, root_only: bool) -> bool {
+    let rp = files.root_pkg_idx(s.fl);
+    for d in 0..s.ds.decls() {
+        if !sigs.is_c_export(s.sg, s.ds, d) { continue; }
+        let m = s.ds.module.as_slice()[d] as usize;
+        if m >= s.md.mod_pkg.len() { continue; }
+        let p = s.md.mod_pkg.as_slice()[m] as usize;
+        if if root_only then p == rp else !s.fl.pkg_builtin.as_slice()[p] { return true; }
+    }
+    return false;
+}
+
+fn features_of(s: &Src) -> vec.Vec<u8> {
+    let mut out = col.filled(s.ds.decls(), F_NONE);
+    let mods = ["runtime.thread", "runtime.thread", "runtime.os", "runtime.os"];
+    let items = ["start", "scope_spawn", "fork", "execve"];
+    let feats = [F_THREADS, F_THREADS, F_PROCESS, F_PROCESS];
+    for k in 0..mods.len() {
+        let m = sigs.builtin_module(s.fl, s.md, mem.str_bytes(mods[k]));
+        let sym = modules.lookup(&s.nm.tab, mem.str_bytes(items[k]));
+        let d = if m == NONE || sym == NONE then NONE else s.ds.module_item(m, sym);
+        if d != NONE { out.as_mut_slice()[d as usize] = feats[k]; }
+    }
+    let gpu_mods = ["runtime.gpu_driver", "runtime.gpu_launch", "runtime.gpu_module", "runtime.gpu_probe"];
+    for k in 0..gpu_mods.len() {
+        let m = sigs.builtin_module(s.fl, s.md, mem.str_bytes(gpu_mods[k]));
+        if m == NONE { continue; }
+        for d in 0..s.ds.decls() {
+            if s.ds.module.as_slice()[d] == m { out.as_mut_slice()[d] = F_GPU; }
+        }
+    }
+    return out;
+}
+
+fn inner_nodes(s: &Src, cg: &callgraph.Graph) -> vec.Vec<bool> {
+    let nn = cg.nodes();
+    let mut out = col.filled(nn, false);
+    for u in 0..nn {
+        let mut x = u;
+        for _ in 0..nn {
+            if cg.kind.as_slice()[x] != callgraph.NK_CLOSURE || cg.up.as_slice()[x] == NONE { break; }
+            x = cg.up.as_slice()[x] as usize;
+        }
+        let kind = cg.kind.as_slice()[x];
+        out.as_mut_slice()[u] = kind == callgraph.NK_GLUE || kind == callgraph.NK_TABLE || effects.decl_is_builtin(s.ds, s.fl, s.md, cg.decl.as_slice()[x]);
+    }
+    return out;
+}
+
+struct Leads {
+    feature: vec.Vec<u8>,
+    next: vec.Vec<u32>,
+}
+
+fn leads(cg: &callgraph.Graph, feats: &[u8], inner: &[bool]) -> Leads {
+    let nn = cg.nodes();
+    let mut out = col.filled(nn, F_NONE);
+    let mut next = col.filled(nn, NONE);
+    let mut work = vec.Vec::<u32>.new();
+    for u in 0..nn {
+        let d = cg.decl.as_slice()[u];
+        if cg.kind.as_slice()[u] != callgraph.NK_FN || d == NONE || feats[d as usize] == F_NONE { continue; }
+        out.as_mut_slice()[u] = feats[d as usize];
+        work.push(u as% u32);
+    }
+    let (lo, src) = callgraph.transpose(nn, cg.lo.as_slice(), cg.to.as_slice());
+    let mut at: usize = 0;
+    while at < work.len() {
+        let v = work.as_slice()[at] as usize;
+        let feature = out.as_slice()[v];
+        at = at + 1;
+        for k in lo.as_slice()[v] as usize..lo.as_slice()[v + 1] as usize {
+            let u = src.as_slice()[k] as usize;
+            if !inner[u] || out.as_slice()[u] != F_NONE { continue; }
+            out.as_mut_slice()[u] = feature;
+            next.as_mut_slice()[u] = v as% u32;
+            work.push(u as% u32);
+        }
+    }
+    return Leads.{ feature: out, next: next };
+}
+
+struct Reach {
+    order: vec.Vec<u32>,
+    prev: vec.Vec<u32>,
+    edge: vec.Vec<u32>,
+}
+
+fn reach(s: &Src, cg: &callgraph.Graph) -> Reach {
+    let nn = cg.nodes();
+    let mut r = Reach.{ order: vec.Vec::<u32>.new(), prev: col.filled(nn, NONE), edge: col.filled(nn, NONE) };
+    let mut seen = col.filled(nn, false);
+    for u in 0..nn {
+        let d = cg.decl.as_slice()[u];
+        if cg.kind.as_slice()[u] != callgraph.NK_FN || d == NONE || !sigs.is_c_export(s.sg, s.ds, d as usize) { continue; }
+        seen.as_mut_slice()[u] = true;
+        r.order.push(u as% u32);
+    }
+    let mut at: usize = 0;
+    while at < r.order.len() {
+        let u = r.order.as_slice()[at];
+        at = at + 1;
+        for ei in cg.lo.as_slice()[u as usize] as usize..cg.lo.as_slice()[u as usize + 1] as usize {
+            let v = cg.to.as_slice()[ei] as usize;
+            if seen.as_slice()[v] { continue; }
+            seen.as_mut_slice()[v] = true;
+            r.prev.as_mut_slice()[v] = u;
+            r.edge.as_mut_slice()[v] = ei as% u32;
+            r.order.push(v as% u32);
+        }
+    }
+    return r;
+}
+
+fn emit(d: &mut diag.Diags, s: &Src, cg: &callgraph.Graph, r: &Reach, inner: &[bool], u: u32, ei: usize, to: &Leads) {
+    let site = cg.site.as_slice()[ei];
+    let mut calls = vec.Vec::<u32>.new();
+    let mut x = u;
+    while r.prev.as_slice()[x as usize] != NONE {
+        let e = cg.site.as_slice()[r.edge.as_slice()[x as usize] as usize];
+        x = r.prev.as_slice()[x as usize];
+        if !inner[x as usize] && gpu_reach.site_known(e, s.toks) { calls.push(e); }
+    }
+    let mut used = cg.to.as_slice()[ei];
+    let feature = to.feature.as_slice()[used as usize];
+    while cg.kind.as_slice()[used as usize] != callgraph.NK_FN && to.next.as_slice()[used as usize] != NONE { used = to.next.as_slice()[used as usize]; }
+    let mut path = vec.Vec::<u8>.new();
+    d.begin(814, "");
+    d.arg("feature", mem.str_bytes(feature_name(feature)));
+    gpu_reach.node_path(&mut path, cg, s.sg, s.ds, s.md, s.nm, x);
+    d.arg("export", path.as_slice());
+    if s.toks.kind.as_slice()[site as usize] == terminals.T_KW_SPAWN {
+        d.arg("at", mem.str_bytes("spawn"));
+    } else {
+        gpu_reach.node_path(&mut path, cg, s.sg, s.ds, s.md, s.nm, used);
+        d.arg("at", path.as_slice());
+    }
+    let mut j = calls.len();
+    while j > 0 {
+        j = j - 1;
+        let (f, a, z) = modules.tok_span(s.lx, s.set, s.toks, calls.as_slice()[j]);
+        d.role("call", f, a, z);
+    }
+    let (f, a, z) = modules.tok_span(s.lx, s.set, s.toks, site);
+    d.end(f, a, z);
+}
+
+fn report(d: &mut diag.Diags, s: &Src, cg: &callgraph.Graph, r: &Reach, inner: &[bool], to: &Leads, drops: bool) -> bool {
+    let mut told = col.filled(s.toks.start.len(), false);
+    let mut any = false;
+    for i in 0..r.order.len() {
+        let u = r.order.as_slice()[i];
+        if inner[u as usize] { continue; }
+        for ei in cg.lo.as_slice()[u as usize] as usize..cg.lo.as_slice()[u as usize + 1] as usize {
+            let v = cg.to.as_slice()[ei] as usize;
+            let site = cg.site.as_slice()[ei];
+            if to.feature.as_slice()[v] == F_NONE || (cg.kind.as_slice()[v] == callgraph.NK_GLUE) != drops { continue; }
+            if !gpu_reach.site_known(site, s.toks) || told.as_slice()[site as usize] { continue; }
+            told.as_mut_slice()[site as usize] = true;
+            any = true;
+            emit(d, s, cg, r, inner, u, ei, to);
+        }
+    }
+    return any;
+}
+
+pub fn check(d: &mut diag.Diags, s: &Src, cg: &callgraph.Graph) {
+    let inner = inner_nodes(s, cg);
+    let to = leads(cg, features_of(s).as_slice(), inner.as_slice());
+    let r = reach(s, cg);
+    if !report(d, s, cg, &r, inner.as_slice(), &to, false) { let _ = report(d, s, cg, &r, inner.as_slice(), &to, true); }
+}
