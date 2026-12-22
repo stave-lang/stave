@@ -1,0 +1,67 @@
+//~ STDOUT ops_shr_wrap.stdout
+//~ EXIT 0
+import std.io;
+
+const CU8: u8 = 0x80 >>% 9;
+const CI8: i8 = -128i8 >>% 9;
+const CI32: i32 = -7i32 >>% -31;
+
+struct W { v: u32 }
+impl Copy for W {}
+impl WrapShr for W {
+    fn wrap_shr(self, rhs: Self) -> Self {
+        return W.{ v: self.v >>% rhs.v };
+    }
+}
+
+fn shr_u8(x: u8, n: u8) -> u8 { return x >>% n; }
+fn shr_i8(x: i8, n: i8) -> i8 { return x >>% n; }
+fn shr_u16(x: u16, n: u16) -> u16 { return x >>% n; }
+fn shr_i16(x: i16, n: i16) -> i16 { return x >>% n; }
+fn shr_u32(x: u32, n: u32) -> u32 { return x >>% n; }
+fn shr_i32(x: i32, n: i32) -> i32 { return x >>% n; }
+fn shr_u64(x: u64, n: u64) -> u64 { return x >>% n; }
+fn shr_i64(x: i64, n: i64) -> i64 { return x >>% n; }
+
+fn main() -> i32 {
+    let a = shr_u8(0x80, 0);
+    let b = shr_u8(0x80, 8);
+    let c = shr_u8(0x80, 9);
+    let d = shr_i8(-128, 8);
+    let e = shr_i8(-128, 9);
+    let f = shr_i8(-128, -1);
+    let g = shr_u16(0x8000, 17);
+    let h = shr_i16(-32768, 17);
+    let i = shr_i16(-32768, -1);
+    let j = shr_u32(0x8000_0000, 33);
+    let k = shr_i32(-2147483648, 33);
+    let l = shr_i32(-7, -31);
+    let m = shr_u64(0x8000_0000_0000_0000, 65);
+    let n = shr_i64(-9223372036854775808, 65);
+    let o = shr_i64(-7, -63);
+    let mut p: u8 = 0x80;
+    p >>%= 9;
+    let mut q: i8 = -128;
+    q >>%= -1;
+    let mut r: u16 = 0x8000;
+    r >>%= 17;
+    let mut s: i32 = -7;
+    s >>%= 33;
+    let mut w = W.{ v: 16 };
+    w >>%= W.{ v: 33 };
+    let cu = CU8;
+    let ci = CI8;
+    let cd = CI32;
+    let wv = w.v;
+    let c8: u8 = 0x80u8 >>% 9;
+    let cs8: i8 = -128i8 >>% 9;
+    let c16: i16 = -32768i16 >>% 17;
+    let c32: i32 = -7i32 >>% 33;
+    let c64: u64 = 0x8000_0000_0000_0000u64 >>% 65;
+    io.print(f"{a} {b} {c} {d} {e} {f}\n");
+    io.print(f"{g} {h} {i} {j} {k} {l}\n");
+    io.print(f"{m} {n} {o}\n");
+    io.print(f"{p} {q} {r} {s} {wv}\n");
+    io.print(f"{cu} {ci} {cd} {c8} {cs8} {c16} {c32} {c64}\n");
+    return 0;
+}

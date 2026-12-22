@@ -102,9 +102,9 @@ test fn keywords_and_near_misses() {
 
 test fn punctuation_rows() {
     let lx = lex.Lexer.new();
-    let all = "! != % %= & && &= ( ) * *% *%= *= *| *|= + +% +%= += +| +|= , - -% -%= -= -> -| -|= . .. ... ..= .{ / /= : :: ; < << <<% <<%= <<= <= = == => > >= >> >>= ? [ ] ^ ^= { | |= || } ~ _ @ # $ ` \\";
+    let all = "! != % %= & && &= ( ) * *% *%= *= *| *|= + +% +%= += +| +|= , - -% -%= -= -> -| -|= . .. ... ..= .{ / /= : :: ; < << <<% <<%= <<= <= = == => > >= >> >>% >>%= >>= ? [ ] ^ ^= { | |= || } ~ _ @ # $ ` \\";
     check_punct(&lx, mem.str_bytes(all));
-    let packed = "<<%=<<=>>=..=...*%=+|=-|=->=>!=&&||::.{";
+    let packed = "<<%=<<=>>%=>>=..=...*%=+|=-|=->=>!=&&||::.{";
     check_punct(&lx, mem.str_bytes(packed));
     for k in 0..8usize {
         let r = random_bytes(0xabcd + k as u64, 600, mem.str_bytes("!%&()*+,-./:;<=>?[]^{|}~_a0 "));
@@ -118,6 +118,10 @@ test fn punctuation_rows() {
     debug.assert(k == terminals.T_LT_LT_PERCENT && e == 3, "`<<%` at the end");
     let (k2, e2) = lx.scan_punct(mem.str_bytes("<<%="), 0);
     debug.assert(k2 == terminals.T_LT_LT_PERCENT_EQ && e2 == 4, "`<<%=`");
+    let (k3, e3) = lx.scan_punct(mem.str_bytes(">>%"), 0);
+    debug.assert(k3 == terminals.T_GT_GT_PERCENT && e3 == 3, "`>>%` at the end");
+    let (k4, e4) = lx.scan_punct(mem.str_bytes(">>%="), 0);
+    debug.assert(k4 == terminals.T_GT_GT_PERCENT_EQ && e4 == 4, "`>>%=`");
 }
 
 test fn skips_every_byte_and_length() {
@@ -170,9 +174,9 @@ test fn stave_sample() {
     }
     let mut kinds = vec.Vec::<u8>.new();
     let mut starts = vec.Vec::<u32>.new();
-    lx.lex_kinds(mem.str_bytes("if x <<%= y { return as%; }"), false, &mut kinds, &mut starts);
-    let want = [terminals.T_KW_IF, terminals.T_IDENT, terminals.T_LT_LT_PERCENT_EQ, terminals.T_IDENT, terminals.T_L_BRACE, terminals.T_KW_RETURN, terminals.T_AS_PERCENT, terminals.T_SEMI, terminals.T_R_BRACE];
-    let at = [0u32, 3, 5, 10, 12, 14, 21, 24, 26];
+    lx.lex_kinds(mem.str_bytes("if x <<%= y >>%= z { return as%; }"), false, &mut kinds, &mut starts);
+    let want = [terminals.T_KW_IF, terminals.T_IDENT, terminals.T_LT_LT_PERCENT_EQ, terminals.T_IDENT, terminals.T_GT_GT_PERCENT_EQ, terminals.T_IDENT, terminals.T_L_BRACE, terminals.T_KW_RETURN, terminals.T_AS_PERCENT, terminals.T_SEMI, terminals.T_R_BRACE];
+    let at = [0u32, 3, 5, 10, 12, 17, 19, 21, 28, 31, 33];
     debug.assert(kinds.as_slice().eq(&want) && starts.as_slice().eq(&at), "the tokens of a line");
 }
 
