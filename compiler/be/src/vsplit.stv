@@ -1,4 +1,5 @@
 import layout;
+import ir.cfg;
 import ir.generated.ir_text_terminals as tk;
 import ir.model;
 import ir.types;
@@ -3066,7 +3067,9 @@ fn lower_fn(orig: &model.Module, lm: &mut model.Module, tm: &mut TyMap, f: usize
         }
     }
 
-    for b in 0..bn {
+    let g = cfg.of(orig, f);
+    for q in 0..g.rpo.len() {
+        let b = g.rpo.as_slice()[q] as usize;
         fb.cur_blk = b as% u32;
         let b_row = blo + b;
         let ilo = orig.blk_ins_lo.as_slice()[b_row] as usize;
