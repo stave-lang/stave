@@ -1058,11 +1058,13 @@ impl cg.Cg {
     // r = the f16 (`bf16`: bf16) bits, zero-extended, of the f32 (`src64`: f64) in x, rounded
     // once to nearest even by integer steps on the magnitude: rebias the exponent, then add half
     // an ulp less one plus the kept lsb and shift, so a carry moves into the exponent and past
-    // the largest finite value to infinity. A NaN gives the quiet NaN of its sign. A magnitude
-    // below the smallest normal result is scaled exactly to units of the smallest subnormal and
-    // rounded by one `cvtss2si` / `cvtsd2si` (the default rounding mode is nearest even); f32 to
-    // bf16 needs neither that nor an overflow test (same exponent range). Reads x twice, its
-    // sign last; clobbers `cg.S0`, `cg.S1`, `cg.xs0()`; x is not `cg.xs0()`.
+    // the largest finite value to infinity. An f16 NaN keeps the top bits of its payload and is
+    // made quiet, as `vcvtps2ph` and AArch64 `fcvt` do, so the cast gives the same bits with and
+    // without `f16c` and on AArch64; a bf16 NaN is the quiet NaN of its sign, as on AArch64. A
+    // magnitude below the smallest normal result is scaled exactly to units of the smallest
+    // subnormal and rounded by one `cvtss2si` / `cvtsd2si` (the default rounding mode is nearest
+    // even); f32 to bf16 needs neither that nor an overflow test (same exponent range). Reads x
+    // twice, its sign last; clobbers `cg.S0`, `cg.S1`, `cg.xs0()`; x is not `cg.xs0()`.
     fn half_round(&mut self, x: asm.Xmm, src64: bool, bf16: bool, r: asm.Gpr) -> Result<(), cg.Fault> {
         let sz = if src64 then asm.Size.Q else asm.Size.D;
         let p = if src64 then inst.Prec.F64 else inst.Prec.F32;
@@ -1122,8 +1124,16 @@ impl cg.Cg {
         }
         // the flags of the compare with the infinity pattern: equal for an infinity
         cg.ck(self.a.bind(lspecial))?;
-        cg.ck(self.a.mov_ri(asm.Size.D, r, qnan))?;
-        cg.ck(self.a.jcc(asm.Cond.Ne, lsign))?;
+        if bf16 {
+            cg.ck(self.a.mov_ri(asm.Size.D, r, qnan))?;
+            cg.ck(self.a.jcc(asm.Cond.Ne, lsign))?;
+        } else {
+            cg.ck(self.a.jcc(asm.Cond.E, linf))?;
+            cg.ck(self.a.shift_ri(inst.ShiftOp.Shr, sz, asm.Rm.R(r), sh as% u8))?;
+            cg.ck(self.a.alu_ri(inst.AluOp.And, asm.Size.D, r, (1i64 << dm) - 1))?;
+            cg.ck(self.a.alu_ri(inst.AluOp.Or, asm.Size.D, r, qnan))?;
+            cg.ck(self.a.jmp(lsign))?;
+        }
         cg.ck(self.a.bind(linf))?;
         cg.ck(self.a.mov_ri(asm.Size.D, r, inf))?;
         cg.ck(self.a.bind(lsign))?;

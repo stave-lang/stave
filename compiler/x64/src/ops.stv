@@ -2105,8 +2105,9 @@ impl cg.Cg {
         return Result.Err(cg.bad("unknown float format"));
     }
 
-    // Converts the f16 (`bf16`: bf16) bits in g to an f32 in x, exactly; a NaN becomes the
-    // canonical quiet NaN with its sign kept.
+    // Converts the f16 (`bf16`: bf16) bits in g to an f32 in x, exactly. An f16 NaN keeps its
+    // payload and is made quiet, as `vcvtph2ps` and AArch64 `fcvt` do; a bf16 NaN becomes the
+    // quiet NaN of its sign, as on AArch64.
     pub fn half_to_f32(&mut self, g: asm.Gpr, bf16: bool, x: asm.Xmm) -> Result<(), cg.Fault> {
         let special = self.a.new_label();
         let sub = self.a.new_label();
@@ -2135,7 +2136,14 @@ impl cg.Cg {
         cg.ck(self.a.bind(special))?;
         cg.ck(self.a.test_ri(asm.Size.D, asm.Rm.R(cg.S0), mmask))?;
         cg.ck(self.a.jcc(asm.Cond.E, inf))?;
-        cg.ck(self.a.mov_ri(asm.Size.D, cg.S1, 0x7fc0_0000))?;
+        if bf16 {
+            cg.ck(self.a.mov_ri(asm.Size.D, cg.S1, 0x7fc0_0000))?;
+        } else {
+            self.a.mov_rr(asm.Size.D, cg.S1, cg.S0);
+            cg.ck(self.a.alu_ri(inst.AluOp.And, asm.Size.D, cg.S1, 0x3ff))?;
+            cg.ck(self.a.shift_ri(inst.ShiftOp.Shl, asm.Size.D, asm.Rm.R(cg.S1), 13))?;
+            cg.ck(self.a.alu_ri(inst.AluOp.Or, asm.Size.D, cg.S1, 0x7fc0_0000))?;
+        }
         cg.ck(self.a.jmp(sign))?;
         cg.ck(self.a.bind(inf))?;
         cg.ck(self.a.mov_ri(asm.Size.D, cg.S1, 0x7f80_0000))?;

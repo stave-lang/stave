@@ -7,7 +7,9 @@
 // Runtime `as~` and `as?` to f16 and bf16 from f32, f64, the other half format, and ints round
 // once to nearest even: ties both ways, a sticky bit an f32 or f64 step would lose, subnormal
 // results, the largest finite values, overflow to infinity, NaN, and -0.0. Each line prints the
-// f16 and bf16 bits of `as~`, then of `as?` (65536: `None`).
+// f16 and bf16 bits of `as~`, then of `as?` (65536: `None`). An f16 NaN result or source keeps
+// the top bits of its payload and is quiet, the same with and without `f16c`; a bf16 NaN result
+// is the quiet NaN of its sign.
 import std.io;
 import std.mem;
 
@@ -41,22 +43,22 @@ fn tb(o: Option<bf16>) -> u32 {
     };
 }
 
-static F32S: [u32; 33] = [
+static F32S: [u32; 35] = [
     0x3fc0_0000, 0x3f80_1000, 0x3f80_3000, 0x3f80_1001, 0x3f80_0fff, 0x477f_e000, 0x477f_efff,
     0x477f_f000, 0x4780_0000, 0x7f7f_ffff, 0x3380_0000, 0x3300_0000, 0x3300_0001, 0x33c0_0000,
     0x387f_c000, 0x3880_0000, 0x0000_0001, 0x8000_0001, 0x0000_0000, 0x8000_0000, 0x7f80_0000,
     0xff80_0000, 0x7fc0_0000, 0xffc0_0000, 0x7f80_0001, 0x3f80_8000, 0x3f81_8000, 0x3f80_8001,
-    0x7f7f_7fff, 0x7f7f_8000, 0x0000_8000, 0x0001_8000, 0xc049_0fdb,
+    0x7f7f_7fff, 0x7f7f_8000, 0x0000_8000, 0x0001_8000, 0xc049_0fdb, 0x7fc1_2345, 0xffa0_0000,
 ];
 
-static F64S: [u64; 26] = [
+static F64S: [u64; 27] = [
     0x3ff8_0000_0000_0000, 0x3ff0_0200_0000_1000, 0x3ff0_0200_0000_0000, 0x3ff0_1000_0000_1000,
     0x3ff0_1000_0000_0000, 0x40ef_fe00_0000_0000, 0x40ef_fdff_ffff_ffff, 0x7fef_ffff_ffff_ffff,
     0x47f0_0000_0000_0000, 0x47ef_f000_0000_0000, 0x47ef_efff_ffff_ffff, 0x3e70_0000_0000_0000,
     0x3e60_0000_0000_0000, 0x3e60_0000_0000_0001, 0x3790_0000_0000_0000, 0x3798_0000_0000_0000,
     0x37a8_0000_0000_0000, 0x0000_0000_0000_0001, 0x8000_0000_0000_0001, 0x8000_0000_0000_0000,
     0x7ff0_0000_0000_0000, 0xfff0_0000_0000_0000, 0x7ff8_0000_0000_0000, 0xfff8_0000_0000_0000,
-    0xc009_21fb_5444_2d18, 0x3ff0_0000_0000_0000,
+    0xc009_21fb_5444_2d18, 0x3ff0_0000_0000_0000, 0x7ff8_1234_5678_0000,
 ];
 
 static I64S: [i64; 15] = [
@@ -76,6 +78,8 @@ static U8S: [u8; 3] = [0, 200, 255];
 static H16S: [u16; 6] = [0x3c01, 0x7bff, 0x0001, 0x7e00, 0xfc00, 0x8000];
 
 static HBS: [u16; 8] = [0x3f81, 0x4780, 0x3380, 0x3300, 0x0001, 0x7fc0, 0xff80, 0x477f];
+
+static H16N: [u16; 2] = [0x7d55, 0xfe01];
 
 fn main() -> i32 {
     for i in 0..F32S.len() {
@@ -137,6 +141,15 @@ fn main() -> i32 {
         let h = f16_bits(x as~ f16);
         let th = t16(x as? f16);
         io.print(f"bf16 {i} {h} {th}\n");
+    }
+    // the bits of the f16 NaN widened to f32 and f64, and of the f32 narrowed back
+    for i in 0..H16N.len() {
+        let x = f16_of(H16N[i]);
+        let w = x as f32;
+        let wb = mem.f32_bits(w);
+        let d = mem.f64_bits(x as f64);
+        let back = f16_bits(w as~ f16);
+        io.print(f"f16 nan {i} {wb} {d} {back}\n");
     }
     return 0;
 }
