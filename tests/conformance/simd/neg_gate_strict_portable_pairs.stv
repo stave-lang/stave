@@ -1,0 +1,16 @@
+//~ CHECK-ONLY
+//~ TARGET x86_64-linux-v3
+fn f(a: u8x32, b: i16x16, c: u16x16) {
+    strict {
+        let _ = a.add_pairs();
+        let _ = b.add_pairs();
+        let _ = b.dot_pairs_wrap(b);
+        let _ = a.mul_wide_lo(a); //~ ERROR E0701
+        let _ = a.mul_wide_hi(a); //~ ERROR E0701
+        let _ = c.add_pairs(); //~ ERROR E0701
+    }
+}
+
+fn main() -> i32 {
+    return 0;
+}
