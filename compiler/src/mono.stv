@@ -48,7 +48,7 @@ pub const UNBUILT_TRAP: u8 = 1;
 pub const UNBUILT_DECLARED: u8 = 2;
 
 // Target row 6 is `gpu-sm86`.
-const TARGET_GPU: u32 = 6;
+pub const TARGET_GPU: u32 = 6;
 // Features whose registers hold 256-bit (`avx2`) and 512-bit (`avx512f|bw|vl|dq|cd`) vectors.
 const F_AVX2: u64 = 0x4;
 const V4_OWN: u64 = 0x7c0;
@@ -161,24 +161,19 @@ fn is_dead_tok(dead_o: &[u32], dead_lo: &[u32], dead_hi: &[u32], o: u32, tok: u3
     return false;
 }
 
-// Whether no feature of the target holds a vector or mask of bits (on x86, wider than 512; on
-// aarch64, whose features widen no register, wider than the baseline's). Not decided on the GPU.
 pub fn beyond_features(x: &lw.In, bits: u32) -> bool {
     if x.target == TARGET_GPU { return false; }
-    return bits > (if x.x86 then 512u32 else max_vector_bits(x.base));
+    return bits > 512u32;
 }
 
-// Whether the call rule on inherited features is decided for target row target (not the GPU).
 pub fn rule_target(target: u32) -> bool {
     return target != TARGET_GPU;
 }
 
 pub fn need_of(x: &lw.In, bits: u32) -> u64 {
-    if bits <= max_vector_bits(x.base) { return 0; }
-    if !x.x86 || x.target == TARGET_GPU { return 0; }
-    let raw = if bits <= 256 then F_AVX2 else if bits <= 512 then V4_OWN else 0u64;
-    if raw == 0 { return 0; }
-    return features.closure(raw) & ~x.base;
+    let _ = x;
+    let _ = bits;
+    return 0;
 }
 
 fn push_unique_u32(v: &mut vec.Vec<u32>, x: u32) {
@@ -1641,7 +1636,7 @@ impl lw.Lower {
         let du = d as usize;
         let feats = x.sg.feats.as_slice()[du];
         if feats == 0 || built_on(feats, x.x86, x.target) { return BUILT; }
-        let max = max_vector_bits(x.base);
+        let max = max_legal_vector_bits(x.target, x.base);
         let ps = x.sg.params.row(du);
         for i in 0..ps.len() {
             if has_wide_part(&self.tab, ps[i], max) { return UNBUILT_DECLARED; }
@@ -1712,12 +1707,15 @@ pub fn built_on(feats: u64, x86: bool, target: u32) -> bool {
     return sigs.built_on(feats, x86);
 }
 
-// The widest vector or mask, in bits, that a target with baseline features `base` can pass
-// without extra `needs(...)`.
 pub fn max_vector_bits(base: u64) -> u32 {
     if base & V4_OWN == V4_OWN { return 512; }
     if base & F_AVX2 != 0 { return 256; }
     return 128;
+}
+
+pub fn max_legal_vector_bits(target: u32, base: u64) -> u32 {
+    if target == TARGET_GPU { return max_vector_bits(base); }
+    return 512;
 }
 
 // Whether type t contains a fixed vector or mask wider than `max` bits (looking through
