@@ -33,6 +33,7 @@ import dump;
 import dump_lir;
 import dump_mir;
 import dump_stats;
+import dup;
 import effects_ir;
 import effects_report;
 import ffi_check;
@@ -56,6 +57,7 @@ import ir_cmd;
 import items;
 import kinds;
 import lex;
+import loops;
 import loops_cmd;
 import lw;
 import lw_gpu;
@@ -123,6 +125,13 @@ pub const D_OPT: u32 = dump.D_OPT;
 pub const D_DIAGS: u32 = dump.D_DIAGS;
 pub const D_STATS: u32 = dump.D_STATS;
 
+// `Cli.report`: the report a check that passes makes over the checked program
+pub const REPORT_NONE: u8 = 0;
+// `stave loops` (`BuildOut.loops`)
+pub const REPORT_LOOPS: u8 = 1;
+// `stave dup` (`BuildOut.dup`)
+pub const REPORT_DUP: u8 = 2;
+
 const USAGE: &str = "usage: stave build|check [PATH] [--release] [-o OUT] [--target T] [--alloc-check] [--names] [--suggest[=SEL]] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human|json] [--timings]";
 
 // The commands `main` dispatches; the unknown-command message and `stave --help` list them.
@@ -179,11 +188,17 @@ pub struct Cli {
     // tests only: the whole-program effect route of `--suggest` counts as refused once it has
     // run, so the plain route runs again
     pub refuse_wide: bool,
+    // `REPORT_*`: a check that makes that report when it exits 0
+    pub report: u8,
+    // `--all` of `stave loops` and `stave dup`
+    pub report_all: bool,
+    // `--min-size` of `stave dup`
+    pub min_size: u32,
 }
 
 impl Cli {
     pub fn defaults(is_build: bool) -> Cli {
-        return Cli.{ is_build: is_build, tests: false, conformance: false, parse_only: false, emit: false, help: false, version: false, release: false, root: string.String.from_str("."), raw_root: vec.Vec::<u8>.new(), out: Option.None, dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, dumps: 0, effects: false, read_ns: 0, timings: false, alloc_check: false, names: false, gpu_image_only: false, summary: false, shim_cache_dir: Option.None, suggest: false, suggest_codes: vec.Vec::<u16>.new(), fix: false, refuse_wide: false };
+        return Cli.{ is_build: is_build, tests: false, conformance: false, parse_only: false, emit: false, help: false, version: false, release: false, root: string.String.from_str("."), raw_root: vec.Vec::<u8>.new(), out: Option.None, dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, dumps: 0, effects: false, read_ns: 0, timings: false, alloc_check: false, names: false, gpu_image_only: false, summary: false, shim_cache_dir: Option.None, suggest: false, suggest_codes: vec.Vec::<u16>.new(), fix: false, refuse_wide: false, report: REPORT_NONE, report_all: false, min_size: dup.DEFAULT_MIN_SIZE };
     }
 
     pub fn wants(&self, bit: u32) -> bool {
@@ -192,6 +207,12 @@ impl Cli {
 
     pub fn wants_ir_pipeline(&self) -> bool {
         return self.is_build || self.tests || self.wants(D_LIR | D_IR | D_OPT);
+    }
+
+    // a check that prints a report (`stave effects`, `stave loops`, `stave dup`): its diagnostics
+    // are printed only when one of them is an error
+    pub fn reports(&self) -> bool {
+        return self.effects || self.report != REPORT_NONE;
     }
 }
 
@@ -207,6 +228,9 @@ pub struct BuildOut {
     pub opt: Option<vec.Vec<u8>>,
     pub diags: Option<vec.Vec<u8>>,
     pub effects: Option<vec.Vec<u8>>,
+    // `Cli.report` of a run that exits 0: the rendered loop report, the dup outcome
+    pub loops: Option<vec.Vec<u8>>,
+    pub dup: Option<dup.Outcome>,
     // the `emulated:` and `stack:` lines of the summary (with `Cli.summary`) and the stage times
     // (`Cli.timings`)
     pub lines: vec.Vec<u8>,
@@ -1559,7 +1583,7 @@ fn parsed(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, d: &diag.Diags
         bytes.push_str(&mut err_buf, "stave: internal compiler error: a diagnostic could not be built from its registry template\n");
         code = fmt_cmd.EXIT_BUG;
     }
-    return BuildOut.{ code: code, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: Option.None, ir: Option.None, opt: Option.None, diags: Option.None, effects: Option.None, lines: vec.Vec::<u8>.new(), stats: dump_stats.Stats.new(), shown: n_shown, observed: observe(d, rows.as_slice(), &ft, set), tests: harness.TestSet.new(), fixes: diag_out.Fixes.new() };
+    return BuildOut.{ code: code, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: Option.None, ir: Option.None, opt: Option.None, diags: Option.None, effects: Option.None, loops: Option.None, dup: Option.None, lines: vec.Vec::<u8>.new(), stats: dump_stats.Stats.new(), shown: n_shown, observed: observe(d, rows.as_slice(), &ft, set), tests: harness.TestSet.new(), fixes: diag_out.Fixes.new() };
 }
 
 // Executes the compiler pipeline over an already-discovered `FileList` and `SourceSet`.
@@ -1941,9 +1965,9 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             if inh_short {
                 short.add("inherited", mem.str_bytes(inherited.REFUSAL));
             }
-            // an E1411 stage0 may print and this run does not: a warning, which `stave effects`
+            // an E1411 stage0 may print and this run does not: a warning, which a report command
             // prints only next to an error
-            if lone_short && (!cli.effects || d.has_errors(after_ranks.as_slice())) {
+            if lone_short && (!cli.reports() || d.has_errors(after_ranks.as_slice())) {
                 short.add("recursion", mem.str_bytes(recursion.LONE_REFUSAL));
             }
             // `check` lowers too: lowering decides checks stage0's checker makes
@@ -1970,13 +1994,12 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     let shown = diag_out.render(&d, rows.as_slice(), &ft, set, cli.json);
     if d.bad.get() {
         bytes.push_str(&mut err_buf, "stave: internal compiler error: a diagnostic could not be built from its registry template\n");
-        return BuildOut.{ code: fmt_cmd.EXIT_BUG, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: Option.None, effects: Option.None, lines: vec.Vec::<u8>.new(), stats: stats, shown: 0, observed: harness.Observed.new(), tests: harness.TestSet.new(), fixes: diag_out.Fixes.new() };
+        return BuildOut.{ code: fmt_cmd.EXIT_BUG, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: Option.None, effects: Option.None, loops: Option.None, dup: Option.None, lines: vec.Vec::<u8>.new(), stats: stats, shown: 0, observed: harness.Observed.new(), tests: harness.TestSet.new(), fixes: diag_out.Fixes.new() };
     }
     let has_errs = d.has_errors(rows.as_slice());
     let worded = worded_errors(&d, rows.as_slice());
-    // `stave effects` prints the diagnostics only when one of them is an error
     let mut n_shown: usize = 0;
-    if !cli.effects || has_errs {
+    if !cli.reports() || has_errs {
         n_shown = shown.len();
         err_buf.extend_from_slice(shown.as_slice());
     }
@@ -1989,7 +2012,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     let stats_dump = if cli.wants(D_STATS) then Option.Some(stats.text()) else Option.None;
     let mut not_run = string.String.new();
     if cli.dump_dir.len() > 0 && !dump.write_dir(cli.dump_dir.as_str(), cli.dumps, past == holds.OVER_SIGS, over, sigs_ok, has_errs || typeck_gap || rec_fx != recursion.FX_REPORT, &lx, &toks, &cut, &tree, &nm, &res, &sg, &ds, &md, &kd, &tc, &mir_out, &flow_out, &borrow_out, &lir_out, &ir_out, &opt_out, &diags_dump, &stats_dump, &mut not_run, &mut err_buf) {
-        return BuildOut.{ code: fmt_cmd.EXIT_USAGE, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: Option.None, lines: vec.Vec::<u8>.new(), stats: stats, shown: n_shown, observed: observed, tests: harness.TestSet.new(), fixes: diag_out.Fixes.new() };
+        return BuildOut.{ code: fmt_cmd.EXIT_USAGE, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: Option.None, loops: Option.None, dup: Option.None, lines: vec.Vec::<u8>.new(), stats: stats, shown: n_shown, observed: observed, tests: harness.TestSet.new(), fixes: diag_out.Fixes.new() };
     }
     let final_code = resolve_status(cli.is_build || cli.tests, cli.conformance, lib_refused, sigs_ok, over, has_errs, worded, borrow_unsolved, mir_ice, mir_unsup, mir_unk, mir_why.as_str(), unk_why.as_str(), typeck_gap, &short, lir_state, lir_stage.as_str(), lir_msg.as_slice(), ir_err_code, ir_err.as_slice(), not_run.as_str(), &mut err_buf);
     // the summary's lines, left out under `--diagnostics json`
@@ -2021,6 +2044,27 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     }
     // a refused run (or one that stopped on a bug) gives no report
     let effects_said = if final_code == fmt_cmd.EXIT_OK || final_code == fmt_cmd.EXIT_USER then effects_out else Option.None;
+    // the loop and dup reports read the program this check passed, and only one it passed
+    let mut loops_said: Option<vec.Vec<u8>> = Option.None;
+    let mut dup_said: Option<dup.Outcome> = Option.None;
+    if final_code == fmt_cmd.EXIT_OK && cli.report != REPORT_NONE {
+        match &mut tc {
+            Option.Some(c) => {
+                if cli.report == REPORT_LOOPS {
+                    let lps = loops.report(&sg, &ds, fl, &md, &nm, &lx, set, &toks, &cut, &tree, c, cli.report_all);
+                    loops_said = Option.Some(loops_cmd.render(lps.as_slice(), fl, &ft, set, cli.json));
+                } else {
+                    let st = stmts.build(&nm, &toks, &cut, &tree);
+                    let cp = captures.build(&sg, &ds, set, &toks, &cut, &tree, c);
+                    let bk = bkinds.build(c, &mut sg, &ds, &md, &tree);
+                    let mr = mb.build_src_for(&sg, &ds, &nm, &toks, &cut, &tree, c, &st, &cp, &bk, target_row, set);
+                    let opts = dup.Options.{ all: cli.report_all, min_size: cli.min_size };
+                    dup_said = Option.Some(dup.report(&mut sg, &ds, fl, &ft, &md, &nm, set, &toks, &cut, &tree, c, &st, &cp, bk, &mr, x86, target_row, sigs.baseline(target.name.as_bytes()), opts));
+                }
+            }
+            Option.None => {}
+        }
+    }
     d.close_stage(diag.AT_LATE);
     let mut fixes = if cli.fix then diag_out.exact_fixes(&d, rows.as_slice()) else diag_out.Fixes.new();
     if cli.fix {
@@ -2029,7 +2073,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
         fixes.skip_lo = sl;
         fixes.skip_hi = sh;
     }
-    return BuildOut.{ code: final_code, err: err_buf, has_elf: final_code == fmt_cmd.EXIT_OK && has_elf, elf: elf_bytes, out_path: out_path, lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: effects_said, lines: lines_out, stats: stats, shown: n_shown, observed: observed, tests: tests, fixes: fixes };
+    return BuildOut.{ code: final_code, err: err_buf, has_elf: final_code == fmt_cmd.EXIT_OK && has_elf, elf: elf_bytes, out_path: out_path, lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: effects_said, loops: loops_said, dup: dup_said, lines: lines_out, stats: stats, shown: n_shown, observed: observed, tests: tests, fixes: fixes };
 }
 
 // Discovers the packages and sources of `cli.root` (a checked root) with the library directory's

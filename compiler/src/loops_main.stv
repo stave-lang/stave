@@ -1,0 +1,87 @@
+// `stave loops [PKG_DIR] [--target T] [--json] [--all]` (contracts/cli.md): the program is checked
+// as `stave check` checks it (`build_cmd.execute_set`), and a program the check passes gets the
+// loop report (`loops_cmd.render`). Not in `loops_cmd`: `build_cmd` imports that module, and an
+// import cycle is E0102.
+import build_cmd;
+import files;
+import fmt_cmd;
+import loops_cmd;
+import paths;
+import source;
+import std.env;
+import std.io;
+import std.string;
+import std.vec;
+
+pub fn run() -> i32 {
+    let n = env.count();
+    let mut args = vec.Vec::<string.String>.new();
+    for k in 2..n {
+        match env.arg(k) {
+            Option.Some(s) => { args.push(s); }
+            Option.None => {
+                let msg = f"argument {k} is not valid UTF-8";
+                return fmt_cmd.usage_error(msg.as_str());
+            }
+        }
+    }
+    let mut root = string.String.from_str(".");
+    let mut target_s = string.String.from_str("x86_64-linux");
+    let mut json = false;
+    let mut all = false;
+    match loops_cmd.parse_loops_args(args.as_slice(), &mut root, &mut target_s, &mut json, &mut all) {
+        Result.Ok(help) => {
+            if help {
+                io.print("usage: stave loops [PKG_DIR] [--target T] [--json] [--all]\n");
+                return fmt_cmd.EXIT_OK;
+            }
+        }
+        Result.Err(m) => { return fmt_cmd.usage_error(m.as_str()); }
+    }
+    let mut target = files.Target.{ name: string.String.new(), alias: string.String.new() };
+    match loops_cmd.target_of(target_s.as_str()) {
+        Option.Some(t) => { target = t; }
+        Option.None => {
+            let t = target_s.as_str();
+            let msg = f"target {t} is not supported";
+            return fmt_cmd.usage_error(msg.as_str());
+        }
+    }
+    match loops_cmd.check_root(root.as_str()) {
+        Result.Ok(_) => {}
+        Result.Err(m) => {
+            io.eprint(f"stave: {m}\n");
+            return fmt_cmd.EXIT_USAGE;
+        }
+    }
+    if loops_cmd.check_threads() != fmt_cmd.EXIT_OK { return fmt_cmd.EXIT_USAGE; }
+    let mut lib = string.String.new();
+    match loops_cmd.library_dir() {
+        Result.Ok(d) => { lib = d; }
+        Result.Err(m) => {
+            io.eprint(f"stave: {m}\n");
+            return fmt_cmd.EXIT_USAGE;
+        }
+    }
+    let std_dir = paths.join(lib.as_str(), "std");
+    let rt_dir = loops_cmd.runtime_dir(lib.as_str(), &target);
+    let fl = files.discover(root.as_str(), std_dir.as_str(), rt_dir.as_str(), &target);
+    let set = source.read_all(&fl);
+    let mut cli = build_cmd.Cli.defaults(false);
+    cli.root = root;
+    cli.target = target_s;
+    cli.json = json;
+    cli.report = build_cmd.REPORT_LOOPS;
+    cli.report_all = all;
+    let res = build_cmd.execute_set(&cli, &fl, &set, &target);
+    if res.code != fmt_cmd.EXIT_OK {
+        let _ = io.write_all(2, res.err.as_slice());
+        return res.code;
+    }
+    match &res.loops {
+        Option.Some(r) => { let _ = io.write_all(1, r.as_slice()); }
+        Option.None => { return fmt_cmd.internal_error("loops: no checked program"); }
+    }
+    let _ = io.write_all(2, res.err.as_slice());
+    return fmt_cmd.EXIT_OK;
+}

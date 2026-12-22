@@ -1,49 +1,19 @@
-// `stage1 dup [PKG_DIR] [--target T] [--all] [--min-size N] [--json] [--baseline FILE |
-// --write-baseline FILE]` (contracts/cli-stage1.md): stage0's `stave dup` command line, baseline
-// ratchet, report output, and exit codes (0 ok, 1 diagnostics or new duplicates, 2 usage/IO, 3
-// internal error), with `stage1:` prefix matching `fmt_cmd`.
-import bkinds;
-import callgraph;
-import captures;
-import checker_diags;
-import consteval;
-import decls;
-import diag;
-import diag_kinds;
-import diag_lex;
-import diag_manifest;
-import diag_moved;
-import diag_names;
-import diag_out;
-import diag_sigs;
-import diag_syn;
-import dump;
+// `stave dup [PKG_DIR] [--target T] [--all] [--min-size N] [--json] [--baseline FILE |
+// --write-baseline FILE]` (contracts/cli.md): the command line, baseline ratchet, report output,
+// and exit codes (0 ok, 1 diagnostics or new duplicates, 2 usage/IO, 3 internal error). The
+// program is checked as `stave check` checks it (`build_cmd.execute_set`), which makes the report
+// of a program the check passes.
+import build_cmd;
 import dup;
 import dup_out;
 import files;
 import fmt_cmd;
-import holds;
-import intern;
-import items;
-import kinds;
-import lex;
 import loops_cmd;
 import lw;
 import manifest;
-import mb;
-import modules;
-import parse;
 import paths;
-import resdiag;
-import resolve;
-import sigs;
 import source;
-import stmts;
-import tc_rows;
-import testgen;
 import text;
-import typeck;
-import ir.bytes;
 import std.cpu;
 import std.env;
 import std.io;
@@ -263,93 +233,18 @@ pub fn run() -> i32 {
     let runtime_dir = loops_cmd.runtime_dir(lib.as_str(), &target);
     let fl = files.discover(a.root.as_str(), std_dir.as_str(), runtime_dir.as_str(), &target);
     let set = source.read_all(&fl);
-    let lx = lex.Lexer.new();
-    let mut toks = lex.Tokens.new();
-    for f in 0..set.files() {
-        lx.lex_file(set.file(f), &mut toks);
-    }
-    let mut d = diag.Diags.new();
-    diag_lex.unreadable(&mut d, &set);
-    diag_manifest.manifests(&mut d, &fl, set.files());
-    diag_lex.lexical(&mut d, &toks, &set);
-    let cut = items.build(&lx, &set, &toks);
-    let tree = parse.build(&set, &toks, &cut);
-    diag_syn.syntactic(&mut d, &lx, &set, &toks, &cut, &tree);
-    let nm = intern.build(&set, &toks, &fl);
-    let mut rows = resdiag.Rows.new();
-    let md = modules.build(&fl, &nm, &lx, &set, &toks, &cut, &tree, &mut rows);
-    let ds = decls.build(&md, &nm, &lx, &set, &toks, &cut, &tree, &mut rows);
-    let res = resolve.build(&md, &ds, &nm, &lx, &set, &toks, &cut, &tree, &mut rows);
-    diag_names.names(&mut d, &rows, &md, &ds, &nm, &set);
-    let mut sg = sigs.build(&fl, &md, &ds, &nm, &set, &toks, &cut, &tree, &res);
-    let past = holds.holds_itself(&mut d, &mut sg, &ds, &md, &nm, &lx, &set, &toks, &cut, &tree);
-    let over = past != holds.OVER_NONE;
-    if !over {
-        diag_sigs.sigs_diags(&mut d, &sg, &ds, &nm, &lx, &set, &toks, &cut);
-        diag_kinds.impl_diags(&mut d, &mut sg, &ds, &md, &nm, &fl, &lx, &set, &toks, &tree);
-    }
-    let sigs_ok = sg.cx.skip == consteval.CV_NONE;
-    let target_row = bytes.target_row(target.name.as_bytes());
-    let x86 = target.alias.as_bytes()[0] == 120;
-    let base = sigs.baseline(target.name.as_bytes());
-    let mut tc: Option<tc_rows.Typeck> = Option.None;
-    let mut typing = vec.Vec::<u64>.new();
-    let mut sizes = vec.Vec::<u64>.new();
-    let mut aligns = vec.Vec::<u64>.new();
-    if sigs_ok && !over {
-        let (_, order) = dump.sigs_order(&sg, &ds);
-        let k = kinds.build(&mut sg, &ds, &fl, &md, &nm, order.as_slice());
-        diag_kinds.const_drops(&mut d, &sg, &ds, &nm, &lx, &set, &toks, &tree);
-        let (sz, al) = kinds.sizes(&k, order.as_slice(), sg.cx.tab.len(), callgraph.NO_SIZE);
-        sizes = sz;
-        aligns = al;
-        let mut c = typeck.build_for(&mut sg, &ds, &fl, &md, &nm, &set, &toks, &cut, &tree, x86, target_row, base);
-        let _ = checker_diags.report(&mut d, &mut c, &mut sg, &rows, &ds, &md, &fl, &nm, &lx, &set, &toks, &cut, &tree, target.name.as_bytes());
-        testgen.check_tests(&mut d, &mut c, &mut sg, &ds, &md, &nm, &lx, &set, &toks, &cut, &tree);
-        typing = holds.typing_errors(&c, &ds, &tree);
-        tc = Option.Some(c);
-    }
-    if !over {
-        holds.alias_and_layout(&mut d, &mut sg, &ds, &md, &nm, &lx, &set, &toks, &cut, &tree, typing.as_slice());
-        diag_sigs.eval_diags_in(&mut d, &sg, &ds, &md, &nm, &lx, &set, &toks, &cut);
-    }
-    let ft = diag_out.file_table(&fl, loops_cmd.root_dir(a.root.as_str()).as_str());
-    let mut out_rep: Option<dup.Outcome> = Option.None;
-    let mut refusal_line = vec.Vec::<u8>.new();
-    match &mut tc {
-        Option.Some(c) => {
-            let st = stmts.build(&nm, &toks, &cut, &tree);
-            let cp = captures.build(&sg, &ds, &set, &toks, &cut, &tree, c);
-            let mut bk = bkinds.build(c, &mut sg, &ds, &md, &tree);
-            let mr = mb.build_src_for(&sg, &ds, &nm, &toks, &cut, &tree, c, &st, &cp, &bk, target_row, &set);
-            let src = diag_moved.Src.{ m: &mr, tc: c, ds: &ds, nm: &nm, tab: &sg.cx.tab, tree: &tree, t: &toks, lx: &lx, set: &set };
-            let _ = diag_moved.moved_diags(&mut d, &src);
-            loops_cmd.check_recursion_graph_for(&mut d, &mut sg, &ds, &fl, &md, &nm, &lx, &set, &toks, &cut, &tree, c, &mut bk, sizes.as_slice(), aligns.as_slice(), target_row, &mut refusal_line);
-            let so_far = d.order(ft.rank.as_slice());
-            if !d.has_errors(so_far.as_slice()) && refusal_line.len() == 0 {
-                let dopts = dup.Options.{ all: a.all, min_size: a.min_size };
-                out_rep = Option.Some(dup.report(&mut sg, &ds, &fl, &ft, &md, &nm, &set, &toks, &cut, &tree, c, &st, &cp, bk, &mr, x86, target_row, base, dopts));
-            }
-        }
-        Option.None => {}
-    }
-    let diag_rows = d.order(ft.rank.as_slice());
-    let mut err_out = vec.Vec::<u8>.new();
-    match loops_cmd.render_diags_or_refusal(&d, diag_rows.as_slice(), &ft, &set, a.json, refusal_line.as_slice(), &mut err_out) {
-        Option.Some(code) => {
-            let _ = io.write_all(2, err_out.as_slice());
-            return code;
-        }
-        Option.None => {}
-    }
-    // no report without the checker: refused as `build` refuses it
-    if out_rep.is_none() {
-        let mut line = vec.Vec::<u8>.new();
-        fmt_cmd.push_refusal(&mut line, "sigs", mem.str_bytes(fmt_cmd.SIGS_REFUSAL));
-        let _ = io.write_all(2, line.as_slice());
-        return fmt_cmd.EXIT_USAGE;
-    }
-    let outc = out_rep.unwrap();
+    let mut cli = build_cmd.Cli.defaults(false);
+    cli.root = string.String.from_str(a.root.as_str());
+    cli.target = string.String.from_str(a.target.as_str());
+    cli.json = a.json;
+    cli.report = build_cmd.REPORT_DUP;
+    cli.report_all = a.all;
+    cli.min_size = a.min_size;
+    let mut res = build_cmd.execute_set(&cli, &fl, &set, &target);
+    let _ = io.write_all(2, res.err.as_slice());
+    if res.code != fmt_cmd.EXIT_OK { return res.code; }
+    if res.dup.is_none() { return fmt_cmd.internal_error("dup: no checked program"); }
+    let outc = mem.replace(&mut res.dup, Option.None).unwrap();
     if outc.status == dup.REP_INTERNAL {
         let m = text.string_of(outc.msg.as_slice());
         return fmt_cmd.internal_error(f"lowering: {m}");

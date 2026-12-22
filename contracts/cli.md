@@ -191,8 +191,9 @@ Outputs and statuses of the code-generating commands:
 - `stave loops [PKG_DIR] [--target T] [--json] [--all]`: lists loops; it changes no acceptance and
   no build. Checks the program as `stave check` does (`--target` defaults to `x86_64-linux`, selects
   the target's package tables, `needs(...)` availability, and baseline SIMD widths); with error
-  diagnostics they go to stderr (`--json`: as JSON lines), nothing to stdout, exit 1. Otherwise stdout
-  has one line per loop statement of the root package (`--all`: of every package, dependencies, `std`,
+  diagnostics they go to stderr (`--json`: as JSON lines), nothing to stdout, exit 1, and a check
+  that refuses the program prints no list (exit 2); warnings are printed only next to an error.
+  Otherwise stdout has one line per loop statement of the root package (`--all`: of every package, dependencies, `std`,
   and `runtime` included), in canonical (file F, offset) order, then a summary line. A generic fn's
   loops are listed once, whatever its instances; a fn the target does not build has none. Human:
   `<file>:<line>:<col> <fn> <form> <class>[ <reason>][ <detail>]`; `--json`: one object per line,
@@ -263,7 +264,8 @@ Outputs and statuses of the code-generating commands:
 - `stave dup [PKG_DIR] [--target T] [--all] [--min-size N] [--json]`: checks the program as
   `stave check` does (`--target` selects the arch packages and the fns built, default the host
   baseline); with error diagnostics they go to stderr (`--json`: as JSON lines), nothing to stdout,
-  exit 1. Otherwise it lowers every fn instance of the call graph with a checked body at level
+  exit 1, and a check that refuses the program prints no report (exit 2); warnings are printed only
+  next to an error. Otherwise it lowers every fn instance of the call graph with a checked body at level
   `lowered` (before the removal of proven checks and any optimization) and compares their duplicate
   forms (`compiler/ir` `form`): the canonical IR text of the fn with its closures, without its own
   name, instance id, type args, link symbol, and site rows (`!row`, and a site row passed as an

@@ -1,5 +1,5 @@
 // `stave` CLI dispatcher: `stave ir emit ...` (`ir_emit`), `stave ir ...` (`ir_cmd`), `stave fmt
-// ...` (`fmt_cmd`), `stave loops ...` (`loops_cmd`), `stave dup ...` (`dup_cmd`), `stave run
+// ...` (`fmt_cmd`), `stave loops ...` (`loops_main`), `stave dup ...` (`dup_cmd`), `stave run
 // ...` (`run_cmd`), `stave test ...` (`test_cmd`), `stave effects ...` (`effects_cmd`), `stave
 // explain ...` (`explain_cmd`), `stave fix ...` (`fix_cmd`), and `stave build|check ...`
 // (`build_cmd`).
@@ -12,6 +12,7 @@ import fmt_cmd;
 import ir_cmd;
 import ir_emit;
 import loops_cmd;
+import loops_main;
 import run_cmd;
 import test_cmd;
 import text;
@@ -25,7 +26,7 @@ fn main() -> i32 {
             return ir_cmd.run();
         }
         if text.eq_str(cmd.as_bytes(), "fmt") { return fmt_cmd.run(); }
-        if text.eq_str(cmd.as_bytes(), "loops") { return loops_cmd.run(); }
+        if text.eq_str(cmd.as_bytes(), "loops") { return loops_main.run(); }
         if text.eq_str(cmd.as_bytes(), "dup") { return dup_cmd.run(); }
         if text.eq_str(cmd.as_bytes(), "run") { return run_cmd.run(); }
         if text.eq_str(cmd.as_bytes(), "test") { return test_cmd.run(); }

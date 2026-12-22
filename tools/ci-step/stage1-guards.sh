@@ -359,6 +359,14 @@ sec_loops() {
     no_out "loops unknown_effect --json" || true
     err_has "loops unknown_effect --json" '"code":"E1404"' || true
   fi
+  # the check's passes after the call graph reject these: the rank check, the effect pass
+  for c in fn_value_writes/once_ptr_store:E1405 trap_neg:E1401; do
+    s1 "$ROOT" loops "$CONF/effects/${c%%:*}.stv"
+    if expect_rc "loops ${c%%:*}" 1; then
+      no_out "loops ${c%%:*}" || true
+      err_has "loops ${c%%:*}" "${c#*:}" || true
+    fi
+  done
   s1 "$ROOT" loops --release
   expect_rc "loops --release" 2 || true
   s1 "$ROOT" loops /no/such/package
@@ -412,6 +420,14 @@ sec_dup() {
   cp "$CONF/run/doubling_fn_type.stv" "$dd/src/main.stv"
   s1 "$ROOT" dup "$dd"
   if expect_rc "dup doubling fn type" 0; then out_has "dup doubling fn type" "dup: 0 classes (0 exact, 0 up to Self) over " || true; fi
+  # the check's passes after the call graph reject these: the rank check, the effect pass
+  for c in fn_value_writes/once_ptr_store:E1405 trap_neg:E1401; do
+    s1 "$ROOT" dup "$CONF/effects/${c%%:*}.stv"
+    if expect_rc "dup ${c%%:*}" 1; then
+      no_out "dup ${c%%:*}" || true
+      err_has "dup ${c%%:*}" "${c#*:}" || true
+    fi
+  done
   # usage errors
   s1 "$PINNED" dup "$r" --baseline "$r/no-such-baseline.txt"
   expect_rc "dup missing baseline" 2 || true
