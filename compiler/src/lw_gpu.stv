@@ -223,9 +223,6 @@ fn const_field_idx(m: &model.Module, f: usize, x: usize) -> (bool, u32) {
     return (true, m.wide.lo.as_slice()[w] as% u32);
 }
 
-// Local-slot store/escape/load summary for one function body.
-// `field == FIELD_NONE` denotes the whole slot; `field == FIELD_ANY` denotes an unknown offset.
-// `truncated` is set when any pointer chain exceeded `MAX_RESOLVE_STEPS`.
 struct LocInfo {
     def_ins: vec.Vec<u32>,
     def_blk: vec.Vec<u32>,
@@ -278,7 +275,6 @@ fn is_loaded(li: &LocInfo, s: u32, fld: u32) -> bool {
     return has_loc(li.ld_w.as_slice(), li.ld_any_f.as_slice(), &li.ld_f, s, fld);
 }
 
-// Direct `(slot, field)` pointer without crossing loads, array elements, or enum fields.
 fn base_loc(m: &model.Module, f: usize, def_ins: &[u32], v: u32) -> (u32, u32) {
     let mut cur = v;
     let mut fld = FIELD_NONE;
@@ -322,9 +318,6 @@ fn base_loc(m: &model.Module, f: usize, def_ins: &[u32], v: u32) -> (u32, u32) {
     return (NONE, FIELD_NONE);
 }
 
-// True when a value of type `t` may hold a `TK_REF` or `TK_PTR` (`want_fn == false`) or a
-// `TK_FN` (`want_fn == true`) directly or inside an aggregate. `TK_FN` values do not alias local
-// slots through loads because `fn.make` already escapes its env.
 fn type_may_hold(m: &model.Module, sh: &[u32], t: u32, want_fn: bool) -> bool {
     if t == NONE || (t as usize) >= m.types.len() { return !want_fn; }
     let tag0 = m.types.tag_of(t);
@@ -386,15 +379,11 @@ fn type_may_hold_fn(m: &model.Module, sh: &[u32], t: u32) -> bool {
     return type_may_hold(m, sh, t, true);
 }
 
-// Local-slot origin of a pointer, crossing loads of refs/ptrs and sub-place address ops.
-// Returns `(slot, field, precise, truncated)`. `precise` is false when the chain crossed a
-// dynamic/element/nested offset or aggregate field projection. `truncated` is true when
-// `MAX_RESOLVE_STEPS` was exceeded before reaching a root.
 fn origin_loc(m: &model.Module, f: usize, sh: &[u32], def_ins: &[u32], v: u32) -> (u32, u32, bool, bool) {
     let mut cur = v;
     let mut precise = true;
     let mut fld = FIELD_NONE;
-    let mut depth: u32 = 0;
+    let mut raw_off = false;
     let mut steps: u32 = 0;
     while steps < MAX_RESOLVE_STEPS {
         if cur == NONE || (cur as usize) >= def_ins.len() { return (NONE, FIELD_NONE, false, false); }
@@ -405,8 +394,8 @@ fn origin_loc(m: &model.Module, f: usize, sh: &[u32], def_ins: &[u32], v: u32) -
         let ol = m.ins_opnd_lo.as_slice()[i] as usize;
         let on = m.ins_opnd_n.as_slice()[i] as usize;
         if op == irt.IR_T_KW_SLOT {
-            let out_f = if depth == 0 then FIELD_NONE else if depth == 1 then fld else FIELD_ANY;
-            return (cur, out_f, precise && depth <= 1, false);
+            let out_f = if raw_off then FIELD_ANY else fld;
+            return (cur, out_f, precise && out_f != FIELD_ANY, false);
         }
         if op == irt.IR_T_KW_CAST && on == 1 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
             let src = m.opnd_id.as_slice()[ol];
@@ -419,20 +408,34 @@ fn origin_loc(m: &model.Module, f: usize, sh: &[u32], def_ins: &[u32], v: u32) -
         }
         if op == irt.IR_T_ADDR_DOT_FIELD && on == 2 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
             let (ok_idx, fi) = const_field_idx(m, f, ol + 1);
+            if fld != FIELD_NONE {
+                precise = false;
+            }
             if !ok_idx {
                 precise = false;
-                depth = 2;
+                fld = FIELD_ANY;
             } else {
                 fld = fi;
-                depth = depth + 1;
             }
             cur = m.opnd_id.as_slice()[ol];
             steps = steps + 1;
             continue;
         }
-        if (op == irt.IR_T_ADDR_DOT_ELEM || op == irt.IR_T_ADDR_DOT_ENUM_FIELD) && on >= 1 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
+        if op == irt.IR_T_ADDR_DOT_ELEM && on >= 1 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
+            let base_v = m.opnd_id.as_slice()[ol];
+            let pt = val_ty(m, f, base_v);
+            if pt == NONE || m.types.tag_of(pt) != types.TK_REF {
+                raw_off = true;
+            }
             precise = false;
-            depth = 2;
+            fld = FIELD_ANY;
+            cur = base_v;
+            steps = steps + 1;
+            continue;
+        }
+        if op == irt.IR_T_ADDR_DOT_ENUM_FIELD && on >= 1 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
+            precise = false;
+            fld = FIELD_ANY;
             cur = m.opnd_id.as_slice()[ol];
             steps = steps + 1;
             continue;
@@ -441,7 +444,7 @@ fn origin_loc(m: &model.Module, f: usize, sh: &[u32], def_ins: &[u32], v: u32) -
             let rt = val_ty(m, f, cur);
             if rt != NONE && type_may_hold_ptr(m, sh, rt) {
                 precise = false;
-                depth = 2;
+                fld = FIELD_ANY;
                 cur = m.opnd_id.as_slice()[ol];
                 steps = steps + 1;
                 continue;
@@ -451,8 +454,8 @@ fn origin_loc(m: &model.Module, f: usize, sh: &[u32], def_ins: &[u32], v: u32) -
         if op == irt.IR_T_KW_LOAD && on == 1 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
             let rt = val_ty(m, f, cur);
             if rt != NONE && (m.types.tag_of(rt) == types.TK_REF || m.types.tag_of(rt) == types.TK_PTR) {
-                depth = 0;
                 fld = FIELD_NONE;
+                raw_off = false;
                 cur = m.opnd_id.as_slice()[ol];
                 steps = steps + 1;
                 continue;
@@ -541,16 +544,11 @@ fn analyze_locs(m: &model.Module, f: usize, sh: &[u32], rm: &[bool]) -> LocInfo 
             let on = m.ins_opnd_n.as_slice()[i] as usize;
             if op == irt.IR_T_KW_LOAD && on == 1 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
                 let pv = m.opnd_id.as_slice()[ol];
-                let (bs, bf) = base_loc(m, f, li.def_ins.as_slice(), pv);
-                if bs != NONE {
-                    let _ = mark_loc(li.ld_w.as_mut_slice(), li.ld_any_f.as_mut_slice(), &mut li.ld_f, bs, bf);
-                } else {
-                    let (os, of, _, trunc) = origin_loc(m, f, sh, li.def_ins.as_slice(), pv);
-                    if trunc {
-                        li.truncated = true;
-                    } else if os != NONE {
-                        let _ = mark_loc(li.ld_w.as_mut_slice(), li.ld_any_f.as_mut_slice(), &mut li.ld_f, os, of);
-                    }
+                let (os, of, _, trunc) = origin_loc(m, f, sh, li.def_ins.as_slice(), pv);
+                if trunc {
+                    li.truncated = true;
+                } else if os != NONE {
+                    let _ = mark_loc(li.ld_w.as_mut_slice(), li.ld_any_f.as_mut_slice(), &mut li.ld_f, os, of);
                 }
                 let rt = m.ins_ty.as_slice()[i];
                 if rt != NONE {
@@ -677,9 +675,6 @@ fn analyze_locs(m: &model.Module, f: usize, sh: &[u32], rm: &[bool]) -> LocInfo 
     return li;
 }
 
-// Sound iff `si` dominates `li_ins` and any forwarded value has a known defining block. Under
-// valid SSA with a unique store to a non-escaping slot, `db` dominates `sb` which dominates `lb`,
-// so no path from `db` to `lb` can bypass `sb`.
 fn dominates_store(g: &cfg.Cfg, sb: usize, si: usize, lb: usize, li_ins: usize, vk: u8, vid: u32, def_blk: &[u32]) -> bool {
     if sb == lb {
         if !g.reach.as_slice()[sb] || si >= li_ins { return false; }
@@ -692,8 +687,6 @@ fn dominates_store(g: &cfg.Cfg, sb: usize, si: usize, lb: usize, li_ins: usize, 
     return true;
 }
 
-// Returns `(ok, vk, vid)` for the unique non-escaping dominating store into `(s, fld)` (or
-// whole-slot `make` store when no field store writes `fld`), as seen from `(lb, li_ins)`.
 fn slot_store_val(m: &model.Module, li: &LocInfo, g: &cfg.Cfg, s: u32, fld: u32, lb: usize, li_ins: usize) -> (bool, u8, u32) {
     if is_esc(li, s, fld) || li.any_store.as_slice()[s as usize] { return (false, 0, NONE); }
     let mut si = NONE;
@@ -740,9 +733,6 @@ fn slot_store_val(m: &model.Module, li: &LocInfo, g: &cfg.Cfg, s: u32, fld: u32,
     return (true, vk, vid);
 }
 
-// Iterative resolution of a call target through same-pointee ref casts, constant `addr.field`
-// steps, and loads of uniquely stored, non-escaping, dominating local slots, fields, or whole-slot
-// `make` stores.
 fn resolve_val(m: &model.Module, f: usize, li: &LocInfo, g: &cfg.Cfg, k0: u8, id0: u32) -> (u8, u32) {
     let mut k = k0;
     let mut id = id0;
@@ -958,9 +948,6 @@ fn ensure_int_const(m: &mut model.Module, f: usize, val: u64) -> u32 {
     return nc as% u32;
 }
 
-// True when `i` is the unique whole-slot store of a record `make` into a mutable slot whose whole
-// value is never loaded or escaped, with at least one loaded/escaped field and at least one
-// unreferenced field holding a `TK_FN`.
 fn can_split_whole_make(m: &model.Module, f: usize, sh: &[u32], li: &LocInfo, i: usize, fs: &mut vec.Vec<u32>) -> (bool, u32, u32, u32) {
     if m.ins_op.as_slice()[i] != irt.IR_T_KW_STORE || m.ins_opnd_n.as_slice()[i] != 2 { return (false, NONE, NONE, NONE); }
     let ol = m.ins_opnd_lo.as_slice()[i] as usize;
@@ -990,10 +977,6 @@ fn can_split_whole_make(m: &model.Module, f: usize, sh: &[u32], li: &LocInfo, i:
     return (has_dead_fn && has_kept, bs, mdi, s_ty);
 }
 
-// Removes dead closure plumbing (unused ref/ptr loads from non-escaping local slots, unused
-// `fn.make`/`make`/casts/field addresses, and stores to never-loaded non-escaping local slots or
-// fields), splitting whole-slot `make` stores when sibling fields stay live so dead `fn.make` or
-// `O_FUNC` operands do not reach PTX emission.
 fn drop_dead_stores_fn(m: &mut model.Module, sh: &mut vec.Vec<u32>, f: usize) -> bool {
     if !has_closure_state(&*m, sh.as_slice(), f) { return false; }
     let mut any_changed = false;
@@ -1298,6 +1281,87 @@ fn verify_kernel(m: &mut model.Module, kname: &[u8]) -> Result<(), vec.Vec<u8>> 
 // `refused` is set when the IR verifier rejects a kernel module as lowering wrote it: a refusal,
 // as for a CPU module the verifier rejects. Every other error, a verify after a compiler rewrite
 // included, is a compiler bug.
+pub fn inline_kernel_bounded(km: &mut model.Module, entry_f0: usize, max_rounds: usize, max_ins: usize) -> (usize, bool, bool) {
+    km.mode = model.MODE_RELEASE;
+    km.level = model.LEVEL_OPT;
+    km.main = model.NONE;
+
+    let mut entry_f = entry_f0;
+    let mut lim = decide.Limits.table();
+    lim.threshold = 0;
+    lim.cap = 0;
+    lim.slot_callee = 0;
+    lim.slot_caller = 0;
+    lim.unbounded = true;
+
+    let mut round: usize = 0;
+    let mut hit_limit = false;
+    loop {
+        let _ = clean.run(km);
+        let rc = canon.canon_remap(km);
+        if entry_f < rc.len() && rc.as_slice()[entry_f] != NONE { entry_f = rc.as_slice()[entry_f] as usize; }
+        let dropped = drop_dead_stores(km);
+        if dropped {
+            let _ = clean.run(km);
+            let rd = canon.canon_remap(km);
+            if entry_f < rd.len() && rd.as_slice()[entry_f] != NONE { entry_f = rd.as_slice()[entry_f] as usize; }
+        }
+        let devirt = devirtualize_run(km);
+        if km.ins_op.len() > max_ins {
+            hit_limit = true;
+            break;
+        }
+        if !has_calls_in(&*km, entry_f) { break; }
+        if round >= max_rounds {
+            hit_limit = true;
+            break;
+        }
+        let mut fx = facts.build(&*km);
+        for g in 0..fx.callee.len() {
+            if fx.callee.as_slice()[g] == facts.V_INDIRECT {
+                fx.callee.as_mut_slice()[g] = facts.V_INLINE;
+            }
+        }
+        let dec = decide.decide(&*km, &fx, &lim);
+        let mut inlined = false;
+        for v in 0..dec.verdict.len() {
+            if dec.verdict.as_slice()[v] == facts.V_INLINE {
+                inlined = true;
+                break;
+            }
+        }
+        if !inlined && !devirt && !dropped { break; }
+        if inlined {
+            expand.run(km, &fx, &dec);
+            let rx = canon.canon_remap(km);
+            if entry_f < rx.len() && rx.as_slice()[entry_f] != NONE { entry_f = rx.as_slice()[entry_f] as usize; }
+            if km.ins_op.len() > max_ins {
+                let _ = clean.run(km);
+                let rc2 = canon.canon_remap(km);
+                if entry_f < rc2.len() && rc2.as_slice()[entry_f] != NONE { entry_f = rc2.as_slice()[entry_f] as usize; }
+                if km.ins_op.len() > max_ins {
+                    hit_limit = true;
+                    break;
+                }
+            }
+        }
+        round = round + 1;
+    }
+    if hit_limit {
+        return (entry_f, true, has_calls_in(&*km, entry_f));
+    }
+    let _ = clean.run(km);
+    if drop_dead_stores(km) {
+        let _ = clean.run(km);
+        let rd = canon.canon_remap(km);
+        if entry_f < rd.len() && rd.as_slice()[entry_f] != NONE { entry_f = rd.as_slice()[entry_f] as usize; }
+    }
+    base.run(km);
+    let rb = canon.canon_remap(km);
+    if entry_f < rb.len() && rb.as_slice()[entry_f] != NONE { entry_f = rb.as_slice()[entry_f] as usize; }
+    return (entry_f, false, has_calls_in(&*km, entry_f));
+}
+
 pub fn compile_all(
     lo: &mut lw.Lower,
     kernels: &[u32],
@@ -1406,79 +1470,23 @@ pub fn compile_all(
                 return Result.Err(e);
             }
         }
-        // Level `opt` from here on, also when no call is left to inline: the clean-up alone can fold
-        // an array index to a constant past the end, which only that level admits.
-        km.mode = model.MODE_RELEASE;
-        km.level = model.LEVEL_OPT;
-        km.main = model.NONE;
+        let (ef, hit_limit, unresolved) = inline_kernel_bounded(&mut km, entry_f, MAX_INLINE_ROUNDS, MAX_KERNEL_INS);
+        entry_f = ef;
 
-        let mut lim = decide.Limits.table();
-        lim.threshold = 0;
-        lim.cap = 0;
-        lim.slot_callee = 0;
-        lim.slot_caller = 0;
-        lim.unbounded = true;
-
-        let mut round: usize = 0;
-        let mut hit_limit = false;
-        loop {
-            let _ = clean.run(&mut km);
-            let rc = canon.canon_remap(&mut km);
-            if entry_f < rc.len() && rc.as_slice()[entry_f] != NONE { entry_f = rc.as_slice()[entry_f] as usize; }
-            let dropped = drop_dead_stores(&mut km);
-            if dropped {
-                let _ = clean.run(&mut km);
-                let rd = canon.canon_remap(&mut km);
-                if entry_f < rd.len() && rd.as_slice()[entry_f] != NONE { entry_f = rd.as_slice()[entry_f] as usize; }
-            }
-            let devirt = devirtualize_run(&mut km);
-            if !has_calls_in(&km, entry_f) { break; }
-            if round >= MAX_INLINE_ROUNDS || km.ins_op.len() > MAX_KERNEL_INS {
-                hit_limit = true;
-                break;
-            }
-            let mut fx = facts.build(&km);
-            for g in 0..fx.callee.len() {
-                if fx.callee.as_slice()[g] == facts.V_INDIRECT {
-                    fx.callee.as_mut_slice()[g] = facts.V_INLINE;
-                }
-            }
-            let dec = decide.decide(&km, &fx, &lim);
-            let mut inlined = false;
-            for v in 0..dec.verdict.len() {
-                if dec.verdict.as_slice()[v] == facts.V_INLINE {
-                    inlined = true;
-                    break;
-                }
-            }
-            if !inlined && !devirt && !dropped { break; }
-            if inlined {
-                expand.run(&mut km, &fx, &dec);
-                let rx = canon.canon_remap(&mut km);
-                if entry_f < rx.len() && rx.as_slice()[entry_f] != NONE { entry_f = rx.as_slice()[entry_f] as usize; }
-            }
-            round = round + 1;
-        }
-        let _ = clean.run(&mut km);
-        if drop_dead_stores(&mut km) {
-            let _ = clean.run(&mut km);
-            let rd = canon.canon_remap(&mut km);
-            if entry_f < rd.len() && rd.as_slice()[entry_f] != NONE { entry_f = rd.as_slice()[entry_f] as usize; }
-        }
-        base.run(&mut km);
-        let rb = canon.canon_remap(&mut km);
-        if entry_f < rb.len() && rb.as_slice()[entry_f] != NONE { entry_f = rb.as_slice()[entry_f] as usize; }
-
-        if has_calls_in(&km, entry_f) {
+        if hit_limit {
             let mut e = vec.Vec::<u8>.new();
             push_msg(&mut e, "kernel ");
             e.extend_from_slice(kname);
-            if hit_limit {
-                push_msg(&mut e, ": device inlining limit exceeded");
-                *refused = true;
-            } else {
-                push_msg(&mut e, ": unresolved device call after inlining");
-            }
+            push_msg(&mut e, ": device inlining limit exceeded");
+            *refused = true;
+            lo.kernel_only = false;
+            return Result.Err(e);
+        }
+        if unresolved {
+            let mut e = vec.Vec::<u8>.new();
+            push_msg(&mut e, "kernel ");
+            e.extend_from_slice(kname);
+            push_msg(&mut e, ": unresolved device call after inlining");
             lo.kernel_only = false;
             return Result.Err(e);
         }
