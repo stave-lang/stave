@@ -194,6 +194,8 @@ fn rewrite_witness_param(m: &mut model.Module, f: usize, is_2d: bool) -> bool {
 const FIELD_NONE: u32 = idx.NONE;
 const FIELD_ANY: u32 = 0xffff_fffe;
 const MAX_RESOLVE_STEPS: u32 = 32;
+const MAX_INLINE_ROUNDS: usize = 256;
+const MAX_KERNEL_INS: usize = 1048576;
 
 fn val_ty(m: &model.Module, f: usize, v: u32) -> u32 {
     if v == NONE || v >= m.fn_val_n.as_slice()[f] { return NONE; }
@@ -320,13 +322,15 @@ fn base_loc(m: &model.Module, f: usize, def_ins: &[u32], v: u32) -> (u32, u32) {
     return (NONE, FIELD_NONE);
 }
 
-// True when a value of type `t` may hold a `TK_REF` or `TK_PTR` directly or inside an aggregate.
-// `TK_FN` values do not alias local slots through loads because `fn.make` already escapes its env.
-fn type_may_hold_ptr(m: &model.Module, sh: &[u32], t: u32) -> bool {
-    if t == NONE || (t as usize) >= m.types.len() { return true; }
+// True when a value of type `t` may hold a `TK_REF` or `TK_PTR` (`want_fn == false`) or a
+// `TK_FN` (`want_fn == true`) directly or inside an aggregate. `TK_FN` values do not alias local
+// slots through loads because `fn.make` already escapes its env.
+fn type_may_hold(m: &model.Module, sh: &[u32], t: u32, want_fn: bool) -> bool {
+    if t == NONE || (t as usize) >= m.types.len() { return !want_fn; }
     let tag0 = m.types.tag_of(t);
-    if tag0 == types.TK_REF || tag0 == types.TK_PTR { return true; }
-    if tag0 == types.TK_INT || tag0 == types.TK_FLOAT || tag0 == types.TK_BOOL || tag0 == types.TK_CHAR || tag0 == types.TK_NEVER || tag0 == types.TK_VECTOR || tag0 == types.TK_MASK || tag0 == types.TK_FN {
+    if want_fn && tag0 == types.TK_FN { return true; }
+    if !want_fn && (tag0 == types.TK_REF || tag0 == types.TK_PTR) { return true; }
+    if tag0 == types.TK_INT || tag0 == types.TK_FLOAT || tag0 == types.TK_BOOL || tag0 == types.TK_CHAR || tag0 == types.TK_NEVER || tag0 == types.TK_VECTOR || tag0 == types.TK_MASK || tag0 == types.TK_FN || tag0 == types.TK_REF || tag0 == types.TK_PTR {
         return false;
     }
     let mut stack = vec.Vec::<u32>.new();
@@ -336,12 +340,13 @@ fn type_may_hold_ptr(m: &model.Module, sh: &[u32], t: u32) -> bool {
         let top = stack.len() - 1;
         let cur = stack.as_slice()[top];
         stack.truncate(top);
-        if cur == NONE || (cur as usize) >= m.types.len() { return true; }
+        if cur == NONE || (cur as usize) >= m.types.len() { return !want_fn; }
         if seen.as_slice()[cur as usize] { continue; }
         seen.as_mut_slice()[cur as usize] = true;
         let tag = m.types.tag_of(cur);
-        if tag == types.TK_REF || tag == types.TK_PTR { return true; }
-        if tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR || tag == types.TK_NEVER || tag == types.TK_VECTOR || tag == types.TK_MASK || tag == types.TK_FN {
+        if want_fn && tag == types.TK_FN { return true; }
+        if !want_fn && (tag == types.TK_REF || tag == types.TK_PTR) { return true; }
+        if tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR || tag == types.TK_NEVER || tag == types.TK_VECTOR || tag == types.TK_MASK || tag == types.TK_FN || tag == types.TK_REF || tag == types.TK_PTR {
             continue;
         }
         if tag == types.TK_ARRAY || tag == types.TK_RANGE {
@@ -356,9 +361,9 @@ fn type_may_hold_ptr(m: &model.Module, sh: &[u32], t: u32) -> bool {
             continue;
         }
         if tag == types.TK_ADT {
-            if (cur as usize) >= sh.len() { return true; }
+            if (cur as usize) >= sh.len() { return !want_fn; }
             let s = sh[cur as usize];
-            if s == NONE { return true; }
+            if s == NONE { return !want_fn; }
             let vars = m.shape_vars.row(s as usize);
             for v in 0..vars.len() {
                 let fs = m.var_fields.row(vars[v] as usize);
@@ -368,9 +373,17 @@ fn type_may_hold_ptr(m: &model.Module, sh: &[u32], t: u32) -> bool {
             }
             continue;
         }
-        return true;
+        return !want_fn;
     }
     return false;
+}
+
+fn type_may_hold_ptr(m: &model.Module, sh: &[u32], t: u32) -> bool {
+    return type_may_hold(m, sh, t, false);
+}
+
+fn type_may_hold_fn(m: &model.Module, sh: &[u32], t: u32) -> bool {
+    return type_may_hold(m, sh, t, true);
 }
 
 // Local-slot origin of a pointer, crossing loads of refs/ptrs and sub-place address ops.
@@ -679,6 +692,54 @@ fn dominates_store(g: &cfg.Cfg, sb: usize, si: usize, lb: usize, li_ins: usize, 
     return true;
 }
 
+// Returns `(ok, vk, vid)` for the unique non-escaping dominating store into `(s, fld)` (or
+// whole-slot `make` store when no field store writes `fld`), as seen from `(lb, li_ins)`.
+fn slot_store_val(m: &model.Module, li: &LocInfo, g: &cfg.Cfg, s: u32, fld: u32, lb: usize, li_ins: usize) -> (bool, u8, u32) {
+    if is_esc(li, s, fld) || li.any_store.as_slice()[s as usize] { return (false, 0, NONE); }
+    let mut si = NONE;
+    let mut sb: u32 = 0;
+    let mut vk: u8 = 0;
+    let mut vid: u32 = NONE;
+    if fld == FIELD_NONE {
+        if li.whole_cnt.as_slice()[s as usize] != 1 || li.any_field_store.as_slice()[s as usize] { return (false, 0, NONE); }
+        si = li.whole_ins.as_slice()[s as usize];
+        sb = li.whole_blk.as_slice()[s as usize];
+        if si == NONE { return (false, 0, NONE); }
+        let sol = m.ins_opnd_lo.as_slice()[si as usize] as usize;
+        vk = m.opnd_kind.as_slice()[sol + 1];
+        vid = m.opnd_id.as_slice()[sol + 1];
+    } else if li.whole_cnt.as_slice()[s as usize] == 0 {
+        let row = li.field_map.get(search.pair(s, fld));
+        if row == NONE || li.f_cnt.as_slice()[row as usize] != 1 { return (false, 0, NONE); }
+        si = li.f_ins.as_slice()[row as usize];
+        sb = li.f_blk.as_slice()[row as usize];
+        if si == NONE { return (false, 0, NONE); }
+        let sol = m.ins_opnd_lo.as_slice()[si as usize] as usize;
+        vk = m.opnd_kind.as_slice()[sol + 1];
+        vid = m.opnd_id.as_slice()[sol + 1];
+    } else if li.whole_cnt.as_slice()[s as usize] == 1 && li.field_map.get(search.pair(s, fld)) == NONE {
+        si = li.whole_ins.as_slice()[s as usize];
+        sb = li.whole_blk.as_slice()[s as usize];
+        if si == NONE { return (false, 0, NONE); }
+        let wsol = m.ins_opnd_lo.as_slice()[si as usize] as usize;
+        let wvk = m.opnd_kind.as_slice()[wsol + 1];
+        let wvid = m.opnd_id.as_slice()[wsol + 1];
+        if wvk != model.O_VALUE || (wvid as usize) >= li.def_ins.len() { return (false, 0, NONE); }
+        if !dominates_store(g, sb as usize, si as usize, lb, li_ins, wvk, wvid, li.def_blk.as_slice()) { return (false, 0, NONE); }
+        let mdi = li.def_ins.as_slice()[wvid as usize];
+        if mdi == NONE || m.ins_op.as_slice()[mdi as usize] != irt.IR_T_KW_MAKE { return (false, 0, NONE); }
+        let mol = m.ins_opnd_lo.as_slice()[mdi as usize] as usize;
+        let mon = m.ins_opnd_n.as_slice()[mdi as usize];
+        if fld >= mon { return (false, 0, NONE); }
+        vk = m.opnd_kind.as_slice()[mol + fld as usize];
+        vid = m.opnd_id.as_slice()[mol + fld as usize];
+    } else {
+        return (false, 0, NONE);
+    }
+    if !dominates_store(g, sb as usize, si as usize, lb, li_ins, vk, vid, li.def_blk.as_slice()) { return (false, 0, NONE); }
+    return (true, vk, vid);
+}
+
 // Iterative resolution of a call target through same-pointee ref casts, constant `addr.field`
 // steps, and loads of uniquely stored, non-escaping, dominating local slots, fields, or whole-slot
 // `make` stores.
@@ -742,49 +803,8 @@ fn resolve_val(m: &model.Module, f: usize, li: &LocInfo, g: &cfg.Cfg, k0: u8, id
             st_blk.truncate(top);
             st_ins.truncate(top);
             st_fld.truncate(top);
-            let s = id;
-            if is_esc(li, s, fld) || li.any_store.as_slice()[s as usize] { return (k0, id0); }
-            let mut si = NONE;
-            let mut sb: u32 = 0;
-            let mut vk: u8 = 0;
-            let mut vid: u32 = NONE;
-            if fld == FIELD_NONE {
-                if li.whole_cnt.as_slice()[s as usize] != 1 || li.any_field_store.as_slice()[s as usize] { return (k0, id0); }
-                si = li.whole_ins.as_slice()[s as usize];
-                sb = li.whole_blk.as_slice()[s as usize];
-                if si == NONE { return (k0, id0); }
-                let sol = m.ins_opnd_lo.as_slice()[si as usize] as usize;
-                vk = m.opnd_kind.as_slice()[sol + 1];
-                vid = m.opnd_id.as_slice()[sol + 1];
-            } else if li.whole_cnt.as_slice()[s as usize] == 0 {
-                let row = li.field_map.get(search.pair(s, fld));
-                if row == NONE || li.f_cnt.as_slice()[row as usize] != 1 { return (k0, id0); }
-                si = li.f_ins.as_slice()[row as usize];
-                sb = li.f_blk.as_slice()[row as usize];
-                if si == NONE { return (k0, id0); }
-                let sol = m.ins_opnd_lo.as_slice()[si as usize] as usize;
-                vk = m.opnd_kind.as_slice()[sol + 1];
-                vid = m.opnd_id.as_slice()[sol + 1];
-            } else if li.whole_cnt.as_slice()[s as usize] == 1 && !li.any_field_store.as_slice()[s as usize] {
-                si = li.whole_ins.as_slice()[s as usize];
-                sb = li.whole_blk.as_slice()[s as usize];
-                if si == NONE { return (k0, id0); }
-                let wsol = m.ins_opnd_lo.as_slice()[si as usize] as usize;
-                let wvk = m.opnd_kind.as_slice()[wsol + 1];
-                let wvid = m.opnd_id.as_slice()[wsol + 1];
-                if wvk != model.O_VALUE || (wvid as usize) >= li.def_ins.len() { return (k0, id0); }
-                if !dominates_store(g, sb as usize, si as usize, lb, li_ins, wvk, wvid, li.def_blk.as_slice()) { return (k0, id0); }
-                let mdi = li.def_ins.as_slice()[wvid as usize];
-                if mdi == NONE || m.ins_op.as_slice()[mdi as usize] != irt.IR_T_KW_MAKE { return (k0, id0); }
-                let mol = m.ins_opnd_lo.as_slice()[mdi as usize] as usize;
-                let mon = m.ins_opnd_n.as_slice()[mdi as usize];
-                if fld >= mon { return (k0, id0); }
-                vk = m.opnd_kind.as_slice()[mol + fld as usize];
-                vid = m.opnd_id.as_slice()[mol + fld as usize];
-            } else {
-                return (k0, id0);
-            }
-            if !dominates_store(g, sb as usize, si as usize, lb, li_ins, vk, vid, li.def_blk.as_slice()) { return (k0, id0); }
+            let (ok_s, vk, vid) = slot_store_val(m, li, g, id, fld, lb, li_ins);
+            if !ok_s { return (k0, id0); }
             k = vk;
             id = vid;
             steps = steps + 1;
@@ -833,8 +853,9 @@ fn has_call_ind(m: &model.Module, f: usize) -> bool {
     return false;
 }
 
-pub fn devirtualize(m: &mut model.Module) {
+fn devirtualize_run(m: &mut model.Module) -> bool {
     let sh = vtypes.shape_rows(&*m);
+    let mut changed = false;
     for f in 0..m.fns() {
         if !m.has_body(f) || !has_call_ind(&*m, f) { continue; }
         let no_rm = vec.Vec::<bool>.new();
@@ -852,18 +873,21 @@ pub fn devirtualize(m: &mut model.Module) {
                 let ok = m.opnd_kind.as_slice()[ol];
                 if ok == model.O_FUNC {
                     m.ins_op.as_mut_slice()[i] = irt.IR_T_KW_CALL;
+                    changed = true;
                 } else if ok == model.O_VALUE {
                     let (rk, rid) = resolve_val(&*m, f, &li, &g, ok, m.opnd_id.as_slice()[ol]);
                     if rk == model.O_FUNC {
                         m.opnd_kind.as_mut_slice()[ol] = model.O_FUNC;
                         m.opnd_id.as_mut_slice()[ol] = rid;
                         m.ins_op.as_mut_slice()[i] = irt.IR_T_KW_CALL;
+                        changed = true;
                     } else if rk == model.O_VALUE && (rid as usize) < nv {
                         let di = li.def_ins.as_slice()[rid as usize];
                         if di != NONE && m.ins_op.as_slice()[di as usize] == irt.IR_T_FN_DOT_MAKE && m.ins_opnd_n.as_slice()[di as usize] == 2 {
                             let fn_ol = m.ins_opnd_lo.as_slice()[di as usize] as usize;
                             if m.opnd_kind.as_slice()[fn_ol] == model.O_FUNC {
                                 call_with_env(m, i, fn_ol);
+                                changed = true;
                             }
                         }
                     }
@@ -871,9 +895,14 @@ pub fn devirtualize(m: &mut model.Module) {
             }
         }
     }
+    return changed;
 }
 
-fn has_closure_state(m: &model.Module, f: usize) -> bool {
+pub fn devirtualize(m: &mut model.Module) {
+    let _ = devirtualize_run(m);
+}
+
+fn has_closure_state(m: &model.Module, sh: &[u32], f: usize) -> bool {
     let blo = m.fn_blk_lo.as_slice()[f] as usize;
     let nb = m.fn_blk_n.as_slice()[f] as usize;
     for b in blo..blo + nb {
@@ -886,141 +915,323 @@ fn has_closure_state(m: &model.Module, f: usize) -> bool {
                 let ol = m.ins_opnd_lo.as_slice()[i] as usize;
                 if m.opnd_kind.as_slice()[ol + 1] == model.O_FUNC { return true; }
             }
+            if op == irt.IR_T_KW_MAKE {
+                let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+                let on = m.ins_opnd_n.as_slice()[i] as usize;
+                for x in ol..ol + on {
+                    if m.opnd_kind.as_slice()[x] == model.O_FUNC { return true; }
+                }
+            }
             if op == irt.IR_T_KW_SLOT {
                 let p = vtypes.pointee(m, m.ins_ty.as_slice()[i]);
-                if p != NONE && m.types.tag_of(p) == types.TK_FN { return true; }
+                if p != NONE && type_may_hold_fn(m, sh, p) { return true; }
             }
         }
     }
     return false;
 }
 
-// Removes dead closure plumbing (unused ref/ptr loads from non-escaping local slots, unused
-// `fn.make`/casts/field addresses, and stores to never-loaded non-escaping local slots or fields)
-// so devirtualized closures do not leave `fn.make` or `O_FUNC` stores alive for PTX emission.
-fn drop_dead_stores_fn(m: &mut model.Module, sh: &[u32], f: usize) -> bool {
-    if !has_closure_state(&*m, f) { return false; }
-    let nv = m.fn_val_n.as_slice()[f] as usize;
-    let blo = m.fn_blk_lo.as_slice()[f] as usize;
-    let nb = m.fn_blk_n.as_slice()[f] as usize;
-    let mut n_ins: usize = 0;
-    for b in blo..blo + nb {
-        n_ins = n_ins + m.blk_ins_n.as_slice()[b] as usize;
-    }
-    let mut rm = col.filled(n_ins, false);
-    let mut changed = false;
-    let mut more = true;
-    while more {
-        more = false;
-        let li = analyze_locs(&*m, f, sh, rm.as_slice());
-        if li.truncated { break; }
-        let mut uses = col.filled(nv, 0u32);
-        let mut k: usize = 0;
-        for b in blo..blo + nb {
-            let il = m.blk_ins_lo.as_slice()[b] as usize;
-            let inn = m.blk_ins_n.as_slice()[b] as usize;
-            for i in il..il + inn {
-                let dead = rm.as_slice()[k];
-                k = k + 1;
-                if dead { continue; }
-                let ol = m.ins_opnd_lo.as_slice()[i] as usize;
-                let on = m.ins_opnd_n.as_slice()[i] as usize;
-                for x in ol..ol + on {
-                    if m.opnd_kind.as_slice()[x] == model.O_VALUE {
-                        let v = m.opnd_id.as_slice()[x] as usize;
-                        if v < nv {
-                            let u = uses.as_slice()[v] + 1;
-                            uses.as_mut_slice()[v] = u;
-                        }
-                    }
-                }
-            }
-            let top = m.blk_topnd.as_slice()[b];
-            if top != NONE && m.opnd_kind.as_slice()[top as usize] == model.O_VALUE {
-                let v = m.opnd_id.as_slice()[top as usize] as usize;
-                if v < nv {
-                    let u = uses.as_slice()[v] + 1;
-                    uses.as_mut_slice()[v] = u;
-                }
-            }
-            let tl = m.blk_tgt_lo.as_slice()[b] as usize;
-            let tn = m.blk_tgt_n.as_slice()[b] as usize;
-            for t in tl..tl + tn {
-                let tol = m.tgt_opnd_lo.as_slice()[t] as usize;
-                let ton = m.tgt_opnd_n.as_slice()[t] as usize;
-                for x in tol..tol + ton {
-                    if m.opnd_kind.as_slice()[x] == model.O_VALUE {
-                        let v = m.opnd_id.as_slice()[x] as usize;
-                        if v < nv {
-                            let u = uses.as_slice()[v] + 1;
-                            uses.as_mut_slice()[v] = u;
-                        }
-                    }
-                }
+fn ensure_int_const(m: &mut model.Module, f: usize, val: u64) -> u32 {
+    let clo = m.fn_const_lo.as_slice()[f] as usize;
+    let nc = m.fn_const_n.as_slice()[f] as usize;
+    for k in 0..nc {
+        let c = clo + k;
+        if m.const_kind.as_slice()[c] == model.C_INT {
+            let w = m.const_bits.as_slice()[c] as usize;
+            if w < m.wide.hi.len() && m.wide.hi.as_slice()[w] == 0 && m.wide.lo.as_slice()[w] == val {
+                return k as% u32;
             }
         }
-        k = 0;
+    }
+    let nlo = col.ids(m.const_kind.len());
+    for k in 0..nc {
+        let ck = m.const_kind.as_slice()[clo + k];
+        let cb = m.const_bits.as_slice()[clo + k];
+        m.const_kind.push(ck);
+        m.const_bits.push(cb);
+    }
+    let w = m.wide.intern(0, val);
+    m.const_kind.push(model.C_INT);
+    m.const_bits.push(w as u64);
+    m.fn_const_lo.as_mut_slice()[f] = nlo;
+    m.fn_const_n.as_mut_slice()[f] = (nc + 1) as% u32;
+    return nc as% u32;
+}
+
+// True when `i` is the unique whole-slot store of a record `make` into a mutable slot whose whole
+// value is never loaded or escaped, with at least one loaded/escaped field and at least one
+// unreferenced field holding a `TK_FN`.
+fn can_split_whole_make(m: &model.Module, f: usize, sh: &[u32], li: &LocInfo, i: usize, fs: &mut vec.Vec<u32>) -> (bool, u32, u32, u32) {
+    if m.ins_op.as_slice()[i] != irt.IR_T_KW_STORE || m.ins_opnd_n.as_slice()[i] != 2 { return (false, NONE, NONE, NONE); }
+    let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+    if m.opnd_kind.as_slice()[ol] != model.O_VALUE || m.opnd_kind.as_slice()[ol + 1] != model.O_VALUE { return (false, NONE, NONE, NONE); }
+    let (bs, bf) = base_loc(m, f, li.def_ins.as_slice(), m.opnd_id.as_slice()[ol]);
+    if bs == NONE || bf != FIELD_NONE { return (false, NONE, NONE, NONE); }
+    if li.any_store.as_slice()[bs as usize] || li.esc_w.as_slice()[bs as usize] || li.ld_w.as_slice()[bs as usize] || li.whole_cnt.as_slice()[bs as usize] != 1 { return (false, NONE, NONE, NONE); }
+    let mv = m.opnd_id.as_slice()[ol + 1];
+    if (mv as usize) >= li.def_ins.len() { return (false, NONE, NONE, NONE); }
+    let mdi = li.def_ins.as_slice()[mv as usize];
+    if mdi == NONE || m.ins_op.as_slice()[mdi as usize] != irt.IR_T_KW_MAKE { return (false, NONE, NONE, NONE); }
+    let mk_ty = m.ins_ty.as_slice()[mdi as usize];
+    if !vtypes.record_fields(m, sh, mk_ty, fs) || fs.len() == 0 || fs.len() != m.ins_opnd_n.as_slice()[mdi as usize] as usize { return (false, NONE, NONE, NONE); }
+    let s_ty = val_ty(m, f, bs);
+    if s_ty == NONE { return (false, NONE, NONE, NONE); }
+    let st_tag = m.types.tag_of(s_ty);
+    if (st_tag != types.TK_REF && st_tag != types.TK_PTR) || m.types.a_of(s_ty) != 1 { return (false, NONE, NONE, NONE); }
+    let mut has_dead_fn = false;
+    let mut has_kept = false;
+    for fi in 0..fs.len() {
+        if is_loaded(li, bs, fi as% u32) || is_esc(li, bs, fi as% u32) {
+            has_kept = true;
+        } else if type_may_hold_fn(m, sh, fs.as_slice()[fi]) {
+            has_dead_fn = true;
+        }
+    }
+    return (has_dead_fn && has_kept, bs, mdi, s_ty);
+}
+
+// Removes dead closure plumbing (unused ref/ptr loads from non-escaping local slots, unused
+// `fn.make`/`make`/casts/field addresses, and stores to never-loaded non-escaping local slots or
+// fields), splitting whole-slot `make` stores when sibling fields stay live so dead `fn.make` or
+// `O_FUNC` operands do not reach PTX emission.
+fn drop_dead_stores_fn(m: &mut model.Module, sh: &mut vec.Vec<u32>, f: usize) -> bool {
+    if !has_closure_state(&*m, sh.as_slice(), f) { return false; }
+    let mut any_changed = false;
+    let mut outer = true;
+    while outer {
+        outer = false;
+        let nv = m.fn_val_n.as_slice()[f] as usize;
+        let blo = m.fn_blk_lo.as_slice()[f] as usize;
+        let nb = m.fn_blk_n.as_slice()[f] as usize;
+        let mut n_ins: usize = 0;
         for b in blo..blo + nb {
-            let il = m.blk_ins_lo.as_slice()[b] as usize;
-            let inn = m.blk_ins_n.as_slice()[b] as usize;
-            for i in il..il + inn {
-                let idx_k = k;
-                k = k + 1;
-                if rm.as_slice()[idx_k] { continue; }
-                let op = m.ins_op.as_slice()[i];
-                let r = m.ins_res.as_slice()[i];
-                let ol = m.ins_opnd_lo.as_slice()[i] as usize;
-                let on = m.ins_opnd_n.as_slice()[i] as usize;
-                let unused = r != NONE && (r as usize) < nv && uses.as_slice()[r as usize] == 0;
-                if unused && op == irt.IR_T_FN_DOT_MAKE {
-                    rm.as_mut_slice()[idx_k] = true;
-                    more = true;
-                } else if unused && op == irt.IR_T_ADDR_DOT_FIELD && on == 2 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
-                    let (ok_idx, _) = const_field_idx(&*m, f, ol + 1);
-                    if ok_idx {
+            n_ins = n_ins + m.blk_ins_n.as_slice()[b] as usize;
+        }
+        let mut rm = col.filled(n_ins, false);
+        let mut changed = false;
+        let mut was_trunc = false;
+        let mut more = true;
+        while more {
+            more = false;
+            let li = analyze_locs(&*m, f, sh.as_slice(), rm.as_slice());
+            if li.truncated {
+                was_trunc = true;
+                break;
+            }
+            let mut uses = col.filled(nv, 0u32);
+            let mut k: usize = 0;
+            for b in blo..blo + nb {
+                let il = m.blk_ins_lo.as_slice()[b] as usize;
+                let inn = m.blk_ins_n.as_slice()[b] as usize;
+                for i in il..il + inn {
+                    let dead = rm.as_slice()[k];
+                    k = k + 1;
+                    if dead { continue; }
+                    let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+                    let on = m.ins_opnd_n.as_slice()[i] as usize;
+                    for x in ol..ol + on {
+                        if m.opnd_kind.as_slice()[x] == model.O_VALUE {
+                            let v = m.opnd_id.as_slice()[x] as usize;
+                            if v < nv {
+                                let u = uses.as_slice()[v] + 1;
+                                uses.as_mut_slice()[v] = u;
+                            }
+                        }
+                    }
+                }
+                let top = m.blk_topnd.as_slice()[b];
+                if top != NONE && m.opnd_kind.as_slice()[top as usize] == model.O_VALUE {
+                    let v = m.opnd_id.as_slice()[top as usize] as usize;
+                    if v < nv {
+                        let u = uses.as_slice()[v] + 1;
+                        uses.as_mut_slice()[v] = u;
+                    }
+                }
+                let tl = m.blk_tgt_lo.as_slice()[b] as usize;
+                let tn = m.blk_tgt_n.as_slice()[b] as usize;
+                for t in tl..tl + tn {
+                    let tol = m.tgt_opnd_lo.as_slice()[t] as usize;
+                    let ton = m.tgt_opnd_n.as_slice()[t] as usize;
+                    for x in tol..tol + ton {
+                        if m.opnd_kind.as_slice()[x] == model.O_VALUE {
+                            let v = m.opnd_id.as_slice()[x] as usize;
+                            if v < nv {
+                                let u = uses.as_slice()[v] + 1;
+                                uses.as_mut_slice()[v] = u;
+                            }
+                        }
+                    }
+                }
+            }
+            k = 0;
+            for b in blo..blo + nb {
+                let il = m.blk_ins_lo.as_slice()[b] as usize;
+                let inn = m.blk_ins_n.as_slice()[b] as usize;
+                for i in il..il + inn {
+                    let idx_k = k;
+                    k = k + 1;
+                    if rm.as_slice()[idx_k] { continue; }
+                    let op = m.ins_op.as_slice()[i];
+                    let r = m.ins_res.as_slice()[i];
+                    let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+                    let on = m.ins_opnd_n.as_slice()[i] as usize;
+                    let unused = r != NONE && (r as usize) < nv && uses.as_slice()[r as usize] == 0;
+                    if unused && (op == irt.IR_T_FN_DOT_MAKE || op == irt.IR_T_KW_MAKE) {
                         rm.as_mut_slice()[idx_k] = true;
                         more = true;
-                    }
-                } else if unused && op == irt.IR_T_KW_CAST && on == 1 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
-                    if is_same_pointee_cast(&*m, i, val_ty(&*m, f, m.opnd_id.as_slice()[ol])) {
-                        rm.as_mut_slice()[idx_k] = true;
-                        more = true;
-                    }
-                } else if unused && op == irt.IR_T_KW_LOAD && on == 1 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
-                    let pv = m.opnd_id.as_slice()[ol];
-                    let pt = val_ty(&*m, f, pv);
-                    if pt != NONE && (m.types.tag_of(pt) == types.TK_REF || m.types.tag_of(pt) == types.TK_PTR) {
-                        let (os, of, precise, trunc) = origin_loc(&*m, f, sh, li.def_ins.as_slice(), pv);
-                        if !trunc && precise && os != NONE && of != FIELD_ANY && !is_esc(&li, os, of) {
+                    } else if unused && op == irt.IR_T_ADDR_DOT_FIELD && on == 2 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
+                        let (ok_idx, _) = const_field_idx(&*m, f, ol + 1);
+                        if ok_idx {
+                            rm.as_mut_slice()[idx_k] = true;
+                            more = true;
+                        }
+                    } else if unused && op == irt.IR_T_KW_CAST && on == 1 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
+                        if is_same_pointee_cast(&*m, i, val_ty(&*m, f, m.opnd_id.as_slice()[ol])) {
+                            rm.as_mut_slice()[idx_k] = true;
+                            more = true;
+                        }
+                    } else if unused && op == irt.IR_T_KW_LOAD && on == 1 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
+                        let pv = m.opnd_id.as_slice()[ol];
+                        let pt = val_ty(&*m, f, pv);
+                        if pt != NONE && (m.types.tag_of(pt) == types.TK_REF || m.types.tag_of(pt) == types.TK_PTR) {
+                            let (os, of, precise, trunc) = origin_loc(&*m, f, sh.as_slice(), li.def_ins.as_slice(), pv);
+                            if !trunc && precise && os != NONE && of != FIELD_ANY && !is_esc(&li, os, of) {
+                                rm.as_mut_slice()[idx_k] = true;
+                                more = true;
+                            }
+                        }
+                    } else if op == irt.IR_T_KW_STORE && on == 2 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
+                        let (bs, bf) = base_loc(&*m, f, li.def_ins.as_slice(), m.opnd_id.as_slice()[ol]);
+                        if bs != NONE && bf != FIELD_ANY && !is_esc(&li, bs, bf) && !is_loaded(&li, bs, bf) {
                             rm.as_mut_slice()[idx_k] = true;
                             more = true;
                         }
                     }
-                } else if op == irt.IR_T_KW_STORE && on == 2 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
-                    let (bs, bf) = base_loc(&*m, f, li.def_ins.as_slice(), m.opnd_id.as_slice()[ol]);
-                    if bs != NONE && bf != FIELD_ANY && !is_esc(&li, bs, bf) && !is_loaded(&li, bs, bf) {
-                        rm.as_mut_slice()[idx_k] = true;
-                        more = true;
+                }
+            }
+            if more { changed = true; }
+        }
+        let mut fwd_k = vec.Vec::<usize>.new();
+        let mut fwd_r = vec.Vec::<u32>.new();
+        let mut fwd_v = vec.Vec::<u32>.new();
+        let mut sp_k = vec.Vec::<usize>.new();
+        let mut sp_s = vec.Vec::<u32>.new();
+        let mut sp_mdi = vec.Vec::<u32>.new();
+        let mut sp_sty = vec.Vec::<u32>.new();
+        let li_sp = analyze_locs(&*m, f, sh.as_slice(), rm.as_slice());
+        if !was_trunc && !li_sp.truncated {
+            let g = cfg.of(&*m, f);
+            let mut is_fwd = col.filled(nv, false);
+            let mut is_tgt = col.filled(nv, false);
+            let mut k: usize = 0;
+            for b in 0..nb {
+                let blk = blo + b;
+                let il = m.blk_ins_lo.as_slice()[blk] as usize;
+                let inn = m.blk_ins_n.as_slice()[blk] as usize;
+                for i in il..il + inn {
+                    let idx_k = k;
+                    k = k + 1;
+                    if rm.as_slice()[idx_k] { continue; }
+                    if m.ins_op.as_slice()[i] != irt.IR_T_KW_LOAD || m.ins_opnd_n.as_slice()[i] != 1 { continue; }
+                    let r = m.ins_res.as_slice()[i];
+                    let rt = m.ins_ty.as_slice()[i];
+                    if r == NONE || rt == NONE || (r as usize) >= nv { continue; }
+                    let rtag = m.types.tag_of(rt);
+                    if rtag != types.TK_REF && rtag != types.TK_PTR { continue; }
+                    let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+                    if m.opnd_kind.as_slice()[ol] != model.O_VALUE { continue; }
+                    let (bs, bf) = base_loc(&*m, f, li_sp.def_ins.as_slice(), m.opnd_id.as_slice()[ol]);
+                    if bs == NONE || bf == FIELD_ANY { continue; }
+                    let (ok_f, vk, vid) = slot_store_val(&*m, &li_sp, &g, bs, bf, b, i);
+                    if ok_f && vk == model.O_VALUE && vid != r && (vid as usize) < nv && !is_fwd.as_slice()[vid as usize] && !is_tgt.as_slice()[r as usize] && val_ty(&*m, f, vid) == rt {
+                        is_fwd.as_mut_slice()[r as usize] = true;
+                        is_tgt.as_mut_slice()[vid as usize] = true;
+                        fwd_k.push(idx_k);
+                        fwd_r.push(r);
+                        fwd_v.push(vid);
+                    }
+                }
+            }
+            if fwd_k.len() == 0 {
+                let mut fs = vec.Vec::<u32>.new();
+                k = 0;
+                for b in blo..blo + nb {
+                    let il = m.blk_ins_lo.as_slice()[b] as usize;
+                    let inn = m.blk_ins_n.as_slice()[b] as usize;
+                    for i in il..il + inn {
+                        let idx_k = k;
+                        k = k + 1;
+                        if rm.as_slice()[idx_k] { continue; }
+                        let (ok, bs, mdi, s_ty) = can_split_whole_make(&*m, f, sh.as_slice(), &li_sp, i, &mut fs);
+                        if ok {
+                            sp_k.push(idx_k);
+                            sp_s.push(bs);
+                            sp_mdi.push(mdi);
+                            sp_sty.push(s_ty);
+                        }
                     }
                 }
             }
         }
-        if more { changed = true; }
+        if !changed && fwd_k.len() == 0 && sp_k.len() == 0 { break; }
+        any_changed = true;
+        let mut e = edits.Edit.new(&*m, f);
+        for idx_k in 0..rm.len() {
+            if rm.as_slice()[idx_k] { e.remove(idx_k); }
+        }
+        if fwd_k.len() > 0 {
+            for j in 0..fwd_k.len() {
+                e.replace(fwd_r.as_slice()[j], fwd_v.as_slice()[j]);
+                e.remove(fwd_k.as_slice()[j]);
+            }
+            outer = true;
+        } else if sp_k.len() > 0 {
+            let mut fs = vec.Vec::<u32>.new();
+            for j in 0..sp_k.len() {
+                let idx_k = sp_k.as_slice()[j];
+                let bs = sp_s.as_slice()[j];
+                let mdi = sp_mdi.as_slice()[j] as usize;
+                let s_ty = sp_sty.as_slice()[j];
+                let is_ptr = m.types.tag_of(s_ty) == types.TK_PTR;
+                let mk_ty = m.ins_ty.as_slice()[mdi];
+                let site = m.ins_site.as_slice()[e.row.as_slice()[idx_k] as usize];
+                let mol = m.ins_opnd_lo.as_slice()[mdi] as usize;
+                let _ = vtypes.record_fields(&*m, sh.as_slice(), mk_ty, &mut fs);
+                let at = e.before(idx_k);
+                e.remove(idx_k);
+                for fi in 0..fs.len() {
+                    if !is_loaded(&li_sp, bs, fi as% u32) && !is_esc(&li_sp, bs, fi as% u32) { continue; }
+                    let ft = fs.as_slice()[fi];
+                    let pt = if is_ptr then m.types.mk_ptr(true, ft) else m.types.mk_ref(true, ft);
+                    let cid = ensure_int_const(m, f, fi as u64);
+                    let v_addr = e.value(pt);
+                    let a_olo = col.ids(m.opnd_kind.len());
+                    let _ = edits.value_operand(m, bs);
+                    m.opnd_kind.push(model.O_CONST);
+                    m.opnd_id.push(cid);
+                    e.insert(at, irt.IR_T_ADDR_DOT_FIELD, NONE, pt, a_olo, 2, site, v_addr);
+                    let f_ok = m.opnd_kind.as_slice()[mol + fi];
+                    let f_oid = m.opnd_id.as_slice()[mol + fi];
+                    let s_olo = col.ids(m.opnd_kind.len());
+                    let _ = edits.value_operand(m, v_addr);
+                    m.opnd_kind.push(f_ok);
+                    m.opnd_id.push(f_oid);
+                    e.insert(at, irt.IR_T_KW_STORE, NONE, NONE, s_olo, 2, site, NONE);
+                }
+            }
+            if m.types.len() > sh.len() { *sh = vtypes.shape_rows(&*m); }
+            outer = true;
+        }
+        e.apply(m);
     }
-    if !changed { return false; }
-    let mut e = edits.Edit.new(&*m, f);
-    for idx_k in 0..rm.len() {
-        if rm.as_slice()[idx_k] { e.remove(idx_k); }
-    }
-    e.apply(m);
-    return true;
+    return any_changed;
 }
 
 pub fn drop_dead_stores(m: &mut model.Module) -> bool {
-    let sh = vtypes.shape_rows(&*m);
+    let mut sh = vtypes.shape_rows(&*m);
     let mut any = false;
     for f in 0..m.fns() {
-        if m.has_body(f) && drop_dead_stores_fn(m, sh.as_slice(), f) { any = true; }
+        if m.has_body(f) && drop_dead_stores_fn(m, &mut sh, f) { any = true; }
     }
     return any;
 }
@@ -1209,17 +1420,23 @@ pub fn compile_all(
         lim.unbounded = true;
 
         let mut round: usize = 0;
-        while round < 16 {
+        let mut hit_limit = false;
+        loop {
             let _ = clean.run(&mut km);
             let rc = canon.canon_remap(&mut km);
             if entry_f < rc.len() && rc.as_slice()[entry_f] != NONE { entry_f = rc.as_slice()[entry_f] as usize; }
-            if drop_dead_stores(&mut km) {
+            let dropped = drop_dead_stores(&mut km);
+            if dropped {
                 let _ = clean.run(&mut km);
                 let rd = canon.canon_remap(&mut km);
                 if entry_f < rd.len() && rd.as_slice()[entry_f] != NONE { entry_f = rd.as_slice()[entry_f] as usize; }
             }
-            devirtualize(&mut km);
+            let devirt = devirtualize_run(&mut km);
             if !has_calls_in(&km, entry_f) { break; }
+            if round >= MAX_INLINE_ROUNDS || km.ins_op.len() > MAX_KERNEL_INS {
+                hit_limit = true;
+                break;
+            }
             let mut fx = facts.build(&km);
             for g in 0..fx.callee.len() {
                 if fx.callee.as_slice()[g] == facts.V_INDIRECT {
@@ -1227,9 +1444,19 @@ pub fn compile_all(
                 }
             }
             let dec = decide.decide(&km, &fx, &lim);
-            expand.run(&mut km, &fx, &dec);
-            let rx = canon.canon_remap(&mut km);
-            if entry_f < rx.len() && rx.as_slice()[entry_f] != NONE { entry_f = rx.as_slice()[entry_f] as usize; }
+            let mut inlined = false;
+            for v in 0..dec.verdict.len() {
+                if dec.verdict.as_slice()[v] == facts.V_INLINE {
+                    inlined = true;
+                    break;
+                }
+            }
+            if !inlined && !devirt && !dropped { break; }
+            if inlined {
+                expand.run(&mut km, &fx, &dec);
+                let rx = canon.canon_remap(&mut km);
+                if entry_f < rx.len() && rx.as_slice()[entry_f] != NONE { entry_f = rx.as_slice()[entry_f] as usize; }
+            }
             round = round + 1;
         }
         let _ = clean.run(&mut km);
@@ -1246,7 +1473,12 @@ pub fn compile_all(
             let mut e = vec.Vec::<u8>.new();
             push_msg(&mut e, "kernel ");
             e.extend_from_slice(kname);
-            push_msg(&mut e, ": unresolved device call after inlining");
+            if hit_limit {
+                push_msg(&mut e, ": device inlining limit exceeded");
+                *refused = true;
+            } else {
+                push_msg(&mut e, ": unresolved device call after inlining");
+            }
             lo.kernel_only = false;
             return Result.Err(e);
         }
