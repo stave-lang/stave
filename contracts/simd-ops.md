@@ -109,11 +109,12 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
 
 - `TxN`, where T ∈ {i8..i64, u8..u64, f32, f64, f16, bf16} and N ∈ {2,4,…,64}. `isize`/`usize`
   are not lane types.
-  - A type exists on a target iff N·bits(T) ≤ the register width (v2/neon 128, v3 256, v4 512).
-    Otherwise it is E0702: there are no silent multi-register types. 128-bit types exist on every
-    tier, so they are the portable baseline.
-  - Features covering a width: 256 bits `avx2`; 512 bits the AVX-512 part of `v4`: `avx512f`,
-    `avx512bw`, `avx512vl`, `avx512dq`, `avx512cd` (`avx512f` alone does not).
+  - On CPU targets, `TxN` and `maskWxN` are legal up to 512 bits (128-bit baseline everywhere;
+    vectors wider than the register width are legalized by vector splitting, below). Above 512 bits
+    on CPU targets, or above 128 bits on `gpu-sm86`, is E0702.
+  - Native register widths: 128 bits (v2, NEON, SVE), 256 bits (`avx2` / v3), 512 bits (the
+    AVX-512 part of `v4`: `avx512f`, `avx512bw`, `avx512vl`, `avx512dq`, `avx512cd`; `avx512f`
+    alone does not). Explicit `needs(...)` signatures still check native width (E0703).
   - f16/bf16 lanes support load/store/convert everywhere (`f16c` on x86 for conversions). For
     arithmetic they are **U** unless `avx512fp16`/`fp16` (f16) or `avx512bf16`/`bf16` (bf16 dot
     products only).
@@ -129,9 +130,12 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
 - Every lane count is a literal: there are no vector-length-agnostic (sizeless) types. `sve` and
   `sve2` select SVE instructions for these fixed-width types (128 bits at most, the vector length
   every SVE CPU has).
-- **ABI rule:** a vector type in a signature (fn, fn type, closure) requires `needs` covering
-  its width, the target baseline counting (E0703). Every function and `dispatch` arm of one signature has one ABI. `extern "C"`
-  signatures may not contain vectors (E0804).
+- **ABI rule:** a vector type in a signature with explicit `needs(...)` (fn, fn type, closure)
+  requires features covering its native width, the target baseline counting (E0703). For all CPU
+  functions, any vector or mask wider than the module baseline register width crosses function
+  boundaries and resides in memory aggregates as `[BasePart; K_base]` so functions with and without
+  `needs(...)` (including `dispatch` arms) share one ABI. `extern "C"` signatures may not contain
+  vectors (E0804).
 
 ## Semantics
 
@@ -360,6 +364,47 @@ gate). The other lane casts (`as|` and `as?` between ints, int casts across two 
 between floats) have a class per (source, target) pair: their table entry is the contract
 (`stave lowering --op vec.cast.sat`). Class N is a recipe of at most 2 instructions, M one of
 more; `tools/gen-tables` rejects a table cell whose class disagrees with its recipe.
+
+## Vector splitting (CPU targets, up to 512 bits)
+
+Vectors and masks wider than a function's native register width (16 bytes on v2/NEON/SVE, 32 on v3
+or `needs(avx2)`, 64 on v4 or `needs(v4)`) are lowered before instruction selection as `K`
+register-sized parts (`u8x32` on v2/NEON = `2 x u8x16`; `u8x64` on v2/NEON = `4 x u8x16`, on v3 =
+`2 x u8x32`). Types above 512 bits on CPU targets, and above 128 bits on `gpu-sm86`, remain E0702.
+`strict { }` treats every op whose operand or result exceeds the function's native register width
+as class **M** (E0701); outside `strict { }`, split ops do not trigger E0700 unless the part op
+itself is class **U**. Generic instances holding vectors up to 512 bits inherit no feature
+requirement (E0704 applies only to explicit `needs(...)`).
+
+**ABI and aggregates.** Every function signature, call boundary, and aggregate containing a vector
+or mask wider than the module baseline width rewrites that type to `[BasePart; K_base]` with
+explicit byte padding where needed to preserve field offsets and total size. Functions with wider
+`needs(...)` unpack entry parameters to `K_fn` wider parts and repack at call, return, and memory
+boundaries.
+
+**Cost.** Code size and register pressure scale with `K` (2 for 256-bit on 128-bit targets or
+512-bit on v3; 4 for 512-bit on 128-bit targets). Spills are correspondingly wider, and functions
+with `needs(avx2)` / `needs(v4)` called from baseline code pay pack/unpack moves at the boundary.
+
+| Operation group | Composite lowering and cost (relative to one part) |
+|---|---|
+| Lane-wise arithmetic, bitwise, shift, compare, select, `splat`, `andnot`, `fma`, `min`/`max` | `K` independent part ops; `O(K)` instructions and registers, no cross-part traffic |
+| `load` / `store` / `load_aligned` / `store_aligned` / `store_stream` | Single overflow-safe range (and alignment) check, then `K` part ops (`O(K)`) |
+| `load_masked` / `store_masked` | Inactive parts skipped; `store_masked` validates all active parts before any store (`O(K)` + active checks) |
+| `gather` / `scatter` | Per-part gather/scatter; `scatter` checks all lane bounds before sequential writes (`O(K)` or `O(N)` scalar) |
+| `reduce_*` (`add`, `add_wrap`, `min`, `max`, `and`, `or`) | Binary tree combining parts into one part, then one part reduction (`K - 1` part ops + 1 reduce) |
+| `reduce_add_ordered` | Sequential accumulator threaded through parts `0..K-1` (`K` ordered part reductions) |
+| `scan_add_wrap` | Part scan plus splatted running sum from previous part (`O(K)` ops) |
+| `scan_add` (float) | Strictly sequential lane order across parts (`O(K)` scans plus boundary carries) |
+| `mask.to_bits` | Shift-and-OR of `K` part bitmasks into the smallest uint (`O(K)` ops) |
+| `mask.first_n` / `mask.rewiden` | Per-part offset `first_n` with clamping; `to_vec` + split/join + `ne 0` for `rewiden` (`O(K)` ops) |
+| `vec.extract::<lane>` | Compile-time selection of part `lane / pn`, then constant extract `lane % pn` (`O(1)`) |
+| `vec.split` / `vec.join` / `vec.widen_*` / `vec.narrow_*` | Zero-copy part regrouping where widths align; per-part widen/narrow otherwise (`O(K)`) |
+| `vec.permute` | When source and target part lane counts match: per-part permute + mask + `select` over matching sources (up to `O(K^2)` in the worst case); otherwise stack-slot copy (`O(N)`) |
+| `vec.lookup` | Wrapping offset subtraction `idx -% p * pn` + part lookup + OR across all `K` source parts (`O(K^2)` lookups; wide indices narrowed via saturating cast) |
+| `vec.lookup16` | `K` independent 16-byte-block lookups (`O(K)`) |
+| `vec.compress` / `vec.expand` | Branchless write/read via `[Elem; N + 1]` stack slot (`O(N)` scalar work) |
+| `vec.checked_*` / `vec.cast.try` | Per-part op combined into a single `Option` (`O(K)` checks; `None` if any part fails) |
 
 ## WebAssembly (`wasm32+simd128`) lowering
 

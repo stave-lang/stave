@@ -6,28 +6,28 @@
 import std.mem;
 import std.vec;
 
-fn dropped(a: vec.Vec<Option<f32x8>>) -> usize { //~ ERROR E0702
+fn dropped(a: vec.Vec<Option<f32x32>>) -> usize { //~ ERROR E0702
     return a.len();
 }
 
-fn forgotten(a: vec.Vec<Option<f32x8>>) -> usize { //~ ERROR E0702
+fn forgotten(a: vec.Vec<Option<f32x32>>) -> usize { //~ ERROR E0702
     let n = a.len();
     mem.forget(a);
     return n;
 }
 
-fn moved_out(a: vec.Vec<Option<f32x8>>) //~ ERROR E0702
-    -> vec.Vec<Option<f32x8>> { //~ ERROR E0702
+fn moved_out(a: vec.Vec<Option<f32x32>>) //~ ERROR E0702
+    -> vec.Vec<Option<f32x32>> { //~ ERROR E0702
     return a;
 }
 
-fn passed_on(a: Result<u32, vec.Vec<Option<f32x8>>>) //~ ERROR E0702
-    -> Result<u32, vec.Vec<Option<f32x8>>> { //~ ERROR E0702
+fn passed_on(a: Result<u32, vec.Vec<Option<f32x32>>>) //~ ERROR E0702
+    -> Result<u32, vec.Vec<Option<f32x32>>> { //~ ERROR E0702
     let x = a?;
     return Result.Ok(x + 1);
 }
 
-fn cleared(a: &mut vec.Vec<Option<f32x8>>) { //~ ERROR E0702
+fn cleared(a: &mut vec.Vec<Option<f32x32>>) { //~ ERROR E0702
     a.clear();
 }
 
