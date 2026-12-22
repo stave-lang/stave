@@ -758,8 +758,8 @@ fn emit_shift(g: &mut cg.Cg, op: u16, i: u32) -> Result<(), cg.Fault> {
     let amount = g.arg(args, 1u32)?;
     let site = g.site(i);
     let (a, _) = use_v(g, a_op)?;
-    let is_wrap = op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP;
-    let is_shr = op == tk.IR_T_VEC_DOT_SHR;
+    let is_wrap = op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP || op == tk.IR_T_VEC_DOT_SHR_DOT_WRAP;
+    let is_shr = op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_SHR_DOT_WRAP;
     match g.int_const(amount) {
         Option.Some(ic) => {
             let rd = g.dst_vec(v)?;
@@ -790,6 +790,7 @@ fn emit_shift(g: &mut cg.Cg, op: u16, i: u32) -> Result<(), cg.Fault> {
         if is_wrap {
             splat_imm(g, count, arr, bits - 1u64)?;
             cg.ck(g.a.vlogic(enc.VLogic.And, enc.Arr.B16, count, count, n))?;
+            if is_shr { cg.ck(g.a.vint_un(enc.VIntUn.Neg, arr, count, count))?; }
         } else {
             let l = g.trap(cg.PK_OVERFLOW, site);
             let any = g.tmp_g()?;
@@ -807,6 +808,7 @@ fn emit_shift(g: &mut cg.Cg, op: u16, i: u32) -> Result<(), cg.Fault> {
         let rn = g.use_g(amount)?;
         if is_wrap {
             cg.ck(g.a.logic_imm(inst.Logic.And, cg.X, cg.s15(), rn, bits - 1u64))?;
+            if is_shr { cg.ck(g.a.neg(cg.X, cg.s15(), cg.s15()))?; }
         } else {
             let l = g.trap(cg.PK_OVERFLOW, site);
             cg.ck(g.a.cmp_imm(cg.X, rn, bits))?;
@@ -1827,7 +1829,7 @@ pub fn emit_op(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
         return emit_checked(g, op, i);
     }
     if op == tk.IR_T_VEC_DOT_DIV_LANES || op == tk.IR_T_VEC_DOT_DIV_CONST { return emit_div(g, op, i); }
-    if op == tk.IR_T_VEC_DOT_SHL || op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP {
+    if op == tk.IR_T_VEC_DOT_SHL || op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP || op == tk.IR_T_VEC_DOT_SHR_DOT_WRAP {
         return emit_shift(g, op, i);
     }
     if op == tk.IR_T_VEC_DOT_ROTL || op == tk.IR_T_VEC_DOT_ROTR || op == tk.IR_T_VEC_DOT_BSWAP || op == tk.IR_T_VEC_DOT_REVERSE_BITS {

@@ -958,7 +958,7 @@ impl cg.Cg {
     // `cg.xs0()`.
     fn vshift_by(&mut self, op: u16, sh: simd.Sh, signed: bool, a: asm.Xmm, c: asm.Xmm) -> Result<(), cg.Fault> {
         let wide = sh.wide();
-        let right = op == tk.IR_T_VEC_DOT_SHR;
+        let right = op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_SHR_DOT_WRAP;
         let arith = right && signed;
         let tz = sh.w.ctz() as usize;
         let k = if tz > 0 then tz - 1 else 0usize;
@@ -1007,7 +1007,7 @@ impl cg.Cg {
     fn vshift_imm(&mut self, op: u16, sh: simd.Sh, signed: bool, a: asm.Xmm, n: u8) -> Result<(), cg.Fault> {
         if n == 0 { return Result.Ok(()); }
         let wide = sh.wide();
-        let right = op == tk.IR_T_VEC_DOT_SHR;
+        let right = op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_SHR_DOT_WRAP;
         let arith = right && signed;
         if sh.w == 1 {
             let m = self.alloc_x()?;
@@ -1043,13 +1043,13 @@ impl cg.Cg {
         return self.vsh(V_SHLI[k], wide, a, n);
     }
 
-    // `vec.shl shr shl.wrap`.
     pub fn v_shift(&mut self, op: u16, a: cg.Opnd, amt: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
         let sh = self.vshape(rt)?;
         let t = self.vint(sh)?;
         let wide = sh.wide();
         let bits = sh.bits() as i64;
-        let trap = op != tk.IR_T_VEC_DOT_SHL_DOT_WRAP;
+        let trap = op != tk.IR_T_VEC_DOT_SHL_DOT_WRAP && op != tk.IR_T_VEC_DOT_SHR_DOT_WRAP;
+        let right = op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_SHR_DOT_WRAP;
         if self.oty(amt) != rt {
             // one amount for every lane
             let x = self.vget(a, sh.size)?;
@@ -1092,15 +1092,15 @@ impl cg.Cg {
                 self.vb(vex_ops.VBin.Pand, wide, s, cg.xs0())?;
             }
             let q = sh.w == 8;
-            if op == tk.IR_T_VEC_DOT_SHR && t.signed && q {
+            if right && t.signed && q {
                 self.vzero(cg.xs0())?;
                 self.vb(vex_ops.VBin.Pcmpgtq, wide, cg.xs0(), x)?;
                 self.vb(vex_ops.VBin.Pxor, wide, x, cg.xs0())?;
                 self.vb3(vex_ops.VBin.Psrlvq, wide, x, x, s)?;
                 self.vb(vex_ops.VBin.Pxor, wide, x, cg.xs0())?;
-            } else if op == tk.IR_T_VEC_DOT_SHR && t.signed {
+            } else if right && t.signed {
                 self.vb3(vex_ops.VBin.Psravd, wide, x, x, s)?;
-            } else if op == tk.IR_T_VEC_DOT_SHR {
+            } else if right {
                 self.vb3(if q then vex_ops.VBin.Psrlvq else vex_ops.VBin.Psrlvd, wide, x, x, s)?;
             } else {
                 self.vb3(if q then vex_ops.VBin.Psllvq else vex_ops.VBin.Psllvd, wide, x, x, s)?;
@@ -1114,7 +1114,7 @@ impl cg.Cg {
         let r = self.alloc_g()?;
         let d = self.def_mem(rv)?;
         let wb = sh.w as% u8;
-        let sop = if op == tk.IR_T_VEC_DOT_SHR then (if t.signed then inst.ShiftOp.Sar else inst.ShiftOp.Shr) else inst.ShiftOp.Shl;
+        let sop = if right then (if t.signed then inst.ShiftOp.Sar else inst.ShiftOp.Shr) else inst.ShiftOp.Shl;
         for k in 0..sh.n {
             // the amount's raw bits: a negative amount is far above the width
             self.sized_load(asm.RCX, simd.lane(mb, k, sh.w)?, wb, false)?;

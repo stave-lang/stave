@@ -27,7 +27,7 @@ fn is_pure(op: u16, float: bool, fixed: bool) -> bool {
     if is_arith(op) || vtypes.is_float_math(op) { return float; }
     if op == tk.IR_T_KW_GET || op == tk.IR_T_KW_SET { return fixed; }
     if is_wrap_sat(op) || vtypes.is_compare(op) || opfam.is_cast(op) { return true; }
-    if op == tk.IR_T_SHL_DOT_WRAP || op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR || op == tk.IR_T_KW_NOT { return true; }
+    if op == tk.IR_T_SHL_DOT_WRAP || op == tk.IR_T_SHR_DOT_WRAP || op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR || op == tk.IR_T_KW_NOT { return true; }
     if op == tk.IR_T_KW_POPCOUNT || op == tk.IR_T_KW_CLZ || op == tk.IR_T_KW_CTZ || op == tk.IR_T_MUL_DOT_WIDE || op == tk.IR_T_KW_SELECT { return true; }
     if op == tk.IR_T_KW_CLMUL || op == tk.IR_T_KW_CLMUL_HI { return true; }
     if op == tk.IR_T_KW_ROTL || op == tk.IR_T_KW_ROTR || op == tk.IR_T_KW_BSWAP || op == tk.IR_T_KW_REVERSE_BITS { return true; }
@@ -106,7 +106,7 @@ impl cg.Cg {
         }
         if is_arith(op) || is_wrap_sat(op) || op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR { return self.inst_arith(i, op, a); }
         if vtypes.is_float_math(op) { return self.inst_float_math(i, op, a); }
-        if op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR || op == tk.IR_T_SHL_DOT_WRAP {
+        if op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR || op == tk.IR_T_SHL_DOT_WRAP || op == tk.IR_T_SHR_DOT_WRAP {
             let rt = self.need_ty(i)?;
             match self.sk(rt) {
                 Option.Some(k) => {
@@ -328,7 +328,7 @@ impl cg.Cg {
         if op == tk.IR_T_VEC_DOT_ABS_WRAP || op == tk.IR_T_VEC_DOT_POPCOUNT || op == tk.IR_T_VEC_DOT_CLZ || op == tk.IR_T_VEC_DOT_NOT || op == tk.IR_T_MASK_DOT_NOT {
             return self.v_int_un(op, self.arg(a, 0)?, rt, rv);
         }
-        if op == tk.IR_T_VEC_DOT_SHL || op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP { return self.v_shift(op, self.arg(a, 0)?, self.arg(a, 1)?, rt, rv); }
+        if op == tk.IR_T_VEC_DOT_SHL || op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP || op == tk.IR_T_VEC_DOT_SHR_DOT_WRAP { return self.v_shift(op, self.arg(a, 0)?, self.arg(a, 1)?, rt, rv); }
         if op == tk.IR_T_VEC_DOT_BSWAP || op == tk.IR_T_VEC_DOT_REVERSE_BITS { return self.v_reorder(op, self.arg(a, 0)?, rt, rv); }
         if op == tk.IR_T_VEC_DOT_ROTL || op == tk.IR_T_VEC_DOT_ROTR { return self.v_bits_lanes(op, self.arg(a, 0)?, self.arg(a, 1)?, rt, rv); }
         if op == tk.IR_T_VEC_DOT_SCAN_ADD || op == tk.IR_T_VEC_DOT_SCAN_ADD_WRAP { return self.v_scan(self.arg(a, 0)?, rt, rv); }

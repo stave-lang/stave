@@ -1579,18 +1579,18 @@ impl cg.Cg {
         return self.bind_g(v, r);
     }
 
-    // `shl shr shl.wrap`.
     pub fn shift(&mut self, op: u16, t: arith.IntTy, a: cg.Opnd, n: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
-        if op != tk.IR_T_KW_SHL && op != tk.IR_T_KW_SHR && op != tk.IR_T_SHL_DOT_WRAP {
+        if op != tk.IR_T_KW_SHL && op != tk.IR_T_KW_SHR && op != tk.IR_T_SHL_DOT_WRAP && op != tk.IR_T_SHR_DOT_WRAP {
             return Result.Err(cg.bad("not a shift op"));
         }
         let bits = t.bits as u64;
-        let is_shl = op != tk.IR_T_KW_SHR;
+        let is_shl = op == tk.IR_T_KW_SHL || op == tk.IR_T_SHL_DOT_WRAP;
+        let is_wrap = op == tk.IR_T_SHL_DOT_WRAP || op == tk.IR_T_SHR_DOT_WRAP;
         let sop = if is_shl then inst.ShiftOp.Shl else if t.signed then inst.ShiftOp.Sar else inst.ShiftOp.Shr;
         match self.int_const(n) {
             Option.Some(c) => {
                 let mut k: u8 = 0;
-                if op == tk.IR_T_SHL_DOT_WRAP {
+                if is_wrap {
                     k = (c.lo & (bits - 1)) as% u8;
                 } else if c.hi != 0 || c.lo >= bits {
                     self.trap_now(cg.PK_OVERFLOW)?;
@@ -1610,7 +1610,7 @@ impl cg.Cg {
         }
         self.reserve_g(asm.RCX)?;
         self.copy_to_g(n, asm.RCX)?;
-        if op == tk.IR_T_SHL_DOT_WRAP {
+        if is_wrap {
             cg.ck(self.a.alu_ri(inst.AluOp.And, asm.Size.D, asm.RCX, (bits - 1) as% i64))?;
         } else if !self.masked_below(n, bits)? {
             cg.ck(self.a.alu_ri(inst.AluOp.Cmp, asm.Size.Q, asm.RCX, bits as% i64))?;
