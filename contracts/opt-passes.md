@@ -332,7 +332,7 @@ type, `bool`, or `char`; `bits` is R's width, 64 for `int s|u size` on every cur
   `add.sat sub.sat mul.sat`: the exact result clamped to R's range.
 - `shl shr`: undefined when `y < 0` or `y >= bits`; `shl` is `x * 2^y` reduced modulo 2^bits into
   R's range; `shr` is `floor(x / 2^y)`.
-  `shl.wrap`: `shl` by `y mod bits` (the amount's two's-complement bits masked by `bits - 1`).
+  `shl.wrap` / `shr.wrap`: `shl` / `shr` by `y mod bits` (the amount's two's-complement bits masked by `bits - 1`).
 - `and or xor not`: on `bool` the logical operation; on ints the bitwise operation on the
   two's-complement `bits`-wide representations, read back in R.
 - `popcount clz ctz`: the count over the `bits`-wide representation of `x` (`clz` and `ctz` of 0
@@ -379,7 +379,7 @@ its op and the pair, and every use of its result reads `x` (column *x*) or `k` (
 |---|---|---|
 | `add add.wrap add.sat xor` | `x 0`, `0 x` | |
 | `or` | `x 0`, `0 x` | `x ones`, `ones x` |
-| `sub sub.wrap sub.sat shl shr shl.wrap rotl rotr` | `x 0` | |
+| `sub sub.wrap sub.sat shl shr shl.wrap shr.wrap rotl rotr` | `x 0` | |
 | `mul mul.wrap mul.sat` | `x 1`, `1 x` | `x 0`, `0 x` |
 | `div` | `x 1` | |
 | `and` | `x ones`, `ones x` | `x 0`, `0 x` |
@@ -533,7 +533,7 @@ type table when the module lacks them. [N: pointwise.]
 grouped by `(n, t, k)`.
 
 **B4. Repeated values.** A *candidate* is an instruction whose op is one of `add sub mul neg
-add.wrap sub.wrap mul.wrap shl.wrap add.sat sub.sat mul.sat shl shr and or xor eq ne lt le gt
+add.wrap sub.wrap mul.wrap shl.wrap shr.wrap add.sat sub.sat mul.sat shl shr and or xor eq ne lt le gt
 ge`, whose result type is an int type or `bool`, and which has at most two operands. Its *key* is
 `(op, result type, operands)`, an int constant compared by value, a value by identity (as in
 B4's input), any other operand as the same operand (section 0). The walk visits the dominator

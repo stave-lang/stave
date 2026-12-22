@@ -251,7 +251,7 @@ Each limit is decided in one place; every reader of a size takes a size past `u6
 ## §2 Operator traits
 
 The operator traits of `std.core` are `Add WrapAdd SatAdd Sub WrapSub SatSub Mul WrapMul SatMul
-Div Rem Shl WrapShl Shr BitAnd BitOr BitXor Neg Not`; a compound assignment (`a += b`) uses the
+Div Rem Shl WrapShl Shr WrapShr BitAnd BitOr BitXor Neg Not`; a compound assignment (`a += b`) uses the
 trait of its operator, and the comparisons, `!`, `&&`, and `||` are no traits. Every method is
 `fn op(self, rhs: Self) -> Self` (unary `fn op(self) -> Self`; E0905 keeps an impl to it), so
 every operand and the result have the impl's self type. That type must be Copy in every instance

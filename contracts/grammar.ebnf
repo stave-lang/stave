@@ -103,8 +103,8 @@ Keywords     = "fn" "let" "mut" "const" "struct" "enum" "trait" "impl" "for" "in
 
 (* Operator tokens (maximal munch, then D3 splitting):
    +  -  *  /  %       trapping on scalar ints, IEEE on floats, E0604 on int vectors
-   +% -% *% <<%        wrapping           +| -| *|      saturating
-   << >>               trap if the shift amount >= bit width; <<% masks the amount
+   +% -% *% <<% >>%    wrapping           +| -| *|      saturating
+   << >>               trap if the shift amount >= bit width; <<% >>% mask the amount
    as as% as| as? as~  lossless / wrapping / saturating / checked->Option / round-nearest
    .. ..=              ranges    .{  struct literal/pattern opener (one token, no space)    && || !  & | ^ ~  == != < <= > >=  ? -> => = op=  *)
 
@@ -218,7 +218,7 @@ StmtArm      = ArmPattern ("if" Expr)? "=>" Block ;
 ArmPattern   = Pattern ("|" Pattern)* ;               (* or-patterns, match arms only (not let/for): every alternative
                                                          binds the same names with the same types and modes (E0302) *)
 AssignOp     = "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "+%=" | "-%=" | "*%=" | "+|=" | "-|=" | "*|="
-             | "&=" | "|=" | "^=" | "<<=" | ">>=" | "<<%=" ;
+             | "&=" | "|=" | "^=" | "<<=" | ">>=" | "<<%=" | ">>%=" ;
 
 (* Element loop and SIMD chunk loop. A chunk loop (the binding type is a vector) needs a
    TailClause, unless the iterable is an array whose length is a multiple of the lane count.
@@ -248,7 +248,7 @@ CmpOp        = "==" | "!=" | "<" | "<=" | ">" | ">=" ;
 BitOr        = BitXor ("|" BitXor)* ;
 BitXor       = BitAnd ("^" BitAnd)* ;
 BitAnd       = Shift ("&" Shift)* ;
-Shift        = Add (("<<" | ">>" | "<<%") Add)* ;
+Shift        = Add (("<<" | ">>" | "<<%" | ">>%") Add)* ;
 Add          = Mul (("+" | "-" | "+%" | "-%" | "+|" | "-|") Mul)* ;
 Mul          = Cast (("*" | "/" | "%" | "*%" | "*|") Cast)* ;
 Cast         = Unary (("as" | "as%" | "as|" | "as?" | "as~") Type)* ;   (* D2 *)

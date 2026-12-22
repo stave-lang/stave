@@ -400,7 +400,7 @@ instructions; the trap kind is the matching panic kind (`Overflow`, `Bounds`, `D
 | `add sub mul` † | `a b` | int: trap `Overflow`; float: IEEE |
 | `div rem` † | `a b` | int: `b == 0` traps `DivByZero`; `MIN / -1` and `MIN % -1` trap `Overflow`; float: IEEE, `rem` truncated (fmod) |
 | `neg` † | `a` | signed int: `-MIN` traps `Overflow`; float: sign flip |
-| `add.wrap sub.wrap mul.wrap shl.wrap` | `a b` | `+% -% *% <<%` (`shl.wrap` masks the amount by bits-1) |
+| `add.wrap sub.wrap mul.wrap shl.wrap shr.wrap` | `a b` | `+% -% *% <<% >>%` (`shl.wrap` / `shr.wrap` mask the amount by bits-1; `shr.wrap` arithmetic iff signed) |
 | `add.sat sub.sat mul.sat` | `a b` | `+\| -\| *\|` |
 | `checked_add checked_sub checked_mul` | `a b` | ints: the `Option<T>` instance of the operand type T (`T.checked_add` ..): `Some` of the exact result when T holds it, else `None`; never traps |
 | `shl shr` † | `a amount` | amount ≥ bits traps `Overflow`; `shr` arithmetic iff signed. The front end gives the amount the left operand's type |
@@ -447,7 +447,7 @@ ops take the lane semantics of the scalar op; V = the vector result type, M = `m
 | `vec.div_lanes` † `vec.div_const` † | `a b` / `a K` | int division per lane (traps as scalar `div`); `K` a constant of the lane type |
 | `vec.and or xor andnot not abs_wrap popcount clz` | lanes | int lanes (`abs_wrap`: signed); `andnot` = `a & ~b` |
 | `vec.rotl rotr`, `vec.bswap reverse_bits` | `a amount`, `a` | int lanes, as the scalar ops; `amount` is V (each lane's count is its own lane) |
-| `vec.shl shr` † `vec.shl.wrap` | `a amount` | amount: V or an int; as scalar shifts |
+| `vec.shl shr` † `vec.shl.wrap vec.shr.wrap` | `a amount` | amount: V or an int; as scalar shifts |
 | `vec.eq ne lt le gt ge` | `a b` | result M |
 | `vec.reduce_add reduce_add_wrap reduce_min reduce_max reduce_and reduce_or` | `v` | lane type; tree: lane i with lane i+N/2 until one lane remains (`reduce_add`: float lanes; `reduce_add_wrap`: int lanes, wrapping) |
 | `vec.reduce_add_ordered` / `vec.scan_add scan_add_wrap` | `v init` / `v` | sequential from lane 0; `reduce_add_ordered` and `scan_add`: float lanes; `scan_add_wrap`: int lanes, wrapping |
