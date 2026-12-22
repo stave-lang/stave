@@ -1193,7 +1193,7 @@ impl Cx {
             self.push_frame_step(PF_OPND, ol as% u32, ty);
             return;
         }
-        if op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR || op == tk.IR_T_SHL_DOT_WRAP {
+        if op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR || op == tk.IR_T_SHL_DOT_WRAP || op == tk.IR_T_SHR_DOT_WRAP {
             let at = self.oty(ol + 1);
             let c = vtypes.classify(self.m, ty);
             let bits = c.bits;
@@ -1567,7 +1567,7 @@ fn emit_inline_finish(cx: &mut Cx, i: usize, aux: u32) {
         emit_bitcount_finish(cx, op, ty);
         return;
     }
-    if op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR || op == tk.IR_T_SHL_DOT_WRAP {
+    if op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR || op == tk.IR_T_SHL_DOT_WRAP || op == tk.IR_T_SHR_DOT_WRAP {
         emit_shift_inline_finish(cx, op, ty, ol, aux != 0);
         return;
     }
@@ -1712,7 +1712,7 @@ fn select_body(cx: &mut Cx, i: usize) {
         emit_float_math(cx, op, ty, res, ol);
         return;
     }
-    if op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR || op == tk.IR_T_SHL_DOT_WRAP {
+    if op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR || op == tk.IR_T_SHL_DOT_WRAP || op == tk.IR_T_SHR_DOT_WRAP {
         emit_shift(cx, op, ty, res, ol);
         return;
     }
@@ -2637,7 +2637,7 @@ fn emit_shift_inline_finish(cx: &mut Cx, op: u16, ty: u32, ol: usize, push_const
     let is64 = bits == 64;
     if push_const {
         let (_, _, alo) = cx.int_const(ol + 1);
-        let k = if op == tk.IR_T_SHL_DOT_WRAP then (alo & ((bits as u64) - 1)) else alo;
+        let k = if op == tk.IR_T_SHL_DOT_WRAP || op == tk.IR_T_SHR_DOT_WRAP then (alo & ((bits as u64) - 1)) else alo;
         if is64 { cx.i64_const(k as% i64); } else { cx.i32_const(k as% i32); }
     }
     if op == tk.IR_T_KW_SHL || op == tk.IR_T_SHL_DOT_WRAP {
@@ -2661,7 +2661,8 @@ fn emit_shift(cx: &mut Cx, op: u16, ty: u32, res: u32, ol: usize) {
     let at = cx.oty(ol + 1);
     let amt_is64 = at != NONE && cx.repr(at).kind == abi.RK_I64;
 
-    if op == tk.IR_T_SHL_DOT_WRAP {
+    if op == tk.IR_T_SHL_DOT_WRAP || op == tk.IR_T_SHR_DOT_WRAP {
+        let is_shl = op == tk.IR_T_SHL_DOT_WRAP;
         cx.push_scalar(ol, ty);
         if at == NONE {
             let (_, _, lo) = cx.int_const(ol + 1);
@@ -2682,8 +2683,14 @@ fn emit_shift(cx: &mut Cx, op: u16, ty: u32, res: u32, ol: usize) {
                 cx.op(OP_I32_AND);
             }
         }
-        cx.op(if is64 then OP_I64_SHL else OP_I32_SHL);
-        if !is64 { cx.norm_i32(bits, c.signed); }
+        if is_shl {
+            cx.op(if is64 then OP_I64_SHL else OP_I32_SHL);
+            if !is64 { cx.norm_i32(bits, c.signed); }
+        } else if is64 {
+            cx.op(if c.signed then OP_I64_SHR_S else OP_I64_SHR_U);
+        } else {
+            cx.op(if c.signed then OP_I32_SHR_S else OP_I32_SHR_U);
+        }
         cx.store_result(res);
         return;
     }

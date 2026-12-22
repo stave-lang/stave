@@ -1002,21 +1002,18 @@ impl cg.Cg {
 
     // ---- shifts ----
 
-    // 8-bit lanes shifted by a vector of amounts: the even and the odd bytes each shifted in
-    // their word (`vpsllvw` / `vpsrlvw` / `vpsravw`), then merged. Amounts of 8 or more trap
-    // (`vec.shl`, `vec.shr`) or are masked (`vec.shl.wrap`).
     pub fn k_shift_bytes(&mut self, op: u16, a: cg.Opnd, amt: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
         let sh = self.vshape(rt)?;
         let t = self.vint(sh)?;
         let sz = sh.size;
-        let right = op == tk.IR_T_VEC_DOT_SHR;
+        let right = op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_SHR_DOT_WRAP;
         let s_rd = self.vread(amt, sz)?;
         let x = self.vget(a, sz)?;
         let e = self.alloc_x()?;
         let o = self.alloc_x()?;
         let c = self.alloc_x()?;
         let mut s = s_rd;
-        if op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP {
+        if op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP || op == tk.IR_T_VEC_DOT_SHR_DOT_WRAP {
             let seven = self.ksplat_mem(sz, 1, 7);
             self.kb(evex.EOp.Pandq, sz, cg.xs1(), s_rd, evex.ERm.M(seven))?;
             s = cg.xs1();

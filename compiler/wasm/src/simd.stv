@@ -337,7 +337,7 @@ fn is_native_v128_no_scratch(m: &model.Module, l: &layout.Layouts, i: usize, vlo
         if shalf || dhalf { return false; }
         return slc.k == dlc.k;
     }
-    if op == tk.IR_T_VEC_DOT_SHL || op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP {
+    if op == tk.IR_T_VEC_DOT_SHL || op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP || op == tk.IR_T_VEC_DOT_SHR_DOT_WRAP {
         let is_val = m.opnd_kind.as_slice()[ol + 1] == model.O_VALUE;
         let at = if is_val then m.val_ty.as_slice()[vlo + (m.opnd_id.as_slice()[ol + 1] as usize)] else NONE;
         return at != ty;
@@ -1315,7 +1315,7 @@ fn select_vec_body(cx: &mut isel.Cx, i: usize) {
         emit_vec_unary(cx, op, ty, res, ol);
         return;
     }
-    if op == tk.IR_T_VEC_DOT_SHL || op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP {
+    if op == tk.IR_T_VEC_DOT_SHL || op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP || op == tk.IR_T_VEC_DOT_SHR_DOT_WRAP {
         emit_vec_shift(cx, op, ty, res, ol);
         return;
     }
@@ -3406,8 +3406,8 @@ fn emit_vec_bits(cx: &mut isel.Cx, op: u16, ty: u32, res: u32, ol: usize) {
 fn emit_vec_shift(cx: &mut isel.Cx, op: u16, ty: u32, res: u32, ol: usize) {
     let (ok, sh) = shape_of(cx, ty);
     if !ok { return; }
-    let is_wrap = op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP;
-    let is_shl = op == tk.IR_T_VEC_DOT_SHL || is_wrap;
+    let is_wrap = op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP || op == tk.IR_T_VEC_DOT_SHR_DOT_WRAP;
+    let is_shl = op == tk.IR_T_VEC_DOT_SHL || op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP;
     let at = cx.oty(ol + 1);
     let per_lane = at == ty;
 
