@@ -1031,10 +1031,10 @@ test fn mem_and_masks_and_casts() {
     debug.assert(r_tbf.ok, "f64->bf16 vec.cast.try ok");
     let mut r_7f80 = asm.Asm.new();
     let _ = r_7f80.mov_imm(cg.X, asm.Reg.xn(0u8), 0x7f80u64);
-    let mut r_vs = asm.Asm.new();
-    let _ = r_vs.cset(cg.W, asm.Reg.xn(0u8), asm.Cond.Vs);
+    let mut r_fccmp = asm.Asm.new();
+    let _ = r_fccmp.fccmp(asm.Fp.D, asm.VReg.vn(0u8), asm.VReg.vn(0u8), 4u32, asm.Cond.Vc);
     debug.assert(has_op(r_tbf.words.as_slice(), r_7f80, 0xffff_ffe0u32), "f64->bf16 vec.cast.try encodes +-Inf 0x7f80");
-    debug.assert(has_op(r_tbf.words.as_slice(), r_vs, 0xffff_ffe0u32), "f64->bf16 vec.cast.try accepts NaN (VS)");
+    debug.assert(has_op(r_tbf.words.as_slice(), r_fccmp, 0xffe0_fc1fu32), "f64->bf16 vec.cast.try accepts NaN (fccmp vc #4)");
     debug.assert(has_zero64_store(r_tbf.words.as_slice()), "f64->bf16 vec.cast.try zeros Option stack home");
 
     // Verify vec.checked_add zeros the full Option<Vec> stack home.

@@ -1,4 +1,3 @@
-import abi;
 import analysis;
 import asm;
 import cg;
@@ -36,7 +35,14 @@ fn parse_raw_ir(lines: &[&str]) -> read.Loaded {
 }
 
 fn compile_fn(m: &model.Module, f: u32, release: bool) -> (asm.FuncCode, analysis.Analysis) {
-    let cx = cg.Ctx.new(m, release, features.baseline(m.target));
+    let mut cx = cg.Ctx.new(m, release, features.baseline(m.target));
+    for i in 0..m.fns() {
+        if i >= cx.func_sym.len() {
+            cx.func_sym.push(i as% u32);
+        } else if cx.func_sym.as_slice()[i] == cg.NONE {
+            cx.func_sym.as_mut_slice()[i] = i as% u32;
+        }
+    }
     let mut an = analysis.Analysis.new();
     let mut walk = layout.MaskWalk.new();
     an.run(m, &cx.layouts, &mut walk, cx.tys.as_slice(), release, f as usize).unwrap();
@@ -66,32 +72,12 @@ fn is_cset(w: u32) -> bool {
     return (w & 0x7fe0_0c00u32) == 0x1a80_0400u32 && ((w >> 16) & 31u32) == 31u32 && ((w >> 5) & 31u32) == 31u32;
 }
 
-fn is_csel(w: u32) -> bool {
-    return (w & 0x7fe0_0c00u32) == 0x1a80_0000u32;
-}
-
-fn is_fcsel(w: u32) -> bool {
-    return (w & 0xff20_0c00u32) == 0x1e20_0c00u32;
-}
-
 fn is_ccmp_any(w: u32) -> bool {
     return (w & 0x3fe0_0410u32) == 0x3a40_0000u32;
 }
 
-fn is_ccmn_imm(w: u32) -> bool {
-    return (w & 0x7fe0_0c10u32) == 0x3a40_0800u32;
-}
-
-fn is_ccmp_imm(w: u32) -> bool {
-    return (w & 0x7fe0_0c10u32) == 0x7a40_0800u32;
-}
-
 fn is_fccmp(w: u32) -> bool {
     return (w & 0xff20_0c10u32) == 0x1e20_0400u32;
-}
-
-fn is_fcmp_zero(w: u32) -> bool {
-    return (w & 0xffbf_fc1fu32) == 0x1e20_2008u32;
 }
 
 fn is_cmp_zero_w(w: u32) -> bool {
@@ -100,14 +86,6 @@ fn is_cmp_zero_w(w: u32) -> bool {
 
 fn is_cbz_cbnz(w: u32) -> bool {
     return (w & 0x7e00_0000u32) == 0x3400_0000u32;
-}
-
-fn is_frame_store(w: u32) -> bool {
-    return (w & 0xbfc0_03e0u32) == 0xb900_03e0u32;
-}
-
-fn is_frame_load(w: u32) -> bool {
-    return (w & 0xbfc0_03e0u32) == 0xb940_03e0u32;
 }
 
 fn count_cset(code: &[u8]) -> usize {
@@ -305,6 +283,44 @@ test fn select_stays_in_flags_and_handles_compound_and_guards() {
         "  %6 = select t1 %5 %2 %3",
         "  ret %6",
         "}",
+        "fn @13 t.sel_and_not_not_cmp(t1, t1, t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1, %2: t1, %3: t1):",
+        "  %4 = lt t0 %0 10",
+        "  %5 = gt t0 %1 20",
+        "  %6 = not t0 %5",
+        "  %7 = not t0 %6",
+        "  %8 = and t0 %4 %7",
+        "  %9 = select t1 %8 %2 %3",
+        "  ret %9",
+        "}",
+        "fn @14 t.sel_or_not_not_bool(t1, t0, t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t0, %2: t1, %3: t1):",
+        "  %4 = lt t0 %0 10",
+        "  %5 = not t0 %1",
+        "  %6 = not t0 %5",
+        "  %7 = or t0 %4 %6",
+        "  %8 = select t1 %7 %2 %3",
+        "  ret %8",
+        "}",
+        "fn @15 t.sel_or_not_not_cmp(t1, t1, t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1, %2: t1, %3: t1):",
+        "  %4 = lt t0 %0 10",
+        "  %5 = gt t0 %1 20",
+        "  %6 = not t0 %5",
+        "  %7 = not t0 %6",
+        "  %8 = or t0 %4 %7",
+        "  %9 = select t1 %8 %2 %3",
+        "  ret %9",
+        "}",
+        "fn @16 t.sel_and_not_not_bool(t1, t0, t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t0, %2: t1, %3: t1):",
+        "  %4 = lt t0 %0 10",
+        "  %5 = not t0 %1",
+        "  %6 = not t0 %5",
+        "  %7 = and t0 %4 %6",
+        "  %8 = select t1 %7 %2 %3",
+        "  ret %8",
+        "}",
     ]);
     let (c1, _) = compile_fn(&ld.m, 1u32, true);
     debug.assert(count_cset(c1.code.as_slice()) == 0 && count_cmp_zero_w(c1.code.as_slice()) == 0, "int select emits no cset or cmp #0");
@@ -346,6 +362,30 @@ test fn select_stays_in_flags_and_handles_compound_and_guards() {
 
     let (c12, _) = compile_fn(&ld.m, 12u32, true);
     debug.assert(count_cset(c12.code.as_slice()) == 0 && count_ccmp_any(c12.code.as_slice()) == 1, "bool && cmp uses ccmp");
+
+    let (c13, an13) = compile_fn(&ld.m, 13u32, true);
+    let il13 = ld.m.blk_ins_lo.as_slice()[ld.m.fn_blk_lo.as_slice()[13] as usize];
+    debug.assert(count_ccmp_any(c13.code.as_slice()) == 1 && count_cset(c13.code.as_slice()) == 1, "and(cmp1, not(not(cmp2))) leaves inner not and cmp2 emitted");
+    debug.assert(an13.is_fused_skip(il13) && !an13.is_fused_skip(il13 + 1) && !an13.is_fused_skip(il13 + 2) && an13.is_fused_skip(il13 + 3) && an13.is_fused_skip(il13 + 4), "inner not and cmp2 are not skipped");
+    debug.assert(an13.last_at.as_slice()[6] == il13 + 5, "inner not stays live to select");
+
+    let (c14, an14) = compile_fn(&ld.m, 14u32, true);
+    let il14 = ld.m.blk_ins_lo.as_slice()[ld.m.fn_blk_lo.as_slice()[14] as usize];
+    debug.assert(count_ccmp_any(c14.code.as_slice()) == 1 && count_cset(c14.code.as_slice()) == 0, "or(cmp1, not(not(bool))) emits one ccmp and keeps inner not");
+    debug.assert(an14.is_fused_skip(il14) && !an14.is_fused_skip(il14 + 1) && an14.is_fused_skip(il14 + 2) && an14.is_fused_skip(il14 + 3), "inner not of bool is not skipped");
+    debug.assert(an14.last_at.as_slice()[5] == il14 + 4, "inner bool not stays live to select");
+
+    let (c15, an15) = compile_fn(&ld.m, 15u32, true);
+    let il15 = ld.m.blk_ins_lo.as_slice()[ld.m.fn_blk_lo.as_slice()[15] as usize];
+    debug.assert(count_ccmp_any(c15.code.as_slice()) == 1 && count_cset(c15.code.as_slice()) == 1, "or(cmp1, not(not(cmp2))) leaves inner not and cmp2 emitted");
+    debug.assert(an15.is_fused_skip(il15) && !an15.is_fused_skip(il15 + 1) && !an15.is_fused_skip(il15 + 2) && an15.is_fused_skip(il15 + 3) && an15.is_fused_skip(il15 + 4), "or inner not and cmp2 are not skipped");
+    debug.assert(an15.last_at.as_slice()[6] == il15 + 5, "or inner not stays live to select");
+
+    let (c16, an16) = compile_fn(&ld.m, 16u32, true);
+    let il16 = ld.m.blk_ins_lo.as_slice()[ld.m.fn_blk_lo.as_slice()[16] as usize];
+    debug.assert(count_ccmp_any(c16.code.as_slice()) == 1 && count_cset(c16.code.as_slice()) == 0, "and(cmp1, not(not(bool))) emits one ccmp and keeps inner not");
+    debug.assert(an16.is_fused_skip(il16) && !an16.is_fused_skip(il16 + 1) && an16.is_fused_skip(il16 + 2) && an16.is_fused_skip(il16 + 3), "and inner not of bool is not skipped");
+    debug.assert(an16.last_at.as_slice()[5] == il16 + 4, "and inner bool not stays live to select");
 
     let raw_half = parse_raw_ir(&[
         "stave.ir 4 \"aarch64-linux\" release checked",
@@ -458,10 +498,10 @@ test fn short_circuit_threading_ccmp_and_guards() {
         "fn @5 t.sc_multi_pred_b1(t1, t1) -> t1 {",
         "b0(%0: t1, %1: t1):",
         "  %2 = lt t0 %0 0",
-        "  cbr %2 b1() b2()",
+        "  cbr %2 b2() b1()",
         "b2():",
         "  %3 = gt t0 %0 10",
-        "  cbr %3 b1() b4()",
+        "  cbr %3 b1() b3()",
         "b1():",
         "  %4 = eq t0 %1 5",
         "  cbr %4 b3() b4()",
