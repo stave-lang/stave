@@ -27,6 +27,7 @@ import ir.known;
 import ir.model;
 import obj.image;
 import obj.stub;
+import prims.col;
 import prims.ragged;
 import std.mem;
 import std.thread;
@@ -56,6 +57,7 @@ pub struct Emitted {
     pub pending: vec.Vec<u32>,
     pub pending_entry: ragged.Ragged<u8>,
     pub exports: vec.Vec<u32>,
+    pub export_args: vec.Vec<u32>,
     pub lib: cg.Lib,
 }
 
@@ -351,7 +353,8 @@ fn emit_as(m: &model.Module, lib: cg.Lib, release: bool, baseline: u64, reserve_
         let s = if r == image.DEF_UNKNOWN then entry else img.lookup(mem.str_bytes(stub.START));
         stubs.defined(img, r, s)?;
     }
-    let exports = if lib.on() then library_exports(m, &cx, order.as_slice(), img)? else vec.Vec::<u32>.new();
+    let mut export_args = vec.Vec::<u32>.new();
+    let exports = if lib.on() then library_exports(m, &cx, order.as_slice(), img, &mut export_args)? else vec.Vec::<u32>.new();
     let mut row_sym = vec.Vec::<u32>.new();
     let mut row_site = vec.Vec::<u32>.new();
     for k in 0..order.len() {
@@ -373,6 +376,7 @@ fn emit_as(m: &model.Module, lib: cg.Lib, release: bool, baseline: u64, reserve_
         pending: pending,
         pending_entry: pending_entry,
         exports: exports,
+        export_args: export_args,
         lib: lib,
     });
 }
@@ -432,14 +436,17 @@ fn unused_name(img: &image.Image, name: &[u8]) -> Result<(), cg.Fault> {
     return Result.Err(cg.fault_bytes(cg.FK_OBJ, msg));
 }
 
-fn library_exports(m: &model.Module, cx: &cg.Ctx, order: &[u32], img: &mut image.Image) -> Result<vec.Vec<u32>, cg.Fault> {
+fn library_exports(m: &model.Module, cx: &cg.Ctx, order: &[u32], img: &mut image.Image, args: &mut vec.Vec<u32>) -> Result<vec.Vec<u32>, cg.Fault> {
     let mut out = vec.Vec::<u32>.new();
+    *args = col.filled(m.fns(), 0u32);
     let en = libstubs.entry_of(m, cx.func_sym.as_slice())?;
     for k in 0..order.len() {
         let f = order[k];
         if m.fn_flags.as_slice()[f as usize] & model.F_SYMBOL == 0 { continue; }
         unused_name(img, m.fn_sym.row(f as usize))?;
-        out.push(libstubs.export_thunk(m, cx, f, cx.func_sym.as_slice()[f as usize], en, img)?);
+        let (sym, stacked) = libstubs.export_thunk(m, cx, f, cx.func_sym.as_slice()[f as usize], en, img)?;
+        out.push(sym);
+        args.as_mut_slice()[f as usize] = stacked;
     }
     for k in 0..libstubs.RUNTIME_EXPORTS {
         let (name, path) = libstubs.runtime_export(k);

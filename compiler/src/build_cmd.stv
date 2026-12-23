@@ -1101,7 +1101,7 @@ fn lower_and_emit(
     let gpu_kernels = mem.replace(&mut lo.gpu_kernels, vec.Vec::<u32>.new());
     let mut gpu_data = lw_gpu.GpuData.empty();
     let mut gpu_ok = true;
-    if done && (cli.is_build || cli.tests) && !cli.emit && !bytes.is_gpu_target(target_row) && gpu_kernels.len() > 0 {
+    if done && (cli.is_build || cli.tests) && !cli.emit && !lib && !bytes.is_gpu_target(target_row) && gpu_kernels.len() > 0 {
         let mut refused = false;
         match lw_gpu.compile_all(&mut lo, gpu_kernels.as_slice(), kr, cg, &*sg, ds, fl, md, nm, set, toks, cut, tree, c, st, cp, &*m, &kn, x86, &mut refused) {
             Result.Ok(g) => { gpu_data = g; }
@@ -1237,7 +1237,7 @@ fn lower_and_emit(
                 names: cli.names,
             };
             let mark = ir_err.len();
-            let built = if lib then ir_build.emit_lib(&module, &ir_build.LibOpts.{ hosted: fl.link & files.LINK_HOSTED != 0, stack: fl.lib_stack, name: pkg_name, archive: text.ends_with(out_path.as_bytes(), mem.str_bytes(".a")) }, ir_err, &mut em) else ir_build.emit_and_link_with(&module, &gpu_data, wasm_init, wasm_max, gpu_opts, ir_err, &mut em);
+            let built = if lib then ir_build.emit_lib(&mut module, &ir_build.LibOpts.{ hosted: fl.link & files.LINK_HOSTED != 0, stack: fl.lib_stack, name: pkg_name, archive: text.ends_with(out_path.as_bytes(), mem.str_bytes(".a")) }, ir_err, &mut em) else ir_build.emit_and_link_with(&module, &gpu_data, wasm_init, wasm_max, gpu_opts, ir_err, &mut em);
             match built {
                 Result.Ok(eb) => {
                     *has_elf = true;
@@ -1277,7 +1277,7 @@ fn stack_summary(
     toks: &lex.Tokens,
     target_row: u32,
 ) {
-    build_summary.render_exports(out, em.exports.as_slice());
+    build_summary.render_exports(out, em.exports.as_slice(), sg, ds, nm);
     match (&em.rep, &em.graph) {
         (Option.Some(r), Option.Some(g)) => {
             let inv = build_summary.nodes_of_section(lw_stack.section_ids_for(cg, ds, sg, target_row, fn_nodes).as_slice());
@@ -1583,7 +1583,8 @@ fn lib_refusal(cli: &Cli) -> string.String {
 
 pub fn lib_target(cli: &Cli, target: &files.Target) -> files.Target {
     let on = !cli.run && !cli.tests && text.eq_str(target.alias.as_bytes(), "x86_64-linux");
-    return files.Target.{ name: text.string_of(target.name.as_bytes()), alias: text.string_of(target.alias.as_bytes()), link: if on then files.LINK_LIB else files.LINK_EXE };
+    let asked = if cli.is_build && !cli.emit then files.LINK_LIB | files.LINK_WRITES else files.LINK_LIB;
+    return files.Target.{ name: text.string_of(target.name.as_bytes()), alias: text.string_of(target.alias.as_bytes()), link: if on then asked else files.LINK_EXE };
 }
 
 // Executes the compiler pipeline over an already-discovered `FileList` and `SourceSet`.

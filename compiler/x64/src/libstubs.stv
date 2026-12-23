@@ -78,6 +78,17 @@ pub fn fn_at(m: &model.Module, path: &str) -> Result<u32, cg.Fault> {
     return Result.Err(missing(path));
 }
 
+pub fn roots(m: &model.Module) -> Result<vec.Vec<u32>, cg.Fault> {
+    let mut out = vec.Vec::<u32>.new();
+    for f in 0..m.fns() {
+        if m.has_body(f) && m.fn_flags.as_slice()[f] & model.F_SYMBOL != 0 { out.push(f as% u32); }
+    }
+    for k in 0..HOST_SIDE { out.push(fn_at(m, host_side(k))?); }
+    out.push(fn_at(m, ENTER)?);
+    out.push(fn_at(m, "runtime.panic.trap")?);
+    return Result.Ok(out);
+}
+
 pub fn body_at(m: &model.Module, path: &str, func_sym: &[u32]) -> Result<u32, cg.Fault> {
     return Result.Ok(func_sym[fn_at(m, path)? as usize]);
 }
@@ -168,7 +179,7 @@ fn call_abi(m: &model.Module, cx: &cg.Ctx, f: usize, regs: &mut vec.Vec<abi.Piec
     }
 }
 
-pub fn export_thunk(m: &model.Module, cx: &cg.Ctx, f: u32, body: u32, en: Entry, img: &mut image.Image) -> Result<u32, cg.Fault> {
+pub fn export_thunk(m: &model.Module, cx: &cg.Ctx, f: u32, body: u32, en: Entry, img: &mut image.Image) -> Result<(u32, u32), cg.Fault> {
     let mut regs = vec.Vec::<abi.Piece>.new();
     let (ret, nstack) = call_abi(m, cx, f as usize, &mut regs)?;
     let args = 8 * (regs.len() as% u32);
@@ -249,5 +260,5 @@ pub fn export_thunk(m: &model.Module, cx: &cg.Ctx, f: u32, body: u32, en: Entry,
     a.raw(&FLDCW_RBP);
     cg.ck(a.jmp(fp_reset))?;
     let code = stubs.finish(a)?;
-    return stubs.func(img, m.fn_sym.row(f as usize), &code);
+    return Result.Ok((stubs.func(img, m.fn_sym.row(f as usize), &code)?, nstack));
 }

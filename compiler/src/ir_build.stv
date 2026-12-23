@@ -909,6 +909,7 @@ fn emit_x86(rm: &model.Module, gpu: &lw_gpu.GpuData, release: bool, t_start: u64
         pending: vec.Vec::<u32>.new(),
         pending_entry: ragged.Ragged::<u8>.new(),
         exports: vec.Vec::<u32>.new(),
+        export_args: vec.Vec::<u32>.new(),
         lib: cg.EXE,
     };
     match module.emit(rm, release, features.baseline(rm.target), reserve_slots.as_slice(), &mut img) {
@@ -979,9 +980,13 @@ pub view struct LibOpts {
     pub archive: bool,
 }
 
-pub fn emit_lib(rm: &model.Module, o: &LibOpts, err: &mut vec.Vec<u8>, out: &mut Emit) -> Result<vec.Vec<u8>, i32> {
+pub fn emit_lib(rm: &mut model.Module, o: &LibOpts, err: &mut vec.Vec<u8>, out: &mut Emit) -> Result<vec.Vec<u8>, i32> {
     let t_start = time.now_ns();
     let ctx = cg.Lib.{ r_log2: stub.region_log2(o.stack), hosted: o.hosted };
+    match libstubs.roots(&*rm) {
+        Result.Ok(roots) => { libstack.drop_unreached(rm, roots.as_slice()); }
+        Result.Err(f) => { return Result.Err(failed(&f, "codegen", err)); }
+    }
     let g = stack.lib_graph(rm);
     let mut img = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
     let made = module.emit_lib(rm, ctx, rm.mode == model.MODE_RELEASE, features.baseline(rm.target), g.slots.as_slice(), &mut img);
@@ -991,7 +996,7 @@ pub fn emit_lib(rm: &model.Module, o: &LibOpts, err: &mut vec.Vec<u8>, out: &mut
             out.codegen_ns = t_emitted - t_start;
             if !all_built(e, err) { return Result.Err(EXIT_BUG); }
             match module.lib_stack(rm, &g, e, &mut img) {
-                Result.Ok(r) => { lib_stacks(rm, &r, stub.region_stack(ctx.r_log2), err, out)?; }
+                Result.Ok(r) => { lib_stacks(rm, &r, e.export_args.as_slice(), stub.region_stack(ctx.r_log2), err, out)?; }
                 Result.Err(f) => { return Result.Err(failed(&f, "codegen", err)); }
             }
             match module.finish(&mut img, e) {
@@ -1019,25 +1024,29 @@ fn lib_file(img: &image.Image, o: &LibOpts) -> Result<vec.Vec<u8>, vec.Vec<u8>> 
     return archive.write(&m);
 }
 
-fn lib_stacks(rm: &model.Module, r: &libstack.Report, room: u64, err: &mut vec.Vec<u8>, out: &mut Emit) -> Result<(), i32> {
+fn lib_stacks(rm: &model.Module, r: &libstack.Report, args: &[u32], room: u64, err: &mut vec.Vec<u8>, out: &mut Emit) -> Result<(), i32> {
     if r.report.why != stack.W_OK || r.report.bytes > stub.CTX_REPORT_STACK {
         push_ice(mem.str_bytes("the report of a panic does not fit its stack in a context"), err);
         return Result.Err(EXIT_BUG);
     }
+    let mut enter = stack.bounded(0);
     for f in 0..rm.fns() {
-        let export = rm.has_body(f) && rm.fn_flags.as_slice()[f] & model.F_SYMBOL != 0;
-        if !export && !text.eq_str(rm.fn_path.row(f), libstubs.ENTER) { continue; }
-        let need = r.entry.as_slice()[f];
-        let total = need.bytes +| stub.CTX_HEADROOM;
+        if rm.has_body(f) && text.eq_str(rm.fn_path.row(f), libstubs.ENTER) { enter = stack.max_d(enter, r.entry.as_slice()[f]); }
+    }
+    for f in 0..rm.fns() {
+        if !rm.has_body(f) || rm.fn_flags.as_slice()[f] & model.F_SYMBOL == 0 { continue; }
+        let need = stack.add_d(args[f] as u64, r.entry.as_slice()[f]);
+        let whole = stack.max_d(need, stack.add_d(args[f] as u64, enter));
+        let total = whole.bytes +| stub.CTX_HEADROOM;
         let mut name = vec.Vec::<u8>.new();
-        name.extend_from_slice(if export then rm.fn_sym.row(f) else rm.fn_path.row(f));
-        if need.why != stack.W_OK || total > room {
+        name.extend_from_slice(rm.fn_sym.row(f));
+        if whole.why != stack.W_OK || total > room {
             let shown = text.string_of(name.as_slice());
-            let what = if need.why != stack.W_OK then string.String.from_str("a stack without a bound") else f"{total} bytes of stack";
+            let what = if whole.why != stack.W_OK then string.String.from_str("a stack without a bound") else f"{total} bytes of stack";
             err.extend_from_slice(f"stave: `{shown}` needs {what}, and a call gets {room}: raise `[lib] stack` in `stave.toml`, or keep large values out of its frames\n".as_bytes());
             return Result.Err(EXIT_USAGE);
         }
-        if export { out.exports.push(ExportStack.{ name: name, bytes: need.bytes }); }
+        out.exports.push(ExportStack.{ name: name, bytes: need.bytes });
     }
     return Result.Ok(());
 }

@@ -67,7 +67,7 @@ fn emit_x64(m: &model.Module, release: bool, base: u64, img: &mut image.Image, e
         Result.Ok(e) => {
             match x64_module.finish(img, &e) {
                 Result.Ok(_) => {
-                    let x64_module.Emitted.{ func_syms, pc_table: _, pc_row_sym: _, pc_row_site: _, stack: _, stack_table: _, reserve_table: _, reserve_count: _, pending, pending_entry, exports: _, lib: _ } = e;
+                    let x64_module.Emitted.{ func_syms, pc_table: _, pc_row_sym: _, pc_row_site: _, stack: _, stack_table: _, reserve_table: _, reserve_count: _, pending, pending_entry, exports: _, export_args: _, lib: _ } = e;
                     return Result.Ok(Pending.{ func_syms: func_syms, pending: pending, pending_entry: pending_entry });
                 }
                 Result.Err(f) => {

@@ -23,7 +23,10 @@ import text;
 import be.stack;
 import ir.bytes;
 import ir.model;
+import ir.umap;
 import prims.col;
+import prims.search;
+import prims.sort;
 import std.idx;
 import std.mem;
 import std.vec;
@@ -106,12 +109,23 @@ fn push_line(out: &mut vec.Vec<u8>, e: &Env, r: &stack.Report, what: &[u8], d: s
     bytes.push_str(out, " bytes\n");
 }
 
-pub fn render_exports(out: &mut vec.Vec<u8>, xs: &[ir_build.ExportStack]) {
+pub fn render_exports(out: &mut vec.Vec<u8>, xs: &[ir_build.ExportStack], sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned) {
+    let mut row = umap.Map.new();
     for k in 0..xs.len() {
+        let _ = row.insert(modules.lookup(&nm.tab, xs[k].name.as_slice()) as u64, k as% u32);
+    }
+    let mut keys = vec.Vec::<u64>.new();
+    for d in 0..ds.decls() {
+        let k = if sigs.is_c_export(sg, ds, d) then row.get(ds.name[d] as u64) else NONE;
+        if k != NONE { keys.push(search.pair(ds.item[d], k)); }
+    }
+    let order = sort.sort_perm(keys.as_slice());
+    for i in 0..order.len() {
+        let x = &xs[(keys[order[i] as usize] & 0xffff_ffff) as usize];
         bytes.push_str(out, "stack: export `");
-        out.extend_from_slice(xs[k].name.as_slice());
+        out.extend_from_slice(x.name.as_slice());
         bytes.push_str(out, "`: ");
-        text.push_u64(out, xs[k].bytes);
+        text.push_u64(out, x.bytes);
         bytes.push_str(out, " bytes\n");
     }
 }

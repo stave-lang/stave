@@ -114,6 +114,76 @@ test fn a_name_of_the_runtime_is_e0812() {
     debug.assert(exe.code == fmt_cmd.EXIT_OK, "an executable may use the name");
 }
 
+test fn a_name_the_linker_gives_a_meaning_is_e0812() {
+    let names = ["_init", "_fini", "_DYNAMIC", "_GLOBAL_OFFSET_TABLE_"];
+    for k in 0..names.len() {
+        let name = names[k];
+        let src = f"pub extern \"C\" fn {name}() -> u64 \{\n    return 1;\n\}\n";
+        let r = built(src.as_str());
+        debug.assert(r.code == fmt_cmd.EXIT_USER && test_kit.has(r.err.as_slice(), "E0812") && test_kit.has(r.err.as_slice(), "to the linker of a library"), why(&r).as_str());
+        let exe = test_build_cmd.run_cli("app", false, "", "", f"{src}fn main() -> i32 \{\n    return 0;\n\}\n".as_str(), &lib_cli("app"));
+        debug.assert(exe.code == fmt_cmd.EXIT_OK, "an executable may use the name");
+    }
+}
+
+const PID: &str = "import runtime.sys;\nfn who(n: u32) -> u32 {\n    return n +% sys.pid() as% u32;\n}\n";
+
+test fn what_no_export_reaches_is_not_in_the_library() {
+    let bodies = [
+        "if false { return who(n); }\n    return n;",
+        "if !true { return who(n); }\n    return n;",
+        "if true { return n; } else { return who(n); }",
+        "return if true then n else who(n);",
+        "let mut k = 0u32;\n    while k < n {\n        if false { k = who(k); continue; }\n        k = k + 1;\n    }\n    return k;",
+        "let f: fn(u32) -> u32 = who;\n    return n;",
+        "let f = fn() -> u32 { return who(n); };\n    return n;",
+    ];
+    let called = built(f"{PID}pub extern \"C\" fn nl_one(n: u32) -> u32 \{\n    return who(n);\n\}\n".as_str());
+    debug.assert(test_kit.has(called.elf.as_slice(), "\0runtime.sys.pid\0"), "what an export calls is");
+    let mut cli = lib_cli("");
+    for release in 0..2usize {
+        cli.release = release == 1;
+        for k in 0..bodies.len() {
+            let body = bodies[k];
+            let src = f"{PID}pub extern \"C\" fn nl_one(n: u32) -> u32 \{\n    {body}\n\}\n";
+            let r = build("", files.LINK_HOSTED, src.as_str(), &cli);
+            let said = why(&r);
+            debug.assert(r.code == fmt_cmd.EXIT_OK && is_object(r.elf.as_slice()), f"{body}: {said}".as_str());
+            debug.assert(!test_kit.has(r.elf.as_slice(), "\0runtime.sys.pid\0"), body);
+        }
+    }
+}
+
+test fn a_reached_call_of_a_fn_value_keeps_its_target() {
+    let src = "fn twice(n: u32) -> u32 {\n    return n *% 2;\n}\nfn thrice(n: u32) -> u32 {\n    return n *% 3;\n}\nfn apply(f: fn(u32) -> u32, n: u32) -> u32 {\n    return f(n);\n}\npub extern \"C\" fn nl_two(n: u32) -> u32 {\n    let fs: [fn(u32) -> u32; 2] = [twice, thrice];\n    return apply(fs[(n % 2) as usize], n);\n}\n";
+    let r = built(src);
+    debug.assert(r.code == fmt_cmd.EXIT_OK && test_kit.has(r.elf.as_slice(), "twice") && test_kit.has(r.elf.as_slice(), "thrice"), why(&r).as_str());
+}
+
+test fn the_summary_follows_the_source() {
+    let r = built("pub extern \"C\" fn nl_z() -> u32 {\n    return 1;\n}\npub extern \"C\" fn nl_a() -> u32 {\n    return 2;\n}\npub extern \"C\" fn nl_m() -> u32 {\n    return 3;\n}\n");
+    let lines = text.lossy_str(r.lines.as_slice());
+    let mut at: usize = 0;
+    let names = ["`nl_z`", "`nl_a`", "`nl_m`"];
+    for k in 0..names.len() {
+        match lines.as_str().find(names[k]) {
+            Option.Some(p) => {
+                debug.assert(p >= at, lines.as_str());
+                at = p;
+            }
+            Option.None => { debug.assert(false, lines.as_str()); }
+        }
+    }
+}
+
+test fn stack_arguments_count_in_what_an_export_needs() {
+    let mut src = string.String.from_str("pub extern \"C\" fn nl_wide(a0: u64");
+    for k in 1..20000u32 { src.push_str(f", a{k}: u64".as_str()); }
+    src.push_str(") -> u64 {\n    return a0;\n}\n");
+    let r = build("name = \"mylib\"\nkind = \"lib\"\n[lib]\nstack = \"4KiB\"\n", 0, src.as_str(), &lib_cli(""));
+    debug.assert(r.code == fmt_cmd.EXIT_USAGE && !r.has_elf && test_kit.has(r.err.as_slice(), "stave: `nl_wide` needs "), why(&r).as_str());
+}
+
 test fn an_export_of_type_never_is_e0815() {
     let src = "pub extern \"C\" fn nl_stop() -> never {\n    loop {}\n}\n";
     let r = built(src);
@@ -153,14 +223,19 @@ test fn an_export_of_a_hosted_library_denies_io() {
 }
 
 fn asks_for(target: &str, run: bool, tests: bool) -> u8 {
-    let mut cli = build_cmd.Cli.defaults(true);
+    return asked(target, run, tests, true);
+}
+
+fn asked(target: &str, run: bool, tests: bool, writes: bool) -> u8 {
+    let mut cli = build_cmd.Cli.defaults(writes);
     cli.run = run;
     cli.tests = tests;
     return build_cmd.lib_target(&cli, &loops_cmd.target_of(target).unwrap()).link;
 }
 
 test fn only_a_build_for_x86_64_asks_for_a_library() {
-    debug.assert(asks_for("x86_64-linux", false, false) == files.LINK_LIB && asks_for("x86_64-linux-v3", false, false) == files.LINK_LIB, "every x86-64 level");
+    debug.assert(asks_for("x86_64-linux", false, false) == files.LINK_LIB | files.LINK_WRITES && asks_for("x86_64-linux-v3", false, false) == files.LINK_LIB | files.LINK_WRITES, "every x86-64 level");
+    debug.assert(asked("x86_64-linux", false, false, false) == files.LINK_LIB, "a check writes no library");
     debug.assert(asks_for("aarch64-linux", false, false) == files.LINK_EXE && asks_for("wasm32", false, false) == files.LINK_EXE && asks_for("gpu-sm86", false, false) == files.LINK_EXE, "no other target");
     debug.assert(asks_for("x86_64-linux", true, false) == files.LINK_EXE && asks_for("x86_64-linux", false, true) == files.LINK_EXE, "run and test make executables");
 }
