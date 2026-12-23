@@ -1,0 +1,77 @@
+import std.io;
+
+const DATA: &[u8] = embed_bytes("../input.bin");
+const REPS: usize = 32;
+
+struct CrcTables {
+    t0: [u32; 256],
+    t1: [u32; 256],
+    t2: [u32; 256],
+    t3: [u32; 256],
+}
+
+fn init_tables(t: &mut CrcTables) {
+    for i in 0usize..256 {
+        let mut c = i as% u32;
+        for k in 0usize..8 {
+            let _ = k;
+            if (c & 1) != 0 {
+                c = (c >> 1) ^ 0xedb88320;
+            } else {
+                c = c >> 1;
+            }
+        }
+        t.t0[i] = c;
+    }
+    for i in 0usize..256 {
+        let c0 = t.t0[i];
+        let c1 = (c0 >> 8) ^ t.t0[(c0 & 0xff) as usize];
+        let c2 = (c1 >> 8) ^ t.t0[(c1 & 0xff) as usize];
+        let c3 = (c2 >> 8) ^ t.t0[(c2 & 0xff) as usize];
+        t.t1[i] = c1;
+        t.t2[i] = c2;
+        t.t3[i] = c3;
+    }
+}
+
+fn load_le32(b: &[u8], off: usize) -> u32 {
+    return (b[off] as u32)
+        | ((b[off + 1] as u32) << 8)
+        | ((b[off + 2] as u32) << 16)
+        | ((b[off + 3] as u32) << 24);
+}
+
+fn crc32_update(seed: u32, data: &[u8], t: &CrcTables) -> u32 {
+    let mut c = ~seed;
+    let mut i: usize = 0;
+    while i + 4 <= data.len() {
+        let v = c ^ load_le32(data, i);
+        c = t.t3[(v & 0xff) as usize]
+            ^ t.t2[((v >> 8) & 0xff) as usize]
+            ^ t.t1[((v >> 16) & 0xff) as usize]
+            ^ t.t0[(v >> 24) as usize];
+        i = i + 4;
+    }
+    while i < data.len() {
+        c = (c >> 8) ^ t.t0[((c ^ (data[i] as u32)) & 0xff) as usize];
+        i = i + 1;
+    }
+    return ~c;
+}
+
+fn main() -> i32 {
+    let mut tables = CrcTables.{
+        t0: [0u32; 256],
+        t1: [0u32; 256],
+        t2: [0u32; 256],
+        t3: [0u32; 256],
+    };
+    init_tables(&mut tables);
+    let mut crc: u32 = 0;
+    for r in 0..REPS {
+        let _ = r;
+        crc = crc32_update(crc, DATA, &tables);
+    }
+    io.print(f"{crc}\n");
+    return 0;
+}

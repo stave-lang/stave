@@ -1,0 +1,134 @@
+import std.io;
+
+const DATA: &[u8] = embed_bytes("../input.bin");
+const REPS: usize = 16;
+
+static REV_BYTES: [u8; 16] = [
+    12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3,
+];
+
+static C_EVEN0: [i32; 4] = [7568, 3135, -3135, -7568];
+static C_EVEN1: [i32; 4] = [3135, -7568, 7568, -3135];
+static C_ODD0: [i32; 4] = [8035, 6811, 4551, 1600];
+static C_ODD1: [i32; 4] = [6811, -1600, -8035, -4551];
+static C_ODD2: [i32; 4] = [4551, -8035, 1600, 6811];
+static C_ODD3: [i32; 4] = [1600, -4551, 6811, -8035];
+
+fn reverse_lanes(v: i32x4) -> i32x4 {
+    let idx = u8x16.load(&REV_BYTES[0..16], 0);
+    return v.bitcast::<u8x16>().lookup(idx).bitcast::<i32x4>();
+}
+
+fn fdct_rows(buf: &mut [i32; 64]) {
+    let c_e0 = i32x4.load(&C_EVEN0[0..4], 0);
+    let c_e1 = i32x4.load(&C_EVEN1[0..4], 0);
+    let c_o0 = i32x4.load(&C_ODD0[0..4], 0);
+    let c_o1 = i32x4.load(&C_ODD1[0..4], 0);
+    let c_o2 = i32x4.load(&C_ODD2[0..4], 0);
+    let c_o3 = i32x4.load(&C_ODD3[0..4], 0);
+    let s = &buf[0..64];
+    let mut tmp: [i32; 64] = [0i32; 64];
+    for r in 0usize..8 {
+        let base = r * 8;
+        let lo = i32x4.load(s, base);
+        let hi = reverse_lanes(i32x4.load(s, base + 4));
+        let sum = lo +% hi;
+        let dif = lo -% hi;
+        let s0 = sum.extract::<0>();
+        let s1 = sum.extract::<1>();
+        let s2 = sum.extract::<2>();
+        let s3 = sum.extract::<3>();
+        let a = s0 +% s3;
+        let b = s1 +% s2;
+        tmp[base] = (((a +% b) *% 5793) +% 8192) >> 14;
+        tmp[base + 4] = (((a -% b) *% 5793) +% 8192) >> 14;
+        tmp[base + 2] = ((sum *% c_e0).reduce_add_wrap() +% 8192) >> 14;
+        tmp[base + 6] = ((sum *% c_e1).reduce_add_wrap() +% 8192) >> 14;
+        tmp[base + 1] = ((dif *% c_o0).reduce_add_wrap() +% 8192) >> 14;
+        tmp[base + 3] = ((dif *% c_o1).reduce_add_wrap() +% 8192) >> 14;
+        tmp[base + 5] = ((dif *% c_o2).reduce_add_wrap() +% 8192) >> 14;
+        tmp[base + 7] = ((dif *% c_o3).reduce_add_wrap() +% 8192) >> 14;
+    }
+    for i in 0usize..64 {
+        buf[i] = tmp[i];
+    }
+}
+
+fn transpose(buf: &mut [i32; 64]) {
+    let mut tmp: [i32; 64] = [0i32; 64];
+    for r in 0usize..8 {
+        for c in 0usize..8 {
+            tmp[c * 8 + r] = buf[r * 8 + c];
+        }
+    }
+    for i in 0usize..64 {
+        buf[i] = tmp[i];
+    }
+}
+
+fn idct_rows(buf: &mut [i32; 64]) {
+    let mut tmp: [i32; 64] = [0i32; 64];
+    for r in 0usize..8 {
+        let base = r * 8;
+        let y0 = buf[base];
+        let y1 = buf[base + 1];
+        let y2 = buf[base + 2];
+        let y3 = buf[base + 3];
+        let y4 = buf[base + 4];
+        let y5 = buf[base + 5];
+        let y6 = buf[base + 6];
+        let y7 = buf[base + 7];
+        let p0 = (y0 +% y4) *% 5793;
+        let p1 = (y0 -% y4) *% 5793;
+        let s0 = p0 +% y2 *% 7568 +% y6 *% 3135;
+        let s1 = p1 +% y2 *% 3135 -% y6 *% 7568;
+        let s2 = p1 -% y2 *% 3135 +% y6 *% 7568;
+        let s3 = p0 -% y2 *% 7568 -% y6 *% 3135;
+        let d0 = y1 *% 8035 +% y3 *% 6811 +% y5 *% 4551 +% y7 *% 1600;
+        let d1 = y1 *% 6811 -% y3 *% 1600 -% y5 *% 8035 -% y7 *% 4551;
+        let d2 = y1 *% 4551 -% y3 *% 8035 +% y5 *% 1600 +% y7 *% 6811;
+        let d3 = y1 *% 1600 -% y3 *% 4551 +% y5 *% 6811 -% y7 *% 8035;
+        tmp[base] = (s0 +% d0 +% 8192) >> 14;
+        tmp[base + 7] = (s0 -% d0 +% 8192) >> 14;
+        tmp[base + 1] = (s1 +% d1 +% 8192) >> 14;
+        tmp[base + 6] = (s1 -% d1 +% 8192) >> 14;
+        tmp[base + 2] = (s2 +% d2 +% 8192) >> 14;
+        tmp[base + 5] = (s2 -% d2 +% 8192) >> 14;
+        tmp[base + 3] = (s3 +% d3 +% 8192) >> 14;
+        tmp[base + 4] = (s3 -% d3 +% 8192) >> 14;
+    }
+    for i in 0usize..64 {
+        buf[i] = tmp[i];
+    }
+}
+
+fn main() -> i32 {
+    let mut h: u64 = 14695981039346656037;
+    let mut block: [i32; 64] = [0i32; 64];
+    for r in 0..REPS {
+        let bias = ((r as% i32) & 3i32) -% 1i32;
+        for b in 0usize..16 {
+            let off = b * 64;
+            for i in 0usize..64 {
+                block[i] = (DATA[off + i] as i32) -% 128 +% bias;
+            }
+            fdct_rows(&mut block);
+            transpose(&mut block);
+            fdct_rows(&mut block);
+            transpose(&mut block);
+            for i in 0usize..64 {
+                h = (h ^ ((block[i] as% u32) as u64)) *% 1099511628211;
+            }
+            idct_rows(&mut block);
+            transpose(&mut block);
+            idct_rows(&mut block);
+            transpose(&mut block);
+            for i in 0usize..64 {
+                let v = (block[i] +% 128).max(0).min(255) as% u64;
+                h = (h ^ v) *% 1099511628211;
+            }
+        }
+    }
+    io.print(f"{h}\n");
+    return 0;
+}

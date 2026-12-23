@@ -1,0 +1,101 @@
+import std.io;
+
+const DATA: &[u8] = embed_bytes("../input.bin");
+const REPS: usize = 16;
+const H_BITS: usize = 4096;
+const H_MASK: usize = 4095;
+const W_SIZE: usize = 2048;
+const W_MASK: usize = 2047;
+const MIN_MATCH: usize = 3;
+const MAX_MATCH: usize = 258;
+
+fn hash3(src: &[u8], pos: usize) -> usize {
+    let b0 = src[pos] as usize;
+    let b1 = src[pos + 1] as usize;
+    let b2 = src[pos + 2] as usize;
+    return ((b0 << 10) ^ (b1 << 5) ^ b2) & H_MASK;
+}
+
+fn match_len(src: &[u8], p1: usize, p2: usize, limit: usize) -> usize {
+    let mut k: usize = 0;
+    while k < limit && src[p1 + k] == src[p2 + k] {
+        k = k + 1;
+    }
+    return k;
+}
+
+fn insert_pos(src: &[u8], pos: usize, head: &mut [u32], prev: &mut [u32]) -> u32 {
+    let h = hash3(src, pos);
+    let cand = head[h];
+    prev[pos & W_MASK] = cand;
+    head[h] = (pos + 1) as% u32;
+    return cand;
+}
+
+fn deflate_match(src: &[u8], head: &mut [u32], prev: &mut [u32], max_chain: u32, h0: u64) -> u64 {
+    for i in 0..head.len() {
+        head[i] = 0;
+    }
+    for i in 0..prev.len() {
+        prev[i] = 0;
+    }
+    let n = src.len();
+    let mut h = h0;
+    let mut pos: usize = 0;
+    while pos + MIN_MATCH <= n {
+        let mut cand = insert_pos(src, pos, head, prev);
+        let mut best_len: usize = MIN_MATCH - 1;
+        let mut best_dist: usize = 0;
+        let mut rem = max_chain;
+        let limit = if n - pos < MAX_MATCH then n - pos else MAX_MATCH;
+        while cand != 0 && rem != 0 {
+            let cpos = (cand - 1) as usize;
+            if cpos >= pos || pos - cpos > W_SIZE {
+                break;
+            }
+            if src[cpos + best_len] == src[pos + best_len] && src[cpos] == src[pos] {
+                let l = match_len(src, cpos, pos, limit);
+                if l > best_len {
+                    best_len = l;
+                    best_dist = pos - cpos;
+                    if l >= limit {
+                        break;
+                    }
+                }
+            }
+            cand = prev[cpos & W_MASK];
+            rem = rem - 1;
+        }
+        if best_len >= MIN_MATCH {
+            h = (h ^ (pos as u64)) *% 1099511628211;
+            h = (h ^ ((best_len as u64) | ((best_dist as u64) << 16))) *% 1099511628211;
+            let end = if pos + best_len + MIN_MATCH <= n then pos + best_len else n - MIN_MATCH + 1;
+            let mut k = pos + 1;
+            while k < end {
+                let _ = insert_pos(src, k, head, prev);
+                k = k + 1;
+            }
+            pos = pos + best_len;
+        } else {
+            h = (h ^ (src[pos] as u64)) *% 1099511628211;
+            pos = pos + 1;
+        }
+    }
+    while pos < n {
+        h = (h ^ (src[pos] as u64)) *% 1099511628211;
+        pos = pos + 1;
+    }
+    return h;
+}
+
+fn main() -> i32 {
+    let mut head: [u32; H_BITS] = [0u32; H_BITS];
+    let mut prev: [u32; W_SIZE] = [0u32; W_SIZE];
+    let mut h: u64 = 14695981039346656037;
+    for r in 0..REPS {
+        let max_chain = 16u32 + ((r as% u32) & 15u32);
+        h = deflate_match(DATA, &mut head[0..H_BITS], &mut prev[0..W_SIZE], max_chain, h);
+    }
+    io.print(f"{h}\n");
+    return 0;
+}
