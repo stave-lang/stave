@@ -8,9 +8,6 @@
 // owns has none. A value the cache evicts under pressure is found while the body is emitted
 // (`Cg.need_home`), and `full` and `force` lay the frame out again for it (`relayout`).
 //
-// Release ownership: `x19`..`x28` and `v8`..`v15` keep a scalar across a call (the prologue saves
-// the ones used); `x18`, and a vector's register, hold a value that no clobbering instruction
-// crosses or reads, at no save.
 // The register plan sees each value read where the IR reads it, so no read is moved past a
 // clobbering instruction: a compare is fused into its `cbr` only when none lies between them.
 import abi;
@@ -1077,8 +1074,8 @@ impl Analysis {
 
     fn release_plan(&self, m: &model.Module, f: usize, bd: &blocks.Body) -> regalloc.Assignment {
         let mut asg = regalloc.assign_reads(m, f, self.emit.as_slice(), self.class.as_slice(), self.clobbers.as_slice(), self.reads_first.as_slice(), pools(true));
-        let retry = self.scratch_param_stored(m, bd, asg.reg.as_slice());
         drop_saves(&mut asg);
+        let retry = self.scratch_param_stored(m, bd, asg.reg.as_slice());
         if retry {
             let mut alt = regalloc.assign_reads(m, f, self.emit.as_slice(), self.class.as_slice(), self.clobbers.as_slice(), self.reads_first.as_slice(), pools(false));
             drop_saves(&mut alt);
@@ -1246,8 +1243,6 @@ impl Analysis {
             }
             let ji = j as usize;
             if !vtypes.is_compare(m.ins_op.as_slice()[ji]) || m.ins_opnd_n.as_slice()[ji] != 2 { continue; }
-            // Fused, the compare reads its operands at the `cbr`: past a clobbering instruction
-            // between them, which may have destroyed `x18`.
             if self.clobber_follows(j) { continue; }
             let ol = m.ins_opnd_lo.as_slice()[ji] as usize;
             let (ok0, c0) = self.fusible_scalar(m, bd, tys, vlo, ol);
