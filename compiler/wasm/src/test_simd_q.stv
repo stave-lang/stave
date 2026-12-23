@@ -463,8 +463,8 @@ test fn mask_select_all_ones_zeros_elides_bitselect() {
         "fn @4 app.sel_f32_neg0(t4, t4) -> t4 {",
         "b0(%0: t4, %1: t4):",
         "  %2 = vec.lt t5 %0 %1",
-        "  %3 = vec.splat t4 -0.0",
-        "  %4 = vec.splat t4 0.0",
+        "  %3 = vec.splat t4 0x80000000",
+        "  %4 = vec.splat t4 0x00000000",
         "  %5 = mask.select t4 %2 %3 %4",
         "  ret %5",
         "}",
@@ -490,6 +490,8 @@ test fn mask_select_all_ones_zeros_elides_bitselect() {
     debug.assert(wremove.contains_u32(b4.fds.as_slice(), simd.FD_V128_BITSELECT), "select with -0.0 keeps bitselect");
     let b5 = q_scan_body(w.as_slice(), 5);
     debug.assert(!wremove.contains_u32(b5.fds.as_slice(), simd.FD_V128_BITSELECT) && !wremove.contains_u32(b5.fds.as_slice(), simd.FD_V128_CONST), "narrow select(all1, 0) elides bitselect");
+    debug.assert(!wremove.contains_u32(b5.fds.as_slice(), simd.FD_I8X16_SPLAT), "narrow select(all1, 0) omits dead arm splats");
+    debug.assert(q_count_u32(b5.fds.as_slice(), simd.FD_V128_STORE64_LANE) == 2, "narrow select(all1, 0) omits dead arm frame stores");
 }
 
 test fn narrow_load_bitcast_extract_skips_frame() {
