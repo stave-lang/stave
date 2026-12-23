@@ -325,8 +325,7 @@ impl lw.Lower {
     pub fn make_slots(&mut self, x: &lw.In, owner: u32) {
         for l in 0..self.owners() {
             if !self.l_mem.as_slice()[l] || self.l_temp.as_slice()[l] { continue; }
-            let node = self.l_node.as_slice()[l];
-            if self.owner_of(x, node) != owner { continue; }
+            if self.local_owner(x, l) != owner { continue; }
             let ty = self.l_ty.as_slice()[l];
             let p = self.new_slot(ty);
             self.f.slot.as_mut_slice()[l] = p;
@@ -548,6 +547,15 @@ impl lw.Lower {
         let _ = lw_post.post(&mut self.s_emit);
         let _ = lw_fence.fences(&mut self.s_emit);
         return self.flush_emit(m);
+    }
+
+    pub fn local_owner(&mut self, x: &lw.In, l: usize) -> u32 {
+        while self.l_owner.len() <= l {
+            let k = self.l_owner.len();
+            let o = if self.l_temp.as_slice()[k] then NONE else self.owner_of(x, self.l_node.as_slice()[k]);
+            self.l_owner.push(o);
+        }
+        return self.l_owner.as_slice()[l];
     }
 
     // The innermost closure body that holds node row n: its row of the capture table

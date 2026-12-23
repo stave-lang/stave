@@ -528,6 +528,7 @@ pub struct Lower {
     // temporaries in the order made. Per owner: binding node (a temporary: NONE), type, lives in
     // a slot, has drop glue, its flag slot (`NO`: none), is a temporary
     pub l_node: vec.Vec<u32>,
+    pub l_owner: vec.Vec<u32>,
     pub l_ty: vec.Vec<u32>,
     pub l_mem: vec.Vec<bool>,
     pub l_drop: vec.Vec<bool>,
@@ -686,6 +687,7 @@ pub fn new(tq: tc_traits.Tq, bk: bkinds.BKinds, ds: &decls.Decls, ntypes: usize)
         ops: vec.Vec::<u64>.new(),
         ops_ty: vec.Vec::<u32>.new(),
         l_node: vec.Vec::<u32>.new(),
+        l_owner: vec.Vec::<u32>.new(),
         l_ty: vec.Vec::<u32>.new(),
         l_mem: vec.Vec::<bool>.new(),
         l_drop: vec.Vec::<bool>.new(),
@@ -1238,6 +1240,7 @@ impl Lower {
     // Forgets the owners from index n on (the temporaries a closure body made).
     pub fn cut_owners(&mut self, n: usize) {
         self.l_node.truncate(n);
+        self.l_owner.truncate(n);
         self.l_ty.truncate(n);
         self.l_mem.truncate(n);
         self.l_drop.truncate(n);

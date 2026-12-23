@@ -88,8 +88,7 @@ impl lw.Lower {
         let n = self.owners();
         for l in 0..n {
             if !self.l_drop.as_slice()[l] || self.l_temp.as_slice()[l] { continue; }
-            let node = self.l_node.as_slice()[l];
-            if self.owner_of(x, node) != owner { continue; }
+            if self.local_owner(x, l) != owner { continue; }
             let has = self.flagged(x, l as% u32);
             if !self.going() { return; }
             if !has { continue; }
