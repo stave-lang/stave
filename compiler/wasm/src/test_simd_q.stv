@@ -3,9 +3,9 @@ import isel;
 import leb;
 import module;
 import simd;
+import test_wasm;
 import be.blocks;
 import be.layout;
-import ir.bytes;
 import ir.model;
 import ir.read;
 import ir.wremove;
@@ -13,45 +13,17 @@ import std.debug;
 import std.io;
 import std.vec;
 
-fn q_read_uleb(buf: &[u8], pos: &mut usize) -> u64 {
-    let mut res: u64 = 0;
-    let mut shift: u64 = 0;
-    loop {
-        let b = buf[*pos];
-        *pos = *pos + 1;
-        res = res | (((b & 0x7f) as u64) << shift);
-        if (b & 0x80) == 0 { return res; }
-        shift = shift + 7;
-    }
-}
-
-fn q_skip_leb(buf: &[u8], pos: &mut usize) {
-    loop {
-        let b = buf[*pos];
-        *pos = *pos + 1;
-        if (b & 0x80) == 0 { return; }
-    }
-}
-
 fn q_code_section(wasm: &[u8]) -> (usize, usize) {
     let mut pos: usize = 8;
     while pos < wasm.len() {
         let id = wasm[pos];
         pos = pos + 1;
-        let sz = q_read_uleb(wasm, &mut pos) as usize;
+        let sz = test_wasm.read_uleb(wasm, &mut pos) as usize;
         if id == leb.SEC_CODE { return (pos, pos + sz); }
         pos = pos + sz;
     }
     debug.assert(false, "code section present");
     return (0, 0);
-}
-
-fn q_has_bytes(hay: &[u8], needle: &[u8]) -> bool {
-    if needle.len() > hay.len() { return false; }
-    for i in 0..hay.len() - needle.len() + 1 {
-        if hay[i..i + needle.len()].eq(needle) { return true; }
-    }
-    return false;
 }
 
 fn q_count_u32(xs: &[u32], val: u32) -> u32 {
@@ -72,18 +44,18 @@ struct BodyScan {
 fn q_scan_body(wasm: &[u8], body_idx: usize) -> BodyScan {
     let (cs, ce) = q_code_section(wasm);
     let mut cp = cs;
-    let n_bodies = q_read_uleb(wasm, &mut cp) as usize;
+    let n_bodies = test_wasm.read_uleb(wasm, &mut cp) as usize;
     debug.assert(body_idx < n_bodies, "body index within code section");
     let mut bend = cp;
     for fi in 0..n_bodies {
-        let bsz = q_read_uleb(wasm, &mut cp) as usize;
+        let bsz = test_wasm.read_uleb(wasm, &mut cp) as usize;
         bend = cp + bsz;
         if fi == body_idx { break; }
         cp = bend;
     }
-    let n_decls = q_read_uleb(wasm, &mut cp) as usize;
+    let n_decls = test_wasm.read_uleb(wasm, &mut cp) as usize;
     for _ in 0..n_decls {
-        q_skip_leb(wasm, &mut cp);
+        test_wasm.skip_leb(wasm, &mut cp);
         cp = cp + 1;
     }
     let mut fds = vec.Vec::<u32>.new();
@@ -96,42 +68,42 @@ fn q_scan_body(wasm: &[u8], body_idx: usize) -> BodyScan {
         ops.push(op);
         if op == isel.OP_CALL {
             n_call = n_call + 1;
-            q_skip_leb(wasm, &mut cp);
+            test_wasm.skip_leb(wasm, &mut cp);
         } else if op == isel.OP_UNREACHABLE {
             n_unreach = n_unreach + 1;
         } else if op == isel.OP_BLOCK || op == isel.OP_LOOP || op == isel.OP_IF {
             let bt = wasm[cp];
             cp = cp + 1;
-            if (bt & 0x80) != 0 && bt != abi.VT_VOID && bt < 0x70 { q_skip_leb(wasm, &mut cp); }
+            if (bt & 0x80) != 0 && bt != abi.VT_VOID && bt < 0x70 { test_wasm.skip_leb(wasm, &mut cp); }
         } else if op == isel.OP_BR || op == isel.OP_BR_IF || op == isel.OP_GLOBAL_GET || op == isel.OP_GLOBAL_SET || op == isel.OP_MEM_SIZE || op == isel.OP_MEM_GROW || op == isel.OP_LOCAL_GET || op == isel.OP_LOCAL_SET || op == isel.OP_LOCAL_TEE {
-            q_skip_leb(wasm, &mut cp);
+            test_wasm.skip_leb(wasm, &mut cp);
         } else if op == isel.OP_BR_TABLE {
-            let n = q_read_uleb(wasm, &mut cp) as usize;
-            for _ in 0..n + 1 { q_skip_leb(wasm, &mut cp); }
+            let n = test_wasm.read_uleb(wasm, &mut cp) as usize;
+            for _ in 0..n + 1 { test_wasm.skip_leb(wasm, &mut cp); }
         } else if op == isel.OP_CALL_INDIRECT {
-            q_skip_leb(wasm, &mut cp);
-            q_skip_leb(wasm, &mut cp);
+            test_wasm.skip_leb(wasm, &mut cp);
+            test_wasm.skip_leb(wasm, &mut cp);
         } else if op >= isel.OP_I32_LOAD && op <= isel.OP_I32_STORE16 {
-            q_skip_leb(wasm, &mut cp);
-            q_skip_leb(wasm, &mut cp);
+            test_wasm.skip_leb(wasm, &mut cp);
+            test_wasm.skip_leb(wasm, &mut cp);
         } else if op == isel.OP_I32_CONST || op == isel.OP_I64_CONST {
-            q_skip_leb(wasm, &mut cp);
+            test_wasm.skip_leb(wasm, &mut cp);
         } else if op == isel.OP_F32_CONST {
             cp = cp + 4;
         } else if op == isel.OP_F64_CONST {
             cp = cp + 8;
         } else if op == isel.OP_PREFIX_FC {
-            let sub = q_read_uleb(wasm, &mut cp);
+            let sub = test_wasm.read_uleb(wasm, &mut cp);
             if sub == isel.FC_MEMORY_COPY as u64 { cp = cp + 2; } else if sub == isel.FC_MEMORY_FILL as u64 { cp = cp + 1; }
         } else if op == isel.OP_PREFIX_FD {
-            let sub = q_read_uleb(wasm, &mut cp) as% u32;
+            let sub = test_wasm.read_uleb(wasm, &mut cp) as% u32;
             fds.push(sub);
             if sub <= simd.FD_V128_STORE || sub == simd.FD_V128_LOAD32_ZERO || sub == simd.FD_V128_LOAD64_ZERO {
-                q_skip_leb(wasm, &mut cp);
-                q_skip_leb(wasm, &mut cp);
+                test_wasm.skip_leb(wasm, &mut cp);
+                test_wasm.skip_leb(wasm, &mut cp);
             } else if sub >= simd.FD_V128_LOAD8_LANE && sub <= simd.FD_V128_STORE64_LANE {
-                q_skip_leb(wasm, &mut cp);
-                q_skip_leb(wasm, &mut cp);
+                test_wasm.skip_leb(wasm, &mut cp);
+                test_wasm.skip_leb(wasm, &mut cp);
                 cp = cp + 1;
             } else if sub == simd.FD_V128_CONST || sub == simd.FD_I8X16_SHUFFLE {
                 cp = cp + 16;
@@ -152,18 +124,8 @@ fn q_count_u8(xs: &[u8], val: u8) -> u32 {
     return n;
 }
 
-fn q_ir_bytes(lines: &[&str]) -> vec.Vec<u8> {
-    let mut o = vec.Vec::<u8>.new();
-    bytes.push_str(&mut o, "stave.ir 4 \"x86_64-linux-v2\" release checked\n");
-    for i in 0..lines.len() {
-        bytes.push_str(&mut o, lines[i]);
-        o.push(10);
-    }
-    return o;
-}
-
 fn q_emit_target(lines: &[&str], target: u32) -> (model.Module, vec.Vec<u8>) {
-    let src = q_ir_bytes(lines);
+    let src = test_wasm.ir_bytes(lines);
     let mut ld = read.read(src.as_slice());
     debug.assert(ld.ok(), "test IR loads");
     ld.m.target = target;
@@ -392,9 +354,9 @@ test fn vec_bswap_uses_shuffle_not_swizzle() {
     let s16: [u8; 18] = [fd, simd.FD_I8X16_SHUFFLE as% u8, 1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14];
     let s32: [u8; 18] = [fd, simd.FD_I8X16_SHUFFLE as% u8, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12];
     let s64: [u8; 18] = [fd, simd.FD_I8X16_SHUFFLE as% u8, 7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8];
-    debug.assert(q_has_bytes(cd, &s16), "u16x8 bswap shuffle lanes");
-    debug.assert(q_has_bytes(cd, &s32), "u32x4 bswap shuffle lanes");
-    debug.assert(q_has_bytes(cd, &s64), "u64x2 bswap shuffle lanes");
+    debug.assert(test_wasm.has_bytes(cd, &s16), "u16x8 bswap shuffle lanes");
+    debug.assert(test_wasm.has_bytes(cd, &s32), "u32x4 bswap shuffle lanes");
+    debug.assert(test_wasm.has_bytes(cd, &s64), "u64x2 bswap shuffle lanes");
     for fi in 0usize..5 {
         let bf = q_scan_body(w.as_slice(), fi);
         debug.assert(!wremove.contains_u32(bf.fds.as_slice(), simd.FD_I8X16_SWIZZLE), "bswap omits swizzle");
