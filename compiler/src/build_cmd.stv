@@ -1892,7 +1892,11 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
                 }
             }
             if lib && !dp.fired() && !cg.capped { lib_check.check(&mut d, &lib_check.Src.{ fl: fl, md: &md, ds: &ds, sg: &sg, nm: &nm, lx: &lx, set: set, toks: &toks }, &cg); }
+            let before_rec = d.len();
             let (fx, rec_short, lone_short) = recursion.check_all_except(&mut d, &cg, &sg, &ds, &md, &nm, &lx, set, &toks, kr.in_device.as_slice());
+            for k in before_rec..d.len() {
+                if d.code.as_slice()[k] == recursion.LONE { before_graph = before_graph + 1; }
+            }
             rec_fx = fx;
             stats.mark_timed(dump_stats.S_CALLGRAPH, &mut clock, cg.nodes() as u64);
             d.close_stage(diag.AT_CALLGRAPH);

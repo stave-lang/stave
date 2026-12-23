@@ -48,6 +48,7 @@ import std.idx;
 import std.mem;
 import std.vec;
 
+pub const LONE: u16 = 1411;
 const NONE: u32 = idx.NONE;
 
 // The path of fn or method decl d as stage0's checked IR names it (crates/stave-sema/src/lower.rs
@@ -558,7 +559,7 @@ fn lone_recs(d: &mut diag.Diags, g: &callgraph.Graph, cx: &Cx, nms: &Names, skip
         }
         let (f, s, z) = decls.span(ds, nms.md, nms.lx, nms.set, nms.t, dd);
         let lib = api_rec(g, ds, nms.md, nms.t, v);
-        d.begin(1411, if lib then "lib" else if errs then "errors" else "");
+        d.begin(LONE, if lib then "lib" else if errs then "errors" else "");
         d.arg("name", buf.as_slice());
         // a generic fn keeps its marker: an instance the program does not make yet may recurse
         if g.args(v).len() == 0 && !lib && !errs {

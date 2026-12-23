@@ -26,6 +26,7 @@ const TESTS: &str = "import std.debug;\nimport std.vec;\ntest fn plain() { debug
 const TYPE_ERROR: &str = "import std.vec;\nfn main() -> i32 {\n    let v = vec.Vec::<u32>.new();\n    let x: u8 = v.len();\n    v.nothing();\n    return 0;\n}\n";
 const BORROW_ERROR: &str = "import std.vec;\nfn main() -> i32 {\n    let mut v = vec.Vec::<u32>.new();\n    let r = &v;\n    v.push(1);\n    return r.len() as% i32;\n}\n";
 const GRAPH_ERROR: &str = "import std.vec;\nfn grow(v: &mut vec.Vec<u32>) without(alloc) { v.push(1); }\nfn main() -> i32 {\n    let mut v = vec.Vec::<u32>.new();\n    grow(&mut v);\n    return 0;\n}\n";
+const LONE_REC: &str = "import std.io;\nimport std.vec;\nrec fn once(n: u32) -> u32 { return n + 1; }\nrec fn each<T>(v: &vec.Vec<T>) -> usize { return v.len(); }\nrec fn down(n: u32) -> u32 { return if n == 0 then 0u32 else down(n - 1); }\nfn main() -> i32 {\n    let v = vec.Vec::<u32>.filled(3, once(1));\n    let n = each(&v) + down(2) as usize;\n    io.print(f\"{n}\\n\");\n    return 0;\n}\n";
 
 struct Program {
     fl: files.FileList,
@@ -103,6 +104,16 @@ test fn test_builds_are_alike() {
 test fn errors_are_reported_alike() {
     alike(&program("type-error", TYPE_ERROR, "x86_64-linux", false, false), fmt_cmd.EXIT_USER);
     alike(&program("borrow-error", BORROW_ERROR, "x86_64-linux", true, false), fmt_cmd.EXIT_USER);
+}
+
+test fn a_recursion_marker_on_no_cycle_takes_one_run() {
+    for json in [false, true] {
+        let mut p = program("lone-rec", LONE_REC, "x86_64-linux", true, false);
+        p.cli.json = json;
+        alike(&p, fmt_cmd.EXIT_OK);
+        let r = whole(&p);
+        debug.assert(test_kit.has(r.err.as_slice(), "E1411") && test_kit.has(r.err.as_slice(), "once") && test_kit.has(r.err.as_slice(), "each"), "both markers are named");
+    }
 }
 
 test fn a_diagnostic_of_the_graph_checks_takes_every_body() {
