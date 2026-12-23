@@ -38,7 +38,7 @@ base shape
 
 === explain [E0004] ===
 E0004: error (lex-parse)
-rule: unexpected token (the message lists the expected set); only the first per item, the item is dropped
+rule: unexpected token (the message lists the expected set); case `reserved`: a reserved word where an identifier is allowed; only the first per item, the item is dropped
 hole <expected>: token-kinds
 hole <found>: token-kinds
 
@@ -47,8 +47,14 @@ base shape
   label at primary: unexpected <found>
   fix (placeholder): write one of <expected> here, or remove <found>
 
+case reserved
+  message: `<found>` is a reserved word; it cannot be used as a name
+  label at primary: reserved word `<found>`
+  fix (placeholder): rename it: `<found>` is a reserved word
+  help: expected one of: <expected>
+
 === explain [E0004] [--json] ===
-{"code":"E0004","retired":false,"rule":"unexpected token (the message lists the expected set); only the first per item, the item is dropped","severity":"error","area":"lex-parse","located":true,"holes":[{"name":"expected","kind":"token-kinds","choices":[]},{"name":"found","kind":"token-kinds","choices":[]}],"shapes":[{"case":"","message":"unexpected {found}, expected one of: {expected}","labels":[{"at":"primary","text":"unexpected {found}"}],"fix":{"description":"write one of {expected} here, or remove {found}","applicability":"placeholder","edits":[]}}]}
+{"code":"E0004","retired":false,"rule":"unexpected token (the message lists the expected set); case `reserved`: a reserved word where an identifier is allowed; only the first per item, the item is dropped","severity":"error","area":"lex-parse","located":true,"holes":[{"name":"expected","kind":"token-kinds","choices":[]},{"name":"found","kind":"token-kinds","choices":[]}],"shapes":[{"case":"","message":"unexpected {found}, expected one of: {expected}","labels":[{"at":"primary","text":"unexpected {found}"}],"fix":{"description":"write one of {expected} here, or remove {found}","applicability":"placeholder","edits":[]}},{"case":"reserved","message":"`{found}` is a reserved word; it cannot be used as a name","labels":[{"at":"primary","text":"reserved word `{found}`"}],"fix":{"description":"rename it: `{found}` is a reserved word","applicability":"placeholder","edits":[]},"help":"expected one of: {expected}"}]}
 
 === explain [E0005] ===
 E0005: error (lex-parse)
