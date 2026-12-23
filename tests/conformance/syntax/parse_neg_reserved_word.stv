@@ -1,0 +1,11 @@
+//~ PARSE-ONLY
+fn tail_local() { let tail = 1; } //~ ERROR E0004
+fn tail_param(tail: u32) {} //~ ERROR E0004
+fn tail() {} //~ ERROR E0004
+struct S { tail: u32 } //~ ERROR E0004
+fn tail_expr() { let x = tail; } //~ ERROR E0004
+fn tail_alone() { tail; } //~ ERROR E0004
+fn reserved_async() { let async = 1; } //~ ERROR E0004
+fn reserved_effect() { let effect = 1; } //~ ERROR E0004
+fn reserved_invariant() { let invariant = 1; } //~ ERROR E0004
+fn reserved_mut_mut() { let mut mut = 1; } //~ ERROR E0004

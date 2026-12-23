@@ -270,18 +270,22 @@ parse_neg_import.stv:8:9: error[E0004]: unexpected .., expected one of: ., ;, as
 parse_neg_import.stv:9:15: error[E0004]: unexpected as, expected one of: ;
   parse_neg_import.stv:9:15: unexpected as
   fix: write one of ; here, or remove as
-parse_neg_import.stv:10:8: error[E0004]: unexpected self, expected one of: Ident
-  parse_neg_import.stv:10:8: unexpected self
-  fix: write one of Ident here, or remove self
-parse_neg_import.stv:11:10: error[E0004]: unexpected self, expected one of: Ident
-  parse_neg_import.stv:11:10: unexpected self
-  fix: write one of Ident here, or remove self
-parse_neg_import.stv:12:8: error[E0004]: unexpected pub, expected one of: Ident
-  parse_neg_import.stv:12:8: unexpected pub
-  fix: write one of Ident here, or remove pub
-parse_neg_import.stv:13:15: error[E0004]: unexpected fn, expected one of: Ident
-  parse_neg_import.stv:13:15: unexpected fn
-  fix: write one of Ident here, or remove fn
+parse_neg_import.stv:10:8: error[E0004]: `self` is a reserved word; it cannot be used as a name
+  parse_neg_import.stv:10:8: reserved word `self`
+  fix: rename it: `self` is a reserved word
+  help: expected one of: Ident
+parse_neg_import.stv:11:10: error[E0004]: `self` is a reserved word; it cannot be used as a name
+  parse_neg_import.stv:11:10: reserved word `self`
+  fix: rename it: `self` is a reserved word
+  help: expected one of: Ident
+parse_neg_import.stv:12:8: error[E0004]: `pub` is a reserved word; it cannot be used as a name
+  parse_neg_import.stv:12:8: reserved word `pub`
+  fix: rename it: `pub` is a reserved word
+  help: expected one of: Ident
+parse_neg_import.stv:13:15: error[E0004]: `fn` is a reserved word; it cannot be used as a name
+  parse_neg_import.stv:13:15: reserved word `fn`
+  fix: rename it: `fn` is a reserved word
+  help: expected one of: Ident
 parse_neg_import.stv:15:1: error[E0004]: unexpected import, expected one of: ., ;, as
   parse_neg_import.stv:15:1: unexpected import
   fix: write one of ., ;, as here, or remove import
@@ -470,9 +474,10 @@ parse_neg_rec_without.stv:11:11: error[E0004]: unexpected rec, expected one of: 
 parse_neg_rec_without.stv:12:23: error[E0004]: unexpected without, expected one of: ->, ;, needs
   parse_neg_rec_without.stv:12:23: unexpected without
   fix: write one of ->, ;, needs here, or remove without
-parse_neg_rec_without.stv:16:13: error[E0004]: unexpected rec, expected one of: !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~
-  parse_neg_rec_without.stv:16:13: unexpected rec
-  fix: write one of !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~ here, or remove rec
+parse_neg_rec_without.stv:16:13: error[E0004]: `rec` is a reserved word; it cannot be used as a name
+  parse_neg_rec_without.stv:16:13: reserved word `rec`
+  fix: rename it: `rec` is a reserved word
+  help: expected one of: !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~
 parse_neg_rec_without.stv:20:20: error[E0004]: unexpected ), expected one of: Ident, rec, unsafe
   parse_neg_rec_without.stv:20:20: unexpected )
   fix: write one of Ident, rec, unsafe here, or remove )
@@ -494,6 +499,47 @@ parse_neg_rec_without.stv:25:24: error[E0004]: unexpected ., expected one of: ),
 parse_neg_rec_without.stv:27:31: error[E0004]: unexpected without, expected one of: {
   parse_neg_rec_without.stv:27:31: unexpected without
   fix: write one of { here, or remove without
+=== conformance/syntax/parse_neg_reserved_word.stv
+parse_neg_reserved_word.stv:2:23: error[E0004]: `tail` is a reserved word; it cannot be used as a name
+  parse_neg_reserved_word.stv:2:23: reserved word `tail`
+  fix: rename it: `tail` is a reserved word
+  help: expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
+parse_neg_reserved_word.stv:3:15: error[E0004]: `tail` is a reserved word; it cannot be used as a name
+  parse_neg_reserved_word.stv:3:15: reserved word `tail`
+  fix: rename it: `tail` is a reserved word
+  help: expected one of: &, ), Ident, self
+parse_neg_reserved_word.stv:4:4: error[E0004]: `tail` is a reserved word; it cannot be used as a name
+  parse_neg_reserved_word.stv:4:4: reserved word `tail`
+  fix: rename it: `tail` is a reserved word
+  help: expected one of: Ident
+parse_neg_reserved_word.stv:5:12: error[E0004]: `tail` is a reserved word; it cannot be used as a name
+  parse_neg_reserved_word.stv:5:12: reserved word `tail`
+  fix: rename it: `tail` is a reserved word
+  help: expected one of: Ident, pub, }
+parse_neg_reserved_word.stv:6:26: error[E0004]: `tail` is a reserved word; it cannot be used as a name
+  parse_neg_reserved_word.stv:6:26: reserved word `tail`
+  fix: rename it: `tail` is a reserved word
+  help: expected one of: !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~
+parse_neg_reserved_word.stv:7:19: error[E0004]: `tail` is a reserved word; it cannot be used as a name
+  parse_neg_reserved_word.stv:7:19: reserved word `tail`
+  fix: rename it: `tail` is a reserved word
+  help: expected one of: !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, break, continue, emulate, false, fn, for, if, let, loop, match, return, scope, self, spawn, strict, true, unsafe, while, {, }, ~
+parse_neg_reserved_word.stv:8:27: error[E0004]: `async` is a reserved word; it cannot be used as a name
+  parse_neg_reserved_word.stv:8:27: reserved word `async`
+  fix: rename it: `async` is a reserved word
+  help: expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
+parse_neg_reserved_word.stv:9:28: error[E0004]: `effect` is a reserved word; it cannot be used as a name
+  parse_neg_reserved_word.stv:9:28: reserved word `effect`
+  fix: rename it: `effect` is a reserved word
+  help: expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
+parse_neg_reserved_word.stv:10:31: error[E0004]: `invariant` is a reserved word; it cannot be used as a name
+  parse_neg_reserved_word.stv:10:31: reserved word `invariant`
+  fix: rename it: `invariant` is a reserved word
+  help: expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
+parse_neg_reserved_word.stv:11:33: error[E0004]: `mut` is a reserved word; it cannot be used as a name
+  parse_neg_reserved_word.stv:11:33: reserved word `mut`
+  fix: rename it: `mut` is a reserved word
+  help: expected one of: Ident
 === conformance/syntax/parse_neg_ret_fn_clause.stv
 parse_neg_ret_fn_clause.stv:5:16: error[E0030]: `needs` after a returned fn type is ambiguous: parenthesize
   parse_neg_ret_fn_clause.stv:5:16: the returned fn type's `needs`, or the fn's own?
@@ -627,9 +673,10 @@ parse_neg_stmts.stv:24:41: error[E0004]: unexpected ;, expected one of: else
 parse_neg_stmts.stv:25:40: error[E0004]: unexpected }, expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
   parse_neg_stmts.stv:25:40: unexpected }
   fix: write one of (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true here, or remove }
-parse_neg_stmts.stv:26:19: error[E0004]: unexpected tail, expected one of: !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, break, continue, emulate, false, fn, for, if, let, loop, match, return, scope, self, spawn, strict, true, unsafe, while, {, }, ~
-  parse_neg_stmts.stv:26:19: unexpected tail
-  fix: write one of !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, break, continue, emulate, false, fn, for, if, let, loop, match, return, scope, self, spawn, strict, true, unsafe, while, {, }, ~ here, or remove tail
+parse_neg_stmts.stv:26:19: error[E0004]: `tail` is a reserved word; it cannot be used as a name
+  parse_neg_stmts.stv:26:19: reserved word `tail`
+  fix: rename it: `tail` is a reserved word
+  help: expected one of: !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, break, continue, emulate, false, fn, for, if, let, loop, match, return, scope, self, spawn, strict, true, unsafe, while, {, }, ~
 parse_neg_stmts.stv:27:54: error[E0004]: unexpected ), expected one of: ,
   parse_neg_stmts.stv:27:54: unexpected )
   fix: write one of , here, or remove )
@@ -826,91 +873,119 @@ refine_e0014.stv:20:15: error[E0014]: struct literal or pattern after `S` needs 
   fix: write `S.{ ... }`
   edit refine_e0014.stv:20:15 (1 byte): ".{"
 === conformance/syntax/reserved_async.stv
-reserved_async.stv:4:8: error[E0004]: unexpected async, expected one of: Ident
-  reserved_async.stv:4:8: unexpected async
-  fix: write one of Ident here, or remove async
-reserved_async.stv:5:12: error[E0004]: unexpected await, expected one of: Ident
-  reserved_async.stv:5:12: unexpected await
-  fix: write one of Ident here, or remove await
-reserved_async.stv:6:18: error[E0004]: unexpected yield, expected one of: Ident
-  reserved_async.stv:6:18: unexpected yield
-  fix: write one of Ident here, or remove yield
-reserved_async.stv:7:4: error[E0004]: unexpected async, expected one of: Ident
-  reserved_async.stv:7:4: unexpected async
-  fix: write one of Ident here, or remove async
-reserved_async.stv:8:4: error[E0004]: unexpected await, expected one of: Ident
-  reserved_async.stv:8:4: unexpected await
-  fix: write one of Ident here, or remove await
-reserved_async.stv:9:4: error[E0004]: unexpected yield, expected one of: Ident
-  reserved_async.stv:9:4: unexpected yield
-  fix: write one of Ident here, or remove yield
-reserved_async.stv:10:15: error[E0004]: unexpected async, expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
-  reserved_async.stv:10:15: unexpected async
-  fix: write one of (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true here, or remove async
-reserved_async.stv:11:15: error[E0004]: unexpected await, expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
-  reserved_async.stv:11:15: unexpected await
-  fix: write one of (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true here, or remove await
-reserved_async.stv:12:15: error[E0004]: unexpected yield, expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
-  reserved_async.stv:12:15: unexpected yield
-  fix: write one of (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true here, or remove yield
-reserved_async.stv:13:7: error[E0004]: unexpected async, expected one of: &, ), Ident, self
-  reserved_async.stv:13:7: unexpected async
-  fix: write one of &, ), Ident, self here, or remove async
-reserved_async.stv:14:7: error[E0004]: unexpected await, expected one of: &, ), Ident, self
-  reserved_async.stv:14:7: unexpected await
-  fix: write one of &, ), Ident, self here, or remove await
-reserved_async.stv:15:7: error[E0004]: unexpected yield, expected one of: &, ), Ident, self
-  reserved_async.stv:15:7: unexpected yield
-  fix: write one of &, ), Ident, self here, or remove yield
-reserved_async.stv:16:13: error[E0004]: unexpected async, expected one of: Ident, pub, }
-  reserved_async.stv:16:13: unexpected async
-  fix: write one of Ident, pub, } here, or remove async
-reserved_async.stv:17:13: error[E0004]: unexpected await, expected one of: Ident, pub, }
-  reserved_async.stv:17:13: unexpected await
-  fix: write one of Ident, pub, } here, or remove await
-reserved_async.stv:18:13: error[E0004]: unexpected yield, expected one of: Ident, pub, }
-  reserved_async.stv:18:13: unexpected yield
-  fix: write one of Ident, pub, } here, or remove yield
+reserved_async.stv:4:8: error[E0004]: `async` is a reserved word; it cannot be used as a name
+  reserved_async.stv:4:8: reserved word `async`
+  fix: rename it: `async` is a reserved word
+  help: expected one of: Ident
+reserved_async.stv:5:12: error[E0004]: `await` is a reserved word; it cannot be used as a name
+  reserved_async.stv:5:12: reserved word `await`
+  fix: rename it: `await` is a reserved word
+  help: expected one of: Ident
+reserved_async.stv:6:18: error[E0004]: `yield` is a reserved word; it cannot be used as a name
+  reserved_async.stv:6:18: reserved word `yield`
+  fix: rename it: `yield` is a reserved word
+  help: expected one of: Ident
+reserved_async.stv:7:4: error[E0004]: `async` is a reserved word; it cannot be used as a name
+  reserved_async.stv:7:4: reserved word `async`
+  fix: rename it: `async` is a reserved word
+  help: expected one of: Ident
+reserved_async.stv:8:4: error[E0004]: `await` is a reserved word; it cannot be used as a name
+  reserved_async.stv:8:4: reserved word `await`
+  fix: rename it: `await` is a reserved word
+  help: expected one of: Ident
+reserved_async.stv:9:4: error[E0004]: `yield` is a reserved word; it cannot be used as a name
+  reserved_async.stv:9:4: reserved word `yield`
+  fix: rename it: `yield` is a reserved word
+  help: expected one of: Ident
+reserved_async.stv:10:15: error[E0004]: `async` is a reserved word; it cannot be used as a name
+  reserved_async.stv:10:15: reserved word `async`
+  fix: rename it: `async` is a reserved word
+  help: expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
+reserved_async.stv:11:15: error[E0004]: `await` is a reserved word; it cannot be used as a name
+  reserved_async.stv:11:15: reserved word `await`
+  fix: rename it: `await` is a reserved word
+  help: expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
+reserved_async.stv:12:15: error[E0004]: `yield` is a reserved word; it cannot be used as a name
+  reserved_async.stv:12:15: reserved word `yield`
+  fix: rename it: `yield` is a reserved word
+  help: expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
+reserved_async.stv:13:7: error[E0004]: `async` is a reserved word; it cannot be used as a name
+  reserved_async.stv:13:7: reserved word `async`
+  fix: rename it: `async` is a reserved word
+  help: expected one of: &, ), Ident, self
+reserved_async.stv:14:7: error[E0004]: `await` is a reserved word; it cannot be used as a name
+  reserved_async.stv:14:7: reserved word `await`
+  fix: rename it: `await` is a reserved word
+  help: expected one of: &, ), Ident, self
+reserved_async.stv:15:7: error[E0004]: `yield` is a reserved word; it cannot be used as a name
+  reserved_async.stv:15:7: reserved word `yield`
+  fix: rename it: `yield` is a reserved word
+  help: expected one of: &, ), Ident, self
+reserved_async.stv:16:13: error[E0004]: `async` is a reserved word; it cannot be used as a name
+  reserved_async.stv:16:13: reserved word `async`
+  fix: rename it: `async` is a reserved word
+  help: expected one of: Ident, pub, }
+reserved_async.stv:17:13: error[E0004]: `await` is a reserved word; it cannot be used as a name
+  reserved_async.stv:17:13: reserved word `await`
+  fix: rename it: `await` is a reserved word
+  help: expected one of: Ident, pub, }
+reserved_async.stv:18:13: error[E0004]: `yield` is a reserved word; it cannot be used as a name
+  reserved_async.stv:18:13: reserved word `yield`
+  fix: rename it: `yield` is a reserved word
+  help: expected one of: Ident, pub, }
 === conformance/syntax/reserved_words.stv
-reserved_words.stv:4:4: error[E0004]: unexpected rec, expected one of: Ident
-  reserved_words.stv:4:4: unexpected rec
-  fix: write one of Ident here, or remove rec
-reserved_words.stv:5:15: error[E0004]: unexpected without, expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
-  reserved_words.stv:5:15: unexpected without
-  fix: write one of (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true here, or remove without
-reserved_words.stv:6:15: error[E0004]: unexpected invariant, expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
-  reserved_words.stv:6:15: unexpected invariant
-  fix: write one of (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true here, or remove invariant
-reserved_words.stv:7:7: error[E0004]: unexpected decreases, expected one of: &, ), Ident, self
-  reserved_words.stv:7:7: unexpected decreases
-  fix: write one of &, ), Ident, self here, or remove decreases
-reserved_words.stv:8:12: error[E0004]: unexpected ghost, expected one of: Ident, pub, }
-  reserved_words.stv:8:12: unexpected ghost
-  fix: write one of Ident, pub, } here, or remove ghost
-reserved_words.stv:9:19: error[E0004]: unexpected pure, expected one of: !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~
-  reserved_words.stv:9:19: unexpected pure
-  fix: write one of !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~ here, or remove pure
-reserved_words.stv:10:12: error[E0004]: unexpected spec, expected one of: &, (, *, Ident, Self, [, fn
-  reserved_words.stv:10:12: unexpected spec
-  fix: write one of &, (, *, Ident, Self, [, fn here, or remove spec
-reserved_words.stv:11:15: error[E0004]: unexpected forall, expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
-  reserved_words.stv:11:15: unexpected forall
-  fix: write one of (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true here, or remove forall
-reserved_words.stv:12:13: error[E0004]: unexpected exists, expected one of: Ident, }
-  reserved_words.stv:12:13: unexpected exists
-  fix: write one of Ident, } here, or remove exists
-reserved_words.stv:13:15: error[E0004]: unexpected derive, expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
-  reserved_words.stv:13:15: unexpected derive
-  fix: write one of (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true here, or remove derive
-reserved_words.stv:14:15: error[E0004]: unexpected effect, expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
-  reserved_words.stv:14:15: unexpected effect
-  fix: write one of (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true here, or remove effect
-reserved_words.stv:15:4: error[E0004]: unexpected effect, expected one of: Ident
-  reserved_words.stv:15:4: unexpected effect
-  fix: write one of Ident here, or remove effect
-reserved_words.stv:16:12: error[E0004]: unexpected effect, expected one of: Ident, pub, }
-  reserved_words.stv:16:12: unexpected effect
-  fix: write one of Ident, pub, } here, or remove effect
+reserved_words.stv:4:4: error[E0004]: `rec` is a reserved word; it cannot be used as a name
+  reserved_words.stv:4:4: reserved word `rec`
+  fix: rename it: `rec` is a reserved word
+  help: expected one of: Ident
+reserved_words.stv:5:15: error[E0004]: `without` is a reserved word; it cannot be used as a name
+  reserved_words.stv:5:15: reserved word `without`
+  fix: rename it: `without` is a reserved word
+  help: expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
+reserved_words.stv:6:15: error[E0004]: `invariant` is a reserved word; it cannot be used as a name
+  reserved_words.stv:6:15: reserved word `invariant`
+  fix: rename it: `invariant` is a reserved word
+  help: expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
+reserved_words.stv:7:7: error[E0004]: `decreases` is a reserved word; it cannot be used as a name
+  reserved_words.stv:7:7: reserved word `decreases`
+  fix: rename it: `decreases` is a reserved word
+  help: expected one of: &, ), Ident, self
+reserved_words.stv:8:12: error[E0004]: `ghost` is a reserved word; it cannot be used as a name
+  reserved_words.stv:8:12: reserved word `ghost`
+  fix: rename it: `ghost` is a reserved word
+  help: expected one of: Ident, pub, }
+reserved_words.stv:9:19: error[E0004]: `pure` is a reserved word; it cannot be used as a name
+  reserved_words.stv:9:19: reserved word `pure`
+  fix: rename it: `pure` is a reserved word
+  help: expected one of: !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, false, fn, if, match, self, true, unsafe, ~
+reserved_words.stv:10:12: error[E0004]: `spec` is a reserved word; it cannot be used as a name
+  reserved_words.stv:10:12: reserved word `spec`
+  fix: rename it: `spec` is a reserved word
+  help: expected one of: &, (, *, Ident, Self, [, fn
+reserved_words.stv:11:15: error[E0004]: `forall` is a reserved word; it cannot be used as a name
+  reserved_words.stv:11:15: reserved word `forall`
+  fix: rename it: `forall` is a reserved word
+  help: expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
+reserved_words.stv:12:13: error[E0004]: `exists` is a reserved word; it cannot be used as a name
+  reserved_words.stv:12:13: reserved word `exists`
+  fix: rename it: `exists` is a reserved word
+  help: expected one of: Ident, }
+reserved_words.stv:13:15: error[E0004]: `derive` is a reserved word; it cannot be used as a name
+  reserved_words.stv:13:15: reserved word `derive`
+  fix: rename it: `derive` is a reserved word
+  help: expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
+reserved_words.stv:14:15: error[E0004]: `effect` is a reserved word; it cannot be used as a name
+  reserved_words.stv:14:15: reserved word `effect`
+  fix: rename it: `effect` is a reserved word
+  help: expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
+reserved_words.stv:15:4: error[E0004]: `effect` is a reserved word; it cannot be used as a name
+  reserved_words.stv:15:4: reserved word `effect`
+  fix: rename it: `effect` is a reserved word
+  help: expected one of: Ident
+reserved_words.stv:16:12: error[E0004]: `effect` is a reserved word; it cannot be used as a name
+  reserved_words.stv:16:12: reserved word `effect`
+  fix: rename it: `effect` is a reserved word
+  help: expected one of: Ident, pub, }
 === conformance/syntax/rustism_E0019.stv
 rustism_E0019.stv:4:5: error[E0019]: `if let` is not Stave: use `match`
   rustism_E0019.stv:4:5: `if let` here
@@ -1101,9 +1176,10 @@ v07_contracts.stv:40:48: error[E0004]: unexpected needs, expected one of: ensure
 v07_contracts.stv:44:38: error[E0004]: unexpected Ident, expected one of: (
   v07_contracts.stv:44:38: unexpected Ident
   fix: write one of ( here, or remove Ident
-v07_contracts.stv:48:4: error[E0004]: unexpected requires, expected one of: Ident
-  v07_contracts.stv:48:4: unexpected requires
-  fix: write one of Ident here, or remove requires
+v07_contracts.stv:48:4: error[E0004]: `requires` is a reserved word; it cannot be used as a name
+  v07_contracts.stv:48:4: reserved word `requires`
+  fix: rename it: `requires` is a reserved word
+  help: expected one of: Ident
 v07_contracts.stv:50:30: error[E0004]: unexpected requires, expected one of: ;, needs
   v07_contracts.stv:50:30: unexpected requires
   fix: write one of ;, needs here, or remove requires
@@ -1137,6 +1213,7 @@ v07_static.stv:8:16: error[E0004]: unexpected =, expected one of: :
 v07_static.stv:10:20: error[E0004]: unexpected ;, expected one of: =
   v07_static.stv:10:20: unexpected ;
   fix: write one of = here, or remove ;
-v07_static.stv:12:12: error[E0004]: unexpected mut, expected one of: Ident
-  v07_static.stv:12:12: unexpected mut
-  fix: write one of Ident here, or remove mut
+v07_static.stv:12:12: error[E0004]: `mut` is a reserved word; it cannot be used as a name
+  v07_static.stv:12:12: reserved word `mut`
+  fix: rename it: `mut` is a reserved word
+  help: expected one of: Ident

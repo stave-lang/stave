@@ -44,7 +44,9 @@ E0501; a private field such as `Soa.len` is written only by `&mut self` methods)
 by unsafe code is undefined behaviour (LANG.md §3, the protected `&` param; borrow-model.md M21,
 M23). This is fact O1 of
 borrow-model.md "What a pass may assume", which is per byte: T may hold an `UnsafeCell` in
-another field. So the claim holds for every
+another field. For unsigned `shr x k` with a constant shift `0 <= k < width`, logical right
+shift clears the top `k` bits of a value at most `MAX`, so the result is at most `MAX >> k`. So
+the claim holds for every
 execution without undefined behaviour; one with it has no meaning to keep.
 
 **Argument.** Suppose some execution of the program with checks removed differs from the

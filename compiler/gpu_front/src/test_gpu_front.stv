@@ -304,6 +304,18 @@ test fn test_pparse_item_recovery_and_syn_diags() {
     assert_syn_case(&t, &d, "struct Unit;", 26, pparse.CASE_UNIT);
     assert_syn_case(&t, &d, "fn bad_bang() -> ! {}", 27, pparse.CASE_RET);
     assert_syn_case(&t, &d, "fn bad_impl(x: impl Copy) {}", 28, pparse.CASE_NONE);
+    assert_syn_case(&t, &d, "fn tail() {}", 4, pparse.CASE_RESERVED);
+    assert_syn_case(&t, &d, "fn f() { let tail = 1; }", 4, pparse.CASE_RESERVED);
+    assert_syn_case(&t, &d, "fn\nstruct S {}\n", 4, pparse.CASE_RESERVED);
+    let r_eof = mem.str_bytes("fn\n");
+    let po_eof = pparse.parse_with(&t, r_eof, &plex.lex_with(&d, r_eof, 3), pparse.default_opts());
+    debug.assert(po_eof.diags.len() == 1 && po_eof.diags.as_slice()[0].code == 4 && po_eof.diags.as_slice()[0].case_id == pparse.CASE_NONE, "truncated item at EOF stays CASE_NONE");
+    let r_num = mem.str_bytes("fn f() { let x = 1 2; }");
+    let po_num = pparse.parse_with(&t, r_num, &plex.lex_with(&d, r_num, 3), pparse.default_opts());
+    debug.assert(po_num.diags.len() == 1 && po_num.diags.as_slice()[0].code == 4 && po_num.diags.as_slice()[0].case_id == pparse.CASE_NONE, "non-keyword stays CASE_NONE");
+    let r_asp = mem.str_bytes("fn f() { let as% = 1; }");
+    let po_asp = pparse.parse_with(&t, r_asp, &plex.lex_with(&d, r_asp, 3), pparse.default_opts());
+    debug.assert(po_asp.diags.len() == 1 && po_asp.diags.as_slice()[0].code == 4 && po_asp.diags.as_slice()[0].case_id == pparse.CASE_NONE, "as% operator stays CASE_NONE");
     assert_syn_case(&t, &d, "fn bad_ret_fn() -> fn() needs(avx2) {}", 30, pparse.CASE_NONE);
     assert_syn_case(&t, &d, "fn open_end(a: usize) { let r = a..; }", 31, pparse.CASE_NONE);
     let sub = mem.str_bytes("fn suffix(xs: &[u32], a: usize) -> &[u32] from xs { return &xs[a..]; }\n");

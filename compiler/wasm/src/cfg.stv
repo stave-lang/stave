@@ -357,13 +357,31 @@ fn resolve_consumed_val(cx: &isel.Cx, i: usize, pos: usize, o: usize) -> u32 {
             if st != NONE && cx.repr(st).kind == abi.RK_FAT { return v; }
         }
         let (kind, base, _) = cx.resolve_ptr_operand(o);
-        if kind == isel.PTR_SP32 { return NONE; }
+        if kind == isel.PTR_SP32 || kind == isel.PTR_CONST32 { return NONE; }
         return base;
     }
     return v;
 }
 
-// Returns `0` if not inlineable, `1` if `EFF_PURE`, `2` if `EFF_READ`.
+fn is_static_elem_inlineable(cx: &isel.Cx, i: usize) -> bool {
+    let m = cx.m;
+    if m.ins_op.as_slice()[i] != tk.IR_T_ADDR_DOT_ELEM || m.ins_opnd_n.as_slice()[i] != 2 { return false; }
+    let res = m.ins_res.as_slice()[i];
+    if res == NONE || (res as usize) >= cx.ptr_i32_local.len() || !cx.ptr_i32_local.as_slice()[res as usize] { return false; }
+    let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+    let pt = cx.oty(ol);
+    if pt == NONE { return false; }
+    let inner = vtypes.pointee(m, pt);
+    let itag = m.types.tag_of(inner);
+    if itag == types.TK_SLICE { return false; }
+    let (pkind, _, _) = cx.resolve_ptr_operand(ol);
+    if pkind != isel.PTR_CONST32 { return false; }
+    if m.opnd_kind.as_slice()[ol + 1] != model.O_VALUE || !cx.is_u32_bounded(ol + 1) { return false; }
+    let elem = if itag == types.TK_ARRAY then m.types.a_of(inner) else inner;
+    let stride = cx.l.size(elem);
+    return stride > 0 && stride <= 0xffff_ffffu64;
+}
+
 fn inline_eff(cx: &mut isel.Cx, i: usize, use_vec: bool) -> u8 {
     let m = cx.m;
     let op = m.ins_op.as_slice()[i];
@@ -459,6 +477,9 @@ fn inline_eff(cx: &mut isel.Cx, i: usize, use_vec: bool) -> u8 {
         return 0;
     }
 
+    if is_static_elem_inlineable(cx, i) {
+        return 1;
+    }
     if (res as usize) < cx.ptr_i32_local.len() && cx.ptr_i32_local.as_slice()[res as usize] {
         return 0;
     }
@@ -782,6 +803,147 @@ fn bs_clr(bs: &mut [u64], v: usize) {
     bs[v >> 6] = bs[v >> 6] & ((1u64 << ((v & 63) as u64)) ^ 0xffff_ffff_ffff_ffffu64);
 }
 
+fn is_unsigned_i64(cx: &isel.Cx, v: u32) -> bool {
+    let t = cx.vty(v);
+    let c = vtypes.classify(cx.m, t);
+    return c.k == vtypes.K_INT && !c.signed && c.bits == 64;
+}
+
+fn match_add_pv_const(cx: &isel.Cx, def_kind: &[u8], def_ins: &[u32], o: usize, pv: u32, allow_wrap: bool) -> (bool, u64) {
+    let m = cx.m;
+    if m.opnd_kind.as_slice()[o] != model.O_VALUE { return (false, 0); }
+    let sv = m.opnd_id.as_slice()[o];
+    if def_kind[sv as usize] != 2 || !is_unsigned_i64(cx, sv) { return (false, 0); }
+    let di = def_ins[sv as usize] as usize;
+    let op = m.ins_op.as_slice()[di];
+    if op != tk.IR_T_KW_ADD && !(allow_wrap && op == tk.IR_T_ADD_DOT_WRAP) { return (false, 0); }
+    if m.ins_opnd_n.as_slice()[di] != 2 { return (false, 0); }
+    let ol = m.ins_opnd_lo.as_slice()[di] as usize;
+    let (kc1, khi1, klo1) = cx.int_const(ol + 1);
+    if kc1 && khi1 == 0 && m.opnd_kind.as_slice()[ol] == model.O_VALUE && m.opnd_id.as_slice()[ol] == pv {
+        return (true, klo1);
+    }
+    let (kc0, khi0, klo0) = cx.int_const(ol);
+    if kc0 && khi0 == 0 && m.opnd_kind.as_slice()[ol + 1] == model.O_VALUE && m.opnd_id.as_slice()[ol + 1] == pv {
+        return (true, klo0);
+    }
+    return (false, 0);
+}
+
+fn loop_guard_bounds_step(cx: &isel.Cx, bd: &blocks.Body, irg: &ir_cfg.Cfg, def_kind: &[u8], def_ins: &[u32], in_edge_cnt: &[u32], bi: usize, pv: u32, pred: usize, step: u64) -> bool {
+    let m = cx.m;
+    let b = bd.blo + bi;
+    if m.blk_tkind.as_slice()[b] != model.TM_CBR || m.blk_tgt_n.as_slice()[b] < 2 { return false; }
+    let tl0 = m.blk_tgt_lo.as_slice()[b] as usize;
+    let tb = m.tgt_blk.as_slice()[tl0] as usize;
+    let fb = m.tgt_blk.as_slice()[tl0 + 1] as usize;
+    if tb == fb || tb == bi || tb >= bd.nb || in_edge_cnt[tb] != 1 { return false; }
+    if !irg.dominates(tb, pred) { return false; }
+    let top = m.blk_topnd.as_slice()[b];
+    if top == NONE || m.opnd_kind.as_slice()[top as usize] != model.O_VALUE { return false; }
+    let cv = m.opnd_id.as_slice()[top as usize];
+    if def_kind[cv as usize] != 2 { return false; }
+    let ci = def_ins[cv as usize] as usize;
+    let cop = m.ins_op.as_slice()[ci];
+    if m.ins_opnd_n.as_slice()[ci] != 2 { return false; }
+    let col = m.ins_opnd_lo.as_slice()[ci] as usize;
+    let mut lt = false;
+    let mut lo = col;
+    let mut hi = col + 1;
+    if cop == tk.IR_T_KW_LT {
+        lt = true;
+    } else if cop == tk.IR_T_KW_LE {
+        lt = false;
+    } else if cop == tk.IR_T_KW_GT {
+        lt = true;
+        lo = col + 1;
+        hi = col;
+    } else if cop == tk.IR_T_KW_GE {
+        lt = false;
+        lo = col + 1;
+        hi = col;
+    } else {
+        return false;
+    }
+    if m.opnd_kind.as_slice()[lo] == model.O_VALUE {
+        if !is_unsigned_i64(cx, m.opnd_id.as_slice()[lo]) { return false; }
+    } else {
+        let (kc, khi, _) = cx.int_const(lo);
+        if !kc || khi != 0 { return false; }
+    }
+    if m.opnd_kind.as_slice()[hi] == model.O_VALUE {
+        if !is_unsigned_i64(cx, m.opnd_id.as_slice()[hi]) { return false; }
+    } else {
+        let (kc, khi, _) = cx.int_const(hi);
+        if !kc || khi != 0 { return false; }
+    }
+    if cx.is_u32_bounded(hi) {
+        if lt && step == 1 && m.opnd_kind.as_slice()[lo] == model.O_VALUE && m.opnd_id.as_slice()[lo] == pv {
+            return true;
+        }
+        let (ok_a, k) = match_add_pv_const(cx, def_kind, def_ins, lo, pv, false);
+        if ok_a && k > 0 && k <= 0xffff_ffffu64 {
+            if (!lt && step <= k) || (lt && step <= k + 1) { return true; }
+        }
+    }
+    if lt && m.opnd_kind.as_slice()[lo] == model.O_VALUE && m.opnd_id.as_slice()[lo] == pv && m.opnd_kind.as_slice()[hi] == model.O_VALUE {
+        let hv = m.opnd_id.as_slice()[hi];
+        if def_kind[hv as usize] == 2 {
+            let si = def_ins[hv as usize] as usize;
+            if m.ins_op.as_slice()[si] == tk.IR_T_SUB_DOT_SAT && m.ins_opnd_n.as_slice()[si] == 2 {
+                let sol = m.ins_opnd_lo.as_slice()[si] as usize;
+                let (kc, khi, klo) = cx.int_const(sol + 1);
+                if kc && khi == 0 && klo <= 0xffff_ffffu64 && cx.is_u32_bounded(sol) && step <= klo + 1 {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn mark_u32_bounded_insts(cx: &mut isel.Cx, il: usize, ih: usize) -> bool {
+    let m = cx.m;
+    let mut changed = false;
+    for i in il..ih {
+        let res = m.ins_res.as_slice()[i];
+        if res == NONE { continue; }
+        let ru = res as usize;
+        if cx.u32_bounded.as_slice()[ru] || !is_unsigned_i64(cx, res) { continue; }
+        let op = m.ins_op.as_slice()[i];
+        let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+        let on = m.ins_opnd_n.as_slice()[i] as usize;
+        let mut ok_u32 = false;
+        if op == tk.IR_T_SLICE_DOT_LEN && on == 1 {
+            let st = cx.oty(ol);
+            if st != NONE {
+                let inner = if m.types.tag_of(st) == types.TK_REF then m.types.b_of(st) else st;
+                if m.types.tag_of(inner) == types.TK_SLICE && cx.l.size(m.types.a_of(inner)) >= 1 {
+                    ok_u32 = true;
+                }
+            }
+        } else if (op == tk.IR_T_SUB_DOT_SAT || op == tk.IR_T_KW_SUB || op == tk.IR_T_KW_DIV) && on == 2 {
+            ok_u32 = cx.is_u32_bounded(ol);
+        } else if op == tk.IR_T_KW_AND && on == 2 {
+            ok_u32 = cx.is_u32_bounded(ol) || cx.is_u32_bounded(ol + 1);
+        } else if op == tk.IR_T_KW_REM && on == 2 {
+            ok_u32 = cx.is_u32_bounded(ol + 1);
+        } else if op == tk.IR_T_KW_SHR && on == 2 {
+            let (kc, khi, klo) = cx.int_const(ol + 1);
+            ok_u32 = cx.is_u32_bounded(ol) || (kc && khi == 0 && klo >= 32 && klo < 64);
+        } else if op == tk.IR_T_KW_SELECT && on == 3 {
+            ok_u32 = cx.is_u32_bounded(ol + 1) && cx.is_u32_bounded(ol + 2);
+        } else if (op == tk.IR_T_KW_CAST || op == tk.IR_T_CAST_DOT_WRAP) && on == 1 {
+            ok_u32 = cx.is_u32_bounded(ol);
+        }
+        if ok_u32 {
+            cx.u32_bounded.as_mut_slice()[ru] = true;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
 fn analyze_and_alloc_locals(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32], p0: u32, pn: u32) {
     let m = cx.m;
     let nv = cx.nv;
@@ -818,6 +980,17 @@ fn analyze_and_alloc_locals(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32], p0:
                     slot_grp.as_mut_slice()[ru] = res;
                     cx.ptr_root.as_mut_slice()[ru] = res;
                     cx.ptr_disp.as_mut_slice()[ru] = 0;
+                } else if op == tk.IR_T_INTR {
+                    let iid = m.ins_intr.as_slice()[i] as usize;
+                    if iid < m.intr.rows() && m.intr.row(iid).eq(mem.str_bytes("static_addr")) {
+                        let (kc, khi, klo) = cx.int_const(ol);
+                        if kc && khi == 0 && klo < (cx.env.static_addr.len() as u64) {
+                            cx.static_idx.as_mut_slice()[ru] = klo as% u32;
+                            slot_grp.as_mut_slice()[ru] = res;
+                            cx.ptr_root.as_mut_slice()[ru] = res;
+                            cx.ptr_disp.as_mut_slice()[ru] = 0;
+                        }
+                    }
                 } else if (op == tk.IR_T_KW_CAST || op == tk.IR_T_CAST_DOT_WRAP) && ty != NONE && cx.repr(ty).kind == abi.RK_I64 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
                     let sx = m.opnd_id.as_slice()[ol];
                     let st = cx.vty(sx);
@@ -866,7 +1039,15 @@ fn analyze_and_alloc_locals(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32], p0:
                 }
 
                 let inner = vtypes.pointee(m, pt);
-                if op == tk.IR_T_ADDR_DOT_ELEM && m.types.tag_of(inner) == types.TK_SLICE { continue; }
+                if op == tk.IR_T_ADDR_DOT_ELEM && m.types.tag_of(inner) == types.TK_SLICE {
+                    let elem = m.types.a_of(inner);
+                    if cx.l.size(elem) <= 0xffff_ffffu64 && slot_grp.as_slice()[ru] == NONE {
+                        slot_grp.as_mut_slice()[ru] = res;
+                        cx.ptr_root.as_mut_slice()[ru] = res;
+                        cx.ptr_disp.as_mut_slice()[ru] = 0;
+                    }
+                    continue;
+                }
                 let sg = slot_grp.as_slice()[bu];
                 slot_grp.as_mut_slice()[ru] = sg;
 
@@ -969,19 +1150,8 @@ fn analyze_and_alloc_locals(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32], p0:
         }
     }
 
-    // 3. Liveness worklist after pointer folding & `ext32` elision: find dead pure ops + dead block params.
-    let mut alive = col.filled(nv, false);
-    let mut work = vec.Vec::<u32>.new();
     let mut tgt_from_blk = col.filled(m.tgt_blk.len(), NONE);
-
-    // Entry params stay live unconditionally (`n_params` fixed) and seed back-edges into block 0.
-    for k in 0..pn as usize {
-        let pv = p0 + (k as% u32);
-        alive.as_mut_slice()[pv as usize] = true;
-        work.push(pv);
-    }
-
-    // Map target edges to incoming source blocks for reverse propagation along live block params.
+    let mut in_edge_cnt = col.filled(bd.nb, 0u32);
     let mut param_in_tgt = vec.Vec::<vec.Vec<u32>>.new();
     for _ in 0..nv {
         param_in_tgt.push(vec.Vec::<u32>.new());
@@ -992,6 +1162,10 @@ fn analyze_and_alloc_locals(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32], p0:
         for t in tl..th {
             tgt_from_blk.as_mut_slice()[t] = bi as% u32;
             let tb = m.tgt_blk.as_slice()[t] as usize;
+            if tb < bd.nb {
+                let prev_in = in_edge_cnt.as_slice()[tb];
+                in_edge_cnt.as_mut_slice()[tb] = prev_in + 1;
+            }
             let (tpl, tpn) = bd.params(m, tb);
             let ton = m.tgt_opnd_n.as_slice()[t] as usize;
             if ton == (tpn as usize) {
@@ -1001,6 +1175,72 @@ fn analyze_and_alloc_locals(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32], p0:
                 }
             }
         }
+    }
+
+    let mut irg_opt: Option<ir_cfg.Cfg> = Option.None;
+    let passes: usize = if bd.nb > 1 then 6usize else 1usize;
+    for _pass in 0usize..passes {
+        let mut changed = false;
+        for oi in 0..ord.len() {
+            let bi = ord[oi] as usize;
+            let (il, ih) = bd.insts(m, bi);
+            if mark_u32_bounded_insts(cx, il, ih) {
+                changed = true;
+            }
+            if bd.nb <= 1 || bi == 0 { continue; }
+            let (bpl, bpn) = bd.params(m, bi);
+            for k in 0..bpn as usize {
+                let pv = bpl + (k as% u32);
+                let pvu = pv as usize;
+                if cx.u32_bounded.as_slice()[pvu] || !is_unsigned_i64(cx, pv) { continue; }
+                let edges = param_in_tgt.as_slice()[pvu].as_slice();
+                if edges.len() == 0 { continue; }
+                let mut all_ok = true;
+                let mut saw_base = false;
+                for ei in 0..edges.len() {
+                    let t = edges[ei] as usize;
+                    let eo = (m.tgt_opnd_lo.as_slice()[t] as usize) + k;
+                    if cx.is_u32_bounded(eo) {
+                        saw_base = true;
+                        continue;
+                    }
+                    if m.opnd_kind.as_slice()[eo] == model.O_VALUE && m.opnd_id.as_slice()[eo] == pv {
+                        continue;
+                    }
+                    let (ok_step, step) = match_add_pv_const(cx, def_kind.as_slice(), def_ins.as_slice(), eo, pv, true);
+                    if !ok_step || step == 0 || step > 0xffff_ffffu64 {
+                        all_ok = false;
+                        break;
+                    }
+                    if irg_opt.is_none() {
+                        irg_opt = Option.Some(ir_cfg.of(m, cx.f));
+                    }
+                    let pred = tgt_from_blk.as_slice()[t] as usize;
+                    let ok_g = match &irg_opt {
+                        Option.Some(irg) => loop_guard_bounds_step(cx, bd, irg, def_kind.as_slice(), def_ins.as_slice(), in_edge_cnt.as_slice(), bi, pv, pred, step),
+                        Option.None => false,
+                    };
+                    if !ok_g {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if all_ok && saw_base {
+                    cx.u32_bounded.as_mut_slice()[pvu] = true;
+                    changed = true;
+                }
+            }
+        }
+        if !changed { break; }
+    }
+
+    let mut alive = col.filled(nv, false);
+    let mut work = vec.Vec::<u32>.new();
+
+    for k in 0..pn as usize {
+        let pv = p0 + (k as% u32);
+        alive.as_mut_slice()[pv as usize] = true;
+        work.push(pv);
     }
 
     for oi in 0..ord.len() {
@@ -1247,6 +1487,13 @@ fn analyze_and_alloc_locals(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32], p0:
                 }
                 if found_pos != (NONE as usize) {
                     if use_vec && !opfam.is_vec(m.ins_op.as_slice()[u]) { break; }
+                    if is_static_elem_inlineable(cx, i) {
+                        let uop = m.ins_op.as_slice()[u];
+                        let uty = if uop == tk.IR_T_KW_LOAD then m.ins_ty.as_slice()[u] else if uop == tk.IR_T_KW_STORE then (if cx.oty(uol) != NONE then vtypes.pointee(m, cx.oty(uol)) else NONE) else NONE;
+                        if found_pos != 0 || uty == NONE || m.opnd_kind.as_slice()[uol] != model.O_VALUE || m.opnd_id.as_slice()[uol] != res { break; }
+                        let ur_kind = cx.repr(uty).kind;
+                        if ur_kind != abi.RK_I32 && ur_kind != abi.RK_I64 && ur_kind != abi.RK_F32 && ur_kind != abi.RK_F64 && ur_kind != abi.RK_V128 { break; }
+                    }
                     if eff == 2 {
                         if !can_consumer_inline_read(cx, u, found_pos) { break; }
                         let mut read_order_ok = true;

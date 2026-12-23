@@ -1,0 +1,11 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Bounds at bounds_wasm_u32_max_trap.stv:4:14 in main.get_at (thread 0)"
+fn get_at(xs: &[u32], i: usize) -> u32 {
+    return xs[i];
+}
+
+fn main() -> i32 {
+    let a: [u32; 4] = [10, 20, 30, 40];
+    let v = get_at(&a, 0xffff_ffffusize);
+    return if v == 10 then 0 else 1;
+}
