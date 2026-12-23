@@ -253,6 +253,15 @@ for c in "$ROOT"/tests/conformance/*/run_wasm_*.stv; do
   "$S1" build "$c" --target wasm32 -o "$OUT/conf/$n-w32.wasm"
 done
 
+mkdir -p "$OUT/bounds"
+for bn in bounds_shr_const bounds_wasm_u32_loop bounds_wasm_u32_trap bounds_wasm_u32_max_trap bounds_wasm_u32_bounded_trap; do
+  bc="$ROOT/tests/conformance/run/$bn.stv"
+  "$S1" build "$bc" --target wasm32 -o "$OUT/bounds/$bn-w32-dbg.wasm"
+  "$S1" build "$bc" --release --target wasm32 -o "$OUT/bounds/$bn-w32-rel.wasm"
+  "$S1" build "$bc" --target wasm32+simd128 -o "$OUT/bounds/$bn-simd-dbg.wasm"
+  "$S1" build "$bc" --release --target wasm32+simd128 -o "$OUT/bounds/$bn-simd-rel.wasm"
+done
+
 # 2. Reactor / library mode package (`kind = "lib"`, no `fn main`).
 cat > "$OUT/reactor/stave.toml" <<'EOF'
 name = "wasm_reactor"
@@ -260,6 +269,7 @@ kind = "lib"
 EOF
 
 cat > "$OUT/reactor/src/lib.stv" <<'EOF'
+import std.atomic;
 import std.debug;
 import std.fmt;
 import std.hash;
@@ -621,6 +631,134 @@ pub extern "C" fn simd_exercise(seed: u32) -> u32 {
 
     return (picked8.reduce_add_wrap() as u32) +% (u16c.reduce_add_wrap() as u32) +% (i32b.reduce_add_wrap() as% u32) +% ((f32c.reduce_add() as| i32) as% u32) +% (sub4.reduce_add_wrap() as u32) +% (m8.to_bits() as u32) +% hv;
 }
+
+struct Pair {
+    pub a: u32,
+    pub b: u32,
+}
+
+impl Copy for Pair {}
+
+struct Holder {
+    pub pad: u32,
+    pub tbl: [Pair; 4],
+}
+
+impl Copy for Holder {}
+
+struct PairF {
+    pub a: u32,
+    pub f: f64,
+}
+
+impl Copy for PairF {}
+
+enum EVal {
+    A(u32),
+    B(u64),
+}
+
+impl Copy for EVal {}
+
+static TBL_P: [Pair; 4] = [
+    Pair.{ a: 1, b: 10 },
+    Pair.{ a: 2, b: 20 },
+    Pair.{ a: 3, b: 30 },
+    Pair.{ a: 4, b: 40 },
+];
+static H0: Holder = Holder.{
+    pad: 99,
+    tbl: [
+        Pair.{ a: 5, b: 50 },
+        Pair.{ a: 6, b: 60 },
+        Pair.{ a: 7, b: 70 },
+        Pair.{ a: 8, b: 80 },
+    ],
+};
+static TBL_2D: [[u32; 4]; 4] = [
+    [1, 2, 103, 4],
+    [5, 6, 207, 8],
+    [9, 10, 311, 12],
+    [13, 14, 415, 16],
+];
+static TBL_U32: [u32; 4] = [11, 22, 33, 44];
+static TBL_TUP: [(u32, u32); 4] = [(1, 111), (2, 222), (3, 333), (4, 444)];
+static TBL_PF: [PairF; 4] = [
+    PairF.{ a: 1, f: 1.0 },
+    PairF.{ a: 2, f: 2.0 },
+    PairF.{ a: 3, f: 3.0 },
+    PairF.{ a: 4, f: 4.0 },
+];
+static TBL_E: [EVal; 4] = [EVal.A(15), EVal.B(25), EVal.A(35), EVal.B(45)];
+static TBL_A64: [atomic.U64; 4] = [
+    atomic.U64.new(100),
+    atomic.U64.new(200),
+    atomic.U64.new(300),
+    atomic.U64.new(400),
+];
+
+fn rd_u32(p: &u32) -> u32 {
+    return *p;
+}
+
+pub extern "C" fn bounds_slice_hi_const(n: u32) -> u32 {
+    let a: [u32; 4] = [11, 22, 33, 44];
+    let s: &[u32] = &a[0..((n & 3u32) as usize)];
+    return s[0x1_0000_0000usize];
+}
+
+pub extern "C" fn static_elem_u32_field(i: u32) -> u32 {
+    let idx = i & 3u32;
+    let ch: char = if (idx & 1u32) == 0u32 then '\x00' else '\x01';
+    let mut dst: u32 = 0;
+    let p: *mut u32 = &mut dst as *mut u32;
+    unsafe("p points to local dst") { *p = TBL_P[idx as usize].b; }
+    let sub_i = (idx +% 1u32) - 1u32;
+    return TBL_P[idx as usize].b +% TBL_P[(idx as% u8) as usize].b +% TBL_P[(idx as% u16) as usize].b +% TBL_P[sub_i as usize].b +% TBL_P[ch as usize].b +% H0.tbl[idx as usize].b +% rd_u32(&TBL_P[idx as usize].b) +% dst;
+}
+
+pub extern "C" fn static_elem_tuple_and_f64(i: u32) -> u64 {
+    let idx = i & 3u32;
+    return (TBL_TUP[idx as usize].1 as u64) +% (TBL_PF[idx as usize].f as| u64);
+}
+
+pub extern "C" fn static_elem_2d_and_cast(i: u32) -> i32 {
+    let idx = i & 3u32;
+    let p: *const i32 = &TBL_U32[idx as usize] as *const u32 as *const i32;
+    let v = unsafe("aligned readable u32 static") *p;
+    return v +% (TBL_2D[idx as usize][2] as% i32);
+}
+
+pub extern "C" fn static_elem_enum_match(i: u32) -> u64 {
+    let idx = i & 3u32;
+    return match TBL_E[idx as usize] {
+        EVal.A(v) => v as u64,
+        EVal.B(v) => v,
+    };
+}
+
+pub extern "C" fn static_elem_slice_len_field(n: u32) -> u32 {
+    let a: [u32; 4] = [1, 2, 3, 4];
+    let s: &[u32] = &a[0..((n & 3u32) as usize)];
+    return TBL_P[s.len()].b;
+}
+
+pub extern "C" fn static_elem_loop_field(n: u32) -> u32 {
+    let a: [u32; 4] = [1, 2, 3, 4];
+    let s: &[u32] = &a[0..((n & 3u32) as usize)];
+    let mut i: usize = 0;
+    let mut acc: u32 = 0;
+    while i < s.len() {
+        acc = acc +% TBL_P[i].b;
+        i = i + 1;
+    }
+    return acc;
+}
+
+pub extern "C" fn static_elem_atomic_u64(i: u32) -> u64 {
+    let idx = i & 3u32;
+    return TBL_A64[idx as usize].load();
+}
 EOF
 
 "$S1" check "$OUT/reactor" --target wasm32
@@ -868,6 +1006,29 @@ for (const confName of fs.readdirSync(`${dir}/conf`).filter((n) => n.endsWith('.
   passed++;
 }
 
+for (const bName of fs.readdirSync(`${dir}/bounds`).filter((n) => n.endsWith('.wasm')).sort()) {
+  const mod = loadWasm(`bounds/${bName}`);
+  const inst = new WebAssembly.Instance(mod, { env: {} });
+  const expectsTrap = bName.includes('_trap-');
+  if (expectsTrap) {
+    assert.throws(() => inst.exports._start(), WebAssembly.RuntimeError, `bounds/${bName}: expected Bounds trap`);
+    const ptr = inst.exports.stave_last_panic_ptr();
+    const len = inst.exports.stave_last_panic_len();
+    const msg = new TextDecoder('utf-8').decode(new Uint8Array(inst.exports.memory.buffer, ptr, len));
+    assert.match(msg, /^panic: Bounds at /, `bounds/${bName}: Bounds panic header: ${msg}`);
+  } else {
+    try {
+      inst.exports._start();
+    } catch (e) {
+      const ptr = inst.exports.stave_last_panic_ptr();
+      const len = inst.exports.stave_last_panic_len();
+      const msg = new TextDecoder('utf-8').decode(new Uint8Array(inst.exports.memory.buffer, ptr, len));
+      assert.fail(`bounds/${bName}: trapped: ${msg || e.message}`);
+    }
+  }
+  passed++;
+}
+
 // Verify static contract discharge and unchecked entry retargeting in reactor.ir.
 {
   const ir = fs.readFileSync(`${dir}/reactor.ir`, 'utf8');
@@ -961,6 +1122,14 @@ for (const rName of [
   assert.equal(ex.contract_requires_trap(2), 2, `${rName}: contract_requires_trap(2)`);
   assert.equal(ex.contract_export_requires(3), 4, `${rName}: contract_export_requires(3)`);
   assert.equal(ex.contract_ensures_trap(5), 5, `${rName}: contract_ensures_trap(5)`);
+  assert.equal(ex.static_elem_u32_field(2) >>> 0, 260, `${rName}: static_elem_u32_field(2)`);
+  assert.equal(ex.static_elem_tuple_and_f64(2), 336n, `${rName}: static_elem_tuple_and_f64(2)`);
+  assert.equal(ex.static_elem_2d_and_cast(2), 344, `${rName}: static_elem_2d_and_cast(2)`);
+  assert.equal(ex.static_elem_enum_match(1), 25n, `${rName}: static_elem_enum_match(1)`);
+  assert.equal(ex.static_elem_enum_match(2), 35n, `${rName}: static_elem_enum_match(2)`);
+  assert.equal(ex.static_elem_slice_len_field(2) >>> 0, 30, `${rName}: static_elem_slice_len_field(2)`);
+  assert.equal(ex.static_elem_loop_field(3) >>> 0, 60, `${rName}: static_elem_loop_field(3)`);
+  assert.equal(ex.static_elem_atomic_u64(2), 300n, `${rName}: static_elem_atomic_u64(2)`);
   assert.ok(Math.abs(ex.mix_f32(1.5, 0.25) - 4.0) < 1e-6, `${rName}: mix_f32`);
   const simdRes = ex.simd_exercise(100) >>> 0;
   assert.ok(simdRes !== 0, `${rName}: simd_exercise returned ${simdRes}`);
@@ -1042,6 +1211,12 @@ for (const rName of [
     assert.throws(() => pInst.exports.panic_bounds(99), WebAssembly.RuntimeError);
     const msg = readPanic(pInst);
     assert.match(msg, /^panic: Bounds at /, `${rName}: Bounds panic header: ${msg}`);
+  }
+  {
+    const pInst = new WebAssembly.Instance(mod, { env: {} });
+    assert.throws(() => pInst.exports.bounds_slice_hi_const(3), WebAssembly.RuntimeError);
+    const msg = readPanic(pInst);
+    assert.match(msg, /^panic: Bounds at /, `${rName}: bounds_slice_hi_const header: ${msg}`);
   }
   {
     const pInst = new WebAssembly.Instance(mod, { env: {} });
