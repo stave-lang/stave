@@ -1,0 +1,60 @@
+//~ ARGS --release
+//~ STDOUT release_mem_closures.stdout
+import std.io;
+
+fn run(k: u32, f: fn(u32) -> u32) -> u32 {
+    let mut s: u32 = 0;
+    for i in 0..k { s = s *% 3 +% f(i); }
+    return s;
+}
+
+fn twice(f: fn(u32), x: u32) {
+    f(x);
+    f(x +% 1);
+}
+
+fn counted(k: u32) -> u32 {
+    let mut n: u32 = 1;
+    let mut last: u32 = 0;
+    let s = run(k, fn(i: u32) -> u32 {
+        n = n +% i;
+        last = n;
+        return n *% 2;
+    });
+    n = n +% 100;
+    return s ^ (n *% 1000) ^ last;
+}
+
+fn watched(k: u32) -> u32 {
+    let mut a: [u32; 4] = [1, 2, 3, 4];
+    let mut t: u32 = 0;
+    for i in 0..k {
+        let before = a[1];
+        twice(fn(x: u32) { a[(x % 4) as usize] = a[((x +% 1) % 4) as usize] +% x; }, i);
+        t = t *% 5 +% before +% a[1];
+    }
+    return t;
+}
+
+fn nested(k: u32) -> u32 {
+    let mut x: u32 = 5;
+    let mut y: u32 = 6;
+    twice(fn(p: u32) {
+        x = x +% p;
+        twice(fn(q: u32) { y = y *% 2 +% x +% q; }, p);
+        x = x +% y;
+    }, k);
+    return x *% 31 +% y;
+}
+
+fn main() -> i32 {
+    let f1: fn(u32) -> u32 = counted;
+    let f2: fn(u32) -> u32 = watched;
+    let f3: fn(u32) -> u32 = nested;
+    let h1 = f1(5);
+    let h2 = f1(0);
+    let h3 = f2(6);
+    let h4 = f3(3);
+    io.print(f"{h1}\n{h2}\n{h3}\n{h4}\n");
+    return 0;
+}

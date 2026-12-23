@@ -1,0 +1,113 @@
+//~ ARGS --release
+//~ STDOUT release_mem_loops.stdout
+import std.io;
+import std.vec;
+
+struct Bits { pos: usize, acc: u64, n: u32, fills: u32 }
+struct Mat { m: [f32; 16], tag: u32 }
+impl Copy for Mat {}
+struct Grid { cells: vec.Vec<u32>, w: usize }
+
+fn refill(b: &mut Bits, xs: &[u8]) {
+    while b.n <= 56 && b.pos < xs.len() {
+        b.acc = b.acc | ((xs[b.pos] as u64) << (b.n as u64));
+        b.pos = b.pos + 1;
+        b.n = b.n + 8;
+    }
+    b.fills = b.fills +% 1;
+}
+
+fn drained(b: &mut Bits, xs: &[u8], count: u32) -> u64 {
+    let mut h: u64 = 7;
+    for i in 0..count {
+        if b.n < 4 { refill(b, xs); }
+        if b.n < 4 { break; }
+        let v = b.acc & 15;
+        b.acc = b.acc >> 4;
+        b.n = b.n - 4;
+        if v == 9 { continue; }
+        h = (h ^ v) *% 1099511628211;
+    }
+    return h ^ ((b.fills as u64) << 40) ^ (b.pos as u64);
+}
+
+fn product(a: Mat, b: Mat) -> Mat {
+    let mut r = Mat.{ m: [0.0f32; 16], tag: a.tag +% b.tag };
+    for i in 0..4usize {
+        for j in 0..4usize {
+            let mut s: f32 = 0.0;
+            for k in 0..4usize { s = s + a.m[i * 4 + k] * b.m[k * 4 + j]; }
+            r.m[i * 4 + j] = s;
+        }
+    }
+    return r;
+}
+
+fn powers(n: u32) -> u32 {
+    let mut x = Mat.{ m: [1.0f32, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0], tag: 1 };
+    let y = x;
+    for i in 0..n {
+        let was = x;
+        x = product(x, y);
+        if i % 4 == 3 { x = was; }
+    }
+    return (x.m[3] as| u32) *% 10000 +% (x.m[8] as| u32) *% 100 +% x.tag;
+}
+
+fn smeared(g: &mut Grid, h: &Grid, n: usize) -> u32 {
+    let mut s: u32 = 0;
+    for y in 0..n {
+        for x in 0..g.w {
+            let k = y * g.w + x;
+            g.cells[k] = g.cells[k] +% h.cells[k % h.cells.len()] *% (h.w as% u32);
+            if g.cells[k] % 5 == 0 { g.cells.push(s); }
+            s = s *% 3 +% g.cells[k];
+        }
+    }
+    return s +% (g.cells.len() as% u32);
+}
+
+fn stepped(n: u32) -> u32 {
+    let mut a: [u32; 5] = [1, 1, 2, 3, 5];
+    let mut at: usize = 0;
+    let mut best: Option<u32> = Option.None;
+    for i in 0..n {
+        let next = (at + 1) % 5;
+        a[next] = a[next] +% a[at] *% 2;
+        a[0] = a[0] ^ i;
+        at = next;
+        match best {
+            Option.Some(b) => { if a[at] % 97 > b % 97 { best = Option.Some(a[at]); } }
+            Option.None => { best = Option.Some(a[at] +% 1); }
+        }
+    }
+    let top = match best { Option.Some(b) => b, Option.None => 0 };
+    return top +% a[0] *% 3 +% a[4];
+}
+
+fn main() -> i32 {
+    let f1: fn(&mut Bits, &[u8], u32) -> u64 = drained;
+    let f2: fn(u32) -> u32 = powers;
+    let f3: fn(&mut Grid, &Grid, usize) -> u32 = smeared;
+    let f4: fn(u32) -> u32 = stepped;
+    let mut xs = vec.Vec::<u8>.new();
+    for i in 0..100u32 { xs.push((i *% 167 +% 13) as% u8); }
+    let mut b = Bits.{ pos: 0, acc: 0, n: 0, fills: 0 };
+    let h1 = f1(&mut b, xs.as_slice(), 70);
+    let h2 = f1(&mut b, xs.as_slice(), 1000);
+    io.print(f"{h1}\n{h2}\n{b.pos} {b.n} {b.fills}\n");
+    let h3 = f2(7);
+    let h4 = f2(0);
+    io.print(f"{h3} {h4}\n");
+    let mut g = Grid.{ cells: vec.Vec::<u32>.zeroed(24), w: 6 };
+    let mut h = Grid.{ cells: vec.Vec::<u32>.new(), w: 3 };
+    for i in 0..7u32 { h.cells.push(i *% i +% 1); }
+    let h5 = f3(&mut g, &h, 4);
+    let h6 = f3(&mut g, &h, 4);
+    io.print(f"{h5}\n{h6}\n");
+    let h7 = f4(1);
+    let h8 = f4(40);
+    let h9 = f4(0);
+    io.print(f"{h7} {h8} {h9}\n");
+    return 0;
+}
