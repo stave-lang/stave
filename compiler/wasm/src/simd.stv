@@ -298,20 +298,6 @@ const VP_FINISH: u8 = 2;
 const VP_EXTMUL_CONST: u8 = 3;
 const VP_NOT: u8 = 4;
 
-fn find_blk_bounds(m: &model.Module, f: usize, inst_i: usize) -> (usize, usize) {
-    let blo = m.fn_blk_lo.as_slice()[f] as usize;
-    let bn = m.fn_blk_n.as_slice()[f] as usize;
-    for bi in 0..bn {
-        let b = blo + bi;
-        let il = m.blk_ins_lo.as_slice()[b] as usize;
-        let ih = il + (m.blk_ins_n.as_slice()[b] as usize);
-        if inst_i >= il && inst_i < ih {
-            return (il, ih);
-        }
-    }
-    return (inst_i, inst_i);
-}
-
 fn find_def_inst_in_fn(m: &model.Module, f: usize, v: u32) -> u32 {
     if v == NONE { return NONE; }
     let blo = m.fn_blk_lo.as_slice()[f] as usize;
@@ -339,7 +325,10 @@ fn find_def_inst(cx: &isel.Cx, v: u32) -> u32 {
     if vu < cx.vec_splat_const_i.len() && cx.vec_splat_const_i.as_slice()[vu] != NONE {
         return cx.vec_splat_const_i.as_slice()[vu];
     }
-    return find_def_inst_in_fn(cx.m, cx.f, v);
+    if vu < cx.def_ins.len() {
+        return cx.def_ins.as_slice()[vu];
+    }
+    return NONE;
 }
 
 fn splat_def_in_fn(m: &model.Module, f: usize, ty: u32, o: usize) -> u32 {
@@ -510,6 +499,36 @@ fn const_splat_fill(cx: &isel.Cx, o: usize, max_depth: u32) -> u8 {
         }
         return 2;
     }
+}
+
+fn shape_size_bytes(m: &model.Module, ty: u32) -> (bool, u32) {
+    if ty == NONE { return (false, 0); }
+    let (vok, _, lc, vk) = vtypes.vec_shape(m, ty);
+    if vok { return (true, (vtypes.lane_bits(lc) / 8) * vk); }
+    let (mok, mbits, mk) = vtypes.mask_shape(m, ty);
+    if mok { return (true, (mbits / 8) * mk); }
+    return (false, 0);
+}
+
+pub fn mask_select_simplified(cx: &isel.Cx, i: usize) -> bool {
+    if !cx.has_simd128 { return false; }
+    let m = cx.m;
+    if m.ins_op.as_slice()[i] != tk.IR_T_MASK_DOT_SELECT || m.ins_opnd_n.as_slice()[i] != 3 {
+        return false;
+    }
+    let ty = m.ins_ty.as_slice()[i];
+    let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+    let mt = cx.oty(ol);
+    if ty == NONE || mt == NONE { return false; }
+    let (dok, dsz) = shape_size_bytes(m, ty);
+    let (mok, msz) = shape_size_bytes(m, mt);
+    if !dok || !mok || dsz != msz { return false; }
+    let native_ok = dsz == 16 && cx.repr(ty).kind == abi.RK_V128 && cx.repr(mt).kind == abi.RK_V128;
+    let narrow_ok = dsz < 16 && narrow_load_sub(dsz) != NONE;
+    if !native_ok && !narrow_ok { return false; }
+    let ak = const_splat_fill(cx, ol + 1, 4);
+    let bk = const_splat_fill(cx, ol + 2, 4);
+    return (ak == 1 && bk == 0) || (ak == 0 && bk == 1);
 }
 
 fn extract_lane_op(sh: VShape) -> u32 {
@@ -5469,7 +5488,8 @@ fn narrow_load_only_bitcast_extract(cx: &isel.Cx, i: usize, res: u32, sh: VShape
     if (res as usize) >= cx.use_count.len() || (res as usize) >= cx.val_local.len() {
         return false;
     }
-    let (_, ih) = find_blk_bounds(cx.m, cx.f, i);
+    let ih = cx.cur_blk_ih;
+    if ih <= i { return false; }
     let mut kv: [u32; 16] = [0; 16];
     let mut krem: [u32; 16] = [0; 16];
     let mut nk: usize = 1;
