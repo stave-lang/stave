@@ -40,37 +40,56 @@ fi
 
 ib_t0=$(date +%s)
 {
+  printf 'compiler %s/compiler\n' "$ROOT"
+  printf 'betool %s/compiler/betool\n' "$ROOT"
   head -n 15 "$OUT/roots.txt"
   awk '$2 ~ /\/conformance\/effects\// || $2 ~ /\/conformance\/run\/(bounds_|contract_)/' "$OUT/roots.txt"
-  printf 'betool %s/compiler/betool\n' "$ROOT"
-  printf 'compiler %s/compiler\n' "$ROOT"
 } | awk '!seen[$2]++' > "$ib_dir/extra-roots.txt"
+
+awk '{
+  print "erel", $1, $2
+  print "rlir", $1, $2
+  print "edbg", $1, $2
+  print "dlir", $1, $2
+}' "$ib_dir/extra-roots.txt" > "$ib_dir/extra-jobs.txt"
 
 ROOT="$ROOT" STAVE_GOLDEN="$STAVE_GOLDEN" IB_S0="$ib_gen" IB_S1="$STAGE1" IB_EDIR="$ib_dir/extras" xargs -P "${STAVE_JOBS:-$(nproc)}" -L 1 sh -c '
   . "$ROOT/tools/ci-step/corpus-lib.sh"
-  id="$1"; root="$2"
+  kind="$1"; id="$2"; root="$3"
   d="$IB_EDIR/$id"
-  mkdir -p "$d" "$d/dlir" "$d/chk"
-  timeout 120 "$IB_S0" check --dump=lir --dump-dir "$d/dlir" "$root" > /dev/null 2>&1 && mv "$d/dlir/lir.txt" "$d/debug.lir" || rm -f "$d/debug.lir"
-  rm -rf "$d/dlir"
-  [ -s "$d/debug.lir" ] && corpus_norm_root "$d/debug.lir" || rm -f "$d/debug.lir"
-  timeout 120 "$IB_S0" check --release --dump=lir,ir --dump-dir "$d/chk" "$root" > /dev/null 2>&1 || true
-  [ -s "$d/chk/lir.txt" ] && mv "$d/chk/lir.txt" "$d/rel.lir" || rm -f "$d/rel.lir"
-  [ -s "$d/chk/ir.txt" ] && mv "$d/chk/ir.txt" "$d/rel.checked.ir" || rm -f "$d/rel.checked.ir"
-  rm -rf "$d/chk"
-  [ -s "$d/rel.lir" ] && corpus_norm_root "$d/rel.lir" || rm -f "$d/rel.lir"
-  [ -s "$d/rel.checked.ir" ] && corpus_norm_root "$d/rel.checked.ir" || rm -f "$d/rel.checked.ir"
-  timeout 120 "$IB_S0" ir emit "$root" -o "$d/emit.debug.ir" > /dev/null 2>&1 || rm -f "$d/emit.debug.ir"
-  [ -s "$d/emit.debug.ir" ] && corpus_norm_root "$d/emit.debug.ir" || rm -f "$d/emit.debug.ir"
-  timeout 120 "$IB_S0" ir emit --release "$root" -o "$d/emit.rel.ir" > /dev/null 2>&1 || rm -f "$d/emit.rel.ir"
-  if [ -s "$d/emit.rel.ir" ]; then
-    corpus_norm_root "$d/emit.rel.ir"
-    timeout 120 "$IB_S1" ir opt "$d/emit.rel.ir" > "$d/emit.opt.ir" 2>/dev/null || rm -f "$d/emit.opt.ir"
-    [ -s "$d/emit.opt.ir" ] || rm -f "$d/emit.opt.ir"
-  else
-    rm -f "$d/emit.rel.ir"
-  fi
-' _ < "$ib_dir/extra-roots.txt"
+  mkdir -p "$d"
+  case "$kind" in
+    dlir)
+      mkdir -p "$d/dlir"
+      timeout 120 "$IB_S0" check --dump=lir --dump-dir "$d/dlir" "$root" > /dev/null 2>&1 && mv "$d/dlir/lir.txt" "$d/debug.lir" || rm -f "$d/debug.lir"
+      rm -rf "$d/dlir"
+      [ -s "$d/debug.lir" ] && corpus_norm_root "$d/debug.lir" || rm -f "$d/debug.lir"
+      ;;
+    rlir)
+      mkdir -p "$d/chk"
+      timeout 120 "$IB_S0" check --release --dump=lir,ir --dump-dir "$d/chk" "$root" > /dev/null 2>&1 || true
+      [ -s "$d/chk/lir.txt" ] && mv "$d/chk/lir.txt" "$d/rel.lir" || rm -f "$d/rel.lir"
+      [ -s "$d/chk/ir.txt" ] && mv "$d/chk/ir.txt" "$d/rel.checked.ir" || rm -f "$d/rel.checked.ir"
+      rm -rf "$d/chk"
+      [ -s "$d/rel.lir" ] && corpus_norm_root "$d/rel.lir" || rm -f "$d/rel.lir"
+      [ -s "$d/rel.checked.ir" ] && corpus_norm_root "$d/rel.checked.ir" || rm -f "$d/rel.checked.ir"
+      ;;
+    edbg)
+      timeout 120 "$IB_S0" ir emit "$root" -o "$d/emit.debug.ir" > /dev/null 2>&1 || rm -f "$d/emit.debug.ir"
+      [ -s "$d/emit.debug.ir" ] && corpus_norm_root "$d/emit.debug.ir" || rm -f "$d/emit.debug.ir"
+      ;;
+    erel)
+      timeout 120 "$IB_S0" ir emit --release "$root" -o "$d/emit.rel.ir" > /dev/null 2>&1 || rm -f "$d/emit.rel.ir"
+      if [ -s "$d/emit.rel.ir" ]; then
+        corpus_norm_root "$d/emit.rel.ir"
+        timeout 120 "$IB_S1" ir opt "$d/emit.rel.ir" > "$d/emit.opt.ir" 2>/dev/null || rm -f "$d/emit.opt.ir"
+        [ -s "$d/emit.opt.ir" ] || rm -f "$d/emit.opt.ir"
+      else
+        rm -f "$d/emit.rel.ir"
+      fi
+      ;;
+  esac
+' _ < "$ib_dir/extra-jobs.txt"
 
 {
   corpus_texts x86_64-linux debug ir | sed 's/^/debug /'
@@ -140,6 +159,8 @@ IB_S1="$STAGE1" IB_RDIR="$ib_dir/run" xargs -P "${STAVE_JOBS:-$(nproc)}" -L 1 sh
 ' _ < "$ib_dir/inputs.txt" > "$ib_dir/results.txt"
 ib_manifest="$ib_dir/manifest.tmp"
 golden_manifest_init "$ib_manifest"
+: > "$ib_dir/add.list"
+: > "$ib_dir/elfs.rm"
 awk -v root="$ROOT/" -v w="$OUT/w/" -v ed="$ib_dir/extras/" '
   FILENAME == ARGV[1] { r = $2; if (index(r, root) == 1) r = substr(r, length(root) + 1); roots[$1] = r; next }
   FILENAME == ARGV[2] { r = $2; if (index(r, root) == 1) r = substr(r, length(root) + 1); eroot[$1] = r; next }
@@ -165,14 +186,16 @@ while read -r ib_id ib_tag ib_f ib_key; do
   [ -n "$ib_id" ] || continue
   ib_d="$ib_dir/run/$ib_id"
   if [ -f "$ib_d/s1.elf" ]; then
-    golden_manifest_add "$ib_manifest" "$ib_key" "$ib_d/s1.elf" || fail=1
-    rm -f "$ib_d/s1.elf"
+    printf '%s\t%s\n' "$ib_key" "$ib_d/s1.elf" >> "$ib_dir/add.list"
+    printf '%s\n' "$ib_d/s1.elf" >> "$ib_dir/elfs.rm"
   elif [ "$ib_tag" = refuse ] && [ -f "$ib_d/s1.err" ]; then
     awk -v old="$ib_f" -v rep="$ib_key.ir" '
       { while ((idx = index($0, old)) > 0) $0 = substr($0, 1, idx - 1) rep substr($0, idx + length(old)); print }' "$ib_d/s1.err" > "$ib_d/s1.err.norm"
-    golden_manifest_add "$ib_manifest" "$ib_key.err" "$ib_d/s1.err.norm" || fail=1
+    printf '%s\t%s\n' "$ib_key.err" "$ib_d/s1.err.norm" >> "$ib_dir/add.list"
   fi
 done < "$ib_dir/keys.txt"
+golden_manifest_add_list "$ib_manifest" "$ib_dir/add.list" || fail=1
+if [ -s "$ib_dir/elfs.rm" ]; then xargs rm -f < "$ib_dir/elfs.rm"; fi
 fi
 ib_t2=$(date +%s)
 

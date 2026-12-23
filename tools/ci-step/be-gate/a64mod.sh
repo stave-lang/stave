@@ -329,6 +329,7 @@ else
 fi
 am_manifest="$am_dir/manifest.tmp"
 golden_manifest_init "$am_manifest"
+: > "$am_dir/add.list"
 : > "$am_dir/records.txt"
 : > "$am_dir/notbuilt.txt"
 am_n_debug=0
@@ -354,7 +355,7 @@ while read -r am_set am_f am_key; do
         grep '^R ' "$am_b.am.cmp" >> "$am_dir/records.txt" 2>/dev/null || true
         am_fa=$((am_fa + 1))
         am_eq=$((am_eq + 1))
-        golden_manifest_add "$am_manifest" "$am_key.s1.objin" "$am_b.s1.objin" || fail=1
+        printf '%s\t%s\n' "$am_key.s1.objin" "$am_b.s1.objin" >> "$am_dir/add.list"
       fi
       ;;
     refuse:1)
@@ -362,7 +363,7 @@ while read -r am_set am_f am_key; do
       am_both=$((am_both + 1))
       awk -v old="$am_f" -v rep="$am_key.ir" '
         { while ((idx = index($0, old)) > 0) $0 = substr($0, 1, idx - 1) rep substr($0, idx + length(old)); print }' "$am_b.s1.err" > "$am_b.s1.err.norm"
-      golden_manifest_add "$am_manifest" "$am_key.err" "$am_b.s1.err.norm" || fail=1
+      printf '%s\t%s\n' "$am_key.err" "$am_b.s1.err.norm" >> "$am_dir/add.list"
       ;;
     debug:0 | release:0)
       if [ ! -s "$am_b.s1.objin" ]; then
@@ -372,14 +373,14 @@ while read -r am_set am_f am_key; do
         grep '^R ' "$am_b.am.cmp" >> "$am_dir/records.txt" 2>/dev/null || true
         if [ "$am_set" = debug ]; then am_n_debug=$((am_n_debug + 1)); else am_n_release=$((am_n_release + 1)); fi
         am_eq=$((am_eq + 1))
-        golden_manifest_add "$am_manifest" "$am_key.s1.objin" "$am_b.s1.objin" || fail=1
+        printf '%s\t%s\n' "$am_key.s1.objin" "$am_b.s1.objin" >> "$am_dir/add.list"
       fi
       ;;
     debug:1 | release:1)
       am_both=$((am_both + 1))
       awk -v old="$am_f" -v rep="$am_key" '
         { while ((idx = index($0, old)) > 0) $0 = substr($0, 1, idx - 1) rep substr($0, idx + length(old)); print }' "$am_b.s1.err" > "$am_b.s1.err.norm"
-      golden_manifest_add "$am_manifest" "$am_key.err" "$am_b.s1.err.norm" || fail=1
+      printf '%s\t%s\n' "$am_key.err" "$am_b.s1.err.norm" >> "$am_dir/add.list"
       ;;
     debug:2 | release:2)
       am_nb=$((am_nb + 1))
@@ -391,6 +392,7 @@ while read -r am_set am_f am_key; do
       ;;
   esac
 done < "$am_dir/keys.txt"
+golden_manifest_add_list "$am_manifest" "$am_dir/add.list" || fail=1
 golden_manifest_finish be a64mod.sha "$am_manifest" || fail=1
 am_s3=$(date +%s)
 am_n=$(grep -c . "$am_dir/inputs.txt" || true)

@@ -37,8 +37,10 @@ lay_fixed="$lay_dir/fixed"
 mkdir -p "$lay_dir"
 rm -rf "$lay_fixed"
 mkdir -p "$lay_fixed/accept" "$lay_fixed/refuse"
-cp "$ROOT"/tools/ci-step/be-gate/layout-texts/accept/*.ir "$lay_fixed/accept/"
-cp "$ROOT"/tools/ci-step/be-gate/layout-texts/refuse/*.ir "$lay_fixed/refuse/"
+if [ "${BE_K:-1}" -eq 1 ]; then
+  cp "$ROOT"/tools/ci-step/be-gate/layout-texts/accept/*.ir "$lay_fixed/accept/"
+  cp "$ROOT"/tools/ci-step/be-gate/layout-texts/refuse/*.ir "$lay_fixed/refuse/"
+fi
 : > "$lay_dir/texts.txt"
 for lay_t in $TARGETS; do
   corpus_texts "$lay_t" debug ir >> "$lay_dir/texts.txt"
@@ -196,6 +198,7 @@ lay_norm_err() {
 }
 lay_manifest="$lay_dir/manifest.tmp"
 golden_manifest_init "$lay_manifest"
+: > "$lay_dir/add.list"
 lay_transcript="$lay_dir/transcript.txt"
 : > "$lay_transcript"
 for lay_t in $TARGETS; do
@@ -212,12 +215,12 @@ for lay_t in $TARGETS; do
         lay_n=$((lay_n + 1))
         lay_eq=$((lay_eq + 1))
         echo "$lay_b.layout1" >> "$lay_dir/compared.txt"
-        golden_manifest_add "$lay_manifest" "$lay_key.layout1" "$lay_b.layout1" || fail=1
+        printf '%s\t%s\n' "$lay_key.layout1" "$lay_b.layout1" >> "$lay_dir/add.list"
         printf 'accept %s exit=0\n' "$lay_key" >> "$lay_transcript"
       elif [ "$lay_x" = 1 ]; then
         lay_ref=$((lay_ref + 1))
         lay_norm_err "$lay_f" "$lay_key" "$lay_b.layout1.err" "$lay_b.layout1.err.norm"
-        golden_manifest_add "$lay_manifest" "$lay_key.err" "$lay_b.layout1.err.norm" || fail=1
+        printf '%s\t%s\n' "$lay_key.err" "$lay_b.layout1.err.norm" >> "$lay_dir/add.list"
         printf 'refuse %s exit=1 %s\n' "$lay_key" "$(head -n 1 "$lay_b.layout1.err.norm")" >> "$lay_transcript"
       else
         if [ "$lay_diffs" -lt 50 ]; then
@@ -249,7 +252,7 @@ for lay_w in accept refuse; do
       lay_fa=$((lay_fa + 1))
       if [ "$lay_x" = 0 ] && [ -s "$lay_b.layout1" ]; then
         lay_fa_eq=$((lay_fa_eq + 1))
-        golden_manifest_add "$lay_manifest" "$lay_key.layout1" "$lay_b.layout1" || fail=1
+        printf '%s\t%s\n' "$lay_key.layout1" "$lay_b.layout1" >> "$lay_dir/add.list"
         printf 'accept %s exit=0\n' "$lay_key" >> "$lay_transcript"
       else
         echo "stage1-be-gate: layout: fixed accept $lay_base exited $lay_x (expected 0 with non-empty output)"
@@ -261,7 +264,7 @@ for lay_w in accept refuse; do
       if [ "$lay_x" = 1 ]; then
         lay_fr_eq=$((lay_fr_eq + 1))
         lay_norm_err "$lay_f" "$lay_key.ir" "$lay_b.layout1.err" "$lay_b.layout1.err.norm"
-        golden_manifest_add "$lay_manifest" "$lay_key.err" "$lay_b.layout1.err.norm" || fail=1
+        printf '%s\t%s\n' "$lay_key.err" "$lay_b.layout1.err.norm" >> "$lay_dir/add.list"
         printf 'refuse %s exit=1 %s\n' "$lay_key" "$(head -n 1 "$lay_b.layout1.err.norm")" >> "$lay_transcript"
       else
         echo "stage1-be-gate: layout: fixed refuse $lay_base exited $lay_x (expected 1)"
@@ -271,27 +274,39 @@ for lay_w in accept refuse; do
     fi
   done
 done
-golden_manifest_add "$lay_manifest" "transcript.txt" "$lay_transcript" || fail=1
-golden_manifest_finish be layout.sha "$lay_manifest" || fail=1
+printf '%s\t%s\n' "transcript.txt" "$lay_transcript" >> "$lay_dir/add.list"
+golden_manifest_add_list "$lay_manifest" "$lay_dir/add.list" || fail=1
+if command -v be_manifest_finish >/dev/null 2>&1; then
+  be_manifest_finish layout "$lay_manifest" "$OUT/roots-all.txt" "$OUT/roots.txt" "$TARGETS" "debug release" "fixed/accept/ fixed/refuse/" "transcript.txt" || fail=1
+else
+  golden_manifest_finish be layout.sha "$lay_manifest" || fail=1
+fi
 lay_s4=$(date +%s)
 echo "stage1-be-gate: layout: fixed texts: $lay_fa accepted ($lay_fa_eq valid); $lay_fr refused ($lay_fr_eq exit 1)"
 echo "stage1-be-gate: layout: $((lay_all + lay_fa)) checked, $((lay_all_eq + lay_fa_eq)) accepted"
 echo "stage1-be-gate: layout: corpus: $lay_all accepted, $lay_all_ref refused, $lay_types type lines; $lay_diffs failures"
 echo "stage1-be-gate: layout: time: stage1 dump $((lay_s3 - lay_s2)) s, golden $((lay_s4 - lay_s3)) s"
 fi
-if [ "$lay_all" -lt "$lay_min_compared" ]; then
-  echo "stage1-be-gate: layout: $lay_all corpus texts compared, fewer than the floor $lay_min_compared"
+if [ "$lay_all" = 0 ]; then
+  echo "stage1-be-gate: layout: 0 corpus texts compared"
   fail=1
+elif [ "${BE_N:-1}" -eq 1 ]; then
+  if [ "$lay_all" -lt "$lay_min_compared" ]; then
+    echo "stage1-be-gate: layout: $lay_all corpus texts compared, fewer than the floor $lay_min_compared"
+    fail=1
+  fi
+  if [ "$lay_types" -lt "$lay_min_types" ]; then
+    echo "stage1-be-gate: layout: $lay_types type lines compared, fewer than the floor $lay_min_types"
+    fail=1
+  fi
 fi
-if [ "$lay_types" -lt "$lay_min_types" ]; then
-  echo "stage1-be-gate: layout: $lay_types type lines compared, fewer than the floor $lay_min_types"
-  fail=1
-fi
-if [ "$lay_fa_eq" -lt "$lay_min_fixed_accept" ]; then
-  echo "stage1-be-gate: layout: $lay_fa_eq fixed texts equal, fewer than the floor $lay_min_fixed_accept"
-  fail=1
-fi
-if [ "$lay_fr_eq" -lt "$lay_min_fixed_refuse" ]; then
-  echo "stage1-be-gate: layout: $lay_fr_eq fixed texts refused by both, fewer than the floor $lay_min_fixed_refuse"
-  fail=1
+if [ "${BE_K:-1}" -eq 1 ]; then
+  if [ "$lay_fa_eq" -lt "$lay_min_fixed_accept" ]; then
+    echo "stage1-be-gate: layout: $lay_fa_eq fixed texts equal, fewer than the floor $lay_min_fixed_accept"
+    fail=1
+  fi
+  if [ "$lay_fr_eq" -lt "$lay_min_fixed_refuse" ]; then
+    echo "stage1-be-gate: layout: $lay_fr_eq fixed texts refused by both, fewer than the floor $lay_min_fixed_refuse"
+    fail=1
+  fi
 fi

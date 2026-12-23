@@ -57,8 +57,10 @@ xm_fixed="$xm_dir/fixed"
 mkdir -p "$xm_dir"
 rm -rf "$xm_fixed"
 mkdir -p "$xm_fixed/accept" "$xm_fixed/refuse"
-cp "$ROOT"/tools/ci-step/be-gate/x64mod-texts/accept/*.ir "$xm_fixed/accept/"
-cp "$ROOT"/tools/ci-step/be-gate/x64mod-texts/refuse/*.ir "$xm_fixed/refuse/"
+if [ "${BE_K:-1}" -eq 1 ]; then
+  cp "$ROOT"/tools/ci-step/be-gate/x64mod-texts/accept/*.ir "$xm_fixed/accept/"
+  cp "$ROOT"/tools/ci-step/be-gate/x64mod-texts/refuse/*.ir "$xm_fixed/refuse/"
+fi
 
 xm_s0=$(date +%s)
 if [ "$STAVE_GOLDEN" = off ]; then
@@ -314,9 +316,19 @@ BEGIN {
 { print "R " kind($0) " 1" }
 EOF
 xm_s1=$(date +%s)
-cut -d' ' -f2 "$xm_dir/inputs.txt" | XM_CNT="$xm_dir/count.awk" xargs -P "${STAVE_JOBS:-$(nproc)}" -n 1 sh -c '
+cut -d' ' -f2 "$xm_dir/inputs.txt" | XM_CNT="$xm_dir/count.awk" XM_REUSE="${be_obj_ran:-0}" xargs -P "${STAVE_JOBS:-$(nproc)}" -n 1 sh -c '
   b="${1%.*}"
   rm -f "$b.s1.objin" "$b.s1.err" "$b.s1.exit" "$b.xm.cmp"
+  if [ "$XM_REUSE" = 1 ] && [ -f "$b.build.exit" ]; then
+    s=$(cat "$b.build.exit")
+    printf "%s\n" "$s" > "$b.s1.exit"
+    [ -f "$b.build.err" ] && cp "$b.build.err" "$b.s1.err" || : > "$b.s1.err"
+    if [ "$s" = 0 ] && [ -s "$b.objin" ]; then
+      ln -f "$b.objin" "$b.s1.objin" 2>/dev/null || cp "$b.objin" "$b.s1.objin"
+      awk -f "$XM_CNT" "$b.s1.objin" > "$b.xm.cmp"
+    fi
+    exit 0
+  fi
   s=0
   timeout 300 "$0" emit "$1" > "$b.s1.objin" 2> "$b.s1.err" || s=$?
   echo "$s" > "$b.s1.exit"
@@ -359,6 +371,7 @@ else
 fi
 xm_manifest="$xm_dir/manifest.tmp"
 golden_manifest_init "$xm_manifest"
+: > "$xm_dir/add.list"
 : > "$xm_dir/records.txt"
 : > "$xm_dir/notbuilt.txt"
 xm_n_debug=0
@@ -384,7 +397,7 @@ while read -r xm_set xm_f xm_key; do
         grep '^R ' "$xm_b.xm.cmp" >> "$xm_dir/records.txt" 2>/dev/null || true
         xm_fa=$((xm_fa + 1))
         xm_eq=$((xm_eq + 1))
-        golden_manifest_add "$xm_manifest" "$xm_key.s1.objin" "$xm_b.s1.objin" || fail=1
+        printf '%s\t%s\n' "$xm_key.s1.objin" "$xm_b.s1.objin" >> "$xm_dir/add.list"
       fi
       ;;
     refuse:1)
@@ -392,7 +405,7 @@ while read -r xm_set xm_f xm_key; do
       xm_both=$((xm_both + 1))
       awk -v old="$xm_f" -v rep="$xm_key.ir" '
         { while ((idx = index($0, old)) > 0) $0 = substr($0, 1, idx - 1) rep substr($0, idx + length(old)); print }' "$xm_b.s1.err" > "$xm_b.s1.err.norm"
-      golden_manifest_add "$xm_manifest" "$xm_key.err" "$xm_b.s1.err.norm" || fail=1
+      printf '%s\t%s\n' "$xm_key.err" "$xm_b.s1.err.norm" >> "$xm_dir/add.list"
       ;;
     debug:0 | release:0)
       if [ ! -s "$xm_b.s1.objin" ]; then
@@ -402,14 +415,14 @@ while read -r xm_set xm_f xm_key; do
         grep '^R ' "$xm_b.xm.cmp" >> "$xm_dir/records.txt" 2>/dev/null || true
         if [ "$xm_set" = debug ]; then xm_n_debug=$((xm_n_debug + 1)); else xm_n_release=$((xm_n_release + 1)); fi
         xm_eq=$((xm_eq + 1))
-        golden_manifest_add "$xm_manifest" "$xm_key.s1.objin" "$xm_b.s1.objin" || fail=1
+        printf '%s\t%s\n' "$xm_key.s1.objin" "$xm_b.s1.objin" >> "$xm_dir/add.list"
       fi
       ;;
     debug:1 | release:1)
       xm_both=$((xm_both + 1))
       awk -v old="$xm_f" -v rep="$xm_key" '
         { while ((idx = index($0, old)) > 0) $0 = substr($0, 1, idx - 1) rep substr($0, idx + length(old)); print }' "$xm_b.s1.err" > "$xm_b.s1.err.norm"
-      golden_manifest_add "$xm_manifest" "$xm_key.err" "$xm_b.s1.err.norm" || fail=1
+      printf '%s\t%s\n' "$xm_key.err" "$xm_b.s1.err.norm" >> "$xm_dir/add.list"
       ;;
     debug:2 | release:2)
       xm_nb=$((xm_nb + 1))
@@ -421,7 +434,12 @@ while read -r xm_set xm_f xm_key; do
       ;;
   esac
 done < "$xm_dir/keys.txt"
-golden_manifest_finish be x64mod.sha "$xm_manifest" || fail=1
+golden_manifest_add_list "$xm_manifest" "$xm_dir/add.list" || fail=1
+if command -v be_manifest_finish >/dev/null 2>&1; then
+  be_manifest_finish x64mod "$xm_manifest" "$OUT/roots-all.txt" "$OUT/roots.txt" "x86_64-linux" "debug release" "fixed/accept/ fixed/refuse/" "" || fail=1
+else
+  golden_manifest_finish be x64mod.sha "$xm_manifest" || fail=1
+fi
 xm_s3=$(date +%s)
 xm_n=$(grep -c . "$xm_dir/inputs.txt")
 echo "stage1-be-gate: x64mod: $xm_n checked, $xm_eq built (debug $xm_n_debug, release $xm_n_release, fixed $xm_fa); refused $xm_both (fixed $xm_fr); not built $xm_nb; $((xm_s2 - xm_s1)) s betool, $((xm_s3 - xm_s2)) s golden"
@@ -435,21 +453,33 @@ if [ "$xm_nb" -gt "$xm_max_notbuilt" ]; then
   echo "stage1-be-gate: x64mod: not built: $xm_nb texts, the ceiling is $xm_max_notbuilt"
   fail=1
 fi
-for xm_p in "debug:$xm_n_debug:$xm_min_debug" "release:$xm_n_release:$xm_min_release" "fixed accept:$xm_fa:$xm_min_fixed_accept" "fixed refuse:$xm_fr:$xm_min_fixed_refuse" "refused by both:$xm_both:$xm_min_both"; do
-  xm_w="${xm_p%%:*}"
-  xm_v="${xm_p#*:}"
-  if [ "${xm_v%%:*}" -lt "${xm_v#*:}" ]; then
-    echo "stage1-be-gate: x64mod: $xm_w: ${xm_v%%:*} texts, the floor is ${xm_v#*:}"
-    fail=1
-  fi
-done
-for xm_k in $xm_min_kinds; do
-  xm_c=$(awk -v k="${xm_k%%:*}" 'BEGIN { n = split(k, ks, "+"); for (i = 1; i <= n; i++) w[ks[i]] = 1 } $1 in w { s += $2 } END { print s + 0 }' "$xm_dir/kinds.txt")
-  if [ "${xm_c:-0}" -lt "${xm_k#*:}" ]; then
-    echo "stage1-be-gate: x64mod: ${xm_c:-0} \`${xm_k%%:*}\` records compared, the floor is ${xm_k#*:}"
-    fail=1
-  fi
-done
+if [ "${BE_N:-1}" -eq 1 ]; then
+  for xm_p in "debug:$xm_n_debug:$xm_min_debug" "release:$xm_n_release:$xm_min_release" "refused by both:$xm_both:$xm_min_both"; do
+    xm_w="${xm_p%%:*}"
+    xm_v="${xm_p#*:}"
+    if [ "${xm_v%%:*}" -lt "${xm_v#*:}" ]; then
+      echo "stage1-be-gate: x64mod: $xm_w: ${xm_v%%:*} texts, the floor is ${xm_v#*:}"
+      fail=1
+    fi
+  done
+  for xm_k in $xm_min_kinds; do
+    xm_c=$(awk -v k="${xm_k%%:*}" 'BEGIN { n = split(k, ks, "+"); for (i = 1; i <= n; i++) w[ks[i]] = 1 } $1 in w { s += $2 } END { print s + 0 }' "$xm_dir/kinds.txt")
+    if [ "${xm_c:-0}" -lt "${xm_k#*:}" ]; then
+      echo "stage1-be-gate: x64mod: ${xm_c:-0} \`${xm_k%%:*}\` records compared, the floor is ${xm_k#*:}"
+      fail=1
+    fi
+  done
+fi
+if [ "${BE_K:-1}" -eq 1 ]; then
+  for xm_p in "fixed accept:$xm_fa:$xm_min_fixed_accept" "fixed refuse:$xm_fr:$xm_min_fixed_refuse"; do
+    xm_w="${xm_p%%:*}"
+    xm_v="${xm_p#*:}"
+    if [ "${xm_v%%:*}" -lt "${xm_v#*:}" ]; then
+      echo "stage1-be-gate: x64mod: $xm_w: ${xm_v%%:*} texts, the floor is ${xm_v#*:}"
+      fail=1
+    fi
+  done
+fi
 if [ "$xm_eq" = 0 ]; then
   echo "stage1-be-gate: x64mod: 0 compared equal"
   fail=1

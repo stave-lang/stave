@@ -134,6 +134,7 @@ fi
 
 obj_manifest="$obj_dir/manifest.tmp"
 golden_manifest_init "$obj_manifest"
+: > "$obj_dir/add.list"
 obj_all=0
 obj_all_eq=0
 for obj_t in $TARGETS; do
@@ -155,14 +156,14 @@ for obj_t in $TARGETS; do
           obj_os=$(cat "$obj_b.objin.exit" 2>/dev/null || echo none)
           if [ "$obj_ls" = 0 ] && [ -f "$obj_b.s1.elf" ]; then
             obj_eq=$((obj_eq + 1))
-            golden_manifest_add "$obj_manifest" "$obj_key.s1.elf" "$obj_b.s1.elf" || fail=1
+            printf '%s\t%s\n' "$obj_key.s1.elf" "$obj_b.s1.elf" >> "$obj_dir/add.list"
           else
             echo "stage1-be-gate: obj: \`betool link\` exit $obj_ls on $obj_b.objin $(head -c 300 "$obj_b.link.err" 2>/dev/null | tr '\n' ' ')"
             fail=1
           fi
           if [ "$obj_os" = 0 ] && cmp -s "$obj_b.objin" "$obj_b.rt.objin"; then
             obj_rt=$((obj_rt + 1))
-            golden_manifest_add "$obj_manifest" "$obj_key.rt.objin" "$obj_b.rt.objin" || fail=1
+            printf '%s\t%s\n' "$obj_key.rt.objin" "$obj_b.rt.objin" >> "$obj_dir/add.list"
           else
             echo "stage1-be-gate: obj: text read back differs (exit $obj_os): $obj_b.objin"
             fail=1
@@ -187,14 +188,16 @@ for obj_t in $TARGETS; do
       esac
     done < "$obj_dir/cur.txt"
     echo "stage1-be-gate: obj: $obj_t $obj_m: $obj_n linked, $obj_eq ELF ok, $obj_rt texts read back equal; \`betool emit\` refused $obj_r1 (exit 1), $obj_r2 (exit 2)"
-    case "$obj_t" in
-      x86_64*)
-        if [ "$obj_n" -lt 507 ]; then
-          echo "stage1-be-gate: obj: $obj_t $obj_m: $obj_n linked, the floor is 507"
-          fail=1
-        fi
-        ;;
-    esac
+    if [ "${BE_N:-1}" -eq 1 ]; then
+      case "$obj_t" in
+        x86_64*)
+          if [ "$obj_n" -lt 507 ]; then
+            echo "stage1-be-gate: obj: $obj_t $obj_m: $obj_n linked, the floor is 507"
+            fail=1
+          fi
+          ;;
+      esac
+    fi
     obj_all=$((obj_all + obj_n))
     obj_all_eq=$((obj_all_eq + obj_eq))
   done
@@ -203,6 +206,12 @@ if [ "$obj_all" = 0 ]; then
   echo "stage1-be-gate: obj: 0 texts linked"
   fail=1
 fi
-golden_manifest_finish be obj.sha "$obj_manifest" || fail=1
+golden_manifest_add_list "$obj_manifest" "$obj_dir/add.list" || fail=1
+if command -v be_manifest_finish >/dev/null 2>&1; then
+  be_manifest_finish obj "$obj_manifest" "$OUT/roots-all.txt" "$OUT/roots.txt" "$TARGETS" "debug release" "" "" || fail=1
+else
+  golden_manifest_finish be obj.sha "$obj_manifest" || fail=1
+fi
+be_obj_ran=1
 echo "stage1-be-gate: obj: $obj_all linked, $obj_all_eq ELF ok"
 fi
