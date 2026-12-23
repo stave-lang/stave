@@ -1,0 +1,436 @@
+import asm;
+import cg;
+import enc;
+import func;
+import isel;
+import simd;
+import ir.arith;
+import ir.bytes;
+import ir.features;
+import ir.load;
+import ir.model;
+import ir.read;
+import std.debug;
+import std.vec;
+
+fn parse_ir(lines: &[&str]) -> model.Module {
+    let mut src = vec.Vec::<u8>.new();
+    for i in 0..lines.len() {
+        bytes.push_str(&mut src, lines[i]);
+        src.push(10u8);
+    }
+    let ld = load.load(src.as_slice());
+    debug.assert(ld.ok(), "test IR must verify");
+    let read.Loaded.{ m, errs: _, hdr_line: _, ty_line: _, st_line: _, da_line: _, fn_line: _, blk_line: _, blk_tline: _, ins_line: _ } = ld;
+    return m;
+}
+
+fn compile_fn(m: &model.Module, release: bool, f: u32) -> asm.FuncCode {
+    let cx = cg.Ctx.new(m, release, features.baseline(m.target));
+    match func.compile(m, &cx, f) {
+        Result.Ok(c) => {
+            let func.Compiled.{ code, stack: _ } = c;
+            return code;
+        }
+        Result.Err(_) => {
+            debug.assert(false, "compile must succeed");
+            return asm.FuncCode.{ code: vec.Vec::<u8>.new(), relocs: vec.Vec::<asm.Reloc>.new(), lines: vec.Vec::<asm.LineRow>.new() };
+        }
+    }
+}
+
+fn word_at(code: &[u8], idx: usize) -> u32 {
+    let o = idx * 4;
+    return (code[o] as u32) | ((code[o + 1] as u32) << 8) | ((code[o + 2] as u32) << 16) | ((code[o + 3] as u32) << 24);
+}
+
+fn count_masked(code: &[u8], lo: usize, hi: usize, mask: u32, want: u32) -> usize {
+    let mut n: usize = 0;
+    for i in lo..hi {
+        if (word_at(code, i) & mask) == want { n = n + 1; }
+    }
+    return n;
+}
+
+fn find_masked(code: &[u8], lo: usize, hi: usize, mask: u32, want: u32) -> usize {
+    for i in lo..hi {
+        if (word_at(code, i) & mask) == want { return i; }
+    }
+    return hi;
+}
+
+fn has_tbl(code: &[u8], lo: usize, hi: usize) -> bool {
+    return count_masked(code, lo, hi, 0xbfe0_fc00u32, 0x0e00_0000u32) > 0;
+}
+
+fn has_movk(code: &[u8], lo: usize, hi: usize) -> bool {
+    return count_masked(code, lo, hi, 0x7f80_0000u32, 0x7280_0000u32) > 0;
+}
+
+fn is_ldr_q_lit(w: u32) -> bool {
+    return (w & 0xff00_0000u32) == 0x9c00_0000u32;
+}
+
+fn count_ldr_q_lit(code: &[u8], lo: usize, hi: usize) -> usize {
+    return count_masked(code, lo, hi, 0xff00_0000u32, 0x9c00_0000u32);
+}
+
+fn ldr_lit_target_bytes(code: &[u8], idx: usize) -> usize {
+    let w = word_at(code, idx);
+    let imm19 = ((w >> 5) & 0x7ffffu32) as i64;
+    let simm = if (imm19 & 0x40000) != 0 then (imm19 - 0x80000) else imm19;
+    return ((idx as% i64) * 4 + simm * 4) as% usize;
+}
+
+fn find_loop_backedge(code: &[u8], nwords: usize) -> (usize, usize) {
+    for i in 0..nwords {
+        let w = word_at(code, i);
+        if (w & 0xfc00_0000u32) == 0x1400_0000u32 {
+            let imm26 = (w & 0x03ff_ffffu32) as i64;
+            let simm = if (imm26 & 0x0200_0000) != 0 then (imm26 - 0x0400_0000) else imm26;
+            if simm < 0 {
+                let hdr = ((i as% i64) + simm) as% usize;
+                return (hdr, i + 1);
+            }
+        }
+        if (w & 0xff00_0010u32) == 0x5400_0000u32 {
+            let imm19 = ((w >> 5) & 0x7ffffu32) as i64;
+            let simm = if (imm19 & 0x40000) != 0 then (imm19 - 0x80000) else imm19;
+            if simm < 0 {
+                let hdr = ((i as% i64) + simm) as% usize;
+                return (hdr, i + 1);
+            }
+        }
+        if (w & 0x7e00_0000u32) == 0x3400_0000u32 {
+            let imm19 = ((w >> 5) & 0x7ffffu32) as i64;
+            let simm = if (imm19 & 0x40000) != 0 then (imm19 - 0x80000) else imm19;
+            if simm < 0 {
+                let hdr = ((i as% i64) + simm) as% usize;
+                return (hdr, i + 1);
+            }
+        }
+    }
+    return (nwords, nwords);
+}
+
+test fn cmp_imm12_and_ibin_and_bounds_fold_shifted_and_signed() {
+    let cases_pos: [u64; 6] = [0u64, 1u64, 4095u64, 4096u64, 0x123000u64, 0xfff000u64];
+    for k in 0..6usize {
+        let (ok, neg, mag) = isel.cmp_imm12(Option.Some(arith.I128.{ hi: 0u64, lo: cases_pos[k] }));
+        debug.assert(ok && !neg && mag == cases_pos[k], "positive imm12 and shifted imm12 fit");
+    }
+    let cases_bad_pos: [u64; 2] = [4097u64, 0x100_0000u64];
+    for k in 0..2usize {
+        let (ok, _, _) = isel.cmp_imm12(Option.Some(arith.I128.{ hi: 0u64, lo: cases_bad_pos[k] }));
+        debug.assert(!ok, "non-encodable positive constant rejected");
+    }
+    let cases_neg: [u64; 5] = [1u64, 4095u64, 4096u64, 0x123000u64, 0xfff000u64];
+    for k in 0..5usize {
+        let v = arith.I128.{ hi: ~0u64, lo: 0u64 -% cases_neg[k] };
+        let (ok, neg, mag) = isel.cmp_imm12(Option.Some(v));
+        debug.assert(ok && neg && mag == cases_neg[k], "negative imm12 and shifted imm12 fit");
+    }
+    let cases_bad_neg: [u64; 2] = [4097u64, 0x100_0000u64];
+    for k in 0..2usize {
+        let v = arith.I128.{ hi: ~0u64, lo: 0u64 -% cases_bad_neg[k] };
+        let (ok, _, _) = isel.cmp_imm12(Option.Some(v));
+        debug.assert(!ok, "non-encodable negative constant rejected");
+    }
+
+    let m = parse_ir(&[
+        "stave.ir 4 \"aarch64-linux\" release opt",
+        "type t0 int s 32",
+        "type t1 int s 64",
+        "type t2 int s 8",
+        "type t3 int s 16",
+        "type t4 int u 32",
+        "type t5 int u size",
+        "type t6 array t4 4096",
+        "site 0 \"src/a.stv\" 1 1 t.f",
+        "fn @0 t.add_sub(t0, t1) -> t1 site 0 {",
+        "b0(%0: t0, %1: t1):",
+        "  %2 = add t0 1 %0 !0",
+        "  %3 = add t0 %2 -4096 !0",
+        "  %4 = sub t1 %1 -4096 !0",
+        "  %5 = sub t1 %4 1 !0",
+        "  ret %5",
+        "}",
+        "fn @1 t.div_neg1(t2, t3) -> t3 site 0 {",
+        "b0(%0: t2, %1: t3):",
+        "  %2 = div t2 %0 -1 !0",
+        "  %3 = cast t3 %2",
+        "  %4 = div t3 %3 -1 !0",
+        "  ret %4",
+        "}",
+        "fn @2 t.bounds_4096(t6, t5) -> t4 site 0 {",
+        "b0(%0: t6, %1: t5):",
+        "  %2 = get t4 %0 %1 !0",
+        "  ret %2",
+        "}",
+    ]);
+    let c0 = compile_fn(&m, true, 0u32);
+    let n0 = c0.code.len() / 4;
+    debug.assert(count_masked(c0.code.as_slice(), 0, n0, 0xffc0_0000u32, 0x3100_0000u32) >= 1, "adds w, imm12");
+    debug.assert(count_masked(c0.code.as_slice(), 0, n0, 0xffc0_0000u32, 0x7140_0000u32) >= 1, "subs w, lsl #12");
+    debug.assert(count_masked(c0.code.as_slice(), 0, n0, 0xffc0_0000u32, 0xb140_0000u32) >= 1, "adds x, lsl #12");
+    debug.assert(count_masked(c0.code.as_slice(), 0, n0, 0xffc0_0000u32, 0xf100_0000u32) >= 1, "subs x, imm12");
+    debug.assert(count_masked(c0.code.as_slice(), 0, n0, 0x7fe0_0000u32, 0x5280_0000u32) == 0, "no movz for folded add/sub immediates");
+
+    let c1 = compile_fn(&m, true, 1u32);
+    let n1 = c1.code.len() / 4;
+    debug.assert(count_masked(c1.code.as_slice(), 0, n1, 0xffc0_001fu32, 0xb100_001fu32) >= 1, "i8 min uses cmn imm12");
+    debug.assert(count_masked(c1.code.as_slice(), 0, n1, 0xffc0_001fu32, 0xb140_001fu32) >= 1, "i16 min uses cmn lsl #12");
+
+    let c2 = compile_fn(&m, true, 2u32);
+    let n2 = c2.code.len() / 4;
+    debug.assert(count_masked(c2.code.as_slice(), 0, n2, 0xffff_fc1fu32, 0xf140_041fu32) == 1, "bounds 4096 uses cmp lsl #12");
+}
+
+test fn mov_imm_cost_mat_f_and_movi_patterns() {
+    debug.assert(cg.mov_imm_cost(0u64, 64u32) == 1u32, "zero cost 1");
+    debug.assert(cg.mov_imm_cost(0x3e70_0000_0000_0000u64, 64u32) == 1u32, "single movz cost 1");
+    debug.assert(cg.mov_imm_cost(0x0000_0000_ffff_ffffu64, 64u32) == 1u32, "logical mask cost 1");
+    debug.assert(cg.mov_imm_cost(0x1234_5678u64, 32u32) == 2u32, "two-half word cost 2");
+    debug.assert(cg.mov_imm_cost(0x4009_21fb_5444_2d18u64, 64u32) == 4u32, "pi f64 cost 4");
+
+    debug.assert(simd.is_movi(0u64, true, 0u64), "zero 128b movi");
+    debug.assert(simd.is_movi(0x8f8f_8f8f_8f8f_8f8fu64, true, 0x8f8f_8f8f_8f8f_8f8fu64), "0x8f byte splat movi");
+    debug.assert(simd.is_movi(0x7fff_7fff_7fff_7fffu64, true, 0x7fff_7fff_7fff_7fffu64), "0x7fff mvni");
+    debug.assert(simd.is_movi(0x7fff_ffff_7fff_ffffu64, true, 0x7fff_ffff_7fff_ffffu64), "0x7fffffff mvni");
+    debug.assert(simd.is_movi(0x00ab_ffff_00ab_ffffu64, true, 0x00ab_ffff_00ab_ffffu64), "msl 16 movi");
+    debug.assert(simd.is_movi(0x0000_abff_0000_abffu64, true, 0x0000_abff_0000_abffu64), "msl 8 movi");
+    debug.assert(simd.is_movi(0x3f80_0000_3f80_0000u64, true, 0x3f80_0000_3f80_0000u64), "1.0f32 fmov_vec");
+    debug.assert(simd.is_movi(0x3ff0_0000_0000_0000u64, true, 0x3ff0_0000_0000_0000u64), "1.0f64 fmov_vec");
+    debug.assert(simd.is_movi(0x00ff_0000_ff00_00ffu64, true, 0x00ff_0000_ff00_00ffu64), "byte mask movi 2d");
+    debug.assert(!simd.is_movi(0x0302_0100_0706_0504u64, true, 0x0f0e_0d0c_0b0a_0908u64), "general permute index not movi");
+
+    let m = parse_ir(&[
+        "stave.ir 4 \"aarch64-linux\" release opt",
+        "type t0 float 64",
+        "fn @0 t.pi(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = add t0 %0 0x400921fb54442d18",
+        "  %2 = mul t0 %1 0x400921fb54442d18",
+        "  %3 = add t0 %2 0x3e70000000000000",
+        "  ret %3",
+        "}",
+    ]);
+    let c = compile_fn(&m, true, 0u32);
+    let n = c.code.len() / 4;
+    debug.assert(count_masked(c.code.as_slice(), 0, n, 0xff00_0000u32, 0x5c00_0000u32) == 1, "pi f64 loaded once via ldr d literal");
+    debug.assert(count_masked(c.code.as_slice(), 0, n, 0xffe0_0000u32, 0xd2e0_0000u32) == 1, "1-movz f64 keeps movz LSL #48");
+}
+
+test fn permute_lowers_shuffles_and_uses_literal_pool_fallback() {
+    let m = parse_ir(&[
+        "stave.ir 4 \"aarch64-linux\" release opt",
+        "type t0 int u 32",
+        "type t1 vec t0 4",
+        "type t2 int u 8",
+        "type t3 vec t2 16",
+        "type t4 int u 16",
+        "type t5 vec t4 8",
+        "fn @0 t.id(t1) -> t1 {",
+        "b0(%0: t1):",
+        "  %1 = vec.permute t1 %0 0 1 2 3",
+        "  ret %1",
+        "}",
+        "fn @1 t.dup(t1) -> t1 {",
+        "b0(%0: t1):",
+        "  %1 = vec.permute t1 %0 2 2 2 2",
+        "  ret %1",
+        "}",
+        "fn @2 t.ext(t1) -> t1 {",
+        "b0(%0: t1):",
+        "  %1 = vec.permute t1 %0 1 2 3 0",
+        "  ret %1",
+        "}",
+        "fn @3 t.rev64(t1) -> t1 {",
+        "b0(%0: t1):",
+        "  %1 = vec.permute t1 %0 1 0 3 2",
+        "  ret %1",
+        "}",
+        "fn @4 t.rev32(t5) -> t5 {",
+        "b0(%0: t5):",
+        "  %1 = vec.permute t5 %0 1 0 3 2 5 4 7 6",
+        "  ret %1",
+        "}",
+        "fn @5 t.rev16(t3) -> t3 {",
+        "b0(%0: t3):",
+        "  %1 = vec.permute t3 %0 1 0 3 2 5 4 7 6 9 8 11 10 13 12 15 14",
+        "  ret %1",
+        "}",
+        "fn @6 t.zip1(t1) -> t1 {",
+        "b0(%0: t1):",
+        "  %1 = vec.permute t1 %0 0 0 1 1",
+        "  ret %1",
+        "}",
+        "fn @7 t.uzp2(t1) -> t1 {",
+        "b0(%0: t1):",
+        "  %1 = vec.permute t1 %0 1 3 1 3",
+        "  ret %1",
+        "}",
+        "fn @8 t.trn1(t1) -> t1 {",
+        "b0(%0: t1):",
+        "  %1 = vec.permute t1 %0 0 0 2 2",
+        "  ret %1",
+        "}",
+        "fn @9 t.full_rev(t1) -> t1 {",
+        "b0(%0: t1):",
+        "  %1 = vec.permute t1 %0 3 2 1 0",
+        "  ret %1",
+        "}",
+        "fn @10 t.rot_rev(t1) -> t1 {",
+        "b0(%0: t1):",
+        "  %1 = vec.permute t1 %0 2 1 0 3",
+        "  ret %1",
+        "}",
+        "fn @11 t.tbl_lit(t1) -> t1 {",
+        "b0(%0: t1):",
+        "  %1 = vec.permute t1 %0 0 2 3 1",
+        "  ret %1",
+        "}",
+    ]);
+    for f in 0u32..11u32 {
+        let c = compile_fn(&m, true, f);
+        let n = c.code.len() / 4;
+        debug.assert(!has_tbl(c.code.as_slice(), 0, n), "shuffle permute avoids tbl");
+        debug.assert(count_ldr_q_lit(c.code.as_slice(), 0, n) == 0, "shuffle permute avoids literal load");
+    }
+    let c1 = compile_fn(&m, true, 1u32);
+    debug.assert(count_masked(c1.code.as_slice(), 0, c1.code.len() / 4, 0xffff_fc00u32, 0x4e14_0400u32) == 1, "dup emits dup.4s[2]");
+    let c2 = compile_fn(&m, true, 2u32);
+    debug.assert(count_masked(c2.code.as_slice(), 0, c2.code.len() / 4, 0xffe0_fc00u32, 0x6e00_2000u32) == 1, "ext emits ext.16b #4");
+    let c3 = compile_fn(&m, true, 3u32);
+    debug.assert(count_masked(c3.code.as_slice(), 0, c3.code.len() / 4, 0xffff_fc00u32, 0x4ea0_0800u32) == 1, "rev64.4s");
+    let c4 = compile_fn(&m, true, 4u32);
+    debug.assert(count_masked(c4.code.as_slice(), 0, c4.code.len() / 4, 0xffff_fc00u32, 0x6e60_0800u32) == 1, "rev32.8h");
+    let c5 = compile_fn(&m, true, 5u32);
+    debug.assert(count_masked(c5.code.as_slice(), 0, c5.code.len() / 4, 0xffff_fc00u32, 0x4e20_1800u32) == 1, "rev16.16b");
+    let c6 = compile_fn(&m, true, 6u32);
+    debug.assert(count_masked(c6.code.as_slice(), 0, c6.code.len() / 4, 0xffe0_fc00u32, 0x4e80_3800u32) == 1, "zip1.4s");
+    let c7 = compile_fn(&m, true, 7u32);
+    debug.assert(count_masked(c7.code.as_slice(), 0, c7.code.len() / 4, 0xffe0_fc00u32, 0x4e80_5800u32) == 1, "uzp2.4s");
+    let c8 = compile_fn(&m, true, 8u32);
+    debug.assert(count_masked(c8.code.as_slice(), 0, c8.code.len() / 4, 0xffe0_fc00u32, 0x4e80_2800u32) == 1, "trn1.4s");
+    let c9 = compile_fn(&m, true, 9u32);
+    debug.assert(count_masked(c9.code.as_slice(), 0, c9.code.len() / 4, 0xffff_fc00u32, 0x4ea0_0800u32) == 1, "full_rev rev64");
+    debug.assert(count_masked(c9.code.as_slice(), 0, c9.code.len() / 4, 0xffe0_fc00u32, 0x6e00_4000u32) == 1, "full_rev ext #8");
+    let c10 = compile_fn(&m, true, 10u32);
+    debug.assert(count_masked(c10.code.as_slice(), 0, c10.code.len() / 4, 0xffff_fc00u32, 0x4ea0_0800u32) == 1, "rot_rev rev64");
+    debug.assert(count_masked(c10.code.as_slice(), 0, c10.code.len() / 4, 0xffe0_fc00u32, 0x6e00_6000u32) == 1, "rot_rev ext #12");
+
+    let c11 = compile_fn(&m, true, 11u32);
+    let n11 = c11.code.len() / 4;
+    let ldr_idx = find_masked(c11.code.as_slice(), 0, n11, 0xff00_0000u32, 0x9c00_0000u32);
+    debug.assert(ldr_idx < n11, "general permute uses ldr q literal");
+    debug.assert(has_tbl(c11.code.as_slice(), 0, n11), "general permute uses tbl.16b");
+    debug.assert(!has_movk(c11.code.as_slice(), 0, ldr_idx + 2), "general permute emits no movk");
+    let lit_off = ldr_lit_target_bytes(c11.code.as_slice(), ldr_idx);
+    debug.assert((lit_off & 15) == 0 && lit_off + 16 <= c11.code.len(), "16-byte literal is aligned in code buffer");
+    let want: [u8; 16] = [0u8, 1u8, 2u8, 3u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 4u8, 5u8, 6u8, 7u8];
+    for b in 0..16usize {
+        debug.assert(c11.code.as_slice()[lit_off + b] == want[b], "literal pool byte order matches permute indices");
+    }
+}
+
+test fn loop_hoists_vector_and_scalar_constants_and_handles_calls() {
+    let m = parse_ir(&[
+        "stave.ir 4 \"aarch64-linux\" release opt",
+        "type t0 int u 32",
+        "type t1 vec t0 4",
+        "type t2 bool",
+        "type t3 int u 8",
+        "type t4 vec t3 16",
+        "type t5 mask 32 4",
+        "type t6 int u size",
+        "fn @0 t.helper(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  ret %0",
+        "}",
+        "fn @1 t.loop_perm(t1, t0) -> t1 {",
+        "b0(%0: t1, %1: t0):",
+        "  br b1(%0, %1)",
+        "b1(%2: t1, %3: t0):",
+        "  %4 = vec.permute t1 %2 0 2 3 1",
+        "  %5 = add.wrap t0 %3 1116352408",
+        "  %6 = sub.wrap t0 %5 1",
+        "  %7 = ne t2 %6 0",
+        "  cbr %7 b1(%4, %6) b2(%4)",
+        "b2(%8: t1):",
+        "  ret %8",
+        "}",
+        "fn @2 t.loop_with_outside_call(t1, t0) -> t1 {",
+        "b0(%0: t1, %1: t0):",
+        "  %2 = call t0 @0 %1",
+        "  br b1(%0, %2)",
+        "b1(%3: t1, %4: t0):",
+        "  %5 = vec.permute t1 %3 0 2 3 1",
+        "  %6 = add.wrap t0 %4 1116352408",
+        "  %7 = ne t2 %6 0",
+        "  cbr %7 b1(%5, %6) b2(%5)",
+        "b2(%8: t1):",
+        "  ret %8",
+        "}",
+        "fn @3 t.loop_with_inner_call(t1, t0) -> t1 {",
+        "b0(%0: t1, %1: t0):",
+        "  br b1(%0, %1)",
+        "b1(%2: t1, %3: t0):",
+        "  %4 = vec.permute t1 %2 0 2 3 1",
+        "  %5 = call t0 @0 %3",
+        "  %6 = ne t2 %5 0",
+        "  cbr %6 b1(%4, %5) b2(%4)",
+        "b2(%7: t1):",
+        "  ret %7",
+        "}",
+        "fn @4 t.lookup16_and_firstn(t4, t6, t0) -> t4 {",
+        "b0(%0: t4, %1: t6, %2: t0):",
+        "  br b1(%0, %2)",
+        "b1(%3: t4, %4: t0):",
+        "  %5 = vec.lookup16 t4 %3 %3",
+        "  %6 = mask.first_n t5 %1",
+        "  %7 = mask.first_n t5 2",
+        "  %8 = vec.splat t1 305419896",
+        "  %9 = sub.wrap t0 %4 1",
+        "  %10 = ne t2 %9 0",
+        "  cbr %10 b1(%5, %9) b2(%5)",
+        "b2(%11: t4):",
+        "  ret %11",
+        "}",
+    ]);
+
+    let c1 = compile_fn(&m, true, 1u32);
+    let n1 = c1.code.len() / 4;
+    let (hdr1, end1) = find_loop_backedge(c1.code.as_slice(), n1);
+    debug.assert(hdr1 < end1, "found loop_perm backedge");
+    debug.assert(count_ldr_q_lit(c1.code.as_slice(), 0, hdr1) == 1, "permute literal hoisted before loop_perm");
+    debug.assert(count_ldr_q_lit(c1.code.as_slice(), hdr1, end1) == 0, "no permute literal load inside loop_perm");
+    debug.assert(has_tbl(c1.code.as_slice(), hdr1, end1), "tbl stays inside loop_perm");
+    debug.assert(!has_movk(c1.code.as_slice(), hdr1, end1), "0x428a2f98 movk hoisted out of loop_perm");
+
+    let c2 = compile_fn(&m, true, 2u32);
+    let n2 = c2.code.len() / 4;
+    let (hdr2, end2) = find_loop_backedge(c2.code.as_slice(), n2);
+    debug.assert(hdr2 < end2, "found loop_with_outside_call backedge");
+    debug.assert(count_ldr_q_lit(c2.code.as_slice(), 0, hdr2) == 1, "permute literal hoisted in preheader");
+    debug.assert(count_ldr_q_lit(c2.code.as_slice(), hdr2, end2) == 0, "no permute literal load inside loop");
+    debug.assert(!has_movk(c2.code.as_slice(), hdr2, end2), "0x428a2f98 movk hoisted in preheader");
+
+    let c3 = compile_fn(&m, true, 3u32);
+    let n3 = c3.code.len() / 4;
+    let (hdr3, end3) = find_loop_backedge(c3.code.as_slice(), n3);
+    debug.assert(hdr3 < end3, "found loop_with_inner_call backedge");
+    debug.assert(count_ldr_q_lit(c3.code.as_slice(), hdr3, end3) == 1, "call-in-loop still uses single ldr q literal");
+    debug.assert(!has_movk(c3.code.as_slice(), hdr3, end3), "call-in-loop emits no movk for permute");
+
+    let c4 = compile_fn(&m, true, 4u32);
+    let n4 = c4.code.len() / 4;
+    let (hdr4, end4) = find_loop_backedge(c4.code.as_slice(), n4);
+    debug.assert(hdr4 < end4, "found lookup16_and_firstn backedge");
+    debug.assert(count_ldr_q_lit(c4.code.as_slice(), hdr4, end4) == 0, "iota and splat literals hoisted out of loop");
+    let mut movi_8f = asm.Asm.new();
+    let _ = movi_8f.movi(enc.Arr.B16, asm.VReg.vn(0u8), 0x8fu8, enc.ImmShift.Lsl(0u8));
+    let w8f = word_at(movi_8f.bytes(), 0);
+    debug.assert(count_masked(c4.code.as_slice(), 0, hdr4, 0xffff_ffe0u32, w8f) == 1, "lookup16 0x8f hoisted before loop");
+    debug.assert(count_masked(c4.code.as_slice(), hdr4, end4, 0xffff_ffe0u32, w8f) == 0, "lookup16 0x8f not rebuilt in loop");
+}
