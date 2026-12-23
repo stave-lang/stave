@@ -315,6 +315,9 @@ fn resolve_consumed_val(cx: &isel.Cx, i: usize, pos: usize, o: usize) -> u32 {
     if m.opnd_kind.as_slice()[o] != model.O_VALUE { return NONE; }
     let v = m.opnd_id.as_slice()[o];
     let op = m.ins_op.as_slice()[i];
+    if op == tk.IR_T_MASK_DOT_SELECT && pos > 0 && simd.mask_select_simplified(cx, i) {
+        return NONE;
+    }
 
     // Index operands using the `i32` fast path consume `ext32_src` directly.
     let is_idx_fast = (op == tk.IR_T_KW_GET || op == tk.IR_T_KW_SET) && pos == 1 || (op == tk.IR_T_CHECK_DOT_BOUNDS && cx.is_u32_bounded(m.ins_opnd_lo.as_slice()[i] as usize) && cx.is_u32_bounded((m.ins_opnd_lo.as_slice()[i] as usize) + 1));
@@ -1234,6 +1237,8 @@ fn analyze_and_alloc_locals(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32], p0:
         if !changed { break; }
     }
 
+    cx.def_ins = def_ins;
+
     let mut alive = col.filled(nv, false);
     let mut work = vec.Vec::<u32>.new();
 
@@ -1284,7 +1289,7 @@ fn analyze_and_alloc_locals(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32], p0:
         wh = wh + 1;
         let dk = def_kind.as_slice()[v];
         if dk == 2 {
-            let i = def_ins.as_slice()[v] as usize;
+            let i = cx.def_ins.as_slice()[v] as usize;
             let ol = m.ins_opnd_lo.as_slice()[i] as usize;
             let on = m.ins_opnd_n.as_slice()[i] as usize;
             for pos in 0..on {
@@ -1872,7 +1877,7 @@ fn analyze_and_alloc_locals(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32], p0:
             let v = p2_defs.as_slice()[di] as usize;
             let dpos = blk_def_pos.as_slice()[v];
             let pk = vt_pool_idx(cx, v);
-            let ins_i = def_ins.as_slice()[v] as usize;
+            let ins_i = cx.def_ins.as_slice()[v] as usize;
             let dop = m.ins_op.as_slice()[ins_i];
             let can_same_pos = pk != 4 && pk != 5 && !opfam.is_vec(dop);
             let plen = p2_pools.as_slice()[pk].len();
@@ -2852,6 +2857,7 @@ fn emit_dispatch_range(cx: &mut isel.Cx, bd: &blocks.Body, ec: &mut EmitCtrl, or
 
 fn emit_block(cx: &mut isel.Cx, bd: &blocks.Body, ec: &mut EmitCtrl, bi: usize) {
     let (il, ih) = bd.insts(cx.m, bi);
+    cx.cur_blk_ih = ih;
     for i in il..ih {
         let op = cx.m.ins_op.as_slice()[i];
         if opfam.is_vec(op) {
