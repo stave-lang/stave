@@ -1,9 +1,5 @@
 //~ CHECK-ONLY
 //~ TARGET x86_64-linux-v2
-// E0709 case `test`: a `test fn` with or without params cannot declare `needs` (the harness runs
-// it on any CPU, once per generated input). The bodies are then checked without the features:
-// vectors up to 512 bits are allowed via splitting (not E0702), and the call of a `needs(avx2)` fn
-// is E0704.
 import std.io;
 fn wide(xs: &[f32]) -> f32 needs(avx2) { let v = f32x8.load(xs, 0); let w = v * v; return w.reduce_add(); }
 test fn wide_sum() needs(avx2) { //~ ERROR E0709
