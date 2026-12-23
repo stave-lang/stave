@@ -1,0 +1,54 @@
+import cg_whole;
+import std.debug;
+import std.vec;
+
+const NONE: u32 = cg_whole.NONE;
+
+test fn even_runs_cover_every_element_once() {
+    let mut ends = vec.Vec::<u64>.new();
+    let mut total: u64 = 0;
+    for n in 0..40u64 {
+        let jobs = [1usize, 2, 5, 39, 1000];
+        for j in 0..jobs.len() {
+            let runs = cg_whole.even_runs(ends.as_slice(), 0, jobs[j]);
+            let mut at: usize = 0;
+            for r in 0..runs.len() {
+                let (lo, hi) = runs.as_slice()[r];
+                debug.assert(lo == at && lo <= hi, "contiguous, in order");
+                at = hi;
+            }
+            debug.assert(at == ends.len() && runs.len() >= 1 && runs.len() <= jobs[j], "every element, in at most as many runs as asked");
+        }
+        total = total + (if n % 7 == 3 then 500 else n % 4);
+        ends.push(total);
+    }
+}
+
+test fn rows_by_groups_by_key_and_keeps_order() {
+    let keys = [3u32, NONE, 0, 3, 5, 0, 3];
+    let (lo, rows) = cg_whole.rows_by(5, &keys);
+    debug.assert(lo.as_slice().eq(&[0u32, 2, 2, 2, 5, 5]), "a range for every key, also one no element has");
+    debug.assert(rows.as_slice().eq(&[2u32, 5, 0, 3, 6]), "the elements of a key in order; a key out of range has none");
+    let (none, empty) = cg_whole.rows_by(0, &keys);
+    debug.assert(none.len() == 1 && empty.len() == 0, "no key");
+}
+
+test fn sort_few_is_stable_and_refuses_more() {
+    for n in 0..cg_whole.FEW + 2 {
+        let mut key = vec.Vec::<u32>.new();
+        let mut row = vec.Vec::<u32>.new();
+        for i in 0..n {
+            key.push(((i * i + n) % 7) as% u32);
+            row.push(i as% u32);
+        }
+        let ks = key.as_slice();
+        let did = cg_whole.sort_few(row.as_mut_slice(), fn(a: u32, b: u32) -> bool { return ks[a as usize] < ks[b as usize]; });
+        debug.assert(did == (n <= cg_whole.FEW), "only a short row");
+        for i in 1..n {
+            let a = row.as_slice()[i - 1];
+            let b = row.as_slice()[i];
+            let sorted = ks[a as usize] < ks[b as usize] || (ks[a as usize] == ks[b as usize] && a < b);
+            debug.assert(if did then sorted else a < b, "ascending, equal keys in the order given; a longer row untouched");
+        }
+    }
+}

@@ -190,7 +190,7 @@ impl cg.Cg {
         let y = self.arg(a1, 1)?;
         if y.kind != model.O_VALUE || y.id != v || (x.kind == model.O_VALUE && x.id == v) { return Result.Ok(false); }
         let r1 = self.ins_res(i + 1);
-        if r1 == cg.NONE || ((r1 as usize) < self.an.used.len() && !self.an.used[r1 as usize]) {
+        if r1 == cg.NONE || ((r1 as usize) < self.an.facts.used.len() && !self.an.facts.used[r1 as usize]) {
             return Result.Ok(false);
         }
         if self.ins_ty(i + 1) != t || (v as usize) >= self.uses.len() || self.uses[v as usize] != 1 {

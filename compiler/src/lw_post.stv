@@ -9,7 +9,6 @@ import lw;
 import lw_emit_st;
 import ir.model;
 import prims.col;
-import std.mem;
 import std.vec;
 
 const NONE: u32 = lw.NONE;
@@ -34,14 +33,18 @@ fn reached(b: &lw_emit_st.St) -> vec.Vec<bool> {
         seen.as_mut_slice()[0] = true;
         work.push(0);
     }
+    let sn = seen.as_mut_slice();
+    let glo = b.bk_glo.as_slice();
+    let gn = b.bk_gn.as_slice();
+    let gb = b.g_blk.as_slice();
     while work.len() > 0 {
-        let x = work.as_slice()[work.len() - 1] as usize;
+        let x = work.as_slice()[work.len() - 1];
         work.truncate(work.len() - 1);
-        let gl = b.bk_glo.as_slice()[x] as usize;
-        for g in gl..gl + b.bk_gn.as_slice()[x] as usize {
-            let y = b.g_blk.as_slice()[g] as usize;
-            if y < nb && !seen.as_slice()[y] {
-                seen.as_mut_slice()[y] = true;
+        let gl = glo[x as usize] as usize;
+        for g in gl..gl + gn[x as usize] as usize {
+            let y = gb[g] as usize;
+            if y < nb && !sn[y] {
+                sn[y] = true;
                 work.push(y as% u32);
             }
         }
@@ -49,8 +52,48 @@ fn reached(b: &lw_emit_st.St) -> vec.Vec<bool> {
     return seen;
 }
 
-fn mark(useful: &mut [bool], kind: u8, id: u32) {
-    if kind == model.O_VALUE && (id as usize) < useful.len() { useful[id as usize] = true; }
+fn use_opnd(useful: &mut [bool], kind: u8, id: u32) -> bool {
+    if kind != model.O_VALUE || id == NONE { return true; }
+    if id as usize >= useful.len() { return false; }
+    useful[id as usize] = true;
+    return true;
+}
+
+pub fn spread(useful: &mut [bool], par: &[u32], val: &[u32]) {
+    let nv = useful.len();
+    let mut lo = col.filled(nv + 1, 0u32);
+    let at = lo.as_mut_slice();
+    for k in 0..par.len() {
+        if (par[k] as usize) < nv { at[par[k] as usize] = at[par[k] as usize] + 1; }
+    }
+    let mut sum: u32 = 0;
+    for p in 0..nv + 1 {
+        sum = sum + at[p];
+        at[p] = sum;
+    }
+    let mut vals = col.filled(sum as usize, 0u32);
+    let vs = vals.as_mut_slice();
+    for k in 0..par.len() {
+        let p = par[k] as usize;
+        if p >= nv { continue; }
+        at[p] = at[p] - 1;
+        vs[at[p] as usize] = val[k];
+    }
+    let mut work = vec.Vec::<u32>.new();
+    for p in 0..nv {
+        if useful[p] && at[p] < at[p + 1] { work.push(p as% u32); }
+    }
+    while work.len() > 0 {
+        let p = work.as_slice()[work.len() - 1];
+        work.truncate(work.len() - 1);
+        for q in at[p as usize]..at[p as usize + 1] {
+            let v = vs[q as usize] as usize;
+            if v < nv && !useful[v] {
+                useful[v] = true;
+                work.push(v as% u32);
+            }
+        }
+    }
 }
 
 // The post pass over body b, in place; whether b changed.
@@ -58,216 +101,183 @@ pub fn post(b: &mut lw_emit_st.St) -> bool {
     let nb = b.blocks();
     if nb == 0 { return false; }
     let reach = reached(&*b);
+    let rs = reach.as_slice();
     let nv = b.vt.len();
-    let mut useful = col.filled(nv, false);
+    let mut used = col.filled(nv, false);
+    let us = used.as_mut_slice();
     let mut dirty = false;
-    // direct uses
-    for x in 0..nb {
-        if !reach.as_slice()[x] { continue; }
-        let il = b.bk_ilo.as_slice()[x] as usize;
-        for i in il..il + b.bk_in.as_slice()[x] as usize {
-            let ol = b.i_olo.as_slice()[i] as usize;
-            for o in ol..ol + b.i_on.as_slice()[i] as usize {
-                let k = b.o_kind.as_slice()[o];
-                let id = b.o_id.as_slice()[o];
-                if k == model.O_VALUE && id != NONE && id as usize >= nv { dirty = true; }
-                mark(useful.as_mut_slice(), k, id);
-            }
-            let r = b.i_res.as_slice()[i];
-            if r != NONE && r as usize >= nv { dirty = true; }
-        }
-        let tk = b.bk_tk.as_slice()[x];
-        let top = b.bk_top.as_slice()[x];
-        if top != NONE && (tk == model.TM_CBR || tk == model.TM_SWITCH || tk == model.TM_RET) {
-            let k = b.o_kind.as_slice()[top as usize];
-            let id = b.o_id.as_slice()[top as usize];
-            if k == model.O_VALUE && id != NONE && id as usize >= nv { dirty = true; }
-            mark(useful.as_mut_slice(), k, id);
-        }
-    }
-    // the fn params are always kept
-    let p0 = b.bk_vlo.as_slice()[0];
-    for j in 0..b.bk_pn.as_slice()[0] {
-        let v = (p0 + j) as usize;
-        if v < nv { useful.as_mut_slice()[v] = true; }
-    }
-    // edges (target param, the value passed to it)
+    let mut kept: u32 = 0;
     let mut e_par = vec.Vec::<u32>.new();
     let mut e_val = vec.Vec::<u32>.new();
-    for x in 0..nb {
-        if !reach.as_slice()[x] { continue; }
-        let gl = b.bk_glo.as_slice()[x] as usize;
-        for g in gl..gl + b.bk_gn.as_slice()[x] as usize {
-            let t = b.g_blk.as_slice()[g] as usize;
-            if t >= nb {
-                dirty = true;
-                continue;
-            }
-            let ps = b.bk_vlo.as_slice()[t];
-            let pn = b.bk_pn.as_slice()[t] as usize;
-            let ol = b.g_olo.as_slice()[g] as usize;
-            let gn = b.g_on.as_slice()[g] as usize;
-            if gn > pn { dirty = true; }
-            for k in 0..gn {
-                let o = ol + k;
-                if k < pn && b.o_kind.as_slice()[o] == model.O_VALUE {
-                    e_par.push(ps + k as% u32);
-                    e_val.push(b.o_id.as_slice()[o]);
-                }
-            }
-        }
-    }
-    while e_par.len() > 0 {
-        let mut changed = false;
-        for k in 0..e_par.len() {
-            let p = e_par.as_slice()[k] as usize;
-            let v = e_val.as_slice()[k] as usize;
-            if p < nv && useful.as_slice()[p] && v < nv && !useful.as_slice()[v] {
-                useful.as_mut_slice()[v] = true;
-                changed = true;
-            }
-        }
-        if !changed { break; }
-    }
-    // the kept blocks, and the values numbered again
-    let mut kept: u32 = 0;
-    for x in 0..nb {
-        if reach.as_slice()[x] { kept = kept + 1; }
-    }
-    if kept as usize == nb && !dirty {
-        let mut kept_v: usize = 0;
-        let mut all_useful = true;
+    let mut p_lo = vec.Vec::<u32>.new();
+    let mut p_n = vec.Vec::<u32>.new();
+    p_lo.extend_from_slice(b.bk_vlo.as_slice());
+    p_n.extend_from_slice(b.bk_pn.as_slice());
+    let pl = p_lo.as_slice();
+    let pn = p_n.as_slice();
+    let mut blocks = col.filled(nb, NONE);
+    let new_block = blocks.as_mut_slice();
+    {
+        let ok = b.o_kind.as_slice();
+        let oi = b.o_id.as_slice();
+        let ilo = b.bk_ilo.as_slice();
+        let inn = b.bk_in.as_slice();
+        let olo = b.i_olo.as_slice();
+        let on = b.i_on.as_slice();
+        let res = b.i_res.as_slice();
+        let tks = b.bk_tk.as_slice();
+        let tops = b.bk_top.as_slice();
+        let glo = b.bk_glo.as_slice();
+        let gns = b.bk_gn.as_slice();
+        let gb = b.g_blk.as_slice();
+        let golo = b.g_olo.as_slice();
+        let gon = b.g_on.as_slice();
         for x in 0..nb {
-            let ps = b.bk_vlo.as_slice()[x] as usize;
-            for j in ps..ps + b.bk_pn.as_slice()[x] as usize {
-                if j >= nv || !useful.as_slice()[j] {
-                    all_useful = false;
-                    break;
+            if !rs[x] { continue; }
+            new_block[x] = kept;
+            kept = kept + 1;
+            let il = ilo[x] as usize;
+            for i in il..il + inn[x] as usize {
+                let ol = olo[i] as usize;
+                for o in ol..ol + on[i] as usize {
+                    if !use_opnd(us, ok[o], oi[o]) { dirty = true; }
                 }
-                kept_v = kept_v + 1;
+                if res[i] != NONE && res[i] as usize >= nv { dirty = true; }
             }
-            if !all_useful { break; }
-            let il = b.bk_ilo.as_slice()[x] as usize;
-            for i in il..il + b.bk_in.as_slice()[x] as usize {
-                let r = b.i_res.as_slice()[i] as usize;
-                if r < nv { kept_v = kept_v + 1; }
+            let tk = tks[x];
+            let top = tops[x] as usize;
+            if tops[x] != NONE && (tk == model.TM_CBR || tk == model.TM_SWITCH || tk == model.TM_RET) && !use_opnd(us, ok[top], oi[top]) { dirty = true; }
+            let gl = glo[x] as usize;
+            for g in gl..gl + gns[x] as usize {
+                let t = gb[g] as usize;
+                if t >= nb {
+                    dirty = true;
+                    continue;
+                }
+                if gon[g] > pn[t] { dirty = true; }
+                let ol = golo[g] as usize;
+                for k in 0..(if gon[g] < pn[t] then gon[g] else pn[t]) {
+                    if ok[ol + k as usize] == model.O_VALUE {
+                        e_par.push(pl[t] + k);
+                        e_val.push(oi[ol + k as usize]);
+                    }
+                }
             }
         }
-        if all_useful && kept_v == nv { return false; }
     }
-    let mut new_block = col.filled(nb, NONE);
-    let mut bk_id: u32 = 0;
-    for x in 0..nb {
-        if reach.as_slice()[x] {
-            new_block.as_mut_slice()[x] = bk_id;
-            bk_id = bk_id + 1;
-        }
+    for j in pl[0]..pl[0] + pn[0] {
+        if (j as usize) < nv { us[j as usize] = true; }
     }
-    let mut vmap = col.filled(nv, NONE);
-    let mut vt = vec.Vec::<u32>.new();
-    let mut vlo = vec.Vec::<u32>.new();
-    let mut pn = vec.Vec::<u32>.new();
+    if e_par.len() > 0 { spread(us, e_par.as_slice(), e_val.as_slice()); }
+    let mut map = col.filled(nv, NONE);
+    let vmap = map.as_mut_slice();
+    let mut vt = vec.Vec::<u32>.with_capacity(nv);
+    let mut dropped = false;
     for x in 0..nb {
-        if !reach.as_slice()[x] { continue; }
-        vlo.push(vt.len() as% u32);
-        let ps = b.bk_vlo.as_slice()[x] as usize;
-        let mut k: u32 = 0;
-        for j in ps..ps + b.bk_pn.as_slice()[x] as usize {
-            if j < nv && useful.as_slice()[j] {
-                vmap.as_mut_slice()[j] = vt.len() as% u32;
+        if !rs[x] { continue; }
+        let lo = vt.len() as% u32;
+        b.bk_vlo.as_mut_slice()[x] = lo;
+        for j in pl[x] as usize..pl[x] as usize + pn[x] as usize {
+            if j < nv && us[j] {
+                vmap[j] = vt.len() as% u32;
                 vt.push(b.vt.as_slice()[j]);
-                k = k + 1;
+            } else {
+                dropped = true;
             }
         }
-        pn.push(k);
+        b.bk_pn.as_mut_slice()[x] = vt.len() as% u32 - lo;
         let il = b.bk_ilo.as_slice()[x] as usize;
-        for i in il..il + b.bk_in.as_slice()[x] as usize {
-            let r = b.i_res.as_slice()[i] as usize;
+        let res = &b.i_res.as_slice()[il..il + b.bk_in.as_slice()[x] as usize];
+        for i in 0..res.len() {
+            let r = res[i] as usize;
             if r < nv {
-                vmap.as_mut_slice()[r] = vt.len() as% u32;
+                vmap[r] = vt.len() as% u32;
                 vt.push(b.vt.as_slice()[r]);
             }
         }
     }
-    // the rows written again
-    let mut o = lw_emit_st.new();
+    if kept as usize == nb && !dirty && !dropped && vt.len() == nv { return false; }
+    b.vt = vt;
+    let ok = b.o_kind.as_mut_slice();
+    let oi = b.o_id.as_mut_slice();
+    let mut ni: usize = 0;
+    let mut no: usize = 0;
+    let mut ng: usize = 0;
     for x in 0..nb {
-        if !reach.as_slice()[x] { continue; }
-        let k = o.bk_tk.len();
-        o.bk_vlo.push(vlo.as_slice()[k]);
-        o.bk_pn.push(pn.as_slice()[k]);
-        o.bk_ilo.push(o.i_op.len() as% u32);
+        if !rs[x] { continue; }
+        let y = new_block[x] as usize;
+        let (vlo, vn, tk) = (b.bk_vlo.as_slice()[x], b.bk_pn.as_slice()[x], b.bk_tk.as_slice()[x]);
+        b.bk_vlo.as_mut_slice()[y] = vlo;
+        b.bk_pn.as_mut_slice()[y] = vn;
+        b.bk_tk.as_mut_slice()[y] = tk;
         let il = b.bk_ilo.as_slice()[x] as usize;
         let inn = b.bk_in.as_slice()[x] as usize;
-        for i in il..il + inn {
-            let olo = o.o_kind.len() as% u32;
-            let ol = b.i_olo.as_slice()[i] as usize;
-            let on = b.i_on.as_slice()[i] as usize;
-            for q in ol..ol + on {
-                copy_opnd(&mut o, &*b, vmap.as_slice(), q);
+        b.bk_ilo.as_mut_slice()[y] = ni as% u32;
+        b.bk_in.as_mut_slice()[y] = inn as% u32;
+        {
+            let op = b.i_op.as_mut_slice();
+            let intr = b.i_intr.as_mut_slice();
+            let ty = b.i_ty.as_mut_slice();
+            let res = b.i_res.as_mut_slice();
+            let olo = b.i_olo.as_mut_slice();
+            let on = b.i_on.as_mut_slice();
+            let site = b.i_site.as_mut_slice();
+            for i in il..il + inn {
+                let ol = olo[i] as usize;
+                let n = on[i] as usize;
+                olo[ni] = no as% u32;
+                for q in ol..ol + n {
+                    move_opnd(ok, oi, vmap, q, no);
+                    no = no + 1;
+                }
+                op[ni] = op[i];
+                intr[ni] = intr[i];
+                ty[ni] = ty[i];
+                res[ni] = if (res[i] as usize) < nv then vmap[res[i] as usize] else NONE;
+                on[ni] = n as% u32;
+                site[ni] = site[i];
+                ni = ni + 1;
             }
-            let r = b.i_res.as_slice()[i];
-            o.i_op.push(b.i_op.as_slice()[i]);
-            o.i_intr.push(b.i_intr.as_slice()[i]);
-            o.i_ty.push(b.i_ty.as_slice()[i]);
-            o.i_res.push(if r == NONE || r as usize >= nv then NONE else vmap.as_slice()[r as usize]);
-            o.i_olo.push(olo);
-            o.i_on.push(on as% u32);
-            o.i_site.push(b.i_site.as_slice()[i]);
         }
-        o.bk_in.push(inn as% u32);
-        o.bk_tk.push(b.bk_tk.as_slice()[x]);
         let top = b.bk_top.as_slice()[x];
-        if top == NONE {
-            o.bk_top.push(NONE);
-        } else {
-            o.bk_top.push(o.o_kind.len() as% u32);
-            copy_opnd(&mut o, &*b, vmap.as_slice(), top as usize);
+        b.bk_top.as_mut_slice()[y] = if top == NONE then NONE else no as% u32;
+        if top != NONE {
+            move_opnd(ok, oi, vmap, top as usize, no);
+            no = no + 1;
         }
-        o.bk_glo.push(o.g_blk.len() as% u32);
         let gl = b.bk_glo.as_slice()[x] as usize;
         let gn = b.bk_gn.as_slice()[x] as usize;
-        o.bk_gn.push(gn as% u32);
+        b.bk_glo.as_mut_slice()[y] = ng as% u32;
+        b.bk_gn.as_mut_slice()[y] = gn as% u32;
+        let gb = b.g_blk.as_mut_slice();
+        let golo = b.g_olo.as_mut_slice();
+        let gon = b.g_on.as_mut_slice();
+        let gc = b.g_case.as_mut_slice();
         for g in gl..gl + gn {
-            let t = b.g_blk.as_slice()[g] as usize;
-            let olo = o.o_kind.len() as% u32;
-            let ol = b.g_olo.as_slice()[g] as usize;
-            let pc = if t < nb then b.bk_pn.as_slice()[t] as usize else 0usize;
-            let ps = if t < nb then b.bk_vlo.as_slice()[t] as usize else 0usize;
-            for k in 0..b.g_on.as_slice()[g] as usize {
-                if k < pc && ps + k < nv && useful.as_slice()[ps + k] { copy_opnd(&mut o, &*b, vmap.as_slice(), ol + k); }
+            let t = gb[g] as usize;
+            let ol = golo[g] as usize;
+            let n = if t < nb && gon[g] > pn[t] then pn[t] else if t < nb then gon[g] else 0u32;
+            golo[ng] = no as% u32;
+            for k in 0..n as usize {
+                let p = pl[t] as usize + k;
+                if p < nv && us[p] {
+                    move_opnd(ok, oi, vmap, ol + k, no);
+                    no = no + 1;
+                }
             }
-            o.g_blk.push(if t < nb then new_block.as_slice()[t] else NONE);
-            o.g_olo.push(olo);
-            o.g_on.push(o.o_kind.len() as% u32 - olo);
-            o.g_case.push(b.g_case.as_slice()[g]);
+            gb[ng] = if t < nb then new_block[t] else NONE;
+            gon[ng] = no as% u32 - golo[ng];
+            gc[ng] = gc[g];
+            ng = ng + 1;
         }
     }
-    o.vt = vt;
-    mem.swap(&mut o.c_kind, &mut b.c_kind);
-    mem.swap(&mut o.c_bits, &mut b.c_bits);
-    take_body(b, &mut o);
+    b.cut(kept as usize, ni, no, ng);
     return true;
 }
 
-// Appends operand row q of b to o, a value renumbered by vmap (NONE: a value no kept row
-// defines).
-fn copy_opnd(o: &mut lw_emit_st.St, b: &lw_emit_st.St, vmap: &[u32], q: usize) {
-    let k = b.o_kind.as_slice()[q];
-    let id = b.o_id.as_slice()[q];
-    o.o_kind.push(k);
-    if k == model.O_VALUE {
-        o.o_id.push(if (id as usize) < vmap.len() then vmap[id as usize] else NONE);
-    } else {
-        o.o_id.push(id);
-    }
-}
-
-// The body columns of o become b's without copying vectors, preserving run-wide tables.
-fn take_body(b: &mut lw_emit_st.St, o: &mut lw_emit_st.St) {
-    mem.swap(&mut b.fin, &mut o.fin);
-    mem.swap(&mut b.ln_lo, &mut o.ln_lo);
-    mem.swap(&mut b.ln_n, &mut o.ln_n);
-    mem.swap(&mut b.ln, &mut o.ln);
-    mem.swap(b, o);
+fn move_opnd(ok: &mut [u8], oi: &mut [u32], vmap: &[u32], q: usize, to: usize) {
+    let k = ok[q];
+    let id = oi[q];
+    ok[to] = k;
+    oi[to] = if k != model.O_VALUE then id else if (id as usize) < vmap.len() then vmap[id as usize] else NONE;
 }

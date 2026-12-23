@@ -6,6 +6,7 @@
 // the first row of each group, so no hash order reaches a symbol name or an order.
 import ir.bytes;
 import ir.features;
+import ir.known;
 import ir.model;
 import ir.print;
 import ir.read;
@@ -30,6 +31,16 @@ pub fn is_reserved(path: &[u8]) -> bool {
         if head.eq(p) { return true; }
     }
     return path.eq(mem.str_bytes(START));
+}
+
+// The first fn with a body marked as the known item of path p, or NONE.
+pub fn known_body(m: &model.Module, kt: &known.Table, p: &str) -> u32 {
+    let k = kt.find(mem.str_bytes(p));
+    if k == idx.NONE { return idx.NONE; }
+    for f in 0..m.fns() {
+        if m.fn_known[f] == k && m.has_body(f) { return f as% u32; }
+    }
+    return idx.NONE;
 }
 
 // Whether fn x comes before fn y in text order: by instance, then by id.
@@ -92,20 +103,26 @@ fn key_of(b: &[u8]) -> u64 {
 // Per position k of `ids`: the first position j <= k whose row of r equals row ids[k] byte for
 // byte.
 pub fn first_equal(r: &ragged.Ragged<u8>, ids: &[u32]) -> vec.Vec<u32> {
-    let mut keys = vec.Vec::<u64>.with_capacity(ids.len());
-    for k in 0..ids.len() {
-        keys.push(key_of(r.row(ids[k] as usize)));
-    }
-    let ix = hindex.HashIndex.build(keys.as_slice());
-    let mut out = vec.Vec::<u32>.with_capacity(ids.len());
+    let mut heads = vec.Vec::<u32>.new();
+    let mut keys = vec.Vec::<u64>.new();
     for k in 0..ids.len() {
         let row = r.row(ids[k] as usize);
-        let key = keys.as_slice()[k];
+        if k > 0 && r.row(ids[k - 1] as usize).eq(row) { continue; }
+        heads.push(k as% u32);
+        keys.push(key_of(row));
+    }
+    let hs = heads.as_slice();
+    let ix = hindex.HashIndex.build(keys.as_slice());
+    let mut out = vec.Vec::<u32>.with_capacity(ids.len());
+    for h in 0..hs.len() {
+        let row = r.row(ids[hs[h] as usize] as usize);
+        let key = keys[h];
         let mut j = ix.probe(key);
-        while j != idx.NONE && !r.row(ids[j as usize] as usize).eq(row) {
+        while j != idx.NONE && !r.row(ids[hs[j as usize] as usize] as usize).eq(row) {
             j = ix.probe_after(key, j);
         }
-        out.push(j);
+        let first = if j == idx.NONE then idx.NONE else hs[j as usize];
+        out.resize(if h + 1 < hs.len() then hs[h + 1] as usize else ids.len(), first);
     }
     return out;
 }

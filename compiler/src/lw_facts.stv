@@ -16,6 +16,7 @@ import tc_rows;
 import tc_traits;
 import generated.node_kinds;
 import ir.types;
+import prims.search;
 
 const NONE: u32 = lw.NONE;
 const UNK: u32 = tc_rows.UNK;
@@ -111,10 +112,7 @@ impl lw.Lower {
     // What the condition at node row n is in this instance: `lw.CC_*`. Each condition of
     // the job is answered once (`self.tk_node`, by node).
     pub fn const_cond(&mut self, x: &lw.In, n: u32) -> u8 {
-        let mut at: usize = 0;
-        while at < self.tk_node.len() && self.tk_node.as_slice()[at] < n {
-            at = at + 1;
-        }
+        let at = search.lower_bound(self.tk_node.as_slice(), n);
         if at < self.tk_node.len() && self.tk_node.as_slice()[at] == n { return self.tk_val.as_slice()[at]; }
         let v = self.fact_cond(x, n);
         if !self.going() { return lw.CC_NOT; }

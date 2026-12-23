@@ -278,6 +278,15 @@ test fn dispatch_arch_unused_drops_spec_limit_cover_and_own_order() {
     debug.assert(r17.eq_json(exp17), "p17 cover_map overwrite + T_KW_SELF matches Stage0 JSON exactly");
 }
 
+test fn locks_reached_from_bodies_without_fn_values() {
+    let src = "import std.sync;\nstatic HI: sync.Mutex<u32, 2> = sync.Mutex::<u32, 2>.new(0);\nstatic LO: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(0);\nstruct Flush { n: u32 }\nimpl Drop for Flush { fn drop(&mut self) { let _g = LO.lock(); } }\nfn take_lo() { let _g = LO.lock(); }\nfn apply(f: fn()) { f(); }\nfn through() { apply(take_lo); }\nfn by_value() { let _h = HI.lock(); through(); }\nfn by_closure() { let _h = HI.lock(); let f = fn() { let _g = LO.lock(); }; f(); }\nfn by_drop() { let _h = HI.lock(); let _f = Flush.{ n: 1 }; }\nfn by_none() { let _h = HI.lock(); if false { through(); } }\nfn first_lo() { through(); let _h = HI.lock(); }\nfn main() -> i32 { by_value(); by_closure(); by_drop(); by_none(); first_lo(); return 0; }\n";
+    let r = compile_and_check(src);
+    debug.assert(r.total() == 3 && r.count(1405) == 3, "one report each: through a fn value, a closure, a drop; none under `false` or before the guard");
+    debug.assert(r.primary_at(1405, "through(); }\nfn by_closure", 0), "through a fn value two calls away, at the call in the body that has none");
+    debug.assert(r.primary_at(1405, "f(); }\nfn by_drop", 0), "through a closure of the body, at its call");
+    debug.assert(r.has_json("`main.by_drop` drops a value whose drop acquires `Mutex<u32, 1>` (rank 1)"), "through the drop of a local");
+}
+
 // The whole `stage1 check` / `stage1 build` pipeline over loaded sources: (exit code, JSON
 // diagnostics and messages).
 fn full_pipeline(fl: &files.FileList, set: &source.SourceSet, root: &str, target: &str, is_build: bool) -> (i32, vec.Vec<u8>) {
@@ -352,4 +361,17 @@ test fn end_to_end_pipeline_ranks_and_borrow_parity() {
     debug.assert(r_ex.primary_span(1406, "return 1;", 0, 8), "early return 1 out of scope reports E1406 on return 1 (len 8)");
     debug.assert(r_ex.primary_span(1406, "return Option.Some(m.lock());", 0, 28), "early return guard out of scope reports E1406 on full return expr (len 28)");
     debug.assert(c_ex == 1 && j_ex.as_slice().eq(r_ex.json.as_slice()), "full check pipeline matches early-exit E1406 spans byte-for-byte");
+}
+
+test fn each_lock_call_alone_is_checked_and_a_program_without_one_is_not() {
+    let l = compile_and_check("import std.sync;\nfn f(a: &sync.Mutex<u32, 2>, b: &sync.Mutex<u32, 1>) -> u32 {\n    let g = a.lock();\n    let h = b.lock();\n    return *g.get() + *h.get();\n}\nfn main() {}\n");
+    debug.assert(l.count(1405) == 1 && l.total() == 1 && l.primary_at(1405, "b.lock();", 0), "`lock` alone");
+    let o = compile_and_check("import std.sync;\nstatic A: sync.Once<u32, 1> = sync.Once::<u32, 1>.new();\nstatic B: sync.Once<u32, 2> = sync.Once::<u32, 2>.new();\nfn low() -> u32 {\n    return *A.get_or_init(fn() -> u32 { return 1u32; });\n}\nfn f() -> u32 {\n    return *B.get_or_init(low);\n}\nfn main() {}\n");
+    debug.assert(o.count(1405) == 1 && o.total() == 1 && o.primary_at(1405, "get_or_init(low)", 0), "`get_or_init` alone");
+    let p = compile_and_check("import std.sync;\nfn f(a: &sync.Mutex<u32, 2>, b: &sync.Mutex<u32, 2>, c: &sync.Mutex<u32, 1>, d: &sync.Mutex<u32, 1>) -> u32 {\n    let (g, h) = sync.lock_pair(a, b);\n    let (i, j) = sync.lock_pair(c, d);\n    return *g.get() + *h.get() + *i.get() + *j.get();\n}\nfn main() {}\n");
+    debug.assert(p.count(1405) == 1 && p.total() == 1 && p.primary_at(1405, "sync.lock_pair(c, d)", 0), "`lock_pair` alone");
+    let w = compile_and_check("import std.sync;\nstatic LO: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(0);\nfn f(a: &sync.Mutex<u32, 2>) -> u32 {\n    return a.with_lock(fn(x: &mut u32) -> u32 { return *x + LO.with_lock(fn(y: &mut u32) -> u32 { return *y; }); });\n}\nfn main() {}\n");
+    debug.assert(w.count(1405) == 1 && w.total() == 1 && w.primary_at(1405, "with_lock(fn(x", 0), "`with_lock` alone");
+    let n = compile_and_check("import std.mem;\nimport std.sync;\nimport std.vec;\nstruct D { n: u32 }\nimpl Drop for D {\n    fn drop(&mut self) { self.n = 0; }\n}\nfn f(m: &sync.Mutex<u32, 1>, r: &mut D) -> u32 {\n    let _d = D.{ n: 1 };\n    *r = D.{ n: 2 };\n    let mut v = vec.Vec::<D>.new();\n    v.push(D.{ n: 3 });\n    mem.drop(v);\n    scope { spawn { let _e = D.{ n: 4 }; } }\n    return r.n;\n}\nfn main() {}\n");
+    debug.assert(n.total() == 0 && n.lost == ranks.LOST_NONE, "drops, a spawn, and a mutex never locked");
 }

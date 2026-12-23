@@ -68,10 +68,6 @@ pub const D_ARM_SCRUT: u32 = 2;
 const D_TEST_ONLY: u32 = 8;
 pub const D_OWNED: u32 = 4;
 
-// A `match` frame: `f_a` the join block (the arms' test blocks follow it), `f_b` the result
-// temporary of a value `match`, `f_c` the statement that holds the scrutinee for the guard,
-// `f_ph` the phase, `M_VALUE`, `M_REACHED` (an arm's end is reached), and the arm from bit
-// `M_ARM`. The scrutinee's place stays on the value stack below the frame's values.
 const PH_SCRUT: u32 = 0;
 const PH_ARMS: u32 = 1;
 const PH_GUARD: u32 = 2;
@@ -123,11 +119,6 @@ impl mb.Builder {
         return Place.{ local: p.local, plo: self.extend(m, p.plo, p.pn, kind, a, b, ty), pn: p.pn + 1, ty: ty };
     }
 
-    // The kind of projection i of place p.
-    fn proj_kind(&self, m: &mir.Mir, plo: u32, i: u32) -> u8 {
-        return m.j_kind.as_slice()[m.lo(self.body, mir.P_PROJ) + (plo + i) as usize];
-    }
-
     // The place behind the references of p's type, and the mode names bind in below them.
     fn peel(&mut self, x: &mb.In, m: &mut mir.Mir, p: Place, mode: u8) -> (Place, u8) {
         let mut q = p;
@@ -156,7 +147,7 @@ impl mb.Builder {
     // The read of the place a refutable pattern row q tests.
     fn test_read(&mut self, x: &mb.In, m: &mut mir.Mir, p: Place, q: usize) {
         self.op_of_place(x, m, p.local, p.plo, p.pn, p.ty, q as% u32, false);
-        self.use_stmt(m, mir.K_READ, q as% u32);
+        self.use_stmt(mir.K_READ, q as% u32);
     }
 
     // Ends the open block with a branch to the blocks `k_wide[lo..]`, in order.
@@ -318,7 +309,7 @@ impl mb.Builder {
         if took && self.open() {
             if mode == PM_MOVE { self.drop_ignored(x, m, p, src); }
             self.take_whole(x, m, src, n as% u32, flags);
-            self.use_stmt(m, mir.K_READ, n as% u32);
+            self.use_stmt(mir.K_READ, n as% u32);
         }
         // A temporary the pattern moved stays on the drop list: another arm may leave it whole.
         // One an arm's name took whole has nothing left on this path: its storage ends here.
@@ -502,7 +493,7 @@ impl mb.Builder {
             self.take_whole(x, m, src, b as% u32, flags);
         }
         self.pending_span(sa, sb);
-        let st = self.assign(m, b as% u32, l, 0, 0, lt, true, mir.RV_USE, 1);
+        let st = self.assign(b as% u32, l, 0, 0, lt, true, mir.RV_USE, 1);
         self.stmt_span(st, sa, sb);
         return took;
     }
@@ -526,7 +517,7 @@ impl mb.Builder {
             g = self.named_local(m, ty, mir.R_BIND, first as% u32, mir.LF_GUARD);
             let (gsa, gsb) = self.bind_tok(x, first);
             self.diag.set_local_span(self.body, g, gsa, gsb);
-            self.by_node.as_mut_slice()[first - self.lo] = g;
+            self.bind_row(first, g);
             self.diag.guard_binds.push(first as% u32);
         }
         let bm = x.fx.bm.as_slice()[b];
@@ -540,7 +531,7 @@ impl mb.Builder {
             }
             self.op_of_place(x, m, src.local, src.plo, src.pn, src.ty, b as% u32, false);
             self.pending_span(sa, sb);
-            let st = self.assign(m, b as% u32, g, 0, 0, ty, true, mir.RV_USE, 1);
+            let st = self.assign(b as% u32, g, 0, 0, ty, true, mir.RV_USE, 1);
             self.stmt_span(st, sa, sb);
             return;
         }
@@ -601,16 +592,16 @@ impl mb.Builder {
     pub fn enter_match(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize, value: bool) {
         self.frame(mb.F_PAT, n);
         if value {
-            let top = self.f_op.len() - 1;
-            self.f_ph.as_mut_slice()[top] = M_VALUE;
+            let top = self.f.len() - 1;
+            self.f.as_mut_slice()[top].ph = M_VALUE;
         }
     }
 
     // The scrutinee of the innermost `match` frame whose own values are taken: the place on
     // top of the value stack.
     fn scrutinee(&self) -> Place {
-        let i = self.v_tag.len() - 1;
-        return Place.{ local: self.v_local.as_slice()[i], plo: self.v_plo.as_slice()[i], pn: self.v_pn.as_slice()[i], ty: self.v_ty.as_slice()[i] };
+        let i = self.v.len() - 1;
+        return Place.{ local: self.v.as_slice()[i].local, plo: self.v.as_slice()[i].plo, pn: self.v.as_slice()[i].pn, ty: self.v.as_slice()[i].ty };
     }
 
     // The innermost open statement, which must be the one of row s, ends.
@@ -625,8 +616,8 @@ impl mb.Builder {
     }
 
     fn f_match(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
-        let n = self.f_n.as_slice()[top] as usize;
-        let w = self.f_ph.as_slice()[top];
+        let n = self.f.as_slice()[top].n as usize;
+        let w = self.f.as_slice()[top].ph;
         let ph = w & PH_MASK;
         let value = w & M_VALUE != 0;
         let ks = x.tree.kids.row(n);
@@ -636,7 +627,7 @@ impl mb.Builder {
         }
         let scrut = self.base + ks[0] as usize;
         if ph == PH_SCRUT {
-            self.f_ph.as_mut_slice()[top] = w | PH_ARMS;
+            self.f.as_mut_slice()[top].ph = w | PH_ARMS;
             self.frame(mb.F_EXPR, scrut);
             return;
         }
@@ -663,13 +654,13 @@ impl mb.Builder {
             } else {
                 self.branch(lo);
             }
-            self.f_a.as_mut_slice()[top] = join;
-            self.f_b.as_mut_slice()[top] = t;
+            self.f.as_mut_slice()[top].a = join;
+            self.f.as_mut_slice()[top].b = t;
             self.arm_begin(x, m, top, 0);
             return;
         }
         let k = (w >> M_ARM) as usize;
-        let join = self.f_a.as_slice()[top];
+        let join = self.f.as_slice()[top].a;
         let arm = self.base + ks[k + 1] as usize;
         let ak = x.tree.kids.row(arm);
         let ap = self.base + ak[0] as usize;
@@ -679,14 +670,14 @@ impl mb.Builder {
             let _ = self.read_here(x, m, g);
             self.pop_guard_scrut();
             if !self.end_own_stmt(x, m, g) { return; }
-            let hs = self.f_c.as_slice()[top];
+            let hs = self.f.as_slice()[top].c;
             if hs == NONE {
                 self.unknown(mir.Q_SELF_CHECK);
                 return;
             }
-            self.op_of_place(x, m, self.stm.local.as_slice()[hs as usize], 0, 0, self.stm.ty.as_slice()[hs as usize], NONE, false);
+            self.op_of_place(x, m, self.stm.as_slice()[hs as usize].local, 0, 0, self.stm.as_slice()[hs as usize].ty, NONE, false);
             self.pending_span(x.tree.tok.as_slice()[g], self.last_tok(x, g));
-            self.use_stmt(m, mir.K_READ, NONE);
+            self.use_stmt(mir.K_READ, NONE);
             // the guard's view of the names ends with it: the arm binds them again
             let first = ap - x.tree.size.as_slice()[ap] as usize;
             for r in first..ap + 1 {
@@ -705,15 +696,15 @@ impl mb.Builder {
         }
         if ph == PH_VALUE_ARM {
             if self.operand(x, m, body, true) {
-                let _ = self.assign(m, body as% u32, self.f_b.as_slice()[top], 0, 0, x.nty[n], true, mir.RV_USE, 1);
+                let _ = self.assign(body as% u32, self.f.as_slice()[top].b, 0, 0, x.nty[n], true, mir.RV_USE, 1);
             }
             if !self.end_own_stmt(x, m, body) { return; }
         }
         // the arm ends: its scope, on a path that is open
         if self.open() {
             self.pop_scope_span(x, m, x.tree.tok.as_slice()[arm], self.last_tok(x, arm));
-            let w1 = self.f_ph.as_slice()[top];
-            self.f_ph.as_mut_slice()[top] = w1 | M_REACHED;
+            let w1 = self.f.as_slice()[top].ph;
+            self.f.as_mut_slice()[top].ph = w1 | M_REACHED;
         } else {
             let s = self.sc_lo.len() - 1;
             self.sc_local.truncate(self.sc_lo.as_slice()[s] as usize);
@@ -726,12 +717,12 @@ impl mb.Builder {
     // Arm k of the `match` of frame `top` begins: its test block, its scope, and for a guarded
     // arm the guard over its read-only view of the names; after the last arm the join.
     fn arm_begin(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize, k: usize) {
-        let n = self.f_n.as_slice()[top] as usize;
+        let n = self.f.as_slice()[top].n as usize;
         let ks = x.tree.kids.row(n);
-        let w = self.f_ph.as_slice()[top];
-        let join = self.f_a.as_slice()[top];
+        let w = self.f.as_slice()[top].ph;
+        let join = self.f.as_slice()[top].a;
         if k + 1 == ks.len() {
-            let t = self.f_b.as_slice()[top];
+            let t = self.f.as_slice()[top].b;
             let ty = if w & M_VALUE != 0 then x.nty[n] else NONE;
             self.switch_to(join);
             self.pop_value();
@@ -754,7 +745,7 @@ impl mb.Builder {
             self.unknown(mir.Q_FORM);
             return;
         }
-        self.f_ph.as_mut_slice()[top] = (w & (PH_MASK | M_REACHED | M_VALUE)) | ((k as% u32) << M_ARM);
+        self.f.as_mut_slice()[top].ph = (w & (PH_MASK | M_REACHED | M_VALUE)) | ((k as% u32) << M_ARM);
         self.switch_to(join + 1 + k as% u32);
         self.push_scope();
         if ak.len() < 3 {
@@ -775,19 +766,19 @@ impl mb.Builder {
         let h = self.temp(x, m, rt, scrut as% u32, NONE);
         self.diag.set_local_span(self.body, h, ssa, ssb);
         let hs = self.borrow_into_span(m, NONE, h, rt, sp, false, scrut as% u32, ssa, ssb);
-        self.f_c.as_mut_slice()[top] = hs;
+        self.f.as_mut_slice()[top].c = hs;
         self.push_guard_scrut(sp.local, sp.plo, sp.pn, sp.ty);
         self.bind_alts(x, m, self.base + ak[0] as usize, sp, PM_PEEK, scrut, 0);
         let _ = self.open_stmt(x, g);
-        let w1 = self.f_ph.as_slice()[top];
-        self.f_ph.as_mut_slice()[top] = (w1 & ~PH_MASK) | PH_GUARD;
+        let w1 = self.f.as_slice()[top].ph;
+        self.f.as_mut_slice()[top].ph = (w1 & ~PH_MASK) | PH_GUARD;
         self.frame(mb.F_EXPR, g);
     }
 
     // The names of arm k are bound, then its body: a block, or the statement that assigns the
     // value of a value `match`.
     fn arm_bind(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize, k: usize) {
-        let n = self.f_n.as_slice()[top] as usize;
+        let n = self.f.as_slice()[top].n as usize;
         let ks = x.tree.kids.row(n);
         let scrut = self.base + ks[0] as usize;
         let ak = x.tree.kids.row(self.base + ks[k + 1] as usize);
@@ -795,13 +786,13 @@ impl mb.Builder {
         let sp = self.scrutinee();
         let fl = D_MATCHED | (if ks.len() > 2 || ak.len() >= 3 then D_ARM_SCRUT else 0u32);
         self.bind_alts(x, m, self.base + ak[0] as usize, sp, PM_MOVE, scrut, fl);
-        let w = self.f_ph.as_slice()[top] & ~PH_MASK;
+        let w = self.f.as_slice()[top].ph & ~PH_MASK;
         if w & M_VALUE != 0 {
             let _ = self.open_stmt(x, body);
-            self.f_ph.as_mut_slice()[top] = w | PH_VALUE_ARM;
+            self.f.as_mut_slice()[top].ph = w | PH_VALUE_ARM;
             self.frame(mb.F_EXPR, body);
         } else {
-            self.f_ph.as_mut_slice()[top] = w | PH_BLOCK_ARM;
+            self.f.as_mut_slice()[top].ph = w | PH_BLOCK_ARM;
             self.frame(mb.F_BLOCK, body);
         }
     }

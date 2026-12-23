@@ -208,7 +208,7 @@ pub fn check_audit(m: &model.Module, stage: &str, err: &mut vec.Vec<u8>) -> bool
     let kt = known.Table.new();
     let pids = known.panic_ids(&kt);
     let cl = bsummary.claims_from_module(m, pids.req_fail, pids.ens_fail);
-    let (_, bad) = baudit.audit_module(m, &cl);
+    let bad = baudit.unguarded(m, &cl);
     if bad.inst.len() > 0 {
         let msg = bfindings.format_audit_err(m, &bad);
         push_stage_bug(stage, msg.as_slice(), err);
@@ -887,13 +887,7 @@ pub fn emit_and_link_with(rm: &model.Module, gpu: &lw_gpu.GpuData, wasm_init: Op
 // symbol of each FuncId (`cg.NONE`: no code). Sets `out.codegen_ns` (from `t_start`), `out.rep`,
 // and `out.graph`; Err: the exit status, its message in `err`.
 fn emit_x86(rm: &model.Module, gpu: &lw_gpu.GpuData, release: bool, t_start: u64, err: &mut vec.Vec<u8>, out: &mut Emit) -> Result<(image.Image, vec.Vec<u32>), i32> {
-    let mut graph: Option<stack.Graph> = Option.None;
-    let mut reserve_slots = vec.Vec::<u32>.new();
-    if rm.has_stack {
-        let g = stack.graph(rm);
-        reserve_slots.extend_from_slice(g.slots.as_slice());
-        graph = Option.Some(g);
-    }
+    let p = module.plan(rm, false, features.baseline(rm.target));
     let opts = if release then image.Options.release(image.M_X86_64) else image.Options.debug(image.M_X86_64);
     let mut img = image.Image.new(image.M_X86_64, opts);
     let gpu_tbl_sym = if gpu.count() > 0 then img.declare(mem.str_bytes("__stave_gpu_table")) else cg.NONE;
@@ -912,7 +906,18 @@ fn emit_x86(rm: &model.Module, gpu: &lw_gpu.GpuData, release: bool, t_start: u64
         export_args: vec.Vec::<u32>.new(),
         lib: cg.EXE,
     };
-    match module.emit(rm, release, features.baseline(rm.target), reserve_slots.as_slice(), &mut img) {
+    let base = features.baseline(rm.target);
+    let (ready, graph) = module.prepare_with_graph(rm, &p, release, base, &mut img);
+    let none = [0u32; 0];
+    let slots = match &graph {
+        Option.Some(g) => g.slots.as_slice(),
+        Option.None => &none[0..0],
+    };
+    let made = match ready {
+        Result.Ok(r) => module.emit_ready(rm, &p, r, slots, &mut img, module.MIN_PAR_FNS),
+        Result.Err(f) => Result.Err(f),
+    };
+    match made {
         Result.Ok(x) => { emitted = x; }
         Result.Err(f) => { return Result.Err(failed(&f, "codegen", err)); }
     }
@@ -987,9 +992,10 @@ pub fn emit_lib(rm: &mut model.Module, o: &LibOpts, err: &mut vec.Vec<u8>, out: 
         Result.Ok(roots) => { libstack.drop_unreached(rm, roots.as_slice()); }
         Result.Err(f) => { return Result.Err(failed(&f, "codegen", err)); }
     }
-    let g = stack.lib_graph(rm);
+    let p = module.plan(rm, true, features.baseline(rm.target));
+    let g = stack.lib_graph(rm, &p.scan);
     let mut img = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
-    let made = module.emit_lib(rm, ctx, rm.mode == model.MODE_RELEASE, features.baseline(rm.target), g.slots.as_slice(), &mut img);
+    let made = module.emit_lib(rm, &p, ctx, rm.mode == model.MODE_RELEASE, features.baseline(rm.target), g.slots.as_slice(), &mut img);
     match &made {
         Result.Ok(e) => {
             let t_emitted = time.now_ns();

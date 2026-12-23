@@ -1,0 +1,64 @@
+import be.opfam;
+import ir.generated.ir_text_terminals as tk;
+import ir.vtypes;
+import std.vec;
+
+pub const HINT: u8 = 1;
+pub const VEC: u8 = 2;
+pub const INT_OR_FLOAT: u8 = 4;
+pub const FLOAT_MATH: u8 = 8;
+pub const COMPARE: u8 = 16;
+pub const CAST: u8 = 32;
+pub const WRAP_SAT: u8 = 64;
+
+fn is_hint_op(op: u16) -> bool {
+    if op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_SUB || op == tk.IR_T_KW_MUL || op == tk.IR_T_KW_NEG { return true; }
+    if op == tk.IR_T_KW_ABS || op == tk.IR_T_KW_SQRT || op == tk.IR_T_KW_FLOOR || op == tk.IR_T_KW_CEIL || op == tk.IR_T_KW_ROUND || op == tk.IR_T_KW_TRUNC || op == tk.IR_T_KW_FMA { return true; }
+    if op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_SUB_DOT_WRAP || op == tk.IR_T_MUL_DOT_WRAP { return true; }
+    if op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR || op == tk.IR_T_KW_NOT { return true; }
+    if op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR || op == tk.IR_T_SHL_DOT_WRAP || op == tk.IR_T_SHR_DOT_WRAP { return true; }
+    if op == tk.IR_T_VEC_DOT_SPLAT || op == tk.IR_T_VEC_DOT_NEG || op == tk.IR_T_VEC_DOT_ABS || op == tk.IR_T_VEC_DOT_SQRT { return true; }
+    if op == tk.IR_T_VEC_DOT_NOT || op == tk.IR_T_MASK_DOT_NOT { return true; }
+    if op == tk.IR_T_VEC_DOT_ADD || op == tk.IR_T_VEC_DOT_SUB || op == tk.IR_T_VEC_DOT_MUL || op == tk.IR_T_VEC_DOT_DIV { return true; }
+    if op == tk.IR_T_VEC_DOT_MIN_X86 || op == tk.IR_T_VEC_DOT_MAX_X86 || op == tk.IR_T_VEC_DOT_MIN || op == tk.IR_T_VEC_DOT_MAX || op == tk.IR_T_VEC_DOT_MIN_NUM || op == tk.IR_T_VEC_DOT_MAX_NUM { return true; }
+    if op == tk.IR_T_VEC_DOT_FMA || op == tk.IR_T_VEC_DOT_ADD_DOT_WRAP || op == tk.IR_T_VEC_DOT_SUB_DOT_WRAP || op == tk.IR_T_VEC_DOT_MUL_DOT_WRAP { return true; }
+    if op == tk.IR_T_VEC_DOT_AND || op == tk.IR_T_VEC_DOT_OR || op == tk.IR_T_VEC_DOT_XOR || op == tk.IR_T_VEC_DOT_ANDNOT { return true; }
+    if op == tk.IR_T_MASK_DOT_AND || op == tk.IR_T_MASK_DOT_OR || op == tk.IR_T_MASK_DOT_XOR || op == tk.IR_T_MASK_DOT_SELECT { return true; }
+    if op == tk.IR_T_VEC_DOT_EQ || op == tk.IR_T_VEC_DOT_NE || op == tk.IR_T_VEC_DOT_LT || op == tk.IR_T_VEC_DOT_LE || op == tk.IR_T_VEC_DOT_GT || op == tk.IR_T_VEC_DOT_GE { return true; }
+    if op == tk.IR_T_VEC_DOT_LOAD || op == tk.IR_T_VEC_DOT_LOAD_ALIGNED { return true; }
+    if op == tk.IR_T_VEC_DOT_REDUCE_ADD || op == tk.IR_T_VEC_DOT_REDUCE_ADD_WRAP || op == tk.IR_T_VEC_DOT_REDUCE_MIN || op == tk.IR_T_VEC_DOT_REDUCE_MAX || op == tk.IR_T_VEC_DOT_REDUCE_AND || op == tk.IR_T_VEC_DOT_REDUCE_OR { return true; }
+    if op == tk.IR_T_VEC_DOT_PERMUTE || op == tk.IR_T_VEC_DOT_WIDEN_LO || op == tk.IR_T_VEC_DOT_WIDEN_HI || op == tk.IR_T_KW_SELECT { return true; }
+    return op == tk.IR_T_MASK_DOT_TO_BITS;
+}
+
+// The arithmetic ops that trap on an int and never on a float.
+pub fn is_arith(op: u16) -> bool {
+    return op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_SUB || op == tk.IR_T_KW_MUL || op == tk.IR_T_KW_DIV || op == tk.IR_T_KW_REM || op == tk.IR_T_KW_NEG;
+}
+
+fn is_wrap_sat(op: u16) -> bool {
+    return op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_SUB_DOT_WRAP || op == tk.IR_T_MUL_DOT_WRAP || op == tk.IR_T_ADD_DOT_SAT || op == tk.IR_T_SUB_DOT_SAT || op == tk.IR_T_MUL_DOT_SAT;
+}
+
+fn is_int_or_float(op: u16) -> bool {
+    return is_arith(op) || is_wrap_sat(op) || op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR;
+}
+
+fn families(op: u16) -> u8 {
+    let mut f: u8 = 0;
+    if is_hint_op(op) { f = f | HINT; }
+    if opfam.is_vec(op) { f = f | VEC; }
+    if is_int_or_float(op) { f = f | INT_OR_FLOAT; }
+    if vtypes.is_float_math(op) { f = f | FLOAT_MATH; }
+    if vtypes.is_compare(op) { f = f | COMPARE; }
+    if opfam.is_cast(op) { f = f | CAST; }
+    if is_wrap_sat(op) { f = f | WRAP_SAT; }
+    return f;
+}
+
+pub fn table() -> vec.Vec<u8> {
+    let n = tk.IR_TERM_IS_WORD.len();
+    let mut out = vec.Vec::<u8>.with_capacity(n);
+    for op in 0..n { out.push(families(op as% u16)); }
+    return out;
+}

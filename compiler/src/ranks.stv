@@ -763,7 +763,7 @@ fn check_locks_in(d: &mut diag.Diags, lp: &mir_locks.LockProg, g: &cg_meta_st.Ra
     return if check_with(d, lp, g, sg, ds, fl, md, nm, lx, set, t, cut, tree, tc, bk) then LOST_SITE else LOST_NONE;
 }
 
-fn has_lock_calls(ds: &decls.Decls, nm: &intern.Interned, l: &cg_meta_st.LockItems, tc: &tc_rows.Typeck) -> bool {
+pub fn has_lock_calls(ds: &decls.Decls, nm: &intern.Interned, l: &cg_meta_st.LockItems, tc: &tc_rows.Typeck) -> bool {
     if l.lock == NONE && l.get_or_init == NONE && l.lock_pair == NONE { return false; }
     let sync_mod = if l.lock != NONE then ds.module.as_slice()[l.lock as usize] else if l.get_or_init != NONE then ds.module.as_slice()[l.get_or_init as usize] else ds.module.as_slice()[l.lock_pair as usize];
     let mut with_lock = NONE;

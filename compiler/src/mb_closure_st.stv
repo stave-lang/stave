@@ -35,6 +35,8 @@ pub struct ClosureSt {
     pub gb_lo: vec.Vec<u32>,
     pub gb_hi: vec.Vec<u32>,
     pub gb_data: vec.Vec<u32>,
+    pub kid: vec.Vec<u32>,
+    pub sib: vec.Vec<u32>,
     // the k of the next closure body to build
     pub next: u32,
     // a closure body is refused as stage0 refuses it (`unsupported`)
@@ -65,6 +67,8 @@ pub fn new() -> ClosureSt {
         gb_lo: vec.Vec::<u32>.new(),
         gb_hi: vec.Vec::<u32>.new(),
         gb_data: vec.Vec::<u32>.new(),
+        kid: vec.Vec::<u32>.new(),
+        sib: vec.Vec::<u32>.new(),
         next: 0,
         unsupported: false,
         row: NONE,
@@ -80,7 +84,7 @@ pub fn new() -> ClosureSt {
 
 impl ClosureSt {
     // No closure body evaluated yet, for a fn whose closure bodies are rows lo..hi.
-    pub fn begin_fn(&mut self, lo: u32, hi: u32) {
+    pub fn begin_fn(&mut self, lo: u32, hi: u32, parent: &[u32]) {
         self.lo = lo;
         self.hi = hi;
         self.reached.clear();
@@ -98,8 +102,24 @@ impl ClosureSt {
             self.gb_lo.push(0);
             self.gb_hi.push(0);
         }
+        self.kid.clear();
+        self.kid.resize((hi - lo) as usize + 1, NONE);
+        self.sib.clear();
+        self.sib.resize((hi - lo) as usize, NONE);
+        for i in 0..self.sib.len() {
+            let c = hi - 1 - i as% u32;
+            let p = parent[c as usize];
+            if p != NONE && (p < lo || p >= hi) { continue; }
+            let at = if p == NONE then self.sib.len() else (p - lo) as usize;
+            self.sib.as_mut_slice()[(c - lo) as usize] = self.kid.as_slice()[at];
+            self.kid.as_mut_slice()[at] = c;
+        }
         self.next = 0;
         self.unsupported = false;
+    }
+
+    pub fn first_in(&self, row: u32) -> u32 {
+        return self.kid.as_slice()[if row == NONE then self.sib.len() else (row - self.lo) as usize];
     }
 
     // The k of the next closure body to build: the first from `next` on that a built body

@@ -12,6 +12,8 @@ import tc_rows;
 import test_kit;
 import typeck;
 import ir.types;
+import ir.umap;
+import prims.search;
 import std.debug;
 import std.mem;
 import std.vec;
@@ -161,4 +163,40 @@ test fn unknown_field() {
     debug.assert(bits(&o, &sg, &bk, "f", 2) & K == 0, "a reference to it: unknown");
     debug.assert(bkinds.val_known(bits(&o, &sg, &bk, "f", 2)), "but Copy/Drop/Ref bits of a reference are still known");
     debug.assert(bits(&o, &sg, &bk, "f", 3) == K | FREE | COPY, "an unrelated type: answered");
+}
+
+fn first_seen(e: &[u32], t: &[u32], n: usize) -> vec.Vec<u64> {
+    let mut out = vec.Vec::<u64>.new();
+    let mut m = umap.Map.new();
+    for k in 0..t.len() {
+        if t[k] as usize >= n { continue; }
+        let key = search.pair(e[k], t[k]);
+        if m.get(key) != NONE { continue; }
+        let _ = m.insert(key, 0);
+        out.push(key);
+    }
+    return out;
+}
+
+test fn roots_keep_the_first_seen_order() {
+    let mut tab = types.Table.new();
+    let mut roots = bkinds.Roots.new(0);
+    let mut e = vec.Vec::<u32>.new();
+    let mut t = vec.Vec::<u32>.new();
+    let mut x: u32 = 7;
+    let unit = tab.unit();
+    let mut last = unit;
+    for k in 0..20000usize {
+        x = x *% 1664525 +% 1013904223;
+        if k % 97 == 0 { last = tab.key(types.TK_SLICE, last, 0); }
+        let ek = if (x >> 28) < 9 then 0 else (x >> 8) % 37;
+        let tk = if (x >> 16) % 11 == 0 then types.ERR else (x >> 12) % (tab.len() as% u32);
+        e.push(ek);
+        t.push(tk);
+        roots.add(&tab, ek, tk);
+    }
+    let want = first_seen(e.as_slice(), t.as_slice(), tab.len());
+    let got = first_seen(roots.e.as_slice(), roots.t.as_slice(), tab.len());
+    debug.assert(want.len() > 1000 && want.as_slice().eq(got.as_slice()), "the same pairs in the same order");
+    debug.assert(roots.t.len() < t.len(), "most repeats are left out");
 }

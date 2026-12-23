@@ -13,10 +13,12 @@ import generated.terminals;
 import holds;
 import intern;
 import kinds;
+import layout;
 import sigs;
 import tc_builtins;
 import tc_facts;
 import tc_rows;
+import tc_traits;
 import test_ffi_check;
 import test_kit;
 import text;
@@ -24,6 +26,7 @@ import typeck;
 import ir.types;
 import std.debug;
 import std.mem;
+import std.string;
 import std.vec;
 
 fn check_tc_full(src: &str) -> (test_kit.Out, sigs.Sigs, tc_rows.Typeck, diag.Diags) {
@@ -380,12 +383,21 @@ fn append_dag_tuples(src: &mut vec.Vec<u8>, depth: u32, view_bound: bool) {
 }
 
 fn run_checker_diags(src: &str) -> diag.Diags {
+    let (d, _, _, _) = run_checker(src, FROZEN);
+    return d;
+}
+
+const FROZEN: &str = "pub trait Frozen {}\n";
+
+fn run_checker(src: &str, more: &str) -> (diag.Diags, tc_rows.Typeck, test_kit.Out, bool) {
     let mut k = test_kit.kit();
     let m = k.package("main", false, true, false);
     let s = k.package("std", true, false, false);
     k.dep(m, "std", s);
     k.file(m, "main", src);
-    k.file(s, "core", "pub enum Option<T: view> { Some(T), None }\npub enum Result<T, E> { Ok(T), Err(E) }\npub trait Copy {}\npub trait Flat {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub trait Display {\n    fn fmt(&self);\n}\n");
+    let mut core = string.String.from_str("pub enum Option<T: view> { Some(T), None }\npub enum Result<T, E> { Ok(T), Err(E) }\npub trait Copy {}\npub trait Flat {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub trait Display {\n    fn fmt(&self);\n}\n");
+    core.push_str(more);
+    k.file(s, "core", core.as_str());
     let o = k.run();
     let mut d = diag.Diags.new();
     let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
@@ -393,10 +405,10 @@ fn run_checker_diags(src: &str) -> diag.Diags {
     let (_, order) = dump.sigs_order(&sg, &o.ds);
     let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
     let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
-    let _ = checker_diags.report(&mut d, &mut tc, &mut sg, &o.rows, &o.ds, &o.md, &o.fl, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree, mem.str_bytes("x86_64-linux"));
+    let (_, open) = checker_diags.report(&mut d, &mut tc, &mut sg, &o.rows, &o.ds, &o.md, &o.fl, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree, mem.str_bytes("x86_64-linux"));
     diag_sigs.eval_diags_in(&mut d, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
     debug.assert(!d.bad.get(), "valid diagnostic rows");
-    return d;
+    return (d, tc, o, open);
 }
 
 // Type DAG walks in `view_in`, `view_bounds` (`refused_view`), and `match_ty` must deduplicate
@@ -442,4 +454,83 @@ test fn contract_clauses_reuse_shapes_across_many_fns() {
         msg.push(10);
     }
     debug.assert(d.len() == 1 && test_kit.has(msg.as_slice(), "`ensures` cannot read `b`: `result` holds a `&mut` borrowed from it"), "one mut-result diagnostic across 51 contract functions");
+}
+
+test fn the_clauses_of_a_body_are_its_own() {
+    let src = "static LIMIT: u32 = 3;\nfn first(x: u32) requires(x > 0) {}\nfn none(x: u32) {}\nfn wrong(x: u32) requires(LIMIT > x) {}\nfn between(x: u32) ensures(x > 0) {}\nfn mixed(x: u32) requires(x > 0) requires(LIMIT > x) {}\nfn last(x: u32) requires(x > 1) {}\nfn main() {}\n";
+    let names = ["first", "none", "wrong", "between", "mixed", "last"];
+    let (e, u) = (tc_facts.B_ERROR, tc_facts.B_ERROR_UNK);
+    let decided = [0u8, 0, e, 0, e, 0];
+    let unknown = [u, 0u8, e, u, e | u, u];
+    for round in 0usize..2 {
+        let (d, tc, o, open) = run_checker(src, if round == 0 then FROZEN else "");
+        debug.assert(open == (round == 1), "a program without `Frozen` leaves each clause without a violation open");
+        debug.assert(d.len() == 2 && test_ffi_check.count(&d, 211) == 2, "one report in each of two bodies");
+        for i in 0..names.len() {
+            let f = tc.fx.body.as_slice()[fn_named(&o, names[i]) as usize] & (e | u);
+            debug.assert(f == (if round == 0 then decided[i] else unknown[i]), "the flags of each body");
+        }
+    }
+}
+
+fn captured(height: u32) -> (diag.Diags, u32) {
+    let mut src = vec.Vec::<u8>.new();
+    src.extend_from_slice(mem.str_bytes("fn f(a: "));
+    for _ in 1..height {
+        src.extend_from_slice(mem.str_bytes("*const "));
+    }
+    src.extend_from_slice(mem.str_bytes("u8) {\n    let g = fn() -> u32 { return 1; };\n    let h = "));
+    let at = src.len() as% u32;
+    src.extend_from_slice(mem.str_bytes("fn() { let b = a; };\n}\nfn main() {}\n"));
+    return (run_checker_diags(text.string_of(src.as_slice()).as_str()), at);
+}
+
+test fn a_capture_too_tall_for_an_environment() {
+    let (fits, _) = captured(types.MAX_HEIGHT - 3);
+    debug.assert(fits.len() == 0, "three levels are left");
+    let (d, at) = captured(types.MAX_HEIGHT - 2);
+    debug.assert(d.len() == 1 && d.code.as_slice()[0] == 5 && d.start.as_slice()[0] == at, "the closure that captures it, not the one beside it");
+}
+
+test fn a_long_chain_of_dependent_bounds() {
+    let mut src = vec.Vec::<u8>.new();
+    src.extend_from_slice(mem.str_bytes("struct G<T> { v: T }\ntrait Mk { fn k(&self) -> u32; }\nimpl Mk for u32 { fn k(&self) -> u32 { return *self; } }\nimpl<T: Mk> Mk for G<T> { fn k(&self) -> u32 { return 1; } }\nimpl<T: Mk> G<T> { fn wrap(self) -> G<G<T>> { return G.{ v: self }; } }\nfn long() {\n    let x0 = G.{ v: 7u32 };\n"));
+    for i in 0..80u32 {
+        src.extend_from_slice(mem.str_bytes("    let x"));
+        text.push_u32(&mut src, i + 1);
+        src.extend_from_slice(mem.str_bytes(" = x"));
+        text.push_u32(&mut src, i);
+        src.extend_from_slice(mem.str_bytes(".wrap();\n"));
+    }
+    src.extend_from_slice(mem.str_bytes("}\nfn main() {}\n"));
+    let (o, _, tc, d) = check_tc_full(text.string_of(src.as_slice()).as_str());
+    let x = fn_named(&o, "long") as usize;
+    debug.assert(d.len() == 0 && tc.fx.open_reasons(tc.last_pass.as_slice()) == 0, "every step is decided");
+    debug.assert(tc.fx.body.as_slice()[x] & tc_facts.B_CHECKED != 0 && tc.fx.body.as_slice()[x] & (tc_facts.B_UNKNOWN | tc_facts.B_ERROR | tc_facts.B_ERROR_UNK) == 0, "the body has no error and no unknown type");
+}
+
+test fn a_trait_question_leaves_the_refusal_count() {
+    let (o, sg0, tc0, _) = check_tc_full("struct S<T: view> { pub a: [[[*const T; 1]; 1]; 1] }\nfn main() {}\n");
+    let mut sg = sg0;
+    let mut tc = tc0;
+    let mut t = sg.cx.tab.int(false, types.W_8);
+    for _ in 0..types.MAX_HEIGHT as usize - 3 {
+        t = sg.cx.tab.mk_ptr(false, t);
+    }
+    let mut sd = tc_rows.NONE;
+    for d in 0..o.ds.decls() {
+        if o.ds.kind.as_slice()[d] == decls.DK_STRUCT && o.nm.tab.text(o.ds.name.as_slice()[d] as usize).eq(mem.str_bytes("S")) { sd = d as% u32; }
+    }
+    debug.assert(sd != tc_rows.NONE, "the struct is found");
+    sg.cx.tab.begin();
+    sg.cx.tab.push_garg(types.GA_TYPE, t, 0);
+    let x = sg.cx.tab.intern(types.TK_ADT, sd, 0);
+    debug.assert(x != types.ERR, "the application is not too tall");
+    let r0 = sg.cx.tab.refused;
+    let flat = tc.tq.tr.lang.flat;
+    debug.assert(flat != tc_rows.NONE, "the program has the trait");
+    debug.assert(tc.tq.holds_now(&mut sg, 0, x, flat) == tc_traits.A_NO, "a raw pointer is not `Flat`");
+    let fs = tc.tq.pa.fields(x);
+    debug.assert(fs.len() == 1 && fs[0] == layout.TALL, "the solver met the field too tall to build");
+    debug.assert(sg.cx.tab.refused == r0, "its refusal is not the body's");
 }

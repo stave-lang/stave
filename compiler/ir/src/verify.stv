@@ -39,25 +39,56 @@ const CLMUL_FEATS: u64 = F_PCLMUL | F_PMULL;
 const NONE: u32 = idx.NONE;
 const MAX_STATIC_BYTES: u64 = 1073741824;
 
-// Verifier state of one module: its shape rows, layouts, tables, and the message of the last
-// failed check.
-pub struct V {
-    pub sh: vec.Vec<u32>,
-    pub lay: vtypes.Layouts,
+struct Tables {
+    sh: vec.Vec<u32>,
+    lay: vtypes.Layouts,
     kt: known.Table,
     kn_req: u32,
     kn_ens: u32,
-    ity_off: vec.Vec<u32>,
-    ity: vec.Vec<u8>,
-    pub msg: vec.Vec<u8>,
-    tmp: vec.Vec<u32>,
-    tmp2: vec.Vec<u32>,
+    cls: vec.Vec<vtypes.Cls>,
+    acc: vec.Vec<u8>,
+    to: vec.Vec<u32>,
+    bool_t: u32,
+    ity_t: vec.Vec<u32>,
+    intr_id: vec.Vec<u32>,
+    intr_off: vec.Vec<u32>,
+    intr_ps: vec.Vec<u32>,
+}
+
+const NO_WORDS: [u32; 0] = [];
+
+const A_PTR: u8 = 1;
+const A_MUT: u8 = 2;
+const A_RAW: u8 = 4;
+
+view struct V {
+    tb: &Tables,
+    msg: vec.Vec<u8>,
     case_seen: umap.Map,
-    // the fn being verified: its value, constant, block, and operand segment starts
+    cg: cfg.Cfg,
+    work: cfg.Work,
+    dblk: vec.Vec<u32>,
+    dpos: vec.Vec<u32>,
     vlo: usize,
     clo: usize,
     blo: usize,
     f: usize,
+}
+
+fn ity_type(m: &model.Module, x: u8) -> u32 {
+    let u8_t = m.types.find(types.TK_INT, 0, types.W_8, &NO_WORDS);
+    let u32_t = m.types.find(types.TK_INT, 0, types.W_32, &NO_WORDS);
+    let usize_t = m.types.find(types.TK_INT, 0, types.W_SIZE, &NO_WORDS);
+    if x == known_items.ITY_USIZE { return usize_t; }
+    if x == known_items.ITY_ISIZE { return m.types.find(types.TK_INT, 1, types.W_SIZE, &NO_WORDS); }
+    if x == known_items.ITY_U32 { return u32_t; }
+    if x == known_items.ITY_U64 { return m.types.find(types.TK_INT, 0, types.W_64, &NO_WORDS); }
+    if x == known_items.ITY_U8 { return u8_t; }
+    if x == known_items.ITY_U32X4 && u32_t != NONE { return m.types.find(types.TK_TUPLE, 0, 0, &[u32_t, u32_t, u32_t, u32_t]); }
+    if x == known_items.ITY_MUT_PTR_U8 && u8_t != NONE { return m.types.find(types.TK_PTR, 1, u8_t, &NO_WORDS); }
+    if x == known_items.ITY_CONST_PTR_U8 && u8_t != NONE { return m.types.find(types.TK_PTR, 0, u8_t, &NO_WORDS); }
+    if x == known_items.ITY_CONST_PTR_USIZE && usize_t != NONE { return m.types.find(types.TK_PTR, 0, usize_t, &NO_WORDS); }
+    return NONE;
 }
 
 fn row(off: &[u32], data: &[u8], i: usize) -> &[u8] from data {
@@ -66,27 +97,11 @@ fn row(off: &[u32], data: &[u8], i: usize) -> &[u8] from data {
 
 // Verifies the module of ld (read without faults); faults go to ld.errs.
 pub fn verify(ld: &mut read.Loaded) {
-    let mut v = V.{
-        sh: vtypes.shape_rows(&ld.m),
-        lay: vtypes.Layouts.{ size: vec.Vec::<u64>.new(), aln: vec.Vec::<u64>.new(), err: vec.Vec::<u8>.new() },
-        kt: known.Table.new(),
-        kn_req: NONE,
-        kn_ens: NONE,
-        ity_off: vec.Vec::<u32>.new(),
-        ity: vec.Vec::<u8>.new(),
-        msg: vec.Vec::<u8>.new(),
-        tmp: vec.Vec::<u32>.new(),
-        tmp2: vec.Vec::<u32>.new(),
-        case_seen: umap.Map.new(),
-        vlo: 0,
-        clo: 0,
-        blo: 0,
-        f: 0,
-    };
-    v.ity_off.extend_from_slice(&known_items.ITY_NAME_OFF);
-    v.ity.extend_from_slice(&known_items.ITY_NAME);
-    v.kn_req = v.kt.find(mem.str_bytes("runtime.panic.requires_failed"));
-    v.kn_ens = v.kt.find(mem.str_bytes("runtime.panic.ensures_failed"));
+    let n = ld.m.run_count();
+    verify_in(ld, n);
+}
+
+pub fn verify_in(ld: &mut read.Loaded, runs_n: usize) {
     let m = &ld.m;
     let er = &mut ld.errs;
     // the type table: acyclic, bounded depth
@@ -100,15 +115,15 @@ pub fn verify(ld: &mut read.Loaded) {
         er.add(errs.K_VERIFY, line, 0, e.as_slice());
         return;
     }
-    v.lay = vtypes.Layouts.compute(m, v.sh.as_slice());
+    let tb = Tables.new(m);
     // statics: their bytes lie inside their type's size
     let mut st_size = vec.Vec::<u64>.new();
     let mut e = vec.Vec::<u8>.new();
     for i in 0..m.st_ty.len() {
         let t = m.st_ty.as_slice()[i] as usize;
         let mut size: u64 = 0;
-        if v.lay.err.as_slice()[t] == vtypes.L_OK {
-            let s = v.lay.size.as_slice()[t];
+        if tb.lay.err.as_slice()[t] == vtypes.L_OK {
+            let s = tb.lay.size.as_slice()[t];
             if s > MAX_STATIC_BYTES {
                 e.clear();
                 bytes.push_str(&mut e, "static ");
@@ -146,7 +161,7 @@ pub fn verify(ld: &mut read.Loaded) {
     static_refs(m, st_size.as_slice(), ld.st_line.as_slice(), &mut me);
     lanes(m, ld.ty_line.as_slice(), &mut me);
     for t in 0..m.types.len() {
-        let le = v.lay.err.as_slice()[t];
+        let le = tb.lay.err.as_slice()[t];
         if le == vtypes.L_INFINITE || le == vtypes.L_OVERFLOW || le == vtypes.L_TOO_DEEP {
             e.clear();
             e.push(116);
@@ -158,7 +173,7 @@ pub fn verify(ld: &mut read.Loaded) {
     }
     for i in 0..m.st_ty.len() {
         let t = m.st_ty.as_slice()[i];
-        let le = v.lay.err.as_slice()[t as usize];
+        let le = tb.lay.err.as_slice()[t as usize];
         e.clear();
         bytes.push_str(&mut e, "static ");
         bytes.push_u32(&mut e, i as% u32);
@@ -171,7 +186,7 @@ pub fn verify(ld: &mut read.Loaded) {
             me.add(errs.K_VERIFY, ld.st_line.as_slice()[i], 0, e.as_slice());
             continue;
         }
-        let al = v.lay.aln.as_slice()[t as usize];
+        let al = tb.lay.aln.as_slice()[t as usize];
         if m.st_ref_n.as_slice()[i] > 0 && al % 8 != 0 {
             bytes.push_str(&mut e, ": address words in a type aligned to ");
             bytes.push_u64(&mut e, al);
@@ -186,47 +201,24 @@ pub fn verify(ld: &mut read.Loaded) {
     let ln_b = ld.blk_line.as_slice();
     let ln_t = ld.blk_tline.as_slice();
     let ln_i = ld.ins_line.as_slice();
-    let nf = m.fns();
-    if nf < baudit.MIN_PAR_FNS {
-        for f in 0..nf {
-            if er.full() { break; }
-            v.func(m, f, er, ln_f, ln_b, ln_t, ln_i);
-        }
-    } else {
-        let cuts = baudit.fn_runs(m, thread.workers() * VERIFY_RUNS_PER_WORKER);
-        let cs = cuts.as_slice();
-        let mut runs = vec.Vec::<VerifyRun>.with_capacity(cs.len() - 1);
-        for k in 0..cs.len() - 1 {
-            runs.push(VerifyRun.{ lo: cs[k], hi: cs[k + 1], v: v.fork(), er: errs.Errs.new() });
-        }
-        thread.par_for_mut(runs.as_mut_slice(), fn(_k: usize, r: &mut VerifyRun) {
-            for f in r.lo..r.hi {
-                if r.er.full() { break; }
-                r.v.func(m, f, &mut r.er, ln_f, ln_b, ln_t, ln_i);
-            }
-        });
-        for k in 0..runs.len() {
-            let re = &runs.as_slice()[k].er;
-            for x in 0..re.len() {
-                er.add(re.kind.as_slice()[x], re.line.as_slice()[x], re.col.as_slice()[x], re.msg.row(x));
-            }
+    let cuts = m.fn_runs(runs_n);
+    let cs = cuts.as_slice();
+    let mut runs = vec.Vec::<VerifyRun>.with_capacity(cs.len() - 1);
+    for k in 0..cs.len() - 1 { runs.push(VerifyRun.{ lo: cs[k], hi: cs[k + 1], er: errs.Errs.new() }); }
+    let t = &tb;
+    thread.par_for_mut(runs.as_mut_slice(), fn(_k: usize, r: &mut VerifyRun) { t.fns(m, r.lo, r.hi, &mut r.er, ln_f, ln_b, ln_t, ln_i); });
+    for k in 0..runs.len() {
+        let re = &runs.as_slice()[k].er;
+        for x in 0..re.len() {
+            er.add(re.kind.as_slice()[x], re.line.as_slice()[x], re.col.as_slice()[x], re.msg.row(x));
         }
     }
-    if er.len() == 0 { v.target(m, er, ln_i); }
+    if er.len() == 0 { tb.target(m, er, ln_i); }
 }
 
-// The runs of fns per worker `verify` splits a module into: each run copies the verifier's
-// tables.
-const VERIFY_RUNS_PER_WORKER: usize = 2;
-
-// The fns `lo..hi` of one module, their verifier, and their faults. The faults are those one
-// thread checking every fn in order keeps: `V.func` reads only the module and the verifier's
-// tables, a fault of a fn does not depend on the faults before it, and `Errs.add` drops every
-// fault past `errs.MAX` when the runs are appended in order.
 struct VerifyRun {
     lo: usize,
     hi: usize,
-    v: V,
     er: errs.Errs,
 }
 
@@ -381,41 +373,67 @@ fn lanes(m: &model.Module, ty_line: &[u32], me: &mut errs.Errs) {
     }
 }
 
-impl V {
-    // A verifier with the tables of self and its own scratch rows.
-    fn fork(&self) -> V {
-        return V.{
-            sh: vec.Vec::<u32>.from_slice(self.sh.as_slice()),
-            lay: vtypes.Layouts.{ size: vec.Vec::<u64>.from_slice(self.lay.size.as_slice()), aln: vec.Vec::<u64>.from_slice(self.lay.aln.as_slice()), err: vec.Vec::<u8>.from_slice(self.lay.err.as_slice()) },
-            kt: known.Table.new(),
-            kn_req: self.kn_req,
-            kn_ens: self.kn_ens,
-            ity_off: vec.Vec::<u32>.from_slice(self.ity_off.as_slice()),
-            ity: vec.Vec::<u8>.from_slice(self.ity.as_slice()),
-            msg: vec.Vec::<u8>.new(),
-            tmp: vec.Vec::<u32>.new(),
-            tmp2: vec.Vec::<u32>.new(),
-            case_seen: umap.Map.new(),
-            vlo: 0,
-            clo: 0,
-            blo: 0,
-            f: 0,
-        };
+impl Tables {
+    fn new(m: &model.Module) -> Tables {
+        let n = m.types.len();
+        let sh = vtypes.shape_rows(m);
+        let lay = vtypes.Layouts.compute(m, sh.as_slice());
+        let kt = known.Table.new();
+        let kn_req = kt.find(mem.str_bytes("runtime.panic.requires_failed"));
+        let kn_ens = kt.find(mem.str_bytes("runtime.panic.ensures_failed"));
+        let mut cls = vec.Vec::<vtypes.Cls>.with_capacity(n);
+        let mut acc = vec.Vec::<u8>.with_capacity(n);
+        let mut to = vec.Vec::<u32>.with_capacity(n);
+        for i in 0..n {
+            let t = i as% u32;
+            cls.push(vtypes.classify(m, t));
+            to.push(vtypes.pointee(m, t));
+            let (p, mutable, raw) = vtypes.access(m, t);
+            acc.push((if p then A_PTR else 0u8) | (if mutable then A_MUT else 0u8) | (if raw then A_RAW else 0u8));
+        }
+        let mut ity_t = vec.Vec::<u32>.new();
+        for x in 0..known_items.ITY_NAME_OFF.len() - 1 { ity_t.push(ity_type(m, x as% u8)); }
+        let mut intr_id = vec.Vec::<u32>.new();
+        let mut intr_off = vec.Vec::<u32>.new();
+        let mut intr_ps = vec.Vec::<u32>.new();
+        for r in 0..m.intr.rows() {
+            let id = intrinsics.find(m.intr.row(r));
+            intr_id.push(id);
+            intr_off.push(intr_ps.len() as% u32);
+            if id == NONE { continue; }
+            for k in 0..intrinsics.param_count(id) { intr_ps.push(ity_t.as_slice()[intrinsics.param_of(id, k) as usize]); }
+        }
+        intr_off.push(intr_ps.len() as% u32);
+        return Tables.{ sh: sh, lay: lay, kt: kt, kn_req: kn_req, kn_ens: kn_ens, cls: cls, acc: acc, to: to, bool_t: m.types.find(types.TK_BOOL, 0, 0, &NO_WORDS), ity_t: ity_t, intr_id: intr_id, intr_off: intr_off, intr_ps: intr_ps };
+    }
+
+    fn fns(&self, m: &model.Module, lo: usize, hi: usize, er: &mut errs.Errs, ln_f: &[u32], ln_b: &[u32], ln_t: &[u32], ln_i: &[u32]) {
+        let mut v = V.{ tb: self, msg: vec.Vec::<u8>.new(), case_seen: umap.Map.new(), cg: cfg.Cfg.new(), work: cfg.Work.new(), dblk: vec.Vec::<u32>.new(), dpos: vec.Vec::<u32>.new(), vlo: 0, clo: 0, blo: 0, f: 0 };
+        for f in lo..hi {
+            if er.full() { break; }
+            v.func(m, f, er, ln_f, ln_b, ln_t, ln_i);
+        }
     }
 
     // The part that needs the header's target: every `intrinsic.<name>` is built for its arch
     // (`ARCH_BOTH` for CPU targets `x86-64` and `AArch64` only, and `ARCH_X86`, `ARCH_A64`, or
     // `ARCH_PTX` for that arch alone), and every carry-less multiply has the arch's feature.
-    fn target(&mut self, m: &model.Module, er: &mut errs.Errs, ln_i: &[u32]) {
+    fn target(&self, m: &model.Module, er: &mut errs.Errs, ln_i: &[u32]) {
         let arch = intrinsics.target_arch(m.target);
         let name = if arch == intrinsic_table.ARCH_X86 then "x86-64" else if arch == intrinsic_table.ARCH_A64 then "AArch64" else if arch == intrinsics.ARCH_WASM then "wasm32" else "gpu-sm86";
-        for i in 0..m.ins_op.len() {
+        let mut other = vec.Vec::<bool>.new();
+        let mut any = false;
+        for q in 0..m.intr.rows() {
+            let r = self.intr_id.as_slice()[q];
+            let bad = r != NONE && !intrinsics.built_for(intrinsics.arch_of(r), m.intr.row(q), arch);
+            other.push(bad);
+            any = any || bad;
+        }
+        for i in 0..(if any then m.ins_op.len() else 0usize) {
             if m.ins_op.as_slice()[i] != ir_text_terminals.IR_T_INTR { continue; }
-            let x = m.intr.row(m.ins_intr.as_slice()[i] as usize);
-            let r = intrinsics.find(x);
-            if r == NONE { continue; }
-            let a = intrinsics.arch_of(r);
-            if intrinsics.built_for(a, x, arch) { continue; }
+            let q = m.ins_intr.as_slice()[i] as usize;
+            if !other.as_slice()[q] { continue; }
+            let x = m.intr.row(q);
             let mut e = vec.Vec::<u8>.new();
             bytes.push_str(&mut e, "`intrinsic.");
             e.extend_from_slice(x);
@@ -428,7 +446,8 @@ impl V {
         let own: u64 = if arch == intrinsic_table.ARCH_X86 then F_PCLMUL else if arch == intrinsic_table.ARCH_A64 then F_PMULL else 0u64;
         let why = if arch == intrinsic_table.ARCH_X86 then "carry-less multiply in a fn without `pclmul`" else if arch == intrinsic_table.ARCH_A64 then "carry-less multiply in a fn without `pmull`" else "carry-less multiply is not built for the target arch";
         for f in 0..m.fns() {
-            if (m.fn_feat.as_slice()[f] & own) != 0 { continue; }
+            let feat = m.fn_feat.as_slice()[f];
+            if (feat & own) != 0 || (m.has_body(f) && (feat & CLMUL_FEATS) == 0) { continue; }
             let bl = m.fn_blk_lo.as_slice()[f] as usize;
             for b in bl..bl + m.fn_blk_n.as_slice()[f] as usize {
                 let il = m.blk_ins_lo.as_slice()[b] as usize;
@@ -439,7 +458,9 @@ impl V {
             }
         }
     }
+}
 
+impl V {
     fn fail(&mut self, s: &str) -> bool {
         self.msg.clear();
         bytes.push_str(&mut self.msg, s);
@@ -465,6 +486,15 @@ impl V {
         return false;
     }
 
+    fn cls(&self, t: u32) -> vtypes.Cls {
+        if t as usize >= self.tb.cls.len() { return vtypes.cls_of(vtypes.K_OTHER); }
+        return self.tb.cls.as_slice()[t as usize];
+    }
+
+    fn pointee(&self, t: u32) -> u32 {
+        return if (t as usize) < self.tb.to.len() then self.tb.to.as_slice()[t as usize] else NONE;
+    }
+
     // The type of a value operand, or NONE.
     fn opnd_ty(&self, m: &model.Module, o: usize) -> u32 {
         if m.opnd_kind.as_slice()[o] != model.O_VALUE { return NONE; }
@@ -484,7 +514,7 @@ impl V {
     // constant.
     fn opnd_cls(&self, m: &model.Module, o: usize) -> vtypes.Cls {
         let k = m.opnd_kind.as_slice()[o];
-        if k == model.O_VALUE { return vtypes.classify(m, self.opnd_ty(m, o)); }
+        if k == model.O_VALUE { return self.cls(self.opnd_ty(m, o)); }
         if k == model.O_CONST {
             let ck = m.const_kind.as_slice()[self.clo + m.opnd_id.as_slice()[o] as usize];
             if ck == model.C_INT { return vtypes.cls_of(vtypes.K_CONST); }
@@ -517,7 +547,7 @@ impl V {
         let k = m.opnd_kind.as_slice()[o];
         let id = m.opnd_id.as_slice()[o];
         if k == model.O_VALUE {
-            let t = self.opnd_ty(m, o);
+            let t = m.val_ty.as_slice()[self.vlo + id as usize];
             if t == want || self.same_fn_shape(m, t, want) { return true; }
             let mut e = vec.Vec::<u8>.new();
             e.push(37);
@@ -538,7 +568,7 @@ impl V {
                 let hi = m.wide.hi.as_slice()[w];
                 let lo = m.wide.lo.as_slice()[w];
                 if tag == types.TK_INT {
-                    let cl = vtypes.classify(m, want);
+                    let cl = self.cls(want);
                     if vtypes.fits(cl.signed, cl.bits, hi, lo) { return true; }
                     return self.fail_t(m, "constant out of range of ", want);
                 }
@@ -578,19 +608,12 @@ impl V {
 
     // An operand where the rules name a scalar type by key (`bool`, `int u size`): checked as
     // that type when the table holds it, else only a constant of its range stands there.
-    fn check_scalar(&mut self, m: &model.Module, o: usize, tag: u8, a: u32, b: u32) -> bool {
-        let t = m.types.find(tag, a, b, &self.tmp.as_slice()[0..0]);
+    fn check_scalar(&mut self, m: &model.Module, o: usize, tag: u8) -> bool {
+        let t = if tag == types.TK_BOOL then self.tb.bool_t else self.tb.ity_t.as_slice()[known_items.ITY_USIZE as usize];
         if t != NONE { return self.check_operand(m, o, t); }
         let (c, hi, lo) = self.int_const(m, o);
-        if c {
-            if tag == types.TK_BOOL && hi == 0 && lo <= 1 { return true; }
-            if tag == types.TK_INT && vtypes.fits(a == 1, 64, hi, lo) { return true; }
-        }
+        if c && hi == 0 && (tag == types.TK_INT || lo <= 1) { return true; }
         return self.fail(if tag == types.TK_BOOL then "operand cannot have type bool" else "operand cannot have type int u size");
-    }
-
-    fn check_usize(&mut self, m: &model.Module, o: usize) -> bool {
-        return self.check_scalar(m, o, types.TK_INT, 0, types.W_SIZE);
     }
 
     // Operands lo..lo + n against types tys.
@@ -617,34 +640,12 @@ impl V {
         return true;
     }
 
-    // The type id of ABI type code x in the module, or NONE (`unit`, or a type the table lacks).
-    fn ity_type(&self, m: &model.Module, x: u8) -> u32 {
-        let e = &self.tmp.as_slice()[0..0];
-        let usize_t = m.types.find(types.TK_INT, 0, types.W_SIZE, e);
-        if x == known_items.ITY_USIZE { return usize_t; }
-        if x == known_items.ITY_ISIZE { return m.types.find(types.TK_INT, 1, types.W_SIZE, e); }
-        let u32_t = m.types.find(types.TK_INT, 0, types.W_32, e);
-        if x == known_items.ITY_U32 { return u32_t; }
-        if x == known_items.ITY_U64 { return m.types.find(types.TK_INT, 0, types.W_64, e); }
-        if x == known_items.ITY_U32X4 {
-            if u32_t == NONE { return NONE; }
-            let four = [u32_t, u32_t, u32_t, u32_t];
-            return m.types.find(types.TK_TUPLE, 0, 0, &four);
-        }
-        let u8_t = m.types.find(types.TK_INT, 0, types.W_8, e);
-        if x == known_items.ITY_U8 { return u8_t; }
-        if x == known_items.ITY_MUT_PTR_U8 { return if u8_t == NONE then NONE else m.types.find(types.TK_PTR, 1, u8_t, e); }
-        if x == known_items.ITY_CONST_PTR_U8 { return if u8_t == NONE then NONE else m.types.find(types.TK_PTR, 0, u8_t, e); }
-        if x == known_items.ITY_CONST_PTR_USIZE { return if usize_t == NONE then NONE else m.types.find(types.TK_PTR, 0, usize_t, e); }
-        return NONE;
-    }
-
     fn push_ity(&self, out: &mut vec.Vec<u8>, x: u8) {
-        out.extend_from_slice(row(self.ity_off.as_slice(), self.ity.as_slice(), x as usize));
+        out.extend_from_slice(row(&known_items.ITY_NAME_OFF, &known_items.ITY_NAME, x as usize));
     }
 
     fn has_layout(&self, t: u32) -> bool {
-        return (t as usize) < self.lay.err.len() && self.lay.err.as_slice()[t as usize] == vtypes.L_OK;
+        return (t as usize) < self.tb.lay.err.len() && self.tb.lay.err.as_slice()[t as usize] == vtypes.L_OK;
     }
 
     fn check_val_layout(&mut self, m: &model.Module, t: u32, line: u32, er: &mut errs.Errs) {
@@ -665,54 +666,54 @@ impl V {
         // known items: the ABI signature the stages assume; only a report entry on the alt stack
         let flags = m.fn_flags.as_slice()[f];
         let kn = m.fn_known.as_slice()[f];
-        if flags & model.F_ALTSTACK != 0 && !(kn != NONE && self.kt.report.as_slice()[kn as usize]) {
+        if flags & model.F_ALTSTACK != 0 && !(kn != NONE && self.tb.kt.report.as_slice()[kn as usize]) {
             let mut e = vec.Vec::<u8>.new();
             bytes.push_str(&mut e, "alt_stack is true for ");
             if kn == NONE {
                 bytes.push_str(&mut e, "no known item");
             } else {
                 e.push(96);
-                e.extend_from_slice(self.kt.path(kn as usize));
+                e.extend_from_slice(self.tb.kt.path(kn as usize));
                 e.push(96);
             }
             self.msg = e;
             er.add(errs.K_VERIFY, ln_f[f], 0, self.msg.as_slice());
         }
-        if kn != NONE && (kn == self.kn_req || kn == self.kn_ens) && fret != NONE {
+        if kn != NONE && (kn == self.tb.kn_req || kn == self.tb.kn_ens) && fret != NONE {
             let mut e = vec.Vec::<u8>.new();
             e.push(96);
-            e.extend_from_slice(self.kt.path(kn as usize));
+            e.extend_from_slice(self.tb.kt.path(kn as usize));
             bytes.push_str(&mut e, "` must return unit");
             self.msg = e;
             er.add(errs.K_VERIFY, ln_f[f], 0, self.msg.as_slice());
         }
-        if kn != NONE && self.kt.abi_ret.as_slice()[kn as usize] != known_items.ITY_NONE {
+        if kn != NONE && self.tb.kt.abi_ret.as_slice()[kn as usize] != known_items.ITY_NONE {
             let k = kn as usize;
             let ps = m.fn_params.row(f);
-            let want_n = self.kt.abi_params(k).len();
+            let want_n = self.tb.kt.abi_params(k).len();
             let mut ok = ps.len() == want_n;
             if ok {
                 for j in 0..want_n {
-                    let x = self.kt.abi_params(k)[j];
-                    if self.ity_type(m, x) != ps[j] { ok = false; }
+                    let x = self.tb.kt.abi_params(k)[j];
+                    if self.tb.ity_t.as_slice()[x as usize] != ps[j] { ok = false; }
                 }
             }
-            let r = self.kt.abi_ret.as_slice()[k];
+            let r = self.tb.kt.abi_ret.as_slice()[k];
             let fr = m.fn_ret.as_slice()[f];
             if r == known_items.ITY_UNIT {
                 if fr != NONE { ok = false; }
-            } else if fr == NONE || self.ity_type(m, r) != fr {
+            } else if fr == NONE || self.tb.ity_t.as_slice()[r as usize] != fr {
                 ok = false;
             }
             if flags & model.F_VARIADIC != 0 { ok = false; }
             if !ok {
                 let mut e = vec.Vec::<u8>.new();
                 e.push(96);
-                e.extend_from_slice(self.kt.path(k));
+                e.extend_from_slice(self.tb.kt.path(k));
                 bytes.push_str(&mut e, "` must have the signature [");
                 for j in 0..want_n {
                     if j > 0 { bytes.push_str(&mut e, ", "); }
-                    self.push_ity(&mut e, self.kt.abi_params(k)[j]);
+                    self.push_ity(&mut e, self.tb.kt.abi_params(k)[j]);
                 }
                 bytes.push_str(&mut e, "] -> ");
                 self.push_ity(&mut e, r);
@@ -749,6 +750,9 @@ impl V {
         let nb = m.fn_blk_n.as_slice()[f] as usize;
         let n0 = er.len();
         // structure: value layouts, b0 is no branch target, and b0 params match the fn params
+        let tb = self.tb;
+        let lay = tb.lay.err.as_slice();
+        let tys = m.ins_ty.as_slice();
         for b in self.blo..self.blo + nb {
             let pv = m.blk_val_lo.as_slice()[b] as usize;
             let pn2 = m.blk_param_n.as_slice()[b] as usize;
@@ -757,8 +761,9 @@ impl V {
             }
             let il = m.blk_ins_lo.as_slice()[b] as usize;
             for i in il..il + m.blk_ins_n.as_slice()[b] as usize {
-                let rt = m.ins_ty.as_slice()[i];
-                if rt != NONE { self.check_val_layout(m, rt, ln_i[i], er); }
+                let rt = tys[i];
+                if rt == NONE || ((rt as usize) < lay.len() && lay[rt as usize] == vtypes.L_OK) { continue; }
+                self.check_val_layout(m, rt, ln_i[i], er);
             }
         }
         for b in self.blo..self.blo + nb {
@@ -792,74 +797,67 @@ impl V {
     // block its definition's block dominates (`cfg`: over the blocks reachable from b0).
     fn dominance(&mut self, m: &model.Module, nb: usize, er: &mut errs.Errs, ln_t: &[u32], ln_i: &[u32]) {
         let blo = self.blo;
-        let cg = cfg.of(m, self.f);
+        let one = nb == 1;
+        if !one {
+            self.cg.flow(m, self.f, &mut self.work);
+            self.cg.doms(&mut self.work);
+            self.cg.tree(&mut self.work);
+        }
         // definition position of each value: (block, 0 for params, k + 1 for instruction k)
         let nv = m.fn_val_n.as_slice()[self.f] as usize;
-        let mut dblk = vec.Vec::<u32>.with_capacity(nv);
-        let mut dpos = vec.Vec::<u32>.with_capacity(nv);
-        for _ in 0..nv {
-            dblk.push(0);
-            dpos.push(0);
-        }
+        self.dblk.clear();
+        self.dblk.resize(nv, 0u32);
+        self.dpos.clear();
+        self.dpos.resize(nv, 0u32);
+        let dblk = self.dblk.as_mut_slice();
+        let dpos = self.dpos.as_mut_slice();
+        let res = m.ins_res.as_slice();
+        let op_lo = m.ins_opnd_lo.as_slice();
+        let op_n = m.ins_opnd_n.as_slice();
         for x in 0..nb {
             let b = blo + x;
             let pv = m.blk_val_lo.as_slice()[b] as usize;
             for j in 0..m.blk_param_n.as_slice()[b] as usize {
-                dblk.as_mut_slice()[pv + j] = x as% u32;
+                dblk[pv + j] = x as% u32;
             }
             let il = m.blk_ins_lo.as_slice()[b] as usize;
             for i in il..il + m.blk_ins_n.as_slice()[b] as usize {
-                let r = m.ins_res.as_slice()[i];
+                let r = res[i];
                 if r != NONE {
-                    dblk.as_mut_slice()[r as usize] = x as% u32;
-                    dpos.as_mut_slice()[r as usize] = (i - il + 1) as% u32;
+                    dblk[r as usize] = x as% u32;
+                    dpos[r as usize] = (i - il + 1) as% u32;
                 }
             }
         }
         for x in 0..nb {
-            if !cg.reach.as_slice()[x] { continue; }
+            if !one && !self.cg.reach.as_slice()[x] { continue; }
             let b = blo + x;
             let il = m.blk_ins_lo.as_slice()[b] as usize;
             let ni = m.blk_ins_n.as_slice()[b] as usize;
-            for i in il..il + ni {
-                let ol = m.ins_opnd_lo.as_slice()[i] as usize;
-                for o in ol..ol + m.ins_opnd_n.as_slice()[i] as usize {
-                    if !self.dominated(m, o, x, (i - il + 1) as% u32, dblk.as_slice(), dpos.as_slice(), &cg) {
-                        er.add(errs.K_VERIFY, ln_i[i], 0, self.msg.as_slice());
-                    }
-                }
-            }
+            for i in il..il + ni { self.uses(m, op_lo[i], op_n[i], x, (i - il + 1) as% u32, er, ln_i[i]); }
             let end = (ni + 1) as% u32;
             let top = m.blk_topnd.as_slice()[b];
-            if top != NONE && !self.dominated(m, top as usize, x, end, dblk.as_slice(), dpos.as_slice(), &cg) {
-                er.add(errs.K_VERIFY, ln_t[b], 0, self.msg.as_slice());
-            }
+            if top != NONE { self.uses(m, top, 1, x, end, er, ln_t[b]); }
             let tl = m.blk_tgt_lo.as_slice()[b] as usize;
-            for g in tl..tl + m.blk_tgt_n.as_slice()[b] as usize {
-                let ol = m.tgt_opnd_lo.as_slice()[g] as usize;
-                for o in ol..ol + m.tgt_opnd_n.as_slice()[g] as usize {
-                    if !self.dominated(m, o, x, end, dblk.as_slice(), dpos.as_slice(), &cg) {
-                        er.add(errs.K_VERIFY, ln_t[b], 0, self.msg.as_slice());
-                    }
-                }
-            }
+            for g in tl..tl + m.blk_tgt_n.as_slice()[b] as usize { self.uses(m, m.tgt_opnd_lo.as_slice()[g], m.tgt_opnd_n.as_slice()[g], x, end, er, ln_t[b]); }
         }
     }
 
-    // Whether operand o, used in reachable block x at position `at`, is dominated by its
-    // definition.
-    fn dominated(&mut self, m: &model.Module, o: usize, x: usize, at: u32, dblk: &[u32], dpos: &[u32], cg: &cfg.Cfg) -> bool {
-        if m.opnd_kind.as_slice()[o] != model.O_VALUE { return true; }
-        let v = m.opnd_id.as_slice()[o] as usize;
-        let db = dblk[v] as usize;
-        let ok = if db == x then dpos[v] < at else cg.dominates(db, x);
-        if ok { return true; }
-        let mut e = vec.Vec::<u8>.new();
-        bytes.push_str(&mut e, "use of %");
-        bytes.push_u64(&mut e, v as u64);
-        bytes.push_str(&mut e, " not dominated by its definition");
-        self.msg = e;
-        return false;
+    fn uses(&mut self, m: &model.Module, lo: u32, n: u32, x: usize, at: u32, er: &mut errs.Errs, line: u32) {
+        let kind = m.opnd_kind.as_slice();
+        let id = m.opnd_id.as_slice();
+        for o in lo as usize..(lo + n) as usize {
+            if kind[o] != model.O_VALUE { continue; }
+            let v = id[o] as usize;
+            let db = self.dblk.as_slice()[v] as usize;
+            if db == x && self.dpos.as_slice()[v] < at { continue; }
+            if db != x && self.cg.dominates(db, x) { continue; }
+            self.msg.clear();
+            bytes.push_str(&mut self.msg, "use of %");
+            bytes.push_u64(&mut self.msg, v as u64);
+            bytes.push_str(&mut self.msg, " not dominated by its definition");
+            er.add(errs.K_VERIFY, line, 0, self.msg.as_slice());
+        }
     }
 }
 
@@ -903,11 +901,9 @@ impl V {
             let tb = self.blo + m.tgt_blk.as_slice()[g] as usize;
             let pv = m.blk_val_lo.as_slice()[tb] as usize;
             let pn = m.blk_param_n.as_slice()[tb] as usize;
-            let mut tys = vec.Vec::<u32>.new();
-            for j in 0..pn {
-                tys.push(m.val_ty.as_slice()[self.vlo + pv + j]);
-            }
-            if !self.check_args(m, m.tgt_opnd_lo.as_slice()[g] as usize, m.tgt_opnd_n.as_slice()[g] as usize, tys.as_slice()) {
+            let at = if pn == 0 then 0usize else self.vlo + pv;
+            let tys = &m.val_ty.as_slice()[at..at + pn];
+            if !self.check_args(m, m.tgt_opnd_lo.as_slice()[g] as usize, m.tgt_opnd_n.as_slice()[g] as usize, tys) {
                 let mut e = vec.Vec::<u8>.new();
                 bytes.push_str(&mut e, "branch to b");
                 bytes.push_u32(&mut e, m.tgt_blk.as_slice()[g]);
@@ -920,7 +916,7 @@ impl V {
         let kind = m.blk_tkind.as_slice()[b];
         let o = m.blk_topnd.as_slice()[b];
         if kind == model.TM_CBR {
-            if !self.check_scalar(m, o as usize, types.TK_BOOL, 0, 0) {
+            if !self.check_scalar(m, o as usize, types.TK_BOOL) {
                 let mut e = vec.Vec::<u8>.new();
                 bytes.push_str(&mut e, "cbr condition: ");
                 e.extend_from_slice(self.msg.as_slice());
@@ -938,7 +934,7 @@ impl V {
                 let (k, _, _) = self.int_const(m, o as usize);
                 if !k || m.level != model.LEVEL_OPT { return self.fail("switch scrutinee must be a value"); }
             }
-            let c = if t == NONE then vtypes.cls_of(vtypes.K_CONST) else vtypes.classify(m, t);
+            let c = if t == NONE then vtypes.cls_of(vtypes.K_CONST) else self.cls(t);
             if t != NONE && c.k != vtypes.K_INT && c.k != vtypes.K_BOOL && c.k != vtypes.K_CHAR { return self.fail_t(m, "switch on ", t); }
             if tn <= 1 { return true; }
             self.case_seen.reset();
@@ -970,7 +966,7 @@ impl V {
     }
 
     fn enum_field(&mut self, m: &model.Module, et: u32, vo: usize, fo: usize) -> u32 {
-        let (ok, vars) = vtypes.enum_variants(m, self.sh.as_slice(), et);
+        let (ok, vars) = vtypes.enum_variants(m, self.tb.sh.as_slice(), et);
         if !ok {
             let _ = self.fail_t(m, "variant field of ", et);
             return NONE;
@@ -1021,118 +1017,19 @@ impl V {
         let ty = m.ins_ty.as_slice()[i];
         let ol = m.ins_opnd_lo.as_slice()[i] as usize;
         let n = m.ins_opnd_n.as_slice()[i] as usize;
-        if op == ir_text_terminals.IR_T_KW_ADD || op == ir_text_terminals.IR_T_KW_SUB || op == ir_text_terminals.IR_T_KW_MUL || op == ir_text_terminals.IR_T_KW_DIV || op == ir_text_terminals.IR_T_KW_REM {
+        if op == ir_text_terminals.IR_T_ADDR_DOT_FIELD {
             if !self.arity(n, 2) || !self.res(ty) { return false; }
-            let c = vtypes.classify(m, ty);
-            if !(c.k == vtypes.K_INT || (c.k == vtypes.K_FLOAT && (c.fmt == vtypes.F32 || c.fmt == vtypes.F64))) { return self.fail_t(m, "arithmetic on ", ty); }
-            return self.args2(m, ol, ty);
-        }
-        if op == ir_text_terminals.IR_T_ADD_DOT_WRAP || op == ir_text_terminals.IR_T_SUB_DOT_WRAP || op == ir_text_terminals.IR_T_MUL_DOT_WRAP || op == ir_text_terminals.IR_T_ADD_DOT_SAT || op == ir_text_terminals.IR_T_SUB_DOT_SAT || op == ir_text_terminals.IR_T_MUL_DOT_SAT {
-            if !self.arity(n, 2) || !self.res(ty) { return false; }
-            if vtypes.classify(m, ty).k != vtypes.K_INT { return self.fail_t(m, "int op on ", ty); }
-            return self.args2(m, ol, ty);
-        }
-        if op == ir_text_terminals.IR_T_KW_CHECKED_ADD || op == ir_text_terminals.IR_T_KW_CHECKED_SUB || op == ir_text_terminals.IR_T_KW_CHECKED_MUL {
-            if !self.arity(n, 2) || !self.res(ty) { return false; }
-            let p = vtypes.option_payload(m, self.sh.as_slice(), ty);
-            if p == NONE { return self.fail("checked op result must be an Option"); }
-            if vtypes.classify(m, p).k != vtypes.K_INT { return self.fail_t(m, "checked op on ", p); }
-            return self.args2(m, ol, p);
-        }
-        if op == ir_text_terminals.IR_T_KW_NEG {
-            if !self.arity(n, 1) || !self.res(ty) { return false; }
-            let c = vtypes.classify(m, ty);
-            if !((c.k == vtypes.K_INT && c.signed) || (c.k == vtypes.K_FLOAT && (c.fmt == vtypes.F32 || c.fmt == vtypes.F64))) { return self.fail_t(m, "neg on ", ty); }
-            return self.args1(m, ol, ty);
-        }
-        if op == ir_text_terminals.IR_T_KW_ABS || op == ir_text_terminals.IR_T_KW_SQRT || op == ir_text_terminals.IR_T_KW_FLOOR || op == ir_text_terminals.IR_T_KW_CEIL || op == ir_text_terminals.IR_T_KW_ROUND || op == ir_text_terminals.IR_T_KW_TRUNC {
-            if !self.arity(n, 1) || !self.res(ty) { return false; }
-            let c = vtypes.classify(m, ty);
-            if !(c.k == vtypes.K_FLOAT && (c.fmt == vtypes.F32 || c.fmt == vtypes.F64)) { return self.fail_t(m, "float op on ", ty); }
-            return self.args1(m, ol, ty);
-        }
-        if op == ir_text_terminals.IR_T_KW_COPYSIGN || op == ir_text_terminals.IR_T_KW_MIN || op == ir_text_terminals.IR_T_KW_MAX || op == ir_text_terminals.IR_T_KW_MIN_NUM || op == ir_text_terminals.IR_T_KW_MAX_NUM {
-            if !self.arity(n, 2) || !self.res(ty) { return false; }
-            let c = vtypes.classify(m, ty);
-            if !(c.k == vtypes.K_FLOAT && (c.fmt == vtypes.F32 || c.fmt == vtypes.F64)) { return self.fail_t(m, "float op on ", ty); }
-            return self.args2(m, ol, ty);
-        }
-        if op == ir_text_terminals.IR_T_KW_FMA {
-            if !self.arity(n, 3) || !self.res(ty) { return false; }
-            let c = vtypes.classify(m, ty);
-            if !(c.k == vtypes.K_FLOAT && (c.fmt == vtypes.F32 || c.fmt == vtypes.F64)) { return self.fail_t(m, "fma on ", ty); }
-            return self.check_operand(m, ol, ty) && self.check_operand(m, ol + 1, ty) && self.check_operand(m, ol + 2, ty);
-        }
-        if op == ir_text_terminals.IR_T_KW_SHL || op == ir_text_terminals.IR_T_KW_SHR || op == ir_text_terminals.IR_T_SHL_DOT_WRAP || op == ir_text_terminals.IR_T_SHR_DOT_WRAP {
-            if !self.arity(n, 2) || !self.res(ty) { return false; }
-            if vtypes.classify(m, ty).k != vtypes.K_INT { return self.fail_t(m, "shift of ", ty); }
-            if !self.check_operand(m, ol, ty) { return false; }
-            let k = self.opnd_cls(m, ol + 1).k;
-            if k == vtypes.K_INT || k == vtypes.K_CONST { return true; }
-            return self.fail("shift amount must be an int");
-        }
-        if op == ir_text_terminals.IR_T_KW_AND || op == ir_text_terminals.IR_T_KW_OR || op == ir_text_terminals.IR_T_KW_XOR || op == ir_text_terminals.IR_T_KW_NOT {
-            let two = op != ir_text_terminals.IR_T_KW_NOT;
-            if !self.arity(n, if two then 2usize else 1usize) || !self.res(ty) { return false; }
-            let k = vtypes.classify(m, ty).k;
-            if k != vtypes.K_INT && k != vtypes.K_BOOL { return self.fail_t(m, if two then "bitwise op on " else "not on ", ty); }
-            return if two then self.args2(m, ol, ty) else self.args1(m, ol, ty);
-        }
-        if op == ir_text_terminals.IR_T_KW_POPCOUNT || op == ir_text_terminals.IR_T_KW_CLZ || op == ir_text_terminals.IR_T_KW_CTZ {
-            if !self.arity(n, 1) || !self.res(ty) { return false; }
-            if vtypes.classify(m, ty).k != vtypes.K_INT { return self.fail_t(m, "bit count of ", ty); }
-            return self.args1(m, ol, ty);
-        }
-        if op == ir_text_terminals.IR_T_KW_BSWAP || op == ir_text_terminals.IR_T_KW_REVERSE_BITS {
-            if !self.arity(n, 1) || !self.res(ty) { return false; }
-            if vtypes.classify(m, ty).k != vtypes.K_INT { return self.fail_t(m, "bit reorder of ", ty); }
-            return self.args1(m, ol, ty);
-        }
-        if op == ir_text_terminals.IR_T_KW_ROTL || op == ir_text_terminals.IR_T_KW_ROTR {
-            if !self.arity(n, 2) || !self.res(ty) { return false; }
-            if vtypes.classify(m, ty).k != vtypes.K_INT { return self.fail_t(m, "rotate of ", ty); }
-            return self.args2(m, ol, ty);
-        }
-        if op == ir_text_terminals.IR_T_KW_CLMUL || op == ir_text_terminals.IR_T_KW_CLMUL_HI {
-            if !self.arity(n, 2) || !self.res(ty) { return false; }
-            let c = vtypes.classify(m, ty);
-            if c.k != vtypes.K_INT || c.bits != 64 || c.signed { return self.fail_t(m, "carry-less multiply of ", ty); }
-            if m.fn_feat.as_slice()[self.f] & CLMUL_FEATS == 0 { return self.fail("carry-less multiply in a fn without `pclmul` or `pmull`"); }
-            return self.args2(m, ol, ty);
-        }
-        if op == ir_text_terminals.IR_T_MUL_DOT_WIDE {
-            if !self.arity(n, 2) || !self.res(ty) { return false; }
-            let xs = m.types.x(ty);
-            if m.types.tag_of(ty) != types.TK_TUPLE || xs.len() != 2 || xs[0] != xs[1] { return self.fail("mul.wide result must be a pair tuple"); }
-            let e = xs[0];
-            let c = vtypes.classify(m, e);
-            if c.k != vtypes.K_INT || (c.bits != 32 && c.bits != 64) { return self.fail("mul.wide needs a 32- or 64-bit int"); }
-            return self.args2(m, ol, e);
-        }
-        if op == ir_text_terminals.IR_T_KW_EQ || op == ir_text_terminals.IR_T_KW_NE || op == ir_text_terminals.IR_T_KW_LT || op == ir_text_terminals.IR_T_KW_LE || op == ir_text_terminals.IR_T_KW_GT || op == ir_text_terminals.IR_T_KW_GE {
-            if !self.arity(n, 2) || !self.res(ty) { return false; }
-            if !vtypes.is_bool(m, ty) { return self.fail("compare result must be bool"); }
-            let eqne = op == ir_text_terminals.IR_T_KW_EQ || op == ir_text_terminals.IR_T_KW_NE;
-            let mut ot = self.opnd_ty(m, ol);
-            if ot == NONE { ot = self.opnd_ty(m, ol + 1); }
-            if ot != NONE {
-                let k = vtypes.classify(m, ot).k;
-                let ok = k == vtypes.K_INT || k == vtypes.K_BOOL || k == vtypes.K_CHAR || k == vtypes.K_FLOAT || ((k == vtypes.K_PTR || k == vtypes.K_FN) && eqne);
-                if !ok { return self.fail_t(m, "compare of ", ot); }
-                return self.args2(m, ol, ot);
-            }
-            let x = self.opnd_cls(m, ol);
-            let y = self.opnd_cls(m, ol + 1);
-            if x.k == vtypes.K_CONST && y.k == vtypes.K_CONST { return true; }
-            if x.k == vtypes.K_FLOAT && y.k == vtypes.K_FLOAT && x.fmt == y.fmt { return true; }
-            if x.k == vtypes.K_FN && y.k == vtypes.K_FN && eqne { return true; }
-            return self.fail("compare of mismatched constants");
-        }
-        if op == ir_text_terminals.IR_T_KW_SELECT {
-            if !self.arity(n, 3) || !self.res(ty) { return false; }
-            if !self.check_scalar(m, ol, types.TK_BOOL, 0, 0) { return self.prefix("argument 0: "); }
-            if !self.check_operand(m, ol + 1, ty) { return self.prefix("argument 1: "); }
-            if !self.check_operand(m, ol + 2, ty) { return self.prefix("argument 2: "); }
+            let pt = self.opnd_ty(m, ol);
+            if pt == NONE { return self.fail("addr.field of a non-value"); }
+            let rt = self.pointee(pt);
+            if rt == NONE { return self.fail("addr.field through a non-pointer"); }
+            if !self.has_layout(rt) { return self.fail_t(m, "addr.field of unsized or shapeless type ", rt); }
+            let (ok, fs) = vtypes.fields_of(m, self.tb.sh.as_slice(), rt);
+            if !ok { return self.fail_t(m, "addr.field of ", rt); }
+            let (c, hi, lo) = self.int_const(m, ol + 1);
+            if !c { return self.fail("field index must be a constant"); }
+            if hi != 0 || lo >= fs.len() as u64 { return self.fail("field index out of range"); }
+            if self.pointee(ty) != fs[lo as usize] { return self.fail("addr.field result must point to the field type"); }
             return true;
         }
         let ck = vtypes.cast_kind(op);
@@ -1140,10 +1037,10 @@ impl V {
             if !self.arity(n, 1) || !self.res(ty) { return false; }
             let mut to_t = ty;
             if ck == vtypes.C_TRY {
-                to_t = vtypes.option_payload(m, self.sh.as_slice(), ty);
+                to_t = vtypes.option_payload(m, self.tb.sh.as_slice(), ty);
                 if to_t == NONE { return self.fail("cast.try result must be an Option-shaped enum"); }
             }
-            let to = vtypes.classify(m, to_t);
+            let to = self.cls(to_t);
             if !vtypes.castable(to) { return self.fail_t(m, "cast to ", to_t); }
             let fc = self.opnd_cls(m, ol);
             if fc.k == vtypes.K_CONST {
@@ -1166,104 +1063,11 @@ impl V {
             if vtypes.cast_allowed(ck, src, to) { return true; }
             return self.fail_t(m, "cast not allowed to ", to_t);
         }
-        if op == ir_text_terminals.IR_T_KW_MAKE {
-            if !self.res(ty) { return false; }
-            if m.types.tag_of(ty) == types.TK_ARRAY {
-                let xs = m.types.x(ty);
-                let len = ((xs[1] as u64) << 32) | (xs[2] as u64);
-                if len != n as u64 { return self.fail_t(m, "make with another element count of ", ty); }
-                let el = m.types.a_of(ty);
-                for k in 0..n {
-                    if !self.check_operand(m, ol + k, el) { return self.prefix("argument: "); }
-                }
-                return true;
-            }
-            let mut fs = vec.Vec::<u32>.new();
-            if !vtypes.record_fields(m, self.sh.as_slice(), ty, &mut fs) { return self.fail_t(m, "make of ", ty); }
-            return self.check_args(m, ol, n, fs.as_slice());
-        }
-        if op == ir_text_terminals.IR_T_KW_GET || op == ir_text_terminals.IR_T_KW_SET {
-            let get = op == ir_text_terminals.IR_T_KW_GET;
-            if !self.arity(n, if get then 2usize else 3usize) || !self.res(ty) { return false; }
-            let at = if get then self.opnd_ty(m, ol) else ty;
-            if at == NONE { return self.fail("get of a non-value"); }
-            if !self.check_operand(m, ol, at) { return false; }
-            let mut ft = NONE;
-            if m.types.tag_of(at) == types.TK_ARRAY {
-                let (c, hi, lo) = self.int_const(m, ol + 1);
-                if c {
-                    // At level `opt` a constant at or past the length (a 64-bit unsigned value)
-                    // may stand here: inlining and the clean-up substitute constants for params
-                    // and folded values. The access then traps `Bounds` as it runs, as a dynamic
-                    // index out of range does.
-                    let opt = m.level == model.LEVEL_OPT && hi == 0;
-                    if !vtypes.fixed_index(m, at, c, hi, lo) && !opt { return self.fail("array index constant out of range"); }
-                } else {
-                    let ic = self.opnd_cls(m, ol + 1);
-                    if ic.k != vtypes.K_INT || ic.signed { return self.fail("array index must be an unsigned int"); }
-                }
-                ft = m.types.a_of(at);
-            } else {
-                let mut fs = vec.Vec::<u32>.new();
-                if !vtypes.record_fields(m, self.sh.as_slice(), at, &mut fs) { return self.fail_t(m, "field of ", at); }
-                let (c, hi, lo) = self.int_const(m, ol + 1);
-                if !c { return self.fail("field index must be a constant"); }
-                if hi != 0 || lo >= fs.len() as u64 { return self.fail("field index out of range"); }
-                ft = fs.as_slice()[lo as usize];
-            }
-            if get {
-                if ft != ty { return self.fail_t(m, "get result is not the field type ", ft); }
-                return true;
-            }
-            return self.check_operand(m, ol + 2, ft);
-        }
-        if op == ir_text_terminals.IR_T_ENUM_DOT_MAKE {
-            if !self.res(ty) { return false; }
-            let (ok, vars) = vtypes.enum_variants(m, self.sh.as_slice(), ty);
-            if !ok { return self.fail_t(m, "enum.make of ", ty); }
-            if n == 0 { return self.fail("enum.make needs a variant index"); }
-            let (c, hi, lo) = self.int_const(m, ol);
-            if !c { return self.fail("variant index must be a constant"); }
-            if hi != 0 || lo >= vars.len() as u64 { return self.fail("variant index out of range"); }
-            let mut fs = vec.Vec::<u32>.new();
-            fs.extend_from_slice(m.var_fields.row(vars[lo as usize] as usize));
-            return self.check_args(m, ol + 1, n - 1, fs.as_slice());
-        }
-        if op == ir_text_terminals.IR_T_ENUM_DOT_TAG {
-            if !self.arity(n, 1) || !self.res(ty) { return false; }
-            let c = vtypes.classify(m, ty);
-            if c.k != vtypes.K_INT { return self.fail("enum.tag result must be an int"); }
-            let et = self.opnd_ty(m, ol);
-            if et == NONE { return self.fail("enum.tag of a non-value"); }
-            let (ok, vars) = vtypes.enum_variants(m, self.sh.as_slice(), et);
-            if !ok { return self.fail_t(m, "enum.tag of ", et); }
-            let top: u64 = if vars.len() == 0 then 0 else (vars.len() - 1) as u64;
-            if !vtypes.fits(c.signed, c.bits, 0, top) { return self.fail("enum.tag result type too narrow"); }
-            return true;
-        }
-        if op == ir_text_terminals.IR_T_ENUM_DOT_GET {
-            if !self.arity(n, 3) || !self.res(ty) { return false; }
-            let et = self.opnd_ty(m, ol);
-            if et == NONE { return self.fail("enum.get of a non-value"); }
-            let ft = self.enum_field(m, et, ol + 1, ol + 2);
-            if ft == NONE { return false; }
-            if ft != ty { return self.fail_t(m, "enum.get result is not the field type ", ft); }
-            return true;
-        }
-        if op == ir_text_terminals.IR_T_KW_SLOT {
-            if !self.arity(n, 0) || !self.res(ty) { return false; }
-            if blk != 0 { return self.fail("slot outside b0"); }
-            if i > m.blk_ins_lo.as_slice()[self.blo] as usize && m.ins_op.as_slice()[i - 1] != ir_text_terminals.IR_T_KW_SLOT { return self.fail("slot after a non-slot instruction of b0 (slots are a prefix of b0)"); }
-            let p = vtypes.pointee(m, ty);
-            if p == NONE { return self.fail("slot result must be a pointer type"); }
-            if !self.has_layout(p) { return self.fail_t(m, "slot of unsized or shapeless type ", p); }
-            return true;
-        }
         if op == ir_text_terminals.IR_T_KW_LOAD {
             if !self.arity(n, 1) || !self.res(ty) { return false; }
             let pt = self.opnd_ty(m, ol);
             if pt == NONE { return self.fail("load from a non-value"); }
-            if vtypes.classify(m, pt).k != vtypes.K_PTR || vtypes.pointee(m, pt) != ty { return self.fail_t(m, "load through ", pt); }
+            if self.cls(pt).k != vtypes.K_PTR || self.pointee(pt) != ty { return self.fail_t(m, "load through ", pt); }
             if !self.has_layout(ty) { return self.fail_t(m, "load of unsized or shapeless type ", ty); }
             return true;
         }
@@ -1271,155 +1075,11 @@ impl V {
             if !self.arity(n, 2) || !self.no_res(ty) { return false; }
             let pt = self.opnd_ty(m, ol);
             if pt == NONE { return self.fail("store to a non-value"); }
-            let p = vtypes.pointee(m, pt);
+            let p = self.pointee(pt);
             if p == NONE { return self.fail("store through a non-pointer"); }
-            if vtypes.classify(m, pt).k != vtypes.K_PTR { return self.fail_t(m, "store through fat pointer ", pt); }
+            if self.cls(pt).k != vtypes.K_PTR { return self.fail_t(m, "store through fat pointer ", pt); }
             if !self.has_layout(p) { return self.fail_t(m, "store of unsized or shapeless type ", p); }
             return self.check_operand(m, ol + 1, p);
-        }
-        if op == ir_text_terminals.IR_T_ADDR_DOT_FIELD {
-            if !self.arity(n, 2) || !self.res(ty) { return false; }
-            let pt = self.opnd_ty(m, ol);
-            if pt == NONE { return self.fail("addr.field of a non-value"); }
-            let rt = vtypes.pointee(m, pt);
-            if rt == NONE { return self.fail("addr.field through a non-pointer"); }
-            if !self.has_layout(rt) { return self.fail_t(m, "addr.field of unsized or shapeless type ", rt); }
-            let mut fs = vec.Vec::<u32>.new();
-            if !vtypes.record_fields(m, self.sh.as_slice(), rt, &mut fs) { return self.fail_t(m, "addr.field of ", rt); }
-            let (c, hi, lo) = self.int_const(m, ol + 1);
-            if !c { return self.fail("field index must be a constant"); }
-            if hi != 0 || lo >= fs.len() as u64 { return self.fail("field index out of range"); }
-            if vtypes.pointee(m, ty) != fs.as_slice()[lo as usize] { return self.fail("addr.field result must point to the field type"); }
-            return true;
-        }
-        if op == ir_text_terminals.IR_T_ADDR_DOT_ENUM_FIELD {
-            if !self.arity(n, 3) || !self.res(ty) { return false; }
-            let pt = self.opnd_ty(m, ol);
-            if pt == NONE { return self.fail("addr.enum_field of a non-value"); }
-            let et = vtypes.pointee(m, pt);
-            if et == NONE { return self.fail("addr.enum_field through a non-pointer"); }
-            if !self.has_layout(et) { return self.fail_t(m, "addr.enum_field of unsized or shapeless type ", et); }
-            let ft = self.enum_field(m, et, ol + 1, ol + 2);
-            if ft == NONE { return false; }
-            if vtypes.pointee(m, ty) != ft { return self.fail("addr.enum_field result must point to the field type"); }
-            return true;
-        }
-        if op == ir_text_terminals.IR_T_ADDR_DOT_ELEM {
-            if !self.arity(n, 2) || !self.res(ty) { return false; }
-            let pt = self.opnd_ty(m, ol);
-            if pt == NONE { return self.fail("addr.elem of a non-value"); }
-            let inner = vtypes.pointee(m, pt);
-            if inner == NONE { return self.fail("addr.elem through a non-pointer"); }
-            let it = m.types.tag_of(inner);
-            let raw = m.types.tag_of(pt) == types.TK_PTR;
-            let mut et = NONE;
-            if it == types.TK_ARRAY || it == types.TK_SLICE {
-                et = m.types.a_of(inner);
-            } else if raw {
-                et = inner;
-            } else {
-                return self.fail_t(m, "addr.elem of ", pt);
-            }
-            if !self.has_layout(et) { return self.fail_t(m, "addr.elem of unsized or shapeless element ", et); }
-            if raw {
-                if !self.word_index(m, ol + 1, "element index must be an int (a constant in 64 bits)") { return false; }
-            } else if !self.unsigned_index(m, ol + 1, "element index of a reference must be an unsigned int (a constant below 2^64)") {
-                return false;
-            }
-            if vtypes.pointee(m, ty) != et { return self.fail("addr.elem result must point to the element type"); }
-            return true;
-        }
-        if op == ir_text_terminals.IR_T_SLICE_DOT_MAKE {
-            if !self.arity(n, 2) || !self.res(ty) { return false; }
-            let inner = vtypes.pointee(m, ty);
-            if inner == NONE { return self.fail("slice.make result must be a pointer"); }
-            let pt = self.opnd_ty(m, ol);
-            if pt == NONE { return self.fail("slice.make pointer must be a value"); }
-            let it = m.types.tag_of(inner);
-            let p = vtypes.pointee(m, pt);
-            let mut elem_ok = false;
-            if it == types.TK_SLICE {
-                elem_ok = p != NONE && p == m.types.a_of(inner);
-            } else if it == types.TK_STR {
-                elem_ok = p != NONE && vtypes.is_key(m, p, types.TK_INT, 0, types.W_8);
-            } else {
-                return self.fail("slice.make result must point to a slice or str");
-            }
-            if !elem_ok || vtypes.classify(m, pt).k != vtypes.K_PTR { return self.fail("slice.make pointer must point to the element type"); }
-            return self.check_usize(m, ol + 1);
-        }
-        if op == ir_text_terminals.IR_T_SLICE_DOT_LEN || op == ir_text_terminals.IR_T_SLICE_DOT_PTR {
-            if !self.arity(n, 1) || !self.res(ty) { return false; }
-            if self.opnd_cls(m, ol).k != vtypes.K_FAT { return self.fail("slice.len / slice.ptr of a thin value"); }
-            if op == ir_text_terminals.IR_T_SLICE_DOT_LEN {
-                if !vtypes.is_usize(m, ty) { return self.fail("slice.len result must be usize"); }
-                return true;
-            }
-            if vtypes.classify(m, ty).k != vtypes.K_PTR {
-                return self.fail("slice.ptr result must be a thin pointer");
-            }
-            let p = vtypes.pointee(m, ty);
-            let mut elem_ok = false;
-            if m.opnd_kind.as_slice()[ol] == model.O_STR {
-                elem_ok = p != NONE && vtypes.is_key(m, p, types.TK_INT, 0, types.W_8);
-            } else {
-                let inner = vtypes.pointee(m, self.opnd_ty(m, ol));
-                if inner != NONE {
-                    let it = m.types.tag_of(inner);
-                    if it == types.TK_SLICE {
-                        elem_ok = p != NONE && p == m.types.a_of(inner);
-                    } else if it == types.TK_STR {
-                        elem_ok = p != NONE && vtypes.is_key(m, p, types.TK_INT, 0, types.W_8);
-                    }
-                }
-            }
-            if !elem_ok { return self.fail("slice.ptr result must point to the element type"); }
-            return true;
-        }
-        if op == ir_text_terminals.IR_T_FN_DOT_MAKE {
-            if !self.arity(n, 2) || !self.res(ty) { return false; }
-            if m.types.tag_of(ty) != types.TK_FN { return self.fail("fn.make result must be a fn type"); }
-            if m.opnd_kind.as_slice()[ol] != model.O_FUNC { return self.fail("fn.make code must be @fn"); }
-            let g = m.opnd_id.as_slice()[ol] as usize;
-            let gp = m.fn_params.row(g);
-            if gp.len() == 0 { return self.fail("fn.make code has no environment param"); }
-            let et = gp[gp.len() - 1];
-            let np = m.types.a_of(ty) as usize;
-            let x = m.types.x(ty);
-            if !gp[0..gp.len() - 1].eq(&x[0..np]) || !self.ret_matches(m, m.fn_ret.as_slice()[g], x[np]) { return self.fail_t(m, "fn.make: the code does not match ", ty); }
-            let c = vtypes.classify(m, et);
-            if !(c.k == vtypes.K_PTR || (c.k == vtypes.K_INT && !c.signed && c.bits == 64)) { return self.fail("fn.make environment param must be a thin pointer or usize"); }
-            return self.check_operand(m, ol + 1, et);
-        }
-        if op == ir_text_terminals.IR_T_CHECK_DOT_BOUNDS {
-            if !self.arity(n, 2) || !self.no_res(ty) { return false; }
-            for k in 0..2usize {
-                if !self.unsigned_index(m, ol + k, "check.bounds operands must be unsigned ints (constants below 2^64)") { return false; }
-            }
-            return true;
-        }
-        if op >= ir_text_terminals.IR_T_MEM_DOT_PREFETCH_READ_L1 && op <= ir_text_terminals.IR_T_MEM_DOT_PREFETCH_WRITE_NTA {
-            if !self.arity(n, 2) || !self.no_res(ty) { return false; }
-            let pt = self.opnd_ty(m, ol);
-            if pt == NONE { return self.fail("prefetch of a non-value"); }
-            let p = vtypes.pointee(m, pt);
-            if p == NONE || vtypes.classify(m, pt).k != vtypes.K_PTR { return self.fail("prefetch address must be a thin pointer"); }
-            if !self.has_layout(p) { return self.fail_t(m, "prefetch of unsized or shapeless type ", p); }
-            return self.word_index(m, ol + 1, "prefetch index must be an int (a constant in 64 bits)");
-        }
-        if op == ir_text_terminals.IR_T_MEM_DOT_STORE_STREAM {
-            if !self.arity(n, 2) || !self.no_res(ty) { return false; }
-            let pt = self.opnd_ty(m, ol);
-            if pt == NONE { return self.fail("mem.store_stream to a non-value"); }
-            let p = vtypes.pointee(m, pt);
-            if p == NONE { return self.fail("mem.store_stream through a non-pointer"); }
-            let pt2 = m.types.tag_of(p);
-            let ok = (pt2 == types.TK_INT && m.types.b_of(p) != types.W_SIZE) || pt2 == types.TK_FLOAT || pt2 == types.TK_VECTOR;
-            if !ok { return self.fail_t(m, "mem.store_stream of ", p); }
-            return self.check_operand(m, ol + 1, p);
-        }
-        if op == ir_text_terminals.IR_T_MEM_DOT_FENCE_STREAM || (op >= ir_text_terminals.IR_T_PANIC_DOT_ASSERT && op <= ir_text_terminals.IR_T_PANIC_DOT_UNWRAP) {
-            return self.arity(n, 0) && self.no_res(ty);
         }
         if op == ir_text_terminals.IR_T_KW_CALL {
             if n == 0 { return self.fail("call needs a callee"); }
@@ -1446,6 +1106,341 @@ impl V {
             }
             return self.check_args(m, ol + 1, n - 1, gp);
         }
+        if op == ir_text_terminals.IR_T_INTR { return self.check_intrinsic(m, i, ol, n, ty); }
+        if op == ir_text_terminals.IR_T_ADDR_DOT_ELEM {
+            if !self.arity(n, 2) || !self.res(ty) { return false; }
+            let pt = self.opnd_ty(m, ol);
+            if pt == NONE { return self.fail("addr.elem of a non-value"); }
+            let inner = self.pointee(pt);
+            if inner == NONE { return self.fail("addr.elem through a non-pointer"); }
+            let it = m.types.tag_of(inner);
+            let raw = m.types.tag_of(pt) == types.TK_PTR;
+            let mut et = NONE;
+            if it == types.TK_ARRAY || it == types.TK_SLICE {
+                et = m.types.a_of(inner);
+            } else if raw {
+                et = inner;
+            } else {
+                return self.fail_t(m, "addr.elem of ", pt);
+            }
+            if !self.has_layout(et) { return self.fail_t(m, "addr.elem of unsized or shapeless element ", et); }
+            if raw {
+                if !self.word_index(m, ol + 1, "element index must be an int (a constant in 64 bits)") { return false; }
+            } else if !self.unsigned_index(m, ol + 1, "element index of a reference must be an unsigned int (a constant below 2^64)") {
+                return false;
+            }
+            if self.pointee(ty) != et { return self.fail("addr.elem result must point to the element type"); }
+            return true;
+        }
+        if op == ir_text_terminals.IR_T_KW_EQ || op == ir_text_terminals.IR_T_KW_NE || op == ir_text_terminals.IR_T_KW_LT || op == ir_text_terminals.IR_T_KW_LE || op == ir_text_terminals.IR_T_KW_GT || op == ir_text_terminals.IR_T_KW_GE {
+            if !self.arity(n, 2) || !self.res(ty) { return false; }
+            if !vtypes.is_bool(m, ty) { return self.fail("compare result must be bool"); }
+            let eqne = op == ir_text_terminals.IR_T_KW_EQ || op == ir_text_terminals.IR_T_KW_NE;
+            let mut ot = self.opnd_ty(m, ol);
+            if ot == NONE { ot = self.opnd_ty(m, ol + 1); }
+            if ot != NONE {
+                let k = self.cls(ot).k;
+                let ok = k == vtypes.K_INT || k == vtypes.K_BOOL || k == vtypes.K_CHAR || k == vtypes.K_FLOAT || ((k == vtypes.K_PTR || k == vtypes.K_FN) && eqne);
+                if !ok { return self.fail_t(m, "compare of ", ot); }
+                return self.args2(m, ol, ot);
+            }
+            let x = self.opnd_cls(m, ol);
+            let y = self.opnd_cls(m, ol + 1);
+            if x.k == vtypes.K_CONST && y.k == vtypes.K_CONST { return true; }
+            if x.k == vtypes.K_FLOAT && y.k == vtypes.K_FLOAT && x.fmt == y.fmt { return true; }
+            if x.k == vtypes.K_FN && y.k == vtypes.K_FN && eqne { return true; }
+            return self.fail("compare of mismatched constants");
+        }
+        if op == ir_text_terminals.IR_T_SLICE_DOT_MAKE {
+            if !self.arity(n, 2) || !self.res(ty) { return false; }
+            let inner = self.pointee(ty);
+            if inner == NONE { return self.fail("slice.make result must be a pointer"); }
+            let pt = self.opnd_ty(m, ol);
+            if pt == NONE { return self.fail("slice.make pointer must be a value"); }
+            let it = m.types.tag_of(inner);
+            let p = self.pointee(pt);
+            let mut elem_ok = false;
+            if it == types.TK_SLICE {
+                elem_ok = p != NONE && p == m.types.a_of(inner);
+            } else if it == types.TK_STR {
+                elem_ok = p != NONE && vtypes.is_key(m, p, types.TK_INT, 0, types.W_8);
+            } else {
+                return self.fail("slice.make result must point to a slice or str");
+            }
+            if !elem_ok || self.cls(pt).k != vtypes.K_PTR { return self.fail("slice.make pointer must point to the element type"); }
+            return self.check_scalar(m, ol + 1, types.TK_INT);
+        }
+        if op == ir_text_terminals.IR_T_SLICE_DOT_LEN || op == ir_text_terminals.IR_T_SLICE_DOT_PTR {
+            if !self.arity(n, 1) || !self.res(ty) { return false; }
+            if self.opnd_cls(m, ol).k != vtypes.K_FAT { return self.fail("slice.len / slice.ptr of a thin value"); }
+            if op == ir_text_terminals.IR_T_SLICE_DOT_LEN {
+                if !vtypes.is_usize(m, ty) { return self.fail("slice.len result must be usize"); }
+                return true;
+            }
+            if self.cls(ty).k != vtypes.K_PTR {
+                return self.fail("slice.ptr result must be a thin pointer");
+            }
+            let p = self.pointee(ty);
+            let mut elem_ok = false;
+            if m.opnd_kind.as_slice()[ol] == model.O_STR {
+                elem_ok = p != NONE && vtypes.is_key(m, p, types.TK_INT, 0, types.W_8);
+            } else {
+                let inner = self.pointee(self.opnd_ty(m, ol));
+                if inner != NONE {
+                    let it = m.types.tag_of(inner);
+                    if it == types.TK_SLICE {
+                        elem_ok = p != NONE && p == m.types.a_of(inner);
+                    } else if it == types.TK_STR {
+                        elem_ok = p != NONE && vtypes.is_key(m, p, types.TK_INT, 0, types.W_8);
+                    }
+                }
+            }
+            if !elem_ok { return self.fail("slice.ptr result must point to the element type"); }
+            return true;
+        }
+        if op == ir_text_terminals.IR_T_CHECK_DOT_BOUNDS {
+            if !self.arity(n, 2) || !self.no_res(ty) { return false; }
+            for k in 0..2usize {
+                if !self.unsigned_index(m, ol + k, "check.bounds operands must be unsigned ints (constants below 2^64)") { return false; }
+            }
+            return true;
+        }
+        if op == ir_text_terminals.IR_T_KW_SLOT {
+            if !self.arity(n, 0) || !self.res(ty) { return false; }
+            if blk != 0 { return self.fail("slot outside b0"); }
+            if i > m.blk_ins_lo.as_slice()[self.blo] as usize && m.ins_op.as_slice()[i - 1] != ir_text_terminals.IR_T_KW_SLOT { return self.fail("slot after a non-slot instruction of b0 (slots are a prefix of b0)"); }
+            let p = self.pointee(ty);
+            if p == NONE { return self.fail("slot result must be a pointer type"); }
+            if !self.has_layout(p) { return self.fail_t(m, "slot of unsized or shapeless type ", p); }
+            return true;
+        }
+        if op == ir_text_terminals.IR_T_KW_ADD || op == ir_text_terminals.IR_T_KW_SUB || op == ir_text_terminals.IR_T_KW_MUL || op == ir_text_terminals.IR_T_KW_DIV || op == ir_text_terminals.IR_T_KW_REM {
+            if !self.arity(n, 2) || !self.res(ty) { return false; }
+            let c = self.cls(ty);
+            if !(c.k == vtypes.K_INT || (c.k == vtypes.K_FLOAT && (c.fmt == vtypes.F32 || c.fmt == vtypes.F64))) { return self.fail_t(m, "arithmetic on ", ty); }
+            return self.args2(m, ol, ty);
+        }
+        if op == ir_text_terminals.IR_T_ADD_DOT_WRAP || op == ir_text_terminals.IR_T_SUB_DOT_WRAP || op == ir_text_terminals.IR_T_MUL_DOT_WRAP || op == ir_text_terminals.IR_T_ADD_DOT_SAT || op == ir_text_terminals.IR_T_SUB_DOT_SAT || op == ir_text_terminals.IR_T_MUL_DOT_SAT {
+            if !self.arity(n, 2) || !self.res(ty) { return false; }
+            if self.cls(ty).k != vtypes.K_INT { return self.fail_t(m, "int op on ", ty); }
+            return self.args2(m, ol, ty);
+        }
+        if op == ir_text_terminals.IR_T_ENUM_DOT_MAKE {
+            if !self.res(ty) { return false; }
+            let (ok, vars) = vtypes.enum_variants(m, self.tb.sh.as_slice(), ty);
+            if !ok { return self.fail_t(m, "enum.make of ", ty); }
+            if n == 0 { return self.fail("enum.make needs a variant index"); }
+            let (c, hi, lo) = self.int_const(m, ol);
+            if !c { return self.fail("variant index must be a constant"); }
+            if hi != 0 || lo >= vars.len() as u64 { return self.fail("variant index out of range"); }
+            return self.check_args(m, ol + 1, n - 1, m.var_fields.row(vars[lo as usize] as usize));
+        }
+        if op == ir_text_terminals.IR_T_KW_MAKE {
+            if !self.res(ty) { return false; }
+            if m.types.tag_of(ty) == types.TK_ARRAY {
+                let xs = m.types.x(ty);
+                let len = ((xs[1] as u64) << 32) | (xs[2] as u64);
+                if len != n as u64 { return self.fail_t(m, "make with another element count of ", ty); }
+                let el = m.types.a_of(ty);
+                for k in 0..n {
+                    if !self.check_operand(m, ol + k, el) { return self.prefix("argument: "); }
+                }
+                return true;
+            }
+            let (ok, fs) = vtypes.fields_of(m, self.tb.sh.as_slice(), ty);
+            if !ok { return self.fail_t(m, "make of ", ty); }
+            return self.check_args(m, ol, n, fs);
+        }
+        if op == ir_text_terminals.IR_T_KW_GET || op == ir_text_terminals.IR_T_KW_SET {
+            let get = op == ir_text_terminals.IR_T_KW_GET;
+            if !self.arity(n, if get then 2usize else 3usize) || !self.res(ty) { return false; }
+            let at = if get then self.opnd_ty(m, ol) else ty;
+            if at == NONE { return self.fail("get of a non-value"); }
+            if !self.check_operand(m, ol, at) { return false; }
+            let mut ft = NONE;
+            if m.types.tag_of(at) == types.TK_ARRAY {
+                let (c, hi, lo) = self.int_const(m, ol + 1);
+                if c {
+                    // At level `opt` a constant at or past the length (a 64-bit unsigned value)
+                    // may stand here: inlining and the clean-up substitute constants for params
+                    // and folded values. The access then traps `Bounds` as it runs, as a dynamic
+                    // index out of range does.
+                    let opt = m.level == model.LEVEL_OPT && hi == 0;
+                    if !vtypes.fixed_index(m, at, c, hi, lo) && !opt { return self.fail("array index constant out of range"); }
+                } else {
+                    let ic = self.opnd_cls(m, ol + 1);
+                    if ic.k != vtypes.K_INT || ic.signed { return self.fail("array index must be an unsigned int"); }
+                }
+                ft = m.types.a_of(at);
+            } else {
+                let (ok, fs) = vtypes.fields_of(m, self.tb.sh.as_slice(), at);
+                if !ok { return self.fail_t(m, "field of ", at); }
+                let (c, hi, lo) = self.int_const(m, ol + 1);
+                if !c { return self.fail("field index must be a constant"); }
+                if hi != 0 || lo >= fs.len() as u64 { return self.fail("field index out of range"); }
+                ft = fs[lo as usize];
+            }
+            if get {
+                if ft != ty { return self.fail_t(m, "get result is not the field type ", ft); }
+                return true;
+            }
+            return self.check_operand(m, ol + 2, ft);
+        }
+        if op == ir_text_terminals.IR_T_MEM_DOT_FENCE_STREAM || (op >= ir_text_terminals.IR_T_PANIC_DOT_ASSERT && op <= ir_text_terminals.IR_T_PANIC_DOT_UNWRAP) {
+            return self.arity(n, 0) && self.no_res(ty);
+        }
+        if op == ir_text_terminals.IR_T_KW_CHECKED_ADD || op == ir_text_terminals.IR_T_KW_CHECKED_SUB || op == ir_text_terminals.IR_T_KW_CHECKED_MUL {
+            if !self.arity(n, 2) || !self.res(ty) { return false; }
+            let p = vtypes.option_payload(m, self.tb.sh.as_slice(), ty);
+            if p == NONE { return self.fail("checked op result must be an Option"); }
+            if self.cls(p).k != vtypes.K_INT { return self.fail_t(m, "checked op on ", p); }
+            return self.args2(m, ol, p);
+        }
+        if op == ir_text_terminals.IR_T_KW_NEG {
+            if !self.arity(n, 1) || !self.res(ty) { return false; }
+            let c = self.cls(ty);
+            if !((c.k == vtypes.K_INT && c.signed) || (c.k == vtypes.K_FLOAT && (c.fmt == vtypes.F32 || c.fmt == vtypes.F64))) { return self.fail_t(m, "neg on ", ty); }
+            return self.args1(m, ol, ty);
+        }
+        if op == ir_text_terminals.IR_T_KW_ABS || op == ir_text_terminals.IR_T_KW_SQRT || op == ir_text_terminals.IR_T_KW_FLOOR || op == ir_text_terminals.IR_T_KW_CEIL || op == ir_text_terminals.IR_T_KW_ROUND || op == ir_text_terminals.IR_T_KW_TRUNC {
+            if !self.arity(n, 1) || !self.res(ty) { return false; }
+            let c = self.cls(ty);
+            if !(c.k == vtypes.K_FLOAT && (c.fmt == vtypes.F32 || c.fmt == vtypes.F64)) { return self.fail_t(m, "float op on ", ty); }
+            return self.args1(m, ol, ty);
+        }
+        if op == ir_text_terminals.IR_T_KW_COPYSIGN || op == ir_text_terminals.IR_T_KW_MIN || op == ir_text_terminals.IR_T_KW_MAX || op == ir_text_terminals.IR_T_KW_MIN_NUM || op == ir_text_terminals.IR_T_KW_MAX_NUM {
+            if !self.arity(n, 2) || !self.res(ty) { return false; }
+            let c = self.cls(ty);
+            if !(c.k == vtypes.K_FLOAT && (c.fmt == vtypes.F32 || c.fmt == vtypes.F64)) { return self.fail_t(m, "float op on ", ty); }
+            return self.args2(m, ol, ty);
+        }
+        if op == ir_text_terminals.IR_T_KW_FMA {
+            if !self.arity(n, 3) || !self.res(ty) { return false; }
+            let c = self.cls(ty);
+            if !(c.k == vtypes.K_FLOAT && (c.fmt == vtypes.F32 || c.fmt == vtypes.F64)) { return self.fail_t(m, "fma on ", ty); }
+            return self.check_operand(m, ol, ty) && self.check_operand(m, ol + 1, ty) && self.check_operand(m, ol + 2, ty);
+        }
+        if op == ir_text_terminals.IR_T_KW_SHL || op == ir_text_terminals.IR_T_KW_SHR || op == ir_text_terminals.IR_T_SHL_DOT_WRAP || op == ir_text_terminals.IR_T_SHR_DOT_WRAP {
+            if !self.arity(n, 2) || !self.res(ty) { return false; }
+            if self.cls(ty).k != vtypes.K_INT { return self.fail_t(m, "shift of ", ty); }
+            if !self.check_operand(m, ol, ty) { return false; }
+            let k = self.opnd_cls(m, ol + 1).k;
+            if k == vtypes.K_INT || k == vtypes.K_CONST { return true; }
+            return self.fail("shift amount must be an int");
+        }
+        if op == ir_text_terminals.IR_T_KW_AND || op == ir_text_terminals.IR_T_KW_OR || op == ir_text_terminals.IR_T_KW_XOR || op == ir_text_terminals.IR_T_KW_NOT {
+            let two = op != ir_text_terminals.IR_T_KW_NOT;
+            if !self.arity(n, if two then 2usize else 1usize) || !self.res(ty) { return false; }
+            let k = self.cls(ty).k;
+            if k != vtypes.K_INT && k != vtypes.K_BOOL { return self.fail_t(m, if two then "bitwise op on " else "not on ", ty); }
+            return if two then self.args2(m, ol, ty) else self.args1(m, ol, ty);
+        }
+        if op == ir_text_terminals.IR_T_KW_POPCOUNT || op == ir_text_terminals.IR_T_KW_CLZ || op == ir_text_terminals.IR_T_KW_CTZ {
+            if !self.arity(n, 1) || !self.res(ty) { return false; }
+            if self.cls(ty).k != vtypes.K_INT { return self.fail_t(m, "bit count of ", ty); }
+            return self.args1(m, ol, ty);
+        }
+        if op == ir_text_terminals.IR_T_KW_BSWAP || op == ir_text_terminals.IR_T_KW_REVERSE_BITS {
+            if !self.arity(n, 1) || !self.res(ty) { return false; }
+            if self.cls(ty).k != vtypes.K_INT { return self.fail_t(m, "bit reorder of ", ty); }
+            return self.args1(m, ol, ty);
+        }
+        if op == ir_text_terminals.IR_T_KW_ROTL || op == ir_text_terminals.IR_T_KW_ROTR {
+            if !self.arity(n, 2) || !self.res(ty) { return false; }
+            if self.cls(ty).k != vtypes.K_INT { return self.fail_t(m, "rotate of ", ty); }
+            return self.args2(m, ol, ty);
+        }
+        if op == ir_text_terminals.IR_T_KW_CLMUL || op == ir_text_terminals.IR_T_KW_CLMUL_HI {
+            if !self.arity(n, 2) || !self.res(ty) { return false; }
+            let c = self.cls(ty);
+            if c.k != vtypes.K_INT || c.bits != 64 || c.signed { return self.fail_t(m, "carry-less multiply of ", ty); }
+            if m.fn_feat.as_slice()[self.f] & CLMUL_FEATS == 0 { return self.fail("carry-less multiply in a fn without `pclmul` or `pmull`"); }
+            return self.args2(m, ol, ty);
+        }
+        if op == ir_text_terminals.IR_T_MUL_DOT_WIDE {
+            if !self.arity(n, 2) || !self.res(ty) { return false; }
+            let xs = m.types.x(ty);
+            if m.types.tag_of(ty) != types.TK_TUPLE || xs.len() != 2 || xs[0] != xs[1] { return self.fail("mul.wide result must be a pair tuple"); }
+            let e = xs[0];
+            let c = self.cls(e);
+            if c.k != vtypes.K_INT || (c.bits != 32 && c.bits != 64) { return self.fail("mul.wide needs a 32- or 64-bit int"); }
+            return self.args2(m, ol, e);
+        }
+        if op == ir_text_terminals.IR_T_KW_SELECT {
+            if !self.arity(n, 3) || !self.res(ty) { return false; }
+            if !self.check_scalar(m, ol, types.TK_BOOL) { return self.prefix("argument 0: "); }
+            if !self.check_operand(m, ol + 1, ty) { return self.prefix("argument 1: "); }
+            if !self.check_operand(m, ol + 2, ty) { return self.prefix("argument 2: "); }
+            return true;
+        }
+        if op == ir_text_terminals.IR_T_ENUM_DOT_TAG {
+            if !self.arity(n, 1) || !self.res(ty) { return false; }
+            let c = self.cls(ty);
+            if c.k != vtypes.K_INT { return self.fail("enum.tag result must be an int"); }
+            let et = self.opnd_ty(m, ol);
+            if et == NONE { return self.fail("enum.tag of a non-value"); }
+            let (ok, vars) = vtypes.enum_variants(m, self.tb.sh.as_slice(), et);
+            if !ok { return self.fail_t(m, "enum.tag of ", et); }
+            let top: u64 = if vars.len() == 0 then 0 else (vars.len() - 1) as u64;
+            if !vtypes.fits(c.signed, c.bits, 0, top) { return self.fail("enum.tag result type too narrow"); }
+            return true;
+        }
+        if op == ir_text_terminals.IR_T_ENUM_DOT_GET {
+            if !self.arity(n, 3) || !self.res(ty) { return false; }
+            let et = self.opnd_ty(m, ol);
+            if et == NONE { return self.fail("enum.get of a non-value"); }
+            let ft = self.enum_field(m, et, ol + 1, ol + 2);
+            if ft == NONE { return false; }
+            if ft != ty { return self.fail_t(m, "enum.get result is not the field type ", ft); }
+            return true;
+        }
+        if op == ir_text_terminals.IR_T_ADDR_DOT_ENUM_FIELD {
+            if !self.arity(n, 3) || !self.res(ty) { return false; }
+            let pt = self.opnd_ty(m, ol);
+            if pt == NONE { return self.fail("addr.enum_field of a non-value"); }
+            let et = self.pointee(pt);
+            if et == NONE { return self.fail("addr.enum_field through a non-pointer"); }
+            if !self.has_layout(et) { return self.fail_t(m, "addr.enum_field of unsized or shapeless type ", et); }
+            let ft = self.enum_field(m, et, ol + 1, ol + 2);
+            if ft == NONE { return false; }
+            if self.pointee(ty) != ft { return self.fail("addr.enum_field result must point to the field type"); }
+            return true;
+        }
+        if op == ir_text_terminals.IR_T_FN_DOT_MAKE {
+            if !self.arity(n, 2) || !self.res(ty) { return false; }
+            if m.types.tag_of(ty) != types.TK_FN { return self.fail("fn.make result must be a fn type"); }
+            if m.opnd_kind.as_slice()[ol] != model.O_FUNC { return self.fail("fn.make code must be @fn"); }
+            let g = m.opnd_id.as_slice()[ol] as usize;
+            let gp = m.fn_params.row(g);
+            if gp.len() == 0 { return self.fail("fn.make code has no environment param"); }
+            let et = gp[gp.len() - 1];
+            let np = m.types.a_of(ty) as usize;
+            let x = m.types.x(ty);
+            if !gp[0..gp.len() - 1].eq(&x[0..np]) || !self.ret_matches(m, m.fn_ret.as_slice()[g], x[np]) { return self.fail_t(m, "fn.make: the code does not match ", ty); }
+            let c = self.cls(et);
+            if !(c.k == vtypes.K_PTR || (c.k == vtypes.K_INT && !c.signed && c.bits == 64)) { return self.fail("fn.make environment param must be a thin pointer or usize"); }
+            return self.check_operand(m, ol + 1, et);
+        }
+        if op >= ir_text_terminals.IR_T_MEM_DOT_PREFETCH_READ_L1 && op <= ir_text_terminals.IR_T_MEM_DOT_PREFETCH_WRITE_NTA {
+            if !self.arity(n, 2) || !self.no_res(ty) { return false; }
+            let pt = self.opnd_ty(m, ol);
+            if pt == NONE { return self.fail("prefetch of a non-value"); }
+            let p = self.pointee(pt);
+            if p == NONE || self.cls(pt).k != vtypes.K_PTR { return self.fail("prefetch address must be a thin pointer"); }
+            if !self.has_layout(p) { return self.fail_t(m, "prefetch of unsized or shapeless type ", p); }
+            return self.word_index(m, ol + 1, "prefetch index must be an int (a constant in 64 bits)");
+        }
+        if op == ir_text_terminals.IR_T_MEM_DOT_STORE_STREAM {
+            if !self.arity(n, 2) || !self.no_res(ty) { return false; }
+            let pt = self.opnd_ty(m, ol);
+            if pt == NONE { return self.fail("mem.store_stream to a non-value"); }
+            let p = self.pointee(pt);
+            if p == NONE { return self.fail("mem.store_stream through a non-pointer"); }
+            let pt2 = m.types.tag_of(p);
+            let ok = (pt2 == types.TK_INT && m.types.b_of(p) != types.W_SIZE) || pt2 == types.TK_FLOAT || pt2 == types.TK_VECTOR;
+            if !ok { return self.fail_t(m, "mem.store_stream of ", p); }
+            return self.check_operand(m, ol + 1, p);
+        }
         if op == ir_text_terminals.IR_T_CALL_DOT_IND {
             if n == 0 { return self.fail("call.ind needs a callee"); }
             if m.opnd_kind.as_slice()[ol] == model.O_FUNC {
@@ -1461,21 +1456,20 @@ impl V {
             let ret = x[np];
             let ok = if ty != NONE then ty == ret else vtypes.is_unit(m, ret);
             if !ok { return self.fail("call.ind result type differs from the fn type's return"); }
-            let mut ps = vec.Vec::<u32>.new();
-            ps.extend_from_slice(&x[0..np]);
-            return self.check_args(m, ol + 1, n - 1, ps.as_slice());
+            return self.check_args(m, ol + 1, n - 1, &x[0..np]);
         }
-        if op == ir_text_terminals.IR_T_INTR { return self.check_intrinsic(m, i, ol, n, ty); }
         return self.check_vec(m, op, ty, ol, n);
     }
 
-    // Operand o as a pointer: (is a pointer, mutable, raw). A string is a shared reference (its
-    // bytes are read-only data).
-    fn opnd_access(&self, m: &model.Module, o: usize) -> (bool, bool, bool) {
+    fn opnd_access(&self, m: &model.Module, o: usize) -> u8 {
         let k = m.opnd_kind.as_slice()[o];
-        if k == model.O_STR { return (true, false, false); }
-        if k != model.O_VALUE { return (false, false, false); }
-        return vtypes.access(m, self.opnd_ty(m, o));
+        if k == model.O_STR { return A_PTR; }
+        if k != model.O_VALUE { return 0; }
+        return self.access(self.opnd_ty(m, o));
+    }
+
+    fn access(&self, t: u32) -> u8 {
+        return if (t as usize) < self.tb.acc.len() then self.tb.acc.as_slice()[t as usize] else 0u8;
     }
 
     // Instruction i, already well typed, against the mutability rule (contracts/checked-ir.md
@@ -1489,20 +1483,20 @@ impl V {
         let ol = m.ins_opnd_lo.as_slice()[i] as usize;
         let n = m.ins_opnd_n.as_slice()[i] as usize;
         if op == ir_text_terminals.IR_T_KW_STORE || op == ir_text_terminals.IR_T_MEM_DOT_STORE_STREAM {
-            let (p, mutable, _) = if n > 0 then self.opnd_access(m, ol) else (false, false, false);
-            if p && mutable { return true; }
+            if n > 0 && self.opnd_access(m, ol) & A_MUT != 0 { return true; }
             return self.fail(if op == ir_text_terminals.IR_T_KW_STORE then "store through a shared pointer" else "mem.store_stream through a shared pointer");
         }
         let ty = m.ins_ty.as_slice()[i];
         if ty == NONE { return true; }
-        let (rp, rmut, rraw) = vtypes.access(m, ty);
-        if !rp || !rmut { return true; }
+        let r = self.access(ty);
+        if r & A_MUT == 0 { return true; }
         if op == ir_text_terminals.IR_T_KW_CALL || op == ir_text_terminals.IR_T_CALL_DOT_IND || op == ir_text_terminals.IR_T_INTR || op == ir_text_terminals.IR_T_KW_LOAD { return true; }
-        let (fp, _, fraw) = if n > 0 then self.opnd_access(m, ol) else (false, false, false);
-        if vtypes.cast_kind(op) != 255 && (rraw || !fp || fraw) { return true; }
+        if vtypes.cast_kind(op) != 255 {
+            let src = if n > 0 then self.opnd_access(m, ol) else 0u8;
+            if (r | src) & A_RAW != 0 || src & A_PTR == 0 { return true; }
+        }
         for o in ol..ol + n {
-            let (p, mutable, _) = self.opnd_access(m, o);
-            if p && !mutable { return self.fail("mutable pointer from a shared pointer operand"); }
+            if self.opnd_access(m, o) & (A_PTR | A_MUT) == A_PTR { return self.fail("mutable pointer from a shared pointer operand"); }
         }
         return true;
     }
@@ -1528,49 +1522,47 @@ impl V {
     // `intrinsic.<name>` against its row of the generated table, or `static_addr` against the
     // module's statics.
     fn check_intrinsic(&mut self, m: &model.Module, i: usize, ol: usize, n: usize, ty: u32) -> bool {
-        let mut name = vec.Vec::<u8>.new();
-        name.extend_from_slice(m.intr.row(m.ins_intr.as_slice()[i] as usize));
-        let r = intrinsics.find(name.as_slice());
+        let q = m.ins_intr.as_slice()[i] as usize;
+        let name = m.intr.row(q);
+        let r = self.tb.intr_id.as_slice()[q];
         if r == NONE {
             let mut e = vec.Vec::<u8>.new();
             bytes.push_str(&mut e, "unknown intrinsic `");
-            e.extend_from_slice(name.as_slice());
+            e.extend_from_slice(name);
             e.push(96);
             self.msg = e;
             return false;
         }
         if r == intrinsic_table.INTR_STATIC_ADDR {
-            if n != 1 { return self.intr_fail(name.as_slice(), "the wrong number of operands, expected 1"); }
+            if n != 1 { return self.intr_fail(name, "the wrong number of operands, expected 1"); }
             let (c, hi, lo) = self.int_const(m, ol);
-            if !c { return self.intr_fail(name.as_slice(), "the index must be an int constant"); }
-            if hi != 0 || lo >= m.st_ty.len() as u64 { return self.intr_fail(name.as_slice(), "static out of range"); }
+            if !c { return self.intr_fail(name, "the index must be an int constant"); }
+            if hi != 0 || lo >= m.st_ty.len() as u64 { return self.intr_fail(name, "static out of range"); }
             let st = m.st_ty.as_slice()[lo as usize];
             if ty != NONE && m.types.tag_of(ty) == types.TK_PTR && m.types.b_of(ty) == st { return true; }
-            return self.intr_fail(name.as_slice(), "the result must be a raw pointer to the static's type");
+            return self.intr_fail(name, "the result must be a raw pointer to the static's type");
         }
-        if r == intrinsic_table.INTR_CPU_BASELINE { return self.intr_fail(name.as_slice(), "lowering replaces it by a constant"); }
+        if r == intrinsic_table.INTR_CPU_BASELINE { return self.intr_fail(name, "lowering replaces it by a constant"); }
         let ret = intrinsics.ret_of(r);
-        if ret == known_items.ITY_NONE { return self.intr_fail(name.as_slice(), "no checked signature"); }
+        if ret == known_items.ITY_NONE { return self.intr_fail(name, "no checked signature"); }
         if ret == known_items.ITY_UNIT || ret == intrinsics.ITY_NEVER {
-            if ty != NONE { return self.intr_fail(name.as_slice(), "must have no result"); }
+            if ty != NONE { return self.intr_fail(name, "must have no result"); }
         } else if ty != NONE {
-            let rt = self.ity_type(m, ret);
-            if rt == NONE { return self.intr_fail(name.as_slice(), "the result type is not in the module"); }
-            if rt != ty { return self.intr_fail(name.as_slice(), "wrong result type"); }
+            let rt = self.tb.ity_t.as_slice()[ret as usize];
+            if rt == NONE { return self.intr_fail(name, "the result type is not in the module"); }
+            if rt != ty { return self.intr_fail(name, "wrong result type"); }
         } else {
-            return self.intr_fail(name.as_slice(), "wrong result type");
+            return self.intr_fail(name, "wrong result type");
         }
-        let pn = intrinsics.param_count(r);
-        let mut ps = vec.Vec::<u32>.new();
-        for k in 0..pn {
-            let t = self.ity_type(m, intrinsics.param_of(r, k));
-            if t == NONE { return self.intr_fail(name.as_slice(), "a param type is not in the module"); }
-            ps.push(t);
+        let tb = self.tb;
+        let ps = &tb.intr_ps.as_slice()[tb.intr_off.as_slice()[q] as usize..tb.intr_off.as_slice()[q + 1] as usize];
+        for k in 0..ps.len() {
+            if ps[k] == NONE { return self.intr_fail(name, "a param type is not in the module"); }
         }
-        if !self.check_args(m, ol, n, ps.as_slice()) {
+        if !self.check_args(m, ol, n, ps) {
             let mut e = vec.Vec::<u8>.new();
             bytes.push_str(&mut e, "intrinsic.");
-            e.extend_from_slice(name.as_slice());
+            e.extend_from_slice(name);
             bytes.push_str(&mut e, ": ");
             e.extend_from_slice(self.msg.as_slice());
             self.msg = e;
@@ -1714,7 +1706,7 @@ impl V {
         }
         if op == ir_text_terminals.IR_T_VEC_DOT_CHECKED_ADD || op == ir_text_terminals.IR_T_VEC_DOT_CHECKED_SUB || op == ir_text_terminals.IR_T_VEC_DOT_CHECKED_MUL {
             if !self.arity(n, 2) || !self.res(ty) { return false; }
-            let p = vtypes.option_payload(m, self.sh.as_slice(), ty);
+            let p = vtypes.option_payload(m, self.tb.sh.as_slice(), ty);
             if p == NONE { return self.fail("checked op result must be an Option"); }
             let (ok, _, _) = self.int_lanes(m, p);
             if !ok { return false; }
@@ -1790,7 +1782,7 @@ impl V {
             if !self.arity(n, 1) || !self.res(ty) { return false; }
             let mut to_t = ty;
             if vck == vtypes.C_TRY {
-                to_t = vtypes.option_payload(m, self.sh.as_slice(), ty);
+                to_t = vtypes.option_payload(m, self.tb.sh.as_slice(), ty);
                 if to_t == NONE { return self.fail("vec.cast.try result must be an Option"); }
             }
             let (ok, _, to, k) = self.vshape(m, to_t);
@@ -1821,7 +1813,7 @@ impl V {
             if vt == NONE { return false; }
             let (ok, lane, _, k) = self.vshape(m, vt);
             if !ok { return false; }
-            let h = m.types.find(types.TK_VECTOR, lane, k / 2, &self.tmp.as_slice()[0..0]);
+            let h = m.types.find(types.TK_VECTOR, lane, k / 2, &NO_WORDS);
             if h == NONE { return self.fail("the half vector type is not in the module"); }
             if split {
                 let xs = m.types.x(ty);
@@ -1906,7 +1898,7 @@ impl V {
             let (ok, lane, _, k) = self.vshape(m, vt);
             if !ok { return false; }
             if ty != lane { return self.fail_t(m, "extract result is not the lane type: ", ty); }
-            let lc = vtypes.classify(m, lane);
+            let lc = self.cls(lane);
             if lc.k == vtypes.K_FLOAT && lc.fmt != vtypes.F32 && lc.fmt != vtypes.F64 { return self.fail_t(m, "extract of a half-precision lane: ", vt); }
             let (c, hi, lo) = self.int_const(m, ol + 1);
             if !c || hi != 0 || lo >= k as u64 { return self.fail("extract lane must be a constant below the lane count"); }
@@ -1939,12 +1931,12 @@ impl V {
             if op == ir_text_terminals.IR_T_VEC_DOT_LOAD {
                 let ep = self.elem_ptr(m, ol, lane, false);
                 if ep == 2 { return false; }
-                if ep == 1 { return self.check_usize(m, ol + 1); }
+                if ep == 1 { return self.check_scalar(m, ol + 1, types.TK_INT); }
             }
             let (mo, has, al) = self.mem(m, ol, lane, false);
             if !mo { return false; }
             if op == ir_text_terminals.IR_T_VEC_DOT_LOAD_ALIGNED && !self.aligned(has, al, lc, k) { return false; }
-            if !self.check_usize(m, ol + 1) { return false; }
+            if !self.check_scalar(m, ol + 1, types.TK_INT) { return false; }
             if msk {
                 let mt = self.value_ty(m, ol + 2);
                 if mt == NONE { return false; }
@@ -1974,12 +1966,12 @@ impl V {
             if op == ir_text_terminals.IR_T_VEC_DOT_STORE {
                 let ep = self.elem_ptr(m, ol, lane, true);
                 if ep == 2 { return false; }
-                if ep == 1 { return self.check_usize(m, ol + 1); }
+                if ep == 1 { return self.check_scalar(m, ol + 1, types.TK_INT); }
             }
             let (mo, has, al) = self.mem(m, ol, lane, true);
             if !mo { return false; }
             if (op == ir_text_terminals.IR_T_VEC_DOT_STORE_ALIGNED || op == ir_text_terminals.IR_T_VEC_DOT_STORE_STREAM) && !self.aligned(has, al, lc, k) { return false; }
-            if !self.check_usize(m, ol + 1) { return false; }
+            if !self.check_scalar(m, ol + 1, types.TK_INT) { return false; }
             if msk {
                 let mt = self.value_ty(m, ol + 3);
                 if mt == NONE { return false; }
@@ -2031,7 +2023,7 @@ impl V {
             if mt == NONE { return false; }
             let (ok, _, k) = self.mshape(m, mt);
             if !ok { return false; }
-            let c = vtypes.classify(m, ty);
+            let c = self.cls(ty);
             if c.k == vtypes.K_INT && !c.signed && c.bits == vtypes.to_bits_width(k) && !vtypes.is_usize(m, ty) { return true; }
             return self.fail_t(m, "to_bits result is not the smallest uint holding the lanes: ", ty);
         }
@@ -2048,7 +2040,7 @@ impl V {
             if !self.arity(n, 1) || !self.res(ty) { return false; }
             let (ok, _, _) = self.mshape(m, ty);
             if !ok { return false; }
-            return self.check_usize(m, ol);
+            return self.check_scalar(m, ol, types.TK_INT);
         }
         if op == ir_text_terminals.IR_T_MASK_DOT_REWIDEN {
             if !self.arity(n, 1) || !self.res(ty) { return false; }

@@ -20,8 +20,10 @@
 import types;
 import prims.col;
 import prims.ragged;
+import std.core;
 import std.idx;
 import std.mem;
+import std.thread;
 import std.vec;
 
 pub const NONE: u32 = idx.NONE;
@@ -261,6 +263,45 @@ pub struct Module {
     pub claim_w: vec.Vec<u32>,
 }
 
+pub const G_FN: usize = 0;
+pub const G_BLK: usize = 1;
+pub const G_VAL: usize = 2;
+pub const G_CST: usize = 3;
+pub const G_INS: usize = 4;
+pub const G_OPND: usize = 5;
+pub const G_TGT: usize = 6;
+const NO_ROWS: usize = 7;
+
+const COLS: usize = 30;
+const COLS32: usize = 25;
+const COL_OP: usize = 25;
+const COL_BITS: usize = 26;
+const FN_COLS32: usize = 6;
+static ROWS_OF: [usize; 25] = [G_FN, G_FN, G_FN, G_FN, G_FN, G_FN, G_BLK, G_BLK, G_BLK, G_BLK, G_BLK, G_BLK, G_BLK, G_VAL, G_INS, G_INS, G_INS, G_INS, G_INS, G_INS, G_OPND, G_TGT, G_TGT, G_TGT, G_TGT];
+static POINTS_TO: [usize; 25] = [G_BLK, NO_ROWS, G_VAL, NO_ROWS, G_CST, NO_ROWS, NO_ROWS, NO_ROWS, G_INS, NO_ROWS, G_OPND, G_TGT, NO_ROWS, NO_ROWS, NO_ROWS, NO_ROWS, NO_ROWS, G_OPND, NO_ROWS, NO_ROWS, NO_ROWS, NO_ROWS, G_OPND, NO_ROWS, NO_ROWS];
+
+pub struct Mark {
+    pub n: [usize; 7],
+}
+
+pub fn shift(xs: &mut [u32], to: usize, was: usize) {
+    if to == was { return; }
+    let d = col.ids(to) -% col.ids(was);
+    let none = u32x4.splat(NONE);
+    let by = u32x4.splat(d);
+    let n = xs.len();
+    let mut i: usize = 0;
+    while i + 4 <= n {
+        let v = u32x4.load(xs, i);
+        (v == none).select(v, v +% by).store(xs, i);
+        i = i + 4;
+    }
+    while i < n {
+        if xs[i] != NONE { xs[i] = xs[i] +% d; }
+        i = i + 1;
+    }
+}
+
 impl Module {
     pub fn new() -> Module {
         return Module.{
@@ -368,37 +409,367 @@ impl Module {
         return self.fn_targ.row_len(f) > 0;
     }
 
-    // Moves the body columns of o into self.
+    fn col32(&self, k: usize) -> &vec.Vec<u32> from self {
+        match k {
+            0 => { return &self.fn_blk_lo; }
+            1 => { return &self.fn_blk_n; }
+            2 => { return &self.fn_val_lo; }
+            3 => { return &self.fn_val_n; }
+            4 => { return &self.fn_const_lo; }
+            5 => { return &self.fn_const_n; }
+            6 => { return &self.blk_val_lo; }
+            7 => { return &self.blk_param_n; }
+            8 => { return &self.blk_ins_lo; }
+            9 => { return &self.blk_ins_n; }
+            10 => { return &self.blk_topnd; }
+            11 => { return &self.blk_tgt_lo; }
+            12 => { return &self.blk_tgt_n; }
+            13 => { return &self.val_ty; }
+            14 => { return &self.ins_intr; }
+            15 => { return &self.ins_ty; }
+            16 => { return &self.ins_res; }
+            17 => { return &self.ins_opnd_lo; }
+            18 => { return &self.ins_opnd_n; }
+            19 => { return &self.ins_site; }
+            20 => { return &self.opnd_id; }
+            21 => { return &self.tgt_blk; }
+            22 => { return &self.tgt_opnd_lo; }
+            23 => { return &self.tgt_opnd_n; }
+            _ => { return &self.tgt_case; }
+        }
+    }
+
+    fn col32_mut(&mut self, k: usize) -> &mut vec.Vec<u32> from self {
+        match k {
+            0 => { return &mut self.fn_blk_lo; }
+            1 => { return &mut self.fn_blk_n; }
+            2 => { return &mut self.fn_val_lo; }
+            3 => { return &mut self.fn_val_n; }
+            4 => { return &mut self.fn_const_lo; }
+            5 => { return &mut self.fn_const_n; }
+            6 => { return &mut self.blk_val_lo; }
+            7 => { return &mut self.blk_param_n; }
+            8 => { return &mut self.blk_ins_lo; }
+            9 => { return &mut self.blk_ins_n; }
+            10 => { return &mut self.blk_topnd; }
+            11 => { return &mut self.blk_tgt_lo; }
+            12 => { return &mut self.blk_tgt_n; }
+            13 => { return &mut self.val_ty; }
+            14 => { return &mut self.ins_intr; }
+            15 => { return &mut self.ins_ty; }
+            16 => { return &mut self.ins_res; }
+            17 => { return &mut self.ins_opnd_lo; }
+            18 => { return &mut self.ins_opnd_n; }
+            19 => { return &mut self.ins_site; }
+            20 => { return &mut self.opnd_id; }
+            21 => { return &mut self.tgt_blk; }
+            22 => { return &mut self.tgt_opnd_lo; }
+            23 => { return &mut self.tgt_opnd_n; }
+            _ => { return &mut self.tgt_case; }
+        }
+    }
+
     pub fn take_bodies(&mut self, o: &mut Module) {
-        mem.swap(&mut self.fn_blk_lo, &mut o.fn_blk_lo);
-        mem.swap(&mut self.fn_blk_n, &mut o.fn_blk_n);
-        mem.swap(&mut self.fn_val_lo, &mut o.fn_val_lo);
-        mem.swap(&mut self.fn_val_n, &mut o.fn_val_n);
-        mem.swap(&mut self.fn_const_lo, &mut o.fn_const_lo);
-        mem.swap(&mut self.fn_const_n, &mut o.fn_const_n);
-        mem.swap(&mut self.blk_val_lo, &mut o.blk_val_lo);
-        mem.swap(&mut self.blk_param_n, &mut o.blk_param_n);
-        mem.swap(&mut self.blk_ins_lo, &mut o.blk_ins_lo);
-        mem.swap(&mut self.blk_ins_n, &mut o.blk_ins_n);
+        for k in 0..COLS32 {
+            mem.swap(self.col32_mut(k), o.col32_mut(k));
+        }
         mem.swap(&mut self.blk_tkind, &mut o.blk_tkind);
-        mem.swap(&mut self.blk_topnd, &mut o.blk_topnd);
-        mem.swap(&mut self.blk_tgt_lo, &mut o.blk_tgt_lo);
-        mem.swap(&mut self.blk_tgt_n, &mut o.blk_tgt_n);
-        mem.swap(&mut self.val_ty, &mut o.val_ty);
         mem.swap(&mut self.ins_op, &mut o.ins_op);
-        mem.swap(&mut self.ins_intr, &mut o.ins_intr);
-        mem.swap(&mut self.ins_ty, &mut o.ins_ty);
-        mem.swap(&mut self.ins_res, &mut o.ins_res);
-        mem.swap(&mut self.ins_opnd_lo, &mut o.ins_opnd_lo);
-        mem.swap(&mut self.ins_opnd_n, &mut o.ins_opnd_n);
-        mem.swap(&mut self.ins_site, &mut o.ins_site);
         mem.swap(&mut self.opnd_kind, &mut o.opnd_kind);
-        mem.swap(&mut self.opnd_id, &mut o.opnd_id);
-        mem.swap(&mut self.tgt_blk, &mut o.tgt_blk);
-        mem.swap(&mut self.tgt_opnd_lo, &mut o.tgt_opnd_lo);
-        mem.swap(&mut self.tgt_opnd_n, &mut o.tgt_opnd_n);
-        mem.swap(&mut self.tgt_case, &mut o.tgt_case);
         mem.swap(&mut self.const_kind, &mut o.const_kind);
         mem.swap(&mut self.const_bits, &mut o.const_bits);
     }
+
+    pub fn body_sizes(&self) -> vec.Vec<u32> {
+        let mut w = col.filled(self.fn_blk_lo.len(), 0u32);
+        for f in 0..w.len() {
+            if !self.has_body(f) { continue; }
+            let blo = self.fn_blk_lo.as_slice()[f] as usize;
+            let mut n: u32 = 0;
+            for b in blo..blo + self.fn_blk_n.as_slice()[f] as usize {
+                n = n + self.blk_ins_n.as_slice()[b];
+            }
+            w.as_mut_slice()[f] = n;
+        }
+        return w;
+    }
+
+    pub fn fn_runs(&self, n: usize) -> vec.Vec<usize> {
+        let sizes = self.body_sizes();
+        return cuts_by(sizes.as_slice(), n);
+    }
+
+    pub fn run_count(&self) -> usize {
+        return run_count(self.ins_op.len());
+    }
+
+    pub fn put_bodies(&mut self, parts: vec.Vec<Module>) {
+        self.take_bodies(&mut Module.new());
+        let mut o = gather(parts);
+        self.take_bodies(&mut o);
+    }
+
+    pub fn mark(&self) -> Mark {
+        return Mark.{ n: [self.fn_blk_lo.len(), self.blk_tkind.len(), self.val_ty.len(), self.const_kind.len(), self.ins_op.len(), self.opnd_kind.len(), self.tgt_blk.len()] };
+    }
+
+    pub fn grow_bodies(&mut self, more: &Mark) {
+        let mut to = self.mark();
+        for g in 0..to.n.len() {
+            to.n[g] = to.n[g] + more.n[g];
+        }
+        for k in FN_COLS32..COLS32 {
+            self.col32_mut(k).resize(to.n[ROWS_OF[k]], NONE);
+        }
+        self.blk_tkind.resize(to.n[G_BLK], 0);
+        self.ins_op.resize(to.n[G_INS], 0);
+        self.opnd_kind.resize(to.n[G_OPND], 0);
+        self.const_kind.resize(to.n[G_CST], 0);
+        self.const_bits.resize(to.n[G_CST], 0);
+    }
+
+    pub fn clear_bodies(&mut self) {
+        self.truncate_bodies(&Mark.{ n: [0; 7] });
+    }
+
+    pub fn truncate_bodies(&mut self, at: &Mark) {
+        for k in 0..COLS32 {
+            self.col32_mut(k).truncate(at.n[ROWS_OF[k]]);
+        }
+        self.blk_tkind.truncate(at.n[G_BLK]);
+        self.ins_op.truncate(at.n[G_INS]);
+        self.opnd_kind.truncate(at.n[G_OPND]);
+        self.const_kind.truncate(at.n[G_CST]);
+        self.const_bits.truncate(at.n[G_CST]);
+    }
+
+    pub fn end_fn(&mut self, at: &Mark) {
+        self.fn_blk_lo.push(col.ids(at.n[G_BLK]));
+        self.fn_blk_n.push(col.ids(self.blk_tkind.len() - at.n[G_BLK]));
+        self.fn_val_lo.push(col.ids(at.n[G_VAL]));
+        self.fn_val_n.push(col.ids(self.val_ty.len() - at.n[G_VAL]));
+        self.fn_const_lo.push(col.ids(at.n[G_CST]));
+        self.fn_const_n.push(col.ids(self.const_kind.len() - at.n[G_CST]));
+    }
+
+    pub fn rows_of(&self, f: usize) -> Option<(Mark, Mark)> {
+        let blo = self.fn_blk_lo.as_slice()[f] as usize;
+        let nb = self.fn_blk_n.as_slice()[f] as usize;
+        let vlo = self.fn_val_lo.as_slice()[f] as usize;
+        let clo = self.fn_const_lo.as_slice()[f] as usize;
+        let mut lo = Mark.{ n: [f, blo, vlo, clo, 0, 0, 0] };
+        let mut hi = Mark.{ n: [f, blo + nb, vlo + self.fn_val_n.as_slice()[f] as usize, clo + self.fn_const_n.as_slice()[f] as usize, 0, 0, 0] };
+        if nb == 0 { return Option.Some((lo, hi)); }
+        let ol = &self.ins_opnd_lo.as_slice()[0..self.ins_op.len()];
+        let on = &self.ins_opnd_n.as_slice()[0..self.ins_op.len()];
+        let mut i = self.blk_ins_lo.as_slice()[blo];
+        let mut g = self.blk_tgt_lo.as_slice()[blo];
+        let mut x = NONE;
+        lo.n[G_INS] = i as usize;
+        lo.n[G_TGT] = g as usize;
+        for b in blo..blo + nb {
+            if self.blk_ins_lo.as_slice()[b] != i || self.blk_tgt_lo.as_slice()[b] != g { return Option.None; }
+            for _ in 0..self.blk_ins_n.as_slice()[b] {
+                let at = ol[i as usize];
+                if x == NONE {
+                    x = at;
+                    lo.n[G_OPND] = at as usize;
+                }
+                if at != x { return Option.None; }
+                x = x + on[i as usize];
+                i = i + 1;
+            }
+            let top = self.blk_topnd.as_slice()[b];
+            if top != NONE {
+                if x == NONE {
+                    x = top;
+                    lo.n[G_OPND] = top as usize;
+                }
+                if top != x { return Option.None; }
+                x = x + 1;
+            }
+            for _ in 0..self.blk_tgt_n.as_slice()[b] {
+                let at = self.tgt_opnd_lo.as_slice()[g as usize];
+                if x == NONE {
+                    x = at;
+                    lo.n[G_OPND] = at as usize;
+                }
+                if at != x { return Option.None; }
+                x = x + self.tgt_opnd_n.as_slice()[g as usize];
+                g = g + 1;
+            }
+        }
+        hi.n[G_INS] = i as usize;
+        hi.n[G_OPND] = if x == NONE then 0 else x as usize;
+        hi.n[G_TGT] = g as usize;
+        return Option.Some((lo, hi));
+    }
+
+    pub fn add_body(&mut self, src: &Module, f: usize) -> bool {
+        match src.rows_of(f) {
+            Option.Some((lo, hi)) => {
+                self.add_rows(src, &lo, &hi);
+                return true;
+            }
+            Option.None => { return false; }
+        }
+    }
+
+    pub fn add_rows(&mut self, src: &Module, lo: &Mark, hi: &Mark) {
+        let at = self.mark();
+        for k in FN_COLS32..COLS32 {
+            let g = ROWS_OF[k];
+            let to = self.col32_mut(k);
+            to.extend_from_slice(&src.col32(k).as_slice()[lo.n[g]..hi.n[g]]);
+            let p = POINTS_TO[k];
+            if p != NO_ROWS { shift(&mut to.as_mut_slice()[at.n[g]..at.n[g] + hi.n[g] - lo.n[g]], at.n[p], lo.n[p]); }
+        }
+        self.blk_tkind.extend_from_slice(&src.blk_tkind.as_slice()[lo.n[G_BLK]..hi.n[G_BLK]]);
+        self.ins_op.extend_from_slice(&src.ins_op.as_slice()[lo.n[G_INS]..hi.n[G_INS]]);
+        self.opnd_kind.extend_from_slice(&src.opnd_kind.as_slice()[lo.n[G_OPND]..hi.n[G_OPND]]);
+        self.const_kind.extend_from_slice(&src.const_kind.as_slice()[lo.n[G_CST]..hi.n[G_CST]]);
+        self.const_bits.extend_from_slice(&src.const_bits.as_slice()[lo.n[G_CST]..hi.n[G_CST]]);
+        self.end_fn(&at);
+    }
+}
+
+struct Column {
+    k: usize,
+    p8: vec.Vec<vec.Vec<u8>>,
+    p16: vec.Vec<vec.Vec<u16>>,
+    p32: vec.Vec<vec.Vec<u32>>,
+    p64: vec.Vec<vec.Vec<u64>>,
+}
+
+fn join<T: Copy>(parts: &mut vec.Vec<vec.Vec<T>>) {
+    let mut n: usize = 0;
+    for p in 0..parts.len() {
+        n = n + parts.as_slice()[p].len();
+    }
+    let mut o = vec.Vec::<T>.with_capacity(n);
+    for p in 0..parts.len() {
+        o.extend_from_slice(parts.as_slice()[p].as_slice());
+        parts.as_mut_slice()[p] = vec.Vec::<T>.new();
+    }
+    if parts.len() > 0 { parts.as_mut_slice()[0] = o; }
+}
+
+impl Column {
+    fn of(parts: &mut [Module], k: usize) -> Column {
+        let mut c = Column.{ k: k, p8: vec.Vec::<vec.Vec<u8>>.new(), p16: vec.Vec::<vec.Vec<u16>>.new(), p32: vec.Vec::<vec.Vec<u32>>.new(), p64: vec.Vec::<vec.Vec<u64>>.new() };
+        for p in 0..parts.len() {
+            if k < COLS32 { c.p32.push(vec.Vec::<u32>.new()); } else if k == COL_OP { c.p16.push(vec.Vec::<u16>.new()); } else if k == COL_BITS { c.p64.push(vec.Vec::<u64>.new()); } else { c.p8.push(vec.Vec::<u8>.new()); }
+            c.swap(&mut parts[p], p);
+        }
+        return c;
+    }
+
+    fn swap(&mut self, m: &mut Module, p: usize) {
+        match self.k {
+            25 => { mem.swap(&mut m.ins_op, &mut self.p16.as_mut_slice()[p]); }
+            26 => { mem.swap(&mut m.const_bits, &mut self.p64.as_mut_slice()[p]); }
+            27 => { mem.swap(&mut m.opnd_kind, &mut self.p8.as_mut_slice()[p]); }
+            28 => { mem.swap(&mut m.const_kind, &mut self.p8.as_mut_slice()[p]); }
+            29 => { mem.swap(&mut m.blk_tkind, &mut self.p8.as_mut_slice()[p]); }
+            _ => { mem.swap(m.col32_mut(self.k), &mut self.p32.as_mut_slice()[p]); }
+        }
+    }
+
+    fn join(&mut self, starts: &[Mark]) {
+        if self.k < COLS32 && POINTS_TO[self.k] != NO_ROWS {
+            for p in 0..starts.len() {
+                shift(self.p32.as_mut_slice()[p].as_mut_slice(), starts[p].n[POINTS_TO[self.k]], 0);
+            }
+        }
+        join(&mut self.p8);
+        join(&mut self.p16);
+        join(&mut self.p32);
+        join(&mut self.p64);
+    }
+}
+
+pub fn gather(runs: vec.Vec<Module>) -> Module {
+    let mut parts = runs;
+    let mut o = Module.new();
+    if parts.len() == 1 {
+        o.take_bodies(&mut parts.as_mut_slice()[0]);
+        return o;
+    }
+    let mut starts = vec.Vec::<Mark>.with_capacity(parts.len());
+    let mut at = o.mark();
+    for p in 0..parts.len() {
+        let here = parts.as_slice()[p].mark();
+        starts.push(Mark.{ n: at.n });
+        for g in 0..at.n.len() {
+            at.n[g] = at.n[g] + here.n[g];
+        }
+    }
+    let mut cols = vec.Vec::<Column>.with_capacity(COLS);
+    for k in 0..COLS {
+        cols.push(Column.of(parts.as_mut_slice(), COLS - 1 - k));
+    }
+    let st = starts.as_slice();
+    thread.par_for_mut(cols.as_mut_slice(), fn(_k: usize, c: &mut Column) {
+        c.join(st);
+    });
+    for k in 0..COLS {
+        cols.as_mut_slice()[k].swap(&mut o, 0);
+    }
+    return o;
+}
+
+pub trait BodyPass<X> {
+    fn run(&self, lo: usize, hi: usize) -> X;
+}
+
+pub fn in_runs<X: core.Send, P: BodyPass<X> + core.Sync + view>(p: &P, cuts: &[usize]) -> vec.Vec<X> {
+    let n = cuts.len() - 1;
+    let mut outs = vec.Vec::<Option<X>>.with_capacity(n);
+    for _ in 0..n {
+        outs.push(Option.None);
+    }
+    if n == 1 {
+        outs.as_mut_slice()[0] = Option.Some(p.run(cuts[0], cuts[1]));
+    } else {
+        thread.par_for_mut(outs.as_mut_slice(), fn(k: usize, o: &mut Option<X>) {
+            *o = Option.Some(p.run(cuts[k], cuts[k + 1]));
+        });
+    }
+    let mut xs = vec.Vec::<X>.with_capacity(n);
+    for k in 0..n {
+        xs.push(mem.replace(&mut outs.as_mut_slice()[k], Option.None).unwrap());
+    }
+    return xs;
+}
+
+pub fn cuts_by(w: &[u32], n: usize) -> vec.Vec<usize> {
+    let ni = w.len();
+    let want = if n == 0 then 1 else n;
+    let mut total: usize = ni;
+    for i in 0..ni {
+        total = total + w[i] as usize;
+    }
+    let mut cuts = vec.Vec::<usize>.with_capacity(want + 1);
+    cuts.push(0);
+    let mut acc: usize = 0;
+    let mut k: usize = 1;
+    for i in 0..ni {
+        acc = acc + w[i] as usize + 1;
+        if i + 1 < ni && acc * want >= total * k {
+            cuts.push(i + 1);
+            k = k + 1;
+        }
+    }
+    cuts.push(ni);
+    return cuts;
+}
+
+pub const MIN_PAR_INS: usize = 8192;
+const MIN_RUN_INS: usize = 512;
+const RUNS_PER_WORKER: usize = 8;
+
+pub fn run_count(n_ins: usize) -> usize {
+    if n_ins < MIN_PAR_INS { return 1; }
+    let n = thread.workers() * RUNS_PER_WORKER;
+    return if n * MIN_RUN_INS > n_ins then n_ins / MIN_RUN_INS else n;
 }

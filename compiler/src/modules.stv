@@ -469,11 +469,16 @@ fn paths(md: &mut Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.So
     let mut chain = vec.Vec::<u32>.new();
     let mut syms = vec.Vec::<u32>.new();
     let mut segm = vec.Vec::<u32>.new();
-    for i in 0..cut.len() {
-        if !tree.ok(i) { continue; }
-        let lo = tree.item_node.as_slice()[i] as usize;
-        let hi = tree.item_node.as_slice()[i + 1] as usize;
-        if hi == lo { continue; }
+    let inode = tree.item_node.as_slice();
+    let cuts = cut.kind.as_slice();
+    let marks = [node_kinds.KIND_ALLOCATOR_DECL];
+    let mut allocator_row = tree.next_of(&marks, 0, tree.nodes());
+    for i in 0..cuts.len() {
+        let hi = inode[i + 1] as usize;
+        if cuts[i] == items.ITEM_ITEM && allocator_row >= hi { continue; }
+        let lo = inode[i] as usize;
+        if allocator_row < hi { allocator_row = tree.next_of(&marks, hi, tree.nodes()); }
+        if !tree.ok(i) || hi == lo { continue; }
         let root = hi - 1;
         let f = cut.file.as_slice()[i] as usize;
         let m = md.file_mod.as_slice()[f];

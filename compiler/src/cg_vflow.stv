@@ -1,5 +1,6 @@
 // Whole-program fn-value flow solver (`Fl`) for `callgraph`.
 import ast;
+import cg_body;
 import cg_drops;
 import cg_whole;
 import consteval;
@@ -20,6 +21,7 @@ import prims.col;
 import prims.search;
 import prims.sort;
 import std.idx;
+import std.mem;
 import std.vec;
 
 const NONE: u32 = idx.NONE;
@@ -56,6 +58,7 @@ pub view struct In {
     pub ix: &inst.In,
     pub whole_builtins: bool,
     pub kn_run_queued: u32,
+    pub fields: &cg_body.Fields,
 }
 
 // The flow of one build.
@@ -100,8 +103,6 @@ pub struct Fl {
     pub cn_lo: vec.Vec<u32>,
     pub cn_n: vec.Vec<u32>,
     pub cn_vals: vec.Vec<u32>,
-    // struct field decls by pair(struct, index)
-    pub fields: umap.Map,
     // per-body constant fn-valued bindings
     pub const_bind: vec.Vec<u32>,
     pub const_lo: vec.Vec<u32>,
@@ -179,7 +180,6 @@ pub fn flow_new() -> Fl {
         cn_lo: vec.Vec::<u32>.new(),
         cn_n: vec.Vec::<u32>.new(),
         cn_vals: vec.Vec::<u32>.new(),
-        fields: umap.Map.new(),
         const_bind: vec.Vec::<u32>.new(),
         const_lo: vec.Vec::<u32>.new(),
         const_n: vec.Vec::<u32>.new(),
@@ -405,7 +405,7 @@ pub fn unit_fn_key(tab: &types.Table, fl: &mut Fl) -> u32 {
 }
 
 // Collects local fn-valued bindings whose AST uses are not plain copy reads or assignment targets.
-pub fn collect_non_plain_local_binds(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, pos: &[u8], it: u32, base: usize, lo: usize, top: usize, check_dead: bool, n: u32, out_binds: &mut vec.Vec<u32>) {
+pub fn collect_non_plain_local_binds(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, pos: &[u8], it: u32, base: usize, lo: usize, top: usize, check_dead: bool, out_binds: &mut vec.Vec<u32>) {
     out_binds.clear();
     let tree = x.tree;
     let ulo = search.lower_bound(x.sg.cx.uses.key.as_slice(), search.pair(it, (lo - base) as% u32));
@@ -472,7 +472,7 @@ pub fn classify_raw(x: &In, fl: &mut Fl, r_lo: &[u32], r_node: &[u32], of_decl: 
                 let (lo, hi) = x.fx.at(z);
                 if hi == lo + 1 && x.fx.kind.as_slice()[lo] == tc_facts.T_FIELD {
                     fl.land = z;
-                    return field_src(x, fl, x.fx.decl.as_slice()[lo], x.fx.idx.as_slice()[lo]);
+                    return field_src(x, x.fx.decl.as_slice()[lo], x.fx.idx.as_slice()[lo]);
                 }
             }
             if k != node_kinds.KIND_UNARY && k != node_kinds.KIND_POSTFIX { break; }
@@ -540,17 +540,16 @@ fn first_use(x: &In, it: u32, base: usize, c: usize, off: u32) -> u32 {
 // The source a read of field idx of struct d is: its slot (val: the field's decl) when declared
 // with a fn type in a user package, else untracked (declared generic) or not followed (a built-in
 // package's).
-pub fn field_src(x: &In, fl: &Fl, d: u32, idx: u32) -> (u8, u32) {
+pub fn field_src(x: &In, d: u32, idx: u32) -> (u8, u32) {
     if d == NONE || d as usize >= x.ds.decls() || (!x.whole_builtins && x.ix.pkg_kind(d) != PK_USER) { return (SRC_UNSUP, NONE); }
-    let f = fl.fields.get(search.pair(d, idx));
+    let f = x.fields.field(d, idx);
     if f == NONE { return (SRC_UNSUP, NONE); }
-    if !cg_whole.is_fn_ty(&x.sg.cx.tab, x.sg.cx.ty.as_slice()[f as usize]) { return (SRC_TOP, NONE); }
-    return (SRC_FIELD, f);
+    return if x.fields.holds_fn(f) then (SRC_FIELD, f) else (SRC_TOP, NONE);
 }
 
 // Whether field idx of struct d is declared with a fn type in a user package (a tracked slot).
-pub fn fn_field(x: &In, fl: &Fl, d: u32, idx: u32) -> bool {
-    let (s, _) = field_src(x, fl, d, idx);
+pub fn fn_field(x: &In, d: u32, idx: u32) -> bool {
+    let (s, _) = field_src(x, d, idx);
     return s == SRC_FIELD;
 }
 
@@ -639,12 +638,12 @@ pub fn body_flow(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, fl: 
                 let e = base + ks[j] as usize;
                 if !fnish_sub(tab, x.ix, st_ix, x.whole_builtins, x.nty[e]) { continue; }
                 let sd = x.fx.decl.as_slice()[sr as usize];
-                let idx = field_index(x, fl, sd, tree.tok.as_slice()[e] - 2);
+                let idx = x.fields.index_of(x.ds, sd, x.nm.tok_str.as_slice()[(tree.tok.as_slice()[e] - 2) as usize]);
                 if idx == NONE {
                     fl.bad = true;
                     continue;
                 }
-                let (fs, fv) = field_src(x, fl, sd, idx);
+                let (fs, fv) = field_src(x, sd, idx);
                 if fs != SRC_FIELD { continue; }
                 let (s, v) = classify_raw(x, fl, ranges.r_lo.as_slice(), ranges.r_node.as_slice(), of_decl, it, base, e, true);
                 fl.accept();
@@ -671,7 +670,7 @@ pub fn body_flow(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, fl: 
     }
     // uses of fn-valued locals other than a plain read by copy or the target of `=`
     let mut bad_binds = vec.Vec::<u32>.new();
-    collect_non_plain_local_binds(x, ranges, st_ix, pos, it, base, lo, top, x.whole_builtins, n, &mut bad_binds);
+    collect_non_plain_local_binds(x, ranges, st_ix, pos, it, base, lo, top, x.whole_builtins, &mut bad_binds);
     for bi in 0..bad_binds.len() {
         let (_, slot) = src_slot_for(fl, x, n, SRC_LOCAL, bad_binds.as_slice()[bi]);
         ev_slot.push(slot);
@@ -686,7 +685,7 @@ pub fn body_flow(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, fl: 
         if x.whole_builtins && cg_whole.in_dead_arm(ranges, t) { continue; }
         let sd = x.fx.decl.as_slice()[r];
         let idx = x.fx.idx.as_slice()[r];
-        let (fs, fv) = field_src(x, fl, sd, idx);
+        let (fs, fv) = field_src(x, sd, idx);
         if fs != SRC_FIELD { continue; }
         let i = search.lower_bound(ft.as_slice(), t);
         let mut harmless = false;
@@ -775,38 +774,11 @@ pub fn body_flow(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, fl: 
         let c = if i < ranges.r_lo.len() && ranges.r_lo.as_slice()[i] == a then ranges.r_node.as_slice()[i] else NONE;
         member(fl, key, if follow then c else NONE, a);
     }
-    // a cast to a raw pointer may write a fn value no event shows
-    if x.ix.pkg_kind(d) == PK_USER {
-        let mut p_tys = vec.Vec::<u32>.new();
-        let mut need_adts = vec.Vec::<u32>.new();
-        let mut node_refused = false;
-        for r in lo..top {
-            if tree.kind.as_slice()[r] != node_kinds.KIND_CAST { continue; }
-            let a = tree.tok.as_slice()[r];
-            if x.whole_builtins && cg_whole.in_dead_arm(ranges, a) { continue; }
-            if !x.whole_builtins {
-                let t = x.nty[r];
-                if t != NONE && t != UNK && t != ERR && (t as usize) < tab.len() && tab.tag_of(t) == types.TK_PTR { fl.cast = true; }
-            } else {
-                let raw_ct = x.nty[r];
-                let ct = x.ix.sub(tab, st_ix, raw_ct);
-                let cks = tree.kids.row(r);
-                let raw_ft = if cks.len() > 0 then x.nty[base + cks[0] as usize] else NONE;
-                let ft = if raw_ft != NONE then x.ix.sub(tab, st_ix, raw_ft) else NONE;
-                let args = st_ix.entered();
-                if ct == NONE && record_cast_sub(tab, fl, raw_ct, args) { node_refused = true; }
-                let ptr_cast = ct == NONE || (ct != ERR && (ct as usize) < tab.len() && tab.tag_of(ct) == types.TK_PTR);
-                if ptr_cast && ft == NONE && record_cast_sub(tab, fl, raw_ft, args) { node_refused = true; }
-                if cg_whole.cast_poison_fn_types(tab, x.pa, ft, ct, &mut p_tys, &mut need_adts) { node_refused = true; }
-                fl.cast_adts.extend_from_slice(need_adts.as_slice());
-                for pi in 0..p_tys.len() {
-                    let pk_id = fn_key(tab, fl, p_tys.as_slice()[pi]);
-                    if pk_id != NONE { fl.k_poison.as_mut_slice()[pk_id as usize] = true; }
-                }
-            }
-        }
-        if node_refused { fl.refused_nodes.push(n); }
+    let mut casts = vec.Vec::<u32>.new();
+    for r in lo..top {
+        if tree.kind.as_slice()[r] == node_kinds.KIND_CAST && !(x.whole_builtins && cg_whole.in_dead_arm(ranges, tree.tok.as_slice()[r])) { casts.push(r as% u32); }
     }
+    cast_flow(x, st_ix, fl, n, d, casts.as_slice());
     if !follow {
         for i in s0..fl.s_from.len() {
             g_open[fl.s_from.as_slice()[i] as usize] = true;
@@ -821,6 +793,46 @@ pub fn body_flow(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, fl: 
             fl.unk.as_mut_slice()[s as usize] = true;
         }
     }
+}
+
+fn cast_flow(x: &In, st_ix: &mut inst.St, fl: &mut Fl, n: u32, d: u32, casts: &[u32]) {
+    if x.ix.pkg_kind(d) != PK_USER { return; }
+    let tree = x.tree;
+    let base = tree.item_node.as_slice()[x.ds.item.as_slice()[d as usize] as usize] as usize;
+    let tab = &x.sg.cx.tab;
+    let mut p_tys = vec.Vec::<u32>.new();
+    let mut need_adts = vec.Vec::<u32>.new();
+    let mut node_refused = false;
+    for i in 0..casts.len() {
+        let r = casts[i] as usize;
+        if !x.whole_builtins {
+            let t = x.nty[r];
+            if t != NONE && t != UNK && t != ERR && (t as usize) < tab.len() && tab.tag_of(t) == types.TK_PTR { fl.cast = true; }
+        } else {
+            let raw_ct = x.nty[r];
+            let ct = x.ix.sub(tab, st_ix, raw_ct);
+            let cks = tree.kids.row(r);
+            let raw_ft = if cks.len() > 0 then x.nty[base + cks[0] as usize] else NONE;
+            let ft = if raw_ft != NONE then x.ix.sub(tab, st_ix, raw_ft) else NONE;
+            let args = st_ix.entered();
+            if ct == NONE && record_cast_sub(tab, fl, raw_ct, args) { node_refused = true; }
+            let ptr_cast = ct == NONE || (ct != ERR && (ct as usize) < tab.len() && tab.tag_of(ct) == types.TK_PTR);
+            if ptr_cast && ft == NONE && record_cast_sub(tab, fl, raw_ft, args) { node_refused = true; }
+            if cg_whole.cast_poison_fn_types(tab, x.pa, ft, ct, &mut p_tys, &mut need_adts) { node_refused = true; }
+            fl.cast_adts.extend_from_slice(need_adts.as_slice());
+            for pi in 0..p_tys.len() {
+                let pk_id = fn_key(tab, fl, p_tys.as_slice()[pi]);
+                if pk_id != NONE { fl.k_poison.as_mut_slice()[pk_id as usize] = true; }
+            }
+        }
+    }
+    if node_refused { fl.refused_nodes.push(n); }
+}
+
+pub fn free_flow(x: &In, st_ix: &mut inst.St, fl: &mut Fl, n: u32, d: u32, casts: &[u32]) {
+    let _ = unit_fn_key(&x.sg.cx.tab, fl);
+    cast_flow(x, st_ix, fl, n, d, casts);
+    fl.read.push(n);
 }
 
 // The values and slots of node n's body (rows lo..top, target rows `rows`; field steps by token
@@ -851,7 +863,7 @@ fn body_escapes(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, fl: &
             }
             continue;
         }
-        let (fs, fv) = field_src(x, fl, x.fx.decl.as_slice()[r], x.fx.idx.as_slice()[r]);
+        let (fs, fv) = field_src(x, x.fx.decl.as_slice()[r], x.fx.idx.as_slice()[r]);
         if fs != SRC_FIELD { continue; }
         let i = search.lower_bound(ft, tok);
         if i < ft.len() && ft[i] == tok && fc[i] { continue; }
@@ -1069,33 +1081,19 @@ pub fn propagate_step(fl: &mut Fl, sets: &mut vec.Vec<vec.Vec<u32>>, done_consts
         sets.push(vec.Vec::<u32>.new());
     }
     for j in *done_consts..fl.c_slot.len() {
-        let s = fl.c_slot.as_slice()[j] as usize;
+        let set = &mut sets.as_mut_slice()[fl.c_slot.as_slice()[j] as usize];
         let v = fl.c_node.as_slice()[j];
-        let one = [v];
-        let mut out = vec.Vec::<u32>.new();
-        cg_whole.union_sorted(&mut out, sets.as_slice()[s].as_slice(), &one);
-        sets.as_mut_slice()[s] = out;
+        let mut i = search.lower_bound(set.as_slice(), v);
+        if i < set.len() && set.as_slice()[i] == v { continue; }
+        let mut held = v;
+        while i < set.len() {
+            held = mem.replace(&mut set.as_mut_slice()[i], held);
+            i = i + 1;
+        }
+        set.push(held);
     }
     *done_consts = fl.c_slot.len();
-    let mut clo = col.filled(ns + 1, 0u32);
-    for j in 0..fl.p_from.len() {
-        let a = fl.p_from.as_slice()[j] as usize;
-        let c = clo.as_slice()[a + 1] + 1;
-        clo.as_mut_slice()[a + 1] = c;
-    }
-    for i in 0..ns {
-        let c = clo.as_slice()[i + 1] + clo.as_slice()[i];
-        clo.as_mut_slice()[i + 1] = c;
-    }
-    let mut fill = col.filled(ns, 0u32);
-    let mut cto = col.filled(fl.p_from.len(), 0u32);
-    for j in 0..fl.p_from.len() {
-        let a = fl.p_from.as_slice()[j] as usize;
-        let at = clo.as_slice()[a] + fill.as_slice()[a];
-        cto.as_mut_slice()[at as usize] = fl.p_to.as_slice()[j];
-        let c = fill.as_slice()[a] + 1;
-        fill.as_mut_slice()[a] = c;
-    }
+    let (lo, rows) = cg_whole.rows_by(ns, fl.p_from.as_slice());
     let mut work = vec.Vec::<u32>.new();
     let mut queued = col.filled(ns, true);
     for i in 0..ns {
@@ -1105,8 +1103,8 @@ pub fn propagate_step(fl: &mut Fl, sets: &mut vec.Vec<vec.Vec<u32>>, done_consts
         let s = work.as_slice()[work.len() - 1] as usize;
         work.truncate(work.len() - 1);
         queued.as_mut_slice()[s] = false;
-        for e in clo.as_slice()[s]..clo.as_slice()[s + 1] {
-            let d = cto.as_slice()[e as usize] as usize;
+        for e in lo.as_slice()[s]..lo.as_slice()[s + 1] {
+            let d = fl.p_to.as_slice()[rows.as_slice()[e as usize] as usize] as usize;
             let mut changed = false;
             if fl.top.as_slice()[s] && !fl.top.as_slice()[d] {
                 fl.top.as_mut_slice()[d] = true;
@@ -1145,22 +1143,16 @@ pub fn sort_sites(fl: &Fl) -> vec.Vec<u32> {
 // by copy (it may bind the field by reference), so each slot is untracked.
 pub fn struct_pattern_fields(x: &In, fl: &mut Fl, it: u32, base: usize, p: usize, ev_slot: &mut vec.Vec<u32>, ev_src: &mut vec.Vec<u8>, ev_val: &mut vec.Vec<u32>) {
     let tree = x.tree;
-    let a = tree.tok.as_slice()[p];
-    if x.ix.tk(a) != terminals.T_IDENT || x.ix.tk(consteval.path_end(x.t, a) + 1) != terminals.T_DOT_L_BRACE { return; }
-    let (lo, hi) = x.sg.cx.uses.range(it, (p - base) as% u32);
-    if lo == hi || x.sg.cx.uses.tag.as_slice()[hi - 1] != resolve.TAG_DECL {
-        fl.bad = true;
-        return;
-    }
-    let d = cg_whole.alias_struct_decl(x.sg, x.ds, x.sg.cx.uses.off.as_slice()[hi - 1], x.t.start.as_slice()[consteval.path_end(x.t, a) as usize], x.sg.cx.uses.target.as_slice()[hi - 1]);
-    if d as usize >= x.ds.decls() || x.ds.kind.as_slice()[d as usize] != decls.DK_STRUCT { return; }
+    let (known, d) = cg_whole.pattern_struct(x.sg, x.ds, x.t, tree, it, base, p);
+    if !known { fl.bad = true; }
+    if d == NONE { return; }
     let ks = tree.kids.row(p);
     for j in 0..ks.len() {
         let k = base + ks[j] as usize;
         if tree.kind.as_slice()[k] != node_kinds.KIND_FIELD_PAT { continue; }
-        let idx = field_index(x, fl, d, tree.tok.as_slice()[k]);
+        let idx = x.fields.index_of(x.ds, d, x.nm.tok_str.as_slice()[tree.tok.as_slice()[k] as usize]);
         if idx == NONE { continue; }
-        let (fs, fv) = field_src(x, fl, d, idx);
+        let (fs, fv) = field_src(x, d, idx);
         if fs != SRC_FIELD { continue; }
         let (_, slot) = src_slot_for(fl, x, NONE, fs, fv);
         ev_slot.push(slot);
@@ -1202,7 +1194,7 @@ fn postfix_flow(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, fl: &
         if vr != NONE {
             if dead || (x.whole_builtins && x.kn_run_queued != NONE && d == x.kn_run_queued) { continue; }
             let fr = inst.row_at(x.ix, lp - 1, tc_facts.T_FIELD);
-            let (s, v) = if fr != NONE then field_src(x, fl, x.fx.decl.as_slice()[fr as usize], x.fx.idx.as_slice()[fr as usize]) else if lp - 1 == prim_end then classify_raw(x, fl, ranges.r_lo.as_slice(), ranges.r_node.as_slice(), of_decl, it, base, prim, true) else (SRC_TOP, NONE);
+            let (s, v) = if fr != NONE then field_src(x, x.fx.decl.as_slice()[fr as usize], x.fx.idx.as_slice()[fr as usize]) else if lp - 1 == prim_end then classify_raw(x, fl, ranges.r_lo.as_slice(), ranges.r_node.as_slice(), of_decl, it, base, prim, true) else (SRC_TOP, NONE);
             // the callee is called, not copied
             if fr == NONE && lp - 1 == prim_end { fl.accept(); }
             let (s2, v2) = src_slot_for(fl, x, n, s, v);
@@ -1273,17 +1265,5 @@ fn postfix_flow(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, fl: &
                 fl.sa_n.push(0);
             }
         }
-    }
-}
-
-// The index of the field named by token tok in struct d, NONE.
-fn field_index(x: &In, fl: &Fl, d: u32, tok: u32) -> u32 {
-    let s = x.nm.tok_str.as_slice()[tok as usize];
-    let mut i: u32 = 0;
-    loop {
-        let f = fl.fields.get(search.pair(d, i));
-        if f == NONE { return NONE; }
-        if x.ds.name.as_slice()[f as usize] == s { return i; }
-        i = i + 1;
     }
 }

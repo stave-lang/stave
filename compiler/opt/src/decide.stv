@@ -8,7 +8,6 @@
 // prefix the budget cut allows; their sums give the caller's closed size and slots. The fns of
 // one level decide at once in runs (D5), their results stored in fn order.
 import facts;
-import runs;
 import ir.baudit;
 import ir.bfacts;
 import ir.bfacts_fold;
@@ -108,39 +107,40 @@ struct Kept {
 // `g` that roots a reload address gets an argument rooted plainly in `f` within `DEPTH - 1`
 // steps in all. On ok, appends to `cj` / `cs` the params of `f` such an argument is rooted at,
 // with the steps through them.
-fn audit_row(m: &model.Module, fx: &facts.Facts, kp: &Kept, bm: &bfacts_fold.BodyMap, f: usize, r: usize, g: usize, cj: &mut vec.Vec<u32>, cs: &mut vec.Vec<u8>) -> bool {
+fn audit_row(m: &model.Module, fx: &facts.Facts, kp: &Kept, bm: &mut Option<bfacts_fold.BodyMap>, f: usize, r: usize, g: usize, cj: &mut vec.Vec<u32>, cs: &mut vec.Vec<u8>) -> bool {
     if kp.kept.as_slice()[g] != KEPT_YES { return false; }
     let glo = kp.lo.as_slice()[g] as usize;
     let gn = kp.n.as_slice()[g] as usize;
     if gn == 0 { return true; }
-    let b = m.fn_blk_lo.as_slice()[f] as usize + fx.site_b.as_slice()[r] as usize;
-    let row = m.blk_ins_lo.as_slice()[b] as usize + fx.site_k.as_slice()[r] as usize;
-    let ol = m.ins_opnd_lo.as_slice()[row] as usize;
-    let on = m.ins_opnd_n.as_slice()[row] as usize;
-    for i in 0..gn {
-        let sg = kp.steps.as_slice()[glo + i];
-        if sg == baudit.NO_STEPS { continue; }
-        if i + 1 >= on { return false; }
-        let (ok, pj, sa) = baudit.arg_root(m, bm, bfacts_fold.opnd_at(m, ol + 1 + i));
-        if !ok || (sg as u32) + (sa as u32) > bfacts_fold.DEPTH - 1 { return false; }
-        if pj != facts.NONE {
-            cj.push(pj);
-            cs.push(sg + sa);
+    if bm.is_none() { *bm = Option.Some(bfacts_fold.body_map(m, f)); }
+    match &*bm {
+        Option.None => { return false; }
+        Option.Some(map) => {
+            let b = m.fn_blk_lo.as_slice()[f] as usize + fx.site_b.as_slice()[r] as usize;
+            let row = m.blk_ins_lo.as_slice()[b] as usize + fx.site_k.as_slice()[r] as usize;
+            let ol = m.ins_opnd_lo.as_slice()[row] as usize;
+            let on = m.ins_opnd_n.as_slice()[row] as usize;
+            for i in 0..gn {
+                let sg = kp.steps.as_slice()[glo + i];
+                if sg == baudit.NO_STEPS { continue; }
+                if i + 1 >= on { return false; }
+                let (ok, pj, sa) = baudit.arg_root(m, map, bfacts_fold.opnd_at(m, ol + 1 + i));
+                if !ok || (sg as u32) + (sa as u32) > bfacts_fold.DEPTH - 1 { return false; }
+                if pj != facts.NONE {
+                    cj.push(pj);
+                    cs.push(sg + sa);
+                }
+            }
+            return true;
         }
     }
-    return true;
 }
 
 pub fn decide(m: &model.Module, fx: &facts.Facts, lim: &Limits) -> Decision {
-    return decide_in(m, fx, lim, runs.count(m), baudit.MIN_PAR_FNS);
+    return decide_in(m, fx, lim, 0);
 }
 
-// The decision with the fns of each level split into about n runs that decide at once (D5); a
-// level of fewer than min_par fns is one run. A fn reads its own rows and what its callees, all
-// in lower levels, have in d and kp, so a level's runs only read d and kp. Their results go into
-// d and kp in fn order once the level is decided, as one thread deciding in that order stores
-// them.
-pub fn decide_in(m: &model.Module, fx: &facts.Facts, lim: &Limits, n: usize, min_par: usize) -> Decision {
+pub fn decide_in(m: &model.Module, fx: &facts.Facts, lim: &Limits, n: usize) -> Decision {
     let nf = m.fns();
     let mut d = Decision.{ closed: col.filled(nf, 0u64), slots: col.filled(nf, 0u64), verdict: col.filled(fx.site_f.len(), facts.V_INLINE) };
     let order = sort.sort_perm(fx.level.as_slice());
@@ -162,12 +162,15 @@ pub fn decide_in(m: &model.Module, fx: &facts.Facts, lim: &Limits, n: usize, min
         // a fn's work grows with its body: its weight, capped so the sums stay small
         let fs = &os[j0..j1];
         let mut w = vec.Vec::<u32>.with_capacity(fs.len());
+        let mut all: usize = 0;
         for x in 0..fs.len() {
             let s0 = fx.size0.as_slice()[fs[x] as usize];
-            w.push(if s0 > RUN_WEIGHT_MAX then RUN_WEIGHT_MAX as% u32 else s0 as% u32);
+            let one = if s0 > RUN_WEIGHT_MAX then RUN_WEIGHT_MAX else s0;
+            all = all + one as usize;
+            w.push(one as% u32);
         }
-        let k = if fs.len() < min_par then 1 else n;
-        let cuts = runs.cuts_by(w.as_slice(), k);
+        let k = if n > 0 then n else if all < MIN_PAR_WEIGHT then 1usize else model.run_count(all);
+        let cuts = model.cuts_by(w.as_slice(), k);
         let cs = cuts.as_slice();
         let mut rs = vec.Vec::<DecideRun>.with_capacity(cs.len() - 1);
         for r in 0..cs.len() - 1 {
@@ -184,6 +187,7 @@ pub fn decide_in(m: &model.Module, fx: &facts.Facts, lim: &Limits, n: usize, min
     return d;
 }
 
+const MIN_PAR_WEIGHT: usize = 2 * model.MIN_PAR_INS;
 const RUN_WEIGHT_MAX: u64 = 0x00ff_ffff;
 
 // The fns `fs[lo..hi]` of one level, and per fn in that order what its decision stores: the
@@ -253,8 +257,7 @@ impl DecideRun {
         let vb = self.verdict.len();
         let mut in_loop = vec.Vec::<bool>.new();
         let mut asked = false;
-        let mut bm = bfacts_fold.body_map(m, nf);
-        let mut have_bm = false;
+        let mut bm: Option<bfacts_fold.BodyMap> = Option.None;
         for r in lo..hi {
             let g = fx.site_g.as_slice()[r] as usize;
             let mut v = first(fx.callee.as_slice()[g], fx.caller.as_slice()[r]);
@@ -274,12 +277,8 @@ impl DecideRun {
                 } else if !lim.unbounded && d.slots.as_slice()[g] > lim.slot_callee {
                     v = facts.V_SLOTS;
                 } else {
-                    if !have_bm && !lim.unbounded {
-                        bm = bfacts_fold.body_map(m, f);
-                        have_bm = true;
-                    }
                     let at = self.cand_j.len() as% u32;
-                    if !lim.unbounded && !audit_row(m, fx, kp, &bm, f, r, g, &mut self.cand_j, &mut self.cand_s) {
+                    if !lim.unbounded && !audit_row(m, fx, kp, &mut bm, f, r, g, &mut self.cand_j, &mut self.cand_s) {
                         self.cand_j.truncate(at as usize);
                         self.cand_s.truncate(at as usize);
                         v = facts.V_AUDIT;

@@ -2,11 +2,9 @@
 // checks, two-phase `Activate` exclusion, `DeepDrop` overwrite ordering, `detached`
 // redefinition suppression, `returned` exit-drop conflict filtering, `stateless` dump mode,
 // E0510/E0512/E0513, `grown` closure propagation, and canonical `flow`/`borrow` formatting.
-import ast;
 import bkinds;
 import bkinds_ext;
 import captures;
-import decls;
 import dump;
 import dump_borrow;
 import dump_flow;
@@ -17,13 +15,11 @@ import mir_check;
 import mir_check_sub;
 import mir_ext;
 import mir_loans;
-import mir_set;
 import sigs;
 import stmts;
 import tc_facts;
 import tc_rows;
 import test_kit;
-import text;
 import typeck;
 import prims.col;
 import prims.search;
@@ -89,7 +85,7 @@ fn check_compiled(p: &Prog, b: usize, want_dump: bool, want_flow: bool) -> mir_c
 fn count_kind(f: &mir_check_sub.Findings, k: u8) -> usize {
     let mut c: usize = 0;
     for i in 0..f.len() {
-        if f.kind.as_slice()[i] == k { c = c + 1; }
+        if f.row[i].kind == k { c = c + 1; }
     }
     return c;
 }
@@ -189,14 +185,14 @@ test fn mir_check_shared_and_mut_conflicts() {
     let mut reads: usize = 0;
     let mut writes: usize = 0;
     for i in 0..out.findings.len() {
-        if out.findings.kind.as_slice()[i] == mir_check.FK_CONFLICT {
-            let acc = out.findings.aux.as_slice()[i] as% u8;
+        if out.findings.row[i].kind == mir_check.FK_CONFLICT {
+            let acc = out.findings.row[i].aux as% u8;
             if acc == mir_check.ACC_WRITE { writes = writes + 1; }
             if acc == mir_check.ACC_READ { reads = reads + 1; }
         }
     }
     debug.assert(writes == 1 && reads == 1, "expected 1 write conflict and 1 read conflict");
-    debug.assert(out.accesses.node.len() > 0, "expected borrow dump lines");
+    debug.assert(out.accesses.len() > 0, "expected borrow dump lines");
 }
 
 test fn mir_check_activate_excludes_reserved_and_active() {
@@ -222,8 +218,8 @@ test fn mir_check_activate_excludes_reserved_and_active() {
     let out = run_synth(&m, &ek, true);
     debug.assert(out.findings.len() == 0, "Activate must exclude both reserved and active loans");
     let mut act_ok = false;
-    for i in 0..out.accesses.node.len() {
-        if out.accesses.node.as_slice()[i] == 21 && out.accesses.verdict.as_slice()[i] == mir_check.VER_OK {
+    for i in 0..out.accesses.len() {
+        if out.accesses[i].node == 21 && out.accesses[i].verdict == mir_check.VER_OK {
             act_ok = true;
         }
     }
@@ -263,8 +259,8 @@ test fn mir_check_deref_overwrite_deep_drop_before_write() {
 
     let out = run_synth(&m, &ek, true);
     debug.assert(out.findings.len() == 2, "deref overwrite must check both DeepDrop and Write");
-    debug.assert(out.findings.aux.as_slice()[0] as% u8 == mir_check.ACC_DEEP_DROP, "DeepDrop must come before Write");
-    debug.assert(out.findings.aux.as_slice()[1] as% u8 == mir_check.ACC_WRITE, "Write must follow DeepDrop");
+    debug.assert(out.findings.row[0].aux as% u8 == mir_check.ACC_DEEP_DROP, "DeepDrop must come before Write");
+    debug.assert(out.findings.row[1].aux as% u8 == mir_check.ACC_WRITE, "Write must follow DeepDrop");
 }
 
 test fn mir_check_detached_redefinition_suppression() {
@@ -337,9 +333,9 @@ test fn mir_check_stateless_want_dump() {
     let p = compile("fn main() -> i32 {\n    let a: i32 = 1;\n    let b: i32 = a + 2;\n    return b;\n}\n");
     let b = body_of(&p, "main");
     let out0 = check_compiled(&p, b, false, true);
-    debug.assert(out0.accesses.node.len() == 0, "want_dump=false skips accesses");
+    debug.assert(out0.accesses.len() == 0, "want_dump=false skips accesses");
     let out1 = check_compiled(&p, b, true, true);
-    debug.assert(out1.accesses.node.len() > 0, "want_dump=true on stateless body must still dump accesses");
+    debug.assert(out1.accesses.len() > 0, "want_dump=true on stateless body must still dump accesses");
 }
 
 test fn mir_check_e0510_e0512_e0513_and_grown() {
@@ -415,7 +411,7 @@ test fn mir_check_drop_pat_with_moved_sibling() {
     }
     debug.assert(part_drops == 1, "expected sibling ignored field drop to be emitted");
     let out = check_compiled(&p, b, true, true);
-    debug.assert(out.accesses.node.len() > 0, "expected borrow accesses on destructuring body");
+    debug.assert(out.accesses.len() > 0, "expected borrow accesses on destructuring body");
 }
 
 test fn mir_check_coerced_multi_arm_fn_values() {
@@ -455,9 +451,9 @@ test fn mir_check_fstring_hole_byte_spans() {
     let mut saw_first = false;
     let mut saw_second = false;
     for i in 0..out_cf.findings.len() {
-        if out_cf.findings.kind.as_slice()[i] != mir_check.FK_CONFLICT { continue; }
-        let off = out_cf.findings.off.as_slice()[i];
-        let len = out_cf.findings.len.as_slice()[i];
+        if out_cf.findings.row[i].kind != mir_check.FK_CONFLICT { continue; }
+        let off = out_cf.findings.row[i].off;
+        let len = out_cf.findings.row[i].len;
         if off == f_off && len == 5 { saw_first = true; }
         if off == s_off && len == 6 { saw_second = true; }
     }
@@ -471,9 +467,9 @@ test fn mir_check_fstring_hole_byte_spans() {
     let mut saw_alpha = false;
     let mut saw_beta = false;
     for i in 0..out_mv.findings.len() {
-        if out_mv.findings.kind.as_slice()[i] != mir_check.FK_MOVED { continue; }
-        let off = out_mv.findings.off.as_slice()[i];
-        let len = out_mv.findings.len.as_slice()[i];
+        if out_mv.findings.row[i].kind != mir_check.FK_MOVED { continue; }
+        let off = out_mv.findings.row[i].off;
+        let len = out_mv.findings.row[i].len;
         if off == a_off && len == 5 { saw_alpha = true; }
         if off == b_off && len == 4 { saw_beta = true; }
     }
@@ -495,7 +491,7 @@ test fn mir_check_uninit_let_and_immut_reassign() {
     let cu = check_compiled(&p, body_of(&p, "uninit_uses"), false, false);
     let mut uninit_hits: usize = 0;
     for i in 0..cu.findings.len() {
-        if cu.findings.kind.as_slice()[i] == mir_check.FK_MOVED && cu.findings.blk.as_slice()[i] == NONE {
+        if cu.findings.row[i].kind == mir_check.FK_MOVED && cu.findings.row[i].blk == NONE {
             uninit_hits = uninit_hits + 1;
         }
     }
@@ -511,14 +507,14 @@ test fn mir_check_findings_clear_and_many_loans() {
     f.push_conflict(4, 5, 6, 0, 0, 0, 0, 0, 0, mir_check.ACC_WRITE, &[1u32, 2u32]);
     debug.assert(f.len() == 2, "two findings recorded");
     f.clear();
-    debug.assert(f.len() == 0 && f.conflict_loans.len() == 0 && f.clause_adds.len() == 0, "Findings.clear resets all columns");
+    debug.assert(f.len() == 0 && f.loans.len() == 0 && f.adds.len() == 0, "Findings.clear resets all columns");
     f.push_immutable(7, 8, 9, 0, 0, 0, 0, 0, mir_ext.FIX_BINDING, mir_check_sub.IM_ASSIGN);
-    debug.assert(f.len() == 1 && f.sa.as_slice()[0] == 7, "reusable after clear");
+    debug.assert(f.len() == 1 && f.row[0].sa == 7, "reusable after clear");
 
     // 20 simultaneous shared borrows of `x` held across a write to `x` exercise >16 loan sort/dedup.
     let src = "fn many() -> u32 {\n    let mut x: u32 = 1;\n    let r0 = &x; let r1 = &x; let r2 = &x; let r3 = &x;\n    let r4 = &x; let r5 = &x; let r6 = &x; let r7 = &x;\n    let r8 = &x; let r9 = &x; let r10 = &x; let r11 = &x;\n    let r12 = &x; let r13 = &x; let r14 = &x; let r15 = &x;\n    let r16 = &x; let r17 = &x; let r18 = &x; let r19 = &x;\n    x = 2;\n    return *r0 + *r1 + *r2 + *r3 + *r4 + *r5 + *r6 + *r7 + *r8 + *r9 + *r10 + *r11 + *r12 + *r13 + *r14 + *r15 + *r16 + *r17 + *r18 + *r19;\n}\n";
     let (p, _) = compile_tc_with(src, CORE, "");
     let cm = check_compiled(&p, body_of(&p, "many"), false, false);
     debug.assert(count_kind(&cm.findings, mir_check.FK_CONFLICT) == 1, "expected 1 conflict spanning >16 loans");
-    debug.assert(cm.findings.loan_hi.as_slice()[0] - cm.findings.loan_lo.as_slice()[0] == 20, "all 20 unique loans recorded sorted");
+    debug.assert(cm.findings.row[0].loan_hi - cm.findings.row[0].loan_lo == 20, "all 20 unique loans recorded sorted");
 }

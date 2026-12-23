@@ -1,0 +1,113 @@
+import scan;
+import ir.bytes;
+import ir.model;
+import ir.read;
+import std.debug;
+import std.mem;
+import std.vec;
+
+fn loaded(lines: &[&str]) -> read.Loaded {
+    let mut o = vec.Vec::<u8>.new();
+    for i in 0..lines.len() {
+        bytes.push_str(&mut o, lines[i]);
+        o.push(10);
+    }
+    let ld = read.read(o.as_slice());
+    debug.assert(ld.ok(), "the text reads");
+    return ld;
+}
+
+fn module() -> read.Loaded {
+    return loaded(&[
+        "stave.ir 4 \"x86_64-linux-v2\" debug checked",
+        "type t0 int u size",
+        "type t1 tuple",
+        "type t2 fntype -> t1",
+        "type t3 float 64",
+        "fn @0 a.calls() {",
+        "b0():",
+        "  call () @1",
+        "  call () @7",
+        "  br b1(@2)",
+        "b1(%0: t2):",
+        "  call.ind () %0",
+        "  call () @8",
+        "  ret",
+        "}",
+        "fn @1 a.leaf() {",
+        "b0():",
+        "  ret",
+        "}",
+        "fn @2 a.block() {",
+        "b0():",
+        "  %0 = intrinsic.thread_block t0",
+        "  ret",
+        "}",
+        "fn @3 a.opens(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = intrinsic.dl_open t0 %0 %0",
+        "  ret %1",
+        "}",
+        "fn @4 a.opens_later(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  br b1()",
+        "b1():",
+        "  %1 = intrinsic.dl_open t0 %0 %0",
+        "  ret %1",
+        "}",
+        "fn @5 a.fma(t3) -> t3 {",
+        "b0(%0: t3):",
+        "  %1 = fma t3 %0 %0 %0",
+        "  ret %1",
+        "}",
+        "fn @6 a.copies() -> t2 {",
+        "b0():",
+        "  %0 = intrinsic.cpu_init t0",
+        "  ret @7",
+        "}",
+        "fn @7 a.ext() symbol \"ext\"",
+        "fn @8 a.gone()",
+        "fn @9 runtime.cpu.init() known {",
+        "b0():",
+        "  ret",
+        "}",
+    ]);
+}
+
+test fn a_scan_does_not_depend_on_its_cuts() {
+    let ld = module();
+    let m = &ld.m;
+    let one = scan.over(m, &[0usize, m.fns()]);
+    let cuts = [0usize, 1, 1, 4, 5, 9, m.fns()];
+    let many = scan.over(m, &cuts);
+    let whole = scan.of(m);
+    let bits = [scan.H_IND, scan.H_UNTYPED, scan.H_FOREIGN, scan.H_CONTEXT, scan.H_FMA, scan.H_COMPRESS, scan.H_DL_OPEN];
+    for f in 0..m.fns() {
+        for b in 0..bits.len() {
+            debug.assert(one.is(f, bits[b]) == many.is(f, bits[b]) && one.is(f, bits[b]) == whole.is(f, bits[b]), "the same marks");
+        }
+        debug.assert(one.bodiless[f] == many.bodiless[f] && one.made[f] == many.made[f], "the same fns");
+        debug.assert(one.direct.row(f).eq(many.direct.row(f)) && one.vtys.row(f).eq(many.vtys.row(f)), "the same calls");
+    }
+}
+
+test fn what_each_body_holds() {
+    let ld = module();
+    let m = &ld.m;
+    let s = scan.of(m);
+    debug.assert(s.is(0, scan.H_IND) && s.is(0, scan.H_FOREIGN) && !s.is(0, scan.H_UNTYPED), "calls");
+    debug.assert(s.direct.row(0).eq(&[1u32, 7, 8]) && s.vtys.row(0).eq(&[2u32]), "the callees in order");
+    debug.assert(s.bodiless[0] == 7 && s.bodiless[6] == 7 && s.bodiless[1] == model.NONE && s.bodiless[8] == model.NONE, "the first one without a body");
+    debug.assert(s.made[2] && s.made[7] && !s.made[1] && !s.made[8], "values");
+    debug.assert(s.is(2, scan.H_CONTEXT) && s.is(5, scan.H_FMA) && !s.any(scan.H_COMPRESS), "ops");
+    debug.assert(s.direct.row(6).eq(&[9u32]), "the known callee of an intrinsic");
+    debug.assert(s.is(3, scan.H_DL_OPEN) && s.is(4, scan.H_DL_OPEN) && s.opens_library(m), "a library is opened");
+}
+
+test fn an_unreachable_block_opens_no_library() {
+    let mut ld = loaded(&["stave.ir 4 \"x86_64-linux-v2\" debug checked", "type t0 int u size", "fn @0 a.never(t0) -> t0 {", "b0(%0: t0):", "  br b1()", "b1():", "  %1 = intrinsic.dl_open t0 %0 %0", "  ret %1", "}"]);
+    debug.assert(scan.of(&ld.m).opens_library(&ld.m), "a reachable one");
+    ld.m.blk_tgt_n[0] = 0;
+    let s = scan.of(&ld.m);
+    debug.assert(s.is(0, scan.H_DL_OPEN) && !s.opens_library(&ld.m), "only reachable blocks count");
+}

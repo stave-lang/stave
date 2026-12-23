@@ -1478,8 +1478,8 @@ impl lw.Lower {
 
     fn lt_lower_root(&mut self, x: &lw.In, start_op: u8, start_row: usize) -> u32 {
         if self.it == NONE { return NONE; }
-        self.lt_sync_ev(x);
-        let lay0 = self.s_core.ev.lay.len();
+        let stale = !self.lt_ev_current(x);
+        let lay_now = self.s_core.ev.lay.len();
         let sc = if self.decl != NONE then sigs.scope_of(&x.sg.cx, x.ds, self.decl, self.raw_self_ty) else consteval.no_scope();
         let mut pending = vec.Vec::<u32>.new();
         loop {
@@ -1518,6 +1518,7 @@ impl lw.Lower {
                 self.s_core.ev.lay.aln.as_mut_slice()[r] = al;
             }
             let mut added = false;
+            let lay0 = if stale then self.s_core.ev_lay_n else lay_now;
             for r in lay0..self.s_core.ev.lay.len() {
                 if self.s_core.ev.lay.st.as_slice()[r] == consteval.CV_LAYOUT {
                     let mut has = false;
@@ -1535,7 +1536,8 @@ impl lw.Lower {
             let raw = self.lt_run_stack(x, sc, start_op, start_row);
             if self.s_core.lt_lay_wait {
                 let mut more = false;
-                for r in lay0..self.s_core.ev.lay.len() {
+                let lay1 = if stale then self.s_core.ev_lay_n else lay_now;
+                for r in lay1..self.s_core.ev.lay.len() {
                     if self.s_core.ev.lay.st.as_slice()[r] == consteval.CV_LAYOUT {
                         pending.push(r as% u32);
                         more = true;
@@ -1547,7 +1549,7 @@ impl lw.Lower {
             let vk = self.s_core.ev.consts.v_kind.len();
             let kd = self.s_core.ev.consts.v_kids.len();
             let sr = self.s_core.ev.consts.v_str.len();
-            self.lt_restore_ev(lay0, vk, kd, sr);
+            if self.lt_ev_current(x) { self.lt_restore_ev(if stale then self.s_core.ev_lay_n else lay_now, vk, kd, sr); }
             if !self.going() || raw == NONE || raw == ERR { return NONE; }
             return self.sub(x, raw);
         }
@@ -2155,10 +2157,20 @@ impl lw.Lower {
         return false;
     }
 
+    fn lt_ev_current(&self, x: &lw.In) -> bool {
+        let src = &x.sg.cx;
+        let ev = &self.s_core.ev;
+        return self.s_core.ev_ready && ev.parent.len() == src.parent.len() && ev.ty.len() == src.ty.len() && ev.uses.key.len() == src.uses.key.len() && ev.consts.v_kind.len() == src.consts.v_kind.len();
+    }
+
     pub fn lt_sync_ev(&mut self, x: &lw.In) {
+        if self.lt_ev_current(x) { return; }
+        if self.s_core.ev_shared {
+            self.unsupported(lw.U_CONST_VALUE, "const");
+            return;
+        }
         let src = &x.sg.cx;
         let ev = &mut self.s_core.ev;
-        if self.s_core.ev_ready && ev.parent.len() == src.parent.len() && ev.ty.len() == src.ty.len() && ev.uses.key.len() == src.uses.key.len() && ev.consts.v_kind.len() == src.consts.v_kind.len() { return; }
         self.s_core.ev_ready = true;
         ev.uses.key.clear();
         ev.uses.key.extend_from_slice(src.uses.key.as_slice());
@@ -2258,6 +2270,7 @@ impl lw.Lower {
         ev.ctor_ptys.clear();
         ev.ctor_ptys.extend_from_slice(src.ctor_ptys.as_slice());
         consteval.sync_embeds(&mut ev.emb, &src.emb);
+        self.s_core.ev_lay_n = ev.lay.len();
     }
 
     pub fn lt_restore_ev(&mut self, lay0: usize, vk0: usize, kids0: usize, str0: usize) {
@@ -2308,6 +2321,8 @@ impl lw.Lower {
 
     fn lt_eval_const(&mut self, x: &lw.In, sc: consteval.Scope, cur: usize, cty: u32) -> (u32, u32, u32) {
         if self.it == NONE { return (types.GA_ERROR, 0, 0); }
+        self.lt_sync_ev(x);
+        if !self.going() { return (types.GA_ERROR, 0, 0); }
         let vk0 = self.s_core.ev.consts.v_kind.len();
         let kids0 = self.s_core.ev.consts.v_kids.len();
         let str0 = self.s_core.ev.consts.v_str.len();

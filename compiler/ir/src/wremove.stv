@@ -7,65 +7,14 @@ import prims.col;
 import prims.ragged;
 import std.idx;
 import std.mem;
+import std.slice;
 import std.vec;
 import witness;
 
 const NONE: u32 = idx.NONE;
 
-fn less_at(a: &[u32], b: &[u32], has_b: bool, i: usize, j: usize) -> bool {
-    if a[i] != a[j] { return a[i] < a[j]; }
-    return has_b && b[i] < b[j];
-}
-
-fn swap_at(a: &mut [u32], b: &mut [u32], has_b: bool, i: usize, j: usize) {
-    let ta = a[i];
-    a[i] = a[j];
-    a[j] = ta;
-    if has_b {
-        let tb = b[i];
-        b[i] = b[j];
-        b[j] = tb;
-    }
-}
-
-fn sift_down(a: &mut [u32], b: &mut [u32], has_b: bool, start: usize, end: usize) {
-    let mut root = start;
-    loop {
-        let left = root * 2 + 1;
-        if left >= end { break; }
-        let mut big = root;
-        if less_at(a, b, has_b, big, left) { big = left; }
-        let right = left + 1;
-        if right < end && less_at(a, b, has_b, big, right) { big = right; }
-        if big == root { break; }
-        swap_at(a, b, has_b, root, big);
-        root = big;
-    }
-}
-
-fn sort_u32_with(a: &mut [u32], b: &mut [u32], has_b: bool) {
-    let n = a.len();
-    if n < 2 { return; }
-    let mut i = n / 2;
-    while i > 0 {
-        i = i - 1;
-        sift_down(a, b, has_b, i, n);
-    }
-    let mut end = n;
-    while end > 1 {
-        end = end - 1;
-        swap_at(a, b, has_b, 0, end);
-        sift_down(a, b, has_b, 0, end);
-    }
-}
-
 fn sort_u32(xs: &mut [u32]) {
-    let mut empty = [0u32; 0];
-    sort_u32_with(xs, &mut empty, false);
-}
-
-fn sort_pairs(a: &mut [u32], b: &mut [u32]) {
-    sort_u32_with(a, b, true);
+    slice.sort_by(xs, fn(a: &u32, b: &u32) -> bool { return *a < *b; });
 }
 
 pub fn contains_u32(xs: &[u32], v: u32) -> bool {
@@ -141,18 +90,12 @@ fn mark_target(targeted: &mut [bool], tgt: u32) {
 }
 
 fn remove_body(m: &model.Module, src_f: usize, dead: &[u32], jumps: &[u32], moved: &mut [u32], o: &mut model.Module) {
-    let blk0 = o.blk_tkind.len();
-    let val0 = o.val_ty.len();
-    let c0 = o.const_kind.len();
-    o.fn_blk_lo.push(blk0 as% u32);
-    o.fn_val_lo.push(val0 as% u32);
-    o.fn_const_lo.push(c0 as% u32);
+    let at = o.mark();
     if !m.has_body(src_f) {
-        o.fn_blk_n.push(0);
-        o.fn_val_n.push(0);
-        o.fn_const_n.push(0);
+        o.end_fn(&at);
         return;
     }
+    if dead.len() == 0 && jumps.len() == 0 && o.add_body(m, src_f) { return; }
 
     let vlo = m.fn_val_lo.as_slice()[src_f] as usize;
     let nv = m.fn_val_n.as_slice()[src_f] as usize;
@@ -291,9 +234,7 @@ fn remove_body(m: &model.Module, src_f: usize, dead: &[u32], jumps: &[u32], move
         o.blk_tgt_lo.push(tglo);
         o.blk_tgt_n.push(o.tgt_blk.len() as% u32 - tglo);
     }
-    o.fn_blk_n.push((o.blk_tkind.len() - blk0) as% u32);
-    o.fn_val_n.push((o.val_ty.len() - val0) as% u32);
-    o.fn_const_n.push((o.const_kind.len() - c0) as% u32);
+    o.end_fn(&at);
 }
 
 fn push_checked_claims(m: &mut model.Module, c: &witness.Checked, ckind: &mut vec.Vec<u8>, ca: &mut vec.Vec<u8>, cai: &mut vec.Vec<u32>, cb: &mut vec.Vec<u8>, cbi: &mut vec.Vec<u32>, cw: &mut vec.Vec<u32>) {
@@ -329,14 +270,66 @@ fn copy_existing_claims(m: &model.Module, f: usize, ckind: &mut vec.Vec<u8>, ca:
 }
 
 pub fn remove(m: &mut model.Module, checked: &[witness.Checked]) -> witness.Removal {
-    return remove_in(m, checked, false);
+    let n = m.run_count();
+    return remove_in(m, checked, false, n);
 }
 
 pub fn remove_whole(m: &mut model.Module, checked: &[witness.Checked]) -> witness.Removal {
-    return remove_in(m, checked, true);
+    let n = m.run_count();
+    return remove_in(m, checked, true, n);
 }
 
-fn remove_in(m: &mut model.Module, checked: &[witness.Checked], whole: bool) -> witness.Removal {
+view struct Remover {
+    m: &model.Module,
+    checked: &[witness.Checked],
+    chk_of: &[u32],
+    target: &[u32],
+    clones: &[u32],
+    n: usize,
+}
+
+impl model.BodyPass<(model.Module, ragged.Ragged<u32>)> for Remover {
+    fn run(&self, lo: usize, hi: usize) -> (model.Module, ragged.Ragged<u32>) {
+        let mut o = model.Module.new();
+        let mut quiets = ragged.Ragged::<u32>.new();
+        let mut dead = vec.Vec::<u32>.new();
+        let mut quiet = vec.Vec::<u32>.new();
+        let mut insts = vec.Vec::<u32>.new();
+        let none = vec.Vec::<u32>.new();
+        for f in lo..hi {
+            let clone = f >= self.n;
+            let g = if clone then self.clones[f - self.n] as usize else f;
+            dead.clear();
+            quiet.clear();
+            if self.chk_of[g] == NONE {
+                remove_body(self.m, g, dead.as_slice(), none.as_slice(), quiet.as_mut_slice(), &mut o);
+                continue;
+            }
+            let c = &self.checked[self.chk_of[g] as usize];
+            dead.extend_from_slice(c.insts.as_slice());
+            let unchecked = clone || self.target[g] == (g as% u32);
+            if unchecked { dead.extend_from_slice(c.entry.as_slice()); }
+            if !clone && c.entry.len() > 0 {
+                quiet.extend_from_slice(c.safe.as_slice());
+                if !unchecked {
+                    insts.clear();
+                    insts.extend_from_slice(c.insts.as_slice());
+                    sort_u32(insts.as_mut_slice());
+                    for j in 0..c.entry.len() {
+                        let q = c.entry.as_slice()[j];
+                        if !sorted_contains(insts.as_slice(), q) { quiet.push(q); }
+                    }
+                }
+                sort_u32(quiet.as_mut_slice());
+            }
+            remove_body(self.m, g, dead.as_slice(), c.jumps.as_slice(), quiet.as_mut_slice(), &mut o);
+            if !clone && c.entry.len() > 0 { quiets.push_row(quiet.as_slice()); }
+        }
+        return (o, quiets);
+    }
+}
+
+pub fn remove_in(m: &mut model.Module, checked: &[witness.Checked], whole: bool, runs: usize) -> witness.Removal {
     let n = m.fns();
     let mut out = witness.Removal.{
         refused: NONE,
@@ -435,7 +428,15 @@ fn remove_in(m: &mut model.Module, checked: &[witness.Checked], whole: bool) -> 
             ti = t_end;
         }
     }
-    sort_pairs(out.proved_caller.as_mut_slice(), out.proved_callee.as_mut_slice());
+    let mut pairs = vec.Vec::<u64>.with_capacity(out.proved_caller.len());
+    for j in 0..out.proved_caller.len() {
+        pairs.push(((out.proved_caller.as_slice()[j] as u64) << 32) | (out.proved_callee.as_slice()[j] as u64));
+    }
+    slice.sort_by(pairs.as_mut_slice(), fn(a: &u64, b: &u64) -> bool { return *a < *b; });
+    for j in 0..pairs.len() {
+        out.proved_caller.as_mut_slice()[j] = (pairs.as_slice()[j] >> 32) as% u32;
+        out.proved_callee.as_mut_slice()[j] = pairs.as_slice()[j] as% u32;
+    }
 
     let mut target = col.filled(n, NONE);
     let mut clones = vec.Vec::<u32>.new();
@@ -515,55 +516,29 @@ fn remove_in(m: &mut model.Module, checked: &[witness.Checked], whole: bool) -> 
         }
     }
 
-    let mut o = model.Module.new();
-    let mut dead = vec.Vec::<u32>.new();
-    let mut quiet = vec.Vec::<u32>.new();
-    let mut insts_sorted = vec.Vec::<u32>.new();
-    let empty_u32 = vec.Vec::<u32>.new();
-    let mut empty_mut = vec.Vec::<u32>.new();
     for f in 0..n {
         let ck = chk_of.as_slice()[f];
-        if ck == NONE {
-            remove_body(&*m, f, empty_u32.as_slice(), empty_u32.as_slice(), empty_mut.as_mut_slice(), &mut o);
-            continue;
-        }
+        if ck == NONE { continue; }
         let c = &checked[ck as usize];
         let itself = target.as_slice()[f] == (f as% u32);
-        if c.entry.len() == 0 {
-            remove_body(&*m, f, c.insts.as_slice(), c.jumps.as_slice(), empty_mut.as_mut_slice(), &mut o);
-            if c.insts.len() > 0 || c.jumps.len() > 0 { out.edited.as_mut_slice()[f] = true; }
-            continue;
-        }
-        dead.clear();
-        dead.extend_from_slice(c.insts.as_slice());
-        quiet.clear();
-        quiet.extend_from_slice(c.safe.as_slice());
-        if itself {
-            dead.extend_from_slice(c.entry.as_slice());
-        } else {
-            insts_sorted.clear();
-            insts_sorted.extend_from_slice(c.insts.as_slice());
-            sort_u32(insts_sorted.as_mut_slice());
-            for j in 0..c.entry.len() {
-                let q = c.entry.as_slice()[j];
-                if !sorted_contains(insts_sorted.as_slice(), q) { quiet.push(q); }
-            }
-        }
-        sort_u32(quiet.as_mut_slice());
-        remove_body(&*m, f, dead.as_slice(), c.jumps.as_slice(), quiet.as_mut_slice(), &mut o);
-        if dead.len() > 0 || c.jumps.len() > 0 { out.edited.as_mut_slice()[f] = true; }
-        out.entry_fn.push(f as% u32);
-        out.entry_quiet.push_row(quiet.as_slice());
+        if c.insts.len() > 0 || c.jumps.len() > 0 || (itself && c.entry.len() > 0) { out.edited.as_mut_slice()[f] = true; }
+        if c.entry.len() > 0 { out.entry_fn.push(f as% u32); }
     }
+    let mut sizes = m.body_sizes();
     for ci in 0..clones.len() {
-        let g = clones.as_slice()[ci] as usize;
-        let c = &checked[with_entry.as_slice()[g] as usize];
-        dead.clear();
-        dead.extend_from_slice(c.insts.as_slice());
-        dead.extend_from_slice(c.entry.as_slice());
-        remove_body(&*m, g, dead.as_slice(), c.jumps.as_slice(), empty_mut.as_mut_slice(), &mut o);
+        sizes.push(sizes.as_slice()[clones.as_slice()[ci] as usize]);
     }
-    m.take_bodies(&mut o);
+    let cuts = model.cuts_by(sizes.as_slice(), runs);
+    let mut outs = model.in_runs::<(model.Module, ragged.Ragged<u32>), Remover>(&Remover.{ m: &*m, checked: checked, chk_of: chk_of.as_slice(), target: target.as_slice(), clones: clones.as_slice(), n: n }, cuts.as_slice());
+    let mut parts = vec.Vec::<model.Module>.with_capacity(outs.len());
+    for x in &mut outs {
+        parts.push(mem.replace(&mut x.0, model.Module.new()));
+        let quiets = &x.1;
+        for r in 0..quiets.rows() {
+            out.entry_quiet.push_row(quiets.row(r));
+        }
+    }
+    m.put_bodies(parts);
 
     let old_claim_fns = m.fn_claim_n.len();
     let new_nf = n + clones.len();

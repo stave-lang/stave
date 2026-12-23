@@ -75,13 +75,20 @@ impl PartBuf {
     }
 }
 
-fn push_guard_if(pb: &mut PartBuf, tab: &types.Table, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, sc: &[u32], t: u32, txt: &mut vec.Vec<u8>) {
-    let xs = tab.x(t);
-    if xs.len() >= 6 && (xs[3] == types.GA_VALUE || xs[3] == types.GA_PARAM) {
-        let iv = xs[3] == types.GA_VALUE;
-        txt.clear();
-        diag_sigs.display(txt, sg, ds, nm, sc, t);
-        pb.push(if iv then LP_GUARD_VAL else LP_GUARD_PARAM, if iv then ((xs[4] as u64) << 32) | (xs[5] as u64) else xs[4] as u64, t, txt.as_slice());
+fn push_guard(pb: &mut PartBuf, xs: &[u32], t: u32, txt: &[u8]) {
+    let iv = xs[3] == types.GA_VALUE;
+    pb.push(if iv then LP_GUARD_VAL else LP_GUARD_PARAM, if iv then ((xs[4] as u64) << 32) | (xs[5] as u64) else xs[4] as u64, t, txt);
+}
+
+fn is_ranked(xs: &[u32]) -> bool {
+    return xs.len() >= 6 && (xs[3] == types.GA_VALUE || xs[3] == types.GA_PARAM);
+}
+
+fn push_fields(work: &mut vec.Vec<u32>, tab: &types.Table, fs: &[u32]) {
+    for j in 0..fs.len() {
+        let f = fs[j];
+        if f != NONE && f != types.ERR && (f as usize) < tab.len() && tab.tag_of(f) == types.TK_PTR { work.push(tab.b_of(f)); }
+        work.push(f);
     }
 }
 
@@ -114,21 +121,10 @@ pub fn lock_parts_concrete(tab: &mut types.Table, tq: &mut tc_traits.Tq, guard: 
         if tag == types.TK_ADT {
             let def = tab.a_of(t);
             if def == guard {
-                let xs = tab.x(t);
-                if xs.len() >= 6 && (xs[3] == types.GA_VALUE || xs[3] == types.GA_PARAM) {
-                    let iv = xs[3] == types.GA_VALUE;
-                    pb.push(if iv then LP_GUARD_VAL else LP_GUARD_PARAM, if iv then ((xs[4] as u64) << 32) | (xs[5] as u64) else xs[4] as u64, t, &EMPTY_U8);
-                }
-                continue;
-            }
-            if tq.sh.kind_of(def) != layout.SK_NONE {
+                if is_ranked(tab.x(t)) { push_guard(pb, tab.x(t), t, &EMPTY_U8); }
+            } else if tq.sh.kind_of(def) != layout.SK_NONE {
                 tq.pa.make(tab, &tq.sh, t);
-                let fs = tq.pa.fields(t);
-                for j in 0..fs.len() {
-                    let f = fs[j];
-                    if f != NONE && f != types.ERR && (f as usize) < tab.len() && tab.tag_of(f) == types.TK_PTR { work.push(tab.b_of(f)); }
-                    work.push(f);
-                }
+                push_fields(&mut work, tab, tq.pa.fields(t));
             }
         } else if tag == types.TK_TUPLE {
             work.extend_from_slice(tab.x(t));
@@ -167,14 +163,13 @@ pub fn lock_parts_ro(ek: &bkinds_ext.ExtKinds, tq: &tc_traits.Tq, sg: &sigs.Sigs
         if tag == types.TK_ADT {
             let def = tab.a_of(t);
             if def == guard {
-                push_guard_if(pb, tab, sg, ds, nm, sc, t, &mut txt);
-            } else if tq.sh.kind_of(def) != layout.SK_NONE && tq.pa.made(t) {
-                let fs = tq.pa.fields(t);
-                for j in 0..fs.len() {
-                    let f = fs[j];
-                    if f != NONE && f != types.ERR && (f as usize) < tab.len() && tab.tag_of(f) == types.TK_PTR { work.push(tab.b_of(f)); }
-                    work.push(f);
+                if is_ranked(tab.x(t)) {
+                    txt.clear();
+                    diag_sigs.display(&mut txt, sg, ds, nm, sc, t);
+                    push_guard(pb, tab.x(t), t, txt.as_slice());
                 }
+            } else if tq.sh.kind_of(def) != layout.SK_NONE && tq.pa.made(t) {
+                push_fields(&mut work, tab, tq.pa.fields(t));
             }
         } else if tag == types.TK_TUPLE {
             work.extend_from_slice(tab.x(t));
@@ -241,14 +236,9 @@ fn stmt_node_span(se: &ScanEnv, base: usize, b: usize, s: usize) -> (u32, u32, u
 }
 
 pub fn call_span(se: &ScanEnv, base: usize, b: usize, s: usize) -> (u32, u32, u32) {
-    let sa = se.m.stm.sa.as_slice()[s];
-    if sa != NONE {
-        let sb = se.m.stm.sb.as_slice()[s];
-        return diag_tc.tok_range(se.lx, se.set, se.t, sa, if sb == NONE then sa else sb);
-    }
     let nd = se.m.stm.node.as_slice()[s];
     let tok = se.m.stm.x.as_slice()[s];
-    if nd != NONE && se.tree.kind.as_slice()[nd as usize] == node_kinds.KIND_POSTFIX && tok != NONE {
+    if se.m.stm.sa.as_slice()[s] == NONE && nd != NONE && se.tree.kind.as_slice()[nd as usize] == node_kinds.KIND_POSTFIX && tok != NONE {
         let mut lp = NONE;
         if se.t.kind.as_slice()[tok as usize] == terminals.T_L_PAREN {
             lp = tok;
@@ -383,6 +373,12 @@ fn return_stmt_ancestor(se: &ScanEnv, base: usize, nd: u32, bnode: u32) -> (u32,
     return (NONE, 0, 0);
 }
 
+fn first_opnd_span(se: &ScanEnv, b: usize, s: usize) -> (u32, u32, u32) {
+    let oi = se.m.lo(b, mir.P_OPND) + se.m.stm.opd_lo.as_slice()[s] as usize;
+    if se.m.stm.opd_n.as_slice()[s] == 0 || se.m.o_sa.as_slice()[oi] == NONE { return (NONE, 0, 0); }
+    return diag_tc.tok_range(se.lx, se.set, se.t, se.m.o_sa.as_slice()[oi], se.m.o_sb.as_slice()[oi]);
+}
+
 pub fn join_span(se: &ScanEnv, base: usize, b: usize, blk: usize, si: usize, s: usize, bnode: u32) -> (u32, u32, u32) {
     let nd = se.m.stm.node.as_slice()[s];
     if nd != NONE {
@@ -390,11 +386,7 @@ pub fn join_span(se: &ScanEnv, base: usize, b: usize, blk: usize, si: usize, s: 
         if sb != NONE { return close_span_of_block(se, sb); }
         return node_span(se, nd);
     }
-    let sa = se.m.stm.sa.as_slice()[s];
-    if sa != NONE {
-        let sb = se.m.stm.sb.as_slice()[s];
-        return diag_tc.tok_range(se.lx, se.set, se.t, sa, if sb == NONE then sa else sb);
-    }
+    if se.m.stm.sa.as_slice()[s] != NONE { return stmt_node_span(se, base, b, s); }
     let blk_row = se.m.lo(b, mir.P_BLOCK) + blk;
     let s0 = se.m.lo(b, mir.P_STMT) + se.m.b_stm.as_slice()[blk_row] as usize;
     let nstm = se.m.b_nstm.as_slice()[blk_row] as usize;
@@ -415,20 +407,13 @@ pub fn join_span(se: &ScanEnv, base: usize, b: usize, blk: usize, si: usize, s: 
                 let sp = return_stmt_ancestor(se, base, rn, bnode);
                 if sp.0 != NONE { return sp; }
             }
-            if se.m.stm.opd_n.as_slice()[sj] > 0 {
-                let oi = se.m.lo(b, mir.P_OPND) + se.m.stm.opd_lo.as_slice()[sj] as usize;
-                let osa = se.m.o_sa.as_slice()[oi];
-                if osa != NONE { return diag_tc.tok_range(se.lx, se.set, se.t, osa, se.m.o_sb.as_slice()[oi]); }
-            }
-            return body_end_span(se, base, bnode);
+            let osp = first_opnd_span(se, b, sj);
+            return if osp.0 != NONE then osp else body_end_span(se, base, bnode);
         } else if sk == mir.K_ASSIGN {
             let dl = se.m.stm.local.as_slice()[sj];
             if se.m.l_role.as_slice()[lbase + dl as usize] == mir.R_RESULT {
-                if se.m.stm.opd_n.as_slice()[sj] > 0 {
-                    let oi = se.m.lo(b, mir.P_OPND) + se.m.stm.opd_lo.as_slice()[sj] as usize;
-                    let osa = se.m.o_sa.as_slice()[oi];
-                    if osa != NONE { return diag_tc.tok_range(se.lx, se.set, se.t, osa, se.m.o_sb.as_slice()[oi]); }
-                }
+                let osp = first_opnd_span(se, b, sj);
+                if osp.0 != NONE { return osp; }
                 let sp = return_stmt_ancestor(se, base, se.m.stm.node.as_slice()[sj], bnode);
                 if sp.0 != NONE { return sp; }
             }

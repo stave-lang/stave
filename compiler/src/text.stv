@@ -40,11 +40,6 @@ pub fn string_of(b: &[u8]) -> string.String {
     };
 }
 
-pub fn push_bytes(s: &mut string.String, b: &[u8]) {
-    let t = string_of(b);
-    s.push_str(t.as_str());
-}
-
 // Appends the decimal form of n.
 pub fn push_u32(buf: &mut vec.Vec<u8>, n: u32) {
     let mut tmp = [0u8; 10];
@@ -95,6 +90,18 @@ pub fn push_u128(buf: &mut vec.Vec<u8>, hi: u64, lo: u64) {
     buf.extend_from_slice(&tmp[i..39]);
 }
 
+fn ascii_end(b: &[u8], j0: usize) -> usize {
+    let top = u8x16.splat(0x80);
+    let mut j = j0;
+    while j + 64 <= b.len() {
+        let any = u8x16.load(b, j) | u8x16.load(b, j + 16) | u8x16.load(b, j + 32) | u8x16.load(b, j + 48);
+        if ((any & top) == top).to_bits() != 0 { break; }
+        j = j + 64;
+    }
+    while j < b.len() && b[j] < 128 { j = j + 1; }
+    return j;
+}
+
 // The UTF-8 check of `std::str::from_utf8`: (offset of the first invalid sequence or b.len(),
 // length of that sequence; 0 when valid, the rest of the input when it is cut short).
 pub fn utf8_valid_up_to(b: &[u8]) -> (usize, usize) {
@@ -103,7 +110,7 @@ pub fn utf8_valid_up_to(b: &[u8]) -> (usize, usize) {
     while i < n {
         let c = b[i];
         if c < 128 {
-            i = i + 1;
+            i = ascii_end(b, i + 1);
             continue;
         }
         let w: usize = if c >= 0xc2 && c <= 0xdf then 2 else if c >= 0xe0 && c <= 0xef then 3 else if c >= 0xf0 && c <= 0xf4 then 4 else 0;

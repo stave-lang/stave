@@ -216,56 +216,83 @@ pub fn len_node(s: u32) -> u32 {
 }
 
 pub fn body_map(m: &model.Module, f: usize) -> BodyMap {
-    let has = f < m.fns() && m.has_body(f);
-    let blo = if has then m.fn_blk_lo.as_slice()[f] as usize else 0usize;
-    let nb = if has then m.fn_blk_n.as_slice()[f] as usize else 0usize;
-    let vlo = if has then m.fn_val_lo.as_slice()[f] as usize else 0usize;
-    let nv = if has then m.fn_val_n.as_slice()[f] as usize else 0usize;
-    let clo = if has then m.fn_const_lo.as_slice()[f] as usize else 0usize;
-    let nc = if has then m.fn_const_n.as_slice()[f] as usize else 0usize;
-    let mut inst_row = vec.Vec::<u32>.new();
-    let mut block_of = vec.Vec::<u32>.new();
-    let mut blk_ilo = col.filled(nb, 0u32);
-    let mut def_inst = col.filled(nv, NONE);
-    let mut def_blk = col.filled(nv, NONE);
-    for bi in 0..nb {
-        let b = blo + bi;
-        let pv = m.blk_val_lo.as_slice()[b] as usize;
-        for j in 0..m.blk_param_n.as_slice()[b] as usize {
-            let v = pv + j;
-            if v < nv && def_blk.as_slice()[v] == NONE {
-                def_blk.as_mut_slice()[v] = bi as% u32;
+    let mut bm = BodyMap.new();
+    bm.set(m, f);
+    return bm;
+}
+
+impl BodyMap {
+    pub fn new() -> BodyMap {
+        return BodyMap.{
+            f: 0,
+            blo: 0,
+            nb: 0,
+            vlo: 0,
+            nv: 0,
+            clo: 0,
+            nc: 0,
+            ni: 0,
+            inst_row: vec.Vec::<u32>.new(),
+            block_of: vec.Vec::<u32>.new(),
+            blk_ilo: vec.Vec::<u32>.new(),
+            def_inst: vec.Vec::<u32>.new(),
+            def_blk: vec.Vec::<u32>.new(),
+            inlined: false,
+            exp: vec.Vec::<u8>.new(),
+        };
+    }
+
+    pub fn set(&mut self, m: &model.Module, f: usize) {
+        let has = f < m.fns() && m.has_body(f);
+        self.f = f;
+        self.blo = if has then m.fn_blk_lo.as_slice()[f] as usize else 0usize;
+        self.nb = if has then m.fn_blk_n.as_slice()[f] as usize else 0usize;
+        self.vlo = if has then m.fn_val_lo.as_slice()[f] as usize else 0usize;
+        self.nv = if has then m.fn_val_n.as_slice()[f] as usize else 0usize;
+        self.clo = if has then m.fn_const_lo.as_slice()[f] as usize else 0usize;
+        self.nc = if has then m.fn_const_n.as_slice()[f] as usize else 0usize;
+        self.inlined = false;
+        self.exp.clear();
+        let nb = self.nb;
+        let nv = self.nv;
+        let ins_lo = &m.blk_ins_lo.as_slice()[self.blo..self.blo + nb];
+        let ins_n = &m.blk_ins_n.as_slice()[self.blo..self.blo + nb];
+        let mut ni: usize = 0;
+        for n in ins_n { ni = ni + *n as usize; }
+        self.ni = ni;
+        self.inst_row.clear();
+        self.inst_row.resize(ni, 0u32);
+        self.block_of.clear();
+        self.block_of.resize(ni, 0u32);
+        self.blk_ilo.clear();
+        self.blk_ilo.resize(nb, 0u32);
+        self.def_inst.clear();
+        self.def_inst.resize(nv, NONE);
+        self.def_blk.clear();
+        self.def_blk.resize(nv, NONE);
+        let inst_row = self.inst_row.as_mut_slice();
+        let block_of = self.block_of.as_mut_slice();
+        let blk_ilo = self.blk_ilo.as_mut_slice();
+        let def_inst = self.def_inst.as_mut_slice();
+        let def_blk = self.def_blk.as_mut_slice();
+        let ins_res = m.ins_res.as_slice();
+        let mut q: usize = 0;
+        for bi in 0..nb {
+            let b = self.blo + bi;
+            let pv = m.blk_val_lo.as_slice()[b] as usize;
+            for v in pv..pv + m.blk_param_n.as_slice()[b] as usize {
+                if v < nv && def_blk[v] == NONE { def_blk[v] = bi as% u32; }
             }
-        }
-        blk_ilo.as_mut_slice()[bi] = inst_row.len() as% u32;
-        let il = m.blk_ins_lo.as_slice()[b] as usize;
-        for off in 0..m.blk_ins_n.as_slice()[b] as usize {
-            let row = il + off;
-            let res = m.ins_res.as_slice()[row];
-            if res != NONE && (res as usize) < nv && def_inst.as_slice()[res as usize] == NONE && def_blk.as_slice()[res as usize] == NONE {
-                def_inst.as_mut_slice()[res as usize] = inst_row.len() as% u32;
+            blk_ilo[bi] = q as% u32;
+            for row in ins_lo[bi] as usize..(ins_lo[bi] + ins_n[bi]) as usize {
+                let res = ins_res[row] as usize;
+                if res < nv && def_inst[res] == NONE && def_blk[res] == NONE { def_inst[res] = q as% u32; }
+                inst_row[q] = row as% u32;
+                block_of[q] = bi as% u32;
+                q = q + 1;
             }
-            inst_row.push(row as% u32);
-            block_of.push(bi as% u32);
         }
     }
-    return BodyMap.{
-        f: f,
-        blo: blo,
-        nb: nb,
-        vlo: vlo,
-        nv: nv,
-        clo: clo,
-        nc: nc,
-        ni: inst_row.len(),
-        inst_row: inst_row,
-        block_of: block_of,
-        blk_ilo: blk_ilo,
-        def_inst: def_inst,
-        def_blk: def_blk,
-        inlined: false,
-        exp: vec.Vec::<u8>.new(),
-    };
 }
 
 pub fn opnd_at(m: &model.Module, idx: usize) -> Opnd {

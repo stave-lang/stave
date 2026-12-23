@@ -1,0 +1,85 @@
+import bkinds_ext;
+import cg_meta_st;
+import decls;
+import diag_borrow;
+import files;
+import intern;
+import mir;
+import mir_ext;
+import modules;
+import ranks;
+import sigs;
+import tc_rows;
+import std.thread;
+import std.vec;
+
+const MIN_PAR_DECLS: usize = 32;
+
+pub struct Out {
+    pub m: mir.Mir,
+    pub dg: mir_ext.MirDiag,
+    pub found: mir.Mir,
+    pub found_dg: mir_ext.MirDiag,
+    pub bad: vec.Vec<u32>,
+}
+
+pub fn new(nd: usize) -> Out {
+    return Out.{ m: mir.new(nd), dg: mir_ext.new(), found: mir.new(nd), found_dg: mir_ext.new(), bad: vec.Vec::<u32>.new() };
+}
+
+pub view struct Judge {
+    pub ek: &bkinds_ext.ExtKinds,
+    pub whole: bool,
+}
+
+impl Out {
+    pub fn judge(&mut self, s: &mut diag_borrow.Scratch, m: &mir.Mir, dg: &mir_ext.MirDiag, b0: usize, whole: bool) {
+        let at = if whole then 0 else self.found.bodies();
+        let mut hit = false;
+        for b in b0..m.bodies() {
+            let bad = m.state[b] == mir.S_OK && s.judge(m, dg, b) != diag_borrow.JUDGE_CLEAN;
+            if bad { self.bad.push((at + b) as% u32); }
+            hit = hit || bad || dg.has_finding(b);
+        }
+        if whole { return; }
+        self.m.append(m, false);
+        self.dg.append(dg, hit);
+        if hit {
+            self.found.append(m, true);
+            self.found_dg.append(dg, true);
+        }
+    }
+
+    pub fn join(&mut self, s: &Out) {
+        let at = if s.m.whole then self.m.bodies() else self.found.bodies();
+        for i in 0..s.bad.len() { self.bad.push(at as% u32 + s.bad[i]); }
+        self.m.append(&s.m, true);
+        self.dg.append(&s.dg, true);
+        self.found.append(&s.found, true);
+        self.found_dg.append(&s.found_dg, true);
+    }
+}
+
+pub fn chunks(weight: &[u32]) -> vec.Vec<u32> {
+    let n = weight.len();
+    let mut ends = vec.Vec::<u32>.new();
+    if n < MIN_PAR_DECLS {
+        ends.push(n as% u32);
+        return ends;
+    }
+    let mut total: usize = 0;
+    for i in 0..n { total = total + weight[i] as usize + 1; }
+    let target = total / (thread.workers() * 16) + 1;
+    let mut have: usize = 0;
+    for i in 0..n {
+        have = have + weight[i] as usize + 1;
+        if have < target && i + 1 < n { continue; }
+        ends.push((i + 1) as% u32);
+        have = 0;
+    }
+    return ends;
+}
+
+pub fn reads_every_body(sg: &sigs.Sigs, fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned, tc: &tc_rows.Typeck) -> bool {
+    return sg.gpu.gt.checked() || ranks.has_lock_calls(ds, nm, &cg_meta_st.find_locks(fl, md, ds, nm), tc);
+}

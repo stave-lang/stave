@@ -1,0 +1,67 @@
+import std.atomic;
+import std.core;
+import std.debug;
+import std.mem;
+import std.vec;
+
+pub view struct Pieces<T> {
+    out: &mut vec.Vec<T>,
+    p: *mut T,
+    ends: &[usize],
+    fills: &[T],
+    next: atomic.Usize,
+}
+
+unsafe("take gives each range of the reserved elements to one caller only, on whatever thread it runs, which T: Send allows; the callers share the other fields read-only, which T: Sync allows, and next is atomic") impl<T: core.Send + core.Sync> core.Sync for Pieces<T> {}
+
+pub view struct Piece<T> {
+    pub index: usize,
+    p: *mut T,
+    n: usize,
+}
+
+impl<T> Piece<T> {
+    pub fn as_mut_slice(&mut self) -> &mut [T] from self {
+        let p = self.p;
+        let n = self.n;
+        return unsafe("p..p + n is the range Pieces.take filled for this piece alone, and the piece borrows the Pieces that keeps it alive") mem.slice_mut(self, p, n);
+    }
+}
+
+impl<T: Copy + core.Send + core.Sync> Pieces<T> {
+    pub fn new(out: &mut vec.Vec<T>, ends: &[usize], fills: &[T]) -> Pieces<T> from out + ends + fills {
+        debug.assert(ends.len() == fills.len(), "pieces: ends and fills differ in length");
+        let mut n: usize = 0;
+        for k in 0..ends.len() {
+            debug.assert(n <= ends[k], "pieces: ends decrease");
+            n = ends[k];
+        }
+        out.reserve(n);
+        let p = out.spare_ptr();
+        return Pieces::<T>.{ out: out, p: p, ends: ends, fills: fills, next: atomic.Usize.new(0) };
+    }
+
+    pub fn take(&self) -> Option<Piece<T>> from self {
+        if self.next.load() >= self.ends.len() { return Option.None; }
+        let i = self.next.fetch_add(1);
+        if i >= self.ends.len() { return Option.None; }
+        let lo = if i == 0 then 0 else self.ends[i - 1];
+        let n = self.ends[i] - lo;
+        let mut p = unsafe("the ends ascend to the number of reserved elements: lo is one of them or their end") mem.offset_mut(self.p, lo);
+        let q = p;
+        let xs = unsafe("lo..lo + n lies in the reserved elements, i is claimed once, so no other piece reaches it, and the loop below only stores to it") mem.slice_mut(&mut p, q, n);
+        let x = self.fills[i];
+        for k in 0..n {
+            xs[k] = x;
+        }
+        return Option.Some(Piece::<T>.{ index: i, p: q, n: n });
+    }
+
+    pub fn finish(self) {
+        let n = self.ends.len();
+        debug.assert(self.next.load() >= n, "pieces: one was not taken");
+        if n == 0 { return; }
+        let whole = self.out.len() + self.ends[n - 1];
+        unsafe("every piece was taken, so filled, and no borrow of one is left: self is owned here") { self.out.set_len(whole); }
+    }
+}

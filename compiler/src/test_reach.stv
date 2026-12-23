@@ -1,0 +1,147 @@
+import reach;
+import test_kit;
+import decls;
+import std.debug;
+import std.string;
+import std.vec;
+
+const CORE: &str = "pub enum Option<T: view> { Some(T), None }\npub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub trait Display {\n    fn fmt(&self) -> u32;\n}\nimpl Display for u32 {\n    fn fmt(&self) -> u32 { return digits(*self); }\n}\nfn digits(x: u32) -> u32 { return x; }\n";
+
+const LIB: &str = "import std.deep;\npub trait Walk {\n    fn step(&mut self) -> u32;\n}\npub struct Used { pub n: u32, pub inner: Held }\npub struct Held { v: u32 }\npub struct Idle { n: u32 }\nimpl Used {\n    pub fn new() -> Used { return Used.{ n: START, inner: Held.{ v: 1 } }; }\n    pub fn grow(&mut self) { deep.grown(); }\n    pub fn never_named(&self) -> u32 { return only_from_never_named(); }\n}\nimpl Idle {\n    pub fn grow(&mut self) { deep.idle_grown(); }\n}\nimpl Held {\n    pub fn grow(&mut self) {}\n}\nimpl Drop for Held {\n    fn drop(&mut self) { deep.dropped(); }\n}\nimpl Drop for Idle {\n    fn drop(&mut self) { deep.idle_dropped(); }\n}\nimpl Walk for Used {\n    fn step(&mut self) -> u32 { return 1; }\n}\nimpl Walk for u32 {\n    fn step(&mut self) -> u32 { return 2; }\n}\npub fn only_from_never_named() -> u32 { return 3; }\npub const START: u32 = 4;\npub fn walk<T: Walk>(x: &mut T) -> u32 { return x.step(); }\npub fn taken() -> u32 { return deep.by_taken(); }\npub fn checked(x: u32) -> u32 requires(x > 0) { return deep.by_checked(x); }\nextern \"C\" fn exported() -> i32 { return 1; }\nfn arm_a(x: u32) -> u32 { return x; }\nfn arm_b(x: u32) -> u32 { return deep.by_arm(x); }\npub dispatch fn pick(x: u32) -> u32 { avx2 => arm_a, _ => arm_b, }\npub type Alias = Used;\npub fn aliased(x: &Alias) {}\n";
+
+const DEEP: &str = "pub fn grown() {}\npub fn idle_grown() {}\npub fn dropped() {}\npub fn idle_dropped() {}\npub fn by_taken() -> u32 { return 1; }\npub fn by_checked(x: u32) -> u32 { return x; }\npub fn by_arm(x: u32) -> u32 { return x; }\n";
+
+fn run(main_src: &str) -> (test_kit.Out, vec.Vec<bool>) {
+    return run_with(main_src, "");
+}
+
+fn run_with(main_src: &str, more: &str) -> (test_kit.Out, vec.Vec<bool>) {
+    let mut k = test_kit.kit();
+    let m = k.package("main", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(m, "std", s);
+    k.dep(s, "std", s);
+    k.file(m, "main", main_src);
+    k.file(s, "core", CORE);
+    k.file(s, "deep", DEEP);
+    k.file(s, "lib", LIB);
+    k.file(s, "more", more);
+    let o = k.run();
+    debug.assert(o.rows.len() == 0, "every name resolves");
+    let on = reach.closure(&o.fl, &o.md, &o.ds, &o.nm, &o.toks, &o.tree, &o.res, false);
+    return (o, on);
+}
+
+fn has(o: &test_kit.Out, on: &vec.Vec<bool>, module: &str, name: &str) -> bool {
+    let d = o.item(o.module(module), name);
+    debug.assert(d != decls.NONE, name);
+    return on.as_slice()[d as usize];
+}
+
+fn method(o: &test_kit.Out, on: &vec.Vec<bool>, head: &str, name: &str) -> bool {
+    let h = o.item(o.module("std.lib"), head);
+    let s = o.sym(name);
+    for d in 0..o.ds.decls() {
+        let p = o.ds.parent.as_slice()[d];
+        if o.ds.kind.as_slice()[d] == decls.DK_METHOD && o.ds.name.as_slice()[d] == s && o.ds.impl_head.as_slice()[p as usize] == h { return on.as_slice()[d]; }
+    }
+    debug.assert(false, name);
+    return false;
+}
+
+test fn an_empty_program_reaches_what_is_never_left_out() {
+    let (o, on) = run("fn main() {}\n");
+    debug.assert(has(&o, &on, "std.lib", "checked") && has(&o, &on, "std.deep", "by_checked"), "a body with a contract clause and what it calls");
+    debug.assert(has(&o, &on, "std.lib", "exported"), "an extern export");
+    debug.assert(has(&o, &on, "std.lib", "START"), "a const");
+    debug.assert(!has(&o, &on, "std.lib", "taken") && !has(&o, &on, "std.deep", "by_taken") && !has(&o, &on, "std.lib", "pick") && !has(&o, &on, "std.lib", "arm_b"), "no other fn");
+    debug.assert(!has(&o, &on, "std.lib", "Used") && !method(&o, &on, "Used", "grow") && !method(&o, &on, "Held", "drop"), "no type, no method");
+    debug.assert(!on.as_slice()[o.item(o.module("main"), "main") as usize], "a decl of the program is none of the closure's");
+}
+
+test fn a_method_is_reached_by_its_name_on_a_reached_type() {
+    let (o, on) = run("import std.lib;\nfn main() {\n    let mut u = lib.Used.new();\n    u.grow();\n}\n");
+    debug.assert(method(&o, &on, "Used", "new") && method(&o, &on, "Used", "grow") && has(&o, &on, "std.deep", "grown"), "a method named after a dot, and what it calls");
+    debug.assert(method(&o, &on, "Held", "grow"), "the same name on another reached type");
+    debug.assert(!method(&o, &on, "Idle", "grow") && !has(&o, &on, "std.deep", "idle_grown"), "not on a type nothing reaches");
+    debug.assert(!method(&o, &on, "Used", "never_named") && !has(&o, &on, "std.lib", "only_from_never_named"), "not a method no code names, though its impl is reached");
+    debug.assert(has(&o, &on, "std.lib", "Held") && method(&o, &on, "Held", "drop") && has(&o, &on, "std.deep", "dropped"), "a field's type, its `Drop` impl whole");
+    debug.assert(!method(&o, &on, "Idle", "drop") && !has(&o, &on, "std.deep", "idle_dropped"), "not the `Drop` impl of another type");
+}
+
+test fn a_call_is_seen_wherever_it_stands() {
+    let mut pad = string.String.new();
+    for _ in 0..17u32 {
+        let (o, on) = run(f"import std.lib;\nfn main() \{\n    let mut u = lib.Used.new();\n{pad}    u.grow();\n\}\n");
+        debug.assert(method(&o, &on, "Used", "grow") && has(&o, &on, "std.deep", "grown") && !method(&o, &on, "Used", "never_named"), "one name after the other tokens");
+        let (o, on) = run(f"import std.lib;\nfn main() \{\n    let mut u = lib.Used.new();\n    let n = u.never_named();\n{pad}\}\n");
+        debug.assert(method(&o, &on, "Used", "never_named") && !method(&o, &on, "Used", "grow"), "and before them");
+        pad.push_str("    let _ = 1u32;\n");
+    }
+}
+
+test fn a_name_met_before_its_type_counts() {
+    let (o, on) = run("import std.lib;\nstruct S {}\nimpl S {\n    fn grow(&self) {}\n}\nfn f(x: &S) { x.grow(); }\nfn g(x: &lib.Alias) {}\nfn main() {}\n");
+    debug.assert(has(&o, &on, "std.lib", "Used") && method(&o, &on, "Used", "grow"), "through a type alias");
+}
+
+test fn trait_methods_are_reached_by_name() {
+    let (o, on) = run("import std.lib;\nfn main() {\n    let mut x: u32 = 1;\n    let _ = lib.walk(&mut x);\n}\n");
+    debug.assert(has(&o, &on, "std.lib", "walk"), "a generic fn");
+    debug.assert(method(&o, &on, "Idle", "drop") == false, "no other type");
+    let step = o.sym("step");
+    let mut prim = false;
+    let mut used = false;
+    for d in 0..o.ds.decls() {
+        if o.ds.kind.as_slice()[d] != decls.DK_METHOD || o.ds.name.as_slice()[d] != step { continue; }
+        if o.ds.impl_head.as_slice()[o.ds.parent.as_slice()[d] as usize] == decls.NONE { prim = on.as_slice()[d]; } else { used = on.as_slice()[d]; }
+    }
+    debug.assert(prim && !used, "the impl for a built-in type, not the one for a type nothing reaches");
+}
+
+test fn fn_values_and_dispatch_arms() {
+    let (o, on) = run("import std.lib;\nfn call(f: fn() -> u32) -> u32 { return f(); }\nfn main() {\n    let _ = call(lib.taken);\n    let _ = lib.pick(3);\n}\n");
+    debug.assert(has(&o, &on, "std.lib", "taken") && has(&o, &on, "std.deep", "by_taken"), "a fn made a value");
+    debug.assert(has(&o, &on, "std.lib", "arm_a") && has(&o, &on, "std.lib", "arm_b") && has(&o, &on, "std.deep", "by_arm"), "every arm of a dispatch fn");
+}
+
+test fn bodies_that_hold_fn_values_are_reached() {
+    let (o, on) = run_with("fn main() { let f = fn() {}; f(); }\n", "fn hook() {}\nfn call(f: fn()) { f(); }\npub fn takes() { call(hook); }\npub fn makes() { call(fn() {}); }\npub fn plain() { hook(); }\npub struct G<T: view> { f: fn(T) }\npub fn holds(g: &G<u32>) {}\npub fn each<T: view>(x: T, f: fn(T)) { f(x); }\n");
+    debug.assert(has(&o, &on, "std.more", "call") && has(&o, &on, "std.more", "takes") && has(&o, &on, "std.more", "makes") && has(&o, &on, "std.more", "holds"), "a fn param, a fn named as a value, a closure, a type with a fn field");
+    debug.assert(!has(&o, &on, "std.more", "plain") && !has(&o, &on, "std.more", "each"), "not a body that only calls, nor a generic one given its values");
+}
+
+test fn a_fn_value_no_caller_gives_reaches_everything() {
+    let (o, on) = run_with("fn main() { let f = fn() {}; f(); }\n", "pub fn plain() {}\npub fn own<T: view>(x: T) {\n    let f = fn() {};\n    f();\n}\n");
+    debug.assert(has(&o, &on, "std.more", "plain") && has(&o, &on, "std.lib", "taken"), "a generic body makes one of its own");
+    let (o, on) = run_with("fn main() { let f = fn() {}; f(); }\n", "pub fn plain() {}\npub struct H { f: fn() }\n");
+    debug.assert(has(&o, &on, "std.more", "plain"), "a type holds one");
+    for held in ["pub struct G<T: view> { f: fn(T) }\npub struct Outer { g: Deep }\npub struct Deep { g: G<u32> }\n", "pub type Hook = fn();\n", "pub static HOOK: fn() = plain;\n"] {
+        let (o, on) = run_with("fn main() { let f = fn() {}; f(); }\n", f"pub fn plain() \{\}\n{held}");
+        debug.assert(has(&o, &on, "std.more", "plain"), held);
+    }
+    let (o, on) = run_with("fn main() { let f = fn() {}; f(); }\n", "pub fn plain() {}\npub struct G<T: view> { f: fn(T) }\npub struct Pair<T: view> { g: G<T> }\n");
+    debug.assert(!has(&o, &on, "std.more", "plain"), "a generic type is made with the values of its maker");
+    let (o, on) = run_with("fn main() { let f = fn() {}; f(); }\n", "pub fn plain() {}\npub fn mk<T: view>() -> (fn(T)) { return mk::<T>(); }\n");
+    debug.assert(has(&o, &on, "std.more", "plain"), "a generic fn returns one its caller need not name");
+    let (o, on) = run_with("fn main() { let f = fn() {}; f(); }\n", "pub fn plain() {}\npub fn same<T: view>(f: fn(T)) -> (fn(T)) { return f; }\n");
+    debug.assert(!has(&o, &on, "std.more", "plain"), "one that is given it returns no new one");
+}
+
+test fn a_name_in_a_format_string_is_no_fn_value() {
+    let more = "fn call(f: fn()) { f(); }\npub fn makes() { call(fn() {}); }\n";
+    let (o, on) = run_with("fn g() {}\nfn main() { let s = f\"{g} {g}\"; g(); }\n", more);
+    debug.assert(!has(&o, &on, "std.more", "makes"), "a hole");
+    let (o, on) = run_with("fn g() {}\nfn main() { let s = f\"x\"; let h = g; }\n", more);
+    debug.assert(has(&o, &on, "std.more", "makes"), "a fn named after one");
+}
+
+test fn fn_values_nothing_sees_are_left_out() {
+    let more = "fn call(f: fn()) { f(); }\npub fn makes() { call(fn() {}); }\npub fn own<T: view>(x: T) { let f = fn() {}; f(); }\npub fn size<T: view>() -> usize { return 1; }\n";
+    let (o, on) = run_with("import std.more;\nfn main() { let n = more.size::<Option<Option<u8>>>(); }\n", more);
+    debug.assert(has(&o, &on, "std.more", "size") && !has(&o, &on, "std.more", "makes") && !has(&o, &on, "std.more", "call"), "a program with no fn value");
+    let (o, on) = run_with("import std.more;\nfn main() { let f = more.size::<Option<u8>>; }\n", more);
+    debug.assert(has(&o, &on, "std.more", "makes") && has(&o, &on, "std.more", "size"), "a program that takes one");
+    let (o, on) = run_with("import std.more;\nfn main() { more.makes(); }\n", more);
+    debug.assert(has(&o, &on, "std.more", "own"), "a program that reaches one");
+}

@@ -129,3 +129,26 @@ test fn offsets_never_decrease_and_end_at_the_data() {
     }
     debug.assert(r.rows() == 40, "one row per close");
 }
+
+test fn rows_appended_at_once_are_the_rows_pushed() {
+    for n in 0..24usize {
+        let mut one = ragged.Ragged::<u16>.new();
+        let mut more = ragged.Ragged::<u16>.new();
+        let mut all = ragged.Ragged::<u16>.new();
+        for r in 0..2usize {
+            for i in 0..n {
+                for j in 0..(i * 7 + r) % 5 {
+                    let x = (i * 31 + j) as% u16;
+                    all.push(x);
+                    if r == 0 { one.push(x); } else { more.push(x); }
+                }
+                all.end_row();
+                if r == 0 { one.end_row(); } else { more.end_row(); }
+            }
+        }
+        more.push(9);
+        all.push(9);
+        one.append_rows(&more.offsets()[1..more.rows() + 1], more.data());
+        debug.assert(one.offsets().eq(all.offsets()) && one.data().eq(all.data()), "the same rows and the same open row");
+    }
+}

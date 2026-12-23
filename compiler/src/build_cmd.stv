@@ -70,10 +70,12 @@ import manifest_check;
 import mb;
 import mir;
 import mir_ext;
+import mir_run;
 import modules;
 import parse;
 import paths;
 import ranks;
+import reach;
 import recursion;
 import resdiag;
 import resolve;
@@ -99,13 +101,17 @@ import ir.print;
 import ir.types;
 import obj.shim_embed;
 import obj.shim_locate;
+import prims.col;
+import prims.perm;
 import prims.ragged;
 import prims.search;
+import prims.sort;
 import std.env;
 import std.idx;
 import std.io;
 import std.mem;
 import std.string;
+import std.thread;
 import std.time;
 import std.vec;
 
@@ -457,28 +463,41 @@ fn decl_bytes(k: usize, ds: &decls.Decls, tree: &ast.Ast, lx: &lex.Lexer, set: &
     return span_from_toks(lx, set, toks, tree.tok.as_slice()[g], tree.tok_end.as_slice()[g]);
 }
 
+fn late_checks(d: &mut diag.Diags, sg: &mut sigs.Sigs, tc: &mut Option<tc_rows.Typeck>, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, fl: &files.FileList, lx: &lex.Lexer, set: &source.SourceSet, toks: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, typing: &[u64], sigs_ok: bool, x86: bool, target: u32, base: u64) {
+    holds.alias_and_layout(d, sg, ds, md, nm, lx, set, toks, cut, tree, typing);
+    diag_sigs.eval_diags_in(d, sg, ds, md, nm, lx, set, toks, cut);
+    if sigs_ok {
+        let src = dispcheck.Src.{ md: md, ds: ds, nm: nm, lx: lx, set: set, t: toks, tree: tree };
+        dispcheck.check_for(d, sg, fl, &src, target, base);
+    }
+    gates.check_for(d, sg, tc, ds, nm, lx, set, toks, cut, tree, x86, target, base);
+}
+
 // Per decl: its error flag is only `tc_facts.B_HELD_ERR`'s and no error diagnostic of d lies in
 // its source, so stage0's checker leaves the body without an error.
 fn held_clean(d: &diag.Diags, c: &tc_rows.Typeck, ds: &decls.Decls, tree: &ast.Ast, lx: &lex.Lexer, set: &source.SourceSet, toks: &lex.Tokens) -> vec.Vec<bool> {
-    let mut out = vec.Vec::<bool>.new();
-    for k in 0..ds.decls() {
-        let b = if k < c.fx.body.len() then c.fx.body.as_slice()[k] else 0u8;
-        let mut clean = false;
-        if b & tc_facts.B_HELD_ERR != 0 {
-            match decl_bytes(k, ds, tree, lx, set, toks) {
-                Option.None => {}
-                Option.Some(r) => {
-                    let (f, lo, hi) = r;
-                    clean = true;
-                    for i in 0..d.file.len() {
-                        if d.severity(i) != 0 || d.file.as_slice()[i] != f { continue; }
-                        let s = d.start.as_slice()[i];
-                        if s >= lo && s < hi { clean = false; }
-                    }
-                }
+    let mut out = col.filled(ds.decls(), false);
+    let mut held = vec.Vec::<u32>.new();
+    let body = c.fx.body.as_slice();
+    for k in 0..(if ds.decls() < body.len() then ds.decls() else body.len()) {
+        if body[k] & tc_facts.B_HELD_ERR != 0 { held.push(k as% u32); }
+    }
+    if held.len() == 0 { return out; }
+    let mut keys = vec.Vec::<u64>.new();
+    for i in 0..d.file.len() {
+        if d.severity(i) == 0 { keys.push(search.pair(d.file.as_slice()[i], d.start.as_slice()[i])); }
+    }
+    let errs = perm.gather(keys.as_slice(), sort.sort_perm(keys.as_slice()).as_slice());
+    for j in 0..held.len() {
+        let k = held.as_slice()[j] as usize;
+        match decl_bytes(k, ds, tree, lx, set, toks) {
+            Option.None => {}
+            Option.Some(r) => {
+                let (f, lo, hi) = r;
+                let at = search.lower_bound(errs.as_slice(), search.pair(f, lo));
+                out.as_mut_slice()[k] = at == errs.len() || errs.as_slice()[at] >= search.pair(f, hi);
             }
         }
-        out.push(clean);
     }
     return out;
 }
@@ -1047,6 +1066,7 @@ fn lower_and_emit(
     dg: &mir_ext.MirDiag,
     kr: &gpu_reach.KernelReach,
     kn_opt: Option<lw_known.Known>,
+    ext: cg_ext.CgExt,
     lo_opt: Option<lw.Lower>,
     bk_opt: Option<bkinds.BKinds>,
     x86: bool,
@@ -1095,6 +1115,8 @@ fn lower_and_emit(
     lo.s_mono.entries_only = lib && cli.is_build;
     lo.adopt(&mut sg.cx.tab);
     mem.swap(&mut c.tq, &mut lo.tq);
+    lo.s_mono.workers = thread.workers();
+    sg.cx.tab = lo.tab.cloned();
     let mut module = model.Module.new();
     let t_lower = time.now_ns();
     let done = lw.lower_mode(&mut lo, &mut module, &*sg, ds, fl, md, nm, set, toks, cut, tree, c, st, cp, &*m, &kn, x86, target_row, base, cli.release);
@@ -1178,7 +1200,7 @@ fn lower_and_emit(
     let is_gpu = bytes.is_gpu_target(target_row);
     if cli.emit {
         if !is_gpu {
-            stack_section(&mut module, &fn_nodes, cg, &*sg, ds, fl, md, nm, toks, cut, tree, c, &lo, &kn, target_row, has_run, run_stack);
+            stack_section(&mut module, &fn_nodes, cg, &ext, &*sg, ds, fl, md, nm, toks, cut, tree, c, &lo, &kn, target_row, has_run, run_stack);
         }
         let t = print.print(&module);
         if !ir_build.verify_final(&module, t.as_slice(), false, ir_err) {
@@ -1211,7 +1233,7 @@ fn lower_and_emit(
         Result.Ok(op) => {
             *out_path = op;
             if !is_gpu {
-                stack_section(&mut module, &fn_nodes, cg, &*sg, ds, fl, md, nm, toks, cut, tree, c, &lo, &kn, target_row, has_run, run_stack);
+                stack_section(&mut module, &fn_nodes, cg, &ext, &*sg, ds, fl, md, nm, toks, cut, tree, c, &lo, &kn, target_row, has_run, run_stack);
             }
             let mut em = ir_build.Emit.new();
             let mut cfg = manifest_check.GpuConfig.default();
@@ -1295,6 +1317,7 @@ fn stack_section(
     module: &mut model.Module,
     fn_nodes: &ragged.Ragged<u32>,
     cg: &callgraph.Graph,
+    ext: &cg_ext.CgExt,
     sg: &sigs.Sigs,
     ds: &decls.Decls,
     fl: &files.FileList,
@@ -1310,6 +1333,10 @@ fn stack_section(
     has_run: bool,
     run_stack: u64,
 ) {
+    if ext.fits(cg) {
+        lw_stack.attach_stack_for(module, cg, ext, ds, sg, target_row, kn, fn_nodes, has_run, run_stack);
+        return;
+    }
     let ce = cg_ext.build_ext(cg, sg, ds, fl, md, nm, toks, cut, tree, c, &lo.bk);
     lw_stack.attach_stack_for(module, cg, &ce, ds, sg, target_row, kn, fn_nodes, has_run, run_stack);
 }
@@ -1587,8 +1614,23 @@ pub fn lib_target(cli: &Cli, target: &files.Target) -> files.Target {
     return files.Target.{ name: text.string_of(target.name.as_bytes()), alias: text.string_of(target.alias.as_bytes()), link: if on then asked else files.LINK_EXE };
 }
 
+pub fn narrow(cli: &Cli, fl: &files.FileList, target: &files.Target) -> bool {
+    if cli.dumps != 0 || cli.emit || cli.reports() || cli.fix || cli.suggest || fl.link & files.LINK_LIB != 0 { return false; }
+    return !bytes.is_gpu_target(bytes.target_row(target.name.as_bytes()));
+}
+
 // Executes the compiler pipeline over an already-discovered `FileList` and `SourceSet`.
 pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &files.Target) -> BuildOut {
+    if narrow(cli, fl, target) {
+        match run_set(cli, fl, set, target, reach.Bodies.Reached) {
+            Option.Some(out) => { return out; }
+            Option.None => {}
+        }
+    }
+    return run_set(cli, fl, set, target, reach.Bodies.All).unwrap();
+}
+
+pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &files.Target, bodies: reach.Bodies) -> Option<BuildOut> {
     let target_row = bytes.target_row(target.name.as_bytes());
     let x86 = target.alias.as_bytes()[0] == 120;
     let is_wasm = bytes.is_wasm_target(target_row);
@@ -1602,8 +1644,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     let lines = dump_stats.lines(set);
     stats.add(dump_stats.S_READ, cli.read_ns, lines);
     let lx = lex.Lexer.new();
-    let mut toks = lex.Tokens.new();
-    for f in 0..set.files() { lx.lex_file(set.file(f), &mut toks); }
+    let toks = lex.build(&lx, set);
     stats.mark(dump_stats.S_LEX, &mut clock, lines);
     let mut d = diag.Diags.new();
     if cli.suggest { d.target.extend_from_slice(target.name.as_bytes()); }
@@ -1615,15 +1656,17 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     d.close_stage(diag.AT_ITEMS);
     let tree = parse.build(set, &toks, &cut);
     diag_syn.syntactic(&mut d, &lx, set, &toks, &cut, &tree);
-    if cli.parse_only { return parsed(cli, fl, set, &d); }
+    if cli.parse_only { return Option.Some(parsed(cli, fl, set, &d)); }
     stats.mark(dump_stats.S_PARSE, &mut clock, lines);
     d.close_stage(diag.AT_PARSE);
     let nm = intern.build(set, &toks, fl);
     stats.mark(dump_stats.S_INTERN, &mut clock, nm.tab.len() as u64);
     let mut rows = resdiag.Rows.new();
     let md = modules.build(fl, &nm, &lx, set, &toks, &cut, &tree, &mut rows);
-    let ds = decls.build(&md, &nm, &lx, set, &toks, &cut, &tree, &mut rows);
+    let mut ds = decls.build(&md, &nm, &lx, set, &toks, &cut, &tree, &mut rows);
     let res = resolve.build(&md, &ds, &nm, &lx, set, &toks, &cut, &tree, &mut rows);
+    ds.skip = reach.skipped(&bodies, fl, &md, &ds, &nm, &toks, &tree, &res, target_row);
+    let part = ds.skip.len() > 0;
     diag_names.names(&mut d, &rows, &md, &ds, &nm, set);
     stats.mark(dump_stats.S_RESOLVE, &mut clock, dump_stats.fns(&ds));
     d.close_stage(diag.AT_RESOLVE);
@@ -1653,7 +1696,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     let mut gpu_err = vec.Vec::<u32>.new();
     if sigs_ok && !over {
         let (_, order) = dump.sigs_order(&sg, &ds);
-        let k = kinds.build(&mut sg, &ds, fl, &md, &nm, order.as_slice());
+        let k = if cli.dumps != 0 then kinds.build(&mut sg, &ds, fl, &md, &nm, order.as_slice()) else kinds.build_laid(&mut sg, &ds, fl, &md, &nm, order.as_slice());
         diag_kinds.const_drops(&mut d, &sg, &ds, &nm, &lx, set, &toks, &tree);
         let (sz, al) = kinds.sizes(&k, order.as_slice(), sg.cx.tab.len(), callgraph.NO_SIZE);
         sizes = sz;
@@ -1676,14 +1719,18 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
         stats.mark(dump_stats.S_TYPECK, &mut clock, 0);
         d.close_stage(diag.AT_TYPECK);
     }
+    let mut built: Option<stmts.Stmts> = Option.None;
     if !over {
-        holds.alias_and_layout(&mut d, &mut sg, &ds, &md, &nm, &lx, set, &toks, &cut, &tree, typing.as_slice());
-        diag_sigs.eval_diags_in(&mut d, &sg, &ds, &md, &nm, &lx, set, &toks, &cut);
-        if sigs_ok {
-            let ds_src = dispcheck.Src.{ md: &md, ds: &ds, nm: &nm, lx: &lx, set: set, t: &toks, tree: &tree };
-            dispcheck.check_for(&mut d, &mut sg, fl, &ds_src, target_row, sigs.baseline(target.name.as_bytes()));
+        let base = sigs.baseline(target.name.as_bytes());
+        if tc.is_some() && thread.workers() > 1 {
+            let (_, b) = thread.join(fn() {
+                late_checks(&mut d, &mut sg, &mut tc, &ds, &md, &nm, fl, &lx, set, &toks, &cut, &tree, typing.as_slice(), sigs_ok, x86, target_row, base);
+            }, fn() -> stmts.Stmts { return stmts.build(&nm, &toks, &cut, &tree); });
+            built = Option.Some(b);
+        } else {
+            late_checks(&mut d, &mut sg, &mut tc, &ds, &md, &nm, fl, &lx, set, &toks, &cut, &tree, typing.as_slice(), sigs_ok, x86, target_row, base);
+            if tc.is_some() { built = Option.Some(stmts.build(&nm, &toks, &cut, &tree)); }
         }
-        gates.check_for(&mut d, &mut sg, &mut tc, &ds, &nm, &lx, set, &toks, &cut, &tree, x86, target_row, sigs.baseline(target.name.as_bytes()));
     }
     let ft = diag_out.file_table(fl, cli_root_dir(cli).as_str());
     let mut err_buf = vec.Vec::<u8>.new();
@@ -1726,9 +1773,10 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     let mut kept: Option<model.Module> = Option.None;
     let mut kept_gpu = lw_gpu.GpuData.empty();
     let mut stack_out = vec.Vec::<u8>.new();
+    let mut before_graph = d.len();
     match &mut tc {
         Option.Some(c) => {
-            let st = stmts.build(&nm, &toks, &cut, &tree);
+            let st = built.unwrap();
             let cp = captures.build(&sg, &ds, set, &toks, &cut, &tree, c);
             let mut bk = bkinds.build(c, &mut sg, &ds, &md, &tree);
             // stage0's checker reports these: every later pass reads the bodies' error flags
@@ -1737,7 +1785,9 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             ffi_check.variadic_diags(&mut d, c, &sg, &ds, &nm, &lx, set, &toks, &tree);
             threads.check(&mut d, c, &mut sg, &ds, &md, fl, &nm, &lx, set, &toks, &tree, &cp);
             gpu_err.extend_from_slice(gpu_borrow.collect_witness_captures(&mut d, c, &sg, &ds, &lx, set, &toks, &cp, &bk).as_slice());
-            let (mut m, dg) = mb.build_diag_for(&sg, &ds, &nm, &toks, &cut, &tree, c, &st, &cp, &bk, target_row, set);
+            let ek = bkinds_ext.build_ext(&bk, &c.tq, &sg, &ds, &nm);
+            let whole = cli.wants(D_MIR) || cli.wants(D_FLOW) || cli.wants(D_BORROW) || mir_run.reads_every_body(&sg, fl, &md, &ds, &nm, c);
+            let mir_run.Out.{ m: mut m, dg, found, found_dg, bad } = mb.build_run_for(&sg, &ds, &nm, &toks, &cut, &tree, c, &st, &cp, &bk, target_row, set, if cli.wants(D_FLOW) || cli.wants(D_BORROW) then Option::<mir_run.Judge>.None else Option.Some(mir_run.Judge.{ ek: &ek, whole: whole }));
             let (ice_b, unsup_b, unk_b) = mir_scan(&m);
             mir_ice = ice_b != mir.NONE;
             mir_unsup = unsup_b != mir.NONE;
@@ -1746,8 +1796,8 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             if mir_unsup { mir_why = string.String.from_str(dump_mir.refusal(mir.S_UNSUPPORTED, m.why.as_slice()[unsup_b as usize])); }
             if mir_unk { unk_why = string.String.from_str(mir.why_text(m.why.as_slice()[unk_b as usize])); }
             if cli.wants(D_MIR) { mir_out = Option.Some(dump_mir.mir_txt_diag(&m, &dg, &sg, &ds, &cut, &toks, &tree)); }
-            let ek = bkinds_ext.build_ext(&bk, &c.tq, &sg, &ds, &nm);
-            borrow_unsolved = diag_borrow.run_pass(&mut d, &m, &dg, &ek, &sg, &ds, &nm, c, &tree, &toks, &cut, &lx, set, cli.wants(D_FLOW), cli.wants(D_BORROW), &mut flow_out, &mut borrow_out);
+            let (full, full_dg) = if m.whole then (&m, &dg) else (&found, &found_dg);
+            borrow_unsolved = diag_borrow.run_pass(&mut d, full, full_dg, bad.as_slice(), &ek, &sg, &ds, &nm, c, &tree, &toks, &cut, &lx, set, cli.wants(D_FLOW), cli.wants(D_BORROW), &mut flow_out, &mut borrow_out);
             gpu_err.extend_from_slice(gpu_borrow.collect_mir_rules(&mut d, &m, &dg, &ek, &sg, &ds, &nm, c, &tree, &toks, &cut, &lx, set, &bk).as_slice());
             let held = held_clean(&d, c, &ds, &tree, &lx, set, &toks);
             let (n_checked, checked_known) = dump_stats.checked_for(&sg, &ds, &tree, c, target_row, held.as_slice());
@@ -1763,6 +1813,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             // after the dumps of the checker's tables are taken: the graph may make types
             // stage0's checker ends in the instantiation depth check, then builds the call graph
             // only when it found no instance past the depth
+            before_graph = d.len();
             let dp = inst_depth.check_for(&mut sg, &ds, fl, &md, &nm, &toks, &cut, &tree, c, &mut bk, target_row);
             // its E0902s are printed only where they are stage0's (`answered`), else the program is
             // refused
@@ -1774,6 +1825,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
                 }
             }
             let cg = if dp.fired() then callgraph.Graph.deep_for(ds.decls(), target_row) else callgraph.build_all_for(&mut sg, &ds, fl, &md, &nm, &toks, &cut, &tree, c, &mut bk, sizes.as_slice(), aligns.as_slice(), target_row);
+            if part && (dp.fired() || cg.capped || reach.missed(&ds, &c.fx, &cg)) { return Option.None; }
             // a graph that cut an instance: no check of it has an answer, and none runs on it;
             // stage0 rejects the program at its first cut (E0902 case `graph`), worded when this
             // cut is stage0's first and the depth check answered (else stage0 may have found an
@@ -1829,7 +1881,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             if sg.gpu.gt.present() && !dp.fired() && !cg.capped {
                 gpu_err.extend_from_slice(gpu_space.collect_shared_limit(&mut d, &cg, &kr, &sg, &ds, &md, &lx, set, &toks).as_slice());
                 gpu_err.extend_from_slice(gpu_borrow.collect_tiles(&mut d, &m, &dg, &ek, &cg, &kr, &sg, &ds, &nm, c, &tree, &toks, &cut, &lx, set).as_slice());
-                gpu_uniform.check(&mut d, &m, &dg, &cg, &kr, &sg, &ds, &nm, c, &tree, &toks, &cut, &lx, set);
+                gpu_uniform.check(&mut d, &m, &cg, &kr, &sg, &ds, &nm, c, &tree, &toks, &cut, &lx, set);
             }
             unsafety.mark(c, gpu_err.as_slice(), tc_facts.B_ERROR);
             if bytes.is_gpu_target(target_row) {
@@ -1855,12 +1907,15 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             stats.mark_timed(dump_stats.S_INHERITED, &mut clock, cg.nodes() as u64);
             d.close_stage(diag.AT_INHERITED);
             let pre_main = d.order(ft.rank.as_slice());
+            let graph_diags = d.len() - before_graph;
             if cli.is_build && !d.has_errors(pre_main.as_slice()) { emit_no_main(&mut d, &lib_check.Src.{ fl: fl, md: &md, ds: &ds, sg: &sg, nm: &nm, lx: &lx, set: set, toks: &toks }, is_wasm); }
+            before_graph = d.len() - graph_diags;
             let so_far = d.order(ft.rank.as_slice());
             let err_now = d.has_errors(so_far.as_slice());
             let body_err = effects_ir.any_body_error(c);
             if !borrow_unsolved && !mir_ice && ((body_err && unworded_body_error(&d, so_far.as_slice(), c, &sg, &ds, &tree, &lx, set, &toks, &res)) || sig_gap) { typeck_gap = true; }
             let mut kn_opt: Option<lw_known.Known> = Option.None;
+            let mut ext = cg_ext.none();
             if !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && !err_now && !body_err && !cg.capped {
                 let kn0 = lw_known.build(fl, &md, &ds, &nm, c);
                 // a selected suggestion class needs the effect set of every fn (the `stave effects`
@@ -1868,11 +1923,11 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
                 // never refuse a program `check` accepts
                 let mut wide = cli.suggest && cli.suggest_codes.len() > 0 && !cli.effects;
                 let before_fx = d.len();
-                let (mut st_fx, mut why_fx, mut msg_fx, mut sets_fx) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn0, &cg, &mut sg, &ds, fl, &md, &nm, set, &lx, &toks, &cut, &tree, c, &st, &cp, &m, x86, target_row, base, rec_fx != recursion.FX_STOP, cli.effects || wide);
+                let (mut st_fx, mut why_fx, mut msg_fx, mut sets_fx) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn0, &cg, &mut sg, &ds, fl, &md, &nm, set, &lx, &toks, &cut, &tree, c, &st, &cp, &m, x86, target_row, base, rec_fx != recursion.FX_STOP, cli.effects || wide, &mut ext);
                 if wide && cli.refuse_wide && d.len() == before_fx { st_fx = effects_ir.ST_UNSUPPORTED; }
                 if wide && st_fx != effects_ir.ST_OK && d.len() == before_fx {
                     wide = false;
-                    let (s2, w2, m2, x2) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn0, &cg, &mut sg, &ds, fl, &md, &nm, set, &lx, &toks, &cut, &tree, c, &st, &cp, &m, x86, target_row, base, rec_fx != recursion.FX_STOP, false);
+                    let (s2, w2, m2, x2) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn0, &cg, &mut sg, &ds, fl, &md, &nm, set, &lx, &toks, &cut, &tree, c, &st, &cp, &m, x86, target_row, base, rec_fx != recursion.FX_STOP, false, &mut ext);
                     st_fx = s2;
                     why_fx = w2;
                     msg_fx = m2;
@@ -1978,7 +2033,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             let can_lower = (cli.wants_ir_pipeline() || !cli.effects) && !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && rec_fx == recursion.FX_REPORT && !((cli.is_build || cli.tests) && mir_unk) && lir_state == lw.S_OK && !short.any() && !d.has_errors(after_ranks.as_slice()) && no_lib.len() == 0;
             if can_lower {
                 no_lower_lines = cli.is_build;
-                lower_and_emit(cli, fl, &md, &ds, &nm, set, &toks, &cut, &tree, &mut sg, c, &st, &cp, &cg, &mut m, &dg, &kr, kn_opt, lo_opt, bk_opt, x86, target_row, base, single, pkg_name.as_str(), has_run, run_stack, wasm_init, wasm_max, gpu_cfg, &mut lir_state, &mut lir_stage, &mut lir_msg, &mut lir_out, &mut ir_out, &mut opt_out, &mut has_elf, &mut elf_bytes, &mut out_path, &mut ir_err, &mut ir_err_code, &mut kept, &mut kept_gpu, &lx, &mut stats, &mut stack_out);
+                lower_and_emit(cli, fl, &md, &ds, &nm, set, &toks, &cut, &tree, &mut sg, c, &st, &cp, &cg, &mut m, &dg, &kr, kn_opt, ext, lo_opt, bk_opt, x86, target_row, base, single, pkg_name.as_str(), has_run, run_stack, wasm_init, wasm_max, gpu_cfg, &mut lir_state, &mut lir_stage, &mut lir_msg, &mut lir_out, &mut ir_out, &mut opt_out, &mut has_elf, &mut elf_bytes, &mut out_path, &mut ir_err, &mut ir_err_code, &mut kept, &mut kept_gpu, &lx, &mut stats, &mut stack_out);
             }
         }
         Option.None => {
@@ -1996,8 +2051,9 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     let rows = suggest.shown_rows(&d, d.order(ft.rank.as_slice()).as_slice());
     let shown = diag_out.render(&d, rows.as_slice(), &ft, set, cli.json);
     if d.bad.get() {
+        if part { return Option.None; }
         bytes.push_str(&mut err_buf, "stave: internal compiler error: a diagnostic could not be built from its registry template\n");
-        return BuildOut.{ code: fmt_cmd.EXIT_BUG, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: Option.None, effects: Option.None, loops: Option.None, dup: Option.None, lines: vec.Vec::<u8>.new(), stats: stats, shown: 0, observed: harness.Observed.new(), tests: harness.TestSet.new(), fixes: diag_out.Fixes.new() };
+        return Option.Some(BuildOut.{ code: fmt_cmd.EXIT_BUG, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: Option.None, effects: Option.None, loops: Option.None, dup: Option.None, lines: vec.Vec::<u8>.new(), stats: stats, shown: 0, observed: harness.Observed.new(), tests: harness.TestSet.new(), fixes: diag_out.Fixes.new() });
     }
     let has_errs = d.has_errors(rows.as_slice());
     let worded = worded_errors(&d, rows.as_slice());
@@ -2015,9 +2071,10 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     let stats_dump = if cli.wants(D_STATS) then Option.Some(stats.text()) else Option.None;
     let mut not_run = string.String.new();
     if cli.dump_dir.len() > 0 && !dump.write_dir(cli.dump_dir.as_str(), cli.dumps, past == holds.OVER_SIGS, over, sigs_ok, has_errs || typeck_gap || rec_fx != recursion.FX_REPORT, &lx, &toks, &cut, &tree, &nm, &res, &sg, &ds, &md, &kd, &tc, &mir_out, &flow_out, &borrow_out, &lir_out, &ir_out, &opt_out, &diags_dump, &stats_dump, &mut not_run, &mut err_buf) {
-        return BuildOut.{ code: fmt_cmd.EXIT_USAGE, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: Option.None, loops: Option.None, dup: Option.None, lines: vec.Vec::<u8>.new(), stats: stats, shown: n_shown, observed: observed, tests: harness.TestSet.new(), fixes: diag_out.Fixes.new() };
+        return Option.Some(BuildOut.{ code: fmt_cmd.EXIT_USAGE, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: Option.None, loops: Option.None, dup: Option.None, lines: vec.Vec::<u8>.new(), stats: stats, shown: n_shown, observed: observed, tests: harness.TestSet.new(), fixes: diag_out.Fixes.new() });
     }
     let final_code = resolve_status(cli.is_build || cli.tests, cli.conformance, no_lib.as_str(), sigs_ok, over, has_errs, worded, borrow_unsolved, mir_ice, mir_unsup, mir_unk, mir_why.as_str(), unk_why.as_str(), typeck_gap, &short, lir_state, lir_stage.as_str(), lir_msg.as_slice(), ir_err_code, ir_err.as_slice(), not_run.as_str(), &mut err_buf);
+    if part && (ds.missed() || d.len() != before_graph || (final_code != fmt_cmd.EXIT_OK && final_code != fmt_cmd.EXIT_USER)) { return Option.None; }
     // the summary's lines, left out under `--diagnostics json`
     let mut lines_out = vec.Vec::<u8>.new();
     if cli.summary && !cli.json {
@@ -2076,7 +2133,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
         fixes.skip_lo = sl;
         fixes.skip_hi = sh;
     }
-    return BuildOut.{ code: final_code, err: err_buf, has_elf: final_code == fmt_cmd.EXIT_OK && has_elf, elf: elf_bytes, out_path: out_path, lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: effects_said, loops: loops_said, dup: dup_said, lines: lines_out, stats: stats, shown: n_shown, observed: observed, tests: tests, fixes: fixes };
+    return Option.Some(BuildOut.{ code: final_code, err: err_buf, has_elf: final_code == fmt_cmd.EXIT_OK && has_elf, elf: elf_bytes, out_path: out_path, lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: effects_said, loops: loops_said, dup: dup_said, lines: lines_out, stats: stats, shown: n_shown, observed: observed, tests: tests, fixes: fixes });
 }
 
 // Discovers the packages and sources of `cli.root` (a checked root) with the library directory's

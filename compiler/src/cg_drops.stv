@@ -67,22 +67,10 @@ pub struct DropSt {
     pub stamp: u32,
     pub stk: vec.Vec<u32>,
     pub kids: vec.Vec<u32>,
-    pub d_own: vec.Vec<u32>,
-    pub d_ty: vec.Vec<u32>,
-    pub d_site: vec.Vec<u32>,
-    pub d_gty: vec.Vec<u32>,
-    pub d_dead: vec.Vec<bool>,
     pub glue: vec.Vec<u32>,
     pub gsite: vec.Vec<u32>,
     pub poison: bool,
-    pub grp_own: vec.Vec<u32>,
-    pub grp_ty: vec.Vec<u32>,
-    pub grp_site: vec.Vec<u32>,
-    pub grp_first: vec.Vec<u32>,
     pub part_tys: vec.Vec<u32>,
-    // the types as written a drop of the instance being read names that are no type of the
-    // table once substituted
-    pub missing: vec.Vec<u32>,
 }
 
 impl DropSt {
@@ -93,19 +81,41 @@ impl DropSt {
             stamp: 0,
             stk: vec.Vec::<u32>.new(),
             kids: vec.Vec::<u32>.new(),
+            glue: col.filled(nt, NONE),
+            gsite: col.filled(nt, NONE),
+            poison: false,
+            part_tys: vec.Vec::<u32>.new(),
+        };
+    }
+}
+
+pub struct BodyDrops {
+    d_own: vec.Vec<u32>,
+    d_ty: vec.Vec<u32>,
+    d_site: vec.Vec<u32>,
+    d_gty: vec.Vec<u32>,
+    d_dead: vec.Vec<bool>,
+    pub grp_own: vec.Vec<u32>,
+    pub grp_ty: vec.Vec<u32>,
+    pub grp_site: vec.Vec<u32>,
+    pub grp_first: vec.Vec<u32>,
+    // the types as written a drop of the instance being read names that are no type of the
+    // table once substituted
+    pub missing: vec.Vec<u32>,
+}
+
+impl BodyDrops {
+    pub fn new() -> BodyDrops {
+        return BodyDrops.{
             d_own: vec.Vec::<u32>.new(),
             d_ty: vec.Vec::<u32>.new(),
             d_site: vec.Vec::<u32>.new(),
             d_gty: vec.Vec::<u32>.new(),
             d_dead: vec.Vec::<bool>.new(),
-            glue: col.filled(nt, NONE),
-            gsite: col.filled(nt, NONE),
-            poison: false,
             grp_own: vec.Vec::<u32>.new(),
             grp_ty: vec.Vec::<u32>.new(),
             grp_site: vec.Vec::<u32>.new(),
             grp_first: vec.Vec::<u32>.new(),
-            part_tys: vec.Vec::<u32>.new(),
             missing: vec.Vec::<u32>.new(),
         };
     }
@@ -242,23 +252,17 @@ pub fn made_value(fx: &tc_facts.Facts, ix: &inst.In, r: usize) -> (u32, u32) {
 
 // Collects and groups the drops of fn node n's body into `ds.grp_*`; returns whether any drop
 // had an unknown type (`unk`).
-pub fn collect_body_drops(x: &In, ds: &mut DropSt, st_ix: &mut inst.St, ranges: &cg_whole.BodyRanges, open: &mut [bool], d: u32, n: u32, rows: &[u32]) -> bool {
-    let tree = x.tree;
-    let top = tree.item_node.as_slice()[x.ds.item.as_slice()[d as usize] as usize] as usize + x.ds.node.as_slice()[d as usize] as usize;
-    let lo = top - tree.size.as_slice()[top] as usize;
+pub fn collect_body_drops(x: &In, ds: &mut BodyDrops, st_ix: &mut inst.St, ranges: &cg_whole.BodyRanges, open: &mut [bool], binds: &[u32], n: u32, rows: &[u32]) -> bool {
     ds.d_own.clear();
     ds.d_ty.clear();
     ds.d_site.clear();
     ds.d_gty.clear();
     ds.d_dead.clear();
-    ds.grp_own.clear();
-    ds.grp_ty.clear();
-    ds.grp_site.clear();
-    ds.grp_first.clear();
+    ds.missing.clear();
     let mut unk = false;
-    for r in lo..top {
-        let a = tree.tok.as_slice()[r];
-        if !binds(x.t, tree.kind.as_slice()[r], a) { continue; }
+    for i in 0..binds.len() {
+        let r = binds[i] as usize;
+        let a = x.tree.tok.as_slice()[r];
         let o = cg_whole.owner_of(ranges, n, a);
         let dead = cg_whole.is_dead(ranges, o, a);
         if !owned(x, ds, st_ix, open, o, x.loc[r], a, dead) { unk = true; }
@@ -290,85 +294,25 @@ pub fn group_drops(own: &[u32], ty: &[u32], site: &[u32], gty: &[u32], dead: &[b
     g_site.clear();
     g_first.clear();
     let m = own.len();
-    if m == 0 { return; }
-    if m == 1 {
-        g_own.push(own[0]);
-        g_ty.push(ty[0]);
-        g_site.push(if dead[0] then NONE else site[0]);
-        g_first.push(site[0]);
-        return;
+    let mut few: [u32; cg_whole.FEW] = [0; cg_whole.FEW];
+    let mut many = vec.Vec::<u32>.new();
+    let short = m <= few.len();
+    if !short { many = drop_order(own, ty, site); }
+    let ord = if short then &mut few[0..m] else many.as_mut_slice();
+    if short {
+        for j in 0..m { ord[j] = j as% u32; }
+        let _ = cg_whole.sort_few(ord, fn(a: u32, b: u32) -> bool { return drop_before(own, ty, site, a as usize, b as usize); });
     }
-    if m <= 32 {
-        let mut ord: [u32; 32] = [0; 32];
-        for i in 0..m {
-            ord[i] = i as% u32;
-        }
-        for j in 1..m {
-            let cur = ord[j];
-            let co = own[cur as usize];
-            let ct = ty[cur as usize];
-            let cs = site[cur as usize];
-            let mut k = j;
-            while k > 0 {
-                let prev = ord[k - 1] as usize;
-                let po = own[prev];
-                let pt = ty[prev];
-                let before = co < po || (co == po && (ct < pt || (ct == pt && cs < site[prev])));
-                if !before { break; }
-                ord[k] = ord[k - 1];
-                k = k - 1;
-            }
-            ord[k] = cur;
-        }
-        let mut j: usize = 0;
-        while j < m {
-            let i0 = ord[j] as usize;
-            let ko = own[i0];
-            let kt = ty[i0];
-            let mut live = NONE;
-            let mut live_gty = NONE;
-            let mut first = site[i0];
-            let mut k = j;
-            while k < m {
-                let i = ord[k] as usize;
-                if own[i] != ko || ty[i] != kt { break; }
-                if site[i] == SITE_UNKNOWN || gty[i] != gty[i0] { first = SITE_UNKNOWN; }
-                if !dead[i] {
-                    if live == NONE { live = site[i]; }
-                    if site[i] == SITE_UNKNOWN || (live_gty != NONE && gty[i] != live_gty) { live = SITE_UNKNOWN; }
-                    live_gty = gty[i];
-                }
-                k = k + 1;
-            }
-            g_own.push(ko);
-            g_ty.push(kt);
-            g_site.push(live);
-            g_first.push(first);
-            j = k;
-        }
-        return;
-    }
-    let mut keys = vec.Vec::<u64>.with_capacity(m);
-    for i in 0..m {
-        keys.push(site[i] as u64);
-    }
-    let p1 = sort.sort_perm(keys.as_slice());
-    keys.clear();
-    for j in 0..m {
-        let i = p1.as_slice()[j] as usize;
-        keys.push(search.pair(own[i], ty[i]));
-    }
-    let p2 = sort.sort_perm(keys.as_slice());
     let mut j: usize = 0;
     while j < m {
-        let i0 = p1.as_slice()[p2.as_slice()[j] as usize] as usize;
-        let key = keys.as_slice()[p2.as_slice()[j] as usize];
+        let i0 = ord[j] as usize;
         let mut live = NONE;
         let mut live_gty = NONE;
         let mut first = site[i0];
         let mut k = j;
-        while k < m && keys.as_slice()[p2.as_slice()[k] as usize] == key {
-            let i = p1.as_slice()[p2.as_slice()[k] as usize] as usize;
+        while k < m {
+            let i = ord[k] as usize;
+            if own[i] != own[i0] || ty[i] != ty[i0] { break; }
             if site[i] == SITE_UNKNOWN || gty[i] != gty[i0] { first = SITE_UNKNOWN; }
             if !dead[i] {
                 if live == NONE { live = site[i]; }
@@ -385,9 +329,30 @@ pub fn group_drops(own: &[u32], ty: &[u32], site: &[u32], gty: &[u32], dead: &[b
     }
 }
 
+fn drop_before(own: &[u32], ty: &[u32], site: &[u32], a: usize, b: usize) -> bool {
+    if own[a] != own[b] { return own[a] < own[b]; }
+    if ty[a] != ty[b] { return ty[a] < ty[b]; }
+    return site[a] < site[b];
+}
+
+fn drop_order(own: &[u32], ty: &[u32], site: &[u32]) -> vec.Vec<u32> {
+    let by_site = sort.sort_perm(site);
+    let mut keys = vec.Vec::<u64>.with_capacity(site.len());
+    for j in 0..by_site.len() {
+        let i = by_site.as_slice()[j] as usize;
+        keys.push(search.pair(own[i], ty[i]));
+    }
+    let mut ord = sort.sort_perm(keys.as_slice());
+    for j in 0..ord.len() {
+        let i = by_site.as_slice()[ord.as_slice()[j] as usize];
+        ord.as_mut_slice()[j] = i;
+    }
+    return ord;
+}
+
 // Records that owner o may drop a value of type gty (as written; in the instance being read) at
 // site (dead: in an arm the instance never runs): false when ty is not known (o is open then).
-fn owned(x: &In, ds: &mut DropSt, st_ix: &mut inst.St, open: &mut [bool], o: u32, gty: u32, site: u32, dead: bool) -> bool {
+fn owned(x: &In, ds: &mut BodyDrops, st_ix: &mut inst.St, open: &mut [bool], o: u32, gty: u32, site: u32, dead: bool) -> bool {
     let tab = &x.sg.cx.tab;
     let gtag = tab.tag_of(gty);
     if (gty as usize) < tab.len() && gtag != types.TK_ADT && gtag != types.TK_TUPLE && gtag != types.TK_ARRAY && gtag != types.TK_PARAM { return true; }
@@ -792,16 +757,16 @@ fn bound_one(tab: &types.Table, sizes: &[u64], aligns: &[u64], parts: &layout.Pa
 }
 
 // Whether the body of fn decl d stays within stage0's byte limits by bound ub.
-pub fn within_limits(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, ix: &inst.In, st_ix: &mut inst.St, loc: &[u32], nty: &[u32], ub: &[u64], d: u32) -> bool {
-    let (par, own) = ix.gens(d);
+pub fn within_limits(x: &In, st_ix: &mut inst.St, ub: &[u64], d: u32) -> bool {
+    let (par, own) = x.ix.gens(d);
     let generic = par + own > 0;
-    let top = tree.item_node.as_slice()[ds.item.as_slice()[d as usize] as usize] as usize + ds.node.as_slice()[d as usize] as usize;
-    let lo = top - tree.size.as_slice()[top] as usize;
-    let mut sum = concrete_bytes(sg, ix, st_ix, ub, sg.cx.ty.as_slice()[d as usize], generic);
+    let top = x.tree.item_node.as_slice()[x.ds.item.as_slice()[d as usize] as usize] as usize + x.ds.node.as_slice()[d as usize] as usize;
+    let lo = top - x.tree.size.as_slice()[top] as usize;
+    let mut sum = concrete_bytes(x, st_ix, ub, x.sg.cx.ty.as_slice()[d as usize], generic);
     if sum == NO_SIZE || sum *| 4 > MAX_FRAME_BYTES { return false; }
     for r in lo..top + 1 {
-        sum = sum +| concrete_bytes(sg, ix, st_ix, ub, nty[r], generic);
-        sum = sum +| concrete_bytes(sg, ix, st_ix, ub, loc[r], generic);
+        sum = sum +| concrete_bytes(x, st_ix, ub, x.nty[r], generic);
+        sum = sum +| concrete_bytes(x, st_ix, ub, x.loc[r], generic);
         // a call's receiver taken by reference: a pointer no node has as its type
         sum = sum +| 16;
         if sum == NO_SIZE || sum *| 4 > MAX_FRAME_BYTES { return false; }
@@ -810,9 +775,9 @@ pub fn within_limits(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, ix: &inst
 }
 
 // `value_bytes` of type t, 0 for a type with generic params in a generic body.
-fn concrete_bytes(sg: &sigs.Sigs, ix: &inst.In, st_ix: &mut inst.St, ub: &[u64], t: u32, generic: bool) -> u64 {
+fn concrete_bytes(x: &In, st_ix: &mut inst.St, ub: &[u64], t: u32, generic: bool) -> u64 {
     if t == NONE || t == UNK { return 0; }
-    if generic && ix.has_params(&sg.cx.tab, st_ix, t) { return 0; }
+    if generic && x.ix.has_params(&x.sg.cx.tab, st_ix, t) { return 0; }
     return value_bytes(ub, t);
 }
 

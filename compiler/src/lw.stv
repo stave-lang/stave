@@ -15,8 +15,6 @@
 // types are interned into it), the trait solver and ADT parts (`tq`), the kinds (`bk`), the
 // instance facts (`ix`), the instance keys (`keys`: its own, a node per job; the call graph's
 // are another run's), the jobs and their output (`jobs`). `In` is everything else, read-only.
-// `x.sg.cx.tab` is the empty table while lowering runs: no lowering file reads it (a fn of
-// another module that takes the signatures and the table gets `x.sg` and `&mut self.tab`).
 // Per job: the locals and temporaries (`l_*`, `t_*`: the owners), the instance, the scratch
 // lists. Per fn being built (the job's fn, or a closure body inside it): `f` (`lw_fn_st.Fs`);
 // the fns around a closure body wait on `fstack`.
@@ -1070,13 +1068,16 @@ impl Lower {
     // place below the top keeps the steps it got while values lay above it.
     pub fn pop_value(&mut self) {
         let n = self.e_kind.len() - 1;
+        let all = self.pj_kind.len();
         let mut keep: usize = 0;
-        for i in 0..n {
+        let mut i = n;
+        while i > 0 && keep < all {
+            i = i - 1;
             let pn = self.e_pn.as_slice()[i] as usize;
             let hi = self.e_plo.as_slice()[i] as usize + pn;
             if pn > 0 && hi > keep { keep = hi; }
         }
-        self.cut_proj(keep);
+        if keep < all { self.cut_proj(keep); }
         self.e_kind.truncate(n);
         self.e_op.truncate(n);
         self.e_ty.truncate(n);

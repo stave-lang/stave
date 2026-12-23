@@ -1,0 +1,149 @@
+import blocks;
+import facts;
+import ir.bytes;
+import ir.load;
+import ir.model;
+import ir.read;
+import prims.col;
+import std.cmp;
+import std.debug;
+import std.vec;
+
+const NONE: u32 = blocks.NONE;
+
+struct Reads {
+    v: vec.Vec<u32>,
+    row: vec.Vec<u32>,
+    lo: vec.Vec<u32>,
+}
+
+fn reads_by_operand_row(m: &model.Module, f: usize) -> Reads {
+    let bd = blocks.body(m, f);
+    let mut out = Reads.{ v: vec.Vec::<u32>.new(), row: vec.Vec::<u32>.new(), lo: vec.Vec::<u32>.new() };
+    for b in 0..bd.nb {
+        out.lo.push(out.v.len() as% u32);
+        let (il, ih) = bd.insts(m, b);
+        let mut opnds = vec.Vec::<(u32, u32)>.new();
+        for i in il..ih {
+            for o in 0..m.ins_opnd_n[i] { opnds.push((m.ins_opnd_lo[i] + o, i as% u32)); }
+        }
+        if m.blk_topnd[bd.blo + b] != NONE { opnds.push((m.blk_topnd[bd.blo + b], ih as% u32)); }
+        let (tl, th) = bd.targets(m, b);
+        for t in tl..th {
+            for o in 0..m.tgt_opnd_n[t] { opnds.push((m.tgt_opnd_lo[t] + o, ih as% u32)); }
+        }
+        for k in 0..opnds.len() {
+            let (o, row) = opnds[k];
+            let v = blocks.value_of(m, o as usize);
+            if v == NONE { continue; }
+            out.v.push(v);
+            out.row.push(row);
+        }
+    }
+    out.lo.push(out.v.len() as% u32);
+    return out;
+}
+
+fn check(m: &model.Module, f: usize) {
+    let bd = blocks.body(m, f);
+    let g = blocks.edges(m, f);
+    let fa = facts.of(m, f, g.reach.as_slice());
+    let rd = reads_by_operand_row(m, f);
+    debug.assert(fa.use_v.as_slice().eq(rd.v.as_slice()), "the values read, in reading order");
+    debug.assert(fa.use_row.as_slice().eq(rd.row.as_slice()), "the rows that read them");
+    debug.assert(fa.use_lo.as_slice().eq(rd.lo.as_slice()), "one run per block");
+    let mut def_block = col.filled(bd.nv, NONE);
+    let mut def_row = col.filled(bd.nv, NONE);
+    for b in 0..bd.nb {
+        let (p0, pn) = bd.params(m, b);
+        for p in p0..p0 + pn { def_block[p as usize] = b as% u32; }
+        let (il, ih) = bd.insts(m, b);
+        for i in il..ih {
+            if m.ins_res[i] == NONE { continue; }
+            def_block[m.ins_res[i] as usize] = b as% u32;
+            def_row[m.ins_res[i] as usize] = i as% u32;
+        }
+    }
+    debug.assert(fa.def_block.as_slice().eq(def_block.as_slice()), "the defining blocks");
+    debug.assert(fa.def_row.as_slice().eq(def_row.as_slice()), "the defining instructions, none for a param");
+    for v in 0..bd.nv {
+        let mut n: u32 = 0;
+        let mut outside = false;
+        let mut escapes = false;
+        let mut used = false;
+        for b in 0..bd.nb {
+            let (lo, hi) = fa.block_uses(b);
+            for j in lo..hi {
+                if rd.v[j] as usize != v { continue; }
+                n = n + 1;
+                let other = def_block[v] as usize != b;
+                if other { outside = true; }
+                if g.reach[b] {
+                    used = true;
+                    if other { escapes = true; }
+                }
+            }
+        }
+        debug.assert(fa.reads[v] as u32 == cmp.min(n, 255), "every read counts, reachable or not, up to 255");
+        debug.assert(fa.outside[v] == outside, "read in another block");
+        debug.assert(fa.escapes[v] == escapes, "read in another reachable block");
+        debug.assert(fa.used[v] == used, "read in a reachable block");
+    }
+}
+
+fn loaded(body: &[&str]) -> read.Loaded {
+    let mut o = vec.Vec::<u8>.new();
+    bytes.push_str(&mut o, "stave.ir 4 \"x86_64-linux-v2\" release opt\ntype t0 int u 64\ntype t1 bool\n");
+    for i in 0..body.len() {
+        bytes.push_str(&mut o, body[i]);
+        o.push(10);
+    }
+    let ld = load.load(o.as_slice());
+    debug.assert(ld.ok(), "the test module loads");
+    return ld;
+}
+
+test fn facts_of_a_body_without_instructions() {
+    let lines = ["fn @0 t.empty() {", "b0():", "  ret", "}", "fn @1 t.id(t0) -> t0 {", "b0(%0: t0):", "  ret %0", "}"];
+    let ld = loaded(&lines);
+    check(&ld.m, 0);
+    check(&ld.m, 1);
+}
+
+test fn facts_of_an_irreducible_loop() {
+    let lines = ["fn @0 t.two_entries(t0, t1) -> t0 {", "b0(%0: t0, %1: t1):", "  cbr %1 b1(%0) b2(%0)", "b1(%2: t0):", "  %3 = add.wrap t0 %2 %0", "  %4 = lt t1 %3 100", "  cbr %4 b2(%3) b3()", "b2(%5: t0):", "  %6 = add.wrap t0 %5 %5", "  br b1(%6)", "b3():", "  ret %3", "}"];
+    let ld = loaded(&lines);
+    let m = &ld.m;
+    check(m, 0);
+    debug.assert(blocks.order(m, 0).as_slice().eq(blocks.order_in(m, 0, &blocks.edges(m, 0)).as_slice()), "one order");
+    debug.assert(blocks.order(m, 0).len() == 4, "every block once");
+}
+
+test fn reads_of_a_block_no_edge_reaches() {
+    let lines = ["fn @0 t.cut(t0, t1) -> t0 {", "b0(%0: t0, %1: t1):", "  cbr %1 b1() b2()", "b1():", "  ret %0", "b2():", "  %2 = add.wrap t0 %0 %0", "  ret %2", "}"];
+    let ld = loaded(&lines);
+    check(&ld.m, 0);
+    let fa = facts.of(&ld.m, 0, &[true, false, false]);
+    debug.assert(fa.reads.as_slice().eq(&[3u8, 1, 1]), "counted everywhere");
+    debug.assert(fa.outside.as_slice().eq(&[true, false, false]), "outside its block, reachable or not");
+    debug.assert(fa.escapes.as_slice().eq(&[false, false, false]), "no reachable block reads %0");
+    debug.assert(fa.used.as_slice().eq(&[false, true, false]), "only b0's own read is reachable");
+}
+
+test fn reads_saturate() {
+    let mut o = vec.Vec::<u8>.new();
+    bytes.push_str(&mut o, "stave.ir 4 \"x86_64-linux-v2\" release opt\ntype t0 int u 64\ntype t1 bool\nfn @0 t.many(t0) -> t0 {\nb0(%0: t0):\n");
+    for k in 1..301u32 {
+        bytes.push_str(&mut o, "  %");
+        bytes.push_u32(&mut o, k);
+        bytes.push_str(&mut o, " = add.wrap t0 %0 %");
+        bytes.push_u32(&mut o, k - 1);
+        o.push(10);
+    }
+    bytes.push_str(&mut o, "  ret %300\n}\n");
+    let ld = load.load(o.as_slice());
+    debug.assert(ld.ok(), "the test module loads");
+    check(&ld.m, 0);
+    let g = blocks.edges(&ld.m, 0);
+    debug.assert(facts.of(&ld.m, 0, g.reach.as_slice()).reads[0] == 255, "301 reads");
+}

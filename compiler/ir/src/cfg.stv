@@ -1,13 +1,8 @@
-// The control flow of one body: reachability, CSR edges, unique-predecessor branch edges, DFS
-// postorder / RPO / back edges, Cooper-Harvey-Kennedy immediate dominators, dominator-tree DFS
-// intervals (tin / tout), and loop nesting depths.
-//
-// Blocks are local to the fn: block k is the model's block row `fn_blk_lo + k`.
-import canon;
 import model;
 import prims.col;
 import prims.scan;
 import std.idx;
+import std.mem;
 import std.vec;
 
 const NONE: u32 = idx.NONE;
@@ -33,73 +28,129 @@ pub struct Cfg {
     pub depth: vec.Vec<u8>,
 }
 
-// Depth-first search from b0 over CSR adjacency `(off, succ)`, successors in row order: appends
-// postorder to `post`, and edges whose target is currently active on the DFS stack to `back_from`
-// / `back_to`.
-pub fn dfs_post(off: &[u32], succ: &[u32], nb: usize, post: &mut vec.Vec<u32>, back_from: &mut vec.Vec<u32>, back_to: &mut vec.Vec<u32>) {
-    if nb == 0 { return; }
-    let mut state = col.filled(nb, 0u8);
-    let mut sv = vec.Vec::<u32>.new();
-    let mut se = vec.Vec::<u32>.new();
-    state.as_mut_slice()[0] = 1;
-    sv.push(0);
-    se.push(off[0]);
-    while sv.len() > 0 {
-        let top = sv.len() - 1;
-        let x = sv.as_slice()[top] as usize;
-        let e = se.as_slice()[top];
-        if e < off[x + 1] {
-            se.as_mut_slice()[top] = e + 1;
-            let y = succ[e as usize];
-            let st = state.as_slice()[y as usize];
-            if st == 0 {
-                state.as_mut_slice()[y as usize] = 1;
-                sv.push(y);
-                se.push(off[y as usize]);
-            } else if st == 1 {
-                back_from.push(x as% u32);
-                back_to.push(y);
+pub struct Work {
+    seen: vec.Vec<bool>,
+    done: vec.Vec<bool>,
+    at: vec.Vec<u32>,
+    num: vec.Vec<u32>,
+    order: vec.Vec<u32>,
+    up: vec.Vec<u32>,
+    dom: vec.Vec<u32>,
+    anc: vec.Vec<u32>,
+    semi: vec.Vec<u32>,
+    label: vec.Vec<u32>,
+    stk: vec.Vec<u32>,
+}
+
+impl Work {
+    pub fn new() -> Work {
+        return Work.{
+            seen: vec.Vec::<bool>.new(),
+            done: vec.Vec::<bool>.new(),
+            at: vec.Vec::<u32>.new(),
+            num: vec.Vec::<u32>.new(),
+            order: vec.Vec::<u32>.new(),
+            up: vec.Vec::<u32>.new(),
+            dom: vec.Vec::<u32>.new(),
+            anc: vec.Vec::<u32>.new(),
+            semi: vec.Vec::<u32>.new(),
+            label: vec.Vec::<u32>.new(),
+            stk: vec.Vec::<u32>.new(),
+        };
+    }
+
+    fn search(&mut self, lo: &[u32], n: &[u32], to: &[u32], post: &mut vec.Vec<u32>, back_from: &mut vec.Vec<u32>, back_to: &mut vec.Vec<u32>) {
+        let nb = lo.len();
+        col.refill(&mut self.seen, nb, false);
+        col.refill(&mut self.done, nb, false);
+        col.refill(&mut self.num, nb, NONE);
+        col.refill(&mut self.at, nb, 0u32);
+        col.refill(&mut self.order, nb, 0u32);
+        col.refill(&mut self.up, nb, 0u32);
+        col.refill(&mut self.stk, nb, 0u32);
+        col.refill(post, nb, 0u32);
+        if nb == 0 { return; }
+        let seen = self.seen.as_mut_slice();
+        let done = self.done.as_mut_slice();
+        let num = self.num.as_mut_slice();
+        let at = self.at.as_mut_slice();
+        let order = self.order.as_mut_slice();
+        let up = self.up.as_mut_slice();
+        let stk = self.stk.as_mut_slice();
+        let out = post.as_mut_slice();
+        seen[0] = true;
+        num[0] = 0;
+        let mut x: usize = 0;
+        let mut depth: usize = 0;
+        let mut met: usize = 1;
+        let mut left: usize = 0;
+        loop {
+            let e = at[x];
+            if e < n[x] {
+                at[x] = e + 1;
+                let y = to[(lo[x] + e) as usize] as usize;
+                if y >= nb { continue; }
+                if !seen[y] {
+                    seen[y] = true;
+                    num[y] = met as% u32;
+                    order[met] = y as% u32;
+                    up[met] = num[x];
+                    met = met + 1;
+                    stk[depth] = x as% u32;
+                    depth = depth + 1;
+                    x = y;
+                } else if !done[y] {
+                    back_from.push(x as% u32);
+                    back_to.push(y as% u32);
+                }
+                continue;
             }
-            continue;
+            done[x] = true;
+            out[left] = x as% u32;
+            left = left + 1;
+            if depth == 0 { break; }
+            depth = depth - 1;
+            x = stk[depth] as usize;
         }
-        state.as_mut_slice()[x] = 2;
-        post.push(x as% u32);
-        sv.truncate(top);
-        se.truncate(top);
+        self.order.truncate(met);
+        self.up.truncate(met);
+        post.truncate(left);
+    }
+
+    fn least(&mut self, v: usize, stop: u32) -> usize {
+        let anc = self.anc.as_mut_slice();
+        let label = self.label.as_mut_slice();
+        let semi = self.semi.as_slice();
+        self.stk.clear();
+        let mut x = v;
+        while anc[x] >= stop {
+            self.stk.push(x as% u32);
+            x = anc[x] as usize;
+        }
+        let top = anc[x];
+        let mut best = label[x];
+        while self.stk.len() > 0 {
+            let k = self.stk.len() - 1;
+            let y = self.stk.as_slice()[k] as usize;
+            self.stk.truncate(k);
+            anc[y] = top;
+            if semi[best as usize] < semi[label[y] as usize] { label[y] = best; } else { best = label[y]; }
+        }
+        return best as usize;
     }
 }
 
-// The control flow of fn f's body.
+pub fn dfs_post(off: &[u32], succ: &[u32], nb: usize, post: &mut vec.Vec<u32>, back_from: &mut vec.Vec<u32>, back_to: &mut vec.Vec<u32>) {
+    let mut n = vec.Vec::<u32>.with_capacity(nb);
+    for b in 0..nb { n.push(off[b + 1] - off[b]); }
+    let mut w = Work.new();
+    w.search(&off[0..nb], n.as_slice(), succ, post, back_from, back_to);
+}
+
 pub fn of(m: &model.Module, f: usize) -> Cfg {
-    let lo = m.fn_blk_lo.as_slice()[f] as usize;
-    let nb = m.fn_blk_n.as_slice()[f] as usize;
-    let mut g = Cfg.{
-        nb: nb,
-        reach: canon.reached(m, lo, nb),
-        succ_off: vec.Vec::<u32>.with_capacity(nb + 1),
-        succ: vec.Vec::<u32>.new(),
-        pred_off: vec.Vec::<u32>.new(),
-        pred: vec.Vec::<u32>.new(),
-        single_from: col.filled(nb, NONE),
-        single_then: col.filled(nb, false),
-        post: vec.Vec::<u32>.with_capacity(nb),
-        rpo: vec.Vec::<u32>.with_capacity(nb),
-        back_from: vec.Vec::<u32>.new(),
-        back_to: vec.Vec::<u32>.new(),
-        idom: col.filled(nb, NONE),
-        kid_off: vec.Vec::<u32>.new(),
-        kid: vec.Vec::<u32>.new(),
-        tin: col.filled(nb, 0u32),
-        tout: col.filled(nb, 0u32),
-        depth: col.filled(nb, 0u8),
-    };
-    g.edges(m, lo);
-    g.single_edges(m, lo);
-    g.search();
-    g.dominators();
-    g.tree();
-    g.intervals();
-    g.loop_depth();
+    let mut g = Cfg.new();
+    let mut w = Work.new();
+    g.set_all(m, f, &mut w);
     return g;
 }
 
@@ -144,166 +195,226 @@ impl Cfg {
         return (true, top, self.single_then.as_slice()[t]);
     }
 
-    fn edges(&mut self, m: &model.Module, lo: usize) {
-        let nb = self.nb;
-        let mut cnt = col.filled(nb, 0u32);
+    pub fn new() -> Cfg {
+        return Cfg.{
+            nb: 0,
+            reach: vec.Vec::<bool>.new(),
+            succ_off: vec.Vec::<u32>.new(),
+            succ: vec.Vec::<u32>.new(),
+            pred_off: vec.Vec::<u32>.new(),
+            pred: vec.Vec::<u32>.new(),
+            single_from: vec.Vec::<u32>.new(),
+            single_then: vec.Vec::<bool>.new(),
+            post: vec.Vec::<u32>.new(),
+            rpo: vec.Vec::<u32>.new(),
+            back_from: vec.Vec::<u32>.new(),
+            back_to: vec.Vec::<u32>.new(),
+            idom: vec.Vec::<u32>.new(),
+            kid_off: vec.Vec::<u32>.new(),
+            kid: vec.Vec::<u32>.new(),
+            tin: vec.Vec::<u32>.new(),
+            tout: vec.Vec::<u32>.new(),
+            depth: vec.Vec::<u8>.new(),
+        };
+    }
+
+    pub fn set(&mut self, m: &model.Module, f: usize, w: &mut Work) {
+        self.flow(m, f, w);
+        self.single_edges(m, m.fn_blk_lo.as_slice()[f] as usize);
+        self.doms(w);
+        self.tree(w);
+    }
+
+    pub fn set_all(&mut self, m: &model.Module, f: usize, w: &mut Work) {
+        self.set(m, f, w);
+        self.loop_depth(w);
+    }
+
+    pub fn flow(&mut self, m: &model.Module, f: usize, w: &mut Work) {
+        let lo = m.fn_blk_lo.as_slice()[f] as usize;
+        let nb = m.fn_blk_n.as_slice()[f] as usize;
+        let tlo = &m.blk_tgt_lo.as_slice()[lo..lo + nb];
+        let tn = &m.blk_tgt_n.as_slice()[lo..lo + nb];
+        let tgt = m.tgt_blk.as_slice();
+        self.nb = nb;
+        self.back_from.clear();
+        self.back_to.clear();
+        w.search(tlo, tn, tgt, &mut self.post, &mut self.back_from, &mut self.back_to);
+        mem.swap(&mut self.reach, &mut w.seen);
+        let reach = self.reach.as_slice();
+        let n = self.post.len();
+        col.refill(&mut self.rpo, n, 0u32);
+        let post = self.post.as_slice();
+        let rpo = self.rpo.as_mut_slice();
+        for k in 0..n { rpo[k] = post[n - 1 - k]; }
+        let mut edges: u32 = 0;
         for b in 0..nb {
-            self.succ_off.push(col.ids(self.succ.len()));
-            if !self.reach.as_slice()[b] { continue; }
-            let tl = m.blk_tgt_lo.as_slice()[lo + b] as usize;
-            for t in tl..tl + m.blk_tgt_n.as_slice()[lo + b] as usize {
-                let y = m.tgt_blk.as_slice()[t];
-                if y as usize >= nb { continue; }
-                self.succ.push(y);
-                let c = cnt.as_slice()[y as usize] + 1;
-                cnt.as_mut_slice()[y as usize] = c;
+            if reach[b] { edges = edges + tn[b]; }
+        }
+        col.refill(&mut self.succ_off, nb + 1, 0u32);
+        col.refill(&mut self.succ, edges as usize, 0u32);
+        col.refill(&mut self.pred_off, nb + 1, 0u32);
+        let succ_off = self.succ_off.as_mut_slice();
+        let succ = self.succ.as_mut_slice();
+        let pred_off = self.pred_off.as_mut_slice();
+        let mut e: usize = 0;
+        for b in 0..nb {
+            succ_off[b] = e as% u32;
+            if !reach[b] { continue; }
+            for t in tlo[b] as usize..(tlo[b] + tn[b]) as usize {
+                let y = tgt[t] as usize;
+                if y >= nb { continue; }
+                succ[e] = y as% u32;
+                e = e + 1;
+                pred_off[y] = pred_off[y] + 1;
             }
         }
-        self.succ_off.push(col.ids(self.succ.len()));
-        self.pred_off = scan.offsets(cnt.as_slice());
-        let mut at = vec.Vec::<u32>.with_capacity(nb);
-        at.extend_from_slice(&self.pred_off.as_slice()[0..nb]);
-        self.pred = col.filled(self.succ.len(), 0u32);
-        for b in 0..nb {
-            for e in self.succ_off.as_slice()[b] as usize..self.succ_off.as_slice()[b + 1] as usize {
-                let y = self.succ.as_slice()[e] as usize;
-                let a = at.as_slice()[y] as usize;
-                self.pred.as_mut_slice()[a] = b as% u32;
-                at.as_mut_slice()[y] = a as% u32 + 1;
+        succ_off[nb] = e as% u32;
+        let _ = scan.inclusive_in_place(pred_off);
+        col.refill(&mut self.pred, e, 0u32);
+        let pred = self.pred.as_mut_slice();
+        let mut b = nb;
+        while b > 0 {
+            b = b - 1;
+            for k in succ_off[b] as usize..succ_off[b + 1] as usize {
+                let y = succ[k] as usize;
+                let at = pred_off[y] - 1;
+                pred_off[y] = at;
+                pred[at as usize] = b as% u32;
             }
         }
+        self.succ.truncate(e);
     }
 
     fn single_edges(&mut self, m: &model.Module, lo: usize) {
-        for t in 1..self.nb {
-            let ps = self.preds(t);
-            if ps.len() != 1 { continue; }
-            let u = ps[0];
-            self.single_from.as_mut_slice()[t] = u;
+        let nb = self.nb;
+        col.refill(&mut self.single_from, nb, NONE);
+        col.refill(&mut self.single_then, nb, false);
+        let from_b = self.single_from.as_mut_slice();
+        let side = self.single_then.as_mut_slice();
+        let off = self.pred_off.as_slice();
+        let pred = self.pred.as_slice();
+        for t in 1..nb {
+            if off[t + 1] - off[t] != 1 { continue; }
+            let u = pred[off[t] as usize];
+            from_b[t] = u;
             let b = lo + u as usize;
             if m.blk_tkind.as_slice()[b] == model.TM_CBR && m.blk_tgt_n.as_slice()[b] >= 2 {
                 let tl = m.blk_tgt_lo.as_slice()[b] as usize;
                 let th = m.tgt_blk.as_slice()[tl] as usize;
-                let el = m.tgt_blk.as_slice()[tl + 1] as usize;
-                if th != el && th == t {
-                    self.single_then.as_mut_slice()[t] = true;
-                }
+                side[t] = th == t && m.tgt_blk.as_slice()[tl + 1] as usize != t;
             }
         }
     }
 
-    fn search(&mut self) {
-        dfs_post(self.succ_off.as_slice(), self.succ.as_slice(), self.nb, &mut self.post, &mut self.back_from, &mut self.back_to);
-        let mut k = self.post.len();
-        while k > 0 {
-            k = k - 1;
-            let b = self.post.as_slice()[k];
-            self.rpo.push(b);
-        }
-    }
-
-    fn dominators(&mut self) {
-        let nb = self.nb;
-        if nb == 0 { return; }
-        let mut po = col.filled(nb, NONE);
-        for k in 0..self.post.len() {
-            po.as_mut_slice()[self.post.as_slice()[k] as usize] = k as% u32;
-        }
-        self.idom.as_mut_slice()[0] = 0;
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for j in 0..self.rpo.len() {
-                let b = self.rpo.as_slice()[j] as usize;
-                if b == 0 { continue; }
-                let mut new = NONE;
-                for e in self.pred_off.as_slice()[b] as usize..self.pred_off.as_slice()[b + 1] as usize {
-                    let p = self.pred.as_slice()[e];
-                    if self.idom.as_slice()[p as usize] == NONE { continue; }
-                    if new == NONE {
-                        new = p;
-                        continue;
-                    }
-                    let mut x = p;
-                    let mut y = new;
-                    while x != y {
-                        while po.as_slice()[x as usize] < po.as_slice()[y as usize] {
-                            x = self.idom.as_slice()[x as usize];
-                        }
-                        while po.as_slice()[y as usize] < po.as_slice()[x as usize] {
-                            y = self.idom.as_slice()[y as usize];
-                        }
-                    }
-                    new = x;
-                }
-                if new != self.idom.as_slice()[b] {
-                    self.idom.as_mut_slice()[b] = new;
-                    changed = true;
-                }
+    pub fn doms(&mut self, w: &mut Work) {
+        col.refill(&mut self.idom, self.nb, NONE);
+        let n = w.order.len();
+        if n == 0 { return; }
+        col.refill(&mut w.dom, n, 0u32);
+        col.refill(&mut w.anc, n, 0u32);
+        col.refill(&mut w.semi, n, 0u32);
+        col.refill(&mut w.label, n, 0u32);
+        {
+            let up = w.up.as_slice();
+            let dom = w.dom.as_mut_slice();
+            let anc = w.anc.as_mut_slice();
+            let semi = w.semi.as_mut_slice();
+            let label = w.label.as_mut_slice();
+            for i in 0..n {
+                dom[i] = up[i];
+                anc[i] = up[i];
+                semi[i] = i as% u32;
+                label[i] = i as% u32;
             }
         }
+        let mut i = n - 1;
+        while i > 0 {
+            let mut s = w.up.as_slice()[i];
+            let ps = self.preds(w.order.as_slice()[i] as usize);
+            if ps.len() > 1 {
+                for k in 0..ps.len() {
+                    let q = w.num.as_slice()[ps[k] as usize] as usize;
+                    let u = if q <= i then q else w.least(q, i as% u32 + 1);
+                    let r = w.semi.as_slice()[u];
+                    if r < s { s = r; }
+                }
+            }
+            w.semi.as_mut_slice()[i] = s;
+            i = i - 1;
+        }
+        let idom = self.idom.as_mut_slice();
+        let order = w.order.as_slice();
+        let semi = w.semi.as_slice();
+        let dom = w.dom.as_mut_slice();
+        idom[0] = 0;
+        for j in 1..n {
+            let s = semi[j];
+            let mut d = dom[j];
+            while d > s { d = dom[d as usize]; }
+            dom[j] = d;
+            idom[order[j] as usize] = order[d as usize];
+        }
     }
 
-    fn tree(&mut self) {
+    pub fn tree(&mut self, w: &mut Work) {
         let nb = self.nb;
-        let mut cnt = col.filled(nb, 0u32);
+        let n = w.order.len();
+        col.refill(&mut self.kid_off, nb + 1, 0u32);
+        col.refill(&mut self.tin, nb, 0u32);
+        col.refill(&mut self.tout, nb, 0u32);
+        col.refill(&mut self.kid, if n == 0 then 0usize else n - 1, 0u32);
+        if n == 0 { return; }
+        let idom = self.idom.as_slice();
+        let off = self.kid_off.as_mut_slice();
         for b in 1..nb {
-            let p = self.idom.as_slice()[b];
-            if p == NONE || p as usize == b { continue; }
-            let c = cnt.as_slice()[p as usize] + 1;
-            cnt.as_mut_slice()[p as usize] = c;
+            if idom[b] != NONE { off[idom[b] as usize] = off[idom[b] as usize] + 1; }
         }
-        self.kid_off = scan.offsets(cnt.as_slice());
-        self.kid = col.filled(self.kid_off.as_slice()[nb] as usize, 0u32);
-        let mut at = vec.Vec::<u32>.with_capacity(nb);
-        at.extend_from_slice(&self.kid_off.as_slice()[0..nb]);
-        for b in 1..nb {
-            let p = self.idom.as_slice()[b];
-            if p == NONE || p as usize == b { continue; }
-            let a = at.as_slice()[p as usize];
-            self.kid.as_mut_slice()[a as usize] = b as% u32;
-            at.as_mut_slice()[p as usize] = a + 1;
+        let _ = scan.inclusive_in_place(off);
+        let kid = self.kid.as_mut_slice();
+        let mut b = nb;
+        while b > 1 {
+            b = b - 1;
+            if idom[b] == NONE { continue; }
+            let p = idom[b] as usize;
+            let at = off[p] - 1;
+            off[p] = at;
+            kid[at as usize] = b as% u32;
         }
-    }
-
-    fn intervals(&mut self) {
-        let nb = self.nb;
-        if nb == 0 { return; }
-        let mut sv = vec.Vec::<u32>.with_capacity(nb);
-        let mut si = vec.Vec::<u32>.with_capacity(nb);
-        let mut clock: u32 = 1;
-        self.tin.as_mut_slice()[0] = clock;
-        clock = clock + 1;
-        sv.push(0);
-        si.push(self.kid_off.as_slice()[0]);
-        while sv.len() > 0 {
-            let top = sv.len() - 1;
-            let u = sv.as_slice()[top] as usize;
-            let e = si.as_slice()[top];
-            if e < self.kid_off.as_slice()[u + 1] {
-                si.as_mut_slice()[top] = e + 1;
-                let c = self.kid.as_slice()[e as usize];
-                self.tin.as_mut_slice()[c as usize] = clock;
-                clock = clock + 1;
-                sv.push(c);
-                si.push(self.kid_off.as_slice()[c as usize]);
-            } else {
-                self.tout.as_mut_slice()[u] = clock;
-                clock = clock + 1;
-                sv.truncate(top);
-                si.truncate(top);
+        let tin = self.tin.as_mut_slice();
+        let tout = self.tout.as_mut_slice();
+        let order = w.order.as_slice();
+        let mut i = n - 1;
+        while i > 0 {
+            let x = order[i] as usize;
+            let p = idom[x] as usize;
+            tout[x] = tout[x] + 1;
+            tout[p] = tout[p] + tout[x];
+            i = i - 1;
+        }
+        tin[0] = 1;
+        for j in 0..n {
+            let x = order[j] as usize;
+            let mut clock = tin[x] + 1;
+            for e in off[x] as usize..off[x + 1] as usize {
+                let c = kid[e] as usize;
+                tin[c] = clock;
+                clock = clock + 2 * tout[c];
             }
+            tout[x] = clock;
         }
     }
 
-    fn loop_depth(&mut self) {
-        let nb = self.nb;
-        let mut mark = col.filled(nb, NONE);
-        let mut work = vec.Vec::<u32>.new();
+    pub fn loop_depth(&mut self, w: &mut Work) {
+        col.refill(&mut self.depth, self.nb, 0u8);
+        if self.back_from.len() == 0 { return; }
+        col.refill(&mut w.num, self.nb, NONE);
+        let mark = w.num.as_mut_slice();
+        let work = &mut w.stk;
         for li in 0..self.back_from.len() {
             let l = li as% u32;
             let h = self.back_to.as_slice()[li] as usize;
-            mark.as_mut_slice()[h] = l;
+            mark[h] = l;
             self.deepen(h);
             work.clear();
             work.push(self.back_from.as_slice()[li]);
@@ -311,8 +422,8 @@ impl Cfg {
                 let top = work.len() - 1;
                 let x = work.as_slice()[top] as usize;
                 work.truncate(top);
-                if mark.as_slice()[x] == l { continue; }
-                mark.as_mut_slice()[x] = l;
+                if mark[x] == l { continue; }
+                mark[x] = l;
                 self.deepen(x);
                 work.extend_from_slice(self.preds(x));
             }

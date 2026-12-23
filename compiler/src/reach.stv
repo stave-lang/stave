@@ -1,0 +1,504 @@
+import ast;
+import callgraph;
+import consteval;
+import decls;
+import files;
+import generated.node_kinds;
+import generated.terminals;
+import intern;
+import ir.bytes;
+import ir.known;
+import lex;
+import modules;
+import prims.col;
+import prims.perm;
+import prims.search;
+import prims.sort;
+import resolve;
+import sigs;
+import tc_facts;
+import text;
+import std.idx;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+const GRAPH_MARGIN: usize = 32768;
+const ENTRY_FLAGS: u16 = decls.F_TEST | decls.F_KERNEL | decls.F_EXTERN_EXPORT;
+
+const F_NAMED: u16 = 0;
+const F_ALWAYS: u16 = 1;
+const F_THREAD: u16 = 2;
+const F_CONTRACT: u16 = 4;
+const F_TRACE: u16 = 8;
+const F_TEST: u16 = 16;
+const F_TEXT: u16 = 32;
+const F_CPU: u16 = 64;
+const F_COPY: u16 = 128;
+const F_FILL: u16 = 256;
+
+fn form_of(path: &[u8]) -> u16 {
+    let forms = [
+        ("std.core.", F_ALWAYS),
+        ("std.string.", F_TEXT),
+        ("std.slice.copy_raw", F_COPY),
+        ("std.slice.fill_raw", F_FILL),
+        ("std.", F_NAMED),
+        ("runtime.thread.", F_THREAD),
+        ("runtime.cpu.", F_CPU),
+        ("runtime.errtrace.push", F_TRACE),
+        ("runtime.errtrace.restart", F_TRACE),
+        ("runtime.errtrace.", F_CONTRACT),
+        ("runtime.panic.requires_failed", F_CONTRACT),
+        ("runtime.panic.ensures_failed", F_CONTRACT),
+        ("runtime.panic.test_", F_TEST),
+        ("runtime.panic.trap_err", F_NAMED),
+        ("runtime.panic.abort", F_NAMED),
+        ("runtime.panic.begin", F_NAMED),
+        ("runtime.alloc.", F_NAMED),
+        ("runtime.atomic.", F_NAMED),
+        ("runtime.os.", F_NAMED),
+    ];
+    for k in 0..forms.len() {
+        let (p, f) = forms[k];
+        if text.starts_with(path, mem.str_bytes(p)) { return f; }
+    }
+    return F_ALWAYS;
+}
+
+fn native_form(name: &[u8], cpu: bool) -> u16 {
+    let natives = [("copy_bytes", F_COPY), ("fill_bytes", F_FILL), ("thread_clone", F_THREAD), ("thread_start_addr", F_THREAD), ("cpu_init", if cpu then F_CPU else F_NAMED)];
+    for k in 0..natives.len() {
+        let (n, f) = natives[k];
+        if text.eq_str(name, n) { return f; }
+    }
+    return F_NAMED;
+}
+
+const TOKEN_FORMS: [(u8, u16); 7] = [
+    (terminals.T_KW_SPAWN, F_THREAD),
+    (terminals.T_KW_SCOPE, F_THREAD),
+    (terminals.T_KW_REQUIRES, F_CONTRACT),
+    (terminals.T_KW_ENSURES, F_CONTRACT),
+    (terminals.T_KW_TEST, F_TEST),
+    (terminals.T_KW_DISPATCH, F_CPU),
+    (terminals.T_QUESTION, F_TRACE),
+];
+
+view struct In {
+    fl: &files.FileList,
+    md: &modules.Modules,
+    ds: &decls.Decls,
+    nm: &intern.Interned,
+    t: &lex.Tokens,
+    tree: &ast.Ast,
+    res: &resolve.Names,
+    std: &[bool],
+    by_name: &[u64],
+    by_owner: &[u64],
+    by_head: &[u64],
+    fmt_s: u32,
+    err_s: u32,
+    form: &[u16],
+    known: &[u32],
+}
+
+fn sorted(keys: vec.Vec<u64>) -> vec.Vec<u64> {
+    return perm.gather(keys.as_slice(), sort.sort_perm(keys.as_slice()).as_slice());
+}
+
+fn row(keys: &[u64], a: u32) -> &[u64] from keys {
+    let lo = search.lower_bound(keys, search.pair(a, 0));
+    let mut hi = lo;
+    while hi < keys.len() && (keys[hi] >> 32) as% u32 == a {
+        hi = hi + 1;
+    }
+    return &keys[lo..hi];
+}
+
+struct Walk {
+    on: vec.Vec<bool>,
+    named: vec.Vec<bool>,
+    todo: vec.Vec<u32>,
+    forms: u16,
+}
+
+impl Walk {
+    fn reach(&mut self, x: &In, d: u32) {
+        if d == NONE || !x.std[d as usize] || self.on.as_slice()[d as usize] { return; }
+        self.on.as_mut_slice()[d as usize] = true;
+        self.todo.push(d);
+    }
+
+    fn form(&mut self, x: &In, f: u16) {
+        if f & ~self.forms == 0 { return; }
+        self.forms = self.forms | f;
+        for d in x.known {
+            if x.form[*d as usize] & f != 0 { self.reach(x, *d); }
+        }
+    }
+
+    fn open(&self, x: &In, i: u32) -> bool {
+        let h = x.ds.impl_head.as_slice()[i as usize];
+        return h == NONE || !x.std[h as usize] || self.on.as_slice()[h as usize];
+    }
+
+    fn name(&mut self, x: &In, s: u32) {
+        if s == NONE || self.named.as_slice()[s as usize] { return; }
+        self.named.as_mut_slice()[s as usize] = true;
+        for k in row(x.by_name, s) {
+            let m = *k as% u32;
+            if self.open(x, x.ds.parent.as_slice()[m as usize]) { self.reach(x, m); }
+        }
+    }
+
+    fn tokens(&mut self, x: &In, lo: usize, hi: usize) {
+        let ks = &x.t.kind.as_slice()[lo..hi];
+        let ss = &x.nm.tok_str.as_slice()[lo..hi];
+        for k in 0..TOKEN_FORMS.len() {
+            let (kind, f) = TOKEN_FORMS[k];
+            if self.forms & f == 0 && ks.find_byte(kind).is_some() { self.form(x, f); }
+        }
+        if self.forms & F_TRACE == 0 && x.err_s != NONE && ss.find(x.err_s).is_some() { self.form(x, F_TRACE); }
+        if ks.find_byte(terminals.T_FMT_LIT).is_some() {
+            self.form(x, F_TEXT);
+            self.name(x, x.fmt_s);
+        }
+        let mut i: usize = 0;
+        while i + 18 <= ks.len() {
+            let after = u8x16.load(ks, i + 2);
+            let called = (after == u8x16.splat(terminals.T_L_PAREN)) | (after == u8x16.splat(terminals.T_COLON_COLON));
+            let named = (u8x16.load(ks, i) == u8x16.splat(terminals.T_DOT)) & (u8x16.load(ks, i + 1) == u8x16.splat(terminals.T_IDENT));
+            let mut hits = (called & named).to_bits();
+            while hits != 0 {
+                self.name(x, ss[i + 1 + hits.ctz() as usize]);
+                hits = hits & (hits - 1);
+            }
+            i = i + 16;
+        }
+        while i + 2 < ks.len() {
+            if ks[i] == terminals.T_DOT && ks[i + 1] == terminals.T_IDENT && (ks[i + 2] == terminals.T_L_PAREN || ks[i + 2] == terminals.T_COLON_COLON) { self.name(x, ss[i + 1]); }
+            i = i + 1;
+        }
+    }
+
+    fn uses(&mut self, x: &In, it: u32, lo: u32, hi: u32) {
+        let item = x.res.item.as_slice();
+        let node = x.res.node.as_slice();
+        let mut r = search.lower_bound(item, it);
+        while r < item.len() && item[r] == it && node[r] < lo {
+            r = r + 1;
+        }
+        while r < item.len() && item[r] == it && node[r] < hi {
+            if x.res.tag.as_slice()[r] == resolve.TAG_DECL { self.reach(x, x.res.target.as_slice()[r]); }
+            r = r + 1;
+        }
+    }
+
+    fn head(&mut self, x: &In, h: u32) {
+        for k in row(x.by_head, h) {
+            let i = *k as% u32;
+            let tr = x.ds.impl_trait.as_slice()[i as usize];
+            let whole = tr != NONE && x.ds.module.as_slice()[tr as usize] == x.md.core_mod;
+            if whole { self.reach(x, i); }
+            for q in row(x.by_owner, i) {
+                let m = *q as% u32;
+                if whole || self.named.as_slice()[x.ds.name.as_slice()[m as usize] as usize] { self.reach(x, m); }
+            }
+        }
+    }
+
+    fn decl(&mut self, x: &In, d: u32) {
+        let k = x.ds.kind.as_slice()[d as usize];
+        self.form(x, x.form[d as usize]);
+        if k == decls.DK_METHOD || k == decls.DK_FIELD || k == decls.DK_VARIANT || k == decls.DK_TRAIT_METHOD { self.reach(x, x.ds.parent.as_slice()[d as usize]); }
+        if k == decls.DK_STRUCT || k == decls.DK_ENUM { self.head(x, d); }
+        let it = x.ds.item.as_slice()[d as usize];
+        let g = x.ds.node.as_slice()[d as usize];
+        if it == NONE || g == NONE { return; }
+        let base = x.tree.item_node.as_slice()[it as usize] as usize;
+        let top = base + g as usize;
+        let mut hi = g + 1;
+        let mut tok_hi = x.tree.tok_end.as_slice()[top];
+        if k == decls.DK_IMPL {
+            for q in row(x.by_owner, d) {
+                let n = x.ds.node.as_slice()[(*q as% u32) as usize];
+                let at = base + n as usize;
+                let first = n - x.tree.size.as_slice()[at];
+                let tok = x.tree.tok.as_slice()[at];
+                hi = if first < hi then first else hi;
+                tok_hi = if tok < tok_hi then tok else tok_hi;
+            }
+        }
+        self.uses(x, it, g - x.tree.size.as_slice()[top], hi);
+        self.tokens(x, x.tree.tok.as_slice()[top] as usize, tok_hi as usize);
+    }
+
+    fn run(&mut self, x: &In) {
+        while self.todo.len() > 0 {
+            let d = self.todo.pop().unwrap();
+            self.decl(x, d);
+        }
+    }
+}
+
+fn is_root(x: &In, d: usize) -> bool {
+    let k = x.ds.kind.as_slice()[d];
+    if k == decls.DK_CONST || k == decls.DK_STATIC { return true; }
+    if k != decls.DK_FN && k != decls.DK_METHOD { return false; }
+    if x.ds.flags.as_slice()[d] & ENTRY_FLAGS != 0 { return true; }
+    let it = x.ds.item.as_slice()[d];
+    if it == NONE || x.ds.node.as_slice()[d] == NONE { return true; }
+    let (lo, hi) = tokens_of(x, d);
+    for k in &x.t.kind.as_slice()[lo..hi] {
+        if *k == terminals.T_KW_REQUIRES || *k == terminals.T_KW_ENSURES || *k == terminals.T_KW_EMULATE { return true; }
+    }
+    return false;
+}
+
+fn tokens_of(x: &In, d: usize) -> (usize, usize) {
+    let top = x.tree.item_node.as_slice()[x.ds.item.as_slice()[d] as usize] as usize + x.ds.node.as_slice()[d] as usize;
+    return (x.tree.tok.as_slice()[top] as usize, x.tree.tok_end.as_slice()[top] as usize);
+}
+
+fn fn_token(x: &In, lo: usize, hi: usize) -> bool {
+    let mut last: u8 = 0;
+    for k in &x.t.kind.as_slice()[lo..hi] {
+        if *k == terminals.T_KW_SPAWN || (*k == terminals.T_L_PAREN && last == terminals.T_KW_FN) { return true; }
+        last = *k;
+    }
+    return false;
+}
+
+fn kid(x: &In, d: usize, kind: u8) -> u32 {
+    let base = x.tree.item_node.as_slice()[x.ds.item.as_slice()[d] as usize] as usize;
+    return consteval.child(x.tree, base, base + x.ds.node.as_slice()[d] as usize, kind);
+}
+
+fn generic(x: &In, d: usize) -> bool {
+    let p = if x.ds.kind.as_slice()[d] == decls.DK_METHOD then x.ds.parent.as_slice()[d] else NONE;
+    return kid(x, d, node_kinds.KIND_GENERICS) != NONE || (p != NONE && kid(x, p as usize, node_kinds.KIND_GENERICS) != NONE);
+}
+
+fn is_value(x: &In, r: usize, lo: usize, hi: usize) -> bool {
+    let g = x.res.target.as_slice()[r] as usize;
+    if x.ds.kind.as_slice()[g] != decls.DK_FN && x.ds.kind.as_slice()[g] != decls.DK_METHOD { return false; }
+    let ks = &x.t.kind.as_slice()[lo..hi];
+    let starts = &x.t.start.as_slice()[lo..hi];
+    let off = x.res.off.as_slice()[r];
+    let mut at = search.lower_bound(starts, off);
+    if at > 0 && ks[at - 1] == terminals.T_FMT_LIT && (at == ks.len() || starts[at] != off) { return false; }
+    at = at + 1;
+    if at < ks.len() && ks[at] == terminals.T_COLON_COLON {
+        let mut open: usize = 0;
+        loop {
+            at = at + 1;
+            if at >= ks.len() { return true; }
+            if ks[at] == terminals.T_LT { open = open + 1; }
+            let shut: usize = if ks[at] == terminals.T_GT then 1 else if ks[at] == terminals.T_GT_GT then 2 else 0;
+            if open <= shut { break; }
+            open = open - shut;
+        }
+        at = at + 1;
+    }
+    return at >= ks.len() || ks[at] != terminals.T_L_PAREN;
+}
+
+fn makes_value(x: &In, d: usize, lo: usize, hi: usize, holds: &[bool]) -> bool {
+    let it = x.ds.item.as_slice()[d];
+    let top = x.ds.node.as_slice()[d];
+    let first = top - x.tree.size.as_slice()[x.tree.item_node.as_slice()[it as usize] as usize + top as usize];
+    let item = x.res.item.as_slice();
+    let node = x.res.node.as_slice();
+    let mut r = search.lower_bound(item, it);
+    while r < item.len() && item[r] == it && node[r] < top {
+        if node[r] >= first && x.res.tag.as_slice()[r] == resolve.TAG_DECL && (holds[x.res.target.as_slice()[r] as usize] || is_value(x, r, lo, hi)) { return true; }
+        r = r + 1;
+    }
+    return false;
+}
+
+const V_NONE: u8 = 0;
+const V_SEEN: u8 = 1;
+const V_ROOT: u8 = 2;
+const V_ALL: u8 = 3;
+
+fn holders(x: &In, holds: &mut [bool]) -> bool {
+    let mut all = false;
+    let mut more = true;
+    while more {
+        more = false;
+        for d in 0..holds.len() {
+            let k = x.ds.kind.as_slice()[d];
+            if !x.std[d] || holds[d] || (k != decls.DK_STRUCT && k != decls.DK_ENUM && k != decls.DK_TYPE_ALIAS && k != decls.DK_CONST && k != decls.DK_STATIC) { continue; }
+            if x.ds.item.as_slice()[d] == NONE || x.ds.node.as_slice()[d] == NONE { continue; }
+            let (lo, hi) = tokens_of(x, d);
+            if !fn_token(x, lo, hi) && !makes_value(x, d, lo, hi, &*holds) { continue; }
+            holds[d] = true;
+            more = true;
+            all = all || !generic(x, d);
+        }
+    }
+    return all;
+}
+
+fn value_use(x: &In, d: usize, holds: &[bool]) -> u8 {
+    let k = x.ds.kind.as_slice()[d];
+    if k != decls.DK_FN && k != decls.DK_METHOD { return V_NONE; }
+    if x.ds.item.as_slice()[d] == NONE || x.ds.node.as_slice()[d] == NONE || x.ds.flags.as_slice()[d] & decls.F_DISPATCH != 0 { return V_NONE; }
+    let (lo, hi) = tokens_of(x, d);
+    let ps = kid(x, d, node_kinds.KIND_PARAMS);
+    let (given, past) = if ps == NONE then (lo, lo) else (x.tree.tok.as_slice()[ps as usize] as usize, x.tree.tok_end.as_slice()[ps as usize] as usize);
+    let takes = fn_token(x, given, past);
+    let makes = fn_token(x, lo, given) || fn_token(x, past, hi) || makes_value(x, d, lo, hi, holds);
+    if !takes && !makes { return V_NONE; }
+    if !generic(x, d) { return V_ROOT; }
+    return if takes then V_SEEN else V_ALL;
+}
+
+fn user_values(x: &In) -> bool {
+    for f in 0..x.fl.file_pkg.len() {
+        if x.fl.pkg_builtin.as_slice()[x.fl.file_pkg.as_slice()[f] as usize] { continue; }
+        if fn_token(x, x.t.file_tok.as_slice()[f] as usize, x.t.file_tok.as_slice()[f + 1] as usize) { return true; }
+    }
+    for r in 0..x.res.len() {
+        let by = x.ds.item_decl.as_slice()[x.res.item.as_slice()[r] as usize];
+        if x.res.tag.as_slice()[r] != resolve.TAG_DECL || by == NONE || x.std[by as usize] { continue; }
+        if x.ds.node.as_slice()[by as usize] == NONE { return true; }
+        let (lo, hi) = tokens_of(x, by as usize);
+        if is_value(x, r, lo, hi) { return true; }
+    }
+    return false;
+}
+
+fn fn_values(w: &mut Walk, x: &In) {
+    let nd = x.ds.decls();
+    let mut holds = col.filled(nd, false);
+    let mut all = holders(x, holds.as_mut_slice());
+    let holds = holds.as_slice();
+    let mut seen = user_values(x);
+    for d in 0..nd {
+        if !seen && w.on.as_slice()[d] && value_use(x, d, holds) != V_NONE { seen = true; }
+    }
+    if !seen { return; }
+    let mut roots = vec.Vec::<u32>.new();
+    for d in 0..nd {
+        if !x.std[d] { continue; }
+        let u = value_use(x, d, holds);
+        all = all || u == V_ALL;
+        if u == V_ROOT { roots.push(d as% u32); }
+    }
+    for d in &roots {
+        w.reach(x, *d);
+    }
+    for d in 0..nd {
+        if all && x.std[d] { w.reach(x, d as% u32); }
+    }
+}
+
+fn built_in(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, d: usize) -> bool {
+    let m = ds.module.as_slice()[d];
+    let p = if m == NONE then NONE else md.mod_pkg.as_slice()[m as usize];
+    return p != NONE && fl.pkg_builtin.as_slice()[p as usize];
+}
+
+pub view enum Bodies { All, Reached, ReachedBut(&str) }
+
+pub fn skipped(bodies: &Bodies, fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned, t: &lex.Tokens, tree: &ast.Ast, res: &resolve.Names, target: u32) -> vec.Vec<bool> {
+    let (all, but) = match bodies {
+        Bodies.All => (true, ""),
+        Bodies.Reached => (false, ""),
+        Bodies.ReachedBut(p) => (false, *p),
+    };
+    if all || md.alloc_item.len() > 0 { return vec.Vec::<bool>.new(); }
+    let mut on = closure(fl, md, ds, nm, t, tree, res, target != 0 && target != 3 && !bytes.is_wasm_target(target));
+    for d in 0..ds.decls() {
+        let k = ds.kind.as_slice()[d];
+        let std = built_in(fl, md, ds, d);
+        if !std && ds.flags.as_slice()[d] & decls.F_KERNEL != 0 { return vec.Vec::<bool>.new(); }
+        let skip = std && (k == decls.DK_FN || k == decls.DK_METHOD) && !on.as_slice()[d];
+        on.as_mut_slice()[d] = skip;
+    }
+    if mem.str_bytes(but).len() > 0 {
+        let mut path = vec.Vec::<u8>.new();
+        for d in 0..ds.decls() {
+            if ds.kind.as_slice()[d] != decls.DK_FN { continue; }
+            path.clear();
+            decls.decl_path(&mut path, ds, md, nm, d as% u32);
+            if text.eq_str(path.as_slice(), but) { on.as_mut_slice()[d] = true; }
+        }
+    }
+    return on;
+}
+
+pub fn missed(ds: &decls.Decls, fx: &tc_facts.Facts, cg: &callgraph.Graph) -> bool {
+    if cg.nodes() + GRAPH_MARGIN > cg.budget / callgraph.LACKS_SHARE { return true; }
+    for r in 0..fx.rows() {
+        let k = fx.kind.as_slice()[r];
+        let to = if k == tc_facts.T_FN || k == tc_facts.T_METHOD || k == tc_facts.T_NEXT || k == tc_facts.T_KERNEL_LAUNCH then fx.decl.as_slice()[r] else if k == tc_facts.T_OP then fx.meth.as_slice()[r] else NONE;
+        if ds.skipped(to) { return true; }
+    }
+    for n in 0..cg.nodes() {
+        if cg.args(n as% u32).len() > 0 && ds.skipped(cg.decl.as_slice()[n]) { return true; }
+    }
+    for n in &cg.to {
+        if ds.skipped(cg.decl.as_slice()[*n as usize]) { return true; }
+    }
+    return false;
+}
+
+pub fn closure(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned, t: &lex.Tokens, tree: &ast.Ast, res: &resolve.Names, cpu: bool) -> vec.Vec<bool> {
+    let nd = ds.decls();
+    let mut std = vec.Vec::<bool>.with_capacity(nd);
+    let mut by_name = vec.Vec::<u64>.new();
+    let mut by_owner = vec.Vec::<u64>.new();
+    let mut by_head = vec.Vec::<u64>.new();
+    for d in 0..nd {
+        let b = built_in(fl, md, ds, d);
+        std.push(b);
+        if !b { continue; }
+        let k = ds.kind.as_slice()[d];
+        if k == decls.DK_IMPL && ds.impl_head.as_slice()[d] != NONE { by_head.push(search.pair(ds.impl_head.as_slice()[d], d as% u32)); }
+        if k != decls.DK_METHOD { continue; }
+        by_name.push(search.pair(ds.name.as_slice()[d], d as% u32));
+        by_owner.push(search.pair(ds.parent.as_slice()[d], d as% u32));
+    }
+    let by_name = sorted(by_name);
+    let by_owner = sorted(by_owner);
+    let by_head = sorted(by_head);
+    let kt = known.Table.new();
+    let mut form = col.filled(nd, F_NAMED);
+    let mut kn = vec.Vec::<u32>.with_capacity(kt.len());
+    for k in 0..kt.len() {
+        let d = sigs.known_decl(fl, md, ds, nm, &kt, k);
+        if d == NONE { continue; }
+        form.as_mut_slice()[d as usize] = form_of(kt.path(k));
+        kn.push(d);
+    }
+    for d in 0..nd {
+        if ds.flags.as_slice()[d] & decls.F_EXTERN_IMPORT != 0 && std.as_slice()[d] { form.as_mut_slice()[d] = native_form(nm.tab.text(ds.name.as_slice()[d] as usize), cpu); }
+    }
+    let x = In.{ fl: fl, md: md, ds: ds, nm: nm, t: t, tree: tree, res: res, std: std.as_slice(), by_name: by_name.as_slice(), by_owner: by_owner.as_slice(), by_head: by_head.as_slice(), fmt_s: modules.lookup(&nm.tab, mem.str_bytes("fmt")), err_s: modules.lookup(&nm.tab, mem.str_bytes("Err")), form: form.as_slice(), known: kn.as_slice() };
+    let mut w = Walk.{ on: col.filled(nd, false), named: col.filled(nm.tab.len(), false), todo: vec.Vec::<u32>.new(), forms: F_NAMED };
+    let (tag, target, item, by_item) = (res.tag.as_slice(), res.target.as_slice(), res.item.as_slice(), ds.item_decl.as_slice());
+    for r in 0..tag.len() {
+        if tag[r] != resolve.TAG_DECL || target[r] == NONE || !x.std[target[r] as usize] { continue; }
+        let by = by_item[item[r] as usize];
+        if by != NONE && !x.std[by as usize] { w.reach(&x, target[r]); }
+    }
+    for f in 0..fl.file_pkg.len() {
+        if fl.pkg_builtin.as_slice()[fl.file_pkg.as_slice()[f] as usize] { continue; }
+        w.tokens(&x, t.file_tok.as_slice()[f] as usize, t.file_tok.as_slice()[f + 1] as usize);
+    }
+    w.name(&x, modules.lookup(&nm.tab, mem.str_bytes("next")));
+    w.form(&x, F_ALWAYS);
+    for d in 0..nd {
+        if x.std[d] && is_root(&x, d) { w.reach(&x, d as% u32); }
+    }
+    w.run(&x);
+    fn_values(&mut w, &x);
+    w.run(&x);
+    let Walk.{ on, named: _, todo: _, forms: _ } = w;
+    return on;
+}

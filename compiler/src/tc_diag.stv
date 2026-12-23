@@ -18,9 +18,9 @@ impl tc_rows.Typeck {
     // The fix of every E0201 row the current check of the body made, and its `help` callee: the
     // call that made the value (parentheses and `unsafe(..)` around it aside) says more than the
     // call the value is an argument of.
-    pub fn fixes(&mut self, sg: &sigs.Sigs, t: &lex.Tokens, tree: &ast.Ast) {
-        for k in 0..self.dg.len() {
-            if self.dg.pass.as_slice()[k] != self.pass || self.dg.case.as_slice()[k] != tc_rows.C_PENDING { continue; }
+    pub fn fixes(&mut self, sg: &mut sigs.Sigs, t: &lex.Tokens, tree: &ast.Ast) {
+        for k in self.dg_lo..self.dg.len() {
+            if self.dg.case.as_slice()[k] != tc_rows.C_PENDING { continue; }
             let want = self.dg.a.as_slice()[k];
             let found = self.dg.b.as_slice()[k];
             let c = self.fix_of(sg, want, found);
@@ -39,8 +39,8 @@ impl tc_rows.Typeck {
             let a = tree.tok.as_slice()[n as usize];
             if k == node_kinds.KIND_POSTFIX {
                 let e = tree.tok_end.as_slice()[n as usize];
-                let ce = self.called_end.as_slice()[n as usize];
-                if ce != NONE && ce + 1 == e { return self.called.as_slice()[n as usize]; }
+                let ce = self.called_end.as_slice()[n as usize - self.org];
+                if ce != NONE && ce + 1 == e { return self.called.as_slice()[n as usize - self.org]; }
                 return NONE;
             }
             let ks = tree.kids.row(n as usize);
@@ -62,15 +62,15 @@ impl tc_rows.Typeck {
 
     // The literal of every E0202 row of the current check (its group in `a`): the group's first
     // number literal by position, or a `-` folded into one.
-    pub fn lit_sites(&mut self, tree: &ast.Ast, t: &lex.Tokens, lo: usize, hi: usize) {
-        for k in 0..self.dg.len() {
-            if self.dg.pass.as_slice()[k] != self.pass || self.dg.code.as_slice()[k] != 202 || self.dg.case.as_slice()[k] == tc_rows.C_INFER { continue; }
+    pub fn lit_sites(&mut self, tree: &ast.Ast, t: &lex.Tokens) {
+        for k in self.dg_lo..self.dg.len() {
+            if self.dg.code.as_slice()[k] != 202 || self.dg.case.as_slice()[k] == tc_rows.C_INFER { continue; }
             let r = self.dg.a.as_slice()[k];
             let mut best = NONE;
             let mut best_tok = NONE;
-            for n in lo..hi + 1 {
-                let x = self.nty.as_slice()[n];
-                if !tc_rows.is_lit(x) || self.lit_root(x) != r { continue; }
+            for i in 0..self.ends.lits.len() {
+                let n = self.ends.lits.as_slice()[i] as usize;
+                if self.lit_root(self.nty.as_slice()[n - self.org]) != r { continue; }
                 let a = tree.tok.as_slice()[n];
                 let kd = tree.kind.as_slice()[n];
                 let lt = t.kind.as_slice()[a as usize];
@@ -91,7 +91,7 @@ impl tc_rows.Typeck {
     // copy it out of a reference, cast it (plain `as` where that gives want, else the first
     // marked cast that does); none of them: `C_NO_CAST`. A literal group fits a payload of its
     // own kind only.
-    fn fix_of(&mut self, sg: &sigs.Sigs, want: u32, found: u32) -> u8 {
+    fn fix_of(&mut self, sg: &mut sigs.Sigs, want: u32, found: u32) -> u8 {
         let tab = &sg.cx.tab;
         let want_opt = payload(tab, want, self.opt);
         let want_res = payload(tab, want, self.res);
@@ -118,7 +118,7 @@ impl tc_rows.Typeck {
             let cp = self.tq.tr.lang.copy_tr;
             if cp != NONE {
                 let e = self.tq.env_of(sg, self.sc);
-                if self.tq.holds(sg, e, want, cp) == tc_traits.A_YES { return tc_rows.C_DEREF; }
+                if self.tq.holds_now(sg, e, want, cp) == tc_traits.A_YES { return tc_rows.C_DEREF; }
             }
         }
         let tab = &sg.cx.tab;

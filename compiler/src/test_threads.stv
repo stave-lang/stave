@@ -72,3 +72,12 @@ test fn body_with_error() {
     let (d, _) = run("struct Raw { p: *const u8 }\nfn f(r: Raw) {\n    let z: u32 = true;\n    scope {\n        spawn { let a = &r; }\n    }\n}\nfn main() {}\n");
     debug.assert(test_ffi_check.rows_of(&d, 802).len() == 0 && d.len() == 1, "a body with an error is not checked");
 }
+
+test fn every_body_in_order() {
+    let (d, o) = run("import std.thread;\nfn a(f: fn(usize)) {\n    thread.par_for(0, 4, f);\n}\nfn b(n: u32) -> u32 {\n    return n + n * n - n;\n}\nfn c(xs: &mut [u32], g: fn(usize, &mut u32)) {\n    thread.par_for_mut(xs, g);\n    thread.par_for(0, 2, fn(i: usize) {});\n}\nfn e(p: fn() -> u32, q: fn() -> u32) -> u32 {\n    let (x, y) = thread.join(p, q);\n    return x + y;\n}\nfn main() {}\n");
+    debug.assert(d.len() == 4, "one per argument that is no literal");
+    let at = [o.at(0, "f);", 0), o.at(0, "g);", 0), o.at(0, "p, q)", 0), o.at(0, "q);", 0)];
+    for i in 0..4usize {
+        debug.assert(d.code.as_slice()[i] == 806 && d.start.as_slice()[i] == at[i], "in the order of the source");
+    }
+}

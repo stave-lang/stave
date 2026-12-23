@@ -28,18 +28,12 @@ import source;
 import text;
 import std.idx;
 import std.mem;
+import std.thread;
 import std.vec;
 
 const B_DQUOTE: u8 = 34;
 const B_SLASH: u8 = 47;
-const B_0: u8 = 48;
-const B_9: u8 = 57;
-const B_UPPER_A: u8 = 65;
-const B_UPPER_Z: u8 = 90;
 const B_BACKSLASH: u8 = 92;
-const B_UNDERSCORE: u8 = 95;
-const B_LOWER_A: u8 = 97;
-const B_LOWER_Z: u8 = 122;
 const B_LBRACE: u8 = 123;
 const B_DOT: u8 = 46;
 const B_RBRACE: u8 = 125;
@@ -245,29 +239,117 @@ pub fn rank(c: &Cands) -> Table {
     return Table.{ str_off: str_off, str_hash: str_hash, str_bytes: str_bytes, cand_str: cand_str };
 }
 
-fn is_idcont(b: u8) -> bool {
-    return (b >= B_LOWER_A && b <= B_LOWER_Z) || (b >= B_UPPER_A && b <= B_UPPER_Z) || (b >= B_0 && b <= B_9) || b == B_UNDERSCORE;
+const PAR_TOKENS: usize = 32768;
+const HASH: [u32; 4] = [0x9E37_79B1, 0x85EB_CA77, 0xC2B2_AE3D, 0x27D4_EB2F];
+
+fn mix(head: u8x16, last: u8x16, len: usize) -> u32 {
+    let k = u32x4.load(&HASH, 0);
+    let a = (head.bitcast::<u32x4>() *% k).reduce_add_wrap();
+    let b = (last.bitcast::<u32x4>() *% k).reduce_add_wrap();
+    let h = (a ^ (a >> 15)) +% b *% 5 +% len as% u32;
+    return (h ^ (h >> 13)) *% 0x2C1B_3C6D;
 }
 
-// The candidates of the token and name columns: token candidates first (`tok` is the global
-// token: a hole segment's is a `FmtLit`), then the package names, then the module path segments.
-struct Gather {
-    cands: Cands,
-    tok: vec.Vec<u32>,
-    pend: vec.Vec<u32>,
+struct Pool {
+    slot: vec.Vec<u32>,
+    hash: vec.Vec<u32>,
+    head: vec.Vec<u8>,
+    at: vec.Vec<usize>,
+    len: vec.Vec<u32>,
 }
 
-impl Gather {
-    fn add(&mut self, b: &[u8], tok: u32) {
-        self.cands.push(b);
-        self.tok.push(tok);
+impl Pool {
+    fn new() -> Pool {
+        return Pool.{ slot: vec.Vec::<u32>.zeroed(1024), hash: vec.Vec::<u32>.new(), head: vec.Vec::<u8>.new(), at: vec.Vec::<usize>.new(), len: vec.Vec::<u32>.new() };
+    }
+
+    fn widen(&mut self) {
+        let mask = self.slot.len() * 2 - 1;
+        let mut slot = vec.Vec::<u32>.zeroed(mask + 1);
+        let sl = slot.as_mut_slice();
+        let hs = self.hash.as_slice();
+        for k in 0..hs.len() {
+            let mut p = hs[k] as usize & mask;
+            while sl[p] != 0 { p = (p + 1) & mask; }
+            sl[p] = k as% u32 + 1;
+        }
+        self.slot = slot;
+    }
+
+    fn add(&mut self, bytes: &[u8], at: usize, len: usize, head: u8x16, h: u32) -> u32 {
+        let mask = self.slot.len() - 1;
+        let mut p = h as usize & mask;
+        loop {
+            let x = self.slot.as_slice()[p];
+            if x == 0 { break; }
+            let k = (x - 1) as usize;
+            if self.hash.as_slice()[k] == h && self.len.as_slice()[k] as usize == len && (u8x16.load(self.head.as_slice(), 16 * k) == head).to_bits() == 0xffff {
+                let o = self.at.as_slice()[k];
+                if len <= 16 || bytes[o..o + len].eq(&bytes[at..at + len]) { return x - 1; }
+            }
+            p = (p + 1) & mask;
+        }
+        let id = self.hash.len() as% u32;
+        self.slot.as_mut_slice()[p] = id + 1;
+        self.hash.push(h);
+        self.len.push(len as% u32);
+        self.at.push(at);
+        let mut b = [0u8; 16];
+        head.store(&mut b, 0);
+        self.head.extend_from_slice(&b);
+        if 2 * self.hash.len() > mask { self.widen(); }
+        return id;
+    }
+
+    fn name(&mut self, bytes: &[u8], at: usize, end: usize) -> u32 {
+        let zero = u8x16.splat(0);
+        let v = load16(bytes, at);
+        let n = (lex.ident_bits(v) ^ 0xffff).ctz() as usize;
+        if n < 16 && at + n <= end {
+            let head = mask8x16.first_n(n).select(v, zero);
+            return self.add(bytes, at, n, head, mix(head, zero, n));
+        }
+        let e = lex.ident_end(&bytes[0..end], at);
+        let len = e - at;
+        if len <= 16 {
+            let head = mask8x16.first_n(len).select(v, zero);
+            return self.add(bytes, at, len, head, mix(head, zero, len));
+        }
+        return self.add(bytes, at, len, v, mix(v, u8x16.load(bytes, e - 16), len));
+    }
+}
+
+fn load16(bytes: &[u8], at: usize) -> u8x16 {
+    if at + 16 <= bytes.len() { return u8x16.load(bytes, at); }
+    let mut b = [0u8; 16];
+    b[0..bytes.len() - at].copy_from(&bytes[at..bytes.len()]);
+    return u8x16.load(&b, 0);
+}
+
+struct Part {
+    files: (usize, usize),
+    pool: Pool,
+    tok_str: vec.Vec<u32>,
+    hole_tok: vec.Vec<u32>,
+    hole_str: vec.Vec<u32>,
+    ids: vec.Vec<u32>,
+}
+
+fn hole_close(src: &[u8], first: usize) -> usize {
+    let mut k = first;
+    loop {
+        let e = lex.ident_end(src, k);
+        if e == k || e == src.len() || (src[e] != B_DOT && src[e] != B_RBRACE) { return 0; }
+        k = e + 1;
+        if src[e] == B_RBRACE { return k; }
     }
 }
 
 // The hole segments of the f-string token of `src` that starts at `start`: a hole is `{`, then
 // names and numbers (`[A-Za-z0-9_]+`) separated by `.`, then `}`; a `\` skips the next byte; the
 // first unescaped `"` ends the literal. A segment equal to `self` is no name.
-fn fmt_holes(src: &[u8], start: usize, tok: u32, g: &mut Gather) {
+fn fmt_holes(bytes: &[u8], file: (usize, usize), start: usize, tok: u32, p: &mut Part) {
+    let src = &bytes[file.0..file.1];
     let n = src.len();
     let mut j = start + 2;
     while j < n {
@@ -281,148 +363,127 @@ fn fmt_holes(src: &[u8], start: usize, tok: u32, g: &mut Gather) {
             j = j + 1;
             continue;
         }
-        let mut k = j + 1;
-        let mut ok = false;
-        g.pend.clear();
-        loop {
-            let s = k;
-            while k < n && is_idcont(src[k]) { k = k + 1; }
-            if k == s { break; }
-            g.pend.push(s as% u32);
-            g.pend.push(k as% u32);
-            if k < n && src[k] == B_DOT {
-                k = k + 1;
-            } else if k < n && src[k] == B_RBRACE {
-                ok = true;
-                k = k + 1;
-                break;
-            } else {
-                break;
-            }
+        let k = hole_close(src, j + 1);
+        if k == 0 {
+            j = j + 1;
+            continue;
         }
-        if ok {
-            let mut p: usize = 0;
-            while p < g.pend.len() {
-                let s = g.pend.as_slice()[p] as usize;
-                let e = g.pend.as_slice()[p + 1] as usize;
-                if !src[s..e].eq(mem.str_bytes("self")) { g.add(&src[s..e], tok); }
-                p = p + 2;
+        let mut s = j + 1;
+        while s < k {
+            let e = lex.ident_end(src, s);
+            if !src[s..e].eq(mem.str_bytes("self")) {
+                let id = p.pool.name(bytes, file.0 + s, file.1);
+                p.hole_tok.push(tok);
+                p.hole_str.push(id);
             }
+            s = e + 1;
         }
-        j = if k > j + 1 then k else j + 1;
+        j = k;
     }
+}
+
+fn intern_part(bytes: &[u8], file_off: &[u64], t: &lex.Tokens, p: &mut Part) {
+    let kind = t.kind.as_slice();
+    let start = t.start.as_slice();
+    let ft = t.file_tok.as_slice();
+    let first = ft[p.files.0] as usize;
+    p.tok_str = col.filled(ft[p.files.1] as usize - first, idx.NONE);
+    let ident = u8x16.splat(terminals.T_IDENT);
+    let fmt = u8x16.splat(terminals.T_FMT_LIT);
+    for f in p.files.0..p.files.1 {
+        let file = (file_off[f] as usize, file_off[f + 1] as usize);
+        let mut i = ft[f] as usize;
+        let hi = ft[f + 1] as usize;
+        while i < hi {
+            let v = load16(kind, i);
+            let live = if hi - i < 16 then (1u16 << ((hi - i) as% u16)) - 1 else 0xffff;
+            let mut m = (v == ident).to_bits() & live;
+            while m != 0 {
+                let k = i + m.ctz() as usize;
+                m = m & (m - 1);
+                let id = p.pool.name(bytes, file.0 + start[k] as usize, file.1);
+                p.tok_str.as_mut_slice()[k - first] = id;
+            }
+            m = (v == fmt).to_bits() & live;
+            while m != 0 {
+                let k = i + m.ctz() as usize;
+                m = m & (m - 1);
+                fmt_holes(bytes, file, start[k] as usize, k as% u32, p);
+            }
+            i = i + 16;
+        }
+    }
+}
+
+fn final_ids(p: &mut Part, rank_of: &[u32]) {
+    let ids = p.ids.as_mut_slice();
+    for k in 0..ids.len() { ids[k] = rank_of[ids[k] as usize]; }
+    let ts = p.tok_str.as_mut_slice();
+    for k in 0..ts.len() {
+        if ts[k] != idx.NONE { ts[k] = ids[ts[k] as usize]; }
+    }
+    let hs = p.hole_str.as_mut_slice();
+    for k in 0..hs.len() { hs[k] = ids[hs[k] as usize]; }
 }
 
 // Interns the names of the build: identifiers and f-string hole segments of every file's tokens,
 // the package names, and the module path of every file (`fl.module` split at `/`).
 pub fn build(set: &source.SourceSet, t: &lex.Tokens, fl: &files.FileList) -> Interned {
-    let kind = t.kind.as_slice();
-    let start = t.start.as_slice();
+    return build_jobs(set, t, fl, source.jobs_for(t.kind.len(), PAR_TOKENS));
+}
+
+pub fn build_jobs(set: &source.SourceSet, t: &lex.Tokens, fl: &files.FileList, jobs: usize) -> Interned {
+    let bytes = set.bytes.as_slice();
+    let file_off = set.file_off.as_slice();
     let ft = t.file_tok.as_slice();
-    // the identifier count and bytes, and the f-string hole segments; then the identifier
-    // candidates are written in place, each identifier read again (cheaper than a length column
-    // per token). The holes follow them: a candidate's id does not depend on its position.
-    let mut holes = Gather.{ cands: Cands.new(), tok: vec.Vec::<u32>.new(), pend: vec.Vec::<u32>.new() };
-    let mut nid: usize = 0;
-    let mut nbytes: usize = 0;
-    for f in 0..t.files() {
-        let src = set.file(f);
-        for i in ft[f] as usize..ft[f + 1] as usize {
-            if kind[i] == terminals.T_IDENT {
-                let s = start[i] as usize;
-                nid = nid + 1;
-                nbytes = nbytes + (lex.ident_end(src, s) - s);
-            } else if kind[i] == terminals.T_FMT_LIT {
-                fmt_holes(src, start[i] as usize, i as% u32, &mut holes);
-            }
+    let cuts = source.cuts(t.files(), jobs, fn(f: usize) -> usize { return ft[f] as usize; });
+    let mut parts = vec.Vec::<Part>.new();
+    for j in 1..cuts.len() {
+        parts.push(Part.{ files: (cuts.as_slice()[j - 1], cuts.as_slice()[j]), pool: Pool.new(), tok_str: vec.Vec::<u32>.new(), hole_tok: vec.Vec::<u32>.new(), hole_str: vec.Vec::<u32>.new(), ids: vec.Vec::<u32>.new() });
+    }
+    let ps = parts.as_mut_slice();
+    thread.par_for_mut(ps, fn(_j: usize, p: &mut Part) { intern_part(bytes, file_off, t, p); });
+
+    let mut all = Pool.new();
+    for j in 0..ps.len() {
+        let q = &ps[j].pool;
+        let mut ids = vec.Vec::<u32>.with_capacity(q.hash.len());
+        for k in 0..q.hash.len() {
+            ids.push(all.add(bytes, q.at.as_slice()[k], q.len.as_slice()[k] as usize, u8x16.load(q.head.as_slice(), 16 * k), q.hash.as_slice()[k]));
         }
+        ps[j].ids = ids;
     }
-    let _ = col.ids(nbytes);
-    let mut bytes = col.filled(nbytes, 0u8);
-    let mut off = col.filled(nid + 1, 0u32);
-    let mut tok = col.filled(nid, 0u32);
-    {
-        let bs = bytes.as_mut_slice();
-        let os = off.as_mut_slice();
-        let ts = tok.as_mut_slice();
-        let mut k: usize = 0;
-        let mut o: usize = 0;
-        for f in 0..t.files() {
-            let src = set.file(f);
-            for i in ft[f] as usize..ft[f + 1] as usize {
-                if kind[i] != terminals.T_IDENT { continue; }
-                let s = start[i] as usize;
-                let e = lex.ident_end(src, s);
-                // a name of at most 16 bytes is one 16-byte move: the bytes it writes past the
-                // name lie below nbytes, at the places of the next names, which are written later
-                if e - s <= 16 && s + 16 <= src.len() && o + 16 <= bs.len() {
-                    u8x16.load(src, s).store(bs, o);
-                    o = o + (e - s);
-                } else {
-                    for q in s..e {
-                        bs[o] = src[q];
-                        o = o + 1;
-                    }
-                }
-                ts[k] = i as% u32;
-                k = k + 1;
-                os[k] = o as% u32;
-            }
-        }
+    let mut c = Cands.new();
+    for k in 0..all.at.len() {
+        let at = all.at.as_slice()[k];
+        c.push(&bytes[at..at + all.len.as_slice()[k] as usize]);
     }
-    let mut g = Gather.{ cands: Cands.{ bytes: bytes, off: off }, tok: tok, pend: vec.Vec::<u32>.new() };
-    for k in 0..holes.cands.len() {
-        g.add(holes.cands.text(k), holes.tok.as_slice()[k]);
-    }
-    let ntok = g.cands.len();
-    for p in 0..fl.pkg_name.len() {
-        g.add(fl.pkg_name.get_ref(p).as_bytes(), idx.NONE);
-    }
+    let names = c.len();
+    let npkg = fl.pkg_name.len();
+    for p in 0..npkg { c.push(fl.pkg_name.get_ref(p).as_bytes()); }
     let mut file_seg = vec.Vec::<u32>.new();
     file_seg.push(0);
-    let mut nseg: u32 = 0;
     for f in 0..fl.module.len() {
         let m = fl.module.get_ref(f).as_bytes();
         let mut lo: usize = 0;
         for k in 0..m.len() + 1 {
             if k == m.len() || m[k] == B_SLASH {
-                g.add(&m[lo..k], idx.NONE);
-                nseg = nseg + 1;
+                c.push(&m[lo..k]);
                 lo = k + 1;
             }
         }
-        file_seg.push(nseg);
+        file_seg.push((c.len() - names - npkg) as% u32);
     }
-    let tab = rank(&g.cands);
+    let tab = rank(&c);
     let cs = tab.cand_str.as_slice();
-    let gt = g.tok.as_slice();
-    let mut tok_str = col.filled(t.kind.len(), idx.NONE);
-    let mut nhole: usize = 0;
-    {
-        let ts = tok_str.as_mut_slice();
-        for k in 0..ntok {
-            let x = gt[k] as usize;
-            if kind[x] == terminals.T_FMT_LIT { nhole = nhole + 1; } else { ts[x] = cs[k]; }
-        }
-    }
-    let mut hole_tok = col.filled(nhole, 0u32);
-    let mut hole_str = col.filled(nhole, 0u32);
-    {
-        let ht = hole_tok.as_mut_slice();
-        let hs = hole_str.as_mut_slice();
-        let mut h: usize = 0;
-        for k in 0..ntok {
-            if kind[gt[k] as usize] == terminals.T_FMT_LIT {
-                ht[h] = gt[k];
-                hs[h] = cs[k];
-                h = h + 1;
-            }
-        }
-    }
-    let npkg = fl.pkg_name.len();
-    let mut pkg_str = vec.Vec::<u32>.with_capacity(npkg);
-    pkg_str.extend_from_slice(&cs[ntok..ntok + npkg]);
-    let mut seg_str = vec.Vec::<u32>.with_capacity(nseg as usize);
-    seg_str.extend_from_slice(&cs[ntok + npkg..cs.len()]);
-    return Interned.{ tab: tab, tok_str: tok_str, hole_tok: hole_tok, hole_str: hole_str, pkg_str: pkg_str, file_seg: file_seg, seg_str: seg_str };
+    thread.par_for_mut(ps, fn(_j: usize, p: &mut Part) { final_ids(p, cs); });
+    let mut cols = [
+        source.Col.of_words(source.take(ps, fn(p: &mut Part) -> &mut vec.Vec<u32> { return &mut p.tok_str; })),
+        source.Col.of_words(source.take(ps, fn(p: &mut Part) -> &mut vec.Vec<u32> { return &mut p.hole_tok; })),
+        source.Col.of_words(source.take(ps, fn(p: &mut Part) -> &mut vec.Vec<u32> { return &mut p.hole_str; })),
+    ];
+    source.join(&mut cols);
+    let pkg_str = vec.Vec::<u32>.from_slice(&cs[names..names + npkg]);
+    let seg_str = vec.Vec::<u32>.from_slice(&cs[names + npkg..cs.len()]);
+    return Interned.{ tab: tab, tok_str: cols[0].words(), hole_tok: cols[1].words(), hole_str: cols[2].words(), pkg_str: pkg_str, file_seg: file_seg, seg_str: seg_str };
 }

@@ -1,0 +1,54 @@
+import abi;
+import lay;
+import be.layout;
+import be.regalloc;
+import ir.model;
+import ir.types;
+import std.vec;
+
+pub const CLASS_PRED: u8 = 4;
+pub const CLASS_BITS: u8 = 7;
+pub const OVER_16: u8 = 8;
+pub const OVER_32: u8 = 16;
+pub const WIDE: u8 = 32;
+pub const SLOT_OVER_16: u8 = 64;
+pub const SLOT_OVER_32: u8 = 128;
+
+pub fn table(m: &model.Module, l: &layout.Layouts, cls: &[Option<abi.VCls>]) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.with_capacity(cls.len());
+    for t in 0..cls.len() {
+        out.push(held(cls[t]) | slot(m, l, t as% u32));
+    }
+    return out;
+}
+
+fn held(c: Option<abi.VCls>) -> u8 {
+    let mut k: u8 = 0;
+    let mut al: u32 = 0;
+    match c {
+        Option.Some(x) => {
+            match x {
+                abi.VCls.G.{ bytes: _, signed: _ } => { k = regalloc.CLASS_INT; }
+                abi.VCls.X(_) => { k = regalloc.CLASS_FLOAT; }
+                abi.VCls.V.{ size } => {
+                    k = regalloc.CLASS_VEC;
+                    al = size;
+                }
+                abi.VCls.K.{ n: _, w: _ } => { k = CLASS_PRED; }
+                abi.VCls.M.{ size: _, al: a } => { al = a; }
+            }
+            if (k == regalloc.CLASS_VEC || k == CLASS_PRED) && x.wide_at_boundary() { k = k | WIDE; }
+        }
+        Option.None => {}
+    }
+    return k | (if al > 16 then OVER_16 else 0) | (if al > 32 then OVER_32 else 0);
+}
+
+fn slot(m: &model.Module, l: &layout.Layouts, t: u32) -> u8 {
+    if (t as usize) >= m.types.len() { return 0; }
+    let tag = m.types.tag_of(t);
+    if tag != types.TK_REF && tag != types.TK_PTR { return 0; }
+    let (ok, size, al, shape) = lay.of(l, m.types.b_of(t));
+    if !ok { return 0; }
+    return (if al > 16 then SLOT_OVER_16 else 0) | (if al > 32 then SLOT_OVER_32 else 0);
+}

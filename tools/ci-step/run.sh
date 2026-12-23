@@ -16,7 +16,7 @@ fi
 export PATH="$HOME/.cargo/bin:$PATH"
 step="${1:-}"; [ $# -gt 0 ] && shift
 usage() {
-  echo "usage: run.sh fmt|stave-fmt|clippy|build|test [ARGS]|stage1-rules|stage1-gate|stage1-fmt-gate|stage1-ir-gate [K/N]|stage1-irmut|stage1-opt-gate|stage1-be-gate [--shard K/N] [UNIT...]|stage1-selfhost-gate|stage1-run-test-gate|stage1-explain-gate|stage1-dump-goldens|stage1-guards [SECTION...]|differential [SECTION...]|stage1-conformance|seed fetch|verify|tools|cached-b|make|verify-rotation|stage1-test|gen|gen-check|gen-stale|lang-budget|dup-gate|quick|check|check-gates|check-gates-rest|golden-guard|unsafe-diff|gpu-ptx-gate|gpu-run|gpu-sanitize|wasm-gate|native-lib-gate|agent-eval ARGS|bench [ARGS]|cargo ARGS" >&2
+  echo "usage: run.sh fmt|stave-fmt|std-check|clippy|build|test [ARGS]|stage1-rules|stage1-gate|stage1-fmt-gate|stage1-ir-gate [K/N]|stage1-irmut|stage1-opt-gate|stage1-be-gate [--shard K/N] [UNIT...]|stage1-selfhost-gate|stage1-run-test-gate|stage1-explain-gate|stage1-dump-goldens|stage1-guards [SECTION...]|differential [SECTION...]|stage1-conformance|seed fetch|verify|tools|cached-b|make|verify-rotation|stage1-test|gen|gen-check|gen-stale|lang-budget|dup-gate|quick|check|check-gates|check-gates-rest|golden-guard|unsafe-diff|gpu-ptx-gate|gpu-run|gpu-sanitize|wasm-gate|native-lib-gate|agent-eval ARGS|bench [ARGS]|cargo ARGS" >&2
   exit 2
 }
 # Sets s1_run to a stage1 built from this tree's sources. target/stage1-run/stave.key holds the
@@ -111,6 +111,20 @@ ensure_stage1_tools() {
 case "$step" in
   fmt)     cargo fmt --all --check ;;
   stave-fmt) run_stave fmt --check std runtime runtime-wasm compiler/src compiler/prims compiler/ir compiler/opt compiler/obj compiler/be compiler/x64 compiler/ptx compiler/wasm compiler/a64 compiler/betool compiler/irmut compiler/gpu_front compiler/gpu_sema compiler/gpu_opt compiler/daemon ;;
+  std-check)
+           mkdir -p target/std-check
+           echo 'fn main() {}' >target/std-check/main.stv
+           std_rc=0
+           for std_t in x86_64-linux x86_64-linux-v3 x86_64-linux-v4 aarch64-linux aarch64-linux+sve aarch64-linux+sve2 wasm32 wasm32+simd128; do
+             std_one=0
+             run_stave check target/std-check/main.stv --target "$std_t" --dump=stats --dump-dir target/std-check/dump >/dev/null 2>target/std-check/err.txt || std_one=$?
+             if grep -v '^compiled on ' target/std-check/err.txt >target/std-check/said.txt || [ "$std_one" -ne 0 ]; then
+               echo "std-check: $std_t: exit $std_one"
+               cat target/std-check/said.txt
+               std_rc=1
+             fi
+           done
+           exit "$std_rc" ;;
   clippy)  cargo clippy --locked --workspace --all-targets -- -D warnings ;;
   build)   cargo build --locked --workspace "$@" ;;
   test)    cargo test --locked --workspace "$@" ;;
@@ -316,7 +330,7 @@ EOF
              run_stave test compiler --shard 1/8
            fi ;;
   check-gates-rest)
-           ensure_stage1_bin; ensure_stage1_tools; tstep golden-guard; tstep stage1-rules; tstep stave-fmt; tstep stage1-fmt-gate; tstep stage1-explain-gate; tstep gen-stale; tstep lang-budget; tstep dup-gate; tstep stage1-irmut; tstep stage1-dump-goldens ;;
+           ensure_stage1_bin; ensure_stage1_tools; tstep golden-guard; tstep stage1-rules; tstep stave-fmt; tstep std-check; tstep stage1-fmt-gate; tstep stage1-explain-gate; tstep gen-stale; tstep lang-budget; tstep dup-gate; tstep stage1-irmut; tstep stage1-dump-goldens ;;
   check-gates)
            ensure_stage1_bin; ensure_stage1_tools; sh tools/ci-step/sched.sh "$0" tools/ci-step/gate-weights.txt ;;
   check)   take_check_lock; ensure_stage1_bin; "$0" check-gates 9>&- ;;

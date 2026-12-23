@@ -1,0 +1,87 @@
+import callgraph;
+import cg_body;
+import sigs;
+import test_kit;
+import typeck;
+import ir.types;
+import std.debug;
+import std.mem;
+import std.string;
+import std.vec;
+
+const CORE: &str = "pub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\n";
+
+const HEAD: &str = "struct Op { f: fn(u32) -> u32, n: u32 }\nstruct Two { a: u32, b: u32 }\ntype Alias = Op;\nenum E { A { x: u32 }, B }\nfn inc(x: u32) -> u32 { return x + 1; }\nfn call(f: fn(u32) -> u32, x: u32) -> u32 { return f(x); }\nfn id<T>(x: T) -> T { return x; }\n";
+
+fn free_names(body: &str) -> vec.Vec<u8> {
+    let mut src = string.String.from_str(HEAD);
+    src.push_str(body);
+    let mut k = test_kit.kit();
+    let m = k.package("main", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(m, "std", s);
+    k.file(m, "main", src.as_str());
+    k.file(s, "core", CORE);
+    let o = k.run();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    let fields = cg_body.Fields.new(&o.ds, &sg.cx.tab, sg.cx.ty.as_slice());
+    let (lo, rows) = callgraph.rows_by_decl(&tc.fx, o.ds.decls());
+    let x = cg_body.Src.{ sg: &sg, ds: &o.ds, tree: &o.tree, t: &o.toks, fx: &tc.fx, loc: tc.loc.as_slice(), nty: tc.nty.as_slice(), tab: &sg.cx.tab, fields: &fields };
+    let mut out = vec.Vec::<u8>.new();
+    for d in 0..o.ds.decls() {
+        if !cg_body.free_decl(&x, d as% u32, &rows.as_slice()[lo.as_slice()[d] as usize..lo.as_slice()[d + 1] as usize]) { continue; }
+        out.push(32);
+        out.extend_from_slice(o.nm.tab.text(o.ds.name.as_slice()[d] as usize));
+    }
+    return out;
+}
+
+fn expect(body: &str, more: &str) {
+    let got = free_names(body);
+    let mut want = string.String.from_str(" inc id");
+    want.push_str(more);
+    debug.assert(got.as_slice().eq(want.as_bytes()), body);
+}
+
+test fn bodies_without_fn_values_are_free() {
+    expect("", "");
+    expect("fn t(o: &Two) -> u32 { let x = inc(o.a); let y = id(x); return id::<u32>(y) + o.b; }\n", " t");
+    expect("fn t(o: Two) -> u32 { let Two.{ a, b } = o; return a + b; }\n", " t");
+    expect("fn t(e: E) -> u32 { return match e { E.A.{ x } => x, E.B => 0 }; }\n", " t");
+    expect("fn t<T>(x: T) -> T { let y = id(x); return y; }\n", " t");
+    expect("fn t(o: &Op) -> u32 { return o.n; }\n", " t");
+    expect("impl Two { fn m(&self) -> u32 { return self.a; } }\nfn t(o: &Two) -> u32 { return o.m(); }\n", " t m");
+}
+
+test fn each_fn_value_form_alone_is_not_free() {
+    expect("fn t() -> u32 { return call(fn(x: u32) -> u32 { return x; }, 1); }\n", "");
+    expect("fn t() -> u32 { return call(inc, 1); }\n", "");
+    expect("fn t(f: fn(u32) -> u32) -> u32 { return 1; }\n", "");
+    expect("fn t(f: fn(u32) -> u32) -> u32 { return f(1); }\n", "");
+    expect("fn t(o: &Op) -> u32 { return (o.f)(1); }\n", "");
+    expect("fn t(o: Op) -> u32 { let Op.{ f: _, n } = o; return n; }\n", "");
+    expect("fn t(o: Op) -> u32 { let Alias.{ f: _, n } = o; return n; }\n", "");
+    expect("fn t() { scope { spawn { let x = inc(1); } } }\n", "");
+    expect("fn t() -> (fn(u32) -> u32) { return inc; }\n", "");
+    expect("fn t() -> u32 { let o = Op.{ f: inc, n: 1 }; return o.n; }\n", "");
+}
+
+test fn impls_for_fn_types_and_params_are_not_free() {
+    expect("trait Tr { fn m(&self) -> u32; }\nimpl<T> Tr for T { fn m(&self) -> u32 { return 1; } }\n", "");
+    expect("trait Tr { fn m(&self) -> u32; }\nimpl Tr for Two { fn m(&self) -> u32 { return self.a; } }\n", " m");
+}
+
+test fn fn_type_arguments_are_not_free() {
+    let mut tab = types.Table.new();
+    let unit = tab.unit();
+    tab.begin();
+    tab.push(unit);
+    for _ in 0..3usize { tab.push(0); }
+    let f = tab.intern(types.TK_FN, 0, 0);
+    let none = vec.Vec::<u32>.new();
+    debug.assert(cg_body.free_args(&tab, none.as_slice()), "no arguments");
+    debug.assert(cg_body.free_args(&tab, &[types.GA_TYPE, unit, 0, types.GA_VALUE, f, 0]), "a type and a value");
+    debug.assert(!cg_body.free_args(&tab, &[types.GA_TYPE, unit, 0, types.GA_TYPE, f, 0]), "a fn type");
+    debug.assert(!cg_body.free_args(&tab, &[types.GA_TYPE, tab.len() as% u32, 0]), "a type past the table");
+}

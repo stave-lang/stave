@@ -40,12 +40,14 @@ import source;
 import tc_facts;
 import tc_gates;
 import tc_rows;
+import traits;
 import unsafety;
 import ir.bytes;
 import ir.generated.intrinsic_table;
 import ir.intrinsics;
 import ir.types;
 import ir.wremove;
+import prims.col;
 import prims.search;
 import std.idx;
 import std.mem;
@@ -78,7 +80,6 @@ struct Found {
     callee: vec.Vec<u32>,
     bits: vec.Vec<u64>,
     body: vec.Vec<u32>,
-    err: vec.Vec<u32>,
     unk: vec.Vec<u32>,
 }
 
@@ -163,7 +164,7 @@ pub fn check(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &d
         d.role("callee", cf, cs, cz);
         d.end(fi, s, z);
     }
-    unsafety.mark(tc, f.err.as_slice(), tc_facts.B_ERROR);
+    unsafety.mark(tc, f.body.as_slice(), tc_facts.B_ERROR);
     unsafety.mark(tc, f.unk.as_slice(), tc_facts.B_ERROR_UNK);
 }
 
@@ -174,109 +175,113 @@ fn find(tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modu
     let refused = unsafety.refused_calls(tc);
     let lang = &tc.tq.tr.lang;
     let drop = lang.drop;
-    let mut out = Found.{ rule: vec.Vec::<u8>.new(), tok: vec.Vec::<u32>.new(), node: vec.Vec::<u32>.new(), callee: vec.Vec::<u32>.new(), bits: vec.Vec::<u64>.new(), body: vec.Vec::<u32>.new(), err: vec.Vec::<u32>.new(), unk: vec.Vec::<u32>.new() };
-    for dd in 0..ds.decls() {
-        let b = unsafety.body_of(tc, ds, tree, dd as% u32);
-        if b.d == NONE { continue; }
-        let dk = ds.kind.as_slice()[dd];
-        let own = if dk == decls.DK_FN || dk == decls.DK_METHOD then sg.feats.as_slice()[dd] else 0u64;
-        let proven = tc.base_feats | own;
-        let before = out.tok.len();
-        let mut unk = false;
-        let (rlo, rhi) = unsafety.steps(fx, b);
-        for x in rlo..rhi {
-            if fx.d.as_slice()[x] != b.d { continue; }
-            let tok = fx.tok.as_slice()[x];
-            let k = fx.kind.as_slice()[x];
-            if k == tc_facts.T_FN_VALUE {
-                if consteval.tk(t, tok) != terminals.T_L_PAREN || search.contains(refused.as_slice(), tok) { continue; }
-                let ft = fx.ty.as_slice()[x];
-                if ft == NONE || ft == UNK || ft == ERR || tab.tag_of(ft) != types.TK_FN || consteval.has_error(tab, ft) { continue; }
-                let n = tab.a_of(ft) as usize;
-                let xs = tab.x(ft);
-                let need = (xs[n + 1] as u64) << 32 | xs[n + 2] as u64;
-                let missing = need & ~proven;
-                if sigs.feature_maximal(missing) == 0 { continue; }
-                let at = cg_whole.callee_name(&ix, tok);
-                if at == NONE {
-                    unk = true;
-                } else {
-                    out.add(R_VALUE, at, NONE, ft, missing, b.d);
-                }
-                continue;
-            }
-            if k != tc_facts.T_FN && k != tc_facts.T_TRAIT && k != tc_facts.T_METHOD && k != tc_facts.T_NEXT { continue; }
-            let c = fx.decl.as_slice()[x];
-            if c == NONE || c as usize >= ds.decls() { continue; }
-            let is_drop = fnvalue.is_drop_method(ds, drop, c);
-            if k == tc_facts.T_FN && consteval.tk(t, tok) != terminals.T_L_PAREN {
-                // a fn item made a value
-                let r = fnvalue.first(sg, ds, lang, c, false);
-                if r == fnvalue.NV_NONE { continue; }
-                let v = value_node(tree, t, b, tok);
-                if v == NONE { unk = true; } else { out.add(R_NO_VALUE, tok, v, c, r as u64, b.d); }
-                continue;
-            }
-            // the call's span: the callee's name, or the loop's source; NONE: not found
-            let mut at = NONE;
-            let mut node = NONE;
-            if k == tc_facts.T_NEXT {
-                node = unsafety.for_source(tree, t, b, tok);
-                if node != NONE { at = tok; }
-            } else if k == tc_facts.T_METHOD {
-                let lp = unsafety.method_paren(t, tok);
-                if lp == NONE {
-                    unk = true;
-                    continue;
-                }
-                if search.contains(refused.as_slice(), lp) { continue; }
-                at = tok;
-            } else {
-                if search.contains(refused.as_slice(), tok) { continue; }
-                at = cg_whole.callee_name(&ix, tok);
-            }
-            let missing = sg.feats.as_slice()[c as usize] & ~proven;
-            let mut arch: u8 = 0;
-            let mut arch_ok = true;
-            if k == tc_facts.T_FN && sg.sflags.as_slice()[c as usize] & sigs.SF_ABI_INTRINSIC != 0 {
-                let iname = nm.tab.text(ds.name.as_slice()[c as usize] as usize);
-                let r = lw_callx.find_intrinsic(iname);
-                if r == NONE {
-                    // unknown intrinsic (E0805): not decided here
-                    unk = true;
-                    continue;
-                }
-                arch = intrinsics.arch_of(r);
-                arch_ok = intrinsics.built_for(arch, iname, target_arch);
-            }
-            let private = private_owner(ds, c, ds.module.as_slice()[b.d as usize]);
-            if missing == 0 && arch_ok && !is_drop && private == NONE { continue; }
-            if at == NONE {
-                unk = true;
-                continue;
-            }
-            if missing != 0 { out.add(R_NEEDS, at, node, c, missing, b.d); }
-            if !arch_ok { out.add(R_ARCH, at, node, c, arch as u64, b.d); }
-            if is_drop && k != tc_facts.T_NEXT { out.add(R_DROP, at, node, c, 0, b.d); }
-            if private != NONE { out.add(R_PRIVATE, at, node, c, private as u64, b.d); }
+    let mut out = Found.{ rule: vec.Vec::<u8>.new(), tok: vec.Vec::<u32>.new(), node: vec.Vec::<u32>.new(), callee: vec.Vec::<u32>.new(), bits: vec.Vec::<u64>.new(), body: vec.Vec::<u32>.new(), unk: vec.Vec::<u32>.new() };
+    let ruled = ruled_callees(sg, ds, lang, tc.base_feats);
+    let ks = fx.kind.as_slice();
+    let cs = fx.decl.as_slice();
+    for x in 0..fx.rows() {
+        let k = ks[x];
+        let c = cs[x];
+        let tok = fx.tok.as_slice()[x];
+        if k == tc_facts.T_FN || k == tc_facts.T_TRAIT || k == tc_facts.T_METHOD || k == tc_facts.T_NEXT {
+            if c as usize >= ruled.len() { continue; }
+            if !ruled.as_slice()[c as usize] && (k != tc_facts.T_METHOD || consteval.tk(t, tok + 1) == terminals.T_L_PAREN) { continue; }
+        } else if k != tc_facts.T_FN_VALUE {
+            continue;
         }
-        if out.tok.len() > before { out.err.push(b.d); }
-        if unk { out.unk.push(b.d); }
+        let b = unsafety.row_body(tc, ds, tree, x);
+        if b.d == NONE { continue; }
+        let dk = ds.kind.as_slice()[b.d as usize];
+        let own = if dk == decls.DK_FN || dk == decls.DK_METHOD then sg.feats.as_slice()[b.d as usize] else 0u64;
+        let proven = tc.base_feats | own;
+        if k == tc_facts.T_FN_VALUE {
+            if consteval.tk(t, tok) != terminals.T_L_PAREN || search.contains(refused.as_slice(), tok) { continue; }
+            let ft = fx.ty.as_slice()[x];
+            if ft == NONE || ft == UNK || ft == ERR || tab.tag_of(ft) != types.TK_FN || consteval.has_error(tab, ft) { continue; }
+            let n = tab.a_of(ft) as usize;
+            let xs = tab.x(ft);
+            let need = (xs[n + 1] as u64) << 32 | xs[n + 2] as u64;
+            let missing = need & ~proven;
+            if sigs.feature_maximal(missing) == 0 { continue; }
+            let at = cg_whole.callee_name(&ix, tok);
+            if at == NONE {
+                out.unk.push(b.d);
+            } else {
+                out.add(R_VALUE, at, NONE, ft, missing, b.d);
+            }
+            continue;
+        }
+        let is_drop = fnvalue.is_drop_method(ds, drop, c);
+        if k == tc_facts.T_FN && consteval.tk(t, tok) != terminals.T_L_PAREN {
+            // a fn item made a value
+            let r = fnvalue.first(sg, ds, lang, c, false);
+            if r == fnvalue.NV_NONE { continue; }
+            let v = value_node(tree, t, b, tok);
+            if v == NONE { out.unk.push(b.d); } else { out.add(R_NO_VALUE, tok, v, c, r as u64, b.d); }
+            continue;
+        }
+        // the call's span: the callee's name, or the loop's source; NONE: not found
+        let mut at = NONE;
+        let mut node = NONE;
+        if k == tc_facts.T_NEXT {
+            node = unsafety.for_source(tree, t, b, tok);
+            if node != NONE { at = tok; }
+        } else if k == tc_facts.T_METHOD {
+            let lp = unsafety.method_paren(t, tok);
+            if lp == NONE {
+                out.unk.push(b.d);
+                continue;
+            }
+            if search.contains(refused.as_slice(), lp) { continue; }
+            at = tok;
+        } else {
+            if search.contains(refused.as_slice(), tok) { continue; }
+            at = cg_whole.callee_name(&ix, tok);
+        }
+        let missing = sg.feats.as_slice()[c as usize] & ~proven;
+        let mut arch: u8 = 0;
+        let mut arch_ok = true;
+        if k == tc_facts.T_FN && sg.sflags.as_slice()[c as usize] & sigs.SF_ABI_INTRINSIC != 0 {
+            let iname = nm.tab.text(ds.name.as_slice()[c as usize] as usize);
+            let r = lw_callx.find_intrinsic(iname);
+            if r == NONE {
+                // unknown intrinsic (E0805): not decided here
+                out.unk.push(b.d);
+                continue;
+            }
+            arch = intrinsics.arch_of(r);
+            arch_ok = intrinsics.built_for(arch, iname, target_arch);
+        }
+        let owner = private_owner(ds, c);
+        let private = owner != NONE && ds.module.as_slice()[owner as usize] != ds.module.as_slice()[b.d as usize];
+        if missing == 0 && arch_ok && !is_drop && !private { continue; }
+        if at == NONE {
+            out.unk.push(b.d);
+            continue;
+        }
+        if missing != 0 { out.add(R_NEEDS, at, node, c, missing, b.d); }
+        if !arch_ok { out.add(R_ARCH, at, node, c, arch as u64, b.d); }
+        if is_drop && k != tc_facts.T_NEXT { out.add(R_DROP, at, node, c, 0, b.d); }
+        if private { out.add(R_PRIVATE, at, node, c, owner as u64, b.d); }
     }
     return out;
 }
 
-// The decl whose visibility a call of method c takes, when it is not visible from module m: an
-// inherent method's own, a trait impl method's trait's (no trait: its own); NONE: visible, or c
-// is no method of an impl.
-fn private_owner(ds: &decls.Decls, c: u32, m: u32) -> u32 {
+fn ruled_callees(sg: &sigs.Sigs, ds: &decls.Decls, lang: &traits.Lang, base: u64) -> vec.Vec<bool> {
+    let mut out = col.filled(ds.decls(), false);
+    for c in 0..ds.decls() {
+        out.as_mut_slice()[c] = sg.feats.as_slice()[c] & ~base != 0 || sg.sflags.as_slice()[c] & sigs.SF_ABI_INTRINSIC != 0 || private_owner(ds, c as% u32) != NONE || fnvalue.first(sg, ds, lang, c as% u32, false) != fnvalue.NV_NONE;
+    }
+    return out;
+}
+
+fn private_owner(ds: &decls.Decls, c: u32) -> u32 {
     if ds.kind.as_slice()[c as usize] != decls.DK_METHOD { return NONE; }
     let p = ds.parent.as_slice()[c as usize];
     if p == NONE { return NONE; }
     let tr = ds.impl_trait.as_slice()[p as usize];
     let o = if tr == NONE then c else tr;
-    if ds.flags.as_slice()[o as usize] & decls.F_PUB != 0 || ds.module.as_slice()[o as usize] == m { return NONE; }
-    return o;
+    return if ds.flags.as_slice()[o as usize] & decls.F_PUB != 0 then NONE else o;
 }
 
 // The expression a fn item made a value is, whose last token is tok: the widest chain (a

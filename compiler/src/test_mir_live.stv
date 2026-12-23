@@ -1,9 +1,3 @@
-// Tests of liveness (`mir_live`): hand-built bodies with their live sets written out, and a
-// self-check over built bodies (`check_body`, `check_all`): the same sets in forward, reverse,
-// and shuffled round orders and from a second algorithm (each local walked backward from its
-// uses, as stage0's `live.rs`), a use before a definition in a block is live at its entry, only
-// params, captures, the environment, and statics are live at the body's entry, each block's
-// entry set lies in every predecessor's end set, and both sets solve the block equations.
 import bkinds;
 import captures;
 import dump;
@@ -17,8 +11,6 @@ import stmts;
 import test_kit;
 import typeck;
 import prims.col;
-import prims.sort;
-import prims.test_util;
 import std.debug;
 import std.mem;
 import std.vec;
@@ -155,30 +147,67 @@ pub fn trk_of(nl: usize, ls: &[u32]) -> vec.Vec<u32> {
     return t;
 }
 
-// Whether table p holds, for block b, the n[b] next locals of xs.
-fn table_is(p: &mir_set.Pairs, n: &[u32], xs: &[u32]) -> bool {
-    if p.blocks() != n.len() { return false; }
-    let mut at: usize = 0;
-    for b in 0..n.len() {
-        if !p.of(b as% u32).eq(&xs[at..at + n[b] as usize]) { return false; }
-        at = at + n[b] as usize;
+struct Solved {
+    c: mir_set.Cfg,
+    f: mir_live.Facts,
+    lv: mir_live.Live,
+    name: vec.Vec<u32>,
+}
+
+fn solved(m: &mir.Mir, b: usize, trk: &[u32]) -> Option<Solved> {
+    let mut r = Solved.{ c: mir_set.of_body(m, b), f: mir_live.Facts.new(), lv: mir_live.Live.new(), name: vec.Vec::<u32>.new() };
+    for l in 0..trk.len() {
+        if trk[l] == NONE { continue; }
+        if trk[l] as usize >= r.name.len() { r.name.resize(trk[l] as usize + 1, NONE); }
+        r.name[trk[l] as usize] = l as% u32;
     }
-    return at == xs.len();
+    if !r.f.collect(m, b, trk, &r.c) { return Option.None; }
+    r.lv.solve(&r.c, &r.f, r.name.len());
+    r.f.deaths(&r.c, &r.lv, r.name.len());
+    return Option.Some(r);
+}
+
+fn mark_ins(r: &Solved, b: usize, on: &mut [bool]) {
+    let xs = r.lv.of(b);
+    for i in 0..xs.len() { on[r.name[xs[i] as usize] as usize] = true; }
+}
+
+fn takes(on: &[bool], n: u32, xs: &[u32], at: &mut usize) -> bool {
+    let mut k = *at;
+    for l in 0..on.len() {
+        if !on[l] { continue; }
+        if k == xs.len() || xs[k] as usize != l { return false; }
+        k = k + 1;
+    }
+    let ok = k == *at + n as usize;
+    *at = k;
+    return ok;
 }
 
 // Whether body h with tracked locals trk has the entry sets (ni, xi) and end sets (no, xo), and
 // the self-check finds nothing.
 fn live_is(h: &H, trk: &[u32], ni: &[u32], xi: &[u32], no: &[u32], xo: &[u32]) -> bool {
-    match mir_live.live(&h.m, 0, trk) {
-        Option.Some(lv) => {
-            if !table_is(&lv.ins, ni, xi) || !table_is(&lv.outs, no, xo) { return false; }
+    match solved(&h.m, 0, trk) {
+        Option.Some(r) => {
+            let (mut ai, mut ao) = (0usize, 0usize);
+            if r.c.blocks() != ni.len() || ni.len() != no.len() { return false; }
+            for b in 0..ni.len() {
+                let mut on = col.filled(trk.len(), false);
+                mark_ins(&r, b, on.as_mut_slice());
+                if !takes(on.as_slice(), ni[b], xi, &mut ai) { return false; }
+                on = col.filled(trk.len(), false);
+                let ss = r.c.succs(b as% u32);
+                for j in 0..ss.len() { if r.c.reached(b as% u32) { mark_ins(&r, ss[j] as usize, on.as_mut_slice()); } }
+                if !takes(on.as_slice(), no[b], xo, &mut ao) { return false; }
+            }
+            if ai != xi.len() || ao != xo.len() { return false; }
         }
         Option.None => {
             return false;
         }
     }
     let mut st = stats();
-    check_body(&h.m, 0, trk, 99, &mut st);
+    check_body(&h.m, 0, trk, &mut st);
     return st.bodies == 1 && bad(&st) == 0;
 }
 
@@ -246,18 +275,10 @@ test fn mir_live_writes_through_a_deref_and_to_a_part() {
     // The write through *l1 reads l1 and defines nothing; the write to l2.f is neither a use
     // nor a definition of l2, so l2, read in b2, is live back to the body's entry (the
     // self-check counts it among the entry's non-params).
-    match mir_live.live(&h.m, 0, trk.as_slice()) {
-        Option.Some(lv) => {
-            debug.assert(table_is(&lv.ins, &[2u32, 3, 1], &[0u32, 2, 0, 1, 2, 2]), "entry sets");
-            debug.assert(table_is(&lv.outs, &[3u32, 1, 0], &[0u32, 1, 2, 2]), "end sets");
-        }
-        Option.None => {
-            debug.assert(false, "analysed");
-        }
-    }
+    debug.assert(live_is(&h, trk.as_slice(), &[2u32, 3, 1], &[0u32, 2, 0, 1, 2, 2], &[3u32, 1, 0], &[0u32, 1, 2, 2]), "writes through a deref and to a part");
     let mut st = stats();
-    check_body(&h.m, 0, trk.as_slice(), 5, &mut st);
-    debug.assert(st.bad_entry == 1 && st.bad_entry + bad(&st) == 1, "only the entry rule fails");
+    check_body(&h.m, 0, trk.as_slice(), &mut st);
+    debug.assert(st.bad_entry == 1 && bad(&st) == 0, "only the entry rule fails");
 }
 
 test fn mir_live_drop_and_dead() {
@@ -333,12 +354,7 @@ test fn mir_live_unknown_statement_kind() {
     let mut h = body(1, 1);
     h.block(mir.T_RETURN, &[0u32; 0]);
     let _ = h.stmt(9, 0);
-    let r = mir_live.live(&h.m, 0, trk_of(1, &[0u32]).as_slice());
-    let known = match r {
-        Option.Some(_) => true,
-        Option.None => false,
-    };
-    debug.assert(!known, "a statement kind the pass does not know leaves the body unanalysed");
+    debug.assert(solved(&h.m, 0, trk_of(1, &[0u32]).as_slice()).is_none(), "a statement kind the pass does not know leaves the body unanalysed");
 }
 
 // Counts of the self-check over many bodies.
@@ -347,229 +363,132 @@ pub struct Stats {
     pub unknown: u32,
     pub tracked: u64,
     pub ins: u64,
-    pub bad_order: u32,
-    pub bad_ref: u32,
-    pub bad_use: u32,
+    pub bad_ins: u32,
+    pub bad_row: u32,
     pub bad_entry: u32,
-    pub bad_pred: u32,
-    pub bad_eq: u32,
-    pub bad_unreached: u32,
 }
 
 pub fn stats() -> Stats {
-    return Stats.{ bodies: 0, unknown: 0, tracked: 0, ins: 0, bad_order: 0, bad_ref: 0, bad_use: 0, bad_entry: 0, bad_pred: 0, bad_eq: 0, bad_unreached: 0 };
+    return Stats.{ bodies: 0, unknown: 0, tracked: 0, ins: 0, bad_ins: 0, bad_row: 0, bad_entry: 0 };
 }
 
 // The failed checks except the entry rule.
 fn bad(st: &Stats) -> u32 {
-    return st.bad_order + st.bad_ref + st.bad_use + st.bad_pred + st.bad_eq + st.bad_unreached;
+    return st.bad_ins + st.bad_row;
 }
 
-// Pairs from keys (block << 32 | local), over nb blocks.
-fn pairs_of(keys: &[u64], nb: usize) -> mir_set.Pairs {
-    let t = mir_live.by_block(keys, nb);
-    let n = t.data().len();
-    return mir_set.Pairs.{ t: t, row: col.filled(n, 0u32) };
-}
-
-// The second algorithm: per tracked local, the blocks are marked walking backward from the
-// blocks that use it before defining it, through predecessors, stopping at a block that
-// defines it. Entry and end tables.
-fn reference(c: &mir_set.Cfg, u: &mir_live.Uses) -> (mir_set.Pairs, mir_set.Pairs) {
-    let nb = c.blocks();
-    let mut uk = vec.Vec::<u64>.new();
-    let mut dk = vec.Vec::<u64>.new();
-    for b in 0..nb {
-        if !c.reached(b as% u32) { continue; }
-        let us = u.used(b as% u32);
-        for i in 0..us.len() {
-            uk.push(((us[i] as u64) << 32) | b as u64);
-        }
-        let ds = u.defined(b as% u32);
-        for i in 0..ds.len() {
-            dk.push(((ds[i] as u64) << 32) | b as u64);
-        }
+pub fn check_body(m: &mir.Mir, b: usize, trk: &[u32], st: &mut Stats) {
+    match solved(m, b, trk) {
+        Option.Some(r) => { check_solved(m, b, trk, st, &r); }
+        Option.None => { st.unknown = st.unknown + 1; }
     }
-    let up = sort.sort_perm(uk.as_slice());
-    let dp = sort.sort_perm(dk.as_slice());
-    let mut in_at = col.filled(nb, NONE);
-    let mut out_at = col.filled(nb, NONE);
-    let mut kill_at = col.filled(nb, NONE);
-    let mut ik = vec.Vec::<u64>.new();
-    let mut ok = vec.Vec::<u64>.new();
-    let mut work = vec.Vec::<u32>.new();
-    let mut e: usize = 0;
-    let mut k: usize = 0;
-    while e < up.len() {
-        let x = (uk.as_slice()[up.as_slice()[e] as usize] >> 32) as% u32;
-        while k < dp.len() && ((dk.as_slice()[dp.as_slice()[k] as usize] >> 32) as% u32) < x {
-            k = k + 1;
-        }
-        while k < dp.len() && (dk.as_slice()[dp.as_slice()[k] as usize] >> 32) as% u32 == x {
-            kill_at.as_mut_slice()[(dk.as_slice()[dp.as_slice()[k] as usize] as% u32) as usize] = x;
-            k = k + 1;
-        }
-        while e < up.len() && (uk.as_slice()[up.as_slice()[e] as usize] >> 32) as% u32 == x {
-            let b = uk.as_slice()[up.as_slice()[e] as usize] as% u32;
-            in_at.as_mut_slice()[b as usize] = x;
-            ik.push(((b as u64) << 32) | x as u64);
-            work.push(b);
-            e = e + 1;
-        }
-        while work.len() > 0 {
-            let b = work.as_slice()[work.len() - 1];
-            work.truncate(work.len() - 1);
-            let ps = c.preds(b);
-            for j in 0..ps.len() {
-                let p = ps[j] as usize;
-                if out_at.as_slice()[p] == x { continue; }
-                out_at.as_mut_slice()[p] = x;
-                ok.push(((p as u64) << 32) | x as u64);
-                if kill_at.as_slice()[p] != x && in_at.as_slice()[p] != x {
-                    in_at.as_mut_slice()[p] = x;
-                    ik.push(((p as u64) << 32) | x as u64);
-                    work.push(p as% u32);
-                }
+}
+
+fn plain_ins(m: &mir.Mir, b: usize, trk: &[u32], c: &mir_set.Cfg) -> vec.Vec<bool> {
+    let (nb, nl, k0, st0) = (c.blocks(), trk.len(), m.lo(b, mir.P_BLOCK), m.lo(b, mir.P_STMT));
+    let cs = mir_live.cols(m, b);
+    let mut ins = col.filled(nb * nl, false);
+    let mut uses = vec.Vec::<u32>.new();
+    let mut again = true;
+    while again {
+        again = false;
+        for x in 0..nb {
+            if !c.reached(x as% u32) { continue; }
+            let mut on = outs_of(c, ins.as_slice(), x, nl);
+            let s0 = st0 + m.b_stm[k0 + x] as usize;
+            let mut i = m.b_nstm[k0 + x] as usize;
+            while i > 0 {
+                i = i - 1;
+                let d = mir_live.stmt_def(&cs, s0 + i);
+                if d != NONE { on[d as usize] = false; }
+                uses.clear();
+                let _ = mir_live.stmt_uses(&cs, s0 + i, &mut uses);
+                for k in 0..uses.len() { on[uses[k] as usize] = trk[uses[k] as usize] != NONE; }
+            }
+            for l in 0..nl {
+                again = again || on[l] != ins[x * nl + l];
+                ins[x * nl + l] = on[l];
             }
         }
     }
-    return (pairs_of(ik.as_slice(), nb), pairs_of(ok.as_slice(), nb));
+    return ins;
 }
 
-// Whether sorted list a is a subset of sorted list b.
-fn within(a: &[u32], b: &[u32]) -> bool {
-    let mut j: usize = 0;
-    for i in 0..a.len() {
-        while j < b.len() && b[j] < a[i] {
-            j = j + 1;
-        }
-        if j == b.len() || b[j] != a[i] { return false; }
+fn outs_of(c: &mir_set.Cfg, ins: &[bool], x: usize, nl: usize) -> vec.Vec<bool> {
+    let mut on = col.filled(nl, false);
+    let ss = c.succs(x as% u32);
+    for j in 0..ss.len() {
+        for l in 0..nl { on[l] = on[l] || ins[ss[j] as usize * nl + l]; }
     }
-    return true;
+    return on;
 }
 
-// Whether sorted list xs is (a without d) with u added, all sorted.
-fn solves(xs: &[u32], u: &[u32], a: &[u32], d: &[u32]) -> bool {
-    let mut want = vec.Vec::<u32>.new();
-    for i in 0..a.len() {
-        if !within(&a[i..i + 1], d) { want.push(a[i]); }
-    }
-    for i in 0..u.len() {
-        want.push(u[i]);
-    }
-    let perm = sort.sort_perm(want.as_slice());
-    let mut w = vec.Vec::<u32>.new();
-    for i in 0..perm.len() {
-        let x = want.as_slice()[perm.as_slice()[i] as usize];
-        if w.len() == 0 || w.as_slice()[w.len() - 1] != x { w.push(x); }
-    }
-    return xs.eq(w.as_slice());
-}
-
-// The self-check of body b of m with tracked locals trk, added to st (seed: the shuffled order).
-pub fn check_body(m: &mir.Mir, b: usize, trk: &[u32], seed: u64, st: &mut Stats) {
-    let r = mir_live.live(m, b, trk);
-    match r {
-        Option.Some(lv) => {
-            check_live(m, b, trk, seed, st, &lv);
-        }
-        Option.None => {
-            st.unknown = st.unknown + 1;
-        }
-    }
-}
-
-fn check_live(m: &mir.Mir, b: usize, trk: &[u32], seed: u64, st: &mut Stats, lv: &mir_live.Live) {
-    let c = mir_set.of_body(m, b);
-    match mir_live.uses_of(m, b, trk) {
-        Option.Some(u) => {
-            check_uses(m, b, trk, seed, st, lv, &c, &u);
-        }
-        Option.None => {
-            st.bad_eq = st.bad_eq + 1;
-        }
-    }
-}
-
-fn check_uses(m: &mir.Mir, b: usize, trk: &[u32], seed: u64, st: &mut Stats, lv: &mir_live.Live, c: &mir_set.Cfg, u: &mir_live.Uses) {
-    let nb = c.blocks();
+fn check_solved(m: &mir.Mir, b: usize, trk: &[u32], st: &mut Stats, r: &Solved) {
+    let (nb, nl) = (r.c.blocks(), trk.len());
     st.bodies = st.bodies + 1;
-    for l in 0..trk.len() {
-        if trk[l] != NONE { st.tracked = st.tracked + 1; }
-    }
-    st.ins = st.ins + lv.ins.len() as u64;
-    // the same tables in reverse postorder, postorder, and a shuffled order
-    let fwd = mir_live.solve(c, u, c.order.as_slice());
-    let mut sh = vec.Vec::<u32>.new();
-    sh.extend_from_slice(c.order.as_slice());
-    let mut g = test_util.Rng.new(seed);
-    for i in 0..sh.len() {
-        let j = i + g.below((sh.len() - i) as u64) as usize;
-        sh.swap(i, j);
-    }
-    let shf = mir_live.solve(c, u, sh.as_slice());
-    if !fwd.ins.same(&lv.ins) || !fwd.outs.same(&lv.outs) || !shf.ins.same(&lv.ins) || !shf.outs.same(&lv.outs) { st.bad_order = st.bad_order + 1; }
-    let (ri, ro) = reference(c, u);
-    if !ri.same(&lv.ins) || !ro.same(&lv.outs) { st.bad_ref = st.bad_ref + 1; }
-    let l0 = m.lo(b, mir.P_LOCAL);
+    st.tracked = st.tracked + r.name.len() as u64;
+    st.ins = st.ins + r.lv.t.len() as u64;
+    let ins = plain_ins(m, b, trk, &r.c);
     for x in 0..nb {
-        let bx = x as% u32;
-        let li = lv.ins.of(bx);
-        let lo = lv.outs.of(bx);
-        if !c.reached(bx) {
-            if li.len() != 0 || lo.len() != 0 { st.bad_unreached = st.bad_unreached + 1; }
+        let mut on = col.filled(nl, false);
+        mark_ins(r, x, on.as_mut_slice());
+        if !on.as_slice().eq(&ins.as_slice()[x * nl..(x + 1) * nl]) { st.bad_ins = st.bad_ins + 1; }
+        if r.c.reached(x as% u32) { check_rows(m, b, trk, st, r, x, outs_of(&r.c, ins.as_slice(), x, nl)); }
+    }
+    for l in 0..nl {
+        let role = m.l_role[m.lo(b, mir.P_LOCAL) + l];
+        if nb > 0 && ins[l] && role != mir.R_PARAM && role != mir.R_CAPTURE && role != mir.R_ENV && role != mir.R_STATIC { st.bad_entry = st.bad_entry + 1; }
+    }
+}
+
+fn check_rows(m: &mir.Mir, b: usize, trk: &[u32], st: &mut Stats, r: &Solved, x: usize, outs: vec.Vec<bool>) {
+    let mut on = outs;
+    let cs = mir_live.cols(m, b);
+    let first = m.b_stm[m.lo(b, mir.P_BLOCK) + x];
+    let mut i = r.f.lo[x + 1] as usize;
+    let mut s = first + m.b_nstm[m.lo(b, mir.P_BLOCK) + x];
+    let mut uses = vec.Vec::<u32>.new();
+    while s > first {
+        s = s - 1;
+        uses.clear();
+        let _ = mir_live.stmt_uses(&cs, m.lo(b, mir.P_STMT) + s as usize, &mut uses);
+        let d = mir_live.stmt_def(&cs, m.lo(b, mir.P_STMT) + s as usize);
+        let def = if d == NONE then NONE else trk[d as usize];
+        let after = def != NONE && on[d as usize];
+        if def != NONE { on[d as usize] = false; }
+        let mut want = vec.Vec::<u32>.new();
+        for k in 0..uses.len() {
+            let l = uses[k] as usize;
+            if trk[l] == NONE { continue; }
+            want.push(if on[l] || (after && uses[k] == d) then trk[l] else trk[l] | mir_live.DIES);
+            on[l] = true;
+        }
+        if i == r.f.lo[x] as usize || r.f.row[i - 1].s != s {
+            if want.len() != 0 || def != NONE { st.bad_row = st.bad_row + 1; }
             continue;
         }
-        if !within(u.used(bx), li) { st.bad_use = st.bad_use + 1; }
-        if !solves(li, u.used(bx), lo, u.defined(bx)) { st.bad_eq = st.bad_eq + 1; }
-        // the end set is the union of the successors' entry sets
-        let ss = c.succs(bx);
-        let mut all = vec.Vec::<u32>.new();
-        for i in 0..ss.len() {
-            let si = lv.ins.of(ss[i]);
-            if !within(si, lo) { st.bad_eq = st.bad_eq + 1; }
-            all.extend_from_slice(si);
-        }
-        let every = sorted(all.as_slice());
-        if !within(lo, every.as_slice()) { st.bad_eq = st.bad_eq + 1; }
-        let ps = c.preds(bx);
-        for i in 0..ps.len() {
-            if !within(li, lv.outs.of(ps[i])) { st.bad_pred = st.bad_pred + 1; }
-        }
-        if x == 0 {
-            for i in 0..li.len() {
-                let role = m.l_role.as_slice()[l0 + li[i] as usize];
-                if role != mir.R_PARAM && role != mir.R_CAPTURE && role != mir.R_ENV && role != mir.R_STATIC { st.bad_entry = st.bad_entry + 1; }
-            }
-        }
+        i = i - 1;
+        let w = r.f.row[i];
+        if !want.as_slice().eq(&r.f.u.as_slice()[w.u_lo as usize..w.u_hi as usize]) { st.bad_row = st.bad_row + 1; }
+        if w.def != def || w.born != (after && !on[d as usize]) { st.bad_row = st.bad_row + 1; }
     }
-}
-
-fn sorted(xs: &[u32]) -> vec.Vec<u32> {
-    let perm = sort.sort_perm(xs);
-    let mut out = vec.Vec::<u32>.with_capacity(xs.len());
-    for i in 0..perm.len() {
-        out.push(xs[perm.as_slice()[i] as usize]);
-    }
-    return out;
+    if i != r.f.lo[x] as usize { st.bad_row = st.bad_row + 1; }
 }
 
 // The self-check of every built body of m: with the locals whose type carries an origin set
 // tracked (`refs`), and with every local tracked (`all`).
 pub fn check_all(m: &mir.Mir, bk: &bkinds.BKinds, refs: &mut Stats, all: &mut Stats) {
+    let mut kinds = mir_live.TyKinds.new();
+    let mut trk = vec.Vec::<u32>.new();
     for b in 0..m.bodies() {
-        if m.state.as_slice()[b] != mir.S_OK { continue; }
-        match mir_live.tracked(m, b, bk) {
-            Option.Some(trk) => {
-                check_body(m, b, trk.as_slice(), 17 + b as u64, refs);
-            }
-            Option.None => {
-                refs.unknown = refs.unknown + 1;
-            }
+        if m.state[b] != mir.S_OK { continue; }
+        if kinds.track(m, b, bk, mir_live.env_of(m, b, bk), &mut trk) {
+            check_body(m, b, trk.as_slice(), refs);
+        } else {
+            refs.unknown = refs.unknown + 1;
         }
-        let n = m.hi(b, mir.P_LOCAL) - m.lo(b, mir.P_LOCAL);
-        let every = col.iota(n);
-        check_body(m, b, every.as_slice(), 23 + b as u64, all);
+        let every = col.iota(m.hi(b, mir.P_LOCAL) - m.lo(b, mir.P_LOCAL));
+        check_body(m, b, every.as_slice(), all);
     }
 }
 

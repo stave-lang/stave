@@ -6,6 +6,8 @@ import inst;
 import ir.umap;
 import std.vec;
 
+pub const PER_WORKER: usize = 32;
+
 pub struct St {
     // the glue job of each type (key: the type)
     pub glue: umap.Map,
@@ -56,6 +58,8 @@ pub struct St {
     // lowering for `stage1 test`: every `test fn` is a root too
     pub tests: bool,
     pub entries_only: bool,
+    pub workers: usize,
+    pub per_worker: usize,
 }
 
 pub fn new() -> St {
@@ -98,6 +102,8 @@ pub fn new() -> St {
         release: false,
         tests: false,
         entries_only: false,
+        workers: 1,
+        per_worker: PER_WORKER,
     };
 }
 
@@ -140,5 +146,7 @@ impl St {
         self.release = false;
         self.tests = false;
         self.entries_only = false;
+        self.workers = 1;
+        self.per_worker = PER_WORKER;
     }
 }

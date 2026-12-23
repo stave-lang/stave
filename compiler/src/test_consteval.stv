@@ -17,6 +17,7 @@ import kinds;
 import resolve;
 import sigs;
 import test_kit;
+import text;
 import typeck;
 import ir.types;
 import prims.search;
@@ -407,6 +408,83 @@ test fn const_ctors_dag_sharing_and_max_data_bytes() {
     // Verify MAX_DATA_BYTES (64 MiB = 67_108_864): 67_108_864 succeeds, 67_108_865 fails
     let d_big = o.item(o.module("main"), "TOO_BIG");
     debug.assert(pool.state.as_slice()[d_big as usize] == consteval.CV_FAIL, "array > MAX_DATA_BYTES rejected");
+}
+
+fn table_src(body: &str, plain: bool) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    let b = mem.str_bytes(body);
+    for i in 0..b.len() {
+        if b[i] == 35 {
+            if !plain { out.push(40); }
+        } else if b[i] == 126 {
+            if !plain { out.push(41); }
+        } else {
+            out.push(b[i]);
+        }
+    }
+    return out;
+}
+
+fn same_u32(a: &vec.Vec<u32>, b: &vec.Vec<u32>) -> bool {
+    return a.as_slice().eq(b.as_slice());
+}
+
+fn same_consts(a: &sigs.Sigs, b: &sigs.Sigs) -> bool {
+    let x = &a.cx.consts;
+    let y = &b.cx.consts;
+    let pool = x.v_kind.as_slice().eq(y.v_kind.as_slice()) && same_u32(&x.v_a, &y.v_a) && x.v_b.as_slice().eq(y.v_b.as_slice()) && x.v_bytes.as_slice().eq(y.v_bytes.as_slice()) && same_u32(&x.v_kids, &y.v_kids) && x.v_str.as_slice().eq(y.v_str.as_slice());
+    return pool && x.last_val == y.last_val && x.state.as_slice().eq(y.state.as_slice()) && same_u32(&x.val, &y.val) && x.mag.as_slice().eq(y.mag.as_slice()) && a.cx.tab.len() == b.cx.tab.len();
+}
+
+test fn int_tables_leave_what_the_general_evaluation_leaves() {
+    let body = "const A: [u8; 4] = [#0~, 7, 0xff, 0b10];\nconst K: u32 = 3 + 4;\nconst B: [[u16; 3]; 2] = [[#1~, 2, 3], [4, 5u16, 65_535]];\nconst C: [i8; 4] = [#-128~, 127, -0, -1i8];\nconst D: [(u8, bool); 2] = [(#1~, true), (2, false)];\nconst E: [u64; 2] = [#18446744073709551615~, 0];\nconst F: [i64; 1] = [#-9223372036854775808~];\nconst G: [[[u8; 1]; 2]; 1] = [[[#1~], [2]]];\nconst H: [&str; 2] = [\"a\", \"bc\"];\nconst J: [u8; 3] = [#9~; 3];\nconst L: [u32; 2] = [#K~, 1];\nconst M: [u8; 0] = [];\nconst N: [[u8; 2]; 2] = [A2, [#3~, 4]];\nconst A2: [u8; 2] = [#5~, 6];\nfn main() -> i32 { return 0; }\n";
+    let fast = table_src(body, true);
+    let slow = table_src(body, false);
+    let (o, sg, d, _) = eval_src(text.string_of(fast.as_slice()).as_str());
+    let (_, want, dw, _) = eval_src(text.string_of(slow.as_slice()).as_str());
+    debug.assert(d.len() == 0 && dw.len() == 0, "no const has an error");
+    debug.assert(same_consts(&sg, &want), "a table of plain literals and one whose first element is in parentheses leave one pool");
+    let v = sg.cx.consts.val.as_slice()[decl_of(&o, "B") as usize];
+    let rows = sg.cx.consts.agg_kids(v);
+    debug.assert(rows.len() == 2 && sg.cx.consts.scalar_of(sg.cx.consts.agg_kids(rows[1])[2]).1 == 65535, "the last element of the nested table");
+    let c = sg.cx.consts.agg_kids(sg.cx.consts.val.as_slice()[decl_of(&o, "C") as usize]);
+    debug.assert(sg.cx.consts.scalar_of(c[0]).0 && sg.cx.consts.scalar_of(c[0]).1 == 128 && !sg.cx.consts.scalar_of(c[2]).0, "-128, and -0 has no sign");
+}
+
+test fn int_tables_with_an_error_are_the_general_evaluations() {
+    let bodies = [
+        "const T: [u8; 3] = [#1~, 256, 300];\n",
+        "const T: [u8; 3] = [#1~, 2u16, 3];\n",
+        "const T: [u8; 3] = [#1~, -2, 3];\n",
+        "const T: [i8; 2] = [#1~, -129];\n",
+        "const T: [u8; 3] = [#1~, 2.5, 3];\n",
+        "const T: [u8; 3] = [#1~, 2f32, 3];\n",
+        "const T: [u8; 3] = [#1~, 2q9, 3];\n",
+        "const T: [u8; 3] = [#1~, true, 3];\n",
+        "const T: [u8; 3] = [#1~, 2];\n",
+        "const T: [u8; 1] = [#1~, 2];\n",
+        "const T: [[u8; 2]; 2] = [[#1~, 2], [3, 999]];\n",
+        "const T: [[u8; 2]; 2] = [[#1~, 2], [3]];\n",
+        "const T: [u32; 2] = [#99999999999999999999~, 1];\n",
+        "const T: [f32; 2] = [#1~, 2];\n",
+        "const T: [Gone; 2] = [#1~, 2];\n",
+        "const T: u8 = [#1~, 2];\n",
+        "const T: [u8; 2] = [];\n",
+    ];
+    let mut failed: usize = 0;
+    for i in 0..bodies.len() {
+        let mut s = table_src(bodies[i], true);
+        let mut r = table_src(bodies[i], false);
+        let rest = "const AFTER: [u8; 2] = [7, 8];\nfn main() -> i32 { return 0; }\n";
+        s.extend_from_slice(mem.str_bytes(rest));
+        r.extend_from_slice(mem.str_bytes(rest));
+        let (_, sg, d) = check_diags(text.string_of(s.as_slice()).as_str());
+        let (_, want, dw) = check_diags(text.string_of(r.as_slice()).as_str());
+        debug.assert(d.code.as_slice().eq(dw.code.as_slice()) && test_kit.messages(&d).as_slice().eq(test_kit.messages(&dw).as_slice()), "the same diagnostics");
+        debug.assert(same_consts(&sg, &want), "the same pool, without rows of the failed table");
+        if d.len() > 0 { failed = failed + 1; }
+    }
+    debug.assert(failed >= 14, "most of the tables have an error");
 }
 
 test fn short_circuit_ctor_resumption_and_dag_diagnostics() {

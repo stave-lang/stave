@@ -78,6 +78,10 @@ fn mix(k: u64) -> u64 {
     return x ^ (x >> 33);
 }
 
+pub fn mapped(map: &[u32], t: u32) -> u32 {
+    return if (t as usize) < map.len() then map[t as usize] else t;
+}
+
 pub struct Table {
     pub tag: vec.Vec<u8>,
     pub a: vec.Vec<u32>,
@@ -133,6 +137,63 @@ impl Table {
 
     pub fn len(&self) -> usize {
         return self.tag.len();
+    }
+
+    pub fn cloned(&self) -> Table {
+        let mut extra = ragged.Ragged::<u32>.new();
+        for t in 0..self.extra.rows() {
+            extra.push_row(self.extra.row(t));
+        }
+        return Table.{
+            tag: vec.Vec.from_slice(self.tag.as_slice()),
+            a: vec.Vec.from_slice(self.a.as_slice()),
+            b: vec.Vec.from_slice(self.b.as_slice()),
+            extra: extra,
+            height: vec.Vec.from_slice(self.height.as_slice()),
+            pflag: vec.Vec.from_slice(self.pflag.as_slice()),
+            eflag: vec.Vec.from_slice(self.eflag.as_slice()),
+            refused: self.refused,
+            usize_id: self.usize_id,
+            cnt_on: self.cnt_on,
+            cnt_mark: vec.Vec.from_slice(self.cnt_mark.as_slice()),
+            cnt_n: self.cnt_n,
+            cnt_max: self.cnt_max,
+            cnt_over: self.cnt_over,
+            cnt_at: self.cnt_at,
+            slots: vec.Vec.from_slice(self.slots.as_slice()),
+            hashes: vec.Vec.from_slice(self.hashes.as_slice()),
+            pend: vec.Vec::<u32>.new(),
+        };
+    }
+
+    pub fn adopt(&mut self, src: &Table, t: u32, map: &[u32]) -> u32 {
+        let tag = src.tag_of(t);
+        let mut a = src.a_of(t);
+        let mut b = src.b_of(t);
+        let xs = src.x(t);
+        self.pend.clear();
+        self.pend.extend_from_slice(xs);
+        let ps = self.pend.as_mut_slice();
+        if tag == TK_REF || tag == TK_PTR {
+            b = mapped(map, b);
+        } else if tag == TK_ARRAY || tag == TK_SLICE || tag == TK_VECTOR || tag == TK_RANGE {
+            a = mapped(map, a);
+        } else if tag == TK_TUPLE {
+            for k in 0..ps.len() {
+                ps[k] = mapped(map, ps[k]);
+            }
+        } else if tag == TK_ADT {
+            let mut k: usize = 0;
+            while k + 2 < ps.len() {
+                if ps[k] == GA_TYPE { ps[k + 1] = mapped(map, ps[k + 1]); }
+                k = k + 3;
+            }
+        } else if tag == TK_FN {
+            for k in 0..a as usize + 1 {
+                ps[k] = mapped(map, ps[k]);
+            }
+        }
+        return self.intern(tag, a, b);
     }
 
     pub fn tag_of(&self, t: u32) -> u8 {

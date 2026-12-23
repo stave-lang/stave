@@ -2,14 +2,6 @@
 // stored decision: every accepted row is replaced by its callee's expanded body `F(g)`. Nothing
 // is decided here: a row is expanded iff its verdict is `inline`.
 //
-// Count, scan, write. The plan counts, per fn by level ascending, the rows of `F(f)` in every
-// body column, and places each input block, each accepted row's continuation, its fresh values,
-// and its copied constant pool inside `F(f)`. An exclusive scan of the counts gives every fn its
-// segment of the output columns; each fn then writes its segment alone, reading the input module
-// only, so fns are independent of each other and of the order they are written in. Runs of
-// consecutive fns are written at once, each into a module of its own whose segments start at 0;
-// the runs' modules are appended in fn order (runs.stv).
-//
 // A fn is written by walking the tree of the copies it holds: `F(g)` inside `F(f)` is `g`'s input
 // body walked under a context, its accepted rows walked in turn, and the result is the copy of
 // `F(g)` that X1 asks for. A context maps the callee's ids into the output fn, all affine:
@@ -25,164 +17,172 @@
 // the block the copy's blocks other than its entry and the continuation.
 import facts;
 import decide;
-import runs;
-import ir.canon;
 import ir.generated.ir_text_terminals;
 import ir.model;
 import prims.col;
-import prims.scan;
 import prims.sort;
 import std.debug;
 import std.idx;
 import std.mem;
-import std.thread;
 import std.vec;
 
 const NONE: u32 = idx.NONE;
 
-// Per fn, the row counts of its expanded body `F(f)` (0 without a body), and the places of the
-// input's blocks and accepted rows inside it.
-struct Plan {
-    nb: vec.Vec<u32>,
-    nv: vec.Vec<u32>,
-    nc: vec.Vec<u32>,
-    ni: vec.Vec<u32>,
-    no: vec.Vec<u32>,
-    nt: vec.Vec<u32>,
-    // per fn of the input body: its `ret` terminators, its entry's leading slots
-    nret: vec.Vec<u32>,
+struct Size {
+    nb: u32,
+    nv: u32,
+    nc: u32,
+    ni: u32,
+    no: u32,
+    nt: u32,
+    np: u32,
+    nret: u32,
+}
+
+impl Copy for Size {}
+
+struct Row {
+    i: u32,
+    q: u32,
+    vb: u32,
+    cb: u32,
+}
+
+impl Copy for Row {}
+
+pub struct Plan {
+    size: vec.Vec<Size>,
     nslot: vec.Vec<u32>,
-    // per input block: the position of its first piece in its fn's `F(f)`
-    bpos: vec.Vec<u32>,
+    moved: vec.Vec<u32>,
     // per input instruction: the accepted row it is, else NONE
     arow: vec.Vec<u32>,
-    // per site row: its instruction when accepted, else NONE; the rows of fn f are
-    // `row_off[f]..row_off[f + 1]`
-    ri: vec.Vec<u32>,
+    row: vec.Vec<Row>,
     row_off: vec.Vec<u32>,
-    // per accepted row: the position of the block its call stands in, and where its copy's
-    // values and pool start, all inside the caller's `F(f)`
-    q: vec.Vec<u32>,
-    vbr: vec.Vec<u32>,
-    cbr: vec.Vec<u32>,
 }
 
-fn entry_params(m: &model.Module, g: usize) -> u32 {
-    return m.blk_param_n.as_slice()[m.fn_blk_lo.as_slice()[g] as usize];
-}
-
-fn plan(m: &model.Module, fx: &facts.Facts, d: &decide.Decision) -> Plan {
-    let nf = m.fns();
-    let nr = fx.site_f.len();
-    let mut p = Plan.{
-        nb: col.filled(nf, 0u32),
-        nv: col.filled(nf, 0u32),
-        nc: col.filled(nf, 0u32),
-        ni: col.filled(nf, 0u32),
-        no: col.filled(nf, 0u32),
-        nt: col.filled(nf, 0u32),
-        nret: col.filled(nf, 0u32),
-        nslot: col.filled(nf, 0u32),
-        bpos: col.filled(m.blk_tkind.len(), NONE),
-        arow: col.filled(m.ins_op.len(), NONE),
-        ri: col.filled(nr, NONE),
-        row_off: vec.Vec::<u32>.new(),
-        q: col.filled(nr, NONE),
-        vbr: col.filled(nr, NONE),
-        cbr: col.filled(nr, NONE),
-    };
+pub fn plan(m: &model.Module, fx: &facts.Facts, d: &decide.Decision) -> Plan {
+    let none = Row.{ i: NONE, q: NONE, vb: NONE, cb: NONE };
+    let mut p = Plan.none();
+    p.moved = col.filled(m.blk_tkind.len(), 0u32);
+    p.arow = col.filled(m.ins_op.len(), NONE);
+    p.row = col.filled(fx.site_f.len(), none);
     p.row_off.extend_from_slice(fx.site_off.as_slice());
-    for f in 0..nf {
-        if m.has_body(f) { p.input_counts(m, f); }
+    let cuts = m.fn_runs(m.run_count());
+    let parts = model.in_runs::<(vec.Vec<Size>, vec.Vec<u32>), Counter>(&Counter.{ m: m }, cuts.as_slice());
+    for k in 0..parts.len() {
+        p.size.extend_from_slice(parts.as_slice()[k].0.as_slice());
+        p.nslot.extend_from_slice(parts.as_slice()[k].1.as_slice());
     }
     let order = sort.sort_perm(fx.level.as_slice());
-    for j in 0..nf {
-        let f = order.as_slice()[j] as usize;
-        if m.has_body(f) { p.place(m, fx, d, f); }
+    for j in 0..order.len() {
+        p.place(m, fx, d, order.as_slice()[j] as usize);
     }
     return p;
 }
 
+view struct Counter {
+    m: &model.Module,
+}
+
+impl model.BodyPass<(vec.Vec<Size>, vec.Vec<u32>)> for Counter {
+    fn run(&self, lo: usize, hi: usize) -> (vec.Vec<Size>, vec.Vec<u32>) {
+        let mut sizes = vec.Vec::<Size>.with_capacity(hi - lo);
+        let mut slots = vec.Vec::<u32>.with_capacity(hi - lo);
+        for f in lo..hi {
+            let (z, ns) = if self.m.has_body(f) then input_counts(self.m, f) else (Size.{ nb: 0, nv: 0, nc: 0, ni: 0, no: 0, nt: 0, np: 0, nret: 0 }, 0u32);
+            sizes.push(z);
+            slots.push(ns);
+        }
+        return (sizes, slots);
+    }
+}
+
+fn input_counts(m: &model.Module, f: usize) -> (Size, u32) {
+    let blo = m.fn_blk_lo.as_slice()[f] as usize;
+    let mut ni: u32 = 0;
+    let mut no: u32 = 0;
+    let mut nt: u32 = 0;
+    let mut nret: u32 = 0;
+    for b in blo..blo + m.fn_blk_n.as_slice()[f] as usize {
+        let il = m.blk_ins_lo.as_slice()[b] as usize;
+        let inn = m.blk_ins_n.as_slice()[b];
+        ni = ni + inn;
+        for i in il..il + inn as usize {
+            no = no + m.ins_opnd_n.as_slice()[i];
+        }
+        let top = m.blk_topnd.as_slice()[b];
+        if top != NONE { no = no + 1; }
+        if m.blk_tkind.as_slice()[b] == model.TM_RET { nret = nret + 1; }
+        let tl = m.blk_tgt_lo.as_slice()[b] as usize;
+        let tn = m.blk_tgt_n.as_slice()[b];
+        nt = nt + tn;
+        for t in tl..tl + tn as usize {
+            no = no + m.tgt_opnd_n.as_slice()[t];
+        }
+    }
+    let il = m.blk_ins_lo.as_slice()[blo] as usize;
+    let mut ns: u32 = 0;
+    while ns < m.blk_ins_n.as_slice()[blo] && m.ins_op.as_slice()[il + ns as usize] == ir_text_terminals.IR_T_KW_SLOT {
+        ns = ns + 1;
+    }
+    return (Size.{ nb: m.fn_blk_n.as_slice()[f], nv: m.fn_val_n.as_slice()[f], nc: m.fn_const_n.as_slice()[f], ni: ni, no: no, nt: nt, np: m.blk_param_n.as_slice()[blo], nret: nret }, ns);
+}
+
 impl Plan {
-    // The counts of f's input body: its instructions, operand rows, targets, rets, leading slots.
-    fn input_counts(&mut self, m: &model.Module, f: usize) {
-        let blo = m.fn_blk_lo.as_slice()[f] as usize;
-        let mut ni: u32 = 0;
-        let mut no: u32 = 0;
-        let mut nt: u32 = 0;
-        let mut nret: u32 = 0;
-        for b in blo..blo + m.fn_blk_n.as_slice()[f] as usize {
-            let il = m.blk_ins_lo.as_slice()[b] as usize;
-            let inn = m.blk_ins_n.as_slice()[b];
-            ni = ni + inn;
-            for i in il..il + inn as usize {
-                no = no + m.ins_opnd_n.as_slice()[i];
-            }
-            let top = m.blk_topnd.as_slice()[b];
-            if top != NONE { no = no + 1; }
-            if m.blk_tkind.as_slice()[b] == model.TM_RET { nret = nret + 1; }
-            let tl = m.blk_tgt_lo.as_slice()[b] as usize;
-            let tn = m.blk_tgt_n.as_slice()[b];
-            nt = nt + tn;
-            for t in tl..tl + tn as usize {
-                no = no + m.tgt_opnd_n.as_slice()[t];
-            }
+    pub fn none() -> Plan {
+        return Plan.{ size: vec.Vec::<Size>.new(), nslot: vec.Vec::<u32>.new(), moved: vec.Vec::<u32>.new(), arow: vec.Vec::<u32>.new(), row: vec.Vec::<Row>.new(), row_off: vec.Vec::<u32>.new() };
+    }
+
+    pub fn grows(&self, m: &model.Module, f: usize) -> bool {
+        return f < self.size.len() && self.size.as_slice()[f].nb != m.fn_blk_n.as_slice()[f];
+    }
+
+    pub fn weights(&self) -> vec.Vec<u32> {
+        let mut w = vec.Vec::<u32>.with_capacity(self.size.len());
+        for f in 0..self.size.len() {
+            w.push(self.size.as_slice()[f].ni);
         }
-        let il = m.blk_ins_lo.as_slice()[blo] as usize;
-        let mut ns: u32 = 0;
-        while ns < m.blk_ins_n.as_slice()[blo] && m.ins_op.as_slice()[il + ns as usize] == ir_text_terminals.IR_T_KW_SLOT {
-            ns = ns + 1;
-        }
-        self.ni.as_mut_slice()[f] = ni;
-        self.no.as_mut_slice()[f] = no;
-        self.nt.as_mut_slice()[f] = nt;
-        self.nret.as_mut_slice()[f] = nret;
-        self.nslot.as_mut_slice()[f] = ns;
+        return w;
+    }
+
+    fn rows(&self, f: usize) -> model.Mark {
+        let z = self.size.as_slice()[f];
+        return model.Mark.{ n: [0, z.nb as usize, z.nv as usize, z.nc as usize, z.ni as usize, z.no as usize, z.nt as usize] };
     }
 
     // The places in `F(f)` of f's blocks and accepted rows, and the counts of `F(f)`; every
     // accepted callee lies in a lower level (D5), so its counts are final.
     fn place(&mut self, m: &model.Module, fx: &facts.Facts, d: &decide.Decision, f: usize) {
         let blo = m.fn_blk_lo.as_slice()[f] as usize;
-        let hi = fx.site_off.as_slice()[f + 1] as usize;
-        let mut r = fx.site_off.as_slice()[f] as usize;
-        let mut pos: u32 = 0;
-        let mut nv = m.fn_val_n.as_slice()[f];
-        let mut nc = m.fn_const_n.as_slice()[f];
-        let mut ni = self.ni.as_slice()[f];
-        let mut no = self.no.as_slice()[f];
-        let mut nt = self.nt.as_slice()[f];
-        for b in 0..m.fn_blk_n.as_slice()[f] as usize {
-            self.bpos.as_mut_slice()[blo + b] = pos;
-            let mut cur = pos;
-            pos = pos + 1;
-            while r < hi && fx.site_b.as_slice()[r] as usize == b {
-                if d.verdict.as_slice()[r] == facts.V_INLINE {
-                    let g = fx.site_g.as_slice()[r] as usize;
-                    let i = m.blk_ins_lo.as_slice()[blo + b] as usize + fx.site_k.as_slice()[r] as usize;
-                    let ib = self.nb.as_slice()[g];
-                    self.ri.as_mut_slice()[r] = i as% u32;
-                    self.arow.as_mut_slice()[i] = r as% u32;
-                    self.q.as_mut_slice()[r] = cur;
-                    self.vbr.as_mut_slice()[r] = nv;
-                    self.cbr.as_mut_slice()[r] = nc;
-                    nv = nv + self.nv.as_slice()[g] - entry_params(m, g);
-                    nc = nc + self.nc.as_slice()[g];
-                    cur = cur + ib;
-                    pos = pos + ib;
-                    ni = ni + self.ni.as_slice()[g] - 1;
-                    no = no + self.no.as_slice()[g] - m.ins_opnd_n.as_slice()[i];
-                    nt = nt + self.nt.as_slice()[g] + self.nret.as_slice()[g];
-                }
-                r = r + 1;
-            }
+        let mut z = self.size.as_slice()[f];
+        let mut copied: u32 = 0;
+        let mut last: u32 = 0;
+        for r in fx.site_off.as_slice()[f] as usize..fx.site_off.as_slice()[f + 1] as usize {
+            if d.verdict.as_slice()[r] != facts.V_INLINE { continue; }
+            let g = self.size.as_slice()[fx.site_g.as_slice()[r] as usize];
+            let b = fx.site_b.as_slice()[r];
+            let i = m.blk_ins_lo.as_slice()[blo + b as usize] + fx.site_k.as_slice()[r];
+            if copied > 0 { self.shift(blo, last + 1, b + 1, copied); }
+            last = b;
+            self.arow.as_mut_slice()[i as usize] = r as% u32;
+            self.row.as_mut_slice()[r] = Row.{ i: i, q: b + copied, vb: z.nv, cb: z.nc };
+            copied = copied + g.nb;
+            z.nv = z.nv + g.nv - g.np;
+            z.nc = z.nc + g.nc;
+            z.ni = z.ni + g.ni - 1;
+            z.no = z.no + g.no - g.np - 1;
+            z.nt = z.nt + g.nt + g.nret;
         }
-        self.nb.as_mut_slice()[f] = pos;
-        self.nv.as_mut_slice()[f] = nv;
-        self.nc.as_mut_slice()[f] = nc;
-        self.ni.as_mut_slice()[f] = ni;
-        self.no.as_mut_slice()[f] = no;
-        self.nt.as_mut_slice()[f] = nt;
+        if copied == 0 { return; }
+        self.shift(blo, last + 1, z.nb, copied);
+        z.nb = z.nb + copied;
+        self.size.as_mut_slice()[f] = z;
+    }
+
+    fn shift(&mut self, blo: usize, lo: u32, hi: u32, by: u32) {
+        for b in lo..hi {
+            self.moved.as_mut_slice()[blo + b as usize] = by;
+        }
     }
 }
 
@@ -201,15 +201,8 @@ struct Ctx {
 
 impl Copy for Ctx {}
 
-// The output body columns of fns f0.. sized by the plan, the segment starts of each of them (an
-// exclusive scan of the counts; fn f is entry f - f0), the cursors of the fn being written
-// (absolute rows), and the argument stack of its open copies.
-struct Writer {
-    o: model.Module,
-    f0: usize,
-    io: vec.Vec<u32>,
-    oo: vec.Vec<u32>,
-    to: vec.Vec<u32>,
+pub struct Writer {
+    pub o: model.Module,
     vlo: usize,
     clo: usize,
     blo: usize,
@@ -221,65 +214,21 @@ struct Writer {
     ai: vec.Vec<u32>,
 }
 
-// The writer of fns lo..hi.
-fn writer(p: &Plan, lo: usize, hi: usize) -> Writer {
-    let nf = hi - lo;
-    let bo = scan.offsets(&p.nb.as_slice()[lo..hi]);
-    let vo = scan.offsets(&p.nv.as_slice()[lo..hi]);
-    let co = scan.offsets(&p.nc.as_slice()[lo..hi]);
-    let mut w = Writer.{ o: model.Module.new(), f0: lo, io: scan.offsets(&p.ni.as_slice()[lo..hi]), oo: scan.offsets(&p.no.as_slice()[lo..hi]), to: scan.offsets(&p.nt.as_slice()[lo..hi]), vlo: 0, clo: 0, blo: 0, cb: 0, ci: 0, co: 0, ct: 0, ak: vec.Vec::<u8>.new(), ai: vec.Vec::<u32>.new() };
-    let nb = bo.as_slice()[nf] as usize;
-    let nv = vo.as_slice()[nf] as usize;
-    let nc = co.as_slice()[nf] as usize;
-    let ni = w.io.as_slice()[nf] as usize;
-    let nop = w.oo.as_slice()[nf] as usize;
-    let nt = w.to.as_slice()[nf] as usize;
-    let o = &mut w.o;
-    o.fn_blk_lo.extend_from_slice(&bo.as_slice()[0..nf]);
-    o.fn_blk_n.extend_from_slice(&p.nb.as_slice()[lo..hi]);
-    o.fn_val_lo.extend_from_slice(&vo.as_slice()[0..nf]);
-    o.fn_val_n.extend_from_slice(&p.nv.as_slice()[lo..hi]);
-    o.fn_const_lo.extend_from_slice(&co.as_slice()[0..nf]);
-    o.fn_const_n.extend_from_slice(&p.nc.as_slice()[lo..hi]);
-    o.blk_val_lo = col.filled(nb, 0u32);
-    o.blk_param_n = col.filled(nb, 0u32);
-    o.blk_ins_lo = col.filled(nb, 0u32);
-    o.blk_ins_n = col.filled(nb, 0u32);
-    o.blk_tkind = col.filled(nb, 0u8);
-    o.blk_topnd = col.filled(nb, NONE);
-    o.blk_tgt_lo = col.filled(nb, 0u32);
-    o.blk_tgt_n = col.filled(nb, 0u32);
-    o.val_ty = col.filled(nv, NONE);
-    o.ins_op = col.filled(ni, 0u16);
-    o.ins_intr = col.filled(ni, NONE);
-    o.ins_ty = col.filled(ni, NONE);
-    o.ins_res = col.filled(ni, NONE);
-    o.ins_opnd_lo = col.filled(ni, 0u32);
-    o.ins_opnd_n = col.filled(ni, 0u32);
-    o.ins_site = col.filled(ni, NONE);
-    o.opnd_kind = col.filled(nop, 0u8);
-    o.opnd_id = col.filled(nop, 0u32);
-    o.tgt_blk = col.filled(nt, 0u32);
-    o.tgt_opnd_lo = col.filled(nt, 0u32);
-    o.tgt_opnd_n = col.filled(nt, 0u32);
-    o.tgt_case = col.filled(nt, NONE);
-    o.const_kind = col.filled(nc, 0u8);
-    o.const_bits = col.filled(nc, 0u64);
-    return w;
-}
-
 impl Writer {
-    // Writes `F(f)` into f's segments: the entry with its params, the slots of the fn and of
-    // every copy (X7), then the walk; every segment comes out exactly full.
-    fn body(&mut self, m: &model.Module, p: &Plan, f: usize) {
-        let x = f - self.f0;
-        self.blo = self.o.fn_blk_lo.as_slice()[x] as usize;
-        self.vlo = self.o.fn_val_lo.as_slice()[x] as usize;
-        self.clo = self.o.fn_const_lo.as_slice()[x] as usize;
+    pub fn new() -> Writer {
+        return Writer.{ o: model.Module.new(), vlo: 0, clo: 0, blo: 0, cb: 0, ci: 0, co: 0, ct: 0, ak: vec.Vec::<u8>.new(), ai: vec.Vec::<u32>.new() };
+    }
+
+    pub fn body(&mut self, m: &model.Module, p: &Plan, f: usize) {
+        let at = self.o.mark();
+        self.o.grow_bodies(&p.rows(f));
+        self.blo = at.n[model.G_BLK];
+        self.vlo = at.n[model.G_VAL];
+        self.clo = at.n[model.G_CST];
         self.cb = self.blo;
-        self.ci = self.io.as_slice()[x] as usize;
-        self.co = self.oo.as_slice()[x] as usize;
-        self.ct = self.to.as_slice()[x] as usize;
+        self.ci = at.n[model.G_INS];
+        self.co = at.n[model.G_OPND];
+        self.ct = at.n[model.G_TGT];
         self.ak.clear();
         self.ai.clear();
         let top = Ctx.{ g: f as% u32, np: 0, args_lo: 0, vb: 0, cb: 0, bb: 1, k: NONE, kres: NONE };
@@ -288,10 +237,12 @@ impl Writer {
         self.open(m, top, 0, 0, m.blk_param_n.as_slice()[b0]);
         self.slots(m, p, top);
         self.walk(m, p, top);
-        debug.assert(self.cb == self.blo + p.nb.as_slice()[f] as usize, "the blocks of F(f) are as counted");
-        debug.assert(self.ci == self.io.as_slice()[x + 1] as usize, "the instructions of F(f) are as counted");
-        debug.assert(self.co == self.oo.as_slice()[x + 1] as usize, "the operands of F(f) are as counted");
-        debug.assert(self.ct == self.to.as_slice()[x + 1] as usize, "the targets of F(f) are as counted");
+        let end = self.o.mark();
+        debug.assert(self.cb == end.n[model.G_BLK], "the blocks of F(f) are as counted");
+        debug.assert(self.ci == end.n[model.G_INS], "the instructions of F(f) are as counted");
+        debug.assert(self.co == end.n[model.G_OPND], "the operands of F(f) are as counted");
+        debug.assert(self.ct == end.n[model.G_TGT], "the targets of F(f) are as counted");
+        self.o.end_fn(&at);
     }
 
     // The constant pool of c's fn, at c's pool start.
@@ -310,7 +261,7 @@ impl Writer {
         let ol = m.ins_opnd_lo.as_slice()[i] as usize;
         let n = m.ins_opnd_n.as_slice()[i] as usize;
         let h = m.opnd_id.as_slice()[ol] as usize;
-        let np = entry_params(m, h);
+        let np = p.size.as_slice()[h].np;
         debug.assert(n == np as usize + 1, "a call passes one argument per param of its callee's entry");
         let args_lo = self.ak.len() as% u32;
         for x in ol + 1..ol + n {
@@ -318,10 +269,11 @@ impl Writer {
             self.ak.push(k);
             self.ai.push(id);
         }
-        let q = p.q.as_slice()[r];
+        let at = p.row.as_slice()[r];
+        let q = at.q;
         let res = m.ins_res.as_slice()[i];
         let kres = if res == NONE then NONE else c.vb + res - c.np;
-        return Ctx.{ g: h as% u32, np: np, args_lo: args_lo, vb: c.vb + p.vbr.as_slice()[r] - c.np, cb: c.cb + p.cbr.as_slice()[r], bb: c.bb + q, k: c.bb + q + p.nb.as_slice()[h] - 1, kres: kres };
+        return Ctx.{ g: h as% u32, np: np, args_lo: args_lo, vb: c.vb + at.vb - c.np, cb: c.cb + at.cb, bb: c.bb + q, k: c.bb + q + p.size.as_slice()[h].nb - 1, kres: kres };
     }
 
     // Operand row x of c's fn under c.
@@ -428,7 +380,7 @@ impl Writer {
             for g in tl..tl + tn as usize {
                 let t = self.ct;
                 let y = m.tgt_blk.as_slice()[g] as usize;
-                self.o.tgt_blk.as_mut_slice()[t] = c.bb + p.bpos.as_slice()[gb + y] - 1;
+                self.o.tgt_blk.as_mut_slice()[t] = c.bb + y as% u32 + p.moved.as_slice()[gb + y] - 1;
                 self.o.tgt_case.as_mut_slice()[t] = m.tgt_case.as_slice()[g];
                 self.o.tgt_opnd_lo.as_mut_slice()[t] = self.co as% u32;
                 let ol = m.tgt_opnd_lo.as_slice()[g] as usize;
@@ -463,7 +415,7 @@ impl Writer {
                 continue;
             }
             next.as_mut_slice()[t] = (r + 1) as% u32;
-            let i = p.ri.as_slice()[r];
+            let i = p.row.as_slice()[r].i;
             if i == NONE { continue; }
             let cc = self.child(m, p, c, r, i as usize);
             self.leading_slots(m, p, cc);
@@ -516,7 +468,7 @@ impl Writer {
             if b + 1 < m.fn_blk_n.as_slice()[c.g as usize] as usize {
                 fb.as_mut_slice()[t] = (b + 1) as% u32;
                 fk.as_mut_slice()[t] = 0;
-                let x = c.bb + p.bpos.as_slice()[blk + 1] - 1;
+                let x = c.bb + (b as% u32) + p.moved.as_slice()[blk + 1];
                 self.open(m, c, x, m.blk_val_lo.as_slice()[blk + 1], m.blk_param_n.as_slice()[blk + 1]);
                 continue;
             }
@@ -542,7 +494,7 @@ impl Writer {
 // X on m under the decision d on its facts fx: every body becomes its expanded body `F(f)`, and
 // the module is at level `opt`. The result is not canonical: `canon` numbers it (P1).
 pub fn run(m: &mut model.Module, fx: &facts.Facts, d: &decide.Decision) {
-    let n = runs.count(&*m);
+    let n = m.run_count();
     run_in(m, fx, d, n);
 }
 
@@ -550,45 +502,25 @@ pub fn run(m: &mut model.Module, fx: &facts.Facts, d: &decide.Decision) {
 // once.
 pub fn run_in(m: &mut model.Module, fx: &facts.Facts, d: &decide.Decision, n: usize) {
     let p = plan(&*m, fx, d);
-    let cuts = runs.cuts_by(p.ni.as_slice(), n);
-    let cs = cuts.as_slice();
-    let mut rs = vec.Vec::<ExpandRun>.with_capacity(cs.len() - 1);
-    for k in 0..cs.len() - 1 {
-        rs.push(ExpandRun.{ lo: cs[k], hi: cs[k + 1], o: model.Module.new() });
-    }
-    expand_runs(&*m, &p, rs.as_mut_slice());
-    // The first run's rows start at row 0 in the concatenation too: its module is taken whole.
-    let mut o = model.Module.new();
-    mem.swap(&mut o, &mut rs.as_mut_slice()[0].o);
-    for k in 1..rs.len() {
-        runs.append(&mut o, &rs.as_slice()[k].o);
-        rs.as_mut_slice()[k].o = model.Module.new();
-    }
-    canon.take_bodies(m, &mut o);
+    let w = p.weights();
+    let cuts = model.cuts_by(w.as_slice(), n);
+    let parts = model.in_runs::<model.Module, Expansion>(&Expansion.{ m: &*m, p: &p }, cuts.as_slice());
+    m.put_bodies(parts);
     m.level = model.LEVEL_OPT;
 }
 
-// The expanded bodies of fns lo..hi, in a module of their own (fn k is fn lo + k).
-struct ExpandRun {
-    lo: usize,
-    hi: usize,
-    o: model.Module,
+view struct Expansion {
+    m: &model.Module,
+    p: &Plan,
 }
 
-fn expand_runs(m: &model.Module, p: &Plan, rs: &mut [ExpandRun]) {
-    if rs.len() == 1 {
-        expand_run(m, p, &mut rs[0]);
-        return;
+impl model.BodyPass<model.Module> for Expansion {
+    fn run(&self, lo: usize, hi: usize) -> model.Module {
+        let mut w = Writer.new();
+        for f in lo..hi {
+            if !self.p.grows(self.m, f) && w.o.add_body(self.m, f) { continue; }
+            w.body(self.m, self.p, f);
+        }
+        return mem.replace(&mut w.o, model.Module.new());
     }
-    thread.par_for_mut(rs, fn(_k: usize, r: &mut ExpandRun) {
-        expand_run(m, p, r);
-    });
-}
-
-fn expand_run(m: &model.Module, p: &Plan, r: &mut ExpandRun) {
-    let mut w = writer(p, r.lo, r.hi);
-    for f in r.lo..r.hi {
-        if m.has_body(f) { w.body(m, p, f); }
-    }
-    mem.swap(&mut r.o, &mut w.o);
 }

@@ -14,6 +14,7 @@ import items;
 import lex;
 import lw;
 import lw_asm;
+import lw_emit_st;
 import lw_job_st;
 import lw_known;
 import mir;
@@ -100,12 +101,10 @@ pub fn format_err(lo: &mut lw.Lower, sg: &sigs.Sigs, ds: &decls.Decls, fl: &file
         let (llo, lhi) = lo.s_emit.lines(file as usize, set.files(), set.file(file as usize));
         let starts = &lo.s_emit.ln.as_slice()[llo..lhi];
         if starts.len() > 0 {
-            let li = search.upper_bound(starts, off);
-            let line = if li == 0 then 1usize else li;
-            let col = off - starts[line - 1] + 1;
+            let (line, col) = lw_emit_st.place(starts, off);
             out.extend_from_slice(disp.as_bytes());
             out.push(58);
-            text.push_u32(&mut out, line as% u32);
+            text.push_u32(&mut out, line);
             out.push(58);
             text.push_u32(&mut out, col);
         } else {

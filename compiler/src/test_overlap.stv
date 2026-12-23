@@ -1,0 +1,45 @@
+import build_cmd;
+import fmt_cmd;
+import test_build_cmd;
+import std.debug;
+import std.io;
+import std.mem;
+import std.vec;
+
+fn cut_paths(b: &[u8]) -> vec.Vec<u8> {
+    let name = mem.str_bytes("main.stv:");
+    let mut out = vec.Vec::<u8>.new();
+    let mut keep: usize = 0;
+    for i in 0..b.len() {
+        if i + name.len() <= b.len() && b[i..i + name.len()].eq(name) {
+            while out.len() > 0 && out.as_slice()[out.len() - 1] != 10 && out.as_slice()[out.len() - 1] != 32 { let _ = out.pop(); }
+            keep = i + name.len();
+        }
+        if i >= keep { out.push(b[i]); }
+    }
+    return out;
+}
+
+fn checks_to(src: &str, want: &str, why: &str) {
+    let mut cli = build_cmd.Cli.defaults(false);
+    let r = test_build_cmd.run_disk_cli(src, &mut cli);
+    let got = cut_paths(r.err.as_slice());
+    if !got.as_slice().eq(mem.str_bytes(want)) { let _ = io.write_all(2, got.as_slice()); }
+    debug.assert(r.code == fmt_cmd.EXIT_USER && got.as_slice().eq(mem.str_bytes(want)), why);
+}
+
+test fn a_parse_error_keeps_the_errors_after_it() {
+    checks_to("const K: usize = size_of::<T>();\ntype T = [u8; K];\nstruct Big { a: [u8; 9223372036854775807], b: [u8; 9223372036854775807], c: [u8; 9] }\nconst Z: usize = size_of::<Big>();\nfn 5() {}\nfn main() -> i32 {\n    return 1u8;\n}\n", "2:6: error[E0423]: type alias `main.T` names itself: no finite type expands it\n  2:6: recursive alias\n  fix: declare a struct or enum for the recursive type, holding the recursive part behind a raw pointer or in a `vec.Vec`\n4:18: error[E0911]: `Big` has no layout for `size_of` / `align_of` / `needs_drop`\n  4:18: no size or alignment for this type\n  fix: ask for the size of a sized type nested at most 1000 levels deep\n5:4: error[E0004]: unexpected IntLit, expected one of: Ident\n  5:4: unexpected IntLit\n  fix: write one of Ident here, or remove IntLit\n7:12: error[E0201]: mismatched types: expected `i32`, found `u8`\n  7:12: this is `u8`\n  6:14: `i32` required by this\n  fix: convert explicitly: `1u8 as i32` (or `as%`, `as|`, `as?`, `as~` when lossy)\n  edit 7:12 (3 bytes): \"1u8 as i32\"\n", "both sides run over the declarations that parse");
+}
+
+test fn past_the_type_budget_only_the_budget_is_reported() {
+    checks_to("struct Y<T> { a: *const Y<(T, u8)>, b: *const Y<(T, u16)> }\nstruct R { y: Y<u32> }\nconst K: usize = size_of::<T>();\ntype T = [u8; K];\nfn main() -> i32 {\n    return 1u8;\n}\n", "1:8: error[E0902]: type instance limit exceeded at `main.Y`\n  1:8: the types created from here number more than 1,048,576\n  fix: make the types `main.Y` reaches converge: its fields, through pointers too, must not reach instances whose type arguments keep growing or branching\n", "neither side of the overlap runs");
+}
+
+test fn a_type_error_alone() {
+    checks_to("fn half(n: u32) -> u32 {\n    let mut t = 0u32;\n    for i in 0..n { t = t + i; }\n    return t / 2u32;\n}\nfn main() -> i32 {\n    let v = half(3u32);\n    return v + 1u8;\n}\n", "8:16: error[E0201]: mismatched types: expected `u32`, found `u8`\n  8:16: this is `u8`\n  fix: convert explicitly: `1u8 as u32` (or `as%`, `as|`, `as?`, `as~` when lossy)\n  edit 8:16 (3 bytes): \"1u8 as u32\"\n", "statements are built, the signature checks find nothing");
+}
+
+test fn a_type_error_after_signature_errors() {
+    checks_to("const K: usize = size_of::<T>();\ntype T = [u8; K];\nstruct Big { a: [u8; 9223372036854775807], b: [u8; 9223372036854775807], c: [u8; 9] }\nfn wide() -> usize {\n    return size_of::<Big>();\n}\nfn main() -> i32 {\n    let _ = wide();\n    return 1u8;\n}\n", "2:6: error[E0423]: type alias `main.T` names itself: no finite type expands it\n  2:6: recursive alias\n  fix: declare a struct or enum for the recursive type, holding the recursive part behind a raw pointer or in a `vec.Vec`\n5:12: error[E0911]: `Big` has no layout for `size_of` / `align_of` / `needs_drop`\n  5:12: no size or alignment for this type\n  fix: ask for the size of a sized type nested at most 1000 levels deep\n9:12: error[E0201]: mismatched types: expected `i32`, found `u8`\n  9:12: this is `u8`\n  7:14: `i32` required by this\n  fix: convert explicitly: `1u8 as i32` (or `as%`, `as|`, `as?`, `as~` when lossy)\n  edit 9:12 (3 bytes): \"1u8 as i32\"\n", "both sides of the overlap have work");
+}

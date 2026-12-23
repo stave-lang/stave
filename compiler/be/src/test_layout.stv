@@ -445,6 +445,45 @@ test fn mask_step_limit_with_tags() {
     debug.assert(!w.steps(&l, &ld.m, 2, 3, &mut out), "two enums past the limit");
 }
 
+fn table_is_walk(lines: &[&str]) {
+    let ld = loaded(X64, lines);
+    let l = layout.Layouts.compute(&ld.m);
+    let mut w = layout.MaskWalk.new();
+    let mut out = vec.Vec::<layout.MaskStep>.new();
+    let limits: [usize; 6] = [0, 1, 2, 3, 4, layout.MASK_STEPS_MAX];
+    for k in 0..limits.len() {
+        let table = layout.MaskTable.compute(&l, &ld.m, limits[k]);
+        for i in 0..l.len() + 2 {
+            let t = i as% u32;
+            let ok = w.steps(&l, &ld.m, t, limits[k], &mut out);
+            match table.steps(t) {
+                Option.Some(got) => {
+                    debug.assert(ok && got.len() == out.len(), "the walk has the steps");
+                    debug.assert(table.may_hold_mask(t) == (out.len() > 0), "may hold with steps");
+                    for j in 0..got.len() {
+                        let a = got[j];
+                        let b = out[j];
+                        debug.assert(a.kind == b.kind && a.off == b.off && a.ty == b.ty && a.tag == b.tag && a.skip == b.skip, "a step");
+                    }
+                }
+                Option.None => { debug.assert(!ok && table.may_hold_mask(t), "no answer"); }
+            }
+            if limits[k] == layout.MASK_STEPS_MAX { debug.assert(w.may_hold_mask(&l, &ld.m, t) == table.may_hold_mask(t), "may hold"); }
+        }
+    }
+}
+
+test fn mask_table_is_the_walk_of_every_type() {
+    table_is_walk(&["type t0 mask 8 16", "type t1 array t0 4096", "type t2 array t0 4097", "type t3 array t2 0", "type t4 int u 32", "type t5 array t4 1048576", "type t6 tuple t4 t0", "type t7 array t6 2", "type t8 tuple t2 t0", "type t9 tuple t6 t0 t7"]);
+    table_is_walk(&["decl d0 enum a.E", "type t0 mask 32 4", "type t1 adt d0", "type t2 tuple t1 t1", "shape t1 enum | | t0"]);
+    table_is_walk(&["decl d0 struct a.S", "type t0 str", "type t1 adt d0", "type t2 tuple t1 t0", "type t3 int u 8", "type t4 tuple t3 t2"]);
+    table_is_walk(&["decl d0 enum a.E", "type t0 int u 8", "type t1 mask 32 4", "type t2 adt d0", "type t3 tuple t0 t2", "shape t2 enum | t1 | t0 | t1 t1 |"]);
+}
+
+test fn a_refused_type_refuses_its_holders_and_nothing_else() {
+    table_is_walk(&["decl d0 struct a.A", "decl d1 struct a.B", "decl d2 struct a.C", "decl d3 enum a.E", "type t0 adt d0", "type t1 adt d1", "type t2 adt d2", "type t3 mask 32 4", "type t4 array t3 3", "type t5 adt d3", "type t6 tuple t3 t5 t4", "type t7 tuple t4 t3", "type t8 array t0 2", "shape t0 struct t1 t3", "shape t1 struct t3 t2 t3", "shape t2 struct t3 t4", "shape t5 enum | t3 | t2 | t4"]);
+}
+
 // A type without a layout has no size, whatever its error.
 test fn no_size_without_layout() {
     let ld = loaded(X64, &["decl d0 struct a.S", "type t0 str", "type t1 adt d0", "type t2 tuple t1 t0", "type t3 int u 8"]);

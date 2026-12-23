@@ -29,7 +29,6 @@ import mir;
 import resolve;
 import tc_facts;
 import ir.types;
-import std.mem;
 import std.vec;
 
 const NONE: u32 = mb.NONE;
@@ -200,12 +199,12 @@ impl mb.Builder {
     // The place on top of the value stack, one projection (kind, a) further: a place of type
     // ty.
     pub fn project(&mut self, m: &mut mir.Mir, kind: u8, a: u32, ty: u32) {
-        let i = self.v_tag.len() - 1;
-        let pn = self.v_pn.as_slice()[i];
-        let plo = self.extend(m, self.v_plo.as_slice()[i], pn, kind, a, 0, ty);
-        self.v_plo.as_mut_slice()[i] = plo;
-        self.v_pn.as_mut_slice()[i] = pn + 1;
-        self.v_ty.as_mut_slice()[i] = ty;
+        let i = self.v.len() - 1;
+        let pn = self.v.as_slice()[i].pn;
+        let plo = self.extend(m, self.v.as_slice()[i].plo, pn, kind, a, 0, ty);
+        self.v.as_mut_slice()[i].plo = plo;
+        self.v.as_mut_slice()[i].pn = pn + 1;
+        self.v.as_mut_slice()[i].ty = ty;
     }
 
     // The projection that dereferences a value of type ty once and the type behind it; NONE
@@ -222,7 +221,7 @@ impl mb.Builder {
     // The place on top of the value stack dereferenced once. False, the place as it is, when
     // its type is no reference or pointer.
     pub fn deref_top(&mut self, x: &mb.In, m: &mut mir.Mir) -> bool {
-        let (k, inner) = self.deref_of(x, self.v_ty.as_slice()[self.v_tag.len() - 1]);
+        let (k, inner) = self.deref_of(x, self.v.as_slice()[self.v.len() - 1].ty);
         if k == NONE { return false; }
         self.project(m, k as% u8, 0, inner);
         return true;
@@ -267,9 +266,9 @@ impl mb.Builder {
             return;
         }
         self.frame(F_CHAIN, n);
-        let top = self.f_op.len() - 1;
+        let top = self.f.len() - 1;
         let c = self.ps.cs.len();
-        self.f_a.as_mut_slice()[top] = c as% u32;
+        self.f.as_mut_slice()[top].a = c as% u32;
         for _i in 0..CW {
             self.ps.cs.push(NONE);
         }
@@ -278,7 +277,7 @@ impl mb.Builder {
         self.set_cw(c, C_U, u);
         self.set_cw(c, C_VAL, 0);
         if kid == 0 {
-            self.f_ph.as_mut_slice()[top] = PH_HEAD;
+            self.f.as_mut_slice()[top].ph = PH_HEAD;
             self.frame(mb.F_EXPR, self.base + x.tree.kids.row(n)[0] as usize);
         }
     }
@@ -334,9 +333,9 @@ impl mb.Builder {
         self.path_value(x, m, n, u, x.tree.tok_end.as_slice()[prim] - 1);
         if self.state == mir.S_UNKNOWN { return false; }
         // a local the path made (a static's storage) holds the chain so far (k0, k1)
-        let i = self.v_tag.len() - 1;
-        if self.v_tag.as_slice()[i] == mb.V_PLACE && self.v_local.as_slice()[i] >= l0 {
-            let row = m.lo(self.body, mir.P_LOCAL) + self.v_local.as_slice()[i] as usize;
+        let i = self.v.len() - 1;
+        if self.v.as_slice()[i].tag == mb.V_PLACE && self.v.as_slice()[i].local >= l0 {
+            let row = m.lo(self.body, mir.P_LOCAL) + self.v.as_slice()[i].local as usize;
             m.l_mfrom.as_mut_slice()[row] = k0;
             m.l_mto.as_mut_slice()[row] = k1;
         }
@@ -349,9 +348,9 @@ impl mb.Builder {
     fn hold_named(&mut self, x: &mb.In, m: &mut mir.Mir, k0: u32, k1: u32, close: u32) {
         let l0 = self.local_count(m);
         self.hold(x, m, close);
-        let i = self.p_mode.len() - 1;
-        let l = self.p_local.as_slice()[i];
-        if self.p_mode.as_slice()[i] == mir.O_CONST || l < l0 { return; }
+        let i = self.p.len() - 1;
+        let l = self.p.as_slice()[i].local;
+        if self.p.as_slice()[i].mode == mir.O_CONST || l < l0 { return; }
         let row = m.lo(self.body, mir.P_LOCAL) + l as usize;
         m.l_mfrom.as_mut_slice()[row] = k0;
         m.l_mto.as_mut_slice()[row] = k1;
@@ -364,13 +363,13 @@ impl mb.Builder {
         let s = self.put_temp(x, m, mir.RV_CALL, k, ret, n);
         if s != NONE {
             let si = s as usize;
-            self.stm.x.as_mut_slice()[si] = tok;
-            self.stm.aux.as_mut_slice()[si] = row;
-            let f = self.stm.flags.as_slice()[si];
-            self.stm.flags.as_mut_slice()[si] = f | mode;
-            self.stm.w_lo.as_mut_slice()[si] = (m.words.len() - m.lo(self.body, mir.P_WORD)) as% u32;
+            self.stm.as_mut_slice()[si].x = tok;
+            self.stm.as_mut_slice()[si].aux = row;
+            let f = self.stm.as_slice()[si].flags;
+            self.stm.as_mut_slice()[si].flags = f | mode;
+            self.stm.as_mut_slice()[si].w_lo = (m.words.len() - m.lo(self.body, mir.P_WORD)) as% u32;
             if mode == mir.SF_NAMED {
-                self.stm.nf.as_mut_slice()[si] = self.tmp.len() as% u32;
+                self.stm.as_mut_slice()[si].nf = self.tmp.len() as% u32;
                 m.words.extend_from_slice(self.tmp.as_slice());
             }
         }
@@ -385,7 +384,7 @@ impl mb.Builder {
     // stack. False, the chain ended, when an operand of it never comes (`own`: the operands
     // of the step waiting before the list).
     fn list_done(&mut self, c: usize, own: usize) -> bool {
-        let tag = self.v_tag.as_slice()[self.v_tag.len() - 1];
+        let tag = self.v.as_slice()[self.v.len() - 1].tag;
         self.pop_value();
         if tag != mb.V_NEVER { return true; }
         self.drop_pending(own);
@@ -394,10 +393,10 @@ impl mb.Builder {
     }
 
     fn f_chain(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
-        let n = self.f_n.as_slice()[top] as usize;
-        let c = self.f_a.as_slice()[top] as usize;
-        let ph = self.f_ph.as_slice()[top];
-        self.f_ph.as_mut_slice()[top] = PH_RUN;
+        let n = self.f.as_slice()[top].n as usize;
+        let c = self.f.as_slice()[top].a as usize;
+        let ph = self.f.as_slice()[top].ph;
+        self.f.as_mut_slice()[top].ph = PH_RUN;
         let pend = x.tree.tok_end.as_slice()[n] - 1;
         if ph == PH_HEAD {
             self.set_cw(c, C_VAL, 1);
@@ -456,7 +455,7 @@ impl mb.Builder {
             let first = self.cw(c, C_FROM);
             if first != NONE { self.name_temps(x, m, n, first, p - 1); }
             let val = self.cw(c, C_VAL) == 1;
-            if !self.open() || (val && self.v_tag.as_slice()[self.v_tag.len() - 1] == mb.V_NEVER) {
+            if !self.open() || (val && self.v.as_slice()[self.v.len() - 1].tag == mb.V_NEVER) {
                 self.chain_never(c, val);
                 return;
             }
@@ -526,9 +525,9 @@ impl mb.Builder {
                                     }
                                     let l0 = self.local_count(m);
                                     self.emit_unit_variant(x, m, n, ty, x.tree.tok.as_slice()[n], seg);
-                                    let i = self.v_tag.len() - 1;
-                                    if self.v_tag.as_slice()[i] == mb.V_PLACE && self.v_local.as_slice()[i] >= l0 {
-                                        let rrow = m.lo(self.body, mir.P_LOCAL) + self.v_local.as_slice()[i] as usize;
+                                    let i = self.v.len() - 1;
+                                    if self.v.as_slice()[i].tag == mb.V_PLACE && self.v.as_slice()[i].local >= l0 {
+                                        let rrow = m.lo(self.body, mir.P_LOCAL) + self.v.as_slice()[i].local as usize;
                                         m.l_mfrom.as_mut_slice()[rrow] = x.tree.tok.as_slice()[n];
                                         m.l_mto.as_mut_slice()[rrow] = seg;
                                     }
@@ -581,7 +580,7 @@ impl mb.Builder {
                 self.set_cw(c, C_KID, (kid + 1) as% u32);
                 self.set_cw(c, C_ROW, row);
                 self.set_cw(c, C_COUNT, count as% u32);
-                self.f_ph.as_mut_slice()[top] = PH_LIT;
+                self.f.as_mut_slice()[top].ph = PH_LIT;
                 self.operands(n, list, count, mb_core.OM_LIST, NONE);
                 return;
             }
@@ -658,7 +657,7 @@ impl mb.Builder {
                     self.unknown(mir.Q_TARGET);
                     return;
                 }
-                self.f_ph.as_mut_slice()[top] = ph;
+                self.f.as_mut_slice()[top].ph = ph;
                 self.operands(n, list, count, mb_core.OM_LIST, NONE);
                 return;
             }
@@ -708,7 +707,7 @@ impl mb.Builder {
     // other constant has no type of its own: refused. False: the chain ended or the body is
     // refused.
     fn step_place(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize, c: usize, p: u32) -> bool {
-        if self.v_tag.as_slice()[self.v_tag.len() - 1] != mb.V_CONST {
+        if self.v.as_slice()[self.v.len() - 1].tag != mb.V_CONST {
             if !self.place_of(x, m, n) {
                 self.chain_never(c, false);
                 return false;
@@ -723,13 +722,13 @@ impl mb.Builder {
         self.pop_value();
         self.pending(mir.O_CONST, 0, 0, 0, NONE, n as% u32);
         let _ = self.put_temp(x, m, mir.RV_USE, 1, ty, n);
-        let i = self.v_tag.len() - 1;
-        if self.v_tag.as_slice()[i] != mb.V_PLACE {
+        let i = self.v.len() - 1;
+        if self.v.as_slice()[i].tag != mb.V_PLACE {
             self.chain_never(c, true);
             return false;
         }
         let (k0, k1) = self.key_before(x, n, p);
-        let row = m.lo(self.body, mir.P_LOCAL) + self.v_local.as_slice()[i] as usize;
+        let row = m.lo(self.body, mir.P_LOCAL) + self.v.as_slice()[i].local as usize;
         m.l_mfrom.as_mut_slice()[row] = k0;
         m.l_mto.as_mut_slice()[row] = k1;
         self.set_last_local_span(m, x.tree.tok.as_slice()[n], p - 1);
@@ -815,8 +814,8 @@ impl mb.Builder {
         if !self.step_place(x, m, n, c, p) { return; }
         self.derefs(x, m, x.fx.derefs.as_slice()[row as usize] as u32);
         if self.state == mir.S_UNKNOWN { return; }
-        let i = self.v_tag.len() - 1;
-        let bt = self.v_ty.as_slice()[i];
+        let i = self.v.len() - 1;
+        let bt = self.v.as_slice()[i].ty;
         let tag = if mb_core.is_ty(bt) then x.sg.cx.tab.tag_of(bt) else 255u8;
         if on_vec {
             // its elements are a `[T]`
@@ -841,10 +840,10 @@ impl mb.Builder {
             return;
         }
         let mut holds: u32 = 0;
-        if may_write(self, x, ie) { holds = self.hold_resolved_span(x, m, self.v_local.as_slice()[i], self.v_plo.as_slice()[i], self.v_pn.as_slice()[i], n, x.tree.tok.as_slice()[n], p - 1); }
+        if may_write(self, x, ie) { holds = self.hold_resolved_span(x, m, self.v.as_slice()[i].local, self.v.as_slice()[i].plo, self.v.as_slice()[i].pn, n, x.tree.tok.as_slice()[n], p - 1); }
         self.set_cw(c, C_ROW, row);
         self.set_cw(c, C_HOLDS, holds);
-        self.f_ph.as_mut_slice()[top] = PH_INDEX;
+        self.f.as_mut_slice()[top].ph = PH_INDEX;
         self.frame(mb.F_EXPR, ie);
     }
 
@@ -877,18 +876,18 @@ impl mb.Builder {
         }
         self.note_try_guard(p, n);
         if !self.step_place(x, m, n, c, p) { return false; }
-        let i = self.v_tag.len() - 1;
-        let bt = self.v_ty.as_slice()[i];
-        self.op_of_place(x, m, self.v_local.as_slice()[i], self.v_plo.as_slice()[i], self.v_pn.as_slice()[i], bt, n as% u32, true);
+        let i = self.v.len() - 1;
+        let bt = self.v.as_slice()[i].ty;
+        self.op_of_place(x, m, self.v.as_slice()[i].local, self.v.as_slice()[i].plo, self.v.as_slice()[i].pn, bt, n as% u32, true);
         self.pending_span(p, p);
         self.pop_value();
         let _ = self.put_temp(x, m, mir.RV_USE, 1, bt, n);
-        let j = self.v_tag.len() - 1;
-        if self.v_tag.as_slice()[j] != mb.V_PLACE {
+        let j = self.v.len() - 1;
+        if self.v.as_slice()[j].tag != mb.V_PLACE {
             self.chain_never(c, true);
             return false;
         }
-        let hold = self.v_local.as_slice()[j];
+        let hold = self.v.as_slice()[j].local;
         self.pop_value();
         // `?` splits `hold` into its success payload (`cont`) or early return (`err`), so `hold`
         // never keeps ownership past `?`.
@@ -907,7 +906,7 @@ impl mb.Builder {
         let cont = self.new_block();
         self.terminate(mir.T_BRANCH, cont, err);
         self.switch_to(err);
-        let top = self.f_op.len() - 1;
+        let top = self.f.len() - 1;
         if !err_ref {
             if bt_ref {
                 self.place_stmt(mir.K_DEAD, NONE, hold, 0, 0, NONE);
@@ -925,8 +924,8 @@ impl mb.Builder {
             self.pending_span(p, p);
             if res == NONE {
                 self.env_free(x, m);
-                let node = self.p_node.as_slice()[self.p_node.len() - 1];
-                self.use_stmt(m, mir.K_RETURN, node);
+                let node = self.p.as_slice()[self.p.len() - 1].node;
+                self.use_stmt(mir.K_RETURN, node);
                 self.place_stmt(mir.K_DEAD, NONE, hold, 0, 0, NONE);
                 if self.cur != NONE { self.stmt_span((self.stm.len() - 1) as% u32, p, p); }
                 self.exit_path_span(x, m, 0, 0, 0, 0, true, mir.DP_TRY, p, p, p);
@@ -934,7 +933,7 @@ impl mb.Builder {
             } else {
                 let ev = self.named_local(m, et, mir.R_ANON, NONE, 0);
                 self.diag.set_local_span(self.body, ev, p, p);
-                let st = self.assign(m, NONE, ev, 0, 0, et, true, mir.RV_USE, 1);
+                let st = self.assign(NONE, ev, 0, 0, et, true, mir.RV_USE, 1);
                 self.stmt_span(st, p, p);
                 self.place_stmt(mir.K_DEAD, NONE, hold, 0, 0, NONE);
                 if self.cur != NONE { self.stmt_span((self.stm.len() - 1) as% u32, p, p); }
@@ -946,9 +945,9 @@ impl mb.Builder {
         self.set_cw(c, C_T, cont);
         self.set_cw(c, C_RES, hold);
         self.set_cw(c, C_ACT, bt);
-        if self.f_op.len() > top + 1 {
+        if self.f.len() > top + 1 {
             // the `ensures` checks of the error path run first, in a frame of their own
-            self.f_ph.as_mut_slice()[top] = PH_TRY;
+            self.f.as_mut_slice()[top].ph = PH_TRY;
             return false;
         }
         return self.try_done(x, m, n, c);
@@ -989,7 +988,7 @@ impl mb.Builder {
         self.set_cw(c, C_ROW, row);
         self.set_cw(c, C_COUNT, count as% u32);
         if count > 0 {
-            self.f_ph.as_mut_slice()[top] = PH_KLAUNCH;
+            self.f.as_mut_slice()[top].ph = PH_KLAUNCH;
             self.operands(n, list, count, mb_core.OM_LIST, NONE);
             return false;
         }
@@ -1040,7 +1039,7 @@ impl mb.Builder {
         self.derefs(x, m, x.fx.derefs.as_slice()[row as usize] as u32);
         if self.state == mir.S_UNKNOWN { return false; }
         let adj = x.fx.adj.as_slice()[row as usize];
-        let ty = self.v_ty.as_slice()[self.v_tag.len() - 1];
+        let ty = self.v.as_slice()[self.v.len() - 1].ty;
         let mut_ref = mb_core.is_ty(ty) && x.sg.cx.tab.tag_of(ty) == types.TK_REF && x.sg.cx.tab.a_of(ty) == 1;
         if adj & tc_facts.A_AUTOREF != 0 || (adj & tc_facts.A_REBORROW != 0 && mut_ref) {
             let mut mutable = adj & tc_facts.A_MUT != 0;
@@ -1051,16 +1050,16 @@ impl mb.Builder {
             }
             let r_sa = x.tree.tok.as_slice()[n];
             let r_sb = seg - 2;
-            let rty = recv_ref_ty(x, mutable, self.v_ty.as_slice()[self.v_tag.len() - 1], rk == tc_facts.T_BUILTIN);
+            let rty = recv_ref_ty(x, mutable, self.v.as_slice()[self.v.len() - 1].ty, rk == tc_facts.T_BUILTIN);
             let (res, act) = self.borrow_as(x, m, n, mutable, mutable, r_sa, r_sb, rty);
             if self.state == mir.S_UNKNOWN { return false; }
-            let i = self.v_tag.len() - 1;
-            if self.v_tag.as_slice()[i] != mb.V_PLACE {
+            let i = self.v.len() - 1;
+            if self.v.as_slice()[i].tag != mb.V_PLACE {
                 self.chain_never(c, true);
                 return false;
             }
             if act != NONE {
-                self.set_cw(c, C_T, self.v_local.as_slice()[i]);
+                self.set_cw(c, C_T, self.v.as_slice()[i].local);
                 self.set_cw(c, C_RES, res);
                 self.set_cw(c, C_ACT, act);
             }
@@ -1070,7 +1069,7 @@ impl mb.Builder {
         if self.state == mir.S_UNKNOWN { return false; }
         if count > 0 {
             self.hold_named(x, m, k0, k1, close);
-            self.f_ph.as_mut_slice()[top] = PH_METHOD;
+            self.f.as_mut_slice()[top].ph = PH_METHOD;
             self.operands(n, list, count, mb_core.OM_LIST, NONE);
             return false;
         }
@@ -1087,15 +1086,12 @@ impl mb.Builder {
         let act = self.cw(c, C_ACT);
         if act != NONE {
             // the last argument is read before the activation, as the ones before it were
-            if count > 0 && self.p_mode.as_slice()[self.p_mode.len() - 1] == mir.O_COPY { self.hold(x, m, close); }
+            if count > 0 && self.p.as_slice()[self.p.len() - 1].mode == mir.O_COPY { self.hold(x, m, close); }
             if self.cur != NONE {
                 let t = self.cw(c, C_T);
                 let res = self.cw(c, C_RES);
-                let s = self.stm.add(mir.K_ACTIVATE, n as% u32, self.cur);
-                self.stmt_span(s as% u32, x.tree.tok.as_slice()[n], x.fx.tok.as_slice()[row] - 2);
-                self.stm.local.as_mut_slice()[s] = t;
-                self.stm.loan.as_mut_slice()[s] = res;
-                self.stm.x.as_mut_slice()[s] = act;
+                let s = self.activate(n as% u32, t, res, act);
+                self.stmt_span(s, x.tree.tok.as_slice()[n], x.fx.tok.as_slice()[row] - 2);
             }
         }
         let last = close == x.tree.tok_end.as_slice()[n] - 1;
@@ -1121,8 +1117,8 @@ impl mb.Builder {
     fn fn_value_step(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize, n: usize, c: usize, list: usize, k0: u32, k1: u32) -> bool {
         let count = self.cw(c, C_COUNT) as usize;
         if !self.step_place(x, m, n, c, self.cw(c, C_P)) { return false; }
-        let i = self.v_tag.len() - 1;
-        let ft = self.v_ty.as_slice()[i];
+        let i = self.v.len() - 1;
+        let ft = self.v.as_slice()[i].ty;
         if !mb_core.is_ty(ft) || x.sg.cx.tab.tag_of(ft) != types.TK_FN {
             self.unknown(mir.Q_FN_VALUE);
             return false;
@@ -1133,7 +1129,7 @@ impl mb.Builder {
         self.set_cw(c, C_VAL, 0);
         if count > 0 {
             self.hold_named(x, m, k0, k1, close);
-            self.f_ph.as_mut_slice()[top] = PH_FN_VALUE;
+            self.f.as_mut_slice()[top].ph = PH_FN_VALUE;
             self.operands(n, list, count, mb_core.OM_LIST, NONE);
             return false;
         }

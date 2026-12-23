@@ -5,23 +5,15 @@
 // Committing the pools into the module run by run in fn order makes the rows one thread interning
 // in fn order makes.
 import ir.model;
+import ir.umap;
 import prims.col;
 import std.idx;
 import std.vec;
 
 const NONE: u32 = idx.NONE;
 
-fn mix(k: u64) -> u64 {
-    let mut x = k;
-    x = x ^ (x >> 33);
-    x = x *% 0xff51afd7ed558ccd;
-    x = x ^ (x >> 33);
-    x = x *% 0xc4ceb9fe1a85ec53;
-    return x ^ (x >> 33);
-}
-
 fn hash(hi: u64, lo: u64) -> usize {
-    return mix(hi ^ mix(lo)) as usize;
+    return umap.mix(hi ^ umap.mix(lo)) as usize;
 }
 
 // Open addressing over rows `(hi[r], lo[r])` by value, at most half full.
@@ -120,16 +112,16 @@ impl Pool {
         return (self.hi.as_slice()[k], self.lo.as_slice()[k]);
     }
 
-    // Interns the pool's values into w in pool order; entry k is the row of `base + k`.
-    pub fn commit(&self, w: &mut model.Wide) -> vec.Vec<u32> {
+    pub fn commit(&self, w: &mut model.Wide, o: &mut model.Module) {
+        if self.hi.len() == 0 { return; }
         let mut to = vec.Vec::<u32>.with_capacity(self.hi.len());
         for k in 0..self.hi.len() {
             to.push(w.intern(self.hi.as_slice()[k], self.lo.as_slice()[k]));
         }
-        return to;
-    }
-
-    pub fn rows_from(&self) -> u32 {
-        return self.base;
+        let kinds = o.const_kind.as_slice();
+        let bits = o.const_bits.as_mut_slice();
+        for c in 0..kinds.len() {
+            if kinds[c] == model.C_INT && bits[c] >= self.base as u64 { bits[c] = to.as_slice()[(bits[c] - self.base as u64) as usize] as u64; }
+        }
     }
 }

@@ -3,7 +3,10 @@
 // or the file is E0002). A file that cannot be read is empty here, and `read_err[F]` says why
 // (E1003).
 import files;
+import prims.ragged;
 import std.io;
+import std.mem;
+import std.thread;
 import std.vec;
 
 pub const READ_OK: u8 = 0;
@@ -55,4 +58,140 @@ pub fn read_all(fl: &files.FileList) -> SourceSet {
         s.file_off.push(s.bytes.len() as u64);
     }
     return s;
+}
+
+const JOBS_PER_WORKER: usize = 2;
+const PAR_JOIN: usize = 2097152;
+
+pub fn jobs_for(weight: usize, grain: usize) -> usize {
+    let n = weight / grain;
+    if n < 2 || thread.workers() == 1 { return 1; }
+    let most = thread.workers() * JOBS_PER_WORKER;
+    return if n < most then n else most;
+}
+
+pub fn cuts(n: usize, jobs: usize, at: fn(usize) -> usize) -> vec.Vec<usize> {
+    let total = at(n);
+    let mut out = vec.Vec::<usize>.with_capacity(jobs + 1);
+    out.push(0);
+    let mut last: usize = 0;
+    for j in 1..jobs {
+        let want = total / jobs * j;
+        let mut lo = last;
+        let mut hi = n;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if at(mid) < want { lo = mid + 1; } else { hi = mid; }
+        }
+        if lo > last && lo < n {
+            out.push(lo);
+            last = lo;
+        }
+    }
+    out.push(n);
+    return out;
+}
+
+pub fn take<S, T>(segs: &mut [S], column: fn(&mut S) -> &mut vec.Vec<T>) -> vec.Vec<vec.Vec<T>> {
+    let mut parts = vec.Vec::<vec.Vec<T>>.with_capacity(segs.len());
+    for k in 0..segs.len() { parts.push(mem.replace(column(&mut segs[k]), vec.Vec::<T>.new())); }
+    return parts;
+}
+
+fn concat<T: Copy>(parts: &mut vec.Vec<vec.Vec<T>>) -> vec.Vec<T> {
+    if parts.len() == 1 { return parts.pop().unwrap(); }
+    let mut n: usize = 0;
+    for k in 0..parts.len() { n = n + parts.get_ref(k).len(); }
+    let mut out = vec.Vec::<T>.with_capacity(n);
+    for k in 0..parts.len() {
+        let part = mem.replace(parts.get_mut(k), vec.Vec::<T>.new());
+        out.extend_from_slice(part.as_slice());
+    }
+    return out;
+}
+
+fn bytes_of<T>(parts: &vec.Vec<vec.Vec<T>>) -> usize {
+    if parts.len() < 2 { return 0; }
+    let mut n: usize = 0;
+    for k in 0..parts.len() { n = n + parts.get_ref(k).len() * size_of::<T>(); }
+    return n;
+}
+
+pub struct Col {
+    byte_parts: vec.Vec<vec.Vec<u8>>,
+    word_parts: vec.Vec<vec.Vec<u32>>,
+    row_ends: vec.Vec<vec.Vec<u32>>,
+    bytes: vec.Vec<u8>,
+    words: vec.Vec<u32>,
+    rows: ragged.Ragged<u32>,
+}
+
+impl Col {
+    fn new() -> Col {
+        return Col.{
+            byte_parts: vec.Vec::<vec.Vec<u8>>.new(),
+            word_parts: vec.Vec::<vec.Vec<u32>>.new(),
+            row_ends: vec.Vec::<vec.Vec<u32>>.new(),
+            bytes: vec.Vec::<u8>.new(),
+            words: vec.Vec::<u32>.new(),
+            rows: ragged.Ragged::<u32>.new(),
+        };
+    }
+
+    pub fn of_bytes(parts: vec.Vec<vec.Vec<u8>>) -> Col {
+        let mut c = Col.new();
+        c.byte_parts = parts;
+        return c;
+    }
+
+    pub fn of_words(parts: vec.Vec<vec.Vec<u32>>) -> Col {
+        let mut c = Col.new();
+        c.word_parts = parts;
+        return c;
+    }
+
+    pub fn of_rows(ends: vec.Vec<vec.Vec<u32>>, data: vec.Vec<vec.Vec<u32>>) -> Col {
+        let mut c = Col.of_words(data);
+        c.row_ends = ends;
+        return c;
+    }
+
+    pub fn bytes(&mut self) -> vec.Vec<u8> {
+        return mem.replace(&mut self.bytes, vec.Vec::<u8>.new());
+    }
+
+    pub fn words(&mut self) -> vec.Vec<u32> {
+        return mem.replace(&mut self.words, vec.Vec::<u32>.new());
+    }
+
+    pub fn rows(&mut self) -> ragged.Ragged<u32> {
+        return mem.replace(&mut self.rows, ragged.Ragged::<u32>.new());
+    }
+
+    fn weight(&self) -> usize {
+        return bytes_of(&self.byte_parts) + bytes_of(&self.word_parts) + bytes_of(&self.row_ends);
+    }
+
+    fn join(&mut self) {
+        if self.row_ends.len() == 0 {
+            self.bytes = concat(&mut self.byte_parts);
+            self.words = concat(&mut self.word_parts);
+            return;
+        }
+        for k in 0..self.row_ends.len() {
+            let ends = mem.replace(self.row_ends.get_mut(k), vec.Vec::<u32>.new());
+            let data = mem.replace(self.word_parts.get_mut(k), vec.Vec::<u32>.new());
+            self.rows.append_rows(ends.as_slice(), data.as_slice());
+        }
+    }
+}
+
+pub fn join(cols: &mut [Col]) {
+    let mut n: usize = 0;
+    for k in 0..cols.len() { n = n + cols[k].weight(); }
+    if n < PAR_JOIN || thread.workers() == 1 {
+        for k in 0..cols.len() { cols[k].join(); }
+        return;
+    }
+    thread.par_for_mut(cols, fn(_k: usize, c: &mut Col) { c.join(); });
 }

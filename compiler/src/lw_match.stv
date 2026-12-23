@@ -10,6 +10,8 @@ import lw;
 import lw_pat_st;
 import mb_core;
 import pat_shape;
+import prims.col;
+import prims.perm;
 import prims.sort;
 import ir.generated.ir_text_terminals as irt;
 import ir.model;
@@ -26,6 +28,44 @@ const PH_SCRUT: u32 = 1;
 const PH_GUARD: u32 = 2;
 const PH_EXPR_BODY: u32 = 3;
 const PH_STMT_BODY: u32 = 4;
+
+pub struct NextRows {
+    pub next: vec.Vec<u32>,
+    pub any: vec.Vec<u32>,
+    pub first: vec.Vec<bool>,
+}
+
+pub fn next_rows(top: &[u8], hi: &[u64], lo: &[u64]) -> NextRows {
+    let n = top.len();
+    let mut next = col.filled(n, NONE);
+    let mut any = col.filled(n, NONE);
+    let mut first = col.filled(n, false);
+    let by_lo = sort.sort_perm(lo);
+    let hs = perm.gather(hi, by_lo.as_slice());
+    let by_hi = sort.sort_perm(hs.as_slice());
+    let order = perm.gather(by_lo.as_slice(), by_hi.as_slice());
+    let nx = next.as_mut_slice();
+    let mut last: usize = n;
+    for k in 0..n {
+        let r = order.as_slice()[k] as usize;
+        if top[r] != lw_pat_st.TOP_VAL { continue; }
+        if last < n && hi[last] == hi[r] && lo[last] == lo[r] {
+            nx[last] = r as% u32;
+        } else {
+            first.as_mut_slice()[r] = true;
+        }
+        last = r;
+    }
+    let mut a = NONE;
+    let mut r = n;
+    while r > 0 {
+        r = r - 1;
+        if a < nx[r] { nx[r] = a; }
+        if top[r] == lw_pat_st.TOP_ANY { a = r as% u32; }
+        any.as_mut_slice()[r] = a;
+    }
+    return NextRows.{ next: next, any: any, first: first };
+}
 
 impl lw.Lower {
     fn alloc_match(&mut self, vt: u32, join: u32, scrut: u32, arm_lo: u32, arm_n: u32, row_lo: u32, row_n: u32) -> usize {
@@ -72,6 +112,8 @@ impl lw.Lower {
         self.s_pat.r_top.truncate(row_lo);
         self.s_pat.r_hi.truncate(row_lo);
         self.s_pat.r_lo.truncate(row_lo);
+        self.s_pat.r_next.truncate(row_lo);
+        self.s_pat.r_any.truncate(row_lo);
         if self.s_pat.m_ev_n.as_slice()[mid] != 0 || self.s_pat.m_es_n.as_slice()[mid] != 0 {
             self.s_pat.env_vals.truncate(ev_lo);
             self.s_pat.env_st.truncate(es_lo);
@@ -190,23 +232,15 @@ impl lw.Lower {
         return (lw_pat_st.TOP_VAL, hi0, lo0);
     }
 
-    fn next_match_row(&self, mid: usize, start: usize, tk: u8, thi: u64, tlo: u64) -> u32 {
+    fn next_match_row(&self, mid: usize, start: usize, tk: u8) -> u32 {
         let row_lo = self.s_pat.m_row_lo.as_slice()[mid] as usize;
         let nr = self.s_pat.m_row_n.as_slice()[mid] as usize;
         let row_hi = row_lo + nr;
         if !self.s_pat.m_switch.as_slice()[mid] {
             return if start < row_hi then start as% u32 else NONE;
         }
-        for m in start..row_hi {
-            let mk = self.s_pat.r_top.as_slice()[m];
-            if mk == lw_pat_st.TOP_ANY { return m as% u32; }
-            if tk == lw_pat_st.TOP_VAL && mk == lw_pat_st.TOP_VAL
-                && self.s_pat.r_hi.as_slice()[m] == thi
-                && self.s_pat.r_lo.as_slice()[m] == tlo {
-                return m as% u32;
-            }
-        }
-        return NONE;
+        if tk == lw_pat_st.TOP_VAL { return self.s_pat.r_next.as_slice()[start - 1]; }
+        return if start < row_hi then self.s_pat.r_any.as_slice()[start] else NONE;
     }
 
     fn match_target(&mut self, mid: usize, row_idx: u32) -> u32 {
@@ -300,6 +334,8 @@ impl lw.Lower {
                     self.s_pat.r_top.push(lw_pat_st.TOP_ANY);
                     self.s_pat.r_hi.push(0);
                     self.s_pat.r_lo.push(0);
+                    self.s_pat.r_next.push(NONE);
+                    self.s_pat.r_any.push(NONE);
                 }
                 let rhi = self.s_pat.r_pat.len() as% u32;
                 let gb = if guard != NONE then self.create_block() else NONE;
@@ -436,6 +472,12 @@ impl lw.Lower {
                         d_op = self.op1(irt.IR_T_KW_CAST, dp_ty, pv);
                     }
                 }
+                let rows = next_rows(&self.s_pat.r_top.as_slice()[row_lo..row_hi], &self.s_pat.r_hi.as_slice()[row_lo..row_hi], &self.s_pat.r_lo.as_slice()[row_lo..row_hi]);
+                for r in 0..nr {
+                    let (nx, an) = (rows.next.as_slice()[r], rows.any.as_slice()[r]);
+                    self.s_pat.r_next.as_mut_slice()[row_lo + r] = if nx == NONE then NONE else nx + row_lo as% u32;
+                    self.s_pat.r_any.as_mut_slice()[row_lo + r] = if an == NONE then NONE else an + row_lo as% u32;
+                }
                 let mut def_row = row_hi - 1;
                 for r in row_lo..row_hi {
                     if self.s_pat.r_top.as_slice()[r] == lw_pat_st.TOP_ANY {
@@ -444,21 +486,8 @@ impl lw.Lower {
                     }
                 }
                 for r in row_lo..def_row {
-                    if self.s_pat.r_top.as_slice()[r] != lw_pat_st.TOP_VAL { continue; }
-                    let rhi_v = self.s_pat.r_hi.as_slice()[r];
-                    let rlo_v = self.s_pat.r_lo.as_slice()[r];
-                    let mut seen = false;
-                    for prev in row_lo..r {
-                        if self.s_pat.r_top.as_slice()[prev] == lw_pat_st.TOP_VAL
-                            && self.s_pat.r_hi.as_slice()[prev] == rhi_v
-                            && self.s_pat.r_lo.as_slice()[prev] == rlo_v {
-                            seen = true;
-                            break;
-                        }
-                    }
-                    if !seen {
-                        self.case_add(rhi_v, rlo_v, self.s_pat.r_blk.as_slice()[r]);
-                    }
+                    if !rows.first.as_slice()[r - row_lo] { continue; }
+                    self.case_add(self.s_pat.r_hi.as_slice()[r], self.s_pat.r_lo.as_slice()[r], self.s_pat.r_blk.as_slice()[r]);
                 }
                 self.switch(d_op, self.s_pat.r_blk.as_slice()[def_row]);
             } else {
@@ -566,17 +595,15 @@ impl lw.Lower {
             let gb = self.s_pat.a_gb.as_slice()[ai];
             let bb = self.s_pat.a_bb.as_slice()[ai];
             let guard = self.s_pat.a_guard.as_slice()[ai];
-            let (atk, athi, atlo) = self.arm_top_val(arlo, arhi);
-            let gfail_row = self.next_match_row(mid, arhi, atk, athi, atlo);
+            let (atk, _, _) = self.arm_top_val(arlo, arhi);
+            let gfail_row = self.next_match_row(mid, arhi, atk);
             let gfail = self.match_target(mid, gfail_row);
             self.s_pat.a_gfail.as_mut_slice()[ai] = gfail;
             self.s_pat.m_taken.as_mut_slice()[mid] = lw.NO;
             let mut ok = false;
             if arhi - arlo == 1 {
                 let rtk = self.s_pat.r_top.as_slice()[arlo];
-                let rhi = self.s_pat.r_hi.as_slice()[arlo];
-                let rlo = self.s_pat.r_lo.as_slice()[arlo];
-                let fail_row = self.next_match_row(mid, arlo + 1, rtk, rhi, rlo);
+                let fail_row = self.next_match_row(mid, arlo + 1, rtk);
                 let fail = self.match_target(mid, fail_row);
                 self.restore_match_snap(mid);
                 self.switch_to(self.s_pat.r_blk.as_slice()[arlo]);
@@ -634,9 +661,7 @@ impl lw.Lower {
                 b_sc.clear();
                 for k in arlo..arhi {
                     let ktk = self.s_pat.r_top.as_slice()[k];
-                    let khi = self.s_pat.r_hi.as_slice()[k];
-                    let klo = self.s_pat.r_lo.as_slice()[k];
-                    let fail_row = self.next_match_row(mid, k + 1, ktk, khi, klo);
+                    let fail_row = self.next_match_row(mid, k + 1, ktk);
                     let fail = self.match_target(mid, fail_row);
                     self.restore_match_snap(mid);
                     self.switch_to(self.s_pat.r_blk.as_slice()[k]);

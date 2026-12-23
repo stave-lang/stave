@@ -27,9 +27,14 @@ import abi;
 import analysis;
 import asm;
 import inst;
+import introps;
+import kinds;
 import lay;
+import optable;
+import be.facts;
 import be.layout;
 import be.link;
+import be.regalloc;
 import ir.arith;
 import ir.bytes;
 import ir.features;
@@ -236,6 +241,9 @@ impl Lib {
 // where the module has no such symbol.
 pub struct Ctx {
     pub layouts: layout.Layouts,
+    pub masks: layout.MaskTable,
+    pub intr: vec.Vec<introps.Entry>,
+    pub ops: vec.Vec<u8>,
     pub known: known.Table,
     // The class of every type for a fn without 256-bit vector registers, with them, and in the
     // AVX-512 mode. They differ in which types have a class and in how a fn holds a mask, not in
@@ -243,6 +251,9 @@ pub struct Ctx {
     pub cls16: vec.Vec<Option<abi.VCls>>,
     pub cls32: vec.Vec<Option<abi.VCls>>,
     pub cls64: vec.Vec<Option<abi.VCls>>,
+    pub kinds16: vec.Vec<u8>,
+    pub kinds32: vec.Vec<u8>,
+    pub kinds64: vec.Vec<u8>,
     // Per FuncId (`NONE`: no body), per string, per static.
     pub func_sym: vec.Vec<u32>,
     pub str_sym: vec.Vec<u32>,
@@ -302,15 +313,25 @@ impl Ctx {
     // The layouts and classes of `m`, with no symbol: the caller fills the symbol fields.
     pub fn new(m: &model.Module, release: bool, baseline: u64) -> Ctx {
         let l = layout.Layouts.compute(m);
+        let masks = layout.MaskTable.compute(&l, m, layout.MASK_STEPS_MAX);
         let c16 = abi.classify_all(m, &l, 16, false);
         let c32 = abi.classify_all(m, &l, 32, false);
         let c64 = abi.classify_all(m, &l, 64, true);
+        let k16 = kinds.table(m, &l, c16.as_slice());
+        let k32 = kinds.table(m, &l, c32.as_slice());
+        let k64 = kinds.table(m, &l, c64.as_slice());
         return Ctx.{
             layouts: l,
+            masks: masks,
+            intr: introps.table(m),
+            ops: optable.table(),
             known: known.Table.new(),
             cls16: c16,
             cls32: c32,
             cls64: c64,
+            kinds16: k16,
+            kinds32: k32,
+            kinds64: k64,
             func_sym: vec.Vec::<u32>.new(),
             str_sym: vec.Vec::<u32>.new(),
             static_sym: vec.Vec::<u32>.new(),
@@ -353,11 +374,21 @@ impl Ctx {
         return Feats.of(self.baseline | m.fn_feat.as_slice()[f as usize]);
     }
 
+    pub fn families(&self, op: u16) -> u8 {
+        return if (op as usize) < self.ops.len() then self.ops[op as usize] else 0;
+    }
+
     // The type classes of a fn with features `fx`.
     pub fn cls_of(&self, fx: Feats) -> &[Option<abi.VCls>] from self {
         if fx.v4 { return self.cls64.as_slice(); }
         if fx.avx { return self.cls32.as_slice(); }
         return self.cls16.as_slice();
+    }
+
+    pub fn kinds_of(&self, fx: Feats) -> &[u8] from self {
+        if fx.v4 { return self.kinds64.as_slice(); }
+        if fx.avx { return self.kinds32.as_slice(); }
+        return self.kinds16.as_slice();
     }
 }
 
@@ -380,6 +411,27 @@ pub enum R {
 }
 
 impl Copy for R {}
+
+pub const NOREG: u8 = 255;
+
+pub fn code_of(r: R) -> u8 {
+    return match r {
+        R.G(g) => g.num(),
+        R.X(x) => 16 + x.num(),
+        R.K(k) => 32 + (k & 7),
+    };
+}
+
+pub fn reg_at(c: u8) -> R {
+    if c < 16 { return R.G(asm.Gpr.of_low(c)); }
+    if c < 32 { return R.X(asm.Xmm.of_low(c)); }
+    return R.K(c & 7);
+}
+
+pub fn reg_of(c: u8) -> Option<R> {
+    if c == NOREG { return Option.None; }
+    return Option.Some(reg_at(c));
+}
 
 // A place a parallel move reads or writes: a register or a frame home (`rbp` offset).
 pub enum PLoc {
@@ -564,11 +616,7 @@ pub view struct Cg {
     pub fx: Feats,
     pub an: analysis.Analysis,
     pub a: asm.Asm,
-    // Scratch of the mask walks (`norm_masks`).
-    pub walk: layout.MaskWalk,
-    // Per value: the register it is in, whether its home holds it, the home's `rbp` offset once
-    // it has one, whether it is a `slot`.
-    pub vreg: vec.Vec<Option<R>>,
+    pub vreg: vec.Vec<u8>,
     pub in_home: vec.Vec<bool>,
     pub home_off: vec.Vec<i32>,
     pub has_home: vec.Vec<bool>,
@@ -588,14 +636,10 @@ pub view struct Cg {
     // Per value: its last use in the block being compiled, and the values that have one.
     pub last_use: vec.Vec<u32>,
     pub touched: vec.Vec<u32>,
-    // The register cache: per register `OCC_FREE`, `OCC_TEMP`, or the value it holds; the
-    // registers the instruction being compiled holds on to.
-    pub gocc: [u32; 16],
-    pub xocc: [u32; 16],
-    pub kocc: [u32; 8],
-    pub glock: u16,
-    pub xlock: u16,
-    pub klock: u8,
+    pub held: [u32; 40],
+    pub busy: u64,
+    pub temps: u64,
+    pub locks: u64,
     // Callee-saved registers the fn writes.
     pub used_callee: u16,
     // Frame bytes below `rbp` so far.
@@ -616,16 +660,11 @@ pub view struct Cg {
     // registers in use are known up front and saved at fixed slots, and the first `ret` carries
     // the epilogue.
     pub rel: bool,
-    // Release: the register a value owns from its definition to its last use; empty otherwise.
-    pub own: vec.Vec<Option<R>>,
+    pub own: vec.Vec<u8>,
     // Release: per value, read in a block emitted before its definition.
     pub early: vec.Vec<bool>,
-    // Registers owned by some value of the fn; the cache never allocates them.
-    pub gown: u16,
-    pub xown: u16,
-    pub kown: u8,
-    // General registers the cache does not allocate.
-    pub gskip: u16,
+    pub own_set: u64,
+    pub skip: u64,
     pub epilogue_bound: bool,
     // Release: per owned value, the first and last block (emission index) of its interval.
     pub first: vec.Vec<u32>,
@@ -641,9 +680,7 @@ pub view struct Cg {
     pub saved_in: vec.Vec<u32>,
     // Emission index of the block being compiled.
     pub cur_at: u32,
-    // The register the result of the instruction being compiled should end up in: the next
-    // temporary an op asks for lands there.
-    pub hint: Option<R>,
+    pub hint: u8,
     // The value `new_g` / `new_x` copies into the register being allocated (`NONE`: none), and
     // the registers (`regs.rbit`) the instruction being compiled copied a value out of.
     pub hint_src: u32,
@@ -718,23 +755,87 @@ pub fn size_of_bytes(nbytes: u8) -> asm.Size {
     return asm.Size.Q;
 }
 
+pub struct Scratch {
+    a: asm.Asm,
+    facts: facts.Facts,
+    labels: vec.Vec<asm.Label>,
+    traps: vec.Vec<Trap>,
+    vreg: vec.Vec<u8>,
+    in_home: vec.Vec<bool>,
+    home_off: vec.Vec<i32>,
+    has_home: vec.Vec<bool>,
+    is_slot: vec.Vec<bool>,
+    stable: vec.Vec<bool>,
+    in_place: vec.Vec<u32>,
+    last_use: vec.Vec<u32>,
+    touched: vec.Vec<u32>,
+    pub saved_in: vec.Vec<u32>,
+    pub folded: vec.Vec<u32>,
+    pub plan: regalloc.Work,
+}
+
+impl Scratch {
+    pub fn new() -> Scratch {
+        return Scratch.{
+            a: asm.Asm.new(),
+            facts: facts.Facts.new(),
+            labels: vec.Vec::<asm.Label>.new(),
+            traps: vec.Vec::<Trap>.new(),
+            vreg: vec.Vec::<u8>.new(),
+            in_home: vec.Vec::<bool>.new(),
+            home_off: vec.Vec::<i32>.new(),
+            has_home: vec.Vec::<bool>.new(),
+            is_slot: vec.Vec::<bool>.new(),
+            stable: vec.Vec::<bool>.new(),
+            in_place: vec.Vec::<u32>.new(),
+            last_use: vec.Vec::<u32>.new(),
+            touched: vec.Vec::<u32>.new(),
+            saved_in: vec.Vec::<u32>.new(),
+            folded: vec.Vec::<u32>.new(),
+            plan: regalloc.Work.new(),
+        };
+    }
+
+    pub fn keep(&mut self, g: &mut Cg) {
+        mem.swap(&mut self.a, &mut g.a);
+        mem.swap(&mut self.facts, &mut g.an.facts);
+        mem.swap(&mut self.labels, &mut g.labels);
+        mem.swap(&mut self.traps, &mut g.traps);
+        mem.swap(&mut self.vreg, &mut g.vreg);
+        mem.swap(&mut self.in_home, &mut g.in_home);
+        mem.swap(&mut self.home_off, &mut g.home_off);
+        mem.swap(&mut self.has_home, &mut g.has_home);
+        mem.swap(&mut self.is_slot, &mut g.is_slot);
+        mem.swap(&mut self.stable, &mut g.stable);
+        mem.swap(&mut self.in_place, &mut g.in_place);
+        mem.swap(&mut self.last_use, &mut g.last_use);
+        mem.swap(&mut self.touched, &mut g.touched);
+        mem.swap(&mut self.saved_in, &mut g.saved_in);
+        mem.swap(&mut self.folded, &mut g.folded);
+    }
+}
+
 impl Cg {
     // The state at the start of fn `f` of `m`, which has a body, for debug code generation:
     // no value has a register or a home, every register is free, the frame is empty.
     pub fn new(m: &model.Module, cx: &Ctx, f: u32) -> Cg from m + cx {
+        return Cg.start(m, cx, f, &mut Scratch.new());
+    }
+
+    pub fn start(m: &model.Module, cx: &Ctx, f: u32, s: &mut Scratch) -> Cg from m + cx {
         let fi = f as usize;
         let nv = m.fn_val_n.as_slice()[fi] as usize;
         let nb = m.fn_blk_n.as_slice()[fi] as usize;
-        let mut a = asm.Asm.with_capacity(64, nb * 2 + 8);
+        let mut a = mem.replace(&mut s.a, asm.Asm.new());
+        a.clear();
         let epilogue = a.new_label();
-        let mut labels = vec.Vec::<asm.Label>.with_capacity(nb);
+        let mut labels = mem.replace(&mut s.labels, vec.Vec::<asm.Label>.new());
+        labels.clear();
         for b in 0..nb {
             labels.push(a.new_label());
         }
-        let mut vreg = vec.Vec::<Option<R>>.with_capacity(nv);
-        for v in 0..nv {
-            vreg.push(Option.None);
-        }
+        let mut traps = mem.replace(&mut s.traps, vec.Vec::<Trap>.new());
+        traps.clear();
         return Cg.{
             m: m,
             cx: cx,
@@ -743,31 +844,28 @@ impl Cg {
             val_lo: m.fn_val_lo.as_slice()[fi],
             const_lo: m.fn_const_lo.as_slice()[fi],
             fx: cx.feats(m, f),
-            an: analysis.analyze(m, f),
+            an: analysis.analyze(m, f, &mut s.facts),
             a: a,
-            walk: layout.MaskWalk.new(),
-            vreg: vreg,
-            in_home: col.filled(nv, false),
-            home_off: col.filled(nv, 0i32),
-            has_home: col.filled(nv, false),
-            is_slot: col.filled(nv, false),
-            stable: col.filled(nv, true),
-            in_place: col.filled(nv, NONE),
+            vreg: col.taken(&mut s.vreg, nv, NOREG),
+            in_home: col.taken(&mut s.in_home, nv, false),
+            home_off: col.taken(&mut s.home_off, nv, 0i32),
+            has_home: col.taken(&mut s.has_home, nv, false),
+            is_slot: col.taken(&mut s.is_slot, nv, false),
+            stable: col.taken(&mut s.stable, nv, true),
+            in_place: col.taken(&mut s.in_place, nv, NONE),
             in_make: vec.Vec::<u32>.new(),
             skip_store: NONE,
             sret_made: NONE,
-            last_use: col.filled(nv, NONE),
-            touched: vec.Vec::<u32>.new(),
-            gocc: [OCC_FREE; 16],
-            xocc: [OCC_FREE; 16],
-            kocc: [OCC_FREE; 8],
-            glock: 0,
-            xlock: 0,
-            klock: 0,
+            last_use: col.taken(&mut s.last_use, nv, NONE),
+            touched: col.taken(&mut s.touched, 0, NONE),
+            held: [OCC_FREE; 40],
+            busy: 0,
+            temps: 0,
+            locks: 0,
             used_callee: 0,
             frame: 0,
             labels: labels,
-            traps: vec.Vec::<Trap>.new(),
+            traps: traps,
             trap_at: umap.Map.new(),
             epilogue: epilogue,
             sret_home: Option.None,
@@ -777,12 +875,10 @@ impl Cg {
             line_site: NONE,
             ret_abi: abi.RetLoc.None,
             rel: false,
-            own: vec.Vec::<Option<R>>.new(),
+            own: vec.Vec::<u8>.new(),
             early: vec.Vec::<bool>.new(),
-            gown: 0,
-            xown: 0,
-            kown: 0,
-            gskip: 0,
+            own_set: 0,
+            skip: 0,
             epilogue_bound: false,
             first: vec.Vec::<u32>.new(),
             last: vec.Vec::<u32>.new(),
@@ -790,7 +886,7 @@ impl Cg {
             saves_v: vec.Vec::<u32>.new(),
             saved_in: vec.Vec::<u32>.new(),
             cur_at: 0,
-            hint: Option.None,
+            hint: NOREG,
             hint_src: NONE,
             rd: 0,
             uses: vec.Vec::<u8>.new(),
@@ -833,6 +929,11 @@ impl Cg {
 
     pub fn args(&self, i: u32) -> Args {
         return Args.{ lo: self.m.ins_opnd_lo.as_slice()[i as usize], n: self.m.ins_opnd_n.as_slice()[i as usize] };
+    }
+
+    // Operand row k of the module's operand columns.
+    pub fn opnd(&self, k: u32) -> Opnd {
+        return Opnd.{ kind: self.m.opnd_kind.as_slice()[k as usize], id: self.m.opnd_id.as_slice()[k as usize] };
     }
 
     // Operand k of the run.

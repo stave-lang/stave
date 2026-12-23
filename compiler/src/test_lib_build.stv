@@ -11,7 +11,6 @@ import std.debug;
 import std.io;
 import std.mem;
 import std.string;
-import std.vec;
 
 const RT_CPU: &str = "static mut WORD: u64 = 0;\npub fn ready() -> bool { return unsafe(\"one word\") WORD != 0; }\n";
 const RT_LIB: &str = "import runtime.cpu;\nextern \"stave-intrinsic\" {\n    fn lib_region() -> usize;\n}\npub fn acquire() -> usize { return unsafe(\"constant\") lib_region(); }\npub fn enter(base: usize) { let _ = cpu.ready(); }\npub fn release(base: usize) {}\npub fn refused() {}\npub fn set_hooks(h: *const u8) -> u32 { return 0; }\npub fn panic_count() -> u64 { return 0; }\npub fn last_panic_copy(buf: *mut u8, cap: usize) -> usize { return 0; }\npub fn last_panic_ptr() -> *const u8 { return 0usize as *const u8; }\npub fn last_panic_len() -> u32 { return 0; }\n";
@@ -257,6 +256,19 @@ fn built_with(dep: &str) -> build_cmd.BuildOut {
     let set = source.read_all(&fl);
     test_kit.remove_tree(dir.as_str());
     return build_cmd.execute_set(&cli, &fl, &set, &target);
+}
+
+test fn a_library_is_checked_whole_from_the_start() {
+    let dir = test_kit.scratch_dir("lib-whole");
+    put(dir.as_str(), "name = \"mylib\"\nkind = \"lib\"\n", ADD);
+    let cli = lib_cli("");
+    let plain = loops_cmd.target_of("x86_64-linux").unwrap();
+    let asked = build_cmd.lib_target(&cli, &plain);
+    let lib = files.discover(dir.as_str(), test_kit.repo("std").as_str(), test_kit.repo("runtime").as_str(), &asked);
+    let exe = files.discover(dir.as_str(), test_kit.repo("std").as_str(), test_kit.repo("runtime").as_str(), &plain);
+    test_kit.remove_tree(dir.as_str());
+    debug.assert(plain.link == files.LINK_EXE && lib.link & files.LINK_LIB != 0 && !build_cmd.narrow(&cli, &lib, &plain), "the target the driver passes on says nothing of it");
+    debug.assert(build_cmd.narrow(&cli, &exe, &plain), "a program starts with what it can reach");
 }
 
 test fn an_export_of_a_dependency_is_an_export() {

@@ -361,7 +361,7 @@ impl tc_rows.Typeck {
     // `T_BUILTIN` fact (for a call without arguments, the last fact of the pass).
     pub fn gate_builtin(&mut self, tab: &types.Table, tree: &ast.Ast, callee: u32, c: u32, args: u32, paren: u32, v: u32) {
         let n = self.fx.rows();
-        let x = if args != NONE then self.fx.call.as_slice()[args as usize] else if n > self.fx_lo then (n - 1) as% u32 else NONE;
+        let x = if args != NONE then self.fx.call.as_slice()[args as usize - self.org] else if n > self.fx_lo then (n - 1) as% u32 else NONE;
         if x == NONE { return; }
         let xi = x as usize;
         if self.fx.kind.as_slice()[xi] != tc_facts.T_BUILTIN || self.fx.decl.as_slice()[xi] != callee || self.fx.pass.as_slice()[xi] != self.pass { return; }

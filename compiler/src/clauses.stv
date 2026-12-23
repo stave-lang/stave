@@ -73,16 +73,12 @@ const OK: u8 = 0;
 const BAD: u8 = 1;
 const OPEN: u8 = 2;
 
-// A pass over the bodies: the lang traits, whether it reports (else it only asks the trait
-// questions it will read), whether a question was not decided yet, and whether a clause has no
-// answer.
 struct Pass {
     copy_tr: u32,
     frozen: u32,
-    report: bool,
-    waited: bool,
-    gap: bool,
 }
+
+impl Copy for Pass {}
 
 // The body a clause is checked in: its decl, rows, item rows from base, item, environment, and
 // scope (for type names).
@@ -109,61 +105,51 @@ impl First {
     }
 }
 
-// E0211 over every checked fn body with a clause. The Copy and `Frozen` questions are asked in a
-// first round and decided in one solve, then read. Whether a clause has no answer.
 pub fn check(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast) -> bool {
-    let mut ps = Pass.{ copy_tr: tc.tq.tr.lang.copy_tr, frozen: tc.tq.tr.lang.frozen, report: false, waited: false, gap: false };
-    for round in 0usize..2 {
-        ps.report = round == 1;
-        if ps.report && ps.waited { tc.tq.solve(sg); }
-        let mut err = vec.Vec::<u32>.new();
-        let mut unk = vec.Vec::<u32>.new();
-        for dd in 0..ds.decls() {
-            let k = ds.kind.as_slice()[dd];
-            if k != decls.DK_FN && k != decls.DK_METHOD { continue; }
-            let b = unsafety.body_of(tc, ds, tree, dd as% u32);
-            if b.d == NONE { continue; }
-            let mut cls = vec.Vec::<u32>.new();
-            let ks = tree.kids.row(b.g);
-            for j in 0..ks.len() {
-                let c = b.base + ks[j] as usize;
-                let ck = consteval.kind(tree, c);
-                if ck == K_REQUIRES || ck == K_ENSURES { cls.push(c as% u32); }
-            }
-            if cls.len() == 0 { continue; }
-            let sc = sigs.scope_of(&sg.cx, ds, b.d, NONE);
-            let env = tc.tq.tr.env_of(sg, sc.par_lo, sc.par_hi, sc.own_lo, sc.own_hi);
-            let cx = Cx.{ b: b, it: ds.item.as_slice()[dd], env: env, scw: [sc.par_lo, sc.par_hi, sc.own_lo, sc.own_hi] };
-            let mut hit = false;
-            let mut open = false;
-            let par = ds.parent.as_slice()[dd];
-            if k == decls.DK_METHOD && par != NONE && ds.kind.as_slice()[par as usize] == decls.DK_IMPL && ds.flags.as_slice()[par as usize] & decls.F_TRAIT_IMPL != 0 {
-                if ps.report {
-                    let (f, s, z) = modules.tok_span(lx, set, t, tree.tok.as_slice()[cls.as_slice()[0] as usize]);
-                    d.begin(211, "trait-impl");
-                    d.end(f, s, z);
-                }
-                hit = true;
-            }
-            for j in 0..cls.len() {
-                let a = clause(d, tc, sg, ds, nm, lx, set, t, cut, tree, &mut ps, cx, cls.as_slice()[j] as usize);
-                if a == BAD { hit = true; }
-                if a == OPEN { open = true; }
-            }
-            if hit { err.push(b.d); }
-            if open { unk.push(b.d); }
+    let ps = Pass.{ copy_tr: tc.tq.tr.lang.copy_tr, frozen: tc.tq.tr.lang.frozen };
+    let mut err = vec.Vec::<u32>.new();
+    let mut unk = vec.Vec::<u32>.new();
+    for dd in 0..ds.decls() {
+        let k = ds.kind.as_slice()[dd];
+        if k != decls.DK_FN && k != decls.DK_METHOD { continue; }
+        let b = unsafety.body_of(tc, ds, tree, dd as% u32);
+        if b.d == NONE { continue; }
+        let ks = tree.kids.row(b.g);
+        let mut j = next_clause(tree, b, 0);
+        if j == ks.len() { continue; }
+        let sc = sigs.scope_of(&sg.cx, ds, b.d, NONE);
+        let env = tc.tq.tr.env_of(sg, sc.par_lo, sc.par_hi, sc.own_lo, sc.own_hi);
+        let cx = Cx.{ b: b, it: ds.item.as_slice()[dd], env: env, scw: [sc.par_lo, sc.par_hi, sc.own_lo, sc.own_hi] };
+        let par = ds.parent.as_slice()[dd];
+        if k == decls.DK_METHOD && par != NONE && ds.kind.as_slice()[par as usize] == decls.DK_IMPL && ds.flags.as_slice()[par as usize] & decls.F_TRAIT_IMPL != 0 {
+            let (f, s, z) = modules.tok_span(lx, set, t, tree.tok.as_slice()[b.base + ks[j] as usize]);
+            d.begin(211, "trait-impl");
+            d.end(f, s, z);
+            err.push(b.d);
         }
-        if ps.report {
-            unsafety.mark(tc, err.as_slice(), tc_facts.B_ERROR);
-            unsafety.mark(tc, unk.as_slice(), tc_facts.B_ERROR_UNK);
-            if unk.len() > 0 { ps.gap = true; }
+        while j < ks.len() {
+            let a = clause(d, tc, sg, ds, nm, lx, set, t, cut, tree, ps, cx, b.base + ks[j] as usize);
+            if a == BAD { err.push(b.d); }
+            if a == OPEN { unk.push(b.d); }
+            j = next_clause(tree, b, j + 1);
         }
     }
-    return ps.gap;
+    unsafety.mark(tc, err.as_slice(), tc_facts.B_ERROR);
+    unsafety.mark(tc, unk.as_slice(), tc_facts.B_ERROR_UNK);
+    return unk.len() > 0;
+}
+
+fn next_clause(tree: &ast.Ast, b: unsafety.Body, j0: usize) -> usize {
+    let ks = tree.kids.row(b.g);
+    for j in j0..ks.len() {
+        let k = consteval.kind(tree, b.base + ks[j] as usize);
+        if k == K_REQUIRES || k == K_ENSURES { return j; }
+    }
+    return ks.len();
 }
 
 // The rules of clause row cl: `BAD` when it reports, `OPEN` when it has no answer.
-fn clause(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, ps: &mut Pass, cx: Cx, cl: usize) -> u8 {
+fn clause(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, ps: Pass, cx: Cx, cl: usize) -> u8 {
     let open_tok = tree.tok.as_slice()[cl] + 1;
     let close = consteval.close_of(cut, open_tok);
     if consteval.tk(t, open_tok) != terminals.T_L_PAREN || close <= open_tok + 1 { return OPEN; }
@@ -174,17 +160,10 @@ fn clause(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &
     steps(tc, sg, ds, t, ps, cx, lo, hi, &mut fs);
     consumed(tc, sg, tree, t, ps, cx, cl, &mut fs);
     let (mut_read, mut_param) = if is_ens then param_reads(tc, sg, ds, tree, t, cut, ps, cx, cl, &mut fs) else (NONE, NONE);
-    if !ps.report {
-        // every question a report may read is asked in this round
-        let _ = frozen(d, tc, sg, ds, nm, lx, set, t, tree, ps, cx, cl, lo, hi);
-        return OK;
-    }
     if fs.bad != NONE && (fs.open == NONE || fs.bad < fs.open) {
-        if ps.report {
-            let (f, s, z) = modules.tok_span(lx, set, t, fs.bad);
-            d.begin(211, "");
-            d.end(f, s, z);
-        }
+        let (f, s, z) = modules.tok_span(lx, set, t, fs.bad);
+        d.begin(211, "");
+        d.end(f, s, z);
         return BAD;
     }
     if fs.open != NONE { return OPEN; }
@@ -193,16 +172,14 @@ fn clause(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &
         let m = mut_ref_in(&mut sg.cx.tab, &tc.tq.sh, ret);
         if m == OPEN { return OPEN; }
         if m == BAD {
-            if ps.report {
-                let (f, s, z) = modules.tok_span(lx, set, t, mut_read);
-                // a `self` param's span is its first token, as stage0's span of a node without
-                // children
-                let (pf, pst, pz) = if consteval.kind(tree, mut_param as usize) == K_SELF_PARAM then modules.tok_span(lx, set, t, tree.tok.as_slice()[mut_param as usize]) else diag_tc.node_span(tree, lx, set, t, mut_param);
-                d.begin(211, "mut-result");
-                d.arg("name", tok_text(lx, set, t, mut_read));
-                d.role("param", pf, pst, pz);
-                d.end(f, s, z);
-            }
+            let (f, s, z) = modules.tok_span(lx, set, t, mut_read);
+            // a `self` param's span is its first token, as stage0's span of a node without
+            // children
+            let (pf, pst, pz) = if consteval.kind(tree, mut_param as usize) == K_SELF_PARAM then modules.tok_span(lx, set, t, tree.tok.as_slice()[mut_param as usize]) else diag_tc.node_span(tree, lx, set, t, mut_param);
+            d.begin(211, "mut-result");
+            d.arg("name", tok_text(lx, set, t, mut_read));
+            d.role("param", pf, pst, pz);
+            d.end(f, s, z);
             return BAD;
         }
     }
@@ -225,7 +202,7 @@ fn rows_in(tc: &tc_rows.Typeck, lo: u32, hi: u32) -> (usize, usize) {
 
 // The steps a clause takes: a `static`, an intrinsic, the calls and their callees' params, the
 // built-in methods' receivers.
-fn steps(tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, ps: &mut Pass, cx: Cx, lo: u32, hi: u32, fs: &mut First) {
+fn steps(tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, ps: Pass, cx: Cx, lo: u32, hi: u32, fs: &mut First) {
     let (rlo, rhi) = rows_in(tc, lo, hi);
     for x in rlo..rhi {
         if tc.fx.d.as_slice()[x] != cx.b.d { continue; }
@@ -262,7 +239,7 @@ fn steps(tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, t: &lex.
 
 // Whether callee c of target row x is safe and every param of it (with the row's bindings, `Self`
 // the type self_ty) takes a shared reference or a Copy value.
-fn call_ok(tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, ps: &mut Pass, cx: Cx, x: usize, c: u32, self_ty: u32) -> u8 {
+fn call_ok(tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, ps: Pass, cx: Cx, x: usize, c: u32, self_ty: u32) -> u8 {
     if sg.sflags.as_slice()[c as usize] & sigs.SF_UNSAFE != 0 { return BAD; }
     let mut pts = vec.Vec::<u32>.new();
     pts.extend_from_slice(sg.params.row(c as usize));
@@ -318,7 +295,7 @@ fn bindings(tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, x: usize, c: 
 
 // Whether a value of type v may be passed or read in a clause of body cx: a shared reference (with
 // mut_ref, any reference), `never`, or a Copy type; the error type passes.
-fn value_ok(tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ps: &mut Pass, cx: Cx, v: u32, mut_ref: bool) -> u8 {
+fn value_ok(tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ps: Pass, cx: Cx, v: u32, mut_ref: bool) -> u8 {
     if v == NONE || v == UNK || tc_rows.is_lit(v) { return OPEN; }
     let tab = &sg.cx.tab;
     if v == ERR || consteval.has_error(tab, v) { return OK; }
@@ -331,18 +308,14 @@ fn value_ok(tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ps: &mut Pass, cx: Cx, v: u
 }
 
 // Trait question tr of type v in body cx's environment.
-fn answer(tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ps: &mut Pass, cx: Cx, v: u32, tr: u32) -> u8 {
-    let a = tc.tq.holds(sg, cx.env, v, tr);
-    if a == tc_traits.A_YES { return OK; }
-    if a == tc_traits.A_NO { return BAD; }
-    ps.waited = true;
-    return OPEN;
+fn answer(tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ps: Pass, cx: Cx, v: u32, tr: u32) -> u8 {
+    return if tc.tq.holds_now(sg, cx.env, v, tr) == tc_traits.A_YES then OK else BAD;
 }
 
 // The values consumed by value other than by a call: a `match` scrutinee, an `if` / `match`
 // value, the elements of a struct literal, a tuple, a parenthesized expression, an array, and a
 // variant's payload.
-fn consumed(tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, tree: &ast.Ast, t: &lex.Tokens, ps: &mut Pass, cx: Cx, cl: usize, fs: &mut First) {
+fn consumed(tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, tree: &ast.Ast, t: &lex.Tokens, ps: Pass, cx: Cx, cl: usize, fs: &mut First) {
     let base = cx.b.base;
     let mut es = vec.Vec::<u32>.new();
     for m in cl - tree.size.as_slice()[cl] as usize..cl {
@@ -387,12 +360,13 @@ fn expr_kids(tree: &ast.Ast, base: usize, m: usize, out: &mut vec.Vec<u32>) {
 // The reads of params in an `ensures` clause: each of a type neither a reference nor Copy is a
 // violation; the first read outside `old(..)` of a param the return's origins name, and that
 // param's node (NONE, NONE: none).
-fn param_reads(tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, t: &lex.Tokens, cut: &items.Items, ps: &mut Pass, cx: Cx, cl: usize, fs: &mut First) -> (u32, u32) {
+fn param_reads(tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, t: &lex.Tokens, cut: &items.Items, ps: Pass, cx: Cx, cl: usize, fs: &mut First) -> (u32, u32) {
     let base = cx.b.base;
     let pnodes = params_of(tree, base, cx.b.g);
     let mut pts = vec.Vec::<u32>.new();
     pts.extend_from_slice(sg.params.row(cx.b.d as usize));
-    let origins = sg.rfrom.row(cx.b.d as usize);
+    let mut origins = vec.Vec::<u64>.new();
+    origins.extend_from_slice(sg.rfrom.row(cx.b.d as usize));
     // the token ranges of the body's `old(..)` arguments
     let mut olds = vec.Vec::<u32>.new();
     let (rlo, rhi) = rows_in(tc, cx.b.a, cx.b.z);
@@ -428,7 +402,7 @@ fn param_reads(tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, tree: 
         }
         let mut origin = false;
         for j in 0..origins.len() {
-            if origins[j] & 0xffff_ffffu64 == i as u64 { origin = true; }
+            if origins.as_slice()[j] & 0xffff_ffffu64 == i as u64 { origin = true; }
         }
         if origin && !in_old && (read == NONE || a < read) {
             read = a;
@@ -534,7 +508,7 @@ fn before(a: Touched, b: Touched) -> bool {
 }
 
 // E0211 cases `frozen` / `frozen-self` of clause row cl (tokens lo..=hi).
-fn frozen(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, ps: &mut Pass, cx: Cx, cl: usize, lo: u32, hi: u32) -> u8 {
+fn frozen(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, ps: Pass, cx: Cx, cl: usize, lo: u32, hi: u32) -> u8 {
     if ps.frozen == NONE { return OPEN; }
     let mut tv = vec.Vec::<Touched>.new();
     for e in cl - tree.size.as_slice()[cl] as usize..cl {
@@ -575,13 +549,6 @@ fn frozen(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &
         ord.as_mut_slice()[at] = i as% u32;
     }
     let fz = ps.frozen;
-    if !ps.report {
-        for i in 0..n {
-            let v = tv.as_slice()[i].ty;
-            if v != NONE && v != UNK && v != ERR && !tc_rows.is_lit(v) && !consteval.has_error(&sg.cx.tab, v) { let _ = answer(tc, sg, ps, cx, v, fz); }
-        }
-        return OK;
-    }
     for q in 0..n {
         let i = ord.as_slice()[q] as usize;
         let v = tv.as_slice()[i].ty;

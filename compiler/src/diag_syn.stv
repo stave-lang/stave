@@ -362,14 +362,25 @@ fn unbalanced(d: &mut diag.Diags, lx: &lex.Lexer, toks: &lex.Tokens, cut: &items
 
 // E0005 for the balanced file `f` deeper than the limit: its first opener over it.
 fn too_deep(d: &mut diag.Diags, toks: &lex.Tokens, cut: &items.Items, f: u32, lo: usize, hi: usize) {
-    let depth = cut.depth.as_slice();
+    let mate = cut.mate.as_slice();
+    let mut depth: usize = 0;
     for i in lo..hi {
-        if depth[i] > items.MAX_DEPTH {
+        if mate[i] == items.NONE { continue; }
+        if (mate[i] as usize) < i {
+            depth = depth - 1;
+            continue;
+        }
+        depth = depth + 1;
+        if depth > items.MAX_DEPTH {
             d.begin(5, "");
             d.end(f, toks.start.as_slice()[i], if toks.kind.as_slice()[i] == terminals.T_DOT_L_BRACE then 2 else 1);
             return;
         }
     }
+}
+
+fn reported(status: u8) -> bool {
+    return status != ast.ITEM_OK && status != ast.DROP_ERROR_TOKEN && status != ast.DROP_EMPTY;
 }
 
 // The diagnostics of the item cut and of the parse of every file of `set`.
@@ -385,8 +396,7 @@ pub fn syntactic(d: &mut diag.Diags, lx: &lex.Lexer, set: &source.SourceSet, tok
     }
     let mut any = false;
     for r in 0..tree.items() {
-        let s = tree.status.as_slice()[r];
-        if s == ast.DROP_PRE_ITEM || s == ast.DROP_LATE_IMPORT || s == ast.DROP_SYNTAX || s == ast.DROP_EMPTY_OBLIGATION || s == ast.DROP_RET_FN_CLAUSE || s == ast.DROP_OPEN_RANGE { any = true; }
+        if reported(tree.status.as_slice()[r]) { any = true; }
     }
     if !any { return; }
     let tb = tabs();
@@ -394,7 +404,7 @@ pub fn syntactic(d: &mut diag.Diags, lx: &lex.Lexer, set: &source.SourceSet, tok
     let starts = toks.start.as_slice();
     for r in 0..tree.items() {
         let status = tree.status.as_slice()[r];
-        if status != ast.DROP_PRE_ITEM && status != ast.DROP_LATE_IMPORT && status != ast.DROP_SYNTAX && status != ast.DROP_EMPTY_OBLIGATION && status != ast.DROP_RET_FN_CLAUSE && status != ast.DROP_OPEN_RANGE { continue; }
+        if !reported(status) { continue; }
         let f = cut.file.as_slice()[r] as usize;
         let base = ft[f] as usize;
         let end = ft[f + 1] as usize;

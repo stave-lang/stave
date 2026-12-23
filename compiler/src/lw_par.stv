@@ -1,0 +1,546 @@
+import inst;
+import lw;
+import lw_asm;
+import lw_fn;
+import lw_job_st;
+import tc_traits;
+import ir.model;
+import ir.types;
+import std.atomic;
+import std.mem;
+import std.thread;
+import std.vec;
+
+const NONE: u32 = lw.NONE;
+
+const CHUNK: usize = 4;
+
+struct Mark {
+    ty: u32,
+    wide: u32,
+    kind: u32,
+    fns: u32,
+    blk: u32,
+    val: u32,
+    ins: u32,
+    opnd: u32,
+    tgt: u32,
+    konst: u32,
+}
+
+impl Copy for Mark {}
+
+fn mark_of(lo: &lw.Lower, m: &model.Module) -> Mark {
+    return Mark.{
+        ty: lo.tab.len() as% u32,
+        wide: m.wide.hi.len() as% u32,
+        kind: lo.bk.rows() as% u32,
+        fns: m.fns() as% u32,
+        blk: m.blk_tkind.len() as% u32,
+        val: m.val_ty.len() as% u32,
+        ins: m.ins_op.len() as% u32,
+        opnd: m.opnd_kind.len() as% u32,
+        tgt: m.tgt_blk.len() as% u32,
+        konst: m.const_kind.len() as% u32,
+    };
+}
+
+struct Worker {
+    lo: Option<lw.Lower>,
+    m: model.Module,
+    l2g: vec.Vec<u32>,
+    g2l: vec.Vec<u32>,
+    w2g: vec.Vec<u32>,
+    job: vec.Vec<u32>,
+    own: vec.Vec<u32>,
+    body: vec.Vec<bool>,
+    marks: vec.Vec<Mark>,
+    stk: vec.Vec<u32>,
+    kids: vec.Vec<u32>,
+}
+
+fn worker() -> Worker {
+    return Worker.{
+        lo: Option.None,
+        m: model.Module.new(),
+        l2g: vec.Vec::<u32>.new(),
+        g2l: vec.Vec::<u32>.new(),
+        w2g: vec.Vec::<u32>.new(),
+        job: vec.Vec::<u32>.new(),
+        own: vec.Vec::<u32>.new(),
+        body: vec.Vec::<bool>.new(),
+        marks: vec.Vec::<Mark>.new(),
+        stk: vec.Vec::<u32>.new(),
+        kids: vec.Vec::<u32>.new(),
+    };
+}
+
+fn lowering(x: &lw.In, main: &lw.Lower) -> lw.Lower {
+    let mut lo = lw.new(tc_traits.new(x.sg, x.ds, x.fl, x.md, x.nm), main.bk.cloned(), x.ds, main.tab.len());
+    lo.tab = main.tab.cloned();
+    lo.any_requires = main.any_requires;
+    lo.link_dyn = main.link_dyn;
+    lo.kernel_only = main.kernel_only;
+    lo.st_decl = vec.Vec.from_slice(main.st_decl.as_slice());
+    lo.st_of = vec.Vec.from_slice(main.st_of.as_slice());
+    lo.s_mono.release = main.s_mono.release;
+    lo.s_mono.tests = main.s_mono.tests;
+    lo.s_mono.entries_only = main.s_mono.entries_only;
+    lo.s_core.ev_shared = true;
+    return lo;
+}
+
+impl Worker {
+    fn begin(&mut self, x: &lw.In, main: &lw.Lower) {
+        if self.lo.is_none() {
+            self.lo = Option.Some(lowering(x, main));
+            for t in 0..main.tab.len() {
+                self.l2g.push(t as% u32);
+                self.g2l.push(t as% u32);
+            }
+        }
+        while self.g2l.len() < main.tab.len() {
+            self.g2l.push(NONE);
+        }
+        self.job.clear();
+        self.own.clear();
+        self.body.clear();
+        self.marks.clear();
+        match &mut self.lo {
+            Option.Some(lo) => {
+                lo.keys = inst.Keys.new(x.ds.decls());
+                lo.jobs = lw_job_st.new();
+                self.marks.push(mark_of(lo, &self.m));
+            }
+            Option.None => {}
+        }
+    }
+
+    fn lower(&mut self, x: &lw.In, main: &lw.Lower, j: usize) {
+        let Worker.{ lo: lo_opt, m, l2g, g2l, w2g: _, job, own, body, marks, stk, kids } = self;
+        match lo_opt {
+            Option.Some(lo) => {
+                job.push(j as% u32);
+                let mut done = NONE;
+                if !main_only(x, main, j) {
+                    let mut q = NONE;
+                    if main.jobs.kind.as_slice()[j] == lw_job_st.J_GLUE {
+                        let t = local_type(&mut lo.tab, &main.tab, main.jobs.ty.as_slice()[j], l2g, g2l, stk, kids);
+                        q = lo.glue_job(t, NONE);
+                    } else {
+                        let mut args = vec.Vec.from_slice(main.keys.args_of(j as% u32));
+                        let mut k: usize = 0;
+                        while k + 2 < args.len() {
+                            if args.as_slice()[k] == types.GA_TYPE {
+                                let t = local_type(&mut lo.tab, &main.tab, args.as_slice()[k + 1], l2g, g2l, stk, kids);
+                                args.as_mut_slice()[k + 1] = t;
+                            }
+                            k = k + 3;
+                        }
+                        q = lo.inst_job(main.jobs.decl.as_slice()[j], args.as_slice(), NONE);
+                    }
+                    lo.jobs.know_features(q as usize, main.jobs.feat.as_slice()[j]);
+                    let ok = lo.lower_job(x, m, q as usize);
+                    if ok && lo.state == lw.S_OK && lo.run_why == 0 && lo.gpu_kernels.len() == 0 { done = q; }
+                    lo.run_why = 0;
+                    lo.gpu_kernels.clear();
+                }
+                own.push(done);
+                body.push(lo.has_body);
+                marks.push(mark_of(lo, m));
+            }
+            Option.None => {}
+        }
+    }
+}
+
+fn main_only(x: &lw.In, main: &lw.Lower, j: usize) -> bool {
+    if main.jobs.feat_st.as_slice()[j] != lw_job_st.FE_KNOWN || main.jobs.feat_ref.as_slice()[j] != 0 { return true; }
+    let d = main.jobs.decl.as_slice()[j];
+    if d == NONE { return false; }
+    if main.jobs.parent.as_slice()[j] != NONE && lw.inst_in(x, &main.bk).is_link_fn(d) { return true; }
+    return main.keys.args_of(j as% u32).len() > 0 && main.same_decl_depth(j as% u32, d) > 64;
+}
+
+fn local_type(tab: &mut types.Table, all: &types.Table, t: u32, l2g: &mut vec.Vec<u32>, g2l: &mut vec.Vec<u32>, stk: &mut vec.Vec<u32>, kids: &mut vec.Vec<u32>) -> u32 {
+    if (t as usize) >= g2l.len() { return t; }
+    stk.clear();
+    stk.push(t);
+    while stk.len() > 0 {
+        let u = stk.as_slice()[stk.len() - 1];
+        if g2l.as_slice()[u as usize] != NONE {
+            stk.truncate(stk.len() - 1);
+            continue;
+        }
+        let n = stk.len();
+        all.kids(u, kids);
+        for k in 0..kids.len() {
+            let c = kids.as_slice()[k];
+            if (c as usize) < g2l.len() && g2l.as_slice()[c as usize] == NONE { stk.push(c); }
+        }
+        if stk.len() > n { continue; }
+        let l = tab.adopt(all, u, g2l.as_slice());
+        g2l.as_mut_slice()[u as usize] = l;
+        while l2g.len() < tab.len() {
+            l2g.push(NONE);
+        }
+        l2g.as_mut_slice()[l as usize] = u;
+        stk.truncate(n - 1);
+    }
+    return g2l.as_slice()[t as usize];
+}
+
+struct Seg {
+    who: u32,
+    a: Mark,
+    b: Mark,
+}
+
+impl Copy for Seg {}
+
+pub struct Pool {
+    ws: vec.Vec<Worker>,
+    side: model.Module,
+    side_w: vec.Vec<u32>,
+    segs: vec.Vec<Seg>,
+    fns: u32,
+    none: vec.Vec<u32>,
+}
+
+pub fn pool() -> Pool {
+    return Pool.{ ws: vec.Vec::<Worker>.new(), side: model.Module.new(), side_w: vec.Vec::<u32>.new(), segs: vec.Vec::<Seg>.new(), fns: 0, none: vec.Vec::<u32>.new() };
+}
+
+impl Pool {
+    pub fn started(&self) -> bool {
+        return self.ws.len() > 0;
+    }
+
+    pub fn round(&mut self, x: &lw.In, main: &mut lw.Lower, m: &mut model.Module, lo: usize, hi: usize, workers: usize) -> bool {
+        if !self.started() { self.fns = m.fns() as% u32; }
+        while self.ws.len() < workers {
+            self.ws.push(worker());
+        }
+        let next = atomic.Usize.new(lo);
+        {
+            let all: &lw.Lower = &*main;
+            thread.par_for_mut(self.ws.as_mut_slice(), fn(_i: usize, w: &mut Worker) {
+                w.begin(x, all);
+                loop {
+                    let a = next.fetch_add(CHUNK);
+                    if a >= hi { break; }
+                    let b = if hi - a < CHUNK then hi else a + CHUNK;
+                    for j in a..b {
+                        w.lower(x, all, j);
+                    }
+                }
+            });
+        }
+        let n = hi - lo;
+        let mut who = vec.Vec::<u32>.filled(n, NONE);
+        let mut at = vec.Vec::<u32>.filled(n, NONE);
+        for w in 0..self.ws.len() {
+            let js = self.ws.as_slice()[w].job.as_slice();
+            for k in 0..js.len() {
+                who.as_mut_slice()[js[k] as usize - lo] = w as% u32;
+                at.as_mut_slice()[js[k] as usize - lo] = k as% u32;
+            }
+        }
+        for i in 0..n {
+            let wi = who.as_slice()[i];
+            let k = at.as_slice()[i] as usize;
+            if self.ws.as_slice()[wi as usize].own.as_slice()[k] == NONE {
+                if !self.alone(x, main, m, lo + i) { return false; }
+                self.ws.as_mut_slice()[wi as usize].types(main, k);
+                continue;
+            }
+            let w = &mut self.ws.as_mut_slice()[wi as usize];
+            w.types(main, k);
+            w.merge(x, main, m, k, self.fns);
+            let a = w.marks.as_slice()[k];
+            let b = w.marks.as_slice()[k + 1];
+            self.keep(wi, a, b);
+            main.look_up(x, lo + i);
+            if main.state == lw.S_INTERNAL { return false; }
+        }
+        return true;
+    }
+
+    pub fn alone(&mut self, x: &lw.In, main: &mut lw.Lower, m: &mut model.Module, j: usize) -> bool {
+        let a = mark_of(&*main, &self.side);
+        let f0 = main.jobs.fo_body.len();
+        if !main.lower_job(x, &mut self.side, j) { return false; }
+        let bodies = main.jobs.fo_body.as_mut_slice();
+        for f in f0..bodies.len() {
+            if bodies[f] != NONE { bodies[f] = bodies[f] - a.fns + self.fns; }
+        }
+        let b = mark_of(&*main, &self.side);
+        for r in a.wide as usize..b.wide as usize {
+            self.side_w.push(m.wide.intern(self.side.wide.hi.as_slice()[r], self.side.wide.lo.as_slice()[r]));
+        }
+        self.keep(NONE, a, b);
+        main.look_up(x, j);
+        return main.state != lw.S_INTERNAL;
+    }
+
+    fn keep(&mut self, who: u32, a: Mark, b: Mark) {
+        self.fns = self.fns + b.fns - a.fns;
+        let n = self.segs.len();
+        if n > 0 {
+            let s = &mut self.segs.as_mut_slice()[n - 1];
+            if s.who == who && s.b.fns == a.fns && s.b.blk == a.blk && s.b.val == a.val && s.b.ins == a.ins && s.b.opnd == a.opnd && s.b.tgt == a.tgt && s.b.konst == a.konst {
+                s.b = b;
+                return;
+            }
+        }
+        self.segs.push(Seg.{ who: who, a: a, b: b });
+    }
+
+    fn of(&self, who: u32) -> &model.Module from self {
+        return if who == NONE then &self.side else &self.ws.as_slice()[who as usize].m;
+    }
+
+    fn types_of(&self, who: u32) -> &[u32] from self {
+        return if who == NONE then self.none.as_slice() else self.ws.as_slice()[who as usize].l2g.as_slice();
+    }
+
+    fn wide_of(&self, who: u32) -> &[u32] from self {
+        return if who == NONE then self.side_w.as_slice() else self.ws.as_slice()[who as usize].w2g.as_slice();
+    }
+
+    pub fn finish(&self, m: &mut model.Module) {
+        if !self.started() { return; }
+        let mut at = vec.Vec::<Mark>.with_capacity(self.segs.len() + 1);
+        let mut z = Mark.{
+            ty: 0,
+            wide: 0,
+            kind: 0,
+            fns: m.fns() as% u32,
+            blk: m.blk_tkind.len() as% u32,
+            val: m.val_ty.len() as% u32,
+            ins: m.ins_op.len() as% u32,
+            opnd: m.opnd_kind.len() as% u32,
+            tgt: m.tgt_blk.len() as% u32,
+            konst: m.const_kind.len() as% u32,
+        };
+        at.push(z);
+        for s in 0..self.segs.len() {
+            let g = self.segs.as_slice()[s];
+            z.fns = z.fns + g.b.fns - g.a.fns;
+            z.blk = z.blk + g.b.blk - g.a.blk;
+            z.val = z.val + g.b.val - g.a.val;
+            z.ins = z.ins + g.b.ins - g.a.ins;
+            z.opnd = z.opnd + g.b.opnd - g.a.opnd;
+            z.tgt = z.tgt + g.b.tgt - g.a.tgt;
+            z.konst = z.konst + g.b.konst - g.a.konst;
+            at.push(z);
+        }
+        let mut parts = vec.Vec::<model.Module>.new();
+        for k in 0..PARTS {
+            parts.push(model.Module.new());
+            swap_part(k, m, &mut parts.as_mut_slice()[k]);
+        }
+        let ats = at.as_slice();
+        thread.par_for_mut(parts.as_mut_slice(), fn(k: usize, p: &mut model.Module) {
+            reserve_part(k, p, ats[0], ats[ats.len() - 1]);
+            for s in 0..self.segs.len() {
+                let g = self.segs.as_slice()[s];
+                append_part(k, p, self.of(g.who), g.a, g.b, ats[s], self.types_of(g.who), self.wide_of(g.who));
+            }
+        });
+        for k in 0..PARTS {
+            swap_part(k, m, &mut parts.as_mut_slice()[k]);
+        }
+    }
+}
+
+impl Worker {
+    fn types(&mut self, main: &mut lw.Lower, k: usize) {
+        match &self.lo {
+            Option.Some(lo) => {
+                let b = self.marks.as_slice()[k + 1].ty as usize;
+                while self.l2g.len() < b {
+                    self.l2g.push(NONE);
+                }
+                for t in self.marks.as_slice()[k].ty as usize..b {
+                    if self.l2g.as_slice()[t] != NONE { continue; }
+                    let g = main.tab.adopt(&lo.tab, t as% u32, self.l2g.as_slice());
+                    self.l2g.as_mut_slice()[t] = g;
+                }
+            }
+            Option.None => {}
+        }
+    }
+
+    fn merge(&mut self, x: &lw.In, main: &mut lw.Lower, m: &mut model.Module, k: usize, fns: u32) {
+        let a = self.marks.as_slice()[k];
+        let b = self.marks.as_slice()[k + 1];
+        for r in self.w2g.len()..b.wide as usize {
+            self.w2g.push(m.wide.intern(self.m.wide.hi.as_slice()[r], self.m.wide.lo.as_slice()[r]));
+        }
+        match &self.lo {
+            Option.Some(lo) => {
+                for r in a.kind as usize..b.kind as usize {
+                    let key = lo.bk.key_of(r);
+                    if key >> 32 != 0 { continue; }
+                    let t = types.mapped(self.l2g.as_slice(), key as% u32);
+                    let _ = inst.kinds_in(x.sg, x.ds, x.md, &mut main.tab, &mut main.tq, &mut main.bk, t);
+                }
+                let j = self.job.as_slice()[k] as usize;
+                main.jobs.take(j, &lo.jobs, self.own.as_slice()[k] as usize, self.l2g.as_slice(), a.fns, fns);
+                main.state = lw.S_OK;
+                main.decl = main.jobs.decl.as_slice()[j];
+                main.has_body = self.body.as_slice()[k];
+            }
+            Option.None => {}
+        }
+    }
+}
+
+fn add_mapped(out: &mut vec.Vec<u32>, xs: &[u32], map: &[u32]) {
+    for i in 0..xs.len() {
+        out.push(types.mapped(map, xs[i]));
+    }
+}
+
+const PARTS: usize = 7;
+
+fn swap_part(k: usize, m: &mut model.Module, p: &mut model.Module) {
+    if k == 0 {
+        lw_asm.swap_fns(m, p);
+        mem.swap(&mut m.blk_val_lo, &mut p.blk_val_lo);
+        mem.swap(&mut m.blk_param_n, &mut p.blk_param_n);
+        mem.swap(&mut m.blk_ins_lo, &mut p.blk_ins_lo);
+        mem.swap(&mut m.blk_ins_n, &mut p.blk_ins_n);
+        mem.swap(&mut m.blk_tkind, &mut p.blk_tkind);
+        mem.swap(&mut m.blk_topnd, &mut p.blk_topnd);
+        mem.swap(&mut m.blk_tgt_lo, &mut p.blk_tgt_lo);
+        mem.swap(&mut m.blk_tgt_n, &mut p.blk_tgt_n);
+    } else if k == 1 {
+        mem.swap(&mut m.ins_op, &mut p.ins_op);
+        mem.swap(&mut m.ins_intr, &mut p.ins_intr);
+        mem.swap(&mut m.ins_res, &mut p.ins_res);
+    } else if k == 2 {
+        mem.swap(&mut m.ins_opnd_lo, &mut p.ins_opnd_lo);
+        mem.swap(&mut m.ins_opnd_n, &mut p.ins_opnd_n);
+        mem.swap(&mut m.ins_site, &mut p.ins_site);
+    } else if k == 3 {
+        mem.swap(&mut m.ins_ty, &mut p.ins_ty);
+        mem.swap(&mut m.val_ty, &mut p.val_ty);
+    } else if k == 4 {
+        mem.swap(&mut m.opnd_kind, &mut p.opnd_kind);
+        mem.swap(&mut m.const_kind, &mut p.const_kind);
+        mem.swap(&mut m.const_bits, &mut p.const_bits);
+    } else if k == 5 {
+        mem.swap(&mut m.opnd_id, &mut p.opnd_id);
+    } else {
+        mem.swap(&mut m.tgt_blk, &mut p.tgt_blk);
+        mem.swap(&mut m.tgt_opnd_lo, &mut p.tgt_opnd_lo);
+        mem.swap(&mut m.tgt_opnd_n, &mut p.tgt_opnd_n);
+        mem.swap(&mut m.tgt_case, &mut p.tgt_case);
+    }
+}
+
+fn reserve_part(k: usize, m: &mut model.Module, a: Mark, z: Mark) {
+    let ins = (z.ins - a.ins) as usize;
+    let tgt = (z.tgt - a.tgt) as usize;
+    if k == 0 {
+        let blk = (z.blk - a.blk) as usize;
+        m.blk_val_lo.reserve(blk);
+        m.blk_param_n.reserve(blk);
+        m.blk_ins_lo.reserve(blk);
+        m.blk_ins_n.reserve(blk);
+        m.blk_tkind.reserve(blk);
+        m.blk_topnd.reserve(blk);
+        m.blk_tgt_lo.reserve(blk);
+        m.blk_tgt_n.reserve(blk);
+    } else if k == 1 {
+        m.ins_op.reserve(ins);
+        m.ins_intr.reserve(ins);
+        m.ins_res.reserve(ins);
+    } else if k == 2 {
+        m.ins_opnd_lo.reserve(ins);
+        m.ins_opnd_n.reserve(ins);
+        m.ins_site.reserve(ins);
+    } else if k == 3 {
+        m.ins_ty.reserve(ins);
+        m.val_ty.reserve((z.val - a.val) as usize);
+    } else if k == 4 {
+        m.opnd_kind.reserve((z.opnd - a.opnd) as usize);
+        m.const_kind.reserve((z.konst - a.konst) as usize);
+        m.const_bits.reserve((z.konst - a.konst) as usize);
+    } else if k == 5 {
+        m.opnd_id.reserve((z.opnd - a.opnd) as usize);
+    } else {
+        m.tgt_blk.reserve(tgt);
+        m.tgt_opnd_lo.reserve(tgt);
+        m.tgt_opnd_n.reserve(tgt);
+        m.tgt_case.reserve(tgt);
+    }
+}
+
+fn append_part(k: usize, m: &mut model.Module, s: &model.Module, a: Mark, b: Mark, z: Mark, tys: &[u32], wide: &[u32]) {
+    let (i0, i1) = (a.ins as usize, b.ins as usize);
+    if k == 0 {
+        for f in a.fns as usize..b.fns as usize {
+            m.fn_inst.end_row();
+            m.fn_path.end_row();
+            m.fn_targ.end_row();
+            m.fn_params.end_row();
+            m.fn_ret.push(NONE);
+            m.fn_feat.push(0);
+            m.fn_sym.end_row();
+            m.fn_flags.push(s.fn_flags.as_slice()[f]);
+            m.fn_known.push(NONE);
+            m.fn_site.push(NONE);
+            m.fn_blk_lo.push(s.fn_blk_lo.as_slice()[f] - a.blk + z.blk);
+            m.fn_blk_n.push(s.fn_blk_n.as_slice()[f]);
+            m.fn_val_lo.push(s.fn_val_lo.as_slice()[f] - a.val + z.val);
+            m.fn_val_n.push(s.fn_val_n.as_slice()[f]);
+            m.fn_const_lo.push(s.fn_const_lo.as_slice()[f] - a.konst + z.konst);
+            m.fn_const_n.push(s.fn_const_n.as_slice()[f]);
+            m.fn_claim_lo.push(0);
+            m.fn_claim_n.push(0);
+        }
+        let (b0, b1) = (a.blk as usize, b.blk as usize);
+        m.blk_val_lo.extend_from_slice(&s.blk_val_lo.as_slice()[b0..b1]);
+        m.blk_param_n.extend_from_slice(&s.blk_param_n.as_slice()[b0..b1]);
+        m.blk_ins_n.extend_from_slice(&s.blk_ins_n.as_slice()[b0..b1]);
+        m.blk_tkind.extend_from_slice(&s.blk_tkind.as_slice()[b0..b1]);
+        m.blk_tgt_n.extend_from_slice(&s.blk_tgt_n.as_slice()[b0..b1]);
+        lw_fn.append_at(&mut m.blk_ins_lo, &s.blk_ins_lo.as_slice()[b0..b1], a.ins, z.ins);
+        lw_fn.append_at(&mut m.blk_topnd, &s.blk_topnd.as_slice()[b0..b1], a.opnd, z.opnd);
+        lw_fn.append_at(&mut m.blk_tgt_lo, &s.blk_tgt_lo.as_slice()[b0..b1], a.tgt, z.tgt);
+    } else if k == 1 {
+        m.ins_op.extend_from_slice(&s.ins_op.as_slice()[i0..i1]);
+        m.ins_intr.extend_from_slice(&s.ins_intr.as_slice()[i0..i1]);
+        m.ins_res.extend_from_slice(&s.ins_res.as_slice()[i0..i1]);
+    } else if k == 2 {
+        lw_fn.append_at(&mut m.ins_opnd_lo, &s.ins_opnd_lo.as_slice()[i0..i1], a.opnd, z.opnd);
+        m.ins_opnd_n.extend_from_slice(&s.ins_opnd_n.as_slice()[i0..i1]);
+        m.ins_site.extend_from_slice(&s.ins_site.as_slice()[i0..i1]);
+    } else if k == 3 {
+        add_mapped(&mut m.ins_ty, &s.ins_ty.as_slice()[i0..i1], tys);
+        add_mapped(&mut m.val_ty, &s.val_ty.as_slice()[a.val as usize..b.val as usize], tys);
+    } else if k == 4 {
+        m.opnd_kind.extend_from_slice(&s.opnd_kind.as_slice()[a.opnd as usize..b.opnd as usize]);
+        let cs = &s.const_kind.as_slice()[a.konst as usize..b.konst as usize];
+        let bits = &s.const_bits.as_slice()[a.konst as usize..b.konst as usize];
+        m.const_kind.extend_from_slice(cs);
+        for q in 0..bits.len() {
+            m.const_bits.push(if cs[q] == model.C_INT then types.mapped(wide, bits[q] as% u32) as u64 else bits[q]);
+        }
+    } else if k == 5 {
+        let ks = &s.opnd_kind.as_slice()[a.opnd as usize..b.opnd as usize];
+        let ids = &s.opnd_id.as_slice()[a.opnd as usize..b.opnd as usize];
+        for q in 0..ids.len() {
+            m.opnd_id.push(if ks[q] == model.O_TYPE then types.mapped(tys, ids[q]) else ids[q]);
+        }
+    } else {
+        let (g0, g1) = (a.tgt as usize, b.tgt as usize);
+        m.tgt_blk.extend_from_slice(&s.tgt_blk.as_slice()[g0..g1]);
+        m.tgt_opnd_n.extend_from_slice(&s.tgt_opnd_n.as_slice()[g0..g1]);
+        lw_fn.append_at(&mut m.tgt_opnd_lo, &s.tgt_opnd_lo.as_slice()[g0..g1], a.opnd, z.opnd);
+        add_mapped(&mut m.tgt_case, &s.tgt_case.as_slice()[g0..g1], wide);
+    }
+}

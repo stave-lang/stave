@@ -8,13 +8,19 @@ import generated.terminals;
 import inst;
 import intern;
 import layout;
+import lex;
 import resolve;
 import sigs;
 import tc_rows;
 import ir.types;
 import ir.umap;
+import prims.col;
+import prims.perm;
 import prims.search;
+import prims.sort;
+import prims.word;
 import std.idx;
+import std.thread;
 import std.vec;
 
 pub const NONE: u32 = idx.NONE;
@@ -22,7 +28,7 @@ const UNK: u32 = tc_rows.UNK;
 const ERR: u32 = types.ERR;
 
 pub fn is_fn_ty(tab: &types.Table, ty: u32) -> bool {
-    return ty != NONE && ty != UNK && ty != ERR && (ty as usize) < tab.len() && tab.tag_of(ty) == types.TK_FN;
+    return tab.tag_of(ty) == types.TK_FN;
 }
 
 // The sorted union of sorted a and b into out.
@@ -55,7 +61,7 @@ pub fn fn_ty_deny(tab: &types.Table, ty: u32) -> u8 {
 
 // Underlying struct decl for a pattern path whose last use is `sd` at offset `u_off` (`pe_off`:
 // offset of `path_end`).
-pub fn alias_struct_decl(sg: &sigs.Sigs, ds: &decls.Decls, u_off: u32, pe_off: u32, sd: u32) -> u32 {
+fn alias_struct_decl(sg: &sigs.Sigs, ds: &decls.Decls, u_off: u32, pe_off: u32, sd: u32) -> u32 {
     if (sd as usize) < ds.decls() && ds.kind.as_slice()[sd as usize] == decls.DK_TYPE_ALIAS && u_off == pe_off {
         let ty = sg.cx.ty.as_slice()[sd as usize];
         if ty != NONE && ty != ERR && sg.cx.tab.tag_of(ty) == types.TK_ADT {
@@ -63,6 +69,35 @@ pub fn alias_struct_decl(sg: &sigs.Sigs, ds: &decls.Decls, u_off: u32, pe_off: u
         }
     }
     return sd;
+}
+
+pub fn pattern_struct(sg: &sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, tree: &ast.Ast, it: u32, base: usize, p: usize) -> (bool, u32) {
+    let a = tree.tok.as_slice()[p];
+    if consteval.tk(t, a) != terminals.T_IDENT { return (true, NONE); }
+    let e = consteval.path_end(t, a);
+    if consteval.tk(t, e + 1) != terminals.T_DOT_L_BRACE { return (true, NONE); }
+    let uses = &sg.cx.uses;
+    let (lo, hi) = uses.range(it, (p - base) as% u32);
+    if lo == hi || uses.tag.as_slice()[hi - 1] != resolve.TAG_DECL { return (false, NONE); }
+    let d = alias_struct_decl(sg, ds, uses.off.as_slice()[hi - 1], t.start.as_slice()[e as usize], uses.target.as_slice()[hi - 1]);
+    let is_struct = (d as usize) < ds.decls() && ds.kind.as_slice()[d as usize] == decls.DK_STRUCT;
+    return (true, if is_struct then d else NONE);
+}
+
+pub const FEW: usize = 32;
+
+pub fn sort_few(row: &mut [u32], less: fn(u32, u32) -> bool) -> bool {
+    if row.len() > FEW { return false; }
+    for j in 1..row.len() {
+        let v = row[j];
+        let mut p = j;
+        while p > 0 && less(v, row[p - 1]) {
+            row[p] = row[p - 1];
+            p = p - 1;
+        }
+        row[p] = v;
+    }
+    return true;
 }
 
 pub const COVER_NONE: u8 = 0;
@@ -109,17 +144,16 @@ pub fn fn_param_binds(ds: &decls.Decls, tree: &ast.Ast, d: u32, out: &mut vec.Ve
 // code may then read or write the words of a fn value through an address (`std` and `runtime`
 // code is trusted not to), which no slot of a value flow tracks.
 pub fn user_unsafe(ix: &inst.In) -> bool {
-    let mut seen = vec.Vec::<bool>.new();
-    for _ in 0..ix.cut.len() { seen.push(false); }
+    let kind = ix.t.kind.as_slice();
+    let mut seen = col.filled(ix.cut.len(), false);
     for d in 0..ix.ds.decls() {
         let it = ix.ds.item.as_slice()[d];
         if it == NONE || (it as usize) >= seen.len() || seen.as_slice()[it as usize] { continue; }
         seen.as_mut_slice()[it as usize] = true;
         if ix.pkg_kind(d as% u32) != inst.PK_USER { continue; }
-        let lo = ix.cut.tok_lo.as_slice()[it as usize];
-        let hi = ix.cut.tok_hi.as_slice()[it as usize];
-        for tok in lo..hi {
-            if ix.tk(tok) == terminals.T_KW_UNSAFE && tok + 1 < hi && ix.tk(tok + 1) == terminals.T_L_PAREN { return true; }
+        let toks = &kind[ix.cut.tok_lo.as_slice()[it as usize] as usize..ix.cut.tok_hi.as_slice()[it as usize] as usize];
+        for i in 1..toks.len() {
+            if toks[i - 1] == terminals.T_KW_UNSAFE && toks[i] == terminals.T_L_PAREN { return true; }
         }
     }
     return false;
@@ -349,15 +383,69 @@ pub fn spec_key_hash(c: u32, w: &[u32], p_lo: &[u32], p_n: &[u32], vals: &[u32])
     return h;
 }
 
-// Closure/spawn ranges and dead constant-`if` arm ranges of the body being read.
+pub struct Dead {
+    o: u32,
+    lo: u32,
+    hi: u32,
+}
+impl Copy for Dead {}
+
 pub struct BodyRanges {
     pub r_lo: vec.Vec<u32>,
     pub r_hi: vec.Vec<u32>,
     pub r_node: vec.Vec<u32>,
     pub r_up: vec.Vec<u32>,
-    pub dead_o: vec.Vec<u32>,
-    pub dead_lo: vec.Vec<u32>,
-    pub dead_hi: vec.Vec<u32>,
+    pub dead: vec.Vec<Dead>,
+}
+
+impl BodyRanges {
+    pub fn new() -> BodyRanges {
+        return BodyRanges.{
+            r_lo: vec.Vec::<u32>.new(),
+            r_hi: vec.Vec::<u32>.new(),
+            r_node: vec.Vec::<u32>.new(),
+            r_up: vec.Vec::<u32>.new(),
+            dead: vec.Vec::<Dead>.new(),
+        };
+    }
+
+    pub fn nest(&mut self, tree: &ast.Ast, rows: &[u32]) -> vec.Vec<u32> {
+        self.r_lo.clear();
+        self.r_hi.clear();
+        self.r_node.clear();
+        self.r_up.clear();
+        self.dead.clear();
+        let mut keys = vec.Vec::<u64>.with_capacity(rows.len());
+        for i in 0..rows.len() {
+            let r = rows[i] as usize;
+            keys.push(search.pair(tree.tok.as_slice()[r], 0xffff_ffff - tree.tok_end.as_slice()[r]));
+        }
+        let mut out = sort.sort_perm(keys.as_slice());
+        for j in 0..out.len() {
+            let r = rows[out.as_slice()[j] as usize];
+            out.as_mut_slice()[j] = r;
+            let lo = tree.tok.as_slice()[r as usize];
+            let mut up = if j == 0 then NONE else (j - 1) as% u32;
+            while up != NONE && self.r_hi.as_slice()[up as usize] <= lo { up = self.r_up.as_slice()[up as usize]; }
+            self.r_lo.push(lo);
+            self.r_hi.push(tree.tok_end.as_slice()[r as usize]);
+            self.r_up.push(up);
+        }
+        return out;
+    }
+
+    pub fn maker(&self, j: usize, fnode: u32) -> u32 {
+        let up = self.r_up.as_slice()[j];
+        return if up == NONE then fnode else self.r_node.as_slice()[up as usize];
+    }
+
+    pub fn live(&mut self) {
+        self.dead.clear();
+    }
+
+    pub fn kill(&mut self, o: u32, lo: u32, hi: u32) {
+        self.dead.push(Dead.{ o: o, lo: lo, hi: hi });
+    }
 }
 
 // The node owning token tok of the body of fn node fnode: the innermost closure or `spawn`
@@ -374,8 +462,9 @@ pub fn owner_of(ranges: &BodyRanges, fnode: u32, tok: u32) -> u32 {
 
 // Whether token tok of node o is in an arm the instance being read never runs.
 pub fn is_dead(ranges: &BodyRanges, o: u32, tok: u32) -> bool {
-    for j in 0..ranges.dead_o.len() {
-        if ranges.dead_o.as_slice()[j] == o && ranges.dead_lo.as_slice()[j] <= tok && tok < ranges.dead_hi.as_slice()[j] { return true; }
+    for j in 0..ranges.dead.len() {
+        let x = ranges.dead.as_slice()[j];
+        if x.o == o && x.lo <= tok && tok < x.hi { return true; }
     }
     return false;
 }
@@ -383,8 +472,9 @@ pub fn is_dead(ranges: &BodyRanges, o: u32, tok: u32) -> bool {
 // Whether token tok lies anywhere inside a dead constant-`if` arm, including inside nested
 // closures or `spawn`s declared within that arm.
 pub fn in_dead_arm(ranges: &BodyRanges, tok: u32) -> bool {
-    for j in 0..ranges.dead_lo.len() {
-        if ranges.dead_lo.as_slice()[j] <= tok && tok < ranges.dead_hi.as_slice()[j] { return true; }
+    for j in 0..ranges.dead.len() {
+        let x = ranges.dead.as_slice()[j];
+        if x.lo <= tok && tok < x.hi { return true; }
     }
     return false;
 }
@@ -419,4 +509,53 @@ pub fn callee_name(ix: &inst.In, lp: u32) -> u32 {
     }
     if ix.tk(p - 1) != terminals.T_COLON_COLON || ix.tk(p - 2) != terminals.T_IDENT { return NONE; }
     return p - 2;
+}
+
+pub fn rows_by(n: usize, keys: &[u32]) -> (vec.Vec<u32>, vec.Vec<u32>) {
+    let mut lo = col.filled(n + 1, 0u32);
+    let ends = lo.as_mut_slice();
+    for i in 0..keys.len() {
+        let k = keys[i] as usize;
+        if k < n {
+            let c = ends[k + 1] + 1;
+            ends[k + 1] = c;
+        }
+    }
+    for k in 0..n {
+        let c = ends[k] + ends[k + 1];
+        ends[k + 1] = c;
+    }
+    let mut rows = col.filled(ends[n] as usize, 0u32);
+    let mut next = vec.Vec::<u32>.with_capacity(n);
+    next.extend_from_slice(&ends[0..n]);
+    let out = rows.as_mut_slice();
+    let at = next.as_mut_slice();
+    for i in 0..keys.len() {
+        let k = keys[i] as usize;
+        if k < n {
+            let p = at[k];
+            out[p as usize] = i as% u32;
+            at[k] = p + 1;
+        }
+    }
+    return (lo, rows);
+}
+
+pub fn sorted<T: word.Word + Copy>(xs: &[T]) -> vec.Vec<T> {
+    return perm.gather(xs, sort.sort_perm(xs).as_slice());
+}
+
+const PARTS_PER_WORKER: usize = 4;
+
+pub fn even_runs(ends: &[u64], least: u64, jobs: usize) -> vec.Vec<(usize, usize)> {
+    let total = if ends.len() == 0 then 0u64 else ends[ends.len() - 1];
+    let nj = if jobs > 0 then jobs else if total < least || thread.workers() == 1 then 1usize else thread.workers() * PARTS_PER_WORKER;
+    let mut out = vec.Vec::<(usize, usize)>.new();
+    let mut lo: usize = 0;
+    for j in 1..nj + 1 {
+        let hi = search.lower_bound(ends, total * (j as u64) / (nj as u64) + 1);
+        if hi > lo || j == nj { out.push((lo, hi)); }
+        lo = hi;
+    }
+    return out;
 }

@@ -50,6 +50,7 @@ import text;
 import typeck;
 import ir.types;
 import ir.umap;
+import prims.col;
 import prims.search;
 import std.idx;
 import std.mem;
@@ -177,6 +178,7 @@ struct Gate {
     target: u32,
     base: u64,
     max: u32,
+    every: bool,
     seen: umap.Map,
     lw: sigs.Lw,
     buf: vec.Vec<u8>,
@@ -303,17 +305,17 @@ fn node_toks(tree: &ast.Ast, g: usize) -> (u32, u32) {
 // closed baseline features `base`. A report inside a fn's body or contract clauses (where the body
 // checker visits) is the checker's, as in stage0: that body gets the error flag.
 pub fn check(d: &mut diag.Diags, sg: &mut sigs.Sigs, tc: &mut Option<tc_rows.Typeck>, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, x86: bool, base: u64) {
-    check_in(d, sg, tc, ds, nm, lx, set, t, cut, tree, x86, 0, false, base);
+    check_in(d, sg, tc, ds, nm, lx, set, t, cut, tree, x86, 0, false, base, false);
 }
 
 // Gates pass for target row `target` (`ir.bytes.TARGETS`).
 pub fn check_for(d: &mut diag.Diags, sg: &mut sigs.Sigs, tc: &mut Option<tc_rows.Typeck>, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, x86: bool, target: u32, base: u64) {
-    check_in(d, sg, tc, ds, nm, lx, set, t, cut, tree, x86, target, true, base);
+    check_in(d, sg, tc, ds, nm, lx, set, t, cut, tree, x86, target, true, base, false);
 }
 
-fn check_in(d: &mut diag.Diags, sg: &mut sigs.Sigs, tc: &mut Option<tc_rows.Typeck>, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, x86: bool, target: u32, has_target: bool, base: u64) {
+pub fn check_in(d: &mut diag.Diags, sg: &mut sigs.Sigs, tc: &mut Option<tc_rows.Typeck>, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, x86: bool, target: u32, has_target: bool, base: u64, every: bool) {
     let max = if has_target then mono.max_legal_vector_bits(target, base) else 512u32;
-    let mut g = Gate.{ x86: x86, has_target: has_target, target: target, base: base, max: max, seen: umap.Map.new(), lw: sigs.Lw.new(), buf: vec.Vec::<u8>.new(), num: vec.Vec::<u8>.new(), fd: NONE, at_fn: vec.Vec::<u32>.new(), at_tok: vec.Vec::<u32>.new() };
+    let mut g = Gate.{ x86: x86, has_target: has_target, target: target, base: base, max: max, every: every, seen: umap.Map.new(), lw: sigs.Lw.new(), buf: vec.Vec::<u8>.new(), num: vec.Vec::<u8>.new(), fd: NONE, at_fn: vec.Vec::<u32>.new(), at_tok: vec.Vec::<u32>.new() };
     written(d, &mut g, sg, tc, ds, nm, lx, set, t, cut, tree);
     match tc {
         Option.Some(c) => {
@@ -437,10 +439,51 @@ impl Walk {
     }
 }
 
-// E0702 and E0703 of every written type and closure, each item's nodes from its root.
+fn wide_names(ds: &decls.Decls, nm: &intern.Interned, max: u32) -> (vec.Vec<bool>, bool) {
+    let mut out = col.filled(nm.tab.len(), false);
+    let mut any = false;
+    for s in 0..out.len() {
+        if !ds.is_prim.as_slice()[s] || named_bits(nm.tab.text(s)) <= max { continue; }
+        out.as_mut_slice()[s] = true;
+        any = true;
+    }
+    return (out, any);
+}
+
+fn wanted_items(g: &Gate, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, tree: &ast.Ast) -> vec.Vec<bool> {
+    let inode = tree.item_node.as_slice();
+    let mut out = col.filled(tree.items(), g.every);
+    if g.every { return out; }
+    for x in 0..ds.decls() {
+        let k = ds.kind.as_slice()[x];
+        if k != decls.DK_FN && k != decls.DK_METHOD && k != decls.DK_TRAIT_METHOD { continue; }
+        let it = ds.item.as_slice()[x];
+        let n = ds.node.as_slice()[x];
+        if it == NONE || n == NONE || out.as_slice()[it as usize] { continue; }
+        let base = inode[it as usize] as usize;
+        if sg.feats.as_slice()[x] != 0 || consteval.child(tree, base, base + n as usize, K_NEEDS) != NONE { out.as_mut_slice()[it as usize] = true; }
+    }
+    let (names, any) = wide_names(ds, nm, g.max);
+    if !any { return out; }
+    let wide = names.as_slice();
+    let strs = nm.tok_str.as_slice();
+    for i in 0..out.len() {
+        let (base, end) = (inode[i] as usize, inode[i + 1] as usize);
+        if end == base || out.as_slice()[i] { continue; }
+        let mut hit = false;
+        let row = &strs[tree.tok.as_slice()[end - 1] as usize..tree.tok_end.as_slice()[end - 1] as usize];
+        for q in 0..row.len() {
+            let s = row[q] as usize;
+            if s < wide.len() && wide[s] { hit = true; }
+        }
+        out.as_mut_slice()[i] = hit;
+    }
+    return out;
+}
+
 fn written(d: &mut diag.Diags, g: &mut Gate, sg: &mut sigs.Sigs, tc: &Option<tc_rows.Typeck>, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast) {
     let inode = tree.item_node.as_slice();
-    // the fn, const, or static decl at each node row
+    let want = wanted_items(g, sg, ds, nm, tree);
     let mut at = umap.Map.new();
     for x in 0..ds.decls() {
         let k = ds.kind.as_slice()[x];
@@ -448,7 +491,7 @@ fn written(d: &mut diag.Diags, g: &mut Gate, sg: &mut sigs.Sigs, tc: &Option<tc_
         if !f && k != decls.DK_CONST && k != decls.DK_STATIC { continue; }
         let it = ds.item.as_slice()[x];
         let n = ds.node.as_slice()[x];
-        if it == NONE || n == NONE { continue; }
+        if it == NONE || n == NONE || !want.as_slice()[it as usize] { continue; }
         let _ = at.insert((inode[it as usize] + n) as u64, x as% u32);
     }
     // the `needs` clauses E0709 rejects, by (item, first token)
@@ -461,7 +504,7 @@ fn written(d: &mut diag.Diags, g: &mut Gate, sg: &mut sigs.Sigs, tc: &Option<tc_
     for i in 0..tree.items() {
         let base = inode[i] as usize;
         let end = inode[i + 1] as usize;
-        if end == base { continue; }
+        if end == base || !want.as_slice()[i] { continue; }
         let it = i as% u32;
         w.push(end - 1, M_GATED, NONE);
         while w.row.len() > 0 {

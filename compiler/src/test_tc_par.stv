@@ -1,0 +1,298 @@
+import consteval;
+import diag_sigs;
+import dump;
+import kinds;
+import sigs;
+import tc_par;
+import tc_facts;
+import tc_rows;
+import test_kit;
+import typeck;
+import generated.node_kinds;
+import ir.types;
+import std.debug;
+import std.io;
+import std.mem;
+import std.string;
+import std.vec;
+
+const NONE: u32 = tc_rows.NONE;
+const CORE: &str = "pub enum Option<T: view> { Some(T), None }\npub trait Copy {}\nimpl Copy for u32 {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub trait Add {\n    fn add(self, rhs: Self) -> Self;\n}\n";
+
+struct Res {
+    o: test_kit.Out,
+    sg: sigs.Sigs,
+    tc: tc_rows.Typeck,
+}
+
+fn lent(cx: &consteval.Cx) -> vec.Vec<u64> {
+    let mut out = vec.Vec::<u64>.new();
+    let u = &cx.uses;
+    let words = [cx.parent.as_slice(), u.off.as_slice(), u.target.as_slice(), u.item_lo.as_slice(), u.node_at.as_slice(), u.node_lo.as_slice()];
+    for i in 0..words.len() {
+        out.push(words[i].len() as u64);
+        for k in 0..words[i].len() {
+            out.push(words[i][k] as u64);
+        }
+    }
+    for k in 0..u.tag.len() {
+        out.push(u.tag.as_slice()[k] as u64);
+    }
+    out.extend_from_slice(u.key.as_slice());
+    out.extend_from_slice(u.unres.as_slice());
+    out.extend_from_slice(u.lost.as_slice());
+    return out;
+}
+
+fn check(src: &str, chunk: usize) -> Res {
+    return check_at("", src, "", chunk);
+}
+
+fn check_at(dir: &str, src: &str, unknown: &str, chunk: usize) -> Res {
+    let mut k = test_kit.kit();
+    let m = k.package_at("main", mem.str_bytes(dir), false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(m, "std", s);
+    k.file(m, "main", src);
+    k.file(s, "core", CORE);
+    let o = k.run();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    if mem.str_bytes(unknown).len() > 0 {
+        let c = o.item(o.module("main"), unknown) as usize;
+        sg.cx.consts.state.as_mut_slice()[c] = consteval.CV_UNSUP;
+    }
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let before = lent(&sg.cx);
+    let tc = typeck.build_chunks(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")), chunk);
+    debug.assert(lent(&sg.cx).as_slice().eq(before.as_slice()), "a check leaves the program's columns");
+    return Res.{ o: o, sg: sg, tc: tc };
+}
+
+fn text(r: &Res, t: u32) -> vec.Vec<u8> {
+    let mut buf = vec.Vec::<u8>.new();
+    if t == NONE || t == tc_rows.UNK || t == types.ERR || t as usize >= r.sg.cx.tab.len() {
+        let mut x = t;
+        for _ in 0usize..8 {
+            buf.push((x & 15) as% u8 + 97);
+            x = x >> 4;
+        }
+        return buf;
+    }
+    diag_sigs.display(&mut buf, &r.sg, &r.o.ds, &r.o.nm, &[0u32, 0, 0, 0], t);
+    return buf;
+}
+
+fn same_types(a: &Res, xs: &[u32], b: &Res, ys: &[u32]) {
+    debug.assert(xs.len() == ys.len(), "as many types");
+    for i in 0..xs.len() {
+        debug.assert(text(a, xs[i]).as_slice().eq(text(b, ys[i]).as_slice()), "the same type");
+    }
+}
+
+fn row_types(r: &Res, xs: &[u32], lo: &[u32], n: &[u32]) -> vec.Vec<u32> {
+    let mut out = vec.Vec::<u32>.new();
+    for d in 0..lo.len() {
+        out.push(NONE);
+        for k in 0..n[d] as usize {
+            out.push(xs[lo[d] as usize + k]);
+        }
+    }
+    return out;
+}
+
+fn same_reports(x: &tc_rows.Rows, y: &tc_rows.Rows) {
+    debug.assert(x.len() == y.len(), "as many reports");
+    for i in 0..x.len() {
+        let mut j: usize = 0;
+        while j < y.len() && !(x.code.as_slice()[i] == y.code.as_slice()[j] && x.case.as_slice()[i] == y.case.as_slice()[j] && x.n.as_slice()[i] == y.n.as_slice()[j] && x.lo.as_slice()[i] == y.lo.as_slice()[j] && x.pass.as_slice()[i] == y.pass.as_slice()[j]) {
+            j = j + 1;
+        }
+        debug.assert(j < y.len(), "each report");
+    }
+}
+
+fn same(src: &str, chunk: usize) -> (Res, Res) {
+    return same_at("", src, "", chunk);
+}
+
+fn same_at(dir: &str, src: &str, unknown: &str, chunk: usize) -> (Res, Res) {
+    let a = check_at(dir, src, unknown, tc_par.WHOLE);
+    let b = check_at(dir, src, unknown, chunk);
+    let (x, y) = (&a.tc, &b.tc);
+    let (fx, fy) = (&x.fx, &y.fx);
+    same_types(&a, x.nty.as_slice(), &b, y.nty.as_slice());
+    same_types(&a, x.loc.as_slice(), &b, y.loc.as_slice());
+    same_types(&a, fx.cw.as_slice(), &b, fy.cw.as_slice());
+    same_types(&a, fx.ty.as_slice(), &b, fy.ty.as_slice());
+    same_types(&a, fx.val.as_slice(), &b, fy.val.as_slice());
+    debug.assert(x.fn_item.as_slice().eq(y.fn_item.as_slice()), "fn items made values");
+    debug.assert(x.last_pass.as_slice().eq(y.last_pass.as_slice()), "the number of each check");
+    debug.assert(x.sz_ok.as_slice().eq(y.sz_ok.as_slice()), "the bodies sized");
+    debug.assert(x.init_quiet.as_slice().eq(y.init_quiet.as_slice()), "quiet initializers");
+    debug.assert(fx.body.as_slice().eq(fy.body.as_slice()), "body flags");
+    debug.assert(fx.tok.as_slice().eq(fy.tok.as_slice()), "target tokens");
+    debug.assert(fx.d.as_slice().eq(fy.d.as_slice()), "target bodies");
+    debug.assert(fx.pass.as_slice().eq(fy.pass.as_slice()), "target checks");
+    debug.assert(fx.kind.as_slice().eq(fy.kind.as_slice()), "target kinds");
+    debug.assert(fx.decl.as_slice().eq(fy.decl.as_slice()), "target decls");
+    debug.assert(fx.idx.as_slice().eq(fy.idx.as_slice()), "target positions");
+    debug.assert(fx.derefs.as_slice().eq(fy.derefs.as_slice()), "auto-derefs");
+    debug.assert(fx.adj.as_slice().eq(fy.adj.as_slice()), "adjustments");
+    debug.assert(fx.meth.as_slice().eq(fy.meth.as_slice()), "operator methods");
+    debug.assert(fx.co.as_slice().eq(fy.co.as_slice()), "coercions");
+    debug.assert(fx.bm.as_slice().eq(fy.bm.as_slice()), "binding modes");
+    debug.assert(fx.canon.as_slice().eq(fy.canon.as_slice()), "or-pattern bindings");
+    debug.assert(fx.fk.as_slice().eq(fy.fk.as_slice()), "`for` kinds");
+    debug.assert(fx.b_n.as_slice().eq(fy.b_n.as_slice()) && fx.c_n.as_slice().eq(fy.c_n.as_slice()), "binding counts");
+    for i in 0..a.o.toks.kind.len() {
+        let ((p, q), (s, e)) = (fx.at(i as% u32), fy.at(i as% u32));
+        debug.assert(q - p == e - s && (q == p || p == s), "the rows of each token");
+    }
+    for r in 0..fx.tok.len() {
+        for k in 0usize..4 {
+            let ((g, u, v), (h, w, z)) = (fx.binding(r, k), fy.binding(r, k));
+            debug.assert(g == h && (g == types.GA_TYPE || (u == w && v == z)), "a binding's kind and value");
+            if g == types.GA_TYPE { same_types(&a, &[u], &b, &[w]); }
+        }
+    }
+    for r in 0..a.o.tree.nodes() {
+        if a.o.tree.kind.as_slice()[r] == node_kinds.KIND_FOR_STMT { same_types(&a, &x.acc.as_slice()[r..r + 1], &b, &y.acc.as_slice()[r..r + 1]); }
+    }
+    let held = row_types(&a, x.held_ty.as_slice(), x.held_lo.as_slice(), x.held_n.as_slice());
+    same_types(&a, held.as_slice(), &b, row_types(&b, y.held_ty.as_slice(), y.held_lo.as_slice(), y.held_n.as_slice()).as_slice());
+    let temp = row_types(&a, x.temp_ty.as_slice(), x.temp_lo.as_slice(), x.temp_n.as_slice());
+    same_types(&a, temp.as_slice(), &b, row_types(&b, y.temp_ty.as_slice(), y.temp_lo.as_slice(), y.temp_n.as_slice()).as_slice());
+    debug.assert(x.tqp_ty.len() == y.tqp_ty.len() && x.lw.sites.len() == y.lw.sites.len(), "type queries and written applications");
+    debug.assert(a.sg.cx.rep.len() == b.sg.cx.rep.len(), "the reports of evaluations");
+    same_reports(&x.dg, &y.dg);
+    same_reports(&x.em, &y.em);
+    debug.assert(x.amb.len() == y.amb.len() && x.miss.as_slice().eq(y.miss.as_slice()), "what the reports name");
+    debug.assert(fx.op_d.as_slice().eq(fy.op_d.as_slice()) && fx.op_why.as_slice().eq(fy.op_why.as_slice()), "why each check is open");
+    return (a, b);
+}
+
+const CUTS: [usize; 4] = [1, 40, 200, 100000];
+
+fn every_cut(src: &str) {
+    for k in 0..CUTS.len() {
+        let _ = same(src, CUTS[k]);
+    }
+}
+
+const BODIES: &str = "import std.core;\nstruct P { a: u32, b: u16 }\nstruct W<T> { v: T }\nstruct A<const N: usize> { xs: [u8; N] }\nenum E { A, B(u32), C { x: u16 } }\ntrait Get { fn get(&self) -> u32; }\nimpl Get for P { fn get(&self) -> u32 { return self.a; } }\nimpl<T> W<T> {\n    fn of(v: T) -> W<T> { return W.{ v: v }; }\n    fn at(&self) -> &T from self { return &self.v; }\n}\nfn id<T>(x: T) -> T { return x; }\nfn got<T: Get>(x: &T) -> u32 { return x.get(); }\nfn len<const N: usize>(a: &A<N>) -> usize { return N; }\nconst K: u32 = 3;\nconst T: [u16; 6] = [1, 2, 3, 4, 5, 6];\nstatic S: u64 = 7;\nfn steps(p: &mut P) -> u32 {\n    let w = W.of(p.b);\n    let v = *w.at();\n    let t = (1u8, v, [K, K]);\n    p.a = t.2[0] + got(p);\n    let e = E.B(p.a);\n    return match e { E.A => 0, E.B(x) => x, E.C.{ x } => x as u32 };\n}\nfn loops(xs: &[u32]) -> u32 {\n    let mut n: u32 = 0;\n    for i in 0..xs.len() {\n        n = n + xs[i];\n    }\n    for x in xs {\n        n = n + *x;\n    }\n    return n;\n}\nfn holds() -> usize {\n    let a = A::<4>.{ xs: [0u8; 4] };\n    let f: fn(u32) -> u32 = id::<u32>;\n    let g = fn(x: u32) -> u32 { return f(x) + 1; };\n    let _ = g(size_of::<W<P>>() as% u32);\n    return len(&a);\n}\nfn main() {}\n";
+
+test fn no_body() {
+    every_cut("import std.core;\n");
+    every_cut("import std.core;\nstruct P { a: u32 }\n");
+}
+
+test fn one_body() {
+    every_cut("import std.core;\nfn main() {}\n");
+}
+
+test fn many_bodies() {
+    every_cut(BODIES);
+    let (_, b) = same(BODIES, 1);
+    debug.assert(b.tc.dg.len() == 0, "no error");
+}
+
+test fn type_ids_do_not_follow_the_cut() {
+    let (a, b) = (check(BODIES, 1), check(BODIES, 150));
+    debug.assert(a.sg.cx.tab.len() == b.sg.cx.tab.len(), "the same types");
+    debug.assert(a.tc.nty.as_slice().eq(b.tc.nty.as_slice()) && a.tc.fx.bw.len() == b.tc.fx.bw.len(), "the same ids");
+    let (x, y) = (&a.tc.tq.tr, &b.tc.tq.tr);
+    debug.assert(x.goals() == y.goals() && x.environments() == y.environments(), "the same questions");
+    for g in 0..x.goals() {
+        debug.assert(x.goal_words(g).eq(y.goal_words(g)), "each under the same number");
+    }
+}
+
+const RARE: &str = "import std.core;\nstruct P { a: u32, b: u16 }\nstruct Q { a: u64, b: u8 }\ntrait K1 { fn k(&self) -> u32; }\ntrait K2 { fn k(&self) -> u32; }\nimpl K1 for P { fn k(&self) -> u32 { return 1; } }\nimpl K2 for P { fn k(&self) -> u32 { return 2; } }\nconst K: u32 = 40;\nfn sized() -> usize {\n    let a = [0u8; size_of::<P>()];\n    return a.len();\n}\nfn typed(x: u8) -> u8 {\n    let a: [u8; size_of::<Q>()] = [x; size_of::<Q>()];\n    return a[1];\n}\nfn shifted(x: u32) -> u32 { return x << K; }\nfn plain(x: u32) -> u32 { return x + K; }\nfn emulated(a: f32x4) -> f32x4 {\n    emulate {\n        let y = a.fma(a, a);\n    }\n    return a;\n}\nfn both(p: &P) -> u32 { return p.k(); }\nfn part(p: Q) -> u64 {\n    return match p { Q.{ a } => a };\n}\nfn main() {}\n";
+
+test fn rare_rows_of_several_chunks() {
+    for k in 0..CUTS.len() {
+        let (a, _) = same_at("", RARE, "K", CUTS[k]);
+        debug.assert(a.tc.em.len() == 1 && a.tc.amb.len() > 0 && a.tc.miss.len() == 2 && a.tc.fx.op_d.len() == 1, "a row of each kind");
+    }
+}
+
+test fn files_read_in_several_chunks() {
+    let dir = test_kit.scratch_dir("embed-chunks");
+    debug.assert(io.write_file(f"{dir}/raw.bin".as_str(), &[1u8, 2, 3]).is_ok(), "write the file");
+    for k in 0..CUTS.len() {
+        let (a, _) = same_at(dir.as_str(), "import std.core;\nconst E: &[u8] = embed_bytes(\"raw.bin\");\nfn a() -> usize {\n    let x: &[u8] = embed_bytes(\"raw.bin\");\n    return x.len();\n}\nfn b() -> u8 { return E[1]; }\nfn c() -> usize { return embed_bytes(\"raw.bin\").len() + embed_bytes(\"none.bin\").len(); }\nfn main() {}\n", "", CUTS[k]);
+        debug.assert(a.tc.dg.len() + a.sg.cx.rep.len() > 0, "the file that is not there");
+    }
+    test_kit.remove_tree(dir.as_str());
+}
+
+test fn errors_in_several_chunks() {
+    let src = "import std.core;\nstruct P { a: u32 }\nfn a() -> u32 { return true; }\nfn b(p: P) -> u32 { return p.a; }\nfn c(p: &P) -> u8 { return p.c; }\nfn d() { let x = 300u8; let y = [1u32, 2u16]; }\nfn e<T>(x: T) -> T { return x; }\nfn f() -> u32 { return e(1u8) + g(); }\nconst C: u8 = 1u16;\nfn main() {}\n";
+    every_cut(src);
+    let (_, b) = same(src, 1);
+    debug.assert(b.tc.dg.len() >= 5, "errors of several bodies");
+}
+
+test fn a_refused_type() {
+    let mut src = string.String.from_str("import std.core;\nstruct W<T> { v: *const T }\nfn a(p: &u32) -> u32 { return *p; }\nfn b() {\n    let x: *const ");
+    for _ in 0usize..1001 {
+        src.push_str("W<");
+    }
+    src.push_str("u8");
+    for _ in 0usize..1001 {
+        src.push_str(">");
+    }
+    src.push_str(" = 0 as *const u8;\n}\nfn main() {}\n");
+    let _ = same(src.as_str(), 1);
+}
+
+test fn a_huge_const() {
+    let mut src = string.String.from_str("import std.core;\nfn a() -> u8 { return T[2]; }\nconst T: [u8; 3000] = [");
+    for _ in 0usize..3000 {
+        src.push_str("7, ");
+    }
+    src.push_str("];\nfn main() {}\n");
+    let _ = same(src.as_str(), 500);
+}
+
+fn map() -> tc_par.Map {
+    let mut to = vec.Vec::<u32>.new();
+    to.push(12);
+    to.push(10);
+    to.push(11);
+    return tc_par.Map.{ base: 10, to: to };
+}
+
+test fn a_map_moves_new_types_alone() {
+    let m = map();
+    debug.assert(m.of(0) == 0 && m.of(9) == 9, "a type of the signatures");
+    debug.assert(m.of(10) == 12 && m.of(11) == 10 && m.of(12) == 11, "a type a check made");
+    debug.assert(m.of(13) == 13, "past the table");
+}
+
+test fn a_map_keeps_special_words() {
+    let m = map();
+    let xs = [NONE, tc_rows.UNK, types.ERR, tc_rows.LIT | 10, tc_rows.LIT, tc_facts.CB | 11, tc_facts.CB, tc_rows.LIT_INT, tc_rows.LIT_FLOAT, tc_rows.SELF_VAR, tc_rows.NOT_FOUND];
+    for i in 0..xs.len() {
+        debug.assert(m.of(xs[i]) == xs[i], "a word that names no type");
+    }
+}
+
+test fn a_kept_substitution_is_the_table_s() {
+    let mut r = check(BODIES, tc_par.WHOLE);
+    let mut kept = tc_rows.Applied.new();
+    let words = [r.sg.cx.tab.int(false, types.W_32), r.sg.cx.tab.int(false, types.W_16)];
+    let mut held: usize = 0;
+    for round in 0usize..3 {
+        for t in 0..r.sg.cx.tab.len() {
+            if !r.sg.cx.tab.holds_param(t as% u32) { continue; }
+            held = held + 1;
+            let args = [types.GA_TYPE, words[round & 1], 0];
+            let want = r.sg.cx.tab.subst(t as% u32, &args);
+            debug.assert(kept.subst(&mut r.sg.cx.tab, t as% u32, &args) == want, "the table's answer");
+            debug.assert(kept.subst_safe(&mut r.sg.cx.tab, t as% u32, &args) == want, "the same for a type of a safe height");
+        }
+    }
+    debug.assert(held > 6, "types that hold a param");
+}

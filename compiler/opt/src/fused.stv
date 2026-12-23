@@ -1,0 +1,34 @@
+import base;
+import clean;
+import decide;
+import expand;
+import facts;
+import ir.canon;
+import ir.model;
+
+pub fn run(m: &mut model.Module, lim: &decide.Limits) {
+    let p = plan(&*m, lim);
+    let mut n: usize = 0;
+    let w = p.weights();
+    for f in 0..w.len() {
+        n = n + w.as_slice()[f] as usize;
+    }
+    run_in(m, &p, model.run_count(n));
+}
+
+pub fn plan(m: &model.Module, lim: &decide.Limits) -> expand.Plan {
+    let fx = facts.build(m);
+    let d = decide.decide(m, &fx, lim);
+    return expand.plan(m, &fx, &d);
+}
+
+pub fn run_in(m: &mut model.Module, p: &expand.Plan, n: usize) {
+    let w = p.weights();
+    let cuts = model.cuts_by(w.as_slice(), n);
+    let (parts, _) = clean.over(m, p, cuts.as_slice(), &clean.WAKES);
+    let mut bodies = parts;
+    m.take_bodies(&mut model.Module.new());
+    base.over(m, bodies.as_mut_slice());
+    canon.settle(m, bodies);
+    m.level = model.LEVEL_OPT;
+}

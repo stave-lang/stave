@@ -5,8 +5,7 @@
 // - a generic param: the one trait method of the name its bounds in the body's environment give
 //   (`traits.bound_methods`), `Self` the param;
 // - a struct or enum: the first inherent impl with a head that has the method and applies, else
-//   the one trait impl with a head that has it and applies (impl-applies questions of
-//   `tc_traits`, answered in rounds).
+//   the one trait impl with a head that has it and applies.
 // A trait impl takes part only when its package is the calling one, a direct dependency, `std`, or
 // that of the level's type, a reference counting as its pointee (`traits.Pkgs.takes_part`).
 // The call then infers the method's generic arguments as a generic call (`tc_chain.gen_call`):
@@ -26,7 +25,6 @@
 import decls;
 import intern;
 import sigs;
-import tc_builtins;
 import tc_rows;
 import tc_facts;
 import tc_traits;
@@ -130,8 +128,8 @@ impl tc_rows.Typeck {
     }
 
     // The inherent method s of struct or enum type c, from the impls with its head: (method,
-    // `Self`, bindings row, true) when found; NONE three times and whether the lookup is open (an
-    // answer not given yet, a method `impl_method` does not take), false when no impl has it.
+    // `Self`, bindings row, true) when found; NONE three times and whether the lookup is open (a
+    // method `impl_method` does not take), false when no impl has it.
     pub fn adt_inherent(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, c: u32, s: u32) -> (u32, u32, u32, bool) {
         return self.adt_inherent_in(sg, ds, c, s, false);
     }
@@ -139,8 +137,6 @@ impl tc_rows.Typeck {
     fn adt_inherent_in(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, c: u32, s: u32, noself: bool) -> (u32, u32, u32, bool) {
         let e = self.tq.env_of(sg, self.sc);
         let key = search.pair(sg.cx.tab.a_of(c), s);
-        // every candidate is asked in the same round, also after one that waits
-        let mut wait = false;
         let mut k = search.lower_bound(self.ai_key.as_slice(), key);
         let mut prev = NONE;
         while k < self.ai_key.len() && self.ai_key.as_slice()[k] == key {
@@ -150,14 +146,12 @@ impl tc_rows.Typeck {
             // an impl's first method of the name is the one looked up
             if imp == prev { continue; }
             prev = imp;
-            let a = self.tq.applies(sg, e, imp, c);
-            if a == tc_traits.A_WAIT { wait = true; }
-            if a == tc_traits.A_YES && !wait {
+            if self.tq.applies(sg, e, imp, c) == tc_traits.A_YES {
                 let (x, y, z) = self.impl_method_in(sg, ds, m, c, noself);
                 return (x, y, z, true);
             }
         }
-        return (NONE, NONE, NONE, wait);
+        return (NONE, NONE, NONE, false);
     }
 
     // The trait method s of struct or enum type c, once no level of the receiver has an inherent
@@ -254,7 +248,6 @@ impl tc_rows.Typeck {
         if lo == hi { return (NONE, NONE, NONE, false); }
         let e = self.tq.env_of(sg, self.sc);
         if inherent {
-            let mut wait = false;
             let mut prev = NONE;
             for k in lo..hi {
                 let m = self.hl_m.as_slice()[k];
@@ -267,13 +260,11 @@ impl tc_rows.Typeck {
                     return (NONE, NONE, NONE, true);
                 }
                 if st == ERR { continue; }
-                let a = self.tq.applies(sg, e, imp, c);
-                if a == tc_traits.A_WAIT { wait = true; }
-                if a != tc_traits.A_YES || wait { continue; }
+                if self.tq.applies(sg, e, imp, c) != tc_traits.A_YES { continue; }
                 let (x, y, z) = self.impl_method_in(sg, ds, m, c, noself);
                 return (x, y, z, true);
             }
-            return (NONE, NONE, NONE, wait);
+            return (NONE, NONE, NONE, false);
         }
         let owner = self.owner_pkg(sg, ds, c);
         let mut wait = false;
@@ -673,9 +664,7 @@ impl tc_rows.Typeck {
                 if st == NONE { unsure = true; }
                 if st == NONE || st == ERR { continue; }
                 // an impl the `view` rule refuses is `refused_view`'s, decided above
-                let a = self.tq.applies(sg, e, imp, c);
-                if a == tc_traits.A_WAIT { unsure = true; }
-                if a != tc_traits.A_YES || !self.trait_impl(imp) { continue; }
+                if self.tq.applies(sg, e, imp, c) != tc_traits.A_YES || !self.trait_impl(imp) { continue; }
                 let p = traits.decl_pkg(ds, self.tq.tr.pk.mod_pkg.as_slice(), imp);
                 let tp = self.takes_part(ds, imp, owner);
                 if tp == tc_traits.A_WAIT { unsure = true; }
@@ -712,7 +701,7 @@ impl tc_rows.Typeck {
     // a view (and without a `Flat` bound, which then holds it) is E0414 at tokens lo..=hi (NONE:
     // node row n's span; hb != NONE: an f-string hole's bytes hb..hx, `C_HOLE_FMT`): `RV_HIT`.
     // When it applies as it is, none does, or it has no such param: `RV_NONE` (stage0 goes on).
-    // `RV_OPEN`: an answer not given yet, an impl whose self type is not built, or a matched impl
+    // `RV_OPEN`: an impl whose self type is not built, or a matched impl
     // that fails a bound `view_bounds` says may hold with views allowed inside it (stage0 asks so;
     // this stage does not).
     pub fn refused_view(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, recv: u32, s: u32, lo: u32, hi: u32, n: u32, hb: u32, hx: u32) -> u8 {
@@ -728,9 +717,7 @@ impl tc_rows.Typeck {
                 let st = sg.cx.ty.as_slice()[imp as usize];
                 if st == NONE { return RV_OPEN; }
                 if st == ERR { continue; }
-                let a = self.tq.applies_any_view(sg, e, imp, c);
-                if a == tc_traits.A_WAIT { return RV_OPEN; }
-                if a == tc_traits.A_YES {
+                if self.tq.applies_any_view(sg, e, imp, c) == tc_traits.A_YES {
                     if !self.tq.tr.view_refused { return RV_NONE; }
                     return self.view_rows(sg, e, imp, lo, hi, n, hb, hx);
                 }

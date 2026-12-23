@@ -1,0 +1,157 @@
+import ir.generated.intrinsic_table;
+import ir.intrinsics;
+import ir.model;
+import std.idx;
+import std.mem;
+import std.vec;
+
+pub enum Op {
+    Unknown,
+    Elsewhere,
+    StaticAddr,
+    Syscall(u8),
+    Ccall(u8),
+    Atomic(u8, bool),
+    ThreadClone,
+    CpuInit,
+    CopyBytes,
+    FillBytes,
+    ThreadStartAddr,
+    MainAddr,
+    SignalHandlerAddr,
+    SiteTable,
+    PcTable,
+    StackTable,
+    GpuTable,
+    Cpuid,
+    Xgetbv,
+    ThreadBlock,
+    LinkDynamic,
+    DlOpen,
+    DlSym,
+    DlError,
+    CallOnStack,
+    LibAbort,
+    LibRegion,
+    LibRelocated,
+    LibResume,
+    CallOnHost,
+}
+
+impl Copy for Op {}
+
+pub enum Place {
+    Anywhere,
+    Library,
+    Program,
+    NoHostHooks,
+}
+
+impl Copy for Place {}
+
+pub struct Entry {
+    pub op: Op,
+    pub place: Place,
+    pub clobbers: bool,
+}
+
+impl Copy for Entry {}
+
+pub const ATOMIC_LOAD: u8 = 0;
+pub const ATOMIC_XCHG: u8 = 1;
+pub const ATOMIC_ADD: u8 = 2;
+pub const ATOMIC_CAS: u8 = 3;
+
+// Parses `<prefix><digits>` when the suffix is a canonical unsigned decimal integer <= `max`.
+fn parse_numbered(name: &[u8], prefix: &str, max: usize) -> Option<usize> {
+    let pb = mem.str_bytes(prefix);
+    if name.len() <= pb.len() || !name[0..pb.len()].eq(pb) { return Option.None; }
+    let rest = &name[pb.len()..name.len()];
+    if rest.len() > 1 && rest[0] == 48 { return Option.None; }
+    let mut n: usize = 0;
+    for i in 0..rest.len() {
+        let c = rest[i];
+        if c < 48 || c > 57 { return Option.None; }
+        n = n * 10 + ((c - 48) as usize);
+        if n > max { return Option.None; }
+    }
+    return Option.Some(n);
+}
+
+fn op_of(name: &[u8]) -> Op {
+    let row = intrinsics.row(name);
+    if row == idx.NONE { return Op.Unknown; }
+    if intrinsic_table.INTR_ARCH[row as usize] == intrinsic_table.ARCH_PTX { return Op.Elsewhere; }
+    if row == intrinsic_table.INTR_STATIC_ADDR { return Op.StaticAddr; }
+    match parse_numbered(name, "syscall", 6) {
+        Option.Some(k) => { return Op.Syscall(k as% u8); }
+        Option.None => {}
+    }
+    match parse_numbered(name, "ccall", 12) {
+        Option.Some(k) => { return Op.Ccall(k as% u8); }
+        Option.None => {}
+    }
+    if name.eq(mem.str_bytes("atomic_load_u32")) { return Op.Atomic(ATOMIC_LOAD, false); }
+    if name.eq(mem.str_bytes("atomic_xchg_u32")) { return Op.Atomic(ATOMIC_XCHG, false); }
+    if name.eq(mem.str_bytes("atomic_add_u32")) { return Op.Atomic(ATOMIC_ADD, false); }
+    if name.eq(mem.str_bytes("atomic_cas_u32")) { return Op.Atomic(ATOMIC_CAS, false); }
+    if name.eq(mem.str_bytes("atomic_load_u64")) { return Op.Atomic(ATOMIC_LOAD, true); }
+    if name.eq(mem.str_bytes("atomic_xchg_u64")) { return Op.Atomic(ATOMIC_XCHG, true); }
+    if name.eq(mem.str_bytes("atomic_add_u64")) { return Op.Atomic(ATOMIC_ADD, true); }
+    if name.eq(mem.str_bytes("atomic_cas_u64")) { return Op.Atomic(ATOMIC_CAS, true); }
+    if name.eq(mem.str_bytes("thread_clone")) { return Op.ThreadClone; }
+    if name.eq(mem.str_bytes("cpu_init")) { return Op.CpuInit; }
+    if name.eq(mem.str_bytes("copy_bytes")) { return Op.CopyBytes; }
+    if name.eq(mem.str_bytes("fill_bytes")) { return Op.FillBytes; }
+    if name.eq(mem.str_bytes("thread_start_addr")) { return Op.ThreadStartAddr; }
+    if name.eq(mem.str_bytes("main_addr")) { return Op.MainAddr; }
+    if name.eq(mem.str_bytes("signal_handler_addr")) { return Op.SignalHandlerAddr; }
+    if name.eq(mem.str_bytes("site_table")) { return Op.SiteTable; }
+    if name.eq(mem.str_bytes("pc_table")) { return Op.PcTable; }
+    if name.eq(mem.str_bytes("stack_table")) { return Op.StackTable; }
+    if name.eq(mem.str_bytes("gpu_table")) { return Op.GpuTable; }
+    if name.eq(mem.str_bytes("cpuid")) { return Op.Cpuid; }
+    if name.eq(mem.str_bytes("xgetbv")) { return Op.Xgetbv; }
+    if name.eq(mem.str_bytes("thread_block")) { return Op.ThreadBlock; }
+    if name.eq(mem.str_bytes("link_dynamic")) { return Op.LinkDynamic; }
+    if name.eq(mem.str_bytes("dl_open")) { return Op.DlOpen; }
+    if name.eq(mem.str_bytes("dl_sym")) { return Op.DlSym; }
+    if name.eq(mem.str_bytes("dl_error")) { return Op.DlError; }
+    if name.eq(mem.str_bytes("call_on_stack")) { return Op.CallOnStack; }
+    if name.eq(mem.str_bytes("lib_abort")) { return Op.LibAbort; }
+    if name.eq(mem.str_bytes("lib_region")) { return Op.LibRegion; }
+    if name.eq(mem.str_bytes("lib_relocated")) { return Op.LibRelocated; }
+    if name.eq(mem.str_bytes("lib_resume")) { return Op.LibResume; }
+    if name.eq(mem.str_bytes("call_on_host")) { return Op.CallOnHost; }
+    return Op.Elsewhere;
+}
+
+fn place_of(op: Op) -> Place {
+    return match op {
+        Op.CallOnHost | Op.LibAbort | Op.LibRegion | Op.LibRelocated | Op.LibResume => Place.Library,
+        Op.CallOnStack | Op.DlError | Op.DlOpen | Op.DlSym | Op.GpuTable | Op.MainAddr | Op.SignalHandlerAddr | Op.ThreadClone | Op.ThreadStartAddr => Place.Program,
+        Op.Syscall(_) => Place.NoHostHooks,
+        _ => Place.Anywhere,
+    };
+}
+
+// Whether `intrinsic.<name>` destroys the call-clobbered registers as a call does. The symbol
+// and table addresses, the thread block, and the atomics write only registers of the cache
+// (`rax`, `rcx`, `rdx`, a free one), never one a value owns; every other intrinsic counts as a
+// call.
+fn clobbers(op: Op) -> bool {
+    return match op {
+        Op.Atomic(_, _) | Op.StaticAddr | Op.ThreadBlock | Op.ThreadStartAddr | Op.MainAddr => false,
+        Op.SignalHandlerAddr | Op.SiteTable | Op.PcTable | Op.StackTable | Op.GpuTable => false,
+        _ => true,
+    };
+}
+
+pub fn table(m: &model.Module) -> vec.Vec<Entry> {
+    let mut out = vec.Vec::<Entry>.with_capacity(m.intr.rows());
+    for k in 0..m.intr.rows() {
+        let op = op_of(m.intr.row(k));
+        out.push(Entry.{ op: op, place: place_of(op), clobbers: clobbers(op) });
+    }
+    return out;
+}

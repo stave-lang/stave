@@ -1,0 +1,114 @@
+import introps;
+import optable;
+import be.opfam;
+import ir.generated.intrinsic_table;
+import ir.generated.ir_text_terminals as tk;
+import ir.model;
+import ir.vtypes;
+import std.debug;
+import std.mem;
+
+fn entry(name: &str) -> introps.Entry {
+    let mut m = model.Module.new();
+    m.intr.push_row(mem.str_bytes(name));
+    return introps.table(&m)[0];
+}
+
+fn unknown(name: &str) -> bool {
+    return match entry(name).op {
+        introps.Op.Unknown => true,
+        _ => false,
+    };
+}
+
+fn elsewhere(name: &str) -> bool {
+    return match entry(name).op {
+        introps.Op.Elsewhere => true,
+        _ => false,
+    };
+}
+
+fn syscall_of(name: &str) -> u8 {
+    return match entry(name).op {
+        introps.Op.Syscall(n) => n,
+        _ => 255,
+    };
+}
+
+fn ccall_of(name: &str) -> u8 {
+    return match entry(name).op {
+        introps.Op.Ccall(n) => n,
+        _ => 255,
+    };
+}
+
+test fn every_intrinsic_of_the_table_is_known_and_a_ptx_one_is_elsewhere() {
+    let mut m = model.Module.new();
+    let off = intrinsic_table.INTR_NAME_OFF;
+    let names = intrinsic_table.INTR_NAME;
+    for k in 0..intrinsic_table.INTR_N { m.intr.push_row(&names[off[k] as usize..off[k + 1] as usize]); }
+    let t = introps.table(&m);
+    debug.assert(t.len() == intrinsic_table.INTR_N, "one entry per row");
+    for k in 0..t.len() {
+        let ptx = intrinsic_table.INTR_ARCH[k] == intrinsic_table.ARCH_PTX;
+        match t[k].op {
+            introps.Op.Unknown => { debug.assert(false, "a name of the table"); }
+            introps.Op.Elsewhere => { debug.assert(t[k].clobbers, "what nothing lowers counts as a call"); }
+            _ => { debug.assert(!ptx, "no x86-64 lowering of a PTX intrinsic"); }
+        }
+    }
+}
+
+test fn numbered_intrinsics_take_only_canonical_numbers_in_range() {
+    debug.assert(syscall_of("syscall0") == 0 && syscall_of("syscall6") == 6, "syscall0 .. syscall6");
+    debug.assert(ccall_of("ccall0") == 0 && ccall_of("ccall12") == 12, "ccall0 .. ccall12");
+    debug.assert(unknown("syscall7") && unknown("syscall06") && unknown("syscall") && unknown("ccall13") && unknown("ccall1x") && unknown(""), "no other name");
+}
+
+test fn atomics_and_addresses_keep_the_scratch_registers() {
+    let kept = ["atomic_load_u32", "atomic_load_u64", "atomic_xchg_u32", "atomic_xchg_u64", "atomic_add_u32", "atomic_add_u64", "atomic_cas_u32", "atomic_cas_u64", "static_addr", "thread_block", "thread_start_addr", "main_addr", "signal_handler_addr", "site_table", "pc_table", "stack_table", "gpu_table"];
+    for k in 0..kept.len() { debug.assert(!entry(kept[k]).clobbers && !elsewhere(kept[k]), "no call"); }
+    let calls = ["syscall3", "ccall2", "cpuid", "xgetbv", "copy_bytes", "fill_bytes", "call_on_stack", "dl_sym", "no_such_name"];
+    for k in 0..calls.len() { debug.assert(entry(calls[k]).clobbers, "counts as a call"); }
+}
+
+test fn the_op_table_answers_as_the_family_predicates() {
+    let t = optable.table();
+    debug.assert(t.len() == tk.IR_TERM_IS_WORD.len(), "one row per terminal");
+    for k in 0..t.len() {
+        let op = k as% u16;
+        debug.assert((t[k] & optable.VEC != 0) == opfam.is_vec(op), "vector and mask ops");
+        debug.assert((t[k] & optable.COMPARE != 0) == vtypes.is_compare(op), "compares");
+        debug.assert((t[k] & optable.CAST != 0) == opfam.is_cast(op), "casts");
+        debug.assert((t[k] & optable.FLOAT_MATH != 0) == vtypes.is_float_math(op), "float math");
+        let f = t[k];
+        debug.assert(f & optable.WRAP_SAT == 0 || f & optable.INT_OR_FLOAT != 0, "wrapping and saturating ops are int ops");
+        debug.assert(!optable.is_arith(op) || f & (optable.INT_OR_FLOAT | optable.WRAP_SAT) == optable.INT_OR_FLOAT, "trapping ops are int or float ops");
+        debug.assert(f & optable.INT_OR_FLOAT == 0 || f & (optable.VEC | optable.CAST | optable.COMPARE | optable.FLOAT_MATH) == 0, "one family lowers an op");
+    }
+}
+
+fn holds_only(bit: u8, ops: &[u16]) {
+    let t = optable.table();
+    let mut n: usize = 0;
+    for k in 0..t.len() {
+        if t[k] & bit != 0 { n = n + 1; }
+    }
+    debug.assert(n == ops.len(), "no other op");
+    for k in 0..ops.len() { debug.assert(t[ops[k] as usize] & bit != 0, "an op of the family"); }
+}
+
+test fn the_int_families_hold_their_ops_and_no_other() {
+    let wrap_sat = [tk.IR_T_ADD_DOT_WRAP, tk.IR_T_SUB_DOT_WRAP, tk.IR_T_MUL_DOT_WRAP, tk.IR_T_ADD_DOT_SAT, tk.IR_T_SUB_DOT_SAT, tk.IR_T_MUL_DOT_SAT];
+    holds_only(optable.WRAP_SAT, &wrap_sat);
+    let int_or_float = [tk.IR_T_KW_ADD, tk.IR_T_KW_SUB, tk.IR_T_KW_MUL, tk.IR_T_KW_DIV, tk.IR_T_KW_REM, tk.IR_T_KW_NEG, tk.IR_T_ADD_DOT_WRAP, tk.IR_T_SUB_DOT_WRAP, tk.IR_T_MUL_DOT_WRAP, tk.IR_T_ADD_DOT_SAT, tk.IR_T_SUB_DOT_SAT, tk.IR_T_MUL_DOT_SAT, tk.IR_T_KW_AND, tk.IR_T_KW_OR, tk.IR_T_KW_XOR];
+    holds_only(optable.INT_OR_FLOAT, &int_or_float);
+}
+
+test fn an_op_that_writes_no_new_value_takes_no_register_hint() {
+    let t = optable.table();
+    let hinted = [tk.IR_T_KW_ADD, tk.IR_T_KW_SHL, tk.IR_T_VEC_DOT_LOAD, tk.IR_T_KW_SELECT, tk.IR_T_MASK_DOT_TO_BITS];
+    for k in 0..hinted.len() { debug.assert(t[hinted[k] as usize] & optable.HINT != 0, "hinted"); }
+    let plain = [tk.IR_T_KW_DIV, tk.IR_T_KW_REM, tk.IR_T_KW_LOAD, tk.IR_T_KW_STORE, tk.IR_T_KW_CALL, tk.IR_T_CALL_DOT_IND, tk.IR_T_INTR, tk.IR_T_KW_SLOT, tk.IR_T_KW_MAKE, tk.IR_T_ADD_DOT_SAT, tk.IR_T_VEC_DOT_COMPRESS];
+    for k in 0..plain.len() { debug.assert(t[plain[k] as usize] & optable.HINT == 0, "not hinted"); }
+}

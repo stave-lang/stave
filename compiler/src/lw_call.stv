@@ -33,6 +33,35 @@ fn next_key(k: u64) -> u64 {
 }
 
 impl lw.Lower {
+    pub fn call_sig(&mut self, x: &lw.In, decl: u32, args: &[u32]) -> u32 {
+        if args.len() == 0 { return self.inst_sig(x, decl, args); }
+        let mut k = next_key(decl as u64);
+        for i in 0..args.len() {
+            k = next_key(k ^ (args[i] as u64));
+        }
+        loop {
+            let r = self.s_place.sg_at.get(k);
+            if r == NONE { break; }
+            let ru = r as usize;
+            if self.s_place.sg_decl.as_slice()[ru] == decl && self.s_place.sg_args.row(ru).eq(args) {
+                self.sig.clear();
+                self.sig.extend_from_slice(self.s_place.sg_params.row(ru));
+                return self.s_place.sg_ret.as_slice()[ru];
+            }
+            k = next_key(k);
+        }
+        let ref0 = self.tab.refused;
+        let ret = self.inst_sig(x, decl, args);
+        if self.tab.refused != ref0 { return ret; }
+        let r = self.s_place.sg_decl.len() as% u32;
+        self.s_place.sg_decl.push(decl);
+        self.s_place.sg_ret.push(ret);
+        self.s_place.sg_args.push_row(args);
+        self.s_place.sg_params.push_row(self.sig.as_slice());
+        let _ = self.s_place.sg_at.insert(k, r);
+        return ret;
+    }
+
     // Whether row r of the request pool is the request (kind, a, args).
     fn is_request(&self, r: usize, kind: u8, a: u32, args: &[u32]) -> bool {
         if self.jobs.rq_kind.as_slice()[r] != kind || self.jobs.rq_a.as_slice()[r] != a { return false; }
@@ -131,12 +160,14 @@ impl lw.Lower {
     // The site of token tok: its index in the job.
     pub fn site(&mut self, x: &lw.In, tok: u32) -> u32 {
         if !self.has_body || tok == NONE || self.f.pruned > 0 { return NONE; }
-        let at = self.s_place.site_at.get(tok as u64);
-        if at != NONE { return at; }
+        if tok == self.s_place.site_tok { return self.s_place.site_row; }
         let lo = self.jobs.site_lo.as_slice()[self.jobs.site_lo.len() - 1] as usize;
         let i = (self.jobs.sites.len() - lo) as% u32;
-        self.jobs.sites.push(tok);
-        return self.s_place.site_at.insert(tok as u64, i);
+        let at = self.s_place.site_at.insert(tok as u64, i);
+        if at == i { self.jobs.sites.push(tok); }
+        self.s_place.site_tok = tok;
+        self.s_place.site_row = at;
+        return at;
     }
 
     // Whether a call of decl d can run a `requires` check, which reports at the user
@@ -163,7 +194,7 @@ impl lw.Lower {
     // calling into a built-in package stores the user site first). Pushes 1 value: the
     // result.
     pub fn call_inst(&mut self, x: &lw.In, decl: u32, args: &[u32], opnds: &[u64], tok: u32) {
-        let ret = self.inst_sig(x, decl, args);
+        let ret = self.call_sig(x, decl, args);
         if !self.going() {
             self.never_value();
             return;

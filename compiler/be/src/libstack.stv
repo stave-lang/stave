@@ -1,6 +1,8 @@
+import scan;
 import stack;
 import ir.model;
 import prims.col;
+import prims.ragged;
 import prims.sort;
 import std.vec;
 
@@ -116,7 +118,7 @@ struct Kept {
     named: vec.Vec<bool>,
 }
 
-fn kept(m: &model.Module, g: &stack.Graph, roots: &[u32]) -> Kept {
+fn kept(m: &model.Module, g: &stack.Graph, values: &ragged.Ragged<u32>, roots: &[u32]) -> Kept {
     let mut k = Kept.{ live: col.filled(m.fns(), false), named: col.filled(m.fns(), false) };
     let mut seen = col.filled(g.total, false);
     let mut work = vec.Vec::<u32>.new();
@@ -136,7 +138,7 @@ fn kept(m: &model.Module, g: &stack.Graph, roots: &[u32]) -> Kept {
         if at < work.len() || !unresolved { continue; }
         for f in 0..m.fns() {
             if !k.live[f] { continue; }
-            let vs = g.values.row(f);
+            let vs = values.row(f);
             for i in 0..vs.len() {
                 if !k.live[vs[i] as usize] { work.extend_from_slice(g.ids.row(vs[i] as usize)); }
             }
@@ -145,16 +147,17 @@ fn kept(m: &model.Module, g: &stack.Graph, roots: &[u32]) -> Kept {
     }
     for f in 0..m.fns() {
         if !k.live[f] { continue; }
-        let vs = g.values.row(f);
+        let vs = values.row(f);
         for i in 0..vs.len() { k.named[vs[i] as usize] = true; }
     }
     return k;
 }
 
 pub fn drop_unreached(m: &mut model.Module, roots: &[u32]) {
-    let g = stack.lib_graph(&*m);
+    let s = scan.of(&*m);
+    let g = stack.lib_graph(&*m, &s);
     if g.incomplete { return; }
-    let k = kept(&*m, &g, roots);
+    let k = kept(&*m, &g, &s.values, roots);
     for f in 0..m.fns() {
         if !m.has_body(f) || k.live[f] { continue; }
         if !k.named[f] {

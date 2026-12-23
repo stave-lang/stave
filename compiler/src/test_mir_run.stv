@@ -1,0 +1,210 @@
+import bkinds;
+import bkinds_ext;
+import captures;
+import diag;
+import diag_borrow;
+import diag_out;
+import dump;
+import gpu_types;
+import kinds;
+import mb;
+import mir;
+import mir_ext;
+import mir_run;
+import sigs;
+import stmts;
+import test_kit;
+import typeck;
+import prims.col;
+import std.debug;
+import std.mem;
+import std.string;
+import std.vec;
+
+const CORE: &str = "pub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub trait Flat {}\npub trait Frozen {}\npub enum Option<T: view> { None, Some(T) }\nimpl<T: Copy + view> Copy for Option<T> {}\n";
+const SYNC: &str = "import std.core;\npub struct Mutex<T, const R: u32> {\n    data: T,\n}\npub view struct MutexGuard<T, const R: u32> {\n    m: &Mutex<T, R>,\n    marker: *const u8,\n}\nimpl<T, const R: u32> Mutex<T, R> {\n    pub fn new(v: T) -> Mutex<T, R> { return Mutex::<T, R>.{ data: v }; }\n    pub fn lock(&self) -> MutexGuard<T, R> from self {\n        return MutexGuard::<T, R>.{ m: self, marker: 0usize as *const u8 };\n    }\n}\n";
+const GPU: &str = "pub struct Grid1 {}\npub struct Launch {}\n";
+const HEAD: &str = "struct D { pub id: u32 }\nimpl Drop for D {\n    fn drop(&mut self) {}\n}\nfn mkd(v: u32) -> D { return D.{ id: v }; }\nfn eat(d: D) {}\n";
+const BAD: &str = "fn bad() -> u32 {\n    let mut x: u32 = 1;\n    let r = &x;\n    x = 9;\n    return *r;\n}\n";
+const BAD_IN: &str = "fn bad() -> u32 {\n    let f = fn(a: u32) -> u32 {\n        let mut x: u32 = a;\n        let r = &x;\n        x = 9;\n        return *r;\n    };\n    return f(1);\n}\n";
+const BAD_TWO: &str = "fn bad() -> u32 {\n    let f = fn(a: u32) -> u32 {\n        let mut x: u32 = a;\n        let r = &x;\n        x = 9;\n        return *r;\n    };\n    let g = fn(d: u32) -> u32 {\n        let e = mkd(d);\n        eat(e);\n        return e.id;\n    };\n    return f(1) + g(2);\n}\n";
+
+struct Case {
+    whole: bool,
+    full: mir_run.Out,
+    cut: mir_run.Out,
+    kept: mir_run.Out,
+    full_json: vec.Vec<u8>,
+    cut_json: vec.Vec<u8>,
+    kept_json: vec.Vec<u8>,
+}
+
+fn both(src: &str) -> Case {
+    let mut k = test_kit.kit();
+    let pm = k.package("main", false, true, false);
+    let ps = k.package("std", true, false, false);
+    k.dep(pm, "std", ps);
+    k.file(pm, "main", src);
+    k.file(ps, "core", CORE);
+    k.file(ps, "sync", SYNC);
+    k.file(ps, "gpu", GPU);
+    let o = k.run();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    sg.gpu.gt.used = gpu_types.used_in(&sg.gpu.gt, &o.md, &o.ds, false);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
+    let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
+    let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
+    let ek = bkinds_ext.build_ext(&bk, &tc.tq, &sg, &o.ds, &o.nm);
+    let whole = mir_run.reads_every_body(&sg, &o.fl, &o.md, &o.ds, &o.nm, &tc);
+    let full = mb.build_run_for(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, 0, &o.set, Option::<mir_run.Judge>.None);
+    let cut = mb.build_run_for(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, 0, &o.set, Option.Some(mir_run.Judge.{ ek: &ek, whole: false }));
+    let kept = mb.build_run_for(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, 0, &o.set, Option.Some(mir_run.Judge.{ ek: &ek, whole: true }));
+    let mut ft = diag_out.FileTable.sources();
+    ft.rank = col.iota(o.set.files());
+    ft.nsrc = o.set.files();
+    for f in 0..ft.nsrc { ft.path.push(o.fl.module.get_ref(f).as_bytes()); }
+    let json = fn(m: &mir.Mir, dg: &mir_ext.MirDiag, bad: &[u32], every: bool) -> vec.Vec<u8> {
+        let mut d = diag.Diags.new();
+        let mut flow_out: Option<vec.Vec<u8>> = Option.None;
+        let mut borrow_out: Option<vec.Vec<u8>> = Option.None;
+        let unsolved = diag_borrow.run_pass(&mut d, m, dg, bad, &ek, &sg, &o.ds, &o.nm, &tc, &o.tree, &o.toks, &o.cut, &o.lx, &o.set, false, every, &mut flow_out, &mut borrow_out);
+        debug.assert(!unsolved && !d.bad.get(), "every body solves and every finding renders");
+        let rows = d.order(ft.rank.as_slice());
+        return diag_out.render(&d, rows.as_slice(), &ft, &o.set, true);
+    };
+    let full_json = json(&full.m, &full.dg, &[0u32; 0], true);
+    let cut_json = json(&cut.found, &cut.found_dg, cut.bad.as_slice(), false);
+    let kept_json = json(&kept.m, &kept.dg, kept.bad.as_slice(), false);
+    return Case.{ whole: whole, full: full, cut: cut, kept: kept, full_json: full_json, cut_json: cut_json, kept_json: kept_json };
+}
+
+fn same_drops(a: &mir.Mir, b: &mir.Mir) -> bool {
+    for x in 0..a.bodies() {
+        if a.lo(x, mir.P_DROP) != b.lo(x, mir.P_DROP) || a.hi(x, mir.P_DROP) != b.hi(x, mir.P_DROP) { return false; }
+    }
+    return a.d_point.as_slice().eq(b.d_point.as_slice()) && a.d_at.as_slice().eq(b.d_at.as_slice()) && a.d_owner.as_slice().eq(b.d_owner.as_slice())
+        && a.d_oa.as_slice().eq(b.d_oa.as_slice()) && a.d_from.as_slice().eq(b.d_from.as_slice()) && a.d_to.as_slice().eq(b.d_to.as_slice())
+        && a.d_head.as_slice().eq(b.d_head.as_slice()) && a.d_hx.as_slice().eq(b.d_hx.as_slice()) && a.d_runs.as_slice().eq(b.d_runs.as_slice())
+        && a.d_flags.as_slice().eq(b.d_flags.as_slice()) && a.d_hk.as_slice().eq(b.d_hk.as_slice()) && a.d_ha.as_slice().eq(b.d_ha.as_slice())
+        && a.d_hf.as_slice().eq(b.d_hf.as_slice()) && a.d_ht.as_slice().eq(b.d_ht.as_slice());
+}
+
+fn same_bad(c: &Case) -> bool {
+    let (k, f) = (&c.kept, &c.cut);
+    if k.bad.len() != f.bad.len() { return false; }
+    for i in 0..k.bad.len() {
+        let (a, b) = (k.bad[i] as usize, f.bad[i] as usize);
+        if (i > 0 && k.bad[i] <= k.bad[i - 1]) || k.m.decl[a] != f.found.decl[b] || k.m.k[a] != f.found.k[b] { return false; }
+    }
+    return true;
+}
+
+fn agree(src: &str, findings: bool) -> Case {
+    let c = both(src);
+    let (a, b) = (&c.full.m, &c.cut.m);
+    debug.assert(a.whole && c.full.found.bodies() == 0 && c.cut.found.whole, "a run that judges nothing keeps every row and finds nothing");
+    debug.assert(b.whole == (b.bodies() == 0), "a judged run says that rows are missing");
+    debug.assert(a.decl.as_slice().eq(b.decl.as_slice()) && a.k.as_slice().eq(b.k.as_slice()) && a.parent.as_slice().eq(b.parent.as_slice()), "the same bodies in the same order");
+    debug.assert(a.node.as_slice().eq(b.node.as_slice()) && a.state.as_slice().eq(b.state.as_slice()) && a.why.as_slice().eq(b.why.as_slice()), "the same states and reasons");
+    debug.assert(a.of_decl.as_slice().eq(b.of_decl.as_slice()), "the same body of each decl");
+    debug.assert(same_drops(a, b), "the same drop rows");
+    debug.assert(b.stm.len() == 0 && b.l_ty.len() == 0 && b.b_term.len() == 0, "no other rows of a judged run");
+    debug.assert(c.kept.m.whole && c.kept.found.bodies() == 0 && c.kept.m.stm.node.as_slice().eq(a.stm.node.as_slice()), "a judged run that keeps every row");
+    debug.assert(same_bad(&c) && (c.kept.bad.len() > 0) == findings, "both judged runs name the same bodies");
+    debug.assert(c.full_json.as_slice().eq(c.cut_json.as_slice()) && c.full_json.as_slice().eq(c.kept_json.as_slice()), "the same diagnostics");
+    debug.assert(test_kit.has(c.full_json.as_slice(), "\"code\":\"E05") == findings && (c.cut.found.bodies() > 0) == findings, "findings where they are expected");
+    return c;
+}
+
+fn clean(out: &mut string.String, n: u32) {
+    for i in 0u32..n {
+        let l = f"fn ok_{i}(v: u32) -> u32 \{\n    let d = mkd(v);\n    let w = fn(a: u32) -> u32 \{ return a + {i}; };\n    if v > 3 \{ eat(d); }\n    return w(v);\n}\n";
+        out.push_str(l.as_str());
+    }
+}
+
+fn around(before: u32, mid: &str, after: u32) -> string.String {
+    let mut s = string.String.from_str(HEAD);
+    clean(&mut s, before);
+    s.push_str(mid);
+    for i in 0u32..after {
+        let l = f"fn after_{i}(v: u32) -> u32 \{ return v; }\n";
+        s.push_str(l.as_str());
+    }
+    return s;
+}
+
+test fn a_judged_run_agrees_with_the_whole_one() {
+    let bads: [&str; 3] = [BAD, BAD_IN, BAD_TWO];
+    for i in 0..bads.len() {
+        let few = around(2, bads[i], 1);
+        let c = agree(few.as_str(), true);
+        debug.assert(c.cut.found.bodies() == i + 1, "the bodies of the fn with the finding, and only they, are kept whole");
+        let many = around(40, bads[i], 40);
+        let _ = agree(many.as_str(), true);
+    }
+    let last = around(40, BAD_TWO, 0);
+    let _ = agree(last.as_str(), true);
+    let mut first = string.String.from_str(BAD);
+    let rest = around(40, "", 0);
+    first.push_str(rest.as_str());
+    let _ = agree(first.as_str(), true);
+}
+
+test fn a_judged_run_of_any_number_of_decls() {
+    let none = agree("const N: u32 = 1;\n", false);
+    debug.assert(none.full.m.of_decl.len() > 0, "a program without main bodies");
+    let ns: [u32; 5] = [1, 30, 31, 32, 33];
+    for i in 0..ns.len() {
+        let src = around(0, "", ns[i]);
+        let _ = agree(src.as_str(), false);
+    }
+}
+
+test fn a_refused_body_keeps_its_state() {
+    let src = around(20, "fn wrong(a: u32) -> bool { return a; }\n", 20);
+    let c = agree(src.as_str(), false);
+    let mut errors: usize = 0;
+    for b in 0..c.cut.m.bodies() {
+        if c.cut.m.state.as_slice()[b] == mir.S_ERROR { errors = errors + 1; }
+    }
+    debug.assert(errors == 1, "the body with a type error is refused");
+}
+
+test fn one_body_heavier_than_all_others() {
+    let mut heavy = string.String.from_str("fn heavy(v: u32) -> u32 {\n    let mut s = v;\n");
+    for i in 0u32..600 {
+        let l = f"    if s > {i} \{ let d = mkd(s); eat(d); s = s +% {i}; }\n";
+        heavy.push_str(l.as_str());
+    }
+    heavy.push_str("    let r = &s;\n    s = 9;\n    return *r;\n}\n");
+    let src = around(20, heavy.as_str(), 20);
+    let _ = agree(src.as_str(), true);
+}
+
+test fn chunks_cover_every_decl_once() {
+    let ns: [usize; 6] = [0, 1, 31, 32, 33, 5000];
+    for k in 0..ns.len() {
+        let mut w = col.filled(ns[k], 3u32);
+        if ns[k] > 2 { w.as_mut_slice()[1] = 1_000_000; }
+        let ends = mir_run.chunks(w.as_slice());
+        let e = ends.as_slice();
+        debug.assert(e.len() > 0 && e[e.len() - 1] as usize == ns[k], "the last chunk ends at the last decl");
+        for i in 1..e.len() { debug.assert(e[i - 1] < e[i], "no chunk is empty"); }
+        if ns[k] < 32 { debug.assert(e.len() == 1, "few decls are one chunk"); }
+    }
+}
+
+test fn programs_whose_later_passes_read_every_body() {
+    let plain = both("fn main() -> i32 { return 0; }\n");
+    debug.assert(!plain.whole, "nothing reads the bodies of a plain program again");
+    let idle = both("import std.sync;\nfn f(m: &sync.Mutex<u32, 1>) {}\nfn main() -> i32 { return 0; }\n");
+    debug.assert(!idle.whole, "a lock nothing takes is not followed");
+    let locks = both("import std.sync;\nfn f(m: &sync.Mutex<u32, 1>) { let g = m.lock(); }\nfn main() -> i32 { return 0; }\n");
+    debug.assert(locks.whole, "the lock order pass reads every body");
+    let gpu = both("kernel fn k() {}\nfn main() -> i32 { return 0; }\n");
+    debug.assert(gpu.whole, "the GPU rules read every body");
+}

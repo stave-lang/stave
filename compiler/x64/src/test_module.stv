@@ -7,6 +7,7 @@ import cg;
 import module;
 import stubs;
 import test_release;
+import be.test_stack;
 import ir.bytes;
 import ir.features;
 import ir.load;
@@ -33,13 +34,17 @@ fn small() -> read.Loaded {
     return ld;
 }
 
-fn fault_is(e: &cg.Fault, want: &str) -> bool {
-    let mut b = vec.Vec::<u8>.new();
+fn push_text(b: &mut vec.Vec<u8>, e: &cg.Fault) {
     if e.kind == cg.FK_OBJ {
         b.extend_from_slice(e.msg.as_slice());
     } else {
-        cg.push_fault(&mut b, e, cg.NONE);
+        cg.push_fault(b, e, cg.NONE);
     }
+}
+
+fn fault_is(e: &cg.Fault, want: &str) -> bool {
+    let mut b = vec.Vec::<u8>.new();
+    push_text(&mut b, e);
     return b.as_slice().eq(mem.str_bytes(want));
 }
 
@@ -471,11 +476,10 @@ fn many(n: usize) -> read.Loaded {
     return ld;
 }
 
-// The linked image of m, its fns compiled `chunk` at a time, on threads from `min_par` fns.
-fn split_elf(m: &model.Module, release: bool, min_par: usize, chunk: usize) -> vec.Vec<u8> {
+fn split_elf(m: &model.Module, release: bool, min_par: usize) -> vec.Vec<u8> {
     let mut img = image.Image.new(image.M_X86_64, image.Options.debug(image.M_X86_64));
     let none = [0u32; 0];
-    match module.emit_split(m, release, features.baseline(m.target), &none, &mut img, min_par, chunk) {
+    match module.emit_split(m, release, features.baseline(m.target), &none, &mut img, min_par) {
         Result.Ok(e) => {
             debug.assert(e.pending.len() == 0, "every fn is built");
             match module.finish(&mut img, &e) {
@@ -489,13 +493,164 @@ fn split_elf(m: &model.Module, release: bool, min_par: usize, chunk: usize) -> v
 }
 
 test fn code_does_not_depend_on_the_thread_split() {
-    let ld = many(75);
-    let rel = [false, true];
-    for r in 0..rel.len() {
-        let one = split_elf(&ld.m, rel[r], 1000000, module.PAR_CHUNK);
-        let par = split_elf(&ld.m, rel[r], 1, 7);
-        let whole = split_elf(&ld.m, rel[r], 1, module.PAR_CHUNK);
-        debug.assert(one.as_slice().eq(par.as_slice()), "chunks of 7 on threads give the one-thread image");
-        debug.assert(one.as_slice().eq(whole.as_slice()), "one chunk on threads gives the one-thread image");
+    let counts = [1usize, 31, 32, 75];
+    for c in 0..counts.len() {
+        let ld = many(counts[c]);
+        let rel = [false, true];
+        for r in 0..rel.len() {
+            let one = split_elf(&ld.m, rel[r], 1000000);
+            for _ in 0..3usize {
+                debug.assert(one.as_slice().eq(split_elf(&ld.m, rel[r], 0).as_slice()), "threads give the one-thread image");
+            }
+        }
+    }
+}
+
+fn has(xs: &[usize], k: usize) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == k { return true; }
+    }
+    return false;
+}
+
+fn first_fault(n: usize, huge: &[usize], twice: usize, bodiless: usize, min_par: usize) -> vec.Vec<u8> {
+    let head = ["stave.ir 4 \"x86_64-linux-v2\" debug checked", "type t0 int u size", "type t1 ptr const t0", "type t2 int s 32", "type t3 array t0 1000000000", "type t4 ref mut t3", "type t5 ref mut t0", "main @1", "fn @0 runtime.start.entry(t1) known {", "b0(%0: t1):", "  %1 = call t2 @1", "  unreachable", "}", "fn @1 main.main() -> t2 {", "b0():", "  ret 0", "}"];
+    let mut o = vec.Vec::<u8>.new();
+    for i in 0..head.len() {
+        bytes.push_str(&mut o, head[i]);
+        o.push(10);
+    }
+    for k in 0..n {
+        bytes.push_str(&mut o, "fn @");
+        bytes.push_u64(&mut o, (k + 2) as u64);
+        bytes.push_str(&mut o, " app.f");
+        bytes.push_u64(&mut o, k as u64);
+        bytes.push_str(&mut o, if k == twice then "() -> t2 symbol \"__stave_main\" {\nb0():\n" else "() -> t2 {\nb0():\n");
+        if has(huge, k) { bytes.push_str(&mut o, "  %0 = slot t4\n  %1 = addr.elem t5 %0 3\n  store () %1 7\n"); }
+        bytes.push_str(&mut o, if k == bodiless then "  %5 = call t2 @" else "  ret ");
+        bytes.push_u64(&mut o, if k == bodiless then (n + 2) as u64 else k as u64);
+        bytes.push_str(&mut o, if k == bodiless then "\n  ret %5\n}\n" else "\n}\n");
+    }
+    bytes.push_str(&mut o, "fn @");
+    bytes.push_u64(&mut o, (n + 2) as u64);
+    bytes.push_str(&mut o, " app.ext() -> t2 symbol \"ext\"\n");
+    let ld = read.read(o.as_slice());
+    debug.assert(ld.ok(), "the text reads");
+    let mut img = image.Image.new(image.M_X86_64, image.Options.debug(image.M_X86_64));
+    let none = [0u32; 0];
+    let mut out = vec.Vec::<u8>.new();
+    match module.emit_split(&ld.m, false, features.baseline(ld.m.target), &none, &mut img, min_par) {
+        Result.Ok(_) => {}
+        Result.Err(e) => { push_text(&mut out, &e); }
+    }
+    return out;
+}
+
+fn fault_at(n: usize, huge: &[usize], twice: usize, bodiless: usize, want: &str) {
+    for r in 0..5usize {
+        let got = first_fault(n, huge, twice, bodiless, if r == 0 then 1000000 else 0);
+        debug.assert(got.as_slice().eq(mem.str_bytes(want)), want);
+    }
+}
+
+test fn the_first_fault_in_text_order_fails_the_module() {
+    let no: usize = 1000000;
+    let none = [0usize; 0];
+    fault_at(90, &none, no, no, "");
+    fault_at(90, &[89usize], no, no, "x86-64 backend: unsupported in fn #91: slot larger than 4 GiB");
+    fault_at(90, &[0usize, 89], no, no, "x86-64 backend: unsupported in fn #2: slot larger than 4 GiB");
+    fault_at(90, &[40usize, 41, 42, 77], no, no, "x86-64 backend: unsupported in fn #42: slot larger than 4 GiB");
+    fault_at(90, &[40usize, 41], 50, no, "x86-64 backend: unsupported in fn #42: slot larger than 4 GiB");
+    fault_at(90, &[40usize, 41], 40, no, "x86-64 backend: unsupported in fn #42: slot larger than 4 GiB");
+    fault_at(90, &[40usize, 41], 39, no, "symbol `__stave_main` defined twice");
+    fault_at(90, &none, 89, no, "symbol `__stave_main` defined twice");
+    fault_at(90, &[0usize, 1], 2, 80, "x86-64 backend: unsupported in fn #82: reference to fn `app.ext` without a body (extern imports need a C linker)");
+}
+
+fn chain(n: usize, bodiless: bool) -> read.Loaded {
+    let mut o = vec.Vec::<u8>.new();
+    test_stack.add(&mut o, &["stave.ir 4 \"x86_64-linux-v2\" debug checked", "type t0 int u size", "type t1 ptr const t0", "type t2 int s 32", "main @1"]);
+    for k in 0..n {
+        bytes.push_str(&mut o, "node ");
+        bytes.push_u64(&mut o, k as u64);
+        bytes.push_str(&mut o, if k % 5 == 3 then " rec\n" else "\n");
+    }
+    for k in 1..n {
+        for a in k - 1..k + 1 {
+            if a == k && k % 5 != 3 { continue; }
+            bytes.push_str(&mut o, "edge ");
+            bytes.push_u64(&mut o, a as u64);
+            o.push(32);
+            bytes.push_u64(&mut o, k as u64);
+            bytes.push_str(&mut o, " call\n");
+        }
+    }
+    for k in 0..n {
+        bytes.push_str(&mut o, "nodes @");
+        bytes.push_u64(&mut o, (k + 1) as u64);
+        o.push(32);
+        bytes.push_u64(&mut o, k as u64);
+        o.push(10);
+    }
+    test_stack.add(&mut o, &["fn @0 runtime.start.entry(t1) known {", "b0(%0: t1):", "  %1 = call t2 @1", "  unreachable", "}"]);
+    for k in 1..n + 1 {
+        bytes.push_str(&mut o, "fn @");
+        bytes.push_u64(&mut o, k as u64);
+        bytes.push_str(&mut o, " app.f");
+        bytes.push_u64(&mut o, k as u64);
+        bytes.push_str(&mut o, "() -> t2 {\nb0():\n");
+        if (k - 1) % 5 == 3 {
+            bytes.push_str(&mut o, "  %1 = call t2 @");
+            bytes.push_u64(&mut o, k as u64);
+            o.push(10);
+        }
+        if k < n || bodiless {
+            bytes.push_str(&mut o, "  %2 = call t2 @");
+            bytes.push_u64(&mut o, (k + 1) as u64);
+            o.push(10);
+        }
+        bytes.push_str(&mut o, "  ret 0\n}\n");
+    }
+    if bodiless {
+        bytes.push_str(&mut o, "fn @");
+        bytes.push_u64(&mut o, (n + 1) as u64);
+        bytes.push_str(&mut o, " app.ext() -> t2 symbol \"ext\"\n");
+    }
+    let ld = read.read(o.as_slice());
+    debug.assert(ld.ok(), "the text reads");
+    return ld;
+}
+
+fn planned(m: &model.Module, min_insts: usize) -> (vec.Vec<u8>, vec.Vec<u32>) {
+    let p = module.plan_split(m, false, features.baseline(m.target), min_insts);
+    let mut img = image.Image.new(image.M_X86_64, image.Options.debug(image.M_X86_64));
+    let (ready, graph) = module.prepare_with_graph(m, &p, false, features.baseline(m.target), &mut img);
+    let mut slots = vec.Vec::<u32>.new();
+    slots.extend_from_slice(graph.unwrap().slots.as_slice());
+    let mut out = vec.Vec::<u8>.new();
+    match ready {
+        Result.Err(e) => { push_text(&mut out, &e); }
+        Result.Ok(r) => {
+            let e = module.emit_ready(m, &p, r, slots.as_slice(), &mut img, 0).unwrap();
+            debug.assert(module.finish(&mut img, &e).is_ok(), "finish");
+            out = elf.link(&img).unwrap();
+        }
+    }
+    return (out, slots);
+}
+
+test fn names_scan_and_stack_graph_on_threads_give_the_one_thread_image() {
+    for n in [1usize, 2, 9, 60] {
+        for bodiless in [false, true] {
+            let ld = chain(n, bodiless);
+            let (want, slots) = planned(&ld.m, 1000000);
+            debug.assert(slots.len() > n, "a slot per fn");
+            let text = "x86-64 backend: unsupported in fn #";
+            debug.assert(want.as_slice().starts_with(mem.str_bytes(text)) == bodiless, "a missing body fails the module");
+            for _ in 0..3usize {
+                let (got, at) = planned(&ld.m, 0);
+                debug.assert(got.as_slice().eq(want.as_slice()) && at.as_slice().eq(slots.as_slice()), "the same image or fault, the same slots");
+            }
+        }
     }
 }

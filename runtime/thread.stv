@@ -91,9 +91,7 @@ fn alloc_record(f: fn(), reserve: usize, min_stack: usize) -> *mut Thread {
     let size = panic.round_up(wanted, page);
     let alt = panic.alt_len(page);
     let len = guard + size + alt + page;
-    let prot = os.PROT_READ | os.PROT_WRITE;
-    let flags = os.MAP_PRIVATE | os.MAP_ANONYMOUS | os.MAP_NORESERVE | os.MAP_STACK;
-    let m = unsafe("no MAP_FIXED and fd -1: fresh anonymous pages the kernel picks") os.mmap(0, len, prot, flags, -1, 0);
+    let m = alloc.map(len, os.MAP_STACK);
     if m < 0 {
         cannot_create();
     }

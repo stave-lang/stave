@@ -13,6 +13,7 @@ import kinds;
 import mb;
 import mir;
 import mir_ext;
+import mir_run;
 import sigs;
 import stmts;
 import test_kit;
@@ -51,7 +52,7 @@ fn build_large_src() -> string.String {
     return s;
 }
 
-fn run_pipeline(src: &str) -> (vec.Vec<u8>, vec.Vec<u8>, vec.Vec<u8>, vec.Vec<u8>, usize) {
+fn run_pipeline(src: &str) -> (vec.Vec<u8>, vec.Vec<u8>, vec.Vec<u8>, vec.Vec<u8>, vec.Vec<u8>, usize) {
     let mut k = test_kit.kit();
     let pm = k.package("main", false, true, false);
     let ps = k.package("std", true, false, false);
@@ -72,7 +73,7 @@ fn run_pipeline(src: &str) -> (vec.Vec<u8>, vec.Vec<u8>, vec.Vec<u8>, vec.Vec<u8
     let mut d = diag.Diags.new();
     let mut flow_out: Option<vec.Vec<u8>> = Option.None;
     let mut borrow_out: Option<vec.Vec<u8>> = Option.None;
-    let unsolved = diag_borrow.run_pass(&mut d, &m, &dg, &ek, &sg, &o.ds, &o.nm, &tc, &o.tree, &o.toks, &o.cut, &o.lx, &o.set, true, true, &mut flow_out, &mut borrow_out);
+    let unsolved = diag_borrow.run_pass(&mut d, &m, &dg, &[0u32; 0], &ek, &sg, &o.ds, &o.nm, &tc, &o.tree, &o.toks, &o.cut, &o.lx, &o.set, true, true, &mut flow_out, &mut borrow_out);
     debug.assert(!unsolved, "expected all bodies to solve");
     debug.assert(!d.bad.get(), "expected valid borrow diagnostics");
     for b in 0..m.bodies() {
@@ -101,18 +102,28 @@ fn run_pipeline(src: &str) -> (vec.Vec<u8>, vec.Vec<u8>, vec.Vec<u8>, vec.Vec<u8
     for f in 0..ft.nsrc { ft.path.push(o.fl.module.get_ref(f).as_bytes()); }
     let rows = d.order(ft.rank.as_slice());
     let json = diag_out.render(&d, rows.as_slice(), &ft, &o.set, true);
-    return (mir_txt, flow_out.unwrap(), borrow_out.unwrap(), json, m.bodies());
+    let mir_run.Out.{ m: cut, dg: _, found, found_dg, bad } = mb.build_run_for(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, 0, &o.set, Option.Some(mir_run.Judge.{ ek: &ek, whole: false }));
+    debug.assert(!cut.whole && cut.state.as_slice().eq(m.state.as_slice()) && cut.d_runs.as_slice().eq(m.d_runs.as_slice()), "a judged run has the states and drops of the whole one");
+    let mut dj = diag.Diags.new();
+    let mut no_flow: Option<vec.Vec<u8>> = Option.None;
+    let mut no_borrow: Option<vec.Vec<u8>> = Option.None;
+    let open = diag_borrow.run_pass(&mut dj, &found, &found_dg, bad.as_slice(), &ek, &sg, &o.ds, &o.nm, &tc, &o.tree, &o.toks, &o.cut, &o.lx, &o.set, false, false, &mut no_flow, &mut no_borrow);
+    debug.assert(!open && !dj.bad.get(), "expected valid diagnostics of a judged run");
+    let jrows = dj.order(ft.rank.as_slice());
+    let judged = diag_out.render(&dj, jrows.as_slice(), &ft, &o.set, true);
+    return (mir_txt, flow_out.unwrap(), borrow_out.unwrap(), json, judged, m.bodies());
 }
 
 test fn parallel_mb_and_diag_borrow_are_deterministic_and_complete() {
     let src = build_large_src();
-    let (mir1, flow1, bor1, json1, nb1) = run_pipeline(src.as_str());
-    let (mir2, flow2, bor2, json2, nb2) = run_pipeline(src.as_str());
+    let (mir1, flow1, bor1, json1, judged1, nb1) = run_pipeline(src.as_str());
+    let (mir2, flow2, bor2, json2, judged2, nb2) = run_pipeline(src.as_str());
     debug.assert(nb1 >= 100 && nb1 == nb2, "expected >= 100 MIR bodies across parallel threshold");
     debug.assert(text.eq(mir1.as_slice(), mir2.as_slice()), "MIR dump must be deterministic");
     debug.assert(text.eq(flow1.as_slice(), flow2.as_slice()), "flow dump must be deterministic");
     debug.assert(text.eq(bor1.as_slice(), bor2.as_slice()), "borrow dump must be deterministic");
     debug.assert(text.eq(json1.as_slice(), json2.as_slice()), "borrow diagnostics JSON must be deterministic");
+    debug.assert(text.eq(judged1.as_slice(), json1.as_slice()) && text.eq(judged2.as_slice(), json1.as_slice()), "a judged run must report what the whole one does");
     debug.assert(test_kit.has(json1.as_slice(), "\"code\":\"E0501\""), "expected E0501 across parallel borrowck");
     debug.assert(test_kit.has(json1.as_slice(), "\"code\":\"E0504\""), "expected E0504 across parallel borrowck");
     debug.assert(test_kit.has(json1.as_slice(), "\"code\":\"E0505\""), "expected E0505 across parallel borrowck");

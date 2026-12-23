@@ -1055,6 +1055,7 @@ pub fn mir_txt(m: &mir.Mir, sg: &sigs.Sigs, ds: &decls.Decls, cut: &items.Items,
 }
 
 pub fn mir_txt_diag(m: &mir.Mir, dg: &mir_ext.MirDiag, sg: &sigs.Sigs, ds: &decls.Decls, cut: &items.Items, t: &lex.Tokens, tree: &ast.Ast) -> vec.Vec<u8> {
+    m.assert_whole();
     let tab = &sg.cx.tab;
     let mut nu = numbers(tab);
     let mut buf = vec.Vec::<u8>.new();

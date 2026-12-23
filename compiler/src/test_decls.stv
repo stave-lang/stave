@@ -3,6 +3,7 @@
 import decls;
 import resdiag;
 import test_kit;
+import test_resolve;
 import std.debug;
 import std.idx;
 import std.vec;
@@ -147,6 +148,60 @@ test fn duplicate_members_and_methods() {
     let e = o.item(o.module("main"), "E");
     let a = o.ds.step_member(e, o.sym("A"));
     debug.assert(o.ds.index.as_slice()[a as usize] == 0, "the first variant of a name");
+}
+
+fn numbered(o: &test_kit.Out, jobs: usize) -> (decls.Decls, resdiag.Rows) {
+    let mut rows = resdiag.Rows.new();
+    let ds = decls.build_in(&o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree, jobs, &mut rows);
+    return (ds, rows);
+}
+
+fn any_job_count_agrees(o: &test_kit.Out) {
+    let (a, r) = numbered(o, 1);
+    for jobs in [2usize, 3, 5, 80] {
+        let (b, q) = numbered(o, jobs);
+        debug.assert(a.kind.as_slice().eq(b.kind.as_slice()) && a.name.as_slice().eq(b.name.as_slice()) && a.parent.as_slice().eq(b.parent.as_slice()), "the decls do not depend on the number of jobs");
+        debug.assert(a.item.as_slice().eq(b.item.as_slice()) && a.node.as_slice().eq(b.node.as_slice()) && a.off.as_slice().eq(b.off.as_slice()) && a.item_decl.as_slice().eq(b.item_decl.as_slice()), "nor does their place");
+        debug.assert(a.mem_decl.as_slice().eq(b.mem_decl.as_slice()) && a.inh_decl.as_slice().eq(b.inh_decl.as_slice()) && a.tr_decl.as_slice().eq(b.tr_decl.as_slice()) && a.poisoned.as_slice().eq(b.poisoned.as_slice()), "nor do the member tables");
+        for m in 0..o.md.modules() {
+            for s in 0..o.nm.tab.len() {
+                let (x, y) = a.entry(m as% u32, s as% u32);
+                let (z, w) = b.entry(m as% u32, s as% u32);
+                debug.assert(x == z && y == w, "nor do the scopes");
+            }
+        }
+        debug.assert(test_resolve.same_diags(&r, &q), "nor do the diagnostics and their order");
+    }
+}
+
+test fn the_jobs_do_not_change_the_decls() {
+    any_job_count_agrees(&program());
+    any_job_count_agrees(&test_resolve.faulty());
+    let faults = "import gone;\nimport zone;\nextern \"D\" fn a(x: u32) {}\nstruct S { a: u32, a: u32 }\nimpl S { fn m() {} fn m() {} }\nfn bad(x: ) {}\nimpl Lost for { }\nextern \"stave\" fn b() {}\nfn S() {}\nenum E { A { x: u32, x: u32 }, B, A }\nfn last(x: ) {}\nfn gone() {}\nfn bad() {}\n";
+    let mut k = test_kit.kit();
+    let app = k.package("app", false, true, false);
+    k.file(app, "main", f"{faults}fn main() \{\}\n");
+    k.file(app, "a/b", faults);
+    k.file(app, "a", faults);
+    any_job_count_agrees(&k.run());
+}
+
+test fn decls_of_two_modules_named_alike() {
+    let mut k = test_kit.kit();
+    let app = k.package("app", false, true, false);
+    let lib = k.package("app2", false, false, true);
+    k.dep(app, "app2", lib);
+    let src = "import none;\npub fn f() {}\npub fn g() {}\npub struct f {}\nfn cut(x: ) {}\n";
+    k.file(app, "main", f"{src}fn main() \{\}\n");
+    k.file(app, "app2/x", src);
+    k.file(app, "x", src);
+    k.file(lib, "x", src);
+    let o = k.run();
+    any_job_count_agrees(&o);
+    for m in 0..o.md.modules() {
+        let f = o.item(m as% u32, "f");
+        debug.assert(o.ds.kind.as_slice()[f as usize] == decls.DK_FN && o.ds.module.as_slice()[f as usize] as usize == m, "each module has its own");
+    }
 }
 
 test fn is_fieldless_enum_cases() {

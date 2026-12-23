@@ -59,7 +59,8 @@ through the rows below.
 | `thread.join` | yes: arm `b` | join rule E1406; `block` | yes |
 | `thread.par_for`, `par_for_mut` | yes: the workers | join rule E1406; `block` | yes |
 | `thread.workers` (open, read of `/proc/self/cgroup` and `cpu.max` files, on the first call) | no | `io block` | n/a |
-| allocator lock (`runtime.alloc`, every allocation and free) | yes: another allocating thread | none needed: a leaf lock, held only around free-list work and `mmap`, never across a wait or another lock; `alloc` | yes |
+| allocator lock (`runtime.alloc`, every allocation and free) | yes: another allocating thread | none needed: held only around free-list work, `mmap` and the lock below, never across a wait; `alloc` | yes |
+| free-block lock (`runtime.alloc`, blocks of 48 to 256 KiB) | yes: another thread that allocates or frees one | none needed: a leaf lock around a list step; may be taken under the allocator lock, never the reverse; `alloc` | yes |
 | thread registry lock (`runtime.thread`, thread start and exit) | yes: another starting or exiting thread | none needed: a leaf lock around a table scan; part of `spawn` / join | yes |
 | a second panic while one is reported (`runtime.panic`) | yes: sleeps (futex wait) until the first report's `exit_group` | none; `trap` | no: the report write can wait on a full stderr pipe |
 | `io.print`, `eprint`, `write_all`, `FdWriter` (write) | only through a pipe whose reader is this process (inherited fd) | `io block` | no |

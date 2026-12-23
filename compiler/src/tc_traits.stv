@@ -1,11 +1,3 @@
-// The trait questions of the body checker (types/check, see `typeck`), asked of one
-// `traits.Traits` in rounds. A method lookup that needs a trait answer the last round did not
-// give asks for it (impl-applies goals, in the body's environment: its generic params' bounds
-// and `view` flags) and marks its body pending; the walk goes on with that call unknown, so one
-// round collects every question a body can ask so far. After a round, `solve` expands and
-// decides every goal asked, and the pending bodies are checked again from their start. A round
-// in which no body asks a new question is the last; a body still pending after `MAX_ROUNDS` is
-// not checked again (`last`): its lookups that still wait stay unknown, with no diagnostic.
 import consteval;
 import decls;
 import files;
@@ -22,8 +14,6 @@ import std.vec;
 
 const NONE: u32 = traits.NONE;
 const ERR: u32 = types.ERR;
-
-pub const MAX_ROUNDS: u32 = 64;
 
 // An impl-applies answer: no, yes (its generic arguments in `qargs`), not answered yet; and
 // for a bound (`bound_holds`) one not asked here: its arguments hold a `Self` no type was given
@@ -48,11 +38,7 @@ pub struct Tq {
     // the environment of the body being checked, once made
     env_ok: bool,
     env: u32,
-    // whether the body being checked asked a question that has no answer yet
-    pub pending: bool,
-    // the rounds solved so far, and whether this round is the last one allowed
-    pub round: u32,
-    pub last: bool,
+    spare: types.Table,
     // the generic arguments of the last impl that applied (3 words each); the bound methods of a
     // lookup; scratch goals
     pub qargs: vec.Vec<u32>,
@@ -74,9 +60,7 @@ pub fn new(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.M
         lay: layout.Layer.new(),
         env_ok: false,
         env: 0,
-        pending: false,
-        round: 0,
-        last: false,
+        spare: types.Table.new(),
         qargs: vec.Vec::<u32>.new(),
         bm: vec.Vec::<u32>.new(),
         ms: vec.Vec::<u32>.new(),
@@ -87,7 +71,6 @@ impl Tq {
     // A body's check starts: its environment is made on first use.
     pub fn begin(&mut self) {
         self.env_ok = false;
-        self.pending = false;
     }
 
     // The environment of the body with generic scope sc.
@@ -101,23 +84,15 @@ impl Tq {
 
     // Whether impl i applies to type t in environment e.
     pub fn applies(&mut self, sg: &mut sigs.Sigs, e: u32, i: u32, t: u32) -> u8 {
-        let mut tab = mem.replace(&mut sg.cx.tab, types.Table.new());
+        if self.tr.misses(&sg.cx.tab, i, t) { return A_NO; }
         self.ms.clear();
-        let ok = self.tr.applies_env(&mut tab, sg, e, i, t, &mut self.ms, &mut self.qargs);
-        sg.cx.tab = tab;
+        mem.swap(&mut sg.cx.tab, &mut self.spare);
+        let ok = self.tr.applies_env(&mut self.spare, sg, e, i, t, &mut self.ms, &mut self.qargs);
+        mem.swap(&mut sg.cx.tab, &mut self.spare);
         if !ok { return A_NO; }
-        let mut wait = false;
         for k in 0..self.ms.len() {
             let g = self.ms.as_slice()[k];
-            if !self.tr.decided(g) {
-                wait = true;
-            } else if !self.tr.is(g) {
-                return A_NO;
-            }
-        }
-        if wait {
-            self.pending = true;
-            return A_WAIT;
+            if !self.answer(sg, g) { return A_NO; }
         }
         return A_YES;
     }
@@ -136,13 +111,20 @@ impl Tq {
         return self.holds_args(sg, e, t, tr, none.as_slice());
     }
 
+    pub fn holds_now(&mut self, sg: &mut sigs.Sigs, e: u32, t: u32, tr: u32) -> u8 {
+        let none = vec.Vec::<u32>.new();
+        return self.holds_args_now(sg, e, t, tr, none.as_slice());
+    }
+
+    pub fn holds_args_now(&mut self, sg: &mut sigs.Sigs, e: u32, t: u32, tr: u32, args: &[u32]) -> u8 {
+        let g = self.tr.goal_env(&sg.cx.tab, e, t, tr, args);
+        return if self.answer(sg, g) then A_YES else A_NO;
+    }
+
     // Whether type t implements trait tr with `args` (3 words each) in environment e.
     pub fn holds_args(&mut self, sg: &sigs.Sigs, e: u32, t: u32, tr: u32, args: &[u32]) -> u8 {
         let g = self.tr.goal_env(&sg.cx.tab, e, t, tr, args);
-        if !self.tr.decided(g) {
-            self.pending = true;
-            return A_WAIT;
-        }
+        if !self.tr.decided(g) { return A_WAIT; }
         return if self.tr.is(g) then A_YES else A_NO;
     }
 
@@ -152,7 +134,7 @@ impl Tq {
     pub fn bound_holds(&mut self, sg: &mut sigs.Sigs, e: u32, v: u32, bx: usize, sub_args: &[u32], sf: u32) -> u8 {
         let tr = sg.b_trait.as_slice()[bx];
         let ba = sg.b_args.row(bx);
-        if ba.len() == 0 { return self.holds(sg, e, v, tr); }
+        if ba.len() == 0 { return self.holds_now(sg, e, v, tr); }
         let mut raw = vec.Vec::<u32>.new();
         raw.extend_from_slice(ba);
         let mut bargs = vec.Vec::<u32>.new();
@@ -170,7 +152,7 @@ impl Tq {
             }
             k = k + 3;
         }
-        return self.holds_args(sg, e, v, tr, bargs.as_slice());
+        return self.holds_args_now(sg, e, v, tr, bargs.as_slice());
     }
 
     // Whether type t (no generic params) has a layout, stage0's `layout_of`.
@@ -189,12 +171,24 @@ impl Tq {
         return (true, self.lay.ly.size.as_slice()[t as usize], self.lay.ly.aln.as_slice()[t as usize]);
     }
 
+    fn answer(&mut self, sg: &mut sigs.Sigs, g: u32) -> bool {
+        if !self.tr.decided(g) { self.solve(sg); }
+        return self.tr.is(g);
+    }
+
     // Expands and decides every goal asked so far.
     pub fn solve(&mut self, sg: &mut sigs.Sigs) {
-        let mut tab = mem.replace(&mut sg.cx.tab, types.Table.new());
-        self.tr.expand(&mut tab, sg, &self.sh, &mut self.pa);
+        let refused = sg.cx.tab.refused;
+        let (any_view, view_refused, matched) = (self.tr.any_view, self.tr.view_refused, self.tr.matched);
+        self.tr.any_view = false;
+        mem.swap(&mut sg.cx.tab, &mut self.spare);
+        self.tr.expand(&mut self.spare, sg, &self.sh, &mut self.pa);
         self.tr.solve();
-        sg.cx.tab = tab;
+        mem.swap(&mut sg.cx.tab, &mut self.spare);
+        self.tr.any_view = any_view;
+        self.tr.view_refused = view_refused;
+        self.tr.matched = matched;
+        sg.cx.tab.refused = refused;
     }
 }
 

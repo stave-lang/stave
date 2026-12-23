@@ -25,6 +25,14 @@ const WI_VAL: u8 = 0;
 const WI_REP_FIN: u8 = 1;
 const WI_DAG_FIN: u8 = 2;
 
+fn scalar_kind(tag: u8) -> u8 {
+    if tag == types.TK_INT { return consteval.VK_INT; }
+    if tag == types.TK_FLOAT { return consteval.VK_FLOAT; }
+    if tag == types.TK_BOOL { return consteval.VK_BOOL; }
+    if tag == types.TK_CHAR { return consteval.VK_CHAR; }
+    return consteval.VK_NONE;
+}
+
 impl lw.Lower {
     pub fn static_image(&mut self, x: &lw.In, m: &mut model.Module, d: u32) -> bool {
         self.decl = d;
@@ -256,6 +264,22 @@ impl lw.Lower {
                     s_vid.push(vid);
                     s_off.push(off);
                     s_aux.push(refs0);
+                    let want = scalar_kind(self.tab.tag_of(elem));
+                    if want != consteval.VK_NONE && !(want == consteval.VK_FLOAT && (self.tab.a_of(elem) == 0 || self.tab.a_of(elem) == 3)) {
+                        let img = image.as_mut_slice();
+                        for k in 0..kids.len() {
+                            if pool.kind_of(kids[k]) != want {
+                                self.internal(NONE, "a const value that does not have the shape of its type");
+                                return false;
+                            }
+                            let (vn, vm) = pool.scalar_of(kids[k]);
+                            if !put_le(img, off + (k as u64) * stride, stride, if vn then 0u64 -% vm else vm) {
+                                self.internal(NONE, "a scalar that does not fit a static's image");
+                                return false;
+                            }
+                        }
+                        continue;
+                    }
                     let mut k = kids.len();
                     while k > 0 {
                         k = k - 1;

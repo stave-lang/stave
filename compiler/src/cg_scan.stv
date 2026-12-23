@@ -1,0 +1,606 @@
+import cg_body;
+import cg_drops;
+import cg_whole;
+import decls;
+import generated.node_kinds;
+import generated.terminals;
+import inst;
+import tc_facts;
+import tc_rows;
+import ir.types;
+import prims.col;
+import prims.par;
+import std.idx;
+import std.mem;
+import std.thread;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+const UNK: u32 = tc_rows.UNK;
+const ERR: u32 = types.ERR;
+
+pub const A_NONE: u8 = 0;
+pub const A_SCALAR: u8 = 1;
+pub const A_OPEN: u8 = 2;
+pub const A_LOST: u8 = 3;
+pub const A_ARGS: u8 = 4;
+pub const A_CALL: u8 = 5;
+pub const A_TEXT: u8 = 6;
+
+pub const ARM_NONE: u8 = 0;
+pub const ARM_DEAD: u8 = 1;
+pub const ARM_UNK: u8 = 2;
+
+const NEW: u8 = 0;
+const YES: u8 = 1;
+const NO: u8 = 2;
+
+pub const PAR_ROWS: usize = 100000;
+
+pub struct Text {
+    pub as_str: u32,
+    pub new: u32,
+    pub push: u32,
+    pub display: u32,
+    pub ty: u32,
+}
+impl Copy for Text {}
+
+impl Text {
+    pub fn none() -> Text {
+        return Text.{ as_str: NONE, new: NONE, push: NONE, display: NONE, ty: NONE };
+    }
+}
+
+pub struct Step {
+    pub what: u8,
+    pub cover: u8,
+    pub recv: bool,
+    pub dead: bool,
+    pub c: u32,
+    pub r: u32,
+    pub site: u32,
+    pub words: u32,
+}
+impl Copy for Step {}
+
+fn text_step(c: u32, tok: u32) -> Step {
+    return Step.{ what: A_TEXT, cover: cg_whole.COVER_NONE, recv: false, dead: false, c: c, r: NONE, site: tok, words: 0 };
+}
+
+pub fn step_of(x: &cg_drops.In, st: &mut inst.St, tx: &Text, r: usize) -> Step {
+    let k = x.fx.kind.as_slice()[r];
+    let tok = x.fx.tok.as_slice()[r];
+    let c = x.fx.decl.as_slice()[r];
+    let paren = x.ix.tk(tok) == terminals.T_L_PAREN;
+    let mut s = Step.{ what: A_NONE, cover: cg_whole.COVER_NONE, recv: false, dead: false, c: c, r: r as% u32, site: tok, words: 0 };
+    if k == tc_facts.T_UNK {
+        s.what = A_OPEN;
+        return s;
+    }
+    let mut a = (A_NONE, NONE);
+    if k == tc_facts.T_FN && paren {
+        s.cover = cg_whole.COVER_ALL;
+        s.site = cg_whole.callee_name(x.ix, tok);
+        a = call_answer(x, st, r, c, false);
+    } else if k == tc_facts.T_METHOD || k == tc_facts.T_NEXT {
+        s.cover = cg_whole.COVER_ARGS;
+        s.recv = true;
+        a = call_answer(x, st, r, c, true);
+    } else if k == tc_facts.T_TRAIT {
+        if paren { s.cover = cg_whole.COVER_ALL; }
+        s.site = cg_whole.callee_name(x.ix, tok);
+        a = trait_answer(x, st, r, c);
+    } else if k == tc_facts.T_OP {
+        s.recv = true;
+        s.c = x.fx.meth.as_slice()[r];
+        a = call_answer(x, st, r, s.c, true);
+    } else if k == tc_facts.T_DISPLAY {
+        a = display_answer(x, st, tx, r, c);
+    }
+    let (what, m) = a;
+    s.what = what;
+    if what == A_CALL { s.c = m; }
+    return s;
+}
+
+fn call_answer(x: &cg_drops.In, st: &mut inst.St, r: usize, c: u32, recv: bool) -> (u8, u32) {
+    if c == NONE || c as usize >= x.ds.decls() { return (A_OPEN, NONE); }
+    if x.ds.kind.as_slice()[c as usize] == decls.DK_TRAIT_METHOD { return trait_answer(x, st, r, c); }
+    let (par, own) = x.ix.gens(c);
+    if par + own == 0 || (x.whole_builtins && (x.ds.flags.as_slice()[c as usize] & decls.F_DISPATCH) != 0) {
+        st.cargs.clear();
+        return (A_CALL, c);
+    }
+    return if inst.callee_args(x.ix, &x.sg.cx.tab, st, r, c, recv) then (A_CALL, c) else (A_ARGS, c);
+}
+
+fn trait_answer(x: &cg_drops.In, st: &mut inst.St, r: usize, c: u32) -> (u8, u32) {
+    if c == NONE || c as usize >= x.ds.decls() { return (A_OPEN, NONE); }
+    let tr = x.ds.parent.as_slice()[c as usize];
+    let (par, own) = x.ix.gens(c);
+    let self_t = x.ix.sub(&x.sg.cx.tab, st, x.fx.ty.as_slice()[r]);
+    if tr == NONE || self_t == NONE || self_t == UNK || self_t == ERR || (!x.whole_builtins && par > 0) { return (A_OPEN, NONE); }
+    let (found, m) = if par > 0 then inst.trait_method_with_args(x.ix, &x.sg.cx.tab, st, r, c, tr, par, own, self_t) else inst.trait_method(x.ix, &x.sg.cx.tab, st, r, c, tr, par, own, self_t);
+    if found == inst.TM_SCALAR { return (A_SCALAR, NONE); }
+    return if found == inst.TM_FOUND then (A_CALL, m) else (A_OPEN, NONE);
+}
+
+fn display_answer(x: &cg_drops.In, st: &mut inst.St, tx: &Text, r: usize, c: u32) -> (u8, u32) {
+    if c == NONE || tx.display == NONE || tx.ty == NONE { return (A_LOST, NONE); }
+    let self_t = x.ix.sub(&x.sg.cx.tab, st, x.fx.ty.as_slice()[r]);
+    let (found, m) = inst.trait_method_display(x.ix, &x.sg.cx.tab, st, c, tx.display, self_t, tx.ty);
+    if found == inst.TM_SCALAR { return (A_NONE, NONE); }
+    return if found == inst.TM_FOUND then (A_CALL, m) else (A_LOST, NONE);
+}
+
+pub fn const_arm(x: &cg_drops.In, st: &mut inst.St, base: usize, r: usize, decide: bool) -> (u8, u32, u32) {
+    let ks = x.tree.kids.row(r);
+    if ks.len() < 2 { return (ARM_NONE, 0, 0); }
+    let (form, neg, qr) = inst.cond_form(x.ix, base, base + ks[0] as usize);
+    if form == inst.CF_NONE { return (ARM_NONE, 0, 0); }
+    let v = if decide then inst.cond_value(x.ix, &x.sg.cx.tab, st, form, neg, qr) else 2u8;
+    if v == 2 { return (ARM_UNK, 0, 0); }
+    let arm = if v == 1 then 2usize else 1usize;
+    if arm >= ks.len() { return (ARM_NONE, 0, 0); }
+    let e = base + ks[arm] as usize;
+    return (ARM_DEAD, x.tree.tok.as_slice()[e], x.tree.tok_end.as_slice()[e]);
+}
+
+pub fn open_calls(x: &cg_drops.In, base: usize, r: usize, out: &mut vec.Vec<u32>) {
+    let tree = x.tree;
+    let ks = tree.kids.row(r);
+    if ks.len() == 0 { return; }
+    let z = tree.tok_end.as_slice()[r];
+    let mut kid: usize = 1;
+    let mut p = tree.tok_end.as_slice()[base + ks[0] as usize];
+    while p < z {
+        while kid < ks.len() && tree.tok.as_slice()[base + ks[kid] as usize] < p {
+            kid = kid + 1;
+        }
+        if kid < ks.len() {
+            let ck = base + ks[kid] as usize;
+            let end_t = tree.tok_end.as_slice()[ck];
+            if tree.kind.as_slice()[ck] == node_kinds.KIND_GENERIC_ARGS && tree.tok.as_slice()[ck] == p && end_t > p {
+                p = end_t;
+                kid = kid + 1;
+                continue;
+            }
+        }
+        let k = x.ix.tk(p);
+        if k == terminals.T_L_PAREN && !has_row(x, p) { out.push(p); }
+        if k == terminals.T_L_PAREN || k == terminals.T_L_BRACKET || k == terminals.T_L_BRACE || k == terminals.T_DOT_L_BRACE { p = x.ix.mate(p); }
+        p = p + 1;
+    }
+}
+
+fn has_row(x: &cg_drops.In, p: u32) -> bool {
+    let (lo, hi) = x.fx.at(p);
+    if hi > lo { return true; }
+    let name = cg_whole.callee_name(x.ix, p);
+    if name == NONE || x.ix.tk(name) != terminals.T_IDENT { return false; }
+    let (lo2, hi2) = x.fx.at(name);
+    for q in lo2..hi2 {
+        let rk = x.fx.kind.as_slice()[q];
+        if rk == tc_facts.T_METHOD || rk == tc_facts.T_BUILTIN || rk == tc_facts.T_KERNEL_LAUNCH { return true; }
+    }
+    return false;
+}
+
+const M_PRIMARY: u8 = 1;
+const M_STMT: u8 = 2;
+const M_IF: u8 = 3;
+const M_BIND: u8 = 4;
+const M_CAST: u8 = 5;
+const M_CHAIN: u8 = 6;
+const M_TYPE: u8 = 7;
+
+pub struct Marks {
+    class: [u8; 256],
+    pub lits: vec.Vec<u32>,
+    pub strs: vec.Vec<u32>,
+    pub unks: vec.Vec<u32>,
+    pub fmts: vec.Vec<u32>,
+    pub ifs: vec.Vec<u32>,
+    pub binds: vec.Vec<u32>,
+    pub casts: vec.Vec<u32>,
+    pub chains: vec.Vec<u32>,
+}
+
+impl Marks {
+    pub fn new() -> Marks {
+        let mut class: [u8; 256] = [0; 256];
+        class[node_kinds.KIND_PRIMARY as usize] = M_PRIMARY;
+        class[node_kinds.KIND_STMT as usize] = M_STMT;
+        class[node_kinds.KIND_IF_STMT as usize] = M_IF;
+        class[node_kinds.KIND_IF_EXPR as usize] = M_IF;
+        class[node_kinds.KIND_PARAM as usize] = M_BIND;
+        class[node_kinds.KIND_SELF_PARAM as usize] = M_BIND;
+        class[node_kinds.KIND_FIELD_PAT as usize] = M_BIND;
+        class[node_kinds.KIND_PATTERN as usize] = M_BIND;
+        class[node_kinds.KIND_CAST as usize] = M_CAST;
+        class[node_kinds.KIND_POSTFIX as usize] = M_CHAIN;
+        class[node_kinds.KIND_TYPE as usize] = M_TYPE;
+        class[node_kinds.KIND_GENERIC_ARGS as usize] = M_TYPE;
+        class[node_kinds.KIND_GENERIC_ARG as usize] = M_TYPE;
+        return Marks.{
+            class: class,
+            lits: vec.Vec::<u32>.new(),
+            strs: vec.Vec::<u32>.new(),
+            unks: vec.Vec::<u32>.new(),
+            fmts: vec.Vec::<u32>.new(),
+            ifs: vec.Vec::<u32>.new(),
+            binds: vec.Vec::<u32>.new(),
+            casts: vec.Vec::<u32>.new(),
+            chains: vec.Vec::<u32>.new(),
+        };
+    }
+
+    pub fn read(&mut self, x: &cg_drops.In, lo: usize, top: usize) {
+        self.lits.clear();
+        self.strs.clear();
+        self.unks.clear();
+        self.fmts.clear();
+        self.ifs.clear();
+        self.binds.clear();
+        self.casts.clear();
+        self.chains.clear();
+        let kinds = &x.tree.kind.as_slice()[lo..top];
+        let toks = &x.tree.tok.as_slice()[lo..top];
+        let cos = &x.fx.co.as_slice()[lo..top];
+        for i in 0..kinds.len() {
+            let r = (lo + i) as% u32;
+            let ck = cos[i] & tc_facts.C_KIND;
+            if ck == tc_facts.C_STRING_STR || ck == tc_facts.C_FMT_STR {
+                self.strs.push(toks[i]);
+            } else if ck == tc_facts.C_UNK {
+                self.unks.push(r);
+            }
+            let m = self.class[kinds[i] as usize];
+            if m == 0 { continue; }
+            if m == M_PRIMARY {
+                let k = x.ix.tk(toks[i]);
+                if k == terminals.T_KW_FN { self.lits.push(r); }
+                if k == terminals.T_FMT_LIT { self.fmts.push(toks[i]); }
+            } else if m == M_CHAIN {
+                self.chains.push(r);
+            } else if m == M_TYPE {
+                let first = r - x.tree.size.as_slice()[r as usize];
+                while self.chains.len() > 0 && self.chains.as_slice()[self.chains.len() - 1] >= first {
+                    self.chains.truncate(self.chains.len() - 1);
+                }
+            } else if m == M_BIND {
+                if cg_drops.binds(x.t, kinds[i], toks[i]) { self.binds.push(r); }
+            } else if m == M_IF {
+                self.ifs.push(r);
+            } else if m == M_CAST {
+                self.casts.push(r);
+            } else if x.ix.tk(toks[i]) == terminals.T_KW_SPAWN {
+                self.lits.push(r);
+            }
+        }
+    }
+
+    pub fn text(&self, tx: &Text, out: &mut vec.Vec<Step>) {
+        out.clear();
+        for i in 0..self.strs.len() {
+            if tx.as_str != NONE { out.push(text_step(tx.as_str, self.strs.as_slice()[i])); }
+        }
+        for i in 0..self.fmts.len() {
+            if tx.new != NONE { out.push(text_step(tx.new, self.fmts.as_slice()[i])); }
+            if tx.push != NONE { out.push(text_step(tx.push, self.fmts.as_slice()[i])); }
+        }
+    }
+}
+
+pub struct Body {
+    pub steps: u32,
+    pub words: u32,
+    pub drops: u32,
+    pub missing: u32,
+    pub casts: u32,
+    pub open: bool,
+    pub unk: bool,
+    pub fits: bool,
+    pub free: bool,
+    pub done: bool,
+}
+impl Copy for Body {}
+
+const NO_BODY: Body = Body.{ steps: 0, words: 0, drops: 0, missing: 0, casts: 0, open: false, unk: false, fits: false, free: false, done: false };
+
+pub struct Found {
+    pub bodies: vec.Vec<Body>,
+    pub steps: vec.Vec<Step>,
+    pub words: vec.Vec<u32>,
+    pub g_ty: vec.Vec<u32>,
+    pub g_site: vec.Vec<u32>,
+    pub g_first: vec.Vec<u32>,
+    pub missing: vec.Vec<u32>,
+    pub casts: vec.Vec<u32>,
+}
+
+impl Found {
+    fn new() -> Found {
+        return Found.{
+            bodies: vec.Vec::<Body>.new(),
+            steps: vec.Vec::<Step>.new(),
+            words: vec.Vec::<u32>.new(),
+            g_ty: vec.Vec::<u32>.new(),
+            g_site: vec.Vec::<u32>.new(),
+            g_first: vec.Vec::<u32>.new(),
+            missing: vec.Vec::<u32>.new(),
+            casts: vec.Vec::<u32>.new(),
+        };
+    }
+
+    fn end(&mut self, with: Body) {
+        let mut b = with;
+        b.steps = self.steps.len() as% u32;
+        b.words = self.words.len() as% u32;
+        b.drops = self.g_ty.len() as% u32;
+        b.missing = self.missing.len() as% u32;
+        b.casts = self.casts.len() as% u32;
+        self.bodies.push(b);
+    }
+
+    pub fn body(&self, b: usize) -> (Body, Body) {
+        return (if b == 0 then NO_BODY else self.bodies.as_slice()[b - 1], self.bodies.as_slice()[b]);
+    }
+}
+
+struct Lane {
+    lo: usize,
+    hi: usize,
+    at: usize,
+    ix: Option<inst.St>,
+    marks: Marks,
+    ranges: cg_whole.BodyRanges,
+    drops: cg_drops.BodyDrops,
+    text: vec.Vec<Step>,
+    calls: vec.Vec<u32>,
+    out: Found,
+}
+
+impl Lane {
+    fn new() -> Lane {
+        return Lane.{
+            lo: 0,
+            hi: 0,
+            at: 0,
+            ix: Option.None,
+            marks: Marks.new(),
+            ranges: cg_whole.BodyRanges.new(),
+            drops: cg_drops.BodyDrops.new(),
+            text: vec.Vec::<Step>.new(),
+            calls: vec.Vec::<u32>.new(),
+            out: Found.new(),
+        };
+    }
+}
+
+pub view struct Src {
+    pub x: cg_drops.In,
+    pub text: Text,
+    pub body: cg_body.Src,
+    pub ub: &[u64],
+    pub rlo: &[u32],
+    pub rows: &[u32],
+}
+
+fn scan(s: &Src, fit: u8, w: &mut Lane, st: &mut inst.St, d: u32, rows: &[u32], args: &[u32]) {
+    let x = &s.x;
+    let tree = x.tree;
+    st.enter(args);
+    let base = tree.item_node.as_slice()[x.ds.item.as_slice()[d as usize] as usize] as usize;
+    let top = base + x.ds.node.as_slice()[d as usize] as usize;
+    let mut open = [false];
+    let mut done = true;
+    w.marks.read(x, top - tree.size.as_slice()[top] as usize, top);
+    w.ranges.live();
+    for i in 0..w.marks.ifs.len() {
+        let (v, a, z) = const_arm(x, st, base, w.marks.ifs.as_slice()[i] as usize, true);
+        if v == ARM_DEAD { w.ranges.kill(0, a, z); }
+        if v == ARM_UNK {
+            open[0] = true;
+            done = false;
+        }
+    }
+    w.calls.clear();
+    for i in 0..w.marks.chains.len() {
+        open_calls(x, base, w.marks.chains.as_slice()[i] as usize, &mut w.calls);
+    }
+    if w.calls.len() > 0 { open[0] = true; }
+    let text = &mut w.text;
+    w.marks.text(&s.text, text);
+    for i in 0..text.len() {
+        let mut p = text.as_slice()[i];
+        if cg_whole.is_dead(&w.ranges, 0, p.site) { continue; }
+        p.words = w.out.words.len() as% u32;
+        w.out.steps.push(p);
+    }
+    for i in 0..rows.len() {
+        let r = rows[i] as usize;
+        let mut p = step_of(x, st, &s.text, r);
+        if p.what == A_NONE || p.what == A_SCALAR { continue; }
+        p.dead = cg_whole.is_dead(&w.ranges, 0, x.fx.tok.as_slice()[r]);
+        if p.what == A_CALL { w.out.words.extend_from_slice(st.cargs.as_slice()); } else { done = false; }
+        p.words = w.out.words.len() as% u32;
+        w.out.steps.push(p);
+    }
+    let unk = cg_drops.collect_body_drops(x, &mut w.drops, st, &w.ranges, &mut open, w.marks.binds.as_slice(), 0, rows);
+    w.out.g_ty.extend_from_slice(w.drops.grp_ty.as_slice());
+    w.out.g_site.extend_from_slice(w.drops.grp_site.as_slice());
+    w.out.g_first.extend_from_slice(w.drops.grp_first.as_slice());
+    w.out.missing.extend_from_slice(w.drops.missing.as_slice());
+    if x.ix.pkg_kind(d) == inst.PK_USER {
+        for i in 0..w.marks.casts.len() {
+            let r = w.marks.casts.as_slice()[i];
+            if !cg_whole.in_dead_arm(&w.ranges, tree.tok.as_slice()[r as usize]) { w.out.casts.push(r); }
+        }
+    }
+    let fits = if fit == NEW then cg_drops.within_limits(x, st, s.ub, d) else fit == YES;
+    let mut b = NO_BODY;
+    b.open = open[0];
+    b.unk = unk;
+    b.fits = fits;
+    b.free = true;
+    b.done = done && !unk;
+    w.out.end(b);
+}
+
+fn scan_lane(s: &Src, fit: &[u8], free: &[u8], decl: &[u32], keys: &inst.Keys, jobs: &[u32], w: &mut Lane) {
+    w.at = w.out.bodies.len();
+    let mut ix = mem.replace(&mut w.ix, Option.None);
+    if ix.is_none() { ix = Option.Some(inst.St.new(0, s.x.ds)); }
+    match &mut ix {
+        Option.Some(st) => {
+            for j in w.lo..w.hi {
+                let n = jobs[j];
+                let d = decl[n as usize];
+                let rows = &s.rows[s.rlo[d as usize] as usize..s.rlo[d as usize + 1] as usize];
+                if free[d as usize] == NEW && !cg_body.free_decl(&s.body, d, rows) {
+                    w.out.end(NO_BODY);
+                    continue;
+                }
+                scan(s, fit[d as usize], w, st, d, rows, keys.args_of(n));
+            }
+        }
+        Option.None => {}
+    }
+    w.ix = ix;
+}
+
+pub struct Scans {
+    lanes: vec.Vec<Lane>,
+    par_rows: usize,
+    lane: vec.Vec<u32>,
+    at: vec.Vec<u32>,
+    of_decl: vec.Vec<u32>,
+    keys: inst.Keys,
+    kdecl: vec.Vec<u32>,
+    kscan: vec.Vec<u32>,
+    fit: vec.Vec<u8>,
+    free: vec.Vec<u8>,
+}
+
+impl Scans {
+    pub fn new(nd: usize, par_rows: usize) -> Scans {
+        return Scans.{
+            lanes: vec.Vec::<Lane>.new(),
+            par_rows: par_rows,
+            lane: vec.Vec::<u32>.new(),
+            at: vec.Vec::<u32>.new(),
+            of_decl: col.filled(nd, NONE),
+            keys: inst.Keys.new(nd),
+            kdecl: vec.Vec::<u32>.new(),
+            kscan: vec.Vec::<u32>.new(),
+            fit: col.filled(nd, NEW),
+            free: col.filled(nd, NEW),
+        };
+    }
+
+    pub fn may_be_free(&self, d: u32) -> bool {
+        return self.free.as_slice()[d as usize] != NO;
+    }
+
+    pub fn next_read(&mut self) {
+        for d in 0..self.fit.len() {
+            if self.fit.as_slice()[d] == NO { self.fit.as_mut_slice()[d] = NEW; }
+        }
+    }
+
+    pub fn fits(&mut self, x: &cg_drops.In, st: &mut inst.St, ub: &[u64], d: u32) -> bool {
+        if self.fit.as_slice()[d as usize] == NEW { self.note_fit(d, cg_drops.within_limits(x, st, ub, d)); }
+        return self.fit.as_slice()[d as usize] == YES;
+    }
+
+    fn note_fit(&mut self, d: u32, yes: bool) {
+        self.fit.as_mut_slice()[d as usize] = if yes then YES else NO;
+    }
+
+    pub fn found(&self, id: u32) -> (&Found, usize) from self {
+        return (&self.lanes.as_slice()[self.lane.as_slice()[id as usize] as usize].out, self.at.as_slice()[id as usize] as usize);
+    }
+
+    fn kept(&self, d: u32, args: &[u32]) -> (u32, u32) {
+        if args.len() == 0 { return (NONE, self.of_decl.as_slice()[d as usize]); }
+        let k = self.keys.find(self.kdecl.as_slice(), d, args);
+        return (k, if k == NONE then NONE else self.kscan.as_slice()[k as usize]);
+    }
+
+    fn keep(&mut self, d: u32, args: &[u32], id: u32) {
+        let (k, _) = self.kept(d, args);
+        if args.len() == 0 {
+            self.of_decl.as_mut_slice()[d as usize] = id;
+        } else if k != NONE {
+            self.kscan.as_mut_slice()[k as usize] = id;
+        } else {
+            let v = self.kdecl.len() as% u32;
+            self.keys.add_node();
+            self.kdecl.push(d);
+            self.kscan.push(id);
+            self.keys.insert(v, d, args);
+        }
+    }
+
+    pub fn read(&mut self, s: &Src, decl: &[u32], keys: &inst.Keys, nodes: &[u32], ids: &mut [u32]) {
+        let tree = s.x.tree;
+        let mut jobs = vec.Vec::<u32>.new();
+        let mut cost = vec.Vec::<u64>.new();
+        let mut total: u64 = 0;
+        for i in 0..nodes.len() {
+            let n = nodes[i];
+            let d = decl[n as usize] as usize;
+            let (_, id) = self.kept(d as% u32, keys.args_of(n));
+            if id != NONE {
+                let (f, b) = self.found(id);
+                if f.bodies.as_slice()[b].done {
+                    ids[n as usize] = id;
+                    continue;
+                }
+            }
+            jobs.push(n);
+            total = total + 1 + tree.size.as_slice()[tree.item_node.as_slice()[s.x.ds.item.as_slice()[d] as usize] as usize + s.x.ds.node.as_slice()[d] as usize] as u64;
+            cost.push(total);
+        }
+        if jobs.len() == 0 { return; }
+        let lanes = if total < self.par_rows as u64 then 1usize else par.workers(jobs.len());
+        let runs = cg_whole.even_runs(cost.as_slice(), 0, lanes);
+        let nl = runs.len();
+        for k in 0..nl {
+            if k == self.lanes.len() { self.lanes.push(Lane.new()); }
+            let w = &mut self.lanes.as_mut_slice()[k];
+            let (lo, hi) = runs.as_slice()[k];
+            w.lo = lo;
+            w.hi = hi;
+        }
+        let fit = self.fit.as_slice();
+        let free = self.free.as_slice();
+        let js = jobs.as_slice();
+        if nl == 1 {
+            scan_lane(s, fit, free, decl, keys, js, &mut self.lanes.as_mut_slice()[0]);
+        } else {
+            thread.par_for_mut(&mut self.lanes.as_mut_slice()[0..nl], fn(_k: usize, w: &mut Lane) {
+                scan_lane(s, fit, free, decl, keys, js, w);
+            });
+        }
+        for k in 0..nl {
+            let (lo, hi, at) = (self.lanes.as_slice()[k].lo, self.lanes.as_slice()[k].hi, self.lanes.as_slice()[k].at);
+            for q in lo..hi {
+                let n = jobs.as_slice()[q];
+                let d = decl[n as usize];
+                let b = at + q - lo;
+                let id = self.at.len() as% u32;
+                let body = self.lanes.as_slice()[k].out.bodies.as_slice()[b];
+                self.free.as_mut_slice()[d as usize] = if body.free then YES else NO;
+                if !body.free { continue; }
+                self.lane.push(k as% u32);
+                self.at.push(b as% u32);
+                self.note_fit(d, body.fits);
+                self.keep(d, keys.args_of(n), id);
+                ids[n as usize] = id;
+            }
+        }
+    }
+}

@@ -5,7 +5,6 @@ import cg_flow;
 import cg_meta_st;
 import cg_scc;
 import cg_whole;
-import decls;
 import inst;
 import ir.types;
 import ir.umap;
@@ -369,49 +368,25 @@ pub fn finish_graph(s: &mut cg_meta_st.State) -> cg_meta_st.RankGraph {
         clean_calls.push(c);
     }
     let ne = s.e_from.len();
-    let mut bkt_lo = col.filled(n + 1, 0u32);
-    for i in 0..ne {
-        let f = s.e_from.as_slice()[i] as usize;
-        let bv = bkt_lo.as_slice()[f + 1] + 1;
-        bkt_lo.as_mut_slice()[f + 1] = bv;
-    }
-    for i in 0..n {
-        let bv = bkt_lo.as_slice()[i + 1] + bkt_lo.as_slice()[i];
-        bkt_lo.as_mut_slice()[i + 1] = bv;
-    }
-    let mut fill = vec.Vec::<u32>.with_capacity(n + 1);
-    fill.extend_from_slice(bkt_lo.as_slice());
-    let mut slots = col.filled(ne, 0u32);
-    for i in 0..ne {
-        let f = s.e_from.as_slice()[i] as usize;
-        let fv = fill.as_slice()[f];
-        slots.as_mut_slice()[fv as usize] = i as% u32;
-        fill.as_mut_slice()[f] = fv + 1;
-    }
+    let mut keys = vec.Vec::<u64>.with_capacity(ne);
+    for i in 0..ne { keys.push(search.pair(s.e_from.as_slice()[i], s.e_to.as_slice()[i])); }
+    let perm = sort.sort_perm(keys.as_slice());
     let mut lo = col.filled(n + 1, 0u32);
     let mut to = vec.Vec::<u32>.new();
     let mut site = vec.Vec::<u32>.new();
     let mut ek = vec.Vec::<u8>.new();
-    let mut v_keys = vec.Vec::<u64>.new();
-    for v in 0..n {
-        lo.as_mut_slice()[v] = to.len() as% u32;
-        let a = bkt_lo.as_slice()[v] as usize;
-        let b = bkt_lo.as_slice()[v + 1] as usize;
-        v_keys.clear();
-        for pos in a..b { v_keys.push(search.pair(s.e_to.as_slice()[slots.as_slice()[pos] as usize], (pos - a) as% u32)); }
-        let vp = sort.sort_perm(v_keys.as_slice());
-        let mut last = NONE;
-        for q in 0..vp.len() {
-            let ei = slots.as_slice()[a + vp.as_slice()[q] as usize] as usize;
-            let tg = s.e_to.as_slice()[ei];
-            if tg == last { continue; }
-            last = tg;
-            to.push(tg);
-            site.push(s.e_site.as_slice()[ei]);
-            ek.push(s.e_kind.as_slice()[ei]);
-        }
+    for q in 0..ne {
+        let ei = perm.as_slice()[q] as usize;
+        if q > 0 && keys.as_slice()[ei] == keys.as_slice()[perm.as_slice()[q - 1] as usize] { continue; }
+        to.push(s.e_to.as_slice()[ei]);
+        site.push(s.e_site.as_slice()[ei]);
+        ek.push(s.e_kind.as_slice()[ei]);
+        lo.as_mut_slice()[s.e_from.as_slice()[ei] as usize + 1] = to.len() as% u32;
     }
-    lo.as_mut_slice()[n] = to.len() as% u32;
+    for v in 0..n {
+        let at = lo.as_slice()[v];
+        if lo.as_slice()[v + 1] < at { lo.as_mut_slice()[v + 1] = at; }
+    }
     s.ag.lo = lo;
     s.ag.to = to;
     s.ag.site = site;

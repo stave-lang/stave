@@ -91,10 +91,12 @@ pub struct Accesses {
     pub pb: vec.Vec<u64>,
     pub phas_base: vec.Vec<bool>,
     pub pbase: vec.Vec<u32>,
+    keep: bool,
 }
 
-pub fn accesses_new() -> Accesses {
+fn accesses_kept(keep: bool) -> Accesses {
     return Accesses.{
+        keep: keep,
         func: vec.Vec::<u32>.new(),
         inst: vec.Vec::<u32>.new(),
         kind: vec.Vec::<u8>.new(),
@@ -549,11 +551,21 @@ fn elem_ptr_use(m: &model.Module, bm: &bfacts_fold.BodyMap, u: &mut Uses, user: 
 
 fn compute_elem_ptr_misuse(m: &model.Module, bm: &bfacts_fold.BodyMap, u: &mut Uses) -> vec.Vec<bool> {
     let mut bad = col.filled(bm.ni, false);
+    let mut is_ptr = col.filled(bm.nv, false);
+    for k in 0..bm.ni {
+        let row = bm.inst_row.as_slice()[k] as usize;
+        let r = m.ins_res.as_slice()[row] as usize;
+        if m.ins_op.as_slice()[row] == ops.IR_T_SLICE_DOT_PTR && r < bm.nv { is_ptr.as_mut_slice()[r] = true; }
+    }
+    let ptrs = is_ptr.as_slice();
+    let kinds = m.opnd_kind.as_slice();
+    let ids = m.opnd_id.as_slice();
     for k in 0..bm.ni {
         let row = bm.inst_row.as_slice()[k] as usize;
         let ol = m.ins_opnd_lo.as_slice()[row] as usize;
         for pos in 0..m.ins_opnd_n.as_slice()[row] as usize {
-            let d = def_inst_of(bm, bfacts_fold.opnd_at(m, ol + pos));
+            if kinds[ol + pos] != model.O_VALUE || ids[ol + pos] as usize >= bm.nv || !ptrs[ids[ol + pos] as usize] { continue; }
+            let d = bm.def_inst.as_slice()[ids[ol + pos] as usize];
             if d == NONE { continue; }
             let drow = bm.inst_row.as_slice()[d as usize] as usize;
             if m.ins_op.as_slice()[drow] != ops.IR_T_SLICE_DOT_PTR { continue; }
@@ -1560,7 +1572,7 @@ fn fixed_above(bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, n: bfacts_fold.Term, b: u3
 // plus that constant, the facts prove below `n` at the end of the edge's source. `v` holds the
 // argument of the edge last taken into `b`. The facts at each source are those of the body; no
 // edge query uses this rule again.
-fn param_join(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fg: &bfacts.FuncGraph, t: bfacts_fold.Term, n: bfacts_fold.Term) -> bool {
+fn param_join(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fx: &mut bfacts.Facts, t: bfacts_fold.Term, n: bfacts_fold.Term) -> bool {
     let (tk, v, _) = bfacts_fold.node_of(t.node);
     if tk != witness.ND_VAL || (v as usize) >= bm.nv || bm.def_inst.as_slice()[v as usize] != NONE { return false; }
     let b = bm.def_blk.as_slice()[v as usize];
@@ -1568,7 +1580,6 @@ fn param_join(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fg: &bfac
     let j = (v - m.blk_val_lo.as_slice()[bm.blo + b as usize]) as usize;
     let ps = g.preds(b as usize);
     if ps.len() == 0 { return false; }
-    let mut dummy = vec.Vec::<u32>.new();
     for s in ps {
         let sb = bm.blo + *s as usize;
         let tk_s = m.blk_tkind.as_slice()[sb];
@@ -1581,7 +1592,7 @@ fn param_join(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fg: &bfac
             let (ok_a, ta) = bfacts_fold.fold_no_emit(m, bm, bfacts_fold.opnd_at(m, m.tgt_opnd_lo.as_slice()[e] as usize + j));
             if !ok_a { return false; }
             let (ok_e, te) = bfacts_fold.term_plus(ta, bfacts_fold.term_k(t));
-            if !ok_e || bfacts.prove_at(fg, g, *s, NONE, te, n, false, &mut dummy).kind == bfacts.PR_NONE { return false; }
+            if !ok_e || fx.at(*s, NONE, te, n).kind == bfacts.PR_NONE { return false; }
         }
     }
     return true;
@@ -1596,18 +1607,17 @@ fn mark_used(bm: &bfacts_fold.BodyMap, rl: &mut ReloadInfo, t: bfacts_fold.Term)
 }
 
 // The level-`opt` proof of `t < n` right before access `i`, by a reload or a block param join.
-fn opt_proof(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fg: &bfacts.FuncGraph, rl: &mut ReloadInfo, i: u32, t: bfacts_fold.Term, n: bfacts_fold.Term) -> u8 {
+fn opt_proof(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fx: &mut bfacts.Facts, rl: &mut ReloadInfo, i: u32, t: bfacts_fold.Term, n: bfacts_fold.Term) -> u8 {
     let t2 = reload_term(m, bm, g, rl, t);
     let n2 = reload_term(m, bm, g, rl, n);
     if t2.node != t.node || n2.node != n.node {
-        let mut dummy = vec.Vec::<u32>.new();
-        if bfacts.prove_lt(bm, fg, g, i, t2, n2, false, &mut dummy).kind != bfacts.PR_NONE {
+        if fx.lt(i, t2, n2).kind != bfacts.PR_NONE {
             if t2.node != t.node { mark_used(bm, rl, t); }
             if n2.node != n.node { mark_used(bm, rl, n); }
             return PK_RELOAD;
         }
     }
-    return if param_join(m, bm, g, fg, t, n) then PK_PARAM_JOIN else PK_NONE;
+    return if param_join(m, bm, g, fx, t, n) then PK_PARAM_JOIN else PK_NONE;
 }
 
 fn target_ok(m: &model.Module, bm: &bfacts_fold.BodyMap, n: bfacts_fold.Opnd, p: bfacts_fold.Opnd, has_len: bool, arr_len: u64, is_vec: bool, lanes: u64) -> bool {
@@ -1641,14 +1651,13 @@ fn ensure_cond_dom(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, cd: 
 
 // Whether `idx` (already known non-negative) is at or below `k_lim` (or strictly below when
 // `!is_lt`).
-fn idx_below_const(m: &model.Module, bm: &bfacts_fold.BodyMap, fg: &bfacts.FuncGraph, g: &cfg.Cfg, i: u32, idx: bfacts_fold.Opnd, k_lim: u64, is_lt: bool) -> bool {
+fn idx_below_const(m: &model.Module, bm: &bfacts_fold.BodyMap, fx: &mut bfacts.Facts, g: &cfg.Cfg, i: u32, idx: bfacts_fold.Opnd, k_lim: u64, is_lt: bool) -> bool {
     let (ok_k, k_idx) = konst(m, bm, idx);
     if ok_k { return if is_lt then k_idx <= k_lim else k_idx < k_lim; }
     let (ok_t, t) = bfacts_fold.fold_no_emit(m, bm, idx);
     if !ok_t { return false; }
     let k_term = bfacts_fold.term_const(k_lim);
-    let mut dummy = vec.Vec::<u32>.new();
-    let pr = if is_lt then bfacts.prove_le(bm, fg, g, i, t, k_term) else bfacts.prove_lt(bm, fg, g, i, t, k_term, false, &mut dummy);
+    let pr = if is_lt then fx.le(i, t, k_term) else fx.lt(i, t, k_term);
     return pr.kind != bfacts.PR_NONE;
 }
 
@@ -1658,7 +1667,7 @@ fn idx_below_const(m: &model.Module, bm: &bfacts_fold.BodyMap, fg: &bfacts.FuncG
 fn opt_loop_cond(
     m: &model.Module,
     bm: &bfacts_fold.BodyMap,
-    fg: &bfacts.FuncGraph,
+    fx: &mut bfacts.Facts,
     g: &cfg.Cfg,
     i: u32,
     cond: bfacts_fold.Opnd,
@@ -1680,24 +1689,24 @@ fn opt_loop_cond(
         if is_lt && lo.kind == idx.kind && lo.id == idx.id { return true; }
         if !has_len {
             let (ok_lo, k_lo) = konst(m, bm, lo);
-            if ok_lo && idx_below_const(m, bm, fg, g, i, idx, k_lo, is_lt) { return true; }
+            if ok_lo && idx_below_const(m, bm, fx, g, i, idx, k_lo, is_lt) { return true; }
         }
         return false;
     }
     if eff == 4 && !has_len {
         if target_ok(m, bm, y, p, has_len, arr_len, is_vec, lanes) {
             let (ok_x, kx) = konst(m, bm, x);
-            if ok_x && idx_below_const(m, bm, fg, g, i, idx, kx, false) { return true; }
+            if ok_x && idx_below_const(m, bm, fx, g, i, idx, kx, false) { return true; }
         }
         if target_ok(m, bm, x, p, has_len, arr_len, is_vec, lanes) {
             let (ok_y, ky) = konst(m, bm, y);
-            if ok_y && idx_below_const(m, bm, fg, g, i, idx, ky, false) { return true; }
+            if ok_y && idx_below_const(m, bm, fx, g, i, idx, ky, false) { return true; }
         }
     }
     return false;
 }
 
-fn loop_bound(m: &model.Module, bm: &bfacts_fold.BodyMap, fg: &bfacts.FuncGraph, g: &cfg.Cfg, cd: &mut CondDom, i: u32, idx: bfacts_fold.Opnd, p: bfacts_fold.Opnd, has_len: bool, arr_len: u64, is_vec: bool, lanes: u64) -> u32 {
+fn loop_bound(m: &model.Module, bm: &bfacts_fold.BodyMap, fx: &mut bfacts.Facts, g: &cfg.Cfg, cd: &mut CondDom, i: u32, idx: bfacts_fold.Opnd, p: bfacts_fold.Opnd, has_len: bool, arr_len: u64, is_vec: bool, lanes: u64) -> u32 {
     // At level `opt` the index may be a constant a param was replaced by, against a slice's length:
     // one a `u64` holds is non-negative, and the comparison against that `usize` length compares
     // unsigned. Against an array's constant length the comparison would compare two untyped
@@ -1713,7 +1722,7 @@ fn loop_bound(m: &model.Module, bm: &bfacts_fold.BodyMap, fg: &bfacts.FuncGraph,
             let d = g.single_from.as_slice()[tu];
             let cond = bfacts_fold.opnd_at(m, top as usize);
             if opt_rules(m, bm) {
-                if opt_loop_cond(m, bm, fg, g, i, cond, pol, idx, p, has_len, arr_len, is_vec, lanes) {
+                if opt_loop_cond(m, bm, fx, g, i, cond, pol, idx, p, has_len, arr_len, is_vec, lanes) {
                     return d;
                 }
             } else if pol {
@@ -1738,9 +1747,9 @@ fn loop_bound(m: &model.Module, bm: &bfacts_fold.BodyMap, fg: &bfacts.FuncGraph,
     return NONE;
 }
 
-fn non_negative(m: &model.Module, bm: &bfacts_fold.BodyMap, fg: &bfacts.FuncGraph, g: &cfg.Cfg, i: u32, idx: bfacts_fold.Opnd, t: bfacts_fold.Term) -> bool {
+fn non_negative(m: &model.Module, bm: &bfacts_fold.BodyMap, fx: &mut bfacts.Facts, g: &cfg.Cfg, i: u32, idx: bfacts_fold.Opnd, t: bfacts_fold.Term) -> bool {
     if unsigned_op(m, bm, idx) || konst(m, bm, idx).0 { return true; }
-    return bfacts.prove_le(bm, fg, g, i, bfacts_fold.term_const(0), t).kind != bfacts.PR_NONE;
+    return fx.le(i, bfacts_fold.term_const(0), t).kind != bfacts.PR_NONE;
 }
 
 fn vec_lanes(m: &model.Module, bm: &bfacts_fold.BodyMap, i: u32, op: u16) -> u64 {
@@ -1785,7 +1794,7 @@ fn guard_of(
     m: &model.Module,
     bm: &bfacts_fold.BodyMap,
     g: &cfg.Cfg,
-    fg: &bfacts.FuncGraph,
+    fx: &mut bfacts.Facts,
     dom_checks: &[u32],
     uses: &mut Uses,
     memo: &mut vec.Vec<u8>,
@@ -1851,7 +1860,7 @@ fn guard_of(
             return (true, GK_PROOF, NONE, Proof.{ kind: PK_SLICE_BASE, a: 0, b: 0, has_base: false, base: NONE });
         }
     }
-    let br = loop_bound(m, bm, fg, g, cd, i, idx, p, has_len, arr_len, is_vec, lanes);
+    let br = loop_bound(m, bm, fx, g, cd, i, idx, p, has_len, arr_len, is_vec, lanes);
     if br != NONE {
         let pk = if is_vec then PK_CHUNK_LOOP else PK_LOOP_BOUND;
         return (true, GK_PROOF, NONE, Proof.{ kind: pk, a: if is_vec then 0u64 else br as u64, b: 0, has_base: false, base: NONE });
@@ -1859,21 +1868,20 @@ fn guard_of(
     let (ok_n, n_term) = if has_len then (true, bfacts_fold.term_const(arr_len)) else bfacts_fold.slice_len_term(m, bm, p);
     if !ok_n { return (false, 0, NONE, PROOF_ZERO); }
     let (ok_t, t) = bfacts_fold.fold_no_emit(m, bm, idx);
-    if !ok_t || !non_negative(m, bm, fg, g, i, idx, t) { return (false, 0, NONE, PROOF_ZERO); }
+    if !ok_t || !non_negative(m, bm, fx, g, i, idx, t) { return (false, 0, NONE, PROOF_ZERO); }
     let mut query_t = t;
     if is_vec {
         let (ok_l, last) = bfacts_fold.term_plus(t, arith.i128_from_u64(lanes - 1));
         if !ok_l { return (false, 0, NONE, PROOF_ZERO); }
         query_t = last;
     }
-    let mut dummy = vec.Vec::<u32>.new();
-    let pr = bfacts.prove_lt(bm, fg, g, i, query_t, n_term, false, &mut dummy);
+    let pr = fx.lt(i, query_t, n_term);
     if pr.kind != bfacts.PR_NONE { return (true, GK_PROOF, NONE, proof_from_bfacts(pr)); }
     if opt_rules(m, bm) {
-        let pk = opt_proof(m, bm, g, fg, rl, i, query_t, n_term);
+        let pk = opt_proof(m, bm, g, fx, rl, i, query_t, n_term);
         if pk != PK_NONE { return (true, GK_PROOF, NONE, Proof.{ kind: pk, a: 0, b: 0, has_base: false, base: NONE }); }
     }
-    if !is_vec && only_slice_base(m, bm, uses, i) && bfacts.prove_le(bm, fg, g, i, t, n_term).kind != bfacts.PR_NONE {
+    if !is_vec && only_slice_base(m, bm, uses, i) && fx.le(i, t, n_term).kind != bfacts.PR_NONE {
         return (true, GK_PROOF, NONE, Proof.{ kind: PK_SLICE_START, a: 0, b: 0, has_base: false, base: NONE });
     }
     return (false, 0, NONE, PROOF_ZERO);
@@ -2011,13 +2019,16 @@ fn dead_access(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, dd: &mut
     return t != NONE && t < i;
 }
 
-pub fn audit_func_with_bm(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fg: &bfacts.FuncGraph, out_ok: &mut Accesses, out_bad: &mut Unguardeds) {
-    let mut rl = ReloadInfo.{ ready: false, reload_of: vec.Vec::<u32>.new(), used: vec.Vec::<bool>.new() };
-    audit_body(m, bm, g, fg, out_ok, out_bad, &mut rl);
+pub fn unguarded_with_bm(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fx: &mut bfacts.Facts, out_bad: &mut Unguardeds) {
+    audit_func_with_bm(m, bm, g, fx, &mut accesses_kept(false), out_bad);
 }
 
-fn audit_body(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fg: &bfacts.FuncGraph, out_ok: &mut Accesses, out_bad: &mut Unguardeds, rl: &mut ReloadInfo) {
-    if !has_access(m, bm.f) { return; }
+pub fn audit_func_with_bm(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fx: &mut bfacts.Facts, out_ok: &mut Accesses, out_bad: &mut Unguardeds) {
+    let mut rl = ReloadInfo.{ ready: false, reload_of: vec.Vec::<u32>.new(), used: vec.Vec::<bool>.new() };
+    audit_body(m, bm, g, fx, out_ok, out_bad, &mut rl);
+}
+
+fn audit_body(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fx: &mut bfacts.Facts, out_ok: &mut Accesses, out_bad: &mut Unguardeds, rl: &mut ReloadInfo) {
     let mut uses = Uses.{ ready: false, state: vec.Vec::<u8>.new(), inst: vec.Vec::<u32>.new(), pos: vec.Vec::<u32>.new(), slice_base: vec.Vec::<u8>.new() };
     let mut memo = vec.Vec::<u8>.new();
     let mut misuse = vec.Vec::<bool>.new();
@@ -2081,9 +2092,10 @@ fn audit_body(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fg: &bfac
     for ai in 0..acc_qi.len() {
         let i = acc_qi.as_slice()[ai];
         let kind = acc_kind.as_slice()[ai];
-        let (guarded, gk, gval, pr) = guard_of(m, bm, g, fg, dom_checks.as_slice(), &mut uses, &mut memo, &mut misuse, &mut cd, rl, i, kind);
+        let (guarded, gk, gval, pr) = guard_of(m, bm, g, fx, dom_checks.as_slice(), &mut uses, &mut memo, &mut misuse, &mut cd, rl, i, kind);
         if !guarded && dead_access(m, bm, g, &mut dd, i) { continue; }
         if guarded {
+            if !out_ok.keep { continue; }
             out_ok.func.push(bm.f as% u32);
             out_ok.inst.push(i);
             out_ok.kind.push(kind);
@@ -2102,10 +2114,10 @@ fn audit_body(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fg: &bfac
     }
 }
 
-pub fn audit_func(m: &model.Module, f: usize, g: &cfg.Cfg, fg: &bfacts.FuncGraph, out_ok: &mut Accesses, out_bad: &mut Unguardeds) {
+pub fn audit_func(m: &model.Module, f: usize, g: &cfg.Cfg, fx: &mut bfacts.Facts, out_ok: &mut Accesses, out_bad: &mut Unguardeds) {
     if f >= m.fns() || !m.has_body(f) || !has_access(m, f) { return; }
     let bm = bfacts_fold.body_map(m, f);
-    audit_func_with_bm(m, &bm, g, fg, out_ok, out_bad);
+    audit_func_with_bm(m, &bm, g, fx, out_ok, out_bad);
 }
 
 // No reload proof reads an address through the param (`kept_inlined`).
@@ -2137,11 +2149,11 @@ pub fn kept_inlined(m: &model.Module, bm: &bfacts_fold.BodyMap, cl: &witness.Cla
     }
     if !has || !has_access(m, f) { return (true, steps, writes); }
     let g = cfg.of(m, f);
-    let fg = bfacts.build(m, bm, &g, cl, ca);
-    let mut ok = accesses_new();
+    let mut fx = bfacts.facts(m, bm, &g, cl, ca);
+    let mut ok = accesses_kept(false);
     let mut bad = unguardeds_new();
     let mut rl = ReloadInfo.{ ready: false, reload_of: vec.Vec::<u32>.new(), used: vec.Vec::<bool>.new() };
-    audit_body(m, bm, &g, &fg, &mut ok, &mut bad, &mut rl);
+    audit_body(m, bm, &g, &mut fx, &mut ok, &mut bad, &mut rl);
     if bad.inst.len() > 0 { return (false, steps, writes); }
     let pv = m.blk_val_lo.as_slice()[bm.blo];
     for q in 0..rl.used.len() {
@@ -2165,44 +2177,6 @@ pub fn arg_root(m: &model.Module, bm: &bfacts_fold.BodyMap, o: bfacts_fold.Opnd)
     let pn = m.blk_param_n.as_slice()[bm.blo];
     let j = if k.root_val >= pv && k.root_val - pv < pn then k.root_val - pv else NONE;
     return (true, j, k.nsteps);
-}
-
-// Below this many fns, the per-fn passes over a module (`audit_module`,
-// `bprove.analyze_module`, `verify.verify`) run on the calling thread.
-pub const MIN_PAR_FNS: usize = 64;
-// The runs of fns per worker those passes split a module into.
-pub const RUNS_PER_WORKER: usize = 8;
-
-// The bounds of about `n` runs of consecutive fns of m with about equal instruction counts:
-// run k is the fns `cuts[k]..cuts[k + 1]`, the first cut is 0 and the last `m.fns()`.
-pub fn fn_runs(m: &model.Module, n: usize) -> vec.Vec<usize> {
-    let nf = m.fns();
-    let want = if n == 0 then 1 else n;
-    // every fn counts one more than its instructions
-    let total = m.ins_op.len() + nf;
-    let mut cuts = vec.Vec::<usize>.with_capacity(want + 1);
-    cuts.push(0);
-    let mut acc: usize = 0;
-    let mut k: usize = 1;
-    for f in 0..nf {
-        acc = acc + fn_insts(m, f) + 1;
-        if f + 1 < nf && acc * want >= total * k {
-            cuts.push(f + 1);
-            k = k + 1;
-        }
-    }
-    cuts.push(nf);
-    return cuts;
-}
-
-fn fn_insts(m: &model.Module, f: usize) -> usize {
-    if !m.has_body(f) { return 0; }
-    let blo = m.fn_blk_lo.as_slice()[f] as usize;
-    let mut n: usize = 0;
-    for b in blo..blo + m.fn_blk_n.as_slice()[f] as usize {
-        n = n + m.blk_ins_n.as_slice()[b] as usize;
-    }
-    return n;
 }
 
 pub fn append_unguardeds(to: &mut Unguardeds, more: &Unguardeds) {
@@ -2235,18 +2209,22 @@ struct AuditRun {
 // The rows are in fn order whatever the thread count: each run of fns is audited on its own
 // (the callee cache only memoizes) and the runs are appended in order.
 pub fn audit_module(m: &model.Module, cl: &witness.Claims) -> (Accesses, Unguardeds) {
-    let mut ok = accesses_new();
+    return audit_in(m, cl, m.run_count(), true);
+}
+
+pub fn unguarded(m: &model.Module, cl: &witness.Claims) -> Unguardeds {
+    let (_, bad) = audit_in(m, cl, m.run_count(), false);
+    return bad;
+}
+
+pub fn audit_in(m: &model.Module, cl: &witness.Claims, runs_n: usize, keep: bool) -> (Accesses, Unguardeds) {
+    let mut ok = accesses_kept(keep);
     let mut bad = unguardeds_new();
-    let nf = m.fns();
-    if nf < MIN_PAR_FNS {
-        audit_fns(m, cl, 0, nf, &mut ok, &mut bad);
-        return (ok, bad);
-    }
-    let cuts = fn_runs(m, thread.workers() * RUNS_PER_WORKER);
+    let cuts = m.fn_runs(runs_n);
     let cs = cuts.as_slice();
     let mut runs = vec.Vec::<AuditRun>.with_capacity(cs.len() - 1);
     for k in 0..cs.len() - 1 {
-        runs.push(AuditRun.{ lo: cs[k], hi: cs[k + 1], ok: accesses_new(), bad: unguardeds_new() });
+        runs.push(AuditRun.{ lo: cs[k], hi: cs[k + 1], ok: accesses_kept(keep), bad: unguardeds_new() });
     }
     thread.par_for_mut(runs.as_mut_slice(), fn(_k: usize, r: &mut AuditRun) {
         audit_fns(m, cl, r.lo, r.hi, &mut r.ok, &mut r.bad);
@@ -2261,11 +2239,11 @@ pub fn audit_module(m: &model.Module, cl: &witness.Claims) -> (Accesses, Unguard
 
 fn audit_fns(m: &model.Module, cl: &witness.Claims, lo: usize, hi: usize, ok: &mut Accesses, bad: &mut Unguardeds) {
     let mut ca = bfacts.cache_new();
+    let mut bo = bfacts.Body.new();
     for f in lo..hi {
-        if !m.has_body(f) || !has_access(m, f) { continue; }
-        let g = cfg.of(m, f);
-        let bm = bfacts_fold.body_map(m, f);
-        let fg = bfacts.build(m, &bm, &g, cl, &mut ca);
-        audit_func_with_bm(m, &bm, &g, &fg, ok, bad);
+        if !has_access(m, f) { continue; }
+        bo.set(m, f);
+        let mut fx = bfacts.facts(m, &bo.bm, &bo.g, cl, &mut ca);
+        audit_func_with_bm(m, &bo.bm, &bo.g, &mut fx, ok, bad);
     }
 }

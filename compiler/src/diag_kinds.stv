@@ -355,12 +355,29 @@ impl Unifier {
     }
 }
 
+fn apart(tab: &types.Table, a: u32, b: u32) -> bool {
+    return a != b && !tab.holds_param(a) && !tab.holds_param(b) && !tab.has_err(a) && !tab.has_err(b);
+}
+
+fn args_apart(tab: &types.Table, sg: &sigs.Sigs, ra: u32, rb: u32) -> bool {
+    if ra == NONE || rb == NONE { return false; }
+    let (xa, xb) = (sg.b_args.row(ra as usize), sg.b_args.row(rb as usize));
+    let mut k: usize = 0;
+    while k + 1 < xa.len() && k + 1 < xb.len() {
+        if xa[k] == types.GA_TYPE && xb[k] == types.GA_TYPE && apart(tab, xa[k + 1], xb[k + 1]) { return true; }
+        k = k + 3;
+    }
+    return false;
+}
+
 // Whether the heads of impls a and b (and their trait arguments, when `args`) unify.
 fn heads_unify(tab: &mut types.Table, sg: &sigs.Sigs, cache: &mut OccurCache, a: u32, b: u32, args: bool) -> bool {
     let gl = &sg.cx.gens.lo;
     let na = gl.as_slice()[a as usize + 1] - gl.as_slice()[a as usize];
     let blo = gl.as_slice()[b as usize];
     let nb = gl.as_slice()[b as usize + 1] - blo;
+    if nb == 0 && apart(tab, sg.cx.ty.as_slice()[a as usize], sg.cx.ty.as_slice()[b as usize]) { return false; }
+    if nb == 0 && args && args_apart(tab, sg, sg.trait_ref.as_slice()[a as usize], sg.trait_ref.as_slice()[b as usize]) { return false; }
     let mut shift = vec.Vec::<u32>.new();
     for i in 0..nb {
         if sg.cx.gens.is_const.as_slice()[(blo + i) as usize] {

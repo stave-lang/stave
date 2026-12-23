@@ -225,6 +225,8 @@ pub fn build(sg: &sigs.Sigs, ds: &decls.Decls, set: &source.SourceSet, t: &lex.T
         let it = ds.item.as_slice()[d];
         let base = tree.item_node.as_slice()[it as usize] as usize;
         let g = base + ds.node.as_slice()[d] as usize;
+        let own_fn = ds.kind.as_slice()[d] == decls.DK_FN || ds.kind.as_slice()[d] == decls.DK_METHOD;
+        if !starts_closure(&t.kind.as_slice()[tree.tok.as_slice()[g] as usize..tree.tok_end.as_slice()[g] as usize], own_fn) { continue; }
         let x = In.{
             tree: tree,
             t: t,
@@ -244,6 +246,21 @@ pub fn build(sg: &sigs.Sigs, ds: &decls.Decls, set: &source.SourceSet, t: &lex.T
     }
     out.lo.push(out.node.len() as% u32);
     return out;
+}
+
+fn starts_closure(toks: &[u8], own_fn: bool) -> bool {
+    let mut at: usize = 0;
+    let mut own = own_fn;
+    loop {
+        match toks[at..toks.len()].find_any_byte(&[terminals.T_KW_FN, terminals.T_KW_SPAWN]) {
+            Option.Some(p) => {
+                if !own { return true; }
+                own = false;
+                at = at + p + 1;
+            }
+            Option.None => { return false; }
+        }
+    }
 }
 
 // Appends the closure bodies of the body x (item it, source text src) with their captures.

@@ -35,6 +35,7 @@ import prims.ragged;
 import prims.select;
 import std.idx;
 import std.mem;
+import std.thread;
 import std.vec;
 
 const NONE: u32 = idx.NONE;
@@ -44,20 +45,14 @@ pub fn canon(m: &mut model.Module) {
 }
 
 pub fn canon_remap(m: &mut model.Module) -> vec.Vec<u32> {
-    let mut reach = col.filled(m.blk_tkind.len(), false);
-    for f in 0..m.fns() {
-        if !m.has_body(f) { continue; }
-        let lo = m.fn_blk_lo.as_slice()[f] as usize;
-        let seen = reached(&*m, lo, m.fn_blk_n.as_slice()[f] as usize);
-        for k in 0..seen.len() {
-            reach.as_mut_slice()[lo + k] = seen.as_slice()[k];
-        }
-    }
-    intrinsics(m, reach.as_slice());
+    let n = m.run_count();
+    return canon_in(m, n);
+}
+
+pub fn canon_in(m: &mut model.Module, n: usize) -> vec.Vec<u32> {
     let remap = order_funcs(m);
-    let mut o = rebuilt(&*m, reach.as_slice(), remap.as_slice());
-    take_bodies(m, &mut o);
-    type_table(m);
+    let edited = col.filled(m.fns(), true);
+    rebuild(m, edited.as_slice(), remap.as_slice(), n);
     return remap;
 }
 
@@ -173,12 +168,18 @@ pub fn order_funcs(m: &mut model.Module) -> vec.Vec<u32> {
 // Per block of the body whose blocks are lo..lo + nb: whether it is reachable from the first.
 // A target outside the body leads nowhere.
 pub fn reached(m: &model.Module, lo: usize, nb: usize) -> vec.Vec<bool> {
-    let mut seen = col.filled(nb, false);
+    let mut seen = vec.Vec::<bool>.new();
     let mut stack = vec.Vec::<u32>.new();
-    if nb > 0 {
-        seen.as_mut_slice()[0] = true;
-        stack.push(0);
-    }
+    reach_into(m, lo, nb, &mut seen, &mut stack);
+    return seen;
+}
+
+fn reach_into(m: &model.Module, lo: usize, nb: usize, seen: &mut vec.Vec<bool>, stack: &mut vec.Vec<u32>) {
+    seen.clear();
+    seen.resize(nb, false);
+    if nb == 0 { return; }
+    seen.as_mut_slice()[0] = true;
+    stack.push(0);
     while stack.len() > 0 {
         let x = stack.as_slice()[stack.len() - 1] as usize;
         stack.truncate(stack.len() - 1);
@@ -192,27 +193,126 @@ pub fn reached(m: &model.Module, lo: usize, nb: usize) -> vec.Vec<bool> {
             }
         }
     }
-    return seen;
 }
 
-// The intrinsic table of the names the kept instructions use, and their `ins_intr` rewritten.
-fn intrinsics(m: &mut model.Module, reach: &[bool]) {
-    let rows = m.intr.rows();
-    let intr = ir_text_terminals.IR_T_INTR;
-    let mut used = col.filled(rows, false);
-    for b in 0..reach.len() {
-        if !reach[b] { continue; }
-        let il = m.blk_ins_lo.as_slice()[b] as usize;
-        for i in il..il + m.blk_ins_n.as_slice()[b] as usize {
-            let x = m.ins_intr.as_slice()[i] as usize;
-            if m.ins_op.as_slice()[i] == intr && x < rows { used.as_mut_slice()[x] = true; }
+struct Uses {
+    ty: vec.Vec<bool>,
+    intr: vec.Vec<bool>,
+}
+
+fn mark_flag(flags: &mut [bool], id: u32) {
+    if (id as usize) < flags.len() { flags[id as usize] = true; }
+}
+
+fn or_flags(to: &mut [bool], more: &[bool]) {
+    for k in 0..to.len() {
+        if more[k] { to[k] = true; }
+    }
+}
+
+impl Uses {
+    fn new(m: &model.Module) -> Uses {
+        return Uses.{ ty: col.filled(m.types.len(), false), intr: col.filled(m.intr.rows(), false) };
+    }
+
+    fn add(&mut self, more: &Uses) {
+        or_flags(self.ty.as_mut_slice(), more.ty.as_slice());
+        or_flags(self.intr.as_mut_slice(), more.intr.as_slice());
+    }
+
+    fn scan(&mut self, o: &model.Module) {
+        let ty = self.ty.as_mut_slice();
+        let vs = o.val_ty.as_slice();
+        for x in 0..vs.len() {
+            mark_flag(ty, vs[x]);
+        }
+        let ts = o.ins_ty.as_slice();
+        for x in 0..ts.len() {
+            mark_flag(ty, ts[x]);
+        }
+        let kinds = o.opnd_kind.as_slice();
+        let ids = o.opnd_id.as_slice();
+        for x in 0..kinds.len() {
+            if kinds[x] == model.O_TYPE { mark_flag(ty, ids[x]); }
+        }
+        let ops = o.ins_op.as_slice();
+        let names = o.ins_intr.as_slice();
+        for x in 0..ops.len() {
+            if ops[x] == ir_text_terminals.IR_T_INTR { mark_flag(self.intr.as_mut_slice(), names[x]); }
         }
     }
-    let mut ids = vec.Vec::<u32>.new();
-    for r in 0..rows {
-        if used.as_slice()[r] { ids.push(r as% u32); }
+}
+
+fn uses(m: &model.Module, parts: &[model.Module]) -> Uses {
+    let mut us = vec.Vec::<Uses>.with_capacity(parts.len());
+    for _ in 0..parts.len() {
+        us.push(Uses.new(m));
     }
-    let order = grammar.sort_rows(&m.intr, ids);
+    if parts.len() == 1 {
+        us.as_mut_slice()[0].scan(&parts[0]);
+    } else {
+        thread.par_for_mut(us.as_mut_slice(), fn(k: usize, u: &mut Uses) {
+            u.scan(&parts[k]);
+        });
+    }
+    let mut all = us.pop().unwrap();
+    for k in 0..us.len() {
+        all.add(&us.as_slice()[k]);
+    }
+    return all;
+}
+
+pub fn settle(m: &mut model.Module, parts: vec.Vec<model.Module>) {
+    let mut runs = parts;
+    let u = uses(&*m, runs.as_slice());
+    let intr = intrinsics(m, u.intr.as_slice());
+    let mut built = vec.Vec::<bool>.with_capacity(m.fns());
+    for k in 0..runs.len() {
+        let ns = runs.as_slice()[k].fn_blk_n.as_slice();
+        for f in 0..ns.len() {
+            built.push(ns[f] > 0);
+        }
+    }
+    let ty = type_table(m, u.ty.as_slice(), built.as_slice());
+    rename(runs.as_mut_slice(), ty.as_slice(), intr.as_slice());
+    m.put_bodies(runs);
+}
+
+fn rename(parts: &mut [model.Module], ty: &[u32], intr: &[u32]) {
+    if ty.len() == 0 && intr.len() == 0 { return; }
+    if parts.len() == 1 {
+        rename_body(&mut parts[0], ty, intr);
+        return;
+    }
+    thread.par_for_mut(parts, fn(_k: usize, o: &mut model.Module) {
+        rename_body(o, ty, intr);
+    });
+}
+
+fn rename_body(o: &mut model.Module, ty: &[u32], intr: &[u32]) {
+    if ty.len() > 0 {
+        map_all(ty, o.val_ty.as_mut_slice());
+        map_all(ty, o.ins_ty.as_mut_slice());
+        map_kind(ty, o.opnd_kind.as_slice(), model.O_TYPE, o.opnd_id.as_mut_slice());
+    }
+    if intr.len() > 0 {
+        let ops = o.ins_op.as_slice();
+        let ids = o.ins_intr.as_mut_slice();
+        for i in 0..ops.len() {
+            if ops[i] == ir_text_terminals.IR_T_INTR { ids[i] = map_ty(intr, ids[i]); }
+        }
+    }
+}
+
+fn map_kind(map: &[u32], kinds: &[u8], kind: u8, ids: &mut [u32]) {
+    for x in 0..kinds.len() {
+        if kinds[x] == kind { ids[x] = map_ty(map, ids[x]); }
+    }
+}
+
+fn intrinsics(m: &mut model.Module, used: &[bool]) -> vec.Vec<u32> {
+    let rows = m.intr.rows();
+    let order = grammar.sort_rows(&m.intr, select.indices(used));
     let mut to = col.filled(rows, NONE);
     let mut names = ragged.Ragged::<u8>.new();
     for k in 0..order.len() {
@@ -222,305 +322,132 @@ fn intrinsics(m: &mut model.Module, reach: &[bool]) {
         to.as_mut_slice()[r] = (names.rows() - 1) as% u32;
     }
     m.intr = names;
-    for i in 0..m.ins_op.len() {
-        if m.ins_op.as_slice()[i] != intr { continue; }
-        let x = m.ins_intr.as_slice()[i] as usize;
-        m.ins_intr.as_mut_slice()[i] = if x < rows then to.as_slice()[x] else NONE;
+    if is_identity(to.as_slice()) { to.clear(); }
+    return to;
+}
+
+view struct Rebuild {
+    m: &model.Module,
+    edited: &[bool],
+    remap: &[u32],
+    moved: bool,
+}
+
+impl model.BodyPass<model.Module> for Rebuild {
+    fn run(&self, lo: usize, hi: usize) -> model.Module {
+        let mut rw = Rewrite.new();
+        let mut o = model.Module.new();
+        for f in lo..hi {
+            let x0 = o.opnd_kind.len();
+            if self.edited[f] || !o.add_body(self.m, f) {
+                rw.body(self.m, f, self.remap, &mut o);
+            } else if self.moved {
+                for x in x0..o.opnd_kind.len() {
+                    if o.opnd_kind.as_slice()[x] == model.O_FUNC {
+                        let id = o.opnd_id.as_slice()[x];
+                        o.opnd_id.as_mut_slice()[x] = map_ty(self.remap, id);
+                    }
+                }
+            }
+        }
+        return o;
     }
 }
 
-// The body columns of every fn rewritten by the block, value, and row rules, in FuncId order,
-// in the columns of a module that holds nothing else.
-fn rebuilt(m: &model.Module, reach: &[bool], func_map: &[u32]) -> model.Module {
-    let mut o = model.Module.new();
-    let mut rw = Rewrite.{ block_num: vec.Vec::<u32>.new(), value_num: vec.Vec::<u32>.new(), pool: umap.Map.new(), pool64: umap.Map.new(), vlo: 0, nv: 0, val0: 0, clo: 0, nc: 0, c0: 0 };
-    for f in 0..m.fns() {
-        let blk0 = o.blk_tkind.len();
-        let val0 = o.val_ty.len();
-        let c0 = o.const_kind.len();
-        o.fn_blk_lo.push(blk0 as% u32);
-        o.fn_val_lo.push(val0 as% u32);
-        o.fn_const_lo.push(c0 as% u32);
-        if m.has_body(f) {
-            let blo = m.fn_blk_lo.as_slice()[f] as usize;
-            let nb = m.fn_blk_n.as_slice()[f] as usize;
-            rw.body(m, &reach[blo..blo + nb], f, func_map, &mut o);
-        }
-        o.fn_blk_n.push((o.blk_tkind.len() - blk0) as% u32);
-        o.fn_val_n.push((o.val_ty.len() - val0) as% u32);
-        o.fn_const_n.push((o.const_kind.len() - c0) as% u32);
-    }
-    return o;
+fn rebuilt(m: &model.Module, edited: &[bool], remap: &[u32], cuts: &[usize]) -> vec.Vec<model.Module> {
+    return model.in_runs::<model.Module, Rebuild>(&Rebuild.{ m: m, edited: edited, remap: remap, moved: !is_identity(remap) }, cuts);
+}
+
+pub fn split(m: &model.Module, cuts: &[usize]) -> vec.Vec<model.Module> {
+    let edited = col.filled(m.fns(), false);
+    let same = vec.Vec::<u32>.new();
+    return rebuilt(m, edited.as_slice(), same.as_slice(), cuts);
 }
 
 pub struct Edits {
     pub edited: vec.Vec<bool>,
-    used_ty: vec.Vec<bool>,
-    used_intr: vec.Vec<bool>,
 }
 
-pub fn edits_new(m: &model.Module, edited: vec.Vec<bool>) -> Edits {
-    let mut used_ty = col.filled(m.types.len(), false);
-    let mut used_intr = col.filled(m.intr.rows(), false);
-    for f in 0..m.fns() {
-        if f < edited.len() && edited.as_slice()[f] && m.has_body(f) {
-            add_body_uses(m, f, used_ty.as_mut_slice(), used_intr.as_mut_slice());
-        }
-    }
-    return Edits.{ edited: edited, used_ty: used_ty, used_intr: used_intr };
+pub fn edits_new(edited: vec.Vec<bool>) -> Edits {
+    return Edits.{ edited: edited };
 }
 
-fn mark_flag(flags: &mut [bool], id: u32) {
-    if (id as usize) < flags.len() { flags[id as usize] = true; }
-}
-
-fn add_body_uses(m: &model.Module, f: usize, ty: &mut [bool], intr: &mut [bool]) {
-    let vlo = m.fn_val_lo.as_slice()[f] as usize;
-    let nv = m.fn_val_n.as_slice()[f] as usize;
-    for v in vlo..vlo + nv {
-        mark_flag(ty, m.val_ty.as_slice()[v]);
-    }
-    let intr_op = ir_text_terminals.IR_T_INTR;
-    let blo = m.fn_blk_lo.as_slice()[f] as usize;
-    let nb = m.fn_blk_n.as_slice()[f] as usize;
-    for b in blo..blo + nb {
-        let il = m.blk_ins_lo.as_slice()[b] as usize;
-        for i in il..il + m.blk_ins_n.as_slice()[b] as usize {
-            mark_flag(ty, m.ins_ty.as_slice()[i]);
-            if m.ins_op.as_slice()[i] == intr_op {
-                mark_flag(intr, m.ins_intr.as_slice()[i]);
-            }
-            let ol = m.ins_opnd_lo.as_slice()[i] as usize;
-            for x in ol..ol + m.ins_opnd_n.as_slice()[i] as usize {
-                if m.opnd_kind.as_slice()[x] == model.O_TYPE { mark_flag(ty, m.opnd_id.as_slice()[x]); }
-            }
-        }
-        let top = m.blk_topnd.as_slice()[b];
-        if top != NONE && m.opnd_kind.as_slice()[top as usize] == model.O_TYPE {
-            mark_flag(ty, m.opnd_id.as_slice()[top as usize]);
-        }
-        let tl = m.blk_tgt_lo.as_slice()[b] as usize;
-        for t in tl..tl + m.blk_tgt_n.as_slice()[b] as usize {
-            let ol = m.tgt_opnd_lo.as_slice()[t] as usize;
-            for x in ol..ol + m.tgt_opnd_n.as_slice()[t] as usize {
-                if m.opnd_kind.as_slice()[x] == model.O_TYPE { mark_flag(ty, m.opnd_id.as_slice()[x]); }
-            }
-        }
-    }
-}
-
-fn copy_opnd(m: &model.Module, o: &mut model.Module, x: usize, fmap: &[u32], moved: bool) {
-    let kind = m.opnd_kind.as_slice()[x];
-    let id = m.opnd_id.as_slice()[x];
-    let mut nid = id;
-    if moved && kind == model.O_FUNC {
-        nid = if (id as usize) < fmap.len() then fmap[id as usize] else NONE;
-    }
-    o.opnd_kind.push(kind);
-    o.opnd_id.push(nid);
-}
-
-fn copy_body(m: &model.Module, f: usize, o: &mut model.Module, fmap: &[u32], moved: bool) {
-    let vlo = m.fn_val_lo.as_slice()[f] as usize;
-    let nv = m.fn_val_n.as_slice()[f] as usize;
-    o.val_ty.extend_from_slice(&m.val_ty.as_slice()[vlo..vlo + nv]);
-    let clo = m.fn_const_lo.as_slice()[f] as usize;
-    let nc = m.fn_const_n.as_slice()[f] as usize;
-    o.const_kind.extend_from_slice(&m.const_kind.as_slice()[clo..clo + nc]);
-    o.const_bits.extend_from_slice(&m.const_bits.as_slice()[clo..clo + nc]);
-    let blo = m.fn_blk_lo.as_slice()[f] as usize;
-    let nb = m.fn_blk_n.as_slice()[f] as usize;
-    for b in blo..blo + nb {
-        o.blk_val_lo.push(m.blk_val_lo.as_slice()[b]);
-        o.blk_param_n.push(m.blk_param_n.as_slice()[b]);
-        o.blk_ins_lo.push(o.ins_op.len() as% u32);
-        let il = m.blk_ins_lo.as_slice()[b] as usize;
-        let inn = m.blk_ins_n.as_slice()[b];
-        for i in il..il + inn as usize {
-            let olo = o.opnd_kind.len() as% u32;
-            let ol = m.ins_opnd_lo.as_slice()[i] as usize;
-            let on = m.ins_opnd_n.as_slice()[i];
-            for x in ol..ol + on as usize {
-                copy_opnd(m, o, x, fmap, moved);
-            }
-            o.ins_op.push(m.ins_op.as_slice()[i]);
-            o.ins_intr.push(m.ins_intr.as_slice()[i]);
-            o.ins_ty.push(m.ins_ty.as_slice()[i]);
-            o.ins_res.push(m.ins_res.as_slice()[i]);
-            o.ins_opnd_lo.push(olo);
-            o.ins_opnd_n.push(on);
-            o.ins_site.push(m.ins_site.as_slice()[i]);
-        }
-        o.blk_ins_n.push(inn);
-        o.blk_tkind.push(m.blk_tkind.as_slice()[b]);
-        let top = m.blk_topnd.as_slice()[b];
-        if top == NONE {
-            o.blk_topnd.push(NONE);
-        } else {
-            o.blk_topnd.push(o.opnd_kind.len() as% u32);
-            copy_opnd(m, o, top as usize, fmap, moved);
-        }
-        let tglo = o.tgt_blk.len() as% u32;
-        let tl = m.blk_tgt_lo.as_slice()[b] as usize;
-        for g in tl..tl + m.blk_tgt_n.as_slice()[b] as usize {
-            let olo = o.opnd_kind.len() as% u32;
-            let ol = m.tgt_opnd_lo.as_slice()[g] as usize;
-            let on = m.tgt_opnd_n.as_slice()[g];
-            for x in ol..ol + on as usize {
-                copy_opnd(m, o, x, fmap, moved);
-            }
-            o.tgt_blk.push(m.tgt_blk.as_slice()[g]);
-            o.tgt_opnd_lo.push(olo);
-            o.tgt_opnd_n.push(on);
-            o.tgt_case.push(m.tgt_case.as_slice()[g]);
-        }
-        o.blk_tgt_lo.push(tglo);
-        o.blk_tgt_n.push(o.tgt_blk.len() as% u32 - tglo);
-    }
+fn rebuild(m: &mut model.Module, edited: &[bool], remap: &[u32], n: usize) {
+    let cuts = m.fn_runs(n);
+    let parts = rebuilt(&*m, edited, remap, cuts.as_slice());
+    settle(m, parts);
 }
 
 pub fn restore(m: &mut model.Module, e: &Edits) -> vec.Vec<u32> {
+    let n = m.run_count();
+    return restore_in(m, e, n);
+}
+
+pub fn restore_in(m: &mut model.Module, e: &Edits, n: usize) -> vec.Vec<u32> {
     let remap = order_funcs(m);
-    let nf = m.fns();
-    let mut edited = col.filled(nf, false);
-    for old in 0..remap.len() {
-        let nw = remap.as_slice()[old] as usize;
-        edited.as_mut_slice()[nw] = if old < e.edited.len() then e.edited.as_slice()[old] else true;
+    let mut edited = col.filled(m.fns(), true);
+    for old in 0..e.edited.len() {
+        edited.as_mut_slice()[remap.as_slice()[old] as usize] = e.edited.as_slice()[old];
     }
-    let moved = !is_identity(remap.as_slice());
-    let mut o = model.Module.new();
-    let mut rw = Rewrite.{ block_num: vec.Vec::<u32>.new(), value_num: vec.Vec::<u32>.new(), pool: umap.Map.new(), pool64: umap.Map.new(), vlo: 0, nv: 0, val0: 0, clo: 0, nc: 0, c0: 0 };
-    for f in 0..nf {
-        let blk0 = o.blk_tkind.len();
-        let val0 = o.val_ty.len();
-        let c0 = o.const_kind.len();
-        o.fn_blk_lo.push(blk0 as% u32);
-        o.fn_val_lo.push(val0 as% u32);
-        o.fn_const_lo.push(c0 as% u32);
-        if m.has_body(f) {
-            if edited.as_slice()[f] {
-                let lo = m.fn_blk_lo.as_slice()[f] as usize;
-                let nb = m.fn_blk_n.as_slice()[f] as usize;
-                let seen = reached(&*m, lo, nb);
-                rw.body(&*m, seen.as_slice(), f, remap.as_slice(), &mut o);
-            } else {
-                copy_body(&*m, f, &mut o, remap.as_slice(), moved);
-            }
-        }
-        o.fn_blk_n.push((o.blk_tkind.len() - blk0) as% u32);
-        o.fn_val_n.push((o.val_ty.len() - val0) as% u32);
-        o.fn_const_n.push((o.const_kind.len() - c0) as% u32);
-    }
-    take_bodies(m, &mut o);
-
-    let nt = m.types.len();
-    let ni = m.intr.rows();
-    let mut after_ty = col.filled(nt, false);
-    let mut after_intr = col.filled(ni, false);
-    for f in 0..nf {
-        if edited.as_slice()[f] && m.has_body(f) {
-            add_body_uses(&*m, f, after_ty.as_mut_slice(), after_intr.as_mut_slice());
-        }
-    }
-    let mut any_lost_ty = false;
-    for k in 0..e.used_ty.len() {
-        if e.used_ty.as_slice()[k] && (k >= nt || !after_ty.as_slice()[k]) {
-            any_lost_ty = true;
-            break;
-        }
-    }
-    let mut any_lost_intr = false;
-    for k in 0..e.used_intr.len() {
-        if e.used_intr.as_slice()[k] && (k >= ni || !after_intr.as_slice()[k]) {
-            any_lost_intr = true;
-            break;
-        }
-    }
-    if !any_lost_ty && !any_lost_intr { return remap; }
-
-    let mut still_ty = col.filled(nt, false);
-    let mut still_intr = col.filled(ni, false);
-    if any_lost_ty {
-        let mut sig = vec.Vec::<u32>.new();
-        for f in 0..nf {
-            if m.has_body(f) {
-                sig.clear();
-                signature(&*m, f, &mut sig);
-                for j in 0..sig.len() {
-                    mark_flag(still_ty.as_mut_slice(), sig.as_slice()[j]);
-                }
-            }
-        }
-    }
-    for f in 0..nf {
-        if !edited.as_slice()[f] && m.has_body(f) {
-            add_body_uses(&*m, f, still_ty.as_mut_slice(), still_intr.as_mut_slice());
-        }
-    }
-    if any_lost_intr {
-        let mut compact = false;
-        for k in 0..e.used_intr.len() {
-            if e.used_intr.as_slice()[k] && (k >= ni || (!after_intr.as_slice()[k] && !still_intr.as_slice()[k])) {
-                compact = true;
-                break;
-            }
-        }
-        if compact {
-            let mut to = col.filled(ni, NONE);
-            let mut names = ragged.Ragged::<u8>.new();
-            for k in 0..ni {
-                let gone = k < e.used_intr.len() && e.used_intr.as_slice()[k] && !after_intr.as_slice()[k] && !still_intr.as_slice()[k];
-                if !gone {
-                    to.as_mut_slice()[k] = names.rows() as% u32;
-                    names.push_row(m.intr.row(k));
-                }
-            }
-            m.intr = names;
-            let intr_op = ir_text_terminals.IR_T_INTR;
-            for i in 0..m.ins_op.len() {
-                if m.ins_op.as_slice()[i] != intr_op { continue; }
-                let x = m.ins_intr.as_slice()[i] as usize;
-                m.ins_intr.as_mut_slice()[i] = if x < ni then to.as_slice()[x] else NONE;
-            }
-        }
-    }
-    if any_lost_ty {
-        let mut run_ty = false;
-        for k in 0..e.used_ty.len() {
-            if e.used_ty.as_slice()[k] && (k >= nt || (!after_ty.as_slice()[k] && !still_ty.as_slice()[k])) {
-                run_ty = true;
-                break;
-            }
-        }
-        if run_ty { type_table(m); }
-    }
+    rebuild(m, edited.as_slice(), remap.as_slice(), n);
     return remap;
 }
 
-// Moves the body columns of o into m (every column a fn's segments index, and the fn columns
-// that hold the segments).
-pub fn take_bodies(m: &mut model.Module, o: &mut model.Module) {
-    m.take_bodies(o);
+pub struct Consts {
+    word: umap.Map,
+    wide: umap.Map,
+    lo: usize,
 }
 
-// The rewrite of one body: its block and value maps, its constant pool by (kind, bits) (f64
-// bits apart: they fill the key), and where its rows start in the old and the new columns.
-struct Rewrite {
+impl Consts {
+    pub fn new() -> Consts {
+        return Consts.{ word: umap.Map.new(), wide: umap.Map.new(), lo: 0 };
+    }
+
+    pub fn start(&mut self, o: &model.Module) {
+        self.word.reset();
+        self.wide.reset();
+        self.lo = o.const_kind.len();
+    }
+
+    pub fn row(&mut self, kind: u8, bits: u64, kinds: &mut vec.Vec<u8>, words: &mut vec.Vec<u64>) -> u32 {
+        let next = (kinds.len() - self.lo) as% u32;
+        let id = if kind == model.C_F64 then self.wide.insert(bits, next) else self.word.insert(((kind as u64) << 32) | bits, next);
+        if id == next {
+            kinds.push(kind);
+            words.push(bits);
+        }
+        return id;
+    }
+}
+
+pub struct Rewrite {
+    reach: vec.Vec<bool>,
+    stack: vec.Vec<u32>,
     block_num: vec.Vec<u32>,
     value_num: vec.Vec<u32>,
-    pool: umap.Map,
-    pool64: umap.Map,
+    first: vec.Vec<u32>,
+    const_num: vec.Vec<u32>,
+    consts: Consts,
     vlo: usize,
     nv: u32,
     val0: usize,
     clo: usize,
     nc: u32,
-    c0: usize,
 }
 
 impl Rewrite {
-    // Appends the canonical body of fn f to o; `reach` is 0..nb for this fn.
-    fn body(&mut self, m: &model.Module, reach: &[bool], f: usize, fmap: &[u32], o: &mut model.Module) {
+    pub fn new() -> Rewrite {
+        return Rewrite.{ reach: vec.Vec::<bool>.new(), stack: vec.Vec::<u32>.new(), block_num: vec.Vec::<u32>.new(), value_num: vec.Vec::<u32>.new(), first: vec.Vec::<u32>.new(), const_num: vec.Vec::<u32>.new(), consts: Consts.new(), vlo: 0, nv: 0, val0: 0, clo: 0, nc: 0 };
+    }
+
+    pub fn body(&mut self, m: &model.Module, f: usize, fmap: &[u32], o: &mut model.Module) {
+        let at = o.mark();
+        if m.fn_blk_n.as_slice()[f] > 0 { self.rows(m, f, fmap, o); }
+        o.end_fn(&at);
+    }
+
+    fn rows(&mut self, m: &model.Module, f: usize, fmap: &[u32], o: &mut model.Module) {
         let blo = m.fn_blk_lo.as_slice()[f] as usize;
         let nb = m.fn_blk_n.as_slice()[f] as usize;
         self.vlo = m.fn_val_lo.as_slice()[f] as usize;
@@ -528,24 +455,24 @@ impl Rewrite {
         self.clo = m.fn_const_lo.as_slice()[f] as usize;
         self.nc = m.fn_const_n.as_slice()[f];
         self.val0 = o.val_ty.len();
-        self.c0 = o.const_kind.len();
-        self.pool.reset();
-        self.pool64.reset();
-        self.block_num = col.filled(nb, NONE);
+        self.consts.start(&*o);
+        reach_into(m, blo, nb, &mut self.reach, &mut self.stack);
+        self.block_num.clear();
+        self.first.clear();
+        self.value_num.clear();
+        self.value_num.resize(self.nv as usize, NONE);
+        self.const_num.clear();
+        self.const_num.resize(self.nc as usize, NONE);
         let mut kept: u32 = 0;
         for k in 0..nb {
-            if reach[k] {
-                self.block_num.as_mut_slice()[k] = kept;
-                kept = kept + 1;
+            self.first.push((o.val_ty.len() - self.val0) as% u32);
+            if !self.reach.as_slice()[k] {
+                self.block_num.push(NONE);
+                continue;
             }
-        }
-        // values defined by kept blocks, in print order
-        self.value_num = col.filled(self.nv as usize, NONE);
-        let mut first = vec.Vec::<u32>.new();
-        for k in 0..nb {
-            if !reach[k] { continue; }
+            self.block_num.push(kept);
+            kept = kept + 1;
             let b = blo + k;
-            first.push((o.val_ty.len() - self.val0) as% u32);
             let pv = m.blk_val_lo.as_slice()[b];
             for j in 0..m.blk_param_n.as_slice()[b] {
                 self.define(m, o, pv + j);
@@ -556,32 +483,29 @@ impl Rewrite {
                 if r != NONE { self.define(m, o, r); }
             }
         }
-        let mut kb: usize = 0;
         for k in 0..nb {
-            if !reach[k] { continue; }
+            if !self.reach.as_slice()[k] { continue; }
             let b = blo + k;
-            o.blk_val_lo.push(first.as_slice()[kb]);
-            kb = kb + 1;
+            o.blk_val_lo.push(self.first.as_slice()[k]);
             o.blk_param_n.push(m.blk_param_n.as_slice()[b]);
             o.blk_ins_lo.push(o.ins_op.len() as% u32);
             let il = m.blk_ins_lo.as_slice()[b] as usize;
             let inn = m.blk_ins_n.as_slice()[b];
-            for i in il..il + inn as usize {
-                let olo = o.opnd_kind.len() as% u32;
+            let ih = il + inn as usize;
+            o.ins_op.extend_from_slice(&m.ins_op.as_slice()[il..ih]);
+            o.ins_intr.extend_from_slice(&m.ins_intr.as_slice()[il..ih]);
+            o.ins_ty.extend_from_slice(&m.ins_ty.as_slice()[il..ih]);
+            o.ins_opnd_n.extend_from_slice(&m.ins_opnd_n.as_slice()[il..ih]);
+            o.ins_site.extend_from_slice(&m.ins_site.as_slice()[il..ih]);
+            for i in il..ih {
+                o.ins_opnd_lo.push(o.opnd_kind.len() as% u32);
                 let ol = m.ins_opnd_lo.as_slice()[i] as usize;
-                let on = m.ins_opnd_n.as_slice()[i];
-                for x in ol..ol + on as usize {
+                for x in ol..ol + m.ins_opnd_n.as_slice()[i] as usize {
                     self.operand(m, o, x, fmap);
                 }
                 let r = m.ins_res.as_slice()[i];
                 let res = if r == NONE then NONE else self.value(m, o, r);
-                o.ins_op.push(m.ins_op.as_slice()[i]);
-                o.ins_intr.push(m.ins_intr.as_slice()[i]);
-                o.ins_ty.push(m.ins_ty.as_slice()[i]);
                 o.ins_res.push(res);
-                o.ins_opnd_lo.push(olo);
-                o.ins_opnd_n.push(on);
-                o.ins_site.push(m.ins_site.as_slice()[i]);
             }
             o.blk_ins_n.push(inn);
             o.blk_tkind.push(m.blk_tkind.as_slice()[b]);
@@ -648,85 +572,79 @@ impl Rewrite {
         } else if kind == model.O_CONST {
             nid = NONE;
             if id < self.nc {
-                let c = self.clo + id as usize;
-                let ck = m.const_kind.as_slice()[c];
-                let bits = m.const_bits.as_slice()[c];
-                let next = (o.const_kind.len() - self.c0) as% u32;
-                nid = if ck == model.C_F64 then self.pool64.insert(bits, next) else self.pool.insert(((ck as u64) << 32) | bits, next);
-                if nid == next {
-                    o.const_kind.push(ck);
-                    o.const_bits.push(bits);
+                nid = self.const_num.as_slice()[id as usize];
+                if nid == NONE {
+                    let c = self.clo + id as usize;
+                    nid = self.consts.row(m.const_kind.as_slice()[c], m.const_bits.as_slice()[c], &mut o.const_kind, &mut o.const_bits);
+                    self.const_num.as_mut_slice()[id as usize] = nid;
                 }
             }
         } else if kind == model.O_FUNC {
-            nid = if (id as usize) < fmap.len() then fmap[id as usize] else NONE;
+            nid = if fmap.len() == 0 then id else map_ty(fmap, id);
         }
         o.opnd_kind.push(kind);
         o.opnd_id.push(nid);
     }
 }
 
+struct Kept {
+    key: vec.Vec<bool>,
+    all: vec.Vec<bool>,
+}
+
 // The type rule: P, then S, each in the canonical key order; then the decls the kept keys name.
-fn type_table(m: &mut model.Module) {
+fn kept_by(m: &model.Module, used: &[bool], built: &[bool], shape_of: &[u32]) -> Kept {
+    let n = m.types.len();
+    let mut seeds = select.indices(used);
+    for f in 0..m.fns() {
+        if built[f] { signature(m, f, &mut seeds); }
+    }
+    let mut k = Kept.{ key: col.filled(n, false), all: col.filled(n, false) };
+    close(m, &mut seeds, k.key.as_mut_slice(), shape_of, false);
+    seeds.extend_from_slice(select.indices(k.key.as_slice()).as_slice());
+    seeds.extend_from_slice(m.st_ty.as_slice());
+    for f in 0..m.fns() {
+        if !built[f] { signature(m, f, &mut seeds); }
+    }
+    close(m, &mut seeds, k.all.as_mut_slice(), shape_of, true);
+    return k;
+}
+
+fn type_table(m: &mut model.Module, used: &[bool], built: &[bool]) -> vec.Vec<u32> {
+    let none = vec.Vec::<u32>.new();
     let n = m.types.len();
     let mut kids = vec.Vec::<u32>.new();
     for t in 0..n {
         m.types.kids(t as% u32, &mut kids);
         for k in 0..kids.len() {
-            if kids.as_slice()[k] as usize >= n { return; }
+            if kids.as_slice()[k] as usize >= n { return none; }
         }
     }
     let mut height = vec.Vec::<u32>.new();
     let (bad, _) = m.types.heights(vtypes.MAX_DEPTH, &mut height);
-    if bad != NONE { return; }
-    let mut shape_of = col.filled(n, NONE);
-    for s in 0..m.shape_ty.len() {
-        let t = m.shape_ty.as_slice()[s] as usize;
-        if t < n { shape_of.as_mut_slice()[t] = s as% u32; }
-    }
-
-    let mut seeds = vec.Vec::<u32>.new();
-    for f in 0..m.fns() {
-        if m.has_body(f) { signature(&*m, f, &mut seeds); }
-    }
-    seeds.extend_from_slice(m.val_ty.as_slice());
-    seeds.extend_from_slice(m.ins_ty.as_slice());
-    for x in 0..m.opnd_kind.len() {
-        if m.opnd_kind.as_slice()[x] == model.O_TYPE { seeds.push(m.opnd_id.as_slice()[x]); }
-    }
-    let mut in_p = col.filled(n, false);
-    close(&*m, &mut seeds, in_p.as_mut_slice(), shape_of.as_slice(), false);
-    for t in 0..n {
-        if in_p.as_slice()[t] { seeds.push(t as% u32); }
-    }
-    seeds.extend_from_slice(m.st_ty.as_slice());
-    for f in 0..m.fns() {
-        if !m.has_body(f) { signature(&*m, f, &mut seeds); }
-    }
-    let mut in_all = col.filled(n, false);
-    close(&*m, &mut seeds, in_all.as_mut_slice(), shape_of.as_slice(), true);
+    if bad != NONE { return none; }
+    let shape_of = vtypes.shape_rows(&*m);
+    let kept = kept_by(&*m, used, built, shape_of.as_slice());
 
     m.types.height = height;
-    let mut roots = vec.Vec::<u32>.new();
-    for t in 0..n {
-        if in_all.as_slice()[t] { roots.push(t as% u32); }
-    }
+    let roots = select.indices(kept.all.as_slice());
     let (_, ranked) = m.types.rank_wide(roots.as_slice(), m.wide.hi.as_slice(), m.wide.lo.as_slice());
     let mut order = vec.Vec::<u32>.with_capacity(ranked.len());
     for k in 0..ranked.len() {
         let t = ranked.as_slice()[k];
-        if in_p.as_slice()[t as usize] { order.push(t); }
+        if kept.key.as_slice()[t as usize] { order.push(t); }
     }
     for k in 0..ranked.len() {
         let t = ranked.as_slice()[k];
-        if !in_p.as_slice()[t as usize] { order.push(t); }
+        if !kept.key.as_slice()[t as usize] { order.push(t); }
     }
     let mut same = order.len() == n;
     for k in 0..order.len() {
         if order.as_slice()[k] as usize != k { same = false; }
     }
-    if !same { renumber(m, order.as_slice(), shape_of.as_slice()); }
+    let map = if same then none else renumber(m, order.as_slice(), shape_of.as_slice());
     prune_decls(m);
+    return map;
 }
 
 pub fn prune_decls(m: &mut model.Module) {
@@ -790,7 +708,7 @@ fn close(m: &model.Module, seeds: &mut vec.Vec<u32>, set: &mut [bool], shape_of:
 
 // Keeps the types `order` lists, `order[k]` becoming `t<k>`, and rewrites every type id of the
 // module; shapes follow their types (ascending by the new id).
-fn renumber(m: &mut model.Module, order: &[u32], shape_of: &[u32]) {
+fn renumber(m: &mut model.Module, order: &[u32], shape_of: &[u32]) -> vec.Vec<u32> {
     let n = m.types.len();
     let mut map = col.filled(n, NONE);
     for k in 0..order.len() {
@@ -841,15 +759,7 @@ fn renumber(m: &mut model.Module, order: &[u32], shape_of: &[u32]) {
     }
     m.fn_params = params;
     map_all(mp, m.fn_ret.as_mut_slice());
-    map_all(mp, m.val_ty.as_mut_slice());
-    map_all(mp, m.ins_ty.as_mut_slice());
     map_all(mp, m.st_ty.as_mut_slice());
-    for x in 0..m.opnd_kind.len() {
-        if m.opnd_kind.as_slice()[x] == model.O_TYPE {
-            let t = m.opnd_id.as_slice()[x];
-            m.opnd_id.as_mut_slice()[x] = map_ty(mp, t);
-        }
-    }
 
     let mut shape_ty = vec.Vec::<u32>.new();
     let mut shape_kind = vec.Vec::<u8>.new();
@@ -875,6 +785,7 @@ fn renumber(m: &mut model.Module, order: &[u32], shape_of: &[u32]) {
     m.shape_kind = shape_kind;
     m.shape_vars = shape_vars;
     m.var_fields = var_fields;
+    return map;
 }
 
 // Type t through map; an id past it (NONE: no type) maps to NONE.

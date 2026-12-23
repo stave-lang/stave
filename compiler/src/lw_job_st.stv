@@ -3,14 +3,13 @@
 //
 // A job is one fn instance with its closures (`J_INST`: a decl, with its generic arguments in
 // the instance keys, `lw.Lower.keys`, of which every job is a node) or the drop glue of one type
-// (`J_GLUE`). A job is made through `lw.Lower.inst_job` or `glue_job` only. Jobs are lowered in
-// index order, each to its end; the requests of job i are then looked up in the order made and
-// the new ones appended with parent i, so the list is stage0's job list. A job that is not
+// (`J_GLUE`). A job is made through `lw.Lower.inst_job` or `glue_job` only. A job that is not
 // lowered keeps its reason (`why`, a `lw.U_*`, with a detail word): its fn prints `? <reason>`.
 //
 // The lists a job makes (its fns, requests, strings, site tokens, intrinsic names) are rows of
 // run-wide pools, each job's rows contiguous: a job's rows are `*_lo[j] .. *_lo[j + 1]`, and the
 // rows from the last `*_lo` on belong to the job being lowered.
+import ir.types;
 import std.idx;
 import std.vec;
 
@@ -18,6 +17,10 @@ pub const NONE: u32 = idx.NONE;
 
 pub const J_INST: u8 = 0;
 pub const J_GLUE: u8 = 1;
+
+pub const FE_NONE: u8 = 0;
+pub const FE_KNOWN: u8 = 1;
+pub const FE_UNKNOWN: u8 = 2;
 
 // What became of a job: not lowered yet; lowered (its fns have bodies); declared only (no body,
 // an import, or an intrinsic ABI); not lowered, with its reason.
@@ -49,6 +52,8 @@ pub struct Jobs {
     pub what: vec.Vec<u8>,
     pub unbuilt: vec.Vec<bool>,
     pub feat: vec.Vec<u64>,
+    pub feat_st: vec.Vec<u8>,
+    pub feat_ref: vec.Vec<u32>,
     pub name_tok: vec.Vec<u32>,
     // per job: where its rows begin in the pools below
     pub fo_lo: vec.Vec<u32>,
@@ -109,6 +114,8 @@ pub fn new() -> Jobs {
         what: vec.Vec::<u8>.new(),
         unbuilt: vec.Vec::<bool>.new(),
         feat: vec.Vec::<u64>.new(),
+        feat_st: vec.Vec::<u8>.new(),
+        feat_ref: vec.Vec::<u32>.new(),
         name_tok: vec.Vec::<u32>.new(),
         fo_lo: vec.Vec::<u32>.new(),
         rq_lo: vec.Vec::<u32>.new(),
@@ -159,6 +166,8 @@ impl Jobs {
         self.what_n.push(0);
         self.unbuilt.push(false);
         self.feat.push(0);
+        self.feat_st.push(FE_NONE);
+        self.feat_ref.push(0);
         self.name_tok.push(NONE);
         return (self.kind.len() - 1) as% u32;
     }
@@ -171,6 +180,11 @@ impl Jobs {
     // A job of the drop glue of type t.
     pub fn add_glue(&mut self, t: u32, parent: u32) -> u32 {
         return self.add(J_GLUE, NONE, t, parent);
+    }
+
+    pub fn know_features(&mut self, j: usize, f: u64) {
+        self.feat.as_mut_slice()[j] = f;
+        self.feat_st.as_mut_slice()[j] = FE_KNOWN;
     }
 
     // The number of jobs between job j and its root, the root counted (a root: 0).
@@ -205,6 +219,49 @@ impl Jobs {
         self.what_n.as_mut_slice()[j] = what.len() as% u32;
         self.what.extend_from_slice(what);
         self.cut(j);
+    }
+
+    pub fn take(&mut self, j: usize, src: &Jobs, q: usize, tys: &[u32], old: u32, new: u32) {
+        self.begin(j);
+        self.done.as_mut_slice()[j] = src.done.as_slice()[q];
+        self.unbuilt.as_mut_slice()[j] = src.unbuilt.as_slice()[q];
+        self.name_tok.as_mut_slice()[j] = src.name_tok.as_slice()[q];
+        let mut ws = vec.Vec::<u32>.new();
+        let (f0, f1) = rows_of(src.fo_lo.as_slice(), q, src.fo_k.len());
+        for f in f0..f1 {
+            ws.clear();
+            let pl = src.fo_par_lo.as_slice()[f] as usize;
+            for p in pl..pl + src.fo_par_n.as_slice()[f] as usize {
+                ws.push(types.mapped(tys, src.fo_params.as_slice()[p]));
+            }
+            let b = src.fo_body.as_slice()[f];
+            let sl = src.fo_sc_lo.as_slice()[f] as usize;
+            let sites = &src.fo_sites.as_slice()[sl..sl + src.fo_sc_n.as_slice()[f] as usize];
+            let _ = self.add_fn(src.fo_k.as_slice()[f], ws.as_slice(), types.mapped(tys, src.fo_ret.as_slice()[f]), if b == NONE then NONE else b - old + new, sites, src.fo_tok.as_slice()[f]);
+        }
+        let (r0, r1) = rows_of(src.rq_lo.as_slice(), q, src.rq_kind.len());
+        for r in r0..r1 {
+            ws.clear();
+            let al = src.rq_arg_lo.as_slice()[r] as usize;
+            ws.extend_from_slice(&src.rq_args.as_slice()[al..al + src.rq_arg_n.as_slice()[r] as usize]);
+            let mut k: usize = 0;
+            while k + 2 < ws.len() {
+                let w = ws.as_mut_slice();
+                if w[k] == types.GA_TYPE { w[k + 1] = types.mapped(tys, w[k + 1]); }
+                k = k + 3;
+            }
+            let kind = src.rq_kind.as_slice()[r];
+            let a = src.rq_a.as_slice()[r];
+            let _ = self.add_req(kind, if kind == R_GLUE then types.mapped(tys, a) else a, ws.as_slice());
+        }
+        let (s0, s1) = rows_of(src.str_lo.as_slice(), q, src.st_lo.len());
+        for s in s0..s1 {
+            let _ = self.add_str(src.str_of(s));
+        }
+        let (t0, t1) = rows_of(src.site_lo.as_slice(), q, src.sites.len());
+        self.sites.extend_from_slice(&src.sites.as_slice()[t0..t1]);
+        let (i0, i1) = rows_of(src.intr_lo.as_slice(), q, src.intrs.len());
+        self.intrs.extend_from_slice(&src.intrs.as_slice()[i0..i1]);
     }
 
     // The detail word of job j's refusal.

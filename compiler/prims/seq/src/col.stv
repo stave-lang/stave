@@ -1,5 +1,6 @@
 // Columns: construction and the length rule shared by the other modules.
 import std.debug;
+import std.idx;
 import std.mem;
 import std.vec;
 
@@ -41,4 +42,42 @@ pub fn iota(n: usize) -> vec.Vec<u32> {
 pub fn ids(n: usize) -> u32 {
     debug.assert(n <= 0xffff_ffff, "length does not fit a u32 id");
     return n as% u32;
+}
+
+pub fn refill<T: Copy>(v: &mut vec.Vec<T>, n: usize, x: T) {
+    v.clear();
+    v.resize(n, x);
+}
+
+pub fn taken<T: Copy>(v: &mut vec.Vec<T>, n: usize, x: T) -> vec.Vec<T> {
+    let mut out = mem.replace(v, vec.Vec::<T>.new());
+    refill(&mut out, n, x);
+    return out;
+}
+
+pub fn append_rebased(out: &mut vec.Vec<u32>, src: &[u32], base: u32) {
+    let lo = out.len();
+    out.extend_from_slice(src);
+    let xs = &mut out.as_mut_slice()[lo..lo + src.len()];
+    let b = u32x4.splat(base);
+    let none = u32x4.splat(idx.NONE);
+    let mut lost = mask32x4.none();
+    let mut i: usize = 0;
+    while i + 4 <= xs.len() {
+        let v = u32x4.load(xs, i);
+        let keep = v == none;
+        let r = v +% b;
+        lost = lost | (((r < b) | (r == none)) & ~keep);
+        keep.select(none, r).store(xs, i);
+        i = i + 4;
+    }
+    let mut fits = lost.to_bits() == 0;
+    while i < xs.len() {
+        if xs[i] != idx.NONE {
+            xs[i] = xs[i] +% base;
+            fits = fits && xs[i] >= base && xs[i] != idx.NONE;
+        }
+        i = i + 1;
+    }
+    debug.assert(fits, "a rebased id does not fit a u32");
 }

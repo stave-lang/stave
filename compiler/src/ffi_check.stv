@@ -339,41 +339,37 @@ pub fn variadic_diags(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &sigs.Sig
     let mut err = vec.Vec::<u32>.new();
     let mut unk = vec.Vec::<u32>.new();
     let mut buf = vec.Vec::<u8>.new();
-    for dd in 0..ds.decls() {
-        let b = unsafety.body_of(tc, ds, tree, dd as% u32);
+    let ks = tc.fx.kind.as_slice();
+    let cs = tc.fx.decl.as_slice();
+    let sflags = sg.sflags.as_slice();
+    for x in 0..tc.fx.rows() {
+        if ks[x] != tc_facts.T_FN { continue; }
+        let c = cs[x];
+        if c as usize >= ds.decls() || sflags[c as usize] & sigs.SF_VARIADIC == 0 { continue; }
+        let tok = tc.fx.tok.as_slice()[x];
+        if consteval.tk(t, tok) != terminals.T_L_PAREN || search.contains(refused.as_slice(), tok) { continue; }
+        let b = unsafety.row_body(tc, ds, tree, x);
         if b.d == NONE { continue; }
-        let sc0 = sigs.scope_of(&sg.cx, ds, b.d, NONE);
-        let sc = [sc0.par_lo, sc0.par_hi, sc0.own_lo, sc0.own_hi];
-        let mut reported = false;
-        let mut open = false;
-        let (rlo, rhi) = unsafety.steps(&tc.fx, b);
-        for x in rlo..rhi {
-            let tok = tc.fx.tok.as_slice()[x];
-            let c = tc.fx.decl.as_slice()[x];
-            if tc.fx.d.as_slice()[x] != b.d || tc.fx.kind.as_slice()[x] != tc_facts.T_FN || consteval.tk(t, tok) != terminals.T_L_PAREN { continue; }
-            if c == NONE || c as usize >= ds.decls() || sg.sflags.as_slice()[c as usize] & sigs.SF_VARIADIC == 0 || search.contains(refused.as_slice(), tok) { continue; }
-            let args = unsafety.args_at(tree, b, tok);
-            if args == NONE { continue; }
-            let ks = tree.kids.row(args as usize);
-            for j in sg.params.row(c as usize).len()..ks.len() {
-                let a = b.base + ks[j] as usize;
-                let v = tc.nty.as_slice()[a];
-                if v == NONE || v == UNK || tc_rows.is_lit(v) {
-                    open = true;
-                    continue;
-                }
-                if v == ERR || variadic_ok(tab, v) { continue; }
-                d.begin(813, "");
-                buf.clear();
-                diag_sigs.display(&mut buf, sg, ds, nm, &sc, v);
-                d.arg("type", buf.as_slice());
-                let (f, s, z) = diag_tc.node_span(tree, lx, set, t, a as% u32);
-                d.end(f, s, z);
-                reported = true;
+        let args = unsafety.args_at(tree, b, tok);
+        if args == NONE { continue; }
+        let given = tree.kids.row(args as usize);
+        for j in sg.params.row(c as usize).len()..given.len() {
+            let a = b.base + given[j] as usize;
+            let v = tc.nty.as_slice()[a];
+            if v == NONE || v == UNK || tc_rows.is_lit(v) {
+                unk.push(b.d);
+                continue;
             }
+            if v == ERR || variadic_ok(tab, v) { continue; }
+            let sc = sigs.scope_of(&sg.cx, ds, b.d, NONE);
+            d.begin(813, "");
+            buf.clear();
+            diag_sigs.display(&mut buf, sg, ds, nm, &[sc.par_lo, sc.par_hi, sc.own_lo, sc.own_hi], v);
+            d.arg("type", buf.as_slice());
+            let (f, s, z) = diag_tc.node_span(tree, lx, set, t, a as% u32);
+            d.end(f, s, z);
+            err.push(b.d);
         }
-        if reported { err.push(b.d); }
-        if open { unk.push(b.d); }
     }
     unsafety.mark(tc, err.as_slice(), tc_facts.B_ERROR);
     unsafety.mark(tc, unk.as_slice(), tc_facts.B_ERROR_UNK);

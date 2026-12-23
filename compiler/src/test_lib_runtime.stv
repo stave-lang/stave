@@ -71,6 +71,16 @@ test fn the_context_pool_and_the_held_list_run_in_an_executable() {
     }
 }
 
+test fn the_allocator_keeps_blocks_apart_and_counts_what_it_maps() {
+    let args = vec.Vec::<string.String>.new();
+    for r in 0..2u32 {
+        let b = built("tests/runtime-alloc/main.stv", files.LINK_EXE, r == 1, 0);
+        debug.assert(b.code == fmt_cmd.EXIT_OK && b.has_elf, text.lossy_str(b.err.as_slice()).as_str());
+        let o = process.run_image("runtime-alloc", b.elf.as_slice(), args.as_slice(), "", true, 60000).unwrap();
+        debug.assert(o.exit == 0 && !o.timed_out, text.lossy_str(o.stderr.as_slice()).as_str());
+    }
+}
+
 const LOCKS: &str = "import std.sync;\n\nstatic CELL: sync.Mutex<u32, 1> = sync.Mutex.new(1);\nstatic LAZY: sync.Once<u32, 2> = sync.Once.new();\n\npub extern \"C\" fn nl_locks() -> u32 {\n    let g = CELL.lock();\n    let v = LAZY.get_or_init(fn() -> u32 { return 2; });\n    return *g.get() + *v;\n}\n";
 
 fn built_lib(link: u8) -> build_cmd.BuildOut {

@@ -26,11 +26,14 @@ ok        test test_k.k_shr_wrap_all_widths_and_aliasing
 ok        test test_k.k_malformed_and_fault_arms
 ok        test test_k.k_feature_mode_and_encoding_checks
 ok        test test_func.release_code_generation_compiles_with_inline_epilogue
+ok        test test_func.a_reused_scratch_compiles_as_a_fresh_one_after_any_fn_and_after_a_fault
 ok        test test_func.a_fn_without_values_has_no_frame
 ok        test test_func.callee_saved_registers_the_cache_used_are_saved_below_the_locals
 ok        test test_func.an_export_extends_its_narrow_params_at_entry
+ok        test test_func.a_body_with_a_gap_or_blocks_out_of_order_is_refused
 ok        test test_func.switch_with_unsorted_signed_and_unsigned_cases_compiles
 ok        test test_func.a_fn_with_a_reserve_slot_probes_at_entry
+ok        test test_func.a_huge_body_and_a_loop_with_two_entries_compile_alike_in_a_used_scratch
 ok        test test_func.a_frame_is_probed_from_one_page_up
 ok        test test_abi.more_arguments_than_registers
 ok        test test_abi.every_return_shape
@@ -40,7 +43,9 @@ ok        test test_enc_scalar.mov_ri_picks_the_shortest_form
 ok        test test_enc_scalar.compare_counts_every_difference
 ok        test test_enc_scalar.conditions_pair_up
 ok        test test_enc_scalar.golden
+ok        test test_enc_scalar.labels_of_many_aligned_constants_find_their_marks
 ok        test test_enc_scalar.align_at_counts_from_the_base
+ok        test test_enc_scalar.labels_beside_jumps_and_pads_find_their_marks
 ok        test test_enc_scalar.labels_report_their_offsets
 ok        test test_enc_scalar.backward_fixup_is_negative
 ok        test test_enc_scalar.immediate_ranges_reject
@@ -79,6 +84,12 @@ ok        test test_simd_arith.widening_pair_ops_encodings
 ok        test test_simd_arith.clmul_lookup16_extract_encodings
 ok        test test_simd_arith.float_arith_fma_and_minmax
 ok        test test_simd_arith.targeted_lowering_encodings
+ok        test test_tables.the_int_families_hold_their_ops_and_no_other
+ok        test test_tables.atomics_and_addresses_keep_the_scratch_registers
+ok        test test_tables.every_intrinsic_of_the_table_is_known_and_a_ptx_one_is_elsewhere
+ok        test test_tables.an_op_that_writes_no_new_value_takes_no_register_hint
+ok        test test_tables.the_op_table_answers_as_the_family_predicates
+ok        test test_tables.numbered_intrinsics_take_only_canonical_numbers_in_range
 ok        test test_cast.dynamic_and_static_loader_and_thread_intrinsics
 ok        test test_cast.intrinsics_bytes_relocs_and_release_stack
 ok        test test_cast.half_casts_use_f16c_only_for_one_rounding_from_f32
@@ -134,6 +145,7 @@ ok        test test_release.a_call_argument_from_an_earlier_block_takes_a_call_c
 ok        test test_release.a_hinted_allocation_over_an_unread_folded_operand_faults
 ok        test test_release.cache_reads_never_steal_result_hint_and_hints_guide_temps
 ok        test test_release.vec_take_single_arg_edge_hint_cpuid_and_out_of_g_fallback
+ok        test test_module.the_first_fault_in_text_order_fails_the_module
 ok        test test_module.the_first_known_fn_wins
 ok        test test_module.another_machine_is_refused
 ok        test test_module.caller_tables_are_kept
@@ -142,8 +154,9 @@ ok        test test_module.module_without_dl_open_stays_static_and_zeroes_dl_sym
 ok        test test_module.code_does_not_depend_on_the_thread_split
 ok        test test_module.image_refusals
 ok        test test_module.module_with_dl_open_is_dynamic_and_lowers_gs_and_got
+ok        test test_module.names_scan_and_stack_graph_on_threads_give_the_one_thread_image
 ok        test test_module.site_file_paths
 ok        test test_module.reserve_slots_and_defined_release_fns
 ok        test test_module.a_release_export_keeps_the_later_symbols_stage0_gives_it
 ok        test test_module.ret_of_bodiless_fn_is_unsupported
-test fns: 146 passed, 0 failed, 0 not run
+test fns: 159 passed, 0 failed, 0 not run

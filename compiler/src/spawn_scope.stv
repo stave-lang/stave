@@ -72,9 +72,10 @@ fn scoped_closure(sg: &sigs.Sigs, t: &lex.Tokens, tree: &ast.Ast, c0: u32) -> u3
 // E0801 / E0808 over every checked body; a body with a report gets the error flag.
 pub fn check(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast) {
     let mut err = vec.Vec::<u32>.new();
+    let toks = t.kind.as_slice();
     for dd in 0..ds.decls() {
         let b = unsafety.body_of(tc, ds, tree, dd as% u32);
-        if b.d == NONE { continue; }
+        if b.d == NONE || (&toks[tree.tok.as_slice()[b.g] as usize..tree.tok_end.as_slice()[b.g] as usize]).find_byte(terminals.T_KW_SPAWN).is_none() { continue; }
         let mut hit = false;
         for r in b.lo..b.g + 1 {
             let a = tree.tok.as_slice()[r];

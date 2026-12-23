@@ -5,6 +5,7 @@
 // result, and how often a loop's exit runs. Expected values follow the rules of `inplace`,
 // `blocks`, and `regalloc` on the same bodies and columns.
 import blocks;
+import facts;
 import inplace;
 import regalloc;
 import ir.bytes;
@@ -268,7 +269,8 @@ test fn a_make_stored_next_or_returned_is_built_in_place() {
     let ld = loaded(&lines);
     // stored by the next instruction, returned (with instructions before the `ret`); not: stored
     // after another instruction, two uses
-    let got = inplace.in_place_makes(&ld.m, 0);
+    let g = blocks.edges(&ld.m, 0);
+    let got = inplace.in_place_makes(&ld.m, 0, facts.of(&ld.m, 0, g.reach.as_slice()).reads.as_slice());
     debug.assert(got.as_slice().eq(&[NONE, NONE, 1u32, NONE, NONE, NONE, inplace.MAKE_RET, NONE]), "the makes built in place");
 }
 

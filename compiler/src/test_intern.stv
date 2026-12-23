@@ -7,7 +7,9 @@ import lex;
 import prims.col;
 import prims.xxhash;
 import source;
+import test_items;
 import text;
+import generated.terminals;
 import std.debug;
 import std.idx;
 import std.mem;
@@ -430,4 +432,78 @@ test fn collision_many_strings_sorted_and_deduped() {
     for s in 0..1024usize {
         debug.assert(t.str_hash.as_slice()[s] == 0xb33f_8f71u32, "shared xxHash32 across all 1024 entries");
     }
+}
+
+fn same_names(a: &intern.Interned, b: &intern.Interned) {
+    same_table(&a.tab, &b.tab);
+    debug.assert(a.tok_str.as_slice().eq(b.tok_str.as_slice()), "the name of every token");
+    debug.assert(a.hole_tok.as_slice().eq(b.hole_tok.as_slice()) && a.hole_str.as_slice().eq(b.hole_str.as_slice()), "the names in holes");
+    debug.assert(a.pkg_str.as_slice().eq(b.pkg_str.as_slice()) && a.seg_str.as_slice().eq(b.seg_str.as_slice()) && a.file_seg.as_slice().eq(b.file_seg.as_slice()), "packages and modules");
+}
+
+fn check_files(srcs: &[vec.Vec<u8>]) {
+    let set = test_items.set_of(srcs);
+    let mut fl = files.FileList.empty();
+    fl.pkg_name.push(string.String.from_str("p"));
+    for f in 0..srcs.len() { fl.module.push(string.String.from_str(f"m{f}/x".as_str())); }
+    let lx = lex.Lexer.new();
+    let mut t = lex.Tokens.new();
+    for f in 0..srcs.len() { lx.lex_file(set.file(f), &mut t); }
+    let one = intern.build_jobs(&set, &t, &fl, 1);
+    let mut c = intern.Cands.new();
+    let mut at = vec.Vec::<u32>.new();
+    for f in 0..srcs.len() {
+        let (lo, hi) = (t.file_tok.as_slice()[f] as usize, t.file_tok.as_slice()[f + 1] as usize);
+        for i in lo..hi {
+            if t.kind.as_slice()[i] != terminals.T_IDENT {
+                debug.assert(one.tok_str.as_slice()[i] == idx.NONE, "only an identifier has a name");
+                continue;
+            }
+            let end = lx.token_end(set.file(f), &t.kind.as_slice()[lo..hi], &t.start.as_slice()[lo..hi], i - lo);
+            c.push(&set.file(f)[t.start.as_slice()[i] as usize..end]);
+            at.push(i as% u32);
+        }
+    }
+    for h in 0..one.hole_str.len() { c.push(one.tab.text(one.hole_str.as_slice()[h] as usize)); }
+    for _ in 0..one.pkg_str.len() { c.push(mem.str_bytes("p")); }
+    for k in 0..one.seg_str.len() { c.push(one.tab.text(one.seg_str.as_slice()[k] as usize)); }
+    let want = check(&c);
+    same_table(&one.tab, &want);
+    for k in 0..at.len() {
+        debug.assert(one.tok_str.as_slice()[at.as_slice()[k] as usize] == want.cand_str.as_slice()[k], "the id of an identifier");
+    }
+    let jobs = [2usize, 3, 7, 1000];
+    for j in 0usize..4 { same_names(&one, &intern.build_jobs(&set, &t, &fl, jobs[j])); }
+}
+
+test fn names_of_many_files() {
+    check_files(vec.Vec::<vec.Vec<u8>>.new().as_slice());
+    let mut srcs = vec.Vec::<vec.Vec<u8>>.new();
+    srcs.push(test_items.bytes_of(""));
+    check_files(srcs.as_slice());
+    srcs.push(test_items.bytes_of("gnzqvgsv phffgesg f\"{gnzqvgsv.phffgesg}{self.b}\\{no\" abc"));
+    srcs.push(test_items.bytes_of("def phffgesg"));
+    let mut stopped = test_items.bytes_of("before ");
+    stopped.push(200);
+    stopped.extend_from_slice(mem.str_bytes(" after"));
+    srcs.push(stopped);
+    let tails = ["", "x", "y"];
+    for n in 1..70usize {
+        let mut v = vec.Vec::<u8>.new();
+        for m in 0..3usize {
+            for _ in 0..n { v.push(97); }
+            v.extend_from_slice(mem.str_bytes(tails[m]));
+            v.push(32);
+        }
+        for _ in 0..n { v.push(97); }
+        srcs.push(v);
+    }
+    let mut many = vec.Vec::<u8>.new();
+    for k in 0..6000u32 {
+        many.push(118);
+        text.push_u32(&mut many, k *% 2654435761 % 5000);
+        many.push(32);
+    }
+    srcs.push(many);
+    check_files(srcs.as_slice());
 }

@@ -32,14 +32,12 @@
 //   and owner) and `DF_DUE`. A statement names the row it decides (`Stm.drow`).
 // - loops: head, exit, and the first block after the loop's blocks.
 // - deep: the types whose drop reaches references.
-// - moved: the uses after a move a report names (E0502), from the init dataflow: the operand
-//   that is the use (NONE: the statement's own access, at the statement's node and span), the
-//   place used, and the `move` operand that moved it.
 // - words: per call its flows (argument index << 1 | copy) then its stores (two words each:
 //   target << 1 | view, source << 1 | copy).
 //
 // Nodes are global node rows and tokens global token indices; NONE where stage0 has none.
 import prims.col;
+import std.debug;
 import std.idx;
 import std.vec;
 
@@ -201,11 +199,8 @@ pub const P_DROP: usize = 7;
 pub const P_LOOP: usize = 8;
 pub const P_DEEP: usize = 9;
 pub const P_WORD: usize = 10;
-pub const P_MOVED: usize = 11;
-const POOLS: usize = 12;
+const POOLS: usize = 11;
 
-// The statement columns: the pool of a `Mir`, and a builder's statements in the order made
-// (`blk` the block each belongs to) before they are laid out by block.
 pub struct Stm {
     pub kind: vec.Vec<u8>,
     pub flags: vec.Vec<u8>,
@@ -239,6 +234,37 @@ pub struct Stm {
     // byte offset and length inside a single token (f-string hole: NONE/0 otherwise)
     pub off: vec.Vec<u32>,
     pub len: vec.Vec<u32>,
+}
+
+pub struct StmRow {
+    pub kind: u8,
+    pub flags: u8,
+    pub node: u32,
+    pub blk: u32,
+    pub local: u32,
+    pub plo: u32,
+    pub pn: u32,
+    pub ty: u32,
+    pub rv: u8,
+    pub opd_lo: u32,
+    pub opd_n: u32,
+    pub loan: u32,
+    pub x: u32,
+    pub aux: u32,
+    pub w_lo: u32,
+    pub nf: u32,
+    pub ns: u32,
+    pub drow: u32,
+    pub sa: u32,
+    pub sb: u32,
+    pub off: u32,
+    pub len: u32,
+}
+
+impl Copy for StmRow {}
+
+pub fn stm_row(k: u8, node: u32, blk: u32) -> StmRow {
+    return StmRow.{ kind: k, flags: 0, node: node, blk: blk, local: NONE, plo: 0, pn: 0, ty: NONE, rv: RV_NONE, opd_lo: 0, opd_n: 0, loan: NONE, x: NONE, aux: NONE, w_lo: 0, nf: 0, ns: 0, drow: NONE, sa: NONE, sb: NONE, off: NONE, len: 0 };
 }
 
 impl Stm {
@@ -277,61 +303,131 @@ impl Stm {
 
     // A statement of kind k at node `node` in block blk, every other column empty. Its row.
     pub fn add(&mut self, k: u8, node: u32, blk: u32) -> usize {
-        self.kind.push(k);
-        self.flags.push(0);
-        self.node.push(node);
-        self.blk.push(blk);
-        self.local.push(NONE);
-        self.plo.push(0);
-        self.pn.push(0);
-        self.ty.push(NONE);
-        self.rv.push(RV_NONE);
-        self.opd_lo.push(0);
-        self.opd_n.push(0);
-        self.loan.push(NONE);
-        self.x.push(NONE);
-        self.aux.push(NONE);
-        self.w_lo.push(0);
-        self.nf.push(0);
-        self.ns.push(0);
-        self.drow.push(NONE);
-        self.sa.push(NONE);
-        self.sb.push(NONE);
-        self.off.push(NONE);
-        self.len.push(0);
-        return self.kind.len() - 1;
+        let s = self.len();
+        self.lay(&[stm_row(k, node, 0)], &mut [0u32]);
+        self.blk[s] = blk;
+        return s;
     }
 
-    // Appends row i of s.
-    pub fn take(&mut self, s: &Stm, i: usize) {
-        self.kind.push(s.kind.as_slice()[i]);
-        self.flags.push(s.flags.as_slice()[i]);
-        self.node.push(s.node.as_slice()[i]);
-        self.blk.push(s.blk.as_slice()[i]);
-        self.local.push(s.local.as_slice()[i]);
-        self.plo.push(s.plo.as_slice()[i]);
-        self.pn.push(s.pn.as_slice()[i]);
-        self.ty.push(s.ty.as_slice()[i]);
-        self.rv.push(s.rv.as_slice()[i]);
-        self.opd_lo.push(s.opd_lo.as_slice()[i]);
-        self.opd_n.push(s.opd_n.as_slice()[i]);
-        self.loan.push(s.loan.as_slice()[i]);
-        self.x.push(s.x.as_slice()[i]);
-        self.aux.push(s.aux.as_slice()[i]);
-        self.w_lo.push(s.w_lo.as_slice()[i]);
-        self.nf.push(s.nf.as_slice()[i]);
-        self.ns.push(s.ns.as_slice()[i]);
-        self.drow.push(s.drow.as_slice()[i]);
-        self.sa.push(s.sa.as_slice()[i]);
-        self.sb.push(s.sb.as_slice()[i]);
-        self.off.push(s.off.as_slice()[i]);
-        self.len.push(s.len.as_slice()[i]);
+    pub fn lay(&mut self, rows: &[StmRow], at: &mut [u32]) {
+        let (lo, hi) = (self.len(), self.len() + rows.len());
+        self.kind.resize(hi, 0);
+        self.flags.resize(hi, 0);
+        self.node.resize(hi, 0);
+        self.local.resize(hi, 0);
+        self.plo.resize(hi, 0);
+        self.pn.resize(hi, 0);
+        self.ty.resize(hi, 0);
+        self.rv.resize(hi, 0);
+        self.opd_lo.resize(hi, 0);
+        self.opd_n.resize(hi, 0);
+        self.loan.resize(hi, 0);
+        self.x.resize(hi, 0);
+        self.aux.resize(hi, 0);
+        self.w_lo.resize(hi, 0);
+        self.nf.resize(hi, 0);
+        self.ns.resize(hi, 0);
+        self.drow.resize(hi, 0);
+        self.sa.resize(hi, 0);
+        self.sb.resize(hi, 0);
+        self.off.resize(hi, 0);
+        self.len.resize(hi, 0);
+        let kind = &mut self.kind.as_mut_slice()[lo..hi];
+        let flags = &mut self.flags.as_mut_slice()[lo..hi];
+        let node = &mut self.node.as_mut_slice()[lo..hi];
+        let local = &mut self.local.as_mut_slice()[lo..hi];
+        let plo = &mut self.plo.as_mut_slice()[lo..hi];
+        let pn = &mut self.pn.as_mut_slice()[lo..hi];
+        let ty = &mut self.ty.as_mut_slice()[lo..hi];
+        let rv = &mut self.rv.as_mut_slice()[lo..hi];
+        let opd_lo = &mut self.opd_lo.as_mut_slice()[lo..hi];
+        let opd_n = &mut self.opd_n.as_mut_slice()[lo..hi];
+        let loan = &mut self.loan.as_mut_slice()[lo..hi];
+        let x = &mut self.x.as_mut_slice()[lo..hi];
+        let aux = &mut self.aux.as_mut_slice()[lo..hi];
+        let w_lo = &mut self.w_lo.as_mut_slice()[lo..hi];
+        let nf = &mut self.nf.as_mut_slice()[lo..hi];
+        let ns = &mut self.ns.as_mut_slice()[lo..hi];
+        let drow = &mut self.drow.as_mut_slice()[lo..hi];
+        let sa = &mut self.sa.as_mut_slice()[lo..hi];
+        let sb = &mut self.sb.as_mut_slice()[lo..hi];
+        let off = &mut self.off.as_mut_slice()[lo..hi];
+        let len = &mut self.len.as_mut_slice()[lo..hi];
+        for s in 0..rows.len() {
+            let r = &rows[s];
+            let i = at[r.blk as usize] as usize;
+            at[r.blk as usize] = at[r.blk as usize] + 1;
+            kind[i] = r.kind;
+            flags[i] = r.flags;
+            node[i] = r.node;
+            local[i] = r.local;
+            plo[i] = r.plo;
+            pn[i] = r.pn;
+            ty[i] = r.ty;
+            rv[i] = r.rv;
+            opd_lo[i] = r.opd_lo;
+            opd_n[i] = r.opd_n;
+            loan[i] = r.loan;
+            x[i] = r.x;
+            aux[i] = r.aux;
+            w_lo[i] = r.w_lo;
+            nf[i] = r.nf;
+            ns[i] = r.ns;
+            drow[i] = r.drow;
+            sa[i] = r.sa;
+            sb[i] = r.sb;
+            off[i] = r.off;
+            len[i] = r.len;
+        }
+        for b in 0..at.len() { self.blk.resize(lo + at[b] as usize, b as% u32); }
+    }
+
+    fn cut(&mut self, lo: usize, dead: &[bool]) {
+        cut_col(&mut self.kind, lo, dead);
+        cut_col(&mut self.flags, lo, dead);
+        cut_col(&mut self.node, lo, dead);
+        cut_col(&mut self.blk, lo, dead);
+        cut_col(&mut self.local, lo, dead);
+        cut_col(&mut self.plo, lo, dead);
+        cut_col(&mut self.pn, lo, dead);
+        cut_col(&mut self.ty, lo, dead);
+        cut_col(&mut self.rv, lo, dead);
+        cut_col(&mut self.opd_lo, lo, dead);
+        cut_col(&mut self.opd_n, lo, dead);
+        cut_col(&mut self.loan, lo, dead);
+        cut_col(&mut self.x, lo, dead);
+        cut_col(&mut self.aux, lo, dead);
+        cut_col(&mut self.w_lo, lo, dead);
+        cut_col(&mut self.nf, lo, dead);
+        cut_col(&mut self.ns, lo, dead);
+        cut_col(&mut self.drow, lo, dead);
+        cut_col(&mut self.sa, lo, dead);
+        cut_col(&mut self.sb, lo, dead);
+        cut_col(&mut self.off, lo, dead);
+        cut_col(&mut self.len, lo, dead);
     }
 }
+
+pub struct Opnd {
+    pub mode: u8,
+    pub local: u32,
+    pub plo: u32,
+    pub pn: u32,
+    pub ty: u32,
+    pub node: u32,
+    pub sa: u32,
+    pub sb: u32,
+    pub off: u32,
+    pub len: u32,
+    pub whole: u32,
+}
+
+impl Copy for Opnd {}
 
 pub struct Mir {
     // per decl: its body (NONE: none built or refused)
     pub of_decl: vec.Vec<u32>,
+    pub whole: bool,
     // bodies
     pub decl: vec.Vec<u32>,
     pub k: vec.Vec<u32>,
@@ -406,21 +502,13 @@ pub struct Mir {
     pub lp_end: vec.Vec<u32>,
     pub deep: vec.Vec<u32>,
     pub words: vec.Vec<u32>,
-    // uses after a move a report names
-    pub mv_use: vec.Vec<u32>,
-    pub mv_node: vec.Vec<u32>,
-    pub mv_sa: vec.Vec<u32>,
-    pub mv_sb: vec.Vec<u32>,
-    pub mv_local: vec.Vec<u32>,
-    pub mv_plo: vec.Vec<u32>,
-    pub mv_pn: vec.Vec<u32>,
-    pub mv_site: vec.Vec<u32>,
 }
 
 // No body, for a program of nd decls.
 pub fn new(nd: usize) -> Mir {
     return Mir.{
         of_decl: col.filled(nd, NONE),
+        whole: true,
         decl: vec.Vec::<u32>.new(),
         k: vec.Vec::<u32>.new(),
         parent: vec.Vec::<u32>.new(),
@@ -485,14 +573,6 @@ pub fn new(nd: usize) -> Mir {
         lp_end: vec.Vec::<u32>.new(),
         deep: vec.Vec::<u32>.new(),
         words: vec.Vec::<u32>.new(),
-        mv_use: vec.Vec::<u32>.new(),
-        mv_node: vec.Vec::<u32>.new(),
-        mv_sa: vec.Vec::<u32>.new(),
-        mv_sb: vec.Vec::<u32>.new(),
-        mv_local: vec.Vec::<u32>.new(),
-        mv_plo: vec.Vec::<u32>.new(),
-        mv_pn: vec.Vec::<u32>.new(),
-        mv_site: vec.Vec::<u32>.new(),
     };
 }
 
@@ -513,8 +593,7 @@ impl Mir {
         if p == P_DROP { return self.d_point.len(); }
         if p == P_LOOP { return self.lp_head.len(); }
         if p == P_DEEP { return self.deep.len(); }
-        if p == P_WORD { return self.words.len(); }
-        return self.mv_use.len();
+        return self.words.len();
     }
 
     // The first row of body b in pool p, and the row after its last.
@@ -531,7 +610,7 @@ impl Mir {
     // `S_OK`, no rows. Its index.
     pub fn begin(&mut self, d: u32, k: u32, parent: u32, node: u32) -> usize {
         let b = self.decl.len();
-        if k == NONE { self.of_decl.as_mut_slice()[d as usize] = b as% u32; }
+        if k == NONE && self.of_decl.len() > 0 { self.of_decl.as_mut_slice()[d as usize] = b as% u32; }
         self.decl.push(d);
         self.k.push(k);
         self.parent.push(parent);
@@ -562,83 +641,177 @@ impl Mir {
         let b = self.decl.len() - 1;
         self.state.as_mut_slice()[b] = state;
         self.why.as_mut_slice()[b] = why;
-        let n = self.lo(b, P_LOCAL);
-        self.l_ty.truncate(n);
-        self.l_role.truncate(n);
-        self.l_node.truncate(n);
-        self.l_param.truncate(n);
-        self.l_stmt.truncate(n);
-        self.l_end.truncate(n);
-        self.l_mfrom.truncate(n);
-        self.l_mto.truncate(n);
-        self.l_flags.truncate(n);
-        let j = self.lo(b, P_PROJ);
-        self.j_kind.truncate(j);
-        self.j_a.truncate(j);
-        self.j_b.truncate(j);
-        self.j_ty.truncate(j);
-        let k = self.lo(b, P_BLOCK);
-        self.b_term.truncate(k);
-        self.b_succ.truncate(k);
-        self.b_nsucc.truncate(k);
-        self.b_stm.truncate(k);
-        self.b_nstm.truncate(k);
-        let s = self.lo(b, P_SUCC);
-        self.succ.truncate(s);
-        let st = self.lo(b, P_STMT);
-        self.stm.truncate(st);
-        let o = self.lo(b, P_OPND);
-        self.o_mode.truncate(o);
-        self.o_local.truncate(o);
-        self.o_plo.truncate(o);
-        self.o_pn.truncate(o);
-        self.o_ty.truncate(o);
-        self.o_node.truncate(o);
-        self.o_sa.truncate(o);
-        self.o_sb.truncate(o);
-        self.o_off.truncate(o);
-        self.o_len.truncate(o);
-        self.o_whole.truncate(o);
-        let l = self.lo(b, P_LOAN);
-        self.n_local.truncate(l);
-        self.n_plo.truncate(l);
-        self.n_pn.truncate(l);
-        self.n_ty.truncate(l);
-        self.n_node.truncate(l);
-        self.n_whole.truncate(l);
-        self.n_flags.truncate(l);
-        let d = self.lo(b, P_DROP);
-        self.d_point.truncate(d);
-        self.d_at.truncate(d);
-        self.d_owner.truncate(d);
-        self.d_oa.truncate(d);
-        self.d_from.truncate(d);
-        self.d_to.truncate(d);
-        self.d_head.truncate(d);
-        self.d_hx.truncate(d);
-        self.d_runs.truncate(d);
-        self.d_flags.truncate(d);
-        self.d_hk.truncate(d);
-        self.d_ha.truncate(d);
-        self.d_hf.truncate(d);
-        self.d_ht.truncate(d);
-        let lp = self.lo(b, P_LOOP);
-        self.lp_head.truncate(lp);
-        self.lp_exit.truncate(lp);
-        self.lp_end.truncate(lp);
-        let dp = self.lo(b, P_DEEP);
-        self.deep.truncate(dp);
-        let w = self.lo(b, P_WORD);
-        self.words.truncate(w);
-        let v = self.lo(b, P_MOVED);
-        self.mv_use.truncate(v);
-        self.mv_node.truncate(v);
-        self.mv_sa.truncate(v);
-        self.mv_sb.truncate(v);
-        self.mv_local.truncate(v);
-        self.mv_plo.truncate(v);
-        self.mv_pn.truncate(v);
-        self.mv_site.truncate(v);
+        let mut at = [0u32; POOLS];
+        for p in 0..POOLS { at[p] = self.off.as_slice()[b * POOLS + p]; }
+        self.cut_rows(&at);
+    }
+
+    pub fn clear(&mut self) {
+        self.keep(0);
+        self.cut_rows(&[0u32; POOLS]);
+    }
+
+    fn cut_rows(&mut self, at: &[u32; POOLS]) {
+        self.l_ty.truncate(at[P_LOCAL] as usize);
+        self.l_role.truncate(at[P_LOCAL] as usize);
+        self.l_node.truncate(at[P_LOCAL] as usize);
+        self.l_param.truncate(at[P_LOCAL] as usize);
+        self.l_stmt.truncate(at[P_LOCAL] as usize);
+        self.l_end.truncate(at[P_LOCAL] as usize);
+        self.l_mfrom.truncate(at[P_LOCAL] as usize);
+        self.l_mto.truncate(at[P_LOCAL] as usize);
+        self.l_flags.truncate(at[P_LOCAL] as usize);
+        self.j_kind.truncate(at[P_PROJ] as usize);
+        self.j_a.truncate(at[P_PROJ] as usize);
+        self.j_b.truncate(at[P_PROJ] as usize);
+        self.j_ty.truncate(at[P_PROJ] as usize);
+        self.b_term.truncate(at[P_BLOCK] as usize);
+        self.b_succ.truncate(at[P_BLOCK] as usize);
+        self.b_nsucc.truncate(at[P_BLOCK] as usize);
+        self.b_stm.truncate(at[P_BLOCK] as usize);
+        self.b_nstm.truncate(at[P_BLOCK] as usize);
+        self.succ.truncate(at[P_SUCC] as usize);
+        self.stm.truncate(at[P_STMT] as usize);
+        self.o_mode.truncate(at[P_OPND] as usize);
+        self.o_local.truncate(at[P_OPND] as usize);
+        self.o_plo.truncate(at[P_OPND] as usize);
+        self.o_pn.truncate(at[P_OPND] as usize);
+        self.o_ty.truncate(at[P_OPND] as usize);
+        self.o_node.truncate(at[P_OPND] as usize);
+        self.o_sa.truncate(at[P_OPND] as usize);
+        self.o_sb.truncate(at[P_OPND] as usize);
+        self.o_off.truncate(at[P_OPND] as usize);
+        self.o_len.truncate(at[P_OPND] as usize);
+        self.o_whole.truncate(at[P_OPND] as usize);
+        self.n_local.truncate(at[P_LOAN] as usize);
+        self.n_plo.truncate(at[P_LOAN] as usize);
+        self.n_pn.truncate(at[P_LOAN] as usize);
+        self.n_ty.truncate(at[P_LOAN] as usize);
+        self.n_node.truncate(at[P_LOAN] as usize);
+        self.n_whole.truncate(at[P_LOAN] as usize);
+        self.n_flags.truncate(at[P_LOAN] as usize);
+        self.d_point.truncate(at[P_DROP] as usize);
+        self.d_at.truncate(at[P_DROP] as usize);
+        self.d_owner.truncate(at[P_DROP] as usize);
+        self.d_oa.truncate(at[P_DROP] as usize);
+        self.d_from.truncate(at[P_DROP] as usize);
+        self.d_to.truncate(at[P_DROP] as usize);
+        self.d_head.truncate(at[P_DROP] as usize);
+        self.d_hx.truncate(at[P_DROP] as usize);
+        self.d_runs.truncate(at[P_DROP] as usize);
+        self.d_flags.truncate(at[P_DROP] as usize);
+        self.d_hk.truncate(at[P_DROP] as usize);
+        self.d_ha.truncate(at[P_DROP] as usize);
+        self.d_hf.truncate(at[P_DROP] as usize);
+        self.d_ht.truncate(at[P_DROP] as usize);
+        self.lp_head.truncate(at[P_LOOP] as usize);
+        self.lp_exit.truncate(at[P_LOOP] as usize);
+        self.lp_end.truncate(at[P_LOOP] as usize);
+        self.deep.truncate(at[P_DEEP] as usize);
+        self.words.truncate(at[P_WORD] as usize);
+    }
+
+    pub fn assert_whole(&self) {
+        debug.assert(self.whole, "mir: the rows of clean bodies were not kept, and a pass that reads every body asks for them");
+    }
+
+    pub fn append(&mut self, s: &Mir, rows: bool) {
+        if !rows || !s.whole { self.whole = false; }
+        let nb = self.bodies() as% u32;
+        let mut base = [0u32; POOLS];
+        for p in 0..POOLS { base[p] = self.pool_len(p) as% u32; }
+        for b in 0..s.bodies() {
+            if s.k.as_slice()[b] == NONE && self.of_decl.len() > 0 { self.of_decl.as_mut_slice()[s.decl.as_slice()[b] as usize] = nb + b as% u32; }
+            let par = s.parent.as_slice()[b];
+            self.parent.push(if par == NONE then NONE else nb + par);
+            for p in 0..POOLS {
+                self.off.push(base[p] + (if rows || p == P_DROP then s.off.as_slice()[b * POOLS + p] else 0));
+            }
+        }
+        extend(&mut self.decl, &s.decl);
+        extend(&mut self.k, &s.k);
+        extend(&mut self.node, &s.node);
+        extend(&mut self.state, &s.state);
+        extend(&mut self.why, &s.why);
+        extend(&mut self.d_point, &s.d_point);
+        extend(&mut self.d_at, &s.d_at);
+        extend(&mut self.d_owner, &s.d_owner);
+        extend(&mut self.d_oa, &s.d_oa);
+        extend(&mut self.d_from, &s.d_from);
+        extend(&mut self.d_to, &s.d_to);
+        extend(&mut self.d_head, &s.d_head);
+        extend(&mut self.d_hx, &s.d_hx);
+        extend(&mut self.d_runs, &s.d_runs);
+        extend(&mut self.d_flags, &s.d_flags);
+        extend(&mut self.d_hk, &s.d_hk);
+        extend(&mut self.d_ha, &s.d_ha);
+        extend(&mut self.d_hf, &s.d_hf);
+        extend(&mut self.d_ht, &s.d_ht);
+        if !rows { return; }
+        extend(&mut self.l_ty, &s.l_ty);
+        extend(&mut self.l_role, &s.l_role);
+        extend(&mut self.l_node, &s.l_node);
+        extend(&mut self.l_param, &s.l_param);
+        extend(&mut self.l_stmt, &s.l_stmt);
+        extend(&mut self.l_end, &s.l_end);
+        extend(&mut self.l_mfrom, &s.l_mfrom);
+        extend(&mut self.l_mto, &s.l_mto);
+        extend(&mut self.l_flags, &s.l_flags);
+        extend(&mut self.j_kind, &s.j_kind);
+        extend(&mut self.j_a, &s.j_a);
+        extend(&mut self.j_b, &s.j_b);
+        extend(&mut self.j_ty, &s.j_ty);
+        extend(&mut self.b_term, &s.b_term);
+        extend(&mut self.b_succ, &s.b_succ);
+        extend(&mut self.b_nsucc, &s.b_nsucc);
+        extend(&mut self.b_stm, &s.b_stm);
+        extend(&mut self.b_nstm, &s.b_nstm);
+        extend(&mut self.succ, &s.succ);
+        extend(&mut self.stm.kind, &s.stm.kind);
+        extend(&mut self.stm.flags, &s.stm.flags);
+        extend(&mut self.stm.node, &s.stm.node);
+        extend(&mut self.stm.blk, &s.stm.blk);
+        extend(&mut self.stm.local, &s.stm.local);
+        extend(&mut self.stm.plo, &s.stm.plo);
+        extend(&mut self.stm.pn, &s.stm.pn);
+        extend(&mut self.stm.ty, &s.stm.ty);
+        extend(&mut self.stm.rv, &s.stm.rv);
+        extend(&mut self.stm.opd_lo, &s.stm.opd_lo);
+        extend(&mut self.stm.opd_n, &s.stm.opd_n);
+        extend(&mut self.stm.loan, &s.stm.loan);
+        extend(&mut self.stm.x, &s.stm.x);
+        extend(&mut self.stm.aux, &s.stm.aux);
+        extend(&mut self.stm.w_lo, &s.stm.w_lo);
+        extend(&mut self.stm.nf, &s.stm.nf);
+        extend(&mut self.stm.ns, &s.stm.ns);
+        extend(&mut self.stm.drow, &s.stm.drow);
+        extend(&mut self.stm.sa, &s.stm.sa);
+        extend(&mut self.stm.sb, &s.stm.sb);
+        extend(&mut self.stm.off, &s.stm.off);
+        extend(&mut self.stm.len, &s.stm.len);
+        extend(&mut self.o_mode, &s.o_mode);
+        extend(&mut self.o_local, &s.o_local);
+        extend(&mut self.o_plo, &s.o_plo);
+        extend(&mut self.o_pn, &s.o_pn);
+        extend(&mut self.o_ty, &s.o_ty);
+        extend(&mut self.o_node, &s.o_node);
+        extend(&mut self.o_sa, &s.o_sa);
+        extend(&mut self.o_sb, &s.o_sb);
+        extend(&mut self.o_off, &s.o_off);
+        extend(&mut self.o_len, &s.o_len);
+        extend(&mut self.o_whole, &s.o_whole);
+        extend(&mut self.n_local, &s.n_local);
+        extend(&mut self.n_plo, &s.n_plo);
+        extend(&mut self.n_pn, &s.n_pn);
+        extend(&mut self.n_ty, &s.n_ty);
+        extend(&mut self.n_node, &s.n_node);
+        extend(&mut self.n_whole, &s.n_whole);
+        extend(&mut self.n_flags, &s.n_flags);
+        extend(&mut self.lp_head, &s.lp_head);
+        extend(&mut self.lp_exit, &s.lp_exit);
+        extend(&mut self.lp_end, &s.lp_end);
+        extend(&mut self.deep, &s.deep);
+        extend(&mut self.words, &s.words);
     }
 
     // A local of the last body. Its body-local id.
@@ -661,31 +834,48 @@ impl Mir {
     pub fn opnd(&mut self, mode: u8, local: u32, plo: u32, pn: u32, ty: u32, node: u32) -> u32 {
         let b = self.decl.len() - 1;
         let id = (self.o_mode.len() - self.lo(b, P_OPND)) as% u32;
-        self.o_mode.push(mode);
-        self.o_local.push(local);
-        self.o_plo.push(plo);
-        self.o_pn.push(pn);
-        self.o_ty.push(ty);
-        self.o_node.push(node);
-        self.o_sa.push(NONE);
-        self.o_sb.push(NONE);
-        self.o_off.push(NONE);
-        self.o_len.push(0);
-        self.o_whole.push(NONE);
+        self.opnds(&[Opnd.{ mode: mode, local: local, plo: plo, pn: pn, ty: ty, node: node, sa: NONE, sb: NONE, off: NONE, len: 0, whole: NONE }]);
         return id;
     }
 
-    // A use after a move of the last body that a report names: the operand that is the use
-    // (NONE: statement s's own access), the place used, the `move` operand.
-    pub fn moved(&mut self, use_: u32, s: usize, local: u32, plo: u32, pn: u32, site: u32) {
-        self.mv_use.push(use_);
-        self.mv_node.push(self.stm.node.as_slice()[s]);
-        self.mv_sa.push(self.stm.sa.as_slice()[s]);
-        self.mv_sb.push(self.stm.sb.as_slice()[s]);
-        self.mv_local.push(local);
-        self.mv_plo.push(plo);
-        self.mv_pn.push(pn);
-        self.mv_site.push(site);
+    pub fn opnds(&mut self, rows: &[Opnd]) {
+        let (lo, hi) = (self.o_mode.len(), self.o_mode.len() + rows.len());
+        self.o_mode.resize(hi, 0);
+        self.o_local.resize(hi, 0);
+        self.o_plo.resize(hi, 0);
+        self.o_pn.resize(hi, 0);
+        self.o_ty.resize(hi, 0);
+        self.o_node.resize(hi, 0);
+        self.o_sa.resize(hi, 0);
+        self.o_sb.resize(hi, 0);
+        self.o_off.resize(hi, 0);
+        self.o_len.resize(hi, 0);
+        self.o_whole.resize(hi, 0);
+        let mode = &mut self.o_mode.as_mut_slice()[lo..hi];
+        let local = &mut self.o_local.as_mut_slice()[lo..hi];
+        let plo = &mut self.o_plo.as_mut_slice()[lo..hi];
+        let pn = &mut self.o_pn.as_mut_slice()[lo..hi];
+        let ty = &mut self.o_ty.as_mut_slice()[lo..hi];
+        let node = &mut self.o_node.as_mut_slice()[lo..hi];
+        let sa = &mut self.o_sa.as_mut_slice()[lo..hi];
+        let sb = &mut self.o_sb.as_mut_slice()[lo..hi];
+        let off = &mut self.o_off.as_mut_slice()[lo..hi];
+        let len = &mut self.o_len.as_mut_slice()[lo..hi];
+        let whole = &mut self.o_whole.as_mut_slice()[lo..hi];
+        for i in 0..rows.len() {
+            let r = &rows[i];
+            mode[i] = r.mode;
+            local[i] = r.local;
+            plo[i] = r.plo;
+            pn[i] = r.pn;
+            ty[i] = r.ty;
+            node[i] = r.node;
+            sa[i] = r.sa;
+            sb[i] = r.sb;
+            off[i] = r.off;
+            len[i] = r.len;
+            whole[i] = r.whole;
+        }
     }
 
     // A drop row of the last body, with no holder and no answer. Its body-local id.
@@ -712,38 +902,52 @@ impl Mir {
     // Removes the statements s of body b, the last body, with dead[s - lo(b, P_STMT)]; each
     // block keeps the others in order.
     pub fn cut_stmts(&mut self, b: usize, dead: &[bool]) {
-        let s0 = self.lo(b, P_STMT);
-        let k0 = self.lo(b, P_BLOCK);
-        let mut kept = Stm.new();
-        for k in k0..self.b_term.len() {
-            let first = s0 + self.b_stm.as_slice()[k] as usize;
-            let n = self.b_nstm.as_slice()[k] as usize;
-            let at = kept.len();
-            for s in first..first + n {
-                if !dead[s - s0] { kept.take(&self.stm, s); }
+        let mut at: u32 = 0;
+        for k in self.lo(b, P_BLOCK)..self.b_term.len() {
+            let first = self.b_stm.as_slice()[k] as usize;
+            let mut n: u32 = 0;
+            for s in first..first + self.b_nstm.as_slice()[k] as usize {
+                if !dead[s] { n = n + 1; }
             }
-            self.b_stm.as_mut_slice()[k] = at as% u32;
-            self.b_nstm.as_mut_slice()[k] = (kept.len() - at) as% u32;
+            self.b_stm.as_mut_slice()[k] = at;
+            self.b_nstm.as_mut_slice()[k] = n;
+            at = at + n;
         }
-        self.stm.truncate(s0);
-        for i in 0..kept.len() {
-            self.stm.take(&kept, i);
-        }
+        let s0 = self.lo(b, P_STMT);
+        self.stm.cut(s0, dead);
     }
 
     // A block of the last body: its terminator, successors (body-local block ids), and the
     // number of its statements, which follow in the statement pool.
     pub fn block(&mut self, term: u8, succs: &[u32], nstm: u32) {
-        let b = self.decl.len() - 1;
-        let s0 = (self.succ.len() - self.lo(b, P_SUCC)) as% u32;
-        let t0 = (self.stm.len() - self.lo(b, P_STMT)) as% u32;
+        let t0 = (self.stm.len() - self.lo(self.decl.len() - 1, P_STMT)) as% u32;
+        self.block_at(term, succs, t0, nstm);
+    }
+
+    pub fn block_at(&mut self, term: u8, succs: &[u32], first: u32, nstm: u32) {
+        let s0 = (self.succ.len() - self.lo(self.decl.len() - 1, P_SUCC)) as% u32;
         self.b_term.push(term);
         self.b_succ.push(s0);
         self.b_nsucc.push(succs.len() as% u32);
-        self.b_stm.push(t0);
+        self.b_stm.push(first);
         self.b_nstm.push(nstm);
         self.succ.extend_from_slice(succs);
     }
+}
+
+fn cut_col<T: Copy>(c: &mut vec.Vec<T>, lo: usize, dead: &[bool]) {
+    let xs = c.as_mut_slice();
+    let mut w = lo;
+    for i in 0..dead.len() {
+        if dead[i] { continue; }
+        xs[w] = xs[lo + i];
+        w = w + 1;
+    }
+    c.truncate(w);
+}
+
+pub fn extend<T: Copy>(dst: &mut vec.Vec<T>, src: &vec.Vec<T>) {
+    dst.extend_from_slice(src.as_slice());
 }
 
 // Whether unknown reason q is the checker's gap, not the builder's: a body the checker did not

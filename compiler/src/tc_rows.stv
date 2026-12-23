@@ -33,6 +33,7 @@ import tc_traits;
 import tc_useful;
 import ir.types;
 import ir.umap;
+import prims.col;
 import prims.search;
 import prims.sort;
 import std.idx;
@@ -52,6 +53,7 @@ pub const SELF_VAR: u32 = 0xffff_fefe;
 pub const MAX_DEPTH: u32 = 20000;
 
 pub struct Typeck {
+    pub org: usize,
     // per node row: its type, `NONE` (no value), `UNK`, or `LIT | g` while its body is checked
     pub nty: vec.Vec<u32>,
     // per node row: the context type its parent gave it (`NONE`: none, `UNK`: not known)
@@ -208,12 +210,7 @@ pub struct Typeck {
     pub tqp_d: vec.Vec<u32>,
     pub tqp_pass: vec.Vec<u32>,
     pub tqp_ty: vec.Vec<u32>,
-    // assign_lhs nodes and counted calls (`tc_sizes`) per (decl, pass)
-    pub lhs_d: vec.Vec<u32>,
-    pub lhs_pass: vec.Vec<u32>,
     pub lhs_node: vec.Vec<u32>,
-    pub ca_d: vec.Vec<u32>,
-    pub ca_pass: vec.Vec<u32>,
     pub ca_row: vec.Vec<u32>,
     pub ca_args: vec.Vec<u32>,
     pub ca_drop_args: vec.Vec<bool>,
@@ -227,7 +224,10 @@ pub struct Typeck {
     pub temp_lo: vec.Vec<u32>,
     pub temp_n: vec.Vec<u32>,
     pub temp_ty: vec.Vec<u32>,
-    // the trait questions, asked in rounds (`tc_traits`)
+    pub szs: Sizes,
+    pub applied: Applied,
+    pub ends: Ends,
+    pub kinds: vec.Vec<u8>,
     pub tq: tc_traits.Tq,
     // `std.core.Option`, `std.core.Result` (NONE: none in this program)
     pub opt: u32,
@@ -265,14 +265,6 @@ pub struct Typeck {
     // value whose pattern is being checked, is (NONE: none or not a declared one): the callee a
     // type error row names in its `help`
     pub help_callee: u32,
-    // the type errors found (`report`), one row each: code, case (`C_*` of the code), the decl
-    // whose body found it and the check of that body (`pass`: a body checked again in a later
-    // round keeps only its last check's rows), the primary span (first and last global token),
-    // two types by code (`LIT_INT`, `LIT_FLOAT`: a literal group of that kind), the operand's
-    // node row, what requires the expected type (`why`: a node row, `WHY_DECL | d` the name of
-    // decl d, `NONE`), a third value by code (`x`: E0201 `fn-arms` the common fn type), and the
-    // scope naming generic params (4 words: par_lo, par_hi, own_lo,
-    // own_hi)
     pub dg: Rows,
     // the class U ops inside `emulate` blocks, one row each (`note_emulated`): the decl, the check,
     // the token, the op code (`b`) and the type (`a`), as `dg` rows of no code
@@ -283,6 +275,7 @@ pub struct Typeck {
     pub last_pass: vec.Vec<u32>,
     // the first target row of the check
     pub fx_lo: usize,
+    pub dg_lo: usize,
     // the facts kept for the passes after the checker (`tc_facts`)
     pub fx: tc_facts.Facts,
     // the auto-deref level of the method the last `recv_method` found; the field the last
@@ -310,6 +303,41 @@ pub struct Typeck {
     // this stage does not (`tc_silent`), so its checker diagnostics are stage0's but the
     // evaluation's (`typeck.const_ends`).
     pub init_quiet: vec.Vec<bool>,
+}
+
+pub struct Sizes {
+    pub known: vec.Vec<u8>,
+    pub bytes: vec.Vec<u64>,
+    pub node: vec.Vec<u32>,
+    pub place: vec.Vec<bool>,
+    pub counted: vec.Vec<bool>,
+    pub args: vec.Vec<u32>,
+}
+
+pub const KF_EXPR: u8 = 1;
+pub const KF_LEVEL: u8 = 2;
+pub const KF_OWNS_REFUSALS: u8 = 4;
+pub const KF_CHAIN: u8 = 8;
+
+pub struct Ends {
+    pub lits: vec.Vec<u32>,
+    pub nums: vec.Vec<u32>,
+    pub reps: vec.Vec<u32>,
+    pub types: vec.Vec<u32>,
+    pub mark: vec.Vec<u32>,
+    pub epoch: u32,
+    pub direct: bool,
+    pub held: bool,
+    pub unknown: bool,
+    pub open_stmt: bool,
+}
+
+pub fn ends() -> Ends {
+    return Ends.{ lits: vec.Vec::<u32>.new(), nums: vec.Vec::<u32>.new(), reps: vec.Vec::<u32>.new(), types: vec.Vec::<u32>.new(), mark: vec.Vec::<u32>.new(), epoch: 0, direct: false, held: false, unknown: false, open_stmt: false };
+}
+
+pub fn sizes() -> Sizes {
+    return Sizes.{ known: vec.Vec::<u8>.new(), bytes: vec.Vec::<u64>.new(), node: vec.Vec::<u32>.new(), place: vec.Vec::<bool>.new(), counted: vec.Vec::<bool>.new(), args: vec.Vec::<u32>.new() };
 }
 
 pub const LIT_INT: u32 = 0xffff_fff0;
@@ -550,7 +578,91 @@ pub fn is_lit(v: u32) -> bool {
     return v != NONE && v != ERR && v != UNK && v & LIT != 0;
 }
 
+pub struct Applied {
+    at: umap.Map,
+    next: vec.Vec<u32>,
+    lo: vec.Vec<u32>,
+    words: vec.Vec<u32>,
+    res: vec.Vec<u32>,
+}
+
+impl Applied {
+    pub fn new() -> Applied {
+        return Applied.{ at: umap.Map.new(), next: vec.Vec::<u32>.new(), lo: vec.Vec::<u32>.new(), words: vec.Vec::<u32>.new(), res: vec.Vec::<u32>.new() };
+    }
+
+    pub fn subst(&mut self, tab: &mut types.Table, ty: u32, args: &[u32]) -> u32 {
+        if args.len() == 0 || !tab.holds_param(ty) { return ty; }
+        let h = key_of(tab, ty, args);
+        let hit = if h == 0 then NONE else self.find(h, ty, args);
+        if hit != NONE { return hit; }
+        let refused = tab.refused;
+        let r = tab.subst(ty, args);
+        if h == 0 || tab.refused != refused { return r; }
+        let e = self.res.len() as% u32;
+        self.next.push(self.at.get(h));
+        self.lo.push(self.words.len() as% u32);
+        self.words.push(ty);
+        self.words.extend_from_slice(args);
+        self.res.push(r);
+        self.at.set(h, e);
+        return r;
+    }
+
+    pub fn subst_safe(&mut self, tab: &mut types.Table, ty: u32, args: &[u32]) -> u32 {
+        if args.len() == 0 || !tab.holds_param(ty) { return ty; }
+        let h = key_of(tab, ty, args);
+        let hit = if h == 0 then NONE else self.find(h, ty, args);
+        if hit != NONE { return hit; }
+        if tab.subst_height(ty, args) > types.MAX_HEIGHT { return ERR; }
+        return self.subst(tab, ty, args);
+    }
+
+    fn find(&self, h: u64, ty: u32, args: &[u32]) -> u32 {
+        let mut e = self.at.get(h);
+        while e != NONE {
+            let i = e as usize;
+            let lo = self.lo.as_slice()[i] as usize;
+            let hi = if i + 1 < self.lo.len() then self.lo.as_slice()[i + 1] as usize else self.words.len();
+            if self.words.as_slice()[lo] == ty && self.words.as_slice()[lo + 1..hi].eq(args) { return self.res.as_slice()[i]; }
+            e = self.next.as_slice()[i];
+        }
+        return NONE;
+    }
+}
+
+fn key_of(tab: &types.Table, ty: u32, args: &[u32]) -> u64 {
+    let n = tab.len();
+    let mut h: u64 = ty as u64;
+    for k in 0..args.len() {
+        if k % 3 == 1 && args[k - 1] == types.GA_TYPE && args[k] as usize >= n { return 0; }
+        h = (h ^ (args[k] as u64)) *% 0x100000001b3 +% 1;
+    }
+    return h;
+}
+
+impl Ends {
+    pub fn meet(&mut self, tab: &types.Table, t: u32, counts: bool) {
+        if t as usize >= self.mark.len() { return; }
+        let m = self.mark.as_slice()[t as usize];
+        let new = m >> 1 != self.epoch;
+        if new { self.types.push(t); }
+        if new || (counts && m & 1 == 0) {
+            self.mark.as_mut_slice()[t as usize] = self.epoch << 1 | (if counts then 1u32 else 0u32);
+            if counts && consteval.has_error(tab, t) { self.held = true; }
+        }
+    }
+}
+
 impl Typeck {
+    pub fn results(&mut self, org: usize, n: usize) {
+        self.org = org;
+        self.nty = col.filled(n, NONE);
+        self.loc = col.filled(n, UNK);
+        self.fn_item = col.filled(n, false);
+        self.fx.results(org, n);
+    }
+
     // The const binding of argument (k, x, y), one per distinct argument of the body, so two
     // bindings are equal exactly when their arguments are.
     pub fn cbind(&mut self, k: u32, x: u32, y: u32) -> u32 {
@@ -696,38 +808,38 @@ impl Typeck {
     }
 
     pub fn resolve_at(&mut self, r: usize) -> u32 {
-        let v = self.nty.as_slice()[r];
+        let v = self.nty.as_slice()[r - self.org];
         return self.resolve(v);
     }
 
     pub fn force_at(&mut self, r: usize) -> u32 {
-        let v = self.nty.as_slice()[r];
+        let v = self.nty.as_slice()[r - self.org];
         return self.force(v);
     }
 
     pub fn resolve_e_at(&mut self, r: usize) -> u32 {
-        let v = self.nty.as_slice()[r];
+        let v = self.nty.as_slice()[r - self.org];
         return self.resolve_e(v);
     }
 
     pub fn force_e_at(&mut self, r: usize) -> u32 {
-        let v = self.nty.as_slice()[r];
+        let v = self.nty.as_slice()[r - self.org];
         return self.force_e(v);
     }
 
     pub fn poison_at(&mut self, r: usize) {
-        let v = self.nty.as_slice()[r];
+        let v = self.nty.as_slice()[r - self.org];
         self.poison(v);
     }
 
     // The value in row r's `acc` with its pending group resolved, the error type kept.
     pub fn resolve_acc_e(&mut self, r: usize) -> u32 {
-        let v = self.acc.as_slice()[r];
+        let v = self.acc.as_slice()[r - self.org];
         return self.resolve_e(v);
     }
 
     pub fn resolve_acc(&mut self, r: usize) -> u32 {
-        let v = self.acc.as_slice()[r];
+        let v = self.acc.as_slice()[r - self.org];
         return self.resolve(v);
     }
 
@@ -737,7 +849,7 @@ impl Typeck {
     }
 
     pub fn set_hint_acc(&mut self, c: usize, r: usize) {
-        let v = self.acc.as_slice()[r];
+        let v = self.acc.as_slice()[r - self.org];
         self.set_hint(c, v);
     }
 
@@ -747,7 +859,7 @@ impl Typeck {
     }
 
     pub fn coerce_acc(&mut self, tab: &types.Table, e: usize, r: usize, why: u32) {
-        let v = self.acc.as_slice()[r];
+        let v = self.acc.as_slice()[r - self.org];
         self.coerce(tab, e, v, why);
     }
 
@@ -784,8 +896,8 @@ impl Typeck {
     // The declared fn or method of the call that is chain row r's last step and ends at token tok
     // (NONE: none, or another end).
     pub fn call_ending(&self, r: u32, tok: u32) -> u32 {
-        if r == NONE || self.called_end.as_slice()[r as usize] != tok { return NONE; }
-        return self.called.as_slice()[r as usize];
+        if r == NONE || self.called_end.as_slice()[r as usize - self.org] != tok { return NONE; }
+        return self.called.as_slice()[r as usize - self.org];
     }
 
     // The root of literal group value v.
@@ -826,28 +938,28 @@ impl Typeck {
     }
 
     pub fn set_hint(&mut self, c: usize, h: u32) {
-        self.hint.as_mut_slice()[c] = h;
-        self.hint_err.as_mut_slice()[c] = false;
+        self.hint.as_mut_slice()[c - self.org] = h;
+        self.hint_err.as_mut_slice()[c - self.org] = false;
     }
 
     // Context h of row c, a child of row p: p's `hint_err` too when h is p's own context.
     pub fn set_hint_in(&mut self, c: usize, p: usize, h: u32) {
-        let e = h == self.hint.as_slice()[p] && self.hint_err.as_slice()[p];
-        self.hint.as_mut_slice()[c] = h;
-        self.hint_err.as_mut_slice()[c] = e;
+        let e = h == self.hint.as_slice()[p - self.org] && self.hint_err.as_slice()[p - self.org];
+        self.hint.as_mut_slice()[c - self.org] = h;
+        self.hint_err.as_mut_slice()[c - self.org] = e;
     }
 
     // Context h of row c, h `err_hint`'s answer where stage0's context is the error type: `UNK`
     // then stands for it (`err_ctx`).
     pub fn set_err_hint(&mut self, c: usize, h: u32) {
-        self.hint.as_mut_slice()[c] = h;
-        self.hint_err.as_mut_slice()[c] = h == UNK;
+        self.hint.as_mut_slice()[c - self.org] = h;
+        self.hint_err.as_mut_slice()[c - self.org] = h == UNK;
     }
 
     // The context ch a generic call, unit variant, or fn item at the end of chain row r takes: the
     // error type where stage0's is (no binding, so a param left unbound is E0202), else ch.
     pub fn err_ctx(&self, r: u32, ch: u32) -> u32 {
-        if ch == UNK && r != NONE && self.hint_err.as_slice()[r as usize] { return ERR; }
+        if ch == UNK && r != NONE && self.hint_err.as_slice()[r as usize - self.org] { return ERR; }
         return ch;
     }
 
@@ -865,7 +977,7 @@ impl Typeck {
         let ks = tree.kids.row(r);
         for j in 0..ks.len() {
             let c = self.base + ks[j] as usize;
-            let v = self.nty.as_slice()[c];
+            let v = self.nty.as_slice()[c - self.org];
             self.poison(v);
         }
     }
@@ -889,7 +1001,7 @@ impl Typeck {
             self.fix_err(v);
             return;
         }
-        if want != NONE { self.fx.cw.as_mut_slice()[e] = want; }
+        if want != NONE { self.fx.cw.as_mut_slice()[e - self.org] = want; }
         if v == UNK { return; }
         if is_lit(v) {
             if !self.fix(tab, v, want) && !consteval.has_error(tab, want) { self.mismatch_tab(tab, e, v, want, why); }
@@ -904,7 +1016,7 @@ impl Typeck {
         let refs = v != NONE && tab.tag_of(v) == types.TK_REF && tab.tag_of(want) == types.TK_REF;
         let fns = v != NONE && tab.tag_of(v) == types.TK_FN && tab.tag_of(want) == types.TK_FN;
         // a reference or fn value through arms: each arm converts (`tc_closure.node_coercions`)
-        if self.armed.as_slice()[e] && (refs || fns) {
+        if self.armed.as_slice()[e - self.org] && (refs || fns) {
             self.fc_node.push(e as% u32);
             self.fc_want.push(want);
             self.fc_why.push(why);
@@ -937,7 +1049,7 @@ impl Typeck {
         self.help_callee = callee;
         self.coerce(tab, a, want, why);
         self.help_callee = NONE;
-        if is_mut_ref(tab, want) && self.fx.co.as_slice()[a] & tc_facts.C_KIND != tc_facts.C_NEVER { self.fx.reborrow(a); }
+        if is_mut_ref(tab, want) && self.fx.co.as_slice()[a - self.org] & tc_facts.C_KIND != tc_facts.C_NEVER { self.fx.reborrow(a); }
     }
 
     // stage0's implicit coercions: `&mut T` to `&T`, `&[T; N]` and `&[T align A]` to `&[T]`
@@ -1058,8 +1170,6 @@ pub fn fn_conv(tab: &types.Table, v: u32, want: u32, proven: u64) -> (bool, u32)
 
 impl Typeck {
     pub fn note_lhs(&mut self, n: u32) {
-        self.lhs_d.push(self.cur_d);
-        self.lhs_pass.push(self.pass);
         self.lhs_node.push(n);
     }
 
@@ -1067,8 +1177,6 @@ impl Typeck {
         if x == NONE { return; }
         let k = self.fx.kind.as_slice()[x as usize];
         if k != tc_facts.T_FN && k != tc_facts.T_METHOD && k != tc_facts.T_TRAIT && k != tc_facts.T_BUILTIN && k != tc_facts.T_FN_VALUE && k != tc_facts.T_OP { return; }
-        self.ca_d.push(self.cur_d);
-        self.ca_pass.push(self.pass);
         self.ca_row.push(x);
         self.ca_args.push(args);
     }
@@ -1149,13 +1257,13 @@ impl Typeck {
     // The context of argument j of the call of a built-in at `Args` row r (its callee in `acc`,
     // the type it is called on in `pos`, the call's context in `hint`).
     pub fn bi_hint(&mut self, tab: &mut types.Table, tree: &ast.Ast, r: usize, j: usize) -> u32 {
-        let callee = self.acc.as_slice()[r];
-        let c = self.pos.as_slice()[r];
+        let callee = self.acc.as_slice()[r - self.org];
+        let c = self.pos.as_slice()[r - self.org];
         let kd = self.bt.arg_kind(tab, callee, c, j);
         if kd == tc_builtins.A_FREE || kd == tc_builtins.A_ALIGNED { return NONE; }
         if kd == tc_builtins.A_SEL {
             // the first operand takes the call's context, the second the first's type
-            let h = self.hint.as_slice()[r];
+            let h = self.hint.as_slice()[r - self.org];
             if j == 0 { return h; }
             let v = self.resolve_at(self.base + tree.kids.row(r)[0] as usize);
             if v == UNK { return UNK; }

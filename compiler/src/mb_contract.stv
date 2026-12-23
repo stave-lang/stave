@@ -63,17 +63,15 @@ impl mb.Builder {
         self.frame(F_REQ, g);
     }
 
-    // The `requires` checks, then the snapshots, one per phase pair (`f_a` the next one), then
-    // `result` (`f_b` 1: left out) and the block.
     fn f_req(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
-        let g = self.f_n.as_slice()[top] as usize;
+        let g = self.f.as_slice()[top].n as usize;
         let c = x.st.contract(g as% u32) as usize;
         let req = x.st.req.row(c);
         let olds = x.st.olds.row(c);
         let total = req.len() + olds.len();
-        let mut i = self.f_a.as_slice()[top] as usize;
-        if self.f_ph.as_slice()[top] == 1 {
-            self.f_ph.as_mut_slice()[top] = 0;
+        let mut i = self.f.as_slice()[top].a as usize;
+        if self.f.as_slice()[top].ph == 1 {
+            self.f.as_mut_slice()[top].ph = 0;
             let e = if i < req.len() then req[i].node else olds[i - req.len()].node;
             let os = self.os_node.len();
             if os == 0 || self.os_node.as_slice()[os - 1] != e {
@@ -87,24 +85,24 @@ impl mb.Builder {
             }
             self.end_stmt_temps(x, m, (os - 1) as% u32);
             i = i + 1;
-            self.f_a.as_mut_slice()[top] = i as% u32;
+            self.f.as_mut_slice()[top].a = i as% u32;
         }
         if i < total {
             if self.open() {
                 let e = if i < req.len() then req[i].node else olds[i - req.len()].node;
                 let _ = self.open_stmt(x, e as usize);
-                self.f_ph.as_mut_slice()[top] = 1;
+                self.f.as_mut_slice()[top].ph = 1;
                 self.frame(mb.F_EXPR, e as usize);
                 return;
             }
-            if olds.len() > 0 { self.f_b.as_mut_slice()[top] = 1; }
+            if olds.len() > 0 { self.f.as_mut_slice()[top].b = 1; }
         }
         let r = x.st.result.as_slice()[c];
-        if r != NONE && self.f_b.as_slice()[top] == 0 {
+        if r != NONE && self.f.as_slice()[top].b == 0 {
             let l = self.named_local(m, x.sg.cx.ty.as_slice()[self.d as usize], mir.R_RESULT, r, 0);
             let rt = x.tree.tok.as_slice()[r as usize];
             self.diag.set_local_span(self.body, l, rt, rt);
-            self.by_node.as_mut_slice()[r as usize - self.lo] = l;
+            self.bind_row(r as usize, l);
         }
         self.pop_frame();
         let b = consteval.child(x.tree, self.base, g, K_BLOCK);
@@ -128,8 +126,8 @@ impl mb.Builder {
         // it lives past its statement: no storage end there
         let k = self.made.len();
         if k > 0 && self.made.as_slice()[k - 1] == l { self.made.truncate(k - 1); }
-        let _ = self.assign(m, e, l, 0, 0, ty, true, mir.RV_USE, 1);
-        self.by_node.as_mut_slice()[e as usize - self.lo] = l;
+        let _ = self.assign(e, l, 0, 0, ty, true, mir.RV_USE, 1);
+        self.bind_row(e as usize, l);
         return true;
     }
 
@@ -155,39 +153,37 @@ impl mb.Builder {
         let end = self.body_end_tok(x, g);
         self.exit_path_span(x, m, 0, 0, 0, 0, true, mir.DP_END, NONE, end, end);
         self.pending(mir.O_CONST, 0, 0, 0, NONE, g as% u32);
-        self.use_stmt(m, mir.K_RETURN, g as% u32);
+        self.use_stmt(mir.K_RETURN, g as% u32);
         self.terminate(mir.T_RETURN, NONE, NONE);
     }
 
     pub fn leave_result(&mut self, x: &mb.In, m: &mut mir.Mir, point: u8, at: u32, usa: u32, usb: u32) -> bool {
         let r = self.result_local(x);
         if r == NONE { return false; }
-        let pi = self.p_node.len() - 1;
-        let node = self.p_node.as_slice()[pi];
-        let osa = self.p_sa.as_slice()[pi];
-        let osb = self.p_sb.as_slice()[pi];
+        let pi = self.p.len() - 1;
+        let node = self.p.as_slice()[pi].node;
+        let osa = self.p.as_slice()[pi].sa;
+        let osb = self.p.as_slice()[pi].sb;
         let ty = self.local_ty(m, r);
-        let st = self.assign(m, node, r, 0, 0, ty, true, mir.RV_USE, 1);
+        let st = self.assign(node, r, 0, 0, ty, true, mir.RV_USE, 1);
         if osa != NONE && osb != NONE { self.stmt_span(st, osa, osb); }
         self.exit_path_span(x, m, 0, 0, 0, 0, true, point, at, usa, usb);
         self.frame(F_ENS, self.g);
-        let top = self.f_op.len() - 1;
-        self.f_b.as_mut_slice()[top] = (m.l_ty.len() - m.lo(self.body, mir.P_LOCAL)) as% u32;
-        self.f_c.as_mut_slice()[top] = node;
+        let top = self.f.len() - 1;
+        self.f.as_mut_slice()[top].b = (m.l_ty.len() - m.lo(self.body, mir.P_LOCAL)) as% u32;
+        self.f.as_mut_slice()[top].c = node;
         self.diag.ens_sa.push(osa);
         self.diag.ens_sb.push(osb);
         return true;
     }
 
-    // The `ensures` checks at a return (`f_a` the next one, `f_b` the locals made before them,
-    // `f_c` the returned value's node), then the return of `result`.
     fn f_ens(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
-        let g = self.f_n.as_slice()[top] as usize;
+        let g = self.f.as_slice()[top].n as usize;
         let c = x.st.contract(g as% u32) as usize;
         let ens = x.st.ens.row(c);
-        let mut i = self.f_a.as_slice()[top] as usize;
-        if self.f_ph.as_slice()[top] == 1 {
-            self.f_ph.as_mut_slice()[top] = 0;
+        let mut i = self.f.as_slice()[top].a as usize;
+        if self.f.as_slice()[top].ph == 1 {
+            self.f.as_mut_slice()[top].ph = 0;
             let e = ens[i].node;
             let os = self.os_node.len();
             if os == 0 || self.os_node.as_slice()[os - 1] != e {
@@ -196,18 +192,18 @@ impl mb.Builder {
             }
             let _ = self.read_here(x, m, e as usize);
             self.end_stmt_temps(x, m, (os - 1) as% u32);
-            self.fresh_bindings(x, e as usize, self.f_b.as_slice()[top]);
+            self.fresh_bindings(x, e as usize, self.f.as_slice()[top].b);
             i = i + 1;
-            self.f_a.as_mut_slice()[top] = i as% u32;
+            self.f.as_mut_slice()[top].a = i as% u32;
         }
         if i < ens.len() && self.open() {
             let e = ens[i].node as usize;
             let _ = self.open_stmt(x, e);
-            self.f_ph.as_mut_slice()[top] = 1;
+            self.f.as_mut_slice()[top].ph = 1;
             self.frame(mb.F_EXPR, e);
             return;
         }
-        let node = self.f_c.as_slice()[top];
+        let node = self.f.as_slice()[top].c;
         let n_ens = self.diag.ens_sa.len();
         let osa = if n_ens > 0 then self.diag.ens_sa.as_slice()[n_ens - 1] else NONE;
         let osb = if n_ens > 0 then self.diag.ens_sb.as_slice()[n_ens - 1] else NONE;
@@ -221,7 +217,7 @@ impl mb.Builder {
         let ty = self.local_ty(m, r);
         self.op_of_place(x, m, r, 0, 0, ty, node, true);
         if osa != NONE && osb != NONE { self.pending_span(osa, osb); }
-        self.use_stmt(m, mir.K_RETURN, node);
+        self.use_stmt(mir.K_RETURN, node);
         self.terminate(mir.T_RETURN, NONE, NONE);
     }
 
@@ -407,7 +403,7 @@ impl mb.Builder {
         self.pending(mir.O_COPY, l, 0, 0, self.local_ty(m, l), n as% u32);
         self.pending_span(x.tree.tok.as_slice()[n], NONE);
         self.pending_byte_span(off, len);
-        self.use_stmt(m, mir.K_READ, n as% u32);
+        self.use_stmt(mir.K_READ, n as% u32);
     }
 
     // The coercion of the f-string value on top of the value stack at row n to `&str`: a `&` of
@@ -441,7 +437,7 @@ impl mb.Builder {
         self.lent.push(false);
         self.pending(mir.O_CONST, 0, 0, 0, NONE, NONE);
         self.pending_span(tok, tok);
-        let s = self.assign(m, NONE, l, 0, 0, ty, true, mir.RV_USE, 1);
+        let s = self.assign(NONE, l, 0, 0, ty, true, mir.RV_USE, 1);
         self.stmt_span(s, tok, tok);
         self.value(mb.V_PLACE, l, 0, 0, ty);
     }
@@ -473,7 +469,7 @@ impl mb.Builder {
         if lsa != NONE { self.diag.set_local_span(self.body, t, lsa, lsb); }
         self.pending(mir.O_CONST, 0, 0, 0, NONE, n as% u32);
         if sa != NONE { self.pending_span(sa, sb); }
-        let s = self.assign(m, n as% u32, t, 0, 0, rty, true, mir.RV_USE, 1);
+        let s = self.assign(n as% u32, t, 0, 0, rty, true, mir.RV_USE, 1);
         if sa != NONE { self.stmt_span(s, sa, sb); }
         self.value(mb.V_PLACE, t, 0, 0, rty);
         return (NONE, NONE);

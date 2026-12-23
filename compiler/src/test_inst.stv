@@ -788,3 +788,90 @@ test fn bkinds_extend_preserves_deep_across_existing_rows() {
     let fresh = bkinds.build_roots(&mut p.tc, &mut p.sg, &p.o.ds, &p.o.md, &re, &roots);
     debug.assert(lo.bk.at(0, wrap_vd) == fresh.at(0, wrap_vd) && lo.bk.at(0, tup_vd) == fresh.at(0, tup_vd), "extend matches fresh build_roots for deep existing rows");
 }
+
+test fn impls_by_head() {
+    let src = "struct A { v: u32 }\nstruct B { v: u32 }\nstruct G<T> { v: T }\ntrait First { fn m(&self) -> u32; }\ntrait Last { fn m(&self) -> u32; }\ntrait Two { fn m(&self) -> u32; }\ntrait Mix { fn m(&self) -> u32; }\nimpl<T> First for T { fn m(&self) -> u32 { return 1; } }\nimpl First for A { fn m(&self) -> u32 { return 2; } }\nimpl Last for A { fn m(&self) -> u32 { return 3; } }\nimpl<T> Last for T { fn m(&self) -> u32 { return 4; } }\nimpl Two for G<u32> { fn m(&self) -> u32 { return 5; } }\nimpl<T> Two for G<T> { fn m(&self) -> u32 { return 6; } }\nimpl Mix for u8 { fn m(&self) -> u32 { return 7; } }\nimpl Mix for G<u8> { fn m(&self) -> u32 { return 8; } }\nimpl Mix for B { fn m(&self) -> u32 { return 9; } }\nimpl<T> Mix for &T { fn m(&self) -> u32 { return 10; } }\nimpl Mix for u32 { fn m(&self) -> u32 { return 11; } }\nimpl Mix for G<u32> { fn m(&self) -> u32 { return 12; } }\nfn take(a: G<u32>, b: G<u8>, c: &A, d: &B) {}\nfn main() {}\n";
+    let (p, mut lo) = build_env(src, "");
+    let none = vec.Vec::<u32>.new();
+    let u8_ty = lo.tab.int(false, types.W_8);
+    let u16_ty = lo.tab.int(false, types.W_16);
+    let u32_ty = lo.tab.int(false, types.W_32);
+    let a_ty = adt_ty(&mut lo.tab, p.decl_of("A", decls.DK_STRUCT), none.as_slice());
+    let b_ty = adt_ty(&mut lo.tab, p.decl_of("B", decls.DK_STRUCT), none.as_slice());
+    let g_d = p.decl_of("G", decls.DK_STRUCT);
+    let g8 = adt_ty(&mut lo.tab, g_d, &[u8_ty]);
+    let g16 = adt_ty(&mut lo.tab, g_d, &[u16_ty]);
+    let g32 = adt_ty(&mut lo.tab, g_d, &[u32_ty]);
+    let asked = [a_ty, b_ty, u8_ty, u16_ty, u32_ty, g8, g16, g32, NONE, lo.tab.key(types.TK_PARAM, 0, 0)];
+    let traits = ["First", "Last", "Two", "Mix"];
+    let x = p.lw_in();
+    let ix = lw.inst_in(&x, &lo.bk);
+    let mut twin = inst.St.new(lo.tab.len(), &p.o.ds);
+    let mut one: usize = 0;
+    let mut two: usize = 0;
+    let mut zero: usize = 0;
+    for _ in 0usize..2 {
+        for i in 0..traits.len() {
+            let tr = p.decl_of(traits[i], decls.DK_TRAIT);
+            for j in 0..asked.len() {
+                let mut out = vec.Vec::<u32>.new();
+                let mut want_out = vec.Vec::<u32>.new();
+                let want = impl_by_all(&p, &ix, &lo.tab, &mut lo.ix, tr, asked[j], &mut want_out);
+                let got = inst.find_impl(&ix, &lo.tab, &mut twin, tr, none.as_slice(), asked[j], &mut out);
+                debug.assert(got == want && out.as_slice().eq(want_out.as_slice()), "the impl every impl of the trait tried in order gives");
+                if got == inst.TWO { two = two + 1; } else if got == NONE { zero = zero + 1; } else { one = one + 1; }
+            }
+        }
+    }
+    debug.assert(one > 0 && two > 0 && zero > 0, "one impl, two that fit, and none");
+    let mut out = vec.Vec::<u32>.new();
+    debug.assert(inst.find_impl(&ix, &lo.tab, &mut twin, p.decl_of("First", decls.DK_TRAIT), none.as_slice(), a_ty, &mut out) == inst.TWO, "the headless impl first");
+    debug.assert(inst.find_impl(&ix, &lo.tab, &mut twin, p.decl_of("Last", decls.DK_TRAIT), none.as_slice(), a_ty, &mut out) == inst.TWO, "the headless impl last");
+}
+
+test fn impls_by_trait_argument() {
+    let src = "struct A { v: u32 }\nstruct B { v: u32 }\nstruct X { v: u32 }\nstruct G<T> { v: T }\ntrait To<T, U> { fn m(&self) -> u32; }\nimpl To<A, u8> for X { fn m(&self) -> u32 { return 1; } }\nimpl To<B, u8> for X { fn m(&self) -> u32 { return 2; } }\nimpl To<B, u16> for X { fn m(&self) -> u32 { return 3; } }\nimpl<T> To<G<T>, u8> for X { fn m(&self) -> u32 { return 4; } }\nimpl<T> To<T, u8> for G<T> { fn m(&self) -> u32 { return 5; } }\nimpl To<A, u8> for G<B> { fn m(&self) -> u32 { return 6; } }\nfn main() {}\n";
+    let (p, mut lo) = build_env(src, "");
+    let none = vec.Vec::<u32>.new();
+    let (u8_ty, u16_ty) = (lo.tab.int(false, types.W_8), lo.tab.int(false, types.W_16));
+    let a = adt_ty(&mut lo.tab, p.decl_of("A", decls.DK_STRUCT), none.as_slice());
+    let b = adt_ty(&mut lo.tab, p.decl_of("B", decls.DK_STRUCT), none.as_slice());
+    let x_ty = adt_ty(&mut lo.tab, p.decl_of("X", decls.DK_STRUCT), none.as_slice());
+    let ga = adt_ty(&mut lo.tab, p.decl_of("G", decls.DK_STRUCT), &[a]);
+    let gb = adt_ty(&mut lo.tab, p.decl_of("G", decls.DK_STRUCT), &[b]);
+    let mut impls = vec.Vec::<u32>.new();
+    for e in 0..p.o.ds.decls() {
+        if p.o.ds.kind.as_slice()[e] == decls.DK_IMPL { impls.push(e as% u32); }
+    }
+    let tr = p.decl_of("To", decls.DK_TRAIT);
+    let x = p.lw_in();
+    let ix = lw.inst_in(&x, &lo.bk);
+    let mut st = inst.St.new(lo.tab.len(), &p.o.ds);
+    let asked = [(x_ty, a, u8_ty, 1usize), (x_ty, b, u8_ty, 2), (x_ty, b, u16_ty, 3), (x_ty, ga, u8_ty, 4), (x_ty, gb, u8_ty, 4), (x_ty, a, u16_ty, 0), (x_ty, x_ty, u8_ty, 0), (ga, a, u8_ty, 5), (gb, b, u8_ty, 5), (gb, a, u8_ty, 6), (ga, b, u8_ty, 0)];
+    for i in 0..asked.len() {
+        let (t, first, second, want) = asked[i];
+        let mut out = vec.Vec::<u32>.new();
+        let got = inst.find_impl(&ix, &lo.tab, &mut st, tr, &[types.GA_TYPE, first, 0, types.GA_TYPE, second, 0], t, &mut out);
+        debug.assert(got == (if want == 0 then NONE else impls.as_slice()[impls.len() - 7 + want]), "the impl with these arguments");
+    }
+}
+
+fn impl_by_all(p: &Checked, ix: &inst.In, tab: &types.Table, st: &mut inst.St, tr: u32, t: u32, out: &mut vec.Vec<u32>) -> u32 {
+    let mut found = NONE;
+    let ds = &p.o.ds;
+    for e in 0..ds.decls() {
+        if ds.kind.as_slice()[e] != decls.DK_IMPL || ds.impl_trait.as_slice()[e] != tr { continue; }
+        let (_, own) = ix.gens(e as% u32);
+        let mut w = vec.Vec::<u32>.new();
+        w.resize(3 * own as usize, NONE);
+        if !ix.unify(tab, st, p.sg.cx.ty.as_slice()[e], t, &mut w) { continue; }
+        for k in 0..own as usize {
+            if w.as_slice()[3 * k] == NONE { return inst.TWO; }
+        }
+        if found != NONE { return inst.TWO; }
+        found = e as% u32;
+        out.clear();
+        out.extend_from_slice(w.as_slice());
+    }
+    return found;
+}

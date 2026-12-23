@@ -6,7 +6,6 @@ import clean;
 import decide;
 import expand;
 import facts;
-import runs;
 import ir.bytes;
 import ir.canon;
 import ir.cfg;
@@ -177,26 +176,6 @@ test fn size_and_the_budget_cut_follow_the_limits() {
     ls.cheap = 1;
     let none = ["round 1", "fn @0 size 5 closed 5 slots 0 level 0", "fn @1 size 9 closed 9 slots 0 level 1", "site @1 b0 0 @0 5 budget", "site @1 b0 1 @0 5 budget", "site @1 b0 2 @0 5 budget"];
     debug.assert(dumps(&lines, &ls, &none), "a caller above CAP grows by nothing but cheap copies");
-}
-
-// A body dropped from a run module takes every row it brought, and the body before it stays.
-test fn a_body_dropped_from_a_run_takes_only_its_rows() {
-    let lines = five_adds();
-    let ld = loaded(&lines);
-    let none = vec.Vec::<u32>.new();
-    let mut r = runs.with_fns(2);
-    runs.copy_body(&ld.m, 0, &mut r, 0, runs.NO_REMAP, none.as_slice());
-    let nb = r.blk_tkind.len();
-    let nv = r.val_ty.len();
-    let ni = r.ins_op.len();
-    let nx = r.opnd_kind.len();
-    let at = runs.mark(&r);
-    runs.copy_body(&ld.m, 1, &mut r, 1, runs.NO_REMAP, none.as_slice());
-    debug.assert(r.ins_op.len() > ni && r.fn_blk_n.as_slice()[1] == 1, "the body of fn 1 is copied in");
-    runs.drop_from(&mut r, 1, &at);
-    debug.assert(r.blk_tkind.len() == nb && r.blk_ins_lo.len() == nb && r.val_ty.len() == nv && r.ins_op.len() == ni && r.ins_site.len() == ni && r.opnd_kind.len() == nx && r.opnd_id.len() == nx, "its rows are gone");
-    debug.assert(r.fn_blk_n.as_slice()[1] == 0 && r.fn_val_n.as_slice()[1] == 0 && r.fn_const_n.as_slice()[1] == 0, "fn 1 has no rows");
-    debug.assert(r.fn_blk_n.as_slice()[0] == 1 && r.fn_val_n.as_slice()[0] == ld.m.fn_val_n.as_slice()[0] && r.blk_ins_n.as_slice()[0] == ld.m.blk_ins_n.as_slice()[ld.m.fn_blk_lo.as_slice()[0] as usize], "fn 0 is as copied");
 }
 
 // A callee of closed size 4 called once before a loop and once in it.
@@ -834,8 +813,8 @@ fn par_in_runs(n: usize) -> vec.Vec<u8> {
     debug.assert(ld.ok(), "the module loads");
     canon.canon(&mut ld.m);
     let lim = decide.Limits.table();
-    let fx = facts.build(&ld.m);
-    let d = decide.decide_in(&ld.m, &fx, &lim, n, 1);
+    let fx = facts.build_in(&ld.m, n);
+    let d = decide.decide_in(&ld.m, &fx, &lim, n);
     let mut t = vec.Vec::<u8>.new();
     decide.dump(&ld.m, &fx, &d, 1, &mut t);
     expand.run_in(&mut ld.m, &fx, &d, n);

@@ -37,10 +37,8 @@ test fn a_fresh_fn_has_no_register_no_home_and_no_frame() {
     let mut g = cg.Cg.new(&ld.m, &cx, 0);
     debug.assert(g.vreg.len() == 3 && g.has_home.len() == 3 && g.labels.len() == 3, "three values, three blocks");
     debug.assert(g.frame == 0 && !g.rel && !g.realign && !g.fx.avx && !g.fx.v4, "an empty debug frame");
-    let nreg: usize = 16;
-    for r in 0..nreg {
-        debug.assert(g.gocc[r] == cg.OCC_FREE && g.xocc[r] == cg.OCC_FREE, "free registers");
-    }
+    for c in 0..40usize { debug.assert(g.held[c] == cg.OCC_FREE, "free registers"); }
+    debug.assert(g.busy == 0 && g.temps == 0 && g.locks == 0, "no register in a set");
     let i = ld.m.blk_ins_lo.as_slice()[ld.m.fn_blk_lo.as_slice()[0] as usize];
     debug.assert(g.ins_res(i) == 2 && g.ins_ty(i) == 1, "the compare defines %2: t1");
     let a = g.args(i);

@@ -268,7 +268,7 @@ impl cg.Cg {
                 Option.Some(x) => {
                     // A hint of `a`'s own register comes only from the result taking it over
                     // after `a`'s last read (a loop param's next value): write it in place.
-                    let own = match self.hint {
+                    let own = match cg.reg_of(self.hint) {
                         Option.Some(h) => match h {
                             cg.R.X(hx) => hx.num() == x.num(),
                             _ => false,

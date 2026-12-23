@@ -81,7 +81,7 @@ pub fn opnd_span(s: &Src, o_abs: usize) -> (u32, u32, u32) {
 }
 
 pub fn finding_span(s: &Src, f: &mir_check_sub.Findings, r: usize) -> (u32, u32, u32) {
-    return span_of(s, f.sa.as_slice()[r], f.sb.as_slice()[r], f.off.as_slice()[r], f.len.as_slice()[r], f.node.as_slice()[r]);
+    return span_of(s, f.row[r].sa, f.row[r].sb, f.row[r].off, f.row[r].len, f.row[r].node);
 }
 
 pub fn local_span(s: &Src, b: usize, loc: u32) -> (u32, u32, u32) {
@@ -467,8 +467,8 @@ impl Heap {
     }
 }
 
-fn consider_use(fl: &mut mir_loans.Flow, m: &mir.Mir, ek: &bkinds_ext.ExtKinds, st: &mir_loans.FlowState, loan: u32, loc: u32, sp: (u32, u32, u32), has_here: &mut bool, here: &mut (u32, u32, u32)) {
-    if loc == NONE || !fl.holds(m, ek, st, loc, loan) { return; }
+fn consider_use(fl: &mut mir_loans.Flow, m: &mir.Mir, st: &mir_loans.FlowState, loan: u32, loc: u32, sp: (u32, u32, u32), has_here: &mut bool, here: &mut (u32, u32, u32)) {
+    if loc == NONE || !fl.holds(m, st, loc, loan) { return; }
     if !*has_here || sp.1 < here.1 {
         *has_here = true;
         *here = sp;
@@ -477,7 +477,6 @@ fn consider_use(fl: &mut mir_loans.Flow, m: &mir.Mir, ek: &bkinds_ext.ExtKinds, 
 
 fn stmt_first_use(s: &Src, fl: &mut mir_loans.Flow, st: &mir_loans.FlowState, b: usize, st_abs: usize, loan: u32) -> (bool, (u32, u32, u32)) {
     let m = s.m;
-    let ek = s.ek;
     let k = m.stm.kind.as_slice()[st_abs];
     let mut has_here = false;
     let mut here = (0u32, 0u32, 0u32);
@@ -486,24 +485,24 @@ fn stmt_first_use(s: &Src, fl: &mut mir_loans.Flow, st: &mir_loans.FlowState, b:
         if rv == mir.RV_REF || rv == mir.RV_REF_MUT {
             let ln = m.stm.loan.as_slice()[st_abs];
             let lloc = m.n_local.as_slice()[m.lo(b, mir.P_LOAN) + ln as usize];
-            consider_use(fl, m, ek, st, loan, lloc, stmt_span(s, st_abs), &mut has_here, &mut here);
+            consider_use(fl, m, st, loan, lloc, stmt_span(s, st_abs), &mut has_here, &mut here);
         } else {
             let o0 = m.lo(b, mir.P_OPND) + m.stm.opd_lo.as_slice()[st_abs] as usize;
             for op in o0..o0 + m.stm.opd_n.as_slice()[st_abs] as usize {
                 if m.o_mode.as_slice()[op] != mir.O_CONST {
-                    consider_use(fl, m, ek, st, loan, m.o_local.as_slice()[op], opnd_span(s, op), &mut has_here, &mut here);
+                    consider_use(fl, m, st, loan, m.o_local.as_slice()[op], opnd_span(s, op), &mut has_here, &mut here);
                 }
             }
         }
         if mir_check_sub.proj_has_deref(m, m.lo(b, mir.P_PROJ), m.stm.plo.as_slice()[st_abs], m.stm.pn.as_slice()[st_abs]) {
-            consider_use(fl, m, ek, st, loan, m.stm.local.as_slice()[st_abs], stmt_span(s, st_abs), &mut has_here, &mut here);
+            consider_use(fl, m, st, loan, m.stm.local.as_slice()[st_abs], stmt_span(s, st_abs), &mut has_here, &mut here);
         }
     } else if k == mir.K_ACTIVATE || k == mir.K_DROP {
-        consider_use(fl, m, ek, st, loan, m.stm.local.as_slice()[st_abs], stmt_span(s, st_abs), &mut has_here, &mut here);
+        consider_use(fl, m, st, loan, m.stm.local.as_slice()[st_abs], stmt_span(s, st_abs), &mut has_here, &mut here);
     } else if (k == mir.K_READ || k == mir.K_RETURN) && m.stm.opd_n.as_slice()[st_abs] > 0 {
         let op = m.lo(b, mir.P_OPND) + m.stm.opd_lo.as_slice()[st_abs] as usize;
         if m.o_mode.as_slice()[op] != mir.O_CONST {
-            consider_use(fl, m, ek, st, loan, m.o_local.as_slice()[op], opnd_span(s, op), &mut has_here, &mut here);
+            consider_use(fl, m, st, loan, m.o_local.as_slice()[op], opnd_span(s, op), &mut has_here, &mut here);
         }
     }
     return (has_here, here);
@@ -552,8 +551,7 @@ pub fn later_use(s: &Src, fl: &mut mir_loans.Flow, b: usize, at_blk: u32, at_stm
     let mut best_sp = (0u32, 0u32, 0u32);
     let mut best_ag = false;
     let mut best_h = NONE;
-    let nl = m.hi(b, mir.P_LOCAL) - m.lo(b, mir.P_LOCAL);
-    let mut st = mir_loans.FlowState.new(fl.ntracked, nl);
+    let mut st = fl.state();
     while work.d.len() > 0 {
         let (d, again, blk, fr_i) = work.pop();
         if has_best && best_d < d { break; }
@@ -599,7 +597,7 @@ pub fn later_use(s: &Src, fl: &mut mir_loans.Flow, b: usize, at_blk: u32, at_stm
                     break;
                 }
             }
-            let _ = fl.apply(m, s.ek, si, &mut st);
+            fl.apply(m, s.ek, si, &mut st);
         }
         if found {
             let ag = again != NONE && in_loop(m, m.lo(b, mir.P_LOOP) + again as usize, blk);

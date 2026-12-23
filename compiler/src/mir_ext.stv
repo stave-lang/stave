@@ -322,60 +322,136 @@ impl MirDiag {
     pub fn refuse(&mut self) {
         if self.decl.len() == 0 { return; }
         let b = self.decl.len() - 1;
-        self.rf_param.truncate(self.lo(b, DP_RET_FROM));
-        self.rf_copy.truncate(self.lo(b, DP_RET_FROM));
-        self.dc_target.truncate(self.lo(b, DP_DECLARED));
-        self.dc_source.truncate(self.lo(b, DP_DECLARED));
-        self.dc_copy.truncate(self.lo(b, DP_DECLARED));
-        let bm = self.lo(b, DP_BAD_MOVE);
-        self.bm_local.truncate(bm);
-        self.bm_plo.truncate(bm);
-        self.bm_pn.truncate(bm);
-        self.bm_ty.truncate(bm);
-        self.bm_sa.truncate(bm);
-        self.bm_sb.truncate(bm);
-        self.bm_node.truncate(bm);
-        self.bm_why.truncate(bm);
-        self.bm_cap_sa.truncate(bm);
-        self.bm_cap_sb.truncate(bm);
-        self.bm_own_pn.truncate(bm);
-        self.bm_own_ty.truncate(bm);
-        self.bm_fix.truncate(bm);
-        self.bm_pat_lo.truncate(bm);
-        self.bm_pat_hi.truncate(bm);
-        self.pat_bytes.truncate(self.lo(b, DP_PAT_BYTE));
-        self.ge_truncate(self.lo(b, DP_GUARD_EFF));
-        let tw = self.lo(b, DP_TEMP_WRITE);
-        self.tw_sa.truncate(tw);
-        self.tw_sb.truncate(tw);
-        self.tw_node.truncate(tw);
-        let sb = self.lo(b, DP_STATIC_BORROW);
-        self.sb_sa.truncate(sb);
-        self.sb_sb.truncate(sb);
-        self.sb_node.truncate(sb);
-        self.sb_local.truncate(sb);
-        self.sb_plo.truncate(sb);
-        self.sb_pn.truncate(sb);
-        self.sb_ty.truncate(sb);
-        let jn = self.lo(b, DP_JOIN);
-        self.jn_local.truncate(jn);
-        self.jn_sa.truncate(jn);
-        self.jn_sb.truncate(jn);
-        self.jn_node.truncate(jn);
-        let ex = self.lo(b, DP_EXIT);
-        self.ex_sa.truncate(ex);
-        self.ex_sb.truncate(ex);
-        self.ex_node.truncate(ex);
-        let sw = self.lo(b, DP_STMT_WORD);
-        self.sw_node.truncate(sw);
-        self.sw_word.truncate(sw);
-        let lcs = self.lo(b, DP_LOCAL_SPAN);
-        self.loc_sa.truncate(lcs);
-        self.loc_sb.truncate(lcs);
-        let lns = self.lo(b, DP_LOAN_SPAN);
-        self.ln_sa.truncate(lns);
-        self.ln_sb.truncate(lns);
+        let mut at = [0u32; DIAG_POOLS];
+        for p in 0..DIAG_POOLS { at[p] = self.off.as_slice()[b * DIAG_POOLS + p]; }
+        self.cut_rows(&at);
+    }
+
+    pub fn clear(&mut self) {
+        self.keep(0);
+        self.cut_rows(&[0u32; DIAG_POOLS]);
+    }
+
+    fn cut_rows(&mut self, at: &[u32; DIAG_POOLS]) {
+        self.rf_param.truncate(at[DP_RET_FROM] as usize);
+        self.rf_copy.truncate(at[DP_RET_FROM] as usize);
+        self.dc_target.truncate(at[DP_DECLARED] as usize);
+        self.dc_source.truncate(at[DP_DECLARED] as usize);
+        self.dc_copy.truncate(at[DP_DECLARED] as usize);
+        self.bm_local.truncate(at[DP_BAD_MOVE] as usize);
+        self.bm_plo.truncate(at[DP_BAD_MOVE] as usize);
+        self.bm_pn.truncate(at[DP_BAD_MOVE] as usize);
+        self.bm_ty.truncate(at[DP_BAD_MOVE] as usize);
+        self.bm_sa.truncate(at[DP_BAD_MOVE] as usize);
+        self.bm_sb.truncate(at[DP_BAD_MOVE] as usize);
+        self.bm_node.truncate(at[DP_BAD_MOVE] as usize);
+        self.bm_why.truncate(at[DP_BAD_MOVE] as usize);
+        self.bm_cap_sa.truncate(at[DP_BAD_MOVE] as usize);
+        self.bm_cap_sb.truncate(at[DP_BAD_MOVE] as usize);
+        self.bm_own_pn.truncate(at[DP_BAD_MOVE] as usize);
+        self.bm_own_ty.truncate(at[DP_BAD_MOVE] as usize);
+        self.bm_fix.truncate(at[DP_BAD_MOVE] as usize);
+        self.bm_pat_lo.truncate(at[DP_BAD_MOVE] as usize);
+        self.bm_pat_hi.truncate(at[DP_BAD_MOVE] as usize);
+        self.pat_bytes.truncate(at[DP_PAT_BYTE] as usize);
+        self.ge_truncate(at[DP_GUARD_EFF] as usize);
+        self.wit_bytes.truncate(at[DP_WIT_BYTE] as usize);
+        self.tw_sa.truncate(at[DP_TEMP_WRITE] as usize);
+        self.tw_sb.truncate(at[DP_TEMP_WRITE] as usize);
+        self.tw_node.truncate(at[DP_TEMP_WRITE] as usize);
+        self.sb_sa.truncate(at[DP_STATIC_BORROW] as usize);
+        self.sb_sb.truncate(at[DP_STATIC_BORROW] as usize);
+        self.sb_node.truncate(at[DP_STATIC_BORROW] as usize);
+        self.sb_local.truncate(at[DP_STATIC_BORROW] as usize);
+        self.sb_plo.truncate(at[DP_STATIC_BORROW] as usize);
+        self.sb_pn.truncate(at[DP_STATIC_BORROW] as usize);
+        self.sb_ty.truncate(at[DP_STATIC_BORROW] as usize);
+        self.jn_local.truncate(at[DP_JOIN] as usize);
+        self.jn_sa.truncate(at[DP_JOIN] as usize);
+        self.jn_sb.truncate(at[DP_JOIN] as usize);
+        self.jn_node.truncate(at[DP_JOIN] as usize);
+        self.ex_sa.truncate(at[DP_EXIT] as usize);
+        self.ex_sb.truncate(at[DP_EXIT] as usize);
+        self.ex_node.truncate(at[DP_EXIT] as usize);
+        self.sw_node.truncate(at[DP_STMT_WORD] as usize);
+        self.sw_word.truncate(at[DP_STMT_WORD] as usize);
+        self.loc_sa.truncate(at[DP_LOCAL_SPAN] as usize);
+        self.loc_sb.truncate(at[DP_LOCAL_SPAN] as usize);
+        self.ln_sa.truncate(at[DP_LOAN_SPAN] as usize);
+        self.ln_sb.truncate(at[DP_LOAN_SPAN] as usize);
         self.reset_scratch();
+    }
+
+    pub fn append(&mut self, s: &MirDiag, rows: bool) {
+        let mut base = [0u32; DIAG_POOLS];
+        for p in 0..DIAG_POOLS { base[p] = self.pool_len(p) as% u32; }
+        for r in 0..s.off.len() {
+            self.off.push(base[r % DIAG_POOLS] + (if rows then s.off.as_slice()[r] else 0));
+        }
+        mir.extend(&mut self.decl, &s.decl);
+        mir.extend(&mut self.k, &s.k);
+        mir.extend(&mut self.ret_kind, &s.ret_kind);
+        mir.extend(&mut self.ret_sa, &s.ret_sa);
+        mir.extend(&mut self.ret_sb, &s.ret_sb);
+        mir.extend(&mut self.ret_has_clause, &s.ret_has_clause);
+        if !rows { return; }
+        mir.extend(&mut self.rf_param, &s.rf_param);
+        mir.extend(&mut self.rf_copy, &s.rf_copy);
+        mir.extend(&mut self.dc_target, &s.dc_target);
+        mir.extend(&mut self.dc_source, &s.dc_source);
+        mir.extend(&mut self.dc_copy, &s.dc_copy);
+        mir.extend(&mut self.bm_local, &s.bm_local);
+        mir.extend(&mut self.bm_plo, &s.bm_plo);
+        mir.extend(&mut self.bm_pn, &s.bm_pn);
+        mir.extend(&mut self.bm_ty, &s.bm_ty);
+        mir.extend(&mut self.bm_sa, &s.bm_sa);
+        mir.extend(&mut self.bm_sb, &s.bm_sb);
+        mir.extend(&mut self.bm_node, &s.bm_node);
+        mir.extend(&mut self.bm_why, &s.bm_why);
+        mir.extend(&mut self.bm_cap_sa, &s.bm_cap_sa);
+        mir.extend(&mut self.bm_cap_sb, &s.bm_cap_sb);
+        mir.extend(&mut self.bm_own_pn, &s.bm_own_pn);
+        mir.extend(&mut self.bm_own_ty, &s.bm_own_ty);
+        mir.extend(&mut self.bm_fix, &s.bm_fix);
+        extend_from(&mut self.bm_pat_lo, &s.bm_pat_lo, base[DP_PAT_BYTE]);
+        extend_from(&mut self.bm_pat_hi, &s.bm_pat_hi, base[DP_PAT_BYTE]);
+        mir.extend(&mut self.pat_bytes, &s.pat_bytes);
+        mir.extend(&mut self.ge_sa, &s.ge_sa);
+        mir.extend(&mut self.ge_sb, &s.ge_sb);
+        mir.extend(&mut self.ge_node, &s.ge_node);
+        mir.extend(&mut self.ge_kind, &s.ge_kind);
+        mir.extend(&mut self.ge_local, &s.ge_local);
+        mir.extend(&mut self.ge_plo, &s.ge_plo);
+        mir.extend(&mut self.ge_pn, &s.ge_pn);
+        mir.extend(&mut self.ge_ty, &s.ge_ty);
+        mir.extend(&mut self.ge_wit_why, &s.ge_wit_why);
+        mir.extend(&mut self.ge_wit_part, &s.ge_wit_part);
+        extend_from(&mut self.ge_wit_lo, &s.ge_wit_lo, base[DP_WIT_BYTE]);
+        extend_from(&mut self.ge_wit_hi, &s.ge_wit_hi, base[DP_WIT_BYTE]);
+        mir.extend(&mut self.wit_bytes, &s.wit_bytes);
+        mir.extend(&mut self.tw_sa, &s.tw_sa);
+        mir.extend(&mut self.tw_sb, &s.tw_sb);
+        mir.extend(&mut self.tw_node, &s.tw_node);
+        mir.extend(&mut self.sb_sa, &s.sb_sa);
+        mir.extend(&mut self.sb_sb, &s.sb_sb);
+        mir.extend(&mut self.sb_node, &s.sb_node);
+        mir.extend(&mut self.sb_local, &s.sb_local);
+        mir.extend(&mut self.sb_plo, &s.sb_plo);
+        mir.extend(&mut self.sb_pn, &s.sb_pn);
+        mir.extend(&mut self.sb_ty, &s.sb_ty);
+        mir.extend(&mut self.jn_local, &s.jn_local);
+        mir.extend(&mut self.jn_sa, &s.jn_sa);
+        mir.extend(&mut self.jn_sb, &s.jn_sb);
+        mir.extend(&mut self.jn_node, &s.jn_node);
+        mir.extend(&mut self.ex_sa, &s.ex_sa);
+        mir.extend(&mut self.ex_sb, &s.ex_sb);
+        mir.extend(&mut self.ex_node, &s.ex_node);
+        mir.extend(&mut self.sw_node, &s.sw_node);
+        mir.extend(&mut self.sw_word, &s.sw_word);
+        mir.extend(&mut self.loc_sa, &s.loc_sa);
+        mir.extend(&mut self.loc_sb, &s.loc_sb);
+        mir.extend(&mut self.ln_sa, &s.ln_sa);
+        mir.extend(&mut self.ln_sb, &s.ln_sb);
     }
 
     pub fn ge_truncate(&mut self, n: usize) {
@@ -450,6 +526,10 @@ impl MirDiag {
         if r >= self.hi(b, DP_LOAN_SPAN) { return (NONE, NONE); }
         return (self.ln_sa.as_slice()[r], self.ln_sb.as_slice()[r]);
     }
+}
+
+fn extend_from(dst: &mut vec.Vec<u32>, src: &vec.Vec<u32>, base: u32) {
+    for r in 0..src.len() { dst.push(base + src.as_slice()[r]); }
 }
 
 pub fn places_conflict(m: &mir.Mir, b: usize, l1: u32, p1: u32, n1: u32, l2: u32, p2: u32, n2: u32, acc: u8) -> bool {

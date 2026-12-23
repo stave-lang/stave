@@ -5,6 +5,7 @@ import ir.generated.intrinsic_table;
 import ir.intrinsics;
 import ir.umap;
 import prims.col;
+import prims.ragged;
 import std.idx;
 import std.vec;
 
@@ -27,8 +28,15 @@ pub struct St {
     pub req_at: umap.Map,
     pub str_at: umap.Map,
     pub site_at: umap.Map,
+    pub site_tok: u32,
+    pub site_row: u32,
     pub intr_at: vec.Vec<u32>,
     pub wasm_intr_at: vec.Vec<u32>,
+    pub sg_at: umap.Map,
+    pub sg_decl: vec.Vec<u32>,
+    pub sg_ret: vec.Vec<u32>,
+    pub sg_args: ragged.Ragged<u32>,
+    pub sg_params: ragged.Ragged<u32>,
 }
 
 pub fn new() -> St {
@@ -43,12 +51,27 @@ pub fn new() -> St {
         req_at: umap.Map.new(),
         str_at: umap.Map.new(),
         site_at: umap.Map.new(),
+        site_tok: idx.NONE,
+        site_row: idx.NONE,
         intr_at: col.filled(intrinsic_table.INTR_N, idx.NONE),
         wasm_intr_at: col.filled(intrinsics.WASM_N, idx.NONE),
+        sg_at: umap.Map.new(),
+        sg_decl: vec.Vec::<u32>.new(),
+        sg_ret: vec.Vec::<u32>.new(),
+        sg_args: ragged.Ragged::<u32>.new(),
+        sg_params: ragged.Ragged::<u32>.new(),
     };
 }
 
 impl St {
+    pub fn reset_sigs(&mut self) {
+        self.sg_at.reset();
+        self.sg_decl.clear();
+        self.sg_ret.clear();
+        self.sg_args = ragged.Ragged::<u32>.new();
+        self.sg_params = ragged.Ragged::<u32>.new();
+    }
+
     // Back to empty, for the next job.
     pub fn reset(&mut self) {
         self.keys.clear();
@@ -61,6 +84,7 @@ impl St {
         self.req_at.reset();
         self.str_at.reset();
         self.site_at.reset();
+        self.site_tok = idx.NONE;
         let at = self.intr_at.as_mut_slice();
         for i in 0..at.len() {
             at[i] = idx.NONE;

@@ -251,8 +251,10 @@ pub fn lines(set: &source.SourceSet) -> u64 {
     let mut n: u64 = 0;
     for f in 0..set.files() {
         let b = set.file(f);
-        for i in 0..b.len() {
-            if b[i] == 10 { n = n + 1; }
+        for v: u8x16 in b {
+            n = n + (v == u8x16.splat(10)).to_bits().popcount() as u64;
+        } tail scalar (x) {
+            if x == 10 { n = n + 1; }
         }
         if b.len() > 0 && b[b.len() - 1] != 10 { n = n + 1; }
     }

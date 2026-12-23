@@ -99,7 +99,7 @@ fn elide_and_verify(m: &mut model.Module, whole: bool) -> (vec.Vec<bprove.Proved
     debug.assert(rem.refused == NONE, "wremove must accept checked witnesses");
     let mut ed = vec.Vec::<bool>.with_capacity(rem.edited.len());
     ed.extend_from_slice(rem.edited.as_slice());
-    let edits = canon.edits_new(m, ed);
+    let edits = canon.edits_new(ed);
     let _ = canon.restore(m, &edits);
     m.level = model.LEVEL_CHECKED;
     let printed = print.print(m);

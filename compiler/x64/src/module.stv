@@ -19,25 +19,22 @@ import softfma;
 import stubs;
 import be.libstack;
 import be.link;
+import be.scan;
 import be.stack as be_stack;
 import be.vsplit;
 import ir.bytes;
-import ir.canon;
-import ir.generated.ir_text_terminals as tk;
 import ir.known;
 import ir.model;
 import obj.image;
 import obj.stub;
 import prims.col;
 import prims.ragged;
+import std.atomic;
 import std.mem;
 import std.thread;
 import std.vec;
 
-// Below this many fns in a chunk, `emit` compiles them on the calling thread.
 pub const MIN_PAR_FNS: usize = 32;
-// The fns `emit` compiles at once: their code is held until each is defined, in text order.
-pub const PAR_CHUNK: usize = 2048;
 
 // What `emit` defined.
 pub struct Emitted {
@@ -62,113 +59,28 @@ pub struct Emitted {
     pub lib: cg.Lib,
 }
 
-// The first fn with a body that is the known item at `path`, or `cg.NONE`.
-fn known_body(m: &model.Module, kt: &known.Table, path: &str) -> u32 {
-    let k = kt.find(mem.str_bytes(path));
-    if k == cg.NONE { return cg.NONE; }
-    for f in 0..m.fns() {
-        if m.fn_known.as_slice()[f] == k && m.has_body(f) { return f as% u32; }
-    }
-    return cg.NONE;
-}
-
 // The symbol of the fn with a body that is the known item at `path`, or `cg.NONE`.
 fn known_sym(m: &model.Module, kt: &known.Table, path: &str, func_sym: &[u32]) -> u32 {
-    let f = known_body(m, kt, path);
+    let f = link.known_body(m, kt, path);
     return if f == cg.NONE then cg.NONE else func_sym[f as usize];
-}
-
-// The first operand of fn f naming a fn without a symbol, or `cg.NONE`.
-fn bodiless_operand(m: &model.Module, f: usize, func_sym: &[u32]) -> u32 {
-    let blo = m.fn_blk_lo.as_slice()[f] as usize;
-    for b in blo..blo + (m.fn_blk_n.as_slice()[f] as usize) {
-        let ilo = m.blk_ins_lo.as_slice()[b] as usize;
-        for i in ilo..ilo + (m.blk_ins_n.as_slice()[b] as usize) {
-            let olo = m.ins_opnd_lo.as_slice()[i] as usize;
-            let g = bodiless_in(m, olo, olo + (m.ins_opnd_n.as_slice()[i] as usize), func_sym);
-            if g != cg.NONE { return g; }
-        }
-        let t = m.blk_topnd.as_slice()[b];
-        if t != cg.NONE {
-            let g = bodiless_in(m, t as usize, (t as usize) + 1, func_sym);
-            if g != cg.NONE { return g; }
-        }
-        let tlo = m.blk_tgt_lo.as_slice()[b] as usize;
-        for k in tlo..tlo + (m.blk_tgt_n.as_slice()[b] as usize) {
-            let olo = m.tgt_opnd_lo.as_slice()[k] as usize;
-            let g = bodiless_in(m, olo, olo + (m.tgt_opnd_n.as_slice()[k] as usize), func_sym);
-            if g != cg.NONE { return g; }
-        }
-    }
-    return cg.NONE;
-}
-
-fn bodiless_in(m: &model.Module, lo: usize, hi: usize, func_sym: &[u32]) -> u32 {
-    for o in lo..hi {
-        if m.opnd_kind.as_slice()[o] != model.O_FUNC { continue; }
-        let g = m.opnd_id.as_slice()[o];
-        if (g as usize) >= func_sym.len() || func_sym[g as usize] == cg.NONE { return g; }
-    }
-    return cg.NONE;
-}
-
-// Whether fn f has an instruction with op `op` (or `op2`).
-fn has_op(m: &model.Module, f: usize, op: u16, op2: u16) -> bool {
-    let blo = m.fn_blk_lo.as_slice()[f] as usize;
-    for b in blo..blo + (m.fn_blk_n.as_slice()[f] as usize) {
-        let ilo = m.blk_ins_lo.as_slice()[b] as usize;
-        for i in ilo..ilo + (m.blk_ins_n.as_slice()[b] as usize) {
-            let o = m.ins_op.as_slice()[i];
-            if o == op || o == op2 { return true; }
-        }
-    }
-    return false;
-}
-
-// Whether any function in `order` lowers `intrinsic.dl_open` in a reachable block.
-fn lowers_dl_open(m: &model.Module, order: &[u32]) -> bool {
-    let mut dl_id = cg.NONE;
-    for r in 0..m.intr.rows() {
-        if m.intr.row(r).eq(mem.str_bytes("dl_open")) {
-            dl_id = r as% u32;
-            break;
-        }
-    }
-    if dl_id == cg.NONE { return false; }
-    for k in 0..order.len() {
-        let f = order[k] as usize;
-        let blo = m.fn_blk_lo.as_slice()[f] as usize;
-        let nb = m.fn_blk_n.as_slice()[f] as usize;
-        let reach = canon.reached(m, blo, nb);
-        for b in 0..nb {
-            if !reach.as_slice()[b] { continue; }
-            let ilo = m.blk_ins_lo.as_slice()[blo + b] as usize;
-            for i in ilo..ilo + (m.blk_ins_n.as_slice()[blo + b] as usize) {
-                if m.ins_op.as_slice()[i] == tk.IR_T_INTR && m.ins_intr.as_slice()[i] == dl_id { return true; }
-            }
-        }
-    }
-    return false;
 }
 
 // Per site row of `m`: the index of its file in first-use order of the site file paths. The
 // files are the rows `j` where `file_of[j]` is new.
 pub fn site_files(m: &model.Module) -> vec.Vec<u32> {
     let n = m.site_line.len();
-    let mut ids = vec.Vec::<u32>.with_capacity(n);
-    for r in 0..n {
-        ids.push(r as% u32);
-    }
-    let first = link.first_equal(&m.site_file, ids.as_slice());
-    let mut file_of = vec.Vec::<u32>.with_capacity(n);
+    let first = link.first_equal(&m.site_file, col.iota(n).as_slice());
+    let fs = first.as_slice();
+    let mut file_of = col.filled(n, 0u32);
+    let of = file_of.as_mut_slice();
     let mut next: u32 = 0;
     for r in 0..n {
-        let j = first.as_slice()[r] as usize;
+        let j = fs[r] as usize;
         if j == r {
-            file_of.push(next);
+            of[r] = next;
             next = next + 1;
         } else {
-            file_of.push(file_of.as_slice()[j]);
+            of[r] = of[j];
         }
     }
     return file_of;
@@ -179,47 +91,176 @@ pub fn site_files(m: &model.Module) -> vec.Vec<u32> {
 // the reserve-table slot the fn's entry probes (`cg.NONE`, and every fn past the end: none). A
 // fault of a fn carries the fn.
 pub fn emit(m: &model.Module, release: bool, baseline: u64, reserve_slots: &[u32], img: &mut image.Image) -> Result<Emitted, cg.Fault> {
-    return emit_split(m, release, baseline, reserve_slots, img, MIN_PAR_FNS, PAR_CHUNK);
+    return emit_split(m, release, baseline, reserve_slots, img, MIN_PAR_FNS);
 }
 
-// `emit`, compiling the fns `chunk` at a time, those of a chunk of at least `min_par` on
-// `thread.par_for_mut`. `func.compile` reads only m and the context, so the code, the faults,
-// and the pending fns do not depend on min_par, chunk, or the worker count: each chunk is
-// consumed in text order, as one thread compiles it.
-pub fn emit_split(m: &model.Module, release: bool, baseline: u64, reserve_slots: &[u32], img: &mut image.Image, min_par: usize, chunk: usize) -> Result<Emitted, cg.Fault> {
-    return emit_as(m, cg.EXE, release, baseline, reserve_slots, img, min_par, chunk);
+pub fn emit_split(m: &model.Module, release: bool, baseline: u64, reserve_slots: &[u32], img: &mut image.Image, min_par: usize) -> Result<Emitted, cg.Fault> {
+    let p = plan(m, false, baseline);
+    let r = prepare(m, &p, cg.EXE, release, baseline, img)?;
+    return emit_ready(m, &p, r, reserve_slots, img, min_par);
 }
 
-pub fn emit_lib(m: &model.Module, lib: cg.Lib, release: bool, baseline: u64, check_slots: &[u32], img: &mut image.Image) -> Result<Emitted, cg.Fault> {
+pub fn emit_lib(m: &model.Module, p: &Plan, lib: cg.Lib, release: bool, baseline: u64, check_slots: &[u32], img: &mut image.Image) -> Result<Emitted, cg.Fault> {
     if lib.r_log2 > stub.CTX_MAX_LOG2 || stub.region_bytes(lib.r_log2) <= stub.CTX_FIXED { return Result.Err(cg.unsup("the context size of the library")); }
-    return emit_as(m, lib, release, baseline, check_slots, img, MIN_PAR_FNS, PAR_CHUNK);
+    let r = prepare(m, p, lib, release, baseline, img)?;
+    return emit_ready(m, p, r, check_slots, img, MIN_PAR_FNS);
 }
 
-fn emit_as(orig: &model.Module, lib: cg.Lib, release: bool, baseline: u64, reserve_slots: &[u32], img: &mut image.Image, min_par: usize, chunk: usize) -> Result<Emitted, cg.Fault> {
-    if img.machine != image.M_X86_64 { return Result.Err(cg.unsup("image machine is not x86-64")); }
-    let split_opt = vsplit.legalize(orig, baseline, true);
-    let m = match &split_opt {
-        Option.Some(x) => x,
-        Option.None => orig,
+struct Split {
+    m: model.Module,
+    scan: scan.Scan,
+}
+
+pub struct Plan {
+    pub scan: scan.Scan,
+    split: Option<Split>,
+    wide: bool,
+    order: vec.Vec<u32>,
+    names: ragged.Ragged<u8>,
+    file_of: vec.Vec<u32>,
+    path_of: vec.Vec<u32>,
+}
+
+type Named = (vec.Vec<u32>, ragged.Ragged<u8>);
+
+impl Plan {
+    fn built(&self, orig: &model.Module) -> (&model.Module, &scan.Scan) from self + orig {
+        return match &self.split {
+            Option.Some(x) => (&x.m, &x.scan),
+            Option.None => (orig, &self.scan),
+        };
+    }
+}
+
+pub fn plan(m: &model.Module, lib: bool, baseline: u64) -> Plan {
+    return plan_split(m, lib, baseline, scan.MIN_PAR_INSTS);
+}
+
+pub fn plan_split(orig: &model.Module, lib: bool, baseline: u64, min_par: usize) -> Plan {
+    let wide = orig.ins_op.len() >= min_par && thread.workers() > 1;
+    let whole = scan.of(orig);
+    return match vsplit.legalize(orig, baseline, true) {
+        Option.Some(m) => plan_built(wide, whole, m, lib),
+        Option.None => plan_of(wide, whole, Option.None, rows(orig, lib, wide)),
     };
-    let nf = m.fns();
-    // fns with bodies, in text order
+}
+
+fn plan_built(wide: bool, whole: scan.Scan, m: model.Module, lib: bool) -> Plan {
+    let r = rows(&m, lib, wide);
+    let sc = scan.of(&m);
+    return plan_of(wide, whole, Option.Some(Split.{ m: m, scan: sc }), r);
+}
+
+type Rows = ((Named, vec.Vec<u32>), vec.Vec<u32>);
+
+fn rows(m: &model.Module, lib: bool, wide: bool) -> Rows {
+    if !wide { return ((named(m, lib), site_files(m)), site_paths(m)); }
+    return thread.join(fn() -> (Named, vec.Vec<u32>) {
+        return thread.join(fn() -> Named { return named(m, lib); }, fn() -> vec.Vec<u32> { return site_files(m); });
+    }, fn() -> vec.Vec<u32> { return site_paths(m); });
+}
+
+fn plan_of(wide: bool, whole: scan.Scan, split: Option<Split>, r: Rows) -> Plan {
+    let ((symbols, file_of), path_of) = r;
+    let (order, names) = symbols;
+    return Plan.{ scan: whole, split: split, wide: wide, order: order, names: names, file_of: file_of, path_of: path_of };
+}
+
+fn named(m: &model.Module, lib: bool) -> Named {
     let order = link.text_order(m);
-    let names = if lib.on() then link.body_symbols(m, order.as_slice()) else link.func_symbols(m, order.as_slice());
+    let names = if lib then link.body_symbols(m, order.as_slice()) else link.func_symbols(m, order.as_slice());
+    return (order, names);
+}
+
+fn site_paths(m: &model.Module) -> vec.Vec<u32> {
+    return link.first_equal(&m.site_fn, col.iota(m.site_line.len()).as_slice());
+}
+
+pub struct Ready {
+    cx: cg.Ctx,
+    func_sym: vec.Vec<u32>,
+    sites: stubs.Sites,
+}
+
+struct Rec {
+    job: usize,
+    lo: image.Mark,
+    hi: image.Mark,
+    stack: cg.StackUse,
+    fault: u32,
+}
+
+struct Seg {
+    parts: image.Parts,
+    recs: vec.Vec<Rec>,
+    faults: vec.Vec<cg.Fault>,
+}
+
+impl Seg {
+    fn new() -> Seg {
+        return Seg.{ parts: image.Parts.new(), recs: vec.Vec::<Rec>.new(), faults: vec.Vec::<cg.Fault>.new() };
+    }
+
+    fn work(m: &model.Module, cx: &cg.Ctx, p: &Plan, sites: &stubs.Sites, next: &atomic.Usize, fatal: &atomic.Usize) -> Seg {
+        let mut seg = Seg.new();
+        let mut scratch = func.Scratch.new();
+        loop {
+            let job = next.fetch_add(1);
+            if job > p.order.len() || job > fatal.load() { return seg; }
+            let lo = seg.parts.mark();
+            let mut stack = cg.StackUse.{ frame: 0, traps: false };
+            let mut fault = cg.NONE;
+            if job == 0 {
+                sites.rows(m, p.file_of.as_slice(), &mut seg.parts);
+            } else {
+                match func.compile_in(m, cx, p.order[job - 1], &mut scratch) {
+                    Result.Ok(c) => {
+                        stubs.push_code(&mut seg.parts, &c.code);
+                        stack = c.stack;
+                    }
+                    Result.Err(e) => {
+                        if e.kind != cg.FK_NOT_BUILT { lower_to(fatal, job); }
+                        fault = col.ids(seg.faults.len());
+                        seg.faults.push(e);
+                    }
+                }
+            }
+            seg.recs.push(Rec.{ job: job, lo: lo, hi: seg.parts.mark(), stack: stack, fault: fault });
+        }
+    }
+}
+
+fn lower_to(least: &atomic.Usize, k: usize) {
+    let mut seen = least.load();
+    while k < seen {
+        match least.compare_exchange(seen, k) {
+            Result.Ok(_) => { return; }
+            Result.Err(now) => { seen = now; }
+        }
+    }
+}
+
+fn prepare(orig: &model.Module, p: &Plan, lib: cg.Lib, release: bool, baseline: u64, img: &mut image.Image) -> Result<Ready, cg.Fault> {
+    if img.machine != image.M_X86_64 { return Result.Err(cg.unsup("image machine is not x86-64")); }
+    let (m, sc) = p.built(orig);
+    let nf = m.fns();
+    let order = p.order.as_slice();
     let mut func_sym = vec.Vec::<u32>.with_capacity(nf);
     for f in 0..nf {
         func_sym.push(cg.NONE);
     }
     for k in 0..order.len() {
-        let f = order.as_slice()[k] as usize;
-        let name = names.row(f);
-        unused_name(img, name)?;
-        func_sym.as_mut_slice()[f] = img.declare(name);
+        let f = order[k] as usize;
+        let name = p.names.row(f);
+        let known = img.len();
+        let id = img.declare(name);
+        if (id as usize) < known { unused_name(img, name)?; }
+        func_sym[f] = id;
     }
     // calls and fn values naming a fn without a body cannot be linked statically
     for k in 0..order.len() {
-        let f = order.as_slice()[k];
-        let g = bodiless_operand(m, f as usize, func_sym.as_slice());
+        let f = order[k];
+        let g = sc.bodiless[f as usize];
         if g != cg.NONE {
             let mut msg = vec.Vec::<u8>.new();
             link.bodiless_reference(m, g, &mut msg);
@@ -251,46 +292,40 @@ fn emit_as(orig: &model.Module, lib: cg.Lib, release: bool, baseline: u64, reser
     let thread_entry = known_sym(m, &cx.known, "runtime.thread.entry", func_sym.as_slice());
     if thread_entry != cg.NONE && !lib.on() { cx.thread_sym = stubs.tail_stub(img, stubs.THREAD, thread_entry, false)?; }
     // the site table: files in first-use order, each split into line-table directory and name
-    let file_of = site_files(m);
+    let file_of = p.file_of.as_slice();
     let mut file_ids = vec.Vec::<u32>.new();
     for r in 0..file_of.len() {
-        if (file_of.as_slice()[r] as usize) != file_ids.len() { continue; }
-        let p = m.site_file.row(r);
-        let k = link.split_file(p);
-        let dir = if k == 0 then mem.str_bytes(".") else &p[0..k - 1];
-        file_ids.push(img.add_file(dir, &p[k..p.len()]));
+        if (file_of[r] as usize) != file_ids.len() { continue; }
+        let path = m.site_file.row(r);
+        let k = link.split_file(path);
+        file_ids.push(img.add_file(link.dir_part(path, k), &path[k..path.len()]));
     }
-    cx.site_table_sym = stubs.site_table(m, file_of.as_slice(), img)?;
+    for r in 0..file_of.len() {
+        cx.line_file.push(file_ids[file_of[r] as usize]);
+    }
+    let sites = stubs.site_strings(m, file_of, p.path_of.as_slice(), img)?;
+    cx.site_table_sym = sites.table;
     cx.pc_table_sym = img.declare(mem.str_bytes(stubs.PC_TABLE));
     cx.stack_table_sym = img.declare(mem.str_bytes(stub.STACK_TABLE));
     cx.reserve_sym = img.declare(mem.str_bytes(stub.RESERVE_TABLE));
     cx.gpu_table_sym = img.lookup(mem.str_bytes("__stave_gpu_table"));
-    let mut reserve_count: usize = 0;
-    for f in 0..reserve_slots.len() {
-        let s = reserve_slots[f];
-        if s != cg.NONE && (s as usize) + 1 > reserve_count { reserve_count = (s as usize) + 1; }
-    }
-    cx.reserve_slots.extend_from_slice(reserve_slots);
-    for r in 0..file_of.len() {
-        cx.line_file.push(file_ids.as_slice()[file_of.as_slice()[r] as usize]);
-        cx.line_line.push(m.site_line.as_slice()[r]);
-        cx.line_col.push(m.site_col.as_slice()[r]);
-    }
+    cx.line_line.extend_from_slice(m.site_line.as_slice());
+    cx.line_col.extend_from_slice(m.site_col.as_slice());
     cx.fn_sites.extend_from_slice(m.fn_site.as_slice());
     let st = stubs.statics(m, &cx.layouts, cx.str_sym.as_slice(), img)?;
     cx.static_sym = st;
     let mut soft_fma = false;
     for k in 0..order.len() {
-        let f = order.as_slice()[k];
-        if !cx.feats(m, f).fma && has_op(m, f as usize, tk.IR_T_VEC_DOT_FMA, tk.IR_T_KW_FMA) { soft_fma = true; }
+        let f = order[k];
+        if sc.is(f as usize, scan.H_FMA) && !cx.feats(m, f).fma { soft_fma = true; }
     }
     if soft_fma {
         let (s32, s64) = softfma.define(img)?;
         cx.fma32_sym = s32;
         cx.fma64_sym = s64;
     }
-    cx.ctab = tables(m, baseline, img)?;
-    if !lib.on() && lowers_dl_open(m, order.as_slice()) {
+    cx.ctab = tables(m, sc, baseline, img)?;
+    if !lib.on() && sc.opens_library(m) {
         let dls = stubs.dl_imports(img)?;
         cx.dl_open_sym = dls[0];
         cx.dl_sym_sym = dls[1];
@@ -302,53 +337,81 @@ fn emit_as(orig: &model.Module, lib: cg.Lib, release: bool, baseline: u64, reser
         cx.host_call_sym = libstubs.host_call(img, lib)?;
     }
     cx.func_sym.extend_from_slice(func_sym.as_slice());
-    // each fn's code, in text order; the first fault fails the module
+    return Result.Ok(Ready.{ cx: cx, func_sym: func_sym, sites: sites });
+}
+
+fn bound_graph(m: &model.Module, p: &Plan) -> Option<be_stack.Graph> {
+    return if m.has_stack then Option.Some(be_stack.graph_with(m, &p.scan)) else Option.None;
+}
+
+pub fn prepare_with_graph(m: &model.Module, p: &Plan, release: bool, baseline: u64, img: &mut image.Image) -> (Result<Ready, cg.Fault>, Option<be_stack.Graph>) {
+    if !p.wide { return (prepare(m, p, cg.EXE, release, baseline, img), bound_graph(m, p)); }
+    return thread.join(fn() -> Result<Ready, cg.Fault> { return prepare(m, p, cg.EXE, release, baseline, img); }, fn() -> Option<be_stack.Graph> { return bound_graph(m, p); });
+}
+
+pub fn emit_ready(orig: &model.Module, p: &Plan, ready: Ready, reserve_slots: &[u32], img: &mut image.Image, min_par: usize) -> Result<Emitted, cg.Fault> {
+    let (m, _) = p.built(orig);
+    let Ready.{ cx: own, func_sym, sites } = ready;
+    let mut cx = own;
+    let nf = m.fns();
+    let lib = cx.lib;
+    let mut reserve_count: usize = 0;
+    for f in 0..reserve_slots.len() {
+        let s = reserve_slots[f];
+        if s != cg.NONE && (s as usize) + 1 > reserve_count { reserve_count = (s as usize) + 1; }
+    }
+    cx.reserve_slots.extend_from_slice(reserve_slots);
+    let ord = p.order.as_slice();
+    let mut segs = vec.Vec::<Seg>.new();
+    let par = ord.len() >= min_par;
+    let nseg = if par then thread.workers() else 1;
+    for _ in 0..nseg {
+        segs.push(Seg.new());
+    }
+    let next = atomic.Usize.new(0);
+    let fatal = atomic.Usize.new(ord.len() + 1);
+    if par {
+        thread.par_for_mut(segs.as_mut_slice(), fn(_i: usize, s: &mut Seg) { *s = Seg.work(m, &cx, p, &sites, &next, &fatal); });
+    } else {
+        segs[0] = Seg.work(m, &cx, p, &sites, &next, &fatal);
+    }
+    let mut of = col.filled(ord.len() + 1, (cg.NONE, cg.NONE));
+    let mut part = vec.Vec::<u32>.with_capacity(segs.len());
+    for i in 0..segs.len() {
+        for j in 0..segs[i].recs.len() {
+            of[segs[i].recs[j].job] = (i as% u32, j as% u32);
+        }
+        part.push(img.add_part(mem.replace(&mut segs[i].parts, image.Parts.new())));
+    }
     let mut stack = vec.Vec::<cg.StackUse>.with_capacity(nf);
     for f in 0..nf {
         stack.push(cg.StackUse.{ frame: 0, traps: false });
     }
     let mut pending = vec.Vec::<u32>.new();
     let mut pending_entry = ragged.Ragged::<u8>.new();
-    let ord = order.as_slice();
-    let step = if chunk == 0 then 1 else chunk;
-    let mut built = vec.Vec::<Option<Result<func.Compiled, cg.Fault>>>.new();
-    let mut k0: usize = 0;
-    while k0 < ord.len() {
-        let k1 = if ord.len() - k0 > step then k0 + step else ord.len();
-        built.clear();
-        for _k in k0..k1 {
-            built.push(Option.None);
+    for job in 0..of.len() {
+        let (i, j) = of[job];
+        let seg = &mut segs[i as usize];
+        let r = &seg.recs[j as usize];
+        if job == 0 {
+            let made = img.define_range(sites.table, image.S_RODATA, part[i as usize], r.lo, r.hi, 8);
+            stubs.defined(img, made, sites.table)?;
+            continue;
         }
-        if k1 - k0 >= min_par {
-            let part = &ord[k0..k1];
-            thread.par_for_mut(built.as_mut_slice(), fn(i: usize, r: &mut Option<Result<func.Compiled, cg.Fault>>) {
-                *r = Option.Some(func.compile(m, &cx, part[i]));
-            });
+        let f = ord[job - 1];
+        let s = func_sym.as_slice()[f as usize];
+        if r.fault == cg.NONE {
+            stack[f as usize] = cg.StackUse.{ frame: r.stack.frame, traps: r.stack.traps };
+            let made = img.define_range(s, image.S_FUNC, part[i as usize], r.lo, r.hi, 1);
+            stubs.defined(img, made, s)?;
+            continue;
         }
-        for k in k0..k1 {
-            let f = ord[k];
-            let res = match mem.replace(&mut built.as_mut_slice()[k - k0], Option.None) {
-                Option.Some(r) => r,
-                Option.None => func.compile(m, &cx, f),
-            };
-            match res {
-                Result.Ok(c) => {
-                    stack.as_mut_slice()[f as usize] = c.stack;
-                    stubs.define_code(img, func_sym.as_slice()[f as usize], &c.code)?;
-                }
-                Result.Err(e) => {
-                    if e.kind != cg.FK_NOT_BUILT {
-                        return Result.Err(e);
-                    }
-                    // the definition the code would get fails whatever the code is
-                    let s = func_sym.as_slice()[f as usize];
-                    if img.kind(s as usize) != image.S_UNDEF { stubs.defined(img, image.DEF_TWICE, s)?; }
-                    pending.push(f);
-                    pending_entry.push_row(e.msg.as_slice());
-                }
-            }
-        }
-        k0 = k1;
+        let e = &mut seg.faults[r.fault as usize];
+        if e.kind != cg.FK_NOT_BUILT { return Result.Err(mem.replace(e, cg.unsup(""))); }
+        // the definition the code would get fails whatever the code is
+        if img.kind(s as usize) != image.S_UNDEF { stubs.defined(img, image.DEF_TWICE, s)?; }
+        pending.push(f);
+        pending_entry.push_row(e.msg.as_slice());
     }
     let entry = known_sym(m, &cx.known, "runtime.start.entry", func_sym.as_slice());
     if entry != cg.NONE && !lib.on() {
@@ -360,11 +423,11 @@ fn emit_as(orig: &model.Module, lib: cg.Lib, release: bool, baseline: u64, reser
         stubs.defined(img, r, s)?;
     }
     let mut export_args = vec.Vec::<u32>.new();
-    let exports = if lib.on() then library_exports(m, &cx, order.as_slice(), img, &mut export_args)? else vec.Vec::<u32>.new();
+    let exports = if lib.on() then library_exports(m, &cx, ord, img, &mut export_args)? else vec.Vec::<u32>.new();
     let mut row_sym = vec.Vec::<u32>.new();
     let mut row_site = vec.Vec::<u32>.new();
-    for k in 0..order.len() {
-        let f = order.as_slice()[k] as usize;
+    for k in 0..ord.len() {
+        let f = ord[k] as usize;
         let s = func_sym.as_slice()[f];
         if s == cg.NONE { continue; }
         row_sym.push(s);
@@ -462,20 +525,9 @@ fn library_exports(m: &model.Module, cx: &cg.Ctx, order: &[u32], img: &mut image
     return Result.Ok(out);
 }
 
-// The `compress` / `expand` tables (`compress.define`). While that entry is not built, a module
-// with no `vec.compress` or `vec.expand` op gets its answer, no table; any other module is not
-// built.
-fn tables(m: &model.Module, baseline: u64, img: &mut image.Image) -> Result<[u32; cg.NTAB], cg.Fault> {
-    match compress.define(m, baseline, img) {
-        Result.Ok(t) => { return Result.Ok(t); }
-        Result.Err(e) => {
-            if e.kind != cg.FK_NOT_BUILT { return Result.Err(e); }
-            for f in 0..m.fns() {
-                if m.has_body(f) && has_op(m, f, tk.IR_T_VEC_DOT_COMPRESS, tk.IR_T_VEC_DOT_EXPAND) { return Result.Err(e); }
-            }
-            return Result.Ok([cg.NONE; cg.NTAB]);
-        }
-    }
+fn tables(m: &model.Module, sc: &scan.Scan, baseline: u64, img: &mut image.Image) -> Result<[u32; cg.NTAB], cg.Fault> {
+    if !sc.any(scan.H_COMPRESS) { return Result.Ok([cg.NONE; cg.NTAB]); }
+    return compress.define(m, baseline, img);
 }
 
 // Defines the PC table, and the empty stack table and the zero reserve table unless the caller

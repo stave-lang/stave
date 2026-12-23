@@ -326,9 +326,9 @@ test fn sub_sat_bits_range_and_mixed_width_checks() {
     let mut rem0_edge = false;
     let mut u64_upper = false;
     for fi in 0..fg.frm.len() {
-        if fg.sk.as_slice()[fi] == witness.SRC_CHECK { saw_check = true; }
-        if fg.sk.as_slice()[fi] == witness.SRC_BITS && fg.sa.as_slice()[fi] == 11 { rem0_edge = true; }
-        if fg.sk.as_slice()[fi] == witness.SRC_RANGE && fg.to.as_slice()[fi] == bfacts_fold.ZERO && fg.sa.as_slice()[fi] == 0 { u64_upper = true; }
+        if fg.fact.as_slice()[fi].sk == witness.SRC_CHECK { saw_check = true; }
+        if fg.fact.as_slice()[fi].sk == witness.SRC_BITS && fg.fact.as_slice()[fi].sa == 11 { rem0_edge = true; }
+        if fg.fact.as_slice()[fi].sk == witness.SRC_RANGE && fg.fact.as_slice()[fi].to == bfacts_fold.ZERO && fg.fact.as_slice()[fi].sa == 0 { u64_upper = true; }
     }
     debug.assert(!saw_check, "mixed-width check.bounds yields no SRC_CHECK edge");
     debug.assert(!rem0_edge && !u64_upper, "rem x 0 skipped; u64 gets no upper Range edge");
@@ -487,33 +487,8 @@ test fn wide_i128_offsets_max_const_len_eq_step_limit_and_contradiction() {
     // BOUNDS_STEP_LIMIT = 64: 64-edge path succeeds, 65-edge path exceeds budget.
     let mc = parse_buf(mem.str_bytes("stave.ir 4 \"x86_64-linux-v2\" release checked\nfn @0 a.z() {\nb0():\n  ret\n}\n"));
     let gc = cfg.of(&mc, 0);
-    let mut fg64 = bfacts.FuncGraph.{
-        frm: vec.Vec::<u32>.new(), to: vec.Vec::<u32>.new(), whi: vec.Vec::<u64>.new(), wlo: vec.Vec::<u64>.new(),
-        blk: vec.Vec::<u32>.new(), after: vec.Vec::<u32>.new(), eq: vec.Vec::<u32>.new(), sk: vec.Vec::<u8>.new(),
-        sa: vec.Vec::<u32>.new(), sb: vec.Vec::<u32>.new(), ak: vec.Vec::<u8>.new(), aok: vec.Vec::<u8>.new(),
-        aid: vec.Vec::<u32>.new(), bk: vec.Vec::<u8>.new(), bok: vec.Vec::<u8>.new(), bid: vec.Vec::<u32>.new(),
-        wophi: vec.Vec::<u64>.new(), woplo: vec.Vec::<u64>.new(),
-    };
-    for k in 0u32..65u32 {
-        fg64.frm.push(bfacts_fold.val_node(k));
-        fg64.to.push(bfacts_fold.val_node(k + 1));
-        fg64.whi.push(0);
-        fg64.wlo.push(0);
-        fg64.blk.push(0);
-        fg64.after.push(NONE);
-        fg64.eq.push(NONE);
-        fg64.sk.push(witness.SRC_BRANCH);
-        fg64.sa.push(0);
-        fg64.sb.push(0);
-        fg64.ak.push(0);
-        fg64.aok.push(0);
-        fg64.aid.push(0);
-        fg64.bk.push(0);
-        fg64.bok.push(0);
-        fg64.bid.push(0);
-        fg64.wophi.push(0);
-        fg64.woplo.push(0);
-    }
+    let mut fg64 = bfacts.empty_graph();
+    for k in 0u32..65u32 { push_test_fg_edge(&mut fg64, bfacts_fold.val_node(k), bfacts_fold.val_node(k + 1), 0); }
     let s0 = bfacts_fold.Term.{ node: bfacts_fold.val_node(0), khi: 0, klo: 0, root: 0 };
     let e64 = bfacts_fold.Term.{ node: bfacts_fold.val_node(64), khi: 0, klo: 1, root: 64 };
     let e65 = bfacts_fold.Term.{ node: bfacts_fold.val_node(65), khi: 0, klo: 1, root: 65 };
@@ -798,24 +773,9 @@ test fn bsummary_safe_post_diverging_const_bool_and_end_to_end() {
 }
 
 fn push_test_fg_edge(fg: &mut bfacts.FuncGraph, frm: u32, to: u32, blk: u32) {
+    let side = bfacts_fold.side_zero();
     fg.frm.push(frm);
-    fg.to.push(to);
-    fg.whi.push(0);
-    fg.wlo.push(0);
-    fg.blk.push(blk);
-    fg.after.push(NONE);
-    fg.eq.push(NONE);
-    fg.sk.push(witness.SRC_BRANCH);
-    fg.sa.push(0);
-    fg.sb.push(0);
-    fg.ak.push(0);
-    fg.aok.push(0);
-    fg.aid.push(0);
-    fg.bk.push(0);
-    fg.bok.push(0);
-    fg.bid.push(0);
-    fg.wophi.push(0);
-    fg.woplo.push(0);
+    fg.fact.push(bfacts.Fact.{ to: to, blk: blk, after: NONE, eq: NONE, w: arith.I128_ZERO, wop: arith.I128_ZERO, sa: 0, sb: 0, a: side, b: side, sk: witness.SRC_BRANCH });
 }
 
 test fn non_dominating_zero_edges_do_not_consume_step_budget() {
@@ -954,15 +914,15 @@ test fn self_refuting_fact_is_a_negative_self_edge() {
     let mut selfs: usize = 0;
     let mut self_at: usize = 0;
     for fi in 0..fg.frm.len() {
-        if fg.frm.as_slice()[fi] == fg.to.as_slice()[fi] {
+        if fg.frm.as_slice()[fi] == fg.fact.as_slice()[fi].to {
             selfs = selfs + 1;
             self_at = fi;
         }
     }
     debug.assert(selfs == 1, "one self-edge: the refuting branch fact");
     let neg1 = arith.i128_from_i64(-1);
-    debug.assert(fg.frm.as_slice()[self_at] == bfacts_fold.val_node(0) && fg.blk.as_slice()[self_at] == 1 && fg.sk.as_slice()[self_at] == witness.SRC_BRANCH, "self-edge on %0 in b1");
-    debug.assert(fg.whi.as_slice()[self_at] == neg1.hi && fg.wlo.as_slice()[self_at] == neg1.lo, "self-edge weight -1");
+    debug.assert(fg.frm.as_slice()[self_at] == bfacts_fold.val_node(0) && fg.fact.as_slice()[self_at].blk == 1 && fg.fact.as_slice()[self_at].sk == witness.SRC_BRANCH, "self-edge on %0 in b1");
+    debug.assert(arith.i128_eq(fg.fact.as_slice()[self_at].w, neg1), "self-edge weight -1");
 
     let empty_seeds: [u32; 0] = [];
     let mut cnodes = vec.Vec::<u32>.new();
@@ -1053,8 +1013,7 @@ test fn self_refuting_fact_is_a_negative_self_edge() {
     cfacts.clear();
     debug.assert(!bfacts.contradiction(&fg_many, &gc, 0, NONE, &empty_seeds, &mut cnodes, &mut cfacts), "a self-edge of weight 0 is no contradiction");
     let last = fg_many.frm.len() - 1;
-    fg_many.whi.as_mut_slice()[last] = neg1.hi;
-    fg_many.wlo.as_mut_slice()[last] = neg1.lo;
+    fg_many.fact.as_mut_slice()[last].w = neg1;
     debug.assert(bfacts.contradiction(&fg_many, &gc, 0, NONE, &empty_seeds, &mut cnodes, &mut cfacts), "negative self-edge past the starts found");
     debug.assert(cnodes.len() == 1 && cnodes.as_slice()[0] == bfacts_fold.val_node(999) && cfacts.len() == 1 && cfacts.as_slice()[0] as usize == last, "the scan reports the self-edge");
 }
@@ -1110,9 +1069,9 @@ test fn shr_const_upper_bound() {
     debug.assert(bfacts.prove_at(&fg, &g, 0, 12, t12, c256, false, &mut dummy).kind == bfacts.PR_NONE, "signed shr gives no upper bound");
 
     for fi in 0..fg.frm.len() {
-        let sa = fg.sa.as_slice()[fi];
-        if fg.sk.as_slice()[fi] == witness.SRC_BITS && fg.to.as_slice()[fi] == bfacts_fold.ZERO {
-            debug.assert(sa != 4 && sa != 5 && sa != 6, "no SRC_BITS upper edge for shr 0, var shr, or signed shr");
+        let e = &fg.fact[fi];
+        if e.sk == witness.SRC_BITS && e.to == bfacts_fold.ZERO {
+            debug.assert(e.sa != 4 && e.sa != 5 && e.sa != 6, "no SRC_BITS upper edge for shr 0, var shr, or signed shr");
         }
     }
 }

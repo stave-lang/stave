@@ -447,8 +447,8 @@ impl cg.Cg {
     fn addr_form(&self, i: u32) -> Result<AddrForm, cg.Fault> {
         let a = self.args(i);
         if a.n < 2 { return Result.Ok(AddrForm.None); }
-        let p = self.arg(a, 0)?;
-        let k = self.arg(a, 1)?;
+        let p = self.opnd(a.lo);
+        let k = self.opnd(a.lo + 1);
         let op = self.op(i);
         if op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_SUB_DOT_WRAP {
             // a 64-bit integer address: the sum wraps as the addressing mode's does
@@ -474,7 +474,7 @@ impl cg.Cg {
             off = o;
         } else if op == tk.IR_T_ADDR_DOT_ENUM_FIELD {
             if a.n < 3 { return Result.Ok(AddrForm.None); }
-            let (o, _) = self.enum_field(inner, k, self.arg(a, 2)?)?;
+            let (o, _) = self.enum_field(inner, k, self.opnd(a.lo + 2))?;
             off = o;
         } else if op == tk.IR_T_ADDR_DOT_ELEM {
             let tag = if (inner as usize) < self.m.types.len() then self.m.types.tag_of(inner) else types.TK_NEVER;
@@ -510,7 +510,7 @@ impl cg.Cg {
             let ka = self.args(k);
             let mut has_me = false;
             for j in 0..ka.n {
-                let o = self.arg(ka, j)?;
+                let o = self.opnd(ka.lo + j);
                 if o.kind == model.O_VALUE && o.id == v {
                     has_me = true;
                     break;
@@ -556,8 +556,8 @@ impl cg.Cg {
         }
         let a = self.args(i);
         if a.n < 2 { return Result.Ok(false); }
-        let base = self.arg(a, 0)?;
-        let index = self.arg(a, 1)?;
+        let base = self.opnd(a.lo);
+        let index = self.opnd(a.lo + 1);
         // a slot base at a constant offset is a frame address already (`addr_plus`); at a
         // dynamic index it is `[rbp + index * scale + slot]`
         let slot_base = self.slot_off(base).is_some();
@@ -606,11 +606,11 @@ impl cg.Cg {
             if !has_me { continue; }
             let kop = self.op(k);
             let mut cls = abi.VCls.G.{ bytes: 8, signed: false };
-            if kop == tk.IR_T_KW_LOAD && ka.n == 1 && self.arg(ka, 0)?.id == av && self.arg(ka, 0)?.kind == model.O_VALUE {
+            if kop == tk.IR_T_KW_LOAD && ka.n == 1 && self.opnd(ka.lo).id == av && self.opnd(ka.lo).kind == model.O_VALUE {
                 let kt = self.ins_ty(k);
                 if kt == cg.NONE { return Result.Ok(false); }
                 cls = self.vcls(kt)?;
-            } else if kop == tk.IR_T_KW_STORE && ka.n == 2 && self.arg(ka, 0)?.kind == model.O_VALUE && self.arg(ka, 0)?.id == av && (self.arg(ka, 1)?.kind != model.O_VALUE || self.arg(ka, 1)?.id != av) {
+            } else if kop == tk.IR_T_KW_STORE && ka.n == 2 && self.opnd(ka.lo).kind == model.O_VALUE && self.opnd(ka.lo).id == av && (self.opnd(ka.lo + 1).kind != model.O_VALUE || self.opnd(ka.lo + 1).id != av) {
                 cls = self.vcls(self.pointee(self.vty(av)?)?)?;
             } else {
                 return Result.Ok(false);
@@ -651,10 +651,10 @@ impl cg.Cg {
         if self.op(k) != tk.IR_T_KW_SELECT || k == self.fused { return Result.Ok(false); }
         let ka = self.args(k);
         if ka.n != 3 { return Result.Ok(false); }
-        let c = self.arg(ka, 0)?;
+        let c = self.opnd(ka.lo);
         if c.kind != model.O_VALUE || c.id != v { return Result.Ok(false); }
-        let ta = self.int_const(self.arg(ka, 1)?);
-        let tb = self.int_const(self.arg(ka, 2)?);
+        let ta = self.int_const(self.opnd(ka.lo + 1));
+        let tb = self.int_const(self.opnd(ka.lo + 2));
         if (is_one(ta) && is_zero(tb)) || (is_zero(ta) && is_one(tb)) { return Result.Ok(false); }
         let rt = self.ins_ty(k);
         if rt == cg.NONE { return Result.Ok(false); }
@@ -664,8 +664,8 @@ impl cg.Cg {
         }
         let a = self.args(i);
         if a.n != 2 { return Result.Ok(false); }
-        let x = self.arg(a, 0)?;
-        let y = self.arg(a, 1)?;
+        let x = self.opnd(a.lo);
+        let y = self.opnd(a.lo + 1);
         if self.is_fn_operand(x) || self.is_fn_operand(y) || self.is_folded_load(x) || self.is_folded_load(y) { return Result.Ok(false); }
         if self.folded_and(x) != cg.NONE || self.folded_and(y) != cg.NONE { return Result.Ok(false); }
         let sk = match self.osk(x) {
@@ -714,8 +714,8 @@ impl cg.Cg {
         }
         let a = self.args(i);
         if a.n != 2 { return Result.Ok(false); }
-        let x = self.arg(a, 0)?;
-        let y = self.arg(a, 1)?;
+        let x = self.opnd(a.lo);
+        let y = self.opnd(a.lo + 1);
         if x.kind != model.O_VALUE && y.kind != model.O_VALUE { return Result.Ok(false); }
         let mut k = cg.NONE;
         for j in (i + 1)..ih {
@@ -753,7 +753,7 @@ impl cg.Cg {
         if k >= ih || k == self.fused { return Result.Ok(false); }
         let a = self.args(i);
         if a.n != 1 { return Result.Ok(false); }
-        let p = self.arg(a, 0)?;
+        let p = self.opnd(a.lo);
         if p.kind != model.O_VALUE { return Result.Ok(false); }
         let mut int64 = false;
         let mut flt = false;
@@ -775,8 +775,8 @@ impl cg.Cg {
         let kop = self.op(k);
         let ka = self.args(k);
         if ka.n != 2 { return Result.Ok(false); }
-        let x = self.arg(ka, 0)?;
-        let y = self.arg(ka, 1)?;
+        let x = self.opnd(ka.lo);
+        let y = self.opnd(ka.lo + 1);
         let vx = x.kind == model.O_VALUE && x.id == v;
         let vy = y.kind == model.O_VALUE && y.id == v;
         if vx == vy { return Result.Ok(false); }
@@ -858,8 +858,8 @@ impl cg.Cg {
         if op != tk.IR_T_KW_EQ && op != tk.IR_T_KW_NE { return Result.Ok(false); }
         let ka = self.args(k);
         if ka.n != 2 { return Result.Ok(false); }
-        let p = self.arg(ka, 0)?;
-        let q = self.arg(ka, 1)?;
+        let p = self.opnd(ka.lo);
+        let q = self.opnd(ka.lo + 1);
         let first = p.kind == model.O_VALUE && p.id == v;
         let other = if first then q else p;
         let mine = if first then p else q;
@@ -1158,7 +1158,7 @@ impl cg.Cg {
         match self.vreg_g(o.id) {
             Option.Some(g) => {
                 if self.takeable(o.id) { return true; }
-                match self.hint {
+                match cg.reg_of(self.hint) {
                     Option.Some(h) => {
                         match h {
                             cg.R.G(x) => { return x.num() == g.num() && !self.locked(h); }
@@ -1852,7 +1852,7 @@ impl cg.Cg {
         match self.vreg_x(o.id) {
             Option.Some(x) => {
                 if self.takeable(o.id) { return true; }
-                match self.hint {
+                match cg.reg_of(self.hint) {
                     Option.Some(h) => {
                         match h {
                             cg.R.X(y) => { return y.num() == x.num() && !self.locked(h); }

@@ -4,6 +4,8 @@
 // its params), and types too deep through fields reported once per new cause.
 import bkinds;
 import callgraph;
+import consteval;
+import decls;
 import diag;
 import diag_sigs;
 import dump;
@@ -15,10 +17,15 @@ import test_kit;
 import text;
 import typeck;
 import std.debug;
+import std.io;
 import std.mem;
 import std.vec;
 
 fn holds_layout_messages(src: &str) -> vec.Vec<u8> {
+    return test_kit.messages(&holds_layout_diags(src));
+}
+
+fn holds_layout_diags(src: &str) -> diag.Diags {
     let o = test_kit.single(src);
     let fl = files.FileList.empty();
     let mut sg = sigs.build(&fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
@@ -27,7 +34,7 @@ fn holds_layout_messages(src: &str) -> vec.Vec<u8> {
     holds.alias_and_layout(&mut d, &mut sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree, none.as_slice());
     diag_sigs.eval_diags_in(&mut d, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
     let _ = holds.holds_itself(&mut d, &mut sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree);
-    return test_kit.messages(&d);
+    return d;
 }
 
 // The messages of E0423 for src, one per line.
@@ -239,4 +246,63 @@ test fn inst_depths_ignores_struct_literal_field_decls() {
     let cg = callgraph.build_all(&mut sg, &o.ds, &fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &mut c, &mut bk, sizes.as_slice(), aligns.as_slice(), true);
     let deep = holds.inst_depths(&mut sg, &o.ds, &o.md, &o.tree, &c, &cg);
     debug.assert(deep == holds.INST_NONE, "field DeclIds tagged in fx.bw are never misread as parameter-bearing TypeIds");
+}
+
+fn same_layout_messages(src: &str, want: &str) {
+    let d = holds_layout_diags(src);
+    let mut m = vec.Vec::<u8>.new();
+    for i in 0..d.len() {
+        text.push_u32(&mut m, d.start.as_slice()[i]);
+        m.push(32);
+        d.message(i, &mut m);
+        m.push(10);
+    }
+    if !m.as_slice().eq(mem.str_bytes(want)) { let _ = io.write_all(2, m.as_slice()); }
+    debug.assert(m.as_slice().eq(mem.str_bytes(want)), "offsets and messages, in this order");
+}
+
+test fn a_const_expr_is_walked_up_to_its_first_typing_error() {
+    same_layout_messages("static M: usize = 1;\nfn f() -> usize {\n    return 1;\n}\nconst A: usize = size_of::<TA>() + nope + size_of::<TB>();\ntype TA = [u8; A];\ntype TB = (u8, [u8; B]);\nconst B: usize = M + size_of::<TB>();\nstatic C: usize = f + size_of::<TC>();\ntype TC = [u8; size_of::<TC>()];\nstatic D: (usize, usize) = (size_of::<TD>(), true + size_of::<TE>());\ntype TD = [u8; size_of::<TD>() + 1];\ntype TE = [u8; size_of::<TE>() + 2];\nconst E: usize = { let n: usize = size_of::<TF>(); let m: u8 = n; size_of::<TG>() };\ntype TF = [u8; size_of::<TF>() + 3];\ntype TG = [u8; size_of::<TG>() + 4];\nfn main() -> i32 {\n    return 0;\n}\n", "61 const `A` depends on itself\n502 type alias `main.TF` names itself: no finite type expands it\n380 type alias `main.TE` names itself: no finite type expands it\n539 type alias `main.TG` names itself: no finite type expands it\n343 type alias `main.TD` names itself: no finite type expands it\n240 type alias `main.TC` names itself: no finite type expands it\n214 const-expr contains a non-const item\n175 const-expr contains a non-const item\n");
+}
+
+test fn consts_that_need_each_other() {
+    same_layout_messages("const A: usize = B + 1;\nconst B: usize = C * 2;\nconst C: usize = size_of::<T>();\ntype T = [u8; A];\nconst X: usize = Y + size_of::<V>();\nconst Y: usize = 4;\nstruct V { a: [u8; Y], b: [u32; Z] }\nconst Z: usize = Y - 1;\ntype W = [u8; X];\nstatic S: W = [0u8; X];\nstruct P { a: [u8; Q], p: *const P }\nconst Q: usize = size_of::<*const P>();\nstruct R { a: [u8; RN] }\nconst RN: usize = size_of::<R>();\nfn main() -> i32 {\n    return 0;\n}\n", "6 const `A` depends on itself\n379 `R` has no layout for `size_of` / `align_of` / `needs_drop`\n");
+}
+
+test fn const_generic_arguments_of_a_value() {
+    same_layout_messages("struct G<const N: usize> { a: [u8; N] }\nconst A: usize = size_of::<G<{ B + 1 }>>();\nconst B: usize = size_of::<G<3>>();\nstatic S: G<{ A }> = G::<{ A }>.{ a: [0u8; A] };\ntype R = G<{ size_of::<R>() }>;\nconst C: usize = size_of::<G<{ nope }>>() + size_of::<TC>();\ntype TC = [u8; size_of::<TC>()];\nconst D: usize = size_of::<G<{ 1 / 0 }>>() + size_of::<TD>();\ntype TD = [u8; size_of::<TD>()];\nstruct H<T, const N: usize> { t: T, a: [T; N] }\nconst E: usize = size_of::<H<H<u8, 2>, { size_of::<H<u16, 3>>() }>>();\nfn main() -> i32 {\n    return 0;\n}\n", "174 type alias `main.R` names itself: no finite type expands it\n362 type alias `main.TD` names itself: no finite type expands it\n267 type alias `main.TC` names itself: no finite type expands it\n326 literal `1 / 0` is out of range for `usize`\n");
+}
+
+test fn alias_cycles_through_values() {
+    same_layout_messages("type A = [u8; KA];\nconst KA: usize = size_of::<B>();\ntype B = (u8, A);\ntype C = *const D;\ntype D = [C; KD];\nconst KD: usize = align_of::<C>();\ntype E = fn(F) -> [u8; KE];\nconst KE: usize = size_of::<E>();\ntype F = [E; 2];\nstruct H { h: [u8; KH] }\nconst KH: usize = size_of::<I>();\ntype I = (H, u8);\nfn main() -> i32 {\n    return 0;\n}\n", "5 type alias `main.A` names itself: no finite type expands it\n265 `(H, u8)` has no layout for `size_of` / `align_of` / `needs_drop`\n148 type alias `main.E` names itself: no finite type expands it\n76 type alias `main.C` names itself: no finite type expands it\n");
+}
+
+test fn layout_errors_before_and_after_a_typing_error() {
+    same_layout_messages("struct Big { a: [u8; 9223372036854775807], b: [u8; 9223372036854775807], c: [u8; 9] }\nstruct Huge { a: [u64; 9223372036854775807] }\nconst A: usize = size_of::<Big>();\nconst B: usize = nope + size_of::<Big>();\nconst C: usize = size_of::<Big>() + nope;\nconst D: usize = align_of::<Huge>() + size_of::<Huge>();\nstatic E: usize = if size_of::<Huge>() == 1 then 2 else 3;\nstatic F: bool = needs_drop::<Big>();\nstruct U { a: [u8; size_of::<Big>()] }\ntype T = [u8; align_of::<Huge>()];\nfn main() -> i32 {\n    return 0;\n}\n", "149 `Big` has no layout for `size_of` / `align_of` / `needs_drop`\n329 `Huge` has no layout for `size_of` / `align_of` / `needs_drop`\n226 `Big` has no layout for `size_of` / `align_of` / `needs_drop`\n458 `Huge` has no layout for `size_of` / `align_of` / `needs_drop`\n268 `Huge` has no layout for `size_of` / `align_of` / `needs_drop`\n424 `Big` has no layout for `size_of` / `align_of` / `needs_drop`\n384 const-expr contains a call\n");
+}
+
+test fn a_const_with_a_value_types_to_its_end_and_makes_no_type() {
+    let src = "enum Op { Add, Sub(u32), Pair(u8, [u16; 2]) }\nimpl Copy for Op {}\nstruct P { a: u8, b: (u32, bool), c: [u16; 3] }\nstruct G<T, const N: usize> { t: T, n: [u8; N] }\nstruct Q { p: *const Q, f: fn(u8) -> u16 }\nconst A: u8 = 250;\nconst B: u32 = (A as u32 + 6) * 3 - 1;\nconst C: usize = size_of::<P>() + align_of::<G<u64, 5>>();\nconst D: bool = B > 700 && !(A == 1);\nconst E: Op = Op.Sub(B << 2);\nconst F: Op = Op.Pair(A, [1, 2]);\nconst H: P = P.{ a: A, b: (B, D), c: [1u16, 2u16, A as u16] };\nconst I: G<u8, 3> = G::<u8, 3>.{ t: 1, n: [1u8, 2u8, 3u8] };\nconst J: &str = \"text\";\nconst K: (u8, i64) = (A -% 1, -5i64);\nconst L: u32 = if D then B else 1u32 / 1u32;\nconst M: usize = [1u8, 2u8, 3u8][1] as usize + H.c[2] as usize + H.b.0 as usize;\nconst N: f64 = 1.5 * 2.0 + 0.25;\nconst O: char = 'x';\nconst R: u16 = A as% u16 ^ 0xffu16 & ~1u16;\nstatic S: [(u8, usize); 2] = [(A, C), (1, 2)];\nstatic T: u64 = 1u64 << 40 | 7;\nstatic V: i32 = -(3 % 2);\nfn main() -> i32 {\n    return 0;\n}\n";
+    let o = test_kit.single(src);
+    let fl = files.FileList.empty();
+    let mut sg = sigs.build(&fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let made = sg.cx.tab.len();
+    let mut seen: u32 = 0;
+    for dc in 0..o.ds.decls() {
+        let k = o.ds.kind.as_slice()[dc];
+        if (k != decls.DK_CONST && k != decls.DK_STATIC) || o.ds.node.as_slice()[dc] == holds.INST_NONE { continue; }
+        let it = o.ds.item.as_slice()[dc];
+        let top = o.tree.item_node.as_slice()[it as usize] + o.ds.node.as_slice()[dc];
+        for g in top - o.tree.size.as_slice()[top as usize]..top {
+            if sg.cx.parent.as_slice()[g as usize] != top || !consteval.is_expr_kind(o.tree.kind.as_slice()[g as usize]) { continue; }
+            debug.assert(sg.cx.consts.state.as_slice()[dc] == consteval.CV_OK, "every one of them has a value");
+            let sc = sigs.scope_of(&sg.cx, &o.ds, dc as% u32, holds.INST_NONE);
+            let want = sg.cx.ty.as_slice()[dc];
+            let (st, _) = consteval.type_stop(&mut sg.cx, &o.tree, &o.toks, &o.nm, &o.set, &o.cut, &o.ds, it, g as usize, want, sc);
+            debug.assert(st == consteval.CV_OK, "its typing alone ends without an error");
+            debug.assert(sg.cx.tab.len() == made, "the evaluation made every type the typing needs");
+            seen = seen + 1;
+        }
+    }
+    debug.assert(seen == 18, "each const and static has one initializer");
 }

@@ -616,6 +616,7 @@ impl lw.Lower {
         }
         let arg = self.base + x.tree.kids.row(args_node as usize)[0] as usize;
         self.lt_sync_ev(x);
+        if !self.going() { return (false, lw.NO); }
         let sc = if self.decl != NONE then sigs.scope_of(&self.s_core.ev, x.ds, self.decl, self.raw_self_ty) else consteval.no_scope();
         let lay0 = self.s_core.ev.lay.len();
         let vk0 = self.s_core.ev.consts.v_kind.len();

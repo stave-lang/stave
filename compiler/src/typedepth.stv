@@ -112,11 +112,8 @@ pub fn root_span(ds: &decls.Decls, md: &modules.Modules, lx: &lex.Lexer, set: &s
 // (`B_ERROR_UNK`) is refused.
 pub fn closure_envs(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast) {
     let mut any = false;
-    for r in 0..tc.loc.len() {
-        if env_tall(&sg.cx.tab, tc.loc.as_slice()[r]) {
-            any = true;
-            break;
-        }
+    for x in 0..sg.cx.tab.len() {
+        if env_tall(&sg.cx.tab, x as% u32) { any = true; }
     }
     if !any { return; }
     let cp = captures.build(sg, ds, set, t, cut, tree, &*tc);

@@ -21,6 +21,7 @@
 // Uses count every value operand of every block of the body: instruction operands, the operand a
 // terminator tests or returns, and target arguments.
 import blocks;
+import facts;
 import ir.generated.ir_text_terminals;
 import ir.model;
 import prims.col;
@@ -35,39 +36,24 @@ fn is_value(m: &model.Module, k: usize, v: u32) -> bool {
     return blocks.value_of(m, k) == v;
 }
 
-// Per value of fn bd: how many operands read it (saturating).
-fn use_counts(m: &model.Module, bd: &blocks.Body) -> vec.Vec<u32> {
-    let nv = bd.nv;
-    let mut uses = col.filled(nv, 0u32);
-    let mut seen = vec.Vec::<u32>.new();
-    for b in 0..bd.nb {
-        seen.clear();
-        blocks.block_uses(m, bd, b, &mut seen);
-        for j in 0..seen.len() {
-            let v = seen.as_slice()[j] as usize;
-            if v < nv {
-                let n = uses.as_slice()[v] +| 1;
-                uses.as_mut_slice()[v] = n;
-            }
-        }
-    }
-    return uses;
+fn facts_of(m: &model.Module, f: usize) -> facts.Facts {
+    let g = blocks.edges(m, f);
+    return facts.of(m, f, g.reach.as_slice());
 }
 
 // Per value of fn f: where a qualifying `make` / `enum.make` may write its parts: the pointer
 // value of the next `store`, `MAKE_RET` for its block's `ret`, else NONE.
-pub fn in_place_makes(m: &model.Module, f: usize) -> vec.Vec<u32> {
+pub fn in_place_makes(m: &model.Module, f: usize, uses: &[u8]) -> vec.Vec<u32> {
     let bd = blocks.body(m, f);
     let nv = bd.nv;
     let mut out = col.filled(nv, NONE);
-    let uses = use_counts(m, &bd);
     for b in 0..bd.nb {
         let (il, ih) = bd.insts(m, b);
         for k in il..ih {
             let op = m.ins_op.as_slice()[k];
             if op != ir_text_terminals.IR_T_KW_MAKE && op != ir_text_terminals.IR_T_ENUM_DOT_MAKE { continue; }
             let v = m.ins_res.as_slice()[k];
-            if v == NONE || v as usize >= nv || uses.as_slice()[v as usize] != 1 { continue; }
+            if v == NONE || v as usize >= nv || uses[v as usize] != 1 { continue; }
             let top = m.blk_topnd.as_slice()[bd.blo + b];
             if m.blk_tkind.as_slice()[bd.blo + b] == model.TM_RET && top != NONE && is_value(m, top as usize, v) {
                 out.as_mut_slice()[v as usize] = MAKE_RET;
@@ -86,10 +72,13 @@ pub fn in_place_makes(m: &model.Module, f: usize) -> vec.Vec<u32> {
 
 // Per value of fn f: the slot value a qualifying load reads, else NONE.
 pub fn in_place_loads(m: &model.Module, f: usize) -> vec.Vec<u32> {
+    return in_place_loads_in(m, f, facts_of(m, f).reads.as_slice());
+}
+
+pub fn in_place_loads_in(m: &model.Module, f: usize, uses: &[u8]) -> vec.Vec<u32> {
     let bd = blocks.body(m, f);
     let nv = bd.nv;
     let mut out = col.filled(nv, NONE);
-    let uses = use_counts(m, &bd);
     let mut slot = col.filled(nv, false);
     for b in 0..bd.nb {
         let (il, ih) = bd.insts(m, b);
@@ -108,7 +97,7 @@ pub fn in_place_loads(m: &model.Module, f: usize) -> vec.Vec<u32> {
             if v == NONE || v as usize >= nv { continue; }
             if m.ins_opnd_n.as_slice()[k] == 0 { continue; }
             let s = blocks.value_of(m, m.ins_opnd_lo.as_slice()[k] as usize);
-            if s == NONE || s as usize >= nv || !slot.as_slice()[s as usize] || uses.as_slice()[v as usize] != 1 { continue; }
+            if s == NONE || s as usize >= nv || !slot.as_slice()[s as usize] || uses[v as usize] != 1 { continue; }
             let mut copied = false;
             if k + 1 < ih {
                 let n = k + 1;
