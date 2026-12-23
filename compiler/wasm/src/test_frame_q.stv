@@ -2,41 +2,11 @@ import abi;
 import isel;
 import leb;
 import module;
-import ir.bytes;
+import test_wasm;
 import ir.read;
 import std.debug;
 import std.mem;
 import std.vec;
-
-fn build_ir(lines: &[&str]) -> vec.Vec<u8> {
-    let mut b = vec.Vec::<u8>.new();
-    bytes.push_str(&mut b, "stave.ir 4 \"x86_64-linux-v2\" release checked\n");
-    for k in 0..lines.len() {
-        bytes.push_str(&mut b, lines[k]);
-        b.push(10);
-    }
-    return b;
-}
-
-fn read_u(buf: &[u8], pos: &mut usize) -> u64 {
-    let mut out: u64 = 0;
-    let mut sh: u64 = 0;
-    loop {
-        let byte = buf[*pos];
-        *pos = *pos + 1;
-        out = out | (((byte & 0x7f) as u64) << sh);
-        if (byte & 0x80) == 0 { return out; }
-        sh = sh + 7;
-    }
-}
-
-fn contains_seq(hay: &[u8], pat: &[u8]) -> bool {
-    if pat.len() > hay.len() { return false; }
-    for i in 0..hay.len() - pat.len() + 1 {
-        if hay[i..i + pat.len()].eq(pat) { return true; }
-    }
-    return false;
-}
 
 struct BodyOps {
     global_get0: usize,
@@ -50,9 +20,9 @@ impl Copy for BodyOps {}
 
 fn scan_body(body: &[u8]) -> BodyOps {
     let mut p: usize = 0;
-    let n_decls = read_u(body, &mut p) as usize;
+    let n_decls = test_wasm.read_uleb(body, &mut p) as usize;
     for _ in 0..n_decls {
-        let _ = read_u(body, &mut p);
+        let _ = test_wasm.read_uleb(body, &mut p);
         p = p + 1;
     }
     let mut ops = BodyOps.{ global_get0: 0, global_set0: 0, i32_ge_u: 0, i64_ge_u: 0, unreach: 0 };
@@ -66,49 +36,50 @@ fn scan_body(body: &[u8]) -> BodyOps {
         } else if op == isel.OP_I64_GE_U {
             ops.i64_ge_u = ops.i64_ge_u + 1;
         } else if op == isel.OP_GLOBAL_GET {
-            if read_u(body, &mut p) == 0 { ops.global_get0 = ops.global_get0 + 1; }
+            if test_wasm.read_uleb(body, &mut p) == 0 { ops.global_get0 = ops.global_get0 + 1; }
         } else if op == isel.OP_GLOBAL_SET {
-            if read_u(body, &mut p) == 0 { ops.global_set0 = ops.global_set0 + 1; }
+            if test_wasm.read_uleb(body, &mut p) == 0 { ops.global_set0 = ops.global_set0 + 1; }
         } else if op == isel.OP_BLOCK || op == isel.OP_LOOP || op == isel.OP_IF {
             let bt = body[p];
-            p = p + 1;
-            if (bt & 0x80) != 0 && bt != abi.VT_VOID && bt < 0x70 {
-                let _ = read_u(body, &mut p);
+            if (bt & 0x80) != 0 {
+                let _ = test_wasm.read_uleb(body, &mut p);
+            } else {
+                p = p + 1;
             }
         } else if op == isel.OP_BR || op == isel.OP_BR_IF || op == isel.OP_CALL || op == isel.OP_LOCAL_GET || op == isel.OP_LOCAL_SET || op == isel.OP_LOCAL_TEE || op == isel.OP_MEM_SIZE || op == isel.OP_MEM_GROW {
-            let _ = read_u(body, &mut p);
+            let _ = test_wasm.read_uleb(body, &mut p);
         } else if op == isel.OP_BR_TABLE {
-            let n = read_u(body, &mut p) as usize;
+            let n = test_wasm.read_uleb(body, &mut p) as usize;
             for _ in 0..n + 1 {
-                let _ = read_u(body, &mut p);
+                let _ = test_wasm.read_uleb(body, &mut p);
             }
         } else if op == isel.OP_CALL_INDIRECT {
-            let _ = read_u(body, &mut p);
-            let _ = read_u(body, &mut p);
+            let _ = test_wasm.read_uleb(body, &mut p);
+            let _ = test_wasm.read_uleb(body, &mut p);
         } else if op >= isel.OP_I32_LOAD && op <= isel.OP_I32_STORE16 {
-            let _ = read_u(body, &mut p);
-            let _ = read_u(body, &mut p);
+            let _ = test_wasm.read_uleb(body, &mut p);
+            let _ = test_wasm.read_uleb(body, &mut p);
         } else if op == isel.OP_I32_CONST || op == isel.OP_I64_CONST {
-            let _ = read_u(body, &mut p);
+            let _ = test_wasm.read_uleb(body, &mut p);
         } else if op == isel.OP_F32_CONST {
             p = p + 4;
         } else if op == isel.OP_F64_CONST {
             p = p + 8;
         } else if op == isel.OP_PREFIX_FC {
-            let sub = read_u(body, &mut p);
+            let sub = test_wasm.read_uleb(body, &mut p);
             if sub == isel.FC_MEMORY_COPY as u64 {
                 p = p + 2;
             } else if sub == isel.FC_MEMORY_FILL as u64 {
                 p = p + 1;
             }
         } else if op == isel.OP_PREFIX_FD {
-            let sub = read_u(body, &mut p) as% u32;
+            let sub = test_wasm.read_uleb(body, &mut p) as% u32;
             if sub <= 0x0b || sub == 0x5c || sub == 0x5d {
-                let _ = read_u(body, &mut p);
-                let _ = read_u(body, &mut p);
+                let _ = test_wasm.read_uleb(body, &mut p);
+                let _ = test_wasm.read_uleb(body, &mut p);
             } else if sub >= 0x54 && sub <= 0x5b {
-                let _ = read_u(body, &mut p);
-                let _ = read_u(body, &mut p);
+                let _ = test_wasm.read_uleb(body, &mut p);
+                let _ = test_wasm.read_uleb(body, &mut p);
                 p = p + 1;
             } else if sub == 0x0c || sub == 0x0d {
                 p = p + 16;
@@ -122,7 +93,7 @@ fn scan_body(body: &[u8]) -> BodyOps {
 }
 
 fn emit_wasm(lines: &[&str], target: u32) -> vec.Vec<u8> {
-    let src = build_ir(lines);
+    let src = test_wasm.ir_bytes(lines);
     let mut ld = read.read(src.as_slice());
     debug.assert(ld.ok(), "frame_q test IR parses");
     ld.m.target = target;
@@ -146,28 +117,28 @@ fn extract_body_named(wasm: &[u8], target: &str) -> vec.Vec<u8> {
     while p < wasm.len() {
         let sid = wasm[p];
         p = p + 1;
-        let slen = read_u(wasm, &mut p) as usize;
+        let slen = test_wasm.read_uleb(wasm, &mut p) as usize;
         let end = p + slen;
         if sid == leb.SEC_IMPORT {
             let mut ip = p;
-            n_imports = read_u(wasm, &mut ip) as usize;
+            n_imports = test_wasm.read_uleb(wasm, &mut ip) as usize;
         } else if sid == leb.SEC_CODE {
             code_start = p;
         } else if sid == leb.SEC_CUSTOM {
             let mut np = p;
-            let nm_len = read_u(wasm, &mut np) as usize;
+            let nm_len = test_wasm.read_uleb(wasm, &mut np) as usize;
             if wasm[np..np + nm_len].eq(mem.str_bytes("name")) {
                 np = np + nm_len;
                 while np < end {
                     let sub_id = wasm[np];
                     np = np + 1;
-                    let sub_len = read_u(wasm, &mut np) as usize;
+                    let sub_len = test_wasm.read_uleb(wasm, &mut np) as usize;
                     let sub_end = np + sub_len;
                     if sub_id == 1 {
-                        let cnt = read_u(wasm, &mut np) as usize;
+                        let cnt = test_wasm.read_uleb(wasm, &mut np) as usize;
                         for _ in 0..cnt {
-                            let fi = read_u(wasm, &mut np) as usize;
-                            let flen = read_u(wasm, &mut np) as usize;
+                            let fi = test_wasm.read_uleb(wasm, &mut np) as usize;
+                            let flen = test_wasm.read_uleb(wasm, &mut np) as usize;
                             if wasm[np..np + flen].eq(want) {
                                 func_idx = fi;
                                 found_fn = true;
@@ -185,10 +156,10 @@ fn extract_body_named(wasm: &[u8], target: &str) -> vec.Vec<u8> {
     debug.assert(code_start > 0 && func_idx >= n_imports, "named function is defined");
     let body_i = func_idx - n_imports;
     let mut cp = code_start;
-    let count = read_u(wasm, &mut cp) as usize;
+    let count = test_wasm.read_uleb(wasm, &mut cp) as usize;
     debug.assert(body_i < count, "body index in range");
     for idx in 0..count {
-        let bsz = read_u(wasm, &mut cp) as usize;
+        let bsz = test_wasm.read_uleb(wasm, &mut cp) as usize;
         let bend = cp + bsz;
         if idx == body_i {
             let mut out = vec.Vec::<u8>.new();
@@ -252,6 +223,18 @@ test fn unused_frame_skips_sp_and_overflow_guard() {
         "  %4 = add t1 %3 1",
         "  ret %4",
         "}",
+        "fn @5 app.unused_mem_param_with_live_slot(t8, t0) -> t0 {",
+        "b0(%0: t8, %1: t0):",
+        "  %2 = slot t7",
+        "  %3 = addr.elem t9 %2 0",
+        "  store () %3 %1",
+        "  %4 = load t0 %3",
+        "  ret %4",
+        "}",
+        "fn @6 app.used_mem_param(t8) -> t8 {",
+        "b0(%0: t8):",
+        "  ret %0",
+        "}",
     ];
     let wasm8 = emit_wasm(&lines, 8);
     let b_extract = scan_body(extract_body_named(wasm8.as_slice(), "app.extract_native").as_slice());
@@ -262,13 +245,30 @@ test fn unused_frame_skips_sp_and_overflow_guard() {
     debug.assert(b_mem.global_get0 == 0 && b_mem.global_set0 == 0, "unused_mem_param does not touch sp");
     let b_rec = scan_body(extract_body_named(wasm8.as_slice(), "app.scalar_rec").as_slice());
     debug.assert(b_rec.global_get0 == 0 && b_rec.global_set0 == 0, "scalar_rec does not touch sp");
+    let b_mem_live = extract_body_named(wasm8.as_slice(), "app.unused_mem_param_with_live_slot");
+    let mem_live_ops = scan_body(b_mem_live.as_slice());
+    debug.assert(mem_live_ops.global_get0 > 0 && mem_live_ops.global_set0 == 2, "unused_mem_param_with_live_slot moves and restores sp");
+    debug.assert(!test_wasm.has_bytes(b_mem_live.as_slice(), &[isel.OP_I64_EXTEND_I32_U]), "unused RK_MEM param skips fp64 init");
+    let b_mem_used = extract_body_named(wasm8.as_slice(), "app.used_mem_param");
+    let mem_used_ops = scan_body(b_mem_used.as_slice());
+    debug.assert(mem_used_ops.global_get0 > 0 && mem_used_ops.global_set0 == 2, "used_mem_param moves and restores sp");
+    debug.assert(test_wasm.has_bytes(b_mem_used.as_slice(), &[isel.OP_I64_EXTEND_I32_U]), "used RK_MEM param keeps fp64 init");
     let b_live = extract_body_named(wasm8.as_slice(), "app.live_slot");
     let live_ops = scan_body(b_live.as_slice());
     debug.assert(live_ops.global_get0 > 0 && live_ops.global_set0 == 2, "live_slot moves and restores sp");
-    debug.assert(contains_seq(b_live.as_slice(), &[isel.OP_I32_LT_U, isel.OP_I32_OR, isel.OP_IF, abi.VT_VOID, isel.OP_UNREACHABLE, isel.OP_END]), "live_slot keeps underflow guard");
+    debug.assert(test_wasm.has_bytes(b_live.as_slice(), &[isel.OP_I32_LT_U, isel.OP_I32_OR, isel.OP_IF, abi.VT_VOID, isel.OP_UNREACHABLE, isel.OP_END]), "live_slot keeps underflow guard");
     let wasm7 = emit_wasm(&lines, 7);
     let b_extract7 = scan_body(extract_body_named(wasm7.as_slice(), "app.extract_native").as_slice());
     debug.assert(b_extract7.global_get0 > 0 && b_extract7.global_set0 == 2, "scalar vec_scratch extract moves and restores sp");
+}
+
+test fn scan_body_skips_multibyte_blocktype() {
+    let ops_u = scan_body(&[0, isel.OP_BLOCK, 0x80, 0x00, isel.OP_END]);
+    debug.assert(ops_u.unreach == 0, "multi-byte blocktype skips continuation byte");
+    let ops_g = scan_body(&[0, isel.OP_IF, 0x80, isel.OP_GLOBAL_GET, 0x00, isel.OP_END]);
+    debug.assert(ops_g.global_get0 == 0 && ops_g.unreach == 1, "multi-byte if blocktype does not decode continuation as global.get");
+    let ops_l = scan_body(&[0, isel.OP_LOOP, 0x80, 0x80, 0x01, isel.OP_END]);
+    debug.assert(ops_l.unreach == 0, "three-byte loop blocktype skips all continuation bytes");
 }
 
 test fn masked_scalar_shifts_elide_range_check() {
@@ -278,6 +278,7 @@ test fn masked_scalar_shifts_elide_range_check() {
         "type t2 int u 64",
         "type t3 int s 64",
         "type t4 int s 8",
+        "type t5 int u 16",
         "fn @0 app.shr_u64_63(t2, t2) -> t2 symbol \"shr_u64_63\" {",
         "b0(%0: t2, %1: t2):",
         "  %2 = and t2 %1 63",
@@ -334,6 +335,40 @@ test fn masked_scalar_shifts_elide_range_check() {
         "  %3 = shr t4 %0 %2",
         "  ret %3",
         "}",
+        "fn @9 app.shr_i8_neg_mask_keeps_check(t4, t4) -> t4 symbol \"shr_i8_neg_mask_keeps_check\" {",
+        "b0(%0: t4, %1: t4):",
+        "  %2 = and t4 %1 -1",
+        "  %3 = shr t4 %0 %2",
+        "  ret %3",
+        "}",
+        "fn @10 app.shr_i64_neg_mask_keeps_check(t3, t3) -> t3 symbol \"shr_i64_neg_mask_keeps_check\" {",
+        "b0(%0: t3, %1: t3):",
+        "  %2 = and t3 %1 -1",
+        "  %3 = shr t3 %0 %2",
+        "  ret %3",
+        "}",
+        "fn @11 app.shr_u64_i8_127_keeps_check(t2, t4) -> t2 symbol \"shr_u64_i8_127_keeps_check\" {",
+        "b0(%0: t2, %1: t4):",
+        "  %2 = and t4 %1 127",
+        "  %3 = cast t2 %2",
+        "  %4 = shr t2 %0 %3",
+        "  ret %4",
+        "}",
+        "fn @12 app.shr_u64_long_cast_chain_keeps_check(t2, t0) -> t2 symbol \"shr_u64_long_cast_chain_keeps_check\" {",
+        "b0(%0: t2, %1: t0):",
+        "  %2 = and t0 %1 7",
+        "  %3 = cast t5 %2",
+        "  %4 = cast t1 %3",
+        "  %5 = cast t2 %4",
+        "  %6 = cast.wrap t1 %5",
+        "  %7 = cast.wrap t5 %6",
+        "  %8 = cast.wrap t0 %7",
+        "  %9 = cast t5 %8",
+        "  %10 = cast t1 %9",
+        "  %11 = cast t2 %10",
+        "  %12 = shr t2 %0 %11",
+        "  ret %12",
+        "}",
     ];
     let wasm = emit_wasm(&lines, 7);
     let elided = [
@@ -356,6 +391,14 @@ test fn masked_scalar_shifts_elide_range_check() {
     debug.assert(ops_u32_32.i32_ge_u == 1 && ops_u32_32.unreach == 1, "mask 32 keeps i32.ge_u trap");
     let ops_u8_cast = scan_body(extract_body_named(wasm.as_slice(), "app.shr_u64_u8_unmasked_keeps_check").as_slice());
     debug.assert(ops_u8_cast.i64_ge_u == 1 && ops_u8_cast.unreach == 1, "unmasked u8 cast keeps i64.ge_u trap");
+    let ops_i8_neg = scan_body(extract_body_named(wasm.as_slice(), "app.shr_i8_neg_mask_keeps_check").as_slice());
+    debug.assert(ops_i8_neg.i32_ge_u == 1 && ops_i8_neg.unreach == 1, "negative i8 mask keeps i32.ge_u trap");
+    let ops_i64_neg = scan_body(extract_body_named(wasm.as_slice(), "app.shr_i64_neg_mask_keeps_check").as_slice());
+    debug.assert(ops_i64_neg.i64_ge_u == 1 && ops_i64_neg.unreach == 1, "negative i64 mask keeps i64.ge_u trap");
+    let ops_i8_127 = scan_body(extract_body_named(wasm.as_slice(), "app.shr_u64_i8_127_keeps_check").as_slice());
+    debug.assert(ops_i8_127.i64_ge_u == 1 && ops_i8_127.unreach == 1, "i8 mask 127 widened to u64 keeps i64.ge_u trap");
+    let ops_long_cast = scan_body(extract_body_named(wasm.as_slice(), "app.shr_u64_long_cast_chain_keeps_check").as_slice());
+    debug.assert(ops_long_cast.i64_ge_u == 1 && ops_long_cast.unreach == 1, "long cast chain keeps i64.ge_u trap");
 }
 
 test fn live_frame_with_multiple_returns_and_trap_spill() {
@@ -411,5 +454,5 @@ test fn live_frame_with_multiple_returns_and_trap_spill() {
     let b_trap = extract_body_named(wasm.as_slice(), "app.trap_path_spill");
     let trap_ops = scan_body(b_trap.as_slice());
     debug.assert(trap_ops.global_get0 > 0 && trap_ops.global_set0 == 2, "trap_path_spill emits prologue and restores sp on return path");
-    debug.assert(contains_seq(b_trap.as_slice(), &[isel.OP_I32_LT_U, isel.OP_I32_OR, isel.OP_IF, abi.VT_VOID, isel.OP_UNREACHABLE, isel.OP_END]), "trap_path_spill keeps underflow guard");
+    debug.assert(test_wasm.has_bytes(b_trap.as_slice(), &[isel.OP_I32_LT_U, isel.OP_I32_OR, isel.OP_IF, abi.VT_VOID, isel.OP_UNREACHABLE, isel.OP_END]), "trap_path_spill keeps underflow guard");
 }
