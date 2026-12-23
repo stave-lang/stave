@@ -1,0 +1,575 @@
+import abi;
+import isel;
+import leb;
+import module;
+import simd;
+import be.blocks;
+import be.layout;
+import ir.bytes;
+import ir.model;
+import ir.read;
+import ir.wremove;
+import std.debug;
+import std.io;
+import std.vec;
+
+fn q_read_uleb(buf: &[u8], pos: &mut usize) -> u64 {
+    let mut res: u64 = 0;
+    let mut shift: u64 = 0;
+    loop {
+        let b = buf[*pos];
+        *pos = *pos + 1;
+        res = res | (((b & 0x7f) as u64) << shift);
+        if (b & 0x80) == 0 { return res; }
+        shift = shift + 7;
+    }
+}
+
+fn q_skip_leb(buf: &[u8], pos: &mut usize) {
+    loop {
+        let b = buf[*pos];
+        *pos = *pos + 1;
+        if (b & 0x80) == 0 { return; }
+    }
+}
+
+fn q_code_section(wasm: &[u8]) -> (usize, usize) {
+    let mut pos: usize = 8;
+    while pos < wasm.len() {
+        let id = wasm[pos];
+        pos = pos + 1;
+        let sz = q_read_uleb(wasm, &mut pos) as usize;
+        if id == leb.SEC_CODE { return (pos, pos + sz); }
+        pos = pos + sz;
+    }
+    debug.assert(false, "code section present");
+    return (0, 0);
+}
+
+fn q_has_bytes(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.len() > hay.len() { return false; }
+    for i in 0..hay.len() - needle.len() + 1 {
+        if hay[i..i + needle.len()].eq(needle) { return true; }
+    }
+    return false;
+}
+
+fn q_count_u32(xs: &[u32], val: u32) -> u32 {
+    let mut n: u32 = 0;
+    for i in 0..xs.len() {
+        if xs[i] == val { n = n + 1; }
+    }
+    return n;
+}
+
+struct BodyScan {
+    fds: vec.Vec<u32>,
+    ops: vec.Vec<u8>,
+    n_call: u32,
+    n_unreach: u32,
+}
+
+fn q_scan_body(wasm: &[u8], body_idx: usize) -> BodyScan {
+    let (cs, ce) = q_code_section(wasm);
+    let mut cp = cs;
+    let n_bodies = q_read_uleb(wasm, &mut cp) as usize;
+    debug.assert(body_idx < n_bodies, "body index within code section");
+    let mut bend = cp;
+    for fi in 0..n_bodies {
+        let bsz = q_read_uleb(wasm, &mut cp) as usize;
+        bend = cp + bsz;
+        if fi == body_idx { break; }
+        cp = bend;
+    }
+    let n_decls = q_read_uleb(wasm, &mut cp) as usize;
+    for _ in 0..n_decls {
+        q_skip_leb(wasm, &mut cp);
+        cp = cp + 1;
+    }
+    let mut fds = vec.Vec::<u32>.new();
+    let mut ops = vec.Vec::<u8>.new();
+    let mut n_call: u32 = 0;
+    let mut n_unreach: u32 = 0;
+    while cp < bend {
+        let op = wasm[cp];
+        cp = cp + 1;
+        ops.push(op);
+        if op == isel.OP_CALL {
+            n_call = n_call + 1;
+            q_skip_leb(wasm, &mut cp);
+        } else if op == isel.OP_UNREACHABLE {
+            n_unreach = n_unreach + 1;
+        } else if op == isel.OP_BLOCK || op == isel.OP_LOOP || op == isel.OP_IF {
+            let bt = wasm[cp];
+            cp = cp + 1;
+            if (bt & 0x80) != 0 && bt != abi.VT_VOID && bt < 0x70 { q_skip_leb(wasm, &mut cp); }
+        } else if op == isel.OP_BR || op == isel.OP_BR_IF || op == isel.OP_GLOBAL_GET || op == isel.OP_GLOBAL_SET || op == isel.OP_MEM_SIZE || op == isel.OP_MEM_GROW || op == isel.OP_LOCAL_GET || op == isel.OP_LOCAL_SET || op == isel.OP_LOCAL_TEE {
+            q_skip_leb(wasm, &mut cp);
+        } else if op == isel.OP_BR_TABLE {
+            let n = q_read_uleb(wasm, &mut cp) as usize;
+            for _ in 0..n + 1 { q_skip_leb(wasm, &mut cp); }
+        } else if op == isel.OP_CALL_INDIRECT {
+            q_skip_leb(wasm, &mut cp);
+            q_skip_leb(wasm, &mut cp);
+        } else if op >= isel.OP_I32_LOAD && op <= isel.OP_I32_STORE16 {
+            q_skip_leb(wasm, &mut cp);
+            q_skip_leb(wasm, &mut cp);
+        } else if op == isel.OP_I32_CONST || op == isel.OP_I64_CONST {
+            q_skip_leb(wasm, &mut cp);
+        } else if op == isel.OP_F32_CONST {
+            cp = cp + 4;
+        } else if op == isel.OP_F64_CONST {
+            cp = cp + 8;
+        } else if op == isel.OP_PREFIX_FC {
+            let sub = q_read_uleb(wasm, &mut cp);
+            if sub == isel.FC_MEMORY_COPY as u64 { cp = cp + 2; } else if sub == isel.FC_MEMORY_FILL as u64 { cp = cp + 1; }
+        } else if op == isel.OP_PREFIX_FD {
+            let sub = q_read_uleb(wasm, &mut cp) as% u32;
+            fds.push(sub);
+            if sub <= simd.FD_V128_STORE || sub == simd.FD_V128_LOAD32_ZERO || sub == simd.FD_V128_LOAD64_ZERO {
+                q_skip_leb(wasm, &mut cp);
+                q_skip_leb(wasm, &mut cp);
+            } else if sub >= simd.FD_V128_LOAD8_LANE && sub <= simd.FD_V128_STORE64_LANE {
+                q_skip_leb(wasm, &mut cp);
+                q_skip_leb(wasm, &mut cp);
+                cp = cp + 1;
+            } else if sub == simd.FD_V128_CONST || sub == simd.FD_I8X16_SHUFFLE {
+                cp = cp + 16;
+            } else if sub >= simd.FD_I8X16_EXTRACT_S && sub <= simd.FD_F64X2_REPLACE {
+                cp = cp + 1;
+            }
+        }
+    }
+    debug.assert(cp == bend && bend <= ce, "exact body decode");
+    return BodyScan.{ fds: fds, ops: ops, n_call: n_call, n_unreach: n_unreach };
+}
+
+fn q_count_u8(xs: &[u8], val: u8) -> u32 {
+    let mut n: u32 = 0;
+    for i in 0..xs.len() {
+        if xs[i] == val { n = n + 1; }
+    }
+    return n;
+}
+
+fn q_ir_bytes(lines: &[&str]) -> vec.Vec<u8> {
+    let mut o = vec.Vec::<u8>.new();
+    bytes.push_str(&mut o, "stave.ir 4 \"x86_64-linux-v2\" release checked\n");
+    for i in 0..lines.len() {
+        bytes.push_str(&mut o, lines[i]);
+        o.push(10);
+    }
+    return o;
+}
+
+fn q_emit_target(lines: &[&str], target: u32) -> (model.Module, vec.Vec<u8>) {
+    let src = q_ir_bytes(lines);
+    let mut ld = read.read(src.as_slice());
+    debug.assert(ld.ok(), "test IR loads");
+    ld.m.target = target;
+    let mut out = vec.Vec::<u8>.new();
+    match module.emit(&ld.m, &mut out) {
+        Result.Ok(()) => {}
+        Result.Err(e) => {
+            let _ = io.write_all(2, e.as_slice());
+            debug.assert(false, "wasm emit succeeds");
+        }
+    }
+    let read.Loaded.{ m, errs: _, hdr_line: _, ty_line: _, st_line: _, da_line: _, fn_line: _, blk_line: _, blk_tline: _, ins_line: _ } = ld;
+    return (m, out);
+}
+
+test fn vec_shift_by_splat_runtime_and_masked() {
+    let lines = [
+        "type t0 int s 8",
+        "type t1 int u 8",
+        "type t2 int s 16",
+        "type t3 int u 16",
+        "type t4 int s 32",
+        "type t5 int u 32",
+        "type t6 int s 64",
+        "type t7 int u 64",
+        "type t8 vec t0 16",
+        "type t9 vec t1 16",
+        "type t10 vec t2 8",
+        "type t11 vec t3 8",
+        "type t12 vec t4 4",
+        "type t13 vec t5 4",
+        "type t14 vec t6 2",
+        "type t15 vec t7 2",
+        "type t16 vec t1 8",
+        "type t17 vec t2 4",
+        "fn @0 app.shr_i16_rt(t10, t2) -> t10 {",
+        "b0(%0: t10, %1: t2):",
+        "  %2 = vec.splat t10 %1",
+        "  %3 = vec.shr t10 %0 %2",
+        "  ret %3",
+        "}",
+        "fn @1 app.shr_i16_mask(t10, t4) -> t10 {",
+        "b0(%0: t10, %1: t4):",
+        "  %2 = and t4 %1 15",
+        "  %3 = cast.wrap t2 %2",
+        "  %4 = vec.splat t10 %3",
+        "  %5 = vec.shr t10 %0 %4",
+        "  ret %5",
+        "}",
+        "fn @2 app.shr_i16_badmask(t10, t4) -> t10 {",
+        "b0(%0: t10, %1: t4):",
+        "  %2 = and t4 %1 16",
+        "  %3 = cast.wrap t2 %2",
+        "  %4 = vec.splat t10 %3",
+        "  %5 = vec.shr t10 %0 %4",
+        "  ret %5",
+        "}",
+        "fn @3 app.all_widths_rt(t8, t9, t10, t11, t12, t13, t14, t15, t0, t1, t2, t3, t4, t5, t6, t7) -> t15 {",
+        "b0(%0: t8, %1: t9, %2: t10, %3: t11, %4: t12, %5: t13, %6: t14, %7: t15, %8: t0, %9: t1, %10: t2, %11: t3, %12: t4, %13: t5, %14: t6, %15: t7):",
+        "  %16 = vec.splat t8 %8",
+        "  %17 = vec.shr t8 %0 %16",
+        "  %18 = vec.shl t8 %17 %16",
+        "  %19 = vec.splat t9 %9",
+        "  %20 = vec.shr t9 %1 %19",
+        "  %21 = vec.splat t10 %10",
+        "  %22 = vec.shr t10 %2 %21",
+        "  %23 = vec.splat t11 %11",
+        "  %24 = vec.shr t11 %3 %23",
+        "  %25 = vec.splat t12 %12",
+        "  %26 = vec.shr t12 %4 %25",
+        "  %27 = vec.splat t13 %13",
+        "  %28 = vec.shr t13 %5 %27",
+        "  %29 = vec.splat t14 %14",
+        "  %30 = vec.shr t14 %6 %29",
+        "  %31 = vec.splat t15 %15",
+        "  %32 = vec.shr t15 %7 %31",
+        "  %33 = vec.bitcast t15 %18",
+        "  %34 = vec.bitcast t15 %20",
+        "  %35 = vec.bitcast t15 %22",
+        "  %36 = vec.bitcast t15 %24",
+        "  %37 = vec.bitcast t15 %26",
+        "  %38 = vec.bitcast t15 %28",
+        "  %39 = vec.bitcast t15 %30",
+        "  %40 = vec.xor t15 %33 %34",
+        "  %41 = vec.xor t15 %35 %36",
+        "  %42 = vec.xor t15 %37 %38",
+        "  %43 = vec.xor t15 %39 %32",
+        "  %44 = vec.xor t15 %40 %41",
+        "  %45 = vec.xor t15 %42 %43",
+        "  %46 = vec.xor t15 %44 %45",
+        "  ret %46",
+        "}",
+        "fn @4 app.shr_i64_multi(t14, t6) -> t14 {",
+        "b0(%0: t14, %1: t6):",
+        "  %2 = vec.splat t14 %1",
+        "  %3 = vec.shr t14 %0 %2",
+        "  %4 = vec.shl t14 %3 %2",
+        "  ret %4",
+        "}",
+        "fn @5 app.shr_i16_const_oob(t10) -> t10 {",
+        "b0(%0: t10):",
+        "  %1 = vec.splat t10 16",
+        "  %2 = vec.shr t10 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @6 app.narrow_mask(t16, t17, t1, t4) -> t17 {",
+        "b0(%0: t16, %1: t17, %2: t1, %3: t4):",
+        "  %4 = vec.splat t16 %2",
+        "  %5 = vec.shr t16 %0 %4",
+        "  %6 = and t4 %3 15",
+        "  %7 = cast.wrap t2 %6",
+        "  %8 = vec.splat t17 %7",
+        "  %9 = vec.shr t17 %1 %8",
+        "  %10 = vec.bitcast t17 %5",
+        "  %11 = vec.xor t17 %10 %9",
+        "  ret %11",
+        "}",
+        "fn @7 app.scalar_mask(t12, t4) -> t12 {",
+        "b0(%0: t12, %1: t4):",
+        "  %2 = and t4 %1 31",
+        "  %3 = vec.shr t12 %0 %2",
+        "  ret %3",
+        "}",
+    ];
+    let (m, w) = q_emit_target(&lines, 8);
+    let l = layout.Layouts.compute(&m);
+    for f in 0usize..6 {
+        let bd = blocks.body(&m, f);
+        let ord = blocks.order(&m, f);
+        debug.assert(!simd.fn_needs_vec_scratch(&m, &l, f, &bd, ord.as_slice()), "splat shift needs no vec_scratch");
+    }
+
+    let b0 = q_scan_body(w.as_slice(), 0);
+    debug.assert(q_count_u8(b0.ops.as_slice(), isel.OP_I32_GE_U) == 1, "runtime i16x8 splat shift has one range check");
+    debug.assert(q_count_u32(b0.fds.as_slice(), simd.FD_I16X8_SHR_S) == 1, "runtime i16x8 splat shift emits one i16x8.shr_s");
+    debug.assert(!wremove.contains_u32(b0.fds.as_slice(), simd.FD_I16X8_SPLAT), "inlined splat omitted");
+    debug.assert(!wremove.contains_u32(b0.fds.as_slice(), simd.FD_V128_STORE), "no stack store for splat shift");
+
+    let b1 = q_scan_body(w.as_slice(), 1);
+    debug.assert(q_count_u8(b1.ops.as_slice(), isel.OP_I32_GE_U) == 0 && b1.n_call == 0, "masked i16x8 splat shift omits range check");
+    debug.assert(q_count_u32(b1.fds.as_slice(), simd.FD_I16X8_SHR_S) == 1, "masked i16x8 splat shift emits one i16x8.shr_s");
+
+    let b2 = q_scan_body(w.as_slice(), 2);
+    debug.assert(q_count_u8(b2.ops.as_slice(), isel.OP_I32_GE_U) == 1, "mask 16 keeps range check on i16x8");
+
+    let b3 = q_scan_body(w.as_slice(), 3);
+    debug.assert(wremove.contains_u32(b3.fds.as_slice(), simd.FD_I8X16_SHR_S) && wremove.contains_u32(b3.fds.as_slice(), simd.FD_I8X16_SHL) && wremove.contains_u32(b3.fds.as_slice(), simd.FD_I8X16_SHR_U), "8-bit splat shifts use SIMD ops");
+    debug.assert(wremove.contains_u32(b3.fds.as_slice(), simd.FD_I16X8_SHR_S) && wremove.contains_u32(b3.fds.as_slice(), simd.FD_I16X8_SHR_U), "16-bit splat shifts use SIMD ops");
+    debug.assert(wremove.contains_u32(b3.fds.as_slice(), simd.FD_I32X4_SHR_S) && wremove.contains_u32(b3.fds.as_slice(), simd.FD_I32X4_SHR_U), "32-bit splat shifts use SIMD ops");
+    debug.assert(wremove.contains_u32(b3.fds.as_slice(), simd.FD_I64X2_SHR_S) && wremove.contains_u32(b3.fds.as_slice(), simd.FD_I64X2_SHR_U), "64-bit splat shifts use SIMD ops");
+    debug.assert(q_count_u8(b3.ops.as_slice(), isel.OP_I32_GE_U) == 7 && q_count_u8(b3.ops.as_slice(), isel.OP_I64_GE_U) == 2, "one check per non-const runtime splat shift");
+    debug.assert(q_count_u32(b3.fds.as_slice(), simd.FD_I8X16_EXTRACT_U) == 2 && q_count_u32(b3.fds.as_slice(), simd.FD_I64X2_EXTRACT) == 0, "multi-use i8x16 extracts lane 0 unsigned");
+
+    let b4 = q_scan_body(w.as_slice(), 4);
+    debug.assert(q_count_u32(b4.fds.as_slice(), simd.FD_I64X2_EXTRACT) == 2 && q_count_u8(b4.ops.as_slice(), isel.OP_I64_GE_U) == 2, "multi-use i64x2 extracts lane 0 and checks u64");
+    debug.assert(wremove.contains_u32(b4.fds.as_slice(), simd.FD_I64X2_SHR_S) && wremove.contains_u32(b4.fds.as_slice(), simd.FD_I64X2_SHL), "multi-use i64x2 emits SIMD shifts");
+
+    let b5 = q_scan_body(w.as_slice(), 5);
+    debug.assert(b5.n_unreach >= 1, "oob const splat shift traps unreachable");
+
+    let b6 = q_scan_body(w.as_slice(), 6);
+    debug.assert(q_count_u32(b6.fds.as_slice(), simd.FD_I8X16_SHR_U) == 1 && q_count_u32(b6.fds.as_slice(), simd.FD_I16X8_SHR_S) == 1, "narrow splat shifts emit SIMD ops");
+    debug.assert(q_count_u8(b6.ops.as_slice(), isel.OP_I32_GE_U) == 1, "narrow masked splat shift omits check");
+
+    let b7 = q_scan_body(w.as_slice(), 7);
+    debug.assert(q_count_u8(b7.ops.as_slice(), isel.OP_I32_GE_U) == 0 && b7.n_call == 0, "masked scalar vec shift omits check");
+
+    let (_, w0) = q_emit_target(&lines, 7);
+    for fi in 0usize..8 {
+        let bf = q_scan_body(w0.as_slice(), fi);
+        debug.assert(bf.fds.len() == 0, "plain wasm32 emits zero 0xFD");
+    }
+}
+
+test fn vec_bswap_uses_shuffle_not_swizzle() {
+    let lines = [
+        "type t0 int u 8",
+        "type t1 int u 16",
+        "type t2 int u 32",
+        "type t3 int u 64",
+        "type t4 vec t0 16",
+        "type t5 vec t1 8",
+        "type t6 vec t2 4",
+        "type t7 vec t3 2",
+        "type t8 vec t1 4",
+        "type t9 vec t2 2",
+        "fn @0 app.b16(t5) -> t5 {",
+        "b0(%0: t5):",
+        "  %1 = vec.bswap t5 %0",
+        "  ret %1",
+        "}",
+        "fn @1 app.b32(t6) -> t6 {",
+        "b0(%0: t6):",
+        "  %1 = vec.bswap t6 %0",
+        "  ret %1",
+        "}",
+        "fn @2 app.b64(t7) -> t7 {",
+        "b0(%0: t7):",
+        "  %1 = vec.bswap t7 %0",
+        "  ret %1",
+        "}",
+        "fn @3 app.b8(t4) -> t4 {",
+        "b0(%0: t4):",
+        "  %1 = vec.bswap t4 %0",
+        "  ret %1",
+        "}",
+        "fn @4 app.bnarrow(t8, t9) -> t9 {",
+        "b0(%0: t8, %1: t9):",
+        "  %2 = vec.bswap t8 %0",
+        "  %3 = vec.bswap t9 %1",
+        "  %4 = vec.bitcast t9 %2",
+        "  %5 = vec.xor t9 %4 %3",
+        "  ret %5",
+        "}",
+    ];
+    let (m, w) = q_emit_target(&lines, 8);
+    let l = layout.Layouts.compute(&m);
+    for f in 0usize..4 {
+        let bd = blocks.body(&m, f);
+        let ord = blocks.order(&m, f);
+        debug.assert(!simd.fn_needs_vec_scratch(&m, &l, f, &bd, ord.as_slice()), "bswap needs no vec_scratch");
+    }
+    let (cs, ce) = q_code_section(w.as_slice());
+    let cd = &w.as_slice()[cs..ce];
+    let fd = isel.OP_PREFIX_FD;
+    let s16: [u8; 18] = [fd, simd.FD_I8X16_SHUFFLE as% u8, 1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14];
+    let s32: [u8; 18] = [fd, simd.FD_I8X16_SHUFFLE as% u8, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12];
+    let s64: [u8; 18] = [fd, simd.FD_I8X16_SHUFFLE as% u8, 7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8];
+    debug.assert(q_has_bytes(cd, &s16), "u16x8 bswap shuffle lanes");
+    debug.assert(q_has_bytes(cd, &s32), "u32x4 bswap shuffle lanes");
+    debug.assert(q_has_bytes(cd, &s64), "u64x2 bswap shuffle lanes");
+    for fi in 0usize..5 {
+        let bf = q_scan_body(w.as_slice(), fi);
+        debug.assert(!wremove.contains_u32(bf.fds.as_slice(), simd.FD_I8X16_SWIZZLE), "bswap omits swizzle");
+        debug.assert(!wremove.contains_u32(bf.fds.as_slice(), simd.FD_V128_CONST), "bswap omits v128.const");
+    }
+    let b3 = q_scan_body(w.as_slice(), 3);
+    debug.assert(!wremove.contains_u32(b3.fds.as_slice(), simd.FD_I8X16_SHUFFLE), "u8x16 bswap is identity");
+    let b4 = q_scan_body(w.as_slice(), 4);
+    debug.assert(q_count_u32(b4.fds.as_slice(), simd.FD_I8X16_SHUFFLE) == 2, "narrow bswap uses shuffle");
+
+    let (_, w0) = q_emit_target(&lines, 7);
+    for fi in 0usize..5 {
+        let bf = q_scan_body(w0.as_slice(), fi);
+        debug.assert(bf.fds.len() == 0, "plain wasm32 emits zero 0xFD");
+    }
+}
+
+test fn mask_select_all_ones_zeros_elides_bitselect() {
+    let lines = [
+        "type t0 int u 8",
+        "type t1 vec t0 16",
+        "type t2 mask 8 16",
+        "type t3 float 32",
+        "type t4 vec t3 4",
+        "type t5 mask 32 4",
+        "type t6 int s 64",
+        "type t7 vec t6 2",
+        "type t8 mask 64 2",
+        "type t9 vec t0 8",
+        "type t10 mask 8 8",
+        "fn @0 app.sel_id(t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1):",
+        "  %2 = vec.lt t2 %0 %1",
+        "  %3 = vec.splat t1 255",
+        "  %4 = vec.splat t1 0",
+        "  %5 = mask.select t1 %2 %3 %4",
+        "  ret %5",
+        "}",
+        "fn @1 app.sel_not(t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1):",
+        "  %2 = vec.lt t2 %0 %1",
+        "  %3 = vec.splat t1 0",
+        "  %4 = vec.splat t1 255",
+        "  %5 = mask.select t1 %2 %3 %4",
+        "  ret %5",
+        "}",
+        "fn @2 app.sel_inlined(t1, t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1, %2: t1):",
+        "  %3 = vec.lt t2 %0 %1",
+        "  %4 = vec.splat t1 255",
+        "  %5 = vec.splat t1 0",
+        "  %6 = mask.select t1 %3 %4 %5",
+        "  %7 = vec.xor t1 %6 %2",
+        "  ret %7",
+        "}",
+        "fn @3 app.sel_i64_all_none(t7, t7) -> t7 {",
+        "b0(%0: t7, %1: t7):",
+        "  %2 = vec.lt t8 %0 %1",
+        "  %3 = mask.all t8",
+        "  %4 = mask.none t8",
+        "  %5 = mask.to_vec t7 %3",
+        "  %6 = mask.to_vec t7 %4",
+        "  %7 = mask.select t7 %2 %6 %5",
+        "  ret %7",
+        "}",
+        "fn @4 app.sel_f32_neg0(t4, t4) -> t4 {",
+        "b0(%0: t4, %1: t4):",
+        "  %2 = vec.lt t5 %0 %1",
+        "  %3 = vec.splat t4 -0.0",
+        "  %4 = vec.splat t4 0.0",
+        "  %5 = mask.select t4 %2 %3 %4",
+        "  ret %5",
+        "}",
+        "fn @5 app.sel_narrow(t9, t9) -> t9 {",
+        "b0(%0: t9, %1: t9):",
+        "  %2 = vec.lt t10 %0 %1",
+        "  %3 = vec.splat t9 255",
+        "  %4 = vec.splat t9 0",
+        "  %5 = mask.select t9 %2 %3 %4",
+        "  ret %5",
+        "}",
+    ];
+    let (_, w) = q_emit_target(&lines, 8);
+    let b0 = q_scan_body(w.as_slice(), 0);
+    debug.assert(!wremove.contains_u32(b0.fds.as_slice(), simd.FD_V128_BITSELECT) && !wremove.contains_u32(b0.fds.as_slice(), simd.FD_V128_CONST) && !wremove.contains_u32(b0.fds.as_slice(), simd.FD_V128_NOT), "select(all1, 0) emits only compare");
+    let b1 = q_scan_body(w.as_slice(), 1);
+    debug.assert(!wremove.contains_u32(b1.fds.as_slice(), simd.FD_V128_BITSELECT) && !wremove.contains_u32(b1.fds.as_slice(), simd.FD_V128_CONST) && q_count_u32(b1.fds.as_slice(), simd.FD_V128_NOT) == 1, "select(0, all1) emits v128.not");
+    let b2 = q_scan_body(w.as_slice(), 2);
+    debug.assert(!wremove.contains_u32(b2.fds.as_slice(), simd.FD_V128_BITSELECT) && !wremove.contains_u32(b2.fds.as_slice(), simd.FD_V128_CONST), "inlined select(all1, 0) elides bitselect");
+    let b3 = q_scan_body(w.as_slice(), 3);
+    debug.assert(!wremove.contains_u32(b3.fds.as_slice(), simd.FD_V128_BITSELECT) && q_count_u32(b3.fds.as_slice(), simd.FD_V128_NOT) == 1, "select(mask.none, mask.all) emits v128.not");
+    let b4 = q_scan_body(w.as_slice(), 4);
+    debug.assert(wremove.contains_u32(b4.fds.as_slice(), simd.FD_V128_BITSELECT), "select with -0.0 keeps bitselect");
+    let b5 = q_scan_body(w.as_slice(), 5);
+    debug.assert(!wremove.contains_u32(b5.fds.as_slice(), simd.FD_V128_BITSELECT) && !wremove.contains_u32(b5.fds.as_slice(), simd.FD_V128_CONST), "narrow select(all1, 0) elides bitselect");
+}
+
+test fn narrow_load_bitcast_extract_skips_frame() {
+    let lines = [
+        "type t0 int u 8",
+        "type t1 vec t0 8",
+        "type t2 int u 32",
+        "type t3 vec t2 2",
+        "type t4 int s 16",
+        "type t5 vec t4 4",
+        "type t6 vec t0 4",
+        "type t7 int u 16",
+        "type t8 vec t7 2",
+        "type t9 slice t0",
+        "type t10 ref t9",
+        "type t11 ref mut t9",
+        "type t12 int u size",
+        "fn @0 app.load_u8x8_u32(t10, t12) -> t2 {",
+        "b0(%0: t10, %1: t12):",
+        "  %2 = vec.load t1 %0 %1",
+        "  %3 = vec.bitcast t3 %2",
+        "  %4 = vec.extract t2 %3 0",
+        "  ret %4",
+        "}",
+        "fn @1 app.load_u8x8_two(t10, t12) -> t2 {",
+        "b0(%0: t10, %1: t12):",
+        "  %2 = vec.load t1 %0 %1",
+        "  %3 = vec.bitcast t3 %2",
+        "  %4 = vec.extract t2 %3 0",
+        "  %5 = vec.extract t2 %3 1",
+        "  %6 = add.wrap t2 %4 %5",
+        "  ret %6",
+        "}",
+        "fn @2 app.load_u8x8_i16(t10, t12) -> t4 {",
+        "b0(%0: t10, %1: t12):",
+        "  %2 = vec.load t1 %0 %1",
+        "  %3 = vec.bitcast t5 %2",
+        "  %4 = vec.extract t4 %3 3",
+        "  ret %4",
+        "}",
+        "fn @3 app.load_u8x4_u16(t10, t12) -> t7 {",
+        "b0(%0: t10, %1: t12):",
+        "  %2 = vec.load t6 %0 %1",
+        "  %3 = vec.bitcast t8 %2",
+        "  %4 = vec.extract t7 %3 1",
+        "  ret %4",
+        "}",
+        "fn @4 app.load_and_store(t11, t12) -> t2 {",
+        "b0(%0: t11, %1: t12):",
+        "  %2 = vec.load t1 %0 %1",
+        "  vec.store () %0 %1 %2",
+        "  %3 = vec.bitcast t3 %2",
+        "  %4 = vec.extract t2 %3 0",
+        "  ret %4",
+        "}",
+    ];
+    let (_, w) = q_emit_target(&lines, 8);
+    let b0 = q_scan_body(w.as_slice(), 0);
+    debug.assert(q_count_u32(b0.fds.as_slice(), simd.FD_V128_LOAD64_ZERO) == 1, "one load64_zero");
+    debug.assert(q_count_u32(b0.fds.as_slice(), simd.FD_I32X4_EXTRACT) == 1, "one i32x4.extract_lane");
+    debug.assert(!wremove.contains_u32(b0.fds.as_slice(), simd.FD_V128_STORE64_LANE), "no store64_lane to frame");
+    debug.assert(q_count_u8(b0.ops.as_slice(), isel.OP_I32_LOAD) == 0, "no i32.load from frame");
+
+    let b1 = q_scan_body(w.as_slice(), 1);
+    debug.assert(q_count_u32(b1.fds.as_slice(), simd.FD_V128_LOAD64_ZERO) == 1, "one load64_zero for two extracts");
+    debug.assert(q_count_u32(b1.fds.as_slice(), simd.FD_I32X4_EXTRACT) == 2, "two i32x4.extract_lane");
+    debug.assert(!wremove.contains_u32(b1.fds.as_slice(), simd.FD_V128_STORE64_LANE), "no store64_lane for two extracts");
+
+    let b2 = q_scan_body(w.as_slice(), 2);
+    debug.assert(q_count_u32(b2.fds.as_slice(), simd.FD_I16X8_EXTRACT_S) == 1 && !wremove.contains_u32(b2.fds.as_slice(), simd.FD_V128_STORE64_LANE), "signed i16x4 extract skips frame");
+
+    let b3 = q_scan_body(w.as_slice(), 3);
+    debug.assert(q_count_u32(b3.fds.as_slice(), simd.FD_V128_LOAD32_ZERO) == 1 && q_count_u32(b3.fds.as_slice(), simd.FD_I16X8_EXTRACT_U) == 1 && !wremove.contains_u32(b3.fds.as_slice(), simd.FD_V128_STORE32_LANE), "u8x4 load+bitcast+extract skips frame");
+
+    let b4 = q_scan_body(w.as_slice(), 4);
+    debug.assert(wremove.contains_u32(b4.fds.as_slice(), simd.FD_V128_STORE64_LANE), "store use keeps frame home");
+
+    let (_, w0) = q_emit_target(&lines, 7);
+    for fi in 0usize..5 {
+        let bf = q_scan_body(w0.as_slice(), fi);
+        debug.assert(bf.fds.len() == 0, "plain wasm32 emits zero 0xFD");
+    }
+}
