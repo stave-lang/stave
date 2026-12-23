@@ -2131,6 +2131,36 @@ fn emit_load(g: &mut cg.Cg, op: u16, i: u32) -> Result<(), cg.Fault> {
     let site = g.site(i);
     if !is_masked {
         let (p, _) = vmem(g, s, false)?;
+        if vt.size >= 4 {
+            let vs = cg.vec_size(vt.home_vsize());
+            match g.int_bits(index) {
+                Option.Some(k) => {
+                    let off = (k << (vt.lane as u64)) as% i64;
+                    if cg.fits(off, vs.scale()) {
+                        if op == tk.IR_T_VEC_DOT_LOAD_ALIGNED && (k % (vt.lanes() as u64)) != 0u64 {
+                            let l = g.trap(cg.PK_BOUNDS, site);
+                            cg.ck(g.a.b(l))?;
+                        }
+                        let rd = g.dst_vec(v)?;
+                        cg.ck(g.a.ldr_fp(vs, rd, inst.Addr.Off(p, off)))?;
+                        return set_v(g, v, rd);
+                    }
+                }
+                Option.None => {
+                    if vt.lane == abi.LANE_B {
+                        let ri = g.use_g(index)?;
+                        if op == tk.IR_T_VEC_DOT_LOAD_ALIGNED {
+                            let l = g.trap(cg.PK_BOUNDS, site);
+                            cg.ck(g.a.tst_imm(cg.X, ri, (vt.lanes() as u64) - 1u64))?;
+                            cg.ck(g.a.b_cond(asm.Cond.Ne, l))?;
+                        }
+                        let rd = g.dst_vec(v)?;
+                        cg.ck(g.a.ldr_fp(vs, rd, inst.Addr.Idx.{ base: p, index: ri, ext: inst.IdxExt.Lsl, scaled: false }))?;
+                        return set_v(g, v, rd);
+                    }
+                }
+            }
+        }
         let pa = lane_ptr(g, p, index, vt, op == tk.IR_T_VEC_DOT_LOAD_ALIGNED, site)?;
         let rd = g.dst_vec(v)?;
         g.ld_bytes(rd, vt.size, pa, 0)?;
@@ -2168,6 +2198,32 @@ fn emit_store(g: &mut cg.Cg, op: u16, i: u32) -> Result<(), cg.Fault> {
     if !is_masked {
         let (p, _) = vmem(g, s, false)?;
         let (x, vt) = use_v(g, val)?;
+        if vt.size >= 4 {
+            let vs = cg.vec_size(vt.home_vsize());
+            match g.int_bits(index) {
+                Option.Some(k) => {
+                    let off = (k << (vt.lane as u64)) as% i64;
+                    if cg.fits(off, vs.scale()) {
+                        if op != tk.IR_T_VEC_DOT_STORE && (k % (vt.lanes() as u64)) != 0u64 {
+                            let l = g.trap(cg.PK_BOUNDS, site);
+                            cg.ck(g.a.b(l))?;
+                        }
+                        return cg.ck(g.a.str_fp(vs, x, inst.Addr.Off(p, off)));
+                    }
+                }
+                Option.None => {
+                    if vt.lane == abi.LANE_B {
+                        let ri = g.use_g(index)?;
+                        if op != tk.IR_T_VEC_DOT_STORE {
+                            let l = g.trap(cg.PK_BOUNDS, site);
+                            cg.ck(g.a.tst_imm(cg.X, ri, (vt.lanes() as u64) - 1u64))?;
+                            cg.ck(g.a.b_cond(asm.Cond.Ne, l))?;
+                        }
+                        return cg.ck(g.a.str_fp(vs, x, inst.Addr.Idx.{ base: p, index: ri, ext: inst.IdxExt.Lsl, scaled: false }));
+                    }
+                }
+            }
+        }
         let pa = lane_ptr(g, p, index, vt, op != tk.IR_T_VEC_DOT_STORE, site)?;
         return g.st_bytes(x, vt.size, pa, 0);
     }
