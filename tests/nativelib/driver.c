@@ -17,11 +17,13 @@
 #include <unistd.h>
 
 #define KIND_BOUNDS 0
+#define KIND_ASSERT 3
 #define KIND_OOM 4
 #define KIND_STACK 5
 #define KIND_CPU 7
 #define KIND_POISONED 10
 #define MSG_CAP 4096
+#define TEXT_CAP 3512
 #define MXCSR_ODD 0xffc0u
 #define CW_ODD 0x0f7f
 
@@ -230,6 +232,8 @@ static void check_state(const struct state *a) {
     CHECK(tls_canary == 0x7e57c0de, "host TLS clobbered");
 }
 
+static void query_handler(int s);
+
 static void install_handlers(void) {
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
@@ -241,6 +245,8 @@ static void install_handlers(void) {
     sa.sa_handler = storm_handler;
     sa.sa_flags = SA_RESTART;
     sigaction(SIGRTMIN, &sa, NULL);
+    sa.sa_handler = query_handler;
+    sigaction(SIGRTMIN + 1, &sa, NULL);
 }
 
 static int capture[2][2];
@@ -437,6 +443,14 @@ static void step_abi(void) {
     CHECK(memcmp(&got_d, &want_d, 8) == 0, "nl_scale flushed a subnormal f64 under FTZ");
 }
 
+static void step_values(void) {
+    double k = 2.0000706057553987, c = 3.8774700541695277;
+    double got = ((double (*)(double))sym("nl_consts"))(1.5);
+    CHECK(got == 1.5 * k + c, "nl_consts(1.5) returned %a", got);
+    if (dlsym(lib, "nl_dead"))
+        CHECK(fn_u32("nl_dead", 41) == 42, "nl_dead(41)");
+}
+
 static void *worker(void *arg) {
     uintptr_t id = (uintptr_t)arg;
     uint64_t ok = 1;
@@ -529,6 +543,82 @@ static void step_panic(void) {
     CHECK(mask == 0 && (mx1 & 0xffc0) == MXCSR_ODD && cw1 == CW_ODD, "failed call under a non-default FP environment, mask %#lx", (unsigned long)mask);
     check_hook(n, KIND_BOUNDS, "nl_panic (FP environment)", NULL);
     CHECK(fn_u64("nl_work", 20) == work_want(20), "a call after a panic");
+}
+
+static void step_text(void) {
+    int n = rec.calls;
+    ((void (*)(uint32_t))sym("nl_say"))(0);
+    check_hook(n, KIND_ASSERT, "nl_say", "panic: Assert at ");
+    size_t base = rec.len;
+    for (uint32_t k = (uint32_t)(TEXT_CAP - base) - 3; k < TEXT_CAP - base + 4 && !fails; k++) {
+        ((void (*)(uint32_t))sym("nl_say"))(k);
+        size_t want = base + k < TEXT_CAP ? base + k : TEXT_CAP;
+        CHECK(rec.len == want, "a report of %zu bytes arrived as %zu", base + k, rec.len);
+        CHECK(((count_fn)sym("stave_last_panic_len"))() == rec.len, "stave_last_panic_len");
+    }
+}
+
+static void *join_within(pthread_t t, int seconds, const char *what);
+
+static copy_fn query_copy;
+static count_fn query_count;
+static volatile int query_stop;
+static volatile unsigned query_runs, query_full, query_torn;
+
+static void query_handler(int s) {
+    static __thread uint8_t text[MSG_CAP];
+    (void)s;
+    query_count();
+    memset(text, 0, sizeof text);
+    size_t n = query_copy(text, sizeof text);
+    __atomic_fetch_add(&query_runs, 1, __ATOMIC_RELAXED);
+    if (n == 0)
+        return;
+    __atomic_fetch_add(&query_full, 1, __ATOMIC_RELAXED);
+    const uint8_t *line = n <= TEXT_CAP ? memchr(text, '\n', n) : NULL;
+    size_t at = line ? (size_t)(line - text) + 1 : n, m = 0;
+    while (at + m < n && text[at + m] >= 'a')
+        m++;
+    int whole = line && strlen((char *)text) == n && memcmp(text, "panic: ", 7) == 0 && (at + m == n || (at + m + 1 == n && text[n - 1] == '\n'));
+    for (size_t k = 0; whole && k < m; k++)
+        whole = text[at + k] == 'a' + m % 26;
+    if (!whole)
+        __atomic_fetch_add(&query_torn, 1, __ATOMIC_RELAXED);
+}
+
+static void *query_worker(void *arg) {
+    uint32_t len = (uint32_t)(uintptr_t)arg;
+    void (*say_n)(uint32_t) = (void (*)(uint32_t))sym("nl_say");
+    thread_setup();
+    while (!query_stop)
+        say_n(len);
+    thread_done();
+    return NULL;
+}
+
+static void step_query_in_handler(void) {
+    pthread_t t[3];
+    query_copy = (copy_fn)sym("stave_last_panic_copy");
+    query_count = (count_fn)sym("stave_panic_count");
+    query_stop = 0;
+    ((void (*)(uint32_t))sym("nl_say"))(1);
+    uint32_t c0 = count_now();
+    for (uintptr_t i = 0; i < 3; i++)
+        REQUIRE(pthread_create(&t[i], NULL, query_worker, (void *)(i * 700)) == 0, "pthread_create");
+    double until = now_s() + 1.0;
+    unsigned sent = 0;
+    while (now_s() < until) {
+        for (int i = 0; i < 3; i++)
+            pthread_kill(t[i], SIGRTMIN + 1);
+        sent++;
+        usleep(20);
+    }
+    query_stop = 1;
+    for (int i = 0; i < 3; i++)
+        join_within(t[i], 10, "a failing call interrupted by a query");
+    CHECK(query_runs > 100 && query_full > 100, "%u queries, %u with a text, %u rounds of signals", query_runs, query_full, sent);
+    CHECK(count_now() - c0 > 100, "%u failed calls while the queries ran", count_now() - c0);
+    CHECK(query_torn == 0, "%u of %u queries read a torn report", query_torn, query_full);
 }
 
 struct locker {
@@ -650,13 +740,28 @@ static void restore_default(int sig) {
     sigaction(sig, &sa, NULL);
 }
 
-static void expect_abort(int hooked) {
+#define DIE_PLAIN 0
+#define DIE_BLOCKED 1
+#define DIE_CAUGHT 2
+
+static void returns(int s) {
+    (void)s;
+}
+
+static void expect_abort(int hooked, int how) {
     int err[2], hk[2];
     REQUIRE(pipe(err) == 0 && pipe(hk) == 0, "pipe");
     pid_t p = fork();
     REQUIRE(p >= 0, "fork");
     if (p == 0) {
         restore_default(SIGABRT);
+        if (how == DIE_BLOCKED) {
+            sigset_t all;
+            sigfillset(&all);
+            sigprocmask(SIG_BLOCK, &all, NULL);
+        } else if (how == DIE_CAUGHT) {
+            signal(SIGABRT, returns);
+        }
         dup2(err[1], 2);
         close(err[0]);
         close(hk[0]);
@@ -678,7 +783,7 @@ static void expect_abort(int hooked) {
     int st = exit_of(p);
     close(err[0]);
     close(hk[0]);
-    CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT, "a failed call must end in SIGABRT, status %#x", st);
+    CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT, "a failed call must end in SIGABRT (case %d), status %#x", how, st);
     CHECK(nc == (hooked ? 1 : 0), "panic hook ran %zd times before the abort", nc);
     CHECK(strstr(text, "panic: ") && strstr(text, "nl_panic"), "no report on fd 2: \"%s\"", text);
 }
@@ -859,21 +964,28 @@ int main(int argc, char **argv) {
     if (strcmp(mode, "all") == 0) {
         set_panic_hook();
         step_abi();
+        step_values();
         if (!fails)
             step_threads();
         if (!fails)
             step_panic();
+        if (!fails)
+            step_text();
+        if (!fails)
+            step_query_in_handler();
         if (!fails)
             step_poison();
         if (!fails)
             step_deep();
     } else if (strcmp(mode, "hooked") == 0) {
         step_hooked();
+        step_values();
     } else if (strcmp(mode, "abort") == 0) {
         set_panic_hook();
-        expect_abort(1);
+        for (int how = DIE_PLAIN; how <= DIE_CAUGHT; how++)
+            expect_abort(1, how);
     } else if (strcmp(mode, "nohook") == 0) {
-        expect_abort(0);
+        expect_abort(0, DIE_PLAIN);
     } else if (strcmp(mode, "nocpu") == 0) {
         set_panic_hook();
         int n = rec.calls;

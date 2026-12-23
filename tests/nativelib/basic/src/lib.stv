@@ -1,7 +1,10 @@
 import std.atomic;
+import std.debug;
 import std.map;
 import std.mem;
 import std.sync;
+import std.string;
+import std.thread;
 import std.vec;
 
 static NL_STATIC: atomic.U64 = atomic.U64.new(0);
@@ -129,4 +132,30 @@ pub extern "C" fn nl_lock_wait() -> u32 {
 pub extern "C" fn nl_other() -> u32 {
     let g = OTHER.lock();
     return *g.get();
+}
+
+pub extern "C" fn nl_consts(x: f64) -> f64 {
+    return x * 2.0000706057553987 + 3.8774700541695277;
+}
+
+pub extern "C" fn nl_say(n: u32) {
+    let mut s = string.String.new();
+    for i in 0..n { s.push((97 + n % 26) as% u8 as char); }
+    debug.assert(false, s.as_str());
+}
+
+fn forked(n: u32) -> u32 {
+    let (a, b) = thread.join(fn() -> u32 { return n; }, fn() -> u32 { return n; });
+    return a ^ b;
+}
+
+pub extern "C" fn nl_dead(n: u32) -> u32 {
+    let f: fn(u32) -> u32 = forked;
+    let mut v = vec.Vec::<u32>.new();
+    v.push(n);
+    if false {
+        let w = v;
+        return f(n) + forked(w.len() as% u32);
+    }
+    return *v.get_ref(0) + 1;
 }

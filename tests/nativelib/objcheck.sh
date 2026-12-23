@@ -44,7 +44,34 @@ x=$(awk -v want="$tmp/want" '
   }' "$tmp/r" | sort | uniq | head -5 | tr '\n' ';')
 [ -z "$x" ] || bad "relocations: $x"
 
-objdump -d --no-show-raw-insn "$o" >"$tmp/d"
+objdump -dr --no-show-raw-insn "$o" | awk '
+  function num(h,  i, v) {
+    v = 0
+    for (i = 1; i <= length(h); i++) v = v * 16 + index("0123456789abcdef", substr(h, i, 1)) - 1
+    return v
+  }
+  function flush() {
+    if (line != "") print line
+    if (target >= 0 && (data < 0 || target < data)) data = target
+    line = ""
+    target = -1
+  }
+  BEGIN { target = data = -1 }
+  /^[0-9a-f]+ <.*>:$/ { flush(); data = -1; print; next }
+  /^[ \t]+[0-9a-f]+: R_X86_64_/ { target = -1; next }
+  /^[ \t]+[0-9a-f]+:/ {
+    flush()
+    at = $1
+    sub(/:$/, "", at)
+    if (data >= 0 && num(at) >= data) next
+    line = $0
+    if ($2 !~ /^lea/ && match($0, /\(%rip\).*# [0-9a-f]+/)) {
+      t = substr($0, RSTART, RLENGTH)
+      sub(/.*# /, "", t)
+      if (num(t) > num(at)) target = num(t)
+    }
+  }
+  END { flush() }' >"$tmp/d"
 x=$(grep -E '%(fs|gs):' "$tmp/d" | head -3 || :)
 [ -z "$x" ] || bad "uses FS or GS: $x"
 if [ "$mode" = nosyscall ]; then

@@ -72,7 +72,7 @@ build abort rel/abort.o --release
 build basic v3/basic.o --release --target x86_64-linux-v3
 
 { cat "$SRC/exports.txt"; } >"$OUT/exports-basic.txt"
-{ grep '^stave_' "$SRC/exports.txt"; echo nl_work; echo nl_panic; } >"$OUT/exports-hooked.txt"
+{ grep '^stave_' "$SRC/exports.txt"; echo nl_work; echo nl_panic; echo nl_consts; } >"$OUT/exports-hooked.txt"
 { grep '^stave_' "$SRC/exports.txt"; echo nl_panic; } >"$OUT/exports-abort.txt"
 
 objcheck() {
@@ -83,6 +83,17 @@ objcheck "$OUT/obj/rel/basic.o" "$OUT/exports-basic.txt"
 objcheck "$OUT/obj/v3/basic.o" "$OUT/exports-basic.txt"
 objcheck "$OUT/obj/rel/hooked.o" "$OUT/exports-hooked.txt" nosyscall
 objcheck "$OUT/obj/rel/abort.o" "$OUT/exports-abort.txt"
+
+mkdir -p "$OUT/gen"
+printf '.globl f\n.type f, @function\nf: movsd k(%%rip), %%xmm0\n%s\nret\n.balign 8\nk: .quad 0x40000025048b4864\n.size f, .-f\n' 'mov %fs:0, %rax' >"$OUT/gen/fs.s"
+printf '.globl f\n.type f, @function\nf: movsd k(%%rip), %%xmm0\n%s\nret\n.balign 8\nk: .quad 0x40050f050f050f\n.size f, .-f\n' 'syscall' >"$OUT/gen/sys.s"
+echo f >"$OUT/gen/f.txt"
+for x in 'fs:uses FS or GS' 'sys:makes system calls'; do
+  _name=${x%%:*}
+  "$GCC" -c -o "$OUT/gen/$_name.o" "$OUT/gen/$_name.s" || fail "$_name.s does not assemble"
+  sh "$SRC/objcheck.sh" "$OUT/gen/$_name.o" "$OUT/gen/f.txt" nosyscall >"$OUT/gen/$_name.log" 2>&1 && fail "the object check passes $_name.s"
+  grep -q "${x#*:}" "$OUT/gen/$_name.log" || fail "the object check misses what $_name.s does: $(cat "$OUT/gen/$_name.log")"
+done
 
 SHARED="-shared -z text -z now -z noexecstack --no-undefined --fatal-warnings"
 BFD="-shared -nostdlib -Wl,-z,text,-z,now,-z,noexecstack,--no-undefined,--fatal-warnings"
@@ -164,6 +175,54 @@ done
 for so in $aborts; do
   socheck "$OUT/so/$so.so" "$OUT/exports-abort.txt" strict
 done
+
+package() {
+  mkdir -p "$OUT/gen/$1/src"
+  printf 'name = "%s"\nkind = "lib"\n%s' "$1" "$2" >"$OUT/gen/$1/stave.toml"
+  cat >"$OUT/gen/$1/src/lib.stv"
+}
+stave() {
+  _want=$1
+  shift
+  _rc=0
+  timeout -k 5 120 "$S1" "$@" >"$OUT/gen/log" 2>&1 || _rc=$?
+  [ "$_rc" -eq "$_want" ] || {
+    cat "$OUT/gen/log" >&2
+    fail "exit $_rc, want $_want: stave $*"
+  }
+}
+wide() {
+  awk -v n="$1" 'BEGIN {
+    printf "pub extern \"C\" fn wide(a0: u64"
+    for (i = 1; i < n; i++) printf ", a%d: u64", i
+    printf ") -> u64 {\n    return a0 + a%d;\n}\n", n - 1
+  }'
+}
+wide 5000 | package fits '[lib]
+stack = "4KiB"
+'
+wide 20000 | package wide '[lib]
+stack = "4KiB"
+'
+stave 0 build "$OUT/gen/fits" -o "$OUT/gen/fits.o"
+_need=$(sed -n 's/^stack: export `wide`: \([0-9]*\) bytes$/\1/p' "$OUT/gen/log")
+[ "${_need:-0}" -ge 39952 ] || fail "the stack need of an export leaves out its stack arguments: ${_need:-none}"
+stave 2 build "$OUT/gen/wide" -o "$OUT/gen/wide.o"
+grep -q 'wide' "$OUT/gen/log" || fail "the refusal does not name the export"
+
+echo 'pub extern "C" fn one() -> u32 { return 1; }' | package run '[run]
+stack = "1MiB"
+'
+stave 1 build "$OUT/gen/run" -o "$OUT/gen/run.o"
+grep -q 'E1002' "$OUT/gen/log" || fail "a C library with a [run] table is not E1002"
+stave 0 check "$OUT/gen/run"
+stave 0 build "$OUT/gen/run" --target wasm32 -o "$OUT/gen/run.wasm"
+stave 0 test "$OUT/gen/run"
+echo 'import run;
+pub extern "C" fn two() -> u32 { return run.one() + 1; }' | package user '[dependencies]
+run = { path = "../run" }
+'
+stave 0 build "$OUT/gen/user" -o "$OUT/gen/user.o"
 
 drive() {
   _t=$1
