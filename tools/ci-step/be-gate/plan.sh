@@ -142,6 +142,7 @@ else
 fi
 plan_manifest="$plan_dir/manifest.tmp"
 golden_manifest_init "$plan_manifest"
+: > "$plan_dir/add.list"
 plan_n=0
 plan_fns=0
 while read -r plan_f plan_key; do
@@ -156,13 +157,21 @@ while read -r plan_f plan_key; do
   plan_n=$((plan_n + 1))
   plan_k=$(grep -c '^fn ' "$plan_b.s1.plan" || true)
   plan_fns=$((plan_fns + plan_k))
-  golden_manifest_add "$plan_manifest" "$plan_key.plan" "$plan_b.s1.plan" || fail=1
+  printf '%s\t%s\n' "$plan_key.plan" "$plan_b.s1.plan" >> "$plan_dir/add.list"
 done < "$plan_dir/keys.txt"
-if [ "$plan_n" -lt 560 ] || [ "$plan_fns" -lt 79000 ]; then
+if [ "$plan_n" = 0 ]; then
+  echo "stage1-be-gate: plan: 0 texts compared"
+  fail=1
+elif [ "${BE_N:-1}" -eq 1 ] && { [ "$plan_n" -lt 560 ] || [ "$plan_fns" -lt 79000 ]; }; then
   echo "stage1-be-gate: plan: $plan_n texts and $plan_fns fns compared, the floor is 560 texts and 79000 fns"
   fail=1
 fi
-golden_manifest_finish be plan.sha "$plan_manifest" || fail=1
+golden_manifest_add_list "$plan_manifest" "$plan_dir/add.list" || fail=1
+if command -v be_manifest_finish >/dev/null 2>&1; then
+  be_manifest_finish plan "$plan_manifest" "$OUT/roots-all.txt" "$OUT/roots.txt" "$plan_t" "release" "" "" || fail=1
+else
+  golden_manifest_finish be plan.sha "$plan_manifest" || fail=1
+fi
 plan_t3=$(date +%s)
 echo "stage1-be-gate: plan: $plan_t: $plan_n texts, $plan_fns fns ($((plan_t2 - plan_t1)) s run, $((plan_t3 - plan_t2)) s manifest)"
 fi

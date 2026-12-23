@@ -71,11 +71,13 @@ mkdir -p "$x64fn_dir/set"
   corpus_texts x86_64-linux release opt
 } | sed 's/\(.*\)\.txt$/\1.txt \1.fns \1.s1.fns/' > "$x64fn_dir/texts.txt"
 x64fn_ncorpus=$(wc -l < "$x64fn_dir/texts.txt")
-for x64fn_f in "$ROOT"/tools/ci-step/be-gate/x64fn-texts/*.ir; do
-  [ -f "$x64fn_f" ] || continue
-  x64fn_b="$x64fn_dir/set/$(basename "$x64fn_f" .ir)"
-  echo "$x64fn_f $x64fn_b.fns $x64fn_b.s1.fns" >> "$x64fn_dir/texts.txt"
-done
+if [ "${BE_K:-1}" -eq 1 ]; then
+  for x64fn_f in "$ROOT"/tools/ci-step/be-gate/x64fn-texts/*.ir; do
+    [ -f "$x64fn_f" ] || continue
+    x64fn_b="$x64fn_dir/set/$(basename "$x64fn_f" .ir)"
+    echo "$x64fn_f $x64fn_b.fns $x64fn_b.s1.fns" >> "$x64fn_dir/texts.txt"
+  done
+fi
 cut -d' ' -f1,2 "$x64fn_dir/texts.txt" > "$x64fn_dir/dump.txt"
 cut -d' ' -f2,3 "$x64fn_dir/texts.txt" | xargs rm -f
 if [ "$STAVE_GOLDEN" = off ]; then
@@ -166,6 +168,7 @@ else
 fi
 x64fn_manifest="$x64fn_dir/manifest.tmp"
 golden_manifest_init "$x64fn_manifest"
+: > "$x64fn_dir/add.list"
 x64fn_have=0
 x64fn_have_set=0
 x64fn_n=0
@@ -201,18 +204,23 @@ while read -r x64fn_in x64fn_s1 x64fn_key; do
     x64fn_cnt=$(grep -c -E '^fn [0-9]+ [0-9]+$' "$x64fn_s1" || true)
     x64fn_n=$((x64fn_n + x64fn_cnt))
     if [ "$x64fn_k" -le "$x64fn_ncorpus" ]; then x64fn_have=$((x64fn_have + 1)); else x64fn_have_set=$((x64fn_have_set + 1)); fi
-    golden_manifest_add "$x64fn_manifest" "$x64fn_key" "$x64fn_s1" || fail=1
+    printf '%s\t%s\n' "$x64fn_key" "$x64fn_s1" >> "$x64fn_dir/add.list"
   elif [ "$x64fn_k" -le "$x64fn_ncorpus" ] && [ "$x64fn_x" = 1 ]; then
     x64fn_ref=$((x64fn_ref + 1))
     awk -v old="$x64fn_in" -v rep="$x64fn_key" '
       { while ((idx = index($0, old)) > 0) $0 = substr($0, 1, idx - 1) rep substr($0, idx + length(old)); print }' "$x64fn_s1.err" > "$x64fn_s1.err.norm"
-    golden_manifest_add "$x64fn_manifest" "$x64fn_key.err" "$x64fn_s1.err.norm" || fail=1
+    printf '%s\t%s\n' "$x64fn_key.err" "$x64fn_s1.err.norm" >> "$x64fn_dir/add.list"
   else
     echo "stage1-be-gate: x64fn: $x64fn_in ($x64fn_key) exited $x64fn_x: $(head -n 1 "$x64fn_s1.err" 2>/dev/null)"
     fail=1
   fi
 done < "$x64fn_dir/keys.txt"
-golden_manifest_finish be x64fn.sha "$x64fn_manifest" || fail=1
+golden_manifest_add_list "$x64fn_manifest" "$x64fn_dir/add.list" || fail=1
+if command -v be_manifest_finish >/dev/null 2>&1; then
+  be_manifest_finish x64fn "$x64fn_manifest" "$OUT/roots-all.txt" "$OUT/roots.txt" "x86_64-linux" "debug release" "set/" "" || fail=1
+else
+  golden_manifest_finish be x64fn.sha "$x64fn_manifest" || fail=1
+fi
 echo "stage1-be-gate: x64fn: $x64fn_n fns built ($x64fn_have corpus texts, $x64fn_have_set of the set, $x64fn_ref refused, $x64fn_ext_fault extern-body faults, $x64fn_half_fault f16/bf16-lane faults, $x64fn_bad unexpected)"
 if [ "$x64fn_ext_fault" -gt "$x64fn_max_ext_fault" ]; then
   echo "stage1-be-gate: x64fn: $x64fn_ext_fault extern-body faults, ceiling is $x64fn_max_ext_fault"
@@ -223,12 +231,19 @@ if [ "$x64fn_half_fault" -gt "$x64fn_max_half_fault" ]; then
   fail=1
 fi
 x64fn_floor=$(be_floor)
-if [ "$x64fn_n" = 0 ] || [ "$x64fn_n" -lt "$x64fn_floor" ]; then
+if [ "$x64fn_n" = 0 ]; then
+  echo "stage1-be-gate: x64fn: 0 fns built"
+  fail=1
+elif [ "${BE_N:-1}" -eq 1 ] && [ "$x64fn_n" -lt "$x64fn_floor" ]; then
   echo "stage1-be-gate: x64fn: $x64fn_n fns built, the floor is $x64fn_floor"
   fail=1
 fi
-if [ "$x64fn_have" -lt "$x64fn_floor_corpus" ] || [ "$x64fn_have_set" -lt "$x64fn_floor_set" ]; then
-  echo "stage1-be-gate: x64fn: built $x64fn_have corpus texts and $x64fn_have_set of the set, the floors are $x64fn_floor_corpus and $x64fn_floor_set"
+if [ "${BE_N:-1}" -eq 1 ] && [ "$x64fn_have" -lt "$x64fn_floor_corpus" ]; then
+  echo "stage1-be-gate: x64fn: built $x64fn_have corpus texts, the floor is $x64fn_floor_corpus"
+  fail=1
+fi
+if [ "${BE_K:-1}" -eq 1 ] && [ "$x64fn_have_set" -lt "$x64fn_floor_set" ]; then
+  echo "stage1-be-gate: x64fn: built $x64fn_have_set of the set, the floor is $x64fn_floor_set"
   fail=1
 fi
 fi

@@ -102,6 +102,44 @@ if [ "${1:-}" = "--one" ]; then
   exit 0
 fi
 
+if [ "${1:-}" = "--one-target" ]; then
+  d_dbg="$OUT/w/$2/$3-debug"
+  d_rel="$OUT/w/$2/$3-release"
+  root="$4"
+  if [ "$CORPUS_SRC" = stage1 ]; then
+    corpus_bin="$STAGE1"
+  else
+    corpus_bin="$S0"
+  fi
+  mkdir -p "$d_dbg" "$d_rel"
+  rm -f "$d_dbg/ir.txt" "$d_rel/opt.txt"
+  corpus_dump_as "$CORPUS_SRC" "$corpus_bin" "$root" "$d_dbg" "$3" debug --dump=ir
+  if [ -f "$d_dbg/ir.txt" ]; then
+    corpus_dump_as "$CORPUS_SRC" "$corpus_bin" "$root" "$d_rel" "$3" release --release --dump=opt
+  fi
+  exit 0
+fi
+
+BE_SHARD="1/1"
+if [ "${1:-}" = "--shard" ]; then
+  [ "$#" -ge 2 ] || { echo "stage1-be-gate: --shard requires K/N" >&2; exit 2; }
+  BE_SHARD="$2"
+  shift 2
+else
+  case "${1:-}" in
+    [0-9]*/[0-9]*)
+      BE_SHARD="$1"
+      shift
+      ;;
+  esac
+fi
+BE_K="${BE_SHARD%/*}"
+BE_N="${BE_SHARD#*/}"
+if [ "$BE_SHARD" != "$BE_K/$BE_N" ] || ! printf '%s\n' "$BE_K" | grep -qE '^[1-9][0-9]*$' || ! printf '%s\n' "$BE_N" | grep -qE '^[1-9][0-9]*$' || [ "$BE_K" -gt "$BE_N" ]; then
+  echo "stage1-be-gate: bad shard \`$BE_SHARD\`: want K/N with 1 <= K <= N" >&2
+  exit 2
+fi
+
 run_units="${*:-$UNITS}"
 for u in $run_units; do
   case " $UNITS " in
@@ -173,9 +211,71 @@ need_corpus=0
 for u in $run_units; do
   case " $NO_CORPUS " in *" $u "*) ;; *) need_corpus=1 ;; esac
 done
+be_manifest_finish() {
+  _bm_unit="$1"
+  _bm_tmp="$2"
+  _bm_all_roots="$3"
+  _bm_part_roots="$4"
+  _bm_tgts="$5"
+  _bm_modes="$6"
+  _bm_fixed="$7"
+  _bm_common="$8"
+  if [ "${STAVE_GOLDEN:-off}" = off ]; then
+    return 0
+  fi
+  if [ "$BE_N" -eq 1 ]; then
+    golden_manifest_finish be "$_bm_unit.sha" "$_bm_tmp"
+    return $?
+  fi
+  awk -v root="$ROOT/" -v ts="$_bm_tgts" -v ms="$_bm_modes" '
+    {
+      r = $2
+      if (index(r, root) == 1) r = substr(r, length(root) + 1)
+      nt = split(ts, ta, " ")
+      nm = split(ms, ma, " ")
+      for (i = 1; i <= nt; i++) for (j = 1; j <= nm; j++) print ta[i] "/" ma[j] "/" r "/"
+    }' "$_bm_all_roots" > "$_bm_tmp.all.raw"
+  awk -v root="$ROOT/" -v ts="$_bm_tgts" -v ms="$_bm_modes" '
+    {
+      r = $2
+      if (index(r, root) == 1) r = substr(r, length(root) + 1)
+      nt = split(ts, ta, " ")
+      nm = split(ms, ma, " ")
+      for (i = 1; i <= nt; i++) for (j = 1; j <= nm; j++) print ta[i] "/" ma[j] "/" r "/"
+    }' "$_bm_part_roots" > "$_bm_tmp.part.raw"
+  for _bm_p in $_bm_fixed; do
+    printf '%s\n' "$_bm_p" >> "$_bm_tmp.all.raw"
+    if [ "$BE_K" -eq 1 ]; then printf '%s\n' "$_bm_p" >> "$_bm_tmp.part.raw"; fi
+  done
+  for _bm_p in $_bm_common; do
+    printf '%s\n' "$_bm_p" >> "$_bm_tmp.all.raw"
+    printf '%s\n' "$_bm_p" >> "$_bm_tmp.part.raw"
+  done
+  LC_ALL=C sort -u "$_bm_tmp.all.raw" > "$_bm_tmp.all"
+  LC_ALL=C sort -u "$_bm_tmp.part.raw" > "$_bm_tmp.part"
+  rm -f "$_bm_tmp.all.raw" "$_bm_tmp.part.raw"
+  golden_manifest_finish be "$_bm_unit-$BE_K-of-$BE_N.sha" "$_bm_tmp" "$_bm_unit.keys" 1 "$_bm_tmp.part" "$_bm_tmp.all"
+}
+
 if [ "$need_corpus" = 1 ]; then
+  ALL_LIST="$OUT/roots-all.txt"
   LIST="$OUT/roots.txt"
-  corpus_roots "$OUT" | grep -v -E '/tests/conformance/gpu(/|$)' | awk '{ print NR, $0 }' > "$LIST"
+  corpus_roots "$OUT" | grep -v -E '/tests/conformance/gpu(/|$)' | awk '{ print NR, $0 }' > "$ALL_LIST"
+  awk -v k="$BE_K" -v n="$BE_N" -v heavy="$ROOT/compiler" -v hw=250 '
+    { id[NR] = $1; root[NR] = $2; if ($2 == heavy) h = NR }
+    END {
+      for (i = 1; i <= n; i++) load[i] = 0
+      if (h == "") h = 0
+      for (j = 0; j <= NR; j++) {
+        r = j
+        if (j == 0) r = h
+        if (r == 0 || (j > 0 && r == h)) continue
+        b = 1
+        for (i = 2; i <= n; i++) if (load[i] < load[b]) b = i
+        load[b] += (r == h) ? hw : 1
+        if (b == k) print id[r], root[r]
+      }
+    }' "$ALL_LIST" > "$LIST"
   start=$(date +%s)
   if [ "${STAVE_BE_CORPUS:-}" = keep ] && [ -d "$OUT/w" ] && [ -f "$OUT/result.txt" ]; then
     kept_src=missing
@@ -184,6 +284,14 @@ if [ "$need_corpus" = 1 ]; then
     fi
     if [ "$kept_src" != "$CORPUS_SRC" ]; then
       echo "stage1-be-gate: kept corpus in $OUT/w is from \`$kept_src\`, cannot reuse for STAVE_BE_CORPUS_SRC=\`$CORPUS_SRC\`" >&2
+      exit 2
+    fi
+    kept_shard=missing
+    if [ -f "$OUT/corpus.shard" ]; then
+      kept_shard=$(cat "$OUT/corpus.shard")
+    fi
+    if [ "$kept_shard" != "$BE_SHARD" ]; then
+      echo "stage1-be-gate: kept corpus in $OUT/w is from shard \`$kept_shard\`, cannot reuse for \`$BE_SHARD\`" >&2
       exit 2
     fi
     kept_targets=""
@@ -199,33 +307,54 @@ if [ "$need_corpus" = 1 ]; then
           ;;
       esac
     done
-    echo "stage1-be-gate: corpus of an earlier run kept (source: $CORPUS_SRC)"
+    echo "stage1-be-gate: corpus of an earlier run kept (source: $CORPUS_SRC, shard: $BE_SHARD)"
   else
     if [ "$CORPUS_SRC" = stage1 ]; then
       be_stage1
     fi
-    # the units find their inputs below w/: nothing of an earlier run may be left there
-    rm -rf "$OUT/w" "$OUT/corpus.src" "$OUT/corpus.targets"
-    awk -v ts="$TARGETS" '{ n = split(ts, t, " "); for (i = 1; i <= n; i++) {
-      print $1, t[i], "debug", $2; print $1, t[i], "release", $2 } }' "$LIST" > "$OUT/jobs.txt"
-    # the stage1 package's jobs run for minutes: started first, the other roots run beside them
-    { awk -v heavy="$ROOT/compiler" '$4 == heavy' "$OUT/jobs.txt"; awk -v heavy="$ROOT/compiler" '$4 != heavy' "$OUT/jobs.txt"; } |
-      xargs -P "${STAVE_JOBS:-$(nproc)}" -L 1 sh "$0" --one > "$OUT/result.txt"
+    rm -rf "$OUT/w" "$OUT/corpus.src" "$OUT/corpus.targets" "$OUT/corpus.shard"
+    awk -v ts="$TARGETS" -v heavy="$ROOT/compiler" -v bench="$ROOT/bench/" -v out="$OUT" '
+      {
+        n = split(ts, t, " ")
+        if ($2 == heavy) {
+          for (i = 1; i <= n; i++) {
+            print "--one", $1, t[i], "debug", $2 > (out "/jobs.0")
+            print "--one", $1, t[i], "release", $2 > (out "/jobs.0")
+          }
+        } else if (index($2, bench) == 1) {
+          for (i = 1; i <= n; i++) {
+            print "--one", $1, t[i], "debug", $2 > (out "/jobs.1")
+            print "--one", $1, t[i], "release", $2 > (out "/jobs.1")
+          }
+        } else {
+          for (i = 1; i <= n; i++) print "--one-target", $1, t[i], $2 > (out "/jobs.2")
+        }
+      }' "$LIST"
+    : > "$OUT/jobs.txt"
+    for _jf in "$OUT/jobs.0" "$OUT/jobs.1" "$OUT/jobs.2"; do
+      if [ -f "$_jf" ]; then
+        cat "$_jf" >> "$OUT/jobs.txt"
+        rm -f "$_jf"
+      fi
+    done
+    xargs -P "${STAVE_JOBS:-$(nproc)}" -L 1 sh "$0" < "$OUT/jobs.txt" > "$OUT/result.txt"
     printf '%s\n' "$CORPUS_SRC" > "$OUT/corpus.src"
     printf '%s\n' "$TARGETS" > "$OUT/corpus.targets"
+    printf '%s\n' "$BE_SHARD" > "$OUT/corpus.shard"
   fi
   end=$(date +%s)
   ices=$(grep -c '^ICE' "$OUT/result.txt" || true)
   for t in $TARGETS; do
     echo "stage1-be-gate: $t: $(corpus_texts "$t" debug ir | wc -l) ir texts (debug), $(corpus_texts "$t" release opt | wc -l) opt texts (release)"
   done
-  echo "stage1-be-gate: corpus from $(wc -l < "$LIST") roots, $((end - start)) s; $ices $CORPUS_SRC runs ended in a compiler bug"
+  echo "stage1-be-gate: corpus from $(wc -l < "$LIST") roots (shard $BE_SHARD), $((end - start)) s; $ices $CORPUS_SRC runs ended in a compiler bug"
   if [ "$ices" != 0 ]; then
     cat "$OUT/result.txt"
     fail=1
   fi
 fi
 
+be_obj_ran=0
 for u in $run_units; do
   . "$ROOT/tools/ci-step/be-gate/$u.sh"
 done

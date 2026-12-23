@@ -122,6 +122,7 @@ else
 fi
 a64fn_manifest="$a64fn_dir/manifest.tmp"
 golden_manifest_init "$a64fn_manifest"
+: > "$a64fn_dir/add.list"
 a64fn_have=0
 a64fn_have_set=0
 a64fn_n=0
@@ -154,17 +155,18 @@ while read -r a64fn_in a64fn_s1 a64fn_key; do
     a64fn_cnt=$(grep -c -E '^fn [0-9]+ [0-9]+$' "$a64fn_s1" || true)
     a64fn_n=$((a64fn_n + a64fn_cnt))
     if [ "$a64fn_k" -le "$a64fn_ncorpus" ]; then a64fn_have=$((a64fn_have + 1)); else a64fn_have_set=$((a64fn_have_set + 1)); fi
-    golden_manifest_add "$a64fn_manifest" "$a64fn_key" "$a64fn_s1" || fail=1
+    printf '%s\t%s\n' "$a64fn_key" "$a64fn_s1" >> "$a64fn_dir/add.list"
   elif [ "$a64fn_k" -le "$a64fn_ncorpus" ] && [ "$a64fn_x" = 1 ]; then
     a64fn_ref=$((a64fn_ref + 1))
     awk -v old="$a64fn_in" -v rep="$a64fn_key" '
       { while ((idx = index($0, old)) > 0) $0 = substr($0, 1, idx - 1) rep substr($0, idx + length(old)); print }' "$a64fn_s1.err" > "$a64fn_s1.err.norm"
-    golden_manifest_add "$a64fn_manifest" "$a64fn_key.err" "$a64fn_s1.err.norm" || fail=1
+    printf '%s\t%s\n' "$a64fn_key.err" "$a64fn_s1.err.norm" >> "$a64fn_dir/add.list"
   else
     echo "stage1-be-gate: a64fn: $a64fn_in ($a64fn_key) exited $a64fn_x: $(head -n 1 "$a64fn_s1.err" 2>/dev/null)"
     fail=1
   fi
 done < "$a64fn_dir/keys.txt"
+golden_manifest_add_list "$a64fn_manifest" "$a64fn_dir/add.list" || fail=1
 golden_manifest_finish be a64fn.sha "$a64fn_manifest" || fail=1
 echo "stage1-be-gate: a64fn: $a64fn_n fns built ($a64fn_have corpus texts, $a64fn_have_set of the set, $a64fn_ref refused, $a64fn_unsup unsupported, $a64fn_ext_fault extern-body faults, $a64fn_bad unexpected)"
 a64fn_floor=$(a64fn_floor_fn)

@@ -40,83 +40,26 @@
 set -eu
 
 usage() {
-  echo "usage: golden-items.sh DUMP_FILE" >&2
+  echo "usage: golden-items.sh DUMP_FILE | --queue QUEUE_FILE OUT_FILE" >&2
   exit 2
 }
-[ "$#" = 1 ] || usage
-f=$1
-[ -f "$f" ] || usage
-[ -s "$f" ] || exit 0
+QUEUE_MODE=0
+if [ "${1:-}" = "--queue" ]; then
+  [ "$#" = 3 ] || usage
+  QUEUE_MODE=1
+  QFILE=$2
+  OFILE=$3
+  [ -f "$QFILE" ] || usage
+else
+  [ "$#" = 1 ] || usage
+  f=$1
+  [ -f "$f" ] || usage
+  [ -s "$f" ] || exit 0
+fi
 
 export LC_ALL=C
-dir=$(dirname "$f")
-base=$(basename "$f")
-head1=$(head -c 64 "$f" | tr -d '\000' | head -n 1)
 
-# ir_for DUMP SUFFIX...: the IR text DUMP was made from, DUMP without SUFFIX plus `.txt` or `.ir`.
-ir_for() {
-  _d=$1
-  shift
-  for _s in "$@"; do
-    case "$_d" in
-      *"$_s")
-        for _e in .txt .ir; do
-          if [ -f "${_d%"$_s"}$_e" ]; then
-            printf '%s\n' "${_d%"$_s"}$_e"
-            return 0
-          fi
-        done
-        ;;
-    esac
-  done
-  return 1
-}
-
-case "$head1" in
-  "stave.ir "*) fmt=ir; set -- "$f" "$f" ;;
-  "objin "*)
-    fmt=objin
-    if ctx=$(ir_for "$f" .s1.objin .rt.objin .objin); then set -- "$ctx" "$f" "$f"; else set -- "$f" "$f"; fi
-    ;;
-  "fns "*) fmt=fns; ctx=$(ir_for "$f" .s1.fns .fns) || exit 0; set -- "$ctx" "$f" ;;
-  "plan "*) fmt=plan; ctx=$(ir_for "$f" .s1.plan .plan) || exit 0; set -- "$ctx" "$f" ;;
-  "types "*) fmt=layout; ctx=$(ir_for "$f" .layout1 .layout0 .layout) || exit 0; set -- "$ctx" "$f" ;;
-  *)
-    case "$base" in
-      tokens.txt | items.txt | ast.txt | names.txt | types.txt | borrow.txt | sigs.txt | mir.txt | flow.txt)
-        for s in strings sigs items; do [ -f "$dir/$s.txt" ] || exit 0; done
-        fmt=fe
-        set -- "$dir/strings.txt" "$dir/sigs.txt" "$dir/items.txt" "$f"
-        ;;
-      *) exit 0 ;;
-    esac
-    ;;
-esac
-kind=${base%.txt}
-# GOLDEN_ITEM_KINDS, when set, lists the kinds to split (`ir`, `objin`, `fns`, `plan`, `layout`,
-# or a front-end dump name); a dump of any other kind has no items.
-if [ "${GOLDEN_ITEM_KINDS+set}" = set ]; then
-  case "$fmt" in fe) k=$kind ;; *) k=$fmt ;; esac
-  case " $GOLDEN_ITEM_KINDS " in *" $k "*) ;; *) exit 0 ;; esac
-fi
-
-if command -v sha256sum >/dev/null 2>&1; then
-  SHA="sha256sum"
-elif command -v shasum >/dev/null 2>&1; then
-  SHA="shasum -a 256"
-else
-  echo "golden-items: neither sha256sum nor shasum found" >&2
-  exit 1
-fi
-
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/golden-items.XXXXXX")
-trap 'rm -rf "$tmp"' EXIT
-trap 'exit 1' INT TERM
-mkdir "$tmp/i"
-
-# Pass structure: every file but the last is context (fi counts files), the last is the dump.
-# The IR text is read twice: its tables first, then its items.
-awk -v fmt="$fmt" -v kind="$kind" -v tmp="$tmp/i" -v lst="$tmp/list" -v nfiles="$#" '
+AWK_PROG='
 function san(k) { gsub(/[ \t]+/, "_", k); gsub(/#/, "_", k); return k }
 # A type key text can grow with the depth of the type (a fn type of fn types doubles per level),
 # so a component longer than 120 bytes is written as a hash of its text, and a key longer than
@@ -135,11 +78,11 @@ function ibegin(k) {
   k = san(k)
   if (length(k) > 200) k = substr(k, 1, 120) "~" hsh(k)
   if (k in seen) { seen[k]++; k = k "~" seen[k] } else seen[k] = 1
-  ni++; ipath = tmp "/" ni; ikey = k; ibytes = 0; iopen = 1
-  printf "" > ipath
+  iopen = 1
+  printf "=%s\n", k
 }
-function iline(s) { if (!iopen) ibegin("misc"); print s > ipath; ibytes += length(s) + 1 }
-function iend() { if (iopen) { close(ipath); print ni "\t" ikey "\t" ibytes > lst; iopen = 0 } }
+function iline(s) { if (!iopen) ibegin("misc"); printf "+%d\n%s\n", length(s) + 1, s }
+function iend() { iopen = 0 }
 
 # nz S TAB: S with its id tokens rewritten; TAB names the type table (`` for none).
 function nz(s, tab,   out, tok, c) {
@@ -648,11 +591,218 @@ END {
   if (fmt == "fe" && kind == "sigs") for (k in sigbuf) { ibegin("module:" k); iline(substr(sigbuf[k], 1, length(sigbuf[k]) - 1)) }
   iend()
 }
-' "$@"
+'
 
-[ -s "$tmp/list" ] || exit 0
-(cd "$tmp/i" && find . -type f -exec $SHA {} +) >"$tmp/sums"
-awk -F'\t' '
-  FNR == NR { k[$1] = $2; b[$1] = $3; next }
-  { h = $1; sub(/ .*/, "", h); n = $0; sub(/^[^ ]+ +\*?(\.\/)?/, "", n); if (n in k) print k[n] " " h " " b[n] }
-' "$tmp/list" "$tmp/sums" | sort
+GOLDEN_ITEMS_AWK="$AWK_PROG" exec python3 - "$QUEUE_MODE" "${f:-}" "${QFILE:-}" "${OFILE:-}" <<'PY'
+import hashlib
+import os
+import subprocess
+import sys
+
+queue_mode = sys.argv[1] == "1"
+single_file = sys.argv[2]
+qfile = sys.argv[3]
+ofile = sys.argv[4]
+awk_prog = os.environ["GOLDEN_ITEMS_AWK"]
+kinds_env = os.environ.get("GOLDEN_ITEM_KINDS")
+kinds_set = set(kinds_env.split()) if kinds_env is not None else None
+hex_n = int(os.environ.get("GOLDEN_ITEM_HEX", "16") or "16")
+fe_names = {
+    "tokens.txt",
+    "items.txt",
+    "ast.txt",
+    "names.txt",
+    "types.txt",
+    "borrow.txt",
+    "sigs.txt",
+    "mir.txt",
+    "flow.txt",
+}
+
+
+def ir_for(path, suffixes):
+    for s in suffixes:
+        if path.endswith(s):
+            stem = path[: -len(s)]
+            for ext in (".txt", ".ir"):
+                cand = stem + ext
+                if os.path.isfile(cand):
+                    return cand
+    return None
+
+
+def classify(path):
+    if not os.path.isfile(path) or os.path.getsize(path) == 0:
+        return None
+    with open(path, "rb") as fh:
+        head = fh.read(64).replace(b"\x00", b"")
+    head1 = head.split(b"\n", 1)[0].decode("latin1")
+    dname = os.path.dirname(path) or "."
+    base = os.path.basename(path)
+    if head1.startswith("stave.ir "):
+        fmt = "ir"
+        args = [path, path]
+    elif head1.startswith("objin "):
+        fmt = "objin"
+        ctx = ir_for(path, (".s1.objin", ".rt.objin", ".objin"))
+        args = [ctx, path, path] if ctx else [path, path]
+    elif head1.startswith("fns "):
+        fmt = "fns"
+        ctx = ir_for(path, (".s1.fns", ".fns"))
+        if not ctx:
+            return None
+        args = [ctx, path]
+    elif head1.startswith("plan "):
+        fmt = "plan"
+        ctx = ir_for(path, (".s1.plan", ".plan"))
+        if not ctx:
+            return None
+        args = [ctx, path]
+    elif head1.startswith("types "):
+        fmt = "layout"
+        ctx = ir_for(path, (".layout1", ".layout0", ".layout"))
+        if not ctx:
+            return None
+        args = [ctx, path]
+    elif base in fe_names:
+        ctxs = [os.path.join(dname, name) for name in ("strings.txt", "sigs.txt", "items.txt")]
+        if not all(os.path.isfile(c) for c in ctxs):
+            return None
+        fmt = "fe"
+        args = ctxs + [path]
+    else:
+        return None
+    kind = base[:-4] if base.endswith(".txt") else base
+    if kinds_set is not None:
+        check_k = kind if fmt == "fe" else fmt
+        if check_k not in kinds_set:
+            return None
+    return fmt, kind, args
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def split_file(path):
+    info = classify(path)
+    if info is None:
+        return []
+    fmt, kind, args = info
+    env = os.environ.copy()
+    env.pop("GOLDEN_ITEMS_AWK", None)
+    env["LC_ALL"] = "C"
+    cmd = [
+        "awk",
+        "-v",
+        f"fmt={fmt}",
+        "-v",
+        f"kind={kind}",
+        "-v",
+        f"nfiles={len(args)}",
+        awk_prog,
+    ] + args
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, env=env)
+    items = []
+    cur_key = None
+    cur_hash = None
+    cur_bytes = 0
+    stdout = proc.stdout
+    try:
+        while True:
+            line = stdout.readline()
+            if not line:
+                break
+            if line.startswith(b"="):
+                if cur_key is not None:
+                    items.append((cur_key, cur_hash.hexdigest(), cur_bytes))
+                cur_key = line[1:].rstrip(b"\r\n").decode("latin1")
+                cur_hash = hashlib.sha256()
+                cur_bytes = 0
+            elif line.startswith(b"+"):
+                if cur_key is None:
+                    sys.stderr.write(f"golden-items: stray chunk in {path}\n")
+                    proc.kill()
+                    proc.wait()
+                    sys.exit(1)
+                try:
+                    klen = int(line[1:].strip())
+                except ValueError:
+                    sys.stderr.write(f"golden-items: bad chunk length in {path}\n")
+                    proc.kill()
+                    proc.wait()
+                    sys.exit(1)
+                chunk = stdout.read(klen)
+                if len(chunk) != klen:
+                    sys.stderr.write(f"golden-items: truncated chunk in {path}\n")
+                    proc.kill()
+                    proc.wait()
+                    sys.exit(1)
+                cur_hash.update(chunk)
+                cur_bytes += klen
+            else:
+                sys.stderr.write(f"golden-items: bad frame in {path}\n")
+                proc.kill()
+                proc.wait()
+                sys.exit(1)
+    finally:
+        stdout.close()
+    rc = proc.wait()
+    if rc != 0:
+        sys.stderr.write(f"golden-items: awk failed ({rc}) on {path}\n")
+        sys.exit(1)
+    if cur_key is not None:
+        items.append((cur_key, cur_hash.hexdigest(), cur_bytes))
+    return items
+
+
+if not queue_mode:
+    items = split_file(single_file)
+    lines = [f"{ikey} {isha} {ibytes}\n" for ikey, isha, ibytes in items]
+    lines.sort()
+    sys.stdout.write("".join(lines))
+else:
+    base_map = {}
+    base_file = os.environ.get("STAVE_BASE_MANIFEST_FILE", "")
+    if base_file and os.path.isfile(base_file):
+        with open(base_file, "r", encoding="latin1") as fh:
+            for raw in fh:
+                parts = raw.split()
+                if len(parts) == 3:
+                    base_map[parts[0]] = parts[1]
+    out_lines = []
+    with open(qfile, "r", encoding="latin1") as fh:
+        for raw in fh:
+            raw = raw.rstrip("\r\n")
+            if not raw:
+                continue
+            parts = raw.split("\t", 2)
+            if len(parts) != 3:
+                sys.stderr.write(f"golden-items: bad queue line in {qfile}: {raw}\n")
+                sys.exit(1)
+            dkey, exp_sha, fpath = parts
+            if base_map.get(dkey) == exp_sha:
+                continue
+            items = split_file(fpath)
+            if not items:
+                continue
+            if sha256_file(fpath) != exp_sha:
+                sys.stderr.write(
+                    f"golden_manifest_items: {fpath} changed after golden_manifest_add hashed it\n"
+                )
+                sys.exit(1)
+            dump_lines = [
+                f"{dkey}#{ikey} {isha[:hex_n]} {ibytes}\n" for ikey, isha, ibytes in items
+            ]
+            dump_lines.sort()
+            out_lines.extend(dump_lines)
+    with open(ofile, "w", encoding="latin1") as out_fh:
+        out_fh.write("".join(out_lines))
+PY

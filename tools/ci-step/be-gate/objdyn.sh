@@ -7,6 +7,9 @@
 #     the lines it marks absent; when T.readelf exists, `readelf -lWdr --dyn-syms FILE` equals it
 #     (STAVE_BLESS=1 rewrites every T.readelf);
 #   - on an x86-64 host, FILE runs and exits 0 (each program checks what it loaded itself).
+if [ "${BE_K:-1}" -gt 1 ]; then
+  echo "stage1-be-gate: objdyn: skipped on shard ${BE_SHARD:-$BE_K/${BE_N:-?}}"
+else
 objdyn_dir="$OUT/objdyn"
 mkdir -p "$objdyn_dir"
 objdyn_n=0
@@ -166,4 +169,5 @@ if [ "$STAVE_GOLDEN" != off ]; then
   printf 'stage1-be-gate: objdyn: %s compared, %s equal, %s ran\n' "$objdyn_n" "$objdyn_eq" "$objdyn_ran" >> "$objdyn_dir/transcript.txt"
   golden_manifest_add "$objdyn_dir/manifest.tmp" "transcript.txt" "$objdyn_dir/transcript.txt" || fail=1
   golden_manifest_finish be objdyn.sha "$objdyn_dir/manifest.tmp" || fail=1
+fi
 fi

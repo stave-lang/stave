@@ -62,6 +62,38 @@ export STAVE_STD_DIR="$ROOT"
 . "$ROOT/tools/ci-step/corpus-lib.sh"
 MUTANTS="${STAVE_IR_MUTANTS:-4000}"
 
+if [ "${1:-}" = "--one-mode" ]; then
+  d="$OUT/w/$2"
+  t="$3"
+  m="$4"
+  root="$5"
+  mkdir -p "$d/$t-$m"
+  rm -f "$d/$t-$m/lir.txt" "$d/$t-$m/ir.txt" "$d/$t-$m/opt.txt"
+  if [ "$m" = release ]; then
+    corpus_dump_as stage1 "$S1" "$root" "$d/$t-$m" "$t" "$m" --release --dump=lir,ir,opt
+  else
+    corpus_dump_as stage1 "$S1" "$root" "$d/$t-$m" "$t" "$m" --dump=lir,ir
+  fi
+  for lv in lir ir opt; do
+    f="$d/$t-$m/$lv.txt"
+    [ -f "$f" ] || continue
+    if [ ! -s "$f" ]; then
+      echo "EMPTY $t $m $lv $f"
+      continue
+    fi
+    if "$S1" ir fmt "$f" > "$f.s1" 2> "$f.err"; then
+      if cmp -s "$f" "$f.s1"; then
+        echo "SAME $t $m $lv $(wc -c < "$f") $f"
+      else
+        echo "DIFF $t $m $lv $f (first: $(cmp "$f" "$f.s1" 2>&1 | head -1))"
+      fi
+    else
+      echo "FAIL $t $m $lv $f ($(head -c 300 "$f.err"))"
+    fi
+  done
+  exit 0
+fi
+
 if [ "${1:-}" = "--one" ]; then
   d="$OUT/w/$2"
   root="$3"
@@ -70,11 +102,10 @@ if [ "${1:-}" = "--one" ]; then
       mkdir -p "$d/$t-$m"
       rm -f "$d/$t-$m/lir.txt" "$d/$t-$m/ir.txt" "$d/$t-$m/opt.txt"
     done
-    for m in debug release; do
-      if [ "$m" = release ]; then flags="--release --dump=lir,ir,opt"; else flags="--dump=lir,ir"; fi
-      # shellcheck disable=SC2086
-      corpus_dump_as stage1 "$S1" "$root" "$d/$t-$m" "$t" "$m" $flags
-    done
+    corpus_dump_as stage1 "$S1" "$root" "$d/$t-debug" "$t" debug --dump=lir,ir
+    if [ -f "$d/$t-debug/lir.txt" ] || [ -f "$d/$t-debug/ir.txt" ]; then
+      corpus_dump_as stage1 "$S1" "$root" "$d/$t-release" "$t" release --release --dump=lir,ir,opt
+    fi
     for m in debug release; do
       for lv in lir ir opt; do
         f="$d/$t-$m/$lv.txt"
@@ -288,8 +319,31 @@ awk -v k="$K" -v n="$N" -v heavy="$ROOT/compiler" -v hw=250 '
 
 # the later stages find their inputs below w/: nothing of an earlier run may be left there
 rm -rf "$OUT/w"
+awk -v heavy="$ROOT/compiler" -v bench="$ROOT/bench/" -v out="$OUT" '
+  {
+    if ($2 == heavy) {
+      print "--one-mode", $1, "x86_64-linux", "release", $2 > (out "/jobs.0")
+      print "--one-mode", $1, "aarch64-linux", "release", $2 > (out "/jobs.0")
+      print "--one-mode", $1, "x86_64-linux", "debug", $2 > (out "/jobs.0")
+      print "--one-mode", $1, "aarch64-linux", "debug", $2 > (out "/jobs.0")
+    } else if (index($2, bench) == 1) {
+      print "--one-mode", $1, "x86_64-linux", "release", $2 > (out "/jobs.1")
+      print "--one-mode", $1, "aarch64-linux", "release", $2 > (out "/jobs.1")
+      print "--one-mode", $1, "x86_64-linux", "debug", $2 > (out "/jobs.1")
+      print "--one-mode", $1, "aarch64-linux", "debug", $2 > (out "/jobs.1")
+    } else {
+      print "--one", $1, $2 > (out "/jobs.2")
+    }
+  }' "$LIST"
+: > "$OUT/jobs.txt"
+for _jf in "$OUT/jobs.0" "$OUT/jobs.1" "$OUT/jobs.2"; do
+  if [ -f "$_jf" ]; then
+    cat "$_jf" >> "$OUT/jobs.txt"
+    rm -f "$_jf"
+  fi
+done
 start=$(date +%s)
-xargs -P "${STAVE_JOBS:-$(nproc)}" -L 1 sh "$0" --one < "$LIST" > "$OUT/result.txt"
+xargs -P "${STAVE_JOBS:-$(nproc)}" -L 1 sh "$0" < "$OUT/jobs.txt" > "$OUT/result.txt"
 end=$(date +%s)
 runs=$(wc -l < "$LIST")
 for t in x86_64-linux aarch64-linux; do
@@ -328,10 +382,7 @@ LC_ALL=C awk -v root="$ROOT/" -v out="$OUT/w/" '
     print name[r] "/" rest "\t" f
   }
 ' "$LIST" "$OUT/result.txt" | LC_ALL=C sort > "$OUT/roundtrip.list"
-while IFS='	' read -r key file; do
-  [ -n "$key" ] || continue
-  golden_manifest_add "$OUT/roundtrip.tmp" "$key" "$file" || fail=1
-done < "$OUT/roundtrip.list"
+golden_manifest_add_list "$OUT/roundtrip.tmp" "$OUT/roundtrip.list" || fail=1
 # The key set (ROOT/TARGET-MODE/DUMP) is one golden for all shards, a line per root: a text that
 # turns EMPTY or is no longer written drops its key. A shard checks the lines of its own roots,
 # so adding a root moves no line between files.
@@ -343,7 +394,12 @@ golden_manifest_finish ir "$RT_MANIFEST" "$OUT/roundtrip.tmp" roundtrip.keys 2 "
 
 # Lowered -> checked (`stage1 ir elide`): on every non-empty `lir.txt` of the round trip that has
 # an `ir.txt` dump beside it, `stage1 ir elide` exits 0 and equals `ir.txt` byte for byte.
-find "$OUT/w" -name 'lir.txt' -size +0 | LC_ALL=C sort > "$OUT/elide-inputs.txt"
+find "$OUT/w" -name 'lir.txt' -size +0 | python3 -c '
+import os, sys
+paths = [l.rstrip("\n") for l in sys.stdin if l.strip()]
+paths.sort(key=lambda p: (-os.path.getsize(p), p))
+sys.stdout.write("".join(p + "\n" for p in paths))
+' > "$OUT/elide-inputs.txt"
 elide_t0=$(date +%s)
 xargs -P "${STAVE_JOBS:-$(nproc)}" -I '{}' sh -c '
   d="$(dirname "$2")"
@@ -380,7 +436,12 @@ if grep -v '^SAME' "$OUT/elide.txt"; then fail=1; fi
 # Base passes (opt-passes.md section 9 "Base"): `stage1 ir opt --passes=base` on every `release`
 # `ir` text of the round trip exits 0; on every tests/opt case with a `passes` file it equals the
 # case's `output.ir`.
-find "$OUT/w" -path '*-release/ir.txt' -size +0 | LC_ALL=C sort > "$OUT/base-inputs.txt"
+find "$OUT/w" -path '*-release/ir.txt' -size +0 | python3 -c '
+import os, sys
+paths = [l.rstrip("\n") for l in sys.stdin if l.strip()]
+paths.sort(key=lambda p: (-os.path.getsize(p), p))
+sys.stdout.write("".join(p + "\n" for p in paths))
+' > "$OUT/base-inputs.txt"
 xargs -P "${STAVE_JOBS:-$(nproc)}" -I '{}' sh -c '
   t=$(basename "$(dirname "$2")" | sed "s/-release\$//")
   if "$1" ir opt --passes=base "$2" > "$2.base" 2> "$2.base.err"; then
@@ -416,34 +477,22 @@ if [ -n "$bbig" ]; then
   echo "stage1-ir-gate: base passes on the largest release text $(wc -c < "$bbig") bytes ($bbig): stage1 ir opt --passes=base $(( (t2 - t1) / 1000000 )) ms"
 fi
 
-# Pipeline on the corpus (opt-passes.md section 9 "Gates"): on every `release` `checked` text of
-# the round trip, under the table's limits and under a second set that inlines more and over
-# several rounds, `stage1 ir opt --dump-phase=clean --verify-phases` (it stops after C*) and plain
-# `stage1 ir opt` (the output) exit 0.
 for set in table "rounds=3 threshold=100 cap=20000"; do
   lims=""
   if [ "$set" != table ]; then for l in $set; do lims="$lims --limit $l"; done; fi
-  for module in "after C*" output; do
-    flags="$lims"
-    checked="exit 0"
-    if [ "$module" != output ]; then
-      flags="--dump-phase=clean --verify-phases$lims"
-      checked="exit 0, verified at every phase"
+  flags="--verify-phases$lims"
+  start=$(date +%s)
+  xargs -P "${STAVE_JOBS:-$(nproc)}" -I '{}' sh -c '
+    o="$2.pipe"
+    if "$1" ir opt $3 "$2" > "$o" 2> "$o.err"; then
+      echo "OK $2"
+    else
+      echo "FAIL $2 (ir opt $3: $(head -c 300 "$o.err" | tr "\n" " "))"
     fi
-    start=$(date +%s)
-    xargs -P "${STAVE_JOBS:-$(nproc)}" -I '{}' sh -c '
-      o="$2.pipe"
-      # shellcheck disable=SC2086
-      if "$1" ir opt $3 "$2" > "$o" 2> "$o.err"; then
-        echo "OK $2"
-      else
-        echo "FAIL $2 (ir opt $3: $(head -c 300 "$o.err" | tr "\n" " "))"
-      fi
-      rm -f "$o"' sh "$S1" '{}' "$flags" < "$OUT/base-inputs.txt" > "$OUT/pipe.txt"
-    end=$(date +%s)
-    echo "stage1-ir-gate: opt pipeline ($set limits) on the corpus, module $module: $(grep -c '^OK' "$OUT/pipe.txt" || true) / $(wc -l < "$OUT/base-inputs.txt") release texts $checked, $((end - start)) s"
-    if grep -v '^OK' "$OUT/pipe.txt"; then fail=1; fi
-  done
+    rm -f "$o"' sh "$S1" '{}' "$flags" < "$OUT/base-inputs.txt" > "$OUT/pipe.txt"
+  end=$(date +%s)
+  echo "stage1-ir-gate: opt pipeline ($set limits) on the corpus: $(grep -c '^OK' "$OUT/pipe.txt" || true) / $(wc -l < "$OUT/base-inputs.txt") release texts exit 0, verified at every phase, $((end - start)) s"
+  if grep -v '^OK' "$OUT/pipe.txt"; then fail=1; fi
 done
 
 # the largest text: stage1 read + print time
@@ -500,16 +549,20 @@ else
     "$MDIR/stage1.txt" "$M1/recipes.txt" > "$MDIR/verdicts.tmp"; then
     LC_ALL=C sort "$MDIR/verdicts.tmp" > "$MDIR/verdicts-by-input.txt"
     golden_artifact ir "$MUT_FILE" "$MDIR/verdicts-by-input.txt" || fail=1
-    rm -rf "$MDIR/by-input"
-    mkdir -p "$MDIR/by-input"
     golden_manifest_init "$MDIR/mutants.tmp"
-    tab=$(printf '\t')
-    n=0
-    while IFS="$tab" read -r name letters; do
-      n=$((n + 1))
-      printf '%s\n' "$letters" > "$MDIR/by-input/$n"
-      golden_manifest_add "$MDIR/mutants.tmp" "$name" "$MDIR/by-input/$n" || fail=1
-    done < "$MDIR/verdicts-by-input.txt"
+    python3 - "$MDIR/verdicts-by-input.txt" "$MDIR/mutants.tmp" <<'PY'
+import hashlib
+import sys
+
+with open(sys.argv[1], "r", encoding="latin1") as inp, open(sys.argv[2], "w", encoding="latin1") as out:
+    for raw in inp:
+        raw = raw.rstrip("\r\n")
+        if not raw:
+            continue
+        name, letters = raw.split("\t", 1)
+        data = (letters + "\n").encode("latin1")
+        out.write(f"{name} {hashlib.sha256(data).hexdigest()} {len(data)}\n")
+PY
     golden_manifest_finish ir "$MUT_MANIFEST" "$MDIR/mutants.tmp" - || fail=1
   else
     fail=1

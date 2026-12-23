@@ -16,7 +16,7 @@ fi
 export PATH="$HOME/.cargo/bin:$PATH"
 step="${1:-}"; [ $# -gt 0 ] && shift
 usage() {
-  echo "usage: run.sh fmt|stave-fmt|clippy|build|test [ARGS]|stage1-rules|stage1-gate|stage1-fmt-gate|stage1-ir-gate [K/N]|stage1-irmut|stage1-opt-gate|stage1-be-gate [UNIT...]|stage1-selfhost-gate|stage1-run-test-gate|stage1-explain-gate|stage1-dump-goldens|stage1-guards [SECTION...]|differential [SECTION...]|stage1-conformance|seed fetch|verify|tools|cached-b|make|verify-rotation|stage1-test|gen|gen-check|gen-stale|lang-budget|dup-gate|check|check-gates|check-gates-rest|golden-guard|unsafe-diff|gpu-ptx-gate|gpu-run|gpu-sanitize|wasm-gate|native-lib-gate|agent-eval ARGS|bench [ARGS]|cargo ARGS" >&2
+  echo "usage: run.sh fmt|stave-fmt|clippy|build|test [ARGS]|stage1-rules|stage1-gate|stage1-fmt-gate|stage1-ir-gate [K/N]|stage1-irmut|stage1-opt-gate|stage1-be-gate [--shard K/N] [UNIT...]|stage1-selfhost-gate|stage1-run-test-gate|stage1-explain-gate|stage1-dump-goldens|stage1-guards [SECTION...]|differential [SECTION...]|stage1-conformance|seed fetch|verify|tools|cached-b|make|verify-rotation|stage1-test|gen|gen-check|gen-stale|lang-budget|dup-gate|quick|check|check-gates|check-gates-rest|golden-guard|unsafe-diff|gpu-ptx-gate|gpu-run|gpu-sanitize|wasm-gate|native-lib-gate|agent-eval ARGS|bench [ARGS]|cargo ARGS" >&2
   exit 2
 }
 # Sets s1_run to a stage1 built from this tree's sources. target/stage1-run/stave.key holds the
@@ -90,6 +90,22 @@ ensure_stage1_bin() {
     tstep seed verify release
     STAVE_STAGE1_BIN="$PWD/target/seed/verify/release/B"
     export STAVE_STAGE1_BIN
+  fi
+}
+ensure_stage1_tools() {
+  if [ -f "$PWD/tools/seed/SEED" ] && [ -x "$PWD/target/seed/verify/release/B" ]; then
+    if ( [ -z "${STAVE_BETOOL_BIN:-}" ] && [ ! -x "$PWD/target/seed/verify/release/betool" ] ) ||
+       ( [ -z "${STAVE_IRMUT_BIN:-}" ] && [ ! -x "$PWD/target/seed/verify/release/irmut" ] ); then
+      tstep seed tools
+    fi
+    if [ -z "${STAVE_BETOOL_BIN:-}" ] && [ -x "$PWD/target/seed/verify/release/betool" ]; then
+      STAVE_BETOOL_BIN="$PWD/target/seed/verify/release/betool"
+      export STAVE_BETOOL_BIN
+    fi
+    if [ -z "${STAVE_IRMUT_BIN:-}" ] && [ -x "$PWD/target/seed/verify/release/irmut" ]; then
+      STAVE_IRMUT_BIN="$PWD/target/seed/verify/release/irmut"
+      export STAVE_IRMUT_BIN
+    fi
   fi
 }
 case "$step" in
@@ -249,10 +265,60 @@ case "$step" in
            exit "$dup_rc" ;;
   # No hash manifest under tests/golden/ (they live in target/golden-manifest/; no build).
   golden-guard) ROOT="$PWD" sh -c '. tools/ci-step/golden-lib.sh && golden_hash_guard' ;;
+  quick)
+           ensure_stage1_bin
+           tstep golden-guard
+           tstep stage1-rules
+           tstep gen-stale
+           tstep lang-budget
+           _q_changed=$(git diff --name-only HEAD 2>/dev/null || true)
+           if [ -z "$_q_changed" ]; then
+             _q_changed=$(git diff --name-only HEAD~1 HEAD 2>/dev/null || true)
+           fi
+           _q_fmt=$(printf '%s\n' "$_q_changed" | awk '/^(std|runtime|runtime-wasm|compiler)\/.*\.stv$/' | while IFS= read -r _f; do [ -f "$_f" ] && printf '%s\n' "$_f"; done || true)
+           if [ -n "$_q_fmt" ]; then
+             _q_args=$(printf '%s\n' "$_q_fmt" | tr '\n' ' ')
+             run_stave fmt --check $_q_args
+           else
+             tstep stave-fmt
+           fi
+           tstep stage1-dump-goldens
+           _q_pkgs=""
+           _q_need_comp=0
+           _q_matched=0
+           while IFS= read -r _f; do
+             [ -n "$_f" ] || continue
+             case "$_f" in
+               compiler/src/*) _q_need_comp=1; _q_matched=1 ;;
+               compiler/prims/seq/* | compiler/prims/gpu/*)
+                 _p="${_f#compiler/}"
+                 _p="compiler/${_p%%/*}/$(printf '%s' "${_p#*/}" | cut -d/ -f1)"
+                 if [ -f "$_p/stave.toml" ]; then
+                   case " $_q_pkgs " in *" $_p "*) ;; *) _q_pkgs="$_q_pkgs $_p" ;; esac
+                   _q_matched=1
+                 fi
+                 ;;
+               compiler/*/*)
+                 _p="compiler/$(printf '%s' "${_f#compiler/}" | cut -d/ -f1)"
+                 if [ -f "$_p/stave.toml" ]; then
+                   case " $_q_pkgs " in *" $_p "*) ;; *) _q_pkgs="$_q_pkgs $_p" ;; esac
+                   _q_matched=1
+                 fi
+                 ;;
+             esac
+           done <<EOF
+$_q_changed
+EOF
+           for _p in $_q_pkgs; do
+             run_stave test "$_p"
+           done
+           if [ "$_q_need_comp" = 1 ] || [ "$_q_matched" = 0 ]; then
+             run_stave test compiler --shard 1/8
+           fi ;;
   check-gates-rest)
-           ensure_stage1_bin; tstep golden-guard; tstep stage1-rules; tstep stave-fmt; tstep stage1-fmt-gate; tstep stage1-explain-gate; tstep gen-stale; tstep lang-budget; tstep dup-gate; tstep stage1-irmut ;;
+           ensure_stage1_bin; ensure_stage1_tools; tstep golden-guard; tstep stage1-rules; tstep stave-fmt; tstep stage1-fmt-gate; tstep stage1-explain-gate; tstep gen-stale; tstep lang-budget; tstep dup-gate; tstep stage1-irmut; tstep stage1-dump-goldens ;;
   check-gates)
-           ensure_stage1_bin; "$0" check-gates-rest; tstep stage1-guards; tstep stage1-conformance; tstep stage1-gate; tstep stage1-test; tstep stage1-ir-gate; tstep stage1-opt-gate; tstep stage1-selfhost-gate; tstep stage1-run-test-gate; tstep stage1-dump-goldens; tstep stage1-be-gate obj objdyn plan layout x64fn x64mod irbuild stack x64enc x64vex x64evex a64enc a64simd a64mod a64fn a64run; tstep wasm-gate; tstep native-lib-gate; tstep differential ;;
+           ensure_stage1_bin; ensure_stage1_tools; sh tools/ci-step/sched.sh "$0" tools/ci-step/gate-weights.txt ;;
   check)   take_check_lock; ensure_stage1_bin; "$0" check-gates 9>&- ;;
   unsafe-diff) sh tools/ci-step/unsafe-diff.sh ;;
   gpu-ptx-gate|ptx-gate) sh tools/ci-step/gpu-ptx-gate.sh ;;
