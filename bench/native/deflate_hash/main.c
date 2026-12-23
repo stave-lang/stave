@@ -51,7 +51,7 @@ static uint64_t deflate_match(const unsigned char *src, size_t n, uint32_t *head
         size_t limit = (n - pos < MAX_MATCH) ? (n - pos) : MAX_MATCH;
         while (cand != 0 && rem != 0) {
             size_t cpos = (size_t)(cand - 1);
-            if (cpos >= pos || pos - cpos > W_SIZE) {
+            if (cpos >= pos || pos - cpos >= W_SIZE) {
                 break;
             }
             if (src[cpos + best_len] == src[pos + best_len] && src[cpos] == src[pos]) {

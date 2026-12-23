@@ -1,3 +1,4 @@
+import std.debug;
 import std.io;
 
 const DATA: &[u8] = embed_bytes("../input.bin");
@@ -50,7 +51,7 @@ fn deflate_match(src: &[u8], head: &mut [u32], prev: &mut [u32], max_chain: u32,
         let limit = if n - pos < MAX_MATCH then n - pos else MAX_MATCH;
         while cand != 0 && rem != 0 {
             let cpos = (cand - 1) as usize;
-            if cpos >= pos || pos - cpos > W_SIZE {
+            if cpos >= pos || pos - cpos >= W_SIZE {
                 break;
             }
             if src[cpos + best_len] == src[pos + best_len] && src[cpos] == src[pos] {
@@ -98,4 +99,39 @@ fn main() -> i32 {
     }
     io.print(f"{h}\n");
     return 0;
+}
+
+test fn deflate_hash_window_boundary() {
+    let mut head: [u32; H_BITS] = [0u32; H_BITS];
+    let mut prev: [u32; W_SIZE] = [0u32; W_SIZE];
+    let mut x: u32 = 1;
+    let mut a: [u8; 2052] = [0u8; 2052];
+    for i in 0usize..2052 {
+        x = x *% 1664525u32 +% 1013904223u32;
+        a[i] = (x >> 24) as% u8;
+    }
+    a[2048] = a[0];
+    a[2049] = a[1];
+    a[2050] = a[2];
+    a[2051] = a[3] ^ 1u8;
+    let h0: u64 = 14695981039346656037;
+    let mut lit_a = h0;
+    for i in 0usize..2052 {
+        lit_a = (lit_a ^ (a[i] as u64)) *% 1099511628211;
+    }
+    let got_a = deflate_match(&a[0..2052], &mut head[0..H_BITS], &mut prev[0..W_SIZE], 32, h0);
+    debug.assert(got_a == lit_a, "distance equal to W_SIZE must be rejected");
+    let mut lit_b = h0;
+    for i in 0usize..2050 {
+        if i == 2047 {
+            a[i] = a[0];
+        } else if i == 2048 {
+            a[i] = a[1];
+        } else if i == 2049 {
+            a[i] = a[2];
+        }
+        lit_b = (lit_b ^ (a[i] as u64)) *% 1099511628211;
+    }
+    let got_b = deflate_match(&a[0..2050], &mut head[0..H_BITS], &mut prev[0..W_SIZE], 32, h0);
+    debug.assert(got_b != lit_b, "distance W_SIZE - 1 must still match");
 }
