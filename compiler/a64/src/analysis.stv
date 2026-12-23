@@ -704,8 +704,9 @@ impl Analysis {
     fn home_class(&self, v: usize) -> (u32, u32) {
         return match self.kind.as_slice()[v] {
             Vk.Mem(t) => match t {
-                abi.Ty.Mem.{ size, al } => (abi.align_up32(size, 8), max_u32(al, 8)),
+                abi.Ty.Mem.{ size, al } => (abi.align_up32(size, 8), max_u32(al, if size >= 16 then 16u32 else 8u32)),
                 abi.Ty.Vec(vv) => if vv.size == 16 then (16u32, 16u32) else (8u32, 8u32),
+                abi.Ty.Fat => (16u32, 16u32),
                 _ => (16u32, 8u32),
             },
             _ => (8u32, 8u32),
@@ -853,12 +854,60 @@ impl Analysis {
             let located = self.want.as_slice()[v] || self.in_place.as_slice()[v] || self.kind.as_slice()[v].is_slot();
             self.homed.as_mut_slice()[v] = located;
         }
+        let mut share_root = col.filled(nv, NONE);
+        let mut live_end = vec.Vec::<u32>.new();
+        live_end.extend_from_slice(self.end.as_slice());
+        if release && !self.irreducible {
+            for ri in 0..nr {
+                let blk = self.rpo.as_slice()[ri] as usize;
+                let (il, ih) = bd.insts(m, blk);
+                for k in il..ih {
+                    if m.ins_op.as_slice()[k] != tk.IR_T_KW_SET { continue; }
+                    let v_u32 = m.ins_res.as_slice()[k];
+                    if v_u32 == NONE || m.ins_opnd_n.as_slice()[k] != 3 { continue; }
+                    let v = v_u32 as usize;
+                    let ol = m.ins_opnd_lo.as_slice()[k] as usize;
+                    if v >= nv || ol + 3 > m.opnd_kind.len() || m.opnd_kind.as_slice()[ol] != model.O_VALUE { continue; }
+                    let agg = m.opnd_id.as_slice()[ol] as usize;
+                    if agg >= nv || agg == v { continue; }
+                    let ok_v = match self.kind.as_slice()[v] {
+                        Vk.Mem(abi.Ty.Mem.{ size: _, al: _ }) => true,
+                        _ => false,
+                    };
+                    let ok_a = match self.kind.as_slice()[agg] {
+                        Vk.Mem(abi.Ty.Mem.{ size: _, al: _ }) => true,
+                        _ => false,
+                    };
+                    if !ok_v || !ok_a { continue; }
+                    if self.in_place.as_slice()[v] || self.in_place.as_slice()[agg] { continue; }
+                    if self.def_param_idx.as_slice()[agg] != NONE { continue; }
+                    if self.def_blk.as_slice()[agg] != self.def_blk.as_slice()[v] { continue; }
+                    if agg >= self.uses.len() || self.uses.as_slice()[agg] != 1 { continue; }
+                    let (vsz, val_al) = self.home_class(v);
+                    let (asz, aal) = self.home_class(agg);
+                    if vsz != asz || val_al != aal { continue; }
+                    let root = if share_root.as_slice()[agg] != NONE then share_root.as_slice()[agg] as usize else agg;
+                    if !self.want.as_slice()[root] || !self.want.as_slice()[v] { continue; }
+                    if m.opnd_kind.as_slice()[ol + 2] == model.O_VALUE {
+                        let vi = m.opnd_id.as_slice()[ol + 2] as usize;
+                        if vi < nv {
+                            let vr = if share_root.as_slice()[vi] != NONE then share_root.as_slice()[vi] as usize else vi;
+                            if vr == root { continue; }
+                        }
+                    }
+                    share_root.as_mut_slice()[v] = root as% u32;
+                    self.want.as_mut_slice()[v] = false;
+                    let ev = live_end.as_slice()[v];
+                    if ev > live_end.as_slice()[root] { live_end.as_mut_slice()[root] = ev; }
+                }
+            }
+        }
         resize_fill(&mut self.bucket_start, nr + 1, 0u32);
         resize_fill(&mut self.bucket_end, nr + 1, 0u32);
         for v in 0..nv {
             if self.want.as_slice()[v] {
                 let st = self.start.as_slice()[v] as usize;
-                let en = self.end.as_slice()[v] as usize;
+                let en = live_end.as_slice()[v] as usize;
                 let bc = self.bucket_start.as_slice()[st + 1];
                 self.bucket_start.as_mut_slice()[st + 1] = bc + 1;
                 let ec = self.bucket_end.as_slice()[en + 1];
@@ -886,7 +935,7 @@ impl Analysis {
                 let ws = self.work.as_slice()[st] as usize;
                 self.order.as_mut_slice()[ws] = v as% u32;
                 self.work.as_mut_slice()[st] = (ws + 1) as% u32;
-                let en = self.end.as_slice()[v] as usize;
+                let en = live_end.as_slice()[v] as usize;
                 let es = self.seen.as_slice()[en] as usize;
                 self.order_end.as_mut_slice()[es] = v as% u32;
                 self.seen.as_mut_slice()[en] = (es + 1) as% u32;
@@ -948,7 +997,13 @@ impl Analysis {
                 }
             }
         }
-        // The end of the homes; `run` adds the saved registers and aligns.
+        for v in 0..nv {
+            let r = share_root.as_slice()[v];
+            if r != NONE {
+                let rh = self.home.as_slice()[r as usize];
+                self.home.as_mut_slice()[v] = rh;
+            }
+        }
         let end64 = (homes_base as u64) + top;
         if end64 > profile.FRAME_MAX { return Result.Err(frame_too_large(bd.f)); }
         self.frame = end64 as% u32;
