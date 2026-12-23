@@ -92,6 +92,11 @@ fi
 LC_ALL=C sort "$OUT/verdicts.tmp" > "$OUT/verdicts.txt"
 fail=0
 golden_text irmut verdicts.txt "$OUT/verdicts.txt" || fail=1
+seq 0 $((mutants - 1)) | sed "s|.*|$OUT/s1/&.err|" | xargs cat |
+  sed -E -n 's/^.*: (verify|error): /\1: /p' |
+  sed -E 's/`[^`]*`/`_`/g; s/\([^()]*\)/()/g; s/0x[0-9a-fA-F]+|[0-9]+/N/g; s/unexpected byte .*/unexpected byte _/' |
+  LC_ALL=C sort | uniq -c | sed 's/^ *//' > "$OUT/messages.txt"
+golden_text irmut messages.txt "$OUT/messages.txt" || fail=1
 golden_manifest_finish irmut mutants.sha "$OUT/mutants.tmp" - || fail=1
 if [ "$fail" != 0 ]; then
   echo "stage1-irmut: FAILED" >&2
