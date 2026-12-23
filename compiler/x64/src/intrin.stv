@@ -12,6 +12,7 @@ import be.layout;
 import ir.bytes;
 import ir.generated.intrinsic_table;
 import ir.intrinsics;
+import ir.model;
 import obj.stub;
 import std.mem;
 import std.vec;
@@ -91,6 +92,13 @@ fn refused_in(name: &[u8], lib: cg.Lib) -> &str {
     }
     if lib.hosted && parse_numbered(name, "syscall", 6).is_some() { return " in a library with host hooks"; }
     return "";
+}
+
+pub fn needs_library(m: &model.Module) -> bool {
+    for k in 0..m.intr.rows() {
+        if mem.str_bytes(refused_in(m.intr.row(k), cg.EXE)).len() > 0 { return true; }
+    }
+    return false;
 }
 
 fn unsup_intr(name: &[u8], mid: &str, suffix: &str) -> cg.Fault {

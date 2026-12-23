@@ -1,18 +1,17 @@
-// A context for the per-fn generators without an image: every symbol a fn's code may refer to
-// is an id that stands for its role, printed `fn.F`, `str.S`, `static.K`, `trap`, `main`,
-// `signal`, `thread`, `site_table`, `pc_table`, `stack_table`, `reserve_table`, `fma32`,
-// `fma64`, `ctab.K`. The ids: fns by FuncId, then the strings, the statics, and the fixed roles
-// in that order. Line rows name a site's file by the id the image gives it: a path splits into
+// Line rows name a site's file by the id the image gives it: a path splits into
 // directory and name (`be.link.split_file`), a (directory, name) pair is one file, and files are
 // numbered by first use.
 import cg;
+import intrin;
 import be.link;
+import be.stack;
 import ir.bytes;
 import ir.model;
+import obj.stub;
 import std.mem;
 import std.vec;
 
-const FIXED: usize = 10;
+const FIXED: usize = 13;
 
 fn base(m: &model.Module) -> u32 {
     return (m.fns() + m.strs.rows() + m.st_ty.len()) as% u32;
@@ -53,6 +52,12 @@ pub fn ctx(m: &model.Module, release: bool, baseline: u64) -> cg.Ctx {
     cx.reserve_sym = b + 7;
     cx.fma32_sym = b + 8;
     cx.fma64_sym = b + 9;
+    cx.cpu_word_sym = b + 10;
+    cx.reloc_word_sym = b + 11;
+    cx.host_call_sym = b + 12;
+    if intrin.needs_library(m) {
+        cx.lib = cg.Lib.{ r_log2: stub.region_log2(stack.DEFAULT_RUN_STACK), hosted: false };
+    }
     for t in 0..cg.NTAB {
         cx.ctab[t] = b + (FIXED as% u32) + (t as% u32);
     }
@@ -116,6 +121,12 @@ pub fn push_role(m: &model.Module, sym: u32, out: &mut vec.Vec<u8>) {
         bytes.push_str(out, "fma32");
     } else if k == 9 {
         bytes.push_str(out, "fma64");
+    } else if k == 10 {
+        bytes.push_str(out, "lib_cpu_word");
+    } else if k == 11 {
+        bytes.push_str(out, "lib_reloc_word");
+    } else if k == 12 {
+        bytes.push_str(out, "lib_host_call");
     } else if (k as usize) < FIXED + cg.NTAB {
         bytes.push_str(out, "ctab.");
         bytes.push_u32(out, k - (FIXED as% u32));

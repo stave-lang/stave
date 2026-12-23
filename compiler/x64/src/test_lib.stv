@@ -1,6 +1,8 @@
 import cg;
+import func;
 import libstubs;
 import module;
+import roles;
 import test_func;
 import test_release;
 import be.libstack;
@@ -304,6 +306,25 @@ test fn intrinsics_of_libraries_are_refused_in_executables() {
             Result.Err(f) => { debug.assert(f.kind == cg.FK_UNSUPPORTED && test_release.count_subslice(f.msg.as_slice(), mem.str_bytes("outside a library build")) == 1, lines[k]); }
         }
     }
+}
+
+test fn a_fn_of_a_library_compiles_without_an_image() {
+    let lines = ["  %0 = intrinsic.call_on_host t0 1 2 3 4 5 6", "  %0 = intrinsic.lib_relocated t0", "  intrinsic.lib_resume () 1"];
+    let names = ["lib_host_call", "lib_reloc_word", "lib_cpu_word"];
+    for k in 0..lines.len() {
+        let src = with_intrinsic(lines[k]);
+        let ld = loaded(src.as_slice());
+        let cx = roles.ctx(&ld.m, false, features.baseline(ld.m.target));
+        debug.assert(cx.lib.r_log2 == 24, "the default stack of a library");
+        let c = func.compile(&ld.m, &cx, 18).unwrap();
+        let rs = c.code.relocs.as_slice();
+        let mut named = vec.Vec::<u8>.new();
+        for j in 0..rs.len() { roles.push_role(&ld.m, rs[j].sym, &mut named); }
+        debug.assert(test_release.count_subslice(named.as_slice(), mem.str_bytes(names[k])) > 0, lines[k]);
+    }
+    let exe = test_release.load_rel("x86_64-linux-v2", "debug checked", &["type t0 int u size", "main @0", "fn @0 app.main() {", "b0():", "  ret", "}"]);
+    let cx = roles.ctx(&exe.m, false, features.baseline(exe.m.target));
+    debug.assert(!cx.lib.on(), "a text without library intrinsics is an executable");
 }
 
 test fn a_library_needs_every_part_of_the_runtime() {
