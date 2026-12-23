@@ -1417,6 +1417,13 @@ fn analyze_and_alloc_locals(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32], p0:
         }
     }
 
+    for k in 0..pn as usize {
+        let p = (p0 as usize) + k;
+        if cx.param_ptr_local.as_slice()[p] != NONE && cx.use_count.as_slice()[p] > 0 {
+            cx.need_fp64 = true;
+        }
+    }
+
     // 4. Identify single-use inlined chains (`inline_src`) and sequential `stack_only` / `tee_next` handoffs.
     let mut in_edge_use = col.filled(nv, false);
     for oi in 0..ord.len() {
@@ -1962,7 +1969,6 @@ fn setup_locals_and_frame(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32]) {
             cx.n_params = cx.n_params + 1;
             let off = cx.alloc_frame(pr.size, pr.al);
             cx.frame_off.as_mut_slice()[p] = off;
-            cx.need_fp64 = true;
         } else {
             cx.val_local.as_mut_slice()[p] = cx.n_params;
             cx.n_params = cx.n_params + 1;
