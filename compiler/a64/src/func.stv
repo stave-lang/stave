@@ -1739,11 +1739,6 @@ fn reg_arg_move(g: &cg.Cg, loc: abi.Loc, pt: abi.Ty, o: cg.Opnd) -> Option<PMove
     }
 }
 
-// Writes the arguments of a call: the stack ones, then the register ones whose values are in
-// registers as one parallel copy (a source may be another argument's register), then the rest,
-// which read no register an argument is written to. The cache is forgotten after, as the call
-// clobbers it; the dirty values read after the call were stored before (`flush_live_after`), so
-// an argument that dies at the call is never stored.
 fn pass_args(g: &mut cg.Cg, locs: &[abi.Arg], params: &[u32], args: cg.Args) -> Result<(), cg.Fault> {
     for k in 0..params.len() {
         let loc = locs[k].loc;
@@ -1757,20 +1752,150 @@ fn pass_args(g: &mut cg.Cg, locs: &[abi.Arg], params: &[u32], args: cg.Args) -> 
         }
     }
     let mut moves = vec.Vec::<PMove>.new();
-    for k in 0..params.len() {
-        let pt = g.cx.ty(params[k]);
-        let arg = g.opnd(args.lo + (k as% u32));
-        match reg_arg_move(g, locs[k].loc, pt, arg) {
-            Option.Some(mv) => { moves.push(mv); }
-            Option.None => {}
-        }
-    }
-    par_moves(g, &mut moves)?;
+    let mut staged = vec.Vec::<bool>.with_capacity(params.len());
+    let has_cur_blk = g.at < g.an.emit.len();
+    let cur_blk = if has_cur_blk then g.an.emit.as_slice()[g.at] else cg.NONE;
+    let bd_ilo = if has_cur_blk then g.m.blk_ins_lo.as_slice()[(g.blk_lo as usize) + (cur_blk as usize)] else 0u32;
     for k in 0..params.len() {
         let loc = locs[k].loc;
         let pt = g.cx.ty(params[k]);
         let arg = g.opnd(args.lo + (k as% u32));
-        if reg_arg_move(g, loc, pt, arg).is_some() { continue; }
+        match reg_arg_move(g, loc, pt, arg) {
+            Option.Some(mv) => {
+                moves.push(mv);
+                staged.push(true);
+                continue;
+            }
+            Option.None => {}
+        }
+        let mut did_pair = false;
+        match loc {
+            abi.Loc.XPair(n) => {
+                if has_cur_blk && arg.kind == model.O_VALUE && (arg.id as usize) < g.an.def_inst.len() {
+                    let di = g.an.def_inst.as_slice()[arg.id as usize];
+                    let db = g.an.def_blk.as_slice()[arg.id as usize];
+                    if di != cg.NONE && db == cur_blk && g.an.def_param_idx.as_slice()[arg.id as usize] == cg.NONE && g.row != cg.NONE && di < g.row && (g.row - di) <= 16u32 {
+                        let dop = g.op(di);
+                        let da = g.args(di);
+                        if (dop == tk.IR_T_SLICE_DOT_MAKE || dop == tk.IR_T_FN_DOT_MAKE) && da.n == 2 {
+                            let mut ok = true;
+                            let mut psrcs = [PSrc.Imm(0), PSrc.Imm(0)];
+                            for pi in 0..2usize {
+                                let po = g.opnd(da.lo + (pi as% u32));
+                                if po.kind == model.O_CONST {
+                                    match g.scalar_const_bits(po) {
+                                        Option.Some(b) => { psrcs[pi] = PSrc.Imm(b); }
+                                        Option.None => { ok = false; }
+                                    }
+                                } else if po.kind == model.O_FUNC {
+                                    psrcs[pi] = PSrc.Func(po.id);
+                                } else if po.kind == model.O_VALUE && (po.id as usize) < g.vreg.len() {
+                                    let pv = po.id;
+                                    let pk = g.vkind(pv);
+                                    let gpr_ok = match pk {
+                                        analysis.Vk.Gpr(_) | analysis.Vk.Slot => true,
+                                        _ => false,
+                                    };
+                                    if !gpr_ok {
+                                        ok = false;
+                                    } else {
+                                        match g.owned(pv) {
+                                            Option.Some(r) => {
+                                                let saved = analysis.is_saved_g(r);
+                                                let mut clobbered = false;
+                                                if !saved && di >= bd_ilo {
+                                                    let mut scan = di + 1;
+                                                    while scan < g.row {
+                                                        let sr = g.ins_res(scan);
+                                                        if sr != cg.NONE {
+                                                            match g.owned(sr) {
+                                                                Option.Some(rr) => {
+                                                                    if rr == r {
+                                                                        clobbered = true;
+                                                                        break;
+                                                                    }
+                                                                }
+                                                                Option.None => {}
+                                                            }
+                                                        }
+                                                        let sop = g.op(scan);
+                                                        if sop == tk.IR_T_KW_CALL || sop == tk.IR_T_CALL_DOT_IND || sop == tk.IR_T_INTR {
+                                                            clobbered = true;
+                                                            break;
+                                                        }
+                                                        if sop == tk.IR_T_KW_REM {
+                                                            let rt = g.ins_ty(scan);
+                                                            if rt != cg.NONE {
+                                                                match g.cx.ty(rt) {
+                                                                    abi.Ty.Sc(s) => {
+                                                                        if s.is_fp() {
+                                                                            clobbered = true;
+                                                                            break;
+                                                                        }
+                                                                    }
+                                                                    _ => {}
+                                                                }
+                                                            }
+                                                        }
+                                                        scan = scan + 1;
+                                                    }
+                                                } else if saved {
+                                                    let mut scan = di + 1;
+                                                    while scan < g.row {
+                                                        let sr = g.ins_res(scan);
+                                                        if sr != cg.NONE {
+                                                            match g.owned(sr) {
+                                                                Option.Some(rr) => {
+                                                                    if rr == r {
+                                                                        clobbered = true;
+                                                                        break;
+                                                                    }
+                                                                }
+                                                                Option.None => {}
+                                                            }
+                                                        }
+                                                        scan = scan + 1;
+                                                    }
+                                                }
+                                                if clobbered {
+                                                    ok = false;
+                                                } else {
+                                                    psrcs[pi] = PSrc.Loc(PLoc.G(r));
+                                                }
+                                            }
+                                            Option.None => {
+                                                let r = g.vreg.as_slice()[pv as usize];
+                                                if r != cg.NOREG {
+                                                    psrcs[pi] = PSrc.Loc(PLoc.G(r));
+                                                } else {
+                                                    ok = false;
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    ok = false;
+                                }
+                            }
+                            if ok {
+                                moves.push(PMove.{ dst: PLoc.G(n), src: psrcs[0], ty: PTy.Sc(abi.Sc.Ptr) });
+                                moves.push(PMove.{ dst: PLoc.G(n + 1), src: psrcs[1], ty: PTy.Sc(abi.Sc.usize_t()) });
+                                did_pair = true;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        staged.push(did_pair);
+    }
+    par_moves(g, &mut moves)?;
+    for k in 0..params.len() {
+        if staged.as_slice()[k] { continue; }
+        let loc = locs[k].loc;
+        let pt = g.cx.ty(params[k]);
+        let arg = g.opnd(args.lo + (k as% u32));
         pass_reg_arg(g, loc, pt, arg)?;
     }
     return Result.Ok(());
@@ -1880,7 +2005,8 @@ pub fn call_env(
         if callee_val.kind == model.O_VALUE {
             g.ld(inst.MemSize.X, false, cg.s16(), cg.SP, g.home(callee_val.id))?;
         } else {
-            isel.load_fat(g, cg.s16(), cg.s17(), callee_val)?;
+            let fsym = g.cx.func_sym(callee_val.id)?;
+            cg.ck(g.a.addr_of_sym(cg.s16(), fsym, 0))?;
         }
         cg.ck(g.a.blr(cg.s16()))?;
     }
