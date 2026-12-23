@@ -102,7 +102,6 @@ pub fn value_of(m: &model.Module, k: usize) -> u32 {
 
 pub struct Edges {
     pub reach: vec.Vec<bool>,
-    pub loops: Loops,
     c: cfg.Cfg,
 }
 
@@ -116,8 +115,7 @@ pub fn edges(m: &model.Module, f: usize) -> Edges {
     let mut c = cfg.of(m, f);
     let mut reach = vec.Vec::<bool>.new();
     mem.swap(&mut reach, &mut c.reach);
-    let loops = natural_loops(&c);
-    return Edges.{ reach: reach, loops: loops, c: c };
+    return Edges.{ reach: reach, c: c };
 }
 
 fn natural_loops(c: &cfg.Cfg) -> Loops {
@@ -163,6 +161,10 @@ fn natural_loops(c: &cfg.Cfg) -> Loops {
 }
 
 impl Edges {
+    pub fn loops(&self) -> Loops {
+        return natural_loops(&self.c);
+    }
+
     pub fn succs(&self, b: usize) -> &[u32] from self {
         return self.c.succs(b);
     }
@@ -174,10 +176,10 @@ impl Edges {
     // The loop nesting depth per block: how many natural loops hold it, one per header (at
     // most 255). Unlike the optimizer's depth, a loop with several back edges (each `continue`)
     // counts once.
-    pub fn loop_depths(&self) -> vec.Vec<u8> {
+    pub fn loop_depths(&self, loops: &Loops) -> vec.Vec<u8> {
         let mut d = col.filled(self.c.nb, 0u8);
         let ds = d.as_mut_slice();
-        let bs = self.loops.blocks.data();
+        let bs = loops.blocks.data();
         for j in 0..bs.len() {
             let b = bs[j] as usize;
             ds[b] = ds[b] +| 1;
@@ -211,7 +213,7 @@ const STAY_EDGE: u64 = 16;
 // multiplies its share by `TRIPS` per loop it leaves, up to the flow into the outermost loop it
 // leaves (taken at most once per entry of that loop); a block gets at most `FREQ_ONE` times
 // `TRIPS` per loop that holds it. Unreachable blocks get 0.
-pub fn frequencies(m: &model.Module, f: usize, g: &Edges) -> vec.Vec<u64> {
+pub fn frequencies(m: &model.Module, f: usize, g: &Edges, loops: &Loops) -> vec.Vec<u64> {
     let bd = body(m, f);
     let nb = g.c.nb;
     let mut freq = col.filled(nb, 0u64);
@@ -246,11 +248,10 @@ pub fn frequencies(m: &model.Module, f: usize, g: &Edges) -> vec.Vec<u64> {
         let h = g.c.back_to.as_slice()[j] as usize;
         if h < nb { header.as_mut_slice()[h] = true; }
     }
-    let depth = g.loop_depths();
+    let depth = g.loop_depths(loops);
     let dep = depth.as_slice();
     // per block the innermost loop that holds it, per loop the next one out; loops in order of
     // their headers' depth, so a loop comes after every loop that holds it
-    let loops = &g.loops;
     let nl = loops.hdr.len();
     let mut keys = vec.Vec::<u64>.with_capacity(nl);
     for l in 0..nl {
@@ -435,14 +436,14 @@ pub fn cold_last(m: &model.Module, f: usize, rpo: &[u32]) -> vec.Vec<u32> {
 // whether the backend keeps it in a register for its whole life.
 pub fn rotated_order(m: &model.Module, f: usize, in_register: &[bool]) -> vec.Vec<u32> {
     let g = edges(m, f);
-    if g.loops.hdr.len() == 0 { return order_in(m, f, &g); }
+    let loops = g.loops();
+    if loops.hdr.len() == 0 { return order_in(m, f, &g); }
     let fa = facts.of(m, f, g.reach.as_slice());
-    return rotated_order_in(m, f, &g, fa.outside.as_slice(), in_register);
+    return rotated_order_in(m, f, &g, &loops, fa.outside.as_slice(), in_register);
 }
 
-pub fn rotated_order_in(m: &model.Module, f: usize, g: &Edges, outside: &[bool], in_register: &[bool]) -> vec.Vec<u32> {
+pub fn rotated_order_in(m: &model.Module, f: usize, g: &Edges, loops: &Loops, outside: &[bool], in_register: &[bool]) -> vec.Vec<u32> {
     let mut ord = order_in(m, f, g);
-    let loops = &g.loops;
     if loops.hdr.len() == 0 { return ord; }
     let bd = body(m, f);
     let nb = bd.nb;

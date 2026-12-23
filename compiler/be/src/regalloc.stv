@@ -128,7 +128,8 @@ pub fn assign(m: &model.Module, f: usize, order: &[u32], class: &[u8], clobbers:
 pub fn assign_reads(m: &model.Module, f: usize, order: &[u32], class: &[u8], clobbers: &[bool], reads_first: &[bool], pools: Pools) -> Assignment {
     let g = blocks.edges(m, f);
     let fa = facts.of(m, f, g.reach.as_slice());
-    return assign_in(m, f, &g, &fa, order, class, clobbers, reads_first, pools, &mut Work.new());
+    let freq = weights(m, f, &g, &g.loops());
+    return assign_in(m, f, &g, &fa, freq.as_slice(), order, class, clobbers, reads_first, pools, &mut Work.new());
 }
 
 fn first_reg(free: u64, base: u32, lo: u32, hi: u32) -> u32 {
@@ -448,7 +449,13 @@ impl Work {
     }
 }
 
-pub fn assign_in(m: &model.Module, f: usize, g: &blocks.Edges, fa: &facts.Facts, order: &[u32], class: &[u8], clobbers: &[bool], reads_first: &[bool], pools: Pools, w: &mut Work) -> Assignment {
+pub fn weights(m: &model.Module, f: usize, g: &blocks.Edges, loops: &blocks.Loops) -> vec.Vec<u64> {
+    let mut freq = blocks.frequencies(m, f, g, loops);
+    for b in 0..freq.len() { if freq[b] == 0 { freq[b] = 1; } }
+    return freq;
+}
+
+pub fn assign_in(m: &model.Module, f: usize, g: &blocks.Edges, fa: &facts.Facts, freq: &[u64], order: &[u32], class: &[u8], clobbers: &[bool], reads_first: &[bool], pools: Pools, w: &mut Work) -> Assignment {
     let bd = blocks.body(m, f);
     let nb = bd.nb;
     let nv = bd.nv;
@@ -467,9 +474,6 @@ pub fn assign_in(m: &model.Module, f: usize, g: &blocks.Edges, fa: &facts.Facts,
     for b in 0..nb {
         if g.reach[b] != (pos[b] != NONE) { return out; }
     }
-    let mut freqs = blocks.frequencies(m, f, g);
-    let freq = freqs.as_mut_slice();
-    for b in 0..nb { if freq[b] == 0 { freq[b] = 1; } }
     let cls = &class[0..nv];
     w.clobbers.fill(m, &bd, clobbers);
     w.reads.fill(fa, &w.clobbers, bd.ilo, pos, freq, cls, clobbers, reads_first);
