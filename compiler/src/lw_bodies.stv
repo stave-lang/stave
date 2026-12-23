@@ -22,6 +22,7 @@ pub struct Fns {
     pub rank: vec.Vec<u32>,
     pub base: vec.Vec<u32>,
     pub name: vec.Vec<u32>,
+    pub first: vec.Vec<u32>,
     pub sites: ragged.Ragged<u32>,
 }
 
@@ -32,6 +33,7 @@ pub fn fns() -> Fns {
         rank: vec.Vec::<u32>.new(),
         base: vec.Vec::<u32>.new(),
         name: vec.Vec::<u32>.new(),
+        first: vec.Vec::<u32>.new(),
         sites: ragged.Ragged::<u32>.new(),
     };
 }
@@ -41,6 +43,12 @@ impl Fns {
         self.job.push(job);
         self.row.push(row);
         self.rank.push(rank);
+    }
+
+    pub fn site(&self, i: usize, s: u64) -> u32 {
+        let map = self.sites.row(i);
+        let at = s -% self.first.as_slice()[i] as u64;
+        return if at < map.len() as u64 then map[at as usize] else NONE;
     }
 }
 
@@ -176,6 +184,7 @@ struct Sites {
     col: vec.Vec<u32>,
     n: vec.Vec<u32>,
     name: vec.Vec<u32>,
+    first: vec.Vec<u32>,
     map: ragged.Ragged<u32>,
     keys: vec.Vec<u64>,
     ss: vec.Vec<u32>,
@@ -227,8 +236,7 @@ impl Sites {
         let sites = &jobs.sites.as_slice()[slo..shi];
         self.keys.clear();
         self.ss.clear();
-        self.row.clear();
-        self.row.resize(sites.len(), NONE);
+        if self.row.len() < sites.len() { self.row.resize(sites.len(), NONE); }
         let own = f == NONE || jobs.fo_k.as_slice()[f as usize] == NONE;
         let rf = if f == NONE then NONE else jobs.fo_body.as_slice()[f as usize];
         if rf != NONE {
@@ -266,6 +274,13 @@ impl Sites {
             self.keys.push(name_key);
             self.ss.push(NONE);
         }
+        let (mut lo, mut hi) = (NONE, 0u32);
+        for k in 0..self.ss.len() {
+            let s = self.ss.as_slice()[k];
+            if s == NONE { continue; }
+            if s < lo { lo = s; }
+            if s + 1 > hi { hi = s + 1; }
+        }
         by_place(&mut self.keys, &mut self.ss);
         let mut name = NONE;
         let nf = x.set.files();
@@ -287,7 +302,11 @@ impl Sites {
         }
         self.n.push(self.keys.len() as% u32);
         self.name.push(name);
-        self.map.push_row(self.row.as_slice());
+        if lo > hi { lo = hi; }
+        let used = &mut self.row.as_mut_slice()[lo as usize..hi as usize];
+        self.first.push(lo);
+        self.map.push_row(used);
+        used.fill(NONE);
     }
 }
 
@@ -310,6 +329,7 @@ pub fn site_rows(x: &lw.In, jobs: &lw_job_st.Jobs, m: &model.Module, st: &lw_emi
             col: vec.Vec::<u32>.new(),
             n: vec.Vec::<u32>.new(),
             name: vec.Vec::<u32>.new(),
+            first: vec.Vec::<u32>.new(),
             map: ragged.Ragged::<u32>.new(),
             keys: vec.Vec::<u64>.new(),
             ss: vec.Vec::<u32>.new(),
@@ -342,6 +362,7 @@ pub fn site_rows(x: &lw.In, jobs: &lw_job_st.Jobs, m: &model.Module, st: &lw_emi
             fs.base.push(base);
             let nm = p.name.as_slice()[i];
             fs.name.push(if nm == NONE then NONE else nm + base);
+            fs.first.push(p.first.as_slice()[i]);
             let map = p.map.row(i);
             for s in 0..map.len() {
                 fs.sites.push(if map[s] >= MET then NONE else map[s] + base);
@@ -457,9 +478,8 @@ fn write_col(k: usize, c: &mut Col, jobs: &lw_job_st.Jobs, m: &model.Module, fs:
                 if out[q] != NONE { out[q] = at(ty, out[q] as usize); }
             }
         } else if k == 2 {
-            let map = fs.sites.row(i);
             for q in i0..i1 {
-                if out[q] != NONE { out[q] = at(map, out[q] as usize); }
+                if out[q] != NONE { out[q] = fs.site(i, out[q] as u64); }
             }
         } else if k == 4 {
             let map = &ids.intr.as_slice()[jobs.intr_lo.as_slice()[j] as usize..ids.intr.len()];

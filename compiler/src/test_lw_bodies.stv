@@ -96,6 +96,19 @@ test fn the_next_row_of_a_match_is_the_one_a_scan_finds() {
     }
 }
 
+test fn the_site_map_of_a_fn_holds_its_own_span_only() {
+    let mut fs = lw_bodies.fns();
+    fs.add(0, 0, 0);
+    fs.first.push(5);
+    fs.sites.push_row(&[70u32, NONE, 71]);
+    fs.add(0, 1, 0);
+    fs.first.push(0);
+    fs.sites.push_row(&[0u32; 0]);
+    debug.assert(fs.site(0, 5) == 70 && fs.site(0, 6) == NONE && fs.site(0, 7) == 71, "inside the span");
+    debug.assert(fs.site(0, 4) == NONE && fs.site(0, 8) == NONE && fs.site(0, 0) == NONE && fs.site(0, NONE as u64) == NONE, "outside of it");
+    debug.assert(fs.site(1, 0) == NONE, "a fn without sites");
+}
+
 test fn the_sites_of_a_body_are_in_order_for_any_count() {
     let mut r = Rand.{ s: 5 };
     for n in 0..60usize {

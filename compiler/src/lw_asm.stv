@@ -710,7 +710,7 @@ impl lw.Lower {
         for q in 0..ws.len() {
             ws[q] = a.final_ty(ws[q]);
         }
-        if rf != NONE { self.site_consts(m, f as usize, fs.sites.row(i)); }
+        if rf != NONE { self.site_consts(m, f as usize, fs, i); }
         let mut sym = vec.Vec::<u8>.new();
         let (flags, kn) = if own then self.own_flags(x, j, &mut sym) else (0u8, NONE);
         o.fn_inst.push(fs.rank.as_slice()[i]);
@@ -721,15 +721,14 @@ impl lw.Lower {
         self.jobs.m_fo.push(f);
     }
 
-    fn site_consts(&self, m: &mut model.Module, f: usize, sites: &[u32]) {
+    fn site_consts(&self, m: &mut model.Module, f: usize, fs: &lw_bodies.Fns, i: usize) {
         let clo = m.fn_const_lo.as_slice()[self.jobs.fo_body.as_slice()[f] as usize] as usize;
         let sl = self.jobs.fo_sc_lo.as_slice()[f] as usize;
         for q in sl..sl + self.jobs.fo_sc_n.as_slice()[f] as usize {
             let c = clo + self.jobs.fo_sites.as_slice()[q] as usize;
             if c >= m.const_kind.len() || m.const_kind.as_slice()[c] != model.C_INT { continue; }
             let old = m.wide.lo.as_slice()[m.const_bits.as_slice()[c] as usize];
-            let new = if old < sites.len() as u64 then sites[old as usize] else NONE;
-            m.const_bits.as_mut_slice()[c] = m.wide.intern(0, new as u64) as u64;
+            m.const_bits.as_mut_slice()[c] = m.wide.intern(0, fs.site(i, old) as u64) as u64;
         }
     }
 
