@@ -604,6 +604,22 @@ impl asm.Asm {
         return self.bitfield(2, w, rd, rn, immr, imms);
     }
 
+    pub fn sbfx(&mut self, w: asm.Width, rd: asm.Reg, rn: asm.Reg, lsb: u32, width: u32) -> Result<(), asm.EncError> {
+        let bits = w.bits();
+        if width == 0 || lsb >= bits || width > bits - lsb {
+            return Result.Err(asm.EncError.Invalid("sbfx bitfield must fit within register width"));
+        }
+        return self.sbfm(w, rd, rn, lsb, lsb + width - 1);
+    }
+
+    pub fn ubfx(&mut self, w: asm.Width, rd: asm.Reg, rn: asm.Reg, lsb: u32, width: u32) -> Result<(), asm.EncError> {
+        let bits = w.bits();
+        if width == 0 || lsb >= bits || width > bits - lsb {
+            return Result.Err(asm.EncError.Invalid("ubfx bitfield must fit within register width"));
+        }
+        return self.ubfm(w, rd, rn, lsb, lsb + width - 1);
+    }
+
     // `lsl/lsr/asr/ror rd, rn, #amount` (`ubfm`/`sbfm`/`extr` aliases).
     pub fn shift_imm(&mut self, op: Shift, w: asm.Width, rd: asm.Reg, rn: asm.Reg, amount: u32) -> Result<(), asm.EncError> {
         let bits = w.bits();
