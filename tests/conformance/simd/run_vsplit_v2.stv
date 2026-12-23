@@ -161,5 +161,25 @@ fn main() -> i32 {
     let t1_1 = tup.1.extract::<1>();
     let a1_0 = arr[1].extract::<0>();
     io.print(f"agg {psz} {pa} {pv30} {tv} {ov} {t0} {t1_1} {a1_0}\n");
+
+    let mut sp0: u8 = 1;
+    let mut s64_a: [u8x64; 2] = [u8x64.splat(sp0); 2];
+    let mut sp1: [u8; 16] = [2; 16];
+    let mut s64_b: [u8x64; 2] = [u8x64.splat(sp1[0]); 2];
+    let mut sp2: [u8; 16] = [3; 16];
+    let mut p32_a = Padded.{ a: sp2[0], v: u };
+    let mut sp3: [u8; 16] = [4; 16];
+    let mut p32_b = Padded.{ a: sp3[0], v: u };
+    s64_a[0] = u8x64.splat(5);
+    s64_b[1] = u8x64.splat(6);
+    p32_a.a = 7;
+    p32_b.a = 8;
+    let al_ok = ((&s64_a as *const [u8x64; 2] as usize) % 64 == 0)
+        && ((&s64_b as *const [u8x64; 2] as usize) % 64 == 0)
+        && ((&p32_a as *const Padded as usize) % 32 == 0)
+        && ((&p32_b as *const Padded as usize) % 32 == 0)
+        && s64_a[0].extract::<0>() + s64_b[1].extract::<63>() + p32_a.a + p32_b.a == 26;
+    let al_bit = if al_ok then 1u32 else 0u32;
+    io.print(f"slot_align {al_bit}\n");
     return 0;
 }

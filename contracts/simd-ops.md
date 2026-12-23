@@ -396,10 +396,9 @@ requirement (E0704 applies only to explicit `needs(...)`).
 
 **ABI and aggregates.** Every function signature, call boundary, and aggregate containing a vector
 or mask wider than the module baseline width rewrites that type to `[BasePart; K_base]` with
-explicit byte padding where needed to preserve field offsets and total size. Because wide vectors
-are rewritten to `[BasePart; K_base]`, the runtime alignment of split vectors and aggregates
-holding them is capped at the module baseline width (`16` on v2/NEON/SVE, `32` on v3, `64` on v4),
-even though `align_of::<T>()` reports the logical vector alignment. Functions with wider
+explicit byte padding where needed to preserve field offsets and total size. Stack slots holding a split vector or aggregate pad and align their runtime address to
+`align_of::<T>()`, while statics and ABI memory arguments use the `[BasePart; K_base]` alignment
+capped at the module baseline width (`16` on v2/NEON/SVE, `32` on v3, `64` on v4). Functions with wider
 `needs(...)` unpack entry parameters to `K_fn` wider parts and repack at call, return, and memory
 boundaries.
 

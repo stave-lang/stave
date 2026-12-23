@@ -2228,6 +2228,28 @@ impl FnB {
 
         if op == tk.IR_T_KW_SLOT {
             let new_rt = tm.rep.as_slice()[orig_rt as usize];
+            let orig_pt = if orig_rt != NONE && (orig_rt as usize) < orig.types.len() then orig.types.b_of(orig_rt) else NONE;
+            let oal = if orig_pt != NONE then tm.orig_lay.alignment(orig_pt) else 1u64;
+            if oal > (tm.base_vmax as u64) {
+                let osz = tm.orig_lay.size(orig_pt);
+                let pad_max = oal - 1u64;
+                let buf_len = if osz == 0 then oal else osz + pad_max;
+                let u8_t = mk_int_w(&mut lm.types, false, 8);
+                let buf_ty = mk_array(&mut lm.types, u8_t, buf_len);
+                let raw_slot = self.emit_slot(lm, buf_ty);
+                let pu8 = lm.types.mk_ptr(true, u8_t);
+                let usize_t = lm.types.usize_t();
+                let bp = self.emit(tk.IR_T_KW_CAST, pu8, &[model.O_VALUE], &[raw_slot]);
+                let addr = self.emit(tk.IR_T_KW_CAST, usize_t, &[model.O_VALUE], &[bp]);
+                let c_zero = self.const_int(lm, 0, 0);
+                let neg = self.emit(tk.IR_T_SUB_DOT_WRAP, usize_t, &[model.O_CONST, model.O_VALUE], &[c_zero, addr]);
+                let c_mask = self.const_int(lm, 0, pad_max);
+                let pad = self.emit(tk.IR_T_KW_AND, usize_t, &[model.O_VALUE, model.O_CONST], &[neg, c_mask]);
+                let ep = self.emit(tk.IR_T_ADDR_DOT_ELEM, pu8, &[model.O_VALUE, model.O_VALUE], &[bp, pad]);
+                let res = self.emit(tk.IR_T_KW_CAST, new_rt, &[model.O_VALUE], &[ep]);
+                self.bind_one(orig_rv, res);
+                return;
+            }
             let res = self.new_val(new_rt);
             self.b0_slots.push(InstBuf.{
                 op: tk.IR_T_KW_SLOT,
@@ -3100,8 +3122,6 @@ fn lower_fn(orig: &model.Module, lm: &mut model.Module, tm: &mut TyMap, f: usize
                 fb.emit_split_ins(lm, orig, tm, i_start);
                 i_start = i_start + 1;
             }
-            let b0_ins = mem.replace(&mut fb.blks.as_mut_slice()[0].ins, vec.Vec::<InstBuf>.new());
-            fb.b0_slots.extend_from_slice(b0_ins.as_slice());
             for p in 0..pn {
                 let ov = (b_vlo + p) as% u32;
                 let ot = fb.orig_val_ty.as_slice()[ov as usize];
