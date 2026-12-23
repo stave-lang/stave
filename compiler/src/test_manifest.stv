@@ -180,6 +180,8 @@ test fn rows_of_the_manifest() {
     expect("name = \"\"\n", "bad-name|\"\"||7-9\n");
     expect("name = \"-o\"\n", "bad-name|\"-o\"||7-11\n");
     expect("name = \"a/b\"\n", "bad-name|\"a/b\"||7-12\n");
+    expect("name = \"a\\nb\"\n", "bad-name|\"a\\nb\"||7-13\n");
+    expect("name = \"a\\u007Fb\"\n", "bad-name|\"a\\u007Fb\"||7-17\n");
     expect("name = \"my-pkg.2\"\n", "");
     expect("kind = \"bin\"\n", "");
     expect("[run]\nstack = \"1KiB\"\n", "stack|stack||14-20\n");
@@ -531,7 +533,9 @@ fn lib_cfg(src: &str) -> manifest_check.LibConfig {
 test fn lib_table_keys_and_values() {
     expect("[lib]\n", "");
     expect("[lib]\nhost = \"linux\"\npanic = \"return\"\nstderr = false\nstack = \"4KiB\"\n", "");
-    expect("[lib]\nhost = \"hooks\"\npanic = \"abort\"\nstderr = true\nstack = \"1GiB\"\n", "");
+    expect("[lib]\nhost = \"hooks\"\npanic = \"abort\"\nstderr = false\nstack = \"1GiB\"\n", "");
+    expect("[lib]\nstderr = true\nhost = \"hooks\"\n", "lib-stderr|||15-19\n");
+    expect("[lib]\nhost = \"linux\"\nstderr = true\n", "");
 
     expect("[lib]\nhost = \"windows\"\n", "lib-host|\"windows\"||13-22\n");
     expect("[lib]\nhost = 1\n", "wrong-type|host|string|13-14\n");

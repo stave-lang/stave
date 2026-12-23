@@ -62,8 +62,8 @@ Outputs and statuses of the code-generating commands:
   static x86-64 ELF64 linking (`x64.module` + `obj.elf.link`, written atomically with mode `0755`
   via `io.write_file_atomic`, ignoring umask) to `-o OUT`, default `./<pkg.name>` (package) or
   `./<file stem>` (single `.stv` file).
-  A package `name` that is empty, `.` or `..`, contains `/`, `\`, or NUL, or starts with `-` is
-  E1002 `bad-name` (exit 1, in every command, `stave check` included); such a file stem is refused
+  A package `name` that is empty, `.` or `..`, contains `/`, `\`, or a control character, or starts with
+  `-` is E1002 `bad-name` (exit 1, in every command, `stave check` included); such a file stem is refused
   (exit 2, nothing written) unless `-o` is given. Nothing is written when the build has error
   diagnostics (exit 1); a program without `fn main` is E0108 (exit 1).
   `build` refuses C-linking / called `extern "C"` imports and non-x86-64 codegen
@@ -72,8 +72,8 @@ Outputs and statuses of the code-generating commands:
   IR. Accepts a trailing bare `--` (while `-- ARGS` is exit 2).
 - `stave build` of a `kind = "lib"` package for x86-64 writes the object of a C library
   ([native-lib.md](native-lib.md)), mode `0644`: `./<pkg.name>.o`, or `-o OUT`, which is an archive
-  when `OUT` ends in `.a`. `check` applies the rules of that build (E0814, E0815, E0812 `library`, the
-  implied E1401), and `build` and `check` read `[lib]`. An export whose stack bound does not fit the
+  when `OUT` ends in `.a`. `check` applies the rules of that build (E0814, E0815, E0812 `library` and
+  `linker`, the implied E1401), and `build` and `check` read `[lib]`. An export whose stack bound does not fit the
   stack of a call (`[lib] stack`) is refused (exit 2). For an AArch64 or `gpu-sm86` target a library is
   refused with ``building a library for `T` is not implemented yet`` (exit 2, after the errors), and
   `stave run` of one with ``a library (`kind = "lib"`) has no `fn main` to run``.
@@ -524,7 +524,7 @@ Common flags come after the subcommand (`stave build --release`, not `stave --re
   `emulated: <file>:<line>:<col>: <op> on <type> (<target>)` before the summary line.
 - Stack bounds of a CPU executable print after `emulated:`: `stack: main: <n> bytes`, plus per
   thread entry `stack: spawn at <file>:<line>:<col>: <n> bytes` / ``stack: thread `<fn>`: <n> bytes``,
-  or `unbounded (<why>), [run] stack <n>[ + <m>] bytes`. A library prints one line per export:
+  or `unbounded (<why>), [run] stack <n>[ + <m>] bytes`. A library prints one line per export, in source order:
   ``stack: export `<name>`: <n> bytes``.
 - `--cache DIR` (planned): incremental build cache.
 
@@ -568,7 +568,8 @@ here is not read.
 or `src/lib.stv`, module path = file path). Dependencies `[dependencies]` and `[target.T.dependencies]`
 merge by exact triple and arch table (`x86_64-linux` / `aarch64-linux`), level-specific taking
 precedence. `[run] stack` (default `"8MiB"`, min `"4KiB"`, E1203 otherwise) sets stack size for
-unbounded/cyclic call stacks; a library has no `[run]` (E1002 `lib-run`). `[lib]` (`host`, `panic`,
+unbounded/cyclic call stacks; a build that writes a C library refuses `[run]` in its root package
+(E1002 `lib-run`). `[lib]` (`host`, `panic`,
 `stderr`, `stack`) describes the C library of a `kind = "lib"` package ([native-lib.md](native-lib.md)). `[target.<T>.link]` is reserved for C-link inputs (E1002 until read).
 
 ## Bootstrap and pinned seed

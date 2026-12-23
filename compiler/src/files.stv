@@ -57,6 +57,7 @@ pub const LINK_LIB: u8 = 1;
 pub const LINK_HOSTED: u8 = 2;
 pub const LINK_ABORT: u8 = 4;
 pub const LINK_STDERR: u8 = 8;
+pub const LINK_WRITES: u8 = 16;
 
 pub fn switch_bit(name: &[u8]) -> u8 {
     if text.eq_str(name, "is_lib") { return LINK_LIB; }
@@ -647,7 +648,7 @@ impl Loader {
             let root = if is_lib then "src/lib.stv" else "src/main.stv";
             self.iss.add(mi, 1002, manifest_check.C_MISSING_ROOT, lo, hi, mem.str_bytes(""), mem.str_bytes(root));
         }
-        if is_lib && m.run_lo != manifest.NO_SPAN {
+        if root && is_lib && t.link & LINK_WRITES != 0 && m.run_lo != manifest.NO_SPAN {
             self.iss.add(mi, 1002, manifest_check.C_LIB_RUN, m.run_lo, m.run_hi, mem.str_bytes(""), mem.str_bytes(""));
         }
         for k in 0..fs.len() {

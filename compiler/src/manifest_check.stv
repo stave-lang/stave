@@ -35,6 +35,7 @@ pub const C_LIB_HOST: u8 = 19;
 pub const C_LIB_PANIC: u8 = 20;
 pub const C_LIB_STACK: u8 = 21;
 pub const C_LIB_RUN: u8 = 22;
+pub const C_LIB_STDERR: u8 = 23;
 
 // The registry's name of a case ("" for the base shape). A number that is no case has no name
 // the registry knows, so its row is an internal error, not a diagnostic.
@@ -62,12 +63,13 @@ pub fn case_name(c: u8) -> &str {
     if c == C_LIB_PANIC { return "lib-panic"; }
     if c == C_LIB_STACK { return "lib-stack"; }
     if c == C_LIB_RUN { return "lib-run"; }
+    if c == C_LIB_STDERR { return "lib-stderr"; }
     return "no such case";
 }
 
 // Whether the case has a `key` hole.
 pub fn has_key(c: u8) -> bool {
-    return c != C_MISSING_NAME && c != C_UNREADABLE && c != C_MISSING_ROOT && c != C_LIB_RUN;
+    return c != C_MISSING_NAME && c != C_UNREADABLE && c != C_MISSING_ROOT && c != C_LIB_RUN && c != C_LIB_STDERR;
 }
 
 // The rows: `man` is the manifest's number, `code` 1002 or 1203, `[lo, hi)` the primary span.
@@ -400,6 +402,7 @@ fn is_second(d: &manifest.Doc, c: &Ctx, out: &mut Issues, e: usize, case: u8, fi
 fn lib_table(d: &manifest.Doc, c: &Ctx, out: &mut Issues, t: u32) -> LibConfig {
     let es = d.entries(t);
     let mut cfg = LibConfig.default();
+    let mut said = (0u32, 0u32);
     for i in 0..es.len() {
         let e = es.as_slice()[i];
         let key = d.e_key.get_ref(e).as_slice();
@@ -411,6 +414,7 @@ fn lib_table(d: &manifest.Doc, c: &Ctx, out: &mut Issues, t: u32) -> LibConfig {
             let (lo, hi) = d.value_span(e);
             let v = src_text(c, lo, hi);
             cfg.stderr = text.eq_str(v.as_slice(), "true");
+            said = (lo, hi);
             if !cfg.stderr && !text.eq_str(v.as_slice(), "false") { wrong_type(d, c, out, e, "boolean"); }
         } else if text.eq_str(key, "stack") {
             let size = if d.e_kind.as_slice()[e] == manifest.V_STR then parse_size(d.e_str.get_ref(e).as_slice()) else 0u64;
@@ -419,6 +423,7 @@ fn lib_table(d: &manifest.Doc, c: &Ctx, out: &mut Issues, t: u32) -> LibConfig {
             unknown(d, c, out, e);
         }
     }
+    if cfg.hooks && cfg.stderr { out.e1002(c.man, C_LIB_STDERR, said.0, said.1, mem.str_bytes(""), mem.str_bytes("")); }
     return cfg;
 }
 
@@ -463,11 +468,10 @@ fn wasm_table(d: &manifest.Doc, c: &Ctx, out: &mut Issues, t: u32) {
     }
 }
 
-// One plain path component: not empty, `.`, or `..`, no `/`, `\`, or NUL, no leading `-`.
 fn valid_name(n: &[u8]) -> bool {
     if n.len() == 0 || text.eq_str(n, ".") || text.eq_str(n, "..") || n[0] == 45 { return false; }
     for k in 0..n.len() {
-        if n[k] == 47 || n[k] == 92 || n[k] == 0 { return false; }
+        if n[k] == 47 || n[k] == 92 || n[k] < 32 || n[k] == 127 { return false; }
     }
     return true;
 }

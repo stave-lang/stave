@@ -451,17 +451,24 @@ fn root_of(dir: &str, manifest: &str, module: &str, asked: u8) -> files.FileList
 }
 
 test fn the_root_package_decides_the_link_mode() {
-    let hooks = "name = \"p\"\nkind = \"lib\"\n[lib]\nhost = \"hooks\"\npanic = \"abort\"\nstderr = true\nstack = \"64KiB\"\n";
+    let every = "name = \"p\"\nkind = \"lib\"\n[lib]\nhost = \"linux\"\npanic = \"abort\"\nstderr = true\nstack = \"64KiB\"\n";
+    let hosted = "name = \"p\"\nkind = \"lib\"\n[lib]\nhost = \"hooks\"\n";
+    let with_run = "name = \"p\"\nkind = \"lib\"\n[run]\nstack = \"1MiB\"\n";
     let dir = test_kit.scratch_dir("link-mode");
     let bin = root_of(f"{dir}/bin".as_str(), "name = \"p\"\n[lib]\nhost = \"hooks\"\n[run]\nstack = \"1MiB\"\n", "main", files.LINK_LIB);
     let plain = root_of(f"{dir}/plain".as_str(), "name = \"p\"\nkind = \"lib\"\n", "lib", files.LINK_LIB);
-    let all = root_of(f"{dir}/all".as_str(), hooks, "lib", files.LINK_LIB);
-    let exe = root_of(f"{dir}/exe".as_str(), hooks, "lib", files.LINK_EXE);
-    let run = root_of(f"{dir}/run".as_str(), "name = \"p\"\nkind = \"lib\"\n[run]\nstack = \"1MiB\"\n", "lib", files.LINK_EXE);
+    let all = root_of(f"{dir}/all".as_str(), every, "lib", files.LINK_LIB);
+    let hooks = root_of(f"{dir}/hooks".as_str(), hosted, "lib", files.LINK_LIB);
+    let exe = root_of(f"{dir}/exe".as_str(), every, "lib", files.LINK_EXE);
+    let run = root_of(f"{dir}/run".as_str(), with_run, "lib", files.LINK_LIB | files.LINK_WRITES);
+    let read = root_of(f"{dir}/read".as_str(), with_run, "lib", files.LINK_LIB);
+    let other = root_of(f"{dir}/other".as_str(), with_run, "lib", files.LINK_EXE);
     test_kit.remove_tree(dir.as_str());
     debug.assert(bin.link == files.LINK_EXE && bin.issues.len() == 0, "a program stays an executable, and may have both tables");
     debug.assert(plain.link == files.LINK_LIB && plain.lib_stack == 8 * 1024 * 1024, "a library without a table");
-    debug.assert(all.link == files.LINK_LIB | files.LINK_HOSTED | files.LINK_ABORT | files.LINK_STDERR && all.lib_stack == 65536, "every key");
+    debug.assert(all.link == files.LINK_LIB | files.LINK_ABORT | files.LINK_STDERR && all.lib_stack == 65536, "every key");
+    debug.assert(hooks.link == files.LINK_LIB | files.LINK_HOSTED && hooks.issues.len() == 0, "a host with hooks");
     debug.assert(exe.link == files.LINK_EXE, "nobody asked for a library");
-    debug.assert(run.issues.len() == 1 && run.issues.case.as_slice()[0] == manifest_check.C_LIB_RUN, "`[run]` in a library, whatever is built");
+    debug.assert(run.issues.len() == 1 && run.issues.case.as_slice()[0] == manifest_check.C_LIB_RUN && run.link == files.LINK_LIB, "`[run]` in a library written for C");
+    debug.assert(read.issues.len() == 0 && other.issues.len() == 0, "`[run]` in a library nobody writes for C");
 }
