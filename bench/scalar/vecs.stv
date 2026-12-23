@@ -1,0 +1,42 @@
+import std.env;
+import std.io;
+import std.vec;
+
+fn next(s: u64) -> u64 {
+    let mut x: u64 = s;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    return x;
+}
+
+fn reps(full: u32) -> u32 {
+    return if env.count() > 1 then 1 else full;
+}
+
+fn run(v: &mut vec.Vec<u32>, w: &mut vec.Vec<u32>, n: u32) -> u64 {
+    v.clear();
+    w.clear();
+    for i in 0..n {
+        v.push(i *% 2654435761);
+        if (i & 3) == 3 {
+            match v.pop() {
+                Option.Some(x) => { w.push(x); }
+                Option.None => {}
+            }
+        }
+    }
+    let mut h: u64 = 0;
+    for i in 0..v.len() { h = h +% (v[i] as u64); }
+    for i in 0..w.len() { h = h ^ (w[i] as u64); }
+    return h;
+}
+
+fn main() -> i32 {
+    let mut v = vec.Vec::<u32>.new();
+    let mut w = vec.Vec::<u32>.new();
+    let mut h: u64 = 0;
+    for r in 0..reps(600) { h = h *% 31 +% run(&mut v, &mut w, 60000); }
+    io.print(f"{h}\n");
+    return 0;
+}

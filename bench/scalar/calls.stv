@@ -1,0 +1,34 @@
+import std.env;
+import std.io;
+import std.vec;
+
+fn next(s: u64) -> u64 {
+    let mut x: u64 = s;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    return x;
+}
+
+fn reps(full: u32) -> u32 {
+    return if env.count() > 1 then 1 else full;
+}
+
+rec fn fib(n: u32) -> u64 {
+    if n < 2 { return n as u64; }
+    return fib(n - 1) + fib(n - 2);
+}
+
+rec fn ack(m: u32, n: u32) -> u32 {
+    if m == 0 { return n + 1; }
+    if n == 0 { return ack(m - 1, 1); }
+    return ack(m - 1, ack(m, n - 1));
+}
+
+fn main() -> i32 {
+    let big = env.count() <= 1;
+    let a = fib(if big then 36 else 18);
+    let b = ack(2, if big then 2000 else 40);
+    io.print(f"{a} {b}\n");
+    return 0;
+}

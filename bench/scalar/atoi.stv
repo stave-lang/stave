@@ -1,0 +1,55 @@
+import std.env;
+import std.io;
+import std.vec;
+
+fn next(s: u64) -> u64 {
+    let mut x: u64 = s;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    return x;
+}
+
+fn reps(full: u32) -> u32 {
+    return if env.count() > 1 then 1 else full;
+}
+
+fn run(t: &[u8]) -> u64 {
+    let mut sum: u64 = 0;
+    let mut i: usize = 0;
+    while i < t.len() {
+        let mut v: u64 = 0;
+        while i < t.len() && t[i] >= 48 && t[i] <= 57 {
+            v = v * 10 + ((t[i] - 48) as u64);
+            i = i + 1;
+        }
+        sum = sum +% v;
+        i = i + 1;
+    }
+    return sum;
+}
+
+fn main() -> i32 {
+    let mut t = vec.Vec::<u8>.new();
+    let mut s: u64 = 88172645463325252;
+    for i in 0..10000u32 {
+        s = next(s);
+        let mut x = (s >> 34) % 1000000;
+        let mut d: [u8; 8] = [0; 8];
+        let mut n: usize = 0;
+        while x > 0 {
+            d[n] = 48 + ((x % 10) as% u8);
+            x = x / 10;
+            n = n + 1;
+        }
+        while n > 0 {
+            n = n - 1;
+            t.push(d[n]);
+        }
+        t.push(32u8);
+    }
+    let mut h: u64 = 0;
+    for r in 0..reps(1500) { h = h *% 31 +% run(t.as_slice()); }
+    io.print(f"{h}\n");
+    return 0;
+}

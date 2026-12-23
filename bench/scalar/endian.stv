@@ -1,0 +1,40 @@
+import std.env;
+import std.io;
+import std.vec;
+import std.endian;
+
+fn next(s: u64) -> u64 {
+    let mut x: u64 = s;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    return x;
+}
+
+fn reps(full: u32) -> u32 {
+    return if env.count() > 1 then 1 else full;
+}
+
+fn run(xs: &[u8]) -> u64 {
+    let mut h: u64 = 0;
+    let mut i: usize = 0;
+    while i + 8 <= xs.len() {
+        h = (h ^ (endian.load_u32_le(xs, i) as u64)) *% 1099511628211;
+        h = h.rotl(5) +% (endian.load_u32_be(xs, i + 4) as u64);
+        i = i + 8;
+    }
+    return h;
+}
+
+fn main() -> i32 {
+    let mut xs = vec.Vec::<u8>.new();
+    let mut s: u64 = 88172645463325252;
+    for i in 0..65536usize {
+        s = next(s);
+        xs.push((s >> 40) as% u8);
+    }
+    let mut h: u64 = 0;
+    for r in 0..reps(1500) { h = h *% 31 +% run(xs.as_slice()); }
+    io.print(f"{h}\n");
+    return 0;
+}

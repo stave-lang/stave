@@ -1,0 +1,43 @@
+import std.env;
+import std.io;
+import std.vec;
+
+fn next(s: u64) -> u64 {
+    let mut x: u64 = s;
+    x = x ^ (x << 13);
+    x = x ^ (x >> 7);
+    x = x ^ (x << 17);
+    return x;
+}
+
+fn reps(full: u32) -> u32 {
+    return if env.count() > 1 then 1 else full;
+}
+
+fn run(w: u32, h: u32, limit: u32) -> u64 {
+    let mut total: u64 = 0;
+    for y in 0..h {
+        for x in 0..w {
+            let cr = 2.0 * (x as f64) / (w as f64) - 1.5;
+            let ci = 2.0 * (y as f64) / (h as f64) - 1.0;
+            let mut zr: f64 = 0.0;
+            let mut zi: f64 = 0.0;
+            let mut n: u32 = 0;
+            while n < limit && zr * zr + zi * zi <= 4.0 {
+                let t = zr * zr - zi * zi + cr;
+                zi = 2.0 * zr * zi + ci;
+                zr = t;
+                n = n + 1;
+            }
+            total = total + (n as u64);
+        }
+    }
+    return total;
+}
+
+fn main() -> i32 {
+    let d: u32 = if env.count() > 1 then 24 else 500;
+    let t = run(d, d, 200);
+    io.print(f"{t}\n");
+    return 0;
+}
