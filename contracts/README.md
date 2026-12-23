@@ -15,6 +15,7 @@ Machine-read and cross-compiler contracts for Stave. This is the only copy: tool
 | `conformance-annotations.md` | `//~` / `#~` test annotations read by `stave test` |
 | `diagnostics.schema.json` | JSON diagnostics, timings, and the `gpu-sm86` parallelism report |
 | `cli.md` | `stave` command line and bootstrap seed contract |
+| `native-lib.md` | the C library of a `kind = "lib"` package: link lines, panics, host hooks, the context constants |
 | `simd-ops.md` | portable vector ops and lowering classes (`contracts/tables/` against it) |
 | `checked-ir.md` | checked IR: levels, the meaning of every line of its text, canonical order, loading |
 | `opt-passes.md` | the release passes from level `checked` to `opt`: inlining decision and expansion, clean-up, base passes, their order and gates (constants in `contracts/tables/opt.toml`) |

@@ -70,6 +70,7 @@ pub struct Modules {
     pub soa_mod: u32,
     pub string_mod: u32,
     pub vec_mod: u32,
+    pub link_mod: u32,
     // the trie: node -> module (NONE for a package root or a directory only), sorted edges
     pub node_mod: vec.Vec<u32>,
     pub edge_key: vec.Vec<u64>,
@@ -315,6 +316,7 @@ fn module_table(fl: &files.FileList, nm: &intern.Interned) -> Modules {
         soa_mod: NONE,
         string_mod: NONE,
         vec_mod: NONE,
+        link_mod: NONE,
         node_mod: col.filled(npkg, NONE),
         edge_key: vec.Vec::<u64>.new(),
         edge_node: vec.Vec::<u32>.new(),
@@ -349,9 +351,13 @@ fn module_table(fl: &files.FileList, nm: &intern.Interned) -> Modules {
     }
     build_trie(&mut md, fl, nm);
     // root modules, the prelude package, std.core and std.soa
-    let mut std_pkg = NONE;
+    let std_pkg = builtin_pkg(fl, "std");
+    let rt_pkg = builtin_pkg(fl, "runtime");
+    if rt_pkg != NONE {
+        let c = md.child(rt_pkg, lookup(tab, mem.str_bytes("link")));
+        if c != NONE { md.link_mod = md.node_mod.as_slice()[c as usize]; }
+    }
     for p in 0..npkg {
-        if std_pkg == NONE && fl.pkg_builtin.as_slice()[p] && text.eq_str(fl.pkg_name.get_ref(p).as_bytes(), "std") { std_pkg = p as% u32; }
         if !fl.pkg_builtin.as_slice()[p] {
             let rs = if fl.pkg_lib.as_slice()[p] then lib_sym else main_sym;
             let n = md.child(p as% u32, rs);
@@ -378,6 +384,13 @@ fn module_table(fl: &files.FileList, nm: &intern.Interned) -> Modules {
         md.prelude_ok.push(ok);
     }
     return md;
+}
+
+fn builtin_pkg(fl: &files.FileList, name: &str) -> u32 {
+    for p in 0..fl.pkg_name.len() {
+        if fl.pkg_builtin.as_slice()[p] && text.eq_str(fl.pkg_name.get_ref(p).as_bytes(), name) { return p as% u32; }
+    }
+    return NONE;
 }
 
 // The trie of (package, path in the package) prefixes, level by level.

@@ -1,0 +1,132 @@
+import std.atomic;
+import std.map;
+import std.mem;
+import std.sync;
+import std.vec;
+
+static NL_STATIC: atomic.U64 = atomic.U64.new(0);
+static HELD: atomic.Bool = atomic.Bool.new(false);
+static GO: atomic.Bool = atomic.Bool.new(false);
+static LOCKED: sync.Mutex<u32, 0> = sync.Mutex::<u32, 0>.new(1);
+static OTHER: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(2);
+
+pub fn nl_local_pub() -> u64 {
+    return NL_STATIC.fetch_add(1) + 1;
+}
+
+pub extern "C" fn nl_add8(a: i8, b: u8, c: i16, d: u16, e: i32, f: u32, g: i64, h: bool) -> i64 {
+    let bonus: i64 = if h then 1000 else 0;
+    return a as i64 +% b as i64 +% c as i64 +% d as i64 +% e as i64 +% f as i64 +% g +% bonus;
+}
+
+pub extern "C" fn nl_f9(a: f32, b: f32, c: f32, d: f32, e: f32, f: f32, g: f32, h: f32, i: f32) -> f64 {
+    return a as f64 + 2.0 * b as f64 + 3.0 * c as f64 + 4.0 * d as f64 + 5.0 * e as f64 + 6.0 * f as f64 + 7.0 * g as f64 + 8.0 * h as f64 + 9.0 * i as f64;
+}
+
+pub extern "C" fn nl_scale(x: f32, y: f64) -> f64 {
+    return x as f64 * y;
+}
+
+pub unsafe("p points to n readable bytes") extern "C" fn nl_sum(p: *const u8, n: u32) -> u32 {
+    let mut s: u32 = 0;
+    for i in 0..n as usize {
+        let b = unsafe("the caller passes n readable bytes at p") mem.add(p, i).read();
+        s = s +% b as u32;
+    }
+    return s;
+}
+
+pub unsafe("p points to n writable bytes") extern "C" fn nl_fill(p: *mut u8, n: u32, v: u8) {
+    for i in 0..n as usize {
+        unsafe("the caller passes n writable bytes at p") {
+            mem.add_mut(p, i).write(v);
+        }
+    }
+}
+
+pub extern "C" fn nl_is_odd(x: u8) -> bool {
+    return x % 2 == 1;
+}
+
+pub extern "C" fn nl_helper(x: u32) -> u32 {
+    return x *% 3;
+}
+
+pub extern "C" fn nl_work(n: u32) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    let mut m = map.HashMap::<u32, u64>.new();
+    for i in 0..n {
+        let x = nl_helper(i) as u64;
+        v.push(x);
+        let _ = m.insert(i, x);
+    }
+    let mut a: u64 = 0;
+    let mut b: u64 = 0;
+    for i in 0..n {
+        a = a +% *v.get_ref(i as usize);
+        match m.get(&i) {
+            Option.Some(x) => { b = b +% *x; }
+            Option.None => {}
+        }
+    }
+    return if a == b then a else 0;
+}
+
+rec fn deep(n: u32) -> u64 {
+    if n == 0 {
+        return 1;
+    }
+    let r = deep(n - 1);
+    return r +% n as u64;
+}
+
+pub extern "C" fn nl_deep(n: u32) -> u64 {
+    return deep(n);
+}
+
+rec fn hop(n: u32) -> u64 {
+    if n == 0 {
+        return 1;
+    }
+    let f: fn(u32) -> u64 = hop;
+    let r = f(n - 1);
+    return r +% n as u64;
+}
+
+pub extern "C" fn nl_fnrec(n: u32) -> u64 {
+    return hop(n);
+}
+
+pub extern "C" fn nl_panic(k: u32) -> u32 {
+    let mut v = vec.Vec::<u32>.new();
+    v.push(1);
+    v.push(2);
+    return *v.get_ref(k as usize);
+}
+
+pub extern "C" fn nl_lock_hold() -> u32 {
+    let g = LOCKED.lock();
+    HELD.store(true);
+    while !GO.load() {}
+    let mut v = vec.Vec::<u32>.new();
+    v.push(*g.get());
+    return *v.get_ref(1);
+}
+
+pub extern "C" fn nl_go() {
+    GO.store(true);
+}
+
+pub extern "C" fn nl_held() -> bool {
+    return HELD.load();
+}
+
+pub extern "C" fn nl_lock_wait() -> u32 {
+    let g = LOCKED.lock();
+    return *g.get();
+}
+
+pub extern "C" fn nl_other() -> u32 {
+    let g = OTHER.lock();
+    return *g.get();
+}

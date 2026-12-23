@@ -307,6 +307,8 @@ pub view struct In {
     pub cut: &items.Items,
     pub lang_drop: u32,
     pub drop_name: u32,
+    pub link_mod: u32,
+    pub link: u8,
 }
 
 // The `Drop` trait of a checked program (the checker's) and the name of its method, NONE where
@@ -402,13 +404,24 @@ impl In {
 
     // The tables, with the checker's target rows and the two words of `drop_words` given.
     pub fn make(sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, tree: &ast.Ast, t: &lex.Tokens, fx: &tc_facts.Facts, bk: &bkinds.BKinds, nm: &intern.Interned, cut: &items.Items, lang_drop: u32, drop_name: u32) -> In from sg + ds + md + fl + tree + t + fx + bk + nm + cut {
-        return In.{ sg: sg, ds: ds, mod_pkg: md.mod_pkg.as_slice(), builtin: fl.pkg_builtin.as_slice(), tree: tree, t: t, fx: fx, bk: bk, nm: nm, cut: cut, lang_drop: lang_drop, drop_name: drop_name };
+        return In.{ sg: sg, ds: ds, mod_pkg: md.mod_pkg.as_slice(), builtin: fl.pkg_builtin.as_slice(), tree: tree, t: t, fx: fx, bk: bk, nm: nm, cut: cut, lang_drop: lang_drop, drop_name: drop_name, link_mod: md.link_mod, link: fl.link };
     }
 
     pub fn pkg_kind(&self, d: u32) -> u8 {
         let p = traits.decl_pkg(self.ds, self.mod_pkg, d);
         if p == NONE || p as usize >= self.builtin.len() { return PK_NONE; }
         return if self.builtin[p as usize] then PK_BUILTIN else PK_USER;
+    }
+
+    pub fn is_link_fn(&self, d: u32) -> bool {
+        return self.link_mod != NONE && d != NONE && (d as usize) < self.ds.decls() && self.ds.module.as_slice()[d as usize] == self.link_mod;
+    }
+
+    pub fn switch_form(&self, d: u32) -> u8 {
+        if !self.is_link_fn(d) { return CF_NONE; }
+        let bit = files.switch_bit(self.nm.tab.text(self.ds.name.as_slice()[d as usize] as usize));
+        if bit == 0 { return CF_NONE; }
+        return if self.link & bit != 0 then CF_ON else CF_OFF;
     }
 
     // The generic params of decl d: its container's (a method's impl or trait) and its own.
@@ -803,13 +816,17 @@ pub const CF_NONE: u8 = 0;
 pub const CF_TRUE: u8 = 1;
 pub const CF_FALSE: u8 = 2;
 pub const CF_DROP: u8 = 3;
+pub const CF_ON: u8 = 4;
+pub const CF_OFF: u8 = 5;
 
-// The constant form of condition row c of the item at row base, as stage0's `cond_of`
-// (crates/stave-sema/src/constcond.rs:105) decides it: after `!`s (one `Unary` node each), the
-// whole node is `true` or `false`, or the whole node is a call of the built-in `needs_drop::<T>()`
-// (a `Primary` or `Postfix` from a name to a `(` that closes at the node's end). Any other shape
-// (an operator around such a call, parentheses, a `const`, a local) is no constant: both arms
-// run. The form, whether negated, and a type query's target row (NONE).
+pub fn is_switch(form: u8) -> bool {
+    return form == CF_ON || form == CF_OFF;
+}
+
+pub fn holds(form: u8) -> bool {
+    return form == CF_TRUE || form == CF_ON;
+}
+
 pub fn cond_form(x: &In, base: usize, c0: usize) -> (u8, bool, u32) {
     let tree = x.tree;
     let mut c = c0;
@@ -830,7 +847,11 @@ pub fn cond_form(x: &In, base: usize, c0: usize) -> (u8, bool, u32) {
         if k != node_kinds.KIND_PRIMARY && k != node_kinds.KIND_POSTFIX { return (CF_NONE, false, NONE); }
         if x.tk(a) != terminals.T_IDENT || z < a + 2 || x.tk(z - 2) != terminals.T_L_PAREN || x.mate(z - 2) != z - 1 { return (CF_NONE, false, NONE); }
         let r = row_at(x, z - 2, tc_facts.T_BIFN);
-        if r == NONE { return (CF_NONE, false, NONE); }
+        if r == NONE {
+            let f = row_at(x, z - 2, tc_facts.T_FN);
+            let sw = if f == NONE then CF_NONE else x.switch_form(x.fx.decl.as_slice()[f as usize]);
+            return (sw, neg && sw != CF_NONE, NONE);
+        }
         let nd = x.fx.decl.as_slice()[r as usize];
         if nd == NONE || nd as usize >= x.nm.tab.len() || !x.nm.tab.text(nd as usize).eq(mem.str_bytes("needs_drop")) { return (CF_NONE, false, NONE); }
         return (CF_DROP, neg, r);
@@ -847,7 +868,7 @@ pub fn cond_value(x: &In, tab: &types.Table, st: &mut St, form: u8, neg: bool, r
 // The value of a constant condition form (`cond_form`) for type ty (read when `form == CF_DROP`)
 // in the instance being read: 0 false, 1 true, 2 not known here.
 pub fn cond_value_of(x: &In, tab: &types.Table, st: &mut St, form: u8, neg: bool, ty: u32) -> u8 {
-    let mut v = form == CF_TRUE;
+    let mut v = holds(form);
     if form == CF_DROP {
         let dr = x.needs_drop(tab, st, ty);
         if dr == 2 { return 2; }

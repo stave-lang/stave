@@ -25,6 +25,40 @@ pub const PROBE_STRIDE: u64 = 61440;
 pub const BLOCK_ALT_TOP: u32 = 160;
 pub const BLOCK_ALT_SIZE: u32 = 168;
 
+pub const CTX_HOST_SP: u32 = 400;
+pub const CTX_RESUME: u32 = 408;
+pub const CTX_PAGE: u64 = 4096;
+pub const CTX_GUARD: u64 = 65536;
+pub const CTX_REPORT_STACK: u64 = 65536;
+pub const CTX_STACK_LO: u64 = CTX_PAGE + CTX_GUARD;
+pub const CTX_FIXED: u64 = CTX_STACK_LO + CTX_PAGE + CTX_REPORT_STACK;
+pub const CTX_HEADROOM: u64 = 32768;
+pub const CTX_MAX_LOG2: u32 = 31;
+
+pub fn region_log2(stack: u64) -> u32 {
+    let mut r: u32 = 0;
+    while r < 63 && (1u64 << (r as u64)) < stack +| CTX_FIXED { r = r + 1; }
+    return r;
+}
+
+pub fn region_bytes(r_log2: u32) -> u64 {
+    return 1u64 << (r_log2 as u64);
+}
+
+pub fn region_stack(r_log2: u32) -> u64 {
+    return region_bytes(r_log2) - CTX_FIXED;
+}
+
+pub fn check_words(needs_below: &[u64]) -> vec.Vec<u64> {
+    let mut out = vec.Vec::<u64>.with_capacity(needs_below.len());
+    for s in 0..needs_below.len() { out.push(needs_below[s] +| (CTX_STACK_LO + CTX_HEADROOM)); }
+    return out;
+}
+
+pub fn region_stack_top(r_log2: u32) -> u64 {
+    return region_bytes(r_log2) - CTX_REPORT_STACK - CTX_PAGE;
+}
+
 // x86-64: `xor ebp,ebp; mov rdi,rsp; and rsp,-16; call entry; ud2`.
 const START_X86: [u8; 16] = [0x31, 0xed, 0x48, 0x89, 0xe7, 0x48, 0x83, 0xe4, 0xf0, 0xe8, 0, 0, 0, 0, 0x0f, 0x0b];
 // AArch64: `mov x29,#0; mov x30,#0; mov x0,sp; bl entry; brk #0`, little-endian words.

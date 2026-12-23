@@ -1,0 +1,182 @@
+import runtime.alloc;
+import runtime.atomic;
+import runtime.config;
+import runtime.ctx;
+import runtime.state;
+import std.debug;
+import std.env;
+import std.mem;
+import std.num;
+import std.thread;
+
+const PAGE: usize = config.CTX_PAGE;
+const LOW: u64 = 4095;
+const CONTEXTS: u64 = 3;
+const TASKS: usize = 16;
+const ROUNDS: usize = 4000;
+
+fn fresh(id: u64) -> *mut state.Ctx {
+    let p = alloc.alloc(PAGE, PAGE);
+    unsafe("p..p+PAGE is a fresh block at a multiple of PAGE") {
+        for k in 0..PAGE { *((p as usize + k) as *mut u8) = 0xA5; }
+        ctx.init(p as usize, PAGE, id);
+    }
+    return p as *mut state.Ctx;
+}
+
+fn expected(k: usize) -> usize {
+    return num.parse_usize(env.arg(k).unwrap().as_str()).unwrap();
+}
+
+fn the_layout_is_the_stubs() {
+    let c = fresh(7);
+    let at = c as usize;
+    unsafe("only addresses of fields of a live context are taken") {
+        debug.assert(&(*c).host_sp as *const usize as usize - at == expected(1), "host_sp");
+        debug.assert(&(*c).resume_pc as *const usize as usize - at == expected(2), "resume_pc");
+    }
+    debug.assert(size_of::<state.Ctx>() == expected(3) && PAGE == expected(3), "the context page");
+    debug.assert(config.GUARD == expected(4), "the guard");
+    debug.assert(config.REPORT_STACK == expected(5), "the report stack");
+    unsafe("c is a live context of this fn") {
+        debug.assert((*c).block.this == at && (*c).block.thread_id == 7, "the block names itself");
+        debug.assert((*c).block.alt_top == at + PAGE && (*c).block.alt_size == config.REPORT_STACK, "the report stack ends the region");
+        debug.assert((*c).held_n == 0 && (*c).pool_next == 0 && (*c).text_n == 0, "a fresh context is zero");
+    }
+}
+
+fn a_call_starts_from_a_clean_context() {
+    let c = fresh(1);
+    let mut word: u32 = 1;
+    unsafe("c is a live context of this fn; word outlives its slot") {
+        ctx.hold(c, &mut word as *mut u32, false);
+        (*c).held_lost = 3;
+        (*c).rt_depth = 2;
+        (*c).in_report = 1;
+        (*c).text_n = 9;
+        (*c).block.user_site = 5;
+        (*c).block.count = 4;
+        ctx.reset(c);
+        debug.assert((*c).held_n == 0 && (*c).held_lost == 0 && (*c).rt_depth == 0, "nothing is held");
+        debug.assert((*c).in_report == 0 && (*c).text_n == 0, "no report");
+        debug.assert((*c).block.user_site == state.NO_SITE && (*c).block.origin == state.NO_SITE && (*c).block.count == 0, "no site");
+        debug.assert((*c).block.thread_id == 1 && (*c).block.use_tls_cache == 1, "the identity and the allocator cache stay");
+    }
+}
+
+fn the_pool_is_a_stack_with_a_tag() {
+    let mut word: u64 = 0;
+    let head = &mut word as *mut u64;
+    let (a, b) = (fresh(0) as usize, fresh(1) as usize);
+    unsafe("head is a pool of the live contexts a and b, used by this thread alone") {
+        debug.assert(ctx.take(head, LOW) == 0, "empty");
+        ctx.give(head, LOW, b);
+        ctx.give(head, LOW, a);
+        let seen = atomic.load_u64(head as *const u64);
+        debug.assert(ctx.take(head, LOW) == a && ctx.take(head, LOW) == b && ctx.take(head, LOW) == 0, "last in, first out");
+        ctx.give(head, LOW, a);
+        let now = atomic.load_u64(head as *const u64);
+        debug.assert(now & ~LOW == seen & ~LOW && now != seen, "the same top has another tag");
+        debug.assert(ctx.take(head, LOW) == a && ctx.take(head, LOW) == 0, "b is not in the pool");
+    }
+}
+
+fn no_two_calls_share_a_context() {
+    let words = alloc.alloc(24, 8) as usize;
+    unsafe("words is a fresh block of three aligned words, the first a pool of live contexts") {
+        for k in 0..3usize { *((words + k * 8) as *mut u64) = 0; }
+        for k in 0..CONTEXTS { ctx.give(words as *mut u64, LOW, fresh(k) as usize); }
+    }
+    thread.par_for(0, TASKS, fn(task: usize) {
+        let (head, clashes, taken) = (words as *mut u64, (words + 8) as *mut u64, (words + 16) as *mut u64);
+        for r in 0..ROUNDS {
+            unsafe("head is accessed only by take and give, the other words only by atomics; c is this thread's until it is given back") {
+                let base = ctx.take(head, LOW);
+                if base == 0 { continue; }
+                let c = base as *mut state.Ctx;
+                let owner = &mut (*c).kind as *mut u32;
+                if atomic.cas_u32(owner, 0, 1) != 0 { let was = atomic.fetch_add_u64(clashes, 1); }
+                let n = atomic.fetch_add_u64(taken, 1);
+                if atomic.cas_u32(owner, 1, 0) != 1 { let was = atomic.fetch_add_u64(clashes, 1); }
+                ctx.give(head, LOW, base);
+            }
+        }
+    });
+    unsafe("the threads of par_for have ended") {
+        debug.assert(atomic.load_u64((words + 8) as *const u64) == 0, "one owner at a time");
+        debug.assert(atomic.load_u64((words + 16) as *const u64) > 0, "contexts were taken");
+        let mut left: u64 = 0;
+        while ctx.take(words as *mut u64, LOW) != 0 { left = left + 1; }
+        debug.assert(left == CONTEXTS, "no context is lost or doubled");
+    }
+}
+
+fn the_held_list_follows_the_guards() {
+    let c = fresh(0);
+    let mut words: [u32; 20] = [1; 20];
+    let at = &mut words as *mut [u32; 20] as usize;
+    unsafe("c is a live context of this fn; each address is a word of words, which outlives its slot") {
+        for k in 0..3usize { ctx.hold(c, (at + k * 4) as *mut u32, false); }
+        ctx.release(c, (at + 4) as *mut u32);
+        debug.assert((*c).held_n == 2 && (*c).held[0] == at && (*c).held[1] == at + 8, "a guard dropped out of order");
+        ctx.release(c, (at + 8) as *mut u32);
+        ctx.release(c, at as *mut u32);
+        debug.assert((*c).held_n == 0 && (*c).held_lost == 0, "all dropped");
+        for k in 0..19usize { ctx.hold(c, (at + k * 4) as *mut u32, false); }
+        debug.assert((*c).held_n as usize == state.NHELD && (*c).held_lost == 3, "three more than the list holds");
+        ctx.release(c, (at + 18 * 4) as *mut u32);
+        debug.assert((*c).held_n as usize == state.NHELD && (*c).held_lost == 2, "a guard the list does not name");
+        ctx.release(c, (at + 5 * 4) as *mut u32);
+        debug.assert((*c).held_n as usize == state.NHELD - 1 && (*c).held_lost == 2, "a guard the list names");
+        ctx.release(c, (at + 17 * 4) as *mut u32);
+        ctx.release(c, (at + 16 * 4) as *mut u32);
+        debug.assert((*c).held_lost == 0, "the list is whole again");
+    }
+}
+
+fn poisoning_marks_what_the_call_holds() {
+    let c = fresh(0);
+    let mut words: [u32; 5] = [1, 2, 1, 2, 1];
+    let at = &mut words as *mut [u32; 5] as usize;
+    unsafe("c is a live context of this fn; each address is a word of words, which outlives its slot") {
+        for k in 0..4usize { ctx.hold(c, (at + k * 4) as *mut u32, k >= 2); }
+        let mut wakes: [usize; 4] = [0; 4];
+        for k in 0..4u32 { wakes[k as usize] = ctx.poison(c, k) as usize; }
+        debug.assert(wakes[0] == 0 && wakes[1] == at + 4 && wakes[2] == 0 && wakes[3] == at + 12, "cells with waiters are woken");
+        for k in 0..5usize {
+            let v = atomic.load_u32((at + k * 4) as *const u32);
+            debug.assert(v == (if k < 2 then ctx.MUTEX_POISONED else if k < 4 then ctx.ONCE_POISONED else 1), "each held cell has its mark, the free one none");
+        }
+    }
+}
+
+fn a_long_message_ends_at_a_character() {
+    let c = fresh(0);
+    let cap = state.NTEXT;
+    let euro: [u8; 3] = [0xE2, 0x82, 0xAC];
+    let one: [u8; 1] = [65];
+    let unit = &euro as *const [u8; 3] as *const u8;
+    unsafe("c is a live context of this fn; euro and one are readable for their lengths") {
+        ctx.append(c, unit, 3);
+        debug.assert(ctx.text_len(c) == 3, "a short message is whole");
+        for lead in 0..3usize {
+            ctx.reset(c);
+            for k in 0..lead { ctx.append(c, &one as *const [u8; 1] as *const u8, 1); }
+            for k in 0..cap { ctx.append(c, unit, 3); }
+            debug.assert((*c).text_n as usize == cap, "the text is full");
+            let n = ctx.text_len(c);
+            debug.assert(n < cap && n + 3 >= cap && (n - lead) % 3 == 0, "cut before the last character");
+        }
+        debug.assert(ctx.text(c) + cap == c as usize + PAGE, "the text ends the page");
+    }
+}
+
+fn main() {
+    the_layout_is_the_stubs();
+    a_call_starts_from_a_clean_context();
+    the_pool_is_a_stack_with_a_tag();
+    no_two_calls_share_a_context();
+    the_held_list_follows_the_guards();
+    poisoning_marks_what_the_call_holds();
+    a_long_message_ends_at_a_character();
+}

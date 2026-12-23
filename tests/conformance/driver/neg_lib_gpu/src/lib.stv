@@ -1,0 +1,18 @@
+//~ TARGET x86_64-linux
+import std.gpu;
+
+struct Card {
+    dev: gpu.Device,
+}
+
+fn close(c: Card) {}
+
+pub extern "C" fn nl_has_gpu() -> bool {
+    match gpu.Device.open(0u32) { //~ ERROR E0814
+        Result.Ok(dev) => {
+            close(Card.{ dev: dev });
+            return true;
+        }
+        Result.Err(_) => { return false; }
+    }
+}

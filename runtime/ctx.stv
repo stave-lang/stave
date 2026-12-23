@@ -1,0 +1,155 @@
+import runtime.atomic;
+import runtime.config;
+import runtime.state;
+
+pub const MUTEX_POISONED: u32 = 3;
+pub const ONCE_POISONED: u32 = 4;
+
+const ONCE_TAG: usize = 1;
+
+pub unsafe("base..base+size is fresh writable memory at a multiple of size, a power of two of at least CTX_PAGE")
+fn init(base: usize, size: usize, id: u64) {
+    let mut a = base;
+    while a != base +% config.CTX_PAGE {
+        unsafe("a is an aligned word of the first page of the fresh memory (this fn's obligation)") { *(a as *mut usize) = 0; }
+        a = a +% 8;
+    }
+    let b = base as *mut state.Block;
+    unsafe("b is the block at the start of the fresh memory (this fn's obligation)") {
+        (*b).this = base;
+        (*b).thread_id = id;
+        (*b).user_site = state.NO_SITE;
+        (*b).origin = state.NO_SITE;
+        (*b).use_tls_cache = 1;
+        (*b).alt_top = base +% size;
+        (*b).alt_size = config.REPORT_STACK;
+    }
+}
+
+pub unsafe("c is the context this call runs in, and only this call uses it")
+fn reset(c: *mut state.Ctx) {
+    unsafe("c is this call's context (this fn's obligation)") {
+        (*c).block.user_site = state.NO_SITE;
+        (*c).block.requires_site = 0;
+        (*c).block.origin = state.NO_SITE;
+        (*c).block.count = 0;
+        (*c).held_n = 0;
+        (*c).held_lost = 0;
+        (*c).rt_depth = 0;
+        (*c).in_report = 0;
+        (*c).text_n = 0;
+    }
+}
+
+unsafe("base is a context of the pool of head") fn next_word(base: usize) -> *mut u64 {
+    let c = base as *mut state.Ctx;
+    return unsafe("contexts are never unmapped, and pool_next is accessed only through atomics") &mut (*c).pool_next as *mut u64;
+}
+
+pub unsafe("head is a pool word that only take and give access, low the size of its contexts minus one")
+fn take(head: *mut u64, low: u64) -> usize {
+    loop {
+        let h = unsafe("head is an 8-byte aligned word (this fn's obligation)") atomic.load_u64(head as *const u64);
+        let base = h & ~low;
+        if base == 0 { return 0; }
+        let next = unsafe("base came from give, so it is a context of this pool") atomic.load_u64(next_word(base as usize) as *const u64);
+        let new = next | ((h +% 1) & low);
+        if unsafe("head is an 8-byte aligned word (this fn's obligation)") atomic.cas_u64(head, h, new) == h { return base as usize; }
+    }
+}
+
+pub unsafe("head is a pool word that only take and give access, low the size of its contexts minus one; base is a context that nothing uses and that is not in the pool")
+fn give(head: *mut u64, low: u64, base: usize) {
+    loop {
+        let h = unsafe("head is an 8-byte aligned word (this fn's obligation)") atomic.load_u64(head as *const u64);
+        let was = unsafe("base is a context (this fn's obligation)") atomic.swap_u64(next_word(base), h & ~low);
+        let new = (base as u64) | ((h +% 1) & low);
+        if unsafe("head is an 8-byte aligned word (this fn's obligation)") atomic.cas_u64(head, h, new) == h { return; }
+    }
+}
+
+unsafe("c is a context and k < state.NHELD") fn slot(c: *mut state.Ctx, k: u32) -> *mut usize {
+    let a = unsafe("only the field address is taken") &mut (*c).held as *mut [usize; state.NHELD] as usize;
+    return (a +% (k as usize) *% 8) as *mut usize;
+}
+
+pub unsafe("c is this call's context; w is the word of a cell this call has just taken: a Once when once, else a Mutex")
+fn hold(c: *mut state.Ctx, w: *mut u32, once: bool) {
+    let e = (w as usize) | (if once then ONCE_TAG else 0);
+    unsafe("c is this call's context (this fn's obligation); the slot is below NHELD") {
+        let n = (*c).held_n;
+        if (n as usize) < state.NHELD {
+            *slot(c, n) = e;
+            (*c).held_n = n +% 1;
+        } else {
+            (*c).held_lost = (*c).held_lost +% 1;
+        }
+    }
+}
+
+pub unsafe("c is this call's context; w is the word of a cell given to hold and not yet to release")
+fn release(c: *mut state.Ctx, w: *mut u32) {
+    unsafe("c is this call's context (this fn's obligation); every slot read or written is below held_n <= NHELD") {
+        let n = (*c).held_n;
+        let mut k = n;
+        while k != 0 {
+            k = k -% 1;
+            if *slot(c, k) & ~ONCE_TAG == (w as usize) {
+                while k +% 1 != n {
+                    *slot(c, k) = *slot(c, k +% 1);
+                    k = k +% 1;
+                }
+                (*c).held_n = n -% 1;
+                return;
+            }
+        }
+        (*c).held_lost = (*c).held_lost -% 1;
+    }
+}
+
+pub unsafe("c is this call's context, whose call has panicked, and k < held_n: the cell of slot k outlives its waiters")
+fn poison(c: *mut state.Ctx, k: u32) -> *mut u32 {
+    let e = unsafe("k < held_n <= NHELD (this fn's obligation)") *slot(c, k);
+    let w = (e & ~ONCE_TAG) as *mut u32;
+    let mark = if e & ONCE_TAG != 0 then ONCE_POISONED else MUTEX_POISONED;
+    let was = unsafe("w is the word of a cell this call holds (this fn's obligation)") atomic.swap_u32(w, mark);
+    return if was == 2 then w else 0usize as *mut u32;
+}
+
+pub unsafe("src..src+n is readable and dst..dst+n writable; they do not overlap")
+fn put(dst: usize, src: usize, n: usize) {
+    let mut k: usize = 0;
+    while k < n {
+        unsafe("k < n: inside both ranges (this fn's obligation)") { *((dst +% k) as *mut u8) = *((src +% k) as *const u8); }
+        k = k +% 1;
+    }
+}
+
+pub unsafe("c is a context")
+fn text(c: *mut state.Ctx) -> usize {
+    return unsafe("only the field address is taken") &(*c).text as *const [u8; state.NTEXT] as usize;
+}
+
+pub unsafe("c is this call's context; p..p+n is readable and outside the context's text")
+fn append(c: *mut state.Ctx, p: *const u8, n: usize) {
+    let at = unsafe("c is this call's context (this fn's obligation)") (*c).text_n as usize;
+    let room = state.NTEXT -% at;
+    let m = if n < room then n else room;
+    unsafe("text_n <= NTEXT, so at + m stays inside the text; p..p+n is readable (this fn's obligation)") {
+        put(text(c) +% at, p as usize, m);
+        (*c).text_n = (at +% m) as% u32;
+    }
+}
+
+pub unsafe("c is this call's context")
+fn text_len(c: *mut state.Ctx) -> usize {
+    let mut n = unsafe("c is this call's context (this fn's obligation)") (*c).text_n as usize;
+    if n < state.NTEXT { return n; }
+    let a = unsafe("c is a context (this fn's obligation)") text(c);
+    loop {
+        n = n -% 1;
+        if n == 0 { return 0; }
+        let b = unsafe("0 < n < NTEXT: inside the text") *((a +% n) as *const u8);
+        if b & 0xC0 != 0x80 { return n; }
+    }
+}

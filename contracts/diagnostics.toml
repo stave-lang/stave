@@ -504,10 +504,15 @@ fix = { description = "rename `{name}` without the dot: a module path's segments
 code = "E0108"
 severity = "error"
 area = "resolve"
-rule = "a `bin` package (or single-file program) has no `fn main` in its root module; builds only, at offset 0 of the root module, only when there is no other error"
+rule = "a `bin` package (or single-file program) has no `fn main` in its root module; case `no-export`: a `kind = \"lib\"` package built for x86_64-linux whose packages have no `extern \"C\"` fn with a body; builds only, at offset 0 of the root module, only when there is no other error"
 message = "the program has no `fn main` in its root module"
 labels = [{ at = "primary", text = "root module without `fn main`" }]
 fix = { description = "add `fn main() -> i32 {{ return 0; }}` to the root module, or set `kind = \"lib\"` in `stave.toml` for a library" }
+
+[diag.cases.no-export]
+message = "the library exports nothing: no `extern \"C\"` fn has a body"
+labels = [{ at = "primary", text = "library without exports" }]
+fix = { description = "write each fn the host calls as `pub extern \"C\" fn name(..) {{ .. }}`" }
 
 [[diag]]
 code = "E0201"
@@ -2092,7 +2097,7 @@ fix = { description = "remove the `unsafe(\"..\")`" }
 code = "E0812"
 severity = "error"
 area = "threads-unsafe-ffi"
-rule = "C symbol (the unmangled fn name of an `extern \"C\"` import or export, one namespace per program): two exports of one name (`duplicate`), two declarations of one symbol with different signatures (`signature`), or a name the compiler defines (`reserved`: `_start`, `__stave*`)"
+rule = "C symbol (the unmangled fn name of an `extern \"C\"` import or export, one namespace per program): two exports of one name (`duplicate`), two declarations of one symbol with different signatures (`signature`), or a name the compiler defines (`reserved`: `_start`, `__stave*`; `library`, in a `kind = \"lib\"` package for x86_64-linux: the runtime's exports `stave_set_hooks`, `stave_panic_count`, `stave_last_panic_copy`, `stave_last_panic_ptr`, `stave_last_panic_len`)"
 holes = { name = "name" }
 message = "C symbol `{name}` is exported twice"
 labels = [{ at = "primary", text = "second export" }, { at = "first", text = "first export" }]
@@ -2108,6 +2113,11 @@ message = "C symbol `{name}` is reserved for the compiler"
 labels = [{ at = "primary", text = "reserved symbol" }]
 fix = { description = "rename the fn: `_start` and names starting `__stave` are defined by the compiler" }
 
+[diag.cases.library]
+message = "C symbol `{name}` is one of the runtime's own exports in a library"
+labels = [{ at = "primary", text = "every library exports `{name}`" }]
+fix = { description = "rename the fn" }
+
 [[diag]]
 code = "E0813"
 severity = "error"
@@ -2117,6 +2127,27 @@ holes = { type = "type" }
 message = "`{type}` cannot be passed as a variadic C argument"
 labels = [{ at = "primary", text = "variadic argument of type `{type}`" }]
 fix = { description = "convert it to `i32`, `u32`, `i64`, `u64`, `isize`, `usize`, `f64`, or a thin raw pointer (`x as f64`, `b as i32`)" }
+
+[[diag]]
+code = "E0814"
+severity = "error"
+area = "threads-unsafe-ffi"
+rule = "an export of a `kind = \"lib\"` package for x86_64-linux reaches a feature a library does not have: threads (`spawn`, `std.thread`), child processes (`std.process`), the GPU (`std.gpu`); one per call or `spawn` outside the built-in packages that leads there, with the shortest call chain from an export"
+holes = { feature = "text-literal", at = "path", export = "path" }
+choices = { feature = ["threads", "child processes", "the GPU"] }
+message = "a library cannot use {feature}: the export `{export}` reaches `{at}`"
+labels = [{ at = "primary", text = "`{at}` needs {feature}" }, { at = "call", text = "call on the way" }]
+fix = { description = "do this work on the calling thread, or in the host program" }
+
+[[diag]]
+code = "E0815"
+severity = "error"
+area = "threads-unsafe-ffi"
+rule = "an `extern \"C\"` fn with a body that returns `never`, in a `kind = \"lib\"` package for x86_64-linux: a call that panics returns to the host all the same"
+holes = { name = "name" }
+message = "the export `{name}` returns `never`, but a failed call of a library returns to its caller"
+labels = [{ at = "primary", text = "export with return type `never`" }]
+fix = { description = "give `{name}` another return type, and return to the host" }
 
 [[diag]]
 code = "E0901"
@@ -2357,7 +2388,7 @@ fix = { description = "run on a `{target}` host, or pass a `--target` this host 
 code = "E1002"
 severity = "error"
 area = "driver"
-rule = "invalid `stave.toml`: unknown key or table, wrong value type, non-path dependency, `[target.<t>]` naming no known target, TOML syntax error, duplicate key, bad `kind`, missing `name`, a `name` that is not a plain file name, missing root file, missing dependency directory, a path dependency naming a built-in package's directory, a dependency of a package that is not built in bound under a built-in package's name (`std`, `runtime`; at the name, whatever the dependency's own `name`) or such a package's own `name` being one (at the value), or unreadable manifest; located in `stave.toml`"
+rule = "invalid `stave.toml`: unknown key or table, wrong value type, non-path dependency, `[target.<t>]` naming no known target, TOML syntax error, duplicate key, bad `kind`, missing `name`, a `name` that is not a plain file name, missing root file, missing dependency directory, a path dependency naming a built-in package's directory, a dependency of a package that is not built in bound under a built-in package's name (`std`, `runtime`; at the name, whatever the dependency's own `name`) or such a package's own `name` being one (at the value), or unreadable manifest; in `[lib]`, a `host`, `panic`, or `stack` value the key does not take; a `[run]` table in a library package; located in `stave.toml`"
 holes = { key = "source", expected = "text-literal", root = "text-literal" }
 choices = { expected = ["string", "integer", "boolean", "array", "table"], root = ["src/main.stv", "src/lib.stv"] }
 message = "unknown key `{key}` in `stave.toml`"
@@ -2428,6 +2459,26 @@ fix = { description = "use another name for the package or the dependency: `{key
 message = "`stave.toml` cannot be read"
 labels = [{ at = "primary", text = "unreadable manifest" }]
 fix = { description = "make `stave.toml` readable (check that it exists and its permissions)" }
+
+[diag.cases.lib-host]
+message = "`host` in `[lib]` must be `\"linux\"` or `\"hooks\"`, not {key}"
+labels = [{ at = "primary", text = "unknown host" }]
+fix = { description = "write `host = \"linux\"` (the library makes its own system calls) or `host = \"hooks\"` (the host gives it memory)" }
+
+[diag.cases.lib-panic]
+message = "`panic` in `[lib]` must be `\"return\"` or `\"abort\"`, not {key}"
+labels = [{ at = "primary", text = "unknown panic policy" }]
+fix = { description = "write `panic = \"return\"` (a failed call returns zero after the panic hook) or `panic = \"abort\"` (it ends the process)" }
+
+[diag.cases.lib-stack]
+message = "`stack` in `[lib]` must be a size from `\"4KiB\"` to `\"1GiB\"`, not {key}"
+labels = [{ at = "primary", text = "not a stack size" }]
+fix = { description = "write a size such as `stack = \"8MiB\"`" }
+
+[diag.cases.lib-run]
+message = "`[run]` in the `stave.toml` of a library"
+labels = [{ at = "primary", text = "a library is not run" }]
+fix = { description = "remove `[run]`: the stack of a library's calls is `stack` in `[lib]`" }
 
 [[diag]]
 code = "E1003"
@@ -2741,7 +2792,7 @@ fix = { description = "use `--compiler auto` or `--compiler cpu`: stage0 links C
 code = "E1401"
 severity = "error"
 area = "effects"
-rule = "a fn with a deny clause has a denied effect through what it can call; checked per instance of a generic fn; names the call chain and the op; at the denied effect, or for an instance at the call that instantiates it; case `self` when the op is in the fn itself"
+rule = "a fn with a deny clause has a denied effect through what it can call; checked per instance of a generic fn; names the call chain and the op; at the denied effect, or for an instance at the call that instantiates it; case `self` when the op is in the fn itself; cases `hooks`, `hooks-self`: an export of a library with `host = \"hooks\"`, which denies `io` without a clause, at its name"
 holes = { fn = "path", effect = "text-literal", at = "path", op = "text-literal" }
 choices = { effect = ["alloc", "trap", "rec", "lock", "unsafe", "io", "block", "park"], op = ["allocates", "frees memory", "may run out of memory", "may trap", "is recursive", "takes a lock", "has an `unsafe` block", "makes a system call", "waits for other threads", "may wait on a file descriptor", "starts a thread", "is an `extern` fn, which has every effect its `without` does not list", "runs code the call graph does not show", "has a `requires` clause that the call does not prove"] }
 message = "`{fn}` denies `{effect}`, but it reaches `{at}`, which {op}"
@@ -2751,6 +2802,16 @@ fix = { description = "remove `{effect}` from the deny clause, or change the cal
 [diag.cases.self]
 message = "`{fn}` denies `{effect}`, but it {op}"
 fix = { description = "remove `{effect}` from the deny clause, or remove what has it" }
+
+[diag.cases.hooks]
+message = "the export `{fn}` reaches `{at}`, which {op}: a library with `host = \"hooks\"` has no `{effect}`"
+labels = [{ at = "primary", text = "`{fn}` must not have `{effect}`" }, { at = "call", text = "call on the way" }, { at = "drop", text = "drop on the way" }, { at = "op", text = "`{at}` {op} here" }]
+fix = { description = "change the calls so that `{at}` is not reached, or write `host = \"linux\"` in `[lib]`" }
+
+[diag.cases.hooks-self]
+message = "the export `{fn}` {op}: a library with `host = \"hooks\"` has no `{effect}`"
+labels = [{ at = "primary", text = "`{fn}` must not have `{effect}`" }, { at = "op", text = "`{at}` {op} here" }]
+fix = { description = "remove what has `{effect}`, or write `host = \"linux\"` in `[lib]`" }
 
 [[diag]]
 code = "E1402"

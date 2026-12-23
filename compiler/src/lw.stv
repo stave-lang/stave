@@ -250,10 +250,19 @@ pub const M_MOVE: u8 = 0;
 pub const M_REF: u8 = 1;
 pub const M_REF_MUT: u8 = 2;
 
-// A condition in this instance (`lw_facts.const_cond`): not constant, constant false, true.
 pub const CC_NOT: u8 = 0;
 pub const CC_FALSE: u8 = 1;
 pub const CC_TRUE: u8 = 2;
+pub const CC_OFF: u8 = 3;
+pub const CC_ON: u8 = 4;
+
+pub fn is_switch(cc: u8) -> bool {
+    return cc == CC_ON || cc == CC_OFF;
+}
+
+pub fn dead_arm(cc: u8) -> usize {
+    return if cc == CC_TRUE || cc == CC_ON then 2usize else 1usize;
+}
 
 // What a target row's method is in this instance (`lw_facts.resolve_row`): not decided; an
 // instance (its decl, arguments in `cargs`); a built-in operator (its position in
@@ -553,6 +562,7 @@ pub struct Lower {
     // the constant conditions of the body in node order with this instance's answers (`CC_*`)
     pub tk_node: vec.Vec<u32>,
     pub tk_val: vec.Vec<u8>,
+    pub sw_dead: vec.Vec<u32>,
     // while a match guard is lowered (`guard_on`): the owner states when it started, and
     // whether an owner that held a value then was moved out of since
     pub guard_on: bool,
@@ -700,6 +710,7 @@ pub fn new(tq: tc_traits.Tq, bk: bkinds.BKinds, ds: &decls.Decls, ntypes: usize)
         try_toks: vec.Vec::<u32>.new(),
         tk_node: vec.Vec::<u32>.new(),
         tk_val: vec.Vec::<u8>.new(),
+        sw_dead: vec.Vec::<u32>.new(),
         guard_on: false,
         guard_st: vec.Vec::<u8>.new(),
         guard_moved: false,
@@ -1248,6 +1259,22 @@ impl Lower {
         return self.by_node.as_slice()[i - self.lo];
     }
 
+    pub fn row_off(&self, x: &In, n: usize) -> bool {
+        for i in 0..self.sw_dead.len() {
+            let e = self.sw_dead.as_slice()[i] as usize;
+            if n <= e && n >= e - x.tree.size.as_slice()[e] as usize { return true; }
+        }
+        return false;
+    }
+
+    pub fn tok_off(&self, x: &In, tok: u32) -> bool {
+        for i in 0..self.sw_dead.len() {
+            let e = self.sw_dead.as_slice()[i] as usize;
+            if tok >= x.tree.tok.as_slice()[e] && tok < x.tree.tok_end.as_slice()[e] { return true; }
+        }
+        return false;
+    }
+
     // ---------- jobs ----------
 
     // The job of instance (decl, args: three words each), appended with parent (NONE: a root)
@@ -1307,6 +1334,7 @@ impl Lower {
         self.try_toks.clear();
         self.tk_node.clear();
         self.tk_val.clear();
+        self.sw_dead.clear();
         self.guard_on = false;
         self.guard_st.clear();
         self.guard_moved = false;

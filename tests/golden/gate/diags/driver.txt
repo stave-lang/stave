@@ -1,1 +1,57 @@
 # diags driver
+=== conformance/driver/neg_lib_exports
+src/lib.stv:2:19: error[E0815]: the export `nl_stop` returns `never`, but a failed call of a library returns to its caller
+  src/lib.stv:2:19: export with return type `never`
+  fix: give `nl_stop` another return type, and return to the host
+src/lib.stv:6:19: error[E0812]: C symbol `stave_panic_count` is one of the runtime's own exports in a library
+  src/lib.stv:6:19: every library exports `stave_panic_count`
+  fix: rename the fn
+=== conformance/driver/neg_lib_gpu
+src/lib.stv:11:22: error[E0814]: a library cannot use the GPU: the export `lib.nl_has_gpu` reaches `std.gpu.Device.open`
+  src/lib.stv:11:22: `std.gpu.Device.open` needs the GPU
+  fix: do this work on the calling thread, or in the host program
+=== conformance/driver/neg_lib_hooks_io
+src/lib.stv:9:19: error[E1401]: the export `lib.nl_say` reaches `runtime_hosted_x86_64.sys.sc3`, which makes a system call: a library with `host = "hooks"` has no `io`
+  src/lib.stv:9:19: `lib.nl_say` must not have `io`
+  src/lib.stv:10:5: call on the way
+  src/lib.stv:6:19: call on the way
+  <ROOT>/std/io.stv:LL:CC: call on the way
+  <ROOT>/std/io.stv:LL:CC: call on the way
+  <ROOT>/runtime/os.stv:LL:CC: call on the way
+  fix: change the calls so that `runtime_hosted_x86_64.sys.sc3` is not reached, or write `host = "linux"` in `[lib]`
+=== conformance/driver/neg_lib_manifest
+stave.toml:5:8: error[E1002]: `host` in `[lib]` must be `"linux"` or `"hooks"`, not "windows"
+  stave.toml:5:8: unknown host
+  fix: write `host = "linux"` (the library makes its own system calls) or `host = "hooks"` (the host gives it memory)
+stave.toml:6:9: error[E1002]: `panic` in `[lib]` must be `"return"` or `"abort"`, not "unwind"
+  stave.toml:6:9: unknown panic policy
+  fix: write `panic = "return"` (a failed call returns zero after the panic hook) or `panic = "abort"` (it ends the process)
+stave.toml:7:9: error[E1002]: `stack` in `[lib]` must be a size from `"4KiB"` to `"1GiB"`, not "2GiB"
+  stave.toml:7:9: not a stack size
+  fix: write a size such as `stack = "8MiB"`
+stave.toml:8:10: error[E1002]: `stderr` in `stave.toml` must be a boolean
+  stave.toml:8:10: not a boolean
+  fix: write the value of `stderr` as a TOML boolean
+stave.toml:9:1: error[E1002]: unknown key `frames` in `stave.toml`
+  stave.toml:9:1: unknown key
+  fix: remove `frames`, or correct its spelling
+stave.toml:11:2: error[E1002]: `[run]` in the `stave.toml` of a library
+  stave.toml:11:2: a library is not run
+  fix: remove `[run]`: the stack of a library's calls is `stack` in `[lib]`
+=== conformance/driver/neg_lib_process
+src/lib.stv:9:20: error[E0814]: a library cannot use child processes: the export `lib.nl_run` reaches `std.process.run_image`
+  src/lib.stv:9:20: `std.process.run_image` needs child processes
+  fix: do this work on the calling thread, or in the host program
+=== conformance/driver/neg_lib_threads
+src/lib.stv:6:12: error[E0814]: a library cannot use threads: the export `lib.nl_double` reaches `std.thread.par_for_mut`
+  src/lib.stv:6:12: `std.thread.par_for_mut` needs threads
+  src/lib.stv:45:5: call on the way
+  fix: do this work on the calling thread, or in the host program
+src/lib.stv:14:9: error[E0814]: a library cannot use threads: the export `lib.nl_once` reaches `spawn`
+  src/lib.stv:14:9: `spawn` needs threads
+  src/lib.stv:51:12: call on the way
+  fix: do this work on the calling thread, or in the host program
+src/lib.stv:25:16: error[E0814]: a library cannot use threads: the export `lib.nl_drop` reaches `std.thread.par_for`
+  src/lib.stv:25:16: `std.thread.par_for` needs threads
+  src/lib.stv:30:9: call on the way
+  fix: do this work on the calling thread, or in the host program

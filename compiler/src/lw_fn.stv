@@ -131,10 +131,15 @@ impl lw.Lower {
         // from the arms it deletes
         self.tk_node.clear();
         self.tk_val.clear();
+        self.sw_dead.clear();
         for r in lo..hi + 1 {
             if kind[r] != K_IF_STMT && kind[r] != K_IF_EXPR { continue; }
-            let _ = self.const_cond(x, r as% u32);
+            let cc = self.const_cond(x, r as% u32);
             if !self.going() { return; }
+            if !lw.is_switch(cc) { continue; }
+            let ks = x.tree.kids.row(r);
+            let arm = lw.dead_arm(cc);
+            if arm < ks.len() { self.sw_dead.push((self.base + ks[arm] as usize) as% u32); }
         }
         self.instance_flags(x);
         if !self.going() { return; }
@@ -144,7 +149,7 @@ impl lw.Lower {
         for r in lo..hi + 1 {
             let k = kind[r];
             if k != K_PARAM && k != K_PATTERN && k != K_FIELD_PAT && k != K_TAIL_BIND { continue; }
-            if !mb_core.is_ty(x.loc[r]) || canon[r] != NONE { continue; }
+            if !mb_core.is_ty(x.loc[r]) || canon[r] != NONE || self.row_off(x, r) { continue; }
             keys.push(search.pair(tok[r], r as% u32));
         }
         let order = sort.sort_perm(keys.as_slice());
@@ -179,6 +184,7 @@ impl lw.Lower {
         self.as_local.clear();
         let borrows = self.borrowing_steps(x, root);
         for m in lo..hi + 1 {
+            if self.row_off(x, m) { continue; }
             let k = kind[m];
             if k == K_PRIMARY {
                 // an f-string hole is a `&self` call on the place it names
@@ -223,6 +229,7 @@ impl lw.Lower {
         }
         // a captured local lives in a slot: the environment holds its address
         for r in self.cl_lo as usize..self.cl_hi as usize {
+            if self.row_off(x, x.cp.node.as_slice()[r] as usize) { continue; }
             let caps = x.cp.caps.row(r);
             for i in 0..caps.len() {
                 let l = self.local_at(caps[i].binding);
@@ -231,7 +238,7 @@ impl lw.Lower {
         }
         self.try_toks.clear();
         for t in tok[hi]..x.tree.tok_end.as_slice()[hi] {
-            if consteval.tk(x.t, t) == terminals.T_QUESTION { self.try_toks.push(t); }
+            if consteval.tk(x.t, t) == terminals.T_QUESTION && !self.tok_off(x, t) { self.try_toks.push(t); }
         }
     }
 

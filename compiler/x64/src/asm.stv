@@ -719,6 +719,13 @@ impl Asm {
     // are laid out by `Layout.relax`; then every offset moves with them: the other label fields
     // and the labels they read, the relocations, and the line rows.
     pub fn finish(self) -> Result<FuncCode, EncError> {
+        match self.finish_at(Option.None) {
+            Result.Ok((c, _)) => { return Result.Ok(c); }
+            Result.Err(e) => { return Result.Err(e); }
+        }
+    }
+
+    pub fn finish_at(self, mark: Option<Label>) -> Result<(FuncCode, u32), EncError> {
         let Asm.{ buf, labels, fixups, jumps, pads, relocs, lines, vex_scalars: _, used: _ } = self;
         if buf.len() > MAX_CODE { return Result.Err(EncError.TooLarge); }
         let ls = labels.as_slice();
@@ -776,7 +783,15 @@ impl Asm {
                 rows.push(row);
             }
         }
-        return Result.Ok(FuncCode.{ code: code, relocs: rs, lines: rows });
+        let mut at: u32 = 0;
+        match mark {
+            Option.Some(l) => {
+                if ls[l.id as usize].is_none() { return Result.Err(EncError.LabelUnbound(l)); }
+                at = lay.map(bound(ls, l)) as% u32;
+            }
+            Option.None => {}
+        }
+        return Result.Ok((FuncCode.{ code: code, relocs: rs, lines: rows }, at));
     }
 
     // The REX / VEX `X` and `B` bits of an r/m operand. Every encoding asks here first: the one

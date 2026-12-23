@@ -16,7 +16,7 @@ fi
 export PATH="$HOME/.cargo/bin:$PATH"
 step="${1:-}"; [ $# -gt 0 ] && shift
 usage() {
-  echo "usage: run.sh fmt|stave-fmt|clippy|build|test [ARGS]|stage1-rules|stage1-gate|stage1-fmt-gate|stage1-ir-gate [K/N]|stage1-irmut|stage1-opt-gate|stage1-be-gate [UNIT...]|stage1-selfhost-gate|stage1-run-test-gate|stage1-explain-gate|stage1-dump-goldens|stage1-guards [SECTION...]|differential [SECTION...]|stage1-conformance|seed fetch|verify|tools|cached-b|make|verify-rotation|stage1-test|gen|gen-check|gen-stale|lang-budget|dup-gate|check|check-gates|check-gates-rest|golden-guard|unsafe-diff|gpu-ptx-gate|gpu-run|gpu-sanitize|wasm-gate|agent-eval ARGS|bench [ARGS]|cargo ARGS" >&2
+  echo "usage: run.sh fmt|stave-fmt|clippy|build|test [ARGS]|stage1-rules|stage1-gate|stage1-fmt-gate|stage1-ir-gate [K/N]|stage1-irmut|stage1-opt-gate|stage1-be-gate [UNIT...]|stage1-selfhost-gate|stage1-run-test-gate|stage1-explain-gate|stage1-dump-goldens|stage1-guards [SECTION...]|differential [SECTION...]|stage1-conformance|seed fetch|verify|tools|cached-b|make|verify-rotation|stage1-test|gen|gen-check|gen-stale|lang-budget|dup-gate|check|check-gates|check-gates-rest|golden-guard|unsafe-diff|gpu-ptx-gate|gpu-run|gpu-sanitize|wasm-gate|native-lib-gate|agent-eval ARGS|bench [ARGS]|cargo ARGS" >&2
   exit 2
 }
 # Sets s1_run to a stage1 built from this tree's sources. target/stage1-run/stave.key holds the
@@ -247,23 +247,19 @@ case "$step" in
              fi
            done
            exit "$dup_rc" ;;
-  # `check` runs the stage1 gates without `cargo`: `check-gates-rest`, `stage1-guards`,
-  # `stage1-conformance`, `stage1-gate`, `stage1-test`, `stage1-ir-gate`, `stage1-opt-gate`,
-  # `stage1-selfhost-gate`, `stage1-run-test-gate`, `stage1-dump-goldens`, `stage1-be-gate`,
-  # `wasm-gate`, and `differential`.
-  # Each step's wall time is appended to target/check/times.tsv; `check` holds a host-wide lock.
   # No hash manifest under tests/golden/ (they live in target/golden-manifest/; no build).
   golden-guard) ROOT="$PWD" sh -c '. tools/ci-step/golden-lib.sh && golden_hash_guard' ;;
   check-gates-rest)
            ensure_stage1_bin; tstep golden-guard; tstep stage1-rules; tstep stave-fmt; tstep stage1-fmt-gate; tstep stage1-explain-gate; tstep gen-stale; tstep lang-budget; tstep dup-gate; tstep stage1-irmut ;;
   check-gates)
-           ensure_stage1_bin; "$0" check-gates-rest; tstep stage1-guards; tstep stage1-conformance; tstep stage1-gate; tstep stage1-test; tstep stage1-ir-gate; tstep stage1-opt-gate; tstep stage1-selfhost-gate; tstep stage1-run-test-gate; tstep stage1-dump-goldens; tstep stage1-be-gate obj objdyn plan layout x64fn x64mod irbuild stack x64enc x64vex x64evex a64enc a64simd a64mod a64fn a64run; tstep wasm-gate; tstep differential ;;
+           ensure_stage1_bin; "$0" check-gates-rest; tstep stage1-guards; tstep stage1-conformance; tstep stage1-gate; tstep stage1-test; tstep stage1-ir-gate; tstep stage1-opt-gate; tstep stage1-selfhost-gate; tstep stage1-run-test-gate; tstep stage1-dump-goldens; tstep stage1-be-gate obj objdyn plan layout x64fn x64mod irbuild stack x64enc x64vex x64evex a64enc a64simd a64mod a64fn a64run; tstep wasm-gate; tstep native-lib-gate; tstep differential ;;
   check)   take_check_lock; ensure_stage1_bin; "$0" check-gates 9>&- ;;
   unsafe-diff) sh tools/ci-step/unsafe-diff.sh ;;
   gpu-ptx-gate|ptx-gate) sh tools/ci-step/gpu-ptx-gate.sh ;;
   gpu-run) sh tools/ci-step/gpu-run.sh ;;
   gpu-sanitize) sh tools/ci-step/gpu-sanitize.sh ;;
   wasm-gate) sh tools/ci-step/wasm-gate.sh ;;
+  native-lib-gate) sh tools/ci-step/native-lib-gate.sh ;;
   # Scores a directory of answers (`--answers DIR`, `DIR/<task>/answer.stv`) against
   # tests/agent-eval with stage1; the result goes to target/agent-eval/. `test`
   # runs the self-test over the reference answers.

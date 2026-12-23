@@ -30,6 +30,9 @@ import prims.sort;
 import std.mem;
 import std.vec;
 
+static JB_REL32: [u8; 2] = [0x0f, 0x82];
+const OVERFLOW_STUB: u32 = cg.NONE;
+
 // Register class for mask values in K mode, assigned in a pass of their own.
 pub const CLASS_PRED: u8 = 4;
 
@@ -47,13 +50,9 @@ fn stack_arg_disp(off: u32) -> Result<i32, cg.Fault> {
 // The entry of a fn on the alternate stack, before anything touches the stack: unless `rsp` is
 // on the thread's alternate signal stack already, or the thread has none yet, `rsp` moves to its
 // top with a copy of the return address, so the fn's frame and everything it calls lie there.
-// Reads the thread's block (`fs:[0]` static, `gs:[0]` dynamic); uses both scratch registers.
-fn alt_entry(p: &mut asm.Asm, dynamic: bool) -> Result<(), cg.Fault> {
+fn alt_entry(p: &mut asm.Asm, cx: &cg.Ctx) -> Result<(), cg.Fault> {
     let skip = p.new_label();
-    // mov r11, fs:[0] (static) / gs:[0] (dynamic)
-    let pfx: u8 = if dynamic then 0x65 else 0x64;
-    let load: [u8; 9] = [pfx, 0x4c, 0x8b, 0x1c, 0x25, 0, 0, 0, 0];
-    p.raw(&load);
+    cg.load_block(p, cx, cg.S0)?;
     cg.ck(p.mov_rm(asm.Size.Q, cg.S1, asm.Mem.base(cg.S0, stub.BLOCK_ALT_SIZE as% i32)))?;
     cg.ck(p.alu_ri(inst.AluOp.Cmp, asm.Size.Q, cg.S1, 0))?;
     cg.ck(p.jcc(asm.Cond.E, skip))?;
@@ -92,7 +91,16 @@ fn sub_frame(p: &mut asm.Asm, total: u32) -> Result<(), cg.Fault> {
     return Result.Ok(());
 }
 
-fn finished(r: Result<asm.FuncCode, asm.EncError>) -> Result<asm.FuncCode, cg.Fault> {
+fn check_stack(p: &mut asm.Asm, lib: cg.Lib, table: u32, off: i32) -> Result<(), cg.Fault> {
+    p.mov_rr(asm.Size.Q, cg.S0, asm.RSP);
+    cg.ck(p.alu_ri(inst.AluOp.And, asm.Size.Q, cg.S0, lib.region() - 1))?;
+    cg.ck(p.alu_rm(inst.AluOp.Cmp, asm.Size.Q, cg.S0, asm.Mem.rip_sym(table, off)))?;
+    p.raw(&JB_REL32);
+    p.rel32_sym(OVERFLOW_STUB, 0);
+    return Result.Ok(());
+}
+
+fn finished<T>(r: Result<T, asm.EncError>) -> Result<T, cg.Fault> {
     match r {
         Result.Ok(c) => { return Result.Ok(c); }
         Result.Err(e) => {
@@ -2125,6 +2133,9 @@ impl cg.Cg {
         } else if !self.epilogue_bound {
             cg.ck(self.a.bind(ep))?;
         }
+        let checked = cx.lib.on() && self.reserve_sym != cg.NONE;
+        let overflow = self.a.new_label();
+        if checked { self.traps.push(cg.Trap.{ kind: cg.PK_STACK_OVERFLOW, site: fn_site, label: overflow }); }
         let ntraps = self.traps.len();
         for k in 0..ntraps {
             let t = self.traps[k];
@@ -2143,8 +2154,9 @@ impl cg.Cg {
         if (fn_site as usize) < cx.line_file.len() && cx.line_file[fn_site as usize] != cg.NONE {
             p.line(cx.line_file[fn_site as usize], cx.line_line[fn_site as usize], cx.line_col[fn_site as usize]);
         }
-        if (self.m.fn_flags.as_slice()[self.f as usize] & model.F_ALTSTACK) != 0 { alt_entry(&mut p, cx.is_dynamic())?; }
+        if (self.m.fn_flags.as_slice()[self.f as usize] & model.F_ALTSTACK) != 0 { alt_entry(&mut p, cx)?; }
         p.push(asm.RBP);
+        if checked { check_stack(&mut p, cx.lib, self.reserve_sym, self.reserve_off)?; }
         if self.realign {
             // The return address and the caller's `rbp` are copied below the aligned boundary,
             // so the frame chain reads as in any other fn.
@@ -2159,7 +2171,7 @@ impl cg.Cg {
         p.mov_rr(asm.Size.Q, asm.RBP, asm.RSP);
         sub_frame(&mut p, total)?;
         if self.realign { cg.ck(p.mov_mr(asm.Size.Q, asm.Mem.base(asm.RBP, -8), cg.S1))?; }
-        if self.reserve_sym != cg.NONE {
+        if self.reserve_sym != cg.NONE && !checked {
             // Read the reserve below the frame's lowest byte, from `rsp` down in steps of at
             // most `stub.PROBE_STRIDE`, so a stack too short for what runs below faults here, in
             // the guard. `cg.S0`: the lowest byte; `cg.S1`: the read address.
@@ -2188,7 +2200,7 @@ impl cg.Cg {
         let shift = pro.code.len() as% u32;
         self.emit_pool(shift)?;
         self.check_features(0)?;
-        let body = finished(mem.replace(&mut self.a, asm.Asm.new()).finish())?;
+        let (body, over_at) = finished(mem.replace(&mut self.a, asm.Asm.new()).finish_at(if checked then Option.Some(overflow) else Option.None))?;
         // Return address and saved `rbp`, the frame, the realignment gap (at most the alignment:
         // `rsp` is 16-aligned after the push), and what goes below the frame.
         let realigned = if self.realign then self.frame_align else 0u32;
@@ -2197,7 +2209,18 @@ impl cg.Cg {
         let asm.FuncCode.{ code: bcode, relocs: brelocs, lines: blines } = body;
         let mut code = pcode;
         code.extend_from_slice(bcode.as_slice());
-        let mut relocs = prelocs;
+        let mut relocs = vec.Vec::<asm.Reloc>.with_capacity(prelocs.len() + brelocs.len());
+        for k in 0..prelocs.len() {
+            let r = prelocs[k];
+            if r.sym != OVERFLOW_STUB {
+                relocs.push(r);
+                continue;
+            }
+            let d = shift + over_at - (r.offset + 4);
+            for j in 0..4usize {
+                code[r.offset as usize + j] = (d >> (8 * j as% u32)) as% u8;
+            }
+        }
         for k in 0..brelocs.len() {
             let r = brelocs[k];
             relocs.push(asm.Reloc.{ offset: r.offset + shift, kind: r.kind, sym: r.sym, addend: r.addend });

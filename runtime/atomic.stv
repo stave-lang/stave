@@ -9,7 +9,9 @@
 // with waiters; Drepper, "Futexes Are Tricky", mutex 3). Used by runtime.alloc, the thread
 // registry (runtime.thread), and std.sync.Mutex. The runtime does not depend on std.
 
+import runtime.link;
 import runtime.os;
+import runtime.state;
 
 extern "stave-intrinsic" {
     fn atomic_load_u32(p: usize) -> u32;
@@ -69,6 +71,7 @@ fn cas_u64(p: *mut u64, expected: u64, new: u64) -> u64 {
 
 pub unsafe("w is a 4-byte aligned lock word (initially 0) that outlives every holder and waiter")
 fn lock(w: *mut u32) {
+    if link.is_lib() { state.deepen(1); }
     let mut c = unsafe("w is the aligned lock word of this fn's obligation, mapped until every holder and waiter is done") cas_u32(w, 0, 1);
     if c == 0 { return; }
     if c != 2 {
@@ -92,4 +95,5 @@ fn unlock(w: *mut u32) {
     if prev == 2 {
         let r = unsafe("w is the lock word this thread held (this fn's obligation): a valid futex word that outlives every waiter") os.futex(w, os.FUTEX_WAKE | os.FUTEX_PRIVATE, 1, 0, 0, 0);
     }
+    if link.is_lib() { state.deepen(0xFFFF_FFFF); }
 }

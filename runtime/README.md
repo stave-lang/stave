@@ -9,7 +9,7 @@ Option, Result, or std traits (only the built-in type names and `size_of`/`align
 | Module | File | Role |
 |---|---|---|
 | `runtime.start` | `start.stv` | `entry(sp) -> never`: argc/argv/envp/auxv, signal handler, main's stack + guard, run main, `exit_group` |
-| `runtime.os` | `os.stv` | arch-neutral wrappers of the `syscalls.list` syscalls (raw result, `-errno` on failure); the only importer of `arch.sys` |
+| `runtime.os` | `os.stv` | arch-neutral wrappers of the `syscalls.list` syscalls (raw result, `-errno` on failure); the only importer of `oscall.sys` |
 | `runtime_x86_64.sys`, `runtime_aarch64.sys` | `{x86_64,aarch64}/sys.stv` | syscall numbers, `syscall0`–`syscall6` intrinsics, ucontext PC offset (one arch package per build, below) |
 | `runtime.alloc` | `alloc.stv` | global allocator over mmap/munmap/mremap with per-thread small-bin caches |
 | `runtime.panic` | `panic.stv` | panic report, exit 101, SIGSEGV guard-page handler |
@@ -17,6 +17,10 @@ Option, Result, or std traits (only the built-in type names and `size_of`/`align
 | `runtime.errtrace` | `errtrace.stv` | the calling thread's error trace in its `state.Block`: `restart`, `push` (the compiler's hooks of `Result.Err(..)` and `?`), `clear`, `save` / `restore` (a `Trace` copy), all trap-free |
 | `runtime.atomic` | `atomic.stv` | CPU atomic intrinsics (load/xchg/add/cas u32/u64) and a three-state futex lock |
 | `runtime.thread` | `thread.stv` | threads: mapping = guard + stack + altstack + record, clone3 (clone if ENOSYS or EPERM), futex join on CLEARTID, ids, registry; `scope_spawn`/`scope_join` for `scope { spawn { } }`; `start`/`join`/`cpu_count` for std.thread |
+| `runtime.link` | `link.stv` | the switches of library builds (contracts/intrinsics.md "Library builds"); `false` in an executable |
+| `runtime.host` | `host.stv` | what a library build does in place of an executable's behaviour: the report and the end of a panicked call, the host's allocator, the cells of `std.sync`; stubs no executable reaches, replaced by `lib/host.stv` |
+| `runtime.ctx` | `ctx.stv` | one library call's context (`state.Ctx`): the free pool, the list of held cells and their poison marks, the report text. Every fn takes the context or the pool word, so it runs in an executable too (`tests/runtime-ctx/`) |
+| `runtime.lib` | `lib/lib.stv` | library builds only: `acquire` / `enter` / `release` / `refused` around every export (contracts/intrinsics.md "Library builds"), the first call's setup, `set_hooks`, the panic queries |
 | `runtime.config` | `config.stv` | per-binary settings (`[run] stack`) |
 | `runtime.cpu` | `cpu.stv` | feature word (contracts/intrinsics.md "CPU feature detection"): `detect()` probes (through `arch.cpu`) and closes under implication; `init()` checks it against the target baseline (`cpu_baseline()`; UnsupportedCpu), applies `STAVE_CPU` and `STAVE_DISPATCH_TRACE`, and stores it once in `WORD`, a `static mut` (start code, through the `cpu_init` intrinsic, only in programs that read the word, a dispatch body or `features()`, or whose baseline is above the arch's lowest); dispatch bodies load `WORD` directly, `features()` returns it, `trace(line)` writes a dispatch trace line |
 | `runtime_x86_64.cpu`, `runtime_aarch64.cpu` | `{x86_64,aarch64}/cpu.stv` | `probe(hwcap, hwcap2)`: raw feature bits from CPUID + XCR0 (x86-64) or AT_HWCAP/AT_HWCAP2 (AArch64); imported only by `runtime.cpu` |
@@ -37,15 +41,19 @@ name = "runtime"
 kind = "lib"
 [target.x86_64-linux.dependencies]      # every x86-64 level
 arch = { path = "x86_64" }
+oscall = { path = "x86_64" }
 [target.aarch64-linux.dependencies]     # every AArch64 target (+sve, +sve2 too)
 arch = { path = "aarch64" }
+oscall = { path = "aarch64" }
 ```
 
 `runtime/x86_64/stave.toml` names the package `runtime_x86_64`, `runtime/aarch64/stave.toml`
 `runtime_aarch64`; each has two modules, `sys.stv` and `cpu.stv`. Dependencies of a built-in package are
-built-in too (same layout; intrinsics allowed, E0805). `os.stv` does `import arch.sys;`, so a
-build contains exactly one arch's syscall layer and every call is static: no `dispatch`, no
-`needs`, no `cfg`. A `gpu-sm86` build uses `runtime-gpu/` instead of this package.
+built-in too (same layout; intrinsics allowed, E0805). `os.stv` does `import oscall.sys;` and `cpu.stv`
+`import arch.cpu;`, so a build contains exactly one arch's syscall layer and every call is static: no
+`dispatch`, no `needs`, no `cfg`. The two names let `runtime/hosted/stave.toml` replace the syscall
+layer alone: with host hooks `oscall` is `runtime/hosted/x86_64/`, whose calls all fail with `-ENOSYS`
+and which ends the process by `ud2`. A `gpu-sm86` build uses `runtime-gpu/` instead of this package.
 
 ## Compiler contract (backends)
 
@@ -67,7 +75,7 @@ runtime.panic.ensures_failed(site: u32, clause: &str) -> never  // Contract at t
 ```
 
 `kind`: `KIND_BOUNDS 0, KIND_OVERFLOW 1, KIND_DIV_BY_ZERO 2, KIND_ASSERT 3, KIND_OUT_OF_MEMORY 4,
-KIND_STACK_OVERFLOW 5, KIND_UNWRAP 6, KIND_UNSUPPORTED_CPU 7, KIND_DEADLOCK 8, KIND_CONTRACT 9` (panic kind names; shift amount >= width
+KIND_STACK_OVERFLOW 5, KIND_UNWRAP 6, KIND_UNSUPPORTED_CPU 7, KIND_DEADLOCK 8, KIND_CONTRACT 9, KIND_POISONED 10` (panic kind names; `Poisoned` only in library builds; shift amount >= width
 is `Overflow`; `UnsupportedCpu` only from `runtime.cpu.init`, at `SITE_NONE`).
 `site`: index into the compiler-emitted **site table**, `SITE_NONE = 0xFFFF_FFFF` for unknown.
 Output: `panic: <Kind> at <file>:<line>:<col> in <fn> (thread <n>)` on fd 2, then `exit_group(101)`.
@@ -171,5 +179,5 @@ and `realloc` as roots; std's calls still go to `runtime.alloc`.
 - **Layouts used by pointer casts**: `&str`/`&[u8]` = (data, len) words; kernel structs are
   written as `u64` arrays (sigaction 4 words, stack_t 3 words, sigset 1 word, timespec `[i64; 2]`).
 - Imports inside `runtime` are package-qualified (`import runtime.os;`: LANG.md lets the first
-  segment name the own package); the arch package is reached through its dependency name
-  (`import arch.sys;`).
+  segment name the own package); the arch package is reached through its dependency names
+  (`import arch.cpu;`, `import oscall.sys;`).

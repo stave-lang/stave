@@ -233,15 +233,6 @@ fn header_word(i: u32) -> &[u8] {
     return reloc.nth_word(mem.str_bytes(HEADER), i as usize);
 }
 
-// A name the dynamic string table holds: not empty, no 0 byte.
-fn dyn_name_ok(b: &[u8]) -> bool {
-    if b.len() == 0 { return false; }
-    for i in 0..b.len() {
-        if b[i] == 0 { return false; }
-    }
-    return true;
-}
-
 // The end of the line starting at lo (its `\n`), or src.len() when it has none.
 fn line_end(src: &[u8], lo: usize) -> usize {
     let mut k = lo;
@@ -291,6 +282,7 @@ pub fn read(src: &[u8]) -> Result<image.Image, Fault> {
     let mut buf = vec.Vec::<u8>.new();
     let mut entry_seen = false;
     let mut needed_seen = false;
+    let mut export_lo: u32 = 0;
     let mut ended = false;
     lo = 0;
     while lo < src.len() {
@@ -389,6 +381,10 @@ pub fn read(src: &[u8]) -> Result<image.Image, Fault> {
                 let _ = rd.fail("a symbol after `entry`");
                 return refuse(&rd);
             }
+            if export_lo != 0 {
+                let _ = rd.fail("a symbol after an `export` line");
+                return refuse(&rd);
+            }
             let mut name = vec.Vec::<u8>.new();
             if !rd.string(&mut name) { return refuse(&rd); }
             let id = img.lookup(name.as_slice());
@@ -430,7 +426,7 @@ pub fn read(src: &[u8]) -> Result<image.Image, Fault> {
                 }
             } else if sk == image.S_IMPORT {
                 if !rd.done() { return refuse(&rd); }
-                if !dyn_name_ok(name.as_slice()) {
+                if !image.is_c_name(name.as_slice()) {
                     let _ = rd.fail("an import name that is empty or holds a 0 byte");
                     return refuse(&rd);
                 }
@@ -448,7 +444,7 @@ pub fn read(src: &[u8]) -> Result<image.Image, Fault> {
             needed_seen = true;
             let mut lib = vec.Vec::<u8>.new();
             if !rd.string(&mut lib) || !rd.done() { return refuse(&rd); }
-            if !dyn_name_ok(lib.as_slice()) {
+            if !image.is_c_name(lib.as_slice()) {
                 let _ = rd.fail("a needed library name that is empty or holds a 0 byte");
                 return refuse(&rd);
             }
@@ -471,6 +467,29 @@ pub fn read(src: &[u8]) -> Result<image.Image, Fault> {
                 let _ = rd.fail("a `file` line repeated");
                 return refuse(&rd);
             }
+            continue;
+        }
+        if kw(ks, "export") {
+            if entry_seen {
+                let _ = rd.fail("an `export` line after the `entry` line");
+                return refuse(&rd);
+            }
+            let mut name = vec.Vec::<u8>.new();
+            if !rd.string(&mut name) || !rd.done() { return refuse(&rd); }
+            let id = img.lookup(name.as_slice());
+            if id == NONE {
+                let _ = rd.fail("an export that names no symbol of the text");
+                return refuse(&rd);
+            }
+            if id < export_lo {
+                let _ = rd.fail("an `export` line repeated or out of symbol order");
+                return refuse(&rd);
+            }
+            if !img.set_export(id) {
+                let _ = rd.fail("an export that is not a function, or whose name is empty or holds a 0 byte");
+                return refuse(&rd);
+            }
+            export_lo = id + 1;
             continue;
         }
         if kw(ks, "entry") {
@@ -692,6 +711,12 @@ pub fn write(img: &image.Image) -> vec.Vec<u8> {
             push_dec(&mut out, img.row_col(w) as u64);
             out.push(10);
         }
+    }
+    let exports = img.exports();
+    for e in 0..exports.len() {
+        bytes.push_str(&mut out, "export");
+        push_name(&mut out, img.name(exports.as_slice()[e] as usize));
+        out.push(10);
     }
     if img.entry == NONE {
         bytes.push_str(&mut out, "entry none\n");

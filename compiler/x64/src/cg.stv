@@ -40,6 +40,7 @@ import ir.print as irtext;
 import ir.types;
 import ir.umap;
 import ir.vtypes;
+import obj.stub;
 import prims.col;
 import prims.ragged;
 import prims.xxhash;
@@ -211,6 +212,25 @@ impl Copy for StackUse {}
 // The number of `compress` / `expand` tables (`compress`).
 pub const NTAB: usize = 11;
 
+pub struct Lib {
+    pub r_log2: u32,
+    pub hosted: bool,
+}
+
+impl Copy for Lib {}
+
+pub const EXE: Lib = Lib.{ r_log2: 0, hosted: false };
+
+impl Lib {
+    pub fn on(self) -> bool {
+        return self.r_log2 != 0;
+    }
+
+    pub fn region(self) -> i64 {
+        return stub.region_bytes(self.r_log2) as% i64;
+    }
+}
+
 // Module-wide facts the per-fn generators read: the layouts and classes of the types, and the
 // symbol of everything a fn's code refers to. A symbol is an id of the image being built; `NONE`
 // where the module has no such symbol.
@@ -257,6 +277,25 @@ pub struct Ctx {
     pub dl_open_sym: u32,
     pub dl_sym_sym: u32,
     pub dl_error_sym: u32,
+    pub lib: Lib,
+    pub cpu_word_sym: u32,
+    pub reloc_word_sym: u32,
+    pub host_call_sym: u32,
+}
+
+static LOAD_BLOCK: [u8; 9] = [0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0];
+
+pub fn load_block(a: &mut asm.Asm, cx: &Ctx, r: asm.Gpr) -> Result<(), Fault> {
+    if cx.lib.on() {
+        a.mov_rr(asm.Size.Q, r, asm.RSP);
+        return ck(a.alu_ri(inst.AluOp.And, asm.Size.Q, r, 0 - cx.lib.region()));
+    }
+    let mut b = LOAD_BLOCK;
+    if cx.is_dynamic() { b[0] = 0x65; }
+    b[1] = b[1] | ((r.num() >> 3) << 2);
+    b[3] = b[3] | ((r.num() & 7) << 3);
+    a.raw(&b);
+    return Result.Ok(());
 }
 
 impl Ctx {
@@ -297,6 +336,10 @@ impl Ctx {
             dl_open_sym: NONE,
             dl_sym_sym: NONE,
             dl_error_sym: NONE,
+            lib: EXE,
+            cpu_word_sym: NONE,
+            reloc_word_sym: NONE,
+            host_call_sym: NONE,
         };
     }
 

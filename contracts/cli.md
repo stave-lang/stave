@@ -8,7 +8,7 @@ compiler's own; a built program's exit codes are in LANG.md §3 (101 on a panic)
 
 | Command | Purpose |
 |---|---|
-| `stave build [PATH] [--release] [--target T] [--alloc-check] [--names] [-o OUT] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human\|json] [--timings]` | Build a static executable (`PATH` defaults to `.`) |
+| `stave build [PATH] [--release] [--target T] [--alloc-check] [--names] [-o OUT] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human\|json] [--timings]` | Build a static executable, or the C library object of a `kind = "lib"` package ([native-lib.md](native-lib.md)) (`PATH` defaults to `.`) |
 | `stave check [PATH] [--release] [--target T] [--suggest[=SEL]] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human\|json] [--timings]` | Parse, resolve, type check, borrow check, and check deny clauses (`without(..)`). No codegen. `--suggest`: also the suggestions ([suggestions.md](suggestions.md)) |
 | `stave run [PATH [ARGS...]] [--release] [--target T] [--alloc-check] [--diagnostics human\|json] [-- ARGS...]` | Build in memory, then exec. `--target` only a target this CPU can run or `gpu-sm86`: an x86-64 target it cannot run is E1001 (exit 1), any other target is refused at `codegen` (exit 2) |
 | `stave test [PATH] [--release] [--target T] [--filter S [--exact]] [--runner CMD] [--input N] [--timeout S] [-j N] [--shard K/N]` | Build and run `test fn`s and the conformance files (`--case NAME`: internal single-test child mode). `--filter S` selects those whose name contains `S`; with `--exact`, the one named `S` (`main.sums`; `--exact` without `--filter`: exit 2). `--input N` runs only input N of the selected `test fn`: a selection of no `test fn`, of several, or of one without parameters is exit 2, and so is a PKG_DIR without `stave.toml`. `--runner` wraps wasm32 execution. `--timeout S` limits the run time of each test process (default 60 s; 0: no limit). `-j N` (`--jobs N`, `-jN`, `-j=N`; 1 to 4096; default `STAVE_JOBS` when it is such a count, else the CPU count; never more than the CPU count, which honours the affinity mask and cgroup v2 `cpu.max` quotas) runs at most N `test fn` processes at once: the x86-64 `test fn`s without parameters, which share one linked executable, run first, then the others one at a time. The report does not depend on N: a `test fn` that timed out while another test process ran runs again alone, that run counts, and a stderr line names it with both times. `--shard K/N` (a package only, not with `--input`; 1 ≤ K ≤ N ≤ 4096) runs only the selected `test fn`s whose selection index i (the position in the report of an unsharded run) has i mod N = K − 1, and the summary counts those; the conformance case of the package runs in every shard. `STAVE_TEST_TIMES=1` adds a stderr line per `test fn` with the wall time of its process; `STAVE_TEST_VERIFY_LINK=1` also links each shared executable on its own, compares the two, and prints `stave: test fns: N shared executables equal their own links` (a difference is an internal error, exit 3). A target the CPU cannot run reports `not run` (E1001), never `ok`; `--target gpu-sm86` is exit 2 (below) |
@@ -53,8 +53,8 @@ Outputs and statuses of the code-generating commands:
 
 - `stave build`: runs package/source discovery (reading `$STAVE_STD_DIR` or adjacent `std/` and
   `runtime/`), lexing, item cutting, parsing, name resolution, signatures, kinds, type checking,
-  MIR building, borrow checking, call graph + recursion checks, `E0108` (`no_main` for non-library
-  `build` roots with no prior errors), effects + lock-rank checks, lowering (`lw.lower_mode`,
+  MIR building, borrow checking, call graph + recursion checks, `E0108` (`build` roots with no prior
+  errors: no `fn main`, or a library without exports), effects + lock-rank checks, lowering (`lw.lower_mode`,
   omitting unreachable `own` roots under `--release`), verified `lowered` IR promotion via
   proven-check removal (`bfindings.remove_proven_checks` with `whole = true`, updating `fn_nodes`
   for `@<inst>.u` clones and canonical order), verified `checked` IR, full `--release` passes +
@@ -65,11 +65,18 @@ Outputs and statuses of the code-generating commands:
   A package `name` that is empty, `.` or `..`, contains `/`, `\`, or NUL, or starts with `-` is
   E1002 `bad-name` (exit 1, in every command, `stave check` included); such a file stem is refused
   (exit 2, nothing written) unless `-o` is given. Nothing is written when the build has error
-  diagnostics (exit 1); a program without `fn main` is E0108 (exit 1, or exit 2 for `kind = "lib"`).
-  `build` refuses `kind = "lib"`, C-linking / called `extern "C"` imports, and non-x86-64 codegen
+  diagnostics (exit 1); a program without `fn main` is E0108 (exit 1).
+  `build` refuses C-linking / called `extern "C"` imports and non-x86-64 codegen
   targets after dumps/IR passes (exit 2). `check` skips codegen and allows AArch64 targets and
   libraries, rejecting `-o` (exit 2); `check` dumping no stage past `lir` stops at canonical `lowered`
   IR. Accepts a trailing bare `--` (while `-- ARGS` is exit 2).
+- `stave build` of a `kind = "lib"` package for x86-64 writes the object of a C library
+  ([native-lib.md](native-lib.md)), mode `0644`: `./<pkg.name>.o`, or `-o OUT`, which is an archive
+  when `OUT` ends in `.a`. `check` applies the rules of that build (E0814, E0815, E0812 `library`, the
+  implied E1401), and `build` and `check` read `[lib]`. An export whose stack bound does not fit the
+  stack of a call (`[lib] stack`) is refused (exit 2). For an AArch64 or `gpu-sm86` target a library is
+  refused with ``building a library for `T` is not implemented yet`` (exit 2, after the errors), and
+  `stave run` of one with ``a library (`kind = "lib"`) has no `fn main` to run``.
 - `stave run`: builds `PATH` as `stave build` does (refused the same way, writing no file), then
   executes the ELF image from memory (`std.process.run_image`: an anonymous memory file, `execve` of
   `/proc/self/fd/N`) with argv `NAME ARGS...`, this environment, working directory, inherited stdio,
@@ -87,7 +94,7 @@ Outputs and statuses of the code-generating commands:
 - `stave test [PATH]`: runs the conformance suite over `PATH`
   ([conformance-annotations.md](conformance-annotations.md), building each test debug unless
   `ARGS --release`, under `CHECK-ONLY` or for a library package (`kind = "lib"`, or `src/lib.stv`
-  without `src/main.stv`) without run expectations via `check`, under `PARSE-ONLY` lex/parse only;
+  without `src/main.stv`) without a `[lib]` table or run expectations via `check`, under `PARSE-ONLY` lex/parse only;
   symlinks below
   the root are ignored, non-UTF-8 test paths are `not run` under lossy names, non-package directories
   run each case in a child `/proc/self/exe` with `stave test PATH --case NAME ...`). When `PATH` is a
@@ -517,7 +524,8 @@ Common flags come after the subcommand (`stave build --release`, not `stave --re
   `emulated: <file>:<line>:<col>: <op> on <type> (<target>)` before the summary line.
 - Stack bounds of a CPU executable print after `emulated:`: `stack: main: <n> bytes`, plus per
   thread entry `stack: spawn at <file>:<line>:<col>: <n> bytes` / ``stack: thread `<fn>`: <n> bytes``,
-  or `unbounded (<why>), [run] stack <n>[ + <m>] bytes`.
+  or `unbounded (<why>), [run] stack <n>[ + <m>] bytes`. A library prints one line per export:
+  ``stack: export `<name>`: <n> bytes``.
 - `--cache DIR` (planned): incremental build cache.
 
 **Summary line** (printed by `build` and `check` when they exit 0 or 1, except under `--diagnostics
@@ -560,7 +568,8 @@ here is not read.
 or `src/lib.stv`, module path = file path). Dependencies `[dependencies]` and `[target.T.dependencies]`
 merge by exact triple and arch table (`x86_64-linux` / `aarch64-linux`), level-specific taking
 precedence. `[run] stack` (default `"8MiB"`, min `"4KiB"`, E1203 otherwise) sets stack size for
-unbounded/cyclic call stacks. `[target.<T>.link]` is reserved for C-link inputs (E1002 until read).
+unbounded/cyclic call stacks; a library has no `[run]` (E1002 `lib-run`). `[lib]` (`host`, `panic`,
+`stderr`, `stack`) describes the C library of a `kind = "lib"` package ([native-lib.md](native-lib.md)). `[target.<T>.link]` is reserved for C-link inputs (E1002 until read).
 
 ## Bootstrap and pinned seed
 

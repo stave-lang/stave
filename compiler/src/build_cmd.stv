@@ -57,6 +57,7 @@ import ir_cmd;
 import items;
 import kinds;
 import lex;
+import lib_check;
 import loops;
 import loops_cmd;
 import lw;
@@ -143,9 +144,9 @@ pub struct Cli {
     pub is_build: bool,
     // `stage1 test`: lowered with every `test fn` a root, built per test by the harness
     pub tests: bool,
-    // built for the conformance runner, as stage0's test pipeline builds: a library root has no
-    // `fn main`, and `check` refuses the gaps `build` refuses (`typeck`, `mir`)
     pub conformance: bool,
+    pub run: bool,
+    pub lib: bool,
     // a conformance `PARSE-ONLY` test: lex and parse only, exit 1 iff there is an error
     pub parse_only: bool,
     pub emit: bool,
@@ -198,7 +199,7 @@ pub struct Cli {
 
 impl Cli {
     pub fn defaults(is_build: bool) -> Cli {
-        return Cli.{ is_build: is_build, tests: false, conformance: false, parse_only: false, emit: false, help: false, version: false, release: false, root: string.String.from_str("."), raw_root: vec.Vec::<u8>.new(), out: Option.None, dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, dumps: 0, effects: false, read_ns: 0, timings: false, alloc_check: false, names: false, gpu_image_only: false, summary: false, shim_cache_dir: Option.None, suggest: false, suggest_codes: vec.Vec::<u16>.new(), fix: false, refuse_wide: false, report: REPORT_NONE, report_all: false, min_size: dup.DEFAULT_MIN_SIZE };
+        return Cli.{ is_build: is_build, tests: false, conformance: false, run: false, lib: false, parse_only: false, emit: false, help: false, version: false, release: false, root: string.String.from_str("."), raw_root: vec.Vec::<u8>.new(), out: Option.None, dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, dumps: 0, effects: false, read_ns: 0, timings: false, alloc_check: false, names: false, gpu_image_only: false, summary: false, shim_cache_dir: Option.None, suggest: false, suggest_codes: vec.Vec::<u16>.new(), fix: false, refuse_wide: false, report: REPORT_NONE, report_all: false, min_size: dup.DEFAULT_MIN_SIZE };
     }
 
     pub fn wants(&self, bit: u32) -> bool {
@@ -946,7 +947,7 @@ pub fn mir_scan(m: &mir.Mir) -> (u32, u32, u32) {
     return (ice, unsup, unk);
 }
 
-fn resolve_out_path(cli: &Cli, single: bool, pkg_name: &str) -> Result<string.String, string.String> {
+fn resolve_out_path(cli: &Cli, single: bool, lib: bool, pkg_name: &str) -> Result<string.String, string.String> {
     match &cli.out {
         Option.Some(p) => { return Result.Ok(text.string_of(p.as_bytes())); }
         Option.None => {}
@@ -955,32 +956,28 @@ fn resolve_out_path(cli: &Cli, single: bool, pkg_name: &str) -> Result<string.St
     if !ir_build.valid_output_name(mem.str_bytes(pkg_name)) {
         return Result.Err(f"package name `{pkg_name}` cannot be the output file name; name the executable with -o OUT");
     }
+    if lib { return Result.Ok(f"{pkg_name}.o"); }
     return Result.Ok(string.String.from_str(pkg_name));
 }
 
-fn has_root_extern_c(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, sg: &sigs.Sigs) -> bool {
+fn emit_no_main(d: &mut diag.Diags, s: &lib_check.Src, is_wasm: bool) {
+    let (fl, md, ds) = (s.fl, s.md, s.ds);
     let rp = files.root_pkg_idx(fl);
-    if rp >= fl.pkg_lib.len() { return false; }
-    for d in 0..ds.decls() {
-        if ds.kind.as_slice()[d] != decls.DK_FN { continue; }
-        if ds.flags.as_slice()[d] & decls.F_EXTERN_EXPORT == 0 { continue; }
-        if sg.sflags.as_slice()[d] & sigs.SF_ABI_C == 0 { continue; }
-        let m = ds.module.as_slice()[d] as usize;
-        if m < md.mod_pkg.len() && md.mod_pkg.as_slice()[m] as usize == rp { return true; }
-    }
-    return false;
-}
-
-fn emit_no_main(d: &mut diag.Diags, fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, sg: &sigs.Sigs, nm: &intern.Interned, is_wasm: bool) {
-    let rp = files.root_pkg_idx(fl);
-    if rp >= fl.pkg_lib.len() || fl.pkg_lib.as_slice()[rp] || rp >= md.pkg_root_mod.len() { return; }
+    if rp >= fl.pkg_lib.len() || rp >= md.pkg_root_mod.len() { return; }
     let rmod = md.pkg_root_mod.as_slice()[rp];
     if rmod == modules.NONE { return; }
-    let sym = modules.lookup(&nm.tab, mem.str_bytes("main"));
+    let f = md.mod_file.as_slice()[rmod as usize];
+    if fl.pkg_lib.as_slice()[rp] {
+        if fl.link & files.LINK_LIB != 0 && !lib_check.has_export(s, false) {
+            d.begin(108, "no-export");
+            d.end(f, 0, 0);
+        }
+        return;
+    }
+    let sym = modules.lookup(&s.nm.tab, mem.str_bytes("main"));
     let dm = if sym == modules.NONE then decls.NONE else ds.module_item(rmod, sym);
     if dm == decls.NONE || ds.kind.as_slice()[dm as usize] != decls.DK_FN {
-        if is_wasm && has_root_extern_c(fl, md, ds, sg) { return; }
-        let f = md.mod_file.as_slice()[rmod as usize];
+        if is_wasm && lib_check.has_export(s, true) { return; }
         d.begin(108, "");
         d.end(f, 0, 0);
     }
@@ -1094,6 +1091,8 @@ fn lower_and_emit(
     };
     if had_lo { lw_sub.reset_run(&mut lo, ds); }
     lo.s_mono.tests = cli.tests;
+    let lib = fl.link & files.LINK_LIB != 0;
+    lo.s_mono.entries_only = lib && cli.is_build;
     lo.adopt(&mut sg.cx.tab);
     mem.swap(&mut c.tq, &mut lo.tq);
     let mut module = model.Module.new();
@@ -1203,7 +1202,7 @@ fn lower_and_emit(
         *kept_gpu = gpu_data;
         return;
     }
-    match resolve_out_path(cli, single, pkg_name) {
+    match resolve_out_path(cli, single, lib, pkg_name) {
         Result.Err(why) => {
             let s = f"stave: {why}\n";
             ir_err.extend_from_slice(s.as_bytes());
@@ -1238,7 +1237,8 @@ fn lower_and_emit(
                 names: cli.names,
             };
             let mark = ir_err.len();
-            match ir_build.emit_and_link_with(&module, &gpu_data, wasm_init, wasm_max, gpu_opts, ir_err, &mut em) {
+            let built = if lib then ir_build.emit_lib(&module, &ir_build.LibOpts.{ hosted: fl.link & files.LINK_HOSTED != 0, stack: fl.lib_stack, name: pkg_name, archive: text.ends_with(out_path.as_bytes(), mem.str_bytes(".a")) }, ir_err, &mut em) else ir_build.emit_and_link_with(&module, &gpu_data, wasm_init, wasm_max, gpu_opts, ir_err, &mut em);
+            match built {
                 Result.Ok(eb) => {
                     *has_elf = true;
                     *elf_bytes = eb;
@@ -1260,7 +1260,6 @@ fn lower_and_emit(
     }
 }
 
-// The `stack:` lines of a build (`build_summary.render`), if its stack section gave bounds.
 fn stack_summary(
     out: &mut vec.Vec<u8>,
     em: &ir_build.Emit,
@@ -1278,19 +1277,15 @@ fn stack_summary(
     toks: &lex.Tokens,
     target_row: u32,
 ) {
-    match &em.rep {
-        Option.Some(r) => {
-            match &em.graph {
-                Option.Some(g) => {
-                    let inv = build_summary.nodes_of_section(lw_stack.section_ids_for(cg, ds, sg, target_row, fn_nodes).as_slice());
-                    let cl = build_summary.closure_index(cg);
-                    let env = build_summary.Env.{ g: g, m: module, inv: &inv, cg: cg, cl: &cl, sg: sg, ds: ds, md: md, nm: nm };
-                    build_summary.render(out, &env, r, fl, root, lx, set, toks);
-                }
-                Option.None => {}
-            }
+    build_summary.render_exports(out, em.exports.as_slice());
+    match (&em.rep, &em.graph) {
+        (Option.Some(r), Option.Some(g)) => {
+            let inv = build_summary.nodes_of_section(lw_stack.section_ids_for(cg, ds, sg, target_row, fn_nodes).as_slice());
+            let cl = build_summary.closure_index(cg);
+            let env = build_summary.Env.{ g: g, m: module, inv: &inv, cg: cg, cl: &cl, sg: sg, ds: ds, md: md, nm: nm };
+            build_summary.render(out, &env, r, fl, root, lx, set, toks);
         }
-        Option.None => {}
+        _ => {}
     }
 }
 
@@ -1402,7 +1397,7 @@ fn refusal_rank(line: &[u8]) -> u32 {
 fn refused(
     is_build: bool,
     conformance: bool,
-    is_lib: bool,
+    no_lib: &str,
     sigs_ok: bool,
     over: bool,
     has_errs: bool,
@@ -1438,14 +1433,8 @@ fn refused(
         fmt_cmd.push_refusal(err_buf, unknown_stage(unk_why), mem.str_bytes(unk_why));
         return true;
     }
-    // stage0's `build` command refuses a library; its test pipeline finds no `fn main` in it,
-    // after the errors it reports
-    if is_build && is_lib && !has_errs {
-        if conformance {
-            bytes.push_str(err_buf, "stave: the program has no `fn main` in its root module: nothing to build\n");
-        } else {
-            bytes.push_str(err_buf, "stave: building a library (`kind = \"lib\"`) is not implemented yet\n");
-        }
+    if is_build && mem.str_bytes(no_lib).len() > 0 && !has_errs {
+        err_buf.extend_from_slice(f"stave: {no_lib}\n".as_bytes());
         return true;
     }
     if lir_state != lw.S_OK {
@@ -1473,7 +1462,7 @@ pub fn unknown_stage(why: &str) -> &str {
 pub fn resolve_status(
     is_build: bool,
     conformance: bool,
-    is_lib: bool,
+    no_lib: &str,
     sigs_ok: bool,
     over: bool,
     has_errs: bool,
@@ -1512,7 +1501,7 @@ pub fn resolve_status(
         return fmt_cmd.EXIT_BUG;
     }
     let mut own = vec.Vec::<u8>.new();
-    let stop = refused(is_build, conformance, is_lib, sigs_ok, over, has_errs, worded, mir_unsup, mir_unk, mir_why, unk_why, typeck_gap, lir_state, lir_stage, lir_msg, &mut own);
+    let stop = refused(is_build, conformance, no_lib, sigs_ok, over, has_errs, worded, mir_unsup, mir_unk, mir_why, unk_why, typeck_gap, lir_state, lir_stage, lir_msg, &mut own);
     if short.any() || stop {
         short.say_earliest(own.as_slice(), mir_unsup || mir_unk, err_buf);
         return fmt_cmd.EXIT_USAGE;
@@ -1586,6 +1575,17 @@ fn parsed(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, d: &diag.Diags
     return BuildOut.{ code: code, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: Option.None, ir: Option.None, opt: Option.None, diags: Option.None, effects: Option.None, loops: Option.None, dup: Option.None, lines: vec.Vec::<u8>.new(), stats: dump_stats.Stats.new(), shown: n_shown, observed: observe(d, rows.as_slice(), &ft, set), tests: harness.TestSet.new(), fixes: diag_out.Fixes.new() };
 }
 
+fn lib_refusal(cli: &Cli) -> string.String {
+    if cli.run { return string.String.from_str("a library (`kind = \"lib\"`) has no `fn main` to run"); }
+    let t = cli.target.as_str();
+    return f"building a library for `{t}` is not implemented yet (x86_64-linux builds an object, wasm32 a module)";
+}
+
+pub fn lib_target(cli: &Cli, target: &files.Target) -> files.Target {
+    let on = !cli.run && !cli.tests && text.eq_str(target.alias.as_bytes(), "x86_64-linux");
+    return files.Target.{ name: text.string_of(target.name.as_bytes()), alias: text.string_of(target.alias.as_bytes()), link: if on then files.LINK_LIB else files.LINK_EXE };
+}
+
 // Executes the compiler pipeline over an already-discovered `FileList` and `SourceSet`.
 pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &files.Target) -> BuildOut {
     let target_row = bytes.target_row(target.name.as_bytes());
@@ -1594,7 +1594,8 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     let (is_lib, single, pkg_name, has_run, run_stack) = files.root_meta(fl, cli.root.as_str());
     let (wasm_init, wasm_max) = files.root_wasm_pages(fl, single, pkg_name.as_str());
     let gpu_cfg = files.manifest_gpu_config(fl, single, pkg_name.as_str());
-    let lib_refused = cli.is_build && is_lib && !is_wasm;
+    let lib = fl.link & files.LINK_LIB != 0;
+    let no_lib = if cli.is_build && is_lib && !is_wasm && !lib then lib_refusal(cli) else string.String.new();
     let mut stats = dump_stats.Stats.new();
     let mut clock = time.now_ns();
     let lines = dump_stats.lines(set);
@@ -1633,7 +1634,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
         diag_sigs.sigs_diags(&mut d, &sg, &ds, &nm, &lx, set, &toks, &cut);
         diag_kinds.impl_diags(&mut d, &mut sg, &ds, &md, &nm, fl, &lx, set, &toks, &tree);
         ffi_check.intrinsic_diags(&mut d, &sg, &ds, &md, fl, &nm, &lx, set, &toks, &tree);
-        ffi_check.sig_diags(&mut d, &sg, &ds, &md, &nm, &lx, set, &toks, &tree);
+        ffi_check.sig_diags(&mut d, &sg, &ds, &md, fl.link, &nm, &lx, set, &toks, &tree);
     }
     let sigs_ok = sg.cx.skip == consteval.CV_NONE;
     let mut kd: Option<kinds.Kinds> = Option.None;
@@ -1837,6 +1838,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
                     ffi_check.gpu_c_decl_diags(&mut d, &sg, &ds, &md, fl, &nm, &lx, set, &toks, target_row);
                 }
             }
+            if lib && !dp.fired() && !cg.capped { lib_check.check(&mut d, &lib_check.Src.{ fl: fl, md: &md, ds: &ds, sg: &sg, nm: &nm, lx: &lx, set: set, toks: &toks }, &cg); }
             let (fx, rec_short, lone_short) = recursion.check_all_except(&mut d, &cg, &sg, &ds, &md, &nm, &lx, set, &toks, kr.in_device.as_slice());
             rec_fx = fx;
             stats.mark_timed(dump_stats.S_CALLGRAPH, &mut clock, cg.nodes() as u64);
@@ -1852,7 +1854,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             stats.mark_timed(dump_stats.S_INHERITED, &mut clock, cg.nodes() as u64);
             d.close_stage(diag.AT_INHERITED);
             let pre_main = d.order(ft.rank.as_slice());
-            if cli.is_build && !d.has_errors(pre_main.as_slice()) { emit_no_main(&mut d, fl, &md, &ds, &sg, &nm, is_wasm); }
+            if cli.is_build && !d.has_errors(pre_main.as_slice()) { emit_no_main(&mut d, &lib_check.Src.{ fl: fl, md: &md, ds: &ds, sg: &sg, nm: &nm, lx: &lx, set: set, toks: &toks }, is_wasm); }
             let so_far = d.order(ft.rank.as_slice());
             let err_now = d.has_errors(so_far.as_slice());
             let body_err = effects_ir.any_body_error(c);
@@ -1972,7 +1974,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             }
             // `check` lowers too: lowering decides checks stage0's checker makes
             // (`lower_and_emit`); `effects` lowers in its own pass
-            let can_lower = (cli.wants_ir_pipeline() || !cli.effects) && !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && rec_fx == recursion.FX_REPORT && !((cli.is_build || cli.tests) && mir_unk) && lir_state == lw.S_OK && !short.any() && !d.has_errors(after_ranks.as_slice()) && !lib_refused;
+            let can_lower = (cli.wants_ir_pipeline() || !cli.effects) && !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && rec_fx == recursion.FX_REPORT && !((cli.is_build || cli.tests) && mir_unk) && lir_state == lw.S_OK && !short.any() && !d.has_errors(after_ranks.as_slice()) && no_lib.len() == 0;
             if can_lower {
                 no_lower_lines = cli.is_build;
                 lower_and_emit(cli, fl, &md, &ds, &nm, set, &toks, &cut, &tree, &mut sg, c, &st, &cp, &cg, &mut m, &dg, &kr, kn_opt, lo_opt, bk_opt, x86, target_row, base, single, pkg_name.as_str(), has_run, run_stack, wasm_init, wasm_max, gpu_cfg, &mut lir_state, &mut lir_stage, &mut lir_msg, &mut lir_out, &mut ir_out, &mut opt_out, &mut has_elf, &mut elf_bytes, &mut out_path, &mut ir_err, &mut ir_err_code, &mut kept, &mut kept_gpu, &lx, &mut stats, &mut stack_out);
@@ -2014,7 +2016,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     if cli.dump_dir.len() > 0 && !dump.write_dir(cli.dump_dir.as_str(), cli.dumps, past == holds.OVER_SIGS, over, sigs_ok, has_errs || typeck_gap || rec_fx != recursion.FX_REPORT, &lx, &toks, &cut, &tree, &nm, &res, &sg, &ds, &md, &kd, &tc, &mir_out, &flow_out, &borrow_out, &lir_out, &ir_out, &opt_out, &diags_dump, &stats_dump, &mut not_run, &mut err_buf) {
         return BuildOut.{ code: fmt_cmd.EXIT_USAGE, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: Option.None, loops: Option.None, dup: Option.None, lines: vec.Vec::<u8>.new(), stats: stats, shown: n_shown, observed: observed, tests: harness.TestSet.new(), fixes: diag_out.Fixes.new() };
     }
-    let final_code = resolve_status(cli.is_build || cli.tests, cli.conformance, lib_refused, sigs_ok, over, has_errs, worded, borrow_unsolved, mir_ice, mir_unsup, mir_unk, mir_why.as_str(), unk_why.as_str(), typeck_gap, &short, lir_state, lir_stage.as_str(), lir_msg.as_slice(), ir_err_code, ir_err.as_slice(), not_run.as_str(), &mut err_buf);
+    let final_code = resolve_status(cli.is_build || cli.tests, cli.conformance, no_lib.as_str(), sigs_ok, over, has_errs, worded, borrow_unsolved, mir_ice, mir_unsup, mir_unk, mir_why.as_str(), unk_why.as_str(), typeck_gap, &short, lir_state, lir_stage.as_str(), lir_msg.as_slice(), ir_err_code, ir_err.as_slice(), not_run.as_str(), &mut err_buf);
     // the summary's lines, left out under `--diagnostics json`
     let mut lines_out = vec.Vec::<u8>.new();
     if cli.summary && !cli.json {
@@ -2089,9 +2091,10 @@ pub fn build_root(cli: &mut Cli, target: &files.Target) -> Result<BuildOut, stri
     }
     let t_read = time.now_ns();
     let root_bytes = if cli.raw_root.len() > 0 then cli.raw_root.as_slice() else mem.str_bytes(cli.root.as_str());
-    let fl = files.discover_bytes(root_bytes, std_dir.as_str(), runtime_dir.as_str(), target);
+    let fl = files.discover_bytes(root_bytes, std_dir.as_str(), runtime_dir.as_str(), &lib_target(cli, target));
     let set = source.read_all(&fl);
     cli.read_ns = time.now_ns() - t_read;
+    cli.lib = fl.link & files.LINK_LIB != 0;
     cli.gpu_image_only = bytes.is_gpu_target(tr);
     let mut res = execute_set(cli, &fl, &set, target);
     if bytes.is_gpu_target(tr) && res.code == fmt_cmd.EXIT_OK && res.has_elf && !cli.emit { link_gpu(&mut res, lib.as_str(), opt_str(&cli.shim_cache_dir), cli.json); }
@@ -2187,7 +2190,7 @@ pub fn gpu_shim_from(lib: &str, env_dir: Option<&str>, exe: Option<&str>, cache_
 // directory `lib`, taken from or stored into the cache in `cache_dir` when given (a warning about
 // it in `warn`).
 fn build_shim(lib: &str, src: &str, cache_dir: Option<&str>, err: &mut vec.Vec<u8>, warn: &mut vec.Vec<u8>) -> Result<vec.Vec<u8>, i32> {
-    let mut host = files.Target.{ name: string.String.new(), alias: string.String.new() };
+    let mut host = files.Target.{ name: string.String.new(), alias: string.String.new(), link: files.LINK_EXE };
     match loops_cmd.target_of(SHIM_TARGET) {
         Option.Some(t) => { host = t; }
         Option.None => {
@@ -2308,7 +2311,7 @@ pub fn run() -> i32 {
             let mut code = res.code;
             if code == fmt_cmd.EXIT_OK && res.has_elf {
                 let tr = bytes.target_row(cli.target.as_bytes());
-                let mode: u32 = if !cli.emit && bytes.is_wasm_target(tr) then 420 else 493;
+                let mode: u32 = if !cli.emit && (cli.lib || bytes.is_wasm_target(tr)) then 420 else 493;
                 match io.write_file_atomic(res.out_path.as_str(), res.elf.as_slice(), mode) {
                     Result.Ok(_) => {}
                     Result.Err(e) => {
@@ -2346,7 +2349,7 @@ pub fn summary_text(cli: &Cli, res: &BuildOut, total_ns: u64) -> vec.Vec<u8> {
 // (a failed one is a usage error, its exit status the `Err`), then the pipeline, whose stderr text
 // is written before this returns.
 pub fn compile(cli: &mut Cli) -> Result<BuildOut, i32> {
-    let mut target = files.Target.{ name: string.String.new(), alias: string.String.new() };
+    let mut target = files.Target.{ name: string.String.new(), alias: string.String.new(), link: files.LINK_EXE };
     match loops_cmd.target_of(cli.target.as_str()) {
         Option.Some(t) => { target = t; }
         Option.None => {

@@ -138,13 +138,12 @@ done
 S1_DBG="$OUT/debug/stage1_1"
 S1_REL="$OUT/release/stage1_1"
 
-# Spot-check fmt, check, and lib refusal on `stage1/prims/seq`.
 run_s1 "$S1_DBG" fmt --check "$ROOT/compiler/prims/seq"
 run_s1 "$S1_DBG" check "$ROOT/compiler/prims/seq"
 lib_rc=0
 run_s1 "$S1_DBG" build "$ROOT/compiler/prims/seq" -o "$OUT/spot/seq_lib" >"$OUT/spot/seq_lib.err" 2>&1 || lib_rc=$?
-if [ "$lib_rc" != 2 ]; then
-  echo "FAIL: stage1_1 build lib exited $lib_rc, expected 2" >&2
+if [ "$lib_rc" != 1 ] || ! grep -q 'E0108' "$OUT/spot/seq_lib.err"; then
+  echo "FAIL: stage1_1 build lib exited $lib_rc (expected 1 with E0108)" >&2
   cat "$OUT/spot/seq_lib.err" >&2
   exit 1
 fi

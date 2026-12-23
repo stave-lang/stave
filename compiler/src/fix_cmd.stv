@@ -751,7 +751,7 @@ pub fn run() -> i32 {
         }
         Result.Err(m) => { return fmt_cmd.usage_error(m.as_str()); }
     }
-    let mut target = files.Target.{ name: string.String.new(), alias: string.String.new() };
+    let mut target = files.Target.{ name: string.String.new(), alias: string.String.new(), link: files.LINK_EXE };
     match loops_cmd.target_of(o.target.as_str()) {
         Option.Some(t) => { target = t; }
         Option.None => {
@@ -771,9 +771,9 @@ pub fn run() -> i32 {
         Result.Err(m) => { return fmt_cmd.usage_error(m.as_str()); }
     }
     let std_dir = paths.join(lib.as_str(), "std");
-    let fl = files.discover(o.root.as_str(), std_dir.as_str(), loops_cmd.runtime_dir(lib.as_str(), &target).as_str(), &target);
-    let set0 = source.read_all(&fl);
     let mut cli = build_cmd.Cli.defaults(false);
+    let fl = files.discover(o.root.as_str(), std_dir.as_str(), loops_cmd.runtime_dir(lib.as_str(), &target).as_str(), &build_cmd.lib_target(&cli, &target));
+    let set0 = source.read_all(&fl);
     cli.root = string.String.from_str(o.root.as_str());
     cli.target = string.String.from_str(target.name.as_str());
     cli.json = o.json;

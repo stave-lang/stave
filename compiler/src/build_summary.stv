@@ -11,6 +11,7 @@ import effects;
 import files;
 import generated.terminals;
 import intern;
+import ir_build;
 import lex;
 import loops_cmd;
 import modules;
@@ -103,6 +104,16 @@ fn push_line(out: &mut vec.Vec<u8>, e: &Env, r: &stack.Report, what: &[u8], d: s
         }
     }
     bytes.push_str(out, " bytes\n");
+}
+
+pub fn render_exports(out: &mut vec.Vec<u8>, xs: &[ir_build.ExportStack]) {
+    for k in 0..xs.len() {
+        bytes.push_str(out, "stack: export `");
+        out.extend_from_slice(xs[k].name.as_slice());
+        bytes.push_str(out, "`: ");
+        text.push_u64(out, xs[k].bytes);
+        bytes.push_str(out, " bytes\n");
+    }
 }
 
 // Whether call-graph node u is the body of a `spawn`.

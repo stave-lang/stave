@@ -7,10 +7,12 @@ import asm;
 import cg;
 import inst;
 import lay;
+import libstubs;
 import be.layout;
 import ir.bytes;
 import ir.generated.intrinsic_table;
 import ir.intrinsics;
+import obj.stub;
 import std.mem;
 import std.vec;
 
@@ -24,8 +26,6 @@ static XOR_EBP: [u8; 2] = [0x31, 0xED];
 static ALIGN_RSP: [u8; 4] = [0x48, 0x83, 0xE4, 0xF0];
 static MOV_EDI_EAX: [u8; 2] = [0x89, 0xC7];
 static MOV_EAX_60: [u8; 5] = [0xB8, 60, 0, 0, 0];
-static MOV_SEG0_FS: [u8; 9] = [0x64, 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0];
-static MOV_SEG0_GS: [u8; 9] = [0x65, 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0];
 
 const ATOMIC_LOAD: u8 = 0;
 const ATOMIC_XCHG: u8 = 1;
@@ -80,6 +80,17 @@ fn bad_arity(name: &[u8], got: u32) -> cg.Fault {
     bytes.push_u32(&mut msg, got);
     bytes.push_str(&mut msg, " operands");
     return cg.fault_bytes(cg.FK_MALFORMED, msg);
+}
+
+fn refused_in(name: &[u8], lib: cg.Lib) -> &str {
+    let lib_only = ["call_on_host", "lib_abort", "lib_region", "lib_relocated", "lib_resume"];
+    let exe_only = ["call_on_stack", "dl_error", "dl_open", "dl_sym", "gpu_table", "main_addr", "signal_handler_addr", "thread_clone", "thread_start_addr"];
+    let refused: &[&str] = if lib.on() then &exe_only else &lib_only;
+    for k in 0..refused.len() {
+        if name.eq(mem.str_bytes(refused[k])) { return if lib.on() then " in a library" else " outside a library build"; }
+    }
+    if lib.hosted && parse_numbered(name, "syscall", 6).is_some() { return " in a library with host hooks"; }
+    return "";
 }
 
 fn unsup_intr(name: &[u8], mid: &str, suffix: &str) -> cg.Fault {
@@ -177,6 +188,8 @@ impl cg.Cg {
         if intrinsic_table.INTR_ARCH[row as usize] == intrinsic_table.ARCH_PTX {
             return Result.Err(unsup_intr(nbytes, " on x86-64", ""));
         }
+        let refusal = refused_in(nbytes, self.cx.lib);
+        if mem.str_bytes(refusal).len() > 0 { return Result.Err(unsup_intr(nbytes, refusal, "")); }
         let args = self.args(i);
         let ty = self.ins_ty(i);
         let res = self.ins_res(i);
@@ -377,7 +390,7 @@ impl cg.Cg {
         if nbytes.eq(mem.str_bytes("thread_block")) {
             self.intr_arity(nbytes, args, 0)?;
             self.reserve_g(asm.RAX)?;
-            self.a.raw(if self.cx.is_dynamic() then &MOV_SEG0_GS else &MOV_SEG0_FS);
+            cg.load_block(&mut self.a, self.cx, asm.RAX)?;
             return self.bind_opt_rax(res);
         }
 
@@ -425,6 +438,51 @@ impl cg.Cg {
             self.a.mov_rr(asm.Size.Q, asm.RSP, asm.RBX);
             self.a.pop(asm.RBX);
             return self.bind_opt_rax(res);
+        }
+
+        if nbytes.eq(mem.str_bytes("lib_abort")) {
+            self.intr_arity(nbytes, args, 0)?;
+            self.a.ud2();
+            return Result.Ok(());
+        }
+
+        if nbytes.eq(mem.str_bytes("lib_region")) {
+            self.intr_arity(nbytes, args, 0)?;
+            self.reserve_g(asm.RAX)?;
+            cg.ck(self.a.mov_ri(asm.Size.D, asm.RAX, self.cx.lib.region()))?;
+            return self.bind_opt_rax(res);
+        }
+
+        if nbytes.eq(mem.str_bytes("lib_relocated")) {
+            self.intr_arity(nbytes, args, 0)?;
+            self.reserve_g(asm.RAX)?;
+            let word = self.cx.reloc_word_sym;
+            cg.ck(self.a.lea(asm.Size.Q, cg.S0, asm.Mem.rip_sym(word, 0)))?;
+            cg.ck(self.a.alu_rm(inst.AluOp.Cmp, asm.Size.Q, cg.S0, asm.Mem.rip_sym(word, 0)))?;
+            self.a.setcc(asm.Cond.E, asm.RAX);
+            cg.ck(self.a.movzx(asm.Size.D, asm.RAX, asm.Size.B, asm.Rm.R(asm.RAX)))?;
+            return self.bind_opt_rax(res);
+        }
+
+        if nbytes.eq(mem.str_bytes("lib_resume")) {
+            self.intr_arity(nbytes, args, 1)?;
+            self.reserve_g(asm.RDI)?;
+            self.copy_to_g(self.arg(args, 0)?, asm.RDI)?;
+            libstubs.clear_upper(&mut self.a, self.cx.cpu_word_sym)?;
+            cg.ck(self.a.mov_rm(asm.Size.Q, asm.RSP, asm.Mem.base(asm.RDI, stub.CTX_HOST_SP as% i32)))?;
+            cg.ck(self.a.jmp_rm(asm.Rm.M(asm.Mem.base(asm.RDI, stub.CTX_RESUME as% i32))))?;
+            return Result.Ok(());
+        }
+
+        if nbytes.eq(mem.str_bytes("call_on_host")) {
+            self.intr_arity(nbytes, args, 1 + libstubs.HOST_ARGS)?;
+            let mut locs = vec.Vec::<abi.Loc>.with_capacity(1 + libstubs.HOST_ARGS);
+            for j in 0..1 + libstubs.HOST_ARGS {
+                locs.push(abi.Loc.Reg(abi.Piece.G(if j == 0 then libstubs.HOST_FN else abi.ARG_GPRS_RO[j - 1])));
+            }
+            let ca = abi.CallAbi.{ args: locs, ret: abi.RetLoc.Reg(abi.Piece.G(asm.RAX)), stack: 0 };
+            if 8u32 > self.below { self.below = 8u32; }
+            return self.call(cg.Callee.Sym(self.cx.host_call_sym), args, &ca, res, true);
         }
 
         return Result.Err(unsup_intr(nbytes, " on x86-64", ""));

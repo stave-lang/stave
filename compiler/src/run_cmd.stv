@@ -188,7 +188,7 @@ pub fn run() -> i32 {
         io.print(USAGE);
         return fmt_cmd.EXIT_OK;
     }
-    let mut target = files.Target.{ name: string.String.new(), alias: string.String.new() };
+    let mut target = files.Target.{ name: string.String.new(), alias: string.String.new(), link: files.LINK_EXE };
     match loops_cmd.target_of(cli.target.as_str()) {
         Option.Some(t) => { target = t; }
         Option.None => {
@@ -211,6 +211,7 @@ pub fn run() -> i32 {
         return not_runnable(&target, cli.json);
     }
     let mut b = build_cmd.Cli.defaults(true);
+    b.run = true;
     b.release = cli.release;
     b.alloc_check = cli.alloc_check;
     b.json = cli.json;
