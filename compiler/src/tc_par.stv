@@ -202,6 +202,12 @@ pub struct Run {
     pub map: Map,
 }
 
+pub fn runners(workers: usize, chunks: usize, nodes: usize, types: usize) -> usize {
+    let copies = if types == 0 then workers else nodes / types;
+    let w = if copies < workers then copies else workers;
+    return if w < chunks then (if w == 0 then 1usize else w) else chunks;
+}
+
 pub fn run() -> Run {
     return Run.{ parts: vec.Vec::<Part>.new(), tab: types.Table.new(), made: vec.Vec::<u32>.new(), fields: vec.Vec::<u32>.new(), envs: ragged.Ragged::<u32>.new(), goals: ragged.Ragged::<u32>.new(), refused: false, map: no_map() };
 }

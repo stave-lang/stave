@@ -2933,7 +2933,7 @@ impl tc_rows.Typeck {
 
     fn parallel(&mut self, sg: &mut sigs.Sigs, p: &tc_par.Prog, plan: &tc_par.Plan) {
         let n = plan.chunks.len();
-        let w = if thread.workers() < n then thread.workers() else n;
+        let w = tc_par.runners(thread.workers(), n, p.tree.nodes(), sg.cx.tab.len());
         let mut runs = vec.Vec::<tc_par.Run>.with_capacity(w);
         for _ in 0..w {
             runs.push(tc_par.run());

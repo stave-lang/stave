@@ -296,3 +296,10 @@ test fn a_kept_substitution_is_the_table_s() {
     }
     debug.assert(held > 6, "types that hold a param");
 }
+
+test fn the_copied_tables_hold_no_more_types_than_the_program_has_nodes() {
+    debug.assert(tc_par.runners(16, 200, 120_000, 5_000) == 16, "a small table: every worker");
+    debug.assert(tc_par.runners(16, 200, 120_000, 20_000) == 6, "as many copies as nodes allow");
+    debug.assert(tc_par.runners(16, 200, 120_000, 900_000) == 1, "one large table is copied once");
+    debug.assert(tc_par.runners(16, 3, 120_000, 0) == 3 && tc_par.runners(16, 0, 10, 5) == 0, "no more runners than chunks");
+}
