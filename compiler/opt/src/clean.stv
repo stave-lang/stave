@@ -870,8 +870,7 @@ impl Body {
         return (true, model.O_CONST, self.new_int(&*m, ix, v.hi, v.lo));
     }
 
-    // A new int constant (hi, lo) of the pool; returns its row.
-    fn new_int(&mut self, m: &model.Module, ix: &wides.Index, hi: u64, lo: u64) -> u32 {
+    pub fn new_int(&mut self, m: &model.Module, ix: &wides.Index, hi: u64, lo: u64) -> u32 {
         let w = self.w.intern(&m.wide, ix, hi, lo);
         let at = col.ids(self.ck.len());
         self.ck.push(model.C_INT);

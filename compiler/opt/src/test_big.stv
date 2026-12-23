@@ -1,0 +1,165 @@
+import ir.bytes;
+import std.mem;
+import std.vec;
+
+pub const LOADS: u32 = 5000;
+pub const PLACES: u32 = 600;
+const ROOTS: u32 = 6;
+const SLOTS: u32 = 3;
+const LEN: u32 = PLACES / ROOTS;
+const FILL: u32 = 15;
+const PER_LOOP: u32 = 50;
+const LOOPS_IN_LOOP: u32 = 5;
+
+struct Gen {
+    o: vec.Vec<u8>,
+    v: u32,
+    b: u32,
+    root: vec.Vec<u32>,
+}
+
+impl Gen {
+    fn put(&mut self, s: &str) {
+        bytes.push_str(&mut self.o, s);
+    }
+
+    fn num(&mut self, s: &str, n: u32) {
+        bytes.push_str(&mut self.o, s);
+        bytes.push_u32(&mut self.o, n);
+    }
+
+    fn def(&mut self, op: &str) -> u32 {
+        let v = self.v;
+        self.v = v + 1;
+        self.num("  %", v);
+        self.put(" = ");
+        self.put(op);
+        return v;
+    }
+
+    fn block(&mut self) -> u32 {
+        self.b = self.b + 1;
+        return self.b - 1;
+    }
+
+    fn label(&mut self, b: u32) {
+        self.num("b", b);
+        self.put("():\n");
+    }
+
+    fn head(&mut self, b: u32) -> u32 {
+        let v = self.v;
+        self.v = v + 1;
+        self.num("b", b);
+        self.num("(%", v);
+        self.put(": t0):\n");
+        return v;
+    }
+
+    fn enter(&mut self, b: u32) {
+        self.num("  br b", b);
+        self.put("(0)\n");
+    }
+
+    fn place(&mut self, k: u32) -> u32 {
+        let root = self.root.as_slice()[(k % ROOTS) as usize];
+        let a = self.def("addr.elem t5");
+        self.num(" %", root);
+        self.num(" ", k / ROOTS % LEN);
+        self.put("\n");
+        return a;
+    }
+
+    fn two(&mut self, op: &str, x: u32, y: u32) -> u32 {
+        let v = self.def(op);
+        self.num(" %", x);
+        self.num(" %", y);
+        self.put("\n");
+        return v;
+    }
+
+    fn step(&mut self, k: u32, i: u32) {
+        let a = self.place(k * 7);
+        let mut x = self.def("load t0");
+        self.num(" %", a);
+        self.put("\n");
+        let first = x;
+        for j in 0..FILL {
+            x = if j % 2 == 0 then self.two("add.wrap t0", x, i) else self.two("xor t0", x, first);
+        }
+        let c = self.two("lt t1", x, i);
+        let p = self.block();
+        let q = self.block();
+        self.num("  cbr %", c);
+        self.num(" b", p);
+        self.num("() b", q);
+        self.put("()\n");
+        self.label(p);
+        let to = self.place(k * 7 + 1);
+        self.num("  store () %", to);
+        self.num(" %", x);
+        self.num("\n  br b", q);
+        self.put("()\n");
+        self.label(q);
+    }
+
+    fn turn(&mut self, i: u32, head: u32) {
+        let n = self.def("add.wrap t0");
+        self.num(" %", i);
+        self.put(" 1\n");
+        let c = self.def("lt t1");
+        self.num(" %", n);
+        self.put(" 100\n");
+        let out = self.block();
+        self.num("  cbr %", c);
+        self.num(" b", head);
+        self.num("(%", n);
+        self.num(") b", out);
+        self.put("()\n");
+        self.label(out);
+    }
+}
+
+pub fn text(loads: u32) -> vec.Vec<u8> {
+    let mut g = Gen.{ o: vec.Vec::<u8>.new(), v: ROOTS - SLOTS, b: 1, root: vec.Vec::<u32>.new() };
+    g.put("stave.ir 4 \"x86_64-linux-v2\" release checked\ntype t0 int u 64\ntype t1 bool\ntype t2 int u size\n");
+    g.num("type t3 array t0 ", LEN);
+    g.put("\ntype t4 ref mut t3\ntype t5 ref mut t0\nfn @0 m.big(t4, t4, t4) -> t0 {\nb0(%0: t4, %1: t4, %2: t4):\n");
+    for r in 0..ROOTS {
+        if r < ROOTS - SLOTS {
+            g.root.push(r);
+        } else {
+            let s = g.def("slot t4\n");
+            g.root.push(s);
+        }
+    }
+    let mut k: u32 = 0;
+    while k < loads {
+        let outer = g.block();
+        g.enter(outer);
+        let i = g.head(outer);
+        for _ in 0..LOOPS_IN_LOOP {
+            if k >= loads { break; }
+            let inner = g.block();
+            g.enter(inner);
+            let j = g.head(inner);
+            for _ in 0..PER_LOOP {
+                if k >= loads { break; }
+                g.step(k, j);
+                k = k + 1;
+            }
+            g.turn(j, inner);
+        }
+        g.turn(i, outer);
+    }
+    let a = g.place(0);
+    let x = g.def("load t0");
+    g.num(" %", a);
+    g.num("\n  ret %", x);
+    g.put("\n}\n");
+    return mem.replace(&mut g.o, vec.Vec::<u8>.new());
+}
+
+pub fn big() -> vec.Vec<u8> {
+    return text(LOADS);
+}
