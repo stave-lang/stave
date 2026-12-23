@@ -984,18 +984,30 @@ impl Analysis {
         }
     }
 
-    // `last_at` of every value.
     fn last_reads(&mut self, m: &model.Module, bd: &blocks.Body, nr: usize) {
         resize_fill(&mut self.last_at, bd.nv, NONE);
+        let mut skips = vec.Vec::<u32>.new();
+        let mut leaves = vec.Vec::<u32>.new();
+        let has_rel = !self.uses.is_empty();
         for i in 0..nr {
             let blk = self.rpo.as_slice()[i] as usize;
             let bu = blk as% u32;
             let (il, ih) = bd.insts(m, blk);
             for k in il..ih {
+                let op = m.ins_op.as_slice()[k];
                 let ol = m.ins_opnd_lo.as_slice()[k] as usize;
                 let on = m.ins_opnd_n.as_slice()[k] as usize;
                 for oi in ol..ol + on {
                     self.note_read(m, oi, bu, k as% u32);
+                }
+                if has_rel && op == tk.IR_T_KW_SELECT && on >= 1 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
+                    let cv = m.opnd_id.as_slice()[ol];
+                    skips.clear();
+                    leaves.clear();
+                    let _ = collect_flag_rec(m, bd, self, blk, cv, k as% u32, 0u8, true, true, 0u16, true, &mut skips, &mut leaves);
+                    for li in 0..leaves.len() {
+                        self.note_read(m, leaves.as_slice()[li] as usize, bu, k as% u32);
+                    }
                 }
             }
             let top = m.blk_topnd.as_slice()[bd.blo + blk];
@@ -1008,13 +1020,36 @@ impl Analysis {
                     self.note_read(m, oi, bu, TERM_ROW);
                 }
             }
-            // A fused compare is emitted with the terminator, so its operands are read there.
             if blk < self.fused.len() && self.fused.as_slice()[blk] != NONE {
                 let j = self.fused.as_slice()[blk] as usize;
                 let ol = m.ins_opnd_lo.as_slice()[j] as usize;
                 let on = m.ins_opnd_n.as_slice()[j] as usize;
                 for oi in ol..ol + on {
                     self.note_read(m, oi, bu, TERM_ROW);
+                }
+            } else if has_rel {
+                let tkind = m.blk_tkind.as_slice()[bd.blo + blk];
+                if tkind == model.TM_CBR && top != NONE && m.opnd_kind.as_slice()[top as usize] == model.O_VALUE {
+                    let cv = m.opnd_id.as_slice()[top as usize];
+                    skips.clear();
+                    leaves.clear();
+                    let _ = collect_flag_rec(m, bd, self, blk, cv, ih as% u32, 0u8, true, true, 0u16, true, &mut skips, &mut leaves);
+                    for li in 0..leaves.len() {
+                        self.note_read(m, leaves.as_slice()[li] as usize, bu, TERM_ROW);
+                    }
+                } else if tkind == model.TM_BR && th - tl >= 1 {
+                    let tb = m.tgt_blk.as_slice()[tl] as usize;
+                    let on = m.tgt_opnd_n.as_slice()[tl] as usize;
+                    let ol = m.tgt_opnd_lo.as_slice()[tl] as usize;
+                    if on == 1 && is_trampoline(m, bd, tb) && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
+                        let cv = m.opnd_id.as_slice()[ol];
+                        skips.clear();
+                        leaves.clear();
+                        let _ = collect_flag_rec(m, bd, self, blk, cv, ih as% u32, 0u8, true, true, 0u16, true, &mut skips, &mut leaves);
+                        for li in 0..leaves.len() {
+                            self.note_read(m, leaves.as_slice()[li] as usize, bu, TERM_ROW);
+                        }
+                    }
                 }
             }
         }
@@ -1045,9 +1080,6 @@ impl Analysis {
         }
     }
 
-    // Whether v, which is no slot and not loaded in place, gets a home of its own (module
-    // comment). A call stores only the values read after it, so an argument that dies at the call
-    // needs none; an intrinsic or a float `rem` stores every cached value, its operands too.
     fn wants_home(&self, m: &model.Module, bd: &blocks.Body, release: bool, v: usize) -> bool {
         let k = self.kind.as_slice()[v];
         if !k.needs_home() || self.in_place.as_slice()[v] { return false; }
@@ -1060,6 +1092,10 @@ impl Analysis {
             _ => {}
         }
         if v < self.own.len() && self.own.as_slice()[v] != NO_REG { return false; }
+        if release && self.def_param_idx.as_slice()[v] != NONE {
+            let db = self.def_blk.as_slice()[v] as usize;
+            if self.is_dead_trampoline(m, bd.f, db) { return false; }
+        }
         if self.def_param_idx.as_slice()[v] != NONE || self.start.as_slice()[v] != self.end.as_slice()[v] { return true; }
         let d = self.def_inst.as_slice()[v];
         let u = self.last_at.as_slice()[v];
@@ -1070,6 +1106,74 @@ impl Analysis {
         if f < u { return true; }
         let op = m.ins_op.as_slice()[f as usize];
         return op != tk.IR_T_KW_CALL && op != tk.IR_T_CALL_DOT_IND;
+    }
+
+    pub fn single_pred(&self, blk: usize) -> bool {
+        if blk == 0 || blk + 1 >= self.pred_start.len() { return false; }
+        let ps = self.pred_start.as_slice();
+        return ps[blk + 1] - ps[blk] == 1;
+    }
+
+    pub fn is_dead_trampoline(&self, m: &model.Module, f: usize, blk: usize) -> bool {
+        let bd = blocks.body(m, f);
+        if !is_trampoline(m, &bd, blk) { return false; }
+        if blk + 1 >= self.pred_start.len() { return false; }
+        let ps = self.pred_start.as_slice()[blk] as usize;
+        let pe = self.pred_start.as_slice()[blk + 1] as usize;
+        for k in ps..pe {
+            let p = self.preds.as_slice()[k] as usize;
+            if p == blk { return false; }
+            let pb = bd.blo + p;
+            let ptk = m.blk_tkind.as_slice()[pb];
+            if ptk == model.TM_BR {
+                let (ptl, pth) = bd.targets(m, p);
+                if pth - ptl < 1 { return false; }
+                let on = m.tgt_opnd_n.as_slice()[ptl] as usize;
+                let ol = m.tgt_opnd_lo.as_slice()[ptl] as usize;
+                if on != 1 { return false; }
+                let okind = m.opnd_kind.as_slice()[ol];
+                if okind != model.O_CONST && okind != model.O_VALUE { return false; }
+            } else if ptk == model.TM_CBR {
+                let (ptl, pth) = bd.targets(m, p);
+                for ti in ptl..pth {
+                    if (m.tgt_blk.as_slice()[ti] as usize) == blk {
+                        let on = m.tgt_opnd_n.as_slice()[ti] as usize;
+                        let ol = m.tgt_opnd_lo.as_slice()[ti] as usize;
+                        if on != 1 || m.opnd_kind.as_slice()[ol] != model.O_CONST { return false; }
+                    }
+                }
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    fn clear_fused_leaf_uses(&mut self, m: &model.Module, skips: &[u32], leaves: &[u32], end_row: usize) {
+        if skips.len() == 0 || leaves.len() == 0 { return; }
+        let mut lo = skips[0] as usize;
+        for i in 1..skips.len() {
+            let s = skips[i] as usize;
+            if s < lo { lo = s; }
+        }
+        let base = self.opnd_base as usize;
+        for k in lo..end_row {
+            let kol = m.ins_opnd_lo.as_slice()[k] as usize;
+            let kon = m.ins_opnd_n.as_slice()[k] as usize;
+            for oi in kol..kol + kon {
+                if m.opnd_kind.as_slice()[oi] != model.O_VALUE { continue; }
+                let v = m.opnd_id.as_slice()[oi];
+                for li in 0..leaves.len() {
+                    let loi = leaves[li] as usize;
+                    if m.opnd_kind.as_slice()[loi] == model.O_VALUE && m.opnd_id.as_slice()[loi] == v {
+                        if oi >= base && (oi - base) < self.last_use.len() {
+                            self.last_use.as_mut_slice()[oi - base] = false;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     fn release_plan(&self, m: &model.Module, f: usize, bd: &blocks.Body) -> regalloc.Assignment {
@@ -1230,9 +1334,43 @@ impl Analysis {
         resize_fill(&mut self.fused, bd.nb, NONE);
         let vlo = m.fn_val_lo.as_slice()[bd.f] as usize;
         let base = self.opnd_base as usize;
+        let mut skips = vec.Vec::<u32>.new();
+        let mut leaves = vec.Vec::<u32>.new();
         for ri in 0..self.rpo.len() {
             let blk = self.rpo.as_slice()[ri] as usize;
-            if m.blk_tkind.as_slice()[bd.blo + blk] != model.TM_CBR { continue; }
+            let (il, ih) = bd.insts(m, blk);
+            for k in il..ih {
+                let op = m.ins_op.as_slice()[k];
+                let ol = m.ins_opnd_lo.as_slice()[k] as usize;
+                let on = m.ins_opnd_n.as_slice()[k] as usize;
+                if op == tk.IR_T_KW_SELECT && on >= 1 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
+                    let cv = m.opnd_id.as_slice()[ol];
+                    skips.clear();
+                    leaves.clear();
+                    if collect_flag_rec(m, bd, self, blk, cv, k as% u32, 0u8, true, true, 0u16, true, &mut skips, &mut leaves) {
+                        self.clear_fused_leaf_uses(m, skips.as_slice(), leaves.as_slice(), k);
+                    }
+                }
+            }
+            let tkind = m.blk_tkind.as_slice()[bd.blo + blk];
+            if tkind == model.TM_BR {
+                let (tl, th) = bd.targets(m, blk);
+                if th - tl >= 1 {
+                    let tb = m.tgt_blk.as_slice()[tl] as usize;
+                    let on = m.tgt_opnd_n.as_slice()[tl] as usize;
+                    let ol = m.tgt_opnd_lo.as_slice()[tl] as usize;
+                    if on == 1 && is_trampoline(m, bd, tb) && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
+                        let cv = m.opnd_id.as_slice()[ol];
+                        skips.clear();
+                        leaves.clear();
+                        if collect_flag_rec(m, bd, self, blk, cv, ih as% u32, 0u8, true, true, 0u16, true, &mut skips, &mut leaves) {
+                            self.clear_fused_leaf_uses(m, skips.as_slice(), leaves.as_slice(), ih);
+                        }
+                    }
+                }
+                continue;
+            }
+            if tkind != model.TM_CBR { continue; }
             let top = m.blk_topnd.as_slice()[bd.blo + blk];
             if top == NONE || m.opnd_kind.as_slice()[top as usize] != model.O_VALUE { continue; }
             let c = m.opnd_id.as_slice()[top as usize] as usize;
@@ -1242,29 +1380,35 @@ impl Analysis {
                 continue;
             }
             let ji = j as usize;
-            if !vtypes.is_compare(m.ins_op.as_slice()[ji]) || m.ins_opnd_n.as_slice()[ji] != 2 { continue; }
-            if self.clobber_follows(j) { continue; }
-            let ol = m.ins_opnd_lo.as_slice()[ji] as usize;
-            let (ok0, c0) = self.fusible_scalar(m, bd, tys, vlo, ol);
-            let (ok1, c1) = self.fusible_scalar(m, bd, tys, vlo, ol + 1);
-            if !ok0 || !ok1 || (c0 && c1) { continue; }
-            self.fused.as_mut_slice()[blk] = j;
-            let r0 = if !c0 then m.opnd_id.as_slice()[ol] else NONE;
-            let r1 = if !c1 then m.opnd_id.as_slice()[ol + 1] else NONE;
-            let (il, ih) = bd.insts(m, blk);
-            for k in il..ih {
-                let kol = m.ins_opnd_lo.as_slice()[k] as usize;
-                let kon = m.ins_opnd_n.as_slice()[k] as usize;
-                for oi in kol..kol + kon {
-                    if m.opnd_kind.as_slice()[oi] == model.O_VALUE {
-                        let v = m.opnd_id.as_slice()[oi];
-                        if (r0 != NONE && v == r0) || (r1 != NONE && v == r1) {
-                            if oi >= base && (oi - base) < self.last_use.len() {
-                                self.last_use.as_mut_slice()[oi - base] = false;
+            if vtypes.is_compare(m.ins_op.as_slice()[ji]) && m.ins_opnd_n.as_slice()[ji] == 2 && !self.clobber_follows(j) {
+                let ol = m.ins_opnd_lo.as_slice()[ji] as usize;
+                let (ok0, c0) = self.fusible_scalar(m, bd, tys, vlo, ol);
+                let (ok1, c1) = self.fusible_scalar(m, bd, tys, vlo, ol + 1);
+                if ok0 && ok1 && !(c0 && c1) {
+                    self.fused.as_mut_slice()[blk] = j;
+                    let r0 = if !c0 then m.opnd_id.as_slice()[ol] else NONE;
+                    let r1 = if !c1 then m.opnd_id.as_slice()[ol + 1] else NONE;
+                    for k in il..ih {
+                        let kol = m.ins_opnd_lo.as_slice()[k] as usize;
+                        let kon = m.ins_opnd_n.as_slice()[k] as usize;
+                        for oi in kol..kol + kon {
+                            if m.opnd_kind.as_slice()[oi] == model.O_VALUE {
+                                let v = m.opnd_id.as_slice()[oi];
+                                if (r0 != NONE && v == r0) || (r1 != NONE && v == r1) {
+                                    if oi >= base && (oi - base) < self.last_use.len() {
+                                        self.last_use.as_mut_slice()[oi - base] = false;
+                                    }
+                                }
                             }
                         }
                     }
+                    continue;
                 }
+            }
+            skips.clear();
+            leaves.clear();
+            if collect_flag_rec(m, bd, self, blk, c as% u32, ih as% u32, 0u8, true, true, 0u16, true, &mut skips, &mut leaves) {
+                self.clear_fused_leaf_uses(m, skips.as_slice(), leaves.as_slice(), ih);
             }
         }
     }
@@ -1522,6 +1666,317 @@ impl Analysis {
         self.frame = fsz as% u32;
         return Result.Ok(());
     }
+}
+
+pub const FUSE_WINDOW: u32 = 32;
+pub const FLAG_MAX_DEPTH: u8 = 3;
+
+pub fn is_bool_ty(m: &model.Module, t: u32) -> bool {
+    return t != NONE && (t as usize) < m.types.len() && m.types.tag_of(t) == types.TK_BOOL;
+}
+
+pub fn is_bool_val(m: &model.Module, vlo: usize, oi: usize) -> bool {
+    if m.opnd_kind.as_slice()[oi] != model.O_VALUE { return false; }
+    let v = m.opnd_id.as_slice()[oi] as usize;
+    return is_bool_ty(m, m.val_ty.as_slice()[vlo + v]);
+}
+
+pub fn is_half_opnd(m: &model.Module, an: &Analysis, clo: usize, oi: usize) -> bool {
+    let okind = m.opnd_kind.as_slice()[oi];
+    if okind == model.O_VALUE {
+        let v = m.opnd_id.as_slice()[oi] as usize;
+        if v >= an.kind.len() { return false; }
+        return match an.kind.as_slice()[v] {
+            Vk.Fpr(s) => s.is_half(),
+            _ => false,
+        };
+    }
+    if okind == model.O_CONST {
+        let ck = m.const_kind.as_slice()[clo + (m.opnd_id.as_slice()[oi] as usize)];
+        return ck == model.C_F16 || ck == model.C_BF16;
+    }
+    return false;
+}
+
+fn fusible_kind_opnd(m: &model.Module, bd: &blocks.Body, an: &Analysis, oi: usize) -> (bool, bool) {
+    let okind = m.opnd_kind.as_slice()[oi];
+    if okind == model.O_CONST { return (true, true); }
+    if okind != model.O_VALUE { return (false, false); }
+    let v = m.opnd_id.as_slice()[oi] as usize;
+    if v >= bd.nv || v >= an.kind.len() { return (false, false); }
+    let is_sc = match an.kind.as_slice()[v] {
+        Vk.Gpr(_) | Vk.Fpr(_) => true,
+        _ => false,
+    };
+    return (is_sc, false);
+}
+
+pub fn fusible_cmp_at(m: &model.Module, bd: &blocks.Body, an: &Analysis, j: usize, allow_half: bool) -> bool {
+    if j < bd.ilo || j >= bd.ilo + bd.ni { return false; }
+    if !vtypes.is_compare(m.ins_op.as_slice()[j]) || m.ins_opnd_n.as_slice()[j] != 2 { return false; }
+    let ol = m.ins_opnd_lo.as_slice()[j] as usize;
+    let (ok0, c0) = fusible_kind_opnd(m, bd, an, ol);
+    let (ok1, c1) = fusible_kind_opnd(m, bd, an, ol + 1);
+    if !ok0 || !ok1 || (c0 && c1) { return false; }
+    if !allow_half {
+        let clo = m.fn_const_lo.as_slice()[bd.f] as usize;
+        if is_half_opnd(m, an, clo, ol) || is_half_opnd(m, an, clo, ol + 1) { return false; }
+    }
+    return true;
+}
+
+pub fn is_trampoline(m: &model.Module, bd: &blocks.Body, blk: usize) -> bool {
+    if blk == 0 || blk >= bd.nb { return false; }
+    let (il, ih) = bd.insts(m, blk);
+    if il != ih { return false; }
+    let (p0, pn) = bd.params(m, blk);
+    if pn != 1 { return false; }
+    let b = bd.blo + blk;
+    if m.blk_tkind.as_slice()[b] != model.TM_CBR { return false; }
+    let top = m.blk_topnd.as_slice()[b];
+    if top == NONE || m.opnd_kind.as_slice()[top as usize] != model.O_VALUE { return false; }
+    if m.opnd_id.as_slice()[top as usize] != p0 { return false; }
+    let vlo = m.fn_val_lo.as_slice()[bd.f] as usize;
+    if !is_bool_ty(m, m.val_ty.as_slice()[vlo + (p0 as usize)]) { return false; }
+    let (tl, th) = bd.targets(m, blk);
+    if th - tl < 2 { return false; }
+    let t_blk = m.tgt_blk.as_slice()[tl] as usize;
+    let e_blk = m.tgt_blk.as_slice()[tl + 1] as usize;
+    if t_blk == blk || e_blk == blk { return false; }
+    for ti in tl..tl + 2 {
+        let ol = m.tgt_opnd_lo.as_slice()[ti] as usize;
+        let on = m.tgt_opnd_n.as_slice()[ti] as usize;
+        for oi in ol..ol + on {
+            if m.opnd_kind.as_slice()[oi] == model.O_VALUE && m.opnd_id.as_slice()[oi] == p0 {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+pub fn can_fuse_def(m: &model.Module, bd: &blocks.Body, an: &Analysis, blk: usize, v: u32, consumer_row: u32, use_window: bool) -> u32 {
+    let vi = v as usize;
+    if vi >= bd.nv || vi >= an.uses.len() || an.uses.as_slice()[vi] != 1 { return NONE; }
+    let j = an.def_inst.as_slice()[vi];
+    if j == NONE || an.def_blk.as_slice()[vi] != (blk as% u32) || an.def_param_idx.as_slice()[vi] != NONE {
+        return NONE;
+    }
+    if j >= consumer_row { return NONE; }
+    if use_window && consumer_row - j > FUSE_WINDOW { return NONE; }
+    if (j as usize) < bd.ilo { return NONE; }
+    let di = (j as usize) - bd.ilo;
+    if di >= an.flush_after.len() { return NONE; }
+    let fl = an.flush_after.as_slice()[di];
+    if fl != NONE && fl <= consumer_row { return NONE; }
+    return j;
+}
+
+pub fn flag_kind(
+    m: &model.Module,
+    bd: &blocks.Body,
+    an: &Analysis,
+    blk: usize,
+    v: u32,
+    consumer_row: u32,
+    depth: u8,
+    allow_half: bool,
+    allow_compound: bool,
+    parent_op: u16,
+    use_window: bool,
+) -> u32 {
+    let j = can_fuse_def(m, bd, an, blk, v, consumer_row, use_window);
+    if j == NONE { return NONE; }
+    let ji = j as usize;
+    let op = m.ins_op.as_slice()[ji];
+    if vtypes.is_compare(op) {
+        return if fusible_cmp_at(m, bd, an, ji, allow_half) then j else NONE;
+    }
+    if depth >= FLAG_MAX_DEPTH || !is_bool_ty(m, m.ins_ty.as_slice()[ji]) { return NONE; }
+    let vlo = m.fn_val_lo.as_slice()[bd.f] as usize;
+    let ol = m.ins_opnd_lo.as_slice()[ji] as usize;
+    if op == tk.IR_T_KW_NOT && m.ins_opnd_n.as_slice()[ji] == 1 {
+        return if is_bool_val(m, vlo, ol) then j else NONE;
+    }
+    if (op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR) && m.ins_opnd_n.as_slice()[ji] == 2 {
+        if !allow_compound || (parent_op != 0 && parent_op != op) { return NONE; }
+        return if is_bool_val(m, vlo, ol) && is_bool_val(m, vlo, ol + 1) then j else NONE;
+    }
+    return NONE;
+}
+
+struct FlagFrame {
+    v: u32,
+    depth: u8,
+    allow_half: bool,
+    allow_compound: bool,
+    parent_op: u16,
+    fallback_oi: u32,
+}
+
+impl Copy for FlagFrame {}
+
+pub fn collect_flag_rec(
+    m: &model.Module,
+    bd: &blocks.Body,
+    an: &Analysis,
+    blk: usize,
+    v: u32,
+    consumer_row: u32,
+    depth: u8,
+    allow_half: bool,
+    allow_compound: bool,
+    parent_op: u16,
+    use_window: bool,
+    skips: &mut vec.Vec<u32>,
+    leaves: &mut vec.Vec<u32>,
+) -> bool {
+    let mut stk = vec.Vec::<FlagFrame>.new();
+    stk.push(FlagFrame.{
+        v: v,
+        depth: depth,
+        allow_half: allow_half,
+        allow_compound: allow_compound,
+        parent_op: parent_op,
+        fallback_oi: NONE,
+    });
+    let mut found = false;
+    while !stk.is_empty() {
+        let mut fr = FlagFrame.{ v: 0, depth: 0, allow_half: false, allow_compound: false, parent_op: 0u16, fallback_oi: NONE };
+        match stk.pop() {
+            Option.Some(x) => { fr = x; }
+            Option.None => { break; }
+        }
+        let j = flag_kind(m, bd, an, blk, fr.v, consumer_row, fr.depth, fr.allow_half, fr.allow_compound, fr.parent_op, use_window);
+        if j == NONE {
+            if fr.fallback_oi != NONE {
+                leaves.push(fr.fallback_oi);
+            } else {
+                return false;
+            }
+            continue;
+        }
+        found = true;
+        let ji = j as usize;
+        let op = m.ins_op.as_slice()[ji];
+        let ol = m.ins_opnd_lo.as_slice()[ji] as usize;
+        skips.push(j);
+        if vtypes.is_compare(op) {
+            leaves.push(ol as% u32);
+            leaves.push((ol + 1) as% u32);
+        } else if op == tk.IR_T_KW_NOT {
+            let next_compound = if fr.parent_op == 0 then fr.allow_compound else false;
+            stk.push(FlagFrame.{
+                v: m.opnd_id.as_slice()[ol],
+                depth: fr.depth + 1,
+                allow_half: fr.allow_half,
+                allow_compound: next_compound,
+                parent_op: fr.parent_op,
+                fallback_oi: ol as% u32,
+            });
+        } else {
+            stk.push(FlagFrame.{
+                v: m.opnd_id.as_slice()[ol + 1],
+                depth: fr.depth + 1,
+                allow_half: false,
+                allow_compound: true,
+                parent_op: op,
+                fallback_oi: (ol + 1) as% u32,
+            });
+            stk.push(FlagFrame.{
+                v: m.opnd_id.as_slice()[ol],
+                depth: fr.depth + 1,
+                allow_half: false,
+                allow_compound: true,
+                parent_op: 0u16,
+                fallback_oi: ol as% u32,
+            });
+        }
+    }
+    return found;
+}
+
+fn contains_u32(xs: &[u32], val: u32) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == val { return true; }
+    }
+    return false;
+}
+
+pub fn is_fused_skip(m: &model.Module, an: &Analysis, f: usize, blk: usize, ku: u32) -> bool {
+    if an.uses.is_empty() { return false; }
+    let kui = ku as usize;
+    let op = m.ins_op.as_slice()[kui];
+    let is_cand = vtypes.is_compare(op) || ((op == tk.IR_T_KW_NOT || op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR) && is_bool_ty(m, m.ins_ty.as_slice()[kui]));
+    if !is_cand { return false; }
+    let r = m.ins_res.as_slice()[kui];
+    if r == NONE || (r as usize) >= an.uses.len() || an.uses.as_slice()[r as usize] != 1 { return false; }
+    if blk < an.fused.len() && an.fused.as_slice()[blk] == ku { return true; }
+    let bd = blocks.body(m, f);
+    let (_, ih) = bd.insts(m, blk);
+    if kui >= ih { return false; }
+    let lim = if ih - (kui + 1) > FUSE_WINDOW as usize then kui + 1 + (FUSE_WINDOW as usize) else ih;
+    let mut cur_v = r;
+    let mut skips = vec.Vec::<u32>.new();
+    let mut leaves = vec.Vec::<u32>.new();
+    for row in (kui + 1)..lim {
+        let rop = m.ins_op.as_slice()[row];
+        let ol = m.ins_opnd_lo.as_slice()[row] as usize;
+        let on = m.ins_opnd_n.as_slice()[row] as usize;
+        let mut matched = false;
+        for oi in ol..ol + on {
+            if m.opnd_kind.as_slice()[oi] == model.O_VALUE && m.opnd_id.as_slice()[oi] == cur_v {
+                if rop == tk.IR_T_KW_SELECT && oi == ol {
+                    skips.clear();
+                    leaves.clear();
+                    if collect_flag_rec(m, &bd, an, blk, cur_v, row as% u32, 0u8, true, true, 0u16, true, &mut skips, &mut leaves) {
+                        return contains_u32(skips.as_slice(), ku);
+                    }
+                    return false;
+                }
+                if (rop == tk.IR_T_KW_NOT || rop == tk.IR_T_KW_AND || rop == tk.IR_T_KW_OR) && is_bool_ty(m, m.ins_ty.as_slice()[row]) {
+                    let next_v = m.ins_res.as_slice()[row];
+                    if next_v == NONE || (next_v as usize) >= an.uses.len() || an.uses.as_slice()[next_v as usize] != 1 {
+                        return false;
+                    }
+                    cur_v = next_v;
+                    matched = true;
+                    break;
+                }
+                return false;
+            }
+        }
+        let _ = matched;
+    }
+    if ih - kui <= FUSE_WINDOW as usize {
+        let b = bd.blo + blk;
+        let tkind = m.blk_tkind.as_slice()[b];
+        if tkind == model.TM_CBR {
+            let top = m.blk_topnd.as_slice()[b];
+            if top != NONE && m.opnd_kind.as_slice()[top as usize] == model.O_VALUE && m.opnd_id.as_slice()[top as usize] == cur_v {
+                skips.clear();
+                leaves.clear();
+                if collect_flag_rec(m, &bd, an, blk, cur_v, ih as% u32, 0u8, true, true, 0u16, true, &mut skips, &mut leaves) {
+                    return contains_u32(skips.as_slice(), ku);
+                }
+            }
+        } else if tkind == model.TM_BR {
+            let (tl, th) = bd.targets(m, blk);
+            if th - tl >= 1 {
+                let tb = m.tgt_blk.as_slice()[tl] as usize;
+                let on = m.tgt_opnd_n.as_slice()[tl] as usize;
+                let ol = m.tgt_opnd_lo.as_slice()[tl] as usize;
+                if on == 1 && is_trampoline(m, &bd, tb) && m.opnd_kind.as_slice()[ol] == model.O_VALUE && m.opnd_id.as_slice()[ol] == cur_v {
+                    skips.clear();
+                    leaves.clear();
+                    if collect_flag_rec(m, &bd, an, blk, cur_v, ih as% u32, 0u8, true, true, 0u16, true, &mut skips, &mut leaves) {
+                        return contains_u32(skips.as_slice(), ku);
+                    }
+                }
+            }
+        }
+    }
+    return false;
 }
 
 fn spilled_ints(class: &[u8], reg: &[u8]) -> usize {

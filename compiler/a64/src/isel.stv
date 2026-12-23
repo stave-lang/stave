@@ -7,6 +7,7 @@ import cast;
 import cg;
 import enc;
 import inst;
+import be.blocks;
 import be.divmagic;
 import be.layout;
 import be.opfam;
@@ -391,8 +392,7 @@ fn div_const(g: &mut cg.Cg, rem: bool, s: abi.Sc, ra: asm.Reg, d: i64, v: u32, s
     return cg.ck(g.a.msub(cg.X, rd, q, t, ra));
 }
 
-// ok = 1 when `r` holds a value of s (`cast.range_check`'s test), else 0.
-fn range_ok(g: &mut cg.Cg, r: asm.Reg, s: abi.Sc, ok: asm.Reg) -> Result<(), cg.Fault> {
+fn range_ok_flags(g: &mut cg.Cg, r: asm.Reg, s: abi.Sc) -> Result<asm.Cond, cg.Fault> {
     let bits = s.bits();
     let ext = if bits == 8 then inst.Ext.B else if bits == 16 then inst.Ext.H else inst.Ext.W;
     if s.signed() {
@@ -403,11 +403,14 @@ fn range_ok(g: &mut cg.Cg, r: asm.Reg, s: abi.Sc, ok: asm.Reg) -> Result<(), cg.
         let mask = (1u64 << (bits as u64)) - 1;
         cg.ck(g.a.tst_imm(cg.X, r, ~mask))?;
     }
-    return cg.ck(g.a.cset(cg.W, ok, asm.Cond.Eq));
+    return Result.Ok(asm.Cond.Eq);
 }
 
-// `checked_add checked_sub checked_mul` of a and bo into the `Option` value v of type t: the
-// operation and overflow test of the trapping op (`ibin`), its flag set into the tag.
+fn range_ok(g: &mut cg.Cg, r: asm.Reg, s: abi.Sc, ok: asm.Reg) -> Result<(), cg.Fault> {
+    let c = range_ok_flags(g, r, s)?;
+    return cg.ck(g.a.cset(cg.W, ok, c));
+}
+
 fn checked(g: &mut cg.Cg, op: u16, t: u32, a: cg.Opnd, bo: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
     let mut some: u32 = 0;
     let mut pty: u32 = cg.NONE;
@@ -424,20 +427,20 @@ fn checked(g: &mut cg.Cg, op: u16, t: u32, a: cg.Opnd, bo: cg.Opnd, v: u32) -> R
     let ra = g.use_g(a)?;
     let rb = g.use_g(bo)?;
     let rd = g.tmp_g()?;
-    let ok = g.tmp_g()?;
+    let mut ok_cond = asm.Cond.Eq;
     if op == tk.IR_T_KW_CHECKED_MUL {
         if bits == 64 && signed {
             cg.ck(g.a.mul(cg.X, rd, ra, rb))?;
             let h = g.tmp_g()?;
             cg.ck(g.a.smulh(h, ra, rb))?;
             cg.ck(g.a.addsub_reg(inst.AddSub.Subs, cg.X, cg.ZR, h, rd, inst.Shift.Asr, 63))?;
-            cg.ck(g.a.cset(cg.W, ok, asm.Cond.Eq))?;
+            ok_cond = asm.Cond.Eq;
         } else if bits == 64 {
             let h = g.tmp_g()?;
             cg.ck(g.a.umulh(h, ra, rb))?;
             cg.ck(g.a.mul(cg.X, rd, ra, rb))?;
             cg.ck(g.a.cmp_imm(cg.X, h, 0))?;
-            cg.ck(g.a.cset(cg.W, ok, asm.Cond.Eq))?;
+            ok_cond = asm.Cond.Eq;
         } else {
             if bits == 32 && signed {
                 cg.ck(g.a.smull(rd, ra, rb))?;
@@ -446,21 +449,20 @@ fn checked(g: &mut cg.Cg, op: u16, t: u32, a: cg.Opnd, bo: cg.Opnd, v: u32) -> R
             } else {
                 cg.ck(g.a.mul(cg.X, rd, ra, rb))?;
             }
-            range_ok(g, rd, s, ok)?;
+            ok_cond = range_ok_flags(g, rd, s)?;
         }
     } else {
         let is_add = op == tk.IR_T_KW_CHECKED_ADD;
         if bits >= 32 {
             let w = if bits == 32 then cg.W else cg.X;
             cg.ck(g.a.addsub_reg(if is_add then inst.AddSub.Adds else inst.AddSub.Subs, w, rd, ra, rb, inst.Shift.Lsl, 0))?;
-            let cond = if signed then asm.Cond.Vc else if is_add then asm.Cond.Lo else asm.Cond.Hs;
-            cg.ck(g.a.cset(cg.W, ok, cond))?;
+            ok_cond = if signed then asm.Cond.Vc else if is_add then asm.Cond.Lo else asm.Cond.Hs;
         } else {
             cg.ck(g.a.addsub_reg(if is_add then inst.AddSub.Add else inst.AddSub.Sub, cg.X, rd, ra, rb, inst.Shift.Lsl, 0))?;
-            range_ok(g, rd, s, ok)?;
+            ok_cond = range_ok_flags(g, rd, s)?;
         }
     }
-    return cast.option_write(g, v, t, some, ok, cast.Payload.G(rd), s);
+    return cast.option_write_flags(g, v, t, some, ok_cond, cast.Payload.G(rd), s);
 }
 
 fn sat(g: &mut cg.Cg, op: u16, s: abi.Sc, a: cg.Opnd, bo: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
@@ -504,6 +506,10 @@ fn sat(g: &mut cg.Cg, op: u16, s: abi.Sc, a: cg.Opnd, bo: cg.Opnd, v: u32) -> Re
         cg.ck(g.a.cmp_imm(cg.X, hi, 0))?;
         return cg.ck(g.a.csinv(cg.X, rd, rd, cg.ZR, asm.Cond.Eq));
     }
+    if op == tk.IR_T_SUB_DOT_SAT && !s.signed() {
+        cg.ck(g.a.addsub_reg(inst.AddSub.Subs, cg.X, rd, ra, rb, inst.Shift.Lsl, 0))?;
+        return cg.ck(g.a.csel(cg.X, rd, cg.ZR, rd, asm.Cond.Lo));
+    }
     if op == tk.IR_T_ADD_DOT_SAT {
         cg.ck(g.a.add(cg.X, rd, ra, rb))?;
     } else if op == tk.IR_T_SUB_DOT_SAT {
@@ -514,10 +520,6 @@ fn sat(g: &mut cg.Cg, op: u16, s: abi.Sc, a: cg.Opnd, bo: cg.Opnd, v: u32) -> Re
     let (_, tmax) = s.range();
     if s.signed() {
         return cast.clamp(g, rd, arith.I128_MIN, arith.I128_MAX, true, s);
-    }
-    if op == tk.IR_T_SUB_DOT_SAT {
-        cg.ck(g.a.cmp_imm(cg.X, rd, 0))?;
-        return cg.ck(g.a.csel(cg.X, rd, cg.ZR, rd, asm.Cond.Lt));
     }
     let t = g.tmp_g()?;
     cg.ck(g.a.mov_imm(cg.X, t, tmax.lo))?;
@@ -850,7 +852,40 @@ fn float_math(g: &mut cg.Cg, op: u16, s: abi.Sc, args: cg.Args, v: u32) -> Resul
     return Result.Ok(());
 }
 
-// Emits compare instruction `i` (on int or float scalars) as flags only; returns the condition under which compare is true.
+fn is_fzero(g: &cg.Cg, o: cg.Opnd, s: abi.Sc) -> bool {
+    return match s {
+        abi.Sc.F32 => match g.float_bits(o) {
+            Option.Some(b) => (b & 0x7fff_ffffu64) == 0,
+            Option.None => false,
+        },
+        abi.Sc.F64 => match g.float_bits(o) {
+            Option.Some(b) => (b & 0x7fff_ffff_ffff_ffffu64) == 0,
+            Option.None => false,
+        },
+        _ => false,
+    };
+}
+
+pub fn nzcv_for(c: asm.Cond, want_true: bool) -> u32 {
+    return match c {
+        asm.Cond.Eq => if want_true then 4u32 else 0u32,
+        asm.Cond.Ne => if want_true then 0u32 else 4u32,
+        asm.Cond.Hs => if want_true then 2u32 else 0u32,
+        asm.Cond.Lo => if want_true then 0u32 else 2u32,
+        asm.Cond.Mi => if want_true then 8u32 else 0u32,
+        asm.Cond.Pl => if want_true then 0u32 else 8u32,
+        asm.Cond.Vs => if want_true then 1u32 else 0u32,
+        asm.Cond.Vc => if want_true then 0u32 else 1u32,
+        asm.Cond.Hi => if want_true then 2u32 else 0u32,
+        asm.Cond.Ls => if want_true then 0u32 else 2u32,
+        asm.Cond.Ge => if want_true then 0u32 else 1u32,
+        asm.Cond.Lt => if want_true then 1u32 else 0u32,
+        asm.Cond.Gt => if want_true then 0u32 else 1u32,
+        asm.Cond.Le => if want_true then 4u32 else 0u32,
+        _ => 0u32,
+    };
+}
+
 pub fn compare_flags(g: &mut cg.Cg, i: u32) -> Result<asm.Cond, cg.Fault> {
     let args = g.args(i);
     if args.n != 2 { return Result.Err(cg.bad("compare operands")); }
@@ -867,7 +902,17 @@ pub fn compare_flags(g: &mut cg.Cg, i: u32) -> Result<asm.Cond, cg.Fault> {
         _ => { return Result.Err(cg.bad("fused compare of a non-scalar")); }
     }
     if s.float_fmt().is_some() {
+        if is_fzero(g, a, s) && !is_fzero(g, bo, s) {
+            let tmp = a;
+            a = bo;
+            bo = tmp;
+            op = opfam.mirror_cmp(op);
+        }
         let (fa, fp) = cast.float_in(g, a, s)?;
+        if is_fzero(g, bo, s) {
+            g.a.fcmp_zero(fp, fa);
+            return Result.Ok(fcond(op));
+        }
         let (fb, _) = cast.float_in(g, bo, s)?;
         g.a.fcmp(fp, fa, fb);
         return Result.Ok(fcond(op));
@@ -889,6 +934,216 @@ pub fn compare_flags(g: &mut cg.Cg, i: u32) -> Result<asm.Cond, cg.Fault> {
         cg.ck(g.a.cmp(cg.X, ra, rb))?;
     }
     return Result.Ok(icond(op, s.signed()));
+}
+
+pub fn emit_bool_ccmp_leaf(g: &mut cg.Cg, o: cg.Opnd, flip: bool, is_or: bool, guard: asm.Cond) -> Result<asm.Cond, cg.Fault> {
+    let r = g.use_g(o)?;
+    let out_c = if flip then asm.Cond.Eq else asm.Cond.Ne;
+    let nzcv = nzcv_for(out_c, is_or);
+    cg.ck(g.a.ccmp_imm(cg.W, r, 0u32, nzcv, guard))?;
+    return Result.Ok(out_c);
+}
+
+pub fn emit_cmp_ccmp_leaf(g: &mut cg.Cg, i: u32, flip: bool, is_or: bool, guard: asm.Cond) -> Result<asm.Cond, cg.Fault> {
+    let args = g.args(i);
+    if args.n != 2 { return Result.Err(cg.bad("compare operands")); }
+    let mut op = g.op(i);
+    let mut a = g.arg(args, 0)?;
+    let mut bo = g.arg(args, 1)?;
+    let ot = match g.otype(a) {
+        Option.Some(t) => Option.Some(t),
+        Option.None => g.otype(bo),
+    };
+    let mut s = abi.Sc.Ptr;
+    match ot {
+        Option.Some(abi.Ty.Sc(sc)) => { s = sc; }
+        _ => { return Result.Err(cg.bad("fused compare of a non-scalar")); }
+    }
+    if s.float_fmt().is_some() {
+        if s.is_half() { return Result.Err(cg.bad("half float in ccmp")); }
+        let c = fcond(op);
+        let out_c = if flip then c.negate() else c;
+        let nzcv = nzcv_for(out_c, is_or);
+        let (fa, fp) = cast.float_in(g, a, s)?;
+        let (fb, _) = cast.float_in(g, bo, s)?;
+        cg.ck(g.a.fccmp(fp, fa, fb, nzcv, guard))?;
+        return Result.Ok(out_c);
+    }
+    if g.int_const(a).is_some() && g.int_const(bo).is_none() {
+        let tmp = a;
+        a = bo;
+        bo = tmp;
+        op = opfam.mirror_cmp(op);
+    }
+    let c = icond(op, s.signed());
+    let out_c = if flip then c.negate() else c;
+    let nzcv = nzcv_for(out_c, is_or);
+    let ra = g.use_g(a)?;
+    match g.int_const(bo) {
+        Option.Some(iv) => {
+            if iv.hi == 0 && iv.lo <= 31 {
+                cg.ck(g.a.ccmp_imm(cg.X, ra, iv.lo as% u32, nzcv, guard))?;
+                return Result.Ok(out_c);
+            }
+            if iv.hi == ~0u64 {
+                let mag = 0u64 -% iv.lo;
+                if mag >= 1 && mag <= 31 {
+                    cg.ck(g.a.ccmn_imm(cg.X, ra, mag as% u32, nzcv, guard))?;
+                    return Result.Ok(out_c);
+                }
+            }
+        }
+        Option.None => {}
+    }
+    let rb = g.use_g(bo)?;
+    cg.ck(g.a.ccmp(cg.X, ra, rb, nzcv, guard))?;
+    return Result.Ok(out_c);
+}
+
+fn emit_bool_leaf(g: &mut cg.Cg, o: cg.Opnd, flip: bool) -> Result<asm.Cond, cg.Fault> {
+    let r = g.use_g(o)?;
+    cg.ck(g.a.cmp_imm(cg.W, r, 0))?;
+    return Result.Ok(if flip then asm.Cond.Eq else asm.Cond.Ne);
+}
+
+struct PendingCcmp {
+    o: cg.Opnd,
+    depth: u8,
+    parent_op: u16,
+    is_or: bool,
+}
+
+impl Copy for PendingCcmp {}
+
+enum FlagStep {
+    Rhs(PendingCcmp),
+    Flip,
+}
+
+impl Copy for FlagStep {}
+
+fn emit_ccmp_sub(
+    g: &mut cg.Cg,
+    bd: &blocks.Body,
+    blk: usize,
+    root: PendingCcmp,
+    consumer_row: u32,
+    use_window: bool,
+    cur_cond_in: asm.Cond,
+    mark: [u32; 4],
+) -> Result<asm.Cond, cg.Fault> {
+    let empty = PendingCcmp.{ o: cg.Opnd.{ kind: 0, id: 0 }, depth: 0, parent_op: 0u16, is_or: false };
+    let mut sub_stk: [PendingCcmp; 16] = [empty; 16];
+    let mut nsub: usize = 1;
+    sub_stk[0] = root;
+    let mut cur_cond = cur_cond_in;
+    while nsub > 0 {
+        nsub = nsub - 1;
+        let sub = sub_stk[nsub];
+        let j = if sub.o.kind == model.O_VALUE then analysis.flag_kind(g.m, bd, &g.an, blk, sub.o.id, consumer_row, sub.depth, false, true, sub.parent_op, use_window) else cg.NONE;
+        if j == cg.NONE {
+            g.tmp_reset(mark);
+            let guard = if sub.is_or then cur_cond.negate() else cur_cond;
+            cur_cond = emit_bool_ccmp_leaf(g, sub.o, false, sub.is_or, guard)?;
+            continue;
+        }
+        let op = g.m.ins_op.as_slice()[j as usize];
+        if vtypes.is_compare(op) {
+            g.tmp_reset(mark);
+            let guard = if sub.is_or then cur_cond.negate() else cur_cond;
+            cur_cond = emit_cmp_ccmp_leaf(g, j, false, sub.is_or, guard)?;
+            continue;
+        }
+        let args = g.args(j);
+        if op == tk.IR_T_KW_NOT {
+            let a0 = g.arg(args, 0)?;
+            let sub_j = analysis.flag_kind(g.m, bd, &g.an, blk, a0.id, consumer_row, sub.depth + 1, false, false, sub.parent_op, use_window);
+            g.tmp_reset(mark);
+            let guard = if sub.is_or then cur_cond.negate() else cur_cond;
+            if sub_j != cg.NONE && vtypes.is_compare(g.op(sub_j)) {
+                cur_cond = emit_cmp_ccmp_leaf(g, sub_j, true, sub.is_or, guard)?;
+            } else {
+                cur_cond = emit_bool_ccmp_leaf(g, a0, true, sub.is_or, guard)?;
+            }
+            continue;
+        }
+        let a0 = g.arg(args, 0)?;
+        let a1 = g.arg(args, 1)?;
+        if nsub + 2 <= 16 {
+            sub_stk[nsub] = PendingCcmp.{ o: a1, depth: sub.depth + 1, parent_op: op, is_or: sub.is_or };
+            sub_stk[nsub + 1] = PendingCcmp.{ o: a0, depth: sub.depth + 1, parent_op: op, is_or: sub.is_or };
+            nsub = nsub + 2;
+        } else {
+            return Result.Err(cg.bad("flag expression stack overflow"));
+        }
+    }
+    return Result.Ok(cur_cond);
+}
+
+pub fn try_flag_expr(g: &mut cg.Cg, blk: usize, c: cg.Opnd, consumer_row: u32, allow_half_in: bool, use_window: bool) -> Result<Option<asm.Cond>, cg.Fault> {
+    if c.kind != model.O_VALUE || g.an.uses.is_empty() { return Result.Ok(Option.None); }
+    let bd = blocks.body(g.m, g.f as usize);
+    let mark = g.tmp_mark();
+    let mut steps: [FlagStep; 8] = [FlagStep.Flip; 8];
+    let mut nsteps: usize = 0;
+    let mut cur_v = c.id;
+    let mut depth: u8 = 0;
+    let mut allow_half = allow_half_in;
+    let mut allow_compound = true;
+    let mut parent_op: u16 = 0;
+    let mut started = false;
+    let mut cur_cond = asm.Cond.Ne;
+    loop {
+        let j = analysis.flag_kind(g.m, &bd, &g.an, blk, cur_v, consumer_row, depth, allow_half, allow_compound, parent_op, use_window);
+        if j == cg.NONE {
+            if !started {
+                g.tmp_reset(mark);
+                return Result.Ok(Option.None);
+            }
+            g.tmp_reset(mark);
+            cur_cond = emit_bool_leaf(g, cg.Opnd.{ kind: model.O_VALUE, id: cur_v }, false)?;
+            break;
+        }
+        let op = g.m.ins_op.as_slice()[j as usize];
+        if vtypes.is_compare(op) {
+            g.tmp_reset(mark);
+            cur_cond = compare_flags(g, j)?;
+            break;
+        }
+        if nsteps >= 8 {
+            g.tmp_reset(mark);
+            return Result.Ok(Option.None);
+        }
+        started = true;
+        let args = g.args(j);
+        if op == tk.IR_T_KW_NOT {
+            let a0 = g.arg(args, 0)?;
+            steps[nsteps] = FlagStep.Flip;
+            nsteps = nsteps + 1;
+            allow_compound = if parent_op == 0 then allow_compound else false;
+            cur_v = a0.id;
+            depth = depth + 1;
+        } else {
+            let a0 = g.arg(args, 0)?;
+            let a1 = g.arg(args, 1)?;
+            steps[nsteps] = FlagStep.Rhs(PendingCcmp.{ o: a1, depth: depth + 1, parent_op: op, is_or: op == tk.IR_T_KW_OR });
+            nsteps = nsteps + 1;
+            cur_v = a0.id;
+            depth = depth + 1;
+            allow_half = false;
+            allow_compound = true;
+            parent_op = 0u16;
+        }
+    }
+    while nsteps > 0 {
+        nsteps = nsteps - 1;
+        match steps[nsteps] {
+            FlagStep.Flip => { cur_cond = cur_cond.negate(); }
+            FlagStep.Rhs(p) => { cur_cond = emit_ccmp_sub(g, &bd, blk, p, consumer_row, use_window, cur_cond, mark)?; }
+        }
+    }
+    g.tmp_reset(mark);
+    return Result.Ok(Option.Some(cur_cond));
 }
 
 fn compare(g: &mut cg.Cg, op_in: u16, a_in: cg.Opnd, bo_in: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
@@ -1021,7 +1276,7 @@ fn mchunk(g: &mut cg.Cg, o: cg.Opnd, sz: inst.MemSize, k: i64, rt: asm.Reg) -> R
     return Result.Err(cg.bad("aggregate operand must be a value"));
 }
 
-fn select_tail(g: &mut cg.Cg, ab: asm.Reg, ao: i64, bb: asm.Reg, bo: i64, db: asm.Reg, dof: i64, start_off: i64, size: u32) -> Result<(), cg.Fault> {
+fn select_tail(g: &mut cg.Cg, ab: asm.Reg, ao: i64, bb: asm.Reg, bo: i64, db: asm.Reg, dof: i64, start_off: i64, size: u32, cond: asm.Cond) -> Result<(), cg.Fault> {
     let mut k = start_off;
     let szs: [i64; 3] = [4, 2, 1];
     let mszs: [inst.MemSize; 3] = [inst.MemSize.W, inst.MemSize.H, inst.MemSize.B];
@@ -1031,11 +1286,72 @@ fn select_tail(g: &mut cg.Cg, ab: asm.Reg, ao: i64, bb: asm.Reg, bo: i64, db: as
         let sz = mszs[idx];
         g.ld(sz, false, cg.s16(), bb, bo + k)?;
         g.ld(sz, false, cg.s15(), ab, ao + k)?;
-        cg.ck(g.a.csel(cg.W, cg.s15(), cg.s15(), cg.s16(), asm.Cond.Ne))?;
+        cg.ck(g.a.csel(cg.W, cg.s15(), cg.s15(), cg.s16(), cond))?;
         g.st(sz, cg.s15(), db, dof + k)?;
         k = k + c;
     }
     return Result.Ok(());
+}
+
+fn select_mem_cond(g: &mut cg.Cg, c: cg.Opnd, h: i64, a: cg.Opnd, bo: cg.Opnd, size: u32) -> Result<(), cg.Fault> {
+    let n8 = (size / 8) as i64;
+    let has_tail = (size % 8) != 0;
+    let both_vals = a.kind == model.O_VALUE && bo.kind == model.O_VALUE;
+    if !both_vals && (has_tail || n8 > SELECT_UNROLL) {
+        return Result.Err(cg.bad("aggregate operand must be a value"));
+    }
+    if n8 <= SELECT_UNROLL {
+        let cond = select_cond(g, c)?;
+        let mut k: i64 = 0;
+        while k < n8 {
+            mchunk(g, bo, inst.MemSize.X, 8 * k, cg.s16())?;
+            mchunk(g, a, inst.MemSize.X, 8 * k, cg.s15())?;
+            cg.ck(g.a.csel(cg.X, cg.s15(), cg.s15(), cg.s16(), cond))?;
+            g.st(inst.MemSize.X, cg.s15(), cg.SP, h + 8 * k)?;
+            k = k + 1;
+        }
+        if both_vals && has_tail {
+            let ha = g.home(a.id);
+            let hb = g.home(bo.id);
+            return select_tail(g, cg.SP, ha, cg.SP, hb, cg.SP, h, n8 * 8, size, cond);
+        }
+        return Result.Ok(());
+    }
+    let ha = g.home(a.id);
+    let hb = g.home(bo.id);
+    let pa = g.tmp_g()?;
+    let pb = g.tmp_g()?;
+    let pd = g.tmp_g()?;
+    g.add_imm(pa, cg.SP, ha)?;
+    g.add_imm(pb, cg.SP, hb)?;
+    g.add_imm(pd, cg.SP, h)?;
+    let cond = select_cond(g, c)?;
+    cg.ck(g.a.mov_imm(cg.X, cg.s17(), n8 as% u64))?;
+    let top = g.a.new_label();
+    cg.ck(g.a.bind(top))?;
+    cg.ck(g.a.ldr(inst.MemSize.X, cg.s15(), inst.Addr.Post(pa, 8)))?;
+    cg.ck(g.a.ldr(inst.MemSize.X, cg.s16(), inst.Addr.Post(pb, 8)))?;
+    cg.ck(g.a.csel(cg.X, cg.s15(), cg.s15(), cg.s16(), cond))?;
+    cg.ck(g.a.str(inst.MemSize.X, cg.s15(), inst.Addr.Post(pd, 8)))?;
+    cg.ck(g.a.addsub_imm(inst.AddSub.Sub, cg.X, cg.s17(), cg.s17(), 1))?;
+    cg.ck(g.a.cbnz(cg.X, cg.s17(), top))?;
+    if !has_tail { return Result.Ok(()); }
+    let at = -(n8 * 8);
+    return select_tail(g, pa, at, pb, at, pd, at, n8 * 8, size, cond);
+}
+
+fn select_cond(g: &mut cg.Cg, c: cg.Opnd) -> Result<asm.Cond, cg.Fault> {
+    let row = g.row;
+    if row != cg.NONE && !g.an.uses.is_empty() && (g.cur as usize) < g.an.rpo.len() {
+        let blk = g.an.rpo.as_slice()[g.cur as usize] as usize;
+        match try_flag_expr(g, blk, c, row, true, true)? {
+            Option.Some(cond) => { return Result.Ok(cond); }
+            Option.None => {}
+        }
+    }
+    let rc = g.use_g(c)?;
+    cg.ck(g.a.cmp_imm(cg.W, rc, 0))?;
+    return Result.Ok(asm.Cond.Ne);
 }
 
 fn select_mem(g: &mut cg.Cg, rc: asm.Reg, h: i64, a: cg.Opnd, bo: cg.Opnd, size: u32) -> Result<(), cg.Fault> {
@@ -1058,7 +1374,7 @@ fn select_mem(g: &mut cg.Cg, rc: asm.Reg, h: i64, a: cg.Opnd, bo: cg.Opnd, size:
         if both_vals && has_tail {
             let ha = g.home(a.id);
             let hb = g.home(bo.id);
-            return select_tail(g, cg.SP, ha, cg.SP, hb, cg.SP, h, n8 * 8, size);
+            return select_tail(g, cg.SP, ha, cg.SP, hb, cg.SP, h, n8 * 8, size, asm.Cond.Ne);
         }
         return Result.Ok(());
     }
@@ -1082,7 +1398,7 @@ fn select_mem(g: &mut cg.Cg, rc: asm.Reg, h: i64, a: cg.Opnd, bo: cg.Opnd, size:
     cg.ck(g.a.cbnz(cg.X, cg.s17(), top))?;
     if !has_tail { return Result.Ok(()); }
     let at = -(n8 * 8);
-    return select_tail(g, pa, at, pb, at, pd, at, n8 * 8, size);
+    return select_tail(g, pa, at, pb, at, pd, at, n8 * 8, size, asm.Cond.Ne);
 }
 
 fn select_op(g: &mut cg.Cg, t: abi.Ty, c: cg.Opnd, a: cg.Opnd, bo: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
@@ -1096,41 +1412,36 @@ fn select_op(g: &mut cg.Cg, t: abi.Ty, c: cg.Opnd, a: cg.Opnd, bo: cg.Opnd, v: u
     match t {
         abi.Ty.Sc(s) => {
             if s.is_fp() {
-                let rc = g.use_g(c)?;
                 let fa = g.use_f(a, s)?;
                 let fb = g.use_f(bo, s)?;
                 let rd = g.def_f(v)?;
-                cg.ck(g.a.cmp_imm(cg.W, rc, 0))?;
-                g.a.fcsel(s.fp(), rd, fa, fb, asm.Cond.Ne);
+                let cond = select_cond(g, c)?;
+                g.a.fcsel(s.fp(), rd, fa, fb, cond);
                 return Result.Ok(());
             }
-            let rc = g.use_g(c)?;
             let ra = g.use_g(a)?;
             let rb = g.use_g(bo)?;
             let rd = g.def_g(v)?;
-            cg.ck(g.a.cmp_imm(cg.W, rc, 0))?;
-            return cg.ck(g.a.csel(cg.X, rd, ra, rb, asm.Cond.Ne));
+            let cond = select_cond(g, c)?;
+            return cg.ck(g.a.csel(cg.X, rd, ra, rb, cond));
         }
         abi.Ty.Vec(vt) => {
             if g.vregs() {
-                let rc = g.use_g(c)?;
                 let va = g.use_vec(a, vt)?;
                 let vb = g.use_vec(bo, vt)?;
                 let rd = g.dst_vec(v)?;
-                cg.ck(g.a.cmp_imm(cg.W, rc, 0))?;
-                cg.ck(g.a.csetm(cg.X, cg.s15(), asm.Cond.Ne))?;
+                let cond = select_cond(g, c)?;
+                cg.ck(g.a.csetm(cg.X, cg.s15(), cond))?;
                 cg.ck(g.a.dup_gpr(enc.Arr.D2, rd, cg.s15()))?;
                 cg.ck(g.a.vlogic(enc.VLogic.Bsl, enc.Arr.B16, rd, va, vb))?;
                 return g.def_vec(v, rd, vt);
             }
-            let rc = g.use_g(c)?;
             let h = g.home(v);
-            return select_mem(g, rc, h, a, bo, t.size());
+            return select_mem_cond(g, c, h, a, bo, t.size());
         }
         abi.Ty.Fat | abi.Ty.Mem.{ size: _, al: _ } => {
-            let rc = g.use_g(c)?;
             let h = g.home(v);
-            return select_mem(g, rc, h, a, bo, t.size());
+            return select_mem_cond(g, c, h, a, bo, t.size());
         }
         abi.Ty.Bad(why) => { return Result.Err(abi.ty_fault(why)); }
     }

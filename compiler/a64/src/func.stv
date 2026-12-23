@@ -10,6 +10,7 @@ import inst;
 import intrin;
 import isel;
 import simd;
+import be.blocks;
 import be.layout;
 import be.opfam;
 import ir.arith;
@@ -1262,24 +1263,247 @@ fn branch_unless(g: &mut cg.Cg, t: Test, l: asm.Label) -> Result<(), cg.Fault> {
     };
 }
 
-fn term(g: &mut cg.Cg, blk: usize) -> Result<(), cg.Fault> {
+fn thread_const_target(g: &cg.Cg, bd: &blocks.Body, t: usize) -> usize {
+    if !g.rel { return t; }
+    let tb = g.m.tgt_blk.as_slice()[t] as usize;
+    if !analysis.is_trampoline(g.m, bd, tb) { return t; }
+    let ta = g.tgt_args(t);
+    if ta.n != 1 { return t; }
+    let arg = g.opnd(ta.lo);
+    let tb_row = (g.blk_lo as usize) + tb;
+    let ttl = g.m.blk_tgt_lo.as_slice()[tb_row] as usize;
+    return match g.int_const(arg) {
+        Option.Some(c) => if c.hi != 0 || c.lo != 0 then ttl else ttl + 1,
+        Option.None => t,
+    };
+}
+
+fn resolve_sc_block(g: &cg.Cg, bd: &blocks.Body, blk: usize) -> Option<(u32, cg.Opnd, usize, usize)> {
     let b = (g.blk_lo as usize) + blk;
+    let il = g.m.blk_ins_lo.as_slice()[b] as usize;
+    let in_n = g.m.blk_ins_n.as_slice()[b] as usize;
+    if in_n > 1 { return Option.None; }
+    let tk_kind = g.m.blk_tkind.as_slice()[b];
+    let tl = g.m.blk_tgt_lo.as_slice()[b] as usize;
+    let tn = g.m.blk_tgt_n.as_slice()[b] as usize;
+    let mut cond = cg.Opnd.{ kind: 0, id: 0 };
+    let mut t_tgt: usize = 0;
+    let mut e_tgt: usize = 0;
+    if tk_kind == model.TM_CBR {
+        let top = g.m.blk_topnd.as_slice()[b];
+        if top == cg.NONE || tn < 2 { return Option.None; }
+        cond = g.opnd(top);
+        t_tgt = thread_const_target(g, bd, tl);
+        e_tgt = thread_const_target(g, bd, tl + 1);
+    } else if tk_kind == model.TM_BR && tn >= 1 {
+        let tb = g.m.tgt_blk.as_slice()[tl] as usize;
+        if !analysis.is_trampoline(g.m, bd, tb) { return Option.None; }
+        let ta = g.tgt_args(tl);
+        if ta.n != 1 { return Option.None; }
+        cond = g.opnd(ta.lo);
+        let tb_row = (g.blk_lo as usize) + tb;
+        let ttl = g.m.blk_tgt_lo.as_slice()[tb_row] as usize;
+        t_tgt = ttl;
+        e_tgt = ttl + 1;
+    } else {
+        return Option.None;
+    }
+    if cond.kind != model.O_VALUE { return Option.None; }
+    if in_n == 1 {
+        let r = g.ins_res(il as% u32);
+        if r == cg.NONE || r != cond.id { return Option.None; }
+        if (r as usize) >= g.an.uses.len() || g.an.uses.as_slice()[r as usize] != 1 { return Option.None; }
+        if !analysis.fusible_cmp_at(g.m, bd, &g.an, il, false) { return Option.None; }
+        return Option.Some((il as% u32, cond, t_tgt, e_tgt));
+    }
+    let vlo = g.val_lo as usize;
+    if !analysis.is_bool_ty(g.m, g.m.val_ty.as_slice()[vlo + (cond.id as usize)]) { return Option.None; }
+    return Option.Some((cg.NONE, cond, t_tgt, e_tgt));
+}
+
+fn emit_cbr_pair(g: &mut cg.Cg, cond_test: Test, then_t: usize, els_t: usize) -> Result<(), cg.Fault> {
+    let ta = has_copies(g, then_t);
+    let ea = has_copies(g, els_t);
+    let then_blk = g.m.tgt_blk.as_slice()[then_t];
+    let els_blk = g.m.tgt_blk.as_slice()[els_t];
+    let lt = g.labels.as_slice()[then_blk as usize];
+    let le = g.labels.as_slice()[els_blk as usize];
+    if !ta && !ea {
+        if next_block(g) == els_blk {
+            return branch_if(g, cond_test, lt);
+        } else if next_block(g) == then_blk {
+            return branch_unless(g, cond_test, le);
+        } else {
+            branch_if(g, cond_test, lt)?;
+            return cg.ck(g.a.b(le));
+        }
+    }
+    if !ta {
+        branch_if(g, cond_test, lt)?;
+        edge(g, els_t)?;
+        return jump(g, els_blk);
+    }
+    let l = g.a.new_label();
+    branch_unless(g, cond_test, l)?;
+    edge(g, then_t)?;
+    cg.ck(g.a.b(lt))?;
+    cg.ck(g.a.bind(l))?;
+    edge(g, els_t)?;
+    return jump(g, els_blk);
+}
+
+fn seen_blk(xs: &[usize; 4], n: usize, blk: usize) -> bool {
+    for i in 0..n {
+        if xs[i] == blk { return true; }
+    }
+    return false;
+}
+
+fn emit_cond_with_ccmp(g: &mut cg.Cg, bd: &blocks.Body, blk: usize, ih: u32, cond: cg.Opnd, then_t_in: usize, els_t_in: usize) -> Result<(), cg.Fault> {
+    let fused = g.fused_of(blk);
+    let mut then_t = then_t_in;
+    let mut els_t = els_t_in;
+    let mark = g.tmp_mark();
+    let mut cond_test = Test.Reg(cg.ZR);
+    let mut has_flags = false;
+    let mut cur_cond = asm.Cond.Ne;
+    if fused != cg.NONE {
+        g.flush_live_out()?;
+        cur_cond = isel.compare_flags(g, fused)?;
+        has_flags = true;
+    } else if g.rel && !g.an.uses.is_empty() && cond.kind == model.O_VALUE {
+        g.flush_live_out()?;
+        match isel.try_flag_expr(g, blk, cond, ih, true, true)? {
+            Option.Some(c) => {
+                g.tmp_reset(mark);
+                cur_cond = c;
+                has_flags = true;
+            }
+            Option.None => {
+                let rc = g.use_g(cond)?;
+                cond_test = Test.Reg(rc);
+            }
+        }
+    } else {
+        let rc = g.use_g(cond)?;
+        g.flush_live_out()?;
+        cond_test = Test.Reg(rc);
+    }
+    if g.rel && !g.an.uses.is_empty() {
+        let mut visited: [usize; 4] = [blk, 0, 0, 0];
+        let mut nvis: usize = 1;
+        while nvis < 4 {
+            let mut matched = false;
+            for side in 0..2usize {
+                let is_or = side == 1;
+                let cand_t = if is_or then els_t else then_t;
+                let skip_t = if is_or then then_t else els_t;
+                if g.tgt_args(cand_t).n != 0 || g.tgt_args(skip_t).n != 0 { continue; }
+                let b1 = g.m.tgt_blk.as_slice()[cand_t] as usize;
+                if seen_blk(&visited, nvis, b1) || !g.an.single_pred(b1) { continue; }
+                let b1_row = (g.blk_lo as usize) + b1;
+                if g.m.blk_param_n.as_slice()[b1_row] != 0 { continue; }
+                let mut cmp_j = cg.NONE;
+                let mut b1_cond = cg.Opnd.{ kind: 0, id: 0 };
+                let mut b1_then: usize = 0;
+                let mut b1_els: usize = 0;
+                match resolve_sc_block(g, bd, b1) {
+                    Option.Some(x) => {
+                        let (j, c, bt, be) = x;
+                        cmp_j = j;
+                        b1_cond = c;
+                        b1_then = bt;
+                        b1_els = be;
+                    }
+                    Option.None => { continue; }
+                }
+                let match_t = if is_or then b1_then else b1_els;
+                let skip_blk = g.m.tgt_blk.as_slice()[skip_t];
+                if g.m.tgt_blk.as_slice()[match_t] != skip_blk || g.tgt_args(match_t).n != 0 { continue; }
+                let b1_tb = g.m.tgt_blk.as_slice()[b1_then] as usize;
+                let b1_eb = g.m.tgt_blk.as_slice()[b1_els] as usize;
+                if b1_tb == b1 || b1_eb == b1 { continue; }
+                if !has_flags {
+                    match cond_test {
+                        Test.Reg(rc) => {
+                            cg.ck(g.a.cmp_imm(cg.W, rc, 0))?;
+                            cur_cond = asm.Cond.Ne;
+                            has_flags = true;
+                        }
+                        Test.Flags(c) => {
+                            cur_cond = c;
+                            has_flags = true;
+                        }
+                    }
+                }
+                g.tmp_reset(mark);
+                let guard = if is_or then cur_cond.negate() else cur_cond;
+                if cmp_j != cg.NONE {
+                    cur_cond = isel.emit_cmp_ccmp_leaf(g, cmp_j, false, is_or, guard)?;
+                } else {
+                    cur_cond = isel.emit_bool_ccmp_leaf(g, b1_cond, false, is_or, guard)?;
+                }
+                then_t = b1_then;
+                els_t = b1_els;
+                visited[nvis] = b1;
+                nvis = nvis + 1;
+                matched = true;
+                break;
+            }
+            if !matched { break; }
+        }
+    }
+    if has_flags { cond_test = Test.Flags(cur_cond); }
+    return emit_cbr_pair(g, cond_test, then_t, els_t);
+}
+
+fn term(g: &mut cg.Cg, blk: usize) -> Result<(), cg.Fault> {
+    if g.rel && g.an.is_dead_trampoline(g.m, g.f as usize, blk) {
+        g.a.brk(1);
+        return Result.Ok(());
+    }
+    let bd = blocks.body(g.m, g.f as usize);
+    let b = (g.blk_lo as usize) + blk;
+    let il = g.m.blk_ins_lo.as_slice()[b] as usize;
+    let ih = (il + (g.m.blk_ins_n.as_slice()[b] as usize)) as% u32;
     let tk_kind = g.m.blk_tkind.as_slice()[b];
     let tl = g.m.blk_tgt_lo.as_slice()[b] as usize;
     let tn = g.m.blk_tgt_n.as_slice()[b] as usize;
     if tk_kind == model.TM_BR {
         if tn < 1 { return Result.Err(cg.bad("br terminator missing target")); }
-        let tgt_blk = g.m.tgt_blk.as_slice()[tl];
+        let tgt_blk = g.m.tgt_blk.as_slice()[tl] as usize;
+        if g.rel && analysis.is_trampoline(g.m, &bd, tgt_blk) {
+            let ta = g.tgt_args(tl);
+            if ta.n == 1 {
+                let arg = g.opnd(ta.lo);
+                let tb_row = (g.blk_lo as usize) + tgt_blk;
+                let ttl = g.m.blk_tgt_lo.as_slice()[tb_row] as usize;
+                match g.int_const(arg) {
+                    Option.Some(c) => {
+                        let picked = if c.hi != 0 || c.lo != 0 then ttl else ttl + 1;
+                        let picked_blk = g.m.tgt_blk.as_slice()[picked];
+                        g.flush_live_out()?;
+                        edge(g, picked)?;
+                        return jump(g, picked_blk);
+                    }
+                    Option.None => {
+                        if arg.kind == model.O_VALUE {
+                            return emit_cond_with_ccmp(g, &bd, blk, ih, arg, ttl, ttl + 1);
+                        }
+                    }
+                }
+            }
+        }
         g.flush_live_out()?;
         edge(g, tl)?;
-        return jump(g, tgt_blk);
+        return jump(g, tgt_blk as% u32);
     }
     if tk_kind == model.TM_CBR {
         let top = g.m.blk_topnd.as_slice()[b];
         if top == cg.NONE || tn < 2 { return Result.Err(cg.bad("cbr terminator")); }
         let cond = g.opnd(top);
-        let then_t = tl;
-        let els_t = tl + 1;
+        let then_t = thread_const_target(g, &bd, tl);
+        let els_t = thread_const_target(g, &bd, tl + 1);
         match g.int_const(cond) {
             Option.Some(c) => {
                 let picked = if c.hi != 0 || c.lo != 0 then then_t else els_t;
@@ -1290,44 +1514,7 @@ fn term(g: &mut cg.Cg, blk: usize) -> Result<(), cg.Fault> {
             }
             Option.None => {}
         }
-        let fused = g.fused_of(blk);
-        let mut cond_test = Test.Reg(cg.ZR);
-        if fused == cg.NONE {
-            let rc = g.use_g(cond)?;
-            g.flush_live_out()?;
-            cond_test = Test.Reg(rc);
-        } else {
-            g.flush_live_out()?;
-            cond_test = Test.Flags(isel.compare_flags(g, fused)?);
-        }
-        let ta = has_copies(g, then_t);
-        let ea = has_copies(g, els_t);
-        let then_blk = g.m.tgt_blk.as_slice()[then_t];
-        let els_blk = g.m.tgt_blk.as_slice()[els_t];
-        let lt = g.labels.as_slice()[then_blk as usize];
-        let le = g.labels.as_slice()[els_blk as usize];
-        if !ta && !ea {
-            if next_block(g) == els_blk {
-                return branch_if(g, cond_test, lt);
-            } else if next_block(g) == then_blk {
-                return branch_unless(g, cond_test, le);
-            } else {
-                branch_if(g, cond_test, lt)?;
-                return cg.ck(g.a.b(le));
-            }
-        }
-        if !ta {
-            branch_if(g, cond_test, lt)?;
-            edge(g, els_t)?;
-            return jump(g, els_blk);
-        }
-        let l = g.a.new_label();
-        branch_unless(g, cond_test, l)?;
-        edge(g, then_t)?;
-        cg.ck(g.a.b(lt))?;
-        cg.ck(g.a.bind(l))?;
-        edge(g, els_t)?;
-        return jump(g, els_blk);
+        return emit_cond_with_ccmp(g, &bd, blk, ih, cond, then_t, els_t);
     }
     if tk_kind == model.TM_SWITCH {
         let top = g.m.blk_topnd.as_slice()[b];
@@ -1790,6 +1977,10 @@ fn inst_call_ind(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
 }
 
 fn inst_emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
+    if (g.cur as usize) < g.an.rpo.len() {
+        let blk = g.an.rpo.as_slice()[g.cur as usize] as usize;
+        if analysis.is_fused_skip(g.m, &g.an, g.f as usize, blk, i) { return Result.Ok(()); }
+    }
     let op = g.op(i);
     let pk = panic_kind(op);
     if pk != cg.NOREG {
