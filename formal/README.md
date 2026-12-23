@@ -35,12 +35,26 @@ and an assignment evaluates its right-hand side once every index has passed.
 | `Examples.Reject` | programs the core typing rejects |
 | `Print` | printer to Stave tokens, parser back, round trip |
 
-Two libraries build on the core:
+Two libraries build on the core, and eight more are about removed checks and about what `unsafe`
+code owes:
 
 | Library | Content |
 |---|---|
 | `Oracle` | a decidable typing checker, a seeded generator of core programs biased to edge cases, a coverage tracer, trap sites; exe `oracle` (`gen`, `selftest`) |
 | `Checked` | the check-removal witness checker (`compiler/ir/src/wcheck.stv`) over a fragment of the checked IR: a mirror of its acceptance rules, a small-step semantics with traps, soundness of removing checks |
+| `Model` | what the libraries below share: memory with borrow tags (`Mem`), small programs over it with an adversary who picks what the outside does (`Act`), whole programs as a stack of frames over the IR of `Checked` (`Machine`), and what a plan of removed checks has to establish (`Plan`) |
+| `Calls` | checks removed because a caller has done them: a checked and an unchecked copy of each fn, certificates, a search for conditions, an audit of the result |
+| `Linear` | a certificate checker for rows with several variables, loop invariants, products and overflow tests |
+| `Invariants` | when a second read of a place gives the same value, and invariants of a type |
+| `Buffers` | growable arrays, slices, arenas and columns, with drops that may touch other memory |
+| `Boundary` | system calls, imports, devices and hosts: which test makes an outside answer safe |
+| `Threads` | chunks, parallel loops, locks, scopes, joins |
+| `Joined` | a program and its imports in one machine, over one heap: where the libraries above meet |
+| `Axioms` | no theorems; its build fails if a theorem of any library rests on an axiom outside the three below or on an opaque definition |
+
+"Certificate" below means data that the search for a proof leaves behind and a small checker reads.
+"In step" means: at each step both programs are at the same place with the same values, one can move
+exactly when the other can, with the same outside call and answer, and they end in the same way.
 
 ## Theorems
 
@@ -142,6 +156,116 @@ unique definitions that dominate their uses) and any behaviour of the callees:
   argument 5 breaks. The IR verifier rejects such bodies; the GPU kernel path runs the checker
   without it.
 
+Checks a caller has done (`Calls`), for a closed module and imports that keep their promises:
+
+- `removal_lockstep`: a justified plan (`PlanOk`) leaves the program in step with the original,
+  calls through fn values included.
+- `accepted_lockstep`, `accepted_with_lockstep`: accepted certificates give such a plan; the
+  second checker also uses what called fns ensure, test and assert, in call cycles too.
+- `dropChecks_lockstep`: an executable pass that finds conditions, passes them up the calls and
+  rewrites the module, for every module.
+- `no_failing_check_is_lost`: where the original can fail a check, the rewritten program is at
+  the same place and can only stop with the same trap.
+- `every_unchecked_entry_is_proved`: whenever an unchecked copy runs, its conditions held at the
+  call.
+- `audited_access_stays_in_bounds`: if the audit accepts the final module, every element access
+  through a slice has an index in `0..len`.
+- `equal_results_can_hide_a_lost_check`: why equal sets of results are not enough.
+- `in_place_removal_breaks_the_checked_caller`, `an_untested_promise_loses_a_trap`: two shortcuts
+  that lose a check that fails.
+
+Rows with several variables (`Linear`), for a body and a certificate the checker accepts:
+
+- `prove_sound`, `proveFixed_exact`: a proved row follows from the facts; the 128-bit version
+  accepts only what the unbounded one accepts.
+- `invariants_hold`, `checks_quiet`, `jumps_taken`, `branches_refuted`, `fits_quiet`: loop rows
+  hold, and listed checks, branches and overflow tests never fire.
+- `strip_keeps_runs`: removing them from the body keeps every reachable state.
+- `calls_meet`, `post_holds`: the callee's condition holds at a listed call, and the promised
+  rows at each return.
+- `accept_cost`: the work is linear in body plus certificate.
+- `pack_accepted`, `find_accepted`, `part_accepted`, `evens_accepted`: a compacting `for` loop, a
+  binary search with `/ 2`, an index into a sub-slice, and `xs[2 * i + 1]`.
+- `pack_needs_words`, `find_needs_words`: with unknown wrapping operations no certificate does
+  it.
+
+Second reads and type invariants (`Invariants`):
+
+- `reload_same`, `reload_shared`: two reads agree if no write in between came through the holder;
+  behind `&` no such condition is needed.
+- `repeated_load_of_param`, `repeated_load_of_local`: the same for a whole body the checker
+  accepts.
+- `steps_hands`, `checked_callee_is_a_call`: what a callee promises about its parameters, and
+  that the proofs of caller and callee fit together.
+- `client_keeps`, `seen_object_keeps`: a client of a type whose methods keep the invariant sees
+  it in every object, in a callback and in an endless run too.
+- `rows_kept`, `vec_ok`: an executable check for such methods, and `0 <= len <= cap` with it.
+- `whole_store_refused`, `number_refused`, `walk_refused`, `cell_refused`: programs that change
+  the value between the reads are refused for every certificate.
+
+Data in memory (`Buffers`), for every allocation failure and every drop that ends the process:
+
+- `step_exact`, `script_ok`, `life_ok`, `life_ends`: `push`, `pop`, `truncate`, `reserve`, read,
+  assign, `swap`, `swap_remove` do what a list does, drop each element once, and free their
+  blocks.
+- `step_keeps_others`: only drop code changes another allocation.
+- `split_ok`, `split_exact`, `splitMany_ok`: parts of a slice may be used in any order, and which
+  parts come back; `overlap_always_fails` for any two that overlap.
+- `tidy_split`, `script_then_slice`: the halves may be passed on and split again, also after any
+  script.
+- `fromFn_ok`, `fromFnAny_ok`, `permute_ok`, `extend_ok`, `slabLife_ok`, `columns_ok`: filling
+  from a closure in any order, permuting, appending, arenas, columns.
+
+The outside (`Boundary`):
+
+- `tested_script_ok`, `stored_script_ok`: with the reported count tested, reading into a buffer
+  is safe; a stored length stays right after a trap too.
+- `untested_count_fails`, `count_test_alone_is_not_enough_outside`,
+  `count_test_alone_is_not_enough_unfilled`: what goes wrong without the test, and what the test
+  can not replace.
+- `lend_across_calls_ok`, `callback_ok`, `copy_waited_ok`, `send_waited_ok`: slices held across
+  calls, callbacks, and buffers a device writes or reads until a wait.
+- `walk_ok`, `wide_walk_ok`: the walk over directory records stays inside the count.
+- `guarded_result`: an import wrapped with comparisons returns only answers that pass them.
+- `poisoned_host_ok`, `callbacks_refused`, `opened_calls_restore`: a flag that refuses calls
+  after a trap.
+
+Threads (`Threads`), under one common order of steps:
+
+- `chunks_cover`, `claimed_once`, `claimed_all`: each index is in one chunk and each chunk runs
+  once.
+- `split_never_races`, `split_never_fails`, `split_same_result`: threads with parts that are
+  apart.
+- `par_for_never_races`, `par_for_is_the_loop`, `parts_are_the_loop`, `scatter_result`: the
+  parallel loop gives what the plain loop gives, over several arrays, cut tables and index tables
+  too.
+- `locked_never_races`, `invariant_when_free`, `futex_refines`, `futex_never_stuck`: one lock,
+  and the lock word with its three values.
+- `scope_never_races`, `scope_never_fails`, `scope_is_serial`: lend, start, join, free.
+- `ranked_never_stuck`, `rising_never_stuck`: lock order, with joins.
+- `endless_never_races`: plain threads that never end.
+
+All together (`Joined`):
+
+- `program_keeps_bounds_and_memory`: take a closed module with a justified plan, proved needs for
+  every call of an import, and imports that are operations on one heap of growable arrays and
+  slices: any step of an array, an outside write with a tested count, a raw load or store, a
+  parallel loop. The original and the stripped program run in step, no run has undefined
+  behaviour, the heap stays well-formed until the process ends, and every raw load and store that
+  is asked for has its index inside.
+- `stripped_program_runs_the_same`, `stripped_program_keeps_bounds_and_memory`: the same for
+  removing checks, overflow tests and never taken branches in place; the runs are equal, not only
+  in step.
+- `certified_lockstep`, `strip_runs`: accepted certificates of `Linear` do this for a whole
+  module.
+- `book_vetted`, `carried_vetted`: what an import needs is proved at each call, from certificates
+  or because a handle and its slice are passed on together.
+- `joint_access_stays_in_bounds`: the audit of `Calls` holds in the joint machine.
+- `full_is_ready`, `each_result`: the slices of `Buffers` are the regions of `Threads`, and a
+  parallel loop over one gives `f i x` in each slot.
+- `feed_is_safe`, `raw_load_is_reached`: an example with a tested read, a raw load and a growing
+  array, and a run that reaches the raw load in the copy without the check.
+
 ## Trusted
 
 - The Lean kernel.
@@ -163,6 +287,19 @@ unique definitions that dominate their uses) and any behaviour of the callees:
 - `Checked`: the mirror follows `wcheck.stv` one function per function, by hand; this
   correspondence is not proved or differentially tested. Its sort is trusted to be a
   permutation.
+- `Model` and the libraries over it: that memory, borrows, the IR steps, the array and arena
+  code, the lock word and the chunk formulas are those of `std`, `runtime` and the compiler. It
+  was matched by reading; nothing in this tree tests it. The checkers in `Calls`, `Linear` and
+  `Invariants` are not the compiler's; most of what they accept is not in the compiler yet.
+- What the outside does: it writes only inside the buffer it was given (`Boundary.Tidy`), fills
+  what it reports unless the buffer was filled before, keeps no pointer, and a device stops after
+  a successful wait. A count can be tested; these can not.
+- An integer field behind a `&` parameter does not change during the call, no step makes a fn
+  value of an unchecked copy, and an answer has its declared type. The machine has no step for
+  the other cases.
+- An allocation is a new block that overlaps nothing; the allocator itself is not modelled.
+- Threads take turns in one common order. That race-free programs may be read this way is
+  assumed.
 
 ## Checking
 
@@ -175,7 +312,8 @@ lake build
 builds every module, which checks every proof, including the kernel evaluation of the corpus
 programs. `#print axioms` on any theorem lists at most `propext`, `Quot.sound` and
 `Classical.choice`. No `sorry`, `admit`, new `axiom`, `native_decide`, `bv_decide`,
-`implemented_by`, `extern` or `unsafe`.
+`implemented_by`, `extern` or `unsafe`. The library `Axioms` follows every theorem of the other
+libraries down to its axioms during the build and prints how many it read.
 
 `scripts/syntax/check.sh` (after `lake env lean --run scripts/syntax/samples.lean`) needs a
 built `stave` compiler; it writes into `target/`.
@@ -201,15 +339,26 @@ that compiler. The required `check` job does not wait on `formal`.
 - The compiler itself: front end, lowering, optimizer, backends, the machine.
 - Stack overflow: a compiled program may trap `StackOverflow` at any call; the model has no
   stack.
-- Removed checks: the compiler drops bounds and contract checks it proves never fail. The
-  model keeps every check; `callFn_reqs_ok` covers dropping `requires` checks that hold, and
-  `Checked` proves the witness checker's removals sound on its IR fragment. Outside it: the
-  ASSERT, GETTER, ENSURES and ARG sources, safe and post rows, call rows and summaries across
-  calls, `check_module`, the compiler's block dropping and renumbering, and the `wremove` pass.
+- Removed checks: the compiler drops bounds and contract checks it proves never fail. The model
+  keeps every check; `callFn_reqs_ok` covers dropping `requires` checks that hold, and `Checked`
+  proves the witness checker's removals sound on its IR fragment. Outside it: the ASSERT, GETTER,
+  ENSURES and ARG sources, safe and post rows, call rows and summaries across calls,
+  `check_module`, the compiler's block dropping and renumbering, and the `wremove` pass. `Calls`
+  and `Linear` prove rules for most of these on their own models, not for the compiler's code.
+- In `Joined`: threads of the program (a parallel loop runs a pure fn on each element), imports
+  that call back, drops that touch other memory, slices of an array that still grows, slices that
+  change their length, loads and stores as IR operations (raw access is an import), bytes,
+  alignment. A module with calls through fn values needs its `Vetted` from elsewhere:
+  `book_vetted` and `carried_vetted` refuse it. After a trap nothing is said about the heap.
+- Facts of `Invariants` in whole programs: they enter `Calls` only as an assumption about one fn.
+- Copies of bytes, byte views, UTF-8, cells next to plain fields, hash maps, the allocator, the
+  memory of a GPU.
+- Weak memory, threads that start threads or allocate, more than one lock with data, and that a
+  program ends.
 - Compiler divergences the oracle finds; `oracle gen` leaves them out unless `--keep-known`:
   `requires(!(v0 == 1u8))` stops the compiler with an internal error.
 - Programs the compiler rejects although they are well typed here: a literal shift amount
   outside the width, a `requires` that provably fails, a call cycle without `rec` marks
   (E1402). Such programs run in the model.
-- `ensures`, compound assignment, references, structs, enums, `match`, slices, generics,
-  `for`, floats, SIMD, threads, GPU.
+- In the core language: `ensures`, compound assignment, references, structs, enums, `match`,
+  slices, generics, `for`, floats, SIMD, threads, GPU.
