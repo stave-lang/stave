@@ -2900,7 +2900,7 @@ impl FnB {
                 if inner != NONE && is_wide_bool(orig, inner, tm.base_vmax) {
                     let (_, _, _, _, bytes) = vec_info(orig, inner);
                     let stride = bytes as u64;
-                    let mutable = orig.types.tag_of(pt) == types.TK_PTR && orig.types.a_of(pt) != 0;
+                    let mutable = orig.types.a_of(pt) != 0;
                     let u8_t = mk_int_w(&mut lm.types, false, 8);
                     let pu8 = lm.types.mk_ptr(mutable, u8_t);
                     let usize_t = lm.types.usize_t();
