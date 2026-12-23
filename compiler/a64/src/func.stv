@@ -1273,17 +1273,22 @@ fn branch_unless(g: &mut cg.Cg, t: Test, l: asm.Label) -> Result<(), cg.Fault> {
 
 fn thread_const_target(g: &cg.Cg, bd: &blocks.Body, t: usize) -> usize {
     if !g.rel { return t; }
-    let tb = g.m.tgt_blk.as_slice()[t] as usize;
-    if !analysis.is_trampoline(g.m, bd, tb) { return t; }
-    let ta = g.tgt_args(t);
-    if ta.n != 1 { return t; }
-    let arg = g.opnd(ta.lo);
-    let tb_row = (g.blk_lo as usize) + tb;
-    let ttl = g.m.blk_tgt_lo.as_slice()[tb_row] as usize;
-    return match g.int_const(arg) {
-        Option.Some(c) => if c.hi != 0 || c.lo != 0 then ttl else ttl + 1,
-        Option.None => t,
-    };
+    let mut cur = t;
+    let limit = g.m.fn_blk_n.as_slice()[g.f as usize] as usize;
+    for _ in 0..limit {
+        let tb = g.m.tgt_blk.as_slice()[cur] as usize;
+        if !analysis.is_trampoline(g.m, bd, tb) { return cur; }
+        let ta = g.tgt_args(cur);
+        if ta.n != 1 { return cur; }
+        let arg = g.opnd(ta.lo);
+        let tb_row = (g.blk_lo as usize) + tb;
+        let ttl = g.m.blk_tgt_lo.as_slice()[tb_row] as usize;
+        match g.int_const(arg) {
+            Option.Some(c) => { cur = if c.hi != 0 || c.lo != 0 then ttl else ttl + 1; }
+            Option.None => { return cur; }
+        }
+    }
+    return cur;
 }
 
 fn resolve_sc_block(g: &cg.Cg, bd: &blocks.Body, blk: usize) -> Option<(u32, cg.Opnd, usize, usize)> {
@@ -1311,8 +1316,8 @@ fn resolve_sc_block(g: &cg.Cg, bd: &blocks.Body, blk: usize) -> Option<(u32, cg.
         cond = g.opnd(ta.lo);
         let tb_row = (g.blk_lo as usize) + tb;
         let ttl = g.m.blk_tgt_lo.as_slice()[tb_row] as usize;
-        t_tgt = ttl;
-        e_tgt = ttl + 1;
+        t_tgt = thread_const_target(g, bd, ttl);
+        e_tgt = thread_const_target(g, bd, ttl + 1);
     } else {
         return Option.None;
     }
@@ -1495,7 +1500,7 @@ fn term(g: &mut cg.Cg, blk: usize, bypassed: &mut [bool]) -> Result<(), cg.Fault
                 let ttl = g.m.blk_tgt_lo.as_slice()[tb_row] as usize;
                 match g.int_const(arg) {
                     Option.Some(c) => {
-                        let picked = if c.hi != 0 || c.lo != 0 then ttl else ttl + 1;
+                        let picked = thread_const_target(g, &bd, if c.hi != 0 || c.lo != 0 then ttl else ttl + 1);
                         let picked_blk = g.m.tgt_blk.as_slice()[picked];
                         g.flush_live_out()?;
                         edge(g, picked)?;
@@ -1503,7 +1508,9 @@ fn term(g: &mut cg.Cg, blk: usize, bypassed: &mut [bool]) -> Result<(), cg.Fault
                     }
                     Option.None => {
                         if arg.kind == model.O_VALUE {
-                            return emit_cond_with_ccmp(g, &bd, blk, ih, arg, ttl, ttl + 1, false, bypassed);
+                            let then_t = thread_const_target(g, &bd, ttl);
+                            let els_t = thread_const_target(g, &bd, ttl + 1);
+                            return emit_cond_with_ccmp(g, &bd, blk, ih, arg, then_t, els_t, false, bypassed);
                         }
                     }
                 }

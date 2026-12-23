@@ -557,6 +557,53 @@ test fn short_circuit_threading_ccmp_and_guards() {
     debug.assert(!an6.is_dead_trampoline(&ld.m, 6, 2), "non-empty b2 is not a trampoline");
 }
 
+test fn nested_trampoline_const_threading() {
+    let ld = parse_ir(&[
+        "stave.ir 4 \"aarch64-linux\" release checked",
+        "type t0 bool",
+        "type t1 int u 64",
+        "fn @0 t.nested_tramp(t1, t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1, %2: t1):",
+        "  %3 = ge t0 %0 23",
+        "  cbr %3 b1() b2(0)",
+        "b1():",
+        "  %4 = ge t0 %1 23",
+        "  br b2(%4)",
+        "b2(%5: t0):",
+        "  cbr %5 b3() b4(0)",
+        "b3():",
+        "  %6 = le t0 %2 4096",
+        "  br b4(%6)",
+        "b4(%7: t0):",
+        "  cbr %7 b5() b6()",
+        "b5():",
+        "  ret 1",
+        "b6():",
+        "  ret 0",
+        "}",
+    ]);
+    let (c0, an0) = compile_fn(&ld.m, 0u32, true);
+    debug.assert(an0.is_dead_trampoline(&ld.m, 0, 2) && an0.is_dead_trampoline(&ld.m, 0, 4), "both trampolines are dead");
+    let code = c0.code.as_slice();
+    let n = code.len() / 4;
+    for i in 0..n {
+        let w = word_at(code, i);
+        let mut tgt: usize = n;
+        if (w & 0xfc00_0000u32) == 0x1400_0000u32 {
+            let imm = (w & 0x03ff_ffffu32) as i64;
+            let disp = if imm >= 0x0200_0000 then imm - 0x0400_0000 else imm;
+            tgt = ((i as% i64) + disp) as% usize;
+        } else if (w & 0xff00_0010u32) == 0x5400_0000u32 {
+            let imm = ((w >> 5) & 0x0007_ffffu32) as i64;
+            let disp = if imm >= 0x0004_0000 then imm - 0x0008_0000 else imm;
+            tgt = ((i as% i64) + disp) as% usize;
+        }
+        if tgt < n {
+            debug.assert(word_at(code, tgt) != 0xd420_0020u32, "branch must not target dead trampoline brk #1");
+        }
+    }
+}
+
 test fn checked_sat_casts_and_vec_checked_stay_in_flags() {
     let ld = parse_ir(&[
         "stave.ir 4 \"aarch64-linux\" release checked",
