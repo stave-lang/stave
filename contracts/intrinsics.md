@@ -431,8 +431,8 @@ from an executable's in:
 - **Context.** Stave code of a library runs on a stack inside a *context*, R bytes at a multiple of R =
   2^`Lib.r_log2` (`obj.stub.CTX_*`, `region_*`), so `thread_block` and the entry of a report fn compute
   the block as `rsp & -R`: no `fs`, `gs`, or TLS. Neither may run on the host's stack.
-- **Exports.** The body of an `extern "C"` fn goes by its path; Stave calls it there, and a fn value of it
-  is that body, which C code must not call. Its C name is a thunk (`x64.libstubs`): save the callee-saved
+- **Exports.** The body of an `extern "C"` fn goes by its path; Stave calls it there (a fn value of it is
+  E0807). Its C name is a thunk (`x64.libstubs`): save the callee-saved
   registers, MXCSR and the x87 control word (set to their defaults when they differ, and put back on every
   way out), clear the upper halves when `runtime.cpu.WORD` has the AVX bit, call `runtime.lib.acquire()`
   (0: `runtime.lib.refused()`, return zero), write `host_sp` and `resume_pc`, move to the context's stack,

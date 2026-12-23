@@ -17,12 +17,16 @@ share. How the object is made: [intrinsics.md](intrinsics.md) "Library builds",
 - Exports: every `extern "C"` fn with a body, in any package of the program, `pub` or not, under its
   own name. A library without one is E0108 (`no-export`).
 - Five more, in every library: `stave_set_hooks`, `stave_panic_count`, `stave_last_panic_copy`,
-  `stave_last_panic_ptr`, `stave_last_panic_len`. An `extern "C"` fn of such a name is E0812. Two Stave
-  objects in one image clash on these names.
+  `stave_last_panic_ptr`, `stave_last_panic_len`. An `extern "C"` fn of such a name is E0812 (`library`),
+  and so is one of a name with a meaning to the linker (`linker`): `_init`, `_fini`, `_DYNAMIC`,
+  `_GLOBAL_OFFSET_TABLE_`. Two Stave objects in one image clash on the five names ("Several libraries in
+  one process").
+- Code that no export reaches is not in the object, and never stops a build.
 - Every other symbol is local, and nothing is undefined: no libc, no TLS, no constructors.
 - C imports: an export that reaches an `extern "C"` import is refused (exit 2).
-- For each export the build prints ``stack: export `name`: N bytes``, the stack it uses down to its
-  next stack check.
+- For each export, in source order, the build prints ``stack: export `name`: N bytes``, the stack it uses
+  down to its next stack check, with the arguments it takes on the stack. A debug build needs more than a
+  release build, so a package may fit its `stack` in release only.
 - Other targets: AArch64 is refused (exit 2). `wasm32` builds a module instead
   ([intrinsics.md](intrinsics.md)). `stave run` of a library is refused (exit 2); `stave test` runs its
   `test fn`s as an executable does.
@@ -35,11 +39,12 @@ Read from the root package. Every key is optional.
 |---|---|---|
 | `host` | `"linux"` (default), `"hooks"` | the library makes its own system calls, or none: the host gives it memory ("Hooks") |
 | `panic` | `"return"` (default), `"abort"` | what a failed call does ("Panics") |
-| `stderr` | `false` (default), `true` | whether the report of a failed call also goes to fd 2; `host = "linux"` only |
+| `stderr` | `false` (default), `true` | whether the report of a failed call also goes to fd 2; `host = "linux"` only (E1002 with `"hooks"`). The write waits as long as fd 2 does: a full pipe nobody reads blocks the failed call |
 | `stack` | a size from `"4KiB"` to `"1GiB"`, default `"8MiB"` | the stack a call gets, at least |
 
-A bad key or value is E1002, and so is `[run]` in a library. In a `bin` package `[lib]` is checked and
-has no effect.
+A bad key or value is E1002. So is `[run]` in the root package when `stave build` writes a C library; a
+`wasm32` module, a dependency, `stave check`, and `stave test` accept it. In a `bin` package `[lib]` is
+checked and has no effect.
 
 ### What a library cannot do
 
@@ -71,19 +76,37 @@ gcc -shared -nostdlib -Wl,-z,text,-z,now,-z,noexecstack,--no-undefined -o libX.s
   something refers to it.
 - Local names stay in the object, for `perf` and `gdb`. `-Wl,-s` drops them.
 
+### Several libraries in one process
+
+Every Stave library exports the same five `stave_*` names, and the ELF loader binds a name to the first
+library that defines it. A program linked with two of them sets the hooks of one twice, and the other has
+none. Do one of these:
+
+- load each with `dlopen(path, RTLD_NOW | RTLD_LOCAL)` and look its names up with `dlsym` in its own handle;
+- link each `.so` with a version script that keeps the five names local, when the host does not need them;
+- rename the five in each object before the link: `objcopy --redefine-sym stave_set_hooks=x_set_hooks ..`.
+
 ## Calls
 
 - Any thread may call an export, at any time, several at once, on a stack of any size: Stave code runs on
   a stack of its own ("Contexts"), the host's stack holds only the entry code.
 - Arguments and results are as in the System V x86-64 psABI. The bits above a narrow integer or `bool`
-  argument may hold anything. MXCSR and the x87 control word are put back as the call found them; Stave
-  code runs with their defaults. The direction flag must be clear, as the psABI says.
+  argument may hold anything. The control bits of MXCSR and the x87 control word are put back as the call
+  found them; Stave code runs with their defaults, and may leave exception flags of MXCSR set. The direction
+  flag must be clear, as the psABI says.
 - The first call reads the CPU's features. A CPU without a feature of the `--target` baseline makes the
   library dead, with a report of kind `UnsupportedCpu`.
 - The library installs no signal handler, changes no signal mask, alternate stack, `fs`, or `gs`, starts
   no thread, reads no environment variable and no entropy, and writes nothing on its own. `std.env` is
   empty, `STAVE_CPU` and `STAVE_DISPATCH_TRACE` have no effect. `io` that its own code does works with
   `host = "linux"`.
+- **Signal handlers.** Exports and `stave_set_hooks` are not async-signal-safe: a handler that interrupted a
+  call may wait for ever for a lock the call holds. A handler may call only the four queries ("Panics").
+- **`fork`.** The child has only the thread that called `fork`. If another thread was in a call then, the
+  child must not call the library, not even once: locks and the first call's set-up may be half done for
+  ever. `fork` followed by `exec` is always fine.
+- **Never unload the library.** `dlclose` gives back neither the contexts nor the allocator's memory, and
+  hooks and pointers into the library stay behind.
 
 ## Panics
 
@@ -108,14 +131,19 @@ A panic ends the call, not the process. With `panic = "return"`:
 | `OutOfMemory` | 4 | `Poisoned` | 10 |
 | `StackOverflow` | 5 | | |
 
-The queries may be called at any time, from a hook too:
+The queries may be called at any time, from a hook and from a signal handler too. None of them takes a lock:
 
 ```c
 uint64_t stave_panic_count(void);                          /* failed calls so far */
 size_t   stave_last_panic_copy(uint8_t *buf, size_t cap);  /* the last report, cut to cap; its full length */
-const uint8_t *stave_last_panic_ptr(void);                 /* its bytes; another thread's panic rewrites them */
+const uint8_t *stave_last_panic_ptr(void);                 /* its bytes; later panics rewrite them */
 uint32_t stave_last_panic_len(void);
 ```
+
+`stave_last_panic_copy` returns 0 when no call failed yet, and also when other calls failed so fast that each
+of its 1000 tries met a new report. Bytes of `buf` past the copied text may be set to 0. While a call is
+still storing its report, the last report is the one before it. `stave_last_panic_ptr` and
+`stave_last_panic_len` are two calls: they fit together only while no other call fails.
 
 ### What a failed call leaves
 
@@ -129,7 +157,8 @@ uint32_t stave_last_panic_len(void);
    than 16 locks, or a panic while a report is made leaves the library dead: every later call fails at
    entry.
 5. Calls on other threads go on. They fail only at a poisoned lock, so state of independent sessions
-   belongs behind a lock per session.
+   belongs behind a lock per session. In a dead library a call that waits for a lock fails with kind
+   `Poisoned` too, within a second, whatever the state of that lock.
 6. Not covered: `static mut` data and memory behind raw pointers that the call left half changed (a
    `BTreeMap` whose `clear` panicked in a `drop` must not be used again), and faults in `unsafe` code, which
    are signals of the host process.
@@ -143,7 +172,9 @@ holds its context, and the host's floating-point state is not put back yet.
 
 With `panic = "abort"`, or without a panic hook, a failed call runs the panic hook if there is one, then the
 `abort` hook if there is one, which must not return. Otherwise a `host = "linux"` library writes the report
-to fd 2 and sends its thread `SIGABRT`, and a `host = "hooks"` library executes `ud2` (`SIGILL`).
+to fd 2 and ends the process by `SIGABRT`, as C's `abort` does: it unblocks the signal and sends it to its
+thread, and if a handler returns, sets the default action and sends it again. A `host = "hooks"` library
+executes `ud2` (`SIGILL`).
 
 ## Hooks
 
@@ -175,10 +206,10 @@ uint32_t stave_set_hooks(const stave_hooks *hooks);
 
 | hook | `host = "linux"` | `host = "hooks"` | what it does |
 |---|---|---|---|
-| `alloc` | optional, with `free` | required | memory at a multiple of `align`; null is a panic of kind `OutOfMemory`, or the `Err` of a `try_` fn |
+| `alloc` | optional, with `free` | required | memory at a multiple of `align`; null is a panic of kind `OutOfMemory`, or the `Err` of a `try_` fn. `size` may be anything up to the top of `size_t`: rounding it up must not wrap |
 | `free` | optional, with `alloc` | required | gives back any pointer `alloc` or `realloc` returned, in whichever call |
 | `realloc` | optional | optional | without it: `alloc`, copy, `free` |
-| `map` | not called | required | `size` bytes at a multiple of `align`, for the life of the process: the contexts. They need not be zero, and may be committed on first touch |
+| `map` | not called | required | `size` bytes at a multiple of `align`, for the life of the process: the contexts. They need not be zero, and may be committed on first touch. The memory must lie below 2^47, or the call is refused as without memory. On Linux keep huge pages away from it (`MAP_STACK`, or `madvise` with `MADV_NOHUGEPAGE`): with them every context costs 2 MB at once |
 | `unmap` | not called | not called | reserved |
 | `panic` | optional | optional | the report of a failed call: `len` bytes of UTF-8, valid during the hook, and the kind |
 | `abort` | optional | optional | must not return |
@@ -202,6 +233,11 @@ A call runs in a *context*: R bytes at a multiple of R, where R is the smallest 
 `[lib] stack` and `CTX_FIXED`. The base of the running context is `rsp & -R`. A library keeps as many as
 calls ever ran at once, and never gives them back; only touched pages use memory.
 
+Free contexts are a lock-free stack. Its one word holds the address of the first, bits log2(R) to 46, and in
+the other 17 + log2(R) bits a count that each take and each give raises by one. Another thread's calls can
+fool a thread that is stopped between reading the word and replacing it only when they raise the count by a
+multiple of 2^(17 + log2(R)) meanwhile: 2^34 calls for the smallest R (2^18), 2^40 for the default.
+
 | offset | size | holds |
 |---|---|---|
 | 0 | 400 | the runtime's block (`runtime.state.Block`) |
@@ -215,8 +251,8 @@ calls ever ran at once, and never gives them back; only touched pages use memory
 
 `CTX_FIXED` is 139264, so `stack = "1MiB"` gives R = 2 MiB and a stack of 1957888 bytes, and the default
 gives R = 16 MiB. `CTX_HEADROOM` = 32768 bytes of each stack are kept free for a signal frame of the host:
-a stack check counts them as used, and the build refuses (exit 2) an export whose bound does not fit
-without them. The constants are `obj.stub.CTX_*`; the runtime reads the same layout.
+a stack check counts them as used, and the build refuses (exit 2) an export whose bound, its stack
+arguments included, does not fit without them. The constants are `obj.stub.CTX_*`; the runtime reads the same layout.
 
 ## .NET
 
@@ -229,7 +265,7 @@ without them. The constants are `obj.stub.CTX_*`; the runtime reads the same lay
 3. The panic hook copies the text and sets a `[ThreadStatic]` status. The binding clears it before each
    call, and throws after the P/Invoke returned if it is set. No exception may leave a hook.
 4. `alloc` and `free` are for the whole library ("Hooks").
-5. Never `NativeLibrary.Free` the library: contexts and hooks outlive it. Link with `-z nodelete`.
+5. Never `NativeLibrary.Free` the library ("Calls"). Link with `-z nodelete`.
 6. A session whose call failed is dead: do not call it again, and do not destroy it, since its drop would run
    over inconsistent state. Leak it.
 7. Debuggers, `perf`, and `createdump` see the stack only up to the export: there is no unwind information
