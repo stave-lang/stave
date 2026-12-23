@@ -540,3 +540,47 @@ test fn split_addr_elem_on_wide_vec_ptr_uses_byte_stride() {
     }
     debug.assert(saw_u8_elem && saw_mul32 && saw_const32, "dynamic and constant addr.elem use 32-byte stride");
 }
+
+test fn split_overaligned_slot_pads_and_keeps_b0_slot_prefix() {
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" release checked",
+        "type t0 float 32",
+        "type t1 vec t0 16",
+        "type t2 array t1 2",
+        "type t3 ref mut t2",
+        "type t4 vec t0 8",
+        "fn @0 app.pad_slot(t4) -> t4 {",
+        "b0(%0: t4):",
+        "  %1 = slot t3",
+        "  %2 = vec.scan_add t4 %0",
+        "  ret %2",
+        "}",
+    ];
+    let (_, v2) = check_split(&lines, BASE_V2, true);
+    debug.assert(!has_wide(&v2, 16), "v2 overaligned slot split to <=16B");
+    let b0 = v2.m.fn_blk_lo.as_slice()[0] as usize;
+    let lo = v2.m.blk_ins_lo.as_slice()[b0] as usize;
+    let hi = lo + v2.m.blk_ins_n.as_slice()[b0] as usize;
+    let mut seen_non_slot = false;
+    let mut slot_count: u32 = 0;
+    let mut saw_and63 = false;
+    for i in lo..hi {
+        let op = v2.m.ins_op.as_slice()[i];
+        if op == tk.IR_T_KW_SLOT {
+            debug.assert(!seen_non_slot, "all slots stay in b0 prefix");
+            slot_count = slot_count + 1;
+        } else {
+            seen_non_slot = true;
+            if op == tk.IR_T_KW_AND {
+                let ol = v2.m.ins_opnd_lo.as_slice()[i] as usize;
+                if v2.m.opnd_kind.as_slice()[ol + 1] == model.O_CONST {
+                    let cid = v2.m.opnd_id.as_slice()[ol + 1] as usize;
+                    let row = v2.m.fn_const_lo.as_slice()[0] as usize + cid;
+                    let w = v2.m.const_bits.as_slice()[row] as usize;
+                    if v2.m.wide.lo.as_slice()[w] == 63u64 { saw_and63 = true; }
+                }
+            }
+        }
+    }
+    debug.assert(slot_count >= 2 && saw_and63, "overaligned slot pads and masks with 63");
+}
