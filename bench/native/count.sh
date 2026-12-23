@@ -31,11 +31,16 @@ for k in $KERNELS; do
   timeout 120 "$BETOOL" emit "$d/opt.txt" >"$d/k.objin"
   timeout 120 "$BETOOL" link "$d/k.objin" -o "$d/k.elf"
 
-  if ! "$CC" --target=aarch64-linux-gnu -std=c99 -O2 -ffp-contract=off -pedantic -Wall -Wextra -Werror -c "$kdir/main.c" -o "$d/c.o" 2>/dev/null; then
-    sed 's/#include <stdio.h>/int printf(const char *, ...);/' "$kdir/main.c" >"$d/c_cross.c"
-    "$CC" --target=aarch64-linux-gnu -std=c99 -O2 -ffreestanding -ffp-contract=off -pedantic -Wall -Wextra -Werror -I"$kdir" -c "$d/c_cross.c" -o "$d/c.o"
-  fi
   "$CC" -std=c99 -O2 -ffp-contract=off -pedantic -Wall -Wextra -Werror "$kdir/main.c" -o "$d/c.bin"
+  if ! "$CC" --target=aarch64-linux-gnu -std=c99 -O2 -ffp-contract=off -pedantic -Wall -Wextra -Werror -c "$kdir/main.c" -o "$d/c.o" 2>"$d/c_cross.err"; then
+    if grep -qE "fatal error: '(stdio|bits/[^']+)\\.h' file not found" "$d/c_cross.err"; then
+      sed 's/#include <stdio.h>/int printf(const char *, ...);/' "$kdir/main.c" >"$d/c_cross.c"
+      "$CC" --target=aarch64-linux-gnu -std=c99 -O2 -ffreestanding -ffp-contract=off -pedantic -Wall -Wextra -Werror -I"$kdir" -c "$d/c_cross.c" -o "$d/c.o"
+    else
+      cat "$d/c_cross.err" >&2
+      exit 1
+    fi
+  fi
 
   stv_sum=$(timeout 60 "$QEMU" "$d/k.elf")
   c_sum=$(timeout 60 "$d/c.bin")
@@ -75,6 +80,7 @@ mode = sys.argv[2]
 fn_re = re.compile(r'^[0-9a-f]+\s+<([^>]+)>:\s*$')
 ins_re = re.compile(r'^\s*[0-9a-f]+:\s+[0-9a-f]{8}\s+([a-z0-9.]+)\s*(.*)$')
 movww_re = re.compile(r'^w(\d+),\s*w\1$')
+zero_mov_re = re.compile(r'^[wx]\d+,\s*[wx]zr$')
 ldst_ops = {
     "ldr", "ldrb", "ldrh", "ldrsb", "ldrsh", "ldrsw", "ldur", "ldurb", "ldurh",
     "ldursb", "ldursh", "ldursw", "ldp", "ldpsw",
@@ -109,7 +115,7 @@ with open(path, "r", errors="replace") as f:
         total += 1
         if op in ldst_ops and ("[sp" in ops or "[x29" in ops):
             frame += 1
-        if op in const_ops and "#" in ops:
+        if op in const_ops and ("#" in ops or (op == "mov" and zero_mov_re.match(ops))):
             consts += 1
         if op == "mov" and movww_re.match(ops):
             movww += 1
