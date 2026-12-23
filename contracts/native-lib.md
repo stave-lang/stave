@@ -21,12 +21,15 @@ share. How the object is made: [intrinsics.md](intrinsics.md) "Library builds",
   and so is one of a name with a meaning to the linker (`linker`): `_init`, `_fini`, `_DYNAMIC`,
   `_GLOBAL_OFFSET_TABLE_`. Two Stave objects in one image clash on the five names ("Several libraries in
   one process").
-- Code that no export reaches is not in the object, and never stops a build.
+- Code that no export reaches is not in the object, and does not stop a build. One exception: when an export
+  reaches a call of a fn value that no value can reach, every fn that reached code names as a value is kept,
+  and one a library can't hold (it starts threads, say) stops the build (exit 2).
 - Every other symbol is local, and nothing is undefined: no libc, no TLS, no constructors.
 - C imports: an export that reaches an `extern "C"` import is refused (exit 2).
 - For each export, in source order, the build prints ``stack: export `name`: N bytes``, the stack it uses
-  down to its next stack check, with the arguments it takes on the stack. A debug build needs more than a
-  release build, so a package may fit its `stack` in release only.
+  down to its next stack check, with the arguments it takes on the stack. The library's own entry code, under
+  3 KiB, is not in N; the check against `stack` counts it. A debug build needs more than a release build, so a
+  package may fit its `stack` in release only.
 - Other targets: AArch64 is refused (exit 2). `wasm32` builds a module instead
   ([intrinsics.md](intrinsics.md)). `stave run` of a library is refused (exit 2); `stave test` runs its
   `test fn`s as an executable does.
@@ -43,8 +46,8 @@ Read from the root package. Every key is optional.
 | `stack` | a size from `"4KiB"` to `"1GiB"`, default `"8MiB"` | the stack a call gets, at least |
 
 A bad key or value is E1002. So is `[run]` in the root package when `stave build` writes a C library; a
-`wasm32` module, a dependency, `stave check`, and `stave test` accept it. In a `bin` package `[lib]` is
-checked and has no effect.
+`wasm32` module, a dependency, and `stave check` accept it. So does `stave test`, except in a package that
+also has `[lib]`: it builds that one as a C library. In a `bin` package `[lib]` is checked and has no effect.
 
 ### What a library cannot do
 
@@ -71,7 +74,8 @@ gcc -shared -nostdlib -Wl,-z,text,-z,now,-z,noexecstack,--no-undefined -o libX.s
   loader ignores the packed relocations; the first call then fails with kind `Assert` and leaves the library
   dead, instead of reading wrong tables.
 - mold and `ld.lld` take `-shared` with the same `-z` options. A plain `gcc -shared X.o` works too: the
-  C start files then add four weak undefined symbols and their sections.
+  C start files then add four weak undefined symbols and their sections, and an export must not be named
+  `__gmon_start__`, `__TMC_END__`, or `__dso_handle`.
 - An archive needs `-Wl,--whole-archive X.a -Wl,--no-whole-archive`: a linker takes a member only when
   something refers to it.
 - Local names stay in the object, for `perf` and `gdb`. `-Wl,-s` drops them.
