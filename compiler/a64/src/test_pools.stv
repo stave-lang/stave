@@ -605,6 +605,55 @@ test fn stub_fmod_and_veneer_scratch_regs() {
     debug.assert(an_far.saved.is_empty(), "veneer function saves no regs");
 }
 
+fn run_arg_moves(ws: &[u32], lo: usize, hi: usize) -> (bool, [u32; 32], [u32; 32], [bool; 32]) {
+    let mut g = [0u32; 32];
+    let mut v = [0u32; 32];
+    let mut vq = [false; 32];
+    for r in 0usize..32usize {
+        g[r] = r as% u32;
+        v[r] = 50u32 + (r as% u32);
+    }
+    g[0] = 100u32;
+    g[1] = 101u32;
+    v[0] = 200u32;
+    v[1] = 201u32;
+    v[2] = 202u32;
+    vq[2] = true;
+    v[3] = 203u32;
+    vq[3] = true;
+    let mut i = lo;
+    let mut steps: usize = 0;
+    while i < hi {
+        if steps >= ws.len() { return (false, g, v, vq); }
+        steps = steps + 1;
+        let w = ws[i];
+        let d = (w & 31u32) as usize;
+        let n = ((w >> 5) & 31u32) as usize;
+        let m = ((w >> 16) & 31u32) as usize;
+        if (w & 0xffe0_ffe0u32) == 0xaa00_03e0u32 {
+            g[d] = g[m];
+            i = i + 1;
+        } else if (w & 0xffff_fc00u32) == 0x1e60_4000u32 {
+            v[d] = v[n];
+            vq[d] = false;
+            i = i + 1;
+        } else if (w & 0xffe0_fc00u32) == 0x4ea0_1c00u32 && m == n {
+            v[d] = v[n];
+            vq[d] = true;
+            i = i + 1;
+        } else if (w & 0xfc00_0000u32) == 0x1400_0000u32 {
+            let off = w & 0x03ff_ffffu32;
+            let delta = if (off & 0x0200_0000u32) != 0u32 then ((off | 0xfc00_0000u32) as% i32) as i64 else (off as i64);
+            let next = (i as% i64) + delta;
+            if next < 0 || (next as% usize) > hi { return (false, g, v, vq); }
+            i = next as% usize;
+        } else {
+            return (false, g, v, vq);
+        }
+    }
+    return (true, g, v, vq);
+}
+
 test fn par_moves_arg_regs_and_call_results() {
     let m = load_ir(&[
         "stave.ir 4 \"aarch64-linux\" release opt",
@@ -664,6 +713,14 @@ test fn par_moves_arg_regs_and_call_results() {
     debug.assert(is_int_scratch(an5.reg_of(0)) && is_int_scratch(an5.reg_of(1)), "int call args in scratch regs");
     debug.assert(is_fp_scratch(an5.reg_of(2)) && is_fp_scratch(an5.reg_of(3)), "float call args in scratch regs");
     debug.assert(is_fp_scratch(an5.reg_of(4)) && is_fp_scratch(an5.reg_of(5)), "vec call args in scratch regs");
+    let fp5 = find_word(w5.as_slice(), 0, 0xffff_ffffu32, 0x9100_03fdu32);
+    let bl5 = find_word(w5.as_slice(), fp5 + 1, 0xfc00_0000u32, 0x9400_0000u32);
+    debug.assert(fp5 < bl5 && bl5 < w5.len(), "t.args has prologue frame setup before bl");
+    let (ok5, g5, v5, vq5) = run_arg_moves(w5.as_slice(), fp5 + 1, bl5);
+    debug.assert(ok5, "t.args only emits register moves before bl");
+    debug.assert(g5[0] == 101u32 && g5[1] == 100u32, "x0 and x1 receive swapped ints");
+    debug.assert(v5[0] == 201u32 && !vq5[0] && v5[1] == 200u32 && !vq5[1], "d0 and d1 receive swapped scalar floats");
+    debug.assert(v5[2] == 203u32 && vq5[2] && v5[3] == 202u32 && vq5[3], "q2 and q3 receive swapped 16B vectors");
 
     let (_, _, an6) = compile_words(&m, true, features.baseline(m.target), 6);
     debug.assert(profile.is_saved_g(an6.reg_of(0)), "int result crossing later calls uses saved reg");
