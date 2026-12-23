@@ -1,6 +1,53 @@
 import clean;
+import memfacts;
 import phase;
+import reuse;
+import slots;
+import prims.col;
+import std.idx;
+import std.mem;
 
-pub fn run(_b: &mut clean.Body, _cx: &phase.Cx, _f: u32, _w: &mut phase.Work, _again: bool) -> bool {
+const NONE: u32 = idx.NONE;
+
+fn loads_in_loops(w: &phase.Work) -> bool {
+    let fl = &w.flow;
+    let mut open = false;
+    for l in 0..fl.pre.len() {
+        if fl.pre.as_slice()[l] == NONE { open = true; }
+    }
+    if !open { return false; }
+    for v in 0..w.facts.ld.len() {
+        let n = w.facts.ld.as_slice()[v];
+        if n == NONE || w.facts.var.as_slice()[n as usize] == NONE || w.facts.sure.as_slice()[n as usize] != 2 { continue; }
+        let r = w.facts.root.as_slice()[n as usize] as usize;
+        let k = w.facts.r_kind.as_slice()[r];
+        if !w.facts.alone(r) && k != memfacts.R_SHARED && k != memfacts.R_EXCL { continue; }
+        let mut l = fl.of.as_slice()[w.facts.at.as_slice()[v] as usize];
+        while l != NONE {
+            if fl.pre.as_slice()[l as usize] == NONE { return true; }
+            l = fl.parent.as_slice()[l as usize];
+        }
+    }
     return false;
+}
+
+pub fn run(b: &mut clean.Body, cx: &phase.Cx, f: u32, w: &mut phase.Work, _again: bool) -> bool {
+    w.flow.fill(&*b);
+    let e = memfacts.Env.{ m: cx.m, ty: cx.ty, sum: cx.sum, sites: cx.sites, f: f };
+    w.facts.scan(&*b, &e, &w.flow);
+    let mut plan = mem.replace(&mut w.facts.plan, memfacts.Plan.new());
+    let mut changed = false;
+    if w.facts.vars() > 0 {
+        if loads_in_loops(&*w) { changed = w.flow.ready(b); }
+        w.facts.masks(&*b, &e, &w.flow, cx.lim.mem > 1);
+        let mut j = reuse.job(b, cx, &mut w.facts, &w.flow, &mut plan);
+        j.run();
+        if j.changed { changed = true; }
+    } else {
+        col.refill(&mut plan.used, w.facts.r_kind.len(), false);
+    }
+    if slots.any_unread(&w.facts, plan.used.as_slice()) && slots.drop_unread(b, &w.facts, plan.used.as_slice()) { changed = true; }
+    if slots.lift_parts(b, cx, &w.flow, &w.facts) { changed = true; }
+    w.facts.plan = plan;
+    return changed;
 }

@@ -1,0 +1,133 @@
+import clean;
+import flow;
+import memfacts;
+import phase;
+import ir.generated.ir_text_terminals as term;
+import ir.model;
+import ir.vtypes;
+import prims.col;
+import std.idx;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+const LIFTS: usize = 64;
+
+pub const FLAT: u64 = 16;
+
+fn unread(fc: &memfacts.MemFacts, used: &[bool], n: u32) -> bool {
+    if n == NONE { return false; }
+    let r = fc.root.as_slice()[n as usize] as usize;
+    return fc.alone(r) && !fc.r_read.as_slice()[r] && !used[r];
+}
+
+pub fn any_unread(fc: &memfacts.MemFacts, used: &[bool]) -> bool {
+    for r in 0..fc.r_kind.len() {
+        if fc.alone(r) && !fc.r_read.as_slice()[r] && !used[r] { return true; }
+    }
+    return false;
+}
+
+pub fn drop_unread(b: &mut clean.Body, fc: &memfacts.MemFacts, used: &[bool]) -> bool {
+    let mut changed = false;
+    for i in 0..fc.kill_of.len() {
+        if !b.i_live.as_slice()[i] { continue; }
+        let op = b.i_op.as_slice()[i];
+        let lo = b.i_lo.as_slice()[i] as usize;
+        let v = if op == term.IR_T_KW_STORE && b.ok.as_slice()[lo] == model.O_VALUE then b.oi.as_slice()[lo] else b.i_res.as_slice()[i];
+        if v == NONE || op == term.IR_T_KW_LOAD || v as usize >= fc.nd.len() { continue; }
+        if !unread(fc, used, fc.nd.as_slice()[v as usize]) { continue; }
+        b.i_live.as_mut_slice()[i] = false;
+        changed = true;
+    }
+    return changed;
+}
+
+struct Lift {
+    row: u32,
+    value: u32,
+    part: u64,
+    to: u32,
+}
+
+impl Copy for Lift {}
+
+fn lift_to(b: &clean.Body, cx: &phase.Cx, fl: &flow.Flow, fc: &memfacts.MemFacts, x: u32, i: usize) -> u32 {
+    let t = b.i_ty.as_slice()[i];
+    if vtypes.classify(cx.m, t).k != vtypes.K_AGG || cx.ty.size.as_slice()[t as usize] <= FLAT || !b.removable(cx.m, cx.cl, i) { return NONE; }
+    let lo = b.i_lo.as_slice()[i] as usize;
+    if b.ok.as_slice()[lo] != model.O_VALUE { return NONE; }
+    let v = b.oi.as_slice()[lo] as usize;
+    if v >= fc.at.len() || fc.df.as_slice()[v] != NONE { return NONE; }
+    let home = fc.at.as_slice()[v];
+    let mut l = fl.of.as_slice()[x as usize];
+    if home == 0 || home == NONE || fl.inside(l, home) { return NONE; }
+    let mut up = fl.parent.as_slice()[l as usize];
+    while up != NONE && !fl.inside(up, home) {
+        l = up;
+        up = fl.parent.as_slice()[l as usize];
+    }
+    return fl.idom(fl.head.as_slice()[l as usize]);
+}
+
+fn code_of(b: &clean.Body, x: u32, less: &[bool]) -> vec.Vec<u32> {
+    let mut out = vec.Vec::<u32>.new();
+    let lo = b.l_lo.as_slice()[x as usize] as usize;
+    for j in lo..lo + b.l_n.as_slice()[x as usize] as usize {
+        let r = b.il.as_slice()[j];
+        if !less[r as usize] && b.i_live.as_slice()[r as usize] { out.push(r); }
+    }
+    return out;
+}
+
+pub fn lift_parts(b: &mut clean.Body, cx: &phase.Cx, fl: &flow.Flow, fc: &memfacts.MemFacts) -> bool {
+    if fl.loops() == 0 { return false; }
+    let order = fl.rpo();
+    let mut found = vec.Vec::<Lift>.new();
+    let mut left = vec.Vec::<u32>.new();
+    let mut same = false;
+    for k in 0..order.len() {
+        let x = order[k];
+        if fl.of.as_slice()[x as usize] == NONE { continue; }
+        let lo = b.l_lo.as_slice()[x as usize] as usize;
+        for j in lo..lo + b.l_n.as_slice()[x as usize] as usize {
+            let i = b.il.as_slice()[j] as usize;
+            if b.i_op.as_slice()[i] != term.IR_T_KW_GET || !b.i_live.as_slice()[i] || found.len() == LIFTS { continue; }
+            let to = lift_to(&*b, cx, fl, fc, x, i);
+            if to == NONE { continue; }
+            let at = b.i_lo.as_slice()[i] as usize;
+            let v = b.oi.as_slice()[at];
+            let (_, _, part) = b.int_const(cx.m, at + 1);
+            let mut old = NONE;
+            for q in 0..found.len() {
+                let e = found.as_slice()[q];
+                if e.value == v && e.part == part && e.to == to { old = b.i_res.as_slice()[e.row as usize]; }
+            }
+            if old != NONE {
+                b.replace(b.i_res.as_slice()[i], model.O_VALUE, old);
+                b.i_live.as_mut_slice()[i] = false;
+                same = true;
+                continue;
+            }
+            found.push(Lift.{ row: i as% u32, value: v, part: part, to: to });
+            left.push(x);
+        }
+    }
+    if found.len() == 0 { return false; }
+    let mut less = col.filled(b.i_op.len(), false);
+    for q in 0..found.len() {
+        less.as_mut_slice()[found.as_slice()[q].row as usize] = true;
+    }
+    for q in 0..found.len() {
+        let code = code_of(&*b, left.as_slice()[q], less.as_slice());
+        b.set_code(left.as_slice()[q], code.as_slice());
+    }
+    for q in 0..found.len() {
+        let e = found.as_slice()[q];
+        let mut code = code_of(&*b, e.to, less.as_slice());
+        code.push(e.row);
+        b.set_code(e.to, code.as_slice());
+        less.as_mut_slice()[e.row as usize] = false;
+    }
+    if same { b.rewrite_all(); }
+    return true;
+}

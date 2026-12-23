@@ -1,0 +1,248 @@
+import decide;
+import fused;
+import phases;
+import ir.bytes;
+import ir.canon;
+import ir.load;
+import ir.model;
+import ir.print;
+import std.debug;
+import std.io;
+import std.mem;
+import std.vec;
+
+const HEAD: &str = "stave.ir 4 \"x86_64-linux-v2\" release checked\ndecl d0 struct std.cell.UnsafeCell\ndecl d1 struct m.S\ndecl d2 enum m.E\ndecl d3 struct m.C\ndecl d4 enum m.F\ntype t0 int u 64\ntype t1 bool\ntype t2 int u size\ntype t3 adt d1\ntype t4 ref t3\ntype t5 ref mut t3\ntype t6 ref t0\ntype t7 ref mut t0\ntype t8 ptr mut t0\ntype t9 ptr const t0\ntype t10 array t0 4\ntype t11 ref t10\ntype t12 ref mut t10\ntype t13 slice t0\ntype t14 ref t13\ntype t15 ref mut t13\ntype t16 adt d0\ntype t17 adt d3\ntype t18 ref t17\ntype t19 adt d2\ntype t20 ref t19\ntype t21 ref mut t19\ntype t22 ref mut t6\ntype t23 ref t16\ntype t24 int u 8\ntype t25 ptr mut t24\ntype t26 ptr const t24\ntype t27 fntype -> t0\ntype t28 tuple t6 t0\ntype t29 ref mut t28\ntype t30 ref t28\ntype t31 adt d4\ntype t32 ref t31\ntype t33 ref mut t7\ntype t34 ptr mut t3\ntype t35 array t3 4\ntype t36 ref mut t35\ntype t37 ref t35\ntype t38 int u 32\ntype t39 ptr mut t38\ntype t40 tuple t0 t0\ntype t41 tuple t0\ntype t42 ptr const t41\ntype t43 array t0 5\ntype t44 tuple t10\ntype t45 ref mut t8\nshape t3 struct t0 t0\nshape t16 struct t0\nshape t17 struct t0 t16\nshape t19 enum | | t0 | t16\nshape t31 enum | | t0\nsite 0 \"m.stv\" 1 1 m.f\nstatic 0 t0 m.WORD\ncell d0\n";
+const FNS: &str = "fn @0 m.any() symbol \"any\"\nfn @1 m.keep(t7) symbol \"keep\"\nfn @2 m.look(t6) -> t0 {\nb0(%0: t6):\n  %1 = load t0 %0\n  ret %1\n}\nfn @3 m.bump(t7) {\nb0(%0: t7):\n  %1 = load t0 %0\n  %2 = add.wrap t0 %1 1\n  store () %0 %2\n  ret\n}\nfn @4 m.give(t7) -> t7 {\nb0(%0: t7):\n  call () @0\n  ret %0\n}\nfn @5 m.pass(t7) {\nb0(%0: t7):\n  call () @1 %0\n  ret\n}\nfn @6 m.both(t6, t7) {\nb0(%0: t6, %1: t7):\n  %2 = load t0 %0\n  store () %1 %2\n  call () @0\n  ret\n}\n";
+
+pub struct Out {
+    pub text: vec.Vec<u8>,
+    pub loads: u32,
+    pub stores: u32,
+}
+
+fn times(text: &[u8], what: &str) -> u32 {
+    let w = mem.str_bytes(what);
+    let mut n: u32 = 0;
+    let mut at: usize = 0;
+    while at + w.len() <= text.len() {
+        if (&text[at..at + w.len()]).eq(w) { n = n + 1; }
+        at = at + 1;
+    }
+    return n;
+}
+
+pub fn at(o: &Out, what: &str) -> usize {
+    let text = o.text.as_slice();
+    let w = mem.str_bytes(what);
+    let mut at: usize = 0;
+    while at + w.len() <= text.len() {
+        if (&text[at..at + w.len()]).eq(w) { return at; }
+        at = at + 1;
+    }
+    return text.len();
+}
+
+pub fn has(o: &Out, what: &str) -> bool {
+    return times(o.text.as_slice(), what) > 0;
+}
+
+fn limits(level: u64) -> decide.Limits {
+    let mut lim = decide.Limits.table();
+    lim.threshold = 0;
+    lim.cheap = 0;
+    lim.call_saved = 0;
+    lim.scalars = 0;
+    lim.loops = 0;
+    lim.site = 0;
+    lim.late = 0;
+    lim.hard = 1;
+    lim.mem = level;
+    return lim;
+}
+
+pub fn body(name: &str, xs: &[&str], level: u64) -> Out {
+    let mut src = vec.Vec::<u8>.new();
+    bytes.push_str(&mut src, HEAD);
+    bytes.push_str(&mut src, FNS);
+    bytes.push_str(&mut src, "fn @7 ");
+    bytes.push_str(&mut src, name);
+    for k in 0..xs.len() {
+        bytes.push_str(&mut src, xs[k]);
+        src.push(10);
+    }
+    bytes.push_str(&mut src, "}\n");
+    let mut ld = load.load(src.as_slice());
+    if !ld.ok() {
+        let why = ld.errs.render(mem.str_bytes(name));
+        let _ = io.write_all(2, why.as_slice());
+    }
+    debug.assert(ld.ok(), "the text loads");
+    canon.canon(&mut ld.m);
+    let d = fused.release::<phases.Nothing>(&mut ld.m, &limits(level), &phases.Nothing.{}, fn(_m: &mut model.Module) -> bool { return true; });
+    debug.assert(d.sound && d.v.ok() && d.again == 0, "the audit accepts the output");
+    let all = print.print(&ld.m);
+    let again = load.load(all.as_slice());
+    if !again.ok() {
+        let why = again.errs.render(mem.str_bytes("output"));
+        let _ = io.write_all(2, why.as_slice());
+        let _ = io.write_all(2, all.as_slice());
+    }
+    debug.assert(again.ok(), "the output loads");
+    let mut at: usize = 0;
+    let last = mem.str_bytes("\nfn @7 ");
+    while !(&all.as_slice()[at..at + last.len()]).eq(last) {
+        at = at + 1;
+    }
+    let text = vec.Vec.from_slice(&all.as_slice()[at + 1..all.len()]);
+    let loads = times(text.as_slice(), " = load ");
+    let stores = times(text.as_slice(), "  store () ");
+    return Out.{ text: text, loads: loads, stores: stores };
+}
+
+pub fn gives(name: &str, xs: &[&str], loads: u32, stores: u32) -> bool {
+    let o = body(name, xs, 1);
+    let ok = o.loads == loads && o.stores == stores;
+    if !ok { let _ = io.write_all(2, o.text.as_slice()); }
+    return ok;
+}
+
+fn keeps(name: &str, xs: &[&str]) -> bool {
+    let old = body(name, xs, 0);
+    let new = body(name, xs, 1);
+    let ok = old.loads == new.loads && old.stores == new.stores;
+    if !ok { let _ = io.write_all(2, new.text.as_slice()); }
+    return ok;
+}
+
+test fn d1_the_slot_itself() {
+    let o = body("m.f() -> t0 {\n", &["b0():", "  %0 = slot t7", "  store () %0 1", "  %1 = load t0 %0", "  store () %0 2", "  %2 = load t0 %0", "  %3 = shl.wrap t0 %1 8", "  %4 = or t0 %3 %2", "  ret %4"], 1);
+    debug.assert(o.loads == 0 && o.stores == 0 && has(&o, "ret 258"), "each load gives the store before it");
+}
+
+test fn d2_a_compare_does_not_escape() {
+    debug.assert(gives("m.f(t8) -> t0 {\n", &["b0(%0: t8):", "  %1 = slot t7", "  store () %1 1", "  %2 = cast t8 %1", "  %3 = eq t1 %2 %0", "  call () @0", "  %4 = load t0 %1", "  cbr %3 b1() b2()", "b1():", "  ret %4", "b2():", "  ret 0"], 0, 1), "the call cannot write the slot, the compare still names it");
+}
+
+test fn d3_a_word_made_by_address_steps_and_casts() {
+    let o = body("m.f() -> t0 {\n", &["b0():", "  %0 = slot t5", "  %1 = addr.field t7 %0 1", "  store () %1 1", "  %2 = cast t34 %0", "  %3 = addr.field t8 %2 1", "  store () %3 2", "  %4 = load t0 %1", "  ret %4"], 1);
+    debug.assert(o.loads == 0 && has(&o, "ret 2"), "one place by two casts");
+    let o = body("m.f() -> t0 {\n", &["b0():", "  %0 = slot t7", "  store () %0 1", "  %1 = cast t39 %0", "  store () %1 2", "  %2 = load t0 %0", "  ret %2"], 1);
+    debug.assert(o.loads == 1 && o.stores == 2, "a cast to another pointee is somewhere below the slot");
+    let o = body("m.f() -> t0 {\n", &["b0():", "  %0 = slot t5", "  %1 = addr.field t7 %0 1", "  store () %1 1", "  %2 = cast t2 %0", "  %3 = add.wrap t2 %2 8", "  %4 = cast t8 %3", "  store () %4 2", "  call () @0", "  %5 = load t0 %1", "  ret %5"], 1);
+    debug.assert(o.loads == 1 && o.stores == 2, "an address made of a number");
+}
+
+test fn d4_an_address_through_an_edge() {
+    let o = body("m.f(t1, t7) -> t0 {\n", &["b0(%0: t1, %1: t7):", "  %2 = slot t7", "  store () %2 1", "  cbr %0 b1(%2) b1(%1)", "b1(%3: t7):", "  store () %3 2", "  %4 = load t0 %2", "  ret %4"], 1);
+    debug.assert(o.loads == 1 && o.stores == 2, "a block param may be the slot");
+}
+
+test fn d5_a_word_after_other_arithmetic() {
+    let o = body("m.f(t2) -> t0 {\n", &["b0(%0: t2):", "  %1 = slot t7", "  store () %1 1", "  %2 = cast t2 %1", "  %3 = xor t2 %2 %0", "  %4 = xor t2 %3 %0", "  %5 = cast t8 %4", "  store () %5 2", "  %6 = load t0 %1", "  ret %6"], 1);
+    debug.assert(o.loads == 1 && o.stores == 2, "a masked address is an escape");
+}
+
+test fn d6_a_stored_address() {
+    let o = body("m.f(t33) -> t0 {\n", &["b0(%0: t33):", "  %1 = slot t7", "  store () %1 1", "  store () %0 %1", "  call () @0", "  %2 = load t0 %1", "  ret %2"], 1);
+    debug.assert(o.loads == 1 && o.stores == 2, "a call may write through the stored word");
+}
+
+test fn d7_an_address_loaded_from_a_slot() {
+    let o = body("m.f() -> t0 {\n", &["b0():", "  %0 = slot t7", "  %1 = slot t33", "  store () %0 1", "  store () %1 %0", "  %2 = load t7 %1", "  store () %2 2", "  %3 = load t0 %0", "  ret %3"], 1);
+    debug.assert(!has(&o, "ret 1"), "the word comes back out of the holding slot");
+}
+
+test fn d8_other_memory_operations() {
+    debug.assert(gives("m.f(t26, t2) -> t0 {\n", &["b0(%0: t26, %9: t2):", "  %1 = slot t7", "  store () %1 1", "  %2 = cast t25 %1", "  intrinsic.copy_bytes () %2 %0 %9", "  %3 = load t0 %1", "  ret %3"], 1, 1), "a copy writes the slot");
+    debug.assert(gives("m.f(t25, t2) -> t0 {\n", &["b0(%0: t25, %9: t2):", "  %1 = slot t7", "  store () %1 1", "  %2 = cast t26 %1", "  intrinsic.copy_bytes () %0 %2 %9", "  ret 0"], 0, 1), "a copy reads the slot");
+    debug.assert(gives("m.f(t6, t25, t2) -> t0 {\n", &["b0(%0: t6, %1: t25, %9: t2):", "  %2 = cast t9 %0", "  %3 = load t0 %2", "  intrinsic.fill_bytes () %1 0 %9", "  %4 = load t0 %2", "  %5 = add.wrap t0 %3 %4", "  ret %5"], 1, 0), "nothing writes behind a shared param");
+    debug.assert(gives("m.f(t8, t25, t2) -> t0 {\n", &["b0(%0: t8, %1: t25, %9: t2):", "  %2 = load t0 %0", "  intrinsic.fill_bytes () %1 0 %9", "  %3 = load t0 %0", "  %4 = add.wrap t0 %2 %3", "  ret %4"], 2, 0), "a fill may write behind a raw pointer");
+}
+
+test fn d9_calls() {
+    debug.assert(gives("m.f() -> t0 {\n", &["b0():", "  %0 = slot t7", "  store () %0 1", "  call () @1 %0", "  store () %0 2", "  call () @0", "  %1 = load t0 %0", "  ret %1"], 1, 2), "a callee without a body keeps the address");
+    debug.assert(gives("m.f() -> t0 {\n", &["b0():", "  %0 = slot t7", "  store () %0 1", "  call () @5 %0", "  store () %0 2", "  call () @0", "  %1 = load t0 %0", "  ret %1"], 1, 2), "so does one that passes it on");
+    debug.assert(gives("m.f() -> t0 {\n", &["b0():", "  %0 = slot t7", "  store () %0 1", "  %1 = call t7 @4 %0", "  store () %1 2", "  %2 = load t0 %0", "  ret %2"], 1, 2), "a result may be the address");
+    debug.assert(gives("m.f() -> t0 {\n", &["b0():", "  %0 = slot t7", "  store () %0 1", "  call () @3 %0", "  %1 = load t0 %0", "  call () @0", "  %2 = load t0 %0", "  %3 = add.wrap t0 %1 %2", "  ret %3"], 1, 1), "a callee that writes and does not keep");
+    debug.assert(gives("m.f() -> t0 {\n", &["b0():", "  %0 = slot t7", "  store () %0 1", "  %1 = cast t6 %0", "  %2 = call t0 @2 %1", "  %3 = load t0 %0", "  %4 = add.wrap t0 %2 %3", "  ret %4"], 0, 1), "a callee that only reads");
+    debug.assert(gives("m.f(t8) -> t0 {\n", &["b0(%0: t8):", "  %2 = slot t7", "  %1 = load t0 %0", "  store () %2 1", "  %3 = cast t6 %2", "  %4 = call t0 @2 %3", "  %5 = load t0 %0", "  %6 = add.wrap t0 %4 %5", "  %7 = add.wrap t0 %1 %6", "  ret %7"], 1, 1), "nor does it write anything else");
+    debug.assert(gives("m.f(t27, t8) -> t0 {\n", &["b0(%0: t27, %1: t8):", "  %2 = load t0 %1", "  %3 = call.ind t0 %0", "  %4 = load t0 %1", "  %5 = add.wrap t0 %2 %4", "  %6 = add.wrap t0 %3 %5", "  ret %6"], 2, 0), "a call through a value writes");
+}
+
+test fn d9_a_shared_argument_is_not_written() {
+    debug.assert(gives("m.f() -> t0 {\n", &["b0():", "  %0 = slot t5", "  %1 = addr.field t7 %0 0", "  %2 = addr.field t7 %0 1", "  store () %1 1", "  store () %2 2", "  %3 = cast t6 %1", "  call () @6 %3 %2", "  %4 = load t0 %1", "  %5 = load t0 %2", "  %6 = add.wrap t0 %4 %5", "  ret %6"], 1, 2), "the field given as shared is known, the other is not");
+}
+
+test fn d10_the_holder_escapes() {
+    let o = body("m.f(t33) -> t0 {\n", &["b0(%0: t33):", "  %1 = slot t7", "  %2 = slot t29", "  store () %1 1", "  %3 = cast t6 %1", "  %4 = make t28 %3 5", "  store () %2 %4", "  %5 = cast t2 %2", "  %6 = cast t8 %5", "  %7 = cast t7 %6", "  call () @1 %7", "  %8 = load t0 %1", "  ret %8"], 1);
+    debug.assert(o.loads == 1 && has(&o, "= load t"), "a callee reaches the slot through its holder");
+}
+
+const TWICE: [&str; 7] = ["b0(%0: t6):", "  %1 = load t0 %0", "  call () @0", "  %2 = load t0 %0", "  %3 = xor t0 %1 5", "  %4 = add.wrap t0 %3 %2", "  ret %4"];
+const TWICE_RAW: [&str; 7] = ["b0(%0: t9):", "  %1 = load t0 %0", "  call () @0", "  %2 = load t0 %0", "  %3 = xor t0 %1 5", "  %4 = add.wrap t0 %3 %2", "  ret %4"];
+const TWICE_MUT: [&str; 7] = ["b0(%0: t7):", "  %1 = load t0 %0", "  call () @0", "  %2 = load t0 %0", "  %3 = xor t0 %1 5", "  %4 = add.wrap t0 %3 %2", "  ret %4"];
+
+fn twice(name: &str) -> u32 {
+    return body(name, &TWICE, 1).loads;
+}
+
+test fn protected_params_and_the_four_exceptions() {
+    debug.assert(twice("m.f(t6) -> t0 {\n") == 1, "a shared param");
+    debug.assert(twice("m.f<t0>(t6) -> t0 {\n") == 1, "a generic pointee");
+    debug.assert(twice("m.f<t6>(t6) -> t0 {\n") == 2, "a param whose type is a generic argument");
+    debug.assert(twice("drop_glue<t0>(t6) -> t0 {\n") == 2, "drop glue");
+    debug.assert(twice("runtime.alloc.f(t6) -> t0 {\n") == 2, "the allocator");
+    debug.assert(body("m.f(t9) -> t0 {\n", &TWICE_RAW, 1).loads == 2, "a raw pointer");
+    debug.assert(body("m.f(t7) -> t0 {\n", &TWICE_MUT, 1).loads == 2, "an exclusive param by default");
+    debug.assert(body("m.f(t7) -> t0 {\n", &TWICE_MUT, 2).loads == 1, "an exclusive param at level 2");
+    debug.assert(body("drop_glue<t0>(t7) -> t0 {\n", &TWICE_MUT, 2).loads == 2, "drop glue at level 2");
+}
+
+fn env_loads(name: &str, more: &str) -> u32 {
+    return body(name, &["b0(%0: t29):", "  %1 = addr.field t7 %0 1", "  %2 = load t0 %1", "  call () @0", "  %3 = load t0 %1", "  %4 = xor t0 %2 5", "  %5 = add.wrap t0 %4 %3", "  ret %5", more], 2).loads;
+}
+
+test fn the_environment_of_a_closure_is_not_protected() {
+    let maker = "}\nfn @8 m.g(t29) -> t27 {\nb0(%0: t29):\n  %1 = fn.make t27 @7 %0\n  ret %1";
+    let taker = "}\nfn @8 m.g(t27) -> t27 {\nb0(%0: t27):\n  ret %0";
+    debug.assert(env_loads("m.f(t29) -> t0 {\n", taker) == 1, "an exclusive param of a fn");
+    debug.assert(env_loads("m.f(t29) -> t0 {\n", maker) == 2, "the environment of a made fn value");
+    debug.assert(env_loads("m.f.3(t29) -> t0 {\n", taker) == 2, "a closure body that nothing makes");
+}
+
+test fn cells_are_never_fixed() {
+    debug.assert(gives("m.f(t18) -> t0 {\n", &["b0(%0: t18):", "  %1 = addr.field t6 %0 0", "  %2 = load t0 %1", "  call () @0", "  %3 = load t0 %1", "  %4 = add.wrap t0 %2 %3", "  ret %4"], 1, 0), "a plain field beside a cell");
+    let cell = ["b0(%0: t18):", "  %1 = addr.field t23 %0 1", "  %2 = addr.field t6 %1 0", "  %3 = load t0 %2", "  %4 = load t0 %2", "  %5 = add.wrap t0 %3 %4", "  ret %5"];
+    debug.assert(gives("m.f(t18) -> t0 {\n", &cell, 2, 0), "a cell is read each time");
+    debug.assert(gives("m.f(t18) -> t0 {\n", &["b0(%0: t18):", "  %1 = load t17 %0", "  call () @0", "  %2 = load t17 %0", "  %3 = get t0 %1 0", "  %4 = get t0 %2 0", "  %5 = add.wrap t0 %3 %4", "  ret %5"], 2, 0), "a struct that holds a cell");
+    debug.assert(gives("m.f(t20) -> t0 {\n", &["b0(%0: t20):", "  %1 = addr.enum_field t6 %0 1 0", "  %2 = load t0 %1", "  %3 = load t0 %1", "  %4 = add.wrap t0 %2 %3", "  ret %4"], 2, 0), "every byte of an enum with a cell in a payload");
+    debug.assert(gives("m.f(t32) -> t0 {\n", &["b0(%0: t32):", "  %1 = addr.enum_field t6 %0 1 0", "  %2 = load t0 %1", "  %3 = load t0 %1", "  %4 = add.wrap t0 %2 %3", "  ret %4"], 1, 0), "a payload without one, nothing between");
+    debug.assert(gives("m.f(t32) -> t0 {\n", &["b0(%0: t32):", "  %1 = addr.enum_field t6 %0 1 0", "  %2 = load t0 %1", "  call () @0", "  %3 = load t0 %1", "  %4 = add.wrap t0 %2 %3", "  ret %4"], 2, 0), "an ended path is not fixed");
+}
+
+test fn elements_of_slices_and_sub_slices() {
+    let two = ["b0(%0: t15):", "  %1 = slice.len t2 %0", "  %2 = lt t1 5 %1", "  cbr %2 b1() b2()", "b1():", "  %3 = addr.elem t7 %0 3", "  %4 = load t0 %3", "  %5 = addr.elem t7 %0 2", "  store () %5 7", "  %6 = load t0 %3", "  %7 = shl.wrap t0 %4 8", "  %8 = add.wrap t0 %7 %6", "  ret %8", "b2():", "  ret 0"];
+    debug.assert(gives("m.f(t15) -> t0 {\n", &two, 1, 1), "two constant elements of one slice");
+    let sub = ["b0(%0: t15):", "  %1 = slice.len t2 %0", "  %2 = lt t1 7 %1", "  cbr %2 b1() b2()", "b1():", "  %3 = addr.elem t7 %0 3", "  %4 = load t0 %3", "  %5 = addr.elem t7 %0 2", "  %6 = cast t8 %5", "  %7 = slice.make t15 %6 4", "  %8 = addr.elem t7 %7 1", "  store () %8 7", "  %9 = load t0 %3", "  %10 = shl.wrap t0 %4 8", "  %11 = add.wrap t0 %10 %9", "  ret %11", "b2():", "  ret 0"];
+    debug.assert(gives("m.f(t15) -> t0 {\n", &sub, 2, 1), "element 1 of xs[2..6] is element 3 of xs");
+    let any = ["b0(%0: t12, %1: t2):", "  %2 = addr.elem t7 %0 3", "  %3 = load t0 %2", "  check.bounds () %1 4", "  %4 = addr.elem t7 %0 %1", "  store () %4 7", "  %5 = load t0 %2", "  %6 = shl.wrap t0 %3 8", "  %7 = add.wrap t0 %6 %5", "  ret %7"];
+    debug.assert(gives("m.f(t12, t2) -> t0 {\n", &any, 2, 1), "an unknown element is any element");
+}
+
+test fn a_store_to_a_whole_hits_its_parts_and_a_part_its_whole() {
+    let o = body("m.f(t5, t3) -> t0 {\n", &["b0(%0: t5, %1: t3):", "  %2 = addr.field t7 %0 1", "  %3 = load t0 %2", "  store () %0 %1", "  %4 = load t0 %2", "  %5 = add.wrap t0 %3 %4", "  ret %5"], 1);
+    debug.assert(o.loads == 2, "the struct is written");
+    let o = body("m.f(t5) -> t3 {\n", &["b0(%0: t5):", "  %1 = load t3 %0", "  %2 = addr.field t7 %0 1", "  %3 = get t0 %1 0", "  store () %2 %3", "  %4 = load t3 %0", "  ret %4"], 1);
+    debug.assert(o.loads == 2, "its second field is written");
+}
+
+test fn other_threads_and_statics() {
+    let two = ["b0():", "  %0 = intrinsic.static_addr t9 0", "  %1 = load t0 %0", "  %2 = intrinsic.static_addr t9 0", "  %3 = load t0 %2", "  %4 = add.wrap t0 %1 %3", "  ret %4"];
+    debug.assert(gives("m.f() -> t0 {\n", &two, 1, 0), "one static by two addresses");
+    let call = ["b0():", "  %0 = intrinsic.static_addr t9 0", "  %1 = load t0 %0", "  call () @0", "  %2 = load t0 %0", "  %3 = add.wrap t0 %1 %2", "  ret %3"];
+    debug.assert(gives("m.f() -> t0 {\n", &call, 2, 0), "a static after a call");
+}
+
+test fn a_text_without_places_stays_as_it_is() {
+    debug.assert(keeps("m.f(t23) -> t0 {\n", &["b0(%0: t23):", "  %1 = addr.field t6 %0 0", "  %2 = load t0 %1", "  call () @0", "  %3 = load t0 %1", "  %4 = add.wrap t0 %2 %3", "  ret %4"]), "only a cell is read");
+}

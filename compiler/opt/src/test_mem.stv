@@ -1,0 +1,216 @@
+import clean;
+import decide;
+import expand;
+import mem as phase_mem;
+import memfacts;
+import phase;
+import sites;
+import summary;
+import test_big;
+import test_memfacts;
+import wides;
+import ir.bytes;
+import ir.load;
+import ir.model;
+import std.atomic;
+import std.debug;
+import std.io;
+import std.vec;
+
+const NONE: u32 = memfacts.NONE;
+
+fn says(o: &test_memfacts.Out, loads: u32, stores: u32, what: &[&str]) -> bool {
+    let mut ok = o.loads == loads && o.stores == stores;
+    for k in 0..what.len() {
+        if !test_memfacts.has(o, what[k]) { ok = false; }
+    }
+    if !ok { let _ = io.write_all(2, o.text.as_slice()); }
+    return ok;
+}
+
+test fn a_slot_written_in_two_arms_is_a_block_param() {
+    let o = test_memfacts.body("m.f(t1, t0) -> t0 {\n", &["b0(%0: t1, %1: t0):", "  %2 = slot t7", "  cbr %0 b1() b2()", "b1():", "  %3 = add.wrap t0 %1 1", "  store () %2 %3", "  br b3()", "b2():", "  %4 = xor t0 %1 9", "  %5 = xor t0 %4 %1", "  %6 = mul.wrap t0 %5 %1", "  %7 = mul.wrap t0 %6 %6", "  store () %2 %7", "  br b3()", "b3():", "  %8 = load t0 %2", "  ret %8"], 1);
+    debug.assert(says(&o, 0, 0, &["b3(%7: t0):\n  ret %7"]), "one param, no slot");
+}
+
+test fn a_slot_of_a_loop_is_a_param_of_its_head() {
+    let o = test_memfacts.body("m.f(t0) -> t0 {\n", &["b0(%0: t0):", "  %1 = slot t5", "  %2 = make t3 0 7", "  store () %1 %2", "  br b1()", "b1():", "  %3 = addr.field t7 %1 0", "  %4 = load t0 %3", "  %5 = add.wrap t0 %4 1", "  %6 = addr.field t7 %1 0", "  store () %6 %5", "  %7 = lt t1 %5 %0", "  cbr %7 b1() b2()", "b2():", "  %8 = load t3 %1", "  %9 = get t0 %8 0", "  %10 = get t0 %8 1", "  %11 = add.wrap t0 %9 %10", "  ret %11"], 1);
+    debug.assert(says(&o, 0, 0, &["b1(%1: t0):", " 7\n"]), "the counter is a param, the other field a constant");
+}
+
+test fn a_load_before_any_store_stays() {
+    let o = test_memfacts.body("m.f(t1, t0) -> t0 {\n", &["b0(%0: t1, %1: t0):", "  %2 = slot t7", "  cbr %0 b1() b2()", "b1():", "  store () %2 %1", "  br b2()", "b2():", "  %3 = load t0 %2", "  ret %3"], 1);
+    debug.assert(o.loads <= 1 && !test_memfacts.has(&o, "ret %1"), "no value is made up for the other arm");
+}
+
+test fn a_large_value_is_no_block_param() {
+    let o = test_memfacts.body("m.f(t1, t10, t10) -> t0 {\n", &["b0(%0: t1, %1: t10, %2: t10):", "  %3 = slot t12", "  cbr %0 b1() b2()", "b1():", "  store () %3 %1", "  br b3()", "b2():", "  store () %3 %2", "  br b3()", "b3():", "  %4 = load t10 %3", "  %5 = get t0 %4 1", "  ret %5"], 1);
+    debug.assert(!test_memfacts.has(&o, "b3(%3: t") || test_memfacts.has(&o, ": t0):"), "no array on an edge");
+}
+
+test fn a_side_path_loads_again_and_the_main_path_does_not() {
+    let xs = ["b0(%0: t5, %1: t0):", "  br b1(0)", "b1(%2: t0):", "  %3 = addr.field t7 %0 1", "  %4 = load t0 %3", "  %5 = lt t1 %4 4", "  cbr %5 b2() b3()", "b2():", "  %6 = addr.field t7 %0 0", "  call () @3 %6", "  br b3()", "b3():", "  %7 = addr.field t7 %0 1", "  %8 = load t0 %7", "  %9 = shr t0 %8 1", "  %10 = addr.field t7 %0 1", "  store () %10 %9", "  %11 = add.wrap t0 %2 1", "  %12 = lt t1 %11 %1", "  cbr %12 b1(%11) b4()", "b4():", "  ret %9"];
+    let o = test_memfacts.body("m.f(t5, t0) -> t0 {\n", &xs, 1);
+    debug.assert(says(&o, 2, 1, &["= load "]), "one load in front of the loop, one behind the call");
+    let head = test_memfacts.at(&o, "\nb1(");
+    debug.assert(test_memfacts.at(&o, " = load ") < head, "the first stands in front of the loop");
+}
+
+test fn a_field_moves_in_front_of_its_loop_and_a_guarded_element_does_not() {
+    let field = ["b0(%0: t4, %1: t0):", "  br b1(0, 0)", "b1(%2: t0, %3: t0):", "  %4 = add t0 %2 1", "  %5 = addr.field t6 %0 1", "  %6 = load t0 %5", "  %7 = xor t0 %3 %6", "  call () @0", "  %8 = lt t1 %4 %1", "  cbr %8 b1(%4, %7) b2()", "b2():", "  ret %7"];
+    let o = test_memfacts.body("m.f(t4, t0) -> t0 {\n", &field, 1);
+    debug.assert(o.loads == 1 && test_memfacts.at(&o, " = load ") < test_memfacts.at(&o, "\nb1("), "a field of a shared param is present");
+    let element = ["b0(%0: t14, %1: t0, %2: t2):", "  br b1(0, 0)", "b1(%3: t0, %4: t0):", "  %5 = slice.len t2 %0", "  %6 = lt t1 %2 %5", "  cbr %6 b2() b3(%4)", "b2():", "  %7 = addr.elem t6 %0 %2", "  %8 = load t0 %7", "  %9 = xor t0 %4 %8", "  br b3(%9)", "b3(%10: t0):", "  %11 = add t0 %3 1", "  %12 = lt t1 %11 %1", "  cbr %12 b1(%11, %10) b4()", "b4():", "  ret %10"];
+    let o = test_memfacts.body("m.f(t14, t0, t2) -> t0 {\n", &element, 1);
+    debug.assert(o.loads == 1 && test_memfacts.at(&o, " = load ") > test_memfacts.at(&o, "\nb2("), "an element is loaded where the test allows it");
+    let raw = ["b0(%0: t9, %1: t0):", "  br b1(0, 0)", "b1(%2: t0, %3: t0):", "  %4 = add t0 %2 1", "  %5 = load t0 %0", "  %6 = xor t0 %3 %5", "  %7 = lt t1 %4 %1", "  cbr %7 b1(%4, %6) b2()", "b2():", "  ret %6"];
+    let o = test_memfacts.body("m.f(t9, t0) -> t0 {\n", &raw, 1);
+    debug.assert(o.loads == 1 && test_memfacts.at(&o, " = load ") > test_memfacts.at(&o, "\nb1("), "nothing says that a raw pointer may be read before the trap");
+}
+
+test fn a_loop_that_writes_the_field_keeps_the_load() {
+    let xs = ["b0(%0: t5, %1: t0):", "  br b1(0, 0)", "b1(%2: t0, %3: t0):", "  %4 = add t0 %2 1", "  %5 = addr.field t7 %0 1", "  %6 = load t0 %5", "  %7 = xor t0 %3 %6", "  call () @0", "  %8 = lt t1 %4 %1", "  cbr %8 b1(%4, %7) b2()", "b2():", "  ret %7"];
+    let o = test_memfacts.body("m.f(t5, t0) -> t0 {\n", &xs, 1);
+    debug.assert(o.loads == 1 && test_memfacts.at(&o, " = load ") > test_memfacts.at(&o, "\nb1("), "the call may write behind an exclusive param");
+}
+
+test fn an_element_of_a_loaded_array_is_loaded_alone() {
+    let xs = ["b0(%0: t11, %1: t2):", "  %2 = load t10 %0", "  %3 = get t0 %2 %1 !0", "  ret %3"];
+    let o = test_memfacts.body("m.f(t11, t2) -> t0 {\n", &xs, 1);
+    debug.assert(says(&o, 1, 0, &["check.bounds () %1 4 !0"]), "the check keeps the place of the get");
+    let two = ["b0(%0: t12, %1: t2):", "  %2 = load t10 %0", "  %3 = addr.elem t7 %0 1", "  store () %3 5", "  %4 = get t0 %2 %1 !0", "  ret %4"];
+    let o = test_memfacts.body("m.f(t12, t2) -> t0 {\n", &two, 1);
+    debug.assert(says(&o, 1, 1, &["= get t"]) && !test_memfacts.has(&o, "check.bounds"), "a store between the two keeps the copy");
+    let fixed = ["b0(%0: t11, %1: t2, %2: t1):", "  %3 = load t10 %0", "  cbr %2 b1() b2()", "b1():", "  call () @0", "  %4 = get t0 %3 %1 !0", "  ret %4", "b2():", "  ret 0"];
+    let o = test_memfacts.body("m.f(t11, t2, t1) -> t0 {\n", &fixed, 1);
+    debug.assert(says(&o, 1, 0, &["check.bounds () %1 4 !0"]) && !test_memfacts.has(&o, "= get "), "behind a shared param no call comes between");
+}
+
+test fn a_large_part_of_a_loop_value_is_taken_once() {
+    let xs = ["b0(%0: t2, %16: t44):", "  %1 = slot t7", "  %2 = load t0 %1", "  br b1(0, %16)", "b1(%3: t2, %4: t44):", "  br b2(0, 0)", "b2(%5: t2, %6: t0):", "  %7 = get t10 %4 0", "  %8 = get t0 %7 %5 !0", "  %9 = add.wrap t0 %6 %8", "  %10 = add.wrap t2 %5 1", "  %11 = lt t1 %10 4", "  cbr %11 b2(%10, %9) b3()", "b3():", "  %12 = make t10 %9 %9 1 2", "  %13 = make t44 %12", "  %14 = add.wrap t2 %3 1", "  %15 = lt t1 %14 %0", "  cbr %15 b1(%14, %13) b4()", "b4():", "  %17 = add.wrap t0 %9 %2", "  ret %17"];
+    let o = test_memfacts.body("m.f(t2, t44) -> t0 {\n", &xs, 1);
+    let at = test_memfacts.at(&o, " = get t");
+    debug.assert(at > test_memfacts.at(&o, "\nb1(") && at < test_memfacts.at(&o, "\nb2("), "the copy stands in the outer loop");
+}
+
+test fn a_slot_that_nothing_reads_goes() {
+    let o = test_memfacts.body("m.f(t0) -> t0 {\n", &["b0(%0: t0):", "  %1 = slot t5", "  %2 = addr.field t7 %1 0", "  store () %2 %0", "  %3 = addr.field t7 %1 1", "  store () %3 5", "  %4 = load t0 %2", "  ret %4"], 1);
+    debug.assert(says(&o, 0, 0, &["ret %0"]) && !test_memfacts.has(&o, "slot"), "stores and slot are gone");
+}
+
+test fn the_address_of_elements_stays_a_loaded_value() {
+    let xs = ["b0(%0: t45, %1: t2):", "  br b1(0)", "b1(%2: t2):", "  %3 = load t8 %0", "  %4 = addr.elem t8 %3 %2", "  store () %4 7", "  %5 = lt t1 %2 9", "  cbr %5 b2() b3()", "b2():", "  call () @0", "  br b3()", "b3():", "  %6 = load t8 %0", "  %7 = addr.elem t8 %6 %2", "  store () %7 8", "  %8 = add.wrap t2 %2 1", "  %9 = lt t1 %8 %1", "  cbr %9 b1(%8) b4()", "b4():", "  ret"];
+    let o = test_memfacts.body("m.f(t45, t2) {\n", &xs, 1);
+    debug.assert(!test_memfacts.has(&o, ": t8"), "no block param holds a raw element pointer");
+}
+
+fn wide(n: u32) -> vec.Vec<u8> {
+    let mut o = vec.Vec::<u8>.new();
+    bytes.push_str(&mut o, "stave.ir 4 \"x86_64-linux-v2\" release checked\ntype t0 int u 64\ntype t1 array t0 2000\ntype t2 ref t1\ntype t3 ref t0\nfn @0 m.any() symbol \"any\"\nfn @1 m.f(t2) {\nb0(%0: t2):\n");
+    let mut v: u32 = 1;
+    for turn in 0..2u32 {
+        for k in 0..n {
+            bytes.push_str(&mut o, "  %");
+            bytes.push_u32(&mut o, v);
+            bytes.push_str(&mut o, " = addr.elem t3 %0 ");
+            bytes.push_u32(&mut o, k);
+            bytes.push_str(&mut o, "\n  %");
+            bytes.push_u32(&mut o, v + 1);
+            bytes.push_str(&mut o, " = load t0 %");
+            bytes.push_u32(&mut o, v);
+            bytes.push_str(&mut o, "\n");
+            v = v + 2;
+        }
+        if turn == 0 { bytes.push_str(&mut o, "  call () @0\n"); }
+    }
+    bytes.push_str(&mut o, "  ret\n}\n");
+    return o;
+}
+
+struct Probe {
+    steps: atomic.U64,
+    loads: atomic.U32,
+}
+
+view struct Mem {
+    m: &model.Module,
+    cl: &clean.Classes,
+    ix: &wides.Index,
+    sum: &summary.Sums,
+    at: &sites.Sites,
+    ty: &memfacts.Types,
+    lim: &decide.Limits,
+    out: &Probe,
+    off: &[bool],
+}
+
+impl clean.BodyPhase<phase.Work> for Mem {
+    fn work(&self) -> phase.Work {
+        return phase.Work.new();
+    }
+
+    fn run(&self, b: &mut clean.Body, _m: &model.Module, f: u32, w: &mut phase.Work) -> bool {
+        let cx = phase.Cx.{ m: self.m, cl: self.cl, ix: self.ix, sum: self.sum, sites: self.at, ty: self.ty, lim: self.lim, off: self.off };
+        let got = phase_mem.run(b, &cx, f, w, false);
+        let _ = self.out.steps.fetch_add(w.taken());
+        let mut n: u32 = 0;
+        for i in 0..b.i_op.len() {
+            if b.i_live.as_slice()[i] && b.i_op.as_slice()[i] == memfacts.LOAD { n = n + 1; }
+        }
+        let _ = self.out.loads.fetch_add(n);
+        return got;
+    }
+}
+
+fn with_cell(src: &[u8]) -> vec.Vec<u8> {
+    let mut o = vec.Vec::<u8>.new();
+    let mut at: usize = 0;
+    while src[at] != 10 {
+        at = at + 1;
+    }
+    o.extend_from_slice(&src[0..at + 1]);
+    bytes.push_str(&mut o, "decl d0 struct std.cell.UnsafeCell\n");
+    let mut k = at + 1;
+    while !(src[k] == 102 && src[k + 1] == 110 && src[k + 2] == 32) {
+        k = k + 1;
+    }
+    o.extend_from_slice(&src[at + 1..k]);
+    bytes.push_str(&mut o, "cell d0\n");
+    o.extend_from_slice(&src[k..src.len()]);
+    return o;
+}
+
+fn measured(text: &[u8]) -> (u64, u32, usize) {
+    let src = with_cell(text);
+    let mut ld = load.load(src.as_slice());
+    debug.assert(ld.ok(), "the text loads");
+    let n = ld.m.ins_op.len();
+    let sum = summary.build(&ld.m);
+    let cl = clean.classes(&ld.m);
+    let p = expand.Plan.none();
+    let at = sites.build(&mut ld.m, &p, &cl);
+    let ix = wides.index(&ld.m.wide);
+    let ty = memfacts.types(&ld.m);
+    let lim = decide.Limits.table();
+    let out = Probe.{ steps: atomic.U64.new(0), loads: atomic.U32.new(0) };
+    let off = vec.Vec::<bool>.new();
+    let cuts = [0usize, ld.m.fns()];
+    let ph = Mem.{ m: &ld.m, cl: &cl, ix: &ix, sum: &sum, at: &at, ty: &ty, lim: &lim, out: &out, off: off.as_slice() };
+    let _ = clean.over::<phase.Work, Mem>(&ld.m, &p, &cl, &ix, &cuts, &clean.WAKES, &ph);
+    return (out.steps.load(), out.loads.load(), n);
+}
+
+test fn places_past_the_limit_are_unknown_and_the_rest_still_gains() {
+    let (_, loads, _) = measured(wide(400).as_slice());
+    if loads != 400 { let _ = io.write_all(2, (f"{loads} loads\n").as_bytes()); }
+    debug.assert(loads == 400, "all loads behind the call are known");
+    let (_, loads, _) = measured(wide(700).as_slice());
+    debug.assert(loads == 1400 - memfacts.MOST, "the first 512 places gain");
+}
+
+test fn the_phase_is_linear_on_a_body_of_100000_instructions() {
+    let (steps, loads, n) = measured(test_big.big().as_slice());
+    if loads >= test_big.LOADS || steps > 60 * n as u64 { let _ = io.write_all(2, (f"{steps} steps for {n} instructions, {loads} loads\n").as_bytes()); }
+    debug.assert(n >= 100000 && loads < test_big.LOADS, "loads are reused");
+    debug.assert(steps <= 60 * n as u64, "at most 60 steps per instruction");
+}
