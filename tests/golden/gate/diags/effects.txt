@@ -551,6 +551,21 @@ drop_impl_std_instances.stv:23:13: error[E1402]: recursive call cycle `main.M.dr
   <ROOT>/std/vec.stv:LL:CC: next call of the cycle
   drop_impl_std_instances.stv:30:9: next call of the cycle
   fix: mark every fn of the recursion `rec fn` (its depth then has no static bound), or rewrite it as a loop
+=== conformance/effects/drop_order_neg.stv
+drop_order_neg.stv:25:16: error[E1401]: `main.g` denies `io`, but it reaches `runtime_x86_64.sys.sc3`, which makes a system call
+  drop_order_neg.stv:25:16: `main.g` must not have `io`
+  <ROOT>/std/vec.stv:LL:CC: call on the way
+  <ROOT>/std/vec.stv:LL:CC: call on the way
+  drop_order_neg.stv:15:12: call on the way
+  <ROOT>/std/io.stv:LL:CC: call on the way
+  <ROOT>/std/io.stv:LL:CC: call on the way
+  <ROOT>/runtime/os.stv:LL:CC: call on the way
+  drop_order_neg.stv:27:9: drop on the way
+  drop_order_neg.stv:27:9: drop on the way
+  <ROOT>/std/vec.stv:LL:CC: drop on the way
+  <ROOT>/std/vec.stv:LL:CC: drop on the way
+  <ROOT>/runtime/x86_64/sys.stv:LL:CC: `runtime_x86_64.sys.sc3` makes a system call here
+  fix: remove `io` from the deny clause, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 === conformance/effects/extern_call.stv
 extern_call.stv:11:35: error[E1401]: `main.g` denies `io`, but it reaches `main.puts`, which is an `extern` fn, which has every effect its `without` does not list
   extern_call.stv:11:35: `main.g` must not have `io`
