@@ -895,14 +895,23 @@ impl Cg {
         return Result.Ok(());
     }
 
+    pub fn gpool(&self) -> u32 {
+        return if self.rel then (GPOOL & ~self.an.own_g_mask) else GPOOL;
+    }
+
+    pub fn fpool(&self) -> u32 {
+        return if self.rel then (FPOOL & ~self.an.own_f_mask) else FPOOL;
+    }
+
     pub fn alloc_g(&mut self) -> Result<asm.Reg, Fault> {
-        let free = GPOOL & ~self.gocc & ~self.gtmp & ~self.gpin;
+        let pool = self.gpool();
+        let free = pool & ~self.gocc & ~self.gtmp & ~self.gpin;
         let mut r: u8 = NOREG;
         if free != 0 {
             let pref = free & 0x7e00u32;
             r = (if pref != 0 then pref else free).ctz() as% u8;
         } else {
-            r = Cg.lru(GPOOL & ~self.gpin & ~self.gtmp, &self.gstamp);
+            r = Cg.lru(pool & ~self.gpin & ~self.gtmp, &self.gstamp);
             if r == NOREG { return Result.Err(unsup("out of general registers")); }
             self.evict_g(r)?;
         }
@@ -911,13 +920,14 @@ impl Cg {
     }
 
     pub fn alloc_f(&mut self) -> Result<asm.VReg, Fault> {
-        let free = FPOOL & ~self.focc & ~self.ftmp & ~self.fpin;
+        let pool = self.fpool();
+        let free = pool & ~self.focc & ~self.ftmp & ~self.fpin;
         let mut r: u8 = NOREG;
         if free != 0 {
             let pref = free & 0x3fff_0000u32;
             r = (if pref != 0 then pref else free).ctz() as% u8;
         } else {
-            r = Cg.lru(FPOOL & ~self.fpin & ~self.ftmp, &self.fstamp);
+            r = Cg.lru(pool & ~self.fpin & ~self.ftmp, &self.fstamp);
             if r == NOREG { return Result.Err(unsup("out of FP registers")); }
             self.evict_f(r)?;
         }
@@ -1007,7 +1017,7 @@ impl Cg {
             Option.None => {}
         }
         let rn = r.num();
-        let free = (FPOOL & (1u32 << (rn as u32))) != 0 && self.fval[rn as usize] == NONE;
+        let free = (self.fpool() & (1u32 << (rn as u32))) != 0 && self.fval[rn as usize] == NONE;
         let mut d = r;
         if !free { d = self.alloc_f()?; }
         self.vec_move(d, r, vt)?;

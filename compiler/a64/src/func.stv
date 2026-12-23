@@ -576,11 +576,9 @@ fn edge_hint(g: &cg.Cg, blk: usize, k: u32) -> u8 {
         simple = simd.in_place(g, op, k, p);
     }
     if !simple { return cg.NOREG; }
-    // A call keeps neither `x18` nor a vector's upper half, so a result defined before a
-    // clobbering instruction of the block does not go to such a register.
     let kept = match g.vkind(p) {
-        analysis.Vk.Gpr(_) => rp != analysis.OWN_G_SCRATCH,
-        analysis.Vk.Fpr(_) => true,
+        analysis.Vk.Gpr(_) => analysis.is_saved_g(rp),
+        analysis.Vk.Fpr(_) => analysis.is_saved_f(rp),
         _ => false,
     };
     if !kept && g.an.clobber_follows(k) { return cg.NOREG; }

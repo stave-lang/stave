@@ -36,13 +36,20 @@ pub const INTS: u8 = profile.INT_SAVED_COUNT;
 pub const FLOATS: u8 = profile.FP_SAVED_COUNT;
 pub const OWN_G_SCRATCH: u8 = profile.OWN_G_SCRATCH;
 
-// The release register pools; `scratch`: with `x18`.
+pub fn is_saved_g(r: u8) -> bool {
+    return profile.is_saved_g(r);
+}
+
+pub fn is_saved_f(r: u8) -> bool {
+    return profile.is_saved_f(r);
+}
+
 pub fn pools(scratch: bool) -> regalloc.Pools {
     return regalloc.Pools.{
         int_saved: INTS,
-        int_scratch: if scratch then 1u8 else 0u8,
+        int_scratch: if scratch then profile.OWN_G_SCRATCH_COUNT else 0u8,
         float_saved: FLOATS,
-        float_scratch: 0,
+        float_scratch: profile.OWN_F_SCRATCH_COUNT,
         vec_saved: profile.VEC_SAVED_COUNT,
     };
 }
@@ -215,6 +222,8 @@ pub struct Analysis {
     pub x8_off: u32,
     pub args: vec.Vec<abi.Arg>,
     pub own: vec.Vec<u8>,
+    pub own_g_mask: u32,
+    pub own_f_mask: u32,
     pub own_first: vec.Vec<u32>,
     pub own_last: vec.Vec<u32>,
     pub uses: vec.Vec<u8>,
@@ -251,6 +260,7 @@ pub struct Analysis {
     pos: vec.Vec<u32>,
     class: vec.Vec<u8>,
     clobbers: vec.Vec<bool>,
+    reads_first: vec.Vec<bool>,
     flush_after: vec.Vec<u32>,
     want: vec.Vec<bool>,
 }
@@ -281,6 +291,8 @@ impl Analysis {
             x8_off: 0,
             args: vec.Vec::<abi.Arg>.new(),
             own: vec.Vec::<u8>.new(),
+            own_g_mask: 0,
+            own_f_mask: 0,
             own_first: vec.Vec::<u32>.new(),
             own_last: vec.Vec::<u32>.new(),
             uses: vec.Vec::<u8>.new(),
@@ -314,6 +326,7 @@ impl Analysis {
             pos: vec.Vec::<u32>.new(),
             class: vec.Vec::<u8>.new(),
             clobbers: vec.Vec::<bool>.new(),
+            reads_first: vec.Vec::<bool>.new(),
             flush_after: vec.Vec::<u32>.new(),
             want: vec.Vec::<bool>.new(),
         };
@@ -957,12 +970,19 @@ impl Analysis {
         }
         let vlo = m.fn_val_lo.as_slice()[bd.f] as usize;
         resize_fill(&mut self.clobbers, bd.ni, false);
+        resize_fill(&mut self.reads_first, bd.ni, false);
         for b in 0..bd.nb {
             let (il, ih) = bd.insts(m, b);
             for row in il..ih {
                 let idx = row - bd.ilo;
                 if idx >= self.clobbers.len() { continue; }
-                if clobbering(m, bd, tys, vlo, row) { self.clobbers.as_mut_slice()[idx] = true; }
+                if clobbering(m, bd, tys, vlo, row) {
+                    self.clobbers.as_mut_slice()[idx] = true;
+                    let op = m.ins_op.as_slice()[row];
+                    if op == tk.IR_T_KW_CALL || op == tk.IR_T_CALL_DOT_IND {
+                        self.reads_first.as_mut_slice()[idx] = true;
+                    }
+                }
             }
         }
     }
@@ -1055,15 +1075,17 @@ impl Analysis {
         return op != tk.IR_T_KW_CALL && op != tk.IR_T_CALL_DOT_IND;
     }
 
-    // The release plan over `emit`. Without `x18` when a block param would own it and take on an
-    // edge a value that the source block computes before a clobbering instruction: that value
-    // then crosses the call in memory, where a saved register of the param takes it at no store.
     fn release_plan(&self, m: &model.Module, f: usize, bd: &blocks.Body) -> regalloc.Assignment {
-        let mut asg = regalloc.assign(m, f, self.emit.as_slice(), self.class.as_slice(), self.clobbers.as_slice(), pools(true));
-        if self.scratch_param_stored(m, bd, asg.reg.as_slice()) {
-            asg = regalloc.assign(m, f, self.emit.as_slice(), self.class.as_slice(), self.clobbers.as_slice(), pools(false));
-        }
+        let mut asg = regalloc.assign_reads(m, f, self.emit.as_slice(), self.class.as_slice(), self.clobbers.as_slice(), self.reads_first.as_slice(), pools(true));
+        let retry = self.scratch_param_stored(m, bd, asg.reg.as_slice());
         drop_saves(&mut asg);
+        if retry {
+            let mut alt = regalloc.assign_reads(m, f, self.emit.as_slice(), self.class.as_slice(), self.clobbers.as_slice(), self.reads_first.as_slice(), pools(false));
+            drop_saves(&mut alt);
+            if spilled_ints(self.class.as_slice(), alt.reg.as_slice()) <= spilled_ints(self.class.as_slice(), asg.reg.as_slice()) {
+                asg = alt;
+            }
+        }
         return asg;
     }
 
@@ -1077,7 +1099,8 @@ impl Analysis {
                 let on = m.tgt_opnd_n.as_slice()[ti] as usize;
                 for j in 0..on {
                     let p = (p0 as usize) + j;
-                    if j >= (pn as usize) || p >= reg.len() || reg[p] != INTS { continue; }
+                    if j >= (pn as usize) || p >= reg.len() || p >= self.class.len() { continue; }
+                    if self.class.as_slice()[p] != regalloc.CLASS_INT || reg[p] == regalloc.NO_REG || reg[p] < INTS { continue; }
                     if m.opnd_kind.as_slice()[ol + j] != model.O_VALUE { continue; }
                     let a = m.opnd_id.as_slice()[ol + j] as usize;
                     if a >= reg.len() || reg[a] != regalloc.NO_REG { continue; }
@@ -1140,9 +1163,13 @@ impl Analysis {
             if r == regalloc.NO_REG {
                 self.own.push(NO_REG);
             } else if v < self.class.len() && self.class.as_slice()[v] == regalloc.CLASS_INT {
-                self.own.push(if r < INTS then 19u8 + r else OWN_G_SCRATCH);
+                let phys = if r < INTS then 19u8 + r else profile.own_g_scratch_reg(r - INTS);
+                self.own.push(phys);
+                self.own_g_mask = self.own_g_mask | (1u32 << (phys as u32));
             } else {
-                self.own.push(8u8 + (r % FLOATS));
+                let phys = if r < FLOATS then 8u8 + r else profile.own_f_scratch_reg(r - FLOATS);
+                self.own.push(phys);
+                self.own_f_mask = self.own_f_mask | (1u32 << (phys as u32));
             }
         }
         for r in 0..INTS {
@@ -1448,6 +1475,8 @@ impl Analysis {
         self.ins_lo = bd.ilo;
         self.flush_rows(m, &bd, tys);
         self.own.clear();
+        self.own_g_mask = 0;
+        self.own_f_mask = 0;
         self.own_first.clear();
         self.own_last.clear();
         self.uses.clear();
@@ -1500,9 +1529,15 @@ impl Analysis {
     }
 }
 
-// A value in `x18` that a clobbering instruction crosses would need a store before it and a load
-// after it, which the code generator does not make: it gets no register and lives in the cache
-// and its home instead.
+fn spilled_ints(class: &[u8], reg: &[u8]) -> usize {
+    let mut n: usize = 0;
+    let lim = if class.len() < reg.len() then class.len() else reg.len();
+    for v in 0..lim {
+        if class[v] == regalloc.CLASS_INT && reg[v] == regalloc.NO_REG { n = n + 1; }
+    }
+    return n;
+}
+
 fn drop_saves(asg: &mut regalloc.Assignment) {
     for k in 0..asg.saves_v.len() {
         let v = asg.saves_v.as_slice()[k] as usize;
