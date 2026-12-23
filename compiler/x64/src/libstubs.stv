@@ -1,0 +1,264 @@
+import abi;
+import asm;
+import cg;
+import inst;
+import stubs;
+import ir.bytes;
+import ir.model;
+import obj.image;
+import obj.stub;
+import std.mem;
+import std.vec;
+
+pub const ACQUIRE: &str = "runtime.lib.acquire";
+pub const ENTER: &str = "runtime.lib.enter";
+pub const RELEASE: &str = "runtime.lib.release";
+pub const REFUSED: &str = "runtime.lib.refused";
+pub const CPU_WORD: &str = "runtime.cpu.WORD";
+pub const RELOC_WORD: &str = "__stave_reloc_word";
+pub const HOST_CALL: &str = "__stave_call_on_host";
+
+pub const RUNTIME_EXPORTS: usize = 5;
+
+pub fn runtime_export(k: usize) -> (&str, &str) {
+    let names = ["stave_set_hooks", "stave_panic_count", "stave_last_panic_copy", "stave_last_panic_ptr", "stave_last_panic_len"];
+    let paths = ["runtime.lib.set_hooks", "runtime.lib.panic_count", "runtime.lib.last_panic_copy", "runtime.lib.last_panic_ptr", "runtime.lib.last_panic_len"];
+    return (names[k], paths[k]);
+}
+
+pub const HOST_SIDE: usize = 3 + RUNTIME_EXPORTS;
+
+pub fn host_side(k: usize) -> &str {
+    let entry = [ACQUIRE, RELEASE, REFUSED];
+    if k < 3 { return entry[k]; }
+    let (_, path) = runtime_export(k - 3);
+    return path;
+}
+
+pub const HOST_ARGS: usize = 5;
+pub const HOST_FN: asm.Gpr = asm.R9;
+
+const AVX_BIT: i64 = 1 << (asm.F_AVX as% i64);
+const FP_SAVE: i32 = 48;
+const RESULT_SAVE: u32 = 32;
+const MXCSR_CONTROL: i64 = 0xffc0;
+const MXCSR_DEFAULT: i64 = 0x1f80;
+const FPU_DEFAULT: i64 = 0x037f;
+
+static VZEROUPPER: [u8; 3] = [0xc5, 0xf8, 0x77];
+static STMXCSR_RBP: [u8; 4] = [0x0f, 0xae, 0x5d, 0xd0];
+static FNSTCW_RBP: [u8; 3] = [0xd9, 0x7d, 0xd4];
+static LDMXCSR_RBP: [u8; 4] = [0x0f, 0xae, 0x55, 0xd0];
+static FLDCW_RBP: [u8; 3] = [0xd9, 0x6d, 0xd4];
+static LDMXCSR_RSP: [u8; 4] = [0x0f, 0xae, 0x14, 0x24];
+static FLDCW_RSP: [u8; 3] = [0xd9, 0x2c, 0x24];
+static XORPS_XMM0: [u8; 3] = [0x0f, 0x57, 0xc0];
+
+pub struct Entry {
+    pub acquire: u32,
+    pub enter: u32,
+    pub release: u32,
+    pub refused: u32,
+}
+
+impl Copy for Entry {}
+
+pub fn missing(path: &str) -> cg.Fault {
+    let mut msg = vec.Vec::<u8>.new();
+    bytes.push_str(&mut msg, "a library without `");
+    bytes.push_str(&mut msg, path);
+    bytes.push_str(&mut msg, "`");
+    return cg.fault_bytes(cg.FK_UNSUPPORTED, msg);
+}
+
+pub fn fn_at(m: &model.Module, path: &str) -> Result<u32, cg.Fault> {
+    for f in 0..m.fns() {
+        if m.has_body(f) && m.fn_path.row(f).eq(mem.str_bytes(path)) { return Result.Ok(f as% u32); }
+    }
+    return Result.Err(missing(path));
+}
+
+pub fn roots(m: &model.Module) -> Result<vec.Vec<u32>, cg.Fault> {
+    let mut out = vec.Vec::<u32>.new();
+    for f in 0..m.fns() {
+        if m.has_body(f) && m.fn_flags.as_slice()[f] & model.F_SYMBOL != 0 { out.push(f as% u32); }
+    }
+    for k in 0..HOST_SIDE { out.push(fn_at(m, host_side(k))?); }
+    out.push(fn_at(m, ENTER)?);
+    out.push(fn_at(m, "runtime.panic.trap")?);
+    return Result.Ok(out);
+}
+
+pub fn body_at(m: &model.Module, path: &str, func_sym: &[u32]) -> Result<u32, cg.Fault> {
+    return Result.Ok(func_sym[fn_at(m, path)? as usize]);
+}
+
+pub fn entry_of(m: &model.Module, func_sym: &[u32]) -> Result<Entry, cg.Fault> {
+    return Result.Ok(Entry.{
+        acquire: body_at(m, ACQUIRE, func_sym)?,
+        enter: body_at(m, ENTER, func_sym)?,
+        release: body_at(m, RELEASE, func_sym)?,
+        refused: body_at(m, REFUSED, func_sym)?,
+    });
+}
+
+pub fn cpu_word(m: &model.Module, static_sym: &[u32]) -> Result<u32, cg.Fault> {
+    for k in 0..static_sym.len() {
+        if m.st_path.row(k).eq(mem.str_bytes(CPU_WORD)) { return Result.Ok(static_sym[k]); }
+    }
+    return Result.Err(missing(CPU_WORD));
+}
+
+pub fn clear_upper(a: &mut asm.Asm, word: u32) -> Result<(), cg.Fault> {
+    let skip = a.new_label();
+    cg.ck(a.test_ri(asm.Size.B, asm.Rm.M(asm.Mem.rip_sym(word, 0)), AVX_BIT))?;
+    cg.ck(a.jcc(asm.Cond.E, skip))?;
+    a.raw(&VZEROUPPER);
+    return cg.ck(a.bind(skip));
+}
+
+pub fn reloc_word(img: &mut image.Image) -> Result<u32, cg.Fault> {
+    let zero = [0u8; 8];
+    let id = stubs.rodata(img, mem.str_bytes(RELOC_WORD), &zero, 8)?;
+    let _ = img.add_reloc(0, image.R_ABS64, id, 0);
+    return Result.Ok(id);
+}
+
+pub fn host_call(img: &mut image.Image, lib: cg.Lib) -> Result<u32, cg.Fault> {
+    let mut a = asm.Asm.new();
+    a.mov_rr(asm.Size.Q, asm.R11, asm.RSP);
+    a.mov_rr(asm.Size.Q, asm.R10, asm.RSP);
+    cg.ck(a.alu_ri(inst.AluOp.And, asm.Size.Q, asm.R10, 0 - lib.region()))?;
+    cg.ck(a.mov_rm(asm.Size.Q, asm.RSP, asm.Mem.base(asm.R10, stub.CTX_HOST_SP as% i32)))?;
+    cg.ck(a.alu_ri(inst.AluOp.And, asm.Size.Q, asm.RSP, -16))?;
+    cg.ck(a.alu_ri(inst.AluOp.Sub, asm.Size.Q, asm.RSP, 8))?;
+    a.push(asm.R11);
+    cg.ck(a.call_rm(asm.Rm.R(HOST_FN)))?;
+    a.pop(asm.RSP);
+    a.ret();
+    let code = stubs.finish(a)?;
+    return stubs.func(img, mem.str_bytes(HOST_CALL), &code);
+}
+
+fn unless_default_fp(a: &mut asm.Asm, other: asm.Label) -> Result<(), cg.Fault> {
+    cg.ck(a.mov_rm(asm.Size.D, asm.R11, asm.Mem.base(asm.RBP, 0 - FP_SAVE)))?;
+    cg.ck(a.alu_ri(inst.AluOp.And, asm.Size.D, asm.R11, MXCSR_CONTROL))?;
+    cg.ck(a.alu_ri(inst.AluOp.Cmp, asm.Size.D, asm.R11, MXCSR_DEFAULT))?;
+    cg.ck(a.jcc(asm.Cond.Ne, other))?;
+    cg.ck(a.movzx(asm.Size.D, asm.R11, asm.Size.W, asm.Rm.M(asm.Mem.base(asm.RBP, 4 - FP_SAVE))))?;
+    cg.ck(a.alu_ri(inst.AluOp.Cmp, asm.Size.D, asm.R11, FPU_DEFAULT))?;
+    return cg.ck(a.jcc(asm.Cond.Ne, other));
+}
+
+fn piece_move(a: &mut asm.Asm, p: abi.Piece, at: i32, store: bool) -> Result<(), cg.Fault> {
+    let m = asm.Mem.base(asm.RBP, at);
+    match p {
+        abi.Piece.G(g) => { return cg.ck(if store then a.mov_mr(asm.Size.Q, m, g) else a.mov_rm(asm.Size.Q, g, m)); }
+        abi.Piece.X(x) => { return cg.ck(if store then a.movs_store(inst.Prec.F64, m, x) else a.movs(inst.Prec.F64, x, asm.XRm.M(m))); }
+    }
+}
+
+fn call_abi(m: &model.Module, cx: &cg.Ctx, f: usize, regs: &mut vec.Vec<abi.Piece>) -> Result<(Option<abi.Piece>, u32), cg.Fault> {
+    match abi.call_abi(m, &cx.layouts, cx.cls16.as_slice(), m.fn_params.row(f), m.fn_ret.as_slice()[f], false) {
+        Option.Some(ca) => {
+            for k in 0..ca.args.len() {
+                match ca.args[k] {
+                    abi.Loc.Reg(p) => { regs.push(p); }
+                    abi.Loc.Stack(_) => {}
+                    abi.Loc.Ignore => {}
+                    _ => { return Result.Err(cg.unsup("an export with an aggregate or vector parameter")); }
+                }
+            }
+            match ca.ret {
+                abi.RetLoc.None => { return Result.Ok((Option.None, ca.stack)); }
+                abi.RetLoc.Reg(p) => { return Result.Ok((Option.Some(p), ca.stack)); }
+                _ => { return Result.Err(cg.unsup("an export with an aggregate or vector result")); }
+            }
+        }
+        Option.None => { return Result.Err(cg.unsup("an export with a type that has no value class")); }
+    }
+}
+
+pub fn export_thunk(m: &model.Module, cx: &cg.Ctx, f: u32, body: u32, en: Entry, img: &mut image.Image) -> Result<(u32, u32), cg.Fault> {
+    let mut regs = vec.Vec::<abi.Piece>.new();
+    let (ret, nstack) = call_abi(m, cx, f as usize, &mut regs)?;
+    let args = 8 * (regs.len() as% u32);
+    let spill = if args > RESULT_SAVE then (args + 15) / 16 * 16 else RESULT_SAVE;
+    let frame = FP_SAVE + (spill as% i32);
+    let top = stub.region_stack_top(cx.lib.r_log2) - (nstack as u64);
+    let mut a = asm.Asm.new();
+    let resume = a.new_label();
+    let fail = a.new_label();
+    let zero = a.new_label();
+    let out = a.new_label();
+    let set_fp = a.new_label();
+    let fp_set = a.new_label();
+    let reset_fp = a.new_label();
+    let fp_reset = a.new_label();
+    let saved = [asm.RBX, asm.R12, asm.R13, asm.R14, asm.R15];
+    a.push(asm.RBP);
+    a.mov_rr(asm.Size.Q, asm.RBP, asm.RSP);
+    for k in 0..saved.len() { a.push(saved[k]); }
+    cg.ck(a.alu_ri(inst.AluOp.Sub, asm.Size.Q, asm.RSP, (8 + spill) as i64))?;
+    clear_upper(&mut a, cx.cpu_word_sym)?;
+    a.raw(&STMXCSR_RBP);
+    a.raw(&FNSTCW_RBP);
+    unless_default_fp(&mut a, set_fp)?;
+    cg.ck(a.bind(fp_set))?;
+    for k in 0..regs.len() { piece_move(&mut a, regs[k], 8 * (k as% i32) - frame, true)?; }
+    a.call_sym(en.acquire);
+    a.test_rr(asm.Size.Q, asm.RAX, asm.RAX);
+    cg.ck(a.jcc(asm.Cond.E, fail))?;
+    cg.ck(a.mov_mr(asm.Size.Q, asm.Mem.base(asm.RAX, stub.CTX_HOST_SP as% i32), asm.RSP))?;
+    cg.ck(a.lea(asm.Size.Q, asm.RCX, asm.Mem.rip_label(resume, 0)))?;
+    cg.ck(a.mov_mr(asm.Size.Q, asm.Mem.base(asm.RAX, stub.CTX_RESUME as% i32), asm.RCX))?;
+    a.mov_rr(asm.Size.Q, asm.RDI, asm.RAX);
+    cg.ck(a.lea(asm.Size.Q, asm.RSP, asm.Mem.base(asm.RAX, top as% i32)))?;
+    for k in 0..nstack / 8 {
+        cg.ck(a.mov_rm(asm.Size.Q, asm.RCX, asm.Mem.base(asm.RBP, 16 + 8 * (k as% i32))))?;
+        cg.ck(a.mov_mr(asm.Size.Q, asm.Mem.base(asm.RSP, 8 * (k as% i32)), asm.RCX))?;
+    }
+    a.call_sym(en.enter);
+    for k in 0..regs.len() { piece_move(&mut a, regs[k], 8 * (k as% i32) - frame, false)?; }
+    a.call_sym(body);
+    cg.load_block(&mut a, cx, asm.RDI)?;
+    cg.ck(a.mov_rm(asm.Size.Q, asm.RSP, asm.Mem.base(asm.RDI, stub.CTX_HOST_SP as% i32)))?;
+    match ret {
+        Option.Some(p) => {
+            piece_move(&mut a, p, 0 - frame, true)?;
+            a.call_sym(en.release);
+            piece_move(&mut a, p, 0 - frame, false)?;
+        }
+        Option.None => { a.call_sym(en.release); }
+    }
+    cg.ck(a.bind(out))?;
+    unless_default_fp(&mut a, reset_fp)?;
+    cg.ck(a.bind(fp_reset))?;
+    cg.ck(a.lea(asm.Size.Q, asm.RSP, asm.Mem.base(asm.RBP, -40)))?;
+    for k in 0..saved.len() { a.pop(saved[saved.len() - 1 - k]); }
+    a.pop(asm.RBP);
+    a.ret();
+    cg.ck(a.bind(resume))?;
+    cg.ck(a.lea(asm.Size.Q, asm.RBP, asm.Mem.base(asm.RSP, frame)))?;
+    a.call_sym(en.release);
+    cg.ck(a.bind(zero))?;
+    a.alu_rr(inst.AluOp.Xor, asm.Size.D, asm.RAX, asm.RAX);
+    a.alu_rr(inst.AluOp.Xor, asm.Size.D, asm.RDX, asm.RDX);
+    a.raw(&XORPS_XMM0);
+    cg.ck(a.jmp(out))?;
+    cg.ck(a.bind(fail))?;
+    a.call_sym(en.refused);
+    cg.ck(a.jmp(zero))?;
+    cg.ck(a.bind(set_fp))?;
+    cg.ck(a.mov_mi(asm.Size.D, asm.Mem.base(asm.RSP, 0), MXCSR_DEFAULT))?;
+    a.raw(&LDMXCSR_RSP);
+    cg.ck(a.mov_mi(asm.Size.D, asm.Mem.base(asm.RSP, 0), FPU_DEFAULT))?;
+    a.raw(&FLDCW_RSP);
+    cg.ck(a.jmp(fp_set))?;
+    cg.ck(a.bind(reset_fp))?;
+    a.raw(&LDMXCSR_RBP);
+    a.raw(&FLDCW_RBP);
+    cg.ck(a.jmp(fp_reset))?;
+    let code = stubs.finish(a)?;
+    return Result.Ok((stubs.func(img, m.fn_sym.row(f as usize), &code)?, nstack));
+}

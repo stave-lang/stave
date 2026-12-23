@@ -353,7 +353,7 @@ impl lw.Lower {
                 }
                 if !self.going() { return; }
                 if v == lw.CC_NOT { continue; }
-                let arm = if v == lw.CC_TRUE then 2usize else 1usize;
+                let arm = lw.dead_arm(v);
                 let ks = x.tree.kids.row(r);
                 if arm < ks.len() {
                     let e = self.base + ks[arm] as usize;
@@ -675,7 +675,7 @@ impl lw.Lower {
                 let l = self.local_at(oa);
                 if l != NONE { due = self.l_drop.as_slice()[l as usize]; }
             }
-            if due { return true; }
+            if due && !self.tok_off(x, dead_row_tok(x, pk, ptok, ok, oa)) { return true; }
         }
         return false;
     }

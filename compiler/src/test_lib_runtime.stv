@@ -1,0 +1,105 @@
+import build_cmd;
+import files;
+import fmt_cmd;
+import loops_cmd;
+import obj.stub;
+import source;
+import test_kit;
+import text;
+import std.debug;
+import std.io;
+import std.mem;
+import std.process;
+import std.string;
+import std.vec;
+
+fn open_runtime(fl: &mut files.FileList) {
+    let mut rt = fl.pkg_name.len();
+    for p in 0..fl.pkg_name.len() {
+        if text.eq_str(fl.pkg_name.get_ref(p).as_bytes(), "runtime") { rt = p; }
+    }
+    debug.assert(rt < fl.pkg_name.len(), "the runtime is a package of the build");
+    let (mut off, mut name, mut pkg) = (vec.Vec::<u32>.new(), vec.Vec::<string.String>.new(), vec.Vec::<u32>.new());
+    off.push(0);
+    for p in 0..fl.pkg_name.len() {
+        if *fl.pkg_root.get_ref(p) {
+            name.push(string.String.from_str("runtime"));
+            pkg.push(rt as% u32);
+        }
+        for k in *fl.dep_off.get_ref(p)..*fl.dep_off.get_ref(p + 1) {
+            name.push(string.String.from_str(fl.dep_name.get_ref(k as usize).as_str()));
+            pkg.push(*fl.dep_pkg.get_ref(k as usize));
+        }
+        off.push(name.len() as% u32);
+    }
+    fl.dep_off = off;
+    fl.dep_name = name;
+    fl.dep_pkg = pkg;
+}
+
+fn built(rel: &str, link: u8, release: bool, dumps: u32) -> build_cmd.BuildOut {
+    return built_at(test_kit.repo(rel).as_str(), link, release, dumps);
+}
+
+fn built_at(path: &str, link: u8, release: bool, dumps: u32) -> build_cmd.BuildOut {
+    let mut tgt = loops_cmd.target_of("x86_64-linux").unwrap();
+    tgt.link = link;
+    let mut fl = files.discover(path, test_kit.repo("std").as_str(), test_kit.repo("runtime").as_str(), &tgt);
+    open_runtime(&mut fl);
+    let set = source.read_all(&fl);
+    let mut cli = build_cmd.Cli.defaults(true);
+    cli.root = string.String.from_str(path);
+    cli.target = string.String.from_str("x86_64-linux");
+    cli.release = release;
+    cli.emit = dumps != 0;
+    cli.dumps = dumps;
+    return build_cmd.execute_set(&cli, &fl, &set, &tgt);
+}
+
+test fn the_context_pool_and_the_held_list_run_in_an_executable() {
+    let mut args = vec.Vec::<string.String>.new();
+    let layout = [stub.CTX_HOST_SP as u64, stub.CTX_RESUME as u64, stub.CTX_PAGE, stub.CTX_GUARD, stub.CTX_REPORT_STACK];
+    for k in 0..layout.len() {
+        let v = layout[k];
+        args.push(f"{v}");
+    }
+    for r in 0..2u32 {
+        let b = built("tests/runtime-ctx/main.stv", files.LINK_EXE, r == 1, 0);
+        debug.assert(b.code == fmt_cmd.EXIT_OK && b.has_elf, text.lossy_str(b.err.as_slice()).as_str());
+        let o = process.run_image("runtime-ctx", b.elf.as_slice(), args.as_slice(), "", true, 60000).unwrap();
+        debug.assert(o.exit == 0 && !o.timed_out, text.lossy_str(o.stderr.as_slice()).as_str());
+    }
+}
+
+const LOCKS: &str = "import std.sync;\n\nstatic CELL: sync.Mutex<u32, 1> = sync.Mutex.new(1);\nstatic LAZY: sync.Once<u32, 2> = sync.Once.new();\n\npub extern \"C\" fn nl_locks() -> u32 {\n    let g = CELL.lock();\n    let v = LAZY.get_or_init(fn() -> u32 { return 2; });\n    return *g.get() + *v;\n}\n";
+
+fn built_lib(link: u8) -> build_cmd.BuildOut {
+    let dir = test_kit.scratch_dir("runtime-lib");
+    let host = if link & files.LINK_HOSTED != 0 then "hooks" else "linux";
+    let panic = if link & files.LINK_ABORT != 0 then "abort" else "return";
+    let stderr = if link & files.LINK_STDERR != 0 then "true" else "false";
+    io.create_dir_all(f"{dir}/src".as_str()).unwrap();
+    io.write_file(f"{dir}/stave.toml".as_str(), f"name = \"entries\"\nkind = \"lib\"\n[lib]\nhost = \"{host}\"\npanic = \"{panic}\"\nstderr = {stderr}\n".as_bytes()).unwrap();
+    io.write_file(f"{dir}/src/lib.stv".as_str(), mem.str_bytes(LOCKS)).unwrap();
+    let b = built_at(dir.as_str(), files.LINK_LIB, false, build_cmd.D_IR);
+    test_kit.remove_tree(dir.as_str());
+    return b;
+}
+
+test fn the_library_runtime_checks_and_lowers_in_every_mode() {
+    let modes = [files.LINK_LIB, files.LINK_LIB | files.LINK_ABORT, files.LINK_LIB | files.LINK_STDERR, files.LINK_LIB | files.LINK_HOSTED, files.LINK_LIB | files.LINK_HOSTED | files.LINK_ABORT];
+    for k in 0..modes.len() {
+        let hosted = modes[k] & files.LINK_HOSTED != 0;
+        let b = built_lib(modes[k]);
+        debug.assert(b.code == fmt_cmd.EXIT_OK, text.lossy_str(b.err.as_slice()).as_str());
+        let mut ir = vec.Vec::<u8>.new();
+        match &b.ir {
+            Option.Some(t) => { ir.extend_from_slice(t.as_slice()); }
+            Option.None => {}
+        }
+        debug.assert(test_kit.has(ir.as_slice(), "runtime.lib.acquire") && test_kit.has(ir.as_slice(), "call_on_host"), "the library runtime is loaded");
+        debug.assert(test_kit.has(ir.as_slice(), "intrinsic.syscall") == !hosted, "a library with host hooks makes no system call");
+    }
+    let exe = built("tests/runtime-ctx/entries.stv", files.LINK_EXE, false, build_cmd.D_IR);
+    debug.assert(exe.code == fmt_cmd.EXIT_USER && test_kit.has(exe.err.as_slice(), "E0101"), "an executable has no runtime.lib");
+}

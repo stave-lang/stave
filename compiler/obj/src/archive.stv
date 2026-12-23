@@ -1,0 +1,117 @@
+import elf;
+import ir.bytes;
+import prims.ragged;
+import std.mem;
+import std.vec;
+
+const MAGIC: &str = "!<arch>\n";
+const HEADER: u64 = 60;
+const NAME_WIDTH: usize = 16;
+const MAX_OFFSET: u64 = 0xffff_ffff;
+
+pub struct Member {
+    pub name: vec.Vec<u8>,
+    pub body: vec.Vec<u8>,
+    pub syms: ragged.Ragged<u8>,
+}
+
+fn even(n: u64) -> u64 {
+    return n + n % 2;
+}
+
+fn field(out: &mut vec.Vec<u8>, text: &[u8], width: usize) {
+    out.extend_from_slice(text);
+    for _ in text.len()..width {
+        out.push(32);
+    }
+}
+
+fn header(out: &mut vec.Vec<u8>, name: &[u8], owner: &str, mode: &str, size: u64) {
+    let own = mem.str_bytes(owner);
+    let mut digits = vec.Vec::<u8>.new();
+    bytes.push_u64(&mut digits, size);
+    field(out, name, NAME_WIDTH);
+    field(out, own, 12);
+    field(out, own, 6);
+    field(out, own, 6);
+    field(out, mem.str_bytes(mode), 8);
+    field(out, digits.as_slice(), 10);
+    out.push(96);
+    out.push(10);
+}
+
+fn is_member_name(b: &[u8]) -> bool {
+    if b.len() == 0 { return false; }
+    for i in 0..b.len() {
+        if b[i] == 0 || b[i] == 10 || b[i] == 47 { return false; }
+    }
+    return true;
+}
+
+fn push_be32(out: &mut vec.Vec<u8>, v: u64) {
+    for i in 0..4u64 {
+        out.push((v >> (24 - 8 * i)) as% u8);
+    }
+}
+
+pub fn write(members: &[Member]) -> Result<vec.Vec<u8>, vec.Vec<u8>> {
+    let mut names = ragged.Ragged::<u8>.new();
+    let mut long = vec.Vec::<u8>.new();
+    let mut strings = vec.Vec::<u8>.new();
+    let mut count: u64 = 0;
+    for m in 0..members.len() {
+        let nm = members[m].name.as_slice();
+        if !is_member_name(nm) {
+            let mut v = elf.fault("not an archive member name: ");
+            bytes.quote(&mut v, nm);
+            return Result.Err(v);
+        }
+        let mut row = vec.Vec::<u8>.new();
+        if nm.len() < NAME_WIDTH {
+            row.extend_from_slice(nm);
+            row.push(47);
+        } else {
+            row.push(47);
+            bytes.push_u64(&mut row, long.len() as u64);
+            long.extend_from_slice(nm);
+            long.push(47);
+            long.push(10);
+        }
+        names.push_row(row.as_slice());
+        let syms = &members[m].syms;
+        for s in 0..syms.rows() {
+            strings.extend_from_slice(syms.row(s));
+            strings.push(0);
+            count = count + 1;
+        }
+    }
+    let index = even(4 + 4 * count + (strings.len() as u64));
+    let mut at = (MAGIC.len() as u64) + HEADER + index;
+    if long.len() > 0 { at = at + HEADER + even(long.len() as u64); }
+
+    let mut out = vec.Vec::<u8>.new();
+    bytes.push_str(&mut out, MAGIC);
+    header(&mut out, mem.str_bytes("/"), "0", "0", index);
+    push_be32(&mut out, count);
+    for m in 0..members.len() {
+        if at > MAX_OFFSET || (members[m].body.len() as u64) > MAX_OFFSET { return Result.Err(elf.fault("archive too large")); }
+        for _ in 0..members[m].syms.rows() {
+            push_be32(&mut out, at);
+        }
+        at = at + HEADER + even(members[m].body.len() as u64);
+    }
+    out.extend_from_slice(strings.as_slice());
+    if strings.len() % 2 != 0 { out.push(0); }
+    if long.len() > 0 {
+        header(&mut out, mem.str_bytes("//"), "", "", even(long.len() as u64));
+        out.extend_from_slice(long.as_slice());
+        if long.len() % 2 != 0 { out.push(10); }
+    }
+    for m in 0..members.len() {
+        let b = members[m].body.as_slice();
+        header(&mut out, names.row(m), "0", "644", b.len() as u64);
+        out.extend_from_slice(b);
+        if b.len() % 2 != 0 { out.push(10); }
+    }
+    return Result.Ok(out);
+}

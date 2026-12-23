@@ -1,13 +1,11 @@
 // runtime.os: the one arch-neutral OS-call module std imports.
-// It alone imports the syscall layer `arch.sys`: `arch` is the per-target dependency of
-// runtime/stave.toml (`runtime_x86_64` for x86-64 targets, `runtime_aarch64` for AArch64), so
-// exactly one arch's module is part of a build and every call here is static.
 //
 // Results are the raw kernel result: >= 0 on success, -errno on failure. Integer arguments are
 // passed as `usize`; a negative C `int` (AT_FDCWD) is sign-extended with `as%`.
 // The runtime package does not depend on std, so it uses no Option, Result, or std traits.
 
-import arch.sys;
+import oscall.sys;
+import runtime.link;
 
 // ---- call ids: line number - 1 in runtime/syscalls.list ----
 pub const SYS_READ: usize = 0;
@@ -132,6 +130,7 @@ pub const MAP_STACK: u32 = 131072;
 pub const MAP_FIXED_NOREPLACE: u32 = 1048576;
 pub const MREMAP_MAYMOVE: u32 = 1;
 
+pub const SIGABRT: i32 = 6;
 pub const SIGBUS: i32 = 7;
 pub const SIGSEGV: i32 = 11;
 pub const SIG_DFL: usize = 0;
@@ -139,6 +138,7 @@ pub const SIG_BLOCK: i32 = 0;
 pub const SIG_UNBLOCK: i32 = 1;
 // the sigset word holding only SIGPIPE (13)
 pub const SIGPIPE_SET: u64 = 1u64 << 12;
+const SIGABRT_SET: u64 = 1u64 << 5;
 // the sigset word holding SIGSEGV (11) and SIGBUS (7)
 pub const FAULT_SET: u64 = (1u64 << 10) | (1u64 << 6);
 pub const SA_SIGINFO: u64 = 4;
@@ -163,6 +163,7 @@ pub const MFD_CLOEXEC: u32 = 1;
 // an executable memory file where `vm.memfd_noexec` would make it non-executable (EINVAL before 6.3)
 pub const MFD_EXEC: u32 = 16;
 pub const EBADF: isize = 9;
+pub const EPIPE: isize = 32;
 pub const POLLIN: u16 = 1;
 pub const POLLOUT: u16 = 4;
 pub const POLLERR: u16 = 8;
@@ -381,9 +382,86 @@ pub fn sched_yield() -> isize {
     return sys.sched_yield();
 }
 
+pub fn map_pages(len: usize) -> isize {
+    let prot = PROT_READ | PROT_WRITE;
+    let flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK;
+    return unsafe("no MAP_FIXED and fd -1: fresh anonymous pages the kernel picks") sys.direct(sys.NR_MMAP, 0, len, prot as usize, flags as usize, 0xFFFF_FFFF_FFFF_FFFF, 0);
+}
+
+pub unsafe("addr..addr+len holds no live Stave object and no code or stack in use")
+fn unmap_pages(addr: usize, len: usize) -> isize {
+    return unsafe("munmap removes only addr..addr+len, which holds nothing in use (this fn's obligation)") sys.direct(sys.NR_MUNMAP, addr, len, 0, 0, 0, 0);
+}
+
+pub unsafe("addr..addr+len holds no live Stave object and no code or stack in use")
+fn guard_pages(addr: usize, len: usize) -> isize {
+    return unsafe("mprotect changes only addr..addr+len, which holds nothing in use (this fn's obligation)") sys.direct(sys.NR_MPROTECT, addr, len, PROT_NONE as usize, 0, 0, 0);
+}
+
+const INTERRUPTED: isize = -EINTR;
+const NO_READER: isize = -EPIPE;
+
+fn mask_set(how: i32, set: u64) -> u64 {
+    let mut old: u64 = 0;
+    let r = unsafe("set and old are one sigset word each, both locals; masking changes no other memory") sys.direct(sys.NR_RT_SIGPROCMASK, how as% usize, &set as *const u64 as usize, &mut old as *mut u64 as usize, 8, 0, 0);
+    return old;
+}
+
+pub unsafe("p..p+n is readable")
+fn write_report(p: *const u8, n: usize) {
+    let old = mask_set(SIG_BLOCK, SIGPIPE_SET);
+    let mut done: usize = 0;
+    let mut r: isize = 0;
+    while done < n {
+        r = unsafe("p+done..p+n lies inside p..p+n, readable (this fn's obligation)") sys.direct(sys.NR_WRITE, fd_arg(STDERR), (p as usize) +% done, n -% done, 0, 0, 0);
+        if r > 0 { done = done +% (r as% usize); } else if r != INTERRUPTED { break; }
+    }
+    if old & SIGPIPE_SET != 0 { return; }
+    if r == NO_READER {
+        let set: u64 = SIGPIPE_SET;
+        let now: [i64; 2] = [0, 0];
+        let t = unsafe("set is one sigset word and now a timespec, both locals; no siginfo is asked for") sys.direct(sys.NR_RT_SIGTIMEDWAIT, &set as *const u64 as usize, 0, &now as *const [i64; 2] as usize, 8, 0, 0);
+    }
+    let _ = mask_set(SIG_UNBLOCK, SIGPIPE_SET);
+}
+
+fn raise(sig: i32) {
+    unsafe("getpid, gettid and tgkill take no memory") {
+        let pid = sys.direct(sys.NR_GETPID, 0, 0, 0, 0, 0, 0);
+        let tid = sys.direct(sys.NR_GETTID, 0, 0, 0, 0, 0, 0);
+        let r = sys.direct(sys.NR_TGKILL, pid as% usize, tid as% usize, sig as% usize, 0, 0, 0);
+    }
+}
+
+fn default_action(sig: i32) {
+    let dfl: [u64; 4] = [0, 0, 0, 0];
+    let r = unsafe("dfl is the kernel's four-word struct sigaction for SIG_DFL, a local; the old one is not asked for") sys.direct(sys.NR_RT_SIGACTION, sig as% usize, &dfl as *const [u64; 4] as usize, 0, 8, 0, 0);
+}
+
+pub fn abort() -> never {
+    if !link.is_hosted() {
+        let _ = mask_set(SIG_UNBLOCK, SIGABRT_SET);
+        raise(SIGABRT);
+        default_action(SIGABRT);
+        raise(SIGABRT);
+        raise(SIGKILL);
+    }
+    let r = sys.exit_group(134);
+    loop {}
+}
+
+pub unsafe("p..p+n is readable")
+fn abort_with(p: *const u8, n: usize) -> never {
+    if !link.writes_stderr() {
+        unsafe("p..p+n is readable (this fn's obligation)") { write_report(p, n); }
+    }
+    abort();
+}
+
 // ---- process ----
 // Never returns (the kernel ends the process; the `loop` only gives the body type `never`).
 pub fn exit_group(code: i32) -> never {
+    if link.is_lib() { abort(); }
     let r = sys.exit_group(code as% usize);
     loop {}
 }

@@ -44,6 +44,7 @@ import runtime.atomic;
 import runtime.panic;
 import runtime.config;
 import runtime.errtrace;
+import runtime.link;
 import runtime.pthread;
 
 extern "stave-intrinsic" {
@@ -317,25 +318,29 @@ fn entry(arg: usize) -> usize {
 // The number of CPUs in this process's sched_getaffinity mask, at most its cgroup's CPU quota
 // (cgroup_cpus), at least 1; cached.
 pub fn cpu_count() -> usize {
-    let st = state.get();
-    let np = unsafe("st is runtime.state.STATE; only the field address is taken") &mut (*st).ncpu as *mut u64;
-    let c = unsafe("np is the CPU count word of the state block") atomic.load_u64(np as *const u64);
-    if c != 0 { return c as usize; }
-    let mut mask: [u64; 16] = [0u64; 16];
-    let r = unsafe("mask is 128 writable bytes") os.sched_getaffinity(0, 128, &mut mask as *mut [u64; 16] as *mut u8);
-    let mut n: u64 = 0;
-    if r > 0 {
-        let words = ((r as% usize) + 7) / 8;
-        for i in 0..words {
-            if i < 16 { n = n + (mask[i].popcount() as u64); }
+    if link.is_lib() {
+        return 1;
+    } else {
+        let st = state.get();
+        let np = unsafe("st is runtime.state.STATE; only the field address is taken") &mut (*st).ncpu as *mut u64;
+        let c = unsafe("np is the CPU count word of the state block") atomic.load_u64(np as *const u64);
+        if c != 0 { return c as usize; }
+        let mut mask: [u64; 16] = [0u64; 16];
+        let r = unsafe("mask is 128 writable bytes") os.sched_getaffinity(0, 128, &mut mask as *mut [u64; 16] as *mut u8);
+        let mut n: u64 = 0;
+        if r > 0 {
+            let words = ((r as% usize) + 7) / 8;
+            for i in 0..words {
+                if i < 16 { n = n + (mask[i].popcount() as u64); }
+            }
         }
+        if r == -os.EINVAL { n = wide_cpu_count(); }
+        if n == 0 { n = 1; }
+        let q = cgroup_cpus();
+        if q != 0 && q < n { n = q; }
+        let old = unsafe("np is the CPU count word of the state block") atomic.swap_u64(np, n);
+        return n as usize;
     }
-    if r == -os.EINVAL { n = wide_cpu_count(); }
-    if n == 0 { n = 1; }
-    let q = cgroup_cpus();
-    if q != 0 && q < n { n = q; }
-    let old = unsafe("np is the CPU count word of the state block") atomic.swap_u64(np, n);
-    return n as usize;
 }
 
 // The largest sched_getaffinity buffer wide_cpu_count tries: 8,388,608 CPUs.

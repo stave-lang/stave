@@ -1,0 +1,195 @@
+import stack;
+import ir.model;
+import prims.col;
+import prims.sort;
+import std.vec;
+
+pub const OPEN: u64 = 0xffff_ffff_ffff_ffff;
+
+pub const H_OK: u8 = 0;
+pub const H_TRAP: u8 = 1;
+pub const H_CHECKED: u8 = 2;
+pub const H_CONTEXT: u8 = 3;
+pub const H_FN_VALUE: u8 = 4;
+
+pub struct Report {
+    pub reserve: vec.Vec<u64>,
+    pub checked: vec.Vec<u32>,
+    pub entry: vec.Vec<stack.Depth>,
+    pub open: stack.Depth,
+    pub report: stack.Depth,
+    traps: vec.Vec<bool>,
+}
+
+fn has_check(g: &stack.Graph, x: usize) -> bool {
+    if !g.code[x] { return false; }
+    let fs = g.funcs_of.row(x);
+    for k in 0..fs.len() {
+        if g.slots[fs[k] as usize] == stack.NO_SLOT { return false; }
+    }
+    return true;
+}
+
+fn below(g: &stack.Graph, x: usize, leaf: &[stack.Depth], need: &[stack.Depth]) -> stack.Depth {
+    let mut d = leaf[x];
+    for k in g.start[x] as usize..g.start[x + 1] as usize {
+        let y = g.to[k] as usize;
+        d = stack.max_d(d, if g.alt[y] || has_check(g, y) then stack.bounded(stack.ENTRY) else need[y]);
+    }
+    return d;
+}
+
+fn leaves(g: &stack.Graph, traps: &[bool]) -> vec.Vec<stack.Depth> {
+    let mut out = vec.Vec::<stack.Depth>.with_capacity(g.total);
+    for x in 0..g.total {
+        let p = g.poison[x];
+        if g.alt[x] {
+            out.push(stack.bounded(0));
+        } else if p.why != stack.W_OK && p.why != stack.W_FN_VALUE {
+            out.push(p);
+        } else if traps[x] && !g.trap_on_alt {
+            out.push(stack.unbounded(stack.W_CYCLE, x as% u32));
+        } else {
+            out.push(stack.bounded(if traps[x] || p.why == stack.W_FN_VALUE then stack.ENTRY else 0));
+        }
+    }
+    return out;
+}
+
+fn node_needs(g: &stack.Graph, weight: &[u64], leaf: &[stack.Depth]) -> vec.Vec<stack.Depth> {
+    let order = sort.sort_perm(g.comp.as_slice());
+    let mut need = col.filled(g.total, stack.bounded(0));
+    let mut k: usize = 0;
+    while k < order.len() {
+        let k0 = k;
+        let comp = g.comp[order[k] as usize];
+        while k < order.len() && g.comp[order[k] as usize] == comp { k = k + 1; }
+        let mut shared = stack.bounded(0);
+        for j in k0..k {
+            let x = order[j] as usize;
+            if !g.code[x] { shared = stack.max_d(shared, stack.add_d(weight[x], below(g, x, leaf, need.as_slice()))); }
+        }
+        for j in k0..k {
+            if !g.code[order[j] as usize] { need[order[j] as usize] = shared; }
+        }
+        for j in k0..k {
+            let x = order[j] as usize;
+            if g.code[x] { need[x] = stack.add_d(weight[x], below(g, x, leaf, need.as_slice())); }
+        }
+    }
+    return need;
+}
+
+pub fn compute(g: &stack.Graph, m: &model.Module, frame: &[u32], traps: &[bool]) -> Report {
+    let (weight, node_traps) = stack.node_uses(g, frame, traps);
+    let leaf = leaves(g, node_traps.as_slice());
+    let need = node_needs(g, weight.as_slice(), leaf.as_slice());
+    let mut once = stack.report_entry(g, weight.as_slice());
+    if once.why == stack.W_OK { once = stack.bounded(once.bytes *| 2); }
+    let mut r = Report.{
+        reserve: col.filled(g.nslots, 0u64),
+        checked: col.filled(g.nslots, stack.NONE),
+        entry: vec.Vec::<stack.Depth>.with_capacity(m.fns()),
+        open: if g.incomplete then stack.unbounded(stack.W_INCOMPLETE, stack.NONE) else stack.bounded(0),
+        report: once,
+        traps: node_traps,
+    };
+    for f in 0..m.fns() {
+        let xs = g.ids.row(f);
+        let mut d = stack.bounded(0);
+        for k in 0..xs.len() { d = stack.max_d(d, need[xs[k] as usize]); }
+        let s = g.slots[f];
+        if s == stack.NO_SLOT {
+            r.entry.push(d);
+            continue;
+        }
+        r.checked[s as usize] = f as% u32;
+        r.open = stack.max_d(r.open, stack.Depth.{ why: d.why, at: d.at, bytes: 0 });
+        r.reserve[s as usize] = if d.why == stack.W_OK && !g.incomplete then d.bytes else OPEN;
+        r.entry.push(stack.bounded(stack.ENTRY));
+    }
+    return r;
+}
+
+struct Kept {
+    live: vec.Vec<bool>,
+    named: vec.Vec<bool>,
+}
+
+fn kept(m: &model.Module, g: &stack.Graph, roots: &[u32]) -> Kept {
+    let mut k = Kept.{ live: col.filled(m.fns(), false), named: col.filled(m.fns(), false) };
+    let mut seen = col.filled(g.total, false);
+    let mut work = vec.Vec::<u32>.new();
+    for r in 0..roots.len() { work.extend_from_slice(g.ids.row(roots[r] as usize)); }
+    let mut unresolved = false;
+    let mut at: usize = 0;
+    while at < work.len() {
+        let x = work[at] as usize;
+        at = at + 1;
+        if !seen[x] {
+            seen[x] = true;
+            if g.unresolved[x] { unresolved = true; }
+            let fs = g.funcs_of.row(x);
+            for i in 0..fs.len() { k.live[fs[i] as usize] = true; }
+            work.extend_from_slice(&g.full_to[g.full_start[x] as usize..g.full_start[x + 1] as usize]);
+        }
+        if at < work.len() || !unresolved { continue; }
+        for f in 0..m.fns() {
+            if !k.live[f] { continue; }
+            let vs = g.values.row(f);
+            for i in 0..vs.len() {
+                if !k.live[vs[i] as usize] { work.extend_from_slice(g.ids.row(vs[i] as usize)); }
+            }
+        }
+        while at < work.len() && seen[work[at] as usize] { at = at + 1; }
+    }
+    for f in 0..m.fns() {
+        if !k.live[f] { continue; }
+        let vs = g.values.row(f);
+        for i in 0..vs.len() { k.named[vs[i] as usize] = true; }
+    }
+    return k;
+}
+
+pub fn drop_unreached(m: &mut model.Module, roots: &[u32]) {
+    let g = stack.lib_graph(&*m);
+    if g.incomplete { return; }
+    let k = kept(&*m, &g, roots);
+    for f in 0..m.fns() {
+        if !m.has_body(f) || k.live[f] { continue; }
+        if !k.named[f] {
+            m.fn_flags[f] = m.fn_flags[f] & ~model.F_BODY;
+            continue;
+        }
+        let b = m.fn_blk_lo[f] as usize;
+        m.fn_blk_n[f] = 1;
+        m.blk_ins_n[b] = 0;
+        m.blk_tkind[b] = model.TM_UNREACHABLE;
+        m.blk_topnd[b] = stack.NONE;
+        m.blk_tgt_n[b] = 0;
+    }
+}
+
+impl Report {
+    pub fn on_host(&self, g: &stack.Graph, f: u32) -> (u8, u32) {
+        let mut seen = col.filled(g.total, false);
+        let mut work = vec.Vec::<u32>.new();
+        work.extend_from_slice(g.ids.row(f as usize));
+        while work.len() > 0 {
+            let x = work[work.len() - 1];
+            work.truncate(work.len() - 1);
+            let xi = x as usize;
+            if seen[xi] { continue; }
+            seen[xi] = true;
+            if self.traps[xi] || g.alt[xi] { return (H_TRAP, x); }
+            if g.code[xi] && has_check(g, xi) { return (H_CHECKED, x); }
+            if g.poison[xi].why == stack.W_FN_VALUE { return (H_FN_VALUE, x); }
+            let fs = g.funcs_of.row(xi);
+            for k in 0..fs.len() {
+                if g.context[fs[k] as usize] { return (H_CONTEXT, x); }
+            }
+            work.extend_from_slice(&g.to[g.start[xi] as usize..g.start[xi + 1] as usize]);
+        }
+        return (H_OK, stack.NONE);
+    }
+}

@@ -28,7 +28,7 @@ fn loaded(lines: &[&str]) -> read.Loaded {
 }
 
 // Whether `code` starts with the bytes written as hex in `want`.
-fn starts_with(code: &[u8], want: &str) -> bool {
+pub fn starts_with(code: &[u8], want: &str) -> bool {
     let mut h = vec.Vec::<u8>.new();
     let n = mem.str_bytes(want).len() / 2;
     if code.len() < n { return false; }
@@ -38,7 +38,7 @@ fn starts_with(code: &[u8], want: &str) -> bool {
     return h.as_slice().eq(mem.str_bytes(want));
 }
 
-fn is_code(code: &[u8], want: &str) -> bool {
+pub fn is_code(code: &[u8], want: &str) -> bool {
     return code.len() * 2 == mem.str_bytes(want).len() && starts_with(code, want);
 }
 

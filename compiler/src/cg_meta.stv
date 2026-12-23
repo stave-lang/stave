@@ -261,7 +261,7 @@ fn eval_const_ifs(s: &mut cg_meta_st.State, ix: &inst.In, md: &modules.Modules, 
         if (k != node_kinds.KIND_IF_STMT && k != node_kinds.KIND_IF_EXPR) || ks.len() < 2 { continue; }
         let (form, neg, qr) = inst.cond_form(ix, base, base + ks[0] as usize);
         if form == inst.CF_NONE { continue; }
-        let mut tv = form == inst.CF_TRUE;
+        let mut tv = inst.holds(form);
         if form == inst.CF_DROP {
             let dr_t = ix.sub_in(tab, &mut s.st, ix.fx.ty.as_slice()[qr as usize]);
             if dr_t == NONE || dr_t == ERR || dr_t == UNK {

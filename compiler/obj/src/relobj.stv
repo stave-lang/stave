@@ -1,0 +1,243 @@
+import archive;
+import dynamic;
+import elf;
+import image;
+import reloc;
+import stub;
+import ir.bytes;
+import prims.col;
+import prims.ragged;
+import std.vec;
+
+const TEXT: u8 = 0;
+const RODATA: u8 = 1;
+const RELRO: u8 = 2;
+const DATA: u8 = 3;
+const BSS: u8 = 4;
+const NO_CLASS: u8 = 5;
+const CLASSES: usize = 5;
+
+const ET_REL: u64 = 1;
+const SHF_INFO_LINK: u64 = 0x40;
+const LOCAL_SECTION: u8 = 3;
+const FILE_ALIGN: u64 = 4096;
+
+const R_X86_64_NONE: u64 = 0;
+const R_X86_64_64: u64 = 1;
+const R_X86_64_PC32: u64 = 2;
+const REFUSED: u64 = 0xffff_ffff;
+
+struct Plan {
+    class: vec.Vec<u8>,
+    at: vec.Vec<u64>,
+    on: [bool; 5],
+    index: [u64; 5],
+    offset: [u64; 5],
+    size: [u64; 5],
+    alignment: [u64; 5],
+    end: u64,
+}
+
+fn class_name(c: usize) -> &str {
+    return if c == 0 then ".text" else if c == 1 then ".rodata" else if c == 2 then ".data.rel.ro" else if c == 3 then ".data" else ".bss";
+}
+
+fn class_flags(c: u8) -> u64 {
+    if c == TEXT { return elf.SHF_ALLOC | elf.SHF_EXECINSTR; }
+    if c == RODATA { return elf.SHF_ALLOC; }
+    return elf.SHF_ALLOC | elf.SHF_WRITE;
+}
+
+fn class_of(img: &image.Image, id: usize) -> u8 {
+    let k = img.kind(id);
+    if k == image.S_FUNC { return TEXT; }
+    if k == image.S_RODATA {
+        let (lo, hi) = img.relocs(id);
+        return if lo == hi then RODATA else RELRO;
+    }
+    if k == image.S_DATA { return DATA; }
+    if k == image.S_BSS { return BSS; }
+    return NO_CLASS;
+}
+
+fn rela_type(k: u8, holder: u8, target: u8) -> u64 {
+    if holder == TEXT && k == image.R_X86_PC32 { return if target == TEXT then R_X86_64_NONE else R_X86_64_PC32; }
+    if holder != TEXT && (k == image.R_ABS64 || k == image.R_ABS64_BODY) { return R_X86_64_64; }
+    return REFUSED;
+}
+
+fn check(img: &image.Image) -> vec.Vec<u8> {
+    let o = &img.opts;
+    if img.machine != image.M_X86_64 { return elf.fault("an object file is made for x86_64 only"); }
+    if o.slack || o.jump_table || o.text_reserve != 0 { return elf.fault("invalid option: an object file has no slack, no jump table, and no text reserve"); }
+    if o.debug_info || !o.symtab { return elf.fault("invalid option: an object file has symbols and no debug info"); }
+    let e = elf.check_opts(img);
+    if e.len() > 0 { return e; }
+    if img.entry != image.NONE { return elf.fault_at(img, "an object file has no entry point: ", img.entry as usize); }
+    if img.needed_count() > 0 { return elf.fault("an object file names no needed library"); }
+    let mut order = vec.Vec::<u32>.new();
+    return elf.check_symbols(img, &mut order);
+}
+
+fn plan(img: &image.Image) -> Result<Plan, vec.Vec<u8>> {
+    let n = img.len();
+    let mut p = Plan.{
+        class: vec.Vec::<u8>.with_capacity(n),
+        at: vec.Vec::<u64>.with_capacity(n),
+        on: [false; 5],
+        index: [0; 5],
+        offset: [0; 5],
+        size: [0; 5],
+        alignment: [16, 1, 1, 1, 1],
+        end: 0,
+    };
+    for i in 0..n {
+        let c = class_of(img, i);
+        if c == NO_CLASS { return Result.Err(elf.fault_at(img, "an object file holds only functions, data, and bss: ", i)); }
+        let k = c as usize;
+        let al = if c == TEXT then img.opts.func_align as u64 else img.alignment(i) as u64;
+        let len = if c == TEXT then elf.slot_cap(&img.opts, img.size(i)) else img.size(i);
+        let at = elf.align_up(p.size[k], al);
+        p.class.push(c);
+        p.at.push(at);
+        p.on[k] = true;
+        p.alignment[k] = elf.max64(p.alignment[k], al);
+        p.size[k] = at + len;
+        if p.size[k] > elf.MAX_SIZE { return Result.Err(elf.too_large()); }
+    }
+    let mut off = elf.EHDR;
+    let mut next: u64 = 1;
+    for k in 0..CLASSES {
+        if !p.on[k] { continue; }
+        p.index[k] = next;
+        next = next + 1;
+        let stored = k != (BSS as usize);
+        if stored { off = elf.align_up(off, if p.alignment[k] < FILE_ALIGN then p.alignment[k] else FILE_ALIGN); }
+        p.offset[k] = off;
+        if stored { off = off + p.size[k]; }
+        if off > elf.MAX_SIZE { return Result.Err(elf.too_large()); }
+    }
+    p.end = off;
+    return Result.Ok(p);
+}
+
+fn place(img: &image.Image, p: &Plan, id: usize, out: &mut [u8], rela: &mut vec.Vec<u8>) -> vec.Vec<u8> {
+    let c = p.class.as_slice()[id];
+    let at = p.at.as_slice()[id];
+    let base = p.offset[c as usize] + at;
+    elf.copy_at(out, base as usize, img.body(id));
+    let (lo, hi) = img.relocs(id);
+    for r in lo..hi {
+        let k = img.reloc_kind(r);
+        let t = img.reloc_sym(r) as usize;
+        let to = p.class.as_slice()[t];
+        let s = p.at.as_slice()[t];
+        let a = img.reloc_addend(r);
+        let off = img.reloc_off(r) as u64;
+        let field = (base + off) as usize;
+        let ty = rela_type(k, c, to);
+        if ty == REFUSED {
+            let mut v = elf.fault_at(img, "a relocation not valid in an object file in ", id);
+            bytes.push_str(&mut v, " at offset ");
+            bytes.push_u64(&mut v, off);
+            bytes.push_str(&mut v, ": ");
+            v.extend_from_slice(reloc.name(k));
+            return v;
+        }
+        if ty == R_X86_64_NONE {
+            let st = reloc.apply(k, out, field, at + off, s, a);
+            if st != reloc.OK { return elf.reloc_fault(img, id, r, st); }
+            continue;
+        }
+        if a > 0x7fff_ffff_ffff_ffff - (s as% i64) { return elf.reloc_fault(img, id, r, reloc.FAIL_OVERFLOW); }
+        for j in 0..reloc.width(k) {
+            out[field + j] = 0;
+        }
+        stub.push64(rela, at + off);
+        stub.push64(rela, (p.index[to as usize] << 32) | ty);
+        stub.push64(rela, (a + (s as% i64)) as% u64);
+    }
+    return vec.Vec::<u8>.new();
+}
+
+fn put_symbol(img: &image.Image, p: &Plan, id: usize, bind: u8, syms: &mut vec.Vec<u8>, strtab: &mut vec.Vec<u8>) {
+    let c = p.class.as_slice()[id] as usize;
+    let name = elf.sym_name(strtab, img.name(id));
+    elf.put_sym(syms, name, bind | elf.sym_type(img.kind(id)), p.index[c], p.at.as_slice()[id], img.size(id));
+}
+
+pub fn link_object(img: &image.Image) -> Result<vec.Vec<u8>, vec.Vec<u8>> {
+    let e = check(img);
+    if e.len() > 0 { return Result.Err(e); }
+    let p = plan(img)?;
+    let n = img.len();
+    let mut out = col.filled(p.end as usize, 0u8);
+    let text = p.offset[TEXT as usize] as usize;
+    (&mut out.as_mut_slice()[text..text + (p.size[TEXT as usize] as usize)]).fill(0xcc);
+    let mut rela = [vec.Vec::<u8>.new(), vec.Vec::<u8>.new(), vec.Vec::<u8>.new(), vec.Vec::<u8>.new(), vec.Vec::<u8>.new()];
+    for i in 0..n {
+        let c = p.class.as_slice()[i] as usize;
+        let e2 = place(img, &p, i, out.as_mut_slice(), &mut rela[c]);
+        if e2.len() > 0 { return Result.Err(e2); }
+    }
+
+    let mut shstr = vec.Vec::<u8>.new();
+    shstr.push(0);
+    let mut shdrs = col.filled(10, 0u64);
+    for c in 0..CLASSES {
+        if !p.on[c] { continue; }
+        let ty = if c == (BSS as usize) then elf.SHT_NOBITS else elf.SHT_PROGBITS;
+        elf.sh_row(&mut shdrs, [elf.sh_name(&mut shstr, class_name(c)), ty, class_flags(c as% u8), 0, p.offset[c], p.size[c], 0, 0, p.alignment[c], 0]);
+    }
+    elf.sh_row(&mut shdrs, [elf.sh_name(&mut shstr, ".note.GNU-stack"), elf.SHT_PROGBITS, 0, 0, p.end, 0, 0, 0, 1, 0]);
+
+    let mut symtab = (shdrs.len() / 10) as u64;
+    for c in 0..CLASSES {
+        if rela[c].len() > 0 { symtab = symtab + 1; }
+    }
+    for c in 0..CLASSES {
+        let rows = rela[c].as_slice();
+        if rows.len() == 0 { continue; }
+        let o = elf.align_up(out.len() as u64, 8);
+        elf.pad_to(&mut out, o);
+        out.extend_from_slice(rows);
+        let name = shstr.len() as u64;
+        bytes.push_str(&mut shstr, ".rela");
+        let _ = elf.sh_name(&mut shstr, class_name(c));
+        elf.sh_row(&mut shdrs, [name, dynamic.SHT_RELA, SHF_INFO_LINK, 0, o, rows.len() as u64, symtab, p.index[c], 8, dynamic.RELA_SIZE]);
+    }
+
+    let mut strtab = vec.Vec::<u8>.new();
+    strtab.push(0);
+    let mut syms = col.filled(dynamic.SYM_SIZE as usize, 0u8);
+    for c in 0..CLASSES {
+        if p.on[c] { elf.put_sym(&mut syms, 0, LOCAL_SECTION, p.index[c], 0, 0); }
+    }
+    for i in 0..n {
+        if !img.exported()[i] { put_symbol(img, &p, i, 0, &mut syms, &mut strtab); }
+    }
+    let locals = (syms.len() as u64) / dynamic.SYM_SIZE;
+    let exports = img.exports();
+    for x in 0..exports.len() {
+        put_symbol(img, &p, exports.as_slice()[x] as usize, elf.GLOBAL, &mut syms, &mut strtab);
+    }
+    if strtab.len() > 0xffff_ffff { return Result.Err(elf.too_large()); }
+    elf.put_symtab(&mut out, &mut shstr, &mut shdrs, syms.as_slice(), strtab.as_slice(), locals);
+    let (shoff, shnum) = elf.put_shdrs(&mut out, &mut shstr, &mut shdrs);
+    let mut h = vec.Vec::<u8>.new();
+    elf.ehdr(&mut h, ET_REL, img.machine, 0, 0, shoff, shnum);
+    elf.copy_at(out.as_mut_slice(), 0, h.as_slice());
+    return Result.Ok(out);
+}
+
+pub fn member(img: &image.Image, name: &[u8]) -> Result<archive.Member, vec.Vec<u8>> {
+    let body = link_object(img)?;
+    let mut syms = ragged.Ragged::<u8>.new();
+    let exports = img.exports();
+    for x in 0..exports.len() {
+        syms.push_row(img.name(exports.as_slice()[x] as usize));
+    }
+    let mut nm = vec.Vec::<u8>.new();
+    nm.extend_from_slice(name);
+    return Result.Ok(archive.Member.{ name: nm, body: body, syms: syms });
+}

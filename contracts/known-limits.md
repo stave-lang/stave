@@ -323,12 +323,15 @@ that would run.
   - The merge of a repeated loop step (`let nx = i + 8;` after the test `i + 8 <= n`) looks at
     most 4,096 blocks for the loop head: with 4,096 `if`s between it and the back edge the
     `add 8` appears once in the code, with 4,500 twice.
-- No C interop yet: `extern "C"` imports check, but a program that reaches one cannot be built
+- C code can call Stave (a `kind = "lib"` package for x86-64 Linux, [native-lib.md](native-lib.md)), but
+  Stave cannot call C yet: `extern "C"` imports check, but a program that reaches one cannot be built
   (there is no C linker step), and `[target.<T>.link]` is reserved ([cli.md](cli.md)).
-- On x86-64 and AArch64 Linux, an `extern "C"` export entered from foreign code runs without the
-  runtime's start-up (`runtime.start.entry`): no thread pointer is set, the CPU feature word is
+- In an x86-64 or AArch64 executable, an `extern "C"` export entered from foreign code runs without
+  the runtime's start-up (`runtime.start.entry`): no thread pointer is set, the CPU feature word is
   not filled, no signal stack or SIGSEGV handler is installed, and no stack is mapped. Its
-  behaviour is undefined until the C link step exists and defines how foreign code enters a
-  program. On wasm32 the runtime state is statically initialized, so a host may call an export
-  without `_start`.
+  behaviour is undefined; build a library for that. On wasm32 the runtime state is statically
+  initialized, so a host may call an export without `_start`.
+- A C library: a failed call leaks what it had allocated and runs no `drop`; it cannot use threads or
+  child processes; a panic in the runtime's own code ends it for good. Debuggers and profilers do not see
+  the host's frames below an export, and AArch64, Windows, and macOS libraries are not built.
 - GPU: design only. There is no PTX back end and no kernel checks beyond the front end.

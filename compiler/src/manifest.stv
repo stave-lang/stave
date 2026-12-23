@@ -11,6 +11,7 @@
 // Tables are flat: ids (0 = the root) with a kind and a span, and entry rows naming their table,
 // in insertion order. The span of a table is the span of its `{ .. }` (inline), of the last key
 // of its header, or of the key that first named it (implicit).
+import paths;
 import text;
 import std.mem;
 import std.string;
@@ -803,6 +804,9 @@ pub struct Manifest {
     pub kind_hi: u32,
     pub dep_target: vec.Vec<string.String>,
     pub deps: vec.Vec<Dep>,
+    pub run_lo: u32,
+    pub run_hi: u32,
+    pub has_lib: bool,
 }
 
 // The names a `[target.<t>]` table may use.
@@ -862,7 +866,7 @@ fn read_deps(d: &Doc, t: u32, target: &[u8], m: &mut Manifest) {
 
 // The manifest as discovery reads it: the keys of the tables that parsed.
 pub fn read_back(d: &Doc) -> Manifest {
-    let mut m = Manifest.{ name: Option.None, name_lo: NO_SPAN, name_hi: NO_SPAN, kind: Option.None, kind_lo: NO_SPAN, kind_hi: NO_SPAN, dep_target: vec.Vec::<string.String>.new(), deps: vec.Vec::<Dep>.new() };
+    let mut m = Manifest.{ name: Option.None, name_lo: NO_SPAN, name_hi: NO_SPAN, kind: Option.None, kind_lo: NO_SPAN, kind_hi: NO_SPAN, dep_target: vec.Vec::<string.String>.new(), deps: vec.Vec::<Dep>.new(), run_lo: NO_SPAN, run_hi: NO_SPAN, has_lib: false };
     for e in 0..d.e_table.len() {
         if d.e_table.as_slice()[e] != 0 { continue; }
         let key = d.e_key.get_ref(e).as_slice();
@@ -878,6 +882,11 @@ pub fn read_back(d: &Doc) -> Manifest {
                 m.kind_lo = lo;
                 m.kind_hi = hi;
             }
+        } else if text.eq_str(key, "run") {
+            m.run_lo = d.e_klo.as_slice()[e];
+            m.run_hi = d.e_khi.as_slice()[e];
+        } else if text.eq_str(key, "lib") {
+            m.has_lib = true;
         } else if text.eq_str(key, "dependencies") {
             match d.sub_table(e) {
                 Option.Some(t) => { read_deps(d, t, mem.str_bytes(""), &mut m); }
@@ -923,6 +932,28 @@ pub fn effective_deps(m: &Manifest, name: &str, alias: &str) -> vec.Vec<Dep> {
     return out;
 }
 
+pub fn overlay_deps(m: &Manifest, name: &str, alias: &str, sub: &str, out: &mut vec.Vec<Dep>) {
+    let ds = effective_deps(m, name, alias);
+    for k in 0..ds.len() {
+        let mut d = copy_dep(ds.get_ref(k));
+        d.path = match &d.path {
+            Option.Some(p) => Option.Some(paths.join(sub, p.as_str())),
+            Option.None => Option.None,
+        };
+        put_dep(d, out);
+    }
+}
+
+fn put_dep(d: Dep, out: &mut vec.Vec<Dep>) {
+    for j in 0..out.len() {
+        if text.eq(out.get_ref(j).name.as_bytes(), d.name.as_bytes()) {
+            *out.get_mut(j) = d;
+            return;
+        }
+    }
+    out.push(d);
+}
+
 fn copy_dep(d: &Dep) -> Dep {
     let path = match &d.path {
         Option.Some(p) => Option.Some(string.String.from_str(p.as_str())),
@@ -934,15 +965,6 @@ fn copy_dep(d: &Dep) -> Dep {
 fn apply(m: &Manifest, target: &[u8], out: &mut vec.Vec<Dep>) {
     for k in 0..m.deps.len() {
         if !text.eq(m.dep_target.get_ref(k).as_bytes(), target) { continue; }
-        let d = m.deps.get_ref(k);
-        let mut hit = out.len();
-        for j in 0..out.len() {
-            if text.eq(out.get_ref(j).name.as_bytes(), d.name.as_bytes()) { hit = j; }
-        }
-        if hit < out.len() {
-            *out.get_mut(hit) = copy_dep(d);
-        } else {
-            out.push(copy_dep(d));
-        }
+        put_dep(copy_dep(m.deps.get_ref(k)), out);
     }
 }

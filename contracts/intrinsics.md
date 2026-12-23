@@ -400,6 +400,57 @@ list):
   `Not`); `std.string.String` (f-string values, the `String` → `str` deref through
   `String.as_str`, f-string building through `String.new` and `String.push_str`).
 
+**Library builds.** A `kind = "lib"` package built for x86-64 Linux links the same `runtime` and `std`
+sources as an executable. What differs is decided in one place, `files.Target.link` (bits `LINK_LIB`,
+`LINK_HOSTED`, `LINK_ABORT`, `LINK_STDERR`; `LINK_EXE` = 0 in every other build), and has two readers:
+
+- **Switches.** `runtime.link` has one fn per bit: `is_lib()`, `is_hosted()`, `panic_aborts()`,
+  `writes_stderr()`, all `-> bool`. A call of one, alone or behind `!`, as the whole condition of an `if`
+  is a constant of the build. The front end drops the other arm (no call-graph edge, effect, rank, or
+  local of it stays), and lowering writes the taken arm in place, without a branch, block, or slot: the
+  code of an executable is what it is without the `if`, in debug builds too. A call of a switch lowered
+  anywhere else is an internal error, so no code reads the bodies, which `return false;`. A compiler
+  that does not know the switches compiles those bodies, and gets the executable arms.
+- **Overlay.** `runtime/lib/` (every library build) and then `runtime/hosted/` (`LINK_HOSTED`) lie over
+  `runtime/`: a file there is the module of that path in package `runtime` (`runtime/lib/lib.stv` is
+  `runtime.lib`; `runtime/lib/panic.stv` would replace `runtime.panic`), and the dependencies of its
+  `stave.toml` replace those of the same name, their paths relative to it. The `stave.toml` makes each
+  a nested package, which no other build reads, so its files alone may declare the intrinsics below.
+
+| intrinsic (library builds only) | arch | lowering |
+|---|---|---|
+| `lib_abort()` | x86-64 | `ud2`: ends the process by SIGILL where no system call may be made |
+| `lib_region() -> usize` | x86-64 | the constant R, the size and alignment of a context |
+| `lib_relocated() -> usize` | x86-64 | 1 if the loader applied the library's relocations: `__stave_reloc_word` (a pointer to itself in relocated `.rodata`) compared with its own address |
+| `lib_resume(base: usize)` | x86-64 | abandons the call that runs in context `base`: jumps to the context's `resume_pc` on its `host_sp`. Never returns |
+| `call_on_host(f: usize, a1, …, a5: usize) -> usize` | x86-64 | calls the C fn `f` (integer args, System V) on the host's stack, 16-byte aligned, and comes back to this one |
+
+The x86-64 code generator (`x64.module.emit_lib` with `x64.cg.Lib`, then `lib_stack` and `finish`) differs
+from an executable's in:
+
+- **Context.** Stave code of a library runs on a stack inside a *context*, R bytes at a multiple of R =
+  2^`Lib.r_log2` (`obj.stub.CTX_*`, `region_*`), so `thread_block` and the entry of a report fn compute
+  the block as `rsp & -R`: no `fs`, `gs`, or TLS. Neither may run on the host's stack.
+- **Exports.** The body of an `extern "C"` fn goes by its path; Stave calls it there (a fn value of it is
+  E0807). Its C name is a thunk (`x64.libstubs`): save the callee-saved
+  registers, MXCSR and the x87 control word (set to their defaults when they differ, and put back on every
+  way out), clear the upper halves when `runtime.cpu.WORD` has the AVX bit, call `runtime.lib.acquire()`
+  (0: `runtime.lib.refused()`, return zero), write `host_sp` and `resume_pc`, move to the context's stack,
+  call `runtime.lib.enter(base)` and the body, move back, and call `runtime.lib.release(base)`.
+  `lib_resume` enters it behind the body: release, then zero of every return type. `stave_set_hooks`,
+  `stave_panic_count`, `stave_last_panic_copy`, `_ptr`, and `_len` are jumps to the fns of `runtime.lib`.
+- **The host's stack.** `acquire`, `release`, `refused`, and those five fns run there. `lib_stack` refuses
+  the library when one can reach a trap, a stack check, a fn value call, or the context. They call C code
+  with `ccallN`; code on a context uses `call_on_host`, since `ccallN` there leaves its stack no bound.
+- **Stack checks.** Instead of the reserve probe, every member of a call cycle and every fn made a fn value
+  compares `rsp & (R - 1)` with its word of `__stave_reserve_table` behind its first `push`, and traps
+  `StackOverflow` when it is below: the stack it can use down to the next check (`be.libstack`), plus the
+  block page and the guard, plus 32 KiB for a signal frame of the host.
+- **Not emitted:** `_start`, `__stave_main`, `__stave_signal`, `__stave_thread_start`, the panic fallback,
+  imports. **Refused:** `call_on_stack`, `thread_clone`, `thread_start_addr`, `signal_handler_addr`,
+  `main_addr`, `gpu_table`, `dl_*`, and with host hooks `syscallN`; the five intrinsics above everywhere
+  else.
+
 **PTX** (arch `ptx`): `std.gpu` (the device operations of kernels, gpu-ops.md "Device operations
 in checked IR"), the GPU program runtime (package `runtime-gpu/`, bound as `runtime` for
 `gpu-sm86` through `[target.gpu-sm86.dependencies]`), and `std` backends for `gpu-sm86` use the

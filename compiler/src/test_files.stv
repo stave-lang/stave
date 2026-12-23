@@ -1,6 +1,7 @@
 // Tests of the package directory key: `files.real_path` over an in-memory file system of
 // directories and symlinks, `files.dir_key` on the real one, and `paths.cmp`, the order of keys.
 import files;
+import manifest_check;
 import paths;
 import test_kit;
 import text;
@@ -244,7 +245,7 @@ test fn discover_orders_same_named_packages_by_components() {
     let _ = io.write_file(dash_lib.as_str(), mem.str_bytes("pub fn p() -> i32 { return 2; }\n"));
     let std_dir = if files.is_dir("std") then "std" else "../std";
     let rt_dir = if files.is_dir("runtime") then "runtime" else "../runtime";
-    let t = files.Target.{ name: string.String.from_str("x86_64-linux"), alias: string.String.from_str("x86_64-linux") };
+    let t = files.Target.{ name: string.String.from_str("x86_64-linux"), alias: string.String.from_str("x86_64-linux"), link: files.LINK_EXE };
     let fl = files.discover(root.as_str(), std_dir, rt_dir, &t);
     let mut saw_slash = false;
     let mut saw_dash = false;
@@ -326,10 +327,12 @@ test fn library_detection_matches_manifest_and_root_files() {
     io.write_file(f"{bin_dir}/stave.toml".as_str(), mem.str_bytes("name = \"explicit_bin\"\nkind = \"bin\"\n")).unwrap();
     io.write_file(f"{bin_dir}/src/lib.stv".as_str(), mem.str_bytes("pub fn f() -> i32 { return 1; }\n")).unwrap();
 
-    let ok_lib = files.is_lib_dir_bytes(lib_dir.as_bytes());
-    let ok_imp = files.is_lib_dir_bytes(imp_dir.as_bytes());
-    let ok_both = !files.is_lib_dir_bytes(both_dir.as_bytes());
-    let ok_bin = !files.is_lib_dir_bytes(bin_dir.as_bytes());
+    let ok_lib = files.is_plain_lib_dir(lib_dir.as_bytes());
+    io.write_file(f"{lib_dir}/stave.toml".as_str(), mem.str_bytes("name = \"explicit_lib\"\nkind = \"lib\"\n[lib]\n")).unwrap();
+    let ok_table = !files.is_plain_lib_dir(lib_dir.as_bytes());
+    let ok_imp = files.is_plain_lib_dir(imp_dir.as_bytes());
+    let ok_both = !files.is_plain_lib_dir(both_dir.as_bytes());
+    let ok_bin = !files.is_plain_lib_dir(bin_dir.as_bytes());
 
     let _ = io.remove_file(f"{lib_dir}/src/main.stv".as_str());
     let _ = io.remove_file(f"{lib_dir}/stave.toml".as_str());
@@ -350,7 +353,7 @@ test fn library_detection_matches_manifest_and_root_files() {
     let _ = io.remove_dir(bin_dir.as_str());
     let _ = io.remove_dir(base.as_str());
 
-    debug.assert(ok_lib && ok_imp && ok_both && ok_bin, "is_lib_dir_bytes matches discover");
+    debug.assert(ok_lib && ok_table && ok_imp && ok_both && ok_bin, "a library package without a `[lib]` table");
 }
 
 test fn paths_normalize_stacks_dotdot() {
@@ -371,7 +374,7 @@ fn walked(name: &str) -> string.String {
     let root = test_kit.repo(f"tests/fixtures/symlink-walk/{name}".as_str());
     let std_dir = test_kit.repo("std");
     let rt_dir = test_kit.repo("runtime");
-    let t = files.Target.{ name: string.String.from_str("x86_64-linux"), alias: string.String.from_str("x86_64-linux") };
+    let t = files.Target.{ name: string.String.from_str("x86_64-linux"), alias: string.String.from_str("x86_64-linux"), link: files.LINK_EXE };
     let fl = files.discover(root.as_str(), std_dir.as_str(), rt_dir.as_str(), &t);
     let rp = files.root_pkg_idx(&fl) as% u32;
     let mut out = string.String.new();
@@ -436,4 +439,36 @@ test fn seen_takes_many_directories() {
     let mut s = files.Seen.new();
     for i in 0..200000usize { debug.assert(s.add(7, i as u64), "a new pair is new"); }
     for i in 0..200000usize { debug.assert(!s.add(7, i as u64), "a pair added before is seen"); }
+}
+
+fn root_of(dir: &str, manifest: &str, module: &str, asked: u8) -> files.FileList {
+    let src = f"{dir}/src";
+    io.create_dir_all(src.as_str()).unwrap();
+    io.write_file(f"{dir}/stave.toml".as_str(), mem.str_bytes(manifest)).unwrap();
+    io.write_file(f"{src}/{module}.stv".as_str(), mem.str_bytes("fn main() {}\n")).unwrap();
+    let t = files.Target.{ name: string.String.from_str("x86_64-linux"), alias: string.String.from_str("x86_64-linux"), link: asked };
+    return files.discover(dir, test_kit.repo("std").as_str(), test_kit.repo("runtime").as_str(), &t);
+}
+
+test fn the_root_package_decides_the_link_mode() {
+    let every = "name = \"p\"\nkind = \"lib\"\n[lib]\nhost = \"linux\"\npanic = \"abort\"\nstderr = true\nstack = \"64KiB\"\n";
+    let hosted = "name = \"p\"\nkind = \"lib\"\n[lib]\nhost = \"hooks\"\n";
+    let with_run = "name = \"p\"\nkind = \"lib\"\n[run]\nstack = \"1MiB\"\n";
+    let dir = test_kit.scratch_dir("link-mode");
+    let bin = root_of(f"{dir}/bin".as_str(), "name = \"p\"\n[lib]\nhost = \"hooks\"\n[run]\nstack = \"1MiB\"\n", "main", files.LINK_LIB);
+    let plain = root_of(f"{dir}/plain".as_str(), "name = \"p\"\nkind = \"lib\"\n", "lib", files.LINK_LIB);
+    let all = root_of(f"{dir}/all".as_str(), every, "lib", files.LINK_LIB);
+    let hooks = root_of(f"{dir}/hooks".as_str(), hosted, "lib", files.LINK_LIB);
+    let exe = root_of(f"{dir}/exe".as_str(), every, "lib", files.LINK_EXE);
+    let run = root_of(f"{dir}/run".as_str(), with_run, "lib", files.LINK_LIB | files.LINK_WRITES);
+    let read = root_of(f"{dir}/read".as_str(), with_run, "lib", files.LINK_LIB);
+    let other = root_of(f"{dir}/other".as_str(), with_run, "lib", files.LINK_EXE);
+    test_kit.remove_tree(dir.as_str());
+    debug.assert(bin.link == files.LINK_EXE && bin.issues.len() == 0, "a program stays an executable, and may have both tables");
+    debug.assert(plain.link == files.LINK_LIB && plain.lib_stack == 8 * 1024 * 1024, "a library without a table");
+    debug.assert(all.link == files.LINK_LIB | files.LINK_ABORT | files.LINK_STDERR && all.lib_stack == 65536, "every key");
+    debug.assert(hooks.link == files.LINK_LIB | files.LINK_HOSTED && hooks.issues.len() == 0, "a host with hooks");
+    debug.assert(exe.link == files.LINK_EXE, "nobody asked for a library");
+    debug.assert(run.issues.len() == 1 && run.issues.case.as_slice()[0] == manifest_check.C_LIB_RUN && run.link == files.LINK_LIB, "`[run]` in a library written for C");
+    debug.assert(read.issues.len() == 0 && other.issues.len() == 0, "`[run]` in a library nobody writes for C");
 }

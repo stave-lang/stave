@@ -1,17 +1,3 @@
-// The conformance runner of `stage1 test` (contracts/conformance-annotations.md "Test kinds and
-// pass rules"), with stage0's verdicts and report lines. A test builds once per `TARGET` (else
-// for `--target` or the host baseline), debug unless `ARGS --release`: `stage1 build`, `stage1
-// check` under `CHECK-ONLY` or for a library package (`kind = "lib"`, or `src/lib.stv` without
-// `src/main.stv`) with no run expectations, lexing and parsing alone under `PARSE-ONLY` (exit 1
-// iff an error).
-// A negative test passes iff the build exits 1 with exactly the annotated (severity, code, file,
-// line) multiset; a positive one iff it exits 0 with exactly the annotated warnings, and, as a
-// run test, its binary then runs from memory in the test's base directory (stdin `/dev/null`,
-// output captured, killed at the time limit) and meets every `STDOUT`, `STDERR-CONTAINS`, and
-// `EXIT` expectation. A target this CPU cannot run is `not run` (E1001); a `gpu-sm86` binary runs
-// only from a `gpu/run/` or `gpu/run-nodev/` directory, on an x86-64 CPU. `RESOURCE-LIMIT` and
-// `INTERP-REPORT` have no effect here, as in `stave test`.
-//
 // A test is `ok` only when stage1 checked everything stage0's verdict rests on, and `not run`
 // only for a gap of stage1 itself. A build stage1 refuses (its last line `fmt_cmd.push_refusal`'s;
 // the runner's `check` refuses where `build` does, naming the earliest stage of its reasons)
@@ -787,12 +773,10 @@ fn judge_run_wasm(c: &conf_spec.Case, ts: &conf_spec.Spec, runner: &str, wasm: &
     }
 }
 
-// Whether test `c` with expectations `ts` defaults its conformance compile step to `check`
-// (explicit `CHECK-ONLY`, or a library package without run expectations).
 pub fn is_check_only(c: &conf_spec.Case, ts: &conf_spec.Spec) -> bool {
     if ts.parse_only { return false; }
     if ts.check_only { return true; }
-    return c.package && !ts.is_run() && files.is_lib_dir_bytes(c.raw());
+    return c.package && !ts.is_run() && files.is_plain_lib_dir(c.raw());
 }
 
 // Builds test c for target tname ("": the host baseline) and judges it.
@@ -811,6 +795,7 @@ fn run_one(c: &conf_spec.Case, ts: &conf_spec.Spec, tname: &str, runner: &Option
     let check_only = is_check_only(c, ts);
     let mut b = build_cmd.Cli.defaults(!check_only && !ts.parse_only);
     b.conformance = true;
+    b.run = ts.is_run();
     b.parse_only = ts.parse_only || !front;
     b.release = release;
     b.root = text.string_of(c.path.as_bytes());

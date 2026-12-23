@@ -1,0 +1,33 @@
+import std.map;
+import std.vec;
+
+pub extern "C" fn nl_work(n: u32) -> u64 {
+    let mut v = vec.Vec::<u64>.new();
+    let mut m = map.HashMap::<u32, u64>.new();
+    for i in 0..n {
+        let x = i as u64 *% 3;
+        v.push(x);
+        let _ = m.insert(i, x);
+    }
+    let mut a: u64 = 0;
+    let mut b: u64 = 0;
+    for i in 0..n {
+        a = a +% *v.get_ref(i as usize);
+        match m.get(&i) {
+            Option.Some(x) => { b = b +% *x; }
+            Option.None => {}
+        }
+    }
+    return if a == b then a else 0;
+}
+
+pub extern "C" fn nl_panic(k: u32) -> u32 {
+    let mut v = vec.Vec::<u32>.new();
+    v.push(1);
+    v.push(2);
+    return *v.get_ref(k as usize);
+}
+
+pub extern "C" fn nl_consts(x: f64) -> f64 {
+    return x * 2.0000706057553987 + 3.8774700541695277;
+}

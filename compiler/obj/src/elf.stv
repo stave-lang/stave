@@ -26,7 +26,7 @@ import prims.sort;
 import std.vec;
 
 const NONE: u32 = image.NONE;
-const EHDR: u64 = 64;
+pub const EHDR: u64 = 64;
 const PHDR: u64 = 56;
 const SHDR: u64 = 64;
 const PT_LOAD: u32 = 1;
@@ -34,15 +34,19 @@ const PT_GNU_STACK: u32 = 0x6474_e551;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 const PF_R: u32 = 4;
-const SHT_PROGBITS: u64 = 1;
+pub const SHT_PROGBITS: u64 = 1;
 const SHT_SYMTAB: u64 = 2;
 const SHT_STRTAB: u64 = 3;
-const SHT_NOBITS: u64 = 8;
-const SHF_WRITE: u64 = 1;
-const SHF_ALLOC: u64 = 2;
-const SHF_EXECINSTR: u64 = 4;
+pub const SHT_NOBITS: u64 = 8;
+pub const SHF_WRITE: u64 = 1;
+pub const SHF_ALLOC: u64 = 2;
+pub const SHF_EXECINSTR: u64 = 4;
+const ET_EXEC: u64 = 2;
+pub const GLOBAL: u8 = 0x10;
+const STT_OBJECT: u8 = 1;
+const STT_FUNC: u8 = 2;
 // Limit on any single size and on the sum of all sizes, so address arithmetic cannot overflow.
-const MAX_SIZE: u64 = 0x1_0000_0000;
+pub const MAX_SIZE: u64 = 0x1_0000_0000;
 
 // An allocated section; `on` false: the image has none.
 struct Sec {
@@ -99,32 +103,32 @@ struct Plan {
     got: Sec,
 }
 
-fn align_up(v: u64, a: u64) -> u64 {
+pub fn align_up(v: u64, a: u64) -> u64 {
     return (v + a - 1) & ~(a - 1);
 }
 
-fn max64(a: u64, b: u64) -> u64 {
+pub fn max64(a: u64, b: u64) -> u64 {
     return if a > b then a else b;
 }
 
-fn fault(msg: &str) -> vec.Vec<u8> {
+pub fn fault(msg: &str) -> vec.Vec<u8> {
     let mut v = vec.Vec::<u8>.new();
     bytes.push_str(&mut v, msg);
     return v;
 }
 
 // msg, then the quoted name of symbol id.
-fn fault_at(img: &image.Image, msg: &str, id: usize) -> vec.Vec<u8> {
+pub fn fault_at(img: &image.Image, msg: &str, id: usize) -> vec.Vec<u8> {
     let mut v = fault(msg);
     bytes.quote(&mut v, img.name(id));
     return v;
 }
 
-fn too_large() -> vec.Vec<u8> {
+pub fn too_large() -> vec.Vec<u8> {
     return fault("image too large");
 }
 
-fn check_opts(img: &image.Image) -> vec.Vec<u8> {
+pub fn check_opts(img: &image.Image) -> vec.Vec<u8> {
     let o = &img.opts;
     if !image.is_pow2(o.page_size) || o.page_size < 0x1000 || o.page_size > 0x4000_0000 {
         return fault("invalid option: page_size must be a power of two in 4 KiB..=1 GiB");
@@ -192,7 +196,7 @@ fn check_rows(img: &image.Image, id: usize, order: &mut [u32]) -> vec.Vec<u8> {
 }
 
 // The byte capacity of a slot holding len bytes of code.
-fn slot_cap(o: &image.Options, len: u64) -> u64 {
+pub fn slot_cap(o: &image.Options, len: u64) -> u64 {
     let mut extra: u64 = 0;
     if o.slack {
         let pct = (len *| (o.slack_percent as u64)) / 100;
@@ -456,26 +460,28 @@ fn relocate(img: &image.Image, p: &Plan, out: &mut [u8], id: usize) -> vec.Vec<u
         let s = reloc_target(p, k, sym);
         let off = img.reloc_off(r) as u64;
         let st = reloc.apply(k, out, (fo + off) as usize, base + off, s, img.reloc_addend(r));
-        if st == reloc.FAIL_BOUNDS {
-            let mut v = fault_at(img, "a relocation outside its object in ", id);
-            bytes.push_str(&mut v, " at offset ");
-            bytes.push_u64(&mut v, off);
-            return v;
-        }
-        if st != reloc.OK {
-            let mut v = fault_at(img, "relocation ", id);
-            bytes.push_str(&mut v, " ");
-            v.extend_from_slice(reloc.name(k));
-            bytes.push_str(&mut v, " to ");
-            bytes.quote(&mut v, img.name(sym));
-            bytes.push_str(&mut v, " out of range");
-            return v;
-        }
+        if st != reloc.OK { return reloc_fault(img, id, r, st); }
     }
     return vec.Vec::<u8>.new();
 }
 
-fn copy_at(out: &mut [u8], at: usize, b: &[u8]) {
+pub fn reloc_fault(img: &image.Image, id: usize, r: usize, st: u8) -> vec.Vec<u8> {
+    if st == reloc.FAIL_BOUNDS {
+        let mut v = fault_at(img, "a relocation outside its object in ", id);
+        bytes.push_str(&mut v, " at offset ");
+        bytes.push_u32(&mut v, img.reloc_off(r));
+        return v;
+    }
+    let mut v = fault_at(img, "relocation ", id);
+    bytes.push_str(&mut v, " ");
+    v.extend_from_slice(reloc.name(img.reloc_kind(r)));
+    bytes.push_str(&mut v, " to ");
+    bytes.quote(&mut v, img.name(img.reloc_sym(r) as usize));
+    bytes.push_str(&mut v, " out of range");
+    return v;
+}
+
+pub fn copy_at(out: &mut [u8], at: usize, b: &[u8]) {
     for i in 0..b.len() {
         out[at + i] = b[i];
     }
@@ -487,7 +493,7 @@ fn put16(out: &mut vec.Vec<u8>, v: u64) {
 }
 
 // Section names: the offset of each in .shstrtab.
-fn sh_name(shstr: &mut vec.Vec<u8>, s: &str) -> u64 {
+pub fn sh_name(shstr: &mut vec.Vec<u8>, s: &str) -> u64 {
     let o = shstr.len() as u64;
     bytes.push_str(shstr, s);
     shstr.push(0);
@@ -495,11 +501,11 @@ fn sh_name(shstr: &mut vec.Vec<u8>, s: &str) -> u64 {
 }
 
 // One section header row: name, type, flags, addr, offset, size, link, info, alignment, entsize.
-fn sh_row(shdrs: &mut vec.Vec<u64>, row: [u64; 10]) {
+pub fn sh_row(shdrs: &mut vec.Vec<u64>, row: [u64; 10]) {
     shdrs.extend_from_slice(&row);
 }
 
-fn pad_to(out: &mut vec.Vec<u8>, n: u64) {
+pub fn pad_to(out: &mut vec.Vec<u8>, n: u64) {
     while (out.len() as u64) < n {
         out.push(0);
     }
@@ -565,31 +571,41 @@ pub fn link_retargetable(img: &image.Image, id: u32) -> Result<Retargetable, vec
     return Result.Ok(Retargetable.{ file: out, kind: k, at: at, place: fn_addr + (off as u64), addend: img.reloc_addend(lo), body: body, target: target });
 }
 
+pub fn check_symbols(img: &image.Image, order: &mut vec.Vec<u32>) -> vec.Vec<u8> {
+    let n = img.len();
+    if (n as u64) > 0xffff_ffef { return too_large(); }
+    *order = col.iota(img.row_offsets().len());
+    let mut total: u64 = 0;
+    for i in 0..n {
+        let k = img.kind(i);
+        if k == image.S_UNDEF { return fault_at(img, "undefined symbol ", i); }
+        if k == image.S_IMPORT && img.needed_count() == 0 { return fault_at(img, "an import without a needed library: ", i); }
+        if k == image.S_BSS {
+            if img.size(i) > MAX_SIZE { return too_large(); }
+        } else {
+            let e = check_code(img, i, img.size(i));
+            if e.len() > 0 { return e; }
+            if k == image.S_FUNC {
+                let e2 = check_rows(img, i, order.as_mut_slice());
+                if e2.len() > 0 { return e2; }
+            }
+        }
+        total = total + img.size(i) + 64;
+        if total > MAX_SIZE { return too_large(); }
+    }
+    return vec.Vec::<u8>.new();
+}
+
 fn link_planned(img: &image.Image) -> Result<(vec.Vec<u8>, Plan), vec.Vec<u8>> {
     let e = check_opts(img);
     if e.len() > 0 { return Result.Err(e); }
     if img.entry == NONE { return Result.Err(fault("no entry point")); }
+    let exports = img.exports();
+    if exports.len() > 0 { return Result.Err(fault_at(img, "an executable has no exports: ", exports.as_slice()[0] as usize)); }
     let n = img.len();
-    if (n as u64) > 0xffff_ffef { return Result.Err(too_large()); }
-    let mut order = col.iota(img.row_offsets().len());
-    let mut total: u64 = 0;
-    for i in 0..n {
-        let k = img.kind(i);
-        if k == image.S_UNDEF { return Result.Err(fault_at(img, "undefined symbol ", i)); }
-        if k == image.S_IMPORT && img.needed_count() == 0 { return Result.Err(fault_at(img, "an import without a needed library: ", i)); }
-        if k == image.S_BSS {
-            if img.size(i) > MAX_SIZE { return Result.Err(too_large()); }
-        } else {
-            let e2 = check_code(img, i, img.size(i));
-            if e2.len() > 0 { return Result.Err(e2); }
-            if k == image.S_FUNC {
-                let e3 = check_rows(img, i, order.as_mut_slice());
-                if e3.len() > 0 { return Result.Err(e3); }
-            }
-        }
-        total = total + img.size(i) + 64;
-        if total > MAX_SIZE { return Result.Err(too_large()); }
-    }
+    let mut order = vec.Vec::<u32>.new();
+    let e2 = check_symbols(img, &mut order);
+    if e2.len() > 0 { return Result.Err(e2); }
     if img.kind(img.entry as usize) != image.S_FUNC { return Result.Err(fault_at(img, "not a function: ", img.entry as usize)); }
     if img.needed_count() > 0 && img.machine != image.M_X86_64 { return Result.Err(fault("needed libraries: a dynamic file is made for x86_64 only")); }
     let p = plan(img)?;
@@ -721,36 +737,58 @@ fn write_tail(img: &image.Image, p: &Plan, order: &[u32], out: &mut vec.Vec<u8>)
         strtab.push(0);
         let mut syms = col.filled(24, 0u8);
         for i in 0..img.len() {
-            let so = strtab.len() as% u32;
-            let nm = img.name(i);
-            for j in 0..nm.len() {
-                if nm[j] != 0 { strtab.push(nm[j]); }
-            }
-            strtab.push(0);
+            let so = sym_name(&mut strtab, img.name(i));
             let k = img.kind(i);
-            let ty: u8 = if k == image.S_FUNC || k == image.S_IMPORT then 2 else 1;
+            let ty = sym_type(k);
             // an import is undefined here (`SHN_UNDEF`, value 0)
             let shndx = if k == image.S_FUNC then text_idx else if k == image.S_RODATA then ro_idx else if k == image.S_GPU then gpu_idx else if k == image.S_DATA then data_idx else if k == image.S_IMPORT then 0 else bss_idx;
-            dwarf.push32(&mut syms, so);
-            syms.push(0x10 | ty);
-            syms.push(0);
-            put16(&mut syms, shndx);
-            stub.push64(&mut syms, if k == image.S_IMPORT then 0 else p.addr.as_slice()[i]);
-            stub.push64(&mut syms, img.size(i));
+            put_sym(&mut syms, so, GLOBAL | ty, shndx, if k == image.S_IMPORT then 0 else p.addr.as_slice()[i], img.size(i));
         }
-        let o = align_up(out.len() as u64, 8);
-        pad_to(out, o);
-        out.extend_from_slice(syms.as_slice());
-        let symtab_idx = (shdrs.len() / 10) as u64;
-        sh_row(&mut shdrs, [sh_name(&mut shstr, ".symtab"), SHT_SYMTAB, 0, 0, o, syms.len() as u64, symtab_idx + 1, 1, 8, 24]);
-        let o2 = out.len() as u64;
-        out.extend_from_slice(strtab.as_slice());
-        sh_row(&mut shdrs, [sh_name(&mut shstr, ".strtab"), SHT_STRTAB, 0, 0, o2, strtab.len() as u64, 0, 0, 1, 0]);
+        put_symtab(out, &mut shstr, &mut shdrs, syms.as_slice(), strtab.as_slice(), 1);
     }
-    let shstr_name = sh_name(&mut shstr, ".shstrtab");
-    let o3 = out.len() as u64;
+    let (shoff, shnum) = put_shdrs(out, &mut shstr, &mut shdrs);
+    let hdr = headers(img, p, shoff, shnum);
+    copy_at(out.as_mut_slice(), 0, hdr.as_slice());
+}
+
+pub fn sym_type(k: u8) -> u8 {
+    return if k == image.S_FUNC || k == image.S_IMPORT then STT_FUNC else STT_OBJECT;
+}
+
+pub fn sym_name(strtab: &mut vec.Vec<u8>, nm: &[u8]) -> u32 {
+    let o = strtab.len() as% u32;
+    for j in 0..nm.len() {
+        if nm[j] != 0 { strtab.push(nm[j]); }
+    }
+    strtab.push(0);
+    return o;
+}
+
+pub fn put_sym(syms: &mut vec.Vec<u8>, name: u32, info: u8, shndx: u64, value: u64, size: u64) {
+    dwarf.push32(syms, name);
+    syms.push(info);
+    syms.push(0);
+    put16(syms, shndx);
+    stub.push64(syms, value);
+    stub.push64(syms, size);
+}
+
+pub fn put_symtab(out: &mut vec.Vec<u8>, shstr: &mut vec.Vec<u8>, shdrs: &mut vec.Vec<u64>, syms: &[u8], strtab: &[u8], locals: u64) {
+    let o = align_up(out.len() as u64, 8);
+    pad_to(out, o);
+    out.extend_from_slice(syms);
+    let idx = (shdrs.len() / 10) as u64;
+    sh_row(shdrs, [sh_name(shstr, ".symtab"), SHT_SYMTAB, 0, 0, o, syms.len() as u64, idx + 1, locals, 8, dynamic.SYM_SIZE]);
+    let o2 = out.len() as u64;
+    out.extend_from_slice(strtab);
+    sh_row(shdrs, [sh_name(shstr, ".strtab"), SHT_STRTAB, 0, 0, o2, strtab.len() as u64, 0, 0, 1, 0]);
+}
+
+pub fn put_shdrs(out: &mut vec.Vec<u8>, shstr: &mut vec.Vec<u8>, shdrs: &mut vec.Vec<u64>) -> (u64, u64) {
+    let name = sh_name(shstr, ".shstrtab");
+    let o = out.len() as u64;
     out.extend_from_slice(shstr.as_slice());
-    sh_row(&mut shdrs, [shstr_name, SHT_STRTAB, 0, 0, o3, shstr.len() as u64, 0, 0, 1, 0]);
+    sh_row(shdrs, [name, SHT_STRTAB, 0, 0, o, shstr.len() as u64, 0, 0, 1, 0]);
     let shoff = align_up(out.len() as u64, 8);
     pad_to(out, shoff);
     let h = shdrs.as_slice();
@@ -767,8 +805,25 @@ fn write_tail(img: &image.Image, p: &Plan, order: &[u32], out: &mut vec.Vec<u8>)
         stub.push64(out, row[8]);
         stub.push64(out, row[9]);
     }
-    let hdr = headers(img, p, shoff, shnum as u64);
-    copy_at(out.as_mut_slice(), 0, hdr.as_slice());
+    return (shoff, shnum as u64);
+}
+
+pub fn ehdr(h: &mut vec.Vec<u8>, ty: u64, machine: u8, entry: u64, nphdr: u64, shoff: u64, shnum: u64) {
+    let ident = [0x7fu8, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    h.extend_from_slice(&ident);
+    put16(h, ty);
+    put16(h, if machine == image.M_X86_64 then 62 else 183);
+    dwarf.push32(h, 1);
+    stub.push64(h, entry);
+    stub.push64(h, if nphdr == 0 then 0 else EHDR);
+    stub.push64(h, shoff);
+    dwarf.push32(h, 0);
+    put16(h, EHDR);
+    put16(h, if nphdr == 0 then 0 else PHDR);
+    put16(h, nphdr);
+    put16(h, SHDR);
+    put16(h, shnum);
+    put16(h, shnum - 1);
 }
 
 fn phdr(h: &mut vec.Vec<u8>, ty: u32, fl: u32, off: u64, va: u64, fs: u64, ms: u64, al: u64) {
@@ -785,21 +840,7 @@ fn phdr(h: &mut vec.Vec<u8>, ty: u32, fl: u32, off: u64, va: u64, fs: u64, ms: u
 // The ELF header and the program headers.
 fn headers(img: &image.Image, p: &Plan, shoff: u64, shnum: u64) -> vec.Vec<u8> {
     let mut h = vec.Vec::<u8>.with_capacity((EHDR + PHDR * p.nphdr) as usize);
-    let ident = [0x7fu8, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    h.extend_from_slice(&ident);
-    put16(&mut h, 2);
-    put16(&mut h, if img.machine == image.M_X86_64 then 62 else 183);
-    dwarf.push32(&mut h, 1);
-    stub.push64(&mut h, p.addr.as_slice()[img.entry as usize]);
-    stub.push64(&mut h, EHDR);
-    stub.push64(&mut h, shoff);
-    dwarf.push32(&mut h, 0);
-    put16(&mut h, EHDR);
-    put16(&mut h, PHDR);
-    put16(&mut h, p.nphdr);
-    put16(&mut h, SHDR);
-    put16(&mut h, shnum);
-    put16(&mut h, shnum - 1);
+    ehdr(&mut h, ET_EXEC, img.machine, p.addr.as_slice()[img.entry as usize], p.nphdr, shoff, shnum);
     let page = img.opts.page_size;
     if p.dy {
         let i = p.interp;

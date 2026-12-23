@@ -52,6 +52,7 @@ import prims.search;
 import std.idx;
 import std.mem;
 import std.vec;
+import x64.libstubs;
 
 const NONE: u32 = idx.NONE;
 const UNK: u32 = tc_rows.UNK;
@@ -70,13 +71,34 @@ const CS_PLAIN: u8 = 1;
 const CS_VIEW: u8 = 2;
 const CS_STRUCT: u8 = 3;
 
-// E0804 and E0812 over every C import and export of the program.
-pub fn sig_diags(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast) {
+fn returns_never(sg: &sigs.Sigs, k: usize) -> bool {
+    let ty = sg.cx.ty.as_slice()[k];
+    return ty != ERR && ty != NONE && sg.cx.tab.tag_of(ty) == types.TK_NEVER;
+}
+
+fn is_lib_symbol(name: &[u8]) -> bool {
+    for k in 0..libstubs.RUNTIME_EXPORTS {
+        let (symbol, _) = libstubs.runtime_export(k);
+        if text.eq_str(name, symbol) { return true; }
+    }
+    return false;
+}
+
+fn is_linker_symbol(name: &[u8]) -> bool {
+    let names = ["_init", "_fini", "_DYNAMIC", "_GLOBAL_OFFSET_TABLE_"];
+    for k in 0..names.len() {
+        if text.eq_str(name, names[k]) { return true; }
+    }
+    return false;
+}
+
+pub fn sig_diags(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, link: u8, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast) {
     // per symbol: its row of `fd` (the first declaration) and `fe` (the first export, NONE)
     let mut first = umap.Map.new();
     let mut fd = vec.Vec::<u32>.new();
     let mut fe = vec.Vec::<u32>.new();
     let mut buf = vec.Vec::<u8>.new();
+    let lib = link & files.LINK_LIB != 0;
     for k in 0..ds.decls() {
         let c = k as% u32;
         if ds.kind.as_slice()[k] != decls.DK_FN || ds.flags.as_slice()[k] & (decls.F_EXTERN_IMPORT | decls.F_EXTERN_EXPORT) == 0 || sg.sflags.as_slice()[k] & sigs.SF_ABI_C == 0 { continue; }
@@ -84,8 +106,14 @@ pub fn sig_diags(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: &modu
         let s = ds.name.as_slice()[k];
         let name = nm.tab.text(s as usize);
         let (nf, ns, nz) = decls.span(ds, md, lx, set, t, c);
-        if text.eq_str(name, "_start") || text.starts_with(name, mem.str_bytes("__stave")) {
-            d.begin(812, "reserved");
+        if lib && sigs.is_c_export(sg, ds, k) && returns_never(sg, k) {
+            d.begin(815, "");
+            d.arg("name", name);
+            d.end(nf, ns, nz);
+        }
+        let taken = if lib && is_lib_symbol(name) then "library" else if lib && is_linker_symbol(name) then "linker" else if text.eq_str(name, "_start") || text.starts_with(name, mem.str_bytes("__stave")) then "reserved" else "";
+        if mem.str_bytes(taken).len() > 0 {
+            d.begin(812, taken);
             d.arg("name", name);
             d.end(nf, ns, nz);
             continue;

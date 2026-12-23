@@ -1,11 +1,14 @@
 // Tests of the object writer: relocation arithmetic, LEB128, the link input text (its round trip
 // and every refusal, at its line), and the ELF of a small image.
+import archive;
 import dwarf;
 import elf;
 import image;
 import objin;
+import relobj;
 import reloc;
 import stub;
+import prims.ragged;
 import std.debug;
 import std.mem;
 import std.vec;
@@ -90,16 +93,15 @@ fn base() -> [&str; 27] {
 // The base text with line `at` (from 1) replaced by `with` (a `\n` in it splits lines; "" drops it).
 fn text(at: usize, with: &str) -> vec.Vec<u8> {
     let lines = base();
+    return edited(&lines, at, with);
+}
+
+fn edited(lines: &[&str], at: usize, with: &str) -> vec.Vec<u8> {
     let mut v = vec.Vec::<u8>.new();
-    for i in 0..lines.len() - 1 {
-        if i + 1 == at {
-            let w = mem.str_bytes(with);
-            if w.len() > 0 {
-                v.extend_from_slice(w);
-                v.push(10);
-            }
-        } else {
-            v.extend_from_slice(mem.str_bytes(lines[i]));
+    for i in 0..lines.len() {
+        let w = mem.str_bytes(if i + 1 == at then with else lines[i]);
+        if w.len() > 0 {
+            v.extend_from_slice(w);
             v.push(10);
         }
     }
@@ -392,15 +394,7 @@ fn dyn_text(machine: &str, needed: &str) -> vec.Vec<u8> {
         "entry \"_start\"",
         "end",
     ];
-    let mut v = vec.Vec::<u8>.new();
-    for i in 0..lines.len() {
-        let w = mem.str_bytes(lines[i]);
-        if w.len() > 0 {
-            v.extend_from_slice(w);
-            v.push(10);
-        }
-    }
-    return v;
+    return edited(&lines, 0, "");
 }
 
 // dyn_text with its last `cut` bytes replaced by `rest`.
@@ -664,4 +658,308 @@ test fn add_file_and_debug_line_dedup_many_dirs() {
     debug.assert(b[pos] == 1 && b[pos + 1] == 1 && b[pos + 2] == 8, "directory format header");
     pos = pos + 3;
     debug.assert(b[pos] == 43, "43 unique directories in debug_line (comp_dir + src + lib + 40)");
+}
+
+fn object_text(at: usize, with: &str) -> vec.Vec<u8> {
+    let lines = [
+        "objin 1",
+        "machine x86_64",
+        "base_addr 4194304",
+        "page_size 4096",
+        "func_align 16",
+        "slack none",
+        "jump_table 0",
+        "text_reserve 0",
+        "debug_info 0",
+        "symtab 1",
+        "cu_name \"main.stv\"",
+        "comp_dir \".\"",
+        "func \"nl_call\" 13",
+        "hex 488d0500000000e8ffffffffc3",
+        "reloc 3 x86_pc32 \"t\" -4",
+        "reloc 8 x86_pc32 \"app.leaf\" -4",
+        "rodata \"pad\" 3 1",
+        "hex 010203",
+        "rodata \"t\" 8 8",
+        "hex 0102030405060708",
+        "func \"app.leaf\" 1",
+        "hex c3",
+        "rodata \"words\" 16 8",
+        "hex ffffffffffffffffffffffffffffffff",
+        "reloc 0 abs64 \"app.leaf\" 0",
+        "reloc 8 abs64 \"words\" 8",
+        "data \"d\" 8 8",
+        "hex 0000000000000000",
+        "reloc 0 abs64_body \"t\" 1",
+        "bss \"z\" 16 64",
+        "export \"nl_call\"",
+        "entry none",
+        "end",
+    ];
+    return edited(&lines, at, with);
+}
+
+fn read_ok(src: &[u8]) -> image.Image {
+    match objin.read(src) {
+        Result.Ok(img) => { return img; }
+        Result.Err(_) => {
+            debug.assert(false, "the text is read");
+            return image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+        }
+    }
+}
+
+fn object_of(src: &[u8]) -> vec.Vec<u8> {
+    let img = read_ok(src);
+    return relobj.link_object(&img).unwrap();
+}
+
+fn refused_with(img: &image.Image, want: &str) {
+    match relobj.link_object(img) {
+        Result.Ok(_) => { debug.assert(false, want); }
+        Result.Err(m) => { debug.assert(m.as_slice().eq(mem.str_bytes(want)), want); }
+    }
+}
+
+fn shdr(e: &[u8], i: u64) -> usize {
+    return (rd64(e, 40) + 64 * i) as usize;
+}
+
+fn c_str_is(b: &[u8], at: usize, want: &str) -> bool {
+    let w = mem.str_bytes(want);
+    return b[at..at + w.len()].eq(w) && b[at + w.len()] == 0;
+}
+
+fn section(e: &[u8], name: &str) -> u64 {
+    let n = (e[60] as u64) | ((e[61] as u64) << 8);
+    let strs = rd64(e, shdr(e, n - 1) + 24) as usize;
+    for i in 1..n {
+        if c_str_is(e, strs + (reloc.rd32(e, shdr(e, i)) as usize), name) { return i; }
+    }
+    return 0;
+}
+
+fn sec_field(e: &[u8], name: &str, at: usize) -> u64 {
+    let i = section(e, name);
+    debug.assert(i != 0, name);
+    return rd64(e, shdr(e, i) + at);
+}
+
+const SH_FLAGS: usize = 8;
+const SH_OFFSET: usize = 24;
+const SH_SIZE: usize = 32;
+const SH_LINK_INFO: usize = 40;
+const SH_ALIGN: usize = 48;
+
+fn rela_is(e: &[u8], name: &str, row: usize, off: u64, target: &str, ty: u64, addend: u64) {
+    let at = (sec_field(e, name, SH_OFFSET) as usize) + 24 * row;
+    debug.assert(rd64(e, at) == off && rd64(e, at + 8) == ((section(e, target) << 32) | ty) && rd64(e, at + 16) == addend, name);
+}
+
+fn sym_is(e: &[u8], i: usize, name: &str, info: u8, sec: &str, value: u64, size: u64) {
+    let at = (sec_field(e, ".symtab", SH_OFFSET) as usize) + 24 * i;
+    let strs = sec_field(e, ".strtab", SH_OFFSET) as usize;
+    debug.assert(c_str_is(e, strs + (reloc.rd32(e, at) as usize), name) && e[at + 4] == info && e[at + 5] == 0, name);
+    debug.assert((e[at + 6] as u64) == section(e, sec) && e[at + 7] == 0 && rd64(e, at + 8) == value && rd64(e, at + 16) == size, name);
+}
+
+test fn an_object_has_its_sections_and_the_stack_note() {
+    let b = object_of(object_text(0, "").as_slice());
+    let e = b.as_slice();
+    debug.assert(e[16] == 1 && e[18] == 62 && rd64(e, 24) == 0 && rd64(e, 32) == 0 && e[52] == 64 && reloc.rd32(e, 54) == 0 && e[58] == 64, "ET_REL without entry or program headers");
+    debug.assert(e[60] == 13 && e[61] == 0 && e[62] == 12, "13 section headers, the names last");
+    let names = [".text", ".rodata", ".data.rel.ro", ".data", ".bss", ".note.GNU-stack", ".rela.text", ".rela.data.rel.ro", ".rela.data", ".symtab", ".strtab", ".shstrtab"];
+    let types = [1u32, 1, 1, 1, 8, 1, 4, 4, 4, 2, 3, 3];
+    let flags = [6u64, 2, 3, 3, 3, 0, 0x40, 0x40, 0x40, 0, 0, 0];
+    let sizes = [32u64, 16, 16, 8, 16, 0, 24, 48, 24];
+    let aligns = [16u64, 8, 8, 8, 64, 1, 8, 8, 8];
+    for i in 0..names.len() {
+        debug.assert(section(e, names[i]) == (i as u64) + 1, names[i]);
+        let h = shdr(e, (i as u64) + 1);
+        debug.assert(reloc.rd32(e, h + 4) == types[i] && rd64(e, h + SH_FLAGS) == flags[i] && rd64(e, h + 16) == 0, names[i]);
+        if i < sizes.len() { debug.assert(rd64(e, h + SH_SIZE) == sizes[i] && rd64(e, h + SH_ALIGN) == aligns[i], names[i]); }
+    }
+    debug.assert(sec_field(e, ".rela.text", SH_LINK_INFO) == (10 | (1u64 << 32)), ".text by .symtab");
+    debug.assert(sec_field(e, ".rela.data.rel.ro", SH_LINK_INFO) == (10 | (3u64 << 32)), ".data.rel.ro by .symtab");
+    debug.assert(sec_field(e, ".rela.data", SH_LINK_INFO) == (10 | (4u64 << 32)), ".data by .symtab");
+
+    let mut img = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    let f = img.declare(mem.str_bytes("f"));
+    let ret = [0xc3u8];
+    debug.assert(img.define_func(f, &ret) == image.DEF_OK && img.set_export(f), "f");
+    let small = relobj.link_object(&img).unwrap();
+    let r = small.as_slice();
+    debug.assert(r[60] == 6 && section(r, ".text") == 1 && section(r, ".note.GNU-stack") == 2 && section(r, ".symtab") == 3 && section(r, ".rodata") == 0, "only the sections that hold something, and the note");
+}
+
+test fn an_object_has_its_locals_then_its_exports() {
+    let b = object_of(object_text(0, "").as_slice());
+    let e = b.as_slice();
+    debug.assert(sec_field(e, ".symtab", SH_LINK_INFO) == (11 | (12u64 << 32)) && sec_field(e, ".symtab", SH_SIZE) == 13 * 24, "sh_info is the first global");
+    let secs = [".text", ".rodata", ".data.rel.ro", ".data", ".bss"];
+    for i in 0..secs.len() {
+        sym_is(e, i + 1, "", 3, secs[i], 0, 0);
+    }
+    sym_is(e, 6, "pad", 1, ".rodata", 0, 3);
+    sym_is(e, 7, "t", 1, ".rodata", 8, 8);
+    sym_is(e, 8, "app.leaf", 2, ".text", 16, 1);
+    sym_is(e, 9, "words", 1, ".data.rel.ro", 0, 16);
+    sym_is(e, 10, "d", 1, ".data", 0, 8);
+    sym_is(e, 11, "z", 1, ".bss", 0, 16);
+    sym_is(e, 12, "nl_call", 0x12, ".text", 0, 13);
+}
+
+test fn calls_resolve_in_place_and_data_references_relocate() {
+    let b = object_of(object_text(0, "").as_slice());
+    let e = b.as_slice();
+    let t = sec_field(e, ".text", SH_OFFSET) as usize;
+    debug.assert(e[t..t + 13].eq(&[0x48u8, 0x8d, 0x05, 0, 0, 0, 0, 0xe8, 4, 0, 0, 0, 0xc3]), "the call is resolved, the lea field is zero");
+    debug.assert(e[t + 13] == 0xcc && e[t + 16] == 0xc3 && e[t + 31] == 0xcc, "int3 between functions");
+    rela_is(e, ".rela.text", 0, 3, ".rodata", 2, 4);
+
+    let mut exe = edited_exe(object_text(31, "").as_slice());
+    exe.opts = image.Options.release(image.M_X86_64);
+    let x = elf.link(&exe).unwrap();
+    let xt = sec_field(x.as_slice(), ".text", SH_OFFSET) as usize;
+    debug.assert(x.as_slice()[xt + 7..xt + 32].eq(&e[t + 7..t + 32]), "the executable holds the same call");
+}
+
+fn edited_exe(src: &[u8]) -> image.Image {
+    let mut img = read_ok(src);
+    debug.assert(img.set_entry(img.lookup(mem.str_bytes("app.leaf"))), "an entry");
+    return img;
+}
+
+test fn relocated_rodata_goes_to_data_rel_ro() {
+    let b = object_of(object_text(0, "").as_slice());
+    let e = b.as_slice();
+    let w = sec_field(e, ".data.rel.ro", SH_OFFSET) as usize;
+    debug.assert(rd64(e, w) == 0 && rd64(e, w + 8) == 0, "the fields are zero");
+    rela_is(e, ".rela.data.rel.ro", 0, 0, ".text", 1, 16);
+    rela_is(e, ".rela.data.rel.ro", 1, 8, ".data.rel.ro", 1, 8);
+    rela_is(e, ".rela.data", 0, 0, ".rodata", 1, 9);
+    let r = sec_field(e, ".rodata", SH_OFFSET) as usize;
+    debug.assert(e[r..r + 16].eq(&[1u8, 2, 3, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]), "rodata without relocations");
+}
+
+test fn an_object_is_a_function_of_the_image() {
+    let src = object_text(0, "");
+    let img = read_ok(src.as_slice());
+    debug.assert(img.exported()[0] && !img.exported()[3] && img.exports().as_slice().eq(&[0u32]), "the export");
+    let back = objin.write(&img);
+    debug.assert(back.as_slice().eq(src.as_slice()), "the one spelling");
+    let a = relobj.link_object(&img).unwrap();
+    debug.assert(a.as_slice().eq(object_of(back.as_slice()).as_slice()), "the same bytes");
+}
+
+test fn malformed_export_records_are_refused() {
+    refused(object_text(31, "export \"nope\"").as_slice(), 31, "an export that names nothing");
+    refused(object_text(31, "export \"t\"").as_slice(), 31, "an export that is data");
+    refused(object_text(31, "export nl_call").as_slice(), 31, "an unquoted export");
+    refused(object_text(31, "export \"nl_call\" 1").as_slice(), 31, "an export takes nothing more");
+    refused(object_text(31, "export \"nl_call\"\nexport \"nl_call\"").as_slice(), 32, "a repeated export");
+    refused(object_text(31, "export \"app.leaf\"\nexport \"nl_call\"").as_slice(), 32, "exports out of symbol order");
+    refused(object_text(31, "export \"nl_call\"\nbss \"y\" 8 8").as_slice(), 32, "a symbol after an export");
+    refused(object_text(31, "func \"a\\x00b\" 0\nexport \"a\\x00b\"").as_slice(), 32, "a 0 byte in an exported name");
+    refused(object_text(32, "entry none\nexport \"app.leaf\"").as_slice(), 33, "an export after the entry");
+}
+
+test fn an_object_refuses_what_it_cannot_hold() {
+    let code_abs = read_ok(object_text(15, "reloc 3 abs64 \"t\" 0").as_slice());
+    refused_with(&code_abs, "a relocation not valid in an object file in \"nl_call\" at offset 3: abs64");
+    let code_abs_fn = read_ok(object_text(15, "reloc 3 abs64_body \"app.leaf\" 0").as_slice());
+    refused_with(&code_abs_fn, "a relocation not valid in an object file in \"nl_call\" at offset 3: abs64_body");
+    let data_pc = read_ok(object_text(25, "reloc 0 x86_pc32 \"app.leaf\" 0").as_slice());
+    refused_with(&data_pc, "a relocation not valid in an object file in \"words\" at offset 0: x86_pc32");
+    let far = read_ok(object_text(26, "reloc 8 abs64 \"t\" 9223372036854775807").as_slice());
+    refused_with(&far, "relocation \"words\" abs64 to \"t\" out of range");
+    let far_call = read_ok(object_text(16, "reloc 8 x86_pc32 \"app.leaf\" 4294967296").as_slice());
+    refused_with(&far_call, "relocation \"nl_call\" x86_pc32 to \"app.leaf\" out of range");
+    let outside = read_ok(object_text(16, "reloc 10 x86_pc32 \"app.leaf\" -4").as_slice());
+    refused_with(&outside, "a relocation outside its object in \"nl_call\" at offset 10");
+    let undef = read_ok(object_text(30, "undef \"z\"").as_slice());
+    refused_with(&undef, "undefined symbol \"z\"");
+    let imported = read_ok(object_text(30, "import \"z\"").as_slice());
+    refused_with(&imported, "an import without a needed library: \"z\"");
+    let needed = read_ok(object_text(12, "comp_dir \".\"\nneeded \"libc.so.6\"").as_slice());
+    refused_with(&needed, "an object file names no needed library");
+    let entry = read_ok(object_text(32, "entry \"app.leaf\"").as_slice());
+    refused_with(&entry, "an object file has no entry point: \"app.leaf\"");
+    let a64 = read_ok(object_text(2, "machine aarch64").as_slice());
+    refused_with(&a64, "an object file is made for x86_64 only");
+    let layout = "invalid option: an object file has no slack, no jump table, and no text reserve";
+    refused_with(&read_ok(object_text(6, "slack 32 25").as_slice()), layout);
+    refused_with(&read_ok(object_text(7, "jump_table 1").as_slice()), layout);
+    refused_with(&read_ok(object_text(8, "text_reserve 64").as_slice()), layout);
+    let tables = "invalid option: an object file has symbols and no debug info";
+    refused_with(&read_ok(object_text(9, "debug_info 1").as_slice()), tables);
+    refused_with(&read_ok(object_text(10, "symtab 0").as_slice()), tables);
+    let large = read_ok(object_text(30, "bss \"b0\" 4 2147483648\nbss \"b1\" 4 2147483648\nbss \"b2\" 4 2147483648").as_slice());
+    refused_with(&large, "image too large");
+    let sum = read_ok(object_text(30, "rodata \"r0\" 4 2147483648\nhex 01020304\ndata \"d0\" 4 2147483648\nhex 01020304").as_slice());
+    refused_with(&sum, "image too large");
+
+    let mut gpu = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    let g = gpu.declare(mem.str_bytes("g"));
+    let one = [1u8];
+    debug.assert(gpu.define_gpu(g, &one, 1) == image.DEF_OK && !gpu.set_export(g) && !gpu.set_export(9), "only a function is exported");
+    refused_with(&gpu, "an object file holds only functions, data, and bss: \"g\"");
+}
+
+test fn an_executable_with_an_export_is_refused() {
+    let img = edited_exe(object_text(0, "").as_slice());
+    match elf.link(&img) {
+        Result.Ok(_) => { debug.assert(false, "the link refuses"); }
+        Result.Err(m) => { debug.assert(m.as_slice().eq(mem.str_bytes("an executable has no exports: \"nl_call\"")), "its export"); }
+    }
+}
+
+fn member(name: &str, body: &str, syms: &[&str]) -> archive.Member {
+    let mut m = archive.Member.{ name: vec.Vec::<u8>.new(), body: vec.Vec::<u8>.new(), syms: ragged.Ragged::<u8>.new() };
+    m.name.extend_from_slice(mem.str_bytes(name));
+    m.body.extend_from_slice(mem.str_bytes(body));
+    for i in 0..syms.len() {
+        m.syms.push_row(mem.str_bytes(syms[i]));
+    }
+    return m;
+}
+
+test fn an_archive_is_what_ar_writes() {
+    let members = [member("fifteen-chars.o", "odd", &["a", "bcd"]), member("sixteen--chars.o", "even", &["e"])];
+    let b = archive.write(&members).unwrap();
+    let mut want = vec.Vec::<u8>.new();
+    let parts = [
+        "!<arch>\n",
+        "/               0           0     0     0       24        `\n",
+        "\0\0\0\x03\0\0\0\x5e\0\0\0\x5e\0\0\0\x5e",
+        "a\0bcd\0e\0",
+        "//                                              18        `\n",
+        "sixteen--chars.o/\n",
+        "fifteen-chars.o/0           0     0     644     3         `\n",
+        "odd\n",
+        "/0              0           0     0     644     4         `\n",
+        "even",
+    ];
+    for i in 0..parts.len() {
+        want.extend_from_slice(mem.str_bytes(parts[i]));
+    }
+    let at = 8 + 60 + 24 + 60 + 18u32;
+    let w = want.as_mut_slice();
+    w[75] = at as% u8;
+    w[79] = at as% u8;
+    w[83] = (at + 64) as% u8;
+    debug.assert(b.as_slice().eq(want.as_slice()), "the bytes of `ar rcsD`");
+
+    let bad = ["", "a/b.o", "a\nb.o", "a\0b.o"];
+    for i in 0..bad.len() {
+        let ms = [member(bad[i], "x", &["f"])];
+        debug.assert(archive.write(&ms).is_err(), "a member name");
+    }
+}
+
+test fn an_archive_member_is_the_object_and_its_exports() {
+    let img = read_ok(object_text(31, "export \"nl_call\"\nexport \"app.leaf\"").as_slice());
+    let m = relobj.member(&img, mem.str_bytes("basic.o")).unwrap();
+    debug.assert(m.name.as_slice().eq(mem.str_bytes("basic.o")) && m.body.as_slice().eq(relobj.link_object(&img).unwrap().as_slice()), "its name and bytes");
+    debug.assert(m.syms.rows() == 2 && m.syms.row(0).eq(mem.str_bytes("nl_call")) && m.syms.row(1).eq(mem.str_bytes("app.leaf")), "the exports in symbol table order");
 }

@@ -66,6 +66,9 @@ fn run_self(file: &string.String) -> i32 {
         reserve_count: 0,
         pending: vec.Vec::<u32>.new(),
         pending_entry: ragged.Ragged::<u8>.new(),
+        exports: vec.Vec::<u32>.new(),
+        export_args: vec.Vec::<u32>.new(),
+        lib: cg.EXE,
     };
     match module.emit(m, release, features.baseline(m.target), g.slots.as_slice(), &mut img) {
         Result.Ok(x) => { emitted = x; }

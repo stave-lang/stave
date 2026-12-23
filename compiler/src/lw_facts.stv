@@ -157,6 +157,7 @@ impl lw.Lower {
             self.unsupported(lw.U_FACT, "const-if");
             return lw.CC_NOT;
         }
+        if inst.is_switch(form) { return if v == 1 then lw.CC_ON else lw.CC_OFF; }
         return if v == 1 then lw.CC_TRUE else lw.CC_FALSE;
     }
 

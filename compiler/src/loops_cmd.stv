@@ -63,7 +63,7 @@ pub fn target_of(t: &str) -> Option<files.Target> {
     let nb = mem.str_bytes(name);
     if nb.len() == 0 { return Option.None; }
     let alias = if nb[0] == 120 then x86 else if nb[0] == 119 then "wasm32" else if nb[0] == 103 then gpu else a64;
-    return Option.Some(files.Target.{ name: string.String.from_str(name), alias: string.String.from_str(alias) });
+    return Option.Some(files.Target.{ name: string.String.from_str(name), alias: string.String.from_str(alias), link: files.LINK_EXE });
 }
 
 // Resolves the runtime package directory under `lib` for `target`.

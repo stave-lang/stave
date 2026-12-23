@@ -925,6 +925,11 @@ test fn wide() {
 }
 ```
 
+A C library (contracts/native-lib.md) has no `main` and starts nothing: its entry points are its
+`extern "C"` exports, each behind code that gives the call a stack of its own, and only what they reach is
+built. Rules that ask what a library reaches (E0814, the implied E1401) start at these exports; `pub` makes a
+fn visible to Stave packages, never to C.
+
 A dispatch arm target is a fn or method with a body: not a `dispatch fn` (E0705 case `dispatch`;
 name its arms in the outer dispatch instead), an extern import, or a trait signature (E0705 case
 `no-body`). A call of the dispatch runs the arm without naming it, as a call through a fn value

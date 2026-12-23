@@ -1,0 +1,361 @@
+import cg;
+import func;
+import libstubs;
+import module;
+import roles;
+import test_func;
+import test_release;
+import be.libstack;
+import be.stack as be_stack;
+import be.test_stack;
+import ir.bytes;
+import ir.features;
+import ir.load;
+import ir.read;
+import obj.image;
+import obj.stub;
+import std.debug;
+import std.io;
+import std.mem;
+import std.vec;
+
+const LIB: cg.Lib = cg.Lib.{ r_log2: 21, hosted: false };
+const TRAP: &str = "runtime.panic.trap";
+const HOSTED: cg.Lib = cg.Lib.{ r_log2: 21, hosted: true };
+
+fn runtime_fn(o: &mut vec.Vec<u8>, id: u32, path: &str, gone: &str, sig: &str, body: &[&str]) {
+    bytes.push_str(o, "fn @");
+    bytes.push_u32(o, id);
+    bytes.push_str(o, " ");
+    bytes.push_str(o, if mem.str_bytes(path).eq(mem.str_bytes(gone)) then "app.gone" else path);
+    bytes.push_str(o, sig);
+    bytes.push_str(o, " {\n");
+    test_stack.add(o, body);
+    bytes.push_str(o, "}\n");
+}
+
+fn text(mode: &str, gone: &str, acquire: &[&str], app: &[&str]) -> vec.Vec<u8> {
+    let mut o = vec.Vec::<u8>.new();
+    bytes.push_str(&mut o, "stave.ir 4 \"x86_64-linux-v2\" ");
+    bytes.push_str(&mut o, mode);
+    o.push(10);
+    test_stack.add(&mut o, &["type t0 int u size", "type t1 int u 32", "type t2 int u 64", "type t3 float 32", "type t4 int s 8", "type t5 int s 16", "type t6 bool", "type t7 float 64", "type t8 int s 64", "type t9 fntype t1 -> t1", "type t10 int u 8", "type t11 int u 16", "type t12 int s 32", "type t13 ptr const t0", "type t14 int s size"]);
+    bytes.push_str(&mut o, "static 0 t2 ");
+    bytes.push_str(&mut o, if mem.str_bytes(gone).eq(mem.str_bytes(libstubs.CPU_WORD)) then "app.GONE" else libstubs.CPU_WORD);
+    test_stack.add(&mut o, &["", "main @10"]);
+    for k in 0..19u32 { io_line(&mut o, "node ", k, if k == 15 then " rec" else ""); }
+    test_stack.add(&mut o, &["edge 15 15 call", "edge 17 16 indirect"]);
+    for k in 0..19u32 {
+        bytes.push_str(&mut o, "nodes @");
+        bytes.push_u32(&mut o, k);
+        io_line(&mut o, " ", k, "");
+    }
+    runtime_fn(&mut o, 0, TRAP, gone, if mem.str_bytes(gone).eq(mem.str_bytes(TRAP)) then "(t1, t1)" else "(t1, t1) known altstack", &["b0(%0: t1, %1: t1):", "  %2 = cast t0 %0", "  %3 = cast t0 %1", "  %4 = intrinsic.call_on_host t0 %2 %3 2 3 4 5", "  %5 = intrinsic.thread_block t0", "  intrinsic.lib_resume () %5", "  unreachable"]);
+    runtime_fn(&mut o, 1, libstubs.ACQUIRE, gone, "() -> t0", acquire);
+    runtime_fn(&mut o, 2, libstubs.ENTER, gone, "(t0)", &["b0(%0: t0):", "  ret"]);
+    runtime_fn(&mut o, 3, libstubs.RELEASE, gone, "(t0)", &["b0(%0: t0):", "  ret"]);
+    runtime_fn(&mut o, 4, libstubs.REFUSED, gone, "()", &["b0():", "  %0 = intrinsic.ccall1 t0 1 2", "  ret"]);
+    runtime_fn(&mut o, 5, "runtime.lib.set_hooks", gone, "(t0) -> t1", &["b0(%0: t0):", "  ret 0"]);
+    runtime_fn(&mut o, 6, "runtime.lib.panic_count", gone, "() -> t2", &["b0():", "  ret 0"]);
+    runtime_fn(&mut o, 7, "runtime.lib.last_panic_copy", gone, "(t0, t0) -> t0", &["b0(%0: t0, %1: t0):", "  ret 0"]);
+    runtime_fn(&mut o, 8, "runtime.lib.last_panic_ptr", gone, "() -> t0", &["b0():", "  ret 0"]);
+    runtime_fn(&mut o, 9, "runtime.lib.last_panic_len", gone, "() -> t0", &["b0():", "  ret 0"]);
+    test_stack.add(&mut o, &["fn @10 app.main() {", "b0():", "  ret", "}"]);
+    test_stack.add(&mut o, &["fn @11 runtime.start.entry(t13) known {", "b0(%0: t13):", "  ret", "}"]);
+    test_stack.add(&mut o, &["fn @12 runtime.panic.on_signal(t0, t0, t0) known {", "b0(%0: t0, %1: t0, %2: t0):", "  ret", "}"]);
+    test_stack.add(&mut o, &["fn @13 runtime.thread.entry(t0) -> t0 known {", "b0(%0: t0):", "  ret %0", "}"]);
+    test_stack.add(&mut o, &["fn @14 app.mix(t4, t10, t5, t11, t12, t1, t8, t6) -> t8 symbol \"nl_mix\" {", "b0(%0: t4, %1: t10, %2: t5, %3: t11, %4: t12, %5: t1, %6: t8, %7: t6):", "  ret %6", "}"]);
+    test_stack.add(&mut o, &["fn @15 app.walk(t1) -> t1 {", "b0(%0: t1):", "  %1 = eq t6 %0 0", "  cbr %1 b1() b2()", "b1():", "  ret 0", "b2():", "  %2 = sub.wrap t1 %0 1", "  %3 = call t1 @15 %2", "  ret %3", "}"]);
+    test_stack.add(&mut o, &["fn @16 app.leaf(t1) -> t1 {", "b0(%0: t1):", "  ret %0", "}"]);
+    test_stack.add(&mut o, &["fn @17 app.apply(t1) -> t1 {", "b0(%0: t1):", "  br b1(@16)", "b1(%1: t9):", "  %2 = call.ind t1 %1 %0", "  ret %2", "}"]);
+    test_stack.add(&mut o, app);
+    return o;
+}
+
+fn io_line(o: &mut vec.Vec<u8>, head: &str, k: u32, after: &str) {
+    bytes.push_str(o, head);
+    bytes.push_u32(o, k);
+    bytes.push_str(o, after);
+    o.push(10);
+}
+
+fn plain() -> vec.Vec<u8> {
+    return text("debug checked", "", &["b0():", "  ret 0"], &["fn @18 app.half(t3, t3) -> t7 symbol \"nl_half\" {", "b0(%0: t3, %1: t3):", "  %2 = cast t7 %1", "  ret %2", "}"]);
+}
+
+fn loaded(src: &[u8]) -> read.Loaded {
+    let ld = load.load(src);
+    if !ld.ok() {
+        let msg = ld.errs.render(mem.str_bytes("lib.ir"));
+        let _ = io.write_all(2, msg.as_slice());
+    }
+    debug.assert(ld.ok(), "the library loads");
+    return ld;
+}
+
+fn new_image() -> image.Image {
+    return image.Image.new(image.M_X86_64, image.Options.debug(image.M_X86_64));
+}
+
+fn emit(ld: &read.Loaded, lib: cg.Lib, img: &mut image.Image) -> Result<libstack.Report, cg.Fault> {
+    let g = be_stack.lib_graph(&ld.m);
+    let e = module.emit_lib(&ld.m, lib, false, features.baseline(ld.m.target), g.slots.as_slice(), img)?;
+    let r = module.lib_stack(&ld.m, &g, &e, img)?;
+    module.finish(img, &e)?;
+    return Result.Ok(r);
+}
+
+fn emitted(src: &[u8]) -> (image.Image, libstack.Report) {
+    let ld = loaded(src);
+    let mut img = new_image();
+    let r = emit(&ld, LIB, &mut img).unwrap();
+    return (img, r);
+}
+
+fn refused(src: &[u8], lib: cg.Lib, want: &str) {
+    let ld = loaded(src);
+    let mut img = new_image();
+    match emit(&ld, lib, &mut img) {
+        Result.Ok(_) => { debug.assert(false, "the library is refused"); }
+        Result.Err(f) => {
+            if test_release.count_subslice(f.msg.as_slice(), mem.str_bytes(want)) == 0 {
+                let _ = io.write_all(2, f.msg.as_slice());
+                debug.assert(false, want);
+            }
+        }
+    }
+}
+
+fn sym(img: &image.Image, name: &str) -> usize {
+    let s = img.lookup(mem.str_bytes(name));
+    debug.assert(s != image.NONE, name);
+    return s as usize;
+}
+
+fn joined(parts: &[&str]) -> vec.Vec<u8> {
+    let mut o = vec.Vec::<u8>.new();
+    for k in 0..parts.len() { bytes.push_str(&mut o, parts[k]); }
+    return o;
+}
+
+fn hex_of(code: &[u8]) -> vec.Vec<u8> {
+    let mut o = vec.Vec::<u8>.new();
+    for k in 0..code.len() { bytes.push_hex(&mut o, code[k] as u64, 2); }
+    return o;
+}
+
+fn same_code(img: &image.Image, name: &str, parts: &[&str]) {
+    let got = hex_of(img.body(sym(img, name)));
+    let want = joined(parts);
+    if !got.as_slice().eq(want.as_slice()) {
+        let _ = io.write_all(2, got.as_slice());
+        io.eprint("\n");
+    }
+    debug.assert(got.as_slice().eq(want.as_slice()), name);
+}
+
+fn has_reloc(img: &image.Image, name: &str, at: u32, target: &str, addend: i64) -> bool {
+    let (lo, hi) = img.relocs(sym(img, name));
+    for r in lo..hi {
+        if img.reloc_off(r) == at { return img.reloc_kind(r) == image.R_X86_PC32 && img.reloc_sym(r) as usize == sym(img, target) && img.reloc_addend(r) == addend; }
+    }
+    return false;
+}
+
+test fn the_thunk_of_an_export_with_eight_params() {
+    let src = plain();
+    let (img, _) = emitted(src.as_slice());
+    let frame = "554889e5534154415541564157";
+    let room = "4883ec38";
+    let clear_upper = "f60500000000027403c5f877";
+    let save_fp = "0fae5dd0d97dd4";
+    let fp_differs = "448b5dd04181e3c0ff00004181fb801f0000";
+    let cw_differs = "440fb75dd44181fb7f030000";
+    let spill = "48897da0488975a8488955b048894db84c8945c04c894dc8";
+    let acquire = "e8000000004885c00f84b4000000";
+    let to_context = "4889a090010000488d0d9300000048898898010000";
+    let stack = "4889c7488da0f0ef1e00";
+    let copied = "488b4d1048890c24488b4d1848894c2408";
+    let reload = "488b7da0488b75a8488b55b0488b4db84c8b45c04c8b4dc8";
+    let to_host = "4889e74881e70000e0ff488ba790010000";
+    let release = "488945a0e800000000488b45a0";
+    let leave = "488d65d8415f415e415d415c5b5dc3";
+    let resumed = "488d6c2460e800000000";
+    let zero = "31c031d20f57c0ebbc";
+    let failed = "e800000000ebf0";
+    let set_fp = "c70424801f00000fae1424c704247f030000d92c24e905ffffff";
+    let reset_fp = "0fae55d0d96dd4ebb4";
+    same_code(&img, "nl_mix", &[frame, room, clear_upper, save_fp, fp_differs, "0f85f3000000", cw_differs, "0f85e1000000", spill, acquire, to_context, stack, copied, "e800000000", reload, "e800000000", to_host, release, fp_differs, "7551", cw_differs, "7543", leave, resumed, zero, failed, set_fp, reset_fp]);
+    debug.assert(has_reloc(&img, "nl_mix", 19, libstubs.CPU_WORD, -5), "the AVX bit of the CPU word");
+    debug.assert(has_reloc(&img, "nl_mix", 103, libstubs.ACQUIRE, -4), "acquire");
+    debug.assert(has_reloc(&img, "nl_mix", 165, libstubs.ENTER, -4), "enter");
+    debug.assert(has_reloc(&img, "nl_mix", 194, "app.mix", -4), "the body");
+    debug.assert(has_reloc(&img, "nl_mix", 220, libstubs.RELEASE, -4), "release");
+    debug.assert(has_reloc(&img, "nl_mix", 283, libstubs.RELEASE, -4), "release after a panic");
+    debug.assert(has_reloc(&img, "nl_mix", 297, libstubs.REFUSED, -4), "refused");
+}
+
+test fn a_float_export_passes_its_values_in_vector_registers() {
+    let src = plain();
+    let (img, _) = emitted(src.as_slice());
+    let code = hex_of(img.body(sym(&img, "nl_half")));
+    let store_args = "f20f1145b0f20f114db8";
+    let load_args = "f20f1045b0f20f104db8";
+    let around_release = "f20f1145b0e800000000f20f1045b0";
+    debug.assert(test_release.count_subslice(code.as_slice(), mem.str_bytes(store_args)) == 1, "spilled");
+    debug.assert(test_release.count_subslice(code.as_slice(), mem.str_bytes(load_args)) == 1, "reloaded");
+    debug.assert(test_release.count_subslice(code.as_slice(), mem.str_bytes(around_release)) == 1, "the result is kept over release");
+}
+
+test fn a_library_holds_the_exports_and_nothing_an_executable_alone_needs() {
+    let src = plain();
+    let ld = loaded(src.as_slice());
+    let g = be_stack.lib_graph(&ld.m);
+    let mut img = new_image();
+    match module.emit_lib(&ld.m, LIB, false, features.baseline(ld.m.target), g.slots.as_slice(), &mut img) {
+        Result.Ok(e) => {
+            let names = ["nl_mix", "nl_half", "stave_set_hooks", "stave_panic_count", "stave_last_panic_copy", "stave_last_panic_ptr", "stave_last_panic_len"];
+            debug.assert(e.exports.len() == names.len(), "the exports and the five of the runtime");
+            for k in 0..names.len() { debug.assert(e.exports[k] as usize == sym(&img, names[k]) && img.kind(sym(&img, names[k])) == image.S_FUNC, names[k]); }
+            debug.assert(e.func_syms[14] as usize == sym(&img, "app.mix"), "the body goes by its path");
+            debug.assert(module.finish(&mut img, &e).is_err(), "stack checks without their bounds");
+        }
+        Result.Err(_) => { debug.assert(false, "it is emitted"); }
+    }
+    let exe_only = ["_start", "__stave_main", "__stave_signal", "__stave_thread_start", "__stave_panic", "dlopen"];
+    for k in 0..exe_only.len() { debug.assert(img.lookup(mem.str_bytes(exe_only[k])) == image.NONE, exe_only[k]); }
+    debug.assert(img.needed_count() == 0, "no library is needed");
+    same_code(&img, "stave_panic_count", &["e900000000"]);
+    debug.assert(has_reloc(&img, "stave_panic_count", 1, "runtime.lib.panic_count", -4), "a tail call of its fn");
+}
+
+test fn only_cycle_members_and_fn_values_check_the_stack() {
+    let src = plain();
+    let (img, r) = emitted(src.as_slice());
+    let check = "554989e34981e3ffff1f004c3b1d000000000f82";
+    let walk = img.body(sym(&img, "app.walk"));
+    let leaf = img.body(sym(&img, "app.leaf"));
+    debug.assert(test_func.starts_with(walk, check) && test_func.starts_with(leaf, check), "compared before the frame is made");
+    debug.assert(has_reloc(&img, "app.walk", 14, "__stave_reserve_table", -4), "the first bound");
+    debug.assert(has_reloc(&img, "app.leaf", 14, "__stave_reserve_table", 4), "the second");
+    let to = 24 + (walk[20] as usize) + ((walk[21] as usize) << 8);
+    debug.assert(test_func.starts_with(&walk[to..walk.len()], "bf05000000"), "a short stack is a StackOverflow trap");
+    let others = ["app.apply", "app.mix", "runtime.lib.enter"];
+    for k in 0..others.len() { debug.assert(!test_func.starts_with(img.body(sym(&img, others[k])), "554989e3"), others[k]); }
+    let table = img.body(sym(&img, "__stave_reserve_table"));
+    debug.assert(r.reserve.len() == 2 && table.len() == 16, "a bound per checked fn");
+    for s in 0..2usize {
+        let mut word: u64 = 0;
+        for k in 0..8usize { word = word | ((table[8 * s + k] as u64) << (8 * k as u64)); }
+        debug.assert(word == r.reserve[s] + 69632 + 32768, "its need, the guard and what a host signal frame takes");
+    }
+}
+
+test fn the_context_is_found_from_the_stack_pointer() {
+    let src = plain();
+    let (img, _) = emitted(src.as_slice());
+    let trap = img.body(sym(&img, "runtime.panic.trap"));
+    debug.assert(test_func.starts_with(trap, "4989e34981e30000e0ff4d8b93a8000000"), "the entry on the report stack");
+    let code = hex_of(trap);
+    let resume = "f60500000000027403c5f877488ba790010000ffa798010000";
+    debug.assert(test_release.count_subslice(code.as_slice(), mem.str_bytes("4889e04881e00000e0ff")) == 1, "thread_block");
+    debug.assert(test_release.count_subslice(code.as_slice(), mem.str_bytes(resume)) == 1, "lib_resume");
+    same_code(&img, libstubs.HOST_CALL, &["4989e3", "4989e2", "4981e20000e0ff", "498ba290010000", "4883e4f0", "4883ec08", "4153", "41ffd1", "5c", "c3"]);
+}
+
+test fn the_region_and_the_relocation_word() {
+    let src = text("debug checked", "", &["b0():", "  ret 0"], &["fn @18 app.probe() -> t0 {", "b0():", "  %0 = intrinsic.lib_region t0", "  %1 = intrinsic.lib_relocated t0", "  %2 = add.wrap t0 %0 %1", "  ret %2", "}"]);
+    let (img, _) = emitted(src.as_slice());
+    let code = hex_of(img.body(sym(&img, "app.probe")));
+    debug.assert(test_release.count_subslice(code.as_slice(), mem.str_bytes("b800002000")) == 1, "2 MiB");
+    debug.assert(test_release.count_subslice(code.as_slice(), mem.str_bytes("4c8d1d000000004c3b1d000000000f94c00fb6c0")) == 1, "the word against its address");
+    let word = sym(&img, libstubs.RELOC_WORD);
+    let (lo, hi) = img.relocs(word);
+    debug.assert(img.size(word) == 8 && hi == lo + 1 && img.reloc_kind(lo) == image.R_ABS64 && img.reloc_sym(lo) as usize == word && img.reloc_addend(lo) == 0, "a word that holds its address");
+}
+
+fn with_intrinsic(line: &str) -> vec.Vec<u8> {
+    return text("debug checked", "", &["b0():", "  ret 0"], &["fn @18 app.probe() {", "b0():", line, "  ret", "}"]);
+}
+
+test fn intrinsics_of_executables_are_refused() {
+    let lines = ["  %0 = intrinsic.call_on_stack t0 1 2 3", "  %0 = intrinsic.dl_error t0", "  %0 = intrinsic.dl_open t0 1 2", "  %0 = intrinsic.dl_sym t0 1 2", "  %0 = intrinsic.gpu_table t0", "  %0 = intrinsic.main_addr t0", "  %0 = intrinsic.signal_handler_addr t0", "  %0 = intrinsic.thread_start_addr t0"];
+    for k in 0..lines.len() {
+        let src = with_intrinsic(lines[k]);
+        refused(src.as_slice(), LIB, "in a library");
+    }
+    let sys = with_intrinsic("  %0 = intrinsic.syscall1 t14 60 0");
+    refused(sys.as_slice(), HOSTED, "intrinsic.syscall1 in a library with host hooks");
+    let (img, _) = emitted(sys.as_slice());
+    debug.assert(test_release.count_subslice(img.body(sym(&img, "app.probe")), &[0x0fu8, 0x05]) == 1, "a library without hooks calls the kernel");
+}
+
+test fn a_library_ends_the_process_by_an_undefined_instruction() {
+    let (img, _) = emitted(with_intrinsic("  intrinsic.lib_abort ()").as_slice());
+    debug.assert(test_release.count_subslice(img.body(sym(&img, "app.probe")), &[0x0fu8, 0x0b]) == 1, "one ud2");
+}
+
+test fn intrinsics_of_libraries_are_refused_in_executables() {
+    let lines = ["  %0 = intrinsic.call_on_host t0 1 2 3 4 5 6", "  intrinsic.lib_abort ()", "  %0 = intrinsic.lib_region t0", "  %0 = intrinsic.lib_relocated t0", "  intrinsic.lib_resume () 1"];
+    let none = [0u32; 0];
+    for k in 0..lines.len() {
+        let ld = test_release.load_rel("x86_64-linux-v2", "debug checked", &["type t0 int u size", "main @0", "fn @0 app.main() {", "b0():", lines[k], "  ret", "}"]);
+        let mut img = new_image();
+        match module.emit(&ld.m, false, features.baseline(ld.m.target), &none, &mut img) {
+            Result.Ok(_) => { debug.assert(false, lines[k]); }
+            Result.Err(f) => { debug.assert(f.kind == cg.FK_UNSUPPORTED && test_release.count_subslice(f.msg.as_slice(), mem.str_bytes("outside a library build")) == 1, lines[k]); }
+        }
+    }
+}
+
+test fn a_fn_of_a_library_compiles_without_an_image() {
+    let lines = ["  %0 = intrinsic.call_on_host t0 1 2 3 4 5 6", "  %0 = intrinsic.lib_relocated t0", "  intrinsic.lib_resume () 1"];
+    let names = ["lib_host_call", "lib_reloc_word", "lib_cpu_word"];
+    for k in 0..lines.len() {
+        let src = with_intrinsic(lines[k]);
+        let ld = loaded(src.as_slice());
+        let cx = roles.ctx(&ld.m, false, features.baseline(ld.m.target));
+        debug.assert(cx.lib.r_log2 == 24, "the default stack of a library");
+        let c = func.compile(&ld.m, &cx, 18).unwrap();
+        let rs = c.code.relocs.as_slice();
+        let mut named = vec.Vec::<u8>.new();
+        for j in 0..rs.len() { roles.push_role(&ld.m, rs[j].sym, &mut named); }
+        debug.assert(test_release.count_subslice(named.as_slice(), mem.str_bytes(names[k])) > 0, lines[k]);
+    }
+    let exe = test_release.load_rel("x86_64-linux-v2", "debug checked", &["type t0 int u size", "main @0", "fn @0 app.main() {", "b0():", "  ret", "}"]);
+    let cx = roles.ctx(&exe.m, false, features.baseline(exe.m.target));
+    debug.assert(!cx.lib.on(), "a text without library intrinsics is an executable");
+}
+
+test fn a_library_needs_every_part_of_the_runtime() {
+    let paths = [TRAP, libstubs.ACQUIRE, libstubs.ENTER, libstubs.RELEASE, libstubs.REFUSED, libstubs.CPU_WORD, "runtime.lib.set_hooks", "runtime.lib.panic_count", "runtime.lib.last_panic_copy", "runtime.lib.last_panic_ptr", "runtime.lib.last_panic_len"];
+    for k in 0..paths.len() {
+        let src = text("debug checked", paths[k], &["b0():", "  ret 0"], &["fn @18 app.x() {", "b0():", "  ret", "}"]);
+        refused(src.as_slice(), LIB, paths[k]);
+    }
+}
+
+test fn what_runs_on_the_hosts_stack_stays_off_the_context() {
+    let x = ["fn @18 app.x() {", "b0():", "  ret", "}"];
+    let traps = text("debug checked", "", &["b0():", "  %0 = intrinsic.syscall0 t14 1", "  %1 = cast.wrap t0 %0", "  %2 = add t0 %1 1", "  ret %2"], &x);
+    refused(traps.as_slice(), LIB, "`runtime.lib.acquire` runs on the host's stack and can reach a trap in `runtime.lib.acquire`");
+    let block = text("debug checked", "", &["b0():", "  %0 = intrinsic.thread_block t0", "  ret %0"], &x);
+    refused(block.as_slice(), LIB, "can reach a read of the context in");
+    let checked = text("debug checked", "", &["b0():", "  %0 = call t1 @16 1", "  ret 0"], &x);
+    refused(checked.as_slice(), LIB, "can reach a trap in `app.leaf`");
+}
+
+test fn c_code_below_a_stack_check_is_refused() {
+    let src = text("debug checked", "", &["b0():", "  ret 0"], &["fn @18 app.x(t1) -> t1 {", "b0(%0: t1):", "  br b1(@19)", "b1(%1: t9):", "  %2 = call.ind t1 %1 %0", "  ret %2", "}", "fn @19 app.cb(t1) -> t1 {", "b0(%0: t1):", "  %1 = intrinsic.ccall0 t0 1", "  ret %0", "}"]);
+    refused(src.as_slice(), LIB, "a stack check of the library has no bound: C code runs on the context in `app.cb`");
+}
+
+test fn names_and_sizes_that_do_not_fit() {
+    let clash = text("debug checked", "", &["b0():", "  ret 0"], &["fn @18 app.x() symbol \"stave_panic_count\" {", "b0():", "  ret", "}"]);
+    refused(clash.as_slice(), LIB, "symbol `stave_panic_count` defined twice");
+    let src = plain();
+    refused(src.as_slice(), cg.Lib.{ r_log2: 17, hosted: false }, "context size");
+    refused(src.as_slice(), cg.Lib.{ r_log2: 32, hosted: false }, "context size");
+    debug.assert(stub.region_log2(1048576) == 21 && stub.region_log2(8388608) == 24, "the next power of two over the stack and the fixed parts");
+    debug.assert(stub.region_stack(21) == 1957888 && stub.region_stack_top(21) == 2027520, "what is left for the stack");
+}

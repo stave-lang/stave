@@ -19,6 +19,7 @@
 // `STAVE_DISPATCH_TRACE` sets TRACE, which makes every dispatch body report its pick (`trace`).
 
 import arch.cpu;
+import runtime.link;
 import runtime.os;
 import runtime.panic;
 import runtime.state;
@@ -135,14 +136,18 @@ fn init() {
     let detected = detect();
     let base = unsafe("cpu_baseline only yields a constant") cpu_baseline();
     if detected & base != base { unsupported(base & ~detected); }
-    // The removed set is closed upward, so the masked word stays closed downward; it holds no
-    // baseline feature, since the baseline is closed downward.
-    let removed = env_removed(base);
-    let mut w = detected & ~removed;
-    if (removed & CUDA) != 0 && (base & CUDA) == 0 { w = w | NO_CUDA; }
-    if env_trace() { w = w | TRACE; }
-    unsafe("init runs once, before main and before any other thread exists (its obligation), so no other access to WORD overlaps this write") {
-        WORD = w;
+    if link.is_lib() {
+        unsafe("the first call of a library runs init once, while every other call waits for it, so no other access to WORD overlaps this write") { WORD = detected; }
+    } else {
+        // The removed set is closed upward, so the masked word stays closed downward; it holds no
+        // baseline feature, since the baseline is closed downward.
+        let removed = env_removed(base);
+        let mut w = detected & ~removed;
+        if (removed & CUDA) != 0 && (base & CUDA) == 0 { w = w | NO_CUDA; }
+        if env_trace() { w = w | TRACE; }
+        unsafe("init runs once, before main and before any other thread exists (its obligation), so no other access to WORD overlaps this write") {
+            WORD = w;
+        }
     }
 }
 

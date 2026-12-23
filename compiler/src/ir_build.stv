@@ -19,6 +19,7 @@ import lw_stack;
 import manifest_check;
 import paths;
 import text;
+import be.libstack;
 import be.link;
 import be.stack;
 import ir.baudit;
@@ -33,9 +34,11 @@ import ir.load;
 import ir.model;
 import ir.print;
 import ir.read;
+import obj.archive;
 import obj.elf;
 import obj.gpu_program_image;
 import obj.image;
+import obj.relobj;
 import obj.shim_embed;
 import obj.stub;
 import prims.col;
@@ -51,6 +54,7 @@ import ptx.module as ptx_module;
 import wasm.module as wasm_module;
 import wasm.simd as wasm_simd;
 import x64.cg;
+import x64.libstubs;
 import x64.module;
 import x64.stubs;
 
@@ -557,8 +561,28 @@ fn push_fault_line(f: &cg.Fault, stage: &str, err: &mut vec.Vec<u8>) {
     err.push(10);
 }
 
-// What `emit_and_link_ex` reports besides the image: the time of code generation and of the rest
-// (stack tables, link), and with a stack section the stack bounds and the graph they were found on.
+fn failed(f: &cg.Fault, stage: &str, err: &mut vec.Vec<u8>) -> i32 {
+    push_fault_line(f, stage, err);
+    return if f.kind == cg.FK_UNSUPPORTED then EXIT_USAGE else EXIT_BUG;
+}
+
+fn link_failed(msg: &[u8], err: &mut vec.Vec<u8>) -> i32 {
+    bytes.push_str(err, "stave: internal compiler error: link failed: ");
+    err.extend_from_slice(msg);
+    err.push(10);
+    return EXIT_BUG;
+}
+
+fn all_built(e: &module.Emitted, err: &mut vec.Vec<u8>) -> bool {
+    if e.pending.len() == 0 { return true; }
+    bytes.push_str(err, "stave: internal compiler error: x86-64 backend: not built in fn #");
+    bytes.push_u32(err, e.pending.as_slice()[0]);
+    bytes.push_str(err, ": ");
+    err.extend_from_slice(e.pending_entry.row(0));
+    err.push(10);
+    return false;
+}
+
 pub struct Emit {
     pub codegen_ns: u64,
     pub link_ns: u64,
@@ -566,11 +590,17 @@ pub struct Emit {
     pub fallbacks: u64,
     pub rep: Option<stack.Report>,
     pub graph: Option<stack.Graph>,
+    pub exports: vec.Vec<ExportStack>,
+}
+
+pub struct ExportStack {
+    pub name: vec.Vec<u8>,
+    pub bytes: u64,
 }
 
 impl Emit {
     pub fn new() -> Emit {
-        return Emit.{ codegen_ns: 0, link_ns: 0, has_fallbacks: false, fallbacks: 0, rep: Option.None, graph: Option.None };
+        return Emit.{ codegen_ns: 0, link_ns: 0, has_fallbacks: false, fallbacks: 0, rep: Option.None, graph: Option.None, exports: vec.Vec::<ExportStack>.new() };
     }
 }
 
@@ -849,12 +879,7 @@ pub fn emit_and_link_with(rm: &model.Module, gpu: &lw_gpu.GpuData, wasm_init: Op
             out.link_ns = time.now_ns() - t_emitted;
             return Result.Ok(b);
         }
-        Result.Err(msg) => {
-            bytes.push_str(err, "stave: internal compiler error: link failed: ");
-            err.extend_from_slice(msg.as_slice());
-            err.push(10);
-            return Result.Err(EXIT_BUG);
-        }
+        Result.Err(msg) => { return Result.Err(link_failed(msg.as_slice(), err)); }
     }
 }
 
@@ -883,25 +908,17 @@ fn emit_x86(rm: &model.Module, gpu: &lw_gpu.GpuData, release: bool, t_start: u64
         reserve_count: 0,
         pending: vec.Vec::<u32>.new(),
         pending_entry: ragged.Ragged::<u8>.new(),
+        exports: vec.Vec::<u32>.new(),
+        export_args: vec.Vec::<u32>.new(),
+        lib: cg.EXE,
     };
     match module.emit(rm, release, features.baseline(rm.target), reserve_slots.as_slice(), &mut img) {
         Result.Ok(x) => { emitted = x; }
-        Result.Err(f) => {
-            push_fault_line(&f, "codegen", err);
-            let code = if f.kind == cg.FK_UNSUPPORTED then EXIT_USAGE else EXIT_BUG;
-            return Result.Err(code);
-        }
+        Result.Err(f) => { return Result.Err(failed(&f, "codegen", err)); }
     }
     let t_emitted = time.now_ns();
     out.codegen_ns = t_emitted - t_start;
-    if emitted.pending.len() > 0 {
-        bytes.push_str(err, "stave: internal compiler error: x86-64 backend: not built in fn #");
-        bytes.push_u32(err, emitted.pending.as_slice()[0]);
-        bytes.push_str(err, ": ");
-        err.extend_from_slice(emitted.pending_entry.row(0));
-        err.push(10);
-        return Result.Err(EXIT_BUG);
-    }
+    if !all_built(&emitted, err) { return Result.Err(EXIT_BUG); }
     match &graph {
         Option.Some(g) => {
             let nf = rm.fns();
@@ -950,14 +967,88 @@ fn emit_x86(rm: &model.Module, gpu: &lw_gpu.GpuData, release: bool, t_start: u64
     if gpu.count() > 0 { lw_gpu.emit_into_image(&mut img, gpu_tbl_sym, gpu); }
     match module.finish(&mut img, &emitted) {
         Result.Ok(_) => {}
-        Result.Err(f) => {
-            push_fault_line(&f, "link", err);
-            let code = if f.kind == cg.FK_UNSUPPORTED then EXIT_USAGE else EXIT_BUG;
-            return Result.Err(code);
-        }
+        Result.Err(f) => { return Result.Err(failed(&f, "link", err)); }
     }
     let syms = mem.replace(&mut emitted.func_syms, vec.Vec::<u32>.new());
     return Result.Ok((img, syms));
+}
+
+pub view struct LibOpts {
+    pub hosted: bool,
+    pub stack: u64,
+    pub name: &str,
+    pub archive: bool,
+}
+
+pub fn emit_lib(rm: &mut model.Module, o: &LibOpts, err: &mut vec.Vec<u8>, out: &mut Emit) -> Result<vec.Vec<u8>, i32> {
+    let t_start = time.now_ns();
+    let ctx = cg.Lib.{ r_log2: stub.region_log2(o.stack), hosted: o.hosted };
+    match libstubs.roots(&*rm) {
+        Result.Ok(roots) => { libstack.drop_unreached(rm, roots.as_slice()); }
+        Result.Err(f) => { return Result.Err(failed(&f, "codegen", err)); }
+    }
+    let g = stack.lib_graph(rm);
+    let mut img = image.Image.new(image.M_X86_64, image.Options.object(image.M_X86_64));
+    let made = module.emit_lib(rm, ctx, rm.mode == model.MODE_RELEASE, features.baseline(rm.target), g.slots.as_slice(), &mut img);
+    match &made {
+        Result.Ok(e) => {
+            let t_emitted = time.now_ns();
+            out.codegen_ns = t_emitted - t_start;
+            if !all_built(e, err) { return Result.Err(EXIT_BUG); }
+            match module.lib_stack(rm, &g, e, &mut img) {
+                Result.Ok(r) => { lib_stacks(rm, &r, e.export_args.as_slice(), stub.region_stack(ctx.r_log2), err, out)?; }
+                Result.Err(f) => { return Result.Err(failed(&f, "codegen", err)); }
+            }
+            match module.finish(&mut img, e) {
+                Result.Ok(_) => {}
+                Result.Err(f) => { return Result.Err(failed(&f, "link", err)); }
+            }
+            for k in 0..e.exports.len() {
+                if !img.set_export(e.exports.as_slice()[k]) { return Result.Err(link_failed(mem.str_bytes("an export that is no function"), err)); }
+            }
+            match lib_file(&img, o) {
+                Result.Ok(b) => {
+                    out.link_ns = time.now_ns() - t_emitted;
+                    return Result.Ok(b);
+                }
+                Result.Err(msg) => { return Result.Err(link_failed(msg.as_slice(), err)); }
+            }
+        }
+        Result.Err(f) => { return Result.Err(failed(f, "codegen", err)); }
+    }
+}
+
+fn lib_file(img: &image.Image, o: &LibOpts) -> Result<vec.Vec<u8>, vec.Vec<u8>> {
+    if !o.archive { return relobj.link_object(img); }
+    let m = [relobj.member(img, f"{o.name}.o".as_bytes())?];
+    return archive.write(&m);
+}
+
+fn lib_stacks(rm: &model.Module, r: &libstack.Report, args: &[u32], room: u64, err: &mut vec.Vec<u8>, out: &mut Emit) -> Result<(), i32> {
+    if r.report.why != stack.W_OK || r.report.bytes > stub.CTX_REPORT_STACK {
+        push_ice(mem.str_bytes("the report of a panic does not fit its stack in a context"), err);
+        return Result.Err(EXIT_BUG);
+    }
+    let mut enter = stack.bounded(0);
+    for f in 0..rm.fns() {
+        if rm.has_body(f) && text.eq_str(rm.fn_path.row(f), libstubs.ENTER) { enter = stack.max_d(enter, r.entry.as_slice()[f]); }
+    }
+    for f in 0..rm.fns() {
+        if !rm.has_body(f) || rm.fn_flags.as_slice()[f] & model.F_SYMBOL == 0 { continue; }
+        let need = stack.add_d(args[f] as u64, r.entry.as_slice()[f]);
+        let whole = stack.max_d(need, stack.add_d(args[f] as u64, enter));
+        let total = whole.bytes +| stub.CTX_HEADROOM;
+        let mut name = vec.Vec::<u8>.new();
+        name.extend_from_slice(rm.fn_sym.row(f));
+        if whole.why != stack.W_OK || total > room {
+            let shown = text.string_of(name.as_slice());
+            let what = if whole.why != stack.W_OK then string.String.from_str("a stack without a bound") else f"{total} bytes of stack";
+            err.extend_from_slice(f"stave: `{shown}` needs {what}, and a call gets {room}: raise `[lib] stack` in `stave.toml`, or keep large values out of its frames\n".as_bytes());
+            return Result.Err(EXIT_USAGE);
+        }
+        out.exports.push(ExportStack.{ name: name, bytes: need.bytes });
+    }
+    return Result.Ok(());
 }
 
 // The x86-64 executable of a module for many entry fns, linked once. Only `__stave_main` depends

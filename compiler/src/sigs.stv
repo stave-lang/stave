@@ -554,6 +554,10 @@ pub struct Sigs {
     pub tries: u32,
 }
 
+pub fn is_c_export(sg: &Sigs, ds: &decls.Decls, d: usize) -> bool {
+    return ds.kind.as_slice()[d] == decls.DK_FN && ds.flags.as_slice()[d] & decls.F_EXTERN_EXPORT != 0 && sg.sflags.as_slice()[d] & SF_ABI_C != 0;
+}
+
 pub const DROP_UNKNOWN: u8 = 0;
 pub const DROP_NONE: u8 = 1;
 pub const DROP_GLUE: u8 = 2;

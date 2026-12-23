@@ -16,6 +16,7 @@
 import bkinds;
 import consteval;
 import decls;
+import files;
 import inst;
 import intern;
 import layout;
@@ -198,6 +199,18 @@ fn root_fn(x: &lw.In, ii: &inst.In, d: usize) -> bool {
     if fl & tc_facts.B_CHECKED == 0 || fl & tc_facts.B_ERROR != 0 { return false; }
     let (par, own) = ii.gens(d as% u32);
     return par + own == 0;
+}
+
+fn built_in(x: &lw.In, module: &str, item: &str) -> u32 {
+    let m = sigs.builtin_module(x.fl, x.md, mem.str_bytes(module));
+    let s = lookup(x, item);
+    return if m == NONE || s == NONE then NONE else x.ds.module_item(m, s);
+}
+
+fn add_root(x: &lw.In, ii: &inst.In, d: u32, fixed: &mut vec.Vec<u32>, taken: &mut vec.Vec<bool>) {
+    if d == NONE || taken.as_slice()[d as usize] || !root_fn(x, ii, d as usize) { return; }
+    fixed.push(d);
+    taken.as_mut_slice()[d as usize] = true;
 }
 
 // Per decl: whether it is `main` of a root package or a fn of the module the `allocator`
@@ -408,7 +421,7 @@ impl lw.Lower {
             let marked = marked_entries(x);
             let mut taken = col.filled(n, false);
             let tests = self.s_mono.tests;
-            if !self.s_mono.release {
+            if !self.s_mono.release && !self.s_mono.entries_only {
                 for d in 0..n {
                     if (x.ds.flags.as_slice()[d] & decls.F_TEST != 0 && !tests) || !root_fn(x, &ii, d) { continue; }
                     if ii.pkg_kind(d as% u32) == inst.PK_BUILTIN { continue; }
@@ -429,36 +442,25 @@ impl lw.Lower {
             }
             // the runtime fns the compiler's own start, trap, and signal code calls
             // (contracts/intrinsics.md "Paths fixed by the compiler")
-            let rt = ["runtime.start.entry", "runtime.panic.trap", "runtime.panic.trap_msg", "runtime.panic.on_signal"];
-            for k in 0..rt.len() {
-                let d = x.kn.find(rt[k]);
-                if d == NONE || taken.as_slice()[d as usize] || !root_fn(x, &ii, d as usize) { continue; }
-                fixed.push(d);
-                taken.as_mut_slice()[d as usize] = true;
+            let rt = ["runtime.panic.trap", "runtime.panic.trap_msg", "runtime.start.entry", "runtime.panic.on_signal"];
+            let lib = x.fl.link & files.LINK_LIB != 0;
+            for k in 0..(if lib then 2 else rt.len()) { add_root(x, &ii, x.kn.find(rt[k]), &mut fixed, &mut taken); }
+            if lib {
+                let names = ["acquire", "enter", "release", "refused", "set_hooks", "panic_count", "last_panic_copy", "last_panic_ptr", "last_panic_len"];
+                for k in 0..names.len() { add_root(x, &ii, built_in(x, "runtime.lib", names[k]), &mut fixed, &mut taken); }
             }
             if bytes.is_wasm_target(x.target) {
                 let wasm_mods = ["runtime.start", "runtime.panic", "runtime.panic"];
                 let wasm_items = ["entry_wasm", "stave_last_panic_ptr", "stave_last_panic_len"];
                 for k in 0..wasm_mods.len() {
-                    let m = sigs.builtin_module(x.fl, x.md, mem.str_bytes(wasm_mods[k]));
-                    let s = modules.lookup(&x.nm.tab, mem.str_bytes(wasm_items[k]));
-                    let d = if m == NONE || s == NONE then NONE else x.ds.module_item(m, s);
-                    if d == NONE || taken.as_slice()[d as usize] || !root_fn(x, &ii, d as usize) { continue; }
-                    fixed.push(d);
-                    taken.as_mut_slice()[d as usize] = true;
+                    add_root(x, &ii, built_in(x, wasm_mods[k], wasm_items[k]), &mut fixed, &mut taken);
                 }
             }
             if bytes.is_gpu_target(x.target) && !self.kernel_only {
                 let gpu_mods = ["runtime.gpu.start", "runtime.alloc", "runtime.alloc"];
                 let gpu_items = ["entry", "alloc", "free"];
                 for k in 0..gpu_mods.len() {
-                    let m = sigs.builtin_module(x.fl, x.md, mem.str_bytes(gpu_mods[k]));
-                    let s = modules.lookup(&x.nm.tab, mem.str_bytes(gpu_items[k]));
-                    let d = if m == NONE || s == NONE then NONE else x.ds.module_item(m, s);
-                    if d != NONE && !taken.as_slice()[d as usize] && root_fn(x, &ii, d as usize) {
-                        fixed.push(d);
-                        taken.as_mut_slice()[d as usize] = true;
-                    }
+                    add_root(x, &ii, built_in(x, gpu_mods[k], gpu_items[k]), &mut fixed, &mut taken);
                 }
             }
         }

@@ -1,0 +1,57 @@
+//~ TARGET x86_64-linux
+import std.thread;
+import std.vec;
+
+fn double_all(xs: &mut vec.Vec<u32>) {
+    thread.par_for_mut(xs.as_mut_slice(), fn(_i: usize, x: &mut u32) { //~ ERROR E0814
+        *x = *x +% *x;
+    });
+}
+
+fn once(x: u32) -> u32 {
+    let mut out: u32 = 0;
+    scope {
+        spawn { out = x; } //~ ERROR E0814
+    }
+    return out;
+}
+
+struct Wake {
+    n: usize,
+}
+
+impl Drop for Wake {
+    fn drop(&mut self) {
+        thread.par_for(0, self.n, fn(_i: usize) {}); //~ ERROR E0814
+    }
+}
+
+pub extern "C" fn nl_drop(n: u32) -> u32 {
+    let w = Wake.{ n: 2 };
+    return n + w.n as% u32;
+}
+
+fn twice(f: fn(u32) -> u32, x: u32) -> u32 {
+    return f(f(x));
+}
+
+pub extern "C" fn nl_value(n: u32) -> u32 {
+    return twice(once, n);
+}
+
+pub extern "C" fn nl_double(n: u32) -> u32 {
+    let mut xs = vec.Vec::<u32>.new();
+    xs.push(n);
+    double_all(&mut xs);
+    double_all(&mut xs);
+    return xs.as_slice()[0];
+}
+
+pub extern "C" fn nl_once(n: u32) -> u32 {
+    return once(n);
+}
+
+pub fn not_exported(n: u32) -> u32 {
+    let (a, b) = thread.join(fn() -> u32 { return n; }, fn() -> u32 { return n; });
+    return a ^ b;
+}

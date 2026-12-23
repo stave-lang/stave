@@ -95,7 +95,7 @@ pub fn max_d(a: Depth, b: Depth) -> Depth {
     return bounded(x);
 }
 
-fn add_d(w: u64, d: Depth) -> Depth {
+pub fn add_d(w: u64, d: Depth) -> Depth {
     if d.why != W_OK { return d; }
     return bounded(d.bytes +| w);
 }
@@ -111,6 +111,7 @@ const IC_CPU_INIT: u8 = 1;
 const IC_COPY_BYTES: u8 = 2;
 const IC_FOREIGN: u8 = 3;
 const IC_FILL_BYTES: u8 = 4;
+const IC_CONTEXT: u8 = 5;
 
 fn in_table(name: &[u8]) -> bool {
     let off = intrinsic_table.INTR_NAME_OFF;
@@ -128,6 +129,7 @@ fn intr_class(name: &[u8]) -> u8 {
     if name.eq(mem.str_bytes("cpu_init")) { return IC_CPU_INIT; }
     if name.eq(mem.str_bytes("copy_bytes")) { return IC_COPY_BYTES; }
     if name.eq(mem.str_bytes("fill_bytes")) { return IC_FILL_BYTES; }
+    if name.eq(mem.str_bytes("thread_block")) || name.eq(mem.str_bytes("call_on_host")) || name.eq(mem.str_bytes("lib_resume")) { return IC_CONTEXT; }
     if intrinsics.is_wasm(name) { return IC_NONE; }
     if !in_table(name) { return IC_FOREIGN; }
     if name.len() >= 5 && name[0..5].eq(mem.str_bytes("ccall")) { return IC_FOREIGN; }
@@ -169,18 +171,23 @@ struct Calls {
     untyped: vec.Vec<bool>,
     foreign: vec.Vec<bool>,
     made: vec.Vec<bool>,
+    values: ragged.Ragged<u32>,
+    context: vec.Vec<bool>,
 }
 
 impl Calls {
     fn new(nf: usize) -> Calls {
-        return Calls.{ direct: ragged.Ragged::<u32>.new(), vtys: ragged.Ragged::<u32>.new(), ind: col.filled(nf, false), untyped: col.filled(nf, false), foreign: col.filled(nf, false), made: col.filled(nf, false) };
+        return Calls.{ direct: ragged.Ragged::<u32>.new(), vtys: ragged.Ragged::<u32>.new(), ind: col.filled(nf, false), untyped: col.filled(nf, false), foreign: col.filled(nf, false), made: col.filled(nf, false), values: ragged.Ragged::<u32>.new(), context: col.filled(nf, false) };
     }
 
     // Operand o made into a fn value when it names a fn.
     fn value(&mut self, m: &model.Module, o: usize) {
         if m.opnd_kind[o] != model.O_FUNC { return; }
         let g = m.opnd_id[o] as usize;
-        if g < self.made.len() { self.made[g] = true; }
+        if g < self.made.len() {
+            self.made[g] = true;
+            self.values.push(g as% u32);
+        }
     }
 
     // The rows of fn f (a fn without a body calls nothing).
@@ -220,6 +227,8 @@ impl Calls {
                             if fill_raw != NONE { self.direct.push(fill_raw); }
                         } else if c == IC_FOREIGN {
                             self.foreign[f] = true;
+                        } else if c == IC_CONTEXT {
+                            self.context[f] = true;
                         }
                     }
                     let skip: usize = if named then 1 else 0;
@@ -240,6 +249,7 @@ impl Calls {
         }
         self.direct.end_row();
         self.vtys.end_row();
+        self.values.end_row();
     }
 }
 
@@ -375,6 +385,9 @@ pub struct Graph {
     pub incomplete: bool,
     // `runtime.panic.trap` runs on the alternate stack (or the module has none)
     pub trap_on_alt: bool,
+    pub context: vec.Vec<bool>,
+    pub values: ragged.Ragged<u32>,
+    pub unresolved: vec.Vec<bool>,
 }
 
 impl Graph {
@@ -383,7 +396,7 @@ impl Graph {
         return (x as usize) < self.n && self.cycle[self.comp[x as usize] as usize];
     }
 
-    fn in_cycle(&self, x: usize) -> bool {
+    pub fn in_cycle(&self, x: usize) -> bool {
         return self.cycle[self.comp[x] as usize];
     }
 
@@ -404,6 +417,14 @@ impl Graph {
         return false;
     }
 
+    fn fn_cycles(&self, f: usize) -> bool {
+        let r = self.ids.row(f);
+        for k in 0..r.len() {
+            if self.in_cycle(r[k] as usize) && self.code[r[k] as usize] { return true; }
+        }
+        return false;
+    }
+
     // Whether a node of fn f probes.
     fn fn_probes(&self, f: usize) -> bool {
         let r = self.ids.row(f);
@@ -418,6 +439,14 @@ impl Graph {
 // (no reserve slots, the empty tables): built without the call graph, this graph would find
 // cycles and slots stave-driver never has.
 pub fn graph(m: &model.Module) -> Graph {
+    return graph_of(m, false);
+}
+
+pub fn lib_graph(m: &model.Module) -> Graph {
+    return graph_of(m, true);
+}
+
+fn graph_of(m: &model.Module, lib: bool) -> Graph {
     debug.assert(m.has_stack, "the stack bound of a module without a stack section");
     let n = m.node_rec.len();
     let nf = m.fns();
@@ -478,6 +507,7 @@ pub fn graph(m: &model.Module) -> Graph {
         funcs_of.push_row(&fo[fo_start[x] as usize..fo_start[x + 1] as usize]);
     }
     let mut poison = col.filled(total, bounded(0));
+    let mut unresolved = col.filled(total, false);
 
     let mut keys = vec.Vec::<u64>.new();
     for x in 0..n {
@@ -550,12 +580,15 @@ pub fn graph(m: &model.Module) -> Graph {
                     if reaches(m, &c, f, ov_f[k]) { keys.push(edge_key(x, ov_y[k], true)); }
                 }
             }
-            if value_call && poison[xi].why == W_OK {
+            if value_call {
                 let mut resolved = false;
                 for e in s0..s1 {
                     if m.edge_kind[e] == model.EDGE_INDIRECT { resolved = true; }
                 }
-                if !in_graph || unmapped || !resolved { poison[xi] = unbounded(W_FN_VALUE, x); }
+                if !in_graph || unmapped || !resolved {
+                    unresolved[xi] = true;
+                    if poison[xi].why == W_OK { poison[xi] = unbounded(W_FN_VALUE, x); }
+                }
             }
         }
     }
@@ -623,9 +656,11 @@ pub fn graph(m: &model.Module) -> Graph {
             if !alt[r[k] as usize] { trap_on_alt = false; }
         }
     }
-    let mut bg = Graph.{ n: n, total: total, ids: ids, funcs_of: funcs_of, pseudo: pseudo, g_start: g_start, start: start, to: to, ind: ind, full_start: full_start, full_to: full_to, alt: alt, code: code, poison: poison, comp: comp, cycle: cycle, slots: col.filled(nf, NO_SLOT), nslots: 0, incomplete: m.truncated, trap_on_alt: trap_on_alt };
+    let context = mem.replace(&mut c.context, vec.Vec::<bool>.new());
+    let values = mem.replace(&mut c.values, ragged.Ragged::<u32>.new());
+    let mut bg = Graph.{ n: n, total: total, ids: ids, funcs_of: funcs_of, pseudo: pseudo, g_start: g_start, start: start, to: to, ind: ind, full_start: full_start, full_to: full_to, alt: alt, code: code, poison: poison, comp: comp, cycle: cycle, slots: col.filled(nf, NO_SLOT), nslots: 0, incomplete: m.truncated, trap_on_alt: trap_on_alt, context: context, values: values, unresolved: unresolved };
     for f in 0..nf {
-        if m.has_body(f) && bg.fn_probes(f) {
+        if m.has_body(f) && (if lib then c.made[f] || bg.fn_cycles(f) else bg.fn_probes(f)) {
             bg.slots[f] = col.ids(bg.nslots);
             bg.nslots = bg.nslots + 1;
         }
@@ -741,7 +776,7 @@ fn on_cycle(start: &[u32], to: &[u32], has: &[bool], x: u32, cyc: &mut vec.Vec<u
 }
 
 // A node with a trap stub that `roots` reach (themselves included), or NONE.
-fn trapping_node(start: &[u32], to: &[u32], traps: &[bool], roots: &[u32]) -> u32 {
+pub fn trapping_node(start: &[u32], to: &[u32], traps: &[bool], roots: &[u32]) -> u32 {
     let mut seen = col.filled(traps.len(), false);
     let mut work = vec.Vec::<u32>.new();
     work.extend_from_slice(roots);
@@ -889,6 +924,37 @@ impl Calc {
     }
 }
 
+pub fn node_uses(g: &Graph, frame: &[u32], traps: &[bool]) -> (vec.Vec<u64>, vec.Vec<bool>) {
+    let mut weight = col.filled(g.total, 0u64);
+    let mut trap = col.filled(g.total, false);
+    for f in 0..g.ids.rows() {
+        let fr: u64 = if f < frame.len() then frame[f] as u64 else 0;
+        let tr = f < traps.len() && traps[f];
+        let r = g.ids.row(f);
+        for k in 0..r.len() {
+            let x = r[k] as usize;
+            if fr > weight[x] { weight[x] = fr; }
+            if tr { trap[x] = true; }
+        }
+    }
+    return (weight, trap);
+}
+
+pub fn report_entry(g: &Graph, weight: &[u64]) -> Depth {
+    let zero = col.filled(g.total, bounded(0));
+    let mut first = vec.Vec::<Depth>.new();
+    let mut first_has = vec.Vec::<bool>.new();
+    longest(g.full_start.as_slice(), g.full_to.as_slice(), weight, zero.as_slice(), g.poison.as_slice(), &mut first, &mut first_has);
+    let mut report = bounded(0);
+    for x in 0..g.total {
+        if !g.alt[x] { continue; }
+        if !first_has[x] { return unbounded(W_CYCLE, x as% u32); }
+        report = max_d(report, first[x]);
+        if report.why != W_OK { return report; }
+    }
+    return report;
+}
+
 // The bound of every stack of graph g of module m: `frame`, `traps` per fn (what its code takes
 // of the stack, whether it calls `runtime.panic.trap`), `main` the fn of `main`.
 pub fn compute(g: &Graph, m: &model.Module, frame: &[u32], traps: &[bool], main: u32) -> Report {
@@ -897,18 +963,7 @@ pub fn compute(g: &Graph, m: &model.Module, frame: &[u32], traps: &[bool], main:
     let kt = known.Table.new();
     // the report's graph weighs every frame; on the stacks user code runs on, the call of an
     // alternate-stack node puts down `ENTRY` and nothing of it traps there
-    let mut full_weight = col.filled(total, 0u64);
-    let mut full_traps = col.filled(total, false);
-    for f in 0..m.fns() {
-        let fr: u64 = if f < frame.len() then frame[f] as u64 else 0;
-        let tr = f < traps.len() && traps[f];
-        let r = g.ids.row(f);
-        for k in 0..r.len() {
-            let x = r[k] as usize;
-            if fr > full_weight[x] { full_weight[x] = fr; }
-            if tr { full_traps[x] = true; }
-        }
-    }
+    let (full_weight, full_traps) = node_uses(g, frame, traps);
     let mut c = Calc.{ weight: col.filled(total, 0u64), leaf: vec.Vec::<Depth>.new(), done: vec.Vec::<Depth>.new(), has: vec.Vec::<bool>.new(), cw: vec.Vec::<u64>.new(), below: vec.Vec::<Depth>.new(), cyc: vec.Vec::<u32>.new() };
     let mut utraps = col.filled(total, false);
     for x in 0..total {
@@ -918,24 +973,7 @@ pub fn compute(g: &Graph, m: &model.Module, frame: &[u32], traps: &[bool], main:
 
     // the report's depth on its stack: the deepest report entry, twice (a trap during the
     // report), if nothing `runtime.panic.begin` reaches traps
-    let zero = col.filled(total, bounded(0));
-    let mut first = vec.Vec::<Depth>.new();
-    let mut first_has = vec.Vec::<bool>.new();
-    longest(g.full_start.as_slice(), g.full_to.as_slice(), full_weight.as_slice(), zero.as_slice(), g.poison.as_slice(), &mut first, &mut first_has);
-    let mut report = bounded(0);
-    for x in 0..total {
-        if !g.alt[x] { continue; }
-        if !first_has[x] {
-            report = unbounded(W_CYCLE, x as% u32);
-            break;
-        }
-        let d = first[x];
-        if d.why != W_OK {
-            report = d;
-            break;
-        }
-        if d.bytes > report.bytes { report = bounded(d.bytes); }
-    }
+    let report = report_entry(g, full_weight.as_slice());
     let trap = known_body(m, &kt, "runtime.panic.trap");
     let begin = known_body(m, &kt, "runtime.panic.begin");
     let mut alt_depth = bounded(0);

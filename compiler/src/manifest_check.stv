@@ -31,6 +31,11 @@ pub const C_WASM_VAL: u8 = 15;
 pub const C_GPU_HEAP_MAX: u8 = 16;
 pub const C_GPU_BLOCK: u8 = 17;
 pub const C_GPU_POLL: u8 = 18;
+pub const C_LIB_HOST: u8 = 19;
+pub const C_LIB_PANIC: u8 = 20;
+pub const C_LIB_STACK: u8 = 21;
+pub const C_LIB_RUN: u8 = 22;
+pub const C_LIB_STDERR: u8 = 23;
 
 // The registry's name of a case ("" for the base shape). A number that is no case has no name
 // the registry knows, so its row is an internal error, not a diagnostic.
@@ -54,12 +59,17 @@ pub fn case_name(c: u8) -> &str {
     if c == C_GPU_HEAP_MAX { return "heap-max"; }
     if c == C_GPU_BLOCK { return "block"; }
     if c == C_GPU_POLL { return "poll"; }
+    if c == C_LIB_HOST { return "lib-host"; }
+    if c == C_LIB_PANIC { return "lib-panic"; }
+    if c == C_LIB_STACK { return "lib-stack"; }
+    if c == C_LIB_RUN { return "lib-run"; }
+    if c == C_LIB_STDERR { return "lib-stderr"; }
     return "no such case";
 }
 
 // Whether the case has a `key` hole.
 pub fn has_key(c: u8) -> bool {
-    return c != C_MISSING_NAME && c != C_UNREADABLE && c != C_MISSING_ROOT;
+    return c != C_MISSING_NAME && c != C_UNREADABLE && c != C_MISSING_ROOT && c != C_LIB_RUN && c != C_LIB_STDERR;
 }
 
 // The rows: `man` is the manifest's number, `code` 1002 or 1203, `[lo, hi)` the primary span.
@@ -131,6 +141,12 @@ fn wrong_type(d: &manifest.Doc, c: &Ctx, out: &mut Issues, e: usize, expected: &
     let key = src_text(c, d.e_klo.as_slice()[e], d.e_khi.as_slice()[e]);
     let (lo, hi) = d.value_span(e);
     out.e1002(c.man, C_WRONG_TYPE, lo, hi, key.as_slice(), mem.str_bytes(expected));
+}
+
+fn bad_value(d: &manifest.Doc, c: &Ctx, out: &mut Issues, e: usize, case: u8) {
+    let (lo, hi) = d.value_span(e);
+    let v = src_text(c, lo, hi);
+    out.e1002(c.man, case, lo, hi, v.as_slice(), mem.str_bytes(""));
 }
 
 fn non_path(d: &manifest.Doc, c: &Ctx, out: &mut Issues, e: usize) {
@@ -358,6 +374,59 @@ fn gpu_table(d: &manifest.Doc, c: &Ctx, out: &mut Issues, t: u32) -> Option<GpuC
     return if ok then Option.Some(cfg) else Option.None;
 }
 
+const MAX_LIB_STACK: u64 = 1024 * 1024 * 1024;
+
+pub struct LibConfig {
+    pub hooks: bool,
+    pub abort: bool,
+    pub stderr: bool,
+    pub stack: u64,
+}
+
+impl Copy for LibConfig {}
+
+impl LibConfig {
+    pub fn default() -> LibConfig {
+        return LibConfig.{ hooks: false, abort: false, stderr: false, stack: 8 * 1024 * 1024 };
+    }
+}
+
+fn is_second(d: &manifest.Doc, c: &Ctx, out: &mut Issues, e: usize, case: u8, first: &str, second: &str) -> bool {
+    if !expect_string(d, c, out, e) { return false; }
+    let v = d.e_str.get_ref(e).as_slice();
+    if text.eq_str(v, second) { return true; }
+    if !text.eq_str(v, first) { bad_value(d, c, out, e, case); }
+    return false;
+}
+
+fn lib_table(d: &manifest.Doc, c: &Ctx, out: &mut Issues, t: u32) -> LibConfig {
+    let es = d.entries(t);
+    let mut cfg = LibConfig.default();
+    let mut said = (0u32, 0u32);
+    for i in 0..es.len() {
+        let e = es.as_slice()[i];
+        let key = d.e_key.get_ref(e).as_slice();
+        if text.eq_str(key, "host") {
+            cfg.hooks = is_second(d, c, out, e, C_LIB_HOST, "linux", "hooks");
+        } else if text.eq_str(key, "panic") {
+            cfg.abort = is_second(d, c, out, e, C_LIB_PANIC, "return", "abort");
+        } else if text.eq_str(key, "stderr") {
+            let (lo, hi) = d.value_span(e);
+            let v = src_text(c, lo, hi);
+            cfg.stderr = text.eq_str(v.as_slice(), "true");
+            said = (lo, hi);
+            if !cfg.stderr && !text.eq_str(v.as_slice(), "false") { wrong_type(d, c, out, e, "boolean"); }
+        } else if text.eq_str(key, "stack") {
+            let size = if d.e_kind.as_slice()[e] == manifest.V_STR then parse_size(d.e_str.get_ref(e).as_slice()) else 0u64;
+            if size >= 4096 && size <= MAX_LIB_STACK { cfg.stack = size; } else { bad_value(d, c, out, e, C_LIB_STACK); }
+        } else {
+            unknown(d, c, out, e);
+        }
+    }
+    if cfg.hooks && cfg.stderr { out.e1002(c.man, C_LIB_STDERR, said.0, said.1, mem.str_bytes(""), mem.str_bytes("")); }
+    return cfg;
+}
+
 // Validates `[wasm]` entries: optional `initial_pages` and `max_pages` positive integers in
 // `1..=65536` with `initial_pages <= max_pages`.
 fn wasm_table(d: &manifest.Doc, c: &Ctx, out: &mut Issues, t: u32) {
@@ -399,11 +468,10 @@ fn wasm_table(d: &manifest.Doc, c: &Ctx, out: &mut Issues, t: u32) {
     }
 }
 
-// One plain path component: not empty, `.`, or `..`, no `/`, `\`, or NUL, no leading `-`.
 fn valid_name(n: &[u8]) -> bool {
     if n.len() == 0 || text.eq_str(n, ".") || text.eq_str(n, "..") || n[0] == 45 { return false; }
     for k in 0..n.len() {
-        if n[k] == 47 || n[k] == 92 || n[k] == 0 { return false; }
+        if n[k] == 47 || n[k] == 92 || n[k] < 32 || n[k] == 127 { return false; }
     }
     return true;
 }
@@ -417,31 +485,21 @@ fn trim_quotes(s: &[u8]) -> &[u8] from s {
     return &s[lo..hi];
 }
 
-// The keys of the root table, in order; `gpu` gets the `[gpu]` configuration (`gpu_table`), None
-// when `gpu` is not a table.
-fn root(d: &manifest.Doc, c: &Ctx, out: &mut Issues, gpu: &mut Option<GpuConfig>) {
+fn root(d: &manifest.Doc, c: &Ctx, out: &mut Issues, gpu: &mut Option<GpuConfig>, lib: &mut LibConfig) {
     let es = d.entries(0);
     for i in 0..es.len() {
         let e = es.as_slice()[i];
         let key = d.e_key.get_ref(e).as_slice();
         if text.eq_str(key, "name") {
             if expect_string(d, c, out, e) {
-                if !valid_name(d.e_str.get_ref(e).as_slice()) {
-                    let (lo, hi) = d.value_span(e);
-                    let v = src_text(c, lo, hi);
-                    out.e1002(c.man, C_BAD_NAME, lo, hi, v.as_slice(), mem.str_bytes(""));
-                }
+                if !valid_name(d.e_str.get_ref(e).as_slice()) { bad_value(d, c, out, e, C_BAD_NAME); }
             }
         } else if text.eq_str(key, "version") {
             let _ = expect_string(d, c, out, e);
         } else if text.eq_str(key, "kind") {
             if expect_string(d, c, out, e) {
                 let k = d.e_str.get_ref(e).as_slice();
-                if !text.eq_str(k, "bin") && !text.eq_str(k, "lib") {
-                    let (lo, hi) = d.value_span(e);
-                    let v = src_text(c, lo, hi);
-                    out.e1002(c.man, C_BAD_KIND, lo, hi, v.as_slice(), mem.str_bytes(""));
-                }
+                if !text.eq_str(k, "bin") && !text.eq_str(k, "lib") { bad_value(d, c, out, e, C_BAD_KIND); }
             }
         } else if text.eq_str(key, "dependencies") {
             match expect_table(d, c, out, e) {
@@ -468,6 +526,11 @@ fn root(d: &manifest.Doc, c: &Ctx, out: &mut Issues, gpu: &mut Option<GpuConfig>
                 Option.Some(t) => gpu_table(d, c, out, t),
                 Option.None => Option.None,
             };
+        } else if text.eq_str(key, "lib") {
+            match expect_table(d, c, out, e) {
+                Option.Some(t) => { *lib = lib_table(d, c, out, t); }
+                Option.None => {}
+            }
         } else if text.eq_str(key, "compiler") {
             let _ = expect_table(d, c, out, e);
         } else {
@@ -515,17 +578,16 @@ fn ends_key(b: u8) -> bool {
 // Reads and validates manifest `man` (text `src`): the rows go to `out`, and what discovery
 // needs comes back.
 pub fn read(src: &[u8], man: u32, out: &mut Issues) -> manifest.Manifest {
-    let (m, _) = read_full(src, man, out);
+    let (m, _, _) = read_full(src, man, out);
     return m;
 }
 
-// `read`, also returning the `[gpu]` configuration: the defaults without a `[gpu]` table, None
-// when `[gpu]` is invalid or the parse stopped (the rows are in `out`).
-pub fn read_full(src: &[u8], man: u32, out: &mut Issues) -> (manifest.Manifest, Option<GpuConfig>) {
+pub fn read_full(src: &[u8], man: u32, out: &mut Issues) -> (manifest.Manifest, Option<GpuConfig>, LibConfig) {
     let (d, err) = manifest.read(src);
     let c = Ctx.{ src: src, man: man };
     let mut gpu: Option<GpuConfig> = Option.Some(GpuConfig.default());
-    root(&d, &c, out, &mut gpu);
+    let mut lib = LibConfig.default();
+    root(&d, &c, out, &mut gpu, &mut lib);
     match &err {
         Option.Some(e) => {
             // the tables after the error were never read
@@ -550,5 +612,5 @@ pub fn read_full(src: &[u8], man: u32, out: &mut Issues) -> (manifest.Manifest, 
             }
         }
     }
-    return (manifest.read_back(&d), gpu);
+    return (manifest.read_back(&d), gpu, lib);
 }

@@ -10,8 +10,9 @@ it. The ELF the writer makes from it is a function of this text alone.
 
 Writers: stage0 (the ignored stave-driver test `objin_dump`, one text per IR text it builds), and
 the code generators of stage1's back end. Readers: stage1's object writer (`betool link OBJIN -o
-FILE`). Gates compare texts with `cmp`, and the ELF made from a text with the one `stave ir build`
-writes for the same IR text, with `cmp`.
+FILE [--object | --archive]`: the executable, the relocatable file, or an archive of it). Gates
+compare texts with `cmp`, and the ELF made from a text with the one `stave ir build` writes for the
+same IR text, with `cmp`.
 
 ## Text
 
@@ -45,6 +46,7 @@ comp_dir STR
 file STR STR            (0 or more)
 needed STR              (0 or more)
 SYMBOL                  (0 or more)
+export STR              (0 or more)
 entry none | entry STR
 end
 ```
@@ -109,8 +111,13 @@ import STR
   builder holds them (not sorted: the link sorts them by offset, stably). `FILE` is a `FileId`;
   `COLUMN` 0 is unknown.
 
+`export NAME`: a function a relocatable file defines for other objects (below); its name is not
+empty and holds no 0 byte. The lines are in symbol id order, one per export. Only a relocatable
+file has them: the link of an executable refuses them.
+
 `entry NAME`: the entry point (stage0: `_start`, which the builder's `add_start_stub` defines);
-`entry none`: none set (the link refuses it). `end` closes the text; nothing follows it.
+`entry none`: none set (the link of an executable refuses it; a relocatable file
+has none). `end` closes the text; nothing follows it.
 
 ## Reading
 
@@ -124,18 +131,21 @@ A reader refuses the text, naming the line (`FILE:LINE: error: MSG`, LINE from 1
   spaces, a trailing space, a tab, a carriage return;
 - a symbol's `hex` lines do not hold exactly `LEN` bytes in the split above;
 - an `ALIGN` is not a power of two;
-- a name is repeated, or a `TARGET` or the entry names no symbol of the text;
+- a name is repeated, or a `TARGET`, an export, or the entry names no symbol of the text;
+- an export names no function, is repeated or out of symbol id order, or its name is empty or
+  holds a 0 byte;
 - two `file` lines are equal, or two `needed` lines;
 - a `needed` or `import` name is empty or holds a 0 byte;
 - the text does not end with `end` and one `\n`, or the last line has no `\n`.
 
 Every other fault is the link's (an undefined symbol, an import with no `needed` line, a `needed`
-line on AArch64, no entry, an entry that is not a function, a
+line on AArch64, no entry, an entry that is not a function, an export in an executable, a
 relocation kind of the other machine or a field outside its symbol, a value that does not fit its
 field, a row outside its function or naming a `FileId` past the `file` lines (0 is allowed when
 there are none), an option out of range, an image too large): `stave_obj::ObjError`. `betool link`
 exits 0 when it wrote the ELF, 1 when the reader or the link refused the input, 2 on a usage error
-or a file it cannot read or write. The ELF file has mode 0755, whatever the umask.
+or a file it cannot read or write. The executable has mode 0755, a relocatable file or an archive
+0644, whatever the umask.
 
 ## Dynamic file
 
@@ -156,6 +166,65 @@ through an `R_X86_64_GLOB_DAT`). x86-64 only. Beside the static layout:
 - Program headers: `PT_INTERP`, the three `PT_LOAD`s, `PT_DYNAMIC`, `PT_GNU_STACK`.
 - Section headers in address order: `.interp .dynsym .dynstr [.rela.dyn] [.rodata] .text .dynamic
   [.got] [.data] [.bss]`, then the unloaded ones as in the static file.
+
+## Relocatable file
+
+`obj.relobj.link_object` (`betool link --object`) writes the same image as one ELF64 `ET_REL` file
+for x86-64, for a C linker to put in a shared library or an executable. Its bytes are a function of
+the text alone. `base_addr` and `page_size` do not change them.
+
+It refuses, beside what the link of an executable refuses: another machine; `slack`, `jump_table`,
+or a `text_reserve` that is not 0; `debug_info 1` or `symtab 0`; an entry; a `needed` line; an
+`import`; a GPU object; and every relocation the table below does not list. Nothing in the file is
+undefined, thread-local, or run at load.
+
+- The ELF header has `e_entry`, `e_phoff`, `e_phentsize`, and `e_phnum` 0.
+- Sections, in this order, each only when it holds a symbol (a `.rela` section: a row), but
+  `.note.GNU-stack` always. A section's alignment is that of its most aligned symbol (`.text`: the
+  function alignment, at least 16); its file offset is aligned to the same, at most 4096.
+
+  | section | flags | holds |
+  |---|---|---|
+  | `.text` | AX | the functions at multiples of `func_align`, 0xcc between them |
+  | `.rodata` | A | the rodata objects without relocations |
+  | `.data.rel.ro` | WA | the rodata objects with a relocation |
+  | `.data` | WA | the data objects |
+  | `.bss` | WA, `NOBITS` | the bss objects |
+  | `.note.GNU-stack` | none | nothing |
+  | `.rela.text` `.rela.data.rel.ro` `.rela.data` | I | the relocations of the section named, in symbol id order, each symbol's in the order held |
+  | `.symtab` `.strtab` `.shstrtab` | none | the symbols and names |
+
+  Without `.note.GNU-stack` the library asks for an executable stack, and glibc refuses to load it.
+  An absolute address is never in a read-only section: a dynamic loader would have to write to it
+  (`DT_TEXTREL`).
+- `.text` is one section and stays one: the PC table and the calls resolved in place need the
+  functions at the distances written here, and a linker does not split a section.
+- Symbols: the null symbol; one `STT_SECTION` symbol per section of the first five; every function
+  and object that is no export, `STB_LOCAL`, in symbol id order; then the exports, `STB_GLOBAL`
+  `STV_DEFAULT` `STT_FUNC`, in symbol id order. A value is an offset in its section.
+- Relocations. A row names the section symbol of its target, never the target, so no other object
+  can take the place of anything the file refers to, an export included. The field of a row is
+  zero in the file (`T` is the target's offset in its section, `A` the addend).
+
+  | in | kind | target | in the file |
+  |---|---|---|---|
+  | a function | `x86_pc32` | a function | resolved: `T + A - P`, both offsets in `.text` |
+  | a function | `x86_pc32` | rodata, data, bss | `R_X86_64_PC32`, addend `T + A` |
+  | rodata, data | `abs64`, `abs64_body` | any | `R_X86_64_64`, addend `T + A` |
+
+  A function has no jump-table stub here, so both `abs64` kinds are the function itself.
+
+### Archive
+
+`obj.archive.write` makes the `ar` archive of its members, the bytes GNU `ar rcsD` writes for them
+(when one of them is an object): dates, owners, and groups 0, mode 644, names over 15 bytes in the
+`//` member. The index member `/` is always there; it lists each member's exports in symbol table
+order. Refused: a member name that is empty or holds a `/`, newline, or 0 byte; a member that starts
+past 4 GiB or is larger. `betool link --archive` writes one member, the relocatable file, named as
+FILE with a last `.a` replaced by `.o`.
+
+A linker takes a member of an archive only when something refers to it: a shared library made of the
+archive alone needs `--whole-archive`.
 
 ## Writing
 

@@ -1,8 +1,3 @@
-// runtime_aarch64.sys: raw Linux system calls on AArch64.
-// Package `runtime_aarch64` (runtime/aarch64/stave.toml), selected for every AArch64 target by
-// runtime/stave.toml (`[target.aarch64-linux.dependencies] arch`). Imported only by runtime.os
-// (`import arch.sys;`). Intrinsic lowering: contracts/intrinsics.md (`svc #0`: x8 = nr, x0..x5).
-//
 // Call ids are arch-neutral: id i is line i + 1 of runtime/syscalls.list. NR[id] is this
 // arch's number.
 
@@ -70,6 +65,7 @@ pub const NR_PPOLL: usize = 73;
 pub const NR_UTIMENSAT: usize = 88;
 pub const NR_GETTID: usize = 178;
 pub const NR_TGKILL: usize = 131;
+pub const NR_RT_SIGTIMEDWAIT: usize = 137;
 
 // Byte offset of the u32 `st_mode` in this arch's `struct stat` (after st_dev, st_ino: two u64).
 pub const STAT_MODE_OFF: usize = 16;
@@ -193,6 +189,11 @@ fn sc5(id: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> isiz
 pub unsafe("id is a syscalls.list index; every address among a1.. is valid for the accesses of the call id names; and the call's other effects on memory (unmapping, remapping, protection or content changes, fixed mappings, new threads, installed handlers or signal stacks) reach no memory that a live Stave object or running code uses")
 fn sc6(id: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize) -> isize {
     return unsafe("id is a syscalls.list index, the addresses in a1.. are valid for that call, and its other effects reach no memory in use (this fn's obligation)") syscall6(NR[id], a1, a2, a3, a4, a5, a6);
+}
+
+pub unsafe("nr is a system call number of this arch; every address among a1.. is valid for the accesses of that call; and the call's other effects on memory (unmapping, protection or content changes) reach no memory that a live Stave object or running code uses")
+fn direct(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize) -> isize {
+    return unsafe("nr is a number of this arch, the addresses in a1.. are valid for that call, and its other effects reach no memory in use (this fn's obligation)") syscall6(nr, a1, a2, a3, a4, a5, a6);
 }
 
 // PC of the interrupted instruction, read from a signal handler's ucontext.

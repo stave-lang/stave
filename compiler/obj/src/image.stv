@@ -95,6 +95,12 @@ impl Options {
         };
     }
 
+    pub fn object(m: u8) -> Options {
+        let mut o = Options.release(m);
+        o.debug_info = false;
+        return o;
+    }
+
     // Padded slots, a jump table, and a 64 KiB reserve.
     pub fn debug(m: u8) -> Options {
         let mut o = Options.release(m);
@@ -111,6 +117,14 @@ pub fn is_pow2(x: u64) -> bool {
     return x != 0 && (x & (x - 1)) == 0;
 }
 
+pub fn is_c_name(b: &[u8]) -> bool {
+    if b.len() == 0 { return false; }
+    for i in 0..b.len() {
+        if b[i] == 0 { return false; }
+    }
+    return true;
+}
+
 pub struct Image {
     pub machine: u8,
     pub opts: Options,
@@ -121,6 +135,7 @@ pub struct Image {
     // open addressing over `hash`: symbol ids, NONE for an empty slot
     slots: vec.Vec<u32>,
     kind: vec.Vec<u8>,
+    exported: vec.Vec<bool>,
     // data and bss: the alignment; a function: 1
     alignment: vec.Vec<u32>,
     // bss: the size; else the length of the bytes
@@ -160,6 +175,7 @@ impl Image {
             hash: vec.Vec::<u32>.new(),
             slots: col.filled(16, NONE),
             kind: vec.Vec::<u8>.new(),
+            exported: vec.Vec::<bool>.new(),
             alignment: vec.Vec::<u32>.new(),
             size: vec.Vec::<u64>.new(),
             body_at: vec.Vec::<usize>.new(),
@@ -214,6 +230,7 @@ impl Image {
         self.names.push_row(name);
         self.hash.push(h);
         self.kind.push(S_UNDEF);
+        self.exported.push(false);
         self.alignment.push(1);
         self.size.push(0);
         self.body_at.push(0);
@@ -430,6 +447,26 @@ impl Image {
         self.w_col.push(column);
         self.row_hi.as_mut_slice()[self.open as usize] = col.ids(self.w_off.len());
         return true;
+    }
+
+    pub fn set_export(&mut self, id: u32) -> bool {
+        let i = id as usize;
+        if i >= self.kind.len() || self.kind.as_slice()[i] != S_FUNC || !is_c_name(self.names.row(i)) { return false; }
+        self.exported.as_mut_slice()[i] = true;
+        return true;
+    }
+
+    pub fn exported(&self) -> &[bool] from self {
+        return self.exported.as_slice();
+    }
+
+    pub fn exports(&self) -> vec.Vec<u32> {
+        let mut v = vec.Vec::<u32>.new();
+        let e = self.exported.as_slice();
+        for i in 0..e.len() {
+            if e[i] { v.push(i as% u32); }
+        }
+        return v;
     }
 
     // Sets the entry point (false: no such symbol).
