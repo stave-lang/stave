@@ -96,7 +96,7 @@ fn stepwise(src: &[u8]) -> vec.Vec<u8> {
     let d = decide.decide(&ld.m, &fx, &decide.Limits.table());
     expand.run_in(&mut ld.m, &fx, &d, 1);
     canon.canon(&mut ld.m);
-    let _ = clean.run_in(&mut ld.m, 1);
+    fused.tidy(&mut ld.m, d.site, 1, &decide.Limits.table(), true);
     canon.canon(&mut ld.m);
     base.run_in(&mut ld.m, 1);
     canon.canon(&mut ld.m);
@@ -113,7 +113,7 @@ fn agrees(src: &[u8], what: &str) {
         let mut ld = load.load(src);
         canon.canon(&mut ld.m);
         let p = fused.plan(&ld.m, &decide.Limits.table());
-        fused.run_in(&mut ld.m, &p, runs[k]);
+        fused.run_in(&mut ld.m, &p, runs[k], &decide.Limits.table());
         debug.assert(print.print(&ld.m).as_slice().eq(want.as_slice()), what);
         canon.canon(&mut ld.m);
         debug.assert(print.print(&ld.m).as_slice().eq(want.as_slice()), "the output is canonical");

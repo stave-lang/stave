@@ -1,0 +1,246 @@
+import clean;
+import ir.generated.ir_text_terminals as term;
+import ir.model;
+import prims.col;
+import std.debug;
+import std.idx;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+pub struct CopyMap {
+    blk: vec.Vec<u32>,
+    val: vec.Vec<u32>,
+    set_b: vec.Vec<u32>,
+    set_v: vec.Vec<u32>,
+    pub steps: u64,
+}
+
+impl CopyMap {
+    pub fn new() -> CopyMap {
+        return CopyMap.{ blk: vec.Vec::<u32>.new(), val: vec.Vec::<u32>.new(), set_b: vec.Vec::<u32>.new(), set_v: vec.Vec::<u32>.new(), steps: 0 };
+    }
+
+    pub fn clear(&mut self) {
+        self.steps = self.steps + (self.set_b.len() + self.set_v.len()) as u64;
+        for k in 0..self.set_b.len() {
+            self.blk.as_mut_slice()[self.set_b.as_slice()[k] as usize] = NONE;
+        }
+        for k in 0..self.set_v.len() {
+            self.val.as_mut_slice()[self.set_v.as_slice()[k] as usize] = NONE;
+        }
+        self.set_b.clear();
+        self.set_v.clear();
+    }
+
+    pub fn block(&self, b: u32) -> u32 {
+        return if (b as usize) < self.blk.len() then self.blk.as_slice()[b as usize] else NONE;
+    }
+
+    pub fn value(&self, v: u32) -> u32 {
+        return if (v as usize) < self.val.len() then self.val.as_slice()[v as usize] else NONE;
+    }
+
+    fn map_block(&mut self, b: u32, to: u32) {
+        if self.blk.len() <= b as usize { self.blk.resize(b as usize + 1, NONE); }
+        self.blk.as_mut_slice()[b as usize] = to;
+        self.set_b.push(b);
+    }
+
+    fn map_value(&mut self, v: u32, to: u32) {
+        if self.val.len() <= v as usize { self.val.resize(v as usize + 1, NONE); }
+        self.val.as_mut_slice()[v as usize] = to;
+        self.set_v.push(v);
+    }
+}
+
+impl clean.Body {
+    pub fn add_block(&mut self) -> u32 {
+        let b = col.ids(self.live.len());
+        self.p_lo.push(col.ids(self.pv.len()));
+        self.p_n.push(0);
+        self.l_lo.push(col.ids(self.il.len()));
+        self.l_n.push(0);
+        self.tk.push(model.TM_UNREACHABLE);
+        self.top.push(NONE);
+        self.g_lo.push(col.ids(self.t_blk.len()));
+        self.g_n.push(0);
+        self.live.push(true);
+        self.edges_ok = false;
+        return b;
+    }
+
+    fn add_target(&mut self, b: u32, lo: u32, n: u32, case: u32) -> u32 {
+        let t = col.ids(self.t_blk.len());
+        self.t_blk.push(b);
+        self.t_lo.push(lo);
+        self.t_n.push(n);
+        self.t_case.push(case);
+        self.edges_ok = false;
+        return t;
+    }
+
+    pub fn set_br(&mut self, b: u32, to: u32) -> u32 {
+        let t = self.add_target(to, col.ids(self.ok.len()), 0, NONE);
+        self.tk.as_mut_slice()[b as usize] = model.TM_BR;
+        self.top.as_mut_slice()[b as usize] = NONE;
+        self.g_lo.as_mut_slice()[b as usize] = t;
+        self.g_n.as_mut_slice()[b as usize] = 1;
+        return t;
+    }
+
+    pub fn add_row(&mut self, op: u16, intr: u32, ty: u32, lo: u32, n: u32, site: u32) -> (u32, u32) {
+        let i = col.ids(self.i_op.len());
+        let v = if ty == NONE then NONE else self.new_value(ty);
+        self.i_op.push(op);
+        self.i_intr.push(intr);
+        self.i_ty.push(ty);
+        self.i_res.push(v);
+        self.i_lo.push(lo);
+        self.i_n.push(n);
+        self.i_site.push(site);
+        self.i_live.push(true);
+        if op == term.IR_T_KW_NOT { self.has_not = true; }
+        return (i, v);
+    }
+
+    pub fn add_ins(&mut self, op: u16, intr: u32, ty: u32, args: &[(u8, u32)], site: u32) -> (u32, u32) {
+        let lo = col.ids(self.ok.len());
+        for k in 0..args.len() {
+            let _ = self.push_row(args[k].0, args[k].1);
+        }
+        return self.add_row(op, intr, ty, lo, col.ids(args.len()), site);
+    }
+
+    pub fn set_code(&mut self, b: u32, rows: &[u32]) {
+        self.l_lo.as_mut_slice()[b as usize] = col.ids(self.il.len());
+        self.l_n.as_mut_slice()[b as usize] = col.ids(rows.len());
+        self.il.extend_from_slice(rows);
+    }
+
+    pub fn add_param(&mut self, b: u32, ty: u32) -> u32 {
+        let v = self.new_value(ty);
+        let lo = self.p_lo.as_slice()[b as usize] as usize;
+        let n = self.p_n.as_slice()[b as usize] as usize;
+        if lo + n != self.pv.len() {
+            self.p_lo.as_mut_slice()[b as usize] = col.ids(self.pv.len());
+            for j in lo..lo + n {
+                let p = self.pv.as_slice()[j];
+                self.pv.push(p);
+            }
+        }
+        self.pv.push(v);
+        self.p_n.as_mut_slice()[b as usize] = col.ids(n + 1);
+        return v;
+    }
+
+    pub fn add_arg(&mut self, t: u32, k: u8, id: u32) {
+        let lo = self.t_lo.as_slice()[t as usize] as usize;
+        let n = self.t_n.as_slice()[t as usize] as usize;
+        if lo + n != self.ok.len() {
+            self.t_lo.as_mut_slice()[t as usize] = col.ids(self.ok.len());
+            for x in lo..lo + n {
+                let _ = self.push_row(self.ok.as_slice()[x], self.oi.as_slice()[x]);
+            }
+        }
+        let _ = self.push_row(k, id);
+        self.t_n.as_mut_slice()[t as usize] = col.ids(n + 1);
+    }
+
+    pub fn split_edge(&mut self, t: u32) -> u32 {
+        let x = self.add_block();
+        let to = self.t_blk.as_slice()[t as usize];
+        let lo = self.t_lo.as_slice()[t as usize];
+        let n = self.t_n.as_slice()[t as usize];
+        let over = self.set_br(x, to);
+        self.t_lo.as_mut_slice()[over as usize] = lo;
+        self.t_n.as_mut_slice()[over as usize] = n;
+        self.t_blk.as_mut_slice()[t as usize] = x;
+        self.t_n.as_mut_slice()[t as usize] = 0;
+        return x;
+    }
+
+    pub fn count(&self, bs: &[u32]) -> u32 {
+        let mut n: u32 = 0;
+        for k in 0..bs.len() {
+            let lo = self.l_lo.as_slice()[bs[k] as usize] as usize;
+            for j in lo..lo + self.l_n.as_slice()[bs[k] as usize] as usize {
+                if self.i_live.as_slice()[self.il.as_slice()[j] as usize] { n = n + 1; }
+            }
+        }
+        return n;
+    }
+
+    fn copy_operands(&mut self, lo: u32, n: u32, map: &CopyMap) -> u32 {
+        let at = col.ids(self.ok.len());
+        for x in lo as usize..(lo + n) as usize {
+            let k = self.ok.as_slice()[x];
+            let id = self.oi.as_slice()[x];
+            let to = if k == model.O_VALUE then map.value(id) else NONE;
+            let _ = self.push_row(k, if to == NONE then id else to);
+        }
+        return at;
+    }
+
+    pub fn copy_blocks(&mut self, bs: &[u32], map: &mut CopyMap) {
+        map.clear();
+        for k in 0..bs.len() {
+            debug.assert(map.block(bs[k]) == NONE, "a block is copied once");
+            let c = self.add_block();
+            map.map_block(bs[k], c);
+        }
+        for k in 0..bs.len() {
+            let b = bs[k] as usize;
+            let c = map.block(bs[k]) as usize;
+            let plo = self.p_lo.as_slice()[b] as usize;
+            let pn = self.p_n.as_slice()[b] as usize;
+            self.p_lo.as_mut_slice()[c] = col.ids(self.pv.len());
+            self.p_n.as_mut_slice()[c] = col.ids(pn);
+            for j in plo..plo + pn {
+                let v = self.pv.as_slice()[j];
+                let to = self.new_value(self.vty(v));
+                self.pv.push(to);
+                map.map_value(v, to);
+            }
+            let lo = self.l_lo.as_slice()[b] as usize;
+            for j in lo..lo + self.l_n.as_slice()[b] as usize {
+                let i = self.il.as_slice()[j] as usize;
+                if !self.i_live.as_slice()[i] { continue; }
+                let (_, v) = self.add_row(self.i_op.as_slice()[i], self.i_intr.as_slice()[i], self.i_ty.as_slice()[i], self.i_lo.as_slice()[i], self.i_n.as_slice()[i], self.i_site.as_slice()[i]);
+                if v != NONE { map.map_value(self.i_res.as_slice()[i], v); }
+            }
+        }
+        let mut next = self.i_op.len() - self.count(bs) as usize;
+        for k in 0..bs.len() {
+            let b = bs[k] as usize;
+            let c = map.block(bs[k]) as usize;
+            let lo = next;
+            next = next + self.count(&bs[k..k + 1]) as usize;
+            self.l_lo.as_mut_slice()[c] = col.ids(self.il.len());
+            self.l_n.as_mut_slice()[c] = col.ids(next - lo);
+            for i in lo..next {
+                let at = self.copy_operands(self.i_lo.as_slice()[i], self.i_n.as_slice()[i], &*map);
+                self.i_lo.as_mut_slice()[i] = at;
+                self.il.push(i as% u32);
+                map.steps = map.steps + 1 + self.i_n.as_slice()[i] as u64;
+            }
+            let top = self.top.as_slice()[b];
+            let kind = self.tk.as_slice()[b];
+            let on = if top == NONE then NONE else self.copy_operands(top, 1, &*map);
+            self.tk.as_mut_slice()[c] = kind;
+            self.top.as_mut_slice()[c] = on;
+            let glo = self.g_lo.as_slice()[b] as usize;
+            let gn = self.g_n.as_slice()[b];
+            self.g_lo.as_mut_slice()[c] = col.ids(self.t_blk.len());
+            self.g_n.as_mut_slice()[c] = gn;
+            for g in glo..glo + gn as usize {
+                let n = self.t_n.as_slice()[g];
+                let at = self.copy_operands(self.t_lo.as_slice()[g], n, &*map);
+                let y = self.t_blk.as_slice()[g];
+                let in_copy = map.block(y);
+                let _ = self.add_target(if in_copy == NONE then y else in_copy, at, n, self.t_case.as_slice()[g]);
+                map.steps = map.steps + 1 + n as u64;
+            }
+        }
+    }
+}

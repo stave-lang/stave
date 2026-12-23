@@ -1,0 +1,121 @@
+import clean;
+import expand;
+import wides;
+import ir.generated.ir_text_terminals as term;
+import ir.model;
+import prims.col;
+import std.idx;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+pub struct Sites {
+    pub site: u32,
+    op: vec.Vec<u16>,
+    intr: vec.Vec<u32>,
+    ty: vec.Vec<u32>,
+    val: vec.Vec<u32>,
+    at: vec.Vec<u32>,
+    ok: vec.Vec<u8>,
+    oi: vec.Vec<u32>,
+    row: vec.Vec<u32>,
+    ck: vec.Vec<u8>,
+    cb: vec.Vec<u64>,
+    nv: u32,
+}
+
+pub fn none() -> Sites {
+    return Sites.{ site: NONE, op: vec.Vec::<u16>.new(), intr: vec.Vec::<u32>.new(), ty: vec.Vec::<u32>.new(), val: vec.Vec::<u32>.new(), at: vec.Vec::<u32>.new(), ok: vec.Vec::<u8>.new(), oi: vec.Vec::<u32>.new(), row: vec.Vec::<u32>.new(), ck: vec.Vec::<u8>.new(), cb: vec.Vec::<u64>.new(), nv: 0 };
+}
+
+pub fn build(m: &mut model.Module, p: &expand.Plan, cl: &clean.Classes) -> Sites {
+    let mut s = none();
+    if p.site == NONE { return s; }
+    let f = p.site as usize;
+    let ix = wides.index(&m.wide);
+    let outs = clean.over::<(), clean.Idle>(&*m, p, cl, &ix, &[f, f + 1], &clean.WAKES, &clean.Idle.{});
+    let (parts, _) = clean.commit(m, outs);
+    let o = &parts.as_slice()[0];
+    if o.blk_tkind.len() != 1 || o.blk_tkind.as_slice()[0] != model.TM_RET { return s; }
+    s.site = p.site;
+    s.take(o);
+    return s;
+}
+
+impl Sites {
+    fn take(&mut self, o: &model.Module) {
+        self.nv = o.fn_val_n.as_slice()[0];
+        self.ck.extend_from_slice(o.const_kind.as_slice());
+        self.cb.extend_from_slice(o.const_bits.as_slice());
+        self.op.extend_from_slice(o.ins_op.as_slice());
+        self.intr.extend_from_slice(o.ins_intr.as_slice());
+        self.ty.extend_from_slice(o.ins_ty.as_slice());
+        self.val.extend_from_slice(o.ins_res.as_slice());
+        self.row.extend_from_slice(o.ins_site.as_slice());
+        self.ok.extend_from_slice(o.opnd_kind.as_slice());
+        self.oi.extend_from_slice(o.opnd_id.as_slice());
+        self.at.extend_from_slice(o.ins_opnd_lo.as_slice());
+        self.at.push(col.ids(o.opnd_kind.len()));
+    }
+
+    pub fn reads_site(&self, _f: u32) -> bool {
+        return true;
+    }
+
+    pub fn writes_site(&self, _f: u32) -> bool {
+        return true;
+    }
+
+    pub fn is_site(&self, b: &clean.Body, i: usize) -> bool {
+        return b.i_intr.as_slice()[i] == expand.SITE && b.i_op.as_slice()[i] == term.IR_T_KW_CALL;
+    }
+
+    fn write(&self, b: &mut clean.Body, i: usize, c0: u32, vals: &mut vec.Vec<u32>) {
+        let arg = b.i_lo.as_slice()[i] as usize + 1;
+        let k0 = b.ok.as_slice()[arg];
+        let id0 = b.oi.as_slice()[arg];
+        col.refill(vals, self.nv as usize, NONE);
+        for j in 0..self.op.len() {
+            let lo = col.ids(b.ok.len());
+            let n = self.at.as_slice()[j + 1] - self.at.as_slice()[j];
+            for x in self.at.as_slice()[j] as usize..self.at.as_slice()[j + 1] as usize {
+                let k = self.ok.as_slice()[x];
+                let id = self.oi.as_slice()[x];
+                let (kind, to) = if k == model.O_VALUE && id == 0 then (k0, id0) else if k == model.O_VALUE then (k, vals.as_slice()[id as usize]) else if k == model.O_CONST then (k, c0 + id) else (k, id);
+                let _ = b.push_row(kind, to);
+            }
+            let (r, v) = b.add_row(self.op.as_slice()[j], self.intr.as_slice()[j], self.ty.as_slice()[j], lo, n, self.row.as_slice()[j]);
+            if v != NONE { vals.as_mut_slice()[self.val.as_slice()[j] as usize] = v; }
+            b.il.push(r);
+        }
+    }
+
+    pub fn expand(&self, b: &mut clean.Body) -> bool {
+        if self.site == NONE { return false; }
+        let c0 = col.ids(b.ck.len());
+        let mut changed = false;
+        let mut vals = vec.Vec::<u32>.new();
+        for x in 0..b.live.len() {
+            if !b.live.as_slice()[x] { continue; }
+            let lo = b.l_lo.as_slice()[x] as usize;
+            let hi = lo + b.l_n.as_slice()[x] as usize;
+            let mut j = lo;
+            while j < hi && !self.is_site(&*b, b.il.as_slice()[j] as usize) { j = j + 1; }
+            if j == hi { continue; }
+            if !changed {
+                b.ck.extend_from_slice(self.ck.as_slice());
+                b.cb.extend_from_slice(self.cb.as_slice());
+                changed = true;
+            }
+            let at = b.il.len();
+            for k in lo..hi {
+                let i = b.il.as_slice()[k];
+                if !b.i_live.as_slice()[i as usize] { continue; }
+                if self.is_site(&*b, i as usize) { self.write(b, i as usize, c0, &mut vals); } else { b.il.push(i); }
+            }
+            b.l_lo.as_mut_slice()[x] = col.ids(at);
+            b.l_n.as_mut_slice()[x] = col.ids(b.il.len() - at);
+        }
+        return changed;
+    }
+}

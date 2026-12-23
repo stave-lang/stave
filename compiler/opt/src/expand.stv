@@ -58,7 +58,11 @@ pub struct Plan {
     arow: vec.Vec<u32>,
     row: vec.Vec<Row>,
     row_off: vec.Vec<u32>,
+    pub site: u32,
+    sites: vec.Vec<u32>,
 }
+
+pub const SITE: u32 = NONE - 1;
 
 pub fn plan(m: &model.Module, fx: &facts.Facts, d: &decide.Decision) -> Plan {
     let none = Row.{ i: NONE, q: NONE, vb: NONE, cb: NONE };
@@ -76,6 +80,12 @@ pub fn plan(m: &model.Module, fx: &facts.Facts, d: &decide.Decision) -> Plan {
     let order = sort.sort_perm(fx.level.as_slice());
     for j in 0..order.len() {
         p.place(m, fx, d, order.as_slice()[j] as usize);
+    }
+    p.site = d.site;
+    for r in 0..d.verdict.len() {
+        if d.verdict.as_slice()[r] != facts.V_SITE { continue; }
+        let b = m.fn_blk_lo.as_slice()[fx.site_f.as_slice()[r] as usize] + fx.site_b.as_slice()[r];
+        p.sites.push(m.blk_ins_lo.as_slice()[b as usize] + fx.site_k.as_slice()[r]);
     }
     return p;
 }
@@ -130,11 +140,26 @@ fn input_counts(m: &model.Module, f: usize) -> (Size, u32) {
 
 impl Plan {
     pub fn none() -> Plan {
-        return Plan.{ size: vec.Vec::<Size>.new(), nslot: vec.Vec::<u32>.new(), moved: vec.Vec::<u32>.new(), arow: vec.Vec::<u32>.new(), row: vec.Vec::<Row>.new(), row_off: vec.Vec::<u32>.new() };
+        return Plan.{ size: vec.Vec::<Size>.new(), nslot: vec.Vec::<u32>.new(), moved: vec.Vec::<u32>.new(), arow: vec.Vec::<u32>.new(), row: vec.Vec::<Row>.new(), row_off: vec.Vec::<u32>.new(), site: NONE, sites: vec.Vec::<u32>.new() };
     }
 
     pub fn grows(&self, m: &model.Module, f: usize) -> bool {
         return f < self.size.len() && self.size.as_slice()[f].nb != m.fn_blk_n.as_slice()[f];
+    }
+
+    pub fn mark(&self, m: &mut model.Module) {
+        let to = m.ins_intr.as_mut_slice();
+        for k in 0..self.sites.len() {
+            to[self.sites.as_slice()[k] as usize] = SITE;
+        }
+    }
+
+    pub fn runs(&self) -> usize {
+        let mut n: usize = 0;
+        for f in 0..self.size.len() {
+            n = n + self.size.as_slice()[f].ni as usize;
+        }
+        return model.run_count(n);
     }
 
     pub fn weights(&self) -> vec.Vec<u32> {
@@ -502,6 +527,7 @@ pub fn run(m: &mut model.Module, fx: &facts.Facts, d: &decide.Decision) {
 // once.
 pub fn run_in(m: &mut model.Module, fx: &facts.Facts, d: &decide.Decision, n: usize) {
     let p = plan(&*m, fx, d);
+    p.mark(m);
     let w = p.weights();
     let cuts = model.cuts_by(w.as_slice(), n);
     let parts = model.in_runs::<model.Module, Expansion>(&Expansion.{ m: &*m, p: &p }, cuts.as_slice());

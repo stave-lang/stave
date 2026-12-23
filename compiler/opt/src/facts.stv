@@ -25,6 +25,7 @@ import ir.generated.known_items;
 import ir.generated.opt_table;
 import ir.grammar;
 import ir.intrinsics;
+import ir.known;
 import ir.model;
 import ir.vtypes;
 import prims.col;
@@ -52,6 +53,7 @@ pub const V_SIZE: u8 = 11;
 pub const V_SLOTS: u8 = 12;
 pub const V_AUDIT: u8 = 13;
 pub const V_BUDGET: u8 = 14;
+pub const V_SITE: u8 = 15;
 
 pub struct Facts {
     // F1: caller, block in the caller, index in the block, callee; the rows of fn f are
@@ -75,6 +77,7 @@ pub struct Facts {
     // E per fn, L per site row (`V_INLINE`: every test passed)
     pub callee: vec.Vec<u8>,
     pub caller: vec.Vec<u8>,
+    pub site: u32,
 }
 
 // The row of op name x in opt.toml's `[[op]]` (K2): the row naming x, else the `*` row with the
@@ -232,6 +235,7 @@ pub fn build_in(m: &model.Module, n: usize) -> Facts {
         level: vec.Vec::<u32>.new(),
         callee: vec.Vec::<u8>.with_capacity(nf),
         caller: caller,
+        site: NONE,
     };
     fx.components();
     fx.callee_tests(m, bad.as_slice());
@@ -521,20 +525,20 @@ impl Facts {
         self.level = level;
     }
 
-    // E (F8): per fn, the first callee test it fails. An `unbuilt` fn with a body fails `noret`
-    // whatever its blocks end in; a `known` mark without a known item fails `known`; an
-    // intrinsic outside the CPU table fails `gpu`.
     fn callee_tests(&mut self, m: &model.Module, bad: &[u8]) {
         let inl = known_items.KNOWN_INLINE;
         let on_gpu = bytes.is_gpu_target(m.target);
+        let user_site = known.site_ids(&known.Table.new()).user_site;
         for g in 0..m.fns() {
             let flags = m.fn_flags.as_slice()[g];
             let kn = m.fn_known.as_slice()[g];
-            let known = flags & model.F_KNOWN != 0 && (kn == NONE || !inl[kn as usize]);
+            let is_site = flags & model.F_KNOWN != 0 && kn != NONE && kn == user_site;
+            let fixed = flags & model.F_KNOWN != 0 && !is_site && (kn == NONE || !inl[kn as usize]);
             let no_ret = if on_gpu then (flags & model.F_UNBUILT != 0) else (bad[g] & BAD_NORET != 0 || flags & model.F_UNBUILT != 0);
             let gpu_bad = !on_gpu && bad[g] & BAD_GPU != 0;
-            let v = if !m.has_body(g) then V_NOBODY else if no_ret then V_NORET else if self.cyc.as_slice()[g] then V_CYCLIC else if flags & model.F_SYMBOL != 0 then V_SYMBOL else if known then V_KNOWN else if bad[g] & BAD_INDIRECT != 0 then V_INDIRECT else if gpu_bad then V_GPU else V_INLINE;
+            let v = if !m.has_body(g) then V_NOBODY else if no_ret then V_NORET else if self.cyc.as_slice()[g] then V_CYCLIC else if flags & model.F_SYMBOL != 0 then V_SYMBOL else if fixed then V_KNOWN else if bad[g] & BAD_INDIRECT != 0 then V_INDIRECT else if gpu_bad then V_GPU else V_INLINE;
             self.callee.push(v);
+            if is_site && v == V_INLINE { self.site = g as% u32; }
         }
     }
 }

@@ -1,0 +1,46 @@
+import clean;
+import decide;
+import flow;
+import grow;
+import memfacts;
+import sites;
+import summary;
+import wides;
+import ir.model;
+import std.vec;
+
+const LAST_X86: u32 = 2;
+
+pub fn on(m: &model.Module) -> bool {
+    return m.target <= LAST_X86 && m.mode == model.MODE_RELEASE;
+}
+
+pub view struct Cx {
+    pub m: &model.Module,
+    pub cl: &clean.Classes,
+    pub ix: &wides.Index,
+    pub sum: &summary.Sums,
+    pub sites: &sites.Sites,
+    pub lim: &decide.Limits,
+    pub off: &[bool],
+}
+
+pub struct Work {
+    pub flow: flow.Flow,
+    pub facts: memfacts.MemFacts,
+    pub map: grow.CopyMap,
+    pub list: vec.Vec<u32>,
+    pub marks: vec.Vec<bool>,
+    pub grow_left: u32,
+    pub steps: u64,
+}
+
+impl Work {
+    pub fn new() -> Work {
+        return Work.{ flow: flow.Flow.new(), facts: memfacts.MemFacts.new(), map: grow.CopyMap.new(), list: vec.Vec::<u32>.new(), marks: vec.Vec::<bool>.new(), grow_left: 0, steps: 0 };
+    }
+
+    pub fn taken(&self) -> u64 {
+        return self.steps + self.flow.steps + self.map.steps;
+    }
+}
