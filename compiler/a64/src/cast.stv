@@ -608,10 +608,16 @@ pub fn f64_to_bf16(g: &mut cg.Cg, fx: asm.VReg, rd: asm.Reg, want_ok: bool) -> R
 
 pub fn int_to_bf16(g: &mut cg.Cg, ra: asm.Reg, signed: bool, rd: asm.Reg, want_ok: bool) -> Result<Option<asm.Reg>, cg.Fault> {
     let mut abs_v = ra;
+    let mut sign_v = ra;
     if signed {
+        if rd.num() == ra.num() {
+            let s = g.tmp_g()?;
+            cg.ck(g.a.mov(cg.X, s, ra))?;
+            sign_v = s;
+        }
         let t = g.tmp_g()?;
-        cg.ck(g.a.cmp_imm(cg.X, ra, 0))?;
-        cg.ck(g.a.csneg(cg.X, t, ra, ra, asm.Cond.Ge))?;
+        cg.ck(g.a.cmp_imm(cg.X, sign_v, 0))?;
+        cg.ck(g.a.csneg(cg.X, t, sign_v, sign_v, asm.Cond.Ge))?;
         abs_v = t;
     } else if rd.num() == ra.num() {
         let t = g.tmp_g()?;
@@ -643,7 +649,7 @@ pub fn int_to_bf16(g: &mut cg.Cg, ra: asm.Reg, signed: bool, rd: asm.Reg, want_o
     cg.ck(g.a.cmp_imm(cg.X, abs_v, 0))?;
     cg.ck(g.a.csel(cg.X, rd, rd, cg.ZR, asm.Cond.Ne))?;
     if signed {
-        cg.ck(g.a.logic_imm(inst.Logic.And, cg.X, cg.s15(), ra, 0x8000_0000_0000_0000u64))?;
+        cg.ck(g.a.logic_imm(inst.Logic.And, cg.X, cg.s15(), sign_v, 0x8000_0000_0000_0000u64))?;
         cg.ck(g.a.logic_reg(inst.Logic.Orr, cg.X, rd, rd, cg.s15(), inst.Shift.Lsr, 48))?;
     }
     return Result.Ok(ok);

@@ -1602,7 +1602,6 @@ fn bounds_op(g: &mut cg.Cg, i_opnd: cg.Opnd, n_opnd: cg.Opnd, site: u32) -> Resu
                 let l = g.trap(cg.PK_BOUNDS, site);
                 let ri = g.use_g(i_opnd)?;
                 let rn = g.use_g(n_opnd)?;
-                if ri.num() == rn.num() { return cg.ck(g.a.b(l)); }
                 cg.ck(g.a.cmp(cg.X, ri, rn))?;
                 cg.ck(g.a.b_cond(asm.Cond.Hs, l))?;
             }
@@ -1617,7 +1616,6 @@ fn bounds_op(g: &mut cg.Cg, i_opnd: cg.Opnd, n_opnd: cg.Opnd, site: u32) -> Resu
                 let l = g.trap(cg.PK_BOUNDS, site);
                 let ri = g.use_g(i_opnd)?;
                 let rn = g.use_g(n_opnd)?;
-                if ri.num() == rn.num() { return cg.ck(g.a.b(l)); }
                 cg.ck(g.a.cmp(cg.X, ri, rn))?;
                 cg.ck(g.a.b_cond(asm.Cond.Hs, l))?;
             }
