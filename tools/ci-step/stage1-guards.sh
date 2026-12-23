@@ -57,11 +57,11 @@ OUT="$ROOT/target/stage1-guards"
 CONF="$ROOT/tests/conformance"
 PINNED="$CONF/dumps/_lib"
 DUP="$ROOT/tests/dup"
-ALL="borrowcheck langmd effects loops dup schema fix limits faults"
+ALL="borrowcheck langmd effects loops dup schema fix limits faults order"
 sections="${*:-$ALL}"
 
 usage() {
-  echo "usage: stage1-guards.sh [borrowcheck|langmd|effects|loops|dup|schema|fix|limits|faults]..." >&2
+  echo "usage: stage1-guards.sh [borrowcheck|langmd|effects|loops|dup|schema|fix|limits|faults|order]..." >&2
   exit 2
 }
 for s in $sections; do
@@ -93,6 +93,7 @@ checks=0
 sec=""
 rc=0
 S1_THREADS=""
+S1_CPUS=""
 # bad TEXT...: a failed check.
 bad() {
   echo "stage1-guards: FAIL [$sec] $*"
@@ -106,7 +107,7 @@ s1() {
   rc=0
   # shellcheck disable=SC2086
   env -u STAVE_THREADS -u STAVE_SEMA_SHUFFLE ${S1_THREADS:+STAVE_THREADS=$S1_THREADS} STAVE_STD_DIR="$s1_lib" \
-    timeout 300 "$S1" "$@" >"$OUT/o" 2>"$OUT/e" </dev/null || rc=$?
+    ${S1_CPUS:+taskset -c "$S1_CPUS"} timeout 300 "$S1" "$@" >"$OUT/o" 2>"$OUT/e" </dev/null || rc=$?
 }
 # s1_par LIB LIST ARGS...: `s1 LIB check FILE ARGS...` for every FILE of LIST (one path per line,
 # no blanks in a path or an arg), in parallel: line N's stdout, stderr, and exit status in
@@ -677,6 +678,43 @@ sec_faults() {
   done <"$w/report"
   grep -q '^ok ' "$w/report" || bad "faults.py reported no check"
   echo "stage1-guards: faults: done"
+}
+
+sec_order() {
+  if ! command -v taskset >/dev/null 2>&1; then
+    echo "stage1-guards: order: skipped (needs taskset)"
+    return 0
+  fi
+  cpus=$(taskset -cp $$ | sed 's/.*: //' | awk -F, '{ for (i = 1; i <= NF; i++) { n = split($i, r, "-"); for (c = r[1]; c <= r[n]; c++) print c } }')
+  one=$(echo "$cpus" | head -n 1)
+  three=$(echo "$cpus" | head -n 3 | paste -sd, -)
+  for p in "check drop_order_neg 1" "build drop_order_rec 0"; do
+    # shellcheck disable=SC2086
+    set -- $p
+    n=0
+    for set in "$one" "$three" "" "$one" "$three" "" "" "" ""; do
+      S1_CPUS="$set"
+      if [ "$1" = build ]; then
+        s1 "$ROOT" build "$CONF/effects/$2.stv" -o "$OUT/order.bin"
+      else
+        s1 "$ROOT" "$1" "$CONF/effects/$2.stv"
+      fi
+      S1_CPUS=""
+      expect_rc "$1 $2, CPUs ${set:-all}" "$3" || continue
+      grep -v '^compiled on ' "$OUT/e" >"$OUT/order.$n" || :
+      if [ "$1" = build ]; then
+        err_has "$1 $2" 'unbounded (reaches rec fn `main.gq`)'
+        cat "$OUT/order.bin" >>"$OUT/order.$n"
+      else
+        err_has "$1 $2" "drop_order_neg.stv:27:9: drop on the way"
+        err_has "$1 $2" "drop_order_neg.stv:15:12: call on the way"
+      fi
+      checks=$((checks + 1))
+      cmp -s "$OUT/order.0" "$OUT/order.$n" || bad "$1 $2, CPUs ${set:-all}: not the output of the first run"
+      n=$((n + 1))
+    done
+  done
+  echo "stage1-guards: order: done"
 }
 
 for s in $sections; do

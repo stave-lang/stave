@@ -208,6 +208,19 @@ test fn type_ids_do_not_follow_the_cut() {
     }
 }
 
+const DROPS: &str = "import std.core;\nstruct P<T> {\n    x: T,\n    n: u32,\n}\n\nstruct Q<T> {\n    x: T,\n    n: u32,\n}\n\nimpl<T> Drop for P<T> {\n    rec fn drop(&mut self) {\n        if self.n > 0 { gp(self.n - 1); }\n    }\n}\n\nimpl<T> Drop for Q<T> {\n    rec fn drop(&mut self) {\n        if self.n > 0 { gq(self.n - 1); }\n    }\n}\n\nrec fn gp(n: u32) {\n    let p = P.{ x: 1u16, n: n };\n}\n\nrec fn gq(n: u32) {\n    let p = Q.{ x: 1u16, n: n };\n}\n\nfn main() {\n    let q = P.{ x: 1u8, n: 0 };\n    let p = Q.{ x: 1u8, n: 0 };\n}\n";
+
+test fn new_types_stand_in_one_order_for_every_cut() {
+    let a = check(DROPS, 1);
+    for k in 1..CUTS.len() - 1 {
+        let b = check(DROPS, CUTS[k]);
+        debug.assert(a.sg.cx.tab.len() == b.sg.cx.tab.len() && a.tc.nty.as_slice().eq(b.tc.nty.as_slice()), "the same types under the same ids");
+        for t in 0..a.sg.cx.tab.len() {
+            debug.assert(text(&a, t as% u32).as_slice().eq(text(&b, t as% u32).as_slice()), "each id names one type");
+        }
+    }
+}
+
 const RARE: &str = "import std.core;\nstruct P { a: u32, b: u16 }\nstruct Q { a: u64, b: u8 }\ntrait K1 { fn k(&self) -> u32; }\ntrait K2 { fn k(&self) -> u32; }\nimpl K1 for P { fn k(&self) -> u32 { return 1; } }\nimpl K2 for P { fn k(&self) -> u32 { return 2; } }\nconst K: u32 = 40;\nfn sized() -> usize {\n    let a = [0u8; size_of::<P>()];\n    return a.len();\n}\nfn typed(x: u8) -> u8 {\n    let a: [u8; size_of::<Q>()] = [x; size_of::<Q>()];\n    return a[1];\n}\nfn shifted(x: u32) -> u32 { return x << K; }\nfn plain(x: u32) -> u32 { return x + K; }\nfn emulated(a: f32x4) -> f32x4 {\n    emulate {\n        let y = a.fma(a, a);\n    }\n    return a;\n}\nfn both(p: &P) -> u32 { return p.k(); }\nfn part(p: Q) -> u64 {\n    return match p { Q.{ a } => a };\n}\nfn main() {}\n";
 
 test fn rare_rows_of_several_chunks() {

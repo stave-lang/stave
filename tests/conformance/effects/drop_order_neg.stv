@@ -1,0 +1,32 @@
+//~ CHECK-ONLY
+import std.io;
+import std.vec;
+
+struct A {
+    x: u32,
+}
+
+struct B {
+    x: u32,
+}
+
+impl Drop for A {
+    fn drop(&mut self) {
+        io.print("a\n");
+    }
+}
+
+impl Drop for B {
+    fn drop(&mut self) {
+        io.print("b\n");
+    }
+}
+
+fn g() without(io) { //~ ERROR E1401
+    let mut b = vec.Vec::<B>.new();
+    let mut a = vec.Vec::<A>.new();
+}
+
+fn main() {
+    g();
+}
