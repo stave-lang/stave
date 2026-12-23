@@ -3,6 +3,7 @@ import isel;
 import leb;
 import module;
 import test_wasm;
+import ir.model;
 import ir.read;
 import std.debug;
 import std.mem;
@@ -455,4 +456,103 @@ test fn live_frame_with_multiple_returns_and_trap_spill() {
     let trap_ops = scan_body(b_trap.as_slice());
     debug.assert(trap_ops.global_get0 > 0 && trap_ops.global_set0 == 2, "trap_path_spill emits prologue and restores sp on return path");
     debug.assert(test_wasm.has_bytes(b_trap.as_slice(), &[isel.OP_I32_LT_U, isel.OP_I32_OR, isel.OP_IF, abi.VT_VOID, isel.OP_UNREACHABLE, isel.OP_END]), "trap_path_spill keeps underflow guard");
+}
+
+test fn stack_overflow_guard_reports_without_recursing() {
+    let lines = [
+        "type t0 int u 32",
+        "type t1 int u 8",
+        "type t2 array t1 32",
+        "type t3 ptr mut t2",
+        "type t4 array t1 64",
+        "type t5 ptr mut t4",
+        "type t6 ptr mut t1",
+        "fn @0 runtime.panic.trap(t0, t0) known {",
+        "b0(%0: t0, %1: t0):",
+        "  call () @1 %0",
+        "  unreachable",
+        "}",
+        "fn @1 runtime.panic.helper(t0) {",
+        "b0(%0: t0):",
+        "  %1 = slot t3",
+        "  %2 = addr.elem t6 %1 0",
+        "  store () %2 1",
+        "  %3 = load t1 %2",
+        "  ret",
+        "}",
+        "fn @2 app.recurse(t0) -> t0 symbol \"recurse\" {",
+        "b0(%0: t0):",
+        "  %1 = slot t5",
+        "  %2 = addr.elem t6 %1 0",
+        "  store () %2 2",
+        "  %3 = load t1 %2",
+        "  %4 = cast t0 %3",
+        "  %5 = add.wrap t0 %0 %4",
+        "  ret %5",
+        "}",
+    ];
+    let src = test_wasm.ir_bytes(&lines);
+    let mut ld = read.read(src.as_slice());
+    debug.assert(ld.ok(), "so report test IR parses");
+    ld.m.target = 7;
+    ld.m.site_file.push_row(mem.str_bytes("rec.stv"));
+    ld.m.site_line.push(7);
+    ld.m.site_col.push(3);
+    ld.m.site_fn.push_row(mem.str_bytes("app.recurse"));
+    while ld.m.fn_site.len() <= 2 { ld.m.fn_site.push(model.NONE); }
+    ld.m.fn_site.as_mut_slice()[2] = 0;
+
+    let mut opts_dbg = module.default_opts();
+    opts_dbg.emit_site_table = true;
+    opts_dbg.check_target = false;
+    opts_dbg.emit_names = true;
+    let mut w_dbg = vec.Vec::<u8>.new();
+    debug.assert(module.emit_with_opts(&ld.m, opts_dbg, &mut w_dbg).is_ok(), "so dbg emits");
+    let b_rec_d = extract_body_named(w_dbg.as_slice(), "app.recurse");
+    let mut want_d = vec.Vec::<u8>.new();
+    want_d.push(isel.OP_I32_CONST);
+    leb.push_i32(&mut want_d, (module.STACK_GUARD + module.PANIC_STACK_SIZE) as% i32);
+    want_d.push(isel.OP_I32_LT_U);
+    want_d.push(isel.OP_I32_OR);
+    want_d.push(isel.OP_IF);
+    want_d.push(abi.VT_VOID);
+    want_d.push(isel.OP_I32_CONST);
+    leb.push_i32(&mut want_d, (module.STACK_GUARD + module.PANIC_STACK_SIZE) as% i32);
+    want_d.push(isel.OP_GLOBAL_SET);
+    want_d.push(0);
+    want_d.push(isel.OP_I32_CONST);
+    leb.push_i32(&mut want_d, isel.PK_STACK_OVERFLOW as% i32);
+    want_d.push(isel.OP_I32_CONST);
+    leb.push_i32(&mut want_d, 0);
+    want_d.push(isel.OP_CALL);
+    debug.assert(test_wasm.has_bytes(b_rec_d.as_slice(), want_d.as_slice()), "user fn resets sp to panic_stack_top and calls trap(5, site)");
+    debug.assert(test_wasm.has_bytes(w_dbg.as_slice(), mem.str_bytes("rec.stv")), "fn_site included in site table");
+
+    let b_hlp = extract_body_named(w_dbg.as_slice(), "runtime.panic.helper");
+    let mut want_h = vec.Vec::<u8>.new();
+    want_h.push(isel.OP_I32_CONST);
+    leb.push_i32(&mut want_h, module.STACK_GUARD as% i32);
+    want_h.push(isel.OP_I32_LT_U);
+    want_h.push(isel.OP_I32_OR);
+    want_h.push(isel.OP_IF);
+    want_h.push(abi.VT_VOID);
+    want_h.push(isel.OP_UNREACHABLE);
+    want_h.push(isel.OP_END);
+    debug.assert(test_wasm.has_bytes(b_hlp.as_slice(), want_h.as_slice()), "panic callee keeps base guard and plain unreachable");
+
+    let mut opts_rel = module.default_opts();
+    opts_rel.emit_site_table = false;
+    opts_rel.check_target = false;
+    opts_rel.emit_names = true;
+    let mut w_rel = vec.Vec::<u8>.new();
+    debug.assert(module.emit_with_opts(&ld.m, opts_rel, &mut w_rel).is_ok(), "so rel emits");
+    let b_rec_r = extract_body_named(w_rel.as_slice(), "app.recurse");
+    let mut want_r = vec.Vec::<u8>.new();
+    want_r.push(isel.OP_I32_CONST);
+    leb.push_i32(&mut want_r, isel.PK_STACK_OVERFLOW as% i32);
+    want_r.push(isel.OP_I32_CONST);
+    leb.push_i32(&mut want_r, -1);
+    want_r.push(isel.OP_CALL);
+    debug.assert(test_wasm.has_bytes(b_rec_r.as_slice(), want_r.as_slice()), "release passes SITE_NONE for StackOverflow");
+    debug.assert(!test_wasm.has_bytes(w_rel.as_slice(), mem.str_bytes("rec.stv")), "release omits site table string");
 }

@@ -570,6 +570,7 @@ fn emit_fn_stats(src: &[u8], verify_ir: bool) -> cfg.FallbackCounts {
     let thunk_table_idx = col.filled(nf, model.NONE);
     let str_addr = col.filled(m.strs.rows(), 0u32);
     let static_addr = col.filled(m.st_ty.len(), 0u32);
+    let empty_bool: [bool; 0] = [];
     let env = isel.ModEnv.{
         m: m,
         l: &l,
@@ -590,6 +591,8 @@ fn emit_fn_stats(src: &[u8], verify_ir: bool) -> cfg.FallbackCounts {
         fma32_func: model.NONE,
         fma64_func: model.NONE,
         stack_guard: module.STACK_GUARD,
+        panic_stack_top: 0,
+        in_panic_fn: &empty_bool,
     };
     let mut sigs = abi.SigTable.new();
     let mut body = vec.Vec::<u8>.new();
