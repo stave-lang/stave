@@ -105,6 +105,30 @@ pub struct Classes {
     pub w: vec.Vec<u32>,
     c2: vec.Vec<bool>,
     intr_c2: vec.Vec<bool>,
+    how: vec.Vec<u8>,
+}
+
+const REPEATS: [u16; 28] = [term.IR_T_KW_ADD, term.IR_T_KW_SUB, term.IR_T_KW_MUL, term.IR_T_KW_NEG, term.IR_T_ADD_DOT_WRAP, term.IR_T_SUB_DOT_WRAP, term.IR_T_MUL_DOT_WRAP, term.IR_T_SHL_DOT_WRAP, term.IR_T_ADD_DOT_SAT, term.IR_T_SUB_DOT_SAT, term.IR_T_MUL_DOT_SAT, term.IR_T_KW_SHL, term.IR_T_KW_SHR, term.IR_T_KW_AND, term.IR_T_KW_OR, term.IR_T_KW_XOR, term.IR_T_KW_EQ, term.IR_T_KW_NE, term.IR_T_KW_LT, term.IR_T_KW_LE, term.IR_T_KW_GT, term.IR_T_KW_GE, term.IR_T_KW_GET, term.IR_T_ENUM_DOT_TAG, term.IR_T_ENUM_DOT_GET, term.IR_T_KW_CAST, term.IR_T_SLICE_DOT_MAKE, term.IR_T_CHECK_DOT_BOUNDS];
+
+pub const W_REPEAT: u8 = 1;
+pub const W_PART: u8 = 2;
+pub const W_BITS: u8 = 4;
+pub const W_COMPARE: u8 = 8;
+pub const W_MAKE: u8 = 16;
+
+const PARTS: [u16; 3] = [term.IR_T_ENUM_DOT_TAG, term.IR_T_ENUM_DOT_GET, term.IR_T_KW_GET];
+const BITS: [u16; 5] = [term.IR_T_KW_AND, term.IR_T_KW_OR, term.IR_T_KW_XOR, term.IR_T_KW_NOT, term.IR_T_KW_SELECT];
+const COMPARES: [u16; 6] = [term.IR_T_KW_EQ, term.IR_T_KW_NE, term.IR_T_KW_LT, term.IR_T_KW_LE, term.IR_T_KW_GT, term.IR_T_KW_GE];
+
+fn listed(xs: &[u16], op: u16) -> bool {
+    for k in 0..xs.len() {
+        if xs[k] == op { return true; }
+    }
+    return false;
+}
+
+fn walked(op: u16) -> u8 {
+    return (if listed(&REPEATS, op) then W_REPEAT else 0u8) | (if listed(&PARTS, op) then W_PART else 0u8) | (if listed(&BITS, op) then W_BITS else 0u8) | (if listed(&COMPARES, op) then W_COMPARE else 0u8) | (if op == term.IR_T_KW_MAKE || op == term.IR_T_ENUM_DOT_MAKE then W_MAKE else 0u8);
 }
 
 const REDUCED: [u16; 7] = [term.IR_T_KW_GET, term.IR_T_VEC_DOT_SUB_DOT_WRAP, term.IR_T_VEC_DOT_SUB_DOT_SAT, term.IR_T_VEC_DOT_MUL_DOT_WRAP, term.IR_T_KW_MUL, term.IR_T_MUL_DOT_WRAP, term.IR_T_MUL_DOT_SAT];
@@ -132,13 +156,14 @@ fn row_fold(r: u32) -> u8 {
 
 pub fn classes(m: &model.Module) -> Classes {
     let g = grammar.Grammar.new();
-    let mut c = Classes.{ rm: vec.Vec::<u8>.new(), fold: vec.Vec::<u8>.new(), intr_rm: vec.Vec::<u8>.new(), intr_fold: vec.Vec::<u8>.new(), w: vec.Vec::<u32>.new(), c2: vec.Vec::<bool>.new(), intr_c2: vec.Vec::<bool>.new() };
+    let mut c = Classes.{ rm: vec.Vec::<u8>.new(), fold: vec.Vec::<u8>.new(), intr_rm: vec.Vec::<u8>.new(), intr_fold: vec.Vec::<u8>.new(), w: vec.Vec::<u32>.new(), c2: vec.Vec::<bool>.new(), intr_c2: vec.Vec::<bool>.new(), how: vec.Vec::<u8>.new() };
     for t in 0..g.nterm() {
         let r = facts.op_row(g.spell(t as% u32));
         c.rm.push(facts.removable_class(r, t as% u16));
         c.fold.push(row_fold(r));
         c.w.push(facts.op_weight(g.spell(t as% u32)));
         c.c2.push(foldable(row_fold(r)) || reduced(t as% u16));
+        c.how.push(walked(t as% u16));
     }
     let mut name = vec.Vec::<u8>.new();
     for i in 0..m.intr.rows() {
@@ -163,6 +188,10 @@ impl Classes {
 
     pub fn removable_of(&self, op: u16, intr: u32) -> u8 {
         return Classes.of(op, intr, self.rm.as_slice(), self.intr_rm.as_slice());
+    }
+
+    pub fn walk_of(&self, op: u16) -> u8 {
+        return if (op as usize) < self.how.len() then self.how.as_slice()[op as usize] else 0;
     }
 
     fn folds(&self, op: u16, intr: u32) -> bool {
@@ -366,7 +395,7 @@ fn cast_value(m: &model.Module, op: u16, ty: u32, a: arith.I128) -> Option<arith
 // - Compares: on the two mathematical values (a constant of a compare has no type of its own).
 // - The others: in the result type (`bool` one bit), whose range holds every operand but a shift
 //   amount (any value: one outside 0 .. bits is the trap or the mask of `arith`).
-fn evaluate(m: &model.Module, op: u16, ty: u32, a: arith.I128, b: arith.I128, n: usize) -> Option<arith.I128> {
+pub fn evaluate(m: &model.Module, op: u16, ty: u32, a: arith.I128, b: arith.I128, n: usize) -> Option<arith.I128> {
     if vtypes.cast_kind(op) != 255 {
         if n != 1 { return Option.None; }
         return cast_value(m, op, ty, a);
@@ -497,7 +526,7 @@ impl Body {
         return (rk, ri);
     }
 
-    fn rewrite(&mut self, lo: usize, n: usize) -> bool {
+    pub fn rewrite(&mut self, lo: usize, n: usize) -> bool {
         if !self.stale { return false; }
         let mut changed = false;
         for x in lo..lo + n {
@@ -1143,7 +1172,7 @@ impl Body {
 
     // The target a `switch` on int constant (hi, lo) takes: the first case of that value, else the
     // default (NONE: no default).
-    fn case_of(&self, m: &model.Module, glo: usize, gn: usize, hi: u64, lo: u64) -> u32 {
+    pub fn case_of(&self, m: &model.Module, glo: usize, gn: usize, hi: u64, lo: u64) -> u32 {
         let mut dflt = NONE;
         for g in glo..glo + gn {
             let w = self.t_case.as_slice()[g];
@@ -1942,8 +1971,12 @@ impl Body {
     }
 
     pub fn rounds(&mut self, m: &model.Module, cl: &Classes, ix: &wides.Index, wakes: &[u32]) -> u32 {
+        return self.rounds_from(m, cl, ix, wakes, ALL);
+    }
+
+    pub fn rounds_from(&mut self, m: &model.Module, cl: &Classes, ix: &wides.Index, wakes: &[u32], first: u32) -> u32 {
         let on = if self.live.len() == 1 then C2 | C2N | C3 | C6 else ALL;
-        let mut due = on;
+        let mut due = first & on;
         let mut n: u32 = 0;
         loop {
             let mut changed = false;
@@ -1972,6 +2005,9 @@ const C4: u32 = 64;
 const C5: u32 = 128;
 const C6: u32 = 256;
 const ALL: u32 = 511;
+pub const FOLDED: u32 = C1B | C2 | C2N | C3 | C3B | C6;
+pub const TESTED: u32 = C3B | C5 | C6;
+pub const THREADED: u32 = C1 | C1B | C2 | C2N | C3 | C3B | C5 | C6;
 pub static WAKES: [u32; 9] = [C1B | C2 | C2N | C3 | C3B | C5 | C6, C2 | C2N | C3 | C3B | C5 | C6, C1B | C2N | C3 | C3B | C6, C1B | C2 | C2N | C3 | C3B | C6, C1 | C1B | C2N | C3B | C4 | C5 | C6, ALL, C1 | C1B | C2N | C3B | C5 | C6, C2N | C3B, C2N | C3 | C3B | C5];
 
 // C*: cleans up every body of m, in rounds of C1-C6 until a round changes nothing (C0). Returns
