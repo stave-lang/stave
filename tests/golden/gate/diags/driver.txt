@@ -6,6 +6,9 @@ src/lib.stv:2:19: error[E0815]: the export `nl_stop` returns `never`, but a fail
 src/lib.stv:6:19: error[E0812]: C symbol `stave_panic_count` is one of the runtime's own exports in a library
   src/lib.stv:6:19: every library exports `stave_panic_count`
   fix: rename the fn
+src/lib.stv:10:19: error[E0812]: C symbol `_fini` has a meaning of its own to the linker of a library
+  src/lib.stv:10:19: the linker would define or call `_fini`
+  fix: rename the fn
 === conformance/driver/neg_lib_gpu
 src/lib.stv:11:22: error[E0814]: a library cannot use the GPU: the export `lib.nl_has_gpu` reaches `std.gpu.Device.open`
   src/lib.stv:11:22: `std.gpu.Device.open` needs the GPU
@@ -35,13 +38,14 @@ stave.toml:8:10: error[E1002]: `stderr` in `stave.toml` must be a boolean
 stave.toml:9:1: error[E1002]: unknown key `frames` in `stave.toml`
   stave.toml:9:1: unknown key
   fix: remove `frames`, or correct its spelling
-stave.toml:11:2: error[E1002]: `[run]` in the `stave.toml` of a library
-  stave.toml:11:2: a library is not run
-  fix: remove `[run]`: the stack of a library's calls is `stack` in `[lib]`
 === conformance/driver/neg_lib_process
 src/lib.stv:9:20: error[E0814]: a library cannot use child processes: the export `lib.nl_run` reaches `std.process.run_image`
   src/lib.stv:9:20: `std.process.run_image` needs child processes
   fix: do this work on the calling thread, or in the host program
+=== conformance/driver/neg_lib_stderr
+stave.toml:5:10: error[E1002]: `stderr` in `[lib]` needs `host = "linux"`
+  stave.toml:5:10: a library with `host = "hooks"` writes nothing
+  fix: remove `stderr`: the `panic` hook gets the report
 === conformance/driver/neg_lib_threads
 src/lib.stv:6:12: error[E0814]: a library cannot use threads: the export `lib.nl_double` reaches `std.thread.par_for_mut`
   src/lib.stv:6:12: `std.thread.par_for_mut` needs threads
