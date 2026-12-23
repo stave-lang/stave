@@ -604,3 +604,9 @@ fn push_fields(out: &mut vec.Vec<u8>, offs: Option<&[u64]>, tys: Option<&[u32]>)
         }
     }
 }
+
+pub fn align_up_u64(x: u64, al: u64) -> u64 {
+    let a = if al == 0 then 1u64 else al;
+    if x == 0 { return 0; }
+    return ((x - 1) / a + 1) * a;
+}

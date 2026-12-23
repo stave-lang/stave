@@ -80,20 +80,6 @@ fn mk_int_w(tab: &mut types.Table, signed: bool, bits: u32) -> u32 {
     return tab.int(signed, w);
 }
 
-fn mk_tuple(tab: &mut types.Table, elems: &[u32]) -> u32 {
-    tab.begin();
-    for i in 0..elems.len() {
-        tab.push(elems[i]);
-    }
-    return tab.intern(types.TK_TUPLE, 0, 0);
-}
-
-fn align_up_u64(x: u64, al: u64) -> u64 {
-    let a = if al == 0 then 1u64 else al;
-    if x == 0 { return 0; }
-    return ((x - 1) / a + 1) * a;
-}
-
 fn part_count_and_ty(lm: &mut model.Module, orig: &model.Module, orig_t: u32, rep_map: &TyMap, vmax: u32) -> (u32, u32) {
     let (wide, is_mask, elem_or_w, n, bytes) = is_wide_vec(orig, orig_t, vmax);
     if !wide {
@@ -283,7 +269,7 @@ fn build_padded_fields(
             new_tys.push(pt);
             cur = fo;
         }
-        cur = align_up_u64(cur, nal);
+        cur = layout.align_up_u64(cur, nal);
         fmap.push(new_tys.len() as% u32);
         new_tys.push(nt);
         cur = cur + osz;
@@ -396,14 +382,14 @@ fn map_type_iter(m: &model.Module, lm: &mut model.Module, tm: &mut TyMap, root: 
                 }
                 let osz = tm.orig_lay.size(t);
                 let (ntys, fid) = build_padded_fields(lm, tm, 0, 1, orig_tys.as_slice(), offs.as_slice(), osz, true);
-                out = mk_tuple(&mut lm.types, ntys.as_slice());
+                out = lm.types.tuple(ntys.as_slice());
                 tm.rec_fm.as_mut_slice()[ti] = fid;
             } else {
                 let mut ntys = vec.Vec::<u32>.with_capacity(orig_tys.len());
                 for k in 0..orig_tys.len() {
                     ntys.push(tm.rep.as_slice()[orig_tys.as_slice()[k] as usize]);
                 }
-                out = mk_tuple(&mut lm.types, ntys.as_slice());
+                out = lm.types.tuple(ntys.as_slice());
             }
         } else if tag == types.TK_FN {
             let np = a as usize;
@@ -1019,7 +1005,7 @@ impl FnB {
             let h = cur_n / 2;
             let ht = mk_vec(&mut lm.types, lane, h);
             let pair_elems = [ht, ht];
-            let pair_ty = mk_tuple(&mut lm.types, &pair_elems);
+            let pair_ty = lm.types.tuple(&pair_elems);
             let c0 = self.const_int(lm, 0, 0);
             let c1 = self.const_int(lm, 0, 1);
             let mut next = vec.Vec::<u32>.with_capacity(cur.len() * 2);
@@ -2362,7 +2348,7 @@ impl FnB {
                     let new_lane = tm.rep.as_slice()[lane as usize];
                     let ht = mk_vec(&mut lm.types, new_lane, n / 2);
                     let pair_elems = [ht, ht];
-                    let native_pair = mk_tuple(&mut lm.types, &pair_elems);
+                    let native_pair = lm.types.tuple(&pair_elems);
                     let pair = self.emit(tk.IR_T_VEC_DOT_SPLIT, native_pair, &[model.O_VALUE], &[ap.as_slice()[0]]);
                     let c0 = self.const_int(lm, 0, 0);
                     let c1 = self.const_int(lm, 0, 1);
@@ -2906,6 +2892,37 @@ impl FnB {
             let res = self.emit(op, new_rt, &[model.O_VALUE, model.O_CONST, model.O_CONST], &[self.one_val(orig.opnd_id.as_slice()[ol]), c_var, c_fld]);
             self.bind_one(orig_rv, res);
             return;
+        }
+        if op == tk.IR_T_ADDR_DOT_ELEM && on == 2 {
+            let pt = self.orig_opnd_ty(orig, ol);
+            if pt != NONE {
+                let inner = vtypes.pointee(orig, pt);
+                if inner != NONE && is_wide_bool(orig, inner, tm.base_vmax) {
+                    let (_, _, _, _, bytes) = vec_info(orig, inner);
+                    let stride = bytes as u64;
+                    let mutable = orig.types.tag_of(pt) == types.TK_PTR && orig.types.a_of(pt) != 0;
+                    let u8_t = mk_int_w(&mut lm.types, false, 8);
+                    let pu8 = lm.types.mk_ptr(mutable, u8_t);
+                    let usize_t = lm.types.usize_t();
+                    let pv = self.one_val(orig.opnd_id.as_slice()[ol]);
+                    let bp = self.emit(tk.IR_T_KW_CAST, pu8, &[model.O_VALUE], &[pv]);
+                    let (ok_c, _, idx_lo) = self.int_const_val(orig, ol + 1);
+                    let mut ep = NONE;
+                    if ok_c {
+                        let co = self.const_int(lm, 0, idx_lo *% stride);
+                        ep = self.emit(tk.IR_T_ADDR_DOT_ELEM, pu8, &[model.O_VALUE, model.O_CONST], &[bp, co]);
+                    } else {
+                        let idx_v = self.emit_idx_val(lm, orig, ol + 1);
+                        let cs = self.const_int(lm, 0, stride);
+                        let off = self.emit(tk.IR_T_MUL_DOT_WRAP, usize_t, &[model.O_VALUE, model.O_CONST], &[idx_v, cs]);
+                        ep = self.emit(tk.IR_T_ADDR_DOT_ELEM, pu8, &[model.O_VALUE, model.O_VALUE], &[bp, off]);
+                    }
+                    let new_rt = tm.rep.as_slice()[orig_rt as usize];
+                    let res = self.emit(tk.IR_T_KW_CAST, new_rt, &[model.O_VALUE], &[ep]);
+                    self.bind_one(orig_rv, res);
+                    return;
+                }
+            }
         }
         if op == tk.IR_T_KW_LOAD && on == 1 {
             let new_rt = tm.rep.as_slice()[orig_rt as usize];
