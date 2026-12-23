@@ -97,16 +97,22 @@ fn is_paren_wrap(ix: &inst.In, c: usize) -> bool {
     return ix.tk(a) == terminals.T_L_PAREN && ix.tree.kids.row(c).len() == 1 && z >= 2 && ix.mate(a) == z - 1 && ix.tk(z - 2) != terminals.T_COMMA;
 }
 
+fn same_value(ix: &inst.In, base: usize, c: usize) -> usize {
+    let ck = ix.tree.kind.as_slice()[c];
+    let cks = ix.tree.kids.row(c);
+    if (ck != node_kinds.KIND_UNARY && ck != node_kinds.KIND_POSTFIX) || cks.len() != 1 { return NONE as usize; }
+    let kid = base + cks[0] as usize;
+    let whole = ix.tree.tok.as_slice()[kid] == ix.tree.tok.as_slice()[c] && ix.tree.tok_end.as_slice()[kid] == ix.tree.tok_end.as_slice()[c];
+    return if whole then kid else NONE as usize;
+}
+
 fn unwrap_core(ix: &inst.In, base: usize, e0: usize) -> usize {
     let mut cur = e0;
     loop {
         let mut c = cur;
         loop {
-            let ck = ix.tree.kind.as_slice()[c];
-            let cks = ix.tree.kids.row(c);
-            if (ck != node_kinds.KIND_UNARY && ck != node_kinds.KIND_POSTFIX) || cks.len() != 1 { break; }
-            let kid = base + cks[0] as usize;
-            if ix.tree.tok.as_slice()[kid] != ix.tree.tok.as_slice()[c] { break; }
+            let kid = same_value(ix, base, c);
+            if kid == NONE as usize { break; }
             c = kid;
         }
         if !is_paren_wrap(ix, c) { return c; }
@@ -141,11 +147,8 @@ fn classify_expr(s: &mut cg_meta_st.State, ix: &inst.In, tab: &mut types.Table, 
                     if fr != NONE { return cg_meta_st.classify_field(ix, &mut s.flow, ix.fx.decl.as_slice()[fr as usize], ix.fx.idx.as_slice()[fr as usize]); }
                 }
             }
-            let ck = ix.tree.kind.as_slice()[c];
-            let cks = ix.tree.kids.row(c);
-            if (ck != node_kinds.KIND_UNARY && ck != node_kinds.KIND_POSTFIX) || cks.len() != 1 { break; }
-            let kid = bd.base + cks[0] as usize;
-            if ix.tree.tok.as_slice()[kid] != ix.tree.tok.as_slice()[c] { break; }
+            let kid = same_value(ix, bd.base, c);
+            if kid == NONE as usize { break; }
             c = kid;
         }
         let a = ix.tree.tok.as_slice()[c];
@@ -178,17 +181,13 @@ fn mark_read_pos(ix: &inst.In, base: usize, lo: usize, pos: &mut [u8], m0: usize
     let mut c = m0;
     loop {
         if c >= lo && c - lo < pos.len() { pos[c - lo] = pos[c - lo] | bit; }
-        let ck = ix.tree.kind.as_slice()[c];
-        let cks = ix.tree.kids.row(c);
-        if (ck == node_kinds.KIND_UNARY || ck == node_kinds.KIND_POSTFIX) && cks.len() == 1 {
-            let kid = base + cks[0] as usize;
-            if ix.tree.tok.as_slice()[kid] == ix.tree.tok.as_slice()[c] {
-                c = kid;
-                continue;
-            }
+        let kid = same_value(ix, base, c);
+        if kid != NONE as usize {
+            c = kid;
+            continue;
         }
         if !is_paren_wrap(ix, c) { break; }
-        c = base + cks[0] as usize;
+        c = base + ix.tree.kids.row(c)[0] as usize;
     }
 }
 
