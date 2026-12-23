@@ -4,13 +4,3 @@ src/main.stv:34:8: warning[E1411]: `rec fn main.f4` is on no call cycle
   src/main.stv:34:8: no instance of this fn recurses
   fix: remove `rec`: the fn is not recursive
   edit src/main.stv:34:1 (4 bytes): ""
-=== conformance/run/release_mask_across_call_v4.stv
-release_mask_across_call_v4.stv:14:8: warning[E1411]: `rec fn main.mk` is on no call cycle
-  release_mask_across_call_v4.stv:14:8: no instance of this fn recurses
-  fix: keep `rec` until the errors are fixed: a body with an error has no calls in the call graph
-release_mask_across_call_v4.stv:16:13: error[E0702]: `i32x8` is 256 bits wide, the target's vector registers have 128
-  release_mask_across_call_v4.stv:16:13: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-release_mask_across_call_v4.stv:17:13: error[E0702]: `i32x8` is 256 bits wide, the target's vector registers have 128
-  release_mask_across_call_v4.stv:17:13: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)

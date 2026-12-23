@@ -1,34 +1,19 @@
 # diags dispatch
 === conformance/dispatch/neg_test_fn_needs_avx2
-src/main.stv:8:20: error[E0709]: a `test fn` cannot declare `needs`
-  src/main.stv:8:20: `needs` here: the harness runs this test on any CPU
+src/main.stv:5:20: error[E0709]: a `test fn` cannot declare `needs`
+  src/main.stv:5:20: `needs` here: the harness runs this test on any CPU
   fix: remove `needs(...)`: move the body to a fn with `needs(...)` and call it through a `dispatch` fn whose `_` arm returns without it (the test then passes on a CPU without the features)
-src/main.stv:10:13: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
-  src/main.stv:10:13: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-src/main.stv:10:33: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
-  src/main.stv:10:33: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-src/main.stv:12:30: error[E0704]: `main.wide` needs `avx2`, which the caller does not have
-  src/main.stv:12:30: call needs `avx2`
-  src/main.stv:7:4: `main.wide` declares `needs(avx2)` here
+src/main.stv:8:30: error[E0704]: `main.wide` needs `avx2`, which the caller does not have
+  src/main.stv:8:30: call needs `avx2`
+  src/main.stv:4:4: `main.wide` declares `needs(avx2)` here
   fix: add `needs(avx2)` to the caller, or call `main.wide` through a `dispatch` function
-src/main.stv:15:28: error[E0709]: a `test fn` cannot declare `needs`
-  src/main.stv:15:28: `needs` here: the harness runs this test on any CPU
+src/main.stv:11:28: error[E0709]: a `test fn` cannot declare `needs`
+  src/main.stv:11:28: `needs` here: the harness runs this test on any CPU
   fix: remove `needs(...)`: move the body to a fn with `needs(...)` and call it through a `dispatch` fn whose `_` arm returns without it (the test then passes on a CPU without the features)
-src/main.stv:16:13: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
-  src/main.stv:16:13: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
 === conformance/dispatch/neg_test_fn_needs_v4
-src/main.stv:7:14: error[E0709]: a `test fn` cannot declare `needs`
-  src/main.stv:7:14: `needs` here: the harness runs this test on any CPU
+src/main.stv:4:14: error[E0709]: a `test fn` cannot declare `needs`
+  src/main.stv:4:14: `needs` here: the harness runs this test on any CPU
   fix: remove `needs(...)`: move the body to a fn with `needs(...)` and call it through a `dispatch` fn whose `_` arm returns without it (the test then passes on a CPU without the features)
-src/main.stv:8:13: error[E0702]: `f32x16` is 512 bits wide, the target's vector registers have 128
-  src/main.stv:8:13: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-src/main.stv:8:33: error[E0702]: `f32x16` is 512 bits wide, the target's vector registers have 128
-  src/main.stv:8:33: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
 === conformance/dispatch/call_baseline_v3.stv
 call_baseline_v3.stv:24:13: error[E0704]: `main.twice` needs `avx2`, which the caller does not have
   call_baseline_v3.stv:24:13: call needs `avx2`
@@ -61,19 +46,25 @@ fntype_run_v3.stv:24:19: error[E0707]: `fn(u32) -> u32 needs(avx2)` cannot be us
   fntype_run_v3.stv:24:19: coerced here
   fix: add the features to the target type (`fn(u32) -> u32` with `needs(...)`), make the coercion inside a function with those `needs`, or use a function that needs no extra features
 === conformance/dispatch/neg_alias_under_needs.stv
-neg_alias_under_needs.stv:7:11: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
+neg_alias_under_needs.stv:7:11: error[E0702]: `f32x32` is 1024 bits wide, the target allows at most 512
   neg_alias_under_needs.stv:7:11: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-neg_alias_under_needs.stv:11:14: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
+  fix: use a vector of at most 512 bits
+neg_alias_under_needs.stv:9:9: error[E0702]: `f32x32` is 1024 bits wide, the target allows at most 512
+  neg_alias_under_needs.stv:9:9: too wide for this target
+  fix: use a vector of at most 512 bits
+neg_alias_under_needs.stv:11:14: error[E0702]: `f32x32` is 1024 bits wide, the target allows at most 512
   neg_alias_under_needs.stv:11:14: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+  fix: use a vector of at most 512 bits
 === conformance/dispatch/neg_alias_under_needs_renamed.stv
-neg_alias_under_needs_renamed.stv:5:12: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
+neg_alias_under_needs_renamed.stv:5:12: error[E0702]: `f32x32` is 1024 bits wide, the target allows at most 512
   neg_alias_under_needs_renamed.stv:5:12: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-neg_alias_under_needs_renamed.stv:9:14: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
+  fix: use a vector of at most 512 bits
+neg_alias_under_needs_renamed.stv:7:9: error[E0702]: `f32x32` is 1024 bits wide, the target allows at most 512
+  neg_alias_under_needs_renamed.stv:7:9: too wide for this target
+  fix: use a vector of at most 512 bits
+neg_alias_under_needs_renamed.stv:9:14: error[E0702]: `f32x32` is 1024 bits wide, the target allows at most 512
   neg_alias_under_needs_renamed.stv:9:14: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+  fix: use a vector of at most 512 bits
 === conformance/dispatch/neg_body_values.stv
 neg_body_values.stv:19:14: error[E0704]: a call through a value of type `fn(&[f32]) -> f32x16 needs(bmi2, avx512bw, avx512vl, avx512dq, avx512cd)` needs `bmi2, avx512bw, avx512vl, avx512dq, avx512cd`, which the caller does not have
   neg_body_values.stv:19:14: call needs `bmi2, avx512bw, avx512vl, avx512dq, avx512cd`
@@ -88,61 +79,55 @@ neg_body_values.stv:40:14: error[E0704]: `main.mk16` needs `v4`, which the calle
   neg_body_values.stv:40:14: call needs `v4`
   neg_body_values.stv:35:4: `main.mk16` declares `needs(v4)` here
   fix: add `needs(v4)` to the caller, or call `main.mk16` through a `dispatch` function
-neg_body_values.stv:47:15: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
+neg_body_values.stv:47:15: error[E0702]: `f32x32` is 1024 bits wide, the target allows at most 512
   neg_body_values.stv:47:15: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-neg_body_values.stv:62:24: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
+  fix: use a vector of at most 512 bits
+neg_body_values.stv:62:24: error[E0702]: `f32x32` is 1024 bits wide, the target allows at most 512
   neg_body_values.stv:62:24: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-neg_body_values.stv:73:12: error[E0704]: `main.rd` at type argument `i32x8` needs `avx2`, which the caller does not have
-  neg_body_values.stv:73:12: this use needs `avx2`
-  neg_body_values.stv:67:4: declared here: at `i32x8` it holds a vector by value, so it inherits `avx2`
-  fix: add `needs(avx2)` to the caller, or reach `main.rd` through a `dispatch` function
+  fix: use a vector of at most 512 bits
+neg_body_values.stv:73:12: error[E0702]: `main.rd` at type argument `i32x32` holds `i32x32` by value (1024 bits), the target allows at most 512
+  neg_body_values.stv:73:12: this use reaches it
+  neg_body_values.stv:67:4: declared here: at `i32x32` it holds `i32x32` by value
+  fix: reach `main.rd` with a type argument of at most 512-bit vectors
 === conformance/dispatch/neg_body_values_a64.stv
-neg_body_values_a64.stv:44:31: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
+neg_body_values_a64.stv:44:31: error[E0702]: `f32x32` is 1024 bits wide, the target allows at most 512
   neg_body_values_a64.stv:44:31: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+  fix: use a vector of at most 512 bits
 === conformance/dispatch/neg_body_values_v3.stv
-neg_body_values_v3.stv:19:15: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
-  neg_body_values_v3.stv:19:15: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-neg_body_values_v3.stv:34:15: error[E0702]: `f32x16` is 512 bits wide, the target's vector registers have 128
-  neg_body_values_v3.stv:34:15: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-neg_body_values_v3.stv:48:26: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
-  neg_body_values_v3.stv:48:26: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-neg_body_values_v3.stv:54:9: error[E0702]: `f32x16` is 512 bits wide, the target's vector registers have 128
-  neg_body_values_v3.stv:54:9: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+neg_body_values_v3.stv:49:15: error[E0702]: `f32x32` is 1024 bits wide, the target allows at most 512
+  neg_body_values_v3.stv:49:15: too wide for this target
+  fix: use a vector of at most 512 bits
+neg_body_values_v3.stv:75:9: error[E0702]: `f32x32` is 1024 bits wide, the target allows at most 512
+  neg_body_values_v3.stv:75:9: too wide for this target
+  fix: use a vector of at most 512 bits
 === conformance/dispatch/neg_body_width.stv
-neg_body_width.stv:13:9: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
+neg_body_width.stv:13:9: error[E0702]: `f32x32` is 1024 bits wide, the target allows at most 512
   neg_body_width.stv:13:9: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-neg_body_width.stv:18:9: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
+  fix: use a vector of at most 512 bits
+neg_body_width.stv:18:9: error[E0702]: `f32x32` is 1024 bits wide, the target allows at most 512
   neg_body_width.stv:18:9: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-neg_body_width.stv:23:18: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
-  neg_body_width.stv:23:18: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-neg_body_width.stv:27:19: error[E0702]: `f32x16` is 512 bits wide, the target's vector registers have 256
+  fix: use a vector of at most 512 bits
+neg_body_width.stv:23:19: error[E0702]: `f32x32` is 1024 bits wide, the target allows at most 512
+  neg_body_width.stv:23:19: too wide for this target
+  fix: use a vector of at most 512 bits
+neg_body_width.stv:27:19: error[E0702]: `f32x32` is 1024 bits wide, the target allows at most 512
   neg_body_width.stv:27:19: too wide for this target
-  fix: use a vector of at most 256 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-neg_body_width.stv:32:9: error[E0702]: `mask64x4` is 256 bits wide, the target's vector registers have 128
+  fix: use a vector of at most 512 bits
+neg_body_width.stv:32:9: error[E0702]: `mask64x16` is 1024 bits wide, the target allows at most 512
   neg_body_width.stv:32:9: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-neg_body_width.stv:37:53: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
-  neg_body_width.stv:37:53: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-neg_body_width.stv:41:9: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
+  fix: use a vector of at most 512 bits
+neg_body_width.stv:37:54: error[E0702]: `f32x32` is 1024 bits wide, the target allows at most 512
+  neg_body_width.stv:37:54: too wide for this target
+  fix: use a vector of at most 512 bits
+neg_body_width.stv:41:9: error[E0702]: `f32x32` is 1024 bits wide, the target allows at most 512
   neg_body_width.stv:41:9: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-neg_body_width.stv:46:9: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
+  fix: use a vector of at most 512 bits
+neg_body_width.stv:46:9: error[E0702]: `f32x32` is 1024 bits wide, the target allows at most 512
   neg_body_width.stv:46:9: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-neg_body_width.stv:56:22: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
-  neg_body_width.stv:56:22: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+  fix: use a vector of at most 512 bits
+neg_body_width.stv:56:23: error[E0702]: `f32x32` is 1024 bits wide, the target allows at most 512
+  neg_body_width.stv:56:23: too wide for this target
+  fix: use a vector of at most 512 bits
 === conformance/dispatch/neg_call_default.stv
 neg_call_default.stv:14:13: error[E0704]: `main.twice` needs `avx2`, which the caller does not have
   neg_call_default.stv:14:13: call needs `avx2`
@@ -416,26 +401,26 @@ neg_for_next_needs.stv:37:21: error[E0704]: `main.It.next` needs `avx2`, which t
   neg_for_next_needs.stv:9:8: `main.It.next` declares `needs(avx2)` here
   fix: add `needs(avx2)` to the caller, or call `main.It.next` through a `dispatch` function
 === conformance/dispatch/neg_generic_needs.stv
-neg_generic_needs.stv:45:13: error[E0704]: `main.holds` at type argument `f32x8` needs `avx2`, which the caller does not have
-  neg_generic_needs.stv:45:13: this use needs `avx2`
-  neg_generic_needs.stv:38:4: declared here: at `f32x8` it holds a vector by value, so it inherits `avx2`
-  fix: add `needs(avx2)` to the caller, or reach `main.holds` through a `dispatch` function
-neg_generic_needs.stv:46:26: error[E0704]: `main.twice` at type argument `f32x8` needs `avx2`, which the caller does not have
-  neg_generic_needs.stv:46:26: this use needs `avx2`
-  neg_generic_needs.stv:15:4: declared here: at `f32x8` it holds a vector by value, so it inherits `avx2`
-  fix: add `needs(avx2)` to the caller, or reach `main.twice` through a `dispatch` function
-neg_generic_needs.stv:47:29: error[E0704]: `main.swap_via` at type argument `f32x8` needs `avx2`, which the caller does not have
-  neg_generic_needs.stv:47:29: this use needs `avx2`
-  neg_generic_needs.stv:19:4: declared here: at `f32x8` it holds a vector by value, so it inherits `avx2`
-  fix: add `needs(avx2)` to the caller, or reach `main.swap_via` through a `dispatch` function
-neg_generic_needs.stv:48:30: error[E0704]: `std.vec.Vec.new` at type argument `f32x8` needs `avx2`, which the caller does not have
-  neg_generic_needs.stv:48:30: this use needs `avx2`
-  <ROOT>/std/vec.stv:LL:CC: declared here: at `f32x8` it drops a vector by value, so it inherits `avx2`
-  fix: add `needs(avx2)` to the caller, or reach `std.vec.Vec.new` through a `dispatch` function
-neg_generic_needs.stv:55:24: error[E0704]: `main.id` at type argument `f32x16` needs `avx512bw, avx512vl, avx512dq, avx512cd`, which the caller does not have
-  neg_generic_needs.stv:55:24: this use needs `avx512bw, avx512vl, avx512dq, avx512cd`
-  neg_generic_needs.stv:11:4: declared here: at `f32x16` it holds a vector by value, so it inherits `avx512bw, avx512vl, avx512dq, avx512cd`
-  fix: add `needs(avx512bw, avx512vl, avx512dq, avx512cd)` to the caller, or reach `main.id` through a `dispatch` function
+neg_generic_needs.stv:45:13: error[E0702]: `main.holds` at type argument `f32x32` holds `f32x32` by value (1024 bits), the target allows at most 512
+  neg_generic_needs.stv:45:13: this use reaches it
+  neg_generic_needs.stv:38:4: declared here: at `f32x32` it holds `f32x32` by value
+  fix: reach `main.holds` with a type argument of at most 512-bit vectors
+neg_generic_needs.stv:46:27: error[E0702]: `main.twice` at type argument `f32x32` holds `f32x32` by value (1024 bits), the target allows at most 512
+  neg_generic_needs.stv:46:27: this use reaches it
+  neg_generic_needs.stv:15:4: declared here: at `f32x32` it holds `f32x32` by value
+  fix: reach `main.twice` with a type argument of at most 512-bit vectors
+neg_generic_needs.stv:47:30: error[E0702]: `main.swap_via` at type argument `f32x32` holds `f32x32` by value (1024 bits), the target allows at most 512
+  neg_generic_needs.stv:47:30: this use reaches it
+  neg_generic_needs.stv:19:4: declared here: at `f32x32` it holds `f32x32` by value
+  fix: reach `main.swap_via` with a type argument of at most 512-bit vectors
+neg_generic_needs.stv:48:31: error[E0702]: `std.vec.Vec.new` at type argument `f32x32` holds `f32x32` by value (1024 bits), the target allows at most 512
+  neg_generic_needs.stv:48:31: this use reaches it
+  <ROOT>/std/vec.stv:LL:CC: declared here: at `f32x32` it holds `f32x32` by value
+  fix: reach `std.vec.Vec.new` with a type argument of at most 512-bit vectors
+neg_generic_needs.stv:56:24: error[E0702]: `main.id` at type argument `f32x32` holds `f32x32` by value (1024 bits), the target allows at most 512
+  neg_generic_needs.stv:56:24: this use reaches it
+  neg_generic_needs.stv:11:4: declared here: at `f32x32` it holds `f32x32` by value
+  fix: reach `main.id` with a type argument of at most 512-bit vectors
 === conformance/dispatch/neg_needs_forbidden.stv
 neg_needs_forbidden.stv:6:26: error[E0709]: a trait method cannot declare `needs`
   neg_needs_forbidden.stv:6:26: `needs` here
@@ -447,27 +432,27 @@ neg_needs_forbidden.stv:26:18: error[E0709]: `main` cannot declare `needs`
   neg_needs_forbidden.stv:26:18: `needs` here
   fix: remove `needs(...)` here, and call the feature-specific code through a `dispatch` function
 === conformance/dispatch/neg_sig_wide_one_report.stv
-neg_sig_wide_one_report.stv:9:30: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
+neg_sig_wide_one_report.stv:9:30: error[E0702]: `f32x32` is 1024 bits wide, the target allows at most 512
   neg_sig_wide_one_report.stv:9:30: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-neg_sig_wide_one_report.stv:13:32: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
+  fix: use a vector of at most 512 bits
+neg_sig_wide_one_report.stv:13:32: error[E0702]: `f32x32` is 1024 bits wide, the target allows at most 512
   neg_sig_wide_one_report.stv:13:32: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-neg_sig_wide_one_report.stv:19:32: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
+  fix: use a vector of at most 512 bits
+neg_sig_wide_one_report.stv:19:32: error[E0702]: `f32x32` is 1024 bits wide, the target allows at most 512
   neg_sig_wide_one_report.stv:19:32: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-neg_sig_wide_one_report.stv:20:23: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
+  fix: use a vector of at most 512 bits
+neg_sig_wide_one_report.stv:20:23: error[E0702]: `f32x32` is 1024 bits wide, the target allows at most 512
   neg_sig_wide_one_report.stv:20:23: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-neg_sig_wide_one_report.stv:24:44: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
+  fix: use a vector of at most 512 bits
+neg_sig_wide_one_report.stv:24:44: error[E0702]: `f32x32` is 1024 bits wide, the target allows at most 512
   neg_sig_wide_one_report.stv:24:44: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-neg_sig_wide_one_report.stv:25:35: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
+  fix: use a vector of at most 512 bits
+neg_sig_wide_one_report.stv:25:35: error[E0702]: `f32x32` is 1024 bits wide, the target allows at most 512
   neg_sig_wide_one_report.stv:25:35: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-neg_sig_wide_one_report.stv:30:35: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
+  fix: use a vector of at most 512 bits
+neg_sig_wide_one_report.stv:30:35: error[E0702]: `f32x32` is 1024 bits wide, the target allows at most 512
   neg_sig_wide_one_report.stv:30:35: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+  fix: use a vector of at most 512 bits
 === conformance/dispatch/neg_test_fn_needs.stv
 neg_test_fn_needs.stv:6:17: error[E0709]: a `test fn` cannot declare `needs`
   neg_test_fn_needs.stv:6:17: `needs` here: the harness runs this test on any CPU
@@ -575,16 +560,7 @@ pos_vector_sig_v3.stv:10:39: error[E0703]: `f32x8` in this signature needs `avx2
 pos_vector_sig_v3.stv:10:49: error[E0703]: `f32x8` in this signature needs `avx2`, which the function's `needs` does not list
   pos_vector_sig_v3.stv:10:49: `f32x8` needs `avx2`
   fix: add `needs(avx2)` to the signature, or use a vector of at most 128 bits
-pos_vector_sig_v3.stv:14:18: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
-  pos_vector_sig_v3.stv:14:18: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
 === conformance/dispatch/pos_vector_sig_v4.stv
-pos_vector_sig_v4.stv:5:9: error[E0702]: `f32x16` is 512 bits wide, the target's vector registers have 128
-  pos_vector_sig_v4.stv:5:9: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-pos_vector_sig_v4.stv:5:20: error[E0702]: `f32x16` is 512 bits wide, the target's vector registers have 128
-  pos_vector_sig_v4.stv:5:20: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
 pos_vector_sig_v4.stv:9:9: error[E0703]: `u8x64` in this signature needs `avx512bw, avx512vl, avx512dq, avx512cd`, which the function's `needs` does not list
   pos_vector_sig_v4.stv:9:9: `u8x64` needs `avx512bw, avx512vl, avx512dq, avx512cd`
   fix: add `needs(avx512bw, avx512vl, avx512dq, avx512cd)` to the signature, or use a vector of at most 128 bits

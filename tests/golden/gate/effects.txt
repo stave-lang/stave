@@ -30,46 +30,9 @@ src/main.stv: main.read_raw: unsafe
 src/main.stv: main.say: alloc trap rec lock unsafe io block
 src/main.stv: main.main: trap unsafe
 === conformance/dispatch/neg_test_fn_needs_avx2 exit 1
--- codes: E0702 E0704 E0709
+-- codes: E0704 E0709
 === conformance/dispatch/neg_test_fn_needs_v4 exit 1
--- codes: E0702 E0709
-=== conformance/driver/lib_linux_io exit 0
-src/lib.stv: lib.nl_say: trap io block
-=== conformance/driver/neg_lib_exports exit 0
-src/lib.stv: lib.nl_stop: none
-src/lib.stv: lib.stave_panic_count: none
-src/lib.stv: lib._fini: none
-src/lib.stv: lib.nl_fine: none
-=== conformance/driver/neg_lib_gpu exit 0
-src/lib.stv: lib.close: alloc trap lock
-src/lib.stv: lib.nl_has_gpu: alloc trap lock
-=== conformance/driver/neg_lib_hooks_io exit 0
-src/lib.stv: lib.say: trap io block
-src/lib.stv: lib.nl_say: trap io block
-src/lib.stv: lib.nl_sum: alloc trap
-=== conformance/driver/neg_lib_manifest exit 1
--- codes: E1002
-=== conformance/driver/neg_lib_no_export exit 0
-src/lib.stv: lib.helper: none
-=== conformance/driver/neg_lib_process exit 0
-src/lib.stv: lib.nl_run: alloc trap io block
-=== conformance/driver/neg_lib_stderr exit 1
--- codes: E1002
-=== conformance/driver/neg_lib_threads exit 0
-src/lib.stv: lib.double_all: alloc trap io block
-src/lib.stv: lib.double_all.0: none
-src/lib.stv: lib.once: alloc trap io block
-src/lib.stv: lib.once.0: none
-src/lib.stv: lib.Wake.drop: alloc trap io block
-src/lib.stv: lib.Wake.drop.0: none
-src/lib.stv: lib.nl_drop: alloc trap io block
-src/lib.stv: lib.twice: alloc trap io block
-src/lib.stv: lib.nl_value: alloc trap io block
-src/lib.stv: lib.nl_double: alloc trap io block
-src/lib.stv: lib.nl_once: alloc trap io block
-src/lib.stv: lib.not_exported: alloc trap io block
-src/lib.stv: lib.not_exported.0: none
-src/lib.stv: lib.not_exported.1: none
+-- codes: E0709
 === conformance/dumps/ast_all_forms/input exit 1
 -- codes: E0101 E0609 E0809 E0907 E1108
 === conformance/dumps/dropped_item/input exit 1
@@ -1767,9 +1730,10 @@ neg_body_width_a64.stv: main.main: none
 === conformance/dispatch/neg_for_next_needs.stv exit 1
 -- codes: E0704
 === conformance/dispatch/neg_generic_needs.stv exit 1
--- codes: E0704
+-- codes: E0702
 === conformance/dispatch/neg_generic_needs_a64.stv exit 0
 neg_generic_needs_a64.stv: main.id<f32x4>: none
+neg_generic_needs_a64.stv: main.id<f32x8>: none
 neg_generic_needs_a64.stv: main.narrow: none
 neg_generic_needs_a64.stv: main.main: none
 === conformance/dispatch/neg_needs_forbidden.stv exit 1
@@ -1822,9 +1786,9 @@ pos_foreign_arch.stv: main.sum_v3: none
 pos_foreign_arch.stv: main.sum_base: none
 pos_foreign_arch.stv: main.main: none
 === conformance/dispatch/pos_vector_sig_v3.stv exit 1
--- codes: E0702 E0703
+-- codes: E0703
 === conformance/dispatch/pos_vector_sig_v4.stv exit 1
--- codes: E0702 E0703
+-- codes: E0703
 === conformance/dispatch/run_arm_calls_par_for.stv exit 0
 run_arm_calls_par_for.stv: main.each_plain: trap
 run_arm_calls_par_for.stv: main.each_back: trap
@@ -1845,6 +1809,12 @@ run_dispatch_arms_direct.stv: main.wide: trap
 run_dispatch_arms_direct.stv: main.kf: trap
 run_dispatch_arms_direct.stv: main.base: trap
 run_dispatch_arms_direct.stv: main.main: alloc trap io block
+=== conformance/dispatch/run_dispatch_vsplit.stv exit 0
+run_dispatch_vsplit.stv: main.add_v2: none
+run_dispatch_vsplit.stv: main.add_v3: none
+run_dispatch_vsplit.stv: main.sum_v2: trap
+run_dispatch_vsplit.stv: main.sum_v3: trap
+run_dispatch_vsplit.stv: main.main: alloc trap io block
 === conformance/dispatch/run_fn_value_needs.stv exit 0
 run_fn_value_needs.stv: main.apply: trap
 run_fn_value_needs.stv: main.twice: trap
@@ -3455,12 +3425,6 @@ bounds_removed.stv: main.dot: trap
 bounds_removed.stv: main.rises: trap
 bounds_removed.stv: main.pair_sum: trap
 bounds_removed.stv: main.main: trap
-=== conformance/run/bounds_shr_const.stv exit 0
-bounds_shr_const.stv: main.lut_u8: none
-bounds_shr_const.stv: main.lut_u16: none
-bounds_shr_const.stv: main.lut_u32: none
-bounds_shr_const.stv: main.lut_u64: none
-bounds_shr_const.stv: main.main: trap
 === conformance/run/bounds_slice_read.stv exit 0
 bounds_slice_read.stv: main.at: trap
 bounds_slice_read.stv: main.main: alloc trap io block
@@ -3481,19 +3445,6 @@ bounds_unit_elem_slice.stv: main.main: trap
 bounds_unit_elem_without_trap.stv: main.units: none
 bounds_unit_elem_without_trap.stv: main.grid: none
 bounds_unit_elem_without_trap.stv: main.main: alloc trap io block
-=== conformance/run/bounds_wasm_u32_bounded_trap.stv exit 0
-bounds_wasm_u32_bounded_trap.stv: main.get_u32: trap
-bounds_wasm_u32_bounded_trap.stv: main.main: trap
-=== conformance/run/bounds_wasm_u32_loop.stv exit 0
-bounds_wasm_u32_loop.stv: main.sum_pair: trap
-bounds_wasm_u32_loop.stv: main.sum_subsat: trap
-bounds_wasm_u32_loop.stv: main.main: trap
-=== conformance/run/bounds_wasm_u32_max_trap.stv exit 0
-bounds_wasm_u32_max_trap.stv: main.get_at: trap
-bounds_wasm_u32_max_trap.stv: main.main: trap
-=== conformance/run/bounds_wasm_u32_trap.stv exit 0
-bounds_wasm_u32_trap.stv: main.get_at: trap
-bounds_wasm_u32_trap.stv: main.main: trap
 === conformance/run/builtin_op_chain.stv exit 0
 builtin_op_chain.stv: main.i32.tag: trap
 builtin_op_chain.stv: main.add_then_tag<i32>: trap
@@ -6203,6 +6154,17 @@ ops_scalar_int_edges.stv: main.id_usize: none
 ops_scalar_int_edges.stv: main.id_bool: none
 ops_scalar_int_edges.stv: main.id_char: none
 ops_scalar_int_edges.stv: main.main: alloc trap io block
+=== conformance/run/ops_shr_wrap.stv exit 0
+ops_shr_wrap.stv: main.W.wrap_shr: none
+ops_shr_wrap.stv: main.shr_u8: none
+ops_shr_wrap.stv: main.shr_i8: none
+ops_shr_wrap.stv: main.shr_u16: none
+ops_shr_wrap.stv: main.shr_i16: none
+ops_shr_wrap.stv: main.shr_u32: none
+ops_shr_wrap.stv: main.shr_i32: none
+ops_shr_wrap.stv: main.shr_u64: none
+ops_shr_wrap.stv: main.shr_i64: none
+ops_shr_wrap.stv: main.main: alloc trap io block
 === conformance/run/ops_simd_float_edges.stv exit 0
 ops_simd_float_edges.stv: main.vec32: none
 ops_simd_float_edges.stv: main.vec64: none
@@ -6224,6 +6186,16 @@ ops_simd_mask_shape_edges.stv: main.show_i16: alloc trap io block
 ops_simd_mask_shape_edges.stv: main.aligned_mut_u32: unsafe
 ops_simd_mask_shape_edges.stv: main.aligned_ro_u32: unsafe
 ops_simd_mask_shape_edges.stv: main.main: alloc trap unsafe io block
+=== conformance/run/ops_simd_shr_wrap.stv exit 0
+ops_simd_shr_wrap.stv: main.v_u8: none
+ops_simd_shr_wrap.stv: main.v_i8: none
+ops_simd_shr_wrap.stv: main.v_u16: none
+ops_simd_shr_wrap.stv: main.v_i16: none
+ops_simd_shr_wrap.stv: main.v_u32: none
+ops_simd_shr_wrap.stv: main.v_i32: none
+ops_simd_shr_wrap.stv: main.v_u64: none
+ops_simd_shr_wrap.stv: main.v_i64: none
+ops_simd_shr_wrap.stv: main.main: alloc trap io block
 === conformance/run/ops_simd_trap_aligned_misaligned.stv exit 0
 ops_simd_trap_aligned_misaligned.stv: main.aligned_ro: unsafe
 ops_simd_trap_aligned_misaligned.stv: main.vload_al: trap
@@ -6452,8 +6424,10 @@ release_float_folds.stv: main.bb: none
 release_float_folds.stv: main.nan64: none
 release_float_folds.stv: main.line: alloc trap io block
 release_float_folds.stv: main.main: alloc trap io block
-=== conformance/run/release_mask_across_call_v4.stv exit 1
--- codes: E0702 E1411
+=== conformance/run/release_mask_across_call_v4.stv exit 0
+release_mask_across_call_v4.stv: main.h: trap rec
+release_mask_across_call_v4.stv: main.mk: trap rec
+release_mask_across_call_v4.stv: main.main: alloc trap rec io block
 === conformance/run/release_mul_pow2.stv exit 0
 release_mul_pow2.stv: main.o8: alloc trap
 release_mul_pow2.stv: main.oi8: alloc trap
@@ -7259,13 +7233,15 @@ combinators_wide.stv: main.main: alloc trap io block
 === conformance/simd/neg_gate_strict.stv exit 1
 -- codes: E0701
 === conformance/simd/neg_gate_strict_lookup16.stv exit 1
--- codes: E0702
+-- codes: E0701
+=== conformance/simd/neg_gate_strict_portable_pairs.stv exit 1
+-- codes: E0701
 === conformance/simd/neg_gate_unavailable_a64.stv exit 1
 -- codes: E0700
 === conformance/simd/neg_gate_unavailable_v2.stv exit 1
 -- codes: E0700
 === conformance/simd/neg_gate_unavailable_v3.stv exit 1
--- codes: E0700 E0702
+-- codes: E0700
 === conformance/simd/neg_gate_wide.stv exit 1
 -- codes: E0702
 === conformance/simd/neg_gate_wide_v3.stv exit 1
@@ -7292,6 +7268,8 @@ combinators_wide.stv: main.main: alloc trap io block
 -- codes: E0101
 === conformance/simd/neg_permute_index.stv exit 1
 -- codes: E0608
+=== conformance/simd/neg_portable_pair_ops.stv exit 1
+-- codes: E0201 E0208
 === conformance/simd/neg_reduce_add_int.stv exit 1
 -- codes: E0208
 === conformance/simd/neg_scalar_literal.stv exit 1
@@ -7302,6 +7280,10 @@ combinators_wide.stv: main.main: alloc trap io block
 -- codes: E0201
 === conformance/simd/neg_vector_types_differ.stv exit 1
 -- codes: E0603
+=== conformance/simd/neg_vsplit_over512.stv exit 1
+-- codes: E0702
+=== conformance/simd/neg_vsplit_strict.stv exit 1
+-- codes: E0701
 === conformance/simd/pos_gates.stv exit 0
 pos_gates.stv: main.strict_native: trap
 pos_gates.stv: main.emulated: trap
@@ -7333,6 +7315,9 @@ pos_ops.stv: main.ints: trap
 pos_ops.stv: main.mixed: trap
 pos_ops.stv: main.aligned: trap
 pos_ops.stv: main.main: none
+=== conformance/simd/pos_vsplit_a64.stv exit 0
+pos_vsplit_a64.stv: main.exercise: trap
+pos_vsplit_a64.stv: main.main: trap
 === conformance/simd/run_cast_same_float.stv exit 0
 run_cast_same_float.stv: main.show32: alloc trap io block
 run_cast_same_float.stv: main.show64: alloc trap io block
@@ -7366,22 +7351,23 @@ run_div_const.stv: main.u64s: alloc trap io block
 run_div_const.stv: main.main: alloc trap io block
 === conformance/simd/run_div_const_trap.stv exit 0
 run_div_const_trap.stv: main.main: alloc trap io block
-=== conformance/simd/run_extract_upper.stv exit 1
--- codes: E0702
+=== conformance/simd/run_extract_upper.stv exit 0
+run_extract_upper.stv: main.main: alloc trap io block
 === conformance/simd/run_float.stv exit 0
 run_float.stv: main.bits: none
 run_float.stv: main.main: alloc trap io block
 === conformance/simd/run_gather_index_vector.stv exit 1
--- codes: E0700 E0702
+-- codes: E0700
 === conformance/simd/run_gather_trap.stv exit 0
 run_gather_trap.stv: main.main: alloc trap io block
 === conformance/simd/run_gather_trap_empty.stv exit 0
 run_gather_trap_empty.stv: main.get: trap
 run_gather_trap_empty.stv: main.main: alloc trap io block
-=== conformance/simd/run_gather_trap_len.stv exit 1
--- codes: E0702
+=== conformance/simd/run_gather_trap_len.stv exit 0
+run_gather_trap_len.stv: main.get: trap
+run_gather_trap_len.stv: main.main: alloc trap io block
 === conformance/simd/run_gather_trap_pow2.stv exit 1
--- codes: E0700 E0702
+-- codes: E0700
 === conformance/simd/run_generic_element_loop.stv exit 0
 run_generic_element_loop.stv: main.count<u32>: trap
 run_generic_element_loop.stv: main.count<u32x4>: trap
@@ -7397,8 +7383,8 @@ run_generic_element_loop.stv: main.main: alloc trap io block
 === conformance/simd/run_int.stv exit 0
 run_int.stv: main.show: alloc trap io block
 run_int.stv: main.main: alloc trap io block
-=== conformance/simd/run_load_masked_page.stv exit 1
--- codes: E0702
+=== conformance/simd/run_load_masked_page.stv exit 0
+run_load_masked_page.stv: main.main: alloc trap io block
 === conformance/simd/run_load_masked_page_sse.stv exit 0
 run_load_masked_page_sse.stv: main.main: alloc trap io block
 === conformance/simd/run_load_trap.stv exit 0
@@ -7406,8 +7392,11 @@ run_load_trap.stv: main.main: alloc trap io block
 === conformance/simd/run_lookup16_extract.stv exit 0
 run_lookup16_extract.stv: main.show: alloc trap io block
 run_lookup16_extract.stv: main.main: alloc trap io block
-=== conformance/simd/run_lookup16_wide.stv exit 1
--- codes: E0702
+=== conformance/simd/run_lookup16_wide.stv exit 0
+run_lookup16_wide.stv: main.show: alloc trap io block
+run_lookup16_wide.stv: main.classify: trap
+run_lookup16_wide.stv: main.halves: none
+run_lookup16_wide.stv: main.main: alloc trap io block
 === conformance/simd/run_mask_bits.stv exit 0
 run_mask_bits.stv: main.show: alloc trap io block
 run_mask_bits.stv: main.lanes: unsafe
@@ -7445,10 +7434,25 @@ run_permute_imm.stv: main.w8both: none
 run_permute_imm.stv: main.w8cross: none
 run_permute_imm.stv: main.b16: none
 run_permute_imm.stv: main.main: alloc trap io block
-=== conformance/simd/run_permute_imm_v3.stv exit 1
--- codes: E0702
-=== conformance/simd/run_scatter_trap_const.stv exit 1
--- codes: E0702
+=== conformance/simd/run_permute_imm_v3.stv exit 0
+run_permute_imm_v3.stv: main.f8: none
+run_permute_imm_v3.stv: main.f8b: none
+run_permute_imm_v3.stv: main.f8x: none
+run_permute_imm_v3.stv: main.u8i: none
+run_permute_imm_v3.stv: main.u8s: none
+run_permute_imm_v3.stv: main.q4: none
+run_permute_imm_v3.stv: main.d4: none
+run_permute_imm_v3.stv: main.d4s: none
+run_permute_imm_v3.stv: main.w16: none
+run_permute_imm_v3.stv: main.f4s: none
+run_permute_imm_v3.stv: main.f4: none
+run_permute_imm_v3.stv: main.main: alloc trap io block
+=== conformance/simd/run_portable_pair_ops.stv exit 0
+run_portable_pair_ops.stv: main.main: trap io block
+=== conformance/simd/run_portable_pair_ops_wide.stv exit 0
+run_portable_pair_ops_wide.stv: main.main: trap io block
+=== conformance/simd/run_scatter_trap_const.stv exit 0
+run_scatter_trap_const.stv: main.main: alloc trap io block
 === conformance/simd/run_split_fold16.stv exit 0
 run_split_fold16.stv: main.halves16: none
 run_split_fold16.stv: main.hi_minus_lo: none
@@ -7456,14 +7460,20 @@ run_split_fold16.stv: main.swap16: none
 run_split_fold16.stv: main.show8: alloc trap io block
 run_split_fold16.stv: main.show16: alloc trap io block
 run_split_fold16.stv: main.main: alloc trap io block
-=== conformance/simd/run_split_held.stv exit 1
--- codes: E0702
+=== conformance/simd/run_split_held.stv exit 0
+run_split_held.stv: main.show8: alloc trap io block
+run_split_held.stv: main.show16: alloc trap io block
+run_split_held.stv: main.main: alloc trap io block
 === conformance/simd/run_store_masked_trap.stv exit 0
 run_store_masked_trap.stv: main.show: alloc trap io block
 run_store_masked_trap.stv: main.main: alloc trap io block
 === conformance/simd/run_tail_exact_trap.stv exit 0
 run_tail_exact_trap.stv: main.total: trap
 run_tail_exact_trap.stv: main.main: alloc trap io block
+=== conformance/simd/run_vsplit_v2.stv exit 0
+run_vsplit_v2.stv: main.main: alloc trap io block
+=== conformance/simd/run_vsplit_v3.stv exit 0
+run_vsplit_v3.stv: main.main: alloc trap io block
 === conformance/simd/run_wasm_extmul_popcnt_rot_checked.stv exit 0
 run_wasm_extmul_popcnt_rot_checked.stv: main.check_widen_mul: trap
 run_wasm_extmul_popcnt_rot_checked.stv: main.check_popcnt: trap
@@ -7495,6 +7505,8 @@ run_wasm_mulhi_divconst_sat.stv: main.check_div_u32: trap
 run_wasm_mulhi_divconst_sat.stv: main.check_div_i64: trap
 run_wasm_mulhi_divconst_sat.stv: main.check_div_u64: trap
 run_wasm_mulhi_divconst_sat.stv: main.main: trap
+=== conformance/simd/run_wasm_portable_pair_ops.stv exit 0
+run_wasm_portable_pair_ops.stv: main.main: trap
 === conformance/simd/run_wasm_reduce.stv exit 0
 run_wasm_reduce.stv: main.f32_bits: none
 run_wasm_reduce.stv: main.f64_bits: none
@@ -8008,8 +8020,6 @@ parse_item_prefixes.stv: main.raw_pub: unsafe
 === conformance/syntax/parse_neg_orpat_position.stv exit 1
 -- codes: E0004
 === conformance/syntax/parse_neg_rec_without.stv exit 1
--- codes: E0004
-=== conformance/syntax/parse_neg_reserved_word.stv exit 1
 -- codes: E0004
 === conformance/syntax/parse_neg_ret_fn_clause.stv exit 1
 -- codes: E0030 E0101
@@ -8772,6 +8782,8 @@ self_in_impl_bounds.stv: main.main: alloc trap io block
 -- codes: E0802
 === conformance/types/shifts.stv exit 1
 -- codes: E0201 E0205
+=== conformance/types/shifts_wrap_shr.stv exit 1
+-- codes: E0201 E0206 E0602
 === conformance/types/size_of_instance_layout.stv exit 1
 -- codes: E0911
 === conformance/types/size_of_nested_and_max_zst.stv exit 0
