@@ -1,12 +1,5 @@
 // std.sync: Mutex, Once, ranks.
 //
-// `Mutex<T, R>` guards a T with a futex lock (runtime.atomic: three-state futex mutex, waiters
-// sleep in FUTEX_WAIT). `lock()` returns a `MutexGuard` view; its destructor unlocks, so the
-// lock is held exactly while the guard lives (a guard cannot be forgotten: E0412).
-// `with_lock(f)` runs `f(&mut value)` under the lock and returns its result. Mutex<T, R> is Send
-// and Sync when T is Send. A MutexGuard<T, R> is never Send (it stays on the locking thread) and
-// is Sync only when T is Sync (a shared guard hands out `&T` to every thread holding it).
-//
 // `R` (a `u32`) is the lock's rank. The compiler checks that a thread acquires upward only:
 // while a guard of rank r lives, every lock taken (directly, through any call, and by the threads
 // a `scope` end, `thread.join` or `par_*` waits for) has a rank above r (E1405, E1406). Two

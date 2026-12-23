@@ -1,15 +1,3 @@
-// The conformance runner of `stage1 test` (contracts/conformance-annotations.md "Test kinds and
-// pass rules"), with stage0's verdicts and report lines. A test builds once per `TARGET` (else
-// for `--target` or the host baseline), debug unless `ARGS --release`: `stage1 build`, `stage1
-// check` under `CHECK-ONLY`, lexing and parsing alone under `PARSE-ONLY` (exit 1 iff an error).
-// A negative test passes iff the build exits 1 with exactly the annotated (severity, code, file,
-// line) multiset; a positive one iff it exits 0 with exactly the annotated warnings, and, as a
-// run test, its binary then runs from memory in the test's base directory (stdin `/dev/null`,
-// output captured, killed at the time limit) and meets every `STDOUT`, `STDERR-CONTAINS`, and
-// `EXIT` expectation. A target this CPU cannot run is `not run` (E1001); a `gpu-sm86` binary runs
-// only from a `gpu/run/` or `gpu/run-nodev/` directory, on an x86-64 CPU. `RESOURCE-LIMIT` and
-// `INTERP-REPORT` have no effect here, as in `stave test`.
-//
 // A test is `ok` only when stage1 checked everything stage0's verdict rests on, and `not run`
 // only for a gap of stage1 itself. A build stage1 refuses (its last line `fmt_cmd.push_refusal`'s;
 // the runner's `check` refuses where `build` does, naming the earliest stage of its reasons)
