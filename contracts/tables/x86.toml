@@ -578,16 +578,16 @@ v4 = { class = "N", recipe = "vpsraq" }
 op = "vec.shr.wrap"
 ty = ["u8"]
 form = "const"
-v2 = { class = "M", recipe = "psrlw x2; pand; psrlw; psllw; por" }
-v3 = { class = "M", recipe = "vpsrlw x2; vpand; vpsrlw; vpsllw; vpor" }
+v2 = { class = "M", recipe = "psrlw; movdqu; pand" }
+v3 = { class = "M", recipe = "vpsrlw; vmovdqu; vpand" }
 v4 = { class = "N", recipe = "vpsrlw; vpandq" }
 
 [[op]]
 op = "vec.shr.wrap"
 ty = ["i8"]
 form = "const"
-v2 = { class = "M", recipe = "psraw x2; psllw; psraw x2; pand; psllw; por" }
-v3 = { class = "M", recipe = "vpsraw x2; vpsllw; vpsraw x2; vpand; vpsllw; vpor" }
+v2 = { class = "M", recipe = "mov; psraw; psllw; psllw; psraw; movdqu; pand; por" }
+v3 = { class = "M", recipe = "vmov; vpsraw; vpsllw; vpsllw; vpsraw; vmovdqu; vpand; vpor" }
 v4 = { class = "M", recipe = "vpsrlw; vpternlogq; vpsubb" }
 
 [[op]]
