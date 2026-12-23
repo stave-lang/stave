@@ -197,24 +197,107 @@ golden_manifest_add() {
   fi
 }
 
-# golden_items_part QUEUE OUT: splits the files QUEUE lists ("KEY<tab>SHA<tab>FILE") into OUT.
+golden_manifest_add_list() {
+  golden_mode_check
+  _golden_tmp="${1:-}"
+  _golden_list="${2:-}"
+  if [ "${STAVE_GOLDEN:-off}" = off ]; then
+    return 0
+  fi
+  if [ -z "$_golden_tmp" ] || [ -z "$_golden_list" ]; then
+    printf 'golden_manifest_add_list: TMPFILE and LIST_FILE are required\n' >&2
+    return 1
+  fi
+  [ -s "$_golden_list" ] || return 0
+  python3 - "$_golden_tmp" "$_golden_list" "${STAVE_MANIFEST_ITEMS:-0}" "${STAVE_JOBS:-}" <<'PY'
+import concurrent.futures
+import hashlib
+import os
+import sys
+
+tmpfile, listfile, want_items_s, jobs_s = sys.argv[1:5]
+want_items = want_items_s == "1"
+jobs = int(jobs_s) if jobs_s.isdigit() and int(jobs_s) > 0 else (os.cpu_count() or 4)
+fe_names = {
+    "tokens.txt",
+    "items.txt",
+    "ast.txt",
+    "names.txt",
+    "types.txt",
+    "borrow.txt",
+    "sigs.txt",
+    "mir.txt",
+    "flow.txt",
+}
+hdr_prefixes = (b"stave.ir ", b"objin ", b"fns ", b"plan ", b"types ")
+
+entries = []
+with open(listfile, "r", encoding="latin1") as fh:
+    for raw in fh:
+        raw = raw.rstrip("\r\n")
+        if not raw:
+            continue
+        parts = raw.split("\t", 1)
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            sys.stderr.write(f"golden_manifest_add_list: bad line: {raw}\n")
+            sys.exit(1)
+        entries.append((parts[0], parts[1]))
+
+
+def work(entry):
+    key, fpath = entry
+    if not os.path.isfile(fpath):
+        return (False, key, fpath, "", 0, False)
+    h = hashlib.sha256()
+    size = 0
+    head = b""
+    with open(fpath, "rb") as fh:
+        while True:
+            chunk = fh.read(1 << 20)
+            if not chunk:
+                break
+            if want_items and len(head) < 16:
+                head += chunk[: 16 - len(head)]
+            h.update(chunk)
+            size += len(chunk)
+    splittable = False
+    if want_items:
+        base = os.path.basename(fpath)
+        if base in fe_names:
+            splittable = True
+        elif base.endswith((".elf", ".err", ".norm")):
+            splittable = False
+        else:
+            splittable = head.replace(b"\x00", b"").startswith(hdr_prefixes)
+    return (True, key, fpath, h.hexdigest(), size, splittable)
+
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+    results = list(pool.map(work, entries))
+
+manifest_lines = []
+queue_lines = []
+for ok, key, fpath, sha, size, splittable in results:
+    if not ok:
+        sys.stderr.write(f"golden_manifest_add_list: missing file: {fpath}\n")
+        sys.exit(1)
+    manifest_lines.append(f"{key} {sha} {size}\n")
+    if splittable:
+        queue_lines.append(f"{key}\t{sha}\t{fpath}\n")
+
+with open(tmpfile, "a", encoding="latin1") as mf:
+    mf.write("".join(manifest_lines))
+if queue_lines:
+    with open(tmpfile + ".queue", "a", encoding="latin1") as qf:
+        qf.write("".join(queue_lines))
+PY
+}
+
 golden_items_part() {
-  : > "$2"
-  _golden_tab=$(printf '\t')
-  while IFS="$_golden_tab" read -r _golden_ikey _golden_isha _golden_ifile; do
-    if ! GOLDEN_ITEM_KINDS="$GOLDEN_ITEM_KINDS" sh "$ROOT/tools/ci-step/golden-items.sh" "$_golden_ifile" > "$2.one"; then
-      printf 'golden_manifest_items: tools/ci-step/golden-items.sh failed on %s\n' "$_golden_ifile" >&2
-      return 1
-    fi
-    [ -s "$2.one" ] || continue
-    _golden_inow=$(golden_sha256 "$_golden_ifile") || return 1
-    if [ "$_golden_inow" != "$_golden_isha" ]; then
-      printf 'golden_manifest_items: %s changed after golden_manifest_add hashed it\n' "$_golden_ifile" >&2
-      return 1
-    fi
-    LC_ALL=C awk -v k="$_golden_ikey" -v n="$GOLDEN_ITEM_HEX" '{ $1 = k "#" $1; $2 = substr($2, 1, n); print }' "$2.one" >> "$2" || return 1
-  done < "$1"
-  rm -f "$2.one"
+  if ! GOLDEN_ITEM_KINDS="$GOLDEN_ITEM_KINDS" GOLDEN_ITEM_HEX="$GOLDEN_ITEM_HEX" STAVE_BASE_MANIFEST_FILE="${_golden_base_mfile:-}" \
+    sh "$ROOT/tools/ci-step/golden-items.sh" --queue "$1" "$2"; then
+    return 1
+  fi
 }
 
 # golden_manifest_items TMPFILE: splits the files golden_manifest_add queued for TMPFILE into
@@ -234,7 +317,10 @@ golden_manifest_items() {
   elif ! { rm -rf "$_golden_qd" && mkdir -p "$_golden_qd"; }; then
     _golden_ifail=1
   else
-    _golden_jobs=$(nproc 2>/dev/null || echo 2)
+    _golden_jobs="${STAVE_JOBS:-}"
+    case "$_golden_jobs" in
+      '' | *[!0-9]* | 0*) _golden_jobs=$(nproc 2>/dev/null || echo 2) ;;
+    esac
     LC_ALL=C awk -v n="$_golden_jobs" -v d="$_golden_qd" '{ print > (d "/q" ((NR - 1) % n)) }' "$_golden_tmp.queue" || _golden_ifail=1
   fi
   if [ "$_golden_ifail" = 0 ]; then
@@ -399,12 +485,17 @@ golden_manifest_finish() {
     fi
     golden_keys "$_golden_gate" "$_golden_krel" "$_golden_tmp.keys" "${6:-}" "${7:-}" || _golden_ffail=1
   fi
+  _golden_base_mfile=""
+  if [ -n "${STAVE_BASE_MANIFEST_DIR:-}" ] && [ -f "$STAVE_BASE_MANIFEST_DIR/$_golden_gate/$_golden_rel" ]; then
+    _golden_base_mfile="$STAVE_BASE_MANIFEST_DIR/$_golden_gate/$_golden_rel"
+  fi
   if ! golden_manifest_items "$_golden_tmp"; then
     golden_warn "golden_manifest_finish: $_golden_gate/$_golden_rel has no item manifest: the split failed"
   elif [ -s "$_golden_tmp.items" ] && ! LC_ALL=C sort "$_golden_tmp.items" > "$_golden_path.items"; then
     rm -f "$_golden_path.items"
     golden_warn "golden_manifest_finish: $_golden_gate/$_golden_rel has no item manifest: cannot write it"
   fi
+  _golden_base_mfile=""
   case "$STAVE_GOLDEN" in
     check)
       if [ -e "$ROOT/tests/golden/$_golden_gate/$_golden_rel" ]; then
