@@ -299,6 +299,39 @@ test fn random_bodies_need_what_a_rule_wakes_and_nothing_more() {
     debug.assert(seen[0] && seen[1] && seen[2] && seen[3], "the bodies show a rule that wakes nothing");
 }
 
+const CLEANED_LAST: [&str; 6] = [
+    "fn @0 m.f(t0, t1, t5) -> t0 {\nb0(%0: t0, %1: t1, %2: t5):\n  cbr %1 b1() b2()\nb1():\n  store () %2 1\n  br b5(3)\nb2():\n  store () %2 2\n  cbr 0 b3() b4()\nb3():\n  br b5(4)\nb4():\n  br b5(3)\nb5(%3: t0):\n  %4 = add.wrap t0 %3 1\n  store () %2 %4\n  ret %0\n}\n",
+    "fn @0 m.f(t0, t1, t5) -> t0 {\nb0(%0: t0, %1: t1, %2: t5):\n  cbr %1 b1() b2()\nb1():\n  store () %2 1\n  br b5(3)\nb2():\n  store () %2 2\n  cbr 0 b3() b4()\nb3():\n  br b5(4)\nb4():\n  br b5(3)\nb5(%3: t0):\n  switch %3 3:b6() _:b7()\nb6():\n  store () %2 5\n  ret 1\nb7():\n  store () %2 6\n  ret 2\n}\n",
+    "fn @0 m.f(t0, t1, t5) -> t0 {\nb0(%0: t0, %1: t1, %2: t5):\n  cbr %1 b1() b2()\nb1():\n  store () %2 1\n  %3 = add.wrap t0 1 2\n  br b3(%3)\nb2():\n  store () %2 2\n  br b3(3)\nb3(%4: t0):\n  ret %4\n}\n",
+    "fn @0 m.f(t0) -> t1 {\nb0(%0: t0):\n  %1 = lt t1 %0 5\n  %2 = not t1 %1\n  %3 = not t1 %2\n  ret %3\n}\n",
+    "fn @0 m.f(t0, t1, t5) -> t0 {\nb0(%0: t0, %1: t1, %2: t5):\n  cbr 0 b1() b2()\nb1():\n  br b3()\nb2():\n  cbr %1 b3() b4()\nb3():\n  br b5(1)\nb4():\n  br b5(2)\nb5(%3: t0):\n  store () %2 %3\n  %4 = load t0 %2\n  %5 = lt t1 %4 9\n  cbr %5 b2() b6()\nb6():\n  ret %0\n}\n",
+    "fn @0 m.f(t0, t1, t5) -> t0 {\nb0(%0: t0, %1: t1, %2: t5):\n  cbr %1 b1() b3()\nb1():\n  br b2()\nb2():\n  br b4(1)\nb3():\n  br b4(2)\nb4(%3: t0):\n  ret %3\n}\n",
+];
+
+test fn each_wake_of_the_later_rules_is_needed() {
+    let every = [511u32; 9];
+    let bits = [(1usize, 2u32), (1, 4), (2, 1), (3, 3), (6, 5), (7, 5)];
+    for k in 0..bits.len() {
+        let mut src = vec.Vec::<u8>.new();
+        header(&mut src);
+        bytes.push_str(&mut src, "type t5 ref mut t0\n");
+        bytes.push_str(&mut src, CLEANED_LAST[k]);
+        let (row, bit) = bits[k];
+        let mut less = clean.WAKES;
+        less[row] = less[row] & (511 ^ (1u32 << bit));
+        let mut want = load.load(src.as_slice());
+        debug.assert(want.ok(), "the body loads");
+        let rounds = clean.run_with(&mut want.m, 1, &every);
+        let text = print.print(&want.m);
+        let mut got = load.load(src.as_slice());
+        debug.assert(clean.run_in(&mut got.m, 1) == rounds, "as many rounds as with every rule in every round");
+        debug.assert(print.print(&got.m).as_slice().eq(text.as_slice()), "the body every rule in every round makes");
+        let mut cut = load.load(src.as_slice());
+        let _ = clean.run_with(&mut cut.m, 1, &less);
+        debug.assert(!print.print(&cut.m).as_slice().eq(text.as_slice()), f"without the wake of rule {bit} by rule {row} the body is not clean");
+    }
+}
+
 test fn a_rule_is_skipped_only_when_it_would_change_nothing() {
     let srcs = [many(60), huge(120), two_pointers("t5", "t6")];
     let every = [511u32; 9];
