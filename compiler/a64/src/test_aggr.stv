@@ -56,6 +56,36 @@ fn has_masked(ws: &[u32], mask: u32, want: u32) -> bool {
     return count_masked(ws, mask, want) > 0;
 }
 
+fn pair_off(w: u32) -> i64 {
+    let mut imm = ((w >> 15) & 0x7fu32) as i64;
+    if imm >= 64 { imm = imm - 128; }
+    return imm * 8;
+}
+
+fn unscaled_off(w: u32) -> i64 {
+    let mut imm = ((w >> 12) & 0x1ffu32) as i64;
+    if imm >= 256 { imm = imm - 512; }
+    return imm;
+}
+
+fn eq_offs(ws: &[u32], mask: u32, want: u32, pair: bool, exp: &[i64]) -> bool {
+    let mut idx: usize = 0;
+    for i in 0..ws.len() {
+        let w = ws[i];
+        if (w & mask) == want {
+            if idx >= exp.len() { return false; }
+            let got = if pair then pair_off(w) else unscaled_off(w);
+            if got != exp[idx] { return false; }
+            idx = idx + 1;
+        }
+    }
+    return idx == exp.len();
+}
+
+fn has_pair_or_q(ws: &[u32]) -> bool {
+    return has_masked(ws, 0x3b80_0000u32, 0x2900_0000u32) || has_masked(ws, 0xffc0_0000u32, 0x3dc0_0000u32) || has_masked(ws, 0xffc0_0000u32, 0x3d80_0000u32) || has_masked(ws, 0xffe0_0c00u32, 0x3cc0_0000u32) || has_masked(ws, 0xffe0_0c00u32, 0x3c80_0000u32);
+}
+
 fn words_of(g: &cg.Cg) -> vec.Vec<u32> {
     return test_simd.decode_words(g.a.bytes());
 }
@@ -115,20 +145,42 @@ test fn memcpy_pairs_vectors_self_elision_and_overlap() {
     let mut gov_sm = cg.Cg.new(&m, &cx, 0);
     debug.assert(gov_sm.memcpy(cg.SP, 8, cg.SP, 0, 48).is_ok(), "small overlap forward");
     let wov_sm = words_of(&gov_sm);
-    let mut first_off: i64 = -1;
-    for i in 0..wov_sm.len() {
-        let w = wov_sm.as_slice()[i];
-        if (w & 0xffc0_0000u32) == 0xa940_0000u32 {
-            first_off = (((w >> 15) & 0x7fu32) as i64) * 8;
-            break;
-        }
-    }
-    debug.assert(first_off == 32, "small forward-overlap copy starts from high end");
+    debug.assert(eq_offs(wov_sm.as_slice(), 0xffc0_0000u32, 0xa940_0000u32, true, &[32i64, 16i64, 0i64]), "small forward-overlap loads descend 32, 16, 0");
+    debug.assert(eq_offs(wov_sm.as_slice(), 0xffc0_0000u32, 0xa900_0000u32, true, &[40i64, 24i64, 8i64]), "small forward-overlap stores descend 40, 24, 8");
+
+    let mut gov_bk = cg.Cg.new(&m, &cx, 0);
+    debug.assert(gov_bk.memcpy(cg.SP, 0, cg.SP, 8, 48).is_ok(), "small overlap backward");
+    let wov_bk = words_of(&gov_bk);
+    debug.assert(eq_offs(wov_bk.as_slice(), 0xffc0_0000u32, 0xa940_0000u32, true, &[8i64, 24i64, 40i64]), "small backward-overlap loads ascend 8, 24, 40");
+    debug.assert(eq_offs(wov_bk.as_slice(), 0xffc0_0000u32, 0xa900_0000u32, true, &[0i64, 16i64, 32i64]), "small backward-overlap stores ascend 0, 16, 32");
 
     let mut gov_lg = cg.Cg.new(&m, &cx, 0);
     debug.assert(gov_lg.memcpy(cg.SP, 1, cg.SP, 0, 163).is_ok(), "large overlap forward");
     let wov_lg = words_of(&gov_lg);
     debug.assert(has_masked(wov_lg.as_slice(), 0xffc0_0000u32, 0xadc0_0000u32) && has_masked(wov_lg.as_slice(), 0xffc0_0000u32, 0xad80_0000u32), "large forward-overlap copy uses pre-indexed backward ldp q / stp q loop");
+    debug.assert(eq_offs(wov_lg.as_slice(), 0xffe0_0c00u32, 0x3840_0000u32, false, &[-1i64, -2i64, -3i64]), "large forward-overlap tail ldurb offsets -1, -2, -3");
+    debug.assert(eq_offs(wov_lg.as_slice(), 0xffe0_0c00u32, 0x3800_0000u32, false, &[-1i64, -2i64, -3i64]), "large forward-overlap tail sturb offsets -1, -2, -3");
+
+    let mut gun_sm = cg.Cg.new(&m, &cx, 0);
+    debug.assert(gun_sm.memcpy(cg.SP, 1001, cg.SP, 999, 64).is_ok(), "unaligned 64B copy past 1024");
+    let wun_sm = words_of(&gun_sm);
+    debug.assert(!has_pair_or_q(wun_sm.as_slice()), "unaligned 64B copy past 1024 avoids pairs and q ops");
+    debug.assert(!has_masked(wun_sm.as_slice(), 0xffe0_0c00u32, 0xf840_0000u32) && !has_masked(wun_sm.as_slice(), 0xffe0_0c00u32, 0xf800_0000u32) && !has_masked(wun_sm.as_slice(), 0xffe0_0c00u32, 0xb840_0000u32) && !has_masked(wun_sm.as_slice(), 0xffe0_0c00u32, 0xb800_0000u32), "2B-skewed 64B copy avoids unaligned w/x ops");
+
+    let mut gun_sk = cg.Cg.new(&m, &cx, 0);
+    debug.assert(gun_sk.memcpy(cg.SP, 1001, cg.SP, 1009, 64).is_ok(), "8B-skewed unaligned 64B copy past 1024");
+    let wun_sk = words_of(&gun_sk);
+    debug.assert(!has_pair_or_q(wun_sk.as_slice()), "8B-skewed unaligned 64B copy avoids pairs and q ops");
+
+    let mut gun_ov = cg.Cg.new(&m, &cx, 0);
+    debug.assert(gun_ov.memcpy(cg.SP, 1002, cg.SP, 1000, 64).is_ok(), "unaligned 64B forward-overlap past 1024");
+    let wun_ov = words_of(&gun_ov);
+    debug.assert(!has_pair_or_q(wun_ov.as_slice()), "unaligned 64B forward-overlap past 1024 avoids pairs and q ops");
+
+    let mut gal_hi = cg.Cg.new(&m, &cx, 0);
+    debug.assert(gal_hi.memcpy(cg.SP, 1008, cg.SP, 1024, 64).is_ok(), "aligned 64B copy past 1024");
+    let wal_hi = words_of(&gal_hi);
+    debug.assert(count_masked(wal_hi.as_slice(), 0xffc0_0000u32, 0xad40_0000u32) == 2 && count_masked(wal_hi.as_slice(), 0xffc0_0000u32, 0xad00_0000u32) == 2, "aligned 64B copy past 1024 keeps ldp q / stp q");
 }
 
 test fn memzero_uses_stp_and_vec_loop() {
@@ -150,6 +202,12 @@ test fn memzero_uses_stp_and_vec_loop() {
     debug.assert(g32hi.memzero(cg.SP, 600, 32).is_ok(), "32B memzero past 512");
     let w32hi = words_of(&g32hi);
     debug.assert(w32hi.len() == 3 && count_masked(w32hi.as_slice(), 0xffc0_0000u32, 0xa900_0000u32) == 2, "32B memzero past 512 uses add + two stp xzr, xzr");
+
+    let mut g32un = cg.Cg.new(&m, &cx, 0);
+    debug.assert(g32un.memzero(cg.SP, 501, 32).is_ok(), "unaligned 32B memzero past 512");
+    let w32un = words_of(&g32un);
+    debug.assert(!has_masked(w32un.as_slice(), 0x3b80_0000u32, 0x2900_0000u32), "unaligned 32B memzero past 512 avoids stp");
+    debug.assert(has_masked(w32un.as_slice(), 0xffc0_0000u32, 0x3900_0000u32) && has_masked(w32un.as_slice(), 0xffe0_0c00u32, 0x7800_0000u32), "unaligned 32B memzero aligns up with strb and sturh");
 
     let mut gbig = cg.Cg.new(&m, &cx, 0);
     debug.assert(gbig.memzero(cg.SP, 0, 165).is_ok(), "165B memzero");
@@ -388,4 +446,57 @@ test fn set_copy_elision_and_safety_guards() {
     let (w5, an5) = compile_words(&m, true, 5);
     debug.assert(an5.home.as_slice()[4] != an5.home.as_slice()[2], "multi-use t4 keeps separate home");
     debug.assert(count_masked(w5.as_slice(), 0xffc0_0000u32, 0xad40_0000u32) == 9, "big_field_skip skips copying overwritten 32B field");
+}
+
+test fn pass_args_rejects_non_func_fn_make_code() {
+    let mut m = load_ir(&[
+        "stave.ir 4 \"aarch64-linux\" release checked",
+        "type t0 int u 64",
+        "type t1 fntype t0 -> t0",
+        "fn @0 app.sink(t1) -> t0 {",
+        "b0(%0: t1):",
+        "  ret 0",
+        "}",
+        "fn @1 app.code(t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0):",
+        "  ret %0",
+        "}",
+        "fn @2 app.bad(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  br b1()",
+        "b1():",
+        "  %1 = fn.make t1 @1 %0",
+        "  %2 = call t0 @0 %1",
+        "  %3 = add.wrap t0 %2 %0",
+        "  br b2(%3)",
+        "b2(%4: t0):",
+        "  ret %4",
+        "}",
+    ]);
+    let b1 = (m.fn_blk_lo.as_slice()[2] as usize) + 1;
+    let ilo = m.blk_ins_lo.as_slice()[b1];
+    let mk_ol = m.ins_opnd_lo.as_slice()[ilo as usize] as usize;
+    m.opnd_kind.as_mut_slice()[mk_ol] = model.O_VALUE;
+    m.opnd_id.as_mut_slice()[mk_ol] = 0u32;
+    let cx = cg.Ctx.new(&m, true, features.baseline(m.target));
+    let an = analyze(&m, true, 2);
+    debug.assert(an.reg_of(0) != analysis.NO_REG && an.emit.as_slice()[1] == 1, "param owned and b1 emits second");
+    let mut g = cg.Cg.with_analysis(&m, &cx, 2, an, false);
+    let call_row = ilo + 1;
+    let opnd_lo = m.ins_opnd_lo.as_slice()[call_row as usize];
+    g.at = 1;
+    g.row = call_row;
+    let mut sym: u32 = 0;
+    match cx.func_sym(0) {
+        Result.Ok(s) => { sym = s; }
+        Result.Err(_) => {
+            debug.assert(false, "sink symbol must exist");
+            return;
+        }
+    }
+    let p_arr = [1u32];
+    let args = cg.Args.{ lo: opnd_lo + 1, n: 1 };
+    debug.assert(func.call(&mut g, sym, cg.Opnd.{ kind: model.O_FUNC, id: 0 }, true, &p_arr, 0, args, 2).is_ok(), "call falls back to load_fat");
+    let ws = words_of(&g);
+    debug.assert(has_masked(ws.as_slice(), 0xffc0_0000u32, 0xa940_0000u32), "bad fn.make falls back to ldp x");
 }
