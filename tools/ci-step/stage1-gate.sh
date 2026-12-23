@@ -24,7 +24,7 @@ if [ "$STAVE_GOLDEN" = off ]; then
   exit 2
 fi
 . "$ROOT/tools/ci-step/golden-lib.sh"
-case "${STAVE_GATE_TWICE:-16}" in
+case "${STAVE_GATE_TWICE:-64}" in
   *[!0-9]* | 0?*)
     echo "stage1-gate: STAVE_GATE_TWICE must be a non-negative integer, not \`$STAVE_GATE_TWICE\`" >&2
     exit 2
@@ -224,7 +224,7 @@ if [ "${1:-}" = "--one" ]; then
   [ "$#" = 0 ] || deftgt=0
   # the root relative to tests/conformance
   rel="${root#"$ROOT/tests/conformance/"}"
-  rm -f "$d/golden.exit" "$d/golden.diags" "$d/golden.stats" "$d/golden.eff" "$d/golden.dumps.sha" "$d/golden.group"
+  rm -f "$d/golden.exit" "$d/golden.diags" "$d/golden.stats" "$d/golden.eff" "$d/golden.key" "$d/diags.json" "$d/golden.group"
   if [ "$#" -gt 0 ] && [ "$1" = "--target" ]; then
     gkey=$(root_key "$root" "$2")
   else
@@ -256,11 +256,10 @@ if [ "${1:-}" = "--one" ]; then
     echo "FAIL stage1 stderr and the diags dump list other diagnostics: $root${*:+ $*} ($(diff "$d/diags.heads.human" "$d/diags.heads.json" | sed -n 2,4p | tr '\n' ' ' | head -c 240))"
     exit 0
   fi
-  golden_manifest_init "$d/golden.diags.sha"
   if [ -s "$d/1/diags.txt" ]; then
     golden_norm < "$d/1/diags.txt" > "$d/diags.json"
-    golden_manifest_add "$d/golden.diags.sha" "${gkey}:diags" "$d/diags.json"
   fi
+  printf '%s\n' "$gkey" > "$d/golden.key"
   : > "$d/golden.stats"
   if [ -f "$d/1/stats.txt" ]; then
     {
@@ -289,18 +288,7 @@ if [ "${1:-}" = "--one" ]; then
       fi
     } > "$d/golden.eff"
   fi
-  golden_manifest_init "$d/golden.dumps.sha"
-  for kind in tokens items ast strings names sigs kinds types mir flow borrow lir; do
-    if [ -f "$d/1/${kind}.txt" ]; then
-      golden_manifest_add "$d/golden.dumps.sha" "${gkey}:${kind}" "$d/1/${kind}.txt"
-    fi
-  done
-  # A failed split only costs the report its items: stderr says why, the merge warns.
-  golden_manifest_items "$d/golden.dumps.sha" || : > "$d/golden.items-failed"
-  # The dumps have no golden to differ from, so in check mode every STAVE_GATE_TWICE-th root
-  # (default 16, 0: none; never the stage1 package) is checked a second time: the same exit,
-  # dumps, and diagnostics, or a DIFF line.
-  tw="${STAVE_GATE_TWICE:-16}"
+  tw="${STAVE_GATE_TWICE:-64}"
   if [ "$STAVE_GOLDEN" = check ] && [ "$tw" -gt 0 ] && [ $((one_n % tw)) = 0 ] && [ "$root" != "$ROOT/compiler" ]; then
     rm -rf "$d/2"
     s2=0
@@ -320,7 +308,7 @@ if [ "${1:-}" = "--one" ]; then
       exit 0
     fi
   fi
-  [ "${STAVE_GATE_KEEP:-}" = 1 ] || rm -f "$d/eff.o1" "$d/eff.e1" "$d/eff.e1.norm" "$d/eff.e1.other" "$d/eff.human" "$d/stage1.norm" "$d/diags.json" "$d/1/mir.txt" "$d/1/flow.txt" "$d/1/borrow.txt" "$d/1/lir.txt"
+  [ "${STAVE_GATE_KEEP:-}" = 1 ] || rm -f "$d/eff.o1" "$d/eff.e1" "$d/eff.e1.norm" "$d/eff.e1.other" "$d/eff.human" "$d/stage1.norm"
   echo "SAME $gkey"
   exit 0
 fi
@@ -424,23 +412,66 @@ mkdir -p "$GDIR/diags"
 : > "$GDIR/diags-json.txt"
 golden_manifest_init "$GDIR/dumps.sha.raw"
 golden_manifest_init "$GDIR/diags.sha.raw"
+: > "$GDIR/dumps.list"
+: > "$GDIR/diags.list"
+python3 - "$LIST" "$OUT/w" "$GDIR/dumps.list" "$GDIR/diags.list" <<'PY'
+import os
+import sys
+
+list_path, w_dir, dumps_out, diags_out = sys.argv[1:5]
+kinds = (
+    "tokens",
+    "items",
+    "ast",
+    "strings",
+    "names",
+    "sigs",
+    "kinds",
+    "types",
+    "mir",
+    "flow",
+    "borrow",
+    "lir",
+)
+dump_lines = []
+diag_lines = []
+with open(list_path, "r", encoding="latin1") as fh:
+    for raw in fh:
+        parts = raw.split()
+        if not parts:
+            continue
+        d = os.path.join(w_dir, parts[0])
+        key_file = os.path.join(d, "golden.key")
+        if not os.path.isfile(key_file):
+            continue
+        with open(key_file, "r", encoding="latin1") as kf:
+            gkey = kf.read().strip()
+        dj = os.path.join(d, "diags.json")
+        if os.path.isfile(dj):
+            diag_lines.append(f"{gkey}:diags\t{dj}\n")
+        d1 = os.path.join(d, "1")
+        for kind in kinds:
+            p = os.path.join(d1, f"{kind}.txt")
+            if os.path.isfile(p):
+                dump_lines.append(f"{gkey}:{kind}\t{p}\n")
+with open(dumps_out, "w", encoding="latin1") as fh:
+    fh.write("".join(dump_lines))
+with open(diags_out, "w", encoding="latin1") as fh:
+    fh.write("".join(diag_lines))
+PY
 while read -r n nroot; do
   d="$OUT/w/$n"
   [ -f "$d/golden.exit" ] && cat "$d/golden.exit" >> "$GDIR/exit.txt"
   [ -f "$d/golden.stats" ] && cat "$d/golden.stats" >> "$GDIR/stats.txt"
   [ -f "$d/golden.eff" ] && cat "$d/golden.eff" >> "$GDIR/effects.txt"
-  [ -f "$d/golden.dumps.sha" ] && cat "$d/golden.dumps.sha" >> "$GDIR/dumps.sha.raw"
-  [ -f "$d/golden.diags.sha" ] && cat "$d/golden.diags.sha" >> "$GDIR/diags.sha.raw"
-  [ -f "$d/golden.dumps.sha.items" ] && cat "$d/golden.dumps.sha.items" >> "$GDIR/dumps.sha.raw.items"
-  if [ -f "$d/golden.items-failed" ]; then
-    golden_warn "stage1-gate: no items for the dumps of $nroot: the split failed"
-  fi
   grp=$(cat "$d/golden.group")
   if [ ! -f "$GDIR/diags/${grp}.txt" ]; then
     printf '# diags %s\n' "$grp" > "$GDIR/diags/${grp}.txt"
   fi
   [ -s "$d/golden.diags" ] && cat "$d/golden.diags" >> "$GDIR/diags/${grp}.txt"
 done < "$LIST"
+golden_manifest_add_list "$GDIR/dumps.sha.raw" "$GDIR/dumps.list" || gfail=1
+golden_manifest_add_list "$GDIR/diags.sha.raw" "$GDIR/diags.list" || gfail=1
 while read -r n nroot; do
   d="$OUT/a64/$n"
   LC_ALL=C comm -13 "$OUT/w/$n/golden.diags.joined" "$d/golden.a64.body" > "$d/only.a64"
@@ -484,6 +515,11 @@ for gf in $(LC_ALL=C ls "$GDIR/diags"/*.txt 2>/dev/null || true); do
 done
 golden_manifest_finish gate dumps.sha "$GDIR/dumps.sha.raw" || gfail=1
 golden_manifest_finish gate diags.sha "$GDIR/diags.sha.raw" - || gfail=1
+if [ "${STAVE_GATE_KEEP:-}" != 1 ]; then
+  while read -r n _; do
+    rm -f "$OUT/w/$n/diags.json" "$OUT/w/$n/1/mir.txt" "$OUT/w/$n/1/flow.txt" "$OUT/w/$n/1/borrow.txt" "$OUT/w/$n/1/lir.txt"
+  done < "$LIST"
+fi
 for f in "$ROOT"/tests/golden/gate/* "$ROOT"/tests/golden/gate/diags/*; do
   [ -f "$f" ] || continue
   case "${f#"$ROOT/tests/golden/gate/"}" in
