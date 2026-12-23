@@ -889,7 +889,7 @@ fn edge_hint(g: &cg.Cg, blk: usize, k: u32) -> u8 {
         }
     }
     let mut simple = false;
-    if op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_SUB_DOT_WRAP || op == tk.IR_T_MUL_DOT_WRAP || op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR || op == tk.IR_T_KW_NOT || op == tk.IR_T_KW_NEG || op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_SUB {
+    if op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_SUB_DOT_WRAP || op == tk.IR_T_MUL_DOT_WRAP || op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR || op == tk.IR_T_KW_NOT || op == tk.IR_T_KW_NEG || op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_SUB || op == tk.IR_T_SHL_DOT_WRAP || op == tk.IR_T_SHR_DOT_WRAP || op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR || op == tk.IR_T_KW_ROTL || op == tk.IR_T_KW_ROTR || op == tk.IR_T_KW_BSWAP || op == tk.IR_T_KW_REVERSE_BITS || op == tk.IR_T_KW_POPCOUNT || op == tk.IR_T_KW_CLZ || op == tk.IR_T_KW_CTZ {
         simple = true;
     } else if op == tk.IR_T_KW_MUL || op == tk.IR_T_KW_DIV {
         simple = float;
@@ -1174,6 +1174,7 @@ fn emit_move(g: &mut cg.Cg, dst: PLoc, src: PSrc, ty: PTy) -> Result<(), cg.Faul
                     match src {
                         PSrc.Loc(PLoc.F(s)) => { return g.stf(vs, cg.vr(s), cg.SP, o); }
                         PSrc.Loc(PLoc.M(o2)) => {
+                            if o == o2 { return Result.Ok(()); }
                             g.ldf(vs, cg.v31(), cg.SP, o2)?;
                             return g.stf(vs, cg.v31(), cg.SP, o);
                         }
@@ -1188,7 +1189,10 @@ fn emit_move(g: &mut cg.Cg, dst: PLoc, src: PSrc, ty: PTy) -> Result<(), cg.Faul
     match dst {
         PLoc.G(d) => {
             match src {
-                PSrc.Loc(PLoc.G(s)) => { return cg.ck(g.a.mov(cg.X, cg.xr(d), cg.xr(s))); }
+                PSrc.Loc(PLoc.G(s)) => {
+                    if d == s { return Result.Ok(()); }
+                    return cg.ck(g.a.mov(cg.X, cg.xr(d), cg.xr(s)));
+                }
                 PSrc.Loc(PLoc.M(o)) => { return g.ld(inst.MemSize.X, false, cg.xr(d), cg.SP, o); }
                 PSrc.Imm(b) => { return cg.ck(g.a.mov_imm(cg.X, cg.xr(d), b)); }
                 PSrc.Func(f) => {
@@ -1202,7 +1206,7 @@ fn emit_move(g: &mut cg.Cg, dst: PLoc, src: PSrc, ty: PTy) -> Result<(), cg.Faul
         PLoc.F(d) => {
             match src {
                 PSrc.Loc(PLoc.F(s)) => {
-                    g.a.fmov(sc.fp(), cg.vr(d), cg.vr(s));
+                    if d != s { g.a.fmov(sc.fp(), cg.vr(d), cg.vr(s)); }
                     return Result.Ok(());
                 }
                 PSrc.Loc(PLoc.M(o)) => { return g.ldf(fsize, cg.vr(d), cg.SP, o); }
@@ -1215,6 +1219,7 @@ fn emit_move(g: &mut cg.Cg, dst: PLoc, src: PSrc, ty: PTy) -> Result<(), cg.Faul
                 PSrc.Loc(PLoc.G(s)) => { return g.st(inst.MemSize.X, cg.xr(s), cg.SP, o); }
                 PSrc.Loc(PLoc.F(s)) => { return g.stf(fsize, cg.vr(s), cg.SP, o); }
                 PSrc.Loc(PLoc.M(o2)) => {
+                    if o == o2 { return Result.Ok(()); }
                     g.ld(inst.MemSize.X, false, cg.s15(), cg.SP, o2)?;
                     return g.st(inst.MemSize.X, cg.s15(), cg.SP, o);
                 }
@@ -1894,7 +1899,10 @@ pub fn result_regs(g: &mut cg.Cg, rk: abi.Ret, res: u32) -> Result<(), cg.Fault>
         abi.Ret.None | abi.Ret.Indirect => { return Result.Ok(()); }
         abi.Ret.X0 => {
             match g.owned(res) {
-                Option.Some(own) => { return cg.ck(g.a.mov(cg.X, cg.xr(own), cg.xr(0))); }
+                Option.Some(own) => {
+                    if own != 0 { return cg.ck(g.a.mov(cg.X, cg.xr(own), cg.xr(0))); }
+                    return Result.Ok(());
+                }
                 Option.None => {
                     g.bind_g(res, 0, true);
                     return Result.Ok(());
@@ -1904,9 +1912,11 @@ pub fn result_regs(g: &mut cg.Cg, rk: abi.Ret, res: u32) -> Result<(), cg.Fault>
         abi.Ret.V0 => {
             match g.owned(res) {
                 Option.Some(own) => {
-                    match g.vkind(res) {
-                        analysis.Vk.Fpr(s) => { g.a.fmov(s.fp(), cg.vr(own), cg.vr(0)); }
-                        _ => { cg.ck(g.a.mov(cg.X, cg.xr(own), cg.xr(0)))?; }
+                    if own != 0 {
+                        match g.vkind(res) {
+                            analysis.Vk.Fpr(s) => { g.a.fmov(s.fp(), cg.vr(own), cg.vr(0)); }
+                            _ => { cg.ck(g.a.mov(cg.X, cg.xr(own), cg.xr(0)))?; }
+                        }
                     }
                     return Result.Ok(());
                 }

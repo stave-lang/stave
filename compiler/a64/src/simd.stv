@@ -351,7 +351,10 @@ fn int_minmax(g: &mut cg.Cg, max: bool, vt: abi.VTy, rd: asm.VReg, a: asm.VReg, 
 }
 
 fn resize(g: &mut cg.Cg, signed: bool, fl: u8, tl: u8, rd: asm.VReg, a: asm.VReg) -> Result<(), cg.Fault> {
-    if fl == tl { return cg.ck(g.a.vmov(enc.Arr.B16, rd, a)); }
+    if fl == tl {
+        if rd.num() != a.num() { return cg.ck(g.a.vmov(enc.Arr.B16, rd, a)); }
+        return Result.Ok(());
+    }
     let sign = sign_of(signed);
     let mut cur = a;
     let mut lane = fl;
@@ -1318,7 +1321,7 @@ fn emit_join(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     let (a, half) = use_v(g, a0)?;
     let (c, _) = use_v(g, a1)?;
     let rd = g.tmp_f()?;
-    cg.ck(g.a.vmov(enc.Arr.B16, rd, a))?;
+    if rd.num() != a.num() { cg.ck(g.a.vmov(enc.Arr.B16, rd, a))?; }
     cg.ck(g.a.ins_elem(cg.enc_lane(abi.lane_of(half.size as u32)), rd, 1u32, c, 0u32))?;
     return set_v(g, v, rd);
 }
@@ -2416,10 +2419,11 @@ fn int_sat(g: &mut cg.Cg, src_vt: abi.VTy, to: abi.VTy, rd: asm.VReg, a: asm.VRe
         return cg.ck(g.a.vlogic(enc.VLogic.Bic, enc.Arr.B16, rd, a, rd));
     }
     if !fs && ts {
-        cg.ck(g.a.vmov(enc.Arr.B16, rd, a))?;
+        if rd.num() != a.num() { cg.ck(g.a.vmov(enc.Arr.B16, rd, a))?; }
         return clamp_smax(g, arr_of(to), rd);
     }
-    return cg.ck(g.a.vmov(enc.Arr.B16, rd, a));
+    if rd.num() != a.num() { return cg.ck(g.a.vmov(enc.Arr.B16, rd, a)); }
+    return Result.Ok(());
 }
 
 fn cast_simd(g: &mut cg.Cg, kind: u8, src_vt: abi.VTy, to: abi.VTy, rd: asm.VReg, a: asm.VReg) -> Result<bool, cg.Fault> {
@@ -2444,7 +2448,7 @@ fn cast_simd(g: &mut cg.Cg, kind: u8, src_vt: abi.VTy, to: abi.VTy, rd: asm.VReg
         };
         if ff == 99u32 || tf == 99u32 { return Result.Ok(false); }
         if ff == tf {
-            cg.ck(g.a.vmov(enc.Arr.B16, rd, a))?;
+            if rd.num() != a.num() { cg.ck(g.a.vmov(enc.Arr.B16, rd, a))?; }
             return Result.Ok(true);
         }
         if ff == vtypes.F16 && tf == vtypes.F32 {
@@ -2467,11 +2471,12 @@ fn cast_simd(g: &mut cg.Cg, kind: u8, src_vt: abi.VTy, to: abi.VTy, rd: asm.VReg
     }
     if !src_vt.is_float() && to.is_float() {
         if to.is_half() || fl > tl { return Result.Ok(false); }
-        resize(g, src_vt.signed(), fl, tl, rd, a)?;
+        let src_v = if fl == tl then a else rd;
+        if fl != tl { resize(g, src_vt.signed(), fl, tl, rd, a)?; }
         if src_vt.signed() {
-            cg.ck(g.a.scvtf_v(arr_of(to), rd, rd))?;
+            cg.ck(g.a.scvtf_v(arr_of(to), rd, src_v))?;
         } else {
-            cg.ck(g.a.ucvtf_v(arr_of(to), rd, rd))?;
+            cg.ck(g.a.ucvtf_v(arr_of(to), rd, src_v))?;
         }
         return Result.Ok(true);
     }

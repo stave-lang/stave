@@ -182,9 +182,11 @@ fn result_v0(g: &mut cg.Cg, v: u32) -> Result<(), cg.Fault> {
     if is_dead { return Result.Ok(()); }
     match g.owned(v) {
         Option.Some(own) => {
-            match g.vkind(v) {
-                analysis.Vk.Fpr(s) => { g.a.fmov(s.fp(), cg.vr(own), cg.vr(0)); }
-                _ => { cg.ck(g.a.mov(cg.X, cg.xr(own), cg.xr(0)))?; }
+            if own != 0 {
+                match g.vkind(v) {
+                    analysis.Vk.Fpr(s) => { g.a.fmov(s.fp(), cg.vr(own), cg.vr(0)); }
+                    _ => { cg.ck(g.a.mov(cg.X, cg.xr(own), cg.xr(0)))?; }
+                }
             }
             return Result.Ok(());
         }
@@ -589,9 +591,13 @@ fn count_op(g: &mut cg.Cg, op: u16, s: abi.Sc, a: cg.Opnd, v: u32) -> Result<(),
     let ra = g.use_g(a)?;
     let rd = g.def_g(v)?;
     if op == tk.IR_T_KW_POPCOUNT {
-        let src = masked_count_src(g, bits, ra)?;
         let v31 = cg.v31();
-        cg.ck(g.a.fmov_from_gpr(asm.Fp.D, v31, src))?;
+        if bits == 32 {
+            cg.ck(g.a.fmov_from_gpr(asm.Fp.S, v31, ra))?;
+        } else {
+            let src = masked_count_src(g, bits, ra)?;
+            cg.ck(g.a.fmov_from_gpr(asm.Fp.D, v31, src))?;
+        }
         g.a.cnt_8b(v31, v31);
         g.a.addv_8b(v31, v31);
         return cg.ck(g.a.fmov_to_gpr(asm.Fp.S, rd, v31));
@@ -630,32 +636,41 @@ fn rotate(g: &mut cg.Cg, op: u16, s: abi.Sc, a: cg.Opnd, n: cg.Opnd, v: u32) -> 
             let m = (bits as u64) - 1;
             let k = (if left then (0u64 -% c.lo) & m else c.lo & m) as% u32;
             let rd = g.def_g(v)?;
-            if k == 0 { return cg.ck(g.a.mov(cg.X, rd, ra)); }
+            if k == 0 {
+                if rd.num() != ra.num() { return cg.ck(g.a.mov(cg.X, rd, ra)); }
+                return Result.Ok(());
+            }
             if bits >= 32 {
                 cg.ck(g.a.shift_imm(inst.Shift.Ror, w, rd, ra, k))?;
             } else {
                 repeat_low(g, bits, rd, ra)?;
                 cg.ck(g.a.shift_imm(inst.Shift.Ror, cg.W, rd, rd, k))?;
             }
-            return cast.norm(g, rd, s);
+            if bits < 32 || (bits == 32 && s.signed()) { return cast.norm(g, rd, s); }
+            return Result.Ok(());
         }
         Option.None => {}
     }
     let rn = g.use_g(n)?;
-    let t = g.tmp_g()?;
-    if left {
-        cg.ck(g.a.neg(w, t, rn))?;
-    } else {
-        cg.ck(g.a.mov(w, t, rn))?;
-    }
     let rd = g.def_g(v)?;
+    let mut sh_r = rn;
+    if left {
+        let t = g.tmp_g()?;
+        cg.ck(g.a.neg(w, t, rn))?;
+        sh_r = t;
+    } else if bits < 32 && rd.num() == rn.num() {
+        let t = g.tmp_g()?;
+        cg.ck(g.a.mov(w, t, rn))?;
+        sh_r = t;
+    }
     if bits >= 32 {
-        cg.ck(g.a.shift_reg(inst.Shift.Ror, w, rd, ra, t))?;
+        cg.ck(g.a.shift_reg(inst.Shift.Ror, w, rd, ra, sh_r))?;
     } else {
         repeat_low(g, bits, rd, ra)?;
-        cg.ck(g.a.shift_reg(inst.Shift.Ror, cg.W, rd, rd, t))?;
+        cg.ck(g.a.shift_reg(inst.Shift.Ror, cg.W, rd, rd, sh_r))?;
     }
-    return cast.norm(g, rd, s);
+    if bits < 32 || (bits == 32 && s.signed()) { return cast.norm(g, rd, s); }
+    return Result.Ok(());
 }
 
 // rd = the low `bits` (8 or 16) bits of ra repeated across 32 bits.
@@ -673,9 +688,13 @@ fn reorder(g: &mut cg.Cg, op: u16, s: abi.Sc, a: cg.Opnd, v: u32) -> Result<(), 
     let rd = g.def_g(v)?;
     if op == tk.IR_T_KW_BSWAP {
         if bits == 64 { return cg.ck(g.a.rev(cg.X, rd, ra)); }
-        if bits == 8 { return cg.ck(g.a.mov(cg.X, rd, ra)); }
+        if bits == 8 {
+            if rd.num() != ra.num() { return cg.ck(g.a.mov(cg.X, rd, ra)); }
+            return Result.Ok(());
+        }
         if bits == 32 {
             cg.ck(g.a.rev(cg.W, rd, ra))?;
+            if !s.signed() { return Result.Ok(()); }
         } else {
             cg.ck(g.a.rev16(cg.W, rd, ra))?;
         }
@@ -684,7 +703,8 @@ fn reorder(g: &mut cg.Cg, op: u16, s: abi.Sc, a: cg.Opnd, v: u32) -> Result<(), 
     if bits == 64 { return cg.ck(g.a.rbit(cg.X, rd, ra)); }
     cg.ck(g.a.rbit(cg.W, rd, ra))?;
     if bits < 32 { cg.ck(g.a.shift_imm(inst.Shift.Lsr, cg.W, rd, rd, 32u32 - (bits as u32)))?; }
-    return cast.norm(g, rd, s);
+    if s.signed() { return cast.norm(g, rd, s); }
+    return Result.Ok(());
 }
 
 // The low (`hi` false) or high doubleword of the carry-less product of the `u64`s a and b: `pmull`
@@ -1149,6 +1169,9 @@ pub fn try_flag_expr(g: &mut cg.Cg, blk: usize, c: cg.Opnd, consumer_row: u32, a
 fn compare(g: &mut cg.Cg, op_in: u16, a_in: cg.Opnd, bo_in: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
     if is_fn_opnd(g, a_in) || is_fn_opnd(g, bo_in) {
         let rd = g.def_g(v)?;
+        if a_in.eq(bo_in) {
+            return cg.ck(g.a.mov_imm(cg.X, rd, if op_in == tk.IR_T_KW_EQ then 1u64 else 0u64));
+        }
         load_fat(g, cg.s16(), cg.s17(), a_in)?;
         load_fat(g, cg.s15(), rd, bo_in)?;
         cg.ck(g.a.logic_reg(inst.Logic.Eor, cg.X, cg.s16(), cg.s16(), cg.s15(), inst.Shift.Lsl, 0))?;
@@ -1213,6 +1236,10 @@ fn compare(g: &mut cg.Cg, op_in: u16, a_in: cg.Opnd, bo_in: cg.Opnd, v: u32) -> 
             if !is_imm { rb = g.use_g(bo)?; }
             let rd = g.def_g(v)?;
             if !is_imm {
+                if ra.num() == rb.num() {
+                    let r = op == tk.IR_T_KW_EQ || op == tk.IR_T_KW_LE || op == tk.IR_T_KW_GE;
+                    return cg.ck(g.a.mov_imm(cg.X, rd, if r then 1u64 else 0u64));
+                }
                 cg.ck(g.a.cmp(cg.X, ra, rb))?;
             } else if !is_neg {
                 cg.ck(g.a.cmp_imm(cg.X, ra, mag))?;
@@ -1552,6 +1579,10 @@ fn get_set(g: &mut cg.Cg, op: u16, i: u32, site: u32) -> Result<(), cg.Fault> {
 }
 
 fn bounds_op(g: &mut cg.Cg, i_opnd: cg.Opnd, n_opnd: cg.Opnd, site: u32) -> Result<(), cg.Fault> {
+    if i_opnd.eq(n_opnd) {
+        let l = g.trap(cg.PK_BOUNDS, site);
+        return cg.ck(g.a.b(l));
+    }
     let ib = g.int_bits(i_opnd);
     let nb = g.int_bits(n_opnd);
     match (ib, nb) {
@@ -1571,6 +1602,7 @@ fn bounds_op(g: &mut cg.Cg, i_opnd: cg.Opnd, n_opnd: cg.Opnd, site: u32) -> Resu
                 let l = g.trap(cg.PK_BOUNDS, site);
                 let ri = g.use_g(i_opnd)?;
                 let rn = g.use_g(n_opnd)?;
+                if ri.num() == rn.num() { return cg.ck(g.a.b(l)); }
                 cg.ck(g.a.cmp(cg.X, ri, rn))?;
                 cg.ck(g.a.b_cond(asm.Cond.Hs, l))?;
             }
@@ -1585,6 +1617,7 @@ fn bounds_op(g: &mut cg.Cg, i_opnd: cg.Opnd, n_opnd: cg.Opnd, site: u32) -> Resu
                 let l = g.trap(cg.PK_BOUNDS, site);
                 let ri = g.use_g(i_opnd)?;
                 let rn = g.use_g(n_opnd)?;
+                if ri.num() == rn.num() { return cg.ck(g.a.b(l)); }
                 cg.ck(g.a.cmp(cg.X, ri, rn))?;
                 cg.ck(g.a.b_cond(asm.Cond.Hs, l))?;
             }
@@ -1593,6 +1626,7 @@ fn bounds_op(g: &mut cg.Cg, i_opnd: cg.Opnd, n_opnd: cg.Opnd, site: u32) -> Resu
             let l = g.trap(cg.PK_BOUNDS, site);
             let ri = g.use_g(i_opnd)?;
             let rn = g.use_g(n_opnd)?;
+            if ri.num() == rn.num() { return cg.ck(g.a.b(l)); }
             cg.ck(g.a.cmp(cg.X, ri, rn))?;
             cg.ck(g.a.b_cond(asm.Cond.Hs, l))?;
         }
