@@ -921,14 +921,16 @@ impl Cg {
                 osb = s16();
                 osoff = 0;
             }
-            if !overlap_fwd { return self.copy_chunks(odb, odoff, osb, osoff, n); }
+            if !overlap_fwd { return self.copy_chunks(odb, odoff, osb, osoff, n, doff as% u64, soff as% u64); }
             let gpr_pair_ok = odb.num() != 15 && odb.num() != 16 && osb.num() != 15 && osb.num() != 16;
             let mut k = n;
             while k > 0 {
                 if k >= 32 {
                     let dp = odoff + k - 32;
                     let sp = osoff + k - 32;
-                    let bits = (dp as% u64) | (sp as% u64) | 16u64;
+                    let ad = (doff as% u64) +% ((k - 32) as% u64);
+                    let as_o = (soff as% u64) +% ((k - 32) as% u64);
+                    let bits = ad | as_o | 16u64;
                     if bits.ctz() >= 4 && dp >= -1024 && dp <= 1008 && (dp % 16) == 0 && sp >= -1024 && sp <= 1008 && (sp % 16) == 0 {
                         ck(self.a.ldp_fp(inst.VecSize.Q, vr(30), v31(), inst.Addr.Off(osb, sp)))?;
                         ck(self.a.stp_fp(inst.VecSize.Q, vr(30), v31(), inst.Addr.Off(odb, dp)))?;
@@ -939,7 +941,9 @@ impl Cg {
                 if k >= 16 {
                     let dp = odoff + k - 16;
                     let sp = osoff + k - 16;
-                    let bits = (dp as% u64) | (sp as% u64) | 16u64;
+                    let ad = (doff as% u64) +% ((k - 16) as% u64);
+                    let as_o = (soff as% u64) +% ((k - 16) as% u64);
+                    let bits = ad | as_o | 16u64;
                     let al = bits.ctz();
                     if al >= 4 {
                         ck(self.a.ldr_fp(inst.VecSize.Q, v31(), inst.Addr.Off(osb, sp)))?;
@@ -964,9 +968,9 @@ impl Cg {
                     c = c >> 1;
                 }
                 while c > 1 {
-                    let dp = odoff + k - c;
-                    let sp = osoff + k - c;
-                    let bits = (dp as% u64) | (sp as% u64) | 16u64;
+                    let ad = (doff as% u64) +% ((k - c) as% u64);
+                    let as_o = (soff as% u64) +% ((k - c) as% u64);
+                    let bits = ad | as_o | 16u64;
                     let al = bits.ctz();
                     if (1i64 << (al as% i64)) >= c { break; }
                     c = c >> 1;
@@ -1034,17 +1038,19 @@ impl Cg {
         ck(self.a.stp_fp(inst.VecSize.Q, vr(30), v31(), inst.Addr.Post(s17(), 32)))?;
         ck(self.a.addsub_imm(inst.AddSub.Subs, X, s15(), s15(), 1))?;
         ck(self.a.b_cond(asm.Cond.Ne, l))?;
-        return self.copy_chunks(s17(), 0, s16(), 0, rem);
+        let step = (iters * 32) as% u64;
+        return self.copy_chunks(s17(), 0, s16(), 0, rem, (doff as% u64) +% step, (soff as% u64) +% step);
     }
 
-    fn copy_chunks(&mut self, db: asm.Reg, doff: i64, sb: asm.Reg, soff: i64, n: i64) -> Result<(), Fault> {
+    fn copy_chunks(&mut self, db: asm.Reg, doff: i64, sb: asm.Reg, soff: i64, n: i64, dbias: u64, sbias: u64) -> Result<(), Fault> {
         let gpr_pair_ok = db.num() != 15 && db.num() != 16 && sb.num() != 15 && sb.num() != 16;
         let mut k: i64 = 0;
         while k < n {
             let rem = n - k;
             let dp = doff + k;
             let sp = soff + k;
-            let bits = (dp as% u64) | (sp as% u64) | 16u64;
+            let ku = k as% u64;
+            let bits = (dbias +% ku) | (sbias +% ku) | 16u64;
             let mut al = bits.ctz();
             if al > 4 { al = 4; }
             if al == 4 && rem >= 32 && dp >= -1024 && dp <= 1008 && (dp % 16) == 0 && sp >= -1024 && sp <= 1008 && (sp % 16) == 0 {
@@ -1116,11 +1122,12 @@ impl Cg {
             obase = s17();
             ooff = 0;
         }
+        let base_bias = if need_base && n > 128 then (off as% u64) +% (((n / 32) * 32) as% u64) else (off as% u64);
         let mut k: i64 = 0;
         while k < on {
             let rem = on - k;
             let op = ooff + k;
-            let bits = (op as% u64) | 8u64;
+            let bits = (base_bias +% (k as% u64)) | 8u64;
             let mut al = bits.ctz();
             if al > 3 { al = 3; }
             if al == 3 && rem >= 16 && op >= -512 && op <= 504 && (op % 8) == 0 {
