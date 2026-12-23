@@ -115,6 +115,7 @@ import std.thread;
 import std.time;
 import std.vec;
 
+const UNNECESSARY: u16 = 216;
 pub const D_TOKENS: u32 = dump.D_TOKENS;
 pub const D_ITEMS: u32 = dump.D_ITEMS;
 pub const D_AST: u32 = dump.D_AST;
@@ -1630,6 +1631,14 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     return run_set(cli, fl, set, target, reach.Bodies.All).unwrap();
 }
 
+fn in_graph_order(d: &diag.Diags, at: usize) -> bool {
+    for k in at..d.len() {
+        let code = d.code.as_slice()[k];
+        if code != recursion.LONE && code != UNNECESSARY { return true; }
+    }
+    return false;
+}
+
 pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &files.Target, bodies: reach.Bodies) -> Option<BuildOut> {
     let target_row = bytes.target_row(target.name.as_bytes());
     let x86 = target.alias.as_bytes()[0] == 120;
@@ -1774,6 +1783,7 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
     let mut kept_gpu = lw_gpu.GpuData.empty();
     let mut stack_out = vec.Vec::<u8>.new();
     let mut before_graph = d.len();
+    let mut by_graph = false;
     match &mut tc {
         Option.Some(c) => {
             let st = built.unwrap();
@@ -1892,11 +1902,7 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
                 }
             }
             if lib && !dp.fired() && !cg.capped { lib_check.check(&mut d, &lib_check.Src.{ fl: fl, md: &md, ds: &ds, sg: &sg, nm: &nm, lx: &lx, set: set, toks: &toks }, &cg); }
-            let before_rec = d.len();
             let (fx, rec_short, lone_short) = recursion.check_all_except(&mut d, &cg, &sg, &ds, &md, &nm, &lx, set, &toks, kr.in_device.as_slice());
-            for k in before_rec..d.len() {
-                if d.code.as_slice()[k] == recursion.LONE { before_graph = before_graph + 1; }
-            }
             rec_fx = fx;
             stats.mark_timed(dump_stats.S_CALLGRAPH, &mut clock, cg.nodes() as u64);
             d.close_stage(diag.AT_CALLGRAPH);
@@ -1911,9 +1917,9 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
             stats.mark_timed(dump_stats.S_INHERITED, &mut clock, cg.nodes() as u64);
             d.close_stage(diag.AT_INHERITED);
             let pre_main = d.order(ft.rank.as_slice());
-            let graph_diags = d.len() - before_graph;
+            by_graph = in_graph_order(&d, before_graph);
             if cli.is_build && !d.has_errors(pre_main.as_slice()) { emit_no_main(&mut d, &lib_check.Src.{ fl: fl, md: &md, ds: &ds, sg: &sg, nm: &nm, lx: &lx, set: set, toks: &toks }, is_wasm); }
-            before_graph = d.len() - graph_diags;
+            before_graph = d.len();
             let so_far = d.order(ft.rank.as_slice());
             let err_now = d.has_errors(so_far.as_slice());
             let body_err = effects_ir.any_body_error(c);
@@ -2078,7 +2084,7 @@ pub fn run_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &
         return Option.Some(BuildOut.{ code: fmt_cmd.EXIT_USAGE, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: Option.None, loops: Option.None, dup: Option.None, lines: vec.Vec::<u8>.new(), stats: stats, shown: n_shown, observed: observed, tests: harness.TestSet.new(), fixes: diag_out.Fixes.new() });
     }
     let final_code = resolve_status(cli.is_build || cli.tests, cli.conformance, no_lib.as_str(), sigs_ok, over, has_errs, worded, borrow_unsolved, mir_ice, mir_unsup, mir_unk, mir_why.as_str(), unk_why.as_str(), typeck_gap, &short, lir_state, lir_stage.as_str(), lir_msg.as_slice(), ir_err_code, ir_err.as_slice(), not_run.as_str(), &mut err_buf);
-    if part && (ds.missed() || d.len() != before_graph || (final_code != fmt_cmd.EXIT_OK && final_code != fmt_cmd.EXIT_USER)) { return Option.None; }
+    if part && (ds.missed() || by_graph || in_graph_order(&d, before_graph) || (final_code != fmt_cmd.EXIT_OK && final_code != fmt_cmd.EXIT_USER)) { return Option.None; }
     // the summary's lines, left out under `--diagnostics json`
     let mut lines_out = vec.Vec::<u8>.new();
     if cli.summary && !cli.json {
