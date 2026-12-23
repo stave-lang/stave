@@ -1,0 +1,36 @@
+//~ ARGS --release
+//~ EXIT 101
+//~ STDOUT release_scalar_trap_order.stdout
+//~ STDERR-CONTAINS "panic: Bounds at release_scalar_trap_order.stv:18:25"
+import std.io;
+
+enum Step {
+    Go(usize),
+    Stop,
+}
+
+fn step(i: usize, n: usize) -> Step {
+    return if i <= n then Step.Go(i) else Step.Stop;
+}
+
+fn read(xs: &[u32], i: usize) -> u32 {
+    return match step(i, xs.len()) {
+        Step.Go(k) => xs[k],
+        Step.Stop => 0,
+    };
+}
+
+rec fn keep<T: Copy>(x: T, n: u32) -> T {
+    return if n == 0 then x else keep(x, n - 1);
+}
+
+fn main() -> i32 {
+    let xs = [5u32, 6, 7];
+    let at = [2usize, 4, 0, 3, 1];
+    for i in 0..5usize {
+        let k = keep(at[i], 3);
+        let x = read(&xs, k);
+        io.print(f"{k} {x}\n");
+    }
+    return 0;
+}
