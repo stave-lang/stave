@@ -2155,12 +2155,27 @@ fn match_shifted_addsub(g: &cg.Cg, c: u32) -> Option<Fusion> {
     }
 }
 
+fn vec_mem_size(size: u8) -> Option<inst.VecSize> {
+    if size == 16 { return Option.Some(inst.VecSize.Q); }
+    if size == 8 { return Option.Some(inst.VecSize.D); }
+    if size == 4 { return Option.Some(inst.VecSize.S); }
+    return Option.None;
+}
+
 fn mem_access_scale(g: &cg.Cg, t: abi.Ty) -> Option<u32> {
-    return match t {
-        abi.Ty.Sc(s) => Option.Some(if s.is_fp() then cg.vec_size(s.vsize_code()).scale() else cg.mem_size(s.msize_code()).scale()),
-        abi.Ty.Vec(vt) => if g.vregs() && vt.size >= 4 then Option.Some(cg.vec_size(vt.home_vsize()).scale()) else Option.None,
-        _ => Option.None,
-    };
+    match t {
+        abi.Ty.Sc(s) => {
+            return Option.Some(if s.is_fp() then cg.vec_size(s.vsize_code()).scale() else cg.mem_size(s.msize_code()).scale());
+        }
+        abi.Ty.Vec(vt) => {
+            if !g.vregs() { return Option.None; }
+            match vec_mem_size(vt.size) {
+                Option.Some(vs) => { return Option.Some(vs.scale()); }
+                Option.None => { return Option.None; }
+            }
+        }
+        _ => { return Option.None; }
+    }
 }
 
 fn match_mem_idx(g: &cg.Cg, c: u32) -> Option<Fusion> {
@@ -2423,11 +2438,83 @@ fn defer_opnd_last_uses(g: &mut cg.Cg, p: u32, c: u32) {
     }
 }
 
-fn release_if_uses_eq(g: &mut cg.Cg, o: cg.Opnd, want: u8) {
+fn inst_reads_val(g: &cg.Cg, k: u32, v: u32) -> bool {
+    let a = g.args(k);
+    for oi in 0..a.n {
+        let idx = (a.lo + oi) as usize;
+        if g.m.opnd_kind.as_slice()[idx] == model.O_VALUE && g.m.opnd_id.as_slice()[idx] == v {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn has_use_after_consumer(g: &cg.Cg, c: u32, v: u32) -> bool {
+    let (ok, blk, il, ih) = cur_block_span(g);
+    if !ok { return true; }
+    let vi = v as usize;
+    let mut need_direct = true;
+    if vi < g.an.def_blk.len() && vi < g.an.last_at.len() && g.an.def_blk.as_slice()[vi] == blk {
+        let la = g.an.last_at.as_slice()[vi];
+        if la == analysis.TERM_ROW || (la != cg.NONE && la > c) {
+            return true;
+        }
+        need_direct = false;
+    }
+    if need_direct {
+        let mut j = c + 1;
+        while j < ih {
+            if inst_reads_val(g, j, v) { return true; }
+            j = j + 1;
+        }
+        let b = (g.blk_lo as usize) + (blk as usize);
+        let top = g.m.blk_topnd.as_slice()[b];
+        if top != cg.NONE {
+            let ti = top as usize;
+            if g.m.opnd_kind.as_slice()[ti] == model.O_VALUE && g.m.opnd_id.as_slice()[ti] == v {
+                return true;
+            }
+        }
+        let tl = g.m.blk_tgt_lo.as_slice()[b] as usize;
+        let tn = g.m.blk_tgt_n.as_slice()[b] as usize;
+        for t in tl..tl + tn {
+            let ol = g.m.tgt_opnd_lo.as_slice()[t] as usize;
+            let on = g.m.tgt_opnd_n.as_slice()[t] as usize;
+            for oi in ol..ol + on {
+                if g.m.opnd_kind.as_slice()[oi] == model.O_VALUE && g.m.opnd_id.as_slice()[oi] == v {
+                    return true;
+                }
+            }
+        }
+        let f = g.fused_of(blk as usize);
+        if f != cg.NONE && inst_reads_val(g, f, v) { return true; }
+    }
+    let q_lo = if c - il > FUSE_WINDOW then c - FUSE_WINDOW else il;
+    let mut q = q_lo;
+    while q < c {
+        if is_deferrable_op(g.op(q)) && inst_reads_val(g, q, v) {
+            match fused_consumer(g, q) {
+                Option.Some(c2) => {
+                    if c2 > c { return true; }
+                }
+                Option.None => {}
+            }
+        }
+        q = q + 1;
+    }
+    return false;
+}
+
+fn release_deferred_opnd(g: &mut cg.Cg, c: u32, o: cg.Opnd, fast_uses: u8) {
     if o.kind != model.O_VALUE { return; }
     let vi = o.id as usize;
-    if vi >= g.an.uses.len() || vi >= g.an.end.len() { return; }
-    if g.owned(o.id).is_none() && g.an.end.as_slice()[vi] == g.cur && g.an.uses.as_slice()[vi] == want {
+    if vi >= g.an.end.len() || g.an.end.as_slice()[vi] != g.cur { return; }
+    if g.owned(o.id).is_some() { return; }
+    if vi < g.an.uses.len() && g.an.uses.as_slice()[vi] == fast_uses {
+        g.release(o.id);
+        return;
+    }
+    if !has_use_after_consumer(g, c, o.id) {
         g.release(o.id);
     }
 }
@@ -2442,7 +2529,7 @@ fn emit_fusion(g: &mut cg.Cg, i: u32, m: Fusion) -> Result<(), cg.Fault> {
             let rd = g.def_g(v)?;
             let w = if s.bits() == 32 then cg.W else cg.X;
             cg.ck(g.a.shift_imm(inst.Shift.Ror, w, rd, rx, r_amt))?;
-            release_if_uses_eq(g, x, 2u8);
+            release_deferred_opnd(g, i, x, 2u8);
             return Result.Ok(());
         }
         Fusion.Bitfield.{ x, lsb, width, signed, p: _, s } => {
@@ -2455,7 +2542,7 @@ fn emit_fusion(g: &mut cg.Cg, i: u32, m: Fusion) -> Result<(), cg.Fault> {
                 let w = if s.bits() <= 32 then cg.W else cg.X;
                 cg.ck(g.a.ubfx(w, rd, rx, lsb, width))?;
             }
-            release_if_uses_eq(g, x, 1u8);
+            release_deferred_opnd(g, i, x, 1u8);
             return Result.Ok(());
         }
         Fusion.ShiftedLogic.{ other, x, sh, amt, p: _, s } => {
@@ -2474,7 +2561,7 @@ fn emit_fusion(g: &mut cg.Cg, i: u32, m: Fusion) -> Result<(), cg.Fault> {
             if is_lsl && (bits < 32 || (bits == 32 && s.signed())) {
                 cast.norm(g, rd, s)?;
             }
-            release_if_uses_eq(g, x, 1u8);
+            release_deferred_opnd(g, i, x, 1u8);
             return Result.Ok(());
         }
         Fusion.ShiftedAddSub.{ other, x, sh, amt, p: _, s } => {
@@ -2504,7 +2591,7 @@ fn emit_fusion(g: &mut cg.Cg, i: u32, m: Fusion) -> Result<(), cg.Fault> {
                     cast.range_check(g, rd, s, l)?;
                 }
             }
-            release_if_uses_eq(g, x, 1u8);
+            release_deferred_opnd(g, i, x, 1u8);
             return Result.Ok(());
         }
         Fusion.MaddSub.{ sub, rn, rm, ra, p: _, s } => {
@@ -2521,8 +2608,8 @@ fn emit_fusion(g: &mut cg.Cg, i: u32, m: Fusion) -> Result<(), cg.Fault> {
                 cg.ck(g.a.madd(w, rd, r_n, r_m, r_ra))?;
             }
             if !(bits == 32 && !s.signed()) { cast.norm(g, rd, s)?; }
-            release_if_uses_eq(g, rn, 1u8);
-            release_if_uses_eq(g, rm, 1u8);
+            release_deferred_opnd(g, i, rn, 1u8);
+            release_deferred_opnd(g, i, rm, 1u8);
             return Result.Ok(());
         }
         Fusion.MemIdx.{ base, idx, stride: _, is_off, off, scaled, p: _ } => {
@@ -2598,8 +2685,13 @@ fn emit_fusion(g: &mut cg.Cg, i: u32, m: Fusion) -> Result<(), cg.Fault> {
                         }
                     }
                     abi.Ty.Vec(vt) => {
+                        let mut vs = inst.VecSize.Q;
+                        match vec_mem_size(vt.size) {
+                            Option.Some(s) => { vs = s; }
+                            Option.None => { return Result.Err(cg.bad("indexed vector load size")); }
+                        }
                         let rd = g.dst_vec(v)?;
-                        cg.ck(g.a.ldr_fp(cg.vec_size(vt.home_vsize()), rd, ad))?;
+                        cg.ck(g.a.ldr_fp(vs, rd, ad))?;
                         let is_mask = match vt.kind {
                             abi.LaneKind.Mask => true,
                             _ => false,
@@ -2654,14 +2746,19 @@ fn emit_fusion(g: &mut cg.Cg, i: u32, m: Fusion) -> Result<(), cg.Fault> {
                         }
                     }
                     abi.Ty.Vec(vt) => {
+                        let mut vs = inst.VecSize.Q;
+                        match vec_mem_size(vt.size) {
+                            Option.Some(s) => { vs = s; }
+                            Option.None => { return Result.Err(cg.bad("indexed vector store size")); }
+                        }
                         let vv = g.use_vec(val, vt)?;
-                        cg.ck(g.a.str_fp(cg.vec_size(vt.home_vsize()), vv, ad))?;
+                        cg.ck(g.a.str_fp(vs, vv, ad))?;
                     }
                     _ => { return Result.Err(cg.bad("indexed store type")); }
                 }
             }
-            if !is_mem_base { release_if_uses_eq(g, base, 1u8); }
-            if !is_off { release_if_uses_eq(g, idx, 1u8); }
+            if !is_mem_base { release_deferred_opnd(g, i, base, 1u8); }
+            if !is_off { release_deferred_opnd(g, i, idx, 1u8); }
             return Result.Ok(());
         }
     }
