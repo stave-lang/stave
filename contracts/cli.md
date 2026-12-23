@@ -519,7 +519,8 @@ Common flags come after the subcommand (`stave build --release`, not `stave --re
 - `--diagnostics human|json`: JSON emits one object per line following `diagnostics.schema.json`.
 - `--timings`: per-stage wall time and throughput on stderr, in execution order, naming the
   compiler (`compiler: cpu` or `compiler: gpu (<device>)`), `total`, and under `--diagnostics json`
-  one `{"kind":"timings",...}` line.
+  one `{"kind":"timings",...}` line. The counts are of what the run did: a check or a build leaves
+  out the library bodies its program can not reach, while a `--dump` run takes every body.
 - Scalar emulation of `unavailable` operations uses `emulate { }`; every class U op prints
   `emulated: <file>:<line>:<col>: <op> on <type> (<target>)` before the summary line.
 - Stack bounds of a CPU executable print after `emulated:`: `stack: main: <n> bytes`, plus per
