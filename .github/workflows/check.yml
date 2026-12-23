@@ -97,9 +97,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        step: [check-gates-rest, stage1-guards, stage1-conformance, stage1-gate, stage1-test, stage1-ir-gate 1/2, stage1-ir-gate 2/2, stage1-opt-gate, stage1-selfhost-gate, stage1-run-test-gate, stage1-dump-goldens, stage1-be-gate obj objdyn plan layout x64fn x64mod, stage1-be-gate irbuild, stage1-be-gate stack, stage1-be-gate x64enc x64vex x64evex, stage1-be-gate a64mod a64fn a64run, stage1-be-gate a64enc a64simd, wasm-gate, native-lib-gate, differential]
+        step: [check-gates-rest, stage1-guards, stage1-conformance, stage1-gate, stage1-test, stage1-ir-gate 1/2, stage1-ir-gate 2/2, stage1-opt-gate, stage1-selfhost-gate, stage1-run-test-gate, stage1-be-gate --shard 1/2 obj objdyn plan layout x64fn x64mod, stage1-be-gate --shard 2/2 obj objdyn plan layout x64fn x64mod, stage1-be-gate irbuild, stage1-be-gate --shard 1/2 stack, stage1-be-gate --shard 2/2 stack, stage1-be-gate x64enc x64vex x64evex a64enc a64simd, stage1-be-gate a64mod a64fn a64run, wasm-gate, native-lib-gate, differential]
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - if: needs.seed.result == 'success'
         uses: actions/download-artifact@v4
         with:
@@ -114,16 +116,28 @@ jobs:
             echo "STAVE_BETOOL_BIN=$PWD/target/seed-bin/betool"
             echo "STAVE_IRMUT_BIN=$PWD/target/seed-bin/irmut"
           } >> "$GITHUB_ENV"
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-user binutils-aarch64-linux-gnu
+      - if: matrix.step == 'stage1-opt-gate' || matrix.step == 'stage1-be-gate a64mod a64fn a64run' || matrix.step == 'differential'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-user
       - if: matrix.step == 'native-lib-gate'
         run: |
-          sudo apt-get install -y --no-install-recommends mold lld
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-user mold lld
           echo NL_ALL_LINKERS=1 >> "$GITHUB_ENV"
-      # Beside each hash manifest the leg writes its item manifest (MANIFEST.items, the item kinds
-      # of tools/ci-step/golden-lib.sh), which the report uses to say where a dump changed.
+      - id: base
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          p=$(git rev-parse --verify -q HEAD^1) || p=""
+          echo "sha=${p:-$BASE}" >> "$GITHUB_OUTPUT"
+      - if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: target/base-golden-manifest
+          key: golden-manifest-${{ steps.base.outputs.sha }}
       - run: sh tools/ci-step/run.sh ${{ matrix.step }}
         env:
           STAVE_MANIFEST_ITEMS: "1"
+          STAVE_BASE_MANIFEST_DIR: ${{ github.event_name == 'pull_request' && format('{0}/target/base-golden-manifest', github.workspace) || '' }}
       # The hash manifests a leg wrote (target/golden-manifest/) are not compared here: each leg
       # uploads its part, and the golden-manifest job merges and reports them. A failed upload
       # only costs the report: it never fails the leg.
