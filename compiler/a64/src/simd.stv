@@ -12,6 +12,8 @@ import ir.generated.ir_text_terminals as tk;
 import ir.model;
 import ir.types;
 import ir.vtypes;
+import std.mem;
+import std.vec;
 
 const NO_SHIFT: enc.ImmShift = enc.ImmShift.Lsl(0u8);
 const BIT_ONES: u64 = 0x0101_0101_0101_0101u64;
@@ -150,19 +152,189 @@ fn high_half(g: &mut cg.Cg, rd: asm.VReg, v: asm.VReg, bytes: u32) -> Result<(),
     return cg.ck(g.a.vshift(enc.VShift.Ushr, enc.Arr.D2, rd, v, bytes * 4u32));
 }
 
-fn splat_imm(g: &mut cg.Cg, rd: asm.VReg, arr: enc.Arr, val: u64) -> Result<(), cg.Fault> {
-    cg.ck(g.a.mov_imm(cg.X, cg.s15(), val))?;
-    return cg.ck(g.a.dup_gpr(arr, rd, cg.s15()));
+enum MoviKind {
+    Imm,
+    Inv,
+    Movi2d,
+    FmovS,
+    FmovD,
 }
 
-fn mat_v(g: &mut cg.Cg, rd: asm.VReg, lo: u64, has_hi: bool, hi: u64) -> Result<(), cg.Fault> {
+impl Copy for MoviKind {}
+
+struct MoviPlan {
+    kind: MoviKind,
+    arr: enc.Arr,
+    imm8: u8,
+    shift: enc.ImmShift,
+    fval: f64,
+}
+
+impl Copy for MoviPlan {}
+
+pub fn splat_bits(arr: enc.Arr, val: u64) -> (u64, bool, u64) {
+    let w = val & 0xffff_ffffu64;
+    let lo = match arr.lane() {
+        enc.Lane.B => (val & 0xffu64) *% 0x0101_0101_0101_0101u64,
+        enc.Lane.H => (val & 0xffffu64) *% 0x0001_0001_0001_0001u64,
+        enc.Lane.S => w | (w << 32u64),
+        enc.Lane.D => val,
+    };
+    let has_hi = arr.is_q();
+    return (lo, has_hi, if has_hi then lo else 0u64);
+}
+
+fn match_movi(lo: u64, has_hi: bool, hi: u64) -> Option<MoviPlan> {
+    if has_hi && lo != hi { return Option.None; }
+    let b0 = lo & 0xffu64;
+    if lo == b0 *% 0x0101_0101_0101_0101u64 {
+        return Option.Some(MoviPlan.{
+            kind: MoviKind.Imm,
+            arr: if has_hi then enc.Arr.B16 else enc.Arr.B8,
+            imm8: b0 as% u8,
+            shift: NO_SHIFT,
+            fval: 0.0,
+        });
+    }
+    let h0 = lo & 0xffffu64;
+    if lo == h0 *% 0x0001_0001_0001_0001u64 {
+        let ha = if has_hi then enc.Arr.H8 else enc.Arr.H4;
+        if (h0 & 0xff00u64) == 0u64 {
+            return Option.Some(MoviPlan.{ kind: MoviKind.Imm, arr: ha, imm8: h0 as% u8, shift: enc.ImmShift.Lsl(0u8), fval: 0.0 });
+        }
+        if (h0 & 0x00ffu64) == 0u64 {
+            return Option.Some(MoviPlan.{ kind: MoviKind.Imm, arr: ha, imm8: (h0 >> 8u64) as% u8, shift: enc.ImmShift.Lsl(8u8), fval: 0.0 });
+        }
+        let nh = (~h0) & 0xffffu64;
+        if (nh & 0xff00u64) == 0u64 {
+            return Option.Some(MoviPlan.{ kind: MoviKind.Inv, arr: ha, imm8: nh as% u8, shift: enc.ImmShift.Lsl(0u8), fval: 0.0 });
+        }
+        if (nh & 0x00ffu64) == 0u64 {
+            return Option.Some(MoviPlan.{ kind: MoviKind.Inv, arr: ha, imm8: (nh >> 8u64) as% u8, shift: enc.ImmShift.Lsl(8u8), fval: 0.0 });
+        }
+    }
+    let w0 = lo & 0xffff_ffffu64;
+    if lo == (w0 | (w0 << 32u64)) {
+        let sa = if has_hi then enc.Arr.S4 else enc.Arr.S2;
+        let shifts: [u8; 4] = [0u8, 8u8, 16u8, 24u8];
+        for k in 0..4usize {
+            let sh = shifts[k];
+            let m = 0xffu64 << (sh as u64);
+            if (w0 & ~m) == 0u64 {
+                return Option.Some(MoviPlan.{ kind: MoviKind.Imm, arr: sa, imm8: (w0 >> (sh as u64)) as% u8, shift: enc.ImmShift.Lsl(sh), fval: 0.0 });
+            }
+        }
+        if (w0 & 0xffff_0000u64) == 0u64 && (w0 & 0xffu64) == 0xffu64 {
+            return Option.Some(MoviPlan.{ kind: MoviKind.Imm, arr: sa, imm8: (w0 >> 8u64) as% u8, shift: enc.ImmShift.Msl(8u8), fval: 0.0 });
+        }
+        if (w0 & 0xff00_0000u64) == 0u64 && (w0 & 0xffffu64) == 0xffffu64 {
+            return Option.Some(MoviPlan.{ kind: MoviKind.Imm, arr: sa, imm8: (w0 >> 16u64) as% u8, shift: enc.ImmShift.Msl(16u8), fval: 0.0 });
+        }
+        let nw = (~w0) & 0xffff_ffffu64;
+        for k in 0..4usize {
+            let sh = shifts[k];
+            let m = 0xffu64 << (sh as u64);
+            if (nw & ~m) == 0u64 {
+                return Option.Some(MoviPlan.{ kind: MoviKind.Inv, arr: sa, imm8: (nw >> (sh as u64)) as% u8, shift: enc.ImmShift.Lsl(sh), fval: 0.0 });
+            }
+        }
+        if (nw & 0xffff_0000u64) == 0u64 && (nw & 0xffu64) == 0xffu64 {
+            return Option.Some(MoviPlan.{ kind: MoviKind.Inv, arr: sa, imm8: (nw >> 8u64) as% u8, shift: enc.ImmShift.Msl(8u8), fval: 0.0 });
+        }
+        if (nw & 0xff00_0000u64) == 0u64 && (nw & 0xffffu64) == 0xffffu64 {
+            return Option.Some(MoviPlan.{ kind: MoviKind.Inv, arr: sa, imm8: (nw >> 16u64) as% u8, shift: enc.ImmShift.Msl(16u8), fval: 0.0 });
+        }
+        let fs = mem.f32_from_bits(w0 as% u32) as f64;
+        if fs == fs && asm.encode_fp8(fs).is_some() && (mem.f32_bits(fs as~ f32) as u64) == w0 {
+            return Option.Some(MoviPlan.{ kind: MoviKind.FmovS, arr: sa, imm8: 0u8, shift: NO_SHIFT, fval: fs });
+        }
+    }
+    if has_hi {
+        let mut all_mask = true;
+        for k in 0u64..8u64 {
+            let b = (lo >> (8u64 * k)) & 0xffu64;
+            if b != 0u64 && b != 0xffu64 {
+                all_mask = false;
+                break;
+            }
+        }
+        if all_mask {
+            return Option.Some(MoviPlan.{ kind: MoviKind.Movi2d, arr: enc.Arr.D2, imm8: 0u8, shift: NO_SHIFT, fval: 0.0 });
+        }
+        let fd = mem.f64_from_bits(lo);
+        if fd == fd && asm.encode_fp8(fd).is_some() && mem.f64_bits(fd) == lo {
+            return Option.Some(MoviPlan.{ kind: MoviKind.FmovD, arr: enc.Arr.D2, imm8: 0u8, shift: NO_SHIFT, fval: fd });
+        }
+    }
+    return Option.None;
+}
+
+pub fn is_movi(lo: u64, has_hi: bool, hi: u64) -> bool {
+    return match_movi(lo, has_hi, hi).is_some();
+}
+
+fn splat_imm(g: &mut cg.Cg, rd: asm.VReg, arr: enc.Arr, val: u64) -> Result<(), cg.Fault> {
+    let (lo, has_hi, hi) = splat_bits(arr, val);
+    return mat_v(g, rd, lo, has_hi, hi);
+}
+
+pub fn mat_v(g: &mut cg.Cg, rd: asm.VReg, lo: u64, has_hi: bool, hi: u64) -> Result<(), cg.Fault> {
+    match match_movi(lo, has_hi, hi) {
+        Option.Some(p) => {
+            return match p.kind {
+                MoviKind.Imm => cg.ck(g.a.movi(p.arr, rd, p.imm8, p.shift)),
+                MoviKind.Inv => cg.ck(g.a.mvni(p.arr, rd, p.imm8, p.shift)),
+                MoviKind.Movi2d => cg.ck(g.a.movi_2d(rd, lo)),
+                MoviKind.FmovS | MoviKind.FmovD => cg.ck(g.a.fmov_vec(p.arr, rd, p.fval)),
+            };
+        }
+        Option.None => {}
+    }
+    let chi = if has_hi then hi else 0u64;
+    match g.add_lit(if has_hi then 16u8 else 8u8, lo, chi) {
+        Option.Some(lbl) => {
+            return cg.ck(g.a.ldr_fp_lit(if has_hi then inst.VecSize.Q else inst.VecSize.D, rd, lbl));
+        }
+        Option.None => {}
+    }
     cg.ck(g.a.mov_imm(cg.X, cg.s15(), lo))?;
+    if has_hi && lo == hi {
+        return cg.ck(g.a.dup_gpr(enc.Arr.D2, rd, cg.s15()));
+    }
     cg.ck(g.a.fmov_from_gpr(asm.Fp.D, rd, cg.s15()))?;
     if has_hi {
         cg.ck(g.a.mov_imm(cg.X, cg.s15(), hi))?;
         cg.ck(g.a.ins_gpr(enc.Lane.D, rd, 1u32, cg.s15()))?;
     }
     return Result.Ok(());
+}
+
+fn const_vec(g: &mut cg.Cg, lo: u64, has_hi: bool, hi: u64) -> Result<asm.VReg, cg.Fault> {
+    let kind = if has_hi then cg.CK_VEC128 else cg.CK_VEC64;
+    let chi = if has_hi then hi else 0u64;
+    match g.find_const_f(kind, lo, chi) {
+        Option.Some(cr) => { return Result.Ok(cg.vr(cr)); }
+        Option.None => {}
+    }
+    if g.rel {
+        match g.alloc_const_f_slot() {
+            Option.Some(cr) => {
+                let r = cg.vr(cr);
+                mat_v(g, r, lo, has_hi, chi)?;
+                g.record_const_f(cr, kind, lo, chi);
+                return Result.Ok(r);
+            }
+            Option.None => {}
+        }
+    }
+    let r = g.tmp_f()?;
+    mat_v(g, r, lo, has_hi, chi)?;
+    return Result.Ok(r);
+}
+
+fn const_splat(g: &mut cg.Cg, arr: enc.Arr, val: u64) -> Result<asm.VReg, cg.Fault> {
+    let (lo, has_hi, hi) = splat_bits(arr, val);
+    return const_vec(g, lo, has_hi, hi);
 }
 
 fn int_minmax(g: &mut cg.Cg, max: bool, vt: abi.VTy, rd: asm.VReg, a: asm.VReg, b: asm.VReg) -> Result<(), cg.Fault> {
@@ -211,10 +383,25 @@ fn narrow(g: &mut cg.Cg, op0: enc.Narrow, op1: enc.Narrow, fl: u8, tl: u8, rd: a
 
 fn clamp_smax(g: &mut cg.Cg, arr: enc.Arr, r: asm.VReg) -> Result<(), cg.Fault> {
     let m = g.tmp_f()?;
-    let max = g.tmp_f()?;
     cg.ck(g.a.vcmp_zero(enc.CmpZ.Lt, arr, m, r))?;
-    cg.ck(g.a.movi(enc.Arr.B16, max, 0xffu8, NO_SHIFT))?;
-    cg.ck(g.a.vshift(enc.VShift.Ushr, arr, max, max, 1u32))?;
+    let mut max = asm.VReg.vn(0u8);
+    match arr.lane() {
+        enc.Lane.B => {
+            max = g.tmp_f()?;
+            cg.ck(g.a.movi(arr, max, 0x7fu8, NO_SHIFT))?;
+        }
+        enc.Lane.H => {
+            max = g.tmp_f()?;
+            cg.ck(g.a.mvni(arr, max, 0x80u8, enc.ImmShift.Lsl(8u8)))?;
+        }
+        enc.Lane.S => {
+            max = g.tmp_f()?;
+            cg.ck(g.a.mvni(arr, max, 0x80u8, enc.ImmShift.Lsl(24u8)))?;
+        }
+        enc.Lane.D => {
+            max = const_splat(g, arr, 0x7fff_ffff_ffff_ffffu64)?;
+        }
+    }
     return cg.ck(g.a.vlogic(enc.VLogic.Bit, enc.Arr.B16, r, max, m));
 }
 
@@ -262,16 +449,37 @@ fn emit_splat(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     let res = g.ins_res(i);
     let vt = vec_ty(g.cx.ty(g.ins_ty(i)))?;
     let a0 = g.arg(args, 0u32)?;
+    let arr = arr_of(vt);
+    match g.scalar_const_bits(a0) {
+        Option.Some(bits) => {
+            let (lo, has_hi, hi) = splat_bits(arr, bits);
+            if !is_movi(lo, has_hi, hi) {
+                let kind = if has_hi then cg.CK_VEC128 else cg.CK_VEC64;
+                match g.find_const_f(kind, lo, hi) {
+                    Option.Some(cr) => {
+                        let rd = g.dst_vec(res)?;
+                        g.vec_move(rd, cg.vr(cr), vt)?;
+                        return set_v(g, res, rd);
+                    }
+                    Option.None => {}
+                }
+            }
+            let rd = g.dst_vec(res)?;
+            splat_imm(g, rd, arr, bits)?;
+            return set_v(g, res, rd);
+        }
+        Option.None => {}
+    }
     let sc = vt.sc();
     let mut rd = asm.VReg.vn(0u8);
     if sc.is_fp() {
         let fx = g.use_f(a0, sc)?;
         rd = g.dst_vec(res)?;
-        cg.ck(g.a.dup_elem(arr_of(vt), rd, fx, 0u32))?;
+        cg.ck(g.a.dup_elem(arr, rd, fx, 0u32))?;
     } else {
         let rx = g.use_g(a0)?;
         rd = g.dst_vec(res)?;
-        cg.ck(g.a.dup_gpr(arr_of(vt), rd, rx))?;
+        cg.ck(g.a.dup_gpr(arr, rd, rx))?;
     }
     return set_v(g, res, rd);
 }
@@ -589,10 +797,9 @@ fn emit_checked(g: &mut cg.Cg, op: u16, i: u32) -> Result<(), cg.Fault> {
 // ---- division ----
 
 fn mul_hi_k(g: &mut cg.Cg, vt: abi.VTy, rd: asm.VReg, a: asm.VReg, m: u64) -> Result<(), cg.Fault> {
-    let k = g.tmp_f()?;
     let bits = abi.lane_bits(vt.lane) as u64;
     let mask = if bits >= 64u64 then 0xffff_ffff_ffff_ffffu64 else (1u64 << bits) - 1u64;
-    splat_imm(g, k, arr_of(vt), m & mask)?;
+    let k = const_splat(g, arr_of(vt), m & mask)?;
     return mul_hi(g, vt, rd, a, k);
 }
 
@@ -604,10 +811,10 @@ fn emit_div_const(g: &mut cg.Cg, i: u32, a_op: cg.Opnd, d: i64, site: u32) -> Re
     let signed = vt.signed();
     if signed && d == -1 {
         let over = g.trap(cg.PK_OVERFLOW, site);
+        let min_v = const_splat(g, arr, 1u64 << ((n - 1u32) as u64))?;
         let m = g.tmp_f()?;
         let any = g.tmp_g()?;
-        splat_imm(g, m, arr, 1u64 << ((n - 1u32) as u64))?;
-        cg.ck(g.a.vbin(enc.VBin.Cmeq, arr, m, a, m))?;
+        cg.ck(g.a.vbin(enc.VBin.Cmeq, arr, m, a, min_v))?;
         any_bits(g, any, m, vt.size as u32)?;
         cg.ck(g.a.cbnz(cg.X, any, over))?;
     }
@@ -788,14 +995,14 @@ fn emit_shift(g: &mut cg.Cg, op: u16, i: u32) -> Result<(), cg.Fault> {
     if per_lane {
         let (n, _) = use_v(g, amount)?;
         if is_wrap {
-            splat_imm(g, count, arr, bits - 1u64)?;
-            cg.ck(g.a.vlogic(enc.VLogic.And, enc.Arr.B16, count, count, n))?;
+            let mask_v = const_splat(g, arr, bits - 1u64)?;
+            cg.ck(g.a.vlogic(enc.VLogic.And, enc.Arr.B16, count, mask_v, n))?;
             if is_shr { cg.ck(g.a.vint_un(enc.VIntUn.Neg, arr, count, count))?; }
         } else {
             let l = g.trap(cg.PK_OVERFLOW, site);
+            let lim_v = const_splat(g, arr, bits)?;
             let any = g.tmp_g()?;
-            splat_imm(g, count, arr, bits)?;
-            cg.ck(g.a.vbin(enc.VBin.Cmhs, arr, count, n, count))?;
+            cg.ck(g.a.vbin(enc.VBin.Cmhs, arr, count, n, lim_v))?;
             any_bits(g, any, count, vt.size as u32)?;
             cg.ck(g.a.cbnz(cg.X, any, l))?;
             if is_shr {
@@ -860,16 +1067,16 @@ fn emit_bits(g: &mut cg.Cg, op: u16, i: u32) -> Result<(), cg.Fault> {
     let cnt = g.tmp_f()?;
     let t = g.tmp_f()?;
     let rd = g.tmp_f()?;
-    splat_imm(g, t, arr, bits - 1u64)?;
+    let mask_v = const_splat(g, arr, bits - 1u64)?;
     if op == tk.IR_T_VEC_DOT_ROTR {
         cg.ck(g.a.vint_un(enc.VIntUn.Neg, arr, cnt, n))?;
-        cg.ck(g.a.vlogic(enc.VLogic.And, enc.Arr.B16, cnt, cnt, t))?;
+        cg.ck(g.a.vlogic(enc.VLogic.And, enc.Arr.B16, cnt, cnt, mask_v))?;
     } else {
-        cg.ck(g.a.vlogic(enc.VLogic.And, enc.Arr.B16, cnt, n, t))?;
+        cg.ck(g.a.vlogic(enc.VLogic.And, enc.Arr.B16, cnt, n, mask_v))?;
     }
     cg.ck(g.a.vbin(enc.VBin.Ushl, arr, rd, a, cnt))?;
-    splat_imm(g, t, arr, bits)?;
-    cg.ck(g.a.vbin(enc.VBin.Sub, arr, t, cnt, t))?;
+    let width_v = const_splat(g, arr, bits)?;
+    cg.ck(g.a.vbin(enc.VBin.Sub, arr, t, cnt, width_v))?;
     cg.ck(g.a.vbin(enc.VBin.Ushl, arr, t, a, t))?;
     cg.ck(g.a.vlogic(enc.VLogic.Orr, enc.Arr.B16, rd, rd, t))?;
     return set_v(g, v, rd);
@@ -1036,11 +1243,10 @@ fn emit_scan(g: &mut cg.Cg, is_wrap: bool, i: u32) -> Result<(), cg.Fault> {
         }
         return set_v(g, v, rd);
     }
+    let zero = const_splat(g, enc.Arr.B16, 0u64)?;
     let rd = g.tmp_f()?;
-    let zero = g.tmp_f()?;
     let t = g.tmp_f()?;
     cg.ck(g.a.vmov(enc.Arr.B16, rd, a))?;
-    cg.ck(g.a.movi(enc.Arr.B16, zero, 0u8, NO_SHIFT))?;
     let bytes = bytes_arr(vt.size);
     let reg: u32 = if vt.size == 16 then 16u32 else 8u32;
     let mut s = vt.lane_bytes();
@@ -1221,13 +1427,200 @@ fn pack_u64_bytes(idx: &[u8; 16], at: usize) -> u64 {
     return acc;
 }
 
-fn emit_permute(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
+enum PermKind {
+    Identity,
+    DupElem,
+    Ext,
+    Rev,
+    Perm,
+    RevExt,
+    Tbl,
+}
+
+impl Copy for PermKind {}
+
+struct PermPlan {
+    kind: PermKind,
+    arr: enc.Arr,
+    perm: enc.Perm,
+    rev: enc.Rev,
+    imm: u32,
+    w0: u64,
+    has_hi: bool,
+    w1: u64,
+}
+
+impl Copy for PermPlan {}
+
+fn perm_arr(n: usize, eb: usize) -> enc.Arr {
+    if n == 16usize {
+        return if eb == 4usize then enc.Arr.S4 else if eb == 2usize then enc.Arr.H8 else enc.Arr.B16;
+    }
+    return if eb == 4usize then enc.Arr.S2 else if eb == 2usize then enc.Arr.H4 else enc.Arr.B8;
+}
+
+fn rev_src(b: usize, cb: usize, eb: usize) -> usize {
+    let base = b & ~(cb - 1usize);
+    let off = b & (cb - 1usize);
+    let lane = off / eb;
+    let byte = off % eb;
+    return base + (cb / eb - 1usize - lane) * eb + byte;
+}
+
+fn match_rev(idx: &[u8; 16], n: usize, k: usize) -> Option<(enc.Rev, enc.Arr)> {
+    let revs: [enc.Rev; 6] = [enc.Rev.R64, enc.Rev.R64, enc.Rev.R64, enc.Rev.R32, enc.Rev.R32, enc.Rev.R16];
+    let cbs: [usize; 6] = [8usize, 8usize, 8usize, 4usize, 4usize, 2usize];
+    let ebs: [usize; 6] = [4usize, 2usize, 1usize, 2usize, 1usize, 1usize];
+    for p in 0..6usize {
+        let cb = cbs[p];
+        let eb = ebs[p];
+        if cb > n { continue; }
+        let mut ok = true;
+        for b in 0..n {
+            let mid = (b + k) % n;
+            if idx[b] != (rev_src(mid, cb, eb) as% u8) {
+                ok = false;
+                break;
+            }
+        }
+        if ok { return Option.Some((revs[p], perm_arr(n, eb))); }
+    }
+    return Option.None;
+}
+
+fn permute_plan(idx: &[u8; 16], to: abi.VTy) -> PermPlan {
+    let n = to.size as usize;
+    let has_hi = to.size == 16u8;
+    let w0 = pack_u64_bytes(idx, 0usize);
+    let w1 = if has_hi then pack_u64_bytes(idx, 8usize) else 0u64;
+    let base = PermPlan.{
+        kind: PermKind.Tbl,
+        arr: bytes_arr(to.size),
+        perm: enc.Perm.Zip1,
+        rev: enc.Rev.R64,
+        imm: 0u32,
+        w0: w0,
+        has_hi: has_hi,
+        w1: w1,
+    };
+    let mut is_id = true;
+    for b in 0..n {
+        if idx[b] != (b as% u8) {
+            is_id = false;
+            break;
+        }
+    }
+    if is_id {
+        let mut p = base;
+        p.kind = PermKind.Identity;
+        return p;
+    }
+    let lbs: [usize; 4] = [8usize, 4usize, 2usize, 1usize];
+    for li in 0..4usize {
+        let lb = lbs[li];
+        if lb >= n || (n % lb) != 0usize { continue; }
+        let first = idx[0] as usize;
+        if (first % lb) != 0usize || first >= n { continue; }
+        let mut ok = true;
+        for b in 0..n {
+            if idx[b] != ((first + (b % lb)) as% u8) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            let mut p = base;
+            p.kind = PermKind.DupElem;
+            p.arr = if has_hi && lb == 8usize then enc.Arr.D2 else perm_arr(n, lb);
+            p.imm = (first / lb) as% u32;
+            return p;
+        }
+    }
+    if n == 8usize || n == 16usize {
+        let k = idx[0] as usize;
+        if k >= 1usize && k < n {
+            let mut ok = true;
+            for b in 0..n {
+                if idx[b] != (((b + k) % n) as% u8) {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let mut p = base;
+                p.kind = PermKind.Ext;
+                p.arr = bytes_arr(to.size);
+                p.imm = k as% u32;
+                return p;
+            }
+        }
+    }
+    match match_rev(idx, n, 0usize) {
+        Option.Some((rev, arr)) => {
+            let mut p = base;
+            p.kind = PermKind.Rev;
+            p.rev = rev;
+            p.arr = arr;
+            return p;
+        }
+        Option.None => {}
+    }
+    if n == 8usize || n == 16usize {
+        let ebs: [usize; 3] = [4usize, 2usize, 1usize];
+        let ops: [enc.Perm; 6] = [enc.Perm.Zip1, enc.Perm.Zip2, enc.Perm.Uzp1, enc.Perm.Uzp2, enc.Perm.Trn1, enc.Perm.Trn2];
+        for ei in 0..3usize {
+            let eb = ebs[ei];
+            let lanes = n / eb;
+            if lanes < 4usize { continue; }
+            for oi in 0..6usize {
+                let op = ops[oi];
+                let mut ok = true;
+                for b in 0..n {
+                    let j = b / eb;
+                    let c = b % eb;
+                    let sj = match op {
+                        enc.Perm.Zip1 => j / 2usize,
+                        enc.Perm.Zip2 => (lanes / 2usize) + (j / 2usize),
+                        enc.Perm.Uzp1 => (2usize * j) % lanes,
+                        enc.Perm.Uzp2 => (2usize * j + 1usize) % lanes,
+                        enc.Perm.Trn1 => j & ~1usize,
+                        enc.Perm.Trn2 => j | 1usize,
+                    };
+                    if idx[b] != ((sj * eb + c) as% u8) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    let mut p = base;
+                    p.kind = PermKind.Perm;
+                    p.perm = op;
+                    p.arr = perm_arr(n, eb);
+                    return p;
+                }
+            }
+        }
+        for k in 1..n {
+            match match_rev(idx, n, k) {
+                Option.Some((rev, arr)) => {
+                    let mut p = base;
+                    p.kind = PermKind.RevExt;
+                    p.rev = rev;
+                    p.arr = arr;
+                    p.imm = k as% u32;
+                    return p;
+                }
+                Option.None => {}
+            }
+        }
+    }
+    return base;
+}
+
+fn read_permute_idx(g: &cg.Cg, i: u32) -> Result<(abi.VTy, [u8; 16]), cg.Fault> {
     let args = g.args(i);
     if args.n < 1u32 { return Result.Err(cg.bad("missing operand")); }
-    let v = g.ins_res(i);
     let to = vec_ty(g.cx.ty(g.ins_ty(i)))?;
-    let a0 = g.arg(args, 0u32)?;
-    let (a, _) = use_v(g, a0)?;
     let w = to.lane_bytes();
     if args.n != to.lanes() + 1u32 { return Result.Err(cg.bad("vec.permute lane indices")); }
     let mut idx: [u8; 16] = [0xffu8; 16];
@@ -1242,13 +1635,238 @@ fn emit_permute(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
             idx[(j * w + c) as usize] = (k * w + c) as% u8;
         }
     }
-    let ix = g.tmp_f()?;
-    let rd = g.tmp_f()?;
-    let w0 = pack_u64_bytes(&idx, 0usize);
-    let w1 = pack_u64_bytes(&idx, 8usize);
-    mat_v(g, ix, w0, to.size == 16, w1)?;
-    cg.ck(g.a.vtbl(enc.Tbl.Tbl, bytes_arr(to.size), rd, a, 1u8, ix))?;
-    return set_v(g, v, rd);
+    return Result.Ok((to, idx));
+}
+
+fn first_n_mask(mt: abi.VTy, k: u64) -> (u64, bool, u64) {
+    let n = mt.lanes();
+    let kk = if k > (n as u64) then n else (k as% u32);
+    let w = mt.lane_bytes();
+    let fill = if w >= 8u32 then 0xffff_ffff_ffff_ffffu64 else (1u64 << ((8u32 * w) as u64)) - 1u64;
+    let mut lo: u64 = 0u64;
+    let mut hi: u64 = 0u64;
+    for j in 0u32..kk {
+        let boff = j * w;
+        if boff < 8u32 {
+            lo = lo | (fill << ((8u32 * boff) as u64));
+        } else {
+            hi = hi | (fill << ((8u32 * (boff - 8u32)) as u64));
+        }
+    }
+    let has_hi = mt.size == 16u8;
+    return (lo, has_hi, if has_hi then hi else 0u64);
+}
+
+fn iota_vec(mt: abi.VTy) -> (u64, bool, u64) {
+    let w = mt.lane_bytes();
+    let per = 8u32 / w;
+    let mut lo: u64 = 0u64;
+    let mut hi: u64 = 0u64;
+    for j in 0u32..per {
+        lo = lo | ((j as u64) << ((8u32 * w * j) as u64));
+        hi = hi | (((per + j) as u64) << ((8u32 * w * j) as u64));
+    }
+    let has_hi = mt.size == 16u8;
+    return (lo, has_hi, if has_hi then hi else 0u64);
+}
+
+pub fn collect_vec_consts(g: &cg.Cg, i: u32, weight: u32, cand_g: &mut vec.Vec<cg.HoistCandG>, cand_f: &mut vec.Vec<cg.HoistCandF>) {
+    let op = g.op(i);
+    let args = g.args(i);
+    if op == tk.IR_T_VEC_DOT_PERMUTE {
+        match read_permute_idx(g, i) {
+            Result.Ok((to, idx)) => {
+                let plan = permute_plan(&idx, to);
+                match plan.kind {
+                    PermKind.Tbl => {
+                        let kind = if plan.has_hi then cg.CK_VEC128 else cg.CK_VEC64;
+                        let cost = if is_movi(plan.w0, plan.has_hi, plan.w1) then 4u32 else 12u32;
+                        cg.bump_cand_f(cand_f, kind, plan.w0, plan.w1, weight * cost);
+                    }
+                    _ => {}
+                }
+            }
+            Result.Err(_) => {}
+        }
+        return;
+    }
+    if op == tk.IR_T_VEC_DOT_LOOKUP16 {
+        let (lo, _, hi) = splat_bits(enc.Arr.B16, 0x8fu64);
+        cg.bump_cand_f(cand_f, cg.CK_VEC128, lo, hi, weight * 3u32);
+        return;
+    }
+    if op == tk.IR_T_VEC_DOT_SPLAT && args.n == 1u32 {
+        let vt_r = vec_ty(g.cx.ty(g.ins_ty(i)));
+        match (vt_r, g.scalar_const_bits(g.opnd(args.lo))) {
+            (Result.Ok(vt), Option.Some(bits)) => {
+                let (lo, has_hi, hi) = splat_bits(arr_of(vt), bits);
+                if !is_movi(lo, has_hi, hi) {
+                    let kind = if has_hi then cg.CK_VEC128 else cg.CK_VEC64;
+                    cg.bump_cand_f(cand_f, kind, lo, hi, weight * 10u32);
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+    if op == tk.IR_T_MASK_DOT_FIRST_N && args.n == 1u32 {
+        match vec_ty(g.cx.ty(g.ins_ty(i))) {
+            Result.Ok(mt) => {
+                let a0 = g.opnd(args.lo);
+                match g.int_const(a0) {
+                    Option.Some(ic) => {
+                        if ic.hi == 0u64 {
+                            let (lo, has_hi, hi) = first_n_mask(mt, ic.lo);
+                            if !is_movi(lo, has_hi, hi) {
+                                let kind = if has_hi then cg.CK_VEC128 else cg.CK_VEC64;
+                                cg.bump_cand_f(cand_f, kind, lo, hi, weight * 8u32);
+                            }
+                        }
+                    }
+                    Option.None => {
+                        let (lo, has_hi, hi) = iota_vec(mt);
+                        let kind = if has_hi then cg.CK_VEC128 else cg.CK_VEC64;
+                        cg.bump_cand_f(cand_f, kind, lo, hi, weight * 10u32);
+                        cg.bump_cand_g(cand_g, mt.lanes() as u64, weight * 2u32);
+                    }
+                }
+            }
+            Result.Err(_) => {}
+        }
+        return;
+    }
+    if op == tk.IR_T_MASK_DOT_TO_BITS {
+        cg.bump_cand_g(cand_g, BIT_GATHER, weight * 4u32);
+        return;
+    }
+    if op == tk.IR_T_VEC_DOT_SCAN_ADD_WRAP {
+        let vt_r = vec_ty(g.cx.ty(g.ins_ty(i)));
+        match vt_r {
+            Result.Ok(_) => {
+                cg.bump_cand_f(cand_f, cg.CK_VEC128, 0u64, 0u64, weight * 2u32);
+            }
+            Result.Err(_) => {}
+        }
+        return;
+    }
+    if op == tk.IR_T_VEC_DOT_DIV_CONST && args.n == 2u32 {
+        let a_op = g.opnd(args.lo);
+        let c_op = g.opnd(args.lo + 1u32);
+        match (otype_vec(g, a_op), g.int_const(c_op)) {
+            (Result.Ok(vt), Option.Some(k)) => {
+                if vt.lane != abi.LANE_D {
+                    let bits = abi.lane_bits(vt.lane);
+                    let d = arith.IntTy.new(bits as% u8, vt.signed()).wrap(k) as% i64;
+                    if d != 0 {
+                        let arr = arr_of(vt);
+                        if vt.signed() && d == -1 {
+                            let (lo, has_hi, hi) = splat_bits(arr, 1u64 << ((bits - 1u32) as u64));
+                            cg.bump_cand_f(cand_f, if has_hi then cg.CK_VEC128 else cg.CK_VEC64, lo, hi, weight * 4u32);
+                        }
+                        let prec = if vt.signed() then bits - 1u32 else bits;
+                        let plan = divmagic.div_plan(d, bits, prec, vt.signed());
+                        let mask = if bits >= 64u32 then 0xffff_ffff_ffff_ffffu64 else (1u64 << (bits as u64)) - 1u64;
+                        let mul_m = match plan {
+                            divmagic.DivPlan.Mul.{ m, s: _ } => Option.Some(m),
+                            divmagic.DivPlan.MulAdd.{ m, s: _ } => Option.Some(m),
+                            divmagic.DivPlan.SMul.{ m, s: _, add: _, neg: _ } => Option.Some(m as% u64),
+                            _ => Option.None,
+                        };
+                        match mul_m {
+                            Option.Some(m) => {
+                                let (lo, has_hi, hi) = splat_bits(arr, m & mask);
+                                cg.bump_cand_f(cand_f, if has_hi then cg.CK_VEC128 else cg.CK_VEC64, lo, hi, weight * 8u32);
+                            }
+                            Option.None => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+    if op == tk.IR_T_VEC_DOT_SHL || op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP || op == tk.IR_T_VEC_DOT_SHR_DOT_WRAP {
+        if args.n == 2u32 {
+            let t = g.ins_ty(i);
+            let amount = g.opnd(args.lo + 1u32);
+            let per_lane = amount.kind == model.O_VALUE && g.val_tid(amount.id) == t;
+            if per_lane {
+                match vec_ty(g.cx.ty(t)) {
+                    Result.Ok(vt) => {
+                        let bits = abi.lane_bits(vt.lane) as u64;
+                        let is_wrap = op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP || op == tk.IR_T_VEC_DOT_SHR_DOT_WRAP;
+                        let (lo, has_hi, hi) = splat_bits(arr_of(vt), if is_wrap then bits - 1u64 else bits);
+                        cg.bump_cand_f(cand_f, if has_hi then cg.CK_VEC128 else cg.CK_VEC64, lo, hi, weight * 4u32);
+                    }
+                    Result.Err(_) => {}
+                }
+            }
+        }
+        return;
+    }
+    if op == tk.IR_T_VEC_DOT_ROTL || op == tk.IR_T_VEC_DOT_ROTR {
+        match vec_ty(g.cx.ty(g.ins_ty(i))) {
+            Result.Ok(vt) => {
+                let bits = abi.lane_bits(vt.lane) as u64;
+                let arr = arr_of(vt);
+                let (lo1, has_hi, hi1) = splat_bits(arr, bits - 1u64);
+                let (lo2, _, hi2) = splat_bits(arr, bits);
+                let kind = if has_hi then cg.CK_VEC128 else cg.CK_VEC64;
+                cg.bump_cand_f(cand_f, kind, lo1, hi1, weight * 4u32);
+                cg.bump_cand_f(cand_f, kind, lo2, hi2, weight * 4u32);
+            }
+            Result.Err(_) => {}
+        }
+    }
+}
+
+fn emit_permute(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
+    let args = g.args(i);
+    let (to, idx) = read_permute_idx(g, i)?;
+    let v = g.ins_res(i);
+    let a0 = g.arg(args, 0u32)?;
+    let (a, _) = use_v(g, a0)?;
+    let plan = permute_plan(&idx, to);
+    match plan.kind {
+        PermKind.Identity => {
+            let rd = g.dst_vec(v)?;
+            g.vec_move(rd, a, to)?;
+            return set_v(g, v, rd);
+        }
+        PermKind.DupElem => {
+            let rd = g.dst_vec(v)?;
+            cg.ck(g.a.dup_elem(plan.arr, rd, a, plan.imm))?;
+            return set_v(g, v, rd);
+        }
+        PermKind.Ext => {
+            let rd = g.dst_vec(v)?;
+            cg.ck(g.a.vext(plan.arr, rd, a, a, plan.imm))?;
+            return set_v(g, v, rd);
+        }
+        PermKind.Rev => {
+            let rd = g.dst_vec(v)?;
+            cg.ck(g.a.vrev(plan.rev, plan.arr, rd, a))?;
+            return set_v(g, v, rd);
+        }
+        PermKind.Perm => {
+            let rd = g.dst_vec(v)?;
+            cg.ck(g.a.vperm(plan.perm, plan.arr, rd, a, a))?;
+            return set_v(g, v, rd);
+        }
+        PermKind.RevExt => {
+            let rd = g.dst_vec(v)?;
+            cg.ck(g.a.vrev(plan.rev, plan.arr, rd, a))?;
+            cg.ck(g.a.vext(bytes_arr(to.size), rd, rd, rd, plan.imm))?;
+            return set_v(g, v, rd);
+        }
+        PermKind.Tbl => {
+            let ix = const_vec(g, plan.w0, plan.has_hi, plan.w1)?;
+            let rd = g.dst_vec(v)?;
+            cg.ck(g.a.vtbl(enc.Tbl.Tbl, bytes_arr(to.size), rd, a, 1u8, ix))?;
+            return set_v(g, v, rd);
+        }
+    }
 }
 
 fn emit_lookup(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
@@ -1290,8 +1908,6 @@ fn emit_lookup(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     return set_v(g, v, rd);
 }
 
-// `vec.lookup16`: the indices keep bit 7 and their low four bits (`and` with 0x8f), so `tbl`,
-// which gives 0 for an index from 16 on, gives 0 exactly where `pshufb` does.
 fn emit_lookup16(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     let args = g.args(i);
     if args.n != 2u32 { return Result.Err(cg.bad("missing operand")); }
@@ -1300,10 +1916,10 @@ fn emit_lookup16(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     let a1 = g.arg(args, 1u32)?;
     let (tbl, tt) = use_v(g, a0)?;
     let (idx, _) = use_v(g, a1)?;
+    let mask = const_splat(g, enc.Arr.B16, 0x8fu64)?;
     let m = g.tmp_f()?;
-    let rd = g.tmp_f()?;
-    cg.ck(g.a.movi(enc.Arr.B16, m, 0x8fu8, enc.ImmShift.Lsl(0u8)))?;
-    cg.ck(g.a.vlogic(enc.VLogic.And, enc.Arr.B16, m, idx, m))?;
+    let rd = g.dst_vec(v)?;
+    cg.ck(g.a.vlogic(enc.VLogic.And, enc.Arr.B16, m, idx, mask))?;
     cg.ck(g.a.vtbl(enc.Tbl.Tbl, bytes_arr(tt.size), rd, tbl, 1u8, m))?;
     return set_v(g, v, rd);
 }
@@ -1397,8 +2013,30 @@ fn vmem(g: &mut cg.Cg, s: cg.Opnd, want_len: bool) -> Result<(asm.Reg, Option<as
         let p = g.use_g(s)?;
         let mut len: Option<asm.Reg> = Option.None;
         if want_len {
-            let r = g.tmp_g()?;
-            cg.ck(g.a.mov_imm(cg.X, r, alen))?;
+            let mut r = cg.ZR;
+            let mut found = false;
+            match g.find_const_g(alen) {
+                Option.Some(cr) => {
+                    r = cg.xr(cr);
+                    found = true;
+                }
+                Option.None => {}
+            }
+            if !found && g.rel {
+                match g.alloc_const_g_slot() {
+                    Option.Some(cr) => {
+                        r = cg.xr(cr);
+                        cg.ck(g.a.mov_imm(cg.X, r, alen))?;
+                        g.record_const_g(cr, alen);
+                        found = true;
+                    }
+                    Option.None => {}
+                }
+            }
+            if !found {
+                r = g.tmp_g()?;
+                cg.ck(g.a.mov_imm(cg.X, r, alen))?;
+            }
             len = Option.Some(r);
         }
         return Result.Ok((p, len));
@@ -1612,16 +2250,25 @@ fn mask_bits(g: &mut cg.Cg, i: u32, mask_op: cg.Opnd) -> Result<(), cg.Fault> {
     if n >= 8u32 {
         cg.ck(g.a.logic_imm(inst.Logic.And, cg.X, rd, rd, BIT_ONES))?;
     } else {
-        cg.ck(g.a.mov_imm(cg.X, cg.s15(), BIT_ONES & ((1u64 << ((8u32 * n) as u64)) - 1u64)))?;
-        cg.ck(g.a.logic_reg(inst.Logic.And, cg.X, rd, rd, cg.s15(), inst.Shift.Lsl, 0u32))?;
+        let mask = BIT_ONES & ((1u64 << ((8u32 * n) as u64)) - 1u64);
+        if asm.encode_logical(mask, 32u32).is_some() {
+            cg.ck(g.a.logic_imm(inst.Logic.And, cg.W, rd, rd, mask))?;
+        } else {
+            cg.ck(g.a.mov_imm(cg.X, cg.s15(), mask))?;
+            cg.ck(g.a.logic_reg(inst.Logic.And, cg.X, rd, rd, cg.s15(), inst.Shift.Lsl, 0u32))?;
+        }
     }
-    cg.ck(g.a.mov_imm(cg.X, cg.s16(), BIT_GATHER))?;
-    cg.ck(g.a.mul(cg.X, rd, rd, cg.s16()))?;
+    let mut gather = cg.s16();
+    match g.find_const_g(BIT_GATHER) {
+        Option.Some(cr) => { gather = cg.xr(cr); }
+        Option.None => { cg.ck(g.a.mov_imm(cg.X, cg.s16(), BIT_GATHER))?; }
+    }
+    cg.ck(g.a.mul(cg.X, rd, rd, gather))?;
     cg.ck(g.a.shift_imm(inst.Shift.Lsr, cg.X, rd, rd, 56u32))?;
     if n == 16u32 {
         cg.ck(g.a.umov(enc.Lane.D, cg.s15(), cur, 1u32))?;
         cg.ck(g.a.logic_imm(inst.Logic.And, cg.X, cg.s15(), cg.s15(), BIT_ONES))?;
-        cg.ck(g.a.mul(cg.X, cg.s15(), cg.s15(), cg.s16()))?;
+        cg.ck(g.a.mul(cg.X, cg.s15(), cg.s15(), gather))?;
         cg.ck(g.a.shift_imm(inst.Shift.Lsr, cg.X, cg.s15(), cg.s15(), 56u32))?;
         cg.ck(g.a.logic_reg(inst.Logic.Orr, cg.X, rd, rd, cg.s15(), inst.Shift.Lsl, 8u32))?;
     }
@@ -1659,22 +2306,40 @@ fn emit_mask_op(g: &mut cg.Cg, op: u16, i: u32) -> Result<(), cg.Fault> {
         let mt = vec_ty(g.cx.ty(g.ins_ty(i)))?;
         let n = mt.lanes();
         let a0 = g.arg(args, 0u32)?;
-        let rk = g.use_g(a0)?;
-        let iota = g.tmp_f()?;
-        let count = g.tmp_f()?;
-        let rd = g.tmp_f()?;
-        let w = mt.lane_bytes();
-        let per = 8u32 / w;
-        let mut lo: u64 = 0u64;
-        let mut hi: u64 = 0u64;
-        for j in 0u32..per {
-            lo = lo | ((j as u64) << ((8u32 * w * j) as u64));
-            hi = hi | (((per + j) as u64) << ((8u32 * w * j) as u64));
+        match g.int_const(a0) {
+            Option.Some(ic) => {
+                if ic.hi == 0u64 {
+                    let (lo, has_hi, hi) = first_n_mask(mt, ic.lo);
+                    if !is_movi(lo, has_hi, hi) {
+                        let kind = if has_hi then cg.CK_VEC128 else cg.CK_VEC64;
+                        match g.find_const_f(kind, lo, hi) {
+                            Option.Some(cr) => {
+                                let rd = g.dst_vec(v)?;
+                                g.vec_move(rd, cg.vr(cr), mt)?;
+                                return set_v(g, v, rd);
+                            }
+                            Option.None => {}
+                        }
+                    }
+                    let rd = g.dst_vec(v)?;
+                    mat_v(g, rd, lo, has_hi, hi)?;
+                    return set_v(g, v, rd);
+                }
+            }
+            Option.None => {}
         }
-        mat_v(g, iota, lo, mt.size == 16, hi)?;
-        cg.ck(g.a.mov_imm(cg.X, cg.s15(), n as u64))?;
-        cg.ck(g.a.cmp(cg.X, rk, cg.s15()))?;
-        cg.ck(g.a.csel(cg.X, cg.s15(), rk, cg.s15(), asm.Cond.Lo))?;
+        let rk = g.use_g(a0)?;
+        let (lo, has_hi, hi) = iota_vec(mt);
+        let iota = const_vec(g, lo, has_hi, hi)?;
+        let count = g.tmp_f()?;
+        let rd = g.dst_vec(v)?;
+        let mut rn = cg.s15();
+        match g.find_const_g(n as u64) {
+            Option.Some(cr) => { rn = cg.xr(cr); }
+            Option.None => { cg.ck(g.a.mov_imm(cg.X, cg.s15(), n as u64))?; }
+        }
+        cg.ck(g.a.cmp(cg.X, rk, rn))?;
+        cg.ck(g.a.csel(cg.X, cg.s15(), rk, rn, asm.Cond.Lo))?;
         cg.ck(g.a.dup_gpr(arr_of(mt), count, cg.s15()))?;
         cg.ck(g.a.vbin(enc.VBin.Cmhi, arr_of(mt), rd, count, iota))?;
         return set_v(g, v, rd);
