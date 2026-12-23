@@ -209,6 +209,8 @@ pub fn emit_func_with_stats(env: &isel.ModEnv, sigs: &mut abi.SigTable, f: usize
         let aligned = (cx.frame_size + 15) / 16 * 16;
         let body_bytes = mem.replace(&mut cx.out, vec.Vec::<u8>.new());
         let epi_offs = mem.replace(&mut cx.epilogue_offs, vec.Vec::<usize>.new());
+        let use_so_report = cx.env.trap_func != NONE && cx.env.panic_stack_top > cx.env.stack_guard && !cx.is_panic_fn();
+        let eff_guard = if use_so_report then cx.env.panic_stack_top else cx.env.stack_guard;
         cx.op_u32(isel.OP_GLOBAL_GET, 0);
         cx.i32_const(aligned as% i32);
         cx.op(isel.OP_I32_LT_U);
@@ -216,10 +218,19 @@ pub fn emit_func_with_stats(env: &isel.ModEnv, sigs: &mut abi.SigTable, f: usize
         cx.i32_const(aligned as% i32);
         cx.op(isel.OP_I32_SUB);
         cx.local_tee(cx.sp32_local);
-        cx.i32_const(cx.env.stack_guard as% i32);
+        cx.i32_const(eff_guard as% i32);
         cx.op(isel.OP_I32_LT_U);
         cx.op(isel.OP_I32_OR);
         cx.begin_block(isel.OP_IF);
+        if use_so_report {
+            cx.i32_const(cx.env.panic_stack_top as% i32);
+            cx.op_u32(isel.OP_GLOBAL_SET, 0);
+            cx.i32_const(isel.PK_STACK_OVERFLOW as% i32);
+            let s = if cx.f < cx.m.fn_site.len() then cx.m.fn_site.as_slice()[cx.f] else NONE;
+            let site_arg: i32 = if cx.env.emit_site_table && s != NONE && (s as usize) < cx.m.site_line.len() then (s as% i32) else -1i32;
+            cx.i32_const(site_arg);
+            cx.op_u32(isel.OP_CALL, cx.env.trap_func);
+        }
         cx.op(isel.OP_UNREACHABLE);
         cx.end_block();
         cx.local_get(cx.sp32_local);
@@ -1981,10 +1992,6 @@ fn setup_locals_and_frame(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32]) {
             cx.fail("value has unsupported type");
             return;
         }
-        if vr.kind == abi.RK_MEM {
-            let off = cx.alloc_frame(vr.size, vr.al);
-            cx.frame_off.as_mut_slice()[v] = off;
-        }
     }
 
     // Reserve shadow stack slots for `slot`, `sret` scratch, and aliased aggregate block args.
@@ -2052,6 +2059,16 @@ fn setup_locals_and_frame(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32]) {
     }
 
     analyze_and_alloc_locals(cx, bd, ord, p0, pn);
+    simd.mark_narrow_load_v128_values(cx, bd, ord);
+    for v in 0..cx.nv {
+        if v >= (p0 as usize) && v < (p0 as usize) + (pn as usize) { continue; }
+        if cx.narrow_no_frame.as_slice()[v] { continue; }
+        let vr = cx.repr(cx.vty(v as% u32));
+        if vr.kind == abi.RK_MEM {
+            let off = cx.alloc_frame(vr.size, vr.al);
+            cx.frame_off.as_mut_slice()[v] = off;
+        }
+    }
 }
 
 struct BlkSpan {

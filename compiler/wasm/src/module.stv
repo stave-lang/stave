@@ -13,6 +13,7 @@ import leb;
 import simd;
 import be.layout;
 import be.link;
+import be.opfam;
 import ir.bytes;
 import ir.generated.ir_text_terminals as tk;
 import ir.known;
@@ -27,6 +28,7 @@ import std.vec;
 const NONE: u32 = model.NONE;
 
 pub const STACK_GUARD: u32 = 0x1000;
+pub const PANIC_STACK_SIZE: u32 = 1024;
 pub const STACK_TOP: u32 = 0x10_1000;
 pub const DATA_START: u32 = 0x10_1000;
 pub const PAGE_SIZE: u32 = 65536;
@@ -116,6 +118,29 @@ fn patch_le64(data: &mut vec.Vec<u8>, off: usize, v: u64) {
 // Emits a standalone `.wasm` binary for checked IR module `m` with default options.
 pub fn emit(m: &model.Module, out: &mut vec.Vec<u8>) -> Result<(), vec.Vec<u8>> {
     return emit_with_opts(m, default_opts(), out);
+}
+
+fn fn_may_have_frame(m: &model.Module, reprs: &[abi.ValRepr], f: usize) -> bool {
+    let vlo = m.fn_val_lo.as_slice()[f] as usize;
+    let vn = m.fn_val_n.as_slice()[f] as usize;
+    for v in vlo..vlo + vn {
+        if abi.repr_cached(reprs, m.val_ty.as_slice()[v]).kind == abi.RK_MEM { return true; }
+    }
+    let blo = m.fn_blk_lo.as_slice()[f] as usize;
+    let nb = m.fn_blk_n.as_slice()[f] as usize;
+    for b in blo..blo + nb {
+        let ilo = m.blk_ins_lo.as_slice()[b] as usize;
+        let inn = m.blk_ins_n.as_slice()[b] as usize;
+        for i in ilo..ilo + inn {
+            let op = m.ins_op.as_slice()[i];
+            if op == tk.IR_T_KW_SLOT || opfam.is_vec(op) { return true; }
+            if op == tk.IR_T_KW_CALL || op == tk.IR_T_CALL_DOT_IND {
+                let rk = abi.repr_cached(reprs, m.ins_ty.as_slice()[i]).kind;
+                if rk == abi.RK_FAT || rk == abi.RK_MEM { return true; }
+            }
+        }
+    }
+    return false;
 }
 
 fn is_panic_or_errtrace_callee(path: &[u8]) -> bool {
@@ -397,6 +422,48 @@ pub fn emit_with_opts_stats(m: &model.Module, opts: EmitOpts, out: &mut vec.Vec<
         }
     }
 
+    let mut in_panic_fn = col.filled(if trap_fn != NONE then nf else 0, false);
+    if trap_fn != NONE && (trap_fn as usize) < nf {
+        let mut pq = vec.Vec::<u32>.new();
+        in_panic_fn.as_mut_slice()[trap_fn as usize] = true;
+        pq.push(trap_fn);
+        let mut phead: usize = 0;
+        while phead < pq.len() {
+            let f = pq.as_slice()[phead] as usize;
+            phead = phead + 1;
+            if !m.has_body(f) { continue; }
+            let blo = m.fn_blk_lo.as_slice()[f] as usize;
+            let nb = m.fn_blk_n.as_slice()[f] as usize;
+            for b in blo..blo + nb {
+                let ilo = m.blk_ins_lo.as_slice()[b] as usize;
+                let inn = m.blk_ins_n.as_slice()[b] as usize;
+                for i in ilo..ilo + inn {
+                    let op = m.ins_op.as_slice()[i];
+                    if op != tk.IR_T_KW_CALL && op != tk.IR_T_CALL_DOT_IND { continue; }
+                    let on = m.ins_opnd_n.as_slice()[i] as usize;
+                    if on == 0 { continue; }
+                    let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+                    if m.opnd_kind.as_slice()[ol] != model.O_FUNC { continue; }
+                    let g = m.opnd_id.as_slice()[ol] as usize;
+                    if g < nf && !in_panic_fn.as_slice()[g] {
+                        in_panic_fn.as_mut_slice()[g] = true;
+                        pq.push(g as% u32);
+                    }
+                }
+            }
+        }
+    }
+    let panic_stack_top: u32 = if trap_fn != NONE && opts.stack_top > opts.stack_guard && opts.stack_top - opts.stack_guard > PANIC_STACK_SIZE then (opts.stack_guard + PANIC_STACK_SIZE) else 0u32;
+    if opts.emit_site_table && panic_stack_top > 0 {
+        for k in 0..defined_fns.len() {
+            let f = defined_fns.as_slice()[k] as usize;
+            if !in_panic_fn.as_slice()[f] && f < m.fn_site.len() && fn_may_have_frame(m, reprs.as_slice(), f) {
+                let s = m.fn_site.as_slice()[f] as usize;
+                if s < n_sites { live_site.as_mut_slice()[s] = true; }
+            }
+        }
+    }
+
     // Build static data segment starting at `opts.stack_top` (default 0x10_1000).
     let data_base = opts.stack_top;
     let mut data = vec.Vec::<u8>.new();
@@ -654,6 +721,8 @@ pub fn emit_with_opts_stats(m: &model.Module, opts: EmitOpts, out: &mut vec.Vec<
         fma32_func: fma32_func,
         fma64_func: fma64_func,
         stack_guard: opts.stack_guard,
+        panic_stack_top: panic_stack_top,
+        in_panic_fn: in_panic_fn.as_slice(),
     };
 
     let mut fb = cfg.FallbackCounts.new();

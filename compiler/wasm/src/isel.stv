@@ -25,6 +25,7 @@ pub const NONE: u32 = model.NONE;
 pub const PK_BOUNDS: u32 = 0;
 pub const PK_OVERFLOW: u32 = 1;
 pub const PK_DIV_BY_ZERO: u32 = 2;
+pub const PK_STACK_OVERFLOW: u32 = 5;
 
 // WebAssembly opcodes.
 pub const OP_UNREACHABLE: u8 = 0x00;
@@ -247,6 +248,8 @@ pub view struct ModEnv {
     pub fma32_func: u32,
     pub fma64_func: u32,
     pub stack_guard: u32,
+    pub panic_stack_top: u32,
+    pub in_panic_fn: &[bool],
 }
 
 // Per-function codegen state.
@@ -311,6 +314,7 @@ pub view struct Cx {
     pub ext32_src: vec.Vec<u32>,
     pub u32_bounded: vec.Vec<bool>,
     pub vec_splat_const_i: vec.Vec<u32>,
+    pub narrow_no_frame: vec.Vec<bool>,
     pub def_ins: vec.Vec<u32>,
     pub cur_blk_ih: usize,
     pub need_fp64: bool,
@@ -391,6 +395,7 @@ impl Cx {
             ext32_src: col.filled(nv, NONE),
             u32_bounded: col.filled(nv, false),
             vec_splat_const_i: col.filled(nv, NONE),
+            narrow_no_frame: col.filled(nv, false),
             def_ins: col.filled(nv, NONE),
             cur_blk_ih: 0,
             need_fp64: false,
@@ -411,6 +416,10 @@ impl Cx {
 
     pub fn repr(&self, t: u32) -> abi.ValRepr {
         return abi.repr_cached(self.env.reprs, t);
+    }
+
+    pub fn is_panic_fn(&self) -> bool {
+        return self.f < self.env.in_panic_fn.len() && self.env.in_panic_fn[self.f];
     }
 
     pub fn is_dead_res(&self, res: u32) -> bool {

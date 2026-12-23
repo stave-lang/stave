@@ -74,7 +74,7 @@ fn q_scan_body(wasm: &[u8], body_idx: usize) -> BodyScan {
         } else if op == isel.OP_BLOCK || op == isel.OP_LOOP || op == isel.OP_IF {
             let bt = wasm[cp];
             cp = cp + 1;
-            if (bt & 0x80) != 0 && bt != abi.VT_VOID && bt < 0x70 { test_wasm.skip_leb(wasm, &mut cp); }
+            if (bt & 0x80) != 0 { test_wasm.skip_leb(wasm, &mut cp); }
         } else if op == isel.OP_BR || op == isel.OP_BR_IF || op == isel.OP_GLOBAL_GET || op == isel.OP_GLOBAL_SET || op == isel.OP_MEM_SIZE || op == isel.OP_MEM_GROW || op == isel.OP_LOCAL_GET || op == isel.OP_LOCAL_SET || op == isel.OP_LOCAL_TEE {
             test_wasm.skip_leb(wasm, &mut cp);
         } else if op == isel.OP_BR_TABLE {
@@ -357,6 +357,11 @@ test fn vec_bswap_uses_shuffle_not_swizzle() {
     debug.assert(test_wasm.has_bytes(cd, &s16), "u16x8 bswap shuffle lanes");
     debug.assert(test_wasm.has_bytes(cd, &s32), "u32x4 bswap shuffle lanes");
     debug.assert(test_wasm.has_bytes(cd, &s64), "u64x2 bswap shuffle lanes");
+    for fi in 0usize..3 {
+        let bf = q_scan_body(w.as_slice(), fi);
+        debug.assert(q_count_u8(bf.ops.as_slice(), isel.OP_LOCAL_TEE) == 0, "local v128 bswap skips local.tee");
+        debug.assert(test_wasm.has_bytes(cd, &[isel.OP_LOCAL_GET, 0, isel.OP_LOCAL_GET, 0, fd, simd.FD_I8X16_SHUFFLE as% u8]), "local v128 bswap emits double local.get");
+    }
     for fi in 0usize..5 {
         let bf = q_scan_body(w.as_slice(), fi);
         debug.assert(!wremove.contains_u32(bf.fds.as_slice(), simd.FD_I8X16_SWIZZLE), "bswap omits swizzle");
@@ -536,4 +541,89 @@ test fn narrow_load_bitcast_extract_skips_frame() {
         let bf = q_scan_body(w0.as_slice(), fi);
         debug.assert(bf.fds.len() == 0, "plain wasm32 emits zero 0xFD");
     }
+}
+
+test fn native_extract_no_scratch_and_narrow_load_compacts_frame() {
+    let lines = [
+        "type t0 int u 8",
+        "type t1 vec t0 16",
+        "type t2 int u 32",
+        "type t3 vec t2 4",
+        "type t4 vec t0 8",
+        "type t5 vec t2 2",
+        "type t6 slice t0",
+        "type t7 ref t6",
+        "type t8 int u size",
+        "type t9 array t0 16",
+        "type t10 ptr mut t9",
+        "type t11 ptr mut t0",
+        "type t12 mask 8 8",
+        "fn @0 app.native_ext(t7, t8) -> t2 {",
+        "b0(%0: t7, %1: t8):",
+        "  %2 = vec.load t1 %0 %1",
+        "  %3 = vec.bitcast t3 %2",
+        "  %4 = vec.extract t2 %3 0",
+        "  ret %4",
+        "}",
+        "fn @1 app.narrow_with_slot(t7, t8, t0) -> t2 {",
+        "b0(%0: t7, %1: t8, %2: t0):",
+        "  %3 = slot t10",
+        "  %4 = addr.elem t11 %3 0",
+        "  store () %4 %2",
+        "  %5 = load t0 %4",
+        "  %6 = vec.load t4 %0 %1",
+        "  %7 = vec.bitcast t5 %6",
+        "  %8 = vec.extract t2 %7 0",
+        "  %9 = cast t2 %5",
+        "  %10 = add.wrap t2 %8 %9",
+        "  ret %10",
+        "}",
+        "fn @2 app.narrow_masked_with_slot(t7, t8, t12, t0) -> t2 {",
+        "b0(%0: t7, %1: t8, %2: t12, %3: t0):",
+        "  %4 = slot t10",
+        "  %5 = addr.elem t11 %4 0",
+        "  store () %5 %3",
+        "  %6 = load t0 %5",
+        "  %7 = vec.load_masked t4 %0 %1 %2",
+        "  %8 = vec.bitcast t5 %7",
+        "  %9 = vec.extract t2 %8 0",
+        "  %10 = cast t2 %6",
+        "  %11 = add.wrap t2 %9 %10",
+        "  ret %11",
+        "}",
+    ];
+    let (m, w) = q_emit_target(&lines, 8);
+    let l = layout.Layouts.compute(&m);
+    let bd0 = blocks.body(&m, 0);
+    let ord0 = blocks.order(&m, 0);
+    debug.assert(!simd.fn_needs_vec_scratch(&m, &l, 0, &bd0, ord0.as_slice()), "native extract needs no vec_scratch");
+    let b0 = q_scan_body(w.as_slice(), 0);
+    debug.assert(q_count_u8(b0.ops.as_slice(), isel.OP_GLOBAL_GET) == 0, "native extract allocates no shadow frame");
+    let b1 = q_scan_body(w.as_slice(), 1);
+    debug.assert(!wremove.contains_u32(b1.fds.as_slice(), simd.FD_V128_STORE64_LANE), "narrow load skips store64_lane");
+    let b2 = q_scan_body(w.as_slice(), 2);
+    debug.assert(!wremove.contains_u32(b2.fds.as_slice(), simd.FD_V128_STORE64_LANE), "narrow masked load skips store64_lane");
+    let (cs, ce) = q_code_section(w.as_slice());
+    let cd = &w.as_slice()[cs..ce];
+    let mut want_144 = vec.Vec::<u8>.new();
+    want_144.push(isel.OP_GLOBAL_GET);
+    want_144.push(0);
+    want_144.push(isel.OP_I32_CONST);
+    leb.push_i32(&mut want_144, 144);
+    want_144.push(isel.OP_I32_LT_U);
+    let mut want_160 = vec.Vec::<u8>.new();
+    want_160.push(isel.OP_GLOBAL_GET);
+    want_160.push(0);
+    want_160.push(isel.OP_I32_CONST);
+    leb.push_i32(&mut want_160, 160);
+    want_160.push(isel.OP_I32_LT_U);
+    let mut want_176 = vec.Vec::<u8>.new();
+    want_176.push(isel.OP_GLOBAL_GET);
+    want_176.push(0);
+    want_176.push(isel.OP_I32_CONST);
+    leb.push_i32(&mut want_176, 176);
+    want_176.push(isel.OP_I32_LT_U);
+    debug.assert(test_wasm.has_bytes(cd, want_144.as_slice()), "narrow load and bitcast compact frame to 144");
+    debug.assert(test_wasm.has_bytes(cd, want_160.as_slice()), "narrow masked load with mask param compacts frame to 160");
+    debug.assert(!test_wasm.has_bytes(cd, want_176.as_slice()), "narrow masked load reserves no extra frame bytes");
 }
