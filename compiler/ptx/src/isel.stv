@@ -294,12 +294,13 @@ pub fn select(s: &mut cx.Cx, i: usize) {
         float_fma(s, c, rc, d, ol);
         return;
     }
-    if op == ir_text_terminals.IR_T_SHL_DOT_WRAP {
+    if op == ir_text_terminals.IR_T_SHL_DOT_WRAP || op == ir_text_terminals.IR_T_SHR_DOT_WRAP {
+        let is_shl = op == ir_text_terminals.IR_T_SHL_DOT_WRAP;
         if c.k != vtypes.K_INT || on != 2 {
-            s.fail("shl.wrap: two int operands");
+            s.fail(if is_shl then "shl.wrap: two int operands" else "shr.wrap: two int operands");
             return;
         }
-        shl_wrap(s, c, rc, d, ol);
+        shift_wrap(s, is_shl, c, rc, d, ol);
         return;
     }
     if op == ir_text_terminals.IR_T_KW_AND || op == ir_text_terminals.IR_T_KW_OR || op == ir_text_terminals.IR_T_KW_XOR {
@@ -514,10 +515,9 @@ fn logic(s: &mut cx.Cx, mn: &str, c: vtypes.Cls, rc: u8, d: u32, ol: usize, n: u
     s.end();
 }
 
-// `shl.wrap`: the amount as a `.u32` masked by bits - 1, then `shl`.
-fn shl_wrap(s: &mut cx.Cx, c: vtypes.Cls, rc: u8, d: u32, ol: usize) {
+fn shift_wrap(s: &mut cx.Cx, is_shl: bool, c: vtypes.Cls, rc: u8, d: u32, ol: usize) {
     if !regs.is_reg(rc) {
-        s.fail("shl.wrap: a type with a PTX register");
+        s.fail(if is_shl then "shl.wrap: a type with a PTX register" else "shr.wrap: a type with a PTX register");
         return;
     }
     let a = ol + 1;
@@ -535,7 +535,7 @@ fn shl_wrap(s: &mut cx.Cx, c: vtypes.Cls, rc: u8, d: u32, ol: usize) {
         let ac = vtypes.classify(s.m, at);
         let arc = regs.class_of(s.m, at);
         if ac.k != vtypes.K_INT || !regs.is_reg(arc) {
-            s.fail("shl.wrap: an int amount");
+            s.fail(if is_shl then "shl.wrap: an int amount" else "shr.wrap: an int amount");
             return;
         }
         if arc == regs.B32 {
@@ -558,8 +558,13 @@ fn shl_wrap(s: &mut cx.Cx, c: vtypes.Cls, rc: u8, d: u32, ol: usize) {
         bytes.push_u64(&mut s.out, mask);
         s.end();
     }
-    s.op("shl");
-    bytes.push_str(&mut s.out, regs.reg_type(rc));
+    if is_shl {
+        s.op("shl");
+        bytes.push_str(&mut s.out, regs.reg_type(rc));
+    } else {
+        s.op("shr");
+        cx.push_arith(&mut s.out, c);
+    }
     s.out.push(32);
     s.emit_reg(rc, d);
     s.sep();
@@ -567,7 +572,7 @@ fn shl_wrap(s: &mut cx.Cx, c: vtypes.Cls, rc: u8, d: u32, ol: usize) {
     s.sep();
     s.emit_reg(regs.B32, amt);
     s.end();
-    s.renorm(c, d);
+    if is_shl { s.renorm(c, d); }
 }
 
 // A compare into `.pred` d; the operand type comes from whichever operand is a value,
