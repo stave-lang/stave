@@ -75,7 +75,7 @@ fn hooked_region() -> usize {
     let hook = unsafe("hooks is written once, before the first export") (*l).hooks.map;
     if hook == 0 { return 0; }
     let base = unsafe("hook is the host's C fn of the version 1 signature, on the host's stack") ccall3(hook, (*l).hooks.ctx, region(), region());
-    return if base & (region() -% 1) == 0 then base else 0;
+    return if ctx.holds(base, low_bits()) then base else 0;
 }
 
 fn mapped_region() -> usize {
@@ -194,28 +194,18 @@ fn set_hooks(h: usize) -> u32 {
 }
 
 pub fn panic_count() -> u64 {
-    let l = host.get();
-    return unsafe("panics is an 8-byte aligned word of LIB") atomic.load_u64(&(*l).panics as *const u64);
+    return host.panics();
 }
 
 pub unsafe("buf..buf+cap is writable")
 fn last_panic_copy(buf: usize, cap: usize) -> usize {
-    let l = host.get();
-    host.lock_text();
-    let n = unsafe("this thread holds text_lock, which guards last_n") (*l).last_n;
-    unsafe("this thread holds text_lock, which guards last; buf..buf+cap is writable (this fn's obligation)") {
-        ctx.put(buf, &(*l).last as *const [u8; config.CTX_PAGE] as usize, if n < cap then n else cap);
-    }
-    host.unlock_text();
-    return n;
+    return unsafe("buf..buf+cap is writable (this fn's obligation)") host.copy_last(buf, cap);
 }
 
 pub fn last_panic_ptr() -> usize {
-    let l = host.get();
-    return unsafe("only the field address is taken") &(*l).last as *const [u8; config.CTX_PAGE] as usize;
+    return host.last_text();
 }
 
 pub fn last_panic_len() -> u32 {
-    let l = host.get();
-    return unsafe("last_n is an 8-byte aligned word of LIB") atomic.load_u64(&(*l).last_n as *const usize as *const u64) as% u32;
+    return host.last_len() as% u32;
 }

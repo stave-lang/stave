@@ -76,8 +76,30 @@ fn the_pool_is_a_stack_with_a_tag() {
         debug.assert(ctx.take(head, LOW) == a && ctx.take(head, LOW) == b && ctx.take(head, LOW) == 0, "last in, first out");
         ctx.give(head, LOW, a);
         let now = atomic.load_u64(head as *const u64);
-        debug.assert(now & ~LOW == seen & ~LOW && now != seen, "the same top has another tag");
+        debug.assert(ctx.unpack(now, LOW) == ctx.unpack(seen, LOW) && now != seen, "the same top has another tag");
         debug.assert(ctx.take(head, LOW) == a && ctx.take(head, LOW) == 0, "b is not in the pool");
+    }
+}
+
+fn a_pool_word_keeps_the_address_and_the_count_apart() {
+    let sizes: [u64; 3] = [18, 24, 31];
+    for i in 0..3usize {
+        let region = 1u64 << sizes[i];
+        let low = region - 1;
+        let tag = (region << 17) - 1;
+        let bases: [u64; 3] = [0, region, (1u64 << 47) - region];
+        for k in 0..3usize {
+            let base = bases[k] as usize;
+            debug.assert(ctx.holds(base, low), "an aligned address of user space is held");
+            let first = ctx.pack(base, 0, low);
+            debug.assert(first & tag == 1 && ctx.unpack(first, low) == base, "the count starts at one");
+            let last = ctx.pack(base, tag - 1, low);
+            debug.assert(last & tag == tag && ctx.unpack(last, low) == base, "the largest count leaves the address alone");
+            let next = ctx.pack(base, last, low);
+            debug.assert(next & tag == 0 && ctx.unpack(next, low) == base, "the count wraps without a carry into the address");
+        }
+        debug.assert(!ctx.holds((region + 4096) as usize, low), "an address off its boundary is not held");
+        debug.assert(!ctx.holds(1usize << 47, low) && !ctx.holds(0usize -% region as usize, low), "an address past user space is not held");
     }
 }
 
@@ -163,10 +185,19 @@ fn a_long_message_ends_at_a_character() {
             ctx.reset(c);
             for k in 0..lead { ctx.append(c, &one as *const [u8; 1] as *const u8, 1); }
             for k in 0..cap { ctx.append(c, unit, 3); }
-            debug.assert((*c).text_n as usize == cap, "the text is full");
             let n = ctx.text_len(c);
-            debug.assert(n < cap && n + 3 >= cap && (n - lead) % 3 == 0, "cut before the last character");
+            debug.assert(n <= cap && n + 3 > cap && (n - lead) % 3 == 0, "cut before the first character that does not fit");
         }
+        for over in 0..2usize {
+            ctx.reset(c);
+            for k in 0..cap + over { ctx.append(c, &one as *const [u8; 1] as *const u8, 1); }
+            debug.assert(ctx.text_len(c) == cap, "a message as long as the text is whole");
+        }
+        ctx.reset(c);
+        for k in 0..cap - 1 { ctx.append(c, &one as *const [u8; 1] as *const u8, 1); }
+        ctx.append(c, unit, 3);
+        ctx.append(c, &one as *const [u8; 1] as *const u8, 1);
+        debug.assert(ctx.text_len(c) == cap - 1, "nothing follows a character that was cut");
         debug.assert(ctx.text(c) + cap == c as usize + PAGE, "the text ends the page");
     }
 }
@@ -175,6 +206,7 @@ fn main() {
     the_layout_is_the_stubs();
     a_call_starts_from_a_clean_context();
     the_pool_is_a_stack_with_a_tag();
+    a_pool_word_keeps_the_address_and_the_count_apart();
     no_two_calls_share_a_context();
     the_held_list_follows_the_guards();
     poisoning_marks_what_the_call_holds();

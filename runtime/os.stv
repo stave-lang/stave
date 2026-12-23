@@ -138,6 +138,7 @@ pub const SIG_BLOCK: i32 = 0;
 pub const SIG_UNBLOCK: i32 = 1;
 // the sigset word holding only SIGPIPE (13)
 pub const SIGPIPE_SET: u64 = 1u64 << 12;
+const SIGABRT_SET: u64 = 1u64 << 5;
 // the sigset word holding SIGSEGV (11) and SIGBUS (7)
 pub const FAULT_SET: u64 = (1u64 << 10) | (1u64 << 6);
 pub const SA_SIGINFO: u64 = 4;
@@ -400,8 +401,7 @@ fn guard_pages(addr: usize, len: usize) -> isize {
 const INTERRUPTED: isize = -EINTR;
 const NO_READER: isize = -EPIPE;
 
-fn mask_sigpipe(how: i32) -> u64 {
-    let set: u64 = SIGPIPE_SET;
+fn mask_set(how: i32, set: u64) -> u64 {
     let mut old: u64 = 0;
     let r = unsafe("set and old are one sigset word each, both locals; masking changes no other memory") sys.direct(sys.NR_RT_SIGPROCMASK, how as% usize, &set as *const u64 as usize, &mut old as *mut u64 as usize, 8, 0, 0);
     return old;
@@ -409,7 +409,7 @@ fn mask_sigpipe(how: i32) -> u64 {
 
 pub unsafe("p..p+n is readable")
 fn write_report(p: *const u8, n: usize) {
-    let old = mask_sigpipe(SIG_BLOCK);
+    let old = mask_set(SIG_BLOCK, SIGPIPE_SET);
     let mut done: usize = 0;
     let mut r: isize = 0;
     while done < n {
@@ -422,7 +422,7 @@ fn write_report(p: *const u8, n: usize) {
         let now: [i64; 2] = [0, 0];
         let t = unsafe("set is one sigset word and now a timespec, both locals; no siginfo is asked for") sys.direct(sys.NR_RT_SIGTIMEDWAIT, &set as *const u64 as usize, 0, &now as *const [i64; 2] as usize, 8, 0, 0);
     }
-    let _ = mask_sigpipe(SIG_UNBLOCK);
+    let _ = mask_set(SIG_UNBLOCK, SIGPIPE_SET);
 }
 
 fn raise(sig: i32) {
@@ -433,8 +433,16 @@ fn raise(sig: i32) {
     }
 }
 
+fn default_action(sig: i32) {
+    let dfl: [u64; 4] = [0, 0, 0, 0];
+    let r = unsafe("dfl is the kernel's four-word struct sigaction for SIG_DFL, a local; the old one is not asked for") sys.direct(sys.NR_RT_SIGACTION, sig as% usize, &dfl as *const [u64; 4] as usize, 0, 8, 0, 0);
+}
+
 pub fn abort() -> never {
     if !link.is_hosted() {
+        let _ = mask_set(SIG_UNBLOCK, SIGABRT_SET);
+        raise(SIGABRT);
+        default_action(SIGABRT);
         raise(SIGABRT);
         raise(SIGKILL);
     }

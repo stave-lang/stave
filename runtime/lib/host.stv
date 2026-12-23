@@ -25,6 +25,8 @@ pub const READY: u32 = 2;
 const FORMATTING: u32 = 1;
 const ENDING: u32 = 2;
 const WAIT_NS: u64 = 1_000_000_000;
+const REPORT_WORDS: usize = config.CTX_PAGE / 8;
+const COPY_TRIES: u32 = 1000;
 
 pub struct Hooks {
     pub size: u32,
@@ -41,6 +43,11 @@ pub struct Hooks {
     pub wake: usize,
 }
 
+pub struct Report {
+    pub n: u64,
+    pub text: [u64; REPORT_WORDS],
+}
+
 pub struct Lib {
     pub hooks: Hooks,
     pub hooks_state: u32,
@@ -50,9 +57,8 @@ pub struct Lib {
     pub pool: u64,
     pub contexts: u64,
     pub panics: u64,
-    pub last_n: usize,
     pub dead_n: usize,
-    pub last: [u8; config.CTX_PAGE],
+    pub last: [Report; 2],
     pub dead_text: [u8; config.CTX_PAGE],
 }
 
@@ -65,9 +71,8 @@ static mut LIB: Lib = Lib.{
     pool: 0,
     contexts: 0,
     panics: 0,
-    last_n: 0,
     dead_n: 0,
-    last: [0; config.CTX_PAGE],
+    last: [Report.{ n: 0, text: [0; REPORT_WORDS] }, Report.{ n: 0, text: [0; REPORT_WORDS] }],
     dead_text: [0; config.CTX_PAGE],
 };
 
@@ -87,27 +92,106 @@ pub fn is_dead() -> bool {
     return unsafe("dead is a 4-byte aligned word of LIB") atomic.load_u32(&(*l).dead as *const u32) != DEAD_NO;
 }
 
-pub fn lock_text() {
+fn counter() -> *mut u64 {
+    let l = get();
+    return unsafe("only the field address is taken") &mut (*l).panics as *mut u64;
+}
+
+pub fn panics() -> u64 {
+    return unsafe("the counter is an 8-byte aligned word of LIB") atomic.load_u64(counter() as *const u64);
+}
+
+fn report_of(count: u64) -> *mut Report {
+    let l = get();
+    let a = unsafe("only the field address is taken") &mut (*l).last as *mut [Report; 2] as usize;
+    return (a +% (count & 1) as usize *% size_of::<Report>()) as *mut Report;
+}
+
+pub fn last_len() -> usize {
+    return unsafe("n is an 8-byte aligned word of LIB") atomic.load_u64(&(*report_of(panics())).n as *const u64) as usize;
+}
+
+fn text_of(r: *mut Report) -> usize {
+    return unsafe("only the field address is taken") &(*r).text as *const [u64; REPORT_WORDS] as usize;
+}
+
+pub fn last_text() -> usize {
+    return text_of(report_of(panics()));
+}
+
+fn lock_text() {
     let l = get();
     let w = unsafe("only the field address is taken") &mut (*l).text_lock as *mut u32;
     while unsafe("w is a 4-byte aligned word of LIB") atomic.swap_u32(w, 1) != 0 {}
 }
 
-pub fn unlock_text() {
+fn unlock_text() {
     let l = get();
     let was = unsafe("text_lock is a 4-byte aligned word of LIB, held by this thread") atomic.swap_u32(&mut (*l).text_lock as *mut u32, 0);
 }
 
-pub unsafe("p..p+n is readable")
+pub unsafe("p..p+n is readable, and n is at most CTX_PAGE")
 fn record(p: usize, n: usize) {
-    let l = get();
     lock_text();
-    unsafe("this thread holds text_lock, which guards last and last_n; n is at most the size of last, whose length bounds every text; p..p+n is readable (this fn's obligation)") {
-        ctx.put(&mut (*l).last as *mut [u8; config.CTX_PAGE] as usize, p, n);
-        (*l).last_n = n;
+    let next = panics() +% 1;
+    let r = report_of(next);
+    let t = text_of(r);
+    unsafe("this thread holds text_lock, so nothing else writes r, which is not the report the counter names; its words are accessed only through atomics; p..p+n is readable and fits the text (this fn's obligation)") {
+        let mut was = atomic.swap_u64(&mut (*r).n as *mut u64, n as u64);
+        let mut k: usize = 0;
+        while k < n {
+            let mut w: u64 = 0;
+            let mut j: usize = 0;
+            while j < 8 && k +% j < n {
+                w = w | ((*((p +% k +% j) as *const u8) as u64) <<% ((j as u64) *% 8));
+                j = j +% 1;
+            }
+            was = atomic.swap_u64((t +% k) as *mut u64, w);
+            k = k +% 8;
+        }
+        was = atomic.swap_u64(counter(), next);
     }
     unlock_text();
-    let was = unsafe("panics is an 8-byte aligned word of LIB") atomic.fetch_add_u64(&mut (*l).panics as *mut u64, 1);
+}
+
+unsafe("start..end is writable") fn wipe(start: usize, end: usize) {
+    let mut p = start;
+    while p < end {
+        unsafe("start <= p < end (this fn's obligation)") { *(p as *mut u8) = 0; }
+        p = p +% 1;
+    }
+}
+
+pub unsafe("buf..buf+cap is writable")
+fn copy_last(buf: usize, cap: usize) -> usize {
+    let mut tries = COPY_TRIES;
+    let mut written: usize = 0;
+    while tries != 0 {
+        let count = panics();
+        if count == 0 { return 0; }
+        let r = report_of(count);
+        let t = text_of(r);
+        let n = unsafe("n is an 8-byte aligned word of LIB") atomic.load_u64(&(*r).n as *const u64) as usize;
+        let m = if n < cap then n else cap;
+        let mut w: u64 = 0;
+        let mut k: usize = 0;
+        while k < m {
+            unsafe("k < m, at most the length of a report and cap: the word is inside the text, the byte inside buf (this fn's obligation)") {
+                if k & 7 == 0 { w = atomic.load_u64((t +% k) as *const u64); }
+                *((buf +% k) as *mut u8) = w as% u8;
+            }
+            w = w >> 8;
+            k = k +% 1;
+        }
+        if m > written { written = m; }
+        if panics() == count {
+            unsafe("m <= written <= cap (this fn's obligation)") { wipe(buf +% m, buf +% written); }
+            return n;
+        }
+        tries = tries -% 1;
+    }
+    unsafe("written <= cap (this fn's obligation)") { wipe(buf, buf +% written); }
+    return 0;
 }
 
 unsafe("p..p+n is readable") fn die(p: usize, n: usize) {
