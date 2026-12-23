@@ -827,7 +827,9 @@ pub fn option_const(g: &mut cg.Cg, v: u32, t: u32, none: u32, some: u32, payload
                 _ => { return Result.Err(cg.bad("option payload")); }
             }
             if bits != 0 {
-                cg.ck(g.a.mov_imm(cg.X, cg.s15(), bits))?;
+                if tag == 0 || bits != (tag as u64) {
+                    cg.ck(g.a.mov_imm(cg.X, cg.s15(), bits))?;
+                }
                 g.st(cg.mem_size(ps.msize_code()), cg.s15(), cg.SP, h + off)?;
             }
         }

@@ -79,10 +79,14 @@ fn const_elem(k: Option<arith.I128>, len: u64) -> Option<u64> {
 pub fn cmp_imm12(c: Option<arith.I128>) -> (bool, bool, u64) {
     match c {
         Option.Some(v) => {
-            if v.hi == 0 && v.lo < 4096 { return (true, false, v.lo); }
+            if v.hi == 0 && (v.lo < 4096 || ((v.lo & 0xfffu64) == 0 && v.lo < (1u64 << 24))) {
+                return (true, false, v.lo);
+            }
             if v.hi == ~0u64 {
                 let mag = 0u64 -% v.lo;
-                if mag >= 1 && mag <= 4095 { return (true, true, mag); }
+                if mag >= 1 && (mag < 4096 || ((mag & 0xfffu64) == 0 && mag < (1u64 << 24))) {
+                    return (true, true, mag);
+                }
             }
         }
         Option.None => {}
@@ -190,8 +194,15 @@ fn result_v0(g: &mut cg.Cg, v: u32) -> Result<(), cg.Fault> {
     }
 }
 
-fn ibin(g: &mut cg.Cg, op: u16, s: abi.Sc, a: cg.Opnd, bo: cg.Opnd, v: u32, site: u32) -> Result<(), cg.Fault> {
+fn ibin(g: &mut cg.Cg, op: u16, s: abi.Sc, a_in: cg.Opnd, bo_in: cg.Opnd, v: u32, site: u32) -> Result<(), cg.Fault> {
     let bits = s.bits();
+    let mut a = a_in;
+    let mut bo = bo_in;
+    if op == tk.IR_T_KW_ADD && g.int_const(a).is_some() && g.int_const(bo).is_none() {
+        let tmp = a;
+        a = bo;
+        bo = tmp;
+    }
     let ra = g.use_g(a)?;
     if op == tk.IR_T_KW_DIV || op == tk.IR_T_KW_REM {
         let is_int = match s {
@@ -211,15 +222,13 @@ fn ibin(g: &mut cg.Cg, op: u16, s: abi.Sc, a: cg.Opnd, bo: cg.Opnd, v: u32, site
     let is_add_sub = op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_SUB;
     let mut has_imm = false;
     let mut imm: u64 = 0;
+    let mut eff_add = op == tk.IR_T_KW_ADD;
     if is_add_sub {
-        match g.int_const(bo) {
-            Option.Some(c) => {
-                if c.hi == 0 && c.lo < 4096 {
-                    has_imm = true;
-                    imm = c.lo;
-                }
-            }
-            Option.None => {}
+        let (is_imm, is_neg, mag) = cmp_imm12(g.int_const(bo));
+        if is_imm && (!is_neg || s.signed()) {
+            has_imm = true;
+            imm = mag;
+            if is_neg { eff_add = !eff_add; }
         }
     }
     let rb = if has_imm then cg.ZR else g.use_g(bo)?;
@@ -227,8 +236,7 @@ fn ibin(g: &mut cg.Cg, op: u16, s: abi.Sc, a: cg.Opnd, bo: cg.Opnd, v: u32, site
     let w = if bits == 32 then cg.W else cg.X;
     if is_add_sub {
         let flags = bits >= 32;
-        let is_add = op == tk.IR_T_KW_ADD;
-        let aop = if is_add then (if flags then inst.AddSub.Adds else inst.AddSub.Add) else (if flags then inst.AddSub.Subs else inst.AddSub.Sub);
+        let aop = if eff_add then (if flags then inst.AddSub.Adds else inst.AddSub.Add) else (if flags then inst.AddSub.Subs else inst.AddSub.Sub);
         let ww = if flags then w else cg.X;
         if has_imm {
             cg.ck(g.a.addsub_imm(aop, ww, rd, ra, imm))?;
@@ -237,7 +245,7 @@ fn ibin(g: &mut cg.Cg, op: u16, s: abi.Sc, a: cg.Opnd, bo: cg.Opnd, v: u32, site
         }
         let l = g.trap(cg.PK_OVERFLOW, site);
         if flags {
-            let cond = if s.signed() then asm.Cond.Vs else if is_add then asm.Cond.Hs else asm.Cond.Lo;
+            let cond = if s.signed() then asm.Cond.Vs else if eff_add then asm.Cond.Hs else asm.Cond.Lo;
             cg.ck(g.a.b_cond(cond, l))?;
             if bits == 32 && s.signed() { cg.ck(g.a.sxt(cg.X, rd, rd, inst.Ext.W))?; }
         } else {
@@ -305,10 +313,17 @@ fn div_const(g: &mut cg.Cg, rem: bool, s: abi.Sc, ra: asm.Reg, d: i64, v: u32, s
     let bits = s.bits() as u32;
     if signed && d == -1 {
         let lo = g.trap(cg.PK_OVERFLOW, site);
-        let t = g.tmp_g()?;
         let (rmin, _) = s.range();
-        cg.ck(g.a.mov_imm(cg.X, t, rmin.lo))?;
-        cg.ck(g.a.cmp(cg.X, ra, t))?;
+        let (is_imm, is_neg, mag) = cmp_imm12(Option.Some(rmin));
+        if is_imm && is_neg {
+            cg.ck(g.a.cmn_imm(cg.X, ra, mag))?;
+        } else if is_imm {
+            cg.ck(g.a.cmp_imm(cg.X, ra, mag))?;
+        } else {
+            let t = g.tmp_g()?;
+            cg.ck(g.a.mov_imm(cg.X, t, rmin.lo))?;
+            cg.ck(g.a.cmp(cg.X, ra, t))?;
+        }
         cg.ck(g.a.b_cond(asm.Cond.Eq, lo))?;
     }
     let plan = divmagic.div_plan(d, 64, if signed then bits - 1 else bits, signed);
@@ -326,9 +341,14 @@ fn div_const(g: &mut cg.Cg, rem: bool, s: abi.Sc, ra: asm.Reg, d: i64, v: u32, s
         }
         divmagic.DivPlan.Shr(k) => { cg.ck(g.a.shift_imm(inst.Shift.Lsr, cg.X, q, ra, k))?; }
         divmagic.DivPlan.Ge(dd) => {
-            let t = g.tmp_g()?;
-            cg.ck(g.a.mov_imm(cg.X, t, dd))?;
-            cg.ck(g.a.cmp(cg.X, ra, t))?;
+            let (is_imm, is_neg, mag) = cmp_imm12(Option.Some(arith.I128.{ hi: 0, lo: dd }));
+            if is_imm && !is_neg {
+                cg.ck(g.a.cmp_imm(cg.X, ra, mag))?;
+            } else {
+                let t = g.tmp_g()?;
+                cg.ck(g.a.mov_imm(cg.X, t, dd))?;
+                cg.ck(g.a.cmp(cg.X, ra, t))?;
+            }
             cg.ck(g.a.cset(cg.X, q, asm.Cond.Hs))?;
         }
         divmagic.DivPlan.Mul.{ m, s: sh } => {
@@ -1128,8 +1148,9 @@ fn index_addr(g: &mut cg.Cg, base: asm.Reg, idx: asm.Reg, stride: u64) -> Result
 
 fn bounds_reg(g: &mut cg.Cg, ri: asm.Reg, len: u64, site: u32) -> Result<(), cg.Fault> {
     let l = g.trap(cg.PK_BOUNDS, site);
-    if len < 4096 {
-        cg.ck(g.a.cmp_imm(cg.X, ri, len))?;
+    let (is_imm, is_neg, mag) = cmp_imm12(Option.Some(arith.I128.{ hi: 0, lo: len }));
+    if is_imm && !is_neg {
+        cg.ck(g.a.cmp_imm(cg.X, ri, mag))?;
     } else {
         let t = g.tmp_g()?;
         cg.ck(g.a.mov_imm(cg.X, t, len))?;
