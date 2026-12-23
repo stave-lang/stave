@@ -107,6 +107,7 @@ fn strings(o: &mut String, name: &str, what: &str, ss: &[&str]) {
     }
     let _ = writeln!(o, "// {what} i (UTF-8) is {name}[{name}_OFF[i]..{name}_OFF[i + 1]].");
     array(o, &format!("{name}_OFF"), "u32", &off);
+    let _ = writeln!(o, "pub const {name}_LEN: usize = {};", bytes.len());
     array(o, name, "u8", &bytes);
 }
 

@@ -54,8 +54,9 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
   integer op with `avx` alone) is a code generation error, never another instruction. Which cell
   of the generated table describes a function: "Lowering class of a function" below.
 - The calling convention follows the types of the signature only, never F: a caller and a callee
-  with different feature sets agree. A 256-bit vector travels in a `ymm` register, so a signature
-  with one needs `avx` on both sides (E0703).
+  with different feature sets agree. Vectors wider than the module baseline register width cross
+  boundaries as `[BasePart; K_base]` ("Vector splitting" below); explicit `needs(...)` signatures
+  on x86-64 still require features covering a signature vector's native width (E0703).
 - `ymm` upper halves are clean at every call and every return that carries no 256-bit value in a
   register. A function with `avx` in F that may have dirtied them executes `vzeroupper` before
   such a return and before such a call, direct or through a fn value; so code without `avx` (a
