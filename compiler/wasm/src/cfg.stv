@@ -1490,7 +1490,7 @@ fn analyze_and_alloc_locals(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32], p0:
                     if is_static_elem_inlineable(cx, i) {
                         let uop = m.ins_op.as_slice()[u];
                         let uty = if uop == tk.IR_T_KW_LOAD then m.ins_ty.as_slice()[u] else if uop == tk.IR_T_KW_STORE then (if cx.oty(uol) != NONE then vtypes.pointee(m, cx.oty(uol)) else NONE) else NONE;
-                        if found_pos != 0 || uty == NONE { break; }
+                        if found_pos != 0 || uty == NONE || m.opnd_kind.as_slice()[uol] != model.O_VALUE || m.opnd_id.as_slice()[uol] != res { break; }
                         let ur_kind = cx.repr(uty).kind;
                         if ur_kind != abi.RK_I32 && ur_kind != abi.RK_I64 && ur_kind != abi.RK_F32 && ur_kind != abi.RK_F64 && ur_kind != abi.RK_V128 { break; }
                     }
