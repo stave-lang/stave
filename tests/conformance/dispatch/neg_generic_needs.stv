@@ -42,17 +42,18 @@ fn holds<T>() -> usize {
 
 // the fn itself holds no 256-bit value (E0702 would come first): it reaches instances that do
 fn fma_only() -> usize needs(fma) {
-    let n = holds::<f32x8>(); //~ ERROR E0704
-    let f = twice::<f32x8>; //~ ERROR E0704
-    let s = swap_via::<f32x8>; //~ ERROR E0704
-    let w = vec.Vec::<f32x8>.new(); //~ ERROR E0704
-    let r = first::<f32x8>;
-    let c = count::<f32x8>;
-    return n + w.len();
+    let n = holds::<f32x32>(); //~ ERROR E0702
+    let f = twice::<f32x32>; //~ ERROR E0702
+    let s = swap_via::<f32x32>; //~ ERROR E0702
+    let w = vec.Vec::<f32x32>.new(); //~ ERROR E0702
+    let r = first::<f32x32>;
+    let c = count::<f32x32>;
+    let ok = holds::<f32x8>();
+    return n + w.len() + ok;
 }
 
 fn avx2_only() needs(avx2) {
-    let v = id::<f32x16>; //~ ERROR E0704
+    let v = id::<f32x32>; //~ ERROR E0702
     let u = id(f32x8.splat(1.0));
 }
 

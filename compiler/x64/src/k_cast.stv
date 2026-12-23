@@ -448,11 +448,7 @@ impl cg.Cg {
         return self.vstore(cg.disp(d, off)?, pl, ts);
     }
 
-    // The low or high half of the lanes, each converted exactly to the double-width lane.
-    pub fn k_widen(&mut self, hi: bool, a: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
-        let fsh = self.voshape(a)?;
-        let to = self.vshape(rt)?;
-        let x = self.vget(a, fsh.size)?;
+    fn k_widen_half(&mut self, hi: bool, x: asm.Xmm, fsh: simd.Sh, to: simd.Sh) -> Result<(), cg.Fault> {
         let float = fsh.float().is_some();
         if hi {
             if fsh.size == 64 {
@@ -462,7 +458,6 @@ impl cg.Cg {
                 let op = if float then evex.EOp.Extractf32x4 else evex.EOp.Extracti32x4;
                 self.ev(evex.Ev.new(op, evex.EVL.L256, x.num(), 0, k.rx(x)).imm(1))?;
             } else if fsh.size == 16 {
-                // the upper quadword; below 16 bytes the value has zeros above it
                 self.kui(evex.EOp.Pshufd, 16, x, k.rx(x), 0xee)?;
             } else {
                 self.ksh(evex.EShiftI.Psrlq, 16, x, (fsh.size * 4) as% u8)?;
@@ -473,8 +468,86 @@ impl cg.Cg {
             Option.None => { let _ = self.vprec(fsh)?; }
             Option.Some(t) => { op = ext_op(fsh.w, to.w, t.signed); }
         }
-        self.ku(op, to.size, x, k.rx(x))?;
+        return self.ku(op, to.size, x, k.rx(x));
+    }
+
+    pub fn k_widen(&mut self, hi: bool, a: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let fsh = self.voshape(a)?;
+        let to = self.vshape(rt)?;
+        let x = self.vget(a, fsh.size)?;
+        self.k_widen_half(hi, x, fsh, to)?;
         return self.vput(rv, x, to.size);
+    }
+
+    pub fn k_mul_wide(&mut self, hi: bool, a: cg.Opnd, b: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let fsh = self.voshape(a)?;
+        let to = self.vshape(rt)?;
+        let t = self.vint(fsh)?;
+        let xa = self.vget(a, fsh.size)?;
+        let xb = self.vget(b, fsh.size)?;
+        self.k_widen_half(hi, xa, fsh, to)?;
+        self.k_widen_half(hi, xb, fsh, to)?;
+        let mul = if to.w == 2 then evex.EOp.Pmullw
+            else if to.w == 4 then evex.EOp.Pmulld
+            else if t.signed then evex.EOp.Pmuldq
+            else evex.EOp.Pmuludq;
+        self.kb(mul, to.size, xa, xa, k.rx(xb))?;
+        return self.vput(rv, xa, to.size);
+    }
+
+    pub fn k_add_pairs(&mut self, a: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let fsh = self.voshape(a)?;
+        let to = self.vshape(rt)?;
+        let t = self.vint(fsh)?;
+        let sz = to.size;
+        let x = self.vget(a, fsh.size)?;
+        if fsh.w == 1 {
+            self.ksplat(cg.xs0(), sz, 1, 1)?;
+            if t.signed {
+                self.kb(evex.EOp.Pmaddubsw, sz, x, cg.xs0(), k.rx(x))?;
+            } else {
+                self.kb(evex.EOp.Pmaddubsw, sz, x, x, k.rx(cg.xs0()))?;
+            }
+            return self.vput(rv, x, sz);
+        }
+        if fsh.w == 2 && t.signed {
+            self.ksplat(cg.xs0(), sz, 2, 1)?;
+            self.kb(evex.EOp.Pmaddwd, sz, x, x, k.rx(cg.xs0()))?;
+            return self.vput(rv, x, sz);
+        }
+        if fsh.w == 2 || !t.signed {
+            let sh = if fsh.w == 2 then evex.EShiftI.Psrld else evex.EShiftI.Psrlq;
+            let mask = if fsh.w == 2 then 0x0000_ffffu64 else 0xffff_ffffu64;
+            let pand = if fsh.w == 2 then evex.EOp.Pandd else evex.EOp.Pandq;
+            let padd = if fsh.w == 2 then evex.EOp.Paddd else evex.EOp.Paddq;
+            self.kshv(sh, sz, cg.xs0(), x, (fsh.w * 8) as% u8)?;
+            self.ksplat(cg.xs1(), sz, to.w, mask)?;
+            self.kb(pand, sz, x, x, k.rx(cg.xs1()))?;
+            self.kb(padd, sz, x, x, k.rx(cg.xs0()))?;
+            return self.vput(rv, x, sz);
+        }
+        let mk = self.alloc_k()?;
+        cg.ck(self.a.mov_ri(asm.Size.D, cg.S0, 0xaaaa))?;
+        self.kmov_kg(mk, cg.S0)?;
+        let s = self.alloc_x()?;
+        let hi = self.alloc_x()?;
+        self.kshv(evex.EShiftI.Psrad, sz, s, x, 31)?;
+        self.kui(evex.EOp.Pshufd, sz, cg.xs0(), k.rx(s), 0xa0)?;
+        self.kui(evex.EOp.Pshufd, sz, hi, k.rx(x), 0xf5)?;
+        self.kui(evex.EOp.Pshufd, sz, s, k.rx(s), 0xf5)?;
+        self.ev(evex.Ev.new(evex.EOp.Pblendmd, evex.EVL.of_size(sz), x.num(), x.num(), k.rx(cg.xs0())).mask(k.kr(mk), false))?;
+        self.ev(evex.Ev.new(evex.EOp.Pblendmd, evex.EVL.of_size(sz), hi.num(), hi.num(), k.rx(s)).mask(k.kr(mk), false))?;
+        self.kb(evex.EOp.Paddq, sz, x, x, k.rx(hi))?;
+        return self.vput(rv, x, sz);
+    }
+
+    pub fn k_dot_pairs_wrap(&mut self, a: cg.Opnd, b: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
+        let sz = self.vshape(rt)?.size;
+        let xa = self.vread(a, sz)?;
+        let xb = self.vread(b, sz)?;
+        let r = self.alloc_x()?;
+        self.kb(evex.EOp.Pmaddwd, sz, r, xa, k.rx(xb))?;
+        return self.vput(rv, r, sz);
     }
 
     // The lanes of a then b, truncated or saturated to the half-width lane. 32- and 64-bit lanes

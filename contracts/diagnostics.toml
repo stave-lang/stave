@@ -683,11 +683,11 @@ rule = "constant shift amount >= bit width; also an amount outside `0..bits` tha
 holes = { amount = "int", bits = "int", type = "type", last = "int" }
 message = "shift amount {amount} is not less than the bit width {bits} of `{type}`"
 labels = [{ at = "primary", text = "shift by {amount}" }]
-fix = { description = "shift by less than {bits}, or use `<<%` to mask the amount of a left shift" }
+fix = { description = "shift by less than {bits}, or use `<<%` / `>>%` to mask the amount of a shift" }
 
 [diag.cases.negative]
 message = "shift amount {amount} is negative"
-fix = { description = "shift `{type}` by 0 to {last}, or use `<<%` to mask the amount of a left shift" }
+fix = { description = "shift `{type}` by 0 to {last}, or use `<<%` / `>>%` to mask the amount of a shift" }
 
 [[diag]]
 code = "E0206"
@@ -1763,14 +1763,14 @@ fix = { description = "move `{op}` out of the `strict` block, or use an operatio
 code = "E0702"
 severity = "error"
 area = "features"
-rule = "vector type wider than the target's register; in a fn body, a value (written or inferred type) holding a vector wider than the registers of the fn's `needs` plus the target baseline. Case `inherited`: a generic instance (or a drop) holds such a vector for a type argument, and no feature of the target holds it"
+rule = "vector type wider than the target's legal limit (512 bits on CPU via splitting, 128 bits on GPU); in a fn body, a value (written or inferred type) holding such a vector. Case `inherited`: a generic instance (or a drop) holds such a vector for a type argument"
 holes = { type = "type", bits = "int", max = "int", callee = "path", arg = "type" }
-message = "`{type}` is {bits} bits wide, the target's vector registers have {max}"
+message = "`{type}` is {bits} bits wide, the target allows at most {max}"
 labels = [{ at = "primary", text = "too wide for this target" }]
-fix = { description = "use a vector of at most {max} bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)" }
+fix = { description = "use a vector of at most {max} bits" }
 
 [diag.cases.inherited]
-message = "`{callee}` at type argument `{arg}` holds `{type}` by value ({bits} bits), the target's vector registers have {max}"
+message = "`{callee}` at type argument `{arg}` holds `{type}` by value ({bits} bits), the target allows at most {max}"
 labels = [{ at = "primary", text = "this use reaches it" }, { at = "callee", text = "declared here: at `{arg}` it holds `{type}` by value" }]
 fix = { description = "reach `{callee}` with a type argument of at most {max}-bit vectors" }
 

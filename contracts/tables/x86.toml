@@ -551,6 +551,46 @@ v3 = { class = "M", recipe = "vpsrlw; vpsllw; vpand; vpsllw; vpand; vpsllw; vpor
 v4 = { class = "N", recipe = "vpsllw; vpandq" }
 
 [[op]]
+op = "vec.shr.wrap"
+ty = ["u16", "u32", "u64"]
+form = "const"
+v2 = { class = "N", recipe = "psrl*" }
+v3 = { class = "N", recipe = "vpsrl*" }
+v4 = { class = "N", recipe = "vpsrl*" }
+
+[[op]]
+op = "vec.shr.wrap"
+ty = ["i16", "i32"]
+form = "const"
+v2 = { class = "N", recipe = "psra*" }
+v3 = { class = "N", recipe = "vpsra*" }
+v4 = { class = "N", recipe = "vpsra*" }
+
+[[op]]
+op = "vec.shr.wrap"
+ty = ["i64"]
+form = "const"
+v2 = { class = "M", recipe = "pcmpgtq; pxor; psrlq; pxor" }
+v3 = { class = "M", recipe = "vpcmpgtq; vpxor; vpsrlq; vpxor" }
+v4 = { class = "N", recipe = "vpsraq" }
+
+[[op]]
+op = "vec.shr.wrap"
+ty = ["u8"]
+form = "const"
+v2 = { class = "M", recipe = "psrlw; movdqu; pand" }
+v3 = { class = "M", recipe = "vpsrlw; vmovdqu; vpand" }
+v4 = { class = "N", recipe = "vpsrlw; vpandq" }
+
+[[op]]
+op = "vec.shr.wrap"
+ty = ["i8"]
+form = "const"
+v2 = { class = "M", recipe = "mov; psraw; psllw; psllw; psraw; movdqu; pand; por" }
+v3 = { class = "M", recipe = "vmov; vpsraw; vpsllw; vpsllw; vpsraw; vmovdqu; vpand; vpor" }
+v4 = { class = "M", recipe = "vpsrlw; vpternlogq; vpsubb" }
+
+[[op]]
 op = "vec.shr"
 ty = ["u16", "u32", "u64"]
 form = "const"
@@ -641,6 +681,54 @@ v3 = { class = "N", recipe = "vpand; vpsllvq" }
 v4 = { class = "N", recipe = "vpandq; vpsllvq" }
 
 [[op]]
+op = "vec.shr.wrap"
+ty = ["u16"]
+form = "vector"
+v2 = { class = "M", recipe = "movx x16; and x8; shr x8; mov x8" }
+v3 = { class = "M", recipe = "movx x32; and x16; shr x16; mov x16" }
+v4 = { class = "N", recipe = "vpandq; vpsrlvw" }
+
+[[op]]
+op = "vec.shr.wrap"
+ty = ["i16"]
+form = "vector"
+v2 = { class = "M", recipe = "movx x16; and x8; sar x8; mov x8" }
+v3 = { class = "M", recipe = "movx x32; and x16; sar x16; mov x16" }
+v4 = { class = "N", recipe = "vpandq; vpsravw" }
+
+[[op]]
+op = "vec.shr.wrap"
+ty = ["u32"]
+form = "vector"
+v2 = { class = "M", recipe = "movx x8; and x4; shr x4; mov x4" }
+v3 = { class = "N", recipe = "vpand; vpsrlvd" }
+v4 = { class = "N", recipe = "vpandd; vpsrlvd" }
+
+[[op]]
+op = "vec.shr.wrap"
+ty = ["i32"]
+form = "vector"
+v2 = { class = "M", recipe = "movx x8; and x4; sar x4; mov x4" }
+v3 = { class = "N", recipe = "vpand; vpsravd" }
+v4 = { class = "N", recipe = "vpandd; vpsravd" }
+
+[[op]]
+op = "vec.shr.wrap"
+ty = ["u64"]
+form = "vector"
+v2 = { class = "M", recipe = "mov x6; and x2; shr x2" }
+v3 = { class = "N", recipe = "vpand; vpsrlvq" }
+v4 = { class = "N", recipe = "vpandq; vpsrlvq" }
+
+[[op]]
+op = "vec.shr.wrap"
+ty = ["i64"]
+form = "vector"
+v2 = { class = "M", recipe = "mov x6; and x2; sar x2" }
+v3 = { class = "M", recipe = "vpand; vpcmpgtq; vpxor; vpsrlvq; vpxor" }
+v4 = { class = "N", recipe = "vpandq; vpsravq" }
+
+[[op]]
 op = "vec.shr"
 ty = ["u16"]
 form = "vector"
@@ -705,6 +793,22 @@ form = "vector"
 v2 = { class = "M", recipe = "movx x32; and x16; shl x16; mov x16" }
 v3 = { class = "M", recipe = "movx x64; and x32; shl x32; mov x32" }
 v4 = { class = "M", recipe = "vpandq x2; vpsrlw; vpsllvw; vpandnq; vpsllvw; vpternlogq" }
+
+[[op]]
+op = "vec.shr.wrap"
+ty = ["u8"]
+form = "vector"
+v2 = { class = "M", recipe = "movx x32; and x16; shr x16; mov x16" }
+v3 = { class = "M", recipe = "movx x64; and x32; shr x32; mov x32" }
+v4 = { class = "M", recipe = "vpandq x2; vpsrlw; vpsrlvw x2; vpternlogq" }
+
+[[op]]
+op = "vec.shr.wrap"
+ty = ["i8"]
+form = "vector"
+v2 = { class = "M", recipe = "movx x32; and x16; sar x16; mov x16" }
+v3 = { class = "M", recipe = "movx x64; and x32; sar x32; mov x32" }
+v4 = { class = "M", recipe = "vpandq; vpsrlw; vpsllw; vpsraw; vpsravw x2; vpternlogq" }
 
 [[op]]
 op = "vec.shr"
@@ -1965,6 +2069,132 @@ ty = ["f32"]
 v2 = { class = "N", recipe = "psrldq; cvtps2pd" }
 v3 = { class = "N", recipe = "vextracti128; vcvtps2pd" }
 v4 = { class = "N", recipe = "vextractf64x4; vcvtps2pd" }
+
+[[op]]
+op = "vec.mul_wide_lo"
+ty = ["i8"]
+v2 = { class = "M", recipe = "pmovsxbw x2; pmullw" }
+v3 = { class = "M", recipe = "vpmovsxbw x2; vpmullw" }
+v4 = { class = "M", recipe = "vpmovsxbw x2; vpmullw" }
+
+[[op]]
+op = "vec.mul_wide_lo"
+ty = ["u8"]
+v2 = { class = "M", recipe = "pmovzxbw x2; pmullw" }
+v3 = { class = "M", recipe = "vpmovzxbw x2; vpmullw" }
+v4 = { class = "M", recipe = "vpmovzxbw x2; vpmullw" }
+
+[[op]]
+op = "vec.mul_wide_lo"
+ty = ["i16"]
+v2 = { class = "M", recipe = "pmovsxwd x2; pmulld" }
+v3 = { class = "M", recipe = "vpmovsxwd x2; vpmulld" }
+v4 = { class = "M", recipe = "vpmovsxwd x2; vpmulld" }
+
+[[op]]
+op = "vec.mul_wide_lo"
+ty = ["u16"]
+v2 = { class = "M", recipe = "pmovzxwd x2; pmulld" }
+v3 = { class = "M", recipe = "vpmovzxwd x2; vpmulld" }
+v4 = { class = "M", recipe = "vpmovzxwd x2; vpmulld" }
+
+[[op]]
+op = "vec.mul_wide_lo"
+ty = ["i32"]
+v2 = { class = "M", recipe = "pmovsxdq x2; pmuldq" }
+v3 = { class = "M", recipe = "vpmovsxdq x2; pmuldq" }
+v4 = { class = "M", recipe = "vpmovsxdq x2; pmuldq" }
+
+[[op]]
+op = "vec.mul_wide_lo"
+ty = ["u32"]
+v2 = { class = "M", recipe = "pmovzxdq x2; pmuludq" }
+v3 = { class = "M", recipe = "vpmovzxdq x2; pmuludq" }
+v4 = { class = "M", recipe = "vpmovzxdq x2; pmuludq" }
+
+[[op]]
+op = "vec.mul_wide_hi"
+ty = ["i8"]
+v2 = { class = "M", recipe = "psrldq x2; pmovsxbw x2; pmullw" }
+v3 = { class = "M", recipe = "vextracti128 x2; vpmovsxbw x2; vpmullw" }
+v4 = { class = "M", recipe = "vextracti64x4 x2; vpmovsxbw x2; vpmullw" }
+
+[[op]]
+op = "vec.mul_wide_hi"
+ty = ["u8"]
+v2 = { class = "M", recipe = "psrldq x2; pmovzxbw x2; pmullw" }
+v3 = { class = "M", recipe = "vextracti128 x2; vpmovzxbw x2; vpmullw" }
+v4 = { class = "M", recipe = "vextracti64x4 x2; vpmovzxbw x2; vpmullw" }
+
+[[op]]
+op = "vec.mul_wide_hi"
+ty = ["i16"]
+v2 = { class = "M", recipe = "psrldq x2; pmovsxwd x2; pmulld" }
+v3 = { class = "M", recipe = "vextracti128 x2; vpmovsxwd x2; vpmulld" }
+v4 = { class = "M", recipe = "vextracti64x4 x2; vpmovsxwd x2; vpmulld" }
+
+[[op]]
+op = "vec.mul_wide_hi"
+ty = ["u16"]
+v2 = { class = "M", recipe = "psrldq x2; pmovzxwd x2; pmulld" }
+v3 = { class = "M", recipe = "vextracti128 x2; vpmovzxwd x2; vpmulld" }
+v4 = { class = "M", recipe = "vextracti64x4 x2; vpmovzxwd x2; vpmulld" }
+
+[[op]]
+op = "vec.mul_wide_hi"
+ty = ["i32"]
+v2 = { class = "M", recipe = "psrldq x2; pmovsxdq x2; pmuldq" }
+v3 = { class = "M", recipe = "vextracti128 x2; vpmovsxdq x2; vpmuldq" }
+v4 = { class = "M", recipe = "vextracti64x4 x2; vpmovsxdq x2; vpmuldq" }
+
+[[op]]
+op = "vec.mul_wide_hi"
+ty = ["u32"]
+v2 = { class = "M", recipe = "psrldq x2; pmovzxdq x2; pmuludq" }
+v3 = { class = "M", recipe = "vextracti128 x2; vpmovzxdq x2; vpmuludq" }
+v4 = { class = "M", recipe = "vextracti64x4 x2; vpmovzxdq x2; vpmuludq" }
+
+[[op]]
+op = "vec.add_pairs"
+ty = ["i8", "u8"]
+v2 = { class = "N", recipe = "pmaddubsw" }
+v3 = { class = "N", recipe = "vpmaddubsw" }
+v4 = { class = "N", recipe = "vpmaddubsw" }
+
+[[op]]
+op = "vec.add_pairs"
+ty = ["i16"]
+v2 = { class = "N", recipe = "pmaddwd" }
+v3 = { class = "N", recipe = "vpmaddwd" }
+v4 = { class = "N", recipe = "vpmaddwd" }
+
+[[op]]
+op = "vec.add_pairs"
+ty = ["u16"]
+v2 = { class = "M", recipe = "psrld; pand; paddd" }
+v3 = { class = "M", recipe = "vpsrld; vpand; vpaddd" }
+v4 = { class = "M", recipe = "vpsrld; vpandd; vpaddd" }
+
+[[op]]
+op = "vec.add_pairs"
+ty = ["i32"]
+v2 = { class = "M", recipe = "psrad; pshufd x3; pblendw x2; paddq" }
+v3 = { class = "M", recipe = "vpsrad; vpshufd x3; vpblendw x2; vpaddq" }
+v4 = { class = "M", recipe = "vpsrad; vpshufd x3; vpblendmd x2; vpaddq" }
+
+[[op]]
+op = "vec.add_pairs"
+ty = ["u32"]
+v2 = { class = "M", recipe = "psrlq; pand; paddq" }
+v3 = { class = "M", recipe = "vpsrlq; vpand; vpaddq" }
+v4 = { class = "M", recipe = "vpsrlq; vpandq; vpaddq" }
+
+[[op]]
+op = "vec.dot_pairs_wrap"
+ty = ["i16"]
+v2 = { class = "N", recipe = "pmaddwd" }
+v3 = { class = "N", recipe = "vpmaddwd" }
+v4 = { class = "N", recipe = "vpmaddwd" }
 
 [[op]]
 op = "vec.narrow_wrap"

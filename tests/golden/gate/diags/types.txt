@@ -331,9 +331,9 @@ bf16_and_int_float_literals.stv:29:14: error[E0203]: literal `100000000000000000
   bf16_and_int_float_literals.stv:29:14: does not fit in `f32`
   fix: write a value within the finite range of `f32`, or use `f64`
 === conformance/types/cascade_dropped.stv
-cascade_dropped.stv:4:22: error[E0004]: unexpected Ident, expected one of: !=, %, %=, &, &&, &=, ), *, *%, *%=, *=, *|, *|=, +, +%, +%=, +=, +|, +|=, ,, -, -%, -%=, -=, -|, -|=, ., .., ..=, /, /=, ;, <, <<, <<%, <<%=, <<=, <=, =, ==, =>, >, >=, >>, >>=, ], ^, ^=, align, as, as%, as?, as|, as~, else, ensures, for, from, in, needs, requires, then, without, {, |, |=, ||, }
+cascade_dropped.stv:4:22: error[E0004]: unexpected Ident, expected one of: !=, %, %=, &, &&, &=, ), *, *%, *%=, *=, *|, *|=, +, +%, +%=, +=, +|, +|=, ,, -, -%, -%=, -=, -|, -|=, ., .., ..=, /, /=, ;, <, <<, <<%, <<%=, <<=, <=, =, ==, =>, >, >=, >>, >>%, >>%=, >>=, ], ^, ^=, align, as, as%, as?, as|, as~, else, ensures, for, from, in, needs, requires, then, without, {, |, |=, ||, }
   cascade_dropped.stv:4:22: unexpected Ident
-  fix: write one of !=, %, %=, &, &&, &=, ), *, *%, *%=, *=, *|, *|=, +, +%, +%=, +=, +|, +|=, ,, -, -%, -%=, -=, -|, -|=, ., .., ..=, /, /=, ;, <, <<, <<%, <<%=, <<=, <=, =, ==, =>, >, >=, >>, >>=, ], ^, ^=, align, as, as%, as?, as|, as~, else, ensures, for, from, in, needs, requires, then, without, {, |, |=, ||, } here, or remove Ident
+  fix: write one of !=, %, %=, &, &&, &=, ), *, *%, *%=, *=, *|, *|=, +, +%, +%=, +=, +|, +|=, ,, -, -%, -%=, -=, -|, -|=, ., .., ..=, /, /=, ;, <, <<, <<%, <<%=, <<=, <=, =, ==, =>, >, >=, >>, >>%, >>%=, >>=, ], ^, ^=, align, as, as%, as?, as|, as~, else, ensures, for, from, in, needs, requires, then, without, {, |, |=, ||, } here, or remove Ident
 cascade_dropped.stv:6:30: error[E0004]: unexpected +, expected one of: !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, break, continue, emulate, false, fn, for, if, let, loop, match, return, scope, self, spawn, strict, true, unsafe, while, {, }, ~
   cascade_dropped.stv:6:30: unexpected +
   fix: write one of !, &, (, *, -, CharLit, FloatLit, FmtLit, Ident, IntLit, Self, StrLit, [, break, continue, emulate, false, fn, for, if, let, loop, match, return, scope, self, spawn, strict, true, unsafe, while, {, }, ~ here, or remove +
@@ -435,7 +435,7 @@ const_chain_types.stv:18:23: error[E0203]: literal `-(-128)` is out of range for
   fix: write a value from -128 to 127, or use a wider type than `i8`
 const_chain_types.stv:19:28: error[E0205]: shift amount 8 is not less than the bit width 8 of `u8`
   const_chain_types.stv:19:28: shift by 8
-  fix: shift by less than 8, or use `<<%` to mask the amount of a left shift
+  fix: shift by less than 8, or use `<<%` / `>>%` to mask the amount of a shift
 const_chain_types.stv:21:30: error[E0203]: index `0` into the empty array `[u8; 0]`
   const_chain_types.stv:21:30: the const array has no elements
   fix: an array of length 0 has no element to read: index a longer array, or remove the index
@@ -487,7 +487,7 @@ const_expr_forms.stv:25:20: error[E0203]: index `5` is out of range for `[u8; 3]
   fix: index from 0 to 2
 const_expr_forms.stv:26:26: error[E0205]: shift amount -1 is negative
   const_expr_forms.stv:26:26: shift by -1
-  fix: shift `i32` by 0 to 31, or use `<<%` to mask the amount of a left shift
+  fix: shift `i32` by 0 to 31, or use `<<%` / `>>%` to mask the amount of a shift
 const_expr_forms.stv:27:20: error[E0203]: literal `200 + 100` is out of range for `u8`
   const_expr_forms.stv:27:20: does not fit in `u8`
   fix: write a value from 0 to 255, or use a wider type than `u8`
@@ -5596,20 +5596,32 @@ send_sync_explicit.stv:33:49: error[E0802]: captured `&h` needs `Sync`, and `&H<
 === conformance/types/shifts.stv
 shifts.stv:7:23: error[E0205]: shift amount 40 is not less than the bit width 32 of `u32`
   shifts.stv:7:23: shift by 40
-  fix: shift by less than 32, or use `<<%` to mask the amount of a left shift
+  fix: shift by less than 32, or use `<<%` / `>>%` to mask the amount of a shift
 shifts.stv:10:23: error[E0205]: shift amount 64 is not less than the bit width 64 of `u64`
   shifts.stv:10:23: shift by 64
-  fix: shift by less than 64, or use `<<%` to mask the amount of a left shift
+  fix: shift by less than 64, or use `<<%` / `>>%` to mask the amount of a shift
 shifts.stv:11:22: error[E0205]: shift amount 8 is not less than the bit width 8 of `u8`
   shifts.stv:11:22: shift by 8
-  fix: shift by less than 8, or use `<<%` to mask the amount of a left shift
+  fix: shift by less than 8, or use `<<%` / `>>%` to mask the amount of a shift
 shifts.stv:15:11: error[E0205]: shift amount 16 is not less than the bit width 16 of `u16`
   shifts.stv:15:11: shift by 16
-  fix: shift by less than 16, or use `<<%` to mask the amount of a left shift
+  fix: shift by less than 16, or use `<<%` / `>>%` to mask the amount of a shift
 shifts.stv:16:27: error[E0201]: mismatched types: expected `u64`, found `u32`
   shifts.stv:16:27: this is `u32`
   fix: convert explicitly: `n as u64` (or `as%`, `as|`, `as?`, `as~` when lossy)
   edit shifts.stv:16:27 (1 byte): "n as u64"
+=== conformance/types/shifts_wrap_shr.stv
+shifts_wrap_shr.stv:24:28: error[E0201]: mismatched types: expected `u64`, found `u32`
+  shifts_wrap_shr.stv:24:28: this is `u32`
+  fix: convert explicitly: `n as u64` (or `as%`, `as|`, `as?`, `as~` when lossy)
+  edit shifts_wrap_shr.stv:24:28 (1 byte): "n as u64"
+shifts_wrap_shr.stv:25:24: error[E0206]: operator `>>%` is not defined for `f32`
+  shifts_wrap_shr.stv:25:24: `>>%` on `f32`
+  fix: use an operator that `f32` defines (floats: plain `+ - * /`), or convert the operands with `as` first
+shifts_wrap_shr.stv:30:18: error[E0602]: scalar `u32` and vector `u32x4` mixed in one operation
+  shifts_wrap_shr.stv:30:18: this is a scalar `u32`
+  fix: broadcast the scalar: `u32x4.splat(n)`
+  edit shifts_wrap_shr.stv:30:18 (1 byte): "u32x4.splat(n)"
 === conformance/types/size_of_instance_layout.stv
 size_of_instance_layout.stv:14:8: error[E0911]: in `main.impl.bytes::<2305843009213693952>`, the size of type `[u64; 2305843009213693952]` does not fit in 64 bits
   size_of_instance_layout.stv:14:8: no value of this type can exist

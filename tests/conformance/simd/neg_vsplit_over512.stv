@@ -1,0 +1,18 @@
+//~ CHECK-ONLY
+//~ TARGET x86_64-linux-v2
+//~ TARGET x86_64-linux-v3
+//~ TARGET x86_64-linux-v4
+//~ TARGET aarch64-linux
+struct S {
+    v: f32x32, //~ ERROR E0702
+}
+
+fn g(a: i64x16) -> mask64x16 { //~ ERROR E0702
+    //~^ ERROR E0702
+    let x = f64x16.splat(0.0); //~ ERROR E0702
+    return a < a;
+}
+
+fn main() -> i32 {
+    return 0;
+}

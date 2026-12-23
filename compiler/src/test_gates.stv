@@ -41,21 +41,30 @@ fn gate_messages(main_src: &str, target: &str) -> (usize, vec.Vec<u8>) {
 
 const WRITTEN: &str = "struct S {\n    v: f32x8,\n    ok: f32x4,\n}\ntype A = u8x32;\nfn f(a: i64x4, m: mask8x16) -> mask16x16 {\n    let x: f64x8 = f64x8.splat(0.0);\n    let w = m.rewiden::<16>();\n    let n = m.rewiden::<8>();\n    return w;\n}\nfn main() {}\n";
 
+const WRITTEN_OVER_512: &str = "struct S {\n    v: f32x32,\n    ok: f32x8,\n}\ntype A = i64x16;\nfn f(a: i32x32, m: mask8x16) -> mask64x16 {\n    let x: f64x16 = f64x16.splat(0.0);\n    let w = m.rewiden::<64>();\n    let n = m.rewiden::<16>();\n    return w;\n}\nfn main() {}\n";
+
 test fn written_types_by_target_width() {
     let (n, m) = gate_messages(WRITTEN, "x86_64-linux");
-    let ms = m.as_slice();
-    debug.assert(n == 7, "field, alias, param, return, annotation, path head, built-in result");
-    debug.assert(test_kit.has(ms, "`f32x8` is 256 bits wide, the target's vector registers have 128\n"), "a field");
-    debug.assert(test_kit.has(ms, "`u8x32` is 256 bits wide"), "an alias target");
-    debug.assert(test_kit.has(ms, "`mask16x16` is 256 bits wide"), "a return type and a built-in's result");
-    debug.assert(!test_kit.has(ms, "f32x4") && !test_kit.has(ms, "mask8x16"), "128 bits fit");
-    let (n3, v3) = gate_messages(WRITTEN, "x86_64-linux-v3");
-    debug.assert(n3 == 2, "on v3 the 512-bit annotation and path head only");
-    debug.assert(test_kit.has(v3.as_slice(), "`f64x8` is 512 bits wide, the target's vector registers have 256\n"), "v3 holds 256 bits");
+    debug.assert(n == 0 && m.len() == 0, "up to 512 bits split on v2");
+    let (n3, _) = gate_messages(WRITTEN, "x86_64-linux-v3");
+    debug.assert(n3 == 0, "up to 512 bits split on v3");
     let (n4, _) = gate_messages(WRITTEN, "x86_64-linux-v4");
     debug.assert(n4 == 0, "v4 holds 512 bits");
     let (na, _) = gate_messages(WRITTEN, "aarch64-linux");
-    debug.assert(na == 7, "AArch64 holds 128 bits");
+    debug.assert(na == 0, "up to 512 bits split on AArch64");
+    let (nw, mw) = gate_messages(WRITTEN_OVER_512, "x86_64-linux");
+    let mws = mw.as_slice();
+    debug.assert(nw == 7, "field, alias, param, return, annotation, path head, built-in result");
+    debug.assert(test_kit.has(mws, "`f32x32` is 1024 bits wide, the target allows at most 512\n"), "a field");
+    debug.assert(test_kit.has(mws, "`i64x16` is 1024 bits wide"), "an alias target");
+    debug.assert(test_kit.has(mws, "`mask64x16` is 1024 bits wide"), "a return type and a built-in's result");
+    debug.assert(!test_kit.has(mws, "f32x8") && !test_kit.has(mws, "mask8x16") && !test_kit.has(mws, "mask16x16"), "up to 512 bits fit");
+    let (nw3, _) = gate_messages(WRITTEN_OVER_512, "x86_64-linux-v3");
+    debug.assert(nw3 == 7, "v3 caps at 512 bits");
+    let (nw4, _) = gate_messages(WRITTEN_OVER_512, "x86_64-linux-v4");
+    debug.assert(nw4 == 7, "v4 caps at 512 bits");
+    let (nwa, _) = gate_messages(WRITTEN_OVER_512, "aarch64-linux");
+    debug.assert(nwa == 7, "AArch64 caps at 512 bits");
 }
 
 const NEEDS: &str = "fn wide(a: f32x8, c: fn(f64x4) -> u8) -> u8x32 needs(avx2) {\n    let x: f32x8 = f32x8.splat(1.0);\n    let k = fn(p: f32x16) { };\n    return u8x32.splat(0);\n}\nfn narrow(v: f32x8) needs(fma) {\n    let g: fn(i32x8) = fn(q: i32x8) { };\n}\nfn only_f(v: f32x16) needs(avx512f) {\n}\nfn huge(v: f32x32) needs(v4) {\n}\nfn foreign(v: f32x8) needs(neon) {\n    let k = fn(p: f32x8) { };\n}\nfn main() {}\n";
@@ -67,7 +76,7 @@ test fn signatures_with_features() {
     debug.assert(test_kit.has(ms, "`f64x4` in this signature needs `avx2`"), "a fn type in a signature has its own features");
     debug.assert(test_kit.has(ms, "`f32x8` in this signature needs `avx2`"), "`fma` gives no 256-bit vectors");
     debug.assert(test_kit.has(ms, "`i32x8` in this signature needs `avx2`"), "a fn type and a closure in a body with features");
-    debug.assert(test_kit.has(ms, "`f32x32` is 1024 bits wide, the target's vector registers have 128\n"), "no feature is that wide: E0702");
+    debug.assert(test_kit.has(ms, "`f32x32` is 1024 bits wide, the target allows at most 512\n"), "no feature is that wide: E0702");
     debug.assert(!test_kit.has(ms, "u8x32") && !test_kit.has(ms, "f64x8"), "a fn with `needs` holds its features' widths");
     debug.assert(n == 7, "param of narrow, fn type and closure of narrow, closure of wide, fn type of wide, only_f, huge");
 }
@@ -79,13 +88,13 @@ test fn arguments_lowering_never_visits() {
     debug.assert(n == 0, "a wrong argument count, a param's or scalar's arguments, a local");
 }
 
-const TURBOFISH: &str = "trait Tr {\n    fn m(&self) -> u32;\n}\nstruct S {\n    n: u32,\n}\nstruct A<const N: usize> {\n    n: u32,\n}\nimpl f32x8 for S {\n    fn m(&self) -> u32 {\n        return 0;\n    }\n}\nfn plain() -> u32 {\n    return 0;\n}\nfn id<T>(x: T) -> T {\n    return x;\n}\nfn bound<T: u8x32>(x: T) {\n}\nfn konst(a: A<f32x8>) {\n}\nfn f(a: f32x4) -> u32 {\n    let c = fn() -> u32 { return 0; };\n    let x = c::<f32x8>();\n    let y = plain::<f32x8>();\n    let z = id::<u32, f32x8>(1u32);\n    let s = a.split::<f32x8>();\n    let w = id::<i64x4>(i64x4.splat(1i64));\n    return x;\n}\nfn main() {}\n";
+const TURBOFISH: &str = "trait Tr {\n    fn m(&self) -> u32;\n}\nstruct S {\n    n: u32,\n}\nstruct A<const N: usize> {\n    n: u32,\n}\nimpl f32x8 for S {\n    fn m(&self) -> u32 {\n        return 0;\n    }\n}\nfn plain() -> u32 {\n    return 0;\n}\nfn id<T>(x: T) -> T {\n    return x;\n}\nfn bound<T: u8x32>(x: T) {\n}\nfn konst(a: A<f32x8>) {\n}\nfn f(a: f32x4) -> u32 {\n    let c = fn() -> u32 { return 0; };\n    let x = c::<f32x32>();\n    let y = plain::<f32x32>();\n    let z = id::<u32, f32x32>(1u32);\n    let s = a.split::<f32x32>();\n    let w = id::<i64x16>(i64x16.splat(1i64));\n    return x;\n}\nfn main() {}\n";
 
 test fn turbofish_where_the_callee_lowers_it() {
     let (n, m) = gate_messages(TURBOFISH, "x86_64-linux");
     let ms = m.as_slice();
-    debug.assert(n == 2, "only `id::<i64x4>` and the path `i64x4.splat`");
-    debug.assert(test_kit.has(ms, "`i64x4` is 256 bits wide") && !test_kit.has(ms, "f32x8") && !test_kit.has(ms, "u8x32"), "a closure local, a non-generic fn, a wrong count, a built-in without params, a const param, a vector as a bound or an impl's trait lower no type");
+    debug.assert(n == 2, "only `id::<i64x16>` and the path `i64x16.splat`");
+    debug.assert(test_kit.has(ms, "`i64x16` is 1024 bits wide") && !test_kit.has(ms, "f32x32") && !test_kit.has(ms, "u8x32"), "a closure local, a non-generic fn, a wrong count, a built-in without params, a const param, a vector as a bound or an impl's trait lower no type");
 }
 
 test fn width_and_feature_rules() {
@@ -101,7 +110,18 @@ test fn width_and_feature_rules() {
     debug.assert(mono.max_vector_bits(sigs.baseline(mem.str_bytes("x86_64-linux-v3"))) == 256, "v3: 256");
     debug.assert(mono.max_vector_bits(sigs.baseline(mem.str_bytes("x86_64-linux-v4"))) == 512, "v4: 512");
     debug.assert(mono.max_vector_bits(sigs.feature_closure(1u64 << 6)) == 256, "`avx512f` alone implies `avx2`, not 512 bits");
+    debug.assert(mono.max_legal_vector_bits(0u32, sigs.baseline(mem.str_bytes("x86_64-linux"))) == 512, "cpu legal max 512");
+    debug.assert(mono.max_legal_vector_bits(mono.TARGET_GPU, sigs.baseline(mem.str_bytes("gpu-sm86"))) == 128, "gpu legal max 128");
     debug.assert(gates.width_features(true, 256) == gates.AVX2 && gates.width_features(true, 512) == gates.AVX512 && gates.width_features(true, 1024) == 0, "x86-64");
     debug.assert(gates.width_features(false, 256) == 0, "no AArch64 feature is wider than 128 bits");
     debug.assert(gates.named_bits(mem.str_bytes("bf16x16")) == 256 && gates.named_bits(mem.str_bytes("mask64x8")) == 512 && gates.named_bits(mem.str_bytes("u32")) == 0, "named widths");
+}
+
+test fn aarch64_needs_allows_split_vectors() {
+    let ok_src = "fn f(v: f32x8) needs(dotprod) {}\nfn main() {}\n";
+    let (n, m) = gate_messages(ok_src, "aarch64-linux");
+    debug.assert(n == 0 && m.len() == 0, "aarch64 needs allows split vectors up to 512 bits");
+    let bad_src = "fn g(v: f32x32) needs(dotprod) {}\nfn main() {}\n";
+    let (nb, mb) = gate_messages(bad_src, "aarch64-linux");
+    debug.assert(nb == 1 && test_kit.has(mb.as_slice(), "`f32x32` is 1024 bits wide"), "aarch64 needs still rejects >512 bits with E0702");
 }

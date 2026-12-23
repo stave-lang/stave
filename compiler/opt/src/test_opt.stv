@@ -20,19 +20,9 @@ import std.debug;
 import std.mem;
 import std.vec;
 
-// The lines, each ended by a newline.
-fn joined(lines: &[&str]) -> vec.Vec<u8> {
-    let mut o = vec.Vec::<u8>.new();
-    for i in 0..lines.len() {
-        bytes.push_str(&mut o, lines[i]);
-        o.push(10);
-    }
-    return o;
-}
-
 // The loaded module of the text whose lines are `lines`; it must load.
 fn loaded(lines: &[&str]) -> read.Loaded {
-    let ld = load.load(joined(lines).as_slice());
+    let ld = load.load(bytes.join_lines(lines).as_slice());
     debug.assert(ld.ok(), "the test module loads");
     return ld;
 }
@@ -41,7 +31,7 @@ fn loaded(lines: &[&str]) -> read.Loaded {
 fn dumps(lines: &[&str], lim: &decide.Limits, want: &[&str]) -> bool {
     let ld = loaded(lines);
     let got = decide.inline_dump(&ld.m, lim);
-    return got.as_slice().eq(joined(want).as_slice());
+    return got.as_slice().eq(bytes.join_lines(want).as_slice());
 }
 
 // A leaf, a fn with a `switch`, a loop that never returns, and a trap block; levels 0 to 2.
@@ -332,7 +322,7 @@ fn cleaned(lines: &[&str]) -> (vec.Vec<u8>, u32) {
 // Whether `C*` makes the module of `lines` the text `want` in `rounds` rounds that change it.
 fn cleans_to(lines: &[&str], want: &[&str], rounds: u32) -> bool {
     let (out, r) = cleaned(lines);
-    return r == rounds && out.as_slice().eq(joined(want).as_slice());
+    return r == rounds && out.as_slice().eq(bytes.join_lines(want).as_slice());
 }
 
 // Whether `C*` makes the module of `lines` the text `want`, in any number of rounds.
@@ -594,6 +584,12 @@ test fn c2_folds_bool_identity_casts_and_preserves_half_snans() {
     let lines = ["stave.ir 4 \"x86_64-linux-v2\" release opt", "type t0 int s 32", "type t1 float 16", "type t2 float b16", "type t3 bool", "fn @0 m.f() -> t0 {", "b0():", "  %0 = eq t3 1 1", "  %1 = cast t3 %0", "  %2 = cast t3 0", "  %3 = select t0 %1 10 99", "  %4 = select t0 %2 99 20", "  %5 = add t0 %3 %4", "  ret %5", "}", "fn @1 m.snan_f16() -> t1 {", "b0():", "  %0 = cast t1 0x7c01", "  ret %0", "}", "fn @2 m.snan_bf16() -> t2 {", "b0():", "  %0 = cast t2 bf16 0x7f81", "  ret %0", "}"];
     let want = ["stave.ir 4 \"x86_64-linux-v2\" release opt", "type t0 int s 32", "type t1 float 16", "type t2 float b16", "fn @0 m.f() -> t0 {", "b0():", "  ret 30", "}", "fn @1 m.snan_f16() -> t1 {", "b0():", "  %0 = cast t1 0x7c01", "  ret %0", "}", "fn @2 m.snan_bf16() -> t2 {", "b0():", "  %0 = cast t2 bf16 0x7f81", "  ret %0", "}"];
     debug.assert(cleans_to(&lines, &want, 1), "C2 folds bool identity casts on 0/1 constants while preserving f16/bf16 sNaN casts");
+}
+
+test fn shr_wrap_folds_and_identity() {
+    let lines = ["stave.ir 4 \"x86_64-linux-v2\" release opt", "type t0 int s 8", "type t1 int u 8", "fn @0 m.f(t0) -> t0 {", "b0(%0: t0):", "  %1 = shr.wrap t0 %0 0", "  %2 = shr.wrap t0 -128 9", "  %3 = add.wrap t0 %1 %2", "  ret %3", "}", "fn @1 m.g() -> t1 {", "b0():", "  %0 = shr.wrap t1 128 9", "  ret %0", "}"];
+    let want = ["stave.ir 4 \"x86_64-linux-v2\" release opt", "type t0 int u 8", "type t1 int s 8", "fn @0 m.f(t1) -> t1 {", "b0(%0: t1):", "  %1 = add.wrap t1 %0 -64", "  ret %1", "}", "fn @1 m.g() -> t0 {", "b0():", "  ret 64", "}"];
+    debug.assert(cleans_to(&lines, &want, 1), "C2 folds shr.wrap constants and drops shr.wrap x 0");
 }
 
 test fn dead_scalar_float_ops_are_removed() {

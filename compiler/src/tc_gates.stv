@@ -51,22 +51,22 @@ const C_NONE: u8 = 3;
 
 // The ops of operators, gathers and scatters, by index; a built-in's op is its callee id
 // (`vec.<name>` on a vector, `mask.<name>` on a mask).
-const OPS: &str = "vec.add vec.sub vec.mul vec.div vec.add.wrap vec.sub.wrap vec.mul.wrap vec.add.sat vec.sub.sat vec.mul.sat vec.shl vec.shr vec.shl.wrap vec.and vec.or vec.xor mask.and mask.or mask.xor vec.eq vec.ne vec.lt vec.le vec.gt vec.ge vec.cast vec.cast.wrap vec.cast.sat vec.cast.round vec.cast.try vec.neg vec.not mask.not mask.select vec.scatter vec.gather loop.chunk loop.tail_masked loop.tail_masked_mut loop.tail_scalar loop.tail_exact";
-const OP_MASK_AND: u32 = 16;
-const OP_MASK_XOR: u32 = 18;
-const OP_EQ: u32 = 19;
-const OP_CAST: u32 = 25;
-const OP_NEG: u32 = 30;
-const OP_NOT: u32 = 31;
-const OP_MASK_NOT: u32 = 32;
-const OP_MASK_SELECT: u32 = 33;
-const OP_SCATTER: u32 = 34;
-const OP_GATHER: u32 = 35;
-const OP_CHUNK: u32 = 36;
-const OP_TAIL_MASKED: u32 = 37;
-const OP_TAIL_MASKED_MUT: u32 = 38;
-const OP_TAIL_SCALAR: u32 = 39;
-const OP_TAIL_EXACT: u32 = 40;
+const OPS: &str = "vec.add vec.sub vec.mul vec.div vec.add.wrap vec.sub.wrap vec.mul.wrap vec.add.sat vec.sub.sat vec.mul.sat vec.shl vec.shr vec.shl.wrap vec.shr.wrap vec.and vec.or vec.xor mask.and mask.or mask.xor vec.eq vec.ne vec.lt vec.le vec.gt vec.ge vec.cast vec.cast.wrap vec.cast.sat vec.cast.round vec.cast.try vec.neg vec.not mask.not mask.select vec.scatter vec.gather loop.chunk loop.tail_masked loop.tail_masked_mut loop.tail_scalar loop.tail_exact";
+const OP_MASK_AND: u32 = 17;
+const OP_MASK_XOR: u32 = 19;
+const OP_EQ: u32 = 20;
+const OP_CAST: u32 = 26;
+const OP_NEG: u32 = 31;
+const OP_NOT: u32 = 32;
+const OP_MASK_NOT: u32 = 33;
+const OP_MASK_SELECT: u32 = 34;
+const OP_SCATTER: u32 = 35;
+const OP_GATHER: u32 = 36;
+const OP_CHUNK: u32 = 37;
+const OP_TAIL_MASKED: u32 = 38;
+const OP_TAIL_MASKED_MUT: u32 = 39;
+const OP_TAIL_SCALAR: u32 = 40;
+const OP_TAIL_EXACT: u32 = 41;
 
 // A `blk` entry of an `emulate` statement (its keyword token, this bit set).
 const EMULATE: u32 = 0x8000_0000;
@@ -80,18 +80,16 @@ pub const V3_FLOOR: u64 = 0x4;
 pub const V4_FLOOR: u64 = 0x7c0;
 const SVE_FLOOR: u64 = 0x20_0000;
 
-// Lookup table from terminal id to OPS index: 0..15 scalar/vector binop, 19..24 compare,
-// 25..29 cast, 255 none.
 const TOK_OP_LUT: [u8; 256] = [
-    255, 20, 255, 255, 13, 255, 255, 255, 255, 2, 6, 255, 255, 9, 255, 0,
+    255, 21, 255, 255, 14, 255, 255, 255, 255, 2, 6, 255, 255, 9, 255, 0,
     4, 255, 255, 7, 255, 255, 1, 5, 255, 255, 255, 8, 255, 255, 255, 255,
-    255, 255, 3, 255, 255, 255, 255, 21, 10, 12, 255, 255, 22, 255, 19, 255,
-    23, 24, 11, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 15,
-    255, 255, 255, 255, 25, 26, 29, 255, 27, 28, 255, 255, 255, 255, 255, 255,
+    255, 255, 3, 255, 255, 255, 255, 22, 10, 12, 255, 255, 23, 255, 20, 255,
+    24, 25, 11, 13, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 16, 255, 255, 255, 255, 26, 27, 30, 255, 28, 29, 255, 255, 255, 255,
     255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
     255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
     255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 255, 255, 14, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 15, 255, 255, 255, 255, 255, 255, 255, 255,
     255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
     255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
     255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
@@ -101,13 +99,12 @@ const TOK_OP_LUT: [u8; 256] = [
     255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
 ];
 
-// The binary operator token op's op on a vector (mask false) or mask, or NONE.
 fn binop_op(op: u8, mask: bool) -> u32 {
     let v = TOK_OP_LUT[op as usize];
     if mask {
-        return if v >= 13 && v <= 15 then (v + 3) as u32 else NONE;
+        return if v >= 14 && v <= 16 then (v + 3) as u32 else NONE;
     }
-    return if v <= 15 then v as u32 else NONE;
+    return if v <= 16 then v as u32 else NONE;
 }
 
 fn compare_op(op: u8) -> u32 {
@@ -197,6 +194,14 @@ fn class_of(op: &[u8], key: &[u8], form: u8, lo: usize, hi: usize, tier: u8, fs:
 }
 
 // The worse of two classes (no cell ranks as M; a tie keeps the first).
+fn vec_bits(tab: &types.Table, ty: u32) -> u32 {
+    let tag = tab.tag_of(ty);
+    if tag == types.TK_MASK { return tab.a_of(ty) * tab.b_of(ty); }
+    if tag != types.TK_VECTOR { return 0; }
+    let lb = tc_builtins.lane_bits(tab, tab.a_of(ty));
+    return if lb == 0 then 0u32 else lb * tab.b_of(ty);
+}
+
 fn worse(a: u8, b: u8) -> u8 {
     let ra = if a == C_NONE then C_M else a;
     let rb = if b == C_NONE then C_M else b;
@@ -259,14 +264,27 @@ impl tc_rows.Typeck {
         if em { self.note_emulated(tok, b, ty); } else { self.report_span(700, 0u8, tok, tok, NONE, ty, b, NONE); }
     }
 
-    // Op code b at token tok on vector or mask type ty, keyed by it, with shift form `form`.
-    fn gate(&mut self, tab: &types.Table, tok: u32, b: u32, ty: u32, form: u8) {
+    fn max_native_bits(&self) -> u32 {
+        let fs = self.proven;
+        if self.base_feats & X86_BASE != 0 {
+            if fs & V4_FLOOR == V4_FLOOR { return 512; }
+            if fs & V3_FLOOR != 0 { return 256; }
+        }
+        return 128;
+    }
+
+    fn gate_at(&mut self, tab: &types.Table, tok: u32, b: u32, ty: u32, form: u8, force_m: bool) {
         let (_, hi, _) = self.gate_column();
         if hi == 0 { return; }
         let mut key = vec.Vec::<u8>.new();
         if !key_of(&mut key, tab, ty) { return; }
-        let class = self.gate_cell(tab, b, ty, key.as_slice(), form);
+        let mut class = self.gate_cell(tab, b, ty, key.as_slice(), form);
+        if force_m || vec_bits(tab, ty) > self.max_native_bits() { class = worse(class, C_M); }
         self.gate_class(tok, b, class, ty);
+    }
+
+    fn gate(&mut self, tab: &types.Table, tok: u32, b: u32, ty: u32, form: u8) {
+        self.gate_at(tab, tok, b, ty, form, false);
     }
 
     // Binary operator op (token tok) on operands of vector or mask type ty, shift form `form`.
@@ -300,7 +318,9 @@ impl tc_rows.Typeck {
         if !key_of(&mut key, tab, src) { return; }
         key.push(62);
         if !key_of(&mut key, tab, dst) { return; }
-        let class = self.gate_cell(tab, b, src, key.as_slice(), F_NONE);
+        let mut class = self.gate_cell(tab, b, src, key.as_slice(), F_NONE);
+        let max = self.max_native_bits();
+        if vec_bits(tab, src) > max || vec_bits(tab, dst) > max { class = worse(class, C_M); }
         self.gate_class(tok, b, class, src);
     }
 
@@ -316,7 +336,9 @@ impl tc_rows.Typeck {
         let (_, hi, _) = self.gate_column();
         if hi == 0 { return; }
         let narrow = tc_builtins.lane_bits(tab, tab.a_of(ty)) < 32 || tab.int_bits(il) < 32;
-        let class = if narrow then C_U else worse(self.gate_cell(tab, b, ty, k.as_slice(), F_NONE), self.gate_cell(tab, b, ty, ik.as_slice(), F_NONE));
+        let mut class = if narrow then C_U else worse(self.gate_cell(tab, b, ty, k.as_slice(), F_NONE), self.gate_cell(tab, b, ty, ik.as_slice(), F_NONE));
+        let max = self.max_native_bits();
+        if vec_bits(tab, ty) > max || vec_bits(tab, idx) > max { class = worse(class, C_M); }
         self.gate_class(tok, b, class, ty);
     }
 
@@ -367,7 +389,8 @@ impl tc_rows.Typeck {
             self.gate(tab, tok, OP_MASK_SELECT, v, F_NONE);
             return;
         }
-        self.gate(tab, tok, callee, c, F_NONE);
+        let wide_res = v != NONE && !tc_rows.is_lit(v) && vec_bits(tab, v) > self.max_native_bits();
+        self.gate_at(tab, tok, callee, c, F_NONE, wide_res);
     }
 }
 

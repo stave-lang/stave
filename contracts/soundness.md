@@ -21,7 +21,7 @@ ordinary arithmetic. The prover may treat an integer node as the mathematical va
 type, and a reader of `requires` / `ensures` needs no knowledge of machine widths beyond the type
 ranges.
 
-**Not covered.** `+% -% *% <<%` (wrap), `+| -| *|` (saturate), `as% as| as? as~`, floats, and
+**Not covered.** `+% -% *% <<% >>%` (wrap), `+| -| *|` (saturate), `as% as| as? as~`, floats, and
 bit operations: each is a function of the operand bits, exact in its own sense, but not the
 unbounded-integer operation of the same name. A rule that reads one of them as arithmetic needs
 its own argument.

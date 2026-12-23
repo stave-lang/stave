@@ -1,0 +1,15 @@
+//~ CHECK-ONLY
+//~ TARGET x86_64-linux-v2
+fn f(a: f32x4, b: f32x8, m: mask8x16) -> f32x4 {
+    strict {
+        let ok = a + a;
+        let bad = b + b; //~ ERROR E0701
+        let j = f32x8.join(a, a); //~ ERROR E0701
+        let w = m.rewiden::<16>(); //~ ERROR E0701
+        return ok;
+    }
+}
+
+fn main() -> i32 {
+    return 0;
+}

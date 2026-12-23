@@ -1095,3 +1095,125 @@ test fn wide_sve_and_malformed_rejections() {
     let rm1 = emit_raw(&bad_op, false);
     debug.assert(!rm1.ok && rm1.fkind == cg.FK_MALFORMED, "int vec.add rejected as malformed");
 }
+
+test fn vec_shr_wrap_all_widths_and_aliasing() {
+    let narrow = [
+        HDR,
+        "type t0 int s 8",
+        "type t1 int u 8",
+        "type t2 int s 16",
+        "type t3 int u 16",
+        "type t4 vec t0 16",
+        "type t5 vec t1 16",
+        "type t6 vec t2 8",
+        "type t7 vec t3 8",
+        "fn @0 a.f(t4, t5, t6, t7, t0, t1, t2, t3) -> t7 {",
+        "b0(%0: t4, %1: t5, %2: t6, %3: t7, %4: t0, %5: t1, %6: t2, %7: t3):",
+        "  %8 = vec.shr.wrap t4 %0 0",
+        "  %9 = vec.shr.wrap t4 %8 9",
+        "  %10 = vec.shr.wrap t4 %9 %4",
+        "  %11 = vec.shr.wrap t4 %10 %0",
+        "  %12 = vec.shr.wrap t4 %11 %11",
+        "  %13 = vec.shr.wrap t5 %1 9",
+        "  %14 = vec.shr.wrap t5 %13 %5",
+        "  %15 = vec.shr.wrap t5 %14 %1",
+        "  %16 = vec.shr.wrap t5 %15 %15",
+        "  %17 = vec.shr.wrap t6 %2 17",
+        "  %18 = vec.shr.wrap t6 %17 %6",
+        "  %19 = vec.shr.wrap t6 %18 %2",
+        "  %20 = vec.shr.wrap t6 %19 %19",
+        "  %21 = vec.shr.wrap t7 %3 17",
+        "  %22 = vec.shr.wrap t7 %21 %7",
+        "  %23 = vec.shr.wrap t7 %22 %3",
+        "  %24 = vec.shr.wrap t7 %23 %23",
+        "  %25 = vec.bitcast t7 %12",
+        "  %26 = vec.bitcast t7 %16",
+        "  %27 = vec.bitcast t7 %20",
+        "  %28 = vec.xor t7 %25 %26",
+        "  %29 = vec.xor t7 %27 %24",
+        "  %30 = vec.xor t7 %28 %29",
+        "  ret %30",
+        "}",
+    ];
+    let r1 = emit_verified(&narrow, false);
+    debug.assert(r1.ok && r1.traps.len() == 0 && r1.words.len() > 0, "neon narrow vec.shr.wrap ok without traps");
+
+    let wide = [
+        HDR,
+        "type t0 int s 32",
+        "type t1 int u 32",
+        "type t2 int s 64",
+        "type t3 int u 64",
+        "type t4 vec t0 4",
+        "type t5 vec t1 4",
+        "type t6 vec t2 2",
+        "type t7 vec t3 2",
+        "fn @0 a.f(t4, t5, t6, t7, t0, t1, t2, t3) -> t7 {",
+        "b0(%0: t4, %1: t5, %2: t6, %3: t7, %4: t0, %5: t1, %6: t2, %7: t3):",
+        "  %8 = vec.shr.wrap t4 %0 0",
+        "  %9 = vec.shr.wrap t4 %8 33",
+        "  %10 = vec.shr.wrap t4 %9 %4",
+        "  %11 = vec.shr.wrap t4 %10 %0",
+        "  %12 = vec.shr.wrap t4 %11 %11",
+        "  %13 = vec.shr.wrap t5 %1 33",
+        "  %14 = vec.shr.wrap t5 %13 %5",
+        "  %15 = vec.shr.wrap t5 %14 %1",
+        "  %16 = vec.shr.wrap t5 %15 %15",
+        "  %17 = vec.shr.wrap t6 %2 65",
+        "  %18 = vec.shr.wrap t6 %17 %6",
+        "  %19 = vec.shr.wrap t6 %18 %2",
+        "  %20 = vec.shr.wrap t6 %19 %19",
+        "  %21 = vec.shr.wrap t7 %3 65",
+        "  %22 = vec.shr.wrap t7 %21 %7",
+        "  %23 = vec.shr.wrap t7 %22 %3",
+        "  %24 = vec.shr.wrap t7 %23 %23",
+        "  %25 = vec.bitcast t7 %12",
+        "  %26 = vec.bitcast t7 %16",
+        "  %27 = vec.bitcast t7 %20",
+        "  %28 = vec.xor t7 %25 %26",
+        "  %29 = vec.xor t7 %27 %24",
+        "  %30 = vec.xor t7 %28 %29",
+        "  ret %30",
+        "}",
+    ];
+    let r2 = emit_verified(&wide, false);
+    debug.assert(r2.ok && r2.traps.len() == 0 && r2.words.len() > 0, "neon wide vec.shr.wrap ok without traps");
+}
+
+test fn widening_pair_ops_neon() {
+    let lines = [
+        HDR,
+        "type t0 int u 8",
+        "type t1 int u 16",
+        "type t2 int s 16",
+        "type t3 int s 32",
+        "type t4 vec t0 16",
+        "type t5 vec t1 8",
+        "type t6 vec t2 8",
+        "type t7 vec t3 4",
+        "fn @0 a.f(t4, t4, t6, t6) -> t7 {",
+        "b0(%0: t4, %1: t4, %2: t6, %3: t6):",
+        "  %4 = vec.mul_wide_lo t5 %0 %1",
+        "  %5 = vec.mul_wide_hi t5 %0 %1",
+        "  %6 = vec.add_pairs t5 %0",
+        "  %7 = vec.dot_pairs_wrap t7 %2 %3",
+        "  ret %7",
+        "}",
+    ];
+    let r = emit_verified(&lines, true);
+    debug.assert(r.ok, "a64 widening pair ops emit");
+    let ws = r.words.as_slice();
+    let v0 = asm.VReg.vn(0u8);
+    let mut a1 = asm.Asm.new();
+    let _ = a1.vmull(enc.Sign.Unsigned, enc.Arr.B8, v0, v0, v0);
+    debug.assert(has_op(ws, a1, 0xffe0_fc00u32), "mul_wide_lo emits umull");
+    let mut a2 = asm.Asm.new();
+    let _ = a2.vmull(enc.Sign.Unsigned, enc.Arr.B16, v0, v0, v0);
+    debug.assert(has_op(ws, a2, 0xffe0_fc00u32), "mul_wide_hi emits umull2");
+    let mut a3 = asm.Asm.new();
+    let _ = a3.vaddlp(enc.Sign.Unsigned, enc.Arr.B16, v0, v0);
+    debug.assert(has_op(ws, a3, 0xffe0_fc00u32), "add_pairs emits uaddlp");
+    let mut a4 = asm.Asm.new();
+    let _ = a4.vbin(enc.VBin.Addp, enc.Arr.S4, v0, v0, v0);
+    debug.assert(has_op(ws, a4, 0xffe0_fc00u32), "dot_pairs_wrap emits addp");
+}

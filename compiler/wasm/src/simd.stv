@@ -208,6 +208,7 @@ pub const FD_I32X4_MIN_S: u32 = 0xb6;
 pub const FD_I32X4_MIN_U: u32 = 0xb7;
 pub const FD_I32X4_MAX_S: u32 = 0xb8;
 pub const FD_I32X4_MAX_U: u32 = 0xb9;
+pub const FD_I32X4_DOT_I16X8_S: u32 = 0xba;
 pub const FD_I32X4_EXTMUL_LOW_I16X8_S: u32 = 0xbc;
 pub const FD_I32X4_EXTMUL_HIGH_I16X8_S: u32 = 0xbd;
 pub const FD_I32X4_EXTMUL_LOW_I16X8_U: u32 = 0xbe;
@@ -320,7 +321,7 @@ fn is_native_v128_no_scratch(m: &model.Module, l: &layout.Layouts, i: usize, vlo
     if op == tk.IR_T_MASK_DOT_ALL || op == tk.IR_T_MASK_DOT_NONE || op == tk.IR_T_MASK_DOT_FIRST_N || op == tk.IR_T_MASK_DOT_TO_BITS || op == tk.IR_T_MASK_DOT_TO_VEC || op == tk.IR_T_MASK_DOT_SELECT || op == tk.IR_T_MASK_DOT_AND || op == tk.IR_T_MASK_DOT_OR || op == tk.IR_T_MASK_DOT_XOR || op == tk.IR_T_MASK_DOT_NOT {
         return true;
     }
-    if op == tk.IR_T_VEC_DOT_POPCOUNT || op == tk.IR_T_VEC_DOT_ADD_DOT_SAT || op == tk.IR_T_VEC_DOT_SUB_DOT_SAT || op == tk.IR_T_VEC_DOT_MUL_DOT_SAT || op == tk.IR_T_VEC_DOT_MUL_HI || op == tk.IR_T_VEC_DOT_DIV_CONST || op == tk.IR_T_VEC_DOT_DIV_LANES || op == tk.IR_T_VEC_DOT_CHECKED_ADD || op == tk.IR_T_VEC_DOT_CHECKED_SUB {
+    if op == tk.IR_T_VEC_DOT_POPCOUNT || op == tk.IR_T_VEC_DOT_ADD_DOT_SAT || op == tk.IR_T_VEC_DOT_SUB_DOT_SAT || op == tk.IR_T_VEC_DOT_MUL_DOT_SAT || op == tk.IR_T_VEC_DOT_MUL_HI || op == tk.IR_T_VEC_DOT_DIV_CONST || op == tk.IR_T_VEC_DOT_DIV_LANES || op == tk.IR_T_VEC_DOT_CHECKED_ADD || op == tk.IR_T_VEC_DOT_CHECKED_SUB || op == tk.IR_T_VEC_DOT_MUL_WIDE_LO || op == tk.IR_T_VEC_DOT_MUL_WIDE_HI || op == tk.IR_T_VEC_DOT_ADD_PAIRS || op == tk.IR_T_VEC_DOT_DOT_PAIRS_WRAP {
         return true;
     }
     if op == tk.IR_T_VEC_DOT_REDUCE_ADD || op == tk.IR_T_VEC_DOT_REDUCE_ADD_ORDERED || op == tk.IR_T_VEC_DOT_REDUCE_ADD_WRAP || op == tk.IR_T_VEC_DOT_REDUCE_MIN || op == tk.IR_T_VEC_DOT_REDUCE_MAX || op == tk.IR_T_VEC_DOT_REDUCE_AND || op == tk.IR_T_VEC_DOT_REDUCE_OR {
@@ -337,7 +338,7 @@ fn is_native_v128_no_scratch(m: &model.Module, l: &layout.Layouts, i: usize, vlo
         if shalf || dhalf { return false; }
         return slc.k == dlc.k;
     }
-    if op == tk.IR_T_VEC_DOT_SHL || op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP {
+    if op == tk.IR_T_VEC_DOT_SHL || op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP || op == tk.IR_T_VEC_DOT_SHR_DOT_WRAP {
         let is_val = m.opnd_kind.as_slice()[ol + 1] == model.O_VALUE;
         let at = if is_val then m.val_ty.as_slice()[vlo + (m.opnd_id.as_slice()[ol + 1] as usize)] else NONE;
         return at != ty;
@@ -1315,7 +1316,7 @@ fn select_vec_body(cx: &mut isel.Cx, i: usize) {
         emit_vec_unary(cx, op, ty, res, ol);
         return;
     }
-    if op == tk.IR_T_VEC_DOT_SHL || op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP {
+    if op == tk.IR_T_VEC_DOT_SHL || op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP || op == tk.IR_T_VEC_DOT_SHR_DOT_WRAP {
         emit_vec_shift(cx, op, ty, res, ol);
         return;
     }
@@ -1353,6 +1354,10 @@ fn select_vec_body(cx: &mut isel.Cx, i: usize) {
     }
     if op == tk.IR_T_VEC_DOT_WIDEN_LO || op == tk.IR_T_VEC_DOT_WIDEN_HI || op == tk.IR_T_VEC_DOT_NARROW_WRAP || op == tk.IR_T_VEC_DOT_NARROW_SAT {
         emit_vec_widen_narrow(cx, op, ty, res, ol);
+        return;
+    }
+    if op == tk.IR_T_VEC_DOT_MUL_WIDE_LO || op == tk.IR_T_VEC_DOT_MUL_WIDE_HI || op == tk.IR_T_VEC_DOT_ADD_PAIRS || op == tk.IR_T_VEC_DOT_DOT_PAIRS_WRAP {
+        emit_vec_pair_op(cx, op, ty, res, ol);
         return;
     }
     if op == tk.IR_T_VEC_DOT_PERMUTE || op == tk.IR_T_VEC_DOT_LOOKUP {
@@ -3406,8 +3411,8 @@ fn emit_vec_bits(cx: &mut isel.Cx, op: u16, ty: u32, res: u32, ol: usize) {
 fn emit_vec_shift(cx: &mut isel.Cx, op: u16, ty: u32, res: u32, ol: usize) {
     let (ok, sh) = shape_of(cx, ty);
     if !ok { return; }
-    let is_wrap = op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP;
-    let is_shl = op == tk.IR_T_VEC_DOT_SHL || is_wrap;
+    let is_wrap = op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP || op == tk.IR_T_VEC_DOT_SHR_DOT_WRAP;
+    let is_shl = op == tk.IR_T_VEC_DOT_SHL || op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP;
     let at = cx.oty(ol + 1);
     let per_lane = at == ty;
 
@@ -4384,6 +4389,100 @@ fn emit_vec_split_join(cx: &mut isel.Cx, op: u16, ty: u32, res: u32, ol: usize) 
     cx.local_get(b32);
     cx.i32_const(half as% i32);
     cx.emit_memory_copy();
+    finish_vec_res(cx, dst32, is_v128, res);
+}
+
+fn emit_vec_pair_op(cx: &mut isel.Cx, op: u16, ty: u32, res: u32, ol: usize) {
+    let st = cx.oty(ol);
+    let (ok1, ss) = shape_of(cx, st);
+    let (ok2, ds) = shape_of(cx, ty);
+    if !ok1 || !ok2 { return; }
+    let is_mul = op == tk.IR_T_VEC_DOT_MUL_WIDE_LO || op == tk.IR_T_VEC_DOT_MUL_WIDE_HI;
+    let hi = op == tk.IR_T_VEC_DOT_MUL_WIDE_HI;
+    let is_dot = op == tk.IR_T_VEC_DOT_DOT_PAIRS_WRAP;
+    if v128_ok(cx, ss) && v128_ok(cx, ds) {
+        if is_mul {
+            push_vec_v128(cx, ol, st, ss);
+            push_vec_v128(cx, ol + 1, st, ss);
+            if ss.native {
+                cx.op_fd(extmul_sub(ss.w, hi, ss.signed));
+                store_vec_v128(cx, res, ds, 0u8);
+            } else {
+                cx.op_fd(extmul_sub(ss.w, false, ss.signed));
+                store_vec_v128(cx, res, ds, if hi then 1u8 else 0u8);
+            }
+            return;
+        }
+        if is_dot {
+            push_vec_v128(cx, ol, st, ss);
+            push_vec_v128(cx, ol + 1, st, ss);
+            cx.op_fd(FD_I32X4_DOT_I16X8_S);
+            store_vec_v128(cx, res, ds, 0u8);
+            return;
+        }
+        if ss.w == 1 {
+            push_vec_v128(cx, ol, st, ss);
+            cx.op_fd(if ss.signed then FD_I16X8_EXTADD_PAIRWISE_I8X16_S else FD_I16X8_EXTADD_PAIRWISE_I8X16_U);
+            store_vec_v128(cx, res, ds, 0u8);
+            return;
+        }
+        if ss.w == 2 {
+            push_vec_v128(cx, ol, st, ss);
+            cx.op_fd(if ss.signed then FD_I32X4_EXTADD_PAIRWISE_I16X8_S else FD_I32X4_EXTADD_PAIRWISE_I16X8_U);
+            store_vec_v128(cx, res, ds, 0u8);
+            return;
+        }
+        let av = cx.scratch_v128();
+        push_v128(cx, ol, st);
+        cx.local_set(av);
+        let ev_shuf: [u8; 16] = [0, 1, 2, 3, 8, 9, 10, 11, 0, 1, 2, 3, 8, 9, 10, 11];
+        let od_shuf: [u8; 16] = [4, 5, 6, 7, 12, 13, 14, 15, 4, 5, 6, 7, 12, 13, 14, 15];
+        let ext = if ss.signed then FD_I64X2_EXTEND_LOW_S else FD_I64X2_EXTEND_LOW_U;
+        cx.local_get(av);
+        cx.local_get(av);
+        cx.v128_shuffle(&ev_shuf);
+        cx.op_fd(ext);
+        cx.local_get(av);
+        cx.local_get(av);
+        cx.v128_shuffle(&od_shuf);
+        cx.op_fd(ext);
+        cx.op_fd(FD_I64X2_ADD);
+        cx.store_result(res);
+        return;
+    }
+    let a32 = vec_addr32(cx, ol, st, 0);
+    let b32 = if is_mul || is_dot then vec_addr32(cx, ol + 1, st, 64) else 0u32;
+    let (dst32, is_v128) = res_addr32(cx, ty, res);
+    for j in 0..ds.k {
+        if is_mul {
+            let sj = (if hi then ds.k else 0u32) + j;
+            let disp = sj * ss.w;
+            load_lane_at(cx, a32, disp, ss.w, ss.signed, false);
+            if ds.w == 8 { cx.op(if ss.signed then isel.OP_I64_EXTEND_I32_S else isel.OP_I64_EXTEND_I32_U); }
+            load_lane_at(cx, b32, disp, ss.w, ss.signed, false);
+            if ds.w == 8 { cx.op(if ss.signed then isel.OP_I64_EXTEND_I32_S else isel.OP_I64_EXTEND_I32_U); }
+            cx.op(if ds.w == 8 then isel.OP_I64_MUL else isel.OP_I32_MUL);
+        } else if is_dot {
+            let d0 = (2 * j) * ss.w;
+            let d1 = (2 * j + 1) * ss.w;
+            load_lane_at(cx, a32, d0, ss.w, true, false);
+            load_lane_at(cx, b32, d0, ss.w, true, false);
+            cx.op(isel.OP_I32_MUL);
+            load_lane_at(cx, a32, d1, ss.w, true, false);
+            load_lane_at(cx, b32, d1, ss.w, true, false);
+            cx.op(isel.OP_I32_MUL);
+            cx.op(isel.OP_I32_ADD);
+        } else {
+            let d0 = (2 * j) * ss.w;
+            let d1 = (2 * j + 1) * ss.w;
+            load_lane_at(cx, a32, d0, ss.w, ss.signed, false);
+            if ds.w == 8 { cx.op(if ss.signed then isel.OP_I64_EXTEND_I32_S else isel.OP_I64_EXTEND_I32_U); }
+            load_lane_at(cx, a32, d1, ss.w, ss.signed, false);
+            if ds.w == 8 { cx.op(if ss.signed then isel.OP_I64_EXTEND_I32_S else isel.OP_I64_EXTEND_I32_U); }
+            cx.op(if ds.w == 8 then isel.OP_I64_ADD else isel.OP_I32_ADD);
+        }
+        store_stack_lane(cx, dst32, j * ds.w, ds.w, false);
+    }
     finish_vec_res(cx, dst32, is_v128, res);
 }
 

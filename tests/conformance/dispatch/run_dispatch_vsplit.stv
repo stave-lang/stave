@@ -1,0 +1,51 @@
+//~ STDOUT run_dispatch_vsplit.stdout
+//~ TARGET x86_64-linux-v2
+import std.io;
+
+struct Pair {
+    a: u8,
+    v: u8x32,
+}
+
+fn add_v2(a: f32x8, b: f32x8) -> f32x8 {
+    return a + b;
+}
+
+fn add_v3(a: f32x8, b: f32x8) -> f32x8 needs(avx2) {
+    return a + b;
+}
+
+dispatch fn add_d(a: f32x8, b: f32x8) -> f32x8 {
+    avx2 => add_v3,
+    _ => add_v2,
+}
+
+fn sum_v2(p: Pair) -> u32 {
+    return p.a as u32 + p.v.reduce_add_wrap() as u32;
+}
+
+fn sum_v3(p: Pair) -> u32 needs(avx2) {
+    return p.a as u32 + p.v.reduce_add_wrap() as u32;
+}
+
+dispatch fn sum_d(p: Pair) -> u32 {
+    avx2 => sum_v3,
+    _ => sum_v2,
+}
+
+fn main() -> i32 {
+    let a = f32x8.splat(1.0);
+    let b = f32x8.splat(2.0);
+    let r1 = add_d(a, b);
+    let r2 = add_v2(a, b);
+    let mut bytes: [u8; 32] = [0; 32];
+    for i in 0usize..32 {
+        bytes[i] = 1;
+    }
+    let p = Pair.{ a: 10, v: u8x32.load(&bytes, 0) };
+    let s1 = r1.reduce_add() as| i32;
+    let s2 = r2.reduce_add() as| i32;
+    let s3 = sum_d(p);
+    io.print(f"{s1} {s2} {s3}\n");
+    return 0;
+}

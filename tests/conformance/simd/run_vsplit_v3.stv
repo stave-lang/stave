@@ -1,0 +1,62 @@
+//~ STDOUT run_vsplit_v3.stdout
+//~ TARGET x86_64-linux-v3
+import std.io;
+
+struct Padded512 {
+    a: u8,
+    v: u8x64,
+}
+
+fn main() -> i32 {
+    let mut b64: [u8; 64] = [0; 64];
+    for i in 0usize..64 {
+        b64[i] = i as% u8;
+    }
+    let u = u8x64.load(&b64, 0);
+    let (lo, hi) = u.split();
+    let j = u8x64.join(lo, hi);
+    let mut ix64: [u8; 64] = [0; 64];
+    ix64[0] = 63;
+    ix64[1] = 31;
+    ix64[2] = 32;
+    ix64[3] = 64;
+    let lk = u.lookup(u8x64.load(&ix64, 0));
+    let u0 = u.extract::<0>();
+    let u31 = u.extract::<31>();
+    let u32_ = u.extract::<32>();
+    let u63 = u.extract::<63>();
+    let j40 = j.extract::<40>();
+    let lk0 = lk.extract::<0>();
+    let lk1 = lk.extract::<1>();
+    let lk2 = lk.extract::<2>();
+    let lk3 = lk.extract::<3>();
+    io.print(f"u8x64 {u0} {u31} {u32_} {u63} {j40} {lk0} {lk1} {lk2} {lk3}\n");
+
+    let mut fb: [f32; 16] = [0.0; 16];
+    for i in 0usize..16 {
+        fb[i] = (i + 1) as~ f32;
+    }
+    let fv = f32x16.load(&fb, 0);
+    let fsc = fv.scan_add();
+    let fm = fv > f32x16.splat(12.0);
+    let fsum = fv.reduce_add() as| i32;
+    let ford = fv.reduce_add_ordered(0.0) as| i32;
+    let fsc8 = fsc.extract::<8>() as| i32;
+    let fsc15 = fsc.extract::<15>() as| i32;
+    let fmb = fm.to_bits();
+    io.print(f"f32x16 {fsum} {ford} {fsc8} {fsc15} {fmb}\n");
+
+    let ivb: [i64; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+    let iv = i64x8.load(&ivb, 0);
+    let p = Padded512.{ a: 7, v: u };
+    let opt: Option<u8x64> = Option.Some(u);
+    let ov = match opt { Option.Some(v) => v.extract::<62>(), Option.None => 0u8 };
+    let m32 = mask32x16.first_n(13);
+    let isum = iv.reduce_add_wrap();
+    let psz = size_of::<Padded512>();
+    let pa = p.a;
+    let pv50 = p.v.extract::<50>();
+    let m32b = m32.to_bits();
+    io.print(f"more {isum} {psz} {pa} {pv50} {ov} {m32b}\n");
+    return 0;
+}

@@ -54,8 +54,9 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
   integer op with `avx` alone) is a code generation error, never another instruction. Which cell
   of the generated table describes a function: "Lowering class of a function" below.
 - The calling convention follows the types of the signature only, never F: a caller and a callee
-  with different feature sets agree. A 256-bit vector travels in a `ymm` register, so a signature
-  with one needs `avx` on both sides (E0703).
+  with different feature sets agree. Vectors wider than the module baseline register width cross
+  boundaries as `[BasePart; K_base]` ("Vector splitting" below); explicit `needs(...)` signatures
+  on x86-64 still require features covering a signature vector's native width (E0703).
 - `ymm` upper halves are clean at every call and every return that carries no 256-bit value in a
   register. A function with `avx` in F that may have dirtied them executes `vzeroupper` before
   such a return and before such a call, direct or through a fn value; so code without `avx` (a
@@ -109,11 +110,13 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
 
 - `TxN`, where T ∈ {i8..i64, u8..u64, f32, f64, f16, bf16} and N ∈ {2,4,…,64}. `isize`/`usize`
   are not lane types.
-  - A type exists on a target iff N·bits(T) ≤ the register width (v2/neon 128, v3 256, v4 512).
-    Otherwise it is E0702: there are no silent multi-register types. 128-bit types exist on every
-    tier, so they are the portable baseline.
-  - Features covering a width: 256 bits `avx2`; 512 bits the AVX-512 part of `v4`: `avx512f`,
-    `avx512bw`, `avx512vl`, `avx512dq`, `avx512cd` (`avx512f` alone does not).
+  - On CPU targets, `TxN` and `maskWxN` are legal up to 512 bits (128-bit baseline everywhere;
+    vectors wider than the register width are legalized by vector splitting, below). Above 512 bits
+    on CPU targets, or above 128 bits on `gpu-sm86`, is E0702.
+  - Native register widths: 128 bits (v2, NEON, SVE), 256 bits (`avx2` / v3), 512 bits (the
+    AVX-512 part of `v4`: `avx512f`, `avx512bw`, `avx512vl`, `avx512dq`, `avx512cd`; `avx512f`
+    alone does not). Explicit `needs(...)` signatures still check native width (E0703) where arch
+    features widen registers (x86-64).
   - f16/bf16 lanes support load/store/convert everywhere (`f16c` on x86 for conversions). For
     arithmetic they are **U** unless `avx512fp16`/`fp16` (f16) or `avx512bf16`/`bf16` (bf16 dot
     products only).
@@ -129,9 +132,14 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
 - Every lane count is a literal: there are no vector-length-agnostic (sizeless) types. `sve` and
   `sve2` select SVE instructions for these fixed-width types (128 bits at most, the vector length
   every SVE CPU has).
-- **ABI rule:** a vector type in a signature (fn, fn type, closure) requires `needs` covering
-  its width, the target baseline counting (E0703). Every function and `dispatch` arm of one signature has one ABI. `extern "C"`
-  signatures may not contain vectors (E0804).
+- **ABI rule:** on targets where arch features widen registers (x86-64), a vector type in a
+  signature with explicit `needs(...)` (fn, fn type, closure) requires features covering its native
+  width, the target baseline counting (E0703). On AArch64 (where no feature exceeds 128 bits),
+  explicit `needs(...)` signatures allow vectors up to 512 bits via splitting. For all CPU
+  functions, any vector or mask wider than the module baseline register width crosses function
+  boundaries and resides in memory aggregates as `[BasePart; K_base]` so functions with and without
+  `needs(...)` (including `dispatch` arms) share one ABI. `extern "C"` signatures may not contain
+  vectors (E0804).
 
 ## Semantics
 
@@ -222,6 +230,17 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
 - `v.extract::<K>()`: lane K of `v` as a scalar of the lane type (f16 / bf16 lanes: none), K one
   int literal, unsuffixed or with an unsigned suffix (else E0201 case `lane-index`), in 0..N
   (else E0608).
+- Widening pair ops (`N ≥ 4`, result has `N / 2` lanes of twice the lane width, same byte width
+  as the operands):
+  - `a.mul_wide_lo(b)` / `a.mul_wide_hi(b)` (`i8 u8 i16 u16 i32 u32`, `b` of `a`'s type): lane j
+    is the exact double-width product `widen(a[j]) * widen(b[j])` (`mul_wide_lo`) or
+    `widen(a[N / 2 + j]) * widen(b[N / 2 + j])` (`mul_wide_hi`). Never overflows or traps.
+  - `a.add_pairs()` (`i8 u8 i16 u16 i32 u32`): lane j is the exact double-width sum
+    `widen(a[2 * j]) + widen(a[2 * j + 1])`. Never overflows or traps.
+  - `a.dot_pairs_wrap(b)` (`i16`, `b` of `a`'s type, result `i32` lanes): lane j is
+    `(a[2 * j] as i32 * b[2 * j] as i32) +% (a[2 * j + 1] as i32 * b[2 * j + 1] as i32)`,
+    wrapping in `i32` (for example `(-32768) * (-32768) + (-32768) * (-32768)` wraps to
+    `-2147483648`). Never traps.
 - Scalar `a.clmul(b)` / `a.clmul_hi(b)` on `u8 u16 u32 u64` (`usize`: none): the low / high W
   bits of the carry-less product of the two W-bit values (W the width; for W ≤ 32 the product
   fits 64 bits, the low half is its low W bits, the high half the bits W.. up). Not gated by
@@ -237,7 +256,7 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
   `low(x1, y1) ^ ((low(x1, y0) ^ low(x0, y1)) >> 32)` (no `reverse_bits`, which GPU kernels
   lack).
 - Integer vector arithmetic needs a mode (`+%`, `+|`, `checked_add`). Plain `+ - *` is E0604.
-- Shifts: per-lane amounts ≥ bits trap (`<<`, `>>`) or are masked (`<<%`), as for scalars.
+- Shifts: per-lane amounts ≥ bits trap (`<<`, `>>`) or are masked (`<<%`, `>>%`), as for scalars.
   A constant out-of-range amount is E0205.
 - Memory and bounds:
   - `TxN.load(s, i)` / `v.store(s, i)` trap if `i + N > s.len()`. Checks are elided only when
@@ -296,10 +315,10 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
 | checked add/sub/mul | `a.checked_add(b) -> Option<TxN>` | M | M | M | M | M |
 | bitwise and/or/xor/not, andnot | `a & b`, `a | b`, `a ^ b`, `~a`, `a.andnot(b)` | N | N | N | N | N |
 | shift left by const amount | `v << 3`, `v <<% 3` | N (16/32/64), M (8) | N (16/32/64), M (8) | N | N | N |
-| shift right by const amount | `v >> 3` | M i8/u8/i64, N | M i8/u8/i64, N | M i8, N | N | N |
+| shift right by const amount | `v >> 3`, `v >>% 3` | M i8/u8/i64, N | M i8/u8/i64, N | M i8, N | N | N |
 | shift left by vector amount (16/32/64) | `v << s`, `v <<% s` | M | N 32/64, M 16 | N | N | N |
-| shift right by vector amount (16/32/64) | `v >> s` | M | N i32/u32/u64, M | N | N | N |
-| shift by vector amount (8) | `v << s`, `v >> s`, `v <<% s` | M | M | M | N | N |
+| shift right by vector amount (16/32/64) | `v >> s`, `v >>% s` | M | N i32/u32/u64, M | N | N | N |
+| shift by vector amount (8) | `v << s`, `v >> s`, `v <<% s`, `v >>% s` | M | M | M | N | N |
 | int div by const splat | `a.div_const(k)` | M | M | M | M | M |
 | int div by vector | `a.div_lanes(b)` | U | U | U | U | N (i32/i64), M (i8/i16) |
 | fma | `a.fma(b, c)` | U, N (+fma) | N (+fma) | N | N | N |
@@ -341,6 +360,9 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
 | bit reverse | `v.reverse_bits()` | M | M | M | N | N |
 | leading zeros | `v.clz()` | M | M | N 32/64, M 8/16 | N ≤32, M 64 | N |
 | widen | `v.widen_lo()`, `v.widen_hi()` | N | N | N | N | N |
+| widening mul | `a.mul_wide_lo(b)`, `a.mul_wide_hi(b)` | M | M | M | N | M |
+| widening pair sum | `a.add_pairs()` | N 8/i16, M | N 8/i16, M | N 8/i16, M | N | N |
+| widening pair dot (wrapping) | `a.dot_pairs_wrap(b)` (`i16`) | N | N | N | M | M |
 | narrow truncating | `v.narrow_wrap(w)` | N 64, M | N 64, M | M 16, N | M | N |
 | narrow saturating | `v.narrow_sat(w)` | N i16/i32, M | N i16/i32, M | N i16/i32, M | M | M |
 | int widen one step | `v as i32x4`, `v as% i32x4` (from 16-bit lanes) | N | N | N | N | N |
@@ -361,6 +383,49 @@ between floats) have a class per (source, target) pair: their table entry is the
 (`stave lowering --op vec.cast.sat`). Class N is a recipe of at most 2 instructions, M one of
 more; `tools/gen-tables` rejects a table cell whose class disagrees with its recipe.
 
+## Vector splitting (CPU targets, up to 512 bits)
+
+Vectors and masks wider than a function's native register width (16 bytes on v2/NEON/SVE, 32 on v3
+or `needs(avx2)`, 64 on v4 or `needs(v4)`) are lowered before instruction selection as `K`
+register-sized parts (`u8x32` on v2/NEON = `2 x u8x16`; `u8x64` on v2/NEON = `4 x u8x16`, on v3 =
+`2 x u8x32`). Types above 512 bits on CPU targets, and above 128 bits on `gpu-sm86`, remain E0702.
+`strict { }` treats every op whose operand or result exceeds the function's native register width
+as class **M** (E0701); outside `strict { }`, split ops do not trigger E0700 unless the part op
+itself is class **U**. Generic instances holding vectors up to 512 bits inherit no feature
+requirement (E0704 applies only to explicit `needs(...)`).
+
+**ABI and aggregates.** Every function signature, call boundary, and aggregate containing a vector
+or mask wider than the module baseline width rewrites that type to `[BasePart; K_base]` with
+explicit byte padding where needed to preserve field offsets and total size. Stack slots holding a split vector or aggregate pad and align their runtime address to
+`align_of::<T>()`, while statics and ABI memory arguments use the `[BasePart; K_base]` alignment
+capped at the module baseline width (`16` on v2/NEON/SVE, `32` on v3, `64` on v4). Functions with wider
+`needs(...)` unpack entry parameters to `K_fn` wider parts and repack at call, return, and memory
+boundaries.
+
+**Cost.** Code size and register pressure scale with `K` (2 for 256-bit on 128-bit targets or
+512-bit on v3; 4 for 512-bit on 128-bit targets). Spills are correspondingly wider, and functions
+with `needs(avx2)` / `needs(v4)` called from baseline code pay pack/unpack moves at the boundary.
+
+| Operation group | Composite lowering and cost (relative to one part) |
+|---|---|
+| Lane-wise arithmetic, bitwise, shift, compare, select, `splat`, `andnot`, `fma`, `min`/`max` | `K` independent part ops; `O(K)` instructions and registers, no cross-part traffic |
+| `load` / `store` / `load_aligned` / `store_aligned` / `store_stream` | Single overflow-safe range (and alignment) check, then `K` part ops (`O(K)`) |
+| `load_masked` / `store_masked` | Inactive parts skipped; `store_masked` validates all active parts before any store (`O(K)` + active checks) |
+| `gather` / `scatter` | Per-part gather/scatter; `scatter` checks all lane bounds before sequential writes (`O(K)` or `O(N)` scalar) |
+| `reduce_*` (`add`, `add_wrap`, `min`, `max`, `and`, `or`) | Binary tree combining parts into one part, then one part reduction (`K - 1` part ops + 1 reduce) |
+| `reduce_add_ordered` | Sequential accumulator threaded through parts `0..K-1` (`K` ordered part reductions) |
+| `scan_add_wrap` | Part scan plus splatted running sum from previous part (`O(K)` ops) |
+| `scan_add` (float) | Strictly sequential scalar `vec.extract` + `add` chain written to an `[Elem; N]` stack slot, then `K` part loads (`O(N)` scalar work, `O(K)` part loads) |
+| `mask.to_bits` | Shift-and-OR of `K` part bitmasks into the smallest uint (`O(K)` ops) |
+| `mask.first_n` / `mask.rewiden` | Per-part offset `first_n` with clamping; `to_vec` + split/join + `ne 0` for `rewiden` (`O(K)` ops) |
+| `vec.extract::<lane>` | Compile-time selection of part `lane / pn`, then constant extract `lane % pn` (`O(1)`) |
+| `vec.split` / `vec.join` / `vec.widen_*` / `vec.narrow_*` | Zero-copy part regrouping where widths align; per-part widen/narrow otherwise (`O(K)`) |
+| `vec.permute` | When source and target part lane counts match: per-part permute + mask + `select` over matching sources (up to `O(K^2)` in the worst case); otherwise stack-slot copy (`O(N)`) |
+| `vec.lookup` | Wrapping offset subtraction `idx -% p * pn` + part lookup + OR across all `K` source parts (`O(K^2)` lookups; wide indices narrowed via saturating cast) |
+| `vec.lookup16` | `K` independent 16-byte-block lookups (`O(K)`) |
+| `vec.compress` / `vec.expand` | Branchless write/read via `[Elem; N + 1]` stack slot (`O(N)` scalar work) |
+| `vec.checked_*` / `vec.cast.try` | Per-part op combined into a single `Option` (`O(K)` checks; `None` if any part fails) |
+
 ## WebAssembly (`wasm32+simd128`) lowering
 
 `wasm32` targets have no declarative `contracts/tables/*.toml` class table and no E0700/E0701
@@ -379,6 +444,9 @@ the 128-byte frame slot only for `size == 16` shapes):
 | reduce add ordered (float) | `v.reduce_add_ordered(init)` | sequential `extract_lane` + `f32.add`/`f64.add` (no scratch) |
 | int mul wrapping i8 | `a *% b` | `i16x8.extmul_low/high_i8x16_u` + `i8x16.shuffle` of low bytes |
 | widen mul by fitting const | `a.widen_lo/hi() *% splat(c)` | `iNxM.extmul_low/high_*_s/u` when `c` fits the narrow lane (either operand order, non-load source) |
+| widening mul | `a.mul_wide_lo(b)`, `a.mul_wide_hi(b)` | `extmul_low/high` (narrow `<16B`: `extmul_low` + lane store 0/1); `>16B`: scalar loop |
+| widening pair sum | `a.add_pairs()` | 8/16-bit: `extadd_pairwise_*_s/u`; 32-bit (`i32x4`/`u32x4`): even/odd `i8x16.shuffle` + `i64x2.extend_low_*` + `i64x2.add`; `>16B`: scalar loop |
+| widening pair dot (wrapping) | `a.dot_pairs_wrap(b)` (`i16`) | `i32x4.dot_i16x8_s` (incl. `i16x4`); `>16B`: scalar loop |
 | int mul high half | `a.mul_hi(b)` | 8/16/32-bit: `extmul_low/high` + `i8x16.shuffle` of high halves; 64-bit: `i64x2.extract_lane` + wide mul + `splat`/`replace_lane` |
 | sat add/sub i32/i64 | `a +| b`, `a -| b` | signed: wrap + overflow mask + `v128.bitselect`; unsigned: `r \| (r <u a)` / `r & (a >=u b)` (i64x2 flips sign bits before `lt_s`/`ge_s`) |
 | int mul saturating | `a *| b` | 8/16-bit: `extmul` + (unsigned `min_u` clamp) + `narrow_*_s/u`; 32-bit: `i64x2.extmul` + clamp + `i8x16.shuffle`; 64-bit: extract/replace scalar sat mul |

@@ -1280,11 +1280,8 @@ const INHERITS: &str = "import std.vec;\nfn id<T>(x: T) -> T {\n    return x;\n}
 test fn inherited_features_of_instances() {
     let r = run_disk_with(INHERITS, false, true);
     let e = r.err.as_slice();
-    debug.assert(r.code == fmt_cmd.EXIT_USER, "the caller lacks what the instances inherit");
-    debug.assert(test_kit.has(e, "\"message\":\"`main.id` at type argument `f32x8` needs `avx2`, which the caller does not have\",\"case\":\"inherited\""), "a fn value of an instance that holds the vector");
-    debug.assert(test_kit.has(e, "\"message\":\"`std.vec.Vec.new` at type argument `f32x8` needs `avx2`, which the caller does not have\",\"case\":\"drops\""), "an instance that makes a value it may drop");
-    debug.assert(!test_kit.has(e, "main.first"), "an instance that only borrows the vector");
-    debug.assert(e0704_lines(e) == 2, "one report per use in `c1`, the drop of `Vec` stands with `Vec.new`; none in `c2`");
+    debug.assert(r.code == fmt_cmd.EXIT_OK, "split vectors require no inherited feature");
+    debug.assert(e0704_lines(e) == 0, "no E0704 for split vectors");
 }
 
 // The number of E0704 lines in JSON output e.
@@ -1315,43 +1312,34 @@ fn with_holds(rest: &str) -> string.String {
 // A body with the checker's E0702 at a written type has no edges in stage0's graph: no E0704 of
 // the instances it reaches.
 test fn inherited_not_from_a_body_with_an_error() {
-    let src = with_holds("fn c() -> usize {\n    return holds::<f32x8>();\n}\nfn main() -> i32 {\n    return 0;\n}\n");
+    let src = with_holds("fn c() -> usize {\n    return holds::<f32x32>();\n}\nfn main() -> i32 {\n    return 0;\n}\n");
     let r = run_disk_with(src.as_str(), false, true);
     let e = r.err.as_slice();
-    debug.assert(r.code == fmt_cmd.EXIT_USER && test_kit.has(e, "\"code\":\"E0702\""), "the written `f32x8` is too wide");
+    debug.assert(r.code == fmt_cmd.EXIT_USER && test_kit.has(e, "\"code\":\"E0702\""), "the written `f32x32` is too wide");
     debug.assert(e0704_lines(e) == 0, "no E0704 for the instance the body reaches");
 }
 
-// The body gate: a fn with `needs(fma)` holds an `f32x8` it never writes as a type, in a binding
-// and in a chain: E0702 at the first such value, one per body, the program rejected (exit 1).
 test fn body_gate_worded() {
-    let src = "fn a(xs: &[f32]) -> f32 needs(fma) {\n    let v = f32x8.load(xs, 0);\n    return v.reduce_add();\n}\nfn b(xs: &[f32]) -> f32 needs(fma) {\n    return f32x8.load(xs, 0).reduce_add();\n}\nfn main() -> i32 {\n    return 0;\n}\n";
+    let src = "fn a(xs: &[f32]) -> f32 needs(fma) {\n    let v = f32x32.load(xs, 0);\n    return v.reduce_add();\n}\nfn b(xs: &[f32]) -> f32 needs(fma) {\n    return f32x32.load(xs, 0).reduce_add();\n}\nfn main() -> i32 {\n    return 0;\n}\n";
     let r = run_disk_with(src, false, true);
     let e = r.err.as_slice();
     debug.assert(r.code == fmt_cmd.EXIT_USER && !test_kit.has(e, "is not implemented yet"), "rejected, not refused");
     debug.assert(code_lines(e, "E0702\"") == 2, "one E0702 per body");
-    debug.assert(test_kit.has(e, "`f32x8` is 256 bits wide, the target's vector registers have 128"), "the vector and the registers of `fma` and the baseline");
+    debug.assert(test_kit.has(e, "`f32x32` is 1024 bits wide, the target allows at most 512"), "the vector and the legal limit");
 }
 
-// A glue with two parts that pass features on blames the last part first (stage0's walk), and
-// the use of `Two.new` stands apart from the drop of its value (another type argument).
 test fn inherited_glue_of_two_parts() {
     let src = "import std.vec;\nstruct Two<A, B> {\n    a: vec.Vec<A>,\n    b: vec.Vec<B>,\n}\nimpl<A, B> Two<A, B> {\n    fn new() -> Two<A, B> {\n        return Two.{ a: vec.Vec::<A>.new(), b: vec.Vec::<B>.new() };\n    }\n}\nfn c() -> usize needs(fma) {\n    let t = Two::<f32x8, i32x8>.new();\n    return t.a.len();\n}\nfn main() -> i32 {\n    return 0;\n}\n";
     let r = run_disk_with(src, false, true);
     let e = r.err.as_slice();
-    debug.assert(r.code == fmt_cmd.EXIT_USER && e0704_lines(e) == 2, "two reports");
-    debug.assert(test_kit.has(e, "\"message\":\"`std.vec.Vec.drop` at type argument `i32x8` needs `avx2`, which the caller does not have\",\"case\":\"inherited\""), "the drop of `t` blames the second part's `Vec.drop`");
-    debug.assert(test_kit.has(e, "\"message\":\"`main.Two.new` at type argument `f32x8` needs `avx2`, which the caller does not have\",\"case\":\"drops\""), "the call of `Two.new`");
+    debug.assert(r.code == fmt_cmd.EXIT_OK && e0704_lines(e) == 0, "split vectors require no inherited feature");
 }
 
-// A part's glue another fn made first has the lower node id in stage0's graph, so the drop of
-// `t` blames the other part, whose type argument the use of `Two.new` already names: one report.
 test fn inherited_glue_parts_in_node_order() {
     let src = "import std.vec;\nstruct Two<A, B> {\n    a: vec.Vec<A>,\n    b: vec.Vec<B>,\n}\nimpl<A, B> Two<A, B> {\n    fn new() -> Two<A, B> {\n        return Two.{ a: vec.Vec::<A>.new(), b: vec.Vec::<B>.new() };\n    }\n}\nfn early() -> usize needs(avx2) {\n    let v = vec.Vec::<i32x8>.new();\n    return v.len();\n}\nfn c() -> usize needs(fma) {\n    let t = Two::<f32x8, i32x8>.new();\n    return 0;\n}\nfn main() -> i32 {\n    return 0;\n}\n";
     let r = run_disk_with(src, false, true);
     let e = r.err.as_slice();
-    debug.assert(r.code == fmt_cmd.EXIT_USER && e0704_lines(e) == 1, "one report");
-    debug.assert(test_kit.has(e, "\"message\":\"`main.Two.new` at type argument `f32x8` needs `avx2`, which the caller does not have\",\"case\":\"drops\""), "the call of `Two.new`, case `drops`");
+    debug.assert(r.code == fmt_cmd.EXIT_OK && e0704_lines(e) == 0, "split vectors require no inherited feature");
 }
 
 // A vector no feature holds, written where nothing holds it by value (a `size_of` argument, a
@@ -1372,7 +1360,7 @@ test fn inherited_refusal_whatever_else_is_printed() {
         let r = run_disk_as(held.as_str(), false, true, i == 1);
         let e = r.err.as_slice();
         debug.assert(r.code == fmt_cmd.EXIT_USAGE && !r.has_elf, "refused, exit 2");
-        debug.assert(test_kit.has(e, "\"code\":\"E0201\"") && e0704_lines(e) == 1, "the mismatch and `c2`'s report are printed");
+        debug.assert(test_kit.has(e, "\"code\":\"E0201\"") && e0704_lines(e) == 0, "the mismatch is printed and split vectors need no E0704");
         debug.assert(text.ends_with(e, mem.str_bytes(line)), "the refusal line follows the diagnostics");
     }
 }
@@ -1388,7 +1376,7 @@ test fn inherited_reports_beside_decided_callers() {
         let r = run_disk_as(srcs[i / 2], false, true, i % 2 == 1);
         let e = r.err.as_slice();
         debug.assert(r.code == fmt_cmd.EXIT_USER && !r.has_elf, "rejected, exit 1, not built");
-        debug.assert(test_kit.has(e, "\"code\":\"E0201\"") && e0704_lines(e) == 2 && !test_kit.has(e, "is not implemented yet"), "the mismatch and both callers' reports, as stage0's");
+        debug.assert(test_kit.has(e, "\"code\":\"E0201\"") && e0704_lines(e) == 0 && !test_kit.has(e, "is not implemented yet"), "the mismatch is printed and split vectors need no E0704");
     }
 }
 
@@ -1400,8 +1388,8 @@ test fn inherited_wide_edge_next_to_a_report() {
         let r = run_disk_as(src.as_str(), false, true, i == 1);
         let e = r.err.as_slice();
         debug.assert(r.code == fmt_cmd.EXIT_USER && !r.has_elf && !test_kit.has(e, "is not implemented yet"), "rejected, exit 1");
-        debug.assert(e0704_lines(e) == 1 && code_lines(e, "E0702\"") == 1, "the `f32x8` report and the `f32x32` one");
-        debug.assert(test_kit.has(e, "`main.holds` at type argument `f32x32` holds `f32x32` by value (1024 bits), the target's vector registers have 128"), "E0702 case `inherited` names the vector and the registers");
+        debug.assert(e0704_lines(e) == 0 && code_lines(e, "E0702\"") == 1, "only the `f32x32` E0702 report");
+        debug.assert(test_kit.has(e, "`main.holds` at type argument `f32x32` holds `f32x32` by value (1024 bits), the target allows at most 512"), "E0702 case `inherited` names the vector and the limit");
     }
 }
 
@@ -1417,12 +1405,12 @@ fn run_disk_for(src: &str, target: &str) -> build_cmd.BuildOut {
 // E0702 case `inherited` at the use (the caller's `needs` widens nothing), and an instance at a
 // 128-bit vector needs nothing.
 test fn inherited_wide_on_aarch64() {
-    let src = "fn id<T>(x: T) -> T {\n    return x;\n}\nfn wide() needs(dotprod) {\n    let f = id::<f32x8>;\n}\nfn narrow() -> f32 {\n    return id(f32x4.splat(1.0)).reduce_add();\n}\nfn main() -> i32 {\n    return 0;\n}\n";
+    let src = "fn id<T>(x: T) -> T {\n    return x;\n}\nfn wide() needs(dotprod) {\n    let f = id::<f32x32>;\n}\nfn narrow() -> f32 {\n    return id(f32x4.splat(1.0)).reduce_add();\n}\nfn main() -> i32 {\n    return 0;\n}\n";
     let r = run_disk_for(src, "aarch64-linux");
     let e = r.err.as_slice();
     debug.assert(r.code == fmt_cmd.EXIT_USER && !test_kit.has(e, "is not implemented yet"), "rejected, exit 1");
     debug.assert(code_lines(e, "E0702\"") == 1 && e0704_lines(e) == 0, "one E0702, no E0704");
-    debug.assert(test_kit.has(e, "`main.id` at type argument `f32x8` holds `f32x8` by value (256 bits), the target's vector registers have 128"), "case `inherited` names the instance, the vector, and the registers");
+    debug.assert(test_kit.has(e, "`main.id` at type argument `f32x32` holds `f32x32` by value (1024 bits), the target allows at most 512"), "case `inherited` names the instance, the vector, and the limit");
 }
 
 // On aarch64 a program whose user sources spell only 128-bit vectors and no `needs` never runs the
@@ -1545,9 +1533,9 @@ test fn inherited_decided_callers_one_report() {
     for i in 0..4usize {
         let r = run_disk_as(srcs[i / 2], false, true, i % 2 == 1);
         let e = r.err.as_slice();
-        debug.assert(r.code == fmt_cmd.EXIT_USER && !r.has_elf && e0704_lines(e) == 1 && !test_kit.has(e, "is not implemented yet"), "stage0's report, exit 1, no ELF");
+        debug.assert(r.code == fmt_cmd.EXIT_OK && e0704_lines(e) == 0 && !test_kit.has(e, "is not implemented yet"), "split vectors need no E0704");
     }
-    let held = "fn none<T>() -> Option<T> {\n    return Option.None;\n}\nfn cnt<T>(o: Option<T>) -> usize {\n    return if o.is_some() then 1 else 0;\n}\nfn c() -> usize needs(fma) {\n    return cnt::<f32x8>(none::<f32x8>());\n}\nfn main() -> i32 {\n    return 0;\n}\n";
+    let held = "fn none<T>() -> Option<T> {\n    return Option.None;\n}\nfn cnt<T>(o: Option<T>) -> usize {\n    return if o.is_some() then 1 else 0;\n}\nfn c() -> usize needs(fma) {\n    return cnt::<f32x32>(none::<f32x32>());\n}\nfn main() -> i32 {\n    return 0;\n}\n";
     for i in 0..2usize {
         let r = run_disk_as(held, false, true, i == 1);
         let e = r.err.as_slice();

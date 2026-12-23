@@ -1,6 +1,12 @@
 === conformance/dispatch/fntype_closure_needs.stv@aarch64-linux
 -- only for the default target
 fntype_closure_needs.stv:30:26: E0704
+=== conformance/dispatch/neg_alias_under_needs.stv@aarch64-linux
+-- only for the default target
+neg_alias_under_needs.stv:9:9: E0702
+=== conformance/dispatch/neg_alias_under_needs_renamed.stv@aarch64-linux
+-- only for the default target
+neg_alias_under_needs_renamed.stv:7:9: E0702
 === conformance/dispatch/neg_body_values.stv@aarch64-linux
 -- exit 0, 1 for the default target
 -- only for the default target
@@ -10,45 +16,45 @@ neg_body_values.stv:32:12: E0704
 neg_body_values.stv:40:14: E0704
 neg_body_values.stv:47:15: E0702
 neg_body_values.stv:62:24: E0702
-neg_body_values.stv:73:12: E0704
+neg_body_values.stv:73:12: E0702
 === conformance/dispatch/neg_body_values_a64.stv@aarch64-linux
 -- only for aarch64-linux
-neg_body_values_a64.stv:22:15: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
+neg_body_values_a64.stv:22:15: error[E0702]: `f32x32` is 1024 bits wide, the target allows at most 512
   neg_body_values_a64.stv:22:15: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-neg_body_values_a64.stv:40:12: error[E0702]: `main.rd` at type argument `f32x8` holds `f32x8` by value (256 bits), the target's vector registers have 128
+  fix: use a vector of at most 512 bits
+neg_body_values_a64.stv:40:12: error[E0702]: `main.rd` at type argument `f32x32` holds `f32x32` by value (1024 bits), the target allows at most 512
   neg_body_values_a64.stv:40:12: this use reaches it
-  neg_body_values_a64.stv:34:4: declared here: at `f32x8` it holds `f32x8` by value
-  fix: reach `main.rd` with a type argument of at most 128-bit vectors
+  neg_body_values_a64.stv:34:4: declared here: at `f32x32` it holds `f32x32` by value
+  fix: reach `main.rd` with a type argument of at most 512-bit vectors
 === conformance/dispatch/neg_body_values_v3.stv@aarch64-linux
+-- exit 0, 1 for the default target
 -- only for the default target
-neg_body_values_v3.stv:19:15: E0702
-neg_body_values_v3.stv:34:15: E0702
-neg_body_values_v3.stv:54:9: E0702
+neg_body_values_v3.stv:49:15: E0702
+neg_body_values_v3.stv:75:9: E0702
 === conformance/dispatch/neg_body_width.stv@aarch64-linux
 -- exit 0, 1 for the default target
 -- only for the default target
 neg_body_width.stv:13:9: E0702
 neg_body_width.stv:18:9: E0702
-neg_body_width.stv:23:18: E0702
+neg_body_width.stv:23:19: E0702
 neg_body_width.stv:27:19: E0702
 neg_body_width.stv:32:9: E0702
-neg_body_width.stv:37:53: E0702
+neg_body_width.stv:37:54: E0702
 neg_body_width.stv:41:9: E0702
 neg_body_width.stv:46:9: E0702
-neg_body_width.stv:56:22: E0702
+neg_body_width.stv:56:23: E0702
 === conformance/dispatch/neg_body_width_a64.stv@aarch64-linux
 -- exit 1, 0 for the default target
 -- only for aarch64-linux
-neg_body_width_a64.stv:11:9: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
+neg_body_width_a64.stv:11:9: error[E0702]: `f32x32` is 1024 bits wide, the target allows at most 512
   neg_body_width_a64.stv:11:9: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-neg_body_width_a64.stv:17:9: error[E0702]: `mask64x4` is 256 bits wide, the target's vector registers have 128
+  fix: use a vector of at most 512 bits
+neg_body_width_a64.stv:17:9: error[E0702]: `mask64x16` is 1024 bits wide, the target allows at most 512
   neg_body_width_a64.stv:17:9: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-neg_body_width_a64.stv:22:53: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
-  neg_body_width_a64.stv:22:53: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+  fix: use a vector of at most 512 bits
+neg_body_width_a64.stv:22:54: error[E0702]: `f32x32` is 1024 bits wide, the target allows at most 512
+  neg_body_width_a64.stv:22:54: too wide for this target
+  fix: use a vector of at most 512 bits
 === conformance/dispatch/neg_dispatch_arm.stv@aarch64-linux
 -- exit 0, 1 for the default target
 -- only for the default target
@@ -77,18 +83,18 @@ neg_fn_value_features.stv:29:36: E0707
 === conformance/dispatch/neg_generic_needs.stv@aarch64-linux
 -- exit 0, 1 for the default target
 -- only for the default target
-neg_generic_needs.stv:45:13: E0704
-neg_generic_needs.stv:46:26: E0704
-neg_generic_needs.stv:47:29: E0704
-neg_generic_needs.stv:48:30: E0704
-neg_generic_needs.stv:55:24: E0704
+neg_generic_needs.stv:45:13: E0702
+neg_generic_needs.stv:46:27: E0702
+neg_generic_needs.stv:47:30: E0702
+neg_generic_needs.stv:48:31: E0702
+neg_generic_needs.stv:56:24: E0702
 === conformance/dispatch/neg_generic_needs_a64.stv@aarch64-linux
 -- exit 1, 0 for the default target
 -- only for aarch64-linux
-neg_generic_needs_a64.stv:11:23: error[E0702]: `main.id` at type argument `f32x8` holds `f32x8` by value (256 bits), the target's vector registers have 128
-  neg_generic_needs_a64.stv:11:23: this use reaches it
-  neg_generic_needs_a64.stv:6:4: declared here: at `f32x8` it holds `f32x8` by value
-  fix: reach `main.id` with a type argument of at most 128-bit vectors
+neg_generic_needs_a64.stv:11:24: error[E0702]: `main.id` at type argument `f32x32` holds `f32x32` by value (1024 bits), the target allows at most 512
+  neg_generic_needs_a64.stv:11:24: this use reaches it
+  neg_generic_needs_a64.stv:6:4: declared here: at `f32x32` it holds `f32x32` by value
+  fix: reach `main.id` with a type argument of at most 512-bit vectors
 === conformance/dispatch/neg_unsafe_dispatch_arms.stv@aarch64-linux
 -- only for the default target
 neg_unsafe_dispatch_arms.stv:39:13: E0705
@@ -120,10 +126,10 @@ pos_vector_sig_v3.stv:10:15: E0703
 pos_vector_sig_v3.stv:10:25: E0703
 pos_vector_sig_v3.stv:10:39: E0703
 pos_vector_sig_v3.stv:10:49: E0703
-pos_vector_sig_v3.stv:14:18: E0702
 pos_vector_sig_v3.stv:5:19: E0703
 pos_vector_sig_v3.stv:5:9: E0703
 === conformance/dispatch/pos_vector_sig_v4.stv@aarch64-linux
+-- exit 0, 1 for the default target
 -- only for the default target
 pos_vector_sig_v4.stv:14:15: E0703
 pos_vector_sig_v4.stv:14:29: E0703

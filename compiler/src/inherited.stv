@@ -209,13 +209,9 @@ pub fn check(
     base: u64,
 ) -> bool {
     let (spelled, widest, has_needs) = user_simd(fl, set, t, cut);
-    if !wide_types(&sg.cx.tab, mono.max_vector_bits(base)) || !spelled { return false; }
-    // Off x86 no feature widens a register: the rule finds only E0702 case `inherited`, which needs
-    // a value wider than the baseline's registers through a type argument. A user value is that
-    // wide only where a user source spells such a type, or where a fn with `needs` makes one from
-    // narrower ones by a built-in (a body without features gets the written-type gate's E0702
-    // there, and stage0's graph gives it no edges).
-    let calls = mono.rule_target(target) && !cg.truncated && (x86 || widest > mono.max_vector_bits(base) || has_needs);
+    let legal_max = mono.max_legal_vector_bits(target, base);
+    if !wide_types(&sg.cx.tab, legal_max) || !spelled { return false; }
+    let calls = mono.rule_target(target) && !cg.truncated && (x86 || widest > legal_max || has_needs);
     let dev = callgraph.device_only(cg, ds);
     let mut seen_decl = col.filled(ds.decls(), false);
     let mut host_decl = col.filled(ds.decls(), false);
@@ -261,7 +257,7 @@ pub fn check(
     let none = bkinds.BKinds.empty();
     *bk_opt = Option.Some(mem.replace(&mut lo.bk, none));
     report_gate(d, &bg, sg, ds, nm, lx, set, t, tc);
-    report(d, &f, sg, ds, md, nm, lx, set, t, tc, base);
+    report(d, &f, sg, ds, md, nm, lx, set, t, tc, target, base);
     unsafety.mark(tc, unworded.as_slice(), tc_facts.B_ERROR);
     unsafety.mark(tc, refused.as_slice(), tc_facts.B_ERROR);
     return refused.len() > 0 || unworded.len() > 0;
@@ -520,7 +516,7 @@ fn gate_bodies(lo: &mut lw.Lower, x: &lw.In, callers: &[u32], known: &[bool], g:
         // on the GPU, which has no column.
         if x.fx.body.as_slice()[c as usize] & tc_facts.B_ERROR_UNK != 0 && !mono.rule_target(x.target) { continue; }
         let have = x.sg.feats.as_slice()[c as usize] | x.base;
-        let width = mono.max_vector_bits(have);
+        let width = mono.max_legal_vector_bits(x.target, have);
         if sig_wide(lo, x, c, width) { continue; }
         let (ok, a, e, v, bits) = lo.held_first(x, c, width);
         if !ok || a == NONE { continue; }
@@ -581,7 +577,7 @@ fn find(lo: &mut lw.Lower, x: &lw.In, c: u32, v: u32, e0: usize, e1: usize, rank
     if par + own > 0 { return R_OK; }
     if v == NONE || lo.s_mono.fg_unk.as_slice()[v as usize] { return R_UNKNOWN; }
     let have = x.sg.feats.as_slice()[c as usize] | x.base;
-    let width = mono.max_vector_bits(have);
+    let width = mono.max_legal_vector_bits(x.target, have);
     let (held, g_need, g_wide) = held_need(lo, x, c, have, width);
     if held == H_UNKNOWN { return R_UNKNOWN; }
     let elo = lo.s_mono.fg_elo.as_slice()[v as usize] as usize;
@@ -808,7 +804,7 @@ fn mentions(tab: &types.Table, a: u32, b: u32, sc: &mut Scratch) -> bool {
 
 // The reports of f stage0 keeps, each with its body marked as one with an error. The reports of
 // a caller are consecutive in f, and the rules compare reports of one caller only.
-fn report(d: &mut diag.Diags, f: &Found, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tc: &mut tc_rows.Typeck, base: u64) {
+fn report(d: &mut diag.Diags, f: &Found, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tc: &mut tc_rows.Typeck, target: u32, base: u64) {
     let n = f.caller.len();
     let tab = &sg.cx.tab;
     let mut keep = col.filled(n, true);
@@ -865,7 +861,7 @@ fn report(d: &mut diag.Diags, f: &Found, sg: &sigs.Sigs, ds: &decls.Decls, md: &
             text.push_u64(&mut num, f.wbits.as_slice()[i] as u64);
             d.arg("bits", num.as_slice());
             num.clear();
-            text.push_u64(&mut num, mono.max_vector_bits(base) as u64);
+            text.push_u64(&mut num, mono.max_legal_vector_bits(target, base) as u64);
             d.arg("max", num.as_slice());
             d.arg("callee", buf.as_slice());
         } else {

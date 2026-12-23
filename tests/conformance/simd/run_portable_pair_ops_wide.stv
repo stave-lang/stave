@@ -1,0 +1,103 @@
+//~ STDOUT run_portable_pair_ops_wide.stdout
+//~ TARGET x86_64-linux-v3
+//~ ARGS --release
+import std.debug;
+import std.io;
+
+fn main() -> i32 {
+    let mut u8a: [u8; 32] = [0u8; 32];
+    let mut u8b: [u8; 32] = [0u8; 32];
+    let mut i8a: [i8; 32] = [0i8; 32];
+    let mut i8b: [i8; 32] = [0i8; 32];
+    for j in 0usize..32 {
+        u8a[j] = ((j * 17 + 200) & 255) as% u8;
+        u8b[j] = ((j * 29 + 123) & 255) as% u8;
+        i8a[j] = (u8a[j] as% i8);
+        i8b[j] = (u8b[j] as% i8);
+    }
+    let mut o_u16: [u16; 16] = [0u16; 16];
+    let mut o_i16: [i16; 16] = [0i16; 16];
+    let vu8a = u8x32.load(&u8a, 0);
+    let vu8b = u8x32.load(&u8b, 0);
+    vu8a.mul_wide_lo(vu8b).store(&mut o_u16, 0);
+    for j in 0usize..16 {
+        debug.assert(o_u16[j] == (u8a[j] as u16) * (u8b[j] as u16), "u8x32 mul_wide_lo");
+    }
+    vu8a.mul_wide_hi(vu8b).store(&mut o_u16, 0);
+    for j in 0usize..16 {
+        debug.assert(o_u16[j] == (u8a[j + 16] as u16) * (u8b[j + 16] as u16), "u8x32 mul_wide_hi");
+    }
+    vu8a.add_pairs().store(&mut o_u16, 0);
+    for j in 0usize..16 {
+        debug.assert(o_u16[j] == (u8a[2 * j] as u16) + (u8a[2 * j + 1] as u16), "u8x32 add_pairs");
+    }
+    let vi8a = i8x32.load(&i8a, 0);
+    let vi8b = i8x32.load(&i8b, 0);
+    vi8a.mul_wide_hi(vi8b).store(&mut o_i16, 0);
+    for j in 0usize..16 {
+        debug.assert(o_i16[j] == (i8a[j + 16] as i16) * (i8b[j + 16] as i16), "i8x32 mul_wide_hi");
+    }
+    vi8a.add_pairs().store(&mut o_i16, 0);
+    for j in 0usize..16 {
+        debug.assert(o_i16[j] == (i8a[2 * j] as i16) + (i8a[2 * j + 1] as i16), "i8x32 add_pairs");
+    }
+
+    let mut i16a: [i16; 16] = [0i16; 16];
+    let mut i16b: [i16; 16] = [0i16; 16];
+    for j in 0usize..16 {
+        i16a[j] = if j < 2 then -32768i16 else (((j * 4099) as% i16) -% 16384i16);
+        i16b[j] = if j < 2 then -32768i16 else (((j * 6151) as% i16) -% 12345i16);
+    }
+    let vi16a = i16x16.load(&i16a, 0);
+    let vi16b = i16x16.load(&i16b, 0);
+    let mut o_i32: [i32; 8] = [0i32; 8];
+    vi16a.mul_wide_hi(vi16b).store(&mut o_i32, 0);
+    for j in 0usize..8 {
+        debug.assert(o_i32[j] == (i16a[j + 8] as i32) * (i16b[j + 8] as i32), "i16x16 mul_wide_hi");
+    }
+    vi16a.add_pairs().store(&mut o_i32, 0);
+    for j in 0usize..8 {
+        debug.assert(o_i32[j] == (i16a[2 * j] as i32) + (i16a[2 * j + 1] as i32), "i16x16 add_pairs");
+    }
+    vi16a.dot_pairs_wrap(vi16b).store(&mut o_i32, 0);
+    for j in 0usize..8 {
+        let p0 = (i16a[2 * j] as i32) * (i16b[2 * j] as i32);
+        let p1 = (i16a[2 * j + 1] as i32) * (i16b[2 * j + 1] as i32);
+        debug.assert(o_i32[j] == (p0 +% p1), "i16x16 dot_pairs_wrap");
+    }
+
+    let i32a: [i32; 8] = [-2147483648i32, -2147483648i32, 2147483647i32, -1i32, 100000i32, -200000i32, 0i32, -2147483648i32];
+    let i32b: [i32; 8] = [-2147483648i32, 2147483647i32, 2147483647i32, 1i32, -300000i32, 400000i32, -1i32, 2i32];
+    let vi32a = i32x8.load(&i32a, 0);
+    let vi32b = i32x8.load(&i32b, 0);
+    let mut o_i64: [i64; 4] = [0i64; 4];
+    vi32a.mul_wide_lo(vi32b).store(&mut o_i64, 0);
+    for j in 0usize..4 {
+        debug.assert(o_i64[j] == (i32a[j] as i64) * (i32b[j] as i64), "i32x8 mul_wide_lo");
+    }
+    vi32a.mul_wide_hi(vi32b).store(&mut o_i64, 0);
+    for j in 0usize..4 {
+        debug.assert(o_i64[j] == (i32a[j + 4] as i64) * (i32b[j + 4] as i64), "i32x8 mul_wide_hi");
+    }
+    vi32a.add_pairs().store(&mut o_i64, 0);
+    for j in 0usize..4 {
+        debug.assert(o_i64[j] == (i32a[2 * j] as i64) + (i32a[2 * j + 1] as i64), "i32x8 add_pairs");
+    }
+
+    let u32a: [u32; 8] = [0u32, 4294967295u32, 4294967295u32, 4294967295u32, 1u32, 2147483648u32, 123456789u32, 987654321u32];
+    let u32b: [u32; 8] = [4294967295u32, 4294967295u32, 2u32, 0u32, 4294967295u32, 4294967295u32, 1000u32, 2000u32];
+    let vu32a = u32x8.load(&u32a, 0);
+    let vu32b = u32x8.load(&u32b, 0);
+    let mut o_u64: [u64; 4] = [0u64; 4];
+    vu32a.mul_wide_hi(vu32b).store(&mut o_u64, 0);
+    for j in 0usize..4 {
+        debug.assert(o_u64[j] == (u32a[j + 4] as u64) * (u32b[j + 4] as u64), "u32x8 mul_wide_hi");
+    }
+    vu32a.add_pairs().store(&mut o_u64, 0);
+    for j in 0usize..4 {
+        debug.assert(o_u64[j] == (u32a[2 * j] as u64) + (u32a[2 * j + 1] as u64), "u32x8 add_pairs");
+    }
+
+    io.print("ok\n");
+    return 0;
+}

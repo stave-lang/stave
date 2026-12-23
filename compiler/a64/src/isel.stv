@@ -508,12 +508,14 @@ fn sat(g: &mut cg.Cg, op: u16, s: abi.Sc, a: cg.Opnd, bo: cg.Opnd, v: u32) -> Re
 fn shift(g: &mut cg.Cg, op: u16, s: abi.Sc, a: cg.Opnd, n: cg.Opnd, v: u32, site: u32) -> Result<(), cg.Fault> {
     let bits = s.bits() as u64;
     let ra = g.use_g(a)?;
-    let sh = if op == tk.IR_T_KW_SHR then (if s.signed() then inst.Shift.Asr else inst.Shift.Lsr) else inst.Shift.Lsl;
+    let is_shr = op == tk.IR_T_KW_SHR || op == tk.IR_T_SHR_DOT_WRAP;
+    let is_wrap = op == tk.IR_T_SHL_DOT_WRAP || op == tk.IR_T_SHR_DOT_WRAP;
+    let sh = if is_shr then (if s.signed() then inst.Shift.Asr else inst.Shift.Lsr) else inst.Shift.Lsl;
     let mut rd = cg.ZR;
     match g.int_const(n) {
         Option.Some(c) => {
             rd = g.def_g(v)?;
-            if op == tk.IR_T_SHL_DOT_WRAP {
+            if is_wrap {
                 let k = (c.lo & (bits - 1)) as% u32;
                 cg.ck(g.a.shift_imm(sh, cg.X, rd, ra, k))?;
             } else if c.hi != 0 || c.lo >= bits {
@@ -527,15 +529,15 @@ fn shift(g: &mut cg.Cg, op: u16, s: abi.Sc, a: cg.Opnd, n: cg.Opnd, v: u32, site
         Option.None => {
             let rn = g.use_g(n)?;
             rd = g.def_g(v)?;
-            if op == tk.IR_T_SHL_DOT_WRAP {
+            if is_wrap {
                 if bits == 64 {
-                    cg.ck(g.a.shift_reg(inst.Shift.Lsl, cg.X, rd, ra, rn))?;
+                    cg.ck(g.a.shift_reg(sh, cg.X, rd, ra, rn))?;
                 } else if bits == 32 {
-                    cg.ck(g.a.shift_reg(inst.Shift.Lsl, cg.W, rd, ra, rn))?;
+                    cg.ck(g.a.shift_reg(sh, cg.W, rd, ra, rn))?;
                 } else {
                     let t = g.tmp_g()?;
                     cg.ck(g.a.logic_imm(inst.Logic.And, cg.X, t, rn, bits - 1))?;
-                    cg.ck(g.a.shift_reg(inst.Shift.Lsl, cg.X, rd, ra, t))?;
+                    cg.ck(g.a.shift_reg(sh, cg.X, rd, ra, t))?;
                 }
             } else {
                 let l = g.trap(cg.PK_OVERFLOW, site);
@@ -1390,7 +1392,7 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
         let a1 = g.arg(args, 1)?;
         return sat(g, op, s, a0, a1, v);
     }
-    if op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR || op == tk.IR_T_SHL_DOT_WRAP {
+    if op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR || op == tk.IR_T_SHL_DOT_WRAP || op == tk.IR_T_SHR_DOT_WRAP {
         let s = sc_of(g, ty)?;
         let v = res_of(g, i)?;
         let a0 = g.arg(args, 0)?;

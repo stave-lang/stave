@@ -8,11 +8,11 @@ fn id<T>(x: T) -> T {
 }
 
 fn wide() needs(dotprod) {
-    let f = id::<f32x8>; //~ ERROR E0702
+    let f = id::<f32x32>; //~ ERROR E0702
 }
 
 fn narrow() -> f32 {
-    return id(f32x4.splat(1.0)).reduce_add();
+    return id(f32x8.splat(1.0)).reduce_add() + id(f32x4.splat(1.0)).reduce_add();
 }
 
 fn main() -> i32 {

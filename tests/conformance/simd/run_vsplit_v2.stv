@@ -1,0 +1,185 @@
+//~ STDOUT run_vsplit_v2.stdout
+//~ TARGET x86_64-linux-v2
+import std.io;
+
+struct Padded {
+    a: u8,
+    v: u8x32,
+}
+
+enum Tagged {
+    Empty,
+    Full(u8, u8x32),
+}
+
+fn main() -> i32 {
+    let mut b32: [u8; 32] = [0; 32];
+    for i in 0usize..32 {
+        b32[i] = i as% u8;
+    }
+    let u = u8x32.load(&b32, 0);
+    let usum = u.reduce_add_wrap();
+    let e0 = u.extract::<0>();
+    let e15 = u.extract::<15>();
+    let e16 = u.extract::<16>();
+    let e31 = u.extract::<31>();
+    let (lo, hi) = u.split();
+    let j = u8x32.join(lo, hi);
+    let wlo = u.widen_lo();
+    let whi = u.widen_hi();
+    let nw = wlo.narrow_wrap(whi);
+    let mut t32: [u8; 32] = [0; 32];
+    for i in 0usize..16 {
+        t32[i] = (i + 1) as% u8;
+        t32[16 + i] = (100 + i) as% u8;
+    }
+    let tbl32 = u8x32.load(&t32, 0);
+    let mut ix32: [u8; 32] = [0; 32];
+    ix32[0] = 15;
+    ix32[16] = 15;
+    ix32[17] = 128;
+    let l16 = tbl32.lookup16(u8x32.load(&ix32, 0));
+    let lo_s = lo.reduce_add_wrap();
+    let hi_s = hi.reduce_add_wrap();
+    let j17 = j.extract::<17>();
+    let wl15 = wlo.extract::<15>();
+    let wh0 = whi.extract::<0>();
+    let wh15 = whi.extract::<15>();
+    let nw16 = nw.extract::<16>();
+    let l16_0 = l16.extract::<0>();
+    let l16_16 = l16.extract::<16>();
+    let l16_17 = l16.extract::<17>();
+    io.print(f"u8x32 {usum} {e0} {e15} {e16} {e31} {lo_s} {hi_s} {j17} {wl15} {wh0} {wh15} {nw16} {l16_0} {l16_16} {l16_17}\n");
+
+    let mut b64: [u8; 64] = [0; 64];
+    for i in 0usize..64 {
+        b64[i] = (i + 1) as% u8;
+    }
+    let tbl64 = u8x64.load(&b64, 0);
+    let mut ix64: [u8; 64] = [0; 64];
+    ix64[0] = 63;
+    ix64[1] = 0;
+    ix64[2] = 31;
+    ix64[3] = 32;
+    ix64[4] = 64;
+    ix64[5] = 16;
+    ix64[6] = 48;
+    ix64[7] = 255;
+    let lk = tbl64.lookup(u8x64.load(&ix64, 0));
+    let lk0 = lk.extract::<0>();
+    let lk1 = lk.extract::<1>();
+    let lk2 = lk.extract::<2>();
+    let lk3 = lk.extract::<3>();
+    let lk4 = lk.extract::<4>();
+    let lk5 = lk.extract::<5>();
+    let lk6 = lk.extract::<6>();
+    let lk7 = lk.extract::<7>();
+    io.print(f"u8x64 {lk0} {lk1} {lk2} {lk3} {lk4} {lk5} {lk6} {lk7}\n");
+
+    let mut fb: [f32; 8] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+    let fv = f32x8.load(&fb, 0);
+    let fsum = fv.reduce_add() as| i32;
+    let ford = fv.reduce_add_ordered(0.0) as| i32;
+    let fsc = fv.scan_add();
+    let fpm = fv.permute::<[7, 0, 5, 2, 6, 1, 4, 3]>();
+    let fm = fv > f32x8.splat(4.0);
+    let fc = fv.compress(fm);
+    let src8: [f32; 8] = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0];
+    let fe = f32x8.load(&src8, 0).expand(fm);
+    let f16 = f32x16.splat(2.0);
+    let fsc4 = fsc.extract::<4>() as| i32;
+    let fsc7 = fsc.extract::<7>() as| i32;
+    let fpm0 = fpm.extract::<0>() as| i32;
+    let fpm1 = fpm.extract::<1>() as| i32;
+    let fpm4 = fpm.extract::<4>() as| i32;
+    let fpm7 = fpm.extract::<7>() as| i32;
+    let fmb = fm.to_bits();
+    let fc0 = fc.extract::<0>() as| i32;
+    let fc3 = fc.extract::<3>() as| i32;
+    let fe0 = fe.extract::<0>() as| i32;
+    let fe4 = fe.extract::<4>() as| i32;
+    let fe7 = fe.extract::<7>() as| i32;
+    let f16s = f16.reduce_add() as| i32;
+    io.print(f"f32x8 {fsum} {ford} {fsc4} {fsc7} {fpm0} {fpm1} {fpm4} {fpm7} {fmb} {fc0} {fc3} {fe0} {fe4} {fe7} {f16s}\n");
+
+    let ivb: [i64; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+    let iv = i64x8.load(&ivb, 0);
+    let isc = iv.scan_add_wrap();
+    let isum = iv.reduce_add_wrap();
+    let isc6 = isc.extract::<6>();
+    let iand = iv.reduce_and();
+    let ior = iv.reduce_or();
+    io.print(f"i64x8 {isum} {isc6} {iand} {ior}\n");
+
+    let m8 = mask8x32.first_n(19);
+    let m32 = mask32x16.first_n(11);
+    let rw_n = m32.rewiden::<8>();
+    let rw_w = mask8x16.first_n(9).rewiden::<32>();
+    let m8b = m8.to_bits();
+    let m32b = m32.to_bits();
+    let rwnb = rw_n.to_bits();
+    let rwwb = rw_w.to_bits();
+    io.print(f"masks {m8b} {m32b} {rwnb} {rwwb}\n");
+
+    let c_ok = u8x32.splat(100).checked_add(u8x32.splat(100));
+    let c_ov = u8x32.splat(200).checked_add(u8x32.splat(100));
+    let t_ok = fv as? i32x8;
+    let mut fbad = fb;
+    fbad[5] = 1.5;
+    let t_no = f32x8.load(&fbad, 0) as? i32x8;
+    let ok1 = match c_ok { Option.Some(v) => v.extract::<0>() as u32, Option.None => 999u32 };
+    let ov1 = match c_ov { Option.Some(_) => 1u32, Option.None => 0u32 };
+    let tk1 = match t_ok { Option.Some(v) => v.extract::<7>(), Option.None => -1i32 };
+    let tn1 = match t_no { Option.Some(_) => 1i32, Option.None => 0i32 };
+    io.print(f"checked {ok1} {ov1} {tk1} {tn1}\n");
+
+    let mut short: [u8; 20] = [0; 20];
+    for i in 0usize..20 {
+        short[i] = i as% u8;
+    }
+    let m20 = mask8x32.first_n(20);
+    let lm = u8x32.load_masked(&short, 0, m20);
+    let mut dst: [u8; 24] = [99; 24];
+    u8x32.splat(7).store_masked(&mut dst, 0, m20);
+    let lm19 = lm.extract::<19>();
+    let lm20 = lm.extract::<20>();
+    let d19 = dst[19];
+    let d20 = dst[20];
+    io.print(f"masked {lm19} {lm20} {d19} {d20}\n");
+
+    let p = Padded.{ a: 5, v: u };
+    let tg = Tagged.Full(9, u);
+    let tv = match tg { Tagged.Empty => 0u32, Tagged.Full(k, v) => k as u32 + v.extract::<25>() as u32 };
+    let opt: Option<u8x32> = Option.Some(u);
+    let ov = match opt { Option.Some(v) => v.extract::<30>(), Option.None => 255u8 };
+    let tup = (3u8, u);
+    let arr = [u, u +% u8x32.splat(1)];
+    let psz = size_of::<Padded>();
+    let pa = p.a;
+    let pv30 = p.v.extract::<30>();
+    let t0 = tup.0;
+    let t1_1 = tup.1.extract::<1>();
+    let a1_0 = arr[1].extract::<0>();
+    io.print(f"agg {psz} {pa} {pv30} {tv} {ov} {t0} {t1_1} {a1_0}\n");
+
+    let mut sp0: u8 = 1;
+    let mut s64_a: [u8x64; 2] = [u8x64.splat(sp0); 2];
+    let mut sp1: [u8; 16] = [2; 16];
+    let mut s64_b: [u8x64; 2] = [u8x64.splat(sp1[0]); 2];
+    let mut sp2: [u8; 16] = [3; 16];
+    let mut p32_a = Padded.{ a: sp2[0], v: u };
+    let mut sp3: [u8; 16] = [4; 16];
+    let mut p32_b = Padded.{ a: sp3[0], v: u };
+    s64_a[0] = u8x64.splat(5);
+    s64_b[1] = u8x64.splat(6);
+    p32_a.a = 7;
+    p32_b.a = 8;
+    let al_ok = ((&s64_a as *const [u8x64; 2] as usize) % 64 == 0)
+        && ((&s64_b as *const [u8x64; 2] as usize) % 64 == 0)
+        && ((&p32_a as *const Padded as usize) % 32 == 0)
+        && ((&p32_b as *const Padded as usize) % 32 == 0)
+        && s64_a[0].extract::<0>() + s64_b[1].extract::<63>() + p32_a.a + p32_b.a == 26;
+    let al_bit = if al_ok then 1u32 else 0u32;
+    io.print(f"slot_align {al_bit}\n");
+    return 0;
+}

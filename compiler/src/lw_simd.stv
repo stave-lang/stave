@@ -49,6 +49,7 @@ fn unary_vec_op(name: &[u8]) -> u16 {
     if name.eq(mem.str_bytes("bitcast")) { return irt.IR_T_VEC_DOT_BITCAST; }
     if name.eq(mem.str_bytes("widen_lo")) { return irt.IR_T_VEC_DOT_WIDEN_LO; }
     if name.eq(mem.str_bytes("widen_hi")) { return irt.IR_T_VEC_DOT_WIDEN_HI; }
+    if name.eq(mem.str_bytes("add_pairs")) { return irt.IR_T_VEC_DOT_ADD_PAIRS; }
     return 0xffffu16;
 }
 
@@ -70,6 +71,9 @@ fn binary_vec_op(name: &[u8]) -> u16 {
     if name.eq(mem.str_bytes("checked_sub")) { return irt.IR_T_VEC_DOT_CHECKED_SUB; }
     if name.eq(mem.str_bytes("checked_mul")) { return irt.IR_T_VEC_DOT_CHECKED_MUL; }
     if name.eq(mem.str_bytes("mul_hi")) { return irt.IR_T_VEC_DOT_MUL_HI; }
+    if name.eq(mem.str_bytes("mul_wide_lo")) { return irt.IR_T_VEC_DOT_MUL_WIDE_LO; }
+    if name.eq(mem.str_bytes("mul_wide_hi")) { return irt.IR_T_VEC_DOT_MUL_WIDE_HI; }
+    if name.eq(mem.str_bytes("dot_pairs_wrap")) { return irt.IR_T_VEC_DOT_DOT_PAIRS_WRAP; }
     if name.eq(mem.str_bytes("rotl")) { return irt.IR_T_VEC_DOT_ROTL; }
     if name.eq(mem.str_bytes("rotr")) { return irt.IR_T_VEC_DOT_ROTR; }
     return 0xffffu16;
@@ -95,6 +99,7 @@ fn vec_binop_op(o: u16, mask: bool) -> u16 {
     if o == irt.IR_T_KW_SHL { return irt.IR_T_VEC_DOT_SHL; }
     if o == irt.IR_T_KW_SHR { return irt.IR_T_VEC_DOT_SHR; }
     if o == irt.IR_T_SHL_DOT_WRAP { return irt.IR_T_VEC_DOT_SHL_DOT_WRAP; }
+    if o == irt.IR_T_SHR_DOT_WRAP { return irt.IR_T_VEC_DOT_SHR_DOT_WRAP; }
     if o == irt.IR_T_KW_AND { return irt.IR_T_VEC_DOT_AND; }
     if o == irt.IR_T_KW_OR { return irt.IR_T_VEC_DOT_OR; }
     if o == irt.IR_T_KW_XOR { return irt.IR_T_VEC_DOT_XOR; }

@@ -1,0 +1,145 @@
+//~ STDOUT run_portable_pair_ops.stdout
+import std.debug;
+import std.io;
+
+fn main() -> i32 {
+    let i8a: [i8; 16] = [-128i8, -128i8, -127i8, 127i8, -1i8, 1i8, 0i8, -50i8, 127i8, 127i8, -128i8, 1i8, 42i8, -43i8, 12i8, -12i8];
+    let i8b: [i8; 16] = [-128i8, 127i8, -1i8, -128i8, 1i8, -1i8, 50i8, -128i8, 127i8, -127i8, 127i8, -128i8, -2i8, 3i8, 12i8, 12i8];
+    let va_i8 = i8x16.load(&i8a, 0);
+    let vb_i8 = i8x16.load(&i8b, 0);
+    let mut o_i16: [i16; 8] = [0i16; 8];
+    va_i8.mul_wide_lo(vb_i8).store(&mut o_i16, 0);
+    for j in 0usize..8 {
+        debug.assert(o_i16[j] == (i8a[j] as i16) * (i8b[j] as i16), "i8x16 mul_wide_lo");
+    }
+    va_i8.mul_wide_hi(vb_i8).store(&mut o_i16, 0);
+    for j in 0usize..8 {
+        debug.assert(o_i16[j] == (i8a[j + 8] as i16) * (i8b[j + 8] as i16), "i8x16 mul_wide_hi");
+    }
+    va_i8.add_pairs().store(&mut o_i16, 0);
+    for j in 0usize..8 {
+        debug.assert(o_i16[j] == (i8a[2 * j] as i16) + (i8a[2 * j + 1] as i16), "i8x16 add_pairs");
+    }
+
+    let u8a: [u8; 16] = [0u8, 255u8, 255u8, 255u8, 1u8, 128u8, 127u8, 200u8, 255u8, 1u8, 16u8, 240u8, 128u8, 128u8, 250u8, 5u8];
+    let u8b: [u8; 16] = [255u8, 255u8, 0u8, 2u8, 129u8, 2u8, 127u8, 128u8, 255u8, 255u8, 15u8, 16u8, 2u8, 255u8, 3u8, 200u8];
+    let va_u8 = u8x16.load(&u8a, 0);
+    let vb_u8 = u8x16.load(&u8b, 0);
+    let mut o_u16: [u16; 8] = [0u16; 8];
+    va_u8.mul_wide_lo(vb_u8).store(&mut o_u16, 0);
+    for j in 0usize..8 {
+        debug.assert(o_u16[j] == (u8a[j] as u16) * (u8b[j] as u16), "u8x16 mul_wide_lo");
+    }
+    va_u8.mul_wide_hi(vb_u8).store(&mut o_u16, 0);
+    for j in 0usize..8 {
+        debug.assert(o_u16[j] == (u8a[j + 8] as u16) * (u8b[j + 8] as u16), "u8x16 mul_wide_hi");
+    }
+    va_u8.add_pairs().store(&mut o_u16, 0);
+    for j in 0usize..8 {
+        debug.assert(o_u16[j] == (u8a[2 * j] as u16) + (u8a[2 * j + 1] as u16), "u8x16 add_pairs");
+    }
+
+    let i16a: [i16; 8] = [-32768i16, -32768i16, -32768i16, 32767i16, 32767i16, 32767i16, -1i16, 1234i16];
+    let i16b: [i16; 8] = [-32768i16, -32768i16, 32767i16, -32768i16, 32767i16, 1i16, -32768i16, -5678i16];
+    let va_i16 = i16x8.load(&i16a, 0);
+    let vb_i16 = i16x8.load(&i16b, 0);
+    let mut o_i32: [i32; 4] = [0i32; 4];
+    va_i16.mul_wide_lo(vb_i16).store(&mut o_i32, 0);
+    for j in 0usize..4 {
+        debug.assert(o_i32[j] == (i16a[j] as i32) * (i16b[j] as i32), "i16x8 mul_wide_lo");
+    }
+    va_i16.mul_wide_hi(vb_i16).store(&mut o_i32, 0);
+    for j in 0usize..4 {
+        debug.assert(o_i32[j] == (i16a[j + 4] as i32) * (i16b[j + 4] as i32), "i16x8 mul_wide_hi");
+    }
+    va_i16.add_pairs().store(&mut o_i32, 0);
+    for j in 0usize..4 {
+        debug.assert(o_i32[j] == (i16a[2 * j] as i32) + (i16a[2 * j + 1] as i32), "i16x8 add_pairs");
+    }
+    va_i16.dot_pairs_wrap(vb_i16).store(&mut o_i32, 0);
+    for j in 0usize..4 {
+        let p0 = (i16a[2 * j] as i32) * (i16b[2 * j] as i32);
+        let p1 = (i16a[2 * j + 1] as i32) * (i16b[2 * j + 1] as i32);
+        debug.assert(o_i32[j] == (p0 +% p1), "i16x8 dot_pairs_wrap");
+    }
+    debug.assert(o_i32[0] == -2147483648i32, "dot_pairs_wrap wraps at MIN*MIN*2");
+
+    let u16a: [u16; 8] = [0u16, 65535u16, 65535u16, 65535u16, 32768u16, 32767u16, 12345u16, 54321u16];
+    let u16b: [u16; 8] = [65535u16, 65535u16, 2u16, 1u16, 32768u16, 32768u16, 65535u16, 100u16];
+    let va_u16 = u16x8.load(&u16a, 0);
+    let vb_u16 = u16x8.load(&u16b, 0);
+    let mut o_u32: [u32; 4] = [0u32; 4];
+    va_u16.mul_wide_lo(vb_u16).store(&mut o_u32, 0);
+    for j in 0usize..4 {
+        debug.assert(o_u32[j] == (u16a[j] as u32) * (u16b[j] as u32), "u16x8 mul_wide_lo");
+    }
+    va_u16.mul_wide_hi(vb_u16).store(&mut o_u32, 0);
+    for j in 0usize..4 {
+        debug.assert(o_u32[j] == (u16a[j + 4] as u32) * (u16b[j + 4] as u32), "u16x8 mul_wide_hi");
+    }
+    va_u16.add_pairs().store(&mut o_u32, 0);
+    for j in 0usize..4 {
+        debug.assert(o_u32[j] == (u16a[2 * j] as u32) + (u16a[2 * j + 1] as u32), "u16x8 add_pairs");
+    }
+
+    let i32a: [i32; 4] = [-2147483648i32, -2147483648i32, 2147483647i32, -1i32];
+    let i32b: [i32; 4] = [-2147483648i32, 2147483647i32, 2147483647i32, -2147483648i32];
+    let va_i32 = i32x4.load(&i32a, 0);
+    let vb_i32 = i32x4.load(&i32b, 0);
+    let mut o_i64: [i64; 2] = [0i64; 2];
+    va_i32.mul_wide_lo(vb_i32).store(&mut o_i64, 0);
+    for j in 0usize..2 {
+        debug.assert(o_i64[j] == (i32a[j] as i64) * (i32b[j] as i64), "i32x4 mul_wide_lo");
+    }
+    va_i32.mul_wide_hi(vb_i32).store(&mut o_i64, 0);
+    for j in 0usize..2 {
+        debug.assert(o_i64[j] == (i32a[j + 2] as i64) * (i32b[j + 2] as i64), "i32x4 mul_wide_hi");
+    }
+    va_i32.add_pairs().store(&mut o_i64, 0);
+    for j in 0usize..2 {
+        debug.assert(o_i64[j] == (i32a[2 * j] as i64) + (i32a[2 * j + 1] as i64), "i32x4 add_pairs");
+    }
+
+    let u32a: [u32; 4] = [0u32, 4294967295u32, 4294967295u32, 2147483648u32];
+    let u32b: [u32; 4] = [4294967295u32, 4294967295u32, 2u32, 4294967295u32];
+    let va_u32 = u32x4.load(&u32a, 0);
+    let vb_u32 = u32x4.load(&u32b, 0);
+    let mut o_u64: [u64; 2] = [0u64; 2];
+    va_u32.mul_wide_lo(vb_u32).store(&mut o_u64, 0);
+    for j in 0usize..2 {
+        debug.assert(o_u64[j] == (u32a[j] as u64) * (u32b[j] as u64), "u32x4 mul_wide_lo");
+    }
+    va_u32.mul_wide_hi(vb_u32).store(&mut o_u64, 0);
+    for j in 0usize..2 {
+        debug.assert(o_u64[j] == (u32a[j + 2] as u64) * (u32b[j + 2] as u64), "u32x4 mul_wide_hi");
+    }
+    va_u32.add_pairs().store(&mut o_u64, 0);
+    for j in 0usize..2 {
+        debug.assert(o_u64[j] == (u32a[2 * j] as u64) + (u32a[2 * j + 1] as u64), "u32x4 add_pairs");
+    }
+
+    let n_u8a: [u8; 4] = [255u8, 200u8, 127u8, 128u8];
+    let n_u8b: [u8; 4] = [255u8, 3u8, 2u8, 255u8];
+    let nv_u8a = u8x4.load(&n_u8a, 0);
+    let nv_u8b = u8x4.load(&n_u8b, 0);
+    let mut no_u16: [u16; 2] = [0u16; 2];
+    nv_u8a.mul_wide_lo(nv_u8b).store(&mut no_u16, 0);
+    debug.assert(no_u16[0] == (n_u8a[0] as u16) * (n_u8b[0] as u16) && no_u16[1] == (n_u8a[1] as u16) * (n_u8b[1] as u16), "u8x4 mul_wide_lo");
+    nv_u8a.mul_wide_hi(nv_u8b).store(&mut no_u16, 0);
+    debug.assert(no_u16[0] == (n_u8a[2] as u16) * (n_u8b[2] as u16) && no_u16[1] == (n_u8a[3] as u16) * (n_u8b[3] as u16), "u8x4 mul_wide_hi");
+    nv_u8a.add_pairs().store(&mut no_u16, 0);
+    debug.assert(no_u16[0] == (n_u8a[0] as u16) + (n_u8a[1] as u16) && no_u16[1] == (n_u8a[2] as u16) + (n_u8a[3] as u16), "u8x4 add_pairs");
+
+    let n_i16a: [i16; 4] = [-32768i16, -32768i16, 32767i16, -2i16];
+    let n_i16b: [i16; 4] = [-32768i16, -32768i16, -32768i16, 100i16];
+    let nv_i16a = i16x4.load(&n_i16a, 0);
+    let nv_i16b = i16x4.load(&n_i16b, 0);
+    let mut no_i32: [i32; 2] = [0i32; 2];
+    nv_i16a.mul_wide_hi(nv_i16b).store(&mut no_i32, 0);
+    debug.assert(no_i32[0] == (n_i16a[2] as i32) * (n_i16b[2] as i32) && no_i32[1] == (n_i16a[3] as i32) * (n_i16b[3] as i32), "i16x4 mul_wide_hi");
+    nv_i16a.dot_pairs_wrap(nv_i16b).store(&mut no_i32, 0);
+    debug.assert(no_i32[0] == -2147483648i32 && no_i32[1] == (n_i16a[2] as i32) * (n_i16b[2] as i32) + (n_i16a[3] as i32) * (n_i16b[3] as i32), "i16x4 dot_pairs_wrap");
+
+    io.print("ok\n");
+    return 0;
+}

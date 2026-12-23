@@ -312,7 +312,8 @@ pub fn check_for(d: &mut diag.Diags, sg: &mut sigs.Sigs, tc: &mut Option<tc_rows
 }
 
 fn check_in(d: &mut diag.Diags, sg: &mut sigs.Sigs, tc: &mut Option<tc_rows.Typeck>, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, x86: bool, target: u32, has_target: bool, base: u64) {
-    let mut g = Gate.{ x86: x86, has_target: has_target, target: target, base: base, max: mono.max_vector_bits(base), seen: umap.Map.new(), lw: sigs.Lw.new(), buf: vec.Vec::<u8>.new(), num: vec.Vec::<u8>.new(), fd: NONE, at_fn: vec.Vec::<u32>.new(), at_tok: vec.Vec::<u32>.new() };
+    let max = if has_target then mono.max_legal_vector_bits(target, base) else 512u32;
+    let mut g = Gate.{ x86: x86, has_target: has_target, target: target, base: base, max: max, seen: umap.Map.new(), lw: sigs.Lw.new(), buf: vec.Vec::<u8>.new(), num: vec.Vec::<u8>.new(), fd: NONE, at_fn: vec.Vec::<u32>.new(), at_tok: vec.Vec::<u32>.new() };
     written(d, &mut g, sg, tc, ds, nm, lx, set, t, cut, tree);
     match tc {
         Option.Some(c) => {

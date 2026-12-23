@@ -121,8 +121,8 @@ impl DParts {
 }
 
 // The operator traits of `std.core`, in a fixed order (`builtin_op`).
-const OPS: &str = "Add WrapAdd SatAdd Sub WrapSub SatSub Mul WrapMul SatMul Div Rem Shl WrapShl Shr BitAnd BitOr BitXor Neg Not";
-const N_OPS: usize = 19;
+const OPS: &str = "Add WrapAdd SatAdd Sub WrapSub SatSub Mul WrapMul SatMul Div Rem Shl WrapShl Shr WrapShr BitAnd BitOr BitXor Neg Not";
+const N_OPS: usize = 20;
 
 pub struct Lang {
     pub copy_tr: u32,
@@ -179,8 +179,8 @@ pub fn builtin_op(tab: &types.Table, k: usize, t: u32) -> bool {
     let int = tag == types.TK_INT;
     let float = tag == types.TK_FLOAT;
     if k == 0 || k == 3 || k == 6 || k == 9 || k == 10 { return int || float; }
-    if k == 14 || k == 15 || k == 16 { return int || tag == types.TK_BOOL; }
-    if k == 17 { return (int && tab.a_of(t) == 1) || float; }
+    if k == 15 || k == 16 || k == 17 { return int || tag == types.TK_BOOL; }
+    if k == 18 { return (int && tab.a_of(t) == 1) || float; }
     return int;
 }
 

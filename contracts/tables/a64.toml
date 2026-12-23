@@ -263,6 +263,20 @@ neon = { class = "N", recipe = "ushl", note = "no immediate form: the splat of t
 sve = { class = "N", recipe = "lsl" }
 
 [[op]]
+op = "vec.shr.wrap"
+ty = ["uint"]
+form = "const"
+neon = { class = "N", recipe = "?mov; ushr" }
+sve = { class = "N", recipe = "lsr" }
+
+[[op]]
+op = "vec.shr.wrap"
+ty = ["sint"]
+form = "const"
+neon = { class = "N", recipe = "?mov; sshr" }
+sve = { class = "N", recipe = "asr" }
+
+[[op]]
 op = "vec.shr"
 ty = ["uint"]
 form = "const"
@@ -289,6 +303,20 @@ ty = ["int"]
 form = "vector"
 neon = { class = "N", recipe = "and; ushl" }
 sve = { class = "N", recipe = "and; lsl" }
+
+[[op]]
+op = "vec.shr.wrap"
+ty = ["uint"]
+form = "vector"
+neon = { class = "M", recipe = "and; neg; ushl" }
+sve = { class = "N", recipe = "and; lsr" }
+
+[[op]]
+op = "vec.shr.wrap"
+ty = ["sint"]
+form = "vector"
+neon = { class = "M", recipe = "and; neg; sshl" }
+sve = { class = "N", recipe = "and; asr" }
 
 [[op]]
 op = "vec.shr"
@@ -1153,6 +1181,30 @@ op = "vec.widen_hi"
 ty = ["f32"]
 neon = { class = "N", recipe = "fcvtl2" }
 sve = { class = "N", recipe = "uunpkhi; fcvt" }
+
+[[op]]
+op = "vec.mul_wide_lo"
+ty = ["int8", "int16", "int32"]
+neon = { class = "N", recipe = "?mull" }
+sve = { class = "M", recipe = "?unpklo x2; mul" }
+
+[[op]]
+op = "vec.mul_wide_hi"
+ty = ["int8", "int16", "int32"]
+neon = { class = "N", recipe = "?mull2" }
+sve = { class = "M", recipe = "?unpkhi x2; mul" }
+
+[[op]]
+op = "vec.add_pairs"
+ty = ["int8", "int16", "int32"]
+neon = { class = "N", recipe = "?addlp" }
+sve = { class = "N", recipe = "?addlp", note = "NEON" }
+
+[[op]]
+op = "vec.dot_pairs_wrap"
+ty = ["i16"]
+neon = { class = "M", recipe = "smull; smull2; addp" }
+sve = { class = "M", recipe = "smull; smull2; addp", note = "NEON" }
 
 [[op]]
 op = "vec.narrow_wrap"

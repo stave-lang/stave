@@ -25,14 +25,6 @@ import std.vec;
 
 const NONE: u32 = idx.NONE;
 
-fn tuple(tab: &mut types.Table, xs: &[u32]) -> u32 {
-    tab.begin();
-    for k in 0..xs.len() {
-        tab.push(xs[k]);
-    }
-    return tab.intern(types.TK_TUPLE, 0, 0);
-}
-
 fn adt(tab: &mut types.Table, d: u32, k: u32, x: u32, y: u32) -> u32 {
     tab.begin();
     tab.push_garg(k, x, y);
@@ -81,10 +73,10 @@ test fn list_keys_and_heights() {
     let u8_ = tab.int(false, types.W_8);
     let i8_ = tab.int(true, types.W_8);
     let unit = tab.unit();
-    let one = tuple(&mut tab, &[u8_]);
-    let two = tuple(&mut tab, &[u8_, u8_]);
-    let other = tuple(&mut tab, &[i8_]);
-    let nested = tuple(&mut tab, &[one]);
+    let one = tab.tuple(&[u8_]);
+    let two = tab.tuple(&[u8_, u8_]);
+    let other = tab.tuple(&[i8_]);
+    let nested = tab.tuple(&[one]);
     let a = adt(&mut tab, 3, types.GA_TYPE, u8_, 0);
     let r = tab.mk_ref(false, nested);
     // a ref (taller) ranks before a tuple and an adt (lower) by its tag
@@ -153,7 +145,7 @@ fn build(src: &str) -> (test_kit.Out, sigs.Sigs) {
 }
 
 test fn const_values_and_typing() {
-    let src = "const LEN: usize = 4;\nconst TWICE: usize = LEN * 2;\nconst HEX: u32 = 0xff + 1;\nconst NEG: i8 = -128i8;\nconst ARS: i32 = -7 >> 1;\nconst REM: i32 = -7 % 3;\nconst BITS: u16 = (0xf0 | 0x0f) & 0x3c ^ 1;\nconst WRAP: u8 = 300u32 as% u8;\nconst SAT: u8 = 300u32 as| u8;\nconst WADD: u8 = 250u8 +% 10;\nconst SSUB: i8 = -100i8 -| 100;\nconst MASKED: u32 = 1 <<% 33;\nconst BIG: u64 = 18446744073709551615;\nfn main() -> i32 { return 0; }\n";
+    let src = "const LEN: usize = 4;\nconst TWICE: usize = LEN * 2;\nconst HEX: u32 = 0xff + 1;\nconst NEG: i8 = -128i8;\nconst ARS: i32 = -7 >> 1;\nconst REM: i32 = -7 % 3;\nconst BITS: u16 = (0xf0 | 0x0f) & 0x3c ^ 1;\nconst WRAP: u8 = 300u32 as% u8;\nconst SAT: u8 = 300u32 as| u8;\nconst WADD: u8 = 250u8 +% 10;\nconst SSUB: i8 = -100i8 -| 100;\nconst MASKED: u32 = 1 <<% 33;\nconst MASKED_R_U: u8 = 0x80 >>% 9;\nconst MASKED_R_S: i8 = -128i8 >>% 9;\nconst MASKED_R_N: i32 = -7 >>% -31;\nconst BIG: u64 = 18446744073709551615;\nfn main() -> i32 { return 0; }\n";
     let (o, sg) = build(src);
     debug.assert(value_is(&o, &sg, "LEN", false, 4) && value_is(&o, &sg, "TWICE", false, 8), "a const of a const");
     debug.assert(value_is(&o, &sg, "HEX", false, 256), "a hex literal takes the const's type");
@@ -163,6 +155,9 @@ test fn const_values_and_typing() {
     debug.assert(value_is(&o, &sg, "WRAP", false, 44) && value_is(&o, &sg, "SAT", false, 255), "`as%` truncates, `as|` saturates");
     debug.assert(value_is(&o, &sg, "WADD", false, 4) && value_is(&o, &sg, "SSUB", true, 128), "wrapping and saturating operators");
     debug.assert(value_is(&o, &sg, "MASKED", false, 2), "`<<%` masks the amount");
+    debug.assert(value_is(&o, &sg, "MASKED_R_U", false, 0x40), "`>>%` masks unsigned amount");
+    debug.assert(value_is(&o, &sg, "MASKED_R_S", true, 64), "`>>%` masks signed amount arithmetically");
+    debug.assert(value_is(&o, &sg, "MASKED_R_N", true, 4), "`>>%` masks negative signed amount");
     debug.assert(value_is(&o, &sg, "BIG", false, 0xffff_ffff_ffff_ffff), "u64::MAX");
 }
 

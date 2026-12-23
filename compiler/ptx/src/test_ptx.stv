@@ -1852,3 +1852,50 @@ test fn kernel_addr_enum_field_lowers_with_local_load() {
     debug.assert(has(s, "\tld.local.u32 "), "load from enum slot uses local space");
     debug.assert(!has(s, "\tld.u32 "), "no generic load emitted");
 }
+
+test fn shr_wrap_scalar_and_vec() {
+    let t = ptx(&[
+        "type t0 int s 8",
+        "type t1 int u 8",
+        "type t2 int s 32",
+        "type t3 int u 64",
+        "type t4 vec t0 4",
+        "type t5 vec t1 4",
+        "type t6 vec t2 4",
+        "type t7 vec t3 2",
+        "type t8 ptr mut t0",
+        "type t9 ptr mut t1",
+        "type t10 ptr mut t2",
+        "type t11 ptr mut t3",
+        "type t12 ptr mut t4",
+        "type t13 ptr mut t5",
+        "type t14 ptr mut t6",
+        "type t15 ptr mut t7",
+        "fn @0 main.k(t8, t9, t10, t11, t12, t13, t14, t15, t0, t1, t2, t3, t4, t5, t6, t7) {",
+        "b0(%0: t8, %1: t9, %2: t10, %3: t11, %4: t12, %5: t13, %6: t14, %7: t15, %8: t0, %9: t1, %10: t2, %11: t3, %12: t4, %13: t5, %14: t6, %15: t7):",
+        "  %16 = shr.wrap t0 %8 9",
+        "  %17 = shr.wrap t1 %9 %9",
+        "  %18 = shr.wrap t2 %10 33",
+        "  %19 = shr.wrap t3 %11 %11",
+        "  %20 = vec.shr.wrap t4 %12 9",
+        "  %21 = vec.shr.wrap t5 %13 %9",
+        "  %22 = vec.shr.wrap t6 %14 %14",
+        "  %23 = vec.shr.wrap t7 %15 %15",
+        "  store () %0 %16",
+        "  store () %1 %17",
+        "  store () %2 %18",
+        "  store () %3 %19",
+        "  store () %4 %20",
+        "  store () %5 %21",
+        "  store () %6 %22",
+        "  store () %7 %23",
+        "  ret",
+        "}",
+    ]);
+    let s = t.as_slice();
+    debug.assert(lint.check(s, true).is_ok(), "shr.wrap and vec.shr.wrap pass PTX lint");
+    debug.assert(has(s, "\tshr.s16 ") && has(s, "\tshr.u16 "), "i8 and u8 shr.wrap emit signed/unsigned 16-bit shr");
+    debug.assert(has(s, "\tshr.s32 ") && has(s, "\tshr.u64 "), "i32 and u64 shr.wrap emit signed/unsigned shr");
+    debug.assert(has(s, ", 7;\n") && has(s, ", 31;\n") && has(s, ", 63;\n"), "shift amounts masked by bits - 1");
+    debug.assert(!has(s, "__stave_blk_fail") && !has(s, "trap"), "shr.wrap and vec.shr.wrap emit no trap checks");
+}

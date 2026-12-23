@@ -50,7 +50,7 @@ const B_END: u32 = 0xffff_fff0;
 
 // The names the table looks up, in the order of their k. The groups are what the guards below
 // test as ranges.
-const NAMES: &str = "len sqrt abs floor ceil round trunc scan_add copysign min_num max_num min_x86 max_x86 fma min max popcount clz scan_add_wrap andnot div_lanes mul_hi lookup abs_wrap reduce_add reduce_add_wrap reduce_min reduce_max reduce_and reduce_or reduce_add_ordered split widen_lo widen_hi narrow_wrap narrow_sat compress expand store store_masked scatter ctz mul_wide store_stream to_bits read write write_stream prefetch_read_l1 prefetch_read_l2 prefetch_read_l3 prefetch_read_nta prefetch_write_l1 prefetch_write_l2 prefetch_write_l3 prefetch_write_nta splat load load_masked gather join first_n all none select permute load_aligned store_aligned checked_add checked_sub checked_mul div_const bitcast to_vec rewiden align_to clamp is_nan is_finite rotl rotr bswap reverse_bits div_ceil lookup16 extract clmul clmul_hi";
+const NAMES: &str = "len sqrt abs floor ceil round trunc scan_add copysign min_num max_num min_x86 max_x86 fma min max popcount clz scan_add_wrap andnot div_lanes mul_hi lookup abs_wrap reduce_add reduce_add_wrap reduce_min reduce_max reduce_and reduce_or reduce_add_ordered split widen_lo widen_hi narrow_wrap narrow_sat compress expand store store_masked scatter ctz mul_wide store_stream to_bits read write write_stream prefetch_read_l1 prefetch_read_l2 prefetch_read_l3 prefetch_read_nta prefetch_write_l1 prefetch_write_l2 prefetch_write_l3 prefetch_write_nta splat load load_masked gather join first_n all none select permute load_aligned store_aligned checked_add checked_sub checked_mul div_const bitcast to_vec rewiden align_to clamp is_nan is_finite rotl rotr bswap reverse_bits div_ceil lookup16 extract clmul clmul_hi mul_wide_lo mul_wide_hi add_pairs dot_pairs_wrap";
 
 // `len` of an array, slice, or `str`: no parameters, `usize`.
 const K_LEN: u32 = 0;
@@ -142,6 +142,10 @@ const K_EXTRACT: u32 = 85;
 // Scalar unsigned int but `usize`, one parameter, the int: `clmul clmul_hi`.
 const K_CLMUL: u32 = 86;
 const K_CLMUL_HI: u32 = 87;
+const K_MUL_WIDE_LO: u32 = 88;
+const K_MUL_WIDE_HI: u32 = 89;
+const K_ADD_PAIRS: u32 = 90;
+const K_DOT_PAIRS_WRAP: u32 = 91;
 
 // Whether x is a built-in of this table.
 pub fn is_builtin(x: u32) -> bool {
@@ -427,6 +431,8 @@ fn vector_ok(tab: &types.Table, k: u32, c: u32) -> bool {
     if k == K_EXTRACT { return !float || tab.a_of(lane) == FLOAT_F32 || tab.a_of(lane) == FLOAT_F64; }
     if k == K_SPLIT { return half_ok(n); }
     if k == K_WIDEN_LO || k == K_WIDEN_HI { return half_ok(n) && widen_ok(tab, lane); }
+    if k == K_MUL_WIDE_LO || k == K_MUL_WIDE_HI || k == K_ADD_PAIRS { return !float && half_ok(n) && widen_ok(tab, lane); }
+    if k == K_DOT_PAIRS_WRAP { return !float && tab.is_signed(lane) && tab.b_of(lane) == types.W_16 && half_ok(n); }
     if k == K_NARROW_WRAP || k == K_NARROW_SAT { return n <= 32 && narrow_ok(tab, lane); }
     return k == K_COMPRESS || k == K_EXPAND || k == K_STORE || k == K_STORE_MASKED || k == K_SCATTER || k == K_STORE_STREAM || k == K_STORE_ALIGNED || k == K_PERMUTE || k == K_BITCAST;
 }
@@ -570,6 +576,8 @@ impl Builtins {
         if k == K_ROTL || k == K_ROTR { return 1; }
         if k == K_BSWAP || k == K_REVERSE_BITS || k == K_EXTRACT { return 0; }
         if k == K_LOOKUP16 || k == K_CLMUL || k == K_CLMUL_HI { return 1; }
+        if k == K_ADD_PAIRS { return 0; }
+        if k == K_MUL_WIDE_LO || k == K_MUL_WIDE_HI || k == K_DOT_PAIRS_WRAP { return 1; }
         return UNK;
     }
 
@@ -738,7 +746,7 @@ impl Builtins {
             tab.push(h);
             return tab.intern(types.TK_TUPLE, 0, 0);
         }
-        if k == K_WIDEN_LO || k == K_WIDEN_HI {
+        if k == K_WIDEN_LO || k == K_WIDEN_HI || (k >= K_MUL_WIDE_LO && k <= K_DOT_PAIRS_WRAP) {
             let w = wide_lane(tab, lane);
             return tab.key(types.TK_VECTOR, w, n / 2);
         }

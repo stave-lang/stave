@@ -8,22 +8,22 @@ fn apply(f: fn(usize) -> f32, i: usize) -> f32 {
 }
 
 fn on_dotprod(xs: &[f32]) -> f32 needs(dotprod) {
-    let v = f32x8.load(xs, 0); //~ ERROR E0702
+    let v = f32x32.load(xs, 0); //~ ERROR E0702
     return v.reduce_add();
 }
 
 fn inferred(xs: &[f32]) -> u32 needs(dotprod) {
-    let a = f32x4.load(xs, 0);
+    let a = f32x16.load(xs, 0);
     let m = (a < a).rewiden::<64>(); //~ ERROR E0702
     return 0;
 }
 
 fn in_closure() -> f32 needs(dotprod) {
-    return apply(fn(i: usize) -> f32 { return f32x8.splat(1.0).reduce_add(); }, 0); //~ ERROR E0702
+    return apply(fn(i: usize) -> f32 { return f32x32.splat(1.0).reduce_add(); }, 0); //~ ERROR E0702
 }
 
 fn narrow(xs: &[f32]) -> f32 needs(dotprod) {
-    let v = f32x4.load(xs, 0);
+    let v = f32x8.load(xs, 0);
     return v.reduce_add() + apply(fn(i: usize) -> f32 { return f32x4.splat(1.0).reduce_add(); }, 0);
 }
 

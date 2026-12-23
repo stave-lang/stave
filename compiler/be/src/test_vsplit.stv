@@ -1,0 +1,586 @@
+import layout;
+import vsplit;
+import ir.bytes;
+import ir.generated.ir_text_terminals as tk;
+import ir.load;
+import ir.model;
+import ir.print;
+import ir.read;
+import ir.types;
+import std.debug;
+import std.io;
+import std.mem;
+import std.vec;
+
+const BASE_V2: u64 = 1u64;
+const BASE_V3: u64 = 5u64;
+const BASE_A64: u64 = 1u64 << 17;
+
+fn load_ok(src: &[u8], tag: &str) -> read.Loaded {
+    let ld = load.load_no_audit(src);
+    if !ld.ok() {
+        let msg = ld.errs.render(mem.str_bytes(tag));
+        let _ = io.write_all(2, msg.as_slice());
+    }
+    debug.assert(ld.ok(), tag);
+    return ld;
+}
+
+fn check_split(lines: &[&str], baseline: u64, is_x86: bool) -> (read.Loaded, read.Loaded) {
+    let src = bytes.join_lines(lines);
+    let orig = load_ok(src.as_slice(), "orig");
+    let opt = vsplit.legalize(&orig.m, baseline, is_x86);
+    debug.assert(opt.is_some(), "expected split");
+    let lm = opt.unwrap();
+    let printed = print.print(&lm);
+    let out = load_ok(printed.as_slice(), "split");
+    return (orig, out);
+}
+
+fn has_wide(ld: &read.Loaded, vmax: u32) -> bool {
+    for t in 0..ld.m.types.len() {
+        let ty = t as% u32;
+        let tag = ld.m.types.tag_of(ty);
+        if tag == types.TK_VECTOR {
+            let lane = ld.m.types.a_of(ty);
+            let n = ld.m.types.b_of(ty);
+            let ltag = ld.m.types.tag_of(lane);
+            let lb = if ltag == types.TK_INT then ld.m.types.int_bits(lane) else if ld.m.types.a_of(lane) == 2 then 64u32 else if ld.m.types.a_of(lane) == 1 then 32u32 else 16u32;
+            if (lb / 8) * n > vmax { return true; }
+        }
+        if tag == types.TK_MASK {
+            let w = ld.m.types.a_of(ty);
+            let n = ld.m.types.b_of(ty);
+            if (w / 8) * n > vmax { return true; }
+        }
+    }
+    return false;
+}
+
+test fn fast_path_returns_none() {
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" debug checked",
+        "type t0 int u 8",
+        "type t1 vec t0 16",
+        "fn @0 app.id(t1) -> t1 {",
+        "b0(%0: t1):",
+        "  ret %0",
+        "}",
+    ];
+    let orig = load_ok(bytes.join_lines(&lines).as_slice(), "narrow_orig");
+    debug.assert(vsplit.legalize(&orig.m, BASE_V2, true).is_none(), "v2 16B stays unsplit");
+    debug.assert(vsplit.legalize(&orig.m, BASE_A64, false).is_none(), "a64 16B stays unsplit");
+    let lines32 = [
+        "stave.ir 4 \"x86_64-linux-v3\" debug checked",
+        "type t0 int u 8",
+        "type t1 vec t0 32",
+        "fn @0 app.id(t1) -> t1 {",
+        "b0(%0: t1):",
+        "  ret %0",
+        "}",
+    ];
+    let orig32 = load_ok(bytes.join_lines(&lines32).as_slice(), "v3_32_orig");
+    debug.assert(vsplit.legalize(&orig32.m, BASE_V3, true).is_none(), "v3 32B stays unsplit");
+}
+
+test fn vmax_rules() {
+    debug.assert(vsplit.vmax_of(BASE_V2, true) == 16, "v2");
+    debug.assert(vsplit.vmax_of(3u64, true) == 16, "avx without avx2 stays 16");
+    debug.assert(vsplit.vmax_of(BASE_V3, true) == 32, "v3");
+    debug.assert(vsplit.vmax_of(0x7c5u64, true) == 64, "v4");
+    debug.assert(vsplit.vmax_of(BASE_A64, false) == 16, "neon");
+    debug.assert(vsplit.vmax_of(BASE_A64 | (1u64 << 21), false) == 16, "sve stays 16");
+}
+
+test fn split_vectors_and_masks_across_targets() {
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" debug checked",
+        "type t0 int u 8",
+        "type t1 float 32",
+        "type t2 int s 64",
+        "type t3 vec t0 32",
+        "type t4 vec t1 8",
+        "type t5 vec t1 16",
+        "type t6 vec t0 64",
+        "type t7 vec t2 8",
+        "type t8 mask 8 32",
+        "type t9 mask 32 16",
+        "fn @0 app.f(t3, t4, t5, t6, t7, t8, t9) -> t5 {",
+        "b0(%0: t3, %1: t4, %2: t5, %3: t6, %4: t7, %5: t8, %6: t9):",
+        "  %7 = vec.add.wrap t3 %0 %0",
+        "  %8 = vec.add t4 %1 %1",
+        "  %9 = vec.add t5 %2 %2",
+        "  %10 = vec.add.wrap t6 %3 %3",
+        "  %11 = vec.add.wrap t7 %4 %4",
+        "  %12 = mask.and t8 %5 %5",
+        "  %13 = mask.or t9 %6 %6",
+        "  ret %9",
+        "}",
+    ];
+    let (_, v2) = check_split(&lines, BASE_V2, true);
+    debug.assert(!has_wide(&v2, 16), "v2 has no >16B vector or mask");
+    let (_, a64) = check_split(&lines, BASE_A64, false);
+    debug.assert(!has_wide(&a64, 16), "a64 has no >16B vector or mask");
+
+    let lines_v3 = [
+        "stave.ir 4 \"x86_64-linux-v3\" debug checked",
+        "type t0 int u 8",
+        "type t1 float 32",
+        "type t2 int s 64",
+        "type t3 vec t1 16",
+        "type t4 vec t0 64",
+        "type t5 vec t2 8",
+        "type t6 mask 32 16",
+        "fn @0 app.f(t3, t4, t5, t6) -> t3 {",
+        "b0(%0: t3, %1: t4, %2: t5, %3: t6):",
+        "  %4 = vec.add t3 %0 %0",
+        "  %5 = vec.add.wrap t4 %1 %1",
+        "  %6 = vec.add.wrap t5 %2 %2",
+        "  %7 = mask.xor t6 %3 %3",
+        "  ret %4",
+        "}",
+    ];
+    let (_, v3) = check_split(&lines_v3, BASE_V3, true);
+    debug.assert(!has_wide(&v3, 32), "v3 has no >32B vector or mask");
+}
+
+test fn split_cross_lane_and_shape_ops() {
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" debug checked",
+        "decl d0 enum std.core.Option",
+        "type t0 int u 8",
+        "type t1 int u 32",
+        "type t2 int u 16",
+        "type t3 float 32",
+        "type t4 int s 32",
+        "type t5 vec t0 32",
+        "type t6 vec t0 64",
+        "type t7 vec t1 8",
+        "type t8 vec t3 8",
+        "type t9 vec t2 16",
+        "type t10 mask 8 32",
+        "type t11 mask 32 8",
+        "type t12 vec t0 16",
+        "type t13 tuple t12 t12",
+        "type t14 vec t4 8",
+        "type t15 mask 16 16",
+        "type t16 vec t1 16",
+        "type t17 adt d0 t14",
+        "type t18 adt d0 t8",
+        "type t19 slice t0",
+        "type t20 int u size",
+        "type t21 slice t3",
+        "type t22 slice t0 align 32",
+        "type t23 ref t19",
+        "type t24 ref mut t19",
+        "type t25 ref mut t21",
+        "type t26 ref t22",
+        "type t27 ref mut t22",
+        "type t28 mask 16 32",
+        "shape t17 enum | t14 |",
+        "shape t18 enum | t8 |",
+        "fn @0 app.ops(t5, t6, t7, t8, t10, t11, t23, t26, t24, t25, t27, t20) -> t3 {",
+        "b0(%0: t5, %1: t6, %2: t7, %3: t8, %4: t10, %5: t11, %6: t23, %7: t26, %8: t24, %9: t25, %10: t27, %11: t20):",
+        "  %12 = vec.permute t8 %3 7 0 5 2 6 1 4 3",
+        "  %13 = vec.lookup t5 %0 %0",
+        "  %14 = vec.lookup t6 %1 %1",
+        "  %15 = vec.lookup16 t5 %0 %0",
+        "  %16 = vec.reduce_add t3 %3",
+        "  %17 = vec.reduce_add_ordered t3 %3 %16",
+        "  %18 = vec.reduce_add_wrap t0 %0",
+        "  %19 = vec.reduce_min t3 %3",
+        "  %20 = vec.reduce_max t3 %3",
+        "  %21 = vec.reduce_and t0 %0",
+        "  %22 = vec.reduce_or t0 %0",
+        "  %23 = vec.scan_add t8 %3",
+        "  %24 = vec.scan_add_wrap t5 %0",
+        "  %25 = mask.to_bits t1 %4",
+        "  %26 = mask.first_n t10 %11",
+        "  %27 = mask.rewiden t28 %4",
+        "  %28 = vec.extract t3 %3 5",
+        "  %29 = vec.split t13 %0",
+        "  %30 = get t12 %29 0",
+        "  %31 = get t12 %29 1",
+        "  %32 = vec.join t5 %30 %31",
+        "  %33 = vec.widen_lo t9 %0",
+        "  %34 = vec.widen_hi t9 %0",
+        "  %35 = vec.narrow_wrap t5 %33 %34",
+        "  %36 = vec.narrow_sat t5 %33 %34",
+        "  %37 = vec.compress t8 %3 %5",
+        "  %38 = vec.expand t8 %3 %5",
+        "  %39 = vec.cast.wrap t14 %2",
+        "  %40 = vec.cast.try t17 %3",
+        "  %41 = vec.load t5 %6 %11",
+        "  vec.store () %8 %11 %41",
+        "  %42 = vec.load_aligned t5 %7 %11",
+        "  vec.store_aligned () %10 %11 %42",
+        "  %43 = vec.load_masked t5 %6 %11 %4",
+        "  vec.store_masked () %8 %11 %43 %4",
+        "  %44 = vec.gather t8 %9 %2",
+        "  vec.scatter () %9 %2 %44",
+        "  ret %16",
+        "}",
+    ];
+    let (_, v2) = check_split(&lines, BASE_V2, true);
+    debug.assert(!has_wide(&v2, 16), "all cross-lane ops lowered to <=16B");
+}
+
+test fn split_permute_diff_part_lanes() {
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" debug checked",
+        "type t0 int u 8",
+        "type t1 vec t0 32",
+        "type t2 int u 32",
+        "type t3 vec t2 8",
+        "fn @0 app.p(t1) -> t1 {",
+        "b0(%0: t1):",
+        "  %1 = vec.permute t1 %0 31 30 29 28 27 26 25 24 23 22 21 20 19 18 17 16 15 14 13 12 11 10 9 8 7 6 5 4 3 2 1 0",
+        "  ret %1",
+        "}",
+    ];
+    let (_, v2) = check_split(&lines, BASE_V2, true);
+    debug.assert(!has_wide(&v2, 16), "permute lowered cleanly");
+}
+
+test fn split_checked_add_and_aggregates_preserve_layout() {
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" debug checked",
+        "decl d0 struct app.S",
+        "decl d1 enum app.E",
+        "decl d2 enum std.core.Option",
+        "type t0 int u 8",
+        "type t1 vec t0 32",
+        "type t2 adt d0",
+        "type t3 adt d1",
+        "type t4 adt d2 t1",
+        "type t5 tuple t0 t1",
+        "type t6 array t1 2",
+        "type t7 ref mut t2",
+        "type t8 int u 32",
+        "type t9 vec t8 8",
+        "type t10 adt d2 t9",
+        "shape t2 struct t0 t1",
+        "shape t3 enum | | t0 t1",
+        "shape t4 enum | t1 |",
+        "shape t10 enum | t9 |",
+        "fn @0 app.agg(t2, t3, t4, t5, t6, t9) -> t2 {",
+        "b0(%0: t2, %1: t3, %2: t4, %3: t5, %4: t6, %5: t9):",
+        "  %6 = vec.checked_add t10 %5 %5",
+        "  %7 = get t1 %0 1",
+        "  %8 = set t2 %0 1 %7",
+        "  ret %8",
+        "}",
+    ];
+    let (orig, v2) = check_split(&lines, BASE_V2, true);
+    debug.assert(!has_wide(&v2, 16), "aggregate types split");
+    let ol = layout.Layouts.compute(&orig.m);
+    let nl = layout.Layouts.compute(&v2.m);
+    let op = orig.m.fn_params.row(0);
+    let np = v2.m.fn_params.row(0);
+    debug.assert(ol.size_of(op[0]).unwrap() == 64 && nl.size_of(np[0]).unwrap() == 64, "struct S keeps size 64");
+    let oo = ol.field_offs(op[0]).unwrap();
+    let no = nl.field_offs(np[0]).unwrap();
+    debug.assert(oo[0] == 0 && oo[1] == 32, "orig offsets");
+    debug.assert(no[0] == 0 && no[no.len() - 1] == 32, "split struct keeps field offset 32");
+    debug.assert(ol.size_of(op[1]).unwrap() == nl.size_of(np[1]).unwrap(), "enum E keeps size");
+    debug.assert(ol.size_of(op[2]).unwrap() == nl.size_of(np[2]).unwrap(), "Option keeps size");
+    debug.assert(ol.size_of(op[3]).unwrap() == nl.size_of(np[3]).unwrap(), "tuple keeps size");
+    debug.assert(ol.size_of(op[4]).unwrap() == nl.size_of(np[4]).unwrap(), "array keeps size");
+}
+
+test fn split_mixed_needs_avx2_and_baseline_on_v2() {
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" debug checked",
+        "type t0 float 32",
+        "type t1 vec t0 8",
+        "type t2 vec t0 16",
+        "fn @0 app.callee_v2(t1, t2) -> t1 {",
+        "b0(%0: t1, %1: t2):",
+        "  %2 = vec.add t1 %0 %0",
+        "  ret %2",
+        "}",
+        "fn @1 app.caller_v3(t1, t2) -> t1 needs(avx2) {",
+        "b0(%0: t1, %1: t2):",
+        "  %2 = vec.add t1 %0 %0",
+        "  %3 = vec.add t2 %1 %1",
+        "  %4 = call t1 @0 %2 %3",
+        "  ret %4",
+        "}",
+    ];
+    let (_, v2) = check_split(&lines, BASE_V2, true);
+    debug.assert(!has_wide(&v2, 32), "v2 module with needs(avx2) has no >32B vector");
+}
+
+fn fn_has_array_vec_op(ld: &read.Loaded, f: usize, op: u16) -> bool {
+    let blo = ld.m.fn_blk_lo.as_slice()[f] as usize;
+    let bn = ld.m.fn_blk_n.as_slice()[f] as usize;
+    for b in blo..blo + bn {
+        let ilo = ld.m.blk_ins_lo.as_slice()[b] as usize;
+        let inn = ld.m.blk_ins_n.as_slice()[b] as usize;
+        for i in ilo..ilo + inn {
+            if ld.m.ins_op.as_slice()[i] == op && ld.m.types.tag_of(ld.m.ins_ty.as_slice()[i]) == types.TK_ARRAY {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn has_half_extract(ld: &read.Loaded) -> bool {
+    for i in 0..ld.m.ins_op.len() {
+        if ld.m.ins_op.as_slice()[i] != tk.IR_T_VEC_DOT_EXTRACT { continue; }
+        let ty = ld.m.ins_ty.as_slice()[i];
+        if (ty as usize) >= ld.m.types.len() { continue; }
+        if ld.m.types.tag_of(ty) == types.TK_FLOAT {
+            let f = ld.m.types.a_of(ty);
+            if f != 1 && f != 2 { return true; }
+        }
+    }
+    return false;
+}
+
+test fn split_mixed_needs_avx2_and_v4_native_ops() {
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" debug checked",
+        "type t0 int u 8",
+        "type t1 int u 16",
+        "type t2 int s 32",
+        "type t3 int u 32",
+        "type t4 float 32",
+        "type t5 vec t0 32",
+        "type t6 vec t1 16",
+        "type t7 vec t2 8",
+        "type t8 vec t3 8",
+        "type t9 vec t4 8",
+        "type t10 mask 8 32",
+        "type t11 mask 32 8",
+        "type t12 mask 16 16",
+        "type t13 vec t0 16",
+        "type t14 vec t4 4",
+        "type t15 slice t4",
+        "type t16 ref t15",
+        "type t17 int u size",
+        "type t18 bool",
+        "type t19 tuple t13 t13",
+        "type t20 vec t4 16",
+        "type t21 mask 8 16",
+        "fn @0 app.v3_ops(t5, t8, t9, t13, t16, t17, t18, t4) -> t9 needs(avx2) {",
+        "b0(%0: t5, %1: t8, %2: t9, %3: t13, %4: t16, %5: t17, %6: t18, %7: t4):",
+        "  %8 = vec.load t9 %4 %5",
+        "  %9 = vec.gather t9 %4 %1",
+        "  %10 = vec.splat t9 %7",
+        "  %11 = mask.all t11",
+        "  %12 = mask.none t11",
+        "  %13 = mask.first_n t11 %5",
+        "  %14 = vec.join t5 %3 %3",
+        "  %15 = vec.widen_lo t6 %0",
+        "  %16 = vec.narrow_wrap t5 %15 %15",
+        "  %17 = vec.bitcast t9 %1",
+        "  %18 = mask.to_vec t7 %11",
+        "  %19 = mask.all t21",
+        "  %20 = mask.rewiden t12 %19",
+        "  %21 = vec.scan_add t9 %2",
+        "  %22 = vec.scan_add_wrap t5 %14",
+        "  %23 = vec.permute t9 %2 7 0 5 2 6 1 4 3",
+        "  %24 = vec.lookup t5 %16 %22",
+        "  %25 = vec.lookup16 t5 %24 %24",
+        "  %26 = vec.compress t9 %2 %13",
+        "  %27 = vec.expand t9 %26 %13",
+        "  %28 = vec.cast.wrap t7 %1",
+        "  %29 = vec.eq t11 %2 %8",
+        "  %30 = vec.add t9 %9 %10",
+        "  %31 = vec.fma t9 %30 %17 %21",
+        "  %32 = mask.select t9 %29 %31 %27",
+        "  %33 = select t9 %6 %32 %23",
+        "  %34 = mask.or t11 %12 %29",
+        "  %35 = mask.select t9 %34 %33 %2",
+        "  ret %35",
+        "}",
+        "fn @1 app.v4_ops(t9, t20) -> t20 needs(avx512bw, avx512vl, avx512dq, avx512cd) {",
+        "b0(%0: t9, %1: t20):",
+        "  %2 = vec.add t9 %0 %0",
+        "  %3 = vec.add t20 %1 %1",
+        "  ret %3",
+        "}",
+    ];
+    let (_, v2) = check_split(&lines, BASE_V2, true);
+    debug.assert(!has_wide(&v2, 64), "v2 module with needs(avx2/v4) has no >64B vector");
+    debug.assert(!fn_has_array_vec_op(&v2, 0, tk.IR_T_VEC_DOT_ADD), "needs(avx2) vec.add stays vector");
+    debug.assert(!fn_has_array_vec_op(&v2, 0, tk.IR_T_VEC_DOT_LOAD), "needs(avx2) vec.load stays vector");
+    debug.assert(!fn_has_array_vec_op(&v2, 0, tk.IR_T_VEC_DOT_SPLAT), "needs(avx2) vec.splat stays vector");
+    debug.assert(!fn_has_array_vec_op(&v2, 0, tk.IR_T_VEC_DOT_JOIN), "needs(avx2) vec.join stays vector");
+    debug.assert(!fn_has_array_vec_op(&v2, 0, tk.IR_T_VEC_DOT_EQ), "needs(avx2) vec.eq stays mask");
+    debug.assert(!fn_has_array_vec_op(&v2, 0, tk.IR_T_MASK_DOT_SELECT), "needs(avx2) mask.select stays vector");
+    debug.assert(!fn_has_array_vec_op(&v2, 0, tk.IR_T_KW_SELECT), "needs(avx2) select stays vector");
+    debug.assert(!fn_has_array_vec_op(&v2, 1, tk.IR_T_VEC_DOT_ADD), "needs(v4) vec.add stays vector");
+}
+
+test fn split_half_compress_and_scatter() {
+    let lines = [
+        "stave.ir 4 \"aarch64-linux\" debug checked",
+        "type t0 float 16",
+        "type t1 float b16",
+        "type t2 int u 16",
+        "type t3 vec t0 16",
+        "type t4 vec t1 16",
+        "type t5 vec t2 16",
+        "type t6 mask 16 16",
+        "type t7 slice t0",
+        "type t8 slice t1",
+        "type t9 ref mut t7",
+        "type t10 ref mut t8",
+        "fn @0 app.half_ops(t3, t4, t6, t9, t10, t5) -> t3 {",
+        "b0(%0: t3, %1: t4, %2: t6, %3: t9, %4: t10, %5: t5):",
+        "  %6 = vec.compress t3 %0 %2",
+        "  %7 = vec.expand t3 %6 %2",
+        "  vec.scatter () %3 %5 %7",
+        "  %8 = vec.compress t4 %1 %2",
+        "  %9 = vec.expand t4 %8 %2",
+        "  vec.scatter () %4 %5 %9",
+        "  ret %7",
+        "}",
+    ];
+    let (_, a64) = check_split(&lines, BASE_A64, false);
+    debug.assert(!has_wide(&a64, 16), "a64 half compress/scatter split to <=16B");
+    debug.assert(!has_half_extract(&a64), "a64 half compress/scatter emits no half-precision vec.extract");
+    let (_, v2) = check_split(&lines, BASE_V2, true);
+    debug.assert(!has_wide(&v2, 16), "v2 half compress/scatter split to <=16B");
+    debug.assert(!has_half_extract(&v2), "v2 half compress/scatter emits no half-precision vec.extract");
+}
+
+test fn split_shr_wrap_and_widening_pair_ops() {
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" debug checked",
+        "type t0 int u 8",
+        "type t1 int u 16",
+        "type t2 int s 16",
+        "type t3 int s 32",
+        "type t4 int s 64",
+        "type t5 vec t0 32",
+        "type t6 vec t1 16",
+        "type t7 vec t2 16",
+        "type t8 vec t3 8",
+        "type t9 vec t3 16",
+        "type t10 vec t4 8",
+        "fn @0 app.pairs(t5, t5, t7, t7, t9, t9) -> t10 {",
+        "b0(%0: t5, %1: t5, %2: t7, %3: t7, %4: t9, %5: t9):",
+        "  %6 = vec.shr.wrap t5 %0 %1",
+        "  %7 = vec.mul_wide_lo t6 %6 %1",
+        "  %8 = vec.mul_wide_hi t6 %0 %1",
+        "  %9 = vec.add_pairs t6 %6",
+        "  %10 = vec.dot_pairs_wrap t8 %2 %3",
+        "  %11 = vec.shr.wrap t9 %4 3",
+        "  %12 = vec.mul_wide_lo t10 %11 %5",
+        "  %13 = vec.mul_wide_hi t10 %4 %5",
+        "  %14 = vec.add_pairs t10 %11",
+        "  %15 = vec.add.wrap t10 %12 %13",
+        "  %16 = vec.add.wrap t10 %15 %14",
+        "  ret %16",
+        "}",
+    ];
+    let (_, v2) = check_split(&lines, BASE_V2, true);
+    debug.assert(!has_wide(&v2, 16), "v2 shr.wrap and widening pair ops split to <=16B");
+    debug.assert(!fn_has_array_vec_op(&v2, 0, tk.IR_T_VEC_DOT_SHR_DOT_WRAP), "vec.shr.wrap stays vector");
+    debug.assert(!fn_has_array_vec_op(&v2, 0, tk.IR_T_VEC_DOT_MUL_WIDE_LO), "vec.mul_wide_lo stays vector");
+    debug.assert(!fn_has_array_vec_op(&v2, 0, tk.IR_T_VEC_DOT_MUL_WIDE_HI), "vec.mul_wide_hi stays vector");
+    debug.assert(!fn_has_array_vec_op(&v2, 0, tk.IR_T_VEC_DOT_ADD_PAIRS), "vec.add_pairs stays vector");
+    debug.assert(!fn_has_array_vec_op(&v2, 0, tk.IR_T_VEC_DOT_DOT_PAIRS_WRAP), "vec.dot_pairs_wrap stays vector");
+}
+
+test fn split_addr_elem_on_wide_vec_ptr_uses_byte_stride() {
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" release checked",
+        "type t0 float 32",
+        "type t1 vec t0 8",
+        "type t2 slice t1",
+        "type t3 ref t2",
+        "type t4 ptr const t1",
+        "type t5 ref t1",
+        "type t6 int u size",
+        "fn @0 app.nth(t3, t6) -> t1 {",
+        "b0(%0: t3, %1: t6):",
+        "  %2 = slice.ptr t4 %0",
+        "  %3 = addr.elem t5 %2 %1",
+        "  %4 = load t1 %3",
+        "  %5 = addr.elem t5 %2 1",
+        "  %6 = load t1 %5",
+        "  %7 = vec.add t1 %4 %6",
+        "  ret %7",
+        "}",
+    ];
+    let (_, v2) = check_split(&lines, BASE_V2, true);
+    debug.assert(!has_wide(&v2, 16), "v2 wide slice.ptr addr.elem split to <=16B");
+    let mut saw_mul32 = false;
+    let mut saw_const32 = false;
+    let mut saw_u8_elem = false;
+    let b0 = v2.m.fn_blk_lo.as_slice()[0] as usize;
+    let lo = v2.m.blk_ins_lo.as_slice()[b0] as usize;
+    let hi = lo + v2.m.blk_ins_n.as_slice()[b0] as usize;
+    for i in lo..hi {
+        let op = v2.m.ins_op.as_slice()[i];
+        let ol = v2.m.ins_opnd_lo.as_slice()[i] as usize;
+        if op == tk.IR_T_MUL_DOT_WRAP {
+            let cid = v2.m.opnd_id.as_slice()[ol + 1] as usize;
+            let row = v2.m.fn_const_lo.as_slice()[0] as usize + cid;
+            let w = v2.m.const_bits.as_slice()[row] as usize;
+            if v2.m.wide.lo.as_slice()[w] == 32u64 { saw_mul32 = true; }
+        }
+        if op == tk.IR_T_ADDR_DOT_ELEM {
+            let rt = v2.m.ins_ty.as_slice()[i];
+            let inner = v2.m.types.b_of(rt);
+            debug.assert(v2.m.types.tag_of(inner) == types.TK_INT && v2.m.types.b_of(inner) == types.W_8, "addr.elem lowered to ptr u8");
+            saw_u8_elem = true;
+            if v2.m.opnd_kind.as_slice()[ol + 1] == model.O_CONST {
+                let cid = v2.m.opnd_id.as_slice()[ol + 1] as usize;
+                let row = v2.m.fn_const_lo.as_slice()[0] as usize + cid;
+                let w = v2.m.const_bits.as_slice()[row] as usize;
+                if v2.m.wide.lo.as_slice()[w] == 32u64 { saw_const32 = true; }
+            }
+        }
+    }
+    debug.assert(saw_u8_elem && saw_mul32 && saw_const32, "dynamic and constant addr.elem use 32-byte stride");
+}
+
+test fn split_overaligned_slot_pads_and_keeps_b0_slot_prefix() {
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" release checked",
+        "type t0 float 32",
+        "type t1 vec t0 16",
+        "type t2 array t1 2",
+        "type t3 ref mut t2",
+        "type t4 vec t0 8",
+        "fn @0 app.pad_slot(t4) -> t4 {",
+        "b0(%0: t4):",
+        "  %1 = slot t3",
+        "  %2 = vec.scan_add t4 %0",
+        "  ret %2",
+        "}",
+    ];
+    let (_, v2) = check_split(&lines, BASE_V2, true);
+    debug.assert(!has_wide(&v2, 16), "v2 overaligned slot split to <=16B");
+    let b0 = v2.m.fn_blk_lo.as_slice()[0] as usize;
+    let lo = v2.m.blk_ins_lo.as_slice()[b0] as usize;
+    let hi = lo + v2.m.blk_ins_n.as_slice()[b0] as usize;
+    let mut seen_non_slot = false;
+    let mut slot_count: u32 = 0;
+    let mut saw_and63 = false;
+    for i in lo..hi {
+        let op = v2.m.ins_op.as_slice()[i];
+        if op == tk.IR_T_KW_SLOT {
+            debug.assert(!seen_non_slot, "all slots stay in b0 prefix");
+            slot_count = slot_count + 1;
+        } else {
+            seen_non_slot = true;
+            if op == tk.IR_T_KW_AND {
+                let ol = v2.m.ins_opnd_lo.as_slice()[i] as usize;
+                if v2.m.opnd_kind.as_slice()[ol + 1] == model.O_CONST {
+                    let cid = v2.m.opnd_id.as_slice()[ol + 1] as usize;
+                    let row = v2.m.fn_const_lo.as_slice()[0] as usize + cid;
+                    let w = v2.m.const_bits.as_slice()[row] as usize;
+                    if v2.m.wide.lo.as_slice()[w] == 63u64 { saw_and63 = true; }
+                }
+            }
+        }
+    }
+    debug.assert(slot_count >= 2 && saw_and63, "overaligned slot pads and masks with 63");
+}

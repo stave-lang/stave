@@ -17,7 +17,7 @@ struct W<T> {
 impl<T: Copy> Copy for W<T> {}
 
 fn match_column() -> f32 needs(dotprod) {
-    let s = soa.Soa::<W<Option<f32x8>>>.new();
+    let s = soa.Soa::<W<Option<f32x32>>>.new();
     if s.len() > 0 {
         match &s.x[0] { //~ ERROR E0702
             Option.Some(_) => {
@@ -37,12 +37,27 @@ fn rd<T>(xs: &[f32]) -> f32 {
 }
 
 fn read_chain(xs: &[f32]) -> f32 needs(dotprod) {
-    return rd::<f32x8>(xs); //~ ERROR E0702
+    return rd::<f32x32>(xs); //~ ERROR E0702
 }
 
 fn glue_vec() -> usize {
-    let v = vec.Vec::<Option<(f32x8, vec.Vec<u32>)>>.new(); //~ ERROR E0702
+    let v = vec.Vec::<Option<(f32x32, vec.Vec<u32>)>>.new(); //~ ERROR E0702
     return v.len();
+}
+
+fn split_column() -> f32 needs(dotprod) {
+    let s = soa.Soa::<W<Option<f32x8>>>.new();
+    if s.len() > 0 {
+        match &s.x[0] {
+            Option.Some(_) => {
+                return 1.0;
+            }
+            Option.None => {
+                return 2.0;
+            }
+        }
+    }
+    return 3.0;
 }
 
 fn paren_field(xs: &[f32]) -> f32 needs(dotprod) {

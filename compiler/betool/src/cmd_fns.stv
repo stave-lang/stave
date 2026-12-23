@@ -10,6 +10,7 @@ import a64.cg as a64_cg;
 import a64.func as a64_func;
 import a64.profile as a64_profile;
 import a64.roles as a64_roles;
+import be.vsplit;
 import ir.bytes;
 import ir.canon;
 import ir.features;
@@ -170,19 +171,24 @@ pub fn fns_src(file: &[u8], src: &[u8], out: &mut vec.Vec<u8>, err: &mut vec.Vec
     }
     let release = ld.m.mode == model.MODE_RELEASE;
     let base = features.baseline(ld.m.target);
+    let split_opt = vsplit.legalize(&ld.m, base, !is_a64);
+    let m = match &split_opt {
+        Option.Some(x) => x,
+        Option.None => &ld.m,
+    };
     bytes.push_str(out, "fns 1\n");
     if is_a64 {
-        let cx = a64_cg.Ctx.new(&ld.m, release, base);
-        for f in 0..ld.m.fns() {
-            if !ld.m.has_body(f) { continue; }
-            push_fn_a64(&ld.m, &cx, f as% u32, out);
+        let cx = a64_cg.Ctx.new(m, release, base);
+        for f in 0..m.fns() {
+            if !m.has_body(f) { continue; }
+            push_fn_a64(m, &cx, f as% u32, out);
             flush_chunk(out, stream_fd);
         }
     } else {
-        let cx = x64_roles.ctx(&ld.m, release, base);
-        for f in 0..ld.m.fns() {
-            if !ld.m.has_body(f) { continue; }
-            push_fn_x64(&ld.m, &cx, f as% u32, out);
+        let cx = x64_roles.ctx(m, release, base);
+        for f in 0..m.fns() {
+            if !m.has_body(f) { continue; }
+            push_fn_x64(m, &cx, f as% u32, out);
             flush_chunk(out, stream_fd);
         }
     }

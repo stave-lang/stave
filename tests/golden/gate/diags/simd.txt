@@ -219,15 +219,47 @@ neg_gate_strict.stv:21:23: error[E0701]: `vec.mul.wrap` on `i64x2` is class M on
   neg_gate_strict.stv:20:9: `strict` block here
   fix: move `vec.mul.wrap` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op vec.mul.wrap`)
 === conformance/simd/neg_gate_strict_lookup16.stv
-neg_gate_strict_lookup16.stv:6:9: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
-  neg_gate_strict_lookup16.stv:6:9: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-neg_gate_strict_lookup16.stv:6:19: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
-  neg_gate_strict_lookup16.stv:6:19: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-neg_gate_strict_lookup16.stv:6:29: error[E0702]: `u64x4` is 256 bits wide, the target's vector registers have 128
-  neg_gate_strict_lookup16.stv:6:29: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+neg_gate_strict_lookup16.stv:9:19: error[E0701]: `vec.lookup16` on `u8x32` is class M on this target, not allowed in `strict`
+  neg_gate_strict_lookup16.stv:9:19: class M operation
+  neg_gate_strict_lookup16.stv:8:5: `strict` block here
+  fix: move `vec.lookup16` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op vec.lookup16`)
+neg_gate_strict_lookup16.stv:10:15: error[E0701]: `vec.extract` on `u64x4` is class M on this target, not allowed in `strict`
+  neg_gate_strict_lookup16.stv:10:15: class M operation
+  neg_gate_strict_lookup16.stv:8:5: `strict` block here
+  fix: move `vec.extract` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op vec.extract`)
+neg_gate_strict_lookup16.stv:11:19: error[E0701]: `vec.extract` on `u8x32` is class M on this target, not allowed in `strict`
+  neg_gate_strict_lookup16.stv:11:19: class M operation
+  neg_gate_strict_lookup16.stv:8:5: `strict` block here
+  fix: move `vec.extract` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op vec.extract`)
+neg_gate_strict_lookup16.stv:12:19: error[E0701]: `vec.lookup` on `u8x32` is class M on this target, not allowed in `strict`
+  neg_gate_strict_lookup16.stv:12:19: class M operation
+  neg_gate_strict_lookup16.stv:8:5: `strict` block here
+  fix: move `vec.lookup` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op vec.lookup`)
+=== conformance/simd/neg_gate_strict_portable_pairs.stv
+neg_gate_strict_portable_pairs.stv:5:19: error[E0701]: `vec.add_pairs` on `u8x32` is class M on this target, not allowed in `strict`
+  neg_gate_strict_portable_pairs.stv:5:19: class M operation
+  neg_gate_strict_portable_pairs.stv:4:5: `strict` block here
+  fix: move `vec.add_pairs` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op vec.add_pairs`)
+neg_gate_strict_portable_pairs.stv:6:19: error[E0701]: `vec.add_pairs` on `i16x16` is class M on this target, not allowed in `strict`
+  neg_gate_strict_portable_pairs.stv:6:19: class M operation
+  neg_gate_strict_portable_pairs.stv:4:5: `strict` block here
+  fix: move `vec.add_pairs` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op vec.add_pairs`)
+neg_gate_strict_portable_pairs.stv:7:19: error[E0701]: `vec.dot_pairs_wrap` on `i16x16` is class M on this target, not allowed in `strict`
+  neg_gate_strict_portable_pairs.stv:7:19: class M operation
+  neg_gate_strict_portable_pairs.stv:4:5: `strict` block here
+  fix: move `vec.dot_pairs_wrap` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op vec.dot_pairs_wrap`)
+neg_gate_strict_portable_pairs.stv:8:19: error[E0701]: `vec.mul_wide_lo` on `u8x32` is class M on this target, not allowed in `strict`
+  neg_gate_strict_portable_pairs.stv:8:19: class M operation
+  neg_gate_strict_portable_pairs.stv:4:5: `strict` block here
+  fix: move `vec.mul_wide_lo` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op vec.mul_wide_lo`)
+neg_gate_strict_portable_pairs.stv:9:19: error[E0701]: `vec.mul_wide_hi` on `u8x32` is class M on this target, not allowed in `strict`
+  neg_gate_strict_portable_pairs.stv:9:19: class M operation
+  neg_gate_strict_portable_pairs.stv:4:5: `strict` block here
+  fix: move `vec.mul_wide_hi` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op vec.mul_wide_hi`)
+neg_gate_strict_portable_pairs.stv:10:19: error[E0701]: `vec.add_pairs` on `u16x16` is class M on this target, not allowed in `strict`
+  neg_gate_strict_portable_pairs.stv:10:19: class M operation
+  neg_gate_strict_portable_pairs.stv:4:5: `strict` block here
+  fix: move `vec.add_pairs` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op vec.add_pairs`)
 === conformance/simd/neg_gate_unavailable_a64.stv
 neg_gate_unavailable_a64.stv:5:15: error[E0700]: `vec.fma` on `f32x4` is not available on target `x86_64-linux-v2`
   neg_gate_unavailable_a64.stv:5:15: class U on `x86_64-linux-v2`
@@ -261,21 +293,9 @@ neg_gate_unavailable_v2.stv:11:46: error[E0700]: `vec.fma` on `f32x4` is not ava
   neg_gate_unavailable_v2.stv:11:46: class U on `x86_64-linux-v2`
   fix: wrap the code in `emulate { ... }`, or move it to a function with `needs(...)` called through `dispatch` (`stave lowering --target x86_64-linux-v2 --op vec.fma`)
 === conformance/simd/neg_gate_unavailable_v3.stv
-neg_gate_unavailable_v3.stv:5:9: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
-  neg_gate_unavailable_v3.stv:5:9: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-neg_gate_unavailable_v3.stv:5:45: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
-  neg_gate_unavailable_v3.stv:5:45: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-neg_gate_unavailable_v3.stv:5:65: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
-  neg_gate_unavailable_v3.stv:5:65: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
 neg_gate_unavailable_v3.stv:6:15: error[E0700]: `vec.fma` on `f32x8` is not available on target `x86_64-linux-v2`
   neg_gate_unavailable_v3.stv:6:15: class U on `x86_64-linux-v2`
   fix: wrap the code in `emulate { ... }`, or move it to a function with `needs(...)` called through `dispatch` (`stave lowering --target x86_64-linux-v2 --op vec.fma`)
-neg_gate_unavailable_v3.stv:7:13: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
-  neg_gate_unavailable_v3.stv:7:13: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
 neg_gate_unavailable_v3.stv:7:19: error[E0700]: `vec.gather` on `u32x8` is not available on target `x86_64-linux-v2`
   neg_gate_unavailable_v3.stv:7:19: class U on `x86_64-linux-v2`
   fix: wrap the code in `emulate { ... }`, or move it to a function with `needs(...)` called through `dispatch` (`stave lowering --target x86_64-linux-v2 --op vec.gather`)
@@ -285,53 +305,38 @@ neg_gate_unavailable_v3.stv:8:7: error[E0700]: `vec.scatter` on `u32x8` is not a
 neg_gate_unavailable_v3.stv:9:15: error[E0700]: `vec.div_lanes` on `u32x8` is not available on target `x86_64-linux-v2`
   neg_gate_unavailable_v3.stv:9:15: class U on `x86_64-linux-v2`
   fix: wrap the code in `emulate { ... }`, or move it to a function with `needs(...)` called through `dispatch` (`stave lowering --target x86_64-linux-v2 --op vec.div_lanes`)
-neg_gate_unavailable_v3.stv:10:13: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
-  neg_gate_unavailable_v3.stv:10:13: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
 neg_gate_unavailable_v3.stv:10:19: error[E0700]: `vec.gather` on `u32x8` is not available on target `x86_64-linux-v2`
   neg_gate_unavailable_v3.stv:10:19: class U on `x86_64-linux-v2`
   fix: wrap the code in `emulate { ... }`, or move it to a function with `needs(...)` called through `dispatch` (`stave lowering --target x86_64-linux-v2 --op vec.gather`)
 === conformance/simd/neg_gate_wide.stv
-neg_gate_wide.stv:7:8: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
-  neg_gate_wide.stv:7:8: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-neg_gate_wide.stv:10:9: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
-  neg_gate_wide.stv:10:9: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-neg_gate_wide.stv:14:12: error[E0702]: `i64x4` is 256 bits wide, the target's vector registers have 128
-  neg_gate_wide.stv:14:12: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-neg_gate_wide.stv:14:20: error[E0702]: `i64x4` is 256 bits wide, the target's vector registers have 128
-  neg_gate_wide.stv:14:20: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-neg_gate_wide.stv:16:13: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
-  neg_gate_wide.stv:16:13: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-neg_gate_wide.stv:17:13: error[E0702]: `mask64x4` is 256 bits wide, the target's vector registers have 128
-  neg_gate_wide.stv:17:13: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-neg_gate_wide.stv:18:15: error[E0702]: `mask16x16` is 256 bits wide, the target's vector registers have 128
-  neg_gate_wide.stv:18:15: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+neg_gate_wide.stv:8:8: error[E0702]: `f32x32` is 1024 bits wide, the target allows at most 512
+  neg_gate_wide.stv:8:8: too wide for this target
+  fix: use a vector of at most 512 bits
+neg_gate_wide.stv:11:19: error[E0702]: `i64x16` is 1024 bits wide, the target allows at most 512
+  neg_gate_wide.stv:11:19: too wide for this target
+  fix: use a vector of at most 512 bits
+neg_gate_wide.stv:19:13: error[E0702]: `f64x16` is 1024 bits wide, the target allows at most 512
+  neg_gate_wide.stv:19:13: too wide for this target
+  fix: use a vector of at most 512 bits
+neg_gate_wide.stv:19:22: error[E0702]: `f64x16` is 1024 bits wide, the target allows at most 512
+  neg_gate_wide.stv:19:22: too wide for this target
+  fix: use a vector of at most 512 bits
+neg_gate_wide.stv:21:14: error[E0702]: `f32x32` is 1024 bits wide, the target allows at most 512
+  neg_gate_wide.stv:21:14: too wide for this target
+  fix: use a vector of at most 512 bits
+neg_gate_wide.stv:22:14: error[E0702]: `mask64x16` is 1024 bits wide, the target allows at most 512
+  neg_gate_wide.stv:22:14: too wide for this target
+  fix: use a vector of at most 512 bits
+neg_gate_wide.stv:23:16: error[E0702]: `mask64x16` is 1024 bits wide, the target allows at most 512
+  neg_gate_wide.stv:23:16: too wide for this target
+  fix: use a vector of at most 512 bits
 === conformance/simd/neg_gate_wide_v3.stv
-neg_gate_wide_v3.stv:4:9: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
-  neg_gate_wide_v3.stv:4:9: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-neg_gate_wide_v3.stv:4:19: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
-  neg_gate_wide_v3.stv:4:19: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-neg_gate_wide_v3.stv:4:29: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
-  neg_gate_wide_v3.stv:4:29: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-neg_gate_wide_v3.stv:5:12: error[E0702]: `f32x16` is 512 bits wide, the target's vector registers have 128
-  neg_gate_wide_v3.stv:5:12: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-neg_gate_wide_v3.stv:5:21: error[E0702]: `f32x16` is 512 bits wide, the target's vector registers have 128
-  neg_gate_wide_v3.stv:5:21: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-neg_gate_wide_v3.stv:7:12: error[E0702]: `mask32x8` is 256 bits wide, the target's vector registers have 128
-  neg_gate_wide_v3.stv:7:12: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+neg_gate_wide_v3.stv:6:12: error[E0702]: `f32x32` is 1024 bits wide, the target allows at most 512
+  neg_gate_wide_v3.stv:6:12: too wide for this target
+  fix: use a vector of at most 512 bits
+neg_gate_wide_v3.stv:6:21: error[E0702]: `f32x32` is 1024 bits wide, the target allows at most 512
+  neg_gate_wide_v3.stv:6:21: too wide for this target
+  fix: use a vector of at most 512 bits
 === conformance/simd/neg_gather_index.stv
 neg_gather_index.stv:4:29: error[E0201]: mismatched types: expected `u32x4`, found `i32x4`
   neg_gather_index.stv:4:29: this is `i32x4`
@@ -468,6 +473,41 @@ neg_no_sizeless.stv:9:9: error[E0101]: cannot find `mask32xn` in this scope
 neg_permute_index.stv:5:28: error[E0608]: index 4 out of range for 4 lanes
   neg_permute_index.stv:5:28: index 4
   fix: use lane indices from 0 to 4 - 1
+=== conformance/simd/neg_portable_pair_ops.stv
+neg_portable_pair_ops.stv:3:15: error[E0208]: no method or field `mul_wide_lo` on type `i64x2`
+  neg_portable_pair_ops.stv:3:15: `i64x2` has no `mul_wide_lo`
+  fix: correct the spelling, or convert the value to a type that has `mul_wide_lo` (`stave explain E0208`)
+neg_portable_pair_ops.stv:4:15: error[E0208]: no method or field `mul_wide_hi` on type `i64x2`
+  neg_portable_pair_ops.stv:4:15: `i64x2` has no `mul_wide_hi`
+  fix: correct the spelling, or convert the value to a type that has `mul_wide_hi` (`stave explain E0208`)
+neg_portable_pair_ops.stv:5:15: error[E0208]: no method or field `add_pairs` on type `i64x2`
+  neg_portable_pair_ops.stv:5:15: `i64x2` has no `add_pairs`
+  fix: correct the spelling, or convert the value to a type that has `add_pairs` (`stave explain E0208`)
+neg_portable_pair_ops.stv:6:15: error[E0208]: no method or field `add_pairs` on type `f32x4`
+  neg_portable_pair_ops.stv:6:15: `f32x4` has no `add_pairs`
+  fix: correct the spelling, or convert the value to a type that has `add_pairs` (`stave explain E0208`)
+neg_portable_pair_ops.stv:7:15: error[E0208]: no method or field `mul_wide_lo` on type `f32x4`
+  neg_portable_pair_ops.stv:7:15: `f32x4` has no `mul_wide_lo`
+  fix: correct the spelling, or convert the value to a type that has `mul_wide_lo` (`stave explain E0208`)
+neg_portable_pair_ops.stv:8:15: error[E0208]: no method or field `mul_wide_lo` on type `u8x2`
+  neg_portable_pair_ops.stv:8:15: `u8x2` has no `mul_wide_lo`
+  fix: correct the spelling, or convert the value to a type that has `mul_wide_lo` (`stave explain E0208`)
+neg_portable_pair_ops.stv:9:15: error[E0208]: no method or field `add_pairs` on type `u8x2`
+  neg_portable_pair_ops.stv:9:15: `u8x2` has no `add_pairs`
+  fix: correct the spelling, or convert the value to a type that has `add_pairs` (`stave explain E0208`)
+neg_portable_pair_ops.stv:10:15: error[E0208]: no method or field `dot_pairs_wrap` on type `u16x8`
+  neg_portable_pair_ops.stv:10:15: `u16x8` has no `dot_pairs_wrap`
+  fix: correct the spelling, or convert the value to a type that has `dot_pairs_wrap` (`stave explain E0208`)
+neg_portable_pair_ops.stv:11:15: error[E0208]: no method or field `dot_pairs_wrap` on type `i8x16`
+  neg_portable_pair_ops.stv:11:15: `i8x16` has no `dot_pairs_wrap`
+  fix: correct the spelling, or convert the value to a type that has `dot_pairs_wrap` (`stave explain E0208`)
+neg_portable_pair_ops.stv:12:15: error[E0208]: no method or field `dot_pairs_wrap` on type `i32x4`
+  neg_portable_pair_ops.stv:12:15: `i32x4` has no `dot_pairs_wrap`
+  fix: correct the spelling, or convert the value to a type that has `dot_pairs_wrap` (`stave explain E0208`)
+neg_portable_pair_ops.stv:13:27: error[E0201]: mismatched types: expected `i16x8`, found `u16x8`
+  neg_portable_pair_ops.stv:13:27: this is `u16x8`
+  fix: convert explicitly: `d as% i16x8` (plain `as` from `u16x8` can lose information, E0204; `as%` wraps or truncates, `as|` saturates, `as~` rounds)
+  edit neg_portable_pair_ops.stv:13:27 (1 byte): "d as% i16x8"
 === conformance/simd/neg_reduce_add_int.stv
 neg_reduce_add_int.stv:6:15: error[E0208]: no method or field `reduce_add` on type `u32x4`
   neg_reduce_add_int.stv:6:15: `u32x4` has no `reduce_add`
@@ -542,294 +582,55 @@ neg_vector_types_differ.stv:13:17: error[E0603]: vector types differ: `f32x4` an
 neg_vector_types_differ.stv:17:24: error[E0603]: vector types differ: `f32x4` and `i32x4`
   neg_vector_types_differ.stv:17:24: `i32x4` here
   fix: convert one side with `widen_lo`/`widen_hi`, `narrow_wrap`/`narrow_sat`, `split`, `join`, or `bitcast`
-=== conformance/simd/run_extract_upper.stv
-run_extract_upper.stv:16:15: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
-  run_extract_upper.stv:16:15: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_extract_upper.stv:24:29: error[E0702]: `i8x32` is 256 bits wide, the target's vector registers have 128
-  run_extract_upper.stv:24:29: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_extract_upper.stv:33:30: error[E0702]: `u16x16` is 256 bits wide, the target's vector registers have 128
-  run_extract_upper.stv:33:30: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_extract_upper.stv:41:30: error[E0702]: `i16x16` is 256 bits wide, the target's vector registers have 128
-  run_extract_upper.stv:41:30: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_extract_upper.stv:47:30: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
-  run_extract_upper.stv:47:30: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_extract_upper.stv:55:30: error[E0702]: `i32x8` is 256 bits wide, the target's vector registers have 128
-  run_extract_upper.stv:55:30: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_extract_upper.stv:62:30: error[E0702]: `u64x4` is 256 bits wide, the target's vector registers have 128
-  run_extract_upper.stv:62:30: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_extract_upper.stv:68:30: error[E0702]: `i64x4` is 256 bits wide, the target's vector registers have 128
-  run_extract_upper.stv:68:30: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_extract_upper.stv:75:13: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
-  run_extract_upper.stv:75:13: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_extract_upper.stv:81:13: error[E0702]: `f64x4` is 256 bits wide, the target's vector registers have 128
-  run_extract_upper.stv:81:13: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
+=== conformance/simd/neg_vsplit_over512.stv
+neg_vsplit_over512.stv:7:8: error[E0702]: `f32x32` is 1024 bits wide, the target allows at most 512
+  neg_vsplit_over512.stv:7:8: too wide for this target
+  fix: use a vector of at most 512 bits
+neg_vsplit_over512.stv:10:9: error[E0702]: `i64x16` is 1024 bits wide, the target allows at most 512
+  neg_vsplit_over512.stv:10:9: too wide for this target
+  fix: use a vector of at most 512 bits
+neg_vsplit_over512.stv:10:20: error[E0702]: `mask64x16` is 1024 bits wide, the target allows at most 512
+  neg_vsplit_over512.stv:10:20: too wide for this target
+  fix: use a vector of at most 512 bits
+neg_vsplit_over512.stv:12:13: error[E0702]: `f64x16` is 1024 bits wide, the target allows at most 512
+  neg_vsplit_over512.stv:12:13: too wide for this target
+  fix: use a vector of at most 512 bits
+=== conformance/simd/neg_vsplit_strict.stv
+neg_vsplit_strict.stv:6:21: error[E0701]: `vec.add` on `f32x8` is class M on this target, not allowed in `strict`
+  neg_vsplit_strict.stv:6:21: class M operation
+  neg_vsplit_strict.stv:4:5: `strict` block here
+  fix: move `vec.add` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op vec.add`)
+neg_vsplit_strict.stv:7:23: error[E0701]: `vec.join` on `f32x8` is class M on this target, not allowed in `strict`
+  neg_vsplit_strict.stv:7:23: class M operation
+  neg_vsplit_strict.stv:4:5: `strict` block here
+  fix: move `vec.join` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op vec.join`)
+neg_vsplit_strict.stv:8:19: error[E0701]: `mask.rewiden` on `mask8x16` is class M on this target, not allowed in `strict`
+  neg_vsplit_strict.stv:8:19: class M operation
+  neg_vsplit_strict.stv:4:5: `strict` block here
+  fix: move `mask.rewiden` out of the `strict` block, or use an operation of class N on this target (`stave lowering --op mask.rewiden`)
 === conformance/simd/run_gather_index_vector.stv
-run_gather_index_vector.stv:15:24: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
-  run_gather_index_vector.stv:15:24: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_gather_index_vector.stv:16:12: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
-  run_gather_index_vector.stv:16:12: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
 run_gather_index_vector.stv:16:18: error[E0700]: `vec.gather` on `u32x8` is not available on target `x86_64-linux-v2`
   run_gather_index_vector.stv:16:18: class U on `x86_64-linux-v2`
   fix: wrap the code in `emulate { ... }`, or move it to a function with `needs(...)` called through `dispatch` (`stave lowering --target x86_64-linux-v2 --op vec.gather`)
-run_gather_index_vector.stv:22:13: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
-  run_gather_index_vector.stv:22:13: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_gather_index_vector.stv:30:13: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
-  run_gather_index_vector.stv:30:13: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
 run_gather_index_vector.stv:36:18: error[E0700]: `vec.gather` on `u32x4` is not available on target `x86_64-linux-v2`
   run_gather_index_vector.stv:36:18: class U on `x86_64-linux-v2`
   fix: wrap the code in `emulate { ... }`, or move it to a function with `needs(...)` called through `dispatch` (`stave lowering --target x86_64-linux-v2 --op vec.gather`)
-run_gather_index_vector.stv:40:12: error[E0702]: `f64x4` is 256 bits wide, the target's vector registers have 128
-  run_gather_index_vector.stv:40:12: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
 run_gather_index_vector.stv:40:18: error[E0700]: `vec.gather` on `f64x4` is not available on target `x86_64-linux-v2`
   run_gather_index_vector.stv:40:18: class U on `x86_64-linux-v2`
   fix: wrap the code in `emulate { ... }`, or move it to a function with `needs(...)` called through `dispatch` (`stave lowering --target x86_64-linux-v2 --op vec.gather`)
-run_gather_index_vector.stv:43:23: error[E0702]: `u64x4` is 256 bits wide, the target's vector registers have 128
-  run_gather_index_vector.stv:43:23: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_gather_index_vector.stv:44:12: error[E0702]: `u64x4` is 256 bits wide, the target's vector registers have 128
-  run_gather_index_vector.stv:44:12: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
 run_gather_index_vector.stv:44:18: error[E0700]: `vec.gather` on `u64x4` is not available on target `x86_64-linux-v2`
   run_gather_index_vector.stv:44:18: class U on `x86_64-linux-v2`
   fix: wrap the code in `emulate { ... }`, or move it to a function with `needs(...)` called through `dispatch` (`stave lowering --target x86_64-linux-v2 --op vec.gather`)
-run_gather_index_vector.stv:47:28: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
-  run_gather_index_vector.stv:47:28: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_gather_index_vector.stv:47:38: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
-  run_gather_index_vector.stv:47:38: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_gather_index_vector.stv:53:40: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
-  run_gather_index_vector.stv:53:40: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_gather_index_vector.stv:65:14: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
-  run_gather_index_vector.stv:65:14: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_gather_index_vector.stv:67:14: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
-  run_gather_index_vector.stv:67:14: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_gather_index_vector.stv:68:13: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
-  run_gather_index_vector.stv:68:13: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
 run_gather_index_vector.stv:68:19: error[E0700]: `vec.gather` on `u32x8` is not available on target `x86_64-linux-v2`
   run_gather_index_vector.stv:68:19: class U on `x86_64-linux-v2`
   fix: wrap the code in `emulate { ... }`, or move it to a function with `needs(...)` called through `dispatch` (`stave lowering --target x86_64-linux-v2 --op vec.gather`)
-run_gather_index_vector.stv:69:13: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
-  run_gather_index_vector.stv:69:13: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
 run_gather_index_vector.stv:69:19: error[E0700]: `vec.gather` on `u32x8` is not available on target `x86_64-linux-v2`
   run_gather_index_vector.stv:69:19: class U on `x86_64-linux-v2`
   fix: wrap the code in `emulate { ... }`, or move it to a function with `needs(...)` called through `dispatch` (`stave lowering --target x86_64-linux-v2 --op vec.gather`)
-run_gather_index_vector.stv:92:21: error[E0702]: `u64x4` is 256 bits wide, the target's vector registers have 128
-  run_gather_index_vector.stv:92:21: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_gather_index_vector.stv:92:58: error[E0702]: `u64x4` is 256 bits wide, the target's vector registers have 128
-  run_gather_index_vector.stv:92:58: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_gather_index_vector.stv:92:97: error[E0702]: `u64x4` is 256 bits wide, the target's vector registers have 128
-  run_gather_index_vector.stv:92:97: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_gather_index_vector.stv:93:16: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
-  run_gather_index_vector.stv:93:16: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-=== conformance/simd/run_gather_trap_len.stv
-run_gather_trap_len.stv:12:13: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
-  run_gather_trap_len.stv:12:13: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
 === conformance/simd/run_gather_trap_pow2.stv
-run_gather_trap_pow2.stv:9:31: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
-  run_gather_trap_pow2.stv:9:31: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_gather_trap_pow2.stv:10:12: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
-  run_gather_trap_pow2.stv:10:12: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
 run_gather_trap_pow2.stv:10:18: error[E0700]: `vec.gather` on `u32x8` is not available on target `x86_64-linux-v2`
   run_gather_trap_pow2.stv:10:18: class U on `x86_64-linux-v2`
   fix: wrap the code in `emulate { ... }`, or move it to a function with `needs(...)` called through `dispatch` (`stave lowering --target x86_64-linux-v2 --op vec.gather`)
-run_gather_trap_pow2.stv:16:22: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
-  run_gather_trap_pow2.stv:16:22: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_gather_trap_pow2.stv:19:13: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
-  run_gather_trap_pow2.stv:19:13: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_gather_trap_pow2.stv:20:13: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
-  run_gather_trap_pow2.stv:20:13: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
 run_gather_trap_pow2.stv:20:19: error[E0700]: `vec.gather` on `u32x8` is not available on target `x86_64-linux-v2`
   run_gather_trap_pow2.stv:20:19: class U on `x86_64-linux-v2`
   fix: wrap the code in `emulate { ... }`, or move it to a function with `needs(...)` called through `dispatch` (`stave lowering --target x86_64-linux-v2 --op vec.gather`)
-=== conformance/simd/run_load_masked_page.stv
-run_load_masked_page.stv:34:20: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
-  run_load_masked_page.stv:34:20: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_load_masked_page.stv:34:58: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
-  run_load_masked_page.stv:34:58: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_load_masked_page.stv:35:17: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
-  run_load_masked_page.stv:35:17: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-=== conformance/simd/run_lookup16_wide.stv
-run_lookup16_wide.stv:9:12: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
-  run_lookup16_wide.stv:9:12: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_lookup16_wide.stv:20:16: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
-  run_lookup16_wide.stv:20:16: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_lookup16_wide.stv:20:29: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
-  run_lookup16_wide.stv:20:29: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_lookup16_wide.stv:20:42: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
-  run_lookup16_wide.stv:20:42: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_lookup16_wide.stv:20:52: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
-  run_lookup16_wide.stv:20:52: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_lookup16_wide.stv:21:18: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
-  run_lookup16_wide.stv:21:18: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_lookup16_wide.stv:22:25: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
-  run_lookup16_wide.stv:22:25: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_lookup16_wide.stv:26:14: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
-  run_lookup16_wide.stv:26:14: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_lookup16_wide.stv:38:13: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
-  run_lookup16_wide.stv:38:13: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_lookup16_wide.stv:39:13: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
-  run_lookup16_wide.stv:39:13: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_lookup16_wide.stv:44:13: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
-  run_lookup16_wide.stv:44:13: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_lookup16_wide.stv:52:22: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
-  run_lookup16_wide.stv:52:22: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_lookup16_wide.stv:52:42: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
-  run_lookup16_wide.stv:52:42: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_lookup16_wide.stv:55:25: error[E0702]: `u64x4` is 256 bits wide, the target's vector registers have 128
-  run_lookup16_wide.stv:55:25: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_lookup16_wide.stv:57:25: error[E0702]: `i16x16` is 256 bits wide, the target's vector registers have 128
-  run_lookup16_wide.stv:57:25: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_lookup16_wide.stv:60:13: error[E0702]: `f64x4` is 256 bits wide, the target's vector registers have 128
-  run_lookup16_wide.stv:60:13: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_lookup16_wide.stv:63:13: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
-  run_lookup16_wide.stv:63:13: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_lookup16_wide.stv:72:10: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
-  run_lookup16_wide.stv:72:10: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-=== conformance/simd/run_permute_imm_v3.stv
-run_permute_imm_v3.stv:9:10: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
-  run_permute_imm_v3.stv:9:10: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_permute_imm_v3.stv:9:20: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
-  run_permute_imm_v3.stv:9:20: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_permute_imm_v3.stv:10:11: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
-  run_permute_imm_v3.stv:10:11: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_permute_imm_v3.stv:10:21: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
-  run_permute_imm_v3.stv:10:21: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_permute_imm_v3.stv:11:11: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
-  run_permute_imm_v3.stv:11:11: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_permute_imm_v3.stv:11:21: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
-  run_permute_imm_v3.stv:11:21: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_permute_imm_v3.stv:12:11: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
-  run_permute_imm_v3.stv:12:11: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_permute_imm_v3.stv:12:21: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
-  run_permute_imm_v3.stv:12:21: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_permute_imm_v3.stv:13:11: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
-  run_permute_imm_v3.stv:13:11: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_permute_imm_v3.stv:13:21: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
-  run_permute_imm_v3.stv:13:21: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_permute_imm_v3.stv:14:10: error[E0702]: `u64x4` is 256 bits wide, the target's vector registers have 128
-  run_permute_imm_v3.stv:14:10: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_permute_imm_v3.stv:14:20: error[E0702]: `u64x4` is 256 bits wide, the target's vector registers have 128
-  run_permute_imm_v3.stv:14:20: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_permute_imm_v3.stv:15:10: error[E0702]: `f64x4` is 256 bits wide, the target's vector registers have 128
-  run_permute_imm_v3.stv:15:10: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_permute_imm_v3.stv:15:20: error[E0702]: `f64x4` is 256 bits wide, the target's vector registers have 128
-  run_permute_imm_v3.stv:15:20: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_permute_imm_v3.stv:16:11: error[E0702]: `f64x4` is 256 bits wide, the target's vector registers have 128
-  run_permute_imm_v3.stv:16:11: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_permute_imm_v3.stv:16:21: error[E0702]: `f64x4` is 256 bits wide, the target's vector registers have 128
-  run_permute_imm_v3.stv:16:21: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_permute_imm_v3.stv:17:11: error[E0702]: `u16x16` is 256 bits wide, the target's vector registers have 128
-  run_permute_imm_v3.stv:17:11: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_permute_imm_v3.stv:17:22: error[E0702]: `u16x16` is 256 bits wide, the target's vector registers have 128
-  run_permute_imm_v3.stv:17:22: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_permute_imm_v3.stv:41:8: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
-  run_permute_imm_v3.stv:41:8: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_permute_imm_v3.stv:42:9: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
-  run_permute_imm_v3.stv:42:9: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_permute_imm_v3.stv:43:9: error[E0702]: `f32x8` is 256 bits wide, the target's vector registers have 128
-  run_permute_imm_v3.stv:43:9: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_permute_imm_v3.stv:47:9: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
-  run_permute_imm_v3.stv:47:9: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_permute_imm_v3.stv:48:9: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
-  run_permute_imm_v3.stv:48:9: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_permute_imm_v3.stv:50:8: error[E0702]: `u64x4` is 256 bits wide, the target's vector registers have 128
-  run_permute_imm_v3.stv:50:8: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_permute_imm_v3.stv:52:8: error[E0702]: `f64x4` is 256 bits wide, the target's vector registers have 128
-  run_permute_imm_v3.stv:52:8: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_permute_imm_v3.stv:53:9: error[E0702]: `f64x4` is 256 bits wide, the target's vector registers have 128
-  run_permute_imm_v3.stv:53:9: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_permute_imm_v3.stv:55:9: error[E0702]: `u16x16` is 256 bits wide, the target's vector registers have 128
-  run_permute_imm_v3.stv:55:9: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-=== conformance/simd/run_scatter_trap_const.stv
-run_scatter_trap_const.stv:13:13: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
-  run_scatter_trap_const.stv:13:13: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_scatter_trap_const.stv:15:37: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
-  run_scatter_trap_const.stv:15:37: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-run_scatter_trap_const.stv:19:37: error[E0702]: `u32x8` is 256 bits wide, the target's vector registers have 128
-  run_scatter_trap_const.stv:19:37: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)
-=== conformance/simd/run_split_held.stv
-run_split_held.stv:33:13: error[E0702]: `u8x32` is 256 bits wide, the target's vector registers have 128
-  run_split_held.stv:33:13: too wide for this target
-  fix: use a vector of at most 128 bits, or add `needs(...)` with features that have wider registers (`avx2`: 256, `v4`: 512)

@@ -1,0 +1,3380 @@
+import layout;
+import ir.canon;
+import ir.cfg;
+import ir.generated.ir_text_terminals as tk;
+import ir.model;
+import ir.types;
+import ir.umap;
+import ir.vtypes;
+import prims.col;
+import prims.ragged;
+import prims.sort;
+import std.idx;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+const F_AVX2: u64 = 1u64 << 2;
+const V4_FLOOR: u64 = 0x7c0u64;
+
+pub fn vmax_of(feats: u64, is_x86: bool) -> u32 {
+    if !is_x86 { return 16u32; }
+    if (feats & V4_FLOOR) == V4_FLOOR { return 64u32; }
+    if (feats & F_AVX2) != 0 { return 32u32; }
+    return 16u32;
+}
+
+fn vec_info(m: &model.Module, t: u32) -> (bool, bool, u32, u32, u32) {
+    if (t as usize) >= m.types.len() { return (false, false, NONE, 0, 0); }
+    let tag = m.types.tag_of(t);
+    if tag == types.TK_VECTOR {
+        let (ok, lane, c, n) = vtypes.vec_shape(m, t);
+        if !ok { return (false, false, NONE, 0, 0); }
+        let bytes = (vtypes.lane_bits(c) / 8) * n;
+        return (true, false, lane, n, bytes);
+    }
+    if tag == types.TK_MASK {
+        let (ok, w, n) = vtypes.mask_shape(m, t);
+        if !ok { return (false, false, NONE, 0, 0); }
+        let bytes = (w / 8) * n;
+        return (true, true, w, n, bytes);
+    }
+    return (false, false, NONE, 0, 0);
+}
+
+fn is_wide_vec(m: &model.Module, t: u32, vmax: u32) -> (bool, bool, u32, u32, u32) {
+    let (ok, is_mask, elem_or_w, n, bytes) = vec_info(m, t);
+    if !ok || bytes <= vmax || bytes > 64 { return (false, false, NONE, 0, 0); }
+    return (true, is_mask, elem_or_w, n, bytes);
+}
+
+fn is_wide_bool(m: &model.Module, t: u32, vmax: u32) -> bool {
+    let (w, _, _, _, _) = is_wide_vec(m, t, vmax);
+    return w;
+}
+
+fn has_wide_types(m: &model.Module, base_vmax: u32) -> bool {
+    for t in 0..m.types.len() {
+        let (w, _, _, _, _) = is_wide_vec(m, t as% u32, base_vmax);
+        if w { return true; }
+    }
+    return false;
+}
+
+fn mk_array(tab: &mut types.Table, elem: u32, len: u64) -> u32 {
+    tab.begin();
+    tab.push_garg(types.GA_VALUE, (len >> 32) as% u32, len as% u32);
+    return tab.intern(types.TK_ARRAY, elem, 0);
+}
+
+fn mk_vec(tab: &mut types.Table, lane: u32, n: u32) -> u32 {
+    return tab.key(types.TK_VECTOR, lane, n);
+}
+
+fn mk_mask(tab: &mut types.Table, w: u32, n: u32) -> u32 {
+    return tab.key(types.TK_MASK, w, n);
+}
+
+fn mk_int_w(tab: &mut types.Table, signed: bool, bits: u32) -> u32 {
+    let w = if bits == 8 then types.W_8 else if bits == 16 then types.W_16 else if bits == 32 then types.W_32 else types.W_64;
+    return tab.int(signed, w);
+}
+
+fn part_count_and_ty(lm: &mut model.Module, orig: &model.Module, orig_t: u32, rep_map: &TyMap, vmax: u32) -> (u32, u32) {
+    let (wide, is_mask, elem_or_w, n, bytes) = is_wide_vec(orig, orig_t, vmax);
+    if !wide {
+        let (ok, msk, ew, nn, _) = vec_info(orig, orig_t);
+        if ok {
+            if msk { return (1, mk_mask(&mut lm.types, ew, nn)); }
+            return (1, mk_vec(&mut lm.types, rep_map.rep.as_slice()[ew as usize], nn));
+        }
+        return (1, rep_map.rep.as_slice()[orig_t as usize]);
+    }
+    let k = bytes / vmax;
+    let pn = n / k;
+    let pt = if is_mask then mk_mask(&mut lm.types, elem_or_w, pn) else mk_vec(&mut lm.types, rep_map.rep.as_slice()[elem_or_w as usize], pn);
+    return (k, pt);
+}
+
+struct FieldMap {
+    map_lo: vec.Vec<u32>,
+    map_n: vec.Vec<u32>,
+    new_idx: vec.Vec<u32>,
+    pad_lo: vec.Vec<u32>,
+    pad_n: vec.Vec<u32>,
+    pad_rk: vec.Vec<u32>,
+    pad_ty: vec.Vec<u32>,
+    total: vec.Vec<u32>,
+}
+
+impl FieldMap {
+    fn new() -> FieldMap {
+        return FieldMap.{
+            map_lo: vec.Vec::<u32>.new(),
+            map_n: vec.Vec::<u32>.new(),
+            new_idx: vec.Vec::<u32>.new(),
+            pad_lo: vec.Vec::<u32>.new(),
+            pad_n: vec.Vec::<u32>.new(),
+            pad_rk: vec.Vec::<u32>.new(),
+            pad_ty: vec.Vec::<u32>.new(),
+            total: vec.Vec::<u32>.new(),
+        };
+    }
+
+    fn push_entry(&mut self, map: &[u32], prk: &[u32], pty: &[u32], tot: u32) -> u32 {
+        let id = self.total.len() as% u32;
+        self.map_lo.push(self.new_idx.len() as% u32);
+        self.map_n.push(map.len() as% u32);
+        self.new_idx.extend_from_slice(map);
+        self.pad_lo.push(self.pad_rk.len() as% u32);
+        self.pad_n.push(prk.len() as% u32);
+        self.pad_rk.extend_from_slice(prk);
+        self.pad_ty.extend_from_slice(pty);
+        self.total.push(tot);
+        return id;
+    }
+
+    fn mapped_idx(&self, id: u32, orig_k: usize) -> u32 {
+        let lo = self.map_lo.as_slice()[id as usize] as usize;
+        return self.new_idx.as_slice()[lo + orig_k];
+    }
+}
+
+struct TyMap {
+    base_vmax: u32,
+    rep: vec.Vec<u32>,
+    dirty: vec.Vec<bool>,
+    orig_sh: vec.Vec<u32>,
+    orig_lay: layout.Layouts,
+    fm: FieldMap,
+    rec_fm: vec.Vec<u32>,
+    enum_fm_lo: vec.Vec<u32>,
+    enum_fm_n: vec.Vec<u32>,
+    enum_fm: vec.Vec<u32>,
+    opt_cache_k: vec.Vec<u32>,
+    opt_cache_v: vec.Vec<u32>,
+    opt_cache_none: vec.Vec<u32>,
+    opt_cache_some: vec.Vec<u32>,
+    next_decl: u32,
+}
+
+fn find_dirty(m: &model.Module, sh: &[u32], base_vmax: u32) -> vec.Vec<bool> {
+    let nt = m.types.len();
+    let mut dirty = col.filled(nt, false);
+    for t in 0..nt {
+        let (w, _, _, _, _) = is_wide_vec(m, t as% u32, base_vmax);
+        if w { dirty.as_mut_slice()[t] = true; }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for t in 0..nt {
+            if dirty.as_slice()[t] { continue; }
+            let tu = t as% u32;
+            let tag = m.types.tag_of(tu);
+            let mut d = false;
+            if tag == types.TK_ARRAY || tag == types.TK_SLICE || tag == types.TK_RANGE {
+                let el = m.types.a_of(tu) as usize;
+                if el < nt && dirty.as_slice()[el] { d = true; }
+            } else if tag == types.TK_REF || tag == types.TK_PTR {
+                let inner = m.types.b_of(tu) as usize;
+                if inner < nt && dirty.as_slice()[inner] { d = true; }
+            } else if tag == types.TK_TUPLE {
+                let xs = m.types.x(tu);
+                for k in 0..xs.len() {
+                    let e = xs[k] as usize;
+                    if e < nt && dirty.as_slice()[e] { d = true; }
+                }
+            } else if tag == types.TK_FN {
+                let xs = m.types.x(tu);
+                let np = m.types.a_of(tu) as usize;
+                for k in 0..np + 1 {
+                    if k < xs.len() {
+                        let e = xs[k] as usize;
+                        if e < nt && dirty.as_slice()[e] { d = true; }
+                    }
+                }
+            } else if tag == types.TK_ADT {
+                let xs = m.types.x(tu);
+                let mut k: usize = 0;
+                while k + 2 < xs.len() {
+                    if xs[k] == types.GA_TYPE {
+                        let e = xs[k + 1] as usize;
+                        if e < nt && dirty.as_slice()[e] { d = true; }
+                    }
+                    k = k + 3;
+                }
+                let s = sh[t];
+                if !d && s != NONE {
+                    let vars = m.shape_vars.row(s as usize);
+                    for v in 0..vars.len() {
+                        let fs = m.var_fields.row(vars[v] as usize);
+                        for j in 0..fs.len() {
+                            let e = fs[j] as usize;
+                            if e < nt && dirty.as_slice()[e] { d = true; }
+                        }
+                    }
+                }
+            }
+            if d {
+                dirty.as_mut_slice()[t] = true;
+                changed = true;
+            }
+        }
+    }
+    return dirty;
+}
+
+fn find_decl_row(m: &model.Module, did: u32) -> u32 {
+    for i in 0..m.decl_id.len() {
+        if m.decl_id.as_slice()[i] == did { return i as% u32; }
+    }
+    return NONE;
+}
+
+fn pad_array_ty(tab: &mut types.Table, bytes: u64) -> u32 {
+    let u8_t = tab.int(false, types.W_8);
+    return mk_array(tab, u8_t, bytes);
+}
+
+fn build_padded_fields(
+    lm: &mut model.Module,
+    tm: &mut TyMap,
+    start_off: u64,
+    start_al: u64,
+    orig_tys: &[u32],
+    orig_offs: &[u64],
+    orig_size: u64,
+    need_tail: bool,
+) -> (vec.Vec<u32>, u32) {
+    let mut new_tys = vec.Vec::<u32>.new();
+    let mut fmap = vec.Vec::<u32>.new();
+    let mut prk = vec.Vec::<u32>.new();
+    let mut pty = vec.Vec::<u32>.new();
+    let mut cur = start_off;
+    let mut max_al = start_al;
+    for k in 0..orig_tys.len() {
+        let ot = orig_tys[k];
+        let fo = orig_offs[k];
+        let nt = tm.rep.as_slice()[ot as usize];
+        let osz = tm.orig_lay.size(ot);
+        let oal = tm.orig_lay.alignment(ot);
+        let mut nal = if oal == 0 then 1u64 else oal;
+        if nal > tm.base_vmax as u64 { nal = tm.base_vmax as u64; }
+        let gap = if fo > cur then fo - cur else 0u64;
+        if gap > 0 {
+            let pt = pad_array_ty(&mut lm.types, gap);
+            prk.push(new_tys.len() as% u32);
+            pty.push(pt);
+            new_tys.push(pt);
+            cur = fo;
+        }
+        cur = layout.align_up_u64(cur, nal);
+        fmap.push(new_tys.len() as% u32);
+        new_tys.push(nt);
+        cur = cur + osz;
+        if nal > max_al { max_al = nal; }
+    }
+    if need_tail && cur < orig_size {
+        let tail_n = orig_size - cur;
+        let pt = pad_array_ty(&mut lm.types, tail_n);
+        prk.push(new_tys.len() as% u32);
+        pty.push(pt);
+        new_tys.push(pt);
+    }
+    let fid = if prk.len() > 0 then tm.fm.push_entry(fmap.as_slice(), prk.as_slice(), pty.as_slice(), new_tys.len() as% u32) else NONE;
+    return (new_tys, fid);
+}
+
+fn map_type_iter(m: &model.Module, lm: &mut model.Module, tm: &mut TyMap, root: u32, done: &mut [bool]) {
+    if done[root as usize] { return; }
+    let mut stack = vec.Vec::<u32>.new();
+    stack.push(root);
+    while stack.len() > 0 {
+        let t = stack.as_slice()[stack.len() - 1];
+        let ti = t as usize;
+        if done[ti] {
+            stack.truncate(stack.len() - 1);
+            continue;
+        }
+        let tag = m.types.tag_of(t);
+        let a = m.types.a_of(t);
+        let b = m.types.b_of(t);
+        let before = stack.len();
+        if tag == types.TK_VECTOR || tag == types.TK_ARRAY || tag == types.TK_SLICE || tag == types.TK_RANGE {
+            if !done[a as usize] { stack.push(a); }
+        } else if tag == types.TK_REF || tag == types.TK_PTR {
+            if !done[b as usize] { stack.push(b); }
+        } else if tag == types.TK_TUPLE {
+            let xs = m.types.x(t);
+            for k in 0..xs.len() {
+                let c = xs[k];
+                if !done[c as usize] { stack.push(c); }
+            }
+        } else if tag == types.TK_FN {
+            let np = a as usize;
+            let xs = m.types.x(t);
+            for k in 0..np + 1 {
+                if k < xs.len() {
+                    let c = xs[k];
+                    if !done[c as usize] { stack.push(c); }
+                }
+            }
+        } else if tag == types.TK_ADT {
+            let xs = m.types.x(t);
+            let mut k: usize = 0;
+            while k + 2 < xs.len() {
+                if xs[k] == types.GA_TYPE {
+                    let c = xs[k + 1];
+                    if !done[c as usize] { stack.push(c); }
+                }
+                k = k + 3;
+            }
+        }
+        if stack.len() > before { continue; }
+        stack.truncate(before - 1);
+        let mut out = NONE;
+        if tag == types.TK_VECTOR {
+            let (wide, _, _, _, bytes) = is_wide_vec(m, t, tm.base_vmax);
+            let nl = tm.rep.as_slice()[a as usize];
+            if wide {
+                let kv = bytes / tm.base_vmax;
+                let pv = mk_vec(&mut lm.types, nl, b / kv);
+                out = mk_array(&mut lm.types, pv, kv as u64);
+            } else {
+                out = mk_vec(&mut lm.types, nl, b);
+            }
+        } else if tag == types.TK_MASK {
+            let (wide, _, _, _, bytes) = is_wide_vec(m, t, tm.base_vmax);
+            if wide {
+                let kv = bytes / tm.base_vmax;
+                let pm = mk_mask(&mut lm.types, a, b / kv);
+                out = mk_array(&mut lm.types, pm, kv as u64);
+            } else {
+                out = mk_mask(&mut lm.types, a, b);
+            }
+        } else if tag == types.TK_REF || tag == types.TK_PTR {
+            out = lm.types.key(tag, a, tm.rep.as_slice()[b as usize]);
+        } else if tag == types.TK_ARRAY {
+            let el = tm.rep.as_slice()[a as usize];
+            let xs = m.types.x(t);
+            lm.types.begin();
+            for k in 0..xs.len() {
+                lm.types.push(xs[k]);
+            }
+            out = lm.types.intern(types.TK_ARRAY, el, 0);
+        } else if tag == types.TK_SLICE {
+            let el = tm.rep.as_slice()[a as usize];
+            let xs = m.types.x(t);
+            lm.types.begin();
+            for k in 0..xs.len() {
+                lm.types.push(xs[k]);
+            }
+            out = lm.types.intern(types.TK_SLICE, el, b);
+        } else if tag == types.TK_TUPLE {
+            let mut orig_tys = vec.Vec::<u32>.new();
+            orig_tys.extend_from_slice(m.types.x(t));
+            if tm.dirty.as_slice()[ti] && tm.orig_lay.err(t) == layout.E_OK {
+                let mut offs = vec.Vec::<u64>.new();
+                match tm.orig_lay.field_offs(t) {
+                    Option.Some(os) => { offs.extend_from_slice(os); }
+                    Option.None => {}
+                }
+                let osz = tm.orig_lay.size(t);
+                let (ntys, fid) = build_padded_fields(lm, tm, 0, 1, orig_tys.as_slice(), offs.as_slice(), osz, true);
+                out = lm.types.tuple(ntys.as_slice());
+                tm.rec_fm.as_mut_slice()[ti] = fid;
+            } else {
+                let mut ntys = vec.Vec::<u32>.with_capacity(orig_tys.len());
+                for k in 0..orig_tys.len() {
+                    ntys.push(tm.rep.as_slice()[orig_tys.as_slice()[k] as usize]);
+                }
+                out = lm.types.tuple(ntys.as_slice());
+            }
+        } else if tag == types.TK_FN {
+            let np = a as usize;
+            let xs = m.types.x(t);
+            lm.types.begin();
+            for k in 0..xs.len() {
+                if k <= np {
+                    lm.types.push(tm.rep.as_slice()[xs[k] as usize]);
+                } else {
+                    lm.types.push(xs[k]);
+                }
+            }
+            out = lm.types.intern(types.TK_FN, a, 0);
+        } else if tag == types.TK_RANGE {
+            out = lm.types.key(types.TK_RANGE, tm.rep.as_slice()[a as usize], b);
+        } else if tag == types.TK_ADT {
+            let xs = m.types.x(t);
+            lm.types.begin();
+            let mut k: usize = 0;
+            while k + 2 < xs.len() {
+                if xs[k] == types.GA_TYPE {
+                    lm.types.push_garg(types.GA_TYPE, tm.rep.as_slice()[xs[k + 1] as usize], 0);
+                } else {
+                    lm.types.push_garg(xs[k], xs[k + 1], xs[k + 2]);
+                }
+                k = k + 3;
+            }
+            out = lm.types.intern(types.TK_ADT, a, 0);
+        } else {
+            let xs = m.types.x(t);
+            lm.types.begin();
+            for k in 0..xs.len() {
+                lm.types.push(xs[k]);
+            }
+            out = lm.types.intern(tag, a, b);
+        }
+        tm.rep.as_mut_slice()[ti] = out;
+        done[ti] = true;
+    }
+}
+
+fn sort_shapes(lm: &mut model.Module) {
+    let n = lm.shape_ty.len();
+    if n <= 1 { return; }
+    let perm = sort.sort_perm(lm.shape_ty.as_slice());
+    let mut sty = vec.Vec::<u32>.with_capacity(n);
+    let mut sk = vec.Vec::<u8>.with_capacity(n);
+    let mut sv = ragged.Ragged::<u32>.new();
+    for i in 0..n {
+        let j = perm.as_slice()[i] as usize;
+        sty.push(lm.shape_ty.as_slice()[j]);
+        sk.push(lm.shape_kind.as_slice()[j]);
+        sv.push_row(lm.shape_vars.row(j));
+    }
+    lm.shape_ty = sty;
+    lm.shape_kind = sk;
+    lm.shape_vars = sv;
+}
+
+fn build_ty_map(m: &model.Module, lm: &mut model.Module, base_vmax: u32) -> TyMap {
+    let nt = m.types.len();
+    let orig_sh = vtypes.shape_rows(m);
+    let orig_lay = layout.Layouts.compute(m);
+    let dirty = find_dirty(m, orig_sh.as_slice(), base_vmax);
+    let mut max_decl: u32 = 0;
+    for i in 0..m.decl_id.len() {
+        let id = m.decl_id.as_slice()[i];
+        lm.decl_id.push(id);
+        lm.decl_kind.push(m.decl_kind.as_slice()[i]);
+        lm.decl_path.push_row(m.decl_path.row(i));
+        if id >= max_decl { max_decl = id + 1; }
+    }
+    let mut tm = TyMap.{
+        base_vmax: base_vmax,
+        rep: col.filled(nt, NONE),
+        dirty: dirty,
+        orig_sh: orig_sh,
+        orig_lay: orig_lay,
+        fm: FieldMap.new(),
+        rec_fm: col.filled(nt, NONE),
+        enum_fm_lo: col.filled(nt, NONE),
+        enum_fm_n: col.filled(nt, 0),
+        enum_fm: vec.Vec::<u32>.new(),
+        opt_cache_k: vec.Vec::<u32>.new(),
+        opt_cache_v: vec.Vec::<u32>.new(),
+        opt_cache_none: vec.Vec::<u32>.new(),
+        opt_cache_some: vec.Vec::<u32>.new(),
+        next_decl: max_decl,
+    };
+    let mut done = col.filled(nt, false);
+    for t in 0..nt {
+        if m.types.tag_of(t as% u32) == types.TK_ADT && tm.dirty.as_slice()[t] {
+            let orig_did = m.types.a_of(t as% u32);
+            let dr = find_decl_row(m, orig_did);
+            let fd = tm.next_decl;
+            tm.next_decl = tm.next_decl + 1;
+            lm.decl_id.push(fd);
+            if dr != NONE {
+                lm.decl_kind.push(m.decl_kind.as_slice()[dr as usize]);
+                lm.decl_path.push_row(m.decl_path.row(dr as usize));
+            } else {
+                lm.decl_kind.push(model.KIND_STRUCT);
+                lm.decl_path.push_row(mem.str_bytes("split"));
+            }
+            tm.rep.as_mut_slice()[t] = lm.types.key(types.TK_ADT, fd, 0);
+            done.as_mut_slice()[t] = true;
+        }
+    }
+    for t in 0..nt {
+        map_type_iter(m, lm, &mut tm, t as% u32, done.as_mut_slice());
+    }
+    let mut tmp_v = vec.Vec::<u32>.new();
+    for s in 0..m.shape_ty.len() {
+        let ot = m.shape_ty.as_slice()[s];
+        let kind = m.shape_kind.as_slice()[s];
+        let nt_id = tm.rep.as_slice()[ot as usize];
+        let vars = m.shape_vars.row(s);
+        let is_dirty = tm.dirty.as_slice()[ot as usize];
+        if !is_dirty {
+            tmp_v.clear();
+            for v in 0..vars.len() {
+                let fs = m.var_fields.row(vars[v] as usize);
+                let mut nfs = vec.Vec::<u32>.with_capacity(fs.len());
+                for j in 0..fs.len() {
+                    nfs.push(tm.rep.as_slice()[fs[j] as usize]);
+                }
+                let vid = lm.var_fields.rows() as% u32;
+                lm.var_fields.push_row(nfs.as_slice());
+                tmp_v.push(vid);
+            }
+            lm.shape_ty.push(nt_id);
+            lm.shape_kind.push(kind);
+            lm.shape_vars.push_row(tmp_v.as_slice());
+            continue;
+        }
+        let osz = tm.orig_lay.size(ot);
+        let lay_ok = tm.orig_lay.err(ot) == layout.E_OK;
+        if kind == model.KIND_STRUCT {
+            let mut otys = vec.Vec::<u32>.new();
+            if vars.len() > 0 { otys.extend_from_slice(m.var_fields.row(vars[0] as usize)); }
+            let mut offs = vec.Vec::<u64>.new();
+            if lay_ok {
+                match tm.orig_lay.field_offs(ot) {
+                    Option.Some(os) => { offs.extend_from_slice(os); }
+                    Option.None => {}
+                }
+            }
+            let (nfs, fid) = if lay_ok then build_padded_fields(lm, &mut tm, 0, 1, otys.as_slice(), offs.as_slice(), osz, true) else (vec.Vec::<u32>.new(), NONE);
+            tm.rec_fm.as_mut_slice()[ot as usize] = fid;
+            let vid = lm.var_fields.rows() as% u32;
+            lm.var_fields.push_row(nfs.as_slice());
+            tmp_v.clear();
+            tmp_v.push(vid);
+            lm.shape_ty.push(nt_id);
+            lm.shape_kind.push(kind);
+            lm.shape_vars.push_row(tmp_v.as_slice());
+        } else {
+            tm.enum_fm_lo.as_mut_slice()[ot as usize] = tm.enum_fm.len() as% u32;
+            tm.enum_fm_n.as_mut_slice()[ot as usize] = vars.len() as% u32;
+            let mut max_end: u64 = 4;
+            if lay_ok {
+                for v in 0..vars.len() {
+                    let fs = m.var_fields.row(vars[v] as usize);
+                    if fs.len() > 0 {
+                        match tm.orig_lay.variant_offs(ot, v as% u32) {
+                            Option.Some(os) => {
+                                if os.len() == fs.len() {
+                                    let last = fs.len() - 1;
+                                    let vend = os[last] + tm.orig_lay.size(fs[last]);
+                                    if vend > max_end { max_end = vend; }
+                                }
+                            }
+                            Option.None => {}
+                        }
+                    }
+                }
+            }
+            tmp_v.clear();
+            for v in 0..vars.len() {
+                let fs = m.var_fields.row(vars[v] as usize);
+                let mut otys = vec.Vec::<u32>.new();
+                otys.extend_from_slice(fs);
+                let mut offs = vec.Vec::<u64>.new();
+                if lay_ok {
+                    match tm.orig_lay.variant_offs(ot, v as% u32) {
+                        Option.Some(os) => { offs.extend_from_slice(os); }
+                        Option.None => {}
+                    }
+                }
+                let need_tail = lay_ok && v == 0 && max_end < osz;
+                let (nfs, fid) = if lay_ok then build_padded_fields(lm, &mut tm, 4, 4, otys.as_slice(), offs.as_slice(), osz, need_tail) else (vec.Vec::<u32>.new(), NONE);
+                tm.enum_fm.push(fid);
+                let vid = lm.var_fields.rows() as% u32;
+                lm.var_fields.push_row(nfs.as_slice());
+                tmp_v.push(vid);
+            }
+            lm.shape_ty.push(nt_id);
+            lm.shape_kind.push(kind);
+            lm.shape_vars.push_row(tmp_v.as_slice());
+        }
+    }
+    sort_shapes(lm);
+    return tm;
+}
+
+impl TyMap {
+    fn ensure_option(&mut self, lm: &mut model.Module, payload: u32) -> (u32, u32, u32) {
+        for i in 0..self.opt_cache_k.len() {
+            if self.opt_cache_k.as_slice()[i] == payload {
+                return (
+                    self.opt_cache_v.as_slice()[i],
+                    self.opt_cache_none.as_slice()[i],
+                    self.opt_cache_some.as_slice()[i],
+                );
+            }
+        }
+        let sh = vtypes.shape_rows(lm);
+        for s in 0..lm.shape_ty.len() {
+            if lm.shape_kind.as_slice()[s] != model.KIND_ENUM { continue; }
+            let vars = lm.shape_vars.row(s);
+            if vars.len() != 2 { continue; }
+            let n0 = lm.var_fields.row_len(vars[0] as usize);
+            let n1 = lm.var_fields.row_len(vars[1] as usize);
+            if n0 == 0 && n1 == 1 && lm.var_fields.row(vars[1] as usize)[0] == payload {
+                let ot = lm.shape_ty.as_slice()[s];
+                self.opt_cache_k.push(payload);
+                self.opt_cache_v.push(ot);
+                self.opt_cache_none.push(0);
+                self.opt_cache_some.push(1);
+                return (ot, 0, 1);
+            }
+            if n0 == 1 && n1 == 0 && lm.var_fields.row(vars[0] as usize)[0] == payload {
+                let ot = lm.shape_ty.as_slice()[s];
+                self.opt_cache_k.push(payload);
+                self.opt_cache_v.push(ot);
+                self.opt_cache_none.push(1);
+                self.opt_cache_some.push(0);
+                return (ot, 1, 0);
+            }
+        }
+        let _ = sh;
+        let fd = self.next_decl;
+        self.next_decl = self.next_decl + 1;
+        lm.decl_id.push(fd);
+        lm.decl_kind.push(model.KIND_ENUM);
+        lm.decl_path.push_row(mem.str_bytes("Option"));
+        let ot = lm.types.key(types.TK_ADT, fd, 0);
+        let v0 = lm.var_fields.rows() as% u32;
+        let empty: [u32; 0] = [];
+        lm.var_fields.push_row(&empty);
+        let v1 = lm.var_fields.rows() as% u32;
+        let one = [payload];
+        lm.var_fields.push_row(&one);
+        let vs = [v0, v1];
+        lm.shape_ty.push(ot);
+        lm.shape_kind.push(model.KIND_ENUM);
+        lm.shape_vars.push_row(&vs);
+        self.opt_cache_k.push(payload);
+        self.opt_cache_v.push(ot);
+        self.opt_cache_none.push(0);
+        self.opt_cache_some.push(1);
+        return (ot, 0, 1);
+    }
+
+    fn opt_info(&self, m: &model.Module, ot: u32) -> (u32, u32, u32) {
+        let s = self.orig_sh[ot as usize];
+        if s == NONE { return (0, 1, NONE); }
+        let vars = m.shape_vars.row(s as usize);
+        if vars.len() != 2 { return (0, 1, NONE); }
+        let a = m.var_fields.row(vars[0] as usize);
+        let b = m.var_fields.row(vars[1] as usize);
+        if a.len() == 0 && b.len() == 1 { return (0, 1, b[0]); }
+        if a.len() == 1 && b.len() == 0 { return (1, 0, a[0]); }
+        return (0, 1, NONE);
+    }
+
+    fn field_map_of(&self, orig_agg: u32) -> u32 {
+        return self.rec_fm.as_slice()[orig_agg as usize];
+    }
+
+    fn var_field_map_of(&self, orig_enum: u32, var: u32) -> u32 {
+        let lo = self.enum_fm_lo.as_slice()[orig_enum as usize];
+        if lo == NONE { return NONE; }
+        let n = self.enum_fm_n.as_slice()[orig_enum as usize];
+        if var >= n { return NONE; }
+        return self.enum_fm.as_slice()[(lo + var) as usize];
+    }
+}
+
+struct InstBuf {
+    op: u16,
+    intr: u32,
+    ty: u32,
+    res: u32,
+    opnd_lo: u32,
+    opnd_n: u32,
+    site: u32,
+}
+
+impl Copy for InstBuf {}
+
+struct TgtBuf {
+    blk: u32,
+    opnd_lo: u32,
+    opnd_n: u32,
+    kase: u32,
+}
+
+impl Copy for TgtBuf {}
+
+struct BlkBuf {
+    val_lo: u32,
+    param_n: u32,
+    ins: vec.Vec<InstBuf>,
+    tkind: u8,
+    topnd_k: u8,
+    topnd_id: u32,
+    has_topnd: bool,
+    tgts: vec.Vec<TgtBuf>,
+}
+
+struct FnB {
+    fn_vmax: u32,
+    val_ty: vec.Vec<u32>,
+    ckind: vec.Vec<u8>,
+    cbits: vec.Vec<u64>,
+    c_map: umap.Map,
+    blks: vec.Vec<BlkBuf>,
+    b0_slots: vec.Vec<InstBuf>,
+    opnd_k: vec.Vec<u8>,
+    opnd_id: vec.Vec<u32>,
+    val_lo: vec.Vec<u32>,
+    val_n: vec.Vec<u32>,
+    val_ids: vec.Vec<u32>,
+    orig_val_ty: vec.Vec<u32>,
+    orig_clo: usize,
+    cur_blk: u32,
+    cur_site: u32,
+}
+
+fn o_val(v: u32) -> (u8, u32) {
+    return (model.O_VALUE, v);
+}
+
+fn o_const(c: u32) -> (u8, u32) {
+    return (model.O_CONST, c);
+}
+
+impl FnB {
+    fn new(m: &model.Module, f: usize, fn_vmax: u32) -> FnB {
+        let vlo = m.fn_val_lo.as_slice()[f] as usize;
+        let vn = m.fn_val_n.as_slice()[f] as usize;
+        let clo = m.fn_const_lo.as_slice()[f] as usize;
+        let cn = m.fn_const_n.as_slice()[f] as usize;
+        let mut orig_vt = vec.Vec::<u32>.with_capacity(vn);
+        orig_vt.extend_from_slice(&m.val_ty.as_slice()[vlo..vlo + vn]);
+        let mut ck = vec.Vec::<u8>.with_capacity(cn);
+        let mut cb = vec.Vec::<u64>.with_capacity(cn);
+        let mut cm = umap.Map.new();
+        for c in 0..cn {
+            let k = m.const_kind.as_slice()[clo + c];
+            let b = m.const_bits.as_slice()[clo + c];
+            ck.push(k);
+            cb.push(b);
+            if k == model.C_INT {
+                let _ = cm.insert(b, c as% u32);
+            }
+        }
+        return FnB.{
+            fn_vmax: fn_vmax,
+            val_ty: vec.Vec::<u32>.new(),
+            ckind: ck,
+            cbits: cb,
+            c_map: cm,
+            blks: vec.Vec::<BlkBuf>.new(),
+            b0_slots: vec.Vec::<InstBuf>.new(),
+            opnd_k: vec.Vec::<u8>.new(),
+            opnd_id: vec.Vec::<u32>.new(),
+            val_lo: col.filled(vn, 0),
+            val_n: col.filled(vn, 0),
+            val_ids: vec.Vec::<u32>.new(),
+            orig_val_ty: orig_vt,
+            orig_clo: clo,
+            cur_blk: 0,
+            cur_site: NONE,
+        };
+    }
+
+    fn new_val(&mut self, ty: u32) -> u32 {
+        let id = self.val_ty.len() as% u32;
+        self.val_ty.push(ty);
+        return id;
+    }
+
+    fn new_blk(&mut self, param_tys: &[u32]) -> u32 {
+        let bid = self.blks.len() as% u32;
+        let lo = self.val_ty.len() as% u32;
+        for i in 0..param_tys.len() {
+            let _ = self.new_val(param_tys[i]);
+        }
+        self.blks.push(BlkBuf.{
+            val_lo: lo,
+            param_n: param_tys.len() as% u32,
+            ins: vec.Vec::<InstBuf>.new(),
+            tkind: model.TM_UNREACHABLE,
+            topnd_k: 0,
+            topnd_id: 0,
+            has_topnd: false,
+            tgts: vec.Vec::<TgtBuf>.new(),
+        });
+        return bid;
+    }
+
+    fn blk_param(&self, bid: u32, k: usize) -> u32 {
+        return self.blks.as_slice()[bid as usize].val_lo + (k as% u32);
+    }
+
+    fn const_int(&mut self, lm: &mut model.Module, hi: u64, lo: u64) -> u32 {
+        let w = lm.wide.intern(hi, lo);
+        let prev = self.c_map.get(w as u64);
+        if prev != NONE { return prev; }
+        let cid = self.ckind.len() as% u32;
+        self.ckind.push(model.C_INT);
+        self.cbits.push(w as u64);
+        let _ = self.c_map.insert(w as u64, cid);
+        return cid;
+    }
+
+    fn const_zero_float(&mut self, fmt: u32) -> u32 {
+        let k = if fmt == vtypes.F16 then model.C_F16 else if fmt == vtypes.BF16 then model.C_BF16 else if fmt == vtypes.F32 then model.C_F32 else model.C_F64;
+        for i in 0..self.ckind.len() {
+            if self.ckind.as_slice()[i] == k && self.cbits.as_slice()[i] == 0 { return i as% u32; }
+        }
+        let cid = self.ckind.len() as% u32;
+        self.ckind.push(k);
+        self.cbits.push(0);
+        return cid;
+    }
+
+    fn zero_elem(&mut self, lm: &mut model.Module, elem_ty: u32) -> u32 {
+        if lm.types.tag_of(elem_ty) == types.TK_FLOAT {
+            return self.const_zero_float(lm.types.a_of(elem_ty));
+        }
+        return self.const_int(lm, 0, 0);
+    }
+
+    fn push_opnds(&mut self, ks: &[u8], ids: &[u32]) -> (u32, u32) {
+        let lo = self.opnd_k.len() as% u32;
+        self.opnd_k.extend_from_slice(ks);
+        self.opnd_id.extend_from_slice(ids);
+        return (lo, ks.len() as% u32);
+    }
+
+    fn emit_raw(&mut self, op: u16, intr: u32, ty: u32, res: u32, ks: &[u8], ids: &[u32]) {
+        let (lo, n) = self.push_opnds(ks, ids);
+        self.blks.as_mut_slice()[self.cur_blk as usize].ins.push(InstBuf.{
+            op: op,
+            intr: intr,
+            ty: ty,
+            res: res,
+            opnd_lo: lo,
+            opnd_n: n,
+            site: self.cur_site,
+        });
+    }
+
+    fn emit(&mut self, op: u16, ty: u32, ks: &[u8], ids: &[u32]) -> u32 {
+        let res = if ty == NONE then NONE else self.new_val(ty);
+        self.emit_raw(op, NONE, ty, res, ks, ids);
+        return res;
+    }
+
+    fn emit_slot(&mut self, lm: &mut model.Module, elem_ty: u32) -> u32 {
+        let ptr_ty = lm.types.mk_ptr(true, elem_ty);
+        let res = self.new_val(ptr_ty);
+        self.b0_slots.push(InstBuf.{
+            op: tk.IR_T_KW_SLOT,
+            intr: NONE,
+            ty: ptr_ty,
+            res: res,
+            opnd_lo: 0,
+            opnd_n: 0,
+            site: self.cur_site,
+        });
+        return res;
+    }
+
+    fn emit_br(&mut self, bid: u32, target: u32, ks: &[u8], ids: &[u32]) {
+        let (lo, n) = self.push_opnds(ks, ids);
+        let b = &mut self.blks.as_mut_slice()[bid as usize];
+        b.tkind = model.TM_BR;
+        b.has_topnd = false;
+        b.tgts.clear();
+        b.tgts.push(TgtBuf.{ blk: target, opnd_lo: lo, opnd_n: n, kase: NONE });
+    }
+
+    fn emit_cbr(&mut self, bid: u32, cond: u32, t_blk: u32, f_blk: u32) {
+        let b = &mut self.blks.as_mut_slice()[bid as usize];
+        b.tkind = model.TM_CBR;
+        b.topnd_k = model.O_VALUE;
+        b.topnd_id = cond;
+        b.has_topnd = true;
+        b.tgts.clear();
+        b.tgts.push(TgtBuf.{ blk: t_blk, opnd_lo: 0, opnd_n: 0, kase: NONE });
+        b.tgts.push(TgtBuf.{ blk: f_blk, opnd_lo: 0, opnd_n: 0, kase: NONE });
+    }
+
+    fn emit_bounds_trap(&mut self, cond_ok: u32) {
+        let empty: [u32; 0] = [];
+        let ok_blk = self.new_blk(&empty);
+        let trap_blk = self.new_blk(&empty);
+        self.emit_cbr(self.cur_blk, cond_ok, ok_blk, trap_blk);
+        self.cur_blk = trap_blk;
+        let ek: [u8; 0] = [];
+        let _ = self.emit(tk.IR_T_PANIC_DOT_BOUNDS, NONE, &ek, &empty);
+        self.blks.as_mut_slice()[trap_blk as usize].tkind = model.TM_UNREACHABLE;
+        self.cur_blk = ok_blk;
+    }
+
+    fn bind_parts(&mut self, orig_v: u32, parts: &[u32]) {
+        self.val_lo.as_mut_slice()[orig_v as usize] = self.val_ids.len() as% u32;
+        self.val_n.as_mut_slice()[orig_v as usize] = parts.len() as% u32;
+        self.val_ids.extend_from_slice(parts);
+    }
+
+    fn bind_one(&mut self, orig_v: u32, v: u32) {
+        let one = [v];
+        self.bind_parts(orig_v, &one);
+    }
+
+    fn parts_of(&self, orig_v: u32) -> &[u32] from self {
+        let lo = self.val_lo.as_slice()[orig_v as usize] as usize;
+        let n = self.val_n.as_slice()[orig_v as usize] as usize;
+        return &self.val_ids.as_slice()[lo..lo + n];
+    }
+
+    fn get_parts(&self, orig_v: u32) -> vec.Vec<u32> {
+        let mut out = vec.Vec::<u32>.new();
+        out.extend_from_slice(self.parts_of(orig_v));
+        return out;
+    }
+
+    fn one_val(&self, orig_v: u32) -> u32 {
+        return self.parts_of(orig_v)[0];
+    }
+
+    fn opnd_pair(&self, m: &model.Module, oi: usize) -> (u8, u32) {
+        let k = m.opnd_kind.as_slice()[oi];
+        let id = m.opnd_id.as_slice()[oi];
+        if k == model.O_VALUE { return (model.O_VALUE, self.one_val(id)); }
+        return (k, id);
+    }
+
+    fn orig_opnd_ty(&self, m: &model.Module, oi: usize) -> u32 {
+        if m.opnd_kind.as_slice()[oi] == model.O_VALUE {
+            return self.orig_val_ty.as_slice()[m.opnd_id.as_slice()[oi] as usize];
+        }
+        return NONE;
+    }
+
+    fn int_const_val(&self, m: &model.Module, oi: usize) -> (bool, u64, u64) {
+        if m.opnd_kind.as_slice()[oi] != model.O_CONST { return (false, 0, 0); }
+        let cid = m.opnd_id.as_slice()[oi] as usize;
+        let row = self.orig_clo + cid;
+        if m.const_kind.as_slice()[row] != model.C_INT { return (false, 0, 0); }
+        let w = m.const_bits.as_slice()[row] as usize;
+        return (true, m.wide.hi.as_slice()[w], m.wide.lo.as_slice()[w]);
+    }
+
+    fn emit_zero_vec(&mut self, lm: &mut model.Module, vt: u32) -> u32 {
+        let lane = lm.types.a_of(vt);
+        let zc = self.zero_elem(lm, lane);
+        let ks = [model.O_CONST];
+        let ids = [zc];
+        return self.emit(tk.IR_T_VEC_DOT_SPLAT, vt, &ks, &ids);
+    }
+
+    fn emit_zero_pad(&mut self, lm: &mut model.Module, pad_ty: u32) -> u32 {
+        let xs = lm.types.x(pad_ty);
+        let len = (((xs[1] as u64) << 32) | (xs[2] as u64)) as usize;
+        let z = self.const_int(lm, 0, 0);
+        let mut ks = vec.Vec::<u8>.with_capacity(len);
+        let mut ids = vec.Vec::<u32>.with_capacity(len);
+        for _ in 0..len {
+            ks.push(model.O_CONST);
+            ids.push(z);
+        }
+        return self.emit(tk.IR_T_KW_MAKE, pad_ty, ks.as_slice(), ids.as_slice());
+    }
+
+    fn emit_mask_to_int_vec(&mut self, lm: &mut model.Module, mv: u32, w: u32, n: u32) -> u32 {
+        let it = mk_int_w(&mut lm.types, true, w);
+        let vt = mk_vec(&mut lm.types, it, n);
+        let ks = [model.O_VALUE];
+        let ids = [mv];
+        return self.emit(tk.IR_T_MASK_DOT_TO_VEC, vt, &ks, &ids);
+    }
+
+    fn emit_int_vec_to_mask(&mut self, lm: &mut model.Module, vv: u32, w: u32, n: u32) -> u32 {
+        let vt = self.val_ty.as_slice()[vv as usize];
+        let zv = self.emit_zero_vec(lm, vt);
+        let mt = mk_mask(&mut lm.types, w, n);
+        let ks = [model.O_VALUE, model.O_VALUE];
+        let ids = [vv, zv];
+        return self.emit(tk.IR_T_VEC_DOT_NE, mt, &ks, &ids);
+    }
+
+    fn split_vec_rec(&mut self, lm: &mut model.Module, v: u32, lane: u32, n: u32, target_n: u32, out: &mut vec.Vec<u32>) {
+        let mut cur = vec.Vec::<u32>.new();
+        cur.push(v);
+        let mut cur_n = n;
+        while cur_n > target_n {
+            let h = cur_n / 2;
+            let ht = mk_vec(&mut lm.types, lane, h);
+            let pair_elems = [ht, ht];
+            let pair_ty = lm.types.tuple(&pair_elems);
+            let c0 = self.const_int(lm, 0, 0);
+            let c1 = self.const_int(lm, 0, 1);
+            let mut next = vec.Vec::<u32>.with_capacity(cur.len() * 2);
+            for i in 0..cur.len() {
+                let ks = [model.O_VALUE];
+                let ids = [cur.as_slice()[i]];
+                let pair = self.emit(tk.IR_T_VEC_DOT_SPLIT, pair_ty, &ks, &ids);
+                let gks = [model.O_VALUE, model.O_CONST];
+                let g0 = [pair, c0];
+                let g1 = [pair, c1];
+                next.push(self.emit(tk.IR_T_KW_GET, ht, &gks, &g0));
+                next.push(self.emit(tk.IR_T_KW_GET, ht, &gks, &g1));
+            }
+            cur = next;
+            cur_n = h;
+        }
+        out.extend_from_slice(cur.as_slice());
+    }
+
+    fn join_vec_rec(&mut self, lm: &mut model.Module, parts: &[u32], lane: u32, pn: u32) -> u32 {
+        let mut cur = vec.Vec::<u32>.with_capacity(parts.len());
+        cur.extend_from_slice(parts);
+        let mut cur_n = pn;
+        while cur.len() > 1 {
+            let out_n = cur_n * 2;
+            let out_ty = mk_vec(&mut lm.types, lane, out_n);
+            let mut next = vec.Vec::<u32>.with_capacity(cur.len() / 2);
+            let mut i: usize = 0;
+            while i + 1 < cur.len() {
+                let ks = [model.O_VALUE, model.O_VALUE];
+                let ids = [cur.as_slice()[i], cur.as_slice()[i + 1]];
+                next.push(self.emit(tk.IR_T_VEC_DOT_JOIN, out_ty, &ks, &ids));
+                i = i + 2;
+            }
+            cur = next;
+            cur_n = out_n;
+        }
+        return cur.as_slice()[0];
+    }
+
+    fn split_any_rec(&mut self, lm: &mut model.Module, v: u32, is_mask: bool, ew: u32, n: u32, target_n: u32, out: &mut vec.Vec<u32>) {
+        if n == target_n {
+            out.push(v);
+            return;
+        }
+        if !is_mask {
+            self.split_vec_rec(lm, v, ew, n, target_n, out);
+            return;
+        }
+        let iv = self.emit_mask_to_int_vec(lm, v, ew, n);
+        let it = mk_int_w(&mut lm.types, true, ew);
+        let mut raw = vec.Vec::<u32>.new();
+        self.split_vec_rec(lm, iv, it, n, target_n, &mut raw);
+        for i in 0..raw.len() {
+            out.push(self.emit_int_vec_to_mask(lm, raw.as_slice()[i], ew, target_n));
+        }
+    }
+
+    fn join_any_rec(&mut self, lm: &mut model.Module, parts: &[u32], is_mask: bool, ew: u32, pn: u32) -> u32 {
+        if parts.len() == 1 { return parts[0]; }
+        if !is_mask {
+            return self.join_vec_rec(lm, parts, ew, pn);
+        }
+        let it = mk_int_w(&mut lm.types, true, ew);
+        let mut raw = vec.Vec::<u32>.with_capacity(parts.len());
+        for i in 0..parts.len() {
+            raw.push(self.emit_mask_to_int_vec(lm, parts[i], ew, pn));
+        }
+        let joined = self.join_vec_rec(lm, raw.as_slice(), it, pn);
+        return self.emit_int_vec_to_mask(lm, joined, ew, pn * (parts.len() as% u32));
+    }
+
+    fn pack_to_base(&mut self, lm: &mut model.Module, orig: &model.Module, tm: &TyMap, orig_t: u32, parts: &[u32]) -> u32 {
+        let (wide, is_mask, ew, n, bytes) = is_wide_vec(orig, orig_t, tm.base_vmax);
+        if !wide { return parts[0]; }
+        let base_k = bytes / tm.base_vmax;
+        let base_pn = n / base_k;
+        let fn_k = parts.len() as% u32;
+        let fn_pn = n / fn_k;
+        let new_ew = if is_mask then ew else tm.rep.as_slice()[ew as usize];
+        let mut base_parts = vec.Vec::<u32>.new();
+        for i in 0..parts.len() {
+            self.split_any_rec(lm, parts[i], is_mask, new_ew, fn_pn, base_pn, &mut base_parts);
+        }
+        let arr_ty = tm.rep.as_slice()[orig_t as usize];
+        let mut ks = vec.Vec::<u8>.with_capacity(base_parts.len());
+        for _ in 0..base_parts.len() {
+            ks.push(model.O_VALUE);
+        }
+        return self.emit(tk.IR_T_KW_MAKE, arr_ty, ks.as_slice(), base_parts.as_slice());
+    }
+
+    fn unpack_from_base(&mut self, lm: &mut model.Module, orig: &model.Module, tm: &TyMap, orig_t: u32, arr_val: u32) -> vec.Vec<u32> {
+        let (wide, is_mask, ew, n, bytes) = is_wide_vec(orig, orig_t, tm.base_vmax);
+        if !wide {
+            let mut one = vec.Vec::<u32>.new();
+            one.push(arr_val);
+            return one;
+        }
+        let base_k = bytes / tm.base_vmax;
+        let base_pn = n / base_k;
+        let (fn_k, _) = part_count_and_ty(lm, orig, orig_t, tm, self.fn_vmax);
+        let new_ew = if is_mask then ew else tm.rep.as_slice()[ew as usize];
+        let base_pt = if is_mask then mk_mask(&mut lm.types, ew, base_pn) else mk_vec(&mut lm.types, new_ew, base_pn);
+        let mut base_parts = vec.Vec::<u32>.with_capacity(base_k as usize);
+        for i in 0..base_k {
+            let ci = self.const_int(lm, 0, i as u64);
+            let ks = [model.O_VALUE, model.O_CONST];
+            let ids = [arr_val, ci];
+            base_parts.push(self.emit(tk.IR_T_KW_GET, base_pt, &ks, &ids));
+        }
+        let ratio = (base_k / fn_k) as usize;
+        let mut out = vec.Vec::<u32>.with_capacity(fn_k as usize);
+        for j in 0..fn_k as usize {
+            out.push(self.join_any_rec(lm, &base_parts.as_slice()[j * ratio..(j + 1) * ratio], is_mask, new_ew, base_pn));
+        }
+        return out;
+    }
+
+    fn emit_load_elem_or_slice_ptr(&mut self, lm: &mut model.Module, orig: &model.Module, tm: &TyMap, mem_oi: usize) -> (u32, u32, bool, bool, u32) {
+        let st = self.orig_opnd_ty(orig, mem_oi);
+        let sv = self.one_val(orig.opnd_id.as_slice()[mem_oi]);
+        let (is_ep, ep_el, _) = vtypes.elem_ptr_operand(orig, st);
+        if is_ep {
+            let nt_el = tm.rep.as_slice()[ep_el as usize];
+            return (sv, NONE, false, true, nt_el);
+        }
+        let (_, el, mutable, _, _) = vtypes.mem_operand(orig, st);
+        let nt_el = tm.rep.as_slice()[el as usize];
+        let inner = orig.types.b_of(st);
+        let it = orig.types.tag_of(inner);
+        let pty = lm.types.mk_ptr(mutable, nt_el);
+        if it == types.TK_ARRAY {
+            let len = vtypes.array_len(orig, inner);
+            let c_len = self.const_int(lm, 0, len);
+            let ks = [model.O_VALUE];
+            let ids = [sv];
+            let p = self.emit(tk.IR_T_KW_CAST, pty, &ks, &ids);
+            let len_v = self.emit_usize_const(lm, c_len);
+            return (p, len_v, false, false, nt_el);
+        }
+        let ks = [model.O_VALUE];
+        let ids = [sv];
+        let p = self.emit(tk.IR_T_SLICE_DOT_PTR, pty, &ks, &ids);
+        let usize_t = lm.types.usize_t();
+        let len_v = self.emit(tk.IR_T_SLICE_DOT_LEN, usize_t, &ks, &ids);
+        return (p, len_v, true, false, nt_el);
+    }
+
+    fn emit_usize_const(&mut self, lm: &mut model.Module, cid: u32) -> u32 {
+        let usize_t = lm.types.usize_t();
+        let ks = [model.O_CONST];
+        let ids = [cid];
+        return self.emit(tk.IR_T_KW_CAST, usize_t, &ks, &ids);
+    }
+
+    fn emit_range_check(&mut self, lm: &mut model.Module, idx_v: u32, len_v: u32, count: u32, align_n: u32) {
+        let bool_t = lm.types.key(types.TK_BOOL, 0, 0);
+        let usize_t = lm.types.usize_t();
+        let k2 = [model.O_VALUE, model.O_VALUE];
+        let kc = [model.O_VALUE, model.O_CONST];
+        let i_le = [idx_v, len_v];
+        let ok1 = self.emit(tk.IR_T_KW_LE, bool_t, &k2, &i_le);
+        let sub_ids = [len_v, idx_v];
+        let rem = self.emit(tk.IR_T_SUB_DOT_WRAP, usize_t, &k2, &sub_ids);
+        let cn = self.const_int(lm, 0, count as u64);
+        let rem_ids = [rem, cn];
+        let ok2 = self.emit(tk.IR_T_KW_GE, bool_t, &kc, &rem_ids);
+        let and_ids = [ok1, ok2];
+        let mut ok = self.emit(tk.IR_T_KW_AND, bool_t, &k2, &and_ids);
+        if align_n > 1 {
+            let cm = self.const_int(lm, 0, (align_n - 1) as u64);
+            let a_ids = [idx_v, cm];
+            let rem_a = self.emit(tk.IR_T_KW_AND, usize_t, &kc, &a_ids);
+            let c0 = self.const_int(lm, 0, 0);
+            let z_ids = [rem_a, c0];
+            let ok_a = self.emit(tk.IR_T_KW_EQ, bool_t, &kc, &z_ids);
+            let both = [ok, ok_a];
+            ok = self.emit(tk.IR_T_KW_AND, bool_t, &k2, &both);
+        }
+        self.emit_bounds_trap(ok);
+    }
+
+    fn emit_add_overflow_ok(&mut self, lm: &mut model.Module, idx_v: u32, add_k: u64) -> u32 {
+        let bool_t = lm.types.key(types.TK_BOOL, 0, 0);
+        let limit = 0xffff_ffff_ffff_ffffu64 - add_k;
+        let cl = self.const_int(lm, 0, limit);
+        let kc = [model.O_VALUE, model.O_CONST];
+        let ids = [idx_v, cl];
+        return self.emit(tk.IR_T_KW_LE, bool_t, &kc, &ids);
+    }
+
+    fn emit_idx_val(&mut self, lm: &mut model.Module, m: &model.Module, oi: usize) -> u32 {
+        let usize_t = lm.types.usize_t();
+        let (ok, id) = self.opnd_pair(m, oi);
+        if ok == model.O_VALUE {
+            let vt = self.val_ty.as_slice()[id as usize];
+            if vt == usize_t { return id; }
+            let ks = [model.O_VALUE];
+            let ids = [id];
+            return self.emit(tk.IR_T_KW_CAST, usize_t, &ks, &ids);
+        }
+        let ks = [model.O_CONST];
+        let ids = [id];
+        return self.emit(tk.IR_T_KW_CAST, usize_t, &ks, &ids);
+    }
+
+    fn emit_store_part_to_slot(&mut self, lm: &mut model.Module, slot: u32, elem_ty: u32, off_elems: u64, part_v: u32, part_ty: u32) {
+        let p_el_ty = lm.types.mk_ptr(true, elem_ty);
+        let p_pt_ty = lm.types.mk_ptr(true, part_ty);
+        let co = self.const_int(lm, 0, off_elems);
+        let eks = [model.O_VALUE, model.O_CONST];
+        let eids = [slot, co];
+        let ep = self.emit(tk.IR_T_ADDR_DOT_ELEM, p_el_ty, &eks, &eids);
+        let cks = [model.O_VALUE];
+        let cids = [ep];
+        let pp = self.emit(tk.IR_T_KW_CAST, p_pt_ty, &cks, &cids);
+        let sks = [model.O_VALUE, model.O_VALUE];
+        let sids = [pp, part_v];
+        let _ = self.emit(tk.IR_T_KW_STORE, NONE, &sks, &sids);
+    }
+
+    fn emit_load_part_from_slot(&mut self, lm: &mut model.Module, slot: u32, elem_ty: u32, off_elems: u64, part_ty: u32) -> u32 {
+        let p_el_ty = lm.types.mk_ptr(true, elem_ty);
+        let p_pt_ty = lm.types.mk_ptr(false, part_ty);
+        let co = self.const_int(lm, 0, off_elems);
+        let eks = [model.O_VALUE, model.O_CONST];
+        let eids = [slot, co];
+        let ep = self.emit(tk.IR_T_ADDR_DOT_ELEM, p_el_ty, &eks, &eids);
+        let cks = [model.O_VALUE];
+        let cids = [ep];
+        let pp = self.emit(tk.IR_T_KW_CAST, p_pt_ty, &cks, &cids);
+        let lks = [model.O_VALUE];
+        let lids = [pp];
+        return self.emit(tk.IR_T_KW_LOAD, part_ty, &lks, &lids);
+    }
+
+    fn emit_slot_mask(&mut self, lm: &mut model.Module, w: u32, pn: u32, bits: u64) -> u32 {
+        let it = mk_int_w(&mut lm.types, true, w);
+        let arr_ty = mk_array(&mut lm.types, it, pn as u64);
+        let slot = self.emit_slot(lm, arr_ty);
+        let p_it = lm.types.mk_ptr(true, it);
+        let c0 = self.const_int(lm, 0, 0);
+        let cm1 = self.const_int(lm, 0xffff_ffff_ffff_ffffu64, 0xffff_ffff_ffff_ffffu64);
+        for j in 0..pn {
+            let cj = self.const_int(lm, 0, j as u64);
+            let eks = [model.O_VALUE, model.O_CONST];
+            let eids = [slot, cj];
+            let ep = self.emit(tk.IR_T_ADDR_DOT_ELEM, p_it, &eks, &eids);
+            let set = ((bits >> j as u64) & 1) != 0;
+            let cv = if set then cm1 else c0;
+            let sks = [model.O_VALUE, model.O_CONST];
+            let sids = [ep, cv];
+            let _ = self.emit(tk.IR_T_KW_STORE, NONE, &sks, &sids);
+        }
+        let mt = mk_mask(&mut lm.types, w, pn);
+        let p_mt = lm.types.mk_ptr(false, mt);
+        let cks = [model.O_VALUE];
+        let cids = [slot];
+        let mp = self.emit(tk.IR_T_KW_CAST, p_mt, &cks, &cids);
+        let lids = [mp];
+        return self.emit(tk.IR_T_KW_LOAD, mt, &cks, &lids);
+    }
+
+    fn emit_to_bits_u64(&mut self, lm: &mut model.Module, mv: u32, pn: u32) -> u32 {
+        let bw = vtypes.to_bits_width(pn);
+        let bt = mk_int_w(&mut lm.types, false, bw);
+        let ks = [model.O_VALUE];
+        let ids = [mv];
+        let b = self.emit(tk.IR_T_MASK_DOT_TO_BITS, bt, &ks, &ids);
+        let u64_t = mk_int_w(&mut lm.types, false, 64);
+        if bt == u64_t { return b; }
+        let cids = [b];
+        return self.emit(tk.IR_T_KW_CAST, u64_t, &ks, &cids);
+    }
+
+    fn emit_is_bit_set(&mut self, lm: &mut model.Module, bits_u64: u32, j: u32) -> u32 {
+        let u64_t = mk_int_w(&mut lm.types, false, 64);
+        let bool_t = lm.types.key(types.TK_BOOL, 0, 0);
+        let cj = self.const_int(lm, 0, j as u64);
+        let kc = [model.O_VALUE, model.O_CONST];
+        let sh_ids = [bits_u64, cj];
+        let sh = self.emit(tk.IR_T_KW_SHR, u64_t, &kc, &sh_ids);
+        let c1 = self.const_int(lm, 0, 1);
+        let a_ids = [sh, c1];
+        let bit = self.emit(tk.IR_T_KW_AND, u64_t, &kc, &a_ids);
+        let c0 = self.const_int(lm, 0, 0);
+        let n_ids = [bit, c0];
+        return self.emit(tk.IR_T_KW_NE, bool_t, &kc, &n_ids);
+    }
+
+    fn emit_narrow_idx_to_byte(&mut self, lm: &mut model.Module, v: u32, signed: bool, bits: u32, n: u32) -> u32 {
+        if bits == 8 { return v; }
+        let b_ty = mk_int_w(&mut lm.types, signed, 8);
+        let out_ty = mk_vec(&mut lm.types, b_ty, n);
+        let ks = [model.O_VALUE];
+        let ids = [v];
+        return self.emit(tk.IR_T_VEC_DOT_CAST_DOT_SAT, out_ty, &ks, &ids);
+    }
+
+    fn align_idx_parts(&mut self, lm: &mut model.Module, orig: &model.Module, tm: &TyMap, idx_orig_v: u32, idx_orig_ty: u32, target_k: u32, target_pn: u32, sat_narrow: bool) -> vec.Vec<u32> {
+        let (_, _, ilane, in_n, _) = vec_info(orig, idx_orig_ty);
+        let ic = vtypes.classify(orig, ilane);
+        let new_ilane = tm.rep.as_slice()[ilane as usize];
+        let iparts = self.get_parts(idx_orig_v);
+        let ik = iparts.len() as% u32;
+        let ipn = in_n / ik;
+        if ik == target_k { return iparts; }
+        if ik < target_k {
+            let mut out = vec.Vec::<u32>.with_capacity(target_k as usize);
+            for i in 0..iparts.len() {
+                self.split_vec_rec(lm, iparts.as_slice()[i], new_ilane, ipn, target_pn, &mut out);
+            }
+            return out;
+        }
+        let ratio = (ik / target_k) as usize;
+        if !sat_narrow { return iparts; }
+        let mut narrow_parts = vec.Vec::<u32>.with_capacity(iparts.len());
+        for i in 0..iparts.len() {
+            narrow_parts.push(self.emit_narrow_idx_to_byte(lm, iparts.as_slice()[i], ic.signed, ic.bits, ipn));
+        }
+        let byte_t = mk_int_w(&mut lm.types, ic.signed, 8);
+        let mut out = vec.Vec::<u32>.with_capacity(target_k as usize);
+        for j in 0..target_k as usize {
+            out.push(self.join_vec_rec(lm, &narrow_parts.as_slice()[j * ratio..(j + 1) * ratio], byte_t, ipn));
+        }
+        return out;
+    }
+
+    fn emit_vec_checked(&mut self, lm: &mut model.Module, orig: &model.Module, tm: &mut TyMap, op: u16, ol: usize, orig_rt: u32, orig_rv: u32) {
+        let (none_tag, some_tag, orig_p) = tm.opt_info(orig, orig_rt);
+        let (k, part_ty) = part_count_and_ty(lm, orig, orig_p, tm, self.fn_vmax);
+        let (opt_part_ty, op_none, op_some) = tm.ensure_option(lm, part_ty);
+        let a = self.get_parts(orig.opnd_id.as_slice()[ol]);
+        let b = self.get_parts(orig.opnd_id.as_slice()[ol + 1]);
+        let u32_t = mk_int_w(&mut lm.types, false, 32);
+        let bool_t = lm.types.key(types.TK_BOOL, 0, 0);
+        let c_some = self.const_int(lm, 0, op_some as u64);
+        let mut part_opts = vec.Vec::<u32>.with_capacity(k as usize);
+        let mut all_ok = NONE;
+        for p in 0..k as usize {
+            let ks = [model.O_VALUE, model.O_VALUE];
+            let ids = [a.as_slice()[p], b.as_slice()[p]];
+            let po = self.emit(op, opt_part_ty, &ks, &ids);
+            part_opts.push(po);
+            let tks = [model.O_VALUE];
+            let tids = [po];
+            let tg = self.emit(tk.IR_T_ENUM_DOT_TAG, u32_t, &tks, &tids);
+            let eqks = [model.O_VALUE, model.O_CONST];
+            let eqids = [tg, c_some];
+            let okp = self.emit(tk.IR_T_KW_EQ, bool_t, &eqks, &eqids);
+            if p == 0 {
+                all_ok = okp;
+            } else {
+                let aks = [model.O_VALUE, model.O_VALUE];
+                let aids = [all_ok, okp];
+                all_ok = self.emit(tk.IR_T_KW_AND, bool_t, &aks, &aids);
+            }
+        }
+        self.emit_opt_join(lm, orig, tm, orig_rt, orig_rv, none_tag, some_tag, orig_p, op_none, op_some, part_ty, part_opts.as_slice(), all_ok);
+    }
+
+    fn emit_opt_join(
+        &mut self,
+        lm: &mut model.Module,
+        orig: &model.Module,
+        tm: &TyMap,
+        orig_rt: u32,
+        orig_rv: u32,
+        none_tag: u32,
+        some_tag: u32,
+        orig_p: u32,
+        _op_none: u32,
+        op_some: u32,
+        part_ty: u32,
+        part_opts: &[u32],
+        all_ok: u32,
+    ) {
+        let new_rt = tm.rep.as_slice()[orig_rt as usize];
+        let empty: [u32; 0] = [];
+        let b_some = self.new_blk(&empty);
+        let b_none = self.new_blk(&empty);
+        let join_p = [new_rt];
+        let b_join = self.new_blk(&join_p);
+        self.emit_cbr(self.cur_blk, all_ok, b_some, b_none);
+
+        self.cur_blk = b_some;
+        let c_opsome = self.const_int(lm, 0, op_some as u64);
+        let c_0 = self.const_int(lm, 0, 0);
+        let mut vals = vec.Vec::<u32>.with_capacity(part_opts.len());
+        for p in 0..part_opts.len() {
+            let gks = [model.O_VALUE, model.O_CONST, model.O_CONST];
+            let gids = [part_opts[p], c_opsome, c_0];
+            vals.push(self.emit(tk.IR_T_ENUM_DOT_GET, part_ty, &gks, &gids));
+        }
+        let packed = self.pack_to_base(lm, orig, tm, orig_p, vals.as_slice());
+        let vfm = tm.var_field_map_of(orig_rt, some_tag);
+        let c_stag = self.const_int(lm, 0, some_tag as u64);
+        let pks = [model.O_VALUE];
+        let pids = [packed];
+        let some_v = self.emit_make_padded_opnds(lm, tm, tk.IR_T_ENUM_DOT_MAKE, new_rt, true, c_stag, vfm, &pks, &pids);
+        let bks = [model.O_VALUE];
+        let bids = [some_v];
+        self.emit_br(self.cur_blk, b_join, &bks, &bids);
+
+        self.cur_blk = b_none;
+        let c_none = self.const_int(lm, 0, none_tag as u64);
+        let nks = [model.O_CONST];
+        let nids = [c_none];
+        let none_v = self.emit(tk.IR_T_ENUM_DOT_MAKE, new_rt, &nks, &nids);
+        let nbid = [none_v];
+        self.emit_br(self.cur_blk, b_join, &bks, &nbid);
+
+        self.cur_blk = b_join;
+        self.bind_one(orig_rv, self.blk_param(b_join, 0));
+    }
+
+    fn emit_make_padded_opnds(&mut self, lm: &mut model.Module, tm: &TyMap, op: u16, ty: u32, has_var: bool, c_var: u32, fm_id: u32, orig_ks: &[u8], orig_ids: &[u32]) -> u32 {
+        if fm_id == NONE {
+            let mut ks = vec.Vec::<u8>.with_capacity((if has_var then 1 else 0) + orig_ks.len());
+            let mut ids = vec.Vec::<u32>.with_capacity((if has_var then 1 else 0) + orig_ids.len());
+            if has_var {
+                ks.push(model.O_CONST);
+                ids.push(c_var);
+            }
+            ks.extend_from_slice(orig_ks);
+            ids.extend_from_slice(orig_ids);
+            return self.emit(op, ty, ks.as_slice(), ids.as_slice());
+        }
+        let tot = tm.fm.total.as_slice()[fm_id as usize] as usize;
+        let mut ks = col.filled(tot, model.O_VALUE);
+        let mut ids = col.filled(tot, NONE);
+        let plo = tm.fm.pad_lo.as_slice()[fm_id as usize] as usize;
+        let pn = tm.fm.pad_n.as_slice()[fm_id as usize] as usize;
+        for p in 0..pn {
+            let rk = tm.fm.pad_rk.as_slice()[plo + p] as usize;
+            let pt = tm.fm.pad_ty.as_slice()[plo + p];
+            ids.as_mut_slice()[rk] = self.emit_zero_pad(lm, pt);
+        }
+        let mlo = tm.fm.map_lo.as_slice()[fm_id as usize] as usize;
+        let mn = tm.fm.map_n.as_slice()[fm_id as usize] as usize;
+        for k in 0..mn {
+            let rk = tm.fm.new_idx.as_slice()[mlo + k] as usize;
+            ks.as_mut_slice()[rk] = orig_ks[k];
+            ids.as_mut_slice()[rk] = orig_ids[k];
+        }
+        if has_var {
+            let mut aks = vec.Vec::<u8>.with_capacity(1 + tot);
+            let mut aids = vec.Vec::<u32>.with_capacity(1 + tot);
+            aks.push(model.O_CONST);
+            aids.push(c_var);
+            aks.extend_from_slice(ks.as_slice());
+            aids.extend_from_slice(ids.as_slice());
+            return self.emit(op, ty, aks.as_slice(), aids.as_slice());
+        }
+        return self.emit(op, ty, ks.as_slice(), ids.as_slice());
+    }
+
+    fn emit_vec_cast(&mut self, lm: &mut model.Module, orig: &model.Module, tm: &mut TyMap, op: u16, ol: usize, orig_rt: u32, orig_rv: u32) {
+        let is_try = op == tk.IR_T_VEC_DOT_CAST_DOT_TRY;
+        let mut orig_to = orig_rt;
+        let mut none_tag = 0u32;
+        let mut some_tag = 1u32;
+        if is_try {
+            let (nt, st, p) = tm.opt_info(orig, orig_rt);
+            none_tag = nt;
+            some_tag = st;
+            orig_to = p;
+        }
+        let src_v = orig.opnd_id.as_slice()[ol];
+        let src_ot = self.orig_val_ty.as_slice()[src_v as usize];
+        let (_, _, slane, sn, _) = vec_info(orig, src_ot);
+        let (_, _, tlane, _, _) = vec_info(orig, orig_to);
+        let new_slane = tm.rep.as_slice()[slane as usize];
+        let new_tlane = tm.rep.as_slice()[tlane as usize];
+        let sparts = self.get_parts(src_v);
+        let sk = sparts.len() as% u32;
+        let spn = sn / sk;
+        let (tk_n, tpart_ty) = part_count_and_ty(lm, orig, orig_to, tm, self.fn_vmax);
+        let tpn = sn / tk_n;
+        let mut cast_in = vec.Vec::<u32>.new();
+        let mut cast_in_n = spn;
+        if sk == tk_n {
+            cast_in = sparts;
+        } else if sk < tk_n {
+            cast_in_n = tpn;
+            for i in 0..sparts.len() {
+                self.split_vec_rec(lm, sparts.as_slice()[i], new_slane, spn, tpn, &mut cast_in);
+            }
+        } else {
+            cast_in = sparts;
+        }
+        let cast_out_ty = mk_vec(&mut lm.types, new_tlane, cast_in_n);
+        if !is_try {
+            let mut casted = vec.Vec::<u32>.with_capacity(cast_in.len());
+            for i in 0..cast_in.len() {
+                let ks = [model.O_VALUE];
+                let ids = [cast_in.as_slice()[i]];
+                casted.push(self.emit(op, cast_out_ty, &ks, &ids));
+            }
+            if sk > tk_n {
+                let ratio = (sk / tk_n) as usize;
+                let mut out = vec.Vec::<u32>.with_capacity(tk_n as usize);
+                for j in 0..tk_n as usize {
+                    out.push(self.join_vec_rec(lm, &casted.as_slice()[j * ratio..(j + 1) * ratio], new_tlane, cast_in_n));
+                }
+                self.bind_parts(orig_rv, out.as_slice());
+            } else {
+                self.bind_parts(orig_rv, casted.as_slice());
+            }
+            return;
+        }
+        let (opt_out_ty, op_none, op_some) = tm.ensure_option(lm, cast_out_ty);
+        let u32_t = mk_int_w(&mut lm.types, false, 32);
+        let bool_t = lm.types.key(types.TK_BOOL, 0, 0);
+        let c_some = self.const_int(lm, 0, op_some as u64);
+        let mut part_opts = vec.Vec::<u32>.with_capacity(cast_in.len());
+        let mut all_ok = NONE;
+        for p in 0..cast_in.len() {
+            let ks = [model.O_VALUE];
+            let ids = [cast_in.as_slice()[p]];
+            let po = self.emit(op, opt_out_ty, &ks, &ids);
+            part_opts.push(po);
+            let tg = self.emit(tk.IR_T_ENUM_DOT_TAG, u32_t, &ks, &[po]);
+            let eqks = [model.O_VALUE, model.O_CONST];
+            let eqids = [tg, c_some];
+            let okp = self.emit(tk.IR_T_KW_EQ, bool_t, &eqks, &eqids);
+            if p == 0 {
+                all_ok = okp;
+            } else {
+                let aks = [model.O_VALUE, model.O_VALUE];
+                let aids = [all_ok, okp];
+                all_ok = self.emit(tk.IR_T_KW_AND, bool_t, &aks, &aids);
+            }
+        }
+        let _ = tpart_ty;
+        let _ = op_none;
+        let new_rt = tm.rep.as_slice()[orig_rt as usize];
+        let empty: [u32; 0] = [];
+        let b_some = self.new_blk(&empty);
+        let b_none = self.new_blk(&empty);
+        let join_p = [new_rt];
+        let b_join = self.new_blk(&join_p);
+        self.emit_cbr(self.cur_blk, all_ok, b_some, b_none);
+
+        self.cur_blk = b_some;
+        let c_opsome = self.const_int(lm, 0, op_some as u64);
+        let c_0 = self.const_int(lm, 0, 0);
+        let mut vals = vec.Vec::<u32>.with_capacity(part_opts.len());
+        for p in 0..part_opts.len() {
+            let gks = [model.O_VALUE, model.O_CONST, model.O_CONST];
+            let gids = [part_opts.as_slice()[p], c_opsome, c_0];
+            vals.push(self.emit(tk.IR_T_ENUM_DOT_GET, cast_out_ty, &gks, &gids));
+        }
+        let mut final_parts = vals;
+        if sk > tk_n {
+            let ratio = (sk / tk_n) as usize;
+            let mut joined = vec.Vec::<u32>.with_capacity(tk_n as usize);
+            for j in 0..tk_n as usize {
+                joined.push(self.join_vec_rec(lm, &final_parts.as_slice()[j * ratio..(j + 1) * ratio], new_tlane, cast_in_n));
+            }
+            final_parts = joined;
+        }
+        let packed = self.pack_to_base(lm, orig, tm, orig_to, final_parts.as_slice());
+        let vfm = tm.var_field_map_of(orig_rt, some_tag);
+        let c_stag = self.const_int(lm, 0, some_tag as u64);
+        let pks = [model.O_VALUE];
+        let pv = [packed];
+        let some_v = self.emit_make_padded_opnds(lm, tm, tk.IR_T_ENUM_DOT_MAKE, new_rt, true, c_stag, vfm, &pks, &pv);
+        let bks = [model.O_VALUE];
+        let bids = [some_v];
+        self.emit_br(self.cur_blk, b_join, &bks, &bids);
+
+        self.cur_blk = b_none;
+        let c_none = self.const_int(lm, 0, none_tag as u64);
+        let nks = [model.O_CONST];
+        let nids = [c_none];
+        let none_v = self.emit(tk.IR_T_ENUM_DOT_MAKE, new_rt, &nks, &nids);
+        let nbids = [none_v];
+        self.emit_br(self.cur_blk, b_join, &bks, &nbids);
+
+        self.cur_blk = b_join;
+        self.bind_one(orig_rv, self.blk_param(b_join, 0));
+    }
+
+    fn emit_mask_rewiden(&mut self, lm: &mut model.Module, orig: &model.Module, tm: &TyMap, ol: usize, orig_rt: u32, orig_rv: u32) {
+        let src_v = orig.opnd_id.as_slice()[ol];
+        let src_ot = self.orig_val_ty.as_slice()[src_v as usize];
+        let (_, _, w1, n, _) = vec_info(orig, src_ot);
+        let (_, _, w2, _, _) = vec_info(orig, orig_rt);
+        let sparts = self.get_parts(src_v);
+        let sk = sparts.len() as% u32;
+        let spn = n / sk;
+        let (tk_n, tpart_ty) = part_count_and_ty(lm, orig, orig_rt, tm, self.fn_vmax);
+        let tpn = n / tk_n;
+        if w1 == w2 {
+            self.bind_parts(orig_rv, sparts.as_slice());
+            return;
+        }
+        if sk == tk_n {
+            let mut out = vec.Vec::<u32>.with_capacity(sk as usize);
+            let ks = [model.O_VALUE];
+            for i in 0..sk as usize {
+                let ids = [sparts.as_slice()[i]];
+                out.push(self.emit(tk.IR_T_MASK_DOT_REWIDEN, tpart_ty, &ks, &ids));
+            }
+            self.bind_parts(orig_rv, out.as_slice());
+            return;
+        }
+        if sk < tk_n {
+            let mut sub_m = vec.Vec::<u32>.with_capacity(tk_n as usize);
+            for i in 0..sk as usize {
+                self.split_any_rec(lm, sparts.as_slice()[i], true, w1, spn, tpn, &mut sub_m);
+            }
+            let mut out = vec.Vec::<u32>.with_capacity(tk_n as usize);
+            let ks = [model.O_VALUE];
+            for j in 0..tk_n as usize {
+                let ids = [sub_m.as_slice()[j]];
+                out.push(self.emit(tk.IR_T_MASK_DOT_REWIDEN, tpart_ty, &ks, &ids));
+            }
+            self.bind_parts(orig_rv, out.as_slice());
+            return;
+        }
+        let narrow_part = mk_mask(&mut lm.types, w2, spn);
+        let mut narrow_m = vec.Vec::<u32>.with_capacity(sk as usize);
+        let ks = [model.O_VALUE];
+        for i in 0..sk as usize {
+            let ids = [sparts.as_slice()[i]];
+            narrow_m.push(self.emit(tk.IR_T_MASK_DOT_REWIDEN, narrow_part, &ks, &ids));
+        }
+        let ratio = (sk / tk_n) as usize;
+        let mut out = vec.Vec::<u32>.with_capacity(tk_n as usize);
+        for j in 0..tk_n as usize {
+            out.push(self.join_any_rec(lm, &narrow_m.as_slice()[j * ratio..(j + 1) * ratio], true, w2, spn));
+        }
+        self.bind_parts(orig_rv, out.as_slice());
+    }
+
+    fn emit_vec_permute(&mut self, lm: &mut model.Module, orig: &model.Module, tm: &TyMap, ol: usize, n_opnd: usize, orig_rt: u32, orig_rv: u32) {
+        let src_v = orig.opnd_id.as_slice()[ol];
+        let src_ot = self.orig_val_ty.as_slice()[src_v as usize];
+        let (_, _, slane, sn, _) = vec_info(orig, src_ot);
+        let (_, _, tlane, tn, _) = vec_info(orig, orig_rt);
+        let new_slane = tm.rep.as_slice()[slane as usize];
+        let new_tlane = tm.rep.as_slice()[tlane as usize];
+        let sparts = self.get_parts(src_v);
+        let sk = sparts.len() as% u32;
+        let spn = sn / sk;
+        let (tk_n, tpart_ty) = part_count_and_ty(lm, orig, orig_rt, tm, self.fn_vmax);
+        let tpn = tn / tk_n;
+        let w = vtypes.lane_bits(vtypes.classify(orig, tlane));
+        let mut idxs = vec.Vec::<u32>.with_capacity(n_opnd - 1);
+        for j in 1..n_opnd {
+            let (_, _, lo) = self.int_const_val(orig, ol + j);
+            idxs.push(lo as% u32);
+        }
+        if spn != tpn {
+            let src_arr = mk_array(&mut lm.types, new_slane, sn as u64);
+            let dst_arr = mk_array(&mut lm.types, new_tlane, tn as u64);
+            let sslot = self.emit_slot(lm, src_arr);
+            let dslot = self.emit_slot(lm, dst_arr);
+            let spart_ty = mk_vec(&mut lm.types, new_slane, spn);
+            for p in 0..sk as usize {
+                self.emit_store_part_to_slot(lm, sslot, new_slane, (p as u64) * (spn as u64), sparts.as_slice()[p], spart_ty);
+            }
+            let p_el = lm.types.mk_ptr(true, new_slane);
+            for j in 0..tn as usize {
+                let cs = self.const_int(lm, 0, idxs.as_slice()[j] as u64);
+                let cd = self.const_int(lm, 0, j as u64);
+                let eks = [model.O_VALUE, model.O_CONST];
+                let sids = [sslot, cs];
+                let sp = self.emit(tk.IR_T_ADDR_DOT_ELEM, p_el, &eks, &sids);
+                let lks = [model.O_VALUE];
+                let lids = [sp];
+                let val = self.emit(tk.IR_T_KW_LOAD, new_slane, &lks, &lids);
+                let dids = [dslot, cd];
+                let dp = self.emit(tk.IR_T_ADDR_DOT_ELEM, p_el, &eks, &dids);
+                let sks = [model.O_VALUE, model.O_VALUE];
+                let stids = [dp, val];
+                let _ = self.emit(tk.IR_T_KW_STORE, NONE, &sks, &stids);
+            }
+            let mut out = vec.Vec::<u32>.with_capacity(tk_n as usize);
+            for q in 0..tk_n as usize {
+                out.push(self.emit_load_part_from_slot(lm, dslot, new_tlane, (q as u64) * (tpn as u64), tpart_ty));
+            }
+            self.bind_parts(orig_rv, out.as_slice());
+            return;
+        }
+        let mut out = vec.Vec::<u32>.with_capacity(tk_n as usize);
+        let c0 = self.const_int(lm, 0, 0);
+        for q in 0..tk_n as usize {
+            let base = q * (tpn as usize);
+            let mut acc = NONE;
+            for src_p in 0..sk as usize {
+                let mut mask_bits: u64 = 0;
+                for j in 0..tpn as usize {
+                    let src_idx = idxs.as_slice()[base + j];
+                    if (src_idx / spn) as usize == src_p {
+                        mask_bits = mask_bits | (1u64 << j as u64);
+                    }
+                }
+                if mask_bits == 0 { continue; }
+                let mut ks = vec.Vec::<u8>.with_capacity(1 + tpn as usize);
+                let mut ids = vec.Vec::<u32>.with_capacity(1 + tpn as usize);
+                ks.push(model.O_VALUE);
+                ids.push(sparts.as_slice()[src_p]);
+                for j in 0..tpn as usize {
+                    let src_idx = idxs.as_slice()[base + j];
+                    let ci = if (src_idx / spn) as usize == src_p then self.const_int(lm, 0, (src_idx % spn) as u64) else c0;
+                    ks.push(model.O_CONST);
+                    ids.push(ci);
+                }
+                let pv = self.emit(tk.IR_T_VEC_DOT_PERMUTE, tpart_ty, ks.as_slice(), ids.as_slice());
+                if acc == NONE {
+                    acc = pv;
+                } else {
+                    let mv = self.emit_slot_mask(lm, w, tpn, mask_bits);
+                    let sks = [model.O_VALUE, model.O_VALUE, model.O_VALUE];
+                    let sids = [mv, pv, acc];
+                    acc = self.emit(tk.IR_T_MASK_DOT_SELECT, tpart_ty, &sks, &sids);
+                }
+            }
+            out.push(acc);
+        }
+        self.bind_parts(orig_rv, out.as_slice());
+    }
+
+    fn emit_vec_lookup(&mut self, lm: &mut model.Module, orig: &model.Module, tm: &TyMap, ol: usize, orig_rt: u32, orig_rv: u32) {
+        let tbl_v = orig.opnd_id.as_slice()[ol];
+        let idx_v = orig.opnd_id.as_slice()[ol + 1];
+        let idx_ot = self.orig_val_ty.as_slice()[idx_v as usize];
+        let (_, _, tlane, n, _) = vec_info(orig, orig_rt);
+        let tc = vtypes.classify(orig, tlane);
+        let (_, _, ilane, _, _) = vec_info(orig, idx_ot);
+        let ic = vtypes.classify(orig, ilane);
+        let (k, tpart_ty) = part_count_and_ty(lm, orig, orig_rt, tm, self.fn_vmax);
+        let pn = n / k;
+        let tparts = self.get_parts(tbl_v);
+        let iparts_raw = self.align_idx_parts(lm, orig, tm, idx_v, idx_ot, k, pn, true);
+        let ipart_ty = self.val_ty.as_slice()[iparts_raw.as_slice()[0] as usize];
+        let ip_lane = lm.types.a_of(ipart_ty);
+        let is_float = tc.k == vtypes.K_FLOAT;
+        let tbits = vtypes.lane_bits(tc);
+        let or_lane = mk_int_w(&mut lm.types, false, tbits);
+        let or_ty = mk_vec(&mut lm.types, or_lane, pn);
+        let mut out = vec.Vec::<u32>.with_capacity(k as usize);
+        for q in 0..k as usize {
+            let iq = iparts_raw.as_slice()[q];
+            let mut acc = NONE;
+            for p in 0..k as usize {
+                let mut shifted_i = iq;
+                if p > 0 {
+                    let c_off = self.const_int(lm, 0, (p as u64) * (pn as u64));
+                    let sks = [model.O_CONST];
+                    let sids = [c_off];
+                    let off_v = self.emit(tk.IR_T_VEC_DOT_SPLAT, ipart_ty, &sks, &sids);
+                    let bks = [model.O_VALUE, model.O_VALUE];
+                    let bids = [iq, off_v];
+                    shifted_i = self.emit(tk.IR_T_VEC_DOT_SUB_DOT_WRAP, ipart_ty, &bks, &bids);
+                }
+                let lks = [model.O_VALUE, model.O_VALUE];
+                let lids = [tparts.as_slice()[p], shifted_i];
+                let mut got = self.emit(tk.IR_T_VEC_DOT_LOOKUP, tpart_ty, &lks, &lids);
+                if is_float {
+                    let bks = [model.O_VALUE];
+                    let bids = [got];
+                    got = self.emit(tk.IR_T_VEC_DOT_BITCAST, or_ty, &bks, &bids);
+                } else if tpart_ty != or_ty {
+                    let bks = [model.O_VALUE];
+                    let bids = [got];
+                    got = self.emit(tk.IR_T_VEC_DOT_BITCAST, or_ty, &bks, &bids);
+                }
+                if p == 0 {
+                    acc = got;
+                } else {
+                    let oks = [model.O_VALUE, model.O_VALUE];
+                    let oids = [acc, got];
+                    acc = self.emit(tk.IR_T_VEC_DOT_OR, or_ty, &oks, &oids);
+                }
+            }
+            if or_ty != tpart_ty {
+                let bks = [model.O_VALUE];
+                let bids = [acc];
+                acc = self.emit(tk.IR_T_VEC_DOT_BITCAST, tpart_ty, &bks, &bids);
+            }
+            out.push(acc);
+        }
+        let _ = ic;
+        let _ = ip_lane;
+        self.bind_parts(orig_rv, out.as_slice());
+    }
+
+    fn emit_vec_compress_expand(&mut self, lm: &mut model.Module, orig: &model.Module, tm: &TyMap, expand: bool, ol: usize, orig_rt: u32, orig_rv: u32) {
+        let (_, _, lane, n, _) = vec_info(orig, orig_rt);
+        let new_lane = tm.rep.as_slice()[lane as usize];
+        let (k, part_ty) = part_count_and_ty(lm, orig, orig_rt, tm, self.fn_vmax);
+        let pn = n / k;
+        let vparts = self.get_parts(orig.opnd_id.as_slice()[ol]);
+        let mparts = self.get_parts(orig.opnd_id.as_slice()[ol + 1]);
+        let usize_t = lm.types.usize_t();
+        let p_el = lm.types.mk_ptr(true, new_lane);
+        let c0 = self.const_int(lm, 0, 0);
+        let c1 = self.const_int(lm, 0, 1);
+        let cn = self.const_int(lm, 0, n as u64);
+        let z_el = self.zero_elem(lm, new_lane);
+        let zero_part = self.emit_zero_vec(lm, part_ty);
+        let mut pos = self.emit_usize_const(lm, c0);
+        let dst_arr = mk_array(&mut lm.types, new_lane, if expand then n as u64 else (n + 1) as u64);
+        let dst_slot = self.emit_slot(lm, dst_arr);
+        if !expand {
+            let src_arr = mk_array(&mut lm.types, new_lane, n as u64);
+            let src_slot = self.emit_slot(lm, src_arr);
+            for p in 0..k as usize {
+                self.emit_store_part_to_slot(lm, src_slot, new_lane, (p as u64) * (pn as u64), vparts.as_slice()[p], part_ty);
+                self.emit_store_part_to_slot(lm, dst_slot, new_lane, (p as u64) * (pn as u64), zero_part, part_ty);
+            }
+            for p in 0..k as usize {
+                let bits = self.emit_to_bits_u64(lm, mparts.as_slice()[p], pn);
+                for j in 0..pn {
+                    let cond = self.emit_is_bit_set(lm, bits, j);
+                    let ck = self.const_int(lm, 0, ((p as u64) * (pn as u64)) + (j as u64));
+                    let eks = [model.O_VALUE, model.O_CONST];
+                    let sp_ids = [src_slot, ck];
+                    let sp = self.emit(tk.IR_T_ADDR_DOT_ELEM, p_el, &eks, &sp_ids);
+                    let lks = [model.O_VALUE];
+                    let lids = [sp];
+                    let val = self.emit(tk.IR_T_KW_LOAD, new_lane, &lks, &lids);
+                    let n_val = self.emit_usize_const(lm, cn);
+                    let sks = [model.O_VALUE, model.O_VALUE, model.O_VALUE];
+                    let sids = [cond, pos, n_val];
+                    let wat = self.emit(tk.IR_T_KW_SELECT, usize_t, &sks, &sids);
+                    let aks = [model.O_VALUE, model.O_VALUE];
+                    let aids = [dst_slot, wat];
+                    let dp = self.emit(tk.IR_T_ADDR_DOT_ELEM, p_el, &aks, &aids);
+                    let stids = [dp, val];
+                    let _ = self.emit(tk.IR_T_KW_STORE, NONE, &aks, &stids);
+                    let iks = [model.O_VALUE, model.O_CONST];
+                    let iids = [pos, c1];
+                    let next_p = self.emit(tk.IR_T_ADD_DOT_WRAP, usize_t, &iks, &iids);
+                    let pids = [cond, next_p, pos];
+                    pos = self.emit(tk.IR_T_KW_SELECT, usize_t, &sks, &pids);
+                }
+            }
+        } else {
+            let src_arr = mk_array(&mut lm.types, new_lane, (n + 1) as u64);
+            let src_slot = self.emit_slot(lm, src_arr);
+            for p in 0..k as usize {
+                self.emit_store_part_to_slot(lm, src_slot, new_lane, (p as u64) * (pn as u64), vparts.as_slice()[p], part_ty);
+            }
+            let zks = [model.O_VALUE, model.O_CONST];
+            let zids = [src_slot, cn];
+            let zp = self.emit(tk.IR_T_ADDR_DOT_ELEM, p_el, &zks, &zids);
+            let zs_ks = [model.O_VALUE, model.O_CONST];
+            let zs_ids = [zp, z_el];
+            let _ = self.emit(tk.IR_T_KW_STORE, NONE, &zs_ks, &zs_ids);
+            for p in 0..k as usize {
+                let bits = self.emit_to_bits_u64(lm, mparts.as_slice()[p], pn);
+                for j in 0..pn {
+                    let cond = self.emit_is_bit_set(lm, bits, j);
+                    let aks = [model.O_VALUE, model.O_VALUE];
+                    let aids = [src_slot, pos];
+                    let sp = self.emit(tk.IR_T_ADDR_DOT_ELEM, p_el, &aks, &aids);
+                    let lks = [model.O_VALUE];
+                    let lids = [sp];
+                    let el = self.emit(tk.IR_T_KW_LOAD, new_lane, &lks, &lids);
+                    let sks = [model.O_VALUE, model.O_VALUE, model.O_CONST];
+                    let sids = [cond, el, z_el];
+                    let val = self.emit(tk.IR_T_KW_SELECT, new_lane, &sks, &sids);
+                    let ck = self.const_int(lm, 0, ((p as u64) * (pn as u64)) + (j as u64));
+                    let dks = [model.O_VALUE, model.O_CONST];
+                    let dids = [dst_slot, ck];
+                    let dp = self.emit(tk.IR_T_ADDR_DOT_ELEM, p_el, &dks, &dids);
+                    let stids = [dp, val];
+                    let _ = self.emit(tk.IR_T_KW_STORE, NONE, &aks, &stids);
+                    let iks = [model.O_VALUE, model.O_CONST];
+                    let iids = [pos, c1];
+                    let next_p = self.emit(tk.IR_T_ADD_DOT_WRAP, usize_t, &iks, &iids);
+                    let sel_ks = [model.O_VALUE, model.O_VALUE, model.O_VALUE];
+                    let pids = [cond, next_p, pos];
+                    pos = self.emit(tk.IR_T_KW_SELECT, usize_t, &sel_ks, &pids);
+                }
+            }
+        }
+        let mut out = vec.Vec::<u32>.with_capacity(k as usize);
+        for p in 0..k as usize {
+            out.push(self.emit_load_part_from_slot(lm, dst_slot, new_lane, (p as u64) * (pn as u64), part_ty));
+        }
+        self.bind_parts(orig_rv, out.as_slice());
+    }
+
+    fn emit_vec_scan_float(&mut self, lm: &mut model.Module, orig: &model.Module, tm: &TyMap, ol: usize, orig_rt: u32, orig_rv: u32) {
+        let (_, _, lane, n, _) = vec_info(orig, orig_rt);
+        let new_lane = tm.rep.as_slice()[lane as usize];
+        let (k, part_ty) = part_count_and_ty(lm, orig, orig_rt, tm, self.fn_vmax);
+        let pn = n / k;
+        let vparts = self.get_parts(orig.opnd_id.as_slice()[ol]);
+        let dst_arr = mk_array(&mut lm.types, new_lane, n as u64);
+        let dst_slot = self.emit_slot(lm, dst_arr);
+        let p_el = lm.types.mk_ptr(true, new_lane);
+        let mut acc = NONE;
+        for p in 0..k as usize {
+            for j in 0..pn {
+                let cj = self.const_int(lm, 0, j as u64);
+                let eks = [model.O_VALUE, model.O_CONST];
+                let eids = [vparts.as_slice()[p], cj];
+                let cur = self.emit(tk.IR_T_VEC_DOT_EXTRACT, new_lane, &eks, &eids);
+                if p == 0 && j == 0 {
+                    acc = cur;
+                } else {
+                    let aks = [model.O_VALUE, model.O_VALUE];
+                    let aids = [acc, cur];
+                    acc = self.emit(tk.IR_T_KW_ADD, new_lane, &aks, &aids);
+                }
+                let ck = self.const_int(lm, 0, ((p as u64) * (pn as u64)) + (j as u64));
+                let dks = [model.O_VALUE, model.O_CONST];
+                let dids = [dst_slot, ck];
+                let dp = self.emit(tk.IR_T_ADDR_DOT_ELEM, p_el, &dks, &dids);
+                let sks = [model.O_VALUE, model.O_VALUE];
+                let sids = [dp, acc];
+                let _ = self.emit(tk.IR_T_KW_STORE, NONE, &sks, &sids);
+            }
+        }
+        let mut out = vec.Vec::<u32>.with_capacity(k as usize);
+        for p in 0..k as usize {
+            out.push(self.emit_load_part_from_slot(lm, dst_slot, new_lane, (p as u64) * (pn as u64), part_ty));
+        }
+        self.bind_parts(orig_rv, out.as_slice());
+    }
+
+    fn emit_vec_load(&mut self, lm: &mut model.Module, orig: &model.Module, tm: &TyMap, op: u16, ol: usize, orig_rt: u32, orig_rv: u32) {
+        let (_, _, lane, n, _) = vec_info(orig, orig_rt);
+        let (k, part_ty) = part_count_and_ty(lm, orig, orig_rt, tm, self.fn_vmax);
+        let pn = n / k;
+        let idx_v = self.emit_idx_val(lm, orig, ol + 1);
+        if op == tk.IR_T_VEC_DOT_LOAD_MASKED {
+            let mparts = self.get_parts(orig.opnd_id.as_slice()[ol + 2]);
+            let u64_t = mk_int_w(&mut lm.types, false, 64);
+            let bool_t = lm.types.key(types.TK_BOOL, 0, 0);
+            let usize_t = lm.types.usize_t();
+            let c0 = self.const_int(lm, 0, 0);
+            let zero_part = self.emit_zero_vec(lm, part_ty);
+            let sv = self.one_val(orig.opnd_id.as_slice()[ol]);
+            let mut out = vec.Vec::<u32>.with_capacity(k as usize);
+            for p in 0..k as usize {
+                let bits = self.emit_to_bits_u64(lm, mparts.as_slice()[p], pn);
+                let nks = [model.O_VALUE, model.O_CONST];
+                let nids = [bits, c0];
+                let active = self.emit(tk.IR_T_KW_NE, bool_t, &nks, &nids);
+                let empty: [u32; 0] = [];
+                let b_act = self.new_blk(&empty);
+                let b_skp = self.new_blk(&empty);
+                let jp = [part_ty];
+                let b_jn = self.new_blk(&jp);
+                self.emit_cbr(self.cur_blk, active, b_act, b_skp);
+                self.cur_blk = b_act;
+                let off = (p as u64) * (pn as u64);
+                let mut idx_p = idx_v;
+                if p > 0 {
+                    let ok_ov = self.emit_add_overflow_ok(lm, idx_v, off);
+                    self.emit_bounds_trap(ok_ov);
+                    let co = self.const_int(lm, 0, off);
+                    let iks = [model.O_VALUE, model.O_CONST];
+                    let iids = [idx_v, co];
+                    idx_p = self.emit(tk.IR_T_ADD_DOT_WRAP, usize_t, &iks, &iids);
+                }
+                let lks = [model.O_VALUE, model.O_VALUE, model.O_VALUE];
+                let lids = [sv, idx_p, mparts.as_slice()[p]];
+                let lv = self.emit(tk.IR_T_VEC_DOT_LOAD_MASKED, part_ty, &lks, &lids);
+                let bks = [model.O_VALUE];
+                let bids = [lv];
+                self.emit_br(self.cur_blk, b_jn, &bks, &bids);
+                self.cur_blk = b_skp;
+                let zbids = [zero_part];
+                self.emit_br(self.cur_blk, b_jn, &bks, &zbids);
+                self.cur_blk = b_jn;
+                out.push(self.blk_param(b_jn, 0));
+            }
+            let _ = u64_t;
+            let _ = lane;
+            self.bind_parts(orig_rv, out.as_slice());
+            return;
+        }
+        let (base_p, len_v, _, is_ep, nt_el) = self.emit_load_elem_or_slice_ptr(lm, orig, tm, ol);
+        if !is_ep {
+            self.emit_range_check(lm, idx_v, len_v, n, if op == tk.IR_T_VEC_DOT_LOAD_ALIGNED then n else 1u32);
+        }
+        let usize_t = lm.types.usize_t();
+        let p_el = lm.types.mk_ptr(false, nt_el);
+        let p_pt = lm.types.mk_ptr(false, part_ty);
+        let mut out = vec.Vec::<u32>.with_capacity(k as usize);
+        for p in 0..k as usize {
+            let mut idx_p = idx_v;
+            if p > 0 {
+                let co = self.const_int(lm, 0, (p as u64) * (pn as u64));
+                let iks = [model.O_VALUE, model.O_CONST];
+                let iids = [idx_v, co];
+                idx_p = self.emit(tk.IR_T_ADD_DOT_WRAP, usize_t, &iks, &iids);
+            }
+            let aks = [model.O_VALUE, model.O_VALUE];
+            let aids = [base_p, idx_p];
+            let ep = self.emit(tk.IR_T_ADDR_DOT_ELEM, p_el, &aks, &aids);
+            let cks = [model.O_VALUE];
+            let cids = [ep];
+            let pp = self.emit(tk.IR_T_KW_CAST, p_pt, &cks, &cids);
+            let lids = [pp];
+            out.push(self.emit(tk.IR_T_KW_LOAD, part_ty, &cks, &lids));
+        }
+        self.bind_parts(orig_rv, out.as_slice());
+    }
+
+    fn emit_vec_store(&mut self, lm: &mut model.Module, orig: &model.Module, tm: &TyMap, op: u16, ol: usize) {
+        let val_ov = orig.opnd_id.as_slice()[ol + 2];
+        let val_ot = self.orig_val_ty.as_slice()[val_ov as usize];
+        let (_, _, _, n, _) = vec_info(orig, val_ot);
+        let vparts = self.get_parts(val_ov);
+        let k = vparts.len() as% u32;
+        let pn = n / k;
+        let part_ty = self.val_ty.as_slice()[vparts.as_slice()[0] as usize];
+        let idx_v = self.emit_idx_val(lm, orig, ol + 1);
+        let (base_p, len_v, _, is_ep, nt_el) = self.emit_load_elem_or_slice_ptr(lm, orig, tm, ol);
+        if op == tk.IR_T_VEC_DOT_STORE_MASKED {
+            let mparts = self.get_parts(orig.opnd_id.as_slice()[ol + 3]);
+            let u64_t = mk_int_w(&mut lm.types, false, 64);
+            let bool_t = lm.types.key(types.TK_BOOL, 0, 0);
+            let usize_t = lm.types.usize_t();
+            let c0 = self.const_int(lm, 0, 0);
+            let c63 = self.const_int(lm, 0, 63);
+            let mut bits_list = vec.Vec::<u32>.with_capacity(k as usize);
+            let mut act_list = vec.Vec::<u32>.with_capacity(k as usize);
+            for p in 0..k as usize {
+                let bits = self.emit_to_bits_u64(lm, mparts.as_slice()[p], pn);
+                bits_list.push(bits);
+                let nks = [model.O_VALUE, model.O_CONST];
+                let nids = [bits, c0];
+                let active = self.emit(tk.IR_T_KW_NE, bool_t, &nks, &nids);
+                act_list.push(active);
+                let empty: [u32; 0] = [];
+                let b_chk = self.new_blk(&empty);
+                let b_next = self.new_blk(&empty);
+                self.emit_cbr(self.cur_blk, active, b_chk, b_next);
+                self.cur_blk = b_chk;
+                let off = (p as u64) * (pn as u64);
+                let mut idx_p = idx_v;
+                if p > 0 {
+                    let ok_ov = self.emit_add_overflow_ok(lm, idx_v, off);
+                    self.emit_bounds_trap(ok_ov);
+                    let co = self.const_int(lm, 0, off);
+                    let iks = [model.O_VALUE, model.O_CONST];
+                    let iids = [idx_v, co];
+                    idx_p = self.emit(tk.IR_T_ADD_DOT_WRAP, usize_t, &iks, &iids);
+                }
+                let lz = self.emit(tk.IR_T_KW_CLZ, u64_t, &[model.O_VALUE], &[bits]);
+                let hi_lane_u64 = self.emit(tk.IR_T_SUB_DOT_WRAP, u64_t, &[model.O_CONST, model.O_VALUE], &[c63, lz]);
+                let hi_lane = self.emit(tk.IR_T_KW_CAST, usize_t, &[model.O_VALUE], &[hi_lane_u64]);
+                let ok1 = self.emit(tk.IR_T_KW_LT, bool_t, &[model.O_VALUE, model.O_VALUE], &[idx_p, len_v]);
+                let rem = self.emit(tk.IR_T_SUB_DOT_WRAP, usize_t, &[model.O_VALUE, model.O_VALUE], &[len_v, idx_p]);
+                let ok2 = self.emit(tk.IR_T_KW_GT, bool_t, &[model.O_VALUE, model.O_VALUE], &[rem, hi_lane]);
+                let ok = self.emit(tk.IR_T_KW_AND, bool_t, &[model.O_VALUE, model.O_VALUE], &[ok1, ok2]);
+                self.emit_bounds_trap(ok);
+                let e0: [u8; 0] = [];
+                self.emit_br(self.cur_blk, b_next, &e0, &empty);
+                self.cur_blk = b_next;
+            }
+            let sv = self.one_val(orig.opnd_id.as_slice()[ol]);
+            for p in 0..k as usize {
+                let empty: [u32; 0] = [];
+                let b_wr = self.new_blk(&empty);
+                let b_next = self.new_blk(&empty);
+                self.emit_cbr(self.cur_blk, act_list.as_slice()[p], b_wr, b_next);
+                self.cur_blk = b_wr;
+                let mut idx_p = idx_v;
+                if p > 0 {
+                    let co = self.const_int(lm, 0, (p as u64) * (pn as u64));
+                    let iks = [model.O_VALUE, model.O_CONST];
+                    let iids = [idx_v, co];
+                    idx_p = self.emit(tk.IR_T_ADD_DOT_WRAP, usize_t, &iks, &iids);
+                }
+                let sks = [model.O_VALUE, model.O_VALUE, model.O_VALUE, model.O_VALUE];
+                let sids = [sv, idx_p, vparts.as_slice()[p], mparts.as_slice()[p]];
+                let _ = self.emit(tk.IR_T_VEC_DOT_STORE_MASKED, NONE, &sks, &sids);
+                let e0: [u8; 0] = [];
+                self.emit_br(self.cur_blk, b_next, &e0, &empty);
+                self.cur_blk = b_next;
+            }
+            return;
+        }
+        let is_aligned = op == tk.IR_T_VEC_DOT_STORE_ALIGNED || op == tk.IR_T_VEC_DOT_STORE_STREAM;
+        if !is_ep {
+            self.emit_range_check(lm, idx_v, len_v, n, if is_aligned then n else 1u32);
+        }
+        let usize_t = lm.types.usize_t();
+        let p_el = lm.types.mk_ptr(true, nt_el);
+        let p_pt = lm.types.mk_ptr(true, part_ty);
+        let st_op = if op == tk.IR_T_VEC_DOT_STORE_STREAM then tk.IR_T_MEM_DOT_STORE_STREAM else tk.IR_T_KW_STORE;
+        for p in 0..k as usize {
+            let mut idx_p = idx_v;
+            if p > 0 {
+                let co = self.const_int(lm, 0, (p as u64) * (pn as u64));
+                let iks = [model.O_VALUE, model.O_CONST];
+                let iids = [idx_v, co];
+                idx_p = self.emit(tk.IR_T_ADD_DOT_WRAP, usize_t, &iks, &iids);
+            }
+            let aks = [model.O_VALUE, model.O_VALUE];
+            let aids = [base_p, idx_p];
+            let ep = self.emit(tk.IR_T_ADDR_DOT_ELEM, p_el, &aks, &aids);
+            let cks = [model.O_VALUE];
+            let cids = [ep];
+            let pp = self.emit(tk.IR_T_KW_CAST, p_pt, &cks, &cids);
+            let sks = [model.O_VALUE, model.O_VALUE];
+            let sids = [pp, vparts.as_slice()[p]];
+            let _ = self.emit(st_op, NONE, &sks, &sids);
+        }
+    }
+
+    fn emit_vec_gather(&mut self, lm: &mut model.Module, orig: &model.Module, tm: &TyMap, ol: usize, orig_rt: u32, orig_rv: u32) {
+        let (_, _, lane, n, _) = vec_info(orig, orig_rt);
+        let new_lane = tm.rep.as_slice()[lane as usize];
+        let (k, part_ty) = part_count_and_ty(lm, orig, orig_rt, tm, self.fn_vmax);
+        let pn = n / k;
+        let idx_v = orig.opnd_id.as_slice()[ol + 1];
+        let idx_ot = self.orig_val_ty.as_slice()[idx_v as usize];
+        let iparts = self.align_idx_parts(lm, orig, tm, idx_v, idx_ot, k, pn, false);
+        let sv = self.one_val(orig.opnd_id.as_slice()[ol]);
+        let ik = iparts.len() as% u32;
+        if ik == k {
+            let mut out = vec.Vec::<u32>.with_capacity(k as usize);
+            let ks = [model.O_VALUE, model.O_VALUE];
+            for p in 0..k as usize {
+                let ids = [sv, iparts.as_slice()[p]];
+                out.push(self.emit(tk.IR_T_VEC_DOT_GATHER, part_ty, &ks, &ids));
+            }
+            self.bind_parts(orig_rv, out.as_slice());
+            return;
+        }
+        let sub_n = n / ik;
+        let sub_ty = mk_vec(&mut lm.types, new_lane, sub_n);
+        let mut sub_out = vec.Vec::<u32>.with_capacity(ik as usize);
+        let ks = [model.O_VALUE, model.O_VALUE];
+        for p in 0..ik as usize {
+            let ids = [sv, iparts.as_slice()[p]];
+            sub_out.push(self.emit(tk.IR_T_VEC_DOT_GATHER, sub_ty, &ks, &ids));
+        }
+        let ratio = (ik / k) as usize;
+        let mut out = vec.Vec::<u32>.with_capacity(k as usize);
+        for j in 0..k as usize {
+            out.push(self.join_vec_rec(lm, &sub_out.as_slice()[j * ratio..(j + 1) * ratio], new_lane, sub_n));
+        }
+        self.bind_parts(orig_rv, out.as_slice());
+    }
+
+    fn emit_vec_scatter(&mut self, lm: &mut model.Module, orig: &model.Module, tm: &TyMap, ol: usize) {
+        let idx_v = orig.opnd_id.as_slice()[ol + 1];
+        let idx_ot = self.orig_val_ty.as_slice()[idx_v as usize];
+        let val_ov = orig.opnd_id.as_slice()[ol + 2];
+        let val_ot = self.orig_val_ty.as_slice()[val_ov as usize];
+        let (_, _, ilane, n, _) = vec_info(orig, idx_ot);
+        let (_, _, vlane, _, _) = vec_info(orig, val_ot);
+        let new_ilane = tm.rep.as_slice()[ilane as usize];
+        let new_vlane = tm.rep.as_slice()[vlane as usize];
+        let iparts = self.get_parts(idx_v);
+        let vparts = self.get_parts(val_ov);
+        let ik = iparts.len() as% u32;
+        let vk = vparts.len() as% u32;
+        let ipn = n / ik;
+        let vpn = n / vk;
+        let (base_p, len_v, _, _, nt_el) = self.emit_load_elem_or_slice_ptr(lm, orig, tm, ol);
+        let usize_t = lm.types.usize_t();
+        let bool_t = lm.types.key(types.TK_BOOL, 0, 0);
+        let mut idx_vals = vec.Vec::<u32>.with_capacity(n as usize);
+        for j in 0..n {
+            let p = (j / ipn) as usize;
+            let sub = j % ipn;
+            let cs = self.const_int(lm, 0, sub as u64);
+            let eks = [model.O_VALUE, model.O_CONST];
+            let eids = [iparts.as_slice()[p], cs];
+            let iv = self.emit(tk.IR_T_VEC_DOT_EXTRACT, new_ilane, &eks, &eids);
+            let ivu = if new_ilane == usize_t then iv else self.emit(tk.IR_T_KW_CAST, usize_t, &[model.O_VALUE], &[iv]);
+            let ok = self.emit(tk.IR_T_KW_LT, bool_t, &[model.O_VALUE, model.O_VALUE], &[ivu, len_v]);
+            self.emit_bounds_trap(ok);
+            idx_vals.push(ivu);
+        }
+        let v_arr = mk_array(&mut lm.types, new_vlane, n as u64);
+        let v_slot = self.emit_slot(lm, v_arr);
+        let vpart_ty = self.val_ty.as_slice()[vparts.as_slice()[0] as usize];
+        for p in 0..vk as usize {
+            self.emit_store_part_to_slot(lm, v_slot, new_vlane, (p as u64) * (vpn as u64), vparts.as_slice()[p], vpart_ty);
+        }
+        let p_vl = lm.types.mk_ptr(true, new_vlane);
+        let p_el = lm.types.mk_ptr(true, nt_el);
+        for j in 0..n {
+            let cj = self.const_int(lm, 0, j as u64);
+            let eks = [model.O_VALUE, model.O_CONST];
+            let sp_ids = [v_slot, cj];
+            let sp = self.emit(tk.IR_T_ADDR_DOT_ELEM, p_vl, &eks, &sp_ids);
+            let lks = [model.O_VALUE];
+            let lids = [sp];
+            let val = self.emit(tk.IR_T_KW_LOAD, new_vlane, &lks, &lids);
+            let aks = [model.O_VALUE, model.O_VALUE];
+            let aids = [base_p, idx_vals.as_slice()[j as usize]];
+            let dp = self.emit(tk.IR_T_ADDR_DOT_ELEM, p_el, &aks, &aids);
+            let stids = [dp, val];
+            let _ = self.emit(tk.IR_T_KW_STORE, NONE, &aks, &stids);
+        }
+    }
+
+    fn fn_ty(&self, lm: &mut model.Module, orig: &model.Module, orig_t: u32, tm: &TyMap) -> u32 {
+        let (k, pt) = part_count_and_ty(lm, orig, orig_t, tm, self.fn_vmax);
+        if k == 1 { return pt; }
+        return tm.rep.as_slice()[orig_t as usize];
+    }
+
+    fn emit_split_ins(&mut self, lm: &mut model.Module, orig: &model.Module, tm: &mut TyMap, i: usize) {
+        let op = orig.ins_op.as_slice()[i];
+        let intr = orig.ins_intr.as_slice()[i];
+        let orig_rt = orig.ins_ty.as_slice()[i];
+        let orig_rv = orig.ins_res.as_slice()[i];
+        let ol = orig.ins_opnd_lo.as_slice()[i] as usize;
+        let on = orig.ins_opnd_n.as_slice()[i] as usize;
+        self.cur_site = orig.ins_site.as_slice()[i];
+
+        if op == tk.IR_T_KW_SLOT {
+            let new_rt = tm.rep.as_slice()[orig_rt as usize];
+            let orig_pt = if orig_rt != NONE && (orig_rt as usize) < orig.types.len() then orig.types.b_of(orig_rt) else NONE;
+            let oal = if orig_pt != NONE then tm.orig_lay.alignment(orig_pt) else 1u64;
+            if oal > (tm.base_vmax as u64) {
+                let osz = tm.orig_lay.size(orig_pt);
+                let pad_max = oal - 1u64;
+                let buf_len = if osz == 0 then oal else osz + pad_max;
+                let u8_t = mk_int_w(&mut lm.types, false, 8);
+                let buf_ty = mk_array(&mut lm.types, u8_t, buf_len);
+                let raw_slot = self.emit_slot(lm, buf_ty);
+                let pu8 = lm.types.mk_ptr(true, u8_t);
+                let usize_t = lm.types.usize_t();
+                let bp = self.emit(tk.IR_T_KW_CAST, pu8, &[model.O_VALUE], &[raw_slot]);
+                let addr = self.emit(tk.IR_T_KW_CAST, usize_t, &[model.O_VALUE], &[bp]);
+                let c_zero = self.const_int(lm, 0, 0);
+                let neg = self.emit(tk.IR_T_SUB_DOT_WRAP, usize_t, &[model.O_CONST, model.O_VALUE], &[c_zero, addr]);
+                let c_mask = self.const_int(lm, 0, pad_max);
+                let pad = self.emit(tk.IR_T_KW_AND, usize_t, &[model.O_VALUE, model.O_CONST], &[neg, c_mask]);
+                let ep = self.emit(tk.IR_T_ADDR_DOT_ELEM, pu8, &[model.O_VALUE, model.O_VALUE], &[bp, pad]);
+                let res = self.emit(tk.IR_T_KW_CAST, new_rt, &[model.O_VALUE], &[ep]);
+                self.bind_one(orig_rv, res);
+                return;
+            }
+            let res = self.new_val(new_rt);
+            self.b0_slots.push(InstBuf.{
+                op: tk.IR_T_KW_SLOT,
+                intr: NONE,
+                ty: new_rt,
+                res: res,
+                opnd_lo: 0,
+                opnd_n: 0,
+                site: self.cur_site,
+            });
+            self.bind_one(orig_rv, res);
+            return;
+        }
+
+        if op == tk.IR_T_VEC_DOT_LOAD || op == tk.IR_T_VEC_DOT_LOAD_ALIGNED || op == tk.IR_T_VEC_DOT_LOAD_MASKED {
+            let (wide, _, _, _, _) = is_wide_vec(orig, orig_rt, self.fn_vmax);
+            if wide {
+                self.emit_vec_load(lm, orig, tm, op, ol, orig_rt, orig_rv);
+                return;
+            }
+        }
+        if op == tk.IR_T_VEC_DOT_STORE || op == tk.IR_T_VEC_DOT_STORE_ALIGNED || op == tk.IR_T_VEC_DOT_STORE_STREAM || op == tk.IR_T_VEC_DOT_STORE_MASKED {
+            let val_ot = self.orig_opnd_ty(orig, ol + 2);
+            let (wide, _, _, _, _) = is_wide_vec(orig, val_ot, self.fn_vmax);
+            if wide {
+                self.emit_vec_store(lm, orig, tm, op, ol);
+                return;
+            }
+        }
+        if op == tk.IR_T_VEC_DOT_GATHER {
+            let (wide, _, _, _, _) = is_wide_vec(orig, orig_rt, self.fn_vmax);
+            let idx_ot = self.orig_opnd_ty(orig, ol + 1);
+            let (iwide, _, _, _, _) = is_wide_vec(orig, idx_ot, self.fn_vmax);
+            if wide || iwide {
+                self.emit_vec_gather(lm, orig, tm, ol, orig_rt, orig_rv);
+                return;
+            }
+        }
+        if op == tk.IR_T_VEC_DOT_SCATTER {
+            let idx_ot = self.orig_opnd_ty(orig, ol + 1);
+            let val_ot = self.orig_opnd_ty(orig, ol + 2);
+            let (iwide, _, _, _, _) = is_wide_vec(orig, idx_ot, self.fn_vmax);
+            let (vwide, _, _, _, _) = is_wide_vec(orig, val_ot, self.fn_vmax);
+            if iwide || vwide {
+                self.emit_vec_scatter(lm, orig, tm, ol);
+                return;
+            }
+        }
+        if op == tk.IR_T_VEC_DOT_SPLAT {
+            let (wide, _, _, _, _) = is_wide_vec(orig, orig_rt, self.fn_vmax);
+            if wide {
+                let (k, part_ty) = part_count_and_ty(lm, orig, orig_rt, tm, self.fn_vmax);
+                let (ak, aid) = self.opnd_pair(orig, ol);
+                let mut out = vec.Vec::<u32>.with_capacity(k as usize);
+                for _ in 0..k {
+                    let ks = [ak];
+                    let ids = [aid];
+                    out.push(self.emit(op, part_ty, &ks, &ids));
+                }
+                self.bind_parts(orig_rv, out.as_slice());
+                return;
+            }
+        }
+        if op == tk.IR_T_MASK_DOT_ALL || op == tk.IR_T_MASK_DOT_NONE {
+            let (wide, _, _, _, _) = is_wide_vec(orig, orig_rt, self.fn_vmax);
+            if wide {
+                let (k, part_ty) = part_count_and_ty(lm, orig, orig_rt, tm, self.fn_vmax);
+                let mut out = vec.Vec::<u32>.with_capacity(k as usize);
+                let ek: [u8; 0] = [];
+                let ei: [u32; 0] = [];
+                for _ in 0..k {
+                    out.push(self.emit(op, part_ty, &ek, &ei));
+                }
+                self.bind_parts(orig_rv, out.as_slice());
+                return;
+            }
+        }
+        if op == tk.IR_T_MASK_DOT_FIRST_N {
+            let (wide, _, _, n, _) = is_wide_vec(orig, orig_rt, self.fn_vmax);
+            if wide {
+                let (k, part_ty) = part_count_and_ty(lm, orig, orig_rt, tm, self.fn_vmax);
+                let pn = n / k;
+                let kv = self.emit_idx_val(lm, orig, ol);
+                let usize_t = lm.types.usize_t();
+                let bool_t = lm.types.key(types.TK_BOOL, 0, 0);
+                let c0 = self.const_int(lm, 0, 0);
+                let z_v = self.emit_usize_const(lm, c0);
+                let mut out = vec.Vec::<u32>.with_capacity(k as usize);
+                for p in 0..k {
+                    let mut kp = kv;
+                    if p > 0 {
+                        let co = self.const_int(lm, 0, (p as u64) * (pn as u64));
+                        let gt = self.emit(tk.IR_T_KW_GT, bool_t, &[model.O_VALUE, model.O_CONST], &[kv, co]);
+                        let sub = self.emit(tk.IR_T_SUB_DOT_WRAP, usize_t, &[model.O_VALUE, model.O_CONST], &[kv, co]);
+                        kp = self.emit(tk.IR_T_KW_SELECT, usize_t, &[model.O_VALUE, model.O_VALUE, model.O_VALUE], &[gt, sub, z_v]);
+                    }
+                    out.push(self.emit(tk.IR_T_MASK_DOT_FIRST_N, part_ty, &[model.O_VALUE], &[kp]));
+                }
+                self.bind_parts(orig_rv, out.as_slice());
+                return;
+            }
+        }
+        if op == tk.IR_T_VEC_DOT_SPLIT {
+            let a_v = orig.opnd_id.as_slice()[ol];
+            let a_ot = self.orig_val_ty.as_slice()[a_v as usize];
+            if is_wide_bool(orig, a_ot, tm.base_vmax) {
+                let ap = self.get_parts(a_v);
+                let new_pair_ty = tm.rep.as_slice()[orig_rt as usize];
+                let h_ot = orig.types.x(orig_rt)[0];
+                let mut lo = 0u32;
+                let mut hi = 0u32;
+                if ap.len() >= 2 {
+                    let half = ap.len() / 2;
+                    lo = self.pack_to_base(lm, orig, tm, h_ot, &ap.as_slice()[0..half]);
+                    hi = self.pack_to_base(lm, orig, tm, orig.types.x(orig_rt)[1], &ap.as_slice()[half..ap.len()]);
+                } else {
+                    let (_, _, lane, n, _) = vec_info(orig, a_ot);
+                    let new_lane = tm.rep.as_slice()[lane as usize];
+                    let ht = mk_vec(&mut lm.types, new_lane, n / 2);
+                    let pair_elems = [ht, ht];
+                    let native_pair = lm.types.tuple(&pair_elems);
+                    let pair = self.emit(tk.IR_T_VEC_DOT_SPLIT, native_pair, &[model.O_VALUE], &[ap.as_slice()[0]]);
+                    let c0 = self.const_int(lm, 0, 0);
+                    let c1 = self.const_int(lm, 0, 1);
+                    let nlo = self.emit(tk.IR_T_KW_GET, ht, &[model.O_VALUE, model.O_CONST], &[pair, c0]);
+                    let nhi = self.emit(tk.IR_T_KW_GET, ht, &[model.O_VALUE, model.O_CONST], &[pair, c1]);
+                    lo = self.pack_to_base(lm, orig, tm, h_ot, &[nlo]);
+                    hi = self.pack_to_base(lm, orig, tm, orig.types.x(orig_rt)[1], &[nhi]);
+                }
+                let fm_id = tm.field_map_of(orig_rt);
+                let pks = [model.O_VALUE, model.O_VALUE];
+                let pvs = [lo, hi];
+                let res = self.emit_make_padded_opnds(lm, tm, tk.IR_T_KW_MAKE, new_pair_ty, false, 0, fm_id, &pks, &pvs);
+                self.bind_one(orig_rv, res);
+                return;
+            }
+        }
+        if op == tk.IR_T_VEC_DOT_JOIN {
+            let (wide, _, _, _, _) = is_wide_vec(orig, orig_rt, self.fn_vmax);
+            if wide {
+                let mut combined = self.get_parts(orig.opnd_id.as_slice()[ol]);
+                let hi = self.get_parts(orig.opnd_id.as_slice()[ol + 1]);
+                combined.extend_from_slice(hi.as_slice());
+                self.bind_parts(orig_rv, combined.as_slice());
+                return;
+            }
+        }
+        if op == tk.IR_T_VEC_DOT_WIDEN_LO || op == tk.IR_T_VEC_DOT_WIDEN_HI {
+            let a_v = orig.opnd_id.as_slice()[ol];
+            let a_ot = self.orig_val_ty.as_slice()[a_v as usize];
+            let (wide, _, _, _, _) = is_wide_vec(orig, a_ot, self.fn_vmax);
+            if wide {
+                let ap = self.get_parts(a_v);
+                let half = ap.len() / 2;
+                let start = if op == tk.IR_T_VEC_DOT_WIDEN_HI then half else 0usize;
+                let (_, part_ty) = part_count_and_ty(lm, orig, orig_rt, tm, self.fn_vmax);
+                let mut out = vec.Vec::<u32>.with_capacity(ap.len());
+                for p in start..start + half {
+                    let ks = [model.O_VALUE];
+                    let ids = [ap.as_slice()[p]];
+                    out.push(self.emit(tk.IR_T_VEC_DOT_WIDEN_LO, part_ty, &ks, &ids));
+                    out.push(self.emit(tk.IR_T_VEC_DOT_WIDEN_HI, part_ty, &ks, &ids));
+                }
+                self.bind_parts(orig_rv, out.as_slice());
+                return;
+            }
+        }
+        if op == tk.IR_T_VEC_DOT_MUL_WIDE_LO || op == tk.IR_T_VEC_DOT_MUL_WIDE_HI {
+            let a_v = orig.opnd_id.as_slice()[ol];
+            let a_ot = self.orig_val_ty.as_slice()[a_v as usize];
+            let (wide, _, _, _, _) = is_wide_vec(orig, a_ot, self.fn_vmax);
+            if wide {
+                let ap = self.get_parts(a_v);
+                let bp = self.get_parts(orig.opnd_id.as_slice()[ol + 1]);
+                let half = ap.len() / 2;
+                let start = if op == tk.IR_T_VEC_DOT_MUL_WIDE_HI then half else 0usize;
+                let (_, part_ty) = part_count_and_ty(lm, orig, orig_rt, tm, self.fn_vmax);
+                let mut out = vec.Vec::<u32>.with_capacity(ap.len());
+                for p in start..start + half {
+                    let ks = [model.O_VALUE, model.O_VALUE];
+                    let ids = [ap.as_slice()[p], bp.as_slice()[p]];
+                    out.push(self.emit(tk.IR_T_VEC_DOT_MUL_WIDE_LO, part_ty, &ks, &ids));
+                    out.push(self.emit(tk.IR_T_VEC_DOT_MUL_WIDE_HI, part_ty, &ks, &ids));
+                }
+                self.bind_parts(orig_rv, out.as_slice());
+                return;
+            }
+        }
+        if op == tk.IR_T_VEC_DOT_ADD_PAIRS {
+            let a_v = orig.opnd_id.as_slice()[ol];
+            let a_ot = self.orig_val_ty.as_slice()[a_v as usize];
+            let (wide, _, _, _, _) = is_wide_vec(orig, a_ot, self.fn_vmax);
+            if wide {
+                let ap = self.get_parts(a_v);
+                let (_, part_ty) = part_count_and_ty(lm, orig, orig_rt, tm, self.fn_vmax);
+                let mut out = vec.Vec::<u32>.with_capacity(ap.len());
+                for p in 0..ap.len() {
+                    let ks = [model.O_VALUE];
+                    let ids = [ap.as_slice()[p]];
+                    out.push(self.emit(tk.IR_T_VEC_DOT_ADD_PAIRS, part_ty, &ks, &ids));
+                }
+                self.bind_parts(orig_rv, out.as_slice());
+                return;
+            }
+        }
+        if op == tk.IR_T_VEC_DOT_DOT_PAIRS_WRAP {
+            let a_v = orig.opnd_id.as_slice()[ol];
+            let a_ot = self.orig_val_ty.as_slice()[a_v as usize];
+            let (wide, _, _, _, _) = is_wide_vec(orig, a_ot, self.fn_vmax);
+            if wide {
+                let ap = self.get_parts(a_v);
+                let bp = self.get_parts(orig.opnd_id.as_slice()[ol + 1]);
+                let (_, part_ty) = part_count_and_ty(lm, orig, orig_rt, tm, self.fn_vmax);
+                let mut out = vec.Vec::<u32>.with_capacity(ap.len());
+                for p in 0..ap.len() {
+                    let ks = [model.O_VALUE, model.O_VALUE];
+                    let ids = [ap.as_slice()[p], bp.as_slice()[p]];
+                    out.push(self.emit(tk.IR_T_VEC_DOT_DOT_PAIRS_WRAP, part_ty, &ks, &ids));
+                }
+                self.bind_parts(orig_rv, out.as_slice());
+                return;
+            }
+        }
+        if op == tk.IR_T_VEC_DOT_NARROW_WRAP || op == tk.IR_T_VEC_DOT_NARROW_SAT {
+            let (wide, _, _, _, _) = is_wide_vec(orig, orig_rt, self.fn_vmax);
+            if wide {
+                let mut src = self.get_parts(orig.opnd_id.as_slice()[ol]);
+                let hi = self.get_parts(orig.opnd_id.as_slice()[ol + 1]);
+                src.extend_from_slice(hi.as_slice());
+                let (k, part_ty) = part_count_and_ty(lm, orig, orig_rt, tm, self.fn_vmax);
+                let mut out = vec.Vec::<u32>.with_capacity(k as usize);
+                for p in 0..k as usize {
+                    let ks = [model.O_VALUE, model.O_VALUE];
+                    let ids = [src.as_slice()[2 * p], src.as_slice()[2 * p + 1]];
+                    out.push(self.emit(op, part_ty, &ks, &ids));
+                }
+                self.bind_parts(orig_rv, out.as_slice());
+                return;
+            }
+        }
+        if op == tk.IR_T_VEC_DOT_BITCAST || op == tk.IR_T_MASK_DOT_TO_VEC {
+            let a_v = orig.opnd_id.as_slice()[ol];
+            let a_ot = self.orig_val_ty.as_slice()[a_v as usize];
+            let (wide, _, _, _, _) = is_wide_vec(orig, a_ot, self.fn_vmax);
+            if wide {
+                let ap = self.get_parts(a_v);
+                let (_, part_ty) = part_count_and_ty(lm, orig, orig_rt, tm, self.fn_vmax);
+                let mut out = vec.Vec::<u32>.with_capacity(ap.len());
+                for p in 0..ap.len() {
+                    let ks = [model.O_VALUE];
+                    let ids = [ap.as_slice()[p]];
+                    out.push(self.emit(op, part_ty, &ks, &ids));
+                }
+                self.bind_parts(orig_rv, out.as_slice());
+                return;
+            }
+        }
+        if op == tk.IR_T_MASK_DOT_REWIDEN {
+            let a_v = orig.opnd_id.as_slice()[ol];
+            let a_ot = self.orig_val_ty.as_slice()[a_v as usize];
+            let (awide, _, _, _, _) = is_wide_vec(orig, a_ot, self.fn_vmax);
+            let (rwide, _, _, _, _) = is_wide_vec(orig, orig_rt, self.fn_vmax);
+            if awide || rwide {
+                self.emit_mask_rewiden(lm, orig, tm, ol, orig_rt, orig_rv);
+                return;
+            }
+        }
+        if op == tk.IR_T_MASK_DOT_TO_BITS {
+            let a_v = orig.opnd_id.as_slice()[ol];
+            let a_ot = self.orig_val_ty.as_slice()[a_v as usize];
+            let (wide, _, _, n, _) = is_wide_vec(orig, a_ot, self.fn_vmax);
+            if wide {
+                let ap = self.get_parts(a_v);
+                let k = ap.len() as% u32;
+                let pn = n / k;
+                let ret_ty = tm.rep.as_slice()[orig_rt as usize];
+                let mut acc = NONE;
+                for p in 0..k as usize {
+                    let bw = vtypes.to_bits_width(pn);
+                    let bt = mk_int_w(&mut lm.types, false, bw);
+                    let mut bp = self.emit(tk.IR_T_MASK_DOT_TO_BITS, bt, &[model.O_VALUE], &[ap.as_slice()[p]]);
+                    if bt != ret_ty {
+                        bp = self.emit(tk.IR_T_KW_CAST, ret_ty, &[model.O_VALUE], &[bp]);
+                    }
+                    if p > 0 {
+                        let cs = self.const_int(lm, 0, (p as u64) * (pn as u64));
+                        bp = self.emit(tk.IR_T_SHL_DOT_WRAP, ret_ty, &[model.O_VALUE, model.O_CONST], &[bp, cs]);
+                    }
+                    if p == 0 {
+                        acc = bp;
+                    } else {
+                        acc = self.emit(tk.IR_T_KW_OR, ret_ty, &[model.O_VALUE, model.O_VALUE], &[acc, bp]);
+                    }
+                }
+                self.bind_one(orig_rv, acc);
+                return;
+            }
+        }
+        if op == tk.IR_T_VEC_DOT_EXTRACT {
+            let a_v = orig.opnd_id.as_slice()[ol];
+            let a_ot = self.orig_val_ty.as_slice()[a_v as usize];
+            let (wide, _, _, n, _) = is_wide_vec(orig, a_ot, self.fn_vmax);
+            if wide {
+                let ap = self.get_parts(a_v);
+                let pn = n / (ap.len() as% u32);
+                let (_, _, lane_k) = self.int_const_val(orig, ol + 1);
+                let p = (lane_k / (pn as u64)) as usize;
+                let sub = lane_k % (pn as u64);
+                let cs = self.const_int(lm, 0, sub);
+                let ret_ty = tm.rep.as_slice()[orig_rt as usize];
+                let res = self.emit(tk.IR_T_VEC_DOT_EXTRACT, ret_ty, &[model.O_VALUE, model.O_CONST], &[ap.as_slice()[p], cs]);
+                self.bind_one(orig_rv, res);
+                return;
+            }
+        }
+        if op == tk.IR_T_VEC_DOT_REDUCE_ADD || op == tk.IR_T_VEC_DOT_REDUCE_ADD_WRAP || op == tk.IR_T_VEC_DOT_REDUCE_MIN || op == tk.IR_T_VEC_DOT_REDUCE_MAX || op == tk.IR_T_VEC_DOT_REDUCE_AND || op == tk.IR_T_VEC_DOT_REDUCE_OR {
+            let a_v = orig.opnd_id.as_slice()[ol];
+            let a_ot = self.orig_val_ty.as_slice()[a_v as usize];
+            let (wide, _, _, _, _) = is_wide_vec(orig, a_ot, self.fn_vmax);
+            if wide {
+                let mut cur = self.get_parts(a_v);
+                let part_ty = self.val_ty.as_slice()[cur.as_slice()[0] as usize];
+                let bop = if op == tk.IR_T_VEC_DOT_REDUCE_ADD then tk.IR_T_VEC_DOT_ADD
+                    else if op == tk.IR_T_VEC_DOT_REDUCE_ADD_WRAP then tk.IR_T_VEC_DOT_ADD_DOT_WRAP
+                    else if op == tk.IR_T_VEC_DOT_REDUCE_MIN then tk.IR_T_VEC_DOT_MIN
+                    else if op == tk.IR_T_VEC_DOT_REDUCE_MAX then tk.IR_T_VEC_DOT_MAX
+                    else if op == tk.IR_T_VEC_DOT_REDUCE_AND then tk.IR_T_VEC_DOT_AND
+                    else tk.IR_T_VEC_DOT_OR;
+                while cur.len() > 1 {
+                    let half = cur.len() / 2;
+                    let mut next = vec.Vec::<u32>.with_capacity(half);
+                    for j in 0..half {
+                        let ks = [model.O_VALUE, model.O_VALUE];
+                        let ids = [cur.as_slice()[j], cur.as_slice()[j + half]];
+                        next.push(self.emit(bop, part_ty, &ks, &ids));
+                    }
+                    cur = next;
+                }
+                let ret_ty = tm.rep.as_slice()[orig_rt as usize];
+                let res = self.emit(op, ret_ty, &[model.O_VALUE], &[cur.as_slice()[0]]);
+                self.bind_one(orig_rv, res);
+                return;
+            }
+        }
+        if op == tk.IR_T_VEC_DOT_REDUCE_ADD_ORDERED {
+            let a_v = orig.opnd_id.as_slice()[ol];
+            let a_ot = self.orig_val_ty.as_slice()[a_v as usize];
+            let (wide, _, _, _, _) = is_wide_vec(orig, a_ot, self.fn_vmax);
+            if wide {
+                let ap = self.get_parts(a_v);
+                let (ik, iid) = self.opnd_pair(orig, ol + 1);
+                let ret_ty = tm.rep.as_slice()[orig_rt as usize];
+                let mut acc_k = ik;
+                let mut acc_id = iid;
+                for p in 0..ap.len() {
+                    let ks = [model.O_VALUE, acc_k];
+                    let ids = [ap.as_slice()[p], acc_id];
+                    acc_id = self.emit(op, ret_ty, &ks, &ids);
+                    acc_k = model.O_VALUE;
+                }
+                self.bind_one(orig_rv, acc_id);
+                return;
+            }
+        }
+        if op == tk.IR_T_VEC_DOT_SCAN_ADD {
+            let (wide, _, _, _, _) = is_wide_vec(orig, orig_rt, self.fn_vmax);
+            if wide {
+                self.emit_vec_scan_float(lm, orig, tm, ol, orig_rt, orig_rv);
+                return;
+            }
+        }
+        if op == tk.IR_T_VEC_DOT_SCAN_ADD_WRAP {
+            let (wide, _, lane, n, _) = is_wide_vec(orig, orig_rt, self.fn_vmax);
+            if wide {
+                let ap = self.get_parts(orig.opnd_id.as_slice()[ol]);
+                let k = ap.len() as% u32;
+                let pn = n / k;
+                let new_lane = tm.rep.as_slice()[lane as usize];
+                let part_ty = self.val_ty.as_slice()[ap.as_slice()[0] as usize];
+                let c_last = self.const_int(lm, 0, (pn - 1) as u64);
+                let mut out = vec.Vec::<u32>.with_capacity(k as usize);
+                for p in 0..k as usize {
+                    let mut sc = self.emit(op, part_ty, &[model.O_VALUE], &[ap.as_slice()[p]]);
+                    if p > 0 {
+                        let prev = self.emit(tk.IR_T_VEC_DOT_EXTRACT, new_lane, &[model.O_VALUE, model.O_CONST], &[out.as_slice()[p - 1], c_last]);
+                        let carry = self.emit(tk.IR_T_VEC_DOT_SPLAT, part_ty, &[model.O_VALUE], &[prev]);
+                        sc = self.emit(tk.IR_T_VEC_DOT_ADD_DOT_WRAP, part_ty, &[model.O_VALUE, model.O_VALUE], &[sc, carry]);
+                    }
+                    out.push(sc);
+                }
+                self.bind_parts(orig_rv, out.as_slice());
+                return;
+            }
+        }
+        if op == tk.IR_T_VEC_DOT_PERMUTE {
+            let src_ot = self.orig_opnd_ty(orig, ol);
+            let (swide, _, _, _, _) = is_wide_vec(orig, src_ot, self.fn_vmax);
+            let (rwide, _, _, _, _) = is_wide_vec(orig, orig_rt, self.fn_vmax);
+            if swide || rwide {
+                self.emit_vec_permute(lm, orig, tm, ol, on, orig_rt, orig_rv);
+                return;
+            }
+        }
+        if op == tk.IR_T_VEC_DOT_LOOKUP16 {
+            let (wide, _, _, _, _) = is_wide_vec(orig, orig_rt, self.fn_vmax);
+            if wide {
+                let ap = self.get_parts(orig.opnd_id.as_slice()[ol]);
+                let bp = self.get_parts(orig.opnd_id.as_slice()[ol + 1]);
+                let part_ty = self.val_ty.as_slice()[ap.as_slice()[0] as usize];
+                let mut out = vec.Vec::<u32>.with_capacity(ap.len());
+                for p in 0..ap.len() {
+                    out.push(self.emit(op, part_ty, &[model.O_VALUE, model.O_VALUE], &[ap.as_slice()[p], bp.as_slice()[p]]));
+                }
+                self.bind_parts(orig_rv, out.as_slice());
+                return;
+            }
+        }
+        if op == tk.IR_T_VEC_DOT_LOOKUP {
+            let (wide, _, _, _, _) = is_wide_vec(orig, orig_rt, self.fn_vmax);
+            let idx_ot = self.orig_opnd_ty(orig, ol + 1);
+            let (iwide, _, _, _, _) = is_wide_vec(orig, idx_ot, self.fn_vmax);
+            if wide || iwide {
+                self.emit_vec_lookup(lm, orig, tm, ol, orig_rt, orig_rv);
+                return;
+            }
+        }
+        if op == tk.IR_T_VEC_DOT_COMPRESS || op == tk.IR_T_VEC_DOT_EXPAND {
+            let (wide, _, _, _, _) = is_wide_vec(orig, orig_rt, self.fn_vmax);
+            if wide {
+                self.emit_vec_compress_expand(lm, orig, tm, op == tk.IR_T_VEC_DOT_EXPAND, ol, orig_rt, orig_rv);
+                return;
+            }
+        }
+        if op == tk.IR_T_VEC_DOT_CHECKED_ADD || op == tk.IR_T_VEC_DOT_CHECKED_SUB || op == tk.IR_T_VEC_DOT_CHECKED_MUL {
+            let (_, _, orig_p) = tm.opt_info(orig, orig_rt);
+            if is_wide_bool(orig, orig_p, tm.base_vmax) {
+                self.emit_vec_checked(lm, orig, tm, op, ol, orig_rt, orig_rv);
+                return;
+            }
+        }
+        if vtypes.vec_cast_kind(op) != 255 {
+            let src_ot = self.orig_opnd_ty(orig, ol);
+            let mut to_ot = orig_rt;
+            let mut try_wide = false;
+            if op == tk.IR_T_VEC_DOT_CAST_DOT_TRY {
+                let (_, _, p) = tm.opt_info(orig, orig_rt);
+                to_ot = p;
+                try_wide = is_wide_bool(orig, to_ot, tm.base_vmax);
+            }
+            let swide = is_wide_bool(orig, src_ot, self.fn_vmax);
+            let twide = is_wide_bool(orig, to_ot, self.fn_vmax);
+            if swide || twide || try_wide {
+                self.emit_vec_cast(lm, orig, tm, op, ol, orig_rt, orig_rv);
+                return;
+            }
+        }
+        if op == tk.IR_T_VEC_DOT_EQ || op == tk.IR_T_VEC_DOT_NE || op == tk.IR_T_VEC_DOT_LT || op == tk.IR_T_VEC_DOT_LE || op == tk.IR_T_VEC_DOT_GT || op == tk.IR_T_VEC_DOT_GE {
+            let a_ot = self.orig_opnd_ty(orig, ol);
+            let (wide, _, _, _, _) = is_wide_vec(orig, a_ot, self.fn_vmax);
+            if wide {
+                let ap = self.get_parts(orig.opnd_id.as_slice()[ol]);
+                let bp = self.get_parts(orig.opnd_id.as_slice()[ol + 1]);
+                let (_, part_ty) = part_count_and_ty(lm, orig, orig_rt, tm, self.fn_vmax);
+                let mut out = vec.Vec::<u32>.with_capacity(ap.len());
+                for p in 0..ap.len() {
+                    out.push(self.emit(op, part_ty, &[model.O_VALUE, model.O_VALUE], &[ap.as_slice()[p], bp.as_slice()[p]]));
+                }
+                self.bind_parts(orig_rv, out.as_slice());
+                return;
+            }
+        }
+        if op == tk.IR_T_VEC_DOT_NEG || op == tk.IR_T_VEC_DOT_ABS || op == tk.IR_T_VEC_DOT_ABS_WRAP || op == tk.IR_T_VEC_DOT_SQRT || op == tk.IR_T_VEC_DOT_FLOOR || op == tk.IR_T_VEC_DOT_CEIL || op == tk.IR_T_VEC_DOT_ROUND || op == tk.IR_T_VEC_DOT_TRUNC || op == tk.IR_T_VEC_DOT_NOT || op == tk.IR_T_VEC_DOT_POPCOUNT || op == tk.IR_T_VEC_DOT_CLZ || op == tk.IR_T_VEC_DOT_BSWAP || op == tk.IR_T_VEC_DOT_REVERSE_BITS || op == tk.IR_T_MASK_DOT_NOT {
+            let (wide, _, _, _, _) = is_wide_vec(orig, orig_rt, self.fn_vmax);
+            if wide {
+                let ap = self.get_parts(orig.opnd_id.as_slice()[ol]);
+                let part_ty = self.val_ty.as_slice()[ap.as_slice()[0] as usize];
+                let mut out = vec.Vec::<u32>.with_capacity(ap.len());
+                for p in 0..ap.len() {
+                    out.push(self.emit(op, part_ty, &[model.O_VALUE], &[ap.as_slice()[p]]));
+                }
+                self.bind_parts(orig_rv, out.as_slice());
+                return;
+            }
+        }
+        if op == tk.IR_T_VEC_DOT_ADD || op == tk.IR_T_VEC_DOT_SUB || op == tk.IR_T_VEC_DOT_MUL || op == tk.IR_T_VEC_DOT_DIV || op == tk.IR_T_VEC_DOT_ADD_DOT_WRAP || op == tk.IR_T_VEC_DOT_SUB_DOT_WRAP || op == tk.IR_T_VEC_DOT_MUL_DOT_WRAP || op == tk.IR_T_VEC_DOT_ADD_DOT_SAT || op == tk.IR_T_VEC_DOT_SUB_DOT_SAT || op == tk.IR_T_VEC_DOT_MUL_DOT_SAT || op == tk.IR_T_VEC_DOT_MUL_HI || op == tk.IR_T_VEC_DOT_AND || op == tk.IR_T_VEC_DOT_OR || op == tk.IR_T_VEC_DOT_XOR || op == tk.IR_T_VEC_DOT_ANDNOT || op == tk.IR_T_VEC_DOT_COPYSIGN || op == tk.IR_T_VEC_DOT_MIN || op == tk.IR_T_VEC_DOT_MAX || op == tk.IR_T_VEC_DOT_MIN_NUM || op == tk.IR_T_VEC_DOT_MAX_NUM || op == tk.IR_T_VEC_DOT_MIN_X86 || op == tk.IR_T_VEC_DOT_MAX_X86 || op == tk.IR_T_VEC_DOT_DIV_CONST || op == tk.IR_T_VEC_DOT_DIV_LANES || op == tk.IR_T_VEC_DOT_SHL || op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP || op == tk.IR_T_VEC_DOT_SHR_DOT_WRAP || op == tk.IR_T_VEC_DOT_ROTL || op == tk.IR_T_VEC_DOT_ROTR || op == tk.IR_T_MASK_DOT_AND || op == tk.IR_T_MASK_DOT_OR || op == tk.IR_T_MASK_DOT_XOR {
+            let (wide, _, _, _, _) = is_wide_vec(orig, orig_rt, self.fn_vmax);
+            if wide {
+                let ap = self.get_parts(orig.opnd_id.as_slice()[ol]);
+                let part_ty = self.val_ty.as_slice()[ap.as_slice()[0] as usize];
+                let b_is_vec = orig.opnd_kind.as_slice()[ol + 1] == model.O_VALUE && self.orig_val_ty.as_slice()[orig.opnd_id.as_slice()[ol + 1] as usize] == orig_rt;
+                let mut out = vec.Vec::<u32>.with_capacity(ap.len());
+                if b_is_vec {
+                    let bp = self.get_parts(orig.opnd_id.as_slice()[ol + 1]);
+                    for p in 0..ap.len() {
+                        out.push(self.emit(op, part_ty, &[model.O_VALUE, model.O_VALUE], &[ap.as_slice()[p], bp.as_slice()[p]]));
+                    }
+                } else {
+                    let (bk, bid) = self.opnd_pair(orig, ol + 1);
+                    for p in 0..ap.len() {
+                        out.push(self.emit(op, part_ty, &[model.O_VALUE, bk], &[ap.as_slice()[p], bid]));
+                    }
+                }
+                self.bind_parts(orig_rv, out.as_slice());
+                return;
+            }
+        }
+        if op == tk.IR_T_VEC_DOT_FMA || op == tk.IR_T_MASK_DOT_SELECT || op == tk.IR_T_KW_SELECT {
+            let (wide, _, _, _, _) = is_wide_vec(orig, orig_rt, self.fn_vmax);
+            if wide {
+                let (_, part_ty) = part_count_and_ty(lm, orig, orig_rt, tm, self.fn_vmax);
+                let ap = if op == tk.IR_T_KW_SELECT then vec.Vec::<u32>.new() else self.get_parts(orig.opnd_id.as_slice()[ol]);
+                let bp = self.get_parts(orig.opnd_id.as_slice()[ol + 1]);
+                let cp = self.get_parts(orig.opnd_id.as_slice()[ol + 2]);
+                let mut out = vec.Vec::<u32>.with_capacity(bp.len());
+                for p in 0..bp.len() {
+                    let first = if op == tk.IR_T_KW_SELECT then self.one_val(orig.opnd_id.as_slice()[ol]) else ap.as_slice()[p];
+                    out.push(self.emit(op, part_ty, &[model.O_VALUE, model.O_VALUE, model.O_VALUE], &[first, bp.as_slice()[p], cp.as_slice()[p]]));
+                }
+                self.bind_parts(orig_rv, out.as_slice());
+                return;
+            }
+        }
+
+        if op == tk.IR_T_KW_GET && on == 2 {
+            let at = self.orig_opnd_ty(orig, ol);
+            let av = self.one_val(orig.opnd_id.as_slice()[ol]);
+            let fm_id = tm.field_map_of(at);
+            let (ik, iid) = self.opnd_pair(orig, ol + 1);
+            let mut fid_k = ik;
+            let mut fid_id = iid;
+            if fm_id != NONE {
+                let (_, _, lo) = self.int_const_val(orig, ol + 1);
+                let rk = tm.fm.mapped_idx(fm_id, lo as usize);
+                fid_k = model.O_CONST;
+                fid_id = self.const_int(lm, 0, rk as u64);
+            }
+            let new_rt = tm.rep.as_slice()[orig_rt as usize];
+            let got = self.emit(tk.IR_T_KW_GET, new_rt, &[model.O_VALUE, fid_k], &[av, fid_id]);
+            let (wide, _, _, _, _) = is_wide_vec(orig, orig_rt, tm.base_vmax);
+            if wide {
+                let parts = self.unpack_from_base(lm, orig, tm, orig_rt, got);
+                self.bind_parts(orig_rv, parts.as_slice());
+            } else {
+                self.bind_one(orig_rv, got);
+            }
+            return;
+        }
+        if op == tk.IR_T_KW_SET && on == 3 {
+            let at = self.orig_opnd_ty(orig, ol);
+            let av = self.one_val(orig.opnd_id.as_slice()[ol]);
+            let fm_id = tm.field_map_of(at);
+            let (ik, iid) = self.opnd_pair(orig, ol + 1);
+            let mut fid_k = ik;
+            let mut fid_id = iid;
+            if fm_id != NONE {
+                let (_, _, lo) = self.int_const_val(orig, ol + 1);
+                let rk = tm.fm.mapped_idx(fm_id, lo as usize);
+                fid_k = model.O_CONST;
+                fid_id = self.const_int(lm, 0, rk as u64);
+            }
+            let val_ot = self.orig_opnd_ty(orig, ol + 2);
+            let (vw, _, _, _, _) = if val_ot != NONE then is_wide_vec(orig, val_ot, tm.base_vmax) else (false, false, NONE, 0, 0);
+            let (vk, vid) = if vw then (model.O_VALUE, self.pack_to_base(lm, orig, tm, val_ot, self.get_parts(orig.opnd_id.as_slice()[ol + 2]).as_slice())) else self.opnd_pair(orig, ol + 2);
+            let new_rt = tm.rep.as_slice()[orig_rt as usize];
+            let res = self.emit(tk.IR_T_KW_SET, new_rt, &[model.O_VALUE, fid_k, vk], &[av, fid_id, vid]);
+            self.bind_one(orig_rv, res);
+            return;
+        }
+        if op == tk.IR_T_KW_MAKE {
+            let mut mks = vec.Vec::<u8>.with_capacity(on);
+            let mut mids = vec.Vec::<u32>.with_capacity(on);
+            for k in 0..on {
+                let ot = self.orig_opnd_ty(orig, ol + k);
+                let (ow, _, _, _, _) = if ot != NONE then is_wide_vec(orig, ot, tm.base_vmax) else (false, false, NONE, 0, 0);
+                if ow {
+                    let vp = self.get_parts(orig.opnd_id.as_slice()[ol + k]);
+                    mks.push(model.O_VALUE);
+                    mids.push(self.pack_to_base(lm, orig, tm, ot, vp.as_slice()));
+                } else {
+                    let (ok, oid) = self.opnd_pair(orig, ol + k);
+                    mks.push(ok);
+                    mids.push(oid);
+                }
+            }
+            let new_rt = tm.rep.as_slice()[orig_rt as usize];
+            let fm_id = tm.field_map_of(orig_rt);
+            let res = self.emit_make_padded_opnds(lm, tm, tk.IR_T_KW_MAKE, new_rt, false, 0, fm_id, mks.as_slice(), mids.as_slice());
+            self.bind_one(orig_rv, res);
+            return;
+        }
+        if op == tk.IR_T_ENUM_DOT_MAKE && on >= 1 {
+            let (_, _, var_lo) = self.int_const_val(orig, ol);
+            let var = var_lo as% u32;
+            let c_var = self.const_int(lm, 0, var as u64);
+            let s = tm.orig_sh[orig_rt as usize];
+            let vrow = orig.shape_vars.row(s as usize)[var as usize] as usize;
+            let vfs = orig.var_fields.row(vrow);
+            let mut mks = vec.Vec::<u8>.with_capacity(on - 1);
+            let mut mids = vec.Vec::<u32>.with_capacity(on - 1);
+            for k in 1..on {
+                let ot = vfs[k - 1];
+                let (ow, _, _, _, _) = is_wide_vec(orig, ot, tm.base_vmax);
+                if orig.opnd_kind.as_slice()[ol + k] == model.O_VALUE && ow {
+                    let vp = self.get_parts(orig.opnd_id.as_slice()[ol + k]);
+                    mks.push(model.O_VALUE);
+                    mids.push(self.pack_to_base(lm, orig, tm, ot, vp.as_slice()));
+                } else {
+                    let (ok, oid) = self.opnd_pair(orig, ol + k);
+                    mks.push(ok);
+                    mids.push(oid);
+                }
+            }
+            let new_rt = tm.rep.as_slice()[orig_rt as usize];
+            let fm_id = tm.var_field_map_of(orig_rt, var);
+            let res = self.emit_make_padded_opnds(lm, tm, tk.IR_T_ENUM_DOT_MAKE, new_rt, true, c_var, fm_id, mks.as_slice(), mids.as_slice());
+            self.bind_one(orig_rv, res);
+            return;
+        }
+        if op == tk.IR_T_ENUM_DOT_GET && on == 3 {
+            let et = self.orig_opnd_ty(orig, ol);
+            let ev = self.one_val(orig.opnd_id.as_slice()[ol]);
+            let (_, _, var_lo) = self.int_const_val(orig, ol + 1);
+            let (_, _, fld_lo) = self.int_const_val(orig, ol + 2);
+            let var = var_lo as% u32;
+            let fm_id = tm.var_field_map_of(et, var);
+            let rfld = if fm_id != NONE then tm.fm.mapped_idx(fm_id, fld_lo as usize) else fld_lo as% u32;
+            let c_var = self.const_int(lm, 0, var as u64);
+            let c_fld = self.const_int(lm, 0, rfld as u64);
+            let new_rt = tm.rep.as_slice()[orig_rt as usize];
+            let got = self.emit(tk.IR_T_ENUM_DOT_GET, new_rt, &[model.O_VALUE, model.O_CONST, model.O_CONST], &[ev, c_var, c_fld]);
+            if is_wide_bool(orig, orig_rt, tm.base_vmax) {
+                let parts = self.unpack_from_base(lm, orig, tm, orig_rt, got);
+                self.bind_parts(orig_rv, parts.as_slice());
+            } else {
+                self.bind_one(orig_rv, got);
+            }
+            return;
+        }
+        if op == tk.IR_T_ADDR_DOT_FIELD && on == 2 {
+            let pt = self.orig_opnd_ty(orig, ol);
+            let inner = vtypes.pointee(orig, pt);
+            let (_, _, fld_lo) = self.int_const_val(orig, ol + 1);
+            let fm_id = tm.field_map_of(inner);
+            let rfld = if fm_id != NONE then tm.fm.mapped_idx(fm_id, fld_lo as usize) else fld_lo as% u32;
+            let c_fld = self.const_int(lm, 0, rfld as u64);
+            let new_rt = tm.rep.as_slice()[orig_rt as usize];
+            let res = self.emit(op, new_rt, &[model.O_VALUE, model.O_CONST], &[self.one_val(orig.opnd_id.as_slice()[ol]), c_fld]);
+            self.bind_one(orig_rv, res);
+            return;
+        }
+        if op == tk.IR_T_ADDR_DOT_ENUM_FIELD && on == 3 {
+            let pt = self.orig_opnd_ty(orig, ol);
+            let inner = vtypes.pointee(orig, pt);
+            let (_, _, var_lo) = self.int_const_val(orig, ol + 1);
+            let (_, _, fld_lo) = self.int_const_val(orig, ol + 2);
+            let var = var_lo as% u32;
+            let fm_id = tm.var_field_map_of(inner, var);
+            let rfld = if fm_id != NONE then tm.fm.mapped_idx(fm_id, fld_lo as usize) else fld_lo as% u32;
+            let c_var = self.const_int(lm, 0, var as u64);
+            let c_fld = self.const_int(lm, 0, rfld as u64);
+            let new_rt = tm.rep.as_slice()[orig_rt as usize];
+            let res = self.emit(op, new_rt, &[model.O_VALUE, model.O_CONST, model.O_CONST], &[self.one_val(orig.opnd_id.as_slice()[ol]), c_var, c_fld]);
+            self.bind_one(orig_rv, res);
+            return;
+        }
+        if op == tk.IR_T_ADDR_DOT_ELEM && on == 2 {
+            let pt = self.orig_opnd_ty(orig, ol);
+            if pt != NONE {
+                let inner = vtypes.pointee(orig, pt);
+                if inner != NONE && is_wide_bool(orig, inner, tm.base_vmax) {
+                    let (_, _, _, _, bytes) = vec_info(orig, inner);
+                    let stride = bytes as u64;
+                    let mutable = orig.types.a_of(pt) != 0;
+                    let u8_t = mk_int_w(&mut lm.types, false, 8);
+                    let pu8 = lm.types.mk_ptr(mutable, u8_t);
+                    let usize_t = lm.types.usize_t();
+                    let pv = self.one_val(orig.opnd_id.as_slice()[ol]);
+                    let bp = self.emit(tk.IR_T_KW_CAST, pu8, &[model.O_VALUE], &[pv]);
+                    let (ok_c, _, idx_lo) = self.int_const_val(orig, ol + 1);
+                    let mut ep = NONE;
+                    if ok_c {
+                        let co = self.const_int(lm, 0, idx_lo *% stride);
+                        ep = self.emit(tk.IR_T_ADDR_DOT_ELEM, pu8, &[model.O_VALUE, model.O_CONST], &[bp, co]);
+                    } else {
+                        let idx_v = self.emit_idx_val(lm, orig, ol + 1);
+                        let cs = self.const_int(lm, 0, stride);
+                        let off = self.emit(tk.IR_T_MUL_DOT_WRAP, usize_t, &[model.O_VALUE, model.O_CONST], &[idx_v, cs]);
+                        ep = self.emit(tk.IR_T_ADDR_DOT_ELEM, pu8, &[model.O_VALUE, model.O_VALUE], &[bp, off]);
+                    }
+                    let new_rt = tm.rep.as_slice()[orig_rt as usize];
+                    let res = self.emit(tk.IR_T_KW_CAST, new_rt, &[model.O_VALUE], &[ep]);
+                    self.bind_one(orig_rv, res);
+                    return;
+                }
+            }
+        }
+        if op == tk.IR_T_KW_LOAD && on == 1 {
+            let new_rt = tm.rep.as_slice()[orig_rt as usize];
+            let pv = self.one_val(orig.opnd_id.as_slice()[ol]);
+            let got = self.emit(tk.IR_T_KW_LOAD, new_rt, &[model.O_VALUE], &[pv]);
+            if is_wide_bool(orig, orig_rt, tm.base_vmax) {
+                let parts = self.unpack_from_base(lm, orig, tm, orig_rt, got);
+                self.bind_parts(orig_rv, parts.as_slice());
+            } else {
+                self.bind_one(orig_rv, got);
+            }
+            return;
+        }
+        if op == tk.IR_T_KW_STORE && on == 2 {
+            let pv = self.one_val(orig.opnd_id.as_slice()[ol]);
+            let val_ot = self.orig_opnd_ty(orig, ol + 1);
+            if val_ot != NONE && is_wide_bool(orig, val_ot, tm.base_vmax) {
+                let packed = self.pack_to_base(lm, orig, tm, val_ot, self.get_parts(orig.opnd_id.as_slice()[ol + 1]).as_slice());
+                let _ = self.emit(tk.IR_T_KW_STORE, NONE, &[model.O_VALUE, model.O_VALUE], &[pv, packed]);
+            } else {
+                let (vk, vid) = self.opnd_pair(orig, ol + 1);
+                let _ = self.emit(tk.IR_T_KW_STORE, NONE, &[model.O_VALUE, vk], &[pv, vid]);
+            }
+            return;
+        }
+        if op == tk.IR_T_MEM_DOT_STORE_STREAM && on == 2 {
+            let pt = self.orig_opnd_ty(orig, ol);
+            let inner = vtypes.pointee(orig, pt);
+            if inner != NONE && is_wide_bool(orig, inner, self.fn_vmax) {
+                let pv = self.one_val(orig.opnd_id.as_slice()[ol]);
+                let vp = self.get_parts(orig.opnd_id.as_slice()[ol + 1]);
+                let (k, part_ty) = part_count_and_ty(lm, orig, inner, tm, self.fn_vmax);
+                let (_, _, _, _, bytes) = vec_info(orig, inner);
+                let pbytes = (bytes / k) as u64;
+                let u64_t = mk_int_w(&mut lm.types, false, 64);
+                let p_pt = lm.types.mk_ptr(true, part_ty);
+                let base_u = self.emit(tk.IR_T_KW_CAST, u64_t, &[model.O_VALUE], &[pv]);
+                for p in 0..k as usize {
+                    let mut addr = base_u;
+                    if p > 0 {
+                        let co = self.const_int(lm, 0, (p as u64) * pbytes);
+                        addr = self.emit(tk.IR_T_ADD_DOT_WRAP, u64_t, &[model.O_VALUE, model.O_CONST], &[base_u, co]);
+                    }
+                    let pp = self.emit(tk.IR_T_KW_CAST, p_pt, &[model.O_VALUE], &[addr]);
+                    let _ = self.emit(tk.IR_T_MEM_DOT_STORE_STREAM, NONE, &[model.O_VALUE, model.O_VALUE], &[pp, vp.as_slice()[p]]);
+                }
+                return;
+            }
+            if inner != NONE && is_wide_bool(orig, inner, tm.base_vmax) {
+                let pv = self.one_val(orig.opnd_id.as_slice()[ol]);
+                let vp = self.get_parts(orig.opnd_id.as_slice()[ol + 1]);
+                let p_pt = lm.types.mk_ptr(true, self.val_ty.as_slice()[vp.as_slice()[0] as usize]);
+                let pp = self.emit(tk.IR_T_KW_CAST, p_pt, &[model.O_VALUE], &[pv]);
+                let _ = self.emit(tk.IR_T_MEM_DOT_STORE_STREAM, NONE, &[model.O_VALUE, model.O_VALUE], &[pp, vp.as_slice()[0]]);
+                return;
+            }
+        }
+        if op == tk.IR_T_KW_CAST && on == 1 && orig_rt != NONE && is_wide_bool(orig, orig_rt, self.fn_vmax) && self.orig_opnd_ty(orig, ol) == orig_rt {
+            let vp = self.get_parts(orig.opnd_id.as_slice()[ol]);
+            self.bind_parts(orig_rv, vp.as_slice());
+            return;
+        }
+        if op == tk.IR_T_KW_CALL || op == tk.IR_T_CALL_DOT_IND {
+            let mut ks = vec.Vec::<u8>.with_capacity(on);
+            let mut ids = vec.Vec::<u32>.with_capacity(on);
+            let (ck, cid) = self.opnd_pair(orig, ol);
+            ks.push(ck);
+            ids.push(cid);
+            for k in 1..on {
+                let ot = self.orig_opnd_ty(orig, ol + k);
+                if ot != NONE && is_wide_bool(orig, ot, tm.base_vmax) {
+                    let vp = self.get_parts(orig.opnd_id.as_slice()[ol + k]);
+                    let packed = self.pack_to_base(lm, orig, tm, ot, vp.as_slice());
+                    ks.push(model.O_VALUE);
+                    ids.push(packed);
+                } else {
+                    let (ak, aid) = self.opnd_pair(orig, ol + k);
+                    ks.push(ak);
+                    ids.push(aid);
+                }
+            }
+            let new_rt = if orig_rt == NONE then NONE else tm.rep.as_slice()[orig_rt as usize];
+            let res = self.emit(op, new_rt, ks.as_slice(), ids.as_slice());
+            if orig_rv != NONE {
+                if is_wide_bool(orig, orig_rt, tm.base_vmax) {
+                    let parts = self.unpack_from_base(lm, orig, tm, orig_rt, res);
+                    self.bind_parts(orig_rv, parts.as_slice());
+                } else {
+                    self.bind_one(orig_rv, res);
+                }
+            }
+            return;
+        }
+
+        let mut ks = vec.Vec::<u8>.with_capacity(on);
+        let mut ids = vec.Vec::<u32>.with_capacity(on);
+        for k in 0..on {
+            let ok = orig.opnd_kind.as_slice()[ol + k];
+            let oid = orig.opnd_id.as_slice()[ol + k];
+            if ok == model.O_TYPE {
+                ks.push(model.O_TYPE);
+                ids.push(self.fn_ty(lm, orig, oid, tm));
+            } else {
+                let (ak, aid) = self.opnd_pair(orig, ol + k);
+                ks.push(ak);
+                ids.push(aid);
+            }
+        }
+        let new_rt = if orig_rt == NONE then NONE else self.fn_ty(lm, orig, orig_rt, tm);
+        let res = if orig_rv == NONE then NONE else self.new_val(new_rt);
+        self.emit_raw(op, intr, new_rt, res, ks.as_slice(), ids.as_slice());
+        if orig_rv != NONE {
+            self.bind_one(orig_rv, res);
+        }
+    }
+}
+
+fn lower_fn(orig: &model.Module, lm: &mut model.Module, tm: &mut TyMap, f: usize, baseline: u64, is_x86: bool) {
+    let fn_vmax = vmax_of(baseline | orig.fn_feat.as_slice()[f], is_x86);
+    let mut fb = FnB.new(orig, f, fn_vmax);
+    let blo = orig.fn_blk_lo.as_slice()[f] as usize;
+    let bn = orig.fn_blk_n.as_slice()[f] as usize;
+
+    for b in 0..bn {
+        let b_row = blo + b;
+        let b_vlo = orig.blk_val_lo.as_slice()[b_row] as usize;
+        let pn = orig.blk_param_n.as_slice()[b_row] as usize;
+        let mut ptys = vec.Vec::<u32>.new();
+        for p in 0..pn {
+            let ov = (b_vlo + p) as% u32;
+            let ot = fb.orig_val_ty.as_slice()[ov as usize];
+            if b == 0 {
+                ptys.push(tm.rep.as_slice()[ot as usize]);
+            } else {
+                let (k, part_ty) = part_count_and_ty(lm, orig, ot, tm, fn_vmax);
+                for _ in 0..k {
+                    ptys.push(part_ty);
+                }
+            }
+        }
+        let bid = fb.new_blk(ptys.as_slice());
+        if b > 0 {
+            let mut cursor: usize = 0;
+            for p in 0..pn {
+                let ov = (b_vlo + p) as% u32;
+                let ot = fb.orig_val_ty.as_slice()[ov as usize];
+                let (k, _) = part_count_and_ty(lm, orig, ot, tm, fn_vmax);
+                let mut ps = vec.Vec::<u32>.with_capacity(k as usize);
+                for q in 0..k as usize {
+                    ps.push(fb.blk_param(bid, cursor + q));
+                }
+                fb.bind_parts(ov, ps.as_slice());
+                cursor = cursor + (k as usize);
+            }
+        } else {
+            for p in 0..pn {
+                let ov = (b_vlo + p) as% u32;
+                fb.bind_one(ov, fb.blk_param(bid, p));
+            }
+        }
+    }
+
+    let g = cfg.of(orig, f);
+    for q in 0..g.rpo.len() {
+        let b = g.rpo.as_slice()[q] as usize;
+        fb.cur_blk = b as% u32;
+        let b_row = blo + b;
+        let ilo = orig.blk_ins_lo.as_slice()[b_row] as usize;
+        let inn = orig.blk_ins_n.as_slice()[b_row] as usize;
+        let mut i_start = ilo;
+        if b == 0 {
+            let b_vlo = orig.blk_val_lo.as_slice()[b_row] as usize;
+            let pn = orig.blk_param_n.as_slice()[b_row] as usize;
+            while i_start < ilo + inn && orig.ins_op.as_slice()[i_start] == tk.IR_T_KW_SLOT {
+                fb.emit_split_ins(lm, orig, tm, i_start);
+                i_start = i_start + 1;
+            }
+            for p in 0..pn {
+                let ov = (b_vlo + p) as% u32;
+                let ot = fb.orig_val_ty.as_slice()[ov as usize];
+                if is_wide_bool(orig, ot, tm.base_vmax) {
+                    let param_v = fb.blk_param(0, p);
+                    fb.cur_site = orig.fn_site.as_slice()[f];
+                    let parts = fb.unpack_from_base(lm, orig, tm, ot, param_v);
+                    fb.bind_parts(ov, parts.as_slice());
+                }
+            }
+        }
+        for i in i_start..ilo + inn {
+            fb.emit_split_ins(lm, orig, tm, i);
+        }
+        let tknd = orig.blk_tkind.as_slice()[b_row];
+        let end_blk = fb.cur_blk;
+        let top = orig.blk_topnd.as_slice()[b_row];
+        if top != NONE {
+            let oi = top as usize;
+            let ot = fb.orig_opnd_ty(orig, oi);
+            if tknd == model.TM_RET && ot != NONE && is_wide_bool(orig, ot, tm.base_vmax) {
+                let vp = fb.get_parts(orig.opnd_id.as_slice()[oi]);
+                let packed = fb.pack_to_base(lm, orig, tm, ot, vp.as_slice());
+                let bl = &mut fb.blks.as_mut_slice()[end_blk as usize];
+                bl.topnd_k = model.O_VALUE;
+                bl.topnd_id = packed;
+                bl.has_topnd = true;
+            } else {
+                let (ak, aid) = fb.opnd_pair(orig, oi);
+                let bl = &mut fb.blks.as_mut_slice()[end_blk as usize];
+                bl.topnd_k = ak;
+                bl.topnd_id = aid;
+                bl.has_topnd = true;
+            }
+        }
+        let tlo = orig.blk_tgt_lo.as_slice()[b_row] as usize;
+        let tn = orig.blk_tgt_n.as_slice()[b_row] as usize;
+        let mut tbufs = vec.Vec::<TgtBuf>.with_capacity(tn);
+        for t in 0..tn {
+            let tr = tlo + t;
+            let target_b = orig.tgt_blk.as_slice()[tr];
+            let ol = orig.tgt_opnd_lo.as_slice()[tr] as usize;
+            let on = orig.tgt_opnd_n.as_slice()[tr] as usize;
+            let mut ks = vec.Vec::<u8>.with_capacity(on);
+            let mut ids = vec.Vec::<u32>.with_capacity(on);
+            for k in 0..on {
+                let ok = orig.opnd_kind.as_slice()[ol + k];
+                let oid = orig.opnd_id.as_slice()[ol + k];
+                if ok == model.O_VALUE {
+                    let ot = fb.orig_val_ty.as_slice()[oid as usize];
+                    if target_b == 0 && is_wide_bool(orig, ot, tm.base_vmax) {
+                        let vp = fb.get_parts(oid);
+                        let packed = fb.pack_to_base(lm, orig, tm, ot, vp.as_slice());
+                        ks.push(model.O_VALUE);
+                        ids.push(packed);
+                    } else {
+                        let vp = fb.parts_of(oid);
+                        for q in 0..vp.len() {
+                            ks.push(model.O_VALUE);
+                            ids.push(vp[q]);
+                        }
+                    }
+                } else {
+                    ks.push(ok);
+                    ids.push(oid);
+                }
+            }
+            let (nlo, nn) = fb.push_opnds(ks.as_slice(), ids.as_slice());
+            tbufs.push(TgtBuf.{ blk: target_b, opnd_lo: nlo, opnd_n: nn, kase: orig.tgt_case.as_slice()[tr] });
+        }
+        let bl = &mut fb.blks.as_mut_slice()[end_blk as usize];
+        bl.tkind = tknd;
+        bl.tgts = tbufs;
+    }
+
+    let b0_rest = mem.replace(&mut fb.blks.as_mut_slice()[0].ins, vec.Vec::<InstBuf>.new());
+    fb.b0_slots.extend_from_slice(b0_rest.as_slice());
+    fb.blks.as_mut_slice()[0].ins = mem.replace(&mut fb.b0_slots, vec.Vec::<InstBuf>.new());
+
+    let out_vlo = lm.val_ty.len() as% u32;
+    lm.val_ty.extend_from_slice(fb.val_ty.as_slice());
+    let out_clo = lm.const_kind.len() as% u32;
+    lm.const_kind.extend_from_slice(fb.ckind.as_slice());
+    lm.const_bits.extend_from_slice(fb.cbits.as_slice());
+    let out_blo = lm.blk_val_lo.len() as% u32;
+    for b in 0..fb.blks.len() {
+        let bl = &fb.blks.as_slice()[b];
+        lm.blk_val_lo.push(bl.val_lo);
+        lm.blk_param_n.push(bl.param_n);
+        let ins_lo = lm.ins_op.len() as% u32;
+        for j in 0..bl.ins.len() {
+            let ins = bl.ins.as_slice()[j];
+            let op_lo = lm.opnd_kind.len() as% u32;
+            for q in 0..ins.opnd_n as usize {
+                lm.opnd_kind.push(fb.opnd_k.as_slice()[ins.opnd_lo as usize + q]);
+                lm.opnd_id.push(fb.opnd_id.as_slice()[ins.opnd_lo as usize + q]);
+            }
+            lm.ins_op.push(ins.op);
+            lm.ins_intr.push(ins.intr);
+            lm.ins_ty.push(ins.ty);
+            lm.ins_res.push(ins.res);
+            lm.ins_opnd_lo.push(op_lo);
+            lm.ins_opnd_n.push(ins.opnd_n);
+            lm.ins_site.push(ins.site);
+        }
+        lm.blk_ins_lo.push(ins_lo);
+        lm.blk_ins_n.push(bl.ins.len() as% u32);
+        lm.blk_tkind.push(bl.tkind);
+        if bl.has_topnd {
+            let t_oi = lm.opnd_kind.len() as% u32;
+            lm.opnd_kind.push(bl.topnd_k);
+            lm.opnd_id.push(bl.topnd_id);
+            lm.blk_topnd.push(t_oi);
+        } else {
+            lm.blk_topnd.push(NONE);
+        }
+        let tgt_lo = lm.tgt_blk.len() as% u32;
+        for t in 0..bl.tgts.len() {
+            let tg = bl.tgts.as_slice()[t];
+            let op_lo = lm.opnd_kind.len() as% u32;
+            for q in 0..tg.opnd_n as usize {
+                lm.opnd_kind.push(fb.opnd_k.as_slice()[tg.opnd_lo as usize + q]);
+                lm.opnd_id.push(fb.opnd_id.as_slice()[tg.opnd_lo as usize + q]);
+            }
+            lm.tgt_blk.push(tg.blk);
+            lm.tgt_opnd_lo.push(op_lo);
+            lm.tgt_opnd_n.push(tg.opnd_n);
+            lm.tgt_case.push(tg.kase);
+        }
+        lm.blk_tgt_lo.push(tgt_lo);
+        lm.blk_tgt_n.push(bl.tgts.len() as% u32);
+    }
+    lm.fn_blk_lo.as_mut_slice()[f] = out_blo;
+    lm.fn_blk_n.as_mut_slice()[f] = fb.blks.len() as% u32;
+    lm.fn_val_lo.as_mut_slice()[f] = out_vlo;
+    lm.fn_val_n.as_mut_slice()[f] = fb.val_ty.len() as% u32;
+    lm.fn_const_lo.as_mut_slice()[f] = out_clo;
+    lm.fn_const_n.as_mut_slice()[f] = fb.ckind.len() as% u32;
+}
+
+pub fn legalize(m: &model.Module, baseline: u64, is_x86: bool) -> Option<model.Module> {
+    let base_vmax = vmax_of(baseline, is_x86);
+    if !has_wide_types(m, base_vmax) { return Option.None; }
+
+    let mut lm = model.Module.new();
+    lm.target = m.target;
+    lm.mode = m.mode;
+    lm.level = m.level;
+    for i in 0..m.wide.hi.len() {
+        let _ = lm.wide.intern(m.wide.hi.as_slice()[i], m.wide.lo.as_slice()[i]);
+    }
+    lm.main = m.main;
+    lm.cell = m.cell;
+    lm.has_stack = m.has_stack;
+    lm.has_runstack = m.has_runstack;
+    lm.runstack = m.runstack;
+    lm.truncated = m.truncated;
+    lm.node_rec.extend_from_slice(m.node_rec.as_slice());
+    lm.edge_from.extend_from_slice(m.edge_from.as_slice());
+    lm.edge_to.extend_from_slice(m.edge_to.as_slice());
+    lm.edge_kind.extend_from_slice(m.edge_kind.as_slice());
+    for i in 0..m.fn_nodes.rows() {
+        lm.fn_nodes.push_row(m.fn_nodes.row(i));
+    }
+    for i in 0..m.intr.rows() {
+        lm.intr.push_row(m.intr.row(i));
+    }
+    for i in 0..m.strs.rows() {
+        lm.strs.push_row(m.strs.row(i));
+    }
+    for i in 0..m.site_file.rows() {
+        lm.site_file.push_row(m.site_file.row(i));
+    }
+    lm.site_line.extend_from_slice(m.site_line.as_slice());
+    lm.site_col.extend_from_slice(m.site_col.as_slice());
+    for i in 0..m.site_fn.rows() {
+        lm.site_fn.push_row(m.site_fn.row(i));
+    }
+
+    let mut tm = build_ty_map(m, &mut lm, base_vmax);
+
+    for i in 0..m.st_ty.len() {
+        lm.st_ty.push(tm.rep.as_slice()[m.st_ty.as_slice()[i] as usize]);
+        lm.st_path.push_row(m.st_path.row(i));
+        lm.st_data_lo.push(m.st_data_lo.as_slice()[i]);
+        lm.st_data_n.push(m.st_data_n.as_slice()[i]);
+        lm.st_ref_lo.push(m.st_ref_lo.as_slice()[i]);
+        lm.st_ref_n.push(m.st_ref_n.as_slice()[i]);
+    }
+    lm.data_off.extend_from_slice(m.data_off.as_slice());
+    for i in 0..m.data_bytes.rows() {
+        lm.data_bytes.push_row(m.data_bytes.row(i));
+    }
+    lm.ref_off.extend_from_slice(m.ref_off.as_slice());
+    lm.ref_kind.extend_from_slice(m.ref_kind.as_slice());
+    lm.ref_to.extend_from_slice(m.ref_to.as_slice());
+    lm.ref_add.extend_from_slice(m.ref_add.as_slice());
+
+    lm.claim_kind.extend_from_slice(m.claim_kind.as_slice());
+    lm.claim_a.extend_from_slice(m.claim_a.as_slice());
+    lm.claim_ai.extend_from_slice(m.claim_ai.as_slice());
+    lm.claim_b.extend_from_slice(m.claim_b.as_slice());
+    lm.claim_bi.extend_from_slice(m.claim_bi.as_slice());
+    lm.claim_w.extend_from_slice(m.claim_w.as_slice());
+
+    let nf = m.fns();
+    for f in 0..nf {
+        lm.fn_inst.push_row(m.fn_inst.row(f));
+        lm.fn_path.push_row(m.fn_path.row(f));
+        let targ = m.fn_targ.row(f);
+        let mut ntarg = vec.Vec::<u32>.with_capacity(targ.len());
+        let mut k: usize = 0;
+        while k + 1 < targ.len() {
+            if targ[k] == model.GARG_TYPE {
+                ntarg.push(model.GARG_TYPE);
+                ntarg.push(tm.rep.as_slice()[targ[k + 1] as usize]);
+            } else {
+                ntarg.push(targ[k]);
+                ntarg.push(targ[k + 1]);
+            }
+            k = k + 2;
+        }
+        lm.fn_targ.push_row(ntarg.as_slice());
+        let ps = m.fn_params.row(f);
+        let mut nps = vec.Vec::<u32>.with_capacity(ps.len());
+        for j in 0..ps.len() {
+            nps.push(tm.rep.as_slice()[ps[j] as usize]);
+        }
+        lm.fn_params.push_row(nps.as_slice());
+        let rt = m.fn_ret.as_slice()[f];
+        lm.fn_ret.push(if rt == NONE then NONE else tm.rep.as_slice()[rt as usize]);
+        lm.fn_feat.push(m.fn_feat.as_slice()[f]);
+        lm.fn_sym.push_row(m.fn_sym.row(f));
+        lm.fn_flags.push(m.fn_flags.as_slice()[f]);
+        lm.fn_known.push(m.fn_known.as_slice()[f]);
+        lm.fn_site.push(m.fn_site.as_slice()[f]);
+        lm.fn_blk_lo.push(0);
+        lm.fn_blk_n.push(0);
+        lm.fn_val_lo.push(0);
+        lm.fn_val_n.push(0);
+        lm.fn_const_lo.push(0);
+        lm.fn_const_n.push(0);
+        lm.fn_claim_lo.push(m.fn_claim_lo.as_slice()[f]);
+        lm.fn_claim_n.push(m.fn_claim_n.as_slice()[f]);
+    }
+
+    for f in 0..nf {
+        if m.has_body(f) {
+            lower_fn(m, &mut lm, &mut tm, f, baseline, is_x86);
+        }
+    }
+
+    canon.prune_decls(&mut lm);
+    sort_shapes(&mut lm);
+    return Option.Some(lm);
+}

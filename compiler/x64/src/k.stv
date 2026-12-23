@@ -729,8 +729,8 @@ impl cg.Cg {
         let t = self.vint(sh)?;
         let sz = sh.size;
         let bits = sh.bits() as i64;
-        let trap = op != tk.IR_T_VEC_DOT_SHL_DOT_WRAP;
-        let right = op == tk.IR_T_VEC_DOT_SHR;
+        let trap = op != tk.IR_T_VEC_DOT_SHL_DOT_WRAP && op != tk.IR_T_VEC_DOT_SHR_DOT_WRAP;
+        let right = op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_SHR_DOT_WRAP;
         let arith = right && t.signed;
         if self.oty(amt) != rt {
             // one amount for every lane
@@ -1189,7 +1189,7 @@ impl cg.Cg {
         if op == tk.IR_T_VEC_DOT_ABS_WRAP || op == tk.IR_T_VEC_DOT_NOT {
             return self.k_int_un(op, self.karg(op, a, 0)?, rt, rv);
         }
-        if op == tk.IR_T_VEC_DOT_SHL || op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP {
+        if op == tk.IR_T_VEC_DOT_SHL || op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP || op == tk.IR_T_VEC_DOT_SHR_DOT_WRAP {
             return self.k_shift(op, self.karg(op, a, 0)?, self.karg(op, a, 1)?, rt, rv);
         }
         if op == tk.IR_T_VEC_DOT_BITCAST { return self.v_copy(self.karg(op, a, 0)?, rt, rv); }
@@ -1209,6 +1209,15 @@ impl cg.Cg {
         if opfam.is_vec_cast(op) { return self.k_cast(op, self.karg(op, a, 0)?, rt, rv); }
         if op == tk.IR_T_VEC_DOT_WIDEN_LO || op == tk.IR_T_VEC_DOT_WIDEN_HI {
             return self.k_widen(op == tk.IR_T_VEC_DOT_WIDEN_HI, self.karg(op, a, 0)?, rt, rv);
+        }
+        if op == tk.IR_T_VEC_DOT_MUL_WIDE_LO || op == tk.IR_T_VEC_DOT_MUL_WIDE_HI {
+            return self.k_mul_wide(op == tk.IR_T_VEC_DOT_MUL_WIDE_HI, self.karg(op, a, 0)?, self.karg(op, a, 1)?, rt, rv);
+        }
+        if op == tk.IR_T_VEC_DOT_ADD_PAIRS {
+            return self.k_add_pairs(self.karg(op, a, 0)?, rt, rv);
+        }
+        if op == tk.IR_T_VEC_DOT_DOT_PAIRS_WRAP {
+            return self.k_dot_pairs_wrap(self.karg(op, a, 0)?, self.karg(op, a, 1)?, rt, rv);
         }
         if op == tk.IR_T_VEC_DOT_NARROW_WRAP || op == tk.IR_T_VEC_DOT_NARROW_SAT {
             return self.k_narrow(op == tk.IR_T_VEC_DOT_NARROW_SAT, self.karg(op, a, 0)?, self.karg(op, a, 1)?, rt, rv);
