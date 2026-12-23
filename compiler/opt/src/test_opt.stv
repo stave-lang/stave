@@ -20,19 +20,9 @@ import std.debug;
 import std.mem;
 import std.vec;
 
-// The lines, each ended by a newline.
-fn joined(lines: &[&str]) -> vec.Vec<u8> {
-    let mut o = vec.Vec::<u8>.new();
-    for i in 0..lines.len() {
-        bytes.push_str(&mut o, lines[i]);
-        o.push(10);
-    }
-    return o;
-}
-
 // The loaded module of the text whose lines are `lines`; it must load.
 fn loaded(lines: &[&str]) -> read.Loaded {
-    let ld = load.load(joined(lines).as_slice());
+    let ld = load.load(bytes.join_lines(lines).as_slice());
     debug.assert(ld.ok(), "the test module loads");
     return ld;
 }
@@ -41,7 +31,7 @@ fn loaded(lines: &[&str]) -> read.Loaded {
 fn dumps(lines: &[&str], lim: &decide.Limits, want: &[&str]) -> bool {
     let ld = loaded(lines);
     let got = decide.inline_dump(&ld.m, lim);
-    return got.as_slice().eq(joined(want).as_slice());
+    return got.as_slice().eq(bytes.join_lines(want).as_slice());
 }
 
 // A leaf, a fn with a `switch`, a loop that never returns, and a trap block; levels 0 to 2.
@@ -332,7 +322,7 @@ fn cleaned(lines: &[&str]) -> (vec.Vec<u8>, u32) {
 // Whether `C*` makes the module of `lines` the text `want` in `rounds` rounds that change it.
 fn cleans_to(lines: &[&str], want: &[&str], rounds: u32) -> bool {
     let (out, r) = cleaned(lines);
-    return r == rounds && out.as_slice().eq(joined(want).as_slice());
+    return r == rounds && out.as_slice().eq(bytes.join_lines(want).as_slice());
 }
 
 // Whether `C*` makes the module of `lines` the text `want`, in any number of rounds.

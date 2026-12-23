@@ -25,14 +25,6 @@ import std.vec;
 
 const NONE: u32 = idx.NONE;
 
-fn tuple(tab: &mut types.Table, xs: &[u32]) -> u32 {
-    tab.begin();
-    for k in 0..xs.len() {
-        tab.push(xs[k]);
-    }
-    return tab.intern(types.TK_TUPLE, 0, 0);
-}
-
 fn adt(tab: &mut types.Table, d: u32, k: u32, x: u32, y: u32) -> u32 {
     tab.begin();
     tab.push_garg(k, x, y);
@@ -81,10 +73,10 @@ test fn list_keys_and_heights() {
     let u8_ = tab.int(false, types.W_8);
     let i8_ = tab.int(true, types.W_8);
     let unit = tab.unit();
-    let one = tuple(&mut tab, &[u8_]);
-    let two = tuple(&mut tab, &[u8_, u8_]);
-    let other = tuple(&mut tab, &[i8_]);
-    let nested = tuple(&mut tab, &[one]);
+    let one = tab.tuple(&[u8_]);
+    let two = tab.tuple(&[u8_, u8_]);
+    let other = tab.tuple(&[i8_]);
+    let nested = tab.tuple(&[one]);
     let a = adt(&mut tab, 3, types.GA_TYPE, u8_, 0);
     let r = tab.mk_ref(false, nested);
     // a ref (taller) ranks before a tuple and an adt (lower) by its tag

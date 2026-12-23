@@ -3,6 +3,7 @@ import vsplit;
 import ir.bytes;
 import ir.generated.ir_text_terminals as tk;
 import ir.load;
+import ir.model;
 import ir.print;
 import ir.read;
 import ir.types;
@@ -15,15 +16,6 @@ const BASE_V2: u64 = 1u64;
 const BASE_V3: u64 = 5u64;
 const BASE_A64: u64 = 1u64 << 17;
 
-fn text(lines: &[&str]) -> vec.Vec<u8> {
-    let mut o = vec.Vec::<u8>.new();
-    for i in 0..lines.len() {
-        bytes.push_str(&mut o, lines[i]);
-        o.push(10);
-    }
-    return o;
-}
-
 fn load_ok(src: &[u8], tag: &str) -> read.Loaded {
     let ld = load.load_no_audit(src);
     if !ld.ok() {
@@ -35,7 +27,7 @@ fn load_ok(src: &[u8], tag: &str) -> read.Loaded {
 }
 
 fn check_split(lines: &[&str], baseline: u64, is_x86: bool) -> (read.Loaded, read.Loaded) {
-    let src = text(lines);
+    let src = bytes.join_lines(lines);
     let orig = load_ok(src.as_slice(), "orig");
     let opt = vsplit.legalize(&orig.m, baseline, is_x86);
     debug.assert(opt.is_some(), "expected split");
@@ -75,7 +67,7 @@ test fn fast_path_returns_none() {
         "  ret %0",
         "}",
     ];
-    let orig = load_ok(text(&lines).as_slice(), "narrow_orig");
+    let orig = load_ok(bytes.join_lines(&lines).as_slice(), "narrow_orig");
     debug.assert(vsplit.legalize(&orig.m, BASE_V2, true).is_none(), "v2 16B stays unsplit");
     debug.assert(vsplit.legalize(&orig.m, BASE_A64, false).is_none(), "a64 16B stays unsplit");
     let lines32 = [
@@ -87,7 +79,7 @@ test fn fast_path_returns_none() {
         "  ret %0",
         "}",
     ];
-    let orig32 = load_ok(text(&lines32).as_slice(), "v3_32_orig");
+    let orig32 = load_ok(bytes.join_lines(&lines32).as_slice(), "v3_32_orig");
     debug.assert(vsplit.legalize(&orig32.m, BASE_V3, true).is_none(), "v3 32B stays unsplit");
 }
 
@@ -493,4 +485,58 @@ test fn split_shr_wrap_and_widening_pair_ops() {
     debug.assert(!fn_has_array_vec_op(&v2, 0, tk.IR_T_VEC_DOT_MUL_WIDE_HI), "vec.mul_wide_hi stays vector");
     debug.assert(!fn_has_array_vec_op(&v2, 0, tk.IR_T_VEC_DOT_ADD_PAIRS), "vec.add_pairs stays vector");
     debug.assert(!fn_has_array_vec_op(&v2, 0, tk.IR_T_VEC_DOT_DOT_PAIRS_WRAP), "vec.dot_pairs_wrap stays vector");
+}
+
+test fn split_addr_elem_on_wide_vec_ptr_uses_byte_stride() {
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" release checked",
+        "type t0 float 32",
+        "type t1 vec t0 8",
+        "type t2 slice t1",
+        "type t3 ref t2",
+        "type t4 ptr const t1",
+        "type t5 ref t1",
+        "type t6 int u size",
+        "fn @0 app.nth(t3, t6) -> t1 {",
+        "b0(%0: t3, %1: t6):",
+        "  %2 = slice.ptr t4 %0",
+        "  %3 = addr.elem t5 %2 %1",
+        "  %4 = load t1 %3",
+        "  %5 = addr.elem t5 %2 1",
+        "  %6 = load t1 %5",
+        "  %7 = vec.add t1 %4 %6",
+        "  ret %7",
+        "}",
+    ];
+    let (_, v2) = check_split(&lines, BASE_V2, true);
+    debug.assert(!has_wide(&v2, 16), "v2 wide slice.ptr addr.elem split to <=16B");
+    let mut saw_mul32 = false;
+    let mut saw_const32 = false;
+    let mut saw_u8_elem = false;
+    let b0 = v2.m.fn_blk_lo.as_slice()[0] as usize;
+    let lo = v2.m.blk_ins_lo.as_slice()[b0] as usize;
+    let hi = lo + v2.m.blk_ins_n.as_slice()[b0] as usize;
+    for i in lo..hi {
+        let op = v2.m.ins_op.as_slice()[i];
+        let ol = v2.m.ins_opnd_lo.as_slice()[i] as usize;
+        if op == tk.IR_T_MUL_DOT_WRAP {
+            let cid = v2.m.opnd_id.as_slice()[ol + 1] as usize;
+            let row = v2.m.fn_const_lo.as_slice()[0] as usize + cid;
+            let w = v2.m.const_bits.as_slice()[row] as usize;
+            if v2.m.wide.lo.as_slice()[w] == 32u64 { saw_mul32 = true; }
+        }
+        if op == tk.IR_T_ADDR_DOT_ELEM {
+            let rt = v2.m.ins_ty.as_slice()[i];
+            let inner = v2.m.types.b_of(rt);
+            debug.assert(v2.m.types.tag_of(inner) == types.TK_INT && v2.m.types.b_of(inner) == types.W_8, "addr.elem lowered to ptr u8");
+            saw_u8_elem = true;
+            if v2.m.opnd_kind.as_slice()[ol + 1] == model.O_CONST {
+                let cid = v2.m.opnd_id.as_slice()[ol + 1] as usize;
+                let row = v2.m.fn_const_lo.as_slice()[0] as usize + cid;
+                let w = v2.m.const_bits.as_slice()[row] as usize;
+                if v2.m.wide.lo.as_slice()[w] == 32u64 { saw_const32 = true; }
+            }
+        }
+    }
+    debug.assert(saw_u8_elem && saw_mul32 && saw_const32, "dynamic and constant addr.elem use 32-byte stride");
 }

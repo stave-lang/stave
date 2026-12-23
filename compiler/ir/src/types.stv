@@ -345,6 +345,14 @@ impl Table {
         return self.intern(TK_TUPLE, 0, 0);
     }
 
+    pub fn tuple(&mut self, elems: &[u32]) -> u32 {
+        self.begin();
+        for i in 0..elems.len() {
+            self.push(elems[i]);
+        }
+        return self.intern(TK_TUPLE, 0, 0);
+    }
+
     // An int type: width code w.
     pub fn int(&mut self, signed: bool, w: u32) -> u32 {
         return self.key(TK_INT, if signed then 1u32 else 0u32, w);

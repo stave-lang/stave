@@ -120,12 +120,6 @@ struct BigSlot {
 
 impl Copy for BigSlot {}
 
-fn align_up64(x: u64, a: u64) -> u64 {
-    let al = if a == 0 then 1u64 else a;
-    if x == 0 { return 0; }
-    return ((x - 1) / al + 1) * al;
-}
-
 fn max_u32(a: u32, b: u32) -> u32 {
     return if a >= b then a else b;
 }
@@ -789,17 +783,17 @@ impl Analysis {
                     if lal > abi.MAX_ALIGN || lsz > profile.FRAME_MAX {
                         return Result.Err(fault_at(profile.FK_UNSUPPORTED, bd.f, "slot too large or over-aligned"));
                     }
-                    slots = align_up64(slots, lal);
+                    slots = layout.align_up_u64(slots, lal);
                     self.slot_list.push(SlotEntry.{ v: r as usize, off: slots });
                     slots = slots + lsz;
                     if slots > profile.FRAME_MAX { return Result.Err(frame_too_large(bd.f)); }
                 }
             }
         }
-        let out64 = align_up64(out as u64, 16);
+        let out64 = layout.align_up_u64(out as u64, 16);
         let slot_base = out64;
-        let scratch_off = align_up64(slot_base + slots, 16);
-        let vtmp_off = align_up64(scratch_off + scratch_need, 16);
+        let scratch_off = layout.align_up_u64(slot_base + slots, 16);
+        let vtmp_off = layout.align_up_u64(scratch_off + scratch_need, 16);
         let x8_off = vtmp_off + (if has_vec then 32u64 else 0u64);
         let rt = m.fn_ret.as_slice()[bd.f];
         let mut ret_mem = false;
@@ -809,7 +803,7 @@ impl Analysis {
                 _ => false,
             };
         }
-        let homes_base64 = align_up64(x8_off + (if ret_mem then 8u64 else 0u64), 16);
+        let homes_base64 = layout.align_up_u64(x8_off + (if ret_mem then 8u64 else 0u64), 16);
         if homes_base64 > profile.FRAME_MAX { return Result.Err(frame_too_large(bd.f)); }
         self.scratch_off = scratch_off as% u32;
         self.vtmp_off = vtmp_off as% u32;
@@ -922,7 +916,7 @@ impl Analysis {
                     if found_j < n {
                         off = self.free_big.swap_remove(found_j).off as u64;
                     } else {
-                        off = align_up64(top, al as u64);
+                        off = layout.align_up_u64(top, al as u64);
                         top = off + (sz as u64);
                     }
                 }
@@ -1365,7 +1359,7 @@ impl Analysis {
                             let t = m.val_ty.as_slice()[vlo + v] as usize;
                             let mut sz = if t < tys.len() then tys[t].size() as u64 else 8u64;
                             if sz < 8 { sz = 8; }
-                            need = need + align_up64(sz, 8);
+                            need = need + layout.align_up_u64(sz, 8);
                         }
                     }
                 }
@@ -1499,7 +1493,7 @@ impl Analysis {
         self.build_frame(m, bd, l, walk, tys, nr, need, release)?;
         // The saved registers sit below `fp` and the homes above `sp`, so the two share the
         // alignment padding.
-        let fsz = align_up64((self.frame as u64) + 8u64 * (self.saved.len() as u64), 16);
+        let fsz = layout.align_up_u64((self.frame as u64) + 8u64 * (self.saved.len() as u64), 16);
         if fsz > profile.FRAME_MAX { return Result.Err(frame_too_large(bd.f)); }
         self.frame = fsz as% u32;
         return Result.Ok(());
