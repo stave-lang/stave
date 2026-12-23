@@ -1,0 +1,65 @@
+//~ EXIT 0
+import std.debug;
+
+struct Big {
+    data: [u8; 128],
+}
+
+fn id_usize(x: usize) -> usize {
+    return x;
+}
+
+fn id_u8(x: u8) -> u8 {
+    return x;
+}
+
+fn load_u32_v16(xs: &[u8], i: usize) -> u32 {
+    return u8x16.load(xs, i).bitcast::<u32x4>().extract::<0>();
+}
+
+fn unused_big(b: Big) -> u32 {
+    return 42;
+}
+
+fn touch_ptr(p: *mut u8, v: u8) -> u8 {
+    unsafe("p points to caller stack array") {
+        *p = v;
+        return *p;
+    }
+}
+
+fn with_live_frame(v: u8) -> u8 {
+    let mut buf: [u8; 64] = [0; 64];
+    return touch_ptr(&mut buf[0] as *mut u8, v);
+}
+
+fn multi_ret(flag: bool, v: u8) -> u8 {
+    let mut buf: [u8; 64] = [0; 64];
+    buf[0] = v;
+    if flag {
+        return buf[0];
+    }
+    return 7;
+}
+
+rec fn count_down(n: u32) -> u32 {
+    if n == 0 {
+        return 0;
+    }
+    return count_down(n - 1) + 1;
+}
+
+fn main() {
+    let mut data: [u8; 32] = [0; 32];
+    for i in 0..32usize {
+        data[i] = (i + 1) as% u8;
+    }
+    let v = load_u32_v16(&data, id_usize(4));
+    debug.assert(v == 0x0807_0605u32, "u8x16 extract lane 0");
+    let big = Big.{ data: [3; 128] };
+    debug.assert(unused_big(big) == 42u32, "unused big param");
+    debug.assert(with_live_frame(id_u8(19)) == 19u8, "live frame pointer");
+    debug.assert(multi_ret(true, id_u8(23)) == 23u8, "multi exit taken");
+    debug.assert(multi_ret(false, id_u8(23)) == 7u8, "multi exit other");
+    debug.assert(count_down(100) == 100u32, "scalar recursion");
+}
