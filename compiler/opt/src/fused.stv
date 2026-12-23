@@ -4,6 +4,7 @@ import decide;
 import expand;
 import facts;
 import late;
+import memfacts;
 import phase;
 import phases;
 import sites;
@@ -51,7 +52,8 @@ fn bodies<T: clean.BodyPhase<phase.Work> + core.Sync + view>(m: &mut model.Modul
     let at = sites.build(m, p, &cl);
     if at.site != idx.NONE { p.mark(m); }
     let ix = wides.index(&m.wide);
-    let ph = phases.Phases::<T>.{ cx: phase.Cx.{ m: &*m, cl: &cl, ix: &ix, sum: sum, sites: &at, lim: lim, off: off }, on: on, extra: extra };
+    let ty = if on then memfacts.types(&*m) else memfacts.no_types();
+    let ph = phases.Phases::<T>.{ cx: phase.Cx.{ m: &*m, cl: &cl, ix: &ix, sum: sum, sites: &at, ty: &ty, lim: lim, off: off }, on: on, extra: extra };
     let outs = clean.over::<phase.Work, phases.Phases<T>>(&*m, p, &cl, &ix, cuts, &clean.WAKES, &ph);
     let (parts, _) = clean.commit(m, outs);
     return parts;
