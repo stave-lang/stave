@@ -223,19 +223,91 @@ fn compile_inner(m: &model.Module, cx: &cg.Ctx, f: u32) -> Result<Compiled, cg.F
     }
 }
 
+fn flush_lits_far(g: &mut cg.Cg) -> Result<(), cg.Fault> {
+    if !g.lits.is_empty() && g.a.offset() >= g.lit_first_off && g.a.offset() - g.lit_first_off >= 0x4_0000u32 {
+        let skip = g.a.new_label();
+        cg.ck(g.a.b(skip))?;
+        g.flush_lits()?;
+        cg.ck(g.a.bind(skip))?;
+    }
+    return Result.Ok(());
+}
+
+fn collect_block_consts(g: &cg.Cg, blk: usize, w: u32, cand_g: &mut vec.Vec<cg.HoistCandG>, cand_f: &mut vec.Vec<cg.HoistCandF>) {
+    let b = (g.blk_lo as usize) + blk;
+    let il = g.m.blk_ins_lo.as_slice()[b] as usize;
+    let in_n = g.m.blk_ins_n.as_slice()[b] as usize;
+    for k in il..il + in_n {
+        let ku = k as% u32;
+        let op = g.op(ku);
+        if opfam.is_cast(op) { continue; }
+        if opfam.is_vec(op) || opfam.is_vec_cast(op) {
+            simd.collect_vec_consts(g, ku, w, cand_g, cand_f);
+            continue;
+        }
+        if op == tk.IR_T_KW_GET || op == tk.IR_T_KW_SET || op == tk.IR_T_ENUM_DOT_MAKE || op == tk.IR_T_ADDR_DOT_ELEM || op == tk.IR_T_KW_STORE || op == tk.IR_T_MEM_DOT_STORE_STREAM || op == tk.IR_T_KW_MAKE || op == tk.IR_T_SLICE_DOT_MAKE || op == tk.IR_T_FN_DOT_MAKE {
+            continue;
+        }
+        let args = g.args(ku);
+        let is_cmp = op == tk.IR_T_KW_EQ || op == tk.IR_T_KW_NE || op == tk.IR_T_KW_LT || op == tk.IR_T_KW_LE || op == tk.IR_T_KW_GT || op == tk.IR_T_KW_GE;
+        let is_add_sub = op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_SUB;
+        let is_logic = op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR;
+        let is_shift_rot = op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR || op == tk.IR_T_SHL_DOT_WRAP || op == tk.IR_T_SHR_DOT_WRAP || op == tk.IR_T_KW_ROTL || op == tk.IR_T_KW_ROTR;
+        let mut ty_signed = false;
+        let mut ty_fp = false;
+        if g.ins_ty(ku) != cg.NONE {
+            match g.cx.ty(g.ins_ty(ku)) {
+                abi.Ty.Sc(s) => {
+                    ty_signed = s.signed();
+                    ty_fp = s.is_fp();
+                }
+                _ => {}
+            }
+        }
+        let is_int_div_rem = (op == tk.IR_T_KW_DIV && !ty_fp) || op == tk.IR_T_KW_REM;
+        for ai in 0..args.n {
+            if is_shift_rot && ai == 1u32 { continue; }
+            if is_int_div_rem && ai == 1u32 { continue; }
+            if op == tk.IR_T_KW_SELECT && ai == 0u32 { continue; }
+            let o = g.opnd(args.lo + ai);
+            if o.kind != model.O_CONST { continue; }
+            match g.int_const(o) {
+                Option.Some(ic) => {
+                    if op == tk.IR_T_CHECK_DOT_BOUNDS && ic.hi == 0u64 && ic.lo < 4096u64 { continue; }
+                    if is_cmp && isel.cmp_imm12(Option.Some(ic)).0 { continue; }
+                    if is_add_sub && (op == tk.IR_T_KW_ADD || ai == 1u32) {
+                        let (is_imm, is_neg, _) = isel.cmp_imm12(Option.Some(ic));
+                        if is_imm && (!is_neg || ty_signed) { continue; }
+                    }
+                    if is_logic && asm.encode_logical(ic.lo, 64u32).is_some() { continue; }
+                    cg.bump_cand_g(cand_g, ic.lo, w * cg.mov_imm_cost(ic.lo, 64u32));
+                }
+                Option.None => {
+                    match g.float_bits(o) {
+                        Option.Some(bits) => {
+                            let is_s = g.konst(o).0 == model.C_F32;
+                            let fb = if is_s then (bits & 0xffff_ffffu64) else bits;
+                            let fv = if is_s then (mem.f32_from_bits(fb as% u32) as f64) else mem.f64_from_bits(fb);
+                            let fcost = if fb == 0u64 || (fv == fv && asm.encode_fp8(fv).is_some()) then 2u32 else (cg.mov_imm_cost(fb, if is_s then 32u32 else 64u32) + 1u32);
+                            cg.bump_cand_f(cand_f, if is_s then cg.CK_F32 else cg.CK_F64, fb, 0u64, w * fcost);
+                        }
+                        Option.None => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn run_body(g: &mut cg.Cg) -> Result<bool, cg.Fault> {
     let fi = g.f as usize;
     let nb = g.m.fn_blk_n.as_slice()[fi] as usize;
     g.labels.clear();
-    let mut max_blk_ins: usize = 0;
-    for blk in 0..nb {
+    for _ in 0..nb {
         let l = g.a.new_label();
         g.labels.push(l);
-        let b = (g.blk_lo as usize) + blk;
-        let in_n = g.m.blk_ins_n.as_slice()[b] as usize;
-        if in_n > max_blk_ins { max_blk_ins = in_n; }
     }
-    g.lit_on = max_blk_ins <= 16384;
+    g.lit_on = true;
     let mut plans = vec.Vec::<cg.HoistPlan>.new();
     let mut plan_of_blk = vec.Vec::<u32>.with_capacity(nb);
     let mut pre_plan_of_blk = vec.Vec::<u32>.with_capacity(nb);
@@ -315,62 +387,7 @@ pub fn run_body(g: &mut cg.Cg) -> Result<bool, cg.Fault> {
                     if w < 64u32 { w = w * 4u32; }
                     l = g.an.loop_parent.as_slice()[l as usize];
                 }
-                let b = (g.blk_lo as usize) + blk;
-                let il = g.m.blk_ins_lo.as_slice()[b] as usize;
-                let in_n = g.m.blk_ins_n.as_slice()[b] as usize;
-                for k in il..il + in_n {
-                    let ku = k as% u32;
-                    let op = g.op(ku);
-                    if opfam.is_cast(op) { continue; }
-                    if opfam.is_vec(op) || opfam.is_vec_cast(op) {
-                        simd.collect_vec_consts(g, ku, w, &mut cand_g, &mut cand_f);
-                        continue;
-                    }
-                    if op == tk.IR_T_KW_GET || op == tk.IR_T_KW_SET || op == tk.IR_T_ENUM_DOT_MAKE || op == tk.IR_T_ADDR_DOT_ELEM {
-                        continue;
-                    }
-                    let args = g.args(ku);
-                    let is_cmp = op == tk.IR_T_KW_EQ || op == tk.IR_T_KW_NE || op == tk.IR_T_KW_LT || op == tk.IR_T_KW_LE || op == tk.IR_T_KW_GT || op == tk.IR_T_KW_GE;
-                    let is_add_sub = op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_SUB;
-                    let is_logic = op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR;
-                    let is_shift_rot = op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR || op == tk.IR_T_SHL_DOT_WRAP || op == tk.IR_T_SHR_DOT_WRAP || op == tk.IR_T_KW_ROTL || op == tk.IR_T_KW_ROTR;
-                    let is_div_rem = op == tk.IR_T_KW_DIV || op == tk.IR_T_KW_REM;
-                    let ty_signed = if g.ins_ty(ku) != cg.NONE then (match g.cx.ty(g.ins_ty(ku)) {
-                        abi.Ty.Sc(s) => s.signed(),
-                        _ => false,
-                    }) else false;
-                    for ai in 0..args.n {
-                        if is_shift_rot && ai == 1u32 { continue; }
-                        if is_div_rem && ai == 1u32 { continue; }
-                        if op == tk.IR_T_KW_SELECT && ai == 0u32 { continue; }
-                        let o = g.opnd(args.lo + ai);
-                        if o.kind != model.O_CONST { continue; }
-                        match g.int_const(o) {
-                            Option.Some(ic) => {
-                                if op == tk.IR_T_CHECK_DOT_BOUNDS && ic.hi == 0u64 && ic.lo < 4096u64 { continue; }
-                                if is_cmp && isel.cmp_imm12(Option.Some(ic)).0 { continue; }
-                                if is_add_sub && (op == tk.IR_T_KW_ADD || ai == 1u32) {
-                                    let (is_imm, is_neg, _) = isel.cmp_imm12(Option.Some(ic));
-                                    if is_imm && (!is_neg || ty_signed) { continue; }
-                                }
-                                if is_logic && asm.encode_logical(ic.lo, 64u32).is_some() { continue; }
-                                cg.bump_cand_g(&mut cand_g, ic.lo, w * cg.mov_imm_cost(ic.lo, 64u32));
-                            }
-                            Option.None => {
-                                match g.float_bits(o) {
-                                    Option.Some(bits) => {
-                                        let is_s = g.konst(o).0 == model.C_F32;
-                                        let fb = if is_s then (bits & 0xffff_ffffu64) else bits;
-                                        let fv = if is_s then (mem.f32_from_bits(fb as% u32) as f64) else mem.f64_from_bits(fb);
-                                        let fcost = if fb == 0u64 || (fv == fv && asm.encode_fp8(fv).is_some()) then 2u32 else (cg.mov_imm_cost(fb, if is_s then 32u32 else 64u32) + 1u32);
-                                        cg.bump_cand_f(&mut cand_f, if is_s then cg.CK_F32 else cg.CK_F64, fb, 0u64, w * fcost);
-                                    }
-                                    Option.None => {}
-                                }
-                            }
-                        }
-                    }
-                }
+                collect_block_consts(g, blk, w, &mut cand_g, &mut cand_f);
             }
             let plan = cg.pick_hoist_plan(g.an.own_g_mask, g.an.own_f_mask, &mut cand_g, &mut cand_f);
             if !plan.is_empty() {
@@ -442,62 +459,7 @@ pub fn run_body(g: &mut cg.Cg) -> Result<bool, cg.Fault> {
                         cur_l = g.an.loop_parent.as_slice()[cur_l as usize];
                     }
                     if !in_l { continue; }
-                    let b = (g.blk_lo as usize) + blk;
-                    let il = g.m.blk_ins_lo.as_slice()[b] as usize;
-                    let in_n = g.m.blk_ins_n.as_slice()[b] as usize;
-                    for k in il..il + in_n {
-                        let ku = k as% u32;
-                        let op = g.op(ku);
-                        if opfam.is_cast(op) { continue; }
-                        if opfam.is_vec(op) || opfam.is_vec_cast(op) {
-                            simd.collect_vec_consts(g, ku, w, &mut cand_g, &mut cand_f);
-                            continue;
-                        }
-                        if op == tk.IR_T_KW_GET || op == tk.IR_T_KW_SET || op == tk.IR_T_ENUM_DOT_MAKE || op == tk.IR_T_ADDR_DOT_ELEM {
-                            continue;
-                        }
-                        let args = g.args(ku);
-                        let is_cmp = op == tk.IR_T_KW_EQ || op == tk.IR_T_KW_NE || op == tk.IR_T_KW_LT || op == tk.IR_T_KW_LE || op == tk.IR_T_KW_GT || op == tk.IR_T_KW_GE;
-                        let is_add_sub = op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_SUB;
-                        let is_logic = op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR;
-                        let is_shift_rot = op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR || op == tk.IR_T_SHL_DOT_WRAP || op == tk.IR_T_SHR_DOT_WRAP || op == tk.IR_T_KW_ROTL || op == tk.IR_T_KW_ROTR;
-                        let is_div_rem = op == tk.IR_T_KW_DIV || op == tk.IR_T_KW_REM;
-                        let ty_signed = if g.ins_ty(ku) != cg.NONE then (match g.cx.ty(g.ins_ty(ku)) {
-                            abi.Ty.Sc(s) => s.signed(),
-                            _ => false,
-                        }) else false;
-                        for ai in 0..args.n {
-                            if is_shift_rot && ai == 1u32 { continue; }
-                            if is_div_rem && ai == 1u32 { continue; }
-                            if op == tk.IR_T_KW_SELECT && ai == 0u32 { continue; }
-                            let o = g.opnd(args.lo + ai);
-                            if o.kind != model.O_CONST { continue; }
-                            match g.int_const(o) {
-                                Option.Some(ic) => {
-                                    if op == tk.IR_T_CHECK_DOT_BOUNDS && ic.hi == 0u64 && ic.lo < 4096u64 { continue; }
-                                    if is_cmp && isel.cmp_imm12(Option.Some(ic)).0 { continue; }
-                                    if is_add_sub && (op == tk.IR_T_KW_ADD || ai == 1u32) {
-                                        let (is_imm, is_neg, _) = isel.cmp_imm12(Option.Some(ic));
-                                        if is_imm && (!is_neg || ty_signed) { continue; }
-                                    }
-                                    if is_logic && asm.encode_logical(ic.lo, 64u32).is_some() { continue; }
-                                    cg.bump_cand_g(&mut cand_g, ic.lo, w * cg.mov_imm_cost(ic.lo, 64u32));
-                                }
-                                Option.None => {
-                                    match g.float_bits(o) {
-                                        Option.Some(bits) => {
-                                            let is_s = g.konst(o).0 == model.C_F32;
-                                            let fb = if is_s then (bits & 0xffff_ffffu64) else bits;
-                                            let fv = if is_s then (mem.f32_from_bits(fb as% u32) as f64) else mem.f64_from_bits(fb);
-                                            let fcost = if fb == 0u64 || (fv == fv && asm.encode_fp8(fv).is_some()) then 2u32 else (cg.mov_imm_cost(fb, if is_s then 32u32 else 64u32) + 1u32);
-                                            cg.bump_cand_f(&mut cand_f, if is_s then cg.CK_F32 else cg.CK_F64, fb, 0u64, w * fcost);
-                                        }
-                                        Option.None => {}
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    collect_block_consts(g, blk, w, &mut cand_g, &mut cand_f);
                 }
                 let plan = cg.pick_hoist_plan(g.an.own_g_mask, g.an.own_f_mask, &mut cand_g, &mut cand_f);
                 if !plan.is_empty() {
@@ -580,6 +542,7 @@ pub fn run_body(g: &mut cg.Cg) -> Result<bool, cg.Fault> {
             }
             let res = g.ins_res(ku);
             g.end_inst(ku, res);
+            flush_lits_far(g)?;
         }
         let pre_id = pre_plan_of_blk.as_slice()[blk];
         if pre_id != cg.NONE {
@@ -610,13 +573,11 @@ pub fn run_body(g: &mut cg.Cg) -> Result<bool, cg.Fault> {
             }
         }
         term(g, blk)?;
-        if at + 1 < nemit && !g.lits.is_empty() && g.a.offset() >= g.lit_first_off && g.a.offset() - g.lit_first_off >= 0x4_0000u32 {
-            let skip = g.a.new_label();
-            cg.ck(g.a.b(skip))?;
-            g.flush_lits()?;
-            cg.ck(g.a.bind(skip))?;
+        if at + 1 < nemit {
+            flush_lits_far(g)?;
         }
     }
+    g.flush_lits()?;
     let ntraps = g.traps.len();
     let calls_trap = ntraps > 0 && g.cx.trap_sym != cg.NONE;
     for t in 0..ntraps {
@@ -631,7 +592,6 @@ pub fn run_body(g: &mut cg.Cg) -> Result<bool, cg.Fault> {
             g.a.brk((0x100u32 + (tr.kind as u32)) as% u16);
         }
     }
-    g.flush_lits()?;
     return Result.Ok(calls_trap);
 }
 
